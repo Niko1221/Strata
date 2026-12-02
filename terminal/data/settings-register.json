@@ -32524,7 +32524,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1113,
+     "line": 1172,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32579,6 +32579,39 @@
    "status": "rollback",
    "owner": "L32",
    "note": "=0: the router gate of prefill chunks uses the one-row float GEMV again (the row-blocked version is bit-identical, 4 rows per warp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_H2D_GBPS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 632,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "L32",
+   "note": "test hook: replaces the measured host-to-device link (GB/s) that --mtp-auto and the serve INFO line use (ling32_mtp_auto_regress)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -32656,7 +32689,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 212,
+     "line": 213,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32821,7 +32854,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1657,
+     "line": 1717,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32986,13 +33019,13 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 336,
+     "line": 337,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 743,
+     "line": 801,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33790,7 +33823,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 802,
+     "line": 860,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -66895,12 +66928,12 @@
    }
   },
   {
-   "name": "--mtp on/off",
+   "name": "--mtp auto/on/off",
    "kind": "launcher-flag",
    "family": "ling-3.2-air",
    "status": "default",
-   "default": "on, except off on a discrete card of 12 GB or less",
-   "note": "the MTP sidecar (Ling-3.2-Air-MTP.strata, in the default download set, MIT): the model's own multi-token-prediction layer drafts several tokens per step and the model checks them in one pass, so the answers are the same. On by default in every tier when the sidecar is there, EXCEPT on a discrete card of 12 GB or less, where the file takes room the expert pool needs: off by default there, not downloaded, not counted by the planner (a machine with one shared memory pool, such as a Strix, a Spark or a Mac, keeps it on). `--mtp on` forces it, `--mtp off` always turns it off",
+   "default": "auto, except off on a discrete card of 12 GB or less",
+   "note": "the MTP sidecar (Ling-3.2-Air-MTP.strata, in the default download set, MIT): the model's own multi-token-prediction layer drafts several tokens per step and the model checks them in one pass, so the answers are the same. auto (the default): the ENGINE decides at start whether the sidecar pays here (`--mtp-auto`): loaded when the whole model is on the card or in one memory pool, never in tier C, and in tier B only over a host-to-device link of 32 GB/s or more (it measures the link); the status line says which it chose. EXCEPT on a discrete card of 12 GB or less, where the file takes room the expert pool needs: off by default there, not downloaded, not counted by the planner. `--mtp on` forces it, `--mtp off` always turns it off",
    "where": {
     "terminal/strata_cli/launch/cmd.py": "its MTP sidecar",
     "terminal/strata_control/ling32_family.py": "DEFAULT_MTP = True"
@@ -66911,11 +66944,35 @@
    "kind": "launcher-flag",
    "family": "ling-3.2-air",
    "status": "default",
-   "default": "the sidecar's path when MTP is on",
-   "note": "the sidecar's path in the run config; serve makes `--mtp FILE --spec mtp --spec-adaptive` from it at the start. Not kept in the arguments, because Control reads `--mtp <folder>` as Flash-Next's draft layer",
+   "default": "the sidecar's path when MTP is auto or on",
+   "note": "the sidecar's path in the run config; serve makes `--mtp FILE` (forced) or `--mtp-auto FILE` (the engine decides) plus `--spec mtp --spec-adaptive` from it at the start. Not kept in the arguments, because Control reads `--mtp <folder>` as Flash-Next's draft layer",
    "where": {
     "terminal/strata_control/ling32_family.py": "MTP_CONFIG_KEY = \"ling32_mtp\"",
     "terminal/serve/ling32_kind.py": "def _mtp_args"
+   }
+  },
+  {
+   "name": "ling32_mtp_mode (run config key)",
+   "kind": "launcher-flag",
+   "family": "ling-3.2-air",
+   "status": "default",
+   "default": "auto (also when the key is absent)",
+   "note": "the word next to the sidecar's path: `auto` (the engine decides at start) or `on` (forced); no path = off",
+   "where": {
+    "terminal/strata_control/ling32_family.py": "MTP_MODE_KEY = \"ling32_mtp_mode\"",
+    "terminal/serve/ling32_kind.py": "ling32_mtp_mode"
+   }
+  },
+  {
+   "name": "ling32_plan_tier (run config key)",
+   "kind": "launcher-flag",
+   "family": "ling-3.2-air",
+   "status": "opt-in",
+   "default": "the plan's tier (A, B or C)",
+   "note": "the tier the launcher's plan gave: what `auto` does with an engine that cannot decide by itself (no mtp_auto=1 in its --info --kv line): the sidecar only in tier A or on one memory pool",
+   "where": {
+    "terminal/strata_control/ling32_family.py": "PLAN_TIER_KEY = \"ling32_plan_tier\"",
+    "terminal/serve/ling32_kind.py": "ling32_plan_tier"
    }
   },
   {
@@ -66939,6 +66996,17 @@
    "note": "the engine's flags for the sidecar, written by serve at the start only when the file is there and the engine says mtp=1 in `--info FILE --kv`; INFO then says spec=mtp, STAT carries spec_accept, tok_per_verify and spec_k",
    "where": {
     "terminal/strata_control/ling32_family.py": "\"cuda\": [\"--spec\", \"mtp\", \"--spec-adaptive\"]"
+   }
+  },
+  {
+   "name": "--mtp-auto FILE --spec mtp --spec-adaptive",
+   "kind": "engine-flag",
+   "family": "ling-3.2-air",
+   "status": "default",
+   "default": "on (the launcher's default mode is auto)",
+   "note": "the engine decides about the sidecar after its memory plan: tier A or one memory pool loads it, tier C never, tier B only over a measured host-to-device link of 32 GB/s or more (`tier store: host-to-device link moved N GB/s`); written by serve only when the engine says mtp_auto=1 in `--info FILE --kv`; the serve INFO line then carries h2d_gbps and spec=off|mtp",
+   "where": {
+    "terminal/serve/ling32_kind.py": "--mtp-auto"
    }
   },
   {

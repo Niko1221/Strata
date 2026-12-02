@@ -286,6 +286,16 @@ def test_engine_chunk_rule_and_the_launchers_use_of_it():
     assert p(96, 128, chunk=1024)["chunk"] == 1024
 
 
+def test_the_launcher_chunk_by_card_size():
+    # L32-CUDA, RTX 5090 tier B: --chunk 256 made a 4062-token prefill 33 % slower and a 32K one 115 % slower than the engine's default; the small chunk stays where memory is the limit
+    assert [F.chunk_for(g) for g in (8, 12, 15.9, 16, 23.3, 24, 29.9, 30, 31.4, 32, 47.9, 48, 96)] == [256, 256, 256, 1024, 1024, 1024, 1024, 2048, 2048, 2048, 2048, 1024, 1024]
+    assert F.chunk_for(None) == 1024 and F.chunk_for(0) == 1024 and F.chunk_for(96, unified=True) == 1024
+    assert p(32, 128)["chunk"] == 2048 and p(24, 128)["chunk"] == 1024 and p(12, 128)["chunk"] == 256
+    # the bigger chunk costs pool slots (its activation buffers), a few percent on a 24 GB card
+    small, big = F.plan(24, 128, chunk=256, ctx=32768), F.plan(24, 128, chunk=1024, ctx=32768)
+    assert 0 < small["dyn_slots"] - big["dyn_slots"] < 0.1 * small["dyn_slots"]
+
+
 # ---- the MTP sidecar (L32-MTP): resident on the card in every tier ----
 
 def test_mtp_bytes_are_the_file_plus_its_cache_ring_and_buffers():
@@ -357,6 +367,40 @@ def test_mtp_is_the_default_in_every_tier_and_off_wins(vram, ram, tier):
 
 def test_the_family_default_is_on():
     assert ling32_family.DEFAULT_MTP is True
+
+
+# ---- `--mtp auto` (the default; L32-CUDA's --mtp-auto): the engine decides at start; the plan counts the sidecar where it surely loads
+
+def test_the_mtp_word_is_auto_unless_said_or_a_small_card():
+    assert ling32_family.MTP_MODES == ("auto", "on", "off") and ling32_family.DEFAULT_MTP_MODE == "auto" and ling32_family.MTP_AUTO_MIN_LINK_GBPS == 32.0
+    kw = dict(default_on=ling32_family.DEFAULT_MTP)
+    assert F.mtp_mode(None, vram_gib=24, **kw) == "auto" and F.mtp_mode("auto", vram_gib=24, **kw) == "auto" and F.mtp_mode(None, unified=True, **kw) == "auto"
+    assert F.mtp_mode("on", vram_gib=24, **kw) == "on" and F.mtp_mode("off", vram_gib=24, **kw) == "off"
+    assert F.mtp_mode(None, vram_gib=12, **kw) == "off" and F.mtp_mode("auto", vram_gib=8, **kw) == "off"      # a card of 12 GB or less starts without it by default (auto stays "nothing said" there)
+    assert F.mtp_mode("on", vram_gib=8, **kw) == "on"                                                          # --mtp on still forces it
+
+
+def test_the_plan_with_auto_counts_the_sidecar_only_where_the_engine_surely_loads_it():
+    a = F.plan(96, 128, mtp="auto", **KW)                                          # tier A: loaded
+    assert a["tier"] == "A" and a["mtp"]["on"] is True and a["mtp"]["mode"] == "auto"
+    assert F.plan(96, 128, mtp=True, **KW)["vram_fixed"] == a["vram_fixed"]
+    b = F.plan(24, 128, mtp="auto", **KW)                                          # tier B: the engine measures the link; the plan leaves the sidecar out and says so
+    assert b["tier"] == "B" and b["mtp"]["on"] is False and b["mtp"]["mode"] == "auto" and any("MTP: auto" in n for n in b["notes"])
+    assert b["dyn_slots"] == F.plan(24, 128, mtp=False, **KW)["dyn_slots"] > F.plan(24, 128, mtp=True, **KW)["dyn_slots"]      # a pool without the sidecar's bytes
+    c = F.plan(24, 16, mtp="auto", **KW)                                           # tier C: never loaded, no note about the link
+    assert c["tier"] == "C" and c["mtp"]["on"] is False and not any("MTP: auto" in n for n in c["notes"])
+    u = F.plan(None, 121, unified=True, mtp="auto", **KW)                          # one memory pool: loaded
+    assert u["mtp"]["on"] is True
+    assert F.plan(24, 128, mtp=True, **KW)["mtp"]["mode"] == "on" and F.plan(24, 128, **KW)["mtp"]["mode"] == "off"
+    adv = F.advise(24, 128, mtp="auto", **KW)
+    assert adv["tier"] == "B" and adv["download_gb"] == round(F.disk_gb() + 0.99, 2)           # the file is in the download set whenever the mode is not off
+
+
+def test_the_status_line_is_built_from_measured_keys():
+    assert F.mtp_status_line("mtp", 46.0) == "MTP: on (auto: link 46 GB/s)"
+    assert F.mtp_status_line("off", 24.4) == "MTP: off (auto: 24 GB/s link: no gain)"
+    assert F.mtp_status_line("off", 0.0) == "MTP: off (auto)" and F.mtp_status_line("mtp", None) == "MTP: on (auto)"
+    assert F.mtp_status_line("mtp", 24.4, "on") == "MTP: on (forced)" and F.mtp_status_line("off", None, "on") == "MTP: off"
 
 
 def test_mtp_costs_a_machine_at_the_edge_its_tier_and_the_plan_says_so():

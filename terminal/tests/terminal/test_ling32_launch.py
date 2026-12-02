@@ -253,6 +253,22 @@ class Mtp(unittest.TestCase):
             self.assertNotIn("mtp", cfg)                                             # Flash-Next's own key is never written for Ling
             self.assertEqual(R.derive_config(base, S.LaunchSettings(family="ling-3.2-air"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log").get("ling32_mtp"), None)    # nothing said: off for now
 
+    def test_auto_and_on_write_the_mode_next_to_the_path_and_off_takes_both_out(self):
+        with tempfile.TemporaryDirectory() as td:
+            base, side = self.with_sidecar(td)
+            d = lambda **kw: R.derive_config(base, S.LaunchSettings(family="ling-3.2-air", **kw), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+            on, auto = d(mtp="on"), d(mtp="auto")
+            self.assertEqual((on["ling32_mtp"], on[ling32_family.MTP_MODE_KEY]), (str(side), "on"))                  # forced: --mtp FILE
+            self.assertEqual((auto["ling32_mtp"], auto[ling32_family.MTP_MODE_KEY]), (str(side), "auto"))            # the engine decides: --mtp-auto FILE
+            for cfg in (on, auto):
+                for flag in ("--mtp", "--mtp-auto", "--spec", "--spec-adaptive"):
+                    self.assertNotIn(flag, cfg["args"])
+            off = R.derive_config({**base, "ling32_mtp": str(side), ling32_family.MTP_MODE_KEY: "auto"}, S.LaunchSettings(family="ling-3.2-air", mtp="off"),
+                                  bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+            self.assertNotIn("ling32_mtp", off)
+            self.assertNotIn(ling32_family.MTP_MODE_KEY, off)
+        self.assertEqual(S.MTP_MODES, ("on", "off", "auto"))
+
     def test_off_takes_it_out_and_on_without_a_file_adds_nothing(self):
         with tempfile.TemporaryDirectory() as td:
             base, side = self.with_sidecar(td)

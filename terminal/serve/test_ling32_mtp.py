@@ -162,9 +162,79 @@ class EngineArgs(unittest.TestCase):
             self.assertEqual(args.count("--spec"), 1)
             self.assertNotIn("--mtp", args)
 
+    # ---- `--mtp auto` (the default): the engine decides at start (`--mtp-auto FILE`); `on` forces it (`--mtp FILE`)
+    def test_auto_makes_mtp_auto_flags_when_the_engine_can_decide_and_on_forces(self):
+        import os
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            os.environ["LING32_MOCK_CAPS"] = "mtp=1 mtp_auto=1"
+            for mode, flag in (("auto", "--mtp-auto"), ("on", "--mtp")):
+                cfg = self.cfg(Path(td), ling32_mtp_mode=mode)
+                args = ling32_kind.engine_args(cfg, self.exe(Path(td)), announce=False)
+                self.assertEqual(args[args.index(flag):], [flag, cfg["ling32_mtp"], "--spec", "mtp", "--spec-adaptive"])
+                self.assertEqual(args.count("--mtp") + args.count("--mtp-auto"), 1)
+            cfg = self.cfg(Path(td))                                                      # no mode key: auto (the new default)
+            self.assertIn("--mtp-auto", ling32_kind.engine_args(cfg, self.exe(Path(td)), announce=False))
+            cfg = self.cfg(Path(td), ling32_mtp_mode="nonsense")
+            self.assertIn("--mtp-auto", ling32_kind.engine_args(cfg, self.exe(Path(td)), announce=False))
+
+    def test_auto_with_an_engine_that_cannot_decide(self):
+        import os
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            os.environ["LING32_MOCK_CAPS"] = "mtp=1"                                      # says mtp=1 but not mtp_auto=1: an older engine
+            tier_b = ling32_kind.engine_args(self.cfg(Path(td), ling32_mtp_mode="auto", ling32_plan_tier="B"), self.exe(Path(td)), announce=False)
+            self.assertNotIn("--mtp", tier_b)
+            self.assertNotIn("--mtp-auto", tier_b)                                        # not tier A: the sidecar does not surely pay, so none
+            tier_c = ling32_kind.engine_args(self.cfg(Path(td), ling32_mtp_mode="auto", ling32_plan_tier="C"), self.exe(Path(td)), announce=False)
+            self.assertNotIn("--mtp", tier_c)
+            a = ling32_kind.engine_args(self.cfg(Path(td), ling32_mtp_mode="auto", ling32_plan_tier="A"), self.exe(Path(td)), announce=False)
+            self.assertIn("--mtp", a)                                                     # tier A: it surely pays
+            m = ling32_kind.engine_args(self.cfg(Path(td), ling32_mtp_mode="auto", backend="metal"), self.exe(Path(td)), announce=False)
+            self.assertIn("--mtp", m)                                                     # one memory pool (a Mac): it pays
+            legacy = ling32_kind.engine_args(self.cfg(Path(td)), self.exe(Path(td)), announce=False)
+            self.assertIn("--mtp", legacy)                                                # a config written before the word: forced, as then
+            forced = ling32_kind.engine_args(self.cfg(Path(td), ling32_mtp_mode="on", ling32_plan_tier="B"), self.exe(Path(td)), announce=False)
+            self.assertIn("--mtp", forced)
+
+    def test_a_hand_written_mtp_auto_is_theirs(self):
+        import os
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            os.environ["LING32_MOCK_CAPS"] = "mtp=1 mtp_auto=1"
+            cfg = self.cfg(Path(td))
+            cfg["args"] += ["--mtp-auto", "x.strata"]
+            args = ling32_kind.engine_args(cfg, self.exe(Path(td)), announce=False)
+            self.assertEqual(args.count("--mtp-auto"), 1)
+            self.assertNotIn("--mtp", args)
+
+    def test_the_capability_is_mtp_auto_1_in_the_info_line(self):
+        self.assertTrue(ling32_kind.has_mtp_auto({"mtp": "1", "mtp_auto": "1"}))
+        self.assertFalse(ling32_kind.has_mtp_auto({"mtp": "1"}))
+        self.assertFalse(ling32_kind.has_mtp_auto(None))
+        got = ling32_kind.parse_info("arch=ling32 layers=42 vocab=157184 drafter=none mtp=1 mtp_auto=1 images=1 tiers=A,B,C")
+        self.assertEqual((got["mtp"], got["mtp_auto"]), ("1", "1"))
+
+    def test_the_status_says_what_was_chosen_and_why_from_measured_keys_only(self):
+        from strata_control import ling32_fit
+        v = ling32_kind.stats_view({"spec": "mtp", "h2d_gbps": "46.0"}, {}, {}, args=["--mtp-auto", "m", "--spec", "mtp"])
+        self.assertEqual((v["h2d_gbps"], v["mtp"]["mode"], v["mtp"]["line"]), (46.0, "auto", "MTP: on (auto: link 46 GB/s)"))
+        v = ling32_kind.stats_view({"spec": "off", "h2d_gbps": "24.4"}, {}, {}, args=["--mtp-auto", "m"])
+        self.assertEqual(v["mtp"]["line"], "MTP: off (auto: 24 GB/s link: no gain)")
+        self.assertFalse(v["mtp"]["on"])
+        v = ling32_kind.stats_view({"spec": "off", "h2d_gbps": "0.0"}, {}, {}, args=["--mtp-auto", "m"])
+        self.assertEqual(v["mtp"]["line"], "MTP: off (auto)")                              # not measured (tier A, no tier store): no figure is made up
+        v = ling32_kind.stats_view({"spec": "mtp"}, {}, {}, args=["--mtp-auto", "m"])
+        self.assertEqual(v["mtp"]["line"], "MTP: on (auto)")
+        v = ling32_kind.stats_view({"spec": "mtp"}, {}, {}, args=["--mtp", "m"])
+        self.assertEqual((v["mtp"]["mode"], v["mtp"]["line"]), ("on", "MTP: on (forced)"))
+        v = ling32_kind.stats_view({"spec": "off"}, {}, {}, args=["--model", "x"])             # no sidecar asked for: nothing to say
+        self.assertEqual((v["mtp"]["mode"], v["mtp"]["line"], v["h2d_gbps"]), (None, None, None))
+        self.assertEqual(ling32_fit.mtp_status_line("mtp", 53.5), "MTP: on (auto: link 54 GB/s)")
+        self.assertFalse(any(ch.isdigit() for ch in ling32_fit.MTP_AUTO_NOTE.replace("32 GB/s", "")))          # the plan's note carries no speed figure but the engine's threshold
+
     def test_stats_view_without_an_engine_is_safe(self):
         v = ling32_kind.stats_view(None, None, None)
-        self.assertEqual(v["mtp"], {"on": False, "acceptance": None, "tokens_per_verify": None, "k": None, "drafts_accepted_total": 0, "drafts_offered_total": 0, "acceptance_total": None})
+        self.assertEqual(v["mtp"], {"on": False, "acceptance": None, "tokens_per_verify": None, "k": None, "drafts_accepted_total": 0, "drafts_offered_total": 0, "acceptance_total": None,
+                                    "mode": None, "line": None})
+        self.assertIsNone(v["h2d_gbps"])
 
     def test_the_stat_line_with_spec_keys(self):
         got = ling32_kind.parse_stat("STAT prefetch_hit=0 decode_tps=61.5 spec_accept=0.87 tok_per_verify=1.9 spec_k=3")

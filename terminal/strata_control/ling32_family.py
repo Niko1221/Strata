@@ -44,7 +44,11 @@ DEFAULT_THINKING = "off"
 #: sidecar's memory whenever it is on.  No speed figure is written into any text of the launcher: the measurements are still moving.
 MTP_FILE = "Ling-3.2-Air-MTP.strata"            # the default: S2 experts + S6 non-expert + a 110 MB S2 draft head, 0.99 GB
 DEFAULT_MTP = True                              # the family default: nothing said = ON in every tier except a discrete card of 12 GB or less (ling32_fit.mtp_wanted); `--mtp off` always turns it off
-MTP_MODES = ("on", "off")
+MTP_MODES = ("auto", "on", "off")                # `--mtp auto` (the default): the ENGINE decides at start (`--mtp-auto FILE`: tier A or unified memory loads the sidecar, tier C never, tier B only over a link of 32 GB/s or more); `on` forces it, `off` leaves it out
+DEFAULT_MTP_MODE = "auto"
+MTP_AUTO_MIN_LINK_GBPS = 32.0                    # the engine's kMtpAutoMinLinkGbps (ling32_tier_planner.hpp): between PCIe 4.0 x16 (24.4 GB/s measured) and PCIe 5.0 x16 (45 GB/s and more)
+MTP_MODE_KEY = "ling32_mtp_mode"                 # the run config's word next to the path: "auto" (also when the key is absent) or "on"; no path = off
+PLAN_TIER_KEY = "ling32_plan_tier"               # the tier the launcher's plan gave ("A" / "B" / "C"): what `auto` does with an engine that cannot decide by itself (no `mtp_auto=1` in its --info line)
 #: What a run config says: "ling32_mtp": the sidecar's path.  The engine flags (`--mtp FILE --spec mtp --spec-adaptive`) are made from it at the start (serve/ling32_kind.py), NOT kept in the
 #: arguments, because Control reads `--mtp <folder>` as Flash-Next's draft layer (doctor, discovery, drafting) and would try to fetch that.
 MTP_CONFIG_KEY = "ling32_mtp"

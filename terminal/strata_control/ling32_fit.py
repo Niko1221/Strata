@@ -312,10 +312,18 @@ def describe(p: dict) -> str:
 
 
 def chunk_for(vram_gib: float | None, unified: bool = False) -> int:
-    """The prompt chunk the launcher starts the engine with: the float logits buffer is 0.6 MB a token, so a small card takes a small chunk (P2 ran 8-16 GB plans at 256)."""
+    """The prompt chunk the launcher starts the engine with.  The activation buffers scale with it (0.6 GiB at 256, about 2 GiB at 2048), and on a card that runs the pool layout every byte of
+    them is a pool slot, so a card with little memory takes a small chunk: under 16 GB 256 (P2 ran 8-16 GB plans at 256).  But the layer-major span prefill runs sub-chunks of `--chunk` rows,
+    so a small chunk multiplies the per-sub-chunk work and starves the tensor-core tiles: L32-CUDA measured on an RTX 5090 (tier B, plain decode unaffected) a 4062-token prompt 33 % slower
+    and a 32,496-token prompt 115 % slower at 256 than at the engine's default.  So 16 to 30 GB: 1024 (about 0.45 GiB, 100 slots of the pool, for a much faster long prefill; to be measured on a
+    24 GB card), 30 to 48 GB: the engine's own default (2048), from 48 GB the static layout keeps 1024 (a bigger chunk takes hot ranks)."""
     if unified or not vram_gib:
         return 1024
-    return 256 if vram_gib < 48 else 1024         # a card up to 32 GiB runs the pool layout (every byte of activations is a pool slot) and all the measurements use 256
+    if vram_gib < 16:
+        return 256
+    if vram_gib < 30:
+        return 1024
+    return 2048 if vram_gib < 48 else 1024
 
 
 def engine_chunk(device_gib: float | None) -> int:
@@ -363,6 +371,29 @@ def mtp_wanted(word: str | None, *, default_on: bool = False, vram_gib: float | 
     return bool(default_on) and not mtp_small_card(vram_gib, unified)
 
 
+def mtp_mode(word: str | None, *, default_on: bool = False, vram_gib: float | None = None, unified: bool = False) -> str:
+    """The MTP word of a start: "off" (`--mtp off`, or the default on a card of 12 GB or less), "on" (`--mtp on`: forced, the engine loads the sidecar), "auto" (nothing said, or `--mtp auto`:
+    the engine decides at start, `--mtp-auto FILE`)."""
+    if not mtp_wanted(word, default_on=default_on, vram_gib=vram_gib, unified=unified):
+        return "off"
+    return "on" if word == "on" else "auto"
+
+
+MTP_AUTO_NOTE = ("MTP: auto. The engine decides at start whether the sidecar pays here: it is loaded when the whole model is in video memory (or in one memory pool), never in tier C, and in "
+                 "tier B only when the card's link to the system memory is fast (32 GB/s or more); the status line says which it chose. --mtp on forces it, --mtp off leaves it out.")
+
+
+def mtp_status_line(spec: str | None, h2d_gbps: float | None, mode: str | None = "auto") -> str:
+    """One plain line for the status: what the engine chose and why, from its INFO (`spec=off|mtp`, `h2d_gbps=`).  Only measured figures are in it."""
+    on = str(spec) == "mtp"
+    link = f"link {h2d_gbps:.0f} GB/s" if h2d_gbps else None
+    if mode == "on":
+        return "MTP: on (forced)" if on else "MTP: off"
+    if on:
+        return f"MTP: on (auto: {link})" if link else "MTP: on (auto)"
+    return f"MTP: off (auto: {h2d_gbps:.0f} GB/s link: no gain)" if h2d_gbps else "MTP: off (auto)"
+
+
 def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier: str = "auto", vram_budget_gib: float = 0.0, ram_budget_gib: float = 0.0,
          turbo_ssd: bool = False, ctx: int | None = None, chunk: int | None = None, prefetch: bool = True, vision: bool = False, vision_device: str = "auto",
          gpu_cap_gib: float | None = None, ram_floor_gib: float | None = None, mtp: bool = False, spec_block: int | None = None) -> dict:
@@ -372,6 +403,20 @@ def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier:
     cap (the engine registers ordinary pages with hipHostRegister; only the ring / staging, about 1 GiB, is hipHostMalloc and counts with the card).  Budgets the person gave win.  `vram_gib` is the card's free memory in GiB (None: no card); `ram_gib` the available RAM in GiB; with `unified` True `ram_gib` is the one
     pool (what the GPU can map) and `vram_gib` is ignored.  `tier` is the person's word: auto, A, B, C (or the engine's vram / hybrid / nvme).  Returns plan_tier()'s dict plus
     `tier` (the mode letter), `vram_gb` / `ram_gb` / `ssd_gb` (GB placed in each, the Hy4 table's words), `unified`, `chunk`, `ctx`."""
+    if mtp == "auto":
+        # `--mtp auto`: the engine loads the sidecar in tier A and in one memory pool, never in tier C, and in tier B only over a fast link it measures at start (32 GB/s and more).  The plan
+        # counts it where it is certain (A, unified) and leaves it out otherwise (the common PCIe 4.0 card does not load it), with one note.
+        args = dict(unified=unified, tier=tier, vram_budget_gib=vram_budget_gib, ram_budget_gib=ram_budget_gib, turbo_ssd=turbo_ssd, ctx=ctx, chunk=chunk, prefetch=prefetch,
+                    vision=vision, vision_device=vision_device, gpu_cap_gib=gpu_cap_gib, ram_floor_gib=ram_floor_gib, spec_block=spec_block)
+        base = plan(vram_gib, ram_gib, mtp=False, **args)
+        if base["ok"] and (base["mode"] == "A" or unified):
+            got = plan(vram_gib, ram_gib, mtp=True, **args)
+            got["mtp"]["mode"] = "auto"
+            return got
+        base["mtp"]["mode"] = "auto"
+        if base["ok"] and base["mode"] == "B":
+            base["notes"].append(MTP_AUTO_NOTE)
+        return base
     n = DEFAULT_CONTEXT if ctx is None else int(ctx)
     enc = vision_encoder(vram_gib, unified=unified, pool_gib=ram_gib, device=vision_device) if vision else None
     ev, eh = (enc["vram_bytes"], enc["host_bytes"]) if enc else (0, 0)
@@ -409,7 +454,7 @@ def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier:
         counted = got["vram_total_planned"] + got["ring_bytes"]                                # the card part and the ring / staging count against the cap; the RAM tier does not
         if counted > (gpu_cap_gib - IGPU_CAP_RESERVE_GIB) * GIB:
             got["notes"].append(f"the card part and the ring need {counted / GIB:.1f} GiB of the {gpu_cap_gib:g} GiB this GPU can allocate (the engine keeps {IGPU_CAP_RESERVE_GIB:g} GiB); lower --vram-budget-gib")
-    got["mtp"] = {"on": bool(mtp), "vram_mib": round(mv / MIB), "k_max": (spec_block or MTP_DEFAULT_BLOCK) if mtp else None}
+    got["mtp"] = {"on": bool(mtp), "mode": "on" if mtp else "off", "vram_mib": round(mv / MIB), "k_max": (spec_block or MTP_DEFAULT_BLOCK) if mtp else None}
     got["gpu_cap_gib"] = gpu_cap_gib
     got["tier"] = got["mode"] if got["ok"] else None            # an impossible choice (--tier A on a small card) has no tier: the error says why
     got["unified"] = bool(unified)

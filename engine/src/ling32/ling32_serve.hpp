@@ -71,6 +71,7 @@ struct ServeCfg {
     std::string tier = "A";
     int vram_ranks = 0, ram_ranks = 0, ssd_ranks = 0, dyn_slots = 0, lookahead_k = 0;
     bool prefetch = false, turbo_ssd = false;
+    double h2d_gbps = 0.0;   // the measured host-to-device link at start (tier B / C), 0 = not measured
     std::function<ServeCounters()> counters;   // the store's counters (null: Mode A)
     // speculative generation (null: off): runs a whole request, calling emit(token) for every generated token (false = stop); the request's first token included
     using SpecRun = std::function<bool(const std::vector<int>& ids, int limit, float temp, float top_p, int top_k, uint64_t seed, int resume_from, const std::function<bool(int)>& emit, ServeSpecResult& res, std::string& err)>;
@@ -267,9 +268,9 @@ inline int ling32_serve(Ling32Engine& E, const ServeCfg& cfg) {
     using namespace serve_detail;
     const int V = cfg.vocab, max_ctx = cfg.max_ctx;
     proto("INFO engine=strata-ling32-serve-0 arch=ling32 backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d ram_ranks=%d ssd_ranks=%d dyn_slots=%d lookahead_k=%d "
-          "prefetch=%d turbo_ssd=%d spec=%s images=%d%s",
+          "prefetch=%d turbo_ssd=%d spec=%s h2d_gbps=%.1f images=%d%s",
           cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.ram_ranks, cfg.ssd_ranks, cfg.dyn_slots, cfg.lookahead_k, cfg.prefetch ? 1 : 0, cfg.turbo_ssd ? 1 : 0,
-          cfg.spec_run ? "mtp" : "off", cfg.vision ? 1 : 0, cfg.vision ? (" vision=" + cfg.vision->backend()).c_str() : "");
+          cfg.spec_run ? "mtp" : "off", cfg.h2d_gbps, cfg.vision ? 1 : 0, cfg.vision ? (" vision=" + cfg.vision->backend()).c_str() : "");
     proto("READY %d stop", max_ctx);
 
     LineInput in;

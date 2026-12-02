@@ -284,4 +284,21 @@ inline TierPlan plan_tier(const TierHardware& hw, const TierRequestOpts& rq, con
     return p;
 }
 
+// --mtp-auto: does the MTP sidecar (the speculative drafter) pay on this card, so that it is worth its prefill chunks and its pool slots?  Measured rows (2026-12-02, plain vs MTP, greedy, real Ling-3.2-Air):
+//   RTX 5090, PCIe 5.0 x16, 32 GB, tier B: +11 % decode (short prompts 102 -> 113 tok/s, 4K 96 -> 104); RTX 3090, PCIe 4.0 x16 (24.4 GB/s measured), tier B: the controller sits at 1.00 tokens per verify,
+//   decode unchanged, prefill 947 against 1042 tok/s at 4K and 89 fewer slots; RTX 4090 (PCIe 4.0 x16): acceptance 0; RTX 5080 16 GB: -3.4 %; RTX 5060 Ti 16 GB (PCIe 4.0 x8): -3 %.
+// The tiers decode at the host-to-device link's speed (about 0.3 GB of expert slabs per token): a verify of several rows touches more distinct experts, so the drafter only wins when the link has the room, i.e.
+// on a PCIe 5.0 x16 class card (45-50 GB/s practical); with everything resident (tier A) and on unified memory there is no link to wait for.  Tier C reads the SSD: never.
+constexpr double kMtpAutoMinLinkGbps = 32.0;   // between PCIe 4.0 x16 (24.4 GB/s measured) and PCIe 5.0 x16 (45+ GB/s)
+inline bool mtp_auto_pays(TierMode mode, bool unified, double h2d_gbps, std::string* why = nullptr) {
+    auto say = [&](const char* s) { if (why) *why = s; };
+    if (unified) { say("unified memory: no link to wait for"); return true; }
+    if (mode == TierMode::A) { say("all experts resident: no link to wait for"); return true; }
+    if (mode == TierMode::C) { say("the SSD tier is slower than any drafter gain"); return false; }
+    if (h2d_gbps >= kMtpAutoMinLinkGbps) { say("the host-to-device link has room (>= 32 GB/s)"); return true; }
+    if (h2d_gbps <= 0.0) { say("the host-to-device link could not be measured"); return false; }
+    say("tier B over a link below 32 GB/s: the controller never finds a gain");
+    return false;
+}
+
 }  // namespace strata::ling32

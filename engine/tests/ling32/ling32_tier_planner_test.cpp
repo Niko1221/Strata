@@ -178,6 +178,18 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(rt.max_slab));
         CHECK(rt.total == f.section_bytes(4));
     }
+    {   // --mtp-auto: the measured rows (see mtp_auto_pays)
+        std::string why;
+        CHECK(mtp_auto_pays(TierMode::A, false, 0.0, &why) && !why.empty());           // everything resident: pays (5090 tier A, PRO 6000, Spark)
+        CHECK(mtp_auto_pays(TierMode::B, true, 0.0));                                  // unified memory (Mac, Spark, Strix): pays
+        CHECK(mtp_auto_pays(TierMode::B, false, 46.0, &why));                          // RTX 5090, PCIe 5.0 x16: +11 % decode
+        CHECK(mtp_auto_pays(TierMode::B, false, 32.0));                                // the threshold itself
+        CHECK(!mtp_auto_pays(TierMode::B, false, 24.4, &why) && !why.empty());         // RTX 3090 / 4090, PCIe 4.0 x16: 1.00 tokens per verify
+        CHECK(!mtp_auto_pays(TierMode::B, false, 12.0));                               // PCIe 3.0 x16 / 4.0 x8 (5060 Ti, 5080 16 GB): -3 %
+        CHECK(!mtp_auto_pays(TierMode::B, false, 0.0, &why) && !why.empty());          // link not measured: not loaded (--mtp forces it)
+        CHECK(!mtp_auto_pays(TierMode::C, false, 50.0));                               // SSD tier: never
+        CHECK(kMtpAutoMinLinkGbps > 24.4 && kMtpAutoMinLinkGbps < 45.0);
+    }
     std::printf(g_fail ? "FAILED (%d)\n" : "ling32_tier_planner_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

@@ -473,18 +473,24 @@ class Install(unittest.TestCase):
         _, w, says, _ = self.run_install(mtp="off")
         self.assertNotIn(ling32_family.MTP_CONFIG_KEY, w["cfg"])
         self.assertTrue(any(s == "ok MTP: off" for s in says))
-        _, w, says, mine = self.run_install(mtp_beside=True, vram_gb=96.0, ram=128)  # nothing said: on
+        _, w, says, mine = self.run_install(mtp_beside=True, vram_gb=96.0, ram=128)  # nothing said: auto (the engine decides at start; the file is in the set)
         self.assertEqual(w["cfg"][ling32_family.MTP_CONFIG_KEY], str(mine.parent / ling32_family.MTP_FILE))
-        self.assertTrue(any(s.startswith("ok MTP: on (Ling-3.2-Air-MTP.strata); licence MIT") for s in says))
+        self.assertEqual(w["cfg"][ling32_family.MTP_MODE_KEY], "auto")
+        self.assertEqual(w["cfg"][ling32_family.PLAN_TIER_KEY], "A")                      # the plan's tier, for an engine that cannot decide by itself
+        self.assertTrue(any(s.startswith("ok MTP: auto (the engine decides at start whether it pays here) (Ling-3.2-Air-MTP.strata); licence MIT") for s in says))
         _, w, says, mine = self.run_install(mtp="on", mtp_beside=True)
         cfg = w["cfg"]
         self.assertEqual(cfg[ling32_family.MTP_CONFIG_KEY], str(mine.parent / ling32_family.MTP_FILE))
+        self.assertEqual(cfg[ling32_family.MTP_MODE_KEY], "on")                          # forced: --mtp FILE
+        _, w, _, _ = self.run_install(mtp="auto", mtp_beside=True)
+        self.assertEqual(w["cfg"][ling32_family.MTP_MODE_KEY], "auto")
         for flag in ("--mtp", "--spec", "--spec-adaptive"):
             self.assertNotIn(flag, cfg["args"])                                  # Control reads --mtp <folder> as Flash-Next's draft layer: serve makes the flags
         self.assertTrue(any(s.startswith("ok MTP: on (Ling-3.2-Air-MTP.strata); licence MIT") for s in says))
         self.assertTrue(any("The MTP sidecar's licence: MIT. Derived from the MTP" in s and "ff099487" in s for s in says))
         _, w, says, _ = self.run_install(mtp="off", mtp_beside=True)
         self.assertNotIn(ling32_family.MTP_CONFIG_KEY, w["cfg"])
+        self.assertNotIn(ling32_family.MTP_MODE_KEY, w["cfg"])
 
     def test_with_the_default_on_nothing_said_means_every_tier(self):
         """The owner's rule (2026-12-01): MTP is ON by default in tier A, B and C when the sidecar is there; --mtp off turns it off."""
