@@ -474,7 +474,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (156)
+## Switches that go back to earlier behaviour (157)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -550,6 +550,7 @@ version made it the default.
 | `STRATA_L32_BIGSLOTS` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_L32_BUFFERED` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_L32_GATE_ROWS` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_L32_LAZY_KV` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_L32_MLA_EXPANDED` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_L32_MTP_FLOOR` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_L32_MTP_GROUPED` | on / off | NVIDIA and AMD | - | - |
@@ -564,7 +565,7 @@ version made it the default.
 | `STRATA_METAL_MTP_OVERLAP` | on / off | Mac | v0.2.16 | - |
 | `STRATA_METAL_MTP_Q8` | on / off | Mac | v0.2.16 | [MAC.md](MAC.md) |
 | `STRATA_METAL_WRAP_PLE` | on / off | Mac | v0.2.16 | - |
-| `STRATA_MLA_MMA` | on / off | NVIDIA and AMD | v0.2.24 | - |
+| `STRATA_MLA_MMA` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_MMVQ_A2` | number | Intel Arc | v0.2.16 | [INTEL.md](INTEL.md) |
 | `STRATA_MMVQ_IL` | on / off | NVIDIA and AMD | v0.2.16 | [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md), [OLDER_GPUS.md](OLDER_GPUS.md), [README.md](bench-results/2026-10-07-v100-decode-kernels/README.md) |
 | `STRATA_MMVQ_IL_SM80` | text | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md), [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
@@ -656,8 +657,8 @@ except the thinking default (off) and the memory tier (chosen for your computer 
 | `--vram-budget-gib / --ram-budget-gib / --turbo-ssd / --cpu-coexec` | passed to strata-ling32 only when given | engine-flag | opt-in |
 | `--map-experts` | maps the model file in place on a unified-memory PC that holds all of it (DGX Spark, Strix Halo): later starts take seconds | engine-flag | default |
 | `--tc 16 --tc-moe 128 --graph --mla-kernel simt` | the NVIDIA (CUDA) fast path, passed explicitly so a start never depends on an engine default that may move; the engine drops --tc-moe and --graph itself in tiers B and C. AMD and Mac engines get their own sets (the next entries) | engine-flag | default |
-| `STRATA_LING32_SOURCE` | a base URL that holds the Ling-3.2-Air files (the model is not published; nothing is built in) | env | opt-in |
-| `STRATA_LING32_SHOW` | 1 lists Ling-3.2-Air in the model list without a source or a file (the tests use it) | env | research |
+| `STRATA_LING32_SOURCE` | a base URL that holds the Ling-3.2-Air files (a model held as parts: parts+<base>; the model is not published; nothing is built in) | env | opt-in |
+| `STRATA_LING32_SHOW` | 1 lists Ling-3.2-Air in the model list without a source or a file (the tests use it); the release itself is the one word released in data/ling32-sources.json | env | research |
 | `--vision on/off/gpu/cpu` | pictures: on by default (the Vision shard Ling-3.2-Air-Vision.strata, 869 MB, is in the download set); off leaves the shard out; gpu / cpu name the picture encoder's device (the engine's --vision-device). A card of 24 GB or more reads on the card (about 1.6 GiB of its memory, freed when idle), a smaller one on the processor (about 1 GiB of RAM) | launcher-flag | default |
 | `--vision FILE` | the Vision shard the engine reads pictures with; setup writes it, serve takes it out when the engine does not say images=1 | engine-flag | default |
 | `--vision-device auto/cpu/gpu` | where the picture encoder runs (auto: the card from 24 GiB of device memory, the processor below); written only when --vision gpu/cpu is given | engine-flag | opt-in |

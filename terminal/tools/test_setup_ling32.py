@@ -322,6 +322,29 @@ class Fetch(unittest.TestCase):
         self.assertEqual(transfer.hf_auth_headers("https://b34733d1.r2.cloudflarestorage.com/strata-models/x?X-Amz-Signature=1", env), {})
         self.assertEqual(ling32_family.sources(env={ling32_family.SOURCE_ENV: "parts+ftp://nope"}, shipped=Path("nowhere.json")), [])
 
+    def test_a_link_that_refuses_head_with_403_downloads_with_a_ranged_get(self):
+        blob = (b"presigned" * 4000)[:30011]                           # the private R2 links are signed for GET: a HEAD answers 403
+        with tempfile.TemporaryDirectory() as d, self.tiny(blob):
+            served = Path(d) / "served"
+            served.mkdir()
+            (served / ling32_family.MODEL_FILE).write_bytes(blob)
+
+            class Q(http.server.SimpleHTTPRequestHandler):
+                def log_message(self, *a):
+                    pass
+
+                def do_HEAD(self):
+                    self.send_response(403)
+                    self.end_headers()
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Q, directory=str(served)))
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                with mock.patch.dict(os.environ, {ling32_family.SOURCE_ENV: f"http://127.0.0.1:{srv.server_address[1]}"}):
+                    dst = setup.ling32_fetch(ns(), ling32_family.MODEL_FILE, Path(d) / "models", False)
+                self.assertEqual(dst.read_bytes(), blob)
+            finally:
+                srv.shutdown()
+
     def test_a_wrong_hash_is_refused(self):
         blob = b"x" * 999
         with tempfile.TemporaryDirectory() as d, self.tiny(blob):

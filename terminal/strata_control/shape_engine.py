@@ -49,6 +49,7 @@ WORDS = {
     "ready": "Engine for {model} {version} ({backend}) is installed.",
     "updated": "Engine for {model} updated from {old} to {new}.",
     "not_in_feed": "The update feed has no engine for {model} for this computer.",
+    "kept": "The update feed has no newer engine for {model} for this computer; the installed engine {version} is used.",
     "start_failed": "The engine for {model} {version} was not installed because it did not start correctly ({why}). The Strata engine is unchanged.",
     "fetch_failed": "The engine for {model} could not be downloaded: {why}",
     "newer_failed": "A newer engine for {model} is available but could not be installed ({why}). Still using {have}.",
@@ -547,6 +548,14 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
         emit(str(exc) if getattr(exc, "refused_why", None) else WORDS["fetch_failed"].format(model=name, why=str(exc).rstrip(".")))
         return None
     if result["status"] == "none-for-this-pc":
+        if have:                                                      # the feed is readable but holds nothing for this shape / PC (a platform whose entry lands later): an engine that is installed
+            try:                                                      # and passes the version and binary check keeps running, with one line
+                kept = find(shape, components, full=False, title=title).exe
+            except ec.EngineMissing:
+                kept = None
+            if kept is not None:
+                emit(WORDS["kept"].format(model=name, version=have))
+                return kept
         emit(result["note"])
         return None
     if result.get("changed") or not quiet_when_current:

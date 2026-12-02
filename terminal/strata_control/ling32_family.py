@@ -70,13 +70,21 @@ VISION_DEVICES = ("auto", "cpu", "gpu")
 #: the file, resizes it, encodes it and expands the pad to its embeddings (and puts the newline after <|vision_end|> that the model's processor adds).
 IMAGE_PAD_ID, VISION_START_ID, VISION_END_ID = 157157, 157158, 157159
 BACKENDS = ("cuda", "hip", "metal")   # engine backends that exist: NVIDIA, AMD (HIP, Windows and Linux), Apple (Metal); no Intel (SYCL) engine yet
+#: THE Intel switch: False until L32-SYCL's engine package is in the feed.  False: an Intel PC gets "no Intel engine yet" (setup and launcher).  True: Intel is a normal backend of the
+#: family (setup installs the `ling32` engine component of backend `sycl`, the launcher says nothing against it).  The program's flags are ENGINE_FLAGS["sycl"] / MTP_ENGINE_FLAGS["sycl"] (to be
+#: confirmed by L32-SYCL).  The release switch of the model itself is a different word: data/ling32-sources.json "released".
+SYCL_ENGINE_SHIPPED = False
+
+
+def sycl_available() -> bool:
+    return bool(SYCL_ENGINE_SHIPPED)
 #: The fast-path arguments of each engine program (the launcher writes them into the run config).  CUDA: the tuned set of the P1 / P2 measurements.  HIP: the CUDA-tuned `--tc` / `--tc-moe` /
 #: `--mla-kernel` are not repeated (the engine's own choice for AMD is the measured one: P4 ran its goldens with no flags); `--graph` is the one that was checked on HIP.  Metal (`ling32-metal`):
 #: no tiers, no tuning flags, no pictures.
-ENGINE_FLAGS = {"cuda": ["--tc", "16", "--tc-moe", "128", "--graph", "--mla-kernel", "simt"], "hip": ["--graph"], "metal": []}
+ENGINE_FLAGS = {"cuda": ["--tc", "16", "--tc-moe", "128", "--graph", "--mla-kernel", "simt"], "hip": ["--graph"], "metal": [], "sycl": []}
 #: The engine flags that turn the MTP sidecar on, besides `--mtp FILE`: the same on every backend since the Metal program's command line was aligned (L32-METAL f9fbc1d186:
 #: `--version`, `--info FILE --kv` with mtp=1, `--spec mtp [--spec-adaptive]`; `--mtp FILE` alone only names the sidecar).  A Metal engine from before that commit takes `--spec-k K`.
-MTP_ENGINE_FLAGS = {"cuda": ["--spec", "mtp", "--spec-adaptive"], "hip": ["--spec", "mtp", "--spec-adaptive"], "metal": ["--spec", "mtp", "--spec-adaptive"]}
+MTP_ENGINE_FLAGS = {"cuda": ["--spec", "mtp", "--spec-adaptive"], "hip": ["--spec", "mtp", "--spec-adaptive"], "metal": ["--spec", "mtp", "--spec-adaptive"], "sycl": ["--spec", "mtp", "--spec-adaptive"]}
 #: AMD cards by gfx name: run in P4 (goldens, speed) / compiled only / anything else.  A Mac keeps the whole model in memory (about 84 GiB resident, P6: no tiers), so it is best on a 128 GB-class Mac (a recommendation, not a minimum).
 HIP_TESTED = ("gfx1151", "gfx1201")
 HIP_COMPILED = ("gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150")
@@ -183,10 +191,21 @@ def sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | No
         out += _normalise(env[SOURCE_ENV])
     try:
         data = json.loads((shipped or SOURCES_FILE).read_text(encoding="utf-8"))
-        out += _normalise(data.get("sources") if isinstance(data, dict) else data)
+        if isinstance(data, dict) and data.get("released") is True:        # THE release switch: the shipped sources count only when this one word is true
+            out += _normalise(data.get("sources"))
     except (OSError, ValueError):
         pass
     return out
+
+
+def released(shipped: Path | None = None) -> bool:
+    """Is Ling-3.2-Air released: the one switch in data/ling32-sources.json (`"released": true`).  Released: the model is in every model list and its shipped sources are used.  Not released: it is
+    listed only when a source is configured by hand (STRATA_LING32_SOURCE, the config key) or its files are on the disk, or with STRATA_LING32_SHOW=1 (tests)."""
+    try:
+        data = json.loads((shipped or SOURCES_FILE).read_text(encoding="utf-8"))
+        return isinstance(data, dict) and data.get("released") is True
+    except (OSError, ValueError):
+        return False
 
 
 def _normalise(item) -> list[dict]:

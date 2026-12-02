@@ -239,8 +239,8 @@ void moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_ba
                        const uint8_t* const* slab_ptrs, cudaStream_t s);
 void set_moe_max_code(int code);   // the largest S_K code among the routed experts (4, 5, 6 or 8): sizes the shared memory of the grouped-expert tiles
 void moe_tc_route(const MoeTcWork& w, const int* idx, int P, cudaStream_t s);
-void moe_tc_gu(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu, cudaStream_t s);
-void moe_tc_dn(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, cudaStream_t s);
+void moe_tc_gu(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu, cudaStream_t s, bool low_codes = false);   // low_codes: the layer has 2 / 3-bit experts (the MTP sidecar): AMD launches the two extra decoders
+void moe_tc_dn(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, cudaStream_t s, bool low_codes = false);
 // x[t] = (x[t] + ysh[t]) + sum_k w[t][k] * ye[t * top_k + k]   (ysh optional: the shared expert's output when it ran on a second stream)
 // moe_combine followed by the next layer's input rmsnorm (gamma, eps) into hout: bit-identical to the two kernels; D <= 4096
 void moe_combine_norm(float* x, const float* ye, const float* w, int N, int top_k, int D, cudaStream_t s, const float* ysh, const float* gamma, float eps, float* hout);

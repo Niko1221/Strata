@@ -57,10 +57,14 @@ def test_card_classes_with_plenty_of_ram():
     # 48 GB card + 128 GB RAM: tier B, nothing on the SSD
     b = p(48, 128)
     assert b["tier"] == "B" and b["ssd_gb"] == 0 and b["ram_gb"] > 20 and 0 < b["vram_ranks"] < 512
-    # 32 / 24 / 16 / 12 / 8 GB cards with 128 GB RAM: B, and the card holds fewer ranks the smaller it is
-    ranks = [p(v, 128)["vram_ranks"] for v in (48, 32, 24, 16, 12, 8)]
-    assert all(p(v, 128)["tier"] == "B" for v in (32, 24, 16, 12, 8))
-    assert ranks == sorted(ranks, reverse=True) and len(set(ranks)) == len(ranks)
+    # 32 / 24 / 16 / 12 / 8 GB cards with 128 GB RAM: B.  Up to 32.5 GiB of budget the engine's pool mode holds ONE LRU pool of expert slots on the card (0 hot ranks, every expert in
+    # RAM), and the pool is the smaller the smaller the card is
+    assert all(p(v, 128)["tier"] == "B" and p(v, 128)["vram_ranks"] == 0 and p(v, 128)["ram_ranks"] == 512 and p(v, 128)["pool_mode"] for v in (32, 24, 16, 12, 8))
+    slots = [p(v, 128)["dyn_slots"] for v in (32, 24, 16, 12, 8)]
+    assert slots == sorted(slots, reverse=True) and len(set(slots)) == len(slots)
+    assert p(48, 128)["vram_ranks"] > 0 and not p(48, 128)["pool_mode"]                     # above the pool limit the static prefix applies
+    # the engine ran 3701 slots on a 24 GB 3090 (0.1.72 package, the whole context's latent cache); the plan with the lazy cache is within 15 % above it
+    assert 3300 < p(23.3, 214, ctx=131072, vision=True, mtp=True)["dyn_slots"] < 4300
 
 
 def test_p2_results_numbers_for_the_real_file():
@@ -79,17 +83,17 @@ def test_p2_results_numbers_for_the_real_file():
 
 
 def test_ram_decides_between_b_and_c():
-    # a 24 GB card keeps 88 ranks of 512: the experts that miss it are about 63 GiB; 96 GB RAM holds them (B), 64 GB does not (C, 8 GB from the SSD), and less RAM reads more
-    assert p(24, 96)["tier"] == "B" and p(24, 64)["tier"] == "C" and 0 < p(24, 64)["ssd_gb"] < 10
-    assert p(32, 64)["tier"] == "B" and p(48, 64)["tier"] == "B" and p(48, 32)["tier"] == "C"
+    # a card up to 32 GB holds only the pool, so every expert (82 GB) must sit in RAM for tier B: 96 GB RAM holds them, 64 GB does not (C, the rest from the SSD), and less RAM reads more
+    assert p(24, 96)["tier"] == "B" and p(24, 64)["tier"] == "C" and 15 < p(24, 64)["ssd_gb"] < 30
+    assert p(32, 96)["tier"] == "B" and p(32, 64)["tier"] == "C" and p(48, 64)["tier"] == "B" and p(48, 32)["tier"] == "C"      # a 48 GB card keeps a hot prefix: 64 GB RAM is enough
     c32 = p(24, 32)
     c16 = p(24, 16)
     assert c32["tier"] == "C" and c16["tier"] == "C" and c32["ssd_gb"] < c16["ssd_gb"]
     # 8 GB card + 16 GB RAM and 8 GB card + 256 GB RAM
     assert p(8, 16)["tier"] == "C" and p(8, 256)["tier"] == "B"
-    # an 8 GB card keeps only a sliver of hot experts: the engine's fixed needs are about 5 GiB at chunk 256
+    # an 8 GB card keeps a small pool: the engine's fixed needs are about 4.5 GiB at chunk 256 in pool mode
     small = p(8, 64)
-    assert small["vram_ranks"] < 30 and small["vram_fixed"] / GIB > 4.5
+    assert small["vram_ranks"] == 0 and small["dyn_slots"] < 1000 and small["vram_fixed"] / GIB > 4.0
 
 
 def test_user_tier_and_budgets_are_honoured():
@@ -105,7 +109,7 @@ def test_user_tier_and_budgets_are_honoured():
     # budgets shrink what the plan may use
     wide = p(32, 128)
     narrow = p(32, 128, vram_budget_gib=12, ram_budget_gib=48)
-    assert narrow["vram_ranks"] < wide["vram_ranks"] and narrow["tier"] == "C" and narrow["ram_budget"] == 48 * GIB
+    assert narrow["dyn_slots"] < wide["dyn_slots"] and narrow["tier"] == "C" and narrow["ram_budget"] == 48 * GIB and narrow["vram_budget"] == 12 * GIB
     # a budget above the hardware is cut to the hardware, with a note
     over = p(16, 32, vram_budget_gib=200, ram_budget_gib=500)
     assert any("above what the card has free" in n for n in over["notes"]) and any("above the available RAM" in n for n in over["notes"])
@@ -114,9 +118,10 @@ def test_user_tier_and_budgets_are_honoured():
 
 
 def test_context_costs_little():
-    # the latent cache is 16 KiB a token: 128K is 2 GiB more than 8K minus 0.1, so the plan moves by a few ranks, not by tiers
+    # the latent cache is lazy in tier B / C (the plan counts 16384 rows and the cache grows): 8K and 128K plan almost the same, 8K a few pool slots more, never another tier
     a, b = p(24, 96, ctx=8192), p(24, 96, ctx=131072)
-    assert a["tier"] == b["tier"] == "B" and 0 < a["vram_ranks"] - b["vram_ranks"] < 25
+    assert a["tier"] == b["tier"] == "B" and 0 < a["dyn_slots"] - b["dyn_slots"] < 50 and a["kv_rows"] == 8192 and b["kv_rows"] == 16384
+    assert p(96, 128, ctx=131072)["kv_rows"] == 0                                  # tier A keeps the whole context up front
     assert F.DEFAULT_CONTEXT in F.CONTEXTS and max(F.CONTEXTS) == F.MAX_CONTEXT
 
 
@@ -194,11 +199,11 @@ def test_the_encoder_is_on_the_card_from_24_gib_and_on_the_cpu_below():
 def test_the_plan_with_pictures_gives_the_card_less_of_the_experts_and_the_engine_pin_does_not_move():
     off, on = p(24, 128), p(24, 128, vision=True)
     assert on["vision"]["device"] == "gpu" and on["vision"]["vram_mib"] == round(1.6 * 1024) and off["vision"]["on"] is False
-    assert on["vram_ranks"] < off["vram_ranks"] and off["vram_ranks"] - on["vram_ranks"] <= 10          # about 1.2 GiB = a few ranks, never a tier by itself
+    assert on["dyn_slots"] < off["dyn_slots"] and off["dyn_slots"] - on["dyn_slots"] <= 400 and on["tier"] == off["tier"]          # about 1.6 GiB = a few hundred pool slots, never a tier by itself
     assert on["vram_fixed"] - off["vram_fixed"] == F.VISION_WEIGHTS_BYTES + F.VISION_GPU_ACT_BYTES
     # below 24 GiB the encoder runs on the CPU: the card keeps its experts, the host memory pays about 1 GiB
     small_off, small_on = p(16, 128), p(16, 128, vision=True)
-    assert small_on["vision"]["device"] == "cpu" and small_on["vram_ranks"] == small_off["vram_ranks"]
+    assert small_on["vision"]["device"] == "cpu" and small_on["dyn_slots"] == small_off["dyn_slots"]
     assert small_on["host_fixed"] - small_off["host_fixed"] == F.VISION_CPU_HOST_BYTES
     # a 96 GB card still holds everything with the encoder; a card of 87 GiB (tier A from 86.3 GiB without it) needs 87.6 GiB with it
     assert p(96, 128, vision=True)["tier"] == "A"
@@ -238,7 +243,7 @@ def test_igpu_cap_replaces_the_carve_out_and_the_ram_floor_is_8_gib():
     assert F.plan(96, 31.6, gpu_cap_gib=63, ram_floor_gib=12, ctx=2400, chunk=1024)["ram_budget"] < a["ram_budget"]
     # a cap above the card changes nothing for the card part (min), explicit budgets win
     big = F.plan(24, 64, gpu_cap_gib=200, ctx=8192, chunk=256)
-    assert big["vram_budget"] == F.plan(24, 64, ctx=8192, chunk=256)["vram_budget"]
+    assert big["vram_budget"] == 24 * GIB - 600 * 2 ** 20 and F.plan(24, 64, ctx=8192, chunk=256)["vram_budget"] == 24 * GIB - 256 * 2 ** 20      # the iGPU path keeps the 600 MiB reserve, a discrete card in pool mode 256 MiB
     own = F.plan(96, 31.6, gpu_cap_gib=63, vram_budget_gib=54, ram_budget_gib=4, ctx=8192, chunk=256, tier="C")      # the earlier example: 54 GiB / 4 GiB
     assert own["vram_budget"] == 54 * GIB and own["ram_budget"] == 4 * GIB and own["dyn_slots"] == 710 and own["ring_slots"] == 88 and abs(own["vram_ranks"] - 277) <= 2
     # the card part and the ring must fit the cap less 4 GiB: a person's budget above it says so
@@ -272,7 +277,7 @@ def test_engine_chunk_rule_and_the_launchers_use_of_it():
     assert p(None, 121, unified=True)["chunk"] == 4096 and p(None, 121, unified=True)["tier"] == "A"
     # a card at the edge of A keeps the chunk it fits with (the engine's 4096 would push it into tier B)
     edge = p(88, 128)
-    assert edge["tier"] == "A" and edge["chunk"] == 1024
+    assert edge["tier"] == "A" and edge["chunk"] in (1024, 2048)                   # (a serve run keeps 32 logits rows, so a bigger chunk than the old estimate still fits; never the engine's 4096 here)
     # tiers B and C keep the small chunk: a bigger one would take hot ranks from the card and nothing measured says it pays there
     for v, r in ((32, 128), (48, 128), (24, 64), (8, 16)):
         got = p(v, r)
@@ -297,12 +302,16 @@ def test_the_plan_with_mtp_costs_the_card_some_ranks_in_every_tier_and_the_pin_d
     for v, r in ((24, 128), (32, 64), (16, 64)):
         off, on = p(v, r), p(v, r, mtp=True)
         assert on["mtp"]["on"] is True and off["mtp"]["on"] is False
-        assert on["vram_fixed"] - off["vram_fixed"] == F.mtp_bytes(32768, 4)
-        assert on["vram_ranks"] <= off["vram_ranks"]
+        # pool mode (every card here is up to 32.5 GiB): the sidecar's resident bytes and 200 MiB of buffers come out of the pool, its 0.77 GiB of experts are pool slots pinned in RAM
+        assert on["dyn_slots"] < off["dyn_slots"] and off["dyn_slots"] - on["dyn_slots"] < 400
+        assert on["host_fixed"] - off["host_fixed"] == F.MTP_EXPERT_BYTES
         assert on["tier"] == off["tier"] or on["tier"] in ("B", "C")
-    assert p(24, 128, mtp=True)["vram_ranks"] < p(24, 128)["vram_ranks"]                 # a 24 GB card gives up a few hot ranks for 1.4 GB
+    # the static layout (a card above 32.5 GiB, or the whole sidecar estimate in the fixed bytes): the edge test below
+    big_off, big_on = p(48, 128), p(48, 128, mtp=True)
+    assert big_on["vram_fixed"] - big_off["vram_fixed"] == F.mtp_bytes(32768, 4) and big_on["vram_ranks"] <= big_off["vram_ranks"]
+    assert p(24, 128, mtp=True)["dyn_slots"] < p(24, 128)["dyn_slots"]                   # a 24 GB card gives up a few pool slots for the sidecar
     assert p(96, 128, mtp=True)["tier"] == "A"
-    assert F.advise(96, 128)["plan"]["chunk"] == 4096 and F.advise(96, 128, mtp=True)["plan"]["chunk"] == 2048          # the launcher's plan (128K, pictures on): with the sidecar the engine's 4096 chunk no longer leaves every expert on the card, the half of it does
+    assert F.advise(96, 128)["plan"]["chunk"] == 4096 and F.advise(96, 128, mtp=True)["plan"]["chunk"] == 4096          # the launcher's plan (128K, pictures on): a serve run keeps 32 logits rows, so the engine's 4096 chunk still leaves every expert on the card with the sidecar
     # unified memory carries it too
     assert p(None, 121, unified=True, mtp=True)["tier"] == "A" and p(None, 121, unified=True, mtp=True)["mtp"]["vram_mib"] == round(F.mtp_bytes(32768, 4) / 2 ** 20)
     # the edge of tier A moves up by the sidecar (86.3 GiB without; the sidecar and its cache are about 1.4 GB)

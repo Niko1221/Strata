@@ -141,7 +141,8 @@ struct RunOpts {
     bool profile = false;               // --profile: GPU time per section
     int tc_min_n = 16;                  // --tc N (0 = off): trunk projections of batches of >= N tokens on the tensor cores (exact integer weights, group-scaled hi/lo activations)
     bool graph = true;                  // CUDA graph per step (--no-graph)
-    bool no_dual = false;               // --no-dual
+    bool no_dual = false;               // --no-dual (the single stream: the default of AMD with a tier store)
+    bool dual_force = false;            // --dual: the shared expert on a second stream (the default everywhere except AMD with a tier store)
     bool mla_hipx = false;              // --mla-hipx [--mla-hipx-slab N]: AMD expanded-form WMMA MLA kernel for prefill chunks (the default on gfx12; --no-mla-hipx: the absorbed kernel)
     bool no_hipx = false;
     int mla_hipx_slab = 2048;
@@ -204,6 +205,16 @@ struct RunOpts {
     bool hidden_decode = false;         // --hidden-decode (with --dump-hidden-jobs): the continuation rows go through the one-token decode path
     std::string hidden_jobs;            // --dump-hidden-jobs FILE --out DIR: for every {"id","prompt_ids"[,"cont_ids"]} line the sequence prompt ++ cont: DIR/<id>.hpre.f32 [n][D] (residual after the last layer), .hfin.f32 [n][D] (after the final norm), .ids.i32; no drafter needed
     std::string genjobs;                // --genjobs FILE: {"id","prompt_ids","gen"} per line: greedy / sampled continuation only (no teacher-forced pass), spec on or off
+    int logits_rows_opt = -1;           // --logits-rows N: rows of the engine's logits buffer (0 = a whole chunk; -1 = 32 for --serve / --genjobs, which ask for few rows, else a whole chunk: the teacher-forced modes dump every row)
+    int kv_init_opt = -1;               // --kv-init N: lazy latent KV, initial capacity in rows (0 = reserve the whole context up front; -1 = 16384 in tier B / C, the cache then grows with the conversation and the tier store gives pool slots back); STRATA_L32_LAZY_KV=0 also switches it off
+    int kv_plan_rows = 0;               // set by make_plan: the rows make_sizes counts for the latent cache (0 = o.ctx)
+    int kv_init_rows() const {
+        const char* e = std::getenv("STRATA_L32_LAZY_KV");
+        if (e && e[0] == '0') return 0;
+        const int n = kv_init_opt >= 0 ? kv_init_opt : 16384;
+        return n > 0 && n < ctx ? n : 0;
+    }
+    int logits_rows() const { return logits_rows_opt >= 0 ? logits_rows_opt : ((serve || !genjobs.empty()) ? 32 : 0); }
     int dist_n = 0, dist_len = 4;       // --dist-test N [--dist-len L]: N sampled continuations of the first prompt, histogram of the first L tokens
 };
 
@@ -346,9 +357,10 @@ TierSizes make_sizes(const Ling32File& f, const RunOpts& o) {
         int n_mla = 0;
         for (int il = 0; il < f.cfg().n_layers; ++il) n_mla += f.cfg().is_mla(il) ? 1 : 0;
         if (o.spec_mtp || !o.mtp_file.empty()) ++n_mla;
-        sz.latent_bytes = static_cast<uint64_t>(n_mla) * latent_layer_bytes(o.latent, o.ctx, f.cfg().kv_lora, f.cfg().rope);
+        sz.latent_bytes = static_cast<uint64_t>(n_mla) * latent_layer_bytes(o.latent, o.kv_plan_rows > 0 ? o.kv_plan_rows : o.ctx, f.cfg().kv_lora, f.cfg().rope);
     }
     sz.chunk = o.chunk;
+    sz.logits_rows = o.logits_rows() > 0 ? std::min(o.logits_rows(), o.chunk) : o.chunk;
     sz.vocab = f.cfg().V;
     sz.hidden = f.cfg().D;
     return sz;
@@ -360,8 +372,13 @@ bool make_plan(const Ling32File& f, const RunOpts& o, uint64_t vram_free, uint64
     TierHardware hw;
     hw.vram_bytes = vram_free;
     hw.ram_bytes = ram_avail;
-    plan = plan_tier(hw, make_request(o), rt, make_sizes(f, o));
+    // lazy latent KV: the planner counts the initial capacity only; a plan that keeps everything on the card (tier A: CUDA graphs capture the cache) is made again with the whole context
+    RunOpts po = o;
+    po.kv_plan_rows = o.kv_init_rows();
+    plan = plan_tier(hw, make_request(o), rt, make_sizes(f, po));
+    if (plan.ok && plan.mode == TierMode::A && po.kv_plan_rows > 0) { po.kv_plan_rows = 0; plan = plan_tier(hw, make_request(o), rt, make_sizes(f, po)); }
     if (!plan.ok) { err = plan.error; return false; }
+    plan.kv_rows = po.kv_plan_rows;
     if (o.force_vram_ranks >= 0 || o.force_ram_ranks >= 0 || o.force_dyn >= 0 || o.force_ring >= 0) {   // tests and experiments: choose the split by hand
         const int vr = o.force_vram_ranks >= 0 ? std::min(o.force_vram_ranks, rt.n_exp) : plan.vram_ranks;
         const int rr = o.force_ram_ranks >= 0 ? std::min(o.force_ram_ranks, rt.n_exp - vr) : (plan.mode == TierMode::C ? plan.ram_ranks : rt.n_exp - vr);
@@ -371,6 +388,7 @@ bool make_plan(const Ling32File& f, const RunOpts& o, uint64_t vram_free, uint64
         plan.ram_prefix_bytes = rt.bytes_of_ranks(vr + rr) - plan.vram_prefix_bytes;
         plan.ssd_bytes = rt.total - plan.vram_prefix_bytes - plan.ram_prefix_bytes;
         plan.mode = vr >= rt.n_exp ? TierMode::A : plan.ssd_bytes == 0 ? TierMode::B : TierMode::C;
+        if (plan.mode == TierMode::A) plan.kv_rows = 0;
         plan.lookahead_k = plan.mode == TierMode::A ? 0 : 4;
         plan.prefetch = plan.mode != TierMode::A && o.prefetch;
         if (o.prefetch_width < 0) plan.prefetch_width = 4;
@@ -754,6 +772,8 @@ int cmd_run(const RunOpts& o) {
     eo.clamp_after_silu = o.clamp_after;
     eo.max_ctx = o.ctx;
     eo.max_tokens = o.chunk;
+    eo.logits_rows = o.logits_rows();
+    if (tiered && plan.kv_rows > 0) eo.kv_init_ctx = plan.kv_rows;   // lazy latent KV (the plan counted only this)
     eo.lookahead = o.lookahead || o.coverage || (tiered && plan.prefetch);
     if (tiered) { eo.lookahead_ks = (o.lookahead || o.coverage) ? 3 : (plan.lookahead_k == 4 ? 2 : 1); eo.lookahead_stats = o.lookahead; }
     eo.lookahead_group_mask = !o.la_nomask;
@@ -761,7 +781,14 @@ int cmd_run(const RunOpts& o) {
     eo.profile = o.profile;
     eo.tc_min_n = o.tc_min_n;
     eo.cuda_graph = o.graph;
+#if defined(STRATA_USE_HIP)
+    // AMD with a tier store: the shared expert on a second stream costs four cross-stream event operations per MoE layer (about 300 per token); on the R9700 that is 30 % of the plain decode
+    // step (4K prompt, pool default: 30.4 tok/s with it, 39.5 without), the overlap with the host-side prepare() wait does not pay it back.  The single-stream order is also the reference arithmetic
+    // of --exact.  --dual brings the second stream back; the Windows iGPU keeps it until measured there.
+    eo.dual_stream = o.dual_force || (!o.no_dual && !(tiered && !igpu_zero_copy));
+#else
     eo.dual_stream = !o.no_dual;
+#endif
     eo.fuse_router = o.fuse_router;
     eo.kda_par = o.kda_par;
     eo.fuse_experts = o.fuse_experts;
@@ -1524,6 +1551,8 @@ int main(int argc, char** argv) {
         else if (a == "--gen") o.gen = std::atoi(nx().c_str());
         else if (a == "--ctx") o.ctx = std::atoi(nx().c_str());
         else if (a == "--chunk") o.chunk = std::atoi(nx().c_str());
+        else if (a == "--logits-rows") o.logits_rows_opt = std::atoi(nx().c_str());
+        else if (a == "--kv-init") o.kv_init_opt = std::atoi(nx().c_str());
         else if (a == "--device") o.device = std::atoi(nx().c_str());
         else if (a == "--topk") o.topk = std::atoi(nx().c_str());
         else if (a == "--act") o.act_q8 = nx() == "q8";
@@ -1543,6 +1572,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-s8-packed") o.s8_packed = false;
         else if (a == "--exact") { o.graph = false; o.tc_min_n = 0; o.tc_moe_min_n = 0; o.mla_kernel = 0; o.mla_prefill_kernel = 0; o.mla_expanded = false; o.no_dual = true; o.tc_mode = 0; o.fuse_router = false; o.kda_par = false; o.s8_packed = false; o.fuse_experts = false; o.pdl = false; }   // the reference configuration of P1: float GEMV, per-pair experts, original MLA kernel
         else if (a == "--no-dual") o.no_dual = true;
+        else if (a == "--dual") o.dual_force = true;
         else if (a == "--invariance") o.invariance = std::atoi(nx().c_str());
         else if (a == "--tc-mode") o.tc_mode = std::atoi(nx().c_str());
         else if (a == "--moe-q8") o.moe_q8 = true;
