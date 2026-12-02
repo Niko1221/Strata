@@ -231,6 +231,18 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 256;
         bytes = 56;
         return true;
+    case 34:   // TQ1_0: 256 values = fp16 scale + 52 bytes of base-3 digits
+        elems = 256;
+        bytes = 54;
+        return true;
+    case 35:   // TQ2_0: 256 values = fp16 scale + 64 bytes of 2-bit codes
+        elems = 256;
+        bytes = 66;
+        return true;
+    case 41:   // Q1_0: 128 values = fp16 scale + 16 bytes of 1-bit codes
+        elems = 128;
+        bytes = 18;
+        return true;
     case 43:   // F8_E4M3: one OCP FP8 value per byte (hy4-flash Engram table)
     case 24:   // I8: raw bytes (the FP8 PLE table of tools/ple_fp8_pack.py)
         elems = 1;
