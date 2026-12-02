@@ -95,7 +95,13 @@ def main(argv=None) -> int:
         if not a.rocm:
             ap.error("--rocm (or HIP_PATH) names the ROCm SDK for a HIP build")
         archs = [x for x in a.hip_archs.replace(",", ";").split(";") if x]
-        cfg = ["-DLING32_VENDORED_ZSTD=ON", "-DLING32_HIP=ON", f"-DLING32_HIP_ARCH={';'.join(archs)}", f"-DCMAKE_PREFIX_PATH={a.rocm}"]
+        rocm = Path(a.rocm)
+        for key in ("HIP_PATH", "ROCM_PATH"):                            # the SDK named on the command line decides, not another ROCm that is first on the PATH (a Python wheel's: its folder has no HIP CMake package)
+            os.environ[key] = str(rocm)
+        os.environ["PATH"] = str(rocm / "bin") + os.pathsep + str(rocm / "lib" / "llvm" / "bin") + os.pathsep + os.environ.get("PATH", "")
+        clang = next((c for c in (rocm / "lib" / "llvm" / "bin" / "amdclang++.exe", rocm / "lib" / "llvm" / "bin" / "clang++.exe") if c.is_file()), None)
+        cfg = ["-DLING32_VENDORED_ZSTD=ON", "-DLING32_HIP=ON", f"-DLING32_HIP_ARCH={';'.join(archs)}", f"-DCMAKE_PREFIX_PATH={rocm.as_posix()}",
+               f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={rocm.as_posix()}"] + ([f"-DCMAKE_HIP_COMPILER={clang.as_posix()}"] if clang else [])
         arch_args = [item for x in archs for item in ("--arch", x)]
         driver_args = []
         build_id = f"release-{a.version}-ling32-win-hip"
