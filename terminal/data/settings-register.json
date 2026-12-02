@@ -54166,6 +54166,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ROUTE_PUBLISH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 2646,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "pancake: router top-10 and the doorbell publish in one launch (verify window decode, 2..8 rows, 512 experts x top-10, the host-plan path); TEST_LEDGER.md T-009 (Strata-rdna3 50ec2ade3: 21.60 to 21.51 ms/window, identical output), T-317 (unsafe with expert deferral, absent here); not with STRATA_ROUTE_PRIOR, a ROUTE_RESIDENT margin, a device plan, --remote-expert-opt, STRATA_DOORBELL_STORE; refused with STRATA_VERIFY_DEVICE_HITS (untested); exact",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ROUTE_RESIDENT",
    "backends": [
     "cuda-hip"

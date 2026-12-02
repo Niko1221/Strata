@@ -2656,6 +2656,34 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
         const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
         bool sg_ready = false;
+        // pancake STRATA_ROUTE_PUBLISH=1 (opt-in; TEST_LEDGER.md T-009, T-317; nicejunjie/Strata-rdna3 50ec2ade3): the top-10
+        // and the doorbell publish in one launch (native_router_top10_publish_res: route_multi's rows, then the publish
+        // doorbell_publish_res makes below, which is then skipped).  Only where that publish is the one taken and nothing
+        // between the two rewrites the ids: not with STRATA_ROUTE_PRIOR, a STRATA_ROUTE_RESIDENT margin, a device plan,
+        // --remote-expert-opt or the pipelined windows' always-publish, STRATA_DOORBELL_STORE, nor (untested, refused with a
+        // log line) STRATA_VERIFY_DEVICE_HITS.  STRATA_ROUTE_TAIL_RENORM rewrites only the weights, which this publish
+        // does not carry.  Unset: the two launches as before.
+#if defined(STRATA_GPU_METAL)
+        constexpr bool rpub = false;   // (the Metal window records no CUDA router)
+#else
+        static const bool g_rpub = [] { const char* v = std::getenv("STRATA_ROUTE_PUBLISH"); return v != nullptr && v[0] == '1'; }();
+        const bool rpub_shape = g_rpub && dec_batch && n > 1 && n <= 8 && w_router != nullptr && native_router_enabled() &&
+                                NE == 512 && K == 10 && !ar_on() && !device_plan_ && remote_opt_ == nullptr && !always_publish_ &&
+                                std::getenv("STRATA_ROUTE_PRIOR") == nullptr && route_resident_cfg().margin <= 0.0f
+#if defined(STRATA_USE_HIP)
+                                && !g_doorbell_store
+#endif
+            ;
+        if (rpub_shape && dev_hits) {
+            static bool said = false;
+            if (!said) {
+                said = true;
+                std::fprintf(stderr, "strata verify: STRATA_ROUTE_PUBLISH is not taken with STRATA_VERIFY_DEVICE_HITS "
+                                     "(not tested together): the router and the publish stay two launches\n");
+            }
+        }
+        const bool rpub = rpub_shape && !dev_hits;
+#endif
         if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
             try {
                 if (w_sgi != nullptr)
@@ -2665,6 +2693,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!sg_ready)
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
+#if !defined(STRATA_GPU_METAL)
+                if (rpub)
+                    native_router_top10_publish_res(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, xm,
+                                                    hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr,
+                                                    (int) g.n_expert, (int64_t) n * N, m_x_ + tb * N, m_ids_ + tb * K,
+                                                    m_seq_, cs);
+                else
+#endif
                 native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else if (dec_batch && route_window_on()) {
@@ -2731,7 +2767,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (remote_opt_ || always_publish_)
                 doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
                                  m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
-            else {
+            else if (!rpub) {   // (STRATA_ROUTE_PUBLISH: the router's launch published already)
                 const int32_t* layer_res = hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr;
                 doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
                                      m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
