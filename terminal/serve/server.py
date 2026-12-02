@@ -321,7 +321,7 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
     logprob_span,
     openai_collect,
 )
-from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event,  # noqa: E402
+from serve.frontend import (CALL_END, CALL_START, EFFORT, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event,  # noqa: E402
                             Hy4OutputParser, InklingOutputParser, JsonOutputParser, OutputParser,
                             parser_for_template, anthropic_to_messages, anthropic_tools,
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
@@ -4454,6 +4454,8 @@ class Service(LoopGuardService):
         self.api_monitor = False
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
         self.request_trace = threading.local()
+        self.turn_log = None                             # item 73: path of the per-turn JSONL log (None: off)
+        self.turn_log_lock = threading.Lock()
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
@@ -5423,6 +5425,39 @@ class Service(LoopGuardService):
         finds none here gets inkling_dialect.DEFAULT_EFFORT (low, or STRATA_INKLING_EFFORT)."""
         return self.shared.get("reasoning_effort") or self.config_effort
 
+    def request_effort(self, req) -> str | None:
+        """The thinking level a request asks for, in the template's words (low, medium, xhigh, ...; None: thinking off
+        or a level this family does not know), else the server's default level (effort_default)."""
+        req = req if isinstance(req, dict) else {}
+        reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
+        ctk = req.get("chat_template_kwargs") if isinstance(req.get("chat_template_kwargs"), dict) else {}
+        output = req.get("output_config") if isinstance(req.get("output_config"), dict) else {}
+        for given in (req.get("reasoning_effort"), reasoning.get("effort"), ctk.get("reasoning_effort"),
+                      output.get("effort"), self.effort_default()):
+            if given is not None and given != "":
+                return EFFORT.get(str(given).strip().lower())
+        return None
+
+    def _write_turn_log(self, rec: dict, max_new, effort: str | None = None) -> None:
+        """Item 73: append one JSON line for a finished request to the "turn_log" file - the history record (numbers
+        only: no prompt, answer or tool text; the thinking tokens are its "reasoning_tokens") plus the reply cap, the
+        request's thinking level, `effort` (low, medium, ...; None: thinking off or a level the family does not know),
+        and the model.  A write error is said once and turns the log off; it never fails the request."""
+        path = self.turn_log
+        if not path:
+            return
+        line = dict(rec)
+        line["max_new"] = max_new
+        line["effort"] = effort
+        line["model"] = getattr(self, "model", None)
+        try:
+            text = json.dumps(line, separators=(",", ":"), default=str)
+            with self.turn_log_lock, open(path, "a", encoding="utf-8") as f:
+                f.write(text + "\n")
+        except (OSError, TypeError, ValueError) as e:
+            print(f"[strata] per-turn log off: {path}: {e}", flush=True)
+            self.turn_log = None
+
     def with_shared(self, req: dict, api: str) -> dict:
         """The request with the shared thinking level and max tokens filled in where it has none of its own."""
         s = self.shared
@@ -6227,6 +6262,7 @@ class Service(LoopGuardService):
              declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
+        asked_temperature = (sampling or {}).get("temperature")   # (the turn log: what the request itself sent, or None)
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
         # apps; the request's own fields win over all of them
         # #3354: when MTP drafting is active (has_mtp) and the request does not explicitly ask for sampling, a family whose engine drafts only
@@ -7092,6 +7128,8 @@ class Service(LoopGuardService):
                                 "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
                                 "gen": getattr(self.engine, "gen", None),       # #4636: the engine process this record is from
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
+                                "reasoning_tokens": thinking_n,         # (the status page and the turn log read it)
+                                "temperature": asked_temperature,       # A21: None when the request sends none
                                 "first_engine_token_s": first_engine_token_s,
                                 # the request's whole prompt, and the tokens read of it (None: an older engine)
                                 "prompt_total": len(ids), "prompt_read": last.get("prompt_read"),
@@ -7106,6 +7144,8 @@ class Service(LoopGuardService):
                                 # #457: the speculative drafts from the DONE line (None: the engine did not say)
                                 "drafts_offered": last.get("drafts_offered"),
                                 "drafts_accepted": last.get("drafts_accepted")})
+                            self._write_turn_log(self.history[-1], max_new,
+                                                 self.request_effort(sampling) if thinking else None)
                             if not admission_rejected:                  # #3040: a refused admission did no work
                                 t = self.totals
                                 t["requests"] += 1
@@ -10407,6 +10447,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if isinstance(rs, bool) or not isinstance(rs, int) or rs < 0:
         raise SystemExit(f"[strata] config \"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not {rs!r}")
     svc.repeat_stop_tokens = rs
+    tl = os.environ.get("STRATA_TURN_LOG") or cfg.get("turn_log")   # item 73: one JSON line per request, no text
+    if tl:
+        if not isinstance(tl, str):
+            raise SystemExit(f"[strata] config \"turn_log\" must be a file path, not {tl!r}")
+        svc.turn_log = os.path.abspath(os.path.expanduser(tl))
+        print(f"[strata] per-turn log: {svc.turn_log} (numbers only, no prompt or answer text)", flush=True)
     svc.reasoning_budget_grace = budget_grace_setting(cfg)   # Maya #613 (opt-in; Maya uses 512)
     if svc.reasoning_budget_grace:
         print(f"[strata] thinking budget: closed at a sentence or line end, at most {svc.reasoning_budget_grace} tokens "
