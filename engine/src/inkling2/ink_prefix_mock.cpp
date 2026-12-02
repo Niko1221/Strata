@@ -111,6 +111,7 @@ public:
         const char* id = std::getenv("INK_TEST_IDENTITY");
         return std::string("mock;") + (id ? id : "v1");
     }
+    bool can_park() const override { return !std::getenv("INK_TEST_NO_PARK"); }
     std::unique_ptr<ink2::InkBackend::ParkedState> park_slot(int s, int n) override {
         if (std::getenv("INK_TEST_NO_PARK") || n <= 0 || static_cast<int>(prompt[s].prefix.size()) != n || static_cast<int>(global[s].size()) < n) return nullptr;
         auto p = std::make_unique<MockParked>();
