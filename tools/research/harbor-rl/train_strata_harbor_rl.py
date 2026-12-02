@@ -62,31 +62,84 @@ class LoraAdapterState:
         n_in: int = 6144,
         n_out: int = 2560,
         seed: int = 42,
+        subspace_dim: int = 0,
     ) -> None:
         self.n_layers_total = int(n_layers_total)
         self.rank = int(rank)
         self.alpha = float(alpha if alpha is not None else rank)
         self.n_in = int(n_in)
         self.n_out = int(n_out)
+        self.subspace_dim = int(subspace_dim)
         self.layers = list(range(max(0, self.n_layers_total - int(adapt_last_n)), self.n_layers_total))
 
         rng = np.random.default_rng(seed)
         scale = 1.0 / math.sqrt(self.n_in)
         self.A: dict[int, np.ndarray] = {}
         self.B: dict[int, np.ndarray] = {}
+        self._base_B: dict[int, np.ndarray] = {}
+        self._P: dict[int, np.ndarray] = {}
         for l in self.layers:
             self.A[l] = (rng.standard_normal((self.rank, self.n_in)) * scale).astype(np.float32)
             self.B[l] = np.zeros((self.n_out, self.rank), dtype=np.float32)
+            self._base_B[l] = np.zeros((self.n_out, self.rank), dtype=np.float32)
+
+        self.theta = np.zeros((self.subspace_dim,), dtype=np.float32) if self.subspace_dim > 0 else np.zeros((0,), dtype=np.float32)
+        self._subspace_block = 0
+        self._subspace_seed = int(seed)
+        if self.subspace_dim > 0:
+            self._init_subspace(self._subspace_seed + 9973)
+
+    def _init_subspace(self, p_seed: int) -> None:
+        # Fixed orthonormal-scaled basis P_l so E[||P_l @ theta||_F^2] == ||theta||_2^2 / n_layers
+        p_rng = np.random.default_rng(int(p_seed))
+        flat = self.n_out * self.rank
+        p_scale = 1.0 / math.sqrt(flat * len(self.layers))
+        for l in self.layers:
+            self._P[l] = (p_rng.standard_normal((flat, self.subspace_dim)) * p_scale).astype(np.float32)
+
+    def refresh_subspace(self) -> int:
+        """Fold current delta into _base_B and draw a fresh orthogonal-scaled subspace basis."""
+        if self.subspace_dim <= 0:
+            return self._subspace_block
+        for l in self.layers:
+            self._base_B[l] = self.B[l].copy()
+        self.theta.fill(0.0)
+        self._subspace_block += 1
+        self._init_subspace(self._subspace_seed + 9973 + self._subspace_block * 1009)
+        return self._subspace_block
 
     @property
     def n_trainable_params(self) -> int:
+        if self.subspace_dim > 0:
+            return self.subspace_dim
         return sum(b.size for b in self.B.values())
+
+    def _sync_B_from_theta(self) -> None:
+        if self.subspace_dim <= 0:
+            return
+        for l in self.layers:
+            delta = (self._P[l] @ self.theta).reshape((self.n_out, self.rank))
+            self.B[l] = (self._base_B[l] + delta).astype(np.float32)
 
     def param_norm(self) -> float:
         return float(math.sqrt(sum(float(np.sum(b * b)) for b in self.B.values())))
 
+    def expected_dy_rms(self) -> float:
+        """Expected per-layer output perturbation RMS for unit-RMS activations."""
+        vals = []
+        s = self.alpha / max(1, self.rank)
+        for l in self.layers:
+            ba_frob = float(np.linalg.norm(self.B[l] @ self.A[l])) * s
+            vals.append(ba_frob / math.sqrt(self.n_out))
+        return sum(vals) / max(1, len(vals))
+
     def perturb_inplace(self, seed: int, scale: float) -> None:
         rng = np.random.default_rng(int(seed))
+        if self.subspace_dim > 0:
+            z = rng.standard_normal(self.theta.shape).astype(np.float32)
+            self.theta += np.float32(scale) * z
+            self._sync_B_from_theta()
+            return
         for l in self.layers:
             z = rng.standard_normal(self.B[l].shape).astype(np.float32)
             self.B[l] += np.float32(scale) * z
@@ -147,6 +200,76 @@ class LoraAdapterState:
                     f.write(b"\x00" * (ALIGNMENT - rem))
         tmp.replace(path)
 
+    def load_gguf(self, path: Path) -> None:
+        """Load FP32 LoRA A/B weights and alpha from an existing GGUF v3 adapter."""
+        data = Path(path).read_bytes()
+        if data[:4] != GGUF_MAGIC:
+            raise ValueError(f"Not a GGUF file: {path}")
+        pos = 4
+        version, n_tensors, n_kvs = struct.unpack_from("<IQQ", data, pos)
+        pos += 20
+        if version != GGUF_VERSION:
+            raise ValueError(f"Unsupported GGUF version {version} in {path}")
+
+        def read_str(p: int) -> tuple[str, int]:
+            (length,) = struct.unpack_from("<Q", data, p)
+            p += 8
+            return data[p : p + length].decode("utf-8"), p + length
+
+        scalar_sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+        for _ in range(n_kvs):
+            key, pos = read_str(pos)
+            (vtype,) = struct.unpack_from("<I", data, pos)
+            pos += 4
+            if vtype == GGUF_TYPE_STRING:
+                _, pos = read_str(pos)
+            elif vtype == GGUF_TYPE_FLOAT32:
+                (fval,) = struct.unpack_from("<f", data, pos)
+                pos += 4
+                if key == "adapter.lora.alpha":
+                    self.alpha = float(fval)
+            elif vtype in scalar_sizes:
+                pos += scalar_sizes[vtype]
+            else:
+                raise ValueError(f"Unsupported GGUF KV type {vtype} for key {key} in {path}")
+
+        infos: list[tuple[str, tuple[int, ...], int, int]] = []
+        for _ in range(n_tensors):
+            name, pos = read_str(pos)
+            (ndims,) = struct.unpack_from("<I", data, pos)
+            pos += 4
+            dims = struct.unpack_from(f"<{ndims}Q", data, pos)
+            pos += 8 * ndims
+            ttype, offset = struct.unpack_from("<IQ", data, pos)
+            pos += 12
+            infos.append((name, dims, ttype, offset))
+
+        data_start = (pos + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
+        loaded: dict[str, np.ndarray] = {}
+        for name, dims, ttype, offset in infos:
+            if ttype != GGML_TYPE_F32 or len(dims) != 2:
+                raise ValueError(f"Expected 2D F32 tensor for {name}, got type={ttype} dims={dims}")
+            ne0, ne1 = int(dims[0]), int(dims[1])
+            nbytes = ne0 * ne1 * 4
+            arr = np.frombuffer(data, dtype=np.float32, count=ne0 * ne1, offset=data_start + offset)
+            loaded[name] = arr.reshape((ne1, ne0)).copy()
+
+        for l in self.layers:
+            base = self._tensor_base(l)
+            ka, kb = f"{base}.lora_a", f"{base}.lora_b"
+            if ka not in loaded or kb not in loaded:
+                raise ValueError(f"Missing LoRA tensors {ka}/{kb} in {path}")
+            if loaded[ka].shape != self.A[l].shape or loaded[kb].shape != self.B[l].shape:
+                raise ValueError(
+                    f"Shape mismatch at layer {l}: got A={loaded[ka].shape} B={loaded[kb].shape}, "
+                    f"expected A={self.A[l].shape} B={self.B[l].shape}"
+                )
+            self.A[l] = loaded[ka]
+            self.B[l] = loaded[kb]
+            self._base_B[l] = loaded[kb].copy()
+        if self.subspace_dim > 0:
+            self.theta.fill(0.0)
+
 
 # ---------------------------- RL Objective & Advantages ----------------------------
 
@@ -161,29 +284,65 @@ def group_advantages(rewards: list[float]) -> list[float]:
     return [(r - mean_r) / (std_r + 1e-8) for r in rewards]
 
 
+W_TOOL_EFFICIENCY = 0.3
+TOOL_BUDGET = 15.0
+
+
+def tool_efficiency(n_tool_calls: int | None, tool_budget: float = TOOL_BUDGET) -> float | None:
+    """Official TRL async_grpo_harbor.py efficiency: clip(1 - n/TOOL_BUDGET, 0, 1)."""
+    if n_tool_calls is None or tool_budget <= 0:
+        return None
+    return max(0.0, min(1.0, 1.0 - float(n_tool_calls) / float(tool_budget)))
+
+
+def harbor_reward(
+    correctness: float | None,
+    n_tool_calls: int | None,
+    *,
+    w_eff: float = W_TOOL_EFFICIENCY,
+    tool_budget: float = TOOL_BUDGET,
+) -> float | None:
+    """Official TRL async_grpo_harbor.py reward: None if unscorable; adds w_eff * eff only if correctness >= 1.0."""
+    if correctness is None:
+        return None
+    reward = float(correctness)
+    eff = tool_efficiency(n_tool_calls, tool_budget=tool_budget)
+    if eff is not None and reward >= 1.0:
+        reward += float(w_eff) * eff
+    return reward
+
+
 def compute_episode_advantages(
-    verifier_rewards: list[float],
+    verifier_rewards: list[float | None],
     turn_counts: list[int],
     *,
     mode: str = "hybrid",
-    w_eff: float = 0.1,
-) -> tuple[list[float], list[float], str]:
-    """Return (advantages, shaped_rewards, mode_used)."""
-    shaped: list[float] = []
-    for vr, n_turns in zip(verifier_rewards, turn_counts):
-        eff = (w_eff / (1.0 + max(1, int(n_turns)) / 4.0)) if vr > 0.0 else 0.0
-        shaped.append(float(vr) + eff)
+    w_eff: float = W_TOOL_EFFICIENCY,
+    tool_budget: float = TOOL_BUDGET,
+) -> tuple[list[float], list[float | None], str]:
+    """Return (advantages, shaped_rewards, mode_used), excluding None (unscorable) rollouts from baseline."""
+    shaped: list[float | None] = [
+        harbor_reward(vr, n_turns, w_eff=w_eff, tool_budget=tool_budget)
+        for vr, n_turns in zip(verifier_rewards, turn_counts)
+    ]
+    valid_idx = [i for i, r in enumerate(shaped) if r is not None]
+    if not valid_idx:
+        return [0.0 for _ in verifier_rewards], shaped, "no_signal"
 
     if mode == "rft":
-        advs = [1.0 if vr > 0.0 else 0.0 for vr in verifier_rewards]
+        advs = [1.0 if (vr is not None and vr >= 1.0) else 0.0 for vr in verifier_rewards]
         return advs, shaped, "rft"
 
-    advs = group_advantages(shaped)
+    valid_rewards = [float(shaped[i]) for i in valid_idx]
+    valid_advs = group_advantages(valid_rewards)
+    advs = [0.0 for _ in verifier_rewards]
+    for i, a in zip(valid_idx, valid_advs):
+        advs[i] = a
     if any(abs(a) > 1e-6 for a in advs):
         return advs, shaped, "grpo"
 
-    if mode == "hybrid" and any(vr > 0.0 for vr in verifier_rewards):
-        return [1.0 if vr > 0.0 else 0.0 for vr in verifier_rewards], shaped, "rft_fallback"
+    if mode == "hybrid" and any(vr is not None and vr >= 1.0 for vr in verifier_rewards):
+        return [1.0 if (vr is not None and vr >= 1.0) else 0.0 for vr in verifier_rewards], shaped, "rft_fallback"
 
     return [0.0 for _ in verifier_rewards], shaped, "no_signal"
 
@@ -276,8 +435,9 @@ class EpisodeTrace:
     """One Harbor rollout's scoreable turns + verifier reward."""
 
     task_name: str
-    reward: float
+    reward: float | None
     turns: list[tuple[list[int], int]]  # list of (full_token_ids, from_pos)
+    n_raw_turns: int
     n_trainable_tokens: int
     wall_s: float
     error: str | None = None
@@ -312,10 +472,15 @@ def extract_episode_turns(
         # Keep first turn (initial plan/tool call) + most recent turns (final edits & finish)
         turns_out = [turns_out[0]] + turns_out[-(max_score_turns - 1) :]
 
+    raw_reward = getattr(result, "reward", None)
+    reward = float(raw_reward) if raw_reward is not None else None
+    n_raw_turns = int(getattr(result, "n_turns", 0) or len(raw_turns))
+
     return EpisodeTrace(
         task_name=str(getattr(result, "task_name", "unknown")),
-        reward=float(getattr(result, "reward", 0.0) or 0.0),
+        reward=reward,
         turns=turns_out,
+        n_raw_turns=n_raw_turns,
         n_trainable_tokens=trainable_toks,
         wall_s=float(getattr(result, "wall_s", 0.0) or 0.0),
         error=getattr(result, "error", None),
@@ -356,6 +521,10 @@ def build_managed_config(
     cfg.pop("api_key", None)
     cfg.pop("parallel", None)
     cfg.pop("reasoning_budget_tokens", None)
+    # Allow Codex/agent harnesses to receive a tool-error reply on undeclared tool names (e.g.
+    # hallucinated `write`/`apply_patch`) instead of returning raw XML as plain text and aborting.
+    cfg["undeclared_tool_calls"] = "call"
+    cfg["tool_call_recovery"] = True
     if reasoning_effort:
         cfg["reasoning_effort"] = reasoning_effort
 
@@ -364,7 +533,12 @@ def build_managed_config(
     i = 0
     while i < len(raw):
         a = raw[i]
-        if a in ("--batch", "--max-context", "--lora", "--conversation-cache-mib"):
+        if a in ("--batch", "--batch-groups", "--lookup-chain", "--max-context", "--lora", "--conversation-cache-mib", "--layer-split"):
+            i += 2
+            continue
+        if a == "--kv-resident" and i + 1 < len(raw):
+            kv_res = min(int(raw[i + 1]), int(max_context))
+            args += ["--kv-resident", str(kv_res)]
             i += 2
             continue
         if a == "--batch-mtp":
@@ -372,6 +546,11 @@ def build_managed_config(
             continue
         args.append(a)
         i += 1
+    # SCORE requires single-GPU prefill (no --layer-split); on 2-GPU hosts use --peer-device 1
+    # so GPU 1 serves as an NVLink/PCIe peer expert-cache tier while keeping score=1 enabled.
+    gpu_cfg = cfg.get("gpu")
+    if isinstance(gpu_cfg, list) and len(gpu_cfg) >= 2 and "--peer-device" not in args:
+        args += ["--peer-device", "1", "--peer-reserve-mib", "1024"]
     args += [
         "--max-context",
         str(max_context),
@@ -455,14 +634,21 @@ def stop_strata_server(proc: subprocess.Popen[bytes] | None) -> None:
 # ---------------------------- Unit Self-Checks ----------------------------
 
 def run_unit_checks() -> None:
-    # 1. Hybrid advantage fallback: mixed -> grpo, all-pass equal -> rft_fallback, all-fail -> no_signal
+    # 1. Official TRL harbor_reward & hybrid advantage fallback
+    assert harbor_reward(None, 3) is None
+    assert harbor_reward(0.5, 3) == 0.5  # no efficiency bonus below 1.0
+    assert abs((harbor_reward(1.0, 3) or 0.0) - (1.0 + 0.3 * (1.0 - 3.0 / 15.0))) < 1e-9
+
     adv_mix, _, m_mix = compute_episode_advantages([1.0, 0.0], [2, 3], mode="hybrid")
     assert m_mix == "grpo" and adv_mix[0] > 0 > adv_mix[1]
 
-    adv_eff, _, m_eff = compute_episode_advantages([1.0, 1.0], [2, 6], mode="hybrid", w_eff=0.1)
+    adv_none, _, m_none = compute_episode_advantages([1.0, 0.0, None], [2, 3, 0], mode="hybrid")
+    assert m_none == "grpo" and adv_none[0] > 0 > adv_none[1] and adv_none[2] == 0.0
+
+    adv_eff, _, m_eff = compute_episode_advantages([1.0, 1.0], [2, 6], mode="hybrid", w_eff=0.3)
     assert m_eff == "grpo" and adv_eff[0] > 0 > adv_eff[1]
 
-    adv_eq, _, m_eq = compute_episode_advantages([1.0, 1.0], [2, 2], mode="hybrid", w_eff=0.1)
+    adv_eq, _, m_eq = compute_episode_advantages([1.0, 1.0], [2, 2], mode="hybrid", w_eff=0.3)
     assert m_eq == "rft_fallback" and adv_eq == [1.0, 1.0]
 
     adv_fail, _, m_fail = compute_episode_advantages([0.0, 0.0], [2, 4], mode="hybrid")
@@ -482,11 +668,33 @@ def run_unit_checks() -> None:
     lora.perturb_inplace(777, -1e-3)
     assert lora.param_norm() < 1e-9
 
+    # 3b. Subspace-MeZO perturb + exact undo + expected_dy_rms + subspace refresh
+    slora = LoraAdapterState(n_layers_total=48, adapt_last_n=4, rank=4, seed=42, subspace_dim=256)
+    assert slora.n_trainable_params == 256
+    slora.perturb_inplace(111, 2e-2)
+    assert slora.param_norm() > 0.1 and slora.expected_dy_rms() > 1e-3
+    b_before_ref = {l: slora.B[l].copy() for l in slora.layers}
+    blk = slora.refresh_subspace()
+    assert blk == 1 and float(np.linalg.norm(slora.theta)) == 0.0
+    for l in slora.layers:
+        assert np.array_equal(slora.B[l], b_before_ref[l])
+    slora.perturb_inplace(222, 1e-2)
+    slora.perturb_inplace(222, -1e-2)
+    for l in slora.layers:
+        assert float(np.max(np.abs(slora.B[l] - b_before_ref[l]))) < 1e-6
+
     import tempfile
     with tempfile.TemporaryDirectory() as td:
         p = Path(td) / "a.gguf"
+        lora.perturb_inplace(888, 2.5e-3)
         lora.write_gguf(p)
         assert p.read_bytes()[:4] == GGUF_MAGIC
+        lora2 = LoraAdapterState(n_layers_total=48, adapt_last_n=4, rank=4, seed=999)
+        lora2.load_gguf(p)
+        assert abs(lora2.alpha - lora.alpha) < 1e-6
+        for l in lora.layers:
+            assert np.array_equal(lora2.A[l], lora.A[l])
+            assert np.array_equal(lora2.B[l], lora.B[l])
 
     # 4. Episode extraction
     class FakeTurn:
@@ -513,38 +721,44 @@ def run_unit_checks() -> None:
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Strata + OpenEnv + Harbor Closed-Loop RL Trainer")
     ap.add_argument("--check-unit", action="store_true")
-    ap.add_argument("--dataset", required=True, help="Path to local Harbor tasks directory")
+    ap.add_argument("--dataset", default="/home/ubuntu/work/codex-harbor-rl/datasets/termgrade-codex")
     ap.add_argument("--task-indices", default="", help="Comma-separated task indices, e.g. 0,1,2")
     ap.add_argument("--harness", default="codex")
     ap.add_argument("--sandbox", default="docker")
     ap.add_argument("--steps", type=int, default=3)
     ap.add_argument("--group-size", type=int, default=2)
     ap.add_argument("--mode", choices=("hybrid", "grpo", "rft"), default="hybrid")
-    ap.add_argument("--w-eff", type=float, default=0.1)
+    ap.add_argument("--w-eff", type=float, default=W_TOOL_EFFICIENCY)
+    ap.add_argument("--tool-budget", type=float, default=TOOL_BUDGET)
     ap.add_argument("--max-score-turns", type=int, default=4, help="Max turns scored per rollout to bound ZO cost")
     ap.add_argument("--strata-url", default="", help="Attach to an existing Strata server URL instead of launching one")
-    ap.add_argument("--base-config", required=True, help="Path to base Strata server JSON config")
-    ap.add_argument("--strata-exe", default=str(Path(__file__).resolve().parents[3] / "build" / "strata"), help="Path to strata engine binary")
-    ap.add_argument("--strata-python", default=sys.executable, help="Python executable for serve.server")
-    ap.add_argument("--strata-terminal", default=str(Path(__file__).resolve().parents[3] / "terminal"), help="Path to Strata terminal/ directory")
+    ap.add_argument("--base-config", default="/home/ubuntu/ai/Strata/strata-iq3_xxs.json")
+    ap.add_argument("--strata-exe", default="/home/ubuntu/work/Strata-lora-hip/build-hip/strata")
+    ap.add_argument("--strata-python", default="/home/ubuntu/ai/Strata/.venv/bin/python")
+    ap.add_argument("--strata-terminal", default="/home/ubuntu/work/Strata-lora-hip/terminal")
     ap.add_argument("--model", default="qwen3.8-flash-next-iq3_xxs")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8091)
     ap.add_argument("--capture-port", type=int, default=8109)
     ap.add_argument("--advertise-host", default="172.17.0.1", help="Docker-bridge IP reachable from sandboxes")
     ap.add_argument("--max-context", type=int, default=32768)
+    ap.add_argument("--max-output-tokens", type=int, default=16384, help="OpenEnv CaptureServer completion cap (was 8192)")
     ap.add_argument("--frontier-mib", type=int, default=4096)
     ap.add_argument("--frontier", default="auto")
     ap.add_argument("--reasoning-effort", default="none", help="Strata default reasoning_effort (e.g. none, low, medium, high)")
     ap.add_argument("--adapt-layers", type=int, default=4)
     ap.add_argument("--rank", type=int, default=4)
-    ap.add_argument("--zo-dirs", type=int, default=1)
-    ap.add_argument("--zo-eps", type=float, default=5e-3)
-    ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--subspace-dim", type=int, default=256, help="Subspace-MeZO dimension (0 = full B matrix)")
+    ap.add_argument("--refresh-subspace-every", type=int, default=40, help="Rotate subspace basis every K accepted updates (0 = off)")
+    ap.add_argument("--docker-prune-every", type=int, default=25, help="Prune stale Harbor Docker task images/build cache every N steps (0 = off)")
+    ap.add_argument("--init-adapter", default="", help="Optional existing GGUF LoRA path to resume training from")
+    ap.add_argument("--zo-dirs", type=int, default=4)
+    ap.add_argument("--zo-eps", type=float, default=2e-2)
+    ap.add_argument("--lr", type=float, default=2e-2, help="Normalized per-step RMS update scale in theta/B space")
     ap.add_argument("--max-grad", type=float, default=2.0)
-    ap.add_argument("--kl-beta", type=float, default=0.02)
+    ap.add_argument("--kl-beta", type=float, default=0.05)
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--work-dir", default="./harbor-rl-run", help="Output directory for checkpoints, metrics, and trials")
+    ap.add_argument("--work-dir", default="/home/ubuntu/work/Strata-lora-hip/harbor-rl-run")
     return ap.parse_args()
 
 
@@ -581,7 +795,12 @@ def main() -> None:
         rank=args.rank,
         alpha=float(args.rank),
         seed=args.seed,
+        subspace_dim=args.subspace_dim,
     )
+    if args.init_adapter:
+        init_path = Path(args.init_adapter).expanduser().resolve()
+        lora.load_gguf(init_path)
+        print(f"[init] Resumed LoRA state from {init_path} (|B|={lora.param_norm():.5f}, alpha={lora.alpha})", flush=True)
     lora.write_gguf(live_gguf)
     print(
         f"[init] Harbor Closed-Loop RL | harness={args.harness} mode={args.mode} G={args.group_size} "
@@ -640,6 +859,7 @@ def main() -> None:
             llm_url=strata_url,
             model=args.model,
             port=args.capture_port,
+            max_output_tokens=args.max_output_tokens,
             capture_level=rep.capture_level,
             admin_key=secrets.token_urlsafe(16),
         )
@@ -662,6 +882,7 @@ def main() -> None:
                 ep_lps.append(sum(turn_lps) / len(turn_lps))
             return ep_lps, tot_ms
 
+        accepted_total = 0
         with open(metrics_path, "w", encoding="utf-8") as mf:
             for step, tidx in enumerate(chosen_idx):
                 task_dir = tasks[tidx % len(tasks)]
@@ -693,17 +914,22 @@ def main() -> None:
                         res, max_context=args.max_context, max_score_turns=args.max_score_turns
                     )
                     episodes.append(ep)
+                    rew_str = f"{ep.reward:.2f}" if ep.reward is not None else "None"
                     print(
-                        f"  -> reward={ep.reward:.2f} turns={len(ep.turns)} "
+                        f"  -> reward={rew_str} turns={len(ep.turns)}/{ep.n_raw_turns} "
                         f"trainable_toks={ep.n_trainable_tokens} wall={ep.wall_s:.1f}s err={ep.error}",
                         flush=True,
                     )
 
                 rollout_s = time.monotonic() - t_roll
                 verifier_rewards = [e.reward for e in episodes]
-                turn_counts = [len(e.turns) for e in episodes]
+                turn_counts = [e.n_raw_turns for e in episodes]
                 advs, shaped_rewards, mode_used = compute_episode_advantages(
-                    verifier_rewards, turn_counts, mode=args.mode, w_eff=args.w_eff
+                    verifier_rewards,
+                    turn_counts,
+                    mode=args.mode,
+                    w_eff=args.w_eff,
+                    tool_budget=args.tool_budget,
                 )
                 # Zero out advantages for episodes that produced zero scoreable turns
                 advs = [a if e.turns else 0.0 for a, e in zip(advs, episodes)]
@@ -717,6 +943,7 @@ def main() -> None:
                 accepted = False
                 j_before = 0.0
                 j_after = 0.0
+                mean_kl = 0.0
 
                 if has_signal:
                     # Only score episodes with non-zero advantage (huge speedup in RFT / partial pass!)
@@ -754,48 +981,96 @@ def main() -> None:
                         g_hat = max(-args.max_grad, min(args.max_grad, (j_plus - j_minus) / (2.0 * args.zo_eps)))
                         proj_grads.append(g_hat)
 
-                    step_scale = args.lr / max(1, len(proj_grads))
-                    for dseed, g_hat in zip(dir_seeds, proj_grads):
-                        lora.perturb_inplace(dseed, step_scale * g_hat)
-                    lora.write_gguf(live_gguf)
-                    reload_ms_total += client.lora_reload(live_gguf)
-                    new_lps, msn = eval_episodes(active_eps, lora_on=True)
-                    score_ms_total += msn
-                    j_after = luspo_objective(new_lps, old_lps, ref_lps, active_advs, kl_beta=args.kl_beta)
+                    # RMS-normalize projected gradients across ZO directions so lr controls exact
+                    # per-coordinate movement regardless of token-averaged logprob scale.
+                    g_rms = math.sqrt(sum(g * g for g in proj_grads) / max(1, len(proj_grads)))
+                    norm_grads = (
+                        [g / (g_rms * math.sqrt(len(proj_grads))) for g in proj_grads]
+                        if g_rms > 1e-12
+                        else [0.0 for _ in proj_grads]
+                    )
 
-                    if j_after < j_before:
-                        # 0.25x backtrack guard
-                        for dseed, g_hat in zip(dir_seeds, proj_grads):
-                            lora.perturb_inplace(dseed, -0.75 * step_scale * g_hat)
+                    # Multi-point backtrack line search: try 1.0x -> 0.5x -> 0.25x -> 0.0x
+                    applied_frac = 0.0
+                    best_frac = 0.0
+                    j_after = j_before
+                    mean_kl = 0.0
+                    for target_frac in (1.0, 0.5, 0.25):
+                        delta_frac = target_frac - applied_frac
+                        for dseed, ng in zip(dir_seeds, norm_grads):
+                            lora.perturb_inplace(dseed, delta_frac * args.lr * ng)
+                        applied_frac = target_frac
                         lora.write_gguf(live_gguf)
                         reload_ms_total += client.lora_reload(live_gguf)
-                        new_lps, msb = eval_episodes(active_eps, lora_on=True)
-                        score_ms_total += msb
-                        j_after = luspo_objective(new_lps, old_lps, ref_lps, active_advs, kl_beta=args.kl_beta)
-                        if j_after < j_before:
-                            for dseed, g_hat in zip(dir_seeds, proj_grads):
-                                lora.perturb_inplace(dseed, -0.25 * step_scale * g_hat)
-                            lora.write_gguf(live_gguf)
-                            reload_ms_total += client.lora_reload(live_gguf)
-                            j_after = j_before
-                        else:
+                        cand_lps, msn = eval_episodes(active_eps, lora_on=True)
+                        score_ms_total += msn
+                        j_cand = luspo_objective(cand_lps, old_lps, ref_lps, active_advs, kl_beta=args.kl_beta)
+                        if j_cand > j_before:
+                            j_after = j_cand
+                            best_frac = target_frac
+                            mean_kl = sum(abs(c - r) for c, r in zip(cand_lps, ref_lps)) / max(1, len(cand_lps))
                             accepted = True
-                    else:
-                        accepted = j_after > j_before
+                            break
+
+                    if not accepted and applied_frac != 0.0:
+                        for dseed, ng in zip(dir_seeds, norm_grads):
+                            lora.perturb_inplace(dseed, -applied_frac * args.lr * ng)
+                        lora.write_gguf(live_gguf)
+                        reload_ms_total += client.lora_reload(live_gguf)
+                        j_after = j_before
 
                     if accepted:
+                        accepted_total += 1
                         lora.write_gguf(work / f"checkpoint_step_{step + 1}.gguf")
+                        lora.write_gguf(work / "latest_adapter.gguf")
+                        if (
+                            args.subspace_dim > 0
+                            and args.refresh_subspace_every > 0
+                            and (accepted_total % args.refresh_subspace_every == 0)
+                        ):
+                            blk = lora.refresh_subspace()
+                            print(
+                                f"  [subspace] rotated to block {blk} after {accepted_total} accepted updates "
+                                f"(|B|={lora.param_norm():.5f}, dY={lora.expected_dy_rms():.2e})",
+                                flush=True,
+                            )
+
+                if args.docker_prune_every > 0 and ((step + 1) % args.docker_prune_every == 0):
+                    try:
+                        subprocess.run(
+                            ["docker", "builder", "prune", "-f", "--filter", "until=1h"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=60,
+                        )
+                        imgs = subprocess.check_output(
+                            ["docker", "images", "--format", "{{.Repository}}:{{.Tag}}"],
+                            text=True,
+                            timeout=30,
+                        ).splitlines()
+                        stale = [im for im in imgs if im.startswith("oe-task_") or im.startswith("<none>")]
+                        if stale:
+                            subprocess.run(
+                                ["docker", "rmi", "-f", *stale[:200]],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=60,
+                            )
+                    except Exception:
+                        pass
 
                 zo_s = time.monotonic() - t_zo
                 step_s = time.monotonic() - t_step
                 delta_j = j_after - j_before
+                valid_vr = [r for r in verifier_rewards if r is not None]
                 rec = {
                     "step": step + 1,
                     "task": task_dir.name,
                     "mode_used": mode_used,
                     "rewards": verifier_rewards,
-                    "mean_reward": round(sum(verifier_rewards) / max(1, len(verifier_rewards)), 4),
-                    "pass_rate": round(sum(1 for r in verifier_rewards if r > 0.0) / max(1, len(verifier_rewards)), 3),
+                    "shaped_rewards": [round(r, 4) if r is not None else None for r in shaped_rewards],
+                    "mean_reward": round(sum(valid_vr) / max(1, len(valid_vr)), 4) if valid_vr else None,
+                    "pass_rate": round(sum(1 for r in valid_vr if r >= 1.0) / max(1, len(valid_vr)), 3) if valid_vr else 0.0,
                     "turns_per_ep": turn_counts,
                     "trainable_tokens_total": sum(e.n_trainable_tokens for e in episodes),
                     "has_signal": has_signal,
@@ -805,6 +1080,8 @@ def main() -> None:
                     "j_after": round(j_after, 6),
                     "delta_j": round(delta_j, 6),
                     "b_norm": round(lora.param_norm(), 5),
+                    "dy_rms": round(lora.expected_dy_rms(), 6),
+                    "mean_kl": round(mean_kl, 5),
                     "rollout_s": round(rollout_s, 2),
                     "zo_score_s": round(zo_s, 2),
                     "eng_score_ms": round(score_ms_total, 1),
@@ -816,7 +1093,7 @@ def main() -> None:
                 print(
                     f"[step {step+1}/{len(chosen_idx)}] task={rec['task']} mode={mode_used} "
                     f"pass={rec['pass_rate']:.2f} turns={turn_counts} toks={rec['trainable_tokens_total']} "
-                    f"acc_step={accepted} dJ={delta_j:+.6f} |B|={rec['b_norm']:.5f} "
+                    f"acc_step={accepted} dJ={delta_j:+.6f} |B|={rec['b_norm']:.5f} dY={rec['dy_rms']:.2e} kl={rec['mean_kl']:.4f} "
                     f"rollout={rollout_s:.1f}s zo={zo_s:.1f}s score_ms={score_ms_total:.0f} "
                     f"reload_ms={reload_ms_total:.1f} total={step_s:.1f}s",
                     flush=True,

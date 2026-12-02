@@ -13,7 +13,8 @@ This trainer builds directly on the primitives introduced in `feat/lora-hip-gfx1
 
 ## Files
 
-- `train_strata_harbor_rl.py` — End-to-end closed-loop Harbor + OpenEnv + MeZO-LoRA trainer for Strata.
+- `train_strata_harbor_rl.py` — End-to-end closed-loop Harbor + OpenEnv + Subspace-MeZO LoRA trainer for Strata (aligns `harbor_reward` with TRL `async_grpo_harbor.py`, auto-configures `--peer-device 1` on 2-GPU hosts to keep `score=1`, sets `undeclared_tool_calls="call"` + `max_output_tokens=16384`, supports `--init-adapter` GGUF resume, block-coordinate `--subspace-dim 256` with `--refresh-subspace-every`, RMS-normalized multi-direction ZO + 3-point line search, and periodic Docker cache pruning).
+- `eval_strata_harbor_ab.py` — Controlled interleaved multi-arm evaluator (`base` zero-B adapter vs one or more trained GGUF LoRAs) reusing one Strata server via `POST /lora-adapters`, with cyclic arm order rotation and paired win/tie/loss summary.
 - `prepare_termgrade_local.py` — Patches `termgrade-train-harbor` `task.toml` files to bake `setup.sh` via per-task `environment/Dockerfile` on top of `codex-termgrade-base:v1` and switches `network_mode = "no-network"` to `"public"` for local Docker.
 - `docker/Dockerfile.codex-termgrade` — Local base image (`ubuntu:24.04` + Python 3.12 + `/opt/verifier_venv` with `pytest==8.4.1` & `pytest-json-ctrf` + PEP 668 unblocked + Node 22 + `@openai/codex`).
 
@@ -30,7 +31,7 @@ python3 tools/research/harbor-rl/prepare_termgrade_local.py \
   --dst /path/to/termgrade-codex \
   --limit 100
 
-# 3. Run closed-loop Harbor RL on Strata
+# 3. Run closed-loop Harbor RL on Strata (Subspace-MeZO + serving fixes)
 python3 tools/research/harbor-rl/train_strata_harbor_rl.py \
   --dataset /path/to/termgrade-codex \
   --base-config /path/to/strata-config.json \
@@ -39,15 +40,31 @@ python3 tools/research/harbor-rl/train_strata_harbor_rl.py \
   --sandbox docker \
   --group-size 2 \
   --mode hybrid \
-  --zo-dirs 1 \
+  --w-eff 0.3 \
+  --tool-budget 15.0 \
+  --subspace-dim 256 \
+  --refresh-subspace-every 40 \
+  --zo-dirs 4 \
+  --zo-eps 2e-2 \
+  --lr 2e-2 \
+  --kl-beta 0.05 \
   --max-score-turns 3 \
+  --max-output-tokens 16384 \
   --frontier auto \
   --frontier-mib 4096 \
   --reasoning-effort none \
   --adapt-layers 4 \
   --rank 4 \
-  --lr 2e-4 \
   --work-dir ./harbor-rl-run
+
+# 4. Evaluate Base vs trained GGUF LoRA on held-out tasks
+python3 tools/research/harbor-rl/eval_strata_harbor_ab.py \
+  --dataset /path/to/held-out-val \
+  --arm trained=./harbor-rl-run/final_adapter.gguf \
+  --base-config /path/to/strata-config.json \
+  --strata-exe /path/to/build/strata \
+  --max-output-tokens 16384 \
+  --work-dir ./eval-ab-run
 ```
 
 ## Verification (AMD Strix Halo `gfx1151`, `Qwen3.8-Flash-Next-IQ3_XXS`, `--harness codex --sandbox docker`)
@@ -67,3 +84,11 @@ python3 tools/research/harbor-rl/train_strata_harbor_rl.py \
 
 - 4 of 8 built tasks produced non-zero rewards (50%), triggering both true `grpo` contrast updates and `rft_fallback` updates, with `+0 MiB` extra GPU VRAM and `20–45 ms` hot reloads (`final_adapter.gguf`, 545 KiB, `|B|=0.00130`).
 - Subsequent PEP 668 fix (`PIP_BREAK_SYSTEM_PACKAGES=1` + removing `EXTERNALLY-MANAGED`) resolved the `pip install pytest` build failures on the remaining TermGrade `setup.sh` scripts.
+
+### 3. Dual-V100 (`sm_70`, CUDA 12.9, `Qwen3.8-Flash-Next-UD-Q4_K_XL`) serving fixes + Subspace-MeZO 40-step run
+
+- **Serving fixes** (`max_output_tokens=16384` + `undeclared_tool_calls="call"`): on 20 held-out TermGrade tasks (`termgrade-offline-val20`, 195 generations), eliminated both 8192-token mid-reply truncations (`24 -> 0`) and raw `<tool_call>` XML leakage into `agent_message` (`12 -> 0`).
+- **Subspace-MeZO** (`--subspace-dim 256 --zo-dirs 4 --zo-eps 2e-2 --lr 2e-2 --kl-beta 0.05` on `--peer-device 1`, `READY` 73.1s, `POST /lora-adapters` 2.2 ms):
+  - 40/40 steps completed in `11.85 h` (`45/78 = 57.7%` episode pass rate, `first20 55.0% -> last20 60.5%`, `25/30 = 83.3%` signal acceptance).
+  - Real policy weight movement: `|B| = 1.38421`, expected layer perturbation `dY_rms = 1.37e-2` (~100× larger than full-40k-dim single-dir MeZO's `1.4e-4`), with tight KL control (`median_kl = 0.00026`, `max_kl = 0.00077`).
+  - Early paired A/B check on unseen `termgrade-offline-val40` (first 8/40 pairs): `base 3/8 (37.5%, sr=0.410)` vs `subspace40 5/8 (62.5%, sr=0.690)`, `2 wins / 6 ties / 0 losses`.
