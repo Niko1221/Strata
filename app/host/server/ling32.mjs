@@ -38,11 +38,11 @@ export function ling32VisionShard(config) {
   const val = config.args[at + 1];
   return typeof val === 'string' && val.length > 0 && !val.startsWith('--') ? val : null;
 }
-/** Strip `--vision FILE` and the `--vision-device auto|cpu|gpu` choice that goes with it from a Ling-3.2-Air args list. */
+/** Strip `--vision FILE`, the `--vision-device auto|cpu|gpu` choice and the `--vision-max-pixels N` picture size cap (the Terminal adds it for a picture reader on the processor) from a Ling-3.2-Air args list: all of them belong to the picture reader. */
 export function withoutLing32Vision(args) {
   const list = (Array.isArray(args) ? args : []).map(String), out = [];
   for (let i = 0; i < list.length; i++) {
-    if (list[i] === '--vision' || list[i] === '--vision-device') {
+    if (list[i] === '--vision' || list[i] === '--vision-device' || list[i] === '--vision-max-pixels') {
       if (i + 1 < list.length && !list[i + 1].startsWith('--')) i++;
       continue;
     }

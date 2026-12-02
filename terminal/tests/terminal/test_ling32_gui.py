@@ -179,13 +179,13 @@ class OnAMac(unittest.TestCase):
                 "gpus": [{"index": 0, "name": "Apple M5 Max", "vendor": "apple", "vram_gb": 0.0, "unified_gb": ram_gib, "arch": "apple-gpu", "problem": None, "usable": True}],
                 "mac": {"chip": "Apple M5 Max", "macos": "27.2", "unified_gb": ram_gib}, "nvidia_smi": False}
 
-    def test_the_mac_model_table_lists_ling_with_the_whole_model_in_memory_and_no_pictures(self):
+    def test_the_mac_model_table_lists_ling_with_the_whole_model_in_memory_and_pictures(self):
         from tools import strata_mcp as M
         with mock.patch.dict(os.environ, {"STRATA_LING32_SHOW": "1"}):
             s = M.Strata(ROOT)
             fam = next(f for f in s.model_table(self._mac_hw(128.0)) if f["family"] == "ling-3.2-air")
             size = fam["sizes"][0]
-            self.assertEqual((size["model"], size["id"], size["images"], fam["images"]), ("SQ-96", "ling-3.2-air-sq-96", False, False))
+            self.assertEqual((size["model"], size["id"], size["images"], fam["images"]), ("SQ-96", "ling-3.2-air-sq-96", True, True))
             row = size["ling32"]
             self.assertEqual((row["backend"], row["mac"], row["engine_exists"], row["tier"]), ("metal", True, True, "A"))
             self.assertFalse(row["notes"][0]["below"])

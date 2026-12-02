@@ -1703,7 +1703,7 @@ class Strata:
                 if sizes:
                     out.append({"family": f, "title": fd["title"], "about": fd.get("about"), "experimental": False,
                                 "images": True, "sizes": sizes})
-        if self.ling32_visible():                       # inclusionAI Ling-3.2-Air on a Mac: the Metal engine keeps the whole model in memory (no tiers), no pictures yet
+        if self.ling32_visible():                       # inclusionAI Ling-3.2-Air on a Mac: the Metal engine keeps the whole model in memory (no tiers), pictures read on the processor (Metal engine, CPU encoder)
             usable = self.engine_gpus(hw) or ([{"vendor": "apple", "unified_gb": ram, "usable": True, "arch": "apple-gpu"}] if ram else [])
             for f, fd in (getattr(S, "LING32_FAMILIES", None) or {}).items():
                 sizes = []
@@ -1717,13 +1717,13 @@ class Strata:
                     sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"],
                                   **({"ling32": ling} if ling else {}),
                                   **({"files_on_disk": True, "remaining_download_gb": rem_gb} if on_disk else {}),
-                                  "experimental": False, "images": False,
+                                  "experimental": False, "images": True,
                                   "ram_needed_gb": d["ram_gb"], "experts_gb": d.get("arena_gb"), "mem_total": False,
                                   "memory_gb": d["footprint_gb"], "fit_gb": d["footprint_gb"],
                                   "on_this_pc": None if ling is None else "fits", "installed": tag in have, "id": tag, "gpu_options": None})
                 if sizes:
                     out.append({"family": f, "title": fd["title"], "about": fd.get("about"), "experimental": False,
-                                "images": False, "sizes": sizes})
+                                "images": True, "sizes": sizes})
         return self._feed_rows(out, S)
 
     def recommend(self, hw: dict) -> dict:
