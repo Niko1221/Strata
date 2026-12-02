@@ -3740,7 +3740,7 @@ struct InkCudaRunner {
         if (!kv_vmm_map_all(target)) {
             const int tight = std::min(max_ctx, ((needed_pos + 255) & ~255));
             if (tight > old_cap && tight < target && kv_vmm_map_all(tight)) target = tight;
-            else return kv_spill_tail(new_cap);
+            else return kv_spill_tail(new_cap, needed_pos);
         }
         kv_vmm_publish(target);
         std::fprintf(stderr, "[InkCUDA] Elastic global KV grown (virtual memory, no copy): %d -> %d tokens (max_ctx=%d)\n", old_cap, target, max_ctx);
@@ -3756,10 +3756,11 @@ struct InkCudaRunner {
         return true;
     }
     // The global K/V that VRAM cannot grow any further goes to mapped pinned host RAM: the WHOLE rest of the context first, else what this request needs. true: it did.
-    bool kv_spill_tail(int new_cap) {
+    bool kv_spill_tail(int new_cap, int needed_pos) {
                     if (kv_offload_mode >= 0 && kv_host_ctx == 0) {
                       int full_tail = strata::core::ink_kv_host_tail_full(kv_dev_ctx, max_ctx);
                       if (m.ls_active && max_slots == 1 && max_ctx >= 131072) {
+                          const size_t per_pos = kv_bytes_per_visit_pos(kv_dtype);
                           full_tail = strata::core::ink_kv_host_tail_budget(full_tail, ink_ram_available_bytes(), 8 * per_pos);
                           if (full_tail < needed_pos - kv_dev_ctx) return false;
                       }
@@ -3848,7 +3849,7 @@ struct InkCudaRunner {
                     // VRAM cannot grow global KV further: seamlessly spill tail [kv_dev_ctx..new_cap-1] into mapped pinned host RAM!
                     // The whole rest of the context first, so the K/V never has to grow again (a tail sized to just this request made the next, longer
                     // request end the engine, #6905); only when that does not fit in host memory, just what this request needs.
-                    if (kv_spill_tail(new_cap)) return true;
+                    if (kv_spill_tail(new_cap, needed_pos)) return true;
                     return false;
                 }
                 new_cap = std::min(new_cap, tight_cap);

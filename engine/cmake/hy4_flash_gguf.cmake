@@ -52,6 +52,27 @@ target_compile_definitions(strata PRIVATE STRATA_HAVE_HY4_FLASH=1 STRATA_HY4_FLA
 add_executable(hy4_flash_verify_rows EXCLUDE_FROM_ALL ../tools/hy4_flash/verify_rows.cpp)
 target_link_libraries(hy4_flash_verify_rows PRIVATE strata_hy4_flash)
 if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
+  # CUB moved under include/cccl in CUDA 13; Windows redistributions may nest cccl twice.
+  # Prefer CCCL's usage requirements, otherwise search only the selected CUDA toolkit.
+  if(NOT TARGET CCCL::CCCL)
+    find_package(CCCL CONFIG QUIET
+                 HINTS "${CUDAToolkit_TARGET_DIR}/lib/cmake" "${CUDAToolkit_LIBRARY_ROOT}/lib/cmake"
+                 NO_DEFAULT_PATH)
+  endif()
+  if(TARGET CCCL::CCCL)
+    target_link_libraries(strata_hy4_flash PRIVATE CCCL::CCCL)
+  else()
+    find_path(STRATA_HY4_CCCL_INCLUDE_DIR NAMES cub/cub.cuh
+              HINTS ${CUDAToolkit_INCLUDE_DIRS}
+                    "${CUDAToolkit_TARGET_DIR}/include" "${CUDAToolkit_LIBRARY_ROOT}/include"
+              PATH_SUFFIXES cccl/cccl cccl
+              NO_DEFAULT_PATH)
+    if(NOT STRATA_HY4_CCCL_INCLUDE_DIR OR
+       NOT EXISTS "${STRATA_HY4_CCCL_INCLUDE_DIR}/cub/block/block_reduce.cuh")
+      message(FATAL_ERROR "HY4-Flash sampler and vision require CUDA CCCL/CUB headers in the selected toolkit")
+    endif()
+    target_include_directories(strata_hy4_flash SYSTEM PRIVATE "${STRATA_HY4_CCCL_INCLUDE_DIR}")
+  endif()
   target_sources(strata_hy4_flash PRIVATE src/hy4flash_gguf/vision_gguf.cu)
   target_link_libraries(strata_hy4_flash PRIVATE CUDA::cublas)
   target_compile_definitions(strata_hy4_flash PRIVATE STRATA_HY4_FLASH_VISION=1)
