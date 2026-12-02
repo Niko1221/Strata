@@ -1095,7 +1095,7 @@ __global__ void __launch_bounds__(256) k3_kv_commit_tree16_pruned_all(
     const WinPath16* __restrict__ wp_ptr,
     const TreeMetaDev* __restrict__ tmeta,
     const int32_t* __restrict__ orig_node_map,
-    int prune_visit, int slot, int n_visits, int elems) {
+    int prune_visit, int slot, int n_visits, int elems, bool kv_int8 = false) {
 #if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
@@ -1133,7 +1133,8 @@ __global__ void __launch_bounds__(256) k3_kv_commit_tree16_pruned_all(
         __syncthreads();
         if (tid == 0) {
             float mx = 0.0f; for (int w = 0; w < 8; ++w) mx = fmaxf(mx, s_w[w]);
-            const float sc = (mx > 1e-12f) ? (mx * (1.0f / 448.0f)) : 1.0f;
+            const float inv_max = kv_int8 ? (1.0f / 127.0f) : (1.0f / 448.0f);
+            const float sc = (mx > 1e-12f) ? (mx * inv_max) : 1.0f;
             if (vd.k_scales) vd.k_scales[tok_base] = sc;
             s_ik = 1.0f / sc;
         }
@@ -1142,7 +1143,8 @@ __global__ void __launch_bounds__(256) k3_kv_commit_tree16_pruned_all(
         __syncthreads();
         if (tid == 0) {
             float mx = 0.0f; for (int w = 0; w < 8; ++w) mx = fmaxf(mx, s_w[w]);
-            const float sc = (mx > 1e-12f) ? (mx * (1.0f / 448.0f)) : 1.0f;
+            const float inv_max = kv_int8 ? (1.0f / 127.0f) : (1.0f / 448.0f);
+            const float sc = (mx > 1e-12f) ? (mx * inv_max) : 1.0f;
             if (vd.v_scales) vd.v_scales[tok_base] = sc;
             s_iv = 1.0f / sc;
         }
@@ -1150,9 +1152,16 @@ __global__ void __launch_bounds__(256) k3_kv_commit_tree16_pruned_all(
         uint8_t* kd = static_cast<uint8_t*>(vd.k_pool) + dst_base;
         uint8_t* vd_p = static_cast<uint8_t*>(vd.v_pool) + dst_base;
         const float ik = s_ik, iv = s_iv;
-        for (int i = tid; i < elems; i += 256) {
-            kd[i] = f32_to_e4m3fn(static_cast<float>(ks[i]) * ik);
-            vd_p[i] = f32_to_e4m3fn(static_cast<float>(vs[i]) * iv);
+        if (kv_int8) {
+            for (int i = tid; i < elems; i += 256) {
+                kd[i] = kv_f32_to_i8(static_cast<float>(ks[i]) * ik);
+                vd_p[i] = kv_f32_to_i8(static_cast<float>(vs[i]) * iv);
+            }
+        } else {
+            for (int i = tid; i < elems; i += 256) {
+                kd[i] = f32_to_e4m3fn(static_cast<float>(ks[i]) * ik);
+                vd_p[i] = f32_to_e4m3fn(static_cast<float>(vs[i]) * iv);
+            }
         }
     } else {
         half_t* kd = static_cast<half_t*>(vd.k_pool) + dst_base;

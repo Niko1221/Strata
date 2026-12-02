@@ -1601,7 +1601,7 @@ __global__ void __launch_bounds__(256) k3_kv_paged_store(
     void* __restrict__ v_pool,              // [n_phys_pages, 64, n_kv_heads, head_dim] (half_t or uint8_t)
     float* __restrict__ k_scales,           // nullptr or [n_phys_pages, 64] (for FP8_KV)
     float* __restrict__ v_scales,           // nullptr or [n_phys_pages, 64] (for FP8_KV)
-    int M, int n_kv_heads, int head_dim, int swa_ring) {
+    int M, int n_kv_heads, int head_dim, int swa_ring, bool kv_int8 = false) {
     const int m = blockIdx.x;
     if (m >= M) return;
     const int tid = threadIdx.x;
@@ -1635,7 +1635,8 @@ __global__ void __launch_bounds__(256) k3_kv_paged_store(
         if (tid == 0) {
             float mx = 0.0f;
             for (int w = 0; w < 8; ++w) mx = fmaxf(mx, s_w[w]);
-            const float sc = (mx > 1e-12f) ? (mx * (1.0f / 448.0f)) : 1.0f;
+            const float inv_max = kv_int8 ? (1.0f / 127.0f) : (1.0f / 448.0f);
+            const float sc = (mx > 1e-12f) ? (mx * inv_max) : 1.0f;
             if (k_scales) k_scales[tok_base] = sc;
             s_inv_k = 1.0f / sc;
         }
@@ -1645,7 +1646,8 @@ __global__ void __launch_bounds__(256) k3_kv_paged_store(
         if (tid == 0) {
             float mx = 0.0f;
             for (int w = 0; w < 8; ++w) mx = fmaxf(mx, s_w[w]);
-            const float sc = (mx > 1e-12f) ? (mx * (1.0f / 448.0f)) : 1.0f;
+            const float inv_max = kv_int8 ? (1.0f / 127.0f) : (1.0f / 448.0f);
+            const float sc = (mx > 1e-12f) ? (mx * inv_max) : 1.0f;
             if (v_scales) v_scales[tok_base] = sc;
             s_inv_v = 1.0f / sc;
         }
@@ -1653,9 +1655,16 @@ __global__ void __launch_bounds__(256) k3_kv_paged_store(
         const float ik = s_inv_k, iv = s_inv_v;
         uint8_t* kd = static_cast<uint8_t*>(k_pool) + dst_base;
         uint8_t* vd = static_cast<uint8_t*>(v_pool) + dst_base;
-        for (int i = tid; i < elems; i += 256) {
-            kd[i] = f32_to_e4m3fn(ks[i] * ik);
-            vd[i] = f32_to_e4m3fn(vs[i] * iv);
+        if (kv_int8) {
+            for (int i = tid; i < elems; i += 256) {
+                kd[i] = kv_f32_to_i8(ks[i] * ik);
+                vd[i] = kv_f32_to_i8(vs[i] * iv);
+            }
+        } else {
+            for (int i = tid; i < elems; i += 256) {
+                kd[i] = f32_to_e4m3fn(ks[i] * ik);
+                vd[i] = f32_to_e4m3fn(vs[i] * iv);
+            }
         }
     } else {
         half_t* kd = static_cast<half_t*>(k_pool) + dst_base;
@@ -1752,7 +1761,7 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa(
     const float* __restrict__ k_scales,     // nullptr or [n_phys_pages, 64]
     const float* __restrict__ v_scales,     // nullptr or [n_phys_pages, 64]
     float* __restrict__ O_out,              // [M, n_q_heads, 128]
-    int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel) {
+    int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel, bool kv_int8 = false) {
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int qh = blockIdx.x * 4 + wave;
@@ -1789,8 +1798,13 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa(
             const float vs = v_scales ? v_scales[tok_base] : 1.0f;
             const uint32_t kw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_pool) + base);
             const uint32_t vw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_pool) + base);
-            e4m3fn_x4_to_f32(kw, ks, k0, k1, k2, k3);
-            e4m3fn_x4_to_f32(vw, vs, v0, v1, v2, v3);
+            if (kv_int8) {
+                ld_i8x4_scaled(kw, ks, k0, k1, k2, k3);
+                ld_i8x4_scaled(vw, vs, v0, v1, v2, v3);
+            } else {
+                e4m3fn_x4_to_f32(kw, ks, k0, k1, k2, k3);
+                e4m3fn_x4_to_f32(vw, vs, v0, v1, v2, v3);
+            }
         } else {
             const uint2 kw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(k_pool) + base);
             const uint2 vw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(v_pool) + base);
@@ -1844,7 +1858,7 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa_splitkv(
     const float* __restrict__ k_scales,
     const float* __restrict__ v_scales,
     float* __restrict__ O_out,
-    int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel) {
+    int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel, bool kv_int8 = false) {
     const int wave = threadIdx.x >> 5;  // 0..3 split across KV sequence!
     const int lane = threadIdx.x & 31;
     const int qh = blockIdx.x;
@@ -1881,8 +1895,13 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa_splitkv(
             const float vs = v_scales ? v_scales[tok_base] : 1.0f;
             const uint32_t kw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_pool) + base);
             const uint32_t vw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_pool) + base);
-            e4m3fn_x4_to_f32(kw, ks, k0, k1, k2, k3);
-            e4m3fn_x4_to_f32(vw, vs, v0, v1, v2, v3);
+            if (kv_int8) {
+                ld_i8x4_scaled(kw, ks, k0, k1, k2, k3);
+                ld_i8x4_scaled(vw, vs, v0, v1, v2, v3);
+            } else {
+                e4m3fn_x4_to_f32(kw, ks, k0, k1, k2, k3);
+                e4m3fn_x4_to_f32(vw, vs, v0, v1, v2, v3);
+            }
         } else {
             const uint2 kw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(k_pool) + base);
             const uint2 vw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(v_pool) + base);
@@ -1955,7 +1974,7 @@ __global__ void __launch_bounds__(256) k3_flash_splitkv_part(
     const float* __restrict__ k_scales,
     const float* __restrict__ v_scales,
     float* __restrict__ partials,           // [M, n_q_heads, KSPLITS, 130]
-    int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel) {
+    int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel, bool kv_int8 = false) {
     const int wave = threadIdx.x >> 5;      // 0..7
     const int lane = threadIdx.x & 31;
     const int qh = blockIdx.x;
@@ -1998,8 +2017,13 @@ __global__ void __launch_bounds__(256) k3_flash_splitkv_part(
             const float vs = v_scales ? v_scales[tok_base] : 1.0f;
             const uint32_t kw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_pool) + base);
             const uint32_t vw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_pool) + base);
-            e4m3fn_x4_to_f32(kw, ks, k0, k1, k2, k3);
-            e4m3fn_x4_to_f32(vw, vs, v0, v1, v2, v3);
+            if (kv_int8) {
+                ld_i8x4_scaled(kw, ks, k0, k1, k2, k3);
+                ld_i8x4_scaled(vw, vs, v0, v1, v2, v3);
+            } else {
+                e4m3fn_x4_to_f32(kw, ks, k0, k1, k2, k3);
+                e4m3fn_x4_to_f32(vw, vs, v0, v1, v2, v3);
+            }
         } else {
             const uint2 kw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(k_pool) + base);
             const uint2 vw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(v_pool) + base);
@@ -2116,7 +2140,7 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa_prefill_wmma(
     const float* __restrict__ k_scales,
     const float* __restrict__ v_scales,
     float* __restrict__ O_out,
-    int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel) {
+    int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel, bool kv_int8 = false) {
 #if INK_HAS_WMMA
     constexpr int BQ = 64, BK = 64, HD = 128;
     constexpr int LDK = HD + 8;   // 136 -> 64 * 136 * 2 = 17,408 B

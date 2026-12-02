@@ -587,7 +587,8 @@ __global__ void __launch_bounds__(256) k3_flash_swa_gqa_prefill_wmma_halo(
     const float* __restrict__ k_scales,
     const float* __restrict__ v_scales,
     float* __restrict__ O_out,
-    int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int d_rel, int max_rel) {
+    int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int d_rel, int max_rel,
+    bool kv_int8 = false) {
 #if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
@@ -777,10 +778,17 @@ __global__ void __launch_bounds__(256) k3_flash_swa_gqa_prefill_wmma_halo(
                     const size_t base = tok_base * elems + kv_off + c4 * 4;
                     const float ks = k_scales ? k_scales[tok_base] : 1.0f;
                     const uint32_t kw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_pool) + base);
-                    dst[0] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>(kw & 0xFFu)) * ks);
-                    dst[1] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((kw >> 8) & 0xFFu)) * ks);
-                    dst[2] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((kw >> 16) & 0xFFu)) * ks);
-                    dst[3] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((kw >> 24) & 0xFFu)) * ks);
+                    if (kv_int8) {
+                        dst[0] = static_cast<half_t>(static_cast<float>(static_cast<int8_t>(kw & 0xFFu)) * ks);
+                        dst[1] = static_cast<half_t>(static_cast<float>(static_cast<int8_t>((kw >> 8) & 0xFFu)) * ks);
+                        dst[2] = static_cast<half_t>(static_cast<float>(static_cast<int8_t>((kw >> 16) & 0xFFu)) * ks);
+                        dst[3] = static_cast<half_t>(static_cast<float>(static_cast<int8_t>((kw >> 24) & 0xFFu)) * ks);
+                    } else {
+                        dst[0] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>(kw & 0xFFu)) * ks);
+                        dst[1] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((kw >> 8) & 0xFFu)) * ks);
+                        dst[2] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((kw >> 16) & 0xFFu)) * ks);
+                        dst[3] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((kw >> 24) & 0xFFu)) * ks);
+                    }
                 } else {
                     *reinterpret_cast<uint2*>(dst) = make_uint2(0u, 0u);
                 }
@@ -1048,10 +1056,17 @@ __global__ void __launch_bounds__(256) k3_flash_swa_gqa_prefill_wmma_halo(
                     const size_t base = tok_base * elems + kv_off + d0;
                     const float vs = v_scales ? v_scales[tok_base] : 1.0f;
                     const uint32_t vw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_pool) + base);
-                    kv.sVt[(d0 + 0) * LDV + r_swz] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>(vw & 0xFFu)) * vs);
-                    kv.sVt[(d0 + 1) * LDV + r_swz] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((vw >> 8) & 0xFFu)) * vs);
-                    kv.sVt[(d0 + 2) * LDV + r_swz] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((vw >> 16) & 0xFFu)) * vs);
-                    kv.sVt[(d0 + 3) * LDV + r_swz] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((vw >> 24) & 0xFFu)) * vs);
+                    if (kv_int8) {
+                        kv.sVt[(d0 + 0) * LDV + r_swz] = static_cast<half_t>(static_cast<float>(static_cast<int8_t>(vw & 0xFFu)) * vs);
+                        kv.sVt[(d0 + 1) * LDV + r_swz] = static_cast<half_t>(static_cast<float>(static_cast<int8_t>((vw >> 8) & 0xFFu)) * vs);
+                        kv.sVt[(d0 + 2) * LDV + r_swz] = static_cast<half_t>(static_cast<float>(static_cast<int8_t>((vw >> 16) & 0xFFu)) * vs);
+                        kv.sVt[(d0 + 3) * LDV + r_swz] = static_cast<half_t>(static_cast<float>(static_cast<int8_t>((vw >> 24) & 0xFFu)) * vs);
+                    } else {
+                        kv.sVt[(d0 + 0) * LDV + r_swz] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>(vw & 0xFFu)) * vs);
+                        kv.sVt[(d0 + 1) * LDV + r_swz] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((vw >> 8) & 0xFFu)) * vs);
+                        kv.sVt[(d0 + 2) * LDV + r_swz] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((vw >> 16) & 0xFFu)) * vs);
+                        kv.sVt[(d0 + 3) * LDV + r_swz] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((vw >> 24) & 0xFFu)) * vs);
+                    }
                 } else {
                     kv.sVt[(d0 + 0) * LDV + r_swz] = static_cast<half_t>(0.0f);
                     kv.sVt[(d0 + 1) * LDV + r_swz] = static_cast<half_t>(0.0f);
@@ -1596,7 +1611,7 @@ __global__ void __launch_bounds__(256) k3_kv_paged_store_tail_halo(
     const int32_t* __restrict__ page_table, int max_pages_per_slot,
     void* __restrict__ k_pool, void* __restrict__ v_pool,
     float* __restrict__ k_scales, float* __restrict__ v_scales,
-    int n_kv, int head_dim, int swa_ring) {
+    int n_kv, int head_dim, int swa_ring, bool kv_int8 = false) {
 #if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
@@ -1645,7 +1660,8 @@ __global__ void __launch_bounds__(256) k3_kv_paged_store_tail_halo(
         __syncthreads();
         if (tid == 0) {
             float mx = 0.0f; for (int w = 0; w < 8; ++w) mx = fmaxf(mx, s_w[w]);
-            const float sc = (mx > 1e-12f) ? (mx * (1.0f / 448.0f)) : 1.0f;
+            const float inv_max = kv_int8 ? (1.0f / 127.0f) : (1.0f / 448.0f);
+            const float sc = (mx > 1e-12f) ? (mx * inv_max) : 1.0f;
             if (k_scales) k_scales[tok_base] = sc;
             s_ik = 1.0f / sc;
         }
@@ -1654,7 +1670,8 @@ __global__ void __launch_bounds__(256) k3_kv_paged_store_tail_halo(
         __syncthreads();
         if (tid == 0) {
             float mx = 0.0f; for (int w = 0; w < 8; ++w) mx = fmaxf(mx, s_w[w]);
-            const float sc = (mx > 1e-12f) ? (mx * (1.0f / 448.0f)) : 1.0f;
+            const float inv_max = kv_int8 ? (1.0f / 127.0f) : (1.0f / 448.0f);
+            const float sc = (mx > 1e-12f) ? (mx * inv_max) : 1.0f;
             if (v_scales) v_scales[tok_base] = sc;
             s_iv = 1.0f / sc;
         }
@@ -1662,9 +1679,16 @@ __global__ void __launch_bounds__(256) k3_kv_paged_store_tail_halo(
         uint8_t* kd = static_cast<uint8_t*>(k_pool) + tok_base * elems;
         uint8_t* vd = static_cast<uint8_t*>(v_pool) + tok_base * elems;
         const float ik = s_ik, iv = s_iv;
-        for (int i = tid; i < elems; i += 256) {
-            kd[i] = f32_to_e4m3fn(ks[i] * ik);
-            vd[i] = f32_to_e4m3fn(vs[i] * iv);
+        if (kv_int8) {
+            for (int i = tid; i < elems; i += 256) {
+                kd[i] = kv_f32_to_i8(ks[i] * ik);
+                vd[i] = kv_f32_to_i8(vs[i] * iv);
+            }
+        } else {
+            for (int i = tid; i < elems; i += 256) {
+                kd[i] = f32_to_e4m3fn(ks[i] * ik);
+                vd[i] = f32_to_e4m3fn(vs[i] * iv);
+            }
         }
     }
 }
