@@ -326,8 +326,9 @@ def chunk_for(vram_gib: float | None, unified: bool = False, backend: str | None
     32,496-token prompt 115 % slower at 256 than at the engine's default; L32-MID2 on an RTX 5070 Ti (16 GB, which reports 15.9 GiB) 870 tok/s prompt reading at 4K with 256 against 1343 with 1024
     (1525 with 2048) for 1 to 3 % better decode.  L32-CUDA then measured 1024 / 2048 / 4096 on an RTX 3090 and 4090 (24 GB, ctx 131072, tier B pool, PCIe 4.0 x16): 2048 reads a 16K prompt 19 % /
     24 % faster than 1024 and a 4K prompt 8 % faster for 0.7 / 2.6 % less decode, 4096 adds only 11 % more for 8 % less decode; a 120K prompt at 2048 ran through with no allocation failure (the lazy
-    KV gives pool slots back as it grows).  So: the 8 and 12 GB classes 256, the 16 GB class 1024 (2048 reads 16K prompts twice as fast there but costs 5.8 % of decode: it follows when L32-SMALL's pool regrow
-    after the prefill lands), the 24 GB class and up the engine's own default 2048, from the 48 GB class the static layout keeps 1024 (a bigger chunk takes hot ranks)."""
+    KV gives pool slots back as it grows).  The pool regrow (f-ling32-int 9d71124e4c: on NVIDIA wherever the chunk is 2048 or more, it gives the bigger chunk's scratch back to the pool after the prefill) took away the decode cost: on an RTX 3090
+    24 GB decode +3.4 % and prefill +13 / +15 % at 4K / 16K, on an RTX A4000 16 GB prefill +21 / +18 % with decode flat (L32-SMALL, greedy ids identical).  So on NVIDIA: the 8 and 12 GB classes 256, the 16 GB
+    class and up the engine's own default 2048, from the 48 GB class the static layout keeps 1024 (a bigger chunk takes hot ranks).  AMD keeps 1024 below its 32 GB class (no regrow on a Radeon yet), Intel Arc 1024 below 20 GiB."""
     if unified or not vram_gib:
         return 1024
     if str(backend or "").lower() == "hip" and vram_gib < CLASS_32_GIB:                     # AMD: the pool regrow (it gives the bigger chunk's scratch back after the prefill) is NVIDIA-only until it has run on a Radeon (L32-CUDA): the 16 and 24 GB classes keep 1024 (the 32 GB class is the engine's own default, the R9700 measurement)
@@ -336,8 +337,6 @@ def chunk_for(vram_gib: float | None, unified: bool = False, backend: str | None
         return 1024
     if vram_gib < CLASS_16_GIB:
         return 256
-    if vram_gib < CLASS_24_GIB:
-        return 1024
     return 2048 if vram_gib < CLASS_48_GIB else 1024
 
 
