@@ -87,10 +87,12 @@ static inline void mm_body_g(device const uchar* W, int nrows, device const half
     auto tA0 = tH.template slice<TK, TM>(0, row0);
     auto acc = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tW), float>();
     auto acc2 = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tW), float>();
+    auto acc3 = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tW), float>();
+    auto acc4 = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tW), float>();
     auto tmp = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tW), float>();
     const uint16_t cap = acc.get_capacity();
     int colof[TM * TN / NTH];
-    for (uint16_t i = 0; i < cap; ++i) { acc[i] = 0.0f; acc2[i] = 0.0f; colof[i] = acc.is_valid_element(i) ? int(acc.get_multidimensional_index(i)[0]) : 0; }
+    for (uint16_t i = 0; i < cap; ++i) { acc[i] = 0.0f; acc2[i] = 0.0f; acc3[i] = 0.0f; acc4[i] = 0.0f; colof[i] = acc.is_valid_element(i) ? int(acc.get_multidimensional_index(i)[0]) : 0; }
     for (int ks = 0; ks < K / TK; ++ks) {
         {
             device const uchar* blk = wrow + (ks >> 2) * SBB;
@@ -118,11 +120,27 @@ static inline void mm_body_g(device const uchar* W, int nrows, device const half
             if (TERMS >= 2) { auto tAl = tL.template slice<TK, TM>(ks * TK, row0 + TM); op.run(tAl, tW, tmp); }
             for (uint16_t i = 0; i < cap; ++i) acc2[i] += tmp[i] * effs[colof[i]];
         }
+        if (n2 > 2) {
+            for (uint16_t i = 0; i < cap; ++i) tmp[i] = 0.0f;
+            auto tA = tH.template slice<TK, TM>(ks * TK, row0 + 2 * TM);
+            op.run(tA, tW, tmp);
+            if (TERMS >= 2) { auto tAl = tL.template slice<TK, TM>(ks * TK, row0 + 2 * TM); op.run(tAl, tW, tmp); }
+            for (uint16_t i = 0; i < cap; ++i) acc3[i] += tmp[i] * effs[colof[i]];
+        }
+        if (n2 > 3) {
+            for (uint16_t i = 0; i < cap; ++i) tmp[i] = 0.0f;
+            auto tA = tH.template slice<TK, TM>(ks * TK, row0 + 3 * TM);
+            op.run(tA, tW, tmp);
+            if (TERMS >= 2) { auto tAl = tL.template slice<TK, TM>(ks * TK, row0 + 3 * TM); op.run(tAl, tW, tmp); }
+            for (uint16_t i = 0; i < cap; ++i) acc4[i] += tmp[i] * effs[colof[i]];
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     tensor<device float, dextents<int32_t, 2>, tensor_inline> tC(C, dextents<int32_t, 2>(ldc, 1 << 30));
     acc.store(tC.slice(n0, row0));
     if (n2 > 1) acc2.store(tC.slice(n0, row0 + TM));
+    if (n2 > 2) acc3.store(tC.slice(n0, row0 + 2 * TM));
+    if (n2 > 3) acc4.store(tC.slice(n0, row0 + 3 * TM));
 }
 
 // decode the 64-wide K step ks of the weight tile into wi (TN x 64 halves) and its group scales into effs
