@@ -134,6 +134,7 @@ def test_q8_pool_savings_with_192k_mtp_and_prefill_loans(tmp_path):
 
 def test_import_uses_architecture_and_expert_format(tmp_path, monkeypatch):
     monkeypatch.setenv("STRATA_ENGINE_BACKEND", "cuda")           # the Hy4 GGUF engine exists in the NVIDIA builds
+    monkeypatch.setattr(hy4_flash, "installed_engine", lambda: None)      # whatever engine this machine has installed
     path = tmp_path / "renamed.gguf"
     path.write_bytes(gguf_fixture(architecture="hy_v4_flash", expert_type=12))
     plan = models.plan_import(str(path))

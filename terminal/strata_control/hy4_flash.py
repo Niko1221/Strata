@@ -74,12 +74,44 @@ NO_NVIDIA_GPU = ("Hy4-Flash (GGUF) runs on NVIDIA GPUs only in this release, and
                  "Pick another model, or use a computer with an NVIDIA card.")
 
 
+#: the installed NVIDIA engine is the cuda12 package (Pascal / Volta, older drivers), which is built without the Hy4 GGUF engine (an MSVC + CUDA 12.9
+#: header problem in the sm_120 pass); the CUDA 13 engine has it
+NO_GGUF_CUDA12 = "Hy4-Flash GGUF is in the CUDA 13 engine: update the NVIDIA driver to 580 or newer, then run the update"
+
+
+def engine_variant(exe) -> str:
+    """"cuda12" / "cuda13" / "" for the engine program of an installed engine package (its manifest's variant, else the CUDA version in its build id);
+    "" for anything else (a source build has no manifest)."""
+    try:
+        from strata_control import engine_component as ec
+        item = ec.read_manifest(Path(exe).parent)
+        text = (item.variant or item.build_id or "").lower()
+        return "cuda12" if "cuda12" in text else "cuda13" if "cuda13" in text else ""
+    except Exception:                                    # noqa: BLE001 - no manifest, no variant
+        return ""
+
+
+def gguf_refusal(exe) -> str | None:
+    """Why this engine program cannot run a Hy4-Flash GGUF, or None when it carries the Hy4 GGUF engine. The installed cuda12 engine gets the
+    CUDA 13 words; any other engine without it (HIP, SYCL, Metal, CPU, an old build) the generic NVIDIA-only words."""
+    if "gguf" in runtime_capabilities(str(exe)):
+        return None
+    return NO_GGUF_CUDA12 if engine_variant(exe) == "cuda12" else NO_GGUF_ENGINE.format(exe=exe)
+
+
+def cuda12_without_gguf() -> bool:
+    """The engine installed for this computer is the cuda12 package and lacks the Hy4 GGUF engine (what plan_import must say before it offers a candidate)."""
+    exe = installed_engine()
+    return exe is not None and gguf_refusal(exe) == NO_GGUF_CUDA12
+
+
 def require_gguf_engine(s, src) -> None:
     """Refuse an engine build that does not carry the Hy4-Flash GGUF engine (the plan would otherwise promise a launch the engine cannot do).
     No engine found: nothing is said here, the usual "needs a local engine build" text follows when one is wanted."""
     exe = find_engine(s, src or Path(__file__).resolve().parents[1])
-    if exe is not None and "gguf" not in runtime_capabilities(str(exe)):
-        raise ValueError(NO_GGUF_ENGINE.format(exe=exe))
+    why = gguf_refusal(exe) if exe is not None else None
+    if why:
+        raise ValueError(why)
 
 
 def mtp_model_layout(path: str) -> tuple[bool, int]:

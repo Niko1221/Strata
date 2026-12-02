@@ -24,7 +24,7 @@ from pathlib import Path
 
 from strata_control import custom_models, discovery, strata_manifest
 from strata_control.doctor import inspect as inspect_components
-from strata_control import gguf_preflight
+from strata_control import gguf_preflight, hy4_flash
 from strata_control.gguf_preflight import inspect_metadata, real_model_file
 from strata_control.profiles import ProfileError
 
@@ -659,6 +659,7 @@ ISSUE_WORDS = {
     "unsupported_or_incomplete_tokenizer_metadata": "the file has no usable tokenizer",
     "missing_or_unexpected_expert_quantization": "its quantization is not one Strata knows",
     "hy4_flash_gguf_needs_nvidia": HY4_GGUF_NEEDS_NVIDIA,
+    "hy4_flash_gguf_needs_cuda13": hy4_flash.NO_GGUF_CUDA12,
 }
 # the checker's own sentences about one file, in words
 _REASON_WORDS = (
@@ -1119,6 +1120,11 @@ def plan_import(raw_path: str) -> dict:
             candidate = None
             issues.append("hy4_flash_gguf_needs_nvidia")
             messages.append(HY4_GGUF_NEEDS_NVIDIA + ".")
+        elif candidate is not None and hy4_flash.cuda12_without_gguf():
+            # An NVIDIA computer whose installed engine is the cuda12 package: that engine is built without the Hy4 GGUF engine, the CUDA 13 one has it.
+            candidate = None
+            issues.append("hy4_flash_gguf_needs_cuda13")
+            messages.append(hy4_flash.NO_GGUF_CUDA12 + ".")
         elif candidate is not None:
             # On NVIDIA the files are fine, but this release starts them from the terminal only (the app has no install or load path for them yet).
             candidate["launch_only"] = True
@@ -1132,7 +1138,7 @@ def plan_import(raw_path: str) -> dict:
                                 f"{candidate['model']}, so Strata uses them as that model. Check a few answers before you rely on them.")
     if "multiple_model_groups" in issues:
         candidate = None                                  # nothing is chosen for the person
-    if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set", "hy4_flash_gguf_needs_nvidia"} & set(issues):
+    if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set", "hy4_flash_gguf_needs_nvidia", "hy4_flash_gguf_needs_cuda13"} & set(issues):
         issues.append("unrecognized_or_unsupported_model_variant")
     elif candidate is not None and metadata is not None and candidate.get("basis") != "inkling2_gguf":
         expected = set(candidate["expected_expert_types"])
