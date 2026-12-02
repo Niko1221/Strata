@@ -834,6 +834,7 @@ struct Opts {
     std::string cmp_a, cmp_b, mtp;
     bool warm = false;
     int spec_k = 0;   // 0: adaptive (1..3 per cycle)
+    bool mtp_k_model = false;
     bool spec_mtp = false;   // --spec mtp: draft with the MTP layer of the sidecar (--mtp FILE)
     int cmp_n = 0;
     int moe_g = 2;
@@ -1085,6 +1086,7 @@ int main(int argc, char** argv) {
         else if (a == "--serve") { o.serve = true; o.warm = true; }
         else if (a == "--warm") o.warm = true;
         else if (a == "--mtp") o.mtp = nx();
+        else if (a == "--mtp-k-model") o.mtp_k_model = true;   // the old modelled-price K controller (kept for comparison)
         else if (a == "--spec-k") o.spec_k = std::atoi(nx().c_str());   // alias of --spec-block (K = drafts per cycle, 1..3)
         else if (a == "--spec-block") { const int b = std::atoi(nx().c_str()); o.spec_k = std::min(3, std::max(1, b - 1)); }   // CUDA: tokens per verify block (K + 1)
         else if (a == "--spec-adaptive") {}   // accepted, no-op: the draft count is adaptive by default (spec_k 0)
@@ -1275,6 +1277,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "ling32-metal: engine ready, rss %.1f GiB\n", rss_gib());
     if (o.spec_mtp) {
         if (!mtp_init(E, o.mtp, o.spec_k, err)) { g_loading = false; std::fprintf(stderr, "mtp: %s\n", err.c_str()); return 1; }
+        if (o.mtp_k_model) E.mtp->mtp_kmode = 3;
         std::fprintf(stderr, "ling32-metal: rss %.1f GiB with the MTP sidecar\n", rss_gib());
     }
     if (o.warm) {

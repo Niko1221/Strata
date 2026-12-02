@@ -114,6 +114,7 @@ struct MtpRt {
     int K = 3;                     // drafts of the current cycle
     int Kmax = 3;                  // snapshot / buffer size; adaptive: K is chosen per cycle in 1..Kmax
     bool adaptive = false;
+    int mtp_kmode = 0;             // 0: the measured rule (K = 1 or 2 by the first-slot acceptance), 3: the old modelled-price controller
     float alpha[8] = {0.85f, 0.77f, 0.55f, 0.4f, 0.3f, 0.3f, 0.3f, 0.3f};   // P(slot j accepted | the slots before it were)
     double step_ms[8] = {0, 17.2, 21.1, 25.7, 32.5, 40, 48, 56};         // modelled cycle time per K (ms)
     int C = 16;                    // candidates re-scored with the exact head
@@ -314,16 +315,23 @@ static bool spec_start(Engine& E, const std::vector<int>& prompt, int chunk, int
 // one cycle; the committed tokens (the accepted drafts, then the bonus token) go to `out`
 static bool spec_cycle(Engine& E, std::vector<int>& out, std::string& err, SpecSampler* smp = nullptr) {
     MtpRt& R = *E.mtp;
-    if (R.adaptive) {   // K maximising the modelled tokens per second: E[tokens] = 1 + a1 + a1 a2 + ..., over the cycle time of that K
-        double best = 0, prod = 1, toks = 1;
-        int bk = 1;
-        for (int k = 1; k <= R.Kmax; ++k) {
-            prod *= R.alpha[k - 1];
-            toks += prod;
-            const double sp = toks / R.step_ms[k];
-            if (sp > best) { best = sp; bk = k; }
-        }
-        R.K = bk;
+    if (R.adaptive) {
+        // Measured on m1002 (serve path, chunk 4096; chat / code set and 4K documents): fixed K = 2 gives 102.9 / 74.6 tok/s, K = 1 101.9 / 82.2, K = 3 92.9 / 60.5, and the former modelled-price controller 94.0 / 73.8: it
+        // lost 9-10 % to the best fixed K (a second slot that is never reached stays at its prior, so it kept trying K = 2 and paid for every switch).  K = 3 never won except on one tool prompt.
+        // Rule: K = 2 while the first slot is accepted often (>= 0.78), K = 1 below 0.70, with hysteresis; never K = 3.
+        if (R.mtp_kmode == 3) {   // the old modelled-price controller (--mtp-k-model)
+            double best = 0, prod = 1, toks = 1;
+            int bk = 1;
+            for (int k = 1; k <= R.Kmax; ++k) {
+                prod *= R.alpha[k - 1];
+                toks += prod;
+                const double sp = toks / R.step_ms[k];
+                if (sp > best) { best = sp; bk = k; }
+            }
+            R.K = bk;
+        } else if (R.K != 2 && R.alpha[0] >= 0.78f) R.K = 2;
+        else if (R.K == 2 && R.alpha[0] < 0.70f) R.K = 1;
+        else if (R.K != 1 && R.K != 2) R.K = 2;
     }
     const int K = R.K, p = E.pos_, cnt = R.upd_cnt;
     if (p + K + 1 > E.max_ctx) { err = "context full"; return false; }
