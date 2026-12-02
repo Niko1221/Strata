@@ -1041,6 +1041,12 @@ if((STRATA_BUILD_INKLING AND STRATA_BUILD_INKLING2) AND EXISTS "${CMAKE_CURRENT_
   add_subdirectory(src/inkling2)
 endif()
 
+# ---- strata-ergo: opt-in Amazon-FMR/Ergo (1.1T / 55B active MoE) 12 GB VRAM streaming engine ----
+option(STRATA_BUILD_ERGO "Build strata-ergo: Amazon-FMR/Ergo 12 GB VRAM streaming engine (opt-in)" OFF)
+if(STRATA_BUILD_ERGO AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ergo/CMakeLists.txt")
+  add_subdirectory(src/ergo)
+endif()
+
 # What this configure registered, so a missing capability is a stated skip (tools/check prints this line too).
 if(STRATA_BUILD_TESTS)
   set(_strata_test_kinds "cpu")
