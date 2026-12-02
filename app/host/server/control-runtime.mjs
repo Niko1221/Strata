@@ -105,8 +105,11 @@ export function controlEnvironment(control, { env = process.env, components = co
     ...(components ? { STRATA_SETTINGS_FILE: env.STRATA_SETTINGS_FILE || join(dirname(components), 'app-settings.json') } : {}),
     ...(control?.dir ? { STRATA_CONTROL_DIR: control.dir } : {}),
   };
-  // Only the explicit update step (`strata update`) may acquire; every other Control process keeps the switch on.
-  if (acquire) {
+  // Only the explicit update step (`strata update`) may acquire; every other Control process keeps the switch on. (The packaged host itself always runs with
+  // STRATA_NO_ACQUIRE=1: that means "starting and serving never download", so it cannot also mean "this run may not download at all".) A sandbox or an offline
+  // QA run says that with STRATA_OFFLINE=1: then even the explicit steps (engine, model files, picture reader, drafter) refuse, in Control itself.
+  const offline = ['1', 'true', 'yes', 'on'].includes(String(env.STRATA_OFFLINE ?? '').trim().toLowerCase());
+  if (acquire && !offline) {
     delete result.STRATA_NO_ACQUIRE;
     // What downloads and packs for a long time ends when the host that asked for it ends, even when the host is killed and cannot say so (strata.py watches its parent).
     result.STRATA_EXIT_WITH_PARENT = '1';

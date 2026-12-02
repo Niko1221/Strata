@@ -70,5 +70,11 @@
  "tr35": "URL im lokalen Netzwerk",
  "tr36": "Cloudflare-Tunnel-URL",
  "tr37": "Anfragevorlage",
- "tr38": "So funktionieren geplante Aufgaben"
+ "tr38": "So funktionieren geplante Aufgaben",
+ "hg01": "GGUF · NVIDIA",
+ "hg02": "Vollständiges Modell",
+ "hg03": "Weniger RAM",
+ "hg04": "FP16 ist exakt und braucht für den Gesprächsspeicher mehr Speicher als INT8.",
+ "hg05": "Diese Variante braucht etwa {0} GB RAM, und dieser PC hat {1} GB: Die Experten, die nicht hineinpassen, werden von der SSD gelesen, was deutlich langsamer ist.",
+ "hg06": "Die Variante mit weniger RAM braucht etwa {0} GB."
 }
