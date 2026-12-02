@@ -805,7 +805,7 @@ class Strata:
             notes.append({"code": "no_card"})
         if backend != "metal" and ling32_fit.mtp_small_card(vram_gib, unified):
             notes.append({"code": "mtp_off_small_card"})
-        return {"backend": backend, "engine_exists": backend in ling32_family.BACKENDS, "notes": notes, "mtp_default": ling32_fit.mtp_wanted(None, default_on=ling32_family.DEFAULT_MTP, vram_gib=vram_gib, unified=unified),
+        return {"backend": backend, "engine_exists": backend in ling32_family.BACKENDS or (backend == "sycl" and bool(getattr(ling32_family, "SYCL_ENGINE_SHIPPED", False))),        # Intel lights up when the family says its engine ships "notes": notes, "mtp_default": ling32_fit.mtp_wanted(None, default_on=ling32_family.DEFAULT_MTP, vram_gib=vram_gib, unified=unified),
                 "mac": backend == "metal", "mac_advice": ling32_family.metal_ram_advice() if backend == "metal" else None}
 
     def ling32_size(self, family, model) -> dict | None:
