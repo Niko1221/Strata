@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Build the Windows package of the Ling-3.2-Air engine (strata-ling32.exe).  Local only: nothing is uploaded.
+
+    python tools/packaging/ling32/build_windows.py --version 0.2.25 --backend cuda --cuda-variant cuda13 --vcvars "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Auxiliary/Build/vcvars64.bat"
+    python tools/packaging/ling32/build_windows.py --version 0.2.25 --backend hip --hip-archs "gfx1151;gfx1201" --rocm C:/path/to/rocm
+
+CUDA: MSVC + the CUDA toolkit of the variant (CUDA_PATH names it; its bin/x64 DLLs are bundled by package_engine.py).  HIP: the ROCm SDK (hipcc, `--rocm`) as the 0.2.24 AMD packages.
+`--vcvars` is the Visual Studio environment script to run the build under (omit it from an "x64 Native Tools" prompt).  Steps: configure + build `strata-ling32` from engine/src/ling32, stage
+the program + BUILD.json + licences, check that it names itself (`--version`), package it with package_engine.py --shape ling32, then verify_pkg.py.  On the owner PC a build is a heavy job
+(jobq --lock heavy) of 5 to 15 minutes.
+
+CUDA archs default to "80;86;89;120" (Ampere and newer; only sm_86 / sm_120 have run the real model, the others are compiled only: say so in the release notes or pass --cuda-archs).
+HIP archs default to "gfx1151;gfx1201" (the two the model ran on).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[3]
+PACK = REPO / "tools" / "packaging"
+
+
+def run(cmd: list[str], vcvars: str | None, cwd: Path | None = None, env: dict | None = None) -> None:
+    if vcvars:
+        line = 'call "{}" >nul && '.format(vcvars) + subprocess.list2cmdline(cmd)
+        print("+", line, flush=True)
+        subprocess.run(["cmd", "/c", line], check=True, cwd=cwd, env=env)
+    else:
+        print("+", subprocess.list2cmdline(cmd), flush=True)
+        subprocess.run(cmd, check=True, cwd=cwd, env=env)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", required=True, help="the package version (the feed's engine version), for example 0.2.25")
+    ap.add_argument("--backend", choices=("cuda", "hip"), default="cuda")
+    ap.add_argument("--cuda-variant", choices=("cuda13", "cuda12"), default="cuda13")
+    ap.add_argument("--cuda-archs", default="80;86;89;120")
+    ap.add_argument("--hip-archs", default="gfx1151;gfx1201")
+    ap.add_argument("--rocm", default=os.environ.get("HIP_PATH") or "", help="the ROCm SDK folder (HIP builds)")
+    ap.add_argument("--vcvars", default="", help="vcvars64.bat of Visual Studio, when this is not an x64 Native Tools prompt")
+    ap.add_argument("--build-dir", type=Path, default=None)
+    ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument("--python", default=sys.executable)
+    ap.add_argument("--extra-cmake", default="", help="more configure arguments, space separated")
+    a = ap.parse_args(argv)
+
+    variant = a.cuda_variant if a.backend == "cuda" else ""
+    build = a.build_dir or REPO / f"build-ling32-win-{a.backend}{('-' + variant) if variant else ''}"
+    out = a.out or REPO / f"out-ling32-win-{variant or a.backend}"
+    extra = a.extra_cmake.split()
+    if a.backend == "cuda":
+        archs = [x for x in a.cuda_archs.replace(",", ";").split(";") if x]
+        real = ";".join(f"{x}-real" for x in archs)
+        cfg = ["-DLING32_CUDA=ON", f"-DLING32_CUDA_ARCH={real};{archs[-1]}-virtual"]
+        arch_args = [item for x in archs for item in ("--arch", f"sm_{x}")] + ["--arch", f"compute_{archs[-1]}"]
+        driver_args = ["--min-driver", "nvidia=" + ("580.65" if variant == "cuda13" else "575.51")]
+        build_id = f"release-{a.version}-ling32-win-{variant}"
+    else:
+        if not a.rocm:
+            ap.error("--rocm (or HIP_PATH) names the ROCm SDK for a HIP build")
+        archs = [x for x in a.hip_archs.replace(",", ";").split(";") if x]
+        cfg = ["-DLING32_HIP=ON", f"-DLING32_HIP_ARCH={';'.join(archs)}", f"-DCMAKE_PREFIX_PATH={a.rocm}"]
+        arch_args = [item for x in archs for item in ("--arch", x)]
+        driver_args = []
+        build_id = f"release-{a.version}-ling32-win-hip"
+
+    run(["cmake", "-G", "Ninja", "-S", str(REPO / "engine" / "src" / "ling32"), "-B", str(build), "-DCMAKE_BUILD_TYPE=Release", *cfg, *extra], a.vcvars or None)
+    run(["cmake", "--build", str(build), "--target", "strata-ling32", "-j", str(os.cpu_count() or 4)], a.vcvars or None)
+    exe = next((p for p in (build / "strata-ling32.exe", *build.rglob("strata-ling32.exe")) if p.is_file()), None)
+    if exe is None:
+        print(f"build_windows.py: strata-ling32.exe was not built in {build}", file=sys.stderr)
+        return 1
+
+    stage = Path(tempfile.mkdtemp(prefix="strata-ling32-stage-"))
+    try:
+        shutil.copy2(exe, stage / "strata-ling32.exe")
+        (stage / "BUILD.json").write_text(
+            '{"version": "%s", "source": "tools/packaging/ling32/build_windows.py", "backend": "%s", "variant": "%s", "shape": "ling32"}\n' % (a.version, a.backend, variant), encoding="utf-8")
+        (stage / "licenses").mkdir()
+        for src, name in ((REPO / "LICENSE", "LICENSE-strata.txt"), (PACK / "ling32" / "NOTICE-ling32.txt", "NOTICE-ling32.txt")):
+            if src.is_file():
+                shutil.copy2(src, stage / "licenses" / name)
+        if a.backend == "hip":                                          # the HIP runtime DLLs beside the program (package_engine bundles what the program imports from --search)
+            pass
+        first = subprocess.run([str(stage / "strata-ling32.exe"), "--version"], capture_output=True, text=True, timeout=60).stdout.strip().splitlines()[:1]
+        if not first or not first[0].startswith("strata-ling32"):
+            print(f"build_windows.py: strata-ling32.exe --version said {first!r}, not 'strata-ling32 <version>'", file=sys.stderr)
+            return 1
+        print("build_windows.py:", first[0])
+        out.mkdir(parents=True, exist_ok=True)
+        search = []
+        if a.backend == "hip":
+            search = ["--search", str(Path(a.rocm) / "bin")]
+        cmd = [a.python, str(PACK / "package_engine.py"), "--src", str(stage), "--backend", a.backend, "--version", a.version, "--out", str(out), *arch_args, *driver_args,
+               *(["--variant", variant] if variant else []), "--platform", "windows-x86_64", "--build-id", build_id, "--shape", "ling32", "--entrypoint", "strata-ling32.exe",
+               "--include", "licenses/*", *search]
+        print("+", subprocess.list2cmdline(cmd), flush=True)
+        subprocess.run(cmd, check=True)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    for folder in sorted(p for p in out.iterdir() if p.is_dir() and not p.name.startswith(".")):
+        subprocess.run([a.python, str(PACK / "ling32" / "verify_pkg.py"), str(folder)], check=True)
+    print("built:", out)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
