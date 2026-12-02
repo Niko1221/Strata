@@ -533,6 +533,53 @@ class FamilyData(unittest.TestCase):
         self.assertIn("std::atexit(loading_failed_note)", src)                          # the runtime's exit(4) is followed by the plain note
         self.assertIn("g_loading = false;       // the model and the engine buffers are made", src)
 
+    def test_the_release_is_one_word_in_the_shipped_sources_file(self):
+        import json as _json
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "ling32-sources.json"
+            src = [{"kind": "http-parts", "base": "https://huggingface.co/strata-engine/Ling-3.2-Air-Strata/resolve/main"}]
+            f.write_text(_json.dumps({"released": False, "sources": src}), encoding="utf-8")
+            self.assertFalse(ling32_family.released(f))
+            self.assertEqual(ling32_family.sources(env={}, shipped=f), [])                      # prepared but ignored
+            f.write_text(_json.dumps({"released": True, "sources": src}), encoding="utf-8")
+            self.assertTrue(ling32_family.released(f))
+            self.assertEqual([(s["kind"], s["base"]) for s in ling32_family.sources(env={}, shipped=f)], [("http-parts", src[0]["base"])])
+            f.write_text(_json.dumps({"sources": src}), encoding="utf-8")                        # no word: not released
+            self.assertFalse(ling32_family.released(f))
+            self.assertEqual(ling32_family.sources(env={}, shipped=f), [])
+            f.write_text(_json.dumps({"released": "yes", "sources": src}), encoding="utf-8")     # only the real true counts
+            self.assertFalse(ling32_family.released(f))
+            f.write_text("not json", encoding="utf-8")
+            self.assertFalse(ling32_family.released(f))
+            # a source set by hand works before the release, and comes first
+            f.write_text(_json.dumps({"released": True, "sources": src}), encoding="utf-8")
+            got = ling32_family.sources(env={ling32_family.SOURCE_ENV: "https://r2.example/x"}, shipped=f)
+            self.assertEqual([s["base"] for s in got], ["https://r2.example/x", src[0]["base"]])
+        shipped = _json.loads(ling32_family.SOURCES_FILE.read_text(encoding="utf-8"))
+        self.assertIs(shipped["released"], False)                                                 # the file in the repository is not released
+        self.assertEqual(shipped["sources"][0]["base"], "https://huggingface.co/strata-engine/Ling-3.2-Air-Strata/resolve/main")
+        self.assertEqual(ling32_family.sources(env={}), [])                                      # so nothing is offered by default
+
+    def test_the_intel_switch_turns_the_no_engine_warning_into_the_normal_flow(self):
+        def intel_notes():
+            return " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=16.0, ram_gb=64.0, vendor="intel"))
+        self.assertFalse(ling32_family.sycl_available())                                         # until L32-SYCL's package is in the feed
+        self.assertIn("no Intel engine yet", intel_notes())
+        with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", True):
+            self.assertTrue(ling32_family.sycl_available())
+            self.assertNotIn("no Intel engine yet", intel_notes())
+        self.assertIn("sycl", ling32_family.ENGINE_FLAGS)
+        self.assertIn("sycl", ling32_family.MTP_ENGINE_FLAGS)
+        self.assertEqual(ling32_family.backend_of(sycl=True), "sycl")
+
+    def test_128k_is_the_default_context_everywhere(self):
+        from strata_control import default_context
+        self.assertEqual(ling32_family.DEFAULT_CONTEXT, 131072)
+        self.assertEqual(ling32_fit.DEFAULT_CONTEXT, default_context.DEFAULT_CONTEXT)
+        self.assertEqual(default_context.pick(ling32_family.CONTEXTS), 131072)
+        self.assertEqual(ling32_fit.plan(96.0, 128.0)["ctx"], 131072)                           # the planner with no context asked for
+        self.assertEqual(S.parse_context("128k"), 131072)
+
     def test_old_nvidia_cards_get_one_honest_line_and_no_switch(self):
         def notes(cards, vendor="nvidia"):
             return S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=8.0, ram_gb=64.0, vendor=vendor, cards=cards)

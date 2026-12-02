@@ -439,7 +439,7 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     v = str(vendor or "").lower()
-    if v == "intel":
+    if v == "intel" and not ling32_family.sycl_available():
         out.append(Notice("warn", "Ling-3.2-Air has no Intel engine yet (it runs on NVIDIA, AMD and Apple Silicon).", "It will not start on this computer until one exists."))
     elif v == "amd":
         out.append(Notice("warn", "Ling-3.2-Air on AMD: tested on Radeon RX 9070 and Strix Halo class cards (RDNA 4, gfx1201 and gfx1151); other cards run unverified, older ones use slow fallback kernels.",

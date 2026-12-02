@@ -10627,7 +10627,7 @@ def ling32_offered(a=None) -> bool:
     """Is Ling-3.2-Air in the menu: a download source is configured (ling32_family.sources: STRATA_LING32_SOURCE, the config key, the shipped list, empty), or its files are already
     in the model folder.  The model is not published: with no source and no file there is nothing to offer (the owner decides the hosting at release)."""
     try:
-        if ling32_family.sources():
+        if ling32_family.released() or ling32_family.sources():
             return True
         return bool(a is not None and ling32_family.local_files(ling32_folder(a)))
     except Exception:                                  # noqa: BLE001 - the menu never fails on this
@@ -10872,7 +10872,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
     ok(f"size: {model}")
     vision, vision_device = ling32_vision_choice(a)             # pictures are on by default (the Vision shard is in the download set); --vision no leaves it out
     backend = ling32_backend(a, hip, amd)
-    if backend == "sycl":
+    if backend == "sycl" and not ling32_family.sycl_available():
         warn("Ling-3.2-Air has no Intel engine yet (it runs on NVIDIA, AMD and Apple Silicon): the engine will not start on this PC until one exists")
     elif backend == "hip":
         level, words = ling32_family.hip_support((gpu or {}).get("arch"))

@@ -66451,7 +66451,7 @@
    "family": "ling-3.2-air",
    "status": "opt-in",
    "default": "",
-   "note": "a base URL that holds the Ling-3.2-Air files (the model is not published; nothing is built in)",
+   "note": "a base URL that holds the Ling-3.2-Air files (a model held as parts: parts+<base>; the model is not published; nothing is built in)",
    "where": {
     "terminal/strata_control/ling32_family.py": "SOURCE_ENV = \"STRATA_LING32_SOURCE\""
    }
@@ -66462,7 +66462,7 @@
    "family": "ling-3.2-air",
    "status": "research",
    "default": "",
-   "note": "1 lists Ling-3.2-Air in the model list without a source or a file (the tests use it)",
+   "note": "1 lists Ling-3.2-Air in the model list without a source or a file (the tests use it); the release itself is the one word released in data/ling32-sources.json",
    "where": {
     "terminal/tools/strata_mcp.py": "STRATA_LING32_SHOW"
    }
