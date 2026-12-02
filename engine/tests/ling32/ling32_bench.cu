@@ -108,6 +108,7 @@ int main(int argc, char** argv) {
             int *i1, *i2;
             CK(cudaMalloc(&lg, size_t(NT) * E * 4)); CK(cudaMalloc(&w1, size_t(NT) * 64 * 4)); CK(cudaMalloc(&w2, size_t(NT) * 64 * 4));
             CK(cudaMalloc(&i1, size_t(NT) * 64 * 4)); CK(cudaMalloc(&i2, size_t(NT) * 64 * 4));
+            g_alflb_look = 1;   // the test covers the lookahead lists on the parallel kernel whatever the default
             long bad = 0, total = 0;
             const int tns[4] = {top_k, 24, 32, 64};   // the router's top 8, and the lookahead list lengths (kLookaheadTopN = 32)
             for (int variant = 0; variant < 16; ++variant) {
