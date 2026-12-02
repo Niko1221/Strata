@@ -102,8 +102,8 @@ public:
         }
         const bool want_fp8_kv = (kv_dtype_ == KvDtype::FP8_E4M3);
         effective_chunk_ = (acfg.active && opts.chunk_auto) ? acfg.effective_chunk : 0;
-        if (effective_chunk_ == 0 && opts.chunk_auto && ink_sycl::is_bmg_gpu() && ctx >= 16384 && par == 1) {
-            effective_chunk_ = 2048;
+        if (effective_chunk_ == 0 && opts.chunk_auto && ink_sycl::is_bmg_gpu() && par == 1) {
+            effective_chunk_ = (ctx <= 131072 && ink_sycl::dev_caps().global_mem >= (28ull << 30)) ? 4096 : 2048;
         }
         if (effective_chunk_ > 2048 && ctx > 131072) effective_chunk_ = 2048;
         const int run_chunk = (effective_chunk_ > 0) ? effective_chunk_ : opts.chunk;
@@ -190,7 +190,10 @@ public:
 
     void reset_slot(int slot) override { runner_.reset_slot(slot); }
     void hint_prompt_len(int slot, int prompt_len) override {
-        if (runner_.use_dflash2) runner_.df2.hint_prompt_len(slot, prompt_len);
+        if (runner_.use_dflash2) {
+            runner_.df2.hint_prompt_len(slot, prompt_len);
+            runner_.warmup_decode_graphs(slot, prompt_len);
+        }
     }
     void snapshot_slot(int slot) override { runner_.snapshot_slot(slot); }
     void rollback_slot(int slot, int keep_len) override { runner_.rollback_slot(slot, keep_len); }
@@ -200,9 +203,10 @@ public:
         if (!strata::ink::ink_tail_parse(spec, cfg, err)) return false;
         strata::ink::ink_tail_cfg() = cfg;
 #if defined(SYCL_EXT_ONEAPI_GRAPH)
-        if (!runner_.graphs.empty()) {
+        if (!runner_.graphs.empty() || runner_.tree_commit_graph_exec) {
             try { ink_sycl::wait(); } catch (...) {}
             runner_.graphs.clear();
+            runner_.tree_commit_graph_exec.reset();
         }
 #endif
         if (cfg.stats && runner_.b_tail_stats) {

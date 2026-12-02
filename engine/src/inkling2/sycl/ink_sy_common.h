@@ -164,13 +164,20 @@ struct SyKRec { sycl::event ev; int line; const char* file; };
 struct SyKAgg { double ns = 0, gap_ns = 0; long n = 0; const char* file = ""; };
 struct SyKProf {
     bool on = false, rec = false;
+    int mode = 0;  // 1: M==1 (every 64), 2: M<=16 + drafter (every 8), 3: M>16 prefill (every 4)
     std::vector<SyKRec> pend;
     std::map<std::pair<const char*, int>, SyKAgg> agg;
     long steps = 0;
     double busy_ns = 0, span_ns = 0;
 };
 inline SyKProf& sy_kprof() {
-    static SyKProf p = [] { SyKProf q; const char* e = std::getenv("INK_SY_KPROF"); q.on = e && e[0] == '1'; return q; }();
+    static SyKProf p = [] {
+        SyKProf q;
+        const char* e = std::getenv("INK_SY_KPROF");
+        q.mode = (e && e[0] >= '1' && e[0] <= '3') ? (e[0] - '0') : 0;
+        q.on = (q.mode > 0);
+        return q;
+    }();
     return p;
 }
 inline void sy_kp_note(const sycl::event& e, int line, const char* file) {
@@ -306,10 +313,22 @@ inline SyProf& sy_prof() {
 inline void sy_kprof_begin(int M) {
     SyKProf& k = sy_kprof();
     if (!k.on) return;
-    k.pend.clear();
-    k.rec = (M == 1);
+    if (k.mode == 1) {
+        k.pend.clear();
+        k.rec = (M == 1);
+    } else if (k.mode == 2) {
+        if (M >= 1 && M <= 16) {
+            k.rec = true;  // keep any preceding drafter events in k.pend!
+        } else {
+            k.pend.clear();
+            k.rec = false;
+        }
+    } else if (k.mode == 3) {
+        k.pend.clear();
+        k.rec = (M > 16);
+    }
 }
-// End of a single-token step (all events are complete: the step ended with a wait): fold the events into the per-call-site table.
+// End of a profiled step (all events are complete: the step ended with a wait): fold the events into the per-call-site table.
 inline void sy_kprof_end() {
     SyKProf& k = sy_kprof();
     if (!k.on || !k.rec) return;
@@ -332,7 +351,8 @@ inline void sy_kprof_end() {
     k.span_ns += (double)(last_end - first_start);
     k.pend.clear();
     ++k.steps;
-    if (k.steps % 64 == 0) {
+    const long period = (k.mode == 1) ? 64 : (k.mode == 2) ? 8 : 4;
+    if (k.steps % period == 0) {
         const double n = (double)k.steps;
         std::vector<std::pair<std::pair<const char*, int>, SyKAgg>> v(k.agg.begin(), k.agg.end());
         std::sort(v.begin(), v.end(), [](const auto& x, const auto& y) { return x.second.ns > y.second.ns; });

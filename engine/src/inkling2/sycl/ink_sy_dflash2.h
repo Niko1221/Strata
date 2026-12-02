@@ -141,10 +141,12 @@ inline void k_df2_concat4_sg16(const float* taps4, float* out9216, int M, int M_
 // Head-RMSNorm + NeoX half-split RoPE (theta=10000) + store K/V into FP16 ring [slot, pos%2112, 1024]
 inline void k_df2_ctx_kv_store_sg16(
     const float* k_in, const float* v_in, const float* k_norm_w,
-    half* ring_k, half* ring_v, const int* slot_ids, const int* pos_buf, int M) {
+    half* ring_k, half* ring_v, const int* slot_ids, const int* pos_buf, int M,
+    const int32_t* d_valid_m = nullptr) {
     Q().parallel_for(NR2(df2_cfg::kKVH, (size_t)M, 128), [=](sycl::nd_item<2> it) INK_REQD_SG16 {
         float* sh = lmem<float, 16>(it);
         const int m = (int)it.get_group(0), kh = (int)it.get_group(1), d = (int)it.get_local_id(1);
+        if (d_valid_m != nullptr && m >= *d_valid_m) return;
         const int slot = slot_ids[m], pos = pos_buf[m];
         const int cell = ((pos % df2_cfg::kRingCap) + df2_cfg::kRingCap) % df2_cfg::kRingCap;
         const float* kp = k_in + ((size_t)m * df2_cfg::kKVH + kh) * df2_cfg::kHD;
@@ -182,9 +184,18 @@ struct alignas(16) Df2StepMeta {
 };
 
 struct Df2ForkInfo {
-    int32_t fork_step = -1;
-    int32_t alt_id    = -1;
-    float   alt_conf  = 0.0f;
+    int32_t fork_step   = -1;     // best fork step f1 in 0..4
+    int32_t alt_id      = -1;     // runner-up token at f1
+    float   alt_conf    = 0.0f;   // conditional prob at f1
+    float   alt_ev      = 0.0f;   // cum_surv[f1] * alt_conf
+    int32_t br1_tok[2]  = {-1, -1}; // conditioned rollout at f1+1, f1+2
+    float   br1_conf[2] = {0.0f, 0.0f};
+    int32_t fork2_step  = -1;     // 2nd-best fork step f2 in 0..4 (or f1 for 3rd-best!)
+    int32_t alt2_id     = -1;
+    float   alt2_conf   = 0.0f;
+    float   alt2_ev     = 0.0f;
+    int32_t br2_tok1    = -1;     // conditioned rollout at f2+1
+    float   br2_conf1   = 0.0f;
 };
 
 // Block-8 initialization: row 0 = embed_norm(anchor_tok), rows 1..7 = embed_norm(200056)
@@ -335,7 +346,111 @@ inline void k_df2_screen_q4_m7_sg16(
     const uint8_t* scr_q4, const half* scr_sc, int V_un,
     const int8_t* x_q8, const float* x_sc, float* raw_lg) {
     constexpr int K = df2_cfg::kH;
-    constexpr int NB = K / 32;  // 72
+    constexpr int NB = K / 32;  // 72 blocks of 32 (matches Xe2 8x16x32 INT8 XMX K=32 1-to-1!)
+#if INK_SY_HAS_JOINT_MATRIX
+    if (is_bmg_gpu() && !env_truthy_arc("STRATA_INK_NO_DF2_XMX_SCR")) {
+        namespace jm = sycl::ext::oneapi::experimental::matrix;
+        const int n_wg64 = (V_un + 63) / 64;
+        Q().submit([&](sycl::handler& h) {
+            sycl::local_accessor<int8_t, 1>  sA(8 * 64, h);    // 0.50 KiB
+            sycl::local_accessor<int8_t, 1>  sB(16 * 272, h);  // 4.25 KiB
+            sycl::local_accessor<int32_t, 1> sC(4 * 128, h);   // 2.00 KiB -> 6.75 KiB total (8 WGs/core!)
+            sycl::local_accessor<half, 1>    sSc(2 * 64, h);   // 0.25 KiB
+            h.parallel_for(NR((size_t)n_wg64, 64), [V_un, scr_q4, scr_sc, x_q8, x_sc, raw_lg, sA, sB, sC, sSc](sycl::nd_item<1> it) INK_REQD_SG16 {
+                const int wg_row0 = (int)it.get_group(0) * 64;
+                const int tid = (int)it.get_local_id(0);
+                const int sgi = tid >> 4, lane = tid & 15;
+                auto grp = it.get_group();
+                auto sA_mp = sA.template get_multi_ptr<sycl::access::decorated::no>();
+                auto sB_mp = sB.template get_multi_ptr<sycl::access::decorated::no>();
+                auto sC_mp = sC.template get_multi_ptr<sycl::access::decorated::no>();
+                (void)sA_mp; (void)sB_mp; (void)sC_mp;
+#if INK_SY_DEV_JM_SG16
+                auto sg = it.get_sub_group();
+                jm::joint_matrix<sycl::sub_group, int8_t, jm::use::a, 8, 32, jm::layout::row_major> a_m;
+                jm::joint_matrix<sycl::sub_group, int8_t, jm::use::b, 32, 16, jm::layout::ext_intel_packed> b_m;
+                jm::joint_matrix<sycl::sub_group, int32_t, jm::use::accumulator, 8, 16> c_m;
+#endif
+                int32_t* sB_i32 = reinterpret_cast<int32_t*>(sB.template get_multi_ptr<sycl::access::decorated::no>().get());
+                sycl::uint4* sA_u4 = reinterpret_cast<sycl::uint4*>(sA.template get_multi_ptr<sycl::access::decorated::no>().get());
+                const int gn_w = wg_row0 + tid;
+                float f_acc[7] = {};
+
+                auto unpack_lo4 = [](uint32_t v) -> int32_t {
+                    const uint32_t b0 = (uint32_t)(uint8_t)((int8_t)((v & 0x0Fu) - 8));
+                    const uint32_t b1 = (uint32_t)(uint8_t)((int8_t)(((v >> 8) & 0x0Fu) - 8));
+                    const uint32_t b2 = (uint32_t)(uint8_t)((int8_t)(((v >> 16) & 0x0Fu) - 8));
+                    const uint32_t b3 = (uint32_t)(uint8_t)((int8_t)(((v >> 24) & 0x0Fu) - 8));
+                    return (int32_t)(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+                };
+                auto unpack_hi4 = [](uint32_t v) -> int32_t {
+                    const uint32_t b0 = (uint32_t)(uint8_t)((int8_t)(((v >> 4) & 0x0Fu) - 8));
+                    const uint32_t b1 = (uint32_t)(uint8_t)((int8_t)(((v >> 12) & 0x0Fu) - 8));
+                    const uint32_t b2 = (uint32_t)(uint8_t)((int8_t)(((v >> 20) & 0x0Fu) - 8));
+                    const uint32_t b3 = (uint32_t)(uint8_t)((int8_t)(((v >> 28) & 0x0Fu) - 8));
+                    return (int32_t)(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+                };
+
+                for (int b0 = 0; b0 < NB; b0 += 2) {
+                    if (tid < 32) {
+                        const int r = tid >> 2, c16 = (tid & 3) * 16;
+                        sA_u4[tid] = (r < 7) ? *reinterpret_cast<const sycl::uint4*>(x_q8 + (size_t)r * K + b0 * 32 + c16)
+                                             : sycl::uint4(0u);
+                    }
+                    sycl::uint4 w0(0x88888888u), w1(0x88888888u);
+                    sycl::half2 sc2((half)0.0f);
+                    if (gn_w < V_un) {
+                        const sycl::uint4* wp = reinterpret_cast<const sycl::uint4*>(scr_q4 + (size_t)gn_w * (K / 2)) + b0;
+                        w0 = wp[0];
+                        w1 = wp[1];
+                        sc2 = *reinterpret_cast<const sycl::half2*>(scr_sc + (size_t)gn_w * NB + b0);
+                    }
+                    sSc[0 * 64 + tid] = sc2.x();
+                    sSc[1 * 64 + tid] = sc2.y();
+                    sB_i32[0  * 68 + tid] = unpack_lo4(w0.x()); sB_i32[1  * 68 + tid] = unpack_lo4(w0.y());
+                    sB_i32[2  * 68 + tid] = unpack_lo4(w0.z()); sB_i32[3  * 68 + tid] = unpack_lo4(w0.w());
+                    sB_i32[4  * 68 + tid] = unpack_hi4(w0.x()); sB_i32[5  * 68 + tid] = unpack_hi4(w0.y());
+                    sB_i32[6  * 68 + tid] = unpack_hi4(w0.z()); sB_i32[7  * 68 + tid] = unpack_hi4(w0.w());
+                    sB_i32[8  * 68 + tid] = unpack_lo4(w1.x()); sB_i32[9  * 68 + tid] = unpack_lo4(w1.y());
+                    sB_i32[10 * 68 + tid] = unpack_lo4(w1.z()); sB_i32[11 * 68 + tid] = unpack_lo4(w1.w());
+                    sB_i32[12 * 68 + tid] = unpack_hi4(w1.x()); sB_i32[13 * 68 + tid] = unpack_hi4(w1.y());
+                    sB_i32[14 * 68 + tid] = unpack_hi4(w1.z()); sB_i32[15 * 68 + tid] = unpack_hi4(w1.w());
+                    sycl::group_barrier(grp);
+#if INK_SY_DEV_JM_SG16
+                    auto pS = sC_mp + sgi * 128;
+                    const float ws0 = (float)sSc[0 * 64 + tid];
+                    const float ws1 = (float)sSc[1 * 64 + tid];
+                    jm::joint_matrix_fill(sg, c_m, 0);
+                    jm::joint_matrix_load(sg, a_m, sA_mp, 64);
+                    jm::joint_matrix_load(sg, b_m, sB_mp + sgi * 64, 272);
+                    jm::joint_matrix_mad(sg, c_m, a_m, b_m, c_m);
+                    jm::joint_matrix_store(sg, c_m, pS, 16, jm::layout::row_major);
+                    sycl::group_barrier(sg);
+#pragma unroll
+                    for (int m = 0; m < 7; ++m) f_acc[m] += (float)pS[m * 16 + lane] * ws0;
+                    sycl::group_barrier(sg);
+
+                    jm::joint_matrix_fill(sg, c_m, 0);
+                    jm::joint_matrix_load(sg, a_m, sA_mp + 32, 64);
+                    jm::joint_matrix_load(sg, b_m, sB_mp + 8 * 272 + sgi * 64, 272);
+                    jm::joint_matrix_mad(sg, c_m, a_m, b_m, c_m);
+                    jm::joint_matrix_store(sg, c_m, pS, 16, jm::layout::row_major);
+                    sycl::group_barrier(sg);
+#pragma unroll
+                    for (int m = 0; m < 7; ++m) f_acc[m] += (float)pS[m * 16 + lane] * ws1;
+#endif
+                    sycl::group_barrier(grp);
+                }
+                if (gn_w < V_un) {
+#pragma unroll
+                    for (int m = 0; m < 7; ++m) raw_lg[(size_t)m * V_un + gn_w] = f_acc[m] * x_sc[m];
+                }
+                (void)lane;
+            });
+        });
+        return;
+    }
+#endif
     const int n_wg = (V_un + 15) / 16;
     Q().submit([&](sycl::handler& h) {
         sycl::local_accessor<sycl::uint4, 1> sX_lo(7 * NB, h);
@@ -568,79 +683,110 @@ inline void k_df2_block_attn_sg16(
     int slot, int pos0, int ctx_lo, int ctx_hi,
     const Df2StepMeta* d_meta = nullptr) {
     const float scale = 1.0f / std::sqrt((float)df2_cfg::kHD);
+    // 4-Head GQA Shared + 128-bit LSC half8 Vectorized Attention (NR2(8, 8, 128) = 64 WGs -> 4.0x less KV DRAM/L2 traffic!)
     Q().submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> sh_m(8, h);
-        sycl::local_accessor<float, 1> sh_l(8, h);
-        sycl::local_accessor<float, 1> sh_o(8 * df2_cfg::kHD, h);
-        h.parallel_for(NR2(df2_cfg::kQH, df2_cfg::kBlock, 128), [=](sycl::nd_item<2> it) INK_REQD_SG16 {
-            const int r = (int)it.get_group(0), head = (int)it.get_group(1);
+        sycl::local_accessor<float, 1> sh_m(4 * 8, h);
+        sycl::local_accessor<float, 1> sh_l(4 * 8, h);
+        sycl::local_accessor<float, 1> sh_o(4 * 8 * df2_cfg::kHD, h);  // 16.0 KiB
+        h.parallel_for(NR2(df2_cfg::kKVH, df2_cfg::kBlock, 128), [=](sycl::nd_item<2> it) INK_REQD_SG16 {
+            const int r = (int)it.get_group(0), kh = (int)it.get_group(1);
             const int tid = (int)it.get_local_id(1);
             const int sg = tid >> 4, lane = tid & 15;
-            const int kh = head >> 2;  // 32 / 8 = 4 Q heads per KV head
             const int sl = d_meta ? d_meta->slot : slot;
             const int p0 = d_meta ? d_meta->anchor_pos : pos0;
             const int clo = d_meta ? d_meta->clo : ctx_lo;
             const int chi = d_meta ? d_meta->chi : ctx_hi;
 
-            float qv[8], o_acc[8];
-            const float* qp = q_buf + ((size_t)r * df2_cfg::kQH + head) * df2_cfg::kHD + lane * 8;
+            float qv[4][8], o_acc[4][8];
+            float m_max[4], l_sum[4];
 #pragma unroll
-            for (int u = 0; u < 8; ++u) { qv[u] = qp[u] * scale; o_acc[u] = 0.0f; }
+            for (int hs = 0; hs < 4; ++hs) {
+                const int head = kh * 4 + hs;
+                const float* qp = q_buf + ((size_t)r * df2_cfg::kQH + head) * df2_cfg::kHD + lane * 8;
+                const sycl::float4 q0 = *reinterpret_cast<const sycl::float4*>(qp);
+                const sycl::float4 q1 = *reinterpret_cast<const sycl::float4*>(qp + 4);
+                qv[hs][0] = q0.x() * scale; qv[hs][1] = q0.y() * scale; qv[hs][2] = q0.z() * scale; qv[hs][3] = q0.w() * scale;
+                qv[hs][4] = q1.x() * scale; qv[hs][5] = q1.y() * scale; qv[hs][6] = q1.z() * scale; qv[hs][7] = q1.w() * scale;
+#pragma unroll
+                for (int u = 0; u < 8; ++u) o_acc[hs][u] = 0.0f;
+                m_max[hs] = -1e30f;
+                l_sum[hs] = 0.0f;
+            }
 
             const int lo = sycl::max(clo, p0 + r - (df2_cfg::kWindow - 1));
             const int c_end = sycl::min(chi, p0);
-            float m_max = -1e30f;
-            float l_sum = 0.0f;
             const size_t slot_base = (size_t)sl * df2_cfg::kRingCap;
 
-            // 1. Context cells in ring [lo, c_end)
+            // 1. Context cells in ring [lo, c_end) - 128-bit vec<half, 8> shared across all 4 GQA heads!
             for (int k = lo + sg; k < c_end; k += 8) {
                 const int cell = k % df2_cfg::kRingCap;
                 const size_t kv_off = ((slot_base + cell) * df2_cfg::kKVH + kh) * df2_cfg::kHD + lane * 8;
-                float dt = 0.0f;
+                const sycl::vec<half, 8> kv8 = *reinterpret_cast<const sycl::vec<half, 8>*>(ring_k + kv_off);
+                const sycl::vec<half, 8> vv8 = *reinterpret_cast<const sycl::vec<half, 8>*>(ring_v + kv_off);
+                float kf[8], vf[8];
 #pragma unroll
-                for (int u = 0; u < 8; ++u) dt += qv[u] * (float)ring_k[kv_off + u];
-                const float sc = sg_sum(it, dt);
-                const float mn = sycl::fmax(m_max, sc);
-                const float corr = sycl::exp(m_max - mn);
-                const float p = sycl::exp(sc - mn);
-                l_sum = l_sum * corr + p;
-                m_max = mn;
+                for (int u = 0; u < 8; ++u) { kf[u] = (float)kv8[u]; vf[u] = (float)vv8[u]; }
 #pragma unroll
-                for (int u = 0; u < 8; ++u) o_acc[u] = o_acc[u] * corr + p * (float)ring_v[kv_off + u];
+                for (int hs = 0; hs < 4; ++hs) {
+                    float dt = 0.0f;
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) dt += qv[hs][u] * kf[u];
+                    const float sc = sg_sum(it, dt);
+                    const float mn = sycl::fmax(m_max[hs], sc);
+                    const float corr = sycl::exp(m_max[hs] - mn);
+                    const float p = sycl::exp(sc - mn);
+                    l_sum[hs] = l_sum[hs] * corr + p;
+                    m_max[hs] = mn;
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) o_acc[hs][u] = o_acc[hs][u] * corr + p * vf[u];
+                }
             }
 
-            // 2. Non-causal intra-block cells 0..7 (each of 8 SGs takes 1 block cell sg!)
+            // 2. Non-causal intra-block cells 0..7 (each of 8 SGs takes 1 block cell sg, shared across 4 GQA heads!)
             {
                 const int b = sg;
                 const size_t boff = ((size_t)b * df2_cfg::kKVH + kh) * df2_cfg::kHD + lane * 8;
-                float dt = 0.0f;
+                const sycl::float4 k0 = *reinterpret_cast<const sycl::float4*>(blk_k + boff);
+                const sycl::float4 k1 = *reinterpret_cast<const sycl::float4*>(blk_k + boff + 4);
+                const sycl::float4 v0 = *reinterpret_cast<const sycl::float4*>(blk_v + boff);
+                const sycl::float4 v1 = *reinterpret_cast<const sycl::float4*>(blk_v + boff + 4);
+                const float kf[8] = {k0.x(), k0.y(), k0.z(), k0.w(), k1.x(), k1.y(), k1.z(), k1.w()};
+                const float vf[8] = {v0.x(), v0.y(), v0.z(), v0.w(), v1.x(), v1.y(), v1.z(), v1.w()};
 #pragma unroll
-                for (int u = 0; u < 8; ++u) dt += qv[u] * blk_k[boff + u];
-                const float sc = sg_sum(it, dt);
-                const float mn = sycl::fmax(m_max, sc);
-                const float corr = sycl::exp(m_max - mn);
-                const float p = sycl::exp(sc - mn);
-                l_sum = l_sum * corr + p;
-                m_max = mn;
+                for (int hs = 0; hs < 4; ++hs) {
+                    float dt = 0.0f;
 #pragma unroll
-                for (int u = 0; u < 8; ++u) o_acc[u] = o_acc[u] * corr + p * blk_v[boff + u];
+                    for (int u = 0; u < 8; ++u) dt += qv[hs][u] * kf[u];
+                    const float sc = sg_sum(it, dt);
+                    const float mn = sycl::fmax(m_max[hs], sc);
+                    const float corr = sycl::exp(m_max[hs] - mn);
+                    const float p = sycl::exp(sc - mn);
+                    l_sum[hs] = l_sum[hs] * corr + p;
+                    m_max[hs] = mn;
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) o_acc[hs][u] = o_acc[hs][u] * corr + p * vf[u];
+                }
             }
 
-            if (lane == 0) { sh_m[sg] = m_max; sh_l[sg] = l_sum; }
 #pragma unroll
-            for (int u = 0; u < 8; ++u) sh_o[sg * df2_cfg::kHD + lane * 8 + u] = o_acc[u];
+            for (int hs = 0; hs < 4; ++hs) {
+                if (lane == 0) { sh_m[hs * 8 + sg] = m_max[hs]; sh_l[hs * 8 + sg] = l_sum[hs]; }
+#pragma unroll
+                for (int u = 0; u < 8; ++u) sh_o[(hs * 8 + sg) * df2_cfg::kHD + lane * 8 + u] = o_acc[hs][u];
+            }
             sycl::group_barrier(it.get_group());
 
-            if (sg == 0) {
+            if (sg < 4) {
+                const int hs = sg;
+                const int head = kh * 4 + hs;
                 float gm = -1e30f;
-                for (int s = 0; s < 8; ++s) gm = sycl::fmax(gm, sh_m[s]);
+                for (int s = 0; s < 8; ++s) gm = sycl::fmax(gm, sh_m[hs * 8 + s]);
                 float gl = 0.0f, go[8] = {};
                 for (int s = 0; s < 8; ++s) {
-                    const float w = sycl::exp(sh_m[s] - gm);
-                    gl += sh_l[s] * w;
+                    const float w = sycl::exp(sh_m[hs * 8 + s] - gm);
+                    gl += sh_l[hs * 8 + s] * w;
 #pragma unroll
-                    for (int u = 0; u < 8; ++u) go[u] += sh_o[s * df2_cfg::kHD + lane * 8 + u] * w;
+                    for (int u = 0; u < 8; ++u) go[u] += sh_o[(hs * 8 + s) * df2_cfg::kHD + lane * 8 + u] * w;
                 }
                 const float il = 1.0f / gl;
                 float* op = out_buf + ((size_t)r * df2_cfg::kQH + head) * df2_cfg::kHD + lane * 8;
@@ -752,7 +898,8 @@ inline void k_df2_top16_tail_sg16(
     });
 }
 
-// Sequential 7-step rank-256 bilinear selector on GPU (1 WG of 256 threads: 1 thread per rank dim k=0..255!)
+// Sequential 7-step rank-256 bilinear selector + conditioned 2-branch fork rollout on GPU
+// (1 WG of 256 threads: 1 thread per rank dim k=0..255, 100% WG-uniform barriers, SYCL graph capturable!)
 inline void k_df2_select7_sg16(
     const float* top_val, const int32_t* top_idx, const float* tail_m, const float* tail_l,
     const float* g_proj, const uint16_t* pred_cb_bf16, const uint16_t* succ_cb_bf16,
@@ -762,18 +909,38 @@ inline void k_df2_select7_sg16(
     Q().submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh_red(16, h);
         sycl::local_accessor<float, 1> sh_sc(df2_cfg::kTopK, h);
-        sycl::local_accessor<int32_t, 1> sh_prev(1, h);
+        sycl::local_accessor<int32_t, 1> sh_prev(4, h);
         h.parallel_for(NR(1, 256), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
             const int k = (int)it.get_local_id(0);
             auto grp = it.get_group();
             if (k == 0) {
                 sh_prev[0] = d_meta ? d_meta->anchor_tok : anchor_tok;
-                if (out_fork) { out_fork->fork_step = -1; out_fork->alt_id = -1; out_fork->alt_conf = 0.0f; }
+                sh_prev[1] = -1; sh_prev[2] = -1; sh_prev[3] = -1;
+                if (out_fork) {
+                    out_fork->fork_step = -1; out_fork->alt_id = -1;
+                    out_fork->alt_conf = 0.0f; out_fork->alt_ev = 0.0f;
+                    out_fork->br1_tok[0] = -1; out_fork->br1_tok[1] = -1;
+                    out_fork->br1_conf[0] = 0.0f; out_fork->br1_conf[1] = 0.0f;
+                    out_fork->fork2_step = -1; out_fork->alt2_id = -1;
+                    out_fork->alt2_conf = 0.0f; out_fork->alt2_ev = 0.0f;
+                    out_fork->br2_tok1 = -1; out_fork->br2_conf1 = 0.0f;
+                }
             }
             sycl::group_barrier(grp);
 
             float cum_surv = 1.0f;
-            float best_fork_ev = 0.0f;
+            int32_t f1_step = -1, f1_id = -1, f2_step = -1, f2_id = -1;
+            float   f1_conf = 0.0f, f1_ev = 0.0f, f2_conf = 0.0f, f2_ev = 0.0f;
+
+            auto consider_fork = [&](int st, int32_t tid_c, float p_c, float ev_c) {
+                if (tid_c < 0 || ev_c <= 0.0f) return;
+                if (ev_c > f1_ev) {
+                    f2_step = f1_step; f2_id = f1_id; f2_conf = f1_conf; f2_ev = f1_ev;
+                    f1_step = st;      f1_id = tid_c; f1_conf = p_c;     f1_ev = ev_c;
+                } else if (ev_c > f2_ev && !(st == f1_step && tid_c == f1_id)) {
+                    f2_step = st;      f2_id = tid_c; f2_conf = p_c;     f2_ev = ev_c;
+                }
+            };
 
             for (int d = 0; d < 7; ++d) {
                 const int32_t prev = sh_prev[0];
@@ -787,14 +954,18 @@ inline void k_df2_select7_sg16(
                     sycl::group_barrier(grp);
                 }
                 if (k == 0) {
-                    int best = 0, sec = -1;
-                    float best_s = sh_sc[0], sec_s = -1e38f;
+                    int best = 0, sec = -1, thd = -1;
+                    float best_s = sh_sc[0], sec_s = -1e38f, thd_s = -1e38f;
                     for (int c = 1; c < df2_cfg::kTopK; ++c) {
                         if (sh_sc[c] > best_s) {
+                            thd = sec; thd_s = sec_s;
                             sec = best; sec_s = best_s;
                             best_s = sh_sc[c]; best = c;
                         } else if (sh_sc[c] > sec_s) {
+                            thd = sec; thd_s = sec_s;
                             sec = c; sec_s = sh_sc[c];
+                        } else if (sh_sc[c] > thd_s) {
+                            thd = c; thd_s = sh_sc[c];
                         }
                     }
                     const int32_t pick = top_idx[(size_t)d * df2_cfg::kTopK + best];
@@ -813,19 +984,108 @@ inline void k_df2_select7_sg16(
                     const float denom = sum16 + tail_l[d] * sycl::exp(tail_m[d] - m_ref);
                     const float p_best = (denom > 0.0f) ? (sycl::exp(sc_cap[best] - m_ref) / denom) : 0.0f;
                     out_conf[d] = p_best;
-                    if (out_fork && d <= 2 && sec >= 0 && denom > 0.0f) {
-                        const float p_sec = sycl::exp(sc_cap[sec] - m_ref) / denom;
-                        const float ev = cum_surv * p_sec;
-                        if (ev > best_fork_ev) {
-                            best_fork_ev = ev;
-                            out_fork->fork_step = d;
-                            out_fork->alt_id = top_idx[(size_t)d * df2_cfg::kTopK + sec];
-                            out_fork->alt_conf = p_sec;
+                    if (out_fork && d <= 4 && denom > 0.0f) {
+                        if (sec >= 0) {
+                            const float p_sec = sycl::exp(sc_cap[sec] - m_ref) / denom;
+                            consider_fork(d, top_idx[(size_t)d * df2_cfg::kTopK + sec], p_sec, cum_surv * p_sec);
+                        }
+                        if (d <= 2 && thd >= 0) {
+                            const float p_thd = sycl::exp(sc_cap[thd] - m_ref) / denom;
+                            consider_fork(d, top_idx[(size_t)d * df2_cfg::kTopK + thd], p_thd, cum_surv * p_thd);
                         }
                     }
                     cum_surv *= p_best;
                 }
                 sycl::group_barrier(grp);
+            }
+
+            if (out_fork) {
+                if (k == 0) {
+                    out_fork->fork_step  = f1_step; out_fork->alt_id    = f1_id;
+                    out_fork->alt_conf   = f1_conf; out_fork->alt_ev    = f1_ev;
+                    out_fork->fork2_step = f2_step; out_fork->alt2_id   = f2_id;
+                    out_fork->alt2_conf  = f2_conf; out_fork->alt2_ev   = f2_ev;
+                    sh_prev[0] = f1_id;
+                    sh_prev[1] = f1_step;
+                    sh_prev[2] = f2_id;
+                    sh_prev[3] = f2_step;
+                }
+                sycl::group_barrier(grp);
+
+                // Conditioned 2-step rollout for Branch 1 (at f1_step + 1, f1_step + 2)
+                const int b1_s = sh_prev[1];
+                for (int r = 0; r < 2; ++r) {
+                    const int dd = b1_s + 1 + r;
+                    if (b1_s >= 0 && dd < 7) {
+                        const int32_t prev = sh_prev[0];
+                        const float pg = bf16_to_f32(pred_cb_bf16[(size_t)prev * df2_cfg::kRank + k])
+                                       * g_proj[(size_t)dd * df2_cfg::kRank + k];
+                        for (int c = 0; c < df2_cfg::kTopK; ++c) {
+                            const int32_t cid = top_idx[(size_t)dd * df2_cfg::kTopK + c];
+                            const float prod = pg * bf16_to_f32(succ_cb_bf16[(size_t)cid * df2_cfg::kRank + k]);
+                            const float dot = wg_sum16(it, prod, sh_red);
+                            if (k == 0) sh_sc[c] = top_val[(size_t)dd * df2_cfg::kTopK + c] + dot;
+                            sycl::group_barrier(grp);
+                        }
+                        if (k == 0) {
+                            int best = 0;
+                            float best_s = sh_sc[0];
+                            for (int c = 1; c < df2_cfg::kTopK; ++c) {
+                                if (sh_sc[c] > best_s) { best_s = sh_sc[c]; best = c; }
+                            }
+                            const int32_t pick = top_idx[(size_t)dd * df2_cfg::kTopK + best];
+                            sh_prev[0] = pick;
+                            float sc_cap[df2_cfg::kTopK];
+                            float m_ref = tail_m[dd];
+                            for (int c = 0; c < df2_cfg::kTopK; ++c) {
+                                sc_cap[c] = cap * sycl::tanh(sycl::clamp(sh_sc[c] * icap, -15.0f, 15.0f));
+                                if (sc_cap[c] > m_ref) m_ref = sc_cap[c];
+                            }
+                            float sum16 = 0.0f;
+                            for (int c = 0; c < df2_cfg::kTopK; ++c) sum16 += sycl::exp(sc_cap[c] - m_ref);
+                            const float denom = sum16 + tail_l[dd] * sycl::exp(tail_m[dd] - m_ref);
+                            out_fork->br1_tok[r]  = pick;
+                            out_fork->br1_conf[r] = (denom > 0.0f) ? (sycl::exp(sc_cap[best] - m_ref) / denom) : 0.0f;
+                        }
+                        sycl::group_barrier(grp);
+                    }
+                }
+
+                // Conditioned 1-step rollout for Branch 2 (at f2_step + 1)
+                const int b2_s = sh_prev[3];
+                const int dd2 = b2_s + 1;
+                if (b2_s >= 0 && dd2 < 7) {
+                    const int32_t prev2 = sh_prev[2];
+                    const float pg2 = bf16_to_f32(pred_cb_bf16[(size_t)prev2 * df2_cfg::kRank + k])
+                                    * g_proj[(size_t)dd2 * df2_cfg::kRank + k];
+                    for (int c = 0; c < df2_cfg::kTopK; ++c) {
+                        const int32_t cid = top_idx[(size_t)dd2 * df2_cfg::kTopK + c];
+                        const float prod = pg2 * bf16_to_f32(succ_cb_bf16[(size_t)cid * df2_cfg::kRank + k]);
+                        const float dot = wg_sum16(it, prod, sh_red);
+                        if (k == 0) sh_sc[c] = top_val[(size_t)dd2 * df2_cfg::kTopK + c] + dot;
+                        sycl::group_barrier(grp);
+                    }
+                    if (k == 0) {
+                        int best = 0;
+                        float best_s = sh_sc[0];
+                        for (int c = 1; c < df2_cfg::kTopK; ++c) {
+                            if (sh_sc[c] > best_s) { best_s = sh_sc[c]; best = c; }
+                        }
+                        const int32_t pick = top_idx[(size_t)dd2 * df2_cfg::kTopK + best];
+                        float sc_cap[df2_cfg::kTopK];
+                        float m_ref = tail_m[dd2];
+                        for (int c = 0; c < df2_cfg::kTopK; ++c) {
+                            sc_cap[c] = cap * sycl::tanh(sycl::clamp(sh_sc[c] * icap, -15.0f, 15.0f));
+                            if (sc_cap[c] > m_ref) m_ref = sc_cap[c];
+                        }
+                        float sum16 = 0.0f;
+                        for (int c = 0; c < df2_cfg::kTopK; ++c) sum16 += sycl::exp(sc_cap[c] - m_ref);
+                        const float denom = sum16 + tail_l[dd2] * sycl::exp(tail_m[dd2] - m_ref);
+                        out_fork->br2_tok1  = pick;
+                        out_fork->br2_conf1 = (denom > 0.0f) ? (sycl::exp(sc_cap[best] - m_ref) / denom) : 0.0f;
+                    }
+                    sycl::group_barrier(grp);
+                }
             }
         });
     });
@@ -938,8 +1198,8 @@ struct InkSyDFlash2 {
         int      failed_wr         = 0;
         int      failed_cnt        = 0;
         double   pld_gen_step_p    = 0.90;
-        double   pld_prompt_step_p = 0.78;
-        double   ema_df2_rate      = 0.14;  // tokens / rel_cost
+        double   pld_prompt_step_p = 0.88;
+        double   ema_df2_rate      = 1.85;  // tokens / rel_cost
 
         void clear() {
             toks.clear();
@@ -951,8 +1211,8 @@ struct InkSyDFlash2 {
             failed_wr = 0;
             failed_cnt = 0;
             pld_gen_step_p = 0.90;
-            pld_prompt_step_p = 0.72;
-            ema_df2_rate = 2.85;
+            pld_prompt_step_p = 0.88;
+            ema_df2_rate = 1.85;
         }
     };
     std::vector<SlotSuffixState> sfx_state;
@@ -1160,15 +1420,15 @@ struct InkSyDFlash2 {
     }
 
     static float rel_verify_cost_b70(int M, int anchor_pos) noexcept {
-        // B70 verify relative cost curve (trunk + 128K Split-K KV + unembed read ONCE across all M=1..16!):
+        // B70 Step-3 + XMX Split-K verify relative cost curve
+        // (Q8_ROW XMX BM=8, BF16 K-tiled SLM, MX8 unembed, and XMX Split-K read weights/KV 1x across M=1..16!):
         static constexpr float kBase[17] = {
-            1.00f, 1.00f, 1.32f, 1.56f, 1.78f, 1.98f, 2.16f, 2.33f, 2.49f,
-            2.65f, 2.80f, 2.94f, 3.08f, 3.21f, 3.34f, 3.46f, 3.58f
+            1.00f, 1.00f, 1.18f, 1.30f, 1.40f, 1.48f, 1.56f, 1.63f, 1.70f,
+            1.78f, 1.86f, 1.94f, 2.02f, 2.10f, 2.18f, 2.26f, 2.34f
         };
         const float kv_share = std::min(0.45f, (float)std::max(0, anchor_pos) / 262144.0f);
-        const float m_base = (M <= 1) ? 1.0f : ((M <= 16) ? kBase[M] : (kBase[16] + 0.12f * (M - 16)));
-        // At long context (64K-128K), shared KV amortizes extra verify tokens even more strongly!
-        return (1.0f - kv_share) * m_base + kv_share * (1.0f + 0.08f * (float)(M - 1));
+        const float m_base = (M <= 1) ? 1.0f : ((M <= 16) ? kBase[M] : (kBase[16] + 0.08f * (M - 16)));
+        return (1.0f - kv_share) * m_base + kv_share * (1.0f + 0.05f * (float)(M - 1));
     }
 
     void observe_spec_step(int s, int32_t anchor_tok, int anchor_pos,
@@ -1512,6 +1772,12 @@ struct InkSyDFlash2 {
     void q8_linear(const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
         if (b70_kernels_enabled() && (K & 15) == 0) {
             k_quantize_x_q8_sg16(X, M, K, b_xq, b_xsc);
+#if INK_SY_HAS_JOINT_MATRIX
+            if (is_bmg_gpu() && M > 16 && (K & 31) == 0) {
+                k_jm_gemm_q8row_s8_sg16(Q(), W, N, K, N, b_xq, b_xsc, Y, M);
+                return;
+            }
+#endif
             const float* wsc = reinterpret_cast<const float*>(W);
             const int8_t* ws8 = reinterpret_cast<const int8_t*>(W + (size_t)N * 4);
             if (M <= 16) {
@@ -1608,6 +1874,47 @@ struct InkSyDFlash2 {
         }
     }
 
+    // SYCL-Graph-Capturable Winning-Path Ingest (fixed chunk=16, writes ONLY rows m < *d_valid_m!)
+    void ingest_gpu_win(const float* b_taps4_16, const int* b_slot_16, const int* b_pos_16, const int32_t* d_valid_m) {
+        if (!loaded) return;
+        constexpr int chunk = 16;
+        constexpr int M_stride = chunk * df2_cfg::kH;
+        constexpr int total = chunk * 4 * df2_cfg::kH;
+        float* dst_cat = d_cat9216;
+        Q().parallel_for(NR((total + 255) / 256, 256), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+            const int idx = (int)it.get_global_id(0);
+            if (idx >= total) return;
+            const int m = idx / (4 * df2_cfg::kH);
+            const int rem = idx % (4 * df2_cfg::kH);
+            const int t = rem / df2_cfg::kH;
+            const int d = rem % df2_cfg::kH;
+            dst_cat[idx] = (m < *d_valid_m) ? b_taps4_16[(size_t)t * M_stride + (size_t)m * df2_cfg::kH + d] : 0.0f;
+        });
+        q8_linear(fc_q8, df2_cfg::kH, 4 * df2_cfg::kH, d_cat9216, d_ing_h, chunk);
+        k_rms_norm_sg16(d_ing_h, hidden_norm, d_ing_h, df2_cfg::kH, chunk);
+#if INK_SY_HAS_JOINT_MATRIX
+        if (layers[0].w_qkv != nullptr && b70_kernels_enabled()) {
+            k_quantize_x_q8_sg16(d_ing_h, chunk, df2_cfg::kH, b_xq, b_xsc);
+            const int Nqkv = df2_cfg::kQ + 2 * df2_cfg::kKV;
+            for (int l = 0; l < df2_cfg::kL; ++l) {
+                const float* wsc_kv = reinterpret_cast<const float*>(layers[l].w_qkv) + df2_cfg::kQ;
+                const int8_t* ws8_kv = reinterpret_cast<const int8_t*>(layers[l].w_qkv + (size_t)Nqkv * 4) + (size_t)df2_cfg::kQ * df2_cfg::kH;
+                k_b70_q8row_m8_xmx_sg16(wsc_kv, ws8_kv, 2 * df2_cfg::kKV, df2_cfg::kH,
+                                        b_xq, b_xsc, d_ing_k, df2_cfg::kKV, d_ing_v, df2_cfg::kKV, nullptr, chunk);
+                k_df2_ctx_kv_store_sg16(d_ing_k, d_ing_v, layers[l].k_norm,
+                                        ring_k[l], ring_v[l], b_slot_16, b_pos_16, chunk, d_valid_m);
+            }
+            return;
+        }
+#endif
+        for (int l = 0; l < df2_cfg::kL; ++l) {
+            q8_linear(layers[l].wk, df2_cfg::kKV, df2_cfg::kH, d_ing_h, d_ing_k, chunk);
+            q8_linear(layers[l].wv, df2_cfg::kKV, df2_cfg::kH, d_ing_h, d_ing_v, chunk);
+            k_df2_ctx_kv_store_sg16(d_ing_k, d_ing_v, layers[l].k_norm,
+                                    ring_k[l], ring_v[l], b_slot_16, b_pos_16, chunk, d_valid_m);
+        }
+    }
+
     void update_ctx_hi(const int* h_slot_ids, const int* h_pos, int M) {
         if (!loaded || M <= 0) return;
         const int keep_cap = df2_cfg::kRingCap - 16;
@@ -1640,12 +1947,17 @@ struct InkSyDFlash2 {
         Df2ForkInfo* out_fork_opt = nullptr,
         bool* out_was_root_pld = nullptr,
         int32_t* out_pld_first = nullptr,
-        bool* out_pld_from_gen = nullptr) {
+        bool* out_pld_from_gen = nullptr,
+        int32_t* out_raw_d7 = nullptr,
+        float* out_raw_c7 = nullptr,
+        bool record_only = false) {
         if (out_was_root_pld) *out_was_root_pld = false;
         if (out_pld_first) *out_pld_first = -1;
         if (out_pld_from_gen) *out_pld_from_gen = false;
         if (out_fork_opt) *out_fork_opt = Df2ForkInfo{};
-        if (!loaded || max_draft <= 0 || slot < 0 || slot >= max_slots) return 0;
+        if (out_raw_d7) for (int i = 0; i < 7; ++i) out_raw_d7[i] = -1;
+        if (out_raw_c7) for (int i = 0; i < 7; ++i) out_raw_c7[i] = 0.0f;
+        if (!loaded || slot < 0 || slot >= max_slots || (!record_only && max_draft <= 0)) return 0;
 
         const int pld_cap = std::min({15, max_draft, max_m_cap - 1});
 #if defined(SYCL_EXT_ONEAPI_GRAPH)
@@ -1658,7 +1970,7 @@ struct InkSyDFlash2 {
 
         // 1. Choice A: Zero-Draft O(1) Hash-Indexed 128K+ Root-PLD (skips GPU drafter completely on strong suffix match!)
         //    When target_m48_graph is active, emits k=3 (M=4 SYCL graph) or k=7 (M=8 SYCL graph), or k=15 on >=92%-acc loops!
-        if (allow_pld && pld_cap >= 3 && anchor_pos >= 8 && slot < (int)sfx_state.size()) {
+        if (!record_only && allow_pld && pld_cap >= 3 && anchor_pos >= 8 && slot < (int)sfx_state.size()) {
             const auto& st = sfx_state[slot];
             if ((int)st.toks.size() >= anchor_pos) {
                 int32_t rkey[8];
@@ -1712,8 +2024,8 @@ struct InkSyDFlash2 {
                                 }
                             }
                         }
-                        const double ref_rate = std::max(2.40, st.ema_df2_rate);
-                        if (best_k_pld >= 3 && best_rate >= ref_rate * 1.08) {
+                        const double ref_rate = std::max(1.75, st.ema_df2_rate);
+                        if (best_k_pld >= 3 && best_rate >= ref_rate * 1.04) {
                             for (int i = 0; i < best_k_pld; ++i) {
                                 out_drafts[i] = cont[i];
                                 out_confs[i] = (float)p_step;
@@ -1730,12 +2042,14 @@ struct InkSyDFlash2 {
 
         const int clo = ctx_lo[slot];
         const int chi = ctx_hi[slot];
-        h_meta->slot = slot;
-        h_meta->anchor_tok = anchor_tok;
-        h_meta->anchor_pos = anchor_pos;
-        h_meta->clo = clo;
-        h_meta->chi = chi;
-        h2d(d_meta, h_meta, sizeof(Df2StepMeta));
+        if (!record_only) {
+            h_meta->slot = slot;
+            h_meta->anchor_tok = anchor_tok;
+            h_meta->anchor_pos = anchor_pos;
+            h_meta->clo = clo;
+            h_meta->chi = chi;
+            h2d(d_meta, h_meta, sizeof(Df2StepMeta));
+        }
 
         auto enqueue_df2 = [&]() {
             k_df2_init_block_sg16(emb_ti, emb_norm_w, b_x, anchor_tok, V_padded, d_meta);
@@ -1824,6 +2138,7 @@ struct InkSyDFlash2 {
                     df2_graph_emb_ptr = emb_ti.dev_ptr;
                     fprintf(stderr, "[ink_sycl_dflash2] SYCL graph recorded for 5-layer Block-8 drafter\n");
                 }
+                if (record_only) return 0;
                 Q().ext_oneapi_graph(*df2_graph_exec);
                 g_done = true;
             } catch (const std::exception& e) {
@@ -1831,9 +2146,12 @@ struct InkSyDFlash2 {
                 df2_graph_exec.reset();
                 fprintf(stderr, "[ink_sycl_dflash2] SYCL graph off: %s\n", e.what());
                 try { wait(); } catch (...) {}
+                if (record_only) return 0;
             }
         }
 #endif
+        if (record_only) return 0;
+        if (sy_kprof().mode == 2) sy_kprof().rec = true;
         if (!g_done) enqueue_df2();
 
         d2h(h_draft_stage, b_draft, 7 * sizeof(int32_t));
@@ -1843,6 +2161,8 @@ struct InkSyDFlash2 {
         const int32_t* h_d = h_draft_stage;
         const float* h_c = h_conf_stage;
         if (out_fork_opt) *out_fork_opt = *h_fork;
+        if (out_raw_d7) std::memcpy(out_raw_d7, h_d, 7 * sizeof(int32_t));
+        if (out_raw_c7) std::memcpy(out_raw_c7, h_c, 7 * sizeof(float));
 
         // Calibrated adaptive draft width on B70 cost curve!
         const int k_max = std::min({7, max_draft, max_m_cap - 1});
