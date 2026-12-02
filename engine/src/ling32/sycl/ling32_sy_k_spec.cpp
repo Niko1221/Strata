@@ -57,8 +57,8 @@ inline uint32_t f2key(float x) {
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
-using LocalU32 = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>;
-using LocalI32 = sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>;
+using LocalU32 = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::generic_space>;   // the work-group memory comes in as a plain pointer: generic space, not local_space
+using LocalI32 = sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::generic_space>;
 
 // the shared body of a draft pick: candidates (sorted desc, ties by lower id) -> token
 inline void pick_from_sorted(const SpecCfgDev* cfg, SpecDevState* st, int slot, const float* cv, const int* ci, int* ids, int* q_tok, float* q_p, int* q_n) {
