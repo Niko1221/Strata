@@ -1,6 +1,7 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
 #include "strata/core/verify_ecap.hpp"
+#include "strata/core/defer_rank.hpp"   // pancake STRATA_VERIFY_DEFER_CPU_BELOW
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/tail_skip_default.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -6065,13 +6066,56 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         d.ms_run += run_ms_extra;    // the batches ran inside the job loop: the pool's time stays the pool's
         d.ms_jobs -= run_ms_extra;
     }
+    // pancake STRATA_VERIFY_DEFER_CPU_BELOW (verify.cpp, core/defer_rank.hpp): the experts of the heavy CPU entries run first and
+    // ps->partial tells the GPU they are done.  A row comes out as in one pass: the pool cuts every phase by output rows, so a row
+    // never depends on the other jobs.  Not split (said once, one pass, the verifier raises the partial flag with the full one and that
+    // layer waits for all its rows): more entries than the plan holds, a cold layer's batches, a peer or helper cache GPU whose rows land
+    // after the CPU's.  Off (ps->partial null): nothing here runs.
+    const GpuPlanSink* ps = d.plan;
+    const bool heavy_on = ps != nullptr && ps->partial != nullptr && ps->weights != nullptr && ps->heavy > 0.0f;
+    const char* no_split = !heavy_on ? nullptr
+                         : (n > kMaxWindowEntries || n > ps->cap) ? "more entries than the plan holds"
+                         : npend > 0 ? "a cold layer runs its CPU experts in batches as they land"
+                         : (d.peer != nullptr || d.remote_count > 0) ? "a peer or helper cache GPU adds rows after the CPU's"
+                         : (!native && njobs > strata::kernels::cpu::ExpertPool::kMaxSplitMulti)
+                             ? "more CPU experts than the S2 pool's multi-token path takes"
+                         : nullptr;
+    const bool split = heavy_on && no_split == nullptr;
+    if (no_split != nullptr) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            std::fprintf(stderr, "strata verify: STRATA_VERIFY_DEFER_CPU_BELOW: a layer's CPU rows not split (%s): it waits for all of "
+                                 "them (said once)\n", no_split);
+    }
+    int nfirst = njobs;
+    if (split && njobs > 0) {
+        bool heavy_job[kMaxWindowEntries] = {};
+        for (int64_t i = 0; i < n; ++i)
+            if (kind[i] == -1 && strata::core::defer_heavy_entry(ps->weights, i, (int) k, ps->heavy, strata::core::defer_top()))
+                heavy_job[d.job_of[(size_t) ids[i]]] = true;
+        static thread_local std::vector<ExpertJobMulti> order;
+        order.clear();
+        for (int pass = 0; pass < 2; ++pass)
+            for (int j = 0; j < njobs; ++j)
+                if (heavy_job[j] == (pass == 0)) order.push_back(d.jobs_multi[(size_t) j]);
+        nfirst = 0;
+        for (int j = 0; j < njobs; ++j) nfirst += heavy_job[j] ? 1 : 0;
+        std::copy(order.begin(), order.end(), d.jobs_multi.begin());
+        // STRATA_VERIFY_DEFER_CPU_FOLD (defer_rank.hpp): at most n light jobs after some heavy ones run in the heavy pass - one pool pass, the
+        // partial flag after it; post(l) and late_add read the same rows as the split (the GPU picks them by the weight rule)
+        if (strata::core::defer_fold_light(nfirst, njobs - nfirst, strata::core::defer_fold_width())) nfirst = njobs;
+    }
     const auto c3 = std::chrono::steady_clock::now();
     if (d.plan != nullptr) d.plan->cpu_jobs = njobs;
     pt("run", njobs);
-    if (njobs > 0 && npend == 0) {
-        if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs, arithmetic);
-        else d.pool->run_split_multi(d.jobs_multi.data(), njobs);
-    }
+    auto run_jobs = [&](ExpertJobMulti* jobs, int nj) {
+        if (nj <= 0 || npend != 0) return;   // a cold layer's batches ran in the loop above
+        if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], jobs, nj, arithmetic);
+        else d.pool->run_split_multi(jobs, nj);
+    };
+    run_jobs(d.jobs_multi.data(), nfirst);
+    if (split) ps->partial(ps->ctx);
+    run_jobs(d.jobs_multi.data() + nfirst, njobs - nfirst);
     if (d.remote_count > 0) {
         static thread_local std::string remote_error;
         for (int r = 0; r < d.remote_count; ++r)

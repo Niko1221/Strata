@@ -1952,6 +1952,113 @@ void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const u
 }
 
 namespace {
+// STRATA_VERIFY_DEFER_CPU: blockIdx.y = the token; one thread per column: the combine's sum (combine_k10_vec4: the first product
+// rounded, then one FMA per expert in order), then the fused read's pending write per stream (fused_gr.cu: fmaf(bo, 2*sigmoid(inj/hc), R)).
+// fin != null (STRATA_VERIFY_DEFER_CHECK=1): the first non-finite weight, row value or residual value is recorded (words as
+// core/defer_fold.hpp's FinWord); one thread claims the record with an atomicCAS on word 0 and writes the rest.  A NaN or an Inf in
+// a CPU row would reach the residual here and nowhere else, which is what the check is for.
+constexpr int kDfState = 0, kDfLayer = 1, kDfKind = 2, kDfToken = 3, kDfIndex = 4, kDfColumn = 5, kDfBits = 6;
+__device__ __forceinline__ void defer_note(int32_t* fin, int layer, int kind, int tok, int idx, int col, float v) {
+    if (atomicCAS(&fin[kDfState], 0, 1) != 0) return;
+    fin[kDfLayer] = layer; fin[kDfKind] = kind; fin[kDfToken] = tok; fin[kDfIndex] = idx; fin[kDfColumn] = col;
+    fin[kDfBits] = __float_as_int(v);
+}
+__global__ void defer_add_rows_kernel(const float* __restrict__ parts, const float* __restrict__ w,
+                                      const float* __restrict__ inject, float* __restrict__ R, int64_t n_embd, int k,
+                                      int hc, int32_t* fin, int layer) {
+    const int64_t t = blockIdx.y;
+    const int64_t d = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= n_embd) return;
+    const float* p = parts + t * k * n_embd + d;
+    const float* wt = w + t * k;
+    if (fin != nullptr) {
+        if (d == 0)
+            for (int j = 0; j < k; ++j)
+                if (!isfinite(wt[j])) defer_note(fin, layer, 1, (int) t, j, 0, wt[j]);
+        for (int j = 0; j < k; ++j) {
+            const float v = p[(int64_t) j * n_embd];
+            if (!isfinite(v)) defer_note(fin, layer, 2, (int) t, j, (int) d, v);
+        }
+    }
+    float s = p[0] * wt[0];
+    for (int j = 1; j < k; ++j) s = fmaf(p[(int64_t) j * n_embd], wt[j], s);
+    const float* inj = inject + t * hc;
+    float* r = R + t * hc * n_embd + d;
+    for (int c = 0; c < hc; ++c) {
+        const float gw = 2.0f * (1.0f / (1.0f + __expf(-(inj[c] / (float) hc))));
+        const float nv = fmaf(s, gw, r[(int64_t) c * n_embd]);
+        r[(int64_t) c * n_embd] = nv;
+        if (fin != nullptr && !isfinite(nv)) defer_note(fin, layer, 3, (int) t, c, (int) d, nv);
+    }
+}
+__global__ void fill_zero_kernel(float4* __restrict__ dst, long long n4) {
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (long long) gridDim.x * blockDim.x)
+        dst[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+}
+}  // namespace
+void defer_add_rows(const float* parts, const float* w, const float* inject, float* R, int64_t n_embd, int k, int hc,
+                    int n_tok, int32_t* fin, int layer, void* stream) {
+    if (n_tok <= 0 || n_embd <= 0) return;
+    defer_add_rows_kernel<<<dim3((unsigned) ((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, (cudaStream_t) stream>>>(
+        parts, w, inject, R, n_embd, k, hc, fin, layer);
+    check("defer_add_rows");
+}
+void fill_zero(float* dst, long long n, void* stream) {
+    if (n <= 0) return;
+    if ((n & 3) != 0 || ((uintptr_t) dst & 15) != 0) {
+        std::fprintf(stderr, "fill_zero: n must be a multiple of 4 and dst 16-byte aligned\n");
+        std::exit(1);
+    }
+    const long long n4 = n / 4;
+    const int blocks = (int) ((n4 + 255) / 256 < 64 ? (n4 + 255) / 256 : 64);
+    fill_zero_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>((float4*) dst, n4);
+    check("fill_zero");
+}
+
+namespace {
+// copy_rows_from_mapped_kernel (elementwise.cu) with the routing weight's test: block = row.  heavy = weight >= `heavy`, or (top > 0)
+// among the token's top `top` entries by weight: the rule of core/defer_rank.hpp (defer_heavy_entry), repeated here.
+__global__ void copy_rows_by_weight_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t row4,
+                                           const int32_t* __restrict__ hit_rows, const int32_t* __restrict__ count,
+                                           const float* __restrict__ w, float heavy, int take_heavy, int k, int top) {
+    const int row = blockIdx.x;
+    __shared__ int take;
+    if (threadIdx.x == 0) {
+        int h = 0;
+        const int c = *count;
+        for (int i = 0; i < c; ++i) h |= hit_rows[i] == row;
+        int hv = w[row] >= heavy ? 1 : 0;
+        if (!hv && top > 0 && k > 0) {
+            const int t0 = (row / k) * k;
+            int rank = 0;
+            for (int m = t0; m < t0 + k; ++m) rank += (w[m] > w[row] || (w[m] == w[row] && m < row)) ? 1 : 0;
+            hv = rank < top ? 1 : 0;
+        }
+        take = !h && (hv == take_heavy);
+    }
+    __syncthreads();
+    float4* d = dst + (int64_t) row * row4;
+    if (!take) {
+        for (int64_t i = threadIdx.x; i < row4; i += blockDim.x) d[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    } else {
+        const volatile float4* sr = src + (int64_t) row * row4;
+        for (int64_t i = threadIdx.x; i < row4; i += blockDim.x) d[i] = const_cast<const float4*>(sr)[i];
+    }
+}
+}  // namespace
+void copy_rows_by_weight(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
+                         const int32_t* count, const float* w, float heavy, bool take_heavy, void* stream, int k, int top) {
+    if (rows <= 0) return;
+    if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
+        std::fprintf(stderr, "copy_rows_by_weight: width must be a multiple of 4 and both pointers 16-byte aligned\n");
+        std::exit(1);
+    }
+    copy_rows_by_weight_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
+        (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count, w, heavy, take_heavy ? 1 : 0, k, top);
+    check("copy_rows_by_weight");
+}
+
+namespace {
 __global__ void wait_copy_i32_kernel(const volatile uint32_t* flag, uint32_t value, int32_t* __restrict__ dst,
                                      const volatile int32_t* src, int n) {
     if (threadIdx.x == 0) {

@@ -452,6 +452,12 @@ struct GpuPlanSink {
     /// pancake STRATA_PCIE_OFF (verify.cpp set_pcie_off, opt-in): the window graphs have no PCIe path, so the pool never
     /// plans a PCIe group (counts[2] stays 0): a miss the PCIe share would have taken stays a CPU miss.  False: as upstream.
     bool no_pcie = false;
+    /// pancake STRATA_VERIFY_DEFER_CPU_BELOW (verify.cpp, core/defer_rank.hpp): the group's routing weights as the doorbell published
+    /// them (entry token * k + j).  With `partial` set and heavy > 0 the pool computes the experts of the CPU entries that are heavy
+    /// (weight >= heavy, or top-N by weight) first and calls partial(ctx) before the others.  Null / 0: one pass, as always.
+    const float* weights = nullptr;
+    float heavy = 0.0f;
+    void (*partial)(void* ctx) = nullptr;
 };
 
 /// Verifier::set_pcie_balance: a verify window's costs, fitted to each layer's measured times (ms, least squares with

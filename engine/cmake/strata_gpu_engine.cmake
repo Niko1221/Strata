@@ -1204,6 +1204,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(native_moe_gated_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME native_moe_gated_test COMMAND native_moe_gated_test)
   set_tests_properties(native_moe_gated_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  # pancake STRATA_VERIFY_DEFER_CPU: the late fold of a layer's CPU expert rows against a host reference, deferred against not deferred,
+  # the stale-row copy, the finite check (STRATA_VERIFY_DEFER_CHECK) and fill_zero (GPU, synthetic, no model)
+  add_executable(defer_fold_parity tests/cuda/defer_fold_parity.cu)
+  target_include_directories(defer_fold_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(defer_fold_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME defer_fold_parity COMMAND defer_fold_parity)
+  set_tests_properties(defer_fold_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 
   add_executable(router_top10_parity src/kernels/router_top10_parity.cpp)
   target_include_directories(router_top10_parity PRIVATE ${_strata_gpu_include_directories})

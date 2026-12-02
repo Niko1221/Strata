@@ -820,6 +820,26 @@ private:
     PeerExperts* peer_ = nullptr;
     int parity_ = 0;
     bool peer_autonomous_ = false;
+    // pancake STRATA_VERIFY_DEFER_CPU=1 (opt-in, LOSSY; LEADS.md Z14f, TEST_LEDGER.md T-222): a decode window's layer l combines
+    // without the CPU's expert rows and goes on; layer l+1 runs its mixer, then waits for layer l's rows and adds them to the
+    // residual before its FFN-side read (record_window: late_add).  Off: nothing below is allocated, captured or run.
+    bool defer_ = false;                   ///< init: STRATA_VERIFY_DEFER_CPU=1 or =check
+    bool defer_check_ = false;             ///< STRATA_VERIFY_DEFER_CPU=check: the same steps, rows added back in layer l itself (no deferral)
+    bool defer_said_ = false;              ///< the reason a window runs without deferral was printed
+    bool defer_finite_ = false;            ///< STRATA_VERIFY_DEFER_CHECK=1: the late fold scans its inputs and result for non-finite values
+    float* def_parts_ = nullptr;           ///< device: a deferred layer's CPU rows (T * k * n_embd), carved last
+    int32_t* def_fin_ = nullptr;           ///< device: the finite check's record (core/defer_fold.hpp kFinWords words), carved last
+    int32_t* h_dfin_ = nullptr;  int32_t* m_dfin_ = nullptr;   ///< mapped copy of def_fin_ (read by the host after the window)
+    // STRATA_VERIFY_DEFER_CPU_BELOW=<w> (default 0.1 with deferral on; w >= 1: every CPU row joins late, no split): the pool computes the
+    // heavy CPU rows first and raises h_pflag_; post(l) of a deferred layer waits for that and combines those rows, the lighter ones
+    // join late.  Not with a device plan (deferral is off there anyway) nor with a peer / helper cache GPU (pool_gpu_helper).
+    float defer_heavy_ = 0.0f;             ///< the weight in use; 0: no split
+    bool defer_below_given_ = false;       ///< STRATA_VERIFY_DEFER_CPU_BELOW was set (the start-up line says so)
+    uint32_t* h_pflag_ = nullptr; uint32_t* m_pflag_ = nullptr;   ///< the pool has written the heavy CPU rows (partial flag)
+    static void raise_partial(void* ctx);  ///< the pool's partial hook
+    bool heavy_layer(int T, int64_t l) const;   ///< post(l) waits for the partial flag (the host's side of record_window's `heavy && deferred(l)`)
+    bool defer_ok(int T, std::string* why) const;   ///< the T-token window may be captured with deferral
+    void defer_report();                            ///< STRATA_VERIFY_DEFER_CHECK=1: say once where the first non-finite value was
 
     // device
     void* arena_ = nullptr;

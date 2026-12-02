@@ -63771,6 +63771,146 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_VERIFY_DEFER_CHECK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 1093,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "pancake, diagnostic (needs STRATA_VERIFY_DEFER_CPU=1 or check): every late fold scans its routing weights, the CPU rows and the residual after the add for a non-finite value and the engine says once per window where the first one was (layer, what, token, entry or stream, column, value). For bisecting the HIP non-finite logits of the old line (LEADS.md Z14f)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VERIFY_DEFER_CPU",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 1073,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "pancake, LOSSY, LEADS.md Z14f: =1 a decode window's layer l combines without the CPU's expert rows and goes on; layer l+1 runs its mixer, waits for layer l's rows and adds them to the residual before its FFN-side read (the KTransformers expert deferral; Strata PR #2689, lask3802). =check: the same steps, the rows added back in layer l itself (no deferral, a check of the late addition). The window runs without it (one log line says why) for batch and split windows, --remote-expert-opt, an all-resident stage, a device plan, STRATA_VERIFY_DEVICE_HITS, STRATA_PCIE_BALANCE, DFlash2 taps, a control vector; in a window that defers STRATA_COMBINE_CPU and STRATA_ROUTE_PUBLISH stay off. TEST_LEDGER.md T-222 (old line, +15.8 % edit)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VERIFY_DEFER_CPU_BELOW",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 1081,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "pancake, LOSSY (with STRATA_VERIFY_DEFER_CPU=1 or check; default 0.1 when unset): a deferred layer waits for its CPU rows of routing weight >= w (the pool computes them first and raises a partial flag) and combines them; only the lighter rows join late. w >= 1 defers every CPU row, no split. Not split (one line, the layer waits for all its rows): more entries than the plan holds, a cold layer, a peer or helper cache GPU. The doorbell carries the routing weights in a deferring window (the fused STRATA_ROUTE_PUBLISH, which does not, stays off there). LEADS.md Z14f, TEST_LEDGER.md T-222",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VERIFY_DEFER_CPU_FOLD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/defer_rank.hpp",
+     "line": 54,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "pancake, LOSSY (with STRATA_VERIFY_DEFER_CPU, a weight below 1): a layer with at least one heavy job and at most n light jobs runs them all in one pool pass and raises the partial flag after it; the same rows join late (only the timing changes). Off unless n >= 1",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VERIFY_DEFER_CPU_TOP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/defer_rank.hpp",
+     "line": 26,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "pancake, LOSSY (with STRATA_VERIFY_DEFER_CPU, a weight below 1): KTransformers' rank guard - a CPU entry among its token's top N by routing weight also stays on time, beside the weight threshold (core/defer_rank.hpp, host pool and GPU copy use the same rule). Off unless 1..63. TEST_LEDGER.md T-222 (defer-top2: edit +20.1 %, short -6.9 % on the old line)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_VERIFY_DEVICE_HITS",
    "backends": [
     "cuda-hip"
