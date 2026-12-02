@@ -451,6 +451,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME conversation_snapshot_test_ckpt_vram_slots COMMAND conversation_snapshot_test)
     set_tests_properties(conversation_snapshot_test_ckpt_vram_slots PROPERTIES
       ENVIRONMENT "STRATA_TEST_BIG_GDN=1;STRATA_CKPT_ASYNC=1;STRATA_CKPT_VRAM_SLOTS=3" SKIP_RETURN_CODE 77 TIMEOUT 300)
+    # these runs check that a restore allocates nothing on the card from cudaMemGetInfo, which is card-wide: another GPU test running at
+    # the same time (ctest -j) moves it (conversation_snapshot_test_ckpt_async failed so under -j4); the gpu label means "needs the card alone"
+    set_tests_properties(conversation_snapshot_test conversation_snapshot_test_ckpt_async conversation_snapshot_test_ckpt_vram_slots PROPERTIES RUN_SERIAL TRUE)
     # #6075: two threads saving checkpoints through the one background-copy buffer, forced to overlap; alone and with
     # recent states kept in VRAM
     add_executable(conversation_ckpt_race_test src/core/conversation_ckpt_race_test.cpp)
@@ -1398,7 +1401,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(conversation_copy_streams_test PRIVATE include)
   target_link_libraries(conversation_copy_streams_test PRIVATE strata_core ${_strata_gpu_runtime_target})
   add_test(NAME conversation_copy_streams_test COMMAND conversation_copy_streams_test)
-  set_tests_properties(conversation_copy_streams_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  set_tests_properties(conversation_copy_streams_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RUN_SERIAL TRUE)   # (it measures cudaMemGetInfo: the card alone)
 
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(pinned_shared_test src/core/pinned_shared_test.cpp)
