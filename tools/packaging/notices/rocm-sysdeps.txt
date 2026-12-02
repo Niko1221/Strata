@@ -1,0 +1,19 @@
+librocm_sysdeps_*.so: system libraries built by the ROCm SDK for its own use
+
+This engine package carries unmodified copies of the small libraries the ROCm SDK builds and renames (librocm_sysdeps_*) so that its runtime does not depend on the distribution's
+versions.  Each is the upstream project under its own licence (the licence type below is the upstream project's; the full text and the source of the exact version are at the
+project's home):
+
+  librocm_sysdeps_z          zlib                          zlib licence                     https://zlib.net
+  librocm_sysdeps_bz2        bzip2                         bzip2 BSD-style licence          https://sourceware.org/bzip2/
+  librocm_sysdeps_zstd       Zstandard                     BSD-3-Clause (or GPL-2.0)        https://github.com/facebook/zstd
+  librocm_sysdeps_liblzma    xz / liblzma                  0BSD / public domain             https://tukaani.org/xz/
+  librocm_sysdeps_elf        elfutils libelf               LGPL-3.0-or-later or GPL-2.0-or-later   https://sourceware.org/elfutils/
+  librocm_sysdeps_numa       numactl libnuma               LGPL-2.1                         https://github.com/numactl/numactl
+  librocm_sysdeps_drm        libdrm                        MIT                              https://gitlab.freedesktop.org/mesa/drm
+  librocm_sysdeps_drm_amdgpu libdrm (amdgpu)               MIT                              https://gitlab.freedesktop.org/mesa/drm
+
+The LGPL libraries (libelf, libnuma) are loaded as shared libraries and may be replaced by a compatible build of the same library; their source is at the addresses above.
+OPEN: the licence texts of the exact versions of the TheRock build are not in the SDK's share/doc (it has only expat and mpfr); attach them from the upstream releases before a package
+with these libraries is published.
+

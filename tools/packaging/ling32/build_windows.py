@@ -105,8 +105,11 @@ def main(argv=None) -> int:
         for src, name in ((REPO / "LICENSE", "LICENSE-strata.txt"), (PACK / "ling32" / "NOTICE-ling32.txt", "NOTICE-ling32.txt")):
             if src.is_file():
                 shutil.copy2(src, stage / "licenses" / name)
-        if a.backend == "hip":                                          # the HIP runtime DLLs beside the program (package_engine bundles what the program imports from --search)
-            pass
+        sys.path.insert(0, str(PACK / "ling32"))
+        import lib_notices
+        lib_notices.add(stage, a.backend)                              # the licence texts of the libraries package_engine.py will bundle (the VC runtime's is written by it)
+        if a.backend == "cuda" and (Path(root) / "EULA.txt").is_file():
+            shutil.copy2(Path(root) / "EULA.txt", stage / "licenses" / "NVIDIA-CUDA-EULA.txt")
         first = subprocess.run([str(stage / "strata-ling32.exe"), "--version"], capture_output=True, text=True, timeout=60).stdout.strip().splitlines()[:1]
         if not first or not first[0].startswith("strata-ling32"):
             print(f"build_windows.py: strata-ling32.exe --version said {first!r}, not 'strata-ling32 <version>'", file=sys.stderr)

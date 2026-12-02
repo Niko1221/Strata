@@ -96,6 +96,32 @@ class Package(unittest.TestCase):
             bad = self.build(td, binary=b"#!/bin/sh\necho 'strata 0.1.70'\n")
             self.assertTrue(any("not 'strata-ling32 <version>'" in p for p in verify_pkg.check(bad, run=True)))
 
+    def test_a_bundled_library_without_its_notice_is_refused(self):
+        import lib_notices
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            src = stage(Path(td) / "stage")
+            for name in ("libamdhip64.so.7", "libamd_comgr.so.3", "libLLVM.so.23.0git", "libhsa-runtime64.so.1", "librocm_sysdeps_z.so.1"):
+                (src / name).write_bytes(b"lib" * 40)
+            # the staging folder itself is what lib_notices looks at: the same rule on a package folder
+            problems = lib_notices.missing(src, EXE)
+            self.assertEqual(len(problems), 5, problems)
+            self.assertTrue(all("licenses/rocm-" in p for p in problems), problems)
+            lib_notices.add(src, "hip")                                                        # the build script's step
+            self.assertEqual(lib_notices.missing(src, EXE), [])
+            (src / "libmystery.so.1").write_bytes(b"x" * 20)
+            self.assertEqual(len(lib_notices.missing(src, EXE)), 1)                              # a library no rule knows is a failure too
+            self.assertIn("no licence notice is defined", lib_notices.missing(src, EXE)[0])
+
+    def test_the_notice_files_are_the_real_texts(self):
+        n = PACK / "notices"
+        comgr = (n / "rocm-comgr-llvm.txt").read_text(encoding="utf-8")
+        self.assertIn("Apache License", comgr)
+        self.assertIn("LLVM Exceptions", comgr)
+        self.assertIn("MIT License", (n / "rocm-hip.txt").read_text(encoding="utf-8"))
+        self.assertIn("University of Illinois/NCSA", (n / "rocm-rocr.txt").read_text(encoding="utf-8"))
+        for name in set(sum((list(v) for v in __import__("lib_notices").BACKEND_NOTICES.values()), [])):
+            self.assertTrue((n / name).is_file(), name)
+
     def test_the_scripts_exist_and_name_the_ling_shape(self):
         sh = (PACK / "ling32" / "build_linux.sh").read_text(encoding="utf-8")
         py = (PACK / "ling32" / "build_windows.py").read_text(encoding="utf-8")

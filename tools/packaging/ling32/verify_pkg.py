@@ -7,7 +7,8 @@ What it checks (exit 0 when all pass, 1 with the reasons):
   1. the manifest and every file's size and sha256 (package_engine.py --verify) and that no import is missing (binary_deps);
   2. the manifest is the Ling engine: id and name `strata-ling32`, shape `ling32`, entrypoint `strata-ling32[.exe]`, a backend, at least one arch;
   3. the program holds no ggml symbol or string (the engine is Strata's own code: no llama.cpp / ggml in a Ling package);
-  4. the licence notice is in the package (licenses/NOTICE-ling32.txt) and names the MIT sidecar;
+  4. the licence notice is in the package (licenses/NOTICE-ling32.txt) and names the MIT sidecar; every bundled shared library has its own notice in licenses/ (lib_notices.py: ROCm, LLVM, the
+     ROCm system libraries, NVIDIA CUDA runtime, Visual C++ runtime ...), and a library with no rule is a failure;
   5. unless --no-run: `strata-ling32 --version` (the libraries beside it on the loader path) prints `strata-ling32 <version>`; with --fixture MODEL: `--info MODEL --kv` prints the
      facts serve reads (`arch=ling32`, `mtp=1`) - run it on a machine of the package's platform and backend (a CUDA package needs the driver's libcuda to start).
 """
@@ -23,9 +24,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PACK = HERE.parent
 sys.path.insert(0, str(PACK))
+sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(PACK.parents[1] / "terminal"))
 
 import binary_deps  # noqa: E402
+import lib_notices  # noqa: E402
 from strata_control import engine_component as ec, shape_engine  # noqa: E402
 
 GGML_MARKERS = (b"ggml_", b"GGML_ASSERT", b"ggml-cpu", b"llama_model_load")
@@ -77,6 +80,7 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes:
     notice = folder / "licenses" / "NOTICE-ling32.txt"
     if not notice.is_file() or "MIT" not in notice.read_text(encoding="utf-8", errors="replace"):
         problems.append("licenses/NOTICE-ling32.txt is missing or does not name the MIT sidecar")
+    problems += [f"notice: {m}" for m in lib_notices.missing(folder, component.entrypoint)]     # every bundled library has its licence text in licenses/
     if run and exe.is_file():
         env = dict(os.environ)
         if os.name != "nt":
