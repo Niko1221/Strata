@@ -156,8 +156,10 @@ class Package(unittest.TestCase):
         self.assertEqual(lib_notices.intel_platform(["libsycl.so.9"]), "linux")
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             staging = Path(td)
-            (staging / "sycl8.dll").write_bytes(b"x" * 20)
-            entries = [{"path": "sycl8.dll", "sha256": "0", "bytes": 20}]
+            names = ("sycl8.dll", "sycl9.dll", "umf.dll", "ur_loader.dll", "ur_adapter_level_zero.dll", "libmmd.dll", "svml_dispmd.dll", "libhwloc-15.dll")     # what the Windows SYCL engine bundles (a real build on the B70 box)
+            for n in names:
+                (staging / n).write_bytes(b"x" * 20)
+            entries = [{"path": n, "sha256": "0", "bytes": 20} for n in names]
             added = lib_notices.ensure(staging, entries, entrypoint=EXE, backend="sycl")
             have = {a["path"] for a in added}
             for p in lib_notices.intel_license_files("windows"):

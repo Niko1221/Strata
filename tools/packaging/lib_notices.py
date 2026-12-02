@@ -33,7 +33,7 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
     # NVIDIA
     (("libcudart*", "cudart64_*.dll", "libcublas*", "cublas*.dll", "libnvrtc*", "nvrtc*.dll", "libcufft*", "cufft*.dll"), ("nvidia-cuda-runtime.txt",)),
     # Intel oneAPI
-    (("libsycl*", "sycl*.dll", "libur_*", "ur_*.dll", "libumf*", "libmkl_*", "mkl_*.dll", "libimf*", "libsvml*", "svml*.dll", "libirng*", "libintlc*", "libiomp5*", "libiomp5md.dll",
+    (("libsycl*", "sycl*.dll", "libur_*", "ur_*.dll", "libumf*", "umf.dll", "libmkl_*", "mkl_*.dll", "libimf*", "libsvml*", "svml*.dll", "libirng*", "libintlc*", "libiomp5*", "libiomp5md.dll",
       "libmmd.dll", "libpi_*"), ("intel-oneapi.txt",)),
     (("libhwloc*",), ("libhwloc.txt",)),
     # Microsoft Visual C++ runtime
