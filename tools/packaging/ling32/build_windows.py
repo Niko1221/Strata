@@ -9,7 +9,7 @@ CUDA: MSVC + the CUDA toolkit of the variant (CUDA_PATH names it; its bin/x64 DL
 the program + BUILD.json + licences, check that it names itself (`--version`), package it with package_engine.py --shape ling32, then verify_pkg.py.  On the owner PC a build is a heavy job
 (jobq --lock heavy) of 5 to 15 minutes.
 
-CUDA archs default to "80;86;89;120" (Ampere and newer; only sm_86 / sm_120 have run the real model, the others are compiled only: say so in the release notes or pass --cuda-archs).
+CUDA archs default to "75;80;86;89;120" (Turing sm_75 with the SIMT kernels, then Ampere and newer; only sm_75, sm_86 and sm_120 have run the real model, the others are compiled only: say so in the release notes or pass --cuda-archs).
 HIP archs default to "gfx1151;gfx1201" (the two the model ran on).
 """
 
@@ -52,7 +52,7 @@ def main(argv=None) -> int:
     ap.add_argument("--version", required=True, help="the package version (the feed's engine version), for example 0.2.25")
     ap.add_argument("--backend", choices=("cuda", "hip"), default="cuda")
     ap.add_argument("--cuda-variant", choices=("cuda13", "cuda12"), default="cuda13")
-    ap.add_argument("--cuda-archs", default="80;86;89;120")
+    ap.add_argument("--cuda-archs", default="75;80;86;89;120")
     ap.add_argument("--cuda-root", default="", help="the CUDA toolkit folder of the variant (default: CUDA_PATH_V13_0 / CUDA_PATH_V12_9, else C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.0 / v12.9)")
     ap.add_argument("--hip-archs", default="gfx1151;gfx1201")
     ap.add_argument("--rocm", default=os.environ.get("HIP_PATH") or "", help="the ROCm SDK folder (HIP builds)")

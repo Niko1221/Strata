@@ -9,7 +9,7 @@
 # VERSION is required: it is the package version (the feed's engine version), not read from the program (`strata-ling32 --version` prints its own).
 # The package lands in $OUT (default ./out-ling32-<variant>) as <version>-<platform>-<backend>[-<variant>]; the engine is the shape `ling32` (its own component strata-ling32).
 #
-# ARCHS (CUDA) defaults to "80;86;89;120": Ampere and newer (the expanded MLA kernel is sm_80+).  Only sm_86 and sm_120 have run the real model so far; the others are compiled
+# ARCHS (CUDA) defaults to "75;80;86;89;120": Turing (sm_75, SIMT kernels, real run on a 2080 Ti: L32-SMALL) and Ampere and newer.  Only sm_75, sm_86 and sm_120 have run the real model; the others are compiled
 # only: say so in the release notes or take them out (ARCHS=...).  HIP_ARCHS defaults to "gfx1151;gfx1201", the two the model ran on; gfx1100 .. gfx1103 compile but were not run.
 set -eu
 backend=${BACKEND:-cuda}
@@ -36,7 +36,7 @@ case "$backend" in
       "$want".*) ;;
       *) echo "build_linux.sh: $variant needs the matching CUDA toolkit; nvcc here is ${cudafull:-missing}" >&2; exit 2 ;;
     esac
-    archs=${ARCHS:-80;86;89;120}
+    archs=${ARCHS:-75;80;86;89;120}
     real=""; for a in $(echo "$archs" | tr ';,' '  '); do real="$real;${a}-real"; done; real=${real#;}
     last=$(echo "$archs" | tr ';,' '  ' | awk '{print $NF}')
     cmake -G Ninja -S "$repo/engine/src/ling32" -B "$build" -DCMAKE_BUILD_TYPE=Release -DLING32_CUDA=ON -DLING32_VENDORED_ZSTD=ON "-DLING32_CUDA_ARCH=${real};${last}-virtual" ${STRATA_CMAKE_EXTRA:-}
