@@ -33,6 +33,7 @@ struct EngineOptions {
     bool rope_fp32 = false;        // RoPE angles in float32 like a float32 framework (ablation; double by default)
     int max_ctx = 8192;            // MLA latent cache rows per MLA layer (fp16, 576 values each)
     int max_tokens = 256;          // tokens per forward() call
+    int logits_rows = 0;           // rows of the logits buffer (V floats each): 0 = max_tokens (every row of a chunk can be asked for); a chat / serve run asks for at most the verify rows of a speculative cycle, so the engine sets 32 there and the 0.6 GiB of a 1024-token chunk stay free for expert slots
     int tc_min_n = 0;              // trunk projections with float activations and at least this many tokens: tensor-core GEMM (fp16 tiles, fp32 accumulate); 0 = always the float GEMV
     int tc_moe_min_n = 0;          // routed experts of batches with at least this many tokens (float activations): grouped by expert, tensor-core tiles; 0 = per-pair kernels
     bool cuda_graph = false;       // batches of 1..graph_max_n tokens run as one captured CUDA graph per (N, n_logits) (not with lookahead, capture, profile or an ExpertProvider)

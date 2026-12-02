@@ -204,6 +204,8 @@ struct RunOpts {
     bool hidden_decode = false;         // --hidden-decode (with --dump-hidden-jobs): the continuation rows go through the one-token decode path
     std::string hidden_jobs;            // --dump-hidden-jobs FILE --out DIR: for every {"id","prompt_ids"[,"cont_ids"]} line the sequence prompt ++ cont: DIR/<id>.hpre.f32 [n][D] (residual after the last layer), .hfin.f32 [n][D] (after the final norm), .ids.i32; no drafter needed
     std::string genjobs;                // --genjobs FILE: {"id","prompt_ids","gen"} per line: greedy / sampled continuation only (no teacher-forced pass), spec on or off
+    int logits_rows_opt = -1;           // --logits-rows N: rows of the engine's logits buffer (0 = a whole chunk; -1 = 32 for --serve / --genjobs, which ask for few rows, else a whole chunk: the teacher-forced modes dump every row)
+    int logits_rows() const { return logits_rows_opt >= 0 ? logits_rows_opt : ((serve || !genjobs.empty()) ? 32 : 0); }
     int dist_n = 0, dist_len = 4;       // --dist-test N [--dist-len L]: N sampled continuations of the first prompt, histogram of the first L tokens
 };
 
@@ -349,6 +351,7 @@ TierSizes make_sizes(const Ling32File& f, const RunOpts& o) {
         sz.latent_bytes = static_cast<uint64_t>(n_mla) * latent_layer_bytes(o.latent, o.ctx, f.cfg().kv_lora, f.cfg().rope);
     }
     sz.chunk = o.chunk;
+    sz.logits_rows = o.logits_rows() > 0 ? std::min(o.logits_rows(), o.chunk) : o.chunk;
     sz.vocab = f.cfg().V;
     sz.hidden = f.cfg().D;
     return sz;
@@ -754,6 +757,7 @@ int cmd_run(const RunOpts& o) {
     eo.clamp_after_silu = o.clamp_after;
     eo.max_ctx = o.ctx;
     eo.max_tokens = o.chunk;
+    eo.logits_rows = o.logits_rows();
     eo.lookahead = o.lookahead || o.coverage || (tiered && plan.prefetch);
     if (tiered) { eo.lookahead_ks = (o.lookahead || o.coverage) ? 3 : (plan.lookahead_k == 4 ? 2 : 1); eo.lookahead_stats = o.lookahead; }
     eo.lookahead_group_mask = !o.la_nomask;
@@ -1524,6 +1528,7 @@ int main(int argc, char** argv) {
         else if (a == "--gen") o.gen = std::atoi(nx().c_str());
         else if (a == "--ctx") o.ctx = std::atoi(nx().c_str());
         else if (a == "--chunk") o.chunk = std::atoi(nx().c_str());
+        else if (a == "--logits-rows") o.logits_rows_opt = std::atoi(nx().c_str());
         else if (a == "--device") o.device = std::atoi(nx().c_str());
         else if (a == "--topk") o.topk = std::atoi(nx().c_str());
         else if (a == "--act") o.act_q8 = nx() == "q8";

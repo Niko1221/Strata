@@ -112,6 +112,7 @@ struct TierSizes {
     uint64_t lookahead_bytes = 0;  // one Section-2 lookahead router set (51.25 MiB)
     uint64_t latent_bytes = 0;     // MLA latent cache (ctx * 7 * 576 * 4)
     int chunk = 256;               // tokens per forward()
+    int logits_rows = 0;           // rows of the engine's logits buffer (V floats each); 0 = chunk (the old estimate)
     int vocab = 157184;
     int hidden = 2560;
 };
@@ -166,7 +167,8 @@ inline TierPlan plan_tier(const TierHardware& hw, const TierRequestOpts& rq, con
     if (rq.vram_budget > vram_total) p.vram_budget = vram_total;
     // what the engine needs on the card: CUDA context + scratch, trunk, latent cache, KDA state + checkpoint, per-token activations, the lookahead routers
     const uint64_t kda_state = 2ull * 35 * 2 * MiB;
-    const uint64_t act = static_cast<uint64_t>(sz.chunk) * (static_cast<uint64_t>(sz.vocab) * 4 + 1200ull * 1024) + 64 * MiB;
+    const uint64_t lrows = static_cast<uint64_t>(sz.logits_rows > 0 ? std::min(sz.logits_rows, sz.chunk) : sz.chunk);   // the logits buffer: lrows x vocab floats (a chat / serve run keeps 32 rows, not a whole chunk)
+    const uint64_t act = static_cast<uint64_t>(sz.chunk) * 1200ull * 1024 + lrows * static_cast<uint64_t>(sz.vocab) * 4 + 64 * MiB;
     p.vram_fixed = 450 * MiB + 100 * MiB + sz.trunk_bytes + sz.latent_bytes + kda_state + act + (rq.prefetch ? sz.lookahead_bytes : 0);
     // pool mode (see below) uses the card more tightly: measured at the end of the start-up on a 4090, an A4000, a 3060 and a 3060 Ti, 1.7 - 2.1 GiB of the card were still free with the
     // plan above (the 600 MiB reserve, the 2.5 % margin, and an activation estimate that is 0.55 - 0.8 GiB high).  So: 256 MiB reserve (auto budget only), 1 % margin, fixed - 512 MiB.

@@ -92,6 +92,7 @@ struct Ling32Engine::StageCtx {
     float *q = nullptr, *ckv = nullptr, *qabs = nullptr, *ctx = nullptr, *av = nullptr, *gate = nullptr;
     float *g = nullptr, *u = nullptr, *a = nullptr;
     float *rlog = nullptr, *rw = nullptr, *gu = nullptr, *ye = nullptr, *logits = nullptr;
+    int lrows = 0;                                // rows of `logits` (EngineOptions::logits_rows)
     int* ridx = nullptr;
     bool h_ready = false;           // the previous MoE layer's combine kernel already wrote this layer's input rmsnorm into h
     float* kscr = nullptr;          // chunk-parallel KDA: the state-independent per-chunk tiles (kda_chunk_scratch_floats(Nmax))
@@ -415,12 +416,13 @@ struct Ling32Engine::StageCtx {
         C = c.kda_channels();
         Kmax = std::max({D, C, c.I_dense, c.I_shared, c.H * c.vhead});
         const size_t N = Nmax;
+        lrows = o.logits_rows > 0 ? std::min<int>(o.logits_rows, static_cast<int>(N)) : static_cast<int>(N);
         bool ok = alloc(x, N * D, err) && alloc(h, N * D, err) && alloc(cur, N * D, err) && alloc(proj, N * 5 * C, err) && alloc(qn, N * C, err) && alloc(kn, N * C, err) &&
                   alloc(vc, N * C, err) && alloc(ko, N * C, err) && alloc(beta, N * c.H, err) && alloc(q, N * c.mla_q_dim(), err) && alloc(ckv, N * c.mla_latent_vals(), err) &&
                   alloc(qabs, N * c.H * c.kv_lora, err) && alloc(ctx, N * c.H * c.kv_lora, err) && alloc(av, N * c.H * c.vhead, err) && alloc(gate, N * c.H, err) &&
                   alloc(g, N * std::max(c.I_dense, c.I_shared), err) && alloc(u, N * std::max(c.I_dense, c.I_shared), err) && alloc(a, N * std::max(c.I_dense, c.I_shared), err) &&
                   alloc(rlog, N * c.n_exp, err) && alloc(ridx, N * c.top_k, err) && alloc(rw, N * c.top_k, err) && alloc(gu, N * c.top_k * 2 * c.I_moe, err) &&
-                  alloc(ye, N * c.top_k * D, err) && alloc(logits, N * c.V, err) && alloc(ids, N, err);
+                  alloc(ye, N * c.top_k * D, err) && alloc(logits, static_cast<size_t>(lrows) * c.V, err) && alloc(ids, N, err);
         if (!ok) return false;
         if (!cu(cudaMalloc(reinterpret_cast<void**>(&ecnt), 32 * sizeof(int)), "cudaMalloc", err) || !cu(cudaMemset(ecnt, 0, 32 * sizeof(int)), "cudaMemset", err)) return false;
         if (E.opt.kda_par && E.opt.kda_chunked && Nmax > E.opt.kda_seq_max_n) {
@@ -1125,6 +1127,7 @@ bool Ling32Engine::forward_mm(const int* ids, int N, int n_logits, std::vector<f
     if (N < 1 || N > opt.max_tokens) { err = "forward: N must be 1.." + std::to_string(opt.max_tokens); return false; }
     if (pos_ + N > opt.max_ctx) { err = "context full: position " + std::to_string(pos_ + N) + " > max_ctx " + std::to_string(opt.max_ctx); return false; }
     if (n_logits > N) n_logits = N;
+    if (n_logits > I.lrows) { err = "forward: " + std::to_string(n_logits) + " logits rows asked for, the buffer holds " + std::to_string(I.lrows) + " (EngineOptions::logits_rows)"; return false; }
     const auto t0 = std::chrono::steady_clock::now();
     if (provider_) provider_->begin_forward(N);
     I.la_enabled = true;
@@ -1193,6 +1196,7 @@ bool Ling32Engine::forward_mm(const int* ids, int N, int n_logits, std::vector<f
 bool Ling32Engine::forward_span(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err) {
     if (N < 1) { err = "forward_span: N must be >= 1"; return false; }
     if (n_logits > N) n_logits = N;
+    if (n_logits > p_->stages.front()->lrows) { err = "forward_span: " + std::to_string(n_logits) + " logits rows asked for, the buffer holds " + std::to_string(p_->stages.front()->lrows) + " (EngineOptions::logits_rows)"; return false; }
     const int sub = opt.max_tokens;
     const bool carry = (!spec_on_ || span_spec_) && !opt.capture && n_logits <= sub && (N > sub || (provider_ && N >= 128));   // one chunk with a tier store also runs layer-major: the next-layer hint then applies
     if (!carry) {   // the chunk loop of the caller
@@ -1364,6 +1368,7 @@ bool Ling32Engine::spec_init(const SpecParams& p, std::string& err) {
         I.sp = p;
         I.sB = std::max(1, std::min(p.block, 8));
         if (I.Nmax < I.sB + 1) { err = "--chunk must be at least block + 1 for speculative decoding"; return false; }
+        if (I.lrows < I.sB + 1) { err = "the logits buffer (" + std::to_string(I.lrows) + " rows) is smaller than a verify batch (block + 1)"; return false; }
         if (opt.capture) { err = "speculative decoding is not combined with layer capture"; return false; }
         I.snap_slots = I.sB;
         I.ext_len = 3 + I.sB + 1;
