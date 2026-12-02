@@ -3512,10 +3512,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1807",
-    "docs/DETAILS.md:1813",
-    "docs/DETAILS.md:1814",
-    "docs/DETAILS.md:1821"
+    "docs/DETAILS.md:1811",
+    "docs/DETAILS.md:1817",
+    "docs/DETAILS.md:1818",
+    "docs/DETAILS.md:1825"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -3550,9 +3550,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1807",
-    "docs/DETAILS.md:1816",
-    "docs/DETAILS.md:1817"
+    "docs/DETAILS.md:1811",
+    "docs/DETAILS.md:1820",
+    "docs/DETAILS.md:1821"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -3620,7 +3620,7 @@
    "doc_mentions": [
     "docs/BATCHING.md:141",
     "docs/BATCHING.md:142",
-    "docs/DETAILS.md:1816"
+    "docs/DETAILS.md:1820"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -3662,7 +3662,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1816"
+    "docs/DETAILS.md:1820"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -3800,7 +3800,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1814"
+    "docs/DETAILS.md:1818"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -5707,7 +5707,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1847"
+    "docs/DETAILS.md:1851"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -5746,7 +5746,7 @@
     "docs/DETAILS.md:1327",
     "docs/DETAILS.md:1515",
     "docs/DETAILS.md:1731",
-    "docs/DETAILS.md:1834",
+    "docs/DETAILS.md:1838",
     "docs/OLDER_GPUS.md:138",
     "docs/OLDER_GPUS.md:251",
     "docs/release-notes-0.2.7.md:23",
@@ -8078,7 +8078,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1847"
+    "docs/DETAILS.md:1851"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -11176,8 +11176,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1838",
-    "docs/DETAILS.md:1846",
+    "docs/DETAILS.md:1842",
+    "docs/DETAILS.md:1850",
     "docs/GDN_CONTRACT.md:64"
    ],
    "first_commit": "4058aa782b",
@@ -12151,7 +12151,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1831"
+    "docs/DETAILS.md:1835"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -21074,13 +21074,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_serve.h",
-     "line": 1002,
+     "line": 1136,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 1835,
+     "line": 1866,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21442,6 +21442,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_DF2_RING_PLAN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/ink_df2_budget.h",
+     "line": 27,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "inkling2",
+   "note": "[reviewed] 0.2.25 item 25: 1 = the K/V planner reserves room for the DFlash 2 context rings of every slot the drafter serves (32 on a card of 24 GB and more, 16 below) instead of the first 8, so slots 25 to 31 of a 64-slot RTX 5090 run keep a drafter (rel0223/bench71 logs: no GPU memory for slot 25); off until the 5090 C64 A/B; speed only, the tokens are the same (ink_df2_budget.h)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_DFLASH2",
    "backends": [
     "cuda-hip",
@@ -21456,7 +21489,7 @@
     },
     {
      "file": "engine/src/inkling2/cuda/ink_dflash2_path.cuh",
-     "line": 154,
+     "line": 164,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -21732,7 +21765,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_dflash2_path.cuh",
-     "line": 56,
+     "line": 58,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -22178,6 +22211,12 @@
    ],
    "reads": [
     {
+     "file": "engine/src/inkling2/cuda/ink_dflash2_path.cuh",
+     "line": 157,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/inkling2/cuda/ink_dspark.cuh",
      "line": 1253,
      "backend": "cuda-hip",
@@ -22186,7 +22225,7 @@
    ],
    "parse": "int",
    "default_state": null,
-   "code_default": null,
+   "code_default": "0",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -22247,7 +22286,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_dflash2_path.cuh",
-     "line": 124,
+     "line": 126,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -22294,13 +22333,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_dflash2_path.cuh",
-     "line": 125,
+     "line": 127,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/cuda/ink_dflash2_path.cuh",
-     "line": 130,
+     "line": 132,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -22359,7 +22398,7 @@
     },
     {
      "file": "engine/src/inkling2/cuda/ink_dflash2_path.cuh",
-     "line": 31,
+     "line": 33,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -22591,19 +22630,19 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1274,
+     "line": 1280,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1274,
+     "line": 1280,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1377,
+     "line": 1383,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -22620,11 +22659,11 @@
    "engine_sets": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1276
+     "line": 1282
     },
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1278
+     "line": 1284
     }
    ],
    "engine_defaults": [],
@@ -22804,13 +22843,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_serve.h",
-     "line": 579,
+     "line": 588,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/ink_serve.h",
-     "line": 579,
+     "line": 588,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -22824,11 +22863,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "f773a83ec0",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "f773a83ec0",
+   "last_date": "2026-12-02",
    "status": "default",
    "owner": "inkling2",
    "note": "[reviewed] 0.2.25 item 6: 0 = after a failed drafting window the governor (--draft-adapt) pauses a fixed 40 plain steps (before 0.2.25); default: the pause grows 40, 80, 160, 320 with consecutive failed windows and returns to 40 when a window pays (ink_gov.h); drafting stays exact, only when it runs changes",
@@ -22949,7 +22988,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 1510,
+     "line": 1541,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23946,13 +23985,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_serve.h",
-     "line": 550,
+     "line": 561,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/ink_serve.h",
-     "line": 550,
+     "line": 561,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -24348,7 +24387,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_serve.h",
-     "line": 568,
+     "line": 577,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -24381,7 +24420,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_serve.h",
-     "line": 565,
+     "line": 574,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -24447,7 +24486,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_serve.h",
-     "line": 551,
+     "line": 562,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -24480,7 +24519,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_serve.h",
-     "line": 556,
+     "line": 567,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -24513,7 +24552,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_serve.h",
-     "line": 1497,
+     "line": 1632,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -24618,7 +24657,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1305,
+     "line": 1311,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -26557,7 +26596,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1294,
+     "line": 1300,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -26662,7 +26701,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2546,
+     "line": 2577,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -26728,7 +26767,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2673,
+     "line": 2704,
      "backend": "cuda-hip",
      "fn": "env2"
     }
@@ -26761,13 +26800,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 1930,
+     "line": 1961,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2294,
+     "line": 2325,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -26800,7 +26839,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2298,
+     "line": 2329,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -27245,13 +27284,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 1926,
+     "line": 1957,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2142,
+     "line": 2173,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -27452,7 +27491,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_serve.h",
-     "line": 559,
+     "line": 580,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -27497,7 +27536,7 @@
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2332,
+     "line": 2363,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -27542,7 +27581,7 @@
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2334,
+     "line": 2365,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -27620,7 +27659,7 @@
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2335,
+     "line": 2366,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -27686,7 +27725,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 1367,
+     "line": 1398,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -28602,13 +28641,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1262,
+     "line": 1268,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1382,
+     "line": 1388,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -28625,11 +28664,11 @@
    "engine_sets": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1266
+     "line": 1272
     },
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1268
+     "line": 1274
     }
    ],
    "engine_defaults": [],
@@ -29161,7 +29200,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1290,
+     "line": 1296,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -29194,7 +29233,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1287,
+     "line": 1293,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36686,7 +36725,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1832",
+    "docs/DETAILS.md:1836",
     "docs/MMVQ_IL_TABLE.md:40",
     "docs/MMVQ_IL_TABLE.md:42"
    ],
@@ -36793,7 +36832,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1834",
+    "docs/DETAILS.md:1838",
     "docs/MMVQ_IL_TABLE.md:19",
     "docs/release-notes-0.2.7.md:23"
    ],
@@ -40343,10 +40382,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1807",
-    "docs/DETAILS.md:1815",
-    "docs/DETAILS.md:1816",
-    "docs/DETAILS.md:1818"
+    "docs/DETAILS.md:1811",
+    "docs/DETAILS.md:1819",
+    "docs/DETAILS.md:1820",
+    "docs/DETAILS.md:1822"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -40528,7 +40567,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1819"
+    "docs/DETAILS.md:1823"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -40563,7 +40602,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1818"
+    "docs/DETAILS.md:1822"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -41727,8 +41766,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1838",
-    "docs/DETAILS.md:1843"
+    "docs/DETAILS.md:1842",
+    "docs/DETAILS.md:1847"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -42311,8 +42350,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1838",
-    "docs/DETAILS.md:1844"
+    "docs/DETAILS.md:1842",
+    "docs/DETAILS.md:1848"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -42532,8 +42571,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1838",
-    "docs/DETAILS.md:1842"
+    "docs/DETAILS.md:1842",
+    "docs/DETAILS.md:1846"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -43035,8 +43074,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1838",
-    "docs/DETAILS.md:1845"
+    "docs/DETAILS.md:1842",
+    "docs/DETAILS.md:1849"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -46559,7 +46598,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1847"
+    "docs/DETAILS.md:1851"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -46619,7 +46658,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1847"
+    "docs/DETAILS.md:1851"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -52368,7 +52407,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1362",
-    "docs/DETAILS.md:1831"
+    "docs/DETAILS.md:1835"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -62376,7 +62415,7 @@
    "doc_mentions": [
     "docs/BATCHING.md:149",
     "docs/DETAILS.md:1346",
-    "docs/DETAILS.md:1823",
+    "docs/DETAILS.md:1827",
     "docs/INTEL.md:429",
     "docs/bench-results/2026-10-05-community-arc-b65/benchy-v1/README.md:14",
     "docs/bench-results/2026-10-07-community-arc-b65-v01402/BUILD.md:109"
