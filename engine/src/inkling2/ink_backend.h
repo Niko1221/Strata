@@ -45,6 +45,7 @@ struct BackendOpts {
     KvDtype kv_dtype = KvDtype::FP16;
     bool kv_dtype_auto = true;   // default lossless FP16; Host KV Offload handles VRAM capacity (#552)
     std::string kv_offload = "auto"; // "auto" | "on" | "off" (zero-copy mapped pinned host global KV spill)
+    bool kv_prealloc = false;    // --kv-prealloc / STRATA_INK_KV_PREALLOC=1 (CUDA, one slot): map the whole max_ctx of the global K/V at start-up, so nothing grows at run time; refuse to start if it does not fit
     bool enable_dspark = true;
     bool draft_forced = false;   // --draft on (or STRATA_INK_DFLASH2_FORCE=1): load the drafter even when it would take the model out of full residency (strata/core/ink_draft_rule.hpp)
     int spec_beam = -1;          // --draft-beam N: 1 = one linear chain (the block drafter), 4 = the beam tree (default); < 0 = STRATA_INK_SPEC_BEAM or 4
@@ -93,6 +94,9 @@ public:
     // requests whose positions reach kv_capacity_tokens() are the ones to end (#6905); every other failure is fatal.
     virtual bool last_failure_is_kv_growth() const { return false; }
     virtual int kv_capacity_tokens() const { return 0; }
+    // #6770: the context (tokens, one slot) the card can hold NOW: what is mapped plus what the free video memory still takes (CUDA, K/V in virtual memory, --kv-offload off). 0 = no such limit.
+    // A prompt at or above it is refused at the start with a message instead of ending with no tokens when the K/V cannot grow (another program took video memory after the plan).
+    virtual int kv_reachable_tokens() { return 0; }
 
     // Load Section 1 trunk + DSpark + 3x loop-weighted Section 4 experts into device/host memory
     virtual bool init(const InkModelFile& model, const BackendOpts& opts, std::string& err) = 0;
@@ -156,6 +160,8 @@ public:
     // forward_batch would have copied.  A backend that cannot do it returns false from supports_candidates() (the default).
     static constexpr int kInkCandidates = 128;
     virtual bool supports_candidates() const noexcept { return false; }
+    // true when this backend runs its card's opt-in fast kernel set (--fast-kernels / STRATA_INK_FAST_KERNELS=1): today the HIP R9700 only.
+    virtual bool fast_kernel_set_active() const noexcept { return false; }
     // true when the card table asks for candidate rows in the --bench decode loop (RTX 50 fast mode); false everywhere else, so --bench is the shipped loop.
     virtual bool prefers_candidate_rows() const noexcept { return false; }
     virtual bool forward_batch_cand(const StepBatch& batch, CandRows& out, std::string& err) {
@@ -270,6 +276,12 @@ public:
 
     // 3. Default prefill token cap while other concurrent slots are actively decoding (0 = uncapped).
     virtual int preferred_prefill_cap_with_decoders() const noexcept { return 0; }
+
+    // 3b. Many prompts queued at once (a burst of simultaneous users): the serve loop splits its per-step token budget over every prefilling
+    // slot, which leaves a few tokens per slot, and a backend that runs one forward per slot pays its whole fixed cost (every layer's weights
+    // read once) for each of those few tokens.  A backend returns N > 0 here to have the loop serve fewer slots per step, oldest first, with at
+    // least N prompt tokens each (0 = the budget is split over all of them, as before).
+    virtual int min_prefill_tokens_per_slot() const noexcept { return 0; }
 
     // 4. Optional BCO pre-warm hook for streaming prefix KV warming into an idle slot.
     virtual bool supports_bco_prewarm() const noexcept { return false; }

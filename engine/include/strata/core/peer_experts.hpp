@@ -17,6 +17,7 @@
 
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 #include <cuda_runtime.h>
 
@@ -32,6 +33,17 @@ namespace strata::core {
 /// the peer card writes into are then allocated with cudaHostAllocPortable; without a peer the flag stays off.
 void set_peer_portable(bool on);
 bool peer_portable();
+
+/// the entries one layer of a window can route (a window's rows x top-10): every array of the autonomous plan holds all of them
+inline constexpr int kPeerPlanCap = strata::kernels::kWindowMaxT * 10;
+struct PeerPlanDevice {
+    unsigned long long ptr[kPeerPlanCap];
+    int32_t start[kPeerPlanCap + 1];
+    int32_t count[4];
+    int32_t dst[kPeerPlanCap];
+    int32_t tok[kPeerPlanCap];
+    int32_t out_row[kPeerPlanCap];
+};
 
 class PeerExperts {
 public:
@@ -64,7 +76,7 @@ public:
     /// multi-GPU: with `out` (pinned, portable host rows) the peer writes its rows straight into
     /// out[entry] with a scatter kernel (no D2H copy + host memcpy in finish); STRATA_PEER_DIRECT=0: the old way.
     bool launch(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind,
-                std::string& err, float* out = nullptr);
+                std::string& err, float* out = nullptr, uint32_t want_flag = 0);
     /// Waits for the launched share and writes its rows into `out` (row i = entry i, n_embd floats).
     bool finish(float* out, std::string& err);
 
@@ -92,6 +104,12 @@ public:
     /// whether a launch given host rows writes them itself (STRATA_PEER_DIRECT, default on): then the caller need not
     /// zero a peer row at all, whether the launch has happened yet or not
     static bool direct_mode();
+    void set_target_flag(volatile uint32_t* h_flag);
+    bool signaled_target_flag() const { return signaled_target_flag_; }
+    bool bind_verifier_buffers(int par, volatile uint32_t* h_seq, volatile uint32_t* h_flag,
+                               const float* h_x, const int32_t* h_ids, float* h_ymiss);
+    bool launch_window(int par, int64_t lb, int64_t le, int T, int k, uint32_t want_flag_start, int G = 1);    bool autonomous() const { return autonomous_; }
+    void set_autonomous(bool on) { autonomous_ = on; }
     double gib() const { return cache_.gib(); }
     int64_t entries() const { return entries_; }      ///< routed entries the peer computed
     int64_t experts() const { return experts_; }      ///< distinct (layer, expert) the peer computed
@@ -128,6 +146,27 @@ private:
     std::vector<int32_t> row_of_;                     ///< compact row -> original entry
     int64_t launched_rows_ = 0;
     bool launched_direct_ = false;
+    volatile uint32_t* h_done_seq_ = nullptr;
+    uint32_t* d_done_seq_ = nullptr;
+    int* d_blocks_finished_ = nullptr;
+    volatile uint32_t* h_target_flag_ = nullptr;
+    uint32_t* d_target_flag_ = nullptr;
+    bool signaled_target_flag_ = false;
+    uint32_t seq_ = 0;
+    bool autonomous_ = false;
+    uint32_t* d_seq_[2] = {nullptr, nullptr};
+    uint32_t* d_target_flag_p_[2] = {nullptr, nullptr};
+    const float* d_m_x_[2] = {nullptr, nullptr};
+    const int32_t* d_m_ids_[2] = {nullptr, nullptr};
+    float* d_m_ymiss_[2] = {nullptr, nullptr};
+    int32_t* d_res_peer_ = nullptr;
+    unsigned long long* d_slot_off_peer_ = nullptr;
+    PeerPlanDevice* d_plans_ = nullptr;
+    int* d_blocks_finished_arr_ = nullptr;
+    int32_t* h_res_pin_ = nullptr;        ///< pinned copy of res_ the device table is uploaded from (a copy from pageable memory is not ordered)
+    cudaEvent_t res_ev_ = nullptr;        ///< recorded on refill_ after that upload; stream_ waits on it before a window's plan kernels
+    bool res_ev_pending_ = false;
+    void upload_device_table();           ///< res_ -> d_res_peer_ on refill_, then res_ev_
 };
 
 }  // namespace strata::core
