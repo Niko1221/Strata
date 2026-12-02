@@ -10,7 +10,7 @@
 # The package lands in $OUT (default ./out-ling32-<variant>) as <version>-<platform>-<backend>[-<variant>]; the engine is the shape `ling32` (its own component strata-ling32).
 #
 # The program's RUNPATH is $ORIGIN (the libraries beside it), never the build machine's toolkit folder: a PC with only the driver must find the bundled runtime (verify_pkg.py checks it).
-# JOBS limits the parallel compile jobs (default: all cores).  ARCHS (CUDA) defaults to "75;80;86;89;120": Turing (sm_75, SIMT kernels, real run on a 2080 Ti: L32-SMALL) and Ampere and newer.  Only sm_75, sm_86 and sm_120 have run the real model; the others are compiled
+# JOBS limits the parallel compile jobs (default: all cores).  ARCHS (CUDA) defaults to "75;80;86;89;120" for cuda13 (Turing sm_75, SIMT kernels, real run on a 2080 Ti: L32-SMALL, and Ampere and newer) and to "61;70;75;80;86;89;120" for cuda12 (CUDA 13 cannot compile for Pascal sm_61 or Volta sm_70).  Only sm_61 (GTX 1070 Ti), sm_70 (V100), sm_75, sm_86 and sm_120 have run the real model; the others are compiled
 # only: say so in the release notes or take them out (ARCHS=...).  HIP_ARCHS defaults to "gfx1151;gfx1201", the two the model ran on; gfx1100 .. gfx1103 compile but were not run.
 set -eu
 backend=${BACKEND:-cuda}
@@ -39,7 +39,7 @@ case "$backend" in
       "$want".*) ;;
       *) echo "build_linux.sh: $variant needs the matching CUDA toolkit; nvcc here is ${cudafull:-missing}" >&2; exit 2 ;;
     esac
-    archs=${ARCHS:-75;80;86;89;120}
+    case "$variant" in cuda12) archs=${ARCHS:-61;70;75;80;86;89;120} ;; *) archs=${ARCHS:-75;80;86;89;120} ;; esac
     real=""; for a in $(echo "$archs" | tr ';,' '  '); do real="$real;${a}-real"; done; real=${real#;}
     last=$(echo "$archs" | tr ';,' '  ' | awk '{print $NF}')
     cmake -G Ninja -S "$repo/engine/src/ling32" -B "$build" -DCMAKE_BUILD_TYPE=Release -DLING32_CUDA=ON -DLING32_VENDORED_ZSTD=ON "-DLING32_CUDA_ARCH=${real};${last}-virtual" "-DCMAKE_BUILD_RPATH=\$ORIGIN" "-DCMAKE_INSTALL_RPATH=\$ORIGIN" -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF ${STRATA_CMAKE_EXTRA:-}

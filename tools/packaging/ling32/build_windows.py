@@ -9,7 +9,7 @@ CUDA: MSVC + the CUDA toolkit of the variant (CUDA_PATH names it; its bin/x64 DL
 the program + BUILD.json + licences, check that it names itself (`--version`), package it with package_engine.py --shape ling32, then verify_pkg.py.  On the owner PC a build is a heavy job
 (jobq --lock heavy) of 5 to 15 minutes.
 
-CUDA archs default to "75;80;86;89;120" (Turing sm_75 with the SIMT kernels, then Ampere and newer; only sm_75, sm_86 and sm_120 have run the real model, the others are compiled only: say so in the release notes or pass --cuda-archs).
+CUDA archs default to "75;80;86;89;120" for cuda13 (Turing sm_75 with the SIMT kernels, then Ampere and newer) and to "61;70;75;80;86;89;120" for cuda12 (CUDA 13 cannot compile for Pascal sm_61 or Volta sm_70).  Run on the real model: sm_61 (GTX 1070 Ti), sm_70 (V100), sm_75, sm_86 and sm_120; the others are compiled only: say so in the release notes or pass --cuda-archs.
 HIP archs default to "gfx1151;gfx1201" (the two the model ran on).
 """
 
@@ -47,12 +47,17 @@ def vc_redist_dirs(vcvars: str) -> list[str]:
     return [str(found[-1])] if found else []
 
 
+def default_cuda_archs(variant: str) -> str:
+    """The CUDA architectures of a package: the CUDA 12 build adds Pascal (sm_61) and Volta (sm_70), which CUDA 13 cannot compile for; both ran the real model (L32-SMALL: GTX 1070 Ti, V100)."""
+    return "61;70;75;80;86;89;120" if variant == "cuda12" else "75;80;86;89;120"
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", default="", help="not needed: the version is the shared engine version (engine/CMakeLists.txt); if given it must equal it")
     ap.add_argument("--backend", choices=("cuda", "hip"), default="cuda")
     ap.add_argument("--cuda-variant", choices=("cuda13", "cuda12"), default="cuda13")
-    ap.add_argument("--cuda-archs", default="75;80;86;89;120")
+    ap.add_argument("--cuda-archs", default="", help="default: 61;70;75;80;86;89;120 for cuda12 (Pascal and Volta run the SIMT kernels: real runs on a GTX 1070 Ti and a V100), 75;80;86;89;120 for cuda13 (CUDA 13 cannot compile for sm_61 / sm_70)")
     ap.add_argument("--cuda-root", default="", help="the CUDA toolkit folder of the variant (default: CUDA_PATH_V13_0 / CUDA_PATH_V12_9, else C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.0 / v12.9)")
     ap.add_argument("--hip-archs", default="gfx1151;gfx1201")
     ap.add_argument("--rocm", default=os.environ.get("HIP_PATH") or "", help="the ROCm SDK folder (HIP builds)")
@@ -80,7 +85,7 @@ def main(argv=None) -> int:
             ap.error(f"no nvcc.exe in {root}: install the CUDA toolkit of {variant} or name it with --cuda-root")
         os.environ["CUDA_PATH"] = root                                   # a PATH with an older toolkit first (CUDA 12.6 here) must not decide
         os.environ["PATH"] = str(Path(root) / "bin") + os.pathsep + os.environ.get("PATH", "")
-        archs = [x for x in a.cuda_archs.replace(",", ";").split(";") if x]
+        archs = [x for x in (a.cuda_archs or default_cuda_archs(variant)).replace(",", ";").split(";") if x]
         real = ";".join(f"{x}-real" for x in archs)
         cfg = ["-DLING32_VENDORED_ZSTD=ON", "-DLING32_CUDA=ON", f"-DLING32_CUDA_ARCH={real};{archs[-1]}-virtual", f"-DCMAKE_CUDA_COMPILER={Path(root).as_posix()}/bin/nvcc.exe", f"-DCUDAToolkit_ROOT={Path(root).as_posix()}"]
         arch_args = [item for x in archs for item in ("--arch", f"sm_{x}")] + ["--arch", f"compute_{archs[-1]}"]

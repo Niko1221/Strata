@@ -140,6 +140,16 @@ class Package(unittest.TestCase):
             (folder / "strata-ling32").write_bytes(elf_with(["$ORIGIN"]))
             self.assertEqual(verify_pkg.elf_check.problems(folder / "strata-ling32"), [])
 
+    def test_the_cuda12_package_adds_pascal_and_volta_and_cuda13_does_not(self):
+        import build_windows                                                                  # the script's own default, as the Linux script writes it
+        self.assertEqual(build_windows.default_cuda_archs("cuda12"), "61;70;75;80;86;89;120")
+        self.assertEqual(build_windows.default_cuda_archs("cuda13"), "75;80;86;89;120")      # CUDA 13 cannot compile for sm_61 / sm_70
+        sh = (PACK / "ling32" / "build_linux.sh").read_text(encoding="utf-8")
+        self.assertIn("cuda12) archs=${ARCHS:-61;70;75;80;86;89;120}", sh)
+        self.assertIn("*) archs=${ARCHS:-75;80;86;89;120}", sh)
+        for arch in ("61", "70"):                                                             # a cuda12 package that holds code for them is allowed (the cuda12 Pascal rule exempts this shape either way)
+            self.assertIn(arch, build_windows.default_cuda_archs("cuda12").split(";"))
+
     # ---- one version everywhere (coordinator, 2026-12-02: Ling follows the engine scheme 0.1.x, one source)
     def test_the_version_has_one_source_and_no_program_carries_a_literal(self):
         repo = PACK.parent.parent
