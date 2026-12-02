@@ -59,7 +59,7 @@ def has(ref: str, name: str, names: set) -> bool:
         return name in names
     if "/" in name and "." in name.rsplit("/", 1)[-1]:
         return bool(git("ls-tree", "--name-only", ref, "--", name).strip())
-    return bool(git("grep", "-l", "-F", name, ref, "--", *CODE).strip())
+    return bool(git("grep", "-l", "-F", "-e", name, ref, "--", *CODE).strip())
 
 
 def ledger_rows(ref: str) -> list:
@@ -80,6 +80,7 @@ def main(argv=None) -> int:
     ap.add_argument("--base", default="origin/port/v0223")
     ap.add_argument("--out", default="bench/results/2026-12-02-positives-check")
     ap.add_argument("--branches", nargs="*", default=None)
+    ap.add_argument("--md", action="store_true", help="print the committed doc table (markdown) of part 1 and the counts of part 2, then exit with the same code")
     a = ap.parse_args(argv)
     pos_names, dev_names = names_in(a.positives), names_in(a.dev)
     out = ROOT / a.out
@@ -125,6 +126,9 @@ def main(argv=None) -> int:
                     if rows:
                         st, ev = "explained: ledger", rows[-1][0] + ": " + rows[-1][1][:120]
                         stats["explained_ledger"] += 1
+                    elif any(o != n and o.startswith(n) for o in pos_names | dev_names | set(review)) and n not in review:
+                        st, ev = "explained: fragment", "a prefix of another name (a macro or format fragment, not a switch)"
+                        stats["explained_fragment"] = stats.get("explained_fragment", 0) + 1
                     elif n in review:
                         st, ev = "explained: review table", review[n][0] + "; " + review[n][1]
                         stats["explained_review"] += 1
@@ -136,6 +140,20 @@ def main(argv=None) -> int:
     summary = dict(stats, positive_names_missing_from_positives=missing, unexplained_list=[f"{b}:{n}" for b, n in unexplained][:50],
                    positives_head=git("rev-parse", "--short", a.positives).strip(), dev_head=git("rev-parse", "--short", a.dev).strip())
     (out / "summary.json").write_text(json.dumps(summary, indent=1) + "\n", encoding="utf-8")
+    if a.md:
+        rows = list(csv.DictReader(open(out / "positives.tsv", encoding="utf-8"), delimiter="\t"))
+        seen = {}
+        for r in rows:
+            seen.setdefault(r["finding"], []).append(r)
+        print("| positive finding | ledger ids | verdict | names checked | in positives | source |")
+        print("|---|---|---|---|---|---|")
+        for finding, rs in seen.items():
+            ok = all(r["in_positives"] == "yes" for r in rs)
+            print(f"| {finding} | {rs[0]['ledger_ids']} | {rs[0]['verdict']} | {len(rs)} | {'YES (all)' if ok else 'MISSING: ' + ', '.join(r['name'] for r in rs if r['in_positives'] != 'yes')} | {rs[0]['source']} |")
+        print()
+        print(f"Branch heads: {stats['names']} STRATA_* names added by {len(branches)} branch heads: {stats['in_positives']} in `positives`, {stats['in_dev']} in `dev` (pending a box verdict), "
+              f"{stats['explained_ledger']} explained by a ledger verdict, {stats['explained_review']} explained by the review table, {stats.get('explained_fragment', 0)} macro fragments, "
+              f"{stats['UNEXPLAINED']} UNEXPLAINED (positives {summary['positives_head']}, dev {summary['dev_head']}; rerun `python tools/pancake/positives_check.py --md`).")
     print(json.dumps({k: v for k, v in summary.items() if k != "unexplained_list"}))
     for b, n in unexplained[:20]:
         print("UNEXPLAINED", b, n)
