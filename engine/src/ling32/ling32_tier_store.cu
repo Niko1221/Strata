@@ -89,16 +89,48 @@ struct ChunkPtr {
 struct SyDirectFile {
     platform::DirectFile in;
     struct Pend { uint64_t tag = 0; void* dst = nullptr; uint8_t* buf = nullptr; size_t cap = 0; };
+    struct Job { Pend p; uint32_t bytes = 0; bool ok = false; };
+    struct Done { uint64_t tag = 0; uint32_t bytes = 0; bool ok = false; };
     std::mutex mu;
     std::unordered_map<uint64_t, Pend> pend;
     std::vector<std::pair<uint8_t*, size_t>> freel;   // pooled bounce buffers (<= 16 MiB each)
     uint64_t next_id = 1;
     bool bounce_all = false;                           // STRATA_SY_DIO_DIRECT=1: try the direct read into USM memory (Windows NO_BUFFERING may accept it)
+    // The bounce -> destination copies run on a small pool of threads (STRATA_SY_COPY_THREADS, default 4; 0: on the thread that collects the completions, the old behaviour): a single thread
+    // copying 4 MiB per read caps the whole store at one core's memcpy rate (~4-8 GB/s, a third of what the drive reads) and delays everything else that thread does.  A completion is handed to the
+    // caller only after its copy has finished; the finishing copy thread wakes the caller's wait.
+    std::mutex cmu;
+    std::condition_variable ccv;
+    std::deque<Job> jobs;
+    std::vector<Done> done;
+    std::vector<std::thread> pool;
+    bool cstop = false;
+    std::atomic<uint64_t> st_copies{0}, st_bytes{0}, st_ns{0};   // STRATA_SY_COPY_STATS=1: printed when the file is closed
+    bool stats = false;
 
-    SyDirectFile() { const char* e = std::getenv("STRATA_SY_DIO_DIRECT"); bounce_all = !(e && e[0] == '1'); }
+    SyDirectFile() {
+        const char* e = std::getenv("STRATA_SY_DIO_DIRECT");
+        bounce_all = !(e && e[0] == '1');
+        const char* t = std::getenv("STRATA_SY_COPY_THREADS");
+        const int nt = t ? std::atoi(t) : 4;
+        const char* s = std::getenv("STRATA_SY_COPY_STATS");
+        stats = s && s[0] == '1';
+        for (int i = 0; i < nt && i < 32; ++i) pool.emplace_back([this] { copy_main(); });
+    }
     ~SyDirectFile() { close(); }
     bool open(const std::string& path, std::string& err) { return in.open(path, err); }
     void close() {
+        {
+            std::lock_guard<std::mutex> g(cmu);
+            cstop = true;
+        }
+        ccv.notify_all();
+        for (auto& t : pool)
+            if (t.joinable()) t.join();
+        pool.clear();
+        if (stats && st_copies.load()) std::fprintf(stderr, "tier store: bounce copies %llu, %.2f GiB, %.3f s of copy time (summed over the copy threads)\n", static_cast<unsigned long long>(st_copies.load()),
+                                                    static_cast<double>(st_bytes.load()) / 1073741824.0, static_cast<double>(st_ns.load()) * 1e-9);
+        st_copies = 0;
         in.close();
         std::lock_guard<std::mutex> g(mu);
         for (auto& f : freel) platform::DirectFile::free_aligned(f.first);
@@ -120,6 +152,36 @@ struct SyDirectFile {
         std::lock_guard<std::mutex> g(mu);
         if (cap <= (16u << 20) && freel.size() < 64) freel.emplace_back(p, cap);
         else platform::DirectFile::free_aligned(p);
+    }
+    void do_copy(const Job& j) {
+        if (j.ok && j.bytes) {
+            const auto t0 = std::chrono::steady_clock::now();
+            std::memcpy(j.p.dst, j.p.buf, j.bytes);
+            if (stats) {
+                st_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                st_bytes += j.bytes;
+                ++st_copies;
+            }
+        }
+        release(j.p.buf, j.p.cap);
+    }
+    void copy_main() {
+        for (;;) {
+            Job j;
+            {
+                std::unique_lock<std::mutex> lk(cmu);
+                ccv.wait(lk, [this] { return cstop || !jobs.empty(); });
+                if (jobs.empty()) return;   // stopping
+                j = std::move(jobs.front());
+                jobs.pop_front();
+            }
+            do_copy(j);
+            {
+                std::lock_guard<std::mutex> lk(cmu);
+                done.push_back(Done{j.p.tag, j.bytes, j.ok});
+            }
+            in.wake();   // the thread blocked in wait() collects it
+        }
     }
     bool submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
         const bool bounce = bounce_all && strata::sy::is_usm(buffer);
@@ -145,24 +207,55 @@ struct SyDirectFile {
         return true;
     }
     int wait(platform::Completion* out, int max, int timeout_ms) {
-        const int n = in.wait(out, max, timeout_ms);
+        // finished copies first (they never wait for the drive)
+        int m = 0;
+        {
+            std::lock_guard<std::mutex> g(cmu);
+            while (m < max && !done.empty()) {
+                out[m].tag = done.front().tag;
+                out[m].bytes = done.front().bytes;
+                out[m].ok = done.front().ok;
+                done.erase(done.begin());
+                ++m;
+            }
+        }
+        if (m == max) return m;
+        // a copy that finishes between the check above and the blocking wait below wakes it (in.wake() queues a completion), so no timeout is lost
+        platform::Completion tmp[64];
+        const int room = max - m < 64 ? max - m : 64;
+        const int n = in.wait(tmp, room, m > 0 ? 0 : timeout_ms);
         for (int i = 0; i < n; ++i) {
-            if (out[i].tag == platform::DirectFile::WAKE_TAG) continue;
+            if (tmp[i].tag == platform::DirectFile::WAKE_TAG) {
+                out[m++] = tmp[i];
+                continue;
+            }
             Pend p;
             {
                 std::lock_guard<std::mutex> g(mu);
-                auto it = pend.find(out[i].tag);
+                auto it = pend.find(tmp[i].tag);
                 if (it == pend.end()) continue;
                 p = it->second;
                 pend.erase(it);
             }
-            if (p.buf) {
-                if (out[i].ok && out[i].bytes) std::memcpy(p.dst, p.buf, out[i].bytes);
-                release(p.buf, p.cap);
+            if (!p.buf) {   // read straight into its destination
+                out[m] = tmp[i];
+                out[m].tag = p.tag;
+                ++m;
+            } else if (pool.empty()) {   // STRATA_SY_COPY_THREADS=0: copy here
+                Job j{p, tmp[i].bytes, tmp[i].ok};
+                do_copy(j);
+                out[m] = tmp[i];
+                out[m].tag = p.tag;
+                ++m;
+            } else {
+                {
+                    std::lock_guard<std::mutex> g(cmu);
+                    jobs.push_back(Job{p, tmp[i].bytes, tmp[i].ok});
+                }
+                ccv.notify_one();
             }
-            out[i].tag = p.tag;
         }
-        return n;
+        return m;
     }
 };
 #endif
