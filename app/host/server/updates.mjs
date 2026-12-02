@@ -33,7 +33,7 @@ export async function checkUpdates({ appVersion, engineVersion }, fetcher = fetc
       strata = { status: newer ? 'available' : 'current', latestVersion: latest.tag_name, releaseUrl, message: newer ? `Strata ${latest.tag_name} is available.` : 'Strata is up to date.' };
     }
   } catch (error) {
-    strata = { status: 'error', message: looksOffline(error) ? OFFLINE_MESSAGE : error.name === 'TimeoutError' ? 'The release check timed out. Try again.' : error.message ?? 'Could not check for updates.' };
+    strata = { status: 'error', message: looksOffline(error) ? OFFLINE_MESSAGE : error.name === 'TimeoutError' ? 'The release check timed out. Try again.' : error.message ?? 'Could not check for updates.', releaseUrl: `${RELEASE_PREFIX}latest` };
   }
   return {
     checkedAt: new Date().toISOString(),
@@ -60,7 +60,7 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
   } catch (error) {
     const plain = plainUpdateError(error, 'Strata');
     const message = /update server|aren't available|No internet/.test(plain.headline) ? plain.message : `Couldn't check for updates. Try again in a moment.`;
-    return { checkedAt, strata: { installedVersion: appVersion ?? control.version ?? null, status: 'error', message, details: plain.details, canInstall: false }, engine: { installedVersion: null, status: 'error', message, details: plain.details, canInstall: false } };
+    return { checkedAt, strata: { installedVersion: appVersion ?? control.version ?? null, status: 'error', message, details: plain.details, canInstall: false, releaseUrl: `${RELEASE_PREFIX}latest` }, engine: { installedVersion: null, status: 'error', message, details: plain.details, canInstall: false } };
   }
   const mib = bytes => `${Math.round((bytes ?? 0) / 1_000_000)} MB`;      // decimal megabytes, like the Terminal and the release page
   const engine = report.engine ?? {};
@@ -103,6 +103,8 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
   else Object.assign(strata, { status: 'current', message: 'Strata is up to date.' });
   if (appCheckFailed) strata.details = appCheckFailed;
   if (installPathWarning) strata.installPathWarning = installPathWarning;
+  // A manual release page is not a version verdict or permission to install an unsigned update.
+  if (appCheckFailed || appCannot || !appUpdater) strata.releaseUrl = `${RELEASE_PREFIX}latest`;
   return { checkedAt, feed: report.feed, strata, engine: engineView, serving: report.serving ?? [] };
 }
 

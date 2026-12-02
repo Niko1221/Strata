@@ -33,6 +33,8 @@ export function SettingsUpdates() {
     useEffect(() => () => request.current?.abort(), []);
     const active = native?.jobs.find(j => j.state === 'running');
     const result = checking || error ? null : (fresh ?? last);
+    // The available/non-native row already renders its release link. Keep failures actionable too.
+    const manualReleaseUrl = result?.strata.releaseUrl && (result.strata.status !== 'available' || native?.available) ? result.strata.releaseUrl : null;
     // An update that finished after the check shown makes it out of date: check again, once per update (lane 3 finding 6, 11-09).
     const finished = updateFinishedAfter(native?.jobs ?? [], result?.checkedAt), rechecked = useRef('');
     useEffect(() => { if (finished && !checking && rechecked.current !== finished) { rechecked.current = finished; void check(); } }, [finished, checking]);
@@ -88,7 +90,7 @@ export function SettingsUpdates() {
     <div className="settings-versions" aria-busy={checking}>
       {tr(versionRow('Strata', appVersion, result?.strata))}
       {tr(versionRow('Engine', native?.available ? (native.installed?.engine?.version ?? 'Not installed') : shownEngineVersion(native, engineVersion), result?.engine))}
-      <div className="settings-update-actions"><Btn size="sm" icon="refresh" disabled={checking} className={checking ? 'settings-update-checking' : undefined} onClick={() => void check()}>{tr(checking ? 'Checking…' : error || result?.strata.status === 'error' ? 'Try again' : result ? 'Check again' : 'Check for updates')}</Btn></div>
+      <div className="settings-update-actions"><Btn size="sm" icon="refresh" disabled={checking} className={checking ? 'settings-update-checking' : undefined} onClick={() => void check()}>{tr(checking ? 'Checking…' : error || result?.strata.status === 'error' ? 'Try again' : result ? 'Check again' : 'Check for updates')}</Btn>{tr(manualReleaseUrl ? <a className="st-btn st-btn--secondary st-btn--sm" href={manualReleaseUrl} target="_blank" rel="noopener noreferrer"><Icon name="download" size={15}/>{tr("Open the release page to update this installation")}</a> : null)}</div>
       <div className="settings-update-inline" role="status" aria-live="polite">{tr(checking ? 'Checking for new versions…' : error ? <span className="inline-error">{tr(error)}</span> : result ? <><span className="sr-only">{tr(result.strata.message)} {tr(result.engine.message)} </span>{tr("Checked at ")}{tr(checkedLabel(result.checkedAt))}</> : null)}</div>
       {tr(failure ? <div role="alert" key={failure.id} className="settings-update-notice"><Icon name="info" size={14}/><span>{tr(failureText)}</span></div> : null)}
     </div>
