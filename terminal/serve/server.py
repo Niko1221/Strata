@@ -357,6 +357,7 @@ from serve import ready as ready_file  # noqa: E402
 from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
+from serve import agent_loop  # noqa: E402
 from serve import loop_guard  # noqa: E402  (ported from Project Maya, MIT)
 from serve.server_parts.loop_guard_api import LOOP_STOP_NOTE, LoopGuardService, loop_guard_setting  # noqa: E402,F401
 from serve.server_parts.loop_guard_api import THINK_GRACE, budget_grace, budget_grace_setting, think_boundary  # noqa: E402,F401
@@ -4456,6 +4457,8 @@ class Service(LoopGuardService):
         self.request_trace = threading.local()
         self.turn_log = None                             # item 73: path of the per-turn JSONL log (None: off)
         self.turn_log_lock = threading.Lock()
+        self.agent_loop = agent_loop.Settings()          # A38 (STRATA_AGENT_COUNTERS=1): counters in the turn log
+        self.agent_loop_counts = {"counted": 0}
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
@@ -5438,7 +5441,20 @@ class Service(LoopGuardService):
                 return EFFORT.get(str(given).strip().lower())
         return None
 
-    def _write_turn_log(self, rec: dict, max_new, effort: str | None = None) -> None:
+    def _agent_counters(self, messages) -> dict | None:
+        """A38 (serve/agent_loop.py, STRATA_AGENT_COUNTERS=1): the request's behaviour counters from the client's own
+        messages.  Nothing here may fail the request: an error is said in the server window and nothing is counted."""
+        try:
+            agent = agent_loop.counters(messages, self.loop_guard_behaviour.tools)
+        except Exception as e:
+            print(f"[strata] agent-loop counters skipped ({type(e).__name__}: {e})", flush=True)
+            return None
+        if agent is not None:
+            with self.status_lock:
+                self.agent_loop_counts["counted"] += 1
+        return agent
+
+    def _write_turn_log(self, rec: dict, max_new, effort: str | None = None, agent: dict | None = None) -> None:
         """Item 73: append one JSON line for a finished request to the "turn_log" file - the history record (numbers
         only: no prompt, answer or tool text; the thinking tokens are its "reasoning_tokens") plus the reply cap, the
         request's thinking level, `effort` (low, medium, ...; None: thinking off or a level the family does not know),
@@ -5450,6 +5466,8 @@ class Service(LoopGuardService):
         line["max_new"] = max_new
         line["effort"] = effort
         line["model"] = getattr(self, "model", None)
+        if agent:                                        # A38 (STRATA_AGENT_COUNTERS=1): the request's behaviour counters
+            line["agent"] = agent
         try:
             text = json.dumps(line, separators=(",", ":"), default=str)
             with self.turn_log_lock, open(path, "a", encoding="utf-8") as f:
@@ -5645,11 +5663,15 @@ class Service(LoopGuardService):
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
         with self.status_lock:
             guard = self.loop_guard_view()               # (what the loop guard did since start)
-        return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
-                "conversation_cache": conversation_cache_view(engine, hist, totals, parked), "loop_guard": guard,
-                "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
-                "hardware_static":
-                tel["static"], "history": tel["history"], "time": now}
+            agent_view = dict(self.agent_loop_counts, **self.agent_loop._asdict()) if self.agent_loop.active else None
+        out = {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
+               "conversation_cache": conversation_cache_view(engine, hist, totals, parked), "loop_guard": guard,
+               "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
+               "hardware_static":
+               tel["static"], "history": tel["history"], "time": now}
+        if agent_view is not None:                       # A38: only when STRATA_AGENT_COUNTERS is on
+            out["agent_loop"] = agent_view
+        return out
 
     def prometheus(self) -> str:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's
@@ -5658,6 +5680,7 @@ class Service(LoopGuardService):
             s, t = dict(self.status), dict(self.totals)
             guard = dict(self.loop_guard_counts)
             behaviour = dict(self.loop_guard_behaviour_counts)
+            counted = self.agent_loop_counts["counted"] if self.agent_loop.active else None
             running = len(self.live_reqs) or int(bool(s.get("busy")))
             prompt_n = t["prompt_tokens"] - t["reused"]               # what was read, as llama.cpp counts it
             prompt_s, decode_s = t["prompt_ms"] / 1000, t["decode_ms"] / 1000
@@ -5693,6 +5716,9 @@ class Service(LoopGuardService):
             ("strata:model_loaded", "gauge", "1 while the model is loaded", int(self.loaded())),
             *self.loop_guard_rows(guard, behaviour),
         ]
+        if counted is not None:
+            rows.append(("strata:agent_loop_counted_total", "counter",
+                         "Requests with agent-loop counters (STRATA_AGENT_COUNTERS)", counted))
         # #6081: the conversation cache from the engine's log: parks, restores, evictions and the refused parks by reason
         cc = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
         rows += [
@@ -5881,6 +5907,8 @@ class Service(LoopGuardService):
                         part.update(type="text", text=f"[image omitted: {why}]")
                     else:
                         part["source"] = str(image)
+        # A38: counted from the client's own messages, before the loop guard adds to them
+        agent = self._agent_counters(messages) if self.agent_loop.active else None
         guarded = self._loop_guard_on(req)
         if guarded:                                      # the loop guard across turns (Maya's prepare)
             messages, blocked, looping, asked = self._guarded_messages(messages)
@@ -5888,8 +5916,10 @@ class Service(LoopGuardService):
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if isinstance(req, dict):                        # (the request is also the sampling dict _run reads)
-            for key in ("_loop_blocked", "_loop_keep", "_loop_behaviour"):
+            for key in ("_loop_blocked", "_loop_keep", "_loop_behaviour", "_agent_counters"):
                 req.pop(key, None)
+            if agent is not None:
+                req["_agent_counters"] = agent
             if guarded and behaviour:                    # (item 33: the answer's done["loop_guard"] lines)
                 req["_loop_behaviour"] = behaviour
             if guarded and tools and not force:
@@ -7145,7 +7175,9 @@ class Service(LoopGuardService):
                                 "drafts_offered": last.get("drafts_offered"),
                                 "drafts_accepted": last.get("drafts_accepted")})
                             self._write_turn_log(self.history[-1], max_new,
-                                                 self.request_effort(sampling) if thinking else None)
+                                                 self.request_effort(sampling) if thinking else None,
+                                                 (sampling or {}).get("_agent_counters")
+                                                 if self.agent_loop.counters else None)
                             if not admission_rejected:                  # #3040: a refused admission did no work
                                 t = self.totals
                                 t["requests"] += 1
@@ -10453,6 +10485,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             raise SystemExit(f"[strata] config \"turn_log\" must be a file path, not {tl!r}")
         svc.turn_log = os.path.abspath(os.path.expanduser(tl))
         print(f"[strata] per-turn log: {svc.turn_log} (numbers only, no prompt or answer text)", flush=True)
+    svc.agent_loop = agent_loop.settings()               # A38: STRATA_AGENT_COUNTERS=1 (default off)
+    if svc.agent_loop.active:
+        print("[strata] agent-loop counters in the turn log (STRATA_AGENT_COUNTERS)", flush=True)
     svc.reasoning_budget_grace = budget_grace_setting(cfg)   # Maya #613 (opt-in; Maya uses 512)
     if svc.reasoning_budget_grace:
         print(f"[strata] thinking budget: closed at a sentence or line end, at most {svc.reasoning_budget_grace} tokens "
