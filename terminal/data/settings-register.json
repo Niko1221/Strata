@@ -51900,40 +51900,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_Q36_REQUANT_DOWN",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 1474,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2073,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "status": "opt-in",
-   "owner": "prefill",
-   "note": "off unless 1 (LEADS.md Part X X23, ILG2021 3f2818332f): strata-q36 rewrites the routed down experts at load, IQ4_XS -> IQ4_NL (the block scale rounded to fp16: lossy, tiny) and Q4_K -> Q5_K (exact), when the native kernels take the new pair, so a layer gets a fast prompt route; prints a route census. Qwen3.6 engine only. [engine/include/strata/kernels/q36_requant.hpp, engine/src/qwen35/q36_engine.cu]",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_Q36_STREAM_ALL",
    "backends": [
     "cuda-hip"
@@ -57483,34 +57449,6 @@
    "status": "default",
    "owner": "program",
    "note": "[auto] on unless set to 0 (src/program/generate.cpp:16518)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_SNAPSHOT_PIN",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/core/conversation_snapshot.cpp",
-     "line": 361,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "status": "opt-in",
-   "owner": "core",
-   "note": "off unless 1 (LEADS.md Part Y Y1, liedwardtw 8d05f651cc): the host segments (1 MiB or more) of a conversation snapshot are page-locked with cudaHostRegister when allocated and unlocked when freed, so the restore's copy to the device reads pinned memory; same bytes; a lock that fails (memlock limit) leaves that segment pageable. [engine/include/strata/core/conversation_buffer.hpp, engine/src/core/conversation_snapshot.cpp]",
    "retire_after": "",
    "retired_in": ""
   },
