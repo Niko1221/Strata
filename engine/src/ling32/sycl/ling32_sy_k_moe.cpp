@@ -272,6 +272,7 @@ void moe_combine_norm(float* x, const float* ye, const float* w, int N, int top_
 
 // ---- grouped by expert (moe_tc_*): the XMX kernels of ling32_sy_k_moe_xmx.cpp where the device has them, else the scalar kernel above
 bool moe_xmx_try(bool dn, const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int rows, int K, const float* x, float* out, cudaStream_t s);
+int moe_xmx_tile(int P, int n_exp, cudaStream_t s);
 bool moe_tc_alloc(MoeTcWork& w, int max_pairs, int n_exp) {
     w.max_tiles = (max_pairs + kTn - 1) / kTn + n_exp;
     w.n_exp = n_exp;
@@ -291,6 +292,7 @@ void set_moe_max_code(int code) { (void)code; }   // sizes the shared memory of 
 // grouping of the P = tokens * top_k pairs by expert: perm (pairs sorted by expert), exp_start / exp_cnt, and the tile list (tiles of up to kTn pairs of one expert)
 void moe_tc_route(const MoeTcWork& w, const int* idx, int P, cudaStream_t s) {
     const int n_exp = w.n_exp;
+    const int kTn = moe_xmx_tile(P, n_exp, s);   // tiles of 16 pairs, or of 32 for the XMX kernel (shadows the scalar kernel's constant: that kernel only runs with 16)
     int *perm = w.perm, *exp_start = w.exp_start, *exp_cnt = w.exp_cnt, *tile_e = w.tile_e, *tile_j = w.tile_j, *ntiles = w.ntiles;
     sy::launch(s, 1, 256, size_t(4) * n_exp * sizeof(int), [=](sy::Blk b, char* smem) {
         int* cnt = reinterpret_cast<int*>(smem);

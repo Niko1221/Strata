@@ -649,6 +649,8 @@ int main(int argc, char** argv) {
         for (int N = 1; N <= 16; ++N) run_experts(S, N, 1, false, false, "slabs");
         for (int N : {1, 2, 5, 16}) run_experts(S, N, 8, false, true, "slabs");
         for (int N : {1, 3, 16}) run_experts(S, N, 4, true, true, "slabs");
+        run_experts(S, 48, 8, false, true, "slabs, 32-pair tiles");   // 32 pairs per expert: the XMX kernel takes 32-pair tiles
+        run_experts(S, 40, 8, true, true, "slabs, 32-pair tiles");
     }
     std::printf("[routed experts: the MTP layer's S2_K / S3_K slabs (random superblocks) next to S4 / S8]\n");
     {
