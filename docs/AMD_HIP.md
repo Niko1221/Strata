@@ -870,10 +870,19 @@ decode, and GQA + multi-token grouped split-KV DFlash 2 tree verify):
 
 | Prompt | `origin/main` (`4560d0379`) Prefill / Plain / DFlash 2 | This branch (`STRATA_INK_STRIXHALO=1`) Prefill / Plain / DFlash 2 | Speedup (Prefill / Plain / DFlash 2) |
 |---:|---|---|---|
-| 1,024 | 229.5 / 7.6 / 7.5 tok/s | 422.5 / 14.6 / 25.2 tok/s | 1.84x / 1.92x / 3.36x |
-| 4,096 | 204.9 / 7.4 / 7.2 tok/s | 505.8 / 14.9 / 29.4 tok/s | 2.47x / 2.01x / 4.08x |
-| 16,384 | 162.0 / 6.6 / 6.5 tok/s | 418.8 / 12.8 / 21.7 tok/s | 2.59x / 1.94x / 3.34x |
-| 32,768 | 134.2 / 5.7 / 5.7 tok/s | 376.0 / 11.8 / 17.1 tok/s | 2.80x / 2.07x / 3.00x |
+| 1,024 | 229.5 / 7.6 / 7.5 tok/s | 453.4 / 14.6 / 27.8 tok/s | 1.98x / 1.92x / 3.71x |
+| 4,096 | 204.9 / 7.4 / 7.2 tok/s | 487.4 / 14.9 / 30.9 tok/s | 2.38x / 2.01x / 4.29x |
+| 16,384 | 162.0 / 6.6 / 6.5 tok/s | 435.7 / 12.8 / 23.3 tok/s | 2.69x / 1.94x / 3.58x |
+| 32,768 | 134.2 / 5.7 / 5.7 tok/s | 365.3 / 11.8 / 21.5 tok/s | 2.72x / 2.07x / 3.77x |
+
+The DFlash 2 column above includes the rebased 0.2.24 `gfx1150` fast-mode additions: Q8 DFlash 2 draft
+projections with fused activation quantization (`STRATA_INK_HALO_DF2_FAST=1`, 526 -> 490 MiB weights,
+draft 14.6 -> 12.8 ms), a calibrated `gfx1150` millisecond draft-window and 2nd-branch sibling tree policy
+(`STRATA_INK_HALO_DF2_POLICY=1`, `STRATA_INK_HALO_DF2_TREE=1`, keeping `pass0_survive >= 8` for DFlash 2),
+and FP16 WMMA 16x16x16 GQA + 5-token split-KV tree attention (`STRATA_INK_HALO_GQA_TREE_WMMA=1`), lifting
+DFlash 2 decode over the earlier scalar GQA tree kernel from 25.2 / 29.4 / 21.7 / 17.1 to
+27.8 / 30.9 / 23.3 / 21.5 tok/s (+10% at 1K, +5% at 4K, +7% at 16K, +26% at 32K) while keeping
+16/16 exact greedy token parity on `details-4096.ids` and unchanged `ref600.bin` mean KLD (0.003908, 94.82% top-1).
 
 On real-document prompts (`details-4096.ids` and `details-16384.ids`), GPU-only `STRATA_INK_STRIXHALO=1`
 reached 505.1 tok/s (8.11 s) at 4,096 and 456.3 tok/s (35.90 s) at 16,384, with `ref600.bin` mean KLD
