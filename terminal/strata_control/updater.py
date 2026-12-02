@@ -1042,11 +1042,15 @@ def _config_component_id(source) -> str:
         return "strata-hy4"
     if exe_base.startswith("strata-inkling"):
         return "strata-inkling"
+    if exe_base.startswith("strata-ling32"):
+        return "strata-ling32"
     arch = str(cfg.get("arch") or "").strip().lower()
     if arch in ("hy4flash", "hy4"):
         return "strata-hy4"
     if arch in ("inkling2", "inkling2_loop"):
         return "strata-inkling"
+    if arch == "ling32":
+        return "strata-ling32"
     args = cfg.get("args")
     if isinstance(args, list):
         arg_list = [str(a) for a in args]
@@ -1058,7 +1062,7 @@ def _config_component_id(source) -> str:
         native = next((arg_list[i + 1] for i, a in enumerate(arg_list) if a in ("--native", "--model") and i + 1 < len(arg_list)), "")
         low = native.lower()
         if low.endswith(".strata"):
-            return "strata-inkling" if "inkling" in low else "strata-hy4"
+            return "strata-inkling" if "inkling" in low else "strata-ling32" if "ling-3.2" in low else "strata-hy4"
         if arg_set & _SHAPE_ONLY_FLAGS:                  # --vram-experts-gb and the like belong to a shape engine, never to `strata`
             return "strata-inkling" if "inkling" in low else "strata-hy4"
     return ec.COMPONENT_ID

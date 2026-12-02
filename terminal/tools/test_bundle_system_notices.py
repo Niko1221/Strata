@@ -72,7 +72,7 @@ class BundledSystemLibraries(unittest.TestCase):
     def test_every_package_in_the_source_dockerfile_packs_the_notices(self):
         text = (PACK.parent / "docker" / "Dockerfile.src").read_text(encoding="utf-8")
         calls = [s for s in re.split(r";\s*\\?\n|;", text.replace("\\\n", " ")) if "package_engine.py --src" in s]
-        self.assertEqual(len(calls), 3, "the engine, Hy4 and Inkling packages")
+        self.assertEqual(len(calls), 4, "the engine, Hy4, Inkling and Ling-3.2-Air packages")
         for call in calls:
             with self.subTest(call=call.strip()[:90]):
                 self.assertIn("--include 'licenses/*'", call)
