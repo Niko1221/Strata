@@ -24,7 +24,7 @@ from pathlib import Path
 
 from strata_control import custom_models, discovery, strata_manifest
 from strata_control.doctor import inspect as inspect_components
-from strata_control import gguf_preflight, hy4_flash
+from strata_control import gguf_preflight, hy4_flash, hy4_gguf
 from strata_control.gguf_preflight import inspect_metadata, real_model_file
 from strata_control.profiles import ProfileError
 
@@ -431,6 +431,8 @@ def _list_strata(folder: Path) -> tuple[list[Path], list[str]]:
 
 def _strata_build_for(family: str, total_bytes: int, name: str) -> str:
     """The closest published build of a .strata file of this family: by a size word in its name (sq-64 ...), else by size."""
+    if family == "ling-3.2-air":
+        return "SQ-96"                                   # the one build
     if family == "hy4-flash":
         from strata_control import hy4_fit
         low = str(name or "").lower().replace("_", "-")
@@ -443,6 +445,9 @@ def _strata_build_for(family: str, total_bytes: int, name: str) -> str:
 
 def _official_strata(family: str, name: str, total_bytes: int) -> bool:
     """A file Strata published: its exact name and its exact byte size (setup's own table). Anything else is a custom build."""
+    if family == "ling-3.2-air":
+        from strata_control import ling32_family
+        return ling32_family.size_of(name) == total_bytes
     if family == "hy4-flash":
         from strata_control import hy4_family
         return hy4_family.size_of(name) == total_bytes
@@ -527,8 +532,8 @@ def _plan_import_strata(path: Path, is_dir: bool) -> dict:
     arch = None
     if family and not issues:
         build = _strata_build_for(family, total_bytes, shards[0].name)
-        arch = "inkling2_loop" if family == "inkling-2-mini" else "hy4flash"
-        basis = "inkling2_strata" if family == "inkling-2-mini" else "hy4_strata"
+        arch = {"inkling-2-mini": "inkling2_loop", "ling-3.2-air": "ling32"}.get(family, "hy4flash")
+        basis = {"inkling-2-mini": "inkling2_strata", "ling-3.2-air": "ling32_strata"}.get(family, "hy4_strata")
         candidate = {"family": family, "model": build, "basis": basis, "expected_expert_types": [], "expected_tensor_count": None,
                      "setup_args_hint": ["--family", family, "--model", build, "--gguf-dir", str(shards[0])]}
         _custom_candidate_info(candidate, official=_official_strata(family, shards[0].name, total_bytes),
@@ -644,11 +649,7 @@ def hy4_gguf_runs_here() -> bool:
     """Whether the Hy4-Flash GGUF engine can run on this computer: it is built into the NVIDIA (CUDA) engines only, so the computer's engine
     family must be CUDA. The family is read the way the engine choice reads it (display adapters, nvidia-smi, STRATA_ENGINE_BACKEND); a
     computer that cannot say is treated as not having it, because a candidate the installer then refuses is worse than a clear reason."""
-    from strata_control import engine_component as ec
-    try:
-        return ec.detect_backend()[0] == "cuda"
-    except Exception:                                    # noqa: BLE001 - a probe that fails means "not known to be NVIDIA"
-        return False
+    return hy4_gguf.runs_here()
 
 
 ISSUE_WORDS = {

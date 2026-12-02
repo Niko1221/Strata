@@ -16,7 +16,7 @@ import re
 from pathlib import Path
 
 SHARD = re.compile(r"^(?P<stem>.+)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$")
-FAMILIES = ("qwen", "swift", "coder", "gyro", "unsloth", "inkling-2-mini", "hy4-flash")      # the catalog offers Gyro-S / Gyro-M on an Arc card too (round 8, N11); Unsloth's sets since round 0214; Inkling-2-Mini & Hy4-Flash local .strata/.gguf/.safetensors since 0.2.20
+FAMILIES = ("qwen", "swift", "coder", "gyro", "unsloth", "inkling-2-mini", "hy4-flash", "ling-3.2-air")      # the catalog offers Gyro-S / Gyro-M on an Arc card too (round 8, N11); Unsloth's sets since round 0214; Inkling-2-Mini & Hy4-Flash local .strata/.gguf/.safetensors since 0.2.20
 _INKLING_AUX = re.compile(r"^(?:mmproj|dspark|imatrix|mtp[-_]).*\.gguf$", re.I)
 UNSUPPORTED = ("no nvidia gpu found", "no amd gpu", "nvidia gpu", "not supported", "cannot be used")
 
@@ -115,6 +115,12 @@ def model_files(folder: Path, family: str, family_def: dict | None = None) -> li
             return ggufs
         stratas = [p for p in sorted(target.glob("*.strata"))
                    if p.is_file() and "vision" not in p.name.lower() and "engram" not in p.name.lower()]
+        return stratas[:1] if len(stratas) == 1 else []
+    if family == "ling-3.2-air":                             # Ling-3.2-Air: the one .strata (the Vision shard is not a model)
+        target = Path(folder)
+        if target.is_file() and target.suffix.lower() == ".strata":
+            return [target]
+        stratas = [p for p in sorted(target.glob("*.strata")) if p.is_file() and "vision" not in p.name.lower()]
         return stratas[:1] if len(stratas) == 1 else []
     if family == "hy4-flash":
         target = Path(folder)
@@ -228,6 +234,30 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         cfg = {"exe": f"component:{hy4_family.COMPONENT}", "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
                "model_name": model_name, "arch": hy4_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
                "drafting": "off" if draft_off else hy4_family.DEFAULT_DRAFTER}
+        if backend:
+            cfg["backend"] = backend
+        return cfg, []
+    if family == "ling-3.2-air":
+        from strata_control import ling32_family, ling32_fit
+        shards = model_files(model_dir, family, family_def)
+        if not shards:
+            cand = Path(model_dir) / ling32_family.MODEL_FILE
+            if cand.is_file():
+                shards = [cand]
+        if not shards:
+            return None, [f"the Ling-3.2-Air .strata file is not in {model_dir}"]
+        native = shards[0]
+        tag = (pack_name or (ling32_family.TAG + model)).lower()
+        tokenizer = Path(data_dir) / "packs" / tag / "tokenizer"
+        if not (tokenizer / "vocab.json").is_file() and not (tokenizer / "tokenizer.json").is_file():
+            problems.append(f"the tokenizer {tokenizer} is missing")
+        if problems:
+            return None, problems
+        chunk = ling32_fit.chunk_for(vram_gb or None)
+        args = ["--model", str(native), "--ctx", str(context), "--chunk", str(chunk), "--tc", "16", "--tc-moe", "128", "--graph", "--mla-kernel", "simt"]
+        cfg = {"exe": f"component:{ling32_family.COMPONENT}", "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
+               "model_name": model_name, "arch": ling32_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
+               "drafting": "off", "thinking": ling32_family.DEFAULT_THINKING}
         if backend:
             cfg["backend"] = backend
         return cfg, []

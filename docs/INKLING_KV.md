@@ -49,6 +49,29 @@ request stopped 1.2 to 1.8 GB short of the context that had been planned ("VRAM 
   request ends with a message that says how much is free and what to do, and the engine stays up;
 - several slots, layer split and cards without virtual memory keep the earlier growth; `STRATA_INK_KV_VMM=0` takes it back on any card.
 
+## The default context is 128K (0.2.25)
+
+A start that names no context gets 128K (131072 tokens) on every machine, 8 GB cards included: where the K/V of 128K does not fit the card it goes to host RAM (2.15 GB at 128K
+in FP8, 4.3 GB in FP16), as on a 12 GB card. There is no smaller default for any kind of machine; you change the context in the app (the context choice of the model) or in the TUI
+(`strata launch --context 64k`, the Context step), and a context you named or saved in a preset is never changed.
+
+The default steps down only when the load would truly fail at 128K: the K/V of one slot has nowhere to go (not in the card, not in RAM), for example an 8 GB card with 6 GB of RAM.
+The line says so (`Context set to 32K because 128K cannot be loaded in this machine's memory ...`). Where 128K loads but part of the model streams from the SSD (a 16 GB Mac) it stays 128K
+and the line says what is slow and which size fits. A named or saved context is refused only when the engine could not start it at all, with the number that would fit; one that
+loads, slowly, is accepted with the same honest line. Nothing that ran in 0.2.24 is refused.
+
+What 128K costs against 32K: on an Arc A750 8 GB (SQ-10) the K/V takes 4,256 MiB of the card (1,184 MiB at 32K), 70 of 3,072 experts stay on the card (1,180 at 32K), decode is 5% lower
+and prompt reading 32% lower; on an RTX 5070 12 GB the K/V is 2,112 MiB of host RAM (528 MiB at 32K) with the same experts on the card.
+Each slot reserves the K/V of the whole context, so the number of slots "fit to your card" gives is lower at 128K (a 24 GB card: 1 where 32K gave 2).
+
+## The cold-expert lane (0.2.25)
+
+On a card that cannot hold every expert, the experts that are not on the card are computed either on the CPU where they are, or copied into the card and computed by its kernels (the
+exact lane: the same bits as an all-resident run). The start times a short run of decode steps with each lane and keeps the faster one; `STRATA_INK_EXACT=1` or `0` forces a lane.
+The probe is noisy, and the old rule kept the CPU lane unless the copy-in lane was 10% faster: on an RTX 5070 12 GB that measured 9.1 against 8.7 ms/token it kept the slower lane
+(decode 65-68 tok/s, 34 on a 4K document, against 73 and 56 with the copy-in lane). Now the probe runs three times, alternating the lanes, takes the median of each, and keeps
+the exact lane unless the CPU lane is clearly (10%) faster; a tie goes to the exact lane. `STRATA_INK_LANE_PROBE_OLD=1` brings the old rule back.
+
 ## Settings
 
 `STRATA_HIP_KV_FP8_SMALL=1` (0.2.23) still gives a discrete AMD card of 13 GiB or less the FP8 cache; see [SETTINGS.md](SETTINGS.md).

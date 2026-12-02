@@ -27,7 +27,7 @@ inline bool dormant_dspark_allowed() {
 }
 
 struct BackendOpts {
-    int max_ctx = 32768;
+    int max_ctx = 131072;    // 128K on every card (owner, 2026-12-02); the plan lowers it with a line when the card cannot hold it
     int parallel = 1;            // 1..64 concurrent slots
     int chunk = 512;             // prompt tokens per step; the CUDA backend picks a larger one by itself while chunk_auto (see strata/core/ink_chunk.hpp)
     bool chunk_auto = true;      // false once --chunk is given; only the CUDA backend reads it, every other backend uses chunk as it is

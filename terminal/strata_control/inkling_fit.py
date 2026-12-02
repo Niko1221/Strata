@@ -44,7 +44,7 @@ SSD_NEAR_RESIDENT_GB = 2.0
 VISION_GB = 0.637                # Inkling-2-Mini-Vision-v2.strata (636,551,168 B; 0.2.22's file is 636,526,592 B; CPU / on-demand on <=12 GiB GPUs)
 DSPARK_GGUF_GB = 0.636           # PLANNER memory term of a GGUF build's drafter weights, unchanged from 0.2.22 (no DSpark file is downloaded any more); the DFlash 2 reserve (about 0.44 GiB measured on an RTX 5060 Ti) is the DFLASH2 lane's to re-measure
 DFLASH2_GB = 0.552              # the DFlash 2 sidecar every build downloads beside the model: dflash2.safetensors (551,600,700 B: Strata's Q8 + SF4 mix; the original is 989,975,616 B)
-DEFAULT_CONTEXT = 32768          # docs/10-GUI-TUI.md default: 32K (up to 1M available)
+DEFAULT_CONTEXT = 131072         # 128K on every card (owner, 2026-12-02; the app and the other families have opened at 128K since 2026-11-01); up to 1M available
 CONTEXTS = [8192, 32768, 65536, 131072, 262144]
 MAX_CONTEXT = 1048576
 DEFAULT_PARALLEL = 1
@@ -588,6 +588,81 @@ def max_context(build: str, vram_gib: float | None, ram_gib: float, unified: boo
             break
         best = c
     return best
+
+
+def _context_ladder(top: int) -> list[int]:
+    """The context sizes the plan steps through, largest first: the buckets of CONTEXTS up to `top` (128K, 64K, 32K, 8K)."""
+    return sorted((c for c in set(CONTEXTS) if c <= int(top)), reverse=True)
+
+
+def _context_fits(build: str, ctx: int, vram_gib: float | None, ram_gib: float, unified: bool, vision: bool, dspark: bool, kw: dict) -> bool:
+    """The test max_context uses: no expert on the SSD and the K/V of one slot placed."""
+    placed = place(build, vram_gib, ram_gib, unified, ctx, vision, 1, dspark, **kw)
+    return placed["ssd_gb"] <= 0.05 and bool(placed.get("kv_fits", True))
+
+
+def _context_loads(build: str, ctx: int, vram_gib: float | None, ram_gib: float, unified: bool, vision: bool, dspark: bool, kw: dict) -> bool:
+    """False only when the engine could not start at this context at all: the K/V of one slot has nowhere to go (not in the card, not in RAM). Experts that stream from the SSD still load, slowly."""
+    if str(kw.get("backend") or "").strip().lower() in ("sycl", "hip"):
+        return True              # their K/V lives in VRAM and grows on demand (HIP spills to the host when the card is full); the plan's number is an estimate there: Arc A750 8 GB started SQ-10 at 128K
+                                 # (K/V 4,256 MiB on the card, 70 of 3,072 experts) where the plan says "does not fit". An estimate never refuses a start that ran.
+    placed = place(build, vram_gib, ram_gib, unified, ctx, vision, 1, dspark, **kw)
+    return bool(placed.get("kv_fits", True))
+
+
+def default_context(build: str, vram_gib: float | None, ram_gib: float, unified: bool = False, *, vision: bool = False, dspark: bool = True,
+                    backend: str | None = None, desktop: bool = False, ram_free_gib: float | None = None, extra_vram_gib: float = 0.0,
+                    sm: int | None = None) -> dict:
+    """The context a start with NO context named gets (owner, 2026-12-02: "128K always as a default they can change within the app or tui"): 128K (DEFAULT_CONTEXT) on every machine, 8 GB cards
+    included (the K/V goes to host RAM where it does not fit the card). No smaller default per kind of machine. It steps down only when the load would truly fail at 128K (the K/V of one slot
+    has nowhere to go: not enough host RAM), to the largest size of the bucket list that loads, with one plain line saying so. When 128K loads but part of the model streams from the SSD
+    (a 16 GB Mac), 128K stays and the line says what is slow and which size would fit. The person changes the context in the app or the TUI; a context the person names is never changed
+    (context_check).
+    Returns {"context": tokens, "default": DEFAULT_CONTEXT, "stepped": bool, "slow": bool, "note": str | None}."""
+    top = DEFAULT_CONTEXT
+    kw = dict(extra_vram_gib=extra_vram_gib, backend=backend, desktop=desktop, ram_free_gib=ram_free_gib, sm=sm)
+    keep = {"context": top, "default": top, "stepped": False, "slow": False, "note": None}
+    if build not in BUILDS:
+        return keep
+    if _context_fits(build, top, vram_gib, ram_gib, unified, vision, dspark, kw):
+        return keep
+    if _context_loads(build, top, vram_gib, ram_gib, unified, vision, dspark, kw):
+        chk = context_check(build, top, vram_gib, ram_gib, unified, vision=vision, dspark=dspark, **kw)
+        return {**keep, "slow": bool(chk["message"]), "note": chk["message"]}           # loads, slowly: 128K stays, said honestly
+    for c in _context_ladder(top - 1):
+        if _context_loads(build, c, vram_gib, ram_gib, unified, vision, dspark, kw):
+            note = (f"Context set to {c // 1024}K because {top // 1024}K cannot be loaded in this machine's memory (the conversation memory has nowhere to go); "
+                    "choose a smaller model or close apps for more, then pick a larger context in the app or the TUI.")
+            return {"context": c, "default": top, "stepped": True, "slow": False, "note": note}
+    return keep
+
+
+def context_check(build: str, ctx: int, vram_gib: float | None, ram_gib: float, unified: bool = False, *, vision: bool = False, dspark: bool = True,
+                  backend: str | None = None, desktop: bool = False, ram_free_gib: float | None = None, extra_vram_gib: float = 0.0,
+                  sm: int | None = None) -> dict:
+    """A context the PERSON named (--context, or saved in a preset): never changed silently, and never refused when it loads (nothing that ran in 0.2.24 may be refused in 0.2.25). Three outcomes:
+    it fits (`message` None); it loads but part of the model streams from the SSD, which is slow (`message` says so with the number that would fit, `refuse` False: the caller shows it and goes on);
+    or it cannot load at all, the K/V of one slot has nowhere to go (`refuse` True, `message` with the number that would fit: the caller stops).
+    Returns {"fits": bool, "fits_at": tokens | None, "refuse": bool, "message": str | None}."""
+    kw = dict(extra_vram_gib=extra_vram_gib, backend=backend, desktop=desktop, ram_free_gib=ram_free_gib, sm=sm)
+    ctx = int(ctx)
+    if build not in BUILDS or _context_fits(build, ctx, vram_gib, ram_gib, unified, vision, dspark, kw):
+        return {"fits": True, "fits_at": ctx, "refuse": False, "message": None}
+    loads = _context_loads(build, ctx, vram_gib, ram_gib, unified, vision, dspark, kw)
+    fits_at = next((c for c in _context_ladder(ctx - 1) if _context_fits(build, c, vram_gib, ram_gib, unified, vision, dspark, kw)), None)
+    if fits_at is not None:
+        if loads:
+            msg = (f"{ctx // 1024}K of context does not fit in this machine's memory for {build}: part of the model streams from the SSD, which is slow. "
+                   f"{fits_at // 1024}K fits (--context {fits_at // 1024}k); a smaller model or closing apps also helps.")
+        else:
+            msg = (f"{ctx // 1024}K of context does not fit in this machine's memory for {build}; {fits_at // 1024}K does. "
+                   f"Use --context {fits_at // 1024}k, choose a smaller model, or close apps for more memory.")
+    elif not loads:
+        msg = (f"{ctx // 1024}K of context cannot be loaded in this machine's memory for {build}: the conversation memory has nowhere to go. "
+               "Use a smaller --context, choose a smaller model, or close apps for more memory.")
+    else:
+        msg = None                 # the model itself needs the SSD at every size: the context is not the problem
+    return {"fits": False, "fits_at": fits_at, "refuse": not loads, "message": msg}
 
 
 def disk_gb(build: str, vision: bool = False, dspark: bool = True) -> float:

@@ -84,6 +84,7 @@
 #define cudaHostUnregister hipHostUnregister
 #define cudaLaunchHostFunc hipLaunchHostFunc
 #define cudaMalloc hipMalloc
+#define cudaOccupancyMaxActiveBlocksPerMultiprocessor hipOccupancyMaxActiveBlocksPerMultiprocessor
 #define cudaMallocHost(...) (::strata::hip_compat::malloc_host(__VA_ARGS__))
 #if defined(_WIN32)
 // Windows: hipMemGetInfo counts this process's own allocations only, so the desktop's and other programs' share of
@@ -113,6 +114,11 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes);
 #define cudaSetDevice hipSetDevice
 #define cudaStreamBeginCapture hipStreamBeginCapture
 #define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
+#define cudaStreamCaptureModeGlobal hipStreamCaptureModeGlobal
+#define cudaErrorInvalidValue hipErrorInvalidValue
+#ifndef CUDART_CB
+#define CUDART_CB
+#endif
 #define cudaStreamCaptureStatus hipStreamCaptureStatus
 #define cudaStreamCaptureStatusNone hipStreamCaptureStatusNone
 #define cudaStreamCreate hipStreamCreate

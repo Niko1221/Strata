@@ -70,5 +70,11 @@
  "tr35": "URL da rede local",
  "tr36": "URL do túnel Cloudflare",
  "tr37": "Modelo de solicitação",
- "tr38": "Como funcionam as tarefas agendadas"
+ "tr38": "Como funcionam as tarefas agendadas",
+ "hg01": "GGUF · NVIDIA",
+ "hg02": "Modelo completo",
+ "hg03": "Menos RAM",
+ "hg04": "O FP16 é exato e usa mais memória do que o INT8 para a memória da conversa.",
+ "hg05": "Esta versão precisa de cerca de {0} GB de RAM e este PC tem {1} GB: os especialistas que não cabem são lidos do SSD, o que é muito mais lento.",
+ "hg06": "A versão com menos RAM precisa de cerca de {0} GB."
 }

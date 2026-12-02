@@ -21,11 +21,11 @@ MAX_SLUG = 40
 BADGE = "Custom"
 #: setup family id -> the tag setup gives its run configs (strata-<tag><size>.json); the Flash-Next family has none
 FAMILY_TAGS = {"qwen": "", "swift": "swift-", "coder": "coder-", "unsloth": "unsloth-", "gyro": "gyro-", "qwen36": "qwen36-",
-               "ornith": "ornith-1.5-35b-a3b-", "hy4-flash": "hy4-flash-", "inkling-2-mini": "inkling-2-mini-"}
+               "ornith": "ornith-1.5-35b-a3b-", "hy4-flash": "hy4-flash-", "inkling-2-mini": "inkling-2-mini-", "ling-3.2-air": "ling-3.2-air-"}
 #: the family a person sees (the app's and the Terminal's display groups)
 DISPLAY_FAMILY = {"qwen": "Qwen3.8-Flash-Next", "swift": "Qwen3.8-Flash-Next", "coder": "Qwen3.8-Flash-Next", "unsloth": "Qwen3.8-Flash-Next",
                   "gyro": "Qwen3.8-Flash-Next", "qwen36": "Qwen3.6-35B-A3B", "ornith": "Ornith-1.5-35B-A3B", "hy4-flash": "HY-4 Flash",
-                  "inkling-2-mini": "Inkling-2-Mini"}
+                  "inkling-2-mini": "Inkling-2-Mini", "ling-3.2-air": "Ling-3.2-Air"}
 #: what a custom build may be written for: the model families the native engines run (HY-4 Flash only as .strata: its engine has no GGUF loader)
 SUPPORTED_FAMILIES = frozenset(FAMILY_TAGS)
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f  ‪-‮⁦-⁩]")
