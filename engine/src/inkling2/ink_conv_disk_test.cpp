@@ -44,7 +44,7 @@ int main() {
         CHECK(!d.load_best(seq(1, 100), {}, out, n, note));            // not shorter than the prompt: nothing to resume
         CHECK(!d.load_best(seq(2, 120), {}, out, n, note));            // another conversation
     }
-    // the longest prefix wins
+    // the longest prefix wins (the shorter turn of the chat was removed when the longer was written: one file)
     {
         ink2::ConvDisk d;
         CHECK(d.open(root.string(), 1u << 20, ID, err));
@@ -56,7 +56,7 @@ int main() {
     {
         ink2::ConvDisk d;
         CHECK(d.open(root.string(), 1u << 20, "model=abc;build=0.1.74;kv=fp8;win=1024", err));
-        CHECK(d.count() == 0 && d.dropped() == 2);
+        CHECK(d.count() == 0 && d.dropped() == 1);
         CHECK(only_file(root).empty());
     }
     // damage: a flipped payload byte, then a cut file
@@ -147,16 +147,22 @@ int main() {
         ink2::ConvDisk d;
         CHECK(d.open(r3.string(), CAP, ID, err));
         CHECK(d.save(seq(1, 100), {}, blob(30000, 1).data(), 30000, err));            // turn 1
-        CHECK(d.save(seq(1, 150), {}, blob(40000, 2).data(), 40000, err));            // turn 2 (turn 1 is a prefix of it)
-        CHECK(d.count() == 2);
-        CHECK(d.has(seq(1, 100), {}));                                                // the shorter file was used last: plain LRU would now evict turn 2
-        CHECK(d.save(seq(1, 200), {}, blob(45000, 3).data(), 45000, err));            // turn 3 does not fit next to both
-        CHECK(d.count() == 2 && d.total_bytes() <= CAP);
-        CHECK(!d.has(seq(1, 100), {}));                                               // the superseded turn 1 went
-        CHECK(d.has(seq(1, 150), {}) && d.has(seq(1, 200), {}));                      // turns 2 and 3 stay
+        CHECK(d.save(seq(1, 150), {}, blob(40000, 2).data(), 40000, err));            // turn 2 (turn 1 is a prefix of it): turn 1's file goes at once, there is room for both
+        CHECK(d.count() == 1 && d.superseded() == 1);
+        CHECK(!d.has(seq(1, 100), {}) && d.has(seq(1, 150), {}));
+        CHECK(d.covered(seq(1, 100), {}) && d.covered(seq(1, 150), {}));              // turn 1 needs no new file: turn 2 serves a request that continues it
+        CHECK(!d.covered(seq(1, 200), {}));                                           // a longer turn is not covered
+        CHECK(!d.covered(seq(1, 100), {pic(10, 4, 7)}));                              // the same tokens with a picture in them are another conversation
+        CHECK(d.save(seq(1, 200), {}, blob(45000, 3).data(), 45000, err));            // turn 3
+        CHECK(d.count() == 1 && d.superseded() == 2 && d.has(seq(1, 200), {}) && !d.has(seq(1, 150), {}));
         // a different chat does not supersede: its files are only evicted by use
         CHECK(d.save(seq(700, 100), {}, blob(30000, 4).data(), 30000, err));
-        CHECK(d.total_bytes() <= CAP && d.has(seq(700, 100), {}));
+        CHECK(d.count() == 2 && d.total_bytes() <= CAP && d.has(seq(700, 100), {}) && d.has(seq(1, 200), {}));
+        // a restart sees the same: one file per chat
+        ink2::ConvDisk d2;
+        CHECK(d2.open(r3.string(), CAP, ID, err) && d2.count() == 2);
+        auto ids = seq(1, 200); ids.push_back(999);
+        CHECK(d2.load_best(ids, {}, out, n, note) && n == 200 && out == blob(45000, 3));
         CHECK(d.written_bytes() > 0);
     }
     fs::remove_all(root);

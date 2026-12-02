@@ -108,6 +108,16 @@ public:
         e.stamp = ++clock_;
         written_ += e.bytes;
         entries_.push_back(std::move(e));
+        // Only the newest file of a chat stays: the earlier turns (their tokens are a strict prefix of this one, same pictures) go now, not only when the folder is full.
+        for (size_t i = entries_.size() - 1; i-- > 0;) {
+            const Entry& o = entries_[i];
+            if (o.tokens.size() >= tokens.size() || !std::equal(o.tokens.begin(), o.tokens.end(), tokens.begin())) continue;
+            const int n = static_cast<int>(o.tokens.size());
+            if (!pics_match(o.pics, n, pics) || !pics_match(pics, n, o.pics)) continue;
+            std::filesystem::remove(o.path, ec);
+            entries_.erase(entries_.begin() + static_cast<long>(i));
+            ++superseded_;
+        }
         evict_to(cap_);
         return true;
     }
@@ -118,6 +128,19 @@ public:
     bool has(const std::vector<int32_t>& tokens, const std::vector<PicSpan>& pics) {
         for (Entry& e : entries_) {
             if (e.tokens != tokens || !pics_match(e.pics, static_cast<int>(tokens.size()), pics) || !pics_match(pics, static_cast<int>(tokens.size()), e.pics)) continue;
+            e.stamp = ++clock_;
+            return true;
+        }
+        return false;
+    }
+
+    /// Is this conversation already stored, as its own file or as a prefix of a longer file of the same chat (same pictures)? Then writing it would add nothing: a request that
+    /// continues it is served by the longer file, which is the newest turn. A hit counts as a use of that file.
+    bool covered(const std::vector<int32_t>& tokens, const std::vector<PicSpan>& pics) {
+        const int n = static_cast<int>(tokens.size());
+        for (Entry& e : entries_) {
+            if (e.tokens.size() < tokens.size() || !std::equal(tokens.begin(), tokens.end(), e.tokens.begin())) continue;
+            if (!pics_match(e.pics, n, pics) || !pics_match(pics, n, e.pics)) continue;
             e.stamp = ++clock_;
             return true;
         }
@@ -249,12 +272,15 @@ private:
 
 public:
     size_t evicted() const { return evicted_; }
+    /// Files removed because a longer turn of the same chat was written.
+    size_t superseded() const { return superseded_; }
     /// Bytes written by save() since the object was made (the serve loop's shutdown pass stops after one cap's worth).
     uint64_t written_bytes() const { return written_; }
 
 private:
     std::string dir_, identity_;
     uint64_t cap_ = 0, id_hash_ = 0, clock_ = 0, written_ = 0;
+    size_t superseded_ = 0;
     size_t dropped_ = 0, evicted_ = 0;
     std::vector<Entry> entries_;
 };

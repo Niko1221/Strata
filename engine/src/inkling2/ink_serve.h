@@ -718,12 +718,27 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                               conv_disk.count(), conv_disk.total_bytes() / 1048576.0, conv_disk.cap() / 1048576.0, conv_disk.dropped());
         }
     }
+    // The conversation goes to a file only when it leaves memory: the RAM park cache drops it, it does not fit that cache, or the engine stops (with no RAM park cache: when its slot is
+    // overwritten). While the engine runs the RAM park is enough (REPROC's e2e: a write per title or summary request cost 0.5 s and 770 MiB at 43K tokens). A conversation that is already
+    // in a file, or is a prefix of a longer file of the same chat, is not written again; a longer turn written later removes the shorter files (ConvDisk::save).
+    auto disk_write = [&](const std::vector<int32_t>& prefix, const std::vector<PicSpan>& pics, const InkBackend::ParkedState& st, int slot, const char* why) {
+        if (!disk_on || conv_disk.covered(prefix, pics)) return;
+        const double t0 = now_s();
+        std::vector<uint8_t> bytes;
+        std::string derr;
+        if (st.serialize(bytes) && conv_disk.save(prefix, pics, bytes.data(), bytes.size(), derr))
+            std::fprintf(stderr, "[ink-serve] slot %d: conversation of %zu tokens written to the conversation cache (%s; %.0f MiB, %.2f s; %zu file(s), %.0f of %.0f MiB)\n", slot, prefix.size(), why,
+                         bytes.size() / 1048576.0, now_s() - t0, conv_disk.count(), conv_disk.total_bytes() / 1048576.0, conv_disk.cap() / 1048576.0);
+        else
+            std::fprintf(stderr, "[ink-serve] slot %d: conversation of %zu tokens not written to the conversation cache (%s)%s%s\n", slot, prefix.size(), why, derr.empty() ? "" : ": ", derr.c_str());
+    };
     auto park_forget = [&](size_t i) { parked_bytes -= parked[i].bytes; parked.erase(parked.begin() + static_cast<std::ptrdiff_t>(i)); };
     auto park_make_room = [&](size_t need) {
         while (!parked.empty() && parked_bytes + need > park_budget) {
             size_t lru = 0;
             for (size_t i = 1; i < parked.size(); ++i) if (parked[i].used < parked[lru].used) lru = i;
             std::fprintf(stderr, "[ink-serve] parked conversation of %zu tokens dropped (the budget is full)\n", parked[lru].prefix.size());
+            if (parked[lru].st) disk_write(parked[lru].prefix, parked[lru].pics, *parked[lru].st, -1, "dropped from the RAM park cache");
             park_forget(lru);
         }
     };
@@ -732,23 +747,17 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         const int n = static_cast<int>(rq.prompt_ckpt_prefix.size());
         if ((park_budget == 0 && !disk_on) || n < kParkMinTokens) return false;
         for (auto& p : parked) if (p.prefix == rq.prompt_ckpt_prefix && pics_match(p.pics, n, rq.ckpt_pics) && pics_match(rq.ckpt_pics, n, p.pics)) { p.used = now_s(); return false; }   // already parked
-        if (park_budget == 0 && conv_disk.has(rq.prompt_ckpt_prefix, rq.ckpt_pics)) return false;                                  // disk only: already in a file
+        if (park_budget == 0 && conv_disk.covered(rq.prompt_ckpt_prefix, rq.ckpt_pics)) return false;                              // disk only: already in a file
         auto st = backend.park_slot(rq.slot, n);
         if (!st) return false;
-        if (disk_on) {      // 0.2.25 item 1: the same state, as a file (the cost of a turn that reads a conversation back from here is the file read, not the prompt)
-            const double t0 = now_s();
-            std::vector<uint8_t> bytes;
-            std::string derr;
-            if (st->serialize(bytes) && conv_disk.save(rq.prompt_ckpt_prefix, rq.ckpt_pics, bytes.data(), bytes.size(), derr))
-                std::fprintf(stderr, "[ink-serve] slot %d: conversation of %d tokens written to the conversation cache (%.0f MiB, %.2f s; %zu file(s), %.0f of %.0f MiB)\n", rq.slot, n,
-                             bytes.size() / 1048576.0, now_s() - t0, conv_disk.count(), conv_disk.total_bytes() / 1048576.0, conv_disk.cap() / 1048576.0);
-            else
-                std::fprintf(stderr, "[ink-serve] slot %d: conversation of %d tokens not written to the conversation cache%s%s\n", rq.slot, n, derr.empty() ? "" : ": ", derr.c_str());
-            if (park_budget == 0) return true;   // disk only: the state is not kept in memory (the slot is about to be overwritten, or the engine is stopping)
+        if (park_budget == 0) {      // disk only (no RAM park cache): the file is the only place the conversation can go before its slot is overwritten
+            disk_write(rq.prompt_ckpt_prefix, rq.ckpt_pics, *st, rq.slot, "slot overwritten");
+            return true;
         }
         const size_t b = st->bytes();
         if (b > park_budget) {
             std::fprintf(stderr, "[ink-serve] a conversation of %d tokens (%.0f MiB) does not fit the %.0f MiB slot cache: not parked\n", n, b / 1048576.0, park_budget / 1048576.0);
+            disk_write(rq.prompt_ckpt_prefix, rq.ckpt_pics, *st, rq.slot, "does not fit the RAM park cache");
             return false;
         }
         park_make_room(b);
@@ -1741,7 +1750,15 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     if (disk_on) {
         const uint64_t w0 = conv_disk.written_bytes();
         for (int s = 0; s < P && conv_disk.written_bytes() - w0 < conv_disk.cap(); ++s) {
-            if (!reqs[s].active) park_current(reqs[s]);
+            if (!reqs[s].active) park_current(reqs[s]);          // with a RAM park cache this parks it; without one it writes the file
+        }
+        // what the RAM park cache holds goes to files now (most recently used first)
+        std::vector<size_t> order(parked.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return parked[a].used > parked[b].used; });
+        for (size_t i : order) {
+            if (conv_disk.written_bytes() - w0 >= conv_disk.cap()) break;
+            if (parked[i].st) disk_write(parked[i].prefix, parked[i].pics, *parked[i].st, -1, "engine stopping");
         }
     }
     return 0;
