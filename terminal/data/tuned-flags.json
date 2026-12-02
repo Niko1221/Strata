@@ -1,0 +1,35 @@
+{
+ "schema": "strata.tuned-flags/1",
+ "profiles": [],
+ "note": "No profile is shipped on upstream v0.2.23: no flag has a measured gain on this base (MOD_PLAN.md PRIORITY 1: every old gain is measured again). A flag enters a gfx1100 profile after the A/B specs bench/specs/300-306 and, if lossy, a passing quality gate. Owner rule: only what upstream does not set; theirs wins.",
+ "pending": [
+  {
+   "kind": "env",
+   "name": "STRATA_RDNA_MMVQ_WAVE",
+   "value": "3",
+   "why": "upstream does not set it; old-base evidence only (TEST_LEDGER.md T-009, T-072), and it may not act on the IQ2_XS pack behind upstream's gfx11 kernels; A/B: bench/specs/301"
+  }
+ ],
+ "theirs": [
+  {
+   "kind": "env",
+   "name": "STRATA_HIPBLASLT_TUNING",
+   "why": "upstream has it: setup writes the table into a source build's run config (setup_config.py); a packaged engine's 'auto' leaves it off on gfx1100 (hipblaslt_tuning.py)"
+  },
+  {
+   "kind": "env",
+   "name": "STRATA_RDNA_Q6K",
+   "why": "upstream turns these kernels on for gfx1100 through STRATA_HIP_FAST_DEC=1 (gfx11_extra.hpp)"
+  },
+  {
+   "kind": "env",
+   "name": "STRATA_GR_RDNA",
+   "why": "upstream turns these kernels on for gfx1100 through STRATA_HIP_FAST_DEC=1 (gfx11_extra.hpp)"
+  },
+  {
+   "kind": "arg",
+   "name": "--pcie-frac",
+   "why": "upstream picks the share itself (PcieAuto) when the flag is absent; A/B: bench/specs/301"
+  }
+ ]
+}
