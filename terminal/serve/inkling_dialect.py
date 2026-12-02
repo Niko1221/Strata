@@ -467,6 +467,39 @@ TAIL_ROLE_TEXT = "<|message_system|>"                                # the token
 EFFORT_TAIL_TURN = "<|message_system|><|content_text|>Thinking effort level: {}<|end_message|>"     # the template's own line
 
 
+TAIL_TURN_MAX_TOKENS = 64      # the engine looks for the trailing turn within the last this many tokens (ink_serve.h kTailTurnMaxTokens)
+TAIL_TURN_AFTER = 16           # ... and only after the first this many (the head's own level / tool turns are not a tail)
+
+
+def ckpt_position(ids: list[int], tail_role_token: int = -1) -> int:
+    """Where the engine takes the prompt-end checkpoint of `ids` (ink_serve.h prompt_ckpt_position): the last token's place, prompt_len - 1, or - with
+    `--tail-role-token T` and a turn that opens with T within the last 64 tokens (after the first 16) - one token in front of that turn, so the
+    checkpoint holds the conversation whichever level the next request asks for.  The engine reuses a checkpoint only when its `ids[:position]` start
+    the next prompt, so serve's slot choice has to use this same position, not prompt_len - 1 (the prompt of a request at a non-default level ends
+    with the level turn; the next request's history does not)."""
+    n = len(ids)
+    at = n - 1
+    if tail_role_token is None or tail_role_token < 0:
+        return at
+    i = n - 1
+    while i > TAIL_TURN_AFTER and n - i <= TAIL_TURN_MAX_TOKENS:
+        if ids[i] == tail_role_token:
+            return min(at, i - 1)
+        i -= 1
+    return at
+
+
+def tail_role_token_of(args) -> int:
+    """The id after `--tail-role-token` in an engine's arguments, -1 when there is none."""
+    args = list(args or [])
+    if "--tail-role-token" in args:
+        try:
+            return int(args[args.index("--tail-role-token") + 1])
+        except (IndexError, ValueError):
+            return -1
+    return -1
+
+
 def level_text(level: float) -> str:
     """The level as the template prints it: "0" for none, else the number (0.2, 0.9, 0.99)."""
     return "0" if level == 0.0 else str(float(level))

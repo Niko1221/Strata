@@ -5,7 +5,7 @@ import './system-ca.mjs';        // #3722: the operating system's certificates, 
 import { createCloudflare } from './cloudflare.mjs';
 import { createConnectorInstaller } from './cloudflared-install.mjs';
 import { findRunningConnector } from './cloudflared-find.mjs';
-import { openArtifact } from './artifacts.mjs';
+import { openArtifact, sweepIncomingEngines, sweepPreviews } from './artifacts.mjs';
 import { saveSnapshot } from './snapshot.mjs';
 import { resolvePython, shellPrefix } from './python-resolver.mjs';
 import { chooseFolder, chooserUnavailable, typedFolder } from './folder-dialog.mjs';
@@ -15,7 +15,7 @@ import { createTaskService, validateTask } from './tasks.mjs';
 import { createAgentTaskRunner } from './agent/task-run.mjs';
 import { migrateSetup } from './setup.mjs';
 import { skillEdit } from './skill-edits.mjs';
-import { materializeSkills, parseSkillFile, skillSlug, writeCreatedSkill } from './skill-files.mjs';
+import { SKILLS_REMOVED, archiveSkillFolder, materializeSkills, parseSkillFile, skillSlug, writeCreatedSkill } from './skill-files.mjs';
 import { systemFonts } from './fonts.mjs';
 import { tuningDir } from './platform-paths.mjs';
 import { createAgentBridge, plainTurnFailure } from './agent/agent-bridge.mjs';
@@ -24,6 +24,12 @@ import { connectionReasoningEfforts, mcpSkippedNotices, setCompactionChoice, com
 import { createAgentTools } from './agent/tools-settings.mjs';
 import { withPlainStatus } from './agent/status.mjs';
 import { findBrowser, findPlaywrightMcp } from './agent/browser-probe.mjs';
+import { createVisualBrowserManager } from './visual-browser.mjs';
+import { executeVisualBrowserTool, shouldUseVisualBrowser } from './visual-browser-tools.mjs';
+import { runVisualBrowserTurn } from './visual-agent-loop.mjs';
+import { createCognitiveMemoryStore } from './cognitive-memory.mjs';
+import { createWorkspaceIndexManager } from './workspace-index.mjs';
+import { buildTitleMessages, cleanGeneratedTitle } from './chat-title.mjs';
 /**
  * Strata engine host.
  *
@@ -160,6 +166,7 @@ function shellState() {
     tray: desktop && process.platform !== 'linux',
     port: PORT, defaultPort: DEFAULT_PORT,
     pinnedPort: saved.port || null, minimizeToTray: saved.tray,
+    autoStart: saved.autoStart === true,
     portNotice: parsePortNotice(process.env.STRATA_PORT_NOTICE),
   };
 }
@@ -212,10 +219,84 @@ async function pictureRefusal(connection, model) {
   return `"${model.name}" is set not to read pictures (or its server says it cannot: a llama-server started without --mmproj, or a text-only model). If that is wrong, ${fix}. Otherwise choose a model that reads pictures.`;
 }
 const optimizerSettings = () => savedContextOptimizer(store.get().agentChat?.contextOptimizer);
+const visualBrowserToken = randomBytes(32).toString('hex');
+const shellBridgePort = (() => { try { return process.env.STRATA_SHELL_BRIDGE ? Number(new URL(process.env.STRATA_SHELL_BRIDGE).port) : null; } catch { return null; } })();
+const visualBrowser = createVisualBrowserManager({
+  hostPort: () => PORT,
+  forbiddenPorts: () => [
+    ...native.readyInstances().map(i => Number(i.port)).filter(Number.isFinite),
+    ...(shellBridgePort ? [shellBridgePort] : []),
+  ],
+  publish: view => hub.send('browser-view', view),
+});
+const activeVisualTurns = new Map();
+let latestVisualChatId = null;
+const cognitiveMemoryToken = randomBytes(32).toString('hex');
+const cognitiveMemoryStore = createCognitiveMemoryStore({ dataDir: store.DATA_DIR });
+const workspaceIndexManager = createWorkspaceIndexManager({ dataDir: store.DATA_DIR });
+
+function executeCognitiveMemoryTool(name, args = {}, fallbackWorkspace = WORKSPACE) {
+  const wsPath = typeof args.workspace_path === 'string' && args.workspace_path.trim() ? args.workspace_path.trim() : fallbackWorkspace;
+  if (name === 'memory_remember') {
+    const out = cognitiveMemoryStore.remember({
+      title: args.title,
+      content: args.content,
+      kind: args.kind ?? 'convention',
+      scope: args.scope ?? (wsPath ? 'workspace' : 'global'),
+      workspacePath: wsPath,
+      citedFiles: Array.isArray(args.cited_files) ? args.cited_files : [],
+      source: 'tool',
+    });
+    return { text: `${out.action === 'updated' ? 'Updated' : 'Saved'} memory [${out.memory.id}] (${out.memory.kind}, ${out.memory.scope}): ${out.memory.title}` };
+  }
+  if (name === 'memory_recall') {
+    const hits = cognitiveMemoryStore.recall({
+      query: args.query ?? '',
+      kind: args.kind ?? null,
+      workspacePath: wsPath,
+      limit: args.limit ?? 6,
+    });
+    if (!hits.length) return { text: 'No matching saved memories found.' };
+    const lines = hits.map(m => `[${m.id}] (${m.kind}, ${m.scope}${m.stale ? `, verify: ${m.staleFiles.join(', ')}` : ''}) ${m.title}\n  ${m.content}`);
+    return { text: lines.join('\n\n') };
+  }
+  if (name === 'memory_list') {
+    const items = cognitiveMemoryStore.list({ workspacePath: wsPath, limit: args.limit ?? 20 });
+    if (!items.length) return { text: 'No saved memories in this workspace or global scope.' };
+    return { text: items.map(m => `[${m.id}] (${m.kind}, ${m.scope}) ${m.title}: ${m.content}`).join('\n') };
+  }
+  if (name === 'memory_forget') {
+    const res = cognitiveMemoryStore.forget({ id: args.id ?? null, query: args.query ?? null, workspacePath: wsPath });
+    return { text: res.removed ? `Removed memory ${res.ids.join(', ')}.` : 'No matching memory found to remove.' };
+  }
+  if (name === 'workspace_search') {
+    const blockedFolders = agentTools.profileView().blockedFolders ?? [];
+    const { stats, results } = workspaceIndexManager.searchWorkspace({
+      workspacePath: wsPath,
+      query: args.query,
+      pathFilter: args.path_filter ?? null,
+      limit: args.limit ?? 6,
+      blockedFolders,
+    });
+    if (!results.length) {
+      return { text: `No matching code excerpts in ${stats.indexedFiles} indexed files.` };
+    }
+    const formatted = results.map((r, idx) => `[#${idx + 1}] ${r.header} (score ${r.score})\n${r.snippet}`).join('\n\n---\n\n');
+    return { text: `Found ${results.length} hybrid match(es) across ${stats.indexedFiles} indexed files:\n\n${formatted}` };
+  }
+  throw new Error(`Unknown Strata memory tool: ${name}`);
+}
+
 const agent = createAgentBridge({
   contextOptimizer: optimizerSettings,
   tools: () => agentTools.profileView(),
   skillsDir: () => AGENT_SKILLS,
+  visualBrowser: () => (visualBrowser.available().found
+    ? { api: `http://127.0.0.1:${PORT}/api/visual-browser`, token: visualBrowserToken }
+    : null),
+  cognitiveMemory: () => (process.env.STRATA_AGENT_MEMORY === '0'
+    ? null
+    : { api: `http://127.0.0.1:${PORT}/api/internal/memory`, token: cognitiveMemoryToken }),
   onGoal: (chatId, goal) => hub.send('goal', { chatId, goal }),
   // The person's Response settings (thinking budget, Expert sampling) reach the agent's model through this host's own forwarding endpoint.
   proxyBase: `http://127.0.0.1:${PORT}/api/internal/agent-llm`,
@@ -292,7 +373,7 @@ const boot = await hardware.detect({ force: true });
 models.init(hub);
 engine.init(hub);
 monitor.init(hub, boot);
-monitor.setLiveProbe(() => native.hasLive());
+monitor.setLiveProbe(() => native.hasActiveWork());
 serving.init(hub, { port: PORT, host: HOST });
 runtimeModels=createRuntimeModels({hardware:()=>hardware.cachedHardware()??boot,library:()=>models.library(),requests:()=>serving.state().requests,real:models.REAL,changed:value=>{
   if(!models.REAL){const primary=value.instances.find(i=>i.id===value.defaultId);if(store.get().loaded!==(primary?.variantId??null))store.update({loaded:primary?.variantId??null});}
@@ -439,7 +520,8 @@ for the choice being made.`,
       });
     }
   }
-  return [...bundled, ...extra].map(s => ({ ...s, ...store.get().skillEdits?.[s.id] }));
+  const removed = new Set(Array.isArray(store.get().removedSkills) ? store.get().removedSkills : []);
+  return [...bundled.filter(s => !removed.has(s.id)), ...extra].map(s => ({ ...s, ...store.get().skillEdits?.[s.id] }));
 }
 
 let skillState = skills().map((s) => ({
@@ -454,11 +536,17 @@ let skillState = skills().map((s) => ({
 }));
 
 /**
- * Write the skills the agent may use into its folder. A skill narrowed to one workspace is left out (the agent has no such scope), a skill
- * switched off is written as hidden. Called after every change to the list.
+ * Write the skills the agent may use into its folder. Global skills and skills scoped to `activeAgentWorkspaceId`
+ * stay enabled; skills scoped to a different workspace are written as hidden (`disable-model-invocation: true`) so
+ * workspace-scoped skills work in Agent mode without leaking across projects.
  */
-function syncAgentSkills() {
-  try { materializeSkills(AGENT_SKILLS, skillState.filter(s => !s.onlyIn), skillFolders); } catch (e) { console.warn('skills · could not write the agent skills folder:', e.message); }
+let activeAgentWorkspaceId = 'root';
+function syncAgentSkills(workspaceId = activeAgentWorkspaceId) {
+  if (workspaceId) activeAgentWorkspaceId = workspaceId;
+  try {
+    const scoped = skillState.map(s => (s.onlyIn && s.onlyIn !== activeAgentWorkspaceId ? { ...s, enabled: false } : s));
+    materializeSkills(AGENT_SKILLS, scoped, skillFolders);
+  } catch (e) { console.warn('skills · could not write the agent skills folder:', e.message); }
 }
 syncAgentSkills();
 
@@ -545,7 +633,16 @@ let workspaces = loadWorkspaces();
 const chatAttachments = createAttachments();
 const nativeDrops = createNativeDrops();
 const uploads = createUploads({ dir: join(store.DATA_DIR, 'uploads'), folderOf: chatId => chatRoot(chatId), attachments: chatAttachments });
-try { uploads.sweep(); } catch { /* best effort */ }
+const PREVIEWS_DIR = join(store.HOME, 'previews');
+const INCOMING_ENGINE_DIR = join(store.DATA_DIR, 'incoming-engine');
+function runHousekeeping() {
+  try { uploads.sweep(); } catch { /* best effort */ }
+  try { sweepPreviews(PREVIEWS_DIR); } catch { /* best effort */ }
+  try { sweepIncomingEngines(INCOMING_ENGINE_DIR); } catch { /* best effort */ }
+}
+runHousekeeping();
+const housekeepingTimer = setInterval(runHousekeeping, 6 * 3600_000);
+housekeepingTimer.unref?.();
 const chatFolders = createChatFolders({ file: join(store.DATA_DIR, 'chat-folders.json') });
 /* The person's own rules for every answer (#5084): the AGENTS.md the Harness reads in agent mode, added to the plain chat paths' prompt too. */
 const userRules = createUserRules({ file: rulesFile(store.DATA_DIR) });
@@ -641,8 +738,21 @@ async function runRemoteTurn({ selection, message, history, images = [], thinkin
 
 /** One agent turn for a chat, streamed to the caller as the NDJSON frames the chat already renders. */
 async function runAgentTurn({ res, controller, chatId, body, message, workspaceId, images = [] }) {
-  const write = frame => { if (!res.writableEnded && !res.destroyed) res.write(`${JSON.stringify(frame)}\n`); };
+  const seenTools = [];
+  let assistantText = '';
+  const write = frame => {
+    if (frame?.type === 'agent-tool' && frame.tool) {
+      const idx = seenTools.findIndex(t => t.id === frame.tool.id);
+      if (idx >= 0) seenTools[idx] = frame.tool;
+      else seenTools.push(frame.tool);
+    } else if (frame?.type === 'delta' && typeof frame.text === 'string') {
+      assistantText += frame.text;
+    }
+    if (!res.writableEnded && !res.destroyed) res.write(`${JSON.stringify(frame)}\n`);
+  };
   const cwd = chatFolders.get(chatId) ?? (workspaceId ? workspaces.find(w => w.id === workspaceId)?.path : null) ?? WORKSPACE;
+  syncAgentSkills(workspaceId || 'root');
+  const rawUserMessage = message;
   let choice, instance = null;
   if (body.remoteModel) {
     choice = { connectionId: String(body.remoteModel.connectionId), modelId: String(body.remoteModel.modelId) };
@@ -659,11 +769,30 @@ async function runAgentTurn({ res, controller, chatId, body, message, workspaceI
   // A turn the engine is serving must be visible to the rest of the host (Serving, unload guards).
   const entry = instance ? serving.open({ client: 'Strata chat', endpoint: '/agent', model: instance.apiModelId, instanceId: instance.id, gpuIds: instance.gpus.map(String), cancel: () => { void agent.stop(chatId); } }) : null;
   if (entry) serving.mark(entry.id, { state: 'generating' });
-  const settle = (tokensOut, error) => { if (entry) serving.finish(entry.id, { tokensOut, durationMs: Date.now() - started, ...(error ? { error } : {}) }); };
+  const settle = (tokensOut, error) => {
+    if (entry) serving.finish(entry.id, { tokensOut, durationMs: Date.now() - started, ...(error ? { error } : {}) });
+    if (!error && !controller.signal.aborted && process.env.STRATA_AGENT_MEMORY !== '0') {
+      setImmediate(() => {
+        try {
+          cognitiveMemoryStore.consolidateTurn({ userMessage: rawUserMessage, assistantAnswer: assistantText, tools: seenTools, workspacePath: cwd });
+        } catch { /* consolidation is best-effort */ }
+      });
+    }
+  };
   try {
     // "/goal ..." is the Harness's goal command (set, show, pause, resume, clear); everything else is a message.
     const attached = chatAttachments.take(chatId);
     if (attached.length && !/^\//.test(message.trim())) message = withAttachments(message, attached);
+    // Cache-safe cross-session recall: attach standing conventions & relevant memories to Turn 1's user message, never mutating the root system prompt.
+    if (process.env.STRATA_AGENT_MEMORY !== '0' && !/^\//.test(message.trim()) && !message.startsWith('SCRIPT:') && !agent.sessionOf(chatId)) {
+      try {
+        const recalled = cognitiveMemoryStore.recallForFirstTurn({ message: rawUserMessage, workspacePath: cwd });
+        if (recalled.block) {
+          message = `${message}\n\n${recalled.block}`;
+          write({ type: 'memories-used', memories: recalled.memories });
+        }
+      } catch { /* recall never blocks a turn */ }
+    }
     const goalLine = /^\/goal(?:\s+([\s\S]*))?$/i.exec(message.trim());
     const planLine = /^\/plan(?:\s+([\s\S]*))?$/i.exec(message.trim());
     const researchLine = /^\/research(?:\s+([\s\S]*))?$/i.exec(message.trim());
@@ -1006,7 +1135,7 @@ await cloudflare.inspect();
 
 /* --------------------------------------------------------------- routing --- */
 
-const guard = createRequestGuard({ port: PORT, bind: HOST });
+const guard = createRequestGuard({ port: PORT, bind: HOST, allowV1Auth: req => !!store.get().serving?.apiKey && serving.authorized(req) });
 const server = http.createServer(async (req, res) => {
   const url = requestUrl(req);
   if (!url) return badRequest(res);   // #4397: a bad Host or request target is a 400, never an unhandled rejection
@@ -1090,7 +1219,8 @@ async function api(req, res, path, method, url) {
         const saved = await trackChatSave(async () => {
           const text = (await readRaw(req, 256 * 1024 * 1024)).toString('utf8');
           const base = req.headers['x-strata-base-rev'];
-          return chatStore.save(id, text, { baseRev: typeof base === 'string' && /^\d+$/.test(base) ? Number(base) : null });
+          const saveMode = req.headers['x-strata-save-mode'];
+          return chatStore.save(id, text, { baseRev: typeof base === 'string' && /^\d+$/.test(base) ? Number(base) : null, durable: saveMode !== 'checkpoint' });
         });
         hub.send('chats', { id, rev: saved.rev, from });
         return json(res, 200, saved);
@@ -1098,6 +1228,7 @@ async function api(req, res, path, method, url) {
       if (id && method === 'DELETE') {
         const removed = await trackChatSave(() => chatStore.remove(id));
         try { helperRecords.forget(id); } catch (err) { console.warn('[strata] Could not remove helper history:', err.code); }
+        try { void agent.forget(id); } catch { /* best-effort cleanup */ }
         hub.send('chats', { id, deleted: true, from });
         return json(res, 200, removed);
       }
@@ -1110,6 +1241,140 @@ async function api(req, res, path, method, url) {
   if (storageChanging && !['GET', 'OPTIONS'].includes(method)) return error(res, 409, 'Wait for the model folder check to finish.');
   // --- events -------------------------------------------------------------
   if (path === '/api/events') return hub.add(res);
+  if (path.startsWith('/api/visual-browser')) {
+    const stageMatch = /^\/api\/visual-browser\/stage\/([a-f0-9]{16,64})$/.exec(path);
+    if (stageMatch && method === 'GET') {
+      const page = visualBrowser.getStagePage(stageMatch[1]);
+      if (!page) return error(res, 404, 'No staged preview page.');
+      const htmlBuf = Buffer.from(page.html, 'utf8');
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'content-length': htmlBuf.byteLength,
+        'cache-control': 'no-store',
+        'cross-origin-opener-policy': 'same-origin',
+        'referrer-policy': 'no-referrer',
+      });
+      res.end(htmlBuf);
+      return undefined;
+    }
+    if (path === '/api/visual-browser/state' && method === 'GET') {
+      const sid = url.searchParams.get('sessionId') || '';
+      return json(res, 200, { state: sid ? visualBrowser.getState(sid) : null, available: visualBrowser.available() });
+    }
+    if (path === '/api/visual-browser/viewport' && method === 'POST') {
+      const body = await readBody(req);
+      const sid = String(body.sessionId ?? '').trim();
+      if (!sid) return error(res, 400, 'Missing sessionId.');
+      const out = await visualBrowser.setViewport(sid, { preset: body.preset ?? 'desktop' });
+      return json(res, 200, { state: visualBrowser.getState(sid), snapshot: out.snapshot });
+    }
+    if (path === '/api/visual-browser/close' && method === 'POST') {
+      const body = await readBody(req);
+      const sid = String(body.sessionId ?? '').trim();
+      await visualBrowser.close(sid || null);
+      return json(res, 200, { closed: true });
+    }
+    if (path === '/api/visual-browser/call' && method === 'POST') {
+      const supplied = String(req.headers.authorization ?? '').replace(/^Bearer\s+/i, '').trim();
+      if (!sameSecret(supplied, visualBrowserToken)) return error(res, 401, 'Unauthorized visual browser call.');
+      const body = await readBody(req);
+      const ctx = (body.sessionId && activeVisualTurns.get(body.sessionId))
+        ?? (latestVisualChatId && activeVisualTurns.get(latestVisualChatId))
+        ?? { sessionId: body.sessionId || latestVisualChatId || 'default', workspacePath: WORKSPACE, mode: 'manual', history: [], vision: false };
+      try {
+        const out = await executeVisualBrowserTool(visualBrowser, {
+          sessionId: ctx.sessionId,
+          name: body.name,
+          args: body.args ?? {},
+          workspacePath: ctx.workspacePath,
+          mode: ctx.mode,
+          history: ctx.history,
+        });
+        return json(res, 200, {
+          text: out?.text ?? 'Done.',
+          frame: out?.llmFrame ?? out?.frame ?? null,
+          includeImage: ctx.vision === true && body.name === 'browser_inspect_design',
+        });
+      } catch (e) {
+        return error(res, 400, e.message ?? 'Visual browser tool failed.');
+      }
+    }
+  }
+  if (path === '/api/internal/memory/call' && method === 'POST') {
+    const supplied = String(req.headers.authorization ?? '').replace(/^Bearer\s+/i, '').trim();
+    if (!sameSecret(supplied, cognitiveMemoryToken)) return error(res, 401, 'Unauthorized memory call.');
+    const body = await readBody(req);
+    const ctx = (body.sessionId && activeVisualTurns.get(body.sessionId))
+      ?? (latestVisualChatId && activeVisualTurns.get(latestVisualChatId))
+      ?? { workspacePath: WORKSPACE };
+    try {
+      const out = executeCognitiveMemoryTool(String(body.name ?? ''), body.args ?? {}, ctx.workspacePath);
+      return json(res, 200, out);
+    } catch (e) {
+      return error(res, 400, e.message ?? 'Memory tool failed.');
+    }
+  }
+  const resolveKnownWorkspace = (wsId, wsPath) => {
+    if (wsId) return workspaces.find(w => w.id === wsId)?.path ?? WORKSPACE;
+    if (typeof wsPath === 'string' && wsPath.trim()) {
+      const target = resolve(wsPath.trim());
+      const allowed = [resolve(WORKSPACE), ...workspaces.map(w => resolve(w.path))];
+      if (allowed.some(base => target === base || target.startsWith(base + sep))) return target;
+      return null;
+    }
+    return WORKSPACE;
+  };
+  if (path === '/api/memory' && method === 'GET') {
+    const wsPath = resolveKnownWorkspace(url.searchParams.get('workspaceId'), url.searchParams.get('workspacePath'));
+    if (!wsPath) return error(res, 403, 'That folder is not in your workspaces.');
+    const query = url.searchParams.get('query') ?? '';
+    const items = query.trim()
+      ? cognitiveMemoryStore.recall({ query, workspacePath: wsPath, limit: Number(url.searchParams.get('limit') || 20), touch: false })
+      : cognitiveMemoryStore.list({ workspacePath: wsPath, includeAllWorkspaces: url.searchParams.get('all') === '1', limit: Number(url.searchParams.get('limit') || 50) });
+    return json(res, 200, { memories: items });
+  }
+  if (path === '/api/memory' && method === 'POST') {
+    const body = await readBody(req);
+    const wsPath = resolveKnownWorkspace(body.workspaceId, body.workspacePath);
+    if (!wsPath) return error(res, 403, 'That folder is not in your workspaces.');
+    try {
+      const out = cognitiveMemoryStore.remember({
+        title: body.title,
+        content: body.content,
+        kind: body.kind ?? 'convention',
+        scope: body.scope ?? 'workspace',
+        workspacePath: wsPath,
+        tags: body.tags ?? [],
+        citedFiles: body.citedFiles ?? [],
+        source: 'user',
+      });
+      return json(res, 201, out);
+    } catch (e) {
+      return error(res, 400, e.message ?? 'Could not save memory.');
+    }
+  }
+  if (path.startsWith('/api/memory/') && method === 'DELETE') {
+    const memId = decodeURIComponent(path.slice('/api/memory/'.length));
+    const out = cognitiveMemoryStore.forget({ id: memId });
+    return json(res, 200, out);
+  }
+  if (path === '/api/workspace-search' && method === 'POST') {
+    const body = await readBody(req);
+    const wsPath = resolveKnownWorkspace(body.workspaceId, body.workspacePath);
+    if (!wsPath) return error(res, 403, 'That folder is not in your workspaces.');
+    try {
+      const out = workspaceIndexManager.searchWorkspace({
+        workspacePath: wsPath,
+        query: body.query,
+        pathFilter: body.pathFilter ?? null,
+        limit: body.limit ?? 8,
+        blockedFolders: agentTools.profileView().blockedFolders ?? [],
+      });
+      return json(res, 200, out);
+    } catch (e) {
+      return error(res, 400, e.message ?? 'Workspace search failed.');
+    }
+  }
   if(path.startsWith('/api/native')){try{
   if(path==='/api/native'&&method==='GET')return json(res,200,await native.refresh(url.searchParams.get('refresh')==='1'));
   if(path==='/api/native'&&method==='PATCH')return json(res,200,await native.configure(await readBody(req)));
@@ -1119,6 +1384,8 @@ async function api(req, res, path, method, url) {
   if(path==='/api/native/model-port'&&method==='POST')return json(res,200,native.saveModelPort((await readBody(req))?.port??null));
   if(path==='/api/native/prompt-cache-spread'&&method==='GET')return json(res,200,native.promptCacheSpread());
   if(path==='/api/native/prompt-cache-spread'&&method==='POST')return json(res,200,native.savePromptCacheSpread((await readBody(req))?.enabled??null));
+  if(path==='/api/native/auto-load'&&method==='GET')return json(res,200,native.autoLoad());
+  if(path==='/api/native/auto-load'&&method==='POST')return json(res,200,native.saveAutoLoad((await readBody(req))?.enabled===true));
   if(path==='/api/native/directory'&&method==='POST')return json(res,200,native.setDownloadDirectory((await readBody(req)).directory));
   /* Settings > Storage > Models folder: pick (or type) a folder, say what it means, then start the choice. Copying is Control's (strata models move). */
   if(path==='/api/native/models-folder/plan'&&method==='POST'){
@@ -1399,6 +1666,7 @@ async function api(req, res, path, method, url) {
     if (!tasks.list().some(t => t.id === id)) return error(res, 404, 'Task not found.');
     try {
       if (method === 'PATCH' && !action) return json(res, 200, tasks.put(await readBody(req), id));
+      if (method === 'DELETE' && !action) return json(res, 200, tasks.remove(id));
       if (method === 'POST' && action === 'run') { if (tasks.list().find(t => t.id === id)?.archived) return error(res, 400, 'Restore this task first.'); void tasks.execute(id); return json(res, 202, { accepted:true }); }
       if (method === 'POST' && action === 'stop') { tasks.stop(id); return json(res, 200, { stopped:true }); }
     } catch (e) { return error(res, 400, e.message); }
@@ -1507,8 +1775,13 @@ async function api(req, res, path, method, url) {
     const folder = join(store.DATA_DIR, 'incoming-engine');
     mkdirSync(folder, { recursive: true, mode: 0o700 });
     const target = join(folder, name);
-    await pipeline(req, createWriteStream(target, { mode: 0o600 }));
-    return json(res, 202, native.operation('install-engine-file', { path: target }));
+    try {
+      await pipeline(req, createWriteStream(target, { mode: 0o600 }));
+      return json(res, 202, native.operation('install-engine-file', { path: target }));
+    } catch (err) {
+      try { rmSync(target, { force: true }); } catch { /* best effort */ }
+      throw err;
+    }
   }
   if (path === '/api/updates/check' && method === 'GET' && control?.updateCheck) return json(res, 200, await checkComponentUpdates({ control, appUpdater, appVersion: process.env.STRATA_APP_VERSION || null }));
   if (path === '/api/updates/check' && method === 'GET') return json(res, 200, await checkUpdates({ appVersion:appVersionToShow(setupState().app.version,native.state().version), engineVersion:native.state().available?(native.state().installed?.engine?.version??null):(await engine.config()).engine.version }));
@@ -1777,8 +2050,24 @@ async function api(req, res, path, method, url) {
   if (skillDelete && method === 'DELETE') {
     const skill = skillState.find(s => s.id === decodeURIComponent(skillDelete[1]));
     if (!skill) return error(res, 404, 'Skill not found.');
-    if (skill.source !== 'created') return error(res, 400, 'Only a skill you wrote here can be removed from this page.');
-    rmSync(join(CREATED_SKILLS, skill.id.replace(/^my-/, '')), { recursive: true, force: true });
+    const saved = store.get();
+    const nextRemoved = Array.isArray(saved.removedSkills) ? [...saved.removedSkills] : [];
+    if (skill.source === 'bundled') {
+      if (!nextRemoved.includes(skill.id)) nextRemoved.push(skill.id);
+    } else {
+      const baseDir = skill.source === 'created' ? CREATED_SKILLS : skill.source === 'workspace' ? join(WORKSPACE, 'skills') : null;
+      if (!baseDir) return error(res, 400, 'Only skills you added or wrote can be removed from this page.');
+      const slug = skill.id.replace(/^(?:my|ws)-/, '');
+      const targetDir = slug ? resolve(baseDir, slug) : '';
+      const allowedRoot = resolve(baseDir);
+      if (!slug || !targetDir || dirname(targetDir) !== allowedRoot) return error(res, 400, 'That skill folder cannot be removed safely.');
+      if (existsSync(targetDir)) archiveSkillFolder(targetDir, join(store.DATA_DIR, SKILLS_REMOVED));
+    }
+    const nextPrefs = { ...(saved.skillPreferences ?? {}) };
+    delete nextPrefs[skill.id];
+    const nextEdits = { ...(saved.skillEdits ?? {}) };
+    delete nextEdits[skill.id];
+    store.update({ skillPreferences: nextPrefs, skillEdits: nextEdits, removedSkills: nextRemoved });
     skillState = skillState.filter(s => s.id !== skill.id);
     syncAgentSkills();
     hub.send('skills', skillState);
@@ -1967,8 +2256,13 @@ async function api(req, res, path, method, url) {
     if (id === workspaces[0]?.id) {
       return error(res, 400, 'The first workspace cannot be removed.');
     }
+    const removed = workspaces.find((w) => w.id === id);
     workspaces = workspaces.filter((w) => w.id !== id);
     saveWorkspaces();
+    if (removed?.path && !workspaces.some((w) => w.path === removed.path)) {
+      try { workspaceIndexManager.removeWorkspace(removed.path); } catch { /* best effort */ }
+      try { cognitiveMemoryStore.forgetWorkspace?.(removed.path); } catch { /* best effort */ }
+    }
     return json(res, 200, { ok: true });
   }
 
@@ -2225,6 +2519,7 @@ async function api(req, res, path, method, url) {
   if (path === '/api/shell/prefs' && method === 'POST') {
     const b = await readBody(req);
     try { writeShellPrefs(b); } catch (e) { return error(res, 400, e.message); }
+    if ('autoStart' in (b ?? {}) && shellNotifier) void shellNotifier.setAutoStart(b.autoStart === true).catch(() => {});
     return json(res, 200, shellState());
   }
   if (path === '/api/shell/notify' && method === 'POST') {
@@ -2232,11 +2527,61 @@ async function api(req, res, path, method, url) {
     if (!shellNotifier || typeof b.title !== 'string') return json(res, 200, { shown: false });
     try { return json(res, 200, await shellNotifier.notify({ title: b.title, body: String(b.body ?? '') })); } catch { return json(res, 200, { shown: false }); }
   }
+  if (path === '/api/shell/title' && method === 'POST') {
+    const b = await readBody(req);
+    if (!shellNotifier || typeof b.title !== 'string') return json(res, 200, { updated: false });
+    try { return json(res, 200, await shellNotifier.setTitle(b.title)); } catch { return json(res, 200, { updated: false }); }
+  }
   /* The person changed the chat's mode while a turn runs: it applies to the next tool call, goal and helpers included. */
   if (path === '/api/chat/mode' && method === 'POST') {
     const b = await readBody(req);
     if (typeof b.sessionId !== 'string' || !['manual', 'plan', 'bypass'].includes(b.mode)) return error(res, 400, 'sessionId and mode (manual, plan or bypass) are required');
     try { return json(res, 200, await agent.setMode(b.sessionId, b.mode)); } catch (e) { return error(res, e.code === 'mode-unavailable' ? 409 : 502, e.message); }
+  }
+  if (path === '/api/chat/title' && method === 'POST') {
+    const b = await readBody(req);
+    const prompt = String(b?.prompt ?? '').trim();
+    if (!prompt) return error(res, 400, 'prompt is required');
+    const answer = String(b?.answer ?? '').trim();
+    const messages = buildTitleMessages(prompt, answer);
+    let instance = null;
+    if (native.hasLive() || b?.nativeModelId) {
+      try { instance = native.resolveInstance(b?.nativeModelId ?? native.state().defaultId); } catch { instance = null; }
+    }
+    if (instance) {
+      try {
+        const r = await fetch(`http://127.0.0.1:${instance.port}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${instance.key}` },
+          signal: AbortSignal.timeout(10000),
+          body: JSON.stringify({ model: instance.apiModelId, messages, temperature: 0.2, reasoning_effort: 'none', max_tokens: 24, stream: false }),
+        });
+        if (!r.ok) return json(res, 200, { title: null });
+        const payload = await r.json().catch(() => null);
+        const content = payload?.choices?.[0]?.message?.content ?? '';
+        return json(res, 200, { title: cleanGeneratedTitle(content) });
+      } catch {
+        return json(res, 200, { title: null });
+      }
+    }
+    if (b?.remoteModel?.connectionId && b?.remoteModel?.modelId) {
+      try {
+        let collected = '';
+        await modelProviders.stream({
+          selection: b.remoteModel,
+          message: messages[1].content,
+          history: [],
+          thinking: 'off',
+          systemPrompt: messages[0].content,
+          signal: AbortSignal.timeout(10000),
+          onFrame: frame => { if (frame.type === 'delta' && typeof frame.text === 'string') collected += frame.text; },
+        });
+        return json(res, 200, { title: cleanGeneratedTitle(collected) });
+      } catch {
+        return json(res, 200, { title: null });
+      }
+    }
+    return json(res, 200, { title: null });
   }
   /* A page that has just loaded asks which chats have a turn running (a reload does not stop a turn), and takes one over again: the catch-up
      of what was said while no page was there, then the live frames, as on /api/chat/stream. A turn that ended while the page was away
@@ -2296,22 +2641,148 @@ async function api(req, res, path, method, url) {
     /* Agent turn, when the component is there and this request can use it. A client that disappears
        detaches from the turn (it keeps running in the Harness); Stop is its own request. */
     const chatId = typeof body.sessionId === 'string' && body.sessionId ? body.sessionId : null;
+    const chatOnlyMode = body.mode === 'chat';
     const agentSkip = process.env.STRATA_AGENT === 'off' ? 'The agent is turned off (STRATA_AGENT=off).'
-      : body.agent === false || body.tools === false ? 'This chat runs without the agent.'
+      : body.agent === false || body.tools === false || chatOnlyMode ? 'This chat runs without the agent.'
       : !chatId ? 'This request did not name a chat.'
       : !(body.remoteModel || native.hasLive()) ? 'The agent needs a loaded Strata model or an API model.'
       : null;
     if (chatId && !agentSkip) {
       const capability = agent.status();
+      const turnCwd = chatFolders.get(chatId) ?? (workspaceId ? workspaces.find(w => w.id === workspaceId)?.path : null) ?? WORKSPACE;
       if (capability.state !== 'unavailable') {
         const skipped = mcpSkippedNotices(capability.skippedServers);
         for (const notice of skipped) res.write(`${JSON.stringify({ type: 'notice', ...notice })}\n`);
-        await runAgentTurn({ res, controller, chatId, body, message, workspaceId, images });
+        latestVisualChatId = chatId;
+        activeVisualTurns.set(chatId, {
+          sessionId: chatId,
+          workspacePath: turnCwd,
+          mode: typeof body.mode === 'string' ? body.mode : 'manual',
+          history: Array.isArray(body.history) ? body.history : [],
+          vision: !body.remoteModel && !!native.readyInstances().find(i => i.id === (body.nativeModelId ?? native.state().defaultId))?.vision,
+        });
+        try {
+          await runAgentTurn({ res, controller, chatId, body, message, workspaceId, images });
+        } finally {
+          activeVisualTurns.delete(chatId);
+        }
         res.end();
         return undefined;
       }
+      let priorArtifactHtml = null;
+      try {
+        const storedSession = await savedChat(chatId);
+        const arts = (storedSession?.messages ?? []).flatMap(m => m?.artifacts ?? []).filter(a => a?.kind === 'website' && typeof a.content === 'string' && a.content.trim());
+        if (arts.length) priorArtifactHtml = arts.at(-1).content;
+      } catch { priorArtifactHtml = null; }
+      const wantsVisual = visualBrowser.available().found && shouldUseVisualBrowser({
+        message,
+        history: Array.isArray(body.history) ? body.history : [],
+        hasActiveBrowser: !!visualBrowser.getState(chatId)?.active || !!priorArtifactHtml,
+        explicit: body.visualBrowser === true,
+      });
+      if (wantsVisual) {
+        let endpoint = null;
+        let servingEntry = null;
+        const turnStarted = Date.now();
+        const turnCancel = new AbortController();
+        const turnSignal = AbortSignal.any([controller.signal, turnCancel.signal]);
+        if (body.remoteModel) {
+          try {
+            const resolved = modelProviders.resolve(body.remoteModel);
+            if (resolved.connection.protocol === 'openai-chat') {
+              endpoint = {
+                baseUrl: resolved.connection.baseUrl,
+                apiKey: resolved.connection.apiKey || '',
+                modelId: resolved.model.id,
+                label: resolved.model.name || resolved.model.id,
+                contextMax: resolved.model.contextMax ?? 128000,
+                vision: resolved.model.vision !== false,
+                remoteModel: true,
+              };
+              servingEntry = serving.open({
+                client: 'Strata chat',
+                endpoint: '/chat/completions',
+                model: `${resolved.connection.name} · ${resolved.model.name}`,
+                cancel: () => turnCancel.abort(),
+              });
+            }
+          } catch { endpoint = null; }
+        } else if (native.hasLive() || body.nativeModelId) {
+          try {
+            const instance = native.resolveInstance(body.nativeModelId ?? native.state().defaultId);
+            const hy4Local = instance.arch === 'hy4flash' || /^hy4-flash/i.test(String(instance.model ?? instance.apiModelId ?? ''));
+            const inklingLocal = instance.arch === 'inkling2_loop' || /^inkling-2-mini/i.test(String(instance.model ?? instance.apiModelId ?? ''));
+            const thinkKey = String(body.thinking ?? 'high').toLowerCase();
+            const effortWord = hy4Local
+              ? (thinkKey === 'xhigh' ? 'max' : ({ off: 'none', minimal: 'high', low: 'high', medium: 'high', high: 'high', max: 'max' }[thinkKey] ?? 'high'))
+              : inklingLocal
+                ? ({ off: 'none', xhigh: 'max', minimal: 'minimal' }[thinkKey] ?? thinkKey)
+                : ({ off: 'none', max: 'high' }[thinkKey] ?? (thinkKey === 'xhigh' ? 'high' : thinkKey));
+            const tBudget = Number.isInteger(body.thinkingBudget) && body.thinkingBudget > 0 ? Math.min(body.thinkingBudget, 262144) : 0;
+            endpoint = {
+              baseUrl: `http://127.0.0.1:${instance.port}/v1`,
+              apiKey: instance.key,
+              modelId: instance.apiModelId,
+              label: instance.label,
+              contextMax: instance.metrics?.engine?.max_context ?? instance.context ?? 32768,
+              vision: !!instance.vision,
+              remoteModel: false,
+              extra: {
+                reasoning_effort: effortWord,
+                ...(tBudget > 0 && thinkKey !== 'off' ? { reasoning_budget_tokens: tBudget } : {}),
+              },
+            };
+            servingEntry = serving.open({
+              client: 'Strata chat',
+              endpoint: '/chat/completions',
+              model: instance.apiModelId,
+              instanceId: instance.id,
+              gpuIds: instance.gpus.map(String),
+              cancel: () => turnCancel.abort(),
+            });
+          } catch { endpoint = null; }
+        }
+        if (endpoint) {
+          if (servingEntry) serving.mark(servingEntry.id, { state: 'generating' });
+          const applied = selectSkills(skillState, message, workspaceId);
+          try {
+            const out = await runVisualBrowserTurn({
+              visualBrowser,
+              sessionId: chatId,
+              message: withSkills(skillState, message, workspaceId),
+              history: historyWithSkills(skillState, Array.isArray(body.history) ? body.history : [], workspaceId),
+              savedHtml: priorArtifactHtml,
+              images,
+              systemPrompt: [SYSTEM_PROMPT, userRules.promptBlock()].filter(Boolean).join('\n\n'),
+              workspacePath: turnCwd,
+              mode: typeof body.mode === 'string' ? body.mode : 'manual',
+              endpoint,
+              skills: applied.map(s => s.name),
+              signal: turnSignal,
+              onFrame: frame => {
+                if (!res.writableEnded && !res.destroyed) {
+                  res.write(`${JSON.stringify({ ...frame, ...(servingEntry ? { requestId: servingEntry.id } : {}) })}\n`);
+                }
+              },
+            });
+            if (servingEntry) {
+              serving.mark(servingEntry.id, { tokensIn: out.tokensIn, tokensOut: out.tokensOut, tps: out.tps, promptTps: out.promptTps, usageSource: 'reported' });
+              serving.finish(servingEntry.id, { tokensOut: out.tokensOut, durationMs: Date.now() - turnStarted });
+            }
+          } catch (err) {
+            const msg = turnSignal.aborted ? 'Request cancelled. Partial output is preserved.' : (err?.message ?? 'Browser turn failed.');
+            if (servingEntry) serving.finish(servingEntry.id, { durationMs: Date.now() - turnStarted, error: msg });
+            if (!res.writableEnded && !res.destroyed && !turnSignal.aborted) {
+              res.write(`${JSON.stringify({ type: 'error', message: msg, ...(servingEntry ? { requestId: servingEntry.id } : {}) })}\n`);
+            }
+          }
+          res.end();
+          return undefined;
+        }
+      }
       res.write(`${JSON.stringify({ type: 'notice', code: 'agent-unavailable', message: `${capability.reason}`, ...(capability.detail ? { details: capability.detail } : {}) })}\n`);
-    } else if (agentSkip && chatId && body.agent !== false && body.tools !== false && process.env.STRATA_AGENT !== 'off') {
+    } else if (agentSkip && chatId && body.agent !== false && body.tools !== false && !chatOnlyMode && process.env.STRATA_AGENT !== 'off') {
       res.write(`${JSON.stringify({ type: 'notice', code: 'agent-skipped', message: agentSkip })}\n`);
     }
 
@@ -2587,19 +3058,23 @@ server.listen(PORT, HOST, () => {
   // A9: the first read of this PC (the graphics cards, the engine, the models: a few seconds) starts now, while the window is still opening,
   // instead of when the first page asks. The first-run "Your model" step then often finds the list ready. It reads only; nothing is downloaded.
   if (control && process.env.STRATA_PACKAGED === '1') Promise.resolve(native.refresh(false)).catch(() => { /* the page's own read tells the person */ });
+  if (process.env.STRATA_PACKAGED !== '1' && (native.hasPendingResume?.() || (control && native.autoLoad().enabled))) Promise.resolve(native.refresh(false)).catch(() => {});
 });
 
 const CHAT_DRAIN_MS = Math.min(15000, Math.max(500, Number(process.env.STRATA_SHUTDOWN_CHAT_DRAIN_MS) || 5000));
 let stopping=false;
 const shutdown = async () => {
   if(stopping)return;stopping=true;
+  clearInterval(housekeepingTimer);
   clearInterval(taskTimer);tasks.close();
   const timeout=setTimeout(()=>process.exit(0),control?45000:10000);timeout.unref();   // stopping an engine through Control: drained (15 s), then ended; the shell's deadline is longer
   server.close();
   // #6661: drain any in-flight or queued chat saves to disk before tearing down sockets and exiting.
   await drainChatStore(chatStore, { inFlight: inFlightChatSaves, timeoutMs: CHAT_DRAIN_MS });
   server.closeAllConnections?.();
-  await Promise.allSettled([localShare.stop(),cloudflare.stop(),native.close(),agent.close()]);
+  await Promise.allSettled([localShare.stop(),cloudflare.stop(),native.close(),agent.close(),visualBrowser.close()]);
+  cognitiveMemoryStore.close();
+  workspaceIndexManager.close();
   await drainChatStore(chatStore, { timeoutMs: 1000 });
   process.exit(0);
 };

@@ -68,6 +68,7 @@ endif()
 list(REMOVE_DUPLICATES _ink_main_archs)
 add_library(strata_inkling_cuda STATIC
   "${CMAKE_CURRENT_SOURCE_DIR}/ink_cuda_backend.cu"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../core/vmm.cpp"      # #6770: the global K/V grows through CUDA virtual memory (the range the elastic K/V of the Qwen engine uses)
 )
 target_include_directories(strata_inkling_cuda PRIVATE ${_ink_cuda_inc})
 set_target_properties(strata_inkling_cuda PROPERTIES
