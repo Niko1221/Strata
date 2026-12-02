@@ -1007,6 +1007,35 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ADAPT_SWAPS_AUTO",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/swap_budget.hpp",
+     "line": 25,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "off unless =1 (MOD_PLAN item 53): the adaptive tier's swaps per round chosen online by a hill climb on the decode window time, in [8, 192], from --adapt-swaps; the exchange buffers are reserved for 192 swaps when it is set. Placement only. swap_budget_test covers the controller; ported from the old line (measured there: async -9.6 % T-221, 0 of 3 clean T-248); box screens on v0.2.23: TEST_LEDGER.md T-1666 / T-1669 (MIXED / OPTIONAL: edit and longdec32k +4 to +7 %, short about -2 %). [engine/include/strata/program/swap_budget.hpp]",
+   "retire_after": "",
+   "retired_in": "",
+   "since": null
+  },
+  {
    "name": "STRATA_ADMIT_MERGE_FIRST",
    "backends": [
     "cuda-hip"
@@ -50665,6 +50694,151 @@
    "note": "[auto] not documented for users; code default not readable from the call",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_PROMPT_TAIL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/prompt_tail.hpp",
+     "line": 37,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "off unless nonzero (LEADS.md Part Q2): the last prompt chunk's routing (ranks 0-1) is added to the adaptive tier's usage and one blocking tier round runs before the first window. Placement only. Skipped with --adapt-async 1, a remote expert cache, or when the routing ids stay on the GPU. prompt_tail_test covers the counts and the seed; no run. [engine/include/strata/program/prompt_tail.hpp]",
+   "retire_after": "",
+   "retired_in": "",
+   "since": null
+  },
+  {
+   "name": "STRATA_PROMPT_TAIL_MAX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/prompt_tail.hpp",
+     "line": 42,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "STRATA_PROMPT_TAIL: the swap cap of the prompt-tail round (default no cap). [engine/include/strata/program/prompt_tail.hpp]",
+   "retire_after": "",
+   "retired_in": "",
+   "since": null
+  },
+  {
+   "name": "STRATA_PROMPT_TAIL_MIN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/prompt_tail.hpp",
+     "line": 41,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "STRATA_PROMPT_TAIL: prompts that read fewer tokens are left alone (default 256). [engine/include/strata/program/prompt_tail.hpp]",
+   "retire_after": "",
+   "retired_in": "",
+   "since": null
+  },
+  {
+   "name": "STRATA_PROMPT_TAIL_RANKS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/prompt_tail.hpp",
+     "line": 39,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "STRATA_PROMPT_TAIL: router ranks counted per token (default 2). [engine/include/strata/program/prompt_tail.hpp]",
+   "retire_after": "",
+   "retired_in": "",
+   "since": null
+  },
+  {
+   "name": "STRATA_PROMPT_TAIL_W",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/prompt_tail.hpp",
+     "line": 40,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "STRATA_PROMPT_TAIL: tokens' worth added to the tier's usage (default 16). [engine/include/strata/program/prompt_tail.hpp]",
+   "retire_after": "",
+   "retired_in": "",
+   "since": null
   },
   {
    "name": "STRATA_PROMPT_V6",
