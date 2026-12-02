@@ -257,7 +257,7 @@ struct Ling32Engine::StageCtx {
     // and cost the same for 1 to 4 rows, while the cycles of real text miss more the more rows they verify (measured: A4000 pool 2042 slots, table within 10 % of the real cost; R9700 / RTX 5090 pool
     // 5342 slots: rows 4-5 priced 37 ms against 56-70 ms real).  So the greedy requests learn the real cost: every steady cycle (and every plain step) moves its entry of m_ms_g / m_plain_g, which start
     // as the calibrated table.  The ids of a greedy request do not depend on K (every fixed-K arm of the A4000 run equals the plain ids), so learning cannot change an output; sampled requests keep the
-    // frozen table (m_ms), so a seeded run does not depend on the requests before it.  STRATA_L32_MTP_ONLINE=0 switches it off.
+    // frozen table (m_ms), so a seeded run does not depend on the requests before it.  STRATA_L32_MTP_ONLINE=1 switches it on (off by default: with the floor seed it measured 1.2-1.4 % below the floor alone on the R9700, its learned row 2 settles above the real cost and moves K around).
     bool tier_store = false;
     bool online_ok = true;
     double m_ms_g[10] = {};
@@ -1352,7 +1352,7 @@ bool Ling32Engine::spec_init(const SpecParams& p, std::string& err) {
         I.m_plain_g = 0;
         I.g_cycles = 0;
         I.tier_store = provider_ != nullptr;
-        { const char* e = std::getenv("STRATA_L32_MTP_ONLINE"); I.online_ok = !(e && e[0] == '0'); }
+        { const char* e = std::getenv("STRATA_L32_MTP_ONLINE"); I.online_ok = e && e[0] == '1'; }   // off by default: R9700 ABAB (2 pairs + a 1368-token chain) floor only 59.3-59.4 against floor + online 58.2-58.8 tok/s
         { const char* e = std::getenv("STRATA_L32_MTP_PLAIN"); I.plain_enabled = !(e && e[0] == '0'); }
         for (int j = 0; j < 10; ++j) for (int k = 0; k < 8; ++k) I.m_samp[j][k] = 0;
         if (provider_) { I.kCalSkip = 1; I.kCalNeed = 4; I.kCalMedian = true; }   // tier store: every sample is a streamed cycle; 3 steady samples per verify length, the median is the table entry
