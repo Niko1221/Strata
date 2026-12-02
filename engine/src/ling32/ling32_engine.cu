@@ -408,20 +408,143 @@ struct Ling32Engine::StageCtx {
 
     StageCtx(Ling32Engine& e, GpuModel& mm, int dev, int lf, int ll) : E(e), m(mm), c(mm.cfg), device(dev), layer_first(lf), layer_last(ll), has_embed(lf == 0), has_head(ll == mm.cfg.n_layers) {}
 
-    template <class T> bool alloc(T*& p, size_t n, std::string& err) {
-        if (std::getenv("STRATA_L32_TRACE")) std::fprintf(stderr, "ling32: alloc %.1f MiB\n", n * sizeof(T) / 1048576.0);
+    // ---- scratch regrow (EngineOptions::scratch_regrow, tier B / C with lazy KV).  Every buffer whose size follows the number of rows lives in a ScratchSet.  The `dec` set (decode_rows rows) is always resident;
+    // the `big` set (rows of the prompt chunk, up to max_tokens) exists only while a prompt is prefilled: a decode-sized forward frees it and the store regrows its dynamic pool into the memory
+    // (trim_scratch), the next prompt allocates it again (ensure_rows; a failed allocation makes the store release pool chunks, see alloc_bytes).  The members x, h, ... always mirror the ACTIVE set (scr_bind).
+#define L32_SCR_PTRS(X) X(x) X(h) X(cur) X(proj) X(qn) X(kn) X(vc) X(ko) X(beta) X(q) X(ckv) X(qabs) X(ctx) X(av) X(gate) X(g) X(u) X(a) X(rlog) X(rw) X(gu) X(ye) X(logits) X(ysh) X(kscr) \
+    X(ridx) X(ids) X(actp) X(q8[0]) X(q8[1]) X(fa[0]) X(fa[1]) X(mla_ws) X(mla_exp_ws) X(hx_ws) X(la_u) X(la_logits) X(la_f) X(la_q8) X(snap[0]) X(snap[1]) X(snap[2]) X(snap[3]) X(snap[4]) X(snap[5])
+    struct ScratchSet {
+        void* p[48] = {};
+        int rows = 0, lrows = 0;
+        size_t kscr_floats = 0, mla_ws_bytes = 0, mla_exp_ws_bytes = 0, hx_ws_bytes = 0;
+        gpu::MoeTcWork tcw;
+    };
+    ScratchSet dec_set, big_set;
+    int rows_cur = 0;            // rows of the active set
+    int lrows_full = 0;          // the logits rows the options ask for at max_tokens rows (the active set may hold fewer)
+    bool regrow_on = false;      // two sets in use
+    bool big_valid = false;      // the big set is allocated
+    void scr_save(ScratchSet& s) const {
+        static_assert(kRing == 6, "L32_SCR_PTRS lists the six snapshot buffers");
+        int i = 0;
+#define X(m) s.p[i++] = static_cast<void*>(m);
+        L32_SCR_PTRS(X)
+#undef X
+        s.rows = rows_cur; s.lrows = lrows; s.kscr_floats = kscr_floats; s.mla_ws_bytes = mla_ws_bytes; s.mla_exp_ws_bytes = mla_exp_ws_bytes; s.hx_ws_bytes = hx_ws_bytes; s.tcw = tcw;
+    }
+    void scr_bind(const ScratchSet& s) {
+        int i = 0;
+#define X(m) m = static_cast<std::remove_reference_t<decltype(m)>>(s.p[i++]);
+        L32_SCR_PTRS(X)
+#undef X
+        rows_cur = s.rows; lrows = s.lrows; kscr_floats = s.kscr_floats; mla_ws_bytes = s.mla_ws_bytes; mla_exp_ws_bytes = s.mla_exp_ws_bytes; hx_ws_bytes = s.hx_ws_bytes; tcw = s.tcw;
+    }
+    void scr_free(ScratchSet& s) {
+        for (void*& q : s.p) if (q) { cudaFree(q); q = nullptr; }
+        gpu::moe_tc_free(s.tcw);
+        s = ScratchSet{};
+    }
+    // a new set of `rows` rows; the active members are left as they were
+    bool scratch_make(int rows, ScratchSet& out, std::string& err) {
+        ScratchSet prev;
+        scr_save(prev);
+        scr_bind(ScratchSet{});
+        const bool ok = scratch_body(static_cast<size_t>(rows), err);
+        if (ok) scr_save(out);
+        else { ScratchSet part; scr_save(part); scr_free(part); }
+        scr_bind(prev);
+        return ok;
+    }
+    void sync_streams() { cudaStreamSynchronize(st); cudaStreamSynchronize(la); cudaStreamSynchronize(st2); }
+    // the active set must hold `n` rows (a prefill-sized forward): allocate / enlarge the big set
+    bool ensure_rows(int n, std::string& err) {
+        if (!regrow_on || n <= rows_cur) return true;
+        const int want = std::min(Nmax, ((n + 127) / 128) * 128);
+        sync_streams();
+        static const bool force_release = [] { const char* f = std::getenv("STRATA_L32_KV_FORCE_RELEASE"); return f && f[0] == '1'; }();   // tests: the big set always takes at least one chunk of pool slots
+        if (force_release && E.provider_) E.provider_->release_bytes(1);
+        if (big_valid) { scr_bind(dec_set); scr_free(big_set); big_valid = false; }
+        if (!scratch_make(want, big_set, err)) return false;
+        scr_bind(big_set);
+        big_valid = true;
+        return true;
+    }
+    // a decode-sized forward is coming: back to the small set, free the big one and the span rows, let the store take the memory
+    void trim_scratch() {
+        if (!regrow_on || !big_valid) return;
+        sync_streams();
+        scr_bind(dec_set);
+        scr_free(big_set);
+        big_valid = false;
+        if (xs) { cudaFree(xs); xs = nullptr; }
+        if (ids_sp) { cudaFree(ids_sp); ids_sp = nullptr; }
+        xs_rows = 0;
+        h_ready = false;
+        if (E.provider_) E.provider_->grow_bytes(~static_cast<size_t>(0));
+    }
+
+    // one cudaMalloc; with a tier store attached (lazy KV / scratch regrow) a failure makes the store release whole chunks of pool slots and the allocation is tried again
+    bool alloc_bytes(void** pp, size_t bytes, const char* what, std::string& err) {
+        if (std::getenv("STRATA_L32_TRACE")) std::fprintf(stderr, "ling32: alloc %.1f MiB\n", bytes / 1048576.0);
         static const bool inject = [] { const char* f = std::getenv("STRATA_L32_LAZY_OOM"); return f && f[0] == '1'; }();   // test hook: the first allocation after the store is attached fails once, so the release-and-retry path runs
         cudaError_t e = cudaSuccess;
         if (inject && E.provider_ && E.opt.kv_init_ctx > 0 && !oom_injected) { oom_injected = true; e = cudaErrorMemoryAllocation; }
-        else e = cudaMalloc(reinterpret_cast<void**>(&p), n * sizeof(T));
-        // lazy latent KV: the tier store gave all the room the cache did not need to its pool; a later allocation (the prompt span's buffers, ...) takes chunks of pool slots back instead of failing
+        else e = cudaMalloc(pp, bytes);
+        // lazy latent KV: the tier store gave all the room the cache did not need to its pool; a later allocation (the prompt span's buffers, the prefill scratch, ...) takes chunks of pool slots back instead of failing
         for (int t = 0; e == cudaErrorMemoryAllocation && E.provider_ && E.opt.kv_init_ctx > 0 && t < 64; ++t) {
             (void)cudaGetLastError();
-            if (E.provider_->release_bytes(n * sizeof(T)) == 0) break;
-            e = cudaMalloc(reinterpret_cast<void**>(&p), n * sizeof(T));
+            if (E.provider_->release_bytes(bytes) == 0) break;
+            e = cudaMalloc(pp, bytes);
         }
-        return cu(e, "cudaMalloc", err);
+        return cu(e, what, err);
     }
+    template <class T> bool alloc(T*& p, size_t n, std::string& err) { return alloc_bytes(reinterpret_cast<void**>(&p), n * sizeof(T), "cudaMalloc", err); }
+
+    // the row-dependent buffers of N rows (into the members; scratch_make / init save them into a set)
+    bool scratch_body(size_t N, std::string& err) {
+        const EngineOptions& o = E.opt;
+        rows_cur = static_cast<int>(N);
+        lrows = o.logits_rows > 0 ? std::min<int>(o.logits_rows, static_cast<int>(N)) : static_cast<int>(N);
+        bool ok = alloc(x, N * D, err) && alloc(h, N * D, err) && alloc(cur, N * D, err) && alloc(proj, N * 5 * C, err) && alloc(qn, N * C, err) && alloc(kn, N * C, err) &&
+                  alloc(vc, N * C, err) && alloc(ko, N * C, err) && alloc(beta, N * c.H, err) && alloc(q, N * c.mla_q_dim(), err) && alloc(ckv, N * c.mla_latent_vals(), err) &&
+                  alloc(qabs, N * c.H * c.kv_lora, err) && alloc(ctx, N * c.H * c.kv_lora, err) && alloc(av, N * c.H * c.vhead, err) && alloc(gate, N * c.H, err) &&
+                  alloc(g, N * std::max(c.I_dense, c.I_shared), err) && alloc(u, N * std::max(c.I_dense, c.I_shared), err) && alloc(a, N * std::max(c.I_dense, c.I_shared), err) &&
+                  alloc(rlog, N * c.n_exp, err) && alloc(ridx, N * c.top_k, err) && alloc(rw, N * c.top_k, err) && alloc(gu, N * c.top_k * 2 * c.I_moe, err) &&
+                  alloc(ye, N * c.top_k * D, err) && alloc(logits, static_cast<size_t>(lrows) * c.V, err) && alloc(ids, N, err);
+        if (!ok) return false;
+        if (o.kda_par && o.kda_chunked && static_cast<int>(N) > o.kda_seq_max_n) {
+            kscr_floats = gpu::kda_chunk_scratch_floats(static_cast<int>(N), c.H, c.hd);
+            if (!alloc_bytes(reinterpret_cast<void**>(&kscr), kscr_floats * sizeof(float), "cudaMalloc (KDA chunk scratch)", err)) return false;
+        }
+        if (!alloc_bytes(&actp, N * c.top_k * c.I_moe * sizeof(float), "cudaMalloc", err)) return false;
+        for (int s = 0; s < 2; ++s)
+            if (!alloc_bytes(reinterpret_cast<void**>(&q8[s]), N * Kmax / 64 * sizeof(gpu::Q8Blk), "cudaMalloc", err) || !alloc(fa[s], N * Kmax, err)) return false;
+        if (o.mla_kernel > 0) {
+            mla_ws_bytes = gpu::mla_attn_fast_workspace(static_cast<int>(N), c.H, c.nope, c.rope, c.kv_lora, o.max_ctx, o.latent, o.mla_kernel);
+            if (o.mla_prefill_kernel > 0) mla_ws_bytes = std::max(mla_ws_bytes, gpu::mla_attn_fast_workspace(static_cast<int>(N), c.H, c.nope, c.rope, c.kv_lora, o.max_ctx, o.latent, o.mla_prefill_kernel));
+            if (mla_ws_bytes && !alloc_bytes(&mla_ws, mla_ws_bytes, "cudaMalloc (MLA split-K scratch)", err)) return false;
+        }
+#if defined(STRATA_USE_HIP)
+        if (o.mla_hipx && (o.latent == LatentFmt::F32 || o.latent == LatentFmt::F16X2) && gpu::mla_exph_ok(c.nope, c.rope, c.vhead, c.kv_lora)) {
+            hx_ws_bytes = gpu::mla_exph_workspace_bytes(static_cast<int>(N), c.H, o.mla_hipx_slab);
+            if (!alloc_bytes(&hx_ws, hx_ws_bytes, "cudaMalloc (expanded MLA workspace)", err)) return false;
+        }
+#else
+        if (o.mla_expanded && o.latent == LatentFmt::F32 && o.age_recent == 0 && gpu::mla_exp_ok(c.nope, c.rope, c.vhead, c.kv_lora)) {
+            mla_exp_ws_bytes = gpu::mla_exp_workspace_bytes(static_cast<int>(N), c.H, o.mla_exp_slab);
+            if (!alloc_bytes(&mla_exp_ws, mla_exp_ws_bytes, "cudaMalloc (expanded MLA workspace)", err)) return false;
+        }
+#endif
+        if (!alloc(ysh, N * D, err)) return false;
+        if (o.tc_moe_min_n > 0 && !gpu::moe_tc_alloc(tcw, static_cast<int>(N) * c.top_k, c.n_exp)) { err = "cudaMalloc (grouped MoE work)"; return false; }
+        if (o.lookahead) {
+            for (int r = 0; r < kRing; ++r)
+                if (!alloc(snap[r], N * D, err)) return false;
+            if (!alloc(la_u, N * D, err) || !alloc(la_logits, N * c.n_exp, err) || !alloc(la_f, N * D, err) || !alloc_bytes(reinterpret_cast<void**>(&la_q8), N * D / 64 * sizeof(gpu::Q8Blk), "cudaMalloc", err)) return false;
+        }
+        return true;
+    }
+
 
     bool init(std::string& err) {
         const EngineOptions& o = E.opt;
@@ -433,43 +556,19 @@ struct Ling32Engine::StageCtx {
         cu(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming), "event", err);
         cu(cudaEventCreateWithFlags(&ev_sh, cudaEventDisableTiming), "event", err);
         Nmax = o.max_tokens;
+        lrows_full = o.logits_rows > 0 ? std::min<int>(o.logits_rows, Nmax) : Nmax;
         D = c.D;
         C = c.kda_channels();
         Kmax = std::max({D, C, c.I_dense, c.I_shared, c.H * c.vhead});
-        const size_t N = Nmax;
-        lrows = o.logits_rows > 0 ? std::min<int>(o.logits_rows, static_cast<int>(N)) : static_cast<int>(N);
-        bool ok = alloc(x, N * D, err) && alloc(h, N * D, err) && alloc(cur, N * D, err) && alloc(proj, N * 5 * C, err) && alloc(qn, N * C, err) && alloc(kn, N * C, err) &&
-                  alloc(vc, N * C, err) && alloc(ko, N * C, err) && alloc(beta, N * c.H, err) && alloc(q, N * c.mla_q_dim(), err) && alloc(ckv, N * c.mla_latent_vals(), err) &&
-                  alloc(qabs, N * c.H * c.kv_lora, err) && alloc(ctx, N * c.H * c.kv_lora, err) && alloc(av, N * c.H * c.vhead, err) && alloc(gate, N * c.H, err) &&
-                  alloc(g, N * std::max(c.I_dense, c.I_shared), err) && alloc(u, N * std::max(c.I_dense, c.I_shared), err) && alloc(a, N * std::max(c.I_dense, c.I_shared), err) &&
-                  alloc(rlog, N * c.n_exp, err) && alloc(ridx, N * c.top_k, err) && alloc(rw, N * c.top_k, err) && alloc(gu, N * c.top_k * 2 * c.I_moe, err) &&
-                  alloc(ye, N * c.top_k * D, err) && alloc(logits, static_cast<size_t>(lrows) * c.V, err) && alloc(ids, N, err);
-        if (!ok) return false;
         if (!cu(cudaMalloc(reinterpret_cast<void**>(&ecnt), 32 * sizeof(int)), "cudaMalloc", err) || !cu(cudaMemset(ecnt, 0, 32 * sizeof(int)), "cudaMemset", err)) return false;
-        if (E.opt.kda_par && E.opt.kda_chunked && Nmax > E.opt.kda_seq_max_n) {
-            kscr_floats = gpu::kda_chunk_scratch_floats(static_cast<int>(Nmax), c.H, c.hd);
-            if (!cu(cudaMalloc(reinterpret_cast<void**>(&kscr), kscr_floats * sizeof(float)), "cudaMalloc (KDA chunk scratch)", err)) return false;
-        }
-        ok = cu(cudaMalloc(reinterpret_cast<void**>(&rcnt), 16 * sizeof(unsigned int)), "cudaMalloc", err) && cu(cudaMemset(rcnt, 0, 16 * sizeof(unsigned int)), "cudaMemset", err);
-        if (!ok) return false;
-        ok = cu(cudaMalloc(&actp, N * c.top_k * c.I_moe * sizeof(float)), "cudaMalloc", err);
-        for (int s = 0; ok && s < 2; ++s) {
-            ok = cu(cudaMalloc(reinterpret_cast<void**>(&q8[s]), N * Kmax / 64 * sizeof(gpu::Q8Blk)), "cudaMalloc", err) && alloc(fa[s], N * Kmax, err);
-        }
+        bool ok = cu(cudaMalloc(reinterpret_cast<void**>(&rcnt), 16 * sizeof(unsigned int)), "cudaMalloc", err) && cu(cudaMemset(rcnt, 0, 16 * sizeof(unsigned int)), "cudaMemset", err);
         if (!ok) return false;
         if ((o.latent == LatentFmt::Q8 || o.latent == LatentFmt::F16X2) && o.mla_kernel <= 0) { err = "the Q8 / f16x2 latent caches need the shared MLA kernel (--mla-kernel simt|tc), not the original attention kernel"; return false; }
 #if !defined(STRATA_USE_HIP)
         if (o.latent == LatentFmt::F16X2) { err = "--latent f16x2 is the AMD WMMA kernel's cache format (gfx11 / gfx12 builds only)"; return false; }
 #endif
-        if (o.mla_kernel > 0) {
-            mla_ws_bytes = gpu::mla_attn_fast_workspace(static_cast<int>(N), c.H, c.nope, c.rope, c.kv_lora, o.max_ctx, o.latent, o.mla_kernel);
-            if (o.mla_prefill_kernel > 0) mla_ws_bytes = std::max(mla_ws_bytes, gpu::mla_attn_fast_workspace(static_cast<int>(N), c.H, c.nope, c.rope, c.kv_lora, o.max_ctx, o.latent, o.mla_prefill_kernel));
-            if (mla_ws_bytes && !cu(cudaMalloc(&mla_ws, mla_ws_bytes), "cudaMalloc (MLA split-K scratch)", err)) return false;
-        }
 #if defined(STRATA_USE_HIP)
         if (o.mla_hipx && (o.latent == LatentFmt::F32 || o.latent == LatentFmt::F16X2) && gpu::mla_exph_ok(c.nope, c.rope, c.vhead, c.kv_lora)) {
-            hx_ws_bytes = gpu::mla_exph_workspace_bytes(static_cast<int>(N), c.H, o.mla_hipx_slab);
-            if (!cu(cudaMalloc(&hx_ws, hx_ws_bytes), "cudaMalloc (expanded MLA workspace)", err)) return false;
             hx_wk.assign(c.n_layers + 1, nullptr);   // + the MTP layer (index n_layers): its prefill chunks take the expanded form too (the NVIDIA build_mla_expanded does the same)
             hx_wv.assign(c.n_layers + 1, nullptr);
             const size_t nw = static_cast<size_t>(c.H) * c.nope * c.kv_lora, nv = static_cast<size_t>(c.H) * c.vhead * c.kv_lora;
@@ -487,14 +586,13 @@ struct Ling32Engine::StageCtx {
             cudaStreamSynchronize(st);
         }
 #else
-        if (o.mla_expanded && o.latent == LatentFmt::F32 && o.age_recent == 0 && gpu::mla_exp_ok(c.nope, c.rope, c.vhead, c.kv_lora)) {
-            mla_exp_ws_bytes = gpu::mla_exp_workspace_bytes(static_cast<int>(N), c.H, o.mla_exp_slab);
-            if (!cu(cudaMalloc(&mla_exp_ws, mla_exp_ws_bytes), "cudaMalloc (expanded MLA workspace)", err)) return false;
-        }
 #endif
-        if (!alloc(ysh, N * D, err) || !alloc(d_pos, 1, err) || !alloc(d_rdelta, 1, err) || !cu(cudaMallocHost(reinterpret_cast<void**>(&h_pos), sizeof(int)), "pinned", err)) return false;
+        if (!alloc(d_pos, 1, err) || !alloc(d_rdelta, 1, err) || !cu(cudaMallocHost(reinterpret_cast<void**>(&h_pos), sizeof(int)), "pinned", err)) return false;
         cudaMemset(d_rdelta, 0, sizeof(int));
-        if (o.tc_moe_min_n > 0 && !gpu::moe_tc_alloc(tcw, static_cast<int>(N) * c.top_k, c.n_exp)) { err = "cudaMalloc (grouped MoE work)"; return false; }
+        // the row-dependent scratch (see ScratchSet): decode_rows rows while scratch_regrow keeps a second, big set for the prompts, else max_tokens rows
+        regrow_on = o.scratch_regrow && o.decode_rows >= 1 && o.decode_rows < Nmax;
+        if (!scratch_body(static_cast<size_t>(regrow_on ? o.decode_rows : Nmax), err)) return false;
+        scr_save(dec_set);
         // state
         S_sz = static_cast<size_t>(c.H) * c.hd * c.hd;
         hist_sz = static_cast<size_t>(3) * C * 3;
@@ -535,18 +633,15 @@ struct Ling32Engine::StageCtx {
         if (o.lookahead) {
             E.stats_.init(c.n_layers);
             for (int r = 0; r < kRing; ++r) {
-                if (!alloc(snap[r], N * D, err) || !cu(cudaEventCreateWithFlags(&snap_ready[r], cudaEventDisableTiming), "event", err) ||
+                if (!cu(cudaEventCreateWithFlags(&snap_ready[r], cudaEventDisableTiming), "event", err) ||
                     !cu(cudaEventCreateWithFlags(&snap_done[r], cudaEventDisableTiming), "event", err))
                     return false;
             }
-            if (!alloc(la_u, N * D, err) || !alloc(la_logits, N * c.n_exp, err) || !alloc(la_f, N * D, err) ||
-                !cu(cudaMalloc(reinterpret_cast<void**>(&la_q8), N * D / 64 * sizeof(gpu::Q8Blk)), "cudaMalloc", err))
-                return false;
             if (o.lookahead_k1) {
                 d_pred1.assign(c.n_layers, nullptr);
                 h_pred1.assign(c.n_layers, nullptr);
                 for (int il = c.first_k_dense; il < c.n_layers; ++il)
-                    if (!alloc(d_pred1[il], N * kLookaheadTopN, err) || !cu(cudaMallocHost(reinterpret_cast<void**>(&h_pred1[il]), N * kLookaheadTopN * sizeof(int)), "pinned", err)) return false;
+                    if (!alloc(d_pred1[il], static_cast<size_t>(Nmax) * kLookaheadTopN, err) || !cu(cudaMallocHost(reinterpret_cast<void**>(&h_pred1[il]), static_cast<size_t>(Nmax) * kLookaheadTopN * sizeof(int)), "pinned", err)) return false;
             }
             for (int ki = 0; ki < 2; ++ki) {
                 d_pred[ki].assign(c.n_layers, nullptr);
@@ -555,7 +650,7 @@ struct Ling32Engine::StageCtx {
                 la_targets[ki].assign(c.n_layers, {});
                 if (!((o.lookahead_ks >> ki) & 1)) continue;   // this predictor is not wanted (the tiers use one: k = 2 for Mode B, k = 4 for Mode C)
                 for (int il = c.first_k_dense; il < c.n_layers; ++il) {
-                    if (!alloc(d_pred[ki][il], N * kLookaheadTopN, err) || !cu(cudaMallocHost(reinterpret_cast<void**>(&h_pred[ki][il]), N * kLookaheadTopN * sizeof(int)), "pinned", err))
+                    if (!alloc(d_pred[ki][il], static_cast<size_t>(Nmax) * kLookaheadTopN, err) || !cu(cudaMallocHost(reinterpret_cast<void**>(&h_pred[ki][il]), static_cast<size_t>(Nmax) * kLookaheadTopN * sizeof(int)), "pinned", err))
                         return false;
                     if (hp_dev[ki].empty()) hp_dev[ki].assign(c.n_layers, nullptr);
                     {
@@ -570,8 +665,8 @@ struct Ling32Engine::StageCtx {
         }
         if (o.lookahead_stats || o.capture)   // the routing capture is only read by the statistics and the capture mode: two small D2H copies per MoE layer are not free
             for (int il = c.first_k_dense; il < c.n_layers; ++il) {
-                if (!cu(cudaMallocHost(reinterpret_cast<void**>(&h_ridx[il]), N * c.top_k * sizeof(int)), "pinned", err) ||
-                    !cu(cudaMallocHost(reinterpret_cast<void**>(&h_rw[il]), N * c.top_k * sizeof(float)), "pinned", err))
+                if (!cu(cudaMallocHost(reinterpret_cast<void**>(&h_ridx[il]), static_cast<size_t>(Nmax) * c.top_k * sizeof(int)), "pinned", err) ||
+                    !cu(cudaMallocHost(reinterpret_cast<void**>(&h_rw[il]), static_cast<size_t>(Nmax) * c.top_k * sizeof(float)), "pinned", err))
                     return false;
             }
         reset();
@@ -639,6 +734,9 @@ struct Ling32Engine::StageCtx {
 
     void destroy() {
         auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        if (big_valid) { scr_bind(dec_set); scr_free(big_set); big_valid = false; }   // scratch regrow: the members below are the small set again
+        f(mla_ws);
+        for (auto*& p : snap) f(p);
         f(x); f(h); f(cur); f(proj); f(qn); f(kn); f(vc); f(ko); f(beta); f(q); f(ckv); f(qabs); f(ctx); f(av); f(gate); f(g); f(u); f(a); f(rlog); f(rw); f(gu); f(ye); f(logits);
         f(mla_exp_ws); f(ridx); f(rcnt); f(ecnt); f(kscr); f(ids); f(actp); f(q8[0]); f(q8[1]); f(fa[0]); f(fa[1]); f(S_pool); f(hist_pool); f(S_ck); f(hist_ck); f(la_u); f(la_logits); f(la_f); f(la_q8);
         for (auto*& p : cache) if (p) { cudaFree(p); p = nullptr; }
@@ -1257,6 +1355,10 @@ bool Ling32Engine::forward_mm(const int* ids, int N, int n_logits, std::vector<f
     if (N < 1 || N > opt.max_tokens) { err = "forward: N must be 1.." + std::to_string(opt.max_tokens); return false; }
     if (pos_ + N > opt.max_ctx) { err = "context full: position " + std::to_string(pos_ + N) + " > max_ctx " + std::to_string(opt.max_ctx); return false; }
     if (pos_ + N + kKvMargin > I.kv_cap && !I.grow_kv(pos_ + N + kKvMargin, err)) return false;   // lazy latent KV
+    if (I.regrow_on) {   // scratch regrow: a prefill-sized forward needs the big scratch set, a decode-sized one gives it back to the pool (not while a speculative request is active: its cycles keep the sets)
+        if (N > I.rows_cur) { if (!I.ensure_rows(N, err)) return false; }
+        else if (N <= opt.decode_rows && I.big_valid && !(spec_on_ && !plain_on_)) I.trim_scratch();
+    }
     if (n_logits > N) n_logits = N;
     if (n_logits > I.lrows) { err = "forward: " + std::to_string(n_logits) + " logits rows asked for, the buffer holds " + std::to_string(I.lrows) + " (EngineOptions::logits_rows)"; return false; }
     const auto t0 = std::chrono::steady_clock::now();
@@ -1327,7 +1429,7 @@ bool Ling32Engine::forward_mm(const int* ids, int N, int n_logits, std::vector<f
 bool Ling32Engine::forward_span(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err) {
     if (N < 1) { err = "forward_span: N must be >= 1"; return false; }
     if (n_logits > N) n_logits = N;
-    if (n_logits > p_->stages.front()->lrows) { err = "forward_span: " + std::to_string(n_logits) + " logits rows asked for, the buffer holds " + std::to_string(p_->stages.front()->lrows) + " (EngineOptions::logits_rows)"; return false; }
+    if (n_logits > p_->stages.front()->lrows_full) { err = "forward_span: " + std::to_string(n_logits) + " logits rows asked for, the buffer holds " + std::to_string(p_->stages.front()->lrows_full) + " (EngineOptions::logits_rows)"; return false; }
     const int sub = opt.max_tokens;
     const bool carry = (!spec_on_ || span_spec_) && !opt.capture && n_logits <= sub && (N > sub || (provider_ && N >= 128));   // one chunk with a tier store also runs layer-major: the next-layer hint then applies
     if (!carry) {   // the chunk loop of the caller
@@ -1344,6 +1446,7 @@ bool Ling32Engine::forward_span(const int* ids, int N, int n_logits, std::vector
     const Cfg& c = m_->cfg;
     if (pos_ + N > opt.max_ctx) { err = "context full: position " + std::to_string(pos_ + N) + " > max_ctx " + std::to_string(opt.max_ctx); return false; }
     if (pos_ + N + kKvMargin > I.kv_cap && !I.grow_kv(pos_ + N + kKvMargin, err)) return false;   // lazy latent KV
+    if (I.regrow_on && std::min(N, sub) > I.rows_cur && !I.ensure_rows(std::min(N, sub), err)) return false;   // scratch regrow: the sub-chunks of the span need the big set
     const auto t0c = std::chrono::steady_clock::now();
     if (provider_) provider_->begin_forward(N);
     I.la_enabled = false;   // no lookahead predictions in a span: they are made per sub-chunk for later layers of the same sub-chunk, and the span runs layer-major
@@ -1371,6 +1474,7 @@ bool Ling32Engine::run_layer(int il, const float* x_in, int N, std::vector<float
     StageCtx& I = p_->stage_of(il);
     gpu::DeviceGuard dg(I.device);
     const Cfg& c = m_->cfg;
+    if (I.regrow_on && N > I.rows_cur && !I.ensure_rows(N, err)) return false;
     I.set_pos(pos0);
     cudaMemcpyAsync(I.x, x_in, static_cast<size_t>(N) * c.D * 4, cudaMemcpyHostToDevice, I.st);
     I.h_ready = false;   // a single layer on its own input: no pending input norm of a previous layer
@@ -1501,6 +1605,7 @@ bool Ling32Engine::spec_init(const SpecParams& p, std::string& err) {
         I.sB = std::max(1, std::min(p.block, 8));
         if (I.Nmax < I.sB + 1) { err = "--chunk must be at least block + 1 for speculative decoding"; return false; }
         if (I.lrows < I.sB + 1) { err = "the logits buffer (" + std::to_string(I.lrows) + " rows) is smaller than a verify batch (block + 1)"; return false; }
+        if (I.regrow_on && I.dec_set.rows < I.sB + 1) { err = "scratch regrow: decode_rows (" + std::to_string(I.dec_set.rows) + ") is smaller than a verify batch (block + 1)"; return false; }
         if (opt.capture) { err = "speculative decoding is not combined with layer capture"; return false; }
         I.snap_slots = I.sB;
         I.ext_len = 3 + I.sB + 1;
