@@ -33475,9 +33475,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "rollback",
+   "owner": "L32",
+   "note": "=0: the speculative verify goes back to the chunk loop (the MTP layer cache rows follow each span otherwise)",
    "retire_after": "",
    "retired_in": ""
   },

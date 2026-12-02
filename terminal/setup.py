@@ -8044,10 +8044,7 @@ def choices_from_config(cfg_path: Path) -> dict:
         d = special_fams[own]
         size = next((m for m in sizes_of_family(d) if m.lower() == tag[len(d["tag"]):].lower()), None)
         a = cfg.get("args", [])
-        if cfg.get("arch") == "hy4-flash" and "--context" in a:
-            ctx_flag = "--context"                                                    # the Hy4-Flash GGUF engine's own spelling
-        else:
-            ctx_flag = "--max-context" if "--max-context" in a else "--ctx"          # Ling-3.2-Air's engine calls it --ctx
+        ctx_flag = "--context" if (cfg.get("arch") == "hy4-flash" and "--context" in a) else ("--max-context" if "--max-context" in a else "--ctx")        # the Hy4-Flash GGUF engine's own spelling; Ling-3.2-Air's engine calls it --ctx
         ctx = a[a.index(ctx_flag) + 1] if ctx_flag in a and a.index(ctx_flag) + 1 < len(a) else None
         vis = cfg.get("vision")
         return {"family": own, "model": size, "context": int(ctx) if ctx and ctx.isdigit() else None, "kv": None,
