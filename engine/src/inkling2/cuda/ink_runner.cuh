@@ -365,6 +365,7 @@ struct InkCudaModel {
 
         double t0 = now_s();
         const auto& opt5060_ld = ink_rtx5060ti_cfg(primary_gpu);
+        const bool compact_was_on_pre = opt5060_ld.compact_vram;   // the plan was made with COMPACT's memory plan; a refusal below changes the table (PLAN-0225 item 23)
         size_t vfree_pre = 0, vtot_pre = 0;
         INK_CK(ink_cuda_mem_info(&vfree_pre, &vtot_pre));
         bool do_compact_vram = opt5060_ld.compact_vram && !ssd_experts && vram_experts_gb <= 0.0 &&
@@ -421,6 +422,15 @@ struct InkCudaModel {
             const size_t compact_margin = (768ull << 20) + (64ull << 20) + (plan_slots_pre == 1 ? df2_pre_bytes : 0u);   // + DFlash 2's real total for 1 slot (the precheck did not count it); 16 and more slots: the rings that fit
             std::fprintf(stderr, "[Ink5060Ti] COMPACT check: free %zu MiB, trunk %zu MiB + experts %zu MiB + headroom %zu MiB = %zu MiB needed\n",
                          vfree_pre >> 20, est_trunk >> 20, est_sec4 >> 20, compact_margin >> 20, (est_trunk + est_sec4 + compact_margin) >> 20);
+            // PLAN-0225 item 17: a 16 GB row (COMPACT without the hybrid) whose card cannot hold every expert because a display or another program holds part of it: the experts are short by
+            // a few hundred MiB, not by the trunk. COMPACT_HYBRID (the 12 GB row's set) then runs instead of the old path (5060 Ti 16 GB, SQ-20 v2, 800 MiB held: decode 51 -> 108 tok/s on chat with
+            // DFlash 2, 48 -> 82 on code), when at least 3 GiB of experts still fit next to the compact trunk (below that the old path stays) and the run is one slot.
+            if (do_compact_vram && !opt5060_ld.compact_hybrid && all_sf4_or_mx8_pre && (plan_slots_pre == 1 || plan_slots_pre >= 16) && vfree_pre < est_trunk + est_sec4 + compact_margin &&
+                vfree_pre >= est_trunk + (3ull << 30) && sm120_compact_to_hybrid(primary_gpu)) {
+                std::fprintf(stderr, "[Ink5060Ti] COMPACT needs %zu MiB for every expert, %zu MiB are free (a display or another program holds the rest): COMPACT_HYBRID runs instead of the old path "
+                                     "(the compact trunk, the experts that fit on the card, the rest in RAM; PACK / PREFILL / PLD / CORE_GRAPH / C64_SPEC off as on the 12 GB row; STRATA_INK_SM120_COMPACT_HYBRID=0 refuses COMPACT here)\n",
+                             (est_trunk + est_sec4 + compact_margin) >> 20, vfree_pre >> 20);
+            }
             const bool hybrid_going = do_compact_vram && opt5060_ld.compact_hybrid && (!all_sf4_or_mx8_pre || vfree_pre < est_trunk + est_sec4 + compact_margin);
             if (hybrid_going) {
                 // COMPACT_HYBRID: the experts do not all fit (8 / 12 GB card): build the compact trunk anyway (it is 2.3 GiB smaller than the BF16 trunk) and let the normal hybrid
@@ -459,6 +469,15 @@ struct InkCudaModel {
                     do_compact_vram = false;
                     sm120_compact_refuse(primary_gpu);
                 }
+            }
+        }
+        if (compact_was_on_pre && !ink_rtx5060ti_cfg(primary_gpu).compact_vram) {
+            // COMPACT was refused after the VRAM plan counted the sliding-window rings of 16 slots and more as host memory: the old path puts them on the card, so the experts are placed with them held back
+            // (5060 Ti 16 GB, SQ-20 v2, 64 slots, 800 MiB held by a display: 206 MiB short of COMPACT, 1,884 experts placed, then "not enough free GPU memory for the working buffers" at every chunk size)
+            const size_t swa_planned = sm120_plan_swa_host_bytes_ref().load();
+            if (swa_planned > 0) {
+                extra_reserve_bytes += swa_planned;
+                std::fprintf(stderr, "[InkCUDA] COMPACT refused: the sliding-window K/V of %d slots (%zu MiB) stays on the card on the old path, held back from the experts\n", sm120_plan_slots_ref().load(), swa_planned >> 20);
             }
         }
         if (do_compact_vram) {
