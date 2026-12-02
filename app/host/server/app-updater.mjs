@@ -20,16 +20,61 @@ export function createAppUpdater({ env = process.env, fetcher = fetch, sleep = m
   const base = env.STRATA_SHELL_BRIDGE;
   const token = env.STRATA_SHELL_TOKEN;
   if (!base || !token || !/^http:\/\/127\.0\.0\.1:\d+$/.test(base)) return null;
-  async function call(path, method = 'GET', timeoutMs = 120_000) {
+  async function call(path, method = 'GET', timeoutMs = 120_000, fallback = 'The Strata app could not check for updates') {
     const response = await fetcher(`${base}${path}`, { method, headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(timeoutMs) });
     let body = null;
     try { body = await response.json(); } catch { /* no body */ }
-    if (!response.ok) throw new Error(body?.error ?? `The Strata app could not check for updates (${response.status}).`);
+    if (!response.ok) throw new Error(body?.error ?? `${fallback} (${response.status}).`);
     return body;
   }
   return {
+    openHelper: (sessionId, helperId, name) => call(
+      `/shell/helper?${new URLSearchParams({ sessionId, helperId, name })}`, 'POST', 10_000,
+      'The Strata app could not open the helper window',
+    ),
     /** { available, version, current, notes } from the shell's updater (signature-verified metadata). */
     check: () => call('/app-update/check'),
+    /**
+     * Download and minisign-verify the app update into memory without stopping the host or exiting,
+     * so models and active chats keep running until the download is 100% ready.
+     */
+    async download({ onProgress = () => {}, signal = null, pollMs = 500 } = {}) {
+      const initial = await call('/app-update/download', 'POST');
+      if (initial?.state === 'staged' || initial?.state === 'done') return initial;
+      for (;;) {
+        if (signal?.aborted) throw new Error('The app update was stopped.');
+        const status = await call('/app-update/status', 'GET', 15_000);
+        onProgress(status);
+        if (status.state === 'error') throw new Error(status.error ?? 'The app update download failed.');
+        if (status.state === 'staged' || status.state === 'done') return status;
+        await sleep(pollMs);
+      }
+    },
+    /**
+     * Apply a previously downloaded (`staged`) app update and restart Strata.
+     */
+    async apply({ onProgress = () => {}, signal = null, pollMs = 500, restartGraceMs = 20_000, now = () => Date.now() } = {}) {
+      await call('/app-update/apply', 'POST');
+      let lostAt = null;
+      for (;;) {
+        if (signal?.aborted) throw new Error('The app update was stopped.');
+        let status;
+        try {
+          status = await call('/app-update/status', 'GET', 15_000);
+          lostAt = null;
+        } catch (error) {
+          if (!connectionLost(error)) throw error;
+          lostAt ??= now();
+          if (now() - lostAt >= restartGraceMs) throw error;
+          await sleep(pollMs);
+          continue;
+        }
+        onProgress(status);
+        if (status.state === 'error') throw new Error(status.error ?? 'The app update failed.');
+        if (status.state === 'done') return status;
+        await sleep(pollMs);
+      }
+    },
     /**
      * Download, verify and install the app update. Resolves when the shell reports it finished; on Windows the installer ends
      * the app first, so the host may be stopped before this returns.
