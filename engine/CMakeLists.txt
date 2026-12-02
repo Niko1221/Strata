@@ -703,6 +703,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(adaptive_range_test tests/program/adaptive_range_test.cpp)
   target_include_directories(adaptive_range_test PRIVATE include)
   add_test(NAME adaptive_range_test COMMAND adaptive_range_test)
+  # LEADS.md Part X X8 (STRATA_MSG_CKPT_TAIL): where a prompt read checkpoints in front of its last message (against the default path and
+  # STRATA_CACHE_MESSAGE_BOUNDARY as it was), and a host model of an agent's turns (header-only, CPU)
+  add_executable(message_cut_test tests/program/message_cut_test.cpp)
+  target_include_directories(message_cut_test PRIVATE include)
+  add_test(NAME message_cut_test COMMAND message_cut_test)
 
   # P0.1 (lite): STRATA_MANIFEST, the machine-readable record of the selected paths, tensor formats, engine and budgets (header-only, no GPU)
   add_executable(run_manifest_test tests/core/run_manifest_test.cpp)
