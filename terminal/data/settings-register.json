@@ -66943,8 +66943,8 @@
    "kind": "engine-flag",
    "family": "ling-3.2-air",
    "status": "default",
-   "default": "1000000 on a backend that reads pictures on the processor (Metal, SYCL, any --vision-device cpu, a card under 24 GiB); off on the GPU encoder (CUDA, HIP)",
-   "note": "big pictures are downscaled to about 1 megapixel (~1000 embeddings) on CPU-encoder backends: the CPU encoder's cost grows with the patches squared (a full-HD photo ~24 s, a 12 MP photo up to ~85 s on an M5 Max; 1 MP ~6 s). Setup writes it for the planned CPU encoder and serve adds it for Metal, SYCL and --vision-device cpu; a value the person gives wins. The Mac drops the cap when its GPU encoder lands",
+   "default": "1000000 on a backend that reads pictures on the processor (SYCL, any --vision-device cpu, a card under 24 GiB, an engine that says vision=cpu); off on a GPU encoder (CUDA, HIP, Metal)",
+   "note": "big pictures are downscaled to about 1 megapixel (~1000 embeddings) on CPU-encoder backends: the CPU encoder's cost grows with the patches squared (a full-HD photo ~24 s, a 12 MP photo up to ~85 s on an M5 Max; 1 MP ~6 s). Setup writes it for the planned CPU encoder and serve adds it for SYCL and --vision-device cpu (or when the engine's --info --kv line says vision=cpu); a value the person gives wins. The Mac engine encodes on the GPU now (a full-HD photo 2 s instead of 22 s), so the Mac has no cap",
    "where": {
     "terminal/strata_control/ling32_family.py": "VISION_PIXELS_FLAG",
     "terminal/serve/ling32_kind.py": "with_pixel_cap"

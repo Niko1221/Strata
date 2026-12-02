@@ -88,16 +88,17 @@ def sycl_available() -> bool:
 
 #: The CPU picture encoder's cost grows with the number of patches squared (a full-HD photo ~24 s and a 12 MP photo up to ~85 s on an M5 Max), so on a backend that reads pictures on the
 #: processor the engine is told to downscale a big picture to about one megapixel (~1000 embeddings, ~6 s on an M5 Max).  The GPU encoder (CUDA, HIP) is uncapped: the model's own limit.
-#: Metal and SYCL have no GPU encoder today (when Metal gets one, drop "metal" from CPU_ENCODER_BACKENDS: the Mac loses the cap).  A person's own `--vision-max-pixels` always wins.
+#: SYCL has no GPU encoder today.  The Metal engine encodes pictures on the GPU (L32-METAL-VIS 22ff409079, in f-ling32-int 79a36f3f18: a full-HD photo 2 s, a 4 MP photo 7 s instead of 22 s and 81 s on the CPU), so the Mac
+#: is no longer in this list and has no cap; an engine that says `vision=cpu` (or a `--vision-device cpu`) still gets it.  A person's own `--vision-max-pixels` always wins.
 CPU_ENCODER_MAX_PIXELS = 1_000_000
-CPU_ENCODER_BACKENDS = ("metal", "sycl")
+CPU_ENCODER_BACKENDS = ("sycl",)
 VISION_PIXELS_FLAG = "--vision-max-pixels"
 CPU_ENCODER_NOTE = "Pictures are read on the processor with this engine, so a big picture is downscaled to about 1 megapixel before the model sees it (a photo of 12 megapixels would take over a minute)."
 
 
 def uses_cpu_encoder(backend, args=None, planned_device: str | None = None, engine_vision: str | None = None) -> bool:
     """Will the engine read pictures on the processor.  A `--vision-device cpu` always (it forces the CPU encoder).  Else the engine's own word when it gives one (`vision=gpu|cpu` in its `--info --kv` line: a Metal engine with the GPU encoder
-    says gpu and loses the cap).  Else by backend and plan: Metal and SYCL until their engine says otherwise (CPU_ENCODER_BACKENDS), or the planner's device word `cpu` (a card under 24 GiB on CUDA / HIP)."""
+    says gpu and loses the cap).  Else by backend and plan: SYCL until its engine says otherwise (CPU_ENCODER_BACKENDS), or the planner's device word `cpu` (a card under 24 GiB on CUDA / HIP)."""
     a = [str(x) for x in (args or [])]
     if "--vision-device" in a and a.index("--vision-device") + 1 < len(a) and a[a.index("--vision-device") + 1] == "cpu":
         return True
