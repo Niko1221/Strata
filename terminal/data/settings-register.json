@@ -799,7 +799,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2287,
+     "line": 2278,
      "value": "\"1\""
     }
    ],
@@ -954,7 +954,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2288,
+     "line": 2279,
      "value": "\"copy\""
     }
    ],
@@ -1791,7 +1791,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4585,
+     "line": 4574,
      "value": "\"1\""
     }
    ],
@@ -4763,7 +4763,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4583,
+     "line": 4572,
      "value": "\"1\""
     }
    ],
@@ -5387,7 +5387,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9224
+     "line": 9213
     }
    ],
    "doc_mentions": [
@@ -8965,7 +8965,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4586,
+     "line": 4575,
      "value": "\"1\""
     }
    ],
@@ -10534,7 +10534,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4582,
+     "line": 4571,
      "value": "\"1\""
     }
    ],
@@ -10680,7 +10680,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4582,
+     "line": 4571,
      "value": "\"1\""
     }
    ],
@@ -10786,7 +10786,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4582,
+     "line": 4571,
      "value": "\"1\""
     }
    ],
@@ -10925,7 +10925,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4582,
+     "line": 4571,
      "value": "\"2\""
     }
    ],
@@ -11112,7 +11112,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4586,
+     "line": 4575,
      "value": "\"1\""
     }
    ],
@@ -32211,7 +32211,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_layers.cu",
-     "line": 1785,
+     "line": 1781,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32343,7 +32343,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1177,
+     "line": 1180,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32376,7 +32376,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_kernels.cu",
-     "line": 581,
+     "line": 586,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32409,7 +32409,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 637,
+     "line": 638,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32442,7 +32442,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_layers.cu",
-     "line": 1622,
+     "line": 1618,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32673,7 +32673,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1727,
+     "line": 1730,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32838,13 +32838,13 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 342,
+     "line": 343,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 806,
+     "line": 807,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33569,6 +33569,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_TC_FORCE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 875,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "175d8a7ecf",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "175d8a7ecf",
+   "last_date": "2026-12-02",
+   "status": "research",
+   "owner": "L32",
+   "note": "measurement only: keeps the tensor-core kernel flags on a card below sm_70 (L32-SMALL, Turing and Volta tensor-core prefill)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_TC_STAGES",
    "backends": [
     "cuda-hip"
@@ -33675,7 +33708,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 865,
+     "line": 866,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34160,7 +34193,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4586,
+     "line": 4575,
      "value": "\"1\""
     }
    ],
@@ -37372,7 +37405,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 12176,
+     "line": 12099,
      "value": "\"1\" if stream else \"0\""
     }
    ],
@@ -38012,7 +38045,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4865,
+     "line": 4854,
      "value": "\"1\""
     }
    ],
@@ -38232,7 +38265,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4585,
+     "line": 4574,
      "value": "\"1\""
     }
    ],
@@ -41576,7 +41609,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9223
+     "line": 9212
     }
    ],
    "doc_mentions": [
@@ -43022,7 +43055,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2285,
+     "line": 2276,
      "value": "\"1\""
     }
    ],
@@ -43176,7 +43209,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2284,
+     "line": 2275,
      "value": "\"1\""
     }
    ],
@@ -43262,7 +43295,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2286,
+     "line": 2277,
      "value": "\"0.0\""
     }
    ],
@@ -45613,7 +45646,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4583,
+     "line": 4572,
      "value": "\"1\""
     }
    ],
@@ -48208,7 +48241,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4587,
+     "line": 4576,
      "value": "\"1\""
     }
    ],
@@ -53481,7 +53514,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4585,
+     "line": 4574,
      "value": "\"1\""
     }
    ],
@@ -53758,7 +53791,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4585,
+     "line": 4574,
      "value": "\"1\""
     }
    ],
@@ -53968,7 +54001,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4587,
+     "line": 4576,
      "value": "\"1\""
     }
    ],
@@ -55070,7 +55103,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4157,
+     "line": 4146,
      "value": "base.get(\"ramKeep\""
     }
    ],
@@ -55528,7 +55561,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 9198,
+     "line": 9187,
      "value": "6"
     },
     {
@@ -55612,7 +55645,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 7696,
+     "line": 7685,
      "value": "frozenset({\"0\""
     }
    ],
@@ -56294,12 +56327,12 @@
     },
     {
      "file": "terminal/setup.py",
-     "line": 2328,
+     "line": 2319,
      "value": "7"
     },
     {
      "file": "terminal/setup.py",
-     "line": 4866,
+     "line": 4855,
      "value": "\"0\""
     },
     {
@@ -57709,7 +57742,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4587,
+     "line": 4576,
      "value": "\"1\""
     }
    ],
@@ -64310,7 +64343,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4586,
+     "line": 4575,
      "value": "\"1\""
     }
    ],
