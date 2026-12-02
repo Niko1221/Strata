@@ -39,7 +39,7 @@ case "$backend" in
     archs=${ARCHS:-80;86;89;120}
     real=""; for a in $(echo "$archs" | tr ';,' '  '); do real="$real;${a}-real"; done; real=${real#;}
     last=$(echo "$archs" | tr ';,' '  ' | awk '{print $NF}')
-    cmake -G Ninja -S "$repo/engine/src/ling32" -B "$build" -DCMAKE_BUILD_TYPE=Release -DLING32_CUDA=ON "-DLING32_CUDA_ARCH=${real};${last}-virtual" ${STRATA_CMAKE_EXTRA:-}
+    cmake -G Ninja -S "$repo/engine/src/ling32" -B "$build" -DCMAKE_BUILD_TYPE=Release -DLING32_CUDA=ON -DLING32_VENDORED_ZSTD=ON "-DLING32_CUDA_ARCH=${real};${last}-virtual" ${STRATA_CMAKE_EXTRA:-}
     label="$variant"; tag_id="cuda"; libsearch=${CUDA_HOME:-/usr/local/cuda}/lib64
     arch_args=""; for a in $(echo "$archs" | tr ';,' '  '); do arch_args="$arch_args --arch sm_$a"; done
     arch_args="$arch_args --arch compute_$last"
@@ -49,7 +49,7 @@ case "$backend" in
   hip)
     variant=""
     hip_archs=${HIP_ARCHS:-gfx1151;gfx1201}
-    cmake -G Ninja -S "$repo/engine/src/ling32" -B "$build" -DCMAKE_BUILD_TYPE=Release -DLING32_HIP=ON "-DLING32_HIP_ARCH=$hip_archs" ${STRATA_CMAKE_EXTRA:-}
+    cmake -G Ninja -S "$repo/engine/src/ling32" -B "$build" -DCMAKE_BUILD_TYPE=Release -DLING32_HIP=ON -DLING32_VENDORED_ZSTD=ON "-DLING32_HIP_ARCH=$hip_archs" ${STRATA_CMAKE_EXTRA:-}
     libsearch=${ROCM_PATH:-/opt/rocm}/lib
     arch_args=""; for a in $(echo "$hip_archs" | tr ';,' '  '); do arch_args="$arch_args --arch $a"; done
     driver_args=""

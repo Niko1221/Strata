@@ -43,6 +43,7 @@ def main(argv=None) -> int:
     ap.add_argument("--backend", choices=("cuda", "hip"), default="cuda")
     ap.add_argument("--cuda-variant", choices=("cuda13", "cuda12"), default="cuda13")
     ap.add_argument("--cuda-archs", default="80;86;89;120")
+    ap.add_argument("--cuda-root", default="", help="the CUDA toolkit folder of the variant (default: CUDA_PATH_V13_0 / CUDA_PATH_V12_9, else C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.0 / v12.9)")
     ap.add_argument("--hip-archs", default="gfx1151;gfx1201")
     ap.add_argument("--rocm", default=os.environ.get("HIP_PATH") or "", help="the ROCm SDK folder (HIP builds)")
     ap.add_argument("--vcvars", default="", help="vcvars64.bat of Visual Studio, when this is not an x64 Native Tools prompt")
@@ -57,9 +58,15 @@ def main(argv=None) -> int:
     out = a.out or REPO / f"out-ling32-win-{variant or a.backend}"
     extra = a.extra_cmake.split()
     if a.backend == "cuda":
+        want = "13_0" if variant == "cuda13" else "12_9"
+        root = a.cuda_root or os.environ.get(f"CUDA_PATH_V{want}") or f"C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v{want.replace('_', '.')}"
+        if not (Path(root) / "bin" / "nvcc.exe").is_file():
+            ap.error(f"no nvcc.exe in {root}: install the CUDA toolkit of {variant} or name it with --cuda-root")
+        os.environ["CUDA_PATH"] = root                                   # a PATH with an older toolkit first (CUDA 12.6 here) must not decide
+        os.environ["PATH"] = str(Path(root) / "bin") + os.pathsep + os.environ.get("PATH", "")
         archs = [x for x in a.cuda_archs.replace(",", ";").split(";") if x]
         real = ";".join(f"{x}-real" for x in archs)
-        cfg = ["-DLING32_CUDA=ON", f"-DLING32_CUDA_ARCH={real};{archs[-1]}-virtual"]
+        cfg = ["-DLING32_VENDORED_ZSTD=ON", "-DLING32_CUDA=ON", f"-DLING32_CUDA_ARCH={real};{archs[-1]}-virtual", f"-DCMAKE_CUDA_COMPILER={Path(root).as_posix()}/bin/nvcc.exe", f"-DCUDAToolkit_ROOT={Path(root).as_posix()}"]
         arch_args = [item for x in archs for item in ("--arch", f"sm_{x}")] + ["--arch", f"compute_{archs[-1]}"]
         driver_args = ["--min-driver", "nvidia=" + ("580.65" if variant == "cuda13" else "575.51")]
         build_id = f"release-{a.version}-ling32-win-{variant}"
@@ -67,7 +74,7 @@ def main(argv=None) -> int:
         if not a.rocm:
             ap.error("--rocm (or HIP_PATH) names the ROCm SDK for a HIP build")
         archs = [x for x in a.hip_archs.replace(",", ";").split(";") if x]
-        cfg = ["-DLING32_HIP=ON", f"-DLING32_HIP_ARCH={';'.join(archs)}", f"-DCMAKE_PREFIX_PATH={a.rocm}"]
+        cfg = ["-DLING32_VENDORED_ZSTD=ON", "-DLING32_HIP=ON", f"-DLING32_HIP_ARCH={';'.join(archs)}", f"-DCMAKE_PREFIX_PATH={a.rocm}"]
         arch_args = [item for x in archs for item in ("--arch", x)]
         driver_args = []
         build_id = f"release-{a.version}-ling32-win-hip"
@@ -96,9 +103,7 @@ def main(argv=None) -> int:
             return 1
         print("build_windows.py:", first[0])
         out.mkdir(parents=True, exist_ok=True)
-        search = []
-        if a.backend == "hip":
-            search = ["--search", str(Path(a.rocm) / "bin")]
+        search = ["--search", str(Path(a.rocm) / "bin")] if a.backend == "hip" else ["--search", str(Path(root) / "bin"), "--search", str(Path(root) / "bin" / "x64")]
         cmd = [a.python, str(PACK / "package_engine.py"), "--src", str(stage), "--backend", a.backend, "--version", a.version, "--out", str(out), *arch_args, *driver_args,
                *(["--variant", variant] if variant else []), "--platform", "windows-x86_64", "--build-id", build_id, "--shape", "ling32", "--entrypoint", "strata-ling32.exe",
                "--include", "licenses/*", *search]
