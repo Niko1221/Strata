@@ -1,0 +1,41 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Leads X15 (lane-cell batch) and X19 (LEADS.md Part X), both exact. X15 STRATA_ATTN_LANECELL_BATCH=1 (bsorensen110 5a215b678d): with STRATA_ATTN_LANECELL=1 a batch window's rows run one rows-kernel launch instead of one launch a row; it only acts in a batch window (--batch / STRATA_BATCH_ATTN_ROWS), which the single-user stock preset does not run, so expect INERT; plus-lanecell is the control. ctest batch_rows_parity_lanecell_batch. X19 STRATA_GR_DOWN_PF=2 / 3 (Xananthium 88f62d4cf5, havok2-htwo): the staged hyper-connection down projection keeps 2 or 3 weight tiles in flight (+1.4 / +1.8% on the author's sm_86); bitwise by ctest gr_parity_down_pf2 / _pf3. Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset, one arm per flag added on top of it, a base start every 2 arms; a start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads-g6), not run.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-lanecell": {
+   "env": {
+    "STRATA_ATTN_LANECELL": "1"
+   }
+  },
+  "plus-lanecell-batch": {
+   "env": {
+    "STRATA_ATTN_LANECELL": "1",
+    "STRATA_ATTN_LANECELL_BATCH": "1"
+   }
+  },
+  "base-m1": {},
+  "plus-gr-down-pf2": {
+   "env": {
+    "STRATA_GR_DOWN_PF": "2"
+   }
+  },
+  "plus-gr-down-pf3": {
+   "env": {
+    "STRATA_GR_DOWN_PF": "3"
+   }
+  },
+  "base-late": {}
+ }
+}

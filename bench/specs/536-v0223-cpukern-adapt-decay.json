@@ -1,0 +1,29 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "--adapt-decay (the usage counts are multiplied by this after each adaptation round; the engine sets 0.92 when the coverage default applies and the flag is not given, generate.cpp): a faster decay forgets old routing sooner, a slower one keeps the hot set. Placement only (exact outputs). The old line's arms adapt-decay-05 / -09 ran in T-613 but the run aborted at arm 6 (adapt-idle-copy) and gave no verdict; never screened on this tree. Arms: plus-adapt-decay-0.5, plus-adapt-decay-0.97. The flag only acts where the adaptive tier runs (--adapt-every > 0 with --adapt-swaps; the stock config may not run it: if the engine log shows no adaptive-tier activity the arms are inert, add --adapt-every 1 --adapt-swaps 32 to both arms and base). Read hit share with STRATA_DECODE_TIMING=1. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-prefill-min 2000 --out bench/results/<day>-<name>.jsonl. Screen: one run, judge each plus arm against the mean of the two base starts around it. Written by the PC session (branch port/v0223-cpukern), NOT RUN.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "longdec32k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-adapt-decay-0.5": {
+   "args": {
+    "--adapt-decay": "0.5"
+   }
+  },
+  "plus-adapt-decay-0.97": {
+   "args": {
+    "--adapt-decay": "0.97"
+   }
+  },
+  "base-late": {}
+ }
+}

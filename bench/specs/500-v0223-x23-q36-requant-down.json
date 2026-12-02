@@ -1,0 +1,29 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "LEADS.md Part X X23 (ILG2021 3f2818332f): STRATA_Q36_REQUANT_DOWN=1 rewrites the routed DOWN experts of the Qwen3.6-35B-A3B UD-IQ3_S GGUF at load (IQ4_XS -> IQ4_NL, lossy by the fp16 rounding of the block scale only; Q4_K -> Q5_K, exact) so every layer has a fast prompt route and q36_prompt_path_ok holds. The switch lives in the strata-q36 engine (engine/src/qwen35/q36_engine.cu): THIS SPEC NEEDS A QWEN3.6 PRESET AS ITS BASE (the tree has none: the box agent copies the stock preset, points --native / the model and the exe at strata-q36 and sets \"base\" to the copy; on the Flash-Next preset the arm is INERT and proof_check says so). Read the log first (the check of the lead, no gain needed): 'strata-q36: prompt route census: N of M layers have no route faster than the grouped kernels'; N = 0 on the base arm means the lead cannot help (the prompt path is already on), N > 0 means the plus arm turns the prompt path on and the prompt rate (long64k, edit) is the number. Lossy: a HIGH arm needs tools/pancake/quality_gate.py against base. The arm's proof line is in \"proof\": run python tools/pancake/proof_check.py <this spec> <arm> <engine log of the arm> after the run; exit 1 = the switch did not run (INERT), whatever the numbers say. Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset, one arm per flag added on top of it, a base start every 2 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. ctest q36_requant_test (CPU) proves the row rewrite. Stop pancake.service first. Written by the PC session (branch port/v0223-leads-coder), NOT RUN.",
+ "drift_check": true,
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k"
+ ],
+ "reps": 1,
+ "proof": {
+  "plus-q36-requant-down": [
+   "strata-q36: STRATA_Q36_REQUANT_DOWN=1: the routed down experts are rewritten at load",
+   "strata-q36: prompt route census"
+  ]
+ },
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-q36-requant-down": {
+   "env": {
+    "STRATA_Q36_REQUANT_DOWN": "1"
+   }
+  },
+  "base-late": {}
+ }
+}

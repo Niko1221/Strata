@@ -1,0 +1,41 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Leads X4 (verify side) and X6 (LEADS.md Part X, tka3220 5fe026bf88), both exact. X4 STRATA_VERIFY_PICK=1: the verify window's greedy pick through pick_rows (128 blocks a row; bitwise the argmax). argmax_rows_wanted() is false on gfx1100 by default (gfx12 only), so the stock path is the one-block kernel: plus-multiblock-argmax (upstream's STRATA_MULTI_BLOCK_ARGMAX=1 + STRATA_ARGMAX_ROWS=1) is the comparator the pick_rows arm has to beat. X6 STRATA_GDN_AB_LDS: the GDN a/b projection with the activations in LDS (=1: windows of 1-2 tokens, no scratch on gfx1100; =4: up to 4 tokens, 372 B scratch per lane at 4 tokens; MI100: 28 -> 14 us a call). ctest verify_parity (pick_rows), gdn_parity_ab_lds. Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset, one arm per flag added on top of it, a base start every 2 arms; a start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads-g6), not run.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-verify-pick": {
+   "env": {
+    "STRATA_VERIFY_PICK": "1"
+   }
+  },
+  "plus-multiblock-argmax": {
+   "env": {
+    "STRATA_MULTI_BLOCK_ARGMAX": "1",
+    "STRATA_ARGMAX_ROWS": "1"
+   }
+  },
+  "base-m1": {},
+  "plus-gdn-ab-lds": {
+   "env": {
+    "STRATA_GDN_AB_LDS": "1"
+   }
+  },
+  "plus-gdn-ab-lds-4": {
+   "env": {
+    "STRATA_GDN_AB_LDS": "4"
+   }
+  },
+  "base-late": {}
+ }
+}

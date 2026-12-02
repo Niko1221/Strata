@@ -1,0 +1,37 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Lead X15 (LEADS.md Part X, bsorensen110 29a79c756f), the exact part: STRATA_ATTN_MERGE_U=4 / 8 (the staging width of the v2 attention merge, default 16; needs STRATA_ATTN_MERGE_V2=1; bitwise by ctest qsa_merge_daily_parity_merge_u4 / _u8). plus-merge-v2 (STRATA_ATTN_MERGE_V2=1 alone) is the control of both width arms. Author: resource diagnostics only, no speed number; estimate 0.3% decode. Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset, one arm per flag added on top of it, a base start every 2 arms; a start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads-g6), not run.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-merge-v2": {
+   "env": {
+    "STRATA_ATTN_MERGE_V2": "1"
+   }
+  },
+  "plus-merge-u4": {
+   "env": {
+    "STRATA_ATTN_MERGE_V2": "1",
+    "STRATA_ATTN_MERGE_U": "4"
+   }
+  },
+  "base-m1": {},
+  "plus-merge-u8": {
+   "env": {
+    "STRATA_ATTN_MERGE_V2": "1",
+    "STRATA_ATTN_MERGE_U": "8"
+   }
+  },
+  "base-late": {}
+ }
+}

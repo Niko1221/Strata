@@ -1,0 +1,22 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "LEADS.md Part X X8 exactness check of STRATA_MSG_CKPT_TAIL=4096 (T-1750 could not decide it by text: two starts of one build already differ in 13-16 of 29 replies). NOT an abtest spec: it is read by terminal/tools/msg_ckpt_check.py (--spec this file --base-arm base --cand-arm plus-msg-ckpt-tail), which takes the two arms' env and args. The tool scores the first 64 forced reply tokens of the replay's conversation S (9K tokens growing 1,200 a turn, a transient last message from turn 1) teacher-forced, after three prompt reads: A cold (--prompt-cache 0, every request twice: the same-start noise floor), R reuse without the switch, B reuse with STRATA_MSG_CKPT_TAIL=4096; turn 0 is cold in every start (the start-to-start floor); turn 1 is the first turn that reuses, its read splits at the checkpoint. Output per request: max and mean |log p| difference and argmax flips; PASS = no flip and the worst difference within max(2 x the largest noise floor, 0.02); INERT = no `message checkpoint (STRATA_MSG_CKPT_TAIL)` line in B's engine log or nothing reused. Drafting flags are dropped (teacher forcing, serial windows). Run: python terminal/tools/msg_ckpt_check.py run --spec <this spec> --out bench/results/<day>-msg-ckpt-check (three engine starts, about 15 minutes; stop pancake.service first); twice, to see the run-to-run spread of the verdict. Written by the PC session (branch port/v0223-leads-coder), NOT RUN.",
+ "lossy": false,
+ "cases": [
+  "short"
+ ],
+ "reps": 1,
+ "proof": {
+  "plus-msg-ckpt-tail": [
+   "message checkpoint \\(STRATA_MSG_CKPT_TAIL\\) at \\d+"
+  ]
+ },
+ "arms": {
+  "base": {},
+  "plus-msg-ckpt-tail": {
+   "env": {
+    "STRATA_MSG_CKPT_TAIL": "4096"
+   }
+  }
+ }
+}

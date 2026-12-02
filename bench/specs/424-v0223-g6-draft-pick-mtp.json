@@ -1,0 +1,36 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Lead X4 (draft side; LEADS.md Part X, tka3220 5fe026bf88), exact: STRATA_DRAFT_PICK=1 makes the MTP draft step's argmax + top probability one launch of 128 blocks a row and its row copy multi-block (author: draft pick 110 -> 16 us, MTP round 2.57 -> 2.29 ms, MI100). The stock preset drafts with DFlash2, so the arms set drafting = mtp; plus-mtp-drafting is the control for both flag arms, plus-mtp-argmax-rows (upstream's STRATA_MULTI_BLOCK_ARGMAX=1 + STRATA_ARGMAX_ROWS=1) the comparator. Needs the MTP head in the model file. Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset, one arm per flag added on top of it, a base start every 2 arms; a start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads-g6), not run.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-mtp-drafting": {
+   "drafting": "mtp"
+  },
+  "plus-mtp-draft-pick": {
+   "drafting": "mtp",
+   "env": {
+    "STRATA_DRAFT_PICK": "1"
+   }
+  },
+  "base-m1": {},
+  "plus-mtp-argmax-rows": {
+   "drafting": "mtp",
+   "env": {
+    "STRATA_MULTI_BLOCK_ARGMAX": "1",
+    "STRATA_ARGMAX_ROWS": "1"
+   }
+  },
+  "base-late": {}
+ }
+}

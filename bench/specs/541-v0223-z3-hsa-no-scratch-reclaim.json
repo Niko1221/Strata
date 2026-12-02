@@ -1,0 +1,24 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "LEADS.md Part Z3 E2: HSA_NO_SCRATCH_RECLAIM=1 gives a dispatch's scratch to its queue for good instead of the use-once path that frees it after each dispatch (ROCr environment variables page; the gain is [unverified]). Kernels of ours that spill (STRATA_GDN_AB_LDS from 4 tokens, TEST_LEDGER.md) pay an allocate and free in the default mode when their scratch is above the runtime's threshold, and every extra hardware queue (GPU_MAX_HW_QUEUES=6 in the preset) has its own scratch. Cost: scratch memory stays reserved; the expert cache is sized from the free VRAM at start, so a smaller cache would be a false loss: compare the engine log's expert-cache line of base and arm before reading the numbers. Screen (AGENTS.md flag testing protocol): ONE variable, run 1, one rep, base before and base-late after, one warm-up start; the arm is judged against the mean of the two base starts and a start in the slow box state is discarded and redone. Run on the box when it is idle (stop pancake.service only with no client): ABTEST_PREREAD=2 python tools/pancake/abtest.py bench/specs/541-v0223-z3-hsa-no-scratch-reclaim.json --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-541-v0223-z3-hsa-no-scratch-reclaim.jsonl . Exact (no engine change, no output change): text may differ run to run (rule 6). Written by the survey session (branch port/v0223-engines-survey), NOT RUN.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "edit",
+  "longdec32k",
+  "longdec64k",
+  "short"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-hsa-no-scratch-reclaim": {
+   "env": {
+    "HSA_NO_SCRATCH_RECLAIM": "1"
+   }
+  },
+  "base-late": {}
+ }
+}

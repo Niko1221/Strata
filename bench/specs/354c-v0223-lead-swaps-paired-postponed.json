@@ -1,0 +1,47 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Lead switches, group G3 part A. STRATA_ADAPT_SWAPS_AUTO (the old swaps-per-round hill climb, ported here as the base of Q7; measured negative on the old line: async -9.6 % T-221, 0 of 3 clean T-248) and STRATA_TUNE_PAIRED (Q7: the climb decides on paired periods; moves only after >= 12 pairs with mean - 2 se > ln 1.03, default keep). Placement only: outputs equal base up to the placement rounding of every adaptive-tier spec (drift_check). plus-swaps-auto is the control that says whether the old climb does anything on v0.2.23. HONEST LIMIT: one period is STRATA_TUNE_PAIRED_PERIOD adaptive rounds, a decision needs 12 pairs = 24 periods, so the paired arm needs about 200 rounds of decode to move once: short and edit must read FLAT; longdec cases can show a move. The evidence is the log: 'STRATA_TUNE_PAIRED: swaps A vs B: pairs N, mean d ..., -> keep|move' per decision. Screen (AGENTS.md flag testing protocol): base = the stock preset, one arm per flag added on top of it, a base start every 2 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads-g3), not run. [Postponed-arm rescreen (PC session 2026-11-30, owner order): the two paired arms of spec 354 (muddy in T-1666). Each arm in an early and a late slot, bases between.]",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "longdec32k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-swaps-auto-paired": {
+   "env": {
+    "STRATA_ADAPT_SWAPS_AUTO": "1",
+    "STRATA_TUNE_PAIRED": "1"
+   }
+  },
+  "plus-swaps-auto-paired-p2": {
+   "env": {
+    "STRATA_ADAPT_SWAPS_AUTO": "1",
+    "STRATA_TUNE_PAIRED": "1",
+    "STRATA_TUNE_PAIRED_PERIOD": "2"
+   }
+  },
+  "base-m1": {},
+  "plus-swaps-auto-paired-p2-r": {
+   "env": {
+    "STRATA_ADAPT_SWAPS_AUTO": "1",
+    "STRATA_TUNE_PAIRED": "1",
+    "STRATA_TUNE_PAIRED_PERIOD": "2"
+   }
+  },
+  "plus-swaps-auto-paired-r": {
+   "env": {
+    "STRATA_ADAPT_SWAPS_AUTO": "1",
+    "STRATA_TUNE_PAIRED": "1"
+   }
+  },
+  "base-n1": {},
+  "base-late": {}
+ }
+}

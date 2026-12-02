@@ -1,0 +1,46 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long10k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-hcdown-exact": {
+   "env": {
+    "STRATA_PF_HCDOWN": "1",
+    "STRATA_HCD_EXACT": "1"
+   }
+  },
+  "plus-STRATA_PF_GEMM-off": {
+   "env": {
+    "STRATA_PF_GEMM": "0"
+   }
+  },
+  "base-m1": {},
+  "plus-STRATA_ATTN_LANECELL-off": {
+   "env": {
+    "STRATA_ATTN_LANECELL": "0"
+   }
+  },
+  "plus-STRATA_ATTN_MERGE_V2-off": {
+   "env": {
+    "STRATA_ATTN_MERGE_V2": "0"
+   }
+  },
+  "base-m2": {},
+  "plus-STRATA_PF_FUSED_NATIVE-off": {
+   "env": {
+    "STRATA_PF_FUSED_NATIVE": "0"
+   }
+  },
+  "base-late": {}
+ },
+ "note": "LEADS.md Part U U3 served-path census (TEST_LEDGER.md T-1050, coded, not run): the mapped switches of tools/pancake/dispatch_expect.json one at a time against a base start, each start with STRATA_DISPATCH_REPORT written by abtest. Run: ABTEST_DISPATCH_REPORT=1 python tools/pancake/abtest.py <this spec, placeholders filled as bench-updatedRD.sh does> --tier screen --out bench/results/<day>-census-u3.jsonl; the end of the run prints per arm INERT / ACTIVE / DECLINED / NO-REPORT (tools/pancake/dispatch_report.py --rows <jsonl> --spec <spec> repeats it). The the leads-test build build must contain the lead/U3 counters. The speed numbers of this run are not a verdict (the census is the result): a flag with INERT or DECLINED is re-judged only after its path is shown to act. (v0.2.23 box line: stock base, leads-test build, ABTEST_DISPATCH_REPORT=1) [Box rewrite 2026-11-28, PC session: base = the v0.2.23 stock preset, no exe of the old line, base start after every 2 arms.] [364b (PC session 2026-11-30): census of the INERT / UNMAPPED arms of 364 (T-1704). hcdown-exact = STRATA_PF_HCDOWN=1 with STRATA_HCD_EXACT=1 (the exact kernel needs the hyper-connection down GEMM first); STRATA_PF_GEMM, ATTN_LANECELL and ATTN_MERGE_V2 are already on in v0.2.23, so their arms are the OFF arms (the counters must fall); PF_FUSED_NATIVE=0 as before. STRATA_GDN_CHUNKED is the gfx12 (RDNA4) default and has no path on this gfx1100 card: parked, not an arm. Run with ABTEST_DISPATCH_REPORT=1.]",
+ "drift_check": true
+}

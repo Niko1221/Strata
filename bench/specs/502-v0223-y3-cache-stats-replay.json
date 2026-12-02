@@ -1,0 +1,40 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "LEADS.md Part Y Y3 (liedwardtw 74fd8f4b00): STRATA_CACHE_STATS=1 adds '; N MB in X ms (Y GB/s)' to the conversation cache's park and restore lines (log only; the arm must equal base within noise, which also shows the switch costs nothing). Use: the GB/s of a restore against the prompt time of the turn that follows tells whether a cached turn's rest is the restore or the prompt pass. Y2 (liedwardtw 15667fac34, is the park inside the decode timer?) is a reading of generate.cpp (decode_ms stops at the end of the decode loop; our park runs at the START of the next request that replaces the conversation, and its time is in that request's prompt time: no cache-on decode number is under-reported) and this replay is its test: the engine's decode tok/s of S's turns that follow a park must equal that of the turns that do not (replay.jsonl decode_tps, rows with and without a parked / restored event). Run (a replay, not abtest.py): python tools/pancake/replay_turns.py <this spec> --out bench/results/<day>-<name> (plan: replay.synthetic multiturn, 29 requests, about 3 min per arm; --dry-run starts nothing); each arm run prints PROOF lines (0 = INERT). Exact: no gate. Stop pancake.service first. Written by the PC session (branch port/v0223-leads-coder), NOT RUN.",
+ "lossy": false,
+ "cases": [
+  "short"
+ ],
+ "reps": 1,
+ "replay": {
+  "synthetic": "multiturn",
+  "reps": 1,
+  "arms": [
+   "base",
+   "plus-cache-stats",
+   "base-m1"
+  ],
+  "proof": {
+   "base": [
+    "conversation cache: parked \\d+ tokens",
+    "conversation cache: restored \\d+ tokens"
+   ],
+   "plus-cache-stats": [
+    "conversation cache: parked \\d+ tokens.*\\(\\d+\\.\\d\\d GB/s\\)",
+    "conversation cache: restored \\d+ tokens.*\\(\\d+\\.\\d\\d GB/s\\)"
+   ],
+   "base-m1": [
+    "conversation cache: restored \\d+ tokens"
+   ]
+  }
+ },
+ "arms": {
+  "base": {},
+  "plus-cache-stats": {
+   "env": {
+    "STRATA_CACHE_STATS": "1"
+   }
+  },
+  "base-m1": {}
+ }
+}

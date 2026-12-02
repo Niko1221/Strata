@@ -24,6 +24,8 @@ Pre-registered predictions and stop rules (LEADS.md Part O O13; the idea of writ
 afterwards without rescoring; tool only, no document).  A spec may carry two OPTIONAL top-level keys (abtest.py ignores them):
   "predict": [{"arm": "x", "case": "short" (optional), "metric": "pct" (optional, default "pct"), "lo": 1.0, "hi": 4.0, "why": "..." (optional)}, ...]
   "stop":    ["text of a stop rule", ...]      (or [{"if": "...", "then": "..."}])
+A spec may also carry "proof": {"<arm>": ["<regex of an engine log line that shows the arm's switch ran>", ...]} (replay specs: under "replay";
+replay_turns.py prints the counts itself, proof_check.py does it for an abtest log): an arm whose count is 0 did not run its switch.  Shape checked here.
 The lint checks their shape (arm and case names exist, lo <= hi, numbers) and, with --require-predict-from N, demands both keys on every spec numbered N or
 more (a new spec after N must say what it expects and when to stop).  --score reads an OBSERVED json ({"<arm>/<case>": value} or {"<arm>": value} per
 metric key "pct"; {"<metric>": {"<arm>/<case>": value}} for another) and prints hit / MISS per prediction; the table is the record, nothing is rescored.
@@ -180,6 +182,23 @@ def predict_problems(spec: dict) -> list:
                     bad.append(f"predict[{i}] needs numeric lo and hi")
                 elif lo > hi:
                     bad.append(f"predict[{i}] lo {lo} is above hi {hi}")
+    for where, pf in (("proof", spec.get("proof")), ("replay.proof", (spec.get("replay") or {}).get("proof"))):
+        if pf is None:
+            continue
+        if not isinstance(pf, dict) or not pf:
+            bad.append(f'"{where}" must be a non-empty object {{arm: [regex, ...]}}')
+            continue
+        for arm, pats in pf.items():
+            if arm not in arms:
+                bad.append(f"{where}: {arm!r} is not an arm of the spec")
+            if not isinstance(pats, list) or not pats or not all(isinstance(p, str) and p for p in pats):
+                bad.append(f"{where}[{arm}] must be a non-empty list of regex texts")
+                continue
+            for p in pats:
+                try:
+                    re.compile(p)
+                except re.error as ex:
+                    bad.append(f"{where}[{arm}] regex {p!r}: {ex}")
     st = spec.get("stop")
     if st is not None:
         if not isinstance(st, list) or not st:
@@ -230,10 +249,23 @@ def preset_argv(spec_file: Path):
     return preset if isinstance(preset, list) else None
 
 
+def archived_specs(spec_dir: Path) -> set:
+    """Names listed in <spec_dir>/archived_specs.json: kept as history of a test (the ledger row names it), their switches' code is not on
+    this branch (it is reachable through the archive tag the file names), so their arms are not linted unless --include-archived."""
+    f = spec_dir / "archived_specs.json"
+    try:
+        d = json.loads(f.read_text(encoding="utf-8"))
+        return set(d.get("specs", []))
+    except (OSError, json.JSONDecodeError):
+        return set()
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dir", default=str(ROOT / "bench" / "specs"))
     ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--include-archived", action="store_true",
+                    help="also lint the specs listed in archived_specs.json (specs of switches whose code is not on this branch)")
     ap.add_argument("--require-predict-from", type=int, default=None, metavar="N",
                     help='specs numbered N or more must carry "predict" and "stop" (O13)')
     ap.add_argument("--score", nargs=2, metavar=("SPEC", "OBSERVED"), help="score the spec's predictions against an observed json and exit")
@@ -262,10 +294,13 @@ def main(argv: list[str] | None = None) -> int:
         print("spec_lint: no sources (run inside the repo with git ls-files working)", file=sys.stderr)
         return 2
 
+    skip = archived_specs(spec_dir) if not args.include_archived else set()
     missing = 0
     inert = 0
     pbad = 0
     for sf in sorted(spec_dir.glob("*.json")):
+        if sf.name in skip:
+            continue
         try:
             sd = json.loads(sf.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -282,6 +317,8 @@ def main(argv: list[str] | None = None) -> int:
     missing += pbad
     presets: dict = {}
     for spec_file, arm, body in walk_specs(spec_dir):
+        if spec_file.name in skip:
+            continue
         if spec_file not in presets:
             presets[spec_file] = preset_argv(spec_file)
         if presets[spec_file] is not None:

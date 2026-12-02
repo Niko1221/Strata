@@ -1,0 +1,28 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Lead switches, group G3 part B. STRATA_PCOPY_REST_USAGE (S7): the router look-ahead's predictive copy rests for 8,192 passes when under 30 % of the last 2,048 predicted experts were routed (tumbling block). The look-ahead thread exists only when the expert source warms, STRATA_FS_SLOTS is set or STRATA_LOOKAHEAD_STATS is set; the stock preset has none of them, so both arms add STRATA_LOOKAHEAD_STATS=1 (it runs the predictor and scores it) and the rest arm is judged against plus-lookahead-stats, NOT against base. FIRST READ THE LOG: 'STRATA_PCOPY_REST_USAGE: N of M predicted experts were routed (x % < 30 %): the predictive copy rests' per failed block; if none ever appears the used share is >= 30 % and the lead is closed. Prefetch only: outputs unchanged (drift_check). Screen (AGENTS.md flag testing protocol): base = the stock preset, one arm per flag added on top of it, a base start every 2 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads-g3), not run.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long32k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-lookahead-stats": {
+   "env": {
+    "STRATA_LOOKAHEAD_STATS": "1"
+   }
+  },
+  "plus-lookahead-stats-rest": {
+   "env": {
+    "STRATA_LOOKAHEAD_STATS": "1",
+    "STRATA_PCOPY_REST_USAGE": "1"
+   }
+  }
+ }
+}

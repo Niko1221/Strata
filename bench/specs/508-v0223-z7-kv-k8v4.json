@@ -1,0 +1,24 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "LEADS.md Part Z Z7 (Xolotl's k8v4 K/V with a Hadamard-rotated 4-bit V leg; the same idea is upstream's `--kv k8v4` in v0.2.23: keys at 8 bits, values as rotated 4-bit, engine/src/kernels/cuda/kv_q4.cu, docs/DETAILS.md: 23 percent less K/V memory than 8-bit, prompts 2-5 percent slower). LOSSY (4-bit values): a HIGH arm needs tools/pancake/quality_gate.py against base. Never screened on our box: the preset runs `--kv int8` with `--kv-resident 32768`; this arm swaps the kv type only (the freed VRAM goes to the expert cache by the '--expert-cache auto' rule: read the cache slot count in the log). Judge decode on short / edit, the prompt rate on long64k and the decode after it on longdec64k. Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset, one arm per flag added on top of it, a base start every 2 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Stop pancake.service first. Written by the PC session (branch port/v0223-leads-coder), NOT RUN.",
+ "drift_check": true,
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-kv-k8v4": {
+   "args": {
+    "--kv": "k8v4"
+   }
+  },
+  "base-late": {}
+ }
+}

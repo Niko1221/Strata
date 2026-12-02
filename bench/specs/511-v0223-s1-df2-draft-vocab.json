@@ -1,0 +1,51 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "LEADS.md Part Z2 S1: does a restricted draft vocabulary speed up the DFlash2 drafter? The tree already binds DFlash2's head from the same file as the MTP drafter (generate.cpp df2_vocab_path(): --mtp-draft-vocab FILE, else <--mtp DIR>/draft_vocab.bin = the shipped 106,299-token list, 137.9 MiB), shares the MTP's gathered rows when both load (DF-05), and the top-k and selector map the subset index back to token ids, so NO engine change is needed: the arms below only pass --mtp-draft-vocab with the drafting left at its default (DFlash2; the earlier arms, T-1720 / T-1722, all forced drafting=mtp, so they measured the MTP head, not this). The head is ONE GEMV over all rows for the block's 7 draft columns (dflash2.cpp record_block: native_mmvq_il, then df2_topk): per block it reads 144.6 MB (106,299 rows x 1,360 B, IQ4_XS at 2,560) against 74.8 MB (en_code, 55,034 rows) or 55.1 MB (en, 40,525), about 0.12 and 0.16 ms at 600 GB/s, plus a smaller logits write and top-k; a decode round is tens of ms, so the expected gain is below 1 percent and a result above that is acceptance (a token outside the list can never be drafted; the target verifies every token, so the output is exact). Read the acceptance with STRATA_DECODE_TIMING=1 (tokens per window, draft ms per window) in every arm. Proof: STRATA_DF2_HEAD_LOG=1 prints `strata dflash2: draft head over N tokens`; run python tools/pancake/proof_check.py <this spec> <arm> <engine log>. NEEDS A REBUILT ENGINE (the log line is new; nothing else). Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset, one variable per arm added on top of it, a base start every 2-3 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Stop pancake.service first. Written by the PC session (branch port/v0223-speed), NOT RUN. Owner policy (rule 14): a SINGLE-RUN SCREEN, no confirm design; a BAD or flat result is skipped, only a POSITIVE one goes further. Arms: base, plus-vocab-en-code, base-late (draft_vocab_en.bin: swap the file in the plus arm for a second look).",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec32k"
+ ],
+ "reps": 1,
+ "proof": {
+  "base": [
+   "strata dflash2: draft head over 106299 tokens"
+  ],
+  "plus-vocab-en-code": [
+   "strata dflash2: draft head over 55034 tokens"
+  ]
+ },
+ "arms": {
+  "warmup": {
+   "env": {
+    "STRATA_DF2_HEAD_LOG": "1",
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "base": {
+   "env": {
+    "STRATA_DF2_HEAD_LOG": "1",
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "plus-vocab-en-code": {
+   "args": {
+    "--mtp-draft-vocab": "<REPO>/terminal/data/draft_vocab_en_code.bin"
+   },
+   "env": {
+    "STRATA_DF2_HEAD_LOG": "1",
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "base-late": {
+   "env": {
+    "STRATA_DF2_HEAD_LOG": "1",
+    "STRATA_DECODE_TIMING": "1"
+   }
+  }
+ }
+}

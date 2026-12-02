@@ -1,0 +1,42 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "LEADS.md Part Z2 S6 rank 3: STRATA_SPEC_ADAPT=1 (new, default off): the DFlash2 draft cutoff (--spec-min-p, preset 0.5) chosen online. A hill climb on a grid 0.20..0.80 (step 0.10): hold the cutoff for one period of windows (default 16, STRATA_SPEC_ADAPT_PERIOD), then try the next step, keep it if its tokens per ms beat the held value by 1 percent (STRATA_SPEC_ADAPT_TOL), else back, flip the direction and wait longer (the shape of ADAPT_SWAPS_AUTO). A sample is the window's own milliseconds and committed tokens (never the prompt read; a partial period is dropped at a request start; lookup-drafted and merged windows are not samples). Lossless: the cutoff only sets how many drafts a window carries. A per-request spec_min_p= key and --draft-conf switch it off for that request / the run. Arms: the default start (0.5), a period of 8, and a start at 0.35. Read STRATA_DECODE_TIMING's tokens per window and ms per window per request against base, the `STRATA_SPEC_ADAPT: draft cutoff a -> b (trial|kept|back; r tokens/ms over n windows, held h)` lines for where it went, and spec 520's fixed-cutoff arms for the best fixed value: the controller must reach close to it on every case and never lose more than a few percent on the way. The offline replay of those numbers: `spec_adapt_replay TABLE.tsv` (table of case, cutoff, tokens per window, ms per window from spec 520). Proof: python tools/pancake/proof_check.py <this spec> plus-spec-adapt <engine log>. NEEDS A REBUILT ENGINE. Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset, one variable per arm added on top of it, a base start every 2-3 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Stop pancake.service first. Written by the PC session (branch port/v0223-speed), NOT RUN. Owner policy (rule 14): a SINGLE-RUN SCREEN, no confirm design; a BAD or flat result is skipped, only a POSITIVE one goes further. Arms: base, plus-spec-adapt, base-late.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "edit",
+  "short",
+  "longdec32k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "proof": {
+  "plus-spec-adapt": [
+   "STRATA_SPEC_ADAPT=1: the DFlash2 draft cutoff"
+  ]
+ },
+ "arms": {
+  "warmup": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "base": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "plus-spec-adapt": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_SPEC_ADAPT": "1"
+   }
+  },
+  "base-late": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  }
+ }
+}

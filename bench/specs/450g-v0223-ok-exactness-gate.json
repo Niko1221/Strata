@@ -1,0 +1,23 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "lossy": false,
+ "cases": [
+  "short",
+  "edit"
+ ],
+ "reps": 1,
+ "note": "Exactness gate of the OK flags (PC session 2026-11-29): token-forcing quality gate of the OK build with both flags on (ok-all) against the plain upstream v0.2.23 binary (leads-test/plain-v0223, T-1673), run with tools/pancake/quality_gate.py. Both flags are exact by construction (prompt_tail_test, placement-only swaps); this is the check against plain.",
+ "arms": {
+  "plain": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/plain-v0223/strata"
+  },
+  "ok-all": {
+   "env": {
+    "STRATA_PROMPT_TAIL": "1",
+    "STRATA_PROMPT_TAIL_W": "64",
+    "STRATA_ADAPT_SWAPS_AUTO": "1"
+   },
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-ok/strata"
+  }
+ }
+}

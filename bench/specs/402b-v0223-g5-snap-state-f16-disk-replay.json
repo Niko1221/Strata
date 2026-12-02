@@ -1,0 +1,58 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Multi-turn replay of spec 402 (LEADS.md S6 compact stored blob, disk half; STRATA_SNAP_STATE_F16_DISK=1; LOSSY; TEST_LEDGER.md T-1709 INERT: the single-shot harness never wrote a disk image). Every arm runs with --conversation-cache-mib 256, so a parked 10-20K-token conversation does not stay in RAM and is written to the SSD tier ('spilled N tokens to the SSD tier ... on SSD N, X MiB') and read back when the conversation returns ('restored'). The plus arm must show the FP16 proof line, the same spill lines and a smaller 'on SSD ... MiB' total than base (about half of each checkpoint's 111-118 MiB GDN state); compare the restore ms and the prompt time of the turns that follow a spill. Lossy: the plus arm needs tools/pancake/quality_gate.py against base before it ships. The 256 MiB budget is the same in every arm, so base against plus is a clean pair. Run on the box (a replay, not abtest.py: abtest.py cases are independent single shots and left specs 440 and 402 INERT, TEST_LEDGER.md T-1701): python tools/pancake/replay_turns.py <this spec> --out bench/results/<day>-<name> (plan: replay.synthetic multiturn, 29 requests, about 3 min per arm plus the server start; --dry-run prints the plan and starts nothing). Each arm run prints PROOF lines: how many engine-log lines show its switch ran; a count of 0 means INERT for that arm, whatever the numbers say. Stop pancake.service first. Written by the PC session (branch port/v0223-leads-coder), NOT RUN.",
+ "lossy": true,
+ "cases": [
+  "short"
+ ],
+ "reps": 1,
+ "temperature": 1.0,
+ "top_p": 0.95,
+ "replay": {
+  "synthetic": "multiturn",
+  "reps": 1,
+  "arms": [
+   "base",
+   "plus-snap-state-f16-disk",
+   "base-m1"
+  ],
+  "proof": {
+   "base": [
+    "conversation cache: parked \\d+ tokens",
+    "conversation cache: spilled \\d+ tokens to the SSD tier",
+    "conversation cache: restored \\d+ tokens"
+   ],
+   "plus-snap-state-f16-disk": [
+    "conversation cache: parked \\d+ tokens",
+    "conversation cache: spilled \\d+ tokens to the SSD tier",
+    "conversation cache: restored \\d+ tokens",
+    "STRATA_SNAP_STATE_F16_DISK=1: conversation disk images store the GDN state as FP16"
+   ],
+   "base-m1": [
+    "conversation cache: parked \\d+ tokens",
+    "conversation cache: spilled \\d+ tokens to the SSD tier",
+    "conversation cache: restored \\d+ tokens"
+   ]
+  }
+ },
+ "arms": {
+  "base": {
+   "args": {
+    "--conversation-cache-mib": "256"
+   }
+  },
+  "plus-snap-state-f16-disk": {
+   "args": {
+    "--conversation-cache-mib": "256"
+   },
+   "env": {
+    "STRATA_SNAP_STATE_F16_DISK": "1"
+   }
+  },
+  "base-m1": {
+   "args": {
+    "--conversation-cache-mib": "256"
+   }
+  }
+ }
+}

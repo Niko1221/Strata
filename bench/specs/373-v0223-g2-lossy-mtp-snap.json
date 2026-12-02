@@ -1,0 +1,37 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Lead switches G2 part D. STRATA_SNAP_STATE_F16 (S6, LOSSY: a restored checkpoint's GDN state is read back through FP16 rounding; the v0.2.23 port does not shrink the stored size, so this measures quality and the restore only; an abtest case never restores a checkpoint, so run tools/pancake/replay_turns.py and quality_gate.py on the plus arm for the real verdict) and STRATA_MTP_BLOCK_VERIFY (S12: block verification of the MTP drafts, same output law; sampled requests only, needs STRATA_SPEC_PROB=1 in BOTH arms so the q lists exist, and drafting = mtp; sampled text differs run to run, read accept as well as tok/s). Screen (AGENTS.md flag testing protocol): base = the stock preset, one arm per flag added on top of it, a base start every 2 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads-g2; spec number provisional, renumber at merge), not run.",
+ "drift_check": true,
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long3k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-snap-state-f16": {
+   "env": {
+    "STRATA_SNAP_STATE_F16": "1"
+   }
+  },
+  "plus-mtp-spec-prob": {
+   "env": {
+    "STRATA_SPEC_PROB": "1"
+   },
+   "drafting": "mtp"
+  },
+  "plus-mtp-spec-prob-block-verify": {
+   "env": {
+    "STRATA_SPEC_PROB": "1",
+    "STRATA_MTP_BLOCK_VERIFY": "1"
+   },
+   "drafting": "mtp"
+  }
+ },
+ "temperature": 1.0,
+ "top_p": 0.95
+}

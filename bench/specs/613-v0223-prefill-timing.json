@@ -1,0 +1,37 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "drift_check": true,
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "long64k",
+  "long100k"
+ ],
+ "reps": 1,
+ "note": "PREFILL REGRESSION HUNT, where the time goes: the same binary with STRATA_PREFILL_TIMING=1 (the engine's per-phase GPU timeline line 'strata prefill timing: N tokens, GPU timeline ... hc read ... gdn ... qsa attn ... wait copy ... dequant ... gemm gate/up ...') and STRATA_HIPBLASLT_VERBOSE=1 (fallback shapes) and STRATA_HIPBLASLT_WARN_MISSING=1, with and without STRATA_PREFILL_RESTORE=2. The numbers of these arms are NOT speed results (timing events cost a little); the engine logs are the product: keep them and read the phase table for the cold 64K and 100K read. Cases long64k, long100k only. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-prefill-min 2000 --regime-pause 60 --out bench/results/<day>-<name>.jsonl (the cold-start prefill floor of specs 506b / 602: a start whose cold long64k prefill is under 2000 tok/s or whose pack loads under 0.8 GiB/s is paused and redone). SINGLE-RUN SCREEN (owner policy 2026-12-01): one start per arm, base / plus / base-late, judge the prompt rate of long64k and long100k and the decode of short and edit against the two bases around the arm; BAD or flat is skipped, only POSITIVE goes further. Binary: the box builds branch port/v0223-prefill (commands in MOD_PLAN.md, section Prefill regression hunt) into leads-test/build-prefill; every arm runs that one binary, base = no env, so the default path is the control. Stop pancake.service first. Written by the PC session, NOT RUN.",
+ "arms": {
+  "base": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata"
+  },
+  "timing": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata",
+   "env": {
+    "STRATA_PREFILL_TIMING": "1",
+    "STRATA_HIPBLASLT_VERBOSE": "1",
+    "STRATA_HIPBLASLT_WARN_MISSING": "1"
+   }
+  },
+  "timing-restore-2": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata",
+   "env": {
+    "STRATA_PREFILL_TIMING": "1",
+    "STRATA_HIPBLASLT_VERBOSE": "1",
+    "STRATA_HIPBLASLT_WARN_MISSING": "1",
+    "STRATA_PREFILL_RESTORE": "2"
+   }
+  },
+  "base-late": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata"
+  }
+ }
+}

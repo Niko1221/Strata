@@ -1,0 +1,40 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Lead switches G2 part B (decode-side, exact by construction or by host tests). STRATA_DECODE_ORDER_SMALL (S11: indexer key projection launched late; independent ops), STRATA_DECODE_COPY_BATCH (T7: hipMemcpyBatchAsync groups for the decode expert copies; needs a ROCm 10.2 (HIP 7.17) build, otherwise it prints that it stays off and the arm equals base; the SDK header of 10.2 has the prototype and ignores the attribute array), STRATA_MTP_HEAD_HOST (S13: the MTP head's experts in mapped host memory; needs the MTP head and drafting = mtp, so it has its own control arm). Screen (AGENTS.md flag testing protocol): base = the stock preset, one arm per flag added on top of it, a base start every 2 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads-g2; spec number provisional, renumber at merge), not run. [Rescreen run 2 (PC session 2026-11-29): arms decode-order-small and decode-copy-batch only, each in an early and a late slot with bases between (screen run 1 s371 had a slow first base start; the mtp arms are left out: mtp-drafting BAD, head-host postponed).]",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-decode-order-small": {
+   "env": {
+    "STRATA_DECODE_ORDER_SMALL": "1"
+   }
+  },
+  "plus-decode-copy-batch": {
+   "env": {
+    "STRATA_DECODE_COPY_BATCH": "1"
+   }
+  },
+  "base-m1": {},
+  "plus-decode-copy-batch-r": {
+   "env": {
+    "STRATA_DECODE_COPY_BATCH": "1"
+   }
+  },
+  "plus-decode-order-small-r": {
+   "env": {
+    "STRATA_DECODE_ORDER_SMALL": "1"
+   }
+  },
+  "base-late": {}
+ }
+}

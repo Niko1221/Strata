@@ -1,0 +1,28 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "LEADS.md Part Z3 E3: BUILD-vs-BUILD of the HIP sources with `-mllvm --amdgpu-unroll-threshold-local=600` (llama.cpp issue 20218: a W7900 (gfx1100) user reports the option removes large prompt-processing slowdowns across several models, a maintainer says the root cause is the compiler; third-party, one comment, [unverified] for our kernels). Build first, on the box, with the option of TEST_LEDGER.md T-1221: HF_TAG=unroll600 HF_EXTRA='-mllvm --amdgpu-unroll-threshold-local=600' HF_EXTRA_SCOPE=all sh tools/pancake/box_chains/hipflags-build.v1.sh, and the same script with HF_TAG=default and no HF_EXTRA for the base build (both from one commit and one compiler); then hipflags-probe.v1.sh to see that the compiler ACCEPTS the flag (flag names are unverified for LLVM 24) and hipflags-repeat.v1.sh for digest repeatability. Arm and base differ only in the executable. Read the prompt rate of edit and longdec64k first. Screen (AGENTS.md flag testing protocol): ONE variable, run 1, one rep, base before and base-late after, one warm-up start; the arm is judged against the mean of the two base starts and a start in the slow box state is discarded and redone. Run on the box when it is idle (stop pancake.service only with no client): ABTEST_PREREAD=2 python tools/pancake/abtest.py bench/specs/542-v0223-z3-hip-unroll-local-build.json --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-542-v0223-z3-hip-unroll-local-build.jsonl . Exact (no engine change, no output change): text may differ run to run (rule 6). Written by the survey session (branch port/v0223-engines-survey), NOT RUN.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "edit",
+  "longdec32k",
+  "longdec64k",
+  "short"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {
+   "exe": "/mnt/pancake/hipflags/build-default/strata"
+  },
+  "base": {
+   "exe": "/mnt/pancake/hipflags/build-default/strata"
+  },
+  "plus-unroll-local-600": {
+   "exe": "/mnt/pancake/hipflags/build-unroll600/strata"
+  },
+  "base-late": {
+   "exe": "/mnt/pancake/hipflags/build-default/strata"
+  }
+ }
+}

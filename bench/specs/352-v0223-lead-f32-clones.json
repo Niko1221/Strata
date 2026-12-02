@@ -1,0 +1,28 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Lead switches, part C (LOSSY f32 clones, LEADS.md Part U U2b): STRATA_SAMPLER_F32 and STRATA_ROUTER_F32, one arm each. Decode cases. A HIGH arm (>= 3% lossy) needs quality_gate.py PASS against plain v0.2.23 (the quality_gate not run yet) before it is anything but a note. Screen (AGENTS.md flag testing protocol): base = the stock preset, one arm per flag added on top of it, a base start every 2 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads), not run.",
+ "drift_check": true,
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-sampler-f32": {
+   "env": {
+    "STRATA_SAMPLER_F32": "1"
+   }
+  },
+  "plus-router-f32": {
+   "env": {
+    "STRATA_ROUTER_F32": "1"
+   }
+  }
+ }
+}

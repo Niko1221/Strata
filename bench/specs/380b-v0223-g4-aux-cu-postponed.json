@@ -1,0 +1,63 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Lead T17 (LEADS.md Part T), HIP only, exact (placement). STRATA_AUX_CU_RESERVE=n: the window stream is created without the lowest n of the card's CUs (hipExtStreamCreateWithCUMask), so aux kernels (copy stream, wait-flag kernels) never wait for a CU; STRATA_AUX_CU_MASK=hex: the copy and shared-expert streams are confined to those CUs. Check the engine log for 'STRATA_AUX_CU_RESERVE=' / 'STRATA_AUX_CU_MASK:' lines; the window runs as a graph and the mask may not survive capture (an arm equal to base then closes the lead). The 7900 XT has 84 CUs; reserve 4 costs about 5% of ALU time. Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset, one arm per flag added on top of it, a base start every 2 arms; a start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads-g4), not run. [Postponed-arm rescreen (PC session 2026-11-30, owner order): the four arms of spec 380 (muddy in T-1686). Each arm in an early and a late slot, bases between.]",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-aux-cu-reserve4": {
+   "env": {
+    "STRATA_AUX_CU_RESERVE": "4"
+   }
+  },
+  "plus-aux-cu-reserve8": {
+   "env": {
+    "STRATA_AUX_CU_RESERVE": "8"
+   }
+  },
+  "base-m1": {},
+  "plus-aux-cu-mask-ff": {
+   "env": {
+    "STRATA_AUX_CU_MASK": "ff"
+   }
+  },
+  "plus-aux-cu-mask-ffff": {
+   "env": {
+    "STRATA_AUX_CU_MASK": "ffff"
+   }
+  },
+  "base-m2": {},
+  "plus-aux-cu-mask-ffff-r": {
+   "env": {
+    "STRATA_AUX_CU_MASK": "ffff"
+   }
+  },
+  "plus-aux-cu-mask-ff-r": {
+   "env": {
+    "STRATA_AUX_CU_MASK": "ff"
+   }
+  },
+  "base-n2": {},
+  "plus-aux-cu-reserve8-r": {
+   "env": {
+    "STRATA_AUX_CU_RESERVE": "8"
+   }
+  },
+  "plus-aux-cu-reserve4-r": {
+   "env": {
+    "STRATA_AUX_CU_RESERVE": "4"
+   }
+  },
+  "base-n1": {},
+  "base-late": {}
+ }
+}

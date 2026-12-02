@@ -1,0 +1,29 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "STRATA_IQ_SILU_VEXP=1: silu(gate) * up of the AVX2 i-quant gate/up rows (CPU expert path, every format) uses a vector exp (degree-7 polynomial, round-to-nearest range reduction) eight rows at a time instead of one scalar std::exp per row and token. NOT BITWISE: max relative error 1.8e-7 against the exact silu on a 213,139-point grid and 2.1e-7 end to end on IQ2_XS rows (TEST_LEDGER.md T-1774, bound 4e-7 checked in iq_avx2_parity); LOSSY-SMALL: the arm needs quality_gate.py (token forcing) before it can ship, and tools/pancake/task_gate.py for a close result. Expected gain: the scalar exp is ~30 cycles per output against ~600 cycles of row work per row pair, so at most a few percent of the pool's compute and nothing while the pool is DRAM-bound (LEADS.md Z6). Screen: one run, arms warmup, base, plus, base-late; judge against the mean of the two base starts. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-prefill-min 2000 --out bench/results/<day>-<name>.jsonl. Proof: proof_check.py on the engine log ('strata cpu: gate/up rows: vectorised silu exp on'). Written by the PC session (branch port/v0223-cpukern), NOT RUN.",
+ "drift_check": true,
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "longdec32k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "proof": {
+  "plus-silu-vexp": [
+   "strata cpu: gate/up rows: vectorised silu exp on"
+  ]
+ },
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-silu-vexp": {
+   "env": {
+    "STRATA_IQ_SILU_VEXP": "1"
+   }
+  },
+  "base-late": {}
+ }
+}

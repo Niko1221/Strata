@@ -1,0 +1,45 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "lossy": false,
+ "cases": [
+  "short",
+  "edit",
+  "long3k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {
+   "drafting": "mtp"
+  },
+  "base": {
+   "drafting": "mtp"
+  },
+  "plus-mtp-slots256": {
+   "env": {
+    "STRATA_MTP_SLOTS": "256"
+   },
+   "drafting": "mtp"
+  },
+  "plus-mtp-slots128": {
+   "env": {
+    "STRATA_MTP_SLOTS": "128"
+   },
+   "drafting": "mtp"
+  },
+  "base-m1": {
+   "drafting": "mtp"
+  },
+  "plus-mtp-slots64": {
+   "env": {
+    "STRATA_MTP_SLOTS": "64"
+   },
+   "drafting": "mtp"
+  },
+  "base-late": {
+   "drafting": "mtp"
+  }
+ },
+ "note": "LEADS.md Part Q3, ported to v0.2.23's MtpDrafter (TEST_LEDGER.md T-1620, T-1621): STRATA_MTP_SLOTS=<n> keeps only n of the drafter layer's 512 experts in VRAM (256 = half the block, 128, 64), the others are read exactly from a pinned host copy by address, rank 0-1 misses are installed into slots after each finished round (CLOCK). EXACT: a miss reads the same bytes a slot would hold (host test mtp_slots_test, kernel parity s2_expert_grouped_parity). The VRAM freed is only worth something if the expert cache then takes it (the cache is sized after the drafter loads: read the engine log 'draft layer loaded ... experts' and the cache slot count against the base), and the zero-copy misses cost PCIe reads in the drafter: read decode tok/s AND the final 'strata mtp slots (final)' line (hit rate, installs) and the MTP accept rate. NOT run end to end ever (needs the MTP pack and the card). Screen (AGENTS.md flag testing protocol): base = the v0.2.23 stock preset, one arm per flag added on top of it, a base start after every 2 arms; a start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads-g5), NOT RUN, NOT MEASURED. Stop pancake.service first. [PC session 2026-11-29: case long3k added as the slow-start canary (cold prefill about 980 tok/s fast, 730 slow); specs with only short / edit had no regime floor.] [401b (PC session 2026-11-30): spec 401 ran with the stock DFlash2 drafter, so STRATA_MTP_SLOTS was INERT (no MTP drafter in the engine log, T-1694); here every arm and every base start sets drafting = mtp, so the base is the MTP drafter with all its experts.]",
+ "prefill": true,
+ "drift_check": true
+}

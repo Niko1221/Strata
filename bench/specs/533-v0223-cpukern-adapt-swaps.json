@@ -1,0 +1,18 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Miss-reduction screen (the CPU pool is DRAM-bound, so fewer misses is the lever, LEADS.md Z7-Z12): the adaptive expert tier's swap budget per round, with flags that exist in this tree. --adapt-swaps N (generate.cpp, the port preset runs 32), STRATA_ADAPT_SWAPS_AUTO=1 (the online budget may grow to 192, generate.cpp near the exchange-buffer reserve, MOD_PLAN item 53). Arms: plus-adapt-swaps-32 (the port preset's value on the stock config), plus-adapt-swaps-64, plus-adapt-swaps-auto (--adapt-swaps 32 with STRATA_ADAPT_SWAPS_AUTO=1). Fork evidence that the tier is swap-rate-bound (svgop/Strata F-465, another CPU and model: [measured, other box]); our own earlier tests were on the 5700G / PCIe 3.0 box (T-199: 160 and 320 swaps with --pcie-frac 0 about +1%, no verdict on the 5950X / PCIe 4.0 box). Whether the adaptive tier is active in the stock config is NOT verified: if the engine log shows no adaptive-tier line in the plus arms, the arms are inert (spec_lint cannot see that); add --adapt-every 1 --adapt-async 1 as the preset does and re-run. Read the hit share per window with STRATA_DECODE_TIMING=1 (per-request line: CPU experts, entries, hits, swaps). Exact (routing and the arithmetic are unchanged; only which experts are resident). Screen: one run, judge each plus arm against the mean of the two base starts. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-prefill-min 2000 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-cpukern), NOT RUN.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": ["short", "edit", "longdec32k", "longdec64k"],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-adapt-swaps-32": {"args": {"--adapt-swaps": "32"}},
+  "plus-adapt-swaps-64": {"args": {"--adapt-swaps": "64"}},
+  "base-m1": {},
+  "plus-adapt-swaps-auto": {"args": {"--adapt-swaps": "32"}, "env": {"STRATA_ADAPT_SWAPS_AUTO": "1"}},
+  "base-late": {}
+ }
+}

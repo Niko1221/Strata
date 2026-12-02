@@ -1,0 +1,61 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "LEADS.md Part Z2 S6 rank 5: hybrid MTP-prefixed DFlash2 (dys0re/strata-dcu a6b66f290e, `--dflash-mtp-prefix N`: the MTP proposes a short prefix, the real embeddings of the prefix tokens replace the mask rows of DFlash2's block at the same positions, the selector fixes those ids and picks the rest, the target verifies the whole window). The fork's own numbers say it was SLOWER than both drafters on its card (23.8 / 27.9 / 35.3 tok/s against MTP 31.6 / 38.9 / 40.3 and DFlash2 29.9 / 33.2 / 43.6, English / Chinese / code; not the same binary, no significance claimed). This spec is the OFFLINE ANALYSIS before any code: the same cases under drafting=mtp and drafting=dflash2 (and the default, auto), with STRATA_SPEC_TRACE writing one line per decode round (position, window rows, drafts accepted, lookup flag, ms), so that tools/pancake/spec_trace_report.py can say per case which drafter accepts more at each draft position and what a prefix of one and a tail of the other would give: `spec_trace_report.py stats /home/dan/auto-runs/spec524-*.trace` and `spec_trace_report.py hybrid spec524-mtp.trace spec524-dflash2.trace` per case (run the cases one at a time, or split the files at the `# request` lines). The hybrid is worth coding only if its headroom is at least 0.1 token a round on a case AND the MTP is faster per round than DFlash2 there; the joint window costs at least the dearer drafter. Lossless (no engine change in this spec); STRATA_DECODE_TIMING=1 as in the other DFlash2 specs. Owner policy (rule 14): a SINGLE-RUN SCREEN, no confirm design. Proof: the trace files hold `# request prompt N df2 D spec S` lines. Screen (AGENTS.md flag testing protocol): arms base, plus-drafting-mtp, plus-drafting-dflash2, base-late. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Stop pancake.service first. Written by the PC session (branch port/v0223-speed), NOT RUN.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "edit",
+  "longdec32k",
+  "longdec64k",
+  "short"
+ ],
+ "reps": 1,
+ "proof": {
+  "base": [
+   "# request prompt \\d+ df2 [01] spec \\d+"
+  ],
+  "plus-drafting-mtp": [
+   "# request prompt \\d+ df2 [01] spec \\d+"
+  ],
+  "plus-drafting-dflash2": [
+   "# request prompt \\d+ df2 [01] spec \\d+"
+  ],
+  "base-late": [
+   "# request prompt \\d+ df2 [01] spec \\d+"
+  ]
+ },
+ "arms": {
+  "warmup": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "base": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_SPEC_TRACE": "/home/dan/auto-runs/spec524-base.trace"
+   }
+  },
+  "plus-drafting-mtp": {
+   "drafting": "mtp",
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_SPEC_TRACE": "/home/dan/auto-runs/spec524-mtp.trace"
+   }
+  },
+  "plus-drafting-dflash2": {
+   "drafting": "dflash2",
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_SPEC_TRACE": "/home/dan/auto-runs/spec524-dflash2.trace"
+   }
+  },
+  "base-late": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_SPEC_TRACE": "/home/dan/auto-runs/spec524-base-late.trace"
+   }
+  }
+ }
+}
