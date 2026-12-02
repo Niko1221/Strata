@@ -1032,7 +1032,6 @@ bool Ling32Engine::init(GpuModel& model, const EngineOptions& o, std::string& er
         off(opt.pdl, "--pdl");
         off(opt.mla_expanded, "--mla-prefill expanded");
         off(opt.fuse_experts, "--fuse-experts");
-        opt.s8_packed = false;
         if (opt.tc_min_n > 0 || opt.tc_moe_min_n > 0) { std::fprintf(stderr, "ling32: --tc / --tc-moe (tensor cores) are not available on SYCL yet, using the float kernels\n"); opt.tc_min_n = 0; opt.tc_moe_min_n = 0; }
         if (opt.mla_kernel > 0 || opt.mla_prefill_kernel > 0) { std::fprintf(stderr, "ling32: --mla-kernel is not available on SYCL yet, using the original MLA kernel\n"); opt.mla_kernel = 0; opt.mla_prefill_kernel = 0; }
         opt.fuse_router = false;   // router_fused_ok() decides per shape; the unfused kernels first

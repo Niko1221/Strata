@@ -1,6 +1,6 @@
 // src/ling32/sycl/ling32_sy_k_trunk.cpp - the trunk kernels of ling32_kernels.cu on SYCL: Q8_1 / FWHT activation quantisers, the S_K GEMV (4 / 5 / 6 / 8-bit, Q8 or float activations),
 // float GEMV (routers), RMSNorm, S8_K embedding.  Same work split and summation order as the CUDA kernels (one warp = one weight row, 16 weights per lane-step, xor-butterfly sum).
-// Not here (stubs stay in ling32_sy_todo.cpp): the packed-S8 decode GEMV (repack_s8 / gemv_s8p*, the engine switches opt.s8_packed off on SYCL) and gemm_sk_tc (forwarded to the float GEMV).
+// Not here (stubs stay in ling32_sy_todo.cpp): gemv_s8p (batched packed GEMV; the engine does not call it); gemm_sk_tc is forwarded to the float GEMV.
 #include "ling32_sy.hpp"
 
 #include <cstdio>
@@ -174,6 +174,59 @@ void embed_s8k(const uint8_t* W, int D, const int* ids, int N, float* x, cudaStr
             const float Dh = sy::h2f(static_cast<uint16_t>(blk[0] | (blk[1] << 8)));
             const float eff = Dh * sy::kDiv255.v[blk[2 + ((i & 255) >> 6)]];
             x[static_cast<size_t>(b.bid()) * D + i] = static_cast<float>(static_cast<int8_t>(blk[6 + (i & 255)])) * eff;
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------------------------- packed S8_K (single-token decode, float activations)
+// repack_s8 turns the superblock layout (262 B, payload at odd 2-byte offsets) into q int8 [rows][K] (aligned rows) and eff = D * (u / 255) fp32 [rows][K / 64]; gemv_s8p1 then reads 8 weights of a lane
+// as one aligned 8-byte word.  Same arithmetic per lane as row_dot (float activation): s = sum_j q_j x_j in order, acc += eff * s per superblock, then the xor butterfly: bit-identical to gemv_sk.
+void repack_s8(const uint8_t* W, int rows, int K, int8_t* q, float* sc, cudaStream_t s) {
+    const int nsb = K >> 8;
+    const size_t total = static_cast<size_t>(rows) * nsb * 4;
+    sy::launch(s, 4096, 256, 0, [=](sy::Blk b, char*) {
+        for (size_t i = static_cast<size_t>(b.bid()) * b.bdim() + b.tid(); i < total; i += static_cast<size_t>(b.nblk()) * b.bdim()) {
+            const size_t g = i & 3, sbi = i >> 2;
+            const uint8_t* blk = W + sbi * 262;
+            const float Dh = sy::h2f(static_cast<uint16_t>(blk[0] | (blk[1] << 8)));
+            const size_t row = sbi / nsb, sb = sbi % nsb;
+            sc[row * (K >> 6) + sb * 4 + g] = Dh * sy::kDiv255.v[blk[2 + g]];
+            int8_t* dst = q + row * K + sb * 256 + g * 64;
+            for (int j = 0; j < 64; ++j) dst[j] = static_cast<int8_t>(blk[6 + g * 64 + j]);
+        }
+    });
+}
+
+void gemv_s8p1(const int8_t* q, const float* ep, int rows, int K, const float* x, float* out, bool accumulate, cudaStream_t s) {
+    const int gx = (rows + 3) / 4;
+    sy::launch(s, gx, 128, 0, [=](sy::Blk b, char*) {
+        const int row = b.bid() * 4 + b.warp();
+        if (row >= rows) return;
+        const int lane = b.lane(), nsb = K >> 8;
+        const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+        const int8_t* qr = q + static_cast<size_t>(row) * K;
+        const float* er = ep + static_cast<size_t>(row) * (K >> 6);
+        float acc = 0.0f;
+#pragma unroll 2
+        for (int sb = 0; sb < nsb; ++sb) {
+            const float eff = er[sb * 4 + g];
+            const sycl::vec<uint32_t, 2> w = *reinterpret_cast<const sycl::vec<uint32_t, 2>*>(qr + sb * 256 + idx0);
+            const sycl::vec<float, 4> xa = *reinterpret_cast<const sycl::vec<float, 4>*>(x + sb * 256 + idx0);
+            const sycl::vec<float, 4> xb = *reinterpret_cast<const sycl::vec<float, 4>*>(x + sb * 256 + idx0 + 4);
+            const float xs[8] = {xa[0], xa[1], xa[2], xa[3], xb[0], xb[1], xb[2], xb[3]};
+            const uint32_t ww[2] = {w[0], w[1]};
+            float sacc = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t byte = (ww[j >> 2] >> (8 * (j & 3))) & 0xFFu;
+                sacc += static_cast<float>(static_cast<int8_t>(byte)) * xs[j];
+            }
+            acc += eff * sacc;
+        }
+        for (int off = 16; off >= 1; off >>= 1) acc += b.shfl_xor(acc, off);
+        if (lane == 0) {
+            float* o = out + row;
+            *o = accumulate ? *o + acc : acc;
         }
     });
 }

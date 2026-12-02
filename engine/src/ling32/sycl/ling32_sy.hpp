@@ -96,8 +96,10 @@ inline uint16_t f2h(float f) { return sycl::bit_cast<uint16_t>(static_cast<sycl:
 template <int CODE>
 inline void load_w8(const uint8_t* pl, int idx0, uint32_t w[2]) {
     if (CODE == 8) {
-        w[0] = pl[idx0] | (pl[idx0 + 1] << 8) | (pl[idx0 + 2] << 16) | (static_cast<uint32_t>(pl[idx0 + 3]) << 24);
-        w[1] = pl[idx0 + 4] | (pl[idx0 + 5] << 8) | (pl[idx0 + 6] << 16) | (static_cast<uint32_t>(pl[idx0 + 7]) << 24);
+        // the payload starts 6 bytes into a superblock of an even size: 2-byte aligned, so four 16-bit loads instead of eight byte loads (same little-endian words)
+        const uint16_t* p = reinterpret_cast<const uint16_t*>(pl + idx0);
+        w[0] = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 16);
+        w[1] = static_cast<uint32_t>(p[2]) | (static_cast<uint32_t>(p[3]) << 16);
         return;
     }
     if (CODE == 2 || CODE == 3) {
@@ -115,7 +117,9 @@ inline void load_w8(const uint8_t* pl, int idx0, uint32_t w[2]) {
         return;
     }
     const int nb = idx0 >> 1;
-    const uint32_t b0 = pl[nb], b1 = pl[nb + 1], b2 = pl[nb + 2], b3 = pl[nb + 3];
+    const uint16_t* pn = reinterpret_cast<const uint16_t*>(pl + nb);
+    const uint32_t n01 = pn[0], n23 = pn[1];
+    const uint32_t b0 = n01 & 0xFFu, b1 = n01 >> 8, b2 = n23 & 0xFFu, b3 = n23 >> 8;
     uint32_t a = (b0 & 0xFu) | ((b0 >> 4) << 8) | ((b1 & 0xFu) << 16) | ((b1 >> 4) << 24);
     uint32_t b = (b2 & 0xFu) | ((b2 >> 4) << 8) | ((b3 & 0xFu) << 16) | ((b3 >> 4) << 24);
     if (CODE == 5) {

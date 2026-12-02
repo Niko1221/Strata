@@ -44,10 +44,30 @@ double time_ms(int reps, const std::function<void()>& fn) {
     cudaDeviceSynchronize();
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / reps;
 }
+
 double g_total_ms = 0;
 void row(const char* what, double ms, double bytes, double mult) {
     std::printf("  %-52s %8.3f ms  %6.1f GB/s   x%-3.0f = %7.2f ms\n", what, ms, bytes > 0 ? bytes / (ms * 1e6) : 0.0, mult, ms * mult);
     g_total_ms += ms * mult;
+}
+
+// trunk GEMV as the engine runs it by default (float activations, N = 1): the superblock kernel and the packed copy (repack at load, aligned 8-byte loads); the total counts the packed one
+double gemv_rows(const char* name, uint8_t* W, int rows, int K, const float* xin, float* yout, bool acc) {
+    char buf[96];
+    const double bytes = static_cast<double>(rows) * (K / 256) * 262;
+    std::snprintf(buf, sizeof buf, "gemv_sk S8 %s float act", name);
+    const double a = time_ms(50, [&] { strata::ling32::gpu::gemv_sk(W, 8, rows, K, xin, false, 1, yout, rows, acc, 0); });
+    std::printf("  %-52s %8.3f ms  %6.1f GB/s\n", buf, a, bytes / (a * 1e6));
+    int8_t* q = dalloc<int8_t>(static_cast<size_t>(rows) * K);
+    float* ep = dalloc<float>(static_cast<size_t>(rows) * (K / 64));
+    strata::ling32::gpu::repack_s8(W, rows, K, q, ep, 0);
+    cudaDeviceSynchronize();
+    std::snprintf(buf, sizeof buf, "gemv_s8p1 packed %s", name);
+    const double t = time_ms(50, [&] { strata::ling32::gpu::gemv_s8p1(q, ep, rows, K, xin, yout, acc, 0); });
+    row(buf, t, static_cast<double>(rows) * K + static_cast<double>(rows) * (K / 64) * 4, 1);
+    cudaFree(q);
+    cudaFree(ep);
+    return t;
 }
 }  // namespace
 
@@ -82,10 +102,10 @@ int main(int argc, char** argv) {
         float* kout = dalloc<float>(C);
         row("rmsnorm [2560]", time_ms(200, [&] { rmsnorm(x, gamma, 1e-6f, x2, 1, D, 0); }), 0, 2);
         row("quant_q8 (FWHT off) [2560]", time_ms(200, [&] { quant_q8(x, xq, 1, D, false, 0); }), 0, 2);
-        row("gemv_sk S8 qkvfg [20480 x 2560] Q8 act", time_ms(50, [&] { gemv_sk(Wqkvfg, TC, 5 * C, D, xq, true, 1, y, 5 * C, false, 0); }), 5.0 * C * (D / 256) * sb(TC), 1);
+        gemv_rows("qkvfg [20480 x 2560]", Wqkvfg, 5 * C, D, x, y, false);
         row("kda_step_fused (32 heads, hd 128)", time_ms(50, [&] { kda_step_fused(S, proj, 5 * C, qw, kw, vw, hist, beta, alog, dtb, onorm, -5.0f, 1e-6f, kout, 1, H, hd, 0, nullptr, nullptr, 0, bproj, x, D); }),
             static_cast<double>(H) * hd * hd * 8, 1);
-        row("gemv_sk S8 o [2560 x 4096] Q8 act", time_ms(50, [&] { gemv_sk(Wo, TC, D, C, xq, true, 1, y, D, true, 0); }), static_cast<double>(D) * (C / 256) * sb(TC), 1);
+        gemv_rows("o [2560 x 4096]", Wo, D, C, kout, y, true);
         std::printf("  KDA layer total %.2f ms\n", g_total_ms);
     }
     const double kda_ms = g_total_ms;
@@ -110,14 +130,15 @@ int main(int argc, char** argv) {
         }
         float *qabs = dalloc<float>(static_cast<size_t>(H) * kvl), *cx = dalloc<float>(static_cast<size_t>(H) * kvl), *gate = drand<float>(H, -1.f, 1.f), *av = dalloc<float>(H * 128);
         float* gp = drand<float>(static_cast<size_t>(H) * D, -0.1f, 0.1f);
-        row("gemv_sk S8 q [6144 x 2560]", time_ms(50, [&] { gemv_sk(Wq, TC, H * (nope + rope), D, xq, true, 1, y, H * (nope + rope), false, 0); }), 6144.0 * (D / 256) * sb(TC), 1);
-        row("gemv_sk S8 kv_a [576 x 2560]", time_ms(100, [&] { gemv_sk(Wkva, TC, kvl + rope, D, xq, true, 1, y, kvl + rope, false, 0); }), 576.0 * (D / 256) * sb(TC), 1);
+        float* av_big = drand<float>(H * 128, -1.f, 1.f);
+        gemv_rows("q [6144 x 2560]", Wq, H * (nope + rope), D, x, y, false);
+        gemv_rows("kv_a [576 x 2560]", Wkva, kvl + rope, D, x, y, false);
         row("gemv_f32 g_proj [32 x 2560]", time_ms(100, [&] { gemv_f32(gp, H, D, x, 1, y, 0); }), 0, 1);
         row("mla_prep", time_ms(100, [&] { mla_prep(q, ckv, kvl + rope, ln, cache, d_pos, 1, H, nope, rope, kvl, 6.0e6, 1e-6f, LatentFmt::F32, ctx + 8, 0, 0, false, 0); }), 0, 1);
         row("mla_qabs", time_ms(50, [&] { mla_qabs(q, wk, qabs, 1, H, nope, rope, kvl, 0); }), static_cast<double>(H) * nope * kvl * 2, 1);
         row("mla_attn (original kernel)", time_ms(20, [&] { mla_attn(qabs, q, cache, d_pos, cx, 1, H, nope, rope, kvl, 0.07f, true, 0); }), static_cast<double>(ctx) * (kvl + rope) * 4, 1);
         row("mla_out", time_ms(50, [&] { mla_out(cx, wv, gate, av, 1, H, 128, kvl, 0); }), static_cast<double>(H) * 128 * kvl * 2, 1);
-        row("gemv_sk S8 dense [2560 x 4096]", time_ms(50, [&] { gemv_sk(Wd, TC, D, H * 128, xq, true, 1, y, D, true, 0); }), static_cast<double>(D) * (4096 / 256) * sb(TC), 1);
+        gemv_rows("dense [2560 x 4096]", Wd, D, H * 128, av_big, y, true);
         std::printf("  MLA layer total %.2f ms\n", g_total_ms);
     }
     const double mla_ms = g_total_ms;
@@ -180,7 +201,7 @@ int main(int argc, char** argv) {
         uint8_t* Wh = dsk(V, D, TC);
         Q8Blk* hq = dalloc<Q8Blk>(D / 64);
         float* logits = dalloc<float>(V);
-        row("gemv_sk S8 lm_head [157184 x 2560] float act", time_ms(10, [&] { gemv_sk(Wh, TC, V, D, x, false, 1, logits, V, false, 0); }), static_cast<double>(V) * (D / 256) * sb(TC), 1);
+        gemv_rows("lm_head [157184 x 2560]", Wh, V, D, x, logits, false);
         (void)hq;
     }
     const double head_ms = g_total_ms;
