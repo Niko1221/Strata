@@ -1608,6 +1608,12 @@ bool Ling32Engine::spec_calibrate(std::string& err) {
         if (!ok) { I.m_force_k = -1; return false; }
     }
     I.m_force_k = -1;
+    if (provider_ && I.sB >= 3) {   // tier store: the synthetic request's cycles hit a large pool and are flat in the rows; the real growth per extra row is read from the calibration's own endpoints
+        const char* ef = std::getenv("STRATA_L32_MTP_FLOOR");   // (row 2 and the last row, which still miss), and a row in between is not priced below that line; =0 switches it off
+        const int top = I.sB + 1;
+        if (!(ef && ef[0] == '0') && I.m_ms[2] > 0 && I.m_ms[top] > I.m_ms[2])
+            for (int r = 3; r < top; ++r) I.m_ms[r] = std::max(I.m_ms[r], I.m_ms[2] + (I.m_ms[top] - I.m_ms[2]) * (r - 2) / (top - 2));
+    }
     if (!plain_measure(err)) return false;
     // the growth of a verify with the context: N rows at a small and at a large position (zeroed caches: cost only), ms per cached position
     for (int n = 0; n < 10; ++n) I.m_slope[n] = 0.0;
