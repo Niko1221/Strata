@@ -341,6 +341,11 @@ struct Engine {
     std::vector<mtl::Buffer> cacheh;    // the same rows as halves: hi rows then lo rows, row stride 576 (the matrix-unit prefill attention)
     mtl::Buffer qhb, qlb;               // query halves of a chunk
     bool mla_mpp = true;                // prefill attention on the matrix unit (hi / lo halves)
+    bool mla_exp = true;                // expanded-form MLA prefill attention (per-head keys / values projected once per chunk) while pos0 + N <= exp_cap
+    int exp_cap_opt = 32768;            // keys the expanded workspace holds (the workspace is 4 planes of [H][cap][128] halves)
+    int exp_cap = 0;                    // the effective cap (0: the expanded form is off)
+    mtl::Buffer ex_kh, ex_kl, ex_vh, ex_vl, qeh, qel;
+    std::map<size_t, std::pair<mtl::Buffer, mtl::Buffer>> exp_w;   // fp16 x 256 copies of wk_b / wv_b, by the arena offset of wk_b
     size_t cache_rows() const { return size_t((max_ctx + 64 + 7) / 8 * 8); }
     std::vector<size_t> s_off, h_off;   // per layer state offsets
     Ref posr{nullptr, 0};               // MLA position buffer override (the MTP layer uses its own); null: `pos`
@@ -374,6 +379,8 @@ struct Engine {
                  c.H * c.hd, c.kv_lora, c.nope, c.rope, c.vhead);
         s += fmt("#define L32_E %d\n#define L32_TOPK %d\n#define L32_I %d\n#define L32_NGROUP %d\n#define L32_TOPKG %d\n", c.n_exp, c.top_k, c.I_moe, c.n_group, c.topk_group);
         s += fmt("#define L32_EPS %.9ef\n#define L32_KDA_LB %.9ef\n#define L32_SCALE %.9ef\n", c.eps, c.kda_lower_bound, c.routed_scale);
+        if (const char* tm = std::getenv("L32_COMB_PROBE")) s += fmt("#define COMB_PROBE %d\n", std::atoi(tm));   // timing probe of moe_combine_norm / add_rmsnorm (wrong results)
+        if (const char* tm = std::getenv("L32_ROUTE_PROBE")) s += fmt("#define ROUTE_PROBE %d\n", std::atoi(tm));   // timing probe of the router kernel (wrong results)
         if (const char* tm = std::getenv("L32_MPP_TS")) s += fmt("#define MLA_MPP_TS %d\n", std::atoi(tm));   // experiments: fp16 products of the prefill attention (scores / values)
         if (const char* tm = std::getenv("L32_MPP_TP")) s += fmt("#define MLA_MPP_TP %d\n", std::atoi(tm));
         if (const char* kb = std::getenv("L32_MPP_KB")) s += fmt("#define MLA_MPP_KB %d\n", std::atoi(kb));   // keys per block of the matrix-unit prefill attention (experiments)
@@ -437,6 +444,15 @@ struct Engine {
         s_off.assign(c.n_layers, 0); h_off.assign(c.n_layers, 0);
         cache.assign(c.n_layers, mtl::Buffer{});
         cacheh.assign(c.n_layers, mtl::Buffer{});
+        exp_cap = 0;
+        if (mla_exp && mla_mpp && c.H == 32 && c.nope == 128 && c.vhead == 128 && c.rope == 64 && c.kv_lora == 512) {
+            exp_cap = std::min(exp_cap_opt, int(cache_rows()) - 64) / 64 * 64;   // the projection reads cache rows up to cap + 63
+            if (exp_cap >= 128) {
+                const size_t pl = size_t(c.H) * size_t(exp_cap) * 128 * 2, NR = (size_t(N) + 63) / 64 * 64;
+                ex_kh = cx.alloc(pl); ex_kl = cx.alloc(pl); ex_vh = cx.alloc(pl); ex_vl = cx.alloc(pl);
+                qeh = cx.alloc(size_t(c.H) * NR * (c.nope + c.rope) * 2); qel = cx.alloc(size_t(c.H) * NR * (c.nope + c.rope) * 2);
+            } else exp_cap = 0;
+        }
         if (mla_mpp) { qhb = cx.alloc(size_t(N) * c.H * c.mla_latent_vals() * 2); qlb = cx.alloc(size_t(N) * c.H * c.mla_latent_vals() * 2); }
         int k = 0;
         for (int il = 0; il < c.n_layers; ++il) {
@@ -450,7 +466,7 @@ struct Engine {
     void warm(bool with_mtp) {
         std::vector<std::string> names = {"gemv_f32", "rmsnorm", "embed_s8k", "fwht128_rows", "swiglu_k", "kda_step_fused", "kda_prep", "kda_hist", "kda_chunk_pre", "kda_chunk_seq", "mla_prep_cache", "mla_prep_q",
                                           "mla_qabs", "mla_attn_mma", "mla_attn_part2", "mla_attn_part4", "mla_attn_combine", "mla_out2", "alflb_route2", "moe_gu", "moe_act", "moe_dn", "moe_combine_norm", "add_rmsnorm", "copy_u32",
-                                          "x_to_half", "moe_plan", "moe_gather", "moe_act_rows", "gemv_f32_nt", "gemv_f32_mm", "mla_q_halves", "mla_attn_mpp", "mla_attn_mpps", "alflb_route2x", "mla_attn_mmah", "mla_attn_mma4", "kda_chunk_seq", "kda_chunk_seq_mma", "embed_override"};
+                                          "x_to_half", "moe_plan", "moe_gather", "moe_act_rows", "gemv_f32_nt", "gemv_f32_mm", "mla_q_halves", "mla_attn_mpp", "mla_attn_mpps", "mla_q_halves_e", "mla_proj_kv", "mla_attn_exp", "bf16_to_f16s", "alflb_route2x", "mla_attn_mmah", "mla_attn_mma4", "kda_chunk_seq", "kda_chunk_seq_mma", "embed_override"};
         for (int code : {4, 5, 6, 8}) {
             for (int nt : {1, 4, 16}) names.push_back(fmt("gemv_sk_%d_%d", code, nt));
             names.push_back(fmt("mm_dense_%d_2", code));
@@ -486,6 +502,8 @@ struct Engine {
         Engine& E;
         bool nb_next = false;   // the next dispatch needs no barrier before it (independent of everything since the last barrier)
         void add(const std::string& kernel, std::vector<mtl::Arg> args, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t tgx) {
+            static const std::string skip = std::getenv("L32_SKIP_DISP") ? std::getenv("L32_SKIP_DISP") : "";   // TIMING EXPERIMENT ONLY (results are wrong): ",name1,name2," drops these dispatches from the tape
+            if (!skip.empty() && skip.find("," + kernel + ",") != std::string::npos) { nb_next = false; return; }
             mtl::Dispatch d;
             d.p = &E.P(kernel);
             d.args = std::move(args);
@@ -555,8 +573,24 @@ struct Engine {
         }
         gemv(t, K.o, R(ko), N, R(dlt), D, false);
     }
+    // the bf16 projection weights of one MLA layer as fp16 x 256 (exact), once
+    void convert_mla_exp(const MlaW& M) {
+        if (exp_cap <= 0 || exp_w.count(M.wk_b)) return;
+        const size_t n = size_t(c.H) * 128 * c.kv_lora;
+        auto& pr = exp_w[M.wk_b];
+        pr.first = cx.alloc(n * 2); pr.second = cx.alloc(n * 2);
+        std::vector<mtl::Dispatch> ds;
+        Tape t{ds, *this};
+        t.add("bf16_to_f16s", {B(ar(M.wk_b)), B(R(pr.first)), I(int(n))}, uint32_t((n + 255) / 256), 1, 1, 256);
+        t.add("bf16_to_f16s", {B(ar(M.wv_b)), B(R(pr.second)), I(int(n))}, uint32_t((n + 255) / 256), 1, 1, 256);
+        cx.run_graph(ds);
+    }
     void mla_block(Tape& t, const MlaW& M, const mtl::Buffer& cacheb, const mtl::Buffer& cachehb, int N) {
         const int H = c.H, W = c.mla_latent_vals();
+        const bool use_exp = exp_cap > 0 && N >= 32 && N > 16;
+        if (use_exp) convert_mla_exp(M);
+        const int absmin = use_exp ? exp_cap : -1;   // the absorbed kernels exit when pos0 + N <= absmin (the expanded ones handle that regime)
+        const Ref posref = posr.b ? posr : R(pos);
         gemv(t, M.q, R(h), N, R(q), c.mla_q_dim(), false);
         NB(t, N);
         gemv(t, M.kva, R(h), N, R(ckv), W, false);
@@ -567,7 +601,7 @@ struct Engine {
         NB(t, N);
         t.add("mla_prep_q", {B(R(q)), B(R(rope_tab)), B(posr.b ? posr : R(pos))}, N, H, 1, 32);
         NB(t, N);
-        t.add("mla_qabs", {B(R(q)), B(ar(M.wk_b)), B(R(qabs))}, N * H, c.kv_lora / 128, 1, 128);
+        t.add("mla_qabs", {B(R(q)), B(ar(M.wk_b)), B(R(qabs)), B(posref), I(absmin), I(N)}, N * H, c.kv_lora / 128, 1, 128);
         if (N <= 16 && mla_kc > 0) {   // decode / verify: split-K over the keys (32 heads alone would leave the GPU idle)
             const float asc = 1.0f / std::sqrt(float(c.nope + c.rope));
             const bool use_mmah = mla_mmah && H % 8 == 0 && H % 4 == 0 && max_ctx > mla_thr;   // long contexts only: the latency of one split block (about 160 us) loses to part4 below about 8K
@@ -579,7 +613,7 @@ struct Engine {
             t.add("mla_attn_combine", {B(R(mpart)), B(R(ctx)), I(S), B(posr.b ? posr : R(pos)), I(0), I(hi4), I(mla_kc)}, N * H, 1, 1, 256);
             if (use_mmah && mla_dmpp && mla_mpp && H == 32 && qhb.handle) {   // pos0 >= mla_thr: split-K on the matrix unit, one block per token and split with ALL 32 heads: every cache row is read once
                 const int S3 = (max_ctx + mla_kcm - 1) / mla_kcm;
-                t.add("mla_q_halves", {B(R(qabs)), B(R(q)), B(R(qhb)), B(R(qlb))}, N * H, 1, 1, 64);
+                t.add("mla_q_halves", {B(R(qabs)), B(R(q)), B(R(qhb)), B(R(qlb)), B(posref), I(-1), I(N)}, N * H, 1, 1, 64);
                 t.add("mla_attn_mpps", {B(R(qhb)), B(R(qlb)), B(R(cachehb, 0)), B(R(cachehb, cache_rows() * W * 2)), B(posr.b ? posr : R(pos)), B(R(mpart)), Fl(asc), I(S3), I(mla_kcm), I(mla_thr)}, N, S3, 1, 256);
                 t.add("mla_attn_combine", {B(R(mpart)), B(R(ctx)), I(S3), B(posr.b ? posr : R(pos)), I(mla_thr), I(INF), I(mla_kcm)}, N * H, 1, 1, 256);
             } else if (use_mmah) {   // pos0 >= mla_thr: 8 heads per matrix product, a cache tile is read for 8 heads
@@ -588,13 +622,20 @@ struct Engine {
                 t.add("mla_attn_combine", {B(R(mpart)), B(R(ctx)), I(S2), B(posr.b ? posr : R(pos)), I(mla_thr), I(INF), I(mla_kch)}, N * H, 1, 1, 256);
             }
         } else {
+            if (use_exp) {   // expanded form (pos0 + N <= exp_cap): per-head keys / values from the latent cache, attention with 192-deep scores and a 128-wide value
+                const auto& pr = exp_w.at(M.wk_b);
+                const int NR = (N + 63) / 64 * 64;
+                t.add("mla_q_halves_e", {B(R(q)), B(R(qeh)), B(R(qel)), I(NR), B(posref), I(exp_cap), I(N)}, N * H, 1, 1, 64);
+                t.add("mla_proj_kv", {B(R(cachehb, 0)), B(R(cachehb, cache_rows() * W * 2)), B(R(pr.first)), B(R(pr.second)), B(R(ex_kh)), B(R(ex_kl)), B(R(ex_vh)), B(R(ex_vl)), B(posref), I(N), I(exp_cap)}, uint32_t(exp_cap / 64), H, 2, 128);
+                t.add("mla_attn_exp", {B(R(qeh)), B(R(qel)), B(R(ex_kh)), B(R(ex_kl)), B(R(ex_vh)), B(R(ex_vl)), B(R(cachehb, 0)), B(R(cachehb, cache_rows() * W * 2)), B(posref), B(R(gate)), B(R(av)), Fl(1.0f / std::sqrt(float(c.nope + c.rope))), I(N), I(NR), I(exp_cap)}, uint32_t((N + 63) / 64), H, 1, 256);
+            }
             if (mla_mpp && H == 32 && qhb.handle) {   // matrix unit: one threadgroup per token, 32 heads x 64 keys per product, halves hi / lo
-                t.add("mla_q_halves", {B(R(qabs)), B(R(q)), B(R(qhb)), B(R(qlb))}, N * H, 1, 1, 64);
-                t.add("mla_attn_mpp", {B(R(qhb)), B(R(qlb)), B(R(cachehb, 0)), B(R(cachehb, cache_rows() * W * 2)), B(posr.b ? posr : R(pos)), B(R(ctx)), Fl(1.0f / std::sqrt(float(c.nope + c.rope)))}, N, 1, 1, 256);
+                t.add("mla_q_halves", {B(R(qabs)), B(R(q)), B(R(qhb)), B(R(qlb)), B(posref), I(absmin), I(N)}, N * H, 1, 1, 64);
+                t.add("mla_attn_mpp", {B(R(qhb)), B(R(qlb)), B(R(cachehb, 0)), B(R(cachehb, cache_rows() * W * 2)), B(posref), B(R(ctx)), Fl(1.0f / std::sqrt(float(c.nope + c.rope))), I(absmin), I(N)}, N, 1, 1, 256);
             } else if (mla_ht4 && H % 4 == 0) t.add("mla_attn_mma4", {B(R(qabs)), B(R(q)), B(R(cacheb)), B(posr.b ? posr : R(pos)), B(R(ctx)), Fl(1.0f / std::sqrt(float(c.nope + c.rope))), I(N)}, (N + 7) / 8, H / 4, 1, 256);
             else t.add("mla_attn_mma", {B(R(qabs)), B(R(q)), B(R(cacheb)), B(posr.b ? posr : R(pos)), B(R(ctx)), Fl(1.0f / std::sqrt(float(c.nope + c.rope))), I(N)}, (N + 7) / 8, H, 1, 128);
         }
-        t.add("mla_out2", {B(R(ctx)), B(ar(M.wv_b)), B(R(gate)), B(R(av))}, N, H, 4, 128);
+        t.add("mla_out2", {B(R(ctx)), B(ar(M.wv_b)), B(R(gate)), B(R(av)), B(posref), I(absmin), I(N)}, N, H, 4, 128);
         gemv(t, M.dense, R(av), N, R(dlt), D, false);
     }
     void dense_ffn(Tape& t, int il, int N) {
@@ -897,6 +938,8 @@ struct Opts {
     int mla_kch = 256;
     int mla_thr = 8192;
     bool mla_dmpp = false;
+    bool mla_exp = true;
+    int exp_cap = 32768;
     bool mtp_grouped = true;
     int mla_kcm = 256;
     bool mla_ht4 = false;
@@ -1279,6 +1322,8 @@ int main(int argc, char** argv) {
         else if (a == "--mla-kch") o.mla_kch = std::atoi(nx().c_str());
         else if (a == "--mla-thr") o.mla_thr = std::atoi(nx().c_str());
         else if (a == "--dmpp") o.mla_dmpp = true;
+        else if (a == "--no-mla-exp") o.mla_exp = false;
+        else if (a == "--exp-cap") o.exp_cap = std::atoi(nx().c_str());
         else if (a == "--no-mtp-grouped") o.mtp_grouped = false;
         else if (a == "--mla-kcm") o.mla_kcm = std::max(128, std::atoi(nx().c_str()) / 128 * 128);
         else if (a == "--mla-ht4") o.mla_ht4 = true;
@@ -1424,7 +1469,7 @@ int main(int argc, char** argv) {
         cx.ggml_common_path.clear();
         E0.lib = cx.compile({"ling32_core.metal", "ling32_decode.metal", "ling32_attn.metal", "ling32_mtp.metal", "ling32_mpp.metal"}, Engine::prelude_for(f.cfg()));
         std::vector<std::string> names = {"gemv_f32", "rmsnorm", "embed_s8k", "fwht128_rows", "swiglu_k", "kda_step_fused", "kda_prep", "kda_hist", "kda_chunk_pre", "kda_chunk_seq",
-                                          "mla_prep_cache", "mla_prep_q", "mla_qabs", "mla_attn_part2", "mla_out2", "alflb_route2", "mla_q_halves", "mla_attn_mpp", "mla_attn_mpps", "mla_attn_combine", "mla_out", "alflb_route", "moe_gu", "moe_act", "moe_dn", "moe_combine_norm", "add_rmsnorm", "copy_row_k"};
+                                          "mla_prep_cache", "mla_prep_q", "mla_qabs", "mla_attn_part2", "mla_out2", "alflb_route2", "mla_q_halves", "mla_attn_mpp", "mla_attn_mpps", "mla_q_halves_e", "mla_proj_kv", "mla_attn_exp", "bf16_to_f16s", "mla_attn_combine", "mla_out", "alflb_route", "moe_gu", "moe_act", "moe_dn", "moe_combine_norm", "add_rmsnorm", "copy_row_k"};
         for (int code : {4, 5, 6, 8}) for (int nt : {1, 4, 16}) names.push_back(fmt("gemv_sk_%d_%d", code, nt));
         for (auto& n : names) {
             const mtl::Pipeline& p = E0.P(n);
@@ -1449,7 +1494,7 @@ int main(int argc, char** argv) {
     std::atexit(loading_failed_note);
     if (!load_model(cx, f, m, o.prefault, err)) { g_loading = false; std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
     Engine E(cx, m);
-    E.mm_min = o.mm_min; E.mm_terms = o.mm_terms; E.moe_mm_min = o.moe_mm_min; E.moe_tm = o.moe_tm; E.moe_g = std::min(4, std::max(1, o.moe_g)); E.moe_tb = o.moe_tb; E.mla_kc = o.mla_kc; E.trace_pos = o.trace_pos; E.mm_shared = o.mm_shared; E.mm_tm128 = o.mm_tm128; E.mla_mma = o.mla_mma; E.fast_f32 = o.fast_f32; E.f32_mm = o.f32_mm; E.route_tol = o.route_tol; E.kda_mma = o.kda_mma; E.mla_mmah = o.mla_mmah; E.mla_mpp = o.mla_mpp; E.mla_kch = o.mla_kch; E.mla_thr = o.mla_thr; E.mla_dmpp = o.mla_dmpp; E.mtp_grouped = o.mtp_grouped; E.mla_kcm = o.mla_kcm; E.mla_ht4 = o.mla_ht4; E.logits_rows = o.logits_rows;
+    E.mm_min = o.mm_min; E.mm_terms = o.mm_terms; E.moe_mm_min = o.moe_mm_min; E.moe_tm = o.moe_tm; E.moe_g = std::min(4, std::max(1, o.moe_g)); E.moe_tb = o.moe_tb; E.mla_kc = o.mla_kc; E.trace_pos = o.trace_pos; E.mm_shared = o.mm_shared; E.mm_tm128 = o.mm_tm128; E.mla_mma = o.mla_mma; E.fast_f32 = o.fast_f32; E.f32_mm = o.f32_mm; E.route_tol = o.route_tol; E.kda_mma = o.kda_mma; E.mla_mmah = o.mla_mmah; E.mla_mpp = o.mla_mpp; E.mla_kch = o.mla_kch; E.mla_thr = o.mla_thr; E.mla_dmpp = o.mla_dmpp; E.mla_exp = o.mla_exp; E.exp_cap_opt = o.exp_cap; E.mtp_grouped = o.mtp_grouped; E.mla_kcm = o.mla_kcm; E.mla_ht4 = o.mla_ht4; E.logits_rows = o.logits_rows;
     if (o.logits_rows == 0 && o.jobs.empty() && o.dump.empty()) E.logits_rows = 16;   // serving and speed runs read the last row(s) only
     if (!E.init(o.kernels, o.ctx, o.chunk, err)) { g_loading = false; std::fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
     std::fprintf(stderr, "ling32-metal: engine ready, rss %.1f GiB\n", rss_gib());
