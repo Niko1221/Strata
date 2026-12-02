@@ -311,7 +311,8 @@ struct InkCudaModel {
     std::vector<InkHostExpertMeta> elastic_src;     // per key: layout facts of the expert (size, codes, down offset); its host copy is made when it leaves the card
     size_t elastic_max_body = 0;
     int elastic_cpu_threads = 0;
-    bool elastic_armed = false;
+    bool elastic_armed = false;                     // the hybrid engine is started (arming step 2)
+    bool elastic_arena_ready = false;               // the host copy exists (arming step 1)
     bool elastic_tier = false;                      // the pool is the hybrid engine's slot pool (hybrid loads): experts leave by turning their slots off, the host copies exist already
     uint64_t elastic_arena_plan = 0;                // bytes of the host copy to reserve at the first eviction (set by the runner from max_ctx)
     uint64_t elastic_arena_used = 0;
@@ -2574,31 +2575,24 @@ struct InkCudaModel {
     }
 
     // ---- Elastic expert pool (see ink_elastic_sec4.hpp) ----
-    // What arming needs on the card (the prefill staging pair, the exact lane's staging slots, the hybrid engine's small buffers): set aside at load
-    // as one block (d_elastic_reserve) and handed back right before the allocations, so the first eviction never needs memory the card no longer has.
+    // What arming allocates on the card: the prefill staging pair, the exact lane's staging slots, the hybrid engine's small buffers. Nothing is set aside in
+    // advance (an idle card would lose it for nothing, and the drafter's allocations are sized against the free memory): the first eviction frees this much
+    // more than it needs, straight to the OS, right before the allocations (reclaim_experts_for_kv).
     size_t elastic_arm_vram_bytes() const {
         if (elastic_max_body == 0) return 0;
         const size_t stage = ((elastic_max_body + 255ull) & ~255ull) * kInkTopK;
-        return 2 * InkHybridEngine::pf_stage_size(elastic_max_body) + stage + (8ull << 20);
-    }
-    uint8_t* d_elastic_reserve = nullptr;
-    // Called by the backend once everything else is on the card (the runner, the K/V start, the drafter): the reserve must not sit in front of the
-    // drafter's own allocations, which the plan sized against the free memory. A failed reserve only means arming may fail later (no expert leaves).
-    void elastic_reserve_vram() {
-        if (!elastic_sec4.active() || elastic_tier || d_elastic_reserve) return;
-        const size_t rb = elastic_arm_vram_bytes();
-        cudaSetDevice(primary_gpu);
-        if (rb > 0 && cudaMalloc(&d_elastic_reserve, rb) != cudaSuccess) { (void)cudaGetLastError(); d_elastic_reserve = nullptr; }
+        return 2 * InkHybridEngine::pf_stage_size(elastic_max_body) + stage + (16ull << 20);
     }
 
     // Routing heat (k_ink_heat_add): which experts to give up first is decided by how often the router picked them lately (a 32-token half-life),
     // not only by their place in the pack's order. The slot pool of a hybrid load has its own usage policy, so this is for the d_sec4 pool only.
-    // STRATA_INK_ELASTIC_HEAT=0 keeps the order of the pack.
+    // Default OFF: measured no gain (the pack's own load order is already a routing profile): SQ-10 doc128k FP16 on a 12 GB 5070 with 1309 experts off the card, 35.32 tok/s
+    // without the heat, 35.22 with it, identical tokens; STRATA_INK_ELASTIC_HEAT=1 turns it on.
     float* d_elastic_heat = nullptr;
     void elastic_heat_on() {
         if (!elastic_sec4.active() || elastic_tier) return;
         const char* e = std::getenv("STRATA_INK_ELASTIC_HEAT");
-        if (e && e[0] == '0') return;
+        if (!(e && e[0] == '1')) return;
         const size_t n = (size_t)man.c.n_phys * man.c.n_experts;
         d_elastic_heat = dalloc<float>(n);
         INK_CK(cudaMemset(d_elastic_heat, 0, n * sizeof(float)));
@@ -2619,23 +2613,11 @@ struct InkCudaModel {
         elastic_sec4.heat().set_recent(h.data(), (int)n);
     }
 
-    // The first expert is about to leave the card: start the hybrid engine (CPU pool, doorbell, prefill staging), reserve the host copy and pick the lane.
-    // Lane: the exact one (the card copies a cold expert in and computes it with its own kernels: the same bits wherever the expert lives) whenever the host
-    // copy can be pinned; STRATA_INK_EXACT=0 forces the CPU lane. On a pageable arena the CPU lane stays (the copy lane would sync on every visit).
-    bool elastic_arm() {
-        if (elastic_armed) return true;
+    // Arming, step 1 (host memory only): the host copy of the experts that leave and the hybrid engine's tables of them.
+    bool elastic_arm_host() {
+        if (elastic_arena_ready) return true;
         if (!elastic_sec4.active() || elastic_max_body == 0) return false;
-        cudaSetDevice(primary_gpu);
-        cudaDeviceSynchronize();
-        if (d_elastic_reserve) { cudaFree(d_elastic_reserve); d_elastic_reserve = nullptr; }
         const size_t n_total = (size_t)man.c.n_phys * man.c.n_experts;
-        hybrid.host_meta.assign(n_total, {});
-        hybrid.orig_host_off.assign(n_total, 0);
-        hybrid.start_workers(elastic_cpu_threads);
-        if (!hybrid.alloc_pf_stage(elastic_max_body)) {
-            std::fprintf(stderr, "[InkElastic] cannot allocate the prefill staging buffers: no expert leaves the card\n");
-            return false;
-        }
         // the K/V's plan, and at least what the guard may need when other programs take memory (1 GiB of the pool at most)
         const uint64_t arena_bytes = std::max<uint64_t>(std::max<uint64_t>(elastic_arena_plan, std::min<uint64_t>(elastic_sec4.reclaimable_bytes(), 1ull << 30)), (uint64_t)elastic_max_body * 64ull);
         uint8_t* arena = hybrid.alloc_host_arena((size_t)arena_bytes);
@@ -2643,12 +2625,34 @@ struct InkCudaModel {
             std::fprintf(stderr, "[InkElastic] cannot allocate the host copy (%.2f GiB): no expert leaves the card\n", (double)arena_bytes / 1073741824.0);
             return false;
         }
+        hybrid.host_meta.assign(n_total, {});
+        hybrid.orig_host_off.assign(n_total, 0);
         elastic_arena_off.assign(n_total, -1);
         elastic_arena_used = 0;
+        elastic_arena_ready = true;
+        return true;
+    }
+    // Arming, step 2 (needs arm_vram_bytes() free on the card): start the hybrid engine (CPU pool, doorbell, prefill staging) and pick the lane.
+    // Lane: the exact one (the card copies a cold expert in and computes it with its own kernels: the same bits wherever the expert lives) whenever the host
+    // copy can be pinned; STRATA_INK_EXACT=0 forces the CPU lane. On a pageable arena the CPU lane stays (the copy lane would sync on every visit).
+    bool elastic_arm_vram() {
+        if (elastic_armed) return true;
+        if (!elastic_arena_ready) return false;
+        cudaSetDevice(primary_gpu);
+        cudaDeviceSynchronize();
+        const size_t n_total = (size_t)man.c.n_phys * man.c.n_experts;
+        hybrid.start_workers(elastic_cpu_threads);
+        if (!hybrid.alloc_pf_stage(elastic_max_body)) {
+            std::fprintf(stderr, "[InkElastic] cannot allocate the prefill staging buffers\n");
+            return false;
+        }
         hybrid.alloc_staging(elastic_max_body, 0);   // the pinned bounce pair when the arena is pageable (no VRAM is requested with 0 available)
         if (hybrid.lane_pref != 2 && (hybrid.lane_pref == 1 || hybrid.sec4_is_pinned)) {
             hybrid.set_lane(true);
             const bool graph = hybrid.exact_prepare_elastic(elastic_max_body, n_total);
+            for (size_t k = 0; k < n_total; ++k)   // experts that left before the lane existed (the ones freed for these very allocations)
+                if (hybrid.host_meta[k].body) hybrid.exact_set_key_bytes((int)k, hybrid.host_meta[k].body_bytes);
+            hybrid.exact_flush_key_bytes(0);
             std::fprintf(stderr, "[InkElastic] cold experts: copied into the card and computed by its kernels (exact, identical answers)%s\n",
                          graph ? ", staged inside the CUDA graph" : ", eager (no pinned host copy)");
         } else {
@@ -2656,18 +2660,15 @@ struct InkCudaModel {
                          hybrid.lane_pref == 2 ? "STRATA_INK_EXACT=0" : "the host copy is not pinned");
         }
         elastic_armed = true;
-        std::fprintf(stderr, "[InkElastic] armed: host copy %.2f GiB (%s)\n", (double)arena_bytes / 1073741824.0, hybrid.sec4_is_pinned ? "pinned" : "pageable");
+        std::fprintf(stderr, "[InkElastic] armed: host copy %.2f GiB (%s)\n", (double)hybrid.h_sec4_bytes / 1073741824.0, hybrid.sec4_is_pinned ? "pinned" : "pageable");
         return true;
     }
 
-    // The K/V needs `want_chunks` more chunks than the card has free. Takes them from the coldest tail of d_sec4; they wait in the pool's donor list
-    // and the K/V's map takes them from there (no cuMemRelease / cuMemCreate in between). Returns the chunks gained.
-    int64_t reclaim_experts_for_kv(int64_t want_chunks, cudaStream_t sync_st) {
-        if (elastic_tier) return hybrid.tier_shrink(d_experts, sync_st, want_chunks, layer_has_host);
-        if (!elastic_sec4.active() || want_chunks <= 0 || h_exp_shadow.empty()) return 0;
+    // Takes `want_chunks` chunks from the coldest tail of d_sec4: their experts are copied to the host arena (device to host, whatever their layout), their
+    // table entries become tier 2, and the chunks go to the pool's donor list (the K/V's map takes them from there: no cuMemRelease / cuMemCreate in between)
+    // or, with release_to_os, straight back to the driver. Returns the chunks gained.
+    int64_t elastic_evict_chunks(int64_t want_chunks, bool release_to_os, cudaStream_t sync_st) {
         const uint64_t gran = elastic_sec4.granularity();
-        if (gran == 0) return 0;
-        if (!elastic_armed && !elastic_arm()) return 0;
         const int E = man.c.n_experts;
         // the host copy holds the experts that left; a chunk takes at most gran bytes of them plus one straddling expert
         const uint64_t arena_total = hybrid.h_sec4_bytes;
@@ -2681,7 +2682,7 @@ struct InkCudaModel {
             cudaDeviceSynchronize();   // an eviction is rare: nothing may still read the tail
         };
         auto d2d_swap_fn = [&](uint64_t off_a, uint64_t off_b, uint32_t bytes) -> bool {
-            if (!hybrid.d_pf_stage[0] || hybrid.pf_stage_bytes < bytes) return false;
+            if (!hybrid.d_pf_stage[0] || hybrid.pf_stage_bytes < bytes) return false;   // (not armed yet: no scratch, no swap)
             uint8_t* scratch = hybrid.d_pf_stage[0];
             cudaMemcpyAsync(scratch, d_sec4 + off_a, bytes, cudaMemcpyDeviceToDevice, sync_st);
             cudaMemcpyAsync(d_sec4 + off_a, d_sec4 + off_b, bytes, cudaMemcpyDeviceToDevice, sync_st);
@@ -2709,7 +2710,7 @@ struct InkCudaModel {
                 auto& hm = hybrid.host_meta[(size_t)key];
                 hm.body = dst; hm.body_bytes = src.body_bytes; hm.dn_off = src.dn_off; hm.gu_code = src.gu_code; hm.dn_code = src.dn_code; hm.cold_ssd = false;
                 hybrid.orig_host_off[(size_t)key] = (uint64_t)off;
-                hybrid.exact_set_key_bytes(key, src.body_bytes);
+                hybrid.exact_set_key_bytes(key, src.body_bytes);   // (ignored until the exact lane exists: elastic_arm_vram fills the table then)
                 h_exp_shadow[(size_t)key].body_off = (uint64_t)off;
                 h_exp_shadow[(size_t)key].tier     = 2;
                 layer_has_host[il]                 = true;
@@ -2727,7 +2728,28 @@ struct InkCudaModel {
             hybrid.exact_flush_key_bytes(sync_st);
         };
         elastic_refresh_heat();   // who goes first: the router's own counts of the last tokens (the pack's order until there are enough)
-        return elastic_sec4.reclaim_chunks(take, /*release_to_os=*/false, sync_fn, d2d_swap_fn, publish_fn);
+        return elastic_sec4.reclaim_chunks(take, release_to_os, sync_fn, d2d_swap_fn, publish_fn);
+    }
+
+    // The K/V (or the guard) needs `want_chunks` chunks the card does not have free. Returns the chunks gained (in the donor list). The first call arms the engine:
+    // host side first, then, if the card has not got arm_vram_bytes() free, that much more is freed to the OS, and only then the allocations are made.
+    int64_t reclaim_experts_for_kv(int64_t want_chunks, cudaStream_t sync_st) {
+        if (elastic_tier) return hybrid.tier_shrink(d_experts, sync_st, want_chunks, layer_has_host);
+        if (!elastic_sec4.active() || want_chunks <= 0 || h_exp_shadow.empty()) return 0;
+        const uint64_t gran = elastic_sec4.granularity();
+        if (gran == 0) return 0;
+        if (!elastic_armed) {
+            if (!elastic_arm_host()) return 0;
+            size_t vf = 0, vt = 0;
+            const size_t need = elastic_arm_vram_bytes();
+            if (ink_cuda_mem_info(&vf, &vt, primary_gpu) != cudaSuccess) return 0;
+            if (vf < need) {
+                const int64_t extra = (int64_t)((need - vf + gran - 1) / gran);
+                if (elastic_evict_chunks(extra, /*release_to_os=*/true, sync_st) < extra) std::fprintf(stderr, "[InkElastic] could not free the memory the engine needs to start\n");
+            }
+            if (!elastic_arm_vram()) return 0;   // (the experts freed above are served by the CPU lane's tables, which arming could not start: nothing more leaves)
+        }
+        return elastic_evict_chunks(want_chunks, /*release_to_os=*/false, sync_st);
     }
 
     // Chunks the K/V gave back (a context that ended): they map behind the experts that left, which are read back from the host copy.
@@ -2815,11 +2837,10 @@ struct InkCudaModel {
         cudaSetDevice(primary_gpu);
         stage_d_sec4[0] = nullptr;
         ls_active = false; n_stages = 1;
-        if (d_elastic_reserve) { cudaFree(d_elastic_reserve); d_elastic_reserve = nullptr; }
         if (d_elastic_heat) { ink_heat_cfg().dev = nullptr; cudaFree(d_elastic_heat); d_elastic_heat = nullptr; }
         if (elastic_sec4.active()) { elastic_sec4.release(); d_sec4 = nullptr; }
         h_exp_shadow.clear();
-        elastic_src.clear(); elastic_arena_off.clear(); elastic_armed = false; elastic_tier = false; elastic_arena_used = 0;
+        elastic_src.clear(); elastic_arena_off.clear(); elastic_armed = false; elastic_arena_ready = false; elastic_tier = false; elastic_arena_used = 0;
         if (d_sec4) { cudaFree(d_sec4); d_sec4 = nullptr; }
         if (h_sec4_pinned) { cudaFreeHost(h_sec4_pinned); h_sec4_pinned = nullptr; }
         if (h_embed_raw) { cudaFreeHost(h_embed_raw); h_embed_raw = nullptr; d_embed_mapped = nullptr; }
