@@ -24,7 +24,7 @@ from pathlib import Path
 
 from strata_control import custom_models, discovery, strata_manifest
 from strata_control.doctor import inspect as inspect_components
-from strata_control import gguf_preflight
+from strata_control import gguf_preflight, hy4_flash
 from strata_control.gguf_preflight import inspect_metadata, real_model_file
 from strata_control.profiles import ProfileError
 
@@ -164,7 +164,7 @@ def _missing_parts(report: dict) -> list[dict]:
 
 
 def _summary(model_id: str, path: Path, raw: bytes, cfg: dict, report: dict) -> dict:
-    context = _arg(cfg["args"], "--max-context")
+    context = _arg(cfg["args"], "--context" if cfg.get("arch") == "hy4-flash" else "--max-context")
     context_tokens = int(context) if isinstance(context, str) and 1 <= len(context) <= 8 and \
         context.isascii() and context.isdecimal() and 1 <= int(context) <= 16_777_216 else None
     backend = cfg.get("backend")
@@ -636,6 +636,21 @@ def _already_set_up(shards: list[Path], candidate: dict | None) -> dict | None:
     return {"config": str(cfg) if cfg else None, **{k: (str(v) if v else None) for k, v in beside.items()}}
 
 
+#: the one sentence for a Hy4-Flash GGUF on a computer where the Hy4 GGUF engine does not exist (it is in the NVIDIA CUDA engines only)
+HY4_GGUF_NEEDS_NVIDIA = "Hy4-Flash GGUF needs an NVIDIA GPU in this release"
+
+
+def hy4_gguf_runs_here() -> bool:
+    """Whether the Hy4-Flash GGUF engine can run on this computer: it is built into the NVIDIA (CUDA) engines only, so the computer's engine
+    family must be CUDA. The family is read the way the engine choice reads it (display adapters, nvidia-smi, STRATA_ENGINE_BACKEND); a
+    computer that cannot say is treated as not having it, because a candidate the installer then refuses is worse than a clear reason."""
+    from strata_control import engine_component as ec
+    try:
+        return ec.detect_backend()[0] == "cuda"
+    except Exception:                                    # noqa: BLE001 - a probe that fails means "not known to be NVIDIA"
+        return False
+
+
 ISSUE_WORDS = {
     "multiple_model_groups": "the folder holds more than one model",
     "incomplete_or_invalid_shard_set": "some parts of the model are missing",
@@ -643,6 +658,8 @@ ISSUE_WORDS = {
     "unsupported_or_missing_architecture": "this model type is not supported by the Strata engine (add it as a Custom model API with llama-server instead)",
     "unsupported_or_incomplete_tokenizer_metadata": "the file has no usable tokenizer",
     "missing_or_unexpected_expert_quantization": "its quantization is not one Strata knows",
+    "hy4_flash_gguf_needs_nvidia": HY4_GGUF_NEEDS_NVIDIA,
+    "hy4_flash_gguf_needs_cuda13": hy4_flash.NO_GGUF_CUDA12,
 }
 # the checker's own sentences about one file, in words
 _REASON_WORDS = (
@@ -1042,7 +1059,7 @@ def plan_import(raw_path: str) -> dict:
             observed_experts.update(inspected["expert_tensor_types"])
             observed_tensor_count += inspected["tensor_count_scanned"]
             observed_payload += int(inspected.get("payload_bytes_required") or 0)
-            if inspected["architecture"] is not None and inspected["architecture"] not in ("qwen4exp", "qwen35moe", *INKLING_ARCHS):
+            if inspected["architecture"] is not None and inspected["architecture"] not in ("qwen4exp", "qwen35moe", "hy_v4_flash", *INKLING_ARCHS):
                 issues.append(f"{item.name}: unsupported_architecture")
     q36_candidate = None
     inkling_candidate = None
@@ -1054,7 +1071,7 @@ def plan_import(raw_path: str) -> dict:
             q36_candidate = _qwen36_candidate(shards, issues, notes)       # #5869: Qwen3.6-35B-A3B, the files its engine loads
         elif arch in INKLING_ARCHS and not issues:
             inkling_candidate = _inkling_candidate(shards, total_bytes, observed_experts, observed_tensor_count, model_dir, notes)
-        elif arch != "qwen4exp":
+        elif arch not in ("qwen4exp", "hy_v4_flash"):
             issues.append("unsupported_or_missing_architecture")
         if arch in INKLING_ARCHS:
             if metadata["tokenizer_model"] not in ("gpt2", "bpe", "tiktoken", None) or (
@@ -1088,6 +1105,30 @@ def plan_import(raw_path: str) -> dict:
     elif projectors:
         messages.extend(p["plain"] for p in projectors)
     candidate = q36_candidate or inkling_candidate or (_candidate_selection(shards) if not (metadata and metadata["architecture"] in ("qwen35moe", *INKLING_ARCHS)) else None)
+    if metadata is not None and metadata["architecture"] == "hy_v4_flash":
+        candidate = None
+        if observed_experts and observed_experts <= {"Q4_K", "Q6_K", "Q8_0", "BF16"} and "Q4_K" in observed_experts:
+            candidate = {"family": "hy4-flash", "model": "Q4_K_M", "expected_expert_types": ["Q4_K", "Q6_K", "Q8_0", "BF16"]}
+        # An ADDITIONAL build, not a relaxation: which expert quantizations are accepted is a claim about
+        # which engine implements them, and the IQ2 experts are implemented by the Metal engine only. Naming
+        # IQ2_XXS positively keeps this from widening the Q4_K-family case, which a bare subset test would.
+        elif (sys.platform == "darwin" and observed_experts
+              and observed_experts <= {"Q4_K", "IQ2_XXS", "BF16"} and "IQ2_XXS" in observed_experts):
+            candidate = {"family": "hy4-flash", "model": "IQ2_AH", "expected_expert_types": ["Q4_K", "IQ2_XXS", "BF16"]}
+        if candidate is not None and not hy4_gguf_runs_here():
+            # The Hy4 GGUF engine is in the NVIDIA builds only: no candidate the installer would refuse, one plain reason instead.
+            candidate = None
+            issues.append("hy4_flash_gguf_needs_nvidia")
+            messages.append(HY4_GGUF_NEEDS_NVIDIA + ".")
+        elif candidate is not None and hy4_flash.cuda12_without_gguf():
+            # An NVIDIA computer whose installed engine is the cuda12 package: that engine is built without the Hy4 GGUF engine, the CUDA 13 one has it.
+            candidate = None
+            issues.append("hy4_flash_gguf_needs_cuda13")
+            messages.append(hy4_flash.NO_GGUF_CUDA12 + ".")
+        elif candidate is not None:
+            # On NVIDIA the files are fine, but this release starts them from the terminal only (the app has no install or load path for them yet).
+            candidate["launch_only"] = True
+            messages.append(f'Hy4-Flash GGUF runs from the terminal in this release: strata launch --family hy4-flash --model-path "{shards[0]}"')
     if candidate is None and metadata is not None and not issues and metadata["architecture"] == "qwen4exp":
         candidate = _candidate_by_header(shards, observed_tensor_count, observed_payload, observed_experts)
         if candidate is None:
@@ -1097,7 +1138,7 @@ def plan_import(raw_path: str) -> dict:
                                 f"{candidate['model']}, so Strata uses them as that model. Check a few answers before you rely on them.")
     if "multiple_model_groups" in issues:
         candidate = None                                  # nothing is chosen for the person
-    if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set"} & set(issues):
+    if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set", "hy4_flash_gguf_needs_nvidia", "hy4_flash_gguf_needs_cuda13"} & set(issues):
         issues.append("unrecognized_or_unsupported_model_variant")
     elif candidate is not None and metadata is not None and candidate.get("basis") != "inkling2_gguf":
         expected = set(candidate["expected_expert_types"])

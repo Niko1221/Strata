@@ -653,7 +653,7 @@ class Strata:
             from strata_control import hy4_family
             if os.environ.get("STRATA_HY4_SHOW") == "1" or hy4_family.sources():
                 return True
-            return bool(hy4_family.local_files(self.data_dir() / "models" / hy4_family.FAMILY))
+            return any(hy4_family.local_files(base / hy4_family.FAMILY) for base in self._candidate_models_dirs())
         except Exception:                               # noqa: BLE001 - the list never fails on this
             return False
 
@@ -662,7 +662,7 @@ class Strata:
             from strata_control import inkling_family
             if os.environ.get("STRATA_INKLING_SHOW") == "1" or inkling_family.sources():
                 return True
-            return bool(inkling_family.local_files(self.data_dir() / "models" / inkling_family.FAMILY))
+            return any(inkling_family.local_files(base / inkling_family.FAMILY) for base in self._candidate_models_dirs())
         except Exception:                               # noqa: BLE001
             return False
 
@@ -811,7 +811,83 @@ class Strata:
         except (OSError, ValueError):
             s = {}
         d = s.get("data_dir") if isinstance(s, dict) else None
+        if not d:
+            d = (os.environ.get("STRATA_DATA_DIR") or "").strip() or None
         return Path(d) if d else self.root.parent / "Strata-data"
+
+    def _candidate_models_dirs(self) -> list[Path]:
+        """Folders that hold per-family or per-model subdirs (<data_dir>/models, <data_dir>/Models, STRATA_MODELS_DIR)."""
+        out: list[Path] = []
+        seen: set[str] = set()
+
+        def add(p: Path | None) -> None:
+            if p is None:
+                return
+            try:
+                key = os.path.normcase(os.path.abspath(str(p)))
+            except OSError:
+                return
+            if key not in seen:
+                seen.add(key)
+                out.append(p)
+
+        env_models = (os.environ.get("STRATA_MODELS_DIR") or "").strip()
+        if env_models:
+            add(Path(env_models))
+        data = self.data_dir()
+        add(data / "models")
+        add(data / "Models")
+        if data.name.lower() == "models":
+            add(data)
+        return out
+
+    def _local_build_status(self, S, family: str, model: str, d: dict, fd: dict) -> tuple[bool, float | None]:
+        """(files_on_disk, remaining_download_gb) when a build's primary file(s) already sit in the models folder without a run config yet."""
+        if d.get("inkling"):
+            from strata_control import inkling_family
+            for base in self._candidate_models_dirs():
+                folder = base / inkling_family.FAMILY
+                if not folder.is_dir():
+                    continue
+                found = inkling_family.model_file_in(folder, model)
+                if found is None:
+                    continue
+                try:
+                    size = found.stat().st_size
+                except OSError:
+                    continue
+                pins = inkling_family.pins_for(found.name)
+                if not pins or not any(size == p[0] for p in pins) or found.with_name(found.name + ".part").exists():
+                    continue
+                have_all = inkling_family.local_files(folder, build=model)
+                has_vision = any(v in have_all for v in inkling_family.VISION_FILES)
+                has_dflash2 = inkling_family.dflash2_sidecar(found) is not None
+                rem_bytes = 0
+                if not has_vision:
+                    rem_bytes += inkling_family.size_of(inkling_family.VISION_FILE) or 0
+                if not has_dflash2:
+                    rem_bytes += inkling_family.size_of(inkling_family.DFLASH2_FILE) or 0
+                return True, round(rem_bytes / 1e9, 1)
+            return False, None
+        if d.get("hy4"):
+            from strata_control import hy4_family
+            for base in self._candidate_models_dirs():
+                folder = base / hy4_family.FAMILY
+                if not folder.is_dir():
+                    continue
+                have = hy4_family.local_files(folder)
+                if hy4_family.build_file(model) in have:
+                    rem = sum((hy4_family.size_of(n) or 0) for n in hy4_family.files_of(model, True) if n not in have)
+                    return True, round(rem / 1e9, 1)
+            return False, None
+        for base in self._candidate_models_dirs():
+            if not base.is_dir():
+                continue
+            no_vis = files_here(S, family, model, base, vision=False)
+            if no_vis and no_vis.get("complete"):
+                with_vis = files_here(S, family, model, base, vision=True)
+                return True, (with_vis.get("left_gb") if with_vis else 0.0)
+        return False, None
 
     def allowed_roots(self) -> list[Path]:
         return [norm(self.root), norm(self.data_dir())]
@@ -883,12 +959,15 @@ class Strata:
         missing += gaps
         script = self.root / f"run-{tag}.{'bat' if WIN else 'sh'}"
         vis = cfg.get("vision")
+        hy4_flash_shard = val("--vision-shard") if cfg.get("arch") == "hy4-flash" else None
+        if hy4_flash_shard and not Path(hy4_flash_shard).is_file():
+            missing.append(hy4_flash_shard)
         own_usage = (usage or self.disk_usage())["models"].get(tag) or {"gb": 0.0, "bytes": 0, "shared_bytes": 0}
         plan = self.removal_plan(path)
         return {"model": tag, "config": path.name, "model_name": cfg.get("model_name"),
                 "context": int(val("--max-context")) if str(val("--max-context") or "").isdigit() else None,
                 "kv": val("--kv"), "images": ("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict)
-                else ("on" if val("--vision") else "off"),
+                else ("gpu" if hy4_flash_shard else "on" if val("--vision") else "off"),
                 "port": cfg.get("port", self.default_port()), "host": cfg.get("host", "127.0.0.1"),
                 "gpu": cfg.get("gpu"), "gpu_roles": cfg.get("gpu_roles"), "api_key_set": bool(cfg.get("api_key")),
                 "low_ram": "--resident-experts" in a or "--mmap-experts" in a,
@@ -1433,6 +1512,7 @@ class Strata:
         ram = float(hw.get("ram_gb") or 0)
         have = {c.stem[len("strata-"):] for c in self.configs()}
         out = []
+        S = self.setup_module()
         for family in (self.mac().all_families() if self.mac() else ("qwen", "gyro")):      # Qwen, Unsloth's sets, then Gyro: never the default
             fd = families.get(family)
             if fd is None:
@@ -1441,18 +1521,19 @@ class Strata:
             for m in self._mac_sizes(models, family):
                 d = models[m]
                 tag = (fd.get("tag", "") + m).lower()
+                on_disk, rem_gb = (False, None) if tag in have else self._local_build_status(S, family, m, d, fd)
                 sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"], "experimental": False,
                               "images": d.get("vision", fd.get("vision", True)) is not False,   # the Mac engine carries the picture reader (Metal)
                               "ram_needed_gb": d["ram_gb"], "experts_gb": d.get("arena_gb"), "mem_total": False,
                               "memory_gb": round(float(d.get("arena_gb") or d["ram_gb"]) + 1.0, 1),
                               "fit_gb": fit_label.files_gb(family, m, d),
+                              **({"files_on_disk": True, "remaining_download_gb": rem_gb} if on_disk else {}),
                               "on_this_pc": self._mac_verdict(m, ram) if ram else None, "installed": tag in have, "id": tag})
             if sizes:
                 out.append({"family": family, "title": fd["title"], "about": fd.get("about"), "experimental": False,
                             "images": any(x["images"] for x in sizes), "sizes": sizes})
         if self.hy4_visible():
             usable = self.engine_gpus(hw) or ([{"unified_gb": ram}] if ram else [])
-            S = self.setup_module()
             for f, fd in (getattr(S, "HY4_FAMILIES", None) or {}).items():
                 sizes = []
                 for m in self.sizes_of(models, f):
@@ -1462,8 +1543,10 @@ class Strata:
                     tag = (fd.get("tag", "") + m).lower()
                     hy4 = self.hy4_fit_row(m, ram if ram else None, usable)
                     verdict = None if hy4 is None else ("may run slower" if hy4["mode"] == "cross_tier_ssd" else "fits")
+                    on_disk, rem_gb = (False, None) if tag in have else self._local_build_status(S, f, m, d, fd)
                     sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"],
                                   **({"hy4": hy4} if hy4 else {}),
+                                  **({"files_on_disk": True, "remaining_download_gb": rem_gb} if on_disk else {}),
                                   "experimental": False, "images": True,
                                   "ram_needed_gb": d["ram_gb"], "experts_gb": d.get("arena_gb"), "mem_total": False,
                                   "memory_gb": d["footprint_gb"], "fit_gb": d["footprint_gb"],
@@ -1473,7 +1556,6 @@ class Strata:
                                 "images": True, "sizes": sizes})
         if self.inkling_visible():
             usable = self.engine_gpus(hw) or ([{"unified_gb": ram}] if ram else [])
-            S = self.setup_module()
             for f, fd in (getattr(S, "INKLING_FAMILIES", None) or {}).items():
                 sizes = []
                 for m in self.sizes_of(models, f):
@@ -1483,12 +1565,14 @@ class Strata:
                     tag = (fd.get("tag", "") + m).lower()
                     ink = self.inkling_fit_row(m, ram if ram else None, usable)
                     verdict = None if ink is None else ("may run slower" if ink["mode"] == "cross_tier_ssd" else "fits")
+                    on_disk, rem_gb = (False, None) if tag in have else self._local_build_status(S, f, m, d, fd)
                     sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"],
                                   **({"inkling": ink} if ink else {}),
                                   **({"format": d["format"]} if d.get("format") else {}),
                                   **({"offered": False} if d.get("offered") is False else {}),
                                   **({"credit": d["credit"]} if d.get("credit") else {}),
                                   **({"update_available": True} if tag in have and self.inkling_old_file(tag, m) else {}),
+                                  **({"files_on_disk": True, "remaining_download_gb": rem_gb} if on_disk else {}),
                                   "experimental": False, "images": True,
                                   "ram_needed_gb": d["ram_gb"], "experts_gb": d.get("arena_gb"), "mem_total": False,
                                   "memory_gb": d["footprint_gb"], "fit_gb": d["footprint_gb"],
@@ -1496,7 +1580,7 @@ class Strata:
                 if sizes:
                     out.append({"family": f, "title": fd["title"], "about": fd.get("about"), "experimental": False,
                                 "images": True, "sizes": sizes})
-        return self._feed_rows(out, self.setup_module())
+        return self._feed_rows(out, S)
 
     def recommend(self, hw: dict) -> dict:
         """setup.py's own rules: the size it preselects (IQ3_XXS from 60 GB of RAM, else the first, Q2_0), the
@@ -1644,6 +1728,7 @@ class Strata:
                               **({"offered": False} if d.get("offered") is False else {}),
                               **({"credit": d["credit"]} if d.get("credit") else {}),
                               **({"update_available": True} if d.get("inkling") and tag in have and self.inkling_old_file(tag, m) else {}),
+                              **((lambda on_disk, rem_gb: {"files_on_disk": True, "remaining_download_gb": rem_gb} if on_disk else {})(*((False, None) if tag in have else self._local_build_status(S, f, m, d, fd)))),
                               "experimental": bool(d.get("experimental")),
                               "images": d.get("vision", fd.get("vision", True)) is not False,
                               # which picture reader "pictures on" gets on this PC (strata_control/vision_reader.py, the one rule: the CPU reader
@@ -2749,14 +2834,16 @@ class Tools:
                     raise ToolError(intel_app.NO_DOWNLOAD)
         if md.get("hy4"):                                       # Hy4-Flash: the files are in <models>/hy4-flash (the build, the shared Engram shard); the disk need is what is not there yet
             from strata_control import hy4_family
-            have_files = hy4_family.local_files(target / "models" / hy4_family.FAMILY)
+            hy4_dir = next((d / hy4_family.FAMILY for d in (target / "models", target / "Models") if (d / hy4_family.FAMILY).is_dir()), target / "models" / hy4_family.FAMILY)
+            have_files = hy4_family.local_files(hy4_dir)
             md = {**md, "download_gb": round(sum(hy4_family.size_of(n) / 1e9 for n in hy4_family.files_of(model, vision != "no") if n not in have_files), 1)}
         elif md.get("inkling"):
             from strata_control import inkling_family
             if gguf_dir:
                 md = {**md, "download_gb": 0.0}
             else:
-                have_files = inkling_family.local_files(target / "models" / inkling_family.FAMILY)
+                ink_dir = next((d / inkling_family.FAMILY for d in (target / "models", target / "Models") if (d / inkling_family.FAMILY).is_dir()), target / "models" / inkling_family.FAMILY)
+                have_files = inkling_family.local_files(ink_dir)
                 md = {**md, "download_gb": round(sum(inkling_family.size_of(n) / 1e9 for n in inkling_family.files_of(model, vision != "no", drafter=True) if n not in have_files), 1)}
         partly = (have_dir.is_dir() and any(have_dir.glob("*.gguf*"))) or bool(gguf_dir) \
             or (ready_dir is not None and ready_dir.is_dir() and any(ready_dir.glob("*.gguf*")))   # a local folder: nothing to download
