@@ -64276,6 +64276,39 @@
    "retired_in": "0.2.16"
   },
   {
+   "name": "STRATA_WAIT_FUSE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 1552,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "pancake: the verify window's host-plan wait and copy in one launch (wait_flag_copy_i32: every wave takes the system-scope acquire, unlike upstream's STRATA_FUSE_WAIT kernel) and, with STRATA_COMBINE_CPU, the CPU share's wait inside the fused combine; TEST_LEDGER.md T-009, T-077 (the off arm lost), T-378 (Strata-rdna3 297243a5e, nicejunjie: 21.85 to 21.60 ms/window, byte-identical); sync only, exact; not with STRATA_PCIE_BALANCE; nothing to fold under STRATA_VERIFY_DEVICE_HITS",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_WARM_GRAPHS",
    "backends": [
     "sycl"

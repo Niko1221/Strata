@@ -1564,9 +1564,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // the launches it replaces.  The host-plan path only (upstream's STRATA_LFUSE takes the all-resident one): not with a
     // device plan, --remote-expert-opt, and (untested, refused with a log line) STRATA_VERIFY_DEVICE_HITS or
     // STRATA_PCIE_BALANCE (its CPU-wait stamp is not taken).  Unset: false everywhere, the v0.2.23 launches.
+    // pancake STRATA_WAIT_FUSE=1 (opt-in; TEST_LEDGER.md T-009, T-077; nicejunjie/Strata-rdna3 297243a5e): the host plan's wait
+    // and copy in one launch (wait_flag_copy_i32: every wave takes the system acquire), and with STRATA_COMBINE_CPU the CPU
+    // share's wait inside the fused combine.  Not with STRATA_PCIE_BALANCE (its stamped plan wait stays).  Nothing to fold
+    // under STRATA_VERIFY_DEVICE_HITS (no plan wait, no fused combine there).
 #if defined(STRATA_GPU_METAL)
+    constexpr bool g_wait_fuse = false;
     auto cfuse_on = [](int) { return false; };
 #else
+    static const bool g_wait_fuse = [] { const char* v = std::getenv("STRATA_WAIT_FUSE"); return v != nullptr && v[0] == '1'; }();
+    if (g_wait_fuse && !batch_rec_ && !ar_on() && (dev_hits || m_bal_ != nullptr)) {
+        static bool said_wf = false;
+        if (!said_wf) {
+            said_wf = true;
+            std::fprintf(stderr, "strata verify: STRATA_WAIT_FUSE is not taken with %s: the waits stay as they are\n",
+                         dev_hits ? "STRATA_VERIFY_DEVICE_HITS" : "STRATA_PCIE_BALANCE");
+        }
+    }
     static const bool g_cfuse = [] { const char* v = std::getenv("STRATA_COMBINE_CPU"); return v != nullptr && v[0] == '1'; }();
     if (g_cfuse && !batch_rec_ && !ar_on() && (dev_hits || m_bal_ != nullptr)) {
         static bool said = false;
@@ -2949,6 +2963,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (device_plan_) {   // E-6: skipped when the device planned this group (all its experts resident)
                 wait_flag_ge_or(m_flagA_, ring, skip_ + grp, cs);
                 copy_i32_from_mapped_unless(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, skip_ + grp, ring, cs);
+#if !defined(STRATA_GPU_METAL)
+            } else if (g_wait_fuse && m_bal_ == nullptr) {   // pancake STRATA_WAIT_FUSE: the plan's wait and copy in one launch
+                wait_flag_copy_i32(m_flagA_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
+#endif
             } else {
                 if (fuse_wait_on() && !prof_on_ && m_bal_ == nullptr) {   // 143-amdk: one launch for the wait and the copy
                     wait_copy_i32_from_mapped(m_flagA_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
@@ -2995,7 +3013,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 copy_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
                                          skip_ + grp, ring, cs);
             } else if (cfuse_on(n)) {   // pancake STRATA_COMBINE_CPU: the combine below reads the mapped CPU rows itself
-                wait_flag_ge(m_flag_, ring, cs);               // the CPU's share is in the mapped rows
+                if (!g_wait_fuse) wait_flag_ge(m_flag_, ring, cs);   // the CPU's share is in the mapped rows (WAIT_FUSE: the combine waits)
                 stamp(l, 23, grp);
             } else {
                 const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;   // 143-amdk
@@ -3035,7 +3053,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (!ar_on() && cfuse_on(n)) {   // pancake STRATA_COMBINE_CPU (the shared gate here when it rode in the router launch)
             try {
                 native_moe_combine_multi_cpu(m_ymiss_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, w_ + tb * K,
-                                             shared_ + tb * N, sg_gated_[grp] ? sh_g_ + tb : nullptr, bo_ + tb * N, N, n, cs);
+                                             shared_ + tb * N, sg_gated_[grp] ? sh_g_ + tb : nullptr, bo_ + tb * N, N, n, cs,
+                                             g_wait_fuse ? m_flag_ : nullptr, ring);   // (STRATA_WAIT_FUSE: the CPU-share wait inside)
             } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
         } else
 #endif

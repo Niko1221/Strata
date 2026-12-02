@@ -1462,7 +1462,36 @@ __global__ void wait_flag_ge_stamped_kernel(const volatile uint32_t* flag, uint3
     __threadfence_system();
     if (t_out != nullptr) *t_out = strata_now_ns();
 }
+
+// pancake STRATA_WAIT_FUSE (nicejunjie/Strata-rdna3 297243a5e): wait_flag_ge then copy_i32_from_mapped in one launch.  Unlike
+// wait_copy_i32_kernel (143-amdk) every wave takes the system-scope acquire, not only the spinning thread's.  The spin
+// is wait_flag_ge_kernel's, with its Windows HIP cap.
+__global__ void wait_flag_copy_i32_kernel(const volatile uint32_t* flag, uint32_t value, int32_t* __restrict__ dst,
+                                          const volatile int32_t* src, int n) {
+    if (threadIdx.x == 0) {
+#if defined(__HIPCC__) && defined(_WIN32)
+        constexpr unsigned long long kWddmTdrEscapeNs = 1'200'000'000ull;   // as wait_flag_ge_kernel
+        const unsigned long long t0 = strata_now_ns();
+        uint32_t iter = 0;
+        while (*flag < value) {
+            strata_spin_pause();
+            if ((++iter & 255u) == 0u && strata_now_ns() - t0 > kWddmTdrEscapeNs) break;
+        }
+#else
+        while (*flag < value) strata_spin_pause();
+#endif
+        __threadfence_system();
+    }
+    __syncthreads();
+    __threadfence_system();   // every wave's acquire, not only the spinning thread's
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+}
 }  // namespace
+
+void wait_flag_copy_i32(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n, void* stream) {
+    wait_flag_copy_i32_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(flag, value, dst, (const volatile int32_t*) src, (int) n);
+    check("wait_flag_copy_i32");
+}
 
 void wait_handoff(const uint32_t* flag, uint32_t value, uint32_t* err, unsigned long long timeout_ns, void* stream) {
     wait_handoff_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, err, timeout_ns);
