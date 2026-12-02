@@ -498,6 +498,26 @@ class DeleteModelTests(unittest.TestCase):
         self.assertEqual(kept, {"shard-2.gguf", "rt"})                     # the shared PLE shard and the shared MTP draft
         self.assertEqual(plan["bytes"], 10000 + 1 + 500 + 3 + (self.root / "strata-iq3_s.json").stat().st_size)
 
+    def test_long_custom_model_id_can_be_planned_through_mcp(self):
+        # Setup's family prefix and 40-character custom slug can exceed 49 characters.
+        tag = "swift-custom-qwen3-8-flash-next-gsq-rco-abliterated-i"
+        (self.root / f"strata-{tag}.json").write_text(
+            json.dumps({"exe": "component:strata-engine", "args": []}), encoding="utf-8"
+        )
+        plan = self.tools.call("strata_remove", {"model": tag})["plan"]
+        self.assertEqual(plan["model"], tag)
+        self.assertTrue((self.root / f"strata-{tag}.json").exists())  # plan only
+
+    def test_model_argument_bounds_match_installed_id_limit(self):
+        defs = {item["name"]: item for item in self.tools.defs()}
+        for tool in ("strata_remove", "strata_start", "strata_logs"):
+            schema = defs[tool]["inputSchema"]
+            with self.subTest(tool=tool):
+                self.mcp.check_schema(schema, {"model": "a" * 128})
+                for invalid in ("a" * 129, "../escape", "abc/def", "abc\nxyz"):
+                    with self.assertRaises(self.mcp.ToolError):
+                        self.mcp.check_schema(schema, {"model": invalid})
+
     def test_confirm_deletes_only_that_model_and_the_other_still_has_everything(self):
         result = self.tools.strata_remove(model="iq3_s", confirm=True)
         self.assertEqual(result["failed"], [])
