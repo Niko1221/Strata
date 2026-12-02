@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import difflib
 import re
+from pathlib import Path
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any
 
@@ -119,6 +120,30 @@ def words_for(tokens: int) -> str:
     return f"about {int(round(words / mag) * mag):,} words"
 
 
+#: the name of a Hy4-Flash GGUF launch that was given none: the family's own, which is what the model's README tells people to stop
+#: (`strata launch --stop --preset hy4-flash`) and what launch-hy4-flash.sh saves it as
+HY4_GGUF_LAUNCH_NAME = "hy4-flash"
+
+
+def unnamed_hy4_gguf_name(s) -> str | None:
+    """The name a launch gets when its settings carry none and it is a Hy4-Flash GGUF: "hy4-flash", so that `--stop --preset hy4-flash` finds the
+    launch however it was started (there is one Hy4 GGUF engine at a time). None for every other launch: they keep "<model> <context>"."""
+    return HY4_GGUF_LAUNCH_NAME if is_hy4_gguf(s) and not getattr(s, "custom_id", None) else None
+
+
+def is_hy4_gguf(s) -> bool:
+    if s.family != "hy4-flash":
+        return False
+    if s.model_path:
+        path = Path(s.model_path).expanduser()
+        if path.is_dir():
+            if s.model and s.model != "Q4_K_M":
+                return False
+            return any(f for f in path.glob("*.gguf") if not f.name.lower().startswith("mmproj"))
+        return path.suffix.lower() == ".gguf"
+    return s.model == "Q4_K_M"
+
+
 @dataclass
 class LaunchSettings:
     """Every choice of `strata launch`. `None` means "the recommendation for this computer"."""
@@ -129,6 +154,12 @@ class LaunchSettings:
     model_path: str | None = None              # "Use model files I already have": a .gguf file or a folder
     custom_id: str | None = None               # a custom build (the person's own .strata / .gguf files): its run config's id (strata-<id>.json); family / model are its base model
     custom_label: str | None = None            # the display name the person gave that build (--custom-label); setup writes it into the run config
+    engine_path: str | None = None           # hy4-flash source build, kept in saved launch presets
+    pack_path: str | None = None
+    expert_vram: float | None = None           # hy4-flash resident expert budget, GiB
+    resident_experts: bool = False             # split hy4-flash trunk experts across GPU and RAM
+    dfly_model: str | None = None             # external hy4-flash draft GGUF
+    draft_tokens: int | None = None            # hy4-flash speculative tokens per verify window (1..7)
     data_dir: str | None = None                # where model files are stored (None: the Strata default)
     gpus: list[int] | None = None              # None = the engine's choice (all usable cards)
     gpu_roles: dict[str, str] | None = None    # {"1": "main", "0": "helper", "2": "off"}: a role for every card; None = the recommendation
@@ -174,6 +205,18 @@ class LaunchSettings:
             clean["extra"] = {str(k): str(v) for k, v in clean["extra"].items()}
         else:
             clean.pop("extra", None)
+        if clean.get("family") == "hy4next":
+            clean["family"] = "hy4-flash"
+            overrides = clean.get("extra", {})
+            for key in list(overrides):
+                for old, new in (("STRATA_HY4_", "STRATA_HY4_FLASH_"), ("HY4_", "HY4_FLASH_")):
+                    if key.startswith(old) and not key.startswith(new):
+                        overrides.setdefault(new + key[len(old):], overrides.pop(key))
+                        break
+        # Older hy4-flash presets named a prefetch size. It cannot determine whether
+        # the caller wants a full host copy or exclusive ownership of each expert.
+        if clean.get("family") == "hy4-flash" and (data or {}).get("expert_host") is not None and "resident_experts" not in clean:
+            clean.setdefault("extra", {}).setdefault("--expert-host", str(data["expert_host"]))
         return cls(**clean)
 
     def copy(self, **changes: Any) -> "LaunchSettings":
@@ -349,6 +392,10 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
 
 def check_context(s: LaunchSettings, *, max_fit_tokens: int | None = None) -> list[Notice]:
     out: list[Notice] = []
+    if is_hy4_gguf(s):
+        if s.context and s.context > 131072:
+            out.append(Notice("warn", f"{context_label(s.context)} is more than Hy4-Flash is set up for (128K).", ""))
+        return out
     if s.context is not None and s.context > 262144:
         out.append(Notice("warn", f"{context_label(s.context)} is more than the model was trained on (256K).",
                           "Setup adds rope scaling for it (experimental); answers may get less reliable."))
@@ -439,6 +486,12 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
                 parts.append(f"--model {s.model.lower()}" + (f" --family {s.family}" if s.family and s.family != "qwen" else ""))
         if s.data_dir:
             parts.append(f'--data-dir "{s.data_dir}"')
+        for key in ("engine_path", "pack_path", "expert_vram", "draft_tokens", "dfly_model"):
+            value = getattr(s, key)
+            if value is not None:
+                parts.append(f'--{key.replace("_", "-")} "{value}"')
+        if s.resident_experts:
+            parts.append("--resident-experts")
         if s.context:
             parts.append(f"--context {context_label(s.context).lower()}")
         if s.kv:
@@ -467,6 +520,12 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
     for k, v in sorted(s.extra.items()):
         if k == "STRATA_INK_TAIL_SKIP" and v in ("turbo", "turbo-max"):
             parts.append("--" + v)                      # the copyable line says --turbo / --turbo-max, as typed
+            continue
+        if k == "STRATA_DETERMINISTIC" and v == "1":
+            parts.append("--deterministic")              # the copyable line says --deterministic, as typed
+            continue
+        if k == "STRATA_INK_FAST_KERNELS" and v == "1":
+            parts.append("--fast-kernels")               # the copyable line says --fast-kernels, as typed
             continue
         parts.append(f"--set {k[2:] if k.startswith('--') else k}={v}" if v else f"--set {k[2:] if k.startswith('--') else k}")
     return " ".join(parts)
