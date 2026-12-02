@@ -1004,7 +1004,9 @@ export function splitExpiredArchivedSessions(
       kept.push(s);
       continue;
     }
-    const at = Date.parse(s.archivedAt ?? s.updatedAt ?? s.createdAt);
+    // Only a chat that records WHEN it was archived can expire. A chat archived before archivedAt existed (0.2.23 and older) has no date: it
+    // is never judged by its last update or its creation (that would delete every old archived chat at the first start); it is stamped first.
+    const at = s.archivedAt ? Date.parse(s.archivedAt) : NaN;
     if (Number.isFinite(at) && now - at >= ARCHIVED_CHAT_RETENTION_MS) {
       expired.push(s);
     } else {
@@ -1014,7 +1016,31 @@ export function splitExpiredArchivedSessions(
   return { kept, expired };
 }
 
+/**
+ * The archived chats that carry no archivedAt (archived by 0.2.23 or older) get archivedAt = now, so their seven days start now and a chat
+ * archived long ago is never deleted at the first start of the version that expires them. Returns the same list when none needs it.
+ */
+export function stampLegacyArchivedSessions(sessions: Session[], nowIso: string): { sessions: Session[]; stamped: number } {
+  let stamped = 0;
+  const next = sessions.map((s) => {
+    if (!s.archived || s.archivedAt) return s;
+    stamped++;
+    return { ...s, archivedAt: nowIso };
+  });
+  return { sessions: stamped ? next : sessions, stamped };
+}
+
+/**
+ * One expiry pass. A pass that had to stamp a legacy archived chat only stamps (and saves): it deletes nothing, so no chat can be stamped
+ * and deleted in the same load. Otherwise the chats archived seven days ago or more are deleted (not the one a turn is running in).
+ */
 export function pruneExpiredArchivedSessions(now = Date.now()): number {
+  const stamp = stampLegacyArchivedSessions(state.sessions, new Date(now).toISOString());
+  if (stamp.stamped) {
+    persistSessions(stamp.sessions);
+    set({ sessions: stamp.sessions });
+    return 0;
+  }
   const { expired } = splitExpiredArchivedSessions(state.sessions, now, new Set(liveTurns.keys()));
   if (!expired.length) return 0;
   for (const s of expired) deleteSession(s.id);
