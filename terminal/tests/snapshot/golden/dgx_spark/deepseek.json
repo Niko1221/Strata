@@ -216,7 +216,8 @@
     "aliases": [
      "deepseek-v4.1-flash-ist-das-2.00bpw"
     ],
-    "api_key": "<KEY>"
+    "api_key": "<KEY>",
+    "effort_position": "end"
    },
    "engine": {
     "exe": "<ROOT>/engine/strata-dsv41",
@@ -303,7 +304,8 @@
     "aliases": [
      "deepseek-v4.1-flash-ist-das-2.00bpw"
     ],
-    "api_key": "<KEY>"
+    "api_key": "<KEY>",
+    "effort_position": "end"
    },
    "engine": {
     "exe": "<ROOT>/engine/strata-dsv41",

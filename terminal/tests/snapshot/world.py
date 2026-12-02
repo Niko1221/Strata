@@ -43,6 +43,8 @@ CLEAR = ("STRATA_SETTINGS_FILE", "STRATA_CONNECTION_DIR", "CUDA_VISIBLE_DEVICES"
 
 
 def context_for(machine: Machine, model_set: ModelSet) -> int:
+    if model_set.multi_file:
+        return 131072
     if machine.key == "nv_12gb_streaming":
         return 65536
     if machine.key == "mac_small":
@@ -64,8 +66,8 @@ class World:
         self.pack = self.data / "packs" / mset.key
         self.mtp = self.data / "mtp" / "rt"
         self.gguf_dir = self.models / mset.model
-        self.exe = self.engine_dir / "strata"
-        self.tag = ({"qwen": "", "unsloth": "unsloth-"}[mset.family] + mset.model).lower()
+        self.exe = self.engine_dir / ("strata-dsv41" if mset.multi_file else "strata")
+        self.tag = ((mset.model_name + "-" if mset.multi_file else {"qwen": "", "unsloth": "unsloth-"}[mset.family]) + mset.model).lower()
         self.config_path = self.install / f"strata-{self.tag}.json"
         self.env = {
             "HOME": str(self.home), "USERPROFILE": str(self.home),
@@ -116,6 +118,23 @@ class World:
         that start from a saved model all start from this same file.  Differences between entry points are therefore never caused by it."""
         m, s = self.machine, self.mset
         ctx = context_for(m, s)
+        if s.multi_file:
+            cfg = {"exe": str(self.exe), "args": ["--pack", str(self.pack), "--max-context", str(ctx), "--eos", "1",
+                    "--vision", "on", "--dspark", "auto", "--dspark-conf", "0.65"],
+                   "cwd": str(ROOT), "tokenizer": str(self.pack / "tokenizer"), "model_name": s.model_name,
+                   "arch": "deepseek41", "log": str(self.install / f"strata-{self.tag}.log"), "lib_dirs": [], "port": 8080, "engine_ready_s": 3600}
+            if m.backend == "metal":
+                cfg["args"] = cfg["args"][:-4] + ["--dspark", "none"]
+            if m.backend == "hip":
+                import setup
+                with mock.patch.dict(os.environ):
+                    os.environ.pop("STRATA_DSV41_ASYNC_T", None)
+                    env = setup.dsv41_config_env(self.hardware_report()["gpus"])
+                if env:
+                    cfg["env"] = env
+            if m.backend in ("hip", "metal", "sycl"):
+                cfg["backend"] = m.backend
+            return cfg
         shard1 = self.gguf_dir / s.shards[0]
         ple = self.gguf_dir / s.shards[min(1, len(s.shards) - 1)]
         args = ["--pack", str(self.pack), "--native", str(shard1)]
