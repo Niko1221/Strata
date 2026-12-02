@@ -19,6 +19,13 @@ test('two or more slots ask for the title (serve gives it a slot of its own)', (
   assert.equal(skipAutoTitle(inkling(4), {}), false);
 });
 
+test('one slot that parks conversations in host RAM asks for the title: it costs no re-read (#7620)', () => {
+  assert.equal(skipAutoTitle({ ...inkling(1), slotCache: 2048 }, {}), false);
+  assert.equal(skipAutoTitle({ ...inkling(undefined), slotCache: 1 }, {}), false);
+  assert.equal(skipAutoTitle({ ...inkling(1), slotCache: 0 }, {}), true, 'an engine that does not park (an older one) keeps the provisional title');
+  assert.equal(skipAutoTitle({ ...inkling(1), slotCache: undefined }, {}), true);
+});
+
 test('other engines and API models are not touched', () => {
   assert.equal(skipAutoTitle({ arch: 'hy4flash', parallel: 1 }, {}), false);
   assert.equal(skipAutoTitle({ arch: null, parallel: 1 }, {}), false);

@@ -1257,6 +1257,7 @@ public:
         }
         return true;
     }
+    bool can_park() const override { return initialized_ && !model_.ls_active; }
     std::unique_ptr<ParkedState> park_slot(int slot, int seq_len) override {
         if (!initialized_ || model_.ls_active || slot < 0 || slot >= max_slots_ || seq_len <= 0 || slot >= (int)prompt_ckpts_.size()) return nullptr;
         auto& ck = prompt_ckpts_[slot];

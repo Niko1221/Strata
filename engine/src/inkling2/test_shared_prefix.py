@@ -567,6 +567,11 @@ class ParkedConversations(unittest.TestCase):
         self.assertEqual(reuse, 0)
         self.assertEqual(tokens, self.cold(follow))
 
+    def test_a_load_that_cannot_park_does_not_announce_a_budget(self):
+        # a layer split over two cards (or a backend without the hooks) cannot park: INFO must say 0, so the host does not ask for a title that would wipe the chat
+        e = self.engine(INK_TEST_NO_PARK="1")
+        self.assertEqual(e.info.get("slot_cache_mib"), "0")
+
     def test_a_backend_that_cannot_park_behaves_as_before(self):
         e = self.engine(INK_TEST_NO_PARK="1")
         e.request(CHAT, pin=None)

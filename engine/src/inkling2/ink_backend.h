@@ -138,6 +138,9 @@ public:
     // What the bytes of a parked state mean on THIS backend: the layout parts a file must match to be restored here (K/V type and layout, window, drafter state).
     // "" = this backend / load cannot export a conversation (layer split, elastic tiers ...): no file is written, none is read.
     virtual std::string conversation_identity() const { return std::string(); }
+    // Whether this load can park a conversation at all (park_slot / unpark_slot do something): the CUDA backend without a layer split, the mock. The serve loop reports and uses a
+    // --slot-cache-mib budget only when it can: the host asks the title only when the engine says it keeps the chat (a load that cannot answers slot_cache_mib=0).
+    virtual bool can_park() const { return false; }
     virtual std::unique_ptr<ParkedState> park_slot(int slot, int seq_len) {
         (void)slot; (void)seq_len;
         return nullptr;

@@ -640,6 +640,13 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     size_t sl = base.find_last_of("/\\");
     if (sl != std::string::npos) base = base.substr(sl + 1);
 
+    // A budget this load cannot use (a layer split over two cards, a backend without the hooks) is not announced: INFO says slot_cache_mib=0 and the host, which asks for a title only when
+    // the engine keeps the chat, skips it (a title that wipes the chat costs a full re-read: 27 s at 42K tokens on two A6000).
+    const bool slot_cache_usable = backend.can_park();
+    if (cfg.slot_cache_bytes > 0 && !slot_cache_usable)
+        std::fprintf(stderr, "[ink-serve] --slot-cache-mib %lld: this load cannot park a conversation (layer split over several cards, or a backend without the hooks): off\n",
+                     static_cast<long long>(cfg.slot_cache_bytes / 1048576));
+    const int64_t slot_cache_eff = slot_cache_usable ? cfg.slot_cache_bytes : 0;
     const int eff_max_ctx = (backend.effective_max_ctx() > 0) ? backend.effective_max_ctx() : cfg.bopts.max_ctx;
     const auto kv_str = [&]() -> const char* {
         const KvDtype kd = backend.stats().kv_dtype;
@@ -653,7 +660,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
           P, backend.supports_shared_checkpoint() ? 1 : 0, kv_str,
           (mf.m.dspark.present || backend.dspark_ready()) ? "dspark" : "none",
           use_dspark ? "dspark" : "off",
-          images_ok ? 1 : 0, c.image_token_id, kMaxParallelSlots, images_ok ? (vision_gpu ? "gpu" : "cpu") : "off", static_cast<int>(std::max<int64_t>(0, cfg.slot_cache_bytes) / 1048576));
+          images_ok ? 1 : 0, c.image_token_id, kMaxParallelSlots, images_ok ? (vision_gpu ? "gpu" : "cpu") : "off", static_cast<int>(std::max<int64_t>(0, slot_cache_eff) / 1048576));
     proto("READY %d stop hold holdb", eff_max_ctx);
 
     std::vector<ActiveReq> reqs(P);
@@ -674,7 +681,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     };
     std::vector<ParkedConv> parked;
     size_t parked_bytes = 0;
-    const size_t park_budget = static_cast<size_t>(std::max<int64_t>(0, cfg.slot_cache_bytes));
+    const size_t park_budget = static_cast<size_t>(std::max<int64_t>(0, slot_cache_eff));
     const int kParkMinTokens = std::max(1, cfg.park_min_tokens);   // a conversation shorter than this is cheaper to read again than to move
     // 0.2.25 item 1: the disk layer (ink_conv_disk.h). Its identity string says what the bytes mean: this engine build, the model file (name, size, build string, a hash of its first and last
     // MiB), and the backend's layout parts (K/V type, window, drafter state). A backend that cannot export a conversation answers "" and nothing is written or read.
