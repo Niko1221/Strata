@@ -32310,7 +32310,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1054,
+     "line": 1057,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32501,6 +32501,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_MLA_EXPANDED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 1593,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "ae56704e44",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "ae56704e44",
+   "last_date": "2026-12-02",
+   "status": "rollback",
+   "owner": "L32",
+   "note": "=0: the expanded-form MLA is not the default of prefill chunks of 1024+ tokens on NVIDIA sm_80+ (the absorbed form again, as before 0.2.25); --mla-prefill absorbed|expanded still chooses explicitly",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_MTP_FLOOR",
    "backends": [
     "cuda-hip"
@@ -32640,13 +32673,13 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 320,
+     "line": 322,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 694,
+     "line": 696,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33312,7 +33345,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 744,
+     "line": 746,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
