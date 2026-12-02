@@ -1,0 +1,15 @@
+https://github.com/Niko1221/Strata/releases/download/v0.2.21/strata-hy4-0.1.67-linux-aarch64-cuda-cuda13.tar.gz
+https://github.com/Niko1221/Strata/releases/download/v0.2.21/strata-hy4-0.1.67-linux-x86_64-cuda-cuda12.tar.gz
+https://github.com/Niko1221/Strata/releases/download/v0.2.21/strata-hy4-0.1.67-linux-x86_64-cuda-cuda13.tar.gz
+https://github.com/Niko1221/Strata/releases/download/v0.2.21/strata-hy4-0.1.67-linux-x86_64-hip-halo.tar.gz
+https://github.com/Niko1221/Strata/releases/download/v0.2.21/strata-hy4-0.1.67-linux-x86_64-hip-rx6000.tar.gz
+https://github.com/Niko1221/Strata/releases/download/v0.2.21/strata-hy4-0.1.67-linux-x86_64-hip-rx7900.tar.gz
+https://github.com/Niko1221/Strata/releases/download/v0.2.21/strata-hy4-0.1.67-linux-x86_64-hip-rx9070.tar.gz
+https://github.com/Niko1221/Strata/releases/download/v0.2.21/strata-hy4-0.1.67-linux-x86_64-sycl.tar.gz
+https://github.com/Niko1221/Strata/releases/download/v0.2.21/strata-hy4-0.1.67-macos-arm64-metal.tar.gz
+https://github.com/Niko1221/Strata/releases/download/v0.2.21/strata-hy4-0.1.67-windows-x86_64-cuda-cuda12.tar.gz
+https://github.com/Niko1221/Strata/releases/download/v0.2.21/strata-hy4-0.1.67-windows-x86_64-cuda-cuda13.tar.gz
+https://github.com/Niko1221/Strata/releases/download/v0.2.21/strata-hy4-0.1.67-windows-x86_64-hip-rdna2.tar.gz
+https://github.com/Niko1221/Strata/releases/download/v0.2.21/strata-hy4-0.1.67-windows-x86_64-hip-rdna3.tar.gz
+https://github.com/Niko1221/Strata/releases/download/v0.2.21/strata-hy4-0.1.67-windows-x86_64-hip-rx9070.tar.gz
+https://github.com/Niko1221/Strata/releases/download/v0.2.21/strata-hy4-0.1.67-windows-x86_64-hip-strix.tar.gz
