@@ -127,6 +127,10 @@ struct InkMetalRunner {
     // What DFlash 2 takes: the widened weights and the Q8 unembed screen (about 1.1 GiB) plus the per-slot context rings (about 43 MiB each); the load prints what it really took.
     static uint64_t df2_bytes_estimate(int slots) { return (1118ull << 20) + (uint64_t)std::max(1, slots) * (43ull << 20); }
     bool is_apple10 = false;
+    // STRATA_INK_M_INVARIANT=1 (opt-in, the Metal side of #6960's switch): a verify window of M = 2..8 rows (DFlash 2 checks kBlock = 8) returns bit-identical logits to
+    // one-token steps, so drafting cannot change greedy tokens.  Two things differ otherwise: on every GPU the BF16 mv / mm8 kernels
+    // sum a row in another order than mv1, and Apple10 switches the trunk to MPP from M = 4..5 and S6 to mm8 from M = 2.
+    bool verify_m1_match = false;
     bool use_mpp = false, use_mpp_trunk_f16 = false, use_mpp_trunk_i8 = false, use_dspark_f16 = false;
     int mpp_decomp_cap = 0;
 
@@ -151,7 +155,7 @@ struct InkMetalRunner {
     mtl::Pipeline p_top128_part, p_top128_red;
 
     // Pipelines
-    mtl::Pipeline p_lin_bf16_mv1, p_lin_bf16_mv, p_lin_bf16_mm8, p_lin_bf16_mm;
+    mtl::Pipeline p_lin_bf16_mv1, p_lin_bf16_mv, p_lin_bf16_mm8, p_lin_bf16_mm, p_lin_bf16_mv_m1order;
     mtl::Pipeline p_lin_q8_mv1, p_lin_q8_mv, p_lin_q8_mm8, p_lin_q8_mm;
     mtl::Pipeline p_lin_f32, p_lin_f32_mm, p_lin_f32_exact_mm;
     mtl::Pipeline p_lin_sk[9], p_lin_sk5_mm8, p_lin_sk6_mm8;
@@ -309,6 +313,7 @@ struct InkMetalRunner {
         // Create pipelines
         p_lin_bf16_mv1 = cx->pipeline(lib_codecs, "ink_linear_bf16_mv1");
         p_lin_bf16_mv  = cx->pipeline(lib_codecs, "ink_linear_bf16_mv");
+        p_lin_bf16_mv_m1order = cx->pipeline(lib_codecs, "ink_linear_bf16_mv_m1order");
         p_lin_bf16_mm8 = cx->pipeline(lib_codecs, "ink_linear_bf16_mm8");
         p_lin_bf16_mm  = cx->pipeline(lib_codecs, "ink_linear_bf16_mm");
         p_lin_q8_mv1   = cx->pipeline(lib_codecs, "ink_linear_q8row_mv1");
@@ -1056,9 +1061,13 @@ struct InkMetalRunner {
             }
         }
 
+        if (!(m5.active && !m5.exact)) {   // not the M5 Max FAST mode, which is lossy by design (its EXACT mode has exact_verify_m1_match)
+            const char* e = std::getenv("STRATA_INK_M_INVARIANT");
+            verify_m1_match = (e && e[0] == '1');
+        }
         fprintf(stderr,
-                "[ink_metal] runner ready: slots=%d ctx=%d batch=%d dflash2=%d dspark=%d vision=%s mpp=%d(trunk_f16=%d,trunk_i8=%d,kv_fp8=%d) m5max=%s | KV=%.1f MiB SC=%.1f MiB TotalAlloc=%.2f GiB\n",
-                max_slots, max_ctx, max_batch, (int)use_dflash2, (int)use_dspark,
+                "[ink_metal] runner ready: slots=%d ctx=%d batch=%d dflash2=%d verify_m1=%d dspark=%d vision=%s mpp=%d(trunk_f16=%d,trunk_i8=%d,kv_fp8=%d) m5max=%s | KV=%.1f MiB SC=%.1f MiB TotalAlloc=%.2f GiB\n",
+                max_slots, max_ctx, max_batch, (int)use_dflash2, (int)verify_m1_match, (int)use_dspark,
                 vis.loaded ? "loaded" : (pending_vision_path.empty() ? "off" : "lazy"),
                 (int)use_mpp, (int)use_mpp_trunk_f16, (int)use_mpp_trunk_i8, (int)kv_is_fp8,
                 m5.active ? (m5.exact ? "EXACT" : "FAST") : "OFF",
@@ -1153,6 +1162,11 @@ struct InkMetalRunner {
                 d.p = &p_lin_bf16_mv1;
                 d.grid[0] = (uint32_t)((N + 31) / 32);
                 d.tg[0] = 256;
+            } else if (verify_m1_match && M >= 2 && M <= 8) {
+                // A verify window: every row summed in mv1's order, so its logits equal a one-token step's (the unembed included)
+                d.p = &p_lin_bf16_mv_m1order;
+                d.grid[0] = (uint32_t)((N + 31) / 32);
+                d.tg[0] = 256;
             } else if (M >= 2 && M <= 8 && N >= 32768 && !(m5.active && m5.exact_verify_m1_match)) {
                 // On huge vocab unembed (N=200k), simdgroup_half8x8 mm8 beats register mv at M=2..8 (cuts DSpark k=2..4 by -0.7 ms!)
                 d.p = &p_lin_bf16_mm8;
@@ -1207,7 +1221,7 @@ struct InkMetalRunner {
                 d.tg[0] = 128;
             }
         } else if (ti.fmt >= FMT_S2 && ti.fmt <= FMT_S8) {
-            if (ti.fmt == FMT_S6 && M >= 2 && M <= 8 && is_apple10) {
+            if (ti.fmt == FMT_S6 && M >= 2 && M <= 8 && is_apple10 && !verify_m1_match) {
                 d.p = &p_lin_sk6_mm8;
                 d.grid[0] = (uint32_t)((N + 63) / 64);
                 d.tg[0] = 256;
@@ -1689,7 +1703,7 @@ struct InkMetalRunner {
             // Measured exact Apple10 crossover: BF16 mv beats MPP at M<=3, MPP wins at M>=4 (-6.7 ms at M=8!);
             // Q8_ROW 1B mv beats MPP at M<=4 (-4.4 ms at M=1!), MPP wins at M>=5 (-5.8 ms at M=8!).
             const bool trunk_is_q8 = (mod->man.get(p + ".attn.wq_du.weight").fmt == FMT_Q8ROW);
-            const int mpp_trunk_min_m = (m5.active && m5.exact_verify_m1_match) ? 9 : (is_apple10 ? (trunk_is_q8 ? 5 : 4) : 16);
+            const int mpp_trunk_min_m = ((m5.active && m5.exact_verify_m1_match) || verify_m1_match) ? 9 : (is_apple10 ? (trunk_is_q8 ? 5 : 4) : 16);
             const int i8_mm_min_m = []() {
                 const char* e = std::getenv("STRATA_INK_M5MAX_I8_MM_MIN_M");
                 return (e && std::atoi(e) > 0) ? std::atoi(e) : 5;

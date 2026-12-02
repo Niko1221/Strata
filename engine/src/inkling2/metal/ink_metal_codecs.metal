@@ -261,6 +261,48 @@ kernel void ink_linear_bf16_mv1(
     if (h3) { const float v3 = simd_sum(a3); if (lane == 0) Y[row0 + 3] = v3; }
 }
 
+// M = 2..8 rows with ink_linear_bf16_mv1's exact summation order for every row: the same lane-to-k assignment (8 weights per
+// step as two float4 dots added before the accumulate), the same K & 4 tail on lane 0, the same simd_sum.  A verify window
+// then returns the logits a one-token step would, so speculative decoding cannot change greedy tokens.  Grid (N + 31) / 32, 256 threads.
+kernel void ink_linear_bf16_mv_m1order(
+    device const ushort* W [[buffer(0)]],
+    device const float* X  [[buffer(1)]],
+    device float* Y        [[buffer(2)]],
+    constant int& N        [[buffer(3)]],
+    constant int& K        [[buffer(4)]],
+    constant int& M        [[buffer(5)]],
+    uint tg   [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]) {
+    const uint sg = tid >> 5, lane = tid & 31;
+    const int row0 = int(tg) * 32 + int(sg) * 4;
+    if (row0 >= N) return;
+    const int mm = min(M, 8);
+    for (int r = 0; r < 4; ++r) {
+        const int row = row0 + r;
+        if (row >= N) return;
+        device const ushort4* wp = (device const ushort4*)(W + (size_t)row * K);
+        const int K8 = K >> 3;
+        float a[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int k = int(lane); k < K8; k += 32) {
+            const int k2 = k * 2;
+            const float4 w0 = bf16x4_to_f32(wp[k2]), w1 = bf16x4_to_f32(wp[k2 + 1]);
+            for (int i = 0; i < mm; ++i) {
+                device const float4* xp = (device const float4*)(X + (size_t)i * K);
+                a[i] += dot(w0, xp[k2]) + dot(w1, xp[k2 + 1]);
+            }
+        }
+        if ((K & 4) != 0 && lane == 0) {
+            const int k2 = K8 * 2;
+            const float4 w0 = bf16x4_to_f32(wp[k2]);
+            for (int i = 0; i < mm; ++i) a[i] += dot(w0, ((device const float4*)(X + (size_t)i * K))[k2]);
+        }
+        for (int i = 0; i < mm; ++i) {
+            const float v = simd_sum(a[i]);
+            if (lane == 0) Y[(size_t)i * N + row] = v;
+        }
+    }
+}
+
 // --- BF16 simdgroup_matrix 8x64 GEMM for M=2..8 (ZERO M-waste for DSpark M=8 verify & draft!)
 kernel void ink_linear_bf16_mm8(
     device const ushort* W [[buffer(0)]],
