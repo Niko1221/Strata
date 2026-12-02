@@ -2993,7 +2993,7 @@ struct InkCudaRunner {
             // the small compact reserve was sized with the FP8 KV: COMPACT_KV=0 (FP16 KV) left 43 MiB and crashed at the first top-k, so it takes the shipped reserve
             // DFlash 2 as the drafter (STRATA_INK_DRAFTER=dflash2): its weights, rings and scratch come out of what the K/V may take
             const size_t df2_extra = df2_replaces_dspark(m.path) ? ((opt5060_r.compact_vram && m.all_sf4_vram) ? df2_real_bytes(max_slots)
-                                                                                                               : ((df2_total_mib(df2_variant(vtot < (24ull << 30)), max_slots) + 180) << 20)) : 0ull;
+                                                                                                               : ((df2_total_mib(df2_variant(vtot < (24ull << 30)), max_slots, df2_planned_rings_here(max_slots, vtot, m.all_sf4_vram)) + 180) << 20)) : 0ull;
             // COMPACT_HYBRID that still placed every expert on the card (a non-SF4 pack such as SQ-15 on a 16 GB card): the compact trunk is built, but every
             // workspace after the K/V keeps its non-all_sf4_vram size (moe_ws, d_w_scratch, d_ctrl_*, d_img_emb, the BF16 screen, cuBLAS' own workspace, no slab),
             // so it takes its own reserve (strata/core/ink_kv_reserve.hpp) plus the card's rtx_extra_res, and the 128 MiB floor below. Gated to the one case it was measured
@@ -3405,7 +3405,7 @@ struct InkCudaRunner {
             if (m.man.has_dspark && df2_replaces_dspark(m.path)) {
                 size_t vf_l = 0, vt_l = 0;
                 if (ink_cuda_mem_info(&vf_l, &vt_l, m.primary_gpu) == cudaSuccess)
-                    fp8_later = (df2_total_mib(df2_variant(vt_l < (24ull << 30)), max_slots) + 256ull) << 20;
+                    fp8_later = (df2_total_mib(df2_variant(vt_l < (24ull << 30)), max_slots, df2_planned_rings_here(max_slots, vt_l, m.all_sf4_vram)) + 256ull) << 20;
             }
             fp8_eng.init(m, max_batch, st, fp8_later);
         }

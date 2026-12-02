@@ -121,6 +121,44 @@ int main() {
         CHECK(d.open(root.string(), 1u << 20, ID, err));
         CHECK(fs::exists(root / "notes.txt") && !fs::exists(root / "conv-0000000000000001.inc.tmp"));
     }
+    // files near the cap (a 128K conversation is about 2.4 GB against an 8 GB cap): room is made BEFORE the write, the chat's earlier turns go first, the folder never holds more than the cap
+    {
+        const fs::path r2 = root / "near";
+        auto folder_bytes = [&]() { uint64_t t = 0; for (const auto& e : fs::directory_iterator(r2)) if (e.is_regular_file()) t += e.file_size(); return t; };
+        const uint64_t CAP = 100000;
+        ink2::ConvDisk d;
+        CHECK(d.open(r2.string(), CAP, ID, err));
+        // two files of 60 KB do not fit together: the older one goes, the newer is written, the total stays under the cap
+        CHECK(d.save(seq(1, 100), {}, blob(60000, 1).data(), 60000, err));
+        CHECK(d.save(seq(500, 100), {}, blob(60000, 2).data(), 60000, err));
+        CHECK(d.count() == 1 && d.total_bytes() <= CAP && folder_bytes() <= CAP);
+        CHECK(!d.has(seq(1, 100), {}) && d.has(seq(500, 100), {}));
+        // the same conversation written again with a file that alone is nearly the cap: replaced, not evicted by itself
+        CHECK(d.save(seq(500, 100), {}, blob(95000, 3).data(), 95000, err));
+        CHECK(d.count() == 1 && folder_bytes() <= CAP);
+        // larger than the cap: refused, the stored file stays
+        CHECK(!d.save(seq(900, 100), {}, blob(CAP, 4).data(), CAP, err) && d.count() == 1 && d.has(seq(500, 100), {}));
+        CHECK(!fs::exists(r2 / "conv-0000000000000000.inc.tmp"));
+        for (const auto& e : fs::directory_iterator(r2)) CHECK(e.path().extension() != ".tmp");
+    }
+    {
+        const fs::path r3 = root / "supersede";
+        const uint64_t CAP = 100000;
+        ink2::ConvDisk d;
+        CHECK(d.open(r3.string(), CAP, ID, err));
+        CHECK(d.save(seq(1, 100), {}, blob(30000, 1).data(), 30000, err));            // turn 1
+        CHECK(d.save(seq(1, 150), {}, blob(40000, 2).data(), 40000, err));            // turn 2 (turn 1 is a prefix of it)
+        CHECK(d.count() == 2);
+        CHECK(d.has(seq(1, 100), {}));                                                // the shorter file was used last: plain LRU would now evict turn 2
+        CHECK(d.save(seq(1, 200), {}, blob(45000, 3).data(), 45000, err));            // turn 3 does not fit next to both
+        CHECK(d.count() == 2 && d.total_bytes() <= CAP);
+        CHECK(!d.has(seq(1, 100), {}));                                               // the superseded turn 1 went
+        CHECK(d.has(seq(1, 150), {}) && d.has(seq(1, 200), {}));                      // turns 2 and 3 stay
+        // a different chat does not supersede: its files are only evicted by use
+        CHECK(d.save(seq(700, 100), {}, blob(30000, 4).data(), 30000, err));
+        CHECK(d.total_bytes() <= CAP && d.has(seq(700, 100), {}));
+        CHECK(d.written_bytes() > 0);
+    }
     fs::remove_all(root);
     if (failed) { std::fprintf(stderr, "ink_conv_disk_test: %d failed\n", failed); return 1; }
     std::printf("ink_conv_disk_test: ok\n");
