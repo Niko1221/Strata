@@ -13931,16 +13931,50 @@ private:
 
         const bool halo_df2_pol = (has_df2_ && !sampled && !halo_->cfg.exact_mode &&
                                    strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_DF2_POLICY", true));
+        static const bool halo_root_pld = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_ROOT_PLD", false);
+        if (halo_df2_pol && slot < static_cast<int>(halo_->pld.size())) {
+            halo_->pld[slot].begin_step(anchor_pos);
+        }
+        bool used_root_pld = false;
+        int32_t root_pld_c0 = -1;
         int32_t df_ids_saved[7]{};
         float   df_conf_saved[7]{};
-        if (has_df2_) {
+        if (has_df2_ && halo_df2_pol && halo_root_pld && halo_->cfg.pld &&
+            slot < static_cast<int>(halo_->pld.size()) && max_depth_allowed >= 4) {
+            auto& pld_s = halo_->pld[slot];
+            if (pld_s.root_pld_cool > 0) {
+                --pld_s.root_pld_cool;
+            } else {
+                int32_t rpld_cont[8]{};
+                int rpld_ng = 0;
+                const int n_rpld = pld_s.match_root_pld(anchor_pos, anchor_tok, /*min_ng=*/5, max_depth_allowed, rpld_cont, &rpld_ng);
+                if (n_rpld >= 4) {
+                    used_root_pld = true;
+                    root_pld_c0 = rpld_cont[0];
+                    if (tprof) (void)hipEventRecord(tev[1], stream_);
+                    float p_cum = 1.0f;
+                    for (int i = 0; i < n_rpld && n_sel < kTreeMaxM; ++i) {
+                        p_cum *= 0.92f;
+                        t_tok[n_sel] = rpld_cont[i];
+                        t_par[n_sel] = n_sel - 1;
+                        t_dep[n_sel] = i + 1;
+                        t_cond_q[n_sel] = 1.0f;
+                        t_prob[n_sel] = p_cum;
+                        ++n_sel;
+                    }
+                }
+            }
+        }
+        if (has_df2_ && !used_root_pld) {
             if (!df2_->draft(slot, anchor_tok, anchor_pos, df_ids_saved, df_conf_saved, err)) {
                 if (tprof) for (int i = 0; i < 4; ++i) (void)hipEventDestroy(tev[i]);
                 return 0;
             }
             if (tprof) (void)hipEventRecord(tev[1], stream_);
-            const double eff_pow = (halo_df2_pol ? 0.46 : 1.0) * df2_->conf_pow;
-            const double low_pow = (halo_df2_pol ? 0.85 : 1.0) * df2_->conf_pow;
+            const double cal_g = (halo_df2_pol && slot < static_cast<int>(halo_->pld.size()))
+                ? halo_->pld[slot].cal_gamma : 1.0;
+            const double eff_pow = (halo_df2_pol ? (0.46 * cal_g) : 1.0) * df2_->conf_pow;
+            const double low_pow = (halo_df2_pol ? (0.85 * cal_g) : 1.0) * df2_->conf_pow;
             double cum = 1.0;
             for (int i = 0; i < max_depth_allowed; ++i) {
                 const double rc = std::max(0.0, std::min(1.0, static_cast<double>(df_conf_saved[i])));
@@ -13955,7 +13989,7 @@ private:
                 t_prob[n_sel] = static_cast<float>(cum);
                 ++n_sel;
             }
-        } else {
+        } else if (!has_df2_) {
             const int H = dspark_cfg_.n_head;
             const int KV = dspark_cfg_.n_kv;
             const int hd = dspark_cfg_.head_dim;
@@ -14148,8 +14182,8 @@ private:
         }
 
         // WS7: Prompt Lookup Drafting (n-gram suffix continuation graft, 0.0000 KLD!)
-        bool pld_hit = false;
-        if (halo_->cfg.pld && slot < static_cast<int>(halo_->pld.size()) && max_depth_allowed >= 1) {
+        bool pld_hit = used_root_pld;
+        if (!used_root_pld && halo_->cfg.pld && slot < static_cast<int>(halo_->pld.size()) && max_depth_allowed >= 1) {
             int32_t pld_cont[8]{};
             const int n_pld = halo_->pld[slot].match_suffix(anchor_pos, anchor_tok, std::min(6, max_depth_allowed), pld_cont);
             if (n_pld > 0) {
@@ -14192,7 +14226,10 @@ private:
         int M = 1;
         double best_score = sampled ? 1.08 : (halo_->cfg.exact_mode ? 0.88 : 1.02);
         double chosen_cost_ratio = 1.0;
-        if (has_df2_ && halo_df2_pol) {
+        if (used_root_pld) {
+            M = std::min(n_sel, std::min(8, max_emit));
+            chosen_cost_ratio = 2.4;
+        } else if (has_df2_ && halo_df2_pol) {
             // Calibrated gfx1150 hardware millisecond cost model (measured B=1..10 verify+commit + DFlash 2 draft):
             static constexpr double kHaloVerifyMs[11] = {
                 0.0, 70.0, 121.0, 133.0, 144.0, 155.0, 166.0, 180.0, 194.0, 206.0, 218.0
@@ -14406,6 +14443,21 @@ private:
         if (halo_->cfg.pld && slot < static_cast<int>(halo_->pld.size())) {
             halo_->pld[slot].record(&anchor_tok, 1, anchor_pos);
             if (n_acc > 1) halo_->pld[slot].record(out_emitted, n_acc - 1, anchor_pos + 1);
+            if (used_root_pld) {
+                auto& pld_s = halo_->pld[slot];
+                if (n_acc <= 2) {
+                    if (root_pld_c0 >= 0) pld_s.mark_failed(anchor_tok, root_pld_c0);
+                    pld_s.root_pld_miss = std::min(pld_s.root_pld_miss + 1, 4);
+                    pld_s.root_pld_cool = 4 << pld_s.root_pld_miss;  // 8, 16, 32, 64 steps backoff
+                } else if (n_acc >= 4) {
+                    pld_s.root_pld_miss = 0;
+                    pld_s.root_pld_cool = 0;
+                }
+            } else if (halo_df2_pol) {
+                double pred_a = 1.0;
+                for (int i = 1; i < M; ++i) pred_a += static_cast<double>(t_prob[i]);
+                halo_->pld[slot].observe_df2(n_acc, pred_a);
+            }
         }
 
         // Async DFlash 2 / DSpark context commit for the n_acc winning tokens (stays queued on stream_!)

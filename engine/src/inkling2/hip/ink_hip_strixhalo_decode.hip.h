@@ -1715,10 +1715,103 @@ struct PldSlotHistory {
         std::memcpy(toks.data() + pos0, ids, static_cast<size_t>(n) * sizeof(int32_t));
     }
 
+    uint64_t failed_pld[64] = {};
+    int      failed_wr = 0;
+    int      failed_cnt = 0;
+    double   obs_acc_ema = 0.72;
+    double   obs_pred_ema = 0.72;
+    double   cal_gamma = 1.00;
+    int      last_anchor_pos = -1;
+    int      root_pld_cool = 0;
+    int      root_pld_miss = 0;
+
+    void reset_policy_state() noexcept {
+        failed_wr = 0;
+        failed_cnt = 0;
+        obs_acc_ema = 0.72;
+        obs_pred_ema = 0.72;
+        cal_gamma = 1.00;
+        last_anchor_pos = -1;
+        root_pld_cool = 0;
+        root_pld_miss = 0;
+    }
+
+    static uint64_t pack_pair(int32_t a, int32_t b) noexcept {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) | static_cast<uint64_t>(static_cast<uint32_t>(b));
+    }
+
+    bool is_failed(int32_t a, int32_t b) const noexcept {
+        const uint64_t k = pack_pair(a, b);
+        for (int i = 0; i < failed_cnt; ++i) {
+            if (failed_pld[i] == k) return true;
+        }
+        return false;
+    }
+
+    void mark_failed(int32_t a, int32_t b) noexcept {
+        const uint64_t k = pack_pair(a, b);
+        for (int i = 0; i < failed_cnt; ++i) {
+            if (failed_pld[i] == k) return;
+        }
+        failed_pld[failed_wr] = k;
+        failed_wr = (failed_wr + 1) & 63;
+        if (failed_cnt < 64) ++failed_cnt;
+    }
+
+    void begin_step(int anchor_pos) noexcept {
+        if (last_anchor_pos >= 0 && anchor_pos < last_anchor_pos) {
+            reset_policy_state();
+        }
+        last_anchor_pos = anchor_pos;
+    }
+
+    void observe_df2(int n_acc, double pred_acc) noexcept {
+        if (pred_acc < 1.05) return;
+        const double obs_r = std::max(0.05, std::min(1.0, static_cast<double>(n_acc - 1) / std::max(1.0, pred_acc - 1.0)));
+        obs_acc_ema  = 0.85 * obs_acc_ema  + 0.15 * static_cast<double>(n_acc);
+        obs_pred_ema = 0.85 * obs_pred_ema + 0.15 * pred_acc;
+        const double ratio = obs_pred_ema / std::max(1.0, obs_acc_ema);
+        // Gentle online calibration: discount overconfident drafts, mildly relax underconfident ones
+        double g = cal_gamma * (0.90 + 0.10 * ratio);
+        if (obs_r < 0.35) g = std::max(g, 1.05);
+        cal_gamma = std::max(0.88, std::min(1.65, g));
+    }
+
     void truncate(int keep_len) {
         if (keep_len >= 0 && static_cast<size_t>(keep_len) < toks.size()) {
             toks.resize(static_cast<size_t>(keep_len));
         }
+        if (keep_len == 0) reset_policy_state();
+    }
+
+    // Zero-draft Root-PLD: find longest exact n-gram match (8 down to min_ng) skipping blacklisted pairs.
+    int match_root_pld(int anchor_pos, int32_t anchor_tok, int min_ng, int max_cont, int32_t* out_cont, int* out_ng = nullptr) const noexcept {
+        if (max_cont <= 0 || anchor_pos < min_ng || static_cast<int>(toks.size()) < anchor_pos) return 0;
+        const int search_end = anchor_pos - 1;
+        const int search_beg = std::max(0, search_end - 16384);
+        for (int ng = std::min(8, anchor_pos); ng >= min_ng; --ng) {
+            for (int p = search_end - 1; p >= search_beg + ng - 1; --p) {
+                if (toks[p] != anchor_tok) continue;
+                bool ok = true;
+                for (int k = 1; k < ng; ++k) {
+                    if (toks[p - k] != toks[anchor_pos - k]) { ok = false; break; }
+                }
+                if (!ok) continue;
+                const int32_t c0 = (p + 1 < anchor_pos) ? toks[p + 1] : -1;
+                if (c0 < 0 || is_failed(anchor_tok, c0)) continue;
+                int got = 0;
+                for (int j = 1; j <= max_cont && p + j < anchor_pos; ++j) {
+                    const int32_t t = toks[p + j];
+                    if (t < 0) break;
+                    out_cont[got++] = t;
+                }
+                if (got > 0) {
+                    if (out_ng) *out_ng = ng;
+                    return got;
+                }
+            }
+        }
+        return 0;
     }
 
     // Find longest suffix match (n_gram in 4..2) ending at anchor_pos (with toks[anchor_pos] = anchor_tok)
