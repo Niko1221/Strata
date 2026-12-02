@@ -310,6 +310,7 @@ struct InkCudaModel {
     size_t elastic_max_body = 0;
     int elastic_cpu_threads = 0;
     bool elastic_armed = false;
+    bool elastic_tier = false;                      // the pool is the hybrid engine's slot pool (hybrid loads): experts leave by turning their slots off, the host copies exist already
     uint64_t elastic_arena_plan = 0;                // bytes of the host copy to reserve at the first eviction (set by the runner from max_ctx)
     uint64_t elastic_arena_used = 0;
     std::vector<int64_t> elastic_arena_off;         // per key: its slot in the host arena (-1 = none yet); a slot stays with its key
@@ -1165,7 +1166,11 @@ struct InkCudaModel {
                 }
             }
             if (tier_mode) {
+                // the slot pool in the elastic pool's virtual memory: the global K/V can then take chunks from it (hybrid.tier_shrink)
+                const char* kv_vmm_env_t = std::getenv("STRATA_INK_KV_VMM");
+                if (InkElasticSec4Pool::env_enabled() && !(kv_vmm_env_t && kv_vmm_env_t[0] == '0') && strata::core::vmm_available()) hybrid.tier_vmm = &elastic_sec4;
                 if (hybrid.tier_alloc()) {
+                    elastic_tier = hybrid.tier_vmm != nullptr;
                     const int E = man.c.n_experts;
                     size_t n_start = 0;
                     for (int di = 0; di < n_total; ++di) {
@@ -1346,6 +1351,7 @@ struct InkCudaModel {
             const size_t rb = elastic_arm_vram_bytes();
             if (rb > 0 && cudaMalloc(&d_elastic_reserve, rb) != cudaSuccess) { (void)cudaGetLastError(); d_elastic_reserve = nullptr; }
         }
+        elastic_heat_on();
         for (int il = 0; il < man.c.n_phys; ++il) {
             d_experts[il] = dalloc<InkExpertDev>(man.c.n_experts);
             INK_CK(cudaMemcpy(d_experts[il], h_exp.data() + (size_t)il * man.c.n_experts,
@@ -2579,6 +2585,34 @@ struct InkCudaModel {
     }
     uint8_t* d_elastic_reserve = nullptr;
 
+    // Routing heat (k_ink_heat_add): which experts to give up first is decided by how often the router picked them lately (a 32-token half-life),
+    // not only by their place in the pack's order. The slot pool of a hybrid load has its own usage policy, so this is for the d_sec4 pool only.
+    // STRATA_INK_ELASTIC_HEAT=0 keeps the order of the pack.
+    float* d_elastic_heat = nullptr;
+    void elastic_heat_on() {
+        if (!elastic_sec4.active() || elastic_tier) return;
+        const char* e = std::getenv("STRATA_INK_ELASTIC_HEAT");
+        if (e && e[0] == '0') return;
+        const size_t n = (size_t)man.c.n_phys * man.c.n_experts;
+        d_elastic_heat = dalloc<float>(n);
+        INK_CK(cudaMemset(d_elastic_heat, 0, n * sizeof(float)));
+        InkHeatCfg& hc = ink_heat_cfg();
+        hc.dev = d_elastic_heat;
+        for (int il = 0; il < man.c.n_phys && il < 24; ++il) {
+            const int visits = (il >= man.c.core_start && il < man.c.core_end) ? 3 : 1;   // the looped core runs 3 times per token
+            hc.decay[il] = std::pow(InkExpertHeatTracker::kDecayPerToken, 1.0f / (float)visits);
+        }
+    }
+    void elastic_refresh_heat() {
+        if (!d_elastic_heat) return;
+        cudaSetDevice(primary_gpu);
+        const size_t n = (size_t)man.c.n_phys * man.c.n_experts;
+        std::vector<float> h(n);
+        cudaDeviceSynchronize();   // the counts of the decode steps in flight are in
+        if (cudaMemcpy(h.data(), d_elastic_heat, n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) { (void)cudaGetLastError(); return; }
+        elastic_sec4.heat().set_recent(h.data(), (int)n);
+    }
+
     // The first expert is about to leave the card: start the hybrid engine (CPU pool, doorbell, prefill staging), reserve the host copy and pick the lane.
     // Lane: the exact one (the card copies a cold expert in and computes it with its own kernels: the same bits wherever the expert lives) whenever the host
     // copy can be pinned; STRATA_INK_EXACT=0 forces the CPU lane. On a pageable arena the CPU lane stays (the copy lane would sync on every visit).
@@ -2622,6 +2656,7 @@ struct InkCudaModel {
     // The K/V needs `want_chunks` more chunks than the card has free. Takes them from the coldest tail of d_sec4; they wait in the pool's donor list
     // and the K/V's map takes them from there (no cuMemRelease / cuMemCreate in between). Returns the chunks gained.
     int64_t reclaim_experts_for_kv(int64_t want_chunks, cudaStream_t sync_st) {
+        if (elastic_tier) return hybrid.tier_shrink(d_experts, sync_st, want_chunks, layer_has_host);
         if (!elastic_sec4.active() || want_chunks <= 0 || h_exp_shadow.empty()) return 0;
         const uint64_t gran = elastic_sec4.granularity();
         if (gran == 0) return 0;
@@ -2684,11 +2719,13 @@ struct InkCudaModel {
             cudaStreamSynchronize(sync_st);
             hybrid.exact_flush_key_bytes(sync_st);
         };
+        elastic_refresh_heat();   // who goes first: the router's own counts of the last tokens (the pack's order until there are enough)
         return elastic_sec4.reclaim_chunks(take, /*release_to_os=*/false, sync_fn, d2d_swap_fn, publish_fn);
     }
 
     // Chunks the K/V gave back (a context that ended): they map behind the experts that left, which are read back from the host copy.
     int64_t regrow_experts_from_donated(cudaStream_t sync_st) {
+        if (elastic_tier) return hybrid.tier_regrow(sync_st);
         if (!elastic_sec4.active() || !elastic_armed || elastic_sec4.donated_chunk_count() == 0 || h_exp_shadow.empty()) return 0;
         const int E = man.c.n_experts;
         auto h2d_reload = [&](int key, uint64_t dst_off, uint32_t bytes) -> bool {
@@ -2768,9 +2805,10 @@ struct InkCudaModel {
         stage_d_sec4[0] = nullptr;
         ls_active = false; n_stages = 1;
         if (d_elastic_reserve) { cudaFree(d_elastic_reserve); d_elastic_reserve = nullptr; }
+        if (d_elastic_heat) { ink_heat_cfg().dev = nullptr; cudaFree(d_elastic_heat); d_elastic_heat = nullptr; }
         if (elastic_sec4.active()) { elastic_sec4.release(); d_sec4 = nullptr; }
         h_exp_shadow.clear();
-        elastic_src.clear(); elastic_arena_off.clear(); elastic_armed = false; elastic_arena_used = 0;
+        elastic_src.clear(); elastic_arena_off.clear(); elastic_armed = false; elastic_tier = false; elastic_arena_used = 0;
         if (d_sec4) { cudaFree(d_sec4); d_sec4 = nullptr; }
         if (h_sec4_pinned) { cudaFreeHost(h_sec4_pinned); h_sec4_pinned = nullptr; }
         if (h_embed_raw) { cudaFreeHost(h_embed_raw); h_embed_raw = nullptr; d_embed_mapped = nullptr; }
@@ -3339,7 +3377,7 @@ struct InkCudaRunner {
                 kv_dev_ctx = std::max(256, std::min(max_ctx, (max_slots == 1) ? c1_init_dev_cap : 4096));
                 kv_host_ctx = 0;
                 kv_alloc_ctx = kv_dev_ctx;
-            } else if (max_slots == 1 && !m.ls_active && !m.ep2_active && !m.all_sf4_vram && kv_offload_mode == 0 && m.elastic_sec4.active() && m.n_host_experts == 0 &&
+            } else if (max_slots == 1 && !m.ls_active && !m.ep2_active && !m.all_sf4_vram && kv_offload_mode == 0 && m.elastic_sec4.active() && (m.n_host_experts == 0 || m.elastic_tier) &&
                        strata::core::vmm_available() && elastic_fits_max_ctx(avail_glob, per_pos_glob, max_ctx)) {
                 // Elastic expert pool: the whole global K/V stays on the card (kv_host_ctx = 0). It starts small and grows through the K/V's virtual memory;
                 // what the card does not have free by then comes from the coldest tail of d_sec4 (reclaim_experts_for_kv), never from mapped host RAM.
@@ -3957,7 +3995,7 @@ struct InkCudaRunner {
 
     // A conversation ended (the slot is reset) and experts are off the card: the K/V goes back to its start size and the chunks it frees take the experts back.
     void kv_vmm_trim_and_regrow_experts(int keep_pos = 8192) {
-        if (!kv_vmm || max_slots != 1 || kv_host_ctx > 0 || !m.elastic_sec4.active() || !m.elastic_armed || m.n_host_experts == 0) return;
+        if (!kv_vmm || max_slots != 1 || kv_host_ctx > 0 || !m.elastic_sec4.active() || m.elastic_sec4.mapped_chunks() >= m.elastic_sec4.total_chunks()) return;   // nothing left the card: nothing to give back
         const int target = std::max(256, std::min(kv_dev_ctx, keep_pos));
         if (target >= kv_dev_ctx) return;
         const uint64_t g = strata::core::vmm_granularity();

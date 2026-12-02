@@ -191,6 +191,22 @@ void test_elastic_pool_shrink_rescue_and_regrow() {
     for (int step = 0; step < 40; ++step) pool.heat().record_step(&tail_hot_key, 1, /*batch_m=*/1);
     CHECK(pool.heat().score(tail_hot_key) > pool.heat().score(0 * kExpPerLayer + 7));
 
+    // 3b. the card's decayed counts: the token count behind them is read off their total, and a measured rate outvotes the prior only as that grows
+    {
+        strata::ink::InkExpertHeatTracker t;
+        t.init(kLayers, kExpPerLayer, 6, 18, order);
+        const double full = 8.0 * 48.0 / (1.0 - (double)strata::ink::InkExpertHeatTracker::kDecayPerToken);
+        std::vector<float> counts((size_t)kTotal, 0.0f);
+        const int hot_key = order.back();
+        counts[(size_t)hot_key] = (float)(full * (1.0 - std::pow((double)strata::ink::InkExpertHeatTracker::kDecayPerToken, 64.0)));   // all the mass on one expert
+        t.set_recent(counts.data(), kTotal);
+        CHECK(std::fabs(t.tokens_seen() - 64.0f) < 1.5f);
+        CHECK(t.score(hot_key) > t.score(order.front()));       // 64 tokens of a single pick: it beats the prior of the best core expert
+        t.set_recent(std::vector<float>((size_t)kTotal, 0.0f).data(), kTotal);
+        CHECK(t.tokens_seen() < 0.5f);                          // nothing seen: back to the prior
+        CHECK(t.score(order.front()) > 2.5f * t.score(0));
+    }
+
     // 4. reclaim 16 chunks (32 MiB) for the K/V: the hot tail expert is rescued into a safe chunk
     std::vector<int> tier_of((size_t)kTotal, 0);
     std::vector<uint64_t> dev_off((size_t)kTotal, 0);
@@ -265,6 +281,31 @@ void test_elastic_pool_shrink_rescue_and_regrow() {
     std::printf("[PASS] InkElasticSec4Pool: 3x-loop order, prefill freeze, hot rescue, chunk hand-over and regrow, floor\n");
 }
 
+// A pool with no expert table (the hybrid engine's slot pool): the caller moves the end of the mapped prefix itself.
+void test_tail_moves_for_a_caller_managed_pool() {
+    set_env("STRATA_INK_ELASTIC_MIN_EXP_MIB", "256");   // 128 chunks kept
+    strata::ink::InkElasticSec4Pool pool;
+    CHECK(pool.init_vmm(200 * kSimGran, 200 * kSimGran, {}));
+    CHECK(pool.active() && pool.mapped_chunks() == 200);
+    const size_t live0 = g_live_os_chunks;
+    CHECK(pool.unmap_tail(50, /*release_to_os=*/false) == 50);   // 200 -> 150
+    CHECK(pool.mapped_chunks() == 150 && pool.donated_chunk_count() == 50 && g_live_os_chunks == live0);
+    CHECK(pool.unmap_tail(50, false) == 22);                    // the floor: 128 chunks stay
+    CHECK(pool.mapped_chunks() == 128 && pool.donated_chunk_count() == 72);
+    CHECK(pool.unmap_tail(1, false) == 0);
+    // the K/V takes 10 donated chunks and later gives them back; the pool maps what it is given first
+    std::vector<strata::core::VmmChunk> kv;
+    for (int i = 0; i < 10; ++i) kv.push_back(pool.take_donated_chunk());
+    CHECK(pool.donated_chunk_count() == 62);
+    CHECK(pool.map_tail(100, /*allow_os_alloc=*/false) == 62);  // only donated chunks: 128 -> 190
+    CHECK(pool.mapped_chunks() == 190 && g_live_os_chunks == live0);
+    for (auto h : kv) pool.donate_chunk(h);
+    CHECK(pool.map_tail(100, false) == 10 && pool.mapped_chunks() == 200);
+    CHECK(pool.map_tail(1, true) == 0);                         // the range is full
+    CHECK(pool.unmap_tail(30, /*release_to_os=*/true) == 30 && g_live_os_chunks == live0 - 30);
+    std::printf("[PASS] InkElasticSec4Pool: unmap_tail / map_tail for a caller-managed pool\n");
+}
+
 void test_k8v4_and_k8v8_tc_attn_non_saturation() {
     constexpr float kPScale = 32768.0f;
     // value amplitudes amax in [0.01, 64] and probabilities p in [0.05, 1]
@@ -313,6 +354,7 @@ void test_k8v4_and_k8v8_tc_attn_non_saturation() {
 
 int main() {
     test_elastic_pool_shrink_rescue_and_regrow();
+    test_tail_moves_for_a_caller_managed_pool();
     test_k8v4_and_k8v8_tc_attn_non_saturation();
     if (g_failures) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);

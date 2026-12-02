@@ -66,7 +66,9 @@ public:
         return (il >= core_start_ && il < core_end_) ? 3.0f : 1.0f;
     }
 
-    // Updates exponential moving average on decode/verify steps ONLY (frozen when M >= 16 prefill chunk!).
+    // `recent` is in picks per token (a looped layer's experts count once per visit, so the 3x is already in it): the cold hits per token an
+    // expert would cost if it left the card. It is fed either by record_step (host: one EMA bump per routed key of a decode / verify step; a
+    // prefill chunk, M >= 16, changes nothing) or by set_recent (the card's decayed counts, see k_ink_heat_add).
     void record_step(const int32_t* routed_keys, int count, int batch_m) noexcept {
         if (batch_m >= 16 || recent_.empty()) return;
         const float decay = (batch_m <= 1) ? kDecayPerToken : std::pow(kDecayPerToken, (float)std::min(batch_m, 8));
@@ -74,17 +76,35 @@ public:
         const float bump = 1.0f - kDecayPerToken;
         for (int i = 0; i < count; ++i) {
             const int k = routed_keys[i];
-            if (k >= 0 && (size_t)k < recent_.size()) {
-                recent_[(size_t)k] += bump;
-            }
+            if (k >= 0 && (size_t)k < recent_.size()) recent_[(size_t)k] += bump;
         }
+        tokens_seen_ += (float)std::max(1, batch_m);
     }
+    // counts[i] = the card's decayed pick count of key i (steady state: picks per token / (1 - gamma)). The number of tokens behind it is read off the
+    // total (8 picks x 48 visits per token): a few tokens of history do not outvote the prior.
+    void set_recent(const float* counts, int n) noexcept {
+        if (recent_.empty()) return;
+        double mass = 0.0;
+        for (int i = 0; i < n && (size_t)i < recent_.size(); ++i) {
+            recent_[(size_t)i] = counts[i] * (1.0f - kDecayPerToken);
+            mass += counts[i];
+        }
+        const double full = 8.0 * 48.0 / (1.0 - (double)kDecayPerToken);
+        const double fill = std::min(0.999, mass / full);
+        tokens_seen_ = (float)(std::log(1.0 - fill) / std::log((double)kDecayPerToken));
+    }
+    float tokens_seen() const noexcept { return tokens_seen_; }
 
+    // Residency score = expected cold hits per token that keeping the expert saves. Before anything has been seen it is the prior (the pack's own
+    // order: the position in vram_load_order, times the layer's visits, times a typical pick rate); with 128 tokens of history it is the measured rate.
     float score(int key) const noexcept {
         if (key < 0 || (size_t)key >= prior_.size()) return 0.0f;
         const int il = n_experts_ > 0 ? (key / n_experts_) : 0;
-        return loop_weight(il) * (0.35f * prior_[(size_t)key] + 0.65f * recent_[(size_t)key]);
+        const float conf = std::min(1.0f, tokens_seen_ / 128.0f);
+        const float prior_rate = loop_weight(il) * 0.0625f * prior_[(size_t)key];
+        return (1.0f - conf) * prior_rate + conf * recent_[(size_t)key];
     }
+
 
     float static_density_score(int key, uint32_t body_bytes) const noexcept {
         const float b = (float)std::max<uint32_t>(1u, body_bytes);
@@ -100,6 +120,7 @@ private:
     int core_end_   = 18;
     std::vector<float> prior_;
     std::vector<float> recent_;
+    float tokens_seen_ = 0.0f;
 };
 
 // ----------------------------------------------------------------------------
@@ -211,6 +232,35 @@ public:
     }
 
     size_t donated_chunk_count() const noexcept { return donor_chunks_.size(); }
+
+    // For a pool whose contents the caller manages itself (the hybrid engine's slot pool, no expert table here): the mapped part is a prefix of
+    // the range; these two move its end. The caller has moved or dropped whatever lived in the chunks it gives up (unmap_tail), and fills
+    // the chunks it gains (map_tail).
+    // Gives the top `take` mapped chunks (never below min_keep_bytes_) to the donor list, or back to the OS. Returns how many.
+    int64_t unmap_tail(int64_t take, bool release_to_os) {
+        if (!active_ || take <= 0) return 0;
+        const int64_t min_chunks = static_cast<int64_t>((min_keep_bytes_ + gran_ - 1) / gran_);
+        take = std::min(take, mapped_hi_ > min_chunks ? mapped_hi_ - min_chunks : 0);
+        int64_t n = 0;
+        for (int64_t c = mapped_hi_ - 1; n < take; --c, ++n) {
+            const strata::core::VmmChunk h = vmm_.unmap(c);
+            if (h != 0) {
+                if (release_to_os) strata::core::vmm_chunk_free(h);
+                else donor_chunks_.push_back(h);
+            }
+        }
+        mapped_hi_ -= n;
+        return n;
+    }
+    // Maps up to `add` chunks behind the mapped prefix: donated chunks first, new ones from the OS only when allowed. Returns how many.
+    int64_t map_tail(int64_t add, bool allow_os_alloc) {
+        if (!active_ || add <= 0 || mapped_hi_ >= vmm_.chunks()) return 0;
+        add = std::min(add, vmm_.chunks() - mapped_hi_);
+        if (!allow_os_alloc) add = std::min<int64_t>(add, static_cast<int64_t>(donor_chunks_.size()));
+        int64_t n = 0;
+        while (n < add && vmm_.map_range(mapped_hi_, mapped_hi_ + 1, [this] { return take_donated_chunk(); })) { ++mapped_hi_; ++n; }
+        return n;
+    }
 
     template <class SyncFn, class D2DSwapFn, class PublishFn>
     int64_t reclaim_chunks(int64_t need_chunks, bool release_to_os,
