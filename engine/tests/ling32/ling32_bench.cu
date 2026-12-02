@@ -131,7 +131,8 @@ int main(int argc, char** argv) {
                 std::vector<float> b1(a1.size()), b2(a1.size());
                 CK(cudaMemcpy(a1.data(), i1, a1.size() * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(a2.data(), i2, a1.size() * 4, cudaMemcpyDeviceToHost));
                 CK(cudaMemcpy(b1.data(), w1, a1.size() * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(b2.data(), w2, a1.size() * 4, cudaMemcpyDeviceToHost));
-                for (size_t i = 0; i < a1.size(); ++i) { ++total; if (a1[i] != a2[i] || std::memcmp(&b1[i], &b2[i], 4) != 0) ++bad; }
+                // (the one-warp reference writes weights only for the first 32 ranks: lane < top_n; the lists are compared in full, the weights of the first 32 ranks bit for bit)
+                for (size_t i = 0; i < a1.size(); ++i) { ++total; if (a1[i] != a2[i] || (static_cast<int>(i % tn) < 32 && std::memcmp(&b1[i], &b2[i], 4) != 0)) ++bad; }
             }
             std::printf("  ALF-LB parallel vs reference: %ld of %ld (expert, weight) pairs differ  %s\n", bad, total, bad == 0 ? "IDENTICAL" : "MISMATCH");
             {   // the lookahead list (32 ranked experts, 1 token, groups masked / all selectable): the one-warp reference against the parallel kernel
