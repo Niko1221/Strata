@@ -82,6 +82,14 @@ class Picture(unittest.TestCase):
                 srv.server_close()
 
 
+class ContextOfTheInstalledModel(unittest.TestCase):
+    def test_the_context_comes_from_ling32s_own_flag(self):
+        from strata_control import models
+        cfg = {"arch": "ling32", "model_name": "ling-3.2-air-sq-96", "args": ["--model", "m.strata", "--ctx", "131072"]}
+        row = models._summary("ling-3.2-air-sq-96", Path("strata-ling-3.2-air-sq-96.json"), b"{}", cfg, {"ok": True, "components": [], "issues": []})
+        self.assertEqual(row["context_tokens"], 131072)
+
+
 class PlatformCodes(unittest.TestCase):
     def setUp(self):
         from tools import strata_mcp

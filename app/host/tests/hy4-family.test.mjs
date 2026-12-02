@@ -150,11 +150,11 @@ test('Hy4-Flash on-demand Vision fetch, Step 4 tune() vision preservation, and U
   assert.match(bridge, /known\.vision === false && vision === true/);
   assert.match(bridge, /isHy4Route = route\.kind === 'local' && \/\^hy4-flash\/i\.test/);
   assert.match(composer, /hy4Efforts = \['Off', 'High', 'Max'\]/);
-  assert.match(composer, /isHy4Active[\s\S]*'High' : isInklingActive \? 'Low' : 'Medium'/);
-  assert.match(models, /isHy4Selected = selectedFamily\?\.family === HY4_FAMILY/);
+  assert.match(composer, /isHy4Active[\s\S]*'High' : isInklingActive \? 'Low' : isLingActive \? 'Off' : 'Medium'/);
+  assert.match(models, /isHy4Selected = isNativeStrataFamily\(selectedFamily\?\.family\)/);
   assert.match(models, /!isHy4Selected \? <NativeTuneBadge/);
   assert.match(models, /!isHy4Selected \? <Btn icon="gauge"/);
-  assert.match(guided, /isHy4Selected = selectedFamily\?\.family === HY4_FAMILY/);
+  assert.match(guided, /isHy4Selected = isNativeStrataFamily\(selectedFamily\?\.family\)/);
   assert.match(settings, /HY4_HIDDEN_FIELDS/);
   assert.match(settings, /isHy4 \? \['dfly2', 'off'\]/);
   assert.match(sidebar, /nativeFamily\?\.title \?\? nativeCurrent\?\.label/);
