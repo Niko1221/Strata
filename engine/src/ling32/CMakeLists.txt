@@ -145,6 +145,9 @@ if(LING32_SYCL)
   add_executable(ling32_moe_sy_test ${_tests_dir}/ling32_moe_sy_test.cpp)   # L32-SY-MOE: routed experts, router, swiglu, combine against their CPU models
   target_link_libraries(ling32_moe_sy_test PRIVATE ling32_gpu)
   add_test(NAME ling32_moe_sy_test COMMAND ling32_moe_sy_test ${_tests_dir}/data)
+  add_executable(ling32_sy_mla_fd_test ${_tests_dir}/ling32_sy_mla_fd_test.cpp)   # L32-SY-MLA: flash-decoding MLA attention against the original kernel
+  target_link_libraries(ling32_sy_mla_fd_test PRIVATE ling32_gpu)
+  add_test(NAME ling32_sy_mla_fd_test COMMAND ling32_sy_mla_fd_test)
   add_executable(ling32_sy_bench ${_tests_dir}/ling32_sy_bench.cpp)   # decode-step kernel cost model at the real shapes (not a ctest entry)
   target_link_libraries(ling32_sy_bench PRIVATE ling32_gpu)
   if(Python3_FOUND)
