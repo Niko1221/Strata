@@ -63,6 +63,8 @@ WORDS = {
     "setup_ok": "engine for {model}: {version} in {folder}",
     "setup_skip": "no engine for {model} is installed: the model is downloaded and prepared now; set it up again when the engine can be fetched",
     "update_label": "Model engine",
+    # 0.2.25 (LIVE-TEST-0171): the new engine is placed beside the old one; a model that is running keeps the old one until it is started again
+    "restart": "Restart the model to use it: the one that is running keeps the old engine.",
 }
 
 
@@ -288,6 +290,25 @@ def _prune(shape_root: Path, shape: str, keep_name: str) -> list[str]:
     return removed
 
 
+def decide_one(feed, ctx, shape: str, title: str | None = None) -> dict:
+    """What an update would do for the engine of `shape`, from the feed alone (nothing is downloaded): ``status`` available, current or none-for-this-pc, with the
+    installed and the offered version, the title a person reads and the download size. The same choice ``update_one`` makes."""
+    from strata_control import feed as feedmod
+    name = shown(shape, title or title_from_feed(feed, shape))
+    have = newest_version(shape, ctx.components)
+    row = {"shape": shape, "component": component_id(shape), "title": name, "installed": have, "offered": None, "status": "none-for-this-pc", "download_bytes": 0}
+    pkg, reasons = choose(feed, shape, ctx.hardware, title=name if name != shape else None)
+    if pkg is None:
+        row.update(note=WORDS["not_in_feed"].format(model=name), reasons=reasons)
+        return row
+    row["offered"] = pkg.version
+    if have and feedmod.version_key(pkg.version) <= feedmod.version_key(have):
+        row["status"] = "current"
+        return row
+    row.update(status="available", download_bytes=pkg.size)
+    return row
+
+
 def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: str | None = None) -> dict:
     """Bring the engine of `shape` up to the feed's: fetch the newest package that fits this PC (resumable download, archive SHA-256, the manifest hash the signed feed names,
     the package signature, every file's hash, the shape named in the manifest), put it NEXT TO the older ones, start it once (`--version`) and only then keep it. The Strata engine is
@@ -297,7 +318,7 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
     comp = component_id(shape)
     name = shown(shape, title or title_from_feed(feed, shape))                   # what a person reads; `shape` and `comp` stay the keys
     have = newest_version(shape, ctx.components)
-    result = {"component": comp, "shape": shape, "status": "current" if have else "none-installed", "changed": False, "installed_before": have}
+    result = {"component": comp, "shape": shape, "title": name, "status": "current" if have else "none-installed", "changed": False, "installed_before": have}
     if not have and not install_missing:
         return result
     pkg, reasons = choose(feed, shape, ctx.hardware, title=name if name != shape else None)
@@ -396,12 +417,12 @@ LOCK_POLL_S = 1.0
 
 
 def ensure(shape: str, source: str, *, components: Path | None = None, hardware: dict | None = None, emit: Callable[[str], None] = print, cancel=None,
-           quiet_when_current: bool = True, title: str | None = None, automatic: bool = False) -> Path | None:
+           quiet_when_current: bool = True, title: str | None = None, automatic: bool = False, progress: Callable[[int], None] | None = None) -> Path | None:
     """The engine of `shape` is installed and up to date, from the signed feed at `source` (a URL or a folder). Returns its program, or None with one plain line through `emit` when
     there is none (not in the feed, nothing for this PC, the feed cannot be read). A newer package is fetched only when the feed can be read; an installed one keeps running when it
     cannot. This is what setup and `strata launch` call when a model of that shape is chosen.  `automatic` (`strata launch`): with an engine installed,
     the check for a newer one is a read nobody asked for, so a feed host that refused within the last hours is not asked again (netpolicy rule 4b);
-    without one the feed is always read."""
+    without one the feed is always read.  ``progress(percent)``: the download of the package, for a screen with a bar (0.2.25: the launch's bar stayed at 0% for the whole download)."""
     from strata_control import acquisition, feed as feedmod, signing, updater
     components = Path(components) if components else ec.components_dir()
     hw = hardware or updater.detect_hardware()
@@ -412,7 +433,8 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
     ctx = updater.Context(components=components, source=source, trusted=signing.load_trusted_keys(), hardware=hw, cancel=cancel,
                           feed_timeout=5.0 if have else 30.0,           # an installed engine: a launch must not wait long for a feed that is not there
                           automatic=bool(automatic and have),
-                          emit=lambda event: emit(event["message"]) if event.get("event") == "phase" and event.get("message") and event.get("phase") != "feed" else None)
+                          emit=lambda event: (progress(int(event.get("percent") or 0)) if progress is not None else None) if event.get("event") == "progress" else
+                          (emit(event["message"]) if event.get("event") == "phase" and event.get("message") and event.get("phase") != "feed" else None))
     try:
         deadline = time.monotonic() + (0.0 if automatic else LOCK_WAIT_S)
         while True:
