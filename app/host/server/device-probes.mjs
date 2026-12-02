@@ -92,7 +92,7 @@ export async function detectDrmGpus() {
   return result;
 }
 /** `transfer: false` skips the PCIe throughput sample (a second nvidia-smi); it only means something while a model runs. */
-export async function readGpuTelemetry(gpus, { transfer: wantTransfer = true, run = probe } = {}) {
+export async function readGpuTelemetry(gpus, { transfer: wantTransfer = true, windowsPoll = true, run = probe } = {}) {
   const now=new Date().toISOString();
   const hasNvidia=gpus.some(g=>g.vendor==='nvidia');
   let raw=hasNvidia?await run('nvidia-smi',['--query-gpu=uuid,temperature.gpu,utilization.gpu,memory.used,power.draw,power.limit,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,fan.speed,clocks.current.graphics','--format=csv,noheader,nounits'],2000):'';
@@ -103,7 +103,7 @@ export async function readGpuTelemetry(gpus, { transfer: wantTransfer = true, ru
   return Promise.all(gpus.map(async gpu=>{
     let reading=nvidia.get(gpu.id)??{id:gpu.id??`${gpu.vendor}:${gpu.index}`,temperatureC:null,utilizationPct:null,memoryUsedGb:null,powerW:null,powerLimitW:null,pcieGen:null,pcieGenMax:null,pcieWidth:null,pcieRxMbs:null};
     if(gpu.vendor==='nvidia')reading={...reading,pcieRxMbs:transfer.get(gpu.sensorIndex??gpu.index)??null};
-    if(gpu.luid&&!nvidia.has(gpu.id)) {
+    if(gpu.luid&&!nvidia.has(gpu.id)&&windowsPoll) {
       const counters=windowsGpuReading(gpu.luid);
       if(counters)reading={...reading,utilizationPct:counters.utilizationPct,memoryUsedGb:round(counters.memoryUsedGb,2),temperatureC:counters.temperatureC??null};
     }

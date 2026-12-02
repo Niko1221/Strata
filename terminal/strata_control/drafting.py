@@ -263,6 +263,7 @@ PACK_SHA256 = "cda40d62d0eb8f37ed6e272142641a1d2f0de4a32f9e14d0416e7a71534849f1"
 # (drafting_fetch.convert_selector, no network, a second or two); the engine reads either pack and says "selector codebooks: Q4_0 rows" when it loads the converted one.
 CONVERTED_NAME = "qwen3.8-flash-next-dflash2.q4_0-selq4.pack"
 CONVERTED_BYTES = 339694592
+PACK_BYTES_SELQ4 = CONVERTED_BYTES
 CONVERTED_SHA256 = "4a42b98220ea7880664002c8edda1563aecbae754b762a2e2f31b2b91ee93ecd"
 _MARK_SELQ4 = b"selector codebooks: Q4_0 rows"      # text of an engine that reads such a pack (src/core/dflash2.cpp)
 # The tuned drafter (round 0216, DF-SHIP; phaseA-tests/round0215/RESULTS-DF2WS.md sections 15-20): the published weights, fine-tuned by Strata on the 4-bit targets' own
@@ -669,6 +670,14 @@ def file_fit(args: list[Any], data_dir: str | Path | None = None) -> str:
 def _here(path: Path) -> bool:
     try:
         return path.is_file() and path.stat().st_size > (1 << 20)
+    except OSError:
+        return False
+
+
+def pack_complete(path: str | Path, expected_bytes: int) -> bool:
+    try:
+        p = Path(path)
+        return not p.is_symlink() and p.is_file() and p.stat().st_size == expected_bytes
     except OSError:
         return False
 
@@ -1876,6 +1885,9 @@ def engine_info(args: list[Any], log_text: str = "", note: str = "") -> dict[str
     """The facts of one engine start for /metrics and the apps: ``drafting`` (mtp | dflash2 | dspark | off) and ``drafting_note`` (plain words, or ""): the one drafter this
     start loads (``--draft dflash2`` without ``--mtp``, ``--draft dspark``, ``--mtp`` without ``--draft``), and why it is not the one asked for. The engine's own log wins over the choice."""
     items = [str(a) for a in args]
+    if ("--draft", "dfly") in zip(items, items[1:]):
+        disabled = ("--draft-max", "0") in zip(items, items[1:])
+        return {"drafting": "off" if disabled else "dfly", "drafting_note": ""}
     asked_dflash2 = any(items[i] == "--draft" and i + 1 < len(items) and items[i + 1] == "dflash2" for i in range(len(items)))
     asked_dspark = any(items[i] == "--draft" and i + 1 < len(items) and items[i + 1] == "dspark" for i in range(len(items)))
     fell_back = fallback_note(log_text) if asked_dflash2 else ""

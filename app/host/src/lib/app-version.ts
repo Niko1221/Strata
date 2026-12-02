@@ -14,3 +14,11 @@ export function releaseVersionBadge(version: string | null | undefined): string 
   if (!v) return undefined;
   return /^\d/.test(v) ? `v${v}` : v;
 }
+
+/** Build the window / tab title showing Strata's app and engine versions without cluttering the sidebar. */
+export function formatWindowTitle(appVersion: string | null | undefined, engineVersion?: string | null): string {
+  const app = releaseVersionBadge(appVersion);
+  const engine = typeof engineVersion === 'string' && engineVersion.trim() && engineVersion.trim().toLowerCase() !== 'not installed' ? engineVersion.trim() : '';
+  if (!app && !engine) return 'Strata';
+  return [app ? `Strata ${app}` : 'Strata', engine ? `Engine ${engine}` : ''].filter(Boolean).join(' · ');
+}

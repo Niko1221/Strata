@@ -1167,6 +1167,28 @@ struct InkDSpark {
     __half*   d_unembed_fp16 = nullptr;  // Optional FP16 unembed on V100 sm_70 (32GB) -> 0.67 ms TC screening!
     bool cache_is_fp16 = false;
     bool ctx_is_host[3] = {false, false, false};
+    // #6770: with the runner's global K/V in virtual memory (r.kv_vmm) the drafter's global context grows the same way: an address range for max_ctx, physical memory mapped as it grows, no copy
+    bool ctx_vmm[3] = {false, false, false};
+    strata::core::VmmRange ctx_vr_k[3], ctx_vr_v[3];
+    // --kv-prealloc: the whole max_ctx of the global context mapped now; false: it does not fit
+    bool ctx_prealloc() {
+        for (int il = 0; il < 3; ++il)
+            if (ctx_vmm[il] && ctx_cap[il] < max_ctx) {
+                if (!ctx_vmm_map(il, max_ctx)) return false;
+                ctx_cap[il] = max_ctx;
+            }
+        if (draft_graph) { cudaGraphExecDestroy(draft_graph); draft_graph = nullptr; }
+        if (beam_graph)  { cudaGraphExecDestroy(beam_graph);  beam_graph = nullptr; beam_graph_w = 0; }
+        return true;
+    }
+    bool ctx_vmm_map(int il, int upto_pos) {
+        const uint64_t g = strata::core::vmm_granularity();
+        if (g == 0) return false;
+        const uint64_t bytes = (uint64_t)upto_pos * kInkKVHeads * kInkHeadDim * sizeof(__half);
+        cudaSetDevice(m.primary_gpu);
+        auto take0 = [] { return (strata::core::VmmChunk)0; };
+        return ctx_vr_k[il].map_range(0, (int64_t)((bytes + g - 1) / g), take0) && ctx_vr_v[il].map_range(0, (int64_t)((bytes + g - 1) / g), take0);
+    }
     void* h_ctx_k_raw[3] = {nullptr, nullptr, nullptr};
     void* h_ctx_v_raw[3] = {nullptr, nullptr, nullptr};
 
@@ -1342,6 +1364,17 @@ struct InkDSpark {
             }
             ctx_is_host[il] = false;
             ctx_cap[il] = is_swa_l ? swa_cap : eff_glob_init;
+            if (!is_swa_l && r.kv_vmm && max_ctx > ctx_cap[il]) {
+                const uint64_t span = (uint64_t)std::max(max_ctx, r.kv_req_ctx) * kInkKVHeads * kInkHeadDim * sizeof(__half);
+                ctx_vmm[il] = ctx_vr_k[il].reserve(span) && ctx_vr_v[il].reserve(span) && ctx_vmm_map(il, ctx_cap[il]);
+                if (ctx_vmm[il]) {
+                    d_ctx_k[il] = reinterpret_cast<__half*>(ctx_vr_k[il].base());
+                    d_ctx_v[il] = reinterpret_cast<__half*>(ctx_vr_v[il].base());
+                    continue;
+                }
+                ctx_vr_k[il].release();
+                ctx_vr_v[il].release();
+            }
             d_ctx_k[il] = dalloc<__half>((size_t)ctx_cap[il] * kInkKVHeads * kInkHeadDim);
             d_ctx_v[il] = dalloc<__half>((size_t)ctx_cap[il] * kInkKVHeads * kInkHeadDim);
         }
@@ -2020,6 +2053,16 @@ struct InkDSpark {
                 ready = false;
                 return false;
             }
+            if (ctx_vmm[il]) {
+                if (!ctx_vmm_map(il, target)) {
+                    std::fprintf(stderr, "[InkDSpark] Tight VRAM while growing global ctx %d -> %d (virtual memory); disabling DSpark gracefully\n", ctx_cap[il], target);
+                    ready = false;
+                    return false;
+                }
+                ctx_cap[il] = target;
+                grew = true;
+                continue;
+            }
             INK_CK(cudaStreamSynchronize(r.st));
             const size_t new_elems = (size_t)target * kInkKVHeads * kInkHeadDim;
             const size_t old_bytes = (size_t)ctx_cap[il] * kInkKVHeads * kInkHeadDim * sizeof(__half);
@@ -2588,6 +2631,10 @@ struct InkDSpark {
                 if (h_ctx_v_raw[il]) { cudaFreeHost(h_ctx_v_raw[il]); h_ctx_v_raw[il] = nullptr; }
                 d_ctx_k[il] = nullptr; d_ctx_v[il] = nullptr;
                 ctx_is_host[il] = false;
+            } else if (ctx_vmm[il]) {
+                d_ctx_k[il] = nullptr; d_ctx_v[il] = nullptr;
+                ctx_vr_k[il].release(); ctx_vr_v[il].release();
+                ctx_vmm[il] = false;
             } else {
                 if (d_ctx_k[il]) { cudaFree(d_ctx_k[il]); d_ctx_k[il] = nullptr; }
                 if (d_ctx_v[il]) { cudaFree(d_ctx_v[il]); d_ctx_v[il] = nullptr; }
