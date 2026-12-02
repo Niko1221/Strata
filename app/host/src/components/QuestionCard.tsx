@@ -18,13 +18,9 @@ export function QuestionCard({ sessionId, ask }: { sessionId: string; ask: Agent
     const cardRef = useRef<HTMLElement | null>(null);
     const ime = useRef(createImeGuard());
 
-    // Auto-focus the first question's answer field when the card appears so typing lands directly in the card (#6668).
+    // Bring the question card gently into view when it appears, without stealing focus into the fallback text field (#6668).
     useEffect(() => {
-        const first = ask.questions[0];
-        if (!first) return;
         const frame = requestAnimationFrame(() => {
-            const input = inputRefs.current[first.id];
-            if (input && !input.disabled) input.focus({ preventScroll: true });
             cardRef.current?.scrollIntoView?.({ block: 'nearest' });
         });
         return () => cancelAnimationFrame(frame);
@@ -150,10 +146,10 @@ export function QuestionCard({ sessionId, ask }: { sessionId: string; ask: Agent
       </div>
       {problem ? <p className="small inline-error askq__problem" role="alert">{problem}</p> : null}
       <div className="askq__acts">
-        <Btn size="sm" icon="stop" variant="secondary" disabled={busy} title={tr("Stop the assistant now")} onClick={onStop}>{busyMode === 'stop' ? tr("Stopping…") : tr("Stop")}</Btn>
+        <Btn size="sm" icon="stop" variant="danger" disabled={busy} title={tr("Stop the assistant now")} onClick={onStop}>{busyMode === 'stop' ? tr("Stopping…") : tr("Stop task")}</Btn>
         <span className="spacer"/>
         {multiQuestion ? <span className="xs muted askq__progress" aria-live="polite">{doneCount} / {ask.questions.length}</span> : null}
-        <Btn size="sm" disabled={busy} title={tr("Skip this question and let the assistant continue")} onClick={() => void send(true)}>{busyMode === 'skip' ? tr("Skipping…") : tr("Skip")}</Btn>
+        <Btn size="sm" variant="ghost" disabled={busy} title={tr("Skip this question and let the assistant continue")} onClick={() => void send(true)}>{busyMode === 'skip' ? tr("Skipping…") : tr("Skip")}</Btn>
         <Btn variant="primary" size="sm" disabled={busy || !complete} onClick={() => void send(false)}>{busyMode === 'send' ? tr("Sending…") : tr("Send answer")}</Btn>
       </div>
     </section>;
