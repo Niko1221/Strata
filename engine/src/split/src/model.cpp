@@ -359,7 +359,11 @@ struct Up {
         ExpertCache& ec = c.ec;
         ec.fixed_residency = true;
         ec.n_pools = 1;
-        ec.n_slots = ec.n[0] = EXPERT_WINDOW_SLOTS;
+        int cold = 0;
+        for (const auto& layer : res) cold += (int) std::count(layer.begin(), layer.end(), char{0});
+        // If every cold expert fits, every lookup hits and CLOCK never needs a victim.
+        ec.n_slots = ec.n[0] = std::min(cold, EXPERT_WINDOW_SLOTS);
+        if (env_int("FNX_PF_DECODE_CACHE", 0)) ec.max_extra_slots = cold - ec.n_slots;
         size_t gu_max = 0, dn_max = 0;
         for (const LayerW& L : c.L) gu_max = std::max(gu_max, L.gu_e_stride), dn_max = std::max(dn_max, L.down_e_stride);
         ec.dn_off[0] = gu_max;
@@ -372,7 +376,7 @@ struct Up {
         std::vector<const char*> epg(hgu), epd(hdn);
         for (size_t i = 0; i < hgu.size(); ++i) {
             const int l = (int) i / NEXP, e = (int) i % NEXP;
-            if (res[(size_t) l][(size_t) e]) slots[i] = ec.n_slots + (int) i;
+            if (res[(size_t) l][(size_t) e]) slots[i] = ec.n_slots + ec.max_extra_slots + (int) i;
             else if ((int) owner.size() < ec.n_slots) {
                 const int s = (int) owner.size();
                 owner.push_back((int) i);
@@ -383,16 +387,21 @@ struct Up {
                 epg[i] = at; epd[i] = at + gu_max;
             }
         }
-        if ((int) owner.size() != ec.n_slots) throw std::runtime_error("cold cache needs at least 320 cold experts");
         table(ec.ep_gu, epg.data(), epg.size() * sizeof(char*));
         table(ec.ep_dn, epd.data(), epd.size() * sizeof(char*));
         table(ec.host_gu, hgu.data(), hgu.size() * sizeof(char*));
         table(ec.host_dn, hdn.data(), hdn.size() * sizeof(char*));
         table(ec.slot_of, slots.data(), slots.size() * sizeof(int));
+        owner.resize(ec.n_slots + ec.max_extra_slots, -1);
         table(ec.owner, owner.data(), owner.size() * sizeof(int));
-        const std::vector<unsigned char> ref(ec.n_slots + hgu.size(), 0);
+        const std::vector<unsigned char> ref(owner.size() + hgu.size(), 0);
         table(ec.ref, ref.data(), ref.size());
         const int zero[EC_POOLS] = {};
+        if (ec.max_extra_slots) {
+            ec.extra_count = put<int>(zero, sizeof(int));
+            const std::vector<char*> empty(ec.max_extra_slots, nullptr);
+            ec.extra_slots = put<char*>(empty.data(), empty.size() * sizeof(char*));
+        }
         table(ec.hand, zero, sizeof zero);
         table(ec.lent, zero, sizeof zero);
         c.ec_owner0 = owner;
@@ -857,7 +866,11 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     if (fixed) {
         if (store || arena_score || resident.empty())
             throw std::runtime_error("FNX_STATIC_EXPERTS needs a plain load, FNX_ARENA=0 and an expert RAM budget");
-        up.static_res = &resident;
+        // A zero RAM budget uses the ordinary contiguous device weights.
+        host_experts = std::any_of(resident.begin(), resident.end(), [](const auto& layer) {
+            return std::find(layer.begin(), layer.end(), char{0}) != layer.end();
+        });
+        if (host_experts) up.static_res = &resident;
     }
 #endif
     auto L = [&](int l, const char* s) -> const Tensor& { return st.t(l, "blk." + std::to_string(l) + "." + s); };
@@ -993,9 +1006,11 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     st.done(NL);
 #if FNX_SM75_MEMORY
     if (fixed) {
-        c.ec_host_gu = hgu;
-        c.ec_host_dn = hdn;
-        up.static_cache(resident, hgu, hdn);
+        if (host_experts) {
+            up.static_cache(resident, hgu, hdn);
+            c.ec_host_gu = std::move(hgu);
+            c.ec_host_dn = std::move(hdn);
+        }
         std::fprintf(stderr, "fnx: card %d: fixed expert placement, %zu MiB of cold host copies, %zu MiB device weights\n",
                      c.dev, c.host_bytes >> 20, c.bytes >> 20);
     } else if (!resident.empty()) {   // tracked, so the engine can place them again with more in RAM (Engine: VRAM short)

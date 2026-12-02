@@ -437,6 +437,10 @@ std::vector<std::function<void()>> take_owned() {
 // every card idle, the window graphs destroyed, then what the engine made released, newest first (errors ignored: a
 // destructor must not throw, and the process may be on its way out)
 Engine::~Engine() {
+#if FNX_SM75_MEMORY
+    try { reclaim_decode_storage(); }
+    catch (const std::exception& e) { std::fprintf(stderr, "fnx: %s\n", e.what()); }
+#endif
     for (CardBuf* b : cb_) {
         cudaSetDevice(b->dev);
         cudaDeviceSynchronize();
@@ -805,6 +809,9 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
     if (pos_ + T > max_ctx_) throw std::runtime_error("window: context full");
     arena_churn();
     ensure_pages(pos_ + T);
+#if FNX_SM75_MEMORY
+    lend_decode_storage();
+#endif
     const auto t0 = std::chrono::steady_clock::now();
     if (!h_.R0) {
         h_.R0 = halloc<float>((size_t) MAXT * ROW_W);

@@ -23,7 +23,11 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
         if (lane == 0) list[0] = 0;
         return;
     }
-    const int s0 = ec.s0[p] + lent, n = ec.n[p] - lent;
+    const int s0 = ec.s0[p] + lent;
+    int n = ec.n[p] - lent;
+#if FNX_SM75_MEMORY
+    if (ec.extra_count) n += *ec.extra_count;
+#endif
     for (int j = lane; j < nj; j += 32)
         if (const int s = ec.slot_of[base + jobs[j].w]; s >= 0) ec.ref[s] = 2;
     __syncwarp();
@@ -54,7 +58,12 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
                 ec.owner[victim] = g;
                 ec.slot_of[g] = victim;
                 ec.ref[victim] = 2;
-                char* at = ec.pool[p] + (size_t) (victim - ec.s0[p]) * ec.slot_bytes[p];
+                char* at;
+#if FNX_SM75_MEMORY
+                if (ec.extra_slots && victim >= ec.n_slots) at = ec.extra_slots[victim - ec.n_slots];
+                else
+#endif
+                    at = ec.pool[p] + (size_t) (victim - ec.s0[p]) * ec.slot_bytes[p];
                 ec.ep_gu[g] = at;
                 ec.ep_dn[g] = at + ec.dn_off[p];
                 list[1 + k] = g;

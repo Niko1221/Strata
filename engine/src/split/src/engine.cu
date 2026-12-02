@@ -678,6 +678,9 @@ void Engine::ensure_pages_of(int lane, int n_pos) {
     const int need = n_pos / KVP_POS + 1;   // the page of position n_pos too: a block's pooled key can sit one page on
     if (need > cb_[0]->n_pages) throw Refused("context full: " + std::to_string(n_pos) + " positions");
     const size_t had = L.pages.size();
+#if FNX_SM75_MEMORY
+    if (need > (int) (had + free_pages_.size()) && !borrowed_pages_.empty()) reclaim_decode_storage();
+#endif
     // with an arena, slots lent for what the free pages lack: at least ARENA_STEP pages at a time
     if (const int short_by = need - (int) had - (int) free_pages_.size(); short_by > 0 && arena_w_ < arena_cap_)
         arena_set(std::min(arena_cap_, arena_w_ + std::max(short_by, ARENA_STEP)));
@@ -765,6 +768,9 @@ int Engine::lane_block_pages() const {
 }
 
 int Engine::add_lane() {
+#if FNX_SM75_MEMORY
+    reclaim_decode_storage();
+#endif
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("add_lane: a window is not committed");
     const size_t ring_bytes = (size_t) qsa_ring_rows() * 128 * sizeof(uint16_t);
     auto page_bytes = [](int c) { return kvp_page(c) * sizeof(uint16_t); };
