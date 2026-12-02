@@ -36323,6 +36323,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MMVF_EXACT78",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_bf16.cu",
+     "line": 404,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "pancake: the BF16 multi-row GEMV takes exact 7- and 8-row instantiations instead of the default <N, 8, false> case (bitwise by construction: each output's arithmetic does not depend on the instantiation); TEST_LEDGER.md T-557 (fork micro-bench 0.033 -> 0.014 ms for the 512-row router, code default there, no engine A/B); inert under STRATA_MMVF_ROWS=1 (a gfx11 default) for matrices of 64+ rows, which take the rows kernels; A/B with STRATA_MMVF_ROWS=0",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MMVF_ROWS",
    "backends": [
     "cuda-hip",

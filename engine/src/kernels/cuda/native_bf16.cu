@@ -395,6 +395,15 @@ bool mmvf_aux_multi_enabled() {
     static const bool on = [] { const char* c = std::getenv("STRATA_COMBINE_CPU"); return c != nullptr && c[0] == '1'; }();
     return on;
 }
+// pancake STRATA_MMVF_EXACT78=1 (opt-in; TEST_LEDGER.md T-557): 7 and 8 rows get exact instantiations of the multi kernel
+// (<N, 7, true>, <N, 8, true>) instead of the default case's <N, 8, false>.  Each output's arithmetic does not depend on NT or
+// EXACT_T (its own accumulator, the same pairs, FMAs and reductions), so the values are the same bits; the fork measured
+// 0.033 -> 0.014 ms for the 512-row router at 7-8 rows (b6_mmvq_bench, RX 7900 XT, no engine A/B).  Only the multi kernel's
+// path: under STRATA_MMVF_ROWS=1 (a gfx11 default) 2..8 rows of an n_out >= 64 matrix take the rows kernels instead.
+bool mmvf_exact78() {
+    static const bool on = [] { const char* c = std::getenv("STRATA_MMVF_EXACT78"); return c != nullptr && c[0] == '1'; }();
+    return on;
+}
 
 }  // namespace
 
@@ -416,6 +425,8 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
         case 4: STRATA_MMVF_A(N, 4, true); break; \
         case 5: STRATA_MMVF_A(N, 5, true); break; \
         case 6: STRATA_MMVF_A(N, 6, true); break; \
+        case 7: if (mmvf_exact78()) STRATA_MMVF_A(N, 7, true); else STRATA_MMVF_A(N, 8, false); break; \
+        case 8: if (mmvf_exact78()) STRATA_MMVF_A(N, 8, true); else STRATA_MMVF_A(N, 8, false); break; \
         default: STRATA_MMVF_A(N, 8, false); break; \
     } break
         switch (mmvf_block_size(n_in)) {
@@ -477,7 +488,7 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         return;
     }
     // 9..16 rows (wide builds only): one exact instantiation per row count, each row's dot independent of the others.  7 and 8
-    // rows stay with the default case below, the instantiation they always had.
+    // rows stay with the default case below, the instantiation they always had (pancake STRATA_MMVF_EXACT78=1: their own).
 #if STRATA_VERIFY_MAX_T > 8
 #define STRATA_MMVF_W(N, T) case T: launch_pdl(bf16_f32_mmvf_multi_kernel<N, T, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast(), no_w_aux, no_y_aux, (int64_t) 0, (int) n_out); break;
 #if STRATA_VERIFY_MAX_T > 12
@@ -500,6 +511,8 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         case 4: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast(), no_w_aux, no_y_aux, (int64_t) 0, (int) n_out); break; \
         case 5: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 5, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast(), no_w_aux, no_y_aux, (int64_t) 0, (int) n_out); break; \
         case 6: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 6, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast(), no_w_aux, no_y_aux, (int64_t) 0, (int) n_out); break; \
+        case 7: if (mmvf_exact78()) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 7, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast(), no_w_aux, no_y_aux, (int64_t) 0, (int) n_out); else launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, false>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast(), no_w_aux, no_y_aux, (int64_t) 0, (int) n_out); break; \
+        case 8: if (mmvf_exact78()) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast(), no_w_aux, no_y_aux, (int64_t) 0, (int) n_out); else launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, false>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast(), no_w_aux, no_y_aux, (int64_t) 0, (int) n_out); break; \
         default: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, false>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast(), no_w_aux, no_y_aux, (int64_t) 0, (int) n_out); break; \
     } break
     const uint16_t* const no_w_aux = nullptr;   // (the aux arguments of the AUX = false kernel: unused)
