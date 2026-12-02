@@ -225,7 +225,7 @@ struct InkSyRunner {
     uint16_t* sc_hist_slab16 = nullptr;
     uint16_t* sc_snap_slab16 = nullptr;
     uint16_t* sc_ring_slab16 = nullptr;
-    static constexpr int kScRingSteps = 16;
+    int kScRingSteps = 8;   // ShortConv rows kept for a verify window: 16 on Battlemage (tree verify), 8 elsewhere (set in init)
 
     // Quest [k_min, k_max] block summaries (--turbo FP8 KV) & Step 4 Zero-Rollback Speculative Tree scratch
     int quest_max_blks = 0;
@@ -395,6 +395,7 @@ struct InkSyRunner {
         use_dspark = enable_dspark && m.man.c.has_dspark;
 
         const auto& c = m.man.c;
+        kScRingSteps = is_bmg_gpu() ? 16 : 8;
         kv_k.resize(c.n_visits, nullptr); kv_v.resize(c.n_visits, nullptr); visit_kv_stride.resize(c.n_visits);
         visit_fp8.assign(c.n_visits, 0);
         kv_k_fp8.resize(c.n_visits, nullptr); kv_v_fp8.resize(c.n_visits, nullptr);
@@ -479,8 +480,10 @@ struct InkSyRunner {
                 sc_ring_k16[v] = rb; sc_ring_v16[v] = rb + r_kv;  sc_ring_attn16[v] = rb + 2 * r_kv;  sc_ring_mlp16[v] = rb + 2 * r_kv + r_d;
             }
         }
-        b_k_chunk = dalloc<half>((size_t)max_batch * 1024);
-        b_v_chunk = dalloc<half>((size_t)max_batch * 1024);
+        if (is_bmg_gpu() || max_batch > c.swa_win) {   // other cards: only when a prompt step is longer than the window (as before)
+            b_k_chunk = dalloc<half>((size_t)max_batch * 1024);
+            b_v_chunk = dalloc<half>((size_t)max_batch * 1024);
+        }
 
         const size_t D = (size_t)c.hidden, MB = (size_t)max_batch;
         b_slot_ids = dalloc<int>(MB); b_pos = dalloc<int>(MB); b_tok_ids = dalloc<int>(MB);
