@@ -767,8 +767,11 @@ bool GpuModel::build_mla_expanded(std::string& err) {
     err = "the expanded-form MLA prefill is CUDA only for now";
     return false;
 #else
-    for (auto& L : layers) {
-        MlaLayer& M = L.mla;
+    std::vector<MlaLayer*> mlas;   // the trunk MLA layers and, when the sidecar is loaded, the MTP layer (its prefill chunks take the expanded form too: the speculative prefill otherwise pays the absorbed attention for one extra layer)
+    for (auto& L : layers) mlas.push_back(&L.mla);
+    if (mtp.loaded) mlas.push_back(&mtp.layer.mla);
+    for (MlaLayer* Mp : mlas) {
+        MlaLayer& M = *Mp;
         if (!M.wk_b || !M.wv_b || M.wk16) continue;
         const size_t nk = static_cast<size_t>(cfg.H) * cfg.nope * cfg.kv_lora, nv = static_cast<size_t>(cfg.H) * cfg.vhead * cfg.kv_lora;
         uint16_t *k16 = nullptr, *v16 = nullptr;
