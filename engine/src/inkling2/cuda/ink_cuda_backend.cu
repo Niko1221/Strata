@@ -151,6 +151,7 @@ struct VramPlan {
     bool c64_host_kv = false;
     int init_glob = 0;
     size_t min_kv_bytes = 0;
+    size_t swa_host_bytes = 0;   // the sliding-window rings the plan did not count because COMPACT keeps them in host memory (16 slots and more)
     size_t dspark_pad = 0;
     size_t ws_pad = 0;
     size_t min_reserve_bytes = 0;
@@ -198,7 +199,11 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
             : ((in.kv_offload_mode == 0 && in.total_vram <= (13ull << 30))
                 ? std::min(std::max(256, opts.max_ctx), 2048)
                 : std::max(256, std::min(std::max(256, opts.max_ctx), (in.max_slots == 1) ? 8192 : 4096)));
-    p.min_kv_bytes = (p.c64_host_kv ? 0ull : (size_t)40 * in.max_slots * p.swa_r * p.per_visit_pos)
+    // The rings of the 40 sliding-window visits are in mapped host memory from 16 slots on whenever the table's COMPACT runs (the runner: swa_in_host = compact_vram && slots >= 16), with or without
+    // the C64_SPEC part: the plan must not hold 5.7 GB of VRAM back for them at 64 slots (the 12 / 8 GB hybrid rows have no C64_SPEC and kept 0 experts on the card: PLAN-0225 item 23).
+    const bool swa_host = (in.max_slots >= 16) && (p.c64_host_kv || opt5060.compact_vram);
+    p.swa_host_bytes = swa_host ? (size_t)40 * in.max_slots * p.swa_r * p.per_visit_pos : 0ull;
+    p.min_kv_bytes = (swa_host ? 0ull : (size_t)40 * in.max_slots * p.swa_r * p.per_visit_pos)
                    + (size_t)strata::ink::kInkVisits * in.max_slots * 3 * strata::ink::kInkSconvCh * 4
                    + (size_t)8 * in.max_slots * p.init_glob * p.per_visit_pos;
     // Include O(1) prefill ws (~114 MiB) + DSpark (~224 MiB when enabled) + activation ws (WDDM floor added inside loader!)
@@ -705,6 +710,7 @@ public:
         }
 
         strata::ink::sm120_plan_slots_ref().store(max_slots_);
+        strata::ink::sm120_plan_swa_host_bytes_ref().store(plan.swa_host_bytes);
         // Load .strata v1.1 / .gguf (Unsloth + ggml-org) / HF safetensors trunk + experts (Single-GPU, EP2, Layer-Split, or 4-tier GPU+RAM+SSD!)
         // A card with too little free memory for even the shared layers (the trunk) is a refusal with a message, not the fatal GPU error that ends the engine (PLAN-0225 item 24).
         bool loaded_ok = false;

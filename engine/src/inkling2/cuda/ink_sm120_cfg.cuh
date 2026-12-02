@@ -388,6 +388,12 @@ inline std::atomic<int>& sm120_plan_slots_ref() noexcept {
     static std::atomic<int> v{1};
     return v;
 }
+/// PLAN-0225 item 23: the bytes of sliding-window K/V that the VRAM plan left out because COMPACT keeps them in host memory from 16 slots on (set by the backend's plan, 0 when it counted them). When
+/// the loader then refuses COMPACT (the card is a few hundred MiB short of every expert) the old path puts these rings on the card, and the experts must be placed with them reserved.
+inline std::atomic<size_t>& sm120_plan_swa_host_bytes_ref() noexcept {
+    static std::atomic<size_t> v{0};
+    return v;
+}
 
 inline void sm120_compact_refuse(int dev) noexcept {
     Sm120Cfg& s = const_cast<Sm120Cfg&>(sm120_cfg(dev));   // static, non-const storage underneath
