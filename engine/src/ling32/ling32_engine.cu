@@ -56,6 +56,14 @@ bool la_inline() {
     }();
     return v;
 }
+bool mtp_grouped_on() {   // the MTP layer's 2 / 3-bit experts on the grouped tensor-core tiles in prefill chunks (the drafter only: the verify stays exact); STRATA_L32_MTP_GROUPED=0 restores the per-pair kernels
+#if defined(STRATA_USE_HIP)
+    return false;   // the AMD grouped kernel (ling32_wmma2.inc) has no 2 / 3-bit decode: the layer stays on the per-pair kernels there
+#else
+    static const bool v = [] { const char* e = std::getenv("STRATA_L32_MTP_GROUPED"); return !(e && e[0] == '0'); }();
+    return v;
+#endif
+}
 int la_dbg() {   // STRATA_L32_LA_DBG (measurements only; predictions become garbage / absent): bit 0 no host callback, bit 1 no predictor kernels
     static const int v = [] { const char* e = std::getenv("STRATA_L32_LA_DBG"); return e ? std::atoi(e) : 0; }();
     return v;
@@ -686,7 +694,7 @@ struct Ling32Engine::StageCtx {
         const MoeLayer& M = LY(il).moe;
         const EngineOptions& o = E.opt;
         const bool dual = o.dual_stream && !o.profile;
-        const bool grouped = o.tc_moe_min_n > 0 && N >= o.tc_moe_min_n && !o.act_q8 && (!E.provider_ || o.tier_grouped) && !(il >= c.n_layers && m.mtp.min_code < 4);   // the grouped kernels skip a null table entry, so the tiers' passes work with them (o.tier_grouped); not the 2 / 3-bit codes
+        const bool grouped = o.tc_moe_min_n > 0 && N >= o.tc_moe_min_n && !o.act_q8 && (!E.provider_ || o.tier_grouped) && !(il >= c.n_layers && m.mtp.min_code < 4 && !mtp_grouped_on());   // the grouped kernels skip a null table entry, so the tiers' passes work with them (o.tier_grouped); not the 2 / 3-bit codes
         const bool rq8 = o.act_q8 || (o.moe_q8 && !grouped);
         Act ah{};
         if (fr) gpu::router_fused(x, LY(il).post_ln, c.eps, cur, M.gate_w, M.gate_bias, rlog, rcnt, c.topk_group, c.routed_scale, ridx, rw, N, st);   // rmsnorm + gate + routing, one launch

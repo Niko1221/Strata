@@ -334,7 +334,7 @@ __device__ __forceinline__ uint4 decode8_int(const uint32_t w[2]) {
             r[0] = *reinterpret_cast<const uint32_t*>(&a0);
             r[1] = *reinterpret_cast<const uint32_t*>(&a1);
         } else {
-            const __half2 two = __floats2half2_rn(2.0f, 2.0f), negc = __floats2half2_rn(CODE == 4 ? -15.0f : CODE == 5 ? -31.0f : -63.0f, CODE == 4 ? -15.0f : CODE == 5 ? -31.0f : -63.0f);
+            const __half2 two = __floats2half2_rn(2.0f, 2.0f), negc = __floats2half2_rn(CODE == 2 ? -3.0f : CODE == 3 ? -7.0f : CODE == 4 ? -15.0f : CODE == 5 ? -31.0f : -63.0f, CODE == 2 ? -3.0f : CODE == 3 ? -7.0f : CODE == 4 ? -15.0f : CODE == 5 ? -31.0f : -63.0f);
             const __half2 u0 = __hsub2(*reinterpret_cast<const __half2*>(&lo), *reinterpret_cast<const __half2*>(&k1024));
             const __half2 u1 = __hsub2(*reinterpret_cast<const __half2*>(&hi), *reinterpret_cast<const __half2*>(&k1024));
             const __half2 a0 = __hfma2(u0, two, negc), a1 = __hfma2(u1, two, negc);
@@ -353,7 +353,7 @@ __device__ __forceinline__ uint4 decode8_int(const uint32_t w[2]) {
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const uint32_t byte = (w[j >> 2] >> (8 * (j & 3))) & 0xFFu;
-        q[j] = (CODE == 8) ? static_cast<float>(static_cast<int8_t>(byte)) : 2.0f * static_cast<float>(byte) - (CODE == 4 ? 15.0f : CODE == 5 ? 31.0f : 63.0f);
+        q[j] = (CODE == 8) ? static_cast<float>(static_cast<int8_t>(byte)) : 2.0f * static_cast<float>(byte) - (CODE == 2 ? 3.0f : CODE == 3 ? 7.0f : CODE == 4 ? 15.0f : CODE == 5 ? 31.0f : 63.0f);
     }
     return make_uint4(pack_h2(q[0], q[1]), pack_h2(q[2], q[3]), pack_h2(q[4], q[5]), pack_h2(q[6], q[7]));
 }

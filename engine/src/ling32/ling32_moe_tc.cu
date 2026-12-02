@@ -32,7 +32,7 @@ static_assert(2 * Stage<4>::kBytes >= kTn * kCl * 4, "epilogue tile fits the sta
 // shared memory of a tile: two weight stages of the LARGEST code the model's routed experts use (g_moe_max_code, 8 until the model says otherwise: Stage<4..8>), the fp16 weight tile and two activation terms (hi, lo; the 3-term mode a third);
 // the epilogue tile [TN][kCl] floats reuses the beginning of it.  With codes up to 6 a TN = 16 / 32 tile needs ~40 / 44 KiB, so two blocks share an SM.
 static std::atomic<int> g_moe_max_code{8};
-static size_t moe_stage_bytes(int code) { return code <= 4 ? Stage<4>::kBytes : code == 5 ? Stage<5>::kBytes : code == 6 ? Stage<6>::kBytes : Stage<8>::kBytes; }
+static size_t moe_stage_bytes(int code) { return code == 2 ? Stage<2>::kBytes : code == 3 ? Stage<3>::kBytes : code <= 4 ? Stage<4>::kBytes : code == 5 ? Stage<5>::kBytes : code == 6 ? Stage<6>::kBytes : Stage<8>::kBytes; }
 template <int TN>
 static size_t moe_smem_bytes(int code, int mode, bool one) { return (one ? 1 : 2) * moe_stage_bytes(code) + (kTm + ((mode & 1) ? 3 : 2) * TN) * kLd * 2 + TN * 4; }
 static int tn_for(int P, int n_exp) {
@@ -253,6 +253,8 @@ __global__ void __launch_bounds__(128) moe_tc_kernel(const uint8_t* __restrict__
     const int row0 = blockIdx.x * kTm;
     extern __shared__ __align__(128) uint8_t smem[];
     switch (code) {
+    case 2: tile_body<2, DN, MODE, TN, ONE>(wbase, rows, K, x, out, perm + first, nt, top_k, row0, smem); break;
+    case 3: tile_body<3, DN, MODE, TN, ONE>(wbase, rows, K, x, out, perm + first, nt, top_k, row0, smem); break;
     case 4: tile_body<4, DN, MODE, TN, ONE>(wbase, rows, K, x, out, perm + first, nt, top_k, row0, smem); break;
     case 5: tile_body<5, DN, MODE, TN, ONE>(wbase, rows, K, x, out, perm + first, nt, top_k, row0, smem); break;
     case 6: tile_body<6, DN, MODE, TN, ONE>(wbase, rows, K, x, out, perm + first, nt, top_k, row0, smem); break;
