@@ -278,6 +278,17 @@ try:
         print("STATS", json.dumps({k: m.get(k) for k in ("tier", "experts", "spec", "mtp", "images", "vision")}), json.dumps(m.get("last_request")), flush=True)
         check("stats: tier, experts, MTP block, last request", "tier" in m and "mtp" in m and "last_request" in m, list(m))
         check("stats: MTP on (spec=mtp)", (m.get("mtp") or {}).get("on") is True and m.get("spec") == "mtp", json.dumps(m.get("mtp")))
+        if os.environ.get("LING32_BENCH") == "1":                  # decode speed of the host's instance: a warm-up and five greedy requests of 256 tokens
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("ling32_bench_common", WT / "app" / "host" / "scripts" / "ling32-bench-common.py")
+            common = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(common)
+            common.bench(iport, key, "host")
+            cfg_inst = next((f for f in list((SB / "data").rglob("native-instances/*.json")) + list((SB / "host").rglob("native-instances/*.json"))), None)
+            if cfg_inst:
+                d = json.load(open(cfg_inst))
+                print("HOST-INSTANCE-CONFIG", json.dumps({k: (v if k not in ("api_key", "env") else "<hidden>") for k, v in d.items() if k not in ("mcp", "aliases")}, default=str)[:1500], flush=True)
+                print("HOST-INSTANCE-ENV-KEYS", sorted((d.get("env") or {}).keys()), flush=True)
     # MTP off through the settings, reload, ask again
     st, saved = call("PATCH", "/api/native/models/ling-3.2-air-sq-96/settings", {"values": {"mtp": False}})
     check("settings: mtp off saved", st == 200, str(saved)[:100])

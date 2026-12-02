@@ -3,7 +3,7 @@ import {missingFilesError,missingNames} from './missing-files.mjs';
 import { createJobStore } from './native-job-store.mjs';
 import { isHy4, isHy4Family, isHy4Gguf, isHy4GgufModel, hy4VisionShard, withoutHy4Vision, withoutHy4GgufDrafting } from './hy4.mjs';
 import { isInkling, isInklingFamily, inklingVisionShard, withoutInklingVision } from './inkling.mjs';
-import { isLing32, isLing32Family, ling32VisionShard, LING32_ARCH, LING32_MTP_KEY, LING32_MTP_FILE, LING32_READY_S } from './ling32.mjs';
+import { isLing32, isLing32Family, ling32VisionShard, LING32_ARCH, LING32_MTP_KEY, LING32_MTP_FILE, LING32_READY_S, LING32_DRAIN_S } from './ling32.mjs';
 import { isNativeStrata, isNativeStrataFamily, nativeStrataVisionShard, withoutNativeStrataVision } from './native-strata.mjs';
 import { metricsPowerW, noteEnginePower } from './energy-meter.mjs';
 import { spawn } from 'node:child_process';
@@ -821,7 +821,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     finally{for(const f of [input,output]){try{rmSync(f,{force:true});}catch{/* best effort */}}}
     return value;
    };
-   const startWith=async(value,split=true)=>{const run=split?await splitStart(value):value;writeFileSync(configPath,JSON.stringify(run,null,2),{mode:0o600});return control.stop(instance.profile).catch(()=>{}).then(()=>control.saveProfile(instance.profile,configPath)).then(()=>control.start(instance.profile,{waitSeconds:startWait}));};
+   const startWith=async(value,split=true)=>{const run=split?await splitStart(value):value;writeFileSync(configPath,JSON.stringify(run,null,2),{mode:0o600});return control.stop(instance.profile).catch(()=>{}).then(()=>control.saveProfile(instance.profile,configPath)).then(()=>control.start(instance.profile,{waitSeconds:startWait,...(isLing32(run)?{drainSeconds:LING32_DRAIN_S}:{})}));};
    /* A Control whose wait ran out has NOT stopped the engine: `runtime start` answers "startup_wait_expired" (exit 8), or "runtime operation wait expired" when the owner was too busy to answer in time, while the engine is still loading (#5177 #4293). That is not a failure: Control is asked, and a start it still reports as starting (or ready) is kept and watched below instead of being stopped and marked failed. */
    const stillLoading=async e=>{if(!/startup_wait_expired|runtime operation wait expired/i.test(String(e?.message??'')+JSON.stringify(e?.output??'')))return false;if(!instance.profile||typeof control.status!=='function'||job.state!=='running')return false;try{const st=await control.status(instance.profile);return st?.state==='starting'||st?.state==='ready';}catch{return false;}};
    started=startWith(cfg);
@@ -1149,7 +1149,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    await autoDrafterFor(job,instance.model,`Starting ${instance.label}. Loading can take a few minutes.`);
    let wait=960;try{const {config,entry}=record(instance.model);wait=startWaitFor(config,entry,instance.model);}catch{/* the usual wait */}
    try{
-    await control.start(instance.profile,{waitSeconds:wait});
+    await control.start(instance.profile,{waitSeconds:wait,...(instance.arch===LING32_ARCH?{drainSeconds:LING32_DRAIN_S}:{})});
     const deadline=Date.now()+300000;let ready=false;
     while(!ready&&Date.now()<deadline&&job.state==='running'){try{const response=await fetcher(`http://127.0.0.1:${instance.port}/health`,{headers:{authorization:`Bearer ${instance.key}`},signal:AbortSignal.timeout(2000)});ready=response.ok;}catch{/* not yet */}if(!ready)await new Promise(resolve=>setTimeout(resolve,1200));}
     if(!ready)throw new Error('Loading took more than five minutes. Check the engine log and free memory.');

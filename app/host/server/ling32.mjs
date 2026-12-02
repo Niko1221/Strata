@@ -16,6 +16,9 @@ export const LING32_MTP_KEY = 'ling32_mtp';
 export const LING32_MTP_FILE = 'Ling-3.2-Air-MTP.strata';
 /** A start of this family may wait this long for READY (seconds, serve/ling32_kind.py READY_WINDOW_S; Control accepts at most 1800). */
 export const LING32_READY_S = 1800;
+/** How long the engine may take to end when it is stopped (seconds, the run's --shutdown-timeout): it gives back about 77 GB of pinned memory, which took more than the 15 s plus the 8 s of grace the other models get
+ *  (found by the real-model run: a reload after a settings change failed with "server_stop_deadline_expired" after 23 s). */
+export const LING32_DRAIN_S = 90;
 export const isLing32 = config => config?.arch === LING32_ARCH || /(^|[\\/:])strata-ling32(\.exe)?$/i.test(String(config?.exe ?? '')) || config?.exe === 'component:strata-ling32';
 export const isLing32Family = family => family === LING32_FAMILY;
 /** A loaded instance (or a model id / API model id): Ling-3.2-Air. */
