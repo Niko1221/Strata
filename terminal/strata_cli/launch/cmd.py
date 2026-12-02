@@ -311,6 +311,11 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     if retired.is_name(a.family) or (a.model and retired.is_name(a.model) and (not a.family or retired.is_name(a.family))) or (
             not a.model and (retired.is_name(s.family) or retired.is_name(s.model, s.family))):
         raise ValueError(retired.NOT_OFFERED)                       # DeepSeek: typed, or in a saved preset (strata_control/retired.py)
+    from strata_control import hy4_gguf
+    if a.model and hy4_gguf.canonical(a.model) and not a.model_path and (not a.family or a.family == hy4_gguf.FAMILY):
+        # AngelSlim's Hy4-Flash GGUF builds are downloaded by the app (Models) or by setup.py; `strata launch` starts files that are already here
+        raise ValueError(f"{hy4_gguf.canonical(a.model)} is a Hy4-Flash GGUF build: download it in the app (Models), or give its first file with "
+                         f"--family hy4-flash --model-path <folder or {hy4_gguf.first_shard_name(hy4_gguf.canonical(a.model))}>. " + hy4_gguf.ENGINE_NOTE)
     if a.model:
         if catalog is None:
             raise ValueError("The model list is not available in this Terminal; run it from the full Terminal install.")

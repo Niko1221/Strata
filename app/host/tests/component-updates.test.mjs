@@ -25,8 +25,11 @@ function controlDir(parent, name, version) {
 test('only the update step may acquire: Control keeps STRATA_NO_ACQUIRE unless `acquire` is asked for', () => {
   const control = { dir: '/c', python: '/c/python/python3', cli: '/c/strata.py' };
   assert.equal(controlEnvironment(control, { env: {}, components: '/k' }).STRATA_NO_ACQUIRE, '1');
-  const env = controlEnvironment(control, { env: { STRATA_NO_ACQUIRE: '1' }, components: '/k', acquire: true });
+  const env = controlEnvironment(control, { env: {}, components: '/k', acquire: true });
   assert.equal('STRATA_NO_ACQUIRE' in env, false);
+  assert.equal('STRATA_NO_ACQUIRE' in controlEnvironment(control, { env: { STRATA_NO_ACQUIRE: '1' }, components: '/k', acquire: true }), false, 'the packaged host always has it set: the explicit step still downloads');
+  // a sandbox or offline QA run (STRATA_OFFLINE=1) keeps downloads off for the explicit steps too (0.2.25, INCIDENT-0224-owner-data)
+  assert.equal(controlEnvironment(control, { env: { STRATA_OFFLINE: '1' }, components: '/k', acquire: true }).STRATA_NO_ACQUIRE, '1');
   assert.equal(env.STRATA_COMPONENTS_DIR, '/k');
   assert.equal(env.PYTHONNOUSERSITE, '1');
 });

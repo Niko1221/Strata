@@ -379,7 +379,7 @@ def footprint(cfg: dict, config: Path | None = None) -> Footprint:
     pack = _flag_value(args, "--pack")
     fp.pack = Path(pack) if pack else None
     mtp = _flag_value(args, "--mtp")
-    fp.mtp = Path(mtp) if mtp and not mtp.isdigit() else None
+    fp.mtp = Path(mtp) if mtp and not mtp.isdigit() and not mtp.startswith("--") else None      # a Hy4-Flash GGUF's --mtp is a switch (--draft-tokens 3 follows), not a folder
     vision = cfg.get("vision")
     if isinstance(vision, dict) and vision.get("mmproj"):
         fp.mmproj = Path(str(vision["mmproj"]))

@@ -70,5 +70,11 @@
  "tr35": "URL de red local",
  "tr36": "URL del túnel Cloudflare",
  "tr37": "Plantilla de solicitud",
- "tr38": "Cómo funcionan las tareas programadas"
+ "tr38": "Cómo funcionan las tareas programadas",
+ "hg01": "GGUF · NVIDIA",
+ "hg02": "Modelo completo",
+ "hg03": "Menos RAM",
+ "hg04": "FP16 es exacto y usa más memoria que INT8 para la memoria de la conversación.",
+ "hg05": "Esta versión necesita unos {0} GB de RAM y este PC tiene {1} GB: los expertos que no caben se leen del SSD, que es mucho más lento.",
+ "hg06": "La versión de menos RAM necesita unos {0} GB."
 }
