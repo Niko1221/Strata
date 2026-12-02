@@ -439,14 +439,9 @@ def os_info() -> dict:
 
 
 def checkout_root(folder: Path = ROOT) -> Path | None:
-    """The git checkout this client runs from, or None for a release archive. The client lives in <checkout>/terminal, so its own folder has no .git: the checkout is the folder
-    above it (found by the engine/ folder beside terminal/, so an install that sits inside somebody else's repository is not taken for one; #6312)."""
-    if (folder / ".git").exists():
-        return folder
-    parent = folder.parent
-    if folder.name == "terminal" and (parent / ".git").exists() and (parent / "engine").is_dir():
-        return parent
-    return None
+    """The git checkout this client runs from, or None for a release archive (the one rule of strata_cli/handover.py; #6312)."""
+    from strata_cli import handover
+    return handover.checkout_root(folder)
 
 
 def git_commit(folder: Path = ROOT) -> str | None:
