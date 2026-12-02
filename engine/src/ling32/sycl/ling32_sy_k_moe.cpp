@@ -8,6 +8,7 @@
 #include <cstdlib>
 
 namespace strata::ling32::gpu {
+int moe_is_xe2(cudaStream_t s);   // ling32_sy_k_moe_xmx.cpp: a Battlemage / PVC / Lunar Lake class device
 namespace {
 
 inline float siluf(float x) { return x / (1.0f + sycl::exp(-x)); }
@@ -114,7 +115,7 @@ inline float rowdot_code(int code, const uint8_t* rowp, int K, const void* act, 
 // the float-activation decode path: R consecutive weight rows per warp share one read of the activation row (STRATA_L32_MOE_DEC = 1 / 2 / 4 rows per warp, 0 = launch_moe_gemv below)
 template <bool DN, int R>
 void launch_moe_gemv_f(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int P, int top_k, int rows, int K, const float* act, float* out,
-                       const uint8_t* const* slab_ptrs, cudaStream_t s) {
+                       const uint8_t* const* slab_ptrs, cudaStream_t s, bool old8) {
     const int gx = (rows + 4 * R - 1) / (4 * R);
     sy::launch(s, gx * P, 128, 0, [=](sy::Blk b, char*) {
         const int bx = b.bid() % gx, p = b.bid() / gx;
@@ -132,7 +133,12 @@ void launch_moe_gemv_f(const uint8_t* sec4, const ExpertDesc* desc, int layer_ba
         const float* a = act + static_cast<size_t>(DN ? p : token) * K;
         const int nr = rows - row0 < R ? rows - row0 : R;
         float acc[R];
-        rowdot_fast_rows<R>(code, rowp, row_bytes, nr, K, a, lane, acc);
+        if (old8 && code == 8) {   // S8 on the Xe2 devices: the generic row dot is faster (B70: 0.070 vs 0.089 ms)
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[r] = r < nr ? rowdot_code<false>(8, rowp + static_cast<size_t>(r) * row_bytes, K, a, lane) : 0.0f;
+        } else {
+            rowdot_fast_rows<R>(code, rowp, row_bytes, nr, K, a, lane, acc);
+        }
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             const float v = sy::warp_sum_xor(b, acc[r]);
@@ -165,14 +171,19 @@ void launch_moe_gemv(const uint8_t* sec4, const ExpertDesc* desc, int layer_base
     });
 }
 
-// float activations: STRATA_L32_MOE_DEC = 0 the generic row dot, 1 / 2 / 4 weight rows per warp with the reorganised loads (default 1: on the A750 more rows per warp spill registers, 2 rows 15% slower, 4 rows 50% slower)template <bool DN>void launch_moe_gemv_float(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int P, int top_k, int rows, int K, const float* act, float* out,                           const uint8_t* const* slab_ptrs, cudaStream_t s) {    static const int mode = std::getenv("STRATA_L32_MOE_DEC") ? std::atoi(std::getenv("STRATA_L32_MOE_DEC")) : 1;    if (mode >= 4) launch_moe_gemv_f<DN, 4>(sec4, desc, layer_base, idx, P, top_k, rows, K, act, out, slab_ptrs, s);    else if (mode >= 2) launch_moe_gemv_f<DN, 2>(sec4, desc, layer_base, idx, P, top_k, rows, K, act, out, slab_ptrs, s);    else if (mode == 1) launch_moe_gemv_f<DN, 1>(sec4, desc, layer_base, idx, P, top_k, rows, K, act, out, slab_ptrs, s);    else launch_moe_gemv<DN, false>(sec4, desc, layer_base, idx, P, top_k, rows, K, act, out, slab_ptrs, s);}
+// float activations (the decode default).  Rows per warp that share one read of the activation row, by device (measured): Xe2 / Battlemage-class (B70): 2 for one token, 4 for several (N >= 2), and the
+// generic row dot for S8 slabs (0.070 vs 0.089 ms at N = 1); other devices (Alchemist, 8-wide XMX, 32-wide work-items spill registers with more rows in flight): 1 row per warp.
+// STRATA_L32_MOE_DEC overrides: 0 the generic row dot, 1 / 2 / 4 rows per warp (S8 with the new row dot).
 template <bool DN>
 void launch_moe_gemv_float(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int P, int top_k, int rows, int K, const float* act, float* out,
                            const uint8_t* const* slab_ptrs, cudaStream_t s) {
-    static const int mode = std::getenv("STRATA_L32_MOE_DEC") ? std::atoi(std::getenv("STRATA_L32_MOE_DEC")) : 1;
-    if (mode >= 4) launch_moe_gemv_f<DN, 4>(sec4, desc, layer_base, idx, P, top_k, rows, K, act, out, slab_ptrs, s);
-    else if (mode >= 2) launch_moe_gemv_f<DN, 2>(sec4, desc, layer_base, idx, P, top_k, rows, K, act, out, slab_ptrs, s);
-    else if (mode == 1) launch_moe_gemv_f<DN, 1>(sec4, desc, layer_base, idx, P, top_k, rows, K, act, out, slab_ptrs, s);
+    static const int env = std::getenv("STRATA_L32_MOE_DEC") ? std::atoi(std::getenv("STRATA_L32_MOE_DEC")) : -1;
+    const bool xe2 = moe_is_xe2(s) != 0;
+    const int mode = env >= 0 ? env : (xe2 ? (P <= top_k ? 2 : 4) : 1);
+    const bool old8 = env < 0 && xe2;
+    if (mode >= 4) launch_moe_gemv_f<DN, 4>(sec4, desc, layer_base, idx, P, top_k, rows, K, act, out, slab_ptrs, s, old8);
+    else if (mode >= 2) launch_moe_gemv_f<DN, 2>(sec4, desc, layer_base, idx, P, top_k, rows, K, act, out, slab_ptrs, s, old8);
+    else if (mode == 1) launch_moe_gemv_f<DN, 1>(sec4, desc, layer_base, idx, P, top_k, rows, K, act, out, slab_ptrs, s, old8);
     else launch_moe_gemv<DN, false>(sec4, desc, layer_base, idx, P, top_k, rows, K, act, out, slab_ptrs, s);
 }
 
