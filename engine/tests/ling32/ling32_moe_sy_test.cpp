@@ -13,6 +13,7 @@
 #include "strata/quant/sk_codecs.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -389,7 +390,19 @@ void run_experts(const Slabs& S, int N, int top_k, bool null_some, bool use_tabl
         cudaDeviceSynchronize();
         const auto a = host(tgu, g_fill.size()), b = host(gu_ref, g_fill.size()), c = host(tye, yfill.size()), d = host(ye_ref, yfill.size());
         const bool same = std::memcmp(a.data(), b.data(), a.size() * 4) == 0 && std::memcmp(c.data(), d.data(), c.size() * 4) == 0;
-        check(ok && same, "moe_tc_route/gu/dn (grouped by expert) = moe_gu / moe_dn bit for bit: " + t);
+        auto rel_err = [&](const std::vector<float>& u, const std::vector<float>& v) {   // max |u - v| of the written entries, relative to their rms
+            double e = 0, r = 0;
+            size_t n = 0;
+            for (size_t i = 0; i < u.size(); ++i) {
+                if (v[i] == sentinel && u[i] == sentinel) continue;
+                e = std::fmax(e, std::fabs(double(u[i]) - v[i]));
+                r += double(v[i]) * v[i];
+                ++n;
+            }
+            return e / std::sqrt(r / std::max<size_t>(n, 1) + 1e-30);
+        };
+        const double e_tg = rel_err(a, b), e_td = rel_err(c, d);
+        check(ok && (same || (e_tg < 2e-5 && e_td < 2e-5)), std::string("moe_tc_route/gu/dn (grouped by expert) vs moe_gu / moe_dn: ") + (same ? "bit for bit" : "max error " + std::to_string(e_tg) + " / " + std::to_string(e_td) + " of the rms (XMX tiles)") + ": " + t);
         moe_tc_free(w);
         cudaFree(tgu); cudaFree(tye); cudaFree(gu_ref); cudaFree(ye_ref);
     }
@@ -579,6 +592,44 @@ void run_swiglu_and_combine() {
 
 }  // namespace
 
+// L32MOE_BENCH=1: timing of the batch paths at the real shape (not part of the pass / fail run).  Slabs of one code, pairs spread evenly over E experts.
+void bench_batches() {
+    const int D = 2560, I = 768, E = 64, top_k = 8;
+    const double flop_pair = 2.0 * 3.0 * D * I;   // gate + up + down
+    for (int code : {5, 8}) {
+        const Slabs S = make_slabs(E, D, I, 0, {code});
+        uint8_t* dsec = dev(S.buf);
+        ExpertDesc* ddesc = dev(S.desc);
+        for (int per : {4, 16, 64}) {   // pairs per expert
+            const int P = per * E, N = P / top_k;
+            std::vector<int> idx(P);
+            for (int p = 0; p < P; ++p) idx[p] = p % E;
+            int* didx = dev(idx);
+            const std::vector<float> x = make_act(size_t(N) * D), a2 = make_act(size_t(P) * I);
+            float *dx = dev(x), *da2 = dev(a2), *gu = dev_alloc<float>(size_t(P) * 2 * I), *ye = dev_alloc<float>(size_t(P) * D);
+            MoeTcWork w;
+            moe_tc_alloc(w, P, E);
+            auto time_ms = [&](auto&& fn) {
+                fn();
+                cudaDeviceSynchronize();
+                const auto t0 = std::chrono::steady_clock::now();
+                const int reps = 5;
+                for (int i = 0; i < reps; ++i) fn();
+                cudaDeviceSynchronize();
+                return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / reps;
+            };
+            const double t_pair = time_ms([&] { moe_gu(dsec, ddesc, 0, didx, N, top_k, E, D, I, dx, false, gu, 0, nullptr); moe_dn(dsec, ddesc, 0, didx, N, top_k, E, D, I, da2, false, ye, 0, nullptr); });
+            const double t_grp = time_ms([&] { moe_tc_route(w, didx, P, 0); moe_tc_gu(w, dsec, ddesc, 0, nullptr, P, top_k, D, I, dx, gu, 0); moe_tc_dn(w, dsec, ddesc, 0, nullptr, P, top_k, D, I, da2, ye, 0); });
+            const double wbytes = double(E) * (S.stride > 0 ? double(S.desc[0].body_bytes) : 0.0);
+            std::printf("  S%d slabs, %3d pairs/expert (P=%d): per-pair kernels %8.2f ms, grouped %8.2f ms = %6.2f TFLOP/s, %6.1f GB/s of weights\n", code, per, P, t_pair, t_grp,
+                        flop_pair * P / (t_grp * 1e9), wbytes / (t_grp * 1e6));
+            moe_tc_free(w);
+            for (void* p : std::initializer_list<void*>{didx, dx, da2, gu, ye}) cudaFree(p);
+        }
+        cudaFree(dsec); cudaFree(ddesc);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::printf("usage: ling32_moe_sy_test DATA_DIR\n"); return 2; }
     if (const char* e = std::getenv("L32MOE_FMA")) g_fmask = std::atoi(e);
@@ -588,6 +639,7 @@ int main(int argc, char** argv) {
     cudaDeviceProp prop;
     cudaGetDeviceProperties(&prop, 0);
     std::printf("device 0: %s\n", prop.name);
+    if (std::getenv("L32MOE_BENCH")) { bench_batches(); return 0; }
     for (int code : {4, 5, 6, 8})
         if (!slurp(std::string(argv[1]) + "/pack_s" + std::to_string(code) + ".bin", g_pack[code])) { std::printf("pack_s%d.bin missing\n", code); return 2; }
 

@@ -270,7 +270,8 @@ void moe_combine_norm(float* x, const float* ye, const float* w, int N, int top_
     });
 }
 
-// ---- grouped by expert (moe_tc_*)
+// ---- grouped by expert (moe_tc_*): the XMX kernels of ling32_sy_k_moe_xmx.cpp where the device has them, else the scalar kernel above
+bool moe_xmx_try(bool dn, const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int rows, int K, const float* x, float* out, cudaStream_t s);
 bool moe_tc_alloc(MoeTcWork& w, int max_pairs, int n_exp) {
     w.max_tiles = (max_pairs + kTn - 1) / kTn + n_exp;
     w.n_exp = n_exp;
@@ -329,10 +330,12 @@ void moe_tc_route(const MoeTcWork& w, const int* idx, int P, cudaStream_t s) {
 }
 
 void moe_tc_gu(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu, cudaStream_t s) {
+    if (moe_xmx_try(false, w, sec4, desc, layer_base, slab_ptrs, P, top_k, 2 * I, D, x, gu, s)) return;
     launch_moe_tc<false>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, 2 * I, D, x, gu, s);
 }
 
 void moe_tc_dn(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, cudaStream_t s) {
+    if (moe_xmx_try(true, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, act, ye, s)) return;
     launch_moe_tc<true>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, act, ye, s);
 }
 
