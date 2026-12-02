@@ -10857,20 +10857,22 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         if not ling32_have(a, pv):
             left += (ling32_family.FILES[ling32_family.VISION_FILE][0] - (pv.with_name(pv.name + ".part").stat().st_size if pv.with_name(pv.name + ".part").is_file() else 0)) / 1e9
     args_fit, adv = ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision, vision_device, mtp=mtp_on, backend=backend)
-    if backend == "metal" and (adv["tier"] != "A" or float(ram_gib or 0.0) < ling32_family.METAL_MIN_RAM_GIB):
-        fail(f"Ling-3.2-Air on a Mac keeps the whole model in memory (about 84 GiB); this Mac has {float(ram_gib or 0.0):.0f} GB",
-             f"it needs a Mac with {ling32_family.metal_min_ram_words()} of memory (the engine holds about 91 GiB at the default 128K context; a 96 GB Mac cannot)")
     say()
-    say(f"  Memory plan for this PC: tier {adv['tier']} ({ling32_fit.TIER_WORDS[adv['tier']]}), {adv['speed']}" if adv["tier"] else f"  Memory plan for this PC: {adv['speed']}")
     p = adv["plan"]
-    say(f"    video memory {p['vram_gb']:.1f} GB (experts + pool), RAM {p['ram_gb']:.1f} GB, SSD {p['ssd_gb']:.1f} GB of experts")
-    if vision:
-        v = p["vision"]
-        say(f"    pictures on: the picture reader runs on the {'graphics card (' + str(v['vram_mib']) + ' MiB of its memory, freed when idle)' if v['device'] == 'gpu' else 'processor (about ' + str(v['host_mib']) + ' MiB of RAM; a card of 24 GB or more reads on the card)'}")
+    if backend == "metal":                                    # a Mac keeps the whole model in one memory pool, no tiers: no hard minimum, a clear warning below the recommendation
+        say(f"  Memory plan for this Mac: the whole model stays in memory (about 84 GiB, about 91 GiB at the default 128K context), no tiers")
+        if ling32_family.metal_ram_below_advice(ram_gib):
+            warn(f"this Mac has {float(ram_gib):.0f} GB of memory. {ling32_family.metal_ram_advice()}")
     else:
-        say("    pictures off")
-    for w in adv["warnings"]:
-        warn(w)
+        say(f"  Memory plan for this PC: tier {adv['tier']} ({ling32_fit.TIER_WORDS[adv['tier']]}), {adv['speed']}" if adv["tier"] else f"  Memory plan for this PC: {adv['speed']}")
+        say(f"    video memory {p['vram_gb']:.1f} GB (experts + pool), RAM {p['ram_gb']:.1f} GB, SSD {p['ssd_gb']:.1f} GB of experts")
+        if vision:
+            v = p["vision"]
+            say(f"    pictures on: the picture reader runs on the {'graphics card (' + str(v['vram_mib']) + ' MiB of its memory, freed when idle)' if v['device'] == 'gpu' else 'processor (about ' + str(v['host_mib']) + ' MiB of RAM; a card of 24 GB or more reads on the card)'}")
+        else:
+            say("    pictures off")
+        for w in adv["warnings"]:
+            warn(w)
     if left and free is not None and free < left:
         fail(f"not enough free disk space in {folder}: need ~{left:.0f} GB, {free:.0f} GB free", ("use --data-dir on a bigger drive (strata launch --data-dir)" if CONTROL else "use --models-dir on a bigger drive"))
     if left and free is not None and free < left + 1:

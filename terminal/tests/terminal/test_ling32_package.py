@@ -144,7 +144,7 @@ class Package(unittest.TestCase):
     def test_the_version_has_one_source_and_no_program_carries_a_literal(self):
         repo = PACK.parent.parent
         cmake = (repo / "engine" / "src" / "ling32" / "CMakeLists.txt").read_text(encoding="utf-8")
-        self.assertIn("project\\(strata VERSION", cmake)                                    # reads the shared engine project line
+        self.assertIn("project\\\\(strata VERSION", cmake)                                  # reads the shared engine project line
         self.assertIn("LING32_VERSION=", cmake)                                             # and passes it to the program as a define
         self.assertEqual(engine_version.engine_version(), engine_version.PATTERN.search((repo / "engine" / "CMakeLists.txt").read_text(encoding="utf-8")).group(1))
         for rel in ("engine/src/ling32/ling32_main.cpp", "engine/src/ling32/metal/ling32_metal_main.cpp"):

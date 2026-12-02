@@ -41,6 +41,14 @@ void dequant_sk_row(const uint8_t*, SkCode, float*, size_t) noexcept { std::fpri
 using namespace strata::ling32;
 
 static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+// A Mac with little memory: there is no hard minimum, the advice is 128 GB (the same recommendation as METAL_MIN_RAM_GIB in terminal/strata_control/ling32_family.py).  While the model
+// and the engine buffers are made, a failure of the Metal runtime (it ends the process with exit code 4 and a one-line technical message) is followed by this note in plain words.
+static std::atomic<bool> g_loading{false};
+static double g_ws_gib = 0;
+static void loading_failed_note() {
+    if (!g_loading.load()) return;
+    std::fprintf(stderr, "ling32-metal: this Mac could not hold the model in memory (its GPU allows about %.0f GiB at once). Ling runs best on a Mac with 128 GB or more; with less memory it may not load or be very slow. Close other programs, or use a Mac with more memory.\n", g_ws_gib);
+}
 static std::string fmt(const char* f, ...) {
     char b[4096];
     va_list ap;
@@ -1208,14 +1216,21 @@ int main(int argc, char** argv) {
         return 0;
     }
     Model m;
-    if (!load_model(cx, f, m, o.prefault, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
+    g_ws_gib = cx.recommended_working_set() / 1073741824.0;
+    std::error_code fsz_ec;
+    const double fsz_gib = double(std::filesystem::file_size(o.model, fsz_ec)) / 1073741824.0;   // the model file is what the buffers hold (about 81 GiB); the engine buffers come on top
+    if (!fsz_ec && fsz_gib > g_ws_gib)
+        std::fprintf(stderr, "ling32-metal: warning: the model needs about %.0f GiB and this Mac's GPU allows about %.0f GiB at once; it may not load or be very slow (Ling runs best on a Mac with 128 GB or more)\n", fsz_gib, g_ws_gib);
+    g_loading = true;
+    std::atexit(loading_failed_note);
+    if (!load_model(cx, f, m, o.prefault, err)) { g_loading = false; std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
     Engine E(cx, m);
     E.mm_min = o.mm_min; E.mm_terms = o.mm_terms; E.moe_mm_min = o.moe_mm_min; E.moe_tm = o.moe_tm; E.moe_g = std::min(4, std::max(1, o.moe_g)); E.mla_kc = o.mla_kc; E.trace_pos = o.trace_pos; E.mm_shared = o.mm_shared; E.mm_tm128 = o.mm_tm128; E.mla_mma = o.mla_mma; E.fast_f32 = o.fast_f32; E.f32_mm = o.f32_mm; E.route_tol = o.route_tol; E.kda_mma = o.kda_mma; E.mla_mmah = o.mla_mmah; E.mla_mpp = o.mla_mpp; E.mla_kch = o.mla_kch; E.mla_thr = o.mla_thr; E.mla_ht4 = o.mla_ht4; E.logits_rows = o.logits_rows;
     if (o.logits_rows == 0 && o.jobs.empty() && o.dump.empty()) E.logits_rows = 16;   // serving and speed runs read the last row(s) only
-    if (!E.init(o.kernels, o.ctx, o.chunk, err)) { std::fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+    if (!E.init(o.kernels, o.ctx, o.chunk, err)) { g_loading = false; std::fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
     std::fprintf(stderr, "ling32-metal: engine ready, rss %.1f GiB\n", rss_gib());
     if (o.spec_mtp) {
-        if (!mtp_init(E, o.mtp, o.spec_k, err)) { std::fprintf(stderr, "mtp: %s\n", err.c_str()); return 1; }
+        if (!mtp_init(E, o.mtp, o.spec_k, err)) { g_loading = false; std::fprintf(stderr, "mtp: %s\n", err.c_str()); return 1; }
         std::fprintf(stderr, "ling32-metal: rss %.1f GiB with the MTP sidecar\n", rss_gib());
     }
     if (o.warm) {
@@ -1227,6 +1242,7 @@ int main(int argc, char** argv) {
         E.reset();
         std::fprintf(stderr, "ling32-metal: first command buffer (wiring) %.1f s\n", now_s() - tw);
     }
+    g_loading = false;       // the model and the engine buffers are made
     if (o.serve) {   // the protocol goes to a dup of stdout; everything else printed to stdout is moved to stderr
         l32m_serve::g_out = fdopen(dup(1), "w");
         dup2(2, 1);

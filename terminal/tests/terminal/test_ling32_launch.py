@@ -390,7 +390,7 @@ class Notices(unittest.TestCase):
         self.assertIn("tested on Radeon RX 9070 and Strix Halo", words("amd"))                  # AMD has an engine now: tested cards named, the rest "unverified"
         self.assertNotIn("will not start", words("amd"))
         self.assertIn("no Intel engine yet", words("intel"))
-        self.assertIn("128 GB of memory", words("apple"))                                       # a Mac keeps the whole model in memory
+        self.assertIn("128 GB or more", words("apple"))                                         # a Mac keeps the whole model in memory: the recommendation, never a refusal
         self.assertIn("none of them", words("someone-else"))
         for vendor in ("nvidia", "cuda", None):
             self.assertNotIn("Ling-3.2-Air on", words(vendor))
@@ -514,6 +514,24 @@ class FamilyData(unittest.TestCase):
             self.assertIn("96 GB", apple)
         apple = " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=None, ram_gb=128, vendor="apple"))
         self.assertIn("128 GB", apple)
+
+    def test_a_small_mac_gets_a_warning_and_is_started_anyway(self):
+        want = "Ling runs best on a Mac with 128 GB or more; with less memory it may not load or be very slow."
+        self.assertEqual(ling32_family.metal_ram_advice(), want)
+        for ram, low in ((64, True), (96, True), (119.9, True), (120, False), (128, False), (None, False), (0, False)):
+            self.assertEqual(ling32_family.metal_ram_below_advice(ram), low, ram)
+            notes = S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=None, ram_gb=ram, vendor="apple")
+            apple = [n for n in notes if "on a Mac" in n.text]
+            self.assertEqual(len(apple), 1)
+            self.assertIn(want, apple[0].text)
+            self.assertEqual("started anyway" in apple[0].next, low, ram)
+            self.assertEqual([n for n in notes if "Memory tier" in n.text or "cannot" in n.text.lower()], [], ram)       # none of the PC tier notices, no refusal
+
+    def test_the_mac_engine_says_it_in_plain_words_and_the_text_follows_the_constant(self):
+        src = (Path(__file__).resolve().parents[3] / "engine" / "src" / "ling32" / "metal" / "ling32_metal_main.cpp").read_text(encoding="utf-8")
+        self.assertIn(f"Ling runs best on a Mac with {ling32_family.metal_min_ram_words()} or more; with less memory it may not load or be very slow", src)
+        self.assertIn("std::atexit(loading_failed_note)", src)                          # the runtime's exit(4) is followed by the plain note
+        self.assertIn("g_loading = false;       // the model and the engine buffers are made", src)
 
     def test_nothing_is_published_by_default(self):
         self.assertEqual(ling32_family.sources(env={}), [])

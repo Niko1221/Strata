@@ -77,15 +77,29 @@ ENGINE_FLAGS = {"cuda": ["--tc", "16", "--tc-moe", "128", "--graph", "--mla-kern
 #: The engine flags that turn the MTP sidecar on, besides `--mtp FILE`: the same on every backend since the Metal program's command line was aligned (L32-METAL f9fbc1d186:
 #: `--version`, `--info FILE --kv` with mtp=1, `--spec mtp [--spec-adaptive]`; `--mtp FILE` alone only names the sidecar).  A Metal engine from before that commit takes `--spec-k K`.
 MTP_ENGINE_FLAGS = {"cuda": ["--spec", "mtp", "--spec-adaptive"], "hip": ["--spec", "mtp", "--spec-adaptive"], "metal": ["--spec", "mtp", "--spec-adaptive"]}
-#: AMD cards by gfx name: run in P4 (goldens, speed) / compiled only / anything else.  A Mac keeps the whole model in memory (about 84 GiB resident, P6: no tiers), so it needs a 128 GB-class Mac.
+#: AMD cards by gfx name: run in P4 (goldens, speed) / compiled only / anything else.  A Mac keeps the whole model in memory (about 84 GiB resident, P6: no tiers), so it is best on a 128 GB-class Mac (a recommendation, not a minimum).
 HIP_TESTED = ("gfx1151", "gfx1201")
 HIP_COMPILED = ("gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150")
-METAL_MIN_RAM_GIB = 120.0      # owner decision pending (recommended 128 GB, 2026-12-02): the minimum RAM a Mac needs, as the OS reports it (a 128 GB Mac shows 128 GiB).  L32-METAL measured 91.4 GiB resident at 128K context and chunk 4096 (m1002, Metal working-set limit 107.5 GiB); the model buffers alone are 81.5 GiB, which a 96 GB Mac cannot hold.  One constant: setup.py and the launcher read it
+METAL_MIN_RAM_GIB = 120.0      # the RAM that Ling is RECOMMENDED to have on a Mac, as the OS reports it (a 128 GB Mac shows 128 GiB): a recommendation only, the owner decided on 2026-12-02 that there is no hard minimum ("anyone can load it, it is just best with at least 128 GB"): below it the installer and the launcher warn and go on.  L32-METAL measured 91.4 GiB resident at 128K context and chunk 4096 (m1002, Metal working-set limit 107.5 GiB); the model buffers alone are 81.5 GiB.  One constant: setup.py and the launcher read it
 
 
 def metal_min_ram_words() -> str:
     """The Mac memory class in words ("128 GB"), from METAL_MIN_RAM_GIB rounded up to a multiple of 16: the texts of the launcher and the installer say it, so changing the constant changes them."""
     return f"{-(-int(METAL_MIN_RAM_GIB) // 16) * 16} GB"
+
+
+def metal_ram_below_advice(ram_gib) -> bool:
+    """True when the Mac's memory is known and below the recommendation (an unknown amount gives no warning)."""
+    try:
+        r = float(ram_gib or 0.0)
+    except (TypeError, ValueError):
+        return False
+    return 0.0 < r < METAL_MIN_RAM_GIB
+
+
+def metal_ram_advice() -> str:
+    """The one sentence of the Mac memory warning (installer, launcher and engine say it the same way)."""
+    return f"Ling runs best on a Mac with {metal_min_ram_words()} or more; with less memory it may not load or be very slow."
 
 
 def backend_of(*, hip: bool = False, darwin: bool = False, sycl: bool = False) -> str:

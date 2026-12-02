@@ -431,12 +431,14 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
         out.append(Notice("warn", "Ling-3.2-Air on AMD: tested on Radeon RX 9070 and Strix Halo class cards (RDNA 4, gfx1201 and gfx1151); other cards run unverified, older ones use slow fallback kernels.",
                           "Windows and Linux; the engine picks its kernels by the card."))
     elif v == "apple":
-        out.append(Notice("warn", "Ling-3.2-Air on a Mac keeps the whole model in memory (about 84 GiB, no tiers, no pictures yet): it needs a Mac with " + ling32_family.metal_min_ram_words() + " of memory.", "Smaller Macs cannot run it."))
+        low = ling32_family.metal_ram_below_advice(ram_gb)
+        out.append(Notice("warn", "Ling-3.2-Air on a Mac keeps the whole model in memory (about 84 GiB, no tiers, no pictures yet). " + ling32_family.metal_ram_advice(),
+                          (f"This Mac has {float(ram_gb):.0f} GB of memory: it is started anyway." if low else "")))
     elif v and v not in ("nvidia", "cuda"):
         out.append(Notice("warn", "Ling-3.2-Air runs on NVIDIA, AMD and Apple Silicon computers; this one is none of them.", "It will not start on this computer."))
-    if not adv["plan"]["ok"]:
+    if not adv["plan"]["ok"] and v != "apple":
         out.append(Notice("warn", adv["plan"]["error"], "The engine would stop at the start with this choice. Take --tier away to let Strata choose."))
-    elif adv["tier"] not in (None, "A"):
+    elif adv["tier"] not in (None, "A") and v != "apple":              # a Mac has no tiers (its own notice above)
         out.append(Notice("warn", f"Memory tier {adv['tier']} ({ling32_fit.TIER_WORDS[adv['tier']]}) on this computer: {adv['speed']}.",
                           "A card with more video memory, or more RAM, moves it up a tier." if adv["tier"] == "B" else "More RAM or video memory shortens the SSD reads; an NVMe drive matters most."))
     if s.mtp == "on":                                       # asked for by hand: what it is, and the licence (on by default it is part of the plan and says nothing more)
