@@ -812,6 +812,7 @@ Verifier::~Verifier() {
     if (tap_scratch_) cudaFree(tap_scratch_);
     if (h_tap_) cudaFreeHost(h_tap_);
     if (logit_bias_device_) cudaFree(logit_bias_device_);
+    if (row_bias_device_) cudaFree(row_bias_device_);
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
     if (slot_hist_d_) cudaFree(slot_hist_d_);
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
@@ -6046,6 +6047,49 @@ void Verifier::ensure_full_logits(int T, bool sync) const {
     head_->materialize_logits(head_logits_, T, cs_);
     if (sync) (void) cudaStreamSynchronize(cs_);
     split_logits_materialized_ = true;
+#endif
+}
+
+// pancake --grammar on (TEST_LEDGER.md T-315; basalt c7813a6c3): row t of the window just run, drawn again under the
+// grammar's mask (the request's logit_bias with every token the grammar refuses at -inf).  The logits are the window's own
+// (a lazy bitplane head or a split head writes them first, as window_logprobs does), and so are the sampling parameters,
+// the penalty row and the draw: Philox(seed, pos0 + t), the counter run() gives row t.  The pick lands in out row t, so the
+// mapped out buffer agrees with the caller's corrected row.
+bool Verifier::resample_row(int t, int64_t pos0, const std::vector<float>& bias, int32_t& token, std::string& err) {
+#if defined(STRATA_GPU_METAL)
+    (void) t; (void) pos0; (void) bias; (void) token;
+    err = "resample_row: the grammar's masked redraw is not on Metal";
+    return false;
+#else
+    if (next_ != nullptr) return next_->resample_row(t, pos0, bias, token, err);   // a layer split: the head is on the last stage
+    const OnDevice on_device(device_);
+    if (head_logits_ == nullptr || t < 0 || t >= last_t_ || n_vocab_ <= 0 || bias.size() != (size_t) n_vocab_) {
+        err = "resample_row: no such row or a bad bias";
+        return false;
+    }
+    // STRATA_VHEAD_BITPLANE=1: head_bitplane_used_ is set when a window size's graph is CAPTURED, so after one
+    // materialization it reads false for the later replays of that graph, whose argmax still skipped head_logits_; with
+    // a bit-plane head loaded the window's logits are therefore always recomputed from head_mixed_ here.
+    if (head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr && last_t_ <= 16 &&
+        !(head_->is_split() && last_t_ <= head_->max_split_t()))   // (the capture's branch order: a split head goes first)
+        head_bitplane_used_ = true;
+    if (head_bitplane_used_) ensure_head_logits(last_t_);
+    ensure_full_logits(last_t_, false);
+    const size_t bytes = bias.size() * sizeof(float);
+    if ((!row_bias_device_ && cudaMalloc((void**) &row_bias_device_, bytes) != cudaSuccess) ||
+        cudaMemcpy(row_bias_device_, bias.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "resample_row: the bias upload failed";
+        return false;
+    }
+    strata::kernels::SamplerParams sp = sampling_;
+    sp.logit_bias = row_bias_device_;
+    sp.counter = (uint64_t) pos0 + (uint64_t) t;
+    strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_,
+                                   hist_d_ != nullptr ? hist_d_ + (size_t) t * (size_t) hist_len_ : nullptr,
+                                   hist_d_ != nullptr ? hist_len_ : 0, sp, m_out_ + t, cs_);
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "resample_row: the sampling failed"; return false; }
+    token = ((volatile int32_t*) h_out_)[t];
+    return true;
 #endif
 }
 

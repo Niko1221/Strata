@@ -743,9 +743,33 @@ target_link_libraries(strata_plan INTERFACE strata_warnings)
 add_executable(strata-plan src/plan/plan_main.cpp)
 target_link_libraries(strata-plan PRIVATE strata_plan)
 
+# ---- strata_grammar (pancake, TEST_LEDGER.md T-315) -------------------------
+# The GBNF grammar engine, the JSON-schema and tool-call grammar builders and the per-request window guard that
+# `strata --serve --grammar on` holds a request's tool call or JSON reply to (CPU only, no GPU code).  Ported from basalt
+# d64768699 + 02e1006fe; the grammar engine and the schema builder are credited to llama.cpp (MIT).  With --grammar off
+# (the default) nothing in it runs.
+add_library(strata_grammar STATIC src/program/grammar/grammar.cpp src/program/grammar/schema.cpp src/program/grammar/guard.cpp)
+target_include_directories(strata_grammar PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(strata_grammar PUBLIC cxx_std_17)
+target_link_libraries(strata_grammar PRIVATE strata_warnings)
+if(STRATA_BUILD_TESTS)
+  enable_testing()
+  # the grammar engine, the schema / tool-call builders and the window guard (CPU only, no model, no GPU)
+  foreach(_gt grammar_test grammar_schema_test grammar_guard_test)
+    add_executable(${_gt} tests/program/${_gt}.cpp)
+    target_link_libraries(${_gt} PRIVATE strata_grammar strata_warnings)
+    add_test(NAME ${_gt} COMMAND ${_gt})
+  endforeach()
+endif()
+
 # ---- strata_core (GPU runtime) ---------------------------------------------
 # Only built when a GPU backend is on, so the Phase 1 targets keep working without a toolkit.
 strata_gpu_engine()
+if(TARGET strata)
+  # pancake --grammar (T-315): the serve loop's grammar guard (src/program/grammar); linked here so the GPU engine's
+  # cmake file stays upstream's
+  target_link_libraries(strata PRIVATE strata_grammar)
+endif()
 
 strata_cpu_kernels()
 

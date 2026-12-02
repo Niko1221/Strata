@@ -162,6 +162,12 @@ public:
     }
     // One request's fixed vocabulary bias. Empty clears it; copied only when changed, on the final stage's device.
     bool set_logit_bias(const std::vector<float>& bias, std::string& err);
+    /// pancake --grammar on (TEST_LEDGER.md T-315; basalt c7813a6c3): draws row `t` of the window just run again, with
+    /// `bias` (one float per vocabulary entry, -inf bans) in place of the request's logit_bias; the penalties, the filters
+    /// and the position's draw (Philox(seed, pos0 + t)) are the window's own.  `pos0` is the window's first position.  The
+    /// token is in `token`; the window's other rows are untouched.  The grammar's masked redraw of the first kept pick it
+    /// refuses; the caller then keeps rows 0..t only.  Not on Metal (false with `err`).
+    bool resample_row(int t, int64_t pos0, const std::vector<float>& bias, int32_t& token, std::string& err);
 
     /// The penalty histories for `sampling_.penalty_last_n`: ONE ROW PER WINDOW ROW, T rows of `history_len`
     /// int32 slots at that stride (`strata::kernels::penalty_rows` builds them), most recent token LAST, unused
@@ -206,8 +212,8 @@ public:
 
     /// pancake STRATA_VERIFY_ECAP=<n> (opt-in, changes the output; core/verify_ecap.hpp): the NEXT run's rows 1..T-1 are drafts,
     /// so the expert pool may skip the CPU experts that only those rows name past the cap.  The decode loop says so per
-    /// window: not for a merged first window (its rows are prompt tokens), nor (grammar wave, not ported yet) while a grammar
-    /// guard enforces.  A borrow for that run only: run clears it on every path, so a window whose caller says nothing (a
+    /// window: not for a merged first window (its rows are prompt tokens), nor while a request's grammar guard enforces
+    /// (--grammar on, a tool call or JSON reply in progress: T-591).  A borrow for that run only: run clears it on every path, so a window whose caller says nothing (a
     /// prompt read, a batch or pipelined window) is never capped.
     void set_ecap_window(bool drafts) { ecap_next_ = drafts; if (next_) next_->set_ecap_window(drafts); }
     /// STRATA_VERIFY_ECAP as init took it: the cap per draft row, -1 off.
@@ -612,7 +618,8 @@ private:
 #endif
     std::vector<float> logit_bias_host_;
     float* logit_bias_device_ = nullptr;
-    int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
+    float* row_bias_device_ = nullptr;   ///< pancake resample_row's bias (--grammar on); null until the first redraw
+    int device_ = -1;                   ///< the device `init` ran on: run/commit switch to it (layer split)
     unsigned long long* rr_stats_ = nullptr;   ///< STRATA_ROUTE_RESIDENT's counters on device_ (#1578); null: none
     std::atomic<bool> released_{false};  ///< #267: release_gpu_waits ran (maybe on the watchdog thread): no more windows
     bool all_resident_ = false;           ///< 100% of experts in [lb_, le_) resident in VRAM: zero-doorbell graph
