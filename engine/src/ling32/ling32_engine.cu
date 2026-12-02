@@ -112,6 +112,7 @@ struct Ling32Engine::StageCtx {
     std::vector<void*> cache;                   // per layer fp16 [max_ctx, 576] (null for KDA layers)
     std::vector<int> kv_cap_l;                  // rows allocated per cache (lazy KV: E.opt.kv_init_ctx at the start, grown by grow_kv; max_ctx otherwise)
     int kv_cap = 0;                             // the smallest of them
+    bool oom_injected = false;                  // STRATA_L32_LAZY_OOM test hook: the failure was injected
     std::vector<void*> cache2;                  // study (opt.age_recent > 0): the older, rounded copy of every latent cache (fp32)
     // lookahead
     static constexpr int kRing = 6;
@@ -402,7 +403,17 @@ struct Ling32Engine::StageCtx {
 
     template <class T> bool alloc(T*& p, size_t n, std::string& err) {
         if (std::getenv("STRATA_L32_TRACE")) std::fprintf(stderr, "ling32: alloc %.1f MiB\n", n * sizeof(T) / 1048576.0);
-        return cu(cudaMalloc(reinterpret_cast<void**>(&p), n * sizeof(T)), "cudaMalloc", err);
+        static const bool inject = [] { const char* f = std::getenv("STRATA_L32_LAZY_OOM"); return f && f[0] == '1'; }();   // test hook: the first allocation after the store is attached fails once, so the release-and-retry path runs
+        cudaError_t e = cudaSuccess;
+        if (inject && E.provider_ && E.opt.kv_init_ctx > 0 && !oom_injected) { oom_injected = true; e = cudaErrorMemoryAllocation; }
+        else e = cudaMalloc(reinterpret_cast<void**>(&p), n * sizeof(T));
+        // lazy latent KV: the tier store gave all the room the cache did not need to its pool; a later allocation (the prompt span's buffers, ...) takes chunks of pool slots back instead of failing
+        for (int t = 0; e == cudaErrorMemoryAllocation && E.provider_ && E.opt.kv_init_ctx > 0 && t < 64; ++t) {
+            (void)cudaGetLastError();
+            if (E.provider_->release_bytes(n * sizeof(T)) == 0) break;
+            e = cudaMalloc(reinterpret_cast<void**>(&p), n * sizeof(T));
+        }
+        return cu(e, "cudaMalloc", err);
     }
 
     bool init(std::string& err) {
@@ -572,8 +583,12 @@ struct Ling32Engine::StageCtx {
     bool grow_kv(int need, std::string& err) {
         need = std::min(need, E.opt.max_ctx);
         if (need <= kv_cap) return true;
-        int ncap = kv_cap;
-        while (ncap < need) ncap = ncap > E.opt.max_ctx / 2 ? E.opt.max_ctx : ncap * 2;
+        // the smallest step that covers the need (at least 25 % more than now, rounded up to 256 rows below 8192, to 4096 above): a prompt span that needs 33000 rows must not take 65536
+        int ncap = std::max(need, kv_cap + kv_cap / 4);
+        const int unit = ncap < 8192 ? 256 : 4096;
+        ncap = (ncap + unit - 1) / unit * unit;
+        if (ncap > E.opt.max_ctx - E.opt.max_ctx / 8) ncap = E.opt.max_ctx;   // within an eighth of the maximum: take it all
+        ncap = std::min(ncap, E.opt.max_ctx);
         cudaStreamSynchronize(st);
         for (auto& kv : graphs) cudaGraphExecDestroy(kv.second);   // captured steps hold the old cache pointers: captured again at their next use
         graphs.clear();

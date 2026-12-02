@@ -32310,7 +32310,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1105,
+     "line": 1113,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32409,7 +32409,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 581,
+     "line": 596,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32442,7 +32442,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 211,
+     "line": 212,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32464,6 +32464,39 @@
    "status": "rollback",
    "owner": "L32",
    "note": "=0: the latent KV cache is reserved for the whole context up front again (tier B / C reserve min(ctx, 16384) rows and grow with the conversation, giving pool slots back when the card has no room; --kv-init N sets the first capacity, 0 = everything)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_LAZY_OOM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_engine.cu",
+     "line": 406,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "1915f2e002",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "1915f2e002",
+   "last_date": "2026-12-02",
+   "status": "research",
+   "owner": "L32",
+   "note": "test hook: =1 makes the first allocation after the tier store is attached fail once, so the lazy latent KV's release-pool-slots-and-retry path runs (ling32_kv_grow_regress)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -32574,7 +32607,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1648,
+     "line": 1657,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32607,7 +32640,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1767,
+     "line": 1782,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32673,7 +32706,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1495,
+     "line": 1510,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32706,7 +32739,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1496,
+     "line": 1511,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32739,13 +32772,13 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 335,
+     "line": 336,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 742,
+     "line": 743,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32778,7 +32811,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1601,
+     "line": 1616,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32830,9 +32863,9 @@
    "since": null,
    "last_commit": "40e78c5df3",
    "last_date": "2026-12-02",
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "research",
+   "owner": "L32",
+   "note": "measurement only: =1 runs the MTP layer's grouped tensor-core experts and the per-pair kernels on the same inputs of prefill chunks and prints the max difference over the rms of the reference (first 12 calls)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -33378,7 +33411,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1535,
+     "line": 1550,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33543,7 +33576,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 794,
+     "line": 802,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33609,7 +33642,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 404,
+     "line": 405,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
