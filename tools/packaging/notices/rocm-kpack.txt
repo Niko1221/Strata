@@ -1,0 +1,6 @@
+librocm_kpack.so.0: ROCm kernel packing (code object bundles)
+
+Unmodified copy from the ROCm SDK the package was built with (the HIP runtime links it).  The SDK's share/doc has no licence file for this library; it is part of AMD's ROCm
+(TheRock) stack, whose projects are published under permissive open source licences (MIT or the University of Illinois / NCSA licence in the neighbouring components).
+OPEN: the exact licence text of this library has to be taken from its source repository (https://github.com/ROCm/TheRock) and put here before a package with it is published.
+

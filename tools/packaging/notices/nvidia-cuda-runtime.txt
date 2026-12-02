@@ -1,0 +1,6 @@
+libcudart.so.* / cudart64_*.dll (and cuBLAS libraries where the package has them): the NVIDIA CUDA runtime
+
+This engine package carries an unmodified copy of the NVIDIA CUDA runtime library of the CUDA Toolkit it was built with.  It is redistributed under the NVIDIA CUDA Toolkit End User
+License Agreement, Attachment A (the list of redistributable files); the Toolkit's EULA.txt is copied into this package as licenses/NVIDIA-CUDA-EULA.txt when the build machine's
+Toolkit has it.  The NVIDIA driver (libcuda, nvcuda.dll) is not part of the package: it comes with the user's graphics driver.
+
