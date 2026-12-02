@@ -706,12 +706,24 @@ public:
 
         strata::ink::sm120_plan_slots_ref().store(max_slots_);
         // Load .strata v1.1 / .gguf (Unsloth + ggml-org) / HF safetensors trunk + experts (Single-GPU, EP2, Layer-Split, or 4-tier GPU+RAM+SSD!)
-        if (!model_.load_from_model_file(mf, gpu_id_, peer_gpu_id, (float)opts.ep_split, build_screen, err,
-                                         min_reserve_bytes, gguf_detail::gguf_dequant_row_f32, gguf_detail::gguf_row_bytes,
-                                         opts.vram_experts_gb, opts.ram_experts_gb, opts.ssd_experts,
-                                         all_gpus, opts.layer_split, opts.threads)) {
-            return false;
+        // A card with too little free memory for even the shared layers (the trunk) is a refusal with a message, not the fatal GPU error that ends the engine (PLAN-0225 item 24).
+        bool loaded_ok = false;
+        {
+            strata::ink::ink_alloc_throws() = true;
+            struct LoadGuard { ~LoadGuard() { strata::ink::ink_alloc_throws() = false; } } load_guard;
+            try {
+                loaded_ok = model_.load_from_model_file(mf, gpu_id_, peer_gpu_id, (float)opts.ep_split, build_screen, err,
+                                                        min_reserve_bytes, gguf_detail::gguf_dequant_row_f32, gguf_detail::gguf_row_bytes,
+                                                        opts.vram_experts_gb, opts.ram_experts_gb, opts.ssd_experts,
+                                                        all_gpus, opts.layer_split, opts.threads);
+            } catch (const strata::ink::InkAllocFailure& ex) {
+                cudaGetLastError();
+                err = std::string("not enough free GPU memory to load the model: ") + ex.what() + ". Close other programs that use the card, use fewer parallel requests "
+                      "(--parallel; now " + std::to_string(max_slots_) + "), a smaller --max-context, or a smaller model.";
+                return false;
+            }
         }
+        if (!loaded_ok) return false;
 
         {   // --turbo / --turbo-max (STRATA_INK_TAIL_SKIP): the RTX 50 fast-path MoE kernels (the 5090's, and the 5060 Ti's all-VRAM COMPACT kernels) do not carry the tail-skip arguments:
             // say so once instead of being silently ineffective (the old path, STRATA_INK_SM120=0, runs the tail skip)
@@ -804,8 +816,21 @@ public:
                 runner_.reset();
                 cudaGetLastError();
                 if (chunk_try <= 64) {
-                    err = std::string(ex.what()) + "; not enough free GPU memory for the working buffers even at the smallest size. "
-                          "Use a smaller --max-context, a lower --vram-experts-gb, or close other programs that use the card.";
+                    // what one more slot costs on this card (the sliding-window K/V of 40 visits at 1,056 positions and the ShortConv state of 48), so the message can name a number that fits
+                    size_t vf_now = 0, vt_now = 0;
+                    std::string slots_hint;
+                    if (max_slots_ > 1 && strata::ink::ink_cuda_mem_info(&vf_now, &vt_now, gpu_id_) == cudaSuccess) {
+                        const size_t per_slot = (size_t)40 * (strata::ink::kInkSwaWin + 32) * strata::ink::InkCudaRunner::kv_bytes_per_visit_pos(cuda_kvd)
+                                              + (size_t)strata::ink::kInkVisits * 3 * strata::ink::kInkSconvCh * 4;
+                        const size_t usable = vf_now > (512ull << 20) ? vf_now - (512ull << 20) : 0u;
+                        const int fit = (int)std::min<size_t>((size_t)max_slots_, usable / std::max<size_t>(1, per_slot));
+                        char hb[240];
+                        std::snprintf(hb, sizeof(hb), " Each parallel request needs about %.0f MiB of the card for its sliding-window K/V and state; %.0f MiB are free, so --parallel %d or fewer may fit (now %d).",
+                                      (double)per_slot / 1048576.0, (double)vf_now / 1048576.0, std::max(1, fit), max_slots_);
+                        if (fit < max_slots_) slots_hint = hb;
+                    }
+                    err = std::string(ex.what()) + "; not enough free GPU memory for the working buffers even at the smallest size." + slots_hint +
+                          " Use a smaller --max-context, a lower --vram-experts-gb, or close other programs that use the card.";
                     return false;
                 }
                 const int next = std::max(64, chunk_try / 2);
