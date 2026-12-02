@@ -193,6 +193,8 @@ private:
     bool spec_on_ = false;
     SpecStats sstats_;
     bool plain_on_ = false;           // the current request runs as plain decode steps (see spec_plain)
+    bool span_spec_ = false;          // spec_start runs forward_span for a spec request: the MTP layer's cache rows of the span follow it (span_next_tok_: the token after the span, -1: none)
+    int span_next_tok_ = -1;
     int plain_tok_ = 0;               // the committed token that the next plain step feeds
     std::vector<float> plain_lg_;
     bool plain_cycle(std::vector<int>& committed, std::string& err);

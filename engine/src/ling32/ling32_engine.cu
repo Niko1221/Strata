@@ -199,7 +199,7 @@ struct Ling32Engine::StageCtx {
     }
     // one MTP layer pass over N rows: row i has the hidden X[i] (the trunk's pre-norm residual when trunk_norm, else the MTP's own previous output), the token nxt[i] that follows it, and sits at the
     // position *dpos + i of the MTP cache.  Leaves the layer output (after final_layernorm) in mout [N][D]; clobbers x, h, cur and the layer scratch.
-    void mtp_run(const float* X, bool trunk_norm, const int* nxt, int N, const int* dpos) {
+    void mtp_run(const float* X, bool trunk_norm, const int* nxt, int N, const int* dpos, int pos0 = 0) {   // pos0: the cache position of row 0 (the expanded-form prefill attention needs it; decode rows are single or a few and use d_pos)
         const MtpWeights& W = m.mtp;
         gpu::embed_s8k(m.embed.p, D, nxt, N, mE, st);
         gpu::mtp_cat(mE, X, trunk_norm ? m.final_norm : nullptr, W.enorm, W.hnorm, c.eps, mcat, N, D, st);
@@ -208,20 +208,35 @@ struct Ling32Engine::StageCtx {
         int* save = d_pos;
         d_pos = const_cast<int*>(dpos);
         h_ready = false;
-        layer(c.n_layers, N, 0);
+        layer(c.n_layers, N, pos0);
         h_ready = false;
         d_pos = save;
         gpu::rmsnorm(x, W.final_ln, c.eps, mout, N, D, st);
     }
     // the prefill hook of forward(): MTP cache rows for the rows of this chunk (the last one only when the token after it is known)
-    void mtp_prefill_rows(const int* hids, int N) {
+    void mtp_prefill_rows(const int* hids, int N, int pos0) {
         const int rows = mtp_next_tok >= 0 ? N : N - 1;
         if (rows <= 0) return;
         std::vector<int> nx(rows);
         for (int i = 0; i < rows; ++i) nx[i] = i + 1 < N ? hids[i + 1] : mtp_next_tok;
         cudaMemcpyAsync(mnxt, nx.data(), rows * sizeof(int), cudaMemcpyHostToDevice, st);
         cudaStreamSynchronize(st);   // nx dies with this frame
-        mtp_run(x, true, mnxt, rows, d_pos);
+        mtp_run(x, true, mnxt, rows, d_pos, pos0);
+    }
+    // the same for a layer-major span (forward_span): xs holds the trunk's pre-norm residual of every row of the span.  pos0 = cache position of row 0, next_tok = the token after the span (-1: none, the last row is skipped)
+    void mtp_span_rows(const int* hids, int N, int pos0, int next_tok) {
+        const int rows = next_tok >= 0 ? N : N - 1;
+        if (rows <= 0) return;
+        for (int t0 = 0; t0 < rows; t0 += Nmax) {
+            const int n = std::min(Nmax, rows - t0);
+            std::vector<int> nx(static_cast<size_t>(n));
+            for (int i = 0; i < n; ++i) nx[static_cast<size_t>(i)] = t0 + i + 1 < N ? hids[t0 + i + 1] : next_tok;
+            cudaMemcpyAsync(mnxt, nx.data(), static_cast<size_t>(n) * sizeof(int), cudaMemcpyHostToDevice, st);
+            const int hp = pos0 + t0;
+            cudaMemcpyAsync(mpos, &hp, sizeof(int), cudaMemcpyHostToDevice, st);
+            cudaStreamSynchronize(st);   // nx and hp die with this frame
+            mtp_run(xs + static_cast<size_t>(t0) * D, true, mnxt, n, mpos, pos0 + t0);
+        }
     }
     // draft K tokens for the next block: ids[1..K] and the q records; the anchor row of the last update pass (row a of mout) starts the chain.  d_pos = the position of the anchor token.
     void mtp_draft(int K) {
@@ -1160,7 +1175,7 @@ bool Ling32Engine::forward_mm(const int* ids, int N, int n_logits, std::vector<f
         logits->resize(static_cast<size_t>(n_logits) * c.V);
         cudaMemcpyAsync(logits->data(), I.logits, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, I.st);
     }
-    if (spec_on_ && I.mtp_on && I.upd_hook) I.mtp_prefill_rows(ids, N);   // prefill under MTP drafting: the MTP layer's cache rows of this chunk (needs the pre-norm residual x, still intact)
+    if (spec_on_ && I.mtp_on && I.upd_hook) I.mtp_prefill_rows(ids, N, pos_);   // prefill under MTP drafting: the MTP layer's cache rows of this chunk (needs the pre-norm residual x, still intact)
     cudaError_t e = cudaStreamSynchronize(I.st);
     I.prof_collect(N);
     if (e != cudaSuccess) { err = std::string("forward: ") + cudaGetErrorString(e); return false; }
@@ -1179,7 +1194,7 @@ bool Ling32Engine::forward_span(const int* ids, int N, int n_logits, std::vector
     if (N < 1) { err = "forward_span: N must be >= 1"; return false; }
     if (n_logits > N) n_logits = N;
     const int sub = opt.max_tokens;
-    const bool carry = !spec_on_ && !opt.capture && n_logits <= sub && (N > sub || (provider_ && N >= 128));   // one chunk with a tier store also runs layer-major: the next-layer hint then applies
+    const bool carry = (!spec_on_ || span_spec_) && !opt.capture && n_logits <= sub && (N > sub || (provider_ && N >= 128));   // one chunk with a tier store also runs layer-major: the next-layer hint then applies
     if (!carry) {   // the chunk loop of the caller
         for (int t0 = 0; t0 < N; t0 += sub) {
             const int n = std::min(sub, N - t0);
@@ -1204,6 +1219,7 @@ bool Ling32Engine::forward_span(const int* ids, int N, int n_logits, std::vector
         logits->resize(static_cast<size_t>(n_logits) * c.V);
         cudaMemcpyAsync(logits->data(), I.logits, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, I.st);
     }
+    if (spec_on_ && span_spec_ && I.mtp_on && I.upd_hook) I.mtp_span_rows(ids, N, pos_, span_next_tok_);   // MTP drafting: the cache rows of the span, from its final residual rows
     cudaError_t e = cudaStreamSynchronize(I.st);
     I.prof_collect(N);
     if (e != cudaSuccess) { err = std::string("forward_span: ") + cudaGetErrorString(e); return false; }
@@ -1404,14 +1420,28 @@ bool Ling32Engine::spec_start(const int* prompt, int n, int chunk, int& first_to
     // a checkpoint of the KDA state 16 tokens before the prompt end: the next request of a chat is the re-rendered conversation, which usually diverges from the shown tokens in the last template tokens of
     // this prompt, so it can still resume at the checkpoint (restore + spec_start(resume_from))
     const int cp = n - resume_from > 24 ? n - 16 : -1;
+    // with a tier store the prompt runs layer-major (forward_span) as without a drafter: the experts of a layer travel once for the whole span instead of once per chunk (16K prompt, RTX 5090: 4.95 s against 11.4 s);
+    // STRATA_L32_SPEC_SPAN=0 restores the chunk loop.  The MTP layer's cache rows follow each span.
+    static const bool span_env = [] { const char* e = std::getenv("STRATA_L32_SPEC_SPAN"); return !(e && e[0] == '0'); }();
+    const bool use_span = span_env && provider_ && !opt.capture;
+    const int smax = std::max(chunk, (32768 / std::max(chunk, 1)) * std::max(chunk, 1));
     for (int t0 = resume_from; t0 < n;) {
-        int nn = std::min(chunk, n - t0);
+        int nn = std::min(use_span ? smax : chunk, n - t0);
         if (cp > t0 && t0 + nn > cp) nn = cp - t0;
         if (t0 == cp) checkpoint();
         const bool last = t0 + nn >= n;
         I.mtp_next_tok = last ? -1 : prompt[t0 + nn];
         last_n = nn;
-        if (!forward(prompt + t0, nn, last ? 1 : 0, (plain_on_ && last) ? &plain_lg_ : nullptr, err)) { I.upd_hook = false; return false; }
+        if (use_span && nn > chunk) {
+            span_spec_ = true;
+            span_next_tok_ = I.mtp_next_tok;
+            const bool ok = forward_span(prompt + t0, nn, last ? 1 : 0, (plain_on_ && last) ? &plain_lg_ : nullptr, err);
+            span_spec_ = false;
+            span_next_tok_ = -1;
+            if (!ok) { I.upd_hook = false; return false; }
+        } else {
+            if (!forward(prompt + t0, nn, last ? 1 : 0, (plain_on_ && last) ? &plain_lg_ : nullptr, err)) { I.upd_hook = false; return false; }
+        }
         t0 += nn;
     }
     if (cp < 0 && resume_from == 0) ckpt_pos_ = -1;   // a resumed short suffix keeps the older checkpoint (still a prefix of this conversation)
