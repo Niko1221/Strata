@@ -311,19 +311,27 @@ def describe(p: dict) -> str:
             f"RAM plan {p['ram_total_planned'] / GIB:.2f} of {p['ram_budget'] / GIB:.2f} GiB{'' if p['ok'] else ' [NOT FEASIBLE]'}")
 
 
+#: The card classes by NOMINAL size.  A card reports a little less than its name (a 16 GB card 15.9 GiB, a 24 GB card 23.5, a 32 GB card 31.4, a 48 GB card 47.5) and the launcher passes the memory free
+#: after the desktop took its share, so each class starts well below its name: 14 GiB and up is a 16 GB card, 27 and up a 32 GB card, 44 and up a 48 GB card.  No card is made in between.
+CLASS_16_GIB = 14.0
+CLASS_32_GIB = 27.0
+CLASS_48_GIB = 44.0
+
+
 def chunk_for(vram_gib: float | None, unified: bool = False) -> int:
-    """The prompt chunk the launcher starts the engine with.  The activation buffers scale with it (0.6 GiB at 256, about 2 GiB at 2048), and on a card that runs the pool layout every byte of
-    them is a pool slot, so a card with little memory takes a small chunk: under 16 GB 256 (P2 ran 8-16 GB plans at 256).  But the layer-major span prefill runs sub-chunks of `--chunk` rows,
-    so a small chunk multiplies the per-sub-chunk work and starves the tensor-core tiles: L32-CUDA measured on an RTX 5090 (tier B, plain decode unaffected) a 4062-token prompt 33 % slower
-    and a 32,496-token prompt 115 % slower at 256 than at the engine's default.  So 16 to 30 GB: 1024 (about 0.45 GiB, 100 slots of the pool, for a much faster long prefill; to be measured on a
-    24 GB card), 30 to 48 GB: the engine's own default (2048), from 48 GB the static layout keeps 1024 (a bigger chunk takes hot ranks)."""
+    """The prompt chunk the launcher starts the engine with, by the card's nominal class.  The activation buffers scale with it (0.6 GiB at 256, about 2 GiB at 2048), and on a card that runs the pool
+    layout every byte of them is a pool slot, so a card with little memory takes a small chunk: the 8 and 12 GB classes 256.  But the layer-major span prefill runs sub-chunks of `--chunk` rows, so a
+    small chunk multiplies the per-sub-chunk work and starves the tensor-core tiles: L32-CUDA measured on an RTX 5090 (tier B, plain decode unaffected) a 4062-token prompt 33 % slower and a
+    32,496-token prompt 115 % slower at 256 than at the engine's default; L32-MID2 on an RTX 5070 Ti (16 GB, which reports 15.9 GiB) 870 tok/s prompt reading at 4K with 256 against 1343 with 1024
+    (1525 with 2048) for 1 to 3 % better decode.  So the 16 and 24 GB classes: 1024 (about 0.45 GiB, 100 slots of the pool; 2048 follows when the pool regrows, L32-SMALL, and L32-CUDA's 24 GB
+    sweep says so), the 32 and 40 GB classes the engine's own default (2048), from the 48 GB class the static layout keeps 1024 (a bigger chunk takes hot ranks)."""
     if unified or not vram_gib:
         return 1024
-    if vram_gib < 16:
+    if vram_gib < CLASS_16_GIB:
         return 256
-    if vram_gib < 30:
+    if vram_gib < CLASS_32_GIB:
         return 1024
-    return 2048 if vram_gib < 48 else 1024
+    return 2048 if vram_gib < CLASS_48_GIB else 1024
 
 
 def engine_chunk(device_gib: float | None) -> int:
