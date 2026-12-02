@@ -245,7 +245,7 @@ class EngineArgs(unittest.TestCase):
         v = ling32_kind.stats_view({"spec": "mtp", "h2d_gbps": "46.0"}, {}, {}, args=["--mtp-auto", "m", "--spec", "mtp"])
         self.assertEqual((v["h2d_gbps"], v["mtp"]["mode"], v["mtp"]["line"]), (46.0, "auto", "MTP: on (auto: link 46 GB/s)"))
         v = ling32_kind.stats_view({"spec": "off", "h2d_gbps": "24.4"}, {}, {}, args=["--mtp-auto", "m"])
-        self.assertEqual(v["mtp"]["line"], "MTP: off (auto: 24 GB/s link: no gain)")
+        self.assertEqual(v["mtp"]["line"], "MTP: off (auto: it does not pay on this card, link 24 GB/s)")
         self.assertFalse(v["mtp"]["on"])
         v = ling32_kind.stats_view({"spec": "off", "h2d_gbps": "0.0"}, {}, {}, args=["--mtp-auto", "m"])
         self.assertEqual(v["mtp"]["line"], "MTP: off (auto)")                              # not measured (tier A, no tier store): no figure is made up
@@ -256,7 +256,7 @@ class EngineArgs(unittest.TestCase):
         v = ling32_kind.stats_view({"spec": "off"}, {}, {}, args=["--model", "x"])             # no sidecar asked for: nothing to say
         self.assertEqual((v["mtp"]["mode"], v["mtp"]["line"], v["h2d_gbps"]), (None, None, None))
         self.assertEqual(ling32_fit.mtp_status_line("mtp", 53.5), "MTP: on (auto: link 54 GB/s)")
-        self.assertFalse(any(ch.isdigit() for ch in ling32_fit.MTP_AUTO_NOTE.replace("32 GB/s", "")))          # the plan's note carries no speed figure but the engine's threshold
+        self.assertFalse(any(ch.isdigit() for ch in ling32_fit.MTP_AUTO_NOTE.replace("4500", "").replace("16 GB/s", "").replace("32 GB/s", "")))          # the plan's note carries no speed figure but the engine's threshold
 
     def test_stats_view_without_an_engine_is_safe(self):
         v = ling32_kind.stats_view(None, None, None)

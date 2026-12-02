@@ -378,7 +378,7 @@ def test_the_family_default_is_on():
 # ---- `--mtp auto` (the default; L32-CUDA's --mtp-auto): the engine decides at start; the plan counts the sidecar where it surely loads
 
 def test_the_mtp_word_is_auto_unless_said_or_a_small_card():
-    assert ling32_family.MTP_MODES == ("auto", "on", "off") and ling32_family.DEFAULT_MTP_MODE == "auto" and ling32_family.MTP_AUTO_MIN_LINK_GBPS == 32.0
+    assert ling32_family.MTP_MODES == ("auto", "on", "off") and ling32_family.DEFAULT_MTP_MODE == "auto" and ling32_family.MTP_AUTO_MIN_LINK_GBPS == 32.0 and ling32_family.MTP_AUTO_MIN_LINK_WITH_POOL_GBPS == 16.0 and ling32_family.MTP_AUTO_MIN_CARD_EXPERTS == 4500
     kw = dict(default_on=ling32_family.DEFAULT_MTP)
     assert F.mtp_mode(None, vram_gib=24, **kw) == "auto" and F.mtp_mode("auto", vram_gib=24, **kw) == "auto" and F.mtp_mode(None, unified=True, **kw) == "auto"
     assert F.mtp_mode("on", vram_gib=24, **kw) == "on" and F.mtp_mode("off", vram_gib=24, **kw) == "off"
@@ -404,7 +404,7 @@ def test_the_plan_with_auto_counts_the_sidecar_only_where_the_engine_surely_load
 
 def test_the_status_line_is_built_from_measured_keys():
     assert F.mtp_status_line("mtp", 46.0) == "MTP: on (auto: link 46 GB/s)"
-    assert F.mtp_status_line("off", 24.4) == "MTP: off (auto: 24 GB/s link: no gain)"
+    assert F.mtp_status_line("off", 24.4) == "MTP: off (auto: it does not pay on this card, link 24 GB/s)"
     assert F.mtp_status_line("off", 0.0) == "MTP: off (auto)" and F.mtp_status_line("mtp", None) == "MTP: on (auto)"
     assert F.mtp_status_line("mtp", 24.4, "on") == "MTP: on (forced)" and F.mtp_status_line("off", None, "on") == "MTP: off"
 
