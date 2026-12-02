@@ -53380,6 +53380,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_RDNA_MMVQ_WAVE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 2595,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "kernels/hip-rdna",
+   "note": "pancake port onto v0.2.23 (wave32 HIP builds only; measured on gfx1100 only): 3 = one wave per output row that emulates the generic four-warp sums (bitwise the exact layout: rdna_wave_parity), any other value off; it serves only the decode GEMVs the packed layouts and rdna_mmvq.cu (STRATA_RDNA_Q6K / STRATA_HIP_FAST_DEC) leave; pancake TEST_LEDGER.md T-009, T-378, T-1014; the daily preset sets 3",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_RDNA_Q6K",
    "backends": [
     "cuda-hip"

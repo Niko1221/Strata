@@ -741,6 +741,22 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     endif()
   endif()
 
+  # pancake (wave32 HIP; GPU, synthetic, no model; every one exits 77 without a wave32 card or where the kernels are not built)
+  if(STRATA_ENABLE_HIP AND STRATA_BUILD_TESTS)
+    # STRATA_RDNA_MMVQ_WAVE=3 (native_mmvq.cu) against the generic exact layout, bitwise, with proof of which kernel served each
+    # call: the plain warp_sum reduction, STRATA_TSUM's (a gfx11 default), and upstream's RDNA decode kernels on (they must win)
+    add_executable(rdna_wave_parity src/kernels/rdna_wave_parity.cpp)
+    target_include_directories(rdna_wave_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(rdna_wave_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME rdna_wave_parity COMMAND rdna_wave_parity)
+    add_test(NAME rdna_wave_parity_tsum COMMAND rdna_wave_parity)
+    add_test(NAME rdna_wave_parity_rdna COMMAND rdna_wave_parity)
+    set_tests_properties(rdna_wave_parity PROPERTIES ENVIRONMENT "STRATA_RDNA_Q6K=0;STRATA_TSUM=0")
+    set_tests_properties(rdna_wave_parity_tsum PROPERTIES ENVIRONMENT "STRATA_RDNA_Q6K=0;STRATA_TSUM=1")
+    set_tests_properties(rdna_wave_parity_rdna PROPERTIES ENVIRONMENT "STRATA_RDNA_Q6K=1;STRATA_TSUM=1")
+    set_tests_properties(rdna_wave_parity rdna_wave_parity_tsum rdna_wave_parity_rdna PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  endif()
+
   add_executable(dequant_s2_parity src/kernels/dequant_s2_parity.cpp)
   # The tests are HOST C++ files that call cudaMalloc/cudaMemcpy themselves, so they need the toolkit headers
   # and cudart explicitly: enabling the CUDA language gives those to .cu sources automatically, but a .cpp
