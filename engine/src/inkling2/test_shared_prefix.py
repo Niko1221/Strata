@@ -653,6 +653,68 @@ class ConversationCacheOnDisk(unittest.TestCase):
         self.assertEqual(reuse, len(CHAT) - 1)
         self.assertEqual(tokens, self.cold(follow))
 
+    def test_with_a_ram_park_cache_a_park_writes_no_file_while_the_engine_runs(self):
+        # REPROC's e2e: a file per title or summary request cost 0.5 s and 770 MiB. The RAM park is enough while the engine runs; files are written when the engine stops.
+        d = self.newdir()
+        e = self.eng(d, INK_TEST_SLOT_CACHE_MIB="64")
+        e.request(CHAT, pin=None)
+        e.request(HELPER, pin=None)                                   # the chat is parked in RAM
+        self.assertEqual(self.files(d), [], "no file at a park")
+        follow = CHAT + [201, 202, 203]
+        tokens, reuse = e.request(follow, pin=None)                   # and comes back from RAM
+        self.assertEqual(reuse, len(CHAT) - 1)
+        self.assertEqual(tokens, self.cold(follow))
+        self.assertEqual(self.files(d), [], "still none: the helper's conversation was parked in RAM too")
+        e.close()
+        self.assertEqual(len(self.files(d)), 2, "when the engine stops the chat (in its slot) and the helper (in RAM) are written")
+        e2 = self.eng(d, INK_TEST_SLOT_CACHE_MIB="64")
+        self.addCleanup(e2.close)
+        self.assertEqual(e2.request(HELPER + [301, 302], pin=None)[1], len(HELPER) - 1, "after a restart the helper's file is read back")
+
+    def test_a_conversation_dropped_from_the_ram_park_cache_is_written(self):
+        d = self.newdir()
+        e = self.eng(d, INK_TEST_SLOT_CACHE_BYTES="800")              # the chat's toy state is 688 bytes, the helper's 368: room for one of them, not for both
+        self.addCleanup(e.close)
+        e.request(CHAT, pin=None)
+        e.request(HELPER, pin=None)                                   # the chat is parked (688 of 800 bytes): no file
+        self.assertEqual(self.files(d), [])
+        e.request(OTHER, pin=None)                                    # the helper is parked, the chat (oldest) does not fit beside it and goes: it is written now
+        self.assertEqual(len(self.files(d)), 1)
+        follow = CHAT + [201]
+        tokens, reuse = e.request(follow, pin=None)
+        self.assertEqual(reuse, len(CHAT) - 1, "read back from the file, not read again")
+        self.assertEqual(tokens, self.cold(follow))
+
+    def test_only_the_newest_file_of_a_chat_stays(self):
+        # REPROC's e2e left 3 files (2.3 GB) for one chat: a longer turn of the same chat removes the shorter files at once
+        d = self.newdir()
+        e = self.eng(d)
+        self.addCleanup(e.close)
+        e.request(CHAT, pin=None)
+        e.request(HELPER, pin=None)                                   # no RAM park cache: the chat's first turn is written when its slot is overwritten
+        self.assertEqual(len(self.files(d)), 1)
+        first = self.files(d)
+        turn2 = CHAT + [201, 202, 203]
+        self.assertEqual(e.request(turn2, pin=None)[1], len(CHAT) - 1)   # read back from that file (the helper's conversation, which it overwrote, is written: 2 files)
+        self.assertEqual(len(self.files(d)), 2)
+        e.request(HELPER + [9], pin=None)                             # the slot is overwritten again: turn 2 is written, turn 1's file goes at once
+        files = self.files(d)
+        self.assertEqual(len(files), 2, "the helper's file and ONE file for the chat (three without the rule)")
+        self.assertNotIn(first[0], files, "the chat's first turn is gone, the newer turn took its place")
+        turn3 = turn2 + [211, 212]
+        tokens, reuse = e.request(turn3, pin=None)
+        self.assertEqual(reuse, len(turn2) - 1, "the newest file serves the next turn")
+        self.assertEqual(tokens, self.cold(turn3))
+
+    def test_a_different_chat_does_not_remove_another_chats_file(self):
+        d = self.newdir()
+        e = self.eng(d)
+        self.addCleanup(e.close)
+        e.request(CHAT, pin=None)
+        e.request(OTHER, pin=None)                                    # CHAT written
+        e.request(HELPER, pin=None)                                   # OTHER written
+        self.assertEqual(len(self.files(d)), 2)
+
     def test_a_file_of_another_identity_is_ignored_and_removed(self):
         d = self.newdir()
         self.run_first(d, CHAT)
