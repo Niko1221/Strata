@@ -40,6 +40,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import binary_deps  # noqa: E402
+import lib_notices  # noqa: E402
 from strata_control import engine_component as ec, shape_engine  # noqa: E402
 from strata_control.components import BACKEND_MATRIX, host_platform  # noqa: E402
 
@@ -210,6 +211,7 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
             files.append({"path": rel, "sha256": sha256(destination), "bytes": destination.stat().st_size})
         files += _bundle_missing_libraries(staging, target, [f["path"] for f in files], search or [], allow_libs or [])
         files += _vc_runtime_notice(staging, target, files)
+        files += lib_notices.ensure(staging, files, entrypoint)       # every bundled library has its licence text in licenses/ (or the packaging stops); the static-code notice goes in every package
         if target.startswith("macos"):
             _refuse_too_new_for_mac(staging)
         component_id = shape_engine.component_id(shape) if shape else ec.COMPONENT_ID     # the engine of a model shape is its own component (strata_control/shape_engine.py)

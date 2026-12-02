@@ -1,0 +1,7 @@
+libhwloc.so.15: the Portable Hardware Locality library (hwloc)
+
+This engine package carries an unmodified copy of libhwloc.so.15, which the oneAPI SYCL runtime (the Unified Runtime loader and its level-zero adapter) uses to read the machine's
+topology.  Licence: the BSD 3-Clause licence (SPDX: BSD-3-Clause), copyright The Open MPI Project and the hwloc authors (Inria, Universite Bordeaux, Cisco, University of Houston and others).
+Project and sources: https://www.open-mpi.org/projects/hwloc/ (https://github.com/open-mpi/hwloc).
+Redistribution in binary form must reproduce the copyright notice, the list of conditions and the disclaimer of the BSD 3-Clause licence: the text is the one of the hwloc COPYING file of
+the bundled version.  OPEN: attach that COPYING file (the build machine's /usr/share/doc/libhwloc15/copyright, which collect_libs.py copies when the library comes from a distribution package).
