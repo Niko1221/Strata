@@ -211,11 +211,12 @@ RAM. On Linux the engine plans such a GPU as one pool of memory with the system 
 ## Windows
 
 Windows has a native path: no Docker, no WSL, no bash. `START-HERE.bat` finds an Intel Arc through the display
-registry and offers it beside NVIDIA / AMD when both are present, then hands the run to `sycl/setup_intel.py` as on
-Linux. The engine is `build-sycl-win\strata.exe`, which setup builds with `sycl\tools\build_windows.bat` when it is
-missing, and the run config carries the oneAPI runtime folders in `lib_dirs` instead of the container's `sycl_root`.
-The build uses MSVC and oneAPI (`icx` + oneMKL); SYCL's GCC-style flags are spelled for icx on Windows in
-`sycl/CMakeLists.txt` (`/fp:precise`, `/Qmkl:sequential`), and the few POSIX calls are behind `#ifdef _WIN32`.
+registry and offers it beside NVIDIA / AMD when both are present, then hands the run to `engine/sycl/setup_intel.py`
+as on Linux. The engine is `build-sycl-win\strata.exe`, which setup builds with `engine\sycl\tools\build_windows.bat`
+when it is missing (`sycl\tools\` before the 0.2.17 layout move), and the run config carries the oneAPI runtime
+folders in `lib_dirs` instead of the container's `sycl_root`. The build uses MSVC and oneAPI (`icx` + oneMKL); SYCL's
+GCC-style flags are spelled for icx on Windows in `engine/sycl/CMakeLists.txt` (`/fp:precise`, `/Qmkl:sequential`),
+and the few POSIX calls are behind `#ifdef _WIN32`.
 
 What has been run ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â measured on 2026-10-20 on Windows 11 25H2, Core i9-9900, Arc Pro B70 32 GB, driver 32.0.101.8976,
 oneAPI 2026.2, MSVC 14.51 (Visual Studio 18):
@@ -742,10 +743,11 @@ to 4096 and the engine ran at 2048 for a day. The engine's start line and `/metr
 the check.
 
 **Two conversation-cache flags are missing from the SYCL port.** `--conversation-cache-min-tokens` and
-`--conversation-cache-park-gain` exist in the shared `src/` engine and in upstream's docs, but not in this engine, which
-has only `--conversation-cache-mib` (default 0 = off), `--conversation-cache-slots` (default 4) and
+`--conversation-cache-park-gain` exist in the shared engine (`engine/src`) and in upstream's docs, but not in this
+engine, which has only `--conversation-cache-mib` (default 0 = off), `--conversation-cache-slots` (default 4) and
 `--conversation-cache-min-free-mib` (default 2560). Passing either missing flag makes the engine print usage and exit.
-Porting them is a small follow-up.
+Still true at 0.2.24: `engine/sycl/src/program/generate.cpp` parses those three and no more. Porting them is a small
+follow-up.
 
 **A degraded engine can be recycled between requests.** The server's `POST /unload?wait=1` stops the engine only when no
 request is running or queued (it answers "busy" otherwise) and the next request loads it again, and `/metrics` carries
@@ -784,12 +786,36 @@ start of load, is this signature: check the log for a single `engine started` li
 
 
 
-Measured on the B70, Core i9-9900, 64 GB RAM, Windows 11 25H2 (10.0.26300), driver 32.0.101.8976, engine 0.1.60.1,
-Coder IQ1_M, temperature 0, one slot, `--prefill 2048`, `--vram-reserve-mib 512`. On a 64 GB machine the ceiling for
-this workload is **commit**, not free RAM: read `TotalVirtualMemorySize - FreeVirtualMemory` before blaming the
-network, and keep the client's planned context at about 96K or below. A cold 63K prefill is 45 s of silence, which is
-enough for a client's idle timeout to retry the whole turn; a recording proxy that answers a streaming request
-immediately and sends an SSE `: keepalive` comment every 8 s makes those retries visible and prevents them.
+**0.2.24 (engine 0.1.72) is faster here, and the answers are unchanged.** The merge touched two generated files and
+nothing else: `terminal/data/settings-register.json` and `docs/SETTINGS.md` are rebuilt from the merged tree with
+`tools/settings_register.py` (1,620 settings, `--check` clean) rather than hand-merged, and every SYCL file, including
+`engine/sycl/src/program/generate.cpp`, merged automatically. On the same config (Coder IQ1_M, 128K,
+`--kv-resident 32768`, `--conversation-cache-mib 4096`), a fresh engine reaches the first token sooner and decodes
+faster with each version:
+
+| Engine | 20K prompt: first token / decode | 63K prompt: first token / decode |
+|---|---:|---:|
+| 0.1.60.1 | 16.6 s / 68.7 tok/s | 36.1 s / 82.6 tok/s |
+| 0.1.70 | 17.3 s / 71.7 | 33.3 s / 82.7 |
+| **0.1.72** | **15.7 s / 82.3** | **32.1 s / 84.7** |
+
+Twenty objective tasks (nine code run against their tests, nine arithmetic checked by value, two factual) score 19 of
+20 on all three engines, with the same 7,845 output tokens and the same single failure, so no answer changed. A
+49-request agent session over 47.6 minutes ran at a **97.8 tok/s median** with **8.9 s** to the first token (the
+longest prompt was 40,121 tokens), and restored 13,000-36,000-token snapshots from the parked cache in 74-94 ms.
+
+**A long session still drifts, and a reload still fixes it.** Over about 55 minutes of that session the engine's
+private memory went from 36 to 45.7 GiB and decode fell from ~98 to 78 tok/s; `POST /unload?wait=1` at idle and a
+reload restored both. Expect this on this PC at every version measured: the ceiling is commit, and the growth is the
+host-side cost of keeping a 24 GB pack resident.
+
+Measured on the B70, Core i9-9900, 64 GB RAM, Windows 11 25H2 (10.0.26300), driver 32.0.101.8976, engine 0.1.60.1
+unless a paragraph names another version, Coder IQ1_M, temperature 0, one slot, `--prefill 2048`,
+`--vram-reserve-mib 512`. On a 64 GB machine the ceiling for this workload is **commit**, not free RAM: read
+`TotalVirtualMemorySize - FreeVirtualMemory` before blaming the network, and keep the client's planned context at
+about 96K or below. A cold 63K prefill is 45 s of silence, which is enough for a client's idle timeout to retry the
+whole turn; a recording proxy that answers a streaming request immediately and sends an SSE `: keepalive` comment
+every 8 s makes those retries visible and prevents them.
 
 ## Reporting a problem
 
