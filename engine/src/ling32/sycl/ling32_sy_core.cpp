@@ -1,6 +1,7 @@
 // src/ling32/sycl/ling32_sy_core.cpp - globals of the kernel layer and the host-side methods of SpecState (ling32_spec.cu holds kernels and host code in one file; the SYCL build takes only the host half).
 #include "ling32_sy.hpp"
 #include "../ling32_spec.hpp"
+#include "../ling32_vision_gpu.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -73,4 +74,20 @@ void SpecState::set_nacc(int nacc, int hrow, int grow) {
     SpecDevState* st = d_st_;
     strata::sy::queue_of(st_).single_task([=] { st->nacc = nacc; st->hrow = hrow; st->grow = grow; });
 }
+}  // namespace strata::ling32
+
+// ---- picture encoder on the GPU: not ported (the CPU encoder serves pictures; vision_gpu_total_bytes = 0 makes the backend choice pick it)
+namespace strata::ling32 {
+struct VisionGpu::Dev {};
+VisionGpu::VisionGpu(const std::string& vision_file, int device, double idle_seconds) : file_(vision_file), device_(device), idle_(idle_seconds) {}
+VisionGpu::~VisionGpu() {}
+bool VisionGpu::encode(const PreparedImage&, std::vector<float>&, std::string& err, VisionCheckpoints*, VisionGpuStats*) {
+    err = "the picture encoder on the GPU is not available in the SYCL build (use the CPU encoder)";
+    return false;
+}
+void VisionGpu::unload() {}
+bool VisionGpu::loaded() const { return false; }
+uint64_t VisionGpu::device_bytes() const { return 0; }
+void VisionGpu::set_idle_seconds(double s) { idle_ = s; }
+uint64_t vision_gpu_total_bytes(int) { return 0; }
 }  // namespace strata::ling32

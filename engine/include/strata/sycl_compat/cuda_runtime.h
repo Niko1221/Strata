@@ -321,6 +321,9 @@ inline cudaError_t cudaEventElapsedTime(float* ms, cudaEvent_t a, cudaEvent_t b)
     return cudaSuccess;
 }
 
+#ifndef CUDART_CB
+#define CUDART_CB
+#endif
 // ---- host functions in a stream
 inline cudaError_t cudaLaunchHostFunc(cudaStream_t s, void (*fn)(void*), void* ud) {
     return strata::sy::guard([&] { strata::sy::queue_of(s).submit([=](sycl::handler& h) { h.host_task([=] { fn(ud); }); }); });

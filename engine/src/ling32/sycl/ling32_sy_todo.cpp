@@ -11,28 +11,11 @@ namespace {
 }  // namespace
 
 namespace strata::ling32::gpu {
-void quant_q8(const float* x, Q8Blk* out, int M, int K, bool fwht, cudaStream_t s) { l32_todo("quant_q8"); }
-void fwht128(const float* x, float* y, int M, int K, cudaStream_t s) { l32_todo("fwht128"); }
 void repack_s8(const uint8_t* W, int rows, int K, int8_t* q, float* sc, cudaStream_t s) { l32_todo("repack_s8"); }
 void gemv_s8p(const int8_t* q, const float* sc, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) { l32_todo("gemv_s8p"); }
 void gemv_s8p1(const int8_t* q, const float* ep, int rows, int K, const float* x, float* out, bool accumulate, cudaStream_t s) { l32_todo("gemv_s8p1"); }
-void gemm_sk_tc(const uint8_t* W, int code, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) { l32_todo("gemm_sk_tc"); }
-void gemv_sk(const uint8_t* W, int code, int rows, int K, const void* act, bool act_q8, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) { l32_todo("gemv_sk"); }
-void gemv_f32(const float* W, int rows, int K, const float* x, int N, float* out, cudaStream_t s) { l32_todo("gemv_f32"); }
-void rmsnorm(const float* x, const float* gamma, float eps, float* y, int N, int D, cudaStream_t s) { l32_todo("rmsnorm"); }
-void embed_s8k(const uint8_t* W, int D, const int* ids, int N, float* x, cudaStream_t s) { l32_todo("embed_s8k"); }
-void kda_prep(const float* proj, int ps, const float* qconv, const float* kconv, const float* vconv, float* conv_hist, float* qn, float* kn, float* vc, int N, int H, int hd, cudaStream_t s, float* hist_ext, int ext_len) { l32_todo("kda_prep"); }
-void kda_step_fused(float* S, const float* proj, int proj_stride, const float* qw, const float* kw, const float* vw, float* hist, const float* beta_raw, const float* A_log, const float* dt_bias, const float* o_norm, float lower_bound, float eps, float* out, int N, int H, int hd, cudaStream_t s, float* snap, float* hist_ext, int ext_len, const float* b_proj, const float* hvec, int Dm) { l32_todo("kda_step_fused"); }
-void kda_step(float* S, const float* qn, const float* kn, const float* vc, const float* f_raw, int f_stride, const float* g_raw, int g_stride, const float* beta_raw, const float* A_log, const float* dt_bias, const float* o_norm, float lower_bound, float eps, float* out, int N, int H, int hd, bool chunked, cudaStream_t s, float* snap, float* scratch, size_t scratch_floats) { l32_todo("kda_step"); }
-size_t kda_chunk_scratch_floats(int N, int H, int hd) { l32_todo("kda_chunk_scratch_floats"); return 0; }
-void mla_prep(float* q, const float* ckv, int ckv_stride, const float* kva_ln, void* cache, const int* d_pos0, int N, int H, int nope, int rope, int kv_lora, double theta, float eps, LatentFmt fmt, int max_ctx, int emul_lat, int emul_pe, bool rope_f32, cudaStream_t s, const int* d_mpos, const int* d_rdelta) { l32_todo("mla_prep"); }
-void embed_override(float* x, const float* emb, const uint8_t* flag, int N, int D, cudaStream_t s) { l32_todo("embed_override"); }
-void mla_qabs(const float* q, const uint16_t* wk_b, float* qabs, int N, int H, int nope, int rope, int kv_lora, cudaStream_t s) { l32_todo("mla_qabs"); }
-void mla_attn(const float* qabs, const float* q, const void* cache, const int* d_pos0, float* ctx, int N, int H, int nope, int rope, int kv_lora, float scale, bool cache_f32, cudaStream_t s) { l32_todo("mla_attn"); }
 size_t mla_attn_fast_workspace(int n_max, int H, int nope, int rope, int kv_lora, int max_ctx, LatentFmt fmt, int mode) { l32_todo("mla_attn_fast_workspace"); return 0; }
 void mla_attn_fast(const float* qabs, const float* q, const void* cache, const int* d_pos0, float* ctx, int N, int H, int nope, int rope, int kv_lora, float scale, LatentFmt fmt, int max_ctx, int mode, void* ws, size_t ws_bytes, cudaStream_t s, const void* cache_old, int recent) { l32_todo("mla_attn_fast"); }
-void mla_prep_old(const float* ckv, int ckv_stride, const float* kva_ln, void* cache_old, const int* d_pos0, int N, int nope, int rope, int kv_lora, double theta, float eps, int max_ctx, int emul_lat, int emul_pe, bool rope_f32, cudaStream_t s, const int* d_mpos, const int* d_rdelta) { l32_todo("mla_prep_old"); }
-void mla_out(const float* ctx, const uint16_t* wv_b, const float* gate_logit, float* out, int N, int H, int vhead, int kv_lora, cudaStream_t s) { l32_todo("mla_out"); }
 bool mla_exp_ok(int nope, int rope, int vhead, int kv_lora) { l32_todo("mla_exp_ok"); return false; }
 size_t mla_exp_workspace_bytes(int nmax, int H, int slab) { l32_todo("mla_exp_workspace_bytes"); return 0; }
 void mla_exp_convert_weights(const uint16_t* bf16_in, size_t n, uint16_t* fp16_out, cudaStream_t s) { l32_todo("mla_exp_convert_weights"); }
