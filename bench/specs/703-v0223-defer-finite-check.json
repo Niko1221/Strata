@@ -1,0 +1,41 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-port-hip.json",
+ "note": "LEADS.md Z14f, the HIP finite-check run (not a speed test): STRATA_VERIFY_DEFER_CHECK=1 on a short run. The engine log must show no 'STRATA_VERIFY_DEFER_CHECK: NON-FINITE' line; if it does, the line names the layer, what was not finite (weight, CPU row, residual), the token, entry or stream and the column: that is where to bisect. Arms: the default split and BELOW=1 (no split). Case short only; judge the log and that the text is not garbage, not tok/s. Written by the PC session (branch port/v0223-defer), NOT RUN.",
+ "drift_check": true,
+ "lossy": true,
+ "prefill": false,
+ "cases": [
+  "short"
+ ],
+ "reps": 1,
+ "proof": {
+  "check": [
+   "STRATA_VERIFY_DEFER_CHECK=1: every late fold scans"
+  ],
+  "check-below1": [
+   "STRATA_VERIFY_DEFER_CHECK=1: every late fold scans"
+  ]
+ },
+ "arms": {
+  "base": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "check": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_VERIFY_DEFER_CPU": "1",
+    "STRATA_VERIFY_DEFER_CHECK": "1"
+   }
+  },
+  "check-below1": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_VERIFY_DEFER_CPU": "1",
+    "STRATA_VERIFY_DEFER_CPU_BELOW": "1",
+    "STRATA_VERIFY_DEFER_CHECK": "1"
+   }
+  }
+ }
+}

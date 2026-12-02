@@ -1,0 +1,52 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "PCIe arms. plus-dma-batch-1 / -3 = STRATA_DMA_BATCH=1 / 3, which on a HIP build now submits a window's expert uploads (verify.cpp fetch_dma, one copy per expert today) as ONE hipMemcpyBatchAsync (engine/include/strata/core/dma_batch.hpp; HIP 7.15 or later; mode 3 adds hipMemcpyFlagExtPreferCE, HIP 10.x); before this branch the switch did nothing on HIP. plus-sdma-off = HSA_ENABLE_SDMA=0 (blit kernels instead of the SDMA copy engine; a process environment variable, not read by the engine, MOD_PLAN.md host note says SDMA gains were measured but on the PCIe 3.0 link); plus-sdma-off-batch = both. The engine log says 'STRATA_DMA_BATCH=N: the expert uploads of a window go as one hipMemcpyBatchAsync'; if that line is missing the arm never copied a group and measured nothing (proof_check says so). Same bytes in the same slots (the kit's pcie_bw slots mode checks nothing but speed: compare engine output digests, or run the parity check named in MOD_PLAN.md item 15). Screen (AGENTS.md flag testing protocol): base = the stock preset, one arm per switch added on top of it, a base start every 2 arms (base, a, a, base-m1, a, a, base-late). A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Judge each arm against the mean of the two base starts around it; the owner's bandwidth question (MOD_PLAN.md section 5 item 15) wants the per-case numbers of edit, longdec32k, longdec64k and short, and the engine log's CPU-pool line of every arm. Run the measurement kit (tools/pancake/bw_kit/run_bw_kit.sh) first, on the idle box. Written by the PC session (branch port/v0223-bandwidth), NOT RUN.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": false,
+ "cases": [
+  "edit",
+  "longdec32k",
+  "longdec64k",
+  "short"
+ ],
+ "reps": 1,
+ "proof": {
+  "plus-dma-batch-1": [
+   "STRATA_DMA_BATCH=1: the expert uploads of a window go as one hipMemcpyBatchAsync"
+  ],
+  "plus-dma-batch-3": [
+   "STRATA_DMA_BATCH=3: the expert uploads of a window go as one hipMemcpyBatchAsync"
+  ],
+  "plus-sdma-off-batch": [
+   "STRATA_DMA_BATCH=1: the expert uploads of a window go as one hipMemcpyBatchAsync"
+  ]
+ },
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-dma-batch-1": {
+   "env": {
+    "STRATA_DMA_BATCH": "1"
+   }
+  },
+  "plus-dma-batch-3": {
+   "env": {
+    "STRATA_DMA_BATCH": "3"
+   }
+  },
+  "base-m1": {},
+  "plus-sdma-off": {
+   "env": {
+    "HSA_ENABLE_SDMA": "0"
+   }
+  },
+  "plus-sdma-off-batch": {
+   "env": {
+    "HSA_ENABLE_SDMA": "0",
+    "STRATA_DMA_BATCH": "1"
+   }
+  },
+  "base-late": {}
+ }
+}

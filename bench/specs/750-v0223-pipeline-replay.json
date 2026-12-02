@@ -1,0 +1,32 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Request-path pipeline branch (port/v0223-pipeline). Multi-turn replay (replay_turns.py plan multiturn, 3 reps), one arm per switch, judged by ttft_s of the reusing agent turns (conv S, turn >= 1) and the total prompt time, not the wall clock. plus-req-timeline: log only (arm must equal base; its lines feed tools/pancake/req_timeline.py: python tools/pancake/req_timeline.py <server+engine log> --replay replay.jsonl --only-reusing). plus-tcp-nodelay: TCP_NODELAY on the HTTP connections (same response bytes; acts on the last tokens and the end of the stream: compare wall_s minus ttft_s). plus-gen-line-cache: the GEN line's ids reuse the earlier prompt's joined text (about 4 ms of 17K ids). plus-idle-adapt-drain: the adaptive round in flight lands while idle; it needs the adaptive tier on, so the control and the arm both run --adapt-async 1 --adapt-every 8 (pair base-adapt / plus-idle-adapt-drain); the engine log must say 'STRATA_IDLE_ADAPT_DRAIN: ... landed while idle' (none = INERT). plus-swap-block-64: the existing upstream --conversation-cache-swap-block-mib 64 (park and restore exchanged in blocks, never tested on this fork). Exact: no gate. Run: python tools/pancake/replay_turns.py <this spec> --out bench/results/<day>-pipeline (--dry-run first; stop pancake.service). Written by the PC session, NOT RUN.",
+ "lossy": false,
+ "cases": ["short"],
+ "reps": 1,
+ "replay": {
+  "synthetic": "multiturn",
+  "reps": 3,
+  "arms": ["base", "plus-req-timeline", "plus-tcp-nodelay", "plus-gen-line-cache", "plus-swap-block-64", "base-adapt", "plus-idle-adapt-drain", "base-m1"],
+  "proof": {
+   "base": ["conversation cache: parked \\d+ tokens", "conversation cache: restored \\d+ tokens"],
+   "plus-req-timeline": ["strata timeline: engine req=\\d+", "timeline: server req=\\d+"],
+   "plus-tcp-nodelay": ["STRATA_TCP_NODELAY=1: TCP_NODELAY is set"],
+   "plus-gen-line-cache": ["STRATA_GEN_LINE_CACHE: \\d+ of \\d+ ids taken"],
+   "plus-swap-block-64": ["by host K/V exchange"],
+   "base-adapt": ["conversation cache: restored \\d+ tokens"],
+   "plus-idle-adapt-drain": ["STRATA_IDLE_ADAPT_DRAIN: the adaptive tier's round in flight landed while idle"],
+   "base-m1": ["conversation cache: restored \\d+ tokens"]
+  }
+ },
+ "arms": {
+  "base": {},
+  "plus-req-timeline": {"env": {"STRATA_REQ_TIMELINE": "1"}},
+  "plus-tcp-nodelay": {"env": {"STRATA_TCP_NODELAY": "1"}},
+  "plus-gen-line-cache": {"env": {"STRATA_GEN_LINE_CACHE": "1"}},
+  "plus-swap-block-64": {"args": {"--conversation-cache-swap-block-mib": "64"}},
+  "base-adapt": {"args": {"--adapt-async": "1", "--adapt-every": "8"}},
+  "plus-idle-adapt-drain": {"args": {"--adapt-async": "1", "--adapt-every": "8"}, "env": {"STRATA_IDLE_ADAPT_DRAIN": "1"}},
+  "base-m1": {}
+ }
+}

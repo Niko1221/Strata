@@ -1,0 +1,26 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "drift_check": true,
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "edit",
+  "longdec32k"
+ ],
+ "reps": 1,
+ "note": "OLD WINS HUNT (MOD_PLAN.md section Old wins hunt, T-1870): the old updated arm read decode after a 31K prompt at 118.8 tok/s (T-1030, 5950X) against 90.3 for stock v0.2.16 and about 60 for stock v0.2.23 (T-1688); STRATA_OLDARM_RESTORE=2 sets the keys of the old arm that the stock preset, the gfx11 defaults and STRATA_PREFILL_RESTORE do not: EXCHANGE_ROTATE, VERIFY_QDEDUP, FUSE_CONVAB, GDN_CHUNKED, PREFILL_CPU_SHARE=0.6 / _MAX=4096, STAGER_RING=64, ADAPT_OVERLAP (level 1 = the first three, gate-PASS groups of T-1190). The engine log must hold the line 'STRATA_OLDARM_RESTORE=2 (gfx1100): old-arm switches set: ...' for the plus arm and not for base. Lossy arm (rounding of GDN_CHUNKED / CPU share): quality gate before any adoption. Binary: the box builds branch port/v0223-oldwins into leads-test/build-oldwins (commands in MOD_PLAN.md, section Old wins hunt); every arm runs that one binary, base = no env, so the default path is the control. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-prefill-min 880 --regime-retries 5 --regime-pause 60 --out bench/results/<day>-<name>.jsonl (the floor 880 tok/s is the cold long3k canary of T-1688; add a long case only if the box agent wants the prompt rate). SINGLE-RUN SCREEN (owner policy 2026-12-01): one start per arm, base / plus / base-late, judge edit and longdec32k decode against the two bases around the arm; BAD or flat is skipped, only POSITIVE goes further. Stop pancake.service first. Written by the PC session, NOT RUN.",
+ "arms": {
+  "base": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-oldwins/strata"
+  },
+  "plus-oldarm-2": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-oldwins/strata",
+   "env": {
+    "STRATA_OLDARM_RESTORE": "2"
+   }
+  },
+  "base-late": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-oldwins/strata"
+  }
+ }
+}

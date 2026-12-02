@@ -1,0 +1,18 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Dual drafter (branch port/v0223-dual-drafter, LEADS.md Part AB, TEST_LEDGER.md T-1900): can one engine hold DFlash2 AND the MTP layer and pick per request? Yes: `--draft auto` (existing engine mode: both drafters resident and kept current, a request picks one by its draft= key, else --draft-rule). New here, all default off: STRATA_DRAFT_DUAL=1 makes the launcher (strata_control/drafting.py apply) start a DFlash2 start as `--draft auto --draft-model PACK --mtp DIR ... --draft-rule route` (no --draft-fallback none; the MTP layer's own arguments stay); the engine rule `--draft-rule route` (engine/include/strata/program/draft_route.hpp) picks by prompt size class (under 16K tokens DFlash2, from 16K the MTP, the first guess) and then by the decode tok/s each drafter reached in that class (the other one is tried until it has 2 samples and every 6th / 12th request after); the per-request key `strata_tune: {\"draft\": \"mtp\"|\"dflash2\"}` is forwarded as draft=. The engine prints `strata serve: draft route: dflash2|mtp (...reason)` per request: the proof. Arms: base = the server's Auto (DFlash2 alone on gfx1100), plus-mtp-drafting = the MTP alone (config key drafting mtp), plus-dual = STRATA_DRAFT_DUAL=1 (rule route), plus-dual-learn = STRATA_DRAFT_DUAL=1 with STRATA_DRAFT_RULE=learn (the engine's existing learn rule, a control that starts from DFlash2 and keys on the system prompt only), base-late. Success: on every case plus-dual is at least the better of base and plus-mtp-drafting (within the run's own base / base-late spread), the engine log shows both drafters loaded (`DFlash2 drafter on ... the MTP layer stays`) and the `draft route:` lines; read also the `expert cache N slots` line of each arm: both drafters in one start take VRAM from the expert cache (DFlash2 about 1.2 GiB by the engine's own message, plus the MTP layer). The abtest cases send few requests per case, so the route rule's learning (2 samples per class) barely runs: the first guess by prompt size is what is measured here; a replay with many turns is the test of the learning. Exact: a drafter only proposes tokens, the verify window decides; text differences between arms are not a verdict (flag protocol rule 6). Written by the PC session, NOT RUN.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": ["short", "edit", "longdec32k", "longdec64k"],
+ "reps": 1,
+ "stop": ["plus-dual below the better of base and plus-mtp-drafting by more than the base / base-late spread on a case: the size prior is wrong for that case, do not ship; look at the draft route lines first", "no `draft route:` line or no `the MTP layer stays` line in plus-dual: INERT (the launcher did not start --draft auto)"],
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-mtp-drafting": {"drafting": "mtp"},
+  "plus-dual": {"env": {"STRATA_DRAFT_DUAL": "1"}},
+  "plus-dual-learn": {"env": {"STRATA_DRAFT_DUAL": "1", "STRATA_DRAFT_RULE": "learn"}},
+  "base-late": {}
+ }
+}

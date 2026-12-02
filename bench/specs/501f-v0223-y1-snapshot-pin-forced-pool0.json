@@ -1,0 +1,52 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "FORCED ARM of spec 501 (owner order 2026-12-01: every coded switch gets a real test): r501 was INERT because the park pool (STRATA_CKPT_POOL, on by default in a single-stage serve with a conversation cache) bypasses the snapshot buffers, so STRATA_SNAPSHOT_PIN had nothing to pin. Here every arm runs STRATA_CKPT_POOL=0 (the park pool off: the diagnostic switch of generate.cpp) so the restore goes through the snapshot buffers; STRATA_CACHE_STATS=1 in all arms for the restore GB/s; arms base-pool0, plus-snapshot-pin-pool0 (+STRATA_SNAPSHOT_PIN=1), base-pool0-late. Judge the restore ms / GB/s and the turn times after a park. LEADS.md Part Y Y1 (liedwardtw 8d05f651cc): STRATA_SNAPSHOT_PIN=1 page-locks the host segments of a conversation snapshot (cudaHostRegister when allocated, unregister when freed) so the restore copy is a DMA from pinned memory; exact (the same bytes). Their number: restore 452 MB 76.3 -> 41.2 ms. The multi-turn replay parks and restores S between turns; read 'restored N tokens ... in X ms' (add STRATA_CACHE_STATS=1 in BOTH arms to get the GB/s, Y3) and the turn times that follow a park; the park lines show whether pinning slows the capture ('parked ... in X ms'). The proof line says whether the lock worked: 'cannot lock a snapshot segment' = a memlock limit, the arm is then partly or fully pageable (ulimit -l unlimited, or run as the service user). Run (a replay, not abtest.py): python tools/pancake/replay_turns.py <this spec> --out bench/results/<day>-<name> (plan: replay.synthetic multiturn, 29 requests, about 3 min per arm; --dry-run starts nothing); each arm run prints PROOF lines (0 = INERT). Exact: no gate. Stop pancake.service first. Written by the PC session (branch port/v0223-leads-coder), NOT RUN.",
+ "lossy": false,
+ "cases": [
+  "short"
+ ],
+ "reps": 1,
+ "replay": {
+  "synthetic": "multiturn",
+  "reps": 1,
+  "arms": [
+   "base-pool0",
+   "plus-snapshot-pin-pool0",
+   "base-pool0-late"
+  ],
+  "proof": {
+   "base-pool0": [
+    "conversation cache: parked \\d+ tokens",
+    "conversation cache: restored \\d+ tokens"
+   ],
+   "plus-snapshot-pin-pool0": [
+    "conversation cache: restored \\d+ tokens",
+    "STRATA_SNAPSHOT_PIN=1: snapshot host segments are page-locked"
+   ],
+   "base-pool0-late": [
+    "conversation cache: restored \\d+ tokens"
+   ]
+  }
+ },
+ "arms": {
+  "base-pool0": {
+   "env": {
+    "STRATA_CKPT_POOL": "0",
+    "STRATA_CACHE_STATS": "1"
+   }
+  },
+  "plus-snapshot-pin-pool0": {
+   "env": {
+    "STRATA_CKPT_POOL": "0",
+    "STRATA_CACHE_STATS": "1",
+    "STRATA_SNAPSHOT_PIN": "1"
+   }
+  },
+  "base-pool0-late": {
+   "env": {
+    "STRATA_CKPT_POOL": "0",
+    "STRATA_CACHE_STATS": "1"
+   }
+  }
+ }
+}
