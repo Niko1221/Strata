@@ -80,7 +80,13 @@ export function findControl({ env = process.env, platform = process.platform, ex
  * "an API key was given but it is empty".
  */
 export function sourceServerEnvironment(env = process.env) {
-  const next = { ...env, PYTHONUNBUFFERED: '1', PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' };
+  const next = {
+    STRATA_INKLING_SHARED_PREFIX: '1',
+    ...env,
+    PYTHONUNBUFFERED: '1',
+    PYTHONUTF8: '1',
+    PYTHONIOENCODING: 'utf-8',
+  };
   delete next.STRATA_API_KEY;
   return next;
 }
@@ -90,6 +96,7 @@ export function controlEnvironment(control, { env = process.env, components = co
   const next = { ...env };
   for (const key of ['PYTHONHOME', 'PYTHONPATH', 'PYTHONSTARTUP', 'VIRTUAL_ENV', 'STRATA_PYTHON', 'STRATA_NATIVE_PYTHON', 'STRATA_API_KEY']) delete next[key];
   const result = {
+    STRATA_INKLING_SHARED_PREFIX: '1',
     ...next,
     PYTHONNOUSERSITE: '1', PYTHONUTF8: '1', PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8',
     STRATA_NO_ACQUIRE: '1', STRATA_COMPONENTS_DIR: components,
