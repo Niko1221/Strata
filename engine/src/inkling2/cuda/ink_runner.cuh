@@ -3374,7 +3374,7 @@ struct InkCudaRunner {
             INK_CK(cudaStreamSynchronize(st));
         }
         // Pre-allocate O(1)-VRAM Tensor Core prefill attention workspace (~114 MiB fixed forever!)
-        // Skip eager allocation when fused sm_80+ FlashAttention-2 is active (lazily allocated if t2_attn ever triggers).
+        // Skip eager allocation when fused sm_80+ FlashAttention-2 is active (lazily allocated if t2_attn or host-KV spill triggers).
         if (!rtx5090::pf_attn_on() && d_rtx_rel_proj_T[0] == nullptr && m.sm_cc >= 60 && max_slots <= 4 && max_batch >= 128) {
             size_t vf = 0, vt = 0;
             INK_CK(ink_cuda_mem_info(&vf, &vt, m.primary_gpu));
@@ -5018,8 +5018,10 @@ struct InkCudaRunner {
             dim3 gr(kInkHeads, M);
             const bool t2_attn = (!is_swa && elastic_kv.tier2_active_for_pos(cur_max_pos));
             static const bool sm80_pf_env_on = !(std::getenv("STRATA_INK_FLASH_PF_SM80") && std::getenv("STRATA_INK_FLASH_PF_SM80")[0] == '0');
+            const bool kv_in_vram = is_swa ? !(swa_in_host && !swa_pinned[visit])
+                                           : (kv_desc[visit].host_cap == 0 || p0_val + M <= kv_desc[visit].dev_cap);
             const bool use_rtx_pf_attn = (mode == 0 && M >= 64 && !t2_attn &&
-                                          (rtx5090::pf_attn_on() || (cur_cc >= 80 && sm80_pf_env_on && !rtx5090::exact_mode_on())) &&
+                                          (rtx5090::pf_attn_on() || (cur_cc >= 80 && sm80_pf_env_on && !rtx5090::exact_mode_on() && kv_in_vram)) &&
                                           d_rtx_rel_proj_T[ip] != nullptr);
             const int wo_h2_m_cap = (max_slots == 1 && ink_5090_draftpol_on(m.primary_gpu)) ? 16 : 8;
             const bool want_wo_h2 = (M <= wo_h2_m_cap && !t2_attn && fp8_eng.cache_ready && !m.ls_active && fp8_eng.w_attn[ip][5] != nullptr);
