@@ -389,11 +389,20 @@ class Install(unittest.TestCase):
         self.assertNotIn("--vision", cfg["args"])                                     # no pictures on a Mac yet
         self.assertFalse([x for x in cfg["args"] if x in ("--tier", "--vram-budget-gib", "--ram-budget-gib", "--turbo-ssd", "--map-experts")])      # no tiers
         self.assertIn(ling32_family.MTP_CONFIG_KEY, cfg)
-        with self.assertRaises(SystemExit):
-            self.run_install(backend="metal", ram=64)                                 # a 64 GB Mac cannot hold it
-        with self.assertRaises(SystemExit):
-            self.run_install(backend="metal", ram=96)                                 # nor a 96 GB Mac (L32-METAL: 81.5 GiB of buffers against a working-set limit of about 80 percent of RAM)
-        self.assertEqual(ling32_family.METAL_MIN_RAM_GIB, 120.0)
+        self.assertFalse([s for s in says if "runs best on a Mac" in s])               # 128 GB: no warning
+        self.assertEqual(ling32_family.METAL_MIN_RAM_GIB, 120.0)                       # the recommendation, kept as one constant
+
+    def test_a_small_mac_is_warned_and_installed_anyway(self):
+        for ram in (64, 96):                                                           # no hard minimum (owner, 2026-12-02): "anyone can load it, it is just best with at least 128 GB"
+            _, w, says, _ = self.run_install(backend="metal", ram=ram, mtp_beside=True)
+            cfg = w["cfg"]
+            self.assertEqual(cfg["backend"], "metal")                                  # the install went on and wrote its config
+            self.assertNotIn("--tc", cfg["args"])
+            self.assertFalse([x for x in cfg["args"] if x in ("--tier", "--vram-budget-gib", "--ram-budget-gib", "--turbo-ssd", "--map-experts")])      # a Mac has no tiers
+            warned = [s for s in says if s.startswith("warn") and "runs best on a Mac with 128 GB or more; with less memory it may not load or be very slow" in s]
+            self.assertEqual(len(warned), 1, says)
+            self.assertIn(f"this Mac has {ram} GB", warned[0])
+            self.assertFalse([s for s in says if "SSD" in s and s.startswith("warn")], says)       # none of the PC tier warnings
 
     def test_a_small_card_does_not_download_the_sidecar_by_default(self):
         with mock.patch.object(setup, "ling32_fetch_mtp", side_effect=AssertionError("fetched")):
