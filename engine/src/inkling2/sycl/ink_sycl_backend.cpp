@@ -93,6 +93,9 @@ public:
             return false;
         }
         ink_sycl::apply_gpu_index(opts.gpu_index, opts.gpus);
+        if (const char* v2 = std::getenv("UR_LOADER_USE_LEVEL_ZERO_V2")) {
+            std::fprintf(stderr, "[ink_sycl] Level Zero adapter: %s%s\n", (v2[0] == '1') ? "V2" : "V1", ink_sycl::intel_battlemage_pci_present() ? " (Battlemage GPU present)" : "");
+        }
         const auto& acfg = ink_sycl::arc_cfg();
         const int par = std::max(1, std::min(64, opts.parallel));
         const int ctx = std::max(256, opts.max_ctx);

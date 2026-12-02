@@ -27,6 +27,14 @@ inline bool b70_kernels_enabled() {
     return v;
 }
 
+// The Q8_ROW XMX matmul for 4..16 tokens (verify windows, DFlash 2) sums the int8 products in a different order from the one-token dp4a kernel, so its logits differ
+// from the one-token step by rounding (SQ-10, whose trunk is Q8_ROW: --spec-check windows of 4+ rows differ by up to 1.27 in a logit). It runs in the Arc fast set
+// (--turbo) only; the default keeps the one-token kernel for every row count, as the lossless default requires.
+inline bool b70_q8_xmx_ok() {
+    static const bool v = arc_cfg().fast && !env_truthy_arc("STRATA_INK_NO_Q8_XMX");
+    return v;
+}
+
 // ============================================================================
 // 1. High-Occupancy BF16 Linear & Fused QKVRG + Sinks + DynSConv Megakernel
 //    - 128-thread WGs (8 SG16s = 8 rows/WG -> 8 WGs/Xe2 core = 64 SG16s = 100% EU thread occupancy!)
@@ -3912,7 +3920,7 @@ inline void k_b70_q8row_m8_xmx_sg16(
     float* Y0, int N0, float* Y1, int N1, float* Y2, int M,
     bool fuse_swiglu_gu = false) {
 #if INK_SY_HAS_JOINT_MATRIX
-    if (M >= 4 && M <= 16 && (K & 63) == 0 && is_bmg_gpu() && !env_truthy_arc("STRATA_INK_NO_Q8_XMX")) {
+    if (M >= 4 && M <= 16 && (K & 63) == 0 && is_bmg_gpu() && b70_q8_xmx_ok()) {
         namespace jm = sycl::ext::oneapi::experimental::matrix;
         if (fuse_swiglu_gu && ((N >> 1) & 63) == 0) {
             const int out_N = N >> 1;
@@ -6778,7 +6786,7 @@ inline void k_b70_qkvrg_q8_fused_sg16(
     const int same_qkv = (in_k == in_q && in_v == in_q) ? 1 : 0;
     const int n_f32 = has_dyn_taps ? (24 + 32 + 32) : 24;
 #if INK_SY_HAS_JOINT_MATRIX
-    if (M >= 4 && M <= 16 && is_bmg_gpu() && !env_truthy_arc("STRATA_INK_NO_Q8_XMX")) {
+    if (M >= 4 && M <= 16 && is_bmg_gpu() && b70_q8_xmx_ok()) {
         namespace jm = sycl::ext::oneapi::experimental::matrix;
         constexpr int K = INK_D;
         constexpr int nbn = 134;  // (3072 + 384 + 3072 + 1024 + 1024) / 64 = 134!

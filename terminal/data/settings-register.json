@@ -24978,7 +24978,7 @@
    "last_date": "2026-12-02",
    "status": "rollback",
    "owner": "owner-intelarc",
-   "note": "Intel Arc Battlemage fast set: 1 turns the Q8_ROW XMX matmul for 4 to 16 tokens off.",
+   "note": "Intel Arc Battlemage --turbo: 1 turns the Q8_ROW XMX matmul for 4 to 16 tokens off (it runs in the fast set only; the lossless default uses the one-token kernel for every row count).",
    "retire_after": "",
    "retired_in": ""
   },
