@@ -91,7 +91,7 @@ TIER_FLAG = {"auto": "auto", "A": "vram", "B": "hybrid", "C": "nvme"}
 TIER_WORDS = {"A": "all in video memory", "B": "video memory + RAM", "C": "video memory + RAM + SSD"}
 #: measured speed classes (see the module text); the numbers are P2-RESULTS.md's
 SPEED_CLASS = {"A": "fast (110-125 tok/s measured on an RTX PRO 6000)",
-               "B": "medium (65-77 tok/s measured on an RTX 5090 with 56 GB of experts in RAM)",
+               "B": "medium (set by the PCIe link the experts cross: about 50 tok/s measured on a PCIe 4.0 x16 card (RTX 3090), 85-105 on PCIe 5.0 (RTX 5090), about half of the PCIe 4.0 figure on PCIe 3.0)",
                "C": "slow (5-9 tok/s measured on a 10 GB budget of an RTX 5090 reading from an NVMe SSD)"}
 
 
@@ -141,12 +141,53 @@ def tier_name(mode: str) -> str:
     return {"A": "A (all resident)", "B": "B (card + pinned RAM)", "C": "C (card + RAM + SSD, O_DIRECT)"}[mode]
 
 
+#: the engine's POOL MODE (`--tier-pool auto`, the default since 0.1.72; ling32_tier_planner.hpp): a card whose VRAM budget is at most POOL_AUTO_MAX holds ONE preloaded LRU pool of expert
+#: slots instead of a static hot prefix plus a small pool (measured on a 4090: +34 % decode over prefix + 500 slots, same tokens): 0 VRAM ranks, every slot a pool slot.  Above it, and
+#: with `--tier-pool off`, the old layout applies.
+POOL_AUTO_MAX = (32 << 30) + (512 << 20)      # 32.5 GiB: covers a 32 GB card
+POOL_MARGIN_DIV = 100                         # pool mode: 1 % allocator slack (2.5 % otherwise), 256 MiB card reserve instead of 600 MiB, and the fixed needs 512 MiB lower
+POOL_RESERVE_MIB = 256
+POOL_FIXED_CREDIT_MIB = 512
+POOL_SLOTS_MIN, POOL_SLOTS_MAX = 24, 8192
+#: two slot size classes in the pool: nearly every expert fits SMALL_SLAB_BYTES (the largest slab below the biggest); the few biggest get a small arena of max_slab slots.  The exact value is
+#: Section 3 of the file (the engine reads it); this one is calibrated on an engine plan line (RTX 5070 12 GB, tier C: 1286 slots, 5.51 GiB), good to about 0.5 %.
+SMALL_SLAB_BYTES = 4_577_000
+#: the lazy latent KV (0.2.25): in tier B and C the engine starts with this many rows and grows the cache with the conversation (the tier store gives pool slots back); tier A keeps the whole context
+KV_INIT_ROWS = 16384
+SERVE_LOGITS_ROWS = 32                         # a serve run keeps 32 logits rows, not a whole chunk
+MTP_EXPERT_BYTES = int(0.77 * GIB)             # Section 4 of the sidecar (its 512 experts), served as pool slots in pool mode (the engine log: "0.77 GiB pinned in RAM")
+
+
 def plan_tier(vram_bytes: int, ram_bytes: int, *, tier: str = "auto", vram_budget: int = 0, ram_budget: int = 0, turbo_ssd: bool = False,
               prefetch: bool = True, prefetch_width: int = -1, io_qd: int = DEFAULT_IO_QD, ctx: int = 8192, chunk: int = 256,
               rt: RankTable | None = None, num_gpus: int = 1, turbo_threshold: float = 0.90, vision_vram: int = 0, vision_host: int = 0,
-              ram_headroom: int = RAM_HEADROOM_GIB * GIB, mtp_vram: int = 0) -> dict:
+              ram_headroom: int = RAM_HEADROOM_GIB * GIB, mtp_vram: int = 0, pool: str | None = None, kv_init: int = 0, logits_rows: int = 0,
+              mtp_file_bytes: int = 0, mtp_expert_bytes: int = 0, mtp_in_pool: bool = True) -> dict:
     """The engine's `plan_tier`, field for field.  `tier` is the engine's word (auto, vram, hybrid, nvme); bytes in, bytes out.  Returns the plan as a dict with `ok`, `error`,
-    `notes`, `mode` ("A" / "B" / "C"), `lookahead_k`, `vram_ranks`, `ram_ranks`, the byte sizes and the slot counts."""
+    `notes`, `mode` ("A" / "B" / "C"), `lookahead_k`, `vram_ranks`, `ram_ranks`, the byte sizes and the slot counts.
+    The defaults are the layout of the P2 measurements (a static hot prefix and a small pool, the whole latent cache, no MTP rule).  `pool` ("auto" / "on" / "off"), `kv_init`,
+    `logits_rows` and the `mtp_*` bytes switch to the engine's current rules (pool mode, lazy KV, 32 logits rows in a serve run, the sidecar's bytes out of the pool): `plan()` passes them
+    for a discrete card.  With `pool` set the sidecar is counted the engine's way (`mtp_vram` is the older whole-sidecar estimate in the fixed bytes)."""
+    if kv_init:                                                # the lazy latent KV: counted with `kv_init` rows; a plan that keeps everything on the card (tier A) is made again with the whole context
+        first = _plan_tier(vram_bytes, ram_bytes, tier=tier, vram_budget=vram_budget, ram_budget=ram_budget, turbo_ssd=turbo_ssd, prefetch=prefetch, prefetch_width=prefetch_width,
+                           io_qd=io_qd, ctx=ctx, chunk=chunk, rt=rt, num_gpus=num_gpus, turbo_threshold=turbo_threshold, vision_vram=vision_vram, vision_host=vision_host,
+                           ram_headroom=ram_headroom, mtp_vram=mtp_vram, pool=pool, logits_rows=logits_rows, mtp_file_bytes=mtp_file_bytes,
+                           mtp_expert_bytes=mtp_expert_bytes, mtp_in_pool=mtp_in_pool, kv_rows=min(int(ctx), int(kv_init)))
+        if first["ok"] and first["mode"] == "A":
+            return _plan_tier(vram_bytes, ram_bytes, tier=tier, vram_budget=vram_budget, ram_budget=ram_budget, turbo_ssd=turbo_ssd, prefetch=prefetch, prefetch_width=prefetch_width,
+                              io_qd=io_qd, ctx=ctx, chunk=chunk, rt=rt, num_gpus=num_gpus, turbo_threshold=turbo_threshold, vision_vram=vision_vram, vision_host=vision_host,
+                              ram_headroom=ram_headroom, mtp_vram=mtp_vram, pool=pool, logits_rows=logits_rows, mtp_file_bytes=mtp_file_bytes,
+                              mtp_expert_bytes=mtp_expert_bytes, mtp_in_pool=mtp_in_pool, kv_rows=0)
+        return first
+    return _plan_tier(vram_bytes, ram_bytes, tier=tier, vram_budget=vram_budget, ram_budget=ram_budget, turbo_ssd=turbo_ssd, prefetch=prefetch, prefetch_width=prefetch_width,
+                      io_qd=io_qd, ctx=ctx, chunk=chunk, rt=rt, num_gpus=num_gpus, turbo_threshold=turbo_threshold, vision_vram=vision_vram, vision_host=vision_host,
+                      ram_headroom=ram_headroom, mtp_vram=mtp_vram, pool=pool, logits_rows=logits_rows, mtp_file_bytes=mtp_file_bytes, mtp_expert_bytes=mtp_expert_bytes,
+                      mtp_in_pool=mtp_in_pool, kv_rows=0)
+
+
+def _plan_tier(vram_bytes: int, ram_bytes: int, *, tier: str, vram_budget: int, ram_budget: int, turbo_ssd: bool, prefetch: bool, prefetch_width: int, io_qd: int, ctx: int, chunk: int,
+               rt: RankTable | None, num_gpus: int, turbo_threshold: float, vision_vram: int, vision_host: int, ram_headroom: int, mtp_vram: int, pool: str | None, logits_rows: int,
+               mtp_file_bytes: int, mtp_expert_bytes: int, mtp_in_pool: bool, kv_rows: int) -> dict:
     rt = rt or rank_table()
     p = {"ok": False, "error": "", "notes": [], "mode": "A", "lookahead_k": 0, "prefetch": bool(prefetch), "prefetch_width": int(prefetch_width),
          "io_qd": max(1, min(int(io_qd), 64)), "turbo_ssd": False, "turbo_threshold": turbo_threshold, "vram_ranks": 0, "ram_ranks": 0,
@@ -160,10 +201,23 @@ def plan_tier(vram_bytes: int, ram_bytes: int, *, tier: str = "auto", vram_budge
     if vram_budget and vram_budget > vram_total:
         notes.append("--vram-budget-gib is above what the card has free; using what is free")
         p["vram_budget"] = vram_total
-    latent = int(ctx) * LATENT_BYTES_PER_TOKEN
-    act = int(chunk) * (VOCAB * 4 + ACT_EXTRA_BYTES) + ACT_FIXED_MIB * MIB
-    p["vram_fixed"] = CUDA_CTX_MIB * MIB + CUDA_SCRATCH_MIB * MIB + TRUNK_BYTES + latent + KDA_STATE_BYTES + act + (LOOKAHEAD_BYTES if prefetch else 0) + int(vision_vram) + int(mtp_vram)
-    margin = p["vram_budget"] // ALLOCATOR_SLACK_DIV
+    pool_mode = pool == "on" or (pool == "auto" and p["vram_budget"] <= POOL_AUTO_MAX)
+    # 7 MLA layers, and the MTP layer's own cache row when the sidecar is loaded (in the static layout `mtp_vram` already holds the sidecar's cache)
+    n_mla_bytes = LATENT_BYTES_PER_TOKEN + (576 * 4 if (mtp_file_bytes and pool_mode) else 0)
+    latent = (int(kv_rows) if kv_rows else int(ctx)) * n_mla_bytes
+    lrows = min(int(logits_rows), int(chunk)) if logits_rows and logits_rows > 0 else int(chunk)
+    act = int(chunk) * ACT_EXTRA_BYTES + lrows * VOCAB * 4 + ACT_FIXED_MIB * MIB
+    # pool mode (ling32_tier_planner.hpp): a card up to POOL_AUTO_MAX holds one LRU pool; it uses the card more tightly (256 MiB reserve on the auto budget, 1 % slack, fixed needs 512 MiB lower)
+    # the sidecar: in pool mode the engine takes its bytes out of the pool (below); with the static layout the engine counts nothing, and this planner keeps the whole sidecar estimate in the fixed
+    # bytes (`mtp_vram`) so that a machine at the edge of tier A gets the tier it will really have
+    p["vram_fixed"] = (CUDA_CTX_MIB * MIB + CUDA_SCRATCH_MIB * MIB + TRUNK_BYTES + latent + KDA_STATE_BYTES + act + (LOOKAHEAD_BYTES if prefetch else 0) + int(vision_vram)
+                       + (0 if pool_mode else int(mtp_vram)))
+    if pool_mode:
+        if not vram_budget:
+            p["vram_budget"] = vram_total - POOL_RESERVE_MIB * MIB if vram_total > POOL_RESERVE_MIB * MIB else 0
+        p["vram_fixed"] -= min(p["vram_fixed"], POOL_FIXED_CREDIT_MIB * MIB)
+    p["kv_rows"] = int(kv_rows)
+    margin = p["vram_budget"] // (POOL_MARGIN_DIV if pool_mode else ALLOCATOR_SLACK_DIV)
     free_experts = p["vram_budget"] - p["vram_fixed"] - margin if p["vram_budget"] > p["vram_fixed"] + margin else 0
     # ---- RAM
     ram_explicit = ram_budget != 0
@@ -176,7 +230,9 @@ def plan_tier(vram_bytes: int, ram_bytes: int, *, tier: str = "auto", vram_budge
         notes.append("--ram-budget-gib is above the available RAM; using the available RAM")
     p["ram_budget"] = ram_cap
     p["host_fixed"] = HOST_FIXED_MIB * MIB + int(vision_host)
-    ram_free = ram_cap - p["host_fixed"] if ram_cap > p["host_fixed"] else 0
+    if pool_mode and mtp_in_pool and mtp_expert_bytes:
+        p["host_fixed"] += int(mtp_expert_bytes)                  # the sidecar's experts sit in the pinned block of the store
+    ram_free =ram_cap - p["host_fixed"] if ram_cap > p["host_fixed"] else 0
     # ---- Mode A?
     if tier not in ("hybrid", "nvme") and free_experts >= rt.total:
         p.update(mode="A", vram_ranks=rt.n_exp, vram_prefix_bytes=rt.total, vram_total_planned=p["vram_fixed"] + rt.total, ok=True, prefetch=False)
@@ -188,10 +244,26 @@ def plan_tier(vram_bytes: int, ram_bytes: int, *, tier: str = "auto", vram_budge
     dyn_target = min(DYN_TARGET_MIB * MIB, p["vram_budget"] // 8)
     slots = int(dyn_target // max(1, rt.max_slab))
     slots = max(DYN_SLOTS_MIN, min(slots, DYN_SLOTS_MAX))
+    dyn_bytes = slots * rt.max_slab
+    p.update(pool_mode=bool(pool_mode), dyn_big=0, slot_small=0)
+    if pool_mode:
+        # the whole free part of the card is the pool; the sidecar's resident bytes (its file less the experts the store serves) and 200 MiB of buffers come out of it
+        mtp_resident = (mtp_file_bytes - mtp_expert_bytes) if (mtp_in_pool and mtp_file_bytes > mtp_expert_bytes) else mtp_file_bytes
+        mtp_cost = mtp_resident + 200 * MIB if mtp_file_bytes else 0
+        pool_free = free_experts - mtp_cost if free_experts > mtp_cost else 0
+        slots = max(POOL_SLOTS_MIN, min(int(pool_free // max(1, rt.max_slab)), POOL_SLOTS_MAX))
+        dyn_bytes = slots * rt.max_slab
+        if 0 < SMALL_SLAB_BYTES < rt.max_slab:
+            nbig = max(24, min(64, slots // 80))                  # two size classes: nearly every expert fits the small slot, the few biggest get a small arena of max_slab slots
+            bigbytes = nbig * rt.max_slab
+            nsmall = (pool_free - bigbytes) // SMALL_SLAB_BYTES if pool_free > bigbytes else 0
+            slots = max(POOL_SLOTS_MIN, min(int(nsmall) + nbig, POOL_SLOTS_MAX))
+            dyn_bytes = (slots - nbig) * SMALL_SLAB_BYTES + bigbytes
+            p.update(dyn_big=nbig, slot_small=SMALL_SLAB_BYTES)
     p["dyn_slots"] = slots
-    p["dyn_bytes"] = slots * rt.max_slab
+    p["dyn_bytes"] = dyn_bytes
     prefix_budget = free_experts - p["dyn_bytes"] if free_experts > p["dyn_bytes"] else 0
-    p["vram_ranks"] = rt.ranks_fitting(prefix_budget)
+    p["vram_ranks"] = 0 if pool_mode else rt.ranks_fitting(prefix_budget)
     p["vram_prefix_bytes"] = rt.bytes_of_ranks(p["vram_ranks"])
     rest = rt.total - p["vram_prefix_bytes"]
     p["vram_total_planned"] = p["vram_fixed"] + p["dyn_bytes"] + p["vram_prefix_bytes"] + margin
@@ -243,7 +315,7 @@ def chunk_for(vram_gib: float | None, unified: bool = False) -> int:
     """The prompt chunk the launcher starts the engine with: the float logits buffer is 0.6 MB a token, so a small card takes a small chunk (P2 ran 8-16 GB plans at 256)."""
     if unified or not vram_gib:
         return 1024
-    return 256 if vram_gib < 24 else (512 if vram_gib < 48 else 1024)
+    return 256 if vram_gib < 48 else 1024         # a card up to 32 GiB runs the pool layout (every byte of activations is a pool slot) and all the measurements use 256
 
 
 def engine_chunk(device_gib: float | None) -> int:
@@ -326,8 +398,13 @@ def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier:
             free = float(vram_gib) if vram_gib else float(gpu_cap_gib)
             vram_gib = max(0.0, min(free, float(gpu_cap_gib) - IGPU_CAP_RESERVE_GIB))
             ram_hw = max(0.0, ram_hw - (ram_floor_gib if ram_floor_gib is not None else IGPU_RAM_FLOOR_GIB) - IGPU_RAM_TIER_EXTRA_GIB)
-        got = plan_tier(int((vram_gib or 0.0) * GIB), int(ram_hw * GIB), tier=engine_tier, vram_budget=int(vram_budget_gib * GIB), ram_budget=int(ram_budget_gib * GIB),
-                        turbo_ssd=turbo_ssd, ctx=n, chunk=ch, prefetch=prefetch, vision_vram=ev + mv, vision_host=eh)
+        if gpu_cap_gib:                                           # a Windows iGPU: the measured layout of that card (L32-HIP)
+            got = plan_tier(int((vram_gib or 0.0) * GIB), int(ram_hw * GIB), tier=engine_tier, vram_budget=int(vram_budget_gib * GIB), ram_budget=int(ram_budget_gib * GIB),
+                            turbo_ssd=turbo_ssd, ctx=n, chunk=ch, prefetch=prefetch, vision_vram=ev + mv, vision_host=eh)
+        else:                                                     # a discrete card: the engine's current rules (pool mode up to 32.5 GiB of budget, lazy KV, 32 logits rows, the sidecar's bytes)
+            got = plan_tier(int((vram_gib or 0.0) * GIB), int(ram_hw * GIB), tier=engine_tier, vram_budget=int(vram_budget_gib * GIB), ram_budget=int(ram_budget_gib * GIB),
+                            turbo_ssd=turbo_ssd, ctx=n, chunk=ch, prefetch=prefetch, vision_vram=ev, vision_host=eh, pool="auto", kv_init=KV_INIT_ROWS,
+                            logits_rows=SERVE_LOGITS_ROWS, mtp_file_bytes=MTP_SIDECAR_BYTES if mtp else 0, mtp_expert_bytes=MTP_EXPERT_BYTES if mtp else 0, mtp_vram=mv)
     if gpu_cap_gib and not unified and got["ok"] and got["mode"] != "A":
         counted = got["vram_total_planned"] + got["ring_bytes"]                                # the card part and the ring / staging count against the cap; the RAM tier does not
         if counted > (gpu_cap_gib - IGPU_CAP_RESERVE_GIB) * GIB:
