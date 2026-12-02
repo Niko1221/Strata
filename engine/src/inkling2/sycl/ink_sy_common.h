@@ -534,6 +534,11 @@ inline bool is_bmg_gpu() {
     return v;
 }
 
+// Entries of the sliding-window K/V ring per slot: 2048 on Battlemage for up to 4 slots (4096-token prompt steps need the room), the model's window elsewhere.
+inline int swa_ring_len(int swa_win, int max_slots) {
+    return (is_bmg_gpu() && max_slots <= 4) ? std::max(swa_win, 2048) : swa_win;
+}
+
 inline size_t& dev_bytes_allocated() { static size_t b = 0; return b; }
 
 template <class T>

@@ -143,6 +143,7 @@ public:
             fit.visit_is_swa.push_back(mc.is_swa[ip] ? 1 : 0);
         }
         fit.swa_win = mc.swa_win;
+        fit.wide_swa_ring = ink_sycl::is_bmg_gpu();
         fit.n_kv = mc.n_kv;
         fit.head_dim = mc.head_dim;
         fit.hidden = mc.hidden;

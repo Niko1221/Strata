@@ -438,7 +438,7 @@ struct InkSyRunner {
             const int ip = c.phys_for_visit(v);
             const bool v_fp8 = use_fp8_kv && !c.is_swa[ip];
             visit_fp8[v] = v_fp8 ? 1 : 0;
-            const int stride = c.is_swa[ip] ? ((max_slots <= 4) ? std::max(c.swa_win, 2048) : c.swa_win) : max_ctx;
+            const int stride = c.is_swa[ip] ? swa_ring_len(c.swa_win, max_slots) : max_ctx;
             visit_kv_stride[v] = stride;
             const size_t kve = (size_t)max_slots * stride * c.n_kv * c.head_dim;
             if (!v_fp8) {
@@ -994,7 +994,7 @@ struct InkSyRunner {
                 if (positions[m] != positions[0] + m) { single_contig = false; break; }
             }
         }
-        const int swa_ring_stride = (max_slots <= 4) ? std::max(c.swa_win, 2048) : c.swa_win;
+        const int swa_ring_stride = swa_ring_len(c.swa_win, max_slots);
         const int swa_safe_cap = std::max(16, swa_ring_stride - c.swa_win);
         const int swa_chunk_pos0 = (single_contig && M > swa_safe_cap) ? positions[0] : -1;
 
