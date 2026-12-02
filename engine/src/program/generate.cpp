@@ -19751,6 +19751,18 @@ int main(int argc, char** argv) {
             }
             bool borrow = !from_ssd && stages.empty() && parked.tokens > std::max(resume, slot_tokens) &&
                           conversations.borrows(parked);
+            // [giphoo] #7648: a live-state match (a fork, a sibling) lands at an arbitrary depth with no checkpoint of
+            // its own, and the borrow below mounts by exact checkpoint length: borrowing at that depth asked for a
+            // checkpoint that does not exist and ended the engine ("ERR restoring a conversation checkpoint
+            // failed").  With nothing deeper than what the session already holds to mount, prefill plainly instead -
+            // the entry still stays parked, because a <90% live match is a borrower, never a take.
+            if (borrow && parked.live &&
+                conversations.mountable_tokens(parked, ids, req_imgs) <= std::max(resume, slot_tokens)) {
+                std::fprintf(stderr, "strata serve: conversation cache: a live match of %lld tokens has no checkpoint "
+                             "deeper than %lld to mount; prefilling plainly, the entry stays parked\n",
+                             (long long) parked.tokens, (long long) std::max(resume, slot_tokens));
+                borrow = false;
+            }
             if (!from_ssd && parked.tokens > std::max(resume, slot_tokens) && !borrow)
                 incoming.emplace(conversations.take(parked.index));
             if (incoming || borrow) slot_source = -1;

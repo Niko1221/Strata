@@ -227,6 +227,12 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   target_include_directories(conversation_memory_test PRIVATE include)
   add_test(NAME conversation_memory_test COMMAND conversation_memory_test)
   # #7648: session_file_read_prefix reads the part of a session file a restore needs
+  # #7648: a fork reads a prefix of a parked live state (conversation_live_lcp), and borrows instead of taking
+  add_executable(conversation_fork_test src/core/conversation_fork_test.cpp)
+  target_include_directories(conversation_fork_test PRIVATE include)
+  target_compile_features(conversation_fork_test PRIVATE cxx_std_17)
+  target_link_libraries(conversation_fork_test PRIVATE Threads::Threads)
+  add_test(NAME conversation_fork_test COMMAND conversation_fork_test)
   add_executable(session_partial_read_test src/core/session_partial_read_test.cpp src/core/conversation_file.cpp)
   target_include_directories(session_partial_read_test PRIVATE include)
   target_compile_features(session_partial_read_test PRIVATE cxx_std_17)

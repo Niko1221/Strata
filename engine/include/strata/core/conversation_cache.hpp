@@ -259,6 +259,29 @@ bool conversation_covers(const ConversationCheckpoint& c, const std::vector<Toke
     return j == images.size();
 }
 
+// A parked live state can be LONGER than the prompt (a fork: the requester rewrote the turn, a sibling shares only the
+// opening).  conversation_prefix answers 0 there - every id must be part of the prompt's prefix - so such a request
+// matched nothing and the entry was never reused, although the engine rewinds a live state to any prefix and rereads
+// the tail (it does exactly that for the active conversation).  This is that prefix: the longest common prefix, with
+// the same floor and picture rules (a picture below the rewind point that the prompt lacks makes the state unusable).
+// A tiny partial match is not worth a whole parked restore.
+template<class Token>
+int64_t conversation_live_lcp(const ConversationCheckpoint& c, const std::vector<Token>& prompt,
+                              const std::vector<ConversationImageKey>& images) {
+    const size_t limit = std::min(c.ids.size(), prompt.size());
+    size_t n = 0;
+    while (n < limit && (int64_t) c.ids[n] == (int64_t) prompt[n]) ++n;
+    if (n <= 1024 || n >= prompt.size()) return 0;
+    size_t j = 0;
+    for (const auto& image : images) {
+        if (image.start >= (int64_t) n) continue;
+        if (j == c.imgs.size() || !(c.imgs[j++] == image)) return 0;
+    }
+    // The saved live state may have pictures past the rewind point, but none below it that the prompt lacks.
+    for (size_t k = j; k < c.imgs.size() && c.imgs[k].start < (int64_t) n; ++k) return 0;
+    return (int64_t) n;
+}
+
 template<class Token>
 int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<Token>& prompt,
                             const std::vector<ConversationImageKey>& images) {
@@ -382,7 +405,8 @@ public:
             const auto& e = entries_[i];
             if (e.cvec != cvec) continue;
             auto consider = [&](const ConversationCheckpoint& c, bool live) {
-                const int64_t n = conversation_prefix(c, prompt, images);
+                int64_t n = conversation_prefix(c, prompt, images);
+                if (live && n == 0) n = conversation_live_lcp(c, prompt, images);   // a fork reads a prefix of the state
                 if (n > best.tokens) best = {i, n, live, serials_[i]};
             };
             consider(e.live, true);
@@ -420,13 +444,35 @@ public:
     // shared prefix (pin=N): a borrow copies the checkpoints up to the match, and taking it instead keeps one
     // conversation holding the pin, as pin=N expects.
     bool borrows(const Match& m) const {
-        if (m.tokens <= 0 || m.live || m.index >= entries_.size() || serials_[m.index] != m.serial) return false;
+        if (m.tokens <= 0 || m.index >= entries_.size() || serials_[m.index] != m.serial) return false;
         size_t deepest = 0;
         for (const auto& c : entries_[m.index].checkpoints) {
             if (c.pinned && (int64_t) c.ids.size() <= m.tokens) return false;
             deepest = std::max(deepest, c.ids.size());
         }
+        if (m.live) {
+            // A LIVE match is the same conversation going on only while it covers the entry (the active conversation
+            // keeps writing past its parked copy).  A fork reads a PREFIX of it: that request overwrites everything
+            // after its fork point, so taking the entry would lose the other branch - it is a borrower, and the entry
+            // stays parked.  (The old rule sent every live match to take, and a fork then rewrote the parked history.)
+            const size_t total = entries_[m.index].live.ids.size();
+            return (size_t) m.tokens < total - total / 10;
+        }
         return (size_t) m.tokens < deepest;
+    }
+    /// A live-state match (best()'s conversation_live_lcp) lands at an arbitrary depth with no checkpoint of its own,
+    /// but the borrow's mount path restores by exact checkpoint length: this names the depth such a borrow can mount
+    /// (the donor's deepest checkpoint that is a whole prefix of `prompt` within the matched depth).  0: nothing
+    /// mountable there, and the borrower prefills plainly.  Read-only.
+    template<class Token>
+    int64_t mountable_tokens(const Match& m, const std::vector<Token>& prompt,
+                             const std::vector<ConversationImageKey>& images) const {
+        if (m.index >= entries_.size() || serials_[m.index] != m.serial) return 0;
+        int64_t n = 0;
+        for (const auto& c : entries_[m.index].checkpoints)
+            if ((int64_t) c.ids.size() <= m.tokens && conversation_prefix(c, prompt, images) > 0)
+                n = std::max(n, (int64_t) c.ids.size());
+        return n;
     }
     // The entry with this identity: its index (SIZE_MAX: gone), or the entry itself (nullptr: gone; the pointer is
     // valid until the cache changes).
