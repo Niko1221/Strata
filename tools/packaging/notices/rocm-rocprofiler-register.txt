@@ -1,4 +1,5 @@
 librocprofiler-register.so.0: the ROCm profiler registration library
+Source: https://github.com/ROCm/rocm-systems/blob/d342d97fde47/projects/rocprofiler-register/LICENSE.md  (identical to the SDK's share/doc/rocprofiler-register/LICENSE.md)
 
 Unmodified copy from the ROCm SDK the package was built with (the HIP runtime links it).  Licence as shipped in the SDK's share/doc/rocprofiler-register/LICENSE.md:
 

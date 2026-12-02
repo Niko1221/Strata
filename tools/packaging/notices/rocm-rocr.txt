@@ -1,13 +1,12 @@
 libhsa-runtime64.so.1 / hsa-runtime64.dll: the ROCm HSA runtime (ROCR)
+Source: https://github.com/ROCm/rocm-systems/blob/d342d97fde47/projects/rocr-runtime/LICENSE.txt  (rocm-systems pin of TheRock a898cf24215b, ROCm SDK 7.13.0a20260515)
 
-Unmodified copy from the ROCm SDK the package was built with.  Licence as shipped in the SDK's share/doc/rocr/LICENSE.md:
-
-ROCR-Runtime LICENSE
+Unmodified copy from the ROCm SDK the package was built with.  Licence of the ROCR runtime at that commit:
 
 The University of Illinois/NCSA
 Open Source License (NCSA)
 
-Copyright (c) 2014-2020, Advanced Micro Devices, Inc. All rights reserved.
+Copyright (c) 2014-2025, Advanced Micro Devices, Inc. All rights reserved.
 
 Developed by:
 
