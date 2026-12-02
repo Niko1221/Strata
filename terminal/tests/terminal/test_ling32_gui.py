@@ -160,6 +160,17 @@ class ControlModeTokenizer(unittest.TestCase):
         self.assertLess(body.index('sys.path.insert(0, str(ROOT / "tools"))'), body.index("import ling32_tokenizer"))
 
 
+class BackendOfAMixedPc(unittest.TestCase):
+    def test_an_amd_integrated_gpu_beside_an_nvidia_card_does_not_make_it_a_hip_install(self):
+        """Found by the Windows run on the owner PC (RTX 5070 + an AMD integrated GPU): setup wrote backend hip and asked for a HIP engine that does not exist there."""
+        import setup
+        a = mock.Mock(backend=None)
+        amd_igpu = [{"name": "AMD Radeon(TM) Graphics", "vram_gb": 0.5}]
+        self.assertEqual(setup.ling32_backend(a, False, amd_igpu), "cuda")        # NVIDIA chosen (the default): the AMD card is only there
+        self.assertEqual(setup.ling32_backend(a, True, amd_igpu), "hip")          # the AMD cards chosen
+        self.assertEqual(setup.ling32_backend(a, False, []), "cuda")
+
+
 class OnAMac(unittest.TestCase):
     """Found by the real run on the Mac (m1002): the Mac model table had no Ling row, and the Mac's setup paths (the app's Control mode, `strata setup`) sent it to the Qwen installer or to the NVIDIA check."""
 
