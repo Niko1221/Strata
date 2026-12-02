@@ -88,81 +88,28 @@ inline void pick_from_sorted(const SpecCfgDev* cfg, SpecDevState* st, int slot, 
 
 }  // namespace
 
-// ---------------------------------------------------------------------------------------------- top-K (radix select, exact, ties by lower index); K <= 64
+// ---------------------------------------------------------------------------------------------- top-K (exact, ties by lower index); K <= 64
+// K rounds of "largest (value, then lower index) below the previous pick": every thread scans its strided elements, a work-group reduction takes the best.  (The CUDA kernel is a radix select with
+// shared-memory atomics; those did not give correct histograms on Xe in this build, and this form needs no shared memory at all.)  One work-group of 256 per row.
 void topk_rows(const float* x, int rows, int V, long stride, int K, float* ov, int* oi, cudaStream_t s) {
-    constexpr int kThreads = 1024;
-    const size_t smem = (256 + 3 + 64 + 64 + kThreads) * 4;
-    sy::launch(s, rows, kThreads, smem, [=](sy::Blk b, char* smemp) {
+    constexpr int kThreads = 256;
+    sy::launch(s, rows, kThreads, 0, [=](sy::Blk b, char*) {
         const float* row = x + static_cast<size_t>(b.bid()) * stride;
-        uint32_t* hist = reinterpret_cast<uint32_t*>(smemp);
-        uint32_t* s_prefix = hist + 256;
-        int* s_rem = reinterpret_cast<int*>(s_prefix + 1);
-        int* s_cnt = s_rem + 1;
-        float* sv = reinterpret_cast<float*>(s_cnt + 1);
-        int* si = reinterpret_cast<int*>(sv + 64);
-        int* tie_scan = si + 64;
         const int tid = b.tid();
-        uint32_t prefix = 0;
-        int rem = K;
-        for (int pass = 0; pass < 4; ++pass) {
-            const int shift = 24 - 8 * pass;
-            for (int i = tid; i < 256; i += kThreads) hist[i] = 0;
-            b.sync();
+        uint64_t prev = ~0ull;
+        for (int r = 0; r < K; ++r) {
+            uint64_t best = 0;
             for (int i = tid; i < V; i += kThreads) {
-                const uint32_t k = f2key(row[i]);
-                if (pass == 0 || (k >> (shift + 8)) == prefix) LocalU32(hist[(k >> shift) & 255u]).fetch_add(1u);
+                const uint64_t c = (static_cast<uint64_t>(f2key(row[i])) << 32) | static_cast<uint64_t>(0xFFFFFFFFu - static_cast<uint32_t>(i));
+                if (c < prev && c > best) best = c;
             }
-            b.sync();
+            best = sycl::reduce_over_group(b.it.get_group(), best, sycl::maximum<uint64_t>());
             if (tid == 0) {
-                int cum = 0, bb = 255;
-                for (; bb > 0; --bb) {
-                    if (cum + static_cast<int>(hist[bb]) >= rem) break;
-                    cum += static_cast<int>(hist[bb]);
-                }
-                *s_prefix = (prefix << 8) | static_cast<uint32_t>(bb);
-                *s_rem = rem - cum;
+                const int ix = static_cast<int>(0xFFFFFFFFu - static_cast<uint32_t>(best & 0xFFFFFFFFull));
+                ov[static_cast<size_t>(b.bid()) * K + r] = row[ix];
+                oi[static_cast<size_t>(b.bid()) * K + r] = ix;
             }
-            b.sync();
-            prefix = *s_prefix;
-            rem = *s_rem;
-        }
-        const uint32_t kth = prefix;
-        if (tid == 0) *s_cnt = 0;
-        b.sync();
-        for (int i = tid; i < V; i += kThreads) {
-            if (f2key(row[i]) > kth) {
-                const int p = LocalI32(*s_cnt).fetch_add(1);
-                if (p < 64) { sv[p] = row[i]; si[p] = i; }
-            }
-        }
-        const int chunk = (V + kThreads - 1) / kThreads, lo = sycl::min(V, tid * chunk), hi = sycl::min(V, lo + chunk);
-        int cnt = 0;
-        for (int i = lo; i < hi; ++i) cnt += (f2key(row[i]) == kth);
-        tie_scan[tid] = cnt;
-        b.sync();
-        if (tid == 0) {
-            int sum = 0;
-            for (int t = 0; t < kThreads; ++t) { const int c = tie_scan[t]; tie_scan[t] = sum; sum += c; }
-        }
-        b.sync();
-        const int before = tie_scan[tid];
-        if (before < rem) {
-            int take = sycl::min(cnt, rem - before);
-            for (int i = lo; i < hi && take > 0; ++i)
-                if (f2key(row[i]) == kth) {
-                    const int p = LocalI32(*s_cnt).fetch_add(1);
-                    if (p < 64) { sv[p] = row[i]; si[p] = i; }
-                    --take;
-                }
-        }
-        b.sync();
-        if (tid < K) {
-            const float v = sv[tid];
-            const int ix = si[tid];
-            int rank = 0;
-            for (int j = 0; j < K; ++j) rank += (sv[j] > v || (sv[j] == v && si[j] < ix)) ? 1 : 0;
-            ov[static_cast<size_t>(b.bid()) * K + rank] = v;
-            oi[static_cast<size_t>(b.bid()) * K + rank] = ix;
+            prev = best;
         }
     });
 }
