@@ -671,10 +671,35 @@ int cmd_run(const RunOpts& o) {
 #endif
             std::printf("Windows integrated GPU: GPU allocation cap probed %.1f GiB (device + pinned host draw from it): card budget %.1f GiB, RAM tier budget %.1f GiB (registered pages, 8 GiB of RAM stay free)\n", cap / double(kGiBu), plan_vram / double(kGiBu), plan_ram / double(kGiBu));
         }
+        uint64_t win_pin_cap = 0;   // Windows with a discrete card: how much RAM the planner may give the pinned RAM tier
+#if defined(_WIN32)
+        if (!win_igpu && o.tier != "vram") {
+            // The driver page-locks only part of the system RAM for the GPU (it stops at about half of it, and the commit limit is RAM + page file): a 34 GiB cudaHostAlloc failed with "out of memory" on a
+            // 63 GB PC with 43 GB free (the planner had offered all free RAM minus 6 GiB).  Plan the RAM tier within the free RAM minus 8 GiB for Windows and at most half of the system RAM minus 0.5 GiB
+            // (the figure measured on the Strix: 15.3 GiB pinned fine of 31.6 GiB RAM, 15.8 GiB stalls); an explicit --ram-budget-gib above that is cut to it.  The tier store also steps down on its own
+            // when the system still refuses (ling32_tier_store.cu host_region).
+            MEMORYSTATUSEX ms;
+            ms.dwLength = sizeof ms;
+            if (GlobalMemoryStatusEx(&ms)) {
+                constexpr uint64_t kGiBu = 1ull << 30;
+                const uint64_t freeb = ms.ullAvailPhys > 8 * kGiBu ? ms.ullAvailPhys - 8 * kGiBu : 0;
+                const uint64_t half = ms.ullTotalPhys / 2 > kGiBu / 2 ? ms.ullTotalPhys / 2 - kGiBu / 2 : 0;
+                win_pin_cap = std::min<uint64_t>(freeb, half);
+            }
+        }
+#endif
         if (!o.map_experts && (!integrated || asked || (win_igpu && o.tier != "vram"))) {
             std::string perr;
             RunOpts plan_opts = o;
             if (win_igpu && o.tier != "vram" && o.ram_budget_gib <= 0 && win_ram_budget > 0) plan_opts.ram_budget_gib = win_ram_budget / double(1ull << 30);
+            if (win_pin_cap > 0) {
+                const double cap_gib = win_pin_cap / double(1ull << 30);
+                if (plan_opts.ram_budget_gib <= 0 || plan_opts.ram_budget_gib > cap_gib) {
+                    if (plan_opts.ram_budget_gib > cap_gib) std::printf("Windows: --ram-budget-gib %.1f is above what the GPU driver can pin here; the RAM tier is planned at %.1f GiB\n", plan_opts.ram_budget_gib, cap_gib);
+                    else std::printf("Windows: the RAM tier is planned within %.1f GiB (free RAM minus 8 GiB, at most half of the system RAM: the GPU driver pins no more)\n", cap_gib);
+                    plan_opts.ram_budget_gib = cap_gib;
+                }
+            }
             if (!make_plan(f, plan_opts, plan_vram, plan_ram, plan, rt, perr)) { std::fprintf(stderr, "strata-ling32: %s\n", perr.c_str()); return 1; }
             std::printf("%s\n", plan.describe().c_str());
             for (const auto& n : plan.notes) std::printf("  note: %s\n", n.c_str());
