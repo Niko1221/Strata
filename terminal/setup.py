@@ -1186,9 +1186,9 @@ def net_fail(e: "netpolicy.NetFailure", url: str, what=None):
 def run(cmd, cwd=None, env=None, check=True, quiet=False):
     """An install, build or preparation step (pip, cmake, a package manager, tools/*.py): never part of a start."""
     acquisition.require("an install or build step (" + Path(str(cmd[0])).name + ")")
-    if CONTROL:                                        # the app: only this Python running a bundled tool (or strata-hy4/strata-inkling --export-tokenizer)
+    if CONTROL:                                        # the app: only this Python running a bundled tool (or strata-hy4/strata-inkling/strata-ling32 --export-tokenizer)
         argv = [str(c) for c in cmd]
-        hy4_tok = len(argv) >= 2 and Path(argv[0]).name.lower() in ("strata-hy4", "strata-hy4.exe", "strata-inkling", "strata-inkling.exe") and argv[1] == "--export-tokenizer"
+        hy4_tok = len(argv) >= 2 and Path(argv[0]).name.lower() in ("strata-hy4", "strata-hy4.exe", "strata-inkling", "strata-inkling.exe", "strata-ling32", "strata-ling32.exe") and argv[1] == "--export-tokenizer"
         if not hy4_tok and (len(argv) < 2 or os.path.normcase(argv[0]) != os.path.normcase(sys.executable) or argv[1] == "-m" or
                 Path(argv[1]).resolve().parent not in ((ROOT / "tools").resolve(), (engine_src() / "metal" / "tools").resolve())):
             raise acquisition.AcquisitionRefused("the desktop app's installer only runs its bundled preparation tools; "
@@ -10756,6 +10756,8 @@ def ling32_fetch(a, name: str, folder: Path, own: bool) -> Path:
 def ling32_tokenizer_dir(model: Path, out: Path, engine: Path | None, folder: Path | None = None) -> Path | None:
     """The tokenizer directory serve reads (vocab.json, merges.txt, ...), from Section 0 of the model file: 1) read by this Python (zstd module), 2) a tokenizer.hf.json +
     chat_template.jinja beside the model, 3) exported by the engine (`strata-ling32 --export-tokenizer FILE DIR`).  None when none of them can be done yet."""
+    if str(ROOT / "tools") not in sys.path:                      # the Control that runs setup (packaged app) has no tools folder on its path
+        sys.path.insert(0, str(ROOT / "tools"))
     import ling32_tokenizer
     out = Path(out)
     if (out / "vocab.json").is_file():

@@ -168,7 +168,7 @@ try:
     st, job = call("POST", "/api/native/operations", {"kind": "install", "args": args})
     check("install started", st in (200, 202), (st, str(job)[:200]))
     jid = job["id"]
-    cancelled = False
+    cancelled = (MODELS / "Ling-3.2-Air-SQ-96.strata.done").exists()          # the model is here already (a second pass): nothing to cancel
     last = ""
     while True:
         j, n = job_of(jid)

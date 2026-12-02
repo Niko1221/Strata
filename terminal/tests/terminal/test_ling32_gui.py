@@ -8,6 +8,7 @@ import hashlib
 import http.server
 import json
 import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -120,6 +121,43 @@ class PresignedSource(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+class ControlModeTokenizer(unittest.TestCase):
+    def test_the_app_installer_may_run_the_engines_export_tokenizer_when_its_python_has_no_zstd(self):
+        """Found by the real-model run: the bundled Python reads no zstd, the fallback `strata-ling32 --export-tokenizer` was refused by Control mode ("only runs its bundled preparation
+        tools"), and the tools folder was not on the path for `import ling32_tokenizer` at all."""
+        import setup
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            eng = root / ("strata-ling32.exe" if os.name == "nt" else "strata-ling32")
+            eng.write_bytes(b"")
+            model = root / "Ling-3.2-Air-SQ-96.strata"
+            model.write_bytes(b"STRATA\x00\x01" + b"\x00" * 4088)
+            out = root / "tok"
+            seen = []
+
+            def fake_subproc(cmd, **kw):
+                seen.append(cmd)
+                raw = Path(cmd[3])
+                raw.mkdir(parents=True, exist_ok=True)
+                (raw / "tokenizer.hf.json").write_text("{}", encoding="utf-8")
+                (raw / "chat_template.jinja").write_text("T", encoding="utf-8")
+                return mock.Mock(returncode=0, stdout="")
+
+            if str(ROOT / "tools") not in sys.path:
+                sys.path.insert(0, str(ROOT / "tools"))
+            import ling32_tokenizer
+            with mock.patch.object(setup, "CONTROL", True), mock.patch.object(setup, "say"), mock.patch("subprocess.run", side_effect=fake_subproc), \
+                    mock.patch.object(ling32_tokenizer, "read_manifest", side_effect=RuntimeError("no zstd")), mock.patch.object(ling32_tokenizer, "convert_files", return_value={}):
+                got = setup.ling32_tokenizer_dir(model, out, eng)
+            self.assertEqual(got, out)
+            self.assertEqual(seen[0][:2], [str(eng), "--export-tokenizer"])
+
+    def test_the_tools_folder_is_put_on_the_path_before_the_import(self):
+        text = (ROOT / "setup.py").read_text(encoding="utf-8")
+        body = text[text.index("def ling32_tokenizer_dir"):][:1800]
+        self.assertLess(body.index('sys.path.insert(0, str(ROOT / "tools"))'), body.index("import ling32_tokenizer"))
 
 
 class ContextOfTheInstalledModel(unittest.TestCase):
