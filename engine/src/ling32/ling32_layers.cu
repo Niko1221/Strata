@@ -1779,7 +1779,9 @@ int g_alflb_ref = 0;   // 1: always the one-warp reference kernel (tests)
 void alflb_route(const float* logits, const float* add_bias, const float* sel_bias, int E, int n_group, int topk_group, int top_n, float scale, bool weights, int* out_idx,
                  float* out_w, int N, cudaStream_t s) {
     const int ncand = topk_group * (E / n_group);
-    if (E == 512 && n_group == 8 && top_n == 8 && topk_group >= 1 && topk_group <= 4 && ncand >= top_n && !g_alflb_ref) {   // the shape of Ling-3.2-Air, verified bit-identical to the one-warp kernel (other shapes use the reference kernel)
+    // the shape of Ling-3.2-Air, verified bit-identical to the one-warp kernel (other shapes use the reference kernel): the router's top 8 and the lookahead lists (top_n up to 64: 32 ranked experts, topk_group 4
+    // or all 8 groups), the lookahead one taking 40 us per layer on the one-warp kernel
+    if (E == 512 && n_group == 8 && top_n >= 1 && top_n <= 64 && topk_group >= 1 && topk_group <= 8 && ncand >= top_n && !g_alflb_ref) {
         alflb_par_kernel<<<N, 256, (3 * E + ncand) * sizeof(float), s>>>(logits, add_bias, sel_bias, E, n_group, topk_group, top_n, scale, weights ? 1 : 0, out_idx, out_w);
         return;
     }
