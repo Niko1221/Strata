@@ -6587,6 +6587,12 @@ class Service(LoopGuardService):
                         rep = loop_guard.ToolRepeat(key[0], times)
                         pending_evs.clear()             # the call never goes out
                         called = False
+                        # v0.2.23's markup hold saw the call announced (tool_start): forget it, or the reply would say a
+                        # call of it was cut off (strata_unread_tool_markup) though the server answered it itself
+                        gone = {e.call.id for e in whole if e.kind in ("tool_start", "tool_call") and e.call is not None}
+                        hold.started -= gone
+                        hold.finished -= gone
+                        hold.calls = bool(hold.started or hold.finished)
                         tries[key] = tries.get(key, 0) + 1
                         print(f"[strata] loop guard: `{rep.name}` again after {loop_guard.TOOL_NUDGES} notes "
                               f"({rep.times} runs, the same result): blocked ({tries[key]}. time in this answer), not "

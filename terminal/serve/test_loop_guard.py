@@ -882,6 +882,7 @@ class ToolBlock(unittest.TestCase):
         self.assertTrue(second[:len(first)] == first)                   # (the conversation's cache goes on)
         self.assertEqual((done["finish"], svc.metrics()["loop_guard"]["tool_blocked"]), ("stop", 1))
         self.assertIn("strata:loop_guard_tool_blocked_total 1", svc.prometheus())
+        self.assertNotIn("unread_tool_markup", done)     # (v0.2.23's marker: the blocked call was not "cut off")
 
     def test_again_and_again_it_is_steered_never_stopped(self):
         other = "cat host/bellhost/bridge.py"
