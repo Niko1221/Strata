@@ -13387,6 +13387,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: the penalty-history allocation failed\n");
             return 1;
         }
+        // pancake STRATA_LOOKAHEAD_GPU: the router lookahead's table when it runs on the GPU (declared before `ver`, its
+        // writer, so it is freed after it)
+        struct MappedHost { void* p = nullptr; ~MappedHost() { if (p != nullptr) cudaFreeHost(p); } } la_gpu_table;
         strata::core::Verifier ver;
         strata::core::VerifyHits vh;
         vh.d_res = thits.d_res;
@@ -13661,6 +13664,31 @@ int main(int argc, char** argv) {
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
+#if !defined(STRATA_GPU_METAL)
+        // pancake STRATA_LOOKAHEAD_GPU=1 (opt-in, exact: the same picks, prefetch input only; TEST_LEDGER.md T-189, T-192 -
+        // +10% decode on an RTX 3060 with mmap'd experts, the fork's default there; not measured on v0.2.23 or the 7900 XT):
+        // the lookahead's next-layer router runs in the verify window on the GPU and its picks reach the pool through mapped
+        // memory; the CPU thread no longer computes them (and predicts the next layer only).  One stage only (a layer split's
+        // other cards would need tables of their own).  Unset or 0: upstream's CPU thread, nothing allocated.
+        if (la_started && n_stages == 1 &&
+            [] { const char* v = std::getenv("STRATA_LOOKAHEAD_GPU"); return v != nullptr && std::atoi(v) != 0; }()) {
+            const int64_t stride = (int64_t) batch_max_t() * 10;
+            const size_t bytes = (size_t) (g.n_layers * stride) * sizeof(int32_t);
+            void* dptr = nullptr;
+            if (cudaHostAlloc(&la_gpu_table.p, bytes, cudaHostAllocMapped) == cudaSuccess &&
+                cudaHostGetDevicePointer(&dptr, la_gpu_table.p, 0) == cudaSuccess) {
+                std::memset(la_gpu_table.p, 0xff, bytes);   // -1: no pick yet
+                lookahead.set_gpu_table((const int32_t*) la_gpu_table.p, stride, 10);
+                ver.set_lookahead_out((int32_t*) dptr, stride);
+                std::fprintf(stderr, "strata generate: router lookahead on the GPU (STRATA_LOOKAHEAD_GPU=1): the verify window "
+                                     "routes layer l + 1 on layer l's input, the CPU thread only reads the picks\n");
+            } else {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "strata generate: STRATA_LOOKAHEAD_GPU: the mapped table could not be allocated, the "
+                                     "lookahead stays on the CPU\n");
+            }
+        }
+#endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,

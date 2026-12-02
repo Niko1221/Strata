@@ -1261,6 +1261,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
         tail_snap_ = b.take<float>(nQ * TS);
         logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
+        if (la_out_ != nullptr) { la_logits_ = b.take<float>(T * (uint64_t) g.n_expert); la_w_ = b.take<float>(T * K); }   // pancake STRATA_LOOKAHEAD_GPU
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
@@ -2753,6 +2754,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         const bool rpub = rpub_shape && !dev_hits;
 #endif
+        // pancake STRATA_LOOKAHEAD_GPU=1 (opt-in; TEST_LEDGER.md T-189 / T-192): layer l + 1's routing predicted from this
+        // layer's MoE input, its top-10 written to the mapped table the pool's lookahead reads at this layer's doorbell.  It
+        // runs BEFORE this layer's router so it lands ahead of every doorbell publish, the fused STRATA_ROUTE_PUBLISH launch
+        // included (the fork ran it after the router, which raced that publish); the doorbell waits for it either way.  Own
+        // scratch: nothing of the window reads la_*, the output does not change.  Not in the all-resident (zero-doorbell)
+        // graph, whose windows ring no doorbell.
+        if (la_out_ != nullptr && l + 1 < le_ && NE == 512 && K == 10 && !ar_on()) {
+            const WeightRef* w_next = LayerView(wt, l + 1).get("ffn_gate_inp.weight");
+            if (w_next != nullptr) {
+                try {
+                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_next->data, la_logits_ + tb * NE, NE,
+                                              N, NE, n, cs);
+                    native_router_top10_multi(la_logits_ + tb * NE, la_out_ + l * la_stride_ + tb * K, la_w_ + tb * K, n, cs);
+                } catch (const std::exception& e) { err = "verify lookahead router: " + std::string(e.what()); return false; }
+            }
+        }
         if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
             try {
                 if (w_sgi != nullptr)

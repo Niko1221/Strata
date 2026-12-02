@@ -32798,6 +32798,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_LOOKAHEAD_GPU",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 13544,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "pancake, exact (same picks; prefetch input only): =1 runs the routing-aware prefetch's next-layer router in the verify window on the GPU (layer l + 1's router on layer l's MoE input, before layer l's router) and hands the top-10 to the lookahead thread through a mapped table, so the CPU thread no longer runs its router GEMVs and predicts the next layer only (depth 1 in effect); one stage only, needs the lookahead running (STRATA_LOOKAHEAD); TEST_LEDGER.md T-189 (exact), T-192 (+10% decode, RTX 3060, mmap tier; the fork's default, unset = on there: ledger rows without the switch mean =1 here); not measured on v0.2.23 or the 7900 XT",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_LOOKAHEAD_K",
    "backends": [
     "cuda-hip",

@@ -218,6 +218,12 @@ public:
     void set_ecap_window(bool drafts) { ecap_next_ = drafts; if (next_) next_->set_ecap_window(drafts); }
     /// STRATA_VERIFY_ECAP as init took it: the cap per draft row, -1 off.
     int ecap() const { return ecap_; }
+    /// pancake STRATA_LOOKAHEAD_GPU=1 (opt-in; TEST_LEDGER.md T-189 / T-192), the router lookahead on the GPU: in every
+    /// window that publishes a doorbell, layer l + 1's router runs on layer l's MoE input (own scratch) BEFORE layer l's
+    /// routing and writes each token's top-10 to `out + l * stride` (device pointer of mapped pinned memory,
+    /// RouterLookahead's gpu table), so the CPU pool's lookahead reads it instead of computing it.  Nothing on the
+    /// window's own path reads these buffers: the output does not change.  Before `init` (it sizes the scratch).
+    void set_lookahead_out(int32_t* out, int64_t stride) { la_out_ = out; la_stride_ = stride; }
 
     /// LAYER SPLIT (multi-GPU): this verifier runs layers [layer_begin, layer_end) of every window.  A stage that
     /// does not start at layer 0 takes its residual from `handoff_in` instead of embedding the tokens; a stage that
@@ -613,6 +619,9 @@ private:
     // captured graphs do not change, so it costs no new capture
     int ecap_ = -1;                        ///< init: the cap per draft row, -1 off
     bool ecap_next_ = false;               ///< set_ecap_window: the next run's draft rows may be capped
+    int32_t* la_out_ = nullptr;            ///< pancake set_lookahead_out (null: off, nothing below is allocated)
+    int64_t la_stride_ = 0;
+    float *la_logits_ = nullptr, *la_w_ = nullptr;   ///< the lookahead router's scratch (carved by init only with la_out_)
 #if defined(STRATA_GPU_METAL)
     void* metal_ = nullptr;              ///< the Metal decode window (metal/src/engine/window.cpp): init/run/commit go there
 #endif
