@@ -2741,6 +2741,7 @@ struct InkCudaModel {
         if (!elastic_sec4.active() || want_chunks <= 0 || h_exp_shadow.empty()) return 0;
         const uint64_t gran = elastic_sec4.granularity();
         if (gran == 0) return 0;
+        int64_t arm_loss_chunks = 0;   // the free memory the caller counted for the K/V that arming just used (it was taken before the allocations): evict that much more
         if (!elastic_armed) {
             if (!elastic_arm_host()) return 0;
             size_t vf = 0, vt = 0;
@@ -2750,9 +2751,10 @@ struct InkCudaModel {
                 const int64_t extra = (int64_t)((need - vf + gran - 1) / gran);
                 if (elastic_evict_chunks(extra, /*release_to_os=*/true, sync_st) < extra) std::fprintf(stderr, "[InkElastic] could not free the memory the engine needs to start\n");
             }
+            arm_loss_chunks = (int64_t)((std::min(need, vf) + gran - 1) / gran);
             if (!elastic_arm_vram()) return 0;   // (the experts freed above are served by the CPU lane's tables, which arming could not start: nothing more leaves)
         }
-        return elastic_evict_chunks(want_chunks, /*release_to_os=*/false, sync_st);
+        return elastic_evict_chunks(want_chunks + arm_loss_chunks, /*release_to_os=*/false, sync_st);
     }
 
     // Chunks the K/V gave back (a context that ended): they map behind the experts that left, which are read back from the host copy.
