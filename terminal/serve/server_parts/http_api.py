@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import math
 import os
 import re
 import socket
@@ -578,6 +579,18 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[strata] config sampling.experimental_speed_projection={value!r}: expected true or "
                                  "false (the default for requests that leave it out, when the engine has the vector)")
             out[key] = value
+        elif key == "loop_passes":
+            if not number or not math.isfinite(float(value)) or value != int(value) or int(value) < 1:
+                raise SystemExit(f"[strata] config sampling.loop_passes={value!r}: expected an integer >= 1")
+            out[key] = int(value)
+        elif key == "loop_cd_omega":
+            if not number or not math.isfinite(float(value)):
+                raise SystemExit(f"[strata] config sampling.loop_cd_omega={value!r}: expected a finite number")
+            out[key] = float(value)
+        elif key == "loop_cd_thinking":
+            if not isinstance(value, bool):
+                raise SystemExit(f"[strata] config sampling.loop_cd_thinking={value!r}: expected true or false")
+            out[key] = value
         else:
             print(f"[strata] config sampling.{key}={value!r}: unknown key, ignored", flush=True)
     return out
@@ -601,7 +614,7 @@ def check_request_sampling(req) -> None:
             req["penalty_last_n"] = rl      # 0 and -1 (off / the whole context) keep the engine's default window
     for key, integer in (("temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
                          ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
-                         ("penalty_last_n", True), ("seed", True)):
+                         ("penalty_last_n", True), ("seed", True), ("loop_passes", True), ("loop_cd_omega", False)):
         value = (req or {}).get(key)
         if value is None:
             continue
@@ -620,6 +633,13 @@ def check_request_sampling(req) -> None:
             req[key] = value = num
         if isinstance(value, bool) or not isinstance(value, int if integer else (int, float)):
             raise ValueError(f"{key}: {'an integer' if integer else 'a number'}")
+        if not integer and not math.isfinite(float(value)):
+            raise ValueError(f"{key}: a finite number")
+        if key == "loop_passes" and value < 1:
+            raise ValueError("loop_passes: an integer >= 1")
+    lct = (req or {}).get("loop_cd_thinking")
+    if lct is not None and not isinstance(lct, bool):
+        raise ValueError("loop_cd_thinking: true or false")
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none

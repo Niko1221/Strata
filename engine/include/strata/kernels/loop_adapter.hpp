@@ -10,6 +10,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -65,6 +66,9 @@ struct LoopAdapter {
     int t_max = 3;                 ///< checkpoint trained T_max (for slot clamping)
     float lora_alpha = 32.0f;
     float cd_omega = 0.0f;
+    bool cd_thinking = false;      ///< --loop-cd-thinking: gate LoopCD-Hidden to active <think>...</think> spans
+    int32_t think_start_id = 248068; ///< <think> special token ID (default: Qwen3.8-Flash-Next)
+    int32_t think_end_id = 248069;   ///< </think> special token ID (default: Qwen3.8-Flash-Next)
     int64_t n_layers = 48;
     int64_t n_embd = 2560;
     int64_t hc = 4;
@@ -105,7 +109,8 @@ const LoopAdapter& loop_adapter();
 /// Load adapter checkpoint (`.safetensors` + optional sibling `.json`), pre-fold all pass gates for
 /// `num_passes`, and upload FP32 weights + tiny fixed scratch buffers to the current CUDA device.
 bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
-                       int64_t n_embd, int64_t hc, std::string& summary, std::string& err);
+                       int64_t n_embd, int64_t hc, std::string& summary, std::string& err, bool cd_thinking = false,
+                       int32_t think_start_id = 248068, int32_t think_end_id = 248069);
 
 /// Replicate the loaded loop adapter onto the current CUDA device (for `--layer-split` multi-GPU stages).
 /// No-op if unloaded or already present on the current device.
@@ -114,13 +119,87 @@ bool loop_adapter_replicate(std::string& err);
 /// Free GPU memory held by the global loop adapter (safe to call on shutdown).
 void loop_adapter_free();
 
+/// Advance thinking-span state by one token (vllm_looped_qwen38 `compute_thinking_token_mask` semantics with
+/// `default_thinking=False, include_end_token=False`): entering `<think>` turns gating on (inclusive of `<think>`),
+/// seeing `</think>` turns gating off immediately (exclusive of `</think>`).
+inline bool loop_think_step(bool in_thinking, int64_t token, int32_t think_start_id, int32_t think_end_id) {
+    if (token == (int64_t) think_start_id) return true;
+    if (token == (int64_t) think_end_id) return false;
+    return in_thinking;
+}
+
+/// Thinking-span state after consuming `tokens[0 .. n-1]` from initial state `in_thinking`.
+template <class Token>
+inline bool loop_think_state_after(const Token* tokens, int64_t n, int32_t think_start_id, int32_t think_end_id,
+                                   bool in_thinking = false) {
+    if (tokens == nullptr || n <= 0 || think_start_id < 0 || think_end_id < 0 || think_start_id == think_end_id)
+        return in_thinking;
+    bool s = in_thinking;
+    for (int64_t i = 0; i < n; ++i) s = loop_think_step(s, (int64_t) tokens[i], think_start_id, think_end_id);
+    return s;
+}
+
+/// Fill `omega_out[0 .. n-1]` with per-token effective LoopCD-Hidden weights for `tokens[0 .. n-1]`,
+/// returning the updated thinking-span state after `tokens[n-1]`.
+/// When `cd_thinking` is false, fills every entry with `omega` (unconditional legacy behavior).
+/// When `cd_thinking` is true, sets `omega_out[i] = omega` iff token `i` is inside an active `<think>` span.
+template <class Token>
+inline bool loop_cd_fill_omega(const Token* tokens, int64_t n, float omega, bool cd_thinking, int32_t think_start_id,
+                               int32_t think_end_id, bool in_thinking, float* omega_out) {
+    if (n <= 0 || omega_out == nullptr) return in_thinking;
+    bool s = in_thinking;
+    if (!cd_thinking || think_start_id < 0 || think_end_id < 0 || think_start_id == think_end_id) {
+        for (int64_t i = 0; i < n; ++i) omega_out[i] = omega;
+        return s;
+    }
+    for (int64_t i = 0; i < n; ++i) {
+        s = loop_think_step(s, (int64_t) tokens[i], think_start_id, think_end_id);
+        omega_out[i] = s ? omega : 0.0f;
+    }
+    return s;
+}
+
+/// Conversation-cache / checkpoint compatibility key for the active loop execution mode.
+/// Returns 0 when no loop adapter is loaded, 1 for stock T=1 single-pass bypass (invariant to LoopCD settings),
+/// and a non-zero hash >= 2 encoding `(active_passes, cd_omega, cd_thinking, think_ids)` for looped T >= 2 requests.
+inline uint64_t loop_cache_key_for(bool loaded, int active_passes, float cd_omega, bool cd_thinking,
+                                   int32_t think_start_id, int32_t think_end_id) {
+    if (!loaded) return 0;
+    if (active_passes <= 1) return 1;
+    uint32_t obits = 0;
+    if (cd_omega != 0.0f) std::memcpy(&obits, &cd_omega, sizeof obits);
+    const bool th = (obits != 0) && cd_thinking;
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i) {
+            h ^= (v >> (i * 8)) & 0xffu;
+            h *= 1099511628211ull;
+        }
+    };
+    mix((uint64_t) active_passes);
+    mix((uint64_t) obits);
+    mix(th ? 1ull : 0ull);
+    if (th) {
+        mix((uint64_t) (uint32_t) think_start_id);
+        mix((uint64_t) (uint32_t) think_end_id);
+    }
+    return h < 2 ? h + 2 : h;
+}
+
+inline uint64_t loop_cache_key(int active_passes, float cd_omega, bool cd_thinking) {
+    const LoopAdapter& la = loop_adapter();
+    return loop_cache_key_for(la.loaded(), active_passes, cd_omega, cd_thinking, la.think_start_id, la.think_end_id);
+}
+
 /// Number of extra GDN / QSA state slots needed for `[layer_lo, layer_hi)` when loop adapter is loaded.
 int64_t loop_extra_gdn_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_interval);
 int64_t loop_extra_qsa_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_interval);
 
 /// Build the ordered execution schedule for `[layer_lo, layer_hi)`.
-/// When unloaded, returns `[layer_lo, ..., layer_hi - 1]` with `pass = 0` and standard state ordinals.
-std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi);
+/// When unloaded or `bypass == true` (per-request `loop_passes=1`), returns `[layer_lo, ..., layer_hi - 1]` with
+/// `pass = 0` and standard state ordinals.
+std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi,
+                                          bool bypass = false);
 
 /// One visit of a cyclic layer split: a run of consecutive steps of the whole model's looped order that one physical
 /// stage executes before the residual moves to another stage.  The global order is [0, core_end) on pass 0, then
@@ -148,8 +227,8 @@ bool loop_split_cyclic(const std::vector<int64_t>& stage_begin);
 std::vector<LoopVisit> build_loop_itinerary(int64_t n_layers, int64_t qsa_interval, const std::vector<int64_t>& stage_begin);
 
 /// Does a step's output feed a DFlash2 tap?  Outside the core only pass 0 runs; inside it the last pass is final.
-inline bool loop_tap_pass(const LoopStep& s, const LoopAdapter& la) {
-    if (!la.loaded()) return true;
+inline bool loop_tap_pass(const LoopStep& s, const LoopAdapter& la, bool bypass = false) {
+    if (!la.loaded() || bypass) return true;
     const bool core = s.layer >= la.core_start && s.layer < la.core_end;
     return core ? s.pass == la.num_passes - 1 : s.pass == 0;
 }
@@ -181,5 +260,10 @@ void loop_gdn_ab_epilogue(const float* alpha, const float* beta, const float* dt
 
 /// Optional ratio-preserving LoopCD-Hidden on `[n_tok, hc_dim]` when `omega != 0.0f`.
 void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float omega, int n_tok, void* stream);
+
+/// CUDA-graph-safe per-token ratio-preserving LoopCD-Hidden on `[n_tok, hc_dim]`.
+/// Reads `omega_per_tok[t]` from device memory; tokens with `omega == 0.0f` leave `R_out` bit-identical to `m_cur`.
+void loop_cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out, const float* omega_per_tok,
+                            int n_tok, void* stream);
 
 }  // namespace strata::kernels

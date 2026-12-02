@@ -298,6 +298,12 @@ public:
     static void set_cyclic(const std::vector<Prefill*>& paths, const std::vector<int64_t>& stage_begin,
                            const core::ModelGeometry& g);
 
+    /// Per-request Looped adapter configuration (propagated to every stage in a layer split):
+    /// `passes == 1` bypasses the recurrent core & LoRAs for exact stock 48-layer prefill; `passes >= 2` runs the
+    /// loaded looped depth with per-token LoopCD-Hidden (`cd_omega`, optional `<think>`-span gating starting from
+    /// `in_thinking` at `pos0`). No-op when `--loop-adapter` is not loaded.
+    void set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking);
+
     /// LAYER SPLIT: `helper` is another stage's prompt path (another GPU).  A prompt of one chunk runs the stages one
     /// after the other, so while this stage reads it the helper's GPU idles: it then streams a share of this stage's
     /// non-resident experts over its own PCIe link into its own (lent) prompt buffers, computes their rows, and sends
@@ -416,6 +422,12 @@ private:
     float* cyc_out_ = nullptr;                        ///< ... its rows' hand-off (null on the final visit)
     float* cyc_mprev_out_ = nullptr;                  ///< ... the m_prev it relays to the next visit
     const float* cyc_mprev_in_ = nullptr;             ///< ... the m_prev relayed to it
+    const float* cyc_cd_omega_ = nullptr;             ///< ... per-token LoopCD omega slice for this chunk
+    bool loop_req_set_ = false;                       ///< true after set_loop_request()
+    bool loop_bypass_ = false;                        ///< per-request loop_passes == 1 stock 48-layer bypass
+    float loop_cd_omega_ = 0.0f;                      ///< per-request LoopCD-Hidden weight
+    bool loop_cd_thinking_ = false;                   ///< per-request <think>-only LoopCD-Hidden gating
+    bool loop_cd_in_thinking_ = false;                ///< thinking-span state at pos0 of this run/chunk
     bool run_cyclic(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
 
     bool carve(std::size_t T, void* alloc);   // the device buffers of a chunk (prefill.cpp's Alloc)

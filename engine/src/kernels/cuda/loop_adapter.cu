@@ -597,6 +597,60 @@ __global__ void loop_cd_hidden_kernel(const float* __restrict__ m_cur, const flo
     }
 }
 
+// Per-token ratio-preserving LoopCD-Hidden (CUDA-graph safe: reads live omega_per_tok[t] from device memory).
+// Tokens with omega == 0.0f exit immediately with R_out bit-identical to m_cur.
+// Launch: grid(hc, n_tok), block(256)
+__global__ void loop_cd_hidden_per_tok_kernel(const float* __restrict__ m_cur, const float* __restrict__ m_ref,
+                                              float* __restrict__ R_out, const float* __restrict__ omega_per_tok,
+                                              int n_embd, int hc) {
+    const int c = blockIdx.x;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;
+    const float omega = omega_per_tok[t];
+    const size_t base = ((size_t) t * (size_t) hc + (size_t) c) * (size_t) n_embd;
+    const float* cr = m_cur + base;
+    float* yr = R_out + base;
+    if (omega == 0.0f) {
+        if (yr != cr) {
+            for (int i = tid; i < n_embd; i += blockDim.x) yr[i] = cr[i];
+        }
+        return;
+    }
+    const float* rr = m_ref + base;
+
+    float sc = 0.0f, sb = 0.0f;
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        const float cv = cr[i];
+        const float bv = cv + omega * (cv - rr[i]);
+        sc += cv * cv;
+        sb += bv * bv;
+    }
+    __shared__ float s1[8], s2[8];
+    const int lane = tid & 31, warp = tid >> 5;
+    sc = warp_sum_f(sc);
+    sb = warp_sum_f(sb);
+    if (lane == 0) { s1[warp] = sc; s2[warp] = sb; }
+    __syncthreads();
+    if (warp == 0) {
+        float t1 = (tid < (int) (blockDim.x >> 5)) ? s1[tid] : 0.0f;
+        float t2 = (tid < (int) (blockDim.x >> 5)) ? s2[tid] : 0.0f;
+        t1 = warp_sum_f(t1);
+        t2 = warp_sum_f(t2);
+        if (tid == 0) {
+            const float rms_c = sqrtf(t1 / (float) n_embd + 1e-6f);
+            const float rms_b = sqrtf(t2 / (float) n_embd + 1e-6f);
+            s1[0] = rms_c / rms_b;
+        }
+    }
+    __syncthreads();
+    const float scale = s1[0];
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        const float cv = cr[i];
+        const float bv = cv + omega * (cv - rr[i]);
+        yr[i] = bv * scale;
+    }
+}
+
 const char* target_suffix(LoopTarget t) {
     switch (t) {
         case LoopTarget::kGdnQkv: return "linear_attn.in_proj_qkv";
@@ -896,7 +950,8 @@ void loop_adapter_free() {
 }
 
 bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
-                       int64_t n_embd, int64_t hc, std::string& summary, std::string& err) {
+                       int64_t n_embd, int64_t hc, std::string& summary, std::string& err, bool cd_thinking,
+                       int32_t think_start_id, int32_t think_end_id) {
     loop_adapter_free();
     if (num_passes < 2) {
         err = "loop_adapter: --loop-passes must be >= 2 (got " + std::to_string(num_passes) + ")";
@@ -906,10 +961,21 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
         err = "loop_adapter: --loop-passes > 8 is not supported";
         return false;
     }
+    if (!std::isfinite(cd_omega)) {
+        err = "loop_adapter: --loop-cd-omega must be finite";
+        return false;
+    }
+    if (cd_thinking && (think_start_id < 0 || think_end_id < 0 || think_start_id == think_end_id)) {
+        err = "loop_adapter: --loop-cd-think-ids requires two distinct non-negative token IDs";
+        return false;
+    }
 
     LoopAdapter cfg;
     cfg.num_passes = num_passes;
     cfg.cd_omega = cd_omega;
+    cfg.cd_thinking = cd_thinking;
+    cfg.think_start_id = think_start_id;
+    cfg.think_end_id = think_end_id;
     cfg.n_layers = n_layers;
     cfg.n_embd = n_embd;
     cfg.hc = hc;
@@ -974,10 +1040,16 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
     g_pub = cfg;
     g_per_pass_cond = per_pass_cond;
 
-    char buf[256];
-    std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s cd_omega=%.3f", cfg.num_passes,
-                  cfg.core_start, cfg.core_end, cfg.coda_lora_layers, cfg.total_lora_hooks, cfg.mode.c_str(),
-                  cfg.cd_omega);
+    char buf[320];
+    if (cfg.cd_thinking) {
+        std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s cd_omega=%.3f cd_thinking=1(%d,%d)",
+                      cfg.num_passes, cfg.core_start, cfg.core_end, cfg.coda_lora_layers, cfg.total_lora_hooks,
+                      cfg.mode.c_str(), cfg.cd_omega, (int) cfg.think_start_id, (int) cfg.think_end_id);
+    } else {
+        std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s cd_omega=%.3f", cfg.num_passes,
+                      cfg.core_start, cfg.core_end, cfg.coda_lora_layers, cfg.total_lora_hooks, cfg.mode.c_str(),
+                      cfg.cd_omega);
+    }
     summary = buf;
     return true;
 }
@@ -1014,7 +1086,8 @@ int64_t loop_extra_qsa_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_int
     return n_core_qsa * (int64_t) la.extra_passes();
 }
 
-std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi) {
+std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi,
+                                          bool bypass) {
     const int64_t I = std::max<int64_t>(qsa_interval, 1);
     if (layer_hi < 0 || layer_hi > n_layers) layer_hi = n_layers;
     if (layer_lo < 0) layer_lo = 0;
@@ -1029,7 +1102,7 @@ std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval
 
     const LoopAdapter& la = g_pub;
     std::vector<LoopStep> out;
-    if (!la.loaded()) {
+    if (!la.loaded() || bypass) {
         out.reserve((size_t) (layer_hi - layer_lo));
         for (int64_t l = layer_lo; l < layer_hi; ++l) {
             LoopStep s;
@@ -1375,6 +1448,15 @@ void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float 
     if (!la.loaded() || omega == 0.0f || n_tok <= 0) return;
     loop_cd_hidden_kernel<<<dim3((unsigned) la.hc, (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         m_cur, m_ref, R_out, omega, (int) la.n_embd, (int) la.hc);
+}
+
+void loop_cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out, const float* omega_per_tok,
+                            int n_tok, void* stream) {
+    const LoopAdapter& la = g_pub;
+    if (!la.loaded() || omega_per_tok == nullptr || n_tok <= 0) return;
+    loop_cd_hidden_per_tok_kernel<<<dim3((unsigned) la.hc, (unsigned) n_tok), 256, 0,
+                                    static_cast<cudaStream_t>(stream)>>>(m_cur, m_ref, R_out, omega_per_tok,
+                                                                         (int) la.n_embd, (int) la.hc);
 }
 
 }  // namespace strata::kernels
