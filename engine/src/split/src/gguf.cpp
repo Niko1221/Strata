@@ -142,12 +142,12 @@ Gguf::Gguf(const std::string& first) {
 // (UD-Q4_K_XL, Q8_0) is not touched at all: the check below is the only difference for it.
 void Gguf::convert_small_tensors() {
     bool mixed = false;
-    for (const auto& kv : tensors_)
-        mixed |=
+    for (const auto& kv : tensors_) {
+        mixed |= kv.second.type == T_IQ2_S || kv.second.type == T_IQ3_XXS || kv.second.type == T_IQ3_S || kv.second.type == T_Q2_0;
 #if FNX_SM75_COMPUTE
-            kv.second.type == T_IQ2_XXS || kv.second.type == T_IQ2_XS ||
+        mixed |= kv.second.type == T_IQ2_XXS || kv.second.type == T_IQ2_XS;
 #endif
-            kv.second.type == T_IQ2_S || kv.second.type == T_IQ3_XXS || kv.second.type == T_IQ3_S || kv.second.type == T_Q2_0;
+    }
     iq_experts_ = mixed;
     if (!mixed) return;
     // #5800: every tensor is converted on its own (its own input, its own output vector), so the conversions run on several threads: one thread took 62 s of
