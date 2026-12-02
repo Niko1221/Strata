@@ -21,11 +21,11 @@ const MIN_SUMMARY_TOKENS = 256;
 const SKIP_PRESSURE_COMPACTION = Symbol('skip pressure compaction');
 
 /**
- * `limits` maps route, then model, to the token count where pressure compaction starts for that model ({ [route]: { [model]: tokens } }, profile.mjs). A summary replaces the
- * range it covers, so what stays after it is the rest of the conversation (system prompt, tools, the newest steps) plus the summary. When that
- * already reaches the limit, compaction cannot get the conversation under it: the next step would start another one, each one a model call that
+ * `limits` maps route, then model, to the token count where pressure compaction starts for that model ({ [route]: { [model]: tokens } }, profile.mjs).
+ * The request's fixed part (system prompt and tool list, the measured total less every conversation message) stays whatever a summary replaces. When it
+ * alone reaches the limit, compaction cannot get the conversation under it: the next step would start another one, each one a model call that
  * reads the conversation and a rewritten history the engine reads again from the start (a 16K window against the ~10.5K tokens of system prompt
- * and tools: every step was a full re-read). That range is left alone; the request that really overflows still has its own recovery
+ * and tools: every step was a full re-read). Pressure compaction is left alone then; the request that really overflows still has its own recovery
  * (`context-overflow`), which this guard never touches.
  */
 export function guardPressureCompaction(compaction, meter, log, limits = null) {
@@ -62,9 +62,16 @@ export function guardPressureCompaction(compaction, meter, log, limits = null) {
     const key = JSON.stringify([config?.provider, config?.model, range.map(node => node.seq)]);
     if (tokens < MIN_PRESSURE_SOURCE_TOKENS || failed.get(session) === key) throw SKIP_PRESSURE_COMPACTION;
     const limit = limits?.[config?.provider]?.[config?.model];
-    if (limit > 0 && Number.isFinite(totalTokens) && totalTokens - tokens + Math.min(tokens, MIN_SUMMARY_TOKENS) >= limit) {
-      log('info', `skipping pressure compaction: the ${totalTokens - tokens} tokens outside this range already reach the ${limit}-token limit, a summary cannot bring the conversation under it`);
-      throw SKIP_PRESSURE_COMPACTION;
+    if (limit > 0 && Number.isFinite(totalTokens)) {
+      // What no summary can remove: the request's fixed part (system prompt and tool list), which is what the measured total holds beyond every
+      // conversation message. (The tokens outside THIS range are not that: they include the newest messages, a huge one among them, which the
+      // meter prices by its characters; a range that looks small beside such a message still has to be summarised to make the room, and the retry
+      // after a refusal depends on it.)
+      const fixed = totalTokens - nodes.reduce((total, node) => total + (Number(node.tokens) || 0), 0);
+      if (fixed > 0 && fixed + MIN_SUMMARY_TOKENS >= limit) {
+        log('info', `skipping pressure compaction: the ${Math.round(fixed)} tokens of instructions and tools already reach the ${limit}-token limit, a summary cannot bring the conversation under it`);
+        throw SKIP_PRESSURE_COMPACTION;
+      }
     }
     try {
       const result = await compactRegion.call(this, start, end, agent, signal);
