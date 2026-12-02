@@ -42,9 +42,18 @@ if(STRATA_BUILD_TESTS)
       strata_clean_p2_test(kq_dots_avx2_test ${_cp2_dir}/kq_dots_avx2_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu/kq_dots_avx2.cpp)
       target_include_directories(kq_dots_avx2_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/quant ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
       target_link_libraries(kq_dots_avx2_test PRIVATE strata_quant)
+      # Fork single-token kernels share helpers and the odd-row fallback with the extracted upstream dots.
+      strata_clean_p2_test(kq_fork_avx2_test ${_cp2_dir}/kq_fork_avx2_test.cpp
+                          ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu/kq_avx2.cpp
+                          ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu/kq_dots_avx2.cpp)
+      target_include_directories(kq_fork_avx2_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
+      target_link_libraries(kq_fork_avx2_test PRIVATE strata_quant)
+      set_tests_properties(kq_fork_avx2_test PROPERTIES TIMEOUT 60)
       if(MSVC)
+        target_compile_options(kq_fork_avx2_test PRIVATE /arch:AVX2)
         set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
       else()
+        target_compile_options(kq_fork_avx2_test PRIVATE -mavx2 -mfma -mf16c)
         set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
       endif()
     endif()
