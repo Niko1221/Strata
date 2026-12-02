@@ -4460,6 +4460,7 @@ class Service:
         self.images = None                                # serve/images.py's ImageGen when the config has "images"
         self.restore_after_load = None                    # a session file an image job saved before it unloaded
         self.stop_ids = end_token_ids(tokenizer)
+        self._hy4_prev = []                    # engine sequences (prompt as sent + reply) of recent Hy4 conversations
         self.hy4 = getattr(engine, "hy4_engine", False) is True      # the Hy4-Flash engine: its end tokens, its tagged texts that stay text in a message
         self.inkling = getattr(engine, "inkling_engine", False) is True   # the Inkling-2-Mini engine: its end tokens & channel tags
         if self.hy4:
@@ -5711,6 +5712,63 @@ class Service:
             self.prompts.forget(ids)
 
 
+    @staticmethod
+    def _hy4_common(a, i, b, j):
+        """How many tokens a[i:] and b[j:] share from the start (compared in blocks)."""
+        n, k = min(len(a) - i, len(b) - j), 0
+        while k < n:
+            step = min(4096, n - k)
+            if a[i + k:i + k + step] == b[j + k:j + k + step]:
+                k += step
+                continue
+            while a[i + k] == b[j + k]:
+                k += 1
+            break
+        return k
+
+    def _hy4_splice_reply(self, ids):
+        """Line `ids` up with each remembered engine sequence (prompt as sent + the reply
+        generated after it); where they part inside a turn that reads the same (whitespace aside) up to the next reply
+        end on both sides, put the remembered tokens back and go on. Returns the version that lines up furthest."""
+        ends = self.stop_ids                     # the tokenizer's eos + Hy4's own reply ends (hy4_kind.end_ids)
+        squash = lambda text: re.sub(r"\s+", "", text)
+        best, best_n, best_k, why = ids, 0, 0, None
+        for seq in reversed(self._hy4_prev):
+            out, i, j, k = list(ids), 0, 0, 0
+            while True:
+                c = self._hy4_common(out, i, seq, j)
+                i, j = i + c, j + c
+                if i >= len(out) or j >= len(seq):
+                    break
+                ei = next((x for x in range(i, len(out)) if out[x] in ends), -1)
+                ej = next((x for x in range(j, len(seq)) if seq[x] in ends), -1)
+                if ei <= i or ej <= j:
+                    break
+                a, b = self.tok.decode(out[i:ei]), self.tok.decode(seq[j:ej])
+                if squash(a) != squash(b):
+                    if i > 0:
+                        p = next((x for x in range(min(len(a), len(b))) if a[x] != b[x]), min(len(a), len(b)))
+                        why = (i, a[max(0, p - 40):p + 40], b[max(0, p - 40):p + 40])
+                    break
+                out[i:ei] = seq[j:ej]
+                k += 1
+                i, j = i + (ej - j), ej
+            if i > best_n:
+                best, best_n, best_k = out, i, k
+        if best_k:
+            print(f"[strata] hy4: {best_k} earlier repl{'y' if best_k == 1 else 'ies'} kept as generated; the prompt "
+                  f"lines up with the engine for {best_n} of {len(best)} tokens", flush=True)
+        if why and os.environ.get("STRATA_DEBUG"):
+            print(f"[strata] hy4: the prompt parts from the nearest remembered conversation at token {why[0]}: "
+                  f"{why[1]!r} vs {why[2]!r}", flush=True)
+        return best
+
+    def _hy4_remember(self, ids, raw_ids):
+        """Remember what the engine holds after a finished reply; it replaces the entry it continues."""
+        seq = list(ids) + list(raw_ids)
+        keep = [e for e in self._hy4_prev if self._hy4_common(seq, 0, e, 0) < len(e) - 2]
+        self._hy4_prev = (keep + [seq])[-6:]
+
     def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
@@ -5737,6 +5795,8 @@ class Service:
                         part["source"] = str(image)
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
+        if self.hy4 and self._hy4_prev and os.environ.get("STRATA_HY4_REPLY_REUSE", "0") == "1":
+            ids = encoded_ids = self._hy4_splice_reply(ids)
         if force and (kwargs.get("enable_thinking", True) is False or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
@@ -6738,6 +6798,8 @@ class Service:
                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
                                       "strata-<model>.json for every request) leaves room to answer", flush=True)
+                            if self.hy4 and raw_ids and not cancel.is_set() and finish != "error":
+                                self._hy4_remember(ids, raw_ids)
                             if os.environ.get("STRATA_DEBUG") and raw_ids:
                                 print(f"[strata] raw: {self.tok.decode(raw_ids)!r}", flush=True)
                                 print(f"[strata] raw ids: {list(raw_ids)}", flush=True)
