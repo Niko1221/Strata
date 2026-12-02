@@ -32343,7 +32343,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1192,
+     "line": 1199,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32409,7 +32409,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 647,
+     "line": 654,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32498,7 +32498,7 @@
    "first_commit": "1ad43851dd",
    "first_date": "2026-12-02",
    "since": null,
-   "last_commit": "1ad43851dd",
+   "last_commit": "418f142af4",
    "last_date": "2026-12-02",
    "status": "research",
    "owner": "L32",
@@ -32514,7 +32514,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 221,
+     "line": 228,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32679,7 +32679,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1744,
+     "line": 1751,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32712,7 +32712,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 783,
+     "line": 790,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32877,13 +32877,13 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 351,
+     "line": 358,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 818,
+     "line": 825,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33450,7 +33450,7 @@
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -33458,14 +33458,14 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "418f142af4",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "418f142af4",
+   "last_date": "2026-12-02",
    "status": "research",
    "owner": "L32",
-   "note": "tier B / C pool regrow after prefill (L32-SMALL): 1 = the activation scratch sized for the prefill chunk is given back to the expert pool for decode and taken again for the next prompt (default off; --regrow on; ids identical)",
+   "note": "tier B / C pool regrow after prefill (L32-SMALL): 1 = on, 0 = off; unset: ON on NVIDIA when the prefill chunk is 2048 or more (the activation scratch of the chunk is given back to the expert pool for decode and taken again for the next prompt; ids identical, RTX 3090: decode +5 % against chunk 2048 without it), OFF on AMD. --regrow on|off overrides.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -33491,11 +33491,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "418f142af4",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "418f142af4",
+   "last_date": "2026-12-02",
    "status": "research",
    "owner": "L32",
    "note": "regrow: megabytes of the prefill scratch kept after the prompt (the decode need); default from the planner (L32-SMALL)",
@@ -33714,7 +33714,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 887,
+     "line": 894,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33846,7 +33846,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 878,
+     "line": 885,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33929,8 +33929,8 @@
    "first_commit": "6f0121af24",
    "first_date": "2026-12-01",
    "since": null,
-   "last_commit": "6f0121af24",
-   "last_date": "2026-12-01",
+   "last_commit": "418f142af4",
+   "last_date": "2026-12-02",
    "status": "research",
    "owner": "L32",
    "note": "prints every device allocation",
