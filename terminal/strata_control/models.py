@@ -363,6 +363,9 @@ def _inkling_build_for_bytes(total_bytes: int, name: str = "") -> str:
     unbound = inkling_family.unbound_build_for_file(name)
     if unbound:
         return unbound
+    cyber = inkling_family.cyber_build_for_file(name)
+    if cyber:
+        return cyber
     for b in inkling_fit.GGUF_ORDER:                    # every GGUF build the engine reads: the offered ones and the quants that are no longer offered
         if b.lower() in low:
             return b

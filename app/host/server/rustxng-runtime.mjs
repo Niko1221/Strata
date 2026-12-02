@@ -8,8 +8,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { findFreePort } from './ports.mjs';
 import { boundedJson } from './web-search-rustxng.mjs';
 
-export const RUSTXNG_VERSION = '0.31.1';
-export const RUSTXNG_SHA256 = 'a509798f040722db4a3df9eebb3551437c69189ed0003bb2a0b62bf749cf6775';
+export const RUSTXNG_VERSION = '0.40.1';
+export const RUSTXNG_SHA256 = 'f8efc3ef5343a9e66d6275da4cff70d4708c2eab35d8e99cf439e2aa48123b86';
+const RUSTXNG_GIT_URLS = new Set([
+  'https://github.com/RustXNG/RustXNG',
+  'https://github.com/sahenjp/RustXNG',
+  'https://gitlab.com/sahenjp/rustxng-mirror',
+]);
 const HERE = dirname(fileURLToPath(import.meta.url));
 export function findRustxng() {
   return [resolve(HERE, '../../harness/rustxng/rustxng.exe'), resolve(HERE, '../../desktop/src-tauri/resources/harness/rustxng/rustxng.exe')].find(existsSync) ?? null;
@@ -41,7 +46,7 @@ export function createRustxngRuntime({ binary = findRustxng(), fetch: fetchImpl 
             const response = await fetchImpl(new URL('config', base), { redirect: 'error', signal: AbortSignal.timeout(1000) });
             if (response.ok) {
               const config = await boundedJson(response);
-              if (config.version === `RustXNG ${RUSTXNG_VERSION}` && Array.isArray(config.engines) && config.brand?.GIT_URL === 'https://github.com/sahenjp/RustXNG') { endpoint = base; return base; }
+              if (config.version === `RustXNG ${RUSTXNG_VERSION}` && Array.isArray(config.engines) && RUSTXNG_GIT_URLS.has(config.brand?.GIT_URL)) { endpoint = base; return base; }
               throw new Error('Unexpected RustXNG service identity.');
             }
             await response.body?.cancel();

@@ -105,6 +105,24 @@ UNBOUND_BUILD_FILES = {name.lower(): build for name, build in (
     ("Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-Q2_K_XL.gguf", "Unbound-v3.1-Q2_K_XL"),
     ("Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-IQ2_S.gguf", "Unbound-v3.1-IQ2_S"),
 )}
+#: sergiogmn's Cyber GGUFs: surgical LoRA splice on layers 4-23 self_attn.o_proj (20 of 704 tensors; AP-Q3_K_XL has 736 tensors), Apache-2.0.
+#: Every download is pinned to commit 927509d8d084d9fd5db8fea347e66c67635c8ce5 (2026-11-29 12:29 UTC). Sizes and SHA-256 come from the
+#: Hugging Face LFS OIDs at that commit; the GGUF headers were read back over HTTP ranges (arch inkling2_loop, 24 physical blocks, loop 6..18 x3).
+#: Its mmproj-F16.gguf is byte-identical to MMPROJ_F16_FILE already pinned in UNSLOTH_GGUF_FILES.
+CYBER_REPO = "sergiogmn/Inkling-2-Mini-Cyber-GGUF"
+CYBER_COMMIT = "927509d8d084d9fd5db8fea347e66c67635c8ce5"
+CYBER_FILES = {
+    "Inkling-2-Mini-Cyber-AP-Q3_K_XL.gguf": (13_638_631_840, "a8dfa12d01129078fce2333a0f476579470680f3c54734e51e6c0ee54e2b157f"),
+    "Inkling-2-Mini-Cyber-IQ4_NL.gguf": (17_627_940_768, "cecf2592f6f6b78be470ca1cb39fa81642e7047fef7a8d50ce70336fab41b8d9"),
+    "Inkling-2-Mini-Cyber-Q6_K.gguf": (24_699_073_600, "d72b15d2f8944bf6a335fd609e0efaa52afaa9161d2ad9e5d7f3657b216f1154"),
+    "Inkling-2-Mini-Cyber-Q8_0.gguf": (27_820_099_264, "cf1bd6b16c1e49663a8275bde63a3f41db9b22c9a4644a3c599918c32ce9b168"),
+}
+CYBER_BUILD_FILES = {name.lower(): build for name, build in (
+    ("Inkling-2-Mini-Cyber-AP-Q3_K_XL.gguf", "Cyber-AP-Q3_K_XL"),
+    ("Inkling-2-Mini-Cyber-IQ4_NL.gguf", "Cyber-IQ4_NL"),
+    ("Inkling-2-Mini-Cyber-Q6_K.gguf", "Cyber-Q6_K"),
+    ("Inkling-2-Mini-Cyber-Q8_0.gguf", "Cyber-Q8_0"),
+)}
 #: What the screens show next to a build's line (Apache-2.0 repositories; the licence text is the repository's own).
 BUILD_CREDIT = {
     "GSQ-RCO-IQ3_S": "GSQ + RCO by IST Austria DASLab, Apache-2.0",
@@ -112,6 +130,10 @@ BUILD_CREDIT = {
     "Unbound-v3.1-IQ3_XXS": "Unbound by nokeepai + GSQ/RCO by IST Austria DASLab, Apache-2.0",
     "Unbound-v3.1-Q2_K_XL": "Unbound by nokeepai + GSQ/RCO by IST Austria DASLab, Apache-2.0",
     "Unbound-v3.1-IQ2_S": "Unbound by nokeepai + GSQ/RCO by IST Austria DASLab, Apache-2.0",
+    "Cyber-AP-Q3_K_XL": "Cyber LoRA splice by sergiogmn + AP-Q3_K_XL, Apache-2.0",
+    "Cyber-IQ4_NL": "Cyber LoRA splice by sergiogmn, Apache-2.0",
+    "Cyber-Q6_K": "Cyber LoRA splice by sergiogmn, Apache-2.0",
+    "Cyber-Q8_0": "Cyber LoRA splice by sergiogmn, Apache-2.0",
     "UD-Q4_K_XL": "Unsloth Dynamic quantization, Apache-2.0",
 }
 
@@ -141,6 +163,7 @@ FILES = {
     VISION_FILE: (636_551_168, "34a176505276729b58744fc9ee40a5005bbff9a590d8e1f7dbe82baf33ef07d5"),
     GSQ_IQ3S_FILE: GSQ_IQ3S_PIN,
     **UNBOUND_FILES,
+    **CYBER_FILES,
     UNSLOTH_OFFERED_FILE: UNSLOTH_OFFERED_PIN,
 }
 #: Files that are no longer downloaded but are still recognised (an install that has them keeps working): the 0.2.22 SQ-20 and Vision, every other Unsloth quant,
@@ -215,6 +238,10 @@ BUILD_ABOUT = {
     "Unbound-v3.1-IQ3_XXS": "Unbound v3.1 hybrid GGUF (10.87 GB): 3-bit under 10 GiB VRAM; DFlash 2 drafter",
     "Unbound-v3.1-Q2_K_XL": "Unbound v3.1 hybrid GGUF (10.07 GB): 12 GiB GPU sweet spot; DFlash 2 drafter",
     "Unbound-v3.1-IQ2_S": "Unbound v3.1 hybrid GGUF (9.28 GB): smallest build for a 12 GiB GPU with long context; DFlash 2 drafter",
+    "Cyber-AP-Q3_K_XL": "Cyber security GGUF (13.64 GB): surgical o_proj splice on AP-Q3_K_XL for 16 GiB GPUs; DFlash 2 drafter",
+    "Cyber-IQ4_NL": "Cyber security GGUF (17.63 GB): surgical o_proj splice at IQ4_NL for 20-24 GiB GPUs or hybrid RAM; DFlash 2 drafter",
+    "Cyber-Q6_K": "Cyber security GGUF (24.70 GB): high-precision Q6_K/Q8_0 experts; DFlash 2 drafter",
+    "Cyber-Q8_0": "Cyber security GGUF (27.82 GB): near-lossless Q8_0 experts for 32+ GiB GPUs or unified memory; DFlash 2 drafter",
     "UD-Q4_K_XL": "Unsloth Dynamic ~4.5-bit GGUF: high-quality GGUF for 16–24 GiB GPUs or hybrid RAM (basic support); DFlash 2 drafter",
 }
 #: The quants Strata 0.2.22 offered that 0.2.23 does not. They are never listed for download; an install that already has one keeps running it and the lists show it
@@ -361,6 +388,7 @@ SOURCE_ENV = "STRATA_INKLING_SOURCE"
 GGUF_SOURCE_ENV = "STRATA_INKLING_GGUF_SOURCE"
 GSQ_SOURCE_ENV = "STRATA_INKLING_GSQ_SOURCE"
 UNBOUND_SOURCE_ENV = "STRATA_INKLING_UNBOUND_SOURCE"
+CYBER_SOURCE_ENV = "STRATA_INKLING_CYBER_SOURCE"
 
 
 def _is_commit(text: str) -> bool:
@@ -446,6 +474,23 @@ def unbound_build_for_file(name: str | os.PathLike | None) -> str | None:
     return UNBOUND_BUILD_FILES.get(Path(str(name or "")).name.lower())
 
 
+def cyber_sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | None = None) -> list[dict]:
+    """Download sources for the sergiogmn Cyber GGUFs: config `inkling_cyber_source`, env STRATA_INKLING_CYBER_SOURCE,
+    STRATA_INKLING_SOURCE (a local mirror of everything), then the pinned sergiogmn commit (CYBER_COMMIT)."""
+    env = os.environ if env is None else env
+    out = _normalise((cfg or {}).get("inkling_cyber_source"))
+    if env.get(CYBER_SOURCE_ENV):
+        out += _normalise(env[CYBER_SOURCE_ENV])
+    if env.get(SOURCE_ENV):
+        out += _normalise(env[SOURCE_ENV])
+    return out + _shipped("cyber_sources", {"kind": "http", "base": hf_base(CYBER_REPO, CYBER_COMMIT)}, shipped)
+
+
+def cyber_build_for_file(name: str | os.PathLike | None) -> str | None:
+    """The catalog build of a published sergiogmn Cyber file, or None. Local files are still accepted as custom Inkling GGUFs."""
+    return CYBER_BUILD_FILES.get(Path(str(name or "")).name.lower())
+
+
 DRAFTER_SOURCE_ENV = "STRATA_INKLING_DRAFTER_SOURCE"
 
 
@@ -473,6 +518,8 @@ def sources_for(name: str, env: dict | None = None, cfg: dict | None = None, shi
         return gsq_sources(env=env, cfg=cfg, shipped=shipped)
     if name in UNBOUND_FILES:
         return unbound_sources(env=env, cfg=cfg, shipped=shipped)
+    if name in CYBER_FILES:
+        return cyber_sources(env=env, cfg=cfg, shipped=shipped)
     if name in UNSLOTH_GGUF_FILES and name != UNSLOTH_OFFERED_FILE:      # a quant that is no longer offered: its 0.2.22 commit (a file that is already there is checked against it)
         return [s if s.get("base") != hf_base(UNSLOTH_REPO, UNSLOTH_COMMIT) else {**s, "base": hf_base(UNSLOTH_REPO, UNSLOTH_OLD_COMMIT)}
                 for s in gguf_sources(env=env, cfg=cfg, shipped=shipped)]

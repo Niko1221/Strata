@@ -26,7 +26,8 @@ from strata_control import inkling_fit as T  # noqa: E402
 import setup  # noqa: E402
 
 UNBOUND = ("Unbound-v3.1-IQ3_S", "Unbound-v3.1-IQ3_XXS", "Unbound-v3.1-Q2_K_XL", "Unbound-v3.1-IQ2_S")
-OFFERED = ("SQ-20", "SQ-15", "SQ-10", "GSQ-RCO-IQ3_S", *UNBOUND, "UD-Q4_K_XL")
+CYBER = ("Cyber-AP-Q3_K_XL", "Cyber-IQ4_NL", "Cyber-Q6_K", "Cyber-Q8_0")
+OFFERED = ("SQ-20", "SQ-15", "SQ-10", "GSQ-RCO-IQ3_S", *UNBOUND, *CYBER, "UD-Q4_K_XL")
 LEGACY = ("UD-Q8_K_XL", "UD-Q4_K_M", "UD-IQ4_XS", "UD-Q3_K_XL", "UD-IQ3_XXS", "UD-Q2_K_XL", "UD-IQ2_XXS", "UD-IQ1_M", "UD-IQ1_S")
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 
@@ -113,7 +114,7 @@ class Pins(unittest.TestCase):
         self.assertEqual(F.pins_for(F.UNSLOTH_OFFERED_FILE), [F.FILES[F.UNSLOTH_OFFERED_FILE], (17_629_759_456, "e62d463c135ffe283df8d94b279a96ca145ac128b52ce854478613045bf4de15")])
 
     def test_only_the_offered_files_are_downloads(self):
-        self.assertEqual(set(F.FILES), {F.SQ20_FILE, "Inkling-2-Mini-SQ-15.strata", "Inkling-2-Mini-SQ-10.strata", F.VISION_FILE, F.GSQ_IQ3S_FILE, *F.UNBOUND_FILES, F.UNSLOTH_OFFERED_FILE})
+        self.assertEqual(set(F.FILES), {F.SQ20_FILE, "Inkling-2-Mini-SQ-15.strata", "Inkling-2-Mini-SQ-10.strata", F.VISION_FILE, F.GSQ_IQ3S_FILE, *F.UNBOUND_FILES, *F.CYBER_FILES, F.UNSLOTH_OFFERED_FILE})
         for b in LEGACY:
             self.assertNotIn(T.BUILDS[b]["file"], F.FILES, b)
             self.assertIn(T.BUILDS[b]["file"], F.LEGACY_FILES, b)                    # but a file an install has is recognised
@@ -190,7 +191,7 @@ class Order(unittest.TestCase):
     def test_the_nine_other_unsloth_quants_are_legacy_and_everything_still_knows_them(self):
         self.assertEqual(T.LEGACY_ORDER, LEGACY)
         self.assertEqual(tuple(setup.INKLING_FAMILIES[F.FAMILY]["legacy_models"]), LEGACY)
-        self.assertEqual(set(T.GGUF_ORDER), {"GSQ-RCO-IQ3_S", *UNBOUND, "UD-Q4_K_XL", *LEGACY})
+        self.assertEqual(set(T.GGUF_ORDER), {"GSQ-RCO-IQ3_S", *UNBOUND, *CYBER, "UD-Q4_K_XL", *LEGACY})
         for b in LEGACY:
             self.assertIn(b, T.BUILDS)
             self.assertFalse(F.is_offered(b))

@@ -30,6 +30,7 @@
 #include "ink_manifest.h"
 #include "ink_vision.h"
 #include "ink_vision_policy.h"
+#include "strata/core/ink_loop_entropy_guard.hpp"
 
 namespace ink2 {
 
@@ -514,6 +515,7 @@ struct ActiveReq {
     std::vector<float> img_embeds;
     std::vector<int32_t> hist;
     std::vector<int32_t> gen_ids;
+    strata::core::InkLoopEntropyGuard loop_guard;
     std::vector<int32_t> cached_prefix;       // tokens currently resident in slot KV
     std::vector<int32_t> prompt_ckpt_prefix;  // prompt-end checkpoint prefix saved before generation (#6627)
     int reused_tokens = 0;                    // prefix tokens reused for this request
@@ -577,6 +579,29 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     int prefill_cap = 0;
     // STRATA_INK_NO_CAND=1: always copy the full logit rows to the host (the old way) instead of the backend's candidate rows.
     bool cand_ok = !(std::getenv("STRATA_INK_NO_CAND") && std::getenv("STRATA_INK_NO_CAND")[0] == '1');
+    // STRATA_INK_LOOP_GUARD=off|auto|strict|elt|key=val,...: opt-in Looped-Transformer entropy-divergence stabilizer (OFF by default).
+    // STRATA_INK_OUTPUT_ORTHO=off|mean|prev|loop: opt-in projective-geometry zero-inner-product projection <v', u> = 0 (OFF by default).
+    strata::core::InkLoopGuardConfig loop_guard_cfg;
+    if (const char* lg_env = std::getenv("STRATA_INK_LOOP_GUARD"); lg_env && *lg_env) {
+        std::string lg_err;
+        if (strata::core::InkLoopGuardConfig::parse(lg_env, loop_guard_cfg, lg_err)) {
+            if (loop_guard_cfg.enabled) {
+                std::fprintf(stderr, "[InkServe] STRATA_INK_LOOP_GUARD ON: h_floor=%.3f h_ceil=%.3f curv_cap=%.3f rep_gamma=%.2f exit_streak=%d\n",
+                             loop_guard_cfg.h_floor, loop_guard_cfg.h_ceil, loop_guard_cfg.curvature_cap,
+                             loop_guard_cfg.rep_gamma, loop_guard_cfg.early_exit_streak);
+            }
+        } else {
+            std::fprintf(stderr, "[InkServe] STRATA_INK_LOOP_GUARD ignored: %s\n", lg_err.c_str());
+        }
+    }
+    if (const char* ortho_env = std::getenv("STRATA_INK_OUTPUT_ORTHO"); ortho_env && *ortho_env) {
+        const auto m = strata::core::InkLoopGuardConfig::parse_ortho_mode(ortho_env);
+        if (m != strata::core::InkOutputOrthoMode::Off) {
+            loop_guard_cfg.ortho_mode = m;
+            loop_guard_cfg.ortho_alpha = 1.0f;
+            std::fprintf(stderr, "[InkServe] STRATA_INK_OUTPUT_ORTHO ON: mode=%s (<v', u> = 0)\n", ortho_env);
+        }
+    }
     if (const char* e = std::getenv("STRATA_INK_PREFILL_CAP"); e && *e) prefill_cap = std::max(0, std::atoi(e));
     else prefill_cap = backend.preferred_prefill_cap_with_decoders();   // 0 on every backend except one that opts in (HIP R9700 / Strix fast mode)
     const bool use_dspark = (cfg.draft_mode != "off") && backend.dspark_ready();   // the backend says whether a drafter runs: DSpark from the model file, or the DFlash 2 sidecar beside it
@@ -1445,10 +1470,28 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 finish_req(rq, "length");
                 continue;
             }
+            if (just_finished_prefill && (loop_guard_cfg.enabled || loop_guard_cfg.ortho_mode != strata::core::InkOutputOrthoMode::Off)) {
+                rq.loop_guard.configure(loop_guard_cfg);
+                rq.loop_guard.reset();
+            }
+            strata::core::InkLoopGuardStepResult lg_res;
+            SampleOpts eff_s = rq.s;
+            if (!just_finished_prefill && rq.loop_guard.enabled() && use_cand) {
+                float* cv = cand.val.data() + static_cast<size_t>(wi) * InkBackend::kInkCandidates;
+                int32_t* ci = cand.idx.data() + static_cast<size_t>(wi) * InkBackend::kInkCandidates;
+                const int K_guard = std::min(std::max(2, rq.s.top_k), std::min(V, InkBackend::kInkCandidates));
+                lg_res = rq.loop_guard.stabilize_candidates(cv, ci, K_guard, rq.s.temperature, rq.s.hold_budget > 0);
+                if (lg_res.action != strata::core::InkLoopGuardAction::None && rq.s.temperature > 0.0f) {
+                    eff_s.temperature = lg_res.effective_temp;
+                }
+            }
             int32_t tok = use_cand
                 ? sample_candidates(cand.val.data() + static_cast<size_t>(wi) * InkBackend::kInkCandidates,
-                                    cand.idx.data() + static_cast<size_t>(wi) * InkBackend::kInkCandidates, V, rq.s, rq.rng)
-                : sample_logits(lg, V, rq.s, rq.hist, rq.rng);
+                                    cand.idx.data() + static_cast<size_t>(wi) * InkBackend::kInkCandidates, V, eff_s, rq.rng)
+                : sample_logits(lg, V, eff_s, rq.hist, rq.rng);
+            if (rq.loop_guard.enabled()) {
+                rq.loop_guard.observe_token(tok);
+            }
             rq.hist.push_back(tok);
             rq.gen_ids.push_back(tok);
             rq.next_tok = tok;
@@ -1456,7 +1499,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
             const bool stop = is_stop_tok(tok);
             const bool hit_len = (rq.generated >= rq.max_new) || (rq.cur_pos + 1 >= eff_max_ctx);
-            const bool hit_hold = (rq.s.hold_budget > 0 && rq.generated >= rq.s.hold_budget && tok != rq.s.hold_token_id);
+            const bool hit_hold = (rq.s.hold_budget > 0 && rq.generated >= rq.s.hold_budget && tok != rq.s.hold_token_id)
+                                  || lg_res.request_early_exit;
             const bool hit_loop = cfg.anti_loop && detect_repetition_loop(rq.gen_ids);
 
             if (rq.is_solo) {

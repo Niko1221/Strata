@@ -353,6 +353,23 @@ strata launch --family inkling-2-mini --model Unbound-v3.1-IQ3_S
 
 Each download is pinned to one commit of the publisher's repository and checked by exact byte size and SHA-256. The optional BF16 image projector (`mmproj-Inkling-2-Mini-BF16.gguf`) has the same bytes as the ISTA-DASLab one already recognised. A DSpark drafter file is also in the repository; Strata does not fetch it, because DFlash 2 is this family's only drafter. **These four files are listed but not quality-qualified:** no generation, long-context or full-window test has been run on them in this release, and the earlier fqoir hybrid needed the llama.cpp path for correct answers. `releaseQualified=false` is unchanged. Credit: *Unbound by nokeepai; GSQ + RCO by IST Austria DASLab; base model by Thinking Machines, Apache-2.0.*
 
+**Cyber GGUFs** ([sergiogmn/Inkling-2-Mini-Cyber-GGUF](https://huggingface.co/sergiogmn/Inkling-2-Mini-Cyber-GGUF), Apache-2.0)
+
+These four builds apply a surgical LoRA splice to layers 4–23 `self_attn.o_proj` (20 tensors) while leaving all 128 MoE experts, embeddings and vision projectors intact (`arch = inkling2_loop`, 24 physical blocks, 3× core loop). Strata lists them in this order:
+
+| Build | File size | Typical hardware | In plain words |
+| --- | ---: | --- | --- |
+| **Cyber-AP-Q3\_K\_XL** | 13.64 GB | 16 GB GPU | AP-Q3\_K\_XL NVFP4+IQ hybrid experts |
+| **Cyber-IQ4\_NL** | 17.63 GB | 20–24 GB GPU or hybrid RAM | 4-bit IQ4\_NL + Q8\_0 experts |
+| **Cyber-Q6\_K** | 24.70 GB | 24–32 GB GPU or unified memory | high-precision Q6\_K + Q8\_0 experts |
+| **Cyber-Q8\_0** | 27.82 GB | 32+ GB GPU or unified memory | near-lossless Q8\_0 experts |
+
+```sh
+strata launch --family inkling-2-mini --model Cyber-AP-Q3_K_XL
+```
+
+Each download is pinned to commit `927509d8d084d9fd5db8fea347e66c67635c8ce5` and checked by exact byte size and SHA-256. Its optional `mmproj-F16.gguf` is byte-identical to the F16 projector already recognised by Strata. **These four files are listed but not quality-qualified:** no download or generation test has been run on them in this release (`releaseQualified=false`). Credit: *Cyber LoRA splice by sergiogmn; base model by Thinking Machines, Apache-2.0.*
+
 **Unsloth Dynamic GGUF** ([unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF), Apache-2.0)
 
 | Build | File size | Typical hardware |

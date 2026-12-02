@@ -1,5 +1,16 @@
 # Hakua Windows release qualification
 
+## 0.8.15 Windows candidate
+
+0.8.15 adds four changes on top of 0.8.14:
+
+1. **Cyber GGUF catalog integration**: adds all four `sergiogmn/Inkling-2-Mini-Cyber-GGUF` builds (`Cyber-AP-Q3_K_XL`, `Cyber-IQ4_NL`, `Cyber-Q6_K`, `Cyber-Q8_0`, pinned to commit `927509d8d084d9fd5db8fea347e66c67635c8ce5` with exact LFS sizes, SHA-256 digests and HTTP-range GGUF v3 header planner metrics; `arch = inkling2_loop`, 24 physical blocks, 3× core loop) alongside the four `Abiray/Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-GGUF` builds.
+2. **Opt-in Looped-Transformer thinking-loop entropy divergence guard (`STRATA_INK_LOOP_GUARD`)**: header-only, zero-allocation C++20 controller (`engine/include/strata/core/ink_loop_entropy_guard.hpp`) wired into `engine/src/inkling2/ink_serve.h`. Grounded in `zapabob/elastic-looped-transformer` (normalized entropy floor, top-2 margin and second-order discrete entropy curvature $\Delta^2 H$) with Lyapunov contractive feedback and a 256-token fixed-ring 4-gram cycle detector. Defaults to `off` (byte-identical default path); when enabled, skips prefill (`0.0%` prefill overhead), runs in top-$K$ ($K \le 128$) candidate space (`1.025 µs/token` measured with MSVC `/std:c++20 /O2 /W4`, 0 warnings), leaves normal contractive tokens untouched (`0.0 KL`), and breaks low-entropy repetition cycles or high-entropy chaotic drift.
+3. **SakanaAI ShinkaEvolve-inspired multi-island Pareto optimizer (`tools/evolution/inkling_loop_evolve.py`)**: jointly tunes `InkLoopGuardConfig` and Inkling2 throughput knobs (`STRATA_INK_TAIL_SKIP` pass-2 router tail-skip + stage transfer batching) with strict train/holdout separation (`engine_kind = "shinka_inspired_builtin"`, `auto_adopted_into_default_inference = False`). Holdout-certified receipt (`_docs/2026-12-02_inkling-loop-evolve-receipt.json`) achieved `0.9512 → 0.9697` fitness, `0.000000` normal false-intervention rate, and `0.0%` prefill overhead.
+4. **RustXNG from GitLab (`sahenjp/rustxng-mirror`) for AI agent web search**: upgrades bundled RustXNG and configures Strata's AI agent search provider to use the local verified RustXNG loopback server.
+
+No 13–28 GB Cyber GGUF weight download or live GPU generation measurement was run for this release; `releaseQualified=false` remains, and the 0.8.13 GPU measurements below remain historical and were not repeated for 0.8.15.
+
 ## 0.8.14 Windows candidate
 
 0.8.14 adds two host-side changes on top of the 0.8.13 engine: the four Abiray Unbound v3.1 GSQ-RCO GGUFs are now catalog builds of Inkling-2-Mini (pinned to commit `ec6c4d96f7c95951520558c7589ddf89df061d1f`, each checked by exact size and SHA-256 from the repository's LFS metadata), and a foreground Inkling launch accepts `--gpu-roles` to reserve a game card or split the model across up to four NVIDIA cards by physical GPU UUID. The local launcher reports the resolved `CUDA_VISIBLE_DEVICES` in its plan, and the host's GPU-busy check now reads every card instead of only the primary one.

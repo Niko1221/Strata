@@ -1,0 +1,102 @@
+{
+  "engine_kind": "shinka_inspired_builtin",
+  "auto_adopted_into_default_inference": false,
+  "generations": 32,
+  "num_islands": 3,
+  "seed": 20261202,
+  "elapsed_ms": 247.77,
+  "baseline": {
+    "genome": {
+      "h_floor": 0.08,
+      "h_ceil": 0.82,
+      "curvature_cap": 0.28,
+      "margin_floor": 0.88,
+      "kp_collapse": 0.85,
+      "kd_drift": 1.15,
+      "kc_curv": 0.65,
+      "rep_gamma": 2.25,
+      "drift_window": 3,
+      "early_exit_streak": 6,
+      "tail_thr": 0.06,
+      "tail_rank": 7,
+      "stage_ranges": 16,
+      "stage_batch": true
+    },
+    "train": {
+      "normal_kl": 0.00075,
+      "false_intervention_rate": 0.0,
+      "collapse_recovery_rate": 1.0,
+      "drift_suppression_rate": 1.0,
+      "tokens_saved_ratio": 0.875,
+      "effective_toks_gain_pct": 19.045,
+      "prefill_overhead_pct": 0.0,
+      "decode_overhead_us": 0.9,
+      "composite_fitness": 0.95118,
+      "hard_gates_passed": true
+    },
+    "holdout": {
+      "normal_kl": 0.00075,
+      "false_intervention_rate": 0.0,
+      "collapse_recovery_rate": 1.0,
+      "drift_suppression_rate": 1.0,
+      "tokens_saved_ratio": 0.875,
+      "effective_toks_gain_pct": 19.045,
+      "prefill_overhead_pct": 0.0,
+      "decode_overhead_us": 0.9,
+      "composite_fitness": 0.95118,
+      "hard_gates_passed": true
+    }
+  },
+  "winner": {
+    "genome": {
+      "h_floor": 0.08,
+      "h_ceil": 0.82,
+      "curvature_cap": 0.28,
+      "margin_floor": 0.88,
+      "kp_collapse": 0.85,
+      "kd_drift": 1.15,
+      "kc_curv": 0.65,
+      "rep_gamma": 2.0314,
+      "drift_window": 4,
+      "early_exit_streak": 3,
+      "tail_thr": 0.0711,
+      "tail_rank": 7,
+      "stage_ranges": 16,
+      "stage_batch": true
+    },
+    "loop_guard_spec": "h_floor=0.0800,h_ceil=0.8200,curv_cap=0.2800,margin=0.8800,kp=0.8500,kd=1.1500,kc=0.6500,rep_gamma=2.0314,drift_win=4,exit_streak=3,early_exit=1",
+    "tail_skip_spec": "thr=0.0711,rank=7,visits=30-41,cap=0,renorm=0",
+    "train": {
+      "normal_kl": 0.000889,
+      "false_intervention_rate": 0.0,
+      "collapse_recovery_rate": 1.0,
+      "drift_suppression_rate": 1.0,
+      "tokens_saved_ratio": 0.9375,
+      "effective_toks_gain_pct": 20.558,
+      "prefill_overhead_pct": 0.0,
+      "decode_overhead_us": 0.9,
+      "composite_fitness": 0.969734,
+      "hard_gates_passed": true
+    },
+    "holdout": {
+      "normal_kl": 0.000889,
+      "false_intervention_rate": 0.0,
+      "collapse_recovery_rate": 1.0,
+      "drift_suppression_rate": 1.0,
+      "tokens_saved_ratio": 0.9375,
+      "effective_toks_gain_pct": 20.558,
+      "prefill_overhead_pct": 0.0,
+      "decode_overhead_us": 0.9,
+      "composite_fitness": 0.969734,
+      "hard_gates_passed": true
+    }
+  },
+  "holdout_certified": true,
+  "bandit_pulls": {
+    "perturb_entropy_bounds": 17,
+    "perturb_lyapunov_gains": 16,
+    "perturb_damping": 26,
+    "perturb_speed_knobs": 26,
+    "crossover_elite": 16
+  }
+}

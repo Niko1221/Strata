@@ -89,6 +89,12 @@ BUILDS = {
     "Unbound-v3.1-IQ3_XXS": {"file": "Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-IQ3_XXS.gguf", "footprint_gb": 10.87, "dense_gb": 2.45, "dense_gb_q8": 1.60, "bodies_gb": 8.76, "file_gb": 10.87, "format": "gguf", "expert_elems_e9": {"IQ1_S": 2.038, "IQ2_S": 4.077, "IQ2_XS": 4.077, "IQ2_XXS": 4.077, "IQ3_S": 0.679, "IQ3_XXS": 1.359, "IQ4_NL": 6.115, "Q2_0": 2.038}},
     "Unbound-v3.1-Q2_K_XL": {"file": "Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-Q2_K_XL.gguf", "footprint_gb": 10.07, "dense_gb": 2.45, "dense_gb_q8": 1.60, "bodies_gb": 7.96, "file_gb": 10.07, "format": "gguf", "expert_elems_e9": {"IQ1_M": 1.359, "IQ1_S": 3.397, "IQ2_S": 5.436, "IQ2_XS": 2.038, "IQ2_XXS": 3.397, "IQ3_XXS": 0.679, "IQ4_NL": 4.417, "Q2_0": 3.737}},
     "Unbound-v3.1-IQ2_S": {"file": "Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-IQ2_S.gguf", "footprint_gb": 9.28, "dense_gb": 2.45, "dense_gb_q8": 1.60, "bodies_gb": 7.24, "file_gb": 9.28, "format": "gguf", "expert_elems_e9": {"IQ1_M": 2.038, "IQ1_S": 4.756, "IQ2_S": 2.038, "IQ2_XS": 4.077, "IQ2_XXS": 3.397, "IQ4_NL": 3.058, "Q2_0": 5.096}},
+    # sergiogmn's Cyber GGUFs: surgical LoRA splice on layers 4-23 self_attn.o_proj (20 of 704 tensors; AP-Q3_K_XL has 736 tensors with NVFP4 experts).
+    # bodies_gb / expert_elems_e9 are read from the GGUF headers at CYBER_COMMIT (arch inkling2_loop, 24 physical blocks, loop 6..18 x3).
+    "Cyber-AP-Q3_K_XL": {"file": "Inkling-2-Mini-Cyber-AP-Q3_K_XL.gguf", "footprint_gb": 13.64, "dense_gb": 2.45, "dense_gb_q8": 1.60, "bodies_gb": 12.20, "file_gb": 13.64, "format": "gguf", "expert_elems_e9": {"IQ2_S": 2.038, "IQ2_XS": 0.679, "IQ3_S": 1.359, "IQ3_XXS": 3.397, "IQ4_NL": 1.359, "NVFP4": 14.948, "Q3_K": 0.679}},
+    "Cyber-IQ4_NL": {"file": "Inkling-2-Mini-Cyber-IQ4_NL.gguf", "footprint_gb": 17.63, "dense_gb": 2.45, "dense_gb_q8": 1.60, "bodies_gb": 15.80, "file_gb": 17.63, "format": "gguf", "expert_elems_e9": {"IQ4_NL": 20.384, "Q8_0": 4.077}},
+    "Cyber-Q6_K": {"file": "Inkling-2-Mini-Cyber-Q6_K.gguf", "footprint_gb": 24.70, "dense_gb": 2.45, "dense_gb_q8": 1.60, "bodies_gb": 22.86, "file_gb": 24.70, "format": "gguf", "expert_elems_e9": {"Q6_K": 12.910, "Q8_0": 11.551}},
+    "Cyber-Q8_0": {"file": "Inkling-2-Mini-Cyber-Q8_0.gguf", "footprint_gb": 27.82, "dense_gb": 2.45, "dense_gb_q8": 1.60, "bodies_gb": 25.99, "file_gb": 27.82, "format": "gguf", "expert_elems_e9": {"Q8_0": 24.461}},
     "UD-Q8_K_XL": {"file": "Inkling-2-Mini-UD-Q8_K_XL.gguf", "footprint_gb": 22.87, "dense_gb": 2.45, "dense_gb_q8": 1.60, "bodies_gb": 19.62, "file_gb": 22.87, "format": "gguf", "expert_elems_e9": {"BF16": 4.077, "NVFP4": 20.384}},
     "UD-Q4_K_XL": {"file": "Inkling-2-Mini-UD-Q4_K_XL.gguf", "footprint_gb": 17.63, "dense_gb": 2.45, "dense_gb_q8": 1.60, "bodies_gb": 15.80, "file_gb": 17.63, "format": "gguf", "expert_elems_e9": {"NVFP4": 20.384, "Q8_0": 4.077}},
     "UD-Q4_K_M": {"file": "Inkling-2-Mini-UD-Q4_K_M.gguf", "footprint_gb": 16.61, "dense_gb": 2.45, "dense_gb_q8": 1.60, "bodies_gb": 14.78, "file_gb": 16.61, "format": "gguf", "expert_elems_e9": {"NVFP4": 20.384, "Q5_K": 2.718, "Q8_0": 1.359}},
@@ -103,8 +109,13 @@ BUILDS = {
 STRATA_ORDER = ("SQ-20", "SQ-15", "SQ-10")       # primary recommended native .strata builds, best quality first
 #: The 0.2.23 lineup (owner decision 2026-11-26): the three Strata packs, then GSQ-RCO IQ3_S (ISTA-DASLab), then Unsloth's UD-Q4_K_XL. This is the order of every list: setup,
 #: the launcher, the app. Nothing else is offered.
-# The Abiray v3.1 hybrids sit with the other GSQ-RCO GGUFs, before Unsloth's UD-Q4_K_XL. Never reorder the three Strata packs.
-OFFERED_GGUF_ORDER = ("GSQ-RCO-IQ3_S", "Unbound-v3.1-IQ3_S", "Unbound-v3.1-IQ3_XXS", "Unbound-v3.1-Q2_K_XL", "Unbound-v3.1-IQ2_S", "UD-Q4_K_XL")
+# The Abiray v3.1 hybrids and sergiogmn Cyber GGUFs sit with the other community GGUFs, before Unsloth's UD-Q4_K_XL. Never reorder the three Strata packs.
+OFFERED_GGUF_ORDER = (
+    "GSQ-RCO-IQ3_S",
+    "Unbound-v3.1-IQ3_S", "Unbound-v3.1-IQ3_XXS", "Unbound-v3.1-Q2_K_XL", "Unbound-v3.1-IQ2_S",
+    "Cyber-AP-Q3_K_XL", "Cyber-IQ4_NL", "Cyber-Q6_K", "Cyber-Q8_0",
+    "UD-Q4_K_XL",
+)
 #: The other nine Unsloth quants that 0.2.22 offered. They stay in BUILDS (an install that already has one keeps running it: `base support`) but are never offered, listed for
 #: download, or recommended; the lists show one only when it is installed, as "no longer offered".
 LEGACY_UNSLOTH_ORDER = (
