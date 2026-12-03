@@ -591,6 +591,33 @@ kernel void mla_qabs(device const float* q [[buffer(0)]], device const ushort* w
     for (int d = 0; d < L32_NOPE; ++d) acc += qs[d] * bf16f_(wk[((ulong)h * L32_NOPE + d) * L32_KVL + k]);
     qabs[(ulong)th * L32_KVL + k] = acc;
 }
+// the same for decode / verify rows (N <= 4): one simdgroup per (row x head, tile of 128 latent dims), 4 consecutive latent dims per lane (one 8-byte load per weight row), the weight loads of 8 rows in flight;
+// every output dimension keeps its own sequential sum over the 128 nope dims: bit-identical.  grid (N*H, KVL/128), 32 threads
+kernel void mla_qabs_d(device const float* q [[buffer(0)]], device const ushort* wk [[buffer(1)]], device float* qabs [[buffer(2)]],
+                       device const int* d_pos0 [[buffer(3)]], constant int& absmin [[buffer(4)]], constant int& Nq [[buffer(5)]],
+                       uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    if (*d_pos0 + Nq <= absmin) return;
+    const int th = int(gid.x), h = th % L32_H;
+    threadgroup float qs[L32_NOPE];
+    for (int d = int(tid); d < L32_NOPE; d += 32) qs[d] = q[(ulong)th * (L32_NOPE + L32_ROPE) + d];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int k = int(gid.y) * 128 + int(tid) * 4;
+    float4 acc = float4(0.0f);
+    for (int d0 = 0; d0 < L32_NOPE; d0 += 8) {
+        ushort4 w[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) w[u] = *(device const ushort4*)(wk + ((ulong)h * L32_NOPE + d0 + u) * L32_KVL + k);
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const float qv = qs[d0 + u];
+            acc.x += qv * bf16f_(w[u].x);
+            acc.y += qv * bf16f_(w[u].y);
+            acc.z += qv * bf16f_(w[u].z);
+            acc.w += qv * bf16f_(w[u].w);
+        }
+    }
+    *(device float4*)(qabs + (ulong)th * L32_KVL + k) = acc;
+}
 // combine the splits: ctx[th][k] = sum_s acc_s[k] e^(m_s - M) / sum_s l_s e^(m_s - M).  grid N*H, 256 threads
 kernel void mla_attn_combine(device const float* part [[buffer(0)]], device float* ctx [[buffer(1)]], constant int& S [[buffer(2)]], device const int* d_pos0 [[buffer(3)]],
                              constant int& reg_lo [[buffer(4)]], constant int& reg_hi [[buffer(5)]], constant int& kc [[buffer(6)]], uint th [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
