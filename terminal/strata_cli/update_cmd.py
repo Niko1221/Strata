@@ -63,6 +63,7 @@ def add_parsers(sp, components_sp) -> list:
     update.add_argument("--app", action="store_true", help="also download and verify the desktop app's installer")
     update.add_argument("--app-version", default=None, help=f"the installed app's version (default: ${ENV_APP_VERSION})")
     update.add_argument("--no-engine", action="store_true")
+    update.add_argument("--want-engine", action="store_true", help="the Strata engine is wanted even on a PC that has only a model shape's engine (a Qwen launch passes this)")
     update.add_argument("--no-control", action="store_true")
     update.add_argument("--yes", action="store_true", help="ask nothing (a script); a loaded model is not stopped by this alone, see --stop-model")
     update.add_argument("--stop-model", action="store_true", help="let the update stop a loaded model first (the script's yes to the question a terminal asks)")
@@ -73,6 +74,7 @@ def add_parsers(sp, components_sp) -> list:
     comp_update.add_argument("--app", action="store_true")
     comp_update.add_argument("--app-version", default=None)
     comp_update.add_argument("--no-engine", action="store_true")
+    comp_update.add_argument("--want-engine", action="store_true", help="the Strata engine is wanted even on a PC that has only a model shape's engine (a Qwen launch passes this)")
     comp_update.add_argument("--no-control", action="store_true")
     comp_update.add_argument("--yes", action="store_true", help="ask nothing (a script); a loaded model is not stopped by this alone, see --stop-model")
     comp_update.add_argument("--stop-model", action="store_true", help="let the update stop a loaded model first (the script's yes to the question a terminal asks)")
@@ -365,7 +367,7 @@ def run(a) -> int:
         if signing.extra_keys_in_effect() and not machine:
             print(f"note: trusting the extra keys in {os.environ.get(signing.ENV_EXTRA_KEYS)} (a test setup)", file=sys.stderr)
         if a.check:
-            report = updater.check(ctx)
+            report = updater.check(ctx, want_engine=bool(getattr(a, "want_engine", False)))
             if machine:
                 print(json.dumps({"schema_version": 1, "ok": True, **report}, ensure_ascii=False))
             else:
@@ -375,7 +377,8 @@ def run(a) -> int:
             print(f"Strata update ({ctx.source})")
         from strata_control import engine_update
         out = engine_update.update_with_models(ctx, _gate_for(a, ctx, machine), show=None if machine else _show_results,
-                                               engine=not a.no_engine, control=not a.no_control, app=a.app)
+                                               engine=not a.no_engine, control=not a.no_control, app=a.app,
+                                               want_engine=bool(getattr(a, "want_engine", False)))
         if machine:
             print(json.dumps({"schema_version": 1, "ok": out["exit_code"] == 0, **out}, ensure_ascii=False))
         elif out["exit_code"] == engine_update.EXIT_NOT_RESTARTED:

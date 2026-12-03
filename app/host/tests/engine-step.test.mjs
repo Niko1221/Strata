@@ -150,3 +150,15 @@ test('a first engine keeps the plain download words', async () => {
   assert.ok(messages.includes('Downloading the engine for this PC…'));
   assert.ok(!messages.some(m => /Updating the engine from/.test(m)));
 });
+
+test('rc1 fix #8: the step runs for a Qwen model, so it asks for the Strata engine in the check and in the update (an Inkling-only PC would otherwise answer not-used)', async () => {
+  const asked = [];
+  const c = {
+    async engine() { return { usable: false }; },
+    async updateCheck(options = {}) { asked.push(['check', options.wantEngine === true]); return offer(); },
+    async update(options) { asked.push(['update', options.wantEngine === true]); return updated; },
+  };
+  const part = await createEngineStep({ control: c }).run();
+  assert.equal(part.state, 'done');
+  assert.deepEqual(asked, [['check', true], ['update', true]]);
+});

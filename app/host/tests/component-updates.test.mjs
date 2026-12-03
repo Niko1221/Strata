@@ -465,3 +465,20 @@ test('the app updater and the host never reach the network by themselves: only c
   await updater.check();
   assert.equal(calls.length, 1);
 });
+
+test('rc1 fix #8: --want-engine goes to Control; an older Control that rejects it (argparse exit 2) is called again without it, once, for the check and for the update', async () => {
+  const control = { dir: '/c', python: '/c/python/python3', cli: '/c/strata.py' };
+  const seen = [];
+  const refuse = args => ({ code: 2, json: null, text: '', stderr: 'strata.py update: error: unrecognized arguments: --want-engine' });
+  const old = createControl({ control, run: async args => { seen.push(args.slice()); return args.includes('--want-engine') ? refuse(args) : { code: 0, json: { ok: true, engine: { status: 'install' }, results: [{ component: 'engine', status: 'updated' }] }, text: '', stderr: '' }; } });
+  const checked = await old.updateCheck({ feed: null, appVersion: null, wantEngine: true });
+  assert.equal(checked.ok, true);
+  const done = await old.update({ feed: null, engine: true, control: false, wantEngine: true });
+  assert.equal(done.ok, true);
+  assert.deepEqual(seen.map(a => a.includes('--want-engine')), [true, false, true, false], 'each call tried with the flag, then once without');
+  const fresh = [];
+  const current = createControl({ control, run: async args => { fresh.push(args.slice()); return { code: 0, json: { ok: true, results: [] }, text: '', stderr: '' }; } });
+  await current.update({ feed: null, engine: true, control: false, wantEngine: true });
+  await current.update({ feed: null, engine: true, control: false });
+  assert.deepEqual(fresh.map(a => a.includes('--want-engine')), [true, false], 'a Control that knows the flag is called once, and a plain update never carries it');
+});
