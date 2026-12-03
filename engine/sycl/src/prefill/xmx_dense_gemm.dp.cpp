@@ -254,7 +254,7 @@ class k_pk_f16; class k_pk_bf16;
 // the VNNI-2 packed B operand (a dword = two consecutive K of one column), so there is no repacking at all. Out-of-range rows and columns
 // read as zero and out-of-range stores are dropped by the block unit. K % 16 == 0, 64-byte aligned bases, pitches multiple of 16 bytes.
 #ifndef STRATA_ES_MT
-#define STRATA_ES_MT 4
+#define STRATA_ES_MT 2
 #endif
 #ifndef STRATA_ES_NT
 #define STRATA_ES_NT 2
@@ -392,8 +392,8 @@ bool gemm_tn(sycl::queue& q, Elem e, const uint16_t* W, int64_t lda, const uint1
     const bool xmx_ok = false;
 #endif
 #ifdef STRATA_XMX_SG16
-    // opt-in until it has run in the engine (bench numbers pending): STRATA_DENSE_GEMM_ESIMD=1
-    static const bool es_on = [] { const char* v = std::getenv("STRATA_DENSE_GEMM_ESIMD"); return v && v[0] == '1'; }();
+    // the ESIMD kernel (about 70 TFLOP/s against 31 for the SLM one in the standalone bench); STRATA_DENSE_GEMM_ESIMD=0 turns it off
+    static const bool es_on = [] { const char* v = std::getenv("STRATA_DENSE_GEMM_ESIMD"); return !(v && v[0] == '0'); }();
     if (xmx_ok && es_on && T >= 32 && K % 16 == 0 && ldy % 4 == 0 && (reinterpret_cast<uintptr_t>(W) & 63u) == 0 &&
         (reinterpret_cast<uintptr_t>(X) & 63u) == 0 && (reinterpret_cast<uintptr_t>(Y) & 63u) == 0 && N >= 16) {
         if (e == Elem::f16) launch_esimd<false, k_es_f16>(q, W, (int) lda, X, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
