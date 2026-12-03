@@ -534,7 +534,7 @@ int bench(bool quick, const std::string& only) {
 int main(int argc, char** argv) {
     ggml_cpu_init();
     if (GGML_TYPE_COUNT <= 146) {
-        std::fprintf(stderr, "this ggml has no trellis types (build with STRATA_GGML_DIR = the agention llama.cpp fork): skipped\n");
+        std::fprintf(stderr, "this ggml has no trellis types (build with STRATA_ORACLE_GGML_DIR = the agention llama.cpp fork): skipped\n");
         return 77;   // ctest SKIP_RETURN_CODE: a plain ggml is not a failure (#3358)
     }
     if (argc >= 2 && std::strcmp(argv[1], "--bench") == 0) {   // --bench [--quick] [--only <kernel name part>]

@@ -701,6 +701,7 @@ def _start_once(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
         procs.end_leftovers(profile=name)               # a server or engine a lost owner left behind (verified one by one)
         if _read_state(name) is not None:
             _recover_stale(name, wait=wait)
+        _rotate_log(log_path)
         descriptor = os.open(log_path, flags, 0o600)
         with os.fdopen(descriptor, "ab") as stream:
             command = [sys.executable, "-m", "strata_control.runtime", "--host", name,
@@ -728,6 +729,19 @@ def _start_once(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
     if wait == 0:
         return {"ok": True, "profile": name, "state": "starting", "plan": plan}
     return _await_start(name, wait, on_status)
+
+
+MAX_LOG_BYTES = 10 * 1024 * 1024
+
+
+def _rotate_log(path: Path, max_bytes: int = MAX_LOG_BYTES) -> None:
+    """Rotate `<log>` to `<log>.1` (overwriting `<log>.1`) when its size exceeds `max_bytes` (10 MB), bounding logs to <= 20 MB."""
+    try:
+        st = path.lstat()
+        if not path.is_symlink() and st.st_size > max_bytes:
+            os.replace(path, path.with_name(path.name + ".1"))
+    except OSError:
+        pass
 
 
 def _await_start(name: str, wait: float, on_status=None) -> dict:
@@ -1045,6 +1059,7 @@ class Host:
             flags |= os.O_NOFOLLOW
         log = self.state_path.parent / f"{self.name}.server.log"
         self._mark_child("launching")
+        _rotate_log(log)
         descriptor = os.open(log, flags, 0o600)
         # POSIX: an inherited pipe with one writer (this host). Windows: the server's standard input is that pipe.
         reader, writer = (None, None) if WINDOWS else os.pipe()
