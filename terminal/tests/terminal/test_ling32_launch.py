@@ -582,13 +582,14 @@ class FamilyData(unittest.TestCase):
     def test_intel_cards_get_the_chunk_of_their_class_and_no_cuda_tuning_flags(self):
         # L32-SYCL: the 20 to 44 GiB class (the 32 GB B70) 2048 like everywhere, the 8 to 16 GiB cards (A750, B580) 1024 (the CUDA rule gives them 256: pool slots), no --tc / --graph / --mla-kernel
         self.assertEqual([ling32_fit.chunk_for(g, backend="sycl") for g in (8, 12, 15.9, 19.9, 20, 31.16, 43.9, 44, 96)], [1024, 1024, 1024, 1024, 2048, 2048, 2048, 1024, 1024])
-        self.assertEqual([ling32_fit.chunk_for(g) for g in (8, 12, 15.9)], [256, 2048, 2048])              # NVIDIA: the 12 GB class (11.5 GiB and up) and the 16 GB class take 2048 with the pool regrow
+        self.assertEqual([ling32_fit.chunk_for(g) for g in (8, 12, 15.9)], [2048, 2048, 2048])              # NVIDIA: the 12 GB class (11.5 GiB and up) and the 16 GB class take 2048 with the pool regrow
         self.assertEqual([ling32_fit.chunk_for(g, backend="hip") for g in (8, 15.9, 23.5, 26.9, 27, 31.9, 43.9, 47.5)], [256, 1024, 1024, 1024, 2048, 2048, 2048, 1024])      # AMD: no 2048 below the 32 GB class (no pool regrow on a Radeon yet)
         self.assertEqual(ling32_fit.plan(23.5, 64.0, backend="hip")["chunk"], 1024)
         self.assertEqual(ling32_fit.plan(23.5, 64.0)["chunk"], 2048)
         self.assertEqual(ling32_fit.plan(8.0, 32.0, backend="sycl")["chunk"], 1024)
         self.assertEqual(ling32_fit.plan(31.16, 64.0, backend="sycl")["chunk"], 2048)
-        self.assertEqual(ling32_fit.plan(8.0, 32.0)["chunk"], 256)
+        self.assertEqual(ling32_fit.plan(8.0, 32.0)["chunk"], 2048)          # the 8 GB class: 2048 since the loader-reserve fix (03006f62ed)
+        self.assertEqual(ling32_fit.plan(5.9, 32.0)["chunk"], 256)
         from strata_cli.launch import adopt
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             td = Path(td)

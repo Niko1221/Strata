@@ -315,9 +315,20 @@ def describe(p: dict) -> str:
 #: after the desktop took its share, so each class starts well below its name: 14 GiB and up is a 16 GB card, 20 and up a 24 GB card, 27 and up a 32 GB card, 44 and up a 48 GB card.  No card is made in between.
 CLASS_12_GIB = 11.5      # a real 12 GB card (3060 12G, 4070, 5070, 3080 12G: 11.6 to 12.0 GiB); the 11 GB cards (2080 Ti, 1080 Ti) and the 10 GB 3080 stay below it
 CLASS_16_GIB = 14.0
+CLASS_8_GIB = 7.5       # a real 8 GB card (3060 Ti, 3070, 4060: 7.6 to 8.0 GiB; the 6 GB cards stay below it).  The 8 GB class takes 2048 since L32-SMALL's loader-reserve fix (f-ling32-int 03006f62ed; the 3060 Ti 8 GB, tier C on Linux: prefill 1.2 to 2.0x, no OOM)
+WINDOWS_TIER_C_CHUNK = 256   # the 8 and 12 GB classes on Windows in tier C (the plan made with the engine's half-RAM pin cap): the chunk the launcher passes there.  ONE constant: GUI-LING's owner-PC 5070 runs (33,784 tokens: 256 -> 407 s, 2048 -> 620 s, 4096 -> about 170 s) decide it
+CLASS_8_TOP_GIB = 9.0   # the 9 and 10 GB cards are between the measured classes and keep 256
 CLASS_24_GIB = 20.0
 CLASS_32_GIB = 27.0
 CLASS_48_GIB = 44.0
+
+
+def small_card_class(vram_gib: float | None, card_gib: float | None = None, backend: str | None = None) -> bool:
+    """A real 8 GB (CLASS_8_GIB up to CLASS_8_TOP_GIB) or 12 GB (CLASS_12_GIB up to the 16 GB class) NVIDIA card, by the card's own size, else the memory free: the classes whose chunk depends on the plan's tier on Windows."""
+    if str(backend or "").lower() in ("hip", "sycl", "metal"):
+        return False
+    size = max(float(vram_gib or 0.0), float(card_gib or 0.0))
+    return CLASS_12_GIB <= size < CLASS_16_GIB or CLASS_8_GIB <= size < CLASS_8_TOP_GIB
 
 
 def chunk_for(vram_gib: float | None, unified: bool = False, backend: str | None = None, card_gib: float | None = None) -> int:
@@ -329,7 +340,7 @@ def chunk_for(vram_gib: float | None, unified: bool = False, backend: str | None
     24 % faster than 1024 and a 4K prompt 8 % faster for 0.7 / 2.6 % less decode, 4096 adds only 11 % more for 8 % less decode; a 120K prompt at 2048 ran through with no allocation failure (the lazy
     KV gives pool slots back as it grows).  The pool regrow (f-ling32-int 9d71124e4c: on NVIDIA wherever the chunk is 2048 or more, it gives the bigger chunk's scratch back to the pool after the prefill) took away the decode cost: on an RTX 3090
     24 GB decode +3.4 % and prefill +13 / +15 % at 4K / 16K, on an RTX A4000 16 GB prefill +21 / +18 % with decode flat (L32-SMALL, greedy ids identical).  L32-SMALL then measured the 12 GB class with the regrow: an RTX 5070 on PCIe 5.0 prefill 4K / 16K / 32K 595 / 583 / 493 tok/s at chunk 256 against 915 / 1237 / 1134 at 2048, decode 38.8 against 39.4; the same card on
-    PCIe 4.0 x4 (tier C) 187 / 335 / 350 against 284 / 669 / 777, decode 10.9 against 11.0.  So on NVIDIA: the 8 / 10 / 11 GB classes 256, the 12 GB class (11.5 GiB and up) and the 16 GB
+    PCIe 4.0 x4 (tier C) 187 / 335 / 350 against 284 / 669 / 777, decode 10.9 against 11.0.  So on NVIDIA: the 6 GB and the 9 / 10 / 11 GB cards 256, the 8 GB class 2048 since L32-SMALL's loader-reserve fix (03006f62ed) and the 12 GB class 2048 (both 256 only on Windows in tier C, where the plan is made with the engine's half-RAM pin cap: the owner's 5070, 33,784 tokens, 83 tok/s at 256 against 54.5 at 2048, real SSD reads for the misses; on Linux the page cache serves them), the 12 GB class (11.5 GiB and up) and the 16 GB
     class and up the engine's own default 2048, from the 48 GB class the static layout keeps 1024 (a bigger chunk takes hot ranks).  AMD keeps 1024 below its 32 GB class (no regrow on a Radeon yet), Intel Arc 1024 below 20 GiB."""
     if unified or not vram_gib:
         return 1024
@@ -339,6 +350,8 @@ def chunk_for(vram_gib: float | None, unified: bool = False, backend: str | None
         return 256 if vram_gib < CLASS_16_GIB else 1024
     if str(backend or "").lower() == "sycl" and vram_gib < CLASS_24_GIB:         # Intel Arc (L32-SYCL): 1024 on the 8 to 16 GiB cards (A750, B580); the 20 to 44 GiB class takes 2048 like everywhere
         return 1024
+    if CLASS_8_GIB <= vram_gib < CLASS_8_TOP_GIB:
+        return 2048
     if vram_gib < CLASS_12_GIB:
         return 256
     return 2048 if vram_gib < CLASS_48_GIB else 1024
@@ -415,7 +428,7 @@ def mtp_status_line(spec: str | None, h2d_gbps: float | None, mode: str | None =
 
 def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier: str = "auto", vram_budget_gib: float = 0.0, ram_budget_gib: float = 0.0,
          turbo_ssd: bool = False, ctx: int | None = None, chunk: int | None = None, prefetch: bool = True, vision: bool = False, vision_device: str = "auto",
-         gpu_cap_gib: float | None = None, ram_floor_gib: float | None = None, mtp: bool = False, spec_block: int | None = None, backend: str | None = None, card_gib: float | None = None) -> dict:
+         gpu_cap_gib: float | None = None, ram_floor_gib: float | None = None, mtp: bool = False, spec_block: int | None = None, backend: str | None = None, card_gib: float | None = None, pin_half: bool = False) -> dict:
     """The tier plan for a PC.  `mtp`: the sidecar is in the start (`mtp_bytes`: the file, its cache for `ctx`, the snapshot ring for `spec_block`, default 4), counted on the card in every tier.  `gpu_cap_gib` (a Windows iGPU such as Strix Halo, L32-HIP's measurements; `probe_cap(engine)` gets it: `strata-ling32 --probe-cap`): the most one process can
     allocate for the GPU in all (about 63 GiB on a 96 GiB carve-out; what DXGI and hipMemGetInfo say is wrong).  The rule of the engine's `--tier auto` on such a GPU: the card budget is
     `min(free, cap - 4 GiB)` (the engine keeps 4 GiB), the RAM tier is the available RAM less 8 GiB (the floor, `ram_floor_gib`) less 1.5 GiB, and the RAM tier is NOT counted against the
@@ -469,6 +482,16 @@ def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier:
             got = plan_tier(int((vram_gib or 0.0) * GIB), int(ram_hw * GIB), tier=engine_tier, vram_budget=int(vram_budget_gib * GIB), ram_budget=int(ram_budget_gib * GIB),
                             turbo_ssd=turbo_ssd, ctx=n, chunk=ch, prefetch=prefetch, vision_vram=ev, vision_host=eh, pool="auto", kv_init=KV_INIT_ROWS,
                             logits_rows=SERVE_LOGITS_ROWS, mtp_file_bytes=MTP_SIDECAR_BYTES if mtp else 0, mtp_expert_bytes=MTP_EXPERT_BYTES if mtp else 0, mtp_vram=mv)
+            if chunk is None and ch == 2048 and pin_half and small_card_class(vram_gib, card_gib, backend) and plan_tier(
+                    int((vram_gib or 0.0) * GIB), int(min(ram_hw, float(ram_gib) / 2.0) * GIB), tier=engine_tier, vram_budget=int(vram_budget_gib * GIB), ram_budget=int(ram_budget_gib * GIB),
+                    turbo_ssd=turbo_ssd, ctx=n, chunk=ch, prefetch=prefetch, vision_vram=ev, vision_host=eh, pool="auto", kv_init=KV_INIT_ROWS,
+                    logits_rows=SERVE_LOGITS_ROWS, mtp_file_bytes=MTP_SIDECAR_BYTES if mtp else 0, mtp_expert_bytes=MTP_EXPERT_BYTES if mtp else 0, mtp_vram=mv)["mode"] == "C":
+                # Windows (pin_half), the tier predicted with the engine's pin cap (half of the system RAM) is C: the small chunk; the plan itself keeps the real RAM (the chunk is the only change).  The misses are real SSD reads there (NO_BUFFERING) and the larger scratch takes pool slots, so the hit rate costs I/O (the owner's 5070, tier C
+                # on a 64 GB Windows PC, 33,784 tokens: 83 tok/s at 256, 54.5 at 2048).  On Linux the page cache serves the misses and 2048 wins in tier C too (the 3060 Ti 8 GB, 62 GB RAM: 1.2 to 2.0x)
+                ch = WINDOWS_TIER_C_CHUNK
+                got = plan_tier(int((vram_gib or 0.0) * GIB), int(ram_hw * GIB), tier=engine_tier, vram_budget=int(vram_budget_gib * GIB), ram_budget=int(ram_budget_gib * GIB),
+                                turbo_ssd=turbo_ssd, ctx=n, chunk=ch, prefetch=prefetch, vision_vram=ev, vision_host=eh, pool="auto", kv_init=KV_INIT_ROWS,
+                                logits_rows=SERVE_LOGITS_ROWS, mtp_file_bytes=MTP_SIDECAR_BYTES if mtp else 0, mtp_expert_bytes=MTP_EXPERT_BYTES if mtp else 0, mtp_vram=mv)
     if gpu_cap_gib and not unified and got["ok"] and got["mode"] != "A":
         counted = got["vram_total_planned"] + got["ring_bytes"]                                # the card part and the ring / staging count against the cap; the RAM tier does not
         if counted > (gpu_cap_gib - IGPU_CAP_RESERVE_GIB) * GIB:
@@ -560,12 +583,12 @@ def disk_gb(vision: bool = True) -> float:
 
 def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, disk_free_gb: float | None = None, ssd_gbps: float | None = None, tier: str = "auto",
            vram_budget_gib: float = 0.0, ram_budget_gib: float = 0.0, turbo_ssd: bool = False, ctx: int | None = None, vision: bool = True, vision_device: str = "auto", backend: str = "cuda",
-           gpu_cap_gib: float | None = None, mtp: bool = False, card_gib: float | None = None) -> dict:
+           gpu_cap_gib: float | None = None, mtp: bool = False, card_gib: float | None = None, pin_half: bool = False) -> dict:
     """What the launcher shows for a PC: the plan, the speed class, the engine flags the choices need and the warnings (never a refusal).  `vision` (on by default, like the download
     set): the picture encoder's memory is in the plan (GPU encoder: 829 MiB of weights + activations on a card of 24 GiB or more; CPU encoder: about 1 GiB of host memory) and the
     Vision shard is in the disk need.  Returns {"plan", "tier", "speed", "args", "warnings", "fits", "download_gb"}."""
     p = plan(vram_gib, ram_gib, unified=unified, tier=tier, vram_budget_gib=vram_budget_gib, ram_budget_gib=ram_budget_gib, turbo_ssd=turbo_ssd, ctx=ctx, vision=vision,
-             vision_device=vision_device, gpu_cap_gib=gpu_cap_gib, mtp=mtp, backend=backend, card_gib=card_gib)
+             vision_device=vision_device, gpu_cap_gib=gpu_cap_gib, mtp=mtp, backend=backend, card_gib=card_gib, pin_half=pin_half)
     warns: list[str] = list(p["notes"])
     if not p["ok"]:
         warns.append(p["error"])
