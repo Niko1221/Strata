@@ -102,6 +102,44 @@ class InklingOnly(Case):
         self.assertEqual(shape_engine.newest_version(SHAPE, self.comp), "0.1.60")
         self.assertFalse((self.comp / "engine").exists() and any((self.comp / "engine").iterdir()), "the Strata engine must not be installed")
 
+    def test_a_qwen_launch_that_wants_the_engine_gets_it_on_an_inkling_only_pc(self):
+        """rc1 fix #8 (found by REL-0225 on the 5090): `strata launch` of a Qwen model runs `strata update --no-control --want-engine`; without the flag
+        the update left the Strata engine out and the launch said there was no engine for the graphics card."""
+        self.with_old_engine_and_newer_in_feed()
+        self.only_a_shape_engine_here()
+        ctx = self.ctx()
+        self.assertFalse(updater.qwen_engine_wanted(ctx))
+        self.assertTrue(updater.qwen_engine_wanted(ctx, want_engine=True))
+        feed = updater.open_feed(ctx, updater.State(self.comp))
+        self.assertEqual(updater.decide_engine(feed, ctx, updater.State(self.comp))["status"], "not-used")
+        self.assertNotEqual(updater.decide_engine(feed, ctx, updater.State(self.comp), want_engine=True)["status"], "not-used")
+        with mock.patch.object(updater, "update_engine", return_value={"component": "engine", "status": "updated", "changed": True}) as engine_step, \
+                mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+            out = updater.run_update(ctx, control=False, want_engine=True)
+        self.assertEqual(engine_step.call_count, 1)
+        self.assertIn("engine", [r.get("component") for r in out["results"]], out["results"])
+
+    def test_a_plain_update_and_a_plain_check_still_leave_the_engine_out(self):
+        self.with_old_engine_and_newer_in_feed()
+        self.only_a_shape_engine_here()
+        with mock.patch.object(updater, "update_engine", return_value={"component": "engine", "status": "updated", "changed": True}) as engine_step, \
+                mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+            out = updater.run_update(self.ctx(), control=False)
+        self.assertEqual(engine_step.call_count, 0)
+        self.assertNotIn("engine", [r.get("component") for r in out["results"]], out["results"])
+        self.assertEqual(updater.check(self.ctx())["engine"]["status"], "not-used")
+        self.assertNotEqual(updater.check(self.ctx(), want_engine=True)["engine"]["status"], "not-used")
+
+    def test_the_update_command_accepts_the_flag(self):
+        import argparse
+        top = argparse.ArgumentParser()
+        sp = top.add_subparsers(dest="command")
+        comp = sp.add_parser("components").add_subparsers(dest="components_command")
+        update_cmd.add_parsers(sp, comp)
+        self.assertTrue(top.parse_args(["update", "--no-control", "--want-engine"]).want_engine)
+        self.assertFalse(top.parse_args(["update", "--no-control"]).want_engine)
+        self.assertTrue(top.parse_args(["components", "update", "--want-engine"]).want_engine)
+
     def test_the_consent_question_is_not_asked_for_an_engine_that_would_not_be_installed(self):
         self.with_old_engine_and_newer_in_feed()
         self.only_a_shape_engine_here()

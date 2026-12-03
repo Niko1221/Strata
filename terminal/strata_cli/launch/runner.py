@@ -1198,7 +1198,9 @@ class Runner:
             self.emit("engine", stale + " Looking for a newer one…", 0, level="warn")
         else:
             self.emit("engine", "No engine is installed yet. Getting the one for your graphics card…", 0)
-        argv = self._cli("update", "--no-control", "--output", "jsonl")
+        # --want-engine: this launch needs the Strata engine (the one that runs a Qwen model), also on a PC whose only engine is a model shape's (an Inkling-only
+        # PC): a plain `strata update` leaves it out there (rc1 0.2.25 fix #8), the launch asks for it.
+        argv = self._cli("update", "--no-control", "--want-engine", "--output", "jsonl")
         if feed:
             argv += ["--feed", feed]
         if self.components_dir:
@@ -1399,10 +1401,23 @@ class Runner:
         """The one plain sentence for "no usable engine for this PC": the update's own note (the wrong-card-family line, or "the feed has no
         engine package for this PC"), else the engine report's plain notice. Never the raw list of reasons."""
         note = ""
+        engine_res: dict = {}
         if isinstance(last, dict):
             for res in last.get("results") or []:
                 if isinstance(res, dict) and res.get("component") == "engine":
+                    engine_res = res
                     note = str(res.get("note") or "").strip()
+        status = str(engine_res.get("status") or "")
+        # what the update really did, said as it is: the engine step failed, was left out, or ran and the result is still not usable. The generic
+        # "no engine for your graphics card in the update source" is only for a feed that truly has none for this card.
+        if status == "failed" and engine_res.get("error"):
+            return f"The engine download or install failed: {str(engine_res['error']).strip().rstrip('.')}."
+        if status == "not-used":
+            return ("The update did not install the Strata engine on this computer (it has another engine only). "
+                    "Run `strata update --want-engine` to install it.")
+        if status in ("updated", "installed", "current") and not report.get("usable") and report.get("backend") is not None:
+            why = str(report.get("notice") or "").strip().rstrip(".")
+            return "The engine was installed, but it can't be used on this computer" + (f": {why}." if why else ".")
         if not note:
             note = str(report.get("notice") or "").strip()
         if "backend" in report and report["backend"] is None:                    # not even a graphics card Strata knows: say that, not "the feed has nothing"
