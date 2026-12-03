@@ -560,8 +560,7 @@ int main(int argc, char** argv) {
     if (bmg_default) {
 #ifdef STRATA_SYCL_TLA_ATTN
         auto& queue = dpct::get_in_order_queue();
-        if (queue.get_backend() != sycl::backend::ext_oneapi_level_zero ||
-            strata::intel_gpu_gen(queue.get_device()) != strata::IntelGpuGen::Battlemage)
+        if (!strata::kernels::qsa_tla_device_supported(&queue))
             return 77;
         if (pipeline) return run(1, ctx, nq, reps, true, true);
         return run(1, ctx, nq, reps, true) + run(0, ctx, nq, reps, true);

@@ -174,16 +174,18 @@ void launch(sycl::queue&queue,const float*q,QsaAttnPools p,const int32_t*ids,con
 
 namespace strata::kernels {
 // Battlemage through Level Zero: the devices the ESIMD prompt kernel serves.
-static bool battlemage_device(sycl::queue* queue) {
+bool qsa_tla_device_supported(void* stream) {
+    const auto* queue = strata::q_of(stream);
+    const auto device = queue->get_device();
     return queue->get_backend() == sycl::backend::ext_oneapi_level_zero &&
-           strata::intel_gpu_gen(queue->get_device()) == strata::IntelGpuGen::Battlemage;
+           strata::intel_gpu_gen(device) == strata::IntelGpuGen::Battlemage && !strata::intel_gpu_xe3(device);
 }
 
 bool qsa_tla_prepare_q(const float* q_full, const float* w, float* q, int64_t nq, int64_t pos, float eps,
                        const RopeScaling& scaling, void* stream) {
     auto* queue = strata::q_of(stream);
     if (!q_full || !w || !q || nq <= 0 || nq > INT32_MAX / 24 || pos < 0 || pos > INT32_MAX - nq ||
-        !battlemage_device(queue) || rope_scaling_invalid(scaling))
+        !qsa_tla_device_supported(queue) || rope_scaling_invalid(scaling))
         return false;
     tla_prompt_fp32::prepare_queries(*queue, q_full, w, q, nq, pos, eps, scaling);
     return true;
@@ -201,7 +203,7 @@ bool qsa_tla_sparse_prefill(const float* q, const QsaAttnPools& p, const int32_t
         (reinterpret_cast<uintptr_t>(p.k_q) & 63))
         return false;
     auto* queue = strata::q_of(stream);
-    if (!battlemage_device(queue))
+    if (!qsa_tla_device_supported(queue))
         return false;
     const bool tiled = cap == 2051 && sh.page_size == 4;
     if (gate && (!tiled || !gate->query_and_gate || !gate->output || gate->leading_dimension < sh.n_head * sh.head_dim))
@@ -272,7 +274,7 @@ bool qsa_tla_sparse_prefill(const float* q, const QsaAttnPools& p, const int32_t
 // its first prompt to pass each threshold: on a B70 with 512-token chunks, +0.9 s at a 4K prompt and +1.4 s at 32K.
 void qsa_tla_prebuild(void* stream) {
     auto* queue = strata::q_of(stream);
-    if (!battlemage_device(queue))
+    if (!qsa_tla_device_supported(queue))
         return;
     using namespace tla_prompt_fp32;
     const auto start = std::chrono::steady_clock::now();

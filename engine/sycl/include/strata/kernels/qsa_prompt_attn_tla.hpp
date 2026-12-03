@@ -4,6 +4,8 @@
 #include "strata/kernels/qsa_decode_attn.hpp"
 
 namespace strata::kernels {
+// Shared by TLA dispatch, startup prebuild and the device-specific parity tests.
+bool qsa_tla_device_supported(void* stream);
 // Enqueues core and merge into the supplied queue. Returns false before enqueue
 // for unsupported pools, geometry, alignment or device. Scratch uses the existing
 // qsa_decode_attn_scratch_floats layout; weights and KV storage are unchanged.

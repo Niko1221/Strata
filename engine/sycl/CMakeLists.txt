@@ -312,18 +312,20 @@ target_link_options(strata_prefill PUBLIC -qmkl=sequential)
 target_link_libraries(strata_prefill PUBLIC strata_engine)
 
 # AUTO evaluates the target and local headers on every configure, including reused build trees.
-# A build tree configured when TLA was an opt-in BOOL option holds OFF, which a new default does not replace.
-# Move that cached value to AUTO (ON stays ON).
+# Only a cached default from the former option opts into AUTO on upgrade.
+# An explicit command-line :BOOL=OFF carries a different help string.
 get_property(_tla_attn_type CACHE STRATA_SYCL_TLA_ATTN PROPERTY TYPE)
 if(_tla_attn_type STREQUAL "BOOL")
+  get_property(_tla_attn_help CACHE STRATA_SYCL_TLA_ATTN PROPERTY HELPSTRING)
   if(STRATA_SYCL_TLA_ATTN)
     set(_tla_attn_value ON)
-  else()
+  elseif(_tla_attn_help STREQUAL "Build opt-in TLA FP32 prompt attention for B70")
     set(_tla_attn_value AUTO)
+    message(STATUS "Strata SYCL: migrating the former TLA prompt attention default from OFF to AUTO")
+  else()
+    set(_tla_attn_value OFF)
   endif()
   set(STRATA_SYCL_TLA_ATTN "${_tla_attn_value}" CACHE STRING "Battlemage FP32 TLA prompt attention: AUTO, ON or OFF" FORCE)
-  message(STATUS "Strata SYCL: STRATA_SYCL_TLA_ATTN from the former opt-in option is now ${_tla_attn_value}; "
-                 "-DSTRATA_SYCL_TLA_ATTN=OFF leaves TLA out")
 endif()
 set(STRATA_SYCL_TLA_ATTN "AUTO" CACHE STRING "Battlemage FP32 TLA prompt attention: AUTO, ON or OFF")
 set_property(CACHE STRATA_SYCL_TLA_ATTN PROPERTY STRINGS AUTO ON OFF)

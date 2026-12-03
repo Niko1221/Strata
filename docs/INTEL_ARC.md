@@ -136,14 +136,19 @@ installed. The engine is tested with sycl-tla commit `87f6850680a580654b9ea2c80d
    - Without Docker, add `-DSTRATA_SYCL_TLA_DIR=$PWD/../sycl-tla` to the `cmake` line above.
    - With the Docker build, add `-e TLA_DIR=/work/sycl-tla` to the `docker run` line. The folder above the checkout is mounted at
      `/work`, so `../sycl-tla` is `/work/sycl-tla` in the container.
-   - An existing build folder takes the new path at the next build. A folder configured when TLA was opt-in holds
-     `STRATA_SYCL_TLA_ATTN=OFF`; the next configure changes that to `AUTO` and says so.
+   - An existing build folder takes the new path at the next build. An old build folder with the former default OFF migrates
+     to AUTO. Pass `-DSTRATA_SYCL_TLA_ATTN=OFF` on this configure to keep attention disabled.
 
 3. Check the configure output for `Strata SYCL: Battlemage TLA prompt attention: ON`.
    - TLA is built for a portable (JIT) build and for any Battlemage AOT list (`bmg-g21`, `bmg-g31` or both).
    - A path without `include/cute/tensor.hpp` or `include/cute/atom/copy_traits_xe_2d.hpp` gives a warning naming the missing file,
      and TLA stays off.
    - `-DSTRATA_SYCL_TLA_ATTN=ON` makes a missing header an error. `-DSTRATA_SYCL_TLA_ATTN=OFF` leaves TLA out even with the headers.
+
+TLA prompt attention and its startup prebuild require the Battlemage GPU profile (G21 or G31) and Level Zero.
+Panther Lake is excluded even with `STRATA_INTEL_GEN=battlemage`.
+Panther Lake uses its existing ESIMD prompt path for supported inputs. With local headers, the build also evaluates
+the existing TLA routed-expert option independently. Use `-DSTRATA_SYCL_TLA_EXPERT_GU=OFF` to exclude those kernels.
 
 At run time, set `STRATA_SYCL_TLA_ATTN=0` to use the previous dispatch; `strata-sycl.sh` passes it to the container.
 Unsupported inputs use the existing batch and per-cell/warp fallbacks, and `STRATA_PROMPT_ATTN_OLD` still bypasses batched attention.
