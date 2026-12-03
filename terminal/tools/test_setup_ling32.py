@@ -378,6 +378,12 @@ class EngineArgs(unittest.TestCase):
         self.assertEqual(adv2["tier"], "C")
         self.assertNotIn("--map-experts", args2)
 
+    def test_windows_never_maps_the_file(self):
+        with mock.patch.object(setup.sys, "platform", "win32"):             # the Windows engine refuses the flag ("map_experts is Linux only")
+            args, adv = setup.ling32_engine_args(ns(), None, 121.0, True, 32768, backend="hip")
+        self.assertEqual(adv["tier"], "A")
+        self.assertNotIn("--map-experts", args)
+
 
 class Install(unittest.TestCase):
     """install_ling32_air steps 2-7 end to end with the outside world replaced (engine fetch, pip, the config writer): the config it writes is what serve and the launcher read."""

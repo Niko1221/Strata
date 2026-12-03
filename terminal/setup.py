@@ -10850,7 +10850,8 @@ def ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision: bool = False,
         return args, adv
     args += ling32_fit.tier_args(tier=getattr(a, "tier", None) or "auto", vram_budget_gib=getattr(a, "vram_budget_gib", None) or 0.0,
                                  ram_budget_gib=getattr(a, "ram_budget_gib", None) or 0.0, turbo_ssd=bool(getattr(a, "turbo_ssd", False)),
-                                 cpu_coexec=getattr(a, "cpu_coexec", None) or 0, map_experts=bool(unified and adv["plan"]["mode"] == "A"))
+                                 cpu_coexec=getattr(a, "cpu_coexec", None) or 0,
+                                 map_experts=bool(unified and adv["plan"]["mode"] == "A" and sys.platform != "win32"))    # mapping the file is Linux only: the Windows engine stops with "map_experts is Linux only" (found by the Strix app run)
     return args, adv
 
 
