@@ -311,9 +311,8 @@ target_compile_options(strata_prefill PUBLIC -qmkl=sequential)
 target_link_options(strata_prefill PUBLIC -qmkl=sequential)
 target_link_libraries(strata_prefill PUBLIC strata_engine)
 
-# AUTO evaluates the target and the headers on every configure, including reused build trees.  The headers default to the
-# sycl-tla submodule at engine/third_party/sycl-tla (git submodule update --init engine/third_party/sycl-tla); STRATA_SYCL_TLA_DIR takes
-# another checkout.
+# AUTO checks the build target and the local headers on every configure.
+# STRATA_SYCL_TLA_DIR overrides the sycl-tla submodule supplied by the checkout.
 # Only a cached default from the former option opts into AUTO on upgrade.
 # An explicit command-line :BOOL=OFF carries a different help string.
 get_property(_tla_attn_type CACHE STRATA_SYCL_TLA_ATTN PROPERTY TYPE)
@@ -378,7 +377,7 @@ endif()
 
 
 # The expert kernels use the same local sycl-tla tree as prompt attention.
-# Building them does not select the opt-in routed expert path at run time.
+# Supported routed-expert shapes use them on Battlemage unless STRATA_SYCL_BMG_ROUTED_EXPERTS=0.
 set(STRATA_SYCL_TLA_EXPERT_GU "AUTO" CACHE STRING "Build Battlemage TLA expert kernels (AUTO, ON or OFF)")
 set_property(CACHE STRATA_SYCL_TLA_EXPERT_GU PROPERTY STRINGS AUTO ON OFF)
 set(_expert_tla_mode "${STRATA_SYCL_TLA_EXPERT_GU}")

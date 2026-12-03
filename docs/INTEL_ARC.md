@@ -70,7 +70,7 @@ About 10 minutes the first time. From the checkout, called `Strata` here:
 
 ```sh
 cd Strata
-git submodule update --init engine/third_party/sycl-tla      # the sycl-tla headers of the TLA prompt attention
+git submodule update --init engine/third_party/sycl-tla      # headers for TLA prompt attention and routed experts
 docker build --pull -t strata-sycl-dev engine/sycl/tools     # once: about 6 minutes, a 13 GB image
 H=$(basename "$PWD")
 # Arc B-series: bmg-g31 (Pro B70), bmg-g21 (B580, B570, Pro B60). Arc A-series (Alchemist): leave out AOT (JIT) and use build-sycl
@@ -100,7 +100,7 @@ Build the engine through the top-level CMake option or by configuring the `sycl/
 
 ```sh
 source /opt/intel/oneapi/setvars.sh
-git submodule update --init engine/third_party/sycl-tla      # the sycl-tla headers of the TLA prompt attention
+git submodule update --init engine/third_party/sycl-tla      # headers for TLA prompt attention and routed experts
 cmake -S engine -B build-sycl -G Ninja -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx -DSTRATA_ENABLE_SYCL=ON
 #   or: cmake -S engine/sycl -B build-sycl -G Ninja -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx
 cmake --build build-sycl --target strata
@@ -113,7 +113,7 @@ cmake --build build-sycl --target strata
 | `-DSTRATA_SYCL_AOT=bmg-g21` | The same for B580, B570 and Pro B60 |
 | `-DSTRATA_SYCL_PARITY=OFF` | Skip the kernel tests (on by default). Run them with `ctest --test-dir build-sycl` on the card. |
 
-### FP32 TLA prompt attention
+### TLA prompt attention and routed experts
 
 On a Battlemage GPU the default prompt attention for INT8 KV is the INT8 ESIMD kernel. An engine built with TLA prefers the FP32
 TLA kernel instead: it matches the FP32 reference kernel bit for bit. TLA comes from [sycl-tla](https://github.com/intel/sycl-tla),
@@ -127,8 +127,8 @@ installed. Strata pins it as a git submodule at `engine/third_party/sycl-tla`, a
 2. Build as above.
    - A portable or Battlemage build compiles TLA from the submodule; nothing else is needed.
    - Without the submodule the build leaves TLA out, and the configure step warns with the command above.
-   - An existing build folder with no header path of its own takes the submodule at the next configure. A folder configured when
-     TLA was opt-in holds `STRATA_SYCL_TLA_ATTN=OFF`; the next configure changes that to `AUTO` and says so.
+   - An existing build folder with no header path of its own takes the submodule at the next configure. An old build folder with the
+     former default OFF migrates to AUTO. Pass `-DSTRATA_SYCL_TLA_ATTN=OFF` on this configure to keep attention disabled.
    - To build from another checkout, add `-DSTRATA_SYCL_TLA_DIR=/path/to/sycl-tla` to the `cmake` line. With the Docker build, add
      `-e TLA_DIR=/work/sycl-tla` to the `docker run` line instead: the folder above the checkout is mounted at `/work`.
    - A source archive without git has no submodule. Unpack the archive of the commit next to the checkout and point the build at it
@@ -138,16 +138,21 @@ installed. Strata pins it as a git submodule at `engine/third_party/sycl-tla`, a
      curl -L https://github.com/intel/sycl-tla/archive/87f6850680a580654b9ea2c80dbc01aeb36ad231.tar.gz | tar xz -C ..
      ```
 
-3. Check the configure output for `Strata SYCL: Battlemage TLA prompt attention: ON`.
+     For this archive, pass `-e TLA_DIR=/work/sycl-tla-87f6850680a580654b9ea2c80dbc01aeb36ad231` to `docker run`.
+
+3. Check the configure output for `Battlemage TLA prompt attention: ON` and `Battlemage TLA routed experts: ON`.
    - TLA is built for a portable (JIT) build and for any Battlemage AOT list (`bmg-g21`, `bmg-g31` or both).
    - A missing `include/cute/tensor.hpp` or `include/cute/atom/copy_traits_xe_2d.hpp` gives a warning naming the file, and TLA stays
      off.
-   - `-DSTRATA_SYCL_TLA_ATTN=ON` makes a missing header an error. `-DSTRATA_SYCL_TLA_ATTN=OFF` leaves TLA out even with the headers.
+   - `-DSTRATA_SYCL_TLA_ATTN=ON` makes a missing header an error. `-DSTRATA_SYCL_TLA_ATTN=OFF` leaves prompt attention out even with the headers.
 
 TLA prompt attention and its startup prebuild require the Battlemage GPU profile (G21 or G31) and Level Zero.
 Panther Lake is excluded even with `STRATA_INTEL_GEN=battlemage`.
-Panther Lake uses its existing ESIMD prompt path for supported inputs. With local headers, the build also evaluates
-the existing TLA routed-expert option independently. Use `-DSTRATA_SYCL_TLA_EXPERT_GU=OFF` to exclude those kernels.
+Panther Lake keeps the existing ESIMD prompt path for supported inputs. The submodule also supplies the headers
+for the routed experts. With the default expert build option, supported Battlemage requests can use TLA gate/up,
+direct experts and the expert window. Set `STRATA_SYCL_BMG_ROUTED_EXPERTS=0` at run time to disable the routed
+expert group. To exclude the TLA expert kernels from the build, use `-DSTRATA_SYCL_TLA_EXPERT_GU=OFF`.
+The attention and expert build options are independent.
 
 At run time, set `STRATA_SYCL_TLA_ATTN=0` to use the previous dispatch; `strata-sycl.sh` passes it to the container.
 Unsupported inputs use the existing batch and per-cell/warp fallbacks, and `STRATA_PROMPT_ATTN_OLD` still bypasses batched attention.

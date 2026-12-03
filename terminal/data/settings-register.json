@@ -50064,7 +50064,7 @@
    "doc_mentions": [
     "docs/NVIDIA_V100.md:43",
     "docs/NVIDIA_V100.md:116",
-    "docs/INTEL_ARC.md:153",
+    "docs/INTEL_ARC.md:148",
     "docs/OLDER_GPUS.md:142",
     "docs/bench-results/2026-10-03-v100-prompt-attn/README.md:5",
     "docs/bench-results/2026-10-03-v100-prompt-attn/README.md:102"

@@ -5856,8 +5856,7 @@ void configure_bmg_window(core::SessionState& ss, sycl::queue& queue, bool singl
 #ifndef STRATA_HAS_TLA_EXPERT_GU
     else reason = "TLA expert kernels were not built";
 #else
-    else if (!queue.is_in_order() || queue.get_backend() != sycl::backend::ext_oneapi_level_zero ||
-             strata::intel_gpu_gen(queue.get_device()) != strata::IntelGpuGen::Battlemage)
+    else if (!queue.is_in_order() || !strata::prefill::bmg_gate_up::supported(queue))
         reason = "the selected queue must be in-order Level Zero on Battlemage";
 #endif
     ss.bmg_window_device = reason == nullptr;
