@@ -33,3 +33,10 @@
 - The mutable `latest` alias is untouched (stays v0.9.0 per prior logs).
 - Engine source unchanged since 0.10.2; installer and CUDA components remain unsigned (`releaseQualified=false`); `Offrail-27B-12G.gguf` generation / full-window inference / GPU concurrency were not qualified again.
 - The overwrite-install evidence (`install-0103-after-reboot.json`) only exists after the user's next reboot/logon; that is the machine-level completion condition for the install deliverable.
+
+## 6. Publication receipt (appended ~20:26 JST, immediately after the run)
+
+- Release commit `df1831620` (`[Release][Docs] Release Hakua 0.10.3 (PTQ1_0 native dense routing, engine archive re-stamped 0.10.3, docs rewrite)`, 19 files) pushed to `origin/main`; remote confirmed `refs/heads/main = df18316205fb4cd4e27ee78001bbcb7f4f73ad4e`.
+- Annotated tag `v0.10.3` pushed (tag object `22b99a588fe9145020466a727d747ddac956cda1`, target commit `df1831620` — both verified via `git ls-remote` / `rev-parse v0.10.3^{}`).
+- GitHub release published and verified live: https://github.com/zapabob/Strata/releases/tag/v0.10.3 — title 「Hakua 0.10.3」, `isDraft=false`, `isImmutable=true`, **10/10 assets `uploaded`**; server-side digests match the local receipts (installer `e34f2035…`, offline bundle `c97a0f9d…`, engine 0.10.3 archive `3a68a2ae…`); full receipt in `H:/Strata/evidence/v0103/release-view.json`.
+- Overwrite install remains scheduled per §3 (RunOnce `Strata0103OverwriteInstall`, registered 20:19 JST); `latest` alias untouched.
