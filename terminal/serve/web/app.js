@@ -169,8 +169,10 @@ const METRICS = [
   {key: "power", label: "Power", icon: "bolt", unit: "W", series: "gpu_power"},
   {key: "pcie", label: "PCIe", icon: "link", unit: "", series: "gpu_pcie_rx_mb", tone: "info"},
   {key: "cpu", label: "CPU", icon: "cpu", unit: "%", series: "cpu", max: 100},
-  {key: "disk", label: "Disk read", icon: "disk", unit: "MB/s", series: "disk_read_mb", tone: "info"},
+  {key: "cputemp", label: "CPU temp", icon: "thermometer", unit: "°C", series: "cpu_temp", tone: "warn"},
 ];
+// one card per whole disk (its read rate, write rate and temperature) and per other sensor (a chipset) is added
+// dynamically in renderMonitor, as the disks and sensors the machine has.
 $("metrics").innerHTML = METRICS.map((m) => `
   <div class="st-card metric-card${m.key === "model" ? " model-card" : ""}"><div class="st-metric">
     <span class="st-metric__label" id="ml-${m.key}"${m.hint ? ` title="${esc(m.hint)}"` : ""}>${icon(m.icon, "st-icon st-icon--sm")}${esc(m.label)}</span>
@@ -202,6 +204,24 @@ function setMetric(key, value, unit, sub, why) {
   $(`ms-${key}`).textContent = sub || "";
   // why a card has no reading (the server's gpu_note), on its line and as its tooltip (#5457)
   $(`ms-${key}`).title = why || "";
+}
+// A metric card built on demand (one per disk, per other sensor): the same shape as the fixed METRICS cards, added
+// to the grid as the machine's disks and sensors are learned.  Idempotent - a card that exists is reused, so a disk
+// that drops out of a sample keeps its card (showing a dash) instead of the grid flickering.
+function metricCard(key, label, iconName, tone) {
+  const id = `mv-${key}`;
+  if ($(id)) return;
+  const card = document.createElement("div");
+  card.className = "st-card metric-card";
+  card.innerHTML = `<div class="st-metric">
+    <span class="st-metric__label">${icon(iconName, "st-icon st-icon--sm")}${esc(label)}</span>
+    <span class="st-metric__value" id="${id}">–</span>
+    <span class="st-metric__sub" id="ms-${key}"></span>
+    <svg class="st-metric__spark" id="sp-${key}" viewBox="0 0 100 32" preserveAspectRatio="none"${tone ? ` data-tone="${tone}"` : ""}>
+      <path class="area" fill="currentColor" opacity=".12"/><path class="line" fill="none" stroke="currentColor"
+      stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/></svg>
+  </div>`;
+  $("metrics").append(card);
 }
 
 let lastMetrics = null, metricsFailures = 0, keyWarned = false, mcpTick = 0;
@@ -703,14 +723,27 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   spark("sp-pcie", h.gpu_pcie_rx_mb);
   setMetric("cpu", hw.cpu == null ? null : fmt(hw.cpu), "%", st.threads ? `${st.cores ? `${st.cores} cores · ` : ""}${st.threads} threads` : "");
   spark("sp-cpu", h.cpu, 100);
-  if (hw.disk_read_mb == null) {
-    setMetric("disk", null, "", st.psutil ? "" : "needs psutil (setup installs it)");
-  } else {
-    const big = hw.disk_read_mb >= 1000;
-    setMetric("disk", big ? fmt(hw.disk_read_mb / 1024, 2) : fmt(hw.disk_read_mb, hw.disk_read_mb < 10 ? 1 : 0), big ? "GB/s" : "MB/s",
-              hw.disk_write_mb == null ? "" : `write ${fmt(hw.disk_write_mb, 1)} MB/s`);
+  setMetric("cputemp", hw.cpu_temp == null ? null : fmt(hw.cpu_temp), "°C", "");
+  spark("sp-cputemp", h.cpu_temp, 90);
+  // one card per whole disk: its read rate, with the write rate and the disk's own temperature in the sub line.
+  // The element key is "disk_<name>" (the card's ids); the history series is "disk_read_<name>" (the sampler's).
+  const rate = (mb) => mb == null ? [null, ""] : mb >= 1000 ? [fmt(mb / 1024, 2), "GB/s"] : [fmt(mb, mb < 10 ? 1 : 0), "MB/s"];
+  for (const [name, d] of Object.entries(hw.disks || {})) {
+    const safe = name.replace(/[^a-zA-Z0-9_-]/g, "_");
+    metricCard(`disk_${safe}`, name, "disk", "info");
+    const [rv, ru] = rate(d.read_mb);
+    setMetric(`disk_${safe}`, rv, ru,
+      [d.write_mb != null ? `write ${fmt(d.write_mb, d.write_mb < 10 ? 1 : 0)} MB/s` : "",
+       (hw.disk_temps || {})[name] != null ? `${fmt((hw.disk_temps || {})[name])} °C` : ""].filter(Boolean).join(" · "));
+    spark(`sp-disk_${safe}`, h[`disk_read_${safe}`]);
   }
-  spark("sp-disk", h.disk_read_mb);
+  // one card per other sensor (a chipset, a fan controller) - the CPU and the disks already have their own cards
+  for (const [name, v] of Object.entries(hw.other_temps || {})) {
+    const safe = name.replace(/[^a-zA-Z0-9_-]/g, "_");
+    metricCard(`sensor_${safe}`, name, "thermometer", "warn");
+    setMetric(`sensor_${safe}`, v == null ? null : fmt(v), "°C", "");
+    spark(`sp-sensor_${safe}`, h[`sensor_temp_${safe}`], 90);
+  }
   // power and temperature averages (#4968); after the cards block above so that block stays self-contained
   sampleHw(hw, !!live.state && live.state !== "idle" && live.state !== "unloaded", `${totals && totals.since}|${eng.model || ""}`);
 

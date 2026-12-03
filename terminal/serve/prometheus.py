@@ -156,5 +156,15 @@ def strata(m: dict, out: list, lab: str):
         for g in gpus:                                   # a family's samples together, one per card
             metric(name, "gauge", help_, g.get(key), f',gpu="{g.get("index")}"')
     metric("cpu", "gauge", "CPU busy, percent (hardware.cpu).", hw.get("cpu"))
+    metric("cpu_temp_celsius", "gauge", "CPU temperature, the mean of its sensors (hardware.cpu_temp).", hw.get("cpu_temp"))
+    for name, v in (hw.get("disk_temps") or {}).items():
+        metric("disk_temp_celsius", "gauge", "A disk's temperature (hardware.disk_temps).", v, f',disk="{name}"')
+    for name, v in (hw.get("other_temps") or {}).items():
+        metric("sensor_temp_celsius", "gauge", "A kernel temperature sensor (hardware.other_temps).", v, f',sensor="{name}"')
+    for name, d in (hw.get("disks") or {}).items():
+        metric("disk_read_bytes_per_second", "gauge", "A disk's read rate (hardware.disks).",
+               (d.get("read_mb") or 0) * 2**20, f',disk="{name}"')
+        metric("disk_write_bytes_per_second", "gauge", "A disk's write rate (hardware.disks).",
+               (d.get("write_mb") or 0) * 2**20, f',disk="{name}"')
     metric("ram_used_bytes", "gauge", "RAM in use (hardware.ram_used).", hw.get("ram_used"))
     metric("ram_total_bytes", "gauge", "RAM (hardware.ram_total).", hw.get("ram_total"))

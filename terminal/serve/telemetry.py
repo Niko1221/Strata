@@ -8,7 +8,12 @@ A background thread samples once a second and keeps the last 60 readings of each
   IOAccelerator registry - load and VRAM; temperature and power from the HID sensors and IOReport's energy counter
   without root (AppleSensors, as Stats reads them; opt-in, only for the Monitor), and an Apple Silicon GPU sits on the die, so there is no PCIe link.
 - CPU, RAM, disk: `psutil` when it is installed (setup installs it); without it the CPU and RAM readings fall back to
-  the OS (Windows GlobalMemoryStatusEx / GetSystemTimes, Linux /proc) and the disk rate is absent.
+  the OS (Windows GlobalMemoryStatusEx / GetSystemTimes, Linux /proc) and the disk rate is absent.  The disk rate is
+  per whole disk (disks: {name: read_mb / write_mb}), the physical disks only.
+- Temperatures: every sensor the kernel exposes in /sys/class/hwmon - the CPU as one mean (cpu_temp, the mean of its
+  cores and package), each disk's own sensor (disk_temps, keyed by the block device), and anything else (other_temps,
+  a chipset where the board has one).  The GPU's own sensors are already the card's reading.  Linux only; elsewhere
+  the readings are None.
 Anything that cannot be read is None; nothing here can stop the server.
 """
 from __future__ import annotations
@@ -1675,6 +1680,96 @@ class _CpuRamFallback:
             return None, None
 
 
+def _nvme_controller(base):
+    """The NVMe controller name (nvme0) of an nvme hwmon device, from its sysfs device path - the block device is
+    then nvme0n1, the name psutil's per-disk counters use."""
+    try:
+        return os.path.basename(os.path.realpath(os.path.join(base, "device")))
+    except OSError:
+        return None
+
+
+def _safe_key(name):
+    """A sensor or disk name as a history/element key: non-alphanumerics to underscores ("PCH: T" -> "PCH__T")."""
+    return re.sub(r"[^a-zA-Z0-9_-]", "_", name)
+
+
+def _sensors():
+    """Every temperature sensor the kernel exposes, grouped for the Monitor:
+    - "cpu": the mean of every CPU sensor (coretemp's cores and package, AMD's k10temp/zenpower) - one number, not one
+      per core;
+    - "disks": {disk_name: °C} - a disk's own sensor (NVMe's composite), keyed by the block device name (nvme0n1);
+    - "others": {sensor_name: °C} - everything else (a chipset, a fan controller), one entry per sensor.
+    The GPU's own sensors are left out - the Monitor already shows the card's edge sensor from NVML / the amdgpu
+    driver.  Off Linux, or where /sys is not readable (a container, a VM), the readings are empty: nothing is
+    guessed, the Monitor shows a dash."""
+    out = {"cpu": None, "disks": {}, "others": {}}
+    if os.name != "posix" or sys.platform == "darwin":
+        return out
+    cpu_vals = []
+    try:
+        hws = sorted(os.listdir("/sys/class/hwmon"))
+    except OSError:
+        hws = []
+    for h in hws:
+        base = os.path.join("/sys/class/hwmon", h)
+        try:
+            with open(os.path.join(base, "name"), encoding="utf-8") as fh:
+                dev = fh.read().strip()
+        except OSError:
+            continue
+        devl = dev.lower()
+        if devl in ("nvidia", "radeon", "amdgpu"):
+            continue
+        temps = []
+        try:
+            files = sorted(os.listdir(base))
+        except OSError:
+            continue
+        for f in files:
+            if not (f.startswith("temp") and f.endswith("_input")):
+                continue
+            try:
+                with open(os.path.join(base, f), encoding="utf-8") as fh:
+                    v = int(fh.read().strip())
+            except (OSError, ValueError):
+                continue
+            if v <= 0:
+                continue
+            label = None
+            try:
+                with open(os.path.join(base, f.replace("_input", "_label")), encoding="utf-8") as fh:
+                    label = fh.read().strip()
+            except OSError:
+                pass
+            temps.append((label, v / 1000.0, f[4:-6]))
+        if not temps:
+            continue
+        if devl in ("coretemp", "k10temp", "zenpower", "cpu_thermal"):
+            cpu_vals.extend(v for _, v, _ in temps)
+        elif devl == "nvme":
+            ctrl = _nvme_controller(base)
+            if ctrl:
+                comp = next((v for label, v, _ in temps if label and label.lower() == "composite"), None)
+                out["disks"][ctrl + "n1"] = comp if comp is not None else max(v for _, v, _ in temps)
+        else:
+            for label, v, num in temps:
+                out["others"][f"{dev}: {label}" if label else f"{dev} {num}"] = v
+    if cpu_vals:
+        out["cpu"] = sum(cpu_vals) / len(cpu_vals)
+    else:
+        # no /sys CPU sensors (a container): psutil's, where it can read them
+        try:
+            import psutil
+            vals = [float(t.current) for key in ("coretemp", "k10temp", "cpu_thermal", "zenpower", "cpu")
+                    for t in psutil.sensors_temperatures().get(key, []) if t.current]
+            if vals:
+                out["cpu"] = sum(vals) / len(vals)
+        except (OSError, RuntimeError, ImportError, ValueError, AttributeError):
+            pass
+    return out
+
+
 # ------------------------------------------------------------------------------------------------ the sampler
 # usable bandwidth of one lane per PCIe generation, GB/s (after the line code): only the ORDER matters here
 PCIE_LANE_GBS = {1: 0.25, 2: 0.5, 3: 0.985, 4: 1.969, 5: 3.938, 6: 7.563}
@@ -1754,6 +1849,7 @@ class Telemetry:
             "psutil": self.ps is not None,
         }
         self._disk_prev = None
+        self._disk_prev_per = None
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
@@ -1773,6 +1869,42 @@ class Telemetry:
             return None, None
         dt = t - prev[0]
         return (c.read_bytes - prev[1]) / dt / 2**20, (c.write_bytes - prev[2]) / dt / 2**20
+
+    def _disks(self):
+        """Per-disk read/write rates in MB/s: {disk_name: {"read_mb": r, "write_mb": w}} from psutil's per-disk
+        counters, the whole physical disks only.  A whole disk is one the kernel lists in /sys/block (a partition
+        sits under its disk, not there), minus the virtual ones (loop, zram, ram).  {} without psutil or where it
+        finds no disk."""
+        if not self.ps:
+            return {}
+        try:
+            counters = self.ps.disk_io_counters(perdisk=True)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return {}
+        if not counters:
+            return {}
+        try:
+            whole = set(os.listdir("/sys/block"))
+        except OSError:
+            whole = set(counters)
+        names = [n for n in counters
+                 if n in whole and not re.match(r"^(loop\d+|zram\d+|ram\d+)$", n)]
+        if not names:
+            return {}
+        t = time.time()
+        prev = self._disk_prev_per
+        self._disk_prev_per = {n: (t, counters[n].read_bytes, counters[n].write_bytes) for n in names}
+        if prev is None:
+            return {}
+        out = {}
+        for n in names:
+            p = prev.get(n)
+            if p is None or t <= p[0]:
+                continue
+            dt = t - p[0]
+            out[n] = {"read_mb": (counters[n].read_bytes - p[1]) / dt / 2**20,
+                      "write_mb": (counters[n].write_bytes - p[2]) / dt / 2**20}
+        return out
 
     def sample(self):
         s = {}
@@ -1811,7 +1943,12 @@ class Telemetry:
         else:
             s["cpu"] = self.fallback.cpu()
             s["ram_used"], s["ram_total"] = self.fallback.ram()
+        sensors = _sensors()
+        s["cpu_temp"] = sensors["cpu"]
+        s["disk_temps"] = sensors["disks"]
+        s["other_temps"] = sensors["others"]
         s["disk_read_mb"], s["disk_write_mb"] = self._disk()
+        s["disks"] = self._disks()
         if self.extra:
             try:
                 s.update(self.extra())
@@ -1843,10 +1980,17 @@ class Telemetry:
                 continue
             with self.lock:
                 self.now = s
-                for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "ram_used",
-                          "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
+                for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "cpu_temp",
+                          "ram_used", "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
                     v = s.get(k)
                     self.hist[k].append(round(v, 2) if isinstance(v, float) else v)
+                for name, d in (s.get("disks") or {}).items():
+                    v = d.get("read_mb")
+                    self.hist[f"disk_read_{_safe_key(name)}"].append(round(v, 2) if isinstance(v, float) else v)
+                for name, v in (s.get("disk_temps") or {}).items():
+                    self.hist[f"disk_temp_{_safe_key(name)}"].append(round(v, 2) if isinstance(v, float) else v)
+                for name, v in (s.get("other_temps") or {}).items():
+                    self.hist[f"sensor_temp_{_safe_key(name)}"].append(round(v, 2) if isinstance(v, float) else v)
             self._stop.wait(1.0)
 
     def snapshot(self):
