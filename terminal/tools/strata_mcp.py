@@ -573,6 +573,15 @@ def system_folders() -> list[Path]:
 
 
 # ------------------------------------------------------------------------------------------------ Strata
+def _intel_route_here(md: dict | None = None) -> bool:
+    """Can the Intel route of this model family run on this PC (strata_control/intel_app.py route_here: Linux, or the family's Windows switch)?  Never raises."""
+    try:
+        from strata_control import intel_app
+        return bool(intel_app.route_here(intel_app.family_kind(md)))
+    except Exception:                                           # noqa: BLE001
+        return True
+
+
 class Strata:
     """One Strata folder: what is installed there, the PC, and the processes this server started."""
 
@@ -750,7 +759,9 @@ class Strata:
             vram_gib, ram_gib, unified = None, float(uma.get("vram_gb") or ram) / ling32_fit.GIB_TO_GB, True
         else:
             vram_gib, ram_gib, unified = max((float(g["vram_gb"]) for g in usable), default=0.0), float(ram), False
-        adv = ling32_fit.advise(vram_gib, ram_gib, unified=unified, ctx=ctx, vision=vision)
+        vendor = str(next((g.get("vendor") for g in usable if g.get("vendor")), "") or "").lower()
+        backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(vendor, "cuda")          # the chunk and the words of the card's engine (an Intel card: the SYCL engine, pictures read on the processor in the plan)
+        adv = ling32_fit.advise(vram_gib, ram_gib, unified=unified, ctx=ctx, vision=vision, vision_device="cpu" if backend == "sycl" else "auto", backend=backend)
         p = adv["plan"]
         return {"tier": adv["tier"], "placement": {"vram_gb": p["vram_gb"], "ram_gb": p["ram_gb"], "ssd_gb": p["ssd_gb"]}, "mode": "cross_tier_ssd" if p["mode"] == "C" else "ram_vram_zero_ssd",
                 "speed": adv["speed"], "recommended": True, "unified": unified, "context": p["ctx"], "warnings": adv["warnings"], "feasible": bool(p["ok"]), "vision": p["vision"]}
@@ -1412,7 +1423,7 @@ class Strata:
         except Exception:                               # noqa: BLE001 - an older Control folder: no field, the app keeps its own floor
             pass
         arc = []
-        if not WIN:                                     # an Intel Arc (Linux, the SYCL engine): only a PC with no usable NVIDIA or AMD card gets one (strata_control/intel_app.py)
+        if True:                                        # an Intel Arc (the SYCL engine; Linux, and Windows since Ling on Intel ships): only a PC with no usable NVIDIA or AMD card gets one (strata_control/intel_app.py cards_to_add decides the platform)
             try:
                 if str(self.src) not in sys.path:
                     sys.path.insert(0, str(self.src))
@@ -1591,7 +1602,7 @@ class Strata:
                     hy4 = self.hy4_fit_row(m, ram if ram else None, usable)
                     verdict = None if hy4 is None else ("may run slower" if hy4["mode"] == "cross_tier_ssd" else "fits")
                     on_disk, rem_gb = (False, None) if tag in have else self._local_build_status(S, f, m, d, fd)
-                    sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"],
+                sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"],
                                   **({"hy4": hy4} if hy4 else {}),
                                   **({"files_on_disk": True, "remaining_download_gb": rem_gb} if on_disk else {}),
                                   "experimental": False, "images": True,
@@ -1773,7 +1784,9 @@ class Strata:
                     memory_gb, fit_gb = d["footprint_gb"], d["footprint_gb"]
                     ink = self.inkling_fit_row(m, ram, usable)
                     verdict = None if ink is None else ("may run slower" if ink["mode"] == "cross_tier_ssd" else "fits")
+                intel_blocked = any(g.get("vendor") == "intel" for g in usable) and not _intel_route_here(d)
                 sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"],
+                              **({"offered": False, "offered_note": "No Intel Arc engine for Windows yet for this model: it runs on Linux; Ling-3.2-Air and Inkling-2-Mini run on an Arc card on Windows."} if intel_blocked else {}),
                               **({"hy4": hy4} if hy4 else {}),
                               **({"inkling": ink} if ink else {}),
                               **({"ling32": ling} if ling else {}),
@@ -2884,13 +2897,16 @@ class Tools:
         arc = backend == "sycl" or (backend in (None, "auto") and any(g.get("vendor") == "intel" for g in hw.get("gpus", [])))
         if arc:
             from strata_control import intel_app
-            if mac or not intel_app.supported_here() or not any(g.get("vendor") == "intel" for g in hw.get("gpus", [])):
-                raise ToolError("no Intel Arc card Strata can use was found in this computer (the Intel Arc engine runs on Linux)")
-            if not intel_app.can_set_up(family, families[family]):
+            ling_arc = bool(md.get("ling32"))                    # Ling-3.2-Air: its own Intel engine (setup.py routes it before the GGUF route)
+            if mac or not any(g.get("vendor") == "intel" for g in hw.get("gpus", [])):
+                raise ToolError("no Intel Arc card Strata can use was found in this computer")
+            if not intel_app.route_here(intel_app.family_kind(md)):
+                raise ToolError(f"{families[family]['title']} has no Intel Arc engine for Windows yet (it runs on Linux); Ling-3.2-Air and Inkling-2-Mini run on an Arc card on Windows")
+            if not ling_arc and not intel_app.can_set_up(family, families[family]):
                 raise ToolError(f"{families[family]['title']} {model} can't be set up for an Intel Arc card yet; "
                                 "the Qwen3.8-Flash-Next, Swift, Coder, Gyro, Unsloth, Hy4-Flash and Inkling-2-Mini sizes can")
             backend = "sycl"
-            if not md.get("hy4") and not md.get("inkling"):
+            if not md.get("hy4") and not md.get("inkling") and not md.get("ling32"):
                 vision = "no"                  # pictures stay off on an Arc for GGUF families (strata_cli/launch/adopt.py)
                 if not gguf_dir and not intel_app.model_files_in(have_dir, family, families[family]):
                     raise ToolError(intel_app.NO_DOWNLOAD)

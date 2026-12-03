@@ -9601,9 +9601,10 @@ def intel_control_setup(a) -> int:
     from strata_control import intel_app
     say("Strata on an Intel Arc card (the SYCL engine)")
     step(1, "checking this computer")
-    if not intel_app.supported_here():
-        fail("the Intel Arc engine runs on Linux only", "there is no Windows or Mac Intel engine yet")
     family = a.family or "qwen"
+    kind = "inkling" if family in INKLING_FAMILIES else "hy4" if family in HY4_FAMILIES else "qwen"
+    if not intel_app.route_here(kind):
+        fail("this model has no Intel Arc engine for this computer yet", "Linux runs every Intel route; Windows runs Ling-3.2-Air and Inkling-2-Mini; there is no Mac Intel engine")
     if family in HY4_FAMILIES or family in INKLING_FAMILIES:
         cards = intel_app.arc_cards()
         if not cards:
@@ -10869,12 +10870,7 @@ def ling32_intel_cards(platform: str | None = None) -> list[dict]:
         if platform.startswith("linux"):
             return [dict(c) for c in intel_app.arc_cards()]
         if platform.startswith("win"):
-            from strata_control import engine_component as ec
-            cards = []
-            for ad in ec.windows_display_adapters():
-                if ad.get("vendor") == "8086" and "arc" in str(ad.get("name", "")).lower() and float(ad.get("vram_gb") or 0) >= 4.0:
-                    cards.append({"vendor": "intel", "name": str(ad["name"]), "vram_gb": float(ad["vram_gb"]), "usable": True, "index": len(cards)})
-            return cards
+            return intel_app.windows_arc_cards()                       # the same list the app's hardware report uses
     except Exception:                                          # noqa: BLE001 - a probe that fails lists nothing
         pass
     return []
