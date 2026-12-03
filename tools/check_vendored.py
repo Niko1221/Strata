@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify engine/third_party/strata-ggml, strata-gguf-py, strata-llama and stb against their manifests (UPSTREAM.md).   python tools/check_vendored.py [--upstream <llama.cpp dir>]
+"""Verify engine/third_party/strata-ggml, strata-gguf-py and stb against their manifests (UPSTREAM.md).   python tools/check_vendored.py [--upstream <llama.cpp dir>]
 
 The vendored ggml / ggml-cuda sources are frozen at the llama.cpp commit named in UPSTREAM.md.  The manifest lists every file with its
 kind and sha256 (text files are hashed with LF line ends, so a Windows checkout agrees with a Linux one):
@@ -25,7 +25,6 @@ import sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 TREE = os.path.join("engine", "third_party", "strata-ggml")
-IDENTITY = ()      # a tree that keeps llama.cpp's layout and has no file under another name (engine/third_party/strata-llama): an empty map, every file `upstream`
 GGML_RENAMED = {}   # (no file of engine/third_party/strata-ggml has another name upstream: the quant header is ours since 0.2.16, engine/include/strata/quant)
 # every vendored tree: (folder, maps a path in the tree to the path in the llama.cpp checkout at the pin)
 GGUF_PY_MAP = (("gguf/", "gguf-py/gguf/"), ("converter/conversion/", "conversion/"), ("converter/convert_hf_to_gguf.py", "convert_hf_to_gguf.py"),
@@ -165,7 +164,6 @@ def main(argv=None):
     problems = []
     summary = [check_tree(a.root, TREE, None, a.upstream, problems),
                check_tree(a.root, os.path.join("engine", "third_party", "strata-gguf-py"), GGUF_PY_MAP, a.upstream, problems),
-               check_tree(a.root, os.path.join("engine", "third_party", "strata-llama"), IDENTITY, a.upstream, problems),
                check_tree(a.root, os.path.join("engine", "third_party", "stb"), STB_MAP, a.upstream, problems)]
     for p in problems:
         print("check_vendored: " + p)

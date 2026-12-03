@@ -62,6 +62,6 @@ test('a message no skill picks, and a disabled skill, add nothing', () => {
 test('no plain chat path of the host puts skill instructions in the system prompt', () => {
   const src = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
   assert.equal((src.match(/skillInstructions\(/g) ?? []).length, 0);
-  assert.equal((src.match(/withSkills\(skillState/g) ?? []).length, 3);
-  assert.equal((src.match(/historyWithSkills\(skillState/g) ?? []).length, 3);
+  assert.equal((src.match(/withSkills\(skillState/g) ?? []).length, 4);
+  assert.equal((src.match(/historyWithSkills\(skillState/g) ?? []).length, 4);
 });
