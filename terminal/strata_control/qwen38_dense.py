@@ -7,7 +7,7 @@ from pathlib import Path
 ARCH = "qwen38_dense"
 KV = ("auto", "f16", "k8v4", "spin8_k8v4", "f16_turbo2", "f16_turbo3", "f16_turbo4")
 LANGUAGES = ("ja", "model-default")
-CODECS = {"F32", "F16", "BF16", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "IQ2_S", "IQ3_S", "IQ4_XS", "PQ2_0"}
+CODECS = {"F32", "F16", "BF16", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "IQ2_S", "IQ3_S", "IQ4_XS", "PQ2_0", "PTQ1_0"}
 
 def preview(metadata: dict, files: int) -> tuple[dict | None, str | None]:
     if metadata.get("architecture") != "qwen35":

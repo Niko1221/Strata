@@ -2147,7 +2147,7 @@ async function api(req, res, path, method, url) {
       }
       const candidate=models.library().variants.find(v=>v.id===id);if(!candidate||!models.isOnDisk(id)||['loading','downloading','unloading'].includes(candidate.state))return error(res,409,'Download this model before loading it.');
       const loadConfig={ beginner: store.get().beginner, expert: engine.params(), serving: store.get().serving };
-      const prismFormats=new Set(['PQ2_0','PTQ1_0','NVFP4','Q4_K','Q4_K_M']);
+      const prismFormats=new Set(['PQ2_0','NVFP4','Q4_K','Q4_K_M']);
       const needsPrism=candidate.local && (candidate.local.architecture==='inkling2_loop' || prismFormats.has(candidate.quant));
       if (needsPrism && localBackendChoice(loadConfig.expert)==='Automatic') {
         await engine.patch({ expert: [{ id: 'runtime.backend', value: 'PrismML' }] });
