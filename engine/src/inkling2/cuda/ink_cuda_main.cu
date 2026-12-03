@@ -139,7 +139,7 @@ int main(int argc, char** argv) {
     runner.init(parallel, max_ctx, chunk, kvd);
 
     InkDSpark dspark(runner);
-    if (use_dspark && model.man.has_dspark) dspark.init(runner.max_ctx, 512);
+    if (use_dspark && model.man.has_dspark && !runner.loopcd) dspark.init(runner.max_ctx, 512);   // LoopCD: no drafting (its commits do not cover the reference visits)
 
     // Build prompt token IDs (realistic default prompt if --tokens not passed)
     std::vector<int32_t> prompt;
