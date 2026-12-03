@@ -32376,7 +32376,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1239,
+     "line": 1251,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32547,7 +32547,7 @@
     },
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 703,
+     "line": 721,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32613,7 +32613,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 489,
+     "line": 507,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32712,7 +32712,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 844,
+     "line": 856,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32778,7 +32778,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1793,
+     "line": 1805,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33069,7 +33069,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 820,
+     "line": 832,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33102,7 +33102,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1922,
+     "line": 1953,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33168,7 +33168,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1650,
+     "line": 1669,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33201,7 +33201,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1651,
+     "line": 1670,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33240,7 +33240,7 @@
     },
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 862,
+     "line": 874,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33273,7 +33273,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1756,
+     "line": 1787,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33899,6 +33899,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_REGROW_TRACE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_engine.cu",
+     "line": 492,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "defc0ba4c8",
+   "first_date": "2026-12-03",
+   "since": null,
+   "last_commit": "defc0ba4c8",
+   "last_date": "2026-12-03",
+   "status": "research",
+   "owner": "L32",
+   "note": "make_room prints every check of an allocation of 8 MiB or more (card free, total, margin, released or not) instead of only the first four; diagnostic (L32-SMALL)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_ROUTE_EARLY",
    "backends": [
     "cuda-hip"
@@ -34044,7 +34077,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 897,
+     "line": 909,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34110,7 +34143,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1690,
+     "line": 1721,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34176,7 +34209,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 934,
+     "line": 946,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34308,7 +34341,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 925,
+     "line": 937,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34374,7 +34407,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 488,
+     "line": 506,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34604,11 +34637,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "2754fa02c8",
+   "first_date": "2026-12-03",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "2754fa02c8",
+   "last_date": "2026-12-03",
    "status": "rollback",
    "owner": "L32",
    "note": "the packed AMD gfx12 trunk GEMM, default on, bit-identical; 0 turns it off",
