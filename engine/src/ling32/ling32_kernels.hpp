@@ -25,7 +25,7 @@ namespace strata::ling32::gpu {
 // ---- programmatic dependent launch (sm_90+): a kernel launched through launch_pdl may start while the previous kernel of the stream is still running; it must call dev::pdl_wait() before it reads
 // anything the previous kernels wrote (weights may be prefetched before).  Off (plain launches) unless the engine switches it on.
 inline bool g_pdl_on = false;
-#if !defined(STRATA_USE_HIP)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_USE_SYCL)
 template <typename... KA, typename... A>
 inline void launch_pdl(void (*k)(KA...), dim3 g, dim3 b, size_t smem, cudaStream_t s, A... a) {
     cudaLaunchConfig_t cfg{};
@@ -36,13 +36,15 @@ inline void launch_pdl(void (*k)(KA...), dim3 g, dim3 b, size_t smem, cudaStream
     cfg.attrs = at; cfg.numAttrs = g_pdl_on ? 1 : 0;
     cudaLaunchKernelEx(&cfg, k, static_cast<KA>(a)...);
 }
+#elif defined(STRATA_USE_SYCL)
+// SYCL: no kernel pointers, no programmatic dependent launch (kernels are SYCL lambdas inside the launchers of src/ling32/sycl/)
 #else
 template <typename... KA, typename... A>
 inline void launch_pdl(void (*k)(KA...), dim3 g, dim3 b, size_t smem, cudaStream_t s, A... a) { hipLaunchKernelGGL(k, g, b, smem, s, static_cast<KA>(a)...); }
 #endif
 
 inline int device_smem_optin() {   // the largest dynamic shared memory a block may request on the current device (opt-in); 64 KiB where the query is not available
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(STRATA_USE_SYCL)
     return 64 * 1024;
 #else
     static std::atomic<int> cache[64];
