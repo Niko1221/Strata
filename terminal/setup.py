@@ -9597,6 +9597,7 @@ def _select_sycl_cards(a, cards: list[dict]) -> list[dict]:
     return list(cards[:1])
 
 
+INTEL_FAST_MIN_RAM_GB = 32            # IQ2_XS / IQ3_S with the DFlash2 drafter on an Intel Arc (the default since 2026-12-03): QFN-B70's B70 box with 32 GB: free RAM down to 10.6 GiB (IQ2_XS) and 6.2 GiB (IQ3_S, commit 44 GiB): said, not refused
 INTEL_GGUF_MIN_RAM_GB = 24            # an Arc run of a Qwen size keeps about 20 GB of the PC's RAM busy (QFN-B70, the B70 box with 32 GB: 20 GB free at the lowest with IQ3_S): said, not refused
 
 
@@ -9674,6 +9675,11 @@ def intel_control_setup(a) -> int:
     sel_cards = _select_sycl_cards(a, cards) if cards else []
     vram = max((float(c.get("vram_gb") or 0) for c in (sel_cards or cards)), default=0.0)
     ok("graphics card: " + (", ".join(f"{c['name']} ({c['vram_gb']:g} GB)" for c in cards) or "an Intel Arc"))
+    from strata_control import drafting as _drafting
+    _ram = ram_gb()
+    if model in ("IQ2_XS", "IQ3_S") and family in ("qwen", "coder") and not _drafting.INTEL_PLAIN_BY_DEFAULT and _ram and _ram < INTEL_FAST_MIN_RAM_GB:
+        warn(f"this computer has {_ram:.0f} GB of RAM: {model} with the fast drafter (DFlash2) on an Intel Arc needs about {INTEL_FAST_MIN_RAM_GB} GB; with less it may run slowly or not start. "
+             "Choose drafting Off for the plain mode, which needs less.")
     if a.check:
         return 0
     SHAPE_ENGINE.clear()

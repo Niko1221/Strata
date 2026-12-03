@@ -141,7 +141,8 @@ class ArcInstall(unittest.TestCase):
             self.assertEqual(self.packed, str(data / "packs" / "iq2_xs"))
             cfg = json.loads((home / "strata-iq2_xs.json").read_text(encoding="utf-8"))
         a = cfg["args"]
-        self.assertEqual((cfg["backend"], a[a.index("--spec") + 1], a[a.index("--suffix-draft") + 1]), ("sycl", "2", "0"))      # IQ2_XS on Windows: plain decode
+        self.assertEqual((cfg["backend"], a[a.index("--spec") + 1]), ("sycl", "2"))
+        self.assertNotIn("--suffix-draft", a)                                    # IQ2_XS on Windows: fast mode by default (owner, 2026-12-03): the drafting rule adds DFlash2 at Load, nothing forces plain
 
     def test_a_pack_that_is_not_gated_on_windows_keeps_the_block_with_its_words(self):
         with tempfile.TemporaryDirectory() as t:
@@ -175,6 +176,19 @@ class ArcInstall(unittest.TestCase):
             self.assertTrue(any("not enough free disk space" in m for m in self.said), self.said)
             self.run_setup(self.args(), data, home, ram=16.0)
             self.assertTrue(any(m.startswith("WARN") and "16 GB of RAM" in m for m in self.said), self.said)
+
+    def test_the_fast_drafter_ram_note(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            data, home = t / "Strata-data", t / "install"
+            data.mkdir()
+            home.mkdir()
+            self.run_setup(self.args(model="IQ3_S"), data, home, ram=16.0)
+            self.assertTrue(any(m.startswith("WARN") and "32 GB" in m and "DFlash2" in m for m in self.said), self.said)
+            self.run_setup(self.args(model="IQ3_S"), data, home, ram=64.0)
+            self.assertFalse(any("DFlash2" in m for m in self.said), self.said)
+            self.run_setup(self.args(model="IQ2_XS", family="qwen"), data, home, ram=64.0)
+            self.assertFalse(any("32 GB" in m for m in self.said), self.said)
 
     def test_files_that_are_there_download_nothing(self):
         with tempfile.TemporaryDirectory() as t:

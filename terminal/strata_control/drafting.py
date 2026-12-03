@@ -1547,10 +1547,12 @@ def canonical_pack(args: list[Any] | None = None) -> bool:
         return False
 
 
-#: Intel Arc (the SYCL engine), Qwen3.8-Flash-Next IQ2_XS and IQ3_S: Auto is NO drafter, the plain decode QFN-B70 gated on the B70.  With DFlash2 (Auto's pick wherever the engine has it) the Windows run starts with
+#: Owner decision 2026-12-03 09:05: Qwen IQ2_XS and IQ3_S on an Intel Arc on Windows default to FAST mode (DFlash2, --spec 6), the same as Linux Arc, so this is False; plain decode stays available (below).
+#: Intel Arc (the SYCL engine), Qwen3.8-Flash-Next IQ2_XS and IQ3_S: True = Auto is NO drafter, the plain decode QFN-B70 gated on the B70.  With DFlash2 (Auto's pick wherever the engine has it) the Windows run starts with
 #: `--spec 6` and the drafter (decode 77-114 tok/s, about twice plain, acceptance 90 %), which was not gated: speculation with this pack is not bit-equal to plain decode (near-tie flips from token 56 to 185 with spec 2).
-#: ONE switch: set False and Auto is DFlash2 on Intel again if the owner chooses speed over exact answers (the person can name a drafter in Settings either way).
-INTEL_PLAIN_BY_DEFAULT = True
+#: ONE switch: False (now) = Auto is DFlash2 on Intel (speed); True = plain decode by default (exact).  The person can name a drafter or Off in Settings either way: with Off a Windows Intel IQ2_XS / IQ3_S install is written
+#: with `--suffix-draft 0` (strata_cli/launch/adopt.py), which is the plain decode (a 2-token window, no draft proposed).
+INTEL_PLAIN_BY_DEFAULT = False
 #: The platforms it applies to (sys.platform prefixes).  Windows only for now: that is where the B70 gate measured it and where the app's Load put DFlash2 on without a gate.  Linux Arc keeps its tuned
 #: DFlash2 default for IQ3_S (CLASS_DEFAULTS, tests/terminal/test_drafting_tuned.py); add "linux" here, and update those tests, if the owner wants the plain decode there too.
 INTEL_PLAIN_PLATFORMS = ("win",)
