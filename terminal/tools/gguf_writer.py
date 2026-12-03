@@ -81,6 +81,7 @@ class _Tensor:
     shape: list[int]          # GGUF order: dim 0 varies fastest
     type_name: str
     data: bytes
+    type_id: int | None = None   # set by add_raw(): a numeric ggml type id with no name in TYPE_IDS
 
 
 class GGUFWriter:
@@ -122,6 +123,13 @@ class GGUFWriter:
             raise ValueError(f"{name}: {a.shape} does not cover shape {shape}")
         per_row = quantize_q2_0(a.reshape(-1))          # row-major: row 0 first
         self.tensors.append(_Tensor(name, list(shape), "Q2_0", per_row))
+
+    def add_raw(self, name: str, shape: list[int], type_id: int, raw: bytes) -> None:
+        """A tensor already encoded in its own ggml type - copied through byte for byte, with no
+        re-encoding and no name lookup in TYPE_IDS (which only knows F32/F16/Q2_0). For round-tripping
+        an existing GGUF's tensors unchanged (tools/loop_convert.py): every type this writer cannot
+        itself PRODUCE, it can still carry through, because `write()` only needs the numeric id back."""
+        self.tensors.append(_Tensor(name, list(shape), "RAW", bytes(raw), type_id=type_id))
 
     # ---- serialisation
     def _kv_bytes(self, key: str, type_name: str, value) -> bytes:
@@ -165,7 +173,7 @@ class GGUFWriter:
             infos += struct.pack("<Q", len(t.name)) + t.name.encode("utf-8")
             infos += struct.pack("<I", len(t.shape))
             infos += struct.pack(f"<{len(t.shape)}Q", *t.shape)
-            infos += struct.pack("<I", TYPE_IDS[t.type_name])
+            infos += struct.pack("<I", t.type_id if t.type_id is not None else TYPE_IDS[t.type_name])
             infos += struct.pack("<Q", offset)
             offset += len(t.data)
             offset = (offset + self.alignment - 1) // self.alignment * self.alignment
