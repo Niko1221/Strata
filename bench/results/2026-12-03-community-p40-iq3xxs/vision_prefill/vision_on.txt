@@ -1,0 +1,8 @@
+{"target": "16K", "seed": 101, "chars": 23051, "prompt_tokens": 14727, "prompt_ms": 32248.9, "tps": 456.7, "wall": 32.8, "err": null}
+{"target": "16K", "seed": 102, "chars": 23092, "prompt_tokens": 14726, "prompt_ms": 29045.9, "tps": 507.0, "wall": 29.6, "err": null}
+{"target": "16K", "seed": 103, "chars": 23070, "prompt_tokens": 14742, "prompt_ms": 29188.2, "tps": 505.1, "wall": 29.7, "err": null}
+{"target": "32K", "seed": 201, "chars": 46032, "prompt_tokens": 29340, "prompt_ms": 58050.1, "tps": 505.4, "wall": 58.6, "err": null}
+{"target": "32K", "seed": 202, "chars": 46014, "prompt_tokens": 29368, "prompt_ms": 58144.6, "tps": 505.1, "wall": 101.7, "err": null}
+{"target": "32K", "seed": 203, "chars": 46036, "prompt_tokens": 29387, "prompt_ms": 58143.6, "tps": 505.4, "wall": 62.6, "err": null}
+{"tag": "VISION_ON", "target": "16K", "n": 3, "tps_list": [456.7, 507.0, 505.1], "median": 505.1}
+{"tag": "VISION_ON", "target": "32K", "n": 3, "tps_list": [505.4, 505.1, 505.4], "median": 505.4}
