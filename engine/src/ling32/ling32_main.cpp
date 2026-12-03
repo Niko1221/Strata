@@ -753,6 +753,17 @@ int cmd_run(const RunOpts& o_in) {
 #endif
         igpu_zero_copy = win_igpu && o.tier != "vram";
         uint64_t plan_vram = fr, plan_ram = host_ram_available(), win_ram_budget = 0;
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+        if (o.vram_budget_gib <= 0 && o.tier != "vram") {
+            // Windows NVIDIA (WDDM): the driver's system-memory fallback lets an allocation that does not fit into dedicated memory succeed in shared system memory, so a card the plan fills to about 97 % spills
+            // part of the prompt-time buffers (KV growth, scratch, driver and desktop) to shared memory and the kernels read them over PCIe: a 33,784-token prompt on a 12 GB card took 577-661 s, and 116 s with
+            // --vram-budget-gib 9.6 (99 s with regrow off).  The plan therefore leaves STRATA_L32_WIN_VRAM_EXTRA_MB (default 900 MiB, on top of the planner's own 600 MiB: about 1.5 GiB below what is free)
+            // unplanned.  An explicit --vram-budget-gib is the person's own budget and is not touched.
+            static const uint64_t extra = [] { const char* e = std::getenv("STRATA_L32_WIN_VRAM_EXTRA_MB"); return static_cast<uint64_t>(e && e[0] ? std::max(0, std::atoi(e)) : 900) << 20; }();
+            plan_vram = fr > extra ? fr - extra : 0;
+            if (extra) std::printf("Windows: the card plan leaves %.2f GiB more of the free memory unplanned (the driver's system-memory fallback would otherwise page the prompt buffers; STRATA_L32_WIN_VRAM_EXTRA_MB)\n", extra / 1073741824.0);
+        }
+#endif
         if (win_igpu && o.tier != "vram") {
             constexpr uint64_t kGiBu = 1ull << 30;
             l32::trace("main: probing the GPU allocation cap");

@@ -32376,7 +32376,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1239,
+     "line": 1250,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32547,7 +32547,7 @@
     },
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 703,
+     "line": 717,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32613,7 +32613,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 489,
+     "line": 503,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32712,7 +32712,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 844,
+     "line": 855,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32778,7 +32778,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1793,
+     "line": 1804,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33069,7 +33069,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 820,
+     "line": 831,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33102,7 +33102,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1922,
+     "line": 1949,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33168,7 +33168,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1650,
+     "line": 1665,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33201,7 +33201,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1651,
+     "line": 1666,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33240,7 +33240,7 @@
     },
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 862,
+     "line": 873,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33273,7 +33273,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1756,
+     "line": 1783,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34044,7 +34044,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 897,
+     "line": 908,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34110,7 +34110,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1690,
+     "line": 1717,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34176,7 +34176,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 934,
+     "line": 945,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34308,7 +34308,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 925,
+     "line": 936,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34374,7 +34374,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 488,
+     "line": 502,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34604,14 +34604,47 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "2754fa02c8",
+   "first_date": "2026-12-03",
+   "since": null,
+   "last_commit": "2754fa02c8",
+   "last_date": "2026-12-03",
+   "status": "rollback",
+   "owner": "L32",
+   "note": "the packed AMD gfx12 trunk GEMM, default on, bit-identical; 0 turns it off",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_WIN_VRAM_EXTRA_MB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 762,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "900",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
    "first_commit": null,
    "first_date": null,
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "rollback",
+   "status": "research",
    "owner": "L32",
-   "note": "the packed AMD gfx12 trunk GEMM, default on, bit-identical; 0 turns it off",
+   "note": "Windows NVIDIA only (WDDM): MiB of the card's free memory the tier plan leaves unplanned on top of its own 600 MiB (default 900, about 1.5 GiB below free); the driver's system-memory fallback otherwise pages the prompt-time buffers to shared memory (owner 12 GB card, 33K prompt: 577-661 s against 116 s with a 9.6 GiB budget); 0 switches it off; an explicit --vram-budget-gib is not touched (L32-CUDA)",
    "retire_after": "",
    "retired_in": ""
   },
