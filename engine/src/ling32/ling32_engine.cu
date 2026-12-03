@@ -1279,6 +1279,9 @@ bool Ling32Engine::init(GpuModel& model, const EngineOptions& o, std::string& er
         if (wmma && std::strncmp(prop.gcnArchName, "gfx12", 5) == 0) {
             if (gpu::g_w2_nt == 0) gpu::g_w2_nt = 4;     // 0 = not set by the env or a config part
             if (gpu::g_w2_etn == 0) gpu::g_w2_etn = 2;
+            if (gpu::g_w2_pack < 0) gpu::g_w2_pack = 1;   // the packed trunk GEMM (bit-identical, +12 % prompt reading at 4K on the R9700); STRATA_L32_W2_PACK=0 / config part pack0 turns it off
+        } else {
+            gpu::g_w2_pack = 0;   // the packed kernel is written for the 8-half fragments of gfx12 only (gfx11 / Strix keep the unpacked kernel)
         }
     }
 #endif

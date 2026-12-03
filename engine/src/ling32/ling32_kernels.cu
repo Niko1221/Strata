@@ -17,6 +17,7 @@
 
 namespace strata::ling32::gpu {
 int g_w2_nt = [] { const char* e = std::getenv("STRATA_L32_W2_NT"); return e ? std::atoi(e) : 0; }();
+int g_w2_pack = [] { const char* e = std::getenv("STRATA_L32_W2_PACK"); return e ? std::atoi(e) : -1; }();   // AMD trunk GEMM from a coalesced repack of the S8 weights: 1 on, 0 off, -1 = by the device (on for gfx12)
 int g_w2_etn = [] { const char* e = std::getenv("STRATA_L32_W2_ETN"); return e ? std::atoi(e) : 0; }();
 
 #define L32_CHECK(call)                                                                                    \
@@ -481,6 +482,7 @@ const void* w2_split_acts(const float* x, size_t rows_n, int K, int mode, cudaSt
     return (mode & 1) ? w2_split_impl<1>(x, rows_n, K, s, dl, dm) : w2_split_impl<0>(x, rows_n, K, s, dl, dm);
 }
 void w2_reserve(cudaStream_t s) {
+    if (g_w2_pack > 0) (void)w2p_scratch(s);   // the repack scratch of the packed trunk GEMM, taken here with the other scratch (before the KV cache); nullptr = no room, the unpacked kernel is used
     std::lock_guard<std::mutex> lk(w2_mu());
     W2Scratch& sc = w2_map()[s];
     if (!sc.p) {

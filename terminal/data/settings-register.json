@@ -32343,7 +32343,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1236,
+     "line": 1239,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32376,7 +32376,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_kernels.cu",
-     "line": 586,
+     "line": 588,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32693,11 +32693,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "e1b809c30e",
+   "first_date": "2026-12-03",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "e1b809c30e",
+   "last_date": "2026-12-03",
    "status": "research",
    "owner": "L32",
    "note": "measurement: bit mask of the lookahead predictors the tier run computes (1: the k=2 list, 2: the k=4 list, 3: both); default by tier (B: k=4). Use with STRATA_L32_PF_K.",
@@ -32745,7 +32745,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1789,
+     "line": 1793,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33069,7 +33069,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1919,
+     "line": 1922,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33135,7 +33135,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1647,
+     "line": 1650,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33168,7 +33168,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1648,
+     "line": 1651,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33207,7 +33207,7 @@
     },
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 859,
+     "line": 862,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33240,7 +33240,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1753,
+     "line": 1756,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33389,7 +33389,7 @@
    "first_commit": "f0586e6c71",
    "first_date": "2026-12-03",
    "since": null,
-   "last_commit": "f0586e6c71",
+   "last_commit": "e1b809c30e",
    "last_date": "2026-12-03",
    "status": "research",
    "owner": "L32",
@@ -34011,7 +34011,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 894,
+     "line": 897,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34025,11 +34025,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "e1b809c30e",
+   "first_date": "2026-12-03",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "e1b809c30e",
+   "last_date": "2026-12-03",
    "status": "research",
    "owner": "L32",
    "note": "experiment, NOT exact: drop a decode / verify token's routed experts whose share of its routing weight is below this value (the top expert is kept, weights renormalized, the tier store fetches nothing for them); default 0 (off)",
@@ -34077,7 +34077,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1687,
+     "line": 1690,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34143,7 +34143,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 931,
+     "line": 934,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34275,7 +34275,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 922,
+     "line": 925,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34491,7 +34491,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_kernels.cu",
-     "line": 20,
+     "line": 21,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34546,6 +34546,39 @@
    "status": "research",
    "owner": "L32",
    "note": "AMD WMMA (gfx11 / gfx12) trunk GEMM: tokens per block = 16 x this (2 or 4); 0 / unset = by the device (4 on gfx12)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_W2_PACK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_kernels.cu",
+     "line": 20,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "-1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "L32",
+   "note": "AMD gfx12 trunk GEMM (S8, tc-mode 2): repack the weights per call into the fragment layout, bit-identical; default 1 on gfx12, 0 = the unpacked kernel (rollback). Config parts pack0 / pack1.",
    "retire_after": "",
    "retired_in": ""
   },
