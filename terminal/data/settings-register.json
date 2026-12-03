@@ -36750,8 +36750,8 @@
    "last_commit": "2754fa02c8",
    "last_date": "2026-12-03",
    "status": "rollback",
-   "owner": "",
-   "note": "AMD gfx12 (HIP) packed trunk GEMM from a coalesced repack of the S8 weights (L32-PREFILL): on by default, bit-identical, +12 % prompt reading at 4K on the R9700; STRATA_L32_W2_PACK=0 turns it off",
+   "owner": "L32",
+   "note": "the packed AMD gfx12 trunk GEMM, default on, bit-identical; 0 turns it off",
    "retire_after": "",
    "retired_in": ""
   },
