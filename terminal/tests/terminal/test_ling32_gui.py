@@ -254,10 +254,13 @@ class PlatformCodes(unittest.TestCase):
 
     def test_intel_has_no_engine_until_the_family_names_the_backend(self):
         card = [{"vendor": "intel", "vram_gb": 16.0, "usable": True, "arch": "xe", "name": "Arc B70"}]
+        # the Intel engine ships (0.2.25): the row says so and carries no "no Intel engine yet" note (GUI-LING's B70 app run found the note beside a working row)
         out = self.platform(card, 16.0, 64.0)
-        self.assertEqual((out["backend"], out["engine_exists"], self.codes(out)[0]), ("sycl", False, "intel_no_engine"))
-        with mock.patch.object(ling32_family, "BACKENDS", ling32_family.BACKENDS + ("sycl",)):      # the day the SYCL engine exists: no app change
-            self.assertTrue(self.platform(card, 16.0, 64.0)["engine_exists"])
+        self.assertEqual((out["backend"], out["engine_exists"]), ("sycl", True))
+        self.assertNotIn("intel_no_engine", self.codes(out))
+        with mock.patch.object(ling32_family, "BACKENDS", tuple(b for b in ling32_family.BACKENDS if b != "sycl")), mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", False):
+            off = self.platform(card, 16.0, 64.0)                                                   # the switches off: the old words
+        self.assertEqual((off["engine_exists"], self.codes(off)[0]), (False, "intel_no_engine"))
 
     def test_no_card_is_said_and_no_text_carries_a_speed_figure(self):
         out = self.platform([], None, 32.0)

@@ -483,13 +483,32 @@ struct Ling32Engine::StageCtx {
         if (E.provider_) E.provider_->grow_bytes(~static_cast<size_t>(0));
     }
 
+    // lazy KV / scratch regrow: before an allocation, make room in the pool if the card has less than BYTES + a margin free (STRATA_L32_ALLOC_MARGIN_MB, default 0 = off: only STRATA_L32_REGROW_TRACE=1 prints the checks): the store releases whole chunks of pool
+    // slots for the shortfall.  Waiting for cudaMalloc to fail is not enough where the driver over-commits (Windows WDDM pages the allocation to shared system memory instead of failing, and the kernels then
+    // read it over PCIe: a 33K-token prompt took 600 s instead of 100 s on a 12 GB card); the failure retry below stays as the backstop.
+    void make_room(size_t bytes) {
+        if (!E.provider_ || E.opt.kv_init_ctx <= 0) return;
+        static const size_t margin = [] { const char* e = std::getenv("STRATA_L32_ALLOC_MARGIN_MB"); return static_cast<size_t>(e && e[0] ? std::max(0, std::atoi(e)) : 0) * 1048576ull; }();
+        static const bool trace = [] { const char* f = std::getenv("STRATA_L32_REGROW_TRACE"); return f && f[0] == '1'; }();
+        if (margin == 0 && !trace) return;   // default: off, exactly the old behaviour (the failure retry below is the only release; a margin of 256 MiB cost 1-3 % of prefill and decode on a Linux 5070 and never fired on Windows, where the planner headroom is the fix)
+        static int n_print = 0;   // the first checks of a process are always printed (one short line each, at most 4): the numbers cudaMemGetInfo gives are what decides whether the pool makes room
+        for (int t = 0; t < 64; ++t) {
+            size_t fr = 0, tot = 0;
+            if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { (void)cudaGetLastError(); return; }
+            const bool low = fr < bytes + margin;
+            if ((trace && bytes >= (8u << 20)) || (n_print < 4 && bytes >= (8u << 20))) { ++n_print; std::printf("[make_room] alloc %.1f MiB, card free %.0f of %.0f MiB, margin %.0f MiB: %s\n", bytes / 1048576.0, fr / 1048576.0, tot / 1048576.0, margin / 1048576.0, low ? "releasing pool chunks" : "room"); }
+            if (!low) return;
+            if (E.provider_->release_bytes(bytes + margin - fr) == 0) { if (trace) std::printf("[make_room] the pool has nothing more to give\n"); return; }
+        }
+    }
+
     // one cudaMalloc; with a tier store attached (lazy KV / scratch regrow) a failure makes the store release whole chunks of pool slots and the allocation is tried again
     bool alloc_bytes(void** pp, size_t bytes, const char* what, std::string& err) {
         if (std::getenv("STRATA_L32_TRACE")) std::fprintf(stderr, "ling32: alloc %.1f MiB\n", bytes / 1048576.0);
         static const bool inject = [] { const char* f = std::getenv("STRATA_L32_LAZY_OOM"); return f && f[0] == '1'; }();   // test hook: the first allocation after the store is attached fails once, so the release-and-retry path runs
         cudaError_t e = cudaSuccess;
         if (inject && E.provider_ && E.opt.kv_init_ctx > 0 && !oom_injected) { oom_injected = true; e = cudaErrorMemoryAllocation; }
-        else e = cudaMalloc(pp, bytes);
+        else { make_room(bytes); e = cudaMalloc(pp, bytes); }
         // lazy latent KV: the tier store gave all the room the cache did not need to its pool; a later allocation (the prompt span's buffers, the prefill scratch, ...) takes chunks of pool slots back instead of failing
         for (int t = 0; e == cudaErrorMemoryAllocation && E.provider_ && E.opt.kv_init_ctx > 0 && t < 64; ++t) {
             (void)cudaGetLastError();
@@ -705,6 +724,7 @@ struct Ling32Engine::StageCtx {
         for (size_t il = 0; il < cache.size(); ++il) {
             if (!cache[il] || kv_cap_l[il] >= ncap) continue;
             void* nb = nullptr;
+            make_room(nbytes);
             cudaError_t e = cudaMalloc(&nb, nbytes);
             for (int t = 0; e != cudaSuccess && E.provider_ && t < 64; ++t) {
                 (void)cudaGetLastError();
@@ -921,6 +941,8 @@ struct Ling32Engine::StageCtx {
             gpu::gemv_f32(M.gate_w, c.n_exp, D, cur, N, rlog, st);
             gpu::alflb_route(rlog, nullptr, M.gate_bias, c.n_exp, c.n_group, c.topk_group, c.top_k, c.routed_scale, true, ridx, rw, N, st);
         }
+        // opt-in, not exact (--skip-tau / STRATA_L32_SKIP_TAU): drop a decode / verify token's routed experts below tau of its routing weight (the tier store then fetches nothing for them)
+        if (o.skip_tau > 0.0f && N <= 16 && il < c.n_layers) gpu::prune_experts(ridx, rw, N, c.top_k, o.skip_tau, st);
         if (uniq_on && N > 1 && il < c.n_layers) gpu::count_unique(ridx, N * c.top_k, c.n_exp, d_uniq + il, st);
         if (il < c.n_layers && h_ridx[il]) {
             cudaMemcpyAsync(h_ridx[il], ridx, static_cast<size_t>(N) * c.top_k * sizeof(int), cudaMemcpyDeviceToHost, st);
@@ -1255,7 +1277,7 @@ bool Ling32Engine::init(GpuModel& model, const EngineOptions& o, std::string& er
         auto off = [](bool& f, const char* what) { if (f) { std::fprintf(stderr, "ling32: %s is not available on SYCL yet, ignored\n", what); f = false; } };
         off(opt.cuda_graph, "--graph");
         off(opt.pdl, "--pdl");
-        off(opt.mla_expanded, "--mla-prefill expanded");
+        if (opt.mla_expanded && !gpu::mla_exp_ok(128, 64, 128, 512)) off(opt.mla_expanded, "--mla-prefill expanded (needs the XMX engines)");   // the joint_matrix kernel of sycl/ling32_sy_k_mla_exp.cpp
         off(opt.fuse_experts, "--fuse-experts");
         // --tc (the trunk GEMMs of prefill chunks, sycl/ling32_sy_k_moe_xmx.cpp trunk_xmx_try) and --tc-moe (grouped experts) stay: XMX tiles where the device has them, else the float kernels.
         // STRATA_L32_TRUNK_XMX=0 keeps the scalar GEMV for the trunk (A/B).
@@ -1277,6 +1299,9 @@ bool Ling32Engine::init(GpuModel& model, const EngineOptions& o, std::string& er
         if (wmma && std::strncmp(prop.gcnArchName, "gfx12", 5) == 0) {
             if (gpu::g_w2_nt == 0) gpu::g_w2_nt = 4;     // 0 = not set by the env or a config part
             if (gpu::g_w2_etn == 0) gpu::g_w2_etn = 2;
+            if (gpu::g_w2_pack < 0) gpu::g_w2_pack = 1;   // the packed trunk GEMM (bit-identical, +12 % prompt reading at 4K on the R9700); STRATA_L32_W2_PACK=0 / config part pack0 turns it off
+        } else {
+            gpu::g_w2_pack = 0;   // the packed kernel is written for the 8-half fragments of gfx12 only (gfx11 / Strix keep the unpacked kernel)
         }
     }
 #endif
@@ -1652,7 +1677,19 @@ bool Ling32Engine::spec_init(const SpecParams& p, std::string& err) {
         I.m_probe = 0;
         spec_on_ = true;
         sstats_ = SpecStats{};
-        if (p.adaptive && p.mtp_calibrate) {   // measure the cycle time of every verify length now, once: the controller never changes its table during requests (seeded sampling stays reproducible)
+        // HIP with NO tier store (tier A, every expert resident; integrated or discrete): NO calibration.  Measured on the Strix Halo (Windows, gfx1151): with the calibration the adaptive controller ends on
+        // the plain path or drafts that are all rejected (acceptance 0.000, 29.5 tok/s); with the same adaptive controller and the calibration off (--spec-sweep ...,calibrate=0) the real request picks K from
+        // the cost model and its own acceptance and runs 42.1 tok/s (acceptance 0.633, ids exact); fixed K=1 / K=2 also run 41.4 / 42.1.  The synthetic calibration cycles there cost 141..146 ms per verify of
+        // 2..5 rows (real: 43.5 ms for 2 rows) or do not run as that length at all.  Every other path (CUDA, every HIP tier-store run: tier B / C, e.g. the R9700 pool) keeps its calibration.
+        bool hip_no_store = false;
+#if defined(STRATA_USE_HIP)
+        hip_no_store = provider_ == nullptr;
+#endif
+        if (hip_no_store && p.adaptive && p.mtp_calibrate) {
+            I.sp.mtp_calibrate = false;
+            std::fprintf(stderr, "ling32: MTP: HIP, all experts resident (no tier store): the adaptive K starts from the cost model (no calibration)\n");
+        }
+        if (p.adaptive && p.mtp_calibrate && !hip_no_store) {   // measure the cycle time of every verify length now, once: the controller never changes its table during requests (seeded sampling stays reproducible)
             std::string e2;
             if (!spec_calibrate(e2)) std::fprintf(stderr, "ling32: MTP calibration failed (%s); the adaptive K uses the cost model\n", e2.c_str());
         }

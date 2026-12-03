@@ -333,6 +333,35 @@ class Mtp(unittest.TestCase):
         self.assertTrue(with_mtp)
 
 
+class WindowsChunkInTheTerminal(unittest.TestCase):
+    """Variant (c): the Terminal writes the same chunk as setup: 2048 for the 12 GB class and up on Windows too (no extra flag), 256 for the 8 GB class on Windows in tier C."""
+
+    def plan(self, vram, ram, pin_half):
+        import tempfile
+        from pathlib import Path
+        from strata_cli.launch import adopt
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            model = root / "models"
+            model.mkdir()
+            (model / ling32_family.MODEL_FILE).write_bytes(b"x")
+            tok = root / "data" / "packs" / "ling-3.2-air-sq-96" / "tokenizer"
+            tok.mkdir(parents=True)
+            (tok / "vocab.json").write_text("{}")
+            cfg, problems = adopt.plan(family="ling-3.2-air", model="SQ-96", model_dir=model, data_dir=root / "data", src=root, context=32768, kv=None, model_name="Ling", family_def={"name": "ling"},
+                                       log=root / "x.log", backend="cuda", vram_gb=vram, ram_gb=ram, pin_half=pin_half, pack_name="ling-3.2-air-sq-96")
+            self.assertEqual(problems, [])
+            return cfg["args"]
+
+    def test_the_windows_rows(self):
+        for vram, ram, pin, chunk in ((11.95, 64.0, True, "2048"), (15.9, 64.0, True, "2048"), (23.5, 64.0, True, "2048"), (11.95, 64.0, False, "2048"), (11.95, 192.0, True, "2048"),
+                                      (7.8, 64.0, True, "256"), (7.8, 64.0, False, "2048"), (47.5, 64.0, True, "1024")):
+            a = self.plan(vram, ram, pin)
+            self.assertEqual(a[a.index("--chunk") + 1], chunk, (vram, ram, pin))
+            self.assertNotIn("--regrow", a)
+            self.assertNotIn("--vram-budget-gib", a)
+
+
 class Flags(unittest.TestCase):
     def parse(self, *argv):
         ap = argparse.ArgumentParser()
@@ -582,13 +611,14 @@ class FamilyData(unittest.TestCase):
     def test_intel_cards_get_the_chunk_of_their_class_and_no_cuda_tuning_flags(self):
         # L32-SYCL: the 20 to 44 GiB class (the 32 GB B70) 2048 like everywhere, the 8 to 16 GiB cards (A750, B580) 1024 (the CUDA rule gives them 256: pool slots), no --tc / --graph / --mla-kernel
         self.assertEqual([ling32_fit.chunk_for(g, backend="sycl") for g in (8, 12, 15.9, 19.9, 20, 31.16, 43.9, 44, 96)], [1024, 1024, 1024, 1024, 2048, 2048, 2048, 1024, 1024])
-        self.assertEqual([ling32_fit.chunk_for(g) for g in (8, 12, 15.9)], [256, 256, 2048])               # NVIDIA: the 16 GB class takes 2048 with the pool regrow
+        self.assertEqual([ling32_fit.chunk_for(g) for g in (8, 12, 15.9)], [2048, 2048, 2048])              # NVIDIA: the 12 GB class (11.5 GiB and up) and the 16 GB class take 2048 with the pool regrow
         self.assertEqual([ling32_fit.chunk_for(g, backend="hip") for g in (8, 15.9, 23.5, 26.9, 27, 31.9, 43.9, 47.5)], [256, 1024, 1024, 1024, 2048, 2048, 2048, 1024])      # AMD: no 2048 below the 32 GB class (no pool regrow on a Radeon yet)
         self.assertEqual(ling32_fit.plan(23.5, 64.0, backend="hip")["chunk"], 1024)
         self.assertEqual(ling32_fit.plan(23.5, 64.0)["chunk"], 2048)
         self.assertEqual(ling32_fit.plan(8.0, 32.0, backend="sycl")["chunk"], 1024)
         self.assertEqual(ling32_fit.plan(31.16, 64.0, backend="sycl")["chunk"], 2048)
-        self.assertEqual(ling32_fit.plan(8.0, 32.0)["chunk"], 256)
+        self.assertEqual(ling32_fit.plan(8.0, 32.0)["chunk"], 2048)          # the 8 GB class: 2048 since the loader-reserve fix (03006f62ed)
+        self.assertEqual(ling32_fit.plan(5.9, 32.0)["chunk"], 256)
         from strata_cli.launch import adopt
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             td = Path(td)
@@ -626,7 +656,9 @@ class FamilyData(unittest.TestCase):
                 return S.check_ling32(S.LaunchSettings(family="ling-3.2-air", mtp=mtp), vram_gb=16.0, ram_gb=64.0, vendor="intel", cards=[{"vendor": "intel", "name": name}])
             b70 = notes("Intel Arc Pro B70 Graphics")
             self.assertEqual([n for n in b70 if "on Intel Arc:" in n.text], [])                   # the tested card: no card line
-            self.assertEqual(len([n for n in b70 if "without MTP" in n.text]), 1)                  # MTP is not verified on Intel: said once
+            self.assertEqual([n for n in b70 if "without MTP" in n.text], [])                       # MTP is verified on Intel: no such line
+            with mock.patch.object(ling32_family, "SYCL_MTP_VERIFIED", False):
+                self.assertEqual(len([n for n in notes("Intel Arc Pro B70 Graphics") if "without MTP" in n.text]), 1)      # the switch off: said once
             self.assertEqual([n for n in notes("Intel Arc Pro B70 Graphics", mtp="on") if "without MTP" in n.text], [])
             a750 = notes("Intel Arc A750 Graphics")
             self.assertEqual(len([n for n in a750 if "on Intel Arc:" in n.text]), 1)

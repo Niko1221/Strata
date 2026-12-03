@@ -93,6 +93,7 @@ inline bool prefer_one_stage(F2 kern2, size_t smem2, F1 kern1, size_t smem1, int
     return o1 > o2;
 }
 extern int g_w2_nt;    // AMD WMMA GEMMs: tokens per block of the trunk GEMM = 16 x this (2 or 4; 0 = by the device: 4 on gfx12); STRATA_L32_W2_NT
+extern int g_w2_pack;   // AMD trunk GEMM from a coalesced repack of the S8 weights (bit-identical to the unpacked one): 1 on, 0 off, -1 = by the device (on for gfx12); STRATA_L32_W2_PACK
 extern int g_w2_etn;   // AMD WMMA routed experts: pairs per tile = 16 x this (1 or 2; 0 = by the device: 2 on gfx12); STRATA_L32_W2_ETN
 extern int g_kda_chunk_force;   // tests: 0 = by the device (32 where the 91 KiB of the 32-token chunk fit, else 16), 16 or 32 = that chunk length
 
@@ -212,6 +213,8 @@ extern int g_alflb_ref;   // 1: use the one-warp reference routing kernel (tests
 extern int g_alflb_look;   // 1: the lookahead lists (top_n > 8) also use the parallel kernel (default: HIP 1, CUDA 0; STRATA_L32_ALFLB_LOOKAHEAD)
 void alflb_route(const float* logits, const float* add_bias, const float* sel_bias, int E, int n_group, int topk_group, int top_n, float scale, bool weights, int* out_idx,
                  float* out_w, int N, cudaStream_t s);
+// dynamic expert skip (opt-in, not exact): drop the routed experts below tau of a token's routing weight (see the kernel); the dropped slot repeats the token's top expert with weight 0
+void prune_experts(int* ridx, float* rw, int N, int top_k, float tau, cudaStream_t s);
 
 // ---- SwiGLU with the per-layer clamp (lim <= 0: none)
 // out[t][r] = swiglu(gate_r . x_t, up_r . x_t) over two S8_K matrices in one pass; float activations, N <= 16 per launch group

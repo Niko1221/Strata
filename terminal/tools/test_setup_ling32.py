@@ -360,8 +360,12 @@ class EngineArgs(unittest.TestCase):
         self.assertEqual(args, ["--ctx", "32768", "--chunk", "4096", "--tc", "16", "--tc-moe", "128", "--graph", "--mla-kernel", "simt"])
 
     def test_a_small_card_gets_a_small_chunk_and_the_plan_is_in_the_result(self):
-        args, adv = setup.ling32_engine_args(ns(), 8.0, 16.0, False, 32768)
-        self.assertEqual(args[args.index("--chunk") + 1], "256")
+        args, adv = setup.ling32_engine_args(ns(), 5.9, 16.0, False, 32768)
+        self.assertEqual(args[args.index("--chunk") + 1], "256")           # a 6 GB card: the small chunk
+        args, adv = setup.ling32_engine_args(ns(), 8.0, 16.0, False, 32768, pin_half=False)
+        self.assertEqual(args[args.index("--chunk") + 1], "2048")          # the 8 GB class on Linux: 2048 (the loader-reserve fix)
+        args, adv = setup.ling32_engine_args(ns(), 8.0, 64.0, False, 32768, pin_half=True)
+        self.assertEqual(args[args.index("--chunk") + 1], str(setup.ling32_fit.WINDOWS_TIER_C_CHUNK))   # Windows in tier C: the one constant
         self.assertEqual(adv["tier"], "C")
         self.assertNotIn("--tier", args)                         # auto: the engine plans by itself with the same rule
 
@@ -452,8 +456,17 @@ class Install(unittest.TestCase):
         for flag in ("--graph", "--tc", "--tc-moe", "--mla-kernel"):
             self.assertNotIn(flag, cfg["args"])                                   # the SYCL engine ignores them: they stay out of the arguments
         self.assertEqual(cfg["args"][cfg["args"].index("--ctx") + 1], "65536")
-        self.assertEqual(cfg["args"][cfg["args"].index("--vision-device") + 1], "cpu")      # no GPU picture encoder on Intel yet
-        self.assertNotIn(ling32_family.MTP_CONFIG_KEY, cfg)                       # MTP is not verified on Intel: off unless asked
+        self.assertNotIn("--vision-device", cfg["args"])                           # the engine chooses where it reads pictures (its vision= word); the plan counts the processor
+        with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", True), mock.patch.object(ling32_family, "SYCL_VISION_DEVICE", "cpu"):      # the one-word fallback
+            _, w2, _, _ = self.run_install(backend="sycl", gpu_name="Intel Arc Pro B70", vram_gb=32.0, vision_beside=True)
+        a2 = w2["cfg"]["args"]
+        self.assertEqual(a2[a2.index("--vision-device") + 1], "cpu")
+        self.assertEqual(a2[a2.index("--vision-max-pixels") + 1], "1000000")
+        self.assertIn(ling32_family.MTP_CONFIG_KEY, cfg)                          # MTP is verified on Intel (SYCL_MTP_VERIFIED): the sidecar, mode auto (the engine's controller decides)
+        self.assertEqual(cfg.get(ling32_family.MTP_MODE_KEY), "auto")
+        with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", True), mock.patch.object(ling32_family, "SYCL_MTP_VERIFIED", False):
+            _, w3, _, _ = self.run_install(backend="sycl", gpu_name="Intel Arc Pro B70", vram_gb=32.0, mtp_beside=True)
+        self.assertNotIn(ling32_family.MTP_CONFIG_KEY, w3["cfg"])                 # the switch off: off unless asked
         self.assertFalse(any(s.startswith("warn Intel Arc") for s in says))        # the B70 is the tested card
         self.assertTrue(any("Memory plan for this PC: tier" in s for s in says))
 
@@ -463,7 +476,8 @@ class Install(unittest.TestCase):
             args = w["cfg"]["args"]
             return (args[args.index("--vision-max-pixels") + 1] if "--vision-max-pixels" in args else None), says
         with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", True):
-            self.assertEqual(cap(backend="sycl", gpu_name="Intel Arc Pro B70", vram_gb=32.0)[0], "1000000")      # Intel: no GPU encoder yet
+            self.assertIsNone(cap(backend="sycl", gpu_name="Intel Arc Pro B70", vram_gb=32.0)[0])              # Intel: serve adds the cap at the start unless the engine says vision=gpu (serve test)
+            self.assertTrue(any("downscaled to about 1 megapixel" in s for s in cap(backend="sycl", gpu_name="Intel Arc Pro B70", vram_gb=32.0)[1]))      # and setup says so
         self.assertEqual(cap(vram_gb=12.0)[0], "1000000")                                                      # a card under 24 GiB: the engine picks the CPU encoder
         self.assertEqual(cap(vram_gb=32.0, vision="cpu")[0], "1000000")                                         # any --vision-device cpu
         self.assertIsNone(cap(vram_gb=32.0)[0])                                                                # CUDA with the GPU encoder: uncapped
@@ -705,7 +719,7 @@ class Install(unittest.TestCase):
         rc, w, says, _ = self.run_install(vram_gb=8.0, ram=16)
         self.assertEqual(rc, 0)
         self.assertTrue(any("warn" in s and "read from the SSD" in s for s in says))
-        self.assertEqual(w["cfg"]["args"][w["cfg"]["args"].index("--chunk") + 1], "256")
+        self.assertEqual(w["cfg"]["args"][w["cfg"]["args"].index("--chunk") + 1], str(setup.ling32_fit.WINDOWS_TIER_C_CHUNK) if setup.WIN else "2048")   # 8 GB: 2048, Windows tier C the constant
 
 
 class ConfigAndCatalog(unittest.TestCase):

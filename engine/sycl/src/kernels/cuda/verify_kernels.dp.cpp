@@ -27,6 +27,9 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#ifdef OUT
+#undef OUT   // windows.h (via the SYCL headers): the kernels use OUT as a template parameter
+#endif
 
 #ifndef STRATA_PLAN_LOCAL
 #define STRATA_PLAN_LOCAL 1   // 0: the original one-thread plan kernel (A/B)

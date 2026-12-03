@@ -1547,6 +1547,28 @@ def canonical_pack(args: list[Any] | None = None) -> bool:
         return False
 
 
+#: Owner decision 2026-12-03 09:05: Qwen IQ2_XS and IQ3_S on an Intel Arc on Windows default to FAST mode (DFlash2, --spec 6), the same as Linux Arc, so this is False; plain decode stays available (below).
+#: Intel Arc (the SYCL engine), Qwen3.8-Flash-Next IQ2_XS and IQ3_S: True = Auto is NO drafter, the plain decode QFN-B70 gated on the B70.  With DFlash2 (Auto's pick wherever the engine has it) the Windows run starts with
+#: `--spec 6` and the drafter (decode 77-114 tok/s, about twice plain, acceptance 90 %), which was not gated: speculation with this pack is not bit-equal to plain decode (near-tie flips from token 56 to 185 with spec 2).
+#: ONE switch: False (now) = Auto is DFlash2 on Intel (speed); True = plain decode by default (exact).  The person can name a drafter or Off in Settings either way: with Off a Windows Intel IQ2_XS / IQ3_S install is written
+#: with `--suffix-draft 0` (strata_cli/launch/adopt.py), which is the plain decode (a 2-token window, no draft proposed).
+INTEL_PLAIN_BY_DEFAULT = False
+#: The platforms it applies to (sys.platform prefixes).  Windows only for now: that is where the B70 gate measured it and where the app's Load put DFlash2 on without a gate.  Linux Arc keeps its tuned
+#: DFlash2 default for IQ3_S (CLASS_DEFAULTS, tests/terminal/test_drafting_tuned.py); add "linux" here, and update those tests, if the owner wants the plain decode there too.
+INTEL_PLAIN_PLATFORMS = ("win",)
+INTEL_PLAIN_PACKS = re.compile(r"^qwen3\.8-flash-next-(iq2_xs|iq3_s)$")
+
+
+def _host_platform() -> str:
+    return sys.platform
+
+
+def intel_plain(backend: str | None, model_name: str | None) -> bool:
+    """Does Auto mean no drafter for this model on this engine (INTEL_PLAIN_BY_DEFAULT): the SYCL engine, one of INTEL_PLAIN_PACKS, on a platform of INTEL_PLAIN_PLATFORMS."""
+    return bool(INTEL_PLAIN_BY_DEFAULT and str(backend or "").strip().lower() == "sycl" and _host_platform().startswith(INTEL_PLAIN_PLATFORMS)
+                and INTEL_PLAIN_PACKS.match(str(model_name or "").strip().lower()))
+
+
 def choice_of(mode: Any, *, model_name: str | None = None, family: str | None = None, backend: str | None = None, archs: Any = None,
               args: list[Any] | None = None, vram_mib: float | None = None, canonical: bool | None = None) -> str:
     """The drafter the choice means for this model on this computer, before anything is looked up on disk: ``dflash2``, ``mtp`` or ``off``. Auto is DFlash2 wherever
@@ -1558,6 +1580,8 @@ def choice_of(mode: Any, *, model_name: str | None = None, family: str | None = 
         return "off"
     if asked == "mtp":
         return "mtp"
+    if asked == "auto" and intel_plain(backend, model_name):
+        return "off"                                          # Intel Arc IQ2_XS / IQ3_S: the plain decode that was gated (INTEL_PLAIN_BY_DEFAULT)
     if asked == "auto" and str(backend or "").strip().lower() != "metal" and (canonical_pack(args) if canonical is None else canonical):
         return "mtp"                                          # the canonical pack (the AVX-512 Q2_0): DFlash2 would end the start (#7090)
     entry = default_for(backend, model_name)
@@ -1583,6 +1607,8 @@ def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, fa
     asked = normalize(mode)
     if asked == "off":
         return Decision(asked, "off")
+    if asked == "auto" and intel_plain(backend, model_name):
+        return Decision(asked, "off")                         # no drafter, no note: it is what Auto means here
     want = choice_of(asked, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib)
     have_mtp = mtp_here is not False
     # DFlash2 stands in for a missing MTP layer wherever it may run on this card: also where Auto picks the MTP for the card class (the 12 GB card with IQ3_S), so a

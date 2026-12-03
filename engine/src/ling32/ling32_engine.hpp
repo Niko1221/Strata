@@ -64,6 +64,7 @@ struct EngineOptions {
     bool kda_chunked = true;       // N > 1: the chunk-parallel KDA form (false: the sequential recurrence)
     bool lookahead_group_mask = true;   // rank with the router's group-limited mask (top-4 of 8 groups); false: no mask (L32-ART: better at K >= 16, the tail a prefetcher fills)
     int lookahead_ks = 3;          // which predictors to evaluate: bit 0 = k 2, bit 1 = k 4 (the tiers use one)
+    float skip_tau = 0.0f;         // --skip-tau T / STRATA_L32_SKIP_TAU (opt-in, NOT exact, default off): a decode / verify token's routed experts whose share of its routing weight is below T are dropped (top expert kept, weights renormalized, nothing fetched for them)
     bool lookahead_k1 = false;     // L32-TIER: also a k = 1 prediction per MoE layer (its own router on the residual entering it); needs `lookahead` and a demand sink
     bool lookahead_stats = true;  // log prediction vs truth (off in a tier run unless asked: it costs host time per layer)
     bool lookahead = false;        // evaluate the Section 2 lookahead routers (needs LoadOptions::load_lookahead) and log prediction vs truth

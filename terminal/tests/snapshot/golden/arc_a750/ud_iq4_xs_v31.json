@@ -28,6 +28,8 @@
     "131072",
     "--vision",
     "no",
+    "--backend",
+    "sycl",
     "--drafter",
     "dflash2",
     "--data-dir",

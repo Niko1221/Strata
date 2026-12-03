@@ -51,7 +51,21 @@ public:
 
     bool encode(const PreparedImage& im, std::vector<float>& out, std::string& err, double* ms = nullptr) {
         const auto t0 = std::chrono::steady_clock::now();
-        const bool ok = cpu_ ? vision_encode_cpu(*cpu_, im, out, err, o_.threads) : gpu_->encode(im, out, err, nullptr, &gpu_stats_);
+        bool ok;
+        if (cpu_) {
+            ok = vision_encode_cpu(*cpu_, im, out, err, o_.threads);
+        } else {
+            std::string gerr;
+            ok = gpu_->encode(im, out, gerr, nullptr, &gpu_stats_);
+            if (!ok) {   // the GPU encoder refuses a picture that does not fit in the free device memory (or fails): this picture goes to the CPU encoder, the next one tries the GPU again
+                std::fprintf(stderr, "[vision] GPU encoder: %s; using the CPU encoder for this picture\n", gerr.c_str());
+                if (!cpu_fb_) {
+                    cpu_fb_.reset(new VisionWeights);
+                    if (!cpu_fb_->load(o_.file, err)) { cpu_fb_.reset(); return false; }
+                }
+                ok = vision_encode_cpu(*cpu_fb_, im, out, err, o_.threads);
+            }
+        }
         if (ms) *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return ok;
     }
@@ -61,6 +75,7 @@ private:
     VisionCfg cfg_;
     std::string backend_;
     std::unique_ptr<VisionWeights> cpu_;
+    std::unique_ptr<VisionWeights> cpu_fb_;   // host weights of the CPU fallback of a GPU encoder (loaded on the first picture that needs it)
     std::unique_ptr<VisionGpu> gpu_;
     VisionGpuStats gpu_stats_;
 };

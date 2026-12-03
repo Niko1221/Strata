@@ -88,7 +88,14 @@ int cmd_info_kv(const std::string& file) {
     Ling32File f;
     std::string err;
     if (!f.open(file, err, false)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
-    std::printf("arch=ling32 layers=%d vocab=%d drafter=none mtp=1 mtp_auto=1 images=1 tiers=A,B,C\n", f.cfg().n_layers, f.cfg().V);   // mtp=1: this engine takes --mtp FILE --spec mtp; mtp_auto=1: and --mtp-auto FILE
+    // vision=gpu: pictures are encoded on the GPU by default on this machine (the GPU encoder exists in this build and device 0 has 24 GB or more: vision_default_backend); vision=cpu: the CPU encoder.
+    // The launcher drops its pixel cap for the CPU encoder on the word gpu.
+#ifdef LING32_HAVE_CUDA
+    const char* vis_enc = vision_default_backend(vision_gpu_total_bytes(0));
+#else
+    const char* vis_enc = "cpu";
+#endif
+    std::printf("arch=ling32 layers=%d vocab=%d drafter=none mtp=1 mtp_auto=1 images=1 vision=%s tiers=A,B,C\n", f.cfg().n_layers, f.cfg().V, vis_enc);   // mtp=1: this engine takes --mtp FILE --spec mtp; mtp_auto=1: and --mtp-auto FILE
     return 0;
 }
 
@@ -210,6 +217,7 @@ struct RunOpts {
     int logits_rows_opt = -1;           // --logits-rows N: rows of the engine's logits buffer (0 = a whole chunk; -1 = 32 for --serve / --genjobs, which ask for few rows, else a whole chunk: the teacher-forced modes dump every row)
     int kv_init_opt = -1;               // --kv-init N: lazy latent KV, initial capacity in rows (0 = reserve the whole context up front; -1 = 16384 in tier B / C, the cache then grows with the conversation and the tier store gives pool slots back); STRATA_L32_LAZY_KV=0 also switches it off
     int kv_plan_rows = 0;               // set by make_plan: the rows make_sizes counts for the latent cache (0 = o.ctx)
+    float skip_tau = -1.0f;             // --skip-tau T: dynamic expert skip threshold (< 0: STRATA_L32_SKIP_TAU, default off)
     int regrow_opt = -1;                // --regrow on|off: scratch regrow (the activation scratch of a chunk only while a prompt is prefilled, the memory goes back to the expert pool for decode); -1 = STRATA_L32_REGROW (default off), tier B / C with lazy KV only
     int decode_rows_opt = 64;           // --decode-rows N: rows of the always-resident scratch set of scratch regrow
     bool regrow_plan = false;           // set by make_plan: make_sizes counts decode_rows_opt rows of activation scratch instead of the chunk
@@ -752,6 +760,18 @@ int cmd_run(const RunOpts& o_in) {
 #endif
         igpu_zero_copy = win_igpu && o.tier != "vram";
         uint64_t plan_vram = fr, plan_ram = host_ram_available(), win_ram_budget = 0;
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+        if (!integrated && o.tier != "vram") {
+            // Windows (WDDM) with a discrete card: the planner filled the card to the last 0.4 GiB (a 12 GB RTX 5070: "GPU memory 11.54 / 11.91 GiB used" at ready), and WDDM does not fail an allocation
+            // beyond the dedicated memory, it pages it into shared system memory: the prefill scratch, the graphs and the desktop's own use ended up there and a 33,784-token prompt took 620 s instead of 100 s.
+            // Plan against the free memory minus a headroom (STRATA_L32_WDDM_HEADROOM_MB, default 1536; 0 switches it off).
+            static const uint64_t headroom = [] { const char* e = std::getenv("STRATA_L32_WDDM_HEADROOM_MB"); return static_cast<uint64_t>(e && e[0] ? std::max(0, std::atoi(e)) : 1536) << 20; }();
+            if (headroom > 0) {
+                plan_vram = fr > headroom ? fr - headroom : 0;
+                std::printf("Windows: the card is planned within %.2f of its %.2f GiB free (%.2f GiB headroom against WDDM paging)\n", plan_vram / 1073741824.0, fr / 1073741824.0, headroom / 1073741824.0);
+            }
+        }
+#endif
         if (win_igpu && o.tier != "vram") {
             constexpr uint64_t kGiBu = 1ull << 30;
             l32::trace("main: probing the GPU allocation cap");
@@ -839,13 +859,18 @@ int cmd_run(const RunOpts& o_in) {
     GpuModel M;
     LoadOptions lo;
     lo.load_lookahead = o.lookahead || o.coverage || (tiered && plan.prefetch);
-    if (tiered) lo.lookahead_ks = (o.lookahead || o.coverage) ? 3 : (plan.lookahead_k == 4 ? 2 : 1);
+    int la_ks_env = -1;   // STRATA_L32_LA_KS (measurement): bit mask of the lookahead predictors to compute (1: k=2, 2: k=4, 3: both), e.g. with STRATA_L32_PF_K=2 in a tier B run
+    if (const char* e = std::getenv("STRATA_L32_LA_KS")) if (e[0]) la_ks_env = std::atoi(e) & 3;
+    if (tiered) lo.lookahead_ks = la_ks_env >= 0 ? la_ks_env : (o.lookahead || o.coverage) ? 3 : (plan.lookahead_k == 4 ? 2 : 1);
     lo.load_experts = !tiered;
     lo.verify_upload = false;
     lo.map_experts = o.map_experts;
     lo.lock_mapped = o.lock_mapped;
     lo.device = o.device;
-    lo.reserve_bytes = (1ull << 30) + static_cast<uint64_t>(o.ctx) * 576 * 2 * 7 + static_cast<uint64_t>(o.chunk) * 157184 * 4 + (700ull << 20);
+    // the card must hold the trunk and this reserve; with scratch regrow in a tiered run the always-resident scratch is decode_rows rows, a prompt takes pool slots for the big chunk scratch only while it is prefilled
+    // (a card of 8 GB could not start at chunk 2048: the logits buffer of the chunk alone is 1.3 GiB)
+    const int reserve_rows = (tiered && plan.kv_rows > 0 && o.regrow()) ? std::min(o.chunk, o.decode_rows_opt) : o.chunk;
+    lo.reserve_bytes = (1ull << 30) + static_cast<uint64_t>(o.ctx) * 576 * 2 * 7 + static_cast<uint64_t>(reserve_rows) * 157184 * 4 + (700ull << 20);
     if (!o.vis.file.empty() && (o.vis.backend == "gpu" || (o.vis.backend == "auto" && vision_default_backend(vision_gpu_total_bytes(o.device))[0] == 'g')))
         lo.reserve_bytes += 1600ull << 20;   // the GPU picture encoder: ~830 MiB of weights plus the activations of one picture
     const double t0 = now_s();
@@ -887,9 +912,12 @@ int cmd_run(const RunOpts& o_in) {
     eo.max_tokens = o.chunk;
     eo.logits_rows = o.logits_rows();
     if (tiered && plan.kv_rows > 0) eo.kv_init_ctx = plan.kv_rows;   // lazy latent KV (the plan counted only this)
+    if (o.skip_tau >= 0.0f) eo.skip_tau = o.skip_tau;
+    else if (const char* e = std::getenv("STRATA_L32_SKIP_TAU")) { if (e[0]) eo.skip_tau = static_cast<float>(std::atof(e)); }
+    if (eo.skip_tau > 0.0f) std::printf("expert skip: tau %.3f (NOT exact: routed experts below that share of a token's routing weight are dropped at decode)\n", eo.skip_tau);
     if (tiered && plan.kv_rows > 0 && o.regrow()) { eo.scratch_regrow = true; eo.decode_rows = o.decode_rows_opt; }   // the plan counted decode_rows rows of scratch only
     eo.lookahead = o.lookahead || o.coverage || (tiered && plan.prefetch);
-    if (tiered) { eo.lookahead_ks = (o.lookahead || o.coverage) ? 3 : (plan.lookahead_k == 4 ? 2 : 1); eo.lookahead_stats = o.lookahead; }
+    if (tiered) { eo.lookahead_ks = la_ks_env >= 0 ? la_ks_env : (o.lookahead || o.coverage) ? 3 : (plan.lookahead_k == 4 ? 2 : 1); eo.lookahead_stats = o.lookahead; }
     eo.lookahead_group_mask = !o.la_nomask;
     eo.kda_chunked = !o.kda_seq;
     eo.profile = o.profile;
@@ -1384,6 +1412,7 @@ int cmd_run(const RunOpts& o_in) {
                 else if (part == "kdaseq") e2.kda_chunked = false;
                 else if (part == "nt2" || part == "nt4") gpu::g_w2_nt = part[2] - '0';   // AMD trunk GEMM: 32 / 64 tokens per block
                 else if (part == "etn1" || part == "etn2") gpu::g_w2_etn = part[3] - '0';   // AMD experts: tiles of 16 / 32 pairs
+                else if (part == "pack0" || part == "pack1") gpu::g_w2_pack = part[4] - '0';   // AMD trunk GEMM from a coalesced repack of the S8 weights off / on
                 else if (part == "hx" || part == "nohx") e2.mla_hipx = part == "hx";   // expanded-form WMMA MLA on / off
                 else if (part == "ttc" || part == "nottc") e2.tier_grouped = part == "ttc";   // grouped tensor-core experts in the tiers on / off
                 else if (part == "span" || part == "nospan") { o2.span = part == "span"; o2.no_span = part == "nospan"; }   // layer-major prefill on / off
@@ -1671,6 +1700,7 @@ int main(int argc, char** argv) {
         else if (a == "--logits-rows") o.logits_rows_opt = std::atoi(nx().c_str());
         else if (a == "--kv-init") o.kv_init_opt = std::atoi(nx().c_str());
         else if (a == "--regrow") { const std::string v = nx(); o.regrow_opt = (v == "on" || v == "1") ? 1 : 0; }
+        else if (a == "--skip-tau") o.skip_tau = static_cast<float>(std::atof(nx().c_str()));   // dynamic expert skip, opt-in, NOT exact (see EngineOptions::skip_tau)
         else if (a == "--decode-rows") o.decode_rows_opt = std::max(1, std::atoi(nx().c_str()));
         else if (a == "--device") o.device = std::atoi(nx().c_str());
         else if (a == "--topk") o.topk = std::atoi(nx().c_str());
@@ -1782,6 +1812,12 @@ int main(int argc, char** argv) {
         const char* ev = std::getenv("STRATA_L32_MLA_EXPANDED");   // =0: back to the absorbed form without a rebuild
         if (!(ev && ev[0] == '0')) { o.mla_expanded = true; o.mla_exp_min_n = 1024; }
     }
+#if defined(STRATA_USE_SYCL)
+    if (!o.mla_prefill_set && !o.mla_expanded) {   // Intel Battlemage (XMX): the expanded-form MLA prefill (joint_matrix, hi/lo fp16 splits, about fp32) for every prefill chunk; the absorbed original kernel is far slower there
+        const char* ev = std::getenv("STRATA_L32_MLA_EXPANDED");   // =0: back to the absorbed form without a rebuild
+        if (!(ev && ev[0] == '0') && gpu::mla_exp_ok(128, 64, 128, 512)) { o.mla_expanded = true; o.mla_exp_min_n = 32; }
+    }
+#endif
 #if defined(STRATA_USE_HIP)
     {   // gfx12: the expanded-form WMMA MLA for prefill chunks is the default (owner decision 2026-12-02, after the R9700 goldens); gfx11 and the other AMD cards keep the absorbed kernel
         cudaDeviceProp dpx{};

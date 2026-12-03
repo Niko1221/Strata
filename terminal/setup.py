@@ -9597,6 +9597,33 @@ def _select_sycl_cards(a, cards: list[dict]) -> list[dict]:
     return list(cards[:1])
 
 
+INTEL_FAST_MIN_RAM_GB = 32            # IQ2_XS / IQ3_S with the DFlash2 drafter on an Intel Arc (the default since 2026-12-03): QFN-B70's B70 box with 32 GB: free RAM down to 10.6 GiB (IQ2_XS) and 6.2 GiB (IQ3_S, commit 44 GiB): said, not refused
+INTEL_GGUF_MIN_RAM_GB = 24            # an Arc run of a Qwen size keeps about 20 GB of the PC's RAM busy (QFN-B70, the B70 box with 32 GB: 20 GB free at the lowest with IQ3_S): said, not refused
+
+
+def intel_download_gguf(a, family: str, fam: dict, model: str, model_dir: Path) -> list:
+    """The files of a GGUF model for an Intel Arc card are not on the computer: check the disk (what is still missing plus the pack and a margin) and the RAM (said, not refused), then download them the way an
+    NVIDIA / AMD install does (fetch_gguf_shards: the pinned sources, SHA-256 and finish marks, resumable).  Returns the shards (intel_app.model_files_in), [] when they are still not there."""
+    from strata_control import intel_app
+    if getattr(a, "models_dir", None) is None:
+        a.models_dir = str(model_dir.parent)
+    shards = [model_dir / model_file(fam, model, i) for i in range(1, model_shards(fam, model) + 1)]
+    model_dir.mkdir(parents=True, exist_ok=True)
+    on_disk = sum(f.stat().st_size for s in shards for f in (s, s.with_name(s.name + ".part")) if f.is_file()) / 1e9       # a download that resumes needs room only for what is still missing
+    to_fetch = max(MODELS[model]["download_gb"] - on_disk, 0.0)
+    pack_dir = model_dir.parent.parent / "packs" / run_tag(a, family, fam, model).lower()
+    problem = disk_room_problem(model_dir, pack_dir, to_fetch + 8, 0.0, (f" ({on_disk:.0f} GB of the model is already there)" if on_disk >= 1 else ""))      # 8 GB: the pack and working room
+    if problem:
+        fail(*problem, kind="no_space", path=str(model_dir), free_bytes=int(free_gb(model_dir) * 1e9), needed_bytes=int((to_fetch + 8) * 1e9))
+    ram = ram_gb()
+    if ram and ram < INTEL_GGUF_MIN_RAM_GB:
+        warn(f"this computer has {ram:.0f} GB of RAM: a {model} run on an Intel Arc card keeps about 20 GB of it busy, so it may run slowly or not start")
+    step(2, f"downloading {fam['title']} {model} ({to_fetch:.0f} GB)")
+    fetch_gguf_shards(a, family, fam, model, shards, model_dir)
+    check_shards(shards)
+    return intel_app.model_files_in(model_dir, family, fam)
+
+
 def intel_control_setup(a) -> int:
     """`--backend sycl` in the app's CONTROL mode (tools/strata_mcp.py passes it for an Intel Arc PC): what the Terminal does for an Arc
     (strata_cli/launch/runner.py adopt_prepared_files): the pack from the model's GGUF files (`--prepare-pack`'s step), then the run config
@@ -9607,9 +9634,10 @@ def intel_control_setup(a) -> int:
     from strata_control import intel_app
     say("Strata on an Intel Arc card (the SYCL engine)")
     step(1, "checking this computer")
-    if not intel_app.supported_here():
-        fail("the Intel Arc engine runs on Linux only", "there is no Windows or Mac Intel engine yet")
     family = a.family or "qwen"
+    kind = "inkling" if family in INKLING_FAMILIES else "hy4" if family in HY4_FAMILIES else "qwen"
+    if not intel_app.route_here(kind, model=a.model if kind == "qwen" else None, family=family if kind == "qwen" else None):
+        fail("this model has no Intel Arc engine for this computer yet", "Linux runs every Intel route; Windows runs Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next Coder IQ1_M, IQ2_XS and IQ3_S sizes; there is no Mac Intel engine")
     if family in HY4_FAMILIES or family in INKLING_FAMILIES:
         cards = intel_app.arc_cards()
         if not cards:
@@ -9638,6 +9666,8 @@ def intel_control_setup(a) -> int:
     if model_dir.is_file():
         model_dir = model_dir.parent
     shards = intel_app.model_files_in(model_dir, family, fam)
+    if not shards and not a.gguf_dir and intel_app.can_download(family, model, fam):
+        shards = intel_download_gguf(a, family, fam, model, model_dir)
     if not shards:
         fail(intel_app.NO_DOWNLOAD)
     ok(f"model files: {model_dir} ({len(shards)} file{'s' if len(shards) != 1 else ''})")
@@ -9645,6 +9675,11 @@ def intel_control_setup(a) -> int:
     sel_cards = _select_sycl_cards(a, cards) if cards else []
     vram = max((float(c.get("vram_gb") or 0) for c in (sel_cards or cards)), default=0.0)
     ok("graphics card: " + (", ".join(f"{c['name']} ({c['vram_gb']:g} GB)" for c in cards) or "an Intel Arc"))
+    from strata_control import drafting as _drafting
+    _ram = ram_gb()
+    if model in ("IQ2_XS", "IQ3_S") and family in ("qwen", "coder") and not _drafting.INTEL_PLAIN_BY_DEFAULT and _ram and _ram < INTEL_FAST_MIN_RAM_GB:
+        warn(f"this computer has {_ram:.0f} GB of RAM: {model} with the fast drafter (DFlash2) on an Intel Arc needs about {INTEL_FAST_MIN_RAM_GB} GB; with less it may run slowly or not start. "
+             "Choose drafting Off for the plain mode, which needs less.")
     if a.check:
         return 0
     SHAPE_ENGINE.clear()
@@ -10848,14 +10883,15 @@ def ling32_fetch_mtp(a, folder: Path, own: bool, model: Path | None = None, extr
 
 
 def ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision: bool = False, vision_device: str = "auto", gpu_cap_gib: float | None = None, mtp: bool = False,
-                       backend: str = "cuda") -> tuple[list, dict]:
+                       backend: str = "cuda", card_gib: float | None = None, pin_half: bool | None = None) -> tuple[list, dict]:
     """The engine arguments of a Ling-3.2-Air start and the plan they come from: the fast path (explicit, so a start never depends on a default that may move), the context and
     chunk, then the person's tier choices as flags (ling32_fit.tier_args: nothing for `auto`: the engine plans by itself with the same rule).  Returns (args, advise()'s dict)."""
     adv = ling32_fit.advise(vram_gib, ram_gib, unified=unified, tier=getattr(a, "tier", None) or "auto", vram_budget_gib=getattr(a, "vram_budget_gib", None) or 0.0,
-                            ram_budget_gib=getattr(a, "ram_budget_gib", None) or 0.0, turbo_ssd=bool(getattr(a, "turbo_ssd", False)), ctx=ctx, vision=vision, vision_device=vision_device, gpu_cap_gib=gpu_cap_gib, mtp=mtp, backend=backend)
+                            ram_budget_gib=getattr(a, "ram_budget_gib", None) or 0.0, turbo_ssd=bool(getattr(a, "turbo_ssd", False)), ctx=ctx, vision=vision, vision_device=vision_device, gpu_cap_gib=gpu_cap_gib, mtp=mtp, backend=backend, card_gib=card_gib, pin_half=WIN if pin_half is None else pin_half)
     args = ["--ctx", str(ctx), "--chunk", str(adv["plan"]["chunk"]), *ling32_family.ENGINE_FLAGS.get(backend, ling32_family.ENGINE_FLAGS["cuda"])]
     if backend == "metal":                                    # no tiers on a Mac: the whole model is in memory
         return args, adv
+    args += ling32_fit.skip_tau_args(getattr(a, "expert_skip", None), backend, card_gib or vram_gib, adv["tier"])     # the expert skip: only when asked (--expert-skip medium) and offered here
     args += ling32_fit.tier_args(tier=getattr(a, "tier", None) or "auto", vram_budget_gib=getattr(a, "vram_budget_gib", None) or 0.0,
                                  ram_budget_gib=getattr(a, "ram_budget_gib", None) or 0.0, turbo_ssd=bool(getattr(a, "turbo_ssd", False)),
                                  cpu_coexec=getattr(a, "cpu_coexec", None) or 0,
@@ -10877,12 +10913,7 @@ def ling32_intel_cards(platform: str | None = None) -> list[dict]:
         if platform.startswith("linux"):
             return [dict(c) for c in intel_app.arc_cards()]
         if platform.startswith("win"):
-            from strata_control import engine_component as ec
-            cards = []
-            for ad in ec.windows_display_adapters():
-                if ad.get("vendor") == "8086" and "arc" in str(ad.get("name", "")).lower() and float(ad.get("vram_gb") or 0) >= 4.0:
-                    cards.append({"vendor": "intel", "name": str(ad["name"]), "vram_gb": float(ad["vram_gb"]), "usable": True, "index": len(cards)})
-            return cards
+            return intel_app.windows_arc_cards()                       # the same list the app's hardware report uses
     except Exception:                                          # noqa: BLE001 - a probe that fails lists nothing
         pass
     return []
@@ -10920,6 +10951,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ling32_family.BUILD)
     ok(f"size: {model}")
     vision, vision_device = ling32_vision_choice(a)             # pictures are on by default (the Vision shard is in the download set); --vision no leaves it out
+    plan_vision_device = vision_device                          # what the memory plan assumes (an Intel card: the processor until its engine advertises a GPU encoder)
     backend = ling32_backend(a, hip, amd)
     if backend == "sycl" and not ling32_family.sycl_available():
         warn("Ling-3.2-Air has no Intel engine yet (it runs on NVIDIA, AMD and Apple Silicon): the engine will not start on this PC until one exists")
@@ -10928,7 +10960,9 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         if level != "tested":
             warn(words)
         if vision_device == "auto":
-            vision_device = "cpu"                             # the Intel engine reads pictures on the processor (no GPU encoder yet)
+            if ling32_family.SYCL_VISION_DEVICE == "cpu":
+                vision_device = "cpu"                         # written into the config: the engine reads pictures on the processor whatever it could do
+            plan_vision_device = "cpu"                        # the plan counts the picture reader on the processor (the Intel GPU encoder is not advertised yet); the config keeps the engine's own choice (auto): `vision=gpu` then lifts the cap and uses the GPU
     elif backend == "hip":
         level, words = ling32_family.hip_support((gpu or {}).get("arch"))
         if level != "tested":
@@ -10984,7 +11018,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         pv = folder / ling32_family.VISION_FILE
         if not ling32_have(a, pv):
             left += (ling32_family.FILES[ling32_family.VISION_FILE][0] - (pv.with_name(pv.name + ".part").stat().st_size if pv.with_name(pv.name + ".part").is_file() else 0)) / 1e9
-    args_fit, adv = ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision, vision_device, mtp=mtp_plan, backend=backend)
+    args_fit, adv = ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision, plan_vision_device, mtp=mtp_plan, backend=backend, card_gib=(gpu or {}).get("vram_gb"))
     say()
     p = adv["plan"]
     if backend == "metal":                                    # a Mac keeps the whole model in one memory pool, no tiers: no hard minimum, a clear warning below the recommendation
@@ -11024,7 +11058,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         if WIN and unified and engine_program.is_file():           # a Windows integrated GPU (Strix Halo): the engine probes how much one process can allocate for the GPU (a few seconds), the plan follows it
             cap = ling32_fit.probe_cap(engine_program)
             if cap:
-                args_fit, adv = ling32_engine_args(a, None, ram_gib, True, ctx, vision, vision_device, gpu_cap_gib=cap, mtp=mtp_plan, backend=backend)
+                args_fit, adv = ling32_engine_args(a, None, ram_gib, True, ctx, vision, plan_vision_device, gpu_cap_gib=cap, mtp=mtp_plan, backend=backend)
                 p = adv["plan"]
                 ok(f"Windows integrated GPU: a process can allocate {cap:.1f} GiB for the GPU: tier {adv['tier']}, {p['vram_gb']:.1f} GB in the card part, {p['ram_gb']:.1f} GB in RAM, {p['ssd_gb']:.1f} GB read from the SSD")
                 for w in adv["warnings"]:
@@ -11054,8 +11088,11 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         if vision_device in ("gpu", "cpu"):
             args += ["--vision-device", vision_device]
         planned = ((adv.get("plan") or {}).get("vision") or {}).get("device")
-        args = ling32_family.with_pixel_cap(args, backend, planned if vision_device == "auto" else vision_device)     # the CPU encoder: a big picture is downscaled to about 1 MP
-        if ling32_family.VISION_PIXELS_FLAG in args:
+        device = None if (backend == "sycl" and vision_device == "auto") else (planned if vision_device == "auto" else vision_device)      # Intel: serve decides from the engine's word
+        # the CPU encoder: a big picture is downscaled to about 1 MP.  Written here only for a CPU encoder the plan or the person chose (a card under 24 GiB, --vision cpu): for a backend whose engine may say
+        # `vision=gpu` (Intel: its GPU encoder; Metal) serve decides at every start from the engine's own `--info --kv` word, so the cap is lifted without a new setup
+        args = ling32_family.with_pixel_cap(args, "", device)
+        if ling32_family.VISION_PIXELS_FLAG in args or ling32_family.uses_cpu_encoder(backend, args, device):
             say("  " + ling32_family.CPU_ENCODER_NOTE)
     ok("pictures: " + (f"on ({vis_path.name})" if vis_path is not None else "off"))
     mtp_path = None
@@ -12491,6 +12528,39 @@ def mac_ling32_setup(a) -> int:
     return install_ling32_air(a, a.family or ling32_family.FAMILY, gpu, False, False, None, False, a.port or 8080, ram, None)
 
 
+def fetch_gguf_shards(a, family: str, fam: dict, model: str, shards: list, models_dir: Path) -> None:
+    """Step 5 of an install of a GGUF model (Qwen, Swift, Coder, Gyro, Unsloth): download the shards that are not on the disk yet, each into `shards`' own place, with the finish mark of a
+    download that completed (done() / mark()), from the pinned sources (Hugging Face at the pinned revision, or ModelScope with its own hashes); the original's shard 2, the same file for all its
+    sizes and the Coder, is linked from a size that is already here.  Used by main() (NVIDIA / AMD) and by intel_control_setup() (an Intel Arc card).  `a.models_dir` is the folder of the sizes."""
+    missing = [s.name for s in shards if not (s.exists() and done(s))]
+    if missing:                                    # #495: files downloaded by hand go here, or --gguf-dir
+        say(f"  The model files go in {models_dir}")
+        say(f"  Files you already have: put them here with their original names ({', '.join(missing)}), or use "
+            "--gguf-dir <their folder>.")
+        if model_source() == "modelscope":
+            say(f"  Downloading from ModelScope ({ms_endpoint()}); --source huggingface downloads from Hugging Face")
+            warn("ModelScope serves the repositories' current files, not the pinned revisions: each file is checked "
+                 "against the SHA-256 ModelScope itself publishes (self-attested); the MTP tensors against the "
+                 "pinned checkpoint's own hashes")
+        elif hf_endpoint() != HF_DEFAULT:
+            say(f"  Downloading from {hf_endpoint()} (HF_ENDPOINT)")
+    for s in shards:
+        if s.exists() and done(s):
+            ok(f"{s.name} already downloaded")
+            continue
+        # the original's shard 2 is the same file for all its sizes and the Coder: reuse one that is already here
+        other = [p for p in Path(a.models_dir).glob("*/Qwen3.8-Flash-Next-GSQ-RCO-*-00002-of-00002.gguf") if done(p)]
+        if family in ("qwen", "coder") and s.name.endswith("00002-of-00002.gguf") and other and not s.exists():
+            try:
+                os.link(other[0], s)
+                mark(s)
+                ok(f"{s.name} shared with {other[0].parent.name} (identical file)")
+                continue
+            except OSError:
+                pass
+        download(model_hf(fam, model) + s.name, s)
+
+
 def main() -> int:
     try:                                               # the engine programs setup runs start no debugger on a user's machine (strata_control/childenv.py)
         from strata_control.childenv import quiet_crash_env
@@ -12658,6 +12728,8 @@ def main() -> int:
                          "B = hot ones in video memory and the rest in RAM, C = the rest read from the SSD (slow)")
     ap.add_argument("--vram-budget-gib", type=float, metavar="N", help="Ling-3.2-Air only: use at most N GiB of the card (default: what is free)")
     ap.add_argument("--ram-budget-gib", type=float, metavar="N", help="Ling-3.2-Air only: let the engine hold at most N GiB of RAM (default: the available RAM less 6 GiB)")
+    ap.add_argument("--expert-skip", choices=("off", "medium"), default=None,
+                    help="Ling-3.2-Air only: medium = faster, slightly less exact (about 1 word in 60 differs); offered for an NVIDIA card of the 24 GB class on Linux when the plan streams experts. Off unless asked")
     ap.add_argument("--turbo-ssd", action="store_true",
                     help="Ling-3.2-Air only: faster, may change answers. In tier C the engine skips a cold expert read from the SSD once the experts in memory cover enough of the "
                          "routing weight. Off unless you ask")
@@ -13512,33 +13584,7 @@ def main() -> int:
             warn("these packs are on Hugging Face only: downloading them from " + hf_endpoint())
         ready_fetch(model, models_dir)
     elif not a.gguf_dir:
-        missing = [s.name for s in shards if not (s.exists() and done(s))]
-        if missing:                                    # #495: files downloaded by hand go here, or --gguf-dir
-            say(f"  The model files go in {models_dir}")
-            say(f"  Files you already have: put them here with their original names ({', '.join(missing)}), or use "
-                "--gguf-dir <their folder>.")
-            if model_source() == "modelscope":
-                say(f"  Downloading from ModelScope ({ms_endpoint()}); --source huggingface downloads from Hugging Face")
-                warn("ModelScope serves the repositories' current files, not the pinned revisions: each file is checked "
-                     "against the SHA-256 ModelScope itself publishes (self-attested); the MTP tensors against the "
-                     "pinned checkpoint's own hashes")
-            elif hf_endpoint() != HF_DEFAULT:
-                say(f"  Downloading from {hf_endpoint()} (HF_ENDPOINT)")
-        for s in shards:
-            if s.exists() and done(s):
-                ok(f"{s.name} already downloaded")
-                continue
-            # the original's shard 2 is the same file for all its sizes and the Coder: reuse one that is already here
-            other = [p for p in Path(a.models_dir).glob("*/Qwen3.8-Flash-Next-GSQ-RCO-*-00002-of-00002.gguf") if done(p)]
-            if family in ("qwen", "coder") and s.name.endswith("00002-of-00002.gguf") and other and not s.exists():
-                try:
-                    os.link(other[0], s)
-                    mark(s)
-                    ok(f"{s.name} shared with {other[0].parent.name} (identical file)")
-                    continue
-                except OSError:
-                    pass
-            download(model_hf(fam, model) + s.name, s)
+        fetch_gguf_shards(a, family, fam, model, shards, models_dir)
     if not ready:
         check_shards(shards)
     for s in ([] if ready else shards):                # the Unsloth files: pinned sizes and SHA-256

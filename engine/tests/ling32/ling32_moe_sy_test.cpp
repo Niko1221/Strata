@@ -816,6 +816,24 @@ void bench_batches() {
     }
 }
 
+// the route + grouped-experts cases at the real batch sizes; only_chunk: just the 16384-pair case (L32MOE_ONLY_CHUNK=1, to run the largest case alone)
+static void run_big_section(bool only_chunk) {
+    std::printf("[route + grouped experts at the real batch sizes: P = 1024 .. 16384 pairs, E = 512 experts, a hot expert with 100+ pairs, unused experts]\n");
+    BigRoute B;
+    B.S = make_slabs(512, 512, 256, 0, {4, 5, 6, 8});
+    B.dsec = dev(B.S.buf);
+    B.ddesc = dev(B.S.desc);
+    if (!only_chunk) {
+        run_big_route(B, 128, 8, 25, "hot 25 percent");
+        run_big_route(B, 512, 8, 12, "hot 12 percent");
+        run_big_route(B, 512, 8, 0, "uniform");
+        run_big_route(B, 64, 8, 60, "hot 60 percent");
+    }
+    run_big_route(B, 2048, 8, 5, "chunk of 2048 tokens");
+    cudaFree(B.dsec);
+    cudaFree(B.ddesc);
+}
+
 int main(int argc, char** argv) {
     if (!std::getenv("L32MOE_BENCH")) setenv("STRATA_L32_TRUNK_XMX_TILES", "0", 0);   // the small trunk shapes of the test must reach the XMX kernel (the default needs 128 tiles)
     if (argc < 2) { std::printf("usage: ling32_moe_sy_test DATA_DIR\n"); return 2; }
@@ -830,6 +848,7 @@ int main(int argc, char** argv) {
     for (int code : {4, 5, 6, 8})
         if (!slurp(std::string(argv[1]) + "/pack_s" + std::to_string(code) + ".bin", g_pack[code])) { std::printf("pack_s%d.bin missing\n", code); return 2; }
 
+    if (std::getenv("L32MOE_ONLY_CHUNK")) { run_big_section(true); std::printf("%s (%d failed)\n", g_fail ? "FAIL" : "PASS", g_fail); return g_fail ? 1 : 0; }
     std::printf("[routed experts: moe_gu / moe_act / moe_dn / moe_tc_*, small shape D=512 I=256, mixed S4/S5/S6/S8 slabs, N = 1..16 pairs]\n");
     {
         const Slabs S = make_slabs(12, 512, 256, 7, {4, 5, 6, 8});
@@ -864,20 +883,7 @@ int main(int argc, char** argv) {
     std::printf("[trunk GEMM: gemm_sk_tc (XMX tiles where the device has them) against the float GEMV, row counts that are no multiple of the 128-row tile, token counts around the tile widths]\n");
     for (int code : {8, 5, 4, 6, 2, 3})
         for (int N : {1, 31, 33, 40, 100, 129}) run_trunk(code, code == 8 ? 200 : 392, code == 8 ? 768 : 512, N, N % 2 == 0);
-    std::printf("[route + grouped experts at the real batch sizes: P = 1024 .. 16384 pairs, E = 512 experts, a hot expert with 100+ pairs, unused experts]\n");
-    {
-        BigRoute B;
-        B.S = make_slabs(512, 512, 256, 0, {4, 5, 6, 8});
-        B.dsec = dev(B.S.buf);
-        B.ddesc = dev(B.S.desc);
-        run_big_route(B, 128, 8, 25, "hot 25 percent");
-        run_big_route(B, 512, 8, 12, "hot 12 percent");
-        run_big_route(B, 512, 8, 0, "uniform");
-        run_big_route(B, 64, 8, 60, "hot 60 percent");
-        run_big_route(B, 2048, 8, 5, "chunk of 2048 tokens");
-        cudaFree(B.dsec);
-        cudaFree(B.ddesc);
-    }
+    run_big_section(false);
     std::printf("%s (%d failed)\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }

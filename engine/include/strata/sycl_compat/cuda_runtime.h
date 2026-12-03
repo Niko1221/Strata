@@ -21,7 +21,15 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
+
+// profiling build (-DSTRATA_SY_PROFILE, see sycl/ling32_sy.hpp sy::launch): the queues record kernel times; the normal build is unchanged
+#ifdef STRATA_SY_PROFILE
+#define STRATA_SY_QUEUE_PROPS sycl::property_list{sycl::property::queue::in_order(), sycl::property::queue::enable_profiling()}
+#else
+#define STRATA_SY_QUEUE_PROPS sycl::property_list{sycl::property::queue::in_order()}
+#endif
 
 #ifndef STRATA_USE_SYCL
 #define STRATA_USE_SYCL 1
@@ -46,6 +54,8 @@ struct DevState {
     sycl::context ctx;
     Stream* def = nullptr;           // the null stream
     std::atomic<uint64_t> allocated{0};   // bytes of cudaMalloc not yet freed (cudaMemGetInfo fallback when the driver gives no free-memory query)
+    std::mutex amu;
+    std::unordered_map<void*, size_t> asz;   // size of every live cudaMalloc block: a cudaFree (the tier store's lazy-KV give-back) lowers `allocated` again
     explicit DevState(const sycl::device& d) : dev(d), ctx(d) {}
 };
 
@@ -68,7 +78,7 @@ struct Runtime {
             for (auto& d : sycl::device::get_devices(sycl::info::device_type::gpu))
                 if (pass == 1 || d.get_backend() == sycl::backend::ext_oneapi_level_zero) devs.push_back(new DevState(d));
         for (size_t i = 0; i < devs.size(); ++i) {
-            auto* s = new Stream{sycl::queue(devs[i]->ctx, devs[i]->dev, sycl::property_list{sycl::property::queue::in_order()}), static_cast<int>(i)};
+            auto* s = new Stream{sycl::queue(devs[i]->ctx, devs[i]->dev, STRATA_SY_QUEUE_PROPS), static_cast<int>(i)};
             devs[i]->def = s;
             streams.push_back(s);
         }
@@ -229,7 +239,7 @@ inline cudaError_t cudaMalloc(void** p, size_t n) {
     auto& ds = strata::sy::dev_state();
     cudaError_t e = strata::sy::guard([&] { *p = sycl::malloc_device(n ? n : 1, ds.dev, ds.ctx); }, cudaErrorMemoryAllocation);
     if (e == cudaSuccess && !*p) return strata::sy::fail(cudaErrorMemoryAllocation);
-    if (e == cudaSuccess) ds.allocated += n;
+    if (e == cudaSuccess) { ds.allocated += n; std::lock_guard<std::mutex> g(ds.amu); ds.asz[*p] = n; }
     return e;
 }
 template <class T>
@@ -237,7 +247,12 @@ inline cudaError_t cudaMalloc(T** p, size_t n) { return cudaMalloc(reinterpret_c
 inline cudaError_t cudaFree(void* p) {
     if (!p) return cudaSuccess;
     auto& ds = strata::sy::dev_state();
-    return strata::sy::guard([&] { sycl::free(p, ds.ctx); });   // the byte count of `allocated` is not tracked per pointer: the fallback free-memory figure only grows
+    {
+        std::lock_guard<std::mutex> g(ds.amu);
+        auto it = ds.asz.find(p);
+        if (it != ds.asz.end()) { ds.allocated -= it->second; ds.asz.erase(it); }
+    }
+    return strata::sy::guard([&] { sycl::free(p, ds.ctx); });
 }
 inline cudaError_t cudaHostAlloc(void** p, size_t n, unsigned = 0) {
     *p = nullptr;
@@ -333,7 +348,7 @@ inline cudaError_t cudaMemsetAsync(void* p, int v, size_t n, cudaStream_t s = nu
 inline cudaError_t cudaStreamCreate(cudaStream_t* s) {
     return strata::sy::guard([&] {
         auto& ds = strata::sy::dev_state();
-        auto* st = new strata::sy::Stream{sycl::queue(ds.ctx, ds.dev, sycl::property_list{sycl::property::queue::in_order()}), strata::sy::cur_dev()};
+        auto* st = new strata::sy::Stream{sycl::queue(ds.ctx, ds.dev, STRATA_SY_QUEUE_PROPS), strata::sy::cur_dev()};
         { std::lock_guard<std::mutex> g(strata::sy::rt().mu); strata::sy::rt().streams.push_back(st); }
         *s = st;
     });

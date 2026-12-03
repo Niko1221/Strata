@@ -120,8 +120,16 @@ def with_pixel_cap(args, backend, planned_device: str | None = None, engine_visi
 #: Battlemage (bmg_g31 ahead of time) and Alchemist (acm_g10) and carries SPIR-V that any Intel GPU compiles at the first start (the first start is slower).  Anything else: "unverified".
 SYCL_TESTED = ("b70",)
 SYCL_BUILT_FOR = ("a750", "a770", "a580", "a380", "b580", "b570", "b60", "b50")
-#: MTP on the Intel engine: ported, its accept kernel passes, the real sidecar was not run there yet.  False: an Intel card starts without MTP unless `--mtp on` is given.
-SYCL_MTP_VERIFIED = False
+#: MTP on the Intel engine: verified (L32-SYCL's forced B70 gate, 2026-12-03: draft ids identical 30/30, 3.1 tokens per verify, slot-0 acceptance 0.90).  True: Intel gets the same `--mtp-auto` plus the adaptive
+#: controller as every backend (it turns the draft on only where it pays: on the 32 GB-RAM devcloud2 box, tier C, a verify costs 233 ms against 72.7 ms plain, so it runs plain there; a B70 with the RAM for tier B can
+#: gain).  False would start an Intel card without MTP unless `--mtp on` is given.
+SYCL_MTP_VERIFIED = True
+
+
+#: Where the Intel engine reads pictures, as the saved config says it: "auto" leaves the choice to the engine (its `--info --kv` `vision=gpu|cpu` word; the cap is lifted for gpu), "cpu" writes
+#: `--vision-device cpu`.  The memory plan counts the reader on the processor either way.  Set to "cpu" if the frozen package's planner and the launcher's plan disagree about the ~1600 MiB the GPU encoder takes
+#: (a B70 at chunk 2048 could then run out of VRAM on a big picture): one word.
+SYCL_VISION_DEVICE = "auto"
 
 
 def sycl_support(name) -> tuple[str, str]:

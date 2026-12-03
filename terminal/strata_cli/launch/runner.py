@@ -769,7 +769,7 @@ def _pairs(argv: list[str]) -> dict[str, str]:
 
 
 def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str], log: str | None = None, gpus: "list[int] | dict | None" = None,
-                  prev: dict | None = None, defaults: dict | None = None) -> dict:
+                  prev: dict | None = None, defaults: dict | None = None, expert_skip_ok: bool = False) -> dict:
     """The private run config of this launch: the installed one plus the choices that are not setup's (host, port, key, cards, advanced).
     `prev` is the config this launch wrote last time: its calibrated values, hand edits and the values the Settings view
     saved (serve/runconfig.py, carry_settings) are kept (strata_control/arg_layers.py: explicit launch values, then
@@ -857,6 +857,14 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             cfg["thinking"] = s.thinking
         mine = ling32_fit.tier_args(tier=s.tier or "auto", vram_budget_gib=s.vram_budget or 0.0, ram_budget_gib=s.ram_budget or 0.0, turbo_ssd=bool(s.turbo_ssd))
         extra = {**extra, **{k: (v if v else "on") for k, v in _pairs(mine).items() if k not in extra}}
+        if s.expert_skip == "medium" and expert_skip_ok and "--skip-tau" not in extra:       # the expert skip: only where it is offered (ling32_fit.expert_skip_applies), written only when the person asked
+            extra["--skip-tau"] = f"{ling32_fit.SKIP_TAU_MEDIUM:g}"
+        elif s.expert_skip == "off" and isinstance(cfg.get("args"), list):                  # turned off: nothing is written, an earlier value goes
+            cargs0 = [str(a) for a in cfg["args"]]
+            while "--skip-tau" in cargs0:
+                at = cargs0.index("--skip-tau")
+                del cargs0[at:at + (2 if at + 1 < len(cargs0) and not cargs0[at + 1].startswith("--") else 1)]
+            cfg["args"] = cargs0
         cfg.pop("mtp", None)
         from strata_control import ling32_family
         if s.mtp == "off":                                   # the MTP sidecar (strata_control/ling32_family.py): off drops the config keys serve makes the engine flags from
@@ -1481,13 +1489,15 @@ class Runner:
             args += ["--drafter", "off"]
         if self.is_inkling() and s.parallel and int(s.parallel) > 1:
             args += ["--parallel", str(int(s.parallel))]     # setup plans the experts in graphics memory with room for these slots
-        if self.is_native_strata_family() and (not WINDOWS or self.is_ling32()) and sys.platform != "darwin":      # (Windows: Ling-3.2-Air only; the Inkling / Hy4 Intel engines are Linux packages)
+        if self.is_native_strata_family() and (not WINDOWS or self.intel_route_here()) and sys.platform != "darwin":      # (Windows: the families with a Windows Intel engine, intel_app.route_here)
             try:
                 from strata_control import engine_component
                 if engine_component.detect_backend()[0] == "sycl":
                     args += ["--backend", "sycl"]            # #6691: route Inkling-2-Mini & Hy4-Flash through setup.py's Intel SYCL control path
             except Exception:                                # noqa: BLE001
                 pass
+        elif self.intel_chosen() and self.intel_downloads():       # a GGUF model for an Intel Arc card whose files are not here: setup's Intel path downloads, prepares and writes the settings (intel_control_setup)
+            args += ["--backend", "sycl"]
         if fam in ("qwen", "coder"):
             args += ["--experimental-speed-projection", "off"]
         if s.draft_vocab and fam in modelstate.HELPER_FAMILIES:
@@ -1833,7 +1843,7 @@ class Runner:
             adopted = self.adopt_prepared_files("no Mac model installer in this Terminal")
             if adopted is not None:
                 return adopted
-        if self.intel_chosen():
+        if self.intel_chosen() and not self.intel_downloads():
             adopted = self.adopt_prepared_files("", chosen=True)
             if adopted is not None:
                 return adopted
@@ -1977,10 +1987,42 @@ class Runner:
         except (OSError, ValueError):
             return None
 
+    def intel_route_here(self) -> bool:
+        """Does this model's Intel Arc route run on this PC (strata_control/intel_app.py route_here: Linux every family and pack, Windows the families with a gated engine and their gated packs).  Never raises."""
+        try:
+            from strata_control import intel_app
+            s = self.s
+            fd = self.catalog.tables()[1].get(s.family or "", {})
+            kind = intel_app.family_kind({"ling32": self.is_ling32(), "inkling": self.is_inkling(), "hy4": self.is_hy4()} if self.is_native_strata_family() else fd)
+            return bool(intel_app.route_here(kind, model=str(s.model) if kind == "qwen" else None, family=str(s.family) if kind == "qwen" else None))
+        except Exception:                                    # noqa: BLE001
+            return False
+
+    def intel_downloads(self) -> bool:
+        """An Intel Arc launch of a GGUF model whose files are not on this computer and that Strata downloads there (intel_app.can_download): the installer runs (setup.py --backend sycl) instead of the prepared-files path."""
+        try:
+            from strata_cli.launch import adopt
+            from strata_control import intel_app
+            s, cat = self.s, self.catalog
+            if s.model_path or s.custom_id or s.custom_label:     # the person's own files
+                return False
+            _models, families, _ctx, _src = cat.tables()
+            fam = families.get(s.family or "", {})
+            if not intel_app.can_download(s.family or "", str(s.model), fam):
+                return False
+            data_dir = Path(s.data_dir) if s.data_dir else cat.data_dir()
+            model_dir = data_dir / "models" / (fam.get("tag", "") + str(s.model))
+            files = adopt.model_files(model_dir, s.family or "", fam) if fam.get("feed") else adopt.find_shards(model_dir)
+            return not files
+        except Exception:                                    # noqa: BLE001
+            return False
+
     def intel_chosen(self) -> bool:
         """The engine for this launch is the Intel Arc one (chosen with --backend intel, saved, or the only make here), and the model is one
         the built-in downloader sets up for NVIDIA and AMD only: Strata prepares the model files itself instead (adopt_prepared_files)."""
-        if self.is_native_strata_family() or sys.platform == "darwin" or WINDOWS:
+        if self.is_native_strata_family() or sys.platform == "darwin":
+            return False
+        if WINDOWS and not self.intel_route_here():            # Windows: only the Qwen packs that were gated on a Windows Arc (intel_app.QWEN_SYCL_WINDOWS_PACKS)
             return False
         try:
             from strata_control import engine_component
@@ -2069,7 +2111,7 @@ class Runner:
                                    context=s.context or 32768, kv=s.kv, model_name=(custom_alias(s) if s.custom_id else f"{fam.get('name', s.family)}-{s.model.lower()}"), family_def=fam,
                                    log=cat.root / f"strata-{tag}.log", backend=backend,
                                    vram_gb=float(cat.computer().main_vram_gb or 0), notes=self.notices, pack_name=tag.lower(),
-                                   drafting=s.drafting)
+                                   drafting=s.drafting, ram_gb=float(cat.computer().ram_gb or 0))
         if cfg is None:
             if backend == "sycl":
                 raise LaunchError("Strata cannot start this model on the Intel Arc card yet: " + "; ".join(problems) + ".",
@@ -2402,7 +2444,7 @@ class Runner:
             self.emit("config", note, None, level="warn")
         cfg = derive_config(base, self.s, bool_flags=tune_knobs.BOOL_FLAGS,
                             log=str(launch_dir() / f"{self.name}.engine.log"), gpus=cards_for_launch(self.s, self.catalog, base=base),
-                            prev=previous, defaults=defaults)
+                            prev=previous, defaults=defaults, expert_skip_ok=S.expert_skip_applies(self.s, self.catalog.computer()))
         if self.is_inkling():                                # a --kv the Inkling engine does not take is said, never dropped quietly
             kv_note = S.inkling_kv_note(self.s.kv, cfg.get("backend"))
             if kv_note:
@@ -3395,7 +3437,7 @@ class Runner:
         try:
             cfg = read_config(base_path)
             want = self.drafting_inputs(cfg)
-            if not cfg or drafting.normalize(want["mode"]) == "off" or want.get("mtp_here") is not False or self.feed_without_draft_layer() \
+            if not cfg or drafting.normalize(want["mode"]) == "off" or drafting.intel_plain(want["backend"], want["model_name"]) or want.get("mtp_here") is not False or self.feed_without_draft_layer() \
                     or self.s.family not in modelstate.HELPER_FAMILIES or drafting.decide(**want, **self.drafting_signals(cfg, want)).drafter != "off":
                 return base_path
         except Exception:                                    # noqa: BLE001 - a question asked early is never a reason to stop a launch
@@ -3446,8 +3488,8 @@ class Runner:
         try:
             cfg = read_config(base_path)
             want = self.drafting_inputs(cfg)
-            if drafting.normalize(want["mode"]) == "off" or drafting.decide(**want, **self.drafting_signals(cfg, want)).drafter != "off":
-                return                                       # Off was chosen, or another drafter runs: nothing to say
+            if drafting.normalize(want["mode"]) == "off" or drafting.intel_plain(want["backend"], want["model_name"]) or drafting.decide(**want, **self.drafting_signals(cfg, want)).drafter != "off":
+                return                                       # Off was chosen (or is what Auto means on this Intel pack), or another drafter runs: nothing to say
         except Exception:                                    # noqa: BLE001 - a note is never a reason to stop a launch
             return
         self._mtp_offline_said = True

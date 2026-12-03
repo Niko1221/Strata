@@ -504,8 +504,11 @@ struct Engine {
         void add(const std::string& kernel, std::vector<mtl::Arg> args, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t tgx) {
             static const std::string skip = std::getenv("L32_SKIP_DISP") ? std::getenv("L32_SKIP_DISP") : "";   // TIMING EXPERIMENT ONLY (results are wrong): ",name1,name2," drops these dispatches from the tape
             if (!skip.empty() && skip.find("," + kernel + ",") != std::string::npos) { nb_next = false; return; }
+            static const int cnw = std::getenv("L32_CNW") ? std::atoi(std::getenv("L32_CNW")) : 1;   // the combine / add + norm kernels of decode and verify rows (up to 4 rows) run with 1024 threads per row instead of 256 (bit-identical result, shorter load chain: 1-row step -5.1 %); env L32_CNW=0 turns it off (1 both, 2 add only, 3 combine only)
+            std::string kname = kernel;
+            if (cnw && gx <= 4 && ((kernel == "add_rmsnorm" && cnw != 3) || (kernel == "moe_combine_norm" && cnw != 2))) { kname += "_w"; tgx = 1024; }
             mtl::Dispatch d;
-            d.p = &E.P(kernel);
+            d.p = &E.P(kname);
             d.args = std::move(args);
             d.grid[0] = gx; d.grid[1] = gy; d.grid[2] = gz;
             d.tg[0] = tgx;
@@ -601,7 +604,9 @@ struct Engine {
         NB(t, N);
         t.add("mla_prep_q", {B(R(q)), B(R(rope_tab)), B(posr.b ? posr : R(pos))}, N, H, 1, 32);
         NB(t, N);
-        t.add("mla_qabs", {B(R(q)), B(ar(M.wk_b)), B(R(qabs)), B(posref), I(absmin), I(N)}, N * H, c.kv_lora / 128, 1, 128);
+        static const bool qabs_d = !std::getenv("L32_QABS_D") || std::atoi(std::getenv("L32_QABS_D")) != 0;   // decode / verify rows: one simdgroup per tile, 8-byte weight loads (bit-identical); L32_QABS_D=0: the plain kernel
+        if (qabs_d && N <= 4) t.add("mla_qabs_d", {B(R(q)), B(ar(M.wk_b)), B(R(qabs)), B(posref), I(absmin), I(N)}, N * H, c.kv_lora / 128, 1, 32);
+        else t.add("mla_qabs", {B(R(q)), B(ar(M.wk_b)), B(R(qabs)), B(posref), I(absmin), I(N)}, N * H, c.kv_lora / 128, 1, 128);
         if (N <= 16 && mla_kc > 0) {   // decode / verify: split-K over the keys (32 heads alone would leave the GPU idle)
             const float asc = 1.0f / std::sqrt(float(c.nope + c.rope));
             const bool use_mmah = mla_mmah && H % 8 == 0 && H % 4 == 0 && max_ctx > mla_thr;   // long contexts only: the latency of one split block (about 160 us) loses to part4 below about 8K
@@ -664,7 +669,11 @@ struct Engine {
         NB(t, N);
         gemv(t, L.su, R(cur), N, R(u), c.I_shared, false);
         if (N > 16 && fast_f32 && route_tol > 0.0f) t.add("alflb_route2x", {B(R(rlog)), B(ar(L.gate_bias)), B(R(ridx)), B(R(rw)), B(ar(L.gate_w)), B(R(cur)), Fl(route_tol)}, N, 1, 1, 256);   // near ties: exact logits
-        else t.add("alflb_route2", {B(R(rlog)), B(ar(L.gate_bias)), B(R(ridx)), B(R(rw))}, N, 1, 1, 256);
+        else {
+            static const bool route_w = !std::getenv("L32_ROUTE_W") || std::atoi(std::getenv("L32_ROUTE_W")) != 0;   // decode / verify rows (<= 4): 1024 threads per token, same selection; L32_ROUTE_W=0: the plain kernel
+            if (route_w && N <= 4) t.add("alflb_route2w", {B(R(rlog)), B(ar(L.gate_bias)), B(R(ridx)), B(R(rw))}, N, 1, 1, 1024);
+            else t.add("alflb_route2", {B(R(rlog)), B(ar(L.gate_bias)), B(R(ridx)), B(R(rw))}, N, 1, 1, 256);
+        }
         if (trace_row >= 0) {
             const size_t base_w = size_t(il) * trace_stride() + D + c.n_exp;
             t.add("copy_u32", {B(R(ridx, size_t(trace_row) * c.top_k * 4)), B(R(trace, base_w * 4)), I(c.top_k)}, 1, 1, 1, 32);
@@ -945,6 +954,7 @@ struct Opts {
     bool mla_ht4 = false;
     int logits_rows = 0;
     int bench_prompt = 0;
+    int bench_rows = 0;   // --bench-rows 1: time the multi-row decode step (1..8 rows, logits of every row) at a fixed position after the prompt
     VisionRunOpts vis;       // --vision FILE --image F [--image G ...] --vision-device auto|cpu|gpu --vision-threads N --vision-max-pixels N --newline-id N (the prompt's <|image_pad|> placeholders)
     std::string mm_runs;     // --mm-runs FILE: a batch of picture / text prompts in one process (run_mm_batch)
 };
@@ -1376,6 +1386,7 @@ int main(int argc, char** argv) {
         else if (a == "--trace-pos") o.trace_pos = std::atoi(nx().c_str());
         else if (a == "--bench-gemv") o.bench_gemv = true;
         else if (a == "--bench-prompt") o.bench_prompt = std::atoi(nx().c_str());
+        else if (a == "--bench-rows") o.bench_rows = std::atoi(nx().c_str());
         else if (a == "--vision") o.vis.file = nx();
         else if (a == "--image") o.vis.images.push_back(nx());
         else if (a == "--vision-device") o.vis.backend = nx();   // auto | cpu | gpu: this engine has the CPU encoder only
@@ -1644,6 +1655,22 @@ int main(int argc, char** argv) {
                 wr("logits.f32", E.logits.as<float>() + size_t(N - nr) * V, size_t(nr) * V * 4);
             }
             std::printf("dumped %d tokens to %s\n", N, o.dump.c_str());
+            return 0;
+        }
+        if (o.bench_rows > 0) {   // the verify-shaped step: N rows through the whole trunk (weights read once), logits of every row, timed at a fixed position (the state keeps advancing: only the time matters)
+            for (size_t at = 0; at < prompt.size(); at += size_t(E.Nmax)) {
+                const int len = int(std::min<size_t>(size_t(E.Nmax), prompt.size() - at));
+                if (!E.forward(prompt.data() + at, len, 1, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+            }
+            std::vector<int> bids(16, 1234);
+            for (int n : {1, 2, 3, 4, 6, 8}) {
+                for (int w = 0; w < 5; ++w) { E.forward(bids.data(), n, n, err); E.pos_ -= n; }
+                const int reps = 60;
+                const double tb = now_s();
+                for (int r = 0; r < reps; ++r) { E.forward(bids.data(), n, n, err); E.pos_ -= n; }
+                const double ms = (now_s() - tb) * 1000.0 / reps;
+                std::printf("rows %d: %.3f ms per step (logits of all rows)\n", n, ms);
+            }
             return 0;
         }
         if (E.mtp) {   // speculative greedy generation
