@@ -333,6 +333,35 @@ class Mtp(unittest.TestCase):
         self.assertTrue(with_mtp)
 
 
+class WindowsChunkInTheTerminal(unittest.TestCase):
+    """Variant (c): the Terminal writes the same chunk as setup: 2048 for the 12 GB class and up on Windows too (no extra flag), 256 for the 8 GB class on Windows in tier C."""
+
+    def plan(self, vram, ram, pin_half):
+        import tempfile
+        from pathlib import Path
+        from strata_cli.launch import adopt
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            model = root / "models"
+            model.mkdir()
+            (model / ling32_family.MODEL_FILE).write_bytes(b"x")
+            tok = root / "data" / "packs" / "ling-3.2-air-sq-96" / "tokenizer"
+            tok.mkdir(parents=True)
+            (tok / "vocab.json").write_text("{}")
+            cfg, problems = adopt.plan(family="ling-3.2-air", model="SQ-96", model_dir=model, data_dir=root / "data", src=root, context=32768, kv=None, model_name="Ling", family_def={"name": "ling"},
+                                       log=root / "x.log", backend="cuda", vram_gb=vram, ram_gb=ram, pin_half=pin_half, pack_name="ling-3.2-air-sq-96")
+            self.assertEqual(problems, [])
+            return cfg["args"]
+
+    def test_the_windows_rows(self):
+        for vram, ram, pin, chunk in ((11.95, 64.0, True, "2048"), (15.9, 64.0, True, "2048"), (23.5, 64.0, True, "2048"), (11.95, 64.0, False, "2048"), (11.95, 192.0, True, "2048"),
+                                      (7.8, 64.0, True, "256"), (7.8, 64.0, False, "2048"), (47.5, 64.0, True, "1024")):
+            a = self.plan(vram, ram, pin)
+            self.assertEqual(a[a.index("--chunk") + 1], chunk, (vram, ram, pin))
+            self.assertNotIn("--regrow", a)
+            self.assertNotIn("--vram-budget-gib", a)
+
+
 class Flags(unittest.TestCase):
     def parse(self, *argv):
         ap = argparse.ArgumentParser()

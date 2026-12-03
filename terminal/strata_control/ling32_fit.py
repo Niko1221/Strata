@@ -316,7 +316,10 @@ def describe(p: dict) -> str:
 CLASS_12_GIB = 11.5      # a real 12 GB card (3060 12G, 4070, 5070, 3080 12G: 11.6 to 12.0 GiB); the 11 GB cards (2080 Ti, 1080 Ti) and the 10 GB 3080 stay below it
 CLASS_16_GIB = 14.0
 CLASS_8_GIB = 7.5       # a real 8 GB card (3060 Ti, 3070, 4060: 7.6 to 8.0 GiB; the 6 GB cards stay below it).  The 8 GB class takes 2048 since L32-SMALL's loader-reserve fix (f-ling32-int 03006f62ed; the 3060 Ti 8 GB, tier C on Linux: prefill 1.2 to 2.0x, no OOM)
-WINDOWS_TIER_C_CHUNK = 256   # the 8 and 12 GB classes on Windows in tier C (the plan made with the engine's half-RAM pin cap): the chunk the launcher passes there.  ONE constant: GUI-LING's owner-PC 5070 runs (33,784 tokens: 256 -> 407 s, 2048 -> 620 s, 4096 -> about 170 s) decide it
+# Variant (c): with the engine's Windows planner headroom (STRATA_L32_WDDM_HEADROOM_MB 1536, f-ling32-int c966eccc17; WDDM over-commits cudaMalloc when the planner fills the card) the 12 GB class and up take
+# 2048 with the regrow on in tier C on Windows too (the owner's 5070: 577-622 s at 2048 without the headroom, about 100-117 s with it), so there is no Windows exception for them.  The 8 GB class on Windows in tier C
+# keeps the small chunk (untested with the headroom; its loader reserve needs the regrow on).  The plan is made with the engine's half-RAM pin cap on Windows (plan(..., pin_half=True), set by setup and the Terminal).
+WINDOWS_TIER_C_CHUNK = 256   # the 8 GB class on Windows in tier C: the chunk the launcher passes there.  ONE constant
 CLASS_8_TOP_GIB = 9.0   # the 9 and 10 GB cards are between the measured classes and keep 256
 CLASS_24_GIB = 20.0
 CLASS_32_GIB = 27.0
@@ -324,11 +327,11 @@ CLASS_48_GIB = 44.0
 
 
 def small_card_class(vram_gib: float | None, card_gib: float | None = None, backend: str | None = None) -> bool:
-    """A real 8 GB (CLASS_8_GIB up to CLASS_8_TOP_GIB) or 12 GB (CLASS_12_GIB up to the 16 GB class) NVIDIA card, by the card's own size, else the memory free: the classes whose chunk depends on the plan's tier on Windows."""
+    """A real 8 GB (CLASS_8_GIB up to CLASS_8_TOP_GIB) NVIDIA card, by the card's own size, else the memory free: the class whose chunk depends on the plan's tier on Windows (the 12 GB class and up take 2048 there too, with the engine's headroom)."""
     if str(backend or "").lower() in ("hip", "sycl", "metal"):
         return False
     size = max(float(vram_gib or 0.0), float(card_gib or 0.0))
-    return CLASS_12_GIB <= size < CLASS_16_GIB or CLASS_8_GIB <= size < CLASS_8_TOP_GIB
+    return CLASS_8_GIB <= size < CLASS_8_TOP_GIB
 
 
 def chunk_for(vram_gib: float | None, unified: bool = False, backend: str | None = None, card_gib: float | None = None) -> int:
