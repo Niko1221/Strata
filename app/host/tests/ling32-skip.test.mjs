@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ling32SkipChoice, ling32SkipTau, ling32WithSkip, withoutLing32Skip, LING32_SKIP_FLAG, LING32_SKIP_MEDIUM, LING32_SKIP_CHOICES } from '../server/ling32.mjs';
 import { capture, merge, USER_KEY, WRITTEN_KEY } from '../server/native-user-args.mjs';
+import { APP_OWNED_FIELDS } from '../server/native-settings.mjs';
 
 const root = join(import.meta.dirname, '..');
 const src = path => readFileSync(join(root, path), 'utf8');
@@ -112,6 +113,8 @@ test('the host: a Load or a settings save with the choice writes it; a Load with
   // only a Ling config is ever touched
   assert.ok(control.includes('else if(!isLing32(cfg))delete cfg.ling_skip'), 'other families drop the key');
   assert.match(src('server/native-settings.mjs'), /id:'ling_skip',label:'Expert skip',group:'Serving',type:'enum',choices:\['off','medium','custom'\]/);
+  // the app owns this field (the host turns it into the run config pair): without this the settings call it "needs a newer native Strata installation" (serve/server.py never names it) and refuse to save it
+  assert.ok(APP_OWNED_FIELDS.includes('ling_skip'), 'a supported settings field');
 });
 
 test('the screens: a row next to the Draft layer, Off / Medium, only on a Ling card with an engine, and the plain explanation', () => {
