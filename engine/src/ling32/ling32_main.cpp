@@ -308,6 +308,16 @@ uint64_t probe_gpu_alloc_cap(int device) {
         cudaMemGetInfo(&fr, &tot);
         l32::trace("probe: cudaMemGetInfo before the probe: free %.2f GiB of %.2f GiB", fr / double(kGiB), tot / double(kGiB));
         if (const char* ov = std::getenv("STRATA_L32_GPU_CAP_GIB")) if (std::atof(ov) > 0) return static_cast<uint64_t>(std::atof(ov) * double(kGiB));
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+        // Windows integrated GPU (Strix Halo): DO NOT allocate and free the whole memory to find the cap.  Measured on the Strix with the 96 GB carve-out (2026-12-03): the probe "succeeded" with 111 GiB,
+        // more than the 107.87 GiB the runtime reports (the driver overcommits into shared system memory), and after the free cudaMemGetInfo said 0.00 GiB free; the next device allocation worked but its first
+        // copy then stalled for good (1 thread, 14 GB working set, no events).  Without the probe the same load takes 20 s.  The cap is what the runtime reports before anything is allocated; a single
+        // allocation that fails later falls back to chunked experts (ling32_model.cu).  STRATA_L32_PROBE_ALLOC=1 brings the old probe back.
+        cudaDeviceProp prop;
+        const char* pa = std::getenv("STRATA_L32_PROBE_ALLOC");
+        if (cudaGetDeviceProperties(&prop, device) == cudaSuccess && prop.integrated && !(pa && pa[0] == '1') && fr > 0)
+            return static_cast<uint64_t>(std::min(fr, tot));
+#endif
     }
     std::vector<void*> v;
     for (int i = 0; i < 512; ++i) {
