@@ -73,6 +73,10 @@ and their limits. Report what you actually measured and label estimates separate
   IQ2_XS with adaptive cache E4/S24: 48.23 accepted-decode tok/s (median of 5) on a modified, locally built engine (not an official release; source commit and hashes in provenance.json, steps in REPRODUCE.md).
 - [2026-10-12: Radeon 780M (gfx1103), Ryzen 7 8745HS, 60 GB RAM, GTT 50 GiB](bench-results/2026-10-12-community-gfx1103/README.md):
   the gfx1103 port (native dot4, the gfx11 WMMA kernels, the exact speed switches and a calibrated hipBLASLt table), hand-built on ROCm 10.1, Q2_0 + MTP at 32K: prompts 90 tok/s plain, 186 with the table, 277 with the WMMA opt-ins (4K), decode 13.1 -> 14.3 tok/s; zero GPU resets.
+- [2026-12-03: AMD Radeon RX 6850M XT 12 GB (gfx1031, mobile), Ryzen 9 6900HX, 60 GiB RAM](bench-results/2026-12-03-standard-rx-6850m-xt-8e9d7ccb/README.md):
+  Strata 0.1.72 source build (`03bb4f48b`), HIP on the ROCm `gfx103X-all` 7.13.0a20260515 wheels, Flash-Next IQ3_S, 262,144-token context;
+  standard protocol draft `strata-qwen38-thinking-v1-draft.1`, status complete: decode 31.3 / 28.7 / 31.3 tok/s and prompts of 4K / 16K read at
+  552.5 / 550.7 tok/s at the three measured points, 12 of 12 sanity checks. Weights on a USB SSD; vision on the CPU.
 
 ## Run the standard benchmark
 
