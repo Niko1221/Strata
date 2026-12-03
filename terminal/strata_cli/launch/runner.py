@@ -1481,13 +1481,15 @@ class Runner:
             args += ["--drafter", "off"]
         if self.is_inkling() and s.parallel and int(s.parallel) > 1:
             args += ["--parallel", str(int(s.parallel))]     # setup plans the experts in graphics memory with room for these slots
-        if self.is_native_strata_family() and (not WINDOWS or self.is_ling32()) and sys.platform != "darwin":      # (Windows: Ling-3.2-Air only; the Inkling / Hy4 Intel engines are Linux packages)
+        if self.is_native_strata_family() and (not WINDOWS or self.intel_route_here()) and sys.platform != "darwin":      # (Windows: the families with a Windows Intel engine, intel_app.route_here)
             try:
                 from strata_control import engine_component
                 if engine_component.detect_backend()[0] == "sycl":
                     args += ["--backend", "sycl"]            # #6691: route Inkling-2-Mini & Hy4-Flash through setup.py's Intel SYCL control path
             except Exception:                                # noqa: BLE001
                 pass
+        elif self.intel_chosen() and self.intel_downloads():       # a GGUF model for an Intel Arc card whose files are not here: setup's Intel path downloads, prepares and writes the settings (intel_control_setup)
+            args += ["--backend", "sycl"]
         if fam in ("qwen", "coder"):
             args += ["--experimental-speed-projection", "off"]
         if s.draft_vocab and fam in modelstate.HELPER_FAMILIES:
@@ -1833,7 +1835,7 @@ class Runner:
             adopted = self.adopt_prepared_files("no Mac model installer in this Terminal")
             if adopted is not None:
                 return adopted
-        if self.intel_chosen():
+        if self.intel_chosen() and not self.intel_downloads():
             adopted = self.adopt_prepared_files("", chosen=True)
             if adopted is not None:
                 return adopted
@@ -1977,10 +1979,42 @@ class Runner:
         except (OSError, ValueError):
             return None
 
+    def intel_route_here(self) -> bool:
+        """Does this model's Intel Arc route run on this PC (strata_control/intel_app.py route_here: Linux every family and pack, Windows the families with a gated engine and their gated packs).  Never raises."""
+        try:
+            from strata_control import intel_app
+            s = self.s
+            fd = self.catalog.tables()[1].get(s.family or "", {})
+            kind = intel_app.family_kind({"ling32": self.is_ling32(), "inkling": self.is_inkling(), "hy4": self.is_hy4()} if self.is_native_strata_family() else fd)
+            return bool(intel_app.route_here(kind, model=str(s.model) if kind == "qwen" else None, family=str(s.family) if kind == "qwen" else None))
+        except Exception:                                    # noqa: BLE001
+            return False
+
+    def intel_downloads(self) -> bool:
+        """An Intel Arc launch of a GGUF model whose files are not on this computer and that Strata downloads there (intel_app.can_download): the installer runs (setup.py --backend sycl) instead of the prepared-files path."""
+        try:
+            from strata_cli.launch import adopt
+            from strata_control import intel_app
+            s, cat = self.s, self.catalog
+            if s.model_path or s.custom_id or s.custom_label:     # the person's own files
+                return False
+            _models, families, _ctx, _src = cat.tables()
+            fam = families.get(s.family or "", {})
+            if not intel_app.can_download(s.family or "", str(s.model), fam):
+                return False
+            data_dir = Path(s.data_dir) if s.data_dir else cat.data_dir()
+            model_dir = data_dir / "models" / (fam.get("tag", "") + str(s.model))
+            files = adopt.model_files(model_dir, s.family or "", fam) if fam.get("feed") else adopt.find_shards(model_dir)
+            return not files
+        except Exception:                                    # noqa: BLE001
+            return False
+
     def intel_chosen(self) -> bool:
         """The engine for this launch is the Intel Arc one (chosen with --backend intel, saved, or the only make here), and the model is one
         the built-in downloader sets up for NVIDIA and AMD only: Strata prepares the model files itself instead (adopt_prepared_files)."""
-        if self.is_native_strata_family() or sys.platform == "darwin" or WINDOWS:
+        if self.is_native_strata_family() or sys.platform == "darwin":
+            return False
+        if WINDOWS and not self.intel_route_here():            # Windows: only the Qwen packs that were gated on a Windows Arc (intel_app.QWEN_SYCL_WINDOWS_PACKS)
             return False
         try:
             from strata_control import engine_component
@@ -3395,7 +3429,7 @@ class Runner:
         try:
             cfg = read_config(base_path)
             want = self.drafting_inputs(cfg)
-            if not cfg or drafting.normalize(want["mode"]) == "off" or want.get("mtp_here") is not False or self.feed_without_draft_layer() \
+            if not cfg or drafting.normalize(want["mode"]) == "off" or drafting.intel_plain(want["backend"], want["model_name"]) or want.get("mtp_here") is not False or self.feed_without_draft_layer() \
                     or self.s.family not in modelstate.HELPER_FAMILIES or drafting.decide(**want, **self.drafting_signals(cfg, want)).drafter != "off":
                 return base_path
         except Exception:                                    # noqa: BLE001 - a question asked early is never a reason to stop a launch
@@ -3446,8 +3480,8 @@ class Runner:
         try:
             cfg = read_config(base_path)
             want = self.drafting_inputs(cfg)
-            if drafting.normalize(want["mode"]) == "off" or drafting.decide(**want, **self.drafting_signals(cfg, want)).drafter != "off":
-                return                                       # Off was chosen, or another drafter runs: nothing to say
+            if drafting.normalize(want["mode"]) == "off" or drafting.intel_plain(want["backend"], want["model_name"]) or drafting.decide(**want, **self.drafting_signals(cfg, want)).drafter != "off":
+                return                                       # Off was chosen (or is what Auto means on this Intel pack), or another drafter runs: nothing to say
         except Exception:                                    # noqa: BLE001 - a note is never a reason to stop a launch
             return
         self._mtp_offline_said = True

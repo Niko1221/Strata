@@ -16,7 +16,7 @@ import sys
 
 #: What the install says when an Arc card is chosen and the model's files are not on the computer (the Terminal's own sentence, "Intel cards do not
 #: download models yet", in the app's words: the picker's entry is "Use your own GGUF…").
-NO_DOWNLOAD = ("Strata can't download models for an Intel Arc card yet. Choose \"Use your own GGUF…\" and pick the folder that holds the model's "
+NO_DOWNLOAD = ("Strata can't download this model for an Intel Arc card on this computer yet. Choose \"Use your own GGUF…\" and pick the folder that holds the model's "
                ".gguf files; Strata prepares them for this card.")
 
 #: The families the run config can be written for (strata_cli/launch/adopt.py FAMILIES): the Qwen3.8-Flash-Next sizes, Swift, Coder, Gyro and Unsloth's sets.
@@ -39,6 +39,24 @@ def model_files_in(folder, family: str, family_def: dict | None = None) -> list:
     if not folder.is_dir():
         return []
     return adopt.model_files(folder, family, family_def)
+
+
+def can_download(family: str, model: str | None = None, family_def: dict | None = None, platform: str | None = None) -> bool:
+    """Does Strata download this model's files for an Intel Arc card on this PC.  Ling-3.2-Air, Inkling-2-Mini and Hy4-Flash download through their own installs (setup.py install_ling32_air / install_inkling2 /
+    install_hy4_flash, the same steps as for NVIDIA and AMD) wherever their Arc route runs.  The GGUF families (Qwen3.8-Flash-Next, Swift, Coder, Gyro, Unsloth) download from the pinned sources of setup.py
+    (fetch_gguf_shards) where their Arc route runs for this pack: Linux every pack, Windows the gated ones (QWEN_SYCL_WINDOWS_PACKS, only the qwen and coder families); a model of the signed feed has no such
+    source here and stays on "use your own files".  Never raises."""
+    try:
+        fd = family_def or {}
+        kind = ("ling32" if family == "ling-3.2-air" or fd.get("ling32") else "inkling" if family == "inkling-2-mini" or fd.get("inkling")
+                else "hy4" if family == "hy4-flash" or fd.get("hy4") else "qwen")
+        if kind != "qwen":
+            return route_here(kind, platform)
+        if fd.get("feed"):
+            return False
+        return route_here("qwen", platform, model, family)
+    except Exception:                                          # noqa: BLE001
+        return False
 
 
 def supported_here(platform: str | None = None) -> bool:

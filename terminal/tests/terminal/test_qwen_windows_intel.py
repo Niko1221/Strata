@@ -112,5 +112,56 @@ class WindowsRoute(unittest.TestCase):
             self.assertTrue(intel_app.route_here("qwen", "linux", pack), pack)         # Linux: every pack
 
 
+class PlainDecodeOnIntel(unittest.TestCase):
+    """IQ2_XS and IQ3_S on the SYCL engine on Windows: Auto drafting is NO drafter (the plain decode QFN-B70 gated), in the app's Load and in the Terminal; one constant (drafting.INTEL_PLAIN_BY_DEFAULT) turns
+    DFlash2 back on, another (INTEL_PLAIN_PLATFORMS) adds Linux."""
+
+    NAMES = ("qwen3.8-flash-next-iq2_xs", "qwen3.8-flash-next-iq3_s")
+
+    def setUp(self):
+        from strata_control import drafting
+        p = mock.patch.object(drafting, "_host_platform", lambda: "win32")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_auto_means_no_drafter_for_the_two_packs_on_sycl_only(self):
+        from strata_control import drafting
+        for name in self.NAMES:
+            self.assertTrue(drafting.intel_plain("sycl", name), name)
+            self.assertEqual(drafting.choice_of("auto", model_name=name, backend="sycl"), "off")
+            d = drafting.decide("auto", model_name=name, backend="sycl", data_dir=None, mtp_here=False)
+            self.assertEqual((d.drafter, d.note, d.flags), ("off", "", ()))                  # no drafter, nothing to say, no --spec 6
+            self.assertFalse(drafting.wants_one_request("auto", model_name=name, backend="sycl"))     # no "one request at a time"
+            self.assertFalse(drafting.needs_pack("auto", model_name=name, backend="sycl", data_dir="x"))       # nothing is fetched for it
+            self.assertFalse(drafting.needs_mtp("auto", model_name=name, backend="sycl", mtp_here=False))
+            for backend in ("cuda", "hip", "metal", None):
+                self.assertFalse(drafting.intel_plain(backend, name), (backend, name))           # NVIDIA, AMD and Apple are untouched
+        for name in ("qwen3.8-flash-next-q2_0", "qwen3.8-flash-next-iq3_xxs", "qwen3.8-flash-next-coder-iq1_m", "qwen3.8-flash-next-unsloth-iq3_s", "swift-iq3_s", None):
+            self.assertFalse(drafting.intel_plain("sycl", name), name)                          # the other packs and families keep their rule
+
+    def test_linux_keeps_its_rule_until_the_owner_says_otherwise(self):
+        from strata_control import drafting
+        with mock.patch.object(drafting, "_host_platform", lambda: "linux"):
+            for name in self.NAMES:
+                self.assertFalse(drafting.intel_plain("sycl", name))
+                self.assertNotEqual(drafting.choice_of("auto", model_name=name, backend="sycl"), "off")
+        with mock.patch.object(drafting, "INTEL_PLAIN_PLATFORMS", ("win", "linux")), mock.patch.object(drafting, "_host_platform", lambda: "linux"):
+            self.assertTrue(drafting.intel_plain("sycl", self.NAMES[0]))                        # one word adds it
+
+    def test_a_named_drafter_and_off_are_the_persons_own(self):
+        from strata_control import drafting
+        name = self.NAMES[0]
+        self.assertEqual(drafting.choice_of("mtp", model_name=name, backend="sycl"), "mtp")
+        self.assertEqual(drafting.choice_of("off", model_name=name, backend="sycl"), "off")
+        self.assertEqual(drafting.choice_of("dflash2", model_name=name, backend="sycl"), "dflash2")      # asked for by name: the person's choice (the engine may still refuse it)
+
+    def test_one_constant_turns_dflash2_back_on(self):
+        from strata_control import drafting
+        with mock.patch.object(drafting, "INTEL_PLAIN_BY_DEFAULT", False):
+            for name in self.NAMES:
+                self.assertFalse(drafting.intel_plain("sycl", name))
+                self.assertNotEqual(drafting.choice_of("auto", model_name=name, backend="sycl"), "off")      # back to the engine's own Auto rule (DFlash2 where it runs, else the MTP)
+
+
 if __name__ == "__main__":
     unittest.main()
