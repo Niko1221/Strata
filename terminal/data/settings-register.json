@@ -34673,9 +34673,9 @@
    "since": null,
    "last_commit": "e8b28c7588",
    "last_date": "2026-12-03",
-   "status": "rollback",
+   "status": "opt-in",
    "owner": "L32-SY-MLA",
-   "note": "SYCL KDA chunk scan of prefill batches (N > 16): 0 = the old one-column-per-lane scan, 4 or 8 = the scan split over the value columns with 4 / 8 key-row groups (default 8).",
+   "note": "SYCL: KDA chunk scan mode. Default 0 = the validated one-column-per-lane scan; 4 / 8 = the scan split over the value columns (about 13x faster on the B70) but it deviates from the float64 golden on long prompts (4096 tokens, from position 2717), so it is opt-in until fixed.",
    "retire_after": "",
    "retired_in": ""
   },
