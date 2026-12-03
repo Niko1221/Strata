@@ -77,12 +77,13 @@ class ArcChoice(unittest.TestCase):
             best, _ = self.pick(hw)
             self.assertEqual(best.backend, want, vendors)
 
-    def test_windows_has_no_intel_package_and_says_why(self):
+    def test_windows_has_no_intel_package_in_this_feed_and_a_mac_is_not_a_sycl_platform(self):
         hw = self.detect("0x8086", platform=WIN)
         best, why = self.pick(hw)
-        self.assertIsNone(best)
-        self.assertTrue(any("sycl" in r and WIN in r for r in why), why)
-        self.assertEqual(ec.backend_supported("sycl", WIN)[0], False)
+        self.assertIsNone(best)                                                  # this fixture feed holds no Windows Intel package
+        self.assertTrue(why, why)
+        self.assertEqual(ec.backend_supported("sycl", WIN)[0], True)             # Windows is committed to since Ling on Intel ships (ling32_family.SYCL_ENGINE_SHIPPED)
+        self.assertEqual(ec.backend_supported("sycl", "macos-arm64")[0], False)
         self.assertEqual(ec.backend_supported("sycl", LINUX)[0], True)
 
     def test_the_package_is_not_offered_to_a_mac_or_to_a_forced_other_backend(self):

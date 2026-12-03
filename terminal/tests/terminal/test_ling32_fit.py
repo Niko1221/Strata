@@ -158,7 +158,10 @@ def test_advise_words_and_flags():
     assert any("changes nothing" in w for w in n["warnings"])
     # AMD and Apple Silicon have an engine now; a backend that has none (Intel) is told
     assert not any("no engine yet" in w for w in F.advise(24, 64, backend="hip")["warnings"] + F.advise(24, 64, backend="metal")["warnings"])
-    assert any("no engine yet" in w for w in F.advise(24, 64, backend="sycl")["warnings"])
+    assert not any("no engine yet" in w for w in F.advise(24, 64, backend="sycl")["warnings"])                 # Intel ships (the switch is on)
+    from unittest import mock
+    with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", False):
+        assert any("no engine yet" in w for w in F.advise(24, 64, backend="sycl")["warnings"])
 
 
 def test_tier_args_defaults_are_empty_and_aliases_map():
