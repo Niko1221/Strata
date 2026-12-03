@@ -49,11 +49,20 @@ def supported_here(platform: str | None = None) -> bool:
 #: THE Windows Intel switches, one per model family (0.2.25 scope, owner / coordinator 2026-12-03): Ling-3.2-Air has its own (ling32_family.SYCL_ENGINE_SHIPPED); Inkling-2-Mini ships on the Windows B70 (INK-B70 gated
 #: f-ink-b70 e3b494577a on devcloud2: all five packs identical); Qwen3.8-Flash-Next waits for QFN-B70's B70 gate (flip when it passes); Hy4-Flash only if a gated Windows Intel engine exists.  Linux is on for all.
 INKLING_SYCL_WINDOWS_SHIPPED = True
-QWEN_SYCL_WINDOWS_SHIPPED = False
+QWEN_SYCL_WINDOWS_SHIPPED = True
 HY4_SYCL_WINDOWS_SHIPPED = False
+#: The Qwen packs that ship on Windows Intel, each with its drafting (QFN-B70's gates on the B70 with the shipping package, coordinator decision 2026-12-03): Coder IQ1_M is bit-identical to the first Windows build on
+#: 7 of 7 prompts with --spec 2 and with spec off, so it runs with --spec 2 and the suffix drafter on (True; 64 tok/s decode).  IQ2_XS and IQ3_S are deterministic (45-51 and 39-45 tok/s) but --spec 2 with the drafter
+#: is not bit-equal to plain decode on them (near-tie flips from token 56 to 185), so they run plain: False = `--spec 2 --suffix-draft 0` (the engine refuses a native pack without a spec window, T >= 2; with the suffix drafter
+#: off a 2-token window is allocated, no draft is ever proposed and it decodes one token per step: the arm QFN-B70 measured as "spec off").  Q2_0 and IQ3_XXS stay off.
+QWEN_SYCL_WINDOWS_PACKS = {"IQ1_M": True, "IQ2_XS": False, "IQ3_S": False}
 
 
-def route_here(kind: str, platform: str | None = None) -> bool:
+#: The families whose packs QWEN_SYCL_WINDOWS_PACKS names: Qwen3.8-Flash-Next (IQ2_XS, IQ3_S) and its Coder (IQ1_M).  Swift, Gyro and Unsloth have packs of the same names but were not gated.
+QWEN_SYCL_WINDOWS_FAMILIES = ("qwen", "coder")
+
+
+def route_here(kind: str, platform: str | None = None, model: str | None = None, family: str | None = None) -> bool:
     """Can the Intel Arc route of this model family (`kind`: "ling32", "inkling", "hy4", "qwen") run on this PC: Linux yes; Windows by the family's switch; a Mac never.  Never raises."""
     plat = platform or sys.platform
     if plat.startswith("linux"):
@@ -61,6 +70,8 @@ def route_here(kind: str, platform: str | None = None) -> bool:
     if not plat.startswith("win"):
         return False
     try:
+        if kind == "qwen" and model and (str(model) not in QWEN_SYCL_WINDOWS_PACKS or (family and str(family) not in QWEN_SYCL_WINDOWS_FAMILIES)):     # Windows: the packs QFN-B70 gated, no others
+            return False
         from strata_control import ling32_family
         return {"ling32": bool(ling32_family.sycl_available()), "inkling": bool(INKLING_SYCL_WINDOWS_SHIPPED), "hy4": bool(HY4_SYCL_WINDOWS_SHIPPED),
                 "qwen": bool(QWEN_SYCL_WINDOWS_SHIPPED)}.get(kind, False)

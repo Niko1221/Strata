@@ -573,11 +573,11 @@ def system_folders() -> list[Path]:
 
 
 # ------------------------------------------------------------------------------------------------ Strata
-def _intel_route_here(md: dict | None = None) -> bool:
+def _intel_route_here(md: dict | None = None, model: str | None = None, family: str | None = None) -> bool:
     """Can the Intel route of this model family run on this PC (strata_control/intel_app.py route_here: Linux, or the family's Windows switch)?  Never raises."""
     try:
         from strata_control import intel_app
-        return bool(intel_app.route_here(intel_app.family_kind(md)))
+        return bool(intel_app.route_here(intel_app.family_kind(md), model=model, family=family))
     except Exception:                                           # noqa: BLE001
         return True
 
@@ -1887,9 +1887,9 @@ class Strata:
                     memory_gb, fit_gb = d["footprint_gb"], d["footprint_gb"]
                     ink = self.inkling_fit_row(m, ram, usable)
                     verdict = None if ink is None else ("may run slower" if ink["mode"] == "cross_tier_ssd" else "fits")
-                intel_blocked = any(g.get("vendor") == "intel" for g in usable) and not _intel_route_here(d)
+                intel_blocked = any(g.get("vendor") == "intel" for g in usable) and not _intel_route_here(d, m, f)
                 sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"],
-                              **({"offered": False, "offered_note": "No Intel Arc engine for Windows yet for this model: it runs on Linux; Ling-3.2-Air and Inkling-2-Mini run on an Arc card on Windows."} if intel_blocked else {}),
+                              **({"offered": False, "offered_note": "No Intel Arc engine for Windows yet for this model: it runs on Linux; Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next Coder IQ1_M, IQ2_XS and IQ3_S sizes run on an Arc card on Windows."} if intel_blocked else {}),
                               **({"hy4": hy4} if hy4 else {}),
                               **({"inkling": ink} if ink else {}),
                               **({"ling32": ling} if ling else {}),
@@ -3013,8 +3013,8 @@ class Tools:
             ling_arc = bool(md.get("ling32"))                    # Ling-3.2-Air: its own Intel engine (setup.py routes it before the GGUF route)
             if mac or not any(g.get("vendor") == "intel" for g in hw.get("gpus", [])):
                 raise ToolError("no Intel Arc card Strata can use was found in this computer")
-            if not intel_app.route_here(intel_app.family_kind(md)):
-                raise ToolError(f"{families[family]['title']} has no Intel Arc engine for Windows yet (it runs on Linux); Ling-3.2-Air and Inkling-2-Mini run on an Arc card on Windows")
+            if not intel_app.route_here(intel_app.family_kind(md), model=model, family=family):
+                raise ToolError(f"{families[family]['title']} {model} has no Intel Arc engine for Windows yet (it runs on Linux); Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next Coder IQ1_M, IQ2_XS and IQ3_S sizes run on an Arc card on Windows")
             if not ling_arc and not intel_app.can_set_up(family, families[family]):
                 raise ToolError(f"{families[family]['title']} {model} can't be set up for an Intel Arc card yet; "
                                 "the Qwen3.8-Flash-Next, Swift, Coder, Gyro, Unsloth, Hy4-Flash and Inkling-2-Mini sizes can")

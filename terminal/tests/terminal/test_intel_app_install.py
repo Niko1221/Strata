@@ -51,7 +51,7 @@ class CardList(unittest.TestCase):
     def test_only_linux_and_windows_with_ling_and_only_when_the_engine_is_the_intel_one(self):
         self.assertEqual([c["name"] for c in self.add([], [], platform="win32")], ["Intel Arc A750"])      # Windows: the Ling Intel engine ships (ling32_family.SYCL_ENGINE_SHIPPED)
         from strata_control import ling32_family
-        with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", False), mock.patch.object(intel_app, "INKLING_SYCL_WINDOWS_SHIPPED", False):
+        with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", False), mock.patch.object(intel_app, "INKLING_SYCL_WINDOWS_SHIPPED", False), mock.patch.object(intel_app, "QWEN_SYCL_WINDOWS_SHIPPED", False):
             self.assertEqual(self.add([], [], platform="win32"), [])       # every Windows switch off: no Windows Intel engine
         self.assertEqual(self.add([], [], platform="darwin"), [])
         self.assertEqual(self.add([], [], intel=False), [])                # the engine Control would pick is not SYCL (STRATA_ENGINE_BACKEND, a saved choice)
@@ -87,13 +87,13 @@ class WindowsIntel(unittest.TestCase):
     def test_the_windows_intel_routes_follow_each_familys_switch(self):
         self.assertTrue(intel_app.route_here("ling32", "win32"))               # Ling-3.2-Air ships on Windows Intel (ling32_family.SYCL_ENGINE_SHIPPED)
         self.assertTrue(intel_app.route_here("inkling", "win32"))              # Inkling-2-Mini: INK-B70 gated it on the Windows B70
-        self.assertFalse(intel_app.route_here("qwen", "win32"))                # waits for QFN-B70's B70 gate
+        self.assertTrue(intel_app.route_here("qwen", "win32"))                 # QFN-B70's shipping package passed its gate (the packs: intel_app.QWEN_SYCL_WINDOWS_PACKS)
         self.assertFalse(intel_app.route_here("hy4", "win32"))                 # no gated Windows Hy4 engine
         self.assertFalse(intel_app.route_here("inkling", "darwin"))
         for kind in ("ling32", "inkling", "hy4", "qwen"):
             self.assertTrue(intel_app.route_here(kind, "linux"), kind)
-        with mock.patch.object(intel_app, "QWEN_SYCL_WINDOWS_SHIPPED", True):
-            self.assertTrue(intel_app.route_here("qwen", "win32"))             # one word turns the Windows Qwen route on
+        with mock.patch.object(intel_app, "QWEN_SYCL_WINDOWS_SHIPPED", False):
+            self.assertFalse(intel_app.route_here("qwen", "win32"))            # one word turns the Windows Qwen route off
         with mock.patch.object(intel_app, "INKLING_SYCL_WINDOWS_SHIPPED", False):
             self.assertFalse(intel_app.route_here("inkling", "win32"))
         self.assertEqual([intel_app.family_kind(m) for m in ({"ling32": True}, {"inkling": True}, {"hy4": True}, {})], ["ling32", "inkling", "hy4", "qwen"])
@@ -106,7 +106,13 @@ class WindowsIntel(unittest.TestCase):
             rows = {r["family"]: r for r in s.model_table(hw)}
         def offered(family):
             return [x.get("offered", True) for x in rows[family]["sizes"]]
-        self.assertTrue(all(offered("qwen")) is False and not any(offered("qwen")))          # Qwen: not offered on a Windows Arc PC (no Windows engine yet)
+        by_size = {x["model"]: x.get("offered", True) for fam in ("qwen", "coder") if fam in rows for x in rows[fam]["sizes"]}
+        for pack in ("IQ1_M", "IQ2_XS", "IQ3_S"):                                           # the gated packs are offered on a Windows Arc PC
+            if pack in by_size:
+                self.assertTrue(by_size[pack], pack)
+        for pack in ("Q2_0", "IQ3_XXS"):                                                    # the others are not (no Windows engine run for them)
+            if pack in by_size:
+                self.assertFalse(by_size[pack], pack)
         self.assertTrue(any("Linux" in str(x.get("offered_note")) for x in rows["qwen"]["sizes"]))
         if "inkling-2-mini" in rows:
             self.assertTrue(all(offered("inkling-2-mini")))                                  # Inkling: the owner's own Windows B70 work, offered
