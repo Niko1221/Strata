@@ -985,7 +985,9 @@ std::mutex g_reg_mu;
 std::vector<void*> g_reg_starts;
 #endif
 
-cudaError_t register_range(PinnedArena& arena, void* p, uint64_t n) {
+// `alias_rejected` (optional): set when the #3431 alias check, not the driver, rejected the range.  `keep_rejected`: such a
+// range stays registered (and unused), for the caller to unregister; see pin by need.  Only the first rejection is logged.
+cudaError_t register_range(PinnedArena& arena, void* p, uint64_t n, bool* alias_rejected = nullptr, bool keep_rejected = false) {
     const cudaError_t e = pin_register(p, (size_t) n, cudaHostRegisterPortable | cudaHostRegisterMapped);
 #if defined(__linux__)
     if (e == cudaSuccess) {
@@ -996,14 +998,19 @@ cudaError_t register_range(PinnedArena& arena, void* p, uint64_t n) {
 #if defined(_WIN32) && defined(STRATA_USE_HIP)
     std::string why;
     if (e == cudaSuccess && !claim_alias(p, n, arena.alias_claims, why)) {
-        (void) pin_unregister(p);
+        if (!keep_rejected) (void) pin_unregister(p);
         (void) cudaGetLastError();
-        std::fprintf(stderr, "strata pin: %s; that range stays unregistered (#3431)\n", why.c_str());
-        arena.note = "left unregistered: " + why + " (#3431); " + arena.note;
+        if (arena.note.find("(#3431)") == std::string::npos) {
+            std::fprintf(stderr, "strata pin: %s; that range stays unregistered (#3431)\n", why.c_str());
+            arena.note = "left unregistered: " + why + " (#3431); " + arena.note;
+        }
+        if (alias_rejected) *alias_rejected = true;
         return cudaErrorMemoryAllocation;
     }
 #else
     (void) arena;
+    (void) alias_rejected;
+    (void) keep_rejected;
 #endif
     return e;
 }
@@ -1209,6 +1216,13 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
     std::map<uint64_t, uint64_t> done;   // registered [start, end), by start: ranges never overlap
     uint64_t total = 0;
     int refused = 0;
+    int alias_skipped = 0;
+    std::vector<void*> alias_held;   // #3431: rejected ranges, still registered until the next range registers (below)
+    const auto release_held = [&alias_held] {
+        for (void* h : alias_held) (void) pin_unregister(h);
+        alias_held.clear();
+        (void) cudaGetLastError();
+    };
     bool capped = false;
     const bool none = arena_no_register();   // 153-igpu UMA mode: register no range at all; every byte is a locked "hole" below
     for (const auto& rg : ranges) {
@@ -1228,14 +1242,30 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
         if (it != done.end() && it->first < b) b = it->first;
         if (a >= b) continue;
         if (cap > 0 && total + (b - a) > cap) { capped = true; break; }
-        if (register_range(*this, (uint8_t*) base + a, b - a) != cudaSuccess) {
+        bool alias = false;
+        void* const p = (uint8_t*) base + a;
+        if (register_range(*this, p, b - a, &alias, true) != cudaSuccess) {
             (void) cudaGetLastError();
+            // #3431: a range whose GPU alias covers memory in use is not used (register_range says so).  The ranges here
+            // are independent and the gaps are locked as holes below, so the next ones are still registered; only the
+            // driver's own refusal ends the registration.  The HIP runtime gives the alias address of a range unregistered
+            // again to the next registration, so the rejected range stays registered until a later one registers: that
+            // one then gets an alias past it, not the same alias and the same rejection.  The held range is in no
+            // pin_ranges entry (its experts go through the stager); while it is held, a host pointer in the memory its
+            // alias covers would be taken for it (#3431), and this loop copies nothing.
+            if (alias) {
+                alias_held.push_back(p);
+                ++alias_skipped;
+                continue;
+            }
             refused = 1;
             break;
         }
+        release_held();
         done[a] = b;
         total += b - a;
     }
+    release_held();
     for (const auto& d : done) pin_ranges.emplace_back(d.first, d.second - d.first);
     registered_bytes = total;
     registered_slices = (int) pin_ranges.size();
@@ -1249,6 +1279,7 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
     if (cur < bytes) { locked_ranges.emplace_back(cur, bytes - cur); hole_bytes += bytes - cur; }
     note = "pin by need: " + std::to_string(pin_ranges.size()) + " ranges registered (" + std::to_string(total >> 20) +
            " MiB)" + (refused ? ", the driver refused the next one" : capped ? ", the cap was reached" : "") +
+           (alias_skipped ? ", " + std::to_string(alias_skipped) + " left out by the #3431 alias check" : std::string()) +
            "; " + note;
     const char* env = std::getenv("STRATA_ARENA_LOCK");
     if (backing == PageBacking::LargePages) {   // #779: large pages cannot be paged out: nothing to lock
