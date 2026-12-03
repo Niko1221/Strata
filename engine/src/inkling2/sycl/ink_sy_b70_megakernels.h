@@ -27,11 +27,14 @@ inline bool b70_kernels_enabled() {
     return v;
 }
 
-// The Q8_ROW XMX matmul for 4..16 tokens (verify windows, DFlash 2) sums the int8 products in a different order from the one-token dp4a kernel, so its logits differ
-// from the one-token step by rounding (SQ-10, whose trunk is Q8_ROW: --spec-check windows of 4+ rows differ by up to 1.27 in a logit). It runs in the Arc fast set
-// (--turbo) only; the default keeps the one-token kernel for every row count, as the lossless default requires.
+// NOTE (INK-B70, 0.2.25): the Q8_ROW XMX matmul for 4..16 tokens (verify windows, DFlash 2) is exact in its int8 products, but the f32 side projections of the fused
+// QKVRG kernel (attention sinks, k/v dynamic-conv taps) used to be summed in a split-K order different from the one-token kernel. On a Q8_ROW pack (SQ-10) that rounding
+// gave --spec-check windows of 4+ rows that differed from the one-token step by up to 1.27 in a logit. Those projections now use the one-token sub-group order (see the
+// side-projection kernel in k_b70_qkvrg_q8_fused_sg16), so the XMX path is bit-consistent with the one-token path and runs in the default. The fast set (--turbo) keeps the
+// original split-K side projections (faster; its answers are not claimed bit-consistent anyway).
+// STRATA_INK_NO_Q8_XMX=1 goes back to the one-token dp4a kernel for every row count.
 inline bool b70_q8_xmx_ok() {
-    static const bool v = arc_cfg().fast && !env_truthy_arc("STRATA_INK_NO_Q8_XMX");
+    static const bool v = !env_truthy_arc("STRATA_INK_NO_Q8_XMX");
     return v;
 }
 
@@ -6939,6 +6942,8 @@ inline void k_b70_qkvrg_q8_fused_sg16(
                 });
             });
         }
+        if (arc_cfg().fast) {
+            // Fast set (--turbo): the owner's original split-K order (128 threads per row), unchanged: it is the faster kernel and --turbo answers stay as measured.
         Q().submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> sh_red(8 * 16, h);
             h.parallel_for(NR((size_t)n_f32, 128), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
@@ -6992,6 +6997,49 @@ inline void k_b70_qkvrg_q8_fused_sg16(
                 }
             });
         });
+        } else {
+        // The f32 side projections (attention sinks, k/v dynamic-conv taps) use the same per-row sub-group order as the one-token path below
+        // (one sub-group per row, K strided by 64 over the 16 lanes, then sg_sum). The earlier 128-thread split-K order here rounded differently,
+        // so a window row differed from the one-token step by a few ULP, and Q8_ROW packs (SQ-10) amplified that to 1.27 in a logit (--spec-check DIFFERS).
+        Q().parallel_for(NR((size_t)((n_f32 + 7) / 8), 128), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+            const int tid = (int)it.get_local_id(0);
+            const int sgi = tid >> 4, lane = tid & 15;
+            const int fr = (int)it.get_group(0) * 8 + sgi;
+            if (fr >= n_f32) return;
+            const float* wp = nullptr;
+            const float* xp_base = nullptr;
+            float* y_base = nullptr;
+            int local_r = 0, out_N = 0;
+            if (fr < 24) {
+                local_r = fr; out_N = 24; wp = w_sinks + (size_t)local_r * INK_D; xp_base = in_q; y_base = out_sinks;
+            } else if (fr < 56) {
+                local_r = fr - 24; out_N = 32; wp = w_kd + (size_t)local_r * INK_D; xp_base = in_k; y_base = out_kd;
+            } else {
+                local_r = fr - 56; out_N = 32; wp = w_vd + (size_t)local_r * INK_D; xp_base = in_v; y_base = out_vd;
+            }
+            for (int m0 = 0; m0 < M; m0 += 8) {
+                const int mm = sycl::min(8, M - m0);
+                float acc[8] = {};
+                for (int k = lane * 4; k < INK_D; k += 64) {
+                    const sycl::float4 wv = *reinterpret_cast<const sycl::float4*>(wp + k);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        if (i < mm) {
+                            const sycl::float4 xv = *reinterpret_cast<const sycl::float4*>(xp_base + (size_t)(m0 + i) * INK_D + k);
+                            acc[i] += wv.x() * xv.x() + wv.y() * xv.y() + wv.z() * xv.z() + wv.w() * xv.w();
+                        }
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    if (i < mm) {
+                        const float s = sg_sum(it, acc[i]);
+                        if (lane == 0) y_base[(size_t)(m0 + i) * out_N + local_r] = s;
+                    }
+                }
+            }
+        });
+        }
         return;
     }
 #endif
