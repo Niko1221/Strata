@@ -212,6 +212,8 @@ extern int g_alflb_ref;   // 1: use the one-warp reference routing kernel (tests
 extern int g_alflb_look;   // 1: the lookahead lists (top_n > 8) also use the parallel kernel (default: HIP 1, CUDA 0; STRATA_L32_ALFLB_LOOKAHEAD)
 void alflb_route(const float* logits, const float* add_bias, const float* sel_bias, int E, int n_group, int topk_group, int top_n, float scale, bool weights, int* out_idx,
                  float* out_w, int N, cudaStream_t s);
+// dynamic expert skip (opt-in, not exact): drop the routed experts below tau of a token's routing weight (see the kernel); the dropped slot repeats the token's top expert with weight 0
+void prune_experts(int* ridx, float* rw, int N, int top_k, float tau, cudaStream_t s);
 
 // ---- SwiGLU with the per-layer clamp (lim <= 0: none)
 // out[t][r] = swiglu(gate_r . x_t, up_r . x_t) over two S8_K matrices in one pass; float activations, N <= 16 per launch group

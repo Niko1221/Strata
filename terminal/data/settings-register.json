@@ -34384,7 +34384,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1230,
+     "line": 1236,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34450,7 +34450,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 310,
+     "line": 311,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34469,9 +34469,9 @@
    "since": null,
    "last_commit": "4e0156928a",
    "last_date": "2026-12-03",
-   "status": "opt-in",
-   "owner": "",
-   "note": "Windows integrated GPU: the per-process GPU allocation cap in GiB, instead of the engine's own figure (cudaMemGetInfo); for a PC where the figure is wrong",
+   "status": "research",
+   "owner": "L32",
+   "note": "device memory cap in GiB for the expert allocation (skips the capacity probe); L32-HIP diagnostics on Strix Halo",
    "retire_after": "",
    "retired_in": ""
   },
@@ -34483,7 +34483,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 677,
+     "line": 678,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34588,7 +34588,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 229,
+     "line": 230,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34713,6 +34713,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_LA_KS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 844,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "L32",
+   "note": "measurement: bit mask of the lookahead predictors the tier run computes (1: the k=2 list, 2: the k=4 list, 3: both); default by tier (B: k=4). Use with STRATA_L32_PF_K.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_LA_TIME",
    "backends": [
     "cuda-hip"
@@ -34753,7 +34786,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1782,
+     "line": 1789,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35044,7 +35077,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 819,
+     "line": 820,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35077,7 +35110,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1917,
+     "line": 1919,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35143,7 +35176,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1645,
+     "line": 1647,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35176,7 +35209,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1646,
+     "line": 1648,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35209,13 +35242,13 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 381,
+     "line": 382,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 856,
+     "line": 859,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35248,7 +35281,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1751,
+     "line": 1753,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35782,7 +35815,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 317,
+     "line": 318,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -35801,9 +35834,9 @@
    "since": null,
    "last_commit": "56b0ab1279",
    "last_date": "2026-12-03",
-   "status": "rollback",
-   "owner": "",
-   "note": "Windows + HIP integrated GPU (Strix Halo): 1 restores the old allocation-cap probe (allocate 1 GiB pieces until failure), which over-reports on a 96 GB carve-out and hangs the first device copy; the default is cudaMemGetInfo before any allocation (L32-HIP, f-ling32-hip4 56b0ab1279)",
+   "status": "research",
+   "owner": "L32",
+   "note": "Windows HIP iGPU: 1 = run the old allocate-and-free capacity probe (it overcommits and hangs Strix Halo); default: cudaMemGetInfo before any allocation (L32-HIP)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -35815,7 +35848,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 218,
+     "line": 219,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35901,8 +35934,8 @@
    "last_commit": "13a3ccd4e0",
    "last_date": "2026-12-03",
    "status": "research",
-   "owner": "",
-   "note": "L32-HIP: route the next layer early (AMD, f-ling32-int 6d7e4a9d97); research, default off, not set by the launcher",
+   "owner": "L32",
+   "note": "tier store: issue the routing copy of a decode layer before the shared expert so prepare() only waits on an event (L32-HIP; R9700 4K decode +3.5 %, exact; default off)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36012,6 +36045,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_SKIP_TAU",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 894,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "L32",
+   "note": "experiment, NOT exact: drop a decode / verify token's routed experts whose share of its routing weight is below this value (the top expert is kept, weights renormalized, the tier store fetches nothing for them); default 0 (off)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_SPAN_HINT",
    "backends": [
     "cuda-hip"
@@ -36052,7 +36118,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1685,
+     "line": 1687,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36118,7 +36184,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 925,
+     "line": 931,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36250,7 +36316,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 916,
+     "line": 922,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
