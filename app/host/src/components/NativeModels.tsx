@@ -329,7 +329,8 @@ export function NativeProgress({ job, label }: {
     job: NativeJob;
     label?: string;
 }) {
-    const download = installProgress(job.result?.install), detailsText = [job.details, job.result?.install?.engine?.details].filter(Boolean).join('\n');
+    const install = job.step === 'loading-model' ? undefined : job.result?.install;
+    const download = installProgress(install), detailsText = [job.details, install?.engine?.details].filter(Boolean).join('\n');
     const eta = useDownloadEta(job.kind === 'install' ? download : undefined, job.id);
     const [stopping, setStopping] = useState(false), [error, setError] = useState('');
     async function stop() { setStopping(true); setError(''); try {
@@ -343,7 +344,7 @@ export function NativeProgress({ job, label }: {
     } }
     const running = job.state === 'running', stoppable = ['install', 'load', 'pictures', 'autotune', 'recheck'].includes(job.kind);
     const kindTitle = job.kind === 'install' ? (label ? tr('Preparing {0}', [label]) : 'Preparing your model') : job.kind === 'load' ? 'Loading model' : job.kind === 'pictures' ? 'Downloading the picture files' : job.kind === 'autotune' || job.kind === 'recheck' ? 'Tuning your model' : 'Engine operation';
-    const step = job.kind === 'install' ? (job.result?.install?.label ?? (download && /^5\//.test(job.result?.install?.step ?? '') ? stageText(installStage(job.result?.install)) : installStepLabel(job.result?.install?.step))) : job.summary;
+    const step = job.kind === 'install' && job.step !== 'loading-model' ? (install?.label ?? (download && /^5\//.test(install?.step ?? '') ? stageText(installStage(install)) : installStepLabel(install?.step))) : job.summary;
     const percent = download && Number.isFinite(download.percent) ? Math.max(0, Math.min(100, Number(download.percent))) : null;
     const numbers = [percent !== null ? `${Math.round(percent)}%` : '', download && Number.isFinite(download.done_gb) && Number.isFinite(download.total_gb) ? `${download.done_gb!.toFixed(1)} / ${download.total_gb!.toFixed(1)} GB` : '', eta].filter(Boolean).join(' · ');
     const words = tr(step || kindTitle);
@@ -354,7 +355,7 @@ export function NativeProgress({ job, label }: {
             {stoppable && running ? <button type="button" className="native-progress__stop" disabled={stopping} onClick={() => void stop()}>{tr(stopping ? 'Stopping…' : 'Stop')}</button> : null}
         </div>
         {running ? <div className="native-progress__bar" role="progressbar" aria-label={words} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent ?? undefined} data-indeterminate={percent === null || undefined}><i style={percent !== null ? { transform: `scaleX(${percent / 100})` } : undefined}/></div> : null}
-        <DownloadParts parts={job.result?.install?.parts}/>
+        <DownloadParts parts={install?.parts}/>
         {detailsText ? <details><summary className="small">{tr("Details")}</summary><pre className="small muted error-detail-text">{detailsText}</pre></details> : null}
         {error ? <ErrorNotice message={error}/> : null}
     </section>;
