@@ -7014,6 +7014,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // Stage ahead: the copy stream moves blobs host -> device while the compute stream works.
                         int stage_next = 0;
                         std::vector<int> stage_of(order.size(), -1);
+                        // STRATA_PREFILL_STAGED_SPARSE_EV=1 (opt-in): a staged layer on the fused group entry (fz_staged) records
+                        // a copy's `copied` event only where a wait reads it.  A batch of compute() waits once, on the event of
+                        // its LAST staged expert (the copy stream is in order, so that event covers the batch's earlier copies),
+                        // and nothing else reads a staged slot's `copied` on this path.  Under WDDM each record on the copy
+                        // stream is a submission of its own, ~84 us on an RX 9070 XT under Windows 11: 1.75 MB copies ran at
+                        // ~52 GB/s back to back and ~15 GB/s with a record after each.  The batches are compute()'s: one closes
+                        // at fused::kMaxBatch experts, at MMQ_GROUP staged experts, or at the layer's last expert.  The same
+                        // copies into the same slots: the same bytes.  Unset, or a layer on another entry: a record per copy.
+                        // The rule is strata::prefill::staged_batch_events (copy_events.hpp; checked by src/prefill/copy_events_test.cpp).
+                        static const bool sparse_staged_ev = [] {
+                            const char* v = std::getenv("STRATA_PREFILL_STAGED_SPARSE_EV");
+                            return v != nullptr && std::atoi(v) != 0;
+                        }();
+                        std::vector<char> need_ev;   // empty: a record per staged copy
+                        if (sparse_staged_ev && group_resident && fz_staged)
+                            strata::prefill::staged_batch_events(order.size(), (size_t) fused::kMaxBatch, MMQ_GROUP, [&](size_t j) {
+                                return !(m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + order[j]] >= 0);
+                            }, need_ev);
                         // the unpinned ones are copied to pinned buffers by the stager's threads, in this order
                         std::vector<int> job_of(order.size(), -1);
                         if (!stream_all) {
@@ -7073,7 +7091,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
                                 m.stager->issued_one(job_of[j], m.copy);
                             }
-                            cudaEventRecord(m.copied[sl], m.copy);
+                            if (need_ev.empty() || need_ev[j]) cudaEventRecord(m.copied[sl], m.copy);
                             m.stage_live[sl] = true;
                             stage_of[j] = sl;
                             stats_.ms_experts_host += ms_since(th);
