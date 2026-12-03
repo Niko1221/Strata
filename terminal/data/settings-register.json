@@ -34410,6 +34410,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_ALLOC_MARGIN_MB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_engine.cu",
+     "line": 491,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "L32",
+   "note": "MiB of the card the lazy KV / scratch regrow keeps free before a big allocation (the store releases pool chunks when free memory is below the size plus this margin); default 0 = off (the old behaviour: the failure retry is the only release); 256 cost 1-3 % of prefill and decode on a Linux 5070 and never fired on Windows, where STRATA_L32_WDDM_HEADROOM_MB is the fix (L32-SMALL, L32-CUDA)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_BIGSLOTS",
    "backends": [
     "cuda-hip"
@@ -34516,7 +34549,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1246,
+     "line": 1258,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34671,7 +34704,7 @@
    "first_commit": "e8b28c7588",
    "first_date": "2026-12-03",
    "since": null,
-   "last_commit": "e8b28c7588",
+   "last_commit": "fe5c6b02f0",
    "last_date": "2026-12-03",
    "status": "opt-in",
    "owner": "L32-SY-MLA",
@@ -34726,7 +34759,7 @@
     },
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 703,
+     "line": 722,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34792,7 +34825,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 489,
+     "line": 508,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34891,7 +34924,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 851,
+     "line": 863,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34957,13 +34990,13 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1800,
+     "line": 1812,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1805,
+     "line": 1817,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35437,7 +35470,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 827,
+     "line": 839,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35470,7 +35503,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1934,
+     "line": 1954,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35536,7 +35569,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1650,
+     "line": 1670,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35569,7 +35602,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1651,
+     "line": 1671,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35608,7 +35641,7 @@
     },
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 869,
+     "line": 881,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35641,7 +35674,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1768,
+     "line": 1788,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36267,6 +36300,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_REGROW_TRACE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_engine.cu",
+     "line": 492,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "L32",
+   "note": "make_room prints every check of an allocation of 8 MiB or more (card free, total, margin, released or not) instead of only the first four; diagnostic (L32-SMALL)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_ROUTE_EARLY",
    "backends": [
     "cuda-hip"
@@ -36412,7 +36478,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 904,
+     "line": 916,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36478,7 +36544,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1702,
+     "line": 1722,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36544,7 +36610,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 941,
+     "line": 953,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36676,7 +36742,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 932,
+     "line": 944,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36742,7 +36808,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 488,
+     "line": 507,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36980,6 +37046,39 @@
    "status": "rollback",
    "owner": "L32",
    "note": "the packed AMD gfx12 trunk GEMM, default on, bit-identical; 0 turns it off",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_WDDM_HEADROOM_MB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 768,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1536",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "L32",
+   "note": "MiB of the free card memory the planner leaves unplanned on Windows (WDDM) with a discrete card (default 1536; 0 = off): WDDM pages allocations beyond dedicated memory into shared memory instead of failing them (L32-SMALL)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -40523,7 +40622,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 12393,
+     "line": 12421,
      "value": "\"1\" if stream else \"0\""
     }
    ],

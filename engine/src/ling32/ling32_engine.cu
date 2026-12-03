@@ -483,13 +483,32 @@ struct Ling32Engine::StageCtx {
         if (E.provider_) E.provider_->grow_bytes(~static_cast<size_t>(0));
     }
 
+    // lazy KV / scratch regrow: before an allocation, make room in the pool if the card has less than BYTES + a margin free (STRATA_L32_ALLOC_MARGIN_MB, default 0 = off: only STRATA_L32_REGROW_TRACE=1 prints the checks): the store releases whole chunks of pool
+    // slots for the shortfall.  Waiting for cudaMalloc to fail is not enough where the driver over-commits (Windows WDDM pages the allocation to shared system memory instead of failing, and the kernels then
+    // read it over PCIe: a 33K-token prompt took 600 s instead of 100 s on a 12 GB card); the failure retry below stays as the backstop.
+    void make_room(size_t bytes) {
+        if (!E.provider_ || E.opt.kv_init_ctx <= 0) return;
+        static const size_t margin = [] { const char* e = std::getenv("STRATA_L32_ALLOC_MARGIN_MB"); return static_cast<size_t>(e && e[0] ? std::max(0, std::atoi(e)) : 0) * 1048576ull; }();
+        static const bool trace = [] { const char* f = std::getenv("STRATA_L32_REGROW_TRACE"); return f && f[0] == '1'; }();
+        if (margin == 0 && !trace) return;   // default: off, exactly the old behaviour (the failure retry below is the only release; a margin of 256 MiB cost 1-3 % of prefill and decode on a Linux 5070 and never fired on Windows, where the planner headroom is the fix)
+        static int n_print = 0;   // the first checks of a process are always printed (one short line each, at most 4): the numbers cudaMemGetInfo gives are what decides whether the pool makes room
+        for (int t = 0; t < 64; ++t) {
+            size_t fr = 0, tot = 0;
+            if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { (void)cudaGetLastError(); return; }
+            const bool low = fr < bytes + margin;
+            if ((trace && bytes >= (8u << 20)) || (n_print < 4 && bytes >= (8u << 20))) { ++n_print; std::printf("[make_room] alloc %.1f MiB, card free %.0f of %.0f MiB, margin %.0f MiB: %s\n", bytes / 1048576.0, fr / 1048576.0, tot / 1048576.0, margin / 1048576.0, low ? "releasing pool chunks" : "room"); }
+            if (!low) return;
+            if (E.provider_->release_bytes(bytes + margin - fr) == 0) { if (trace) std::printf("[make_room] the pool has nothing more to give\n"); return; }
+        }
+    }
+
     // one cudaMalloc; with a tier store attached (lazy KV / scratch regrow) a failure makes the store release whole chunks of pool slots and the allocation is tried again
     bool alloc_bytes(void** pp, size_t bytes, const char* what, std::string& err) {
         if (std::getenv("STRATA_L32_TRACE")) std::fprintf(stderr, "ling32: alloc %.1f MiB\n", bytes / 1048576.0);
         static const bool inject = [] { const char* f = std::getenv("STRATA_L32_LAZY_OOM"); return f && f[0] == '1'; }();   // test hook: the first allocation after the store is attached fails once, so the release-and-retry path runs
         cudaError_t e = cudaSuccess;
         if (inject && E.provider_ && E.opt.kv_init_ctx > 0 && !oom_injected) { oom_injected = true; e = cudaErrorMemoryAllocation; }
-        else e = cudaMalloc(pp, bytes);
+        else { make_room(bytes); e = cudaMalloc(pp, bytes); }
         // lazy latent KV: the tier store gave all the room the cache did not need to its pool; a later allocation (the prompt span's buffers, the prefill scratch, ...) takes chunks of pool slots back instead of failing
         for (int t = 0; e == cudaErrorMemoryAllocation && E.provider_ && E.opt.kv_init_ctx > 0 && t < 64; ++t) {
             (void)cudaGetLastError();
@@ -705,6 +724,7 @@ struct Ling32Engine::StageCtx {
         for (size_t il = 0; il < cache.size(); ++il) {
             if (!cache[il] || kv_cap_l[il] >= ncap) continue;
             void* nb = nullptr;
+            make_room(nbytes);
             cudaError_t e = cudaMalloc(&nb, nbytes);
             for (int t = 0; e != cudaSuccess && E.provider_ && t < 64; ++t) {
                 (void)cudaGetLastError();
