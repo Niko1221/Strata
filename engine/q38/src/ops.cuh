@@ -31,7 +31,14 @@ void quantize_q8_1_batch(const float* input, BlockQ8_1* output, int n_tokens, in
 bool matvec_q8_1_batch_supported(int type);
 void matvec_q8_1_batch(int type, const void* weights, const BlockQ8_1* input_q8,
                        float* output, int n, int rows, int n_tokens, cudaStream_t stream);
+bool rh_opt_enabled();
 void rms_quantize_q8_1(const float* x, const float* weight, float* out_f32, BlockQ8_1* out_q8, int n, float eps, cudaStream_t s);
+void add_rms_quantize_q8_1(float* x, const float* y, const float* weight, float* out_f32, BlockQ8_1* out_q8, int n, float eps, cudaStream_t s);
+// Blackwell (SM 12.0) -> Ampere (SM 8.6) on-the-fly GPU conversion/adaptation kernels (zero host round-trip).
+void e4m3_ue8m0_to_f16_ampere(const uint8_t* src_e4m3, const uint8_t* src_ue8m0, half* dst_f16,
+                              int rows, int cols, int block_size, cudaStream_t s);
+void convert_bw_to_ampere_f16(int type, const void* src, half* dst_f16,
+                              int rows, int cols, size_t row_stride, cudaStream_t s);
 void swiglu_quantize_q8_1(float* gate, const float* up, BlockQ8_1* out_q8, int n, cudaStream_t s);
 void matvec_q8_1(int type, const void* weights, const BlockQ8_1* input_q8, const float* input_f32,
                  float* output, int n, int rows, cudaStream_t stream);

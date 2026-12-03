@@ -23,6 +23,7 @@ enum class GgmlType : int32_t {
     IQ4_XS  = 23,
     BF16    = 30,
     PQ2_0   = 142,
+    PTQ1_0  = 143,
 };
 
 /// Self-describing device/host-pinned weight tensor for per-tensor mixed quantization.
@@ -43,7 +44,8 @@ struct StrataQuantTensor {
             case GgmlType::Q4_0:
             case GgmlType::Q8_0:
             case GgmlType::IQ4_NL: return 32;
-            case GgmlType::PQ2_0:  return 128;
+            case GgmlType::PQ2_0:
+            case GgmlType::PTQ1_0: return 128;
             default:               return 256;
         }
     }
@@ -62,6 +64,7 @@ struct StrataQuantTensor {
             case GgmlType::IQ2_S:  return 82;
             case GgmlType::IQ4_XS: return 136;
             case GgmlType::PQ2_0:  return 34;
+            case GgmlType::PTQ1_0: return 28;
             default:               return 0;
         }
     }

@@ -1,11 +1,14 @@
 // Packed scalar decoders follow Strata iq_kernels.cu (ggml MIT formats);
-// PQ2_0 follows PrismML 0.4.1 commit 1965755ceee6738b9a04ceaf5d30e6305d6ccd00.
+// PQ2_0 follows PrismML 0.4.1 commit 1965755ceee6738b9a04ceaf5d30e6305d6ccd00;
+// PTQ1_0 follows PrismML commit 73bfe6cc485554822f80c473a3c0c4f25e80f41b (MIT).
 // See README.md and LICENSE-formats.txt. No model/graph/runtime code is linked.
 #include "ops.cuh"
 #include "iq_tables.hpp"
 #include "iq_decode.hpp"
+#include "strata/math/q38_rh_opt.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 namespace strata::qwen38 {
 namespace {
@@ -15,6 +18,15 @@ __device__ float value(int type,const uint8_t* p,int i) {
     if(type==1)return __half2float(reinterpret_cast<const half*>(p)[i]);
     if(type==30)return __uint_as_float(uint32_t(reinterpret_cast<const uint16_t*>(p)[i])<<16);
     if(type==142){p+=size_t(i/128)*34;i%=128;return h(p)*(int((p[2+i/4]>>(2*(i%4)))&3)-1);}
+    if(type==143){
+        p+=size_t(i/128)*28;i%=128;
+        constexpr uint8_t kPow3[5]={1u,3u,9u,27u,81u};
+        uint8_t bv=0;int n=0;
+        if(i<80){bv=p[i&15];n=i>>4;}
+        else if(i<120){const int j=i-80;bv=p[16+(j&7)];n=j>>3;}
+        else{const int j=i-120;bv=p[24+(j&1)];n=j>>1;}
+        return h(p+26)*float(int((unsigned(uint8_t(bv*kPow3[n]))*3u)>>8)-1);
+    }
     if(type==8){p+=size_t(i/32)*34;i%=32;return h(p)*reinterpret_cast<const int8_t*>(p+2)[i];}
     if(type==21||type==22){p+=size_t(i/256)*(type==21?110:82);i%=256;return iq_value(type,p,i,h(p),q38_iq2s_grid,q38_iq3s_grid);}
     if(type==23){
@@ -40,10 +52,10 @@ __device__ float value(int type,const uint8_t* p,int i) {
     return h(p+208)*scale*((lo|(hi<<4))-32);
 }
 size_t row_bytes(int type,int n){
-    switch(type){case 0:return size_t(n)*4;case 1:case 30:return size_t(n)*2;case 142:return size_t(n/128)*34;
+    switch(type){case 0:return size_t(n)*4;case 1:case 30:return size_t(n)*2;case 142:return size_t(n/128)*34;case 143:return size_t(n/128)*28;
     case 8:return size_t(n/32)*34;case 12:return size_t(n/256)*144;case 13:return size_t(n/256)*176;case 14:return size_t(n/256)*210;case 21:return size_t(n/256)*110;case 22:return size_t(n/256)*82;case 23:return size_t(n/256)*136;default:throw std::runtime_error("unsupported matrix type");}
 }
-void shape(int type,int n,int rows){int block=type==142?128:type==8?32:(type==12||type==13||type==14||type==21||type==22||type==23)?256:1;
+void shape(int type,int n,int rows){int block=(type==142||type==143)?128:type==8?32:(type==12||type==13||type==14||type==21||type==22||type==23)?256:1;
     if(n<=0||rows<=0||n%block)throw std::runtime_error("invalid packed matrix dimensions");(void)row_bytes(type,n);}
 __global__ void deq(int type,const uint8_t* p,float* y,int n){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)y[i]=value(type,p,i);}
 __device__ float sum(float v){for(int i=16;i;i/=2)v+=__shfl_down_sync(0xffffffffu,v,i);return v;}
@@ -89,6 +101,170 @@ __global__ void __launch_bounds__(128) mv_pq2_0(const uint8_t* __restrict__ w,co
     }
     s0=sum(s0);if(!lane)y[row0]=s0;
     if(has1){s1=sum(s1);if(!lane)y[row0+1]=s1;}
+}
+__device__ __forceinline__ int ptq1_0_trit(uint8_t bv, uint8_t pow3) {
+    return int((unsigned(uint8_t(bv * pow3)) * 3u) >> 8) - 1;
+}
+__device__ __forceinline__ int32_t unpack_pq2_0_trits4(uint8_t qb) {
+    const int32_t t0 = int(qb & 3u) - 1;
+    const int32_t t1 = int((qb >> 2) & 3u) - 1;
+    const int32_t t2 = int((qb >> 4) & 3u) - 1;
+    const int32_t t3 = int((qb >> 6) & 3u) - 1;
+    return (t0 & 0xFF) | ((t1 & 0xFF) << 8) | ((t2 & 0xFF) << 16) | ((t3 & 0xFF) << 24);
+}
+__device__ __forceinline__ int32_t unpack_ptq1_0_trits4(const uint8_t* blk, int lane) {
+    constexpr uint8_t kPow3[5] = {1u, 3u, 9u, 27u, 81u};
+    int32_t t0, t1, t2, t3;
+    if (lane < 20) {
+        const uint8_t p3 = kPow3[lane >> 2];
+        const int m = (lane & 3) * 4;
+        t0 = ptq1_0_trit(__ldg(blk + m + 0), p3);
+        t1 = ptq1_0_trit(__ldg(blk + m + 1), p3);
+        t2 = ptq1_0_trit(__ldg(blk + m + 2), p3);
+        t3 = ptq1_0_trit(__ldg(blk + m + 3), p3);
+    } else if (lane < 30) {
+        const int jl = lane - 20;
+        const uint8_t p3 = kPow3[jl >> 1];
+        const int m = 16 + (jl & 1) * 4;
+        t0 = ptq1_0_trit(__ldg(blk + m + 0), p3);
+        t1 = ptq1_0_trit(__ldg(blk + m + 1), p3);
+        t2 = ptq1_0_trit(__ldg(blk + m + 2), p3);
+        t3 = ptq1_0_trit(__ldg(blk + m + 3), p3);
+    } else if (lane == 30) {
+        const uint8_t b0 = __ldg(blk + 24), b1 = __ldg(blk + 25);
+        t0 = ptq1_0_trit(b0, 1u); t1 = ptq1_0_trit(b1, 1u);
+        t2 = ptq1_0_trit(b0, 3u); t3 = ptq1_0_trit(b1, 3u);
+    } else {
+        const uint8_t b0 = __ldg(blk + 24), b1 = __ldg(blk + 25);
+        t0 = ptq1_0_trit(b0, 9u);  t1 = ptq1_0_trit(b1, 9u);
+        t2 = ptq1_0_trit(b0, 27u); t3 = ptq1_0_trit(b1, 27u);
+    }
+    return (t0 & 0xFF) | ((t1 & 0xFF) << 8) | ((t2 & 0xFF) << 16) | ((t3 & 0xFF) << 24);
+}
+__device__ __forceinline__ float warp_sum_xor(float v) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+// Baseline 2-row-per-warp FP32 PTQ1_0 GEMV (type 143: 128 trits / 28 B, fp16 d at offset 26).
+__global__ void __launch_bounds__(128) mv_ptq1_0(const uint8_t* __restrict__ w, const float* __restrict__ x,
+                                                 float* __restrict__ y, int n, int rows, size_t stride) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * 4 + warp) * 2;
+    if (row0 >= rows) return;
+    const bool has1 = (row0 + 1) < rows;
+    const uint8_t* wp0 = w + size_t(row0) * stride;
+    const uint8_t* wp1 = has1 ? (wp0 + stride) : wp0;
+    const int nb = n / 128;
+    float s0 = 0.f, s1 = 0.f;
+    for (int b = 0; b < nb; ++b) {
+        const float4 xv = __ldg(reinterpret_cast<const float4*>(x + b * 128 + lane * 4));
+        const uint8_t* blk0 = wp0 + size_t(b) * 28;
+        const int32_t w0 = unpack_ptq1_0_trits4(blk0, lane);
+        const float a0 = fmaf(float(int8_t(w0 & 0xFF)), xv.x,
+                         fmaf(float(int8_t((w0 >> 8) & 0xFF)), xv.y,
+                         fmaf(float(int8_t((w0 >> 16) & 0xFF)), xv.z,
+                              float(int8_t((w0 >> 24) & 0xFF)) * xv.w)));
+        s0 = fmaf(h(blk0 + 26), a0, s0);
+        if (has1) {
+            const uint8_t* blk1 = wp1 + size_t(b) * 28;
+            const int32_t w1 = unpack_ptq1_0_trits4(blk1, lane);
+            const float a1 = fmaf(float(int8_t(w1 & 0xFF)), xv.x,
+                             fmaf(float(int8_t((w1 >> 8) & 0xFF)), xv.y,
+                             fmaf(float(int8_t((w1 >> 16) & 0xFF)), xv.z,
+                                  float(int8_t((w1 >> 24) & 0xFF)) * xv.w)));
+            s1 = fmaf(h(blk1 + 26), a1, s1);
+        }
+    }
+    s0 = sum(s0); if (!lane) y[row0] = s0;
+    if (has1) { s1 = sum(s1); if (!lane) y[row0 + 1] = s1; }
+}
+// Opt-in RH-Opt Multi-Row Shared-X PQ2_0 GEMV (enabled only when STRATA_Q38_RH_OPT=1).
+template <int ROWS_PER_WARP, int WARPS, int USE_SMEM>
+__global__ void __launch_bounds__(WARPS * 32)
+mv_pq2_0_rh_opt(const uint8_t* __restrict__ w, const float* __restrict__ x,
+                  float* __restrict__ y, int n, int rows, size_t stride) {
+    extern __shared__ float sx[];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row_base = (blockIdx.x * WARPS + warp) * ROWS_PER_WARP;
+
+    if constexpr (USE_SMEM == 1) {
+        const int n4 = n >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(x);
+        float4* sx4 = reinterpret_cast<float4*>(sx);
+        for (int i = tid; i < n4; i += WARPS * 32) {
+            sx4[i] = __ldg(x4 + i);
+        }
+        __syncthreads();
+    }
+
+    if (row_base >= rows) return;
+
+    const uint8_t* wp[ROWS_PER_WARP];
+    float acc[ROWS_PER_WARP];
+    #pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        const int rr = row_base + r;
+        wp[r] = (rr < rows) ? (w + size_t(rr) * stride) : w;
+        acc[r] = 0.0f;
+    }
+
+    const int nb = n / 128;
+    const float4* x_src4 = reinterpret_cast<const float4*>(USE_SMEM ? sx : x);
+
+    for (int b = 0; b < nb; ++b) {
+        const float4 xv = USE_SMEM ? x_src4[b * 32 + lane] : __ldg(x_src4 + b * 32 + lane);
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            const uint8_t* blk = wp[r] + size_t(b) * 34;
+            const float d = h(blk);
+            const uint8_t qb = __ldg(blk + 2 + lane);
+            const float a = fmaf(float(int(qb & 3) - 1), xv.x,
+                            fmaf(float(int((qb >> 2) & 3) - 1), xv.y,
+                            fmaf(float(int((qb >> 4) & 3) - 1), xv.z,
+                                 float(int((qb >> 6) & 3) - 1) * xv.w)));
+            acc[r] = fmaf(d, a, acc[r]);
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        const float s = sum(acc[r]);
+        const int rr = row_base + r;
+        if (!lane && rr < rows) y[rr] = s;
+    }
+}
+strata::math::q38_rh::Q38RhSchedule current_q38_schedule() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        return strata::math::q38_rh::schedule_for_sm(12, 0);
+    }
+    int major = 12, minor = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    return strata::math::q38_rh::schedule_for_sm(major, minor);
+}
+void launch_mv_pq2_0_rh_opt(const uint8_t* wp, const float* x, float* y, int n, int rows, size_t rb, cudaStream_t s) {
+    const auto sched = current_q38_schedule();
+    const bool can_smem = (sched.pq2_smem_x != 0) && (size_t(n) * 4 <= 48u * 1024u) && ((uintptr_t(x) & 15u) == 0);
+    const int use_smem = can_smem ? 1 : 0;
+    const size_t smem = use_smem ? size_t(n) * 4 : 0;
+    const int rpb = sched.pq2_warps_per_blk * sched.pq2_rows_per_warp;
+    const int blocks = (rows + rpb - 1) / rpb;
+    const int pr = sched.pq2_rows_per_warp;
+    const int pw = sched.pq2_warps_per_blk;
+    if (pr == 2 && pw == 4 && use_smem == 0) mv_pq2_0_rh_opt<2, 4, 0><<<blocks, 128, smem, s>>>(wp, x, y, n, rows, rb);
+    else if (pr == 2 && pw == 4 && use_smem == 1) mv_pq2_0_rh_opt<2, 4, 1><<<blocks, 128, smem, s>>>(wp, x, y, n, rows, rb);
+    else if (pr == 4 && pw == 4 && use_smem == 0) mv_pq2_0_rh_opt<4, 4, 0><<<blocks, 128, smem, s>>>(wp, x, y, n, rows, rb);
+    else if (pr == 4 && pw == 4 && use_smem == 1) mv_pq2_0_rh_opt<4, 4, 1><<<blocks, 128, smem, s>>>(wp, x, y, n, rows, rb);
+    else if (pr == 8 && pw == 4 && use_smem == 1) mv_pq2_0_rh_opt<8, 4, 1><<<blocks, 128, smem, s>>>(wp, x, y, n, rows, rb);
+    else if (pr == 2 && pw == 8 && use_smem == 1) mv_pq2_0_rh_opt<2, 8, 1><<<blocks, 256, smem, s>>>(wp, x, y, n, rows, rb);
+    else if (pr == 4 && pw == 8 && use_smem == 0) mv_pq2_0_rh_opt<4, 8, 0><<<blocks, 256, smem, s>>>(wp, x, y, n, rows, rb);
+    else if (pr == 4 && pw == 8 && use_smem == 1) mv_pq2_0_rh_opt<4, 8, 1><<<blocks, 256, smem, s>>>(wp, x, y, n, rows, rb);
+    else if (pr == 8 && pw == 8 && use_smem == 1) mv_pq2_0_rh_opt<8, 8, 1><<<blocks, 256, smem, s>>>(wp, x, y, n, rows, rb);
+    else mv_pq2_0<<<(rows + 7) / 8, 128, 0, s>>>(wp, x, y, n, rows, rb);
 }
 __global__ void __launch_bounds__(256) mv_q8_0(const uint8_t* __restrict__ w,const float* __restrict__ x,float* __restrict__ y,int n,int rows,size_t stride){
     const int row=blockIdx.x*8+threadIdx.x/32,lane=threadIdx.x%32;if(row>=rows)return;
@@ -297,6 +473,56 @@ __global__ void __launch_bounds__(256) rms_quantize_q8_1_kernel(
     }
 }
 
+template <int BLOCK_SIZE, int USE_VEC4>
+__global__ void __launch_bounds__(BLOCK_SIZE)
+fused_add_rms_q8_1_rh_opt(float* __restrict__ x, const float* __restrict__ y,
+                            const float* __restrict__ w, float* __restrict__ out_f32,
+                            BlockQ8_1* __restrict__ out_q8, int n, float eps) {
+    constexpr int WARPS = BLOCK_SIZE / 32;
+    extern __shared__ float sx[];
+    __shared__ float sums[WARPS];
+
+    float v = 0.0f;
+    if constexpr (USE_VEC4 == 1) {
+        const int n4 = n >> 2;
+        float4* x4 = reinterpret_cast<float4*>(x);
+        const float4* y4 = reinterpret_cast<const float4*>(y);
+        float4* sx4 = reinterpret_cast<float4*>(sx);
+        for (int i = threadIdx.x; i < n4; i += BLOCK_SIZE) {
+            float4 xv = x4[i];
+            const float4 yv = __ldg(y4 + i);
+            xv.x += yv.x; xv.y += yv.y; xv.z += yv.z; xv.w += yv.w;
+            x4[i] = xv;
+            sx4[i] = xv;
+            v = fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, fmaf(xv.z, xv.z, fmaf(xv.w, xv.w, v))));
+        }
+    } else {
+        for (int i = threadIdx.x; i < n; i += BLOCK_SIZE) {
+            const float xv = x[i] + __ldg(y + i);
+            x[i] = xv;
+            sx[i] = xv;
+            v = fmaf(xv, xv, v);
+        }
+    }
+
+    v = sum(v);
+    if ((threadIdx.x & 31) == 0) sums[threadIdx.x >> 5] = v;
+    __syncthreads();
+
+    float s = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < WARPS; ++i) s += sums[i];
+    const float r = rsqrtf(s / float(n) + eps);
+
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nb = n >> 5;
+    for (int blk = warp; blk < nb; blk += WARPS) {
+        const int idx = blk * 32 + lane;
+        const float yv = sx[idx] * r * __ldg(w + idx);
+        out_f32[idx] = yv;
+        quantize_warp_q8_1(yv, out_q8 + blk, lane);
+    }
+}
+
 __global__ void __launch_bounds__(256) swiglu_quantize_q8_1_kernel(float* gate, const float* up, BlockQ8_1* out_q8, int n) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, blk = blockIdx.x * 8 + warp;
     if (blk * 32 >= n) return;
@@ -316,6 +542,59 @@ __device__ __forceinline__ const uint8_t* target_row_ptr(const MvTargets& t, int
     if (r < t.rows0) { y_out = t.y0 + r; return t.w0 + size_t(r) * stride; }
     if (r < t.rows12) { const int r1 = r - t.rows0; y_out = t.y1 + r1; return t.w1 + size_t(r1) * stride; }
     const int r2 = r - t.rows12; y_out = t.y2 + r2; return t.w2 + size_t(r2) * stride;
+}
+// Opt-in Phase 2 llama.cpp-style __dp4a + BlockQ8_1 + Stream-K SM-wave-balanced ternary GEMV
+// for PQ2_0 (IS_PTQ1=false) and PTQ1_0 (IS_PTQ1=true). Enabled only when STRATA_Q38_RH_OPT=1.
+template <bool IS_PTQ1, int ROWS_PER_WARP, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32)
+mv_ternary_dp4a_rh_opt(MvTargets t, const BlockQ8_1* __restrict__ x_q8, int n, size_t stride) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int sub_q8 = lane >> 3;
+    const int g = lane & 7;
+    const int nb = n / 128;
+    constexpr size_t kBlkBytes = IS_PTQ1 ? 28u : 34u;
+    const int rpb = WARPS * ROWS_PER_WARP;
+    const int total_tiles = (t.total_rows + rpb - 1) / rpb;
+
+    for (int tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
+        const int row_base = (tile * WARPS + warp) * ROWS_PER_WARP;
+        if (row_base >= t.total_rows) continue;
+        const uint8_t* wp[ROWS_PER_WARP];
+        float* yp[ROWS_PER_WARP];
+        float acc[ROWS_PER_WARP];
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            const int rr = row_base + r;
+            if (rr < t.total_rows) {
+                wp[r] = target_row_ptr(t, rr, stride, yp[r]);
+            } else {
+                wp[r] = t.w0;
+                yp[r] = nullptr;
+            }
+            acc[r] = 0.0f;
+        }
+        for (int b = 0; b < nb; ++b) {
+            const BlockQ8_1& xb = x_q8[b * 4 + sub_q8];
+            const int32_t x4 = __ldg(&xb.qs[g]);
+            const float xd = __ldg(&xb.d);
+            #pragma unroll
+            for (int r = 0; r < ROWS_PER_WARP; ++r) {
+                const uint8_t* blk = wp[r] + size_t(b) * kBlkBytes;
+                const int32_t w4 = IS_PTQ1 ? unpack_ptq1_0_trits4(blk, lane)
+                                           : unpack_pq2_0_trits4(__ldg(blk + 2 + lane));
+                const float wd = IS_PTQ1 ? h(blk + 26) : h(blk);
+                const int32_t dp = __dp4a(w4, x4, 0);
+                acc[r] = fmaf(wd * xd, float(dp), acc[r]);
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            const float s = warp_sum_xor(acc[r]);
+            if (lane == 0 && yp[r] != nullptr) *yp[r] = s;
+        }
+    }
 }
 
 __device__ __forceinline__ uint32_t ldg_u32_from_u16(const uint8_t* __restrict__ ptr) {
@@ -1132,10 +1411,39 @@ void quantize_q8_1(const float* input, BlockQ8_1* output, int n, cudaStream_t st
     ck(cudaGetLastError());
 }
 
+bool rh_opt_enabled() {
+    const char* env = std::getenv("STRATA_Q38_RH_OPT");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+}
+
 void rms_quantize_q8_1(const float* x, const float* weight, float* out_f32, BlockQ8_1* out_q8, int n, float eps, cudaStream_t s) {
     if (n <= 0 || n % 32 || n > 17408 || !x || !weight || !out_f32 || !out_q8 || (uintptr_t(out_q8) & 7))
         throw std::runtime_error("invalid rms_quantize_q8_1 args");
     rms_quantize_q8_1_kernel<<<1, 256, 0, s>>>(x, weight, out_f32, out_q8, n, eps);
+    ck(cudaGetLastError());
+}
+
+void add_rms_quantize_q8_1(float* x, const float* y, const float* weight, float* out_f32, BlockQ8_1* out_q8, int n, float eps, cudaStream_t s) {
+    if (n <= 0 || n % 32 || n > 17408 || !x || !y || !weight || !out_f32 || !out_q8 || (uintptr_t(out_q8) & 7))
+        throw std::runtime_error("invalid add_rms_quantize_q8_1 args");
+    const size_t smem = size_t(n) * sizeof(float);
+    if (smem > 48u * 1024u) {
+        add(x, y, n, s);
+        rms_quantize_q8_1(x, weight, out_f32, out_q8, n, eps, s);
+        return;
+    }
+    const auto sched = current_q38_schedule();
+    const bool aligned16 = ((uintptr_t(x) & 15u) == 0) && ((uintptr_t(y) & 15u) == 0);
+    const bool use_vec4 = (sched.fused_rms_vec4 != 0) && aligned16;
+    if (sched.fused_rms_threads == 128 && use_vec4) {
+        fused_add_rms_q8_1_rh_opt<128, 1><<<1, 128, smem, s>>>(x, y, weight, out_f32, out_q8, n, eps);
+    } else if (sched.fused_rms_threads == 512 && use_vec4) {
+        fused_add_rms_q8_1_rh_opt<512, 1><<<1, 512, smem, s>>>(x, y, weight, out_f32, out_q8, n, eps);
+    } else if (!use_vec4) {
+        fused_add_rms_q8_1_rh_opt<256, 0><<<1, 256, smem, s>>>(x, y, weight, out_f32, out_q8, n, eps);
+    } else {
+        fused_add_rms_q8_1_rh_opt<256, 1><<<1, 256, smem, s>>>(x, y, weight, out_f32, out_q8, n, eps);
+    }
     ck(cudaGetLastError());
 }
 
@@ -1150,7 +1458,8 @@ void swiglu_quantize_q8_1(float* gate, const float* up, BlockQ8_1* out_q8, int n
 namespace {
 void dispatch_matvec_q8_1(int type, const MvTargets& t, uintptr_t u_align, const BlockQ8_1* x_q8, const float* x_f32, int n, cudaStream_t s) {
     if (uintptr_t(x_q8) & 7) throw std::runtime_error("misaligned BlockQ8_1 input");
-    const bool q8_supported = (type == 8 || type == 12 || type == 13 || type == 14 || type == 21 || type == 22);
+    const bool q8_supported = (type == 8 || type == 12 || type == 13 || type == 14 || type == 21 || type == 22)
+        || (rh_opt_enabled() && (type == 142 || type == 143));
     if (!q8_supported || (u_align & 1)) {
         matvec(type, t.w0, x_f32, t.y0, n, t.rows0, s);
         if (t.w1) matvec(type, t.w1, x_f32, t.y1, n, t.rows12 - t.rows0, s);
@@ -1188,6 +1497,42 @@ void dispatch_matvec_q8_1(int type, const MvTargets& t, uintptr_t u_align, const
             if (rows >= 256) mv_q8_iq2s_4blk_2row<<<(rows + 15) / 16, 256, 0, s>>>(t, x_q8, n, rb);
             else mv_q8_1row<MvKind::IQ2_S, 82><<<rows, 256, 0, s>>>(t, x_q8, n, rb);
             break;
+        case 142:
+        case 143: {
+            const auto sched = current_q38_schedule();
+            if (type == 142 && sched.pq2_use_dp4a == 0) {
+                matvec(type, t.w0, x_f32, t.y0, n, t.rows0, s);
+                if (t.w1) matvec(type, t.w1, x_f32, t.y1, n, t.rows12 - t.rows0, s);
+                if (t.w2) matvec(type, t.w2, x_f32, t.y2, n, t.total_rows - t.rows12, s);
+                return;
+            }
+            int dev = 0, sms = 36;
+            if (cudaGetDevice(&dev) == cudaSuccess) {
+                cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+            }
+            const int pr = sched.pq2_rows_per_warp;
+            const int pw = sched.pq2_warps_per_blk;
+            const int rpb = pr * pw;
+            const int total_tiles = (rows + rpb - 1) / rpb;
+            const int wave_blocks = (sched.stream_k_waves > 0) ? std::min(total_tiles, sms * sched.stream_k_waves) : total_tiles;
+            const int grid = std::max(1, wave_blocks);
+            if (type == 143) {
+                if (pr == 2 && pw == 4) mv_ternary_dp4a_rh_opt<true, 2, 4><<<grid, 128, 0, s>>>(t, x_q8, n, rb);
+                else if (pr == 4 && pw == 4) mv_ternary_dp4a_rh_opt<true, 4, 4><<<grid, 128, 0, s>>>(t, x_q8, n, rb);
+                else if (pr == 8 && pw == 4) mv_ternary_dp4a_rh_opt<true, 8, 4><<<grid, 128, 0, s>>>(t, x_q8, n, rb);
+                else if (pr == 2 && pw == 8) mv_ternary_dp4a_rh_opt<true, 2, 8><<<grid, 256, 0, s>>>(t, x_q8, n, rb);
+                else if (pr == 8 && pw == 8) mv_ternary_dp4a_rh_opt<true, 8, 8><<<grid, 256, 0, s>>>(t, x_q8, n, rb);
+                else mv_ternary_dp4a_rh_opt<true, 4, 8><<<grid, 256, 0, s>>>(t, x_q8, n, rb);
+            } else {
+                if (pr == 2 && pw == 4) mv_ternary_dp4a_rh_opt<false, 2, 4><<<grid, 128, 0, s>>>(t, x_q8, n, rb);
+                else if (pr == 4 && pw == 4) mv_ternary_dp4a_rh_opt<false, 4, 4><<<grid, 128, 0, s>>>(t, x_q8, n, rb);
+                else if (pr == 8 && pw == 4) mv_ternary_dp4a_rh_opt<false, 8, 4><<<grid, 128, 0, s>>>(t, x_q8, n, rb);
+                else if (pr == 2 && pw == 8) mv_ternary_dp4a_rh_opt<false, 2, 8><<<grid, 256, 0, s>>>(t, x_q8, n, rb);
+                else if (pr == 8 && pw == 8) mv_ternary_dp4a_rh_opt<false, 8, 8><<<grid, 256, 0, s>>>(t, x_q8, n, rb);
+                else mv_ternary_dp4a_rh_opt<false, 4, 8><<<grid, 256, 0, s>>>(t, x_q8, n, rb);
+            }
+            break;
+        }
     }
     ck(cudaGetLastError());
 }
@@ -1327,7 +1672,13 @@ void matvec(int type,const void* w,const float* x,float* y,int n,int rows,cudaSt
         case 14: launch_mv_256<MvKind::Q6_K, 210>(wp,x,y,n,rows,rb,s); break;
         case 21: launch_mv_256<MvKind::IQ3_S, 110>(wp,x,y,n,rows,rb,s); break;
         case 22: launch_mv_256<MvKind::IQ2_S, 82>(wp,x,y,n,rows,rb,s); break;
-        case 142: mv_pq2_0<<<(rows+7)/8,128,0,s>>>(wp,x,y,n,rows,rb); break;
+        case 142:
+            if (rh_opt_enabled()) launch_mv_pq2_0_rh_opt(wp, x, y, n, rows, rb, s);
+            else mv_pq2_0<<<(rows+7)/8,128,0,s>>>(wp,x,y,n,rows,rb);
+            break;
+        case 143:
+            mv_ptq1_0<<<(rows+7)/8,128,0,s>>>(wp,x,y,n,rows,rb);
+            break;
         default: mv<<<grid,256,0,s>>>(type,wp,x,y,n,rows,rb); break;
     }
     ck(cudaGetLastError());
@@ -1353,6 +1704,84 @@ void attention_apply(const float* q,const float* gate,const half* kc,const half*
 void attention_normalize(const float* qg,const float* k,const float* qw,const float* kw,float* q,float* gate,float* nk,int pos,int q_heads,int kv_heads,float eps,float base,cudaStream_t s){
     if(pos<0||!qg||!k||!qw||!kw||!q||!gate||!nk||q_heads<=0||kv_heads<=0||q_heads%kv_heads)throw std::runtime_error("invalid attention normalization");
     prep<<<q_heads+kv_heads,256,0,s>>>(qg,k,nullptr,qw,kw,q,gate,nullptr,nullptr,pos,0,q_heads,kv_heads,eps,base,nk);ck(cudaGetLastError());}
+// Blackwell (SM 12.0) -> Ampere (SM 8.6) on-the-fly GPU conversion kernels (zero host round-trip).
+__device__ __forceinline__ float decode_fp8_e4m3(uint8_t bits) {
+    const uint32_t sign = (bits >> 7) & 1u;
+    const uint32_t exp  = (bits >> 3) & 15u;
+    const uint32_t mant = bits & 7u;
+    if (exp == 0u) {
+        const float v = float(mant) * (1.0f / 512.0f); // subnormal: 2^-6 * (mant / 8)
+        return sign ? -v : v;
+    }
+    if (exp == 15u && mant == 7u) return 0.0f; // NaN guard
+    const float v = (1.0f + float(mant) * 0.125f) * __int_as_float(int(exp + 120u) << 23);
+    return sign ? -v : v;
+}
+__device__ __forceinline__ float decode_ue8m0(uint8_t e) {
+    return (e == 255u) ? 0.0f : __int_as_float(int(e) << 23);
+}
+__global__ void __launch_bounds__(256)
+e4m3_ue8m0_to_f16_ampere_kernel(const uint8_t* __restrict__ src_e4m3, const uint8_t* __restrict__ src_ue8m0,
+                                half* __restrict__ dst_f16, int rows, int cols, int block_size) {
+    const int row = blockIdx.y;
+    const int col4 = (blockIdx.x * 256 + threadIdx.x) * 4;
+    if (row >= rows || col4 >= cols) return;
+    const size_t base = size_t(row) * cols + col4;
+    const int n_blks_per_row = (cols + block_size - 1) / block_size;
+    const float sc = src_ue8m0 ? decode_ue8m0(__ldg(src_ue8m0 + size_t(row) * n_blks_per_row + (col4 / block_size))) : 1.0f;
+    if (col4 + 3 < cols) {
+        const uchar4 q = __ldg(reinterpret_cast<const uchar4*>(src_e4m3 + base));
+        half2* dst2 = reinterpret_cast<half2*>(dst_f16 + base);
+        dst2[0] = __floats2half2_rn(decode_fp8_e4m3(q.x) * sc, decode_fp8_e4m3(q.y) * sc);
+        dst2[1] = __floats2half2_rn(decode_fp8_e4m3(q.z) * sc, decode_fp8_e4m3(q.w) * sc);
+    } else {
+        for (int k = 0; k < 4 && col4 + k < cols; ++k) {
+            dst_f16[base + k] = __float2half_rn(decode_fp8_e4m3(__ldg(src_e4m3 + base + k)) * sc);
+        }
+    }
+}
+template <bool IS_PTQ1>
+__global__ void __launch_bounds__(256)
+convert_ternary_to_f16_ampere_kernel(const uint8_t* __restrict__ src, half* __restrict__ dst_f16,
+                                     int rows, int cols, size_t row_stride) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.y * 8 + warp;
+    const int blk_i = blockIdx.x;
+    if (row >= rows || blk_i * 128 >= cols) return;
+    constexpr size_t kBlkBytes = IS_PTQ1 ? 28u : 34u;
+    const uint8_t* blk = src + size_t(row) * row_stride + size_t(blk_i) * kBlkBytes;
+    const float d = IS_PTQ1 ? h(blk + 26) : h(blk);
+    const int32_t w4 = IS_PTQ1 ? unpack_ptq1_0_trits4(blk, lane)
+                               : unpack_pq2_0_trits4(__ldg(blk + 2 + lane));
+    half2* dst2 = reinterpret_cast<half2*>(dst_f16 + size_t(row) * cols + blk_i * 128 + lane * 4);
+    dst2[0] = __floats2half2_rn(float(int8_t(w4 & 0xFF)) * d, float(int8_t((w4 >> 8) & 0xFF)) * d);
+    dst2[1] = __floats2half2_rn(float(int8_t((w4 >> 16) & 0xFF)) * d, float(int8_t((w4 >> 24) & 0xFF)) * d);
+}
+void e4m3_ue8m0_to_f16_ampere(const uint8_t* src_e4m3, const uint8_t* src_ue8m0, half* dst_f16,
+                              int rows, int cols, int block_size, cudaStream_t s) {
+    if (!src_e4m3 || !dst_f16 || rows <= 0 || cols <= 0 || block_size <= 0)
+        throw std::runtime_error("invalid e4m3_ue8m0_to_f16_ampere args");
+    const dim3 grid(((cols + 3) / 4 + 255) / 256, unsigned(rows));
+    e4m3_ue8m0_to_f16_ampere_kernel<<<grid, 256, 0, s>>>(src_e4m3, src_ue8m0, dst_f16, rows, cols, block_size);
+    ck(cudaGetLastError());
+}
+void convert_bw_to_ampere_f16(int type, const void* src, half* dst_f16,
+                              int rows, int cols, size_t row_stride, cudaStream_t s) {
+    if (!src || !dst_f16 || rows <= 0 || cols <= 0 || (cols % 128) != 0)
+        throw std::runtime_error("invalid convert_bw_to_ampere_f16 args");
+    const dim3 grid(unsigned(cols / 128), unsigned((rows + 7) / 8));
+    if (type == 143) {
+        convert_ternary_to_f16_ampere_kernel<true><<<grid, 256, 0, s>>>(
+            static_cast<const uint8_t*>(src), dst_f16, rows, cols, row_stride);
+    } else if (type == 142) {
+        convert_ternary_to_f16_ampere_kernel<false><<<grid, 256, 0, s>>>(
+            static_cast<const uint8_t*>(src), dst_f16, rows, cols, row_stride);
+    } else {
+        throw std::runtime_error("unsupported type in convert_bw_to_ampere_f16");
+    }
+    ck(cudaGetLastError());
+}
 void attention_normalize_batch(const float* qg,const float* k,const float* qw,const float* kw,float* q,float* gate,float* nk,int pos0,int n_tokens,int q_heads,int kv_heads,float eps,float base,cudaStream_t s){
     if(n_tokens<=0)return;
     if(pos0<0||!qg||!k||!qw||!kw||!q||!gate||!nk||q_heads<=0||kv_heads<=0||q_heads%kv_heads)throw std::runtime_error("invalid attention normalization batch");

@@ -42,6 +42,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -508,7 +509,7 @@ inline void eval_gguf_raw_batch_h(
     const float* const* xs,
     float* const* ys,
     int T,
-    void (*wait_down)(void*), void* wait_ctx) noexcept {
+    bool (*wait_down)(void*), void* wait_ctx) noexcept {
     constexpr int D = kInkHidden;
     constexpr int I = kInkInter;
     constexpr int MAX_T = 16;
@@ -612,7 +613,7 @@ inline void eval_gguf_raw_batch_h(
     }
 
     // 2. Down projection [D, I]
-    if (wait_down) wait_down(wait_ctx);
+    if (wait_down && !wait_down(wait_ctx)) return;
     {
         const auto qt = static_cast<strata::quant::Type>(hdr.dn_type);
         const auto* ti = strata::quant::type_info(qt);
@@ -661,7 +662,7 @@ inline void eval_gguf_raw_batch_h(
 
 inline void eval_expert_f32_h(const InkHostExpertMeta& em, const float* x, float* y_out,
                               const uint8_t* body_override = nullptr,
-                              void (*wait_down)(void*) = nullptr, void* wait_ctx = nullptr) noexcept {
+                              bool (*wait_down)(void*) = nullptr, void* wait_ctx = nullptr) noexcept {
     constexpr int D = kInkHidden;
     constexpr int I = kInkInter;
     const uint8_t* body = body_override ? body_override : em.body;
@@ -735,7 +736,7 @@ inline void eval_expert_f32_h(const InkHostExpertMeta& em, const float* x, float
     }
 
     // 2. Down projection [D, I] (overlaps gate+up+SITU compute with down NVMe read when wait_down is set!)
-    if (wait_down) wait_down(wait_ctx);
+    if (wait_down && !wait_down(wait_ctx)) return;
     if (em.dn_code == FMT_SF4) {
         float hdr[4];
         std::memcpy(hdr, body, 16);
@@ -793,7 +794,7 @@ inline void eval_expert_batch_f32_h(
     float* const* ys,
     int cnt,
     const uint8_t* body_override = nullptr,
-    void (*wait_down)(void*) = nullptr, void* wait_ctx = nullptr) noexcept {
+    bool (*wait_down)(void*) = nullptr, void* wait_ctx = nullptr) noexcept {
     if (cnt <= 0) return;
     if (cnt == 1) {
         eval_expert_f32_h(em, xs[0], ys[0], body_override, wait_down, wait_ctx);
@@ -892,7 +893,7 @@ inline void eval_expert_batch_f32_h(
     }
 
     // 2. Down projection [D, I]
-    if (wait_down) wait_down(wait_ctx);
+    if (wait_down && !wait_down(wait_ctx)) return;
     if (em.dn_code == FMT_SF4) {
         float hdr[4];
         std::memcpy(hdr, body, 16);
@@ -2019,6 +2020,45 @@ struct InkHybridEngine {
     std::thread master_thr;
     int n_threads = 0;
 
+    std::atomic<bool> cold_io_failed{false};
+    std::mutex cold_err_mu;
+    std::string cold_io_error;
+
+    void record_cold_io_failure(int key, const char* stage) noexcept {
+        try {
+            std::string detail;
+            if (cold_store) {
+                const auto rec = cold_store->last_error();
+                if (!rec.message.empty()) detail = rec.message;
+            }
+            if (detail.empty()) {
+                detail = std::string("cold expert read failed at ") + stage + " (key=" + std::to_string(key) + ")";
+            }
+            {
+                std::lock_guard<std::mutex> lk(cold_err_mu);
+                if (cold_io_error.empty()) cold_io_error = detail;
+            }
+            cold_io_failed.store(true, std::memory_order_release);
+            std::fprintf(stderr, "[inkling-cuda] ERROR %s\n", detail.c_str());
+        } catch (...) {
+            cold_io_failed.store(true, std::memory_order_release);
+        }
+    }
+
+    void check_cold_io_failure() {
+        if (cold_io_failed.load(std::memory_order_acquire)) {
+            std::string msg;
+            {
+                std::lock_guard<std::mutex> lk(cold_err_mu);
+                msg = cold_io_error;
+                cold_io_error.clear();
+                cold_io_failed.store(false, std::memory_order_release);
+            }
+            if (msg.empty()) msg = "cold expert read failed";
+            throw std::runtime_error(msg);
+        }
+    }
+
     void eval_verify_group(int gi) noexcept {
         const auto& grp = verify_groups[gi];
         const int key = cur_layer * n_experts + grp.eid;
@@ -2040,23 +2080,27 @@ struct InkHybridEngine {
             const uint64_t g_now = step_gen.load(std::memory_order_relaxed);
             const uint8_t* cptr = cold_store->demand_begin(key, cur_layer, g_now, cslot);
             if (cptr && cslot >= 0) {
-                struct DwCtx { ink2::InkColdStore* cs; int slot; };
-                DwCtx ctx{cold_store.get(), cslot};
-                auto dw_cb = +[](void* p) {
+                struct DwCtx { InkHybridEngine* self; ink2::InkColdStore* cs; int slot; int key; };
+                DwCtx ctx{this, cold_store.get(), cslot, key};
+                auto dw_cb = +[](void* p) -> bool {
                     auto* c = static_cast<DwCtx*>(p);
-                    c->cs->wait_down(c->slot);
+                    if (!c->cs->wait_down(c->slot)) {
+                        c->self->record_cold_io_failure(c->key, "verify_wait_down");
+                        return false;
+                    }
+                    return true;
                 };
                 if (cold_store->wait_gate_up(cslot)) {
                     host_eval::eval_expert_batch_f32_h(hm, xs, ys, grp.count, cptr, dw_cb, &ctx);
                 } else {
-                    for (int k = 0; k < grp.count; ++k) std::memset(ys[k], 0, (size_t)kInkHidden * sizeof(float));
+                    record_cold_io_failure(key, "verify_wait_gate_up");
                 }
                 cold_store->unpin_slot(cslot);
             } else {
-                for (int k = 0; k < grp.count; ++k) std::memset(ys[k], 0, (size_t)kInkHidden * sizeof(float));
+                record_cold_io_failure(key, "verify_demand_begin");
             }
         } else {
-            for (int k = 0; k < grp.count; ++k) std::memset(ys[k], 0, (size_t)kInkHidden * sizeof(float));
+            record_cold_io_failure(key, "verify_missing_backing");
         }
     }
 
@@ -2112,19 +2156,23 @@ struct InkHybridEngine {
         if (hm.body != nullptr) {
             host_eval::eval_expert_f32_h(hm, cur_x, ydst);
         } else if (hm.cold_ssd && cold_store && cur_cold_slot[j] >= 0 && cur_cold_ptr[j] != nullptr) {
-            struct DwCtx { ink2::InkColdStore* cs; int slot; };
-            DwCtx ctx{cold_store.get(), cur_cold_slot[j]};
-            auto dw_cb = +[](void* p) {
+            struct DwCtx { InkHybridEngine* self; ink2::InkColdStore* cs; int slot; int key; };
+            DwCtx ctx{this, cold_store.get(), cur_cold_slot[j], key};
+            auto dw_cb = +[](void* p) -> bool {
                 auto* c = static_cast<DwCtx*>(p);
-                c->cs->wait_down(c->slot);
+                if (!c->cs->wait_down(c->slot)) {
+                    c->self->record_cold_io_failure(c->key, "doorbell_wait_down");
+                    return false;
+                }
+                return true;
             };
             if (cold_store->wait_gate_up(cur_cold_slot[j])) {
                 host_eval::eval_expert_f32_h(hm, cur_x, ydst, cur_cold_ptr[j], dw_cb, &ctx);
             } else {
-                std::memset(ydst, 0, (size_t)kInkHidden * sizeof(float));
+                record_cold_io_failure(key, "doorbell_wait_gate_up");
             }
         } else {
-            std::memset(ydst, 0, (size_t)kInkHidden * sizeof(float));
+            record_cold_io_failure(key, hm.cold_ssd ? "doorbell_demand_begin" : "doorbell_missing_backing");
         }
     }
 
@@ -2915,6 +2963,8 @@ inline void launch_ink_moe_hybrid(
     InkMoeWorkspace& ws,
     float route_scale = kInkRouteScale,
     bool force_exact_dec = false) {
+    // Propagate any asynchronous cold_store I/O failure from a prior doorbell visit before proceeding.
+    hyb.check_cold_io_failure();
     // 1. Exact Top-8 / 128 sigmoid router
     if (M <= 16) {
         if (M == 1)      k_ink_router_gemv_smallM<1><<<kInkExperts, 256, 0, st>>>(x_f32, gate_w, ws.r_logits, M);
@@ -3136,9 +3186,13 @@ inline void launch_ink_moe_hybrid(
                     ok_io = hyb.cold_store->wait_gate_up(cslots[i]) && hyb.cold_store->wait_down(cslots[i]);
                 }
                 if (!ptrs[i] || !ok_io) {
-                    std::fprintf(stderr, "[inkling-cuda] WARN cold_store expert key=%d ptr=%p ok_io=%d slot=%d\n",
-                                 ip * kInkExperts + e, (const void*)ptrs[i], (int)ok_io, cslots[i]);
-                    continue;
+                    hyb.record_cold_io_failure(key, !ptrs[i] ? "stream_demand_begin" : "stream_wait_io");
+                    if (hyb.cold_store) {
+                        (void)cudaStreamSynchronize(hyb.pf_dma_st);
+                        unpin_buf_slots(0);
+                        unpin_buf_slots(1);
+                    }
+                    hyb.check_cold_io_failure();
                 }
                 const uint8_t* pinned = nullptr;
                 size_t offset = ch.offs[i];
@@ -3214,6 +3268,14 @@ inline void launch_ink_moe_hybrid(
                 }
             }
             hyb.run_verify_groups(ip, ng);
+            if (hyb.cold_io_failed.load(std::memory_order_acquire)) {
+                if (hyb.cold_store && (!buf_cold_slots[0].empty() || !buf_cold_slots[1].empty())) {
+                    (void)cudaStreamSynchronize(hyb.pf_dma_st);
+                    unpin_buf_slots(0);
+                    unpin_buf_slots(1);
+                }
+                hyb.check_cold_io_failure();
+            }
             INK_CK(cudaMemcpyAsync(hyb.d_v_y, hyb.h_v_y, (size_t)np * kInkHidden * 4, cudaMemcpyHostToDevice, st));
             INK_CK(cudaMemcpyAsync(hyb.d_v_p, hyb.h_v_p, (size_t)np * 4, cudaMemcpyHostToDevice, st));
             k_ink_scatter_cpu_pairs<<<np, 256, 0, st>>>(hyb.d_v_y, hyb.d_v_p, ws.topk_w, ws.y_pair, np);

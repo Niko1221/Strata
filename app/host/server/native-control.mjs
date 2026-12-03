@@ -895,8 +895,12 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    explicit:namedInFile||!!args.gpuRoles||fixedGpuArgs});
   let inklingNote='';
   if(isInkling(cfg)&&Array.isArray(cfg.args)&&cfg.args.includes('--expert-cache-dir')){
-   const scratch=resolveInklingScratch(cfg.args,cfg,args.model);
+   const scratchEnv=cfg.env&&typeof cfg.env==='object'?{...process.env,...cfg.env}:process.env;
+   const scratch=resolveInklingScratch(cfg.args,cfg,args.model,{env:scratchEnv});
    cfg.args=scratch.args;
+   if(scratch.redirectedTo&&Array.isArray(cfg[USER_KEY])&&cfg[USER_KEY].includes('--expert-cache-dir')){
+    cfg[USER_KEY]=setUserFlag(cfg[USER_KEY],'--expert-cache-dir',scratch.redirectedTo);
+   }
    if(scratch.note)inklingNote=scratch.note;
   }
   const inklingContext=sc117RunContext(args.model,cfg.arch,args.context);

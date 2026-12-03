@@ -2,6 +2,7 @@
 // its MIT attribution is retained in tqcodec/DIALECT_LICENSE.txt.
 #include "kv.hpp"
 #include "dialect_cuda_device.cuh"
+#include "strata/math/q38_rh_opt.hpp"
 #include <algorithm>
 #include <cmath>
 
@@ -177,6 +178,178 @@ __global__ void attend_batch_gqa(const float* q,const half* kc,const half* vc,co
         const size_t off=(size_t(tok)*q_heads+kh*H+h)*256+i;
         out[off]=(acc[h]/sum[h])/(1.f+expf(-gate[off]));
     }
+}
+// Opt-in RH-Opt+FA4 barrier-reduced GQA f16 decode attention (STRATA_Q38_RH_OPT=1):
+// 2 __syncthreads() per KV position (down from 12) + base-2 MUFU.EX2 conditional rescaling,
+// with Split-K parallelization across SMs when context length permits.
+template <int USE_EXP2>
+__global__ void __launch_bounds__(256)
+attend_gqa_single_rh_opt(const float* __restrict__ q, const half* __restrict__ kc,
+                           const half* __restrict__ vc, const float* __restrict__ gate,
+                           float* __restrict__ out, int pos, int ctx, const int* status) {
+    if (status && *status) return;
+    constexpr int H = 6;
+    __shared__ float warp_sum_s[H][8], s_val[H];
+    const int kh = blockIdx.x, i = threadIdx.x, lane = i & 31, warp = i >> 5;
+    float qv[H], mx[H], sm[H], acc[H];
+    #pragma unroll
+    for (int h = 0; h < H; ++h) {
+        qv[h] = __ldg(q + size_t(kh * H + h) * 256 + i);
+        mx[h] = -INFINITY; sm[h] = 0.f; acc[h] = 0.f;
+    }
+    const half* k_base = kc + size_t(kh) * ctx * 256;
+    const half* v_base = vc + size_t(kh) * ctx * 256;
+    constexpr float kScaleL2 = 1.4426950408889634f / 16.f;
+    for (int p = 0; p <= pos; ++p) {
+        const float kv = __half2float(__ldg(k_base + size_t(p) * 256 + i));
+        const float vv = __half2float(__ldg(v_base + size_t(p) * 256 + i));
+        #pragma unroll
+        for (int h = 0; h < H; ++h) {
+            float a = qv[h] * kv;
+            #pragma unroll
+            for (int d = 16; d > 0; d >>= 1) a += __shfl_down_sync(0xffffffffu, a, d);
+            if (!lane) warp_sum_s[h][warp] = a;
+        }
+        __syncthreads();
+        if (!warp) {
+            #pragma unroll
+            for (int h = 0; h < H; ++h) {
+                float a = 0.f;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) a += warp_sum_s[h][w];
+                s_val[h] = USE_EXP2 ? (a * kScaleL2) : (a * (1.f / 16.f));
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int h = 0; h < H; ++h) {
+            const float sv = s_val[h];
+            if constexpr (USE_EXP2 == 1) {
+                if (sv > mx[h]) {
+                    const float alpha = (sm[h] > 0.f) ? exp2f(mx[h] - sv) : 0.f;
+                    mx[h] = sv;
+                    sm[h] = fmaf(sm[h], alpha, 1.f);
+                    acc[h] = fmaf(acc[h], alpha, vv);
+                } else {
+                    const float pw = exp2f(sv - mx[h]);
+                    sm[h] += pw;
+                    acc[h] = fmaf(pw, vv, acc[h]);
+                }
+            } else {
+                const float m_new = fmaxf(mx[h], sv);
+                const float alpha = (sm[h] > 0.f) ? expf(mx[h] - m_new) : 0.f;
+                const float pw = expf(sv - m_new);
+                mx[h] = m_new;
+                sm[h] = fmaf(sm[h], alpha, pw);
+                acc[h] = fmaf(pw, vv, acc[h] * alpha);
+            }
+        }
+    }
+    #pragma unroll
+    for (int h = 0; h < H; ++h) {
+        const size_t off = size_t(kh * H + h) * 256 + i;
+        out[off] = (acc[h] / sm[h]) / (1.f + __expf(-gate[off]));
+    }
+}
+template <int USE_EXP2>
+__global__ void __launch_bounds__(256)
+attend_gqa_split_rh_opt(const float* __restrict__ q, const half* __restrict__ kc,
+                          const half* __restrict__ vc, float* __restrict__ partial,
+                          int pos, int ctx, int n_splits, const int* status) {
+    if (status && *status) return;
+    constexpr int H = 6;
+    __shared__ float warp_sum_s[H][8], s_val[H];
+    const int kh = blockIdx.x, sp = blockIdx.y;
+    const int i = threadIdx.x, lane = i & 31, warp = i >> 5;
+    const int total = pos + 1;
+    const int chunk = (total + n_splits - 1) / n_splits;
+    const int p0 = sp * chunk;
+    const int p1 = min(total, p0 + chunk);
+    float qv[H], mx[H], sm[H], acc[H];
+    #pragma unroll
+    for (int h = 0; h < H; ++h) {
+        qv[h] = __ldg(q + size_t(kh * H + h) * 256 + i);
+        mx[h] = -INFINITY; sm[h] = 0.f; acc[h] = 0.f;
+    }
+    const half* k_base = kc + size_t(kh) * ctx * 256;
+    const half* v_base = vc + size_t(kh) * ctx * 256;
+    constexpr float kScaleL2 = 1.4426950408889634f / 16.f;
+    for (int p = p0; p < p1; ++p) {
+        const float kv = __half2float(__ldg(k_base + size_t(p) * 256 + i));
+        const float vv = __half2float(__ldg(v_base + size_t(p) * 256 + i));
+        #pragma unroll
+        for (int h = 0; h < H; ++h) {
+            float a = qv[h] * kv;
+            #pragma unroll
+            for (int d = 16; d > 0; d >>= 1) a += __shfl_down_sync(0xffffffffu, a, d);
+            if (!lane) warp_sum_s[h][warp] = a;
+        }
+        __syncthreads();
+        if (!warp) {
+            #pragma unroll
+            for (int h = 0; h < H; ++h) {
+                float a = 0.f;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) a += warp_sum_s[h][w];
+                s_val[h] = USE_EXP2 ? (a * kScaleL2) : (a * (1.f / 16.f));
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int h = 0; h < H; ++h) {
+            const float sv = s_val[h];
+            if constexpr (USE_EXP2 == 1) {
+                if (sv > mx[h]) {
+                    const float alpha = (sm[h] > 0.f) ? exp2f(mx[h] - sv) : 0.f;
+                    mx[h] = sv;
+                    sm[h] = fmaf(sm[h], alpha, 1.f);
+                    acc[h] = fmaf(acc[h], alpha, vv);
+                } else {
+                    const float pw = exp2f(sv - mx[h]);
+                    sm[h] += pw;
+                    acc[h] = fmaf(pw, vv, acc[h]);
+                }
+            } else {
+                const float m_new = fmaxf(mx[h], sv);
+                const float alpha = (sm[h] > 0.f) ? expf(mx[h] - m_new) : 0.f;
+                const float pw = expf(sv - m_new);
+                mx[h] = m_new;
+                sm[h] = fmaf(sm[h], alpha, pw);
+                acc[h] = fmaf(pw, vv, acc[h] * alpha);
+            }
+        }
+    }
+    #pragma unroll
+    for (int h = 0; h < H; ++h) {
+        const int qh = kh * H + h;
+        float* dst = partial + (size_t(sp) * 24 + qh) * 258;
+        dst[i] = acc[h];
+        if (i == 0) { dst[256] = mx[h]; dst[257] = sm[h]; }
+    }
+}
+template <int USE_EXP2>
+__global__ void __launch_bounds__(256)
+attend_gqa_merge_rh_opt(const float* __restrict__ partial, const float* __restrict__ gate,
+                          float* __restrict__ out, int n_splits, const int* status) {
+    if (status && *status) return;
+    const int qh = blockIdx.x, i = threadIdx.x;
+    float mx = -INFINITY;
+    for (int sp = 0; sp < n_splits; ++sp) {
+        const float* src = partial + (size_t(sp) * 24 + qh) * 258;
+        if (src[257] > 0.f && src[256] > mx) mx = src[256];
+    }
+    float sm = 0.f, acc = 0.f;
+    for (int sp = 0; sp < n_splits; ++sp) {
+        const float* src = partial + (size_t(sp) * 24 + qh) * 258;
+        const float l = src[257];
+        if (l > 0.f) {
+            const float w = USE_EXP2 ? exp2f(src[256] - mx) : expf(src[256] - mx);
+            sm = fmaf(w, l, sm);
+            acc = fmaf(w, src[i], acc);
+        }
+    }
+    const size_t off = size_t(qh) * 256 + i;
+    out[off] = (acc / sm) / (1.f + __expf(-gate[off]));
 }
 // GGML reference Q8_0: positive amax/127, roundf (ties away from zero).
 // Q4_0: signed first absolute maximum / -8, low first16/high second16.
@@ -681,7 +854,34 @@ void KvCache::enqueue(int index,int pos,const float* q,const float* k,const floa
         if(config_.mode==KvMode::f16){
             store_f16<<<4,256,0,stream_>>>(k,l.key.as<uint8_t>(),pos,capacity_,status_.as<int>());store_f16<<<4,256,0,stream_>>>(v,l.value.as<uint8_t>(),pos,capacity_,status_.as<int>());
             ck(cudaGetLastError());if(conservative_)check();
-            attention_apply(q,gate,l.key.as<half>(),l.value.as<half>(),output,scores,pos,capacity_,shape_.q_heads,shape_.kv_heads,stream_,status_.as<int>());
+            if(!conservative_&&rh_opt_enabled()&&shape_.q_heads==24&&shape_.kv_heads==4&&shape_.head_dim==256){
+                int dev=0,major=12,minor=0;
+                if(cudaGetDevice(&dev)==cudaSuccess){
+                    cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,dev);
+                    cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,dev);
+                }
+                const auto sched=strata::math::q38_rh::schedule_for_sm(major,minor);
+                const int max_splits=std::min(16,capacity_/258);
+                const int want_splits=(pos>=128)?std::min(sched.attn_split_k,std::max(1,(pos+127)/128)):1;
+                const int n_splits=std::min(max_splits,want_splits);
+                if(n_splits>=2){
+                    if(sched.attn_use_exp2){
+                        attend_gqa_split_rh_opt<1><<<dim3(4,unsigned(n_splits)),256,0,stream_>>>(q,l.key.as<half>(),l.value.as<half>(),scores,pos,capacity_,n_splits,status_.as<int>());
+                        attend_gqa_merge_rh_opt<1><<<24,256,0,stream_>>>(scores,gate,output,n_splits,status_.as<int>());
+                    }else{
+                        attend_gqa_split_rh_opt<0><<<dim3(4,unsigned(n_splits)),256,0,stream_>>>(q,l.key.as<half>(),l.value.as<half>(),scores,pos,capacity_,n_splits,status_.as<int>());
+                        attend_gqa_merge_rh_opt<0><<<24,256,0,stream_>>>(scores,gate,output,n_splits,status_.as<int>());
+                    }
+                }else{
+                    if(sched.attn_use_exp2)
+                        attend_gqa_single_rh_opt<1><<<4,256,0,stream_>>>(q,l.key.as<half>(),l.value.as<half>(),gate,output,pos,capacity_,status_.as<int>());
+                    else
+                        attend_gqa_single_rh_opt<0><<<4,256,0,stream_>>>(q,l.key.as<half>(),l.value.as<half>(),gate,output,pos,capacity_,status_.as<int>());
+                }
+                ck(cudaGetLastError());
+            }else{
+                attention_apply(q,gate,l.key.as<half>(),l.value.as<half>(),output,scores,pos,capacity_,shape_.q_heads,shape_.kv_heads,stream_,status_.as<int>());
+            }
         }else{
             if(config_.mode==KvMode::spin8_k8v4){
                 kv_spin_transform(q,q_.as(),matrix_.as(),shape_.q_heads,false,stream_);kv_spin_transform(k,k_.as(),matrix_.as(),shape_.kv_heads,false,stream_);kv_spin_transform(v,v_.as(),matrix_.as(),shape_.kv_heads,false,stream_);

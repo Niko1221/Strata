@@ -1,24 +1,26 @@
 <p align="center">
-  <img src="docs/media/hakua-v0101-release-cute.jpg" alt="Hakua / Strata v0.10.1" width="900">
+  <img src="docs/media/hakua-v0101-release-cute.jpg" alt="Hakua / Strata v0.10.2" width="900">
 </p>
 
-# Hakua / Strata 0.10.1
+# Hakua / Strata 0.10.2
 
 [English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · **Français** · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
 
-**Nouveautés 0.10.1 :** Gérez vos fichiers privés `SOUL.md` et `MEMORY.md` dans **Paramètres → Contexte et mémoire → Documents de mémoire** (glisser-déposer, prévisualisation, jusqu’à 64 Kio UTF-8 chacun, jusqu’à 4 000 caractères transmis aux chats et agents locaux) et autorisez tour par tour la lecture ciblée de la mémoire d’agent d’un espace de travail depuis le chat Hakua.
+**Nouveautés 0.10.2 :**
+- **Archive moteur CUDA 13.5 (`0.10.2`) :** compile `--loop-adapter`, `--loop-passes` et `--loop-cd-omega`, vérifiée sous un `PATH=C:\Windows\System32` isolé.
+- **Moteur Q38 Dense (`qwen35`) :** prise en charge multi-architecture **RTX 3080 (`SM 8.6`)** + **RTX 5060 Ti (`SM 12.0`)**, support natif de PrismML **`PTQ1_0`** (`type=143`, ex. `Offrail-27B-12G.gguf`), et mode optionnel `STRATA_Q38_RH_OPT=1` (`__dp4a` / `BlockQ8_1`, `Add+RMSNorm+Q8_1` fusionné, FA4 `exp2f` GQA et heuristique évolutive inspirée de RH calibrée empiriquement sur RTX 5060 Ti + RTX 3080 — il s’agit d’une heuristique empirique et non d’une garantie de théorie des nombres ; le chemin par défaut reste strictement identique octet pour octet).
+- **Intégrité du stockage Inkling MoE et configuration :** `InkColdStore` rejette les lectures tronquées et propage les erreurs d’E/S via `ink_hybrid.cuh` ; l’hôte transmet `STRATA_INK_SCRATCH_DIRS` tout en préservant `user_args`.
+- **Mesuré vs en attente :** microbenchmarks de noyaux CUDA 13.5 autonomes (hors génération bout en bout sur modèle complet, `_docs/q38_rh_evolve_receipt.json`, `ctx=2048`) vérifiés — **RTX 3080 (`SM 8.6`)** : `PQ2_0` `__dp4a` **1.29×**, `PTQ1_0` **1.04×**, `GQA` Split-K **22.75×**, proxy de couche **4.00×** ; **RTX 5060 Ti (`SM 12.0`)** : `Add+RMS+Q8_1` **2.08×**, `PTQ1_0` **1.03×**, `GQA` Split-K+`exp2f` **17.28×**, proxy de couche **3.25×**. Transmission hôte (`2/2`) et intégrité `InkColdStore` (`0` échec) vérifiées ; l’inférence complète sur `Offrail-27B-12G.gguf` et les sommes SHA-256 finales 0.10.2 seront publiées dans la [fiche de version](docs/HAKUA_RELEASE.md).
 
-Cette version reprend Strata 0.2.24 (recherche dans l’espace de travail, mémoire SQLite locale, navigateur visuel, discussions archivées conservées par défaut) et le moteur CUDA 0.9.0 (Hy4-Flash GGUF et cache KV Inkling).
-
-Hakua / Strata est la branche Windows de [Niko1221/Strata](https://github.com/Niko1221/Strata) pour exécuter des modèles locaux en chat, programmation et tâches d’agent, avec répartition des experts MoE entre VRAM, RAM et SSD.
+Cette version conserve les documents `SOUL.md` / `MEMORY.md`, le rappel ciblé de la mémoire d’agent, Strata 0.2.24, Control `0.7.2` et CUDA `0.9.0`. Hakua / Strata est la branche Windows de [Niko1221/Strata](https://github.com/Niko1221/Strata).
 
 ## Respect et gratitude envers RustXNG
 
-Nous exprimons tout notre respect et notre profonde gratitude à **[RustXNG](https://github.com/RustXNG/RustXNG)** par **sahenjp** (ainsi qu’à son miroir GitLab **[sahenjp/rustxng-mirror](https://gitlab.com/sahenjp/rustxng-mirror)**, AGPL-3.0-or-later). Grâce à ses 40 moteurs de recherche, ses disjoncteurs par moteur, son classement croisé et ses API locales Content/MCP, RustXNG offre aux agents IA locaux une recherche web rapide et respectueuse de la vie privée sans clé API externe. Hakua 0.10.1 intègre **RustXNG v0.40.1** (compilé depuis le miroir GitLab, vérifié par SHA-256, avec code source AGPL inclus).
+Nous exprimons tout notre respect et notre profonde gratitude à **[RustXNG](https://github.com/RustXNG/RustXNG)** par **sahenjp** (ainsi qu’à son miroir GitLab **[sahenjp/rustxng-mirror](https://gitlab.com/sahenjp/rustxng-mirror)**, AGPL-3.0-or-later). Hakua 0.10.2 intègre **RustXNG v0.40.1** (vérifié par SHA-256, avec code source AGPL inclus) pour une recherche web locale sans clé API externe.
 
-## Premiers pas (v0.10.1)
+## Premiers pas (v0.10.2)
 
-[Windows x64](https://github.com/zapabob/Strata/releases/download/v0.10.1/Strata-0.10.1-windows-x64-setup.exe) · [SHA-256](https://github.com/zapabob/Strata/releases/tag/v0.10.1) · [Windows](docs/HAKUA_INSTALL.md)
+[Windows x64](https://github.com/zapabob/Strata/releases/download/v0.10.2/Strata-0.10.2-windows-x64-setup.exe) · [SHA-256](https://github.com/zapabob/Strata/releases/tag/v0.10.2) · [Windows](docs/HAKUA_INSTALL.md)
 
 ## Procédures et licences
 

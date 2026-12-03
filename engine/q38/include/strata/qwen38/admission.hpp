@@ -14,7 +14,7 @@ inline void require(bool ok, const std::string& why) { if (!ok) throw std::runti
 inline bool auxiliary(int type) { return type == 0 || type == 1 || type == 30; }
 // 39 = MXFP4 (32 values / 17 bytes), 40 = NVFP4 (64 values / 36 bytes).
 // FP8 (CUDA_R_8F_E4M3) is an internal compute format, not a GGUF tensor type.
-inline bool matrix_type(int type) { return auxiliary(type) || type == 8 || type == 11 || type == 12 || type == 13 || type == 14 || type == 20 || type == 21 || type == 22 || type == 23 || type == 39 || type == 40 || type == 142; }
+inline bool matrix_type(int type) { return auxiliary(type) || type == 8 || type == 11 || type == 12 || type == 13 || type == 14 || type == 20 || type == 21 || type == 22 || type == 23 || type == 39 || type == 40 || type == 142 || type == 143; }
 inline bool convert_auxiliary(const TensorInfo& t){return auxiliary(t.type)&&(t.shape.size()==1||t.name.find(".ssm_conv1d.")!=std::string::npos||t.name.find(".ssm_alpha.")!=std::string::npos||t.name.find(".ssm_beta.")!=std::string::npos);}
 // PQ2_0 is deliberately local: the MoE reader's type 42 remains 64/18.
 inline uint64_t payload(const TensorInfo& t) {

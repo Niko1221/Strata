@@ -140,6 +140,28 @@ __device__ __forceinline__ float dequant_elem(int type, const uint8_t* p, int i)
         i %= 128;
         return load_fp16_le(p) * static_cast<float>(static_cast<int>((p[2 + i / 4] >> (2 * (i % 4))) & 3) - 1);
     }
+    if (type == 143) {
+        // PrismML PTQ1_0 (commit 73bfe6cc485554822f80c473a3c0c4f25e80f41b, MIT): 128 trits / 28 B.
+        p += static_cast<size_t>(i / 128) * 28;
+        i %= 128;
+        constexpr uint8_t kPow3[5] = {1u, 3u, 9u, 27u, 81u};
+        uint8_t byte_val = 0;
+        int n = 0;
+        if (i < 80) {
+            byte_val = p[i & 15];
+            n = i >> 4;
+        } else if (i < 120) {
+            const int j = i - 80;
+            byte_val = p[16 + (j & 7)];
+            n = j >> 3;
+        } else {
+            const int j = i - 120;
+            byte_val = p[24 + (j & 1)];
+            n = j >> 1;
+        }
+        const int trit = static_cast<int>((static_cast<unsigned>(static_cast<uint8_t>(byte_val * kPow3[n])) * 3u) >> 8) - 1;
+        return load_fp16_le(p + 26) * static_cast<float>(trit);
+    }
     if (type == 8) {
         p += static_cast<size_t>(i / 32) * 34;
         i %= 32;
@@ -601,6 +623,11 @@ void launch_dequant_tile(int type, const uint8_t* src, half* dst, int tile_rows,
         if (type == 14) { dequant_q6k_256_kernel<<<fg, fb, 0, stream>>>(src, dst, tile_rows, K, row_stride); ck(cudaGetLastError()); return; }
         if (type == 21) { dequant_iq3s_256_kernel<<<fg, fb, 0, stream>>>(src, dst, tile_rows, K, row_stride); ck(cudaGetLastError()); return; }
         if (type == 22) { dequant_iq2s_256_kernel<<<fg, fb, 0, stream>>>(src, dst, tile_rows, K, row_stride); ck(cudaGetLastError()); return; }
+        if ((type == 142 || type == 143) && rh_opt_enabled()) {
+            // Fast vectorized half2 Blackwell->Ampere / SM86+ on-the-fly ternary tile conversion
+            convert_bw_to_ampere_f16(type, src, dst, tile_rows, K, row_stride, stream);
+            return;
+        }
     }
 
     const dim3 grid((K + 255) / 256, tile_rows), block(256);
@@ -620,6 +647,7 @@ void launch_dequant_tile(int type, const uint8_t* src, half* dst, int tile_rows,
         case 39:  dequant_tile_kernel<39><<<grid, block, 0, stream>>>(src, dst, tile_rows, K, row_stride); break;
         case 40:  dequant_tile_kernel<40><<<grid, block, 0, stream>>>(src, dst, tile_rows, K, row_stride); break;
         case 142: dequant_tile_kernel<142><<<grid, block, 0, stream>>>(src, dst, tile_rows, K, row_stride); break;
+        case 143: dequant_tile_kernel<143><<<grid, block, 0, stream>>>(src, dst, tile_rows, K, row_stride); break;
         default:  throw std::runtime_error("unsupported matrix type in prefill_gemm");
     }
     ck(cudaGetLastError());
@@ -656,6 +684,7 @@ void matmul_fused_wmma_fp16(const StrataQuantTensor& weight, const half* x, floa
         case 23: launch_fused_wmma_type<23>(weight, x, y, n_tokens, stream); break;
         case 30: launch_fused_wmma_type<30>(weight, x, y, n_tokens, stream); break;
         case 142: launch_fused_wmma_type<142>(weight, x, y, n_tokens, stream); break;
+        case 143: launch_fused_wmma_type<143>(weight, x, y, n_tokens, stream); break;
         default: throw std::runtime_error("unsupported fused WMMA GGUF type");
     }
     ck(cudaGetLastError());

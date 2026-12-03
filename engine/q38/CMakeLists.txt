@@ -35,15 +35,26 @@ target_include_directories(q38_spin8 PUBLIC
   ${Q38_SRC}/spin8/include ${Q38_SRC}/spin8/third_party/sha256)
 target_compile_options(q38_spin8 PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/std:c++17>)
 
+if(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "")
+  set(Q38_CUDA_ARCHS "${CMAKE_CUDA_ARCHITECTURES}")
+else()
+  set(Q38_CUDA_ARCHS "86-real;120-real;120-virtual")
+endif()
+if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 13.0)
+  set(Q38_CUDA135_NATIVE_DEF STRATA_Q38_CUDA135_NATIVE=1)
+else()
+  set(Q38_CUDA135_NATIVE_DEF STRATA_Q38_CUDA135_NATIVE=0)
+endif()
+
 add_library(strata_q38_ops STATIC
   ${Q38_SRC}/ops.cu
   ${Q38_SRC}/prefill_gemm.cu
   ${Q38_ENGINE}/src/kernels/cuda/fused_gdn.cu)
 target_include_directories(strata_q38_ops PUBLIC
   ${Q38_DIR}/include ${Q38_SRC} ${Q38_ENGINE}/include)
-target_compile_definitions(strata_q38_ops PUBLIC NOMINMAX)
+target_compile_definitions(strata_q38_ops PUBLIC NOMINMAX ${Q38_CUDA135_NATIVE_DEF})
 target_link_libraries(strata_q38_ops PUBLIC ${Q38_CUDA_LIBS})
-set_target_properties(strata_q38_ops PROPERTIES CUDA_ARCHITECTURES 120)
+set_target_properties(strata_q38_ops PROPERTIES CUDA_ARCHITECTURES "${Q38_CUDA_ARCHS}")
 # MSVC host + nvcc: CMake's CUDA_STANDARD does not emit -std; pass it
 # explicitly so C++17 nested namespaces (strata::qwen38) compile.
 target_compile_options(strata_q38_ops PRIVATE
@@ -56,7 +67,7 @@ add_library(strata_q38_kv STATIC
 target_include_directories(strata_q38_kv PRIVATE
   ${Q38_SRC}/tqcodec/include ${Q38_SRC}/tqcodec/src ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(strata_q38_kv PUBLIC strata_q38_ops q38_spin8)
-set_target_properties(strata_q38_kv PROPERTIES CUDA_ARCHITECTURES 120)
+set_target_properties(strata_q38_kv PROPERTIES CUDA_ARCHITECTURES "${Q38_CUDA_ARCHS}")
 target_compile_options(strata_q38_kv PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:-std=c++17;--fmad=false;--ftz=false;--prec-div=true;--prec-sqrt=true>
   $<$<COMPILE_LANGUAGE:CXX>:/std:c++17>)
@@ -64,7 +75,7 @@ target_compile_options(strata_q38_kv PRIVATE
 # The entry point itself: strata::qwen38::run(int,char**).
 add_library(strata_q38 STATIC ${Q38_SRC}/engine.cu)
 target_link_libraries(strata_q38 PUBLIC strata_q38_kv psapi)
-set_target_properties(strata_q38 PROPERTIES CUDA_ARCHITECTURES 120)
+set_target_properties(strata_q38 PROPERTIES CUDA_ARCHITECTURES "${Q38_CUDA_ARCHS}")
 target_compile_definitions(strata_q38 PUBLIC STRATA_ENABLE_Q38=1)
 target_compile_options(strata_q38 PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:-std=c++17>

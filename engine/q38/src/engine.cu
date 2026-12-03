@@ -43,7 +43,7 @@ struct Weight {
     Q::WeightSpan b;int type=0,n=0,rows=0;
     Q::StrataQuantTensor quant()const{return Q::make_quant_tensor(b.data,type,n,rows);}
 };
-static bool is_q8_matvec_type(int type){return type==8||type==12||type==13||type==14||type==21||type==22;}
+static bool is_q8_matvec_type(int type,bool rh_opt=false){return type==8||type==12||type==13||type==14||type==21||type==22||(rh_opt&&(type==142||type==143));}
 struct Engine {
     int prefill_chunk=512;
     size_t prefill_tile_bytes=20ull*1024*1024;
@@ -71,6 +71,7 @@ struct Engine {
     bool fp32_decode=false;
     bool fp32_prefill=false;
     bool fp16_gemv=false;  // policy-B opt-in: FP16 dequant + cuBLAS GEMM for decode-sized batches
+    bool rh_opt=false;  // opt-in: STRATA_Q38_RH_OPT=1 (RH-tuned fused & SM-aware decode kernels)
     int spec_draft_n_max=0;
     bool mtp_present=false;
     bool mtp_ready=false;
@@ -102,7 +103,7 @@ struct Engine {
     Engine(const std::string& path,int context,const Q::KvConfig& config,bool reference=false,bool ja=false,int draft_n_max=0,
            const std::string& cvec_path="",float cvec_scale=1.f,int cvec_first=1,int cvec_last=-1,int cvec_mode=0):
         file(path,Q::retained_metadata(),true,65536,64*1024*1024),admission(Q::inspect(file)),G(admission.geometry),ctx(context),conservative(reference),
-        fp32_decode(reference||std::getenv("STRATA_Q38_FP32_DECODE")!=nullptr),fp32_prefill(reference||std::getenv("STRATA_Q38_FP32_PREFILL")!=nullptr),spec_draft_n_max(draft_n_max){
+        fp32_decode(reference||std::getenv("STRATA_Q38_FP32_DECODE")!=nullptr),fp32_prefill(reference||std::getenv("STRATA_Q38_FP32_PREFILL")!=nullptr),rh_opt(!reference&&Q::rh_opt_enabled()),spec_draft_n_max(draft_n_max){
         if(!cvec_path.empty()){
             std::string cvec_err;
             const int last=cvec_last>0?cvec_last:G.trunk_layers;
@@ -121,8 +122,12 @@ struct Engine {
             std::vector<std::string> tokens;std::vector<int> types;for(size_t i=0;i<ts->items.size();++i){tokens.push_back(ts->items[i].s);types.push_back(int(ty->items[i].u));}
             orthography=std::make_unique<Q::Orthography>(tokens,types);
         }
-        Q::host_resources();Q::ck(cudaSetDevice(0));cudaDeviceProp prop{};Q::ck(cudaGetDeviceProperties(&prop,0));
-        Q::require(prop.major==12&&prop.minor==0,"this build requires CUDA SM120 device 0");
+        int device_id=0;
+        if(const char* dev_env=std::getenv("STRATA_Q38_DEVICE")){
+            device_id=integer(dev_env,0,15);
+        }
+        Q::host_resources();Q::ck(cudaSetDevice(device_id));cudaDeviceProp prop{};Q::ck(cudaGetDeviceProperties(&prop,device_id));
+        Q::require(prop.major>=8,"this build requires CUDA SM80+ device");
         size_t before_preload=0,after_preload=0,preload_total=0;
         Q::ck(cudaMemGetInfo(&before_preload,&preload_total));Q::warmup_runtime(stream.s);
         Q::ck(cudaMemGetInfo(&after_preload,&preload_total));
@@ -225,7 +230,8 @@ struct Engine {
         kv=std::make_unique<Q::KvCache>(effective,ctx,G.attention_layers(),stream.s,conservative,shape);
         rotated.allocate(uint64_t(G.ffn)*4);
         for(const auto& entry:admission.signs){Q::Buffer b(entry.second.size()*4);Q::ck(cudaMemcpy(b.data,entry.second.data(),b.bytes,cudaMemcpyHostToDevice));signs.emplace(entry.first,std::move(b));}
-        std::fprintf(stderr,"own-native CUDA SM120 weights=%llu cache=%llu scratch_upper=%llu host_embedding=%llu ignored_mtp=%llu\n",
+        std::fprintf(stderr,"own-native CUDA SM%d%d device=%d rh_opt=%d weights=%llu cache=%llu scratch_upper=%llu host_embedding=%llu ignored_mtp=%llu\n",
+            prop.major,prop.minor,device_id,rh_opt?1:0,
             (unsigned long long)admission.gpu_weights,(unsigned long long)cache_bytes,(unsigned long long)scratch_bytes,
             (unsigned long long)admission.embedding_bytes,(unsigned long long)admission.ignored_bytes);
         {
@@ -351,10 +357,19 @@ struct Engine {
             h_q8_valid=false;
         }
     }
+    void add_rms_h(float* dst,const float* delta,const std::string& wname){
+        if(rh_opt&&!fp32_decode){
+            Q::add_rms_quantize_q8_1(dst,delta,f(wname),h.as(),xq8.as<Q::BlockQ8_1>(),G.hidden,admission.eps,stream.s);
+            h_q8_valid=true;
+        }else{
+            Q::add(dst,delta,G.hidden,stream.s);
+            rms_h(dst,wname);
+        }
+    }
     void mm(const std::string& name,const Q::Buffer& in,Q::Buffer& out){const auto& w=weights.at(name);const float* input=in.as();
         const bool folded=admission.folded.count(name)>0;
         if(folded){Q::hadamard(input,signs.at(w.n).as(),rotated.as(),w.n,false,admission.grouped_gdn&&name.find(".ssm_out.")!=std::string::npos,stream.s);input=rotated.as();h_q8_valid=false;}
-        if(!fp32_decode&&is_q8_matvec_type(w.type)){
+        if(!fp32_decode&&is_q8_matvec_type(w.type,rh_opt)){
             if(folded||in.data!=h.data||!h_q8_valid){
                 Q::quantize_q8_1(input,xq8.as<Q::BlockQ8_1>(),w.n,stream.s);
                 h_q8_valid=(!folded&&in.data==h.data);
@@ -365,7 +380,7 @@ struct Engine {
         }}
     void mm_dual_h(const std::string& n0,Q::Buffer& out0,const std::string& n1,Q::Buffer& out1){
         const auto& w0=weights.at(n0);const auto& w1=weights.at(n1);
-        if(!fp32_decode&&w0.type==w1.type&&is_q8_matvec_type(w0.type)&&!admission.folded.count(n0)&&!admission.folded.count(n1)){
+        if(!fp32_decode&&w0.type==w1.type&&is_q8_matvec_type(w0.type,rh_opt)&&!admission.folded.count(n0)&&!admission.folded.count(n1)){
             if(!h_q8_valid){Q::quantize_q8_1(h.as(),xq8.as<Q::BlockQ8_1>(),w0.n,stream.s);h_q8_valid=true;}
             Q::matvec_q8_1_dual(w0.type,w0.b.data,out0.as(),w0.rows,w1.b.data,out1.as(),w1.rows,xq8.as<Q::BlockQ8_1>(),h.as(),w0.n,stream.s);
         }else{
@@ -374,7 +389,7 @@ struct Engine {
     }
     void mm_triple_h(const std::string& n0,Q::Buffer& out0,const std::string& n1,Q::Buffer& out1,const std::string& n2,Q::Buffer& out2){
         const auto& w0=weights.at(n0);const auto& w1=weights.at(n1);const auto& w2=weights.at(n2);
-        if(!fp32_decode&&w0.type==w1.type&&w1.type==w2.type&&is_q8_matvec_type(w0.type)&&!admission.folded.count(n0)&&!admission.folded.count(n1)&&!admission.folded.count(n2)){
+        if(!fp32_decode&&w0.type==w1.type&&w1.type==w2.type&&is_q8_matvec_type(w0.type,rh_opt)&&!admission.folded.count(n0)&&!admission.folded.count(n1)&&!admission.folded.count(n2)){
             if(!h_q8_valid){Q::quantize_q8_1(h.as(),xq8.as<Q::BlockQ8_1>(),w0.n,stream.s);h_q8_valid=true;}
             Q::matvec_q8_1_triple(w0.type,w0.b.data,out0.as(),w0.rows,w1.b.data,out1.as(),w1.rows,w2.b.data,out2.as(),w2.rows,xq8.as<Q::BlockQ8_1>(),h.as(),w0.n,stream.s);
         }else{
@@ -396,7 +411,7 @@ struct Engine {
         }
         mm_dual_h(gate_name,fg,up_name,fu);
         const auto& wd=weights.at(down_name);
-        if(!fp32_decode&&!admission.folded.count(down_name)&&is_q8_matvec_type(wd.type)){
+        if(!fp32_decode&&!admission.folded.count(down_name)&&is_q8_matvec_type(wd.type,rh_opt)){
             Q::swiglu_quantize_q8_1(fg.as(),fu.as(),xq8.as<Q::BlockQ8_1>(),G.ffn,stream.s);
             h_q8_valid=false;
             Q::matvec_q8_1(wd.type,wd.b.data,xq8.as<Q::BlockQ8_1>(),fg.as(),y.as(),wd.n,wd.rows,stream.s);
@@ -419,6 +434,7 @@ struct Engine {
     void reset(){
         fp32_decode=conservative||(std::getenv("STRATA_Q38_FP32_DECODE")!=nullptr);
         fp16_gemv=std::getenv("STRATA_Q38_FP16_GEMV")!=nullptr&&std::getenv("STRATA_Q38_FP16_GEMV")[0]=='1';
+        rh_opt=!conservative&&Q::rh_opt_enabled();
         if(!conservative)prefill_ws.reset_l2_window(stream.s);
         Q::reset_session(states,*kv,error,position,stream.s);
         if(mtp_kv)mtp_kv->reset();
@@ -482,7 +498,7 @@ struct Engine {
             K::fused_gdn_step_norm_silu(st.gdn.as(),hc.as(),hc.as()+2048,hc.as()+4096,al.as(),be.as(),z.as(),f(n("ssm_norm.weight")),admission.eps,gdn.as(),G.group,2*G.q_heads,stream.s,error.as<int>());
         }
         mm(n("ssm_out.weight"),gdn,y);
-        Q::add(x.as(),y.as(),G.hidden,stream.s);rms_h(x.as(),n("post_attention_norm.weight"));
+        add_rms_h(x.as(),y.as(),n("post_attention_norm.weight"));
         emit_ffn_sublayer(n("ffn_gate.weight"),n("ffn_up.weight"),n("ffn_down.weight"));
         Q::add(x.as(),y.as(),G.hidden,stream.s);Q::finite(x.as(),G.hidden,error.as<int>(),stream.s);
         cvec.apply(x.as(),1,G.hidden,i,stream.s);
@@ -490,7 +506,7 @@ struct Engine {
     void emit_attn_post_ffn(int i){
         auto n=[i](const char* r){return Q::layer_name(i,r);};
         mm(n("attn_output.weight"),att,y);
-        Q::add(x.as(),y.as(),G.hidden,stream.s);rms_h(x.as(),n("post_attention_norm.weight"));
+        add_rms_h(x.as(),y.as(),n("post_attention_norm.weight"));
         emit_ffn_sublayer(n("ffn_gate.weight"),n("ffn_up.weight"),n("ffn_down.weight"));
         Q::add(x.as(),y.as(),G.hidden,stream.s);Q::finite(x.as(),G.hidden,error.as<int>(),stream.s);
         cvec.apply(x.as(),1,G.hidden,i,stream.s);

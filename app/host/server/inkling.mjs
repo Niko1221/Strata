@@ -69,12 +69,15 @@ function volumeRootKey(targetPath) {
  * Priority: explicit STRATA_INK_SCRATCH_DIRS -> model/exe volume -> other mounted fixed & USB volumes (largest free first).
  */
 export function discoverInklingScratchCandidates(config, {
-  env = process.env,
+  env,
   platform = process.platform,
   exists = existsSync,
   statfs = statfsSync,
   driveLetters,
 } = {}) {
+  const effectiveEnv = env !== undefined
+    ? env
+    : (config?.env && typeof config.env === 'object' ? { ...process.env, ...config.env } : process.env);
   const out = [];
   const seenDirs = new Set();
   const add = dir => {
@@ -87,7 +90,7 @@ export function discoverInklingScratchCandidates(config, {
     out.push(trimmed);
   };
 
-  const envDirs = String(env?.STRATA_INK_SCRATCH_DIRS ?? '').split(platform === 'win32' ? ';' : ':');
+  const envDirs = String(effectiveEnv?.STRATA_INK_SCRATCH_DIRS ?? '').split(platform === 'win32' ? ';' : ':');
   for (const dir of envDirs) add(dir);
 
   // Prefer volumes already associated with the model or engine binary (e.g. H:\Strata\scratch\...).

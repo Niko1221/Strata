@@ -50,6 +50,17 @@ struct InkColdExpertDesc {
     uint8_t  dn_code    = 0;
 };
 
+struct InkColdReadError {
+    int         expert_id      = -1;
+    std::string source;
+    uint64_t    file_offset    = 0;
+    size_t      expected_bytes = 0;
+    size_t      actual_bytes   = 0;
+    int64_t     os_error       = 0;
+    bool        short_read     = false;
+    std::string message;
+};
+
 /// Bounded LRU + 2-Priority Late-Binding Chunked O_DIRECT / FILE_FLAG_NO_BUFFERING ColdStore
 /// for `strata-inkling` CPU, CUDA, and HIP backends.
 class InkColdStore {
@@ -89,6 +100,13 @@ public:
             return false;
         }
         descs_ = std::move(descs);
+        source_path_ = strata_path;
+        {
+            std::lock_guard<std::mutex> lk(err_mu_);
+            last_error_ = InkColdReadError{};
+        }
+        short_reads_.store(0, std::memory_order_relaxed);
+        read_errors_.store(0, std::memory_order_relaxed);
         alloc_fn_ = std::move(alloc_fn);
         free_fn_  = std::move(free_fn);
 
@@ -207,8 +225,8 @@ public:
         const int nr = std::max(1, std::min(8, n_readers > 0 ? n_readers : 4));
         sched_.start(
             nr, n_slots_,
-            [this](int /*file_idx*/, uint64_t off, uint8_t* dst, size_t len) -> bool {
-                return read_raw(off, dst, len);
+            [this](int file_idx, uint64_t off, uint8_t* dst, size_t len) -> bool {
+                return read_raw(file_idx, off, dst, len);
             },
             [this](const strata::core::StreamExpertReq& req, int& out_slot, uint8_t*& out_dst) -> bool {
                 return bind_prefetch_slot(req.key, out_slot, out_dst);
@@ -341,7 +359,7 @@ public:
             uint8_t* base = pool_ + static_cast<size_t>(slot) * slot_stride_;
             const size_t dn_split = (d.dn_off > 0 && d.dn_off < d.body_bytes) ? (head_pad + d.dn_off) : 0;
             auto req = strata::core::StreamExpertReq::make_contiguous_split(
-                key, layer, gen, slot, base, 0, aligned_off, read_len, dn_split, align);
+                key, layer, gen, slot, base, key, aligned_off, read_len, dn_split, align);
             sched_.enqueue_demand(std::move(req));
         }
         return pool_ + static_cast<size_t>(slot) * slot_stride_ + head_pad;
@@ -395,7 +413,7 @@ public:
         const size_t read_len = ((head_pad + d.body_bytes + align - 1u) / align) * align;
         const size_t dn_split = (d.dn_off > 0 && d.dn_off < d.body_bytes) ? (head_pad + d.dn_off) : 0;
         auto req = strata::core::StreamExpertReq::make_contiguous_split(
-            key, layer, gen, -1, nullptr, 0, aligned_off, read_len, dn_split, align);
+            key, layer, gen, -1, nullptr, key, aligned_off, read_len, dn_split, align);
         sched_.enqueue_prefetch(std::move(req));
     }
 
@@ -459,6 +477,12 @@ public:
 
     uint64_t hits()   const noexcept { return hits_.load(std::memory_order_relaxed); }
     uint64_t misses() const noexcept { return misses_.load(std::memory_order_relaxed); }
+    uint64_t short_reads() const noexcept { return short_reads_.load(std::memory_order_relaxed); }
+    uint64_t read_errors() const noexcept { return read_errors_.load(std::memory_order_relaxed); }
+    InkColdReadError last_error() const {
+        std::lock_guard<std::mutex> lk(err_mu_);
+        return last_error_;
+    }
     uint64_t bytes_read() const noexcept { return sched_.stats().bytes_read; }
     strata::core::SsdSchedulerStats scheduler_stats() const { return sched_.stats(); }
 
@@ -517,54 +541,114 @@ private:
         return true;
     }
 
-    bool read_raw(uint64_t off, uint8_t* dst, size_t len) const {
+    void record_read_error(int expert_id, uint64_t off, size_t expected_bytes,
+                           size_t actual_bytes, int64_t os_error, bool is_short) const {
+        InkColdReadError rec{};
+        rec.expert_id      = expert_id;
+        rec.source         = source_path_;
+        rec.file_offset    = off;
+        rec.expected_bytes = expected_bytes;
+        rec.actual_bytes   = actual_bytes;
+        rec.os_error       = os_error;
+        rec.short_read     = is_short;
+        rec.message        = std::string("InkColdStore ") + (is_short ? "short read" : "I/O error") +
+                             ": expert_id=" + std::to_string(expert_id) +
+                             " source=" + source_path_ +
+                             " offset=" + std::to_string(off) +
+                             " expected_bytes=" + std::to_string(expected_bytes) +
+                             " actual_bytes=" + std::to_string(actual_bytes) +
+                             " os_error=" + std::to_string(os_error);
+        {
+            std::lock_guard<std::mutex> lk(err_mu_);
+            last_error_ = rec;
+        }
+        read_errors_.fetch_add(1, std::memory_order_relaxed);
+        if (is_short) short_reads_.fetch_add(1, std::memory_order_relaxed);
+        std::fprintf(stderr, "[InkColdStore] ERROR %s\n", rec.message.c_str());
+    }
+
+    bool read_raw(int expert_id, uint64_t off, uint8_t* dst, size_t len) const {
+        size_t min_required = len;
+        if (expert_id >= 0 && static_cast<size_t>(expert_id) < descs_.size()) {
+            const auto& d = descs_[static_cast<size_t>(expert_id)];
+            const uint64_t payload_end = d.file_off + static_cast<uint64_t>(d.body_bytes);
+            if (off >= payload_end) {
+                min_required = 0;
+            } else {
+                const uint64_t rem = payload_end - off;
+                min_required = static_cast<size_t>(std::min<uint64_t>(static_cast<uint64_t>(len), rem));
+            }
+        }
+        const size_t align = std::max<size_t>(4096u, sector_align_);
         size_t got = 0;
+        bool ok = true;
+        int64_t os_err = 0;
 #ifdef _WIN32
         HANDLE ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
-        bool ok = true;
         while (got < len) {
-            OVERLAPPED ov{};
             const uint64_t cur = off + got;
+            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - got, 1u << 30));
+            // Under FILE_FLAG_NO_BUFFERING, a prior read returning < chunk means EOF was reached;
+            // issuing another ReadFile at an unaligned offset/length would fail with ERROR_INVALID_PARAMETER.
+            if (direct_ && ((cur % align) != 0 || (static_cast<size_t>(chunk) % align) != 0)) {
+                os_err = ERROR_HANDLE_EOF;
+                break;
+            }
+            OVERLAPPED ov{};
             ov.Offset = static_cast<DWORD>(cur & 0xFFFFFFFFu);
             ov.OffsetHigh = static_cast<DWORD>(cur >> 32);
             ov.hEvent = ev;
             if (ev) ResetEvent(ev);
-            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - got, 1u << 30));
             DWORD n = 0;
             if (!ReadFile(h_, dst + got, chunk, &n, &ov)) {
                 const DWORD le = GetLastError();
                 if (le == ERROR_IO_PENDING) {
                     if (!GetOverlappedResult(h_, &ov, &n, TRUE)) {
-                        if (GetLastError() == ERROR_HANDLE_EOF) break;
+                        const DWORD gle = GetLastError();
+                        if (gle == ERROR_HANDLE_EOF) {
+                            os_err = gle;
+                            break;
+                        }
+                        os_err = gle;
                         ok = false;
                         break;
                     }
                 } else if (le == ERROR_HANDLE_EOF) {
+                    os_err = le;
                     break;
                 } else {
+                    os_err = le;
                     ok = false;
                     break;
                 }
             }
             if (n == 0) break;
             got += static_cast<size_t>(n);
+            if (got >= min_required) break;
         }
         if (ev) CloseHandle(ev);
-        if (ok && got < len) std::memset(dst + got, 0, len - got);
-        return ok;
 #else
         while (got < len) {
             const ssize_t n = ::pread(fd_, dst + got, len - got, static_cast<off_t>(off + got));
             if (n < 0) {
                 if (errno == EINTR) continue;
-                return false;
+                os_err = errno;
+                ok = false;
+                break;
             }
             if (n == 0) break;
             got += static_cast<size_t>(n);
+            if (got >= min_required) break;
         }
+#endif
+        if (!ok || got < min_required) {
+            const bool is_short = ok && (got < min_required);
+            record_read_error(expert_id, off, min_required, got, os_err, is_short);
+            return false;
+        }
+        // Only zero-fill legal tail alignment padding strictly beyond payload_end (got >= min_required).
         if (got < len) std::memset(dst + got, 0, len - got);
         return true;
-#endif
     }
 
     bool open_ = false;
@@ -586,6 +670,11 @@ private:
 #endif
 
     std::vector<InkColdExpertDesc> descs_;
+    std::string source_path_;
+    mutable std::mutex err_mu_;
+    mutable InkColdReadError last_error_;
+    mutable std::atomic<uint64_t> short_reads_{0};
+    mutable std::atomic<uint64_t> read_errors_{0};
     std::mutex mu_;
     std::vector<Slot> slots_;
     std::unordered_map<int, int> where_;
