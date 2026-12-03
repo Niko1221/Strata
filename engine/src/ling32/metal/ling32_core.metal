@@ -591,6 +591,33 @@ kernel void mla_qabs(device const float* q [[buffer(0)]], device const ushort* w
     for (int d = 0; d < L32_NOPE; ++d) acc += qs[d] * bf16f_(wk[((ulong)h * L32_NOPE + d) * L32_KVL + k]);
     qabs[(ulong)th * L32_KVL + k] = acc;
 }
+// the same for decode / verify rows (N <= 4): one simdgroup per (row x head, tile of 128 latent dims), 4 consecutive latent dims per lane (one 8-byte load per weight row), the weight loads of 8 rows in flight;
+// every output dimension keeps its own sequential sum over the 128 nope dims: bit-identical.  grid (N*H, KVL/128), 32 threads
+kernel void mla_qabs_d(device const float* q [[buffer(0)]], device const ushort* wk [[buffer(1)]], device float* qabs [[buffer(2)]],
+                       device const int* d_pos0 [[buffer(3)]], constant int& absmin [[buffer(4)]], constant int& Nq [[buffer(5)]],
+                       uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    if (*d_pos0 + Nq <= absmin) return;
+    const int th = int(gid.x), h = th % L32_H;
+    threadgroup float qs[L32_NOPE];
+    for (int d = int(tid); d < L32_NOPE; d += 32) qs[d] = q[(ulong)th * (L32_NOPE + L32_ROPE) + d];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int k = int(gid.y) * 128 + int(tid) * 4;
+    float4 acc = float4(0.0f);
+    for (int d0 = 0; d0 < L32_NOPE; d0 += 8) {
+        ushort4 w[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) w[u] = *(device const ushort4*)(wk + ((ulong)h * L32_NOPE + d0 + u) * L32_KVL + k);
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const float qv = qs[d0 + u];
+            acc.x += qv * bf16f_(w[u].x);
+            acc.y += qv * bf16f_(w[u].y);
+            acc.z += qv * bf16f_(w[u].z);
+            acc.w += qv * bf16f_(w[u].w);
+        }
+    }
+    *(device float4*)(qabs + (ulong)th * L32_KVL + k) = acc;
+}
 // combine the splits: ctx[th][k] = sum_s acc_s[k] e^(m_s - M) / sum_s l_s e^(m_s - M).  grid N*H, 256 threads
 kernel void mla_attn_combine(device const float* part [[buffer(0)]], device float* ctx [[buffer(1)]], constant int& S [[buffer(2)]], device const int* d_pos0 [[buffer(3)]],
                              constant int& reg_lo [[buffer(4)]], constant int& reg_hi [[buffer(5)]], constant int& kc [[buffer(6)]], uint th [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
@@ -859,6 +886,81 @@ kernel void add_rmsnorm(device float* x [[buffer(0)]], device const float* dlt [
 #if !(COMB_PROBE & 4)
         if (d < L32_D) y[(ulong)t * L32_D + d] = xv[j] * r * gamma[d];
 #endif
+    }
+}
+
+// The same two kernels with 1024 threads per row (4 of the 16 element slots per thread: the latency chain of loads is 4x shorter, the row's threadgroup fills a whole core).  The result is BIT-IDENTICAL to the 256-thread kernels:
+// the per-slot values go through threadgroup memory and the first 256 threads sum their 16 slots in the original order, then the same simdgroup / 8-partial reduction.
+constexpr constant int NW_ = (NV_ + 3) / 4;   // slots per thread: thread q (0..3) of a column takes the slots q, q + 4, ... below NV_ (L32_D = 2560: NV_ = 10 slots)
+inline float rms_tail_w(threadgroup float* xs, threadgroup float* sm, uint tid) {
+    if (tid < 256) {
+        float ss = 0.0f;
+#pragma unroll
+        for (int j = 0; j < NV_; ++j) { const float v = xs[j * 256 + tid]; ss += v * v; }
+        ss = simd_sum(ss);
+        if ((tid & 31) == 0) sm[tid >> 5] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float r = 0.0f;
+    for (uint i = 0; i < 8; ++i) r += sm[i];
+    return 1.0f / sqrt(r / float(L32_D) + L32_EPS);
+}
+kernel void moe_combine_norm_w(device float* x [[buffer(0)]], device const float* ye [[buffer(1)]], device const float* w [[buffer(2)]], device const float* ysh [[buffer(3)]],
+                               device const float* gamma [[buffer(4)]], device float* y [[buffer(5)]], constant int& has_norm [[buffer(6)]], device const int* posmap [[buffer(7)]], constant int& use_pos [[buffer(8)]],
+                               uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float xs[NV_ * 256];
+    threadgroup float sm[8];
+    const int t0 = int(tid) & 255, q = int(tid) >> 8;
+    float xv[NW_];
+#pragma unroll
+    for (int i = 0; i < NW_; ++i) {
+        const int j = q + 4 * i;
+        if (j >= NV_) break;
+        const int d = t0 + j * 256;
+        float s = 0.0f;
+        for (int k = 0; k < L32_TOPK; ++k) s += w[t * L32_TOPK + k] * ye[(ulong)(use_pos ? posmap[t * L32_TOPK + k] : (t * L32_TOPK + k)) * L32_D + d];
+        const ulong at = (ulong)t * L32_D + d;
+        const float v = (x[at] + ysh[at]) + s;
+        x[at] = v;
+        xv[i] = v;
+        xs[j * 256 + t0] = v;
+    }
+    if (!has_norm) return;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float r = rms_tail_w(xs, sm, tid);
+#pragma unroll
+    for (int i = 0; i < NW_; ++i) {
+        const int j = q + 4 * i;
+        if (j >= NV_) break;
+        const int d = t0 + j * 256;
+        y[(ulong)t * L32_D + d] = xv[i] * r * gamma[d];
+    }
+}
+kernel void add_rmsnorm_w(device float* x [[buffer(0)]], device const float* dlt [[buffer(1)]], device const float* gamma [[buffer(2)]], device float* y [[buffer(3)]],
+                          constant int& has_d [[buffer(4)]], uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float xs[NV_ * 256];
+    threadgroup float sm[8];
+    const int t0 = int(tid) & 255, q = int(tid) >> 8;
+    float xv[NW_];
+#pragma unroll
+    for (int i = 0; i < NW_; ++i) {
+        const int j = q + 4 * i;
+        if (j >= NV_) break;
+        const int d = t0 + j * 256;
+        const ulong at = (ulong)t * L32_D + d;
+        const float v = has_d ? x[at] + dlt[at] : x[at];
+        if (has_d) x[at] = v;
+        xv[i] = v;
+        xs[j * 256 + t0] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float r = rms_tail_w(xs, sm, tid);
+#pragma unroll
+    for (int i = 0; i < NW_; ++i) {
+        const int j = q + 4 * i;
+        if (j >= NV_) break;
+        const int d = t0 + j * 256;
+        y[(ulong)t * L32_D + d] = xv[i] * r * gamma[d];
     }
 }
 
