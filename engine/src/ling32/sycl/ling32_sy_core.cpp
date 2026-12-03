@@ -11,6 +11,7 @@
 namespace strata::ling32::gpu {
 int g_w2_nt = 0;    // AMD WMMA tile knobs: no meaning on SYCL, kept so that shared code links
 int g_w2_etn = 0;
+int g_w2_pack = -1;   // AMD trunk GEMM packed-weight switch: no meaning on SYCL, kept so that shared code links
 int g_tc_min_n = 0;
 int g_tc_mode = 0;
 int g_kda_chunk_force = 0;
