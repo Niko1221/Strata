@@ -215,7 +215,14 @@ struct RunOpts {
     bool regrow() const {
         if (regrow_opt >= 0) return regrow_opt > 0 && kv_init_rows() > 0 && chunk > decode_rows_opt;
         const char* e = std::getenv("STRATA_L32_REGROW");
-        return e && e[0] == '1' && kv_init_rows() > 0 && chunk > decode_rows_opt;
+        if (e && e[0]) return e[0] == '1' && kv_init_rows() > 0 && chunk > decode_rows_opt;
+#if defined(STRATA_USE_HIP)
+        return false;   // AMD: opt-in until it has run on a Radeon
+#else
+        // default ON on NVIDIA wherever the chunk is 2048 or more: the 1.2 GiB of chunk-sized activations are given back to the pool for decode (RTX 3090, quiet host: chunk 2048 with regrow 55.1 tok/s
+        // against 52.3 without it and 53.3 at chunk 1024; prefill +13..15 %; ids identical; L32-SMALL's gate)
+        return chunk >= 2048 && kv_init_rows() > 0 && chunk > decode_rows_opt;
+#endif
     }
     int kv_init_rows() const {
         const char* e = std::getenv("STRATA_L32_LAZY_KV");
