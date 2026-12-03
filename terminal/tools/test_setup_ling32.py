@@ -458,7 +458,11 @@ class Install(unittest.TestCase):
         a2 = w2["cfg"]["args"]
         self.assertEqual(a2[a2.index("--vision-device") + 1], "cpu")
         self.assertEqual(a2[a2.index("--vision-max-pixels") + 1], "1000000")
-        self.assertNotIn(ling32_family.MTP_CONFIG_KEY, cfg)                       # MTP is not verified on Intel: off unless asked
+        self.assertIn(ling32_family.MTP_CONFIG_KEY, cfg)                          # MTP is verified on Intel (SYCL_MTP_VERIFIED): the sidecar, mode auto (the engine's controller decides)
+        self.assertEqual(cfg.get(ling32_family.MTP_MODE_KEY), "auto")
+        with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", True), mock.patch.object(ling32_family, "SYCL_MTP_VERIFIED", False):
+            _, w3, _, _ = self.run_install(backend="sycl", gpu_name="Intel Arc Pro B70", vram_gb=32.0, mtp_beside=True)
+        self.assertNotIn(ling32_family.MTP_CONFIG_KEY, w3["cfg"])                 # the switch off: off unless asked
         self.assertFalse(any(s.startswith("warn Intel Arc") for s in says))        # the B70 is the tested card
         self.assertTrue(any("Memory plan for this PC: tier" in s for s in says))
 
