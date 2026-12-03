@@ -1507,47 +1507,6 @@ inline void k_moe_reduce8_sg16_q(sycl::queue& q, const float* y_pairs, float* mo
     });
 }
 
-// Consume packed GEMM outputs directly, keeping the original expert rank
-// order and the separate FP32 rounding of the route weight multiplication.
-inline void k_moe_reduce_packed(const float* packed, const float* small,
-                                const float* weight, const int* packed_row,
-                                float* out, int rows) {
-    Q().parallel_for(NR2(9, rows, 256), [=](sycl::nd_item<2> it) INK_REQD_SG16 {
-#pragma clang fp contract(off)
-        constexpr int width = 2304;
-        const int row = it.get_group(0);
-        const int col = it.get_global_id(1);
-        float sum = 0.0f;
-#pragma unroll
-        for (int rank = 0; rank < 8; ++rank) {
-            const int pid = row * 8 + rank;
-            const int source = packed_row[pid];
-            const float value = source >= 0 ? packed[size_t(source) * width + col] * weight[pid]
-                                            : small[size_t(pid) * width + col];
-            sum += value;
-        }
-        out[size_t(row) * width + col] = sum;
-    });
-}
-
-inline void k_moe_reduce_packed_vector(const float* packed, const float* small, const float* weight,
-                                       const int* packed_row, float* out, int rows) {
-    constexpr int width = 2304, threads = 64, values = 4;
-    Q().parallel_for(NR2(width / (threads * values), rows, threads), [=](sycl::nd_item<2> it) INK_REQD_SG16 {
-#pragma clang fp contract(off)
-        const int row = it.get_group(0), col = it.get_global_id(1) * values;
-        sycl::vec<float, values> sum(0.0f);
-#pragma unroll
-        for (int rank = 0; rank < 8; ++rank) {
-            const int pair = row * 8 + rank, source = packed_row[pair];
-            const size_t offset = size_t(source < 0 ? pair : source) * width + col;
-            const auto v = *reinterpret_cast<const sycl::vec<float, values>*>((source < 0 ? small : packed) + offset);
-            sum += source < 0 ? v : v * weight[pair];
-        }
-        *reinterpret_cast<sycl::vec<float, values>*>(out + size_t(row) * width + col) = sum;
-    });
-}
-
 inline void k_moe_reduce8_sg16(const float* y_pairs, float* moe_out, int M) {
     k_moe_reduce8_sg16_q(Q(), y_pairs, moe_out, M, nullptr, nullptr);
 }

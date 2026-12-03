@@ -167,11 +167,11 @@ inline void k_sk_to_f16_rows_sg16(const uint8_t* W, int n0, int nc, int K, half*
 
 // Each lane expands one SF4 scale block. The two panels fit together in
 // the existing oneMKL weight scratch and stay live through both GEMMs.
-inline sycl::event k_unpack_sf4_expert_panels(InkSyExpertDev expert, half* weights, sycl::queue& queue = Q()) {
+inline void k_unpack_sf4_expert_panels(InkSyExpertDev expert, half* weights) {
     constexpr int gate_weights = 2304 * 2304;
     constexpr int down_weights = 2304 * 1152;
     constexpr int blocks = (gate_weights + down_weights) / 16;
-    return queue.parallel_for(sycl::nd_range<1>{blocks, 256},
+    Q().parallel_for(sycl::nd_range<1>{blocks, 256},
                      [=](sycl::nd_item<1> it) INK_REQD_SG16 {
         const int block = it.get_global_id(0);
         const bool down = block >= gate_weights / 16;
@@ -291,9 +291,9 @@ inline void k_dequant_moe_gu_f16_sg16(InkSyExpertDev ed, half* w_f16) {
 }
 
 // Dequant expert w2 [2304, 1152] -> half (handles SF4, MX8, and paired 2-row S_K SB_0..SB_8!), 128-bit stores!
-inline sycl::event k_dequant_moe_dn_f16_sg16(InkSyExpertDev ed, half* w_f16, sycl::queue& queue = Q()) {
+inline void k_dequant_moe_dn_f16_sg16(InkSyExpertDev ed, half* w_f16) {
     const InkSyIqGridTable* iq_grids = iq_grid_table_dev();
-    return queue.parallel_for(NR(72, 256), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+    Q().parallel_for(NR(72, 256), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
         const int sg = (int)it.get_local_id(0) >> 4;
         const int lane = (int)it.get_local_id(0) & 15;
         const int rp = (int)it.get_group(0) * 16 + sg;
@@ -416,19 +416,8 @@ inline void k_moe_gather_f16_sg16(const float* x_in, const int* pair_list, int o
     });
 }
 
-inline void k_moe_gather_vector_f16_sg16(const float* input, const int* pairs, int rows, half* out) {
-    constexpr int width = 2304, threads = 64, values = 4;
-    Q().parallel_for(NR(rows, threads), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
-        const size_t row = it.get_group(0), source = size_t(pairs[row] >> 3) * width;
-        for (int col = values * it.get_local_id(0); col < width; col += values * threads) {
-            const auto block = reinterpret_cast<const sycl::vec<float, values>*>(input + source + col)->convert<half>();
-            *reinterpret_cast<sycl::vec<half, values>*>(out + row * width + col) = block;
-        }
-    });
-}
-
-inline sycl::event k_moe_situ_invsq_f16_sg16(InkSyExpertDev ed, const float* y_gu, int n, half* h_f16, sycl::queue& queue = Q()) {
-    return queue.parallel_for(NR(n, 256), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+inline void k_moe_situ_invsq_f16_sg16(InkSyExpertDev ed, const float* y_gu, int n, half* h_f16) {
+    Q().parallel_for(NR(n, 256), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
         const int i = (int)it.get_group(0), tid = (int)it.get_local_id(0);
         const uint8_t* body = ed.body_ptr;
         const bool is_sk_dn = (ed.dn_code != FMT_SF4 && ed.dn_code != FMT_MX8 && ed.dn_code != FMT_GGUF_RAW);
@@ -457,8 +446,7 @@ inline sycl::event k_moe_scatter_w_sg16(const float* y_dn, const float* topk_w, 
 // ============================================================================
 
 #ifdef INK_SYCL_USE_ONEMKL
-inline bool ink_xmx_linear_bf16_packed(const uint16_t* W, int N, int K, const half* X, float* Y,
-                                        int M, int tile_rows) {
+inline bool ink_xmx_linear_bf16_packed(const uint16_t* W, int N, int K, const half* X, float* Y, int M) {
     auto& sc = xmx_scratch();
     sc.ensure_w((size_t)std::min<int64_t>((int64_t)N * K, 8388608));
     int n_step = (int)std::min<size_t>((size_t)N, sc.w_cap / (size_t)K);
@@ -467,31 +455,25 @@ inline bool ink_xmx_linear_bf16_packed(const uint16_t* W, int N, int K, const ha
     for (int n0 = 0; n0 < N; n0 += n_step) {
         const int nc = std::min(n_step, N - n0);
         k_bf16_to_f16_rows_sg16(W, n0, nc, K, sc.w_f16);
-        for (int row = 0; row < M; row += tile_rows) {
-            const int rows = std::min(tile_rows, M - row);
-            oneapi::mkl::blas::row_major::gemm(
-                Q(), oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::trans,
-                (std::int64_t)rows, (std::int64_t)nc, (std::int64_t)K,
-                1.0f, X + size_t(row) * K, (std::int64_t)K,
-                sc.w_f16, (std::int64_t)K,
-                0.0f, Y + size_t(row) * N + n0, (std::int64_t)N);
-        }
+        oneapi::mkl::blas::row_major::gemm(
+            Q(), oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::trans,
+            (std::int64_t)M, (std::int64_t)nc, (std::int64_t)K,
+            1.0f, X, (std::int64_t)K,
+            sc.w_f16, (std::int64_t)K,
+            0.0f, Y + n0, (std::int64_t)N);
     }
     return true;
 }
 
-inline bool ink_xmx_linear_bf16(const uint16_t* W, int N, int K, const float* X, float* Y, int M, int tile_rows = 0) {
-    if (tile_rows <= 0) tile_rows = M;
+inline bool ink_xmx_linear_bf16(const uint16_t* W, int N, int K, const float* X, float* Y, int M) {
     if (!xmx_enabled() || M < 16) return false;
     auto& sc = xmx_scratch();
-    sc.ensure_w((size_t)std::min<int64_t>((int64_t)N * K, 8388608));
     sc.ensure_x((size_t)M * K);
     k_f32_to_f16_sg16(X, sc.x_f16, (size_t)M * K);
-    return ink_xmx_linear_bf16_packed(W, N, K, sc.x_f16, Y, M, tile_rows);
+    return ink_xmx_linear_bf16_packed(W, N, K, sc.x_f16, Y, M);
 }
 
-inline bool ink_xmx_linear_q8row(const uint8_t* W, int N, int K, const float* X, float* Y, int M, int N_total, int tile_rows = 0) {
-    if (tile_rows <= 0) tile_rows = M;
+inline bool ink_xmx_linear_q8row(const uint8_t* W, int N, int K, const float* X, float* Y, int M, int N_total) {
     if (!xmx_enabled() || M < 16) return false;
     auto& sc = xmx_scratch();
     sc.ensure_w((size_t)std::min<int64_t>((int64_t)N * K, 8388608));
@@ -503,22 +485,18 @@ inline bool ink_xmx_linear_q8row(const uint8_t* W, int N, int K, const float* X,
     for (int n0 = 0; n0 < N; n0 += n_step) {
         const int nc = std::min(n_step, N - n0);
         k_q8row_to_f16_rows_sg16(W, n0, nc, K, N_total, sc.w_f16);
-        for (int row = 0; row < M; row += tile_rows) {
-            const int rows = std::min(tile_rows, M - row);
-            oneapi::mkl::blas::row_major::gemm(
-                Q(), oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::trans,
-                (std::int64_t)rows, (std::int64_t)nc, (std::int64_t)K,
-                1.0f, sc.x_f16 + size_t(row) * K, (std::int64_t)K,
-                sc.w_f16, (std::int64_t)K,
-                0.0f, Y + size_t(row) * N + n0, (std::int64_t)N);
-        }
+        oneapi::mkl::blas::row_major::gemm(
+            Q(), oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::trans,
+            (std::int64_t)M, (std::int64_t)nc, (std::int64_t)K,
+            1.0f, sc.x_f16, (std::int64_t)K,
+            sc.w_f16, (std::int64_t)K,
+            0.0f, Y + n0, (std::int64_t)N);
     }
     return true;
 }
 
 template <int F>
-inline bool ink_xmx_linear_sk(const uint8_t* W, int N, int K, const float* X, float* Y, int M, int tile_rows = 0) {
-    if (tile_rows <= 0) tile_rows = M;
+inline bool ink_xmx_linear_sk(const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
     if (!xmx_enabled() || M < 16 || (K & 255)) return false;
     auto& sc = xmx_scratch();
     sc.ensure_w((size_t)std::min<int64_t>((int64_t)N * K, 8388608));
@@ -530,74 +508,45 @@ inline bool ink_xmx_linear_sk(const uint8_t* W, int N, int K, const float* X, fl
     for (int n0 = 0; n0 < N; n0 += n_step) {
         const int nc = std::min(n_step, N - n0);
         k_sk_to_f16_rows_sg16<F>(W, n0, nc, K, sc.w_f16);
-        for (int row = 0; row < M; row += tile_rows) {
-            const int rows = std::min(tile_rows, M - row);
-            oneapi::mkl::blas::row_major::gemm(
-                Q(), oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::trans,
-                (std::int64_t)rows, (std::int64_t)nc, (std::int64_t)K,
-                1.0f, sc.x_f16 + size_t(row) * K, (std::int64_t)K,
-                sc.w_f16, (std::int64_t)K,
-                0.0f, Y + size_t(row) * N + n0, (std::int64_t)N);
-        }
+        oneapi::mkl::blas::row_major::gemm(
+            Q(), oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::trans,
+            (std::int64_t)M, (std::int64_t)nc, (std::int64_t)K,
+            1.0f, sc.x_f16, (std::int64_t)K,
+            sc.w_f16, (std::int64_t)K,
+            0.0f, Y + n0, (std::int64_t)N);
     }
     return true;
 }
 
-// A prefill tile retains its projection shapes even when several tiles are
-// scheduled together. The weight scratch can stay live across those GEMMs.
-inline sycl::event ink_xmx_expand_expert(InkSyExpertDev expert) {
-    constexpr size_t gate_elements = 2304ul * 2304;
-    auto& scratch = xmx_scratch();
-    scratch.ensure_w(gate_elements + 2304ul * 1152);
-    if (expert.gu_code == FMT_SF4 && expert.dn_code == FMT_SF4)
-        return k_unpack_sf4_expert_panels(expert, scratch.w_f16);
-    k_dequant_moe_gu_f16_sg16(expert, scratch.w_f16);
-    return k_dequant_moe_dn_f16_sg16(expert, scratch.w_f16 + gate_elements);
-}
-
-inline sycl::event ink_xmx_moe_gate(const half* x, int n, float* projected, sycl::queue& queue = Q()) {
-    const auto& scratch = xmx_scratch();
-    return oneapi::mkl::blas::row_major::gemm(
-        queue, oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::trans,
-        (std::int64_t)n, (std::int64_t)2304, (std::int64_t)2304,
-        1.0f, x, (std::int64_t)2304, scratch.w_f16, (std::int64_t)2304,
-        0.0f, projected, (std::int64_t)2304);
-}
-
-inline void ink_xmx_moe_gate_up(InkSyExpertDev ed, const half* x, int n, half* hidden) {
-    auto& scratch = xmx_scratch();
-    scratch.ensure_moe(n);
-    ink_xmx_moe_gate(x, n, scratch.y_gu);
-    k_moe_situ_invsq_f16_sg16(ed, scratch.y_gu, n, hidden);
-}
-
-inline sycl::event ink_xmx_moe_down(const half* hidden, int n, const half* weights, float* y, sycl::queue& queue = Q()) {
-    return oneapi::mkl::blas::row_major::gemm(
-        queue, oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::trans,
-        (std::int64_t)n, (std::int64_t)2304, (std::int64_t)1152,
-        1.0f, hidden, (std::int64_t)1152, weights, (std::int64_t)1152, 0.0f, y, (std::int64_t)2304);
-}
-
 // x and y may be slices of a layer-wide packing or per-expert scratch.
 inline void ink_xmx_moe_project(InkSyExpertDev ed, const half* x, int n, float* y,
-                                 bool fuse_sf4_panels = false, bool expanded = false) {
+                                 bool fuse_sf4_panels = false) {
     auto& sc = xmx_scratch();
     sc.ensure_w(2304ul * 2304ul);
     sc.ensure_moe(n);
     half* down_weights = sc.w_f16;
     constexpr size_t gate_elements = 2304ul * 2304;
-    if (expanded) {
-        down_weights += gate_elements;
-    } else if (fuse_sf4_panels && ed.gu_code == FMT_SF4 && ed.dn_code == FMT_SF4 &&
+    if (fuse_sf4_panels && ed.gu_code == FMT_SF4 && ed.dn_code == FMT_SF4 &&
         sc.w_cap >= gate_elements + 2304ul * 1152 && reinterpret_cast<uintptr_t>(sc.w_f16) % 32 == 0) {
         k_unpack_sf4_expert_panels(ed, sc.w_f16);
         down_weights += gate_elements;
     } else {
         k_dequant_moe_gu_f16_sg16(ed, sc.w_f16);
     }
-    ink_xmx_moe_gate_up(ed, x, n, sc.h_f16);
+    oneapi::mkl::blas::row_major::gemm(
+        Q(), oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::trans,
+        (std::int64_t)n, (std::int64_t)2304, (std::int64_t)2304,
+        1.0f, x, (std::int64_t)2304,
+        sc.w_f16, (std::int64_t)2304,
+        0.0f, sc.y_gu, (std::int64_t)2304);
+    k_moe_situ_invsq_f16_sg16(ed, sc.y_gu, n, sc.h_f16);
     if (down_weights == sc.w_f16) k_dequant_moe_dn_f16_sg16(ed, sc.w_f16);
-    ink_xmx_moe_down(sc.h_f16, n, down_weights, y);
+    oneapi::mkl::blas::row_major::gemm(
+        Q(), oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::trans,
+        (std::int64_t)n, (std::int64_t)2304, (std::int64_t)1152,
+        1.0f, sc.h_f16, (std::int64_t)1152,
+        down_weights, (std::int64_t)1152,
+        0.0f, y, (std::int64_t)2304);
 }
 
 inline bool ink_xmx_moe_single(
@@ -614,9 +563,9 @@ inline bool ink_xmx_moe_single(
     return true;
 }
 #else
-inline bool ink_xmx_linear_bf16(const uint16_t*, int, int, const float*, float*, int, int = 0) { return false; }
-inline bool ink_xmx_linear_q8row(const uint8_t*, int, int, const float*, float*, int, int, int = 0) { return false; }
-template <int F> inline bool ink_xmx_linear_sk(const uint8_t*, int, int, const float*, float*, int, int = 0) { return false; }
+inline bool ink_xmx_linear_bf16(const uint16_t*, int, int, const float*, float*, int) { return false; }
+inline bool ink_xmx_linear_q8row(const uint8_t*, int, int, const float*, float*, int, int) { return false; }
+template <int F> inline bool ink_xmx_linear_sk(const uint8_t*, int, int, const float*, float*, int) { return false; }
 inline void ink_xmx_moe_project(InkSyExpertDev, const half*, int, float*, bool = false) {}
 inline bool ink_xmx_moe_single(InkSyExpertDev, const float*, const float*, const int*, int, int, float*, sycl::event* = nullptr) { return false; }
 #endif
