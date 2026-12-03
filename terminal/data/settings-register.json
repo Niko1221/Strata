@@ -5523,7 +5523,7 @@
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -5536,9 +5536,9 @@
    "since": null,
    "last_commit": "486402e1b2",
    "last_date": "2026-12-03",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "sycl/prefill",
-   "note": "[reviewed] Battlemage (SG16) builds: =1 takes the ESIMD dense GEMM (2D block loads, no SLM); off until it has run in the engine. [engine/sycl/src/prefill/xmx_dense_gemm.dp.cpp]",
+   "note": "[reviewed] Battlemage (SG16) builds: on by default (ESIMD dense GEMM, 2D block loads, no SLM, ~70 TFLOP/s on the B70); =0 takes the packed-B SLM kernel (same bits). [engine/sycl/src/prefill/xmx_dense_gemm.dp.cpp]",
    "retire_after": "",
    "retired_in": ""
   },
