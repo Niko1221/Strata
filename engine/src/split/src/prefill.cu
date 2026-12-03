@@ -13,6 +13,7 @@
 #include "env.hpp"
 #if FNX_SM75_MEMORY
 #include "cuda/reclaim_experts.cuh"
+#include <exception>
 #endif
 #include "pf_ring_plan.hpp"
 #if FNX_HIP
@@ -1379,11 +1380,11 @@ void Engine::prefill_draft(int C, int set) {
 }
 
 void Engine::prefill(const std::vector<int>& tokens, int after) {
+    if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
+    if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
 #if FNX_SM75_MEMORY
     reclaim_decode_storage();
 #endif
-    if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
-    if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
     if (pf_[0]->seq >= PF_SEQ_RESET) {
         std::fprintf(stderr, "fnx: prompt ring sequence numbers at %u: flags zeroed, numbers from 0 again\n", pf_[0]->seq);
         pf_seq_reset(0);
@@ -1874,7 +1875,18 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         for (int j = 0; j < nk; ++j)
             each([&](int, CardBuf& b, const CardW&, Pf& p) { ckc(cudaStreamWaitEvent(b.st, p.ev_rg[j], 0), "R swap"); });
     const auto t_enq = std::chrono::steady_clock::now();
+#if FNX_SM75_MEMORY
+    std::exception_ptr embed_error;
+    try {
+        between();
+    } catch (...) {
+        // Later PLE reads can fail while this pass is running. Finish and commit
+        // this pass before reporting the error so its device and host state agree.
+        embed_error = std::current_exception();
+    }
+#else
     between();
+#endif
     unsigned err = 0;
     // bounded: a copy-engine ring step waits on its flag without a timeout of its own
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
@@ -1918,6 +1930,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             else L.lo = a, L.hi = e;
         }
     }
+#endif
+#if FNX_SM75_MEMORY
+    if (embed_error) std::rethrow_exception(embed_error);
 #endif
     static const bool timing = env_flag("FNX_PF_TIMING");
     if (timing) {

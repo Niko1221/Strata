@@ -771,10 +771,10 @@ int Engine::lane_block_pages() const {
 }
 
 int Engine::add_lane() {
+    if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("add_lane: a window is not committed");
 #if FNX_SM75_MEMORY
     reclaim_decode_storage();
 #endif
-    if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("add_lane: a window is not committed");
     const size_t ring_bytes = (size_t) qsa_ring_rows() * 128 * sizeof(uint16_t);
     auto page_bytes = [](int c) { return kvp_page(c) * sizeof(uint16_t); };
     const int n = lane_block_pages();
