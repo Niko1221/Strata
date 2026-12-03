@@ -97,5 +97,8 @@
  "lg18": "Draft layer: on.",
  "lg19": "Draft layer: off. This card’s link moves {0} GB/s, which is too little for a gain.",
  "lg20": "Draft layer: off.",
- "lg21": "Auto (on when it pays)"
+ "lg21": "Auto (on when it pays)",
+ "lg22": "Expert skip",
+ "lg23": "Faster answers with a small cost in accuracy. Off (the default) gives the exact answers. Medium lets the engine skip the experts that matter least for each word it writes: about 1 word in 60 differs. Applies the next time the model loads.",
+ "lg24": "Custom (set in the run config)"
 }

@@ -97,5 +97,8 @@
  "lg18": "Camada de rascunho: ligada.",
  "lg19": "Camada de rascunho: desligada. O enlace desta placa move {0} GB/s, o que é pouco para ter ganho.",
  "lg20": "Camada de rascunho: desligada.",
- "lg21": "Auto (ligada quando compensa)"
+ "lg21": "Auto (ligada quando compensa)",
+ "lg22": "Saltar especialistas",
+ "lg23": "Respostas mais rápidas, com uma pequena perda de precisão. Desativado (o padrão) dá as respostas exatas. Médio deixa o motor saltar os especialistas que menos contam para cada palavra que escreve: cerca de 1 palavra em 60 muda. Aplica-se na próxima vez que o modelo for carregado.",
+ "lg24": "Personalizado (definido na configuração de execução)"
 }

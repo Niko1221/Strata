@@ -97,5 +97,8 @@
  "lg18": "Entwurfsebene: ein.",
  "lg19": "Entwurfsebene: aus. Die Anbindung dieser Karte schafft {0} GB/s, das ist zu wenig für einen Gewinn.",
  "lg20": "Entwurfsebene: aus.",
- "lg21": "Auto (ein, wenn es sich lohnt)"
+ "lg21": "Auto (ein, wenn es sich lohnt)",
+ "lg22": "Experten überspringen",
+ "lg23": "Schnellere Antworten bei leicht geringerer Genauigkeit. Aus (Standard) liefert die exakten Antworten. Mittel lässt die Engine für jedes geschriebene Wort die unwichtigsten Experten weg: etwa 1 Wort von 60 weicht ab. Gilt beim nächsten Laden des Modells.",
+ "lg24": "Benutzerdefiniert (in der Startkonfiguration gesetzt)"
 }

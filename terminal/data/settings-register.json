@@ -70140,10 +70140,11 @@
    "family": "ling-3.2-air",
    "status": "opt-in",
    "default": "",
-   "note": "Ling-3.2-Air expert skip: medium = the engine's --skip-tau 0.05, faster (about +9 to 10 % on a 3090) and slightly less exact (about 1 word in 60 differs); offered only for an NVIDIA card of the 24 GB class (3090, 4090) on Linux when the plan streams experts (tier B or C); off unless asked; written into the saved run config as `--skip-tau 0.05` only when on",
+   "note": "Ling-3.2-Air expert skip: medium = the engine's --skip-tau 0.05, faster (about +9 to 10 % on a 3090) and slightly less exact (about 1 word in 60 differs); offered only for an NVIDIA card of the 24 GB class (3090, 4090) on Linux when the plan streams experts (tier B or C); off unless asked; written into the saved run config as `--skip-tau 0.05` only when on; the desktop app's Ling panel (Models page and the model's settings) has the same choice, Expert skip Off / Medium, and writes the same pair (also on Windows; the Terminal's own offer stays as measured)",
    "where": {
     "terminal/strata_cli/launch/cmd.py": "\"--expert-skip\"",
-    "terminal/strata_control/ling32_fit.py": "Faster, slightly less exact"
+    "terminal/strata_control/ling32_fit.py": "Faster, slightly less exact",
+    "app/host/server/ling32.mjs": "--skip-tau"
    }
   },
   {

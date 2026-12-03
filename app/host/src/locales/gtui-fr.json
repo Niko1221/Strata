@@ -97,5 +97,8 @@
  "lg18": "Couche d’ébauche : activée.",
  "lg19": "Couche d’ébauche : désactivée. La liaison de cette carte débite {0} Go/s, ce qui est trop peu pour un gain.",
  "lg20": "Couche d’ébauche : désactivée.",
- "lg21": "Auto (activée quand elle sert)"
+ "lg21": "Auto (activée quand elle sert)",
+ "lg22": "Saut d’experts",
+ "lg23": "Des réponses plus rapides, au prix d’une légère perte de précision. Désactivé (par défaut) donne les réponses exactes. Moyen laisse le moteur ignorer, pour chaque mot qu’il écrit, les experts qui comptent le moins : environ 1 mot sur 60 diffère. S’applique au prochain chargement du modèle.",
+ "lg24": "Personnalisé (défini dans la configuration de lancement)"
 }
