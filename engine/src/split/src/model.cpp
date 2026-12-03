@@ -1646,7 +1646,11 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
                           how == Load::HOLD || !resident.empty());
             } catch (const std::exception& e) {
                 errs[c] = e.what();
+#if FNX_SM75_MEMORY
                 st.abort("card " + std::to_string(c) + ": " + errs[c]);   // wake consumers with the original error
+#else
+                st.abort("card " + std::to_string(c) + " failed");   // the other cards wait on groups no one gives back
+#endif
             }
         });
     for (auto& t : th) t.join();
