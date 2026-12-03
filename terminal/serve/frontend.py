@@ -1813,7 +1813,10 @@ def ends_in_a_quote(parser) -> bool:
     quote = line[-1]
     if len(line) - len(line.rstrip(quote)) != 1:
         return False                                          # ``` or "" is no opening quote
-    return line.count(quote) % 2 == 1
+    if line.count(quote) % 2 != 1:
+        return False
+    # an OPENING quote follows a space or an opener; the quote that closes a word ("it's called 'strata'") does not
+    return len(line) == 1 or line[-2] in " \t([{<:/\u300c\u300e\uff08"
 
 
 class OutputParser:
@@ -1898,6 +1901,7 @@ class OutputParser:
         self.stray_think = 0         # ... and the strays of that kind dropped from the answer
         self.refused = 0             # declared calls kept as reasoning text (quoted, or the turn was cut)
         self.fence, self.line, self.ticks = "", "", 0
+        self.fence_inherited = False   # the fence is the thinking's, still open where the answer began
         self._prev_blank = self._indented = False   # #4703: the line before was blank / this is inside an indented (4-space) code block
         # recover (on in the server since 0.2.8, off for a bare OutputParser; the config's "tool_call_recovery": false turns it off): a declared tool's call written next to the template's
         # form is the call - `<parameter=NAME>` as the opener, JSON inside <tool_call>, a bare <function=NAME> at the
@@ -2099,9 +2103,9 @@ class OutputParser:
                     # ``` example inside a ```` file stays inside it
                     run = len(s) - len(s.lstrip(self.fence[0]))
                     if run >= len(self.fence):
-                        self.fence = ""
+                        self.fence, self.fence_inherited = "", False
                 elif s[:3] in ("```", "~~~") and (s[0] * 3) not in s[3:]:
-                    self.fence = s[0] * (len(s) - len(s.lstrip(s[0])))
+                    self.fence, self.fence_inherited = s[0] * (len(s) - len(s.lstrip(s[0]))), False
                 elif not s:
                     self.ticks = 0
                 elif self.ticks % 2:
@@ -2142,20 +2146,25 @@ class OutputParser:
         return (self._prev_blank or self._indented) and self.line.startswith(("    ", "\t"))
 
     def _snap(self) -> tuple:
-        return (self.fence, self.line, self.ticks, self._prev_blank, self._indented)
+        return (self.fence, self.line, self.ticks, self._prev_blank, self._indented, self.fence_inherited)
 
     def _restore(self, snap: tuple) -> None:
-        self.fence, self.line, self.ticks, self._prev_blank, self._indented = snap
+        self.fence, self.line, self.ticks, self._prev_blank, self._indented, self.fence_inherited = snap
 
     def _reset_track(self, keep_fence: bool = False) -> None:
-        """Forget the current line and the open spans; `keep_fence`: the fence the text is inside still holds."""
+        """Forget the current line and the open spans; `keep_fence`: the fence the text is inside still holds, so the
+        answer's fence lines pair up as the model wrote them. Such a fence is the thinking's: it never hides a call."""
         self.fence = self.fence if keep_fence else ""
+        self.fence_inherited = bool(self.fence)
         self.line, self.ticks = "", 0
         self._prev_blank = self._indented = False
 
     def _in_code(self) -> bool:
-        """The text so far leaves the next character inside a code fence, inline code or an indented code block."""
-        return bool(self.fence) or (self.ticks + self.line.count("`")) % 2 == 1 or self._in_indented_block()
+        """The text so far leaves the next character inside a code fence, inline code or an indented code block. A fence
+        the thinking left open does not count: that one pairs the answer's fence lines, and a call after it is the
+        model's own."""
+        return (bool(self.fence) and not self.fence_inherited) or (self.ticks + self.line.count("`")) % 2 == 1 \
+            or self._in_indented_block()
 
     def _quoted_think_end(self, i: int) -> bool | None:
         """#537: the `</think>` at self.buf[i] is the model quoting the tag while it thinks, not the end of the

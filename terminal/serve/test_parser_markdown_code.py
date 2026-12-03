@@ -1,7 +1,8 @@
 """#4702 and #4703: a call quoted in a Markdown code form is text, not a call.  A four-backtick fence is closed only by a fence of
 at least four backticks (an inner ``` block stays inside it), and an indented (4-space) code block after a blank line is a quote.
 A call the model writes plainly, or indents inside a paragraph, is still a call.
-A code fence the thinking ends inside still holds the answer, so the answer's fence lines pair up as the model wrote them.
+A code fence the thinking ends inside still pairs the answer's fence lines, but it does not turn a call the model writes in
+its answer into text.
 
     python -m unittest serve.test_parser_markdown_code
 """
@@ -87,6 +88,13 @@ class MarkdownCode(unittest.TestCase):
         for calls, answer in self.each(text, thinking=True):
             self.assertEqual(calls, [("read", {"path": "a.txt"})])
             self.assertNotIn(qwen("read", path="a.txt"), answer)
+
+    def test_a_call_after_a_fence_the_thinking_left_open_is_a_call(self):
+        # the thinking left a fence open and the answer never closes it: that fence pairs fence lines, but it does not
+        # hide a call the model wrote in its answer
+        text = "Let me sketch:\n```python\nx = 1\n" + END + "\nSure, running bash now:\n" + qwen("read", path="a.txt")
+        for calls, _ in self.each(text, thinking=True):
+            self.assertEqual(calls, [("read", {"path": "a.txt"})])
 
     def test_a_call_inside_a_fence_the_thinking_opened_stays_text(self):
         # and a call written inside that block is still an example
