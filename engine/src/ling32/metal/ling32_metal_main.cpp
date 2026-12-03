@@ -504,8 +504,11 @@ struct Engine {
         void add(const std::string& kernel, std::vector<mtl::Arg> args, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t tgx) {
             static const std::string skip = std::getenv("L32_SKIP_DISP") ? std::getenv("L32_SKIP_DISP") : "";   // TIMING EXPERIMENT ONLY (results are wrong): ",name1,name2," drops these dispatches from the tape
             if (!skip.empty() && skip.find("," + kernel + ",") != std::string::npos) { nb_next = false; return; }
+            static const int cnw = std::getenv("L32_CNW") ? std::atoi(std::getenv("L32_CNW")) : 1;   // the combine / add + norm kernels of decode and verify rows (up to 4 rows) run with 1024 threads per row instead of 256 (bit-identical result, shorter load chain: 1-row step -5.1 %); env L32_CNW=0 turns it off (1 both, 2 add only, 3 combine only)
+            std::string kname = kernel;
+            if (cnw && gx <= 4 && ((kernel == "add_rmsnorm" && cnw != 3) || (kernel == "moe_combine_norm" && cnw != 2))) { kname += "_w"; tgx = 1024; }
             mtl::Dispatch d;
-            d.p = &E.P(kernel);
+            d.p = &E.P(kname);
             d.args = std::move(args);
             d.grid[0] = gx; d.grid[1] = gy; d.grid[2] = gz;
             d.tg[0] = tgx;
