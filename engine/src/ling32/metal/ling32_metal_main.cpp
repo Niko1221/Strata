@@ -309,9 +309,10 @@ struct Engine {
     Cfg c;
     int lib = -1;
     int D, C, Nmax, max_ctx;
+    int moe_tb = 64;   // experts with at least this many rows: full tiles of this size on the big kernels (0: off)
     int moe_g = 2;   // tiles of one expert per threadgroup (they share the decoded weights)
     int moe_mm_min = 0, moe_tm = 16;   // N >= moe_mm_min: routed experts grouped by expert on the matrix unit
-    mtl::Buffer m_srt, m_pos, m_rowexp, m_tiles, m_meta, m_xh, m_xl, m_gu, m_ah, m_al, m_ye;
+    mtl::Buffer m_srt, m_pos, m_rowexp, m_tiles, m_tiles2, m_meta, m_xh, m_xl, m_gu, m_ah, m_al, m_ye;
     int mm_min = 0, mm_terms = 2;   // N >= mm_min: dense S_K matrices on the neural-accelerator matmul (0 = never)
     mtl::Buffer xh, xl, mpart, trace, mtp_arena;
     std::map<const void*, std::vector<size_t>> lbeg;   // build(): per tape, the index of the first dispatch of every layer (the profile of single layers)
@@ -320,6 +321,9 @@ struct Engine {
     bool mla_mmah = true;  // decode / verify attention on simdgroup matrices (8 heads per product)
     int mla_kch = 256;     // keys per split of that kernel
     bool mla_ht4 = false;  // prefill attention with 4 heads per threadgroup (measured 2.5 times slower than one head: off)
+    bool mtp_grouped = true;   // the MTP layer's experts grouped on the matrix unit in the prefill chunks
+    bool mla_dmpp = false;  // decode attention above mla_thr on the matrix unit with all 32 heads per block (mla_attn_mpps): measured +2.6 %% at 16K (noisy), equal at 32K: off
+    int mla_kcm = 256;     // keys per split of that kernel (a multiple of 128)
     int mla_thr = 8192;    // contexts (position of the first row) from which the matrix-unit decode attention is used
     float route_tol = 2e-5f;   // batches: tokens with a router near tie below this get exact logits
     bool f32_mm = true;    // that GEMV on fp32 simdgroup matrices
@@ -337,6 +341,11 @@ struct Engine {
     std::vector<mtl::Buffer> cacheh;    // the same rows as halves: hi rows then lo rows, row stride 576 (the matrix-unit prefill attention)
     mtl::Buffer qhb, qlb;               // query halves of a chunk
     bool mla_mpp = true;                // prefill attention on the matrix unit (hi / lo halves)
+    bool mla_exp = true;                // expanded-form MLA prefill attention (per-head keys / values projected once per chunk) while pos0 + N <= exp_cap
+    int exp_cap_opt = 32768;            // keys the expanded workspace holds (the workspace is 4 planes of [H][cap][128] halves)
+    int exp_cap = 0;                    // the effective cap (0: the expanded form is off)
+    mtl::Buffer ex_kh, ex_kl, ex_vh, ex_vl, qeh, qel;
+    std::map<size_t, std::pair<mtl::Buffer, mtl::Buffer>> exp_w;   // fp16 x 256 copies of wk_b / wv_b, by the arena offset of wk_b
     size_t cache_rows() const { return size_t((max_ctx + 64 + 7) / 8 * 8); }
     std::vector<size_t> s_off, h_off;   // per layer state offsets
     Ref posr{nullptr, 0};               // MLA position buffer override (the MTP layer uses its own); null: `pos`
@@ -348,6 +357,10 @@ struct Engine {
     mtl::Buffer S_pool, hist_pool, S_ck, hist_ck;
     size_t S_sz = 0, hist_sz = 0;
     int pos_ = 0, ckpt_pos_ = 0;
+    // pictures (forward_mm): the rope table of a call with M-RoPE positions / a rope delta (rows pos_ .. pos_ + N - 1, same layout as `rope`), the picture rows and their flags.  mm_mode (set for the
+    // duration of one call, part of the tape key): bit 0 = the MLA layers read mm_rope, bit 1 = the picture rows replace the embeddings.  0 = the plain engine, nothing here is touched.
+    mtl::Buffer mm_rope, mm_emb, mm_flag;
+    int mm_mode = 0, rope_delta_ = 0;
     bool capture_layers = false, capture_all = false;
     mtl::Buffer cap;
     std::map<std::pair<int, int>, std::vector<mtl::Dispatch>> tapes;
@@ -366,6 +379,10 @@ struct Engine {
                  c.H * c.hd, c.kv_lora, c.nope, c.rope, c.vhead);
         s += fmt("#define L32_E %d\n#define L32_TOPK %d\n#define L32_I %d\n#define L32_NGROUP %d\n#define L32_TOPKG %d\n", c.n_exp, c.top_k, c.I_moe, c.n_group, c.topk_group);
         s += fmt("#define L32_EPS %.9ef\n#define L32_KDA_LB %.9ef\n#define L32_SCALE %.9ef\n", c.eps, c.kda_lower_bound, c.routed_scale);
+        if (const char* tm = std::getenv("L32_COMB_PROBE")) s += fmt("#define COMB_PROBE %d\n", std::atoi(tm));   // timing probe of moe_combine_norm / add_rmsnorm (wrong results)
+        if (const char* tm = std::getenv("L32_ROUTE_PROBE")) s += fmt("#define ROUTE_PROBE %d\n", std::atoi(tm));   // timing probe of the router kernel (wrong results)
+        if (const char* tm = std::getenv("L32_MPP_TS")) s += fmt("#define MLA_MPP_TS %d\n", std::atoi(tm));   // experiments: fp16 products of the prefill attention (scores / values)
+        if (const char* tm = std::getenv("L32_MPP_TP")) s += fmt("#define MLA_MPP_TP %d\n", std::atoi(tm));
         if (const char* kb = std::getenv("L32_MPP_KB")) s += fmt("#define MLA_MPP_KB %d\n", std::atoi(kb));   // keys per block of the matrix-unit prefill attention (experiments)
         return s;
     }
@@ -395,7 +412,7 @@ struct Engine {
             const size_t Pm = N * c.top_k, rowsm = Pm + size_t(c.n_exp) * 32;
             m_pos = cx.alloc(Pm * 4);
             if (moe_mm_min > 0) {
-                m_srt = cx.alloc(rowsm * 4); m_rowexp = cx.alloc(rowsm * 4); m_tiles = cx.alloc((Pm / 16 + c.n_exp + 8) * 8); m_meta = cx.alloc(256);
+                m_srt = cx.alloc(rowsm * 4); m_rowexp = cx.alloc(rowsm * 4); m_tiles = cx.alloc((Pm / 16 + c.n_exp + 8) * 8); m_tiles2 = cx.alloc((Pm / 16 + c.n_exp + 8) * 8); m_meta = cx.alloc(256);
                 m_xh = cx.alloc(rowsm * D * 2); m_xl = cx.alloc(rowsm * D * 2); m_gu = cx.alloc(rowsm * 2 * c.I_moe * 4);
                 m_ah = cx.alloc(rowsm * c.I_moe * 2); m_al = cx.alloc(rowsm * c.I_moe * 2); m_ye = cx.alloc(rowsm * D * 4);
             }
@@ -403,7 +420,7 @@ struct Engine {
         const size_t kscr_per = 3 * 8 * c.hd + 2 * 8 * 8 + 8 + c.hd;
         kscr = cx.alloc(((N + 7) / 8) * c.H * kscr_per * 4);
         layer_out = cx.alloc(size_t(c.n_layers) * D * 4);
-        if (mla_kc > 0) mpart = cx.alloc(size_t(16) * c.H * ((max_ctx + std::min(mla_kc, mla_kch) - 1) / std::min(mla_kc, mla_kch)) * (c.kv_lora + 2) * 4);
+        if (mla_kc > 0) mpart = cx.alloc(size_t(16) * c.H * ((max_ctx + std::min({mla_kc, mla_kch, mla_kcm}) - 1) / std::min({mla_kc, mla_kch, mla_kcm})) * (c.kv_lora + 2) * 4);
         // RoPE table [pos][rope/2] (cos, sin), angles in double like the CUDA kernel's
         rope = cx.alloc(size_t(max_ctx) * (c.rope / 2) * 8);
         {
@@ -427,6 +444,15 @@ struct Engine {
         s_off.assign(c.n_layers, 0); h_off.assign(c.n_layers, 0);
         cache.assign(c.n_layers, mtl::Buffer{});
         cacheh.assign(c.n_layers, mtl::Buffer{});
+        exp_cap = 0;
+        if (mla_exp && mla_mpp && c.H == 32 && c.nope == 128 && c.vhead == 128 && c.rope == 64 && c.kv_lora == 512) {
+            exp_cap = std::min(exp_cap_opt, int(cache_rows()) - 64) / 64 * 64;   // the projection reads cache rows up to cap + 63
+            if (exp_cap >= 128) {
+                const size_t pl = size_t(c.H) * size_t(exp_cap) * 128 * 2, NR = (size_t(N) + 63) / 64 * 64;
+                ex_kh = cx.alloc(pl); ex_kl = cx.alloc(pl); ex_vh = cx.alloc(pl); ex_vl = cx.alloc(pl);
+                qeh = cx.alloc(size_t(c.H) * NR * (c.nope + c.rope) * 2); qel = cx.alloc(size_t(c.H) * NR * (c.nope + c.rope) * 2);
+            } else exp_cap = 0;
+        }
         if (mla_mpp) { qhb = cx.alloc(size_t(N) * c.H * c.mla_latent_vals() * 2); qlb = cx.alloc(size_t(N) * c.H * c.mla_latent_vals() * 2); }
         int k = 0;
         for (int il = 0; il < c.n_layers; ++il) {
@@ -440,13 +466,14 @@ struct Engine {
     void warm(bool with_mtp) {
         std::vector<std::string> names = {"gemv_f32", "rmsnorm", "embed_s8k", "fwht128_rows", "swiglu_k", "kda_step_fused", "kda_prep", "kda_hist", "kda_chunk_pre", "kda_chunk_seq", "mla_prep_cache", "mla_prep_q",
                                           "mla_qabs", "mla_attn_mma", "mla_attn_part2", "mla_attn_part4", "mla_attn_combine", "mla_out2", "alflb_route2", "moe_gu", "moe_act", "moe_dn", "moe_combine_norm", "add_rmsnorm", "copy_u32",
-                                          "x_to_half", "moe_plan", "moe_gather", "moe_act_rows", "gemv_f32_nt", "gemv_f32_mm", "mla_q_halves", "mla_attn_mpp", "alflb_route2x", "mla_attn_mmah", "mla_attn_mma4", "kda_chunk_seq", "kda_chunk_seq_mma"};
+                                          "x_to_half", "moe_plan", "moe_gather", "moe_act_rows", "gemv_f32_nt", "gemv_f32_mm", "mla_q_halves", "mla_attn_mpp", "mla_attn_mpps", "mla_q_halves_e", "mla_proj_kv", "mla_attn_exp", "bf16_to_f16s", "alflb_route2x", "mla_attn_mmah", "mla_attn_mma4", "kda_chunk_seq", "kda_chunk_seq_mma", "embed_override"};
         for (int code : {4, 5, 6, 8}) {
             for (int nt : {1, 4, 16}) names.push_back(fmt("gemv_sk_%d_%d", code, nt));
             names.push_back(fmt("mm_dense_%d_2", code));
             names.push_back(fmt("mm_dense_%d_2_128", code));
         }
         for (int tm : {16, 32}) { names.push_back(fmt("moe_mm_gu_%d_2", tm)); names.push_back(fmt("moe_mm_dn_%d_2", tm)); }
+        names.push_back("moe_mm_gu_big_2"); names.push_back("moe_mm_dn_big_2");
         if (with_mtp) for (const char* n : {"gemv_sk_2_1", "gemv_sk_3_1", "mtp_cat", "argmax_rows", "topc_stage1", "topc_pick", "kda_rollback_s", "kda_rollback_h"}) names.push_back(n);
         const double t0 = now_s();
         for (auto& n : names) P(n);
@@ -456,6 +483,7 @@ struct Engine {
         std::memset(S_pool.ptr, 0, S_pool.bytes);
         std::memset(hist_pool.ptr, 0, hist_pool.bytes);
         pos_ = 0;
+        rope_delta_ = 0;
     }
     void checkpoint() {
         std::memcpy(S_ck.ptr, S_pool.ptr, S_pool.bytes);
@@ -474,6 +502,8 @@ struct Engine {
         Engine& E;
         bool nb_next = false;   // the next dispatch needs no barrier before it (independent of everything since the last barrier)
         void add(const std::string& kernel, std::vector<mtl::Arg> args, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t tgx) {
+            static const std::string skip = std::getenv("L32_SKIP_DISP") ? std::getenv("L32_SKIP_DISP") : "";   // TIMING EXPERIMENT ONLY (results are wrong): ",name1,name2," drops these dispatches from the tape
+            if (!skip.empty() && skip.find("," + kernel + ",") != std::string::npos) { nb_next = false; return; }
             mtl::Dispatch d;
             d.p = &E.P(kernel);
             d.args = std::move(args);
@@ -543,18 +573,35 @@ struct Engine {
         }
         gemv(t, K.o, R(ko), N, R(dlt), D, false);
     }
+    // the bf16 projection weights of one MLA layer as fp16 x 256 (exact), once
+    void convert_mla_exp(const MlaW& M) {
+        if (exp_cap <= 0 || exp_w.count(M.wk_b)) return;
+        const size_t n = size_t(c.H) * 128 * c.kv_lora;
+        auto& pr = exp_w[M.wk_b];
+        pr.first = cx.alloc(n * 2); pr.second = cx.alloc(n * 2);
+        std::vector<mtl::Dispatch> ds;
+        Tape t{ds, *this};
+        t.add("bf16_to_f16s", {B(ar(M.wk_b)), B(R(pr.first)), I(int(n))}, uint32_t((n + 255) / 256), 1, 1, 256);
+        t.add("bf16_to_f16s", {B(ar(M.wv_b)), B(R(pr.second)), I(int(n))}, uint32_t((n + 255) / 256), 1, 1, 256);
+        cx.run_graph(ds);
+    }
     void mla_block(Tape& t, const MlaW& M, const mtl::Buffer& cacheb, const mtl::Buffer& cachehb, int N) {
         const int H = c.H, W = c.mla_latent_vals();
+        const bool use_exp = exp_cap > 0 && N >= 32 && N > 16;
+        if (use_exp) convert_mla_exp(M);
+        const int absmin = use_exp ? exp_cap : -1;   // the absorbed kernels exit when pos0 + N <= absmin (the expanded ones handle that regime)
+        const Ref posref = posr.b ? posr : R(pos);
         gemv(t, M.q, R(h), N, R(q), c.mla_q_dim(), false);
         NB(t, N);
         gemv(t, M.kva, R(h), N, R(ckv), W, false);
         NB(t, N);
         gemv_f32(t, M.g_proj, H, D, R(h), N, R(gate));
-        t.add("mla_prep_cache", {B(R(ckv)), B(ar(M.kva_ln)), B(R(cacheb)), B(R(rope)), B(posr.b ? posr : R(pos)), I(W), B(R(cachehb, 0)), B(R(cachehb, cache_rows() * W * 2))}, N, 1, 1, 256);
+        const mtl::Buffer& rope_tab = (mm_mode & 1) ? mm_rope : rope;   // pictures: the table of this call (M-RoPE positions / rope delta), same layout and kernels
+        t.add("mla_prep_cache", {B(R(ckv)), B(ar(M.kva_ln)), B(R(cacheb)), B(R(rope_tab)), B(posr.b ? posr : R(pos)), I(W), B(R(cachehb, 0)), B(R(cachehb, cache_rows() * W * 2))}, N, 1, 1, 256);
         NB(t, N);
-        t.add("mla_prep_q", {B(R(q)), B(R(rope)), B(posr.b ? posr : R(pos))}, N, H, 1, 32);
+        t.add("mla_prep_q", {B(R(q)), B(R(rope_tab)), B(posr.b ? posr : R(pos))}, N, H, 1, 32);
         NB(t, N);
-        t.add("mla_qabs", {B(R(q)), B(ar(M.wk_b)), B(R(qabs))}, N * H, c.kv_lora / 128, 1, 128);
+        t.add("mla_qabs", {B(R(q)), B(ar(M.wk_b)), B(R(qabs)), B(posref), I(absmin), I(N)}, N * H, c.kv_lora / 128, 1, 128);
         if (N <= 16 && mla_kc > 0) {   // decode / verify: split-K over the keys (32 heads alone would leave the GPU idle)
             const float asc = 1.0f / std::sqrt(float(c.nope + c.rope));
             const bool use_mmah = mla_mmah && H % 8 == 0 && H % 4 == 0 && max_ctx > mla_thr;   // long contexts only: the latency of one split block (about 160 us) loses to part4 below about 8K
@@ -564,19 +611,31 @@ struct Engine {
             if (H % 4 == 0) t.add("mla_attn_part4", {B(R(qabs)), B(R(q)), B(R(cacheb)), B(posr.b ? posr : R(pos)), B(R(mpart)), Fl(asc), I(S), I(mla_kc), I(0), I(hi4)}, N, H / 4, S, 256);
             else t.add("mla_attn_part2", {B(R(qabs)), B(R(q)), B(R(cacheb)), B(posr.b ? posr : R(pos)), B(R(mpart)), Fl(asc), I(S), I(mla_kc)}, N, H, S, 256);
             t.add("mla_attn_combine", {B(R(mpart)), B(R(ctx)), I(S), B(posr.b ? posr : R(pos)), I(0), I(hi4), I(mla_kc)}, N * H, 1, 1, 256);
-            if (use_mmah) {   // pos0 >= mla_thr: 8 heads per matrix product, a cache tile is read for 8 heads
+            if (use_mmah && mla_dmpp && mla_mpp && H == 32 && qhb.handle) {   // pos0 >= mla_thr: split-K on the matrix unit, one block per token and split with ALL 32 heads: every cache row is read once
+                const int S3 = (max_ctx + mla_kcm - 1) / mla_kcm;
+                t.add("mla_q_halves", {B(R(qabs)), B(R(q)), B(R(qhb)), B(R(qlb)), B(posref), I(-1), I(N)}, N * H, 1, 1, 64);
+                t.add("mla_attn_mpps", {B(R(qhb)), B(R(qlb)), B(R(cachehb, 0)), B(R(cachehb, cache_rows() * W * 2)), B(posr.b ? posr : R(pos)), B(R(mpart)), Fl(asc), I(S3), I(mla_kcm), I(mla_thr)}, N, S3, 1, 256);
+                t.add("mla_attn_combine", {B(R(mpart)), B(R(ctx)), I(S3), B(posr.b ? posr : R(pos)), I(mla_thr), I(INF), I(mla_kcm)}, N * H, 1, 1, 256);
+            } else if (use_mmah) {   // pos0 >= mla_thr: 8 heads per matrix product, a cache tile is read for 8 heads
                 const int S2 = (max_ctx + mla_kch - 1) / mla_kch;
                 t.add("mla_attn_mmah", {B(R(qabs)), B(R(q)), B(R(cacheb)), B(posr.b ? posr : R(pos)), B(R(mpart)), Fl(asc), I(S2), I(mla_kch), I(mla_thr), I(INF)}, N, H / 8, S2, 128);
                 t.add("mla_attn_combine", {B(R(mpart)), B(R(ctx)), I(S2), B(posr.b ? posr : R(pos)), I(mla_thr), I(INF), I(mla_kch)}, N * H, 1, 1, 256);
             }
         } else {
+            if (use_exp) {   // expanded form (pos0 + N <= exp_cap): per-head keys / values from the latent cache, attention with 192-deep scores and a 128-wide value
+                const auto& pr = exp_w.at(M.wk_b);
+                const int NR = (N + 63) / 64 * 64;
+                t.add("mla_q_halves_e", {B(R(q)), B(R(qeh)), B(R(qel)), I(NR), B(posref), I(exp_cap), I(N)}, N * H, 1, 1, 64);
+                t.add("mla_proj_kv", {B(R(cachehb, 0)), B(R(cachehb, cache_rows() * W * 2)), B(R(pr.first)), B(R(pr.second)), B(R(ex_kh)), B(R(ex_kl)), B(R(ex_vh)), B(R(ex_vl)), B(posref), I(N), I(exp_cap)}, uint32_t(exp_cap / 64), H, 2, 128);
+                t.add("mla_attn_exp", {B(R(qeh)), B(R(qel)), B(R(ex_kh)), B(R(ex_kl)), B(R(ex_vh)), B(R(ex_vl)), B(R(cachehb, 0)), B(R(cachehb, cache_rows() * W * 2)), B(posref), B(R(gate)), B(R(av)), Fl(1.0f / std::sqrt(float(c.nope + c.rope))), I(N), I(NR), I(exp_cap)}, uint32_t((N + 63) / 64), H, 1, 256);
+            }
             if (mla_mpp && H == 32 && qhb.handle) {   // matrix unit: one threadgroup per token, 32 heads x 64 keys per product, halves hi / lo
-                t.add("mla_q_halves", {B(R(qabs)), B(R(q)), B(R(qhb)), B(R(qlb))}, N * H, 1, 1, 64);
-                t.add("mla_attn_mpp", {B(R(qhb)), B(R(qlb)), B(R(cachehb, 0)), B(R(cachehb, cache_rows() * W * 2)), B(posr.b ? posr : R(pos)), B(R(ctx)), Fl(1.0f / std::sqrt(float(c.nope + c.rope)))}, N, 1, 1, 256);
+                t.add("mla_q_halves", {B(R(qabs)), B(R(q)), B(R(qhb)), B(R(qlb)), B(posref), I(absmin), I(N)}, N * H, 1, 1, 64);
+                t.add("mla_attn_mpp", {B(R(qhb)), B(R(qlb)), B(R(cachehb, 0)), B(R(cachehb, cache_rows() * W * 2)), B(posref), B(R(ctx)), Fl(1.0f / std::sqrt(float(c.nope + c.rope))), I(absmin), I(N)}, N, 1, 1, 256);
             } else if (mla_ht4 && H % 4 == 0) t.add("mla_attn_mma4", {B(R(qabs)), B(R(q)), B(R(cacheb)), B(posr.b ? posr : R(pos)), B(R(ctx)), Fl(1.0f / std::sqrt(float(c.nope + c.rope))), I(N)}, (N + 7) / 8, H / 4, 1, 256);
             else t.add("mla_attn_mma", {B(R(qabs)), B(R(q)), B(R(cacheb)), B(posr.b ? posr : R(pos)), B(R(ctx)), Fl(1.0f / std::sqrt(float(c.nope + c.rope))), I(N)}, (N + 7) / 8, H, 1, 128);
         }
-        t.add("mla_out2", {B(R(ctx)), B(ar(M.wv_b)), B(R(gate)), B(R(av))}, N, H, 4, 128);
+        t.add("mla_out2", {B(R(ctx)), B(ar(M.wv_b)), B(R(gate)), B(R(av)), B(posref), I(absmin), I(N)}, N, H, 4, 128);
         gemv(t, M.dense, R(av), N, R(dlt), D, false);
     }
     void dense_ffn(Tape& t, int il, int N) {
@@ -620,10 +679,13 @@ struct Engine {
         const bool last = !has_next;
         if (allow_grouped && moe_mm_min > 0 && N >= moe_mm_min) {   // the pairs grouped by expert, tiles of moe_tm rows on the matrix unit
             const std::string sfx = fmt("%d_%d", moe_tm, mm_terms >= 2 ? 2 : 1);
-            t.add("moe_plan", {B(R(ridx)), I(P), I(moe_tm), B(R(m_srt)), B(R(m_pos)), B(R(m_rowexp)), B(R(m_tiles)), B(R(m_meta)), I(2 * c.I_moe / 64), I(D / 64), I(moe_g)}, 1, 1, 1, 512);
+            t.add("moe_plan", {B(R(ridx)), I(P), I(moe_tm), B(R(m_srt)), B(R(m_pos)), B(R(m_rowexp)), B(R(m_tiles)), B(R(m_meta)), I(2 * c.I_moe / 64), I(D / 64), I(moe_g), B(R(m_tiles2)), I(moe_tb)}, 1, 1, 1, 512);
             t.add_ind("moe_gather", {B(R(fa)), B(R(m_srt)), B(R(m_xh)), B(R(m_xl))}, R(m_meta, 9 * 4), 256);
+            const std::string sfxb = mm_terms >= 2 ? "2" : "1";
+            if (moe_tb > 0) t.add_ind("moe_mm_gu_big_" + sfxb, {B(R(sec4b)), B(R(descb)), B(R(m_xh)), B(R(m_xl)), B(R(m_gu)), B(R(m_tiles2)), I(base)}, R(m_meta, 14 * 4), 128);
             t.add_ind("moe_mm_gu_" + sfx, {B(R(sec4b)), B(R(descb)), B(R(m_xh)), B(R(m_xl)), B(R(m_gu)), B(R(m_tiles)), I(base)}, R(m_meta, 3 * 4), 128);
             t.add_ind("moe_act_rows", {B(R(sec4b)), B(R(descb)), B(R(m_rowexp)), B(R(m_srt)), B(R(m_gu)), B(R(m_ah)), B(R(m_al)), I(base), Fl(limR)}, R(m_meta, 9 * 4), (c.I_moe / 128) * 32);
+            if (moe_tb > 0) t.add_ind("moe_mm_dn_big_" + sfxb, {B(R(sec4b)), B(R(descb)), B(R(m_ah)), B(R(m_al)), B(R(m_ye)), B(R(m_tiles2)), I(base)}, R(m_meta, 17 * 4), 128);
             t.add_ind("moe_mm_dn_" + sfx, {B(R(sec4b)), B(R(descb)), B(R(m_ah)), B(R(m_al)), B(R(m_ye)), B(R(m_tiles)), I(base)}, R(m_meta, 6 * 4), 128);
             t.add("moe_combine_norm", {B(R(x)), B(R(m_ye)), B(R(rw)), B(R(dlt)), B(ar(next_ln)), B(R(h)), I(last ? 0 : 1), B(R(m_pos)), I(1)}, N, 1, 1, 256);
             return;
@@ -644,6 +706,7 @@ struct Engine {
     }
     void build_body(Tape& t, std::vector<mtl::Dispatch>& v, int N, int n_logits) {
         t.add("embed_s8k", {B(ar(m.embed.off)), B(R(ids)), B(R(x))}, N, 1, 1, 256);
+        if (mm_mode & 2) t.add("embed_override", {B(R(mm_emb)), B(R(mm_flag)), B(R(x))}, N, 1, 1, 256);   // pictures: the rows with a flag take the picture embedding
         // capture_all (dump mode): cap = [embed N*D][x_out of every layer N*D][route_idx of every layer N*8][route_w N*8], all 4-byte words
         auto cap_copy = [&](Ref src, size_t word_off, int words) { t.add("copy_u32", {B(src), B(R(cap, word_off * 4)), I(words)}, (words + 255) / 256, 1, 1, 256); };
         const size_t ND = size_t(N) * D, cap_route = size_t(c.n_layers + 1) * ND;
@@ -671,6 +734,42 @@ struct Engine {
     }
     // runs ids[0..N) at the next positions; logits of the last n_logits tokens are left in `logits` (rows of V floats)
     bool forward(const int* tok, int N, int n_logits, std::string& err) {
+        if (rope_delta_ != 0) return forward_mm(tok, N, n_logits, l32m_vis::MmChunk{}, err);   // the text that follows a prompt with pictures: rotated at pos + delta
+        return forward_impl(tok, N, n_logits, 0, err);
+    }
+    // Pictures: mm.embeds / mm.is_embed (rows of this call that take a picture embedding instead of the embedding of their id) and mm.mpos (the (T, H, W) rope positions of every token of the
+    // call); without mpos the tokens rotate at pos + rope_delta_.  A call with neither and no rope delta is the plain forward.
+    bool forward_mm(const int* tok, int N, int n_logits, const l32m_vis::MmChunk& mm, std::string& err) {
+        if (N < 1 || N > Nmax) { err = "forward: bad N"; return false; }
+        if (pos_ + N > max_ctx) { err = "context full"; return false; }
+        int mode = 0;
+        if (mm.embeds) {
+            if (!mm.is_embed) { err = "forward_mm: embeds without is_embed"; return false; }
+            if (!mm_emb.handle) { mm_emb = cx.alloc((size_t(Nmax) + 128) * D * 4); mm_flag = cx.alloc(size_t(Nmax) + 128); }
+            std::memcpy(mm_emb.ptr, mm.embeds, size_t(N) * D * 4);
+            std::memcpy(mm_flag.ptr, mm.is_embed, size_t(N));
+            mode |= 2;
+        }
+        if (mm.mpos || rope_delta_ != 0) {
+            if (!mm_rope.handle) mm_rope = cx.alloc(size_t(max_ctx) * (c.rope / 2) * 8);
+            const int half = c.rope / 2;
+            float* r = mm_rope.as<float>();
+            const double TWO_PI = 6.283185307179586;
+            std::vector<double> inv(half);
+            for (int j = 0; j < half; ++j) inv[j] = std::pow(c.rope_theta, -2.0 * j / double(c.rope));   // the table of init() (angles in double, like the CUDA kernel's)
+            for (int t = 0; t < N; ++t)
+                for (int j = 0; j < half; ++j) {
+                    const int p = mm.mpos ? mm.mpos[size_t(t) * 3 + strata::ling32::vision_mrope_axis(j)] : pos_ + t + rope_delta_;
+                    const double ang = std::fmod(double(p) * inv[j], TWO_PI);
+                    r[(size_t(pos_ + t) * half + j) * 2] = float(std::cos(ang));
+                    r[(size_t(pos_ + t) * half + j) * 2 + 1] = float(std::sin(ang));
+                }
+            mode |= 1;
+        }
+        return forward_impl(tok, N, n_logits, mode, err);
+    }
+    void set_rope_delta(int d) { rope_delta_ = d; }
+    bool forward_impl(const int* tok, int N, int n_logits, int mode, std::string& err) {
         if (N < 1 || N > Nmax) { err = "forward: bad N"; return false; }
         if (pos_ + N > max_ctx) { err = "context full"; return false; }
         std::memcpy(ids.ptr, tok, size_t(N) * 4);
@@ -680,12 +779,14 @@ struct Engine {
             if (want != trace_row) { trace_row = want; tapes.clear(); }
             if (trace_row >= 0 && !trace.handle) trace = cx.alloc(size_t(c.n_layers) * trace_stride() * 4);
         }
-        auto key = std::make_pair(N, n_logits);
+        auto key = std::make_pair(N, mode ? n_logits + (mode << 20) : n_logits);   // picture calls have tapes of their own; the plain key is unchanged
         auto it = tapes.find(key);
         if (it == tapes.end()) {
             if (tapes.size() > 12) tapes.clear();
             it = tapes.emplace(key, std::vector<mtl::Dispatch>{}).first;
+            mm_mode = mode;
             build(it->second, N, n_logits);
+            mm_mode = 0;
         }
         last_gpu_s = cx.run_graph(it->second);
         pos_ += N;
@@ -819,9 +920,11 @@ struct Opts {
     std::string cmp_a, cmp_b, mtp;
     bool warm = false;
     int spec_k = 0;   // 0: adaptive (1..3 per cycle)
+    bool mtp_k_model = false;
     bool spec_mtp = false;   // --spec mtp: draft with the MTP layer of the sidecar (--mtp FILE)
     int cmp_n = 0;
     int moe_g = 2;
+    int moe_tb = 64;
     int mm_min = 32, mm_terms = 2, moe_mm_min = 32, moe_tm = 16, mla_kc = 256, trace_pos = -1;
     bool mm_shared = true;
     int mm_tm128 = 1 << 30;
@@ -834,9 +937,16 @@ struct Opts {
     bool mla_mpp = true;
     int mla_kch = 256;
     int mla_thr = 8192;
+    bool mla_dmpp = false;
+    bool mla_exp = true;
+    int exp_cap = 32768;
+    bool mtp_grouped = true;
+    int mla_kcm = 256;
     bool mla_ht4 = false;
     int logits_rows = 0;
     int bench_prompt = 0;
+    VisionRunOpts vis;       // --vision FILE --image F [--image G ...] --vision-device auto|cpu|gpu --vision-threads N --vision-max-pixels N --newline-id N (the prompt's <|image_pad|> placeholders)
+    std::string mm_runs;     // --mm-runs FILE: a batch of picture / text prompts in one process (run_mm_batch)
 };
 
 static bool prefill_rows(Engine& E, const Opts& o, const std::vector<int>& prompt, const std::function<void(const float*, int)>& sink, std::string& err) {
@@ -996,14 +1106,88 @@ static std::string kernels_dir(const std::string& req) { return req; }
 #define L32_BUILD_ID __DATE__ " " __TIME__
 #endif
 
-// --info FILE [--kv]: Section 0 only (no GPU, no model load).  --kv: one line key=value for the launcher, the keys of the CUDA / HIP engine (images=0: no vision, tiers=A: Mode A only)
+// --mm-runs FILE [--vision V]: a batch of picture / text prompts in ONE process (the model is loaded once), the format of the CUDA program's --mm-runs (phaseA-tests/ling32/vision/e2e_batch.tmpl):
+//   one line per run:  tag;ids_file;backend;image[,image...];gen      backend: cpu | gpu (gpu: the Metal encoder when there is one; cpu: the CPU encoder) | none (text only); ids_file: comma separated token ids (one <|image_pad|> per
+//   picture, or the full runs); greedy decoding, stops on the end tokens.  Prints  RUN ... / GEN tag: ids / MARGIN tag: top-1 minus top-2 logit of every step / LOGITS tag: hash of the
+//   last prompt row's logits (bit patterns: equal hashes = bit-identical logits, the text-only check with and without --vision)
+static int run_mm_batch(Engine& E, const Opts& o, l32m_vis::VisionRun* vr, std::string& err) {
+    std::ifstream bf(o.mm_runs);
+    if (!bf) { err = "cannot open " + o.mm_runs; return 1; }
+    const int V = E.c.V, D = E.D;
+    std::string line;
+    while (std::getline(bf, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        std::vector<std::string> f;
+        std::stringstream ls(line);
+        for (std::string t; std::getline(ls, t, ';');) f.push_back(t);
+        if (f.size() < 5) { err = "bad batch line: " + line; return 1; }
+        const std::string tag = f[0];
+        VisionRunOpts vo = o.vis;
+        vo.images.clear();
+        for (std::stringstream is(f[3]); is.good();) { std::string t; std::getline(is, t, ','); if (!t.empty()) vo.images.push_back(t); }
+        const int gen = std::atoi(f[4].c_str());
+        std::vector<int> ids;
+        {
+            std::ifstream idf(f[1]);
+            std::string t;
+            while (std::getline(idf, t, ',')) ids.push_back(std::atoi(t.c_str()));
+        }
+        if (ids.empty()) { err = "no ids in " + f[1]; return 1; }
+        E.reset();
+        const double t0 = now_s();
+        l32m_vis::MmPrompt mp;
+        double t_vis = 0;
+        if (f[2] == "none") {
+            mp.ids = ids;
+            for (size_t t = 0; t < ids.size(); t += size_t(o.chunk)) {
+                const int n = int(std::min<size_t>(size_t(o.chunk), ids.size() - t));
+                if (!E.forward(ids.data() + t, n, t + size_t(n) >= ids.size() ? 1 : 0, err)) return 1;
+            }
+        } else {
+            if (!vr) { err = "pictures need --vision FILE"; return 1; }
+            vr->force_cpu(f[2] == "cpu");
+            if (!l32m_vis::build_mm_prompt(*vr, vo, ids, D, mp, err, false)) return 1;
+            t_vis = now_s() - t0;
+            std::printf("RUN %s: %zu pictures, encoder %s, %zu prompt tokens, pictures ready in %.2f s\n", tag.c_str(), vo.images.size(), (f[2] == "cpu" ? "cpu" : vr->backend()).c_str(), mp.ids.size(), t_vis);
+            if (!l32m_vis::prefill_mm(E, o.chunk, mp, err)) return 1;
+        }
+        const double t_pre = now_s() - t0;
+        uint64_t hsh = 1469598103934665603ull;
+        for (int v = 0; v < V; ++v) { uint32_t u; std::memcpy(&u, E.logits_row(0) + v, 4); hsh = (hsh ^ u) * 1099511628211ull; }
+        std::vector<int> out;
+        std::vector<float> margin;
+        const double td = now_s();
+        for (int i = 0; i < gen; ++i) {
+            const float* lg = E.logits_row(0);
+            const int next = argmax_row(lg, V);
+            float second = -INFINITY;
+            for (int v = 0; v < V; ++v) if (v != next && lg[v] > second) second = lg[v];
+            margin.push_back(lg[next] - second);
+            out.push_back(next);
+            if (next == E.c.eos_id || next == E.c.pad_id) break;
+            if (!E.forward(&next, 1, 1, err)) return 1;
+        }
+        const double t_gen = now_s() - td;
+        std::printf("RUN %s: prompt %zu tokens, ready+prefill %.2f s, generated %zu tokens in %.2f s (%.1f tok/s)\nGEN %s:", tag.c_str(), mp.ids.size(), t_pre, out.size(), t_gen, out.size() / std::max(1e-9, t_gen), tag.c_str());
+        for (int t : out) std::printf(" %d", t);
+        std::printf("\nMARGIN %s:", tag.c_str());
+        for (float m : margin) std::printf(" %.4f", m);
+        std::printf("\nLOGITS %s: %016llx\n", tag.c_str(), static_cast<unsigned long long>(hsh));
+        std::fflush(stdout);
+        E.set_rope_delta(0);
+    }
+    return 0;
+}
+
+// --info FILE [--kv]: Section 0 only (no GPU, no model load).  --kv: one line key=value for the launcher, the keys of the CUDA / HIP engine (images=1: reads pictures with --vision FILE, tiers=A: Mode A only)
 static int cmd_info(const std::string& file, bool kv) {
     Ling32File f;
     std::string err;
     if (!f.open(file, err, false)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     const Cfg& c = f.cfg();
     if (kv) {
-        std::printf("arch=ling32 layers=%d vocab=%d drafter=none mtp=1 images=0 tiers=A\n", c.n_layers, c.V);
+        std::printf("arch=ling32 layers=%d vocab=%d drafter=none mtp=1 images=1 vision=gpu tiers=A\n", c.n_layers, c.V);   // vision=gpu: pictures are encoded on the Metal GPU (the CPU encoder only as the fallback of a picture)
         return 0;
     }
     int mla = 0;
@@ -1039,7 +1223,93 @@ static int cmd_export_tokenizer(const std::string& file, const std::string& dir)
     return 0;
 }
 
+// --vision-encode VISION.strata IMAGE [IMAGE ...] [--vision-threads N] [--vision-max-pixels N] [--out FILE]: picture -> embeddings on the CPU, no language model loaded, no GPU (the form of
+// the CUDA program's --vision-encode: its --out file compares byte for byte with this one's)
+static int cmd_vision_encode(int argc, char** argv) {
+    VisionRunOpts vo;
+    vo.file = argv[2];
+    std::string out, kernels_arg;
+    bool compare = false, prof = false;
+    for (int i = 3; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto nx = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
+        if (a == "--vision-device") vo.backend = nx();
+        else if (a == "--vision-threads") vo.threads = std::atoi(nx().c_str());
+        else if (a == "--vision-max-pixels") vo.max_pixels = std::atoll(nx().c_str());
+        else if (a == "--out") out = nx();
+        else if (a == "--compare") compare = true;
+        else if (a == "--prof") prof = true;
+        else if (a == "--kernels") kernels_arg = nx();
+        else vo.images.push_back(a);
+    }
+    std::string err;
+    std::unique_ptr<mtl::Context> cxp;
+    std::string kdir;
+    if (vo.backend != "cpu") { cxp.reset(new mtl::Context); kdir = kernels_dir(kernels_arg); }
+    l32m_vis::VisionRun vr(vo, cxp.get(), kdir);
+    const double t_load = now_s();
+    if (!vr.init(err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+    std::printf("encoder: %s (config read in %.2f s)\n", vr.backend().c_str(), now_s() - t_load);
+    if (prof && vr.gpu()) vr.gpu()->set_prof(true);   // GPU time per kernel of every picture (stderr)
+    if (compare) {   // the Metal encoder against the CPU one on the same pictures: relative L2 error of the residual stream after the patch embedding, blocks 0 / 13 / 26, the merger norm and the output
+        if (!vr.gpu()) { std::fprintf(stderr, "strata-ling32: --compare needs the Metal encoder\n"); return 1; }
+        VisionWeights W;
+        if (!W.load(vo.file, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+        VisionCfg c = W.c;
+        if (vo.max_pixels > 0) c.max_pixels = std::min<int64_t>(c.max_pixels, vo.max_pixels);
+        for (const std::string& img : vo.images) {
+            PreparedImage im;
+            if (!vision_prepare_file(c, img, im, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+            VisionCheckpoints cc, cg;
+            std::vector<float> ec, eg;
+            double t0 = now_s();
+            if (!vision_encode_cpu(W, im, ec, err, vo.threads, &cc)) { std::fprintf(stderr, "strata-ling32: cpu: %s\n", err.c_str()); return 1; }
+            const double t_cpu = now_s() - t0;
+            for (int rep = 0; rep < 2; ++rep) {   // the first call loads the weights and compiles the kernels
+                t0 = now_s();
+                if (!vr.gpu()->encode(im, eg, err, &cg)) { std::fprintf(stderr, "strata-ling32: gpu: %s\n", err.c_str()); return 1; }
+                std::printf("%s: %d patches, gpu call %d: %.0f ms wall (gpu %.0f ms, host prep %.0f ms); cpu %.0f ms\n", img.c_str(), im.gh * im.gw, rep + 1, (now_s() - t0) * 1000.0, vr.gpu()->last_gpu_ms(), vr.gpu()->last_host_ms(), t_cpu * 1000.0);
+            }
+            auto rel = [](const char* nm, const std::vector<float>& a, const std::vector<float>& b) {
+                double d = 0, n = 0, mx = 0;
+                const size_t m = std::min(a.size(), b.size());
+                for (size_t i = 0; i < m; ++i) { const double e = double(a[i]) - double(b[i]); d += e * e; n += double(b[i]) * double(b[i]); mx = std::max(mx, std::fabs(e)); }
+                std::printf("  %-8s rel L2 %.3e  max abs %.3e  (%zu values%s)\n", nm, std::sqrt(d / std::max(n, 1e-30)), mx, m, a.size() != b.size() ? ", SIZES DIFFER" : "");
+            };
+            rel("embed", cg.embed, cc.embed);
+            rel("blk0", cg.blk0, cc.blk0);
+            rel("blk13", cg.blk13, cc.blk13);
+            rel("blk26", cg.blk26, cc.blk26);
+            rel("merged", cg.merged, cc.merged);
+            rel("out", eg, ec);
+            if (!out.empty()) { std::ofstream(out + ".gpu.f32", std::ios::binary).write(reinterpret_cast<const char*>(eg.data()), std::streamsize(eg.size() * 4)); std::ofstream(out + ".cpu.f32", std::ios::binary).write(reinterpret_cast<const char*>(ec.data()), std::streamsize(ec.size() * 4)); }
+        }
+        return 0;
+    }
+    std::ofstream of;
+    if (!out.empty()) of.open(out, std::ios::binary);
+    VisionCfg c = vr.cfg();
+    if (vo.max_pixels > 0) c.max_pixels = std::min<int64_t>(c.max_pixels, vo.max_pixels);
+    for (const std::string& img : vo.images) {
+        PreparedImage im;
+        const double tp = now_s();
+        if (!vision_prepare_file(c, img, im, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+        const double t_prep = now_s() - tp;
+        std::vector<float> e;
+        double ms = 0;
+        if (!vr.encode(im, e, err, &ms)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+        double ss = 0;
+        size_t bad = 0;
+        for (float v : e) { ss += double(v) * v; bad += !std::isfinite(v); }
+        std::printf("%s: %dx%d -> grid %dx%d, %d embeddings x %d, rms %.5f, non-finite %zu, prepare %.0f ms, encode %.0f ms\n", img.c_str(), im.w, im.h, im.gh, im.gw, im.tokens(), c.out_dim,
+                    std::sqrt(ss / std::max<size_t>(1, e.size())), bad, t_prep * 1000.0, ms);
+        if (of) of.write(reinterpret_cast<const char*>(e.data()), std::streamsize(e.size() * 4));
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc >= 3 && !std::strcmp(argv[1], "--vision-encode")) return cmd_vision_encode(argc, argv);
     if (argc >= 4 && !std::strcmp(argv[1], "--export-tokenizer")) return cmd_export_tokenizer(argv[2], argv[3]);
     if (argc >= 2 && !std::strcmp(argv[1], "--version")) { std::printf("strata-ling32 %s (metal, build %s)\n", LING32_VERSION, L32_BUILD_ID); return 0; }   // no GPU, no model: the engine installer probes this
     if (argc >= 3 && !std::strcmp(argv[1], "--info")) return cmd_info(argv[2], argc >= 4 && !std::strcmp(argv[3], "--kv"));
@@ -1066,6 +1336,7 @@ int main(int argc, char** argv) {
         else if (a == "--serve") { o.serve = true; o.warm = true; }
         else if (a == "--warm") o.warm = true;
         else if (a == "--mtp") o.mtp = nx();
+        else if (a == "--mtp-k-model") o.mtp_k_model = true;   // the old modelled-price K controller (kept for comparison)
         else if (a == "--spec-k") o.spec_k = std::atoi(nx().c_str());   // alias of --spec-block (K = drafts per cycle, 1..3)
         else if (a == "--spec-block") { const int b = std::atoi(nx().c_str()); o.spec_k = std::min(3, std::max(1, b - 1)); }   // CUDA: tokens per verify block (K + 1)
         else if (a == "--spec-adaptive") {}   // accepted, no-op: the draft count is adaptive by default (spec_k 0)
@@ -1082,6 +1353,7 @@ int main(int argc, char** argv) {
         else if (a == "--moe-mm-min") o.moe_mm_min = std::atoi(nx().c_str());
         else if (a == "--moe-tm") o.moe_tm = std::atoi(nx().c_str());
         else if (a == "--moe-g") o.moe_g = std::atoi(nx().c_str());
+        else if (a == "--moe-tb") o.moe_tb = std::atoi(nx().c_str());
         else if (a == "--mla-kc") o.mla_kc = std::atoi(nx().c_str());
         else if (a == "--no-mm-shared") o.mm_shared = false;
         else if (a == "--no-mla-mma") o.mla_mma = false;
@@ -1093,12 +1365,25 @@ int main(int argc, char** argv) {
         else if (a == "--no-mla-mpp") o.mla_mpp = false;
         else if (a == "--mla-kch") o.mla_kch = std::atoi(nx().c_str());
         else if (a == "--mla-thr") o.mla_thr = std::atoi(nx().c_str());
+        else if (a == "--dmpp") o.mla_dmpp = true;
+        else if (a == "--no-mla-exp") o.mla_exp = false;
+        else if (a == "--exp-cap") o.exp_cap = std::atoi(nx().c_str());
+        else if (a == "--no-mtp-grouped") o.mtp_grouped = false;
+        else if (a == "--mla-kcm") o.mla_kcm = std::max(128, std::atoi(nx().c_str()) / 128 * 128);
         else if (a == "--mla-ht4") o.mla_ht4 = true;
         else if (a == "--logits-rows") o.logits_rows = std::atoi(nx().c_str());
         else if (a == "--mm-tm128") o.mm_tm128 = std::atoi(nx().c_str());
         else if (a == "--trace-pos") o.trace_pos = std::atoi(nx().c_str());
         else if (a == "--bench-gemv") o.bench_gemv = true;
         else if (a == "--bench-prompt") o.bench_prompt = std::atoi(nx().c_str());
+        else if (a == "--vision") o.vis.file = nx();
+        else if (a == "--image") o.vis.images.push_back(nx());
+        else if (a == "--vision-device") o.vis.backend = nx();   // auto | cpu | gpu: this engine has the CPU encoder only
+        else if (a == "--vision-idle") (void)nx();   // the CUDA engine's GPU encoder unloads after this many idle seconds: nothing to unload here
+        else if (a == "--vision-threads") o.vis.threads = std::atoi(nx().c_str());
+        else if (a == "--newline-id") o.vis.newline_id = std::atoi(nx().c_str());
+        else if (a == "--vision-max-pixels") o.vis.max_pixels = std::atoll(nx().c_str());
+        else if (a == "--mm-runs") o.mm_runs = nx();
         else { std::fprintf(stderr, "ERR unknown option %s\n", a.c_str()); return 2; }
     }
     if (!o.cmp_a.empty()) {   // two --dump directories: per layer the largest residual difference and the routing agreement (no GPU, no model)
@@ -1228,13 +1513,20 @@ int main(int argc, char** argv) {
         cx.ggml_common_path.clear();
         E0.lib = cx.compile({"ling32_core.metal", "ling32_decode.metal", "ling32_attn.metal", "ling32_mtp.metal", "ling32_mpp.metal"}, Engine::prelude_for(f.cfg()));
         std::vector<std::string> names = {"gemv_f32", "rmsnorm", "embed_s8k", "fwht128_rows", "swiglu_k", "kda_step_fused", "kda_prep", "kda_hist", "kda_chunk_pre", "kda_chunk_seq",
-                                          "mla_prep_cache", "mla_prep_q", "mla_qabs", "mla_attn_part2", "mla_out2", "alflb_route2", "mla_q_halves", "mla_attn_mpp", "mla_attn_combine", "mla_out", "alflb_route", "moe_gu", "moe_act", "moe_dn", "moe_combine_norm", "add_rmsnorm", "copy_row_k"};
+                                          "mla_prep_cache", "mla_prep_q", "mla_qabs", "mla_attn_part2", "mla_out2", "alflb_route2", "mla_q_halves", "mla_attn_mpp", "mla_attn_mpps", "mla_q_halves_e", "mla_proj_kv", "mla_attn_exp", "bf16_to_f16s", "mla_attn_combine", "mla_out", "alflb_route", "moe_gu", "moe_act", "moe_dn", "moe_combine_norm", "add_rmsnorm", "copy_row_k"};
         for (int code : {4, 5, 6, 8}) for (int nt : {1, 4, 16}) names.push_back(fmt("gemv_sk_%d_%d", code, nt));
         for (auto& n : names) {
             const mtl::Pipeline& p = E0.P(n);
             std::printf("%-20s max threads %4d  simd %2d  static tgmem %6d\n", n.c_str(), p.max_threads, p.simd_width, p.static_tg_mem);
         }
         return 0;
+    }
+    std::unique_ptr<l32m_vis::VisionRun> vrun;   // pictures: the CPU encoder, its weights (829 MiB) read before the model so that a bad file fails fast
+    if (!o.vis.file.empty() || !o.vis.images.empty()) {
+        vrun.reset(new l32m_vis::VisionRun(o.vis, &cx, o.kernels));
+        const double tv = now_s();
+        if (!vrun->init(err)) { std::fprintf(stderr, "vision: %s\n", err.c_str()); return 1; }
+        std::fprintf(stderr, "ling32-metal: picture encoder: %s, config read in %.2f s\n", vrun->backend().c_str(), now_s() - tv);
     }
     Model m;
     g_ws_gib = cx.recommended_working_set() / 1073741824.0;
@@ -1246,12 +1538,13 @@ int main(int argc, char** argv) {
     std::atexit(loading_failed_note);
     if (!load_model(cx, f, m, o.prefault, err)) { g_loading = false; std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
     Engine E(cx, m);
-    E.mm_min = o.mm_min; E.mm_terms = o.mm_terms; E.moe_mm_min = o.moe_mm_min; E.moe_tm = o.moe_tm; E.moe_g = std::min(4, std::max(1, o.moe_g)); E.mla_kc = o.mla_kc; E.trace_pos = o.trace_pos; E.mm_shared = o.mm_shared; E.mm_tm128 = o.mm_tm128; E.mla_mma = o.mla_mma; E.fast_f32 = o.fast_f32; E.f32_mm = o.f32_mm; E.route_tol = o.route_tol; E.kda_mma = o.kda_mma; E.mla_mmah = o.mla_mmah; E.mla_mpp = o.mla_mpp; E.mla_kch = o.mla_kch; E.mla_thr = o.mla_thr; E.mla_ht4 = o.mla_ht4; E.logits_rows = o.logits_rows;
+    E.mm_min = o.mm_min; E.mm_terms = o.mm_terms; E.moe_mm_min = o.moe_mm_min; E.moe_tm = o.moe_tm; E.moe_g = std::min(4, std::max(1, o.moe_g)); E.moe_tb = o.moe_tb; E.mla_kc = o.mla_kc; E.trace_pos = o.trace_pos; E.mm_shared = o.mm_shared; E.mm_tm128 = o.mm_tm128; E.mla_mma = o.mla_mma; E.fast_f32 = o.fast_f32; E.f32_mm = o.f32_mm; E.route_tol = o.route_tol; E.kda_mma = o.kda_mma; E.mla_mmah = o.mla_mmah; E.mla_mpp = o.mla_mpp; E.mla_kch = o.mla_kch; E.mla_thr = o.mla_thr; E.mla_dmpp = o.mla_dmpp; E.mla_exp = o.mla_exp; E.exp_cap_opt = o.exp_cap; E.mtp_grouped = o.mtp_grouped; E.mla_kcm = o.mla_kcm; E.mla_ht4 = o.mla_ht4; E.logits_rows = o.logits_rows;
     if (o.logits_rows == 0 && o.jobs.empty() && o.dump.empty()) E.logits_rows = 16;   // serving and speed runs read the last row(s) only
     if (!E.init(o.kernels, o.ctx, o.chunk, err)) { g_loading = false; std::fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
     std::fprintf(stderr, "ling32-metal: engine ready, rss %.1f GiB\n", rss_gib());
     if (o.spec_mtp) {
         if (!mtp_init(E, o.mtp, o.spec_k, err)) { g_loading = false; std::fprintf(stderr, "mtp: %s\n", err.c_str()); return 1; }
+        if (o.mtp_k_model) E.mtp->mtp_kmode = 3;
         std::fprintf(stderr, "ling32-metal: rss %.1f GiB with the MTP sidecar\n", rss_gib());
     }
     if (o.warm) {
@@ -1262,6 +1555,12 @@ int main(int argc, char** argv) {
         E.forward(&tok0, 1, 1, err);
         E.reset();
         std::fprintf(stderr, "ling32-metal: first command buffer (wiring) %.1f s\n", now_s() - tw);
+    }
+    if (o.serve && vrun && vrun->gpu()) {   // the Metal picture encoder: weights on the GPU and kernels compiled before the first request
+        std::string verr;
+        const double tv = now_s();
+        if (vrun->gpu()->preload(verr)) std::fprintf(stderr, "ling32-metal: picture encoder ready in %.2f s, rss %.1f GiB\n", now_s() - tv, rss_gib());
+        else std::fprintf(stderr, "ling32-metal: picture encoder (Metal): %s; pictures use the CPU encoder\n", verr.c_str());
     }
     g_loading = false;       // the model and the engine buffers are made
     if (o.serve) {   // the protocol goes to a dup of stdout; everything else printed to stdout is moved to stderr
@@ -1275,6 +1574,8 @@ int main(int argc, char** argv) {
         sc.eos[0] = E.c.eos_id;
         sc.eos[1] = E.c.pad_id;
         sc.model_base = std::filesystem::path(o.model).filename().string();
+        sc.vision = vrun.get();
+        sc.vopts = o.vis;
         if (E.mtp) {
             sc.spec_run = [&E, &o](const std::vector<int>& ids, int limit, float temp, float top_p, int top_k, uint64_t seed, int resume, const std::function<bool(int)>& emit,
                                    l32m_serve::ServeSpecResult& res, std::string& err) -> bool {
@@ -1310,6 +1611,7 @@ int main(int argc, char** argv) {
         }
         return l32m_serve::serve(E, sc);
     }
+    if (!o.mm_runs.empty()) { const int rc = run_mm_batch(E, o, vrun.get(), err); if (rc) std::fprintf(stderr, "mm-runs: %s\n", err.c_str()); return rc; }
     if (!o.jobs.empty()) return run_jobs(E, o, f);
     if (!o.ids.empty() || o.bench_prompt > 0) {
         std::vector<int> prompt;

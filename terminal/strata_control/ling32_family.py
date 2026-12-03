@@ -44,7 +44,13 @@ DEFAULT_THINKING = "off"
 #: sidecar's memory whenever it is on.  No speed figure is written into any text of the launcher: the measurements are still moving.
 MTP_FILE = "Ling-3.2-Air-MTP.strata"            # the default: S2 experts + S6 non-expert + a 110 MB S2 draft head, 0.99 GB
 DEFAULT_MTP = True                              # the family default: nothing said = ON in every tier except a discrete card of 12 GB or less (ling32_fit.mtp_wanted); `--mtp off` always turns it off
-MTP_MODES = ("on", "off")
+MTP_MODES = ("auto", "on", "off")                # `--mtp auto` (the default): the ENGINE decides at start (`--mtp-auto FILE`: tier A or unified memory loads the sidecar, tier C never, tier B when the card holds 4500 experts or more and the link is 16 GB/s or more, else only over 32 GB/s); `on` forces it, `off` leaves it out
+DEFAULT_MTP_MODE = "auto"
+MTP_AUTO_MIN_LINK_GBPS = 32.0                    # the engine's kMtpAutoMinLinkGbps (ling32_tier_planner.hpp), the rule when the card's pool size is not known: between PCIe 4.0 x16 (24.4 GB/s measured) and PCIe 5.0 x16 (45 GB/s and more)
+MTP_AUTO_MIN_LINK_WITH_POOL_GBPS = 16.0          # kMtpAutoMinLinkWithPoolGbps (f-ling32-int 81e5e72729): with the pool size known only a floor (PCIe 3.0 x16 measures about 12 GB/s)
+MTP_AUTO_MIN_CARD_EXPERTS = 4500                 # kMtpAutoMinCardExperts: experts on the card (pool slots + card prefix x 40) from which a 2-token verify pays in tier B (22 % of the 20480 routed experts; R9700 5958 slots on, 3090 / 4090 about 4000 off)
+MTP_MODE_KEY = "ling32_mtp_mode"                 # the run config's word next to the path: "auto" (also when the key is absent) or "on"; no path = off
+PLAN_TIER_KEY = "ling32_plan_tier"               # the tier the launcher's plan gave ("A" / "B" / "C"): what `auto` does with an engine that cannot decide by itself (no `mtp_auto=1` in its --info line)
 #: What a run config says: "ling32_mtp": the sidecar's path.  The engine flags (`--mtp FILE --spec mtp --spec-adaptive`) are made from it at the start (serve/ling32_kind.py), NOT kept in the
 #: arguments, because Control reads `--mtp <folder>` as Flash-Next's draft layer (doctor, discovery, drafting) and would try to fetch that.
 MTP_CONFIG_KEY = "ling32_mtp"
@@ -69,17 +75,76 @@ VISION_DEVICES = ("auto", "cpu", "gpu")
 #: the placeholder tokens the template writes for a picture: <|vision_start|> 157158, <|image_pad|> 157157, <|vision_end|> 157159.  The prompt holds ONE pad per picture; the engine reads
 #: the file, resizes it, encodes it and expands the pad to its embeddings (and puts the newline after <|vision_end|> that the model's processor adds).
 IMAGE_PAD_ID, VISION_START_ID, VISION_END_ID = 157157, 157158, 157159
-BACKENDS = ("cuda", "hip", "metal")   # engine backends that exist: NVIDIA, AMD (HIP, Windows and Linux), Apple (Metal); no Intel (SYCL) engine yet
+BACKENDS = ("cuda", "hip", "metal", "sycl")   # engine backends that exist: NVIDIA, AMD (HIP, Windows and Linux), Apple (Metal), Intel Arc (SYCL, Windows and Linux: ships in 0.2.25)
+#: THE Intel switch: True since the owner / coordinator decision of 2026-12-03 (Ling on Intel ships in 0.2.25; engine gated by L32-SYCL on the Arc Pro B70, f-ling32-sycl efddd28358).  False would give an Intel
+#: PC "no Intel engine yet" (setup and launcher).  True: Intel is a normal backend of the family (setup installs the `ling32` engine component of backend `sycl`, the launcher says nothing against it,
+#: BACKEND_MATRIX lists windows-x86_64 for sycl).  The program's flags are ENGINE_FLAGS["sycl"] (none) / MTP_ENGINE_FLAGS["sycl"]; MTP stays off by default on Intel until SYCL_MTP_VERIFIED.  The release switch
+#: of the model itself is a different word: data/ling32-sources.json "released".
+SYCL_ENGINE_SHIPPED = True
+
+
+def sycl_available() -> bool:
+    return bool(SYCL_ENGINE_SHIPPED)
+
+
+#: The CPU picture encoder's cost grows with the number of patches squared (a full-HD photo ~24 s and a 12 MP photo up to ~85 s on an M5 Max), so on a backend that reads pictures on the
+#: processor the engine is told to downscale a big picture to about one megapixel (~1000 embeddings, ~6 s on an M5 Max).  The GPU encoder (CUDA, HIP) is uncapped: the model's own limit.
+#: SYCL has no GPU encoder today.  The Metal engine encodes pictures on the GPU (L32-METAL-VIS 22ff409079, in f-ling32-int 79a36f3f18: a full-HD photo 2 s, a 4 MP photo 7 s instead of 22 s and 81 s on the CPU), so the Mac
+#: is no longer in this list and has no cap; an engine that says `vision=cpu` (or a `--vision-device cpu`) still gets it.  A person's own `--vision-max-pixels` always wins.
+CPU_ENCODER_MAX_PIXELS = 1_000_000
+CPU_ENCODER_BACKENDS = ("sycl",)
+VISION_PIXELS_FLAG = "--vision-max-pixels"
+CPU_ENCODER_NOTE = "Pictures are read on the processor with this engine, so a big picture is downscaled to about 1 megapixel before the model sees it (a photo of 12 megapixels would take over a minute)."
+
+
+def uses_cpu_encoder(backend, args=None, planned_device: str | None = None, engine_vision: str | None = None) -> bool:
+    """Will the engine read pictures on the processor.  A `--vision-device cpu` always (it forces the CPU encoder).  Else the engine's own word when it gives one (`vision=gpu|cpu` in its `--info --kv` line: a Metal engine with the GPU encoder
+    says gpu and loses the cap).  Else by backend and plan: SYCL until its engine says otherwise (CPU_ENCODER_BACKENDS), or the planner's device word `cpu` (a card under 24 GiB on CUDA / HIP)."""
+    a = [str(x) for x in (args or [])]
+    if "--vision-device" in a and a.index("--vision-device") + 1 < len(a) and a[a.index("--vision-device") + 1] == "cpu":
+        return True
+    if engine_vision in ("gpu", "cpu"):
+        return engine_vision == "cpu"
+    return str(backend or "").lower() in CPU_ENCODER_BACKENDS or planned_device == "cpu"
+
+
+def with_pixel_cap(args, backend, planned_device: str | None = None, engine_vision: str | None = None) -> list:
+    """`args` plus `--vision-max-pixels 1000000` when pictures are on (`--vision FILE`), the engine reads them on the processor and the person gave no cap of their own."""
+    out = list(args)
+    if "--vision" in [str(x) for x in out] and VISION_PIXELS_FLAG not in [str(x) for x in out] and uses_cpu_encoder(backend, out, planned_device, engine_vision):
+        out += [VISION_PIXELS_FLAG, str(CPU_ENCODER_MAX_PIXELS)]
+    return out
+
+
+#: What L32-SYCL ran the real model on (2026-12-02): the Arc Pro B70 (Windows: golden gate, speed).  The Arc A750 ran the kernels and the memory tier on fixtures only; the engine is built for
+#: Battlemage (bmg_g31 ahead of time) and Alchemist (acm_g10) and carries SPIR-V that any Intel GPU compiles at the first start (the first start is slower).  Anything else: "unverified".
+SYCL_TESTED = ("b70",)
+SYCL_BUILT_FOR = ("a750", "a770", "a580", "a380", "b580", "b570", "b60", "b50")
+#: MTP on the Intel engine: ported, its accept kernel passes, the real sidecar was not run there yet.  False: an Intel card starts without MTP unless `--mtp on` is given.
+SYCL_MTP_VERIFIED = False
+
+
+def sycl_support(name) -> tuple[str, str]:
+    """(level, words) of an Intel Arc card by its name: "tested" (the model ran on it), "built" (the engine has code for the family, never run with this model) or "unverified"."""
+    low = str(name or "").lower().replace(" ", "")
+    if any(f"{t}" in low for t in SYCL_TESTED):
+        return "tested", f"{name}: tested with this model"
+    if any(t in low for t in SYCL_BUILT_FOR):
+        return "built", f"{name}: the engine is built for this card family but was not run on it with this model yet"
+    return "unverified", f"{name or 'this Intel card'}: not tested with this model; the engine compiles its kernels for it at the first start"
 #: The fast-path arguments of each engine program (the launcher writes them into the run config).  CUDA: the tuned set of the P1 / P2 measurements.  HIP: the CUDA-tuned `--tc` / `--tc-moe` /
 #: `--mla-kernel` are not repeated (the engine's own choice for AMD is the measured one: P4 ran its goldens with no flags); `--graph` is the one that was checked on HIP.  Metal (`ling32-metal`):
 #: no tiers, no tuning flags, no pictures.
-ENGINE_FLAGS = {"cuda": ["--tc", "16", "--tc-moe", "128", "--graph", "--mla-kernel", "simt"], "hip": ["--graph"], "metal": []}
+ENGINE_FLAGS = {"cuda": ["--tc", "16", "--tc-moe", "128", "--graph", "--mla-kernel", "simt"], "hip": ["--graph"], "metal": [], "sycl": []}
 #: The engine flags that turn the MTP sidecar on, besides `--mtp FILE`: the same on every backend since the Metal program's command line was aligned (L32-METAL f9fbc1d186:
 #: `--version`, `--info FILE --kv` with mtp=1, `--spec mtp [--spec-adaptive]`; `--mtp FILE` alone only names the sidecar).  A Metal engine from before that commit takes `--spec-k K`.
-MTP_ENGINE_FLAGS = {"cuda": ["--spec", "mtp", "--spec-adaptive"], "hip": ["--spec", "mtp", "--spec-adaptive"], "metal": ["--spec", "mtp", "--spec-adaptive"]}
+MTP_ENGINE_FLAGS = {"cuda": ["--spec", "mtp", "--spec-adaptive"], "hip": ["--spec", "mtp", "--spec-adaptive"], "metal": ["--spec", "mtp", "--spec-adaptive"], "sycl": ["--spec", "mtp", "--spec-adaptive"]}
 #: AMD cards by gfx name: run in P4 (goldens, speed) / compiled only / anything else.  A Mac keeps the whole model in memory (about 84 GiB resident, P6: no tiers), so it is best on a 128 GB-class Mac (a recommendation, not a minimum).
 HIP_TESTED = ("gfx1151", "gfx1201")
-HIP_COMPILED = ("gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150")
+#: the release packages are built for these (tools/packaging/ling32/build_linux.sh / build_windows.py default HIP list: RDNA2 gfx103x run the float kernels, RDNA3 gfx110x share one WMMA path, Strix
+#: Point gfx1150, RDNA4 gfx1200); never run with this model yet.  Owner 2026-12-02: RDNA2 and RDNA3 are targets with full support, so a card here starts without a switch, with one honest line.
+HIP_COMPILED = ("gfx1030", "gfx1031", "gfx1032", "gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1200")
+HIP_RELEASE_ARCHS = tuple(sorted(HIP_COMPILED + HIP_TESTED))                      # what a HIP package of the release holds code for
 METAL_MIN_RAM_GIB = 120.0      # the RAM that Ling is RECOMMENDED to have on a Mac, as the OS reports it (a 128 GB Mac shows 128 GiB): a recommendation only, the owner decided on 2026-12-02 that there is no hard minimum ("anyone can load it, it is just best with at least 128 GB"): below it the installer and the launcher warn and go on.  L32-METAL measured 91.4 GiB resident at 128K context and chunk 4096 (m1002, Metal working-set limit 107.5 GiB); the model buffers alone are 81.5 GiB.  One constant: setup.py and the launcher read it
 
 
@@ -183,10 +248,21 @@ def sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | No
         out += _normalise(env[SOURCE_ENV])
     try:
         data = json.loads((shipped or SOURCES_FILE).read_text(encoding="utf-8"))
-        out += _normalise(data.get("sources") if isinstance(data, dict) else data)
+        if isinstance(data, dict) and data.get("released") is True:        # THE release switch: the shipped sources count only when this one word is true
+            out += _normalise(data.get("sources"))
     except (OSError, ValueError):
         pass
     return out
+
+
+def released(shipped: Path | None = None) -> bool:
+    """Is Ling-3.2-Air released: the one switch in data/ling32-sources.json (`"released": true`).  Released: the model is in every model list and its shipped sources are used.  Not released: it is
+    listed only when a source is configured by hand (STRATA_LING32_SOURCE, the config key) or its files are on the disk, or with STRATA_LING32_SHOW=1 (tests)."""
+    try:
+        data = json.loads((shipped or SOURCES_FILE).read_text(encoding="utf-8"))
+        return isinstance(data, dict) and data.get("released") is True
+    except (OSError, ValueError):
+        return False
 
 
 def _normalise(item) -> list[dict]:

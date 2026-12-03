@@ -579,7 +579,9 @@ kernel void mla_prep_q(device float* q [[buffer(0)]], device const float2* rope_
 }
 // q_abs[t][h][k] = sum_d q_nope[t][h][d] * wk_b[h][d][k].  grid (N*H, kvl/128), 128 threads
 kernel void mla_qabs(device const float* q [[buffer(0)]], device const ushort* wk [[buffer(1)]], device float* qabs [[buffer(2)]],
+                     device const int* d_pos0 [[buffer(3)]], constant int& absmin [[buffer(4)]], constant int& Nq [[buffer(5)]],
                      uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    if (*d_pos0 + Nq <= absmin) return;   // the expanded-form prefill attention handles this chunk (it needs no absorbed queries)
     const int th = int(gid.x), h = th % L32_H;
     threadgroup float qs[L32_NOPE];
     for (int d = int(tid); d < L32_NOPE; d += 128) qs[d] = q[(ulong)th * (L32_NOPE + L32_ROPE) + d];
@@ -595,20 +597,48 @@ kernel void mla_attn_combine(device const float* part [[buffer(0)]], device floa
     if (*d_pos0 < reg_lo || *d_pos0 >= reg_hi) return;   // the context regime of the attention kernel pair that wrote part
     device const float* pp = part + (ulong)th * S * (L32_KVL + 2);
     const int Seff = min(S, (*d_pos0 + int(th / L32_H) + kc) / kc);   // splits holding keys: ceil((pos0 + t + 1) / kc)
-    float M = -FLT_MAX;
-    for (int s = 0; s < Seff; ++s) M = max(M, pp[(ulong)s * (L32_KVL + 2) + L32_KVL]);
-    float lsum = 0.0f;
-    for (int s = 0; s < Seff; ++s) {
-        const float ms = pp[(ulong)s * (L32_KVL + 2) + L32_KVL];
-        lsum += pp[(ulong)s * (L32_KVL + 2) + L32_KVL + 1] * (ms > -FLT_MAX ? exp(ms - M) : 0.0f);
+    threadgroup float w[1024];
+    threadgroup float sm[32];
+    threadgroup float lsum_s;
+    if (Seff > 1024) {   // (more splits than the weight table: the plain version)
+        float M = -FLT_MAX;
+        for (int s = 0; s < Seff; ++s) M = max(M, pp[(ulong)s * (L32_KVL + 2) + L32_KVL]);
+        float lsum = 0.0f;
+        for (int s = 0; s < Seff; ++s) {
+            const float ms = pp[(ulong)s * (L32_KVL + 2) + L32_KVL];
+            lsum += pp[(ulong)s * (L32_KVL + 2) + L32_KVL + 1] * (ms > -FLT_MAX ? exp(ms - M) : 0.0f);
+        }
+        for (int r = 0; r < 2; ++r) {
+            const int k = int(tid) + r * 256;
+            float a = 0.0f;
+            for (int s = 0; s < Seff; ++s) {
+                const float ms = pp[(ulong)s * (L32_KVL + 2) + L32_KVL];
+                if (ms > -FLT_MAX) a += pp[(ulong)s * (L32_KVL + 2) + k] * exp(ms - M);
+            }
+            ctx[(ulong)th * L32_KVL + k] = a / lsum;
+        }
+        return;
     }
+    // the maximum of the split maxima (any order: exact), the weight of every split once, the denominator in split order (the same sum as the plain version), then the weighted sum of the partials
+    float mloc = -FLT_MAX;
+    for (int s = int(tid); s < Seff; s += 256) mloc = max(mloc, pp[(ulong)s * (L32_KVL + 2) + L32_KVL]);
+    const float M = tg_max(mloc, sm, tid, 256);
+    for (int s = int(tid); s < Seff; s += 256) {
+        const float ms = pp[(ulong)s * (L32_KVL + 2) + L32_KVL];
+        w[s] = ms > -FLT_MAX ? exp(ms - M) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float lsum = 0.0f;
+        for (int s = 0; s < Seff; ++s) lsum += pp[(ulong)s * (L32_KVL + 2) + L32_KVL + 1] * w[s];
+        lsum_s = lsum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float lsum = lsum_s;
     for (int r = 0; r < 2; ++r) {
         const int k = int(tid) + r * 256;
         float a = 0.0f;
-        for (int s = 0; s < Seff; ++s) {
-            const float ms = pp[(ulong)s * (L32_KVL + 2) + L32_KVL];
-            if (ms > -FLT_MAX) a += pp[(ulong)s * (L32_KVL + 2) + k] * exp(ms - M);
-        }
+        for (int s = 0; s < Seff; ++s) a += pp[(ulong)s * (L32_KVL + 2) + k] * w[s];
         ctx[(ulong)th * L32_KVL + k] = a / lsum;
     }
 }
@@ -763,6 +793,9 @@ kernel void moe_dn(device const uchar* sec4 [[buffer(0)]], device const ExpertDe
 }
 // x[t] = (x[t] + ysh[t]) + sum_k w[t][k] * ye[t * top_k + k], then (has_norm) y[t] = RMSNorm(x[t]) * gamma: the combine and the NEXT layer's input norm in one kernel.  grid N, 256 threads
 constexpr constant int NV_ = (L32_D + 255) / 256;
+#ifndef COMB_PROBE
+#define COMB_PROBE 0   // timing probe (1: no expert sum, 2: no reduction, 4: no output write) of moe_combine_norm / add_rmsnorm: wrong results, decode speed only
+#endif
 kernel void moe_combine_norm(device float* x [[buffer(0)]], device const float* ye [[buffer(1)]], device const float* w [[buffer(2)]], device const float* ysh [[buffer(3)]],
                              device const float* gamma [[buffer(4)]], device float* y [[buffer(5)]], constant int& has_norm [[buffer(6)]], device const int* posmap [[buffer(7)]], constant int& use_pos [[buffer(8)]],
                              uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
@@ -775,7 +808,9 @@ kernel void moe_combine_norm(device float* x [[buffer(0)]], device const float* 
         xv[j] = 0.0f;
         if (d < L32_D) {
             float s = 0.0f;
+#if !(COMB_PROBE & 1)
             for (int k = 0; k < L32_TOPK; ++k) s += w[t * L32_TOPK + k] * ye[(ulong)(use_pos ? posmap[t * L32_TOPK + k] : (t * L32_TOPK + k)) * L32_D + d];
+#endif
             const ulong at = (ulong)t * L32_D + d;
             const float v = (x[at] + ysh[at]) + s;
             x[at] = v;
@@ -784,12 +819,16 @@ kernel void moe_combine_norm(device float* x [[buffer(0)]], device const float* 
         }
     }
     if (!has_norm) return;
+#if !(COMB_PROBE & 2)
     ss = tg_sum(ss, sm, tid, 256);
+#endif
     const float r = 1.0f / sqrt(ss / float(L32_D) + L32_EPS);
 #pragma unroll
     for (int j = 0; j < NV_; ++j) {
         const int d = int(tid) + j * 256;
+#if !(COMB_PROBE & 4)
         if (d < L32_D) y[(ulong)t * L32_D + d] = xv[j] * r * gamma[d];
+#endif
     }
 }
 // x[t] += dlt[t] (has_d), then y[t] = RMSNorm(x[t]) * gamma.  grid N, 256 threads
@@ -810,12 +849,16 @@ kernel void add_rmsnorm(device float* x [[buffer(0)]], device const float* dlt [
             ss += v * v;
         }
     }
+#if !(COMB_PROBE & 2)
     ss = tg_sum(ss, sm, tid, 256);
+#endif
     const float r = 1.0f / sqrt(ss / float(L32_D) + L32_EPS);
 #pragma unroll
     for (int j = 0; j < NV_; ++j) {
         const int d = int(tid) + j * 256;
+#if !(COMB_PROBE & 4)
         if (d < L32_D) y[(ulong)t * L32_D + d] = xv[j] * r * gamma[d];
+#endif
     }
 }
 
@@ -825,4 +868,11 @@ kernel void copy_row_k(device const float* src [[buffer(0)]], device float* dst 
 
 kernel void copy_u32(device const uint* src [[buffer(0)]], device uint* dst [[buffer(1)]], constant int& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     if (int(i) < n) dst[i] = src[i];
+}
+
+// pictures (Engine::forward_mm): the rows of x whose flag is set take the picture embedding (fp32 [N][L32_D]) instead of the token embedding.  grid N, 256 threads
+kernel void embed_override(device const float* emb [[buffer(0)]], device const uchar* flag [[buffer(1)]], device float* x [[buffer(2)]],
+                           uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    if (flag[t] == 0) return;
+    for (int i = int(tid); i < L32_D; i += 256) x[(ulong)t * L32_D + i] = emb[(ulong)t * L32_D + i];
 }

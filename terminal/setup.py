@@ -1186,9 +1186,9 @@ def net_fail(e: "netpolicy.NetFailure", url: str, what=None):
 def run(cmd, cwd=None, env=None, check=True, quiet=False):
     """An install, build or preparation step (pip, cmake, a package manager, tools/*.py): never part of a start."""
     acquisition.require("an install or build step (" + Path(str(cmd[0])).name + ")")
-    if CONTROL:                                        # the app: only this Python running a bundled tool (or strata-hy4/strata-inkling --export-tokenizer)
+    if CONTROL:                                        # the app: only this Python running a bundled tool (or strata-hy4/strata-inkling/strata-ling32 --export-tokenizer)
         argv = [str(c) for c in cmd]
-        hy4_tok = len(argv) >= 2 and Path(argv[0]).name.lower() in ("strata-hy4", "strata-hy4.exe", "strata-inkling", "strata-inkling.exe") and argv[1] == "--export-tokenizer"
+        hy4_tok = len(argv) >= 2 and Path(argv[0]).name.lower() in ("strata-hy4", "strata-hy4.exe", "strata-inkling", "strata-inkling.exe", "strata-ling32", "strata-ling32.exe") and argv[1] == "--export-tokenizer"
         if not hy4_tok and (len(argv) < 2 or os.path.normcase(argv[0]) != os.path.normcase(sys.executable) or argv[1] == "-m" or
                 Path(argv[1]).resolve().parent not in ((ROOT / "tools").resolve(), (engine_src() / "metal" / "tools").resolve())):
             raise acquisition.AcquisitionRefused("the desktop app's installer only runs its bundled preparation tools; "
@@ -3700,6 +3700,8 @@ def download(url, dst: Path, what=None):
                 url = hf_unpinned(url)
                 pin = None
                 continue
+            if e.code in (403, 405, 501):                # HEAD refused (a pre-signed link is for GET only, some storage hosts answer HEAD with 403): the size comes from a ranged GET below
+                break
             fail(f"cannot reach {url.split('/')[2]} ({e})",
                  "check your internet connection and run it again" + proxy_hint() + source_hint(url))
         except tls.CertificateProblem as e:           # the same answer every time: no retry
@@ -10633,7 +10635,7 @@ def ling32_offered(a=None) -> bool:
     """Is Ling-3.2-Air in the menu: a download source is configured (ling32_family.sources: STRATA_LING32_SOURCE, the config key, the shipped list, empty), or its files are already
     in the model folder.  The model is not published: with no source and no file there is nothing to offer (the owner decides the hosting at release)."""
     try:
-        if ling32_family.sources():
+        if ling32_family.released() or ling32_family.sources():
             return True
         return bool(a is not None and ling32_family.local_files(ling32_folder(a)))
     except Exception:                                  # noqa: BLE001 - the menu never fails on this
@@ -10754,6 +10756,8 @@ def ling32_fetch(a, name: str, folder: Path, own: bool) -> Path:
 def ling32_tokenizer_dir(model: Path, out: Path, engine: Path | None, folder: Path | None = None) -> Path | None:
     """The tokenizer directory serve reads (vocab.json, merges.txt, ...), from Section 0 of the model file: 1) read by this Python (zstd module), 2) a tokenizer.hf.json +
     chat_template.jinja beside the model, 3) exported by the engine (`strata-ling32 --export-tokenizer FILE DIR`).  None when none of them can be done yet."""
+    if str(ROOT / "tools") not in sys.path:                      # the Control that runs setup (packaged app) has no tools folder on its path
+        sys.path.insert(0, str(ROOT / "tools"))
     import ling32_tokenizer
     out = Path(out)
     if (out / "vocab.json").is_file():
@@ -10848,19 +10852,58 @@ def ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision: bool = False,
     """The engine arguments of a Ling-3.2-Air start and the plan they come from: the fast path (explicit, so a start never depends on a default that may move), the context and
     chunk, then the person's tier choices as flags (ling32_fit.tier_args: nothing for `auto`: the engine plans by itself with the same rule).  Returns (args, advise()'s dict)."""
     adv = ling32_fit.advise(vram_gib, ram_gib, unified=unified, tier=getattr(a, "tier", None) or "auto", vram_budget_gib=getattr(a, "vram_budget_gib", None) or 0.0,
-                            ram_budget_gib=getattr(a, "ram_budget_gib", None) or 0.0, turbo_ssd=bool(getattr(a, "turbo_ssd", False)), ctx=ctx, vision=vision, vision_device=vision_device, gpu_cap_gib=gpu_cap_gib, mtp=mtp)
+                            ram_budget_gib=getattr(a, "ram_budget_gib", None) or 0.0, turbo_ssd=bool(getattr(a, "turbo_ssd", False)), ctx=ctx, vision=vision, vision_device=vision_device, gpu_cap_gib=gpu_cap_gib, mtp=mtp, backend=backend)
     args = ["--ctx", str(ctx), "--chunk", str(adv["plan"]["chunk"]), *ling32_family.ENGINE_FLAGS.get(backend, ling32_family.ENGINE_FLAGS["cuda"])]
     if backend == "metal":                                    # no tiers on a Mac: the whole model is in memory
         return args, adv
     args += ling32_fit.tier_args(tier=getattr(a, "tier", None) or "auto", vram_budget_gib=getattr(a, "vram_budget_gib", None) or 0.0,
                                  ram_budget_gib=getattr(a, "ram_budget_gib", None) or 0.0, turbo_ssd=bool(getattr(a, "turbo_ssd", False)),
-                                 cpu_coexec=getattr(a, "cpu_coexec", None) or 0, map_experts=bool(unified and adv["plan"]["mode"] == "A"))
+                                 cpu_coexec=getattr(a, "cpu_coexec", None) or 0,
+                                 map_experts=bool(unified and adv["plan"]["mode"] == "A" and sys.platform != "win32"))    # mapping the file is Linux only: the Windows engine stops with "map_experts is Linux only" (found by the Strix app run)
     return args, adv
 
 
 def ling32_backend(a, hip, amd) -> str:
-    """The engine backend of this install: "metal" on a Mac, "hip" with an AMD card, "sycl" when Intel was asked for (no engine), else "cuda"."""
-    return ling32_family.backend_of(hip=bool(hip or amd), darwin=sys.platform == "darwin", sycl=getattr(a, "backend", None) == "sycl")
+    """The engine backend of this install: "metal" on a Mac, "hip" when the AMD cards were chosen (not merely present: a PC with an NVIDIA card and an AMD integrated GPU runs CUDA unless asked otherwise), "sycl" when Intel was asked for (no engine), else "cuda"."""
+    return ling32_family.backend_of(hip=bool(hip), darwin=sys.platform == "darwin", sycl=getattr(a, "backend", None) == "sycl")
+
+
+def ling32_intel_cards(platform: str | None = None) -> list[dict]:
+    """The Intel Arc cards (discrete, with their own memory) of this PC for the Ling engine: Linux from the kernel's device list (intel_app.arc_cards), Windows from the display adapters'
+    registry entries (vendor 8086, "Arc" in the name, 4 GB of memory or more: an integrated Arc Graphics shares the system memory and is left out). Never raises: a failed probe lists nothing."""
+    from strata_control import intel_app
+    platform = platform or sys.platform
+    try:
+        if platform.startswith("linux"):
+            return [dict(c) for c in intel_app.arc_cards()]
+        if platform.startswith("win"):
+            from strata_control import engine_component as ec
+            cards = []
+            for ad in ec.windows_display_adapters():
+                if ad.get("vendor") == "8086" and "arc" in str(ad.get("name", "")).lower() and float(ad.get("vram_gb") or 0) >= 4.0:
+                    cards.append({"vendor": "intel", "name": str(ad["name"]), "vram_gb": float(ad["vram_gb"]), "usable": True, "index": len(cards)})
+            return cards
+    except Exception:                                          # noqa: BLE001 - a probe that fails lists nothing
+        pass
+    return []
+
+
+def ling32_intel_setup(a, cards: list[dict]) -> int:
+    """Ling-3.2-Air on an Intel Arc card (the SYCL engine strata-ling32, Level Zero): the same steps as the NVIDIA and AMD installs (install_ling32_air), the memory plan from the card's
+    video memory and the PC's RAM (strata_control/ling32_fit.py: a discrete card gets the pool rules), `backend` "sycl". The engine package exists only once ling32_family.SYCL_ENGINE_SHIPPED
+    is on (install_ling32_air says so when it is not)."""
+    say(f"Strata: Ling-3.2-Air on an Intel Arc card ({'the SYCL engine' if ling32_family.sycl_available() else 'no engine yet'})")
+    step(1, "checking this computer")
+    if not cards:
+        fail("no Intel Arc card Strata can use was found in this computer", "an Arc card with its own memory (A-series or B-series, 8 GB or more is best) and its graphics driver")
+    sel = _select_sycl_cards(a, cards)
+    main_gpu = {**sel[-1], "count": len(cards)}
+    ok("Intel Arc: " + ", ".join(f"{c['name']} ({float(c['vram_gb']):.0f} GB)" for c in sel))
+    a.backend = "sycl"
+    data, _elsewhere = data_folder_for(a)
+    if getattr(a, "models_dir", None) is None:
+        a.models_dir = str(data / "models")
+    return install_ling32_air(a, a.family, main_gpu, False, [], None, sel if len(sel) > 1 else [], a.port or 8080, ram_gb(), None)
 
 
 def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
@@ -10878,15 +10921,20 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
     ok(f"size: {model}")
     vision, vision_device = ling32_vision_choice(a)             # pictures are on by default (the Vision shard is in the download set); --vision no leaves it out
     backend = ling32_backend(a, hip, amd)
-    if backend == "sycl":
+    if backend == "sycl" and not ling32_family.sycl_available():
         warn("Ling-3.2-Air has no Intel engine yet (it runs on NVIDIA, AMD and Apple Silicon): the engine will not start on this PC until one exists")
+    elif backend == "sycl":
+        level, words = ling32_family.sycl_support((gpu or {}).get("name"))
+        if level != "tested":
+            warn(words)
+        if vision_device == "auto":
+            vision_device = "cpu"                             # the Intel engine reads pictures on the processor (no GPU encoder yet)
     elif backend == "hip":
         level, words = ling32_family.hip_support((gpu or {}).get("arch"))
         if level != "tested":
             warn(f"AMD {words}")
     elif backend == "metal":
-        vision = False                                          # the Mac engine reads no pictures yet
-        say("  Mac engine: the whole model stays in memory (about 84 GiB), no tiers, no pictures yet.")
+        say("  Mac engine: the whole model stays in memory (about 84 GiB), no tiers; pictures are read on the graphics processor.")
     vram_gib, ram_gib, unified = hy4_pc(gpu, ram)
     tag = run_tag(a, family, fam, model)
     ctx = a.context or ling32_family.DEFAULT_CONTEXT
@@ -10909,7 +10957,12 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
     files = ling32_family.files_of(vision=False, mtp=False)             # the model first; the Vision shard and the MTP sidecar are fetched on their own below (their absence never stops the install)
     if local_native is not None:
         files = [local_native.name]
-    mtp_on = ling32_mtp_wanted(a, vram_gib, unified)           # the MTP sidecar: ON by default in every tier except a card of 12 GB or less (--mtp on / off win); in the download set when it is wanted
+    mtp_mode = ling32_fit.mtp_mode(ling32_mtp_choice(a), default_on=ling32_family.DEFAULT_MTP, vram_gib=vram_gib, unified=unified)       # "auto" (the default: the engine decides at start), "on" (forced) or "off"
+    if backend == "sycl" and mtp_mode == "auto" and not ling32_family.SYCL_MTP_VERIFIED:
+        mtp_mode = "off"                                       # not run with the real sidecar on Intel yet: off by default there, `--mtp on` asks for it
+    mtp_on = mtp_mode != "off"
+    mtp_plan = "auto" if mtp_mode == "auto" else mtp_on     # what the planner is told: auto counts the sidecar where the engine surely loads it (tier A, one memory pool)
+    # the MTP sidecar: auto by default in every tier except on a card of 12 GB or less (--mtp on / auto / off win); the file is in the download set whenever the mode is not off
     left = 0.0
     for n in files:
         if local_native is not None and n == local_native.name:
@@ -10931,7 +10984,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         pv = folder / ling32_family.VISION_FILE
         if not ling32_have(a, pv):
             left += (ling32_family.FILES[ling32_family.VISION_FILE][0] - (pv.with_name(pv.name + ".part").stat().st_size if pv.with_name(pv.name + ".part").is_file() else 0)) / 1e9
-    args_fit, adv = ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision, vision_device, mtp=mtp_on, backend=backend)
+    args_fit, adv = ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision, vision_device, mtp=mtp_plan, backend=backend)
     say()
     p = adv["plan"]
     if backend == "metal":                                    # a Mac keeps the whole model in one memory pool, no tiers: no hard minimum, a clear warning below the recommendation
@@ -10971,7 +11024,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         if WIN and unified and engine_program.is_file():           # a Windows integrated GPU (Strix Halo): the engine probes how much one process can allocate for the GPU (a few seconds), the plan follows it
             cap = ling32_fit.probe_cap(engine_program)
             if cap:
-                args_fit, adv = ling32_engine_args(a, None, ram_gib, True, ctx, vision, vision_device, gpu_cap_gib=cap, mtp=mtp_on, backend=backend)
+                args_fit, adv = ling32_engine_args(a, None, ram_gib, True, ctx, vision, vision_device, gpu_cap_gib=cap, mtp=mtp_plan, backend=backend)
                 p = adv["plan"]
                 ok(f"Windows integrated GPU: a process can allocate {cap:.1f} GiB for the GPU: tier {adv['tier']}, {p['vram_gb']:.1f} GB in the card part, {p['ram_gb']:.1f} GB in RAM, {p['ssd_gb']:.1f} GB read from the SSD")
                 for w in adv["warnings"]:
@@ -11000,15 +11053,19 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         args += ["--vision", str(vis_path)]
         if vision_device in ("gpu", "cpu"):
             args += ["--vision-device", vision_device]
+        planned = ((adv.get("plan") or {}).get("vision") or {}).get("device")
+        args = ling32_family.with_pixel_cap(args, backend, planned if vision_device == "auto" else vision_device)     # the CPU encoder: a big picture is downscaled to about 1 MP
+        if ling32_family.VISION_PIXELS_FLAG in args:
+            say("  " + ling32_family.CPU_ENCODER_NOTE)
     ok("pictures: " + (f"on ({vis_path.name})" if vis_path is not None else "off"))
     mtp_path = None
     if mtp_on:                                                   # optional: serve turns the key into `--mtp FILE --spec mtp --spec-adaptive` (the flags stay out of the arguments)
         mtp_path = ling32_fetch_mtp(a, folder, own, paths[files[0]], [(data / "models" / ling32_family.FAMILY)])
     if mtp_path is not None:
         lic = ling32_family.mtp_license(mtp_path)
-        ok(f"MTP: on ({mtp_path.name}); licence {lic['spdx']}")
+        ok(f"MTP: {'on' if mtp_mode == 'on' else 'auto (the engine decides at start whether it pays here)'} ({mtp_path.name}); licence {lic['spdx']}")
         say(f"  The MTP sidecar's licence: {lic['spdx']}. {lic['attribution']}")
-    elif ling32_mtp_choice(a) is None and ling32_fit.mtp_small_card(vram_gib, unified):
+    elif ling32_mtp_choice(a) in (None, "auto") and ling32_fit.mtp_small_card(vram_gib, unified):
         ok("MTP: off (a card of 12 GB or less starts without it by default; --mtp on starts with it)")
     else:
         ok("MTP: off")
@@ -11019,6 +11076,9 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         cfg["backend"] = backend                                # serve picks the MTP flags of the program from it
     if mtp_path is not None:
         cfg[ling32_family.MTP_CONFIG_KEY] = str(mtp_path)
+        cfg[ling32_family.MTP_MODE_KEY] = "on" if mtp_mode == "on" else "auto"        # "on" forces it (--mtp FILE), "auto" lets the engine decide (--mtp-auto FILE)
+    if adv.get("tier"):
+        cfg[ling32_family.PLAN_TIER_KEY] = adv["tier"]                                 # for an engine that cannot decide by itself: auto = the sidecar in tier A only
     if isinstance(getattr(a, "_roles", None), dict):
         from strata_control import gpu_roles as GR
         rcards = getattr(a, "_roles_cards", None) or [gpu]
@@ -11501,6 +11561,11 @@ def inkling_plan_extra(gpu) -> dict:
     try:                                                # the card's compute capability ("86" -> 86): a GGUF's dense share depends on it
         if str(g.get("arch", "")).isdigit():
             out["sm"] = int(g["arch"])
+    except Exception:                                  # noqa: BLE001
+        pass
+    try:                                                # an engine that says "elastic_experts": true in its BUILD.json is planned with the elastic pool; any other as before
+        if inkling_fit.engine_elastic_experts(engine_dir()):
+            out["elastic_experts"] = True
     except Exception:                                  # noqa: BLE001
         pass
     return out
@@ -12401,6 +12466,31 @@ def mac_inkling_setup(a) -> int:
     return install_inkling2(a, a.family or inkling_family.FAMILY, gpu, False, False, None, False, a.port or 8080, ram, None)
 
 
+def mac_ling32_setup(a) -> int:
+    """inclusionAI Ling-3.2-Air on a Mac (Apple Silicon, Metal): unified memory, the whole model in memory (no tiers), strata-ling32 Metal component, no pictures yet.  The same installer as every
+    other platform (install_ling32_air with the Metal backend); this only does what the Mac needs before it: the check of the Mac and the unified-memory card."""
+    from strata_control import mac_fit as MF
+    say("Strata - inclusionAI Ling-3.2-Air on a Mac (Apple Silicon, Metal)")
+    step(1, "checking your Mac")
+    info = MF.mac_info()
+    ram = float(info["ram_gb"] or ram_gb())
+    ok(f"{info['chip']}, {ram:.0f} GB unified memory, macOS {info['macos'] or '?'}")
+    problems = MF.mac_problems(info, need_compiler=False)
+    for p in problems:
+        warn(p)
+    data, _ = data_folder_for(a)
+    if a.models_dir is None:
+        a.models_dir = str(data / "models")
+    free = free_gb(data if data.exists() else home())
+    ok(f"free disk: {free:.0f} GB at {data}")
+    if a.check:
+        return 1 if problems else 0
+    if problems:
+        fail(problems[0])
+    gpu = {"index": 0, "name": info["chip"], "vendor": "apple", "vram_gb": 0.0, "unified_gb": ram, "uma": True, "count": 1}
+    return install_ling32_air(a, a.family or ling32_family.FAMILY, gpu, False, False, None, False, a.port or 8080, ram, None)
+
+
 def main() -> int:
     try:                                               # the engine programs setup runs start no debugger on a user's machine (strata_control/childenv.py)
         from strata_control.childenv import quiet_crash_env
@@ -12421,7 +12511,8 @@ def main() -> int:
         return 2
     _hy4_ask = _peek("--family") in HY4_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in HY4_FAMILIES["hy4-flash"]["models"])
     _ink_ask = _peek("--family") in INKLING_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in sizes_of_family(INKLING_FAMILIES["inkling-2-mini"]))
-    if sys.platform == "darwin" and not CONTROL and not _hy4_ask and not _ink_ask:       # a Mac: metal/setup_mac.py (the Metal engine); the app (Control mode), Hy4-Flash and Inkling-2-Mini go on below.
+    _ling_ask = _peek("--family") in LING32_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in sizes_of_family(LING32_FAMILIES[ling32_family.FAMILY]))
+    if sys.platform == "darwin" and not CONTROL and not _hy4_ask and not _ink_ask and not _ling_ask:       # a Mac: metal/setup_mac.py (the Metal engine); the app (Control mode), Hy4-Flash and Inkling-2-Mini go on below.
         return mac_setup(sys.argv[1:])                 # (after the retired names above, so a Mac gets the same sentence and exit 2, M1 11-16)
     if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES}) \
             or (_peek("--model") and not _peek("--family") and model_alias(_peek("--model")) not in MODELS
@@ -12579,7 +12670,7 @@ def main() -> int:
     ap.add_argument("--peer-reserve-mib", type=int, metavar="N",
                     help="Qwen3.6-35B-A3B on two GPUs (--gpus): VRAM in MiB the second-card expert tier (--peer-device) "
                          "leaves free there (the engine's default: 600)")
-    ap.add_argument("--mtp", choices=["on", "off"],
+    ap.add_argument("--mtp", choices=["on", "off", "auto"],
                     help="the draft layer (MTP): off starts the model without it, which frees about 1 GB of graphics memory "
                          "for the expert cache and takes less RAM, at the price of speed; it is kept in the run config "
                          "(\"mtp\": false) and a later setup run does not undo it. on: back to the default")
@@ -12650,8 +12741,14 @@ def main() -> int:
             return mac_hy4_setup(a)
         if a.family in INKLING_FAMILIES or (not a.family and a.model in sizes_of_family(INKLING_FAMILIES["inkling-2-mini"])):
             return mac_inkling_setup(a)
+        if a.family in LING32_FAMILIES or (not a.family and a.model in sizes_of_family(LING32_FAMILIES[ling32_family.FAMILY])):
+            return mac_ling32_setup(a)
         if CONTROL:           # the app on a Mac: model files only; the Metal engine is a component
             return mac_control_setup(a)
+    if a.family in LING32_FAMILIES and a.backend in (None, "sycl"):       # Ling on an Intel Arc card: asked for (--backend sycl), or the only usable card of this PC
+        intel = ling32_intel_cards()
+        if a.backend == "sycl" or (intel and not any(gpu_problem(g) is None for g in gpus()) and not any(amd_problem(g) is None for g in amd_gpus())):
+            return ling32_intel_setup(a, intel)
     if a.backend == "sycl":                            # Intel Arc: the app / Terminal's installer mode prepares the files and writes the config; a checkout builds from source
         if CONTROL:
             return intel_control_setup(a)

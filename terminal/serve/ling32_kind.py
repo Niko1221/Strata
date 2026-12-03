@@ -150,10 +150,12 @@ def _vision_args(args: list, exe, cfg, announce: bool) -> list:
         return args
     info = probe(exe, args, cfg) if exe else None
     if (info or {}).get("images") == "1":
-        return args
+        from strata_control import ling32_family
+        backend = (cfg or {}).get("backend") or ("metal" if sys.platform == "darwin" else "")
+        return ling32_family.with_pixel_cap(args, backend, engine_vision=(info or {}).get("vision"))            # a CPU-encoder backend downscales a big picture to about 1 MP (its cost grows with the patches squared)
     out, i = [], 0
     while i < len(args):
-        if args[i] in ("--vision", "--vision-device"):
+        if args[i] in ("--vision", "--vision-device", "--vision-max-pixels"):
             i += 2 if i + 1 < len(args) and not str(args[i + 1]).startswith("--") else 1
             continue
         out.append(args[i])
@@ -168,13 +170,24 @@ def has_mtp(info: dict | None) -> bool:
     return str((info or {}).get("mtp")) == "1"
 
 
+def has_mtp_auto(info: dict | None) -> bool:
+    """Does the engine decide about the sidecar itself: `mtp_auto=1` in its `--info FILE --kv` line (`--mtp-auto FILE`)."""
+    return str((info or {}).get("mtp_auto")) == "1"
+
+
+NO_MTP_AUTO_NOTE = ("Ling-3.2-Air: this engine cannot decide about the MTP sidecar by itself (no `mtp_auto` in its --info --kv line) and the plan is not tier A, where it surely pays, so it starts "
+                    "without it; `--mtp on` forces it")
+
+
 def _mtp_args(args: list, exe, cfg, announce: bool) -> list:
     """The run config's `ling32_mtp` (the sidecar's path, written by setup / the launcher's `--mtp on`) becomes `--mtp FILE --spec mtp --spec-adaptive` (and `--spec-block K` when the config
     names a ceiling): only when the file is there and the engine says it takes it; a `--spec` the person wrote by hand is theirs and stays (no second one).  The flags are not kept in the
     config's arguments: Control reads `--mtp <folder>` as Flash-Next's draft layer."""
     path = (cfg or {}).get("ling32_mtp")
-    if not path or "--mtp" in args:
+    if not path or "--mtp" in args or "--mtp-auto" in args:
         return args
+    mode = str((cfg or {}).get("ling32_mtp_mode") or "auto").lower()          # "on" forces the sidecar (--mtp FILE); "auto" (also when the key is absent) lets the engine decide (--mtp-auto FILE)
+    mode = mode if mode in ("auto", "on") else "auto"
     if not Path(str(path)).is_file():
         if announce:
             print("[strata] " + NO_MTP_FILE_NOTE.format(path=path), flush=True)
@@ -190,7 +203,18 @@ def _mtp_args(args: list, exe, cfg, announce: bool) -> list:
         if announce:
             print(f"[strata] {NO_MTP_NOTE}", flush=True)
         return args
-    out = [*args, "--mtp", str(path), *ling32_family.MTP_ENGINE_FLAGS[backend]]
+    flag = "--mtp"
+    if mode == "auto":
+        if has_mtp_auto(info):
+            flag = "--mtp-auto"                                  # the engine decides after its memory plan (and measures the link in tier B)
+        else:                                                    # an engine that cannot decide by itself: the sidecar only where it surely pays (tier A, one memory pool: a Mac), else none
+            legacy = "ling32_mtp_mode" not in (cfg or {})        # a config written before the auto word: the sidecar was forced then, and an engine that cannot decide keeps doing that
+            sure = legacy or str((cfg or {}).get("ling32_plan_tier") or "") == "A" or backend == "metal"
+            if not sure:
+                if announce:
+                    print(f"[strata] {NO_MTP_AUTO_NOTE}", flush=True)
+                return args
+    out = [*args, flag, str(path), *ling32_family.MTP_ENGINE_FLAGS[backend]]
     block = (cfg or {}).get("ling32_spec_block")
     if isinstance(block, int) and not isinstance(block, bool) and 1 <= block <= 8:
         out += ["--spec-block", str(block)]
@@ -289,9 +313,29 @@ def end_ids(tokenizer) -> set[int]:
     return ids
 
 
-def stats_view(info: dict | None, last: dict | None, stat: dict | None, totals: dict | None = None) -> dict:
-    """The tier facts for `/metrics` and `/v1/status`: what the engine said at its start (INFO) and what its last request measured (DONE, STAT).  Empty-safe."""
+def _mtp_line(spec, h2d, asked) -> str | None:
+    """`mtp.line` of the status: None when no sidecar was asked for (nothing to say); else strata_control/ling32_fit.mtp_status_line."""
+    if asked is None:
+        return None
+    from strata_control import ling32_fit
+    return ling32_fit.mtp_status_line(spec, h2d, asked)
+
+
+def mtp_mode_of(args) -> str | None:
+    """How the sidecar was asked for in an engine's arguments: "auto" (`--mtp-auto FILE`), "on" (`--mtp FILE`, forced) or None (no sidecar asked for)."""
+    args = [str(a) for a in (args or [])]
+    return "auto" if "--mtp-auto" in args else "on" if "--mtp" in args else None
+
+
+def stats_view(info: dict | None, last: dict | None, stat: dict | None, totals: dict | None = None, args=None) -> dict:
+    """The tier facts for `/metrics` and `/v1/status`: what the engine said at its start (INFO) and what its last request measured (DONE, STAT).  Empty-safe.  `args`: the engine's arguments
+    (they say whether the sidecar was asked for by `--mtp-auto` or forced by `--mtp`: `mtp.line` is the plain status line, built from `spec=` and the measured `h2d_gbps=` only)."""
     info, last, stat, totals = info or {}, last or {}, stat or {}, totals or {}
+    try:
+        h2d = float(info.get("h2d_gbps")) if info.get("h2d_gbps") is not None else None
+    except (TypeError, ValueError):
+        h2d = None
+    asked = mtp_mode_of(args)
     offered, accepted = totals.get("drafts_offered") or 0, totals.get("drafts_accepted") or 0
     hits, lookups = last.get("hits"), last.get("lookups")
     return {
@@ -301,8 +345,10 @@ def stats_view(info: dict | None, last: dict | None, stat: dict | None, totals: 
         "prefetch": None if info.get("prefetch") is None else bool(int(info.get("prefetch"))),
         "turbo_ssd": None if info.get("turbo_ssd") is None else bool(int(info.get("turbo_ssd"))),
         "spec": info.get("spec"),
+        "h2d_gbps": h2d,
         "mtp": {"on": str(info.get("spec")) == "mtp", "acceptance": stat.get("spec_accept"), "tokens_per_verify": stat.get("tok_per_verify"), "k": stat.get("spec_k"),
-                "drafts_accepted_total": accepted, "drafts_offered_total": offered, "acceptance_total": round(accepted / offered, 3) if offered else None},
+                "drafts_accepted_total": accepted, "drafts_offered_total": offered, "acceptance_total": round(accepted / offered, 3) if offered else None,
+                "mode": asked, "line": _mtp_line(info.get("spec"), h2d, asked)},
         "images": None if info.get("images") is None else str(info.get("images")) == "1",
         "vision": info.get("vision"),
         "last_request": {

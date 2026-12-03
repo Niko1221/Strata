@@ -174,9 +174,10 @@ class Pictures(unittest.TestCase):
         self.assertEqual(value(out["args"], "--ctx"), "65536")
         self.assertNotIn("--max-context", out["args"])                             # the engine would refuse it
         self.assertIn("--vision", out["args"])
-        off = R.apply_choices({**VBASE, "args": VBASE["args"] + ["--vision-device", "gpu"]}, S.LaunchSettings(family="ling-3.2-air", vision="off"))
+        off = R.apply_choices({**VBASE, "args": VBASE["args"] + ["--vision-device", "gpu", "--vision-max-pixels", "1000000"]}, S.LaunchSettings(family="ling-3.2-air", vision="off"))
         self.assertNotIn("--vision", off["args"])
         self.assertNotIn("--vision-device", off["args"])
+        self.assertNotIn("--vision-max-pixels", off["args"])                      # the CPU encoder's pixel cap goes with the pictures (an engine without pictures does not know the flag)
         self.assertNotIn("C:/m/Ling-3.2-Air-Vision.strata", off["args"])
         self.assertEqual(value(R.apply_choices(VBASE, S.LaunchSettings(family="ling-3.2-air", vision="cpu"))["args"], "--vision-device"), "cpu")
         self.assertNotIn("--vision-device", R.apply_choices(BASE, S.LaunchSettings(family="ling-3.2-air", vision="cpu"))["args"])    # no shard, no device word
@@ -252,6 +253,22 @@ class Mtp(unittest.TestCase):
                 self.assertNotIn(flag, cfg["args"])
             self.assertNotIn("mtp", cfg)                                             # Flash-Next's own key is never written for Ling
             self.assertEqual(R.derive_config(base, S.LaunchSettings(family="ling-3.2-air"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log").get("ling32_mtp"), None)    # nothing said: off for now
+
+    def test_auto_and_on_write_the_mode_next_to_the_path_and_off_takes_both_out(self):
+        with tempfile.TemporaryDirectory() as td:
+            base, side = self.with_sidecar(td)
+            d = lambda **kw: R.derive_config(base, S.LaunchSettings(family="ling-3.2-air", **kw), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+            on, auto = d(mtp="on"), d(mtp="auto")
+            self.assertEqual((on["ling32_mtp"], on[ling32_family.MTP_MODE_KEY]), (str(side), "on"))                  # forced: --mtp FILE
+            self.assertEqual((auto["ling32_mtp"], auto[ling32_family.MTP_MODE_KEY]), (str(side), "auto"))            # the engine decides: --mtp-auto FILE
+            for cfg in (on, auto):
+                for flag in ("--mtp", "--mtp-auto", "--spec", "--spec-adaptive"):
+                    self.assertNotIn(flag, cfg["args"])
+            off = R.derive_config({**base, "ling32_mtp": str(side), ling32_family.MTP_MODE_KEY: "auto"}, S.LaunchSettings(family="ling-3.2-air", mtp="off"),
+                                  bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+            self.assertNotIn("ling32_mtp", off)
+            self.assertNotIn(ling32_family.MTP_MODE_KEY, off)
+        self.assertEqual(S.MTP_MODES, ("on", "off", "auto"))
 
     def test_off_takes_it_out_and_on_without_a_file_adds_nothing(self):
         with tempfile.TemporaryDirectory() as td:
@@ -389,7 +406,8 @@ class Notices(unittest.TestCase):
             return " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=24, ram_gb=96, vendor=vendor))
         self.assertIn("tested on Radeon RX 9070 and Strix Halo", words("amd"))                  # AMD has an engine now: tested cards named, the rest "unverified"
         self.assertNotIn("will not start", words("amd"))
-        self.assertIn("no Intel engine yet", words("intel"))
+        self.assertIn("Ling-3.2-Air on Intel Arc", words("intel"))                              # Intel has an engine now (the switch is on): the card words
+        self.assertNotIn("no Intel engine yet", words("intel"))
         self.assertIn("128 GB or more", words("apple"))                                         # a Mac keeps the whole model in memory: the recommendation, never a refusal
         self.assertIn("none of them", words("someone-else"))
         for vendor in ("nvidia", "cuda", None):
@@ -397,7 +415,7 @@ class Notices(unittest.TestCase):
             self.assertNotIn("Ling-3.2-Air runs on", words(vendor))
 
     def test_backends_flags_and_gfx_support(self):
-        self.assertEqual(ling32_family.BACKENDS, ("cuda", "hip", "metal"))
+        self.assertEqual(ling32_family.BACKENDS, ("cuda", "hip", "metal", "sycl"))
         self.assertEqual(ling32_family.backend_of(), "cuda")
         self.assertEqual(ling32_family.backend_of(hip=True), "hip")
         self.assertEqual(ling32_family.backend_of(darwin=True), "metal")
@@ -408,7 +426,8 @@ class Notices(unittest.TestCase):
         self.assertEqual(ling32_family.hip_support("gfx1151:sramecc-:xnack-")[0], "tested")
         self.assertEqual(ling32_family.hip_support("gfx1201")[0], "tested")
         self.assertEqual(ling32_family.hip_support("gfx1100")[0], "compiled")
-        self.assertEqual(ling32_family.hip_support("gfx1031")[0], "unsupported")
+        self.assertEqual(ling32_family.hip_support("gfx1031")[0], "compiled")
+        self.assertEqual(ling32_family.hip_support("gfx906")[0], "unsupported")                      # an Instinct MI50 / Radeon VII (gfx906): no engine code
         self.assertEqual(ling32_family.hip_support(None)[0], "unsupported")
 
     def test_the_default_context_is_128k_like_every_model(self):
@@ -533,6 +552,97 @@ class FamilyData(unittest.TestCase):
         self.assertIn("std::atexit(loading_failed_note)", src)                          # the runtime's exit(4) is followed by the plain note
         self.assertIn("g_loading = false;       // the model and the engine buffers are made", src)
 
+    def test_the_release_is_one_word_in_the_shipped_sources_file(self):
+        import json as _json
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "ling32-sources.json"
+            src = [{"kind": "http-parts", "base": "https://huggingface.co/strata-engine/Ling-3.2-Air-Strata/resolve/main"}]
+            f.write_text(_json.dumps({"released": False, "sources": src}), encoding="utf-8")
+            self.assertFalse(ling32_family.released(f))
+            self.assertEqual(ling32_family.sources(env={}, shipped=f), [])                      # prepared but ignored
+            f.write_text(_json.dumps({"released": True, "sources": src}), encoding="utf-8")
+            self.assertTrue(ling32_family.released(f))
+            self.assertEqual([(s["kind"], s["base"]) for s in ling32_family.sources(env={}, shipped=f)], [("http-parts", src[0]["base"])])
+            f.write_text(_json.dumps({"sources": src}), encoding="utf-8")                        # no word: not released
+            self.assertFalse(ling32_family.released(f))
+            self.assertEqual(ling32_family.sources(env={}, shipped=f), [])
+            f.write_text(_json.dumps({"released": "yes", "sources": src}), encoding="utf-8")     # only the real true counts
+            self.assertFalse(ling32_family.released(f))
+            f.write_text("not json", encoding="utf-8")
+            self.assertFalse(ling32_family.released(f))
+            # a source set by hand works before the release, and comes first
+            f.write_text(_json.dumps({"released": True, "sources": src}), encoding="utf-8")
+            got = ling32_family.sources(env={ling32_family.SOURCE_ENV: "https://r2.example/x"}, shipped=f)
+            self.assertEqual([s["base"] for s in got], ["https://r2.example/x", src[0]["base"]])
+        shipped = _json.loads(ling32_family.SOURCES_FILE.read_text(encoding="utf-8"))
+        self.assertIs(shipped["released"], False)                                                 # the file in the repository is not released
+        self.assertEqual(shipped["sources"][0]["base"], "https://huggingface.co/strata-engine/Ling-3.2-Air-Strata/resolve/main")
+        self.assertEqual(ling32_family.sources(env={}), [])                                      # so nothing is offered by default
+
+    def test_intel_cards_get_the_chunk_of_their_class_and_no_cuda_tuning_flags(self):
+        # L32-SYCL: the 20 to 44 GiB class (the 32 GB B70) 2048 like everywhere, the 8 to 16 GiB cards (A750, B580) 1024 (the CUDA rule gives them 256: pool slots), no --tc / --graph / --mla-kernel
+        self.assertEqual([ling32_fit.chunk_for(g, backend="sycl") for g in (8, 12, 15.9, 19.9, 20, 31.16, 43.9, 44, 96)], [1024, 1024, 1024, 1024, 2048, 2048, 2048, 1024, 1024])
+        self.assertEqual([ling32_fit.chunk_for(g) for g in (8, 12, 15.9)], [256, 256, 2048])               # NVIDIA: the 16 GB class takes 2048 with the pool regrow
+        self.assertEqual([ling32_fit.chunk_for(g, backend="hip") for g in (8, 15.9, 23.5, 26.9, 27, 31.9, 43.9, 47.5)], [256, 1024, 1024, 1024, 2048, 2048, 2048, 1024])      # AMD: no 2048 below the 32 GB class (no pool regrow on a Radeon yet)
+        self.assertEqual(ling32_fit.plan(23.5, 64.0, backend="hip")["chunk"], 1024)
+        self.assertEqual(ling32_fit.plan(23.5, 64.0)["chunk"], 2048)
+        self.assertEqual(ling32_fit.plan(8.0, 32.0, backend="sycl")["chunk"], 1024)
+        self.assertEqual(ling32_fit.plan(31.16, 64.0, backend="sycl")["chunk"], 2048)
+        self.assertEqual(ling32_fit.plan(8.0, 32.0)["chunk"], 256)
+        from strata_cli.launch import adopt
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            td = Path(td)
+            models = td / "models"
+            models.mkdir()
+            (models / ling32_family.MODEL_FILE).write_bytes(b"x")
+            tok = td / "packs" / "ling-3.2-air-sq-96" / "tokenizer"
+            tok.mkdir(parents=True)
+            (tok / "tokenizer.json").write_text("{}")
+
+            def args_for(backend, vram):
+                cfg, problems = adopt.plan(family="ling-3.2-air", model="SQ-96", model_dir=models, data_dir=td, src=td, context=32768, kv=None, model_name="m", family_def={},
+                                           log=td / "l.log", backend=backend, vram_gb=vram, pack_name="ling-3.2-air-sq-96")
+                self.assertFalse(problems, problems)
+                return cfg["args"]
+            a = args_for("sycl", 31.16)
+            self.assertEqual(a[a.index("--chunk") + 1], "2048")
+            for flag in ("--tc", "--tc-moe", "--graph", "--mla-kernel"):
+                self.assertNotIn(flag, a)
+            self.assertEqual(args_for("sycl", 8.0)[args_for("sycl", 8.0).index("--chunk") + 1], "1024")
+            self.assertIn("--tc", args_for("cuda", 24.0))
+            self.assertEqual(args_for("hip", 32.0)[-1], "--graph")
+
+    def test_the_intel_switch_turns_the_no_engine_warning_into_the_normal_flow(self):
+        def intel_notes():
+            return " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=16.0, ram_gb=64.0, vendor="intel"))
+        self.assertTrue(ling32_family.sycl_available())                                          # Ling on Intel ships in 0.2.25 (the switch is on)
+        self.assertNotIn("no Intel engine yet", intel_notes())
+        with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", False):                      # the switch off: the old words
+            self.assertIn("no Intel engine yet", intel_notes())
+        with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", True):
+            self.assertTrue(ling32_family.sycl_available())
+            self.assertNotIn("no Intel engine yet", intel_notes())
+            def notes(name, mtp=None):
+                return S.check_ling32(S.LaunchSettings(family="ling-3.2-air", mtp=mtp), vram_gb=16.0, ram_gb=64.0, vendor="intel", cards=[{"vendor": "intel", "name": name}])
+            b70 = notes("Intel Arc Pro B70 Graphics")
+            self.assertEqual([n for n in b70 if "on Intel Arc:" in n.text], [])                   # the tested card: no card line
+            self.assertEqual(len([n for n in b70 if "without MTP" in n.text]), 1)                  # MTP is not verified on Intel: said once
+            self.assertEqual([n for n in notes("Intel Arc Pro B70 Graphics", mtp="on") if "without MTP" in n.text], [])
+            a750 = notes("Intel Arc A750 Graphics")
+            self.assertEqual(len([n for n in a750 if "on Intel Arc:" in n.text]), 1)
+            self.assertIn("not run on it", " ".join(n.text for n in a750))
+        self.assertIn("sycl", ling32_family.ENGINE_FLAGS)
+        self.assertIn("sycl", ling32_family.MTP_ENGINE_FLAGS)
+        self.assertEqual(ling32_family.backend_of(sycl=True), "sycl")
+
+    def test_128k_is_the_default_context_everywhere(self):
+        from strata_control import default_context
+        self.assertEqual(ling32_family.DEFAULT_CONTEXT, 131072)
+        self.assertEqual(ling32_fit.DEFAULT_CONTEXT, default_context.DEFAULT_CONTEXT)
+        self.assertEqual(default_context.pick(ling32_family.CONTEXTS), 131072)
+        self.assertEqual(ling32_fit.plan(96.0, 128.0)["ctx"], 131072)                           # the planner with no context asked for
+        self.assertEqual(S.parse_context("128k"), 131072)
+
     def test_old_nvidia_cards_get_one_honest_line_and_no_switch(self):
         def notes(cards, vendor="nvidia"):
             return S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=8.0, ram_gb=64.0, vendor=vendor, cards=cards)
@@ -583,9 +693,14 @@ class FamilyData(unittest.TestCase):
         self.assertEqual(ling32_family.urls_for("Ling-3.2-Air-SQ-96.strata", got[0]), ["https://example.invalid/m/Ling-3.2-Air-SQ-96.strata"])
         self.assertEqual(ling32_family.sources(env={}, cfg={"ling32_source": "ftp://x"}), [])
         shipped = (Path(__file__).resolve().parents[2] / "data" / "ling32-sources.json").read_text(encoding="utf-8")
-        self.assertIn('"sources": []', shipped)
+        self.assertIn('"released": false', shipped)                                        # the release switch: not released, so the prepared sources are ignored
+        hf_base = "https://huggingface.co/strata-engine/Ling-3.2-Air-Strata/resolve/main"       # the one prepared source: the (private until the release) Hugging Face repo, no key or other host
+        self.assertEqual(shipped.count(hf_base), 1)
+        body = shipped.lower().replace(hf_base.lower(), "").replace('"http-parts"', "").replace('"note"', "")
+        import json as _json
+        self.assertEqual(_json.loads(shipped)["sources"], [{"kind": "http-parts", "base": hf_base}])
         for secret in ("http", "key", "token", "secret"):
-            self.assertNotIn(f'"{secret}', shipped.lower().replace('"note"', ""))
+            self.assertNotIn(f'"{secret}', body)
 
     def test_local_files_need_the_pinned_size(self):
         with tempfile.TemporaryDirectory() as d:

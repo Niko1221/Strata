@@ -329,7 +329,7 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
         if s.context:
             put("--ctx", str(int(s.context)))
         if s.vision in ("off", "no"):
-            for flag in ("--vision", "--vision-device"):
+            for flag in ("--vision", "--vision-device", "--vision-max-pixels"):
                 while flag in args:
                     at = args.index(flag)
                     del args[at:at + (2 if at + 1 < len(args) and not args[at + 1].startswith("--") else 1)]
@@ -858,19 +858,22 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         mine = ling32_fit.tier_args(tier=s.tier or "auto", vram_budget_gib=s.vram_budget or 0.0, ram_budget_gib=s.ram_budget or 0.0, turbo_ssd=bool(s.turbo_ssd))
         extra = {**extra, **{k: (v if v else "on") for k, v in _pairs(mine).items() if k not in extra}}
         cfg.pop("mtp", None)
-        if s.mtp == "off":                                   # the MTP sidecar (strata_control/ling32_family.py): off drops the config key serve makes the engine flags from
+        from strata_control import ling32_family
+        if s.mtp == "off":                                   # the MTP sidecar (strata_control/ling32_family.py): off drops the config keys serve makes the engine flags from
             cfg.pop("ling32_mtp", None)
-        elif s.mtp == "on" and not cfg.get("ling32_mtp"):
-            from strata_control import ling32_family
+            cfg.pop(ling32_family.MTP_MODE_KEY, None)
+        elif s.mtp in ("on", "auto") and not cfg.get("ling32_mtp"):
             cargs0 = [str(a) for a in cfg.get("args") or []]
             model0 = cargs0[cargs0.index("--model") + 1] if "--model" in cargs0[:-1] else None
             found = ling32_family.find_mtp(model0)
             if found is not None:
                 cfg["ling32_mtp"] = str(found)
+        if s.mtp in ("on", "auto") and cfg.get("ling32_mtp"):          # on forces the sidecar (--mtp FILE), auto lets the engine decide (--mtp-auto FILE)
+            cfg[ling32_family.MTP_MODE_KEY] = "on" if s.mtp == "on" else "auto"
         if isinstance(cfg.get("args"), list):                # pictures: off takes the Vision shard out of this start; gpu / cpu name the encoder's device (only with a shard to read)
             cargs = [str(a) for a in cfg["args"]]
             if s.vision in ("off", "no"):
-                for flag in ("--vision", "--vision-device"):
+                for flag in ("--vision", "--vision-device", "--vision-max-pixels"):
                     while flag in cargs:
                         at = cargs.index(flag)
                         del cargs[at:at + (2 if at + 1 < len(cargs) and not cargs[at + 1].startswith("--") else 1)]
@@ -1478,7 +1481,7 @@ class Runner:
             args += ["--drafter", "off"]
         if self.is_inkling() and s.parallel and int(s.parallel) > 1:
             args += ["--parallel", str(int(s.parallel))]     # setup plans the experts in graphics memory with room for these slots
-        if self.is_native_strata_family() and not WINDOWS and sys.platform != "darwin":
+        if self.is_native_strata_family() and (not WINDOWS or self.is_ling32()) and sys.platform != "darwin":      # (Windows: Ling-3.2-Air only; the Inkling / Hy4 Intel engines are Linux packages)
             try:
                 from strata_control import engine_component
                 if engine_component.detect_backend()[0] == "sycl":

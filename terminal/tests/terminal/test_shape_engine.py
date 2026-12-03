@@ -363,6 +363,36 @@ class Install(Base):
         self.assertFalse((self.comp / "shapes" / SHAPE).exists())
         self.assertEqual(self.strata_before, tree(self.comp / "engine"))
 
+    def test_an_installed_engine_keeps_running_when_the_feed_has_no_entry_for_the_shape(self):
+        self.publish("0.1.59")
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+            installed = self.ensure()
+        self.assertIsNotNone(installed)
+        before = tree(self.comp / "shapes" / SHAPE)
+        self.server.requests.clear()                                      # (the first run fetched the package: only the second run's requests count)
+        self.publish("0.1.60", shape="q4_mid", sequence=2)               # the feed is readable, but it lists another shape only (an entry that lands later: e.g. Intel)
+        lines = []
+        with mock.patch.object(shape_engine, "_test_start", side_effect=AssertionError("nothing is installed or started")):
+            exe = self.ensure(lines)
+        self.assertEqual(exe, installed)                                  # the installed program, not None
+        self.assertEqual(len([ln for ln in lines if "the installed engine 0.1.59 is used" in ln]), 1, lines)      # with one log line
+        self.assertEqual(before, tree(self.comp / "shapes" / SHAPE))      # and nothing changed on disk
+        self.assertEqual(self.strata_before, tree(self.comp / "engine"))
+        self.assertFalse([r for r in self.server.requests if r[1].endswith(".tar.gz")], self.server.requests)
+
+    def test_an_installed_engine_that_cannot_start_here_is_not_kept_when_the_feed_has_no_entry(self):
+        self.publish("0.1.59")
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+            self.assertIsNotNone(self.ensure())
+        self.publish("0.1.60", shape="q4_mid", sequence=2)
+        self.hw = {**self.hw, "cuda_archs": ["sm_61"]}
+        lines = []
+        with mock.patch.object(ec, "cuda_archs_present", return_value=["sm_61"]):          # the card is older than every installed build's code: no engine fits this PC
+            exe = self.ensure(lines)
+        self.assertIsNone(exe)                                            # the installed build holds sm_86 code only: not usable on an sm_61 card, so not kept
+        self.assertIn("The update feed has no engine for q4_lite for this computer.", " ".join(lines))     # the plain not-in-feed line, as before
+        self.assertNotIn("is used", " ".join(lines))
+
     def test_no_engine_for_this_pc_is_a_plain_line(self):
         self.publish("0.1.59")
         self.hw = {**self.hw, "cuda_archs": ["sm_61"]}

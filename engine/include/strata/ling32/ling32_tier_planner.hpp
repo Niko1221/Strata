@@ -112,6 +112,7 @@ struct TierSizes {
     uint64_t lookahead_bytes = 0;  // one Section-2 lookahead router set (51.25 MiB)
     uint64_t latent_bytes = 0;     // MLA latent cache (ctx * 7 * 576 * 4)
     int chunk = 256;               // tokens per forward()
+    int logits_rows = 0;           // rows of the engine's logits buffer (V floats each); 0 = chunk (the old estimate)
     int vocab = 157184;
     int hidden = 2560;
 };
@@ -122,6 +123,7 @@ struct TierPlan {
     std::vector<std::string> notes;
     TierMode mode = TierMode::A;
     int lookahead_k = 0;                 // 0 (A), 2 (B), 4 (C)
+    int kv_rows = 0;                     // lazy latent KV: the rows the plan counted (the engine starts with this capacity and grows it, the tier store gives pool slots back); 0 = the whole context up front
     bool prefetch = true;
     int prefetch_width = 16;
     int io_qd = 16;
@@ -166,7 +168,8 @@ inline TierPlan plan_tier(const TierHardware& hw, const TierRequestOpts& rq, con
     if (rq.vram_budget > vram_total) p.vram_budget = vram_total;
     // what the engine needs on the card: CUDA context + scratch, trunk, latent cache, KDA state + checkpoint, per-token activations, the lookahead routers
     const uint64_t kda_state = 2ull * 35 * 2 * MiB;
-    const uint64_t act = static_cast<uint64_t>(sz.chunk) * (static_cast<uint64_t>(sz.vocab) * 4 + 1200ull * 1024) + 64 * MiB;
+    const uint64_t lrows = static_cast<uint64_t>(sz.logits_rows > 0 ? std::min(sz.logits_rows, sz.chunk) : sz.chunk);   // the logits buffer: lrows x vocab floats (a chat / serve run keeps 32 rows, not a whole chunk)
+    const uint64_t act = static_cast<uint64_t>(sz.chunk) * 1200ull * 1024 + lrows * static_cast<uint64_t>(sz.vocab) * 4 + 64 * MiB;
     p.vram_fixed = 450 * MiB + 100 * MiB + sz.trunk_bytes + sz.latent_bytes + kda_state + act + (rq.prefetch ? sz.lookahead_bytes : 0);
     // pool mode (see below) uses the card more tightly: measured at the end of the start-up on a 4090, an A4000, a 3060 and a 3060 Ti, 1.7 - 2.1 GiB of the card were still free with the
     // plan above (the 600 MiB reserve, the 2.5 % margin, and an activation estimate that is 0.55 - 0.8 GiB high).  So: 256 MiB reserve (auto budget only), 1 % margin, fixed - 512 MiB.
@@ -279,6 +282,37 @@ inline TierPlan plan_tier(const TierHardware& hw, const TierRequestOpts& rq, con
     p.ok = true;
     if (p.ssd_bytes == 0) p.notes.push_back("everything fits the card and the RAM: Mode C degenerates to Mode B (no SSD reads)");
     return p;
+}
+
+// --mtp-auto: does the MTP sidecar (the speculative drafter) pay on this card, so that it is worth its prefill chunks and its pool slots?  Measured rows (2026-12-02, plain vs MTP, greedy, real Ling-3.2-Air):
+//   RTX 5090, PCIe 5.0 x16, 32 GB, tier B: +11 % decode (short prompts 102 -> 113 tok/s, 4K 96 -> 104); RTX 3090, PCIe 4.0 x16 (24.4 GB/s measured), tier B: the controller sits at 1.00 tokens per verify,
+//   decode unchanged, prefill 947 against 1042 tok/s at 4K and 89 fewer slots; RTX 4090 (PCIe 4.0 x16): acceptance 0; RTX 5080 16 GB: -3.4 %; RTX 5060 Ti 16 GB (PCIe 4.0 x8): -3 %.
+// The tiers decode at the host-to-device link's speed (about 0.3 GB of expert slabs per token): a verify of several rows touches more distinct experts, so the drafter only wins when the link has the room, i.e.
+// on a PCIe 5.0 x16 class card (45-50 GB/s practical); with everything resident (tier A) and on unified memory there is no link to wait for.  Tier C reads the SSD: never.
+constexpr double kMtpAutoMinLinkGbps = 32.0;   // between PCIe 4.0 x16 (24.4 GB/s measured) and PCIe 5.0 x16 (45+ GB/s)
+// Tier B also needs a big enough card pool: a verify batch of 2 tokens needs the experts of both tokens and consecutive tokens share only about 19 % of their expert uses, so with an LRU pool the misses of a
+// 2-row verify are 2.0x those of one row (cache simulation on 2810 real decode tokens, L32-MID2): 1.8 tokens per verify then run at 0.90x on a link-bound card.  MTP only pays when the GPU, not the link, limits
+// the step, i.e. from a hit rate of about 90 %.  Measured: RTX 5090 (PCIe 5.0, 5466 slots) +4..11 %; RTX 5070 Ti (PCIe 5.0, 2413 slots) -0.7 %, 12 GB emulation (1485 slots) -2.4 %; RTX 4090 / 3090 (PCIe 4.0,
+// about 4000 slots) never; AMD R9700 (PCIe 4.0 at 24-26 GB/s, 5958 slots): MTP wins +11..14 % (L32-PREFILL: 4K decode 38.6 against 33.8, 32K 36.3 against 32.8; L32-HIP short set about 58 with K=1), so with a big
+// pool the link speed is not what decides: the pool size is.  No point between 4076 and 5466 slots: 4500 (22 % of the 20480 routed experts) is the conservative side of the cut.  With the pool size known the link
+// only has to clear a floor (PCIe 3.0 x16 measures about 12 GB/s: no measurement of a big pool there); without it the old link-only rule (>= 32 GB/s) applies.
+constexpr int kMtpAutoMinCardExperts = 4500;
+constexpr double kMtpAutoMinLinkWithPoolGbps = 16.0;
+inline bool mtp_auto_pays(TierMode mode, bool unified, double h2d_gbps, std::string* why = nullptr, int card_experts = -1, int min_card_experts = kMtpAutoMinCardExperts) {
+    auto say = [&](const char* s) { if (why) *why = s; };
+    if (unified) { say("unified memory: no link to wait for"); return true; }
+    if (mode == TierMode::A) { say("all experts resident: no link to wait for"); return true; }
+    if (mode == TierMode::C) { say("the SSD tier is slower than any drafter gain"); return false; }
+    if (h2d_gbps <= 0.0) { say("the host-to-device link could not be measured"); return false; }
+    if (card_experts >= 0) {   // the pool size is known: it decides (see above), the link only has to clear a floor
+        if (card_experts < min_card_experts) { say("tier B with fewer than 4500 experts on the card: a 2-token verify misses twice as much as one token"); return false; }
+        if (h2d_gbps < kMtpAutoMinLinkWithPoolGbps) { say("tier B over a link below 16 GB/s: not measured with a big pool"); return false; }
+        say("tier B with a big card pool (>= 4500 experts): the GPU, not the link, limits the step");
+        return true;
+    }
+    if (h2d_gbps >= kMtpAutoMinLinkGbps) { say("the host-to-device link has room (>= 32 GB/s)"); return true; }
+    say("tier B over a link below 32 GB/s: the controller never finds a gain");
+    return false;
 }
 
 }  // namespace strata::ling32

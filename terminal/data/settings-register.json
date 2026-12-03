@@ -1329,12 +1329,12 @@
    "launch_sets": [
     {
      "file": "app/host/server/native-resources.mjs",
-     "line": 200,
+     "line": 201,
      "value": "String(gib)"
     },
     {
      "file": "app/host/server/native-resources.mjs",
-     "line": 201,
+     "line": 202,
      "value": "${gib}"
     }
    ],
@@ -1791,7 +1791,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4589,
+     "line": 4591,
      "value": "\"1\""
     }
    ],
@@ -4661,7 +4661,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 1343,
+     "line": 1442,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -4694,7 +4694,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 1341,
+     "line": 1440,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -4763,7 +4763,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4587,
+     "line": 4589,
      "value": "\"1\""
     }
    ],
@@ -5387,7 +5387,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9228
+     "line": 9230
     }
    ],
    "doc_mentions": [
@@ -8965,7 +8965,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4590,
+     "line": 4592,
      "value": "\"1\""
     }
    ],
@@ -10534,7 +10534,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4586,
+     "line": 4588,
      "value": "\"1\""
     }
    ],
@@ -10680,7 +10680,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4586,
+     "line": 4588,
      "value": "\"1\""
     }
    ],
@@ -10786,7 +10786,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4586,
+     "line": 4588,
      "value": "\"1\""
     }
    ],
@@ -10925,7 +10925,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4586,
+     "line": 4588,
      "value": "\"2\""
     }
    ],
@@ -11112,7 +11112,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4590,
+     "line": 4592,
      "value": "\"1\""
     }
    ],
@@ -15143,7 +15143,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INKLING_KV.md:77"
+    "docs/INKLING_KV.md:93"
    ],
    "first_commit": "51a605564a",
    "first_date": "2026-11-26",
@@ -21041,7 +21041,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 5748,
+     "line": 6216,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21113,7 +21113,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
-     "line": 1789,
+     "line": 1791,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -21377,7 +21377,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
-     "line": 4300,
+     "line": 4308,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -21476,7 +21476,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
-     "line": 2742,
+     "line": 2750,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -21509,7 +21509,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
-     "line": 4312,
+     "line": 4320,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -21615,13 +21615,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
-     "line": 769,
+     "line": 771,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     },
     {
      "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
-     "line": 1336,
+     "line": 1338,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -21687,13 +21687,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 1594,
+     "line": 1626,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2115,
+     "line": 2147,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21726,7 +21726,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2113,
+     "line": 2145,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -22753,13 +22753,13 @@
     },
     {
      "file": "engine/src/inkling2/sycl/ink_sycl_backend.cpp",
-     "line": 126,
+     "line": 129,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/sycl/ink_sycl_backend.cpp",
-     "line": 129,
+     "line": 132,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -22776,7 +22776,7 @@
    "engine_sets": [
     {
      "file": "engine/src/inkling2/sycl/ink_sycl_backend.cpp",
-     "line": 126
+     "line": 129
     }
    ],
    "engine_defaults": [],
@@ -22805,7 +22805,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 1108,
+     "line": 1204,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -22868,6 +22868,109 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_ELASTIC_EXPERTS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/ink_elastic_sec4.hpp",
+     "line": 146,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INKLING_KV.md:64"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling CUDA, elastic expert pool (0.2.25): d_sec4 in virtual memory, the global K/V grows on the card and takes 2 MiB chunks from the coldest experts instead of spilling to host RAM. On by default where virtual memory exists; 0 = one cudaMalloc as before.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_ELASTIC_HEAT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_runner.cuh",
+     "line": 2597,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling CUDA, elastic expert pool: choose the experts to give up by the router's own counts of the last tokens (32-token half-life) instead of the pack's order. Measured no gain, so off; 1 = on.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_ELASTIC_MIN_EXP_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/ink_elastic_sec4.hpp",
+     "line": 154,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INKLING_KV.md:65"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "default",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling CUDA, elastic expert pool: the floor of experts that stay on the card (256..32768 MiB, default 1536).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_EXACT",
    "backends": [
     "cuda-hip"
@@ -22875,7 +22978,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2116,
+     "line": 2148,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -22889,13 +22992,14 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INKLING_KV.md:70"
+    "docs/INKLING_KV.md:58",
+    "docs/INKLING_KV.md:86"
    ],
    "first_commit": "7d1ae1e5d6",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
-   "last_commit": "0b58d83200",
-   "last_date": "2026-11-23",
+   "last_commit": "580852d82f",
+   "last_date": "2026-12-02",
    "status": "default",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA hybrid (0221 INKPLACE): which lane computes the cold experts. Unset (default) = speed-first: a short launch probe times the CPU lane and the card copy-in lane on this placement and keeps the CPU lane unless the copy-in lane is at least 10% faster, with one INFO line. =1 forces the copy-in lane (identical bits wherever an expert lives, PCIe bound); =0 forces the CPU lane.",
@@ -22910,7 +23014,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 1512,
+     "line": 1513,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
+     "line": 1537,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23130,7 +23240,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
-     "line": 2032,
+     "line": 2034,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -23163,7 +23273,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_moe_cuda.cuh",
-     "line": 4517,
+     "line": 4544,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23196,7 +23306,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_moe_cuda.cuh",
-     "line": 4540,
+     "line": 4567,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23269,7 +23379,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 2956,
+     "line": 3282,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -23308,7 +23418,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 2959,
+     "line": 3285,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23541,7 +23651,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sycl_backend.cpp",
-     "line": 108,
+     "line": 111,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -23712,7 +23822,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_moe_cuda.cuh",
-     "line": 4524,
+     "line": 4551,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23745,7 +23855,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_moe_cuda.cuh",
-     "line": 4526,
+     "line": 4553,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23778,7 +23888,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_moe_cuda.cuh",
-     "line": 4528,
+     "line": 4555,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23811,7 +23921,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_moe_cuda.cuh",
-     "line": 4527,
+     "line": 4554,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -24101,7 +24211,19 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 3124,
+     "line": 956,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/cuda/ink_runner.cuh",
+     "line": 1176,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/cuda/ink_runner.cuh",
+     "line": 3462,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -24136,7 +24258,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 6821,
+     "line": 7289,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -24150,13 +24272,13 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INKLING_KV.md:73"
+    "docs/INKLING_KV.md:89"
    ],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "580852d82f",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "580852d82f",
+   "last_date": "2026-12-02",
    "status": "rollback",
    "owner": "inkling2/cuda",
    "note": "Rollback (0.2.25): =1 brings back the old cold-expert lane rule of the launch probe (one probe per lane, the CPU lane unless the copy-in lane is 10% faster). The default now runs the probe three times, alternating the lanes, and keeps the median of each: the exact (copy-in) lane unless the CPU lane is clearly (10%) faster, a tie going to the exact lane. A quiet RTX 5070 12 GB measured CPU 9.0-9.2 ms against copy-in 8.7 and the old rule kept the slower CPU lane (decode 65-68 tok/s and 34 on a 4K document against 73 and 56 with the copy-in lane). STRATA_INK_EXACT=1 or 0 still forces a lane.",
@@ -24513,7 +24635,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
-     "line": 1920,
+     "line": 1922,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -24546,7 +24668,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_moe_cuda.cuh",
-     "line": 4441,
+     "line": 4468,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -24717,43 +24839,43 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
-     "line": 768,
+     "line": 770,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     },
     {
      "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
-     "line": 825,
+     "line": 827,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     },
     {
      "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
-     "line": 1165,
+     "line": 1167,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     },
     {
      "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
-     "line": 1198,
+     "line": 1200,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     },
     {
      "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
-     "line": 1333,
+     "line": 1335,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     },
     {
      "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
-     "line": 1715,
+     "line": 1717,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     },
     {
      "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
-     "line": 1769,
+     "line": 1771,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -24786,7 +24908,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
-     "line": 5064,
+     "line": 5072,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -24819,7 +24941,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
-     "line": 2033,
+     "line": 2035,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -24885,7 +25007,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
-     "line": 2406,
+     "line": 2408,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -24918,7 +25040,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
-     "line": 2488,
+     "line": 2490,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -24951,18 +25073,12 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
-     "line": 3915,
-     "backend": "sycl",
-     "fn": "env_truthy_arc"
-    },
-    {
-     "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
-     "line": 6781,
+     "line": 34,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
    ],
-   "parse": "flag",
+   "parse": "string",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -24974,7 +25090,7 @@
    "first_commit": "c10238703b",
    "first_date": "2026-12-02",
    "since": null,
-   "last_commit": "c10238703b",
+   "last_commit": "1df20c491f",
    "last_date": "2026-12-02",
    "status": "rollback",
    "owner": "owner-intelarc",
@@ -24990,7 +25106,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
-     "line": 4844,
+     "line": 4852,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -25023,7 +25139,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
-     "line": 2741,
+     "line": 2749,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -25056,13 +25172,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
-     "line": 2452,
+     "line": 2454,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     },
     {
      "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
-     "line": 2515,
+     "line": 2517,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -25134,7 +25250,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
-     "line": 5047,
+     "line": 5055,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -25167,7 +25283,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
-     "line": 6449,
+     "line": 6457,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -25200,7 +25316,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 1668,
+     "line": 1700,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -25497,7 +25613,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_moe_cuda.cuh",
-     "line": 4366,
+     "line": 4393,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -25596,7 +25712,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 1713,
+     "line": 1745,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -25767,7 +25883,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_moe_cuda.cuh",
-     "line": 4522,
+     "line": 4549,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -25833,7 +25949,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
-     "line": 4862,
+     "line": 4870,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -25866,7 +25982,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
-     "line": 4850,
+     "line": 4858,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -28901,7 +29017,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2111,
+     "line": 2143,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -29957,7 +30073,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_attn_tc.cuh",
-     "line": 590,
+     "line": 659,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -29985,6 +30101,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_TC_ATTN_KV8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_attn_tc.cuh",
+     "line": 694,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling CUDA (0.2.25): run the tensor-core split-K attention also for K8V8 / K8V4 K/V (the old kernel otherwise).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_TC_ATTN_MIN_CTX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_attn_tc.cuh",
+     "line": 684,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "default",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling CUDA (0.2.25): below this K/V capacity (allocated global positions) the old attention kernel keeps the global visits (default 0 = no gate).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_TC_ATTN_NBUF",
    "backends": [
     "cuda-hip"
@@ -29992,7 +30174,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_attn_tc.cuh",
-     "line": 583,
+     "line": 652,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -30027,7 +30209,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_attn_tc.cuh",
-     "line": 568,
+     "line": 637,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -30093,7 +30275,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2110,
+     "line": 2142,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -30126,7 +30308,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2519,
+     "line": 2551,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -30159,7 +30341,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2623,
+     "line": 2667,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -30192,7 +30374,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2621,
+     "line": 2665,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -30225,7 +30407,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2622,
+     "line": 2666,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -30324,7 +30506,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 1550,
+     "line": 1582,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -30511,6 +30693,109 @@
    "status": "research",
    "owner": "inkling2/cuda",
    "note": "Precision form of the GPU picture reader's matrix products (BF16 tensor cores by default, FP32-class accuracy); diagnostic A/B.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_VRAM_GUARD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/platform/vram_guard.cpp",
+     "line": 267,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INKLING_KV.md:63"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling, elastic expert pool (0.2.25): live VRAM pressure guard (platform/vram_guard): sheds experts when other programs take memory, takes them back when it is given back. 0 = off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_VRAM_HIGH_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/platform/vram_guard.cpp",
+     "line": 272,
+     "backend": "cuda-hip",
+     "fn": "env_u64"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "default",
+   "owner": "inkling2/cuda",
+   "note": "VRAM guard: headroom above which shed experts may come back (128..8192 MiB, default 512).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_VRAM_LOW_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/platform/vram_guard.cpp",
+     "line": 271,
+     "backend": "cuda-hip",
+     "fn": "env_u64"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INKLING_KV.md:65"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "default",
+   "owner": "inkling2/cuda",
+   "note": "VRAM guard: headroom below which experts are shed (64..4096 MiB, default 192).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -33380,7 +33665,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 373,
+     "line": 669,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33394,11 +33679,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "55e42b3818",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "dc10bc0a03",
+   "last_date": "2026-12-01",
    "status": "default",
    "owner": "L32",
    "note": "adaptive expert tier: on where the RAM tier is read in place (the Windows iGPU); =0 / =1 overrides. Measured on one machine (Strix) and one 48-prompt session",
@@ -33413,7 +33698,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 374,
+     "line": 670,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33427,11 +33712,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "55e42b3818",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "55e42b3818",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "adaptive tier: decay of the access counts, default 0.99 (0.5 to 0.9999)",
@@ -33446,7 +33731,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 375,
+     "line": 671,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33460,11 +33745,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "55e42b3818",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "55e42b3818",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "adaptive tier: margin a candidate must beat the evicted expert by, default 0.5",
@@ -33479,7 +33764,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 376,
+     "line": 672,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33493,11 +33778,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "55e42b3818",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "55e42b3818",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "adaptive tier: smallest count that can be admitted, default 2",
@@ -33512,7 +33797,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 377,
+     "line": 673,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33526,11 +33811,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "dc10bc0a03",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "dc10bc0a03",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "adaptive tier: largest admit queue, default 16 (1 to 256)",
@@ -33545,7 +33830,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 379,
+     "line": 675,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33559,11 +33844,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "dc10bc0a03",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "dc10bc0a03",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "adaptive tier: quarantine length of a just-evicted expert, default 24 (2 to 4000)",
@@ -33578,7 +33863,40 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 378,
+     "line": 674,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "dc10bc0a03",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "dc10bc0a03",
+   "last_date": "2026-12-01",
+   "status": "research",
+   "owner": "L32",
+   "note": "adaptive tier: spare slots kept free, default 8 (1 to 64)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_ALFLB_LOOKAHEAD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_layers.cu",
+     "line": 1785,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33599,7 +33917,7 @@
    "last_date": null,
    "status": "research",
    "owner": "L32",
-   "note": "adaptive tier: spare slots kept free, default 8 (1 to 64)",
+   "note": "=0 / =1 overrides the parallel router kernel for the lookahead lists (default: HIP 1, CUDA 0)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -33611,7 +33929,7 @@
    "reads": [
     {
      "file": "engine/include/strata/ling32/ling32_tier_planner.hpp",
-     "line": 225,
+     "line": 228,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33625,11 +33943,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "967ac817e3",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "967ac817e3",
+   "last_date": "2026-12-01",
    "status": "rollback",
    "owner": "L32",
    "note": "=0: one slot size (the largest slab) for every expert instead of the planner's two sizes",
@@ -33644,7 +33962,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_model.cu",
-     "line": 537,
+     "line": 548,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33658,11 +33976,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "affcba0e32",
+   "first_date": "2026-11-30",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "affcba0e32",
+   "last_date": "2026-11-30",
    "status": "rollback",
    "owner": "L32",
    "note": "=1: the experts section is read with the buffered reader; the Windows default is unbuffered reads (FILE_FLAG_NO_BUFFERING)",
@@ -33691,11 +34009,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "f6bb2eb723",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "f6bb2eb723",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "=ref: the scalar reference unpack for the CPU experts (a check against the vector kernel)",
@@ -33710,12 +34028,111 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1086,
+     "line": 1230,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "b17847cd0b",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "b17847cd0b",
+   "last_date": "2026-12-01",
+   "status": "research",
+   "owner": "L32",
+   "note": "writes the logits of the last prompt position to this file (bit-identity gates compare the files)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_GATE_ROWS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_kernels.cu",
+     "line": 586,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "dd8323ad95",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "dd8323ad95",
+   "last_date": "2026-12-02",
+   "status": "rollback",
+   "owner": "L32",
+   "note": "=0: the router gate of prefill chunks uses the one-row float GEMV again (the row-blocked version is bit-identical, 4 rows per warp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_GPU_CAP_GIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 310,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "",
+   "note": "Windows integrated GPU: the per-process GPU allocation cap in GiB, instead of the engine's own figure (cudaMemGetInfo); for a PC where the figure is wrong",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_H2D_GBPS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 677,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -33731,40 +34148,7 @@
    "last_date": null,
    "status": "research",
    "owner": "L32",
-   "note": "writes the logits of the last prompt position to this file (bit-identity gates compare the files)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_L32_GATE_ROWS",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/ling32/ling32_kernels.cu",
-     "line": 581,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "on",
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
-   "status": "rollback",
-   "owner": "L32",
-   "note": "=0: the router gate of prefill chunks uses the one-row float GEMV again (the row-blocked version is bit-identical, 4 rows per warp)",
+   "note": "test hook: replaces the measured host-to-device link (GB/s) that --mtp-auto and the serve INFO line use (ling32_mtp_auto_regress)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -33790,14 +34174,119 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "293c0f40cb",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "293c0f40cb",
+   "last_date": "2026-12-01",
+   "status": "default",
+   "owner": "L32",
+   "note": "the two-threads-per-column KDA chunk walk: on by default on AMD (the one-thread form spills), off elsewhere; =0 / =1 forces it",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_KV_FORCE_RELEASE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_engine.cu",
+     "line": 464,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/ling32_engine.cu",
+     "line": 703,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
    "first_commit": null,
    "first_date": null,
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "default",
+   "status": "research",
    "owner": "L32",
-   "note": "the two-threads-per-column KDA chunk walk: on by default on AMD (the one-thread form spills), off elsewhere; =0 / =1 forces it",
+   "note": "test hook: =1 gives one chunk of 64 pool slots back at every growth step of the lazy latent KV, even when the card has room (ling32_kv_grow_regress)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_LAZY_KV",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 229,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "L32",
+   "note": "=0: the latent KV cache is reserved for the whole context up front again (tier B / C reserve min(ctx, 16384) rows and grow with the conversation, giving pool slots back when the card has no room; --kv-init N sets the first capacity, 0 = everything)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_LAZY_OOM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_engine.cu",
+     "line": 489,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "L32",
+   "note": "test hook: =1 makes the first allocation after the tier store is attached fail once, so the lazy latent KV's release-pool-slots-and-retry path runs (ling32_kv_grow_regress)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -33809,7 +34298,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 68,
+     "line": 69,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33823,11 +34312,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "ff4b0431b0",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "ff4b0431b0",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "lookahead debug level, default 0",
@@ -33856,11 +34345,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "55e42b3818",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "55e42b3818",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "where the tier lookahead predictor runs: =1 on the compute stream (the default on AMD, where a second stream cost 11 ms a token), =0 on its own stream (the default on CUDA)",
@@ -33889,11 +34378,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "ff4b0431b0",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "ff4b0431b0",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "times the lookahead ranking and prints it",
@@ -33908,7 +34397,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1627,
+     "line": 1782,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33922,14 +34411,305 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "ae56704e44",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "ae56704e44",
+   "last_date": "2026-12-02",
+   "status": "rollback",
+   "owner": "L32",
+   "note": "=0: the expanded-form MLA is not the default of prefill chunks of 1024+ tokens on NVIDIA sm_80+ (the absorbed form again, as before 0.2.25); --mla-prefill absorbed|expanded still chooses explicitly",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_MOE_DEC",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe.cpp",
+     "line": 180,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe.cpp",
+     "line": 180,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
    "first_commit": null,
    "first_date": null,
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "rollback",
+   "status": "research",
+   "owner": "",
+   "note": "Intel Arc (SYCL) engine tuning and measurement knob of the Ling-3.2-Air engine (L32-SYCL, f-ling32-sycl efddd28358): research, not set by the launcher, leave unset.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_MOE_GRF",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 400,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 400,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 438,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 438,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "",
+   "note": "Intel Arc (SYCL) engine tuning and measurement knob of the Ling-3.2-Air engine (L32-SYCL, f-ling32-sycl efddd28358): research, not set by the launcher, leave unset.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_MOE_TN",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 487,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 487,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "",
+   "note": "Intel Arc (SYCL) engine tuning and measurement knob of the Ling-3.2-Air engine (L32-SYCL, f-ling32-sycl efddd28358): research, not set by the launcher, leave unset.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_MOE_XCH",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 533,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 533,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 557,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 557,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "",
+   "note": "Intel Arc (SYCL) engine tuning and measurement knob of the Ling-3.2-Air engine (L32-SYCL, f-ling32-sycl efddd28358): research, not set by the launcher, leave unset.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_MOE_XMX",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 459,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 488,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "",
+   "note": "Intel Arc (SYCL) engine tuning and measurement knob of the Ling-3.2-Air engine (L32-SYCL, f-ling32-sycl efddd28358): research, not set by the launcher, leave unset.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_MOE_XMX_MIN",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 488,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 488,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "",
+   "note": "Intel Arc (SYCL) engine tuning and measurement knob of the Ling-3.2-Air engine (L32-SYCL, f-ling32-sycl efddd28358): research, not set by the launcher, leave unset.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_MTP_AUTO_MIN_CARD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 819,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "-1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
    "owner": "L32",
-   "note": "=0: the expanded-form MLA is not the default of prefill chunks of 1024+ tokens on NVIDIA sm_80+ (the absorbed form again, as before 0.2.25); --mla-prefill absorbed|expanded still chooses explicitly",
+   "note": "test hook: replaces the card-expert count (pool slots + card prefix) below which --mtp-auto leaves the sidecar out in tier B (default 4500; 0: off; ling32_mtp_auto_regress)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -33941,7 +34721,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1656,
+     "line": 1917,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33955,11 +34735,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "da6bbe2614",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "da6bbe2614",
+   "last_date": "2026-12-02",
    "status": "rollback",
    "owner": "L32",
    "note": "=0: the MTP cost model does not floor a row in between at the line of the rows that still miss (the default does)",
@@ -33974,7 +34754,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 63,
+     "line": 61,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33988,11 +34768,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "a3af2b86f0",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "a3af2b86f0",
+   "last_date": "2026-12-02",
    "status": "rollback",
    "owner": "L32",
    "note": "=0: the MTP layer's 2 / 3-bit experts use the per-pair kernels in prefill chunks again (default: grouped tensor-core tiles on CUDA; HIP always per-pair); the drafter only, the verify stays exact",
@@ -34007,7 +34787,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1385,
+     "line": 1645,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34021,11 +34801,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "c6368c0e16",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "7ba65b411c",
+   "last_date": "2026-12-02",
    "status": "opt-in",
    "owner": "L32",
    "note": "=1: the MTP cost table is measured online; off by default (1.2 to 1.4 percent worse in the R9700 ABAB)",
@@ -34040,7 +34820,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1386,
+     "line": 1646,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34054,11 +34834,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "816d5e65f6",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "e2192bb5f8",
+   "last_date": "2026-12-01",
    "status": "rollback",
    "owner": "L32",
    "note": "=0: the MTP controller's plain-step option is off (default on)",
@@ -34073,13 +34853,13 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 325,
+     "line": 381,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 725,
+     "line": 856,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34093,11 +34873,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "3005bbf0ef",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "3005bbf0ef",
+   "last_date": "2026-12-01",
    "status": "rollback",
    "owner": "L32",
    "note": "=0: the MTP sidecar's experts stay a resident block on the card instead of going through the expert pool",
@@ -34112,7 +34892,40 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1491,
+     "line": 1751,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "8b616985ad",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "8b616985ad",
+   "last_date": "2026-12-01",
+   "status": "research",
+   "owner": "L32",
+   "note": "=1 (eager runs, no --graph): GPU time of the parts of an MTP cycle, printed at the end",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_MTP_TC_CHECK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_engine.cu",
+     "line": 65,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34133,26 +34946,26 @@
    "last_date": null,
    "status": "research",
    "owner": "L32",
-   "note": "=1 (eager runs, no --graph): GPU time of the parts of an MTP cycle, printed at the end",
+   "note": "measurement only: =1 runs the MTP layer's grouped tensor-core experts and the per-pair kernels on the same inputs of prefill chunks and prints the max difference over the rms of the reference (first 12 calls)",
    "retire_after": "",
    "retired_in": ""
   },
   {
-   "name": "STRATA_L32_PF_COV",
+   "name": "STRATA_L32_MTP_TIER_KMAX",
    "backends": [
     "cuda-hip"
    ],
    "reads": [
     {
-     "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 397,
+     "file": "engine/src/ling32/ling32_engine.cu",
+     "line": 338,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": null,
-   "code_default": null,
+   "code_default": "1",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -34166,19 +34979,52 @@
    "last_date": null,
    "status": "research",
    "owner": "L32",
-   "note": "=1: coverage statistics of the history and of the predicted unions of the prefetch",
+   "note": "N raises the cap of the adaptive MTP controller on a tier store (default 1: plain decode or K = 1; larger verify batches pull extra experts over the link)",
    "retire_after": "",
    "retired_in": ""
   },
   {
-   "name": "STRATA_L32_PF_LEAD",
+   "name": "STRATA_L32_PF_COV",
    "backends": [
     "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 388,
+     "line": 694,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "55e42b3818",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "55e42b3818",
+   "last_date": "2026-12-01",
+   "status": "research",
+   "owner": "L32",
+   "note": "=1: coverage statistics of the history and of the predicted unions of the prefetch",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_PF_K",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_tier_store.cu",
+     "line": 695,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34197,6 +35043,39 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
+   "status": "research",
+   "owner": "L32",
+   "note": "measurement: which lookahead predictor (2 or 4; 1 needs the k1 config) drives the prefetch in a genjobs run (0: the mode own: B k=4)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_PF_LEAD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_tier_store.cu",
+     "line": 685,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "4c1985f5c1",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "4c1985f5c1",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "prefetch is issued when the compute is at most this many layers before the target layer, default 2",
@@ -34211,7 +35090,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 398,
+     "line": 696,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34225,11 +35104,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "4c1985f5c1",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "4c1985f5c1",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "=1 (experiment): SSD prefetch reads stay in the ring, no copy into a card slot",
@@ -34244,7 +35123,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 394,
+     "line": 691,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34258,11 +35137,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "4c1985f5c1",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "4c1985f5c1",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "=1: no SSD prefetch (RAM-tier prefetch only)",
@@ -34277,7 +35156,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 390,
+     "line": 687,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34291,11 +35170,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "4c1985f5c1",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "4c1985f5c1",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "prefetch: rank cut-off of the predicted list, default 8 (1 to 32)",
@@ -34310,7 +35189,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 395,
+     "line": 692,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34324,11 +35203,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "2211376e72",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "2211376e72",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "=1: decode prefetch only for experts that are on the SSD (the RAM tier and the card are left to the demand path)",
@@ -34343,7 +35222,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 392,
+     "line": 689,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34357,11 +35236,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "4c1985f5c1",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "4c1985f5c1",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "=1: no SSD prefetch while a demand read is unfinished",
@@ -34376,7 +35255,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 391,
+     "line": 688,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34390,11 +35269,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "4c1985f5c1",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "4c1985f5c1",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "at most this many SSD prefetch reads unfinished, default 0 (no limit)",
@@ -34409,7 +35288,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 393,
+     "line": 690,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34423,14 +35302,14 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "ff4b0431b0",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
-   "status": "research",
+   "last_commit": "ff4b0431b0",
+   "last_date": "2026-12-01",
+   "status": "rollback",
    "owner": "L32",
-   "note": "experts per layer prefetched for a speculative verify batch, default 0 (off), up to 64",
+   "note": "experts per layer prefetched for a speculative (MTP) verify batch of 2..16 tokens, up to 64; default 4 on CUDA (RTX 5090: 116.8 -> 121.4 tok/s with MTP, exact), 0 on HIP (not measured); =0 switches it off",
    "retire_after": "",
    "retired_in": ""
   },
@@ -34442,7 +35321,13 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 597,
+     "line": 615,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/ling32_tier_store.cu",
+     "line": 997,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34456,11 +35341,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "01cc64f36b",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "01cc64f36b",
+   "last_date": "2026-12-02",
    "status": "research",
    "owner": "L32",
    "note": "test hook: =1 makes the tier store treat its big pinned host allocation (warm prefix, SSD ring) as refused, so the ordinary-pages fallback runs (z440 fixtures; the real trigger is the Windows driver pinning at most about half of the RAM)",
@@ -34475,7 +35360,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 598,
+     "line": 998,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34489,11 +35374,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "01cc64f36b",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "01cc64f36b",
+   "last_date": "2026-12-02",
    "status": "research",
    "owner": "L32",
    "note": "test hook: refuses every cudaHostRegister of the pinned-memory fallback above this many MiB, so a partly pinned warm prefix can be tested",
@@ -34508,7 +35393,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 382,
+     "line": 678,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34522,11 +35407,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "f6bb2eb723",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "f6bb2eb723",
+   "last_date": "2026-12-01",
    "status": "rollback",
    "owner": "L32",
    "note": "=1 forces and =0 forbids the preload of the RAM pool at the start; otherwise the plan's pool mode decides",
@@ -34534,48 +35419,15 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_L32_ROUTE_TRACE",
+   "name": "STRATA_L32_PROBE_ALLOC",
    "backends": [
-    "cuda-hip"
+    "hip"
    ],
    "reads": [
     {
-     "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 409,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
-   "status": "research",
-   "owner": "L32",
-   "note": "measurement only: the true routing of every decode layer written to this file",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_L32_SEGMENTED",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/ling32/ling32_model.cu",
-     "line": 498,
-     "backend": "cuda-hip",
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 317,
+     "backend": "hip",
      "fn": "getenv"
     }
    ],
@@ -34593,6 +35445,171 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
+   "status": "rollback",
+   "owner": "",
+   "note": "Windows + HIP integrated GPU (Strix Halo): 1 restores the old allocation-cap probe (allocate 1 GiB pieces until failure), which over-reports on a 96 GB carve-out and hangs the first device copy; the default is cudaMemGetInfo before any allocation (L32-HIP, f-ling32-hip4 56b0ab1279)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_REGROW",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 218,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "L32",
+   "note": "tier B / C pool regrow after prefill (L32-SMALL): 1 = on, 0 = off; unset: ON on NVIDIA when the prefill chunk is 2048 or more (the activation scratch of the chunk is given back to the expert pool for decode and taken again for the next prompt; ids identical, RTX 3090: decode +5 % against chunk 2048 without it), OFF on AMD. --regrow on|off overrides.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_REGROW_RESERVE_MB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_tier_store.cu",
+     "line": 1145,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "192",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "L32",
+   "note": "regrow: megabytes of the prefill scratch kept after the prompt (the decode need); default from the planner (L32-SMALL)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_ROUTE_EARLY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_tier_store.cu",
+     "line": 684,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "",
+   "note": "L32-HIP: route the next layer early (AMD, f-ling32-int 6d7e4a9d97); research, default off, not set by the launcher",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_ROUTE_TRACE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_tier_store.cu",
+     "line": 707,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f6bb2eb723",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "f6bb2eb723",
+   "last_date": "2026-12-01",
+   "status": "research",
+   "owner": "L32",
+   "note": "measurement only: the true routing of every decode layer written to this file",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_SEGMENTED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_model.cu",
+     "line": 505,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d77a496e0b",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "d77a496e0b",
+   "last_date": "2026-12-01",
    "status": "opt-in",
    "owner": "L32",
    "note": "=1: the experts section is allocated on the card in chunks (1 GiB down to 16 MiB pieces) instead of one block",
@@ -34607,13 +35624,13 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_model.cu",
-     "line": 374,
+     "line": 375,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/ling32/ling32_model.cu",
-     "line": 383,
+     "line": 387,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34627,11 +35644,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "d77a496e0b",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "d77a496e0b",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "stop the segmented allocation at this many MiB of device chunks (tests of the part that stays pinned)",
@@ -34646,7 +35663,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 389,
+     "line": 686,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34660,11 +35677,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "176aff27da",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "176aff27da",
+   "last_date": "2026-12-01",
    "status": "rollback",
    "owner": "L32",
    "note": "=0 turns the span hint off",
@@ -34679,7 +35696,73 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1425,
+     "line": 1685,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "62d3d48c04",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "62d3d48c04",
+   "last_date": "2026-12-02",
+   "status": "rollback",
+   "owner": "L32",
+   "note": "=0: speculative (MTP) requests prefill through the per-chunk loop again (default with a tier store: layer-major spans, the MTP layer's cache rows follow each span)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_SPLIT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_tier_store.cu",
+     "line": 693,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2211376e72",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "2211376e72",
+   "last_date": "2026-12-01",
+   "status": "research",
+   "owner": "L32",
+   "note": "pieces per SSD slab read, default 1 (up to 8)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_TC_FORCE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 925,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34698,22 +35781,226 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "rollback",
+   "status": "research",
    "owner": "L32",
-   "note": "=0: the speculative verify goes back to the chunk loop (the MTP layer cache rows follow each span otherwise)",
+   "note": "measurement only: keeps the tensor-core kernel flags on a card below sm_70 (L32-SMALL, Turing and Volta tensor-core prefill)",
    "retire_after": "",
    "retired_in": ""
   },
   {
-   "name": "STRATA_L32_SPLIT",
+   "name": "STRATA_L32_TC_STAGES",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_kernels.hpp",
+     "line": 81,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "889cfb3998",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "889cfb3998",
+   "last_date": "2026-12-02",
+   "status": "research",
+   "owner": "L32",
+   "note": "=1 / 2 forces one or two weight stages in the tensor-core prefill GEMMs; unset: picked per device by measured occupancy (one stage when it keeps more blocks per SM; sm_80 / sm_90 keep two)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_TIER_CHECK",
    "backends": [
     "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 396,
+     "line": 698,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "909a360ba7",
+   "first_date": "2026-11-30",
+   "since": null,
+   "last_commit": "909a360ba7",
+   "last_date": "2026-11-30",
+   "status": "research",
+   "owner": "L32",
+   "note": "=1: loads a mirror of the experts section (up to 256 MiB) to check the tier reads against",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_TIER_FAKE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_tier_store.cu",
+     "line": 699,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2cf2383d7c",
+   "first_date": "2026-11-30",
+   "since": null,
+   "last_commit": "3005bbf0ef",
+   "last_date": "2026-12-01",
+   "status": "research",
+   "owner": "L32",
+   "note": "=1: every expert is read from a slab on the card (a timing floor, wrong answers); crashes with --genjobs",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_TIER_GROUPED_OFF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 916,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d0f600ed16",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "d0f600ed16",
+   "last_date": "2026-12-02",
+   "status": "rollback",
+   "owner": "L32",
+   "note": "set (any value): the tiers use the per-pair routed-expert kernels again (the grouped tensor-core experts are the tier default since 0.2.25; --no-tier-tc-moe does the same)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_TIER_SPIN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_tier_store.cu",
+     "line": 683,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "4902593d65",
+   "first_date": "2026-11-30",
+   "since": null,
+   "last_commit": "4902593d65",
+   "last_date": "2026-11-30",
+   "status": "research",
+   "owner": "L32",
+   "note": "=1: the per-layer wait spins on an event instead of cudaStreamSynchronize (no wake-up latency, 40 syncs a token)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_TRACE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_engine.cu",
+     "line": 488,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "6f0121af24",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "6f0121af24",
+   "last_date": "2026-12-01",
+   "status": "research",
+   "owner": "L32",
+   "note": "prints every device allocation",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_TRUNK_XMX",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 552,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 552,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -34732,25 +36019,31 @@
    "last_commit": null,
    "last_date": null,
    "status": "research",
-   "owner": "L32",
-   "note": "pieces per SSD slab read, default 1 (up to 8)",
+   "owner": "",
+   "note": "Intel Arc (SYCL) engine tuning and measurement knob of the Ling-3.2-Air engine (L32-SYCL, f-ling32-sycl efddd28358): research, not set by the launcher, leave unset.",
    "retire_after": "",
    "retired_in": ""
   },
   {
-   "name": "STRATA_L32_TC_STAGES",
+   "name": "STRATA_L32_TRUNK_XMX_MIN",
    "backends": [
-    "cuda-hip"
+    "sycl"
    ],
    "reads": [
     {
-     "file": "engine/src/ling32/ling32_kernels.hpp",
-     "line": 79,
-     "backend": "cuda-hip",
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 553,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 553,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -34765,25 +36058,31 @@
    "last_commit": null,
    "last_date": null,
    "status": "research",
-   "owner": "L32",
-   "note": "=1 / 2 forces one or two weight stages in the tensor-core prefill GEMMs; unset: picked per device by measured occupancy (one stage when it keeps more blocks per SM; sm_80 / sm_90 keep two)",
+   "owner": "",
+   "note": "Intel Arc (SYCL) engine tuning and measurement knob of the Ling-3.2-Air engine (L32-SYCL, f-ling32-sycl efddd28358): research, not set by the launcher, leave unset.",
    "retire_after": "",
    "retired_in": ""
   },
   {
-   "name": "STRATA_L32_TIER_CHECK",
+   "name": "STRATA_L32_TRUNK_XMX_TILES",
    "backends": [
-    "cuda-hip"
+    "sycl"
    ],
    "reads": [
     {
-     "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 400,
-     "backend": "cuda-hip",
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 561,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 561,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -34798,140 +36097,8 @@
    "last_commit": null,
    "last_date": null,
    "status": "research",
-   "owner": "L32",
-   "note": "=1: loads a mirror of the experts section (up to 256 MiB) to check the tier reads against",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_L32_TIER_FAKE",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 401,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
-   "status": "research",
-   "owner": "L32",
-   "note": "=1: every expert is read from a slab on the card (a timing floor, wrong answers); crashes with --genjobs",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_L32_TIER_GROUPED_OFF",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 775,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "on",
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
-   "status": "rollback",
-   "owner": "L32",
-   "note": "set (any value): the tiers use the per-pair routed-expert kernels again (the grouped tensor-core experts are the tier default since 0.2.25; --no-tier-tc-moe does the same)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_L32_TIER_SPIN",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 387,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
-   "status": "research",
-   "owner": "L32",
-   "note": "=1: the per-layer wait spins on an event instead of cudaStreamSynchronize (no wake-up latency, 40 syncs a token)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_L32_TRACE",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 400,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "string",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
-   "status": "research",
-   "owner": "L32",
-   "note": "prints every device allocation",
+   "owner": "",
+   "note": "Intel Arc (SYCL) engine tuning and measurement knob of the Ling-3.2-Air engine (L32-SYCL, f-ling32-sycl efddd28358): research, not set by the launcher, leave unset.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -34957,11 +36124,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "213e6c89fc",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "78542b31c3",
+   "last_date": "2026-12-02",
    "status": "research",
    "owner": "L32",
    "note": "AMD WMMA routed experts: pairs per tile = 16 x this (1 or 2); 0 / unset = by the device (2 on gfx12)",
@@ -34990,11 +36157,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "213e6c89fc",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "78542b31c3",
+   "last_date": "2026-12-02",
    "status": "research",
    "owner": "L32",
    "note": "AMD WMMA (gfx11 / gfx12) trunk GEMM: tokens per block = 16 x this (2 or 4); 0 / unset = by the device (4 on gfx12)",
@@ -35015,7 +36182,7 @@
     },
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2112,
+     "line": 2144,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -35329,7 +36496,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4590,
+     "line": 4592,
      "value": "\"1\""
     }
    ],
@@ -36904,8 +38071,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "4058aa782b",
-   "last_date": "2026-11-17",
+   "last_commit": "6241e7ddf1",
+   "last_date": "2026-12-01",
    "status": "default",
    "owner": "metal/engine",
    "note": "The GPU keep-alive's interval in milliseconds (default 250; 0 turns the keep-alive off). While idle, a tiny GPU job every interval keeps the engine's GPU memory in place, so the first request after a pause does not wait (#6078). Read by metal/src/mtl_rt.mm.",
@@ -38541,7 +39708,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 12326,
+     "line": 12391,
      "value": "\"1\" if stream else \"0\""
     }
    ],
@@ -38930,10 +40097,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "59af1c1f06",
+   "first_commit": "30c4f533fd",
    "first_date": "2026-11-30",
-   "since": "v0.2.24",
-   "last_commit": "59af1c1f06",
+   "since": null,
+   "last_commit": "092272e43c",
    "last_date": "2026-11-30",
    "status": "research",
    "owner": "L32",
@@ -38963,9 +40130,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "b9447e7cab",
+   "first_commit": "52c2330f01",
    "first_date": "2026-11-30",
-   "since": "v0.2.24",
+   "since": null,
    "last_commit": "b9447e7cab",
    "last_date": "2026-11-30",
    "status": "rollback",
@@ -38996,11 +40163,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "0b66b2b000",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "3c15c6047f",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "32-head tiles in the split mode of the MLA kernel, default 2 (bit-identical to the other values)",
@@ -39181,7 +40348,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4869,
+     "line": 4871,
      "value": "\"1\""
     }
    ],
@@ -39401,7 +40568,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4589,
+     "line": 4591,
      "value": "\"1\""
     }
    ],
@@ -42745,7 +43912,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9227
+     "line": 9229
     }
    ],
    "doc_mentions": [
@@ -46782,7 +47949,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4587,
+     "line": 4589,
      "value": "\"1\""
     }
    ],
@@ -49377,7 +50544,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4591,
+     "line": 4593,
      "value": "\"1\""
     }
    ],
@@ -54650,7 +55817,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4589,
+     "line": 4591,
      "value": "\"1\""
     }
    ],
@@ -54927,7 +56094,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4589,
+     "line": 4591,
      "value": "\"1\""
     }
    ],
@@ -55137,7 +56304,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4591,
+     "line": 4593,
      "value": "\"1\""
     }
    ],
@@ -56239,7 +57406,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4161,
+     "line": 4163,
      "value": "base.get(\"ramKeep\""
     }
    ],
@@ -56697,12 +57864,12 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 9202,
+     "line": 9204,
      "value": "6"
     },
     {
      "file": "app/host/server/native-resources.mjs",
-     "line": 143,
+     "line": 144,
      "value": "String(reserve)"
     }
    ],
@@ -56781,7 +57948,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 7700,
+     "line": 7702,
      "value": "frozenset({\"0\""
     }
    ],
@@ -57468,7 +58635,7 @@
     },
     {
      "file": "terminal/setup.py",
-     "line": 4870,
+     "line": 4872,
      "value": "\"0\""
     },
     {
@@ -58878,7 +60045,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4591,
+     "line": 4593,
      "value": "\"1\""
     }
    ],
@@ -63822,6 +64989,204 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SY_CHUNK_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_tier_store.cu",
+     "line": 779,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "",
+   "note": "Intel Arc (SYCL) engine tuning and measurement knob of the Ling-3.2-Air engine (L32-SYCL, f-ling32-sycl efddd28358): research, not set by the launcher, leave unset.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SY_COPY_STATS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_tier_store.cu",
+     "line": 117,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "",
+   "note": "Intel Arc (SYCL) engine tuning and measurement knob of the Ling-3.2-Air engine (L32-SYCL, f-ling32-sycl efddd28358): research, not set by the launcher, leave unset.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SY_COPY_THREADS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_tier_store.cu",
+     "line": 115,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "4",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "",
+   "note": "Intel Arc (SYCL) engine tuning and measurement knob of the Ling-3.2-Air engine (L32-SYCL, f-ling32-sycl efddd28358): research, not set by the launcher, leave unset.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SY_DIO_DIRECT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_tier_store.cu",
+     "line": 113,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "",
+   "note": "Intel Arc (SYCL) engine tuning and measurement knob of the Ling-3.2-Air engine (L32-SYCL, f-ling32-sycl efddd28358): research, not set by the launcher, leave unset.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SY_RELAXED_LIMITS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/sycl_compat/cuda_runtime.h",
+     "line": 59,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "",
+   "note": "Intel Arc (SYCL) engine tuning and measurement knob of the Ling-3.2-Air engine (L32-SYCL, f-ling32-sycl efddd28358): research, not set by the launcher, leave unset.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SY_VERBOSE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/sycl_compat/cuda_runtime.h",
+     "line": 155,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "",
+   "note": "Intel Arc (SYCL) engine tuning and measurement knob of the Ling-3.2-Air engine (L32-SYCL, f-ling32-sycl efddd28358): research, not set by the launcher, leave unset.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_TAIL_SKIP_MAX_CACHED",
    "backends": [
     "cuda-hip"
@@ -65479,7 +66844,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4590,
+     "line": 4592,
      "value": "\"1\""
     }
    ],
@@ -67884,7 +69249,7 @@
    "family": "ling-3.2-air",
    "status": "opt-in",
    "default": "",
-   "note": "a base URL that holds the Ling-3.2-Air files (the model is not published; nothing is built in)",
+   "note": "a base URL that holds the Ling-3.2-Air files (a model held as parts: parts+<base>; the model is not published; nothing is built in)",
    "where": {
     "terminal/strata_control/ling32_family.py": "SOURCE_ENV = \"STRATA_LING32_SOURCE\""
    }
@@ -67895,7 +69260,7 @@
    "family": "ling-3.2-air",
    "status": "research",
    "default": "",
-   "note": "1 lists Ling-3.2-Air in the model list without a source or a file (the tests use it)",
+   "note": "1 lists Ling-3.2-Air in the model list without a source or a file (the tests use it); the release itself is the one word released in data/ling32-sources.json",
    "where": {
     "terminal/tools/strata_mcp.py": "STRATA_LING32_SHOW"
    }
@@ -67937,6 +69302,18 @@
    }
   },
   {
+   "name": "--vision-max-pixels N",
+   "kind": "engine-flag",
+   "family": "ling-3.2-air",
+   "status": "default",
+   "default": "1000000 on a backend that reads pictures on the processor (SYCL, any --vision-device cpu, a card under 24 GiB, an engine that says vision=cpu); off on a GPU encoder (CUDA, HIP, Metal)",
+   "note": "big pictures are downscaled to about 1 megapixel (~1000 embeddings) on CPU-encoder backends: the CPU encoder's cost grows with the patches squared (a full-HD photo ~24 s, a 12 MP photo up to ~85 s on an M5 Max; 1 MP ~6 s). Setup writes it for the planned CPU encoder and serve adds it for SYCL and --vision-device cpu (or when the engine's --info --kv line says vision=cpu); a value the person gives wins. The Mac engine encodes on the GPU now (a full-HD photo 2 s instead of 22 s), so the Mac has no cap",
+   "where": {
+    "terminal/strata_control/ling32_family.py": "VISION_PIXELS_FLAG",
+    "terminal/serve/ling32_kind.py": "with_pixel_cap"
+   }
+  },
+  {
    "name": "--probe-cap",
    "kind": "engine-flag",
    "family": "ling-3.2-air",
@@ -67949,12 +69326,12 @@
    }
   },
   {
-   "name": "--mtp on/off",
+   "name": "--mtp auto/on/off",
    "kind": "launcher-flag",
    "family": "ling-3.2-air",
    "status": "default",
-   "default": "on, except off on a discrete card of 12 GB or less",
-   "note": "the MTP sidecar (Ling-3.2-Air-MTP.strata, in the default download set, MIT): the model's own multi-token-prediction layer drafts several tokens per step and the model checks them in one pass, so the answers are the same. On by default in every tier when the sidecar is there, EXCEPT on a discrete card of 12 GB or less, where the file takes room the expert pool needs: off by default there, not downloaded, not counted by the planner (a machine with one shared memory pool, such as a Strix, a Spark or a Mac, keeps it on). `--mtp on` forces it, `--mtp off` always turns it off",
+   "default": "auto, except off on a discrete card of 12 GB or less",
+   "note": "the MTP sidecar (Ling-3.2-Air-MTP.strata, in the default download set, MIT): the model's own multi-token-prediction layer drafts several tokens per step and the model checks them in one pass, so the answers are the same. auto (the default): the ENGINE decides at start whether the sidecar pays here (`--mtp-auto`): loaded when the whole model is on the card or in one memory pool, never in tier C, and in tier B only over a host-to-device link of 32 GB/s or more (it measures the link); the status line says which it chose. EXCEPT on a discrete card of 12 GB or less, where the file takes room the expert pool needs: off by default there, not downloaded, not counted by the planner. `--mtp on` forces it, `--mtp off` always turns it off",
    "where": {
     "terminal/strata_cli/launch/cmd.py": "its MTP sidecar",
     "terminal/strata_control/ling32_family.py": "DEFAULT_MTP = True"
@@ -67965,11 +69342,35 @@
    "kind": "launcher-flag",
    "family": "ling-3.2-air",
    "status": "default",
-   "default": "the sidecar's path when MTP is on",
-   "note": "the sidecar's path in the run config; serve makes `--mtp FILE --spec mtp --spec-adaptive` from it at the start. Not kept in the arguments, because Control reads `--mtp <folder>` as Flash-Next's draft layer",
+   "default": "the sidecar's path when MTP is auto or on",
+   "note": "the sidecar's path in the run config; serve makes `--mtp FILE` (forced) or `--mtp-auto FILE` (the engine decides) plus `--spec mtp --spec-adaptive` from it at the start. Not kept in the arguments, because Control reads `--mtp <folder>` as Flash-Next's draft layer",
    "where": {
     "terminal/strata_control/ling32_family.py": "MTP_CONFIG_KEY = \"ling32_mtp\"",
     "terminal/serve/ling32_kind.py": "def _mtp_args"
+   }
+  },
+  {
+   "name": "ling32_mtp_mode (run config key)",
+   "kind": "launcher-flag",
+   "family": "ling-3.2-air",
+   "status": "default",
+   "default": "auto (also when the key is absent)",
+   "note": "the word next to the sidecar's path: `auto` (the engine decides at start) or `on` (forced); no path = off",
+   "where": {
+    "terminal/strata_control/ling32_family.py": "MTP_MODE_KEY = \"ling32_mtp_mode\"",
+    "terminal/serve/ling32_kind.py": "ling32_mtp_mode"
+   }
+  },
+  {
+   "name": "ling32_plan_tier (run config key)",
+   "kind": "launcher-flag",
+   "family": "ling-3.2-air",
+   "status": "opt-in",
+   "default": "the plan's tier (A, B or C)",
+   "note": "the tier the launcher's plan gave: what `auto` does with an engine that cannot decide by itself (no mtp_auto=1 in its --info --kv line): the sidecar only in tier A or on one memory pool",
+   "where": {
+    "terminal/strata_control/ling32_family.py": "PLAN_TIER_KEY = \"ling32_plan_tier\"",
+    "terminal/serve/ling32_kind.py": "ling32_plan_tier"
    }
   },
   {
@@ -67993,6 +69394,17 @@
    "note": "the engine's flags for the sidecar, written by serve at the start only when the file is there and the engine says mtp=1 in `--info FILE --kv`; INFO then says spec=mtp, STAT carries spec_accept, tok_per_verify and spec_k",
    "where": {
     "terminal/strata_control/ling32_family.py": "\"cuda\": [\"--spec\", \"mtp\", \"--spec-adaptive\"]"
+   }
+  },
+  {
+   "name": "--mtp-auto FILE --spec mtp --spec-adaptive",
+   "kind": "engine-flag",
+   "family": "ling-3.2-air",
+   "status": "default",
+   "default": "on (the launcher's default mode is auto)",
+   "note": "the engine decides about the sidecar after its memory plan: tier A or one memory pool loads it, tier C never, tier B only over a measured host-to-device link of 32 GB/s or more (`tier store: host-to-device link moved N GB/s`); written by serve only when the engine says mtp_auto=1 in `--info FILE --kv`; the serve INFO line then carries h2d_gbps and spec=off|mtp",
+   "where": {
+    "terminal/serve/ling32_kind.py": "--mtp-auto"
    }
   },
   {

@@ -29,7 +29,7 @@ ACCESS_WORDS = {"local": "This computer only", "lan": "My local network", "addre
                 "tailscale": "Tailscale"}
 TUNE_MODES = ("quick", "thorough", "skip")
 VISION_MODES = ("off", "on", "gpu", "cpu")
-MTP_MODES = ("on", "off")
+MTP_MODES = ("on", "off", "auto")             # auto: Ling-3.2-Air only (the engine decides at start; the default there); the other models take it as nothing said
 #: strata_control/split_engine.py MODES: the all-cards split engine on NVIDIA and AMD gfx1201 cards (auto = by itself where it is supported, the default)
 SPLIT_MODES = ("auto", "on", "off")
 #: Ling-3.2-Air (strata_control/ling32_family.py THINKING, TIERS; tests/terminal/test_ling32_launch.py keeps them the same)
@@ -432,21 +432,28 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
         return out
     try:
         from strata_control import ling32_family, ling32_fit
-        mtp_on = ling32_fit.mtp_wanted(s.mtp, default_on=ling32_family.DEFAULT_MTP, vram_gib=vram_gb, unified=bool(unified))
+        mtp_mode = ling32_fit.mtp_mode(s.mtp, default_on=ling32_family.DEFAULT_MTP, vram_gib=vram_gb, unified=bool(unified))      # auto (the default), on (forced) or off
+        engine_backend = {"amd": "hip", "intel": "sycl" if ling32_family.sycl_available() else "cuda", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")      # the chunk of the card class follows the backend (Intel only once its engine ships: the notice below says it)
         adv = ling32_fit.advise(vram_gb, float(ram_gb or 0.0), unified=unified, disk_free_gb=disk_free_gb, tier=s.tier or "auto", vram_budget_gib=s.vram_budget or 0.0,
                                 ram_budget_gib=s.ram_budget or 0.0, turbo_ssd=bool(s.turbo_ssd), ctx=s.context, vision=s.vision not in ("off", "no"),
-                                vision_device=s.vision if s.vision in ("gpu", "cpu") else "auto", mtp=mtp_on)
+                                vision_device=s.vision if s.vision in ("gpu", "cpu") else "auto", mtp="auto" if mtp_mode == "auto" else mtp_mode == "on", backend=engine_backend)
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     v = str(vendor or "").lower()
-    if v == "intel":
+    if v == "intel" and not ling32_family.sycl_available():
         out.append(Notice("warn", "Ling-3.2-Air has no Intel engine yet (it runs on NVIDIA, AMD and Apple Silicon).", "It will not start on this computer until one exists."))
+    elif v == "intel":
+        level, words = ling32_family.sycl_support(next((c.get("name") for c in (cards or []) if str(c.get("vendor") or "").lower() == "intel"), None))
+        if level != "tested":
+            out.append(Notice("warn", f"Ling-3.2-Air on Intel Arc: {words}.", "The first start compiles the kernels for this card (a few minutes); later starts are quick."))
+        if not ling32_family.SYCL_MTP_VERIFIED and s.mtp in (None, "auto"):
+            out.append(Notice("warn", "Ling-3.2-Air on Intel Arc starts without MTP (the faster-writing helper is not verified on Intel yet).", "--mtp on asks for it."))
     elif v == "amd":
         out.append(Notice("warn", "Ling-3.2-Air on AMD: tested on Radeon RX 9070 and Strix Halo class cards (RDNA 4, gfx1201 and gfx1151); other cards run unverified, older ones use slow fallback kernels.",
                           "Windows and Linux; the engine picks its kernels by the card."))
     elif v == "apple":
         low = ling32_family.metal_ram_below_advice(ram_gb)
-        out.append(Notice("warn", "Ling-3.2-Air on a Mac keeps the whole model in memory (about 84 GiB, no tiers, no pictures yet). " + ling32_family.metal_ram_advice(),
+        out.append(Notice("warn", "Ling-3.2-Air on a Mac keeps the whole model in memory (about 84 GiB, no tiers; pictures are read on the Mac's GPU). " + ling32_family.metal_ram_advice(),
                           (f"This Mac has {float(ram_gb):.0f} GB of memory: it is started anyway." if low else "")))
     elif v and v not in ("nvidia", "cuda"):
         out.append(Notice("warn", "Ling-3.2-Air runs on NVIDIA, AMD and Apple Silicon computers; this one is none of them.", "It will not start on this computer."))
@@ -458,6 +465,8 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
     elif adv["tier"] not in (None, "A") and v != "apple":              # a Mac has no tiers (its own notice above)
         out.append(Notice("warn", f"Memory tier {adv['tier']} ({ling32_fit.TIER_WORDS[adv['tier']]}) on this computer: {adv['speed']}.",
                           "A card with more video memory, or more RAM, moves it up a tier." if adv["tier"] == "B" else "More RAM or video memory shortens the SSD reads; an NVMe drive matters most."))
+    if mtp_mode == "auto" and adv["tier"] == "B":           # the engine measures the card's link at start and loads the sidecar only over a fast one: said once, with the way to force or drop it
+        out.append(Notice("warn", ling32_fit.MTP_AUTO_NOTE, "--mtp on forces it, --mtp off leaves it out."))
     if s.mtp == "on":                                       # asked for by hand: what it is, and the licence (on by default it is part of the plan and says nothing more)
         out.append(Notice("warn", ling32_fit.MTP_NOTE if adv["tier"] in ("A", None) else ling32_fit.MTP_NOTE_TIERED, "Take --mtp on away (or --mtp off) to start without it."))
         if ling32_fit.mtp_small_card(vram_gb, bool(unified)):

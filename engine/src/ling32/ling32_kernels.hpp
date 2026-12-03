@@ -25,7 +25,7 @@ namespace strata::ling32::gpu {
 // ---- programmatic dependent launch (sm_90+): a kernel launched through launch_pdl may start while the previous kernel of the stream is still running; it must call dev::pdl_wait() before it reads
 // anything the previous kernels wrote (weights may be prefetched before).  Off (plain launches) unless the engine switches it on.
 inline bool g_pdl_on = false;
-#if !defined(STRATA_USE_HIP)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_USE_SYCL)
 template <typename... KA, typename... A>
 inline void launch_pdl(void (*k)(KA...), dim3 g, dim3 b, size_t smem, cudaStream_t s, A... a) {
     cudaLaunchConfig_t cfg{};
@@ -36,13 +36,15 @@ inline void launch_pdl(void (*k)(KA...), dim3 g, dim3 b, size_t smem, cudaStream
     cfg.attrs = at; cfg.numAttrs = g_pdl_on ? 1 : 0;
     cudaLaunchKernelEx(&cfg, k, static_cast<KA>(a)...);
 }
+#elif defined(STRATA_USE_SYCL)
+// SYCL: no kernel pointers, no programmatic dependent launch (kernels are SYCL lambdas inside the launchers of src/ling32/sycl/)
 #else
 template <typename... KA, typename... A>
 inline void launch_pdl(void (*k)(KA...), dim3 g, dim3 b, size_t smem, cudaStream_t s, A... a) { hipLaunchKernelGGL(k, g, b, smem, s, static_cast<KA>(a)...); }
 #endif
 
 inline int device_smem_optin() {   // the largest dynamic shared memory a block may request on the current device (opt-in); 64 KiB where the query is not available
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(STRATA_USE_SYCL)
     return 64 * 1024;
 #else
     static std::atomic<int> cache[64];
@@ -207,6 +209,7 @@ bool router_fused_ok(int D, int E, int n_group, int top_n, int topk_group);
 void router_fused(const float* x, const float* gamma, float eps, float* cur, const float* gate_w, const float* sel_bias, float* rlog, unsigned int* counter, int topk_group, float scale, int* out_idx,
                   float* out_w, int N, cudaStream_t s);   // N <= 16 tokens: token t uses row t of x / cur / the outputs; the counter array needs N entries
 extern int g_alflb_ref;   // 1: use the one-warp reference routing kernel (tests); 0 (default): the one-block-per-token kernel with the same results
+extern int g_alflb_look;   // 1: the lookahead lists (top_n > 8) also use the parallel kernel (default: HIP 1, CUDA 0; STRATA_L32_ALFLB_LOOKAHEAD)
 void alflb_route(const float* logits, const float* add_bias, const float* sel_bias, int E, int n_group, int topk_group, int top_n, float scale, bool weights, int* out_idx,
                  float* out_w, int N, cudaStream_t s);
 
@@ -239,8 +242,8 @@ void moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_ba
                        const uint8_t* const* slab_ptrs, cudaStream_t s);
 void set_moe_max_code(int code);   // the largest S_K code among the routed experts (4, 5, 6 or 8): sizes the shared memory of the grouped-expert tiles
 void moe_tc_route(const MoeTcWork& w, const int* idx, int P, cudaStream_t s);
-void moe_tc_gu(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu, cudaStream_t s);
-void moe_tc_dn(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, cudaStream_t s);
+void moe_tc_gu(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu, cudaStream_t s, bool low_codes = false);   // low_codes: the layer has 2 / 3-bit experts (the MTP sidecar): AMD launches the two extra decoders
+void moe_tc_dn(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, cudaStream_t s, bool low_codes = false);
 // x[t] = (x[t] + ysh[t]) + sum_k w[t][k] * ye[t * top_k + k]   (ysh optional: the shared expert's output when it ran on a second stream)
 // moe_combine followed by the next layer's input rmsnorm (gamma, eps) into hout: bit-identical to the two kernels; D <= 4096
 void moe_combine_norm(float* x, const float* ye, const float* w, int N, int top_k, int D, cudaStream_t s, const float* ysh, const float* gamma, float eps, float* hout);

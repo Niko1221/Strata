@@ -4,6 +4,10 @@
 #include "ling32_kernels.hpp"
 #include <cuda_fp16.h>
 #include <cstdint>
+#include <atomic>
+#if !defined(STRATA_USE_HIP)
+#include <mma.h>
+#endif
 
 namespace strata::ling32::gpu {
 namespace dev {
@@ -298,22 +302,99 @@ __device__ __forceinline__ int wmma_row_of(int i, int lane) {
 #endif
 }
 #else
-// m16n8k16 and ldmatrix exist from sm_80: below it (Turing) they compile to nothing and the engine never launches a kernel that uses them (ling32_main.cpp switches those paths off)
+// m16n8k16 exists from sm_80.  Turing (sm_75) has m16n8k8 only: the k16 step is two k8 steps on the same accumulators (A registers {a0, a1} and B register b0 carry k 0..7, {a2, a3} and b1
+// carry k 8..15 in the same fragment layout), fp32 accumulation.  ldmatrix exists from sm_75.  Volta (sm_70) has neither: its kernels are the WMMA ones (ling32_volta.cu); this path never runs there.
 __device__ __forceinline__ void mma16816(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif __CUDA_ARCH__ >= 750
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(b0));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[2]), "r"(a[3]), "r"(b1));
 #endif
 }
 
 __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* p) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
     const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
 #endif
 }
 #endif
+#if !defined(STRATA_USE_HIP)
+// ---- Volta (sm_70): WMMA 16x16x16 fp16 with fp32 accumulation.  Volta has no mma.sync m16n8k8 / m16n8k16 and no ldmatrix; the group step of the trunk GEMM and of the grouped experts (the 4 k16 steps of one
+// 64-wide group over a 16-row weight tile and TN tokens, all from the shared tiles the kernels already stage) runs on the WMMA API instead, and the accumulators are handed back in the m16n8 layout
+// the kernels' scale step expects (cg[2 q + h][0..3] = rows g / g + 8, tokens 16 q + 8 h + 2 t, +1), through a small per-warp shared tile (the fragment layout of WMMA is opaque).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
+#define L32_VOLTA_PATH 1
+#endif
+constexpr int kVoltaCwLd = 20;                                  // floats per row of the per-warp accumulator tile (a multiple of 4 for store_matrix_sync; 20 keeps the 8 x 4 lane reads on different banks)
+constexpr size_t kVoltaCwBytes = 4 * 16 * kVoltaCwLd * 4;       // four warps
+inline size_t volta_extra_smem() {   // extra shared memory of the tensor-core kernels on the current device (sm_70 only)
+    static std::atomic<int> cc[16] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    dev &= 15;
+    if (cc[dev].load() == 0) {
+        int maj = 0, mnr = 0;
+        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev);
+        cc[dev].store(maj * 10 + mnr + 1);
+    }
+    return cc[dev].load() == 71 ? kVoltaCwBytes : 0;
+}
+#if defined(L32_VOLTA_PATH)
+// Wrow0: the warp's 16 weight rows of the tile (fp16, row stride ldw, 32-byte aligned); Xh / Xl / Xm: [token][k] activation tiles of the group (stride ldw), NT16 x 16 tokens; Cw: this warp's 16 x kVoltaCwLd floats
+template <int MODE, int NT16>
+__device__ __forceinline__ void volta_group_step(const __half* Wrow0, const __half* Xh, const __half* Xl, const __half* Xm, int ldw, float* Cw, int lane, float (&cg)[NT16 * 2][4]) {
+    using namespace nvcuda;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[NT16];
+#pragma unroll
+    for (int q = 0; q < NT16; ++q) wmma::fill_fragment(acc[q], 0.0f);
+#pragma unroll
+    for (int k16 = 0; k16 < 4; ++k16) {
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+        wmma::load_matrix_sync(fa, Wrow0 + k16 * 16, ldw);
+#pragma unroll
+        for (int q = 0; q < NT16; ++q) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+            wmma::load_matrix_sync(fb, Xh + q * 16 * ldw + k16 * 16, ldw);
+            wmma::mma_sync(acc[q], fa, fb, acc[q]);
+            if (MODE & 1) {
+                wmma::load_matrix_sync(fb, Xm + q * 16 * ldw + k16 * 16, ldw);
+                wmma::mma_sync(acc[q], fa, fb, acc[q]);
+            }
+            wmma::load_matrix_sync(fb, Xl + q * 16 * ldw + k16 * 16, ldw);
+            wmma::mma_sync(acc[q], fa, fb, acc[q]);
+        }
+    }
+    const int gq = lane >> 2, tq = lane & 3;
+#pragma unroll
+    for (int q = 0; q < NT16; ++q) {
+        __syncwarp();
+        wmma::store_matrix_sync(Cw, acc[q], kVoltaCwLd, wmma::mem_row_major);   // Cw[row][token]
+        __syncwarp();
+        cg[2 * q][0] = Cw[gq * kVoltaCwLd + 2 * tq];
+        cg[2 * q][1] = Cw[gq * kVoltaCwLd + 2 * tq + 1];
+        cg[2 * q][2] = Cw[(gq + 8) * kVoltaCwLd + 2 * tq];
+        cg[2 * q][3] = Cw[(gq + 8) * kVoltaCwLd + 2 * tq + 1];
+        cg[2 * q + 1][0] = Cw[gq * kVoltaCwLd + 8 + 2 * tq];
+        cg[2 * q + 1][1] = Cw[gq * kVoltaCwLd + 8 + 2 * tq + 1];
+        cg[2 * q + 1][2] = Cw[(gq + 8) * kVoltaCwLd + 8 + 2 * tq];
+        cg[2 * q + 1][3] = Cw[(gq + 8) * kVoltaCwLd + 8 + 2 * tq + 1];
+    }
+    __syncwarp();
+}
+#endif
+#else
+inline size_t volta_extra_smem() { return 0; }   // AMD: no sm_70 accumulator tile (the helper is called by the host-side shared-memory sizing of the tensor-core MoE kernels)
+#endif
+
 // 8 weights (two words of 4 bytes, see load_w8) -> 8 exact integers as fp16
 #if !defined(STRATA_USE_HIP) && !defined(L32_SLOW_DECODE)
 // Two weights per half2 without float conversions: a byte b placed under the high byte 0x64 is the half 1024 + b (exact), so (b | 0x6400) - 1024 = b; S8_K: (b ^ 0x80) is q + 128, minus 1152 gives
