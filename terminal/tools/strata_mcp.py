@@ -798,8 +798,10 @@ class Strata:
         vendor = str((card or {}).get("vendor") or "").lower()
         notes: list[dict] = []
         backend = {"apple": "metal", "amd": "hip", "intel": "sycl"}.get(vendor, "cuda")
+        engine_exists = backend in ling32_family.BACKENDS or (backend == "sycl" and bool(getattr(ling32_family, "SYCL_ENGINE_SHIPPED", False)))      # Intel lights up when the family says its engine ships
         if backend == "sycl":
-            notes.append({"code": "intel_no_engine"})
+            if not engine_exists:                                  # the note follows the same test as engine_exists (a shipped Intel engine has no "no engine yet")
+                notes.append({"code": "intel_no_engine"})
         elif backend == "hip":
             level, _words = ling32_family.hip_support((card or {}).get("arch"))
             if level != "tested":
@@ -817,7 +819,7 @@ class Strata:
         if backend != "metal" and ling32_fit.mtp_small_card(vram_gib, unified):
             notes.append({"code": "mtp_off_small_card"})
         # engine_exists: Intel lights up when the family says its engine ships (SYCL_ENGINE_SHIPPED)
-        return {"backend": backend, "engine_exists": backend in ling32_family.BACKENDS or (backend == "sycl" and bool(getattr(ling32_family, "SYCL_ENGINE_SHIPPED", False))), "notes": notes, "mtp_default": ling32_fit.mtp_wanted(None, default_on=ling32_family.DEFAULT_MTP, vram_gib=vram_gib, unified=unified),
+        return {"backend": backend, "engine_exists": engine_exists, "notes": notes, "mtp_default": ling32_fit.mtp_wanted(None, default_on=ling32_family.DEFAULT_MTP, vram_gib=vram_gib, unified=unified),
                 "mac": backend == "metal", "mac_advice": ling32_family.metal_ram_advice() if backend == "metal" else None}
 
     def ling32_size(self, family, model) -> dict | None:
