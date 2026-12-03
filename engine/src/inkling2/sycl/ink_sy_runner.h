@@ -161,6 +161,7 @@ struct InkSyRunner {
     int* b_moe_ucnt = nullptr;
     int* b_moe_pairs = nullptr;
     int* b_moe_n_uniq = nullptr;
+    float* sf4_scales = nullptr;
     float* b_moe_h = nullptr;
     float* b_moe_yp = nullptr;
     float* b_moe_raw = nullptr;
@@ -271,6 +272,7 @@ struct InkSyRunner {
         dfree(b_wo_raw); dfree(b_wo);
         dfree(b_mlp_in); dfree(b_r_logits); dfree(b_topk_idx); dfree(b_topk_w);
         dfree(b_moe_uexp); dfree(b_moe_uoff); dfree(b_moe_ucnt); dfree(b_moe_pairs); dfree(b_moe_n_uniq);
+        dfree(sf4_scales); sf4_scales = nullptr;
         dfree(b_moe_h); dfree(b_moe_yp); dfree(b_moe_raw); dfree(b_moe_out);
         if (mod && mod->q_peer) {
             try { mod->q_peer->wait(); } catch (...) {}
@@ -325,7 +327,7 @@ struct InkSyRunner {
         size_t kv_tot = 0, sc_tot = 0;
         for (int v = 0; v < c.n_visits; ++v) {
             const int ip = c.phys_for_visit(v);
-            const int stride = c.is_swa[ip] ? c.swa_win : max_ctx;
+            const int stride = c.is_swa[ip] ? swa_kv_stride(c.swa_win, max_batch, max_ctx) : max_ctx;
             visit_kv_stride[v] = stride;
             const size_t kve = (size_t)max_slots * stride * c.n_kv * c.head_dim;
             if (!use_fp8_kv) {
@@ -362,7 +364,9 @@ struct InkSyRunner {
                 sc_tot += (2 * sc_kv + 2 * sc_d) * 2;
             }
         }
-        if (max_batch > c.swa_win) {
+        // The widened FP16 ring holds every key needed by a batch. Only the
+        // FP8 and fast attention paths need the contiguous chunk scratch.
+        if (max_batch > c.swa_win && (use_fp8_kv || acfg.fast)) {
             b_k_chunk = dalloc<half>((size_t)max_batch * 1024);
             b_v_chunk = dalloc<half>((size_t)max_batch * 1024);
         }
@@ -456,6 +460,24 @@ struct InkSyRunner {
 
         wait();
         hybrid.init(m);
+        // Per-expert SF4 scale tables for the compressed small-expert dots (2 KiB per expert).
+        if (ink_bmg_experts() && !hybrid.active && m.sq20_experts && m.n_host_experts == 0 &&
+            std::any_of(m.layer_codecs.begin(), m.layer_codecs.end(), [](const auto& f) { return f.sf4_gu && f.sf4_down; })) {
+            const int count = c.n_phys * c.n_experts;
+            const size_t elements = size_t(count) * sf4_expert_scales;
+            try { sf4_scales = sycl::malloc_device<float>(elements, Q()); }
+            catch (const sycl::exception& e) {
+                if (e.code() != sycl::errc::memory_allocation) throw;
+            }
+            if (sf4_scales) {
+                k_sf4_build_scales(m.expert_dev, count, sf4_scales);
+                dev_bytes_allocated() += elements * sizeof(float);
+            }
+        }
+
+        if (ink_battlemage()) {
+            std::fprintf(stderr, "[ink_sycl] Battlemage experts=%s\n", ink_bmg_experts() ? "on" : "off");
+        }
         fprintf(stderr, "[ink_sycl] runner ready: slots=%d ctx=%d batch=%d dflash2=%d dspark=%d kv=%s sc=%s hybrid=%d | KV=%.1f MiB SC=%.1f MiB DevAlloc=%.2f GiB\n",
                 max_slots, max_ctx, max_batch, (int)use_dflash2, (int)use_dspark,
                 use_fp8_kv ? "fp8" : "fp16", use_bf16_sc ? "bf16" : "f32", (int)hybrid.active,
@@ -612,6 +634,10 @@ struct InkSyRunner {
 
     const float* tf32(const std::string& n) const { return reinterpret_cast<const float*>(mod->man.get(n).dev_ptr); }
     const float* df32(const std::string& n) const { return reinterpret_cast<const float*>(mod->man.get_d(n).dev_ptr); }
+
+    bool sq20_mx8_layer(int layer) const {
+        return ink_bmg_experts() && mod->layer_codecs[layer].mx8_both;
+    }
 
     static bool sy_graph_enabled() {
         static const bool v = [] { const char* e = std::getenv("INK_SY_GRAPH"); return e && e[0] == '1'; }();
@@ -868,7 +894,7 @@ struct InkSyRunner {
             k_qr_clip_tau_sg16(b_q, tf32(p + ".attn.q_l2_clip.scale"),
                                b_r, tf32(p + ".attn.rel_l2_clip.scale"),
                                b_pos, M, is_swa ? 1 : 0);
-            const bool swa_use_chunk = is_swa && swa_chunk_pos0 >= 0 && b_k_chunk != nullptr && (M > c.swa_win || acfg.fast);
+            const bool swa_use_chunk = is_swa && swa_chunk_pos0 >= 0;
             const bool use_ex_attn = use_fp8_kv || swa_use_chunk;
             if (!use_ex_attn) {
                 k_kv_norm_store_f16_sg16(b_k, b_v, kv_k[visit], kv_v[visit],
@@ -950,7 +976,16 @@ struct InkSyRunner {
 
             dispatch_linear(man.get(p + ".mlp.gate.weight"), b_mlp_in, b_r_logits, M);
             sy_prof_fmark(FX_GATE);
-            k_router_topk8_sg16(b_r_logits, tf32(p + ".mlp.gate.bias"), b_topk_idx, b_topk_w, c.route_scale, M);
+            const bool resident_sq20 = mod->sq20_experts && mod->n_host_experts == 0 && !mod->ep2_active;
+            const bool resident_one = M == 1 && resident_sq20 && !hybrid.active;
+            static const bool packed_dot = ink_bmg_experts();
+            const bool single_dot = M == 1 && packed_dot && mod->sq20_experts;
+            const bool single_tail = !use_bf16_sc && single_dot && resident_one && n_active_slots == 1 && D == 2304 && !dbg;
+            const float* router_bias = tf32(p + ".mlp.gate.bias");
+            if (resident_one && packed_dot)
+                k_sq20_decode_top8(b_r_logits, router_bias, b_topk_idx, b_topk_w, c.route_scale, M);
+            else
+                k_router_topk8_sg16(b_r_logits, router_bias, b_topk_idx, b_topk_w, c.route_scale, M);
             sy_prof_mark(PF_ROUTER);
 
             if (mod->ep2_active && mod->q_peer) {
@@ -1041,22 +1076,52 @@ struct InkSyRunner {
                 wait();
                 std::vector<std::vector<int>> by_exp((size_t)c.n_experts);
                 for (int pid = 0; pid < P; ++pid) { const int e = h_topk[pid]; if (e >= 0 && e < c.n_experts) by_exp[e].push_back(pid); }
-                std::vector<int> all_pairs, sm_uexp, sm_uoff, sm_ucnt;
+                std::vector<int> all_pairs, small_pairs, sm_uexp, sm_uoff, sm_ucnt;
                 struct XmxItem { int e, off, cnt; };
                 std::vector<XmxItem> xmx_items;
                 const int xmx_min = xmx_moe_min_n();
+                const bool pack_routes = ink_bmg_experts();
+                int n_xmx = 0;
                 for (int e = 0; e < c.n_experts; ++e) {
                     const int cnt = (int)by_exp[e].size();
                     if (cnt == 0) continue;
-                    const int off = (int)all_pairs.size();
-                    for (int pid : by_exp[e]) all_pairs.push_back(pid);
-                    if (cnt >= xmx_min) xmx_items.push_back({e, off, cnt});
-                    else { sm_uexp.push_back(e); sm_uoff.push_back(off); sm_ucnt.push_back(cnt); }
+                    const bool xmx = cnt >= xmx_min;
+                    // Only packed GEMMs need large experts in a contiguous prefix.
+                    // Otherwise preserve main's original expert and pair order.
+                    auto& pairs = pack_routes && !xmx ? small_pairs : all_pairs;
+                    const int off = (int)pairs.size();
+                    pairs.insert(pairs.end(), by_exp[e].begin(), by_exp[e].end());
+                    if (xmx) {
+                        xmx_items.push_back({e, off, cnt});
+                        n_xmx += cnt;
+                    } else {
+                        sm_uexp.push_back(e);
+                        sm_uoff.push_back(off);
+                        sm_ucnt.push_back(cnt);
+                    }
                 }
-                h2d_sync(b_moe_pairs, all_pairs.data(), all_pairs.size() * sizeof(int));
+                if (pack_routes) {
+                    for (int& offset : sm_uoff) offset += n_xmx;
+                    all_pairs.insert(all_pairs.end(), small_pairs.begin(), small_pairs.end());
+                }
                 const InkSyExpertDev* ex_layer = mod->expert_dev + (size_t)ip * c.n_experts;
-                for (const auto& it : xmx_items) {
-                    ink_xmx_moe_single(mod->h_ed[(size_t)ip * c.n_experts + it.e], b_mlp_in, b_topk_w, b_moe_pairs, it.off, it.cnt, b_moe_yp);
+                const auto* host_experts = mod->h_ed.data() + (size_t)ip * c.n_experts;
+                // Small experts reuse b_moe_h afterwards. Logits are written after the last layer.
+                const size_t logits_capacity = (size_t)std::min(max_batch, 64) * c.vocab_padded;
+                const bool pack = pack_routes && xmx_items.size() > 1 && (size_t)n_xmx * 2304 <= logits_capacity;
+                h2d_sync(b_moe_pairs, all_pairs.data(), all_pairs.size() * sizeof(int32_t));
+                if (pack) {
+                    half* packed_x = reinterpret_cast<half*>(b_moe_h); // float[P,1152] fits half[P,2304]
+                    k_moe_gather_f16_sg16(b_mlp_in, b_moe_pairs, 0, n_xmx, packed_x);
+                    for (const auto& it : xmx_items) {
+                        const size_t offset = (size_t)it.off * 2304;
+                        ink_xmx_moe_project(host_experts[it.e], packed_x + offset, it.cnt, b_logits + offset, true);
+                    }
+                    k_moe_scatter_w_sg16(b_logits, b_topk_w, b_moe_pairs, 0, n_xmx, b_moe_yp);
+                } else {
+                    for (const auto& it : xmx_items) {
+                        ink_xmx_moe_single(host_experts[it.e], b_mlp_in, b_topk_w, b_moe_pairs, it.off, it.cnt, b_moe_yp);
+                    }
                 }
                 if (!sm_uexp.empty()) {
                     const int n_su = (int)sm_uexp.size();
@@ -1064,10 +1129,26 @@ struct InkSyRunner {
                     h2d_sync(b_moe_uoff, sm_uoff.data(), (size_t)n_su * sizeof(int));
                     h2d_sync(b_moe_ucnt, sm_ucnt.data(), (size_t)n_su * sizeof(int));
                     h2d_sync(b_moe_n_uniq, &n_su, sizeof(int));
-                    k_moe_gu_situ_sg16(ex_layer, b_mlp_in, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, n_su, b_moe_h);
-                    k_moe_dn_sg16(ex_layer, b_topk_w, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, n_su, b_moe_h, b_moe_yp);
+                    if (pack_routes && resident_sq20 && xmx_min == 12) {
+                        sq20_small_moe(ex_layer, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs,
+                                       b_moe_n_uniq, n_su, b_topk_w, b_mlp_in, b_moe_h, b_moe_yp);
+                    } else {
+                        k_moe_gu_situ_sg16(ex_layer, b_mlp_in, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, n_su, b_moe_h);
+                        k_moe_dn_sg16(ex_layer, b_topk_w, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, n_su, b_moe_h, b_moe_yp);
+                    }
                 }
                 k_moe_reduce8_sg16(b_moe_yp, b_moe_raw, M);
+            } else if (single_dot) {
+                const InkSyExpertDev* experts = mod->expert_dev + (size_t)ip * c.n_experts;
+                if (resident_one && mod->layer_codecs[ip].sf4_gu)
+                    k_sq20_sf4_pair<false>(experts, b_topk_idx, nullptr, b_mlp_in, b_moe_h);
+                else
+                    k_sq20_expert_gemv<false>(experts, b_topk_idx, b_topk_w, b_mlp_in, b_moe_h);
+                if (resident_one && mod->layer_codecs[ip].sf4_down)
+                    k_sq20_sf4_pair<true>(experts, b_topk_idx, b_topk_w, b_moe_h, b_moe_yp);
+                else
+                    k_sq20_expert_gemv<true>(experts, b_topk_idx, b_topk_w, b_moe_h, b_moe_yp);
+                if (!single_tail) k_moe_reduce8_sg16(b_moe_yp, b_moe_raw, M);
             } else {
                 const int P = M * 8;
                 const int max_uniq = std::min(128, P);
@@ -1079,16 +1160,21 @@ struct InkSyRunner {
             }
             sy_prof_mark(PF_MOE);
 
-            if (!use_bf16_sc) {
-                k_sconv4_multi_sg16(b_moe_raw, sc_layer + InkSyModel::kSconvMlpOff, nullptr, sc_hist_mlp[visit],
-                                    b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
-                                    b_moe_out, n_active_slots, D, 0, sc_ring_mlp[visit], save_ring);
+            if (single_tail) {
+                k_sq20_decode_tail(b_moe_yp, sc_layer + InkSyModel::kSconvMlpOff, sc_hist_mlp[visit],
+                                   b_active_slots, b_res, b_cur);
             } else {
-                k_sconv4_multi_bf16_sg16(b_moe_raw, sc_layer + InkSyModel::kSconvMlpOff, nullptr, sc_hist_mlp16[visit],
-                                         b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
-                                         b_moe_out, n_active_slots, D, 0, sc_ring_mlp16[visit], save_ring, 8);
+                if (!use_bf16_sc) {
+                    k_sconv4_multi_sg16(b_moe_raw, sc_layer + InkSyModel::kSconvMlpOff, nullptr, sc_hist_mlp[visit],
+                                        b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
+                                        b_moe_out, n_active_slots, D, 0, sc_ring_mlp[visit], save_ring);
+                } else {
+                    k_sconv4_multi_bf16_sg16(b_moe_raw, sc_layer + InkSyModel::kSconvMlpOff, nullptr, sc_hist_mlp16[visit],
+                                             b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
+                                             b_moe_out, n_active_slots, D, 0, sc_ring_mlp16[visit], save_ring, 8);
+                }
+                k_add_sg16(b_res, b_moe_out, b_cur, M_stride);
             }
-            k_add_sg16(b_res, b_moe_out, b_cur, M_stride);
             sy_prof_mark(PF_TAILV);
             if (dbg) {
                 char tb[64];
