@@ -753,6 +753,18 @@ int cmd_run(const RunOpts& o_in) {
 #endif
         igpu_zero_copy = win_igpu && o.tier != "vram";
         uint64_t plan_vram = fr, plan_ram = host_ram_available(), win_ram_budget = 0;
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+        if (!integrated && o.tier != "vram") {
+            // Windows (WDDM) with a discrete card: the planner filled the card to the last 0.4 GiB (a 12 GB RTX 5070: "GPU memory 11.54 / 11.91 GiB used" at ready), and WDDM does not fail an allocation
+            // beyond the dedicated memory, it pages it into shared system memory: the prefill scratch, the graphs and the desktop's own use ended up there and a 33,784-token prompt took 620 s instead of 100 s.
+            // Plan against the free memory minus a headroom (STRATA_L32_WDDM_HEADROOM_MB, default 1536; 0 switches it off).
+            static const uint64_t headroom = [] { const char* e = std::getenv("STRATA_L32_WDDM_HEADROOM_MB"); return static_cast<uint64_t>(e && e[0] ? std::max(0, std::atoi(e)) : 1536) << 20; }();
+            if (headroom > 0) {
+                plan_vram = fr > headroom ? fr - headroom : 0;
+                std::printf("Windows: the card is planned within %.2f of its %.2f GiB free (%.2f GiB headroom against WDDM paging)\n", plan_vram / 1073741824.0, fr / 1073741824.0, headroom / 1073741824.0);
+            }
+        }
+#endif
         if (win_igpu && o.tier != "vram") {
             constexpr uint64_t kGiBu = 1ull << 30;
             l32::trace("main: probing the GPU allocation cap");
