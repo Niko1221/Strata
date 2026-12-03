@@ -24,6 +24,13 @@
 #include <unordered_map>
 #include <vector>
 
+// profiling build (-DSTRATA_SY_PROFILE, see sycl/ling32_sy.hpp sy::launch): the queues record kernel times; the normal build is unchanged
+#ifdef STRATA_SY_PROFILE
+#define STRATA_SY_QUEUE_PROPS sycl::property_list{sycl::property::queue::in_order(), sycl::property::queue::enable_profiling()}
+#else
+#define STRATA_SY_QUEUE_PROPS sycl::property_list{sycl::property::queue::in_order()}
+#endif
+
 #ifndef STRATA_USE_SYCL
 #define STRATA_USE_SYCL 1
 #endif
@@ -71,7 +78,7 @@ struct Runtime {
             for (auto& d : sycl::device::get_devices(sycl::info::device_type::gpu))
                 if (pass == 1 || d.get_backend() == sycl::backend::ext_oneapi_level_zero) devs.push_back(new DevState(d));
         for (size_t i = 0; i < devs.size(); ++i) {
-            auto* s = new Stream{sycl::queue(devs[i]->ctx, devs[i]->dev, sycl::property_list{sycl::property::queue::in_order()}), static_cast<int>(i)};
+            auto* s = new Stream{sycl::queue(devs[i]->ctx, devs[i]->dev, STRATA_SY_QUEUE_PROPS), static_cast<int>(i)};
             devs[i]->def = s;
             streams.push_back(s);
         }
@@ -341,7 +348,7 @@ inline cudaError_t cudaMemsetAsync(void* p, int v, size_t n, cudaStream_t s = nu
 inline cudaError_t cudaStreamCreate(cudaStream_t* s) {
     return strata::sy::guard([&] {
         auto& ds = strata::sy::dev_state();
-        auto* st = new strata::sy::Stream{sycl::queue(ds.ctx, ds.dev, sycl::property_list{sycl::property::queue::in_order()}), strata::sy::cur_dev()};
+        auto* st = new strata::sy::Stream{sycl::queue(ds.ctx, ds.dev, STRATA_SY_QUEUE_PROPS), strata::sy::cur_dev()};
         { std::lock_guard<std::mutex> g(strata::sy::rt().mu); strata::sy::rt().streams.push_back(st); }
         *s = st;
     });
