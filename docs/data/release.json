@@ -44,7 +44,6 @@
   "strata-engine-0.1.73-windows-x86_64-hip-rdna2.tar.gz",
   "strata-engine-0.1.73-windows-x86_64-hip-rdna3.tar.gz",
   "strata-engine-0.1.73-windows-x86_64-hip-rx9070.tar.gz",
-  "strata-engine-0.1.73-windows-x86_64-sycl.tar.gz",
   "strata-feed-linux-aarch64.json",
   "strata-feed-linux-aarch64.json.sig",
   "strata-feed.json",
@@ -63,7 +62,6 @@
   "strata-inkling-0.1.73-windows-x86_64-hip-rdna2.tar.gz",
   "strata-inkling-0.1.73-windows-x86_64-hip-rdna3.tar.gz",
   "strata-inkling-0.1.73-windows-x86_64-hip-rx9070.tar.gz",
-  "strata-inkling-0.1.73-windows-x86_64-sycl.tar.gz",
   "strata-inkling-0.1.73-windows-x86_64-hip-strix.tar.gz"
  ]
 }
