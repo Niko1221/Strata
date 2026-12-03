@@ -360,7 +360,7 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
                 put("--draft", "off")
         cfg["args"] = args
         return cfg
-    q36 = str(cfg.get("arch") or "").lower() == "qwen35moe"     # its own --kv widths (fp32 default, fp16/fp8/fp4), not Flash-Next's int8/q4_0/k8v4
+    q36 = str(cfg.get("arch") or "").lower() in ("qwen35moe", "qwen35")     # its own --kv widths (fp32 default, fp16/fp8/fp4), not Flash-Next's int8/q4_0/k8v4
     if q36:
         if s.kv in ("fp32", "fp16", "fp8", "fp4"):
             put("--kv", s.kv)
@@ -436,7 +436,8 @@ def apply_cards(cfg: dict, gpus: "list[int] | dict | None") -> None:
     native_ep = (cfg.get("arch") in ("hy4flash", "inkling2_loop")
                  or cfg.get("exe") in ("component:strata-hy4", "component:strata-inkling")
                  or exe_low.startswith(("strata-hy4", "strata-inkling")))
-    q36 = cfg.get("arch") == "qwen35moe"               # its own engine path (OWN_PATH_FAMILIES): --peer-device, not --layer-split
+    q36 = cfg.get("arch") in ("qwen35moe", "qwen35")   # its own engine path (OWN_PATH_FAMILIES): --peer-device, not --layer-split
+    supports_peer_device = cfg.get("arch") == "qwen35moe"
     if isinstance(gpus, dict):
         for k in ("gpu", "gpu_order", "gpu_none", "gpu_roles", "gpu_cards"):
             cfg.pop(k, None)
@@ -448,7 +449,7 @@ def apply_cards(cfg: dict, gpus: "list[int] | dict | None") -> None:
             cfg["layer_split"] = cfg.get("layer_split") or "auto"
         else:
             cfg.pop("layer_split", None)
-        if q36:
+        if supports_peer_device:
             apply_q36_peer(cfg, on if isinstance(on, list) else None)
         return
     if not gpus:
@@ -463,7 +464,7 @@ def apply_cards(cfg: dict, gpus: "list[int] | dict | None") -> None:
         cfg["layer_split"] = cfg.get("layer_split") or "auto"
     else:
         cfg.pop("layer_split", None)
-    if q36:
+    if supports_peer_device:
         apply_q36_peer(cfg, gpus if len(gpus) > 1 else None)
 
 

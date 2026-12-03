@@ -3780,11 +3780,11 @@ int main(int argc, char** argv) {
             // -DSTRATA_BUILD_HY4_FLASH=ON define it (cmake/hy4_flash_gguf.cmake); the Metal option defines only HAVE.  This list is what
             // setup and `strata launch` take as "a model of this family can be downloaded and served".
 #if defined(STRATA_HY4_FLASH_RUNS) && defined(STRATA_HAVE_QWEN35)
-            std::printf("qwen4exp qwen35moe hy_v4_flash\n");
+            std::printf("qwen4exp qwen35moe qwen35 hy_v4_flash\n");
 #elif defined(STRATA_HY4_FLASH_RUNS)
             std::printf("qwen4exp hy_v4_flash\n");
 #elif defined(STRATA_HAVE_QWEN35)
-            std::printf("qwen4exp qwen35moe\n");
+            std::printf("qwen4exp qwen35moe qwen35\n");
 #else
             std::printf("qwen4exp\n");
 #endif
@@ -3925,7 +3925,8 @@ int main(int argc, char** argv) {
             // not readable here: the normal path below reports it
         }
 #if defined(STRATA_HAVE_QWEN35)
-        if (family == strata::ModelFamily::Qwen35Moe) return strata::qwen35::run(argc, argv);
+        if (family == strata::ModelFamily::Qwen35Moe || family == strata::ModelFamily::Qwen35)
+            return strata::qwen35::run(argc, argv);
 #endif
 #if defined(STRATA_HAVE_HY4_FLASH)
         if (family == strata::ModelFamily::Hy4Flash) return strata::hy4_flash::run(argc, argv);

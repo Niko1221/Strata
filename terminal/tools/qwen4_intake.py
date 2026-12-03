@@ -301,9 +301,12 @@ def qwen35_limit_violations(g: Geometry, arch: str) -> list[dict]:
 def layer_tensors(g: Geometry, layer: int) -> list[tuple[str, list[int]]]:
     kind = g.kind(layer)
     N, NE, FF, FS = g.n_embd, g.n_expert, g.n_ff, g.n_ff_shexp
-    t = [("ffn_gate_inp.weight", [N, NE]), ("ffn_gate_inp_shexp.weight", [N]), ("ffn_gate_shexp.weight", [N, FS]),
-         ("ffn_up_shexp.weight", [N, FS]), ("ffn_down_shexp.weight", [FS, N]), ("ffn_gate_exps.weight", [N, FF, NE]),
-         ("ffn_up_exps.weight", [N, FF, NE]), ("ffn_down_exps.weight", [FF, N, NE])]
+    if g.family == "qwen35":
+        t = [("ffn_gate.weight", [N, FF]), ("ffn_up.weight", [N, FF]), ("ffn_down.weight", [FF, N])]
+    else:
+        t = [("ffn_gate_inp.weight", [N, NE]), ("ffn_gate_inp_shexp.weight", [N]), ("ffn_gate_shexp.weight", [N, FS]),
+             ("ffn_up_shexp.weight", [N, FS]), ("ffn_down_shexp.weight", [FS, N]), ("ffn_gate_exps.weight", [N, FF, NE]),
+             ("ffn_up_exps.weight", [N, FF, NE]), ("ffn_down_exps.weight", [FF, N, NE])]
     if g.has_hc:
         H = g.hc_dim
         t += [("hc_attn_down.weight", [H, g.hc_lr]), ("hc_attn_up.weight", [g.hc_lr, H]), ("hc_attn_inject.weight", [H, g.hc]),

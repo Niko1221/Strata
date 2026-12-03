@@ -491,8 +491,10 @@ class TablesMatchTheSources(unittest.TestCase):
         text = _read("include/strata/core/family_layout.hpp")
         cpp = set(re.findall(r'add\("([^"]+)"', text)) | set(re.findall(r'push_back\(\{"([^"]+)"', text))
         py = set()
-        g4, g35 = Q.Geometry(), Q.Geometry(family="qwen35moe", hc=0, hc_lr=0, idx_q_heads=0, idx_key_dim=0, n_mtp_layers=1, n_layers=40)
-        for g in (g4, g35):
+        g4 = Q.Geometry()
+        g35 = Q.Geometry(family="qwen35moe", hc=0, hc_lr=0, idx_q_heads=0, idx_key_dim=0, n_mtp_layers=1, n_layers=40)
+        g35d = Q.Geometry(family="qwen35", hc=0, hc_lr=0, idx_q_heads=0, idx_key_dim=0, n_mtp_layers=1, n_layers=64, n_expert=0, n_expert_used=0)
+        for g in (g4, g35, g35d):
             for l in range(g.n_layers + g.n_mtp_layers):
                 py |= {n for n, _ in Q.layer_tensors(g, l)}
             py |= {n for n, _ in Q.global_tensors(g)}

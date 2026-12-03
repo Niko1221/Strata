@@ -52,7 +52,7 @@ inline OneSessionFit one_session_fit(const OneSessionInput& in) {
     const size_t session = in.kv_tok * in.ctx + in.state;
     const size_t after = in.fr0 > session ? in.fr0 - session : 0;
     // every main layer's experts could still fit (the all-in-VRAM or MTP-on-CPU placements): no hybrid minimum is asked here
-    const bool hybrid = in.total_main + ((size_t) 64 << 20) > after + in.packed + in.att_save;
+    const bool hybrid = in.total_main > 0 && in.total_main + ((size_t) 64 << 20) > after + in.packed + in.att_save;
     const size_t floor = hybrid ? in.staging + in.outputs + in.headroom : 0;
     const size_t shared = in.shared_tok * in.ctx;
     const double GiB = (double) (1ull << 30);
