@@ -10,16 +10,19 @@
 # building for a pre-Ampere arch would produce a binary that runs and is wrong about its own performance, which is
 # the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
-project(strata VERSION 0.1.63 LANGUAGES CXX)
+project(strata VERSION 0.1.72 LANGUAGES CXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
 # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
 # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.
-include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_ggml.cmake)          # which ggml: the vendored third_party/strata-ggml, or -DSTRATA_GGML_DIR
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_ggml.cmake)          # which ggml: the vendored third_party/strata-ggml, or -DSTRATA_ORACLE_GGML_DIR (tests only)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/cpu.cmake)         # strata_kernels_cpu, the native (ggml-cpu) expert rows, the CPU tests
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/quant.cmake)       # strata_quant: the Strata quant layer (no ggml) and its oracle tests
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/clean_p2.cmake)    # the clean-room round: unit tests of the rewritten pieces (tests/clean_p2)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/clean_p2_neon.cmake)   # arm64: the NEON tier tests
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/cuda.cmake)        # NVIDIA: toolchain, Strata's prompt kernels (strata_pf_own)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/hip.cmake)         # AMD: gfx906 compat, Strata's prompt kernels on HIP
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_gpu_engine.cmake)    # the GPU engine both of them build
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/mgpu.cmake)        # strata_mgpu: the shared multi-GPU layer (topology probe, planner, transports), P0
 # EXPERIMENTAL: the Intel Arc engine, the SYCL port in sycl/ (PR #423; icpx + oneMKL, docs/INTEL_ARC.md). It is its
 # own project that takes the unported sources from src/; with this on, nothing below is configured.
 option(STRATA_ENABLE_SYCL "EXPERIMENTAL: build the Intel Arc (SYCL) engine from sycl/ - docs/INTEL_ARC.md" OFF)
@@ -32,9 +35,10 @@ if(STRATA_ENABLE_SYCL)
   return()
 endif()
 add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}")
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_symbols.cmake)   # -DSTRATA_KEEP_SYMBOLS=ON: host debug information, same machine code (release scripts keep the symbol files)
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
 # be read back to the exact source line
-if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")
+if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release" AND NOT STRATA_KEEP_SYMBOLS)   # (STRATA_KEEP_SYMBOLS has its own /Z7 + /DEBUG, cmake/strata_symbols.cmake)
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Zi>)
   add_link_options(/DEBUG /OPT:REF /OPT:ICF)
 endif()
@@ -311,6 +315,82 @@ if(STRATA_BUILD_TESTS)
   add_executable(kv_grow_rules_test tests/core/kv_grow_rules_test.cpp)
   target_include_directories(kv_grow_rules_test PRIVATE include)
   add_test(NAME kv_grow_rules_test COMMAND kv_grow_rules_test)
+  # #6681: KV dtype guard truth table for HIP/Metal/SYCL pools (no GPU)
+  add_executable(kv_dtype_guard_test tests/core/kv_dtype_guard_test.cpp)
+  target_include_directories(kv_dtype_guard_test PRIVATE src/inkling2)
+  add_test(NAME kv_dtype_guard_test COMMAND kv_dtype_guard_test)
+  # placement leaves room for the N-slot K/V and the batch scratch before it fills the card with experts (no GPU)
+  add_executable(ink_batch_budget_test tests/core/ink_batch_budget_test.cpp)
+  target_include_directories(ink_batch_budget_test PRIVATE src/inkling2)
+  add_test(NAME ink_batch_budget_test COMMAND ink_batch_budget_test)
+  # #6770 / #6755: when strata-inkling's CUDA global K/V may grow in VRAM (net growth, not the whole new K/V; no GPU)
+  add_executable(ink_kv_grow_test tests/core/ink_kv_grow_test.cpp)
+  target_include_directories(ink_kv_grow_test PRIVATE include)
+  add_test(NAME ink_kv_grow_test COMMAND ink_kv_grow_test)
+  # #6759: the message an engine gives when its binary has no GPU code for the card (no GPU)
+  add_executable(arch_probe_test tests/core/arch_probe_test.cpp)
+  target_include_directories(arch_probe_test PRIVATE include)
+  add_test(NAME arch_probe_test COMMAND arch_probe_test)
+  add_executable(ink_caps_test tests/core/ink_caps_test.cpp)
+  target_include_directories(ink_caps_test PRIVATE include)
+  add_test(NAME ink_caps_test COMMAND ink_caps_test)
+  # the RTX 50 (sm_120) switch set and per-card table (no GPU)
+  add_executable(ink_sm120_table_test tests/core/ink_sm120_table_test.cpp)
+  target_include_directories(ink_sm120_table_test PRIVATE include)
+  add_test(NAME ink_sm120_table_test COMMAND ink_sm120_table_test)
+  # the ONE drafter on/off rule (residency first, plain steps by context on hybrid cards; no GPU)
+  add_executable(ink_draft_rule_test tests/core/ink_draft_rule_test.cpp)
+  target_include_directories(ink_draft_rule_test PRIVATE include)
+  add_test(NAME ink_draft_rule_test COMMAND ink_draft_rule_test)
+  # the ONE `--kv auto` rule (FP8 default, K8V8 at >= 16 slots or on a card of <= 16 GiB; no GPU)
+  add_executable(ink_kv_rule_test tests/core/ink_kv_rule_test.cpp)
+  target_include_directories(ink_kv_rule_test PRIVATE include)
+  add_test(NAME ink_kv_rule_test COMMAND ink_kv_rule_test)
+  add_executable(mapped_pages_test tests/core/mapped_pages_test.cpp)
+  target_include_directories(mapped_pages_test PRIVATE include)
+  add_test(NAME mapped_pages_test COMMAND mapped_pages_test)
+  # strata-inkling's hot-expert tier: the Qwen-style adaptive rules over a pool of slots (no GPU)
+  add_executable(ink_expert_policy_test tests/core/ink_expert_policy_test.cpp)
+  target_include_directories(ink_expert_policy_test PRIVATE include)
+  add_test(NAME ink_expert_policy_test COMMAND ink_expert_policy_test)
+  # the pinned host arena rule of strata-inkling (cap, floor, override, no GPU)
+  add_executable(ink_pin_rule_test tests/core/ink_pin_rule_test.cpp)
+  target_include_directories(ink_pin_rule_test PRIVATE include)
+  add_test(NAME ink_pin_rule_test COMMAND ink_pin_rule_test)
+  # #6762 / #6784 / #6717: the DSpark drafter GGUF's tensors reach every backend as "dspark.<name>" (no GPU)
+  add_executable(ink_names_test tests/core/ink_names_test.cpp)
+  target_include_directories(ink_names_test PRIVATE include)
+  add_test(NAME ink_names_test COMMAND ink_names_test)
+  # the HIP hybrid engine uses a promoted expert at a fixed point, not when its copy happens to be done (repeat-run logits, no GPU)
+  add_executable(ink_hip_promote_policy_test tests/core/ink_hip_promote_policy_test.cpp)
+  target_include_directories(ink_hip_promote_policy_test PRIVATE src/inkling2/hip)
+  add_test(NAME ink_hip_promote_policy_test COMMAND ink_hip_promote_policy_test)
+  # a BF16 / F16 mtp.safetensors: the drafter's norm weights, biases and fuse_weight are widened to F32 (no GPU)
+  add_executable(ink_widen_test tests/core/ink_widen_test.cpp)
+  target_include_directories(ink_widen_test PRIVATE include)
+  add_test(NAME ink_widen_test COMMAND ink_widen_test)
+  # a drafter file in a layout the runners do not read (Unsloth's llama.cpp mainline "dflash" file of 2026-11-23) is dropped, never fatal (no GPU)
+  add_executable(ink_dspark_layout_test tests/core/ink_dspark_layout_test.cpp)
+  target_include_directories(ink_dspark_layout_test PRIVATE include)
+  add_test(NAME ink_dspark_layout_test COMMAND ink_dspark_layout_test)
+  # the architecture list the FP4 sm_120 file is built for, from a bare or an inherited CMAKE_CUDA_ARCHITECTURES list (configure-only, no compiler)
+  # the prefill chunk the CUDA engine picks without --chunk: the memory left after the experts decides, the slot count caps it (no GPU)
+  # the K/V auto-offload's reserve for the runner's workspaces (no GPU)
+  add_executable(ink_kv_reserve_test tests/core/ink_kv_reserve_test.cpp)
+  target_include_directories(ink_kv_reserve_test PRIVATE include)
+  add_test(NAME ink_kv_reserve_test COMMAND ink_kv_reserve_test)
+  add_executable(ink_chunk_test tests/core/ink_chunk_test.cpp)
+  target_include_directories(ink_chunk_test PRIVATE include)
+  add_test(NAME ink_chunk_test COMMAND ink_chunk_test)
+  add_test(NAME ink_sm120a_cmake COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/ink_sm120a_test.cmake)
+  # the SYCL runner's memory need per slot and the most --parallel a card holds, checked before it allocates (no GPU)
+  add_executable(ink_sy_fit_test tests/core/ink_sy_fit_test.cpp)
+  target_include_directories(ink_sy_fit_test PRIVATE src/inkling2/sycl)
+  add_test(NAME ink_sy_fit_test COMMAND ink_sy_fit_test)
+  # #6779: the host sampler's top-K selection (one pass) leaves exactly what partial_sort left, ties included (no GPU)
+  add_executable(ink_sample_topk_test tests/core/ink_sample_topk_test.cpp)
+  target_include_directories(ink_sample_topk_test PRIVATE include src/inkling2)
+  add_test(NAME ink_sample_topk_test COMMAND ink_sample_topk_test)
   # how the prompt path's K/V append reaches the host copy under KV streaming: the switch both ways, the backend defaults, no pool (no GPU)
   add_executable(kv_host_dma_test tests/core/kv_host_dma_test.cpp)
   target_include_directories(kv_host_dma_test PRIVATE include)
@@ -365,6 +445,14 @@ if(STRATA_BUILD_TESTS)
   add_executable(resident_ram_copy_test tests/core/resident_ram_copy_test.cpp)
   target_include_directories(resident_ram_copy_test PRIVATE include)
   add_test(NAME resident_ram_copy_test COMMAND resident_ram_copy_test)
+  # #6648: the one-pool arithmetic of Hy4-Flash's expert placement on unified memory (header-only, no GPU)
+  add_executable(hy4_uma_pool_test tests/hy4flash/hy4_uma_pool_test.cpp)
+  target_include_directories(hy4_uma_pool_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash/run")
+  add_test(NAME hy4_uma_pool_test COMMAND hy4_uma_pool_test)
+  # #6744: the Hy4-Flash work arena's context-sized score buffer, as the memory plan counts it (header-only, no GPU)
+  add_executable(hy4_plan_math_test tests/hy4flash/hy4_plan_math_test.cpp)
+  target_include_directories(hy4_plan_math_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash/run")
+  add_test(NAME hy4_plan_math_test COMMAND hy4_plan_math_test)
   # the auto layer split's minimum stage size (#1616): header-only rule, no GPU
   add_executable(split_rules_test tests/program/split_rules_test.cpp)
   target_include_directories(split_rules_test PRIVATE include)
@@ -412,11 +500,40 @@ if(STRATA_BUILD_TESTS)
   add_executable(q36_expert_info_test tests/program/q36_expert_info_test.cpp)
   target_include_directories(q36_expert_info_test PRIVATE include)
   add_test(NAME q36_expert_info_test COMMAND q36_expert_info_test)
+  # #6522 / #6425: qwen35moe per-layer head_count_kv array, feed_forward_length=0, and hybrid staging headroom (no GPU)
+  add_executable(q36_metadata_test src/qwen35/q36_metadata_test.cpp)
+  target_link_libraries(q36_metadata_test PRIVATE strata_artifact)
+  add_test(NAME q36_metadata_test COMMAND q36_metadata_test)
 
   # the default CPU prefill share is not armed when every expert is resident (#1595): header-only rule, no GPU
   add_executable(share_rules_test tests/prefill/share_rules_test.cpp)
   target_include_directories(share_rules_test PRIVATE include)
   add_test(NAME share_rules_test COMMAND share_rules_test)
+
+  # Track 6A: low-VRAM (<= 13 GiB) consumer GPU rules (auto reserve, tiny-cache anti-thrash, Zipf pinning, auto L3_PF)
+  add_executable(low_vram_rules_test src/core/low_vram_rules_test.cpp)
+  target_include_directories(low_vram_rules_test PRIVATE include)
+  add_test(NAME low_vram_rules_test COMMAND low_vram_rules_test)
+
+  # the Turing (sm_75) kernel series is on by default, STRATA_SM75_PERF=0 turns it off (#7041, #7076): header-only rule
+  add_executable(sm75_series_test src/core/sm75_series_test.cpp)
+  target_include_directories(sm75_series_test PRIVATE include)
+  add_test(NAME sm75_series_test COMMAND sm75_series_test)
+
+  # the 4-row dot kernels of the native expert path follow the token count (STRATA_DOT_X4=1 / 0 force them; #6552, #7075): header-only rule
+  add_executable(dot_x4_policy_test src/core/dot_x4_policy_test.cpp)
+  target_include_directories(dot_x4_policy_test PRIVATE include)
+  add_test(NAME dot_x4_policy_test COMMAND dot_x4_policy_test)
+
+  # the serve watchdog's limits (STRATA_WATCHDOG_S / _IO_S) parse without undefined behaviour (#6861: negative seconds in the log)
+  add_executable(watchdog_limits_test src/core/watchdog_limits_test.cpp)
+  target_include_directories(watchdog_limits_test PRIVATE include)
+  add_test(NAME watchdog_limits_test COMMAND watchdog_limits_test)
+
+  # #4870 mid-coverage adaptive defaults (every 2 / 192 swaps / decay 0.92) are opt-in (STRATA_ADAPT_MID=1): header-only rule, no GPU
+  add_executable(adapt_coverage_rules_test src/core/adapt_coverage_rules_test.cpp)
+  target_include_directories(adapt_coverage_rules_test PRIVATE include)
+  add_test(NAME adapt_coverage_rules_test COMMAND adapt_coverage_rules_test)
 
   # the chunk a prompt piece below the walk floor lends its buffers for (the staged layout, not the rounded chunk's streamed one): header-only rule, no GPU
   add_executable(loan_rules_test tests/prefill/loan_rules_test.cpp)
@@ -596,6 +713,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(win_hip_risky_test tests/core/win_hip_risky_test.cpp)
   target_include_directories(win_hip_risky_test PRIVATE include)
   add_test(NAME win_hip_risky_test COMMAND win_hip_risky_test)
+  # PR 7310: when STRATA_PEER_AUTONOMOUS may run (adaptive overlap, sm_120, experts on both cards; header-only, no GPU)
+  add_executable(peer_autonomous_policy_test tests/core/peer_autonomous_policy_test.cpp)
+  target_include_directories(peer_autonomous_policy_test PRIVATE include)
+  add_test(NAME peer_autonomous_policy_test COMMAND peer_autonomous_policy_test)
   # #4733: an engine started at Low I/O priority goes back to Normal (Windows; else skips)
   add_executable(io_priority_test tests/platform/io_priority_test.cpp src/platform/io_priority.cpp)
   target_include_directories(io_priority_test PRIVATE include)
@@ -624,10 +745,16 @@ strata_cpu_kernels()
 # The CPU computes a native expert with ggml-cpu's own dot products (`ggml_get_type_traits_cpu`), so an IQ
 # weight means exactly what it means in llama.cpp.  ggml is built static from the tree vendored in
 # third_party/strata-ggml (frozen at the llama.cpp commit in third_party/ggml/VERSION.txt, see its UPSTREAM.md): no download.
-# -DSTRATA_GGML_DIR=<llama.cpp checkout> still builds from that checkout instead (an override kept for two releases).
+# -DSTRATA_ORACLE_GGML_DIR=<llama.cpp checkout> builds the TEST oracle from that checkout instead (a test oracle only: it needs STRATA_BUILD_TESTS=ON).
 strata_ggml_resolve("${CMAKE_CURRENT_SOURCE_DIR}")
 if(STRATA_NATIVE_EXPERTS)
   enable_language(C)
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
+    option(STRATA_BUILD_HY4_FLASH "Build the HY4-Flash GGUF CUDA engine (opt-in until its gates pass)" OFF)
+  else()
+    set(STRATA_BUILD_HY4_FLASH OFF)
+  endif()
+  # (the Hy4 GGUF engine needs no ggml: its CPU experts run on its own row kernels, src/hy4flash_gguf/cpu/own_rows*)
   # ggml-base / ggml-cpu only where something links them: the tests (ggml as the oracle) and the ggml-cpu pool (STRATA_OWN_CPU_QUANT=OFF).
   # A release engine (tests off, Strata's own pool) configures, builds and links no ggml; the ggml tools below exist only with it.
   if(STRATA_BUILD_TESTS OR NOT STRATA_OWN_CPU_QUANT)
@@ -640,6 +767,9 @@ if(STRATA_NATIVE_EXPERTS)
   strata_quant_layer()
   if(STRATA_ENABLE_CUDA)
     strata_cuda_pf_own()   # Strata's own prompt kernels
+    if(STRATA_BUILD_HY4_FLASH)
+      include(cmake/hy4_flash_gguf.cmake)
+    endif()
   elseif(STRATA_ENABLE_HIP)
     strata_hip_pf_own()
   endif()
@@ -746,9 +876,9 @@ if(STRATA_NATIVE_EXPERTS)
       set_tests_properties(native_dense_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
       # APR: the trellis expert types and the Hadamard activation rotation, when ggml comes from the agention fork
       # (the only tree with these types; marked by its ggml-cuda/tq.cuh)
-      if(STRATA_GGML_DIR AND EXISTS "${STRATA_GGML_DIR}/ggml/src/ggml-cuda/tq.cuh")
+      if(STRATA_ORACLE_GGML_DIR AND EXISTS "${STRATA_ORACLE_GGML_DIR}/ggml/src/ggml-cuda/tq.cuh")
         set(_strata_tq_pairs tqk6/tqk7 tq2_t/tq2_t)
-        if(EXISTS "${STRATA_GGML_DIR}/ggml/src/ggml-cuda/template-instances/mmq-instance-tqp5.cu")   # Gyro-L's pair trellis
+        if(EXISTS "${STRATA_ORACLE_GGML_DIR}/ggml/src/ggml-cuda/template-instances/mmq-instance-tqp5.cu")   # Gyro-L's pair trellis
           list(APPEND _strata_tq_pairs tqp5/tqp5 tqp6/tqp6 tqp7/tqp7)
         endif()
         foreach(_pair ${_strata_tq_pairs})
@@ -805,6 +935,9 @@ endif()
 
 strata_cpu_tests()
 
+# the shared multi-GPU layer (P0: the probe, the planner, the transports; no engine calls it yet)
+strata_mgpu()
+
 # CUDA release kernels must not spill or keep a per-thread array in local memory: every access there is a round trip
 # to device memory in the hottest loops the engine has, and nothing on the build machine says so without -Xptxas -v
 # or a GPU.  tools/check_cuda_spills.py reads the resource usage the compiler wrote into the kernel libraries
@@ -828,6 +961,84 @@ strata_hip_gfx906_sources()
 option(STRATA_BUILD_SPLIT "Build strata-split: sFNX's split-every-layer engine, host-memory exchange (Linux, CUDA or HIP gfx1201, 2-4 cards)" OFF)
 if(STRATA_BUILD_SPLIT)
   add_subdirectory(src/split)
+endif()
+
+# ---- strata-hy4: Tencent Hy4-Flash 220B-A12B .strata engine (src/hy4flash/run, CUDA sm_70+ or HIP) ----
+# OFF by default so existing CI presets stay unchanged; unified CMake build alongside strata / strata-q36 / strata-split / strata-inkling.
+option(STRATA_BUILD_HY4 "Build strata-hy4: Tencent Hy4-Flash .strata engine (CUDA or HIP)" OFF)
+if(STRATA_BUILD_HY4)
+  if(NOT STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
+    message(FATAL_ERROR "STRATA_BUILD_HY4 requires STRATA_ENABLE_CUDA=ON or STRATA_ENABLE_HIP=ON (Metal/SYCL have dedicated scripts in src/hy4flash/)")
+  endif()
+  find_path(STRATA_HY4_ZSTD_INCLUDE_DIR zstd.h)
+  find_library(STRATA_HY4_ZSTD_LIBRARY NAMES zstd libzstd zstd_static)
+  set(_strata_hy4_zstd_bundled OFF)
+  if(STRATA_HY4_ZSTD_INCLUDE_DIR AND STRATA_HY4_ZSTD_LIBRARY)
+    set(_strata_hy4_reader src/artifact/strata_reader.cpp)
+  elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd-dec/zstd.h")
+    enable_language(C)
+    set(_hy4_zstd_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd-dec")
+    if(NOT TARGET strata_zstd_dec)
+      add_library(strata_zstd_dec STATIC
+        ${_hy4_zstd_dir}/common/debug.c
+        ${_hy4_zstd_dir}/common/entropy_common.c
+        ${_hy4_zstd_dir}/common/error_private.c
+        ${_hy4_zstd_dir}/common/fse_decompress.c
+        ${_hy4_zstd_dir}/common/xxhash.c
+        ${_hy4_zstd_dir}/common/zstd_common.c
+        ${_hy4_zstd_dir}/decompress/huf_decompress.c
+        ${_hy4_zstd_dir}/decompress/zstd_ddict.c
+        ${_hy4_zstd_dir}/decompress/zstd_decompress.c
+        ${_hy4_zstd_dir}/decompress/zstd_decompress_block.c
+      )
+      target_include_directories(strata_zstd_dec PUBLIC ${_hy4_zstd_dir} ${_hy4_zstd_dir}/common ${_hy4_zstd_dir}/decompress)
+      target_compile_definitions(strata_zstd_dec PRIVATE ZSTD_DISABLE_ASM=1)
+    endif()
+    set(_strata_hy4_reader src/artifact/strata_reader.cpp)
+    set(_strata_hy4_zstd_bundled ON)
+    message(STATUS "STRATA_BUILD_HY4: using bundled third_party/zstd-dec (strata_zstd_dec) for native .strata manifest decompression")
+  else()
+    message(WARNING "STRATA_BUILD_HY4: libzstd not found; building strata-hy4 with sidecar manifest reader (strata_reader_nozstd.cpp)")
+    set(_strata_hy4_reader src/hy4flash/metal/strata_reader_nozstd.cpp)
+  endif()
+  set(_strata_hy4_gpu_srcs src/hy4flash/run/hy4_main.hip.cpp src/hy4flash/run/mla_attn.hip.cpp)
+  if(STRATA_ENABLE_CUDA)
+    set_source_files_properties(${_strata_hy4_gpu_srcs} PROPERTIES LANGUAGE CUDA)
+  else()
+    set_source_files_properties(${_strata_hy4_gpu_srcs} PROPERTIES LANGUAGE HIP)
+  endif()
+  add_executable(strata-hy4 ${_strata_hy4_gpu_srcs}
+    src/hy4flash/run/hy4_engram.cpp src/hy4flash/run/hy4_cpu_experts.cpp src/hy4flash/run/hy4_cpu_k512.cpp ${_strata_hy4_reader})
+  strata_utf8_manifest(strata-hy4)
+  target_include_directories(strata-hy4 PRIVATE include src/hy4flash/run)
+  if(STRATA_CPU_X86)
+    if(MSVC)
+      set_source_files_properties(src/hy4flash/run/hy4_cpu_experts.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+      set_source_files_properties(src/hy4flash/run/hy4_cpu_k512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    else()
+      set_source_files_properties(src/hy4flash/run/hy4_cpu_experts.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    endif()
+  endif()
+  find_package(Threads REQUIRED)
+  if(STRATA_ENABLE_CUDA)
+    target_compile_options(strata-hy4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+    target_link_libraries(strata-hy4 PRIVATE strata_quant CUDA::cudart CUDA::cublas Threads::Threads)
+  else()
+    target_link_libraries(strata-hy4 PRIVATE strata_quant strata_hip_runtime Threads::Threads)
+  endif()
+  if(STRATA_HY4_ZSTD_INCLUDE_DIR AND STRATA_HY4_ZSTD_LIBRARY)
+    target_include_directories(strata-hy4 PRIVATE "${STRATA_HY4_ZSTD_INCLUDE_DIR}")
+    target_link_libraries(strata-hy4 PRIVATE "${STRATA_HY4_ZSTD_LIBRARY}")
+  elseif(_strata_hy4_zstd_bundled)
+    target_link_libraries(strata-hy4 PRIVATE strata_zstd_dec)
+  endif()
+endif()
+
+# ---- strata-inkling: standalone Inkling-2-Mini (.strata v1.1) shape-engine binary (CMake component `inkling2`) ----
+option(STRATA_BUILD_INKLING "Build strata-inkling: Inkling-2-Mini (.strata v1.1) looped MoE engine (alias of STRATA_BUILD_INKLING2)" ON)
+option(STRATA_BUILD_INKLING2 "Build strata-inkling: Inkling-2-Mini (.strata v1.1) looped MoE engine + Vision + 1..64 continuous batching" ON)
+if((STRATA_BUILD_INKLING AND STRATA_BUILD_INKLING2) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/inkling2/CMakeLists.txt")
+  add_subdirectory(src/inkling2)
 endif()
 
 # What this configure registered, so a missing capability is a stated skip (tools/check prints this line too).

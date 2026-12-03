@@ -84,14 +84,15 @@ export async function detectDrmGpus() {
     const busId=resolved.split('/').at(-1),vendorId=await read(`${device}/vendor`);
     const vendor={'0x1002':'amd','0x8086':'intel','0x10de':'nvidia'}[vendorId]??'unknown';
     const name=await probe('lspci',['-s',busId]);
-    const bytes=number(await read(`${device}/mem_info_vram_total`));
+    let bytes=number(await read(`${device}/mem_info_vram_total`));
+    if(bytes===null&&vendor==='intel')bytes=number(await read(`${device}/tile0/physical_vram_size_bytes`))??number(await read(`${device}/lmem_total_bytes`));
     if(!isComputeAdapter(vendor,bytes))continue;
     result.push({id:`drm:${busId}`,index:result.length,busId,vendor,name:name.replace(/^[^ ]+\s+[^:]+:\s*/,'')||`${vendor.toUpperCase()} GPU`,vramGb:bytes===null?0:round(bytes/1024**3,1),unified:vendor==='intel'&&!(bytes>0),backend:'vulkan',sensorPath:device});
   }
   return result;
 }
 /** `transfer: false` skips the PCIe throughput sample (a second nvidia-smi); it only means something while a model runs. */
-export async function readGpuTelemetry(gpus, { transfer: wantTransfer = true, run = probe } = {}) {
+export async function readGpuTelemetry(gpus, { transfer: wantTransfer = true, windowsPoll = true, run = probe } = {}) {
   const now=new Date().toISOString();
   const hasNvidia=gpus.some(g=>g.vendor==='nvidia');
   let raw=hasNvidia?await run('nvidia-smi',['--query-gpu=uuid,temperature.gpu,utilization.gpu,memory.used,power.draw,power.limit,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,fan.speed,clocks.current.graphics','--format=csv,noheader,nounits'],2000):'';
@@ -102,7 +103,7 @@ export async function readGpuTelemetry(gpus, { transfer: wantTransfer = true, ru
   return Promise.all(gpus.map(async gpu=>{
     let reading=nvidia.get(gpu.id)??{id:gpu.id??`${gpu.vendor}:${gpu.index}`,temperatureC:null,utilizationPct:null,memoryUsedGb:null,powerW:null,powerLimitW:null,pcieGen:null,pcieGenMax:null,pcieWidth:null,pcieRxMbs:null};
     if(gpu.vendor==='nvidia')reading={...reading,pcieRxMbs:transfer.get(gpu.sensorIndex??gpu.index)??null};
-    if(gpu.luid&&!nvidia.has(gpu.id)) {
+    if(gpu.luid&&!nvidia.has(gpu.id)&&windowsPoll) {
       const counters=windowsGpuReading(gpu.luid);
       if(counters)reading={...reading,utilizationPct:counters.utilizationPct,memoryUsedGb:round(counters.memoryUsedGb,2),temperatureC:counters.temperatureC??null};
     }
