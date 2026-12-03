@@ -430,6 +430,8 @@ export interface ToolCall {
   live?: boolean;
   /** The person approved this call. A finished card without it was never asked about. */
   approved?: boolean;
+  /** #7184: this call failed, and the same call (same tool, same arguments) worked later in the turn. The host sets it; the page does not draw the card. */
+  superseded?: boolean;
 }
 
 /** A folder the model may read, and that sessions are grouped under. */
@@ -462,7 +464,7 @@ export interface SessionAgent {
   replies?: SessionAgentReply[];
 }
 
-export type ChatMode = 'auto' | 'manual' | 'accept-edits' | 'plan' | 'bypass';
+export type ChatMode = 'chat' | 'auto' | 'manual' | 'accept-edits' | 'plan' | 'bypass';
 
 /**
  * What the board needs to know about a /loop after the window closes: loops live in memory, so the chat keeps a small record of the
@@ -509,10 +511,10 @@ export interface Session {
   tokensIn: number;
   tokensOut: number;
   pinned?: boolean;
-  /** Put away without deleting. Archiving is for "done with this for now" —
-   *  deleting is for "never want to see it again", and conflating the two makes
-   *  people keep things they are finished with. */
+  /** Put away without deleting immediately; archived chats are automatically removed after 7 days. */
   archived?: boolean;
+  /** ISO timestamp when this conversation was archived, used for 7-day automatic removal. */
+  archivedAt?: string;
   /** When this conversation was last on screen. A session is unread when it has
    *  been updated since — which is the only way to tell, with more than a
    *  handful of conversations, which ones have something new in them. */

@@ -73,7 +73,7 @@ class AgainstTheEngine(unittest.TestCase):
 
     def test_the_host_kv_is_every_slots_whole_context(self):
         for n, mib in self.ENGINE_HOST_KV_MIB.items():
-            fp8 = F.auto_fp8_kv(11.6, 32768, n, "on", backend="cuda")
+            fp8 = n >= 16     # the engine numbers below were measured with the FP16 default (FP8 from 16 slots on); the FP8 default of 0.2.24 halves the rest (test_auto_kv_is_fp8)
             total = F.global_kv_total_gb(32768, n, fp8_kv=fp8) * 1e9 / (1 << 20)
             # the planner counts all of it; the engine keeps a small window on the card (0.6 GiB at 4 slots, 1.25 GiB at 64) and maps the rest
             self.assertGreaterEqual(total, mib * 0.99, msg=f"{n} slots")

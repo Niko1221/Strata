@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from strata_cli.launch import settings as S
+from strata_cli.launch.catalog import pick_row
 
 EXAMPLES = """\
 examples:
@@ -83,7 +84,15 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--model", metavar="NAME", help="the model size, e.g. iq3_xxs, q2_0, ud-q4_k_xl (any case)")
     g.add_argument("--family", metavar="NAME", help="the model family when a size is offered by several (qwen, swift, coder, ...)")
     g.add_argument("--dsv41-package", metavar="FILE", help=argparse.SUPPRESS)        # DeepSeek (no longer run): accepted, answered in plain words
-    g.add_argument("--model-path", metavar="PATH", help="use model files you already have: a folder of shards or one .gguf file")
+    g.add_argument("--model-path", metavar="PATH", help="use model files you already have: a folder of shards, or one .gguf or .strata file (your own fine-tune, merge or quantization of a model Strata runs)")
+    g.add_argument("--custom-label", metavar="NAME", help="with --model-path: the name your own build is listed under (default: the file's own name). It gets a run config of its own; the official build is never replaced and your files are never copied or deleted")
+    g.add_argument("--engine-path", metavar="FILE", help="hy4-flash: locally built Strata engine (default: build-local-h20/strata or build/strata)")
+    g.add_argument("--pack-path", metavar="DIR", help="hy4-flash: prepared pack (default: pack beside the GGUF); missing packs are prepared locally")
+    g.add_argument("--expert-vram", type=float, metavar="GiB", help="hy4-flash: resident GPU expert budget")
+    g.add_argument("--resident-experts", action=argparse.BooleanOptionalAction, default=None,
+                   help="hy4-flash: split trunk experts across GPU and RAM (default: full host preload)")
+    g.add_argument("--dfly-model", metavar="GGUF", help="hy4-flash external Q8_0 draft GGUF (selects Dfly)")
+    g.add_argument("--draft-tokens", type=int, metavar="N", help="hy4-flash: MTP guesses 1..7, Dfly 1..5 tokens per verify window (default depends on the card and model)")
     g.add_argument("--data-dir", metavar="DIR", help="where downloaded model files are stored (default: Strata's data folder)")
     g.add_argument("--move-data", action="store_true",
                    help="with --data-dir: move the models you already have into the new folder. Without it nothing is moved: your models stay "
@@ -98,10 +107,13 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--mtp", type=_choice("a draft layer setting", S.MTP_MODES), metavar="on|off",
                    help="the draft layer that makes answers faster. off starts without it: about 1 GB less graphics memory and less RAM, "
                         "slower answers; use it when the engine stops at start on a small card or a PC with little RAM. Default: on")
-    g.add_argument("--drafting", type=_choice("a drafting setting", S.DRAFTING_MODES), metavar="auto|mtp|dflash2|off",
+    g.add_argument("--drafting", type=_choice("a drafting setting", (*S.DRAFTING_MODES, "dfly")), metavar="auto|mtp|dflash2|dfly|off",
                    help="which drafter guesses words ahead to make answers faster, one at a time: auto (recommended: DFlash2 for Qwen3.8-Flash-Next where the engine has it, "
-                        "else the MTP), mtp, dflash2 (downloads its drafter once, 0.3 to 1.2 GB depending on the model; the size is shown before the download) or off. Auto uses the MTP when several requests run at once; --drafting dflash2 runs with the --parallel count you set. "
+                        "else the MTP), mtp, dflash2 (downloads its drafter once, 0.3 to 1.2 GB depending on the model; the size is shown before the download) or off. Hy4-Flash GGUF also accepts dfly with --dfly-model. Auto uses the MTP when several requests run at once; --drafting dflash2 runs with the --parallel count you set. "
                         "If DFlash2 cannot run (on a model it is not for, for example) the MTP is used alone and the start says why")
+    g.add_argument("--draft", choices=("on", "off"), metavar="on|off",
+                   help="Inkling-2-Mini only: on asks for the DFlash 2 drafter by name, so the engine loads it even where it would leave it out to keep the whole model "
+                        "on the card (the start then says nothing about it); off starts without it. Same as --set draft=on. The other models ignore it")
     g.add_argument("--draft-vocab", type=_choice("a draft vocabulary", S.DRAFT_VOCAB_MODES), metavar="cjk|en|cyrillic|fr|latin",
                    help="which tokens the drafter may guess: cjk (the default: with Chinese, Japanese and Korean), en (English and code), "
                         "cyrillic, fr or latin (each with English and code). Without it Strata picks from this computer's languages")
@@ -121,6 +133,20 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--tune", type=_choice("a tuning mode", S.TUNE_MODES), metavar="quick|thorough|skip", help="find the fastest settings first (default: skip)")
     g.add_argument("--tune-allow-small", action="store_true", help="let the tuner also try settings that can change answers very slightly")
     g.add_argument("--dspark", metavar="WORD", help=argparse.SUPPRESS)               # DeepSeek (no longer run): accepted, answered in plain words
+    g.add_argument("--turbo", action="store_true",
+                   help="Inkling-2-Mini on NVIDIA or AMD cards: skip the experts that matter least for a word in the last pass (about 3 percent of the expert reads). "
+                        "Faster answers on cards that read the model from RAM or the SSD; answers differ slightly from exact. Off unless you ask. See docs/INKLING_TURBO.md")
+    g.add_argument("--turbo-max", action="store_true",
+                   help="like --turbo but skips about 16 percent of the expert reads in every pass: faster still, answers differ more (the exact setting is in docs/INKLING_TURBO.md). "
+                        "Off unless you ask")
+    g.add_argument("--fast-kernels", action="store_true",
+                   help="Inkling-2-Mini on a Radeon AI PRO R9700: run the card's whole fast kernel set (Q8 trunk, fast attention, fast MoE, fast unembed screen, fast DFlash 2). "
+                        "The faster mode: quicker DFlash 2 decode and quicker prompt reading than the default, answers differ slightly from the default (which keeps the 0.2.23 answers and a memory-safe prompt step: 512 tokens at more than four users or when VRAM is short). Off unless you ask. On any other card the engine says so and nothing changes")
+    g.add_argument("--deterministic", action="store_true",
+                   help="Qwen models on NVIDIA and AMD cards: the same prompt and settings give the same answer on every run. Every expert that is not on the graphics card "
+                        "is computed on the graphics card (a --pcie-frac 1) and the prompt does not use CPU experts (STRATA_PREFILL_CPU_SHARE=0). "
+                        "Decode about 3 percent slower with the model mostly cached, no slower with a small expert cache; prompt speed not measured yet. "
+                        "Off unless you ask (STRATA_DETERMINISTIC=1)")
     g.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                    help="an advanced engine setting or STRATA_* variable, e.g. prefill=65536 (repeat); unknown names get a warning, not a refusal")
     g.add_argument("--pool-cores", metavar="LIST",
@@ -217,26 +243,54 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     from strata_cli.launch import store
     notices: list[str] = []
     s = store.load(a.preset) if a.preset else S.LaunchSettings()
+    if a.preset and s.family == "hy4-flash" and getattr(a, "resident_experts", None) is not None:
+        s.extra.pop("--expert-host", None)
+    if a.preset and getattr(a, "dfly_model", None):
+        s.mtp = s.drafting = None
+        if not s.dfly_model:
+            s.draft_tokens = None
+    elif s.dfly_model and (a.drafting not in (None, "dfly") or (a.mtp == "on" and a.drafting is None)):
+        s.dfly_model = s.drafting = s.draft_tokens = s.mtp = None
+    for key in ("engine_path", "pack_path", "expert_vram", "resident_experts", "draft_tokens", "dfly_model"):
+        value = getattr(a, key, None)
+        if value is not None:
+            setattr(s, key, value)
     if a.preset:
         s.name = s.name or a.preset
     if a.model_path:
         s.model_path = str(Path(a.model_path).expanduser())
         if not a.model:
             s.family = s.model = None
+            s.custom_id = s.custom_label = None
     from strata_control import retired
     if any(getattr(a, k, None) for k in ("dsv41_package", "speed", "full_quality", "dspark")):
         raise ValueError(retired.NOT_OFFERED)                       # a DeepSeek-only flag (an old script, a saved shortcut): DeepSeek is no longer run
     if retired.is_name(a.family) or (a.model and retired.is_name(a.model) and (not a.family or retired.is_name(a.family))) or (
-            not a.model and (retired.is_name(s.family) or retired.is_name(s.model))):
+            not a.model and (retired.is_name(s.family) or retired.is_name(s.model, s.family))):
         raise ValueError(retired.NOT_OFFERED)                       # DeepSeek: typed, or in a saved preset (strata_control/retired.py)
     if a.model:
         if catalog is None:
             raise ValueError("The model list is not available in this Terminal; run it from the full Terminal install.")
-        s.family, s.model = catalog.resolve(a.model, a.family)
-        if not a.model_path:
-            s.model_path = None
-    elif a.family and s.model:
+        from strata_cli.launch import custom
+        found = custom.find(catalog, a.model)                       # one of the person's own builds, by its id or the name they gave it
+        if found is not None:
+            custom.use_installed(s, found)
+        else:
+            s.family, s.model = catalog.resolve(a.model, a.family)
+            s.custom_id = s.custom_label = None
+            if not a.model_path:
+                s.model_path = None
+    if getattr(a, "custom_label", None):
+        from strata_cli.launch import custom
+        if not s.model_path:
+            raise ValueError("--custom-label names your own model files: add --model-path with the .gguf or .strata file (or its folder).")
+        s.custom_label = custom.clean_label(a.custom_label) or None
+        if not s.custom_label:
+            raise ValueError("--custom-label needs a name to list your build under.")
+    elif a.family and (s.model or a.family == "hy4-flash"):         # the PR widened this to `elif a.family:` for every family; kept narrow here so other families behave as on main
         s.family = a.family
+        if S.is_hy4_gguf(s) and not s.model:
+            s.model = "Q4_K_M"
     if a.data_dir:
         from strata_control import folders
         found = folders.problem(a.data_dir)
@@ -301,6 +355,33 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.no_key = False
     if a.set:
         s.extra = {**s.extra, **S.settings_from_pairs(a.set)}
+    if getattr(a, "draft", None):
+        s.extra = {**s.extra, "--draft": a.draft}
+    if getattr(a, "turbo", False) or getattr(a, "turbo_max", False):
+        if a.turbo and a.turbo_max:
+            raise ValueError("--turbo and --turbo-max cannot be used together: choose one.")
+        word = "turbo-max" if a.turbo_max else "turbo"
+        if str(s.extra.get("STRATA_INK_TAIL_SKIP") or "") not in ("", word):
+            notices.append(S.Notice("warn", f"--{word} is ignored because STRATA_INK_TAIL_SKIP is set with --set.", "The setting you wrote wins."))
+        else:
+            s.extra = {**s.extra, "STRATA_INK_TAIL_SKIP": word}
+            notices.append(S.Notice("warn", f"--{word} is on: answers differ slightly from exact. It only works for Inkling-2-Mini on NVIDIA and AMD cards.",
+                                    "Take the flag away to get exact answers again."))
+    if getattr(a, "fast_kernels", False):
+        if str(s.extra.get("STRATA_INK_FAST_KERNELS") or "") not in ("", "1"):
+            notices.append(S.Notice("warn", "--fast-kernels is ignored because STRATA_INK_FAST_KERNELS is set with --set.", "The setting you wrote wins."))
+        else:
+            s.extra = {**s.extra, "STRATA_INK_FAST_KERNELS": "1"}
+            notices.append(S.Notice("warn", "--fast-kernels is on: answers differ slightly from the default. It only works for Inkling-2-Mini on a Radeon AI PRO R9700.",
+                                    "Take the flag away to get the default answers again."))
+    if getattr(a, "deterministic", False):
+        if str(s.extra.get("STRATA_DETERMINISTIC") or "") not in ("", "1"):
+            notices.append(S.Notice("warn", "--deterministic is ignored because STRATA_DETERMINISTIC is set with --set.", "The setting you wrote wins."))
+        else:
+            s.extra = {**s.extra, "STRATA_DETERMINISTIC": "1"}
+            notices.append(S.Notice("warn", "--deterministic is on: every expert that is not on the graphics card is computed on the graphics card and the prompt does not use CPU experts, "
+                                            "so the same prompt gives the same answer on every run. Decode is about 3 percent slower with the model mostly cached.",
+                                    "Take the flag away for the default speed."))
     if a.pool_cores:
         text = a.pool_cores.replace(" ", "")
         if not re.fullmatch(r"\d+(-\d+(:\d+)?)?(,\d+(-\d+(:\d+)?)?)*", text):
@@ -346,6 +427,24 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
     notices: list[S.Notice] = []
     comp = catalog.computer()
     hw = comp.raw
+    if S.is_hy4_gguf(s):
+        from strata_control import hy4_flash
+        asked_context = s.context
+        hy4_flash.defaults(s, comp, catalog.src)
+        if asked_context is None and s.context and s.context < hy4_flash.DEFAULT_CONTEXT:
+            notices.append(S.Notice("warn", f"{S.context_label(s.context)} context was chosen, not 128K: 128K and a working expert pool do not fit "
+                                            "this card's memory with the Hy4-Flash GGUF engine.",
+                                    "A card with more memory takes 128K; --context sets another size."))
+    elif s.drafting == "dfly":
+        raise ValueError("--drafting dfly requires --family hy4-flash and --dfly-model GGUF")
+    elif s.resident_experts or any(getattr(s, k) is not None for k in ("engine_path", "pack_path", "expert_vram", "dfly_model")):
+        raise ValueError("--engine-path, --pack-path, --expert-vram, --dfly-model and --resident-experts are currently hy4-flash launch options.")
+    if s.family == "hy4-flash" and not s.model and not s.model_path:
+        from strata_control import hy4_fit
+        cards = comp.usable_gpus
+        unified = bool(hw.get("mac") or any(card.get("unified_gb") for card in cards))
+        s.model = hy4_fit.recommend(comp.main_vram_gb, comp.ram_gb or 0, unified, s.context,
+                                    s.vision not in ("off", "no"))["build"]
     if not (s.family and s.model) and not s.model_path:
         rec = catalog.recommendation(hw)
         if rec.get("model"):
@@ -372,7 +471,7 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
         _q4 = _gf.strix_q4_stall_note(s.model, comp.gpus)       # REMOVE with the Strix stall fix (gpu_fit.STRIX_Q4_NOTE)
         if _q4:
             notices.append(S.Notice("warn", _q4, ""))
-        rows = [r for r in catalog.rows(hw, own=(s.family, s.model) if s.model_path else None) if r.family == s.family and r.model == s.model]
+        rows = [r for r in [pick_row(catalog.rows(hw, own=(s.family, s.model) if s.model_path else None), s)] if r is not None]
         if rows:
             r = rows[0]
             if r.verdict == "disk":
@@ -390,7 +489,7 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
             elif r.verdict == "tight":
                 words = r.words[len("tight:"):].strip() if r.words.startswith("tight:") else r.words
                 notices.append(S.Notice("warn", f"{r.title} is a tight fit: {words}.", "Close other programs before you start."))
-            if s.vision not in (None, "off") and not r.images:
+            if s.family != "hy4-flash" and s.vision not in (None, "off") and not r.images:
                 notices.append(S.Notice("warn", f"{r.title} cannot read pictures yet, so pictures are off.", ""))
                 s.vision = "off"
             if s.vision is None:                             # nobody chose: on when the model and the engine can, silently off otherwise
@@ -692,9 +791,10 @@ def running_launches() -> list[dict]:
 
 def _cfg_context(cfg: dict) -> int | None:
     args = [str(x) for x in cfg.get("args") or []]
-    if "--max-context" in args and args.index("--max-context") + 1 < len(args):
+    flag = "--context" if cfg.get("arch") == "hy4-flash" else "--max-context"
+    if flag in args and args.index(flag) + 1 < len(args):
         try:
-            return int(args[args.index("--max-context") + 1])
+            return int(args[args.index(flag) + 1])
         except ValueError:
             return None
     return None
@@ -774,8 +874,9 @@ def run_launch(a: argparse.Namespace) -> int:
                 for i in items:
                     sm = store.summary(i)
                     is_hy4 = i.family == "hy4-flash"
+                    is_native = i.family in ("hy4-flash", "inkling-2-mini")
                     req = "1 request" if is_hy4 else ((str(i.parallel) + ' request' + ('s' if i.parallel != 1 else '')) if i.parallel else 'fit to card')
-                    tuned = "built-in" if is_hy4 else (('tuned ' + (i.tuned_at or '')) if i.is_tuned else 'not tuned')
+                    tuned = "built-in" if is_native else (('tuned ' + (i.tuned_at or '')) if i.is_tuned else 'not tuned')
                     _say(f"{i.name:<28} {sm['model']:<14} {S.context_label(i.context):<6} "
                          f"{req:<14} "
                          f"{tuned:<16} {i.last_used or ''}")
@@ -846,7 +947,7 @@ def run_launch(a: argparse.Namespace) -> int:
             notices.append(S.Notice("warn", backend_note, ""))
         if not machine:
             _interrupted_move_notice()
-        have_choices = bool(a.preset or a.model or a.model_path or a.context or a.vision or a.parallel or a.access or a.tune or a.drafting or a.draft_vocab or
+        have_choices = bool(a.preset or a.family or a.model or a.model_path or a.context or a.vision or a.parallel or a.access or a.tune or a.drafting or a.draft_vocab or
                             getattr(a, "split_engine", None))
         interactive = sys.stdin.isatty() and sys.stdout.isatty() and not a.no_tui and not machine and not a.plan
         plain_questions = False
@@ -891,7 +992,7 @@ def run_launch(a: argparse.Namespace) -> int:
             from strata_cli.launch import access
             s.api_key, s.no_key = access.new_key(), False
         if not s.name:
-            s.name = f"{s.model or 'model'} {S.context_label(s.context)}"
+            s.name = S.unnamed_hy4_gguf_name(s) or f"{s.model or 'model'} {S.context_label(s.context)}"
         move_data = _move_data_choice(a, s, catalog, machine)
         runner.s, runner.move_data = s, move_data
         if a.plan:
@@ -912,7 +1013,7 @@ def run_launch(a: argparse.Namespace) -> int:
                 _say(f"  download  {(plan.get('download') or {}).get('text', '')}")
                 if plan.get("drafting"):
                     _say(f"  drafting  {plan['drafting'].replace('Drafting: ', '', 1)}")
-                tune_word = "built-in" if s.family == "hy4-flash" else s.tune
+                tune_word = "built-in" if s.family in ("hy4-flash", "inkling-2-mini") else s.tune
                 _say(f"  tuning    {tune_word}    access {S.ACCESS_WORDS[s.access]}, port {s.port}"
                      + ("    API key on" if s.api_key else ""))
                 for n in notes:
@@ -920,6 +1021,9 @@ def run_launch(a: argparse.Namespace) -> int:
                 line = roles_line(s, catalog)
                 if line:
                     _say(f"  cards     {line}")
+                if plan.get("hy4_flash_runtime"):
+                    enabled = [k.removeprefix("STRATA_HY4_FLASH_") for k, v in plan["hy4_flash_runtime"].items() if v == "1"]
+                    _say("  hy4-flash " + (", ".join(enabled) if enabled else "legacy execution"))
                 _say(f"  same as   {S.flags_text(s)}")
                 _say("Nothing was changed.")
             return 0

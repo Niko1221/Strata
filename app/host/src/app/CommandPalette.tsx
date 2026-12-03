@@ -28,6 +28,9 @@ interface Command {
     group: 'Go to' | 'Session' | 'Engine' | 'Model' | 'Navigation' | 'Chat';
     run: () => void;
 }
+import type { Session, Workspace } from '../lib/types';
+const EMPTY_SESSIONS: Session[] = [];
+const EMPTY_WORKSPACES: Workspace[] = [];
 export function CommandPalette({ open }: {
     open: boolean;
 }) {
@@ -37,7 +40,7 @@ export function CommandPalette({ open }: {
     const [cursor, setCursor] = useState(0);
     const ime = useImeKeys();
     const inputRef = useRef<HTMLInputElement>(null);
-    const library = useStore((s) => s.library);
+    const library = useStore((s) => (open ? s.library : null));
     const theme = useStore((s) => s.theme);
     const loaded = library?.loaded ?? null;
     // Focus and query reset follow the open state now that the palette stays
@@ -52,16 +55,17 @@ export function CommandPalette({ open }: {
             setCursor(0);
         }
     }, [open]);
-    const activeId = useStore(s => s.activeSession);
-    const sessionList = useStore(s => s.sessions);
-    const commands = useMemo<Command[]>(() => getCommands()
+    const activeId = useStore(s => (open ? s.activeSession : null));
+    const sessions = useStore((s) => (open ? s.sessions : EMPTY_SESSIONS));
+    const workspaces = useStore((s) => (open ? s.workspaces : EMPTY_WORKSPACES));
+    const commands = useMemo<Command[]>(() => !open ? [] : getCommands()
         .filter(c => c.palette !== false && (!c.available || c.available()))
-        .map(c => ({ ...c, label: tr(c.label), hint: tr(c.hint), scope: 'command', keys: c.binding ? bindingKeys(c.binding, MOD) : undefined, run: () => runCommand(c) })), [library, theme, loaded, activeId, sessionList, bindings, language]);
-    const sessions = useStore((s) => s.sessions);
-    const workspaces = useStore((s) => s.workspaces);
+        .map(c => ({ ...c, label: tr(c.label), hint: tr(c.hint), scope: 'command', keys: c.binding ? bindingKeys(c.binding, MOD) : undefined, run: () => runCommand(c) })), [open, library, theme, loaded, activeId, sessions, bindings, language]);
     // Conversations and workspaces are reachable from here so the palette is a
     // real launcher rather than a screen switcher.
     const extras = useMemo<Command[]>(() => {
+        if (!open)
+            return [];
         const rows: Command[] = sessions.map((sess) => ({
             id: `session:${sess.id}`,
             label: sessionTitle(sess),
@@ -88,20 +92,28 @@ export function CommandPalette({ open }: {
             });
         }
         return rows;
-    }, [sessions, workspaces, language]);
-    const all = useMemo(() => [...commands, ...extras], [commands, extras]);
+    }, [open, sessions, workspaces, language]);
+    const all = useMemo(() => (!open ? [] : [...commands, ...extras]), [open, commands, extras]);
     /** Ranked, scoped and explained: the match indices drive the highlighting. */
     const filtered = useMemo(() => {
+        if (!open)
+            return [];
         const { scope, term } = parseScope(query);
-        const pool = !query.trim() ? [...commands.filter(c => ['new', 'go:models', 'go:monitor', 'go:tasks'].includes(c.id)), ...extras.filter(c => c.scope === 'session').slice(0, 4)] : scope === 'all' ? all : all.filter((c) => c.scope === scope);
+        const pool = !query.trim() ? [...commands.filter(c => ['new', 'go:models', 'go:monitor', 'go:tasks', 'go:skills', 'go:serving', 'go:settings'].includes(c.id)), ...extras.filter(c => c.scope === 'session' && c.id !== `session:${activeId}`).slice(0, 4)] : scope === 'all' ? all : all.filter((c) => c.scope === scope);
         return rank(term, pool, (c) => [c.label, c.keywords ?? '', c.hint ?? '']).map(({ item, indices }) => ({
             ...item,
             indices,
         }));
-    }, [all, query, commands, extras]);
+    }, [open, all, query, commands, extras, activeId]);
     useEffect(() => {
         setCursor(0);
     }, [query]);
+    const listRef = useRef<HTMLDivElement>(null);
+    const selectedCmdId = filtered[cursor]?.id;
+    useEffect(() => {
+        if (open && selectedCmdId)
+            listRef.current?.querySelector<HTMLElement>(`[id="command-${selectedCmdId}"]`)?.scrollIntoView({ block: 'nearest' });
+    }, [open, selectedCmdId, cursor]);
     const grouped = useMemo(() => {
         const map = new Map<string, (Command & {
             indices: number[];
@@ -137,11 +149,10 @@ export function CommandPalette({ open }: {
       <div className="scrim" data-open={open} onClick={() => setPalette(false)} aria-hidden="true"/>
       <div ref={modalRef} className="modal" data-open={open} role="dialog" aria-modal="true" aria-label={tr("Command palette")} inert={!open}>
         <div className="modal__head">
-          <Icon name="chat" size={18} style={{ color: 'var(--st-ink-muted)' }}/>
+          <Icon name="search" size={18} style={{ color: 'var(--st-ink-muted)' }}/>
           <input ref={inputRef} className="st-input st-input--bare" style={{ flex: 1 }} placeholder={tr("Search chats, screens or actions…")} aria-label={tr("Search commands")} aria-activedescendant={flat[cursor] ? `command-${flat[cursor].id}` : undefined} value={query} onChange={(e) => setQuery(e.target.value)} {...ime.events} onKeyDown={onKeyDown}/>
-          <kbd className="kbd">{tr("esc")}</kbd>
         </div>
-        <div className="palette__list">
+        <div className="palette__list" ref={listRef}>
           {tr(flat.length === 0 ? (<div className="small muted" style={{ padding: 18 }}>{tr("Nothing matches “{0}”. Try > for commands, # for conversations, or @ for workspaces.", [query])}</div>) : (grouped.map(([group, items]) => (<div key={group} style={{ marginBottom: 6 }}>
                 <div className="navgroup__label" style={{ padding: '8px 12px 4px' }}>
                   {tr(group)}
@@ -150,11 +161,7 @@ export function CommandPalette({ open }: {
                 index += 1;
                 const active = index === cursor;
                 const i = index;
-                return (<button key={c.id} id={`command-${c.id}`} type="button" className={cx('navitem', 'palette__row')} data-danger={c.danger || undefined} aria-selected={active} style={{
-                        height: 42,
-                        background: active ? 'var(--st-surface-2)' : undefined,
-                        boxShadow: active ? 'inset 0 0 0 1px var(--st-line)' : undefined,
-                    }} onMouseEnter={() => setCursor(i)} onClick={() => {
+                return (<button key={c.id} id={`command-${c.id}`} type="button" className={cx('navitem', 'palette__row')} data-danger={c.danger || undefined} aria-selected={active} onMouseEnter={() => setCursor(i)} onClick={() => {
                         setPalette(false);
                         c.run();
                     }}>
