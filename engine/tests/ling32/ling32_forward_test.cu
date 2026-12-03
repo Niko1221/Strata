@@ -88,7 +88,7 @@ int main(int argc, char** argv) {
     eo.latent = lat16 ? strata::ling32::LatentFmt::F16 : strata::ling32::LatentFmt::F32;   // --lat16: the fp16 latent cache (looser tolerances)
     eo.max_tokens = 64;
     eo.mla_kernel = mla_kernel;
-    if (kda_seq > 0) eo.kda_seq_max_n = kda_seq;
+    if (kda_seq > 0) { eo.kda_seq_max_n = kda_seq; eo.graph_max_n = kda_seq; }   // the expanded MLA needs N above both
     if (mla_exp) { eo.mla_expanded = true; eo.mla_prefill_kernel = 2; eo.mla_exp_slab = 64; if (eo.mla_kernel == 0) eo.mla_kernel = 2; }
     eo.lookahead = !trunk_only;
     eo.capture = true;
