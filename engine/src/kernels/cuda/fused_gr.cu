@@ -1420,10 +1420,14 @@ __global__ void __launch_bounds__(THREADS) gr_down_staged_kernel(GrMulti m) {
 // reads), not with the weights.  The norm stays the variant's own kernel.
 // weights streamed once: past L1 (they would evict the activations every warp of the SM reads)
 __device__ __forceinline__ uint4 ldg_stream16(const uint4* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     uint4 v;
     asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
     return v;
+#else
+    return __ldg(p);   // the cache hint needs sm_70; a Pascal card (sm_60 / sm_61) takes the plain load, same values
+#endif
 }
 // The down projection: a block is ONE warp and one row (324 blocks: 4 a SM, spread over every SM - blocks of 2-8 warps
 // measured slower at every token count, with or without barriers to keep their warps together), the row's 40 chunks
