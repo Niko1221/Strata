@@ -363,6 +363,43 @@ int main() {
     std::printf("[3/3] mode-3 attention + output fwht: %s (vs dequant ref %.2e, vs true fp32 %.2e)\n",
                 attn_ok ? "PASS" : "FAIL", max_deq, max_true);
 
+    // ---- [6/6] K8T4 (hybrid INT8 K + Signed-FWHT Turbo4 V, 792 B/cell) decode + prompt tensor-core parity
+    {
+        const size_t t4_bytes = (size_t) pages * H * P * k::kv_turbo4_bytes_per_head(D);
+        uint8_t* d_vt4 = dalloc<uint8_t>(t4_bytes);
+        float* d_vt_rot = dalloc<float>(V.size());
+        ck(cudaMemcpy(d_vt_rot, V.data(), V.size() * 4, cudaMemcpyHostToDevice), "k8t4 v H2D");
+        k::fwht256_signed_inplace_cuda(d_vt_rot, (int64_t) cells * H, false, nullptr);
+        k::kv_append_turbo4(d_vt4, d_vt4, d_table, 0, cells, d_vt_rot, d_vt_rot, s, nullptr);
+
+        k::QsaAttnPools t4_pools{};
+        t4_pools.k_q = d_kq; t4_pools.k_scale = d_ks; t4_pools.v_q4 = d_vt4;
+        t4_pools.page_table = d_table; t4_pools.kv_turbo4 = true;
+
+        float* d_at_dec = dalloc<float>((size_t) QH * D);
+        float* d_at_prm = dalloc<float>((size_t) QH * D);
+        k::qsa_decode_attn_step(d_q, t4_pools, d_ids, d_step, cells, s, d_scr, d_at_dec, nullptr);
+        const bool prm_took = k::qsa_prompt_attn_batch(d_q, t4_pools, d_ids, d_step, cells, s, d_at_prm, 1, nullptr);
+        k::fwht256_signed_inplace_cuda(d_at_dec, QH, true, nullptr);
+        if (prm_took) k::fwht256_signed_inplace_cuda(d_at_prm, QH, true, nullptr);
+        ck(cudaDeviceSynchronize(), "k8t4 sync");
+
+        std::vector<float> h_at_dec((size_t) QH * D), h_at_prm((size_t) QH * D);
+        ck(cudaMemcpy(h_at_dec.data(), d_at_dec, h_at_dec.size() * 4, cudaMemcpyDeviceToHost), "k8t4 dec D2H");
+        if (prm_took) ck(cudaMemcpy(h_at_prm.data(), d_at_prm, h_at_prm.size() * 4, cudaMemcpyDeviceToHost), "k8t4 prm D2H");
+
+        double max_vs_true = 0.0, max_prm_dec = 0.0;
+        for (size_t i = 0; i < h_at_dec.size(); ++i) {
+            max_vs_true = std::max(max_vs_true, (double) std::fabs(h_at_dec[i] - ref_true[i]));
+            if (prm_took) max_prm_dec = std::max(max_prm_dec, (double) std::fabs(h_at_prm[i] - h_at_dec[i]));
+        }
+        const bool t4_ok = prm_took && max_vs_true < 0.05 && max_prm_dec < 5e-4;
+        std::printf("[6/6] K8T4 (INT8 K + Turbo4 V) decode & prompt: %s (vs true fp32 %.2e, prm-dec %.2e)\n",
+                    t4_ok ? "PASS" : "FAIL", max_vs_true, max_prm_dec);
+        if (!t4_ok) g_fail = 1;
+        cudaFree(d_vt4); cudaFree(d_vt_rot); cudaFree(d_at_dec); cudaFree(d_at_prm);
+    }
+
     const bool ok = append_bad == 0 && gather_bad == 0 && attn_ok && g_fail == 0;
     std::printf("=== kv_hybrid_parity: %s ===\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;

@@ -2079,7 +2079,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const char* e = std::getenv("STRATA_DF_QB_Q4");
                     return e == nullptr || std::atoi(e) != 0;
                 }();
-                const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled() && (!st.kv_q4 || qb_q4);
+                const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled() &&
+                                ((!st.kv_q4 && (!st.kv_turbo4 || st.kv_hybrid)) || qb_q4);
                 if (!q8_attn) quant_in(xm, (int) N);
                 // STRATA_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
                 // beside the K/V side; the indexer query joins before the block scores, the query before attention
@@ -2091,7 +2092,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD,
                                       df_side_[0]);
                     norm_rope_on(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, df_side_[0]);
-                    if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, df_side_[0]);   // <Hq, Hk> = <q, k>
+                    if (st.kv_turbo4 && !st.kv_hybrid)
+                        fwht256_signed_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, false, df_side_[0]);
+                    else if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, df_side_[0]);   // <Hq, Hk> = <q, k>
                     fork(1);
                     bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
                                               IQ * ID, N, IQ * ID, n, df_side_[1]);
@@ -2318,7 +2321,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD, ns);
                             norm_rope_s(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, ns);
                         }
-                        if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, ns);   // <Hq, Hk> = <q, k>
+                        if (st.kv_turbo4 && !st.kv_hybrid)
+                            fwht256_signed_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, false, ns);
+                        else if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, ns);   // <Hq, Hk> = <q, k>
                     } else {
                         for (int t = tb; t < te; ++t) {
                             float* qc = qcur_ + t * NH * HD;
@@ -2333,7 +2338,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 }
                                 norm_rope_s(qc, wqn, (int) NH, (int) HD, pos_ + t * NH, ns);
                             }
-                            if (st.kv_rot) fwht256_inplace_cuda(qc, NH, ns);   // <Hq, Hk> = <q, k>
+                            if (st.kv_turbo4 && !st.kv_hybrid) fwht256_signed_inplace_cuda(qc, NH, false, ns);
+                            else if (st.kv_rot) fwht256_inplace_cuda(qc, NH, ns);   // <Hq, Hk> = <q, k>
                         }
                     }
                     return true;
@@ -2362,11 +2368,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
-                if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
+                if (st.kv_turbo4 && !st.kv_hybrid) {   // Turbo4: Signed-FWHT on K and V
+                    fwht256_signed_inplace_cuda(kcur_ + tb * NKV * HD, (int64_t) n * NKV, false, cs);
+                    fwht256_signed_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, false, cs);
+                } else if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
                     fwht256_inplace_cuda(kcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                     fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
-                } else if (st.kv_hybrid) {   // K8V4: only V is rotated
-                    fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
+                } else if (st.kv_hybrid) {   // K8V4 / K8T4: only V is rotated
+                    if (st.kv_turbo4) fwht256_signed_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, false, cs);
+                    else fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                 }
                 stamp(l, 8, grp);
                 if (!sidem) idx_snap(cs);
@@ -2384,9 +2394,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         const bool mirror = st.host.present();
                         kv_append_q8_steps(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, step_b, kStepCount,
                                            kc_b, kc_b, (int) (NKV * HD), n, s, cs, mirror ? &hk : nullptr);
-                        kv_append_q4_steps(st.v_q4, st.v_q4, st.page_table, step_b, kStepCount, n, vc_b, vc_b, s, cs,
-                                           mirror ? &hv : nullptr);
-                    } else if (st.kv_q4)
+                        if (st.kv_turbo4)
+                            kv_append_turbo4_steps(st.v_q4, st.v_q4, st.page_table, step_b, kStepCount, n, vc_b, vc_b, s,
+                                                   cs, mirror ? &hv : nullptr);
+                        else
+                            kv_append_q4_steps(st.v_q4, st.v_q4, st.page_table, step_b, kStepCount, n, vc_b, vc_b, s, cs,
+                                               mirror ? &hv : nullptr);
+                    } else if (st.kv_turbo4)
+                        kv_append_turbo4_steps(st.k_q4, st.v_q4, st.page_table, step_b, kStepCount, n, kc_b, vc_b, s, cs,
+                                               &st.host);
+                    else if (st.kv_q4)
                         kv_append_q4_steps(st.k_q4, st.v_q4, st.page_table, step_b, kStepCount, n, kc_b, vc_b, s, cs,
                                            &st.host);
                     else if (st.kv_int8)
@@ -2401,25 +2418,36 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const int first = t;
                     const QsaState& st = slot_ss(first).qsa_states[qi];   // the row's own K/V (ss's outside a batch)
                     // a slot's rows in one launch per pool (slot_runs), where the pool's kind has the launch
-                    t = run_end(first, te, slot_runs && !g_no_batch_kv && (st.kv_hybrid || st.kv_q4 || st.kv_int8));
+                    t = run_end(first, te, slot_runs && !g_no_batch_kv && (st.kv_hybrid || st.kv_turbo4 || st.kv_q4 || st.kv_int8));
                     const int m = t - first;
                     const int32_t* step_t = step_ + first * kStepCount;
                     const float* kc = kcur_ + first * NKV * HD;
                     const float* vc = vcur_ + first * NKV * HD;
-                    if (st.kv_hybrid) {   // K8V4: the unused half's lanes folded onto the used pool (layer.cpp)
+                    if (st.kv_hybrid) {   // K8V4 / K8T4: the unused half's lanes folded onto the used pool (layer.cpp)
                         const KvHostPools hk = kv_hybrid_k_half(st.host), hv = kv_hybrid_v_half(st.host);
                         const bool mirror = st.host.present();   // streamed: the host copy too
                         if (m > 1) {
                             kv_append_q8_steps(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, step_t, kStepCount,
                                                kc, kc, (int) (NKV * HD), m, s, cs, mirror ? &hk : nullptr);
-                            kv_append_q4_steps(st.v_q4, st.v_q4, st.page_table, step_t, kStepCount, m, vc, vc, s, cs,
-                                               mirror ? &hv : nullptr);
+                            if (st.kv_turbo4)
+                                kv_append_turbo4_steps(st.v_q4, st.v_q4, st.page_table, step_t, kStepCount, m, vc, vc,
+                                                       s, cs, mirror ? &hv : nullptr);
+                            else
+                                kv_append_q4_steps(st.v_q4, st.v_q4, st.page_table, step_t, kStepCount, m, vc, vc, s, cs,
+                                                   mirror ? &hv : nullptr);
                         } else {
                             kv_append_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, step_t, kc, kc, s, cs,
                                               mirror ? &hk : nullptr);
-                            kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, step_t, vc, vc, s, cs,
-                                              mirror ? &hv : nullptr);
+                            if (st.kv_turbo4)
+                                kv_append_turbo4_step(st.v_q4, st.v_q4, st.page_table, step_t, vc, vc, s, cs,
+                                                      mirror ? &hv : nullptr);
+                            else
+                                kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, step_t, vc, vc, s, cs,
+                                                  mirror ? &hv : nullptr);
                         }
+                    } else if (st.kv_turbo4) {
+                        if (m > 1) kv_append_turbo4_steps(st.k_q4, st.v_q4, st.page_table, step_t, kStepCount, m, kc, vc, s, cs, &st.host);
+                        else kv_append_turbo4_step(st.k_q4, st.v_q4, st.page_table, step_t, kc, vc, s, cs, &st.host);
                     } else if (st.kv_q4) {
                         if (m > 1) kv_append_q4_steps(st.k_q4, st.v_q4, st.page_table, step_t, kStepCount, m, kc, vc, s, cs, &st.host);
                         else kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, kc, vc, s, cs, &st.host);
@@ -2613,7 +2641,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 }
                 stamp(l, 13, grp);
-                if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
+                if (st.kv_turbo4) fwht256_signed_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, true, cs);
+                else if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
                 if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
                                               (int) (n * NH), (int) HD, cs);
                 else

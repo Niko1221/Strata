@@ -218,6 +218,8 @@ struct QsaState {
     uint16_t* v_scale = nullptr;
     /// PR #21: Q4_0 KV with Walsh-Hadamard rotation (qsa_set_kv_q4, kv_q4.hpp): 144 B per cell and head
     bool kv_q4 = false;
+    /// Turbo4 KV (`--kv turbo4`, kv_q4.hpp): Signed FWHT-256 + Lloyd-Max 4-bit, 132 B per cell and head (uses k_q4/v_q4)
+    bool kv_turbo4 = false;
     uint8_t* k_q4 = nullptr;
     uint8_t* v_q4 = nullptr;
     /// Hybrid K8V4: K in INT8 (unrotated - the scores stay exact), V in rotated Q4_0 (kv_q4.hpp): 816 B per cell.
@@ -323,12 +325,17 @@ bool qsa_kv_int8();
 /// PR #21: store K/V as Q4_0 after a Hadamard rotation (`--kv q4_0`): 576 B per cell, vs 1,056 in INT8.
 void qsa_set_kv_q4(bool enabled);
 bool qsa_kv_q4();
+/// Turbo4 KV (`--kv turbo4`): Signed FWHT-256 + 128-dim Lloyd-Max 4-bit (528 B per cell).
+void qsa_set_kv_turbo4(bool enabled);
+bool qsa_kv_turbo4();
 /// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell; streams with --kv-resident too.
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();
-/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvHybrid).
+/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16..kKvHybridTurbo).
 inline int qsa_kv_format(const QsaState& st) {
+    if (st.kv_hybrid && st.kv_turbo4) return strata::kernels::kKvHybridTurbo;
     if (st.kv_hybrid) return strata::kernels::kKvHybrid;   // K8V4: its own three runs (kv_stream.cu)
+    if (st.kv_turbo4) return strata::kernels::kKvTurbo4;
     return st.kv_q4 ? strata::kernels::kKvQ4 : st.kv_int8 ? strata::kernels::kKvInt8 : strata::kernels::kKvF16;
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,

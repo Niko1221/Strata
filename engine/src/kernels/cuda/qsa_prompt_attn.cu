@@ -87,17 +87,41 @@ __device__ __forceinline__ uint32_t pack_h2(float lo_k, float hi_k) {   // eleme
     return *reinterpret_cast<uint32_t*>(&h);
 }
 
+__device__ __constant__ float kQsaPromptTurbo4Centroids[16] = {
+    -0.241529f, -0.182877f, -0.143016f, -0.111036f, -0.083292f, -0.058050f, -0.034299f, -0.011349f,
+     0.011349f,  0.034299f,  0.058050f,  0.083292f,  0.111036f,  0.143016f,  0.182877f,  0.241529f,
+};
+
+__device__ __forceinline__ void dequant_turbo4_block_to_f16(const uint8_t* pool, long long r, int b, __half* dst) {
+    constexpr int BYTES = (HD / QK_TURBO4) * (int) sizeof(block_turbo4);
+    if (r < 0) {
+#pragma unroll
+        for (int j = 0; j < QK_TURBO4; ++j) dst[j] = __half(0);
+    } else {
+        const block_turbo4* blk = reinterpret_cast<const block_turbo4*>(pool + r * BYTES) + b;
+        const float norm = __half2float(__ushort_as_half(__ldg(&blk->norm)));
+#pragma unroll
+        for (int j = 0; j < QK_TURBO4 / 2; ++j) {
+            const uint8_t byte = __ldg(&blk->qs[j]);
+            dst[j] = __float2half_rn(kQsaPromptTurbo4Centroids[byte & 0x0F] * norm);
+            dst[j + QK_TURBO4 / 2] = __float2half_rn(kQsaPromptTurbo4Centroids[byte >> 4] * norm);
+        }
+    }
+}
+
 // KV_MODE 1: int8 codes + fp16 scale per 64 values. KV_MODE 0: fp16 values (scales 1).
 // KV_MODE 3 (hybrid K8V4): K as mode 1, V as mode 0 - the row's q4_0 blocks are dequantized to fp16 at
 // gather, so everything downstream of the load is the mode-0 V path; the caller un-rotates the output.
 // KV_MODE 4 (Q4_0 K and V, `--kv q4_0`): mode 1 with a scale per 32 values - each q4_0 block's codes enter as exact
 // int8 (code - 8) and its fp16 scale is applied in FP32, as mode 1's are; the caller rotates q and un-rotates the
 // output (kv_q4.hpp).
+// KV_MODE 5 (Turbo4 K and V, `--kv turbo4`): dequantize block_turbo4 K and V to fp16 at gather, scales = 1.
+// KV_MODE 6 (hybrid K8T4, `--kv k8t4`): INT8 K (mode 1) + dequantized block_turbo4 V to fp16 at gather.
 template <int KV_MODE, bool PF = false>
 struct Smem {
-    using KElem = typename std::conditional<KV_MODE == 0, __half, int8_t>::type;
+    using KElem = typename std::conditional<KV_MODE == 0 || KV_MODE == 5, __half, int8_t>::type;
     using VElem = typename std::conditional<KV_MODE == 1 || KV_MODE == 4, int8_t, __half>::type;
-    static constexpr int KROW = KV_MODE == 0 ? HD + 8 : HD + 16;   // elements; 16-byte aligned rows, banks spread
+    static constexpr int KROW = (KV_MODE == 0 || KV_MODE == 5) ? HD + 8 : HD + 16;   // elements; 16-byte aligned rows, banks spread
     static constexpr int VROW = (KV_MODE == 1 || KV_MODE == 4) ? HD + 16 : HD + 8;
     static constexpr int NG = KV_MODE == 4 ? HD / QK4_0 : 4;      // scale groups per row (q4_0: 8 of 32, else 4 of 64)
     __half qh[16][QS];
@@ -248,6 +272,19 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 reinterpret_cast<uint4*>(dst)[1] = hi;
                 (kv == 0 ? S.ks : S.vs)[c][b] = d;
             }
+        } else if constexpr (KV_MODE == 5) {
+            constexpr int BLKS = HD / QK_TURBO4;
+            for (int i = t; i < 2 * CH * BLKS; i += THREADS) {
+                const int kv = i / (CH * BLKS), rem = i % (CH * BLKS), c = rem / BLKS, b = rem % BLKS;
+                __half* dst = (kv == 0 ? &S.kv.k[c][b * QK_TURBO4] : &S.kv.v[c][b * QK_TURBO4]);
+                dequant_turbo4_block_to_f16(kv == 0 ? p.k_q4 : p.v_q4, S.row[c], b, dst);
+            }
+            for (int i = t; i < CH * 4; i += THREADS) {
+                const int c = i / 4, g = i % 4;
+                const float one = S.row[c] >= 0 ? 1.0f : 0.0f;
+                S.ks[c][g] = one;
+                S.vs[c][g] = one;
+            }
         } else {
             constexpr int KPIECES = HD * (int) sizeof(typename Smem<KV_MODE>::KElem) / 16;   // per K row
             for (int i = t; i < CH * KPIECES; i += THREADS) {
@@ -281,6 +318,12 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                         }
                     }
                 }
+            } else if constexpr (KV_MODE == 6) {
+                constexpr int BLKS = HD / QK_TURBO4;
+                for (int i = t; i < CH * BLKS; i += THREADS) {
+                    const int c = i / BLKS, b = i % BLKS;
+                    dequant_turbo4_block_to_f16(p.v_q4, S.row[c], b, &S.kv.v[c][b * QK_TURBO4]);
+                }
             } else {
                 constexpr int VPIECES = HD * (int) sizeof(typename Smem<KV_MODE>::VElem) / 16;   // per V row
                 for (int i = t; i < CH * VPIECES; i += THREADS) {
@@ -304,7 +347,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     if constexpr (KV_MODE == 1) {
                         a = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
                         b = __half2float(__ushort_as_half(p.v_scale[r * (HD / KV_Q8_GROUP) + g]));
-                    } else if constexpr (KV_MODE == 3) {   // K as int8, V dequantized to fp16 (scale 1)
+                    } else if constexpr (KV_MODE == 3 || KV_MODE == 6) {   // K as int8, V dequantized to fp16 (scale 1)
                         a = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
                         b = 1.0f;
                     } else {
@@ -338,7 +381,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     al[1] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig]);
                     al[2] = *reinterpret_cast<const uint32_t*>(&S.ql[gid][k0 + 2 * tig + 8]);
                     al[3] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig + 8]);
-                    if constexpr (KV_MODE != 0) {   // modes 1 and 3: the K side is INT8 codes
+                    if constexpr (KV_MODE != 0 && KV_MODE != 5) {   // modes 1, 3, 4, 6: the K side is INT8 codes
                         b[0] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.kv.k[cb + gid][k0 + 2 * tig]));
                         b[1] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.kv.k[cb + gid][k0 + 2 * tig + 8]));
                     } else {
@@ -1624,6 +1667,12 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
                         }
                     }
                 }
+            } else if constexpr (KV_MODE == 6) {
+                constexpr int BLKS = HD / QK_TURBO4;
+                for (int i = t; i < CH * BLKS; i += THREADS) {
+                    const int c = i / BLKS, b = i % BLKS;
+                    dequant_turbo4_block_to_f16(p.v_q4, S.row[rbuf][c], b, &S.v[c][b * QK_TURBO4]);
+                }
             } else {
                 constexpr int VPIECES = HD * (int) sizeof(typename Smem<KV_MODE>::VElem) / 16;   // per V row
                 constexpr int VPT = (CH * VPIECES + THREADS - 1) / THREADS;
@@ -1655,7 +1704,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
                     if constexpr (KV_MODE == 1) {
                         a = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
                         b = __half2float(__ushort_as_half(p.v_scale[r * (HD / KV_Q8_GROUP) + g]));
-                    } else if constexpr (KV_MODE == 3) {   // K as int8, V dequantized to fp16 (scale 1)
+                    } else if constexpr (KV_MODE == 3 || KV_MODE == 6) {   // K as int8, V dequantized to fp16 (scale 1)
                         a = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
                         b = 1.0f;
                     } else {
@@ -2389,7 +2438,7 @@ bool qsa_decode_attn_split(const float* q, const QsaAttnPools& pools, const int3
     if (n_q <= 0) return true;
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table ||
         pools.k_q == nullptr || pools.v_q == nullptr || pools.k_scale == nullptr || pools.v_scale == nullptr ||
-        pools.k_q4 != nullptr || pools.v_q4 != nullptr)
+        pools.k_q4 != nullptr || pools.v_q4 != nullptr || pools.kv_turbo4)
         return false;
     static int cc[64] = {}, sms[64] = {};
     int dev = 0;
@@ -2459,7 +2508,7 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (n_q <= 0 || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
     if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
-        pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
+        pools.k_q4 == nullptr && pools.v_q4 == nullptr && !pools.kv_turbo4 && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
         cap > 0 && ids && steps && pools.page_table && hip_wmma_usable(n_q, cap))
         return launch_wmma(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16);
 #else
@@ -2511,7 +2560,7 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     // matrix-core kernel, opt-in (STRATA_HIP_WMMA=1); everything else keeps the old kernel
     (void) turing; (void) volta;
     if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
-        pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
+        pools.k_q4 == nullptr && pools.v_q4 == nullptr && !pools.kv_turbo4 && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
         cap > 0 && ids && steps && pools.page_table && hip_wmma_usable(n_q, cap))
         return launch_wmma(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
     return false;
@@ -2519,6 +2568,23 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
         return false;
     cudaStream_t st = (cudaStream_t) stream;
+    if (pools.kv_turbo4 && pools.k_q != nullptr && pools.v_q4 != nullptr) {   // hybrid K8T4: int8 K + turbo4 V
+        static const bool k8t4_off = [] {
+            const char* v = std::getenv("STRATA_PROMPT_ATTN_TURBO4");
+            return v != nullptr && v[0] == '0';
+        }();
+        if (k8t4_off || !pools.k_scale) return false;
+        if (volta) return launch70<6>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        return launch<6>(q, pools, ids, steps, cap, s, attn, n_q, st);
+    }
+    if (pools.kv_turbo4) {   // Turbo4 K and V (--kv turbo4): mode 5
+        static const bool turbo4_off = [] {
+            const char* v = std::getenv("STRATA_PROMPT_ATTN_TURBO4");
+            return v != nullptr && v[0] == '0';
+        }();
+        if (turbo4_off || volta || !pools.k_q4 || !pools.v_q4) return false;
+        return launch<5>(q, pools, ids, steps, cap, s, attn, n_q, st);
+    }
     if (pools.k_q4 != nullptr) {   // Q4_0 K and V (--kv q4_0): mode 4.  STRATA_PROMPT_ATTN_Q4=0: the old kernel (A/B)
         static const bool q4_off = [] {
             const char* v = std::getenv("STRATA_PROMPT_ATTN_Q4");

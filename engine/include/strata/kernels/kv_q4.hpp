@@ -62,4 +62,69 @@ void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* 
                        const int32_t* step, int64_t max_ids, const QsaShapes& s, uint16_t* k_scratch,
                        uint16_t* v_scratch, void* stream);
 
+// ---- Turbo4 KV (`--kv turbo4`): Signed FWHT-256 + 128-dim Lloyd-Max 4-bit quantization (528 B/cell) ----
+
+inline constexpr int QK_TURBO4 = 128;
+
+#pragma pack(push, 1)
+struct block_turbo4 {
+    uint16_t norm;                 // reconstruction-corrected L2 scale (fp16 bits)
+    uint8_t qs[QK_TURBO4 / 2];     // 128 4-bit codes: elem j in low nibble of qs[j], j + 64 in high nibble (j < 64)
+};
+#pragma pack(pop)
+
+static_assert(sizeof(block_turbo4) == 66, "block_turbo4 must be 66 bytes");
+
+/// Bytes per cell and KV head: 2 blocks of 128 for head_dim 256 -> 132.
+inline uint64_t kv_turbo4_bytes_per_head(int head_dim) {
+    return (uint64_t) (head_dim / QK_TURBO4) * sizeof(block_turbo4);
+}
+
+/// Bytes per cell (one token, one layer): K and V of every KV head (528 B for 2 KV heads x 256 dims).
+inline uint64_t kv_turbo4_bytes_per_cell(const QsaShapes& s) {
+    return (uint64_t) s.n_head_kv * kv_turbo4_bytes_per_head((int) s.head_dim) * 2;
+}
+
+/// Optimal 16-level Lloyd-Max centroids and decision midpoints for N(0, 1/128) (unit-L2 128-d Gaussian).
+inline constexpr float kTurbo4Centroids[16] = {
+    -0.241529f, -0.182877f, -0.143016f, -0.111036f, -0.083292f, -0.058050f, -0.034299f, -0.011349f,
+     0.011349f,  0.034299f,  0.058050f,  0.083292f,  0.111036f,  0.143016f,  0.182877f,  0.241529f,
+};
+inline constexpr float kTurbo4Mids[15] = {
+    -0.212203f, -0.162947f, -0.127026f, -0.097164f, -0.070671f, -0.046174f, -0.022824f,  0.0f,
+     0.022824f,  0.046174f,  0.070671f,  0.097164f,  0.127026f,  0.162947f,  0.212203f,
+};
+
+/// Clean-room deterministic 256-bit sign diagonals (SplitMix64 seeds 0x5354524154413101 / 0x5354524154413202).
+/// Bit (i & 31) of word (i >> 5): 1 => +1.0f, 0 => -1.0f. Forward: D(s2)*H*D(s1); inverse: D(s1)*H*D(s2).
+inline constexpr uint32_t kTurbo4Sign1[8] = {
+    0x1871F089u, 0x90DB8608u, 0x2AB05AC5u, 0x415C722Au, 0x023C0DBEu, 0x7342AFF4u, 0x652DE564u, 0x32057CE5u,
+};
+inline constexpr uint32_t kTurbo4Sign2[8] = {
+    0xA94273FBu, 0xB4CE79B8u, 0x37B82426u, 0x02C9562Cu, 0x7BC00576u, 0x86F816BDu, 0x388A5E7Cu, 0x79701A97u,
+};
+
+/// Signed orthonormal Fast Walsh-Hadamard Transform of rows of 256 floats:
+/// inverse=false computes D(s2)*H*D(s1)*x; inverse=true computes D(s1)*H*D(s2)*x.
+void fwht256_signed_cuda(const float* src, float* dst, int64_t n_rows, bool inverse, void* stream);
+inline void fwht256_signed_inplace_cuda(float* data, int64_t n_rows, bool inverse, void* stream) {
+    fwht256_signed_cuda(data, data, n_rows, inverse, stream);
+}
+
+void kv_append_turbo4_step(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, const int32_t* step,
+                           const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
+                           const KvHostPools* host = nullptr);
+
+void kv_append_turbo4_steps(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, const int32_t* step,
+                            int step_stride, int n_steps, const float* kcur, const float* vcur, const QsaShapes& s,
+                            void* stream, const KvHostPools* host = nullptr);
+
+void kv_append_turbo4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64_t pos0, int64_t T,
+                      const float* K, const float* V, const QsaShapes& s, void* stream,
+                      const KvHostPools* host = nullptr, const KvHostPools* stage = nullptr);
+
+void kv_gather_turbo4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* page_table, const int32_t* ids,
+                           const int32_t* step, int64_t max_ids, const QsaShapes& s, uint16_t* k_scratch,
+                           uint16_t* v_scratch, void* stream);
+
 }  // namespace strata::kernels

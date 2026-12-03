@@ -33,13 +33,19 @@ struct Runs {
 Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const QsaShapes& s) {
     const int rows = (int) (s.n_head_kv * s.page_size);
     Runs r{};
-    if (fmt == kKvHybrid) {   // K8V4: int8 K codes, their scales, rotated q4_0 V
+    if (fmt == kKvHybrid || fmt == kKvHybridTurbo) {   // K8V4 / K8T4: int8 K codes, their scales, q4_0 or turbo4 V
         const int codes = rows * (int) s.head_dim, scales = rows * (int) (s.head_dim / KV_Q8_GROUP) * 2;
-        const int v = rows * (int) kv_q4_bytes_per_head((int) s.head_dim);
+        const int v = rows * (int) (fmt == kKvHybridTurbo ? kv_turbo4_bytes_per_head((int) s.head_dim)
+                                                          : kv_q4_bytes_per_head((int) s.head_dim));
         r.src[0] = (const uint8_t*) host.k_q;     r.dst[0] = (uint8_t*) slots.k_q;     r.len[0] = codes;
         r.src[1] = (const uint8_t*) host.k_scale; r.dst[1] = (uint8_t*) slots.k_scale; r.len[1] = scales;
         r.src[2] = (const uint8_t*) host.v_q4;    r.dst[2] = (uint8_t*) slots.v_q4;    r.len[2] = v;
         r.n = 3;
+    } else if (fmt == kKvTurbo4) {
+        const int bytes = rows * (int) kv_turbo4_bytes_per_head((int) s.head_dim);
+        r.src[0] = (const uint8_t*) host.k_q4; r.dst[0] = (uint8_t*) slots.k_q4; r.len[0] = bytes;
+        r.src[1] = (const uint8_t*) host.v_q4; r.dst[1] = (uint8_t*) slots.v_q4; r.len[1] = bytes;
+        r.n = 2;
     } else if (fmt == kKvQ4) {
         const int bytes = rows * (int) kv_q4_bytes_per_head((int) s.head_dim);
         r.src[0] = (const uint8_t*) host.k_q4; r.dst[0] = (uint8_t*) slots.k_q4; r.len[0] = bytes;
@@ -252,9 +258,11 @@ __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slot
 
 uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
     const uint64_t rows = (uint64_t) (s.n_head_kv * s.page_size);
-    if (fmt == kKvHybrid)
+    if (fmt == kKvHybrid || fmt == kKvHybridTurbo)
         return rows * (uint64_t) s.head_dim + rows * (uint64_t) (s.head_dim / KV_Q8_GROUP) * 2 +
-               rows * kv_q4_bytes_per_head((int) s.head_dim);
+               rows * (fmt == kKvHybridTurbo ? kv_turbo4_bytes_per_head((int) s.head_dim)
+                                             : kv_q4_bytes_per_head((int) s.head_dim));
+    if (fmt == kKvTurbo4) return rows * kv_turbo4_bytes_per_head((int) s.head_dim) * 2;
     if (fmt == kKvQ4) return rows * kv_q4_bytes_per_head((int) s.head_dim) * 2;
     return fmt == kKvInt8 ? rows * (uint64_t) s.head_dim * 2 + rows * (uint64_t) (s.head_dim / KV_Q8_GROUP) * 2 * 2
                 : rows * (uint64_t) s.head_dim * 2 * 2;
