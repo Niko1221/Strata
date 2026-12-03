@@ -166,9 +166,6 @@ struct InkSyRunner {
     float* b_moe_yp = nullptr;
     float* b_moe_raw = nullptr;
     float* b_moe_out = nullptr;
-    static constexpr int prefill_tile_rows = 512;
-    bool prefill_weight_reuse = false;
-    int* b_prefill_packed_row = nullptr;
 
     // Dual-GPU EP peer buffers (allocated on GPU 1 when mod->ep2_active)
     float* g1_mlp_in = nullptr;
@@ -277,7 +274,6 @@ struct InkSyRunner {
         dfree(b_moe_uexp); dfree(b_moe_uoff); dfree(b_moe_ucnt); dfree(b_moe_pairs); dfree(b_moe_n_uniq);
         dfree(sf4_scales); sf4_scales = nullptr;
         dfree(b_moe_h); dfree(b_moe_yp); dfree(b_moe_raw); dfree(b_moe_out);
-        dfree(b_prefill_packed_row); b_prefill_packed_row = nullptr;
         if (mod && mod->q_peer) {
             try { mod->q_peer->wait(); } catch (...) {}
             auto pfree = [&](auto*& p) { if (p) { sycl::free(p, *mod->q_peer); p = nullptr; } };
@@ -376,11 +372,6 @@ struct InkSyRunner {
         }
 
         const size_t D = (size_t)c.hidden, MB = (size_t)max_batch;
-        // A chunk above 512 rows keeps the 512-row GEMM shapes and shares each expanded weight across them.
-        prefill_weight_reuse = !acfg.fast && xmx_enabled() && ink_bmg_experts() &&
-                        m.sq20_experts && !m.ep2_active && m.n_host_experts == 0 && max_slots == 1 &&
-                        D == 2304 && c.n_experts == 128 && max_batch > prefill_tile_rows &&
-                        max_batch <= 4096 && xmx_moe_min_n() == 12;
         b_slot_ids = dalloc<int>(MB); b_pos = dalloc<int>(MB); b_tok_ids = dalloc<int>(MB);
         b_is_img = dalloc<uint8_t>(MB); b_img_emb = dalloc<float>(MB * D);
         b_active_slots = dalloc<int>(max_slots); b_slot_tok_off = dalloc<int>(max_slots);
@@ -402,8 +393,6 @@ struct InkSyRunner {
         b_topk_idx = dalloc<int>(MB * 8); b_topk_w = dalloc<float>(MB * 8);
         b_moe_uexp = dalloc<int>(128); b_moe_uoff = dalloc<int>(128); b_moe_ucnt = dalloc<int>(128);
         b_moe_pairs = dalloc<int>(MB * 8); b_moe_n_uniq = dalloc<int>(1);
-        if (prefill_weight_reuse)
-            b_prefill_packed_row = dalloc<int>(MB * 8);
         b_moe_h = dalloc<float>(MB * 8 * 1152); b_moe_yp = dalloc<float>(MB * 8 * D);
         b_moe_raw = dalloc<float>(MB * D); b_moe_out = dalloc<float>(MB * D);
 
@@ -429,8 +418,7 @@ struct InkSyRunner {
         }
 
         b_h_out = dalloc<float>(MB * D); b_h_norm = dalloc<float>(MB * D);
-        const size_t head_logits = size_t(std::min(max_batch, 64)) * c.vocab_padded;
-        b_logits = dalloc<float>(prefill_weight_reuse ? std::max(head_logits, MB * 8 * D) : head_logits);
+        b_logits = dalloc<float>((size_t)std::min(max_batch, 64) * c.vocab_padded);
         b_argmax = dalloc<int>(MB); b_taps4 = dalloc<float>(4 * MB * D);
         xq_s8_dev = dalloc<int8_t>(MB * 9216); xsc_dev = dalloc<float>(MB);
 #if INK_SY_HAS_JOINT_MATRIX
@@ -587,14 +575,6 @@ struct InkSyRunner {
     void dispatch_linear(const InkTensorInfo& ti, const float* X, float* Y, int M, int N_override = -1) {
         const int N = (N_override > 0) ? N_override : (int)ti.rows();
         const int K = (int)ti.cols();
-        const int tail = M % prefill_tile_rows;
-        const int tiles = prefill_weight_reuse && M > prefill_tile_rows ? prefill_tile_rows : 0;
-        if (tiles && tail && tail < 16) {
-            for (int row = 0; row < M; row += prefill_tile_rows)
-                dispatch_linear(ti, X + size_t(row) * K, Y + size_t(row) * N,
-                                std::min(prefill_tile_rows, M - row), N_override);
-            return;
-        }
         const auto& acfg = arc_cfg();
         switch (ti.fmt) {
             case FMT_BF16:
@@ -604,7 +584,7 @@ struct InkSyRunner {
                     break;
                 }
 #endif
-                if (ink_xmx_linear_bf16(reinterpret_cast<const uint16_t*>(ti.dev_ptr), N, K, X, Y, M, tiles)) break;
+                if (ink_xmx_linear_bf16(reinterpret_cast<const uint16_t*>(ti.dev_ptr), N, K, X, Y, M)) break;
                 if (M >= 16) k_gemm_bf16_sg16(reinterpret_cast<const uint16_t*>(ti.dev_ptr), N, K, X, Y, M);
                 else k_linear_bf16_sg16(reinterpret_cast<const uint16_t*>(ti.dev_ptr), N, K, X, Y, M);
                 break;
@@ -616,7 +596,7 @@ struct InkSyRunner {
                     break;
                 }
 #endif
-                if (ink_xmx_linear_q8row(ti.dev_ptr, N, K, X, Y, M, (int)ti.rows(), tiles)) break;
+                if (ink_xmx_linear_q8row(ti.dev_ptr, N, K, X, Y, M, (int)ti.rows())) break;
                 if (M >= 16) {
                     k_gemm_q8row_sg16(ti.dev_ptr, N, K, X, Y, M, (int)ti.rows());
                 } else {
@@ -640,12 +620,12 @@ struct InkSyRunner {
             case FMT_F32:
                 k_linear_f32_sg16(reinterpret_cast<const float*>(ti.dev_ptr), N, K, X, Y, M);
                 break;
-            case FMT_S2: if (!ink_xmx_linear_sk<FMT_S2>(ti.dev_ptr, N, K, X, Y, M, tiles)) k_linear_sk_sg16<FMT_S2>(ti.dev_ptr, N, K, X, Y, M); break;
-            case FMT_S3: if (!ink_xmx_linear_sk<FMT_S3>(ti.dev_ptr, N, K, X, Y, M, tiles)) k_linear_sk_sg16<FMT_S3>(ti.dev_ptr, N, K, X, Y, M); break;
-            case FMT_S4: if (!ink_xmx_linear_sk<FMT_S4>(ti.dev_ptr, N, K, X, Y, M, tiles)) k_linear_sk_sg16<FMT_S4>(ti.dev_ptr, N, K, X, Y, M); break;
-            case FMT_S5: if (!ink_xmx_linear_sk<FMT_S5>(ti.dev_ptr, N, K, X, Y, M, tiles)) k_linear_sk_sg16<FMT_S5>(ti.dev_ptr, N, K, X, Y, M); break;
-            case FMT_S6: if (!ink_xmx_linear_sk<FMT_S6>(ti.dev_ptr, N, K, X, Y, M, tiles)) k_linear_sk_sg16<FMT_S6>(ti.dev_ptr, N, K, X, Y, M); break;
-            case FMT_S8: if (!ink_xmx_linear_sk<FMT_S8>(ti.dev_ptr, N, K, X, Y, M, tiles)) k_linear_sk_sg16<FMT_S8>(ti.dev_ptr, N, K, X, Y, M); break;
+            case FMT_S2: if (!ink_xmx_linear_sk<FMT_S2>(ti.dev_ptr, N, K, X, Y, M)) k_linear_sk_sg16<FMT_S2>(ti.dev_ptr, N, K, X, Y, M); break;
+            case FMT_S3: if (!ink_xmx_linear_sk<FMT_S3>(ti.dev_ptr, N, K, X, Y, M)) k_linear_sk_sg16<FMT_S3>(ti.dev_ptr, N, K, X, Y, M); break;
+            case FMT_S4: if (!ink_xmx_linear_sk<FMT_S4>(ti.dev_ptr, N, K, X, Y, M)) k_linear_sk_sg16<FMT_S4>(ti.dev_ptr, N, K, X, Y, M); break;
+            case FMT_S5: if (!ink_xmx_linear_sk<FMT_S5>(ti.dev_ptr, N, K, X, Y, M)) k_linear_sk_sg16<FMT_S5>(ti.dev_ptr, N, K, X, Y, M); break;
+            case FMT_S6: if (!ink_xmx_linear_sk<FMT_S6>(ti.dev_ptr, N, K, X, Y, M)) k_linear_sk_sg16<FMT_S6>(ti.dev_ptr, N, K, X, Y, M); break;
+            case FMT_S8: if (!ink_xmx_linear_sk<FMT_S8>(ti.dev_ptr, N, K, X, Y, M)) k_linear_sk_sg16<FMT_S8>(ti.dev_ptr, N, K, X, Y, M); break;
             default:
                 fprintf(stderr, "[ink_sycl] unsupported linear fmt %d for %s\n", ti.fmt, ti.name.c_str());
                 std::exit(2);
@@ -658,163 +638,6 @@ struct InkSyRunner {
     bool sq20_mx8_layer(int layer) const {
         return ink_bmg_experts() && mod->layer_codecs[layer].mx8_both;
     }
-
-#ifdef INK_SYCL_USE_ONEMKL
-    struct PrefillSlice { int offset; int rows; };
-
-    static sycl::queue& prefill_gemm_secondary() {
-        static sycl::queue secondary{Q().get_context(), Q().get_device(),
-                                     sycl::property_list{sycl::property::queue::in_order()}};
-        return secondary;
-    }
-
-    template<class Submit>
-    static void submit_prefill_slices(const std::vector<PrefillSlice>& slices, bool parallel,
-                                      const sycl::event& ready, Submit submit) {
-        if (!parallel || slices.size() < 2) {
-            for (const auto& slice : slices) submit(Q(), slice);
-            return;
-        }
-        auto& secondary = prefill_gemm_secondary();
-        try {
-            secondary.ext_oneapi_submit_barrier({ready});
-            sycl::event last;
-            for (size_t i = 0; i < slices.size(); ++i) {
-                if (i % 2) last = submit(secondary, slices[i]);
-                else submit(Q(), slices[i]);
-            }
-            // Keep the expanded weights live until both queues finish using them.
-            Q().ext_oneapi_submit_barrier({last});
-        } catch (...) {
-            // An exception may arrive before the join was submitted.
-            try { secondary.wait(); } catch (...) {}
-            throw;
-        }
-    }
-
-    void project_prefill_tiles(int physical_layer, int rows) {
-        constexpr int experts = 128, picks = 8, min_xmx_rows = 12;
-        const int tile_count = (rows + prefill_tile_rows - 1) / prefill_tile_rows;
-        std::vector<int> host_topk(rows * picks);
-        d2h(host_topk.data(), b_topk_idx, host_topk.size() * sizeof(int));
-        wait();
-        std::vector<std::vector<int>> by_expert_tile(experts * tile_count);
-        for (int pid = 0; pid < rows * picks; ++pid) {
-            const int e = host_topk[pid];
-            if (e >= 0 && e < experts) {
-                const int tile = pid / (prefill_tile_rows * picks);
-                by_expert_tile[e * tile_count + tile].push_back(pid);
-            }
-        }
-
-        std::vector<std::vector<PrefillSlice>> xmx(experts);
-        std::vector<int> pairs, small_exp, small_off, small_count;
-        pairs.reserve(host_topk.size());
-        for (int e = 0; e < experts; ++e) {
-            for (int tile = 0; tile < tile_count; ++tile) {
-                const auto& route = by_expert_tile[e * tile_count + tile];
-                if (int(route.size()) < min_xmx_rows) continue;
-                xmx[e].push_back({int(pairs.size()), int(route.size())});
-                pairs.insert(pairs.end(), route.begin(), route.end());
-            }
-        }
-        const int xmx_rows = int(pairs.size());
-        if (xmx_rows && b_prefill_packed_row) {
-            std::vector<int> packed_row(host_topk.size(), -1);
-            for (int i = 0; i < xmx_rows; ++i) packed_row[pairs[i]] = i;
-            h2d_sync(b_prefill_packed_row, packed_row.data(), packed_row.size() * sizeof(int));
-        }
-        for (int e = 0; e < experts; ++e) {
-            const int offset = int(pairs.size());
-            for (int tile = 0; tile < tile_count; ++tile) {
-                const auto& route = by_expert_tile[e * tile_count + tile];
-                if (!route.empty() && int(route.size()) < min_xmx_rows)
-                    pairs.insert(pairs.end(), route.begin(), route.end());
-            }
-            const int count = int(pairs.size()) - offset;
-            if (count) {
-                small_exp.push_back(e);
-                small_off.push_back(offset);
-                small_count.push_back(count);
-            }
-        }
-
-        const size_t layer_offset = size_t(physical_layer) * experts;
-        const auto* host_experts = mod->h_ed.data() + layer_offset;
-        h2d_sync(b_moe_pairs, pairs.data(), pairs.size() * sizeof(int));
-        const int small_groups = int(small_exp.size());
-        if (small_groups) {
-            h2d_sync(b_moe_uexp, small_exp.data(), small_exp.size() * sizeof(int));
-            h2d_sync(b_moe_uoff, small_off.data(), small_off.size() * sizeof(int));
-            h2d_sync(b_moe_ucnt, small_count.data(), small_count.size() * sizeof(int));
-            h2d_sync(b_moe_n_uniq, &small_groups, sizeof(small_groups));
-        }
-        if (xmx_rows) {
-            auto* packed = reinterpret_cast<half*>(b_moe_h);
-            if ((reinterpret_cast<uintptr_t>(b_mlp_in) | reinterpret_cast<uintptr_t>(packed)) % 16 == 0)
-                k_moe_gather_vector_f16_sg16(b_mlp_in, b_moe_pairs, xmx_rows, packed);
-            else
-                k_moe_gather_f16_sg16(b_mlp_in, b_moe_pairs, 0, xmx_rows, packed);
-            for (int e = 0; e < experts; ++e) {
-                if (xmx[e].empty()) continue;
-                const auto expert = host_experts[e];
-                const sycl::event expanded = ink_xmx_expand_expert(expert);
-                if (xmx[e].size() > 1) {
-                    // Each tile keeps its own gate/up and down GEMM. The gate/up outputs of all tiles are
-                    // contiguous, so one activation launch covers them. Two queues share the expanded SF4 weights.
-                    const auto& slices = xmx[e];
-                    auto* hidden = reinterpret_cast<half*>(b_moe_yp);  // no expert outputs live here yet
-                    const int base = slices.front().offset;
-                    auto& scratch = xmx_scratch();
-                    const bool overlap = expert.gu_code == FMT_SF4 && expert.dn_code == FMT_SF4;
-                    const auto& last = slices.back();
-                    const int expert_rows = last.offset + last.rows - base;
-                    scratch.ensure_moe(expert_rows);
-                    submit_prefill_slices(slices, overlap, expanded, [&](sycl::queue& queue, const PrefillSlice& slice) {
-                        return ink_xmx_moe_gate(packed + size_t(slice.offset) * 2304, slice.rows,
-                                                scratch.y_gu + size_t(slice.offset - base) * 2304, queue);
-                    });
-                    const sycl::event activated = k_moe_situ_invsq_f16_sg16(expert, scratch.y_gu, expert_rows, hidden);
-                    const auto* down_weights = scratch.w_f16 + 2304ul * 2304;
-                    submit_prefill_slices(slices, overlap, activated, [&](sycl::queue& queue, const PrefillSlice& slice) {
-                        return ink_xmx_moe_down(hidden + size_t(slice.offset - base) * 1152, slice.rows,
-                                                 down_weights, b_logits + size_t(slice.offset) * 2304, queue);
-                    });
-                    continue;
-                }
-                for (const auto& slice : xmx[e]) {
-                    const size_t offset = size_t(slice.offset) * 2304;
-                    ink_xmx_moe_project(expert, packed + offset, slice.rows, b_logits + offset, false, true);
-                }
-            }
-            if (!b_prefill_packed_row)
-                k_moe_scatter_w_sg16(b_logits, b_topk_w, b_moe_pairs, 0, xmx_rows, b_moe_yp);
-        }
-        if (small_groups) {
-            const auto* layer_experts = mod->expert_dev + layer_offset;
-            const auto& formats = mod->layer_codecs[physical_layer];
-            if (sf4_scales && formats.sf4_gu && formats.sf4_down) {
-                const float* factors = sf4_scales + layer_offset * sf4_expert_scales;
-                k_sf4_cached<false>(layer_experts, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs,
-                                         b_moe_n_uniq, small_groups, nullptr, b_mlp_in, b_moe_h, factors);
-                k_sf4_cached<true>(layer_experts, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs,
-                                        b_moe_n_uniq, small_groups, b_topk_w, b_moe_h, b_moe_yp, factors);
-            } else {
-                const auto project = sq20_mx8_layer(physical_layer) ? sq20_small_moe_mx8 : sq20_small_moe;
-                project(layer_experts, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs,
-                        b_moe_n_uniq, small_groups, b_topk_w, b_mlp_in, b_moe_h, b_moe_yp);
-            }
-        }
-        if (xmx_rows && b_prefill_packed_row) {
-            if ((reinterpret_cast<uintptr_t>(b_logits) | reinterpret_cast<uintptr_t>(b_moe_yp) |
-                 reinterpret_cast<uintptr_t>(b_moe_raw)) % 16 == 0)
-                k_moe_reduce_packed_vector(b_logits, b_moe_yp, b_topk_w, b_prefill_packed_row, b_moe_raw, rows);
-            else
-                k_moe_reduce_packed(b_logits, b_moe_yp, b_topk_w, b_prefill_packed_row, b_moe_raw, rows);
-        } else
-            k_moe_reduce8_sg16(b_moe_yp, b_moe_raw, rows);
-    }
-#endif
 
     static bool sy_graph_enabled() {
         static const bool v = [] { const char* e = std::getenv("INK_SY_GRAPH"); return e && e[0] == '1'; }();
@@ -1245,12 +1068,6 @@ struct InkSyRunner {
                 k_moe_dn_sg16(ex_layer, b_topk_w, b_moe_bk->sm_uexp, b_moe_bk->sm_uoff, b_moe_bk->sm_ucnt,
                               b_moe_pairs, &b_moe_bk->n_sm, max_uniq, b_moe_h, b_moe_yp);
                 k_moe_reduce8_sg16(b_moe_yp, b_moe_raw, M);
-#endif
-#ifdef INK_SYCL_USE_ONEMKL
-            } else if (prefill_weight_reuse && M > prefill_tile_rows && n_active_slots == 1 &&
-                       positions[0] % prefill_tile_rows == 0 &&
-                       (M % prefill_tile_rows == 0 || M % prefill_tile_rows >= 32)) {
-                project_prefill_tiles(ip, M);
 #endif
             } else if (xmx_enabled() && M >= 32) {
                 const int P = M * 8;

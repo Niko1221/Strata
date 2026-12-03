@@ -203,25 +203,6 @@ static void expert_check(const char* model) {
     k_moe_scatter_w_sg16(panel.p, rw.p, order.p, 0, pairs_count, packed_out.p);
     wait();
     equal("packed oneMKL routed output", separate.p, packed_out.p, pairs_count * 2304);
-    // Share an expansion across the same expert's independent tile shapes.
-    for (int expert : {0, 4}) {
-        int offset = 0;
-        for (int rows : {12, 33, 65}) {
-            ink_xmx_moe_project(experts.p[expert], packed_x.p + offset * 2304,
-                                rows, separate.p + offset * 2304, true);
-            offset += rows;
-        }
-        ink_xmx_expand_expert(experts.p[expert]);
-        offset = 0;
-        for (int rows : {12, 33, 65}) {
-            ink_xmx_moe_project(experts.p[expert], packed_x.p + offset * 2304,
-                                rows, panel.p + offset * 2304, false, true);
-            offset += rows;
-        }
-        wait();
-        equal("shared expert expansion across prefill tiles", separate.p, panel.p, offset * 2304);
-    }
-    std::puts("PASS bitwise: shared expert expansion across prefill tiles");
     std::puts("PASS bitwise: paired SF4 single-token gate/up and down vs generic compressed dot");
     for (auto* v : allocated)
         sycl::free(v, Q());
@@ -253,33 +234,6 @@ int main(int argc, char** argv) {
     wait();
     equal("all E4M3 encodings", expected, actual, 256);
     std::puts("PASS bitwise: all E4M3 encodings");
-    {
-        constexpr int rows = 11, pairs = rows * 8, dim = 2304;
-        Array<float> packed(pairs * dim), small(pairs * dim), weight(pairs),
-                     scattered(pairs * dim), original(rows * dim), fused(rows * dim);
-        Array<int> order(pairs), inverse(pairs);
-        for (int i = 0; i < pairs * dim; ++i) {
-            packed.p[i] = draw();
-            small.p[i] = scattered.p[i] = draw();
-        }
-        int packed_rows = 0;
-        for (int pid = 0; pid < pairs; ++pid) {
-            weight.p[pid] = draw();
-            inverse.p[pid] = -1;
-        }
-        for (int j = 0; j < pairs; ++j) {
-            const int pid = (j * 23) % pairs;
-            if (j % 3 == 0) continue;
-            inverse.p[pid] = packed_rows;
-            order.p[packed_rows++] = pid;
-        }
-        k_moe_scatter_w_sg16(packed.p, weight.p, order.p, 0, packed_rows, scattered.p);
-        k_moe_reduce8_sg16(scattered.p, original.p, rows);
-        k_moe_reduce_packed(packed.p, small.p, weight.p, inverse.p, fused.p, rows);
-        wait();
-        equal("packed expert reduction and separately rounded routing weights", original.p, fused.p, rows * dim);
-    }
-    std::puts("PASS bitwise: packed expert reduction");
     routing_and_tail_check();
     std::puts("PASS bitwise: top-8 IDs and weights, three consecutive outputs and both histories");
     if (argc == 2) {

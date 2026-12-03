@@ -621,16 +621,13 @@ disables it.
   expert on the host, gathers the inputs once, calls oneMKL with the original per-expert GEMM shapes and adds the
   weighted outputs in the original top-8 order. One kernel expands both FP16 panels of an SF4 expert. Experts with
   1–11 rows use compressed SF4/MX8 dots with the reduction order of the separate kernels.
-- **Prompt chunks above 512 tokens.** On one slot with resident experts, a step of up to 4,096 tokens that starts at
-  a multiple of 512 keeps the GEMM shapes of 512-token chunks for every projection and routed expert. `--chunk 4096`
-  then gives the same bytes as `--chunk 512`, and each expanded expert weight serves all tiles of the step.
 - **Routed experts for a single token.** Fused SF4/MX8 expert dots, a top-8 router that keeps the original order
   of equal scores, and a fused MLP ShortConv and residual.
 
 | Process variable | Effect |
 |---|---|
 | `INK_SYCL_BMG_OPT=0` | Use the original Inkling SYCL paths for everything below. |
-| `INK_SYCL_BMG_EXPERTS=0` | Use the original routed-expert paths, including 512-row tiling of larger prompt chunks. |
+| `INK_SYCL_BMG_EXPERTS=0` | Use the original routed-expert paths at the configured chunk size. |
 
 Configure the Inkling build with `-DSTRATA_BUILD_TESTS=ON`, build it, then run
 `ctest --test-dir build-inkling -R inkling_bmg_kernels --output-on-failure`. Add
