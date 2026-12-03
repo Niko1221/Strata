@@ -303,18 +303,16 @@ def test_the_launcher_chunk_by_card_size():
     # the card's own size decides the class where it is known: a 12 GB card with 1.2 GiB used by the desktop (10.8 GiB free) still takes 2048, an 11 GB or 10 GB card does not
     assert F.chunk_for(10.8, card_gib=11.95) == 2048 and F.chunk_for(10.0, card_gib=10.7) == 256 and F.chunk_for(9.0, card_gib=9.8) == 256
     assert F.plan(10.8, 128, card_gib=11.95)["chunk"] == 2048 and F.advise(10.8, 128, card_gib=11.95)["plan"]["chunk"] == 2048
-    # the 12 GB class: 256 only on Windows (pin_half) in tier C (the owner's 5070, 64 GB: 83 tok/s at 256 against 54.5 at 2048); Linux takes 2048 in tier C too (page cache serves the misses)
-    for ram, pin, mode, chunk in ((32, False, "C", 2048), (64, False, "C", 2048), (96, False, "B", 2048), (128, False, "B", 2048), (64, True, "C", F.WINDOWS_TIER_C_CHUNK), (128, True, "B", F.WINDOWS_TIER_C_CHUNK), (192, True, "B", 2048)):        # (the plan keeps the real RAM; the tier is predicted with the pin cap for the chunk only)
+    # variant (c): the 12 GB class and up take 2048 everywhere, Windows tier C included (the engine's planner headroom, f-ling32-int c966eccc17, is what keeps the card from over-committing); no flag besides --chunk
+    for ram, pin in ((32, False), (64, False), (96, False), (128, False), (64, True), (128, True), (192, True)):
         got = F.plan(11.95, ram, ctx=131072, card_gib=11.95, pin_half=pin)
-        assert (got["mode"], got["chunk"]) == (mode, chunk), (ram, pin, got["mode"], got["chunk"])
-    # the pin cap changes the chunk decision only: no other card class moves, and in the 12 GB class only the chunk and the pool numbers that follow from it
-    for card in (6, 10, 16, 20, 24, 32, 48):
+        assert got["chunk"] == 2048, (ram, pin, got["mode"], got["chunk"])
+    # the pin cap moves nothing but the 8 GB class's chunk (and what follows from it: the pool numbers)
+    for card in (6, 10, 12, 16, 20, 24, 32, 48):
         for ram in (16, 64, 128, 256):
             assert F.advise(card * 0.9, ram, ctx=131072, card_gib=float(card)) == F.advise(card * 0.9, ram, ctx=131072, card_gib=float(card), pin_half=True), (card, ram)
     for ram in (16, 64, 128):
         a, b = F.advise(7.2, ram, ctx=131072, card_gib=8.0), F.advise(7.2, ram, ctx=131072, card_gib=8.0, pin_half=True)
-        assert {k: v for k, v in a.items() if k != "plan"} == {k: v for k, v in b.items() if k != "plan"}
-        a, b = F.advise(10.8, ram, ctx=131072, card_gib=11.95), F.advise(10.8, ram, ctx=131072, card_gib=11.95, pin_half=True)
         moved = {k for k in set(a["plan"]) | set(b["plan"]) if a["plan"].get(k) != b["plan"].get(k)}
         assert moved <= {"chunk", "dyn_bytes", "dyn_slots", "vram_fixed", "vram_gb", "vram_total_planned"}, moved
         assert {k: v for k, v in a.items() if k != "plan"} == {k: v for k, v in b.items() if k != "plan"}
@@ -332,7 +330,7 @@ def test_the_launcher_chunk_by_card_size():
     assert F.plan(5.6, 62, ctx=131072, card_gib=6.0)["chunk"] == 256 and F.plan(9.4, 62, ctx=131072, card_gib=10.0)["chunk"] == 256
     assert F.plan(15.9, 64, card_gib=15.9)["chunk"] == 2048 and F.plan(15.9, 64, card_gib=15.9)["mode"] == "C"        # the 16 GB class keeps 2048 in tier C (L32-SMALL's A4000 gate)
     assert F.plan(11.95, 64, card_gib=11.95, chunk=2048)["chunk"] == 2048                                              # an explicit chunk is never changed
-    assert F.small_card_class(11.95) and F.small_card_class(10.8, 11.95) and F.small_card_class(7.6, 8.0) and not F.small_card_class(10.8) and not F.small_card_class(15.9) and not F.small_card_class(5.9) and not F.small_card_class(11.95, None, "hip")
+    assert F.small_card_class(7.6, 8.0) and F.small_card_class(7.0, 8.0) and not F.small_card_class(11.95) and not F.small_card_class(15.9) and not F.small_card_class(5.9) and not F.small_card_class(10.8) and not F.small_card_class(7.6, None, "hip")
     # the bigger chunk costs pool slots (its activation buffers), a few percent on a 24 GB card
     small, big = F.plan(24, 128, chunk=256, ctx=32768), F.plan(24, 128, chunk=1024, ctx=32768)
     assert 0 < small["dyn_slots"] - big["dyn_slots"] < 0.1 * small["dyn_slots"]

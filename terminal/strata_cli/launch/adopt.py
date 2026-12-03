@@ -137,7 +137,7 @@ def model_files(folder: Path, family: str, family_def: dict | None = None) -> li
 
 def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path, context: int, kv: str | None, model_name: str, family_def: dict,
          log: Path, backend: str | None, vram_gb: float = 0.0, notes: list | None = None, pack_name: str | None = None,
-         drafting: str | None = None, platform: str | None = None) -> tuple[dict | None, list[str]]:
+         drafting: str | None = None, platform: str | None = None, ram_gb: float = 0.0, pin_half: bool | None = None) -> tuple[dict | None, list[str]]:
     """(config, problems): the config to write, or None with plain-words problems (what is missing). `pack_name`: the pack folder under
     packs/ (default the model's name in lower case; Gyro's is its tag, gyro-gyro-s)."""
     problems: list[str] = []
@@ -255,6 +255,13 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         if problems:
             return None, problems
         chunk = ling32_fit.chunk_for(vram_gb or None, backend=backend)
+        if ram_gb and vram_gb and backend in (None, "cuda"):         # NVIDIA: the plan decides the chunk like setup does (Windows, 8 GB class, tier C: 256)
+            import sys as _sys
+            try:
+                got = ling32_fit.plan(float(vram_gb), float(ram_gb), ctx=context, backend=backend, card_gib=float(vram_gb), pin_half=(_sys.platform == "win32") if pin_half is None else pin_half)
+                chunk = int(got["chunk"])
+            except Exception:                                    # noqa: BLE001 - no plan, the card class's chunk
+                pass
         flags = ling32_family.ENGINE_FLAGS.get(backend or "cuda", ling32_family.ENGINE_FLAGS["cuda"]) if backend in ("hip", "metal", "sycl") else ling32_family.ENGINE_FLAGS["cuda"]       # the tuned set of the backend (Intel and Metal: none; HIP: --graph)
         args = ["--model", str(native), "--ctx", str(context), "--chunk", str(chunk), *flags]
         cfg = {"exe": f"component:{ling32_family.COMPONENT}", "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
