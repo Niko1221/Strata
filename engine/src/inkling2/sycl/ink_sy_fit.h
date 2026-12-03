@@ -29,6 +29,7 @@ struct InkSyFitGeom {
     int hidden = 2304;
     bool dspark = false;
     bool dflash2 = false;
+    bool dflash2_verify = false;
     bool vision = false;
     int kv_elem_bytes = 2;              // 2 = FP16 (default / EXACT), 1 = FP8_E4M3 (FAST)
     int sc_elem_bytes = 4;              // 4 = F32 (default / EXACT), 2 = BF16 (FAST)
@@ -40,6 +41,14 @@ struct InkSyFitGeom {
 inline size_t ink_sy_df2_bytes(int par) {
     const size_t p = (size_t)std::max(1, par);
     return (600ull << 20) + 5ull * 2ull * p * 2112ull * 1024ull * 2ull;
+}
+
+// The existing eight ShortConv rows suffice for the linear block. Reserve space for four tap planes and history descriptors.
+inline size_t ink_sy_dflash2_reserve(const InkSyFitGeom& g, int slots) {
+    if (!g.dflash2) return 0;
+    size_t bytes = ink_sy_df2_bytes(slots);
+    if (slots == 1 && g.dflash2_verify) bytes += 1ull << 20;
+    return bytes;
 }
 
 // The bytes the runner, its batch buffers, DSpark/DFlash2, Vision, the hybrid cache ring and the XMX scratch need on the device for `par` slots at `ctx` tokens
@@ -56,7 +65,7 @@ inline size_t ink_sy_runner_reserve(const InkSyFitGeom& g, int par, int ctx, int
         }
     }
     const size_t dsp = g.dspark ? (3ull * 2ull * p * (size_t)ctx * 1024ull * 2ull) : 0ull;
-    const size_t df2 = g.dflash2 ? ink_sy_df2_bytes(par) : 0ull;
+    const size_t df2 = ink_sy_dflash2_reserve(g, par);
     const size_t sc_mult = g.intelarc_active ? (size_t)(g.sc_elem_bytes * 2) : 8ull;  // hist + snap
     const size_t sc = g.visit_is_swa.size() * p * 3ull * (2048ull + 2ull * (size_t)g.hidden) * sc_mult;
     const size_t act = (size_t)batch_cap * 512ull * 1024ull + (128ull << 20);

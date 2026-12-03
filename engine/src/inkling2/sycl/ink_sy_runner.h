@@ -33,6 +33,30 @@
 
 namespace ink_sycl {
 
+inline bool df2_verify_supported(int slots, bool multi_gpu, bool fp8, bool bf16_history,
+                                 int hidden, bool bf16_head) {
+    return slots == 1 && !multi_gpu && !fp8 && !bf16_history && hidden == INK_D && bf16_head &&
+           ink_bmg_option("INK_SYCL_BMG_DFLASH2_VERIFY");
+}
+
+struct VerifyConvHistory {
+    float *live, *snapshot;
+    const float* staged;
+    int width;
+};
+
+// Each entry is one ShortConv in one visit. Copying the snapshot in the
+// commit kernel also permits rollback to the pre-verification prefix.
+inline void restore_verify_history(const VerifyConvHistory* histories, int count, int row, bool snapshot) {
+    Q().parallel_for(sycl::range<2>(count, 3 * INK_D), [=](sycl::id<2> idx) {
+        const auto hist = histories[idx[0]];
+        const int d = idx[1], size = 3 * hist.width;
+        if (d >= size) return;
+        if (snapshot) hist.snapshot[d] = hist.live[d];
+        hist.live[d] = row >= 0 ? hist.staged[row * size + d] : hist.snapshot[d];
+    });
+}
+
 struct InkSyRunner {
     InkSyModel* mod = nullptr;
     int max_slots = 1;
@@ -42,6 +66,12 @@ struct InkSyRunner {
     bool use_dflash2 = false;
     bool use_fp8_kv = false;
     bool use_bf16_sc = false;
+
+    float* verify_taps = nullptr;
+    VerifyConvHistory* verify_histories = nullptr;
+    bool fast_verify_enabled = false;
+    bool trace_verify = false;
+    bool last_fast_verify = false;
 
     std::vector<int> visit_kv_stride;
     std::vector<half*> kv_k;
@@ -260,6 +290,8 @@ struct InkSyRunner {
         use_dflash2 = false; use_fp8_kv = false; use_bf16_sc = false;
 
         for (int i = 0; i < 3; ++i) { dfree(dsp_ctx_k[i]); dfree(dsp_ctx_v[i]); dsp_ctx_k[i] = dsp_ctx_v[i] = nullptr; }
+        dfree(verify_histories); verify_histories = nullptr;
+        dfree(verify_taps); verify_taps = nullptr;
         dfree(dsp_frnn_slot); dfree(dsp_frnn_tmp);
         dfree(bd_cur); dfree(bd_res); dfree(bd_h); dfree(bd_q); dfree(bd_k); dfree(bd_v);
         dfree(bd_ao); dfree(bd_proj); dfree(bd_mg); dfree(bd_mu); dfree(bd_mh);
@@ -308,6 +340,14 @@ struct InkSyRunner {
         use_dflash2 = false;
         use_dspark = enable_dspark && m.man.c.has_dspark;
 
+        const auto head = df2_path.empty() ? m.man.T.end() : m.man.T.find("model.llm.unembed.weight");
+        fast_verify_enabled = head != m.man.T.end() && df2_verify_supported(max_slots, m.ep2_active,
+            use_fp8_kv, use_bf16_sc, m.man.c.hidden, head->second.fmt == FMT_BF16);
+        const char* trace_flag = std::getenv("INK_SYCL_DFLASH2_VERIFY_TRACE");
+        trace_verify = !df2_path.empty() && trace_flag && std::string(trace_flag) == "1";
+        if (trace_verify)
+            fprintf(stderr, "[ink_sycl] DFlash 2 verify device=%s\n", ink_battlemage() ? "Battlemage" : "other");
+        constexpr size_t ring_rows = 8;
         const auto& c = m.man.c;
         kv_k.resize(c.n_visits, nullptr); kv_v.resize(c.n_visits, nullptr); visit_kv_stride.resize(c.n_visits);
         kv_k_fp8.resize(c.n_visits, nullptr); kv_v_fp8.resize(c.n_visits, nullptr);
@@ -350,8 +390,8 @@ struct InkSyRunner {
                 sc_hist_attn[v] = dalloc<float>(sc_d); sc_hist_mlp[v] = dalloc<float>(sc_d);
                 sc_snap_k[v] = dalloc<float>(sc_kv); sc_snap_v[v] = dalloc<float>(sc_kv);
                 sc_snap_attn[v] = dalloc<float>(sc_d); sc_snap_mlp[v] = dalloc<float>(sc_d);
-                sc_ring_k[v] = dalloc<float>(8ul * 3 * 1024); sc_ring_v[v] = dalloc<float>(8ul * 3 * 1024);
-                sc_ring_attn[v] = dalloc<float>(8ul * 3 * c.hidden); sc_ring_mlp[v] = dalloc<float>(8ul * 3 * c.hidden);
+                sc_ring_k[v] = dalloc<float>(ring_rows * 3 * 1024); sc_ring_v[v] = dalloc<float>(ring_rows * 3 * 1024);
+                sc_ring_attn[v] = dalloc<float>(ring_rows * 3 * c.hidden); sc_ring_mlp[v] = dalloc<float>(ring_rows * 3 * c.hidden);
                 dzero(sc_hist_k[v], sc_kv * 4); dzero(sc_hist_v[v], sc_kv * 4);
                 dzero(sc_hist_attn[v], sc_d * 4); dzero(sc_hist_mlp[v], sc_d * 4);
                 sc_tot += (2 * sc_kv + 2 * sc_d) * 4;
@@ -385,7 +425,7 @@ struct InkSyRunner {
         b_bank_blk = dalloc<float>(2 * MB * D); b_bank_out = dalloc<float>(MB * D);
         b_msgs = dalloc<float>(4 * MB * D); b_in3 = dalloc<float>(3 * MB * D);
         b_cat = dalloc<float>(3 * MB * 2 * D); b_ctrl_gate = dalloc<float>(3 * MB * c.gate_rank);   // one region per controller (attn, k, v) of a visit
-        if (ink_bmg_dense()) b_mix_stats = dalloc<float>(4 * 8 * 2);
+        if (ink_bmg_dense()) b_mix_stats = dalloc<float>((fast_verify_enabled ? 8 : 1) * 4 * 8 * 2);
 
         b_q = dalloc<float>(MB * 3072); b_k_raw = dalloc<float>(MB * 1024); b_v_raw = dalloc<float>(MB * 1024);
         b_k = dalloc<float>(MB * 1024); b_v = dalloc<float>(MB * 1024); b_r = dalloc<float>(MB * 384);
@@ -441,6 +481,7 @@ struct InkSyRunner {
             if (!df2_ok) {
                 fprintf(stderr, "[ink_sycl] DFlash 2 disabled (%s)\n", err.c_str());
                 err.clear();
+                fast_verify_enabled = false;
             } else {
                 use_dflash2 = true;
                 use_dspark = false;  // DFlash 2 replaces retired DSpark
@@ -462,6 +503,19 @@ struct InkSyRunner {
             bd_part_v = dalloc<float>(256); bd_part_i = dalloc<int>(256); bd_tok_chain = dalloc<int>(8);
         }
 
+        if (fast_verify_enabled) {
+            std::vector<VerifyConvHistory> histories;
+            for (int v = 0; v < c.n_visits; ++v) {
+                histories.push_back({sc_hist_k[v], sc_snap_k[v], sc_ring_k[v], 1024});
+                histories.push_back({sc_hist_v[v], sc_snap_v[v], sc_ring_v[v], 1024});
+                histories.push_back({sc_hist_attn[v], sc_snap_attn[v], sc_ring_attn[v], INK_D});
+                histories.push_back({sc_hist_mlp[v], sc_snap_mlp[v], sc_ring_mlp[v], INK_D});
+            }
+            verify_histories = dalloc<VerifyConvHistory>(histories.size());
+            h2d_sync(verify_histories, histories.data(), histories.size() * sizeof(VerifyConvHistory));
+            verify_taps = dalloc<float>(4 * 8 * D);
+            fprintf(stderr, "[ink_sycl] batched DFlash 2 greedy chain verification enabled\n");
+        }
         wait();
         hybrid.init(m);
         ctrl_cache.prepare(m);
@@ -496,6 +550,7 @@ struct InkSyRunner {
 
     void reset_slot(int s) {
         if (s < 0 || s >= max_slots || !mod) return;
+        if (s == last_ver_slot) { last_fast_verify = false; last_ver_slot = -1; }
         if (use_dflash2) df2.reset_slot(s);
         if (!use_bf16_sc) {
             if (sc_hist_k.empty()) return;
@@ -545,6 +600,13 @@ struct InkSyRunner {
     void rollback_slot(int s, int keep_len) {
         if (s < 0 || s >= max_slots || !mod) return;
         if (use_dflash2) df2.rollback_slot(s, keep_len);
+        if (last_fast_verify && s == last_ver_slot && keep_len >= last_ver_pos0 &&
+            keep_len <= last_ver_pos0 + last_ver_m) {
+            const int keep = keep_len - last_ver_pos0;
+            const int row = keep - 1;
+            restore_verify_history(verify_histories, 4 * mod->man.c.n_visits, row, false);
+            return;
+        }
         const bool hit_ring = (s == last_ver_slot && keep_len > last_ver_pos0 && keep_len <= last_ver_pos0 + last_ver_m);
         const int step_idx = hit_ring ? (keep_len - last_ver_pos0 - 1) : 0;
         if (!use_bf16_sc) {
@@ -690,7 +752,7 @@ struct InkSyRunner {
                        bool record_dspark_ctx,
                        const int* want_idx_host = nullptr, int n_want = 0,
                        float* out_cand_val = nullptr, int32_t* out_cand_idx = nullptr, uint8_t* out_cand_fin = nullptr,
-                       float* out_taps4_host = nullptr) {
+                       float* out_taps4_host = nullptr, bool verifying = false) {
         if (M <= 0 || M > max_batch) return false;
         const auto& acfg = arc_cfg();
         hybrid.decay_step();
@@ -713,6 +775,7 @@ struct InkSyRunner {
             for (int m : kv.second) { h_idx.push_back(m); ++cur_t; }
         }
         const int n_active_slots = (int)h_as.size();
+        last_fast_verify = false;
         const int save_ring = (n_active_slots == 1 && M > 1 && M <= 8) ? 1 : 0;
         static const bool tile_conv = ink_bmg_dense();
         if (save_ring) {
@@ -731,7 +794,9 @@ struct InkSyRunner {
 
         auto short_conv = [&](const float* x, const float* weights, const float* dynamic, float* history,
                               float* output, int width, float* ring) {
-            if (tile_conv && n_active_slots == 1 && M >= 32)
+            if (verifying)
+                k_sconv4_verify(x, weights, dynamic, history, M, width, output, ring);
+            else if (tile_conv && n_active_slots == 1 && M >= 32)
                 k_sconv4_prefill(x, weights, dynamic, history, b_active_slots, output, M, width);
             else
                 k_sconv4_multi_sg16(x, weights, dynamic, history, b_active_slots, b_slot_tok_off, b_slot_tok_cnt,
@@ -742,10 +807,12 @@ struct InkSyRunner {
         h2d(b_tok_ids, tok_ids, (size_t)M * 4);
         h2d(b_slot_ids, slot_ids, (size_t)M * 4);
         h2d(b_pos, positions, (size_t)M * 4);
-        h2d_sync(b_active_slots, h_as.data(), (size_t)n_active_slots * 4);
-        h2d_sync(b_slot_tok_off, h_off.data(), (size_t)n_active_slots * 4);
-        h2d_sync(b_slot_tok_cnt, h_cnt.data(), (size_t)n_active_slots * 4);
-        h2d_sync(b_slot_tok_idx, h_idx.data(), (size_t)M * 4);
+        if (!verifying) {
+            h2d_sync(b_active_slots, h_as.data(), (size_t)n_active_slots * 4);
+            h2d_sync(b_slot_tok_off, h_off.data(), (size_t)n_active_slots * 4);
+            h2d_sync(b_slot_tok_cnt, h_cnt.data(), (size_t)n_active_slots * 4);
+            h2d_sync(b_slot_tok_idx, h_idx.data(), (size_t)M * 4);
+        }
         if (is_img_host && img_emb_host) {
             h2d(b_is_img, is_img_host, (size_t)M);
             h2d(b_img_emb, img_emb_host, (size_t)M * D * 4);
@@ -789,6 +856,30 @@ struct InkSyRunner {
         int n_blocks = 0;
         int prelude_n_blocks = 0;
 
+        auto project_attention = [&](const InkTensorInfo& weight, const float* x, float* y) {
+#ifdef INK_HAS_GROUP_LOAD
+            if (verifying && verify_bf16_projection(weight, x, y, M)) return;
+#endif
+            dispatch_linear(weight, x, y, M);
+        };
+        auto project_narrow = [&](const InkTensorInfo& weight, const float* x, float* y) {
+            const int outputs = static_cast<int>(weight.rows());
+            if (verifying && weight.fmt == FMT_F32 && outputs <= 128) {
+                const auto* w = reinterpret_cast<const float*>(weight.dev_ptr);
+                const int inputs = static_cast<int>(weight.cols());
+#ifdef INK_HAS_GROUP_LOAD
+                if (inputs % 128 == 0 && reinterpret_cast<uintptr_t>(w) % 16 == 0 &&
+                    reinterpret_cast<uintptr_t>(x) % 16 == 0) {
+                    k_verify_linear_f32_striped(w, outputs, inputs, x, y, M);
+                    return;
+                }
+#endif
+                k_verify_linear_f32_sg16(w, outputs, inputs, x, y, M);
+            } else {
+                dispatch_linear(weight, x, y, M);
+            }
+        };
+
         auto run_visit = [&](int ip, int visit, int visit_pass, bool has_msgs) {
             if ((record_dspark_ctx && (use_dspark || use_dflash2)) || out_taps4_host != nullptr) {
                 const int taps3[3] = { (use_dflash2 || out_taps4_host != nullptr) ? 5 : c.dspark_taps[0],
@@ -803,7 +894,7 @@ struct InkSyRunner {
 
             const std::string p = "model.llm.layers." + std::to_string(ip);
             const bool is_swa = (c.is_swa[ip] != 0);
-            const auto* ctrl = M == 1 && has_msgs && !ctrl_cache.layers.empty()
+            const auto* ctrl = (M == 1 || verifying) && has_msgs && !ctrl_cache.layers.empty()
                              ? &ctrl_cache.layers[ip - c.core_start] : nullptr;
 
             if (ip == 0) d2d(b_res, b_cur, (size_t)M_stride * 4);   // for ip > 0 the mix kernel below writes the copy
@@ -813,7 +904,7 @@ struct InkSyRunner {
             if (ip > 0) {
                 const int nq = is_swa ? 1 : 3;
                 k_attn_res_mix_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.attn_queries." + std::to_string(ip - 1)),
-                                    b_in3, n_blocks, block_stride, M, nq, b_mix_stats, b_res);
+                                    b_in3, n_blocks, block_stride, M, nq, b_mix_stats, verifying, b_res);
                 if (is_swa && has_msgs && !ctrl) {
                     d2d(b_in3 + M_stride, b_in3, (size_t)M_stride * 4);
                     d2d(b_in3 + 2 * M_stride, b_in3, (size_t)M_stride * 4);
@@ -825,7 +916,11 @@ struct InkSyRunner {
 
             // Cross-pass loop controllers (attn, k, v) + input RMSNorm
             if (ctrl) {
-                k_ctrl_decode_batch(ctrl->attention, b_in3, b_msgs, is_swa, b_cat, b_ctrl_gate);
+                // Expert scratch is idle until routing later in this visit.
+                if (verifying)
+                    k_ctrl_decode_batch<3, true>(ctrl->attention, b_in3, b_msgs, is_swa, b_moe_yp, b_moe_h, M);
+                else
+                    k_ctrl_decode_batch(ctrl->attention, b_in3, b_msgs, is_swa, b_cat, b_ctrl_gate);
             } else if (has_msgs) {
                 const char* cnames[3] = {"attn", "k", "v"};
                 const char* nnames[3] = {"q_input_norm.weight", "k_input_norm.weight", "v_input_norm.weight"};
@@ -862,7 +957,7 @@ struct InkSyRunner {
                     if (!fuse3) {
                         k_ctrl_cat_rms_sg16(inp, mp, b_cat, M);
                         sy_prof_fmark(FX_CCAT);
-                        dispatch_linear(man.get(p + ".controllers." + cnames[j] + ".down_weight"), b_cat, b_ctrl_gate, M);
+                        project_narrow(man.get(p + ".controllers." + cnames[j] + ".down_weight"), b_cat, b_ctrl_gate);
                         sy_prof_fmark(FX_CLIN);
                     }
                     const float* gate_j = fuse3 ? (b_ctrl_gate + j * gate_stride) : b_ctrl_gate;
@@ -902,7 +997,7 @@ struct InkSyRunner {
             const auto bf16 = [&](const InkTensorInfo& weight) {
                 return weight.fmt == FMT_BF16 && weight.cols() == D;
             };
-            if (reuse_attention_input && M >= 512 && xmx_enabled() &&
+            if (reuse_attention_input && !verifying && M >= 512 && xmx_enabled() &&
                 bf16(q_weight) && bf16(k_weight) && bf16(v_weight) && bf16(rel_weight) && bf16(gate_weight)) {
                 auto& scratch = xmx_scratch();
                 const size_t input_elements = in_q == in_k ? M_stride : 3ul * M_stride;
@@ -917,55 +1012,94 @@ struct InkSyRunner {
                 project_packed(v_weight, in_v, b_v_raw);
                 project_packed(rel_weight, in_q, b_r);
                 project_packed(gate_weight, in_q, b_gate_attn);
-                dispatch_linear(sink_weight, in_q, b_sinks, M);
+                project_narrow(sink_weight, in_q, b_sinks);
             } else
 #endif
             {
-                dispatch_linear(q_weight, in_q, b_q, M);
-                dispatch_linear(k_weight, in_k, b_k_raw, M);
-                dispatch_linear(v_weight, in_v, b_v_raw, M);
-                dispatch_linear(rel_weight, in_q, b_r, M);
-                dispatch_linear(sink_weight, in_q, b_sinks, M);
-                dispatch_linear(gate_weight, in_q, b_gate_attn, M);
+                project_attention(q_weight, in_q, b_q);
+                project_attention(k_weight, in_k, b_k_raw);
+                project_attention(v_weight, in_v, b_v_raw);
+                project_attention(rel_weight, in_q, b_r);
+                project_narrow(sink_weight, in_q, b_sinks);
+                project_attention(gate_weight, in_q, b_gate_attn);
             }
             if (!is_swa) {
-                dispatch_linear(man.get(p + ".attn.k_sconv.weight_proj"), in_k, b_kd_taps, M);
-                dispatch_linear(man.get(p + ".attn.v_sconv.weight_proj"), in_v, b_vd_taps, M);
+                project_narrow(man.get(p + ".attn.k_sconv.weight_proj"), in_k, b_kd_taps);
+                project_narrow(man.get(p + ".attn.v_sconv.weight_proj"), in_v, b_vd_taps);
             }
             sy_prof_mark(PF_QKV);
 
             // 4-tap ShortConv on K & V
             const float* sc_layer = mod->static_sconv_dev + (size_t)ip * InkSyModel::kSconvLayerFloats;
             const int has_dyn = is_swa ? 0 : 1;
-            if (!use_bf16_sc) {
-                short_conv(b_k_raw, sc_layer + InkSyModel::kSconvKOff, has_dyn ? b_kd_taps : nullptr, sc_hist_k[visit],
-                           b_k, 1024, sc_ring_k[visit]);
-                short_conv(b_v_raw, sc_layer + InkSyModel::kSconvVOff, has_dyn ? b_vd_taps : nullptr, sc_hist_v[visit],
-                           b_v, 1024, sc_ring_v[visit]);
-            } else {
-                k_sconv4_multi_bf16_sg16(b_k_raw, sc_layer + InkSyModel::kSconvKOff, b_kd_taps, sc_hist_k16[visit],
-                                         b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
-                                         b_k, n_active_slots, 1024, has_dyn, sc_ring_k16[visit], save_ring, 8);
-                k_sconv4_multi_bf16_sg16(b_v_raw, sc_layer + InkSyModel::kSconvVOff, b_vd_taps, sc_hist_v16[visit],
-                                         b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
-                                         b_v, n_active_slots, 1024, has_dyn, sc_ring_v16[visit], save_ring, 8);
-            }
-
-            // Q/R L2 clip + tau, K L2 clip + V RMSNorm + KV store
-            k_qr_clip_tau_sg16(b_q, tf32(p + ".attn.q_l2_clip.scale"),
-                               b_r, tf32(p + ".attn.rel_l2_clip.scale"),
-                               b_pos, M, is_swa ? 1 : 0);
             const bool swa_use_chunk = is_swa && swa_chunk_pos0 >= 0;
             const bool use_ex_attn = use_fp8_kv || swa_use_chunk;
-            if (!use_ex_attn) {
-                k_kv_norm_store_f16_sg16(b_k, b_v, kv_k[visit], kv_v[visit],
-                                         b_slot_ids, b_pos, M, is_swa ? 1 : 0, visit_kv_stride[visit]);
-                sy_prof_mark(PF_SCONV);
+            half* kc = swa_use_chunk ? b_k_chunk : nullptr;
+            half* vc = swa_use_chunk ? b_v_chunk : nullptr;
+            if (verifying && !dbg) {
+                k_qkv_verify_clip_store(b_q, tf32(p + ".attn.q_l2_clip.scale"), b_r, tf32(p + ".attn.rel_l2_clip.scale"),
+                                      b_k_raw, b_v_raw, sc_layer + InkSyModel::kSconvKOff,
+                                      sc_layer + InkSyModel::kSconvVOff, b_kd_taps, b_vd_taps,
+                                      sc_hist_k[visit], sc_hist_v[visit], sc_ring_k[visit], sc_ring_v[visit],
+                                      kv_k[visit], kv_v[visit], b_slot_ids, b_pos,
+                                      M, is_swa, visit_kv_stride[visit]);
+            } else {
+                if (!use_bf16_sc) {
+                    short_conv(b_k_raw, sc_layer + InkSyModel::kSconvKOff, has_dyn ? b_kd_taps : nullptr, sc_hist_k[visit],
+                               b_k, 1024, sc_ring_k[visit]);
+                    short_conv(b_v_raw, sc_layer + InkSyModel::kSconvVOff, has_dyn ? b_vd_taps : nullptr, sc_hist_v[visit],
+                               b_v, 1024, sc_ring_v[visit]);
+                } else {
+                    k_sconv4_multi_bf16_sg16(b_k_raw, sc_layer + InkSyModel::kSconvKOff, b_kd_taps, sc_hist_k16[visit],
+                                             b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
+                                             b_k, n_active_slots, 1024, has_dyn, sc_ring_k16[visit], save_ring, 8);
+                    k_sconv4_multi_bf16_sg16(b_v_raw, sc_layer + InkSyModel::kSconvVOff, b_vd_taps, sc_hist_v16[visit],
+                                             b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
+                                             b_v, n_active_slots, 1024, has_dyn, sc_ring_v16[visit], save_ring, 8);
+                }
 
+                // Q/R L2 clip + tau, K L2 clip + V RMSNorm + KV store
+                k_qr_clip_tau_sg16(b_q, tf32(p + ".attn.q_l2_clip.scale"),
+                                   b_r, tf32(p + ".attn.rel_l2_clip.scale"),
+                                   b_pos, M, is_swa ? 1 : 0);
+                if (use_ex_attn) {
+                    k_kv_norm_store_ex_sg16(b_k, b_v, kv_k[visit], kv_v[visit],
+                                            kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
+                                            kc, vc, b_slot_ids, b_pos, M, is_swa ? 1 : 0, c.swa_win,
+                                            visit_kv_stride[visit], use_fp8_kv ? 1 : 0, swa_use_chunk ? 1 : 0);
+                } else {
+                    k_kv_norm_store_f16_sg16(b_k, b_v, kv_k[visit], kv_v[visit],
+                                             b_slot_ids, b_pos, M, is_swa ? 1 : 0, visit_kv_stride[visit]);
+                }
+            }
+            sy_prof_mark(PF_SCONV);
+
+            if (use_ex_attn) {
+                k_flash_relpos_gqa_sg16(b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
+                                        b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
+                                        kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
+                                        kc, vc, (swa_use_chunk ? swa_chunk_pos0 : -1),
+                                        b_slot_ids, b_pos, b_attn_out, M, is_swa ? 1 : 0,
+                                        c.swa_win, c.rel_extent, visit_kv_stride[visit], use_fp8_kv ? 1 : 0);
+                if (swa_use_chunk) {
+                    k_kv_commit_swa_ring_sg16(kc, vc, kv_k[visit], kv_v[visit],
+                                              kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
+                                              b_slot_ids, b_pos, M, c.swa_win, visit_kv_stride[visit], use_fp8_kv ? 1 : 0);
+                }
+            } else {
                 // Fused RelPos + Sink 24:8 GQA Flash Attention + sigmoid(gate_attn)
                 static const bool shared_kv = ink_bmg_dense();
                 static const bool split_kv = ink_bmg_dense();
-                if (M == 1 && positions[0] >= 1023 && split_kv && !capturing) {
+                if (verifying) {
+                    auto run_stream = [&](auto ring, auto full) {
+                        k_relpos_verify_stream<decltype(ring)::value, decltype(full)::value>(b_q, b_r, mod->rel_proj_pad_dev + size_t(ip) * 16 * 1025,
+                            b_sinks, b_gate_attn, kv_k[visit], kv_v[visit], b_slot_ids, b_pos,
+                            M, is_swa, c.swa_win, c.rel_extent, visit_kv_stride[visit], b_attn_out);
+                    };
+                    if (!is_swa) run_stream(std::false_type{}, std::true_type{});
+                    else run_stream(std::true_type{}, std::false_type{});
+
+                } else if (M == 1 && positions[0] >= 1023 && split_kv && !capturing) {
                     k_relpos_decode_split_kv(b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
                                             b_sinks, b_gate_attn, kv_k[visit], kv_v[visit], slot_ids[0], positions[0],
                                             b_attn_out, b_moe_yp, is_swa, c.swa_win, c.rel_extent, visit_kv_stride[visit]);
@@ -990,29 +1124,9 @@ struct InkSyRunner {
                         prefill_attention(std::true_type{});
                     }
                 } else {
-                    k_relpos_sink_gqa_sg16(b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
-                                           b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
-                                           b_slot_ids, b_pos, b_attn_out, M, is_swa ? 1 : 0,
-                                           c.swa_win, c.rel_extent, visit_kv_stride[visit]);
-                }
-            } else {
-                half* kc = swa_use_chunk ? b_k_chunk : nullptr;
-                half* vc = swa_use_chunk ? b_v_chunk : nullptr;
-                k_kv_norm_store_ex_sg16(b_k, b_v, kv_k[visit], kv_v[visit],
-                                        kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
-                                        kc, vc, b_slot_ids, b_pos, M, is_swa ? 1 : 0, c.swa_win,
-                                        visit_kv_stride[visit], use_fp8_kv ? 1 : 0, swa_use_chunk ? 1 : 0);
-                sy_prof_mark(PF_SCONV);
-                k_flash_relpos_gqa_sg16(b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
-                                        b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
-                                        kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
-                                        kc, vc, (swa_use_chunk ? swa_chunk_pos0 : -1),
-                                        b_slot_ids, b_pos, b_attn_out, M, is_swa ? 1 : 0,
-                                        c.swa_win, c.rel_extent, visit_kv_stride[visit], use_fp8_kv ? 1 : 0);
-                if (swa_use_chunk) {
-                    k_kv_commit_swa_ring_sg16(kc, vc, kv_k[visit], kv_v[visit],
-                                              kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
-                                              b_slot_ids, b_pos, M, c.swa_win, visit_kv_stride[visit], use_fp8_kv ? 1 : 0);
+                    k_relpos_sink_gqa_sg16(b_q, b_r, mod->rel_proj_pad_dev + size_t(ip) * 16 * 1025,
+                        b_sinks, b_gate_attn, kv_k[visit], kv_v[visit], b_slot_ids, b_pos, b_attn_out,
+                        M, is_swa, c.swa_win, c.rel_extent, visit_kv_stride[visit]);
                 }
             }
             sy_prof_mark(PF_ATTN);
@@ -1022,7 +1136,7 @@ struct InkSyRunner {
             }
 
             // Output projection + attn_sconv
-            dispatch_linear(man.get(p + ".attn.wo_ud.weight"), b_attn_out, b_wo_raw, M);
+            project_attention(man.get(p + ".attn.wo_ud.weight"), b_attn_out, b_wo_raw);
             if (!use_bf16_sc) {
                 short_conv(b_wo_raw, sc_layer + InkSyModel::kSconvAttnOff, nullptr, sc_hist_attn[visit],
                            b_wo, D, sc_ring_attn[visit]);
@@ -1046,15 +1160,18 @@ struct InkSyRunner {
             // ---- MoE Sublayer ----
             sy_prof_fmark(FX_RES);
             k_attn_res_mix_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.mlp_queries." + std::to_string(ip)),
-                                b_mlp_in, n_blocks, block_stride, M, 1, b_mix_stats, b_res);
+                                b_mlp_in, n_blocks, block_stride, M, 1, b_mix_stats, verifying, b_res);
             sy_prof_fmark(FX_MARM);
             if (ctrl) {
-                k_ctrl_decode_batch(ctrl->mlp, b_mlp_in, b_msgs + 3 * M_stride, false, b_cat, b_ctrl_gate);
+                if (verifying)
+                    k_ctrl_decode_batch<1, true>(ctrl->mlp, b_mlp_in, b_msgs + 3 * M_stride, false, b_moe_yp, b_moe_h, M);
+                else
+                    k_ctrl_decode_batch(ctrl->mlp, b_mlp_in, b_msgs + 3 * M_stride, false, b_cat, b_ctrl_gate);
             } else if (has_msgs) {
                 const float* mp = b_msgs + 3 * M_stride;
                 k_ctrl_cat_rms_sg16(b_mlp_in, mp, b_cat, M);
                 sy_prof_fmark(FX_MCCAT);
-                dispatch_linear(man.get(p + ".controllers.mlp.down_weight"), b_cat, b_ctrl_gate, M);
+                project_narrow(man.get(p + ".controllers.mlp.down_weight"), b_cat, b_ctrl_gate);
                 sy_prof_fmark(FX_MCLIN);
                 k_ctrl_apply_norm_sg16(b_mlp_in, mp, b_ctrl_gate,
                                        tf32(p + ".controllers.mlp.gain_weight"),
@@ -1066,7 +1183,7 @@ struct InkSyRunner {
                 sy_prof_fmark(FX_MNORM);
             }
 
-            dispatch_linear(man.get(p + ".mlp.gate.weight"), b_mlp_in, b_r_logits, M);
+            project_narrow(man.get(p + ".mlp.gate.weight"), b_mlp_in, b_r_logits);
             sy_prof_fmark(FX_GATE);
             const bool resident_sq20 = mod->sq20_experts && mod->n_host_experts == 0 && !mod->ep2_active;
             const bool resident_one = M == 1 && resident_sq20 && !hybrid.active;
@@ -1074,7 +1191,7 @@ struct InkSyRunner {
             const bool single_dot = M == 1 && packed_dot && mod->sq20_experts;
             const bool single_tail = !use_bf16_sc && single_dot && resident_one && n_active_slots == 1 && D == 2304 && !dbg;
             const float* router_bias = tf32(p + ".mlp.gate.bias");
-            if (resident_one && packed_dot)
+            if ((resident_one || (verifying && resident_sq20 && !hybrid.active)) && packed_dot)
                 k_sq20_decode_top8(b_r_logits, router_bias, b_topk_idx, b_topk_w, c.route_scale, M);
             else
                 k_router_topk8_sg16(b_r_logits, router_bias, b_topk_idx, b_topk_w, c.route_scale, M);
@@ -1246,8 +1363,30 @@ struct InkSyRunner {
                 const int max_uniq = std::min(128, P);
                 k_moe_plan_sg16(b_topk_idx, P, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq);
                 const InkSyExpertDev* ex_layer = mod->expert_dev + (size_t)ip * c.n_experts;
-                k_moe_gu_situ_sg16(ex_layer, b_mlp_in, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, max_uniq, b_moe_h);
-                k_moe_dn_sg16(ex_layer, b_topk_w, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, max_uniq, b_moe_h, b_moe_yp);
+                if (verifying && resident_sq20 && !hybrid.active && packed_dot) {
+                    const auto& formats = mod->layer_codecs[ip];
+                    if (formats.sf4_gu && formats.sf4_down) {
+                        if (sf4_scales) {
+                            const float* factors = sf4_scales + size_t(ip) * c.n_experts * sf4_expert_scales;
+                            k_sf4_cached<false>(ex_layer, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs,
+                                                     b_moe_n_uniq, max_uniq, nullptr, b_mlp_in, b_moe_h, factors);
+                            k_sf4_cached<true>(ex_layer, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs,
+                                                    b_moe_n_uniq, max_uniq, b_topk_w, b_moe_h, b_moe_yp, factors);
+                        } else {
+                            k_verify_sf4_packed<false>(ex_layer, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs,
+                                                     b_moe_n_uniq, max_uniq, nullptr, b_mlp_in, b_moe_h);
+                            k_verify_sf4_packed<true>(ex_layer, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs,
+                                                    b_moe_n_uniq, max_uniq, b_topk_w, b_moe_h, b_moe_yp);
+                        }
+                    } else {
+                        const auto project = sq20_mx8_layer(ip) ? sq20_small_moe_mx8 : sq20_small_moe;
+                        project(ex_layer, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs,
+                                b_moe_n_uniq, max_uniq, b_topk_w, b_mlp_in, b_moe_h, b_moe_yp);
+                    }
+                } else {
+                    k_moe_gu_situ_sg16(ex_layer, b_mlp_in, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, max_uniq, b_moe_h);
+                    k_moe_dn_sg16(ex_layer, b_topk_w, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, max_uniq, b_moe_h, b_moe_yp);
+                }
                 k_moe_reduce8_sg16(b_moe_yp, b_moe_raw, M);
             }
             sy_prof_mark(PF_MOE);
@@ -1297,7 +1436,7 @@ struct InkSyRunner {
                 if (p_idx > 0) {
                     k_attn_res_mix_sg16(b_bank_blk, b_bank_out,
                                         mod->msg_queries_dev + (size_t)(ip - c.core_start) * 4 * D,
-                                        b_msgs, bank_n, block_stride, M, 4, b_mix_stats);
+                                        b_msgs, bank_n, block_stride, M, 4, b_mix_stats, verifying);
                 }
                 run_visit(ip, visit++, p_idx, p_idx > 0);
             }
@@ -1307,7 +1446,7 @@ struct InkSyRunner {
         for (int ip = c.core_end; ip < c.n_phys; ++ip) run_visit(ip, visit++, 0, false);
 
         // 5. Final Output Attention-Residual + model.llm.norm
-        k_attn_res_mix_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.output_query"), b_h_out, n_blocks, block_stride, M, 1, b_mix_stats);
+        k_attn_res_mix_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.output_query"), b_h_out, n_blocks, block_stride, M, 1, b_mix_stats, verifying);
         k_rms_norm_sg16(b_h_out, tf32("model.llm.norm.weight"), b_h_norm, D, M);
 
         // 6. Optional DFlash 2 or dormant DSpark 4-tap ingest into context KV ring
@@ -1317,7 +1456,7 @@ struct InkSyRunner {
         }
         if (record_dspark_ctx && use_dflash2) {
             if (out_taps4_host == nullptr) d2d(b_taps4 + 3 * M_stride, b_h_norm, (size_t)M_stride * 4);
-            df2.ingest_gpu(b_taps4, b_slot_ids, b_pos, M);
+            if (!verifying) df2.ingest_gpu(b_taps4, b_slot_ids, b_pos, M);
         } else if (record_dspark_ctx && use_dspark) {
             if (out_taps4_host == nullptr) d2d(b_taps4 + 3 * M_stride, b_h_norm, (size_t)M_stride * 4);
             const float* fw = df32("dspark.fuse_weight");
@@ -1365,7 +1504,13 @@ struct InkSyRunner {
                         }
                         x_src = b_h_out;
                     }
-                    dispatch_linear(man.get("model.llm.unembed.weight"), x_src, b_logits, rc, V_un);
+                    const auto& head = man.get("model.llm.unembed.weight");
+                    bool projected = false;
+#ifdef INK_HAS_GROUP_LOAD
+                    if (verifying)
+                        projected = verify_bf16_projection(head, x_src, b_logits, rc, V_un);
+#endif
+                    if (!projected) dispatch_linear(head, x_src, b_logits, rc, V_un);
                     k_softcap_sg16(b_logits, rc * V_un, c.logit_softcap);
                     if (out_cand_val && out_cand_idx && out_cand_fin) {
                         k_top128_rows_sg16(b_logits, V_un, rc, b_cand_val, b_cand_idx, b_cand_fin);
@@ -1397,7 +1542,7 @@ struct InkSyRunner {
         }
         if (!graph_done) enqueue_all(false);
 
-        if (record_dspark_ctx && use_dflash2) {
+        if (record_dspark_ctx && use_dflash2 && !verifying) {
             df2.update_ctx_hi(slot_ids, positions, M);
             if (acfg.active && n_active_slots == 1) {
                 df2.record_pld_tokens(slot_ids[0], tok_ids, M);
@@ -1437,7 +1582,13 @@ struct InkSyRunner {
         const int nd = dflash2_draft(slot, anchor_tok, anchor_pos, max_d, draft);
         if (nd <= 0) return 0;
 
-        snapshot_slot(slot);
+        const bool fast = fast_verify_enabled && slot == 0;
+        double target_start = 0.0;
+        if (trace_verify) {
+            wait();
+            target_start = now_s();
+        }
+        if (!fast) snapshot_slot(slot);
         int tok_b[8], slot_b[8], pos_b[8], argm[8];
         const int M = nd + 1;
         tok_b[0] = anchor_tok; slot_b[0] = slot; pos_b[0] = anchor_pos;
@@ -1446,8 +1597,14 @@ struct InkSyRunner {
             slot_b[i + 1] = slot;
             pos_b[i + 1] = anchor_pos + 1 + i;
         }
-        if (!forward_batch(tok_b, slot_b, pos_b, M, nullptr, nullptr, 2, nullptr, argm, true)) {
+        if (!forward_batch(tok_b, slot_b, pos_b, M, nullptr, nullptr, 2, nullptr, argm, true,
+                           nullptr, 0, nullptr, nullptr, nullptr, nullptr, fast)) {
             return -1;
+        }
+        if (trace_verify) {
+            wait();
+            std::fprintf(stderr, "[ink_sycl] DFlash 2 target pos=%d rows=%d ms=%.3f\n",
+                         anchor_pos, M, (now_s() - target_start) * 1000.0);
         }
         if (out_drafted) *out_drafted = nd;
         int n_emit = 0;
@@ -1455,8 +1612,28 @@ struct InkSyRunner {
             out_emitted[n_emit++] = argm[i];
             if (i < nd && argm[i] != draft[i]) break;
         }
-        if (n_emit < M) {
+        if (fast) {
+            restore_verify_history(verify_histories, 4 * mod->man.c.n_visits, n_emit - 1, true);
+            last_fast_verify = true;
+            last_ver_m = n_emit;
+            // The four tap planes have stride M. Ingest only the accepted prefix.
+            const float* taps = b_taps4;
+            if (n_emit < M) {
+                for (int plane = 0; plane < 4; ++plane)
+                    d2d(verify_taps + plane * n_emit * INK_D, b_taps4 + plane * M * INK_D,
+                        size_t(n_emit) * INK_D * sizeof(float));
+                taps = verify_taps;
+            }
+            df2.ingest(taps, b_slot_ids, b_pos, slot_b, pos_b, n_emit);
+            if (arc_cfg().active) df2.record_pld_tokens(slot, tok_b, n_emit);
+        } else if (n_emit < M) {
             rollback_slot(slot, anchor_pos + n_emit);
+        }
+        if (trace_verify) {
+            fprintf(stderr, "[ink_sycl] DFlash 2 verify=%s pos=%d rows=%d emitted=%d draft=",
+                    fast ? "batched" : "legacy", anchor_pos, M, n_emit);
+            for (int i = 0; i < nd; ++i) fprintf(stderr, "%s%d", i ? "," : "", draft[i]);
+            fputc('\n', stderr);
         }
         return n_emit;
     }
@@ -1560,8 +1737,6 @@ struct InkSyRunner {
         return n_emit;
     }
 
-    // Persistent 100% on-GPU DSpark Block-8 Recurrent Markov drafter!
-    // Uses linearity: unembed(cur[s]) + unembed(corr) == unembed(cur[s] + corr) -> ONLY 7 unembed calls (vs 15)!
     int dspark_draft_block8(int slot, int anchor_tok, int anchor_pos, int out_drafts[7]) {
         if (!use_dspark || anchor_pos <= 0 || anchor_pos + 8 >= max_ctx) return 0;
         const auto& man = mod->man;

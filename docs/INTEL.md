@@ -637,6 +637,13 @@ disables it.
 | `INK_SYCL_BMG_OPT=0` | Use the original Inkling SYCL paths for everything below. |
 | `INK_SYCL_BMG_EXPERTS=0` | Use the original routed-expert paths at the configured chunk size. |
 | `INK_SYCL_BMG_DENSE=0` | Use the original attention, projection, controller, ShortConv and residual-mix paths. |
+| `INK_SYCL_BMG_DFLASH2_VERIFY=0` | Use the original target verifier for greedy DFlash 2 requests. |
+
+**DFlash 2 greedy verification.** On Battlemage, single-slot greedy decoding with FP16 K/V,
+FP32 ShortConv history and a BF16 vocabulary head uses batched verification of the existing
+linear draft. DFlash 2 selects the proposed tokens and chain length. Sampled and penalized
+requests retain the existing verifier. Set `INK_SYCL_DFLASH2_VERIFY_TRACE=1` to log each greedy
+proposal, its accepted prefix and synchronized target verification time in milliseconds.
 
 Configure the Inkling build with `-DSTRATA_BUILD_TESTS=ON`, build it, then run
 `ctest --test-dir build-inkling -R inkling_bmg_kernels --output-on-failure`. Add

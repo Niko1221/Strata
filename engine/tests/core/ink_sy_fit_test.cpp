@@ -84,6 +84,16 @@ int main() {
     CHECK(ink_sy_runner_reserve(inkling(true, false), 4, 8192, 256) > ink_sy_runner_reserve(g, 4, 8192, 256));
     CHECK(ink_sy_runner_reserve(inkling(false, true), 4, 8192, 256) == ink_sy_runner_reserve(g, 4, 8192, 256) + 700 * MiB);
 
+    auto df2 = g;
+    df2.dflash2 = true;
+    const size_t linear = ink_sy_runner_reserve(df2, 1, 4096, 512);
+    const size_t multi = ink_sy_runner_reserve(df2, 4, 4096, 512);
+    df2.dflash2_verify = true;
+    CHECK(ink_sy_runner_reserve(df2, 1, 4096, 512) == linear + MiB);
+    CHECK(ink_sy_runner_reserve(df2, 4, 4096, 512) == multi);
+    df2.dflash2 = false;
+    CHECK(ink_sy_runner_reserve(df2, 1, 4096, 512) == ink_sy_runner_reserve(g, 1, 4096, 512));
+
     if (failed != 0) {
         std::fprintf(stderr, "ink_sy_fit_test: %d check(s) failed\n", failed);
         return 1;

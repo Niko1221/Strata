@@ -370,6 +370,69 @@ class TestInklingServing(unittest.TestCase):
                     rows.append(row)
         self.assertTrue(rows[0] == rows[1], "future tokens changed the target logits")
 
+    def test_sycl_dflash2_linear_verifier(self):
+        """Check the proposed chain, accepted prefix and outputs with either verifier."""
+        exe = _find_inkling_exe()
+        model = os.environ.get("STRATA_INKLING_SYCL_TEST_MODEL")
+        if not exe or not model or not os.environ.get("STRATA_INK_DFLASH2"):
+            self.skipTest("requires the SYCL engine, native SQ-20 and a DFlash 2 sidecar")
+
+        # Fixed SQ-20 chat tokens for a scene about restoring a synthesizer.
+        prompt = [200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 200010,
+                  200000, 200004, 3711, 149878, 150317, 160841, 150081, 150103, 150110,
+                  78360, 172883, 279, 149878, 220, 68602, 15, 82, 185760, 45054, 149894,
+                  149878, 154005, 88, 175652, 13, 151860, 220, 39133, 784, 168194, 149880,
+                  160550, 177315, 26, 151016, 149922, 150957, 220, 74092, 151555, 13,
+                  200010, 200001, 200004]
+        def generate(draft, legacy, sampling):
+            env = {**os.environ, "STRATA_INK_DRAFTER": "dflash2", "INK_SYCL_DFLASH2_VERIFY_TRACE": "1"}
+            env.pop("INK_SYCL_BMG_OPT", None)
+            env.pop("INK_SYCL_BMG_DFLASH2_VERIFY", None)
+            if legacy:
+                env["INK_SYCL_BMG_DFLASH2_VERIFY"] = "0"
+            request = f"GEN 256 {sampling} seed=42 {','.join(map(str, prompt))}\nQUIT\n"
+            result = subprocess.run(
+                [str(exe), "--serve", "--native", model, "--parallel", "1",
+                 "--chunk", "256", "--max-context", "512", "--draft", draft],
+                input=request, capture_output=True, text=True, check=True, timeout=300,
+                env=env,
+            )
+            ids = [int(line.split()[1]) for line in result.stdout.splitlines() if line.startswith("T ")]
+            self.assertEqual(len(ids), 256)
+            done = next(line.split() for line in result.stdout.splitlines() if line.startswith("DONE "))
+            self.assertEqual(done[5], "length")
+            if draft == "off":
+                self.assertEqual(int(done[7]), 0)
+            else:
+                self.assertGreater(int(done[7]), 0, "drafter must actually offer tokens")
+            return ids, result.stderr
+
+        reference, _ = generate("off", False, "temperature=0")
+        linear, legacy_log = generate("dflash2", True, "temperature=0")
+        batched, log = generate("dflash2", False, "temperature=0")
+        self.assertEqual(reference, linear)
+        self.assertEqual(reference, batched)
+        def steps(log, route):
+            marker = f"DFlash 2 verify={route} "
+            return [line.split(marker, 1)[1] for line in log.splitlines() if marker in line]
+
+        expected = steps(legacy_log, "legacy")
+        self.assertTrue(expected)
+        if "DFlash 2 verify device=Battlemage" in log:
+            self.assertEqual(expected, steps(log, "batched"))
+        else:
+            self.assertIn("DFlash 2 verify device=other", log)
+            self.assertEqual(expected, steps(log, "legacy"))
+            self.assertFalse(steps(log, "batched"))
+        self.assertTrue(any(" emitted=1 " in step for step in expected))
+        for sampling in ("temperature=0 penalty_repeat=1.1", "temperature=0.7 top_k=20"):
+            with self.subTest(sampling=sampling):
+                expected_ids, _ = generate("dflash2", True, sampling)
+                actual, fallback_log = generate("dflash2", False, sampling)
+                self.assertEqual(expected_ids, actual)
+                self.assertIn("dflash2=1", fallback_log)
+                self.assertFalse(steps(fallback_log, "batched"))
+
     def test_shape_engine_registration(self):
         self.assertEqual(shape_engine.INKLING_SHAPE, "inkling2")
         self.assertTrue(shape_engine.exe_name("inkling2").startswith("strata-inkling"))

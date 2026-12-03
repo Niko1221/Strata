@@ -139,10 +139,13 @@ public:
         fit.kv_elem_bytes = want_fp8_kv ? 1 : 2;
         fit.sc_elem_bytes = (acfg.fast && acfg.use_bf16_sconv) ? 2 : 4;
         fit.intelarc_active = acfg.active;
+        const auto* head = fit.dflash2 ? model.m.find_trunk("model.llm.unembed.weight") : nullptr;
+        fit.dflash2_verify = head && ink_sycl::df2_verify_supported(par, opts.gpus > 1, want_fp8_kv,
+            fit.sc_elem_bytes == 2, mc.hidden, head->fmt == F_BF16);
         const size_t extra_reserve = ink_sycl::ink_sy_runner_reserve(fit, par, ctx, run_chunk);
         ink_sycl::ensure_l0_v1_default();
         mod_.draft_probe = {};
-        mod_.draft_probe.bytes = fit.dflash2 ? ink_sycl::ink_sy_df2_bytes(par) : 0;
+        mod_.draft_probe.bytes = ink_sycl::ink_sy_dflash2_reserve(fit, par);
         mod_.draft_probe.user_on = draft_user_on_;
         if (model.kind == ModelSourceKind::Strata) {
             if (!mod_.load(model.path, opts.vram_experts_gb, err, extra_reserve, opts.gpus, opts.gpu_ids, opts.ep_split)) return false;

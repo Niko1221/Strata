@@ -21,10 +21,30 @@ static void equal(const char* kind, const float* a, const float* b, size_t n) {
             throw std::runtime_error(kind);
         }
 }
+#ifdef INK_HAS_GROUP_LOAD
+static void verify_narrow_projection_check() {
+    constexpr int k = 2304, max_n = 128, max_nodes = 8;
+    Array<float> w(max_n * k), x(max_nodes * k), ref(max_nodes * max_n), got(max_nodes * max_n);
+    for (int i = 0; i < max_n * k; ++i) w.p[i] = float((i * 19) % 2503 - 1250) / 3807.0f;
+    for (int i = 0; i < max_nodes * k; ++i) x.p[i] = float((i * 31) % 3137 - 1520) / 5733.0f;
+    for (int n : {23, 24, 32, 128}) {
+        for (int nodes : {2, 5, 8}) {
+            main_reference::k_linear_f32_sg16(w.p, n, k, x.p, ref.p, nodes);
+            k_verify_linear_f32_sg16(w.p, n, k, x.p, got.p, nodes);
+            wait();
+            equal("verifier FP32 projection", ref.p, got.p, size_t(nodes) * n);
+            k_verify_linear_f32_striped(w.p, n, k, x.p, got.p, nodes);
+            wait();
+            equal("verifier striped FP32 projection", ref.p, got.p, size_t(nodes) * n);
+        }
+    }
+}
+#endif
+
 static void controller_batch_check() {
     constexpr int d = INK_D, rank = ctrl_rank, dr = ctrl_k * rank, gr = d * rank;
     Array<float> down(4 * dr), gain(4 * gr), forget(4 * gr), norm(4 * d);
-    constexpr int max_nodes = 12, capacity = 3 * max_nodes * d;
+    constexpr int max_nodes = 8, capacity = 3 * max_nodes * d;
     Array<float> original(capacity), msg(capacity), ref(capacity), actual(capacity), cat(3 * max_nodes * ctrl_k);
     Array<float> gates(3 * max_nodes * rank), want_gates(3 * max_nodes * rank);
     std::mt19937 rng(51);
@@ -60,7 +80,7 @@ static void controller_batch_check() {
         c.is_swa[1] = swa;
         cache.prepare(model);
         if (cache.layers.size() != 1) throw std::runtime_error("expected exact controller cache");
-        for (int nodes : {1}) {
+        for (int nodes : {1, 3, max_nodes}) {
             const int span = nodes * d;
             for (int count : {1, 3}) {
                 std::copy_n(original.p, capacity, actual.p);
@@ -81,8 +101,10 @@ static void controller_batch_check() {
                         row, nodes, 1);
                 }
                 const auto& layer = cache.layers[0];
-                if (count == 3) k_ctrl_decode_batch(layer.attention, actual.p, msg.p, swa, cat.p, gates.p);
-                else k_ctrl_decode_batch(layer.mlp, actual.p, msg.p, false, cat.p, gates.p);
+                if (count == 3 && nodes == 1) k_ctrl_decode_batch(layer.attention, actual.p, msg.p, swa, cat.p, gates.p);
+                else if (count == 1 && nodes == 1) k_ctrl_decode_batch(layer.mlp, actual.p, msg.p, false, cat.p, gates.p);
+                else if (count == 3) k_ctrl_decode_batch<3, true>(layer.attention, actual.p, msg.p, swa, cat.p, gates.p, nodes);
+                else k_ctrl_decode_batch<1, true>(layer.mlp, actual.p, msg.p, false, cat.p, gates.p, nodes);
                 wait();
                 equal("controller gate vector", want_gates.p, gates.p, count * nodes * rank);
                 equal("in-place controller output and guard rows", ref.p, actual.p, capacity);
@@ -147,15 +169,16 @@ static void single_request_ops_check() {
         wait();
         equal("in-place controller", ref.p, cur.p, d);
     }
-    constexpr int max_nodes = 12, stride = (max_nodes + 1) * d;
+    constexpr int max_nodes = 8, stride = (max_nodes + 1) * d;
     Array<float> blocks(7 * stride), queries(4 * d), stats(4 * max_nodes * 8 * 2);
     for (int i = 0; i < 7 * stride; ++i) blocks.p[i] = draw();
     for (int i = 0; i < 4 * d; ++i) queries.p[i] = draw();
-    for (int nodes : {1}) {
+    for (int nodes : {1, 3, max_nodes}) {
         for (int n : {0, 1, 4, 7}) {
             for (int nq : {1, 3, 4}) {
                 main_reference::k_attn_res_mix_sg16(blocks.p, x.p, queries.p, ref.p, n, stride, nodes, nq);
-                k_res_mix_decode(blocks.p, x.p, queries.p, y.p, n, stride, nq, stats.p);
+                if (nodes == 1) k_res_mix_decode(blocks.p, x.p, queries.p, y.p, n, stride, nq, stats.p);
+                else k_res_mix_decode<true>(blocks.p, x.p, queries.p, y.p, n, stride, nq, stats.p, nodes);
                 wait();
                 equal("decode residual mix", ref.p, y.p, nodes * nq * d);
             }
@@ -294,6 +317,18 @@ static void expert_check(const char* model) {
         wait();
         equal("SQ-20 small GU", gold_h.p, test_h.p, rows * 1152);
         equal("SQ-20 small down", gold_y.p, test_y.p, rows * 2304);
+        // The first four experts are SF4. Keep their original scattered row IDs.
+        std::fill_n(test_h.p, rows * 1152, NAN);
+        std::fill_n(test_y.p, rows * 2304, NAN);
+        nu.p[0] = 4;
+        k_verify_sf4_packed<false>(experts.p, ue.p, off.p, cnt.p, pairs.p, nu.p, 8, nullptr, x.p, test_h.p);
+        k_verify_sf4_packed<true>(experts.p, ue.p, off.p, cnt.p, pairs.p, nu.p, 8, weights.p, test_h.p, test_y.p);
+        wait();
+        for (int token = 0; token < n; ++token) {
+            equal("verifier SF4 gate/up", gold_h.p + token * 8 * 1152, test_h.p + token * 8 * 1152, 4 * 1152);
+            equal("verifier SF4 down", gold_y.p + token * 8 * 2304, test_y.p + token * 8 * 2304, 4 * 2304);
+        }
+
     }
     // More than sixteen distinct experts forces another pass through the
     // bounded dispatch grid. A twelve-row expert also crosses the route tile.
@@ -402,6 +437,23 @@ int main(int argc, char** argv) {
             k_streaming_gemv<true>(wb.p, n, k, x.p, b.p);
             wait();
             equal("BF16 GEMV", a.p, b.p, n);
+            if (n == 17 || n == 24) {
+                InkTensorInfo weight;
+                weight.fmt = FMT_BF16;
+                weight.shape = {n, k};
+                weight.dev_ptr = reinterpret_cast<uint8_t*>(wb.p);
+                Array<float> xx(8 * k), yy(8 * n), ref(8 * n);
+                for (int i = 0; i < 8 * k; ++i) xx.p[i] = draw();
+                for (int nodes : {2, 3, 4, 5, 6, 7, 8}) {
+                    main_reference::k_linear_bf16_sg16(wb.p, n, k, xx.p, ref.p, nodes);
+                    if (!verify_bf16_projection(weight, xx.p, yy.p, nodes)) throw std::runtime_error("verifier BF16 dispatch");
+                    wait();
+                    equal("verifier BF16 projection", ref.p, yy.p, nodes * n);
+                }
+                if (verify_bf16_projection(weight, xx.p, yy.p, 9)) throw std::runtime_error("unexpected verifier width");
+                weight.fmt = FMT_F32;
+                if (verify_bf16_projection(weight, xx.p, yy.p, 3)) throw std::runtime_error("unexpected verifier dtype");
+            }
             ++nlinear;
         }
 #endif
@@ -471,6 +523,46 @@ int main(int argc, char** argv) {
             wait();
             equal("split KV", a.p, b.p, m * nh * hd);
         }
+    // Compare each query with an independently materialized logical KV cache.
+    Array<int> zero(1);
+    zero.p[0] = 0;
+    std::fill_n(slot.p, m, 1);
+    for (int root : {7, 1031, stride - 2, stride + 29}) {
+        for (bool sliding : {false, true}) {
+            if (!sliding && root + m > stride) continue;
+            const int ref_stride = sliding ? 1024 : stride;
+            Array<half> rk(ref_stride * 8 * hd), rv(ref_stride * 8 * hd);
+            for (int extent : {63, 1024}) {
+                for (int i = 0; i < m; ++i) {
+                    const int pos_i = pos.p[i] = root + i;
+                    for (int j = sliding ? std::max(0, pos_i - 1023) : 0; j <= pos_i; ++j) {
+                        const int src = (stride + j % stride) * 8 * hd, dst = (j % ref_stride) * 8 * hd;
+                        std::copy_n(k.p + src, 8 * hd, rk.p + dst);
+                        std::copy_n(v.p + src, 8 * hd, rv.p + dst);
+                    }
+                    main_reference::k_relpos_sink_gqa_sg16(q.p + i * nh * hd, r.p + i * nh * 16, rp.p,
+                        s.p + i * nh, g.p + i * nh * hd, rk.p, rv.p, zero.p, pos.p + i, a.p + i * nh * hd,
+                        1, sliding, 1024, extent, ref_stride);
+                    wait();
+                }
+                k_relpos_verify_stream(q.p, r.p, rp.p, s.p, g.p, k.p, v.p, slot.p, pos.p, m, sliding,
+                                     1024, extent, stride, b.p);
+                wait();
+                equal("verifier KV vs materialized causal prefix", a.p, b.p, m * nh * hd);
+                if (sliding) {
+                    k_relpos_verify_stream<true>(q.p, r.p, rp.p, s.p, g.p, k.p, v.p, slot.p, pos.p, m, true,
+                                               1024, extent, stride, b.p);
+                    wait();
+                    equal("sliding verifier KV vs materialized causal prefix", a.p, b.p, m * nh * hd);
+                } else {
+                    k_relpos_verify_stream<false, true>(q.p, r.p, rp.p, s.p, g.p, k.p, v.p, slot.p, pos.p, m, false,
+                                                      1024, extent, stride, b.p);
+                    wait();
+                    equal("full-context verifier KV vs materialized causal prefix", a.p, b.p, m * nh * hd);
+                }
+            }
+        }
+    }
     {
         constexpr int cases = 7;
         Array<float> inputs(cases), observed(cases * cases * 2), reference(cases * cases * 2);
@@ -503,6 +595,10 @@ int main(int argc, char** argv) {
     std::puts("PASS bitwise: all E4M3 encodings");
     single_request_ops_check();
     std::puts("PASS bitwise: tiled ShortConv and carried history, aliased controller and single-token residual mixing");
+#ifdef INK_HAS_GROUP_LOAD
+    verify_narrow_projection_check();
+    std::puts("PASS bitwise: verifier striped narrow FP32 projections");
+#endif
     controller_batch_check();
     std::puts("PASS bitwise: attention/K/V and MLP controllers, shared SWA input, inexact-weight fallback");
     routing_and_tail_check();
