@@ -307,8 +307,23 @@ add_library(strata_prefill STATIC ${_prefill}
             ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/moe_fused_stub.cpp   # upstream's fused int8 kernels: not built here
             ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/xmx_moe.dp.cpp         # A770 port: grouped XMX expert GEMM
             ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/esimd_moe.dp.cpp)       # 151-b70: fused int8 DPAS expert products (ESIMD, Battlemage)
-target_compile_options(strata_prefill PUBLIC -qmkl=sequential)
-target_link_options(strata_prefill PUBLIC -qmkl=sequential)
+# Windows has no oneMKL in the toolchain we build with: the dense prompt GEMM is then the engine's own XMX kernel
+# (src/prefill/xmx_dense_gemm.dp.cpp).  Linux keeps oneMKL unless -DSTRATA_SYCL_NO_ONEMKL=ON; STRATA_DENSE_XMX=1 at run time takes the own
+# kernel in an oneMKL build, for A/B runs.
+if(WIN32)
+  set(_no_mkl_default ON)
+else()
+  set(_no_mkl_default OFF)
+endif()
+option(STRATA_SYCL_NO_ONEMKL "Build without oneMKL (the dense prompt GEMM is the engine's own XMX kernel)" ${_no_mkl_default})
+target_sources(strata_prefill PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/xmx_dense_gemm.dp.cpp)
+if(STRATA_SYCL_NO_ONEMKL)
+  target_compile_definitions(strata_prefill PUBLIC STRATA_SYCL_NO_ONEMKL=1)
+  message(STATUS "Strata SYCL: no oneMKL (own XMX dense GEMM)")
+else()
+  target_compile_options(strata_prefill PUBLIC -qmkl=sequential)
+  target_link_options(strata_prefill PUBLIC -qmkl=sequential)
+endif()
 target_link_libraries(strata_prefill PUBLIC strata_engine)
 
 # Optional TLA data movement for exact FP32 sparse prompt attention on B70.
