@@ -110,8 +110,8 @@ add("4077-stray-think-line", "The user wants a file with a literal.\n" + STRAY_V
 add("4077-stray-think-in-a-fence", "Content:\n```\n" + STRAY_VALUE + "\n```\nNow call it.\n</think>\n\n" +
     qwen("write_file", path="out.txt", content=STRAY_VALUE),
     [("write_file", {"path": "out.txt", "content": STRAY_VALUE})], thinking=True,
-    reasoning="Content:\n```\nreasoning sample:\n", content="answer sample\n```\nNow call it.",
-    source="#4077: the quote sat in a code fence, so the fence closes in the 'answer'")
+    reasoning="Content:\n```\n" + STRAY_VALUE + "\n```\nNow call it.\n",
+    source="#4077: a closing think tag quoted in a code fence")
 add("4077-stray-think-after-a-backtick", "The text is `" + STRAY_VALUE + "`. Call it.\n</think>\n\n" +
     qwen("write_file", path="out.txt", content=STRAY_VALUE),
     [("write_file", {"path": "out.txt", "content": STRAY_VALUE})], thinking=True,

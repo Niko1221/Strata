@@ -6294,6 +6294,44 @@ class Service:
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
+
+        def inject(extra, *, close_reasoning=False):
+            nonlocal n, thinking_n
+            # Only inspect server-injected text. Count tokens through the closer's newline as reasoning.
+            marker = self.think_end + "\n"
+            held = ""
+            for t in extra:
+                n += 1
+                raw_ids.append(t)
+                thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
+                piece = detok.push(t)
+                if close_reasoning:
+                    before, delimiter, after = (held + piece).partition(marker)
+                    if delimiter:
+                        evs = parser.feed(before)
+                        if parser.state in ("reasoning", "rcall"):
+                            evs += parser.close_reasoning_from_server()
+                            evs += parser.feed("\n" + after)
+                        else:
+                            evs += parser.feed(delimiter + after)
+                        held, close_reasoning = "", False
+                    else:
+                        keep = parser._hold(before, (marker,))
+                        end = len(before) - keep
+                        held = before[end:]
+                        evs = parser.feed(before[:end])
+                else:
+                    evs = parser.feed(piece)
+                evs = cut(evs)
+                self._note(n, evs, st, rate)
+                for ev in evs:
+                    yield "event", ev
+            if held:
+                evs = cut(parser.feed(held))
+                self._note(n, evs, st, rate)
+                for ev in evs:
+                    yield "event", ev
+
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
@@ -6469,7 +6507,7 @@ class Service:
                                     with self.status_lock:
                                         trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
                                 if t in self.stop_ids:
-                                    if force and parser.state == "reasoning" and parser.buf == THINK_END:
+                                    if force and parser.state == "reasoning" and parser.has_held_think_end:
                                         opens = True    # #537: the held </think> was the end: the call opens there
                                         break
                                     finish = "stop"
@@ -6627,7 +6665,7 @@ class Service:
                                 continue
                         if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
                                 and not answered and not wrap and not opens and parser.state == "reasoning"
-                                and parser.buf != THINK_END         # #537: not after a held </think>, the end
+                                and not parser.has_held_think_end    # #537: a held closer at EOF ends reasoning
                                 and (stops is None or stops.hit is None) and not cancel.is_set()):
                             # #1053: the model wrote its reasoning and stopped before </think>: the client would get
                             # an empty answer.  Close the thinking once and let it answer.
@@ -6636,14 +6674,7 @@ class Service:
                             if max_new - n - len(extra) >= 1:
                                 print("[strata] the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
-                                for t in extra:
-                                    n += 1
-                                    raw_ids.append(t)
-                                    thinking_n += parser.state in ("reasoning", "rcall")
-                                    evs = cut(parser.feed(detok.push(t)))
-                                    self._note(n, evs, st, rate)
-                                    for ev in evs:
-                                        yield "event", ev
+                                yield from inject(extra, close_reasoning=True)
                                 prompt = prompt + seg + extra
                                 finish = "length"
                                 continue
@@ -6744,14 +6775,7 @@ class Service:
                             print(f"[strata] thinking budget reached ({reached} tokens): wrapping up the thinking"
                                   + (" (a thinking turn the model opened again: the answer is opened too)" if opener else ""),
                                   flush=True)
-                        for t in extra:
-                            n += 1
-                            raw_ids.append(t)
-                            thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
-                            evs = cut(parser.feed(detok.push(t)))
-                            self._note(n, evs, st, rate)
-                            for ev in evs:
-                                yield "event", ev
+                        yield from inject(extra, close_reasoning=wrap and not self.inkling)
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break
