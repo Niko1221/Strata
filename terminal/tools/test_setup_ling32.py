@@ -479,7 +479,8 @@ class Install(unittest.TestCase):
         self.assertEqual(len([s for s in says if s.startswith("warn Intel Arc A750")]), 1)
 
     def test_an_intel_arc_install_without_the_engine_says_so_and_still_writes_the_config(self):
-        rc, w, says, _ = self.run_install(backend="sycl", gpu_name="Intel Arc Pro B70", vram_gb=32.0)
+        with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", False):
+            rc, w, says, _ = self.run_install(backend="sycl", gpu_name="Intel Arc Pro B70", vram_gb=32.0)
         self.assertEqual(rc, 0)
         self.assertTrue(any("no Intel engine yet" in s for s in says))
 

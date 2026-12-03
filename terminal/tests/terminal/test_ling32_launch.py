@@ -614,8 +614,10 @@ class FamilyData(unittest.TestCase):
     def test_the_intel_switch_turns_the_no_engine_warning_into_the_normal_flow(self):
         def intel_notes():
             return " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=16.0, ram_gb=64.0, vendor="intel"))
-        self.assertFalse(ling32_family.sycl_available())                                         # until L32-SYCL's package is in the feed
-        self.assertIn("no Intel engine yet", intel_notes())
+        self.assertTrue(ling32_family.sycl_available())                                          # Ling on Intel ships in 0.2.25 (the switch is on)
+        self.assertNotIn("no Intel engine yet", intel_notes())
+        with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", False):                      # the switch off: the old words
+            self.assertIn("no Intel engine yet", intel_notes())
         with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", True):
             self.assertTrue(ling32_family.sycl_available())
             self.assertNotIn("no Intel engine yet", intel_notes())

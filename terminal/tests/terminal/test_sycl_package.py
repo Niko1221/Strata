@@ -122,17 +122,17 @@ class Recipe(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 package_engine.build(Path(t), "sycl", "0.1.47", LINUX, Path(t) / "out")
         self.assertIn(LINUX, ec.BACKEND_MATRIX["sycl"])
-        self.assertNotIn(WIN, ec.BACKEND_MATRIX["sycl"])                    # until the Ling Intel engine ships (ling32_family.SYCL_ENGINE_SHIPPED)
+        self.assertIn(WIN, ec.BACKEND_MATRIX["sycl"])                       # the Ling Intel engine ships (ling32_family.SYCL_ENGINE_SHIPPED): Windows joins the sycl family
 
     def test_the_ling_intel_switch_adds_windows_to_the_sycl_family_and_nothing_else(self):
         from unittest import mock
         from strata_control import ling32_family, targets
         self.assertEqual(targets.sycl_platforms(False), ("linux-x86_64",))
         self.assertEqual(targets.sycl_platforms(True), ("linux-x86_64", "windows-x86_64"))
-        self.assertEqual(targets.sycl_platforms(), ("linux-x86_64",))                         # the switch is off in the repository
-        with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", True):
-            self.assertEqual(targets.sycl_platforms(), ("linux-x86_64", "windows-x86_64"))      # one word flips the Windows combination
-        self.assertEqual(targets.BACKEND_MATRIX["sycl"], ("linux-x86_64",))
+        self.assertEqual(targets.sycl_platforms(), ("linux-x86_64", "windows-x86_64"))        # the switch is on in the repository
+        with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", False):
+            self.assertEqual(targets.sycl_platforms(), ("linux-x86_64",))                      # one word flips the Windows combination
+        self.assertEqual(targets.BACKEND_MATRIX["sycl"], ("linux-x86_64", "windows-x86_64"))
 
 
 if __name__ == "__main__":
