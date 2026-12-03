@@ -9597,6 +9597,7 @@ def _select_sycl_cards(a, cards: list[dict]) -> list[dict]:
     return list(cards[:1])
 
 
+INTEL_FAST_MIN_RAM_GB = 32            # IQ2_XS / IQ3_S with the DFlash2 drafter on an Intel Arc (the default since 2026-12-03): QFN-B70's B70 box with 32 GB: free RAM down to 10.6 GiB (IQ2_XS) and 6.2 GiB (IQ3_S, commit 44 GiB): said, not refused
 INTEL_GGUF_MIN_RAM_GB = 24            # an Arc run of a Qwen size keeps about 20 GB of the PC's RAM busy (QFN-B70, the B70 box with 32 GB: 20 GB free at the lowest with IQ3_S): said, not refused
 
 
@@ -9674,6 +9675,11 @@ def intel_control_setup(a) -> int:
     sel_cards = _select_sycl_cards(a, cards) if cards else []
     vram = max((float(c.get("vram_gb") or 0) for c in (sel_cards or cards)), default=0.0)
     ok("graphics card: " + (", ".join(f"{c['name']} ({c['vram_gb']:g} GB)" for c in cards) or "an Intel Arc"))
+    from strata_control import drafting as _drafting
+    _ram = ram_gb()
+    if model in ("IQ2_XS", "IQ3_S") and family in ("qwen", "coder") and not _drafting.INTEL_PLAIN_BY_DEFAULT and _ram and _ram < INTEL_FAST_MIN_RAM_GB:
+        warn(f"this computer has {_ram:.0f} GB of RAM: {model} with the fast drafter (DFlash2) on an Intel Arc needs about {INTEL_FAST_MIN_RAM_GB} GB; with less it may run slowly or not start. "
+             "Choose drafting Off for the plain mode, which needs less.")
     if a.check:
         return 0
     SHAPE_ENGINE.clear()
@@ -10885,6 +10891,7 @@ def ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision: bool = False,
     args = ["--ctx", str(ctx), "--chunk", str(adv["plan"]["chunk"]), *ling32_family.ENGINE_FLAGS.get(backend, ling32_family.ENGINE_FLAGS["cuda"])]
     if backend == "metal":                                    # no tiers on a Mac: the whole model is in memory
         return args, adv
+    args += ling32_fit.skip_tau_args(getattr(a, "expert_skip", None), backend, card_gib or vram_gib, adv["tier"])     # the expert skip: only when asked (--expert-skip medium) and offered here
     args += ling32_fit.tier_args(tier=getattr(a, "tier", None) or "auto", vram_budget_gib=getattr(a, "vram_budget_gib", None) or 0.0,
                                  ram_budget_gib=getattr(a, "ram_budget_gib", None) or 0.0, turbo_ssd=bool(getattr(a, "turbo_ssd", False)),
                                  cpu_coexec=getattr(a, "cpu_coexec", None) or 0,
@@ -12721,6 +12728,8 @@ def main() -> int:
                          "B = hot ones in video memory and the rest in RAM, C = the rest read from the SSD (slow)")
     ap.add_argument("--vram-budget-gib", type=float, metavar="N", help="Ling-3.2-Air only: use at most N GiB of the card (default: what is free)")
     ap.add_argument("--ram-budget-gib", type=float, metavar="N", help="Ling-3.2-Air only: let the engine hold at most N GiB of RAM (default: the available RAM less 6 GiB)")
+    ap.add_argument("--expert-skip", choices=("off", "medium"), default=None,
+                    help="Ling-3.2-Air only: medium = faster, slightly less exact (about 1 word in 60 differs); offered for an NVIDIA card of the 24 GB class on Linux when the plan streams experts. Off unless asked")
     ap.add_argument("--turbo-ssd", action="store_true",
                     help="Ling-3.2-Air only: faster, may change answers. In tier C the engine skips a cold expert read from the SSD once the experts in memory cover enough of the "
                          "routing weight. Off unless you ask")

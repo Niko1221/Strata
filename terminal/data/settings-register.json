@@ -36497,9 +36497,9 @@
    "since": null,
    "last_commit": "e1b809c30e",
    "last_date": "2026-12-03",
-   "status": "research",
+   "status": "opt-in",
    "owner": "L32",
-   "note": "experiment, NOT exact: drop a decode / verify token's routed experts whose share of its routing weight is below this value (the top expert is kept, weights renormalized, the tier store fetches nothing for them); default 0 (off)",
+   "note": "experiment, NOT exact: drop a decode / verify token's routed experts whose share of its routing weight is below this value (the top expert is kept, weights renormalized); default 0 (off). The launcher's optional `--expert-skip medium` writes --skip-tau 0.05 (24 GB NVIDIA class, Linux, tier B / C)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -70132,6 +70132,29 @@
    "note": "N CPU threads work on the experts that are not on the card; answers stay identical; off unless asked",
    "where": {
     "terminal/strata_cli/launch/cmd.py": "\"--cpu-coexec\""
+   }
+  },
+  {
+   "name": "--expert-skip LEVEL",
+   "kind": "launcher-flag",
+   "family": "ling-3.2-air",
+   "status": "opt-in",
+   "default": "",
+   "note": "Ling-3.2-Air expert skip: medium = the engine's --skip-tau 0.05, faster (about +9 to 10 % on a 3090) and slightly less exact (about 1 word in 60 differs); offered only for an NVIDIA card of the 24 GB class (3090, 4090) on Linux when the plan streams experts (tier B or C); off unless asked; written into the saved run config as `--skip-tau 0.05` only when on",
+   "where": {
+    "terminal/strata_cli/launch/cmd.py": "\"--expert-skip\"",
+    "terminal/strata_control/ling32_fit.py": "Faster, slightly less exact"
+   }
+  },
+  {
+   "name": "--expert-skip LEVEL (setup)",
+   "kind": "setup-flag",
+   "family": "ling-3.2-air",
+   "status": "opt-in",
+   "default": "",
+   "note": "Ling-3.2-Air expert skip: medium = the engine's --skip-tau 0.05, faster (about +9 to 10 % on a 3090) and slightly less exact (about 1 word in 60 differs); offered only for an NVIDIA card of the 24 GB class (3090, 4090) on Linux when the plan streams experts (tier B or C); off unless asked; written into the saved run config as `--skip-tau 0.05` only when on",
+   "where": {
+    "terminal/setup.py": "\"--expert-skip\""
    }
   },
   {

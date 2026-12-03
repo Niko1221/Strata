@@ -521,6 +521,30 @@ def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier:
     return got
 
 
+#: Expert skip (the engine's `--skip-tau T`, f-ling32-int c966eccc17; env STRATA_L32_SKIP_TAU): at decode and speculative-verify rows only, a token's routed experts whose routing-weight share is below T are dropped (the top expert
+#: is always kept, the weights are rescaled).  NOT exact.  One level, "medium" = 0.05 (L32-CUDA, an RTX 3090 24 GB, PCIe 4.0, tier B, ctx 131072, plain decode: 0 / 0.03 / 0.05 / 0.08 = 53.0 / 53.5 / 58.0 / 70.8 tok/s;
+#: top-1 agreement with the unpruned run 100 / 98-100 / 97.5-98 %, mean KL 1e-4 / 1e-3 / 1.6e-2: medium is +9 to 10 % for about 1 word in 60 different on code).  Off by default; the person turns it on.
+SKIP_TAU_MEDIUM = 0.05
+EXPERT_SKIP_WORDS = ("off", "medium")
+EXPERT_SKIP_PLATFORMS = ("linux",)       # measured on Linux only; Windows, HIP, SYCL and Metal are not offered until they are measured
+EXPERT_SKIP_NOTE = "Faster, slightly less exact (about 1 word in 60 differs)."
+
+
+def expert_skip_applies(backend: str | None, card_gib: float | None, tier: str | None, platform: str | None = None) -> bool:
+    """Is the expert skip offered here: the NVIDIA CUDA engine on Linux, a card of the 24 GB class (CLASS_24_GIB up to CLASS_32_GIB: the 3090 and 4090), and a plan that streams experts (tier B or C; tier A gains nothing)."""
+    import sys as _sys
+    if str(backend or "cuda").lower() != "cuda" or not str(platform or _sys.platform).startswith(EXPERT_SKIP_PLATFORMS):
+        return False
+    return bool(card_gib and CLASS_24_GIB <= float(card_gib) < CLASS_32_GIB and tier in ("B", "C"))
+
+
+def skip_tau_args(word: str | None, backend: str | None, card_gib: float | None, tier: str | None, platform: str | None = None) -> list[str]:
+    """`--skip-tau 0.05` when the person chose "medium" and the expert skip is offered here, else nothing."""
+    if str(word or "").lower() == "medium" and expert_skip_applies(backend, card_gib, tier, platform):
+        return ["--skip-tau", f"{SKIP_TAU_MEDIUM:g}"]
+    return []
+
+
 def tier_args(*, tier: str = "auto", vram_budget_gib: float = 0.0, ram_budget_gib: float = 0.0, turbo_ssd: bool = False, cpu_coexec: int = 0,
               map_experts: bool = False) -> list[str]:
     """The engine flags for the person's choices, and nothing for the defaults (the engine plans by itself, with the rules above)."""

@@ -769,7 +769,7 @@ def _pairs(argv: list[str]) -> dict[str, str]:
 
 
 def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str], log: str | None = None, gpus: "list[int] | dict | None" = None,
-                  prev: dict | None = None, defaults: dict | None = None) -> dict:
+                  prev: dict | None = None, defaults: dict | None = None, expert_skip_ok: bool = False) -> dict:
     """The private run config of this launch: the installed one plus the choices that are not setup's (host, port, key, cards, advanced).
     `prev` is the config this launch wrote last time: its calibrated values, hand edits and the values the Settings view
     saved (serve/runconfig.py, carry_settings) are kept (strata_control/arg_layers.py: explicit launch values, then
@@ -857,6 +857,14 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             cfg["thinking"] = s.thinking
         mine = ling32_fit.tier_args(tier=s.tier or "auto", vram_budget_gib=s.vram_budget or 0.0, ram_budget_gib=s.ram_budget or 0.0, turbo_ssd=bool(s.turbo_ssd))
         extra = {**extra, **{k: (v if v else "on") for k, v in _pairs(mine).items() if k not in extra}}
+        if s.expert_skip == "medium" and expert_skip_ok and "--skip-tau" not in extra:       # the expert skip: only where it is offered (ling32_fit.expert_skip_applies), written only when the person asked
+            extra["--skip-tau"] = f"{ling32_fit.SKIP_TAU_MEDIUM:g}"
+        elif s.expert_skip == "off" and isinstance(cfg.get("args"), list):                  # turned off: nothing is written, an earlier value goes
+            cargs0 = [str(a) for a in cfg["args"]]
+            while "--skip-tau" in cargs0:
+                at = cargs0.index("--skip-tau")
+                del cargs0[at:at + (2 if at + 1 < len(cargs0) and not cargs0[at + 1].startswith("--") else 1)]
+            cfg["args"] = cargs0
         cfg.pop("mtp", None)
         from strata_control import ling32_family
         if s.mtp == "off":                                   # the MTP sidecar (strata_control/ling32_family.py): off drops the config keys serve makes the engine flags from
@@ -2436,7 +2444,7 @@ class Runner:
             self.emit("config", note, None, level="warn")
         cfg = derive_config(base, self.s, bool_flags=tune_knobs.BOOL_FLAGS,
                             log=str(launch_dir() / f"{self.name}.engine.log"), gpus=cards_for_launch(self.s, self.catalog, base=base),
-                            prev=previous, defaults=defaults)
+                            prev=previous, defaults=defaults, expert_skip_ok=S.expert_skip_applies(self.s, self.catalog.computer()))
         if self.is_inkling():                                # a --kv the Inkling engine does not take is said, never dropped quietly
             kv_note = S.inkling_kv_note(self.s.kv, cfg.get("backend"))
             if kv_note:
