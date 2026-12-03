@@ -749,6 +749,10 @@ tables per token). The scaling is fixed for the whole run, because the KV cache 
   wait, and the gate's own expiries are not in the `queue_timeouts` metric. The reservation is checked against the
   `"parallel"` the server starts with; if the engine's slots shrink below the reservations later (VRAM fit), keys
   without a reservation can lose their reach and their requests queue-time out until the next start.
+- **Request priority and pausing (opt-in, one request at a time):** `STRATA_REQUEST_PRIORITY=1` serves the queue by the
+  `X-Strata-Priority` header (an integer, higher first, default 0) and in arrival order within one priority.
+  `STRATA_PREEMPT=1` on top lets a waiting request of higher priority pause the one that is decoding; the paused one goes
+  on afterwards in the same response. Off by default; see [REQUEST_PRIORITY.md](REQUEST_PRIORITY.md).
 - **Browser pages (CORS):** off by default. `"cors_origins": ["https://chat.example.com"]` lets those origins call `/v1/*`;
   `["*"]` lets any page and is only sensible with an API key. It never opens `/settings`, `/unload` or the MCP tools. It
   belongs to the engine's own server; the desktop app answers browser pages on its own API address and already allows
