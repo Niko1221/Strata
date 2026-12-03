@@ -1200,6 +1200,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(hc_persist_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME hc_persist_parity COMMAND hc_persist_parity)
   add_test(NAME hc_persist_default_off COMMAND hc_persist_parity --off)
+  # STRATA_HC_FAST=1: the hyper-connection read's down / up kernels on smaller blocks against the default read, bit for bit
+  # (T = 1..kFusedGrWideT, pending write / inject / q8_1 image on and off, random and edge inputs, staged and plain norm)
+  add_executable(hc_fast_parity src/kernels/hc_fast_parity.cpp)
+  target_include_directories(hc_fast_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(hc_fast_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME hc_fast_parity COMMAND hc_fast_parity --check)
   if(STRATA_HIP_GFX906)
     # the S6 router (STRATA_HIP_ROUTER_FAST=1 on gfx906) against the portable kernel, bitwise, on wave64
     add_executable(hip_router_fast tests/hip/router_fast.cpp)

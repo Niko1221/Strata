@@ -77,6 +77,9 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
 
 /// The bench only: the AMD latency-hidden kernels on (1) or off (0); -1 = STRATA_GR_FAST.
 void fused_gr_set_fast(int on);
+/// Tests and benchmarks: STRATA_HC_FAST's down / up kernels on (1) or off (0) for every later read; -1 = the environment.
+/// A read with it on and no fused_gr_check on the card runs them unchecked (the parity test compares them).
+void fused_gr_set_hc_fast(int on);
 /// The bench only: the v3 read's weight-prefetch kernels (STRATA_GR_V3_PF, bit 0 down / bit 1 up) for every read; -1 = the environment.
 void fused_gr_v3_pf(int mask);
 /// The bench only: registers / spills / shared memory / resident blocks a multiprocessor of the v3 kernels (T = 4), one line each.
