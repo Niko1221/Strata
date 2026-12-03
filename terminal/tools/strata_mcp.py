@@ -573,11 +573,11 @@ def system_folders() -> list[Path]:
 
 
 # ------------------------------------------------------------------------------------------------ Strata
-def _intel_route_here(md: dict | None = None) -> bool:
+def _intel_route_here(md: dict | None = None, model: str | None = None) -> bool:
     """Can the Intel route of this model family run on this PC (strata_control/intel_app.py route_here: Linux, or the family's Windows switch)?  Never raises."""
     try:
         from strata_control import intel_app
-        return bool(intel_app.route_here(intel_app.family_kind(md)))
+        return bool(intel_app.route_here(intel_app.family_kind(md), model=model))
     except Exception:                                           # noqa: BLE001
         return True
 
@@ -1887,7 +1887,7 @@ class Strata:
                     memory_gb, fit_gb = d["footprint_gb"], d["footprint_gb"]
                     ink = self.inkling_fit_row(m, ram, usable)
                     verdict = None if ink is None else ("may run slower" if ink["mode"] == "cross_tier_ssd" else "fits")
-                intel_blocked = any(g.get("vendor") == "intel" for g in usable) and not _intel_route_here(d)
+                intel_blocked = any(g.get("vendor") == "intel" for g in usable) and not _intel_route_here(d, m)
                 sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"],
                               **({"offered": False, "offered_note": "No Intel Arc engine for Windows yet for this model: it runs on Linux; Ling-3.2-Air and Inkling-2-Mini run on an Arc card on Windows."} if intel_blocked else {}),
                               **({"hy4": hy4} if hy4 else {}),

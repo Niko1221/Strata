@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from pathlib import Path
 
 SHARD = re.compile(r"^(?P<stem>.+)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$")
@@ -136,7 +137,7 @@ def model_files(folder: Path, family: str, family_def: dict | None = None) -> li
 
 def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path, context: int, kv: str | None, model_name: str, family_def: dict,
          log: Path, backend: str | None, vram_gb: float = 0.0, notes: list | None = None, pack_name: str | None = None,
-         drafting: str | None = None) -> tuple[dict | None, list[str]]:
+         drafting: str | None = None, platform: str | None = None) -> tuple[dict | None, list[str]]:
     """(config, problems): the config to write, or None with plain-words problems (what is missing). `pack_name`: the pack folder under
     packs/ (default the model's name in lower case; Gyro's is its tag, gyro-gyro-s)."""
     problems: list[str] = []
@@ -283,7 +284,6 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         return None, problems
     if feed:
         # a model of another shape than the shipped profile's (48 x 512) gets a neutral profile in its pack folder, as setup.py does for it (the owner's line)
-        import sys
         tools = str(Path(src) / "tools")
         if tools not in sys.path:
             sys.path.insert(0, tools)
@@ -301,8 +301,17 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         args += ["--expert-profile", str(profile), "--expert-cache", "64", "--prefill", "auto", "--spec", "2", "--suffix-draft", "0",
                  "--max-context", str(context), "--mmap-experts"]
     else:
-        args += ["--expert-profile", str(profile), "--expert-cache", "auto", "--prefill", "auto", "--spec", "4", "--spec-min-p", "0.5"]
-        if mtp.exists() and not feed:                    # the Flash-Next draft layer is not a feed model's own (a feed entry carries no MTP head yet)
+        win_sycl = backend == "sycl" and str(platform or sys.platform).startswith("win")
+        if win_sycl:
+            # Windows Intel (QFN-B70's tested flags, literally): --prefill 4096 (auto was not tested on the B70), --spec 2 written here (the sysfs rule of strata_control/intel_spec.py cannot fire on
+            # Windows), no --spec-min-p (no draft head to filter, no data), no --mtp, the Coder pack its own profile and every other pack the SYCL one (the shared expert-profile.bin was not used)
+            prof = profile if family_def.get("profile") else Path(src) / "data" / "expert-profile-sycl.bin"
+            if not prof.exists():
+                return None, [f"the expert profile {prof} is missing"]
+            args += ["--expert-profile", str(prof), "--expert-cache", "auto", "--prefill", "4096", "--spec", "2"]
+        else:
+            args += ["--expert-profile", str(profile), "--expert-cache", "auto", "--prefill", "auto", "--spec", "4", "--spec-min-p", "0.5"]
+        if mtp.exists() and not feed and not win_sycl:                    # the Flash-Next draft layer is not a feed model's own (a feed entry carries no MTP head yet)
             args += ["--mtp", str(mtp)]
         args += ["--max-context", str(context), "--kv", kv or ("int8" if context > 8192 else "fp16")]
         if backend == "sycl":

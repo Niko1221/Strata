@@ -51,9 +51,12 @@ def supported_here(platform: str | None = None) -> bool:
 INKLING_SYCL_WINDOWS_SHIPPED = True
 QWEN_SYCL_WINDOWS_SHIPPED = False
 HY4_SYCL_WINDOWS_SHIPPED = False
+#: The Qwen packs that ship on Windows Intel once QWEN_SYCL_WINDOWS_SHIPPED is on (QFN-B70's gates on the B70, 32 GB RAM: Coder IQ1_M is identical package against build 7/7 and spec 2 against off 7/7).
+#: IQ2_XS and IQ3_S run (40-44 and 27-29 tok/s) but have no identity gate yet: add their names here when QFN-B70 says so.  Q2_0 and IQ3_XXS stay off.
+QWEN_SYCL_WINDOWS_PACKS = ("IQ1_M",)
 
 
-def route_here(kind: str, platform: str | None = None) -> bool:
+def route_here(kind: str, platform: str | None = None, model: str | None = None) -> bool:
     """Can the Intel Arc route of this model family (`kind`: "ling32", "inkling", "hy4", "qwen") run on this PC: Linux yes; Windows by the family's switch; a Mac never.  Never raises."""
     plat = platform or sys.platform
     if plat.startswith("linux"):
@@ -61,6 +64,8 @@ def route_here(kind: str, platform: str | None = None) -> bool:
     if not plat.startswith("win"):
         return False
     try:
+        if kind == "qwen" and model and str(model) not in QWEN_SYCL_WINDOWS_PACKS:             # Windows: the packs QFN-B70 gated, no others
+            return False
         from strata_control import ling32_family
         return {"ling32": bool(ling32_family.sycl_available()), "inkling": bool(INKLING_SYCL_WINDOWS_SHIPPED), "hy4": bool(HY4_SYCL_WINDOWS_SHIPPED),
                 "qwen": bool(QWEN_SYCL_WINDOWS_SHIPPED)}.get(kind, False)
