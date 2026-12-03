@@ -2318,6 +2318,22 @@ void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st) {
 namespace fnx {
 #if FNX_KPART == 6
 namespace {
+#if FNX_SM75_COMPUTE
+// Short decode windows leave few blocks on Turing. Give each warp two
+// output rows and specialize the loop bound for the model's dense widths.
+template <int T, int COLS>
+__global__ void k_q8s_sm75(Q8Segs g, int rows, const int8_t* tq, const float* td) {
+    q8s_block<T, 2, true, false>(g, rows, COLS, nullptr, tq, td, blockIdx.x);
+}
+
+template <int T>
+void q8s_sm75(const Q8Segs& g, int rows, int cols, const int8_t* tq, const float* td, cudaStream_t stream) {
+    constexpr int tile = 2 * Q8S_THREADS / 32;
+    const int blocks = (rows + tile - 1) / tile;
+    if (cols == 2560) k_q8s_sm75<T, 2560><<<blocks, Q8S_THREADS, 0, stream>>>(g, rows, tq, td);
+    else k_q8s_sm75<T, 3072><<<blocks, Q8S_THREADS, 0, stream>>>(g, rows, tq, td);
+}
+#endif
 template <int R, bool SPLIT, bool SEG>
 void q8s_launch(const Q8Segs& g, int rows, int cols, const block_q8_1* y, const int8_t* tq, const float* td, int T, cudaStream_t s) {
     const dim3 grid((rows + Q8S_THREADS / 32 * R - 1) / (Q8S_THREADS / 32 * R));
@@ -2348,6 +2364,20 @@ void q8s_launch(const Q8Segs& g, int rows, int cols, const block_q8_1* y, int T,
     int8_t* tq;
     float* td;
     twin_of(y, cols, tq, td);
+#if FNX_SM75_COMPUTE
+    if constexpr (!SEG) {
+        static const bool tuned = env_int("FNX_DENSE_TUNED", 0) != 0;
+        if (tuned && tq && (cols == 2560 || cols == 3072) &&
+            (rows >= 8192 || (rows == N && (cols == 3072 || T == 4 || T == 7)))) {
+            switch (T) {
+                case 1: q8s_sm75<1>(g, rows, cols, tq, td, s); return;
+                case 3: q8s_sm75<3>(g, rows, cols, tq, td, s); return;
+                case 4: q8s_sm75<4>(g, rows, cols, tq, td, s); return;
+                case 7: q8s_sm75<7>(g, rows, cols, tq, td, s); return;
+            }
+        }
+    }
+#endif
     if (tq) q8s_launch<R, true, SEG>(g, rows, cols, y, tq, td, T, s);
     else q8s_launch<R, false, SEG>(g, rows, cols, y, nullptr, nullptr, T, s);
 }
