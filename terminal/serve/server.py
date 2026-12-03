@@ -6628,7 +6628,8 @@ class Service:
                         if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
                                 and not answered and not wrap and not opens and parser.state == "reasoning"
                                 and parser.buf != THINK_END         # #537: not after a held </think>, the end
-                                and (stops is None or stops.hit is None) and not cancel.is_set()):
+                                and (stops is None or stops.hit is None) and not cancel.is_set()
+                                and not parser.has_tool_markup_to_finalize):
                             # #1053: the model wrote its reasoning and stopped before </think>: the client would get
                             # an empty answer.  Close the thinking once and let it answer.
                             close_retried = True
