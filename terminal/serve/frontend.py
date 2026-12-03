@@ -2100,10 +2100,14 @@ class OutputParser:
                 was_fenced = bool(self.fence)
                 if self.fence:
                     # #4702: a fence is closed only by a line of at least as many of the same character as opened it (CommonMark), so a
-                    # ``` example inside a ```` file stays inside it
+                    # ``` example inside a ```` file stays inside it; a closing fence carries no info string
                     run = len(s) - len(s.lstrip(self.fence[0]))
-                    if run >= len(self.fence):
+                    if run >= len(self.fence) and not s[run:].strip():
                         self.fence, self.fence_inherited = "", False
+                    elif self.fence_inherited and s[:3] in ("```", "~~~") and s[run:].strip():
+                        # the answer opens a block of its own: the thinking's abandoned fence is replaced by this one,
+                        # which is the model's, so a call inside it is a quoted example again
+                        self.fence, self.fence_inherited = s[0] * run, False
                 elif s[:3] in ("```", "~~~") and (s[0] * 3) not in s[3:]:
                     self.fence, self.fence_inherited = s[0] * (len(s) - len(s.lstrip(s[0]))), False
                 elif not s:

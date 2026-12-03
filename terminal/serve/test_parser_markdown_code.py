@@ -89,6 +89,21 @@ class MarkdownCode(unittest.TestCase):
             self.assertEqual(calls, [("read", {"path": "a.txt"})])
             self.assertNotIn(qwen("read", path="a.txt"), answer)
 
+    def test_the_answer_s_own_block_replaces_the_fence_the_thinking_left_open(self):
+        # ```python has an info string, so it cannot close the thinking's fence: it opens the answer's own block, whose
+        # closing ``` ends it, and a call after it is a call
+        text = ("Let me sketch:\n```python\nx = 1\n" + END + "\nHere is the snippet:\n```python\nprint('hi')\n```\n"
+                "Now running bash:\n" + qwen("read", path="a.txt"))
+        for calls, _ in self.each(text, thinking=True):
+            self.assertEqual(calls, [("read", {"path": "a.txt"})])
+
+    def test_a_quoted_example_in_the_answer_s_own_block_stays_text(self):
+        # the mirror: the answer's ```xml block quotes a call, and the thinking's stray fence must not turn it into one
+        text = ("sketch:\n```python\nx = 1\n" + END + "\n格式範例：\n```xml\n" + qwen("read", path="a.txt")
+                + "\n```\nDone.")
+        for calls, _ in self.each(text, thinking=True):
+            self.assertEqual(calls, [])
+
     def test_a_call_after_a_fence_the_thinking_left_open_is_a_call(self):
         # the thinking left a fence open and the answer never closes it: that fence pairs fence lines, but it does not
         # hide a call the model wrote in its answer
