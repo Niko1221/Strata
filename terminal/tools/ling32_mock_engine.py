@@ -81,7 +81,7 @@ def main(argv=None) -> int:
     if args[:1] == ["--info"]:                                  # `exe --info FILE --kv`: the facts serve reads before a start
         caps = caps_of(os.environ)
         if "--kv" in args:
-            say(f"arch=ling32 layers=42 vocab=157184 drafter=none images={caps.get('images', '0')} tiers=A,B,C" + (" mtp=1" if caps.get("mtp") == "1" else "") + (" mtp_auto=1" if caps.get("mtp_auto") == "1" else ""))
+            say(f"arch=ling32 layers=42 vocab=157184 drafter=none images={caps.get('images', '0')}" + (f" vision={caps['vision']}" if caps.get("vision") in ("gpu", "cpu") else "") + " tiers=A,B,C" + (" mtp=1" if caps.get("mtp") == "1" else "") + (" mtp_auto=1" if caps.get("mtp_auto") == "1" else ""))
         else:
             say("arch=ling32 model=Ling-3.2-Air layers=42 kda=35 mla=7 dense=2 moe=40 hidden=2560 vocab=157184 experts=512 top_k=8 ctx_max=262144")
         return 0

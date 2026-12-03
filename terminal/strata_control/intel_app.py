@@ -42,13 +42,68 @@ def model_files_in(folder, family: str, family_def: dict | None = None) -> list:
 
 
 def supported_here(platform: str | None = None) -> bool:
-    """Intel Arc engines ship for Linux x86_64 only (no Windows or Mac package in the feed)."""
+    """The Intel Arc engines of the Qwen families ship for Linux x86_64 only (no Windows or Mac package in the feed)."""
     return (platform or sys.platform).startswith("linux")
 
 
-def arc_cards(root: str = "/sys/class/drm") -> list[dict]:
-    """The Intel Arc cards in this Linux computer, as the Terminal lists them (strata_cli/launch/catalog.py intel_arc_cards): vendor "intel", name,
-    vram_gb (the card's own memory where it can be read, else the PCI id table's figure), usable True."""
+#: THE Windows Intel switches, one per model family (0.2.25 scope, owner / coordinator 2026-12-03): Ling-3.2-Air has its own (ling32_family.SYCL_ENGINE_SHIPPED); Inkling-2-Mini ships on the Windows B70 (INK-B70 gated
+#: f-ink-b70 e3b494577a on devcloud2: all five packs identical); Qwen3.8-Flash-Next waits for QFN-B70's B70 gate (flip when it passes); Hy4-Flash only if a gated Windows Intel engine exists.  Linux is on for all.
+INKLING_SYCL_WINDOWS_SHIPPED = True
+QWEN_SYCL_WINDOWS_SHIPPED = False
+HY4_SYCL_WINDOWS_SHIPPED = False
+
+
+def route_here(kind: str, platform: str | None = None) -> bool:
+    """Can the Intel Arc route of this model family (`kind`: "ling32", "inkling", "hy4", "qwen") run on this PC: Linux yes; Windows by the family's switch; a Mac never.  Never raises."""
+    plat = platform or sys.platform
+    if plat.startswith("linux"):
+        return True
+    if not plat.startswith("win"):
+        return False
+    try:
+        from strata_control import ling32_family
+        return {"ling32": bool(ling32_family.sycl_available()), "inkling": bool(INKLING_SYCL_WINDOWS_SHIPPED), "hy4": bool(HY4_SYCL_WINDOWS_SHIPPED),
+                "qwen": bool(QWEN_SYCL_WINDOWS_SHIPPED)}.get(kind, False)
+    except Exception:                                          # noqa: BLE001
+        return False
+
+
+def cards_supported_here(platform: str | None = None) -> bool:
+    """Is an Intel Arc card part of this computer's hardware report: Linux (the SYCL engines), and Windows when at least one family's Windows Intel engine ships (route_here)."""
+    plat = platform or sys.platform
+    if plat.startswith("linux"):
+        return True
+    return any(route_here(k, plat) for k in ("ling32", "inkling", "hy4", "qwen"))
+
+
+def family_kind(md: dict | None) -> str:
+    """The route kind of a model-table entry (strata_mcp): "ling32", "inkling", "hy4" or "qwen" (every other family)."""
+    md = md or {}
+    return "ling32" if md.get("ling32") else "inkling" if md.get("inkling") else "hy4" if md.get("hy4") else "qwen"
+
+
+def windows_arc_cards(adapters=None) -> list[dict]:
+    """The Intel Arc cards (discrete, with their own memory) of this Windows PC, from the display adapters' registry entries (engine_component.windows_display_adapters): vendor 8086, "Arc"
+    in the name, 4 GB of memory or more (an integrated Arc Graphics shares the system memory and is left out).  The same list setup.py (ling32_intel_cards) uses to choose the SYCL engine.
+    Never raises: a failed probe lists nothing.  `adapters`: a mocked list (tests)."""
+    try:
+        if adapters is None:
+            from strata_control import engine_component as ec
+            adapters = ec.windows_display_adapters()
+        cards = []
+        for ad in adapters:
+            if ad.get("vendor") == "8086" and "arc" in str(ad.get("name", "")).lower() and float(ad.get("vram_gb") or 0) >= 4.0:
+                cards.append({"vendor": "intel", "name": str(ad["name"]), "vram_gb": float(ad["vram_gb"]), "usable": True, "index": len(cards)})
+        return cards
+    except Exception:                                          # noqa: BLE001 - a probe that fails lists nothing
+        return []
+
+
+def arc_cards(root: str = "/sys/class/drm", platform: str | None = None) -> list[dict]:
+    """The Intel Arc cards of this computer, as the Terminal lists them: Linux from the kernel's device list (strata_cli/launch/catalog.py intel_arc_cards), Windows from the display adapters
+    (windows_arc_cards): vendor "intel", name, vram_gb (the card's own memory where it can be read, else the PCI id table's figure), usable True."""
+    if str(platform or sys.platform).startswith("win"):
+        return windows_arc_cards()
     from strata_cli.launch.catalog import intel_arc_cards
     return intel_arc_cards(root)
 
@@ -63,11 +118,12 @@ def engine_is_intel() -> bool:
 def cards_to_add(nvidia: list[dict], amd: list[dict], *, platform: str | None = None, cards=None, intel_engine=None) -> list[dict]:
     """The Arc cards to put in the hardware report beside `nvidia` and `amd`: none when either make has a usable card (those PCs are exactly what they
     were), none off Linux, none when the engine is not the Intel one. Never raises: a probe that fails adds nothing."""
-    if not supported_here(platform):
+    if not cards_supported_here(platform):
         return []
     if any(g.get("usable") for g in nvidia) or any(g.get("usable") for g in amd):
         return []
-    cards, intel_engine = cards or arc_cards, intel_engine or engine_is_intel
+    plat = platform or sys.platform
+    cards, intel_engine = cards or (windows_arc_cards if plat.startswith("win") else arc_cards), intel_engine or engine_is_intel
     try:
         found = cards()
         if not found or not intel_engine():

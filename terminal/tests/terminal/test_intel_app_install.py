@@ -48,8 +48,11 @@ class CardList(unittest.TestCase):
         self.assertEqual(self.add([], [AMD]), [])
         self.assertEqual(self.add([NVIDIA], [AMD]), [])
 
-    def test_only_linux_and_only_when_the_engine_is_the_intel_one(self):
-        self.assertEqual(self.add([], [], platform="win32"), [])           # no Windows Intel engine in the feed
+    def test_only_linux_and_windows_with_ling_and_only_when_the_engine_is_the_intel_one(self):
+        self.assertEqual([c["name"] for c in self.add([], [], platform="win32")], ["Intel Arc A750"])      # Windows: the Ling Intel engine ships (ling32_family.SYCL_ENGINE_SHIPPED)
+        from strata_control import ling32_family
+        with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", False), mock.patch.object(intel_app, "INKLING_SYCL_WINDOWS_SHIPPED", False):
+            self.assertEqual(self.add([], [], platform="win32"), [])       # every Windows switch off: no Windows Intel engine
         self.assertEqual(self.add([], [], platform="darwin"), [])
         self.assertEqual(self.add([], [], intel=False), [])                # the engine Control would pick is not SYCL (STRATA_ENGINE_BACKEND, a saved choice)
         self.assertEqual(self.add([], [], cards=()), [])
@@ -72,6 +75,70 @@ class CardList(unittest.TestCase):
         self.assertEqual([(g["vendor"], g["name"], g["vram_gb"], g["id"]) for g in hw["gpus"]], [("intel", "Intel Arc A750", 8.0, "intel:0")])
         self.assertEqual(hw["engine_vendor"], "intel")
         self.assertEqual([g["name"] for g in s.engine_gpus(hw)], ["Intel Arc A750"])
+
+
+B70_ADAPTERS = [{"vendor": "8086", "device": 0xE223, "name": "Intel(R) Arc(TM) Pro B70 Graphics", "vram_gb": 32.0},
+                {"vendor": "8086", "device": 0x7D55, "name": "Intel(R) Arc(TM) Graphics", "vram_gb": 0.12}]          # the card and the integrated one (left out)
+
+
+class WindowsIntel(unittest.TestCase):
+    """A Windows PC with an Intel Arc Pro B70 (the app run of GUI-LING on devcloud2: the hardware report listed no GPU, so the Ling row said cuda / no_card and the engine ran with no card-aware plan)."""
+
+    def test_the_windows_intel_routes_follow_each_familys_switch(self):
+        self.assertTrue(intel_app.route_here("ling32", "win32"))               # Ling-3.2-Air ships on Windows Intel (ling32_family.SYCL_ENGINE_SHIPPED)
+        self.assertTrue(intel_app.route_here("inkling", "win32"))              # Inkling-2-Mini: INK-B70 gated it on the Windows B70
+        self.assertFalse(intel_app.route_here("qwen", "win32"))                # waits for QFN-B70's B70 gate
+        self.assertFalse(intel_app.route_here("hy4", "win32"))                 # no gated Windows Hy4 engine
+        self.assertFalse(intel_app.route_here("inkling", "darwin"))
+        for kind in ("ling32", "inkling", "hy4", "qwen"):
+            self.assertTrue(intel_app.route_here(kind, "linux"), kind)
+        with mock.patch.object(intel_app, "QWEN_SYCL_WINDOWS_SHIPPED", True):
+            self.assertTrue(intel_app.route_here("qwen", "win32"))             # one word turns the Windows Qwen route on
+        with mock.patch.object(intel_app, "INKLING_SYCL_WINDOWS_SHIPPED", False):
+            self.assertFalse(intel_app.route_here("inkling", "win32"))
+        self.assertEqual([intel_app.family_kind(m) for m in ({"ling32": True}, {"inkling": True}, {"hy4": True}, {})], ["ling32", "inkling", "hy4", "qwen"])
+
+    def test_the_windows_model_rows_offer_only_the_routes_that_can_run(self):
+        s = M.Strata(ROOT)
+        hw = {"ram_gb": 64.0, "gpus": [{"vendor": "intel", "name": "Intel(R) Arc(TM) Pro B70 Graphics", "vram_gb": 32.0, "usable": True, "index": 0, "id": "intel:0"}], "engine_vendor": "intel", "cpu": {"avx2": True}}
+        import types
+        with mock.patch.object(intel_app, "sys", types.SimpleNamespace(platform="win32")):
+            rows = {r["family"]: r for r in s.model_table(hw)}
+        def offered(family):
+            return [x.get("offered", True) for x in rows[family]["sizes"]]
+        self.assertTrue(all(offered("qwen")) is False and not any(offered("qwen")))          # Qwen: not offered on a Windows Arc PC (no Windows engine yet)
+        self.assertTrue(any("Linux" in str(x.get("offered_note")) for x in rows["qwen"]["sizes"]))
+        if "inkling-2-mini" in rows:
+            self.assertTrue(all(offered("inkling-2-mini")))                                  # Inkling: the owner's own Windows B70 work, offered
+        if "ling-3.2-air" in rows:
+            self.assertTrue(all(offered("ling-3.2-air")))
+        with mock.patch.object(intel_app, "sys", types.SimpleNamespace(platform="linux")):   # Linux: everything as before
+            linux = {r["family"]: r for r in s.model_table(hw)}
+        self.assertTrue(all(x.get("offered", True) for x in linux["qwen"]["sizes"]))
+
+    def test_the_windows_adapters_give_the_arc_card_with_its_memory(self):
+        cards = intel_app.windows_arc_cards(B70_ADAPTERS)
+        self.assertEqual([(c["vendor"], c["name"], c["vram_gb"], c["index"]) for c in cards], [("intel", "Intel(R) Arc(TM) Pro B70 Graphics", 32.0, 0)])
+        self.assertEqual(intel_app.windows_arc_cards([]), [])
+
+    def test_the_hardware_report_of_a_windows_arc_pc_carries_the_card_and_the_ling_row_follows_it(self):
+        s = M.Strata(ROOT)
+        S = s.setup_module()
+        import types
+        with mock.patch.object(intel_app, "sys", types.SimpleNamespace(platform="win32")), mock.patch.object(M, "WIN", True), \
+                mock.patch.object(S, "gpus", lambda: []), mock.patch.object(S, "amd_gpus", lambda: []), \
+                mock.patch.object(M, "windows_video_controllers", lambda: []), mock.patch.object(M, "windows_desktop_adapters", lambda: []), \
+                mock.patch("strata_control.engine_component.windows_display_adapters", lambda: [dict(x) for x in B70_ADAPTERS]), \
+                mock.patch.object(intel_app, "engine_is_intel", lambda: True), \
+                mock.patch("strata_control.engine_component.status", lambda: {"usable": False}):
+            hw = s._hardware()
+        self.assertEqual([(g["vendor"], g["vram_gb"], g["id"]) for g in hw["gpus"]], [("intel", 32.0, "intel:0")])
+        self.assertEqual(hw["engine_vendor"], "intel")
+        row = s.ling32_fit_row("SQ-96", 32.0, s.engine_gpus(hw))
+        self.assertIsNotNone(row)
+        self.assertEqual(row["tier"], "C")                                     # a 32 GB card with 32 GB of RAM: the pool layout, tier C
+        self.assertGreater(row["placement"]["vram_gb"], 20.0)                  # the card's memory is in the plan (it was 0.15 GB with no card)
+        self.assertFalse([w for w in row["warnings"] if "no engine yet" in w])
 
 
 class Recommendation(unittest.TestCase):

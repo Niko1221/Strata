@@ -452,7 +452,12 @@ class Install(unittest.TestCase):
         for flag in ("--graph", "--tc", "--tc-moe", "--mla-kernel"):
             self.assertNotIn(flag, cfg["args"])                                   # the SYCL engine ignores them: they stay out of the arguments
         self.assertEqual(cfg["args"][cfg["args"].index("--ctx") + 1], "65536")
-        self.assertEqual(cfg["args"][cfg["args"].index("--vision-device") + 1], "cpu")      # no GPU picture encoder on Intel yet
+        self.assertNotIn("--vision-device", cfg["args"])                           # the engine chooses where it reads pictures (its vision= word); the plan counts the processor
+        with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", True), mock.patch.object(ling32_family, "SYCL_VISION_DEVICE", "cpu"):      # the one-word fallback
+            _, w2, _, _ = self.run_install(backend="sycl", gpu_name="Intel Arc Pro B70", vram_gb=32.0, vision_beside=True)
+        a2 = w2["cfg"]["args"]
+        self.assertEqual(a2[a2.index("--vision-device") + 1], "cpu")
+        self.assertEqual(a2[a2.index("--vision-max-pixels") + 1], "1000000")
         self.assertNotIn(ling32_family.MTP_CONFIG_KEY, cfg)                       # MTP is not verified on Intel: off unless asked
         self.assertFalse(any(s.startswith("warn Intel Arc") for s in says))        # the B70 is the tested card
         self.assertTrue(any("Memory plan for this PC: tier" in s for s in says))
@@ -463,7 +468,8 @@ class Install(unittest.TestCase):
             args = w["cfg"]["args"]
             return (args[args.index("--vision-max-pixels") + 1] if "--vision-max-pixels" in args else None), says
         with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", True):
-            self.assertEqual(cap(backend="sycl", gpu_name="Intel Arc Pro B70", vram_gb=32.0)[0], "1000000")      # Intel: no GPU encoder yet
+            self.assertIsNone(cap(backend="sycl", gpu_name="Intel Arc Pro B70", vram_gb=32.0)[0])              # Intel: serve adds the cap at the start unless the engine says vision=gpu (serve test)
+            self.assertTrue(any("downscaled to about 1 megapixel" in s for s in cap(backend="sycl", gpu_name="Intel Arc Pro B70", vram_gb=32.0)[1]))      # and setup says so
         self.assertEqual(cap(vram_gb=12.0)[0], "1000000")                                                      # a card under 24 GiB: the engine picks the CPU encoder
         self.assertEqual(cap(vram_gb=32.0, vision="cpu")[0], "1000000")                                         # any --vision-device cpu
         self.assertIsNone(cap(vram_gb=32.0)[0])                                                                # CUDA with the GPU encoder: uncapped

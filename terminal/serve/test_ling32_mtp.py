@@ -162,8 +162,16 @@ class EngineArgs(unittest.TestCase):
                 cfg["args"] = [*cfg["args"], "--vision", vis, *extra]
                 cfg.pop("ling32_mtp")
                 return ling32_kind.engine_args(cfg, self.exe(Path(td)), announce=False)
-            a = args_for("sycl")                                                                  # Intel: no GPU encoder yet
+            a = args_for("sycl")                                                                  # Intel: no GPU encoder yet (the engine gives no vision= word)
             self.assertEqual(a[a.index("--vision-max-pixels"):], ["--vision-max-pixels", "1000000"])
+            os.environ["LING32_MOCK_CAPS"] = "images=1 vision=gpu"                                # the Intel engine with its GPU encoder says so in --info --kv: the cap is lifted at the start
+            ling32_kind._PROBES.clear()
+            self.assertNotIn("--vision-max-pixels", args_for("sycl"))
+            os.environ["LING32_MOCK_CAPS"] = "images=1 vision=cpu"
+            ling32_kind._PROBES.clear()
+            self.assertIn("--vision-max-pixels", args_for("sycl"))
+            os.environ["LING32_MOCK_CAPS"] = "images=1"
+            ling32_kind._PROBES.clear()
             a = args_for("metal", ["--vision-device", "cpu"])                                     # the Mac encodes on the GPU now: capped only when the CPU encoder is forced
             self.assertEqual(a[a.index("--vision-max-pixels") + 1], "1000000")
             a = args_for("cuda", ["--vision-device", "cpu"])                                      # any --vision-device cpu

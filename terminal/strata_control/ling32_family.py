@@ -124,6 +124,12 @@ SYCL_BUILT_FOR = ("a750", "a770", "a580", "a380", "b580", "b570", "b60", "b50")
 SYCL_MTP_VERIFIED = False
 
 
+#: Where the Intel engine reads pictures, as the saved config says it: "auto" leaves the choice to the engine (its `--info --kv` `vision=gpu|cpu` word; the cap is lifted for gpu), "cpu" writes
+#: `--vision-device cpu`.  The memory plan counts the reader on the processor either way.  Set to "cpu" if the frozen package's planner and the launcher's plan disagree about the ~1600 MiB the GPU encoder takes
+#: (a B70 at chunk 2048 could then run out of VRAM on a big picture): one word.
+SYCL_VISION_DEVICE = "auto"
+
+
 def sycl_support(name) -> tuple[str, str]:
     """(level, words) of an Intel Arc card by its name: "tested" (the model ran on it), "built" (the engine has code for the family, never run with this model) or "unverified"."""
     low = str(name or "").lower().replace(" ", "")
