@@ -1245,6 +1245,19 @@ struct Ling32Engine::Impl {
 bool Ling32Engine::init(GpuModel& model, const EngineOptions& o, std::string& err) {
     destroy();
     opt = o;
+#if defined(STRATA_USE_SYCL)
+    {   // Intel GPU (SYCL / Level Zero): what the SYCL kernel layer (src/ling32/sycl/) does not have yet is switched off here, loudly where the user asked for it
+        auto off = [](bool& f, const char* what) { if (f) { std::fprintf(stderr, "ling32: %s is not available on SYCL yet, ignored\n", what); f = false; } };
+        off(opt.cuda_graph, "--graph");
+        off(opt.pdl, "--pdl");
+        off(opt.mla_expanded, "--mla-prefill expanded");
+        off(opt.fuse_experts, "--fuse-experts");
+        // --tc (the trunk GEMMs of prefill chunks, sycl/ling32_sy_k_moe_xmx.cpp trunk_xmx_try) and --tc-moe (grouped experts) stay: XMX tiles where the device has them, else the float kernels.
+        // STRATA_L32_TRUNK_XMX=0 keeps the scalar GEMV for the trunk (A/B).
+        if (opt.mla_kernel > 0 || opt.mla_prefill_kernel > 0) { std::fprintf(stderr, "ling32: --mla-kernel is not available on SYCL yet, using the original MLA kernel\n"); opt.mla_kernel = 0; opt.mla_prefill_kernel = 0; }
+        opt.fuse_router = false;   // router_fused_ok() decides per shape; the unfused kernels first
+    }
+#endif
 #if defined(STRATA_USE_HIP)
     {   // the tensor-core kernels are wave32 WMMA (RDNA3 / 3.5 / 4: gfx11xx, gfx12xx); other AMD targets keep the dp4a / float kernels
         hipDeviceProp_t prop;
