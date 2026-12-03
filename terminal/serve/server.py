@@ -6911,7 +6911,7 @@ class Service:
                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
                                       "strata-<model>.json for every request) leaves room to answer", flush=True)
-                            if self.hy4 and raw_ids and not cancel.is_set() and finish != "error":
+                            if self.hy4 and raw_ids and not cancel.is_set() and finish != "error" and os.environ.get("STRATA_HY4_REPLY_REUSE", "0") == "1":
                                 self._hy4_remember(ids, raw_ids)
                             if os.environ.get("STRATA_DEBUG") and raw_ids:
                                 print(f"[strata] raw: {self.tok.decode(raw_ids)!r}", flush=True)
