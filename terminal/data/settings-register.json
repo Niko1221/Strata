@@ -31980,7 +31980,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 658,
+     "line": 661,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32013,7 +32013,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 659,
+     "line": 662,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32046,7 +32046,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 660,
+     "line": 663,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32079,7 +32079,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 661,
+     "line": 664,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32112,7 +32112,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 662,
+     "line": 665,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32145,7 +32145,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 664,
+     "line": 667,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32178,7 +32178,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 663,
+     "line": 666,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33003,7 +33003,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1912,
+     "line": 1917,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33069,7 +33069,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1640,
+     "line": 1645,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33102,7 +33102,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1641,
+     "line": 1646,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33174,7 +33174,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1746,
+     "line": 1751,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33273,7 +33273,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 682,
+     "line": 686,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33306,7 +33306,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 683,
+     "line": 687,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33339,7 +33339,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 673,
+     "line": 677,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33372,7 +33372,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 684,
+     "line": 688,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33405,7 +33405,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 679,
+     "line": 683,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33438,7 +33438,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 675,
+     "line": 679,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33471,7 +33471,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 680,
+     "line": 684,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33504,7 +33504,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 677,
+     "line": 681,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33537,7 +33537,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 676,
+     "line": 680,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33570,7 +33570,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 678,
+     "line": 682,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33603,13 +33603,13 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 604,
+     "line": 607,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 985,
+     "line": 989,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33642,7 +33642,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 986,
+     "line": 990,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33675,7 +33675,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 667,
+     "line": 670,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33741,7 +33741,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 1130,
+     "line": 1134,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33767,6 +33767,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_ROUTE_EARLY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_tier_store.cu",
+     "line": 676,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "13a3ccd4e0",
+   "first_date": "2026-12-03",
+   "since": null,
+   "last_commit": "13a3ccd4e0",
+   "last_date": "2026-12-03",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_ROUTE_TRACE",
    "backends": [
     "cuda-hip"
@@ -33774,7 +33807,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 695,
+     "line": 699,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33879,7 +33912,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 674,
+     "line": 678,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33912,7 +33945,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1680,
+     "line": 1685,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33945,7 +33978,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 681,
+     "line": 685,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34044,7 +34077,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 686,
+     "line": 690,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34077,7 +34110,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 687,
+     "line": 691,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34143,7 +34176,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 672,
+     "line": 675,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -63212,7 +63245,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 767,
+     "line": 771,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
