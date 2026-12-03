@@ -77,5 +77,32 @@ class ThinkEndQuotes(unittest.TestCase):
         self.check("a fence:\n" + "`" * 3 + END + "\n\nanswer", "a fence:\n" + "`" * 3, "answer")
 
 
+class LineScope(unittest.TestCase):
+    """The quote a tag is judged by is the one on its line: nothing carries across a newline."""
+
+    CALL = "<tool_call>\n<function=read>\n<parameter=path>a.txt\n</parameter>\n</function>\n</tool_call>"
+    TOOLS = [{"name": "read", "parameters": {"properties": {"path": {"type": "string"}}}}]
+
+    def calls(self, text):
+        p = OutputParser(thinking=True, tools=self.TOOLS, stream_tools=True)
+        evs = p.feed(text) + p.finish()
+        return [e.call.name for e in evs if e.kind == "tool_call"]
+
+    def test_a_quote_left_open_earlier_neither_hides_a_call_nor_makes_one(self):
+        # a quote left open on an earlier line is no state: the call at the start of a later line is a call
+        self.assertEqual(self.calls('a thought with an open quote: " here\nthe next line is clean\n' + self.CALL),
+                         ["read"])
+
+    def test_a_call_followed_by_prose_in_the_reasoning_is_text(self):
+        # the opener starts a line inside a string written across lines, and prose follows it: the pending rule decides
+        # by what the turn shows, so it stays reasoning text (a line-local quote test would not see it either)
+        self.assertEqual(self.calls('a quoted example: "plan\n' + self.CALL + '\nend of the quote"\n'), [])
+        # the same call with nothing after it but the end of the turn is an act, and is delivered
+        self.assertEqual(self.calls('a quoted example: "plan\n' + self.CALL), ["read"])
+
+    def test_a_call_mid_line_inside_the_string_stays_text(self):
+        self.assertEqual(self.calls('a quoted example: "plan ' + self.CALL + ' end"\n'), [])
+
+
 if __name__ == "__main__":
     unittest.main()
