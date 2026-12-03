@@ -361,6 +361,7 @@ from serve.structured import StructuredOutputError, prepare_format, validated_js
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
+from serve import preempt  # noqa: E402
 
 
 def popen(what: str, args: list, role: str = "engine", **kw):
@@ -1439,6 +1440,13 @@ class StrataEngine:
         if getattr(self, "split_engine", False) or getattr(self, "hy4_engine", False) or getattr(self, "inkling_engine", False) or prompt_len <= orig_len:
             return ""
         return f" pen_from={orig_len - 1}"
+
+    @property
+    def can_preempt(self) -> bool:
+        """STRATA_PREEMPT (serve/preempt.py): a solo request can be stopped at a token and continued with GEN on its
+        prompt plus what it made.  Only the one-at-a-time engine that honours STOP and takes pen_from."""
+        return (bool(self.can_stop) and not getattr(self, "batch", 0) and not getattr(self, "split_engine", False)
+                and not getattr(self, "hy4_engine", False) and not getattr(self, "inkling_engine", False))
 
     @staticmethod
     def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False) -> str:
@@ -2764,10 +2772,13 @@ class StrataEngine:
                          "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
         return view
 
-    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False, stop_when=None, pen_from=None):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
-        has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new."""
+        has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new.
+        `stop_when` (serve/preempt.py, STRATA_PREEMPT): asked at each token; true sends one STOP and the tokens up to
+        the engine's DONE ("cancel") are still yielded.  `pen_from`: the length of the prompt the reply began after,
+        for a GEN that continues a reply (pen_from_key).  Both None: nothing on this path changes."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         bias_api.validate_request(sampling or {}, self, None)
@@ -2788,6 +2799,8 @@ class StrataEngine:
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False))} {embeddings}" if embeddings else \
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False))}"
+        if pen_from is not None and not embeddings:
+            head += self.pen_from_key(int(pen_from), len(ids))
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -2810,6 +2823,7 @@ class StrataEngine:
             allow = picture_s                          # (a larger engine_silence_s of the person's stays: it is already above)
         heard, read_to = time.monotonic(), 0
         beat = heard
+        soft_stopped = False                             # stop_when sent this request's STOP already
         stall_s = ENGINE_STALL_S or 0.0
         stall_state: dict = {}
         try:
@@ -2863,6 +2877,14 @@ class StrataEngine:
                         if isinstance(carry, str) and carry.startswith("LP "):
                             self.lp_lines.append((t, carry))
                             carry = NO_LINE
+                    if stop_when is not None and not soft_stopped and stop_when():
+                        soft_stopped = True               # STRATA_PREEMPT: the engine ends at its next token, DONE "cancel"
+                        if self.can_stop and self.proc is proc0:
+                            try:
+                                self.proc.stdin.write(stop_line)
+                                self.proc.stdin.flush()
+                            except (OSError, ValueError, AttributeError):
+                                pass                      # (the pipe is gone: the read below finds the engine dead)
                     yield t
                 elif line.startswith("PP "):
                     f = line.split()
@@ -2902,7 +2924,7 @@ class StrataEngine:
                 proc = self.proc
                 if proc is not proc0:        # #5573: a restart replaced the engine; a STOP would end its successor's request
                     proc = None
-                if self.can_stop and proc is not None:
+                if self.can_stop and proc is not None and not soft_stopped:
                     try:
                         proc.stdin.write(stop_line)
                         proc.stdin.flush()
@@ -4399,6 +4421,13 @@ class Service:
         self.config_effort = None                     # #1641: the config's "reasoning_effort": the level for requests with none
         self.keep_awake = None                        # #1727 (opt-in): serve.keepawake.KeepAwake, the config's "prevent_sleep"
         self.fifo = threading.Lock()
+        # STRATA_REQUEST_PRIORITY=1 (opt-in, serve/preempt.py): the turn goes to the highest X-Strata-Priority first, in
+        # arrival order within one priority; STRATA_PREEMPT=1 on top pauses a decoding request for a higher one
+        self.request_priority = preempt.flag("STRATA_REQUEST_PRIORITY")
+        if self.request_priority:
+            self.fifo = preempt.PriorityTurn()
+        self.preempt = self.request_priority and preempt.flag("STRATA_PREEMPT")
+        self.preempt_max_pauses = preempt.max_pauses()
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
@@ -5753,6 +5782,16 @@ class Service:
         waits for it gives its place up (ClientGone), as a queued generation does (#1619)."""
         if cancel is None:
             self.fifo.acquire()
+        elif isinstance(self.fifo, preempt.PriorityTurn):             # STRATA_REQUEST_PRIORITY: one place in line
+            ticket, got = self.fifo.enqueue(getattr(cancel, "_strata_priority", preempt.thread_priority())), False
+            try:
+                while not got:
+                    got = self.fifo.wait(ticket, 0.25)
+                    if not got and cancel.is_set():
+                        raise ClientGone()
+            finally:
+                if not got:
+                    self.fifo.withdraw(ticket)
         else:
             while not self.fifo.acquire(timeout=0.25):
                 if cancel.is_set():
@@ -6348,7 +6387,10 @@ class Service:
         try:
             # --batch: the engine runs several requests at once (StrataEngine.generate_batched orders them)
             turn = contextlib.ExitStack()
-            if not par:
+            if not par and isinstance(self.fifo, preempt.PriorityTurn):    # STRATA_REQUEST_PRIORITY
+                yield from preempt.admit(self.fifo, cancel, deadline, QUEUE_BEAT_S, QueueCancelled, QueueWaitExpired)
+                turn.callback(self.fifo.release)
+            elif not par:
                 # #1619: a request waiting for the single turn sends a keep-alive every QUEUE_BEAT_S, so a client with
                 # a stream idle timeout does not abort a healthy queued request (and its retry read the prompt again);
                 # a client that left while queued gives its place up instead of taking the turn only to cancel there
@@ -6439,8 +6481,12 @@ class Service:
                         pass_n += 1
                         if emb and self.inkling:
                             self.engine.picture_allow_s = float(getattr(self.embeddings, "inkling_allow", 0.0) or 0.0)   # #7043 (read once by generate)
-                        gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
-                            else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
+                        if not par and preempt.eligible(self, pass_sampling, emb):    # STRATA_PREEMPT
+                            gen = preempt.resumable(self, prompt, max_new - n, pass_sampling, cancel, segments,
+                                                    HOLD_KEY, QUEUE_BEAT_S)
+                        else:
+                            gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
+                                else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
                         recover_prompt = None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
@@ -7549,6 +7595,9 @@ def make_handler(svc: Service):
             # #5004 (the config's "api_keys"): carry the key this request arrived on to Service.run(), where the
             # per-key limits count it.  Every inference path watches its cancel Event right after creating it.
             cancel._strata_key = getattr(self, "key_id", None)
+            if getattr(svc, "request_priority", False):    # STRATA_REQUEST_PRIORITY: X-Strata-Priority (default 0)
+                cancel._strata_priority = preempt.parse_priority(self.headers.get(preempt.PRIORITY_HEADER))
+                preempt.set_thread_priority(cancel._strata_priority)
             with svc.status_lock:
                 svc.active_cancels.add(cancel)
             sock = self.connection
