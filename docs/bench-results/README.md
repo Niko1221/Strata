@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 153 folders and 3 loose files, 2277 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 159 folders and 3 loose files, 2331 files in all.
 
 
 ## 2026-09
@@ -179,6 +179,12 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | Folder | What | Files |
 | --- | --- | ---: |
 | [2026-12-03-standard-rx-6800-xt-16d7720d](2026-12-03-standard-rx-6800-xt-16d7720d/) | Strata standard benchmark: AMD Radeon | 9 |
+| [2026-12-03-standard-rx-6800-xt-8ae6e176](2026-12-03-standard-rx-6800-xt-8ae6e176/) | Strata standard benchmark: AMD Radeon | 9 |
+| [2026-12-03-standard-rx-6800-xt-a6b72ea7](2026-12-03-standard-rx-6800-xt-a6b72ea7/) | Strata standard benchmark: AMD Radeon | 9 |
+| [2026-12-03-standard-rx-6800-xt-b1f44749](2026-12-03-standard-rx-6800-xt-b1f44749/) | Strata standard benchmark: AMD Radeon | 9 |
+| [2026-12-03-standard-rx-6800-xt-dcc8fff2](2026-12-03-standard-rx-6800-xt-dcc8fff2/) | Strata standard benchmark: AMD Radeon | 9 |
+| [2026-12-03-standard-rx-6800-xt-e1c88f54](2026-12-03-standard-rx-6800-xt-e1c88f54/) | Strata standard benchmark: AMD Radeon | 9 |
+| [2026-12-03-standard-rx-6800-xt-f14690af](2026-12-03-standard-rx-6800-xt-f14690af/) | Strata standard benchmark: AMD Radeon | 9 |
 
 ## Loose files
 

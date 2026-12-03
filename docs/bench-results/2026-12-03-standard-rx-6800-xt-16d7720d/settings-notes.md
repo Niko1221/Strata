@@ -46,12 +46,18 @@ What each lever was worth on this box (Swift IQ3_XXS unless stated; A-B-A with c
 
 The tuner writes `<arch>-rocblas-<version>.txt`; the switch takes the DIRECTORY, and the table is
 version-guarded (140 rows / 124 solutions here, gfx1030, rocBLAS 5.2.0.dabb6df2b9). The run folder's
-own `engine.log` proves two of the levers:
+own `engine.log` shows what the guarded loader did:
 
 ```
-prefill gemm: rocBLAS tuning enabled (140 rows, 124 with a solution, gfx1030, rocBLAS 5.2.0.dabb6df2b9)
+strata: AMD community tuning ... community rocBLAS tables for gfx1030 are loaded when the running rocBLAS is exactly 5.4.0.ad84daa81c or 5.2.0.dabb6df2b98-dirty ...
+prefill gemm: rocBLAS version mismatch: file=5.2.0.dabb6df2b98-dirty runtime=5.2.0.dabb6df2b9 (...); rocBLAS's default kernels run
 strata prefill: HIP device 0 gfx1030 - STRATA_HIP_PROMPT_F16=1: the prompt's 16-bit GEMMs run FP16 in and out
 ```
+
+The 0.1.68 local build runs rocBLAS `5.2.0.dabb6df2b9`, not the `5.2.0.dabb6df2b98-dirty` build the
+shipped 5.2.0 table was tuned on, so the guard refuses the table and the prompt GEMMs use rocBLAS's
+default kernels. The 0.1.72 release bundles rocBLAS 5.4.0, which matches its table exactly, so the
+engine comparison below includes that table difference, not the engine version alone.
 
 ## Two traps worth passing on
 
