@@ -2198,6 +2198,7 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
             v = i;
         }
     if (v == stage_buf_.size()) {
+        if (stage_blob_ == 0) return false;   // no buffer size is known: a zero-byte buffer would be a blob-sized overrun
         // Pinned, where the driver allows: a stage buffer is the source of the cache fill's cudaMemcpyAsync,
         // and a pageable source is staged through the driver's bounce buffer - an extra copy at a fraction of
         // the transfer rate, on the calling thread.  A failure falls back to pageable for this buffer.
@@ -3110,8 +3111,10 @@ bool FileExpertSource::begin_startup_unbuffered(std::string& why) {
         fail = "an unbuffered read of the first blob failed or differed from the mapping";
         for (void* d : direct_) close_direct(d);
         direct_.clear();
-        std::lock_guard<std::mutex> lk(stage_mu_);
-        stage_blob_ = 0;
+        if (role_ptr_.empty()) {   // experts.bin: the buffers were the unbuffered reads' (open_direct); the GGUF in place keeps its pool size
+            std::lock_guard<std::mutex> lk(stage_mu_);
+            stage_blob_ = 0;
+        }
     }
     std::string again;
     why = map_view(again) ? fail : fail + "; " + again;
@@ -3132,20 +3135,30 @@ bool FileExpertSource::end_startup_unbuffered(std::string& why) {
     }
     for (void* d : direct_) close_direct(d);
     direct_.clear();
-    {   // the mapped tier hands out the mapping: the startup's stage buffers go
-        std::lock_guard<std::mutex> lk(stage_mu_);
-        stage_buf_.clear();
-        stage_key_.clear();
-        stage_epoch_.clear();
-        stage_used_.clear();
-        stage_busy_.clear();
-        stage_pf_.clear();
-        stage_of_.clear();
-        stage_blob_ = 0;
-    }
+    release_startup_stage();
     file_blob_bytes_.store(startup_blob_bytes_);
     file_us_.store(startup_us_);
     return true;
+}
+
+// The stage-pool step of end_startup_unbuffered.  experts.bin: the mapped tier hands out the mapping, so the startup's stage
+// buffers go.  The GGUF in place (role_ptr_) keeps its pool: blob() assembles every expert the RAM copy lacks into a stage
+// buffer for the rest of the run, and stage_blob_ is the size of a buffer.  Zeroing it here made the next claim_stage
+// allocate a zero-byte buffer that fill_stage then copied a whole blob into (a heap overrun: the 0.1.67 Windows crash
+// after the first window starts).
+void FileExpertSource::release_startup_stage() {
+    if (!role_ptr_.empty()) return;
+    std::lock_guard<std::mutex> lk(stage_mu_);
+    if (!stage_ev_.empty()) (void) cudaDeviceSynchronize();   // the buffers' last copies end before they are freed (#1237), as close()
+    stage_free_events();
+    stage_buf_.clear();
+    stage_key_.clear();
+    stage_epoch_.clear();
+    stage_used_.clear();
+    stage_busy_.clear();
+    stage_pf_.clear();
+    stage_of_.clear();
+    stage_blob_ = 0;
 }
 
 bool FileExpertSource::map_view(std::string& why) {
@@ -5761,17 +5774,37 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     : (e >= 0 && e < d.n_expert && d.peer != nullptr && d.peer->has(d.layers, e)) ? 2 : -1;
         }
     }
+    static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+    // the GPU's copy_rows_from_mapped zeroes the rows it computed itself (dec_batch); STRATA_VERIFY_DEVICE_PLAN /
+    // STRATA_VERIFY_DEVICE_HITS's copy_or_zero_from_mapped copies every row, so there the host still zeroes them
+    static const bool device_plan = [] {
+        const char* p = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
+        const char* h = std::getenv("STRATA_VERIFY_DEVICE_HITS");
+        return (p != nullptr && std::atoi(p) != 0) || (h != nullptr && std::atoi(h) != 0);
+    }();
+    const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan);
+    bool any_cpu = false;
+    bool any_tail = false;
+    for (int64_t i = 0; i < n; ++i) {
+        if (kind[i] == -1) any_cpu = true;        // -2: skipped (STRATA_ROUTE_TAIL_SKIP), host zeroes row below
+        else if (kind[i] == -2) any_tail = true;
+    }
+    const bool can_peer_signal = (!any_cpu && !any_tail && gpu_zeroes_hits && d.remote_count == 0 && d.plan != nullptr && d.plan->want_flag > 0);
+    const uint32_t peer_want = can_peer_signal ? d.plan->want_flag : 0;
     if (d.peer != nullptr) {                 // multi-GPU: start the second GPU's share before the CPU's own work
         std::string perr;
         float* peer_out = (d.plan != nullptr && d.peer->p2p() && d.plan->hit_out_dev != nullptr && d.peer->direct_mode())
                               ? d.plan->hit_out_dev
                               : out;
-        if (!d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, peer_out)) {
+        if (!d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, peer_out, peer_want)) {
             std::fprintf(stderr, "strata: %s (layer %lld)\n", perr.c_str(), (long long) d.layers);
             d.failed = true;
             d.fail = "the peer GPU's experts could not be launched";
             d.fail_layer = d.layers;
             return;
+        }
+        if (d.plan != nullptr && d.peer->signaled_target_flag()) {
+            d.plan->peer_signals_flag = true;
         }
     }
     if (d.remote_count > 0) {
@@ -5783,18 +5816,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int64_t i = 0; i < n; ++i) if (d.remote[r]->owns(i)) kind[i] = 2;
         }
     }
-    static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
-    // the GPU's copy_rows_from_mapped zeroes the rows it computed itself (dec_batch); STRATA_VERIFY_DEVICE_PLAN /
-    // STRATA_VERIFY_DEVICE_HITS's copy_or_zero_from_mapped copies every row, so there the host still zeroes them
-    static const bool device_plan = [] {
-        const char* p = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
-        const char* h = std::getenv("STRATA_VERIFY_DEVICE_HITS");
-        return (p != nullptr && std::atoi(p) != 0) || (h != nullptr && std::atoi(h) != 0);
-    }();
-    const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan);
-    bool any_cpu = false;
-    for (int64_t i = 0; i < n; ++i)
-        if (kind[i] == -1) { any_cpu = true; break; }   // -2: skipped (STRATA_ROUTE_TAIL_SKIP), no work
     if (d.dres_check != nullptr && any_cpu) {   // STRATA_ADAPT_CHECKRES
         bool published = false;
         for (int64_t i = 0; i < n && !published; ++i)
