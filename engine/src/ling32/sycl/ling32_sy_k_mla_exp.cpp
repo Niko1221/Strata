@@ -6,7 +6,7 @@
 // hi hi + (hi lo + lo hi) / 2048 accumulated in fp32 (~2^-22 per product, like an fp32 FMA chain).  The BF16 weights are converted once to fp16 x 256 (exact) in the packed (VNNI-2) layout of the B operand.
 //
 // Structure (all kernels use 16-wide sub-groups; the matrix products are joint_matrix 8x16x16 on Battlemage / PVC, and a plain per-lane loop with the SAME tile layout everywhere else, so the logic
-// is testable on any Intel GPU; mla_exp_ok() only says yes when the XMX engines exist, unless LING32_SY_MLA_EXP=1 forces the plain loop for tests).  joint_matrix_apply is not used anywhere (the offline
+// is testable on any Intel GPU; mla_exp_ok() only says yes when the XMX engines exist, unless STRATA_L32_MLA_EXP_MODE=1 forces the plain loop for tests).  joint_matrix_apply is not used anywhere (the offline
 // compiler crashes on it in kernels of this size): accumulators are only filled, accumulated by mad and stored to shared memory; the combination of the main and the cross (lo) product and every
 // rescale happen in plain code on the stored tiles.
 //   convert  bf16 wk_b / wv_b [H][128][512] -> fp16 x 256 packed [H][256 k-pairs][128 outputs x 2]   (element (k, n) at (k >> 1) * 256 + 2 n + (k & 1))
@@ -483,7 +483,7 @@ void finalize(const float* Oacc, const float* ML, const float* gate, float* out,
     });
 }
 
-// which flavour runs here: 2 = joint_matrix (Battlemage, PVC, Lunar Lake), 1 = plain loops (any device, when forced: LING32_SY_MLA_EXP=1), 0 = not available
+// which flavour runs here: 2 = joint_matrix (Battlemage, PVC, Lunar Lake), 1 = plain loops (any device, when forced: STRATA_L32_MLA_EXP_MODE=1), 0 = not available
 int exp_mode(cudaStream_t s) {
     static int cache[64];
     static bool done[64];
@@ -492,7 +492,7 @@ int exp_mode(cudaStream_t s) {
     dev &= 63;
     if (done[dev]) return cache[dev];
     int mode = 0;
-    const char* e = std::getenv("LING32_SY_MLA_EXP");
+    const char* e = std::getenv("STRATA_L32_MLA_EXP_MODE");
     const int env = e ? std::atoi(e) : -1;   // 0 off, 1 force plain loops, else auto
 #if L32X_HAVE_JM
     namespace exo = sycl::ext::oneapi::experimental;
@@ -535,7 +535,7 @@ void mla_exp_prefill(const float* q, const float* cache, int lat_stride, const u
     }
     const int mode = exp_mode(s);
     if (mode == 0) {
-        std::fprintf(stderr, "ling32 (SYCL): the expanded MLA prefill needs XMX (or LING32_SY_MLA_EXP=1 for the plain-loop test mode)\n");
+        std::fprintf(stderr, "ling32 (SYCL): the expanded MLA prefill needs XMX (or STRATA_L32_MLA_EXP_MODE=1 for the plain-loop test mode)\n");
         std::abort();
     }
     const int NP = (N + kBM - 1) / kBM * kBM;

@@ -1,7 +1,7 @@
 // tests/ling32/ling32_sy_mla_exp_test.cpp - the expanded-form MLA prefill on SYCL (sycl/ling32_sy_k_mla_exp.cpp) against the engine's absorbed pipeline (mla_qabs + mla_attn original kernel + mla_out) on random data
 // of the real geometry (H heads, nope 128, rope 64, vhead 128, kv_lora 512, fp32 latent cache), for several (tokens, position) shapes and slab sizes.  Port of ling32_mla_exp_test.cu.
 //   ling32_sy_mla_exp_test [full] [bench]    "full": also the big cases (H = 32, 300 tokens at position 3000); "bench": times a 2048-token chunk at 16384 context against the absorbed path
-// On a device without XMX the test needs LING32_SY_MLA_EXP=1 (plain loops, slow); it skips otherwise.
+// On a device without XMX the test needs STRATA_L32_MLA_EXP_MODE=1 (plain loops, slow); it skips otherwise.
 #include "ling32_kernels.hpp"
 
 #include <algorithm>
@@ -119,7 +119,7 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "bench") bench = true;
     }
     if (!mla_exp_ok(128, 64, 128, 512)) {
-        std::printf("no XMX on this device (LING32_SY_MLA_EXP=1 forces the plain-loop mode): skipped\n");
+        std::printf("no XMX on this device (STRATA_L32_MLA_EXP_MODE=1 forces the plain-loop mode): skipped\n");
         return 0;
     }
     {
@@ -148,7 +148,7 @@ int main(int argc, char** argv) {
             std::printf("  expanded, N=%d context=%d slab %d keys (workspace %.0f MB): %.2f ms\n", N, pos0 + N, slab, eb / 1048576.0, t);
             cudaFree(ews);
         }
-        if (std::getenv("LING32_SY_MLA_EXP_ABS")) {   // the absorbed path (slow: minutes at this size)
+        if (std::getenv("STRATA_L32_MLA_EXP_ABS")) {   // the absorbed path (slow: minutes at this size)
             float* qabs = dalloc<float>(static_cast<size_t>(N) * H * R);
             float* ctx = dalloc<float>(static_cast<size_t>(N) * H * R);
             float* ref = dalloc<float>(static_cast<size_t>(N) * H * V);

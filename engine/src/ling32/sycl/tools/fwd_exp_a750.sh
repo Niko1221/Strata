@@ -1,13 +1,13 @@
 #!/bin/bash
 # L32-SY-MLA: bash engine/src/ling32/sycl/tools/fwd_exp_a750.sh  (inside a built tree, bld/): forward tests f32 / q8 / wide with the expanded-form MLA prefill ON (--mla-exp --kda-seq 4: the 12-token fixture prompt
-# takes the prefill path) next to the same runs without it, in the plain-loop mode of a device without XMX (LING32_SY_MLA_EXP=1; on a Battlemage the joint_matrix kernel runs and the variable is not needed).
+# takes the prefill path) next to the same runs without it, in the plain-loop mode of a device without XMX (STRATA_L32_MLA_EXP_MODE=1; on a Battlemage the joint_matrix kernel runs and the variable is not needed).
 set +u
 . /opt/intel/oneapi/setvars.sh >/dev/null 2>&1
 cd "$(cd "$(dirname "$0")/../../../../.." && pwd)/bld" || exit 2
 export ONEAPI_DEVICE_SELECTOR=level_zero:gpu
 ctest -R 'make_fixture|make_ref|make_wide|make_wide_ref' 2>&1 | tail -3
 ids=5,17,100,42,7,300,12,9,33,2,64,201
-export LING32_SY_MLA_EXP=${LING32_SY_MLA_EXP:-1}
+export STRATA_L32_MLA_EXP_MODE=${STRATA_L32_MLA_EXP_MODE:-1}
 run() {   # label fixture refdir extra...
   label=$1; fx=$2; rf=$3; shift 3
   echo "===== forward $label"
