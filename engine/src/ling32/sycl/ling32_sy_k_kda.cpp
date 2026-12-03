@@ -557,7 +557,7 @@ void kda_step(float* S, const float* qn, const float* kn, const float* vc, const
         const size_t need = static_cast<size_t>(nch) * H * (hd == 64 ? kda_chunk_scr_floats<64, kChunk>() : kda_chunk_scr_floats<128, kChunk>());
         if (need > scratch_floats) { std::fprintf(stderr, "ling32: KDA chunk scratch too small\n"); std::abort(); }
         static const int env_mode = std::getenv("STRATA_L32_KDA_SEQ") ? std::atoi(std::getenv("STRATA_L32_KDA_SEQ")) : -1;
-        if (g_sy_kda_seq_mode < 0) g_sy_kda_seq_mode = env_mode >= 0 ? env_mode : 8;
+        if (g_sy_kda_seq_mode < 0) g_sy_kda_seq_mode = env_mode >= 0 ? env_mode : 0;   // default 0 (the validated one-column-per-lane scan): the split scan (4 / 8) deviates from the float64 golden on long prompts (a 4096-token prompt, from position 2717 on: KL 2.7e-4, 127 positions above 1e-3), opt-in with STRATA_L32_KDA_SEQ=4 / 8 until fixed
         const int mode = g_sy_kda_seq_mode;   // 0: the one-column-per-lane scan (launch_chunk_seq), 4 / 8: the scan split over the value columns with 4 / 8 key-row groups (launch_chunk_seq2) + the norm kernel
         if (hd == 128) {
             launch_chunk_pre<128, kChunk>(qn, kn, f_raw, fs, beta_raw, A_log, dt_bias, lower_bound, N, H, scratch, s);

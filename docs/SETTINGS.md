@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (470)
+## Switches you can turn on (471)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -276,6 +276,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_KV_HOST_REGISTER` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_KV_PREFETCH` | number | NVIDIA and AMD, Intel Arc | [KV_PREFETCH.md](KV_PREFETCH.md), [README.md](bench-results/README.md), [README.md](bench-results/2026-10-06-community-rtx4090-opt-ins/README.md) |
 | `STRATA_KV_ROT` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [SPLIT_SERVE.md](SPLIT_SERVE.md) |
+| `STRATA_L32_KDA_SEQ` | number | Intel Arc | - |
 | `STRATA_L32_MTP_ONLINE` | on / off | NVIDIA and AMD | - |
 | `STRATA_L32_SEGMENTED` | on / off | NVIDIA and AMD | - |
 | `STRATA_L3_PF` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
@@ -487,7 +488,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (188)
+## Switches that go back to earlier behaviour (187)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -589,7 +590,6 @@ version made it the default.
 | `STRATA_L32_BIGSLOTS` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_L32_BUFFERED` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_L32_GATE_ROWS` | on / off | NVIDIA and AMD | - | - |
-| `STRATA_L32_KDA_SEQ` | number | Intel Arc | - | - |
 | `STRATA_L32_LAZY_KV` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_L32_MLA_EXPANDED` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_L32_MLA_EXP_MODE` | number | Intel Arc | - | - |
