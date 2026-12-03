@@ -1837,7 +1837,8 @@ class Strata:
             notes.append("AMD (experimental): pictures are on; the reader runs on the CPU under 24 GB of VRAM and on the GPU from 24 GB")
         if backend == "sycl":
             from strata_control import intel_app
-            notes.append(intel_app.NO_DOWNLOAD)
+            if not intel_app.can_download(fam, model, families.get(fam)):          # Ling, Inkling and the gated Qwen packs download; the rest stay on "use your own files"
+                notes.append(intel_app.NO_DOWNLOAD)
         cmd = (("START-HERE.bat --setup" if WIN else "./setup.sh --setup") +
                f" --yes --family {fam} --model {model} --context {ctx}" + (f" --backend {backend}" if backend in ("hip", "sycl") else ""))
         return {"family": fam, "model": model, "title": families[fam]["title"] + " " + model, "context": ctx,
@@ -3006,7 +3007,7 @@ class Tools:
         have_dir = target / "models" / tag
         ready_dir = ready_pack_dir(target, md)                 # a ready-made pack (NVFP4): setup keeps it under <owner>--<repo>, not under the family tag (#4892)
         # An Intel Arc (Linux, the SYCL engine): setup.py's `--backend sycl` in its CONTROL mode prepares the model's files and writes the run config, as the
-        # Terminal does (strata_control/intel_app.py); it downloads nothing. NVIDIA and AMD never come here.
+        # Terminal does (strata_control/intel_app.py); it downloads the files that are not there when intel_app.can_download says so (the gated Qwen packs). NVIDIA and AMD never come here.
         arc = backend == "sycl" or (backend in (None, "auto") and any(g.get("vendor") == "intel" for g in hw.get("gpus", [])))
         if arc:
             from strata_control import intel_app
@@ -3021,7 +3022,7 @@ class Tools:
             backend = "sycl"
             if not md.get("hy4") and not md.get("inkling") and not md.get("ling32"):
                 vision = "no"                  # pictures stay off on an Arc for GGUF families (strata_cli/launch/adopt.py)
-                if not gguf_dir and not intel_app.model_files_in(have_dir, family, families[family]):
+                if not gguf_dir and not intel_app.model_files_in(have_dir, family, families[family]) and not intel_app.can_download(family, model, families[family]):
                     raise ToolError(intel_app.NO_DOWNLOAD)
         if md.get("hy4") and md.get("gguf"):                    # AngelSlim's GGUF build: both shards and the picture reader in <models>/hy4-flash; a folder of the person's own files downloads nothing
             from strata_control import hy4_gguf

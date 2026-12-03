@@ -9597,6 +9597,32 @@ def _select_sycl_cards(a, cards: list[dict]) -> list[dict]:
     return list(cards[:1])
 
 
+INTEL_GGUF_MIN_RAM_GB = 24            # an Arc run of a Qwen size keeps about 20 GB of the PC's RAM busy (QFN-B70, the B70 box with 32 GB: 20 GB free at the lowest with IQ3_S): said, not refused
+
+
+def intel_download_gguf(a, family: str, fam: dict, model: str, model_dir: Path) -> list:
+    """The files of a GGUF model for an Intel Arc card are not on the computer: check the disk (what is still missing plus the pack and a margin) and the RAM (said, not refused), then download them the way an
+    NVIDIA / AMD install does (fetch_gguf_shards: the pinned sources, SHA-256 and finish marks, resumable).  Returns the shards (intel_app.model_files_in), [] when they are still not there."""
+    from strata_control import intel_app
+    if getattr(a, "models_dir", None) is None:
+        a.models_dir = str(model_dir.parent)
+    shards = [model_dir / model_file(fam, model, i) for i in range(1, model_shards(fam, model) + 1)]
+    model_dir.mkdir(parents=True, exist_ok=True)
+    on_disk = sum(f.stat().st_size for s in shards for f in (s, s.with_name(s.name + ".part")) if f.is_file()) / 1e9       # a download that resumes needs room only for what is still missing
+    to_fetch = max(MODELS[model]["download_gb"] - on_disk, 0.0)
+    pack_dir = model_dir.parent.parent / "packs" / run_tag(a, family, fam, model).lower()
+    problem = disk_room_problem(model_dir, pack_dir, to_fetch + 8, 0.0, (f" ({on_disk:.0f} GB of the model is already there)" if on_disk >= 1 else ""))      # 8 GB: the pack and working room
+    if problem:
+        fail(*problem, kind="no_space", path=str(model_dir), free_bytes=int(free_gb(model_dir) * 1e9), needed_bytes=int((to_fetch + 8) * 1e9))
+    ram = ram_gb()
+    if ram and ram < INTEL_GGUF_MIN_RAM_GB:
+        warn(f"this computer has {ram:.0f} GB of RAM: a {model} run on an Intel Arc card keeps about 20 GB of it busy, so it may run slowly or not start")
+    step(2, f"downloading {fam['title']} {model} ({to_fetch:.0f} GB)")
+    fetch_gguf_shards(a, family, fam, model, shards, model_dir)
+    check_shards(shards)
+    return intel_app.model_files_in(model_dir, family, fam)
+
+
 def intel_control_setup(a) -> int:
     """`--backend sycl` in the app's CONTROL mode (tools/strata_mcp.py passes it for an Intel Arc PC): what the Terminal does for an Arc
     (strata_cli/launch/runner.py adopt_prepared_files): the pack from the model's GGUF files (`--prepare-pack`'s step), then the run config
@@ -9610,7 +9636,7 @@ def intel_control_setup(a) -> int:
     family = a.family or "qwen"
     kind = "inkling" if family in INKLING_FAMILIES else "hy4" if family in HY4_FAMILIES else "qwen"
     if not intel_app.route_here(kind, model=a.model if kind == "qwen" else None, family=family if kind == "qwen" else None):
-        fail("this model has no Intel Arc engine for this computer yet", "Linux runs every Intel route; Windows runs Ling-3.2-Air and Inkling-2-Mini; there is no Mac Intel engine")
+        fail("this model has no Intel Arc engine for this computer yet", "Linux runs every Intel route; Windows runs Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next Coder IQ1_M, IQ2_XS and IQ3_S sizes; there is no Mac Intel engine")
     if family in HY4_FAMILIES or family in INKLING_FAMILIES:
         cards = intel_app.arc_cards()
         if not cards:
@@ -9639,6 +9665,8 @@ def intel_control_setup(a) -> int:
     if model_dir.is_file():
         model_dir = model_dir.parent
     shards = intel_app.model_files_in(model_dir, family, fam)
+    if not shards and not a.gguf_dir and intel_app.can_download(family, model, fam):
+        shards = intel_download_gguf(a, family, fam, model, model_dir)
     if not shards:
         fail(intel_app.NO_DOWNLOAD)
     ok(f"model files: {model_dir} ({len(shards)} file{'s' if len(shards) != 1 else ''})")
@@ -12493,6 +12521,39 @@ def mac_ling32_setup(a) -> int:
     return install_ling32_air(a, a.family or ling32_family.FAMILY, gpu, False, False, None, False, a.port or 8080, ram, None)
 
 
+def fetch_gguf_shards(a, family: str, fam: dict, model: str, shards: list, models_dir: Path) -> None:
+    """Step 5 of an install of a GGUF model (Qwen, Swift, Coder, Gyro, Unsloth): download the shards that are not on the disk yet, each into `shards`' own place, with the finish mark of a
+    download that completed (done() / mark()), from the pinned sources (Hugging Face at the pinned revision, or ModelScope with its own hashes); the original's shard 2, the same file for all its
+    sizes and the Coder, is linked from a size that is already here.  Used by main() (NVIDIA / AMD) and by intel_control_setup() (an Intel Arc card).  `a.models_dir` is the folder of the sizes."""
+    missing = [s.name for s in shards if not (s.exists() and done(s))]
+    if missing:                                    # #495: files downloaded by hand go here, or --gguf-dir
+        say(f"  The model files go in {models_dir}")
+        say(f"  Files you already have: put them here with their original names ({', '.join(missing)}), or use "
+            "--gguf-dir <their folder>.")
+        if model_source() == "modelscope":
+            say(f"  Downloading from ModelScope ({ms_endpoint()}); --source huggingface downloads from Hugging Face")
+            warn("ModelScope serves the repositories' current files, not the pinned revisions: each file is checked "
+                 "against the SHA-256 ModelScope itself publishes (self-attested); the MTP tensors against the "
+                 "pinned checkpoint's own hashes")
+        elif hf_endpoint() != HF_DEFAULT:
+            say(f"  Downloading from {hf_endpoint()} (HF_ENDPOINT)")
+    for s in shards:
+        if s.exists() and done(s):
+            ok(f"{s.name} already downloaded")
+            continue
+        # the original's shard 2 is the same file for all its sizes and the Coder: reuse one that is already here
+        other = [p for p in Path(a.models_dir).glob("*/Qwen3.8-Flash-Next-GSQ-RCO-*-00002-of-00002.gguf") if done(p)]
+        if family in ("qwen", "coder") and s.name.endswith("00002-of-00002.gguf") and other and not s.exists():
+            try:
+                os.link(other[0], s)
+                mark(s)
+                ok(f"{s.name} shared with {other[0].parent.name} (identical file)")
+                continue
+            except OSError:
+                pass
+        download(model_hf(fam, model) + s.name, s)
+
+
 def main() -> int:
     try:                                               # the engine programs setup runs start no debugger on a user's machine (strata_control/childenv.py)
         from strata_control.childenv import quiet_crash_env
@@ -13514,33 +13575,7 @@ def main() -> int:
             warn("these packs are on Hugging Face only: downloading them from " + hf_endpoint())
         ready_fetch(model, models_dir)
     elif not a.gguf_dir:
-        missing = [s.name for s in shards if not (s.exists() and done(s))]
-        if missing:                                    # #495: files downloaded by hand go here, or --gguf-dir
-            say(f"  The model files go in {models_dir}")
-            say(f"  Files you already have: put them here with their original names ({', '.join(missing)}), or use "
-                "--gguf-dir <their folder>.")
-            if model_source() == "modelscope":
-                say(f"  Downloading from ModelScope ({ms_endpoint()}); --source huggingface downloads from Hugging Face")
-                warn("ModelScope serves the repositories' current files, not the pinned revisions: each file is checked "
-                     "against the SHA-256 ModelScope itself publishes (self-attested); the MTP tensors against the "
-                     "pinned checkpoint's own hashes")
-            elif hf_endpoint() != HF_DEFAULT:
-                say(f"  Downloading from {hf_endpoint()} (HF_ENDPOINT)")
-        for s in shards:
-            if s.exists() and done(s):
-                ok(f"{s.name} already downloaded")
-                continue
-            # the original's shard 2 is the same file for all its sizes and the Coder: reuse one that is already here
-            other = [p for p in Path(a.models_dir).glob("*/Qwen3.8-Flash-Next-GSQ-RCO-*-00002-of-00002.gguf") if done(p)]
-            if family in ("qwen", "coder") and s.name.endswith("00002-of-00002.gguf") and other and not s.exists():
-                try:
-                    os.link(other[0], s)
-                    mark(s)
-                    ok(f"{s.name} shared with {other[0].parent.name} (identical file)")
-                    continue
-                except OSError:
-                    pass
-            download(model_hf(fam, model) + s.name, s)
+        fetch_gguf_shards(a, family, fam, model, shards, models_dir)
     if not ready:
         check_shards(shards)
     for s in ([] if ready else shards):                # the Unsloth files: pinned sizes and SHA-256

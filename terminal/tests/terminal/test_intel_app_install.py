@@ -148,11 +148,14 @@ class WindowsIntel(unittest.TestCase):
 
 
 class Recommendation(unittest.TestCase):
-    def test_an_arc_is_a_sycl_pc_and_says_there_is_no_download(self):
+    def test_an_arc_is_a_sycl_pc_and_says_there_is_no_download_only_where_there_is_none(self):
         s = M.Strata(ROOT)
         rec = s.recommend({"ram_gb": 64.0, "gpus": [dict(A750)], "engine_vendor": "intel", "cpu": {"avx2": True}})
         self.assertEqual(rec["backend"], "sycl")
-        self.assertIn(intel_app.NO_DOWNLOAD, rec["notes"])
+        self.assertNotIn(intel_app.NO_DOWNLOAD, rec["notes"])                  # Linux: the Qwen sizes download (setup.py fetch_gguf_shards), so nothing says "can't download"
+        with mock.patch.object(intel_app, "can_download", lambda *a, **k: False):
+            rec = s.recommend({"ram_gb": 64.0, "gpus": [dict(A750)], "engine_vendor": "intel", "cpu": {"avx2": True}})
+        self.assertIn(intel_app.NO_DOWNLOAD, rec["notes"])                     # a model that does not (a pack not gated on a Windows Arc, a feed model): the block stays, with its words
         self.assertTrue(rec["setup_command"].endswith(" --backend sycl"))
 
     def test_nvidia_and_amd_recommendations_are_unchanged(self):
@@ -207,9 +210,11 @@ class InstallPlan(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             data = Path(t) / "Strata-data"
             data.mkdir()
-            with self.assertRaises(M.ToolError) as raised:
+            with mock.patch.object(intel_app, "can_download", lambda *a, **k: False), self.assertRaises(M.ToolError) as raised:     # not downloadable: the block, with its words
                 self.plan([A750], data_dir=str(data))
             self.assertEqual(str(raised.exception), intel_app.NO_DOWNLOAD)
+            plan, args = self.plan([A750], data_dir=str(data))                  # downloadable (Linux, every Qwen size): the install goes on and setup downloads
+            self.assertEqual(args[-2:], ["--backend", "sycl"])
             shards(data / "models" / "Q2_0")                                   # the files are where the Terminal looks (<data>/models/<tag>)
             plan, args = self.plan([A750], data_dir=str(data))
         self.assertEqual(args[-2:], ["--backend", "sycl"])
