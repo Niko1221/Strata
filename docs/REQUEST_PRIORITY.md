@@ -12,7 +12,8 @@ Two settings change this. Both are off by default; with both unset nothing chang
 | `STRATA_PREEMPT=1` | Needs the one above. A request that is decoding pauses when a request of **higher** priority is waiting. That request runs; then the paused one goes on where it stopped, in the same response. |
 | `STRATA_PREEMPT_MAX_PAUSES=N` | How often one request can be paused (default 3, 0 = never). After that it runs to its end, so background work is never starved. |
 
-They are environment variables of the server process, read when it starts.
+They are environment variables of the server process, read when it starts. A config file's `"env"` does not set them:
+that block only reaches the engine process.
 
 ## Giving a request a priority
 
