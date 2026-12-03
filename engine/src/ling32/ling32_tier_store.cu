@@ -4,6 +4,7 @@
 #include "strata/core/dma_batch.hpp"
 #include "strata/platform/direct_file.hpp"
 #include "ling32_cpu_expert.hpp"
+#include "ling32_trace.hpp"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -277,9 +278,12 @@ struct ExpertStore::Impl {
         if (!df.open(f.path(), err)) return false;
         if (!cu(cudaStreamCreateWithFlags(&pf, cudaStreamNonBlocking), "stream", err)) return false;
         // memory
+        l32::trace("tier store: start; cudaMalloc hot prefix %.2f GiB", vp / 1073741824.0);
         if (vp && !cu(cudaMalloc(reinterpret_cast<void**>(&vram), vp), "cudaMalloc (hot prefix)", err)) return false;
+        l32::trace("tier store: hot prefix allocated");
         gpu_alloc += vp;
         if (plan.dyn_slots > 0) {
+            l32::trace("tier store: cudaMalloc dynamic slots (%d slots)", plan.dyn_slots);
             const int nbig = plan.dyn_big > 0 && plan.dyn_big < plan.dyn_slots && plan.slot_small > 0 ? plan.dyn_big : 0;
             n_small = plan.dyn_slots - nbig;
             slot_small = nbig ? plan.slot_small : slot_bytes;
@@ -294,6 +298,7 @@ struct ExpertStore::Impl {
                 if (!cu(cudaMalloc(reinterpret_cast<void**>(&dynb_big), static_cast<size_t>(nbig) * slot_bytes), "cudaMalloc (big dynamic slots)", err)) return false;
                 gpu_alloc += static_cast<uint64_t>(nbig) * slot_bytes;
             }
+            l32::trace("tier store: dynamic slots allocated (%.2f GiB on the card in all)", gpu_alloc / 1073741824.0);
             dyn.assign(static_cast<size_t>(plan.dyn_slots), Dyn{});
             for (auto& d : dyn) if (!cu(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming), "event", err)) return false;
         }
@@ -338,11 +343,14 @@ struct ExpertStore::Impl {
                 return false;
             }
             const double tw0 = now_s();
+            l32::trace("tier store: VirtualAlloc warm prefix %.2f GiB", rp / 1073741824.0);
             host = static_cast<uint8_t*>(VirtualAlloc(nullptr, rp, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
             if (!host) { err = "tier store: VirtualAlloc failed for the warm prefix"; return false; }
             host_registered = true;
+            l32::trace("tier store: cudaHostRegister warm prefix %.2f GiB", rp / 1073741824.0);
             // ONE registration of the whole range: a DMA copy of a slab that straddles two separate registrations fails with "invalid argument"
             if (!cu(cudaHostRegister(host, rp, cudaHostRegisterPortable), "cudaHostRegister (warm prefix in RAM)", err)) return false;
+            l32::trace("tier store: warm prefix registered");
             {   // the address the GPU uses for this range (kind 2: slabs read in place)
                 void* dp = nullptr;
                 host_dev = cudaHostGetDevicePointer(&dp, host, 0) == cudaSuccess && dp ? static_cast<uint8_t*>(dp) : host;
@@ -615,7 +623,9 @@ struct ExpertStore::Impl {
         const uint64_t limit_mib = [] { const char* e = std::getenv("STRATA_L32_PIN_LIMIT_MIB"); return e ? static_cast<uint64_t>(std::max(0, std::atoi(e))) : 0ull; }();
         const uint64_t min_pin = (force_fail || limit_mib) ? (1ull << 20) : kGiBh;
         void* p = nullptr;
+        l32::trace("tier store: cudaHostAlloc %.2f GiB for %s", bytes / double(kGiBh), what);
         const cudaError_t e = force_fail ? cudaErrorMemoryAllocation : cudaHostAlloc(&p, static_cast<size_t>(bytes), cudaHostAllocPortable);
+        l32::trace("tier store: cudaHostAlloc for %s %s", what, e == cudaSuccess ? "succeeded" : "refused");
         if (e == cudaSuccess) { pinned = bytes; pageable = false; return static_cast<uint8_t*>(p); }
         (void)cudaGetLastError();
         const std::string why = cudaGetErrorString(e);
@@ -641,7 +651,8 @@ struct ExpertStore::Impl {
             }
             if (c < min_pin) break;
             const bool refused = limit_mib && c > (limit_mib << 20);
-            if (!refused && cudaHostRegister(p, static_cast<size_t>(c), cudaHostRegisterPortable) == cudaSuccess) { pinned = c; break; }
+            l32::trace("tier store: cudaHostRegister %.2f GiB of %s (try %d)", c / double(kGiBh), what, tries + 1);
+            if (!refused && cudaHostRegister(p, static_cast<size_t>(c), cudaHostRegisterPortable) == cudaSuccess) { pinned = c; l32::trace("tier store: registered"); break; }
             (void)cudaGetLastError();
             cand = c - std::max<uint64_t>(c / 8, min_pin / 4);
         }

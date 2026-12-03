@@ -19,6 +19,7 @@
 #ifdef LING32_HAVE_CUDA
 #include "ling32_engine.hpp"
 #include "ling32_tier_store.hpp"
+#include "ling32_trace.hpp"
 #include "ling32_serve.hpp"
 #include "ling32_vision_run.hpp"
 #ifdef _WIN32
@@ -659,7 +660,11 @@ double measure_h2d_gbps(int device) {
     cudaStream_t st = nullptr;
     cudaEvent_t e0 = nullptr, e1 = nullptr;
     double med = 0.0;
-    if (cudaMallocHost(&h, n) == cudaSuccess && cudaMalloc(&d, n) == cudaSuccess && cudaStreamCreate(&st) == cudaSuccess && cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
+    l32::trace("h2d probe: cudaMallocHost %zu MiB", n >> 20);
+    const bool probe_host_ok = cudaMallocHost(&h, n) == cudaSuccess;
+    l32::trace("h2d probe: cudaMallocHost %s; cudaMalloc %zu MiB", probe_host_ok ? "ok" : "failed", n >> 20);
+    if (probe_host_ok && cudaMalloc(&d, n) == cudaSuccess && cudaStreamCreate(&st) == cudaSuccess && cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
+        l32::trace("h2d probe: memset and copies");
         std::memset(h, 1, n);
         cudaMemcpyAsync(d, h, n, cudaMemcpyHostToDevice, st);
         cudaStreamSynchronize(st);
@@ -727,7 +732,9 @@ int cmd_run(const RunOpts& o_in) {
         uint64_t plan_vram = fr, plan_ram = host_ram_available(), win_ram_budget = 0;
         if (win_igpu && o.tier != "vram") {
             constexpr uint64_t kGiBu = 1ull << 30;
+            l32::trace("main: probing the GPU allocation cap");
             const uint64_t cap = probe_gpu_alloc_cap(o.device);
+            l32::trace("main: allocation cap %.1f GiB", cap / 1073741824.0);
             const uint64_t reserve = 4 * kGiBu;   // the engine's buffers beyond the planner's own "fixed" figure; hipMalloc blocks instead of failing when the pool is full
             const uint64_t floor_ram = 8 * kGiBu + kGiBu * 3 / 2;   // 8 GiB of Windows RAM stay free (+ the ring, staging and the process itself)
             plan_vram = std::min<uint64_t>(fr, cap > reserve ? cap - reserve : 0);
@@ -806,6 +813,7 @@ int cmd_run(const RunOpts& o_in) {
             std::printf("tier store: host-to-device link moved %.1f GB/s (pinned 256 MiB copies, median of 3)\n", h2d_gbps);
         }
     }
+    l32::trace("main: plan done, loading the model (%s)", tiered ? "tiered" : "tier A");
     GpuModel M;
     LoadOptions lo;
     lo.load_lookahead = o.lookahead || o.coverage || (tiered && plan.prefetch);
@@ -819,6 +827,7 @@ int cmd_run(const RunOpts& o_in) {
     if (!o.vis.file.empty() && (o.vis.backend == "gpu" || (o.vis.backend == "auto" && vision_default_backend(vision_gpu_total_bytes(o.device))[0] == 'g')))
         lo.reserve_bytes += 1600ull << 20;   // the GPU picture encoder: ~830 MiB of weights plus the activations of one picture
     const double t0 = now_s();
+    l32::trace("main: M.load starts (load_experts=%d)", lo.load_experts ? 1 : 0);
     if (!M.load(f, lo, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     std::printf("%s\n", M.report().c_str());
     {   // the sidecar's experts become slots of the pool (pinned RAM -> card on demand) when the plan is a pool plan; otherwise they stay a resident block
