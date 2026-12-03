@@ -64,6 +64,21 @@ host memory that both cards read and write with ordinary loads and stores. No pe
 fails if one appears in `engine/src/split`, and `tools/packaging/build_split_cuda.sh` fails if the built engine can call one. The IOMMU and BAR1 start
 checks are removed because the path they protect no longer exists.
 
+## NVIDIA Turing compute paths
+
+For two SM75 cards on Linux, configure the CUDA build with `-DSTRATA_BUILD_SPLIT=ON -DSTRATA_SPLIT_CARDS=2 -DSTRATA_SPLIT_ARCH=75 -DSTRATA_SPLIT_SM75_COMPUTE=ON`.
+Start the engine explicitly with `--split-engine on`. The compute option enables IQ2_XXS and IQ2_XS expert blocks and uses a 16-column state tile for the chunked GDN prompt scan.
+The following switches are off by default. They can be tested separately on the same model and prompt.
+
+| Runtime switch | What it selects |
+| --- | --- |
+| `FNX_NATIVE_Q2_0=1` | Read routed Q2_0 down projections directly from their 64-value blocks. Shared expert matrices still use the dense Q8_0 layout. |
+| `FNX_ATTN_WARPS=1` | Use the warp attention kernel for single-lane decode windows of up to 16 tokens. |
+| `FNX_TC_GU=1` | Fuse routed IQ gate/up and shared-expert down for eligible multi-token decode windows. |
+| `FNX_TC_DOWN=1` | Use integer Tensor Cores for eligible Q2_0 and IQ4_NL down projections. |
+
+The expert dispatchers use the ordinary kernels when the weights or window do not meet those conditions. The numerical tests for these paths ran on two NVLink-connected 22 GiB RTX 2080 Ti cards.
+
 ## AMD (Radeon AI PRO R9700, gfx1201)
 
 The same sources build for HIP (`-DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1201`, `tools/packaging/build_split_hip.sh`): gfx12 WMMA tiles, wave32, the HIP runtime through the tree's
