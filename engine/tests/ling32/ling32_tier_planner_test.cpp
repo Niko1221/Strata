@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
         p = plan_tier(hw, rq, rt, sz);
         std::printf("%s\n", p.describe().c_str());
         // the default for cards up to 30 GiB is the pool layout: no static prefix, every card byte for experts is a slot
-        CHECK(p.ok && p.mode == TierMode::B && p.lookahead_k == 4 && p.pool_mode && p.vram_ranks == 0 && p.dyn_slots > 1000);
+        CHECK(p.ok && p.mode == TierMode::B && p.lookahead_k == 2 && p.pool_mode && p.vram_ranks == 0 && p.dyn_slots > 1000);
         CHECK(p.vram_prefix_bytes == 0 && p.ram_prefix_bytes == rt.total && p.ssd_bytes == 0 && p.ring_slots == 0);
         CHECK(p.vram_total_planned <= p.vram_budget);
         // the old layout (hot prefix + a small pool) is --tier-pool off
