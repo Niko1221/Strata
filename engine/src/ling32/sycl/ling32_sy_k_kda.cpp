@@ -187,6 +187,7 @@ void launch_step(float* S, const float* qn, const float* kn, const float* vc, co
 // The state-independent part of a chunk (cumulative gate G, the A / Aq matrices, k e^G, q e^G, k e^(Gl - G), beta, e^Gl) is computed by one work-group per (head, chunk) into a scratch buffer; a second
 // kernel walks the chunks of a head in order (U, outputs, state update).  Port of kda_chunk_pre_kernel / kda_chunk_seq_kernel (CH = 8), same expressions and summation order.
 constexpr int kChunk = 8;
+using float4 = sycl::float4;
 template <int HD, int CH>
 constexpr size_t kda_chunk_scr_floats() { return 3ull * CH * HD + 2ull * CH * CH + CH + HD; }
 
@@ -359,12 +360,162 @@ void launch_chunk_seq(float* S, const float* vc, const float* g_raw, int gs, con
     });
 }
 
+// ---------------------------------------------------------------------------------------------- the chunk scan split over the value columns (launch_chunk_seq2)
+// The delta-rule state update is independent per value column v given the state-independent chunk tiles of launch_chunk_pre, so the serial scan of a head runs as HD / 32 work-groups (one per 32 value columns),
+// each with G sub-groups: sub-group g owns the key rows d in [g HD / G, (g + 1) HD / G) of the state of its 32 columns (HD / G floats per lane, registers), lanes are the columns.  Per chunk: the partial sums over
+// d of kE s (for U) and qE s (for the output) are exchanged through shared memory, every sub-group then computes U (8 steps) and the output row of its column redundantly, and updates its rows of the state.
+// The gated RMS norm of the output needs a whole row (all columns): the scan writes the raw output O into out, launch_chunk_norm normalises it in place.  The chunk tiles of the next chunk are loaded into
+// registers before the compute of the current one and stored into the other shared-memory buffer after it (two barriers per chunk).  The summation order over d differs from launch_chunk_seq (partial sums per
+// key-row group), the result is the same function in fp32 (the forward and kernel tests compare against the reference).
+template <int HD, int CH, int G>
+void launch_chunk_seq2(float* S, const float* vc, float* out, int N, int H, const float* scr, cudaStream_t st) {
+    constexpr int VT = 32, NVT = HD / VT, NT = VT * G, DPT = HD / G, FL = static_cast<int>(kda_chunk_scr_floats<HD, CH>());
+    constexpr int TAIL = 2 * CH * CH + CH + HD;                 // A, Aq, b, eGl: contiguous in the scratch
+    constexpr int BUF = 3 * CH * HD + TAIL + CH * VT;           // kE, qE, k, A, Aq, b, eGl, vc of one chunk
+    constexpr int NKQ4 = 3 * CH * HD / 4, PKQ = (NKQ4 + NT - 1) / NT, TAIL4 = TAIL / 4, PVC = (CH * VT + NT - 1) / NT;
+    static_assert(TAIL % 4 == 0 && FL % 4 == 0 && HD % (4 * G) == 0, "KDA chunk scan: tile sizes must be multiples of 4");
+    const size_t smem = (2ull * BUF + static_cast<size_t>(G) * 16 * VT) * sizeof(float);
+    sy::launch(st, H * NVT, NT, smem, [=](sy::Blk b, char* smemp) {
+        float* buf0 = reinterpret_cast<float*>(smemp);
+        float* buf1 = buf0 + BUF;
+        float* part = buf1 + BUF;                                // [G][16][VT]: partial sums of kE s (0..7) and qE s (8..15)
+        const int h = b.bid() % H, vt = b.bid() / H, tid = b.tid(), g = tid >> 5, lane = tid & 31, C = H * HD;
+        const int v = vt * VT + lane;
+        float s[DPT];
+        float* Sh = S + static_cast<size_t>(h) * HD * HD;
+        for (int j = 0; j < DPT; ++j) s[j] = Sh[static_cast<size_t>(g * DPT + j) * HD + v];
+        const int nch = (N + CH - 1) / CH;
+
+        // chunk tiles -> registers (kq: kE, qE, k as float4; tail: A, Aq, b, eGl; vcr: the 32 value columns of this work-group)
+        float4 kq[PKQ], tl;
+        float vcr[PVC];
+        auto fetch = [&](int ci) {
+            const float* src = scr + (static_cast<size_t>(ci) * H + h) * FL;
+            const int s0 = ci * CH, c = sycl::min(CH, N - s0);
+            for (int i = 0; i < PKQ; ++i) {
+                const int u = tid + i * NT;
+                if (u < NKQ4) kq[i] = *reinterpret_cast<const float4*>(src + 4 * u);
+            }
+            if (tid < TAIL4) tl = *reinterpret_cast<const float4*>(src + 3 * CH * HD + 4 * tid);
+            for (int i = 0; i < PVC; ++i) {
+                const int u = tid + i * NT, t = u / VT, l = u % VT;
+                vcr[i] = (u < CH * VT && t < c) ? vc[static_cast<size_t>(s0 + t) * C + h * HD + vt * VT + l] : 0.0f;
+            }
+        };
+        auto stash = [&](float* dst) {
+            for (int i = 0; i < PKQ; ++i) {
+                const int u = tid + i * NT;
+                if (u < NKQ4) *reinterpret_cast<float4*>(dst + 4 * u) = kq[i];
+            }
+            if (tid < TAIL4) *reinterpret_cast<float4*>(dst + 3 * CH * HD + 4 * tid) = tl;
+            for (int i = 0; i < PVC; ++i) {
+                const int u = tid + i * NT;
+                if (u < CH * VT) dst[3 * CH * HD + TAIL + u] = vcr[i];
+            }
+        };
+        fetch(0);
+        stash(buf0);
+        b.sync();
+        for (int ci = 0; ci < nch; ++ci) {
+            const float* cb = (ci & 1) ? buf1 : buf0;
+            const int s0 = ci * CH, c = sycl::min(CH, N - s0);
+            if (ci + 1 < nch) fetch(ci + 1);
+            const float* kEb = cb;
+            const float* qEb = cb + CH * HD;
+            const float* kb = cb + 2 * CH * HD;
+            const float* Ab = cb + 3 * CH * HD;
+            const float* Aqb = Ab + CH * CH;
+            const float* bb = Aqb + CH * CH;
+            const float* eGlb = bb + CH;
+            const float* vcb = cb + 3 * CH * HD + TAIL;
+            // partial sums over the key rows of this sub-group (rows t >= c hold stale tiles: never used)
+            float accd[CH], O[CH];
+            for (int t = 0; t < CH; ++t) { accd[t] = 0.0f; O[t] = 0.0f; }
+            for (int j4 = 0; j4 < DPT / 4; ++j4) {
+                const int d0 = g * DPT + j4 * 4;
+                for (int t = 0; t < CH; ++t) {
+                    const float4 ke = *reinterpret_cast<const float4*>(kEb + t * HD + d0);
+                    const float4 qe = *reinterpret_cast<const float4*>(qEb + t * HD + d0);
+                    float a = accd[t], o = O[t];
+                    a += ke.x() * s[4 * j4]; o += qe.x() * s[4 * j4];
+                    a += ke.y() * s[4 * j4 + 1]; o += qe.y() * s[4 * j4 + 1];
+                    a += ke.z() * s[4 * j4 + 2]; o += qe.z() * s[4 * j4 + 2];
+                    a += ke.w() * s[4 * j4 + 3]; o += qe.w() * s[4 * j4 + 3];
+                    accd[t] = a;
+                    O[t] = o;
+                }
+            }
+            for (int t = 0; t < CH; ++t) {
+                part[(g * 16 + t) * VT + lane] = accd[t];
+                part[(g * 16 + CH + t) * VT + lane] = O[t];
+            }
+            b.sync();
+            for (int t = 0; t < CH; ++t) {
+                float a = part[t * VT + lane], o = part[(CH + t) * VT + lane];
+                for (int gg = 1; gg < G; ++gg) {
+                    a += part[(gg * 16 + t) * VT + lane];
+                    o += part[(gg * 16 + CH + t) * VT + lane];
+                }
+                accd[t] = a;
+                O[t] = o;
+            }
+            float U[CH];
+            for (int t = 0; t < CH; ++t) {
+                U[t] = 0.0f;
+                if (t < c) {
+                    float sub = 0.0f;
+                    for (int i = 0; i < t; ++i) sub += Ab[t * CH + i] * U[i];
+                    const float bt = bb[t];
+                    U[t] = bt * (vcb[t * VT + lane] - accd[t]) - bt * sub;
+                }
+            }
+            for (int t = 0; t < CH; ++t)
+                if (t < c) {
+                    float o = O[t];
+                    for (int i = 0; i <= t; ++i) o += Aqb[t * CH + i] * U[i];
+                    O[t] = o;
+                    if (g == 0) out[static_cast<size_t>(s0 + t) * C + h * HD + v] = o;
+                }
+            for (int j4 = 0; j4 < DPT / 4; ++j4) {
+                const int d0 = g * DPT + j4 * 4;
+                const float4 eg = *reinterpret_cast<const float4*>(eGlb + d0);
+                float a0 = eg.x() * s[4 * j4], a1 = eg.y() * s[4 * j4 + 1], a2 = eg.z() * s[4 * j4 + 2], a3 = eg.w() * s[4 * j4 + 3];
+                for (int i = 0; i < CH; ++i)
+                    if (i < c) {
+                        const float4 kv = *reinterpret_cast<const float4*>(kb + i * HD + d0);
+                        a0 += kv.x() * U[i]; a1 += kv.y() * U[i]; a2 += kv.z() * U[i]; a3 += kv.w() * U[i];
+                    }
+                s[4 * j4] = a0; s[4 * j4 + 1] = a1; s[4 * j4 + 2] = a2; s[4 * j4 + 3] = a3;
+            }
+            if (ci + 1 < nch) stash((ci & 1) ? buf0 : buf1);
+            b.sync();
+        }
+        for (int j = 0; j < DPT; ++j) Sh[static_cast<size_t>(g * DPT + j) * HD + v] = s[j];
+    });
+}
+
+// out[tok][h][v] = O r o_norm[v] sigmoid(g): the gated RMS norm over the whole row of the raw output the scan left in out (same expressions as launch_chunk_seq)
+template <int HD>
+void launch_chunk_norm(const float* g_raw, int gs, const float* o_norm, float eps, float* out, int N, int H, cudaStream_t st) {
+    sy::launch(st, N * H, HD, 40 * sizeof(float), [=](sy::Blk b, char* smemp) {
+        float* sm = reinterpret_cast<float*>(smemp);
+        const int tok = b.bid() % N, h = b.bid() / N, v = b.tid(), C = H * HD;
+        const size_t o_i = static_cast<size_t>(tok) * C + h * HD + v;
+        const float o = out[o_i];
+        const float ss = block_sum(b, o * o, sm);
+        const float r = 1.0f / sycl::sqrt(ss / static_cast<float>(HD) + eps);
+        out[o_i] = o * r * o_norm[v] * sigmoidf(g_raw[static_cast<size_t>(tok) * gs + h * HD + v]);
+    });
+}
+
 [[noreturn]] void bad_hd(int hd) {
     std::fprintf(stderr, "ling32: KDA head dim %d is not built (64, 128)\n", hd);
     std::abort();
 }
 
 }  // namespace
+
+int g_sy_kda_seq_mode = -1;   // tests / tuning: see kda_step (-1: LING32_SY_KDA_SEQ, default 8)
 
 void kda_prep(const float* proj, int ps, const float* qw, const float* kw, const float* vw, float* hist, float* qn, float* kn, float* vc, int N, int H, int hd, cudaStream_t s, float* hist_ext,
               int ext_len) {
@@ -405,9 +556,26 @@ void kda_step(float* S, const float* qn, const float* kn, const float* vc, const
         const int nch = (N + kChunk - 1) / kChunk;
         const size_t need = static_cast<size_t>(nch) * H * (hd == 64 ? kda_chunk_scr_floats<64, kChunk>() : kda_chunk_scr_floats<128, kChunk>());
         if (need > scratch_floats) { std::fprintf(stderr, "ling32: KDA chunk scratch too small\n"); std::abort(); }
-        if (hd == 128) { launch_chunk_pre<128, kChunk>(qn, kn, f_raw, fs, beta_raw, A_log, dt_bias, lower_bound, N, H, scratch, s); launch_chunk_seq<128, kChunk>(S, vc, g_raw, gs, o_norm, eps, out, N, H, scratch, s); }
-        else if (hd == 64) { launch_chunk_pre<64, kChunk>(qn, kn, f_raw, fs, beta_raw, A_log, dt_bias, lower_bound, N, H, scratch, s); launch_chunk_seq<64, kChunk>(S, vc, g_raw, gs, o_norm, eps, out, N, H, scratch, s); }
-        else bad_hd(hd);
+        static const int env_mode = std::getenv("LING32_SY_KDA_SEQ") ? std::atoi(std::getenv("LING32_SY_KDA_SEQ")) : -1;
+        if (g_sy_kda_seq_mode < 0) g_sy_kda_seq_mode = env_mode >= 0 ? env_mode : 8;
+        const int mode = g_sy_kda_seq_mode;   // 0: the one-column-per-lane scan (launch_chunk_seq), 4 / 8: the scan split over the value columns with 4 / 8 key-row groups (launch_chunk_seq2) + the norm kernel
+        if (hd == 128) {
+            launch_chunk_pre<128, kChunk>(qn, kn, f_raw, fs, beta_raw, A_log, dt_bias, lower_bound, N, H, scratch, s);
+            if (mode == 0) launch_chunk_seq<128, kChunk>(S, vc, g_raw, gs, o_norm, eps, out, N, H, scratch, s);
+            else {
+                if (mode == 4) launch_chunk_seq2<128, kChunk, 4>(S, vc, out, N, H, scratch, s);
+                else launch_chunk_seq2<128, kChunk, 8>(S, vc, out, N, H, scratch, s);
+                launch_chunk_norm<128>(g_raw, gs, o_norm, eps, out, N, H, s);
+            }
+        } else if (hd == 64) {
+            launch_chunk_pre<64, kChunk>(qn, kn, f_raw, fs, beta_raw, A_log, dt_bias, lower_bound, N, H, scratch, s);
+            if (mode == 0) launch_chunk_seq<64, kChunk>(S, vc, g_raw, gs, o_norm, eps, out, N, H, scratch, s);
+            else {
+                if (mode == 4) launch_chunk_seq2<64, kChunk, 4>(S, vc, out, N, H, scratch, s);
+                else launch_chunk_seq2<64, kChunk, 8>(S, vc, out, N, H, scratch, s);
+                launch_chunk_norm<64>(g_raw, gs, o_norm, eps, out, N, H, s);
+            }
+        } else bad_hd(hd);
         return;
     }
     if (hd == 128) launch_step<128>(S, qn, kn, vc, f_raw, fs, g_raw, gs, beta_raw, A_log, dt_bias, o_norm, lower_bound, eps, out, N, H, snap, s);

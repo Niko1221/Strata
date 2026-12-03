@@ -154,6 +154,9 @@ if(LING32_SYCL)
   add_executable(ling32_sy_mla_fd_test ${_tests_dir}/ling32_sy_mla_fd_test.cpp)   # L32-SY-MLA: flash-decoding MLA attention against the original kernel
   target_link_libraries(ling32_sy_mla_fd_test PRIVATE ling32_gpu)
   add_test(NAME ling32_sy_mla_fd_test COMMAND ling32_sy_mla_fd_test)
+  add_executable(ling32_sy_kda_test ${_tests_dir}/ling32_sy_kda_test.cpp)   # L32-SY-MLA: the chunk-parallel KDA prefill scan against the sequential recurrence, with timings
+  target_link_libraries(ling32_sy_kda_test PRIVATE ling32_gpu)
+  add_test(NAME ling32_sy_kda_test COMMAND ling32_sy_kda_test skip-big)
   add_executable(ling32_sy_bench ${_tests_dir}/ling32_sy_bench.cpp)   # decode-step kernel cost model at the real shapes (not a ctest entry)
   target_link_libraries(ling32_sy_bench PRIVATE ling32_gpu)
   set_source_files_properties(${_tests_dir}/ling32_vision_gpu_test.cu PROPERTIES LANGUAGE CXX)   # L32-SY-VISION: the GPU picture encoder against the golden set (the CUDA test, compiled as C++ against the shim; run by hand)

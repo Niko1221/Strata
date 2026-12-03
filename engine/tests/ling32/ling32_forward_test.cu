@@ -53,6 +53,7 @@ int main(int argc, char** argv) {
     bool q8 = false, tc = false, graph = false, e2e = false, trunk_only = false, lat16 = false, mla_exp = false;
     int mla_kernel = 0;     // --mla K: the MLA attention kernel (1 simt, 2 tensor cores split, 3 tensor cores fast)
     int n_layers_test = 0;  // --layers K: only the first K layers (with --trunk-only: the real file on a card too small for the experts)
+    int kda_seq = 0;        // --kda-seq K: batches of more than K tokens take the chunk-parallel KDA and the expanded MLA (the 12-token fixture prompt is below the default 16)
     for (int i = 4; i < argc; ++i) {
         q8 = q8 || std::string(argv[i]) == "--q8";
         tc = tc || std::string(argv[i]) == "--tc";
@@ -63,6 +64,7 @@ int main(int argc, char** argv) {
         mla_exp = mla_exp || std::string(argv[i]) == "--mla-exp";   // the expanded-form MLA prefill (needs the fp32 latent cache; chunks of more than kda_seq_max_n tokens)
         if (std::string(argv[i]) == "--layers" && i + 1 < argc) n_layers_test = std::atoi(argv[i + 1]);
         if (std::string(argv[i]) == "--mla" && i + 1 < argc) mla_kernel = std::atoi(argv[i + 1]);
+        if (std::string(argv[i]) == "--kda-seq" && i + 1 < argc) kda_seq = std::atoi(argv[i + 1]);
     }  // --e2e: long prompt, chunked, logits only
     const int T = static_cast<int>(ids.size());
     Ling32File f;
@@ -86,6 +88,7 @@ int main(int argc, char** argv) {
     eo.latent = lat16 ? strata::ling32::LatentFmt::F16 : strata::ling32::LatentFmt::F32;   // --lat16: the fp16 latent cache (looser tolerances)
     eo.max_tokens = 64;
     eo.mla_kernel = mla_kernel;
+    if (kda_seq > 0) { eo.kda_seq_max_n = kda_seq; eo.graph_max_n = kda_seq; }   // the expanded MLA needs N above both
     if (mla_exp) { eo.mla_expanded = true; eo.mla_prefill_kernel = 2; eo.mla_exp_slab = 64; if (eo.mla_kernel == 0) eo.mla_kernel = 2; }
     eo.lookahead = !trunk_only;
     eo.capture = true;
