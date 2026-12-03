@@ -77,13 +77,14 @@ The following switches are off by default. They can be tested separately on the 
 | `FNX_TC_GU=1` | Fuse routed IQ gate/up and shared-expert down for eligible multi-token decode windows. |
 | `FNX_TC_DOWN=1` | Use integer Tensor Cores for eligible Q2_0 and IQ4_NL down projections. |
 | `FNX_DENSE_TUNED=1` | Tune eligible dense Q8 matvecs with split activation storage. |
+| `FNX_HC_MMA=1` | Use the staged Tensor Core HC read for Flash-Next decode windows of 3â€“5 tokens. |
 
 The dense Q8 switch selects the following matrix shapes and token counts. Other shapes, segmented calls and interleaved-only activations use the reference kernels.
 
-| Rows ¡Á columns | Tokens |
+| Rows Ã— columns | Tokens |
 | --- | --- |
-| 2560 ¡Á 3072 | 1, 3, 4 |
-| 8192 ¡Á 2560 | 1, 7 |
+| 2560 Ã— 3072 | 1, 3, 4 |
+| 8192 Ã— 2560 | 1, 7 |
 
 With `-DSTRATA_BUILD_TESTS=ON`, build `split_sm75_dense_test` and run `ctest --test-dir <build> -R '^split_sm75_dense_'`. Both switch settings run the same CPU oracle on each visible SM75 card and check that padded output remains untouched.
 
