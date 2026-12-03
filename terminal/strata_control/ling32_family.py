@@ -75,11 +75,12 @@ VISION_DEVICES = ("auto", "cpu", "gpu")
 #: the placeholder tokens the template writes for a picture: <|vision_start|> 157158, <|image_pad|> 157157, <|vision_end|> 157159.  The prompt holds ONE pad per picture; the engine reads
 #: the file, resizes it, encodes it and expands the pad to its embeddings (and puts the newline after <|vision_end|> that the model's processor adds).
 IMAGE_PAD_ID, VISION_START_ID, VISION_END_ID = 157157, 157158, 157159
-BACKENDS = ("cuda", "hip", "metal")   # engine backends that exist: NVIDIA, AMD (HIP, Windows and Linux), Apple (Metal); no Intel (SYCL) engine yet
-#: THE Intel switch: False until L32-SYCL's engine package is in the feed.  False: an Intel PC gets "no Intel engine yet" (setup and launcher).  True: Intel is a normal backend of the
-#: family (setup installs the `ling32` engine component of backend `sycl`, the launcher says nothing against it).  The program's flags are ENGINE_FLAGS["sycl"] / MTP_ENGINE_FLAGS["sycl"] (to be
-#: confirmed by L32-SYCL).  The release switch of the model itself is a different word: data/ling32-sources.json "released".
-SYCL_ENGINE_SHIPPED = False
+BACKENDS = ("cuda", "hip", "metal", "sycl")   # engine backends that exist: NVIDIA, AMD (HIP, Windows and Linux), Apple (Metal), Intel Arc (SYCL, Windows and Linux: ships in 0.2.25)
+#: THE Intel switch: True since the owner / coordinator decision of 2026-12-03 (Ling on Intel ships in 0.2.25; engine gated by L32-SYCL on the Arc Pro B70, f-ling32-sycl efddd28358).  False would give an Intel
+#: PC "no Intel engine yet" (setup and launcher).  True: Intel is a normal backend of the family (setup installs the `ling32` engine component of backend `sycl`, the launcher says nothing against it,
+#: BACKEND_MATRIX lists windows-x86_64 for sycl).  The program's flags are ENGINE_FLAGS["sycl"] (none) / MTP_ENGINE_FLAGS["sycl"]; MTP stays off by default on Intel until SYCL_MTP_VERIFIED.  The release switch
+#: of the model itself is a different word: data/ling32-sources.json "released".
+SYCL_ENGINE_SHIPPED = True
 
 
 def sycl_available() -> bool:

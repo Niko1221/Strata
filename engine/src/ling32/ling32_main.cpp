@@ -19,6 +19,7 @@
 #ifdef LING32_HAVE_CUDA
 #include "ling32_engine.hpp"
 #include "ling32_tier_store.hpp"
+#include "ling32_trace.hpp"
 #include "ling32_serve.hpp"
 #include "ling32_vision_run.hpp"
 #ifdef _WIN32
@@ -215,7 +216,14 @@ struct RunOpts {
     bool regrow() const {
         if (regrow_opt >= 0) return regrow_opt > 0 && kv_init_rows() > 0 && chunk > decode_rows_opt;
         const char* e = std::getenv("STRATA_L32_REGROW");
-        return e && e[0] == '1' && kv_init_rows() > 0 && chunk > decode_rows_opt;
+        if (e && e[0]) return e[0] == '1' && kv_init_rows() > 0 && chunk > decode_rows_opt;
+#if defined(STRATA_USE_HIP)
+        return false;   // AMD: opt-in until it has run on a Radeon
+#else
+        // default ON on NVIDIA wherever the chunk is 2048 or more: the 1.2 GiB of chunk-sized activations are given back to the pool for decode (RTX 3090, quiet host: chunk 2048 with regrow 55.1 tok/s
+        // against 52.3 without it and 53.3 at chunk 1024; prefill +13..15 %; ids identical; L32-SMALL's gate)
+        return chunk >= 2048 && kv_init_rows() > 0 && chunk > decode_rows_opt;
+#endif
     }
     int kv_init_rows() const {
         const char* e = std::getenv("STRATA_L32_LAZY_KV");
@@ -294,14 +302,36 @@ uint64_t host_ram_available() {
 // Probe it: 1 GiB pieces until the allocation fails (a few seconds at most), everything freed again.  Pageable pages registered with the driver (hipHostRegister) are not counted.
 uint64_t probe_gpu_alloc_cap(int device) {
     cudaSetDevice(device);
-    std::vector<void*> v;
     constexpr size_t kGiB = 1ull << 30;
+    {   // what the runtime says before anything is allocated (diagnosis of the Windows iGPU stall); STRATA_L32_GPU_CAP_GIB=N: use N GiB and skip the allocate-and-free probe
+        size_t fr = 0, tot = 0;
+        cudaMemGetInfo(&fr, &tot);
+        l32::trace("probe: cudaMemGetInfo before the probe: free %.2f GiB of %.2f GiB", fr / double(kGiB), tot / double(kGiB));
+        if (const char* ov = std::getenv("STRATA_L32_GPU_CAP_GIB")) if (std::atof(ov) > 0) return static_cast<uint64_t>(std::atof(ov) * double(kGiB));
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+        // Windows integrated GPU (Strix Halo): DO NOT allocate and free the whole memory to find the cap.  Measured on the Strix with the 96 GB carve-out (2026-12-03): the probe "succeeded" with 111 GiB,
+        // more than the 107.87 GiB the runtime reports (the driver overcommits into shared system memory), and after the free cudaMemGetInfo said 0.00 GiB free; the next device allocation worked but its first
+        // copy then stalled for good (1 thread, 14 GB working set, no events).  Without the probe the same load takes 20 s.  The cap is what the runtime reports before anything is allocated; a single
+        // allocation that fails later falls back to chunked experts (ling32_model.cu).  STRATA_L32_PROBE_ALLOC=1 brings the old probe back.
+        cudaDeviceProp prop;
+        const char* pa = std::getenv("STRATA_L32_PROBE_ALLOC");
+        if (cudaGetDeviceProperties(&prop, device) == cudaSuccess && prop.integrated && !(pa && pa[0] == '1') && fr > 0)
+            return static_cast<uint64_t>(std::min(fr, tot));
+#endif
+    }
+    std::vector<void*> v;
     for (int i = 0; i < 512; ++i) {
         void* p = nullptr;
         if (cudaMalloc(&p, kGiB) != cudaSuccess) { cudaGetLastError(); break; }
         v.push_back(p);
     }
+    l32::trace("probe: %zu GiB allocated, freeing", v.size());
     for (void* p : v) cudaFree(p);
+    {
+        size_t fr = 0, tot = 0;
+        cudaMemGetInfo(&fr, &tot);
+        l32::trace("probe: freed; cudaMemGetInfo free %.2f GiB of %.2f GiB", fr / double(kGiB), tot / double(kGiB));
+    }
     return static_cast<uint64_t>(v.size()) * kGiB;
 }
 
@@ -652,7 +682,11 @@ double measure_h2d_gbps(int device) {
     cudaStream_t st = nullptr;
     cudaEvent_t e0 = nullptr, e1 = nullptr;
     double med = 0.0;
-    if (cudaMallocHost(&h, n) == cudaSuccess && cudaMalloc(&d, n) == cudaSuccess && cudaStreamCreate(&st) == cudaSuccess && cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
+    l32::trace("h2d probe: cudaMallocHost %zu MiB", n >> 20);
+    const bool probe_host_ok = cudaMallocHost(&h, n) == cudaSuccess;
+    l32::trace("h2d probe: cudaMallocHost %s; cudaMalloc %zu MiB", probe_host_ok ? "ok" : "failed", n >> 20);
+    if (probe_host_ok && cudaMalloc(&d, n) == cudaSuccess && cudaStreamCreate(&st) == cudaSuccess && cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
+        l32::trace("h2d probe: memset and copies");
         std::memset(h, 1, n);
         cudaMemcpyAsync(d, h, n, cudaMemcpyHostToDevice, st);
         cudaStreamSynchronize(st);
@@ -720,7 +754,9 @@ int cmd_run(const RunOpts& o_in) {
         uint64_t plan_vram = fr, plan_ram = host_ram_available(), win_ram_budget = 0;
         if (win_igpu && o.tier != "vram") {
             constexpr uint64_t kGiBu = 1ull << 30;
+            l32::trace("main: probing the GPU allocation cap");
             const uint64_t cap = probe_gpu_alloc_cap(o.device);
+            l32::trace("main: allocation cap %.1f GiB", cap / 1073741824.0);
             const uint64_t reserve = 4 * kGiBu;   // the engine's buffers beyond the planner's own "fixed" figure; hipMalloc blocks instead of failing when the pool is full
             const uint64_t floor_ram = 8 * kGiBu + kGiBu * 3 / 2;   // 8 GiB of Windows RAM stay free (+ the ring, staging and the process itself)
             plan_vram = std::min<uint64_t>(fr, cap > reserve ? cap - reserve : 0);
@@ -799,6 +835,7 @@ int cmd_run(const RunOpts& o_in) {
             std::printf("tier store: host-to-device link moved %.1f GB/s (pinned 256 MiB copies, median of 3)\n", h2d_gbps);
         }
     }
+    l32::trace("main: plan done, loading the model (%s)", tiered ? "tiered" : "tier A");
     GpuModel M;
     LoadOptions lo;
     lo.load_lookahead = o.lookahead || o.coverage || (tiered && plan.prefetch);
@@ -812,6 +849,7 @@ int cmd_run(const RunOpts& o_in) {
     if (!o.vis.file.empty() && (o.vis.backend == "gpu" || (o.vis.backend == "auto" && vision_default_backend(vision_gpu_total_bytes(o.device))[0] == 'g')))
         lo.reserve_bytes += 1600ull << 20;   // the GPU picture encoder: ~830 MiB of weights plus the activations of one picture
     const double t0 = now_s();
+    l32::trace("main: M.load starts (load_experts=%d)", lo.load_experts ? 1 : 0);
     if (!M.load(f, lo, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     std::printf("%s\n", M.report().c_str());
     {   // the sidecar's experts become slots of the pool (pinned RAM -> card on demand) when the plan is a pool plan; otherwise they stay a resident block

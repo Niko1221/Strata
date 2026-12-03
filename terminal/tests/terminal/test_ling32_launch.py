@@ -406,7 +406,8 @@ class Notices(unittest.TestCase):
             return " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=24, ram_gb=96, vendor=vendor))
         self.assertIn("tested on Radeon RX 9070 and Strix Halo", words("amd"))                  # AMD has an engine now: tested cards named, the rest "unverified"
         self.assertNotIn("will not start", words("amd"))
-        self.assertIn("no Intel engine yet", words("intel"))
+        self.assertIn("Ling-3.2-Air on Intel Arc", words("intel"))                              # Intel has an engine now (the switch is on): the card words
+        self.assertNotIn("no Intel engine yet", words("intel"))
         self.assertIn("128 GB or more", words("apple"))                                         # a Mac keeps the whole model in memory: the recommendation, never a refusal
         self.assertIn("none of them", words("someone-else"))
         for vendor in ("nvidia", "cuda", None):
@@ -414,7 +415,7 @@ class Notices(unittest.TestCase):
             self.assertNotIn("Ling-3.2-Air runs on", words(vendor))
 
     def test_backends_flags_and_gfx_support(self):
-        self.assertEqual(ling32_family.BACKENDS, ("cuda", "hip", "metal"))
+        self.assertEqual(ling32_family.BACKENDS, ("cuda", "hip", "metal", "sycl"))
         self.assertEqual(ling32_family.backend_of(), "cuda")
         self.assertEqual(ling32_family.backend_of(hip=True), "hip")
         self.assertEqual(ling32_family.backend_of(darwin=True), "metal")
@@ -614,8 +615,10 @@ class FamilyData(unittest.TestCase):
     def test_the_intel_switch_turns_the_no_engine_warning_into_the_normal_flow(self):
         def intel_notes():
             return " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=16.0, ram_gb=64.0, vendor="intel"))
-        self.assertFalse(ling32_family.sycl_available())                                         # until L32-SYCL's package is in the feed
-        self.assertIn("no Intel engine yet", intel_notes())
+        self.assertTrue(ling32_family.sycl_available())                                          # Ling on Intel ships in 0.2.25 (the switch is on)
+        self.assertNotIn("no Intel engine yet", intel_notes())
+        with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", False):                      # the switch off: the old words
+            self.assertIn("no Intel engine yet", intel_notes())
         with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", True):
             self.assertTrue(ling32_family.sycl_available())
             self.assertNotIn("no Intel engine yet", intel_notes())

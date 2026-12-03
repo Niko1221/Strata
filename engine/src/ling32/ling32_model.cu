@@ -2,6 +2,7 @@
 #include "ling32_model.hpp"
 
 #include "strata/ling32/ling32_sk.hpp"
+#include "ling32_trace.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -372,13 +373,16 @@ struct LoaderImpl {
             uint64_t got = 0;
             uint64_t limit = total + 2 * kGiB;   // STRATA_L32_SEG_DEVMAX_MIB=N: stop at N MiB of device chunks (tests of the pinned part)
             if (const char* dv = std::getenv("STRATA_L32_SEG_DEVMAX_MIB")) limit = std::strtoull(dv, nullptr, 10) * kMiB;
+            l32::trace("segmented: allocating device chunks (1 GiB pieces first)");
             for (const size_t piece : {kGiB, 256 * kMiB, 64 * kMiB, 16 * kMiB}) {
                 while (got + (limit < total + 2 * kGiB ? piece : 0) <= limit && got < limit) {
                     void* p = nullptr;
                     if (cudaMalloc(&p, piece) != cudaSuccess) { cudaGetLastError(); break; }
                     ch.push_back({static_cast<uint8_t*>(p), nullptr, piece, false});
                     got += piece;
+                    if (piece == kGiB && ch.size() % 8 == 0) l32::trace("segmented: %.0f GiB of device chunks", got / 1073741824.0);
                 }
+                l32::trace("segmented: %.2f GiB of device chunks after the %.0f MiB pieces", got / 1073741824.0, piece / 1048576.0);
             }
             if (got < total && !std::getenv("STRATA_L32_SEG_DEVMAX_MIB")) {   // the driver ran out: give back the engine's share (activations, KV, state)
                 const uint64_t give = std::max<uint64_t>(opt.reserve_bytes, 1280 * kMiB);
@@ -421,9 +425,12 @@ struct LoaderImpl {
                 void* h = nullptr;
 #if defined(_WIN32)
                 // hipHostMalloc memory counts against the same ~63 GiB the driver lets a process allocate for the GPU as device memory does; ordinary pages registered with the driver do not
+                l32::trace("segmented: pinned chunk, VirtualAlloc %.2f GiB", cap / 1073741824.0);
                 h = VirtualAlloc(nullptr, cap, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
                 if (!h) { err = "VirtualAlloc failed for a pinned chunk of the routed experts"; return false; }
+                l32::trace("segmented: pinned chunk, cudaHostRegister %.2f GiB", cap / 1073741824.0);
                 cudaError_t e = cudaHostRegister(h, cap, cudaHostRegisterMapped | cudaHostRegisterPortable);
+                l32::trace("segmented: pinned chunk registered (%s)", e == cudaSuccess ? "ok" : "failed");
                 if (e != cudaSuccess) { cudaGetLastError(); VirtualFree(h, 0, MEM_RELEASE); err = cuda_err(e, "cudaHostRegister (pinned chunk of the routed experts)"); return false; }
 #else
                 cudaError_t e = cudaHostAlloc(&h, cap, cudaHostAllocMapped | cudaHostAllocPortable);
@@ -498,7 +505,9 @@ struct LoaderImpl {
         if (const char* sv = std::getenv("STRATA_L32_SEGMENTED"); sv && sv[0] == '1') seg = true;
         cudaError_t e = cudaSuccess;
         if (!seg) {
+            l32::trace("experts: ONE cudaMalloc of %.2f GiB", total / 1073741824.0);
             e = cudaMalloc(reinterpret_cast<void**>(&m.sec4_), total);
+            l32::trace("experts: the single cudaMalloc %s", e == cudaSuccess ? "succeeded" : "failed");
             if (e != cudaSuccess) {
                 cudaGetLastError();
                 m.sec4_ = nullptr;
@@ -507,8 +516,10 @@ struct LoaderImpl {
             }
         }
         uint8_t* pin[2] = {nullptr, nullptr};
+        l32::trace("experts: cudaMallocHost 2 x %.0f MiB staging", kStage / 1048576.0);
         for (auto& p : pin)
             if ((e = cudaMallocHost(reinterpret_cast<void**>(&p), kStage)) != cudaSuccess) { err = cuda_err(e, "cudaMallocHost"); return false; }
+        l32::trace("experts: staging pinned, uploading (%s)", seg ? "segmented" : "one block");
         const uint64_t base = f.section_offset(4);
         bool ok = true;
         std::string rerr;
@@ -625,10 +636,13 @@ bool GpuModel::load(const Ling32File& f, const LoadOptions& opt, std::string& er
     cudaError_t e = cudaSetDevice(opt.device);
     if (e != cudaSuccess) { err = cuda_err(e, "cudaSetDevice"); return false; }
     LoaderImpl L(*this, f, opt, err);
+    l32::trace("loader: start (device %d)", opt.device);
 
     // expert directory -> descriptors
     const auto& dir = f.reader().expert_directory();
+    l32::trace("loader: validating the expert directory (%zu entries)", dir.size());
     if (!f.validate_directory(err)) return false;
+    l32::trace("loader: expert directory valid");
     experts.resize(dir.size());
     for (size_t i = 0; i < dir.size(); ++i)
         experts[i] = {dir[i].body_offset, dir[i].gu_code_id, dir[i].dn_code_id, static_cast<int>(dir[i].dn_offset), static_cast<int>(dir[i].body_bytes)};
@@ -644,19 +658,23 @@ bool GpuModel::load(const Ling32File& f, const LoadOptions& opt, std::string& er
         gpu::set_moe_max_code(mx);
         std::fprintf(stderr, "ling32: routed experts use S_K codes up to S%d_K\n", mx);
     }
+    l32::trace("loader: reading the rank map");
     if (!f.load_rank_map(rank_to_eid, eid_to_rank, err)) {  // the rank map is Section 2 (optional for Mode A)
         rank_to_eid.clear();
         eid_to_rank.clear();
         err.clear();
     }
+    l32::trace("loader: rank map done");
 
     // plan the arena (dry pass), then check the memory before allocating anything
     L.dry = true;
     if (!L.trunk() || (opt.load_lookahead && !L.lookahead())) return false;
     trunk_bytes = 0; mla_split_bytes = 0; lookahead_bytes = 0; trunk_tensors_loaded = 0;
     arena_size_ = L.cursor;
+    l32::trace("loader: dry pass done, trunk arena %.2f GiB; cudaMemGetInfo", arena_size_ / 1073741824.0);
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
+    l32::trace("loader: cudaMemGetInfo free %.2f GiB of %.2f GiB", free_b / 1073741824.0, total_b / 1073741824.0);
 #if defined(__linux__)
     {   // unified memory (GB10, Strix Halo): the GPU shares the host RAM and cudaMemGetInfo counts only MemFree, not the page cache the kernel gives back on demand
         cudaDeviceProp prop;
@@ -687,10 +705,13 @@ bool GpuModel::load(const Ling32File& f, const LoadOptions& opt, std::string& er
         err = buf;
         return false;
     }
+    l32::trace("loader: cudaMalloc trunk arena %.2f GiB", arena_size_ / 1073741824.0);
     e = cudaMalloc(reinterpret_cast<void**>(&arena_), arena_size_);
     if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc for the trunk"); arena_ = nullptr; return false; }
+    l32::trace("loader: cudaMalloc trunk arena done; cudaMallocHost staging %.0f MiB", kStage / 1048576.0);
     e = cudaMallocHost(reinterpret_cast<void**>(&L.stage), kStage);
     if (e != cudaSuccess) { err = cuda_err(e, "cudaMallocHost"); return false; }
+    l32::trace("loader: staging buffer pinned; uploading the trunk");
     L.dry = false;
     L.cursor = 0;
     layers.clear();
@@ -698,9 +719,12 @@ bool GpuModel::load(const Ling32File& f, const LoadOptions& opt, std::string& er
     cudaFreeHost(L.stage);
     L.stage = nullptr;
     if (!ok) return false;
+    l32::trace("loader: trunk uploaded");
     // everything not loaded is counted: the trunk table minus what the layer table named
     trunk_tensors_skipped = f.man().trunk.size() > trunk_tensors_loaded ? f.man().trunk.size() - trunk_tensors_loaded : 0;
+    if (opt.load_experts) l32::trace("loader: routed experts, Section 4 = %.2f GiB (load_experts, map_experts=%d)", f.section_bytes(4) / 1073741824.0, opt.map_experts ? 1 : 0);
     if (opt.load_experts && !L.experts()) return false;
+    l32::trace("loader: experts() returned");
     std::fprintf(stderr, "ling32: %s\n", "experts() returned");
     e = cudaMalloc(reinterpret_cast<void**>(&d_experts), experts.size() * sizeof(ExpertDesc));
     if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc"); d_experts = nullptr; return false; }
