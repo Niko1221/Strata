@@ -669,7 +669,11 @@ struct Engine {
         NB(t, N);
         gemv(t, L.su, R(cur), N, R(u), c.I_shared, false);
         if (N > 16 && fast_f32 && route_tol > 0.0f) t.add("alflb_route2x", {B(R(rlog)), B(ar(L.gate_bias)), B(R(ridx)), B(R(rw)), B(ar(L.gate_w)), B(R(cur)), Fl(route_tol)}, N, 1, 1, 256);   // near ties: exact logits
-        else t.add("alflb_route2", {B(R(rlog)), B(ar(L.gate_bias)), B(R(ridx)), B(R(rw))}, N, 1, 1, 256);
+        else {
+            static const bool route_w = !std::getenv("L32_ROUTE_W") || std::atoi(std::getenv("L32_ROUTE_W")) != 0;   // decode / verify rows (<= 4): 1024 threads per token, same selection; L32_ROUTE_W=0: the plain kernel
+            if (route_w && N <= 4) t.add("alflb_route2w", {B(R(rlog)), B(ar(L.gate_bias)), B(R(ridx)), B(R(rw))}, N, 1, 1, 1024);
+            else t.add("alflb_route2", {B(R(rlog)), B(ar(L.gate_bias)), B(R(ridx)), B(R(rw))}, N, 1, 1, 256);
+        }
         if (trace_row >= 0) {
             const size_t base_w = size_t(il) * trace_stride() + D + c.n_exp;
             t.add("copy_u32", {B(R(ridx, size_t(trace_row) * c.top_k * 4)), B(R(trace, base_w * 4)), I(c.top_k)}, 1, 1, 1, 32);
