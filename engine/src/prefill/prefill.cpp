@@ -322,6 +322,18 @@ constexpr int STAGE = 8;           // host->device expert staging ring (chunks b
 // The staged walk's ring when its MMQ groups take the staged experts too: two groups, so a slot is refilled only after
 // the group that read it was gathered (the walk stages at most STAGE_GRP - MMQ_GROUP - 1 entries ahead)
 constexpr int STAGE_GRP = 32;
+// STRATA_PREFILL_STAGE_GRP=N (opt-in, 32..480): the staged walk's grouped ring in slots (unset: STAGE_GRP).  Its look-ahead
+// and its pending cap follow it (N - MMQ_GROUP - 1 and N - MMQ_GROUP, the formulas used with STAGE_GRP).  With 32 slots a
+// new copy into a slot waits for the release of the group two groups back, so copies and compute barely overlap.  The
+// extra slots are borrowed from the expert cache for the prompt like the rest of the ring (one MAXBLOB each).  At most
+// 480: the slot arrays (`copied`, `used`) exist for i < ring_cap(), which is 512 or more.
+inline int stage_grp() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_PREFILL_STAGE_GRP");
+        return e ? std::clamp(std::atoi(e), STAGE_GRP, 480) : STAGE_GRP;
+    }();
+    return v;
+}
 constexpr int kSplitHelpRing = 48;  // layer split help: the helper stage's ring slots it streams through (at most)
 // The staged walk's batched group entry (fz_staged below): on by default in a CUDA build, opt-in (STRATA_PF_FUSED=1) in a HIP build (owner 2026-11-12, "8 yes for
 // nvidia"; staged_group_rule.hpp).  The card's own fused rule (fused::native_supported) still has to take the layer's formats.
@@ -877,9 +889,9 @@ inline int ring_slots(size_t T) {
     const int big = r < 16 ? 16 : r > ring_cap() ? ring_cap() : r;
     return (int64_t) T >= stream_all_min() ? big : STAGE;
 }
-// The staging buffers a layout holds: the ring, and at least STAGE_GRP for the staged walk's grouped gather.  Counted
+// The staging buffers a layout holds: the ring, and at least stage_grp() for the staged walk's grouped gather.  Counted
 // and taken through this one place, so the bytes the prompt path borrows cover every buffer it writes.
-inline int stage_slots(size_t T) { return std::max(ring_slots(T), STAGE_GRP); }
+inline int stage_slots(size_t T) { return std::max(ring_slots(T), stage_grp()); }
 constexpr int DQ = 2;              // dequantized-expert ring (FP16 gate/up + down)
 // The BF16-weight projections (hyper-connection, SSM alpha/beta, indexer, router, shared gate, PLE key/value) take
 // BF16 activations here and FP32 ones in decode. STRATA_PREFILL_BF16X2=1 adds each activation's BF16 remainder as a
@@ -7010,7 +7022,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // event releasing them all, as in the streamed walk).
                         const bool group_resident = group_env && !stream_all && lay.native && (((use_mmq || fz_staged) && MMQ_GROUP <= mmq::kGatherGroupMax) || i8_l);
                         const bool gg_now = group_gather || group_resident;
-                        const int stage_n = group_resident ? STAGE_GRP : STAGE;
+                        const int stage_n = group_resident ? stage_grp() : STAGE;
                         // Stage ahead: the copy stream moves blobs host -> device while the compute stream works.
                         int stage_next = 0;
                         std::vector<int> stage_of(order.size(), -1);
@@ -7500,8 +7512,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             // batch of experts below reads its own experts' tiles out of them (the streamed path's fused::group, from bounds)
                             if (fz_staged && !order.empty()) fused::group_bounds(m.bounds_dev, (int) order.size(), m.GU, m.cs);
                             const bool stream_ahead = stream_ahead_enabled();
-                            const size_t lookahead = group_resident ? (size_t) (STAGE_GRP - MMQ_GROUP - 1) : STAGE - 1;
-                            const size_t max_pending = group_resident ? (size_t) (STAGE_GRP - MMQ_GROUP) : (size_t) STAGE;
+                            const size_t lookahead = group_resident ? (size_t) (stage_grp() - MMQ_GROUP - 1) : STAGE - 1;
+                            const size_t max_pending = group_resident ? (size_t) (stage_grp() - MMQ_GROUP) : (size_t) STAGE;
                             for (size_t j = 0; j < order.size(); ++j) {
                                 // Resident experts occupy no staging slot. Keep max_pending actual transfers ahead,
                                 // rather than positions in the mixed resident/streamed order; when grouped, do not
