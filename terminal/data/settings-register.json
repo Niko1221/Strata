@@ -24774,6 +24774,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_LOOPCD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_loopcd.cuh",
+     "line": 30,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "8663b96c9a",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "8663b96c9a",
+   "last_date": "2026-12-04",
+   "status": "opt-in",
+   "owner": "inkling2/cuda",
+   "note": "CUDA: LoopCD-Logits for the looped Inkling 2 (arXiv 2610.02185). The coda runs once more per token on the state the first core pass left (six visits with their own K/V) and the logits become final + w * (final - reference), w = 0.5 * (1 - (p1 - p2)). RTX 5070 Ti, GSQ-RCO IQ3_S: decode about 15% slower, prompt reading about 10%, K/V one global and five window visits larger; drafting is off while it is on. Off by default; off, the logits are bit-identical.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_LOOPCD_SKIP_THINKING",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_loopcd.cuh",
+     "line": 34,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "8663b96c9a",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "8663b96c9a",
+   "last_date": "2026-12-04",
+   "status": "opt-in",
+   "owner": "inkling2/cuda",
+   "note": "With STRATA_INK_LOOPCD=1: rows inside a thinking block keep their final logits, and the control tokens keep their final probabilities on every row. No effect alone.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_M1_DNPF",
    "backends": [
     "cuda-hip"
