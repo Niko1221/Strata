@@ -961,7 +961,7 @@ inline void k_kv_norm_store_ex_sg16(
         float* sh = lmem<float, 16>(it);
         const int m = (int)it.get_group(0), kh = (int)it.get_group(1), tid = (int)it.get_local_id(1);
         const int slot = slot_ids[m], pos = pos_buf[m];
-        const int kpos = is_swa ? (pos & (swa_win - 1)) : pos;
+        const int kpos = is_swa ? pos % kv_stride : pos;
 
         const float kv = k_in[((size_t)m * INK_NKV + kh) * INK_HD + tid];
         const float kss = wg_sum16(it, kv * kv, sh);
@@ -1027,7 +1027,7 @@ inline void k_kv_commit_swa_ring_sg16(
         const int m = m0 + (int)it.get_group(0);
         const int kh = (int)it.get_group(1), tid = (int)it.get_local_id(1);
         const int slot = slot_ids[m], pos = pos_buf[m];
-        const int kpos = pos & (swa_win - 1);
+        const int kpos = pos % kv_stride;
         const size_t coff = ((size_t)m * INK_NKV + kh) * INK_HD + tid;
         const size_t dst = (((size_t)slot * kv_stride + kpos) * INK_NKV + kh) * INK_HD + tid;
         if (!use_fp8) {
@@ -1098,6 +1098,8 @@ inline void k_flash_relpos_gqa_sg16(
             float m_max = (sg == 0) ? sinks_buf[(size_t)m * INK_NH + head] : -1e30f;
             float l_sum = (sg == 0) ? 1.0f : 0.0f;
             const size_t slot_base = (size_t)slot * kv_stride;
+            // All retained keys lie in this query's ring cycle or the preceding cycle.
+            const int cycle_start = is_swa ? qpos - qpos % kv_stride : 0;
             const bool has_chunk = (k_chunk_f16 != nullptr && v_chunk_f16 != nullptr && chunk_pos0 >= 0);
 
             for (int k = k_start + sg; k < k_end; k += 8) {
@@ -1111,7 +1113,8 @@ inline void k_flash_relpos_gqa_sg16(
                         vv[u] = (float)v_chunk_f16[coff + u];
                     }
                 } else {
-                    const int kidx = is_swa ? (k & (swa_win - 1)) : k;
+                    const int offset = k - cycle_start;
+                    const int kidx = is_swa ? (offset < 0 ? offset + kv_stride : offset) : k;
                     const size_t kv_off = ((slot_base + kidx) * INK_NKV + kh) * INK_HD + lane * 8;
                     if (!use_fp8) {
 #pragma unroll
