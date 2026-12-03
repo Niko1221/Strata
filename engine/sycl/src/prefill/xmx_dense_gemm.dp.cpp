@@ -8,6 +8,7 @@
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
 #include <sycl/ext/oneapi/bfloat16.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <sycl/ext/intel/esimd.hpp>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -131,6 +132,214 @@ void launch_xmx(sycl::queue& q, const T* W, int lda, const T* X, int ldx, float*
 #endif
 }
 
+
+#ifdef STRATA_XMX_SG16
+// BM=128, BN=64, BK=32, 256 threads (16 sub-groups of 16): the weights go to SLM already in the VNNI-2 packed order the DPAS B operand wants
+// (a 32-bit word = two consecutive K values of one output column), so joint_matrix_load takes it with layout ext_intel_packed and no
+// repacking; the activation rows go to SLM as they are.  Each sub-group owns 16 rows x 32 columns (2 x 2 accumulator tiles of 8 x 16).
+// 20 KiB of SLM: 6 work-groups per Xe2 core.  Same layout idea as the owner's Inkling BM=128 GEMM (ink_sy_intelarc_xmx.h); written for
+// this engine's operands (activation and weights both BF16 or FP16, FP32 accumulate, alpha / beta epilogue).  K must be a multiple of 32.
+constexpr int kSbLd = 136;   // elements per packed row (64 columns x 2 + 8 pad: no bank conflicts on the packed stores)
+#ifndef STRATA_PK_KS
+#define STRATA_PK_KS 32      // K per step (32 or 64)
+#endif
+#ifndef STRATA_PK_GRF256
+#define STRATA_PK_GRF256 0   // large-GRF mode halves the resident threads; the 4 accumulator tiles do not need it
+#endif
+template <class T, class Name>
+void launch_pk(sycl::queue& q, const T* W, int lda, const T* X, int ldx, float* Y, int ldy, int N, int Tn, int K, float alpha, float beta) {
+    constexpr int KS = STRATA_PK_KS, KP = KS / 2, NK16 = KS / 16;
+    const int nbm = (Tn + 127) / 128, nbn = (N + 63) / 64;
+    strata::kprof::kp(&q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
+        sycl::local_accessor<T, 1> sA(128 * KS, h);
+        sycl::local_accessor<T, 1> sB(KP * kSbLd, h);
+        sycl::local_accessor<float, 1> sC(16 * 128, h);
+        auto kern = [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            auto sg = it.get_sub_group();
+            const int gid = (int) it.get_group(0);
+            const int bn = gid % nbn, bm = gid / nbn;
+            const int tid = (int) it.get_local_id(0);
+            const int sgi = tid >> 4, lane = tid & 15;
+            const int m_base = bm * 128, n_base = bn * 64;
+            const int sg_m = sgi >> 1, sg_n = sgi & 1;
+            auto sA_mp = sA.template get_multi_ptr<sycl::access::decorated::no>();
+            uint16_t* sA_u16 = reinterpret_cast<uint16_t*>(sA_mp.get());
+            auto sB_mp = sB.template get_multi_ptr<sycl::access::decorated::no>();
+            uint32_t* sB_u32 = reinterpret_cast<uint32_t*>(sB_mp.get());
+            float* sC_f = sC.template get_multi_ptr<sycl::access::decorated::no>().get();
+            jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 8, 16> c00, c10, c01, c11;
+            jm::joint_matrix<sycl::sub_group, T, jm::use::a, 8, 16, jm::layout::row_major> a0, a1;
+            jm::joint_matrix<sycl::sub_group, T, jm::use::b, 16, 16, jm::layout::ext_intel_packed> b0, b1;
+            jm::joint_matrix_fill(sg, c00, 0.0f);
+            jm::joint_matrix_fill(sg, c10, 0.0f);
+            jm::joint_matrix_fill(sg, c01, 0.0f);
+            jm::joint_matrix_fill(sg, c11, 0.0f);
+            const int ra = tid >> 1, ka = (tid & 1) * (KS / 2);    // this thread's KS/2 activation values of the K step
+            const int gm = m_base + ra;
+            for (int k0 = 0; k0 < K; k0 += KS) {
+                sycl::vec<uint16_t, 8> xv[KS / 16];
+#pragma unroll
+                for (int v = 0; v < KS / 16; ++v) xv[v] = sycl::vec<uint16_t, 8>(0);
+                if (gm < Tn) {
+                    const uint16_t* xp = reinterpret_cast<const uint16_t*>(X) + (size_t) gm * ldx + k0 + ka;
+#pragma unroll
+                    for (int v = 0; v < KS / 16; ++v) xv[v] = *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(xp + 8 * v);
+                }
+#pragma unroll
+                for (int v = 0; v < KS / 16; ++v) *reinterpret_cast<sycl::vec<uint16_t, 8>*>(&sA_u16[ra * KS + ka + 8 * v]) = xv[v];
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const int n = p * 16 + sgi;
+                    const int gn = n_base + n;
+                    const uint32_t* wp = reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint16_t*>(W) + (size_t) gn * lda + k0);
+#pragma unroll
+                    for (int kb = 0; kb < KS / 32; ++kb)
+                        sB_u32[(lane + 16 * kb) * (kSbLd / 2) + n] = (gn < N) ? wp[lane + 16 * kb] : 0u;
+                }
+                sycl::group_barrier(it.get_group());
+#pragma unroll
+                for (int ks = 0; ks < NK16; ++ks) {
+                    auto pB = sB_mp + ks * 8 * kSbLd + sg_n * 64;
+                    jm::joint_matrix_load(sg, b0, pB, kSbLd);
+                    jm::joint_matrix_load(sg, b1, pB + 32, kSbLd);
+                    jm::joint_matrix_load(sg, a0, sA_mp + (sg_m * 8) * KS + ks * 16, KS);
+                    jm::joint_matrix_load(sg, a1, sA_mp + (64 + sg_m * 8) * KS + ks * 16, KS);
+                    jm::joint_matrix_mad(sg, c00, a0, b0, c00);
+                    jm::joint_matrix_mad(sg, c10, a0, b1, c10);
+                    jm::joint_matrix_mad(sg, c01, a1, b0, c01);
+                    jm::joint_matrix_mad(sg, c11, a1, b1, c11);
+                }
+                sycl::group_barrier(it.get_group());
+            }
+            float* pS = sC_f + sgi * 128;
+            const int col0 = n_base + sg_n * 32 + lane, col1 = col0 + 16;
+            auto epi = [&](auto& acc, int m_off, int col) {
+                jm::joint_matrix_store(sg, acc, sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(pS), 16,
+                                       jm::layout::row_major);
+                sycl::group_barrier(sg);
+                float hv[8];
+                for (int r = 0; r < 8; ++r) hv[r] = pS[r * 16 + lane];
+                sycl::group_barrier(sg);
+                if (col < N) {
+                    for (int r = 0; r < 8; ++r) {
+                        const int g = m_base + m_off + sg_m * 8 + r;
+                        if (g < Tn) {
+                            float* y = Y + (size_t) g * ldy + col;
+                            const float v = alpha * hv[r];
+                            *y = beta == 0.0f ? v : v + beta * *y;
+                        }
+                    }
+                }
+            };
+            epi(c00, 0, col0);
+            epi(c10, 0, col1);
+            epi(c01, 64, col0);
+            epi(c11, 64, col1);
+        };
+#if STRATA_PK_GRF256
+        auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+        h.parallel_for<Name>(sycl::nd_range<1>((size_t) nbm * nbn * 256, 256), props, kern);
+#else
+        h.parallel_for<Name>(sycl::nd_range<1>((size_t) nbm * nbn * 256, 256), kern);
+#endif
+    });
+}
+class k_pk_f16; class k_pk_bf16;
+#endif
+
+
+#ifdef STRATA_XMX_SG16
+// ESIMD, no SLM, no barriers: one hardware thread computes a (ES_MT*8) x (ES_NT*16) tile of Y. The activation block (rows x 16 K) and the
+// weight blocks come straight from global memory with 2D block loads; the weights are loaded as 32-bit words TRANSPOSED, which is exactly
+// the VNNI-2 packed B operand (a dword = two consecutive K of one column), so there is no repacking at all. Out-of-range rows and columns
+// read as zero and out-of-range stores are dropped by the block unit. K % 16 == 0, 64-byte aligned bases, pitches multiple of 16 bytes.
+#ifndef STRATA_ES_MT
+#define STRATA_ES_MT 4
+#endif
+#ifndef STRATA_ES_NT
+#define STRATA_ES_NT 2
+#endif
+#ifndef STRATA_ES_GRF
+#define STRATA_ES_GRF 256
+#endif
+#ifndef STRATA_ES_PF
+#define STRATA_ES_PF 2        // K steps ahead for the prefetches (0 = none)
+#endif
+namespace es = sycl::ext::intel::esimd;
+template <bool BF16, class Name>
+void launch_esimd(sycl::queue& q, const uint16_t* W, int lda, const uint16_t* X, int ldx, float* Y, int ldy, int N, int Tn, int K, float alpha, float beta) {
+    constexpr int MT = STRATA_ES_MT, NT = STRATA_ES_NT;
+    constexpr int TM = MT * 8, TN = NT * 16;
+    constexpr auto PA = BF16 ? es::xmx::dpas_argument_type::bf16 : es::xmx::dpas_argument_type::fp16;
+    const int ntm = (Tn + TM - 1) / TM, ntn = (N + TN - 1) / TN;
+    const int gmb = (ntm + 3) / 4, gnb = (ntn + 3) / 4;   // blocks of 4 x 4 tiles
+    const uint32_t* Au = reinterpret_cast<const uint32_t*>(X);
+    const uint32_t* Wu = reinterpret_cast<const uint32_t*>(W);
+    const unsigned a_w = (unsigned) K * 2 - 1, a_h = (unsigned) Tn - 1, a_p = (unsigned) ldx * 2 - 1;
+    const unsigned b_w = (unsigned) K * 2 - 1, b_h = (unsigned) N - 1, b_p = (unsigned) lda * 2 - 1;
+    const unsigned y_w = (unsigned) N * 4 - 1, y_h = (unsigned) Tn - 1, y_p = (unsigned) ldy * 4 - 1;
+    auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<STRATA_ES_GRF>};
+    strata::kprof::kp(&q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
+        h.parallel_for<Name>(sycl::nd_range<1>((size_t) gmb * gnb * 16, 1), props, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            using namespace sycl::ext::intel::esimd;
+            const int gid = (int) it.get_group(0);
+            // 4 x 4 blocks of tiles per run of 16 consecutive threads: a row block of A and a column block of B stay in the cache together
+            const int grp = 4;
+            const int per = grp * grp;
+            const int g = gid / per, r = gid % per;
+            const int gm = gmb;
+            const int mt = ((g % gm) * grp + r / grp), nt = ((g / gm) * grp + r % grp);
+            if (mt >= ntm || nt >= ntn) return;
+            const int m0 = mt * TM, n0 = nt * TN;
+            simd<float, 128> acc[MT][NT];
+#pragma unroll
+            for (int i = 0; i < MT; ++i)
+#pragma unroll
+                for (int j = 0; j < NT; ++j) acc[i][j] = 0.0f;
+            for (int k = 0; k < K; k += 16) {
+                const int kd = k / 2;
+                simd<uint32_t, TM * 8> a = load_2d<uint32_t, 8, TM, 1, false, false>(Au, a_w, a_h, a_p, kd, m0);
+                simd<int, 128> b[NT];
+#pragma unroll
+                for (int j = 0; j < NT; ++j) {
+                    simd<uint32_t, 128> bw = load_2d<uint32_t, 8, 16, 1, true, false>(Wu, b_w, b_h, b_p, kd, n0 + 16 * j);
+                    b[j] = bw.template bit_cast_view<int>();
+                }
+#if STRATA_ES_PF > 0
+                if (k + 16 * STRATA_ES_PF < K) {
+                    sycl::ext::oneapi::experimental::properties pfp{cache_hint_L1<cache_hint::cached>, cache_hint_L2<cache_hint::cached>};
+                    const int kp = (k + 16 * STRATA_ES_PF) / 2;
+                    prefetch_2d<uint32_t, 8, TM, 1>(Au, a_w, a_h, a_p, kp, m0, pfp);
+#pragma unroll
+                    for (int j = 0; j < NT; ++j) prefetch_2d<uint32_t, 8, 16, 1>(Wu, b_w, b_h, b_p, kp, n0 + 16 * j, pfp);
+                }
+#endif
+#pragma unroll
+                for (int i = 0; i < MT; ++i) {
+                    simd<uint32_t, 64> au = a.template select<64, 1>(64 * i);
+                    simd<int, 64> ai = au.template bit_cast_view<int>();
+#pragma unroll
+                    for (int j = 0; j < NT; ++j)
+                        acc[i][j] = xmx::dpas<8, 8, float, float, int, int, PA, PA>(acc[i][j], b[j], ai);
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < MT; ++i)
+#pragma unroll
+                for (int j = 0; j < NT; ++j) {
+                    simd<float, 128> v = acc[i][j] * alpha;
+                    if (beta != 0.0f) {
+                        simd<float, 128> o = load_2d<float, 16, 8, 1, false, false>(Y, y_w, y_h, y_p, n0 + 16 * j, m0 + 8 * i);
+                        v += o * beta;
+                    }
+                    store_2d<float, 16, 8>(Y, y_w, y_h, y_p, n0 + 16 * j, m0 + 8 * i, v);
+                }
+        });
+    });
+}
+class k_es_f16; class k_es_bf16;
+#endif
+
 // the plain kernel: a 16 x 16 output tile per work-group, K in steps of 16 through SLM
 template <class T>
 float to_f32(T v);
@@ -181,6 +390,26 @@ bool gemm_tn(sycl::queue& q, Elem e, const uint16_t* W, int64_t lda, const uint1
                         N < (1 << 30) && T < (1 << 30) && K < (1 << 30) && lda < (1 << 30) && ldx < (1 << 30) && ldy < (1 << 30);
 #else
     const bool xmx_ok = false;
+#endif
+#ifdef STRATA_XMX_SG16
+    // opt-in until it has run in the engine (bench numbers pending): STRATA_DENSE_GEMM_ESIMD=1
+    static const bool es_on = [] { const char* v = std::getenv("STRATA_DENSE_GEMM_ESIMD"); return v && v[0] == '1'; }();
+    if (xmx_ok && es_on && T >= 32 && K % 16 == 0 && ldy % 4 == 0 && (reinterpret_cast<uintptr_t>(W) & 63u) == 0 &&
+        (reinterpret_cast<uintptr_t>(X) & 63u) == 0 && (reinterpret_cast<uintptr_t>(Y) & 63u) == 0 && N >= 16) {
+        if (e == Elem::f16) launch_esimd<false, k_es_f16>(q, W, (int) lda, X, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
+        else launch_esimd<true, k_es_bf16>(q, W, (int) lda, X, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
+        return true;
+    }
+    static const bool pk_off = [] { const char* v = std::getenv("STRATA_DENSE_GEMM_PK"); return v && v[0] == '0'; }();
+    if (xmx_ok && !pk_off && T >= 128 && K % STRATA_PK_KS == 0 && lda % 2 == 0) {
+        if (e == Elem::f16)
+            launch_pk<half, k_pk_f16>(q, reinterpret_cast<const half*>(W), (int) lda, reinterpret_cast<const half*>(X), (int) ldx, Y, (int) ldy, (int) N,
+                                      (int) T, (int) K, alpha, beta);
+        else
+            launch_pk<bf16, k_pk_bf16>(q, reinterpret_cast<const bf16*>(W), (int) lda, reinterpret_cast<const bf16*>(X), (int) ldx, Y, (int) ldy, (int) N,
+                                       (int) T, (int) K, alpha, beta);
+        return true;
+    }
 #endif
     if (xmx_ok) {
         const bool few = T <= 64;

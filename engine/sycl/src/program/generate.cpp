@@ -1206,6 +1206,24 @@ struct GpuStage {
     int32_t* mrope = nullptr;                            ///< --vision: the image-position table on its device
 };
 
+// The RAM the process can still get (bytes; 0 = unknown).  Windows: the available physical memory (the Linux build reads
+// /proc/meminfo, which Windows does not have: without this the pinned expert mirror and the KV streaming rule saw 0 bytes).
+static uint64_t host_avail_bytes() {
+#if defined(_WIN32)
+    strata::core::detail::HostMemory hm;
+    return strata::core::detail::host_available_memory(hm) ? hm.available : 0;
+#else
+    uint64_t avail = 0;
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char key[64]; unsigned long long kb = 0;
+        while (std::fscanf(f, "%63s %llu kB", key, &kb) == 2)
+            if (std::strcmp(key, "MemAvailable:") == 0) { avail = kb << 10; break; }
+        std::fclose(f);
+    }
+    return avail;
+#endif
+}
+
 // ---- issue #31: what the watchdog prints before it stops a stalled engine
 struct MemSample {
     unsigned long long faults = 0, rss_mib = 0, avail_mib = 0, commit_mib = 0;   // faults: hard (Linux) / all (Windows)
@@ -4277,14 +4295,7 @@ int main(int argc, char **argv) try {
         if (pick > 0) {
             // the pinned RAM the streamed K/V takes (it is a copy of the whole context per session): 1.8 GB a session at 128K int8
             int64_t host_avail = -1;
-            if (std::FILE* mf = std::fopen("/proc/meminfo", "r")) {
-                char line[256];
-                while (std::fgets(line, sizeof(line), mf)) {
-                    long long kb = 0;
-                    if (std::sscanf(line, "MemAvailable: %lld kB", &kb) == 1) { host_avail = (int64_t) kb << 10; break; }
-                }
-                std::fclose(mf);
-            }
+            if (const uint64_t ha = host_avail_bytes(); ha > 0) host_avail = (int64_t) ha;
             const int64_t host_need = n_sess * (int64_t) o.max_context * 13 * 1056 + (6ll << 30);
             if (host_avail >= 0 && host_avail < host_need) {
                 std::fprintf(stderr, "strata generate: the context does not fit in VRAM and %.1f GiB of free RAM is less than the %.1f GiB KV streaming would take: not turned on\n",
@@ -5505,15 +5516,16 @@ int main(int argc, char **argv) try {
                             miss.push_back({l, e});
             }
         }
-        uint64_t avail = 0;
-        if (FILE* f = std::fopen("/proc/meminfo", "r")) {
-            char key[64]; unsigned long long kb = 0;
-            while (std::fscanf(f, "%63s %llu kB", key, &kb) == 2)
-                if (std::strcmp(key, "MemAvailable:") == 0) { avail = kb << 10; break; }
-            std::fclose(f);
-        }
+        const uint64_t avail = host_avail_bytes();
         const char* mv = std::getenv("STRATA_MIRROR_MIB");
-        uint64_t cap = mv ? (uint64_t) std::atoll(mv) << 20 : (avail > (4ull << 30) ? avail - (4ull << 30) : 0);
+        #if defined(_WIN32)
+        // Windows counts the file cache as available and the OS needs room for the engine's own working set, the KV and the page cache of
+        // the GGUF reads: keep 8 GiB free (Linux: 4 GiB).  IQ3_S on a 32 GB PC with the 4 GiB rule pinned 17.8 GiB and ran out of RAM.
+        const uint64_t mirror_keep = 8ull << 30;
+#else
+        const uint64_t mirror_keep = 4ull << 30;
+#endif
+        uint64_t cap = mv ? (uint64_t) std::atoll(mv) << 20 : (avail > mirror_keep ? avail - mirror_keep : 0);
         // #6448: on an integrated GPU the mirror comes out of the pool the cache was sized from.  An auto cache took what
         // the pool allows, so what it left is the reserve of the allocations still to come, not room for a mirror: the
         // experts it could not hold are read from the file by the host, or, with STRATA_VERIFY_NO_HOST, refused below
