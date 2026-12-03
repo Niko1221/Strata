@@ -10912,6 +10912,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ling32_family.BUILD)
     ok(f"size: {model}")
     vision, vision_device = ling32_vision_choice(a)             # pictures are on by default (the Vision shard is in the download set); --vision no leaves it out
+    plan_vision_device = vision_device                          # what the memory plan assumes (an Intel card: the processor until its engine advertises a GPU encoder)
     backend = ling32_backend(a, hip, amd)
     if backend == "sycl" and not ling32_family.sycl_available():
         warn("Ling-3.2-Air has no Intel engine yet (it runs on NVIDIA, AMD and Apple Silicon): the engine will not start on this PC until one exists")
@@ -10920,7 +10921,9 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         if level != "tested":
             warn(words)
         if vision_device == "auto":
-            vision_device = "cpu"                             # the Intel engine reads pictures on the processor (no GPU encoder yet)
+            if ling32_family.SYCL_VISION_DEVICE == "cpu":
+                vision_device = "cpu"                         # written into the config: the engine reads pictures on the processor whatever it could do
+            plan_vision_device = "cpu"                        # the plan counts the picture reader on the processor (the Intel GPU encoder is not advertised yet); the config keeps the engine's own choice (auto): `vision=gpu` then lifts the cap and uses the GPU
     elif backend == "hip":
         level, words = ling32_family.hip_support((gpu or {}).get("arch"))
         if level != "tested":
@@ -10976,7 +10979,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         pv = folder / ling32_family.VISION_FILE
         if not ling32_have(a, pv):
             left += (ling32_family.FILES[ling32_family.VISION_FILE][0] - (pv.with_name(pv.name + ".part").stat().st_size if pv.with_name(pv.name + ".part").is_file() else 0)) / 1e9
-    args_fit, adv = ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision, vision_device, mtp=mtp_plan, backend=backend)
+    args_fit, adv = ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision, plan_vision_device, mtp=mtp_plan, backend=backend)
     say()
     p = adv["plan"]
     if backend == "metal":                                    # a Mac keeps the whole model in one memory pool, no tiers: no hard minimum, a clear warning below the recommendation
@@ -11016,7 +11019,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         if WIN and unified and engine_program.is_file():           # a Windows integrated GPU (Strix Halo): the engine probes how much one process can allocate for the GPU (a few seconds), the plan follows it
             cap = ling32_fit.probe_cap(engine_program)
             if cap:
-                args_fit, adv = ling32_engine_args(a, None, ram_gib, True, ctx, vision, vision_device, gpu_cap_gib=cap, mtp=mtp_plan, backend=backend)
+                args_fit, adv = ling32_engine_args(a, None, ram_gib, True, ctx, vision, plan_vision_device, gpu_cap_gib=cap, mtp=mtp_plan, backend=backend)
                 p = adv["plan"]
                 ok(f"Windows integrated GPU: a process can allocate {cap:.1f} GiB for the GPU: tier {adv['tier']}, {p['vram_gb']:.1f} GB in the card part, {p['ram_gb']:.1f} GB in RAM, {p['ssd_gb']:.1f} GB read from the SSD")
                 for w in adv["warnings"]:
@@ -11046,8 +11049,11 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         if vision_device in ("gpu", "cpu"):
             args += ["--vision-device", vision_device]
         planned = ((adv.get("plan") or {}).get("vision") or {}).get("device")
-        args = ling32_family.with_pixel_cap(args, backend, planned if vision_device == "auto" else vision_device)     # the CPU encoder: a big picture is downscaled to about 1 MP
-        if ling32_family.VISION_PIXELS_FLAG in args:
+        device = None if (backend == "sycl" and vision_device == "auto") else (planned if vision_device == "auto" else vision_device)      # Intel: serve decides from the engine's word
+        # the CPU encoder: a big picture is downscaled to about 1 MP.  Written here only for a CPU encoder the plan or the person chose (a card under 24 GiB, --vision cpu): for a backend whose engine may say
+        # `vision=gpu` (Intel: its GPU encoder; Metal) serve decides at every start from the engine's own `--info --kv` word, so the cap is lifted without a new setup
+        args = ling32_family.with_pixel_cap(args, "", device)
+        if ling32_family.VISION_PIXELS_FLAG in args or ling32_family.uses_cpu_encoder(backend, args, device):
             say("  " + ling32_family.CPU_ENCODER_NOTE)
     ok("pictures: " + (f"on ({vis_path.name})" if vis_path is not None else "off"))
     mtp_path = None
