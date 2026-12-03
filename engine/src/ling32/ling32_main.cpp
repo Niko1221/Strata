@@ -88,7 +88,14 @@ int cmd_info_kv(const std::string& file) {
     Ling32File f;
     std::string err;
     if (!f.open(file, err, false)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
-    std::printf("arch=ling32 layers=%d vocab=%d drafter=none mtp=1 mtp_auto=1 images=1 tiers=A,B,C\n", f.cfg().n_layers, f.cfg().V);   // mtp=1: this engine takes --mtp FILE --spec mtp; mtp_auto=1: and --mtp-auto FILE
+    // vision=gpu: pictures are encoded on the GPU by default on this machine (the GPU encoder exists in this build and device 0 has 24 GB or more: vision_default_backend); vision=cpu: the CPU encoder.
+    // The launcher drops its pixel cap for the CPU encoder on the word gpu.
+#ifdef LING32_HAVE_CUDA
+    const char* vis_enc = vision_default_backend(vision_gpu_total_bytes(0));
+#else
+    const char* vis_enc = "cpu";
+#endif
+    std::printf("arch=ling32 layers=%d vocab=%d drafter=none mtp=1 mtp_auto=1 images=1 vision=%s tiers=A,B,C\n", f.cfg().n_layers, f.cfg().V, vis_enc);   // mtp=1: this engine takes --mtp FILE --spec mtp; mtp_auto=1: and --mtp-auto FILE
     return 0;
 }
 

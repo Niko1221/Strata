@@ -21,6 +21,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifndef STRATA_USE_SYCL
@@ -46,6 +47,8 @@ struct DevState {
     sycl::context ctx;
     Stream* def = nullptr;           // the null stream
     std::atomic<uint64_t> allocated{0};   // bytes of cudaMalloc not yet freed (cudaMemGetInfo fallback when the driver gives no free-memory query)
+    std::mutex amu;
+    std::unordered_map<void*, size_t> asz;   // size of every live cudaMalloc block: a cudaFree (the tier store's lazy-KV give-back) lowers `allocated` again
     explicit DevState(const sycl::device& d) : dev(d), ctx(d) {}
 };
 
@@ -229,7 +232,7 @@ inline cudaError_t cudaMalloc(void** p, size_t n) {
     auto& ds = strata::sy::dev_state();
     cudaError_t e = strata::sy::guard([&] { *p = sycl::malloc_device(n ? n : 1, ds.dev, ds.ctx); }, cudaErrorMemoryAllocation);
     if (e == cudaSuccess && !*p) return strata::sy::fail(cudaErrorMemoryAllocation);
-    if (e == cudaSuccess) ds.allocated += n;
+    if (e == cudaSuccess) { ds.allocated += n; std::lock_guard<std::mutex> g(ds.amu); ds.asz[*p] = n; }
     return e;
 }
 template <class T>
@@ -237,7 +240,12 @@ inline cudaError_t cudaMalloc(T** p, size_t n) { return cudaMalloc(reinterpret_c
 inline cudaError_t cudaFree(void* p) {
     if (!p) return cudaSuccess;
     auto& ds = strata::sy::dev_state();
-    return strata::sy::guard([&] { sycl::free(p, ds.ctx); });   // the byte count of `allocated` is not tracked per pointer: the fallback free-memory figure only grows
+    {
+        std::lock_guard<std::mutex> g(ds.amu);
+        auto it = ds.asz.find(p);
+        if (it != ds.asz.end()) { ds.allocated -= it->second; ds.asz.erase(it); }
+    }
+    return strata::sy::guard([&] { sycl::free(p, ds.ctx); });
 }
 inline cudaError_t cudaHostAlloc(void** p, size_t n, unsigned = 0) {
     *p = nullptr;

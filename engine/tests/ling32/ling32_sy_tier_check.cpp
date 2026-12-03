@@ -82,7 +82,7 @@ struct Verifier {
 int main(int argc, char** argv) {
     if (argc < 2) { std::printf("usage: ling32_sy_tier_check FILE.strata [--vr N] [--rr N] [--dyn N] [--ring N] [--fwds N] [--zc 0|1] [--pf 0|1] [--seed S] [--tokens a,b,c] [--noisy 0|1]\n"); return 2; }
     const std::string path = argv[1];
-    int vr = 0, rr = 0, dyn = 24, ring = 0, fwds = 12, zc = 0, pf = 1, noisy = 1;
+    int vr = 0, rr = 0, dyn = 24, ring = 0, fwds = 12, zc = 0, pf = 1, noisy = 1, adapt = -1;
     unsigned seed = 7;
     std::vector<int> tokens = {1, 1, 1, 2, 5, 32, 130, 256};
     for (int i = 2; i + 1 < argc; i += 2) {
@@ -96,6 +96,7 @@ int main(int argc, char** argv) {
         else if (a == "--zc") zc = std::atoi(v.c_str());
         else if (a == "--pf") pf = std::atoi(v.c_str());
         else if (a == "--noisy") noisy = std::atoi(v.c_str());
+        else if (a == "--adapt") adapt = std::atoi(v.c_str());
         else if (a == "--seed") seed = static_cast<unsigned>(std::atoi(v.c_str()));
         else if (a == "--tokens") {
             tokens.clear();
@@ -143,6 +144,16 @@ int main(int argc, char** argv) {
     std::printf("plan: %s, vram ranks %d (%.3f MiB), ram ranks %d (%.3f MiB), ssd %.3f MiB, dyn slots %d, ring slots %d, slab %llu B max; zero copy %d, prefetch %d\n", tier_name(plan.mode), vr, plan.vram_prefix_bytes / 1048576.0, rr,
                 plan.ram_prefix_bytes / 1048576.0, plan.ssd_bytes / 1048576.0, dyn, plan.ring_slots, static_cast<unsigned long long>(rt.max_slab), zc, pf);
 
+    // the adaptive warm tier (on by default with in-place reads) takes the coldest RAM slots as spares and relies on those experts being on the SSD: with no SSD tier (Mode B) it makes them unreachable
+    // ("the dynamic slots / ring are too small for one expert"), also on CUDA; --miss zc is opt-in there.  Off by default here in Mode B; --adapt 1 forces it.
+    if (adapt < 0 && plan.mode == TierMode::B) adapt = 0;
+    if (adapt >= 0) {
+#ifdef _WIN32
+        _putenv_s("STRATA_L32_ADAPT", adapt ? "1" : "0");
+#else
+        setenv("STRATA_L32_ADAPT", adapt ? "1" : "0", 1);
+#endif
+    }
     GpuModel M;
     LoadOptions lo;
     lo.load_experts = false;
