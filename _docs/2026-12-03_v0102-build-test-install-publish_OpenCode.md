@@ -53,6 +53,12 @@ Antigravity's handover left the v0.10.2 release at 50% (docs rewrite in progress
 | Docs consistency | byte/version scan of 10 files | All 8 READMEs: `0.10.2` present, `0.10.1` absent, `nul=0`; `docs/HAKUA_RELEASE.md` retains 9 historical `0.10.1` mentions and has 10 current `0.10.2` mentions. |
 | Install / publish | `install-0102.ps1`, `publish-0102.ps1` | Pending. |
 
+## 6b. Install and publication notes
+
+- Overwrite install required a graceful close of the already-running `strata-desktop` (PID 13848). `CloseMainWindow()` succeeded; `loaded`/`current` were `None`, so no generation was interrupted. No force kill was used.
+- `verify-0102.ps1` printed `INSTALLED_VERIFICATION_OK`: all checks true (installer hash, engine archive hash, installed version `0.10.2`, installed app hash, installed engine hash `a5ba…`, installer exit `0`, self-test ok, no failures, six profile-file checks).
+- Publication was pushed as commit `42c56b7da` and tag `v0.10.2`. The parallel full `npm test` created five `app/host/tests/test-data-*/case-*/native-jobs.json` files that `git add -A` swept into the release commit. They are inert test artifacts; a follow-up cleanup commit will remove them without rewriting the pushed history.
+
 ## 7. Residual Risks
 
 - Kernel speedups remain standalone microbenchmarks; no end-to-end model generation was qualified.
