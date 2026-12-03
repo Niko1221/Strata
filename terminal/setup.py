@@ -9466,7 +9466,9 @@ def write_run_script(model, cfg_path, port, open_browser=True):
     home().mkdir(parents=True, exist_ok=True)           # #7012: the Terminal's install folder may not exist yet
     if WIN:
         script = home() / f"run-{model.lower()}.bat"
-        script.write_bytes(("@echo off\r\ntitle Strata " + model + "\r\ncd /d \"" + str(ROOT) + "\"\r\n" +
+        # a UTF-8 BOM first: cmd.exe reads a batch file in the OEM code page (cp866 on a Russian PC) unless the BOM
+        # says UTF-8, so an install path with non-ASCII letters turned into mojibake and `cd /d` could not find it (#7230)
+        script.write_bytes(b"\xef\xbb\xbf" + ("@echo off\r\ntitle Strata " + model + "\r\ncd /d \"" + str(ROOT) + "\"\r\n" +
                             " ".join(f'"{x}"' for x in serve) + "\r\nif errorlevel 1 pause\r\n").encode("utf-8"))
         # bytes, not text: the \r\n is written here, and text mode on Windows would turn each one into \r\r\n (#1939)
     else:
