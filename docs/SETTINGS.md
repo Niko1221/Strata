@@ -487,7 +487,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (184)
+## Switches that go back to earlier behaviour (185)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -600,6 +600,7 @@ version made it the default.
 | `STRATA_L32_SPAN_HINT` | number | NVIDIA and AMD | - | - |
 | `STRATA_L32_SPEC_SPAN` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_L32_TIER_GROUPED_OFF` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_L32_W2_PACK` | number | NVIDIA and AMD | - | - |
 | `STRATA_MEM_CREDIT_INACTIVE` | text | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_METAL_LDB` | on / off | Mac | v0.2.16 | - |
 | `STRATA_METAL_MTP_OVERLAP` | on / off | Mac | v0.2.16 | - |

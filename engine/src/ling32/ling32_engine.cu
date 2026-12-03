@@ -1279,6 +1279,9 @@ bool Ling32Engine::init(GpuModel& model, const EngineOptions& o, std::string& er
         if (wmma && std::strncmp(prop.gcnArchName, "gfx12", 5) == 0) {
             if (gpu::g_w2_nt == 0) gpu::g_w2_nt = 4;     // 0 = not set by the env or a config part
             if (gpu::g_w2_etn == 0) gpu::g_w2_etn = 2;
+            if (gpu::g_w2_pack < 0) gpu::g_w2_pack = 1;   // the packed trunk GEMM (bit-identical, +12 % prompt reading at 4K on the R9700); STRATA_L32_W2_PACK=0 / config part pack0 turns it off
+        } else {
+            gpu::g_w2_pack = 0;   // the packed kernel is written for the 8-half fragments of gfx12 only (gfx11 / Strix keep the unpacked kernel)
         }
     }
 #endif
@@ -1654,7 +1657,19 @@ bool Ling32Engine::spec_init(const SpecParams& p, std::string& err) {
         I.m_probe = 0;
         spec_on_ = true;
         sstats_ = SpecStats{};
-        if (p.adaptive && p.mtp_calibrate) {   // measure the cycle time of every verify length now, once: the controller never changes its table during requests (seeded sampling stays reproducible)
+        // HIP with NO tier store (tier A, every expert resident; integrated or discrete): NO calibration.  Measured on the Strix Halo (Windows, gfx1151): with the calibration the adaptive controller ends on
+        // the plain path or drafts that are all rejected (acceptance 0.000, 29.5 tok/s); with the same adaptive controller and the calibration off (--spec-sweep ...,calibrate=0) the real request picks K from
+        // the cost model and its own acceptance and runs 42.1 tok/s (acceptance 0.633, ids exact); fixed K=1 / K=2 also run 41.4 / 42.1.  The synthetic calibration cycles there cost 141..146 ms per verify of
+        // 2..5 rows (real: 43.5 ms for 2 rows) or do not run as that length at all.  Every other path (CUDA, every HIP tier-store run: tier B / C, e.g. the R9700 pool) keeps its calibration.
+        bool hip_no_store = false;
+#if defined(STRATA_USE_HIP)
+        hip_no_store = provider_ == nullptr;
+#endif
+        if (hip_no_store && p.adaptive && p.mtp_calibrate) {
+            I.sp.mtp_calibrate = false;
+            std::fprintf(stderr, "ling32: MTP: HIP, all experts resident (no tier store): the adaptive K starts from the cost model (no calibration)\n");
+        }
+        if (p.adaptive && p.mtp_calibrate && !hip_no_store) {   // measure the cycle time of every verify length now, once: the controller never changes its table during requests (seeded sampling stays reproducible)
             std::string e2;
             if (!spec_calibrate(e2)) std::fprintf(stderr, "ling32: MTP calibration failed (%s); the adaptive K uses the cost model\n", e2.c_str());
         }

@@ -246,6 +246,141 @@ __global__ void __launch_bounds__(128) gemm_sk_w2_kernel(const uint8_t* __restri
     }
 }
 
+// ---- coalesced repack of the S8 trunk weights (STRATA_L32_W2_PACK=1, tc-mode 2): the S8_K matrix (a 262-byte superblock per row: fp16 D, 4 group-scale bytes, 256 q) is rewritten, per GEMM call, into a scratch laid
+// out for the A fragments, so that one 16-byte load per lane (512 contiguous bytes per wave) delivers two k16 steps, and the 32 group scales (float, Dh * u / 255 computed by the same expression as the unpacked kernel) of a
+// superblock's 32 rows are consecutive.  Per 32-row wave tile and superblock:  q part 8192 bytes at [(s2 * 2 + t) * 512 + lane * 16 + sub * 8]  (k16 step 2 s2 + sub, row tile t, lane = 16 h + row of the tile; the 8 bytes
+// are q bytes 16 (2 s2 + sub) + 8 h ..+7 of the row);  scale part 4 groups x 32 floats [g * 32 + row of the wave tile].  Same bytes, same fragments, same arithmetic: bit-identical to w2_core.
+constexpr size_t kW2PackBytes = static_cast<size_t>(128) << 20;   // scratch per stream; a matrix larger than this goes through in row blocks
+
+__global__ void __launch_bounds__(256) w2_pack_q_kernel(const uint8_t* __restrict__ W, int rows, int nsb, int row0, int nrows_pad, uint8_t* __restrict__ dst) {
+    const size_t gid = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (gid >= static_cast<size_t>(nrows_pad / 32) * nsb * 1024) return;
+    const int q8 = static_cast<int>(gid & 1023);
+    const size_t blk = gid >> 10;
+    const int sb = static_cast<int>(blk % nsb), wt = static_cast<int>(blk / nsb);
+    const int sub = q8 & 1, l = (q8 >> 1) & 31, st = q8 >> 6, t = st & 1, s2 = st >> 1;
+    const int s = 2 * s2 + sub, h = l >> 4, r16 = l & 15;
+    int row = row0 + wt * 32 + t * 16 + r16;
+    if (row >= rows) row = rows - 1;
+    const uint8_t* src = W + (static_cast<size_t>(row) * nsb + sb) * 262 + 6 + 8 * (2 * s + h);
+    uint2 v;
+    v.x = w2_ldu32(src);
+    v.y = w2_ldu32(src + 4);
+    reinterpret_cast<uint2*>(dst)[gid] = v;
+}
+
+__global__ void __launch_bounds__(256) w2_pack_eff_kernel(const uint8_t* __restrict__ W, int rows, int nsb, int row0, int nrows_pad, float* __restrict__ dst) {
+    const size_t gid = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (gid >= static_cast<size_t>(nrows_pad / 32) * nsb * 128) return;
+    const int rl = static_cast<int>(gid & 31), g = static_cast<int>((gid >> 5) & 3);
+    const size_t blk = gid >> 7;
+    const int sb = static_cast<int>(blk % nsb), wt = static_cast<int>(blk / nsb);
+    int row = row0 + wt * 32 + rl;
+    if (row >= rows) row = rows - 1;
+    const uint8_t* b = W + (static_cast<size_t>(row) * nsb + sb) * 262;
+    const float Dh = __half2float(__ushort_as_half(static_cast<unsigned short>(b[0] | (b[1] << 8))));
+    dst[gid] = group_scale<8>(b, Dh, g);
+}
+
+__device__ __forceinline__ wfrag_t w2_afrag_q8(uint32_t x, uint32_t y) {
+    uint4 r;
+    w2_ints4<8>(x, r.x, r.y);
+    w2_ints4<8>(y, r.z, r.w);
+    wfrag_t f;
+    __builtin_memcpy(&f, &r, 16);
+    return f;
+}
+
+// qp / effp: the repacked block of rows_blk rows (out is already offset to its first row)
+__global__ void __launch_bounds__(128) gemm_sk_w2p_kernel(const uint8_t* __restrict__ qp, const float* __restrict__ effp, int rows_blk, int K, const __half* __restrict__ xh, const __half* __restrict__ xl,
+                                                          const float* __restrict__ isc, int N, float* __restrict__ out, int out_stride, int accumulate) {
+    constexpr int NT = 4;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, h = lane >> 4;
+    const int wt = blockIdx.x * kW2Waves + warp;
+    const int row0 = wt * 32;
+    if (row0 >= rows_blk) return;
+    const int tok0 = blockIdx.y * 64;
+    const int ntv = min(NT, (N - tok0 + 15) >> 4);
+    const size_t dl = static_cast<size_t>(xl - xh);
+    const __half* xrow[NT];
+    const float* iscrow[NT];
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+        const int tk = tok0 + nt * 16 + (lane & 15);
+        xrow[nt] = xh + static_cast<size_t>(tk < N ? tk : N - 1) * K;
+        iscrow[nt] = isc + static_cast<size_t>(tk < N ? tk : N - 1) * (K >> 6);
+    }
+    const int nsb = K >> 8;
+    wacc_t tot[2][NT];
+#pragma unroll
+    for (int t = 0; t < 2; ++t)
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) tot[t][nt] = wacc_t{0, 0, 0, 0, 0, 0, 0, 0};
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* qb = qp + (static_cast<size_t>(wt) * nsb + sb) * 8192 + lane * 16;
+        const float* eb = effp + (static_cast<size_t>(wt) * nsb + sb) * 128;
+#pragma unroll 1
+        for (int g = 0; g < 4; ++g) {
+            wacc_t cg[2][NT];
+#pragma unroll
+            for (int t = 0; t < 2; ++t)
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt) cg[t][nt] = wacc_t{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (int sp = 0; sp < 2; ++sp) {
+                const int s2 = g * 2 + sp;
+                const uint4 v0 = *reinterpret_cast<const uint4*>(qb + (s2 * 2 + 0) * 512), v1 = *reinterpret_cast<const uint4*>(qb + (s2 * 2 + 1) * 512);
+#pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    const wfrag_t a0 = sub ? w2_afrag_q8(v0.z, v0.w) : w2_afrag_q8(v0.x, v0.y);
+                    const wfrag_t a1 = sub ? w2_afrag_q8(v1.z, v1.w) : w2_afrag_q8(v1.x, v1.y);
+                    const int k0 = sb * 256 + g * 64 + (sp * 2 + sub) * 16;
+#pragma unroll
+                    for (int nt = 0; nt < NT; ++nt) {
+                        if (nt < ntv) {
+                            const __half* p = xrow[nt] + k0;
+                            const wfrag_t bh = wmma_load(p, lane), bl = wmma_load(p + dl, lane);
+                            wacc_t c0 = wmma_f16(a0, bh, wacc_t{0, 0, 0, 0, 0, 0, 0, 0}), c1 = wmma_f16(a1, bh, wacc_t{0, 0, 0, 0, 0, 0, 0, 0});
+                            c0 = wmma_f16(a0, bl, c0);
+                            c1 = wmma_f16(a1, bl, c1);
+                            cg[0][nt] = cg[0][nt] + c0;
+                            cg[1][nt] = cg[1][nt] + c1;
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                const float4* e4 = reinterpret_cast<const float4*>(eb + g * 32 + t * 16 + h * 8);
+                const float4 e0 = e4[0], e1 = e4[1];
+                const float eff[8] = {e0.x, e0.y, e0.z, e0.w, e1.x, e1.y, e1.z, e1.w};
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    const float is = nt < ntv ? iscrow[nt][sb * 4 + g] : 1.0f;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) tot[t][nt][i] += (eff[i] * is) * cg[t][nt][i];
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+        const int tk = tok0 + nt * 16 + (lane & 15);
+        if (nt < ntv && tk < N) {
+#pragma unroll
+            for (int t = 0; t < 2; ++t)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int r = row0 + t * 16 + wmma_row_of(i, lane);
+                    if (r < rows_blk) {
+                        float* o = out + static_cast<size_t>(tk) * out_stride + r;
+                        *o = accumulate ? *o + tot[t][nt][i] : tot[t][nt][i];
+                    }
+                }
+        }
+    }
+}
+
 // Routed experts of a token batch, grouped by expert (tile = one expert, up to 16 pairs).  DN: the activation rows are the pairs themselves (act [P][K]), else the token of the pair (x [N][K], token = pair / top_k).
 // xh / xl / xm: the split activations; out [P][rows].
 template <int CODE, bool DN, int MODE, int NT>
@@ -317,6 +452,16 @@ static std::mutex& w2_mu() { static std::mutex m; return m; }
 
 static size_t w2_scratch_halves(size_t cap) { return 3 * cap + cap / 32 + 64; }   // hi | lo | mid | the inverse group scales (floats, one per 64 values)
 
+static std::map<cudaStream_t, uint8_t*>& w2p_map() { static std::map<cudaStream_t, uint8_t*> m; return m; }
+
+// the repack scratch of a stream (kW2PackBytes, allocated once; nullptr if the card has no room: the launch then takes the unpacked kernel)
+static uint8_t* w2p_scratch(cudaStream_t s) {
+    std::lock_guard<std::mutex> lk(w2_mu());
+    uint8_t*& p = w2p_map()[s];
+    if (!p && cudaMalloc(reinterpret_cast<void**>(&p), kW2PackBytes) != cudaSuccess) p = nullptr;
+    return p;
+}
+
 template <int MODE>
 static const __half* w2_split_impl(const float* x, size_t rows_n, int K, cudaStream_t s, size_t* dl, size_t* dm) {
     const size_t per = rows_n * K;
@@ -343,6 +488,24 @@ template <int CODE, int MODE>
 static void launch_w2(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) {
     size_t dl, dm;
     const __half* xh = w2_split_impl<MODE>(x, static_cast<size_t>(N), K, s, &dl, &dm);
+    if constexpr (CODE == 8) {
+        if (g_w2_pack > 0 && g_w2_nt >= 4 && MODE == 2 && N >= 128) {   // S8 trunk matrices: repack the weights into the fragment layout, then the packed GEMM (row blocks if the repack exceeds the scratch)
+            uint8_t* scr = w2p_scratch(s);
+            if (scr) {
+                const int nsb = K >> 8;
+                const int rb = static_cast<int>(kW2PackBytes / (static_cast<size_t>(nsb) * 320) / 32 * 32);
+                for (int r0 = 0; r0 < rows; r0 += rb) {
+                    const int nr = std::min(rb, rows - r0), nrp = (nr + 31) / 32 * 32;
+                    float* effp = reinterpret_cast<float*>(scr + static_cast<size_t>(nrp) * nsb * 256);
+                    w2_pack_q_kernel<<<static_cast<unsigned>((static_cast<size_t>(nrp / 32) * nsb * 1024 + 255) / 256), 256, 0, s>>>(W, rows, nsb, r0, nrp, scr);
+                    w2_pack_eff_kernel<<<static_cast<unsigned>((static_cast<size_t>(nrp / 32) * nsb * 128 + 255) / 256), 256, 0, s>>>(W, rows, nsb, r0, nrp, effp);
+                    const dim3 grid((nrp / 32 + kW2Waves - 1) / kW2Waves, (N + 63) / 64);
+                    gemm_sk_w2p_kernel<<<grid, 128, 0, s>>>(scr, effp, nr, K, xh, xh + dl, reinterpret_cast<const float*>(xh + 3 * dl), N, out + r0, out_stride, accumulate ? 1 : 0);
+                }
+                return;
+            }
+        }
+    }
     if (g_w2_nt >= 4) {   // 64 tokens per block: every decoded weight fragment feeds twice the WMMAs (gfx12 only by default)
         const dim3 grid((rows + kW2Rows * kW2Waves - 1) / (kW2Rows * kW2Waves), (N + 63) / 64);
         gemm_sk_w2_kernel<CODE, MODE, 4><<<grid, 128, 0, s>>>(W, rows, K, xh, xh + dl, (MODE & 1) ? xh + dm : nullptr, reinterpret_cast<const float*>(xh + 3 * dl), N, out, out_stride, accumulate ? 1 : 0);

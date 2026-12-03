@@ -5534,7 +5534,7 @@
    "first_commit": "486402e1b2",
    "first_date": "2026-12-03",
    "since": null,
-   "last_commit": "486402e1b2",
+   "last_commit": "1109ad7b3e",
    "last_date": "2026-12-03",
    "status": "rollback",
    "owner": "sycl/prefill",
@@ -34516,7 +34516,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1243,
+     "line": 1246,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34549,7 +34549,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_kernels.cu",
-     "line": 586,
+     "line": 588,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34918,7 +34918,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1796,
+     "line": 1800,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35242,7 +35242,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1919,
+     "line": 1934,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35308,7 +35308,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1647,
+     "line": 1650,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35341,7 +35341,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1648,
+     "line": 1651,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35380,7 +35380,7 @@
     },
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 866,
+     "line": 869,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35413,7 +35413,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1753,
+     "line": 1768,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36184,7 +36184,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 901,
+     "line": 904,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36250,7 +36250,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1687,
+     "line": 1702,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36316,7 +36316,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 938,
+     "line": 941,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36448,7 +36448,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 929,
+     "line": 932,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36664,7 +36664,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_kernels.cu",
-     "line": 20,
+     "line": 21,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36719,6 +36719,39 @@
    "status": "research",
    "owner": "L32",
    "note": "AMD WMMA (gfx11 / gfx12) trunk GEMM: tokens per block = 16 x this (2 or 4); 0 / unset = by the device (4 on gfx12)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_W2_PACK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_kernels.cu",
+     "line": 20,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "-1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "L32",
+   "note": "AMD gfx12 trunk GEMM (S8, tc-mode 2): repack the weights per call into the fragment layout, bit-identical; default 1 on gfx12, 0 = the unpacked kernel (rollback). Config parts pack0 / pack1.",
    "retire_after": "",
    "retired_in": ""
   },
