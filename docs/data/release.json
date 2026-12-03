@@ -6,6 +6,7 @@
  "terminal_version": "0.2.25",
  "control_version": "0.1.73",
  "engine_version": "0.1.73",
+ "planned_families": ["ling32"],
  "assets": [
   "SHA256SUMS.txt",
   "Strata-0.2.25-linux-x86_64.AppImage",
