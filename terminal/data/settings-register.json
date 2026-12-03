@@ -33793,9 +33793,9 @@
    "since": null,
    "last_commit": "13a3ccd4e0",
    "last_date": "2026-12-03",
-   "status": "",
+   "status": "research",
    "owner": "",
-   "note": "",
+   "note": "L32-HIP: route the next layer early (AMD, f-ling32-int 6d7e4a9d97); research, default off, not set by the launcher",
    "retire_after": "",
    "retired_in": ""
   },
