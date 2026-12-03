@@ -179,6 +179,7 @@ class LaunchSettings:
     tier: str | None = None                    # Ling-3.2-Air: auto | A | B | C (None = auto: Strata chooses from video memory, RAM and disk)
     vram_budget: float | None = None           # Ling-3.2-Air: GiB of the card the engine may use (None = what is free)
     ram_budget: float | None = None            # Ling-3.2-Air: GiB of RAM the engine may hold (None = the available RAM less 6 GiB)
+    expert_skip: str | None = None             # Ling-3.2-Air expert skip: None = as installed (off), "off", "medium" (--skip-tau 0.05: faster, slightly less exact; the NVIDIA 24 GB class in tier B / C on Linux only)
     turbo_ssd: bool = False                    # Ling-3.2-Air tier C: skip cold experts once memory covers enough of the routing weight: faster, may change answers (off unless asked)
     mtp: str | None = None                     # None = as installed (draft layer on); "off" starts without it (less graphics memory and RAM, slower); "on" overrides an installed "off"
     tune: str = "skip"                         # quick | thorough | skip
@@ -418,6 +419,22 @@ def old_nvidia_cards(cards) -> list[dict]:
     return out
 
 
+def expert_skip_applies(s: LaunchSettings, comp) -> bool:
+    """Is the Ling expert skip offered on this computer for these settings (ling32_fit.expert_skip_applies: NVIDIA, Linux, the 24 GB class, a plan in tier B or C).  Never raises."""
+    try:
+        if s.family != "ling-3.2-air" or str(getattr(comp, "engine_vendor", "") or "").lower() != "nvidia":
+            return False
+        from strata_control import ling32_family, ling32_fit
+        vram_gb = getattr(comp, "main_vram_gb", None) or None
+        mtp_mode = ling32_fit.mtp_mode(s.mtp, default_on=ling32_family.DEFAULT_MTP, vram_gib=vram_gb, unified=False)
+        adv = ling32_fit.advise(vram_gb, float(getattr(comp, "ram_gb", 0.0) or 0.0), unified=False, tier=s.tier or "auto", vram_budget_gib=s.vram_budget or 0.0, ram_budget_gib=s.ram_budget or 0.0,
+                                turbo_ssd=bool(s.turbo_ssd), ctx=s.context, vision=s.vision not in ("off", "no"), vision_device=s.vision if s.vision in ("gpu", "cpu") else "auto",
+                                mtp="auto" if mtp_mode == "auto" else mtp_mode == "on", backend="cuda", card_gib=vram_gb)
+        return ling32_fit.expert_skip_applies("cuda", vram_gb, adv.get("tier"))
+    except Exception:                                         # noqa: BLE001
+        return False
+
+
 def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, disk_free_gb: float | None = None, unified: bool = False, vendor: str | None = None,
                  cards=None) -> list[Notice]:
     """Ling-3.2-Air: what the memory tier will be on this computer and what the person chose for it (strata_control/ling32_fit.py, the engine's planner): the tier and its
@@ -474,6 +491,9 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
             out.append(Notice("warn", ling32_fit.MTP_SMALL_CARD_NOTE, ""))
         from strata_control import ling32_family
         out.append(Notice("warn", f"MTP sidecar licence: {ling32_family.MTP_LICENSE['spdx']}. {ling32_family.MTP_LICENSE['attribution']}", ""))
+    if s.expert_skip == "medium":
+        out.append(Notice("warn", ling32_fit.EXPERT_SKIP_NOTE if ling32_fit.expert_skip_applies(engine_backend, vram_gb, adv["tier"]) else
+                          "--expert-skip changes nothing here: it is offered for an NVIDIA card of the 24 GB class (3090, 4090) on Linux when the plan streams experts (tier B or C).", ""))
     if s.turbo_ssd:
         out.append(Notice("warn", ling32_fit.TURBO_SSD_NOTE if adv["tier"] == "C" else "--turbo-ssd changes nothing here: it only acts in tier C and this computer plans another tier.",
                           "Take the flag away to get exact answers again."))
@@ -608,6 +628,8 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
             parts.append(f"--ram-budget-gib {s.ram_budget:g}")
         if s.turbo_ssd:
             parts.append("--turbo-ssd")
+        if s.expert_skip:
+            parts.append(f"--expert-skip {s.expert_skip}")
         parts.append(f"--tune {s.tune}")
         if s.tune_allow_small:
             parts.append("--tune-allow-small")
