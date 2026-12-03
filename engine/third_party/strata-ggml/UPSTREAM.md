@@ -11,8 +11,8 @@ The ggml authors, in `LICENSE` beside this file (a copy of llama.cpp's `LICENSE`
 `tools/check_vendored.py` compares with this file.
 
 The tree keeps llama.cpp's layout (`ggml/include`, `ggml/src/...`), so `third_party/strata-ggml` can stand in for a llama.cpp checkout:
-the CMake files take `${root}/ggml` and nothing else. `-DSTRATA_GGML_DIR=<llama.cpp checkout>` still builds from such a checkout instead of this
-folder (an override kept for two releases, then removed).
+the CMake files take `${root}/ggml` and nothing else. `-DSTRATA_ORACLE_GGML_DIR=<llama.cpp checkout>` (tests only) builds the oracle from such a checkout instead of this
+folder (a test-oracle option).
 
 ## What is here and what is not
 

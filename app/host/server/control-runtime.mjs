@@ -80,7 +80,13 @@ export function findControl({ env = process.env, platform = process.platform, ex
  * "an API key was given but it is empty".
  */
 export function sourceServerEnvironment(env = process.env) {
-  const next = { ...env, PYTHONUNBUFFERED: '1', PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' };
+  const next = {
+    STRATA_INKLING_SHARED_PREFIX: '1',
+    ...env,
+    PYTHONUNBUFFERED: '1',
+    PYTHONUTF8: '1',
+    PYTHONIOENCODING: 'utf-8',
+  };
   delete next.STRATA_API_KEY;
   return next;
 }
@@ -90,6 +96,7 @@ export function controlEnvironment(control, { env = process.env, components = co
   const next = { ...env };
   for (const key of ['PYTHONHOME', 'PYTHONPATH', 'PYTHONSTARTUP', 'VIRTUAL_ENV', 'STRATA_PYTHON', 'STRATA_NATIVE_PYTHON', 'STRATA_API_KEY']) delete next[key];
   const result = {
+    STRATA_INKLING_SHARED_PREFIX: '1',
     ...next,
     PYTHONNOUSERSITE: '1', PYTHONUTF8: '1', PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8',
     STRATA_NO_ACQUIRE: '1', STRATA_COMPONENTS_DIR: components,
@@ -111,8 +118,12 @@ export function controlEnvironment(control, { env = process.env, components = co
  * The environment of the installer process (tools/strata_mcp.py): Control's, with acquiring still forbidden for the process
  * itself. Only the install job it starts when the user asks to download a model lifts that for its own children.
  */
-export function installerEnvironment(control, { env = process.env, installDir, components = componentsDirectory({ env }) } = {}) {
-  return { ...controlEnvironment(control, { env, components }), STRATA_CONTROL_INSTALL: '1', ...(installDir ? { STRATA_INSTALL_DIR: installDir } : {}) };
+export function installerEnvironment(control, { env = process.env, installDir, components = componentsDirectory({ env }), modelPort = null, probeDefaultPort = false } = {}) {
+  const portEnv = Number.isInteger(modelPort) && modelPort >= 1024 && modelPort <= 65535
+    ? { STRATA_MODEL_PORT: String(modelPort) }
+    : {};
+  const skipDefault = !probeDefaultPort && modelPort !== 8080 ? { STRATA_NO_DEFAULT_PORT: '1' } : {};
+  return { ...controlEnvironment(control, { env, components }), STRATA_CONTROL_INSTALL: '1', ...(installDir ? { STRATA_INSTALL_DIR: installDir } : {}), ...portEnv, ...skipDefault };
 }
 
 export class ControlError extends Error {
