@@ -132,3 +132,4 @@ endif()
 
 target_compile_definitions(strata-inkling PRIVATE INKLING_ENABLE_HIP=1)
 target_link_libraries(strata-inkling PRIVATE strata_inkling_hip)
+target_link_libraries(strata_inkling_hip PUBLIC strata_inkling_core)
