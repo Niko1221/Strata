@@ -2326,12 +2326,11 @@ __global__ void k_q8s_sm75(Q8Segs g, int rows, const int8_t* tq, const float* td
     q8s_block<T, 2, true, false>(g, rows, COLS, nullptr, tq, td, blockIdx.x);
 }
 
-template <int T>
-void q8s_sm75(const Q8Segs& g, int rows, int cols, const int8_t* tq, const float* td, cudaStream_t stream) {
+template <int T, int COLS>
+void q8s_sm75(const Q8Segs& g, int rows, const int8_t* tq, const float* td, cudaStream_t stream) {
     constexpr int tile = 2 * Q8S_THREADS / 32;
     const int blocks = (rows + tile - 1) / tile;
-    if (cols == 2560) k_q8s_sm75<T, 2560><<<blocks, Q8S_THREADS, 0, stream>>>(g, rows, tq, td);
-    else k_q8s_sm75<T, 3072><<<blocks, Q8S_THREADS, 0, stream>>>(g, rows, tq, td);
+    k_q8s_sm75<T, COLS><<<blocks, Q8S_THREADS, 0, stream>>>(g, rows, tq, td);
 }
 #endif
 template <int R, bool SPLIT, bool SEG>
@@ -2367,13 +2366,22 @@ void q8s_launch(const Q8Segs& g, int rows, int cols, const block_q8_1* y, int T,
 #if FNX_SM75_COMPUTE
     if constexpr (!SEG) {
         static const bool tuned = env_int("FNX_DENSE_TUNED", 0) != 0;
-        if (tuned && tq && (cols == 2560 || cols == 3072) &&
-            (rows >= 8192 || (rows == N && (cols == 3072 || T == 4 || T == 7)))) {
-            switch (T) {
-                case 1: q8s_sm75<1>(g, rows, cols, tq, td, s); return;
-                case 3: q8s_sm75<3>(g, rows, cols, tq, td, s); return;
-                case 4: q8s_sm75<4>(g, rows, cols, tq, td, s); return;
-                case 7: q8s_sm75<7>(g, rows, cols, tq, td, s); return;
+        if (tuned && tq) {
+            // The output projections won at T=1/3/4. Keep T=7 on the
+            // reference kernel for this shape, where the two-row tile regressed.
+            if (rows == N && cols == 3072) {
+                switch (T) {
+                    case 1: q8s_sm75<1, 3072>(g, rows, tq, td, s); return;
+                    case 3: q8s_sm75<3, 3072>(g, rows, tq, td, s); return;
+                    case 4: q8s_sm75<4, 3072>(g, rows, tq, td, s); return;
+                }
+            }
+            // The two-card recurrent QKV and gate projection.
+            if (rows == 8192 && cols == N) {
+                switch (T) {
+                    case 1: q8s_sm75<1, N>(g, rows, tq, td, s); return;
+                    case 7: q8s_sm75<7, N>(g, rows, tq, td, s); return;
+                }
             }
         }
     }

@@ -76,6 +76,16 @@ The following switches are off by default. They can be tested separately on the 
 | `FNX_ATTN_WARPS=1` | Use the warp attention kernel for single-lane decode windows of up to 16 tokens. |
 | `FNX_TC_GU=1` | Fuse routed IQ gate/up and shared-expert down for eligible multi-token decode windows. |
 | `FNX_TC_DOWN=1` | Use integer Tensor Cores for eligible Q2_0 and IQ4_NL down projections. |
+| `FNX_DENSE_TUNED=1` | Tune eligible dense Q8 matvecs with split activation storage. |
+
+The dense Q8 switch selects the following matrix shapes and token counts. Other shapes, segmented calls and interleaved-only activations use the reference kernels.
+
+| Rows ¡Á columns | Tokens |
+| --- | --- |
+| 2560 ¡Á 3072 | 1, 3, 4 |
+| 8192 ¡Á 2560 | 1, 7 |
+
+With `-DSTRATA_BUILD_TESTS=ON`, build `split_sm75_dense_test` and run `ctest --test-dir <build> -R '^split_sm75_dense_'`. Both switch settings run the same CPU oracle on each visible SM75 card and check that padded output remains untouched.
 
 The expert dispatchers use the ordinary kernels when the weights or window do not meet those conditions. The numerical tests for these paths ran on two NVLink-connected 22 GiB RTX 2080 Ti cards.
 
