@@ -1,8 +1,8 @@
 # Install Hakua / Strata on Windows
 
-## Hakua 0.10.2
+## Hakua 0.10.3
 
-Finish active requests, quit Strata from the tray, then run the [Windows installer](https://github.com/zapabob/Strata/releases/download/v0.10.2/Strata-0.10.2-windows-x64-setup.exe) with your usual Windows account. It updates the existing per-user installation, usually `%LOCALAPPDATA%\Programs\Strata`, and retains the model library, profiles and chat data. This unsigned release uses manual app updates through the fork’s GitHub Releases page. Compare the downloads against the [SHA-256 list](https://github.com/zapabob/Strata/releases/download/v0.10.2/SHA256SUMS.txt). The [offline bundle](https://github.com/zapabob/Strata/releases/download/v0.10.2/Strata-0.10.2-windows-x64.tar.7z) and standalone CUDA 13.5 engine archive (`strata-engine-0.10.2-windows-x86_64-cuda-cuda13.tar.gz`) carry the native engine with `--loop-adapter`, `--loop-passes`, and `--loop-cd-omega` compiled in. Model weights are downloaded separately.
+Finish active requests, quit Strata from the tray, then run the [Windows installer](https://github.com/zapabob/Strata/releases/download/v0.10.3/Strata-0.10.3-windows-x64-setup.exe) with your usual Windows account. It updates the existing per-user installation, usually `%LOCALAPPDATA%\Programs\Strata`, and retains the model library, profiles and chat data. This unsigned release uses manual app updates through the fork’s GitHub Releases page. Compare the downloads against the [SHA-256 list](https://github.com/zapabob/Strata/releases/download/v0.10.3/SHA256SUMS.txt). The [offline bundle](https://github.com/zapabob/Strata/releases/download/v0.10.3/Strata-0.10.3-windows-x64.tar.7z) and standalone CUDA 13.5 engine archive (`strata-engine-0.10.3-windows-x86_64-cuda-cuda13.tar.gz`) carry the native engine with `--loop-adapter`, `--loop-passes`, and `--loop-cd-omega` compiled in. Model weights are downloaded separately.
 
 ### Connect to Inkling2-OS
 
