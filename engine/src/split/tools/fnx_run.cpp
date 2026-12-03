@@ -436,14 +436,23 @@ static int env_ctx(int need) {
 }
 static int lab_check(fnx::Model& m, int argc, char** argv) {
     const std::string mode = argv[2];
-    const char* long64 = "ref/long64.bin";
-    const std::vector<int> toks = ref_tokens(long64);
 #if FNX_SM75_MEMORY
     if (mode == "reclaim") {
         constexpr int first = 4096, windows = 16, second = 4096;
         constexpr int resume = first + windows;
-        if (toks.size() <= resume + second)
-            throw std::runtime_error("reclaim: long64 reference is too short");
+        std::ifstream input(argv[3], std::ios::binary);
+        std::vector<int> toks(resume + second + 1);
+        for (int& token : toks) {
+            unsigned char raw[4];
+            if (!input.read(reinterpret_cast<char*>(raw), sizeof(raw)))
+                throw std::runtime_error("reclaim: expected at least " + std::to_string(toks.size()) +
+                                         " little-endian int32 token IDs in " + argv[3]);
+            const uint32_t id = uint32_t(raw[0]) | (uint32_t(raw[1]) << 8) |
+                                (uint32_t(raw[2]) << 16) | (uint32_t(raw[3]) << 24);
+            if (id >= (uint32_t) m.vocab)
+                throw std::runtime_error("reclaim: token ID outside the model vocabulary");
+            token = (int) id;
+        }
         for (const auto& card : m.cards)
             if (!card.ec.max_extra_slots)
                 throw std::runtime_error("reclaim: enable FNX_PF_DECODE_CACHE with a nonzero cold-expert budget");
@@ -498,6 +507,8 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
         return 0;
     }
 #endif
+    const char* long64 = "ref/long64.bin";
+    const std::vector<int> toks = ref_tokens(long64);
     if (mode == "read") {
         if (argc < 4) { std::fprintf(stderr, "read needs N [N...]\n"); return 2; }
         for (int i = 3; i < argc; ++i) {
@@ -1029,13 +1040,19 @@ static bool args_ok(int argc, char** argv) {
     const std::string mode = argc >= 3 ? argv[2] : "";
     const bool plain = mode == "check" || mode == "gen" || mode == "rows" || mode == "bench" || mode == "bench_step" || mode == "mtp" ||
                        mode == "spec" || mode == "logits";
+#if FNX_SM75_MEMORY
+    if (mode == "reclaim" && argc != 4) {
+        std::fputs("usage: fnx_run MODEL.gguf reclaim PROMPT.i32\n", stderr);
+        return false;
+    }
+#endif
     if (lab_mode(mode) || (plain && argc >= 4)) return true;
     std::fputs("usage: fnx_run MODEL.gguf MODE ARGS...\n"
                "  check REF.bin OUT.bin [W] | gen REF.bin N | rows REF.bin T N | bench REF.bin T N | bench_step REF.bin L N C [step]\n"
                "  mtp RT_DIR REF.bin N K [VOCAB [LK]] | spec REF.bin GEN.txt K [BAD%] | logits PROMPT.bin CONT.lgr T OUT.lgr\n"
                "  exact [NAME] | read N [N...] | decode [N] [K] [LK] [SAMPLES] | bdecode [LANES] [N] [PROMPTS] | cache2 | batch [GEN] | compare REF.lgr OTHER.lgr\n"
 #if FNX_SM75_MEMORY
-               "  reclaim\n"
+               "  reclaim PROMPT.i32\n"
 #endif
                , stderr);
     return false;

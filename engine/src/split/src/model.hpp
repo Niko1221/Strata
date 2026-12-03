@@ -4,6 +4,9 @@
 #pragma once
 
 #include <cstdint>
+#if FNX_SM75_MEMORY
+#include <memory>
+#endif
 #include <string>
 #include <vector>
 
@@ -244,6 +247,12 @@ struct Store;
 // here by this process's settings)
 enum class Load { PLAIN, HOLD, ATTACH };
 struct Model {
+#if FNX_SM75_MEMORY
+    struct ColdExpertFree { void operator()(void* ptr) const noexcept; };
+    using ColdExpertBuffer = std::unique_ptr<void, ColdExpertFree>;
+    // Each load worker owns its card's vector. Storage outlives the card tables.
+    std::vector<ColdExpertBuffer> cold_expert_buffers[NCARD];
+#endif
     Gguf g;
     std::vector<CardW> cards;
     const Tensor* tok_embd = nullptr;  // stays in the mapping: rows are gathered on the host

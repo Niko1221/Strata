@@ -268,6 +268,7 @@ struct Up {
 #if FNX_SM75_MEMORY
     const std::vector<std::vector<char>>* static_res = nullptr;
     int static_layer = -1;
+    std::vector<Model::ColdExpertBuffer>* cold_expert_buffers = nullptr;
 #endif
     template <typename T> T* put(const void* host, size_t bytes) {
         void* d = nullptr;
@@ -325,7 +326,9 @@ struct Up {
             uint8_t* dp = nullptr;
             if (cold) {
                 ck(cudaHostAlloc((void**) &hp, cold * stride, cudaHostAllocMapped), "static experts: cold host copy");
+                Model::ColdExpertBuffer buffer(hp);
                 ck(cudaHostGetDevicePointer((void**) &dp, hp, 0), "static experts: mapped pointer");
+                cold_expert_buffers->push_back(std::move(buffer));
                 c.host_bytes += cold * stride;
             }
             std::vector<uint8_t> packed(hot * stride);
@@ -858,7 +861,11 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
 // once this card is through with it.
 // host_experts: every routed expert to a host copy (an ExpertCache, or the lab's holder); store: the holder's shared memory
 void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resident, const std::vector<double>* arena_score,
-               Store* store, bool host_experts) {
+               Store* store, bool host_experts
+#if FNX_SM75_MEMORY
+               , std::vector<Model::ColdExpertBuffer>& cold_expert_buffers
+#endif
+               ) {
     ck(cudaSetDevice(c.dev), "cudaSetDevice");
     Up up{c, store};
 #if FNX_SM75_MEMORY
@@ -870,7 +877,10 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         host_experts = std::any_of(resident.begin(), resident.end(), [](const auto& layer) {
             return std::find(layer.begin(), layer.end(), char{0}) != layer.end();
         });
-        if (host_experts) up.static_res = &resident;
+        if (host_experts) {
+            up.static_res = &resident;
+            up.cold_expert_buffers = &cold_expert_buffers;
+        }
     }
 #endif
     auto L = [&](int l, const char* s) -> const Tensor& { return st.t(l, "blk." + std::to_string(l) + "." + s); };
@@ -1643,7 +1653,11 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         th.emplace_back([&, c] {
             try {
                 load_card(st, cards[c], resident, arena ? &score : nullptr, how == Load::HOLD ? store : nullptr,
-                          how == Load::HOLD || !resident.empty());
+                          how == Load::HOLD || !resident.empty()
+#if FNX_SM75_MEMORY
+                          , cold_expert_buffers[c]
+#endif
+                          );
             } catch (const std::exception& e) {
                 errs[c] = e.what();
 #if FNX_SM75_MEMORY
@@ -1663,6 +1677,12 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     std::fprintf(stderr, "fnx: weights read in %.1f s of reading (%.1f GB from the disk%s, %.1f GB from the page cache), placed in %.1f s\n",
                  st.read_seconds(), disk, rate, cache, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
+
+#if FNX_SM75_MEMORY
+void Model::ColdExpertFree::operator()(void* ptr) const noexcept {
+    cudaFreeHost(ptr);
+}
+#endif
 
 void Model::choose_residency() {
     resident.clear();
