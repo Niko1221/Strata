@@ -360,8 +360,12 @@ class EngineArgs(unittest.TestCase):
         self.assertEqual(args, ["--ctx", "32768", "--chunk", "4096", "--tc", "16", "--tc-moe", "128", "--graph", "--mla-kernel", "simt"])
 
     def test_a_small_card_gets_a_small_chunk_and_the_plan_is_in_the_result(self):
-        args, adv = setup.ling32_engine_args(ns(), 8.0, 16.0, False, 32768)
-        self.assertEqual(args[args.index("--chunk") + 1], "256")
+        args, adv = setup.ling32_engine_args(ns(), 5.9, 16.0, False, 32768)
+        self.assertEqual(args[args.index("--chunk") + 1], "256")           # a 6 GB card: the small chunk
+        args, adv = setup.ling32_engine_args(ns(), 8.0, 16.0, False, 32768, pin_half=False)
+        self.assertEqual(args[args.index("--chunk") + 1], "2048")          # the 8 GB class on Linux: 2048 (the loader-reserve fix)
+        args, adv = setup.ling32_engine_args(ns(), 8.0, 64.0, False, 32768, pin_half=True)
+        self.assertEqual(args[args.index("--chunk") + 1], str(setup.ling32_fit.WINDOWS_TIER_C_CHUNK))   # Windows in tier C: the one constant
         self.assertEqual(adv["tier"], "C")
         self.assertNotIn("--tier", args)                         # auto: the engine plans by itself with the same rule
 
@@ -715,7 +719,7 @@ class Install(unittest.TestCase):
         rc, w, says, _ = self.run_install(vram_gb=8.0, ram=16)
         self.assertEqual(rc, 0)
         self.assertTrue(any("warn" in s and "read from the SSD" in s for s in says))
-        self.assertEqual(w["cfg"]["args"][w["cfg"]["args"].index("--chunk") + 1], "256")
+        self.assertEqual(w["cfg"]["args"][w["cfg"]["args"].index("--chunk") + 1], str(setup.ling32_fit.WINDOWS_TIER_C_CHUNK) if setup.WIN else "2048")   # 8 GB: 2048, Windows tier C the constant
 
 
 class ConfigAndCatalog(unittest.TestCase):
