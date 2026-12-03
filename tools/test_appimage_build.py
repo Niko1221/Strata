@@ -68,6 +68,9 @@ class Manifest(unittest.TestCase):
         self.assertIn('NODE_VERSION="${STRATA_NODE_VERSION:-%s}"' % self.m["node"]["version"], t)
         self.assertTrue(self.m["node"]["url"].endswith("node-v%s-linux-x64.tar.gz" % self.m["node"]["version"]))
 
+    def test_rust_is_pinned(self):
+        self.assertRegex(self.m["rust"]["toolchain"], r"^\d+\.\d+\.\d+$")
+
     def test_harness_pin_commit(self):
         pin = json.loads((ROOT / "app" / "desktop" / "harness-pin.json").read_text(encoding="utf-8"))
         self.assertEqual(self.m["harness"]["pin_commit"], pin["commit"])

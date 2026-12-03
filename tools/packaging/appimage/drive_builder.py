@@ -28,6 +28,7 @@ from pathlib import Path
 KIT = Path(__file__).resolve().parent
 REMOTE_KIT = "/root/appimage-kit"
 REMOTE_STATE_DEFAULT = "/root/appimage-build"
+CHUNK = 8 << 20
 BANNER = ("Have fun", "AI agents", "Welcome", "vast.ai")
 
 
@@ -72,6 +73,29 @@ class Builder:
             time.sleep(5)
         raise RuntimeError("scp failed: %s" % remote)
 
+    def send_chunked(self, local, remote):
+        """A big file as numbered chunks, each its own scp: a host that resets connections costs one chunk, not the file. A chunk whose remote size is
+        right is not sent again, so a repeated call resumes."""
+        import tempfile
+        size = local.stat().st_size
+        rdir = remote + ".parts"
+        self.ssh("mkdir -p %s" % shlex.quote(rdir))
+        rc, out = self.ssh("cd %s && stat -c '%%n %%s' p* 2>/dev/null" % shlex.quote(rdir), check=False)
+        have = {l.split()[0]: int(l.split()[1]) for l in out.splitlines() if len(l.split()) == 2}
+        n = (size + CHUNK - 1) // CHUNK
+        with open(local, "rb") as f, tempfile.TemporaryDirectory() as td:
+            for i in range(n):
+                name = "p%04d" % i
+                want = min(CHUNK, size - i * CHUNK)
+                if have.get(name) == want:
+                    continue
+                f.seek(i * CHUNK)
+                part = Path(td) / name
+                part.write_bytes(f.read(want))
+                self.scp_to(part, "%s/%s" % (rdir, name))
+                print("  chunk %d/%d of %s" % (i + 1, n, local.name), flush=True)
+        self.ssh("cd %s && cat p* > %s && cd / && rm -rf %s" % (shlex.quote(rdir), shlex.quote(remote), shlex.quote(rdir)))
+
     def send_if_new(self, local, remote):
         """Copy local -> remote unless the remote file already has the same sha256."""
         local = Path(local)
@@ -81,7 +105,10 @@ class Builder:
             print("already on the builder: %s" % local.name)
             return
         t0 = time.time()
-        self.scp_to(local, remote)
+        if local.stat().st_size > CHUNK:
+            self.send_chunked(local, remote)
+        else:
+            self.scp_to(local, remote)
         print("sent %s (%.1f MB in %.0f s)" % (local.name, local.stat().st_size / 1e6, time.time() - t0))
         rc, out = self.ssh("sha256sum %s | cut -d' ' -f1" % shlex.quote(remote))
         if out.strip() != want:
@@ -90,10 +117,21 @@ class Builder:
 
 def cmd_up(b, a):
     b.ssh("mkdir -p %s %s/upload" % (REMOTE_KIT, b.state))
-    for f in sorted(KIT.iterdir()):
-        if f.is_file() and f.name not in ("__pycache__",) and not f.name.startswith("test_"):
-            b.scp_to(f, "%s/%s" % (REMOTE_KIT, f.name))
-    b.ssh("chmod +x %s/*.sh" % REMOTE_KIT)
+    # the kit goes as ONE file: every scp costs a connection set-up of several seconds through a rental proxy
+    import tarfile, tempfile
+    with tempfile.TemporaryDirectory() as td:
+        tgz = Path(td) / "kit.tgz"
+        with tarfile.open(tgz, "w:gz") as tf:
+            for f in sorted(KIT.iterdir()):
+                if f.is_file() and not f.name.startswith("test_"):
+                    ti = tf.gettarinfo(str(f), arcname=f.name)
+                    ti.mode = 0o755 if f.suffix == ".sh" else 0o644
+                    ti.uid = ti.gid = 0
+                    ti.uname = ti.gname = "root"
+                    with open(f, "rb") as fh:
+                        tf.addfile(ti, fh)
+        b.scp_to(tgz, "%s/kit.tgz" % REMOTE_KIT)
+    b.ssh("cd %s && tar xzf kit.tgz && rm kit.tgz && chmod +x *.sh" % REMOTE_KIT)
     m = json.loads((KIT / "inputs.manifest.json").read_text(encoding="utf-8"))
     inputs = Path(a.inputs)
     for key in ("harness", "runtime"):

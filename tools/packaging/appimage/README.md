@@ -62,7 +62,7 @@ Logs: `<state>/log/<stage>.log`.
 | input | where it comes from |
 |---|---|
 | node 24.12.0 linux-x64 | nodejs.org, fetched by the builder, sha256 pinned |
-| Rust | static.rust-lang.org, fetched by the builder (toolchain version in the manifest; pin it to the version of the last green build) |
+| Rust | static.rust-lang.org, fetched by the builder (toolchain pinned in the manifest to the version of the last green build, 1.100.1) |
 | apt packages, jammy base | the Ubuntu mirrors |
 | source | the public repo (or a `git archive` upload) |
 | Terminal archive | built on the builder (or uploaded) |

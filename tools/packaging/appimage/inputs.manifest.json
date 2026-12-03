@@ -28,9 +28,9 @@
     "note": "The staged Linux Harness (pnpm deploy --prod of the pinned commit plus the three Strata patches, stage-harness.mjs output), as packed by pack_inputs.sh from z440 /data/split-pkg/rc216-harness5/staged. files / bytes / tree are checked after unpacking (tree_digest.py), and check_harness_bundle.py checks it against app/desktop/harness-pin.json before and after the build."
   },
   "rust": {
-    "toolchain": "stable",
+    "toolchain": "1.100.1",
     "rustup_init_url": "https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init",
-    "note": "PINNED_BELOW_AFTER_FIRST_GREEN_RUN"
+    "note": "rustc 1.100.1 (20ddd0171 2026-11-25), the version of the first green run of the script (v0.2.25 commit). Change it with --rust-toolchain stable to try a newer one; put the version of the next green build here."
   },
   "apt": {
     "mirror_candidates": ["http://archive.ubuntu.com/ubuntu"]
