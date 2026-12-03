@@ -308,7 +308,10 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
             prof = profile if family_def.get("profile") else Path(src) / "data" / "expert-profile-sycl.bin"
             if not prof.exists():
                 return None, [f"the expert profile {prof} is missing"]
+            from strata_control import intel_app
             args += ["--expert-profile", str(prof), "--expert-cache", "auto", "--prefill", "4096", "--spec", "2"]
+            if not intel_app.QWEN_SYCL_WINDOWS_PACKS.get(str(model), True):        # IQ2_XS / IQ3_S: plain decode (a 2-token window with the suffix drafter off; the engine needs T >= 2 for a native pack)
+                args += ["--suffix-draft", "0"]
         else:
             args += ["--expert-profile", str(profile), "--expert-cache", "auto", "--prefill", "auto", "--spec", "4", "--spec-min-p", "0.5"]
         if mtp.exists() and not feed and not win_sycl:                    # the Flash-Next draft layer is not a feed model's own (a feed entry carries no MTP head yet)

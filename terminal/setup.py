@@ -9609,7 +9609,7 @@ def intel_control_setup(a) -> int:
     step(1, "checking this computer")
     family = a.family or "qwen"
     kind = "inkling" if family in INKLING_FAMILIES else "hy4" if family in HY4_FAMILIES else "qwen"
-    if not intel_app.route_here(kind, model=a.model if kind == "qwen" else None):
+    if not intel_app.route_here(kind, model=a.model if kind == "qwen" else None, family=family if kind == "qwen" else None):
         fail("this model has no Intel Arc engine for this computer yet", "Linux runs every Intel route; Windows runs Ling-3.2-Air and Inkling-2-Mini; there is no Mac Intel engine")
     if family in HY4_FAMILIES or family in INKLING_FAMILIES:
         cards = intel_app.arc_cards()

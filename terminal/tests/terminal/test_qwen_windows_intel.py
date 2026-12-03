@@ -4,7 +4,7 @@ What these tests pin (QFN-B70's tested flags, literally):
   * the run config on Windows: --prefill 4096, --kv int8, --vram-reserve-mib 1024 (2048 above 32K), --stream-experts, --expert-cache auto and --spec 2 written explicitly (the sysfs rule cannot fire there), no
     --spec-min-p, no --mtp; the Coder pack gets expert-profile-coder.bin, every other pack expert-profile-sycl.bin;
   * Linux keeps its flags (--prefill auto, --spec 4, --spec-min-p 0.5);
-  * the Windows route is offered for the gated packs only (QWEN_SYCL_WINDOWS_PACKS: IQ1_M), and only when the switch is on.
+  * the Windows route is offered for the gated packs only (QWEN_SYCL_WINDOWS_PACKS: IQ1_M with --spec 2 and the suffix drafter, IQ2_XS and IQ3_S with --spec 2 --suffix-draft 0 = plain decode), and only when the switch is on.
 Offline: nothing runs but Python."""
 
 from __future__ import annotations
@@ -70,6 +70,7 @@ class WindowsFlags(unittest.TestCase):
         self.assertEqual((value(a, "--prefill"), value(a, "--spec"), value(a, "--kv"), value(a, "--vram-reserve-mib"), value(a, "--expert-cache")), ("4096", "2", "int8", "1024", "auto"))
         self.assertIn("--stream-experts", a)
         self.assertNotIn("--spec-min-p", a)
+        self.assertNotIn("--suffix-draft", a)                                        # Coder IQ1_M keeps the suffix drafter (the engine's default)
         self.assertNotIn("--mtp", a)
         self.assertEqual(cfg["backend"], "sycl")
 
@@ -80,6 +81,8 @@ class WindowsFlags(unittest.TestCase):
         a = cfg["args"]
         self.assertEqual(value(a, "--vram-reserve-mib"), "2048")
         self.assertEqual(value(a, "--expert-profile"), str(t.src / "data" / "expert-profile-sycl.bin"))
+        self.assertEqual((value(a, "--spec"), value(a, "--prefill"), value(a, "--suffix-draft")), ("2", "4096", "0"))     # IQ2_XS: plain decode (a 2-token window, the suffix drafter off: spec 2 with it is not bit-equal to plain decode here)
+        self.assertNotIn("--spec-min-p", a)
 
     def test_linux_keeps_its_flags(self):
         t = Tree(self.root, "coder", "coder-iq1_m")
@@ -92,14 +95,19 @@ class WindowsFlags(unittest.TestCase):
 
 class WindowsRoute(unittest.TestCase):
     def test_only_the_gated_pack_is_offered_and_only_with_the_switch_on(self):
-        self.assertEqual(intel_app.QWEN_SYCL_WINDOWS_PACKS, ("IQ1_M",))
-        self.assertFalse(intel_app.route_here("qwen", "win32", "IQ1_M"))               # the switch is off until QFN-B70's gate passes
-        with mock.patch.object(intel_app, "QWEN_SYCL_WINDOWS_SHIPPED", True):
-            self.assertTrue(intel_app.route_here("qwen", "win32", "IQ1_M"))
-            self.assertTrue(intel_app.route_here("qwen", "win32"))                      # no model named: the family
-            for pack in ("IQ2_XS", "IQ3_S", "IQ3_XXS", "Q2_0"):
-                self.assertFalse(intel_app.route_here("qwen", "win32", pack), pack)
-            self.assertTrue(intel_app.route_here("ling32", "win32", "IQ3_S"))          # other families ignore the pack name
+        self.assertEqual(intel_app.QWEN_SYCL_WINDOWS_PACKS, {"IQ1_M": True, "IQ2_XS": False, "IQ3_S": False})      # the pack -> the suffix drafter (off where spec 2 is not bit-equal to plain decode)
+        self.assertTrue(intel_app.QWEN_SYCL_WINDOWS_SHIPPED)
+        for pack in ("IQ1_M", "IQ2_XS", "IQ3_S"):
+            self.assertTrue(intel_app.route_here("qwen", "win32", pack), pack)
+        self.assertTrue(intel_app.route_here("qwen", "win32"))                          # no model named: the family
+        for pack in ("IQ3_XXS", "Q2_0"):
+            self.assertFalse(intel_app.route_here("qwen", "win32", pack), pack)
+        self.assertTrue(intel_app.route_here("ling32", "win32", "IQ3_S"))              # other families ignore the pack name
+        self.assertTrue(intel_app.route_here("qwen", "win32", "IQ3_S", "qwen") and intel_app.route_here("qwen", "win32", "IQ1_M", "coder"))
+        for fam in ("swift", "gyro", "unsloth"):                                       # same pack names, not gated
+            self.assertFalse(intel_app.route_here("qwen", "win32", "IQ3_S", fam), fam)
+        with mock.patch.object(intel_app, "QWEN_SYCL_WINDOWS_SHIPPED", False):
+            self.assertFalse(intel_app.route_here("qwen", "win32", "IQ1_M"))           # the one word that turns it off
         for pack in ("IQ1_M", "IQ2_XS", "IQ3_S", "IQ3_XXS", "Q2_0"):
             self.assertTrue(intel_app.route_here("qwen", "linux", pack), pack)         # Linux: every pack
 
