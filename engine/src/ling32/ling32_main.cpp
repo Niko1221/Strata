@@ -302,14 +302,26 @@ uint64_t host_ram_available() {
 // Probe it: 1 GiB pieces until the allocation fails (a few seconds at most), everything freed again.  Pageable pages registered with the driver (hipHostRegister) are not counted.
 uint64_t probe_gpu_alloc_cap(int device) {
     cudaSetDevice(device);
-    std::vector<void*> v;
     constexpr size_t kGiB = 1ull << 30;
+    {   // what the runtime says before anything is allocated (diagnosis of the Windows iGPU stall); STRATA_L32_GPU_CAP_GIB=N: use N GiB and skip the allocate-and-free probe
+        size_t fr = 0, tot = 0;
+        cudaMemGetInfo(&fr, &tot);
+        l32::trace("probe: cudaMemGetInfo before the probe: free %.2f GiB of %.2f GiB", fr / double(kGiB), tot / double(kGiB));
+        if (const char* ov = std::getenv("STRATA_L32_GPU_CAP_GIB")) if (std::atof(ov) > 0) return static_cast<uint64_t>(std::atof(ov) * double(kGiB));
+    }
+    std::vector<void*> v;
     for (int i = 0; i < 512; ++i) {
         void* p = nullptr;
         if (cudaMalloc(&p, kGiB) != cudaSuccess) { cudaGetLastError(); break; }
         v.push_back(p);
     }
+    l32::trace("probe: %zu GiB allocated, freeing", v.size());
     for (void* p : v) cudaFree(p);
+    {
+        size_t fr = 0, tot = 0;
+        cudaMemGetInfo(&fr, &tot);
+        l32::trace("probe: freed; cudaMemGetInfo free %.2f GiB of %.2f GiB", fr / double(kGiB), tot / double(kGiB));
+    }
     return static_cast<uint64_t>(v.size()) * kGiB;
 }
 
