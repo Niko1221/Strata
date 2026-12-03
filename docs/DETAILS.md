@@ -1352,6 +1352,17 @@ streamed for a 2K prompt and 4% fewer at 32K (8,192-token chunks); a 1,790-token
 conversation took 18% less time and fresh 2K, 4K and 32K reads ran 20%, 8% and 5% faster (4 pairs), with byte-identical
 replies in a deterministic lane at 1K to 32K.
 
+`STRATA_PREFILL_STAGED_SPARSE_EV=1` (opt-in; the staged prompt walk, chunks below the stream floor, on layers that take the
+staged fused entry): an expert copy records its "copied" event only when a wait reads it. The walk runs a layer's experts in
+batches and waits once per batch, on the batch's last copied expert; the copy stream is in order, so that one event covers
+the batch's earlier copies. Under Windows (WDDM) each event record on the copy stream is a submission of its own, about 84 us
+on an RX 9070 XT, which is longer than the copy of one expert. The same copies go into the same slots, so the results are
+the same bits. On an RX 9070 XT (Windows 11, host link 54.9 GB/s) with a Qwen3.8-Flash-Next IQ3_S model at the 0.1.72 defaults, fresh reads of
+650 and 1,270 tokens took 10% to 14% less time and 2,560 tokens 5% to 9% less (two runs, two instances per setting in each); a 5,200-token
+read, which takes the streamed walk, did not change. With `STRATA_PIN_BY_NEED=0 STRATA_ARENA_PIN_GIB=44` (the whole arena
+pinned) the same reads took 10% to 14% less time. Replies were byte-identical with the switch off and on (greedy, logprobs
+compared, 28 to 2,900 tokens). The streamed walk has its own switch, `STRATA_PREFILL_COPY_EVENT_EVERY` (#4005).
+
 ### RTX 20 (Turing, sm_75) kernels (on by default since 0.2.23)
 
 Kernels by rafatxf (#2069-#2072, #2093, #2220-#2222), imanu86 (#2081) and xrip (#1821) for compute capability 7.5 are bitwise
