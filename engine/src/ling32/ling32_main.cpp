@@ -748,7 +748,17 @@ int cmd_run(const RunOpts& o_in) {
     {
         cudaSetDevice(o.device);
         size_t fr = 0, tot = 0;
-        cudaMemGetInfo(&fr, &tot);
+        {   // the first query of a process can fail (Windows iGPU: runtime not settled yet); planning with fr = 0 gave "card budget 0.0 GiB", a tier C plan and a crash (0xC0000005) in the h2d probe: retry, else stop with a message
+            cudaError_t qe = cudaMemGetInfo(&fr, &tot);
+            for (int attempt = 0; attempt < 5 && (qe != cudaSuccess || tot == 0 || fr == 0); ++attempt) {
+                (void)cudaGetLastError();
+                std::fprintf(stderr, "strata-ling32: cudaMemGetInfo failed (%s, total %zu bytes); retrying\n", cudaGetErrorString(qe), tot);
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                fr = tot = 0;
+                qe = cudaMemGetInfo(&fr, &tot);
+            }
+            if (qe != cudaSuccess || tot == 0 || fr == 0) { std::fprintf(stderr, "strata-ling32: the GPU reports no usable memory (cudaMemGetInfo: %s, free %zu of %zu bytes); not planning with 0 bytes\n", cudaGetErrorString(qe), fr, tot); return 1; }
+        }
         if (!o.vis.file.empty() && (o.vis.backend == "gpu" || (o.vis.backend == "auto" && vision_default_backend(tot)[0] == 'g')))
             fr = fr > (1600ull << 20) ? fr - (1600ull << 20) : 0;   // the GPU picture encoder (829 MiB of weights + the activations of one picture) is not the planner's to give to experts
         cudaDeviceProp prop;
