@@ -63,6 +63,15 @@ class MarkerInAQuote(unittest.TestCase):
                 p.feed(text)
                 self.assertEqual(ends_in_a_quote(p), want)
 
+    def test_a_quote_that_closes_a_word_is_no_opening_quote(self):
+        # "it's called 'strata'" ends in a quote with an odd count on its line, but that quote closes a word: a turn-end
+        # marker there is the end of the turn, not a marker the model writes about
+        for text in ("It's called 'strata'", "The file is James'", '他回答："', 'He said "yes"'):
+            with self.subTest(text=text[-16:]):
+                p = OutputParser(thinking=False)
+                p.feed(text)
+                self.assertFalse(ends_in_a_quote(p))
+
     def test_the_reply_goes_on_after_a_marker_in_a_quote(self):
         # the first pass ends where the model quotes the marker; the second one writes the rest of the sentence
         engine, text, _ = self.run_reply(["the answer is `", "` closes the mention. Done."])
