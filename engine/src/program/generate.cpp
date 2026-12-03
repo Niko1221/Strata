@@ -3053,21 +3053,10 @@ bool parse_lora_adapters(const std::vector<std::pair<std::string, float>>& files
                 if (!f32_of(f, ta, a) || !f32_of(f, tb, b)) { err = path + ": " + err; return false; }
                 const float s = (float) (alpha != 0.0 ? scale * alpha / (double) r : scale);
                 strata::kernels::LoraLayerHost& h = layers[(size_t) l];
-                const int64_t r0 = h.rank, rn = r0 + r;
-                if (rn > strata::kernels::kLoraMaxRank) {
+                if (!h.stack(n_in, N, r, s, a, b)) {
                     err = base + ": the summed rank is above " + std::to_string((long long) strata::kernels::kLoraMaxRank);
                     return false;
                 }
-                h.n_in = n_in;
-                h.n_out = N;
-                h.a.insert(h.a.end(), a.begin(), a.end());   // A: the new rows below the old ones
-                std::vector<float> nb((size_t) (N * rn));    // B: the new columns right of the old ones
-                for (int64_t i = 0; i < N; ++i) {
-                    for (int64_t k = 0; k < r0; ++k) nb[(size_t) (i * rn + k)] = h.b[(size_t) (i * r0 + k)];
-                    for (int64_t k = 0; k < r; ++k) nb[(size_t) (i * rn + r0 + k)] = s * b[(size_t) (i * r + k)];
-                }
-                h.b = std::move(nb);
-                h.rank = rn;
             }
         } catch (const std::exception& e) {
             err = e.what();
@@ -14494,14 +14483,14 @@ int main(int argc, char** argv) {
             // nothing the outgoing chain does not, apart from the tail this conversation rewrote)
             {
                 std::vector<size_t> gone;
-                const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, src.lora, &gone);
+                const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone, src.lora);
                 if (dropped)
                     std::fprintf(stderr, "strata serve: conversation cache: dropped %zu superseded cop%s of this "
                                  "conversation; parked=%zu\n", dropped, dropped == 1 ? "y" : "ies", conversations.size());
                 // a longer snapshot of the same conversation makes the older ones useless, in RAM and on the SSD tier alike
                 // (never spilled, and a spilled one is deleted with its index file)
                 if (spill.enabled()) {
-                    const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec);
+                    const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec, src.lora);
                     gone.insert(gone.end(), on_ssd.begin(), on_ssd.end());
                 }
                 for (const size_t n : gone)
@@ -17279,8 +17268,8 @@ int main(int argc, char** argv) {
             };
             const bool in_main = live_ok && cvec_cached == sl.cvec && prefix_of(live) &&
                                  imgs_below(live_imgs, (int64_t) sl.ids.size()).empty();
-            if (in_main || conversations.holds(sl.ids, {}, sl.cvec)) return;
-            if (conversations.supersedes_richer(sl.ids, {}, sl.checks, sl.cvec)) {
+            if (in_main || conversations.holds(sl.ids, {}, sl.cvec, sl.lora)) return;
+            if (conversations.supersedes_richer(sl.ids, {}, sl.checks, sl.cvec, sl.lora)) {
                 // its park would drop (as superseded) the main session's copy of this conversation, and with it the checkpoints the slot
                 // does not hold - an agent's system-prompt root that the next requests borrow (#4420, as 0.2.6 did: the slot is overwritten)
                 std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (a parked copy of its "
@@ -20426,11 +20415,12 @@ int main(int argc, char** argv) {
                     }
                     std::vector<int32_t> held = std::move(sl.ids);
                     held.resize((size_t) rd_from);
-                    const bool held_cvec = sl.cvec;
+                    const bool held_cvec = sl.cvec, held_lora = sl.lora;
                     sl = BSlot{};
                     sl.ids = std::move(held);
                     sl.checks = std::move(kept);
                     sl.cvec = held_cvec;
+                    sl.lora = held_lora;
                     sl.active = true;
                     sl.x = (int32_t) ids[(size_t) rd_from];
                     sl.p = rd_from;
@@ -20680,7 +20670,7 @@ int main(int argc, char** argv) {
             // conversation, a parked one coming back, a batch slot, a borrow, another cvec) parks as before.
             bool reply_replaced = false;
             if (!from_live && !incoming && !borrow && slot_source < 0 && lent_slot < 0 && live_ok && !pin_sibling &&
-                want_cvec == cvec_cached && resume > 0) {
+                want_cvec == cvec_cached && want_lora == lora_cached && resume > 0) {
                 std::vector<int64_t> live_pictures;
                 for (const ImgKey& k : live_imgs) live_pictures.push_back((int64_t) k.start);
                 for (const ConvCheckpoint& c : checks)
@@ -20699,7 +20689,7 @@ int main(int argc, char** argv) {
             // it still holds this conversation's prefix, and re-parking writes the whole snapshot only for the next
             // turn to drop it again.  0 (the default) parks every turn, as before.
             const size_t park_held = o.conversation_cache_park_gain > 0
-                                         ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached)
+                                         ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached, lora_cached)
                                          : 0;
             const bool park_worth = o.conversation_cache_park_gain <= 0 || park_held == 0 ||
                                     (int64_t) live.size() >= (int64_t) park_held + o.conversation_cache_park_gain;
@@ -20732,7 +20722,8 @@ int main(int argc, char** argv) {
                 ~ParkDrops() { f = nullptr; }
             } park_drops_reset{park_drops};
             if (park_async_env()) {
-                const bool drops_all = incoming.has_value() || borrow || slot_source >= 0 || want_cvec != cvec_cached;
+                const bool drops_all = incoming.has_value() || borrow || slot_source >= 0 || want_cvec != cvec_cached ||
+                                       want_lora != lora_cached;
                 park_drops = [&, drops_all](const ConvCheckpoint& c) {
                     return drops_all || (int64_t) c.ids.size() > resume || !starts_with(c.ids, c.imgs);
                 };
@@ -20753,7 +20744,7 @@ int main(int argc, char** argv) {
                     ~SwapStage() { strata::core::progress_at("request"); strata::core::progress_beat(); }
                 } swap_stage;
                 try {
-                    const strata::core::ConversationView view{live, live_imgs, checks, cvec_cached};
+                    const strata::core::ConversationView view{live, live_imgs, checks, cvec_cached, lora_cached};
                     strata::core::ConversationSwapPlan plan;
                     if (strata::core::conversation_snapshot_swap_prepare(plan, *incoming, view, ss, g,
                             use_mtp ? &mtp.kv_state() : nullptr, swap_block_bytes, err)) {
@@ -21606,6 +21597,7 @@ int main(int argc, char** argv) {
                         sl.ids.assign(c->ids.begin(), c->ids.end() - 1);
                         sl.cached = true;
                         sl.cvec = want_cvec;
+                        sl.lora = want_lora;
                         std::printf("BCOK %d %lld\n", c->slot, (long long) sl.ids.size());
                     }
                     std::fflush(stdout);

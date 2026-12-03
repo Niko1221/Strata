@@ -839,6 +839,7 @@ ConversationSwap conversation_snapshot_swap(ConversationSwapPlan& plan, SavedCon
         captured.geometry = geometry_key(g);
         captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
         captured.cvec = active.cvec;
+        captured.lora = active.lora;
         captured.live.ids = conversation_detail::copy_beating(active.ids);
         captured.live.imgs = conversation_detail::copy_beating(active.images);
         captured.checkpoints = conversation_detail::copy_checkpoints_beating(active.checkpoints);

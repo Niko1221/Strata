@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace strata::kernels {
@@ -27,6 +28,7 @@ namespace strata::kernels {
 struct LoraLayerHost {
     int64_t rank = 0, n_in = 0, n_out = 0;
     std::vector<float> a, b;
+    bool stack(int64_t in, int64_t out, int64_t r, float s, const std::vector<float>& add_a, const std::vector<float>& add_b);
 };
 
 /// Largest summed rank of one layer (a block holds a chunk of tokens' A x in shared memory).
@@ -34,6 +36,23 @@ constexpr int64_t kLoraMaxRank = 512;
 /// Tokens a call may pass while its stream is being captured (the decode and verify windows); a longer call (the
 /// prompt path, eager) uses a scratch grown on demand.
 constexpr int64_t kLoraCaptureTokens = 64;
+
+inline bool LoraLayerHost::stack(int64_t in, int64_t out, int64_t r, float s,
+                                 const std::vector<float>& add_a, const std::vector<float>& add_b) {
+    const int64_t r0 = rank, rn = r0 + r;
+    if (rn > kLoraMaxRank) return false;
+    n_in = in;
+    n_out = out;
+    a.insert(a.end(), add_a.begin(), add_a.end());
+    std::vector<float> nb((size_t) (out * rn));
+    for (int64_t i = 0; i < out; ++i) {
+        for (int64_t k = 0; k < r0; ++k) nb[(size_t) (i * rn + k)] = b[(size_t) (i * r0 + k)];
+        for (int64_t k = 0; k < r; ++k) nb[(size_t) (i * rn + r0 + k)] = s * add_b[(size_t) (i * r + k)];
+    }
+    b = std::move(nb);
+    rank = rn;
+    return true;
+}
 
 struct Lora {
     bool loaded = false;
