@@ -145,6 +145,42 @@ int main(int argc, char** argv) {
                     std::printf("  ALF-LB top-32 lookahead route, %d groups (1 token): reference %7.2f us, parallel %7.2f us\n", tg, ta, tb);
                 }
             }
+            {   // dynamic expert skip (--skip-tau): the prune kernel against a CPU reference (same operations in the same order: bit-identical), tau 0.03 / 0.05 / 0.08
+                long pbad = 0, ptotal = 0, pdropped = 0;
+                for (float tau : {0.03f, 0.05f, 0.08f}) {
+                    const int PN = 512, PK = 8;
+                    std::vector<float> pw(static_cast<size_t>(PN) * PK), prw;
+                    std::vector<int> pix(pw.size()), prix;
+                    std::mt19937 pr(1234 + static_cast<int>(tau * 1000));
+                    for (size_t i = 0; i < pw.size(); ++i) { pw[i] = 0.01f + 0.4f * ((pr() & 0xFFFF) / 65535.0f); pix[i] = static_cast<int>(pr() % 512); }
+                    prw = pw; prix = pix;
+                    for (int t = 0; t < PN; ++t) {   // CPU reference
+                        float* w = prw.data() + static_cast<size_t>(t) * PK;
+                        int* ix = prix.data() + static_cast<size_t>(t) * PK;
+                        float sum = 0.0f, wmax = -1.0f;
+                        int imax = 0;
+                        for (int j = 0; j < PK; ++j) { sum += w[j]; if (w[j] > wmax) { wmax = w[j]; imax = j; } }
+                        float kept = 0.0f;
+                        int drops = 0;
+                        for (int j = 0; j < PK; ++j) { if (j != imax && w[j] < tau * sum) ++drops; else kept += w[j]; }
+                        if (drops == 0 || !(kept > 0.0f)) continue;
+                        const float scale = sum / kept;
+                        const int top_id = ix[imax];
+                        for (int j = 0; j < PK; ++j) { if (j != imax && w[j] < tau * sum) { ix[j] = top_id; w[j] = 0.0f; ++pdropped; } else w[j] *= scale; }
+                    }
+                    float* dw; int* dix;
+                    CK(cudaMalloc(&dw, pw.size() * 4)); CK(cudaMalloc(&dix, pix.size() * 4));
+                    CK(cudaMemcpy(dw, pw.data(), pw.size() * 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(dix, pix.data(), pix.size() * 4, cudaMemcpyHostToDevice));
+                    gpu::prune_experts(dix, dw, PN, PK, tau, 0);
+                    CK(cudaDeviceSynchronize());
+                    std::vector<float> gw(pw.size()); std::vector<int> gix(pix.size());
+                    CK(cudaMemcpy(gw.data(), dw, gw.size() * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(gix.data(), dix, gix.size() * 4, cudaMemcpyDeviceToHost));
+                    for (size_t i = 0; i < gw.size(); ++i) { ++ptotal; if (gix[i] != prix[i] || std::memcmp(&gw[i], &prw[i], 4) != 0) ++pbad; }
+                    cudaFree(dw); cudaFree(dix);
+                }
+                std::printf("  expert skip (prune_experts) vs CPU reference: %ld of %ld (expert, weight) pairs differ (%ld slots dropped)  %s\n", pbad, ptotal, pdropped, pbad == 0 && pdropped > 0 ? "IDENTICAL" : "MISMATCH");
+                if (pbad || pdropped == 0) return 1;
+            }
             cudaFree(lg); cudaFree(w1); cudaFree(w2); cudaFree(i1); cudaFree(i2);
             if (bad) return 1;
         }

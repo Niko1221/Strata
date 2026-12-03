@@ -31980,7 +31980,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 385,
+     "line": 669,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32013,7 +32013,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 386,
+     "line": 670,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32046,7 +32046,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 387,
+     "line": 671,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32079,7 +32079,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 388,
+     "line": 672,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32112,7 +32112,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 389,
+     "line": 673,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32145,7 +32145,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 391,
+     "line": 675,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32178,7 +32178,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 390,
+     "line": 674,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32277,7 +32277,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_model.cu",
-     "line": 537,
+     "line": 548,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32343,7 +32343,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1199,
+     "line": 1236,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32402,6 +32402,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_GPU_CAP_GIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 311,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "4e0156928a",
+   "first_date": "2026-12-03",
+   "since": null,
+   "last_commit": "4e0156928a",
+   "last_date": "2026-12-03",
+   "status": "research",
+   "owner": "L32",
+   "note": "device memory cap in GiB for the expert allocation (skips the capacity probe); L32-HIP diagnostics on Strix Halo",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_H2D_GBPS",
    "backends": [
     "cuda-hip"
@@ -32409,7 +32442,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 654,
+     "line": 678,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32514,7 +32547,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 228,
+     "line": 230,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32639,6 +32672,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_LA_KS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 844,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "L32",
+   "note": "measurement: bit mask of the lookahead predictors the tier run computes (1: the k=2 list, 2: the k=4 list, 3: both); default by tier (B: k=4). Use with STRATA_L32_PF_K.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_LA_TIME",
    "backends": [
     "cuda-hip"
@@ -32679,7 +32745,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1751,
+     "line": 1789,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32705,6 +32771,264 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_MOE_DEC",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe.cpp",
+     "line": 180,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe.cpp",
+     "line": 180,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "fef74fa626",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "7d6af5fb83",
+   "last_date": "2026-12-02",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_MOE_GRF",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 400,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 400,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 438,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 438,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "7d6af5fb83",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "1e3bee96b1",
+   "last_date": "2026-12-02",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_MOE_TN",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 487,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 487,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "ec5bdcc141",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "ec5bdcc141",
+   "last_date": "2026-12-02",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_MOE_XCH",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 533,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 533,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 557,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 557,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "7d6af5fb83",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "1e3bee96b1",
+   "last_date": "2026-12-02",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_MOE_XMX",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 459,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 488,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d5e8829749",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "1e3bee96b1",
+   "last_date": "2026-12-02",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_MOE_XMX_MIN",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 488,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 488,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "ec5bdcc141",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "ec5bdcc141",
+   "last_date": "2026-12-02",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_MTP_AUTO_MIN_CARD",
    "backends": [
     "cuda-hip"
@@ -32712,7 +33036,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 790,
+     "line": 820,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32745,7 +33069,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1899,
+     "line": 1919,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32811,7 +33135,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1627,
+     "line": 1647,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32844,7 +33168,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1628,
+     "line": 1648,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32877,13 +33201,13 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 358,
+     "line": 382,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 825,
+     "line": 859,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32916,7 +33240,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1733,
+     "line": 1753,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33015,7 +33339,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 409,
+     "line": 694,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33048,7 +33372,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 410,
+     "line": 695,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33081,7 +33405,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 400,
+     "line": 685,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33114,7 +33438,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 411,
+     "line": 696,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33147,7 +33471,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 406,
+     "line": 691,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33180,7 +33504,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 402,
+     "line": 687,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33213,7 +33537,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 407,
+     "line": 692,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33246,7 +33570,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 404,
+     "line": 689,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33279,7 +33603,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 403,
+     "line": 688,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33312,7 +33636,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 405,
+     "line": 690,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33345,7 +33669,13 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 610,
+     "line": 615,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/ling32_tier_store.cu",
+     "line": 997,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33362,7 +33692,7 @@
    "first_commit": "01cc64f36b",
    "first_date": "2026-12-02",
    "since": null,
-   "last_commit": "01cc64f36b",
+   "last_commit": "7f3db446e7",
    "last_date": "2026-12-02",
    "status": "research",
    "owner": "L32",
@@ -33378,7 +33708,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 611,
+     "line": 998,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33411,7 +33741,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 394,
+     "line": 678,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33437,6 +33767,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_PROBE_ALLOC",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 318,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "56b0ab1279",
+   "first_date": "2026-12-03",
+   "since": null,
+   "last_commit": "56b0ab1279",
+   "last_date": "2026-12-03",
+   "status": "research",
+   "owner": "L32",
+   "note": "Windows HIP iGPU: 1 = run the old allocate-and-free capacity probe (it overcommits and hangs Strix Halo); default: cudaMemGetInfo before any allocation (L32-HIP)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_REGROW",
    "backends": [
     "cuda-hip"
@@ -33444,7 +33807,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 217,
+     "line": 219,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33477,7 +33840,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 745,
+     "line": 1145,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33503,6 +33866,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_ROUTE_EARLY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_tier_store.cu",
+     "line": 684,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "13a3ccd4e0",
+   "first_date": "2026-12-03",
+   "since": null,
+   "last_commit": "13a3ccd4e0",
+   "last_date": "2026-12-03",
+   "status": "research",
+   "owner": "L32",
+   "note": "tier store: issue the routing copy of a decode layer before the shared expert so prepare() only waits on an event (L32-HIP; R9700 4K decode +3.5 %, exact; default off)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_ROUTE_TRACE",
    "backends": [
     "cuda-hip"
@@ -33510,7 +33906,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 422,
+     "line": 707,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33543,7 +33939,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_model.cu",
-     "line": 498,
+     "line": 505,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33576,13 +33972,13 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_model.cu",
-     "line": 374,
+     "line": 375,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/ling32/ling32_model.cu",
-     "line": 383,
+     "line": 387,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33608,6 +34004,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_SKIP_TAU",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 894,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "L32",
+   "note": "experiment, NOT exact: drop a decode / verify token's routed experts whose share of its routing weight is below this value (the top expert is kept, weights renormalized, the tier store fetches nothing for them); default 0 (off)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_SPAN_HINT",
    "backends": [
     "cuda-hip"
@@ -33615,7 +34044,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 401,
+     "line": 686,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33648,7 +34077,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1667,
+     "line": 1687,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33681,7 +34110,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 408,
+     "line": 693,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33714,7 +34143,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 894,
+     "line": 931,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33747,7 +34176,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_kernels.hpp",
-     "line": 79,
+     "line": 81,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33780,7 +34209,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 413,
+     "line": 698,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33797,8 +34226,8 @@
    "first_commit": "909a360ba7",
    "first_date": "2026-11-30",
    "since": null,
-   "last_commit": "909a360ba7",
-   "last_date": "2026-11-30",
+   "last_commit": "7f3db446e7",
+   "last_date": "2026-12-02",
    "status": "research",
    "owner": "L32",
    "note": "=1: loads a mirror of the experts section (up to 256 MiB) to check the tier reads against",
@@ -33813,7 +34242,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 414,
+     "line": 699,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33846,7 +34275,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 885,
+     "line": 922,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33879,7 +34308,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 399,
+     "line": 683,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33934,6 +34363,123 @@
    "status": "research",
    "owner": "L32",
    "note": "prints every device allocation",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_TRUNK_XMX",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 552,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 552,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "1e3bee96b1",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "d93eadd7dc",
+   "last_date": "2026-12-02",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_TRUNK_XMX_MIN",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 553,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 553,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "1e3bee96b1",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "1e3bee96b1",
+   "last_date": "2026-12-02",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_TRUNK_XMX_TILES",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 561,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_moe_xmx.cpp",
+     "line": 561,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "1e3bee96b1",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "1e3bee96b1",
+   "last_date": "2026-12-02",
+   "status": "",
+   "owner": "",
+   "note": "",
    "retire_after": "",
    "retired_in": ""
   },
@@ -62820,6 +63366,204 @@
    "status": "research",
    "owner": "sycl",
    "note": "Opt-in (=1), off by default, and compiled only in builds that define the macro of the same name: the TLA attention kernel for batch 32 with a 2,051 cap (sycl/src/prefill/prefill.cpp:3638). Read from the code only; the integration lane measured nothing on it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SY_CHUNK_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_tier_store.cu",
+     "line": 779,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "7f3db446e7",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "7f3db446e7",
+   "last_date": "2026-12-02",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SY_COPY_STATS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_tier_store.cu",
+     "line": 117,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "af9ed8bac3",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "af9ed8bac3",
+   "last_date": "2026-12-02",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SY_COPY_THREADS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_tier_store.cu",
+     "line": 115,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "4",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "af9ed8bac3",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "af9ed8bac3",
+   "last_date": "2026-12-02",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SY_DIO_DIRECT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_tier_store.cu",
+     "line": 113,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e1f23a0194",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "af9ed8bac3",
+   "last_date": "2026-12-02",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SY_RELAXED_LIMITS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/sycl_compat/cuda_runtime.h",
+     "line": 59,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "7f3db446e7",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "7f3db446e7",
+   "last_date": "2026-12-02",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SY_VERBOSE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/sycl_compat/cuda_runtime.h",
+     "line": 155,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "32e1a628b6",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "32e1a628b6",
+   "last_date": "2026-12-02",
+   "status": "",
+   "owner": "",
+   "note": "",
    "retire_after": "",
    "retired_in": ""
   },

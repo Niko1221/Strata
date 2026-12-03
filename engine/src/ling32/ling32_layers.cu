@@ -1801,6 +1801,39 @@ void alflb_route(const float* logits, const float* add_bias, const float* sel_bi
     alflb_kernel<<<N, 32, (2 * E) * sizeof(float) + E, s>>>(logits, add_bias, sel_bias, E, n_group, topk_group, top_n, scale, weights ? 1 : 0, out_idx, out_w);
 }
 
+// Dynamic expert skip (opt-in measurement, STRATA_L32_SKIP_TAU; NOT exact): per token, a routed expert whose share of the token's routing weight is below tau is dropped (the top expert is always kept):
+// its slot gets the token's top expert id with weight 0 (the id is resident for the layer anyway, so the tier store fetches nothing for it, and the kernels add an exact zero), and the weights of the kept
+// experts are scaled so that the sum of the token's routing weights stays the same.
+__global__ void prune_experts_kernel(int* ridx, float* rw, int N, int top_k, float tau) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= N) return;
+    int* ix = ridx + static_cast<size_t>(t) * top_k;
+    float* w = rw + static_cast<size_t>(t) * top_k;
+    float sum = 0.0f, wmax = -1.0f;
+    int imax = 0;
+    for (int j = 0; j < top_k; ++j) {
+        sum += w[j];
+        if (w[j] > wmax) { wmax = w[j]; imax = j; }
+    }
+    if (!(sum > 0.0f)) return;
+    float kept = 0.0f;
+    int drops = 0;
+    for (int j = 0; j < top_k; ++j) {
+        if (j != imax && w[j] < tau * sum) ++drops; else kept += w[j];
+    }
+    if (drops == 0 || !(kept > 0.0f)) return;
+    const float scale = sum / kept;
+    const int top_id = ix[imax];
+    for (int j = 0; j < top_k; ++j) {
+        if (j != imax && w[j] < tau * sum) { ix[j] = top_id; w[j] = 0.0f; }
+        else w[j] *= scale;
+    }
+}
+
+void prune_experts(int* ridx, float* rw, int N, int top_k, float tau, cudaStream_t s) {
+    prune_experts_kernel<<<(N + 31) / 32, 32, 0, s>>>(ridx, rw, N, top_k, tau);
+}
+
 void swiglu(const float* g, int gs, const float* u, int us, float lim, bool post_silu, float* out, int os, int N, int I, cudaStream_t s) {
     swiglu_kernel<<<dim3((I + 255) / 256, N), 256, 0, s>>>(g, gs, u, us, lim, post_silu ? 1 : 0, out, os, I);
 }
