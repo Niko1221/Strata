@@ -172,11 +172,16 @@ inline void launch16(cudaStream_t s, int grid, int block, size_t smem, F f) {
 // ---------------------------------------------------------------------------------------------------- weights: BF16 [H][128][512] -> fp16 x 256, packed [H][256][256]
 void convert_weights(const uint16_t* in, size_t n, uint16_t* out, cudaStream_t s) {
     const size_t per_head = static_cast<size_t>(kNope) * kR;
-    if (n % per_head != 0) {
-        std::fprintf(stderr, "ling32 (SYCL): mla_exp_convert_weights: %zu elements are not a whole number of [128][512] heads\n", n);
-        std::abort();
-    }
     auto& q = strata::sy::queue_of(s);
+    if (n % per_head != 0) {   // a model with other head dimensions (the small test fixtures): the expanded form is not available there (mla_exp_ok geometry), a plain conversion keeps the engine's buffers valid
+        q.submit([&](sycl::handler& h) {
+            h.parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) {
+                const float f = sycl::bit_cast<float>(static_cast<uint32_t>(in[id[0]]) << 16) * 256.0f;
+                out[id[0]] = f2h(f);
+            });
+        });
+        return;
+    }
     q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) {
             const size_t i = id[0], hh = i / per_head, rem = i - hh * per_head;
