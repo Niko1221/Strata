@@ -28,7 +28,7 @@
 #include "ink_sy_fit.h"
 #include "ink_sy_hybrid.h"
 #include "ink_sy_intelarc_xmx.h"
-#include "ink_sy_ops.h"
+#include "ink_sy_controller.h"
 #include "ink_sy_vision.h"
 
 namespace ink_sycl {
@@ -137,6 +137,7 @@ struct InkSyRunner {
     float* b_in3 = nullptr;
     float* b_cat = nullptr;
     float* b_ctrl_gate = nullptr;
+    float* b_mix_stats = nullptr;  // up to four queries over eight states, two floats per pair
 
     float* b_q = nullptr;
     float* b_k_raw = nullptr;
@@ -161,6 +162,7 @@ struct InkSyRunner {
     int* b_moe_ucnt = nullptr;
     int* b_moe_pairs = nullptr;
     int* b_moe_n_uniq = nullptr;
+    float* sf4_scales = nullptr;
     float* b_moe_h = nullptr;
     float* b_moe_yp = nullptr;
     float* b_moe_raw = nullptr;
@@ -193,6 +195,7 @@ struct InkSyRunner {
     int8_t* xq_s8_dev = nullptr;
     float* xsc_dev = nullptr;
 
+    InkControllerCache ctrl_cache;
     InkSyVision vis;
     InkSyHybridEngine hybrid;
 
@@ -208,6 +211,7 @@ struct InkSyRunner {
 #if defined(SYCL_EXT_ONEAPI_GRAPH)
         if (!graphs.empty()) { try { wait(); } catch (...) {} graphs.clear(); }
 #endif
+        ctrl_cache.release();
         hybrid.release();
         df2.release();
         for (auto* p : kv_k) dfree(p);
@@ -265,12 +269,13 @@ struct InkSyRunner {
         dfree(b_slot_ids); dfree(b_pos); dfree(b_tok_ids); dfree(b_is_img); dfree(b_img_emb);
         dfree(b_active_slots); dfree(b_slot_tok_off); dfree(b_slot_tok_cnt); dfree(b_slot_tok_idx);
         dfree(b_cur); dfree(b_res); dfree(b_blocks); dfree(b_prelude); dfree(b_bank_blk); dfree(b_bank_out);
-        dfree(b_msgs); dfree(b_in3); dfree(b_cat); dfree(b_ctrl_gate);
+        dfree(b_mix_stats); dfree(b_msgs); dfree(b_in3); dfree(b_cat); dfree(b_ctrl_gate);
         dfree(b_q); dfree(b_k_raw); dfree(b_v_raw); dfree(b_k); dfree(b_v); dfree(b_r);
         dfree(b_kd_taps); dfree(b_vd_taps); dfree(b_sinks); dfree(b_gate_attn); dfree(b_attn_out);
         dfree(b_wo_raw); dfree(b_wo);
         dfree(b_mlp_in); dfree(b_r_logits); dfree(b_topk_idx); dfree(b_topk_w);
         dfree(b_moe_uexp); dfree(b_moe_uoff); dfree(b_moe_ucnt); dfree(b_moe_pairs); dfree(b_moe_n_uniq);
+        dfree(sf4_scales); sf4_scales = nullptr;
         dfree(b_moe_h); dfree(b_moe_yp); dfree(b_moe_raw); dfree(b_moe_out);
         if (mod && mod->q_peer) {
             try { mod->q_peer->wait(); } catch (...) {}
@@ -325,7 +330,7 @@ struct InkSyRunner {
         size_t kv_tot = 0, sc_tot = 0;
         for (int v = 0; v < c.n_visits; ++v) {
             const int ip = c.phys_for_visit(v);
-            const int stride = c.is_swa[ip] ? c.swa_win : max_ctx;
+            const int stride = c.is_swa[ip] ? swa_kv_stride(c.swa_win, max_batch, max_ctx) : max_ctx;
             visit_kv_stride[v] = stride;
             const size_t kve = (size_t)max_slots * stride * c.n_kv * c.head_dim;
             if (!use_fp8_kv) {
@@ -362,7 +367,9 @@ struct InkSyRunner {
                 sc_tot += (2 * sc_kv + 2 * sc_d) * 2;
             }
         }
-        if (max_batch > c.swa_win) {
+        // The widened FP16 ring holds every key needed by a batch. Only the
+        // FP8 and fast attention paths need the contiguous chunk scratch.
+        if (max_batch > c.swa_win && (use_fp8_kv || acfg.fast)) {
             b_k_chunk = dalloc<half>((size_t)max_batch * 1024);
             b_v_chunk = dalloc<half>((size_t)max_batch * 1024);
         }
@@ -378,6 +385,7 @@ struct InkSyRunner {
         b_bank_blk = dalloc<float>(2 * MB * D); b_bank_out = dalloc<float>(MB * D);
         b_msgs = dalloc<float>(4 * MB * D); b_in3 = dalloc<float>(3 * MB * D);
         b_cat = dalloc<float>(3 * MB * 2 * D); b_ctrl_gate = dalloc<float>(3 * MB * c.gate_rank);   // one region per controller (attn, k, v) of a visit
+        if (ink_bmg_dense()) b_mix_stats = dalloc<float>(4 * 8 * 2);
 
         b_q = dalloc<float>(MB * 3072); b_k_raw = dalloc<float>(MB * 1024); b_v_raw = dalloc<float>(MB * 1024);
         b_k = dalloc<float>(MB * 1024); b_v = dalloc<float>(MB * 1024); b_r = dalloc<float>(MB * 384);
@@ -456,6 +464,27 @@ struct InkSyRunner {
 
         wait();
         hybrid.init(m);
+        ctrl_cache.prepare(m);
+        // Per-expert SF4 scale tables for the compressed small-expert dots (2 KiB per expert).
+        if (ink_bmg_experts() && !hybrid.active && m.sq20_experts && m.n_host_experts == 0 &&
+            std::any_of(m.layer_codecs.begin(), m.layer_codecs.end(), [](const auto& f) { return f.sf4_gu && f.sf4_down; })) {
+            const int count = c.n_phys * c.n_experts;
+            const size_t elements = size_t(count) * sf4_expert_scales;
+            try { sf4_scales = sycl::malloc_device<float>(elements, Q()); }
+            catch (const sycl::exception& e) {
+                if (e.code() != sycl::errc::memory_allocation) throw;
+            }
+            if (sf4_scales) {
+                k_sf4_build_scales(m.expert_dev, count, sf4_scales);
+                dev_bytes_allocated() += elements * sizeof(float);
+            }
+        }
+
+        if (ink_battlemage()) {
+            std::fprintf(stderr, "[ink_sycl] Battlemage experts=%s dense=%s controller cache=%s\n",
+                         ink_bmg_experts() ? "on" : "off", ink_bmg_dense() ? "on" : "off",
+                         ctrl_cache.layers.empty() ? "off" : "ready");
+        }
         fprintf(stderr, "[ink_sycl] runner ready: slots=%d ctx=%d batch=%d dflash2=%d dspark=%d kv=%s sc=%s hybrid=%d | KV=%.1f MiB SC=%.1f MiB DevAlloc=%.2f GiB\n",
                 max_slots, max_ctx, max_batch, (int)use_dflash2, (int)use_dspark,
                 use_fp8_kv ? "fp8" : "fp16", use_bf16_sc ? "bf16" : "f32", (int)hybrid.active,
@@ -613,6 +642,10 @@ struct InkSyRunner {
     const float* tf32(const std::string& n) const { return reinterpret_cast<const float*>(mod->man.get(n).dev_ptr); }
     const float* df32(const std::string& n) const { return reinterpret_cast<const float*>(mod->man.get_d(n).dev_ptr); }
 
+    bool sq20_mx8_layer(int layer) const {
+        return ink_bmg_experts() && mod->layer_codecs[layer].mx8_both;
+    }
+
     static bool sy_graph_enabled() {
         static const bool v = [] { const char* e = std::getenv("INK_SY_GRAPH"); return e && e[0] == '1'; }();
         return v;
@@ -681,6 +714,7 @@ struct InkSyRunner {
         }
         const int n_active_slots = (int)h_as.size();
         const int save_ring = (n_active_slots == 1 && M > 1 && M <= 8) ? 1 : 0;
+        static const bool tile_conv = ink_bmg_dense();
         if (save_ring) {
             last_ver_slot = slot_ids[0];
             last_ver_pos0 = positions[0];
@@ -694,6 +728,16 @@ struct InkSyRunner {
             }
         }
         const int swa_chunk_pos0 = single_contig ? positions[0] : -1;
+
+        auto short_conv = [&](const float* x, const float* weights, const float* dynamic, float* history,
+                              float* output, int width, float* ring) {
+            if (tile_conv && n_active_slots == 1 && M >= 32)
+                k_sconv4_prefill(x, weights, dynamic, history, b_active_slots, output, M, width);
+            else
+                k_sconv4_multi_sg16(x, weights, dynamic, history, b_active_slots, b_slot_tok_off, b_slot_tok_cnt,
+                                    b_slot_tok_idx, output, n_active_slots, width, dynamic != nullptr, ring,
+                                    save_ring);
+        };
 
         h2d(b_tok_ids, tok_ids, (size_t)M * 4);
         h2d(b_slot_ids, slot_ids, (size_t)M * 4);
@@ -759,6 +803,8 @@ struct InkSyRunner {
 
             const std::string p = "model.llm.layers." + std::to_string(ip);
             const bool is_swa = (c.is_swa[ip] != 0);
+            const auto* ctrl = M == 1 && has_msgs && !ctrl_cache.layers.empty()
+                             ? &ctrl_cache.layers[ip - c.core_start] : nullptr;
 
             if (ip == 0) d2d(b_res, b_cur, (size_t)M_stride * 4);   // for ip > 0 the mix kernel below writes the copy
             sy_prof_fmark(FX_RES);
@@ -767,8 +813,8 @@ struct InkSyRunner {
             if (ip > 0) {
                 const int nq = is_swa ? 1 : 3;
                 k_attn_res_mix_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.attn_queries." + std::to_string(ip - 1)),
-                                    b_in3, n_blocks, block_stride, M, nq, b_res);
-                if (is_swa && has_msgs) {
+                                    b_in3, n_blocks, block_stride, M, nq, b_mix_stats, b_res);
+                if (is_swa && has_msgs && !ctrl) {
                     d2d(b_in3 + M_stride, b_in3, (size_t)M_stride * 4);
                     d2d(b_in3 + 2 * M_stride, b_in3, (size_t)M_stride * 4);
                 }
@@ -778,7 +824,9 @@ struct InkSyRunner {
             sy_prof_fmark(FX_ARM);
 
             // Cross-pass loop controllers (attn, k, v) + input RMSNorm
-            if (has_msgs) {
+            if (ctrl) {
+                k_ctrl_decode_batch(ctrl->attention, b_in3, b_msgs, is_swa, b_cat, b_ctrl_gate);
+            } else if (has_msgs) {
                 const char* cnames[3] = {"attn", "k", "v"};
                 const char* nnames[3] = {"q_input_norm.weight", "k_input_norm.weight", "v_input_norm.weight"};
                 // The three controllers of a visit are independent (each one's concat reads only its own stream and message, each apply writes only its
@@ -787,13 +835,23 @@ struct InkSyRunner {
                 const InkTensorInfo& t0 = man.get(p + ".controllers.attn.down_weight");
                 const InkTensorInfo& t1 = man.get(p + ".controllers.k.down_weight");
                 const InkTensorInfo& t2 = man.get(p + ".controllers.v.down_weight");
-                const bool fuse3 = t0.fmt == FMT_F32 && t1.fmt == FMT_F32 && t2.fmt == FMT_F32 &&
-                                   t0.rows() == t1.rows() && t0.rows() == t2.rows() && t0.cols() == t1.cols() && t0.cols() == t2.cols();
+                const auto* w0 = reinterpret_cast<const float*>(t0.dev_ptr);
+                const auto* w1 = reinterpret_cast<const float*>(t1.dev_ptr);
+                const auto* w2 = reinterpret_cast<const float*>(t2.dev_ptr);
+                const int rows = (int)t0.rows(), cols = (int)t0.cols();
+                // At prefill widths the paired kernel exposes the token axis
+                // to the GPU instead of iterating over all tokens per output row.
+                const bool same_f32_shape = t0.fmt == FMT_F32 && t1.fmt == FMT_F32 && t2.fmt == FMT_F32 &&
+                                            t0.rows() == t1.rows() && t0.rows() == t2.rows() &&
+                                            t0.cols() == t1.cols() && t0.cols() == t2.cols();
+                const bool fuse3 = same_f32_shape &&
+                    !(use_f32_prefill_pairs(w0, rows, cols, b_cat, M) &&
+                      use_f32_prefill_pairs(w1, rows, cols, b_cat, M) &&
+                      use_f32_prefill_pairs(w2, rows, cols, b_cat, M));
                 if (fuse3) {
                     for (int j = 0; j < 3; ++j) k_ctrl_cat_rms_sg16(b_in3 + (size_t)j * M_stride, b_msgs + (size_t)j * M_stride, b_cat + j * cat_stride, M);
                     sy_prof_fmark(FX_CCAT);
-                    k_linear_f32x3_sg16(reinterpret_cast<const float*>(t0.dev_ptr), reinterpret_cast<const float*>(t1.dev_ptr),
-                                        reinterpret_cast<const float*>(t2.dev_ptr), (int)t0.rows(), (int)t0.cols(),
+                    k_linear_f32x3_sg16(w0, w1, w2, rows, cols,
                                         b_cat, b_cat + cat_stride, b_cat + 2 * cat_stride,
                                         b_ctrl_gate, b_ctrl_gate + gate_stride, b_ctrl_gate + 2 * gate_stride, M);
                     sy_prof_fmark(FX_CLIN);
@@ -833,12 +891,43 @@ struct InkSyRunner {
             sy_prof_mark(PF_MIX);
 
             // Q, K, V, R, Sinks, GateAttn
-            dispatch_linear(man.get(p + ".attn.wq_du.weight"), in_q, b_q, M);
-            dispatch_linear(man.get(p + ".attn.wk_dv.weight"), in_k, b_k_raw, M);
-            dispatch_linear(man.get(p + ".attn.wv_dv.weight"), in_v, b_v_raw, M);
-            dispatch_linear(man.get(p + ".attn.wr_du.weight"), in_q, b_r, M);
-            dispatch_linear(man.get(p + ".attn.attn_sink_proj.weight"), in_q, b_sinks, M);
-            dispatch_linear(man.get(p + ".attn.gate_attn.weight"), in_q, b_gate_attn, M);
+            const auto& q_weight = man.get(p + ".attn.wq_du.weight");
+            const auto& k_weight = man.get(p + ".attn.wk_dv.weight");
+            const auto& v_weight = man.get(p + ".attn.wv_dv.weight");
+            const auto& rel_weight = man.get(p + ".attn.wr_du.weight");
+            const auto& gate_weight = man.get(p + ".attn.gate_attn.weight");
+            const auto& sink_weight = man.get(p + ".attn.attn_sink_proj.weight");
+#ifdef INK_SYCL_USE_ONEMKL
+            static const bool reuse_attention_input = ink_bmg_dense();
+            const auto bf16 = [&](const InkTensorInfo& weight) {
+                return weight.fmt == FMT_BF16 && weight.cols() == D;
+            };
+            if (reuse_attention_input && M >= 512 && xmx_enabled() &&
+                bf16(q_weight) && bf16(k_weight) && bf16(v_weight) && bf16(rel_weight) && bf16(gate_weight)) {
+                auto& scratch = xmx_scratch();
+                const size_t input_elements = in_q == in_k ? M_stride : 3ul * M_stride;
+                scratch.ensure_x(input_elements);
+                k_f32_to_f16_sg16(in_q, scratch.x_f16, input_elements);
+                const auto project_packed = [&](const InkTensorInfo& weight, const float* input, float* out) {
+                    ink_xmx_linear_bf16_packed(reinterpret_cast<const uint16_t*>(weight.dev_ptr), weight.rows(),
+                                               D, scratch.x_f16 + (input - in_q), out, M);
+                };
+                project_packed(q_weight, in_q, b_q);
+                project_packed(k_weight, in_k, b_k_raw);
+                project_packed(v_weight, in_v, b_v_raw);
+                project_packed(rel_weight, in_q, b_r);
+                project_packed(gate_weight, in_q, b_gate_attn);
+                dispatch_linear(sink_weight, in_q, b_sinks, M);
+            } else
+#endif
+            {
+                dispatch_linear(q_weight, in_q, b_q, M);
+                dispatch_linear(k_weight, in_k, b_k_raw, M);
+                dispatch_linear(v_weight, in_v, b_v_raw, M);
+                dispatch_linear(rel_weight, in_q, b_r, M);
+                dispatch_linear(sink_weight, in_q, b_sinks, M);
+                dispatch_linear(gate_weight, in_q, b_gate_attn, M);
+            }
             if (!is_swa) {
                 dispatch_linear(man.get(p + ".attn.k_sconv.weight_proj"), in_k, b_kd_taps, M);
                 dispatch_linear(man.get(p + ".attn.v_sconv.weight_proj"), in_v, b_vd_taps, M);
@@ -849,12 +938,10 @@ struct InkSyRunner {
             const float* sc_layer = mod->static_sconv_dev + (size_t)ip * InkSyModel::kSconvLayerFloats;
             const int has_dyn = is_swa ? 0 : 1;
             if (!use_bf16_sc) {
-                k_sconv4_multi_sg16(b_k_raw, sc_layer + InkSyModel::kSconvKOff, b_kd_taps, sc_hist_k[visit],
-                                    b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
-                                    b_k, n_active_slots, 1024, has_dyn, sc_ring_k[visit], save_ring);
-                k_sconv4_multi_sg16(b_v_raw, sc_layer + InkSyModel::kSconvVOff, b_vd_taps, sc_hist_v[visit],
-                                    b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
-                                    b_v, n_active_slots, 1024, has_dyn, sc_ring_v[visit], save_ring);
+                short_conv(b_k_raw, sc_layer + InkSyModel::kSconvKOff, has_dyn ? b_kd_taps : nullptr, sc_hist_k[visit],
+                           b_k, 1024, sc_ring_k[visit]);
+                short_conv(b_v_raw, sc_layer + InkSyModel::kSconvVOff, has_dyn ? b_vd_taps : nullptr, sc_hist_v[visit],
+                           b_v, 1024, sc_ring_v[visit]);
             } else {
                 k_sconv4_multi_bf16_sg16(b_k_raw, sc_layer + InkSyModel::kSconvKOff, b_kd_taps, sc_hist_k16[visit],
                                          b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
@@ -868,16 +955,46 @@ struct InkSyRunner {
             k_qr_clip_tau_sg16(b_q, tf32(p + ".attn.q_l2_clip.scale"),
                                b_r, tf32(p + ".attn.rel_l2_clip.scale"),
                                b_pos, M, is_swa ? 1 : 0);
-            const bool swa_use_chunk = is_swa && swa_chunk_pos0 >= 0 && b_k_chunk != nullptr && (M > c.swa_win || acfg.fast);
+            const bool swa_use_chunk = is_swa && swa_chunk_pos0 >= 0;
             const bool use_ex_attn = use_fp8_kv || swa_use_chunk;
             if (!use_ex_attn) {
                 k_kv_norm_store_f16_sg16(b_k, b_v, kv_k[visit], kv_v[visit],
                                          b_slot_ids, b_pos, M, is_swa ? 1 : 0, visit_kv_stride[visit]);
                 sy_prof_mark(PF_SCONV);
-                k_relpos_sink_gqa_sg16(b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
-                                       b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
-                                       b_slot_ids, b_pos, b_attn_out, M, is_swa ? 1 : 0,
-                                       c.swa_win, c.rel_extent, visit_kv_stride[visit]);
+
+                // Fused RelPos + Sink 24:8 GQA Flash Attention + sigmoid(gate_attn)
+                static const bool shared_kv = ink_bmg_dense();
+                static const bool split_kv = ink_bmg_dense();
+                if (M == 1 && positions[0] >= 1023 && split_kv && !capturing) {
+                    k_relpos_decode_split_kv(b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
+                                            b_sinks, b_gate_attn, kv_k[visit], kv_v[visit], slot_ids[0], positions[0],
+                                            b_attn_out, b_moe_yp, is_swa, c.swa_win, c.rel_extent, visit_kv_stride[visit]);
+                } else if (M >= 32 && shared_kv) {
+                    auto prefill_attention = [&](auto opt) {
+                        k_relpos_prefill_shared_kv<decltype(opt)::value>(
+                            b_q, b_r, mod->rel_proj_pad_dev + size_t(ip) * 16 * 1025,
+                            b_sinks, b_gate_attn, kv_k[visit], kv_v[visit], b_slot_ids, b_pos,
+                            b_attn_out, M, is_swa, c.swa_win, c.rel_extent, visit_kv_stride[visit]);
+                    };
+                    if (M >= 512) {
+                        auto stream = [&](auto slide) {
+                            constexpr bool sliding = decltype(slide)::value;
+                            k_relpos_prefill_shared_kv<true, sliding ? 1 : 2, sliding>(
+                                b_q, b_r, mod->rel_proj_pad_dev + size_t(ip) * 16 * 1025, b_sinks, b_gate_attn,
+                                kv_k[visit], kv_v[visit], b_slot_ids, b_pos, b_attn_out, M, sliding,
+                                c.swa_win, c.rel_extent, visit_kv_stride[visit]);
+                        };
+                        if (is_swa) stream(std::true_type{});
+                        else stream(std::false_type{});
+                    } else {
+                        prefill_attention(std::true_type{});
+                    }
+                } else {
+                    k_relpos_sink_gqa_sg16(b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
+                                           b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
+                                           b_slot_ids, b_pos, b_attn_out, M, is_swa ? 1 : 0,
+                                           c.swa_win, c.rel_extent, visit_kv_stride[visit]);
+                }
             } else {
                 half* kc = swa_use_chunk ? b_k_chunk : nullptr;
                 half* vc = swa_use_chunk ? b_v_chunk : nullptr;
@@ -907,9 +1024,8 @@ struct InkSyRunner {
             // Output projection + attn_sconv
             dispatch_linear(man.get(p + ".attn.wo_ud.weight"), b_attn_out, b_wo_raw, M);
             if (!use_bf16_sc) {
-                k_sconv4_multi_sg16(b_wo_raw, sc_layer + InkSyModel::kSconvAttnOff, nullptr, sc_hist_attn[visit],
-                                    b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
-                                    b_wo, n_active_slots, D, 0, sc_ring_attn[visit], save_ring);
+                short_conv(b_wo_raw, sc_layer + InkSyModel::kSconvAttnOff, nullptr, sc_hist_attn[visit],
+                           b_wo, D, sc_ring_attn[visit]);
             } else {
                 k_sconv4_multi_bf16_sg16(b_wo_raw, sc_layer + InkSyModel::kSconvAttnOff, nullptr, sc_hist_attn16[visit],
                                          b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
@@ -930,9 +1046,11 @@ struct InkSyRunner {
             // ---- MoE Sublayer ----
             sy_prof_fmark(FX_RES);
             k_attn_res_mix_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.mlp_queries." + std::to_string(ip)),
-                                b_mlp_in, n_blocks, block_stride, M, 1, b_res);   // also copies b_cur to b_res (the residual of this sublayer)
+                                b_mlp_in, n_blocks, block_stride, M, 1, b_mix_stats, b_res);
             sy_prof_fmark(FX_MARM);
-            if (has_msgs) {
+            if (ctrl) {
+                k_ctrl_decode_batch(ctrl->mlp, b_mlp_in, b_msgs + 3 * M_stride, false, b_cat, b_ctrl_gate);
+            } else if (has_msgs) {
                 const float* mp = b_msgs + 3 * M_stride;
                 k_ctrl_cat_rms_sg16(b_mlp_in, mp, b_cat, M);
                 sy_prof_fmark(FX_MCCAT);
@@ -950,7 +1068,16 @@ struct InkSyRunner {
 
             dispatch_linear(man.get(p + ".mlp.gate.weight"), b_mlp_in, b_r_logits, M);
             sy_prof_fmark(FX_GATE);
-            k_router_topk8_sg16(b_r_logits, tf32(p + ".mlp.gate.bias"), b_topk_idx, b_topk_w, c.route_scale, M);
+            const bool resident_sq20 = mod->sq20_experts && mod->n_host_experts == 0 && !mod->ep2_active;
+            const bool resident_one = M == 1 && resident_sq20 && !hybrid.active;
+            static const bool packed_dot = ink_bmg_experts();
+            const bool single_dot = M == 1 && packed_dot && mod->sq20_experts;
+            const bool single_tail = !use_bf16_sc && single_dot && resident_one && n_active_slots == 1 && D == 2304 && !dbg;
+            const float* router_bias = tf32(p + ".mlp.gate.bias");
+            if (resident_one && packed_dot)
+                k_sq20_decode_top8(b_r_logits, router_bias, b_topk_idx, b_topk_w, c.route_scale, M);
+            else
+                k_router_topk8_sg16(b_r_logits, router_bias, b_topk_idx, b_topk_w, c.route_scale, M);
             sy_prof_mark(PF_ROUTER);
 
             if (mod->ep2_active && mod->q_peer) {
@@ -1041,22 +1168,52 @@ struct InkSyRunner {
                 wait();
                 std::vector<std::vector<int>> by_exp((size_t)c.n_experts);
                 for (int pid = 0; pid < P; ++pid) { const int e = h_topk[pid]; if (e >= 0 && e < c.n_experts) by_exp[e].push_back(pid); }
-                std::vector<int> all_pairs, sm_uexp, sm_uoff, sm_ucnt;
+                std::vector<int> all_pairs, small_pairs, sm_uexp, sm_uoff, sm_ucnt;
                 struct XmxItem { int e, off, cnt; };
                 std::vector<XmxItem> xmx_items;
                 const int xmx_min = xmx_moe_min_n();
+                const bool pack_routes = ink_bmg_experts();
+                int n_xmx = 0;
                 for (int e = 0; e < c.n_experts; ++e) {
                     const int cnt = (int)by_exp[e].size();
                     if (cnt == 0) continue;
-                    const int off = (int)all_pairs.size();
-                    for (int pid : by_exp[e]) all_pairs.push_back(pid);
-                    if (cnt >= xmx_min) xmx_items.push_back({e, off, cnt});
-                    else { sm_uexp.push_back(e); sm_uoff.push_back(off); sm_ucnt.push_back(cnt); }
+                    const bool xmx = cnt >= xmx_min;
+                    // Only packed GEMMs need large experts in a contiguous prefix.
+                    // Otherwise preserve main's original expert and pair order.
+                    auto& pairs = pack_routes && !xmx ? small_pairs : all_pairs;
+                    const int off = (int)pairs.size();
+                    pairs.insert(pairs.end(), by_exp[e].begin(), by_exp[e].end());
+                    if (xmx) {
+                        xmx_items.push_back({e, off, cnt});
+                        n_xmx += cnt;
+                    } else {
+                        sm_uexp.push_back(e);
+                        sm_uoff.push_back(off);
+                        sm_ucnt.push_back(cnt);
+                    }
                 }
-                h2d_sync(b_moe_pairs, all_pairs.data(), all_pairs.size() * sizeof(int));
+                if (pack_routes) {
+                    for (int& offset : sm_uoff) offset += n_xmx;
+                    all_pairs.insert(all_pairs.end(), small_pairs.begin(), small_pairs.end());
+                }
                 const InkSyExpertDev* ex_layer = mod->expert_dev + (size_t)ip * c.n_experts;
-                for (const auto& it : xmx_items) {
-                    ink_xmx_moe_single(mod->h_ed[(size_t)ip * c.n_experts + it.e], b_mlp_in, b_topk_w, b_moe_pairs, it.off, it.cnt, b_moe_yp);
+                const auto* host_experts = mod->h_ed.data() + (size_t)ip * c.n_experts;
+                // Small experts reuse b_moe_h afterwards. Logits are written after the last layer.
+                const size_t logits_capacity = (size_t)std::min(max_batch, 64) * c.vocab_padded;
+                const bool pack = pack_routes && xmx_items.size() > 1 && (size_t)n_xmx * 2304 <= logits_capacity;
+                h2d_sync(b_moe_pairs, all_pairs.data(), all_pairs.size() * sizeof(int32_t));
+                if (pack) {
+                    half* packed_x = reinterpret_cast<half*>(b_moe_h); // float[P,1152] fits half[P,2304]
+                    k_moe_gather_f16_sg16(b_mlp_in, b_moe_pairs, 0, n_xmx, packed_x);
+                    for (const auto& it : xmx_items) {
+                        const size_t offset = (size_t)it.off * 2304;
+                        ink_xmx_moe_project(host_experts[it.e], packed_x + offset, it.cnt, b_logits + offset, true);
+                    }
+                    k_moe_scatter_w_sg16(b_logits, b_topk_w, b_moe_pairs, 0, n_xmx, b_moe_yp);
+                } else {
+                    for (const auto& it : xmx_items) {
+                        ink_xmx_moe_single(host_experts[it.e], b_mlp_in, b_topk_w, b_moe_pairs, it.off, it.cnt, b_moe_yp);
+                    }
                 }
                 if (!sm_uexp.empty()) {
                     const int n_su = (int)sm_uexp.size();
@@ -1064,10 +1221,26 @@ struct InkSyRunner {
                     h2d_sync(b_moe_uoff, sm_uoff.data(), (size_t)n_su * sizeof(int));
                     h2d_sync(b_moe_ucnt, sm_ucnt.data(), (size_t)n_su * sizeof(int));
                     h2d_sync(b_moe_n_uniq, &n_su, sizeof(int));
-                    k_moe_gu_situ_sg16(ex_layer, b_mlp_in, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, n_su, b_moe_h);
-                    k_moe_dn_sg16(ex_layer, b_topk_w, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, n_su, b_moe_h, b_moe_yp);
+                    if (pack_routes && resident_sq20 && xmx_min == 12) {
+                        sq20_small_moe(ex_layer, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs,
+                                       b_moe_n_uniq, n_su, b_topk_w, b_mlp_in, b_moe_h, b_moe_yp);
+                    } else {
+                        k_moe_gu_situ_sg16(ex_layer, b_mlp_in, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, n_su, b_moe_h);
+                        k_moe_dn_sg16(ex_layer, b_topk_w, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, n_su, b_moe_h, b_moe_yp);
+                    }
                 }
                 k_moe_reduce8_sg16(b_moe_yp, b_moe_raw, M);
+            } else if (single_dot) {
+                const InkSyExpertDev* experts = mod->expert_dev + (size_t)ip * c.n_experts;
+                if (resident_one && mod->layer_codecs[ip].sf4_gu)
+                    k_sq20_sf4_pair<false>(experts, b_topk_idx, nullptr, b_mlp_in, b_moe_h);
+                else
+                    k_sq20_expert_gemv<false>(experts, b_topk_idx, b_topk_w, b_mlp_in, b_moe_h);
+                if (resident_one && mod->layer_codecs[ip].sf4_down)
+                    k_sq20_sf4_pair<true>(experts, b_topk_idx, b_topk_w, b_moe_h, b_moe_yp);
+                else
+                    k_sq20_expert_gemv<true>(experts, b_topk_idx, b_topk_w, b_moe_h, b_moe_yp);
+                if (!single_tail) k_moe_reduce8_sg16(b_moe_yp, b_moe_raw, M);
             } else {
                 const int P = M * 8;
                 const int max_uniq = std::min(128, P);
@@ -1079,16 +1252,20 @@ struct InkSyRunner {
             }
             sy_prof_mark(PF_MOE);
 
-            if (!use_bf16_sc) {
-                k_sconv4_multi_sg16(b_moe_raw, sc_layer + InkSyModel::kSconvMlpOff, nullptr, sc_hist_mlp[visit],
-                                    b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
-                                    b_moe_out, n_active_slots, D, 0, sc_ring_mlp[visit], save_ring);
+            if (single_tail) {
+                k_sq20_decode_tail(b_moe_yp, sc_layer + InkSyModel::kSconvMlpOff, sc_hist_mlp[visit],
+                                   b_active_slots, b_res, b_cur);
             } else {
-                k_sconv4_multi_bf16_sg16(b_moe_raw, sc_layer + InkSyModel::kSconvMlpOff, nullptr, sc_hist_mlp16[visit],
-                                         b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
-                                         b_moe_out, n_active_slots, D, 0, sc_ring_mlp16[visit], save_ring, 8);
+                if (!use_bf16_sc) {
+                    short_conv(b_moe_raw, sc_layer + InkSyModel::kSconvMlpOff, nullptr,
+                           sc_hist_mlp[visit], b_moe_out, D, sc_ring_mlp[visit]);
+                } else {
+                    k_sconv4_multi_bf16_sg16(b_moe_raw, sc_layer + InkSyModel::kSconvMlpOff, nullptr, sc_hist_mlp16[visit],
+                                             b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
+                                             b_moe_out, n_active_slots, D, 0, sc_ring_mlp16[visit], save_ring, 8);
+                }
+                k_add_sg16(b_res, b_moe_out, b_cur, M_stride);
             }
-            k_add_sg16(b_res, b_moe_out, b_cur, M_stride);
             sy_prof_mark(PF_TAILV);
             if (dbg) {
                 char tb[64];
@@ -1120,7 +1297,7 @@ struct InkSyRunner {
                 if (p_idx > 0) {
                     k_attn_res_mix_sg16(b_bank_blk, b_bank_out,
                                         mod->msg_queries_dev + (size_t)(ip - c.core_start) * 4 * D,
-                                        b_msgs, bank_n, block_stride, M, 4);
+                                        b_msgs, bank_n, block_stride, M, 4, b_mix_stats);
                 }
                 run_visit(ip, visit++, p_idx, p_idx > 0);
             }
@@ -1130,7 +1307,7 @@ struct InkSyRunner {
         for (int ip = c.core_end; ip < c.n_phys; ++ip) run_visit(ip, visit++, 0, false);
 
         // 5. Final Output Attention-Residual + model.llm.norm
-        k_attn_res_mix_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.output_query"), b_h_out, n_blocks, block_stride, M, 1);
+        k_attn_res_mix_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.output_query"), b_h_out, n_blocks, block_stride, M, 1, b_mix_stats);
         k_rms_norm_sg16(b_h_out, tf32("model.llm.norm.weight"), b_h_norm, D, M);
 
         // 6. Optional DFlash 2 or dormant DSpark 4-tap ingest into context KV ring
