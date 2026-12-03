@@ -59,6 +59,13 @@ Antigravity's handover left the v0.10.2 release at 50% (docs rewrite in progress
 - `verify-0102.ps1` printed `INSTALLED_VERIFICATION_OK`: all checks true (installer hash, engine archive hash, installed version `0.10.2`, installed app hash, installed engine hash `a5ba…`, installer exit `0`, self-test ok, no failures, six profile-file checks).
 - Publication was pushed as commit `42c56b7da` and tag `v0.10.2`. The parallel full `npm test` created five `app/host/tests/test-data-*/case-*/native-jobs.json` files that `git add -A` swept into the release commit. They are inert test artifacts; a follow-up cleanup commit will remove them without rewriting the pushed history.
 
+## 6c. Publication evidence
+
+- `publish-0102.ps1`: checksums verified, commit `42c56b7da` created, `git push origin HEAD:main` succeeded, annotated tag `v0.10.2` created and pushed, `gh release create` returned exit 0.
+- `gh release view v0.10.2` (`release-view.json`): `RELEASE_CREATED`, `TAG=v0.10.2`, `URL=https://github.com/zapabob/Strata/releases/tag/v0.10.2`, `ASSETS=10`; all ten assets have `state=uploaded`. The three primary assets' GitHub digests match the local `SHA256SUMS.txt`: installer `9e797744…`, offline 7z `ae5fa735…`, rebuilt engine archive `3f0b0713…`.
+- A follow-up commit `45e3ec7dd` removed the transient `app/host/tests/test-data-kwcjgO/` artifacts that the parallel full test had created before `git add -A`, and pushed to `main` without rewriting history. `git ls-remote origin refs/heads/main` = `45e3ec7dd…`.
+- The full `app/host` `npm test` was still running at handoff time; its focused `32/32` suite and typecheck had already passed, and no full-suite result is claimed here.
+
 ## 7. Residual Risks
 
 - Kernel speedups remain standalone microbenchmarks; no end-to-end model generation was qualified.
