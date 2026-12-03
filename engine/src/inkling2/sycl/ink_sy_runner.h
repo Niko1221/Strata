@@ -325,7 +325,7 @@ struct InkSyRunner {
         size_t kv_tot = 0, sc_tot = 0;
         for (int v = 0; v < c.n_visits; ++v) {
             const int ip = c.phys_for_visit(v);
-            const int stride = c.is_swa[ip] ? c.swa_win : max_ctx;
+            const int stride = c.is_swa[ip] ? swa_kv_stride(c.swa_win, max_batch, max_ctx) : max_ctx;
             visit_kv_stride[v] = stride;
             const size_t kve = (size_t)max_slots * stride * c.n_kv * c.head_dim;
             if (!use_fp8_kv) {
@@ -362,7 +362,9 @@ struct InkSyRunner {
                 sc_tot += (2 * sc_kv + 2 * sc_d) * 2;
             }
         }
-        if (max_batch > c.swa_win) {
+        // The widened FP16 ring holds every key needed by a batch. Only the
+        // FP8 and fast attention paths need the contiguous chunk scratch.
+        if (max_batch > c.swa_win && (use_fp8_kv || acfg.fast)) {
             b_k_chunk = dalloc<half>((size_t)max_batch * 1024);
             b_v_chunk = dalloc<half>((size_t)max_batch * 1024);
         }
@@ -868,7 +870,7 @@ struct InkSyRunner {
             k_qr_clip_tau_sg16(b_q, tf32(p + ".attn.q_l2_clip.scale"),
                                b_r, tf32(p + ".attn.rel_l2_clip.scale"),
                                b_pos, M, is_swa ? 1 : 0);
-            const bool swa_use_chunk = is_swa && swa_chunk_pos0 >= 0 && b_k_chunk != nullptr && (M > c.swa_win || acfg.fast);
+            const bool swa_use_chunk = is_swa && swa_chunk_pos0 >= 0;
             const bool use_ex_attn = use_fp8_kv || swa_use_chunk;
             if (!use_ex_attn) {
                 k_kv_norm_store_f16_sg16(b_k, b_v, kv_k[visit], kv_v[visit],
