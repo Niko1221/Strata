@@ -288,7 +288,7 @@ __global__ void __launch_bounds__(256) k_r9700_dspark_screen_int4(
             int32_t i[7 * 16];
         } red;
     };
-    __shared__ alignas(16) ScreenI4Lds u;
+    alignas(16) __shared__ ScreenI4Lds u;
     const int tot = n_draft * D;
     for (int idx = tid; idx < tot; idx += 256) {
         u.h[idx] = static_cast<half_t>(cur_steps[idx]);

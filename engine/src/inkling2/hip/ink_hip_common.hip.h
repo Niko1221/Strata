@@ -142,7 +142,13 @@ __device__ __forceinline__ uint32_t h2_mul(uint32_t a, uint32_t b) {
 }
 
 __device__ __forceinline__ float fdot2_f32(uint32_t a, uint32_t b, float c) {
+#if defined(__HIP_DEVICE_COMPILE__) && (INK_RDNA2 || INK_GFX11 || INK_GFX12)
     return __builtin_amdgcn_fdot2(__builtin_bit_cast(hv2, a), __builtin_bit_cast(hv2, b), c, false);
+#else
+    // gfx9 and older have no v_fdot2 (dot10-insts): the two half2 products and their sum, in FP32.
+    const hv2 x = __builtin_bit_cast(hv2, a), y = __builtin_bit_cast(hv2, b);
+    return c + (float)x[0] * (float)y[0] + (float)x[1] * (float)y[1];
+#endif
 }
 
 __device__ __forceinline__ int sdot4_i32(int a, int b, int c) {

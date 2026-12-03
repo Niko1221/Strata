@@ -41,6 +41,7 @@ too and cannot hold any of the model.
 | RX 5700 XT (RDNA1) | gfx1010 | built by hand: `-DCMAKE_HIP_ARCHITECTURES=gfx1010` on ROCm 7.14's `gfx101X-dgpu` wheels; needs `ROCR_VISIBLE_DEVICES=0` on a PC that also has an AMD iGPU |
 | RX 5700, 6 GB RX 5600 (RDNA1) | gfx1010 | as above; a 6 GB card leaves about 50 expert slots |
 | Radeon PRO V520 / Pro 5600M (RDNA1) | gfx1011 | built by hand: `-DCMAKE_HIP_ARCHITECTURES=gfx1011`; builds with 0 errors, untested on hardware |
+| RX 570 / 580 / 590 (Polaris) | gfx803 | setup (`--backend hip`) compiles the engine from source against ROCm 5.7, the last ROCm with the card's kernels. See [AMD_HIP.md](AMD_HIP.md#gfx803-rx-570--580--590-built-from-source-by-setup) |
 | Instinct MI50 / MI60, Radeon VII | gfx906 (wave64) | built by hand: `-DSTRATA_HIP_GFX906=ON` |
 
 ### Maxwell (sm_52)
@@ -300,6 +301,8 @@ existing code ([gemm.cu](../engine/src/prefill/gemm.cu), [qsa_select.cu](../engi
 ## AMD: building gfx906 and gfx1012
 
 Setup does not build these. Build by hand and run `terminal/serve/server.py` with a config, as on any other card.
+(The RX 570 / 580 / 590, gfx803, is the exception: setup compiles that one from source against ROCm 5.7. See
+[AMD_HIP.md](AMD_HIP.md#gfx803-rx-570--580--590-built-from-source-by-setup).)
 
 - **gfx906** (MI50 / MI60 / Radeon VII, wave64): a separate opt-in build, `-DSTRATA_HIP_GFX906=ON
   -DCMAKE_HIP_ARCHITECTURES=gfx906` (not `STRATA_ENABLE_HIP`). Current ROCm no longer ships gfx906 libraries; the reporter used a

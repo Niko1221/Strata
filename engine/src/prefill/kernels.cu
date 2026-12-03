@@ -1859,8 +1859,9 @@ __global__ void __launch_bounds__(S) gdn_out_norm_loop_kernel(const float* __res
         } else {
             // STRATA_GDN_NOY=1: nothing reads the FP32 result (403 MB per 16K chunk).  The FP16 value is what the
             // compiler makes of hf(v) next to the store: v_fma_mixlo_f16, the product rounded to FP16 once
-#if defined(__gfx900__)
-            // gfx900 has no v_fma_mix (gfx906+): the FP32 product rounded to FP16, which may differ in the last bit
+#if defined(__gfx900__) || defined(__gfx800__) || defined(__gfx801__) || defined(__gfx802__) || \
+    defined(__gfx803__) || defined(__gfx810__) || defined(__gfx811__) || defined(__gfx820__)
+            // gfx900 and gfx8 have no v_fma_mix (gfx906+): the FP32 product rounded to FP16, which may differ in the last bit
             y16[o16] = hf(bp * sg);
 #else
             unsigned r;

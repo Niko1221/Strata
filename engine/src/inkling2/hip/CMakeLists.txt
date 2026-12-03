@@ -34,6 +34,7 @@ set(_ink_hip_obj "${CMAKE_CURRENT_BINARY_DIR}/ink_hip_backend${CMAKE_CXX_OUTPUT_
 set(_ink_hip_inc
   "-I${CMAKE_CURRENT_SOURCE_DIR}/../../.."
   "-I${CMAKE_CURRENT_SOURCE_DIR}/../../../include"
+  "-I${CMAKE_CURRENT_SOURCE_DIR}/../../../include/strata/hip_compat"
   "-I${CMAKE_CURRENT_SOURCE_DIR}/.."
   "-I${CMAKE_CURRENT_SOURCE_DIR}"
   "-I${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/stb"

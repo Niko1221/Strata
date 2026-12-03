@@ -623,7 +623,7 @@ __global__ void __launch_bounds__(256) k_hdf2_head_logits(const uint8_t* __restr
         half_t s_h[7 * 2304];
         uint16_t s_bf[7 * 2304];
     };
-    __shared__ alignas(16) Lds u;
+    alignas(16) __shared__ Lds u;
     const int tot = n * D;
     if (fmt == 102) {
         for (int idx = tid; idx < tot; idx += 256) u.s_bf[idx] = f32_to_bf16(hid[idx]);

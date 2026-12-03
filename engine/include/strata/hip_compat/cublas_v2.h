@@ -39,6 +39,42 @@ inline rocblas_status cublasGemmEx(rocblas_handle h, rocblas_operation trans_a,
         a, a_type, lda, b, b_type, ldb, beta, c, c_type, ldc,
         c, c_type, ldc, compute_type, algo, 0, 0);
 }
+#elif hipblasVersionMajor == 1
+// hipBLAS 1.x (ROCm 5.x) has no workspace API and no math-mode API: every GEMM names its compute type, and
+// rocBLAS allocates and frees its own workspace.  The compute type is a plain data type here, so FP32
+// accumulation is HIPBLAS_R_32F.
+#define CUBLAS_COMPUTE_32F HIPBLAS_R_32F
+#define CUBLAS_DEFAULT_MATH 0
+#define CUBLAS_GEMM_DEFAULT HIPBLAS_GEMM_DEFAULT
+#define CUBLAS_OP_N HIPBLAS_OP_N
+#define CUBLAS_OP_T HIPBLAS_OP_T
+#define CUBLAS_STATUS_SUCCESS HIPBLAS_STATUS_SUCCESS
+#define CUDA_R_16BF HIPBLAS_R_16B
+#define CUDA_R_16F HIPBLAS_R_16F
+#define CUDA_R_32F HIPBLAS_R_32F
+#define cublasCreate hipblasCreate
+#define cublasDestroy hipblasDestroy
+#define cublasGemmEx hipblasGemmEx
+#define cublasGemmStridedBatchedEx hipblasGemmStridedBatchedEx    // (the Qwen3.6 prompt attention, FP16)
+#define cublasSgemm hipblasSgemm                                  // the Qwen3.6 engine's FP32 prompt products
+#define cublasSgemmStridedBatched hipblasSgemmStridedBatched
+#define cublasHandle_t hipblasHandle_t
+#define cublasSetStream hipblasSetStream
+#define cublasStatus_t hipblasStatus_t
+
+inline hipblasStatus_t cublasSetWorkspace(hipblasHandle_t h, void* workspace, size_t bytes) {
+    // The handle takes no workspace: rocBLAS allocates its own. The engine's workspace is used by its
+    // hipBLASLt and rocBLAS paths instead, and those are not part of this ROCm.
+    (void) workspace;
+    (void) bytes;
+    return h ? HIPBLAS_STATUS_SUCCESS : HIPBLAS_STATUS_HANDLE_IS_NULLPTR;
+}
+inline hipblasStatus_t cublasSetMathMode(hipblasHandle_t h, int mode) {
+    // This API has only its default arithmetic; GEMM below explicitly selects
+    // FP32 accumulation. Reject any request for a different math mode.
+    if (!h) return HIPBLAS_STATUS_HANDLE_IS_NULLPTR;
+    return mode == CUBLAS_DEFAULT_MATH ? HIPBLAS_STATUS_SUCCESS : HIPBLAS_STATUS_INVALID_VALUE;
+}
 #else
 #define CUBLAS_COMPUTE_32F HIPBLAS_COMPUTE_32F
 #define CUBLAS_DEFAULT_MATH HIPBLAS_DEFAULT_MATH

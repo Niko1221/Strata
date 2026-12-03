@@ -5,13 +5,13 @@
 // test it does not check that rocBLAS ran the table's solution: an id the library refuses falls back to the default
 // kernel and the test still passes; STRATA_ROCBLAS_VERBOSE=1 prints the "tuned_launches=... fallbacks=..." summary.
 #include <cuda_runtime.h>
+#include <cublas_v2.h>
 #include <hip/hip_fp16.h>
 #include <hipblas/hipblas.h>
 #include <rocblas/rocblas.h>
 
 #include "strata/prefill/gemm.hpp"
 #include "rocblas_tuning.hpp"
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -78,8 +78,11 @@ bool run_case(strata::prefill::Gemm& gemm, hipblasHandle_t blas, hipStream_t str
     HIP_CHECK(hipStreamSynchronize(stream));
 
     const float alpha = 1.0f, beta = 0.0f;
-    HIPBLAS_CHECK(hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, n, t, k, &alpha, dw.p, HIP_R_16F, k, dx.p, HIP_R_16F,
-                                k, &beta, (float*) dref.p + output_offset, HIP_R_32F, ldy, HIPBLAS_COMPUTE_32F,
+    // The data types and the compute type come from the compatibility layer: hipBLAS 1.x (ROCm 5.x) names them
+    // HIPBLAS_R_16F / HIPBLAS_R_32F and takes the compute type as a data type, hipBLAS 2.x (ROCm 6+) takes the
+    // runtime's HIP_R_16F / HIP_R_32F and a separate HIPBLAS_COMPUTE_32F.
+    HIPBLAS_CHECK(hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, n, t, k, &alpha, dw.p, CUDA_R_16F, k, dx.p, CUDA_R_16F,
+                                k, &beta, (float*) dref.p + output_offset, CUDA_R_32F, ldy, CUBLAS_COMPUTE_32F,
                                 HIPBLAS_GEMM_DEFAULT));
     gemm.f16((const uint16_t*) dx.p, (const uint16_t*) dw.p, (float*) dy.p + output_offset, t, n, k, ldy, beta);
     HIP_CHECK(hipStreamSynchronize(stream));

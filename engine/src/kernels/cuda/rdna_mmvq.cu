@@ -50,6 +50,7 @@ constexpr int QK = 256;
 constexpr int BB_Q6K = 210;
 
 __device__ __forceinline__ float wsum32(float v) {
+#if defined(STRATA_HIP_DPP)
 #define STRATA_DPP6(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
     v += STRATA_DPP6(v, 0x161);
     v += STRATA_DPP6(v, 0x162);
@@ -57,6 +58,15 @@ __device__ __forceinline__ float wsum32(float v) {
     v += STRATA_DPP6(v, 0x168);
     v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
 #undef STRATA_DPP6
+#else
+    // gfx8 has no DPP and no v_permlanex16: the wave sum is a butterfly of wave shuffles, which leaves the same
+    // total in every lane of the wave.
+    v += __shfl_xor_sync(0xffffffffu, v, 16, 32);
+    v += __shfl_xor_sync(0xffffffffu, v, 8, 32);
+    v += __shfl_xor_sync(0xffffffffu, v, 4, 32);
+    v += __shfl_xor_sync(0xffffffffu, v, 2, 32);
+    v += __shfl_xor_sync(0xffffffffu, v, 1, 32);
+#endif
     return v;
 }
 
@@ -69,7 +79,9 @@ __device__ __forceinline__ int dot4_s8(int w, int a, int acc) {
     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
     return __builtin_amdgcn_sudot4(true, w, true, a, acc, false);
 #else
-    return __builtin_amdgcn_sdot4(w, a, acc, false);
+    // gfx10 has the signed dot4 (v_dot4_i32_i8), gfx8 has no dot instruction at all: the compatibility header
+    // picks the instruction the target has, and the portable signed-byte dot where it has none.
+    return ::strata::hip_compat::dp4a(w, a, acc);
 #endif
 }
 

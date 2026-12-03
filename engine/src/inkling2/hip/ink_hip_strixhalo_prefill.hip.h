@@ -297,8 +297,8 @@ __global__ void __launch_bounds__(256) k_halo_moe_w13_situ_wmma_iu4_128(
     const GpuExpertDesc desc = exps[eid];
     if (!desc.body) return;
 
-    __shared__ alignas(16) uint2 sXq[2][BM * LD4];  // 10,240 B
-    __shared__ alignas(16) uint2 sWq[2][BN * LD4];  // 10,240 B
+    alignas(16) __shared__ uint2 sXq[2][BM * LD4];  // 10,240 B
+    alignas(16) __shared__ uint2 sWq[2][BN * LD4];  // 10,240 B
     __shared__ float sWs[2][BN * 4];                //  4,096 B
     __shared__ float s_e4m3[256];                   //  1,024 B
     __shared__ uint8_t s_lut2x[256];                //    256 B
@@ -491,8 +491,8 @@ __global__ void __launch_bounds__(256) k_halo_moe_w2_wmma_iu4_128(
     const GpuExpertDesc desc = exps[eid];
     if (!desc.body) return;
 
-    __shared__ alignas(16) uint2 sXq[2][BM * LD4];
-    __shared__ alignas(16) uint2 sWq[2][BN * LD4];
+    alignas(16) __shared__ uint2 sXq[2][BM * LD4];
+    alignas(16) __shared__ uint2 sWq[2][BN * LD4];
     __shared__ float sWs[2][BN * 4];
     __shared__ float s_e4m3[256];
     __shared__ uint8_t s_lut2x[256];
@@ -685,8 +685,8 @@ __global__ void __launch_bounds__(256) k_halo_moe_w13_situ_wmma_bm16(
     const GpuExpertDesc desc = exps[eid];
     if (!desc.body) return;
 
-    __shared__ alignas(16) half_t sX[2][BM * LD];     //  2,560 B
-    __shared__ alignas(16) half_t sW[2][BN * LD];     // 20,480 B -> 23.0 KB total (2 WG/CU!)
+    alignas(16) __shared__ half_t sX[2][BM * LD];     //  2,560 B
+    alignas(16) __shared__ half_t sW[2][BN * LD];     // 20,480 B -> 23.0 KB total (2 WG/CU!)
     __shared__ half_t s_e4m3[CODEC_KIND == 2 ? 256 : 1];
     __shared__ uint32_t s_sf4_pair[CODEC_KIND == 1 ? 256 : 1];
     __shared__ uint32_t s_sf4_sc2[CODEC_KIND == 1 ? 256 : 1];
@@ -839,8 +839,8 @@ __global__ void __launch_bounds__(256) k_halo_moe_w2_wmma_bm16(
     const GpuExpertDesc desc = exps[eid];
     if (!desc.body) return;
 
-    __shared__ alignas(16) half_t sX[2][BM * LD];
-    __shared__ alignas(16) half_t sW[2][BN * LD];
+    alignas(16) __shared__ half_t sX[2][BM * LD];
+    alignas(16) __shared__ half_t sW[2][BN * LD];
     __shared__ half_t s_e4m3[CODEC_KIND == 2 ? 256 : 1];
     __shared__ uint32_t s_sf4_pair[CODEC_KIND == 1 ? 256 : 1];
     __shared__ uint32_t s_sf4_sc2[CODEC_KIND == 1 ? 256 : 1];
@@ -987,8 +987,8 @@ __global__ void __launch_bounds__(256) k_halo_unembed_wmma_softcap(
     const int m_blk = blockIdx.y * BM;
     if (n_blk >= V || m_blk >= n_want) return;
 
-    __shared__ alignas(16) half_t sX[BM * LD];   // 5,120 B
-    __shared__ alignas(16) half_t sW[BN * LD];   // 5,120 B -> 10.2 KB (4 WG/CU!)
+    alignas(16) __shared__ half_t sX[BM * LD];   // 5,120 B
+    alignas(16) __shared__ half_t sW[BN * LD];   // 5,120 B -> 10.2 KB (4 WG/CU!)
     __shared__ int32_t sRow[BM];
 
     const int tid = threadIdx.x;
@@ -1131,8 +1131,8 @@ __global__ void __launch_bounds__(256) k_halo_moe_w13_situ_wmma_i8_64(
     const GpuExpertDesc desc = exps[eid];
     if (!desc.body) return;
 
-    __shared__ alignas(16) int8_t sXq[2][BM * LD];   // 20,480 B
-    __shared__ alignas(16) int8_t sWq[2][BN * LD];   // 20,480 B
+    alignas(16) __shared__ int8_t sXq[2][BM * LD];   // 20,480 B
+    alignas(16) __shared__ int8_t sWq[2][BN * LD];   // 20,480 B
     __shared__ float sXd[2][BM];                     //  1,024 B
     __shared__ float sWs[2][BN];                     //  1,024 B
     __shared__ float s_e4m3[256];                    //  1,024 B
@@ -1335,8 +1335,8 @@ __global__ void __launch_bounds__(256) k_halo_moe_w2_wmma_i8_64(
     const GpuExpertDesc desc = exps[eid];
     if (!desc.body) return;
 
-    __shared__ alignas(16) int8_t sXq[2][BM * LD];
-    __shared__ alignas(16) int8_t sWq[2][BN * LD];
+    alignas(16) __shared__ int8_t sXq[2][BM * LD];
+    alignas(16) __shared__ int8_t sWq[2][BN * LD];
     __shared__ float sXd[2][BM];
     __shared__ float sWs[2][BN];
     __shared__ float s_e4m3[256];

@@ -62,6 +62,10 @@ Nix/NixOS users can enter the supplied development environment:
 nix develop -c ./setup.sh
 ```
 
+That environment has the ROCm 5.7 toolchain the RX 570 / 580 / 590 (gfx803) needs: setup compiles the engine from
+source for that card, and enters the environment by itself when the card needs a source build and no ROCm is
+installed. See [AMD_HIP.md](AMD_HIP.md#gfx803-rx-570--580--590-built-from-source-by-setup).
+
 ### Build from git on Linux (to try a pull request or change the code)
 
 ```bash

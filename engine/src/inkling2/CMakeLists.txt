@@ -238,6 +238,8 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cuda/CMakeLists.txt" AND STRATA_ENABLE_CUDA)
   add_subdirectory(cuda)
 endif()
+# The HIP plug-in: the ROCm 5.x clang (17) of a gfx803 source build reads it too (the alignas of the shared
+# arrays and the fdot2 fallback are its portability paths).
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/hip/CMakeLists.txt" AND STRATA_ENABLE_HIP)
   add_subdirectory(hip)
 endif()

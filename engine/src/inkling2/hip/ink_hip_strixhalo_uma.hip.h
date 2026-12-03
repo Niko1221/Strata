@@ -374,8 +374,8 @@ __global__ void __launch_bounds__(256) k3_flash_swa_gqa_prefill_wmma_halo(
         alignas(16) half_t sVt[HD * LDV];
     };
     __shared__ KvBuf kv;
-    __shared__ alignas(16) half_t sP[BQ * LDP];
-    __shared__ alignas(16) half_t sR[BQ * 16];  // 128 * 16 * 2 = 4,096 B (read ONLY when blk_has_rb!)
+    alignas(16) __shared__ half_t sP[BQ * LDP];
+    alignas(16) __shared__ half_t sR[BQ * 16];  // 128 * 16 * 2 = 4,096 B (read ONLY when blk_has_rb!)
 
     const int tid = threadIdx.x;
     const int wave = tid >> 5;    // 0..7

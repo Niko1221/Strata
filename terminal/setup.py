@@ -59,6 +59,7 @@ import struct
 import subprocess
 import sys
 import textwrap
+import tempfile
 import threading
 import time
 import urllib.error
@@ -2776,10 +2777,12 @@ def _tool_version(path, name):
     return True, tuple(int(x) for x in found.groups() if x) if found else ()
 
 
-def find_tool(name):
+def find_tool(name, below_major=None):
     """The tool the build uses (cmake, ninja): the one pip installed next to THIS Python first (the virtualenv's own, #3822), then PATH,
     then ~/.local/bin.  One that does not run (a pip launcher whose Python is gone) is skipped, and so is a cmake older than the
-    one CMakeLists.txt needs while another is found; with only an older one it is returned and the build says so."""
+    one CMakeLists.txt needs while another is found; with only an older one it is returned and the build says so.
+    below_major: skip a tool whose major version is this or newer (ROCm 5.x's cmake files need CMake 3: CMake 4 removed the
+    support for cmake_minimum_required below 3.5, which ROCm 5.7 uses)."""
     exe = name + (".exe" if WIN else "")
     candidates = [str(d / exe) for d in (Path(sys.executable).parent / "Scripts", Path(sys.executable).parent) if (d / exe).exists()]
     on_path = shutil.which(name)
@@ -2793,9 +2796,12 @@ def find_tool(name):
         runs, version = _tool_version(c, name)
         if not runs:
             continue
-        if name == "cmake" and version and version[:2] < CMAKE_MIN:
-            older = older or c
-            continue
+        if name == "cmake" and version:
+            if version[:2] < CMAKE_MIN:
+                older = older or c
+                continue
+            if below_major and version[0] >= below_major:
+                continue
         return c
     return older
 
@@ -4523,8 +4529,9 @@ GFX1103_OPT_IN = os.environ.get("STRATA_EXPERIMENTAL_GFX1103", "1") != "0"
 GFX1150_OPT_IN = os.environ.get("STRATA_EXPERIMENTAL_GFX1150", "1") != "0"
 # The Instinct MI50 / MI60 / Radeon VII (gfx906) also runs, from a source build on a system ROCm 6.x (the last line
 # with gfx906 libraries; AMD's wheels hold 7.x families only): setup lists the card but does not drive that build
-# (docs/AMD_HIP.md, the gfx906 section).
-AMD_ARCHS = ("gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201", "gfx1030", "gfx1031", "gfx1032", "gfx1151", "gfx906") \
+# (docs/AMD_HIP.md, the gfx906 section).  The RX 570 / 580 / 590 (gfx803) is the wave32 backend, so setup compiles
+# the engine from source for it against ROCm 5.7 (the last line with the card's kernels).
+AMD_ARCHS = ("gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201", "gfx1030", "gfx1031", "gfx1032", "gfx1151", "gfx906", "gfx803") \
             + (("gfx1103",) if GFX1103_OPT_IN else ()) + (("gfx1150",) if GFX1150_OPT_IN else ())
 # The exact (bit-identical) speed switches the engine turns on by default on gfx1151 (src/core/arch_defaults.cpp), less
 # STRATA_HCD_EXACT: that one copies the gfx1151 hipBLASLt table's solutions 1176 / 1177, and the gfx1103 table
@@ -4560,13 +4567,16 @@ AMD_NAMES = {"gfx1100": "AMD Radeon RX 7900 series (gfx1100)",   # when sysfs ha
              "gfx1150": "AMD Radeon 890M / 880M (Ryzen AI 300, Strix Point, gfx1150)",
              "gfx1152": "AMD Radeon 860M / 840M (Ryzen AI 300, Krackan Point, gfx1152)",
              "gfx1103": "AMD Radeon 780M / 760M / 740M (Ryzen 7040 / 8040, Phoenix / Hawk Point, gfx1103)",
-             "gfx906": "AMD Instinct MI50 / MI60 / Radeon VII (gfx906)"}
+             "gfx906": "AMD Instinct MI50 / MI60 / Radeon VII (gfx906)",
+             "gfx803": "AMD Radeon RX 570 / 580 / 590 (gfx803)"}
 AMD_CARDS = ("the RX 7900 XT / XTX (gfx1100), RX 7800 XT / 7700 XT (gfx1101), RX 9060 XT (gfx1200) and "
              "RX 9070 / 9070 XT / Radeon AI PRO R9700 (gfx1201), and the RX 6800 / 6900 series (gfx1030) and RX 6700 XT "
              "(gfx1031, #524), and the RX 7600 / 7600 XT (gfx1102, one run reported, #942), and the RX 6600 / 6600 XT / 6650 XT "
              "(gfx1032), all unvalidated, and the Ryzen AI Max \"Strix Halo\" APU (Radeon 8060S / 8050S / 8040S, "
              "gfx1151: experimental, docs/STRIX_HALO.md), and the Instinct MI50 / MI60 / Radeon VII (gfx906: "
-             "source build on a system ROCm 6.x, setup does not drive it, docs/AMD_HIP.md)")
+             "source build on a system ROCm 6.x, setup does not drive it, docs/AMD_HIP.md), "
+             "and the RX 570 / 580 / 590 (gfx803, 4 GB VRAM: setup compiles the engine from source against ROCm 5.7, "
+             "experimental, docs/AMD_HIP.md)")
 
 
 def rocm_index(arch):
@@ -5586,13 +5596,29 @@ def get_prebuilt_hip(url_base, gpu, updating=False) -> Path | None:
     return eng
 
 
+def rocm_hipconfig(root, option):
+    """What the ROCm's hipconfig says about one option (its version, its compiler folder): "" when it cannot say."""
+    exe = Path(root) / "bin" / "hipconfig"
+    if not exe.exists():
+        return ""
+    try:
+        done = subprocess.run([str(exe), option], capture_output=True, text=True, errors="replace", timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    lines = [line.strip() for line in (done.stdout or "").splitlines() if line.strip()]
+    return lines[-1] if done.returncode == 0 and lines else ""
+
+
 def rocm_version(root):
-    """(major, minor) of a ROCm install, from rocm-core's header; None when it has none."""
+    """(major, minor) of a ROCm install, from rocm-core's header or from its hipconfig; None when it has neither."""
     try:
         text = (Path(root) / "include" / "rocm-core" / "rocm_version.h").read_text(encoding="utf-8")
         return tuple(int(re.search(rf"#define\s+ROCM_VERSION_{k}\s+(\d+)", text).group(1)) for k in ("MAJOR", "MINOR"))
     except (OSError, AttributeError, ValueError):
-        return None
+        pass
+    # A ROCm without rocm-core's header (the Nix packages, a runtime-only install): hipconfig knows its version.
+    found = re.search(r"(\d+)\.(\d+)", rocm_hipconfig(root, "--version"))
+    return (int(found.group(1)), int(found.group(2))) if found else None
 
 
 def rocm_dev_missing(sysroot: Path) -> list:
@@ -5618,35 +5644,126 @@ def rocm_prefixes(named: Path) -> list[Path]:
     """#6376: the folders to try as a system ROCm's prefix, in order: the one named (ROCM_PATH, else /opt/rocm),
     the folders above it (Fedora's ROCM_PATH=/usr/lib64/rocm names a folder that holds neither hipcc nor the
     libraries, while /usr holds both), and last the prefix of the hipcc on PATH (a distro package install with no
-    ROCM_PATH at all, or one naming a folder that is not the ROCm prefix)."""
+    ROCM_PATH at all, or one naming a folder that is not the ROCm prefix).  The hipcc's prefix is taken as it is
+    and as it points to (the Nix packages join the ROCm into one folder whose bin/hipcc is a link to the package
+    that has it: the join is the ROCm, the package behind it is not)."""
     out = [named]
     for up in (named.parent, named.parent.parent):
         if up != up.parent and up not in out:
             out.append(up)
     exe = shutil.which("hipcc")
     if exe:
-        prefix = Path(exe).resolve().parent.parent
-        if prefix not in out:
-            out.append(prefix)
+        for prefix in (Path(exe).parent.parent, Path(exe).resolve().parent.parent):
+            if prefix not in out:
+                out.append(prefix)
     return out
 
 
 def rocm_clang(root: Path) -> Path:
     """#6071: ROCm's HIP compiler.  ROCm 7 and TheRock's wheels have <root>/llvm/bin/clang++; rocm-core 10.1 (Arch
     Linux) has only <root>/lib/llvm/bin/clang++; Fedora's packages keep it in <root>/lib64/rocm/llvm/bin (#6376).
-    The first that exists; when none does, the old place (callers name it)."""
+    A ROCm tree that holds its compiler in <root>/bin (the Nix packages) is read there too.  A ROCm that keeps it
+    somewhere else is asked (hipconfig --hipclangpath).  The first that exists; when none does, the old place
+    (callers name it)."""
     for d in (root / "llvm" / "bin", root / "lib" / "llvm" / "bin", root / "lib64" / "llvm" / "bin",
-              root / "lib64" / "rocm" / "llvm" / "bin"):
+              root / "lib64" / "rocm" / "llvm" / "bin", root / "bin"):
         if (d / "clang++").exists():
             return d / "clang++"
+    named = rocm_hipconfig(root, "--hipclangpath")
+    if named:
+        candidate = Path(named) / "clang++"
+        if candidate.exists():
+            return candidate
     return root / "llvm" / "bin" / "clang++"
+
+
+def rocm_bitcode(root: Path) -> Path:
+    """The device libraries (the .bc files the compiler links the device code against): AMD's ROCm keeps them in
+    amdgcn/bitcode, the Nix packages in their own folder (ROCM_DEVICE_LIBS names it)."""
+    named = os.environ.get("ROCM_DEVICE_LIBS")
+    for p in ([Path(named)] if named else []) + [root / "amdgcn" / "bitcode", root / "lib" / "llvm" / "amdgcn" / "bitcode"]:
+        if p.is_dir() and (p.name == "bitcode" or any(p.glob("*.bc"))):
+            return p
+    return root / "amdgcn" / "bitcode"
+
+
+# The ROCm line whose libraries have code for an architecture: gfx803 (Polaris: RX 570 / 580 / 590) is in ROCm 5.x
+# only - ROCm 6.0 dropped it - so such a card runs from a source build against ROCm 5.7 (the last line with its
+# kernels).  AMD's TheRock wheels (ROCm 7) hold no code for it.  gfx906 is not here: it needs the wave64 build
+# (docs/AMD_HIP.md, the gfx906 section), which setup does not drive.
+ROCM_SOURCE_LINES = {"gfx803": ((5, 0), (5, 7))}
+
+
+def rocm_source_candidates() -> list[Path]:
+    """The folders to try as the ROCm that compiles the engine from source: the one named (ROCM_PATH, else
+    /opt/rocm), the folders above it (a distro splits hipcc, libraries and headers), the other ROCm installs in
+    /opt (a versioned folder, /opt/rocm-5.7.1), and the prefix of the hipcc on PATH."""
+    named = Path(os.environ.get("ROCM_PATH") or "/opt/rocm")
+    out = list(rocm_prefixes(named))
+    for other in sorted(Path("/opt").glob("rocm-*")) if Path("/opt").is_dir() else []:
+        if other not in out:
+            out.append(other)
+    return out
+
+
+def rocm_source_build(archs):
+    """A ROCm that compiles the engine from source for `archs` (the cards AMD's wheels hold no code for):
+    (root, library folders, version).  None when no installed ROCm has code for them."""
+    lines = [ROCM_SOURCE_LINES[a] for a in archs if a in ROCM_SOURCE_LINES]
+    if not lines:
+        return None
+    for root in rocm_source_candidates():
+        libs = rocm_hipblas_dirs(root)
+        if not libs or rocm_dev_missing(root):
+            continue
+        ver = rocm_version(root)
+        if ver is None or not all(low <= ver <= high for low, high in lines):
+            continue
+        return root, [str(p) for p in libs], ver
+    return None
+
+
+def nix_dev_shell_cmd():
+    """The command that runs this setup again inside the Nix development shell (the ROCm a source build needs is in
+    it), or None when there is none: no Nix, no flake in the repository, already inside the shell, or Windows (the
+    setup there is SETUP.bat, not this script)."""
+    if WIN or os.environ.get("STRATA_NIX_DEVSHELL") or shutil.which("nix") is None:
+        return None
+    repo = ROOT.parent
+    if not (repo / "flake.nix").exists():
+        return None
+    return ["nix", "develop", "-c", str(repo / "setup.sh"), *sys.argv[1:]]
 
 
 def rocm_root(archs):
     """ROCm for compiling and running the HIP engine for `archs` (one arch or a list: the cards of a layer split):
     (root, library folders).  A system ROCm 7 with hipcc, hipBLAS and the HIP development files (#446), else AMD's
-    TheRock wheels (rocm_wanted: a version per card family, from the family's index) installed into .venv."""
+    TheRock wheels (rocm_wanted: a version per card family, from the family's index) installed into .venv, else (a
+    card no wheel has code for: gfx803, gfx906) a ROCm of the line that has it, for a source build."""
     archs = [archs] if isinstance(archs, str) else list(archs)
+    source_archs = [a for a in archs if a not in ROCM_INDEXES]
+    if source_archs:                                     # gfx803 / gfx906: no TheRock wheels (7.x families only)
+        if [a for a in archs if a in ROCM_INDEXES]:
+            fail(f"cards of two GPU families ({', '.join(archs)}) need one ROCm for all of them",
+                 "use cards of one family (--gpu N for one card), or build each family on its own")
+        if not all(a in ROCM_SOURCE_LINES for a in source_archs):
+            fail(f"no ready-made ROCm wheels for {', '.join(source_archs)}: this card runs from a source build, which "
+                 "setup does not drive",
+                 "build the engine per docs/AMD_HIP.md (the gfx906 section) against a system ROCm 6.x")
+        found = rocm_source_build(source_archs)
+        if found is None:
+            shell = nix_dev_shell_cmd()                  # the ROCm this card needs is in the Nix shell
+            if shell:
+                say("  The ROCm this card needs is in the Nix development shell: running the setup in it ...")
+                os.environ["STRATA_NIX_DEVSHELL"] = "1"
+                os.execvpe(shell[0], shell, os.environ)
+            fail(f"no installed ROCm has code for {', '.join(source_archs)}: this card runs from a source build, which "
+                 "needs a ROCm of the line that has its kernels",
+                 "gfx803 (RX 570 / 580 / 590): ROCm 5.7, the last line with them. Install it (or point ROCM_PATH at it) "
+                 "and run this again; the Nix development shell (nix develop -c ./setup.sh) has ROCm 5.7")
+        root, dirs, ver = found
+        ok(f"ROCm {ver[0]}.{ver[1]} for {', '.join(source_archs)}: {root} (the engine is compiled from source for it)")
+        return root, dirs
     sysroot = Path(os.environ.get("ROCM_PATH") or "/opt/rocm")
     for prefix in rocm_prefixes(sysroot):              # #6376: a distro splits hipcc, libraries and headers
         libs = rocm_hipblas_dirs(prefix)
@@ -5666,11 +5783,6 @@ def rocm_root(archs):
             warn(f"the ROCm in {prefix} has no HIP development files ({', '.join(missing)}): using AMD's wheels in "
                  ".venv instead (or install them, e.g. AMD's amdrocm-core-dev package for your ROCm and card)")
         break                                          # a ROCm that is there but unusable: the wheels path follows
-    missing_wheels = [a for a in archs if a not in ROCM_INDEXES]
-    if missing_wheels:                                 # gfx906: no TheRock wheels (7.x families only)
-        fail(f"no ready-made ROCm wheels for {', '.join(missing_wheels)}: this card runs from a source build, "
-             "which setup does not drive",
-             "build the engine per docs/AMD_HIP.md (the gfx906 section) against a system ROCm 6.x")
     indexes = list(dict.fromkeys(rocm_index(a) for a in archs))
     if len(indexes) > 1:                               # TheRock's wheels hold one GPU family's libraries
         fail(f"cards of two GPU families ({', '.join(archs)}) need a system ROCm 7 (in /opt/rocm): AMD's Python "
@@ -5748,6 +5860,21 @@ def hipblaslt_table(arch, lib_dirs, ver=None, extra_dirs=()):
     return None
 
 
+def hip_probe(clang: Path, root: Path, bitcode: Path, arch: str) -> tuple[bool, str]:
+    """(ok, message): can this HIP compiler build a program for `arch` with this ROCm?  A probe of a few lines, so a
+    ROCm without code for the card (or a compiler that cannot read it) says so here and not in the middle of a long
+    build."""
+    source = "#include <hip/hip_runtime.h>\n__global__ void probe(int* out) { *out = 1; }\n"
+    with tempfile.TemporaryDirectory(prefix="strata-hip-probe-") as tmp:
+        src = Path(tmp) / "probe.cu"
+        src.write_text(source, encoding="utf-8")
+        done = subprocess.run([str(clang), "-x", "hip", "-c", "-std=c++17", f"--offload-arch={arch}",
+                               f"--rocm-path={root}", f"--rocm-device-lib-path={bitcode}",
+                               "-isystem", str(root / "include"), str(src), "-o", str(Path(tmp) / "probe.o")],
+                              capture_output=True, text=True, errors="replace", timeout=900)
+        return done.returncode == 0, (done.stderr or done.stdout or "")
+
+
 def build_engine_hip(gpu, llama, vision="none") -> Path:
     """Compile the HIP engine for this AMD GPU into engine/ (again only when its source changed: a `git pull`).
     gpu["archs"]: every architecture it needs code for (the cards of a layer split), else gpu["arch"].  vision "cpu"
@@ -5775,25 +5902,37 @@ def build_engine_hip(gpu, llama, vision="none") -> Path:
              "Ubuntu/Debian: sudo apt install build-essential git   Fedora: sudo dnf install gcc-c++ git")
     root, dirs = rocm_root(archs)
     libs = [str(Path(d).parent) for d in dirs[1:]]
-    bitcode = next((p for p in (root / "lib" / "llvm" / "amdgcn" / "bitcode", root / "amdgcn" / "bitcode") if p.is_dir()),
-                   root / "amdgcn" / "bitcode")
+    bitcode = rocm_bitcode(root)
+    clang = rocm_clang(root)
+    ver = rocm_version(root)
     os.environ.update({"HIP_PLATFORM": "amd", "HIP_COMPILER": "clang", "HIP_RUNTIME": "rocclr", "ROCM_PATH": str(root),
                        "HIP_PATH": str(root)})
     os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(dirs + [os.environ.get("LD_LIBRARY_PATH", "")]).rstrip(os.pathsep)
-    os.environ["PATH"] = os.pathsep.join([str(root / "bin"), str(rocm_clang(root).parent), os.environ.get("PATH", "")])
+    os.environ["PATH"] = os.pathsep.join([str(root / "bin"), str(clang.parent), os.environ.get("PATH", "")])
     say("  The engine's source changed: compiling it again (only what changed, a few minutes) ..."
         if meta.get("backend") == "hip" and (eng / EXE).exists() and has_archs
         else f"  Compiling the Strata engine for your AMD GPU{'s' if len(archs) > 1 else ''} ({', '.join(archs)}; "
              "10-20 minutes, once) ...")
+    # A few lines of HIP, compiled for the card: a source build against a ROCm without code for it (or a compiler that
+    # cannot read it) says so here, and not after the long build.
+    if [a for a in archs if a not in ROCM_INDEXES]:
+        probe_ok, probe_message = hip_probe(clang, root, bitcode, archs[0])
+        if not probe_ok:
+            fail(f"the HIP compiler in {clang} cannot build for {archs[0]} with the ROCm in {root}",
+                 probe_message.strip().splitlines()[-1] if probe_message.strip() else
+                 "check that this ROCm has device libraries for this card (docs/AMD_HIP.md)")
     # Ubuntu's libamdhip64-dev puts other HIP headers in /usr/include, which clang searches before the ones of a
     # --rocm-path: name the chosen root's include folder first, so the headers match the compiler that is used.
+    # ROCm 5.x's cmake files use cmake_minimum_required(VERSION 3.3), which CMake 4 refuses: that build needs CMake 3.
     cmake_build(engine_src(), ROOT / "build-hip", "strata",
                 ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF", "-DSTRATA_BUILD_TESTS=OFF",
                  "-DSTRATA_Q6K_EXPERTS=ON", "-DCMAKE_HIP_ARCHITECTURES=" + ";".join(archs),
-                 f"-DCMAKE_HIP_COMPILER={rocm_clang(root)}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
+                 f"-DCMAKE_HIP_COMPILER={clang}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
                  "-DCMAKE_PREFIX_PATH=" + ";".join([str(root), *libs]),
                  f"-DCMAKE_HIP_FLAGS=-isystem {root}/include --rocm-path={root} --rocm-device-lib-path={bitcode}",
-                 *ggml_defs(llama), *isa_floor_defs(floor, ROOT / "build-hip", meta)], None, "")
+                 f"-DSTRATA_ROCM_BITCODE_PATH={bitcode}",
+                 *ggml_defs(llama), *isa_floor_defs(floor, ROOT / "build-hip", meta)], None, "",
+                cmake_below=4 if ver and ver[0] == 5 else None)
     if stale_binary(ROOT / "build-hip" / EXE):            # #2054: no stamp for a binary of another version
         fail(f"the engine build finished without a new engine ({EXE} is version "
              f"{binary_engine_version(ROOT / 'build-hip' / EXE)}, this source is {source_version()}): "
@@ -6785,27 +6924,34 @@ def install_build_tools(gpu, yes):
     return nvcc, find_vcvars(cuda_v) if WIN else None
 
 
-def tool_usable(name):
-    """find_tool found one that runs and (cmake) is new enough: an older system cmake counts as missing, so pip puts the right one in the venv."""
-    found = find_tool(name)
+def tool_usable(name, cmake_below=None):
+    """find_tool found one that runs and (cmake) is new enough: an older system cmake counts as missing, so pip puts the right one in the venv.
+    cmake_below: the CMake major to stay below (ROCm 5.x's cmake files need CMake 3: CMake 4 removed the support for
+    cmake_minimum_required below 3.5, which ROCm 5.7 uses)."""
+    found = find_tool(name) if cmake_below is None else find_tool(name, cmake_below)
     if found is None:
         return False
     if name == "cmake":
         runs, version = _tool_version(found, name)
-        return runs and (not version or version[:2] >= CMAKE_MIN)
+        return bool(runs) and (not version or (version[:2] >= CMAKE_MIN and
+                                               (not cmake_below or version[0] < cmake_below)))
     return True
 
 
-def ensure_build_tools():
+def ensure_build_tools(cmake_below=None):
     """cmake and ninja for a local compile, installed from requirements-build.txt when missing (#3403: the Mac setup
-    compiles without cmake_build(), so it calls this too).  Returns (cmake, ninja)."""
+    compiles without cmake_build(), so it calls this too).  Returns (cmake, ninja).  cmake_below: the CMake major to
+    stay below (ROCm 5.x's cmake files need CMake 3); the pinned CMake is then replaced by the newest one below it."""
     # The ready-made engine path never calls this function. Keep build helpers out of
     # the normal serving environment, and use already installed tools offline.
     build_packages = requirement_lines(BUILD_REQUIREMENTS) if BUILD_REQUIREMENTS.exists() else BUILD_PACKAGES
-    missing = [package for package in build_packages if not tool_usable(req_name(package))]
+    missing = [package for package in build_packages if not tool_usable(req_name(package), cmake_below)]
+    if cmake_below:                                     # the pinned CMake is too new for this build
+        missing = [f"cmake<{cmake_below}" if req_name(package) == "cmake" else package for package in missing]
     if missing:
         pip_install(missing, "CMake and Ninja build tools")
-    cmake, ninja = find_tool("cmake"), find_tool("ninja")
+    cmake = find_tool("cmake") if cmake_below is None else find_tool("cmake", cmake_below)
+    ninja = find_tool("ninja")
     if cmake is None or ninja is None:
         fail("cmake / ninja not found after installing them", "run: .venv python -m pip install -r requirements-build.txt")
     return cmake, ninja
@@ -6885,9 +7031,9 @@ def forward_slash_defs(defs, win: bool | None = None) -> list:
     return [d.replace("\\", "/") if win and isinstance(d, str) and d.startswith("-D") else d for d in defs]
 
 
-def cmake_build(src, bdir, target, defs, vcvars, bat_name):
+def cmake_build(src, bdir, target, defs, vcvars, bat_name, cmake_below=None):
     acquisition.require("a compile (cmake)")
-    cmake, ninja = ensure_build_tools()
+    cmake, ninja = ensure_build_tools(cmake_below=cmake_below)
     fresh_if_other_generator(bdir)
     defs = forward_slash_defs(defs)                    # #5694: CMake 3.26 stops on a back-slash path
     # #6172: the vendored ggml wraps EVERY compile in ccache / sccache when one is on PATH (a global RULE_LAUNCH_COMPILE), Strata's nvcc compiles
@@ -9686,10 +9832,11 @@ def control_engine_step(gpu, vision):
     return llama, eng, meta, [], gpu, "none"
 
 
-def shape_engine_fetch(a):
-    """The engine of the chosen model's shape (SHAPE_ENGINE), fetched through the signed feed (--feed, STRATA_UPDATE_FEED, the remembered feed, or the release's), checked, started
-    once and kept (strata_control/shape_engine.py); the Strata engine is not touched. Returns its component (shape_engine.find), or None when there is none and the person said to
-    go on without it (STRATA_ALLOW_NO_ENGINE: the model is downloaded and prepared, and set up again later); otherwise it stops with the owner's lines."""
+def shape_engine_try_fetch(a):
+    """The engine of the chosen model's shape (SHAPE_ENGINE) from the signed feed (--feed, STRATA_UPDATE_FEED, the remembered feed, or the release's),
+    checked, started once and kept (strata_control/shape_engine.py); the Strata engine is not touched.  (the component, the lines that were said).
+    The component is None when there is none for this PC: the feed has no engine for it, the feed cannot be read, or the download failed.  The lines carry the
+    reason (the last one is why)."""
     from strata_control import engine_component as EC, shape_engine
     shape, title = SHAPE_ENGINE["shape"], SHAPE_ENGINE.get("title")
     name = shape_engine.shown(shape, title)                          # what a person reads: the model's title (shape_engine.USE_TITLE)
@@ -9703,31 +9850,135 @@ def shape_engine_fetch(a):
 
     exe = shape_engine.ensure(shape, source, emit=emit, title=title)
     if exe is None:
-        if os.environ.get("STRATA_ALLOW_NO_ENGINE") == "1":
-            warn(shape_engine.WORDS["setup_skip"].format(model=name))
-            return None
-        why = (lines[-1].strip() if lines else "").rstrip()
-        try:
-            hand = shape_engine.hand_install_note(shape)
-        except Exception:                                            # noqa: BLE001 - a note about folders never hides the failure itself
-            hand = ""
-        if why and not why.endswith((".", "!", "?")):
-            why += "."
-        if hand:
-            why = f"{why} {hand}".strip()
-        fail(shape_engine.WORDS["setup_failed"].format(model=name),
-             shape_engine.WORDS["setup_failed_why"].format(why=why) if why else shape_engine.WORDS["setup_failed_hint"])
+        return None, lines
     found = shape_engine.find(shape, full=False, title=title)
     ok(shape_engine.WORDS["setup_ok"].format(model=name, version=found.version, folder=found.root))
-    return found
+    return found, lines
+
+
+def shape_engine_stop(lines):
+    """The setup stops: the engine of the model's shape could not be installed.  The hint carries the reason (the last line the feed said: no engine for
+    this PC, the feed cannot be read, the download failed), and where a package unpacked by hand has to go."""
+    from strata_control import shape_engine
+    shape, title = SHAPE_ENGINE["shape"], SHAPE_ENGINE.get("title")
+    name = shape_engine.shown(shape, title)
+    why = (lines[-1].strip() if lines else "").rstrip()
+    try:
+        hand = shape_engine.hand_install_note(shape)
+    except Exception:                                                # noqa: BLE001 - a note about folders never hides the failure itself
+        hand = ""
+    if why and not why.endswith((".", "!", "?")):
+        why += "."
+    if hand:
+        why = f"{why} {hand}".strip()
+    fail(shape_engine.WORDS["setup_failed"].format(model=name),
+         shape_engine.WORDS["setup_failed_why"].format(why=why) if why else shape_engine.WORDS["setup_failed_hint"])
+
+
+def shape_engine_missing(lines) -> bool:
+    """There is no engine for the model's shape and none was compiled: the model is downloaded and prepared, and set up again later (the person said so with
+    STRATA_ALLOW_NO_ENGINE), or the setup stops with the reason the feed gave.  True when the model may go on without its engine."""
+    from strata_control import shape_engine
+    name = shape_engine.shown(SHAPE_ENGINE["shape"], SHAPE_ENGINE.get("title"))
+    if os.environ.get("STRATA_ALLOW_NO_ENGINE") == "1":
+        warn(shape_engine.WORDS["setup_skip"].format(model=name))
+        return True
+    shape_engine_stop(lines)
+    return False
+
+
+def shape_engine_fetch(a):
+    """The engine of the chosen model's shape (SHAPE_ENGINE), fetched through the signed feed (--feed, STRATA_UPDATE_FEED, the remembered feed, or the release's), checked, started
+    once and kept (strata_control/shape_engine.py); the Strata engine is not touched. Returns its component (shape_engine.find), or None when there is none and the person said to
+    go on without it (STRATA_ALLOW_NO_ENGINE: the model is downloaded and prepared, and set up again later); otherwise it stops with the owner's lines."""
+    found, lines = shape_engine_try_fetch(a)
+    if found is not None:
+        return found
+    shape_engine_missing(lines)                          # the setup stops there, unless the person said to go on without the engine
+    return None
+
+
+def source_build_archs(gpu: dict) -> list[str]:
+    """The card's architectures that no ready-made engine has code for (gfx803: the update feed has no engine for
+    the card), so the engine is compiled from source for them."""
+    archs = sorted(set(gpu.get("archs") or [gpu.get("arch") or ""]))
+    return [a for a in archs if a in ROCM_SOURCE_LINES]
+
+
+def build_shape_engine_source(shape: str, gpu: dict) -> Path | None:
+    """The shape engine compiled from source for a card the update feed has no engine for (gfx803: ROCm 5.7 is the
+    last line with the card's kernels).  The ROCm that has them is needed for it (rocm_root: ROCm 5.7 for gfx803,
+    and the Nix development shell that has it).  None when this card needs no source build."""
+    from strata_control import shape_engine
+    archs = source_build_archs(gpu)
+    if not archs or shape not in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE):
+        return None
+    src = engine_src()
+    if not (src / "CMakeLists.txt").is_file():
+        fail(f"cannot compile {shape} locally: engine source not found at {src}")
+    exe_name = shape_engine.exe_name(shape)
+    inkling = shape == shape_engine.INKLING_SHAPE
+    target = "strata-inkling" if inkling else "strata-hy4"
+    root, dirs = rocm_root(archs)                    # the ROCm with the card's kernels (and the Nix shell that has it)
+    bitcode = rocm_bitcode(root)
+    clang = rocm_clang(root)
+    ver = rocm_version(root)
+    os.environ.update({"HIP_PLATFORM": "amd", "HIP_COMPILER": "clang", "HIP_RUNTIME": "rocclr",
+                       "ROCM_PATH": str(root), "HIP_PATH": str(root)})
+    os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(dirs + [os.environ.get("LD_LIBRARY_PATH", "")]).rstrip(os.pathsep)
+    os.environ["PATH"] = os.pathsep.join([str(root / "bin"), str(clang.parent), os.environ.get("PATH", "")])
+    # A few lines of HIP, compiled for the card: a source build against a ROCm without code for it (or a compiler that
+    # cannot read it) says so here, and not after the long build.
+    probe_ok, probe_message = hip_probe(clang, root, bitcode, archs[0])
+    if not probe_ok:
+        fail(f"the HIP compiler in {clang} cannot build for {archs[0]} with the ROCm in {root}",
+             probe_message.strip().splitlines()[-1] if probe_message.strip() else
+             "check that this ROCm has device libraries for this card (docs/AMD_HIP.md)")
+    build_dir = ROOT / f"build-{shape}-hip"
+    out_dir = home() / f"engine-{shape}"
+    exe = out_dir / exe_name
+    stamp = out_dir / "BUILD.json"
+    src_hash = source_hash(ENGINE_SOURCES)
+    meta = json.loads(stamp.read_text(encoding="utf-8")) if stamp.is_file() else {}
+    if exe.is_file() and meta.get("src") == src_hash and meta.get("archs") == archs and meta.get("backend") == "hip":
+        ok(f"engine already built for this PC: {exe}")
+        return out_dir
+    say(f"  Compiling {target} for your AMD GPU ({', '.join(archs)}; a few minutes, once) ...")
+    cmake_build(src, build_dir, target,
+                ["-DSTRATA_BUILD_INKLING=ON" if inkling else "-DSTRATA_BUILD_HY4=ON",
+                 "-DSTRATA_BUILD_HY4=OFF" if inkling else "-DSTRATA_BUILD_INKLING=OFF",
+                 "-DSTRATA_BUILD_TESTS=OFF", "-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF",
+                 "-DCMAKE_HIP_ARCHITECTURES=" + ";".join(archs),
+                 f"-DCMAKE_HIP_COMPILER={clang}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
+                 "-DCMAKE_PREFIX_PATH=" + ";".join([str(root), *[str(Path(d).parent) for d in dirs[1:]]]),
+                 f"-DCMAKE_HIP_FLAGS=-isystem {root}/include --rocm-path={root} --rocm-device-lib-path={bitcode}",
+                 f"-DSTRATA_ROCM_BITCODE_PATH={bitcode}"],
+                None, "", cmake_below=4 if ver and ver[0] == 5 else None)
+    built = next((c for c in (build_dir / exe_name, build_dir / "Release" / exe_name,
+                              build_dir / "src" / "inkling2" / exe_name, build_dir / "src" / "inkling2" / "Release" / exe_name)
+                  if c.is_file()), None)
+    if built is None:
+        fail(f"the build finished but {exe_name} was not found in {build_dir}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dst = out_dir / exe_name
+    shutil.copy2(built, dst)
+    dst.chmod(dst.stat().st_mode | 0o755)
+    meta = {"version": "local", "backend": "hip", "source": "local-hip", "shape": shape, "entrypoint": exe_name,
+            "archs": archs, "lib_dirs": dirs, "rocm": f"{ver[0]}.{ver[1]}" if ver else "", "src": src_hash}
+    stamp.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    ok(f"built {target} locally: {dst}")
+    return out_dir
 
 
 def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool = False) -> Path | None:
-    """Compile a shape engine (`hy4` -> `strata-hy4`, `inkling2` -> `strata-inkling`) locally from `engine/` when `--build` is passed (#6588).
+    """Compile a shape engine (`hy4` -> `strata-hy4`, `inkling2` -> `strata-inkling`) locally from `engine/` when `--build` is passed (#6588),
+    and for a card no ready-made engine has code for (gfx803: the update feed has no engine for it).
     Returns the installed engine directory containing the built executable + `BUILD.json`, or None if unsupported."""
     from strata_control import shape_engine
     if shape not in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE):
         return None
+    if hip and source_build_archs(gpu):
+        return build_shape_engine_source(shape, gpu)
     src = engine_src()
     if not (src / "CMakeLists.txt").is_file():
         fail(f"cannot compile {shape} locally: engine source not found at {src}")
@@ -9780,24 +10031,40 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     return out_dir
 
 
+def shape_engine_local(eng: Path, shape: str, gpu: dict, cuda_tk, hip: bool):
+    """The run values of a locally compiled shape engine: the engine folder, its BUILD.json, its library folders (the ROCm's, for a HIP build) and the card."""
+    from strata_control import shape_engine
+    SHAPE_ENGINE["local_exe"] = str(eng / shape_engine.exe_name(shape))
+    meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
+    lib_dirs = meta.get("lib_dirs") or (cuda_lib_dirs(cuda_tk) if (not hip and not sys.platform == "darwin") else [])
+    return eng, meta, list(lib_dirs), gpu
+
+
 def shape_engine_step(a, gpu, vision, *, hip: bool = False, cuda_tk=None):
     """Step 4 for a model that runs on the engine of its own shape (a Qwen4 model whose geometry is not Flash-Next's: strata_control/shape_engine.py). That engine is a
-    separate component next to the Strata engine (shape_engine_fetch); with `--build` outside CONTROL mode, compiles `strata-hy4` / `strata-inkling` locally (#6588)."""
+    separate component next to the Strata engine (shape_engine_fetch); with `--build` outside CONTROL mode, or for a card the update feed has no engine for (gfx803),
+    compiles `strata-hy4` / `strata-inkling` locally (#6588)."""
     shape = SHAPE_ENGINE["shape"]
     llama = llama_cpp_if_here()
-    if getattr(a, "build", False) and not CONTROL:
-        from strata_control import shape_engine
-        if shape in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE):
-            eng = build_shape_engine(shape, gpu, hip, cuda_tk, getattr(a, "yes", False))
-            if eng is not None:
-                exe_path = eng / shape_engine.exe_name(shape)
-                SHAPE_ENGINE["local_exe"] = str(exe_path)
-                meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
-                lib_dirs = cuda_lib_dirs(cuda_tk) if (not hip and not sys.platform == "darwin") else []
-                return llama, eng, meta, lib_dirs, gpu, "none"
-    found = shape_engine_fetch(a)
+    from strata_control import shape_engine
+    own_shape = shape in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE)
+    if getattr(a, "build", False) and not CONTROL and own_shape:
+        eng = build_shape_engine(shape, gpu, hip, cuda_tk, getattr(a, "yes", False))
+        if eng is not None:
+            eng, meta, lib_dirs, gpu = shape_engine_local(eng, shape, gpu, cuda_tk, hip)
+            return llama, eng, meta, lib_dirs, gpu, "none"
+    found, lines = shape_engine_try_fetch(a)
     if found is None:
-        return llama, home() / "engine", {"version": "99.0.0", "source": "local", "component": "missing"}, [], gpu, "none"
+        # The update feed has no engine for this PC (gfx803): it is compiled from source here, against the ROCm that has the card's kernels.
+        eng = None
+        if hip and own_shape and source_build_archs(gpu):
+            say("  The update feed has no engine for this card: it is compiled from source here.")
+            eng = build_shape_engine_source(shape, gpu)
+        if eng is not None:
+            eng, meta, lib_dirs, gpu = shape_engine_local(eng, shape, gpu, cuda_tk, hip)
+            return llama, eng, meta, lib_dirs, gpu, "none"
+        if shape_engine_missing(lines):
+            return llama, home() / "engine", {"version": "99.0.0", "source": "local", "component": "missing"}, [], gpu, "none"
     eng, meta = Path(found.root), {"version": found.version, "backend": found.backend, "source": "local", "shape": shape}
     if vision != "none":
         if (eng / VEXE).is_file():

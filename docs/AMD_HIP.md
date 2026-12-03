@@ -38,6 +38,7 @@ runs are not supported. Use the [package table](#ready-made-packages) to match y
 | Ryzen AI Max (Strix Halo) | gfx1151 | [STRIX_HALO.md](STRIX_HALO.md) |
 | Radeon 780M / 760M | gfx1103 | Linux, opt-in build: [RADEON_780M.md](RADEON_780M.md) |
 | Instinct MI50 / MI60, Radeon VII | gfx906 | Source build, community-tested ([gfx906](#gfx906-instinct-mi50--mi60-radeon-vii-wave64-built-from-source)) |
+| RX 570 / 580 / 590 | gfx803 | Setup builds the engine from source against ROCm 5.7 ([gfx803](#gfx803-rx-570--580--590-built-from-source-by-setup)) |
 
 Strix Point (890M / 880M, gfx1150) and Krackan (860M / 840M, gfx1152) are named and not supported by setup. RDNA1
 (gfx1012) builds by hand: [OLDER_GPUS.md](OLDER_GPUS.md#amd-building-gfx906-and-gfx1012).
@@ -566,6 +567,38 @@ Other gfx103x and RDNA2-adjacent cards (community reports):
 | gfx1152, Radeon 860M / 840M (#1625) | Builds with a warning; portable kernels; no report; setup does not install for it |
 
 On Windows, setup's ready-made engine runs an RX 6800 beside a 780M iGPU (HIP numbers the RX 6800 as 1).
+
+## gfx803 (RX 570 / 580 / 590): built from source by setup
+
+Polaris (gfx803) is wave32 and has no WMMA, no dot4 and no DPP cross-lane instructions, so the engine uses its
+portable paths there (wave shuffles and llama.cpp's byte-select sequence). AMD dropped the card's libraries in
+ROCm 6.0 and its current TheRock wheels (ROCm 7) hold no code for it, so there is no ready-made engine for it.
+**Setup compiles one from source** against ROCm 5.7, the last ROCm with gfx803 kernels:
+
+```sh
+./setup.sh --backend hip
+```
+
+The build needs a ROCm 5.7 with the HIP development files, the device libraries and rocBLAS/hipBLAS for gfx803.
+Setup looks for one in `ROCM_PATH`, then in `/opt/rocm*`, then in the folder of the `hipcc` on PATH. On a machine
+with Nix, the supplied development environment has one:
+
+```sh
+nix develop -c ./setup.sh --backend hip
+```
+
+Setup enters that environment by itself when the card needs a source build and no ROCm is installed: it says so and
+runs the build there. The first build takes 10-20 minutes; it is repeated only when the engine's sources change.
+
+ROCm 5.7's CMake files need CMake 3 (CMake 4 removed the support for them), so setup builds that card with a
+CMake 3; the development environment has one.
+
+The build is checked to compile for gfx803. The maintainers have no gfx803 card, so it is not run on one: please
+report how it runs on your card.
+
+The Inkling-2-Mini engine (`strata-inkling`, a program of its own) is compiled for that card the same way: the update
+feed has no `strata-inkling` for gfx803, so setup compiles it from source against the same ROCm 5.7 and puts it in
+`terminal/engine-inkling2/`. The Hy4-Flash engine (`strata-hy4`) is compiled the same way.
 
 ## gfx906 (Instinct MI50 / MI60, Radeon VII): wave64, built from source
 

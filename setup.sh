@@ -27,7 +27,7 @@ if [ ! -x .venv/bin/python ]; then
   # uv's own Python only on NixOS (its Python cannot load pip wheels' libraries), or when asked: STRATA_UV=1.
   # Everywhere else the standard venv stays the default (#662: a silent toolchain change was not wanted).
   UV=""
-  if [ "${STRATA_UV:-}" = "1" ] || grep -qi '^ID=nixos' /etc/os-release 2>/dev/null; then
+  if [ "${STRATA_UV:-}" = "1" ] || [ -n "$(command -v uv 2>/dev/null)" ] || grep -qi '^ID=nixos' /etc/os-release 2>/dev/null; then
     UV="$(command -v uv 2>/dev/null || true)"
   fi
   PY=""
@@ -72,7 +72,12 @@ if [ ! -x .venv/bin/python ]; then
   fi
   if [ -n "$UV" ]; then
     # Force an uv-managed interpreter: pip wheels may dlopen libraries outside the Nix store.
-    "$UV" venv --managed-python --seed --python "$PY" .venv || { echo "Could not create the uv environment in .venv."; exit 1; }
+    # An older uv (0.4, the one in the Nix development shell) has no --managed-python: it takes a managed Python then.
+    if ! "$UV" venv --managed-python --seed --python "$PY" .venv 2>/dev/null; then
+      rm -rf .venv
+      echo "This uv is older (no --managed-python): making the environment without that flag ..."
+      "$UV" venv --seed --python "$PY" .venv || { rm -rf .venv; echo "Could not create the uv environment in .venv."; exit 1; }
+    fi
   else
     # a private environment inside this folder (system Python stays untouched; newer distros refuse global pip)
     $PY -m venv .venv || { rm -rf .venv; echo "could not create .venv: sudo apt install python3-venv"; exit 1; }

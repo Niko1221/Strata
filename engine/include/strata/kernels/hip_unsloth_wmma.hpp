@@ -177,8 +177,9 @@ struct WmmaWave32<__bf16> {
     }
     __device__ static __forceinline__ frag_t zero_frag() {
         frag_t z;
+        const __bf16 zero = __builtin_bit_cast(__bf16, (unsigned short) 0);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) z[i] = (__bf16) 0.0f;
+        for (int i = 0; i < 8; ++i) z[i] = zero;
         return z;
     }
     __device__ static __forceinline__ f32x8_t mma(frag_t a, frag_t b, f32x8_t c) {
@@ -195,8 +196,9 @@ struct WmmaWave32<__bf16> {
     }
     __device__ static __forceinline__ frag_t zero_frag() {
         frag_t z;
+        const __bf16 zero = __builtin_bit_cast(__bf16, (unsigned short) 0);
 #pragma unroll
-        for (int i = 0; i < 16; ++i) z[i] = (__bf16) 0.0f;
+        for (int i = 0; i < 16; ++i) z[i] = zero;
         return z;
     }
     __device__ static __forceinline__ f32x8_t mma(frag_t a, frag_t b, f32x8_t c) {
@@ -208,8 +210,9 @@ struct WmmaWave32<__bf16> {
     __device__ static __forceinline__ frag_t load_frag(const __bf16*) { return zero_frag(); }
     __device__ static __forceinline__ frag_t zero_frag() {
         frag_t z;
+        const __bf16 zero = __builtin_bit_cast(__bf16, (unsigned short) 0);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) z[i] = (__bf16) 0.0f;
+        for (int i = 0; i < 8; ++i) z[i] = zero;
         return z;
     }
     __device__ static __forceinline__ f32x8_t mma(frag_t, frag_t, f32x8_t c) {

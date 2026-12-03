@@ -7,6 +7,16 @@
 
 #include <cstdint>
 
+// ROCm's <hip/amd_detail/amd_hip_fp16.h> declares its __ldg overloads in an unnamed namespace, and every unnamed
+// namespace in a translation unit is the same one: inside the engine's own unnamed namespaces an unqualified __ldg
+// finds only those half overloads and every other type fails to resolve.  This template sits in the same namespace
+// and covers the rest (ROCm's __ldg is a plain load).  Where the global overloads are in scope they still win, the
+// template being the fallback.
+namespace {
+template <typename T>
+__device__ __forceinline__ T __ldg(const T* p) { return *p; }
+}  // namespace
+
 namespace strata::hip_compat {
 
 __device__ __forceinline__ int signed_byte(uint32_t word, int lane) {

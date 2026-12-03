@@ -443,7 +443,7 @@ __global__ void __launch_bounds__(256) k5_dspark_base_top2_screen_u4(
             int32_t i[7 * 16];
         } red;
     };
-    __shared__ alignas(16) U4Lds u;
+    alignas(16) __shared__ U4Lds u;
     __shared__ uint16_t s_nib2[256];  // 512 B LUT: byte (2 signed 4-bit nibbles) -> packed 2x int8!
 
     {
@@ -592,7 +592,7 @@ __global__ void __launch_bounds__(256) k5_beam_cand_scores_exact_base_halo(
         half_t   h[kBeamW * 2304];
         uint16_t bf[kBeamW * 2304];
     };
-    __shared__ alignas(16) CorrLds sc;
+    alignas(16) __shared__ CorrLds sc;
     const int tot = W_active * D;
     if (fmt < 100) {
         for (int i = tid; i < tot; i += 256) {
@@ -1962,8 +1962,8 @@ __global__ void __launch_bounds__(256) k1_loop_ctrl_fused_norm_halo(
     const int lane = tid & 31;
     const int msg_ch = msg_ch_offset + br;
 
-    __shared__ alignas(16) float s_c[2304];  // 9,216 B
-    __shared__ alignas(16) float s_m[2304];  // 9,216 B
+    alignas(16) __shared__ float s_c[2304];  // 9,216 B
+    alignas(16) __shared__ float s_m[2304];  // 9,216 B
     __shared__ float s_gt[64];               //   256 B
     __shared__ float s_w[8];                 //    32 B
     __shared__ float s_inv[3];               //    12 B -> 18.7 KB total
@@ -2138,7 +2138,7 @@ __global__ void __launch_bounds__(256) k_halo_router_topk_f16_fused(
     const int wave = tid >> 5;
     const int lane = tid & 31;
 
-    __shared__ alignas(16) float s_x[2304];  // 9,216 B
+    alignas(16) __shared__ float s_x[2304];  // 9,216 B
     __shared__ float s_prob[128];
     __shared__ float s_sc[128];
     __shared__ float s_wmax[4];

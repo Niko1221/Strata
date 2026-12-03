@@ -69,14 +69,17 @@ class KfdDetection(unittest.TestCase):
         self.assertEqual(setup.amd_gpus(str(self.root)), [])
 
     def test_rocm_index_per_family(self):
-        # gfx906 (Instinct MI50 / MI60 / Radeon VII) is the one supported arch without wheels: it runs from a source
-        # build on a system ROCm 6.x, not driven by setup (docs/AMD_HIP.md, the gfx906 section)
+        # The supported archs without wheels: gfx906 (Instinct MI50 / MI60 / Radeon VII) runs from a source build on a
+        # system ROCm 6.x, not driven by setup (docs/AMD_HIP.md, the gfx906 section); gfx803 (RX 570 / 580 / 590) runs
+        # from a source build that setup drives (ROCm 5.7, the last line with the card's kernels).
         for arch in setup.AMD_ARCHS:
-            if arch == "gfx906":
+            if arch in ("gfx906", "gfx803"):
                 continue
             self.assertIn(arch, setup.ROCM_INDEXES)
         self.assertNotIn("gfx906", setup.ROCM_INDEXES)
+        self.assertNotIn("gfx803", setup.ROCM_INDEXES)
         self.assertIsNone(setup.amd_problem({"arch": "gfx906"}))
+        self.assertIsNone(setup.amd_problem({"arch": "gfx803"}))
         self.assertTrue(setup.ROCM_INDEXES["gfx1101"].endswith("/gfx110X-dgpu/"))
         self.assertTrue(setup.ROCM_INDEXES["gfx1200"].endswith("/gfx120X-all/"))
         self.assertEqual(setup.ROCM_INDEXES["gfx1101"], setup.ROCM_INDEXES["gfx1100"])
@@ -225,8 +228,9 @@ class GpuLists(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
 
-            def fake_build(src, bdir, target, defs, vcvars, bat):
+            def fake_build(src, bdir, target, defs, vcvars, bat, cmake_below=None):
                 calls["defs"] = defs
+                calls["cmake_below"] = cmake_below
                 (bdir).mkdir(parents=True, exist_ok=True)
                 (bdir / setup.EXE).write_text("engine")
 
