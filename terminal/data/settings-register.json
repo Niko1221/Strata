@@ -21106,6 +21106,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_AGGR_DEC_TAIL",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
+     "line": 1791,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c10238703b",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "c10238703b",
+   "last_date": "2026-12-02",
+   "status": "research",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage --turbo: 1 applies the router tail skip to every decode step from layer 18 on (aggressive, answers differ more); measurement only.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_ATTN_PROBE",
    "backends": [
     "cuda-hip"
@@ -21337,6 +21370,283 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_B70_FLASH_PREFILL",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
+     "line": 4308,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f978285f0e",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "f978285f0e",
+   "last_date": "2026-12-01",
+   "status": "research",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage: number, the position from which the XMX flash prompt attention is used (default: always; a value of 0 turns it off); measurement only.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_B70_KERNELS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
+     "line": 24,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d70c5cd823",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "d70c5cd823",
+   "last_date": "2026-12-01",
+   "status": "opt-in",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc: 1 forces the B70 kernel set on a GPU that is not detected as Battlemage (the set is on by default on Battlemage); testing only.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_B70_OFF",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_common.h",
+     "line": 95,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "9ce73c51f0",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "9ce73c51f0",
+   "last_date": "2026-12-01",
+   "status": "rollback",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage: 1 turns off every B70 default of 0.2.25 (Level Zero V2, the B70 kernel set, 4096-token prompt steps, 2048-entry SWA ring) and goes back to the 0.2.25-rc path. Same effect as STRATA_INK_NO_B70_DEFAULTS.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_B70_SG32_ORDER",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
+     "line": 2750,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d70c5cd823",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "d70c5cd823",
+   "last_date": "2026-12-01",
+   "status": "research",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage: 0, 1 or 2: the summation order of the sub-group-32 expert decode kernel (default 0); changes the last bits, measurement only.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_B70_SPLITK",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
+     "line": 4320,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f978285f0e",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "f978285f0e",
+   "last_date": "2026-12-01",
+   "status": "research",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage: number, the position from which flash decoding splits K (default 4096; 0 = never, 1 = always); measurement only.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_B70_TURBO",
+   "backends": [
+    "cuda-hip",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/ink_main.cpp",
+     "line": 1368,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_intelarc_cfg.h",
+     "line": 74,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f978285f0e",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "5fa5661793",
+   "last_date": "2026-12-02",
+   "status": "opt-in",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage: 1 is the same as --turbo for the Arc fast set (Q8_ROW trunk, FP8 hybrid KV, Quest block selection, VNNI XMX); answers differ slightly from exact. Off by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_BENCH_CORPUS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/ink_main.cpp",
+     "line": 171,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "846de16396",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "846de16396",
+   "last_date": "2026-12-02",
+   "status": "research",
+   "owner": "owner-intelarc",
+   "note": "strata-inkling --bench: path of a token file (binary int32 or numbers in text) used as the prompt instead of the synthetic one; measurement only.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_BF16_1TERM_X",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
+     "line": 771,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    },
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
+     "line": 1338,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c10238703b",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "c10238703b",
+   "last_date": "2026-12-02",
+   "status": "research",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage exact set: 1 uses the 1-term bf16 matmul for prompt steps (faster, no longer bit-identical to the scalar reference); A/B only.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_CHUNK_AUTO",
    "backends": [
     "cuda-hip"
@@ -21442,6 +21752,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_DF2_NO_Q4_SCREEN",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_dflash2.h",
+     "line": 1459,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "846de16396",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "846de16396",
+   "last_date": "2026-12-02",
+   "status": "rollback",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc with DFlash 2: 1 turns the 4-bit candidate screen of the drafter off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_DF2_RING_PLAN",
    "backends": [
     "cuda-hip"
@@ -21495,7 +21838,7 @@
     },
     {
      "file": "engine/src/inkling2/sycl/ink_sy_dflash2.h",
-     "line": 85,
+     "line": 86,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -21983,7 +22326,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_dflash2.h",
-     "line": 89,
+     "line": 90,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -22410,19 +22753,19 @@
     },
     {
      "file": "engine/src/inkling2/sycl/ink_sycl_backend.cpp",
-     "line": 113,
+     "line": 129,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/sycl/ink_sycl_backend.cpp",
-     "line": 116,
+     "line": 132,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/sycl/ink_sy_dflash2.h",
-     "line": 67,
+     "line": 68,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -22433,14 +22776,16 @@
    "engine_sets": [
     {
      "file": "engine/src/inkling2/sycl/ink_sycl_backend.cpp",
-     "line": 113
+     "line": 129
     }
    ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC.md:226"
+   ],
    "first_commit": "32da8cf667",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -22546,11 +22891,11 @@
    "doc_mentions": [
     "docs/INKLING_KV.md:64"
    ],
-   "first_commit": "52954a6a09",
-   "first_date": "2026-12-02",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "52954a6a09",
-   "last_date": "2026-12-02",
+   "last_commit": null,
+   "last_date": null,
    "status": "rollback",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA, elastic expert pool (0.2.25): d_sec4 in virtual memory, the global K/V grows on the card and takes 2 MiB chunks from the coldest experts instead of spilling to host RAM. On by default where virtual memory exists; 0 = one cudaMalloc as before.",
@@ -22579,11 +22924,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "993666eef9",
-   "first_date": "2026-12-02",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "24a663ca74",
-   "last_date": "2026-12-02",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA, elastic expert pool: choose the experts to give up by the router's own counts of the last tokens (32-token half-life) instead of the pack's order. Measured no gain, so off; 1 = on.",
@@ -22614,11 +22959,11 @@
    "doc_mentions": [
     "docs/INKLING_KV.md:65"
    ],
-   "first_commit": "52954a6a09",
-   "first_date": "2026-12-02",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "52954a6a09",
-   "last_date": "2026-12-02",
+   "last_commit": null,
+   "last_date": null,
    "status": "default",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA, elastic expert pool: the floor of experts that stay on the card (256..32768 MiB, default 1536).",
@@ -22653,7 +22998,7 @@
    "first_commit": "7d1ae1e5d6",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
-   "last_commit": "24a663ca74",
+   "last_commit": "580852d82f",
    "last_date": "2026-12-02",
    "status": "default",
    "owner": "inkling2/cuda",
@@ -22692,8 +23037,8 @@
    "first_commit": "7d1ae1e5d6",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
-   "last_commit": "52954a6a09",
-   "last_date": "2026-12-02",
+   "last_commit": "7d1ae1e5d6",
+   "last_date": "2026-11-23",
    "status": "rollback",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA hybrid exact mode (0221 INKPLACE): the cold experts' copies run inside the decode CUDA graph; =0 keeps the eager copy path (A/B).",
@@ -22742,19 +23087,19 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1280,
+     "line": 1319,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1280,
+     "line": 1319,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1391,
+     "line": 1443,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -22771,11 +23116,11 @@
    "engine_sets": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1282
+     "line": 1321
     },
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1284
+     "line": 1323
     }
    ],
    "engine_defaults": [],
@@ -22859,6 +23204,12 @@
      "line": 410,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/ink_main.cpp",
+     "line": 1367,
+     "backend": "cuda-hip",
+     "fn": "getenv"
     }
    ],
    "parse": "flag",
@@ -22873,11 +23224,44 @@
    "first_commit": "4c90917e51",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "b3916be11d",
-   "last_date": "2026-11-26",
+   "last_commit": "c1a5a663b6",
+   "last_date": "2026-12-01",
    "status": "rollback",
    "owner": "inkling2/cuda",
    "note": "GSQ-RCO IQ-type GGUF experts (GSQ lane): tensor-core prefill kernels, type-specialised decode kernels, compact trunk and 256-token chunk. =0 turns the one feature off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_GGUF_DP4A",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
+     "line": 2034,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c1a5a663b6",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "37098d39db",
+   "last_date": "2026-12-02",
+   "status": "opt-in",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage fast set: 1 uses the dp4a decode kernels for every GGUF expert type (by default only Q6_K); answers differ slightly.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23133,7 +23517,75 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_intelarc_cfg.h",
-     "line": 73,
+     "line": 82,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC.md:227"
+   ],
+   "first_commit": "066537ef07",
+   "first_date": "2026-11-27",
+   "since": "v0.2.23",
+   "last_commit": "5fa5661793",
+   "last_date": "2026-12-02",
+   "status": "opt-in",
+   "owner": "owner-intelarc",
+   "note": "SYCL opt-in for Intel Arc (Alchemist, Battlemage, Core Ultra), off by default; the master switch checks the device and refuses with one log line on any other GPU. Fast mode (lossy int8 trunk, FP8 KV, bf16 short-conv, bigger chunk).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_INTELARC_BF16_SCONV",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_intelarc_cfg.h",
+     "line": 237,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f978285f0e",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "f978285f0e",
+   "last_date": "2026-12-01",
+   "status": "opt-in",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage fast set: 1 keeps the short-conv history in bf16 (off by default on Battlemage: it breaks the speculative tree path); answers differ slightly.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_INTELARC_BMG_FAST",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_intelarc_cfg.h",
+     "line": 74,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -23147,14 +23599,14 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "066537ef07",
-   "first_date": "2026-11-27",
-   "since": "v0.2.23",
-   "last_commit": "cd5fec5d36",
-   "last_date": "2026-11-27",
+   "first_commit": "f978285f0e",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "f978285f0e",
+   "last_date": "2026-12-01",
    "status": "opt-in",
    "owner": "owner-intelarc",
-   "note": "SYCL opt-in for Intel Arc (Alchemist, Battlemage, Core Ultra), off by default; the master switch checks the device and refuses with one log line on any other GPU. Fast mode (lossy int8 trunk, FP8 KV, bf16 short-conv, bigger chunk).",
+   "note": "Intel Arc Battlemage: 1 asks for the Arc fast set the way --turbo does (it is refused on Battlemage without it); answers differ slightly from exact. Off by default.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23166,7 +23618,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_intelarc_cfg.h",
-     "line": 77,
+     "line": 86,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -23192,6 +23644,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_INTELARC_FP8_KV",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sycl_backend.cpp",
+     "line": 111,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f978285f0e",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "846de16396",
+   "last_date": "2026-12-02",
+   "status": "opt-in",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage fast set: 1 stores FP8 K/V for contexts under 16384 too (by default only from 16384 on); answers differ slightly.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_INTELARC_NO_BF16_SCONV",
    "backends": [
     "sycl"
@@ -23199,7 +23684,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_intelarc_cfg.h",
-     "line": 226,
+     "line": 240,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -23216,8 +23701,8 @@
    "first_commit": "066537ef07",
    "first_date": "2026-11-27",
    "since": "v0.2.23",
-   "last_commit": "066537ef07",
-   "last_date": "2026-11-27",
+   "last_commit": "f978285f0e",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "owner-intelarc",
    "note": "SYCL Intel Arc fast mode: switch the bf16 short-conv state off (A/B isolation).",
@@ -23232,7 +23717,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_intelarc_cfg.h",
-     "line": 225,
+     "line": 236,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    },
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_intelarc_cfg.h",
+     "line": 239,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -23249,8 +23740,8 @@
    "first_commit": "066537ef07",
    "first_date": "2026-11-27",
    "since": "v0.2.23",
-   "last_commit": "066537ef07",
-   "last_date": "2026-11-27",
+   "last_commit": "846de16396",
+   "last_date": "2026-12-02",
    "status": "research",
    "owner": "owner-intelarc",
    "note": "SYCL Intel Arc fast mode: switch the FP8 KV cache off (A/B isolation).",
@@ -23265,7 +23756,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_intelarc_cfg.h",
-     "line": 224,
+     "line": 233,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -23287,6 +23778,39 @@
    "status": "research",
    "owner": "owner-intelarc",
    "note": "SYCL Intel Arc fast mode: switch the int8 attention trunk off (A/B isolation).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_INTELARC_NO_Q8_UNEMBED",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_common.h",
+     "line": 940,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f978285f0e",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "f978285f0e",
+   "last_date": "2026-12-01",
+   "status": "rollback",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc fast set: 1 keeps the LM head in its stored format instead of the Q8_ROW copy (A/B only).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23718,8 +24242,8 @@
    "first_commit": "d5026839ff",
    "first_date": "2026-12-01",
    "since": "v0.2.24",
-   "last_commit": "993666eef9",
-   "last_date": "2026-12-02",
+   "last_commit": "d5026839ff",
+   "last_date": "2026-12-01",
    "status": "rollback",
    "owner": "inkling2/cuda",
    "note": "Rollback (0.2.24, #6770): =0 takes the global K/V back to the earlier growth (new buffer, copy, free the old one: a card needs one old visit buffer extra, and it stopped 1.2 to 1.8 GB short of the planned context). Default on: with one slot on one CUDA card the K/V is an address range for max_ctx and physical memory is mapped as the context grows, no copy.",
@@ -24104,6 +24628,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_MOE_2TERM",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
+     "line": 1922,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c10238703b",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "c10238703b",
+   "last_date": "2026-12-02",
+   "status": "research",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage exact set: forces the 2-term BM128 expert matmul variant (the exact default already uses it where it is needed); A/B only.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_MOE_V1",
    "backends": [
     "cuda-hip"
@@ -24133,6 +24690,72 @@
    "status": "rollback",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA sm_80..89 (0221 INKSPEED): =1 uses the old SF4 / MX8 expert kernel for batches of 24 or more tokens instead of the batched kernel that reads each expert once (bit-identical results, 40 to 54 percent faster at C32 / C64 on the A6000); A/B and rollback switch.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_NO_B70_DEFAULTS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_common.h",
+     "line": 95,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "9ce73c51f0",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "9ce73c51f0",
+   "last_date": "2026-12-01",
+   "status": "rollback",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage: 1 turns off every B70 default of 0.2.25 (Level Zero V2, the B70 kernel set, 4096-token prompt steps, 2048-entry SWA ring). Same effect as STRATA_INK_B70_OFF.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_NO_B70_KERNELS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
+     "line": 23,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d70c5cd823",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "d70c5cd823",
+   "last_date": "2026-12-01",
+   "status": "rollback",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage: 1 goes back to the earlier decode and prompt kernels (A/B and bug hunting).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -24176,6 +24799,174 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_NO_DF2_XMX_SCR",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_dflash2.h",
+     "line": 351,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c10238703b",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "c10238703b",
+   "last_date": "2026-12-02",
+   "status": "rollback",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage with DFlash 2: 1 turns the XMX int8 candidate screen off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_NO_EXACT_XMX",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
+     "line": 770,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    },
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
+     "line": 827,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    },
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
+     "line": 1167,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    },
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
+     "line": 1200,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    },
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
+     "line": 1335,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    },
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
+     "line": 1717,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    },
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
+     "line": 1771,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "846de16396",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "c10238703b",
+   "last_date": "2026-12-02",
+   "status": "rollback",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage exact set: 1 turns the 2-term bf16 XMX matmul for prompt steps off (back to the scalar kernel).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_NO_EXACT_XMX_ATTN",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
+     "line": 5072,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c10238703b",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "c10238703b",
+   "last_date": "2026-12-02",
+   "status": "rollback",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage exact set: 1 turns the 2-term XMX FlashAttention for prompt steps off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_NO_GGUF_DP4A",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
+     "line": 2035,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "37098d39db",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "37098d39db",
+   "last_date": "2026-12-02",
+   "status": "rollback",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage fast set: 1 turns the Q6_K dp4a decode kernel off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_NO_GRAPH",
    "backends": [
     "cuda-hip"
@@ -24205,6 +24996,315 @@
    "status": "research",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA (0221 INKSPEED, #6798): =1 launches every kernel of a step eagerly (no CUDA Graph); diagnostic, 5-8% slower.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_NO_GRAPH_WARMUP",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
+     "line": 2408,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c10238703b",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "c10238703b",
+   "last_date": "2026-12-02",
+   "status": "rollback",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage with DFlash 2: 1 skips recording the decode graphs at the start of a request (they are recorded on first use instead).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_NO_PLD",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
+     "line": 2490,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "846de16396",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "846de16396",
+   "last_date": "2026-12-02",
+   "status": "rollback",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage with DFlash 2: 1 turns the suffix (prompt lookup) drafter off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_NO_Q8_XMX",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
+     "line": 34,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c10238703b",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "1df20c491f",
+   "last_date": "2026-12-02",
+   "status": "rollback",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage --turbo: 1 turns the Q8_ROW XMX matmul for 4 to 16 tokens off (it runs in the fast set only; the lossless default uses the one-token kernel for every row count).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_NO_QUEST",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
+     "line": 4852,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c10238703b",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "c10238703b",
+   "last_date": "2026-12-02",
+   "status": "rollback",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage --turbo: 1 turns the Quest block selection of the global attention off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_NO_SG32_MOE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
+     "line": 2749,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d70c5cd823",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "d70c5cd823",
+   "last_date": "2026-12-01",
+   "status": "rollback",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage: 1 turns the sub-group-32 expert decode kernels off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_NO_SPEC_TREE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
+     "line": 2454,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    },
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_runner.h",
+     "line": 2517,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c10238703b",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "c10238703b",
+   "last_date": "2026-12-02",
+   "status": "rollback",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage with DFlash 2: 1 turns the speculative tree verify off (linear verify only).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_NO_TURBO_CODA_SF4",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_common.h",
+     "line": 1431,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    },
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_common.h",
+     "line": 1895,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "846de16396",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "37098d39db",
+   "last_date": "2026-12-02",
+   "status": "rollback",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage --turbo: 1 skips the load-time MX8/Q8_0 to SF4 repack of the last four layers' experts (more VRAM, exact weights).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_NO_XMX_ATTN",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
+     "line": 5055,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "846de16396",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "846de16396",
+   "last_date": "2026-12-02",
+   "status": "rollback",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage: 1 turns the XMX FlashAttention prompt and decode kernels off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_NO_XMX_SPLITK",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
+     "line": 6457,
+     "backend": "sycl",
+     "fn": "env_truthy_arc"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c10238703b",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "c10238703b",
+   "last_date": "2026-12-02",
+   "status": "rollback",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage: 1 turns the XMX split-K flash decoding kernel off.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -24816,7 +25916,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1311,
+     "line": 1350,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -24838,6 +25938,72 @@
    "status": "rollback",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA, one GPU of compute capability 8.6 only (0221 INKSPEED; the int8 GEMM loses at one token on sm_89 and sm_120): a GGUF's Q8_0 dense matrices stay Q8_0 and run on the int8 tensor cores; =0 goes back to BF16 (A/B).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_QUEST_DECODE_BLKS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
+     "line": 4870,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c10238703b",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "c10238703b",
+   "last_date": "2026-12-02",
+   "status": "research",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage --turbo: number of 64-token blocks kept in decode (default 96); measurement only.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_QUEST_PREFILL_BLKS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
+     "line": 4858,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c10238703b",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "c10238703b",
+   "last_date": "2026-12-02",
+   "status": "research",
+   "owner": "owner-intelarc",
+   "note": "Intel Arc Battlemage --turbo: number of 64-token blocks kept per query tile in prompt steps (default 128); measurement only.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -26755,7 +27921,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1300,
+     "line": 1339,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -28795,18 +29961,25 @@
   {
    "name": "STRATA_INK_TAIL_SKIP",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1268,
+     "line": 1307,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1396,
+     "line": 1369,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/ink_main.cpp",
+     "line": 1448,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -28814,6 +29987,12 @@
      "file": "engine/src/inkling2/cuda/ink_tail_skip.cuh",
      "line": 150,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_intelarc_cfg.h",
+     "line": 75,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -28823,11 +30002,11 @@
    "engine_sets": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1272
+     "line": 1311
     },
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1274
+     "line": 1313
     }
    ],
    "engine_defaults": [],
@@ -28838,14 +30017,15 @@
     "docs/INKLING_TURBO.md:15",
     "docs/INKLING_TURBO.md:16",
     "docs/INKLING_TURBO.md:18",
-    "docs/INKLING_TURBO.md:28",
-    "docs/INKLING_TURBO.md:49"
+    "docs/INKLING_TURBO.md:29",
+    "docs/INKLING_TURBO.md:50",
+    "docs/INTEL_ARC.md:227"
    ],
    "first_commit": "fa48f00d34",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "29575b8250",
-   "last_date": "2026-11-26",
+   "last_commit": "5fa5661793",
+   "last_date": "2026-12-02",
    "status": "opt-in",
    "owner": "inkling2/cuda",
    "note": "Opt-in router tail skip (TAILSKIP): off, turbo or turbo-max; --turbo / --turbo-max set it. Answers differ slightly. No effect on the RTX 50 fast path (one line says so).",
@@ -28942,11 +30122,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "2ea6cff44f",
-   "first_date": "2026-12-02",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "2ea6cff44f",
-   "last_date": "2026-12-02",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA (0.2.25): run the tensor-core split-K attention also for K8V8 / K8V4 K/V (the old kernel otherwise).",
@@ -28975,11 +30155,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "2ea6cff44f",
-   "first_date": "2026-12-02",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "2ea6cff44f",
-   "last_date": "2026-12-02",
+   "last_commit": null,
+   "last_date": null,
    "status": "default",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA (0.2.25): below this K/V capacity (allocated global positions) the old attention kernel keeps the global visits (default 0 = no gate).",
@@ -29425,7 +30605,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1296,
+     "line": 1335,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -29458,7 +30638,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1293,
+     "line": 1332,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -29540,11 +30720,11 @@
    "doc_mentions": [
     "docs/INKLING_KV.md:63"
    ],
-   "first_commit": "cdbe2c27e7",
-   "first_date": "2026-12-02",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "cdbe2c27e7",
-   "last_date": "2026-12-02",
+   "last_commit": null,
+   "last_date": null,
    "status": "rollback",
    "owner": "inkling2/cuda",
    "note": "strata-inkling, elastic expert pool (0.2.25): live VRAM pressure guard (platform/vram_guard): sheds experts when other programs take memory, takes them back when it is given back. 0 = off.",
@@ -29573,11 +30753,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "cdbe2c27e7",
-   "first_date": "2026-12-02",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "cdbe2c27e7",
-   "last_date": "2026-12-02",
+   "last_commit": null,
+   "last_date": null,
    "status": "default",
    "owner": "inkling2/cuda",
    "note": "VRAM guard: headroom above which shed experts may come back (128..8192 MiB, default 512).",
@@ -29608,11 +30788,11 @@
    "doc_mentions": [
     "docs/INKLING_KV.md:65"
    ],
-   "first_commit": "cdbe2c27e7",
-   "first_date": "2026-12-02",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "cdbe2c27e7",
-   "last_date": "2026-12-02",
+   "last_commit": null,
+   "last_date": null,
    "status": "default",
    "owner": "inkling2/cuda",
    "note": "VRAM guard: headroom below which experts are shed (64..4096 MiB, default 192).",
@@ -32730,11 +33910,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "81de29956d",
-   "first_date": "2026-12-02",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "81de29956d",
-   "last_date": "2026-12-02",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "L32",
    "note": "=0 / =1 overrides the parallel router kernel for the lookahead lists (default: HIP 1, CUDA 0)",
@@ -32961,11 +34141,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "fe96b81b73",
-   "first_date": "2026-12-02",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "fe96b81b73",
-   "last_date": "2026-12-02",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "L32",
    "note": "test hook: replaces the measured host-to-device link (GB/s) that --mtp-auto and the serve INFO line use (ling32_mtp_auto_regress)",
@@ -33033,11 +34213,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "1ad43851dd",
-   "first_date": "2026-12-02",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "418f142af4",
-   "last_date": "2026-12-02",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "L32",
    "note": "test hook: =1 gives one chunk of 64 pool slots back at every growth step of the lazy latent KV, even when the card has room (ling32_kv_grow_regress)",
@@ -33066,11 +34246,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "1ad43851dd",
-   "first_date": "2026-12-02",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "1ad43851dd",
-   "last_date": "2026-12-02",
+   "last_commit": null,
+   "last_date": null,
    "status": "rollback",
    "owner": "L32",
    "note": "=0: the latent KV cache is reserved for the whole context up front again (tier B / C reserve min(ctx, 16384) rows and grow with the conversation, giving pool slots back when the card has no room; --kv-init N sets the first capacity, 0 = everything)",
@@ -33099,11 +34279,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "1915f2e002",
-   "first_date": "2026-12-02",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "1915f2e002",
-   "last_date": "2026-12-02",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "L32",
    "note": "test hook: =1 makes the first allocation after the tier store is attached fail once, so the lazy latent KV's release-pool-slots-and-retry path runs (ling32_kv_grow_regress)",
@@ -33522,11 +34702,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "875d0ec86a",
-   "first_date": "2026-12-02",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "875d0ec86a",
-   "last_date": "2026-12-02",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "L32",
    "note": "test hook: replaces the card-expert count (pool slots + card prefix) below which --mtp-auto leaves the sidecar out in tier B (default 4500; 0: off; ling32_mtp_auto_regress)",
@@ -33591,7 +34771,7 @@
    "first_commit": "a3af2b86f0",
    "first_date": "2026-12-02",
    "since": null,
-   "last_commit": "3c4bd233ee",
+   "last_commit": "a3af2b86f0",
    "last_date": "2026-12-02",
    "status": "rollback",
    "owner": "L32",
@@ -33759,11 +34939,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "40e78c5df3",
-   "first_date": "2026-12-02",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "40e78c5df3",
-   "last_date": "2026-12-02",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "L32",
    "note": "measurement only: =1 runs the MTP layer's grouped tensor-core experts and the per-pair kernels on the same inputs of prefill chunks and prints the max difference over the rms of the reference (first 12 calls)",
@@ -33792,11 +34972,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "28f1763841",
-   "first_date": "2026-12-02",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "28f1763841",
-   "last_date": "2026-12-02",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "L32",
    "note": "N raises the cap of the adaptive MTP controller on a tier store (default 1: plain decode or K = 1; larger verify batches pull extra experts over the link)",
@@ -33858,11 +35038,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "f0586e6c71",
-   "first_date": "2026-12-03",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "f0586e6c71",
-   "last_date": "2026-12-03",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "L32",
    "note": "measurement: which lookahead predictor (2 or 4; 1 needs the k1 config) drives the prefetch in a genjobs run (0: the mode own: B k=4)",
@@ -34125,8 +35305,8 @@
    "first_commit": "ff4b0431b0",
    "first_date": "2026-12-01",
    "since": null,
-   "last_commit": "bddbcd00fb",
-   "last_date": "2026-12-02",
+   "last_commit": "ff4b0431b0",
+   "last_date": "2026-12-01",
    "status": "rollback",
    "owner": "L32",
    "note": "experts per layer prefetched for a speculative (MTP) verify batch of 2..16 tokens, up to 64; default 4 on CUDA (RTX 5090: 116.8 -> 121.4 tok/s with MTP, exact), 0 on HIP (not measured); =0 switches it off",
@@ -34293,11 +35473,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "418f142af4",
-   "first_date": "2026-12-02",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "418f142af4",
-   "last_date": "2026-12-02",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "L32",
    "note": "tier B / C pool regrow after prefill (L32-SMALL): 1 = on, 0 = off; unset: ON on NVIDIA when the prefill chunk is 2048 or more (the activation scratch of the chunk is given back to the expert pool for decode and taken again for the next prompt; ids identical, RTX 3090: decode +5 % against chunk 2048 without it), OFF on AMD. --regrow on|off overrides.",
@@ -34326,11 +35506,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "418f142af4",
-   "first_date": "2026-12-02",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "418f142af4",
-   "last_date": "2026-12-02",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "L32",
    "note": "regrow: megabytes of the prefill scratch kept after the prompt (the decode need); default from the planner (L32-SMALL)",
@@ -34596,11 +35776,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "175d8a7ecf",
-   "first_date": "2026-12-02",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "175d8a7ecf",
-   "last_date": "2026-12-02",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "L32",
    "note": "measurement only: keeps the tensor-core kernel flags on a card below sm_70 (L32-SMALL, Turing and Volta tensor-core prefill)",
@@ -34797,8 +35977,8 @@
    "first_commit": "6f0121af24",
    "first_date": "2026-12-01",
    "since": null,
-   "last_commit": "418f142af4",
-   "last_date": "2026-12-02",
+   "last_commit": "6f0121af24",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "prints every device allocation",
@@ -60019,7 +61199,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 931,
+     "line": 970,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -60052,7 +61232,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 939,
+     "line": 978,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -60085,7 +61265,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 826,
+     "line": 865,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -60118,7 +61298,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 823,
+     "line": 862,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -63525,13 +64705,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_common.h",
-     "line": 54,
+     "line": 70,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/sycl/ink_sy_intelarc_cfg.h",
-     "line": 223,
+     "line": 232,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }

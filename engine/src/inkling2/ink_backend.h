@@ -342,6 +342,8 @@ std::unique_ptr<InkBackend> make_metal_backend();
 #endif
 #ifdef INKLING_ENABLE_SYCL
 std::unique_ptr<InkBackend> make_sycl_backend(const BackendOpts* opts = nullptr);
+// true when the selected Intel GPU is an Arc Battlemage card (the --turbo trunk compaction is for those only)
+bool ink_sycl_is_battlemage(int gpu_index);
 #endif
 
 inline std::unique_ptr<InkBackend> make_default_backend(bool force_cpu = false, const BackendOpts* opts = nullptr) {
