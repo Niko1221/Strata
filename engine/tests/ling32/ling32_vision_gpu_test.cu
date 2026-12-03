@@ -60,17 +60,19 @@ static size_t free_mib() {
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 int main(int argc, char** argv) {
-    if (argc < 4) { std::printf("usage: %s VISION.strata GOLDEN_DIR IMAGE_DIR [--tol T] [--device N] [--idle S] [--no-cpu] [stem...]\n", argv[0]); return 2; }
+    if (argc < 4) { std::printf("usage: %s VISION.strata GOLDEN_DIR IMAGE_DIR [--tol T] [--device N] [--idle S] [--no-cpu] [--lowmem] [--time IMAGE]... [stem...]\n", argv[0]); return 2; }
     const std::string vis = argv[1], gold = argv[2], imgs = argv[3];
     double tol = 1e-4, idle = 2.0;
     int device = 0;
-    bool cpu = true;
-    std::vector<std::string> stems;
+    bool cpu = true, lowmem = false;
+    std::vector<std::string> stems, timed;   // timed: --time IMAGE (a picture without a golden file: encode time, the CPU comparison, no float64 reference)
     for (int i = 4; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--tol") && i + 1 < argc) tol = std::atof(argv[++i]);
         else if (!std::strcmp(argv[i], "--device") && i + 1 < argc) device = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--idle") && i + 1 < argc) idle = std::atof(argv[++i]);
         else if (!std::strcmp(argv[i], "--no-cpu")) cpu = false;
+        else if (!std::strcmp(argv[i], "--lowmem")) lowmem = true;
+        else if (!std::strcmp(argv[i], "--time") && i + 1 < argc) timed.push_back(argv[++i]);
         else stems.push_back(argv[i]);
     }
     if (stems.empty()) stems = {"tiny_100x60", "noise_250x370", "grad_300x500", "shapes_448", "doc_480x640"};
@@ -122,6 +124,49 @@ int main(int argc, char** argv) {
             std::vector<double> ocd(oc.begin(), oc.end());
             const double rc = rel_l2(out.data(), ocd.data(), std::min(out.size(), ocd.size()), &mx2);
             std::printf("  cpu %.2f s; gpu %.1f ms (second run %.1f ms); gpu vs cpu rel L2 %.2e (max abs %.2e)\n", dt, st.encode_ms, st2.encode_ms, rc, mx2);
+        }
+    }
+    if (lowmem) {   // the memory budget (SYCL encoder): a picture too big for it (30000 patches, ~1 GiB of activations; the preparation never makes one that big, the planner's budget is 1600 MiB with the weights) is
+                    // refused before anything is allocated, with a message; the next picture works.  The CUDA encoder has no such check (this option is for the SYCL build).
+        std::printf("== memory budget\n");
+        PreparedImage big;
+        big.gh = 150;
+        big.gw = 200;
+        big.h = big.gh * 16;
+        big.w = big.gw * 16;
+        big.pix.assign(static_cast<size_t>(big.gh) * big.gw * C.patch_vals(), 0.0f);
+        std::vector<float> ob, o2;
+        const bool ok = G.encode(big, ob, err);
+        std::printf("  %d patches: encode %s%s\n", big.gh * big.gw, ok ? "worked" : "refused: ", ok ? "" : err.c_str());
+        CHECK(!ok && err.find("MiB") != std::string::npos, "the encoder should refuse a picture that does not fit in its budget, with a message");
+        PreparedImage im;
+        err.clear();
+        if (!vision_prepare_file(C, imgs + "/" + stems.front() + ".png", im, err)) { std::printf("  prepare: %s\n", err.c_str()); ++g_fail; }
+        else CHECK(G.encode(im, o2, err), "the encoder must work after a refusal (%s)", err.c_str());
+    }
+    for (const std::string& path : timed) {   // big pictures: time, stages against the CPU encoder, and the memory refusal
+        std::printf("== time %s\n", path.c_str());
+        PreparedImage im;
+        if (!vision_prepare_file(C, path, im, err)) { std::printf("  prepare: %s\n", err.c_str()); ++g_fail; continue; }
+        std::vector<float> o1, o2;
+        VisionCheckpoints ck;
+        VisionGpuStats st;
+        double t0 = now();
+        if (!G.encode(im, o1, err, cpu ? &ck : nullptr, &st)) { std::printf("  gpu: %s (the caller would use the CPU encoder)\n", err.c_str()); continue; }
+        const double t_first = now() - t0;
+        t0 = now();
+        G.encode(im, o2, err, nullptr, &st);
+        const double t_second = now() - t0;
+        std::printf("  gpu: %dx%d patches, %zu embeddings, first call %.0f ms, second %.0f ms (scratch %.0f MiB)\n", im.gh, im.gw, o1.size() / static_cast<size_t>(C.out_dim), t_first * 1000, t_second * 1000, st.scratch_bytes / 1048576.0);
+        CHECK(o1 == o2, "two runs of the same picture differ");
+        if (cpu) {
+            VisionCheckpoints cc;
+            std::vector<float> oc;
+            t0 = now();
+            vision_encode_cpu(W, im, oc, err, 0, &cc);
+            std::printf("  cpu %.1f s; gpu vs cpu rel L2: embed %.2e blk0 %.2e blk13 %.2e blk26 %.2e merged %.2e OUT %.2e\n", now() - t0, rel_ff(ck.embed, cc.embed), rel_ff(ck.blk0, cc.blk0), rel_ff(ck.blk13, cc.blk13),
+                        rel_ff(ck.blk26, cc.blk26), rel_ff(ck.merged, cc.merged), rel_ff(o1, oc));
+            CHECK(rel_ff(o1, oc) <= tol, "gpu vs cpu above %.1e", tol);
         }
     }
     // memory / idle unload
