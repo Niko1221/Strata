@@ -1352,6 +1352,17 @@ streamed for a 2K prompt and 4% fewer at 32K (8,192-token chunks); a 1,790-token
 conversation took 18% less time and fresh 2K, 4K and 32K reads ran 20%, 8% and 5% faster (4 pairs), with byte-identical
 replies in a deterministic lane at 1K to 32K.
 
+`STRATA_PREFILL_STAGE_GRP=N` (opt-in, 32 to 480; the staged prompt walk, chunks below the stream floor): the ring the walk's
+grouped experts rotate through, in slots (default 32, two groups of 16). With 32 slots a new copy into a slot waits for the
+group that read it two groups back to finish, so copies and compute barely overlap when a layer streams many experts. The
+look-ahead grows with the ring, and the extra slots are borrowed from the expert cache while a prompt is read, like the rest
+of the ring (one largest expert each). On an RX 9070 XT (Windows 11, host link 54.9 GB/s) with a Qwen3.8-Flash-Next IQ3_S
+model at the 0.1.72 defaults, `N=256` made fresh reads of 650, 1,270 and 2,560 tokens 14%, 19% and 18% faster and borrowed
+209 more cache slots (0.40 GiB); with `STRATA_PREFILL_STAGED_SPARSE_EV=1` as well, 35%, 38% and 33% faster. With the whole
+arena pinned (`STRATA_PIN_BY_NEED=0 STRATA_ARENA_PIN_GIB=44`) the same reads were 23% to 25% faster, and 45% to 52% with
+both switches. A 5,200-token read (the streamed walk) changed by 2% or less. Replies were byte-identical with the switch off and
+on (greedy, logprobs compared, 28 to 2,900 tokens).
+
 ### RTX 20 (Turing, sm_75) kernels (on by default since 0.2.23)
 
 Kernels by rafatxf (#2069-#2072, #2093, #2220-#2222), imanu86 (#2081) and xrip (#1821) for compute capability 7.5 are bitwise
