@@ -101,6 +101,12 @@ int main(int argc, char** argv) {
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0);
     cudaEventCreate(&e1);
+    // STRATA_BENCH_HCF=1: the "fast" arm is STRATA_HC_FAST's down / up kernels (the AMD fast kernels stay off in both arms)
+    const bool bench_hcf = std::getenv("STRATA_BENCH_HCF") != nullptr && std::atoi(std::getenv("STRATA_BENCH_HCF")) != 0;
+    auto set_arm = [&](int f) {
+        if (bench_hcf) { K::fused_gr_set_fast(0); K::fused_gr_set_hc_fast(f == 1 ? 1 : 0); }
+        else K::fused_gr_set_fast(f);
+    };
     int failures = 0;
     for (int T = t_lo; T <= t_hi; ++T)
         for (int apply = 0; apply < 2; ++apply)
@@ -120,7 +126,7 @@ int main(int argc, char** argv) {
                     cudaMemset(drs, 0xff, (size_t) TM * HC * 4);
                     cudaMemset(dio, 0xff, (size_t) TM * HC * 4);
                     cudaMemset(dmix, 0xff, (size_t) TM * N * 4);
-                    K::fused_gr_set_fast(f);
+                    set_arm(f);
                     K::fused_gr_read_multi(a, T, dxn, s);
                     cudaStreamSynchronize(s);
                     auto& o = out[f];
@@ -136,7 +142,7 @@ int main(int argc, char** argv) {
                 double us[2] = {1e30, 1e30};
                 for (int round = 0; round < 3; ++round)
                     for (int f = 0; f < 2; ++f) {
-                        K::fused_gr_set_fast(f);
+                        set_arm(f);
                         for (int i = 0; i < 20; ++i) K::fused_gr_read_multi(a, T, dxn, s);
                         cudaEventRecord(e0, s);
                         for (int i = 0; i < iters; ++i) K::fused_gr_read_multi(a, T, dxn, s);
@@ -247,7 +253,7 @@ int main(int argc, char** argv) {
         std::vector<unsigned long long> hst((size_t) iters * 4);
         std::vector<K::FusedGrArgs> as((size_t) cold_sets * 8);
         for (int T = t_lo; T <= t_hi; ++T) for (int f = 0; f < 3; ++f) {
-            K::fused_gr_set_fast(f == 1);
+            set_arm(f == 1 ? 1 : 0);
             for (int c = 0; c < cold_sets; ++c)
                 for (int t = 0; t < T; ++t) {
                     K::FusedGrArgs& a = as[(size_t) c * 8 + t];

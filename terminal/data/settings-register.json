@@ -3029,6 +3029,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BENCH_HCF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/fused_gr_bench.cpp",
+     "line": 105,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/fused_gr_bench.cpp",
+     "line": 105,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "8bb862381f",
+   "first_date": "2026-12-03",
+   "since": null,
+   "last_commit": "8bb862381f",
+   "last_date": "2026-12-03",
+   "status": "research",
+   "owner": "kernels/cuda",
+   "note": "fused_gr_bench: the fast arm is the STRATA_HC_FAST read.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BENCH_K",
    "backends": [
     "cuda-hip"
@@ -13757,6 +13796,72 @@
    "status": "default",
    "owner": "sycl/kernels",
    "note": "[auto] on unless set to 0 (sycl/src/kernels/cuda/fused_gr.dp.cpp:2451)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HC_FAST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 1993,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "8bb862381f",
+   "first_date": "2026-12-03",
+   "since": null,
+   "last_commit": "8bb862381f",
+   "last_date": "2026-12-03",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "CUDA decode hyper-connection read: the down projection on one-warp row blocks and the up projection on 8-column blocks; bit-exact against the plain read (hc_fast_parity, start-up check). Measured on an RTX 3090 Ti only.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HC_FAST_UP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 1580,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "8bb862381f",
+   "first_date": "2026-12-03",
+   "since": null,
+   "last_commit": "8bb862381f",
+   "last_date": "2026-12-03",
+   "status": "research",
+   "owner": "kernels/cuda",
+   "note": "With STRATA_HC_FAST=1: 0 keeps the default up kernel (A/B of the two halves).",
    "retire_after": "",
    "retired_in": ""
   },
