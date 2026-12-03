@@ -34641,6 +34641,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_KDA_SEQ",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_kda.cpp",
+     "line": 559,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_kda.cpp",
+     "line": 559,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "L32-SY-MLA",
+   "note": "SYCL KDA chunk scan of prefill batches (N > 16): 0 = the old one-column-per-lane scan, 4 or 8 = the scan split over the value columns with 4 / 8 key-row groups (default 8).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_KDA_SEQ2",
    "backends": [
     "cuda-hip"
@@ -34921,6 +34955,12 @@
      "line": 1800,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 1805,
+     "backend": "cuda-hip",
+     "fn": "getenv"
     }
    ],
    "parse": "flag",
@@ -34940,6 +34980,164 @@
    "status": "rollback",
    "owner": "L32",
    "note": "=0: the expanded-form MLA is not the default of prefill chunks of 1024+ tokens on NVIDIA sm_80+ (the absorbed form again, as before 0.2.25); --mla-prefill absorbed|expanded still chooses explicitly",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_MLA_EXP_MODE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_mla_exp.cpp",
+     "line": 495,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "-1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "L32-SY-MLA",
+   "note": "SYCL expanded-form MLA prefill kernel: 0 = never available (absorbed form), 1 = force its plain-loop mode on a device without XMX (tests), unset = by device (Battlemage / PVC XMX).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_MLA_FD_NS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_mla_fd.cpp",
+     "line": 277,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_mla_fd.cpp",
+     "line": 277,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "L32-SY-MLA",
+   "note": "SYCL MLA flash-decoding: number of context slices (default 48, 1..128), tuning.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_MLA_FD_ORIG",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_mla_fd.cpp",
+     "line": 262,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "L32-SY-MLA",
+   "note": "SYCL MLA decode attention: set = the original per-head kernel instead of the flash-decoding kernel (A/B).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_MLA_FD_PVU",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_mla_fd.cpp",
+     "line": 279,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_mla_fd.cpp",
+     "line": 279,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "L32-SY-MLA",
+   "note": "SYCL MLA flash-decoding: V rows in flight per thread (1, 2 or 4; default 1), tuning.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_MLA_FD_RB",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_mla_fd.cpp",
+     "line": 276,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy_k_mla_fd.cpp",
+     "line": 276,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "L32-SY-MLA",
+   "note": "SYCL MLA flash-decoding: key rows per QK batch (1 or 2; default 1), tuning.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -65708,6 +65906,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SY_PROF_TOP",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/sycl/ling32_sy.hpp",
+     "line": 87,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "40",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "L32-SYCL",
+   "note": "SYCL profiling build (-DSTRATA_SY_PROFILE): how many kernels the exit report lists (default 40).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SY_RELAXED_LIMITS",
    "backends": [
     "cuda-hip"
@@ -65715,7 +65941,7 @@
    "reads": [
     {
      "file": "engine/include/strata/sycl_compat/cuda_runtime.h",
-     "line": 62,
+     "line": 69,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -65748,7 +65974,7 @@
    "reads": [
     {
      "file": "engine/include/strata/sycl_compat/cuda_runtime.h",
-     "line": 158,
+     "line": 165,
      "backend": "cuda-hip",
      "fn": "getenv"
     }

@@ -487,7 +487,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (185)
+## Switches that go back to earlier behaviour (188)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -589,8 +589,11 @@ version made it the default.
 | `STRATA_L32_BIGSLOTS` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_L32_BUFFERED` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_L32_GATE_ROWS` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_L32_KDA_SEQ` | number | Intel Arc | - | - |
 | `STRATA_L32_LAZY_KV` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_L32_MLA_EXPANDED` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_L32_MLA_EXP_MODE` | number | Intel Arc | - | - |
+| `STRATA_L32_MLA_FD_ORIG` | on / off | Intel Arc | - | - |
 | `STRATA_L32_MTP_FLOOR` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_L32_MTP_GROUPED` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_L32_MTP_PLAIN` | on / off | NVIDIA and AMD | - | - |

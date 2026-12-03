@@ -1257,7 +1257,7 @@ bool Ling32Engine::init(GpuModel& model, const EngineOptions& o, std::string& er
         auto off = [](bool& f, const char* what) { if (f) { std::fprintf(stderr, "ling32: %s is not available on SYCL yet, ignored\n", what); f = false; } };
         off(opt.cuda_graph, "--graph");
         off(opt.pdl, "--pdl");
-        off(opt.mla_expanded, "--mla-prefill expanded");
+        if (opt.mla_expanded && !gpu::mla_exp_ok(128, 64, 128, 512)) off(opt.mla_expanded, "--mla-prefill expanded (needs the XMX engines)");   // the joint_matrix kernel of sycl/ling32_sy_k_mla_exp.cpp
         off(opt.fuse_experts, "--fuse-experts");
         // --tc (the trunk GEMMs of prefill chunks, sycl/ling32_sy_k_moe_xmx.cpp trunk_xmx_try) and --tc-moe (grouped experts) stay: XMX tiles where the device has them, else the float kernels.
         // STRATA_L32_TRUNK_XMX=0 keeps the scalar GEMV for the trunk (A/B).

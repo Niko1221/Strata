@@ -21,6 +21,16 @@
 #include <sycl/sycl.hpp>
 
 #include <cstdint>
+#ifdef STRATA_SY_PROFILE
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+#endif
 
 namespace strata::ling32::gpu::sy {
 
@@ -52,15 +62,65 @@ struct Blk {
 };
 
 // Launches `f(Blk, char* smem)` on `grid` blocks of `block` threads (block % 32 == 0) with `smem` bytes of shared memory (dynamic, 16-byte aligned by the accessor).
+#ifdef STRATA_SY_PROFILE
+// per-kernel profile (profiling build only): every launch records its sycl::event under "caller:line"; the totals are printed at exit (STRATA_SY_PROF_TOP lines, default 40)
+struct ProfLog {
+    std::mutex m;
+    std::vector<std::pair<std::string, sycl::event>> ev;
+    std::vector<int> gridsum;
+    ~ProfLog() {}
+};
+inline ProfLog& prof_log() { static ProfLog* p = new ProfLog(); return *p; }
+inline void prof_dump() {
+    ProfLog& L = prof_log();
+    std::map<std::string, std::pair<double, long>> agg;
+    double total = 0;
+    for (auto& e : L.ev) {
+        try {
+            e.second.wait();
+            const double ns = static_cast<double>(e.second.get_profiling_info<sycl::info::event_profiling::command_end>() - e.second.get_profiling_info<sycl::info::event_profiling::command_start>());
+            auto& a = agg[e.first]; a.first += ns; a.second += 1; total += ns;
+        } catch (...) {}
+    }
+    std::vector<std::pair<std::string, std::pair<double, long>>> v(agg.begin(), agg.end());
+    std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second.first > b.second.first; });
+    const char* t = std::getenv("STRATA_SY_PROF_TOP");
+    const size_t top = t ? static_cast<size_t>(std::atoi(t)) : 40;
+    std::printf("SYPROF kernel time total %.1f ms over %zu launches\n", total / 1e6, L.ev.size());
+    for (size_t i = 0; i < v.size() && i < top; ++i)
+        std::printf("SYPROF %8.1f ms %5.1f %% %7ld launches %9.1f us each  %s\n", v[i].second.first / 1e6, 100.0 * v[i].second.first / (total > 0 ? total : 1), v[i].second.second, v[i].second.first / 1e3 / static_cast<double>(v[i].second.second), v[i].first.c_str());
+    std::fflush(stdout);
+}
+inline void prof_record(const char* fn, int line, sycl::event e) {
+    ProfLog& L = prof_log();
+    std::lock_guard<std::mutex> g(L.m);
+    static bool reg = (std::atexit(prof_dump), true);
+    (void)reg;
+    L.ev.emplace_back(std::string(fn) + ":" + std::to_string(line), e);
+}
+#endif
+
 template <class F>
+#ifdef STRATA_SY_PROFILE
+inline void launch(cudaStream_t s, int grid, int block, size_t smem, F f, const char* pfn = __builtin_FUNCTION(), int pline = __builtin_LINE()) {
+#else
 inline void launch(cudaStream_t s, int grid, int block, size_t smem, F f) {
+#endif
     auto& q = strata::sy::queue_of(s);
+#ifdef STRATA_SY_PROFILE
+    prof_record(pfn, pline, q.submit([&](sycl::handler& h) {
+#else
     q.submit([&](sycl::handler& h) {
+#endif
         sycl::local_accessor<char, 1> lm(sycl::range<1>(smem ? smem : 1), h);
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(grid) * block, static_cast<size_t>(block)), [=](sycl::nd_item<1> it) L32_SG32 {
             f(Blk{it}, lm.get_multi_ptr<sycl::access::decorated::no>().get());
         });
+#ifdef STRATA_SY_PROFILE
+    }));
+#else
     });
+#endif
 }
 
 // ---------------------------------------------------------------------------------------------------- shared device primitives (ports of ling32_dev.cuh; helper owners extend, never fork)
