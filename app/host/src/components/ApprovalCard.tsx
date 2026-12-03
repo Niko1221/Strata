@@ -26,14 +26,15 @@ export function ApprovalCard({ messageId, tool: t }: {
     tool: ToolCall;
 }) {
     const scope = SCOPE[t.scope];
+    const highRisk = t.scope === 'shell' || t.ask?.id === 'delete' || t.ask?.id === 'run-program' || t.ask?.id === 'run-script' || t.ask?.id === 'run-steps' || t.ask?.id === 'install';
     if (t.ask)
-        return <section className="askcard" data-state={t.state} aria-label={tr(askQuestion(t.ask))}>
+        return <section className="askcard" data-state={t.state} data-risk={highRisk ? 'high' : undefined} aria-label={tr(askQuestion(t.ask))}>
       <div className="askcard__top"><span className="askcard__icon"><Icon name={askIcon(t.ask)} size={18}/></span>
         <div className="askcard__text"><p className="askcard__q">{askQuestion(t.ask)}</p>{askSub(t.ask) ? <p className="askcard__why" title={askSub(t.ask)}>{askSub(t.ask)}</p> : null}</div>
         <div className="askcard__acts"><Btn size="sm" onClick={() => resolveTool(messageId, t.id, false)}>{tr("Deny")}</Btn><Btn variant="primary" size="sm" onClick={() => resolveTool(messageId, t.id, true)}>{tr("Approve")}</Btn></div></div>
       <details className="askcard__details"><summary><Icon name="chevron" size={11}/>{tr("Details")}</summary><pre tabIndex={0}>{approvalDetail(t)}</pre></details>
     </section>;
-    return <section className="toolcard toolcard--compact" data-state={t.state} aria-label={t.name}>
+    return <section className="toolcard toolcard--compact" data-state={t.state} data-risk={highRisk ? 'high' : undefined} aria-label={t.name}>
     <details className="toolcard__disclosure">
       <summary><Icon name={t.scope === 'shell' ? 'bolt' : 'tool'} size={17}/><span className="toolcard__title">{tr(t.verb ?? t.name)}</span><span className="toolcard__scope xs muted">{tr(scope.label)}</span><Icon name="chevron" className="toolcard__chevron" size={15}/></summary>
       <div className="toolcard__body"><code className="toolcard__preview">{t.preview}</code><p className="small muted">{tr(t.effect)}</p>{t.result ? <p className="small">{t.state === 'error' ? tr(t.result) : t.result}</p> : null}</div>

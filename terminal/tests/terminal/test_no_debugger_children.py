@@ -167,6 +167,7 @@ STRATA_PROGRAMS = {
     "serve/lifeline.py": 4,            # the wrapper every child goes through (ps, a watcher); no program of ours of its own
     "serve/winjob.py": 2,              # lifeline.popen's Windows start inside the job (suspended, then resumed) + the plain Popen off Windows: the caller's env as given
     "strata_control/inkling_probe.py": 1,   # the launch-time drafting probe: the engine (quiet_crash_env on its environment)
+    "strata_control/strata_manifest.py": 1,  # `strata-inkling|strata-hy4 --info FILE` for a .strata whose manifest Python cannot unpack (quiet_crash_env on its environment, short timeout)
     "strata_control/runtime.py": 4,    # the runtime host (inherits) and the server (quiet_crash_env on its environment); taskkill
     "strata_control/tune_api.py": 1,   # tuning worker (wrapped)
     "strata_control/tune_engine.py": 2,  # tuning engine (wrapped) + ps
@@ -179,6 +180,7 @@ STRATA_PROGRAMS = {
     "strata_control/local_engine.py": 1,  # the added build's --version check (#5114, quiet_crash_env)
     "strata_control/updater.py": 4,       # --version probes and the AMD test start's strata-device probe (inherit)
     "strata_cli/bench_standard.py": 2,    # `strata.py serve` (inherits: cli.main sets it) + taskkill
+    "strata_cli/topo_cmd.py": 1,          # `strata topo`: the engine package's strata-topo probe (quiet_crash_env on its environment)
     "strata_cli/launch/runner.py": 2,     # setup.py and the other children (_env)
     "strata_cli/launch/params.py": 2,     # engine --help (inherits)
     "strata_cli/cli.py": 2,               # setup.py, the revise command
@@ -193,6 +195,7 @@ OTHER_PROGRAMS = {
     "strata_control/doctor.py": 1,
     "strata_control/engine_component.py": 4,   # nvidia-smi, powershell, lspci-style probes
     "strata_control/gpu_roles.py": 1,          # python -c
+    "strata_control/hy4_flash.py": 1,         # nvidia-smi (free memory of the card the expert pool is sized for)
     "strata_control/procs.py": 3,              # ps, taskkill
     "strata_control/profiles.py": 1,           # the person's editor
     "strata_control/recipes.py": 1,            # the person's editor

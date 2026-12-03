@@ -285,11 +285,12 @@ inline void k_kv_norm_store_f16_sg16(const float* k_in, const float* v_in, half*
 }
 
 // Fused RelPos + Sink 24:8 GQA Flash Attention + Sigmoid Gate (SG16: 8 SGs = 128 threads, 8 dims/lane!)
-inline void k_relpos_sink_gqa_sg16(
+template<bool Sliding>
+inline void k_relpos_sink_gqa_impl_sg16(
     const float* q_buf, const float* r_buf, const float* rel_proj_pad, const float* sinks_buf,
     const float* gate_buf, const half* k_cache, const half* v_cache,
     const int* slot_ids, const int* pos_buf, float* attn_out,
-    int M, int is_swa, int swa_win, int rel_extent, int kv_stride) {
+    int M, int swa_win, int rel_extent, int kv_stride) {
     const float scale = 1.0f / std::sqrt((float)INK_HD);
     Q().submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh_m(8, h);
@@ -311,17 +312,17 @@ inline void k_relpos_sink_gqa_sg16(
             const float* qp = q_buf + ((size_t)m * INK_NH + head) * INK_HD + lane * 8;
             for (int u = 0; u < 8; ++u) { qv[u] = qp[u] * scale; o_acc[u] = 0.0f; }
 
-            const int k_start = is_swa ? sycl::max(0, qpos - swa_win + 1) : 0;
+            const int k_start = Sliding ? sycl::max(0, qpos - swa_win + 1) : 0;
             const int k_end = qpos + 1;
             float m_max = (sg == 0) ? sinks_buf[(size_t)m * INK_NH + head] : -1e30f;
             float l_sum = (sg == 0) ? 1.0f : 0.0f;
             const size_t slot_base = (size_t)slot * kv_stride;
             // Keys are in the query's ring cycle or the immediately preceding one.
-            const int cycle_start = is_swa ? qpos - qpos % kv_stride : 0;
+            const int cycle_start = Sliding ? qpos - qpos % kv_stride : 0;
 
             for (int k = k_start + sg; k < k_end; k += 8) {
                 const int offset = k - cycle_start;
-                const int kidx = offset < 0 ? offset + kv_stride : offset;
+                const int kidx = Sliding ? (offset < 0 ? offset + kv_stride : offset) : k;
                 const size_t kv_off = ((slot_base + kidx) * INK_NKV + kh) * INK_HD + lane * 8;
                 float dt = 0.0f;
                 for (int u = 0; u < 8; ++u) dt += qv[u] * (float)k_cache[kv_off + u];
@@ -358,6 +359,20 @@ inline void k_relpos_sink_gqa_sg16(
             }
         });
     });
+}
+
+inline void k_relpos_sink_gqa_sg16(
+    const float* q_buf, const float* r_buf, const float* rel_proj_pad, const float* sinks_buf,
+    const float* gate_buf, const half* k_cache, const half* v_cache,
+    const int* slot_ids, const int* pos_buf, float* attn_out,
+    int M, int is_swa, int swa_win, int rel_extent, int kv_stride) {
+    if (is_swa) {
+        k_relpos_sink_gqa_impl_sg16<true>(q_buf, r_buf, rel_proj_pad, sinks_buf, gate_buf, k_cache, v_cache,
+                                        slot_ids, pos_buf, attn_out, M, swa_win, rel_extent, kv_stride);
+    } else {
+        k_relpos_sink_gqa_impl_sg16<false>(q_buf, r_buf, rel_proj_pad, sinks_buf, gate_buf, k_cache, v_cache,
+                                        slot_ids, pos_buf, attn_out, M, swa_win, rel_extent, kv_stride);
+    }
 }
 
 inline void k_router_topk8_sg16(const float* r_logits, const float* r_bias, int* topk_idx, float* topk_w,
