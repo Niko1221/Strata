@@ -516,7 +516,7 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
         if chose4 and s.family:
             out.append(Notice("warn", f"{', '.join(chose4)} {'is' if len(chose4) == 1 else 'are'} for Qwen4-35B-A3B only and {'is' if len(chose4) == 1 else 'are'} not used with this model.", ""))
         return out
-    if s.model == "UD-Q4_K_XL":                               # the fourth build (Unsloth's GGUF): never recommended, its own memory estimate (qwen4_fit.GGUF_*), no PLE file of its own
+    if s.model in ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS"):      # Unsloth's GGUF builds (qwen4_family.GGUF_BUILDS): never recommended, their own memory estimate (qwen4_fit.gguf_plan), no PLE file of their own
         return _check_qwen4_gguf(s, vram_gb=vram_gb, ram_gb=ram_gb, disk_free_gb=disk_free_gb, unified=unified, vendor=vendor, cards=cards)
     be = {"amd": "hip", "apple": "metal", "intel": "sycl"}.get(str(vendor or "").lower()) or "cuda"
     try:
@@ -565,7 +565,7 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
                 out.append(Notice("warn", qwen4_family.STRATA_SERVE_NOTE, ""))
     if s.loop == "on":
         from strata_control import qwen4_family
-        if s.custom_id or s.model_path and qwen4_family.build_of_file(s.model_path) is None:
+        if s.custom_id or s.model_path and qwen4_family.build_of_file(s.model_path) is None and qwen4_family.build_of_gguf_file(s.model_path) is None:
             out.append(Notice("warn", "--loop is for Strata's own Qwen4-35B-A3B builds only and is not used with other files.", ""))
         elif not qwen4_family.loop_ready(adv["build"], be):
             out.append(Notice("warn", qwen4_family.loop_coming_note(adv["build"], be), ""))
@@ -575,22 +575,24 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
 
 
 def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, unified=False, vendor=None, cards=None) -> list[Notice]:
-    """Qwen4-35B-A3B's fourth build, Unsloth's UD-Q4_K_XL GGUF (community-supported; the same engine): the card's engine row, a plain line when the memory is short (the trunk goes on the card,
+    """Qwen4-35B-A3B's Unsloth GGUF builds (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS; community-supported; the same engine, one rule for all three): the card's engine row, a plain line when the memory is short (the trunk goes on the card,
     the PLE table in shard 2 into RAM), the --ple word that does not apply, and the Loop help.  Numbers are qwen4_fit's GGUF_* estimates."""
     out: list[Notice] = []
     try:
         from strata_control import qwen4_family, qwen4_fit
+        build = s.model if qwen4_family.is_gguf_build(s.model) else qwen4_family.GGUF_BUILD
+        title = qwen4_family.gguf_title(build)
         gbe = {"apple": "metal", "amd": "hip", "intel": "sycl"}.get(str(vendor or "").lower(), "cuda")
-        kv = qwen4_family.kv_word(s.kv, qwen4_family.GGUF_BUILD, gbe)[0]
+        kv = qwen4_family.kv_word(s.kv, build, gbe)[0]
         if not s.kv:                                          # nobody named a K/V format: int8, stepped down while the context does not fit (qwen4_fit.kv_step_down); a Mac has int8 only
-            kv, _ = qwen4_fit.kv_step_down(qwen4_family.GGUF_BUILD, s.context, vram_gb, ram_gb, kv=kv, unified=bool(unified), mtp=s.mtp != "off", ready=qwen4_family.kv_choices(qwen4_family.GGUF_BUILD, gbe))
-        _need, total, mode = qwen4_fit.gguf_plan(vram_gb, ram_gb, unified=bool(unified), ctx=s.context, mtp=s.mtp != "off", kv=kv)       # the one rule (qwen4_fit.gguf_plan)
+            kv, _ = qwen4_fit.kv_step_down(build, s.context, vram_gb, ram_gb, kv=kv, unified=bool(unified), mtp=s.mtp != "off", ready=qwen4_family.kv_choices(build, gbe))
+        _need, total, mode = qwen4_fit.gguf_plan(vram_gb, ram_gb, unified=bool(unified), ctx=s.context, mtp=s.mtp != "off", kv=kv, build=build)       # the one rule (qwen4_fit.gguf_plan)
         short = mode == "drive"
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     v = str(vendor or "").lower()
     if s.kv:                                                  # the K/V word: one plain line when this build / card does not take it (on a Mac: int8 is the only format)
-        _, kv_note = qwen4_family.kv_word(s.kv, qwen4_family.GGUF_BUILD, gbe)
+        _, kv_note = qwen4_family.kv_word(s.kv, build, gbe)
         if kv_note:
             out.append(Notice("warn", kv_note, ""))
     if v in ("nvidia", "cuda", "amd", "intel", ""):
@@ -600,20 +602,20 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
                 out.append(Notice("warn", f"{row['words']}.", "It may not start on this card."))
             elif row.get("level") in ("experimental", "unverified"):
                 out.append(Notice("warn", f"{row['words']}.", "It starts without any switch; the memory plan says how much of the model sits on the card."))
-    out.append(Notice("warn", f"{qwen4_family.GGUF_TITLE} is community-supported: the engine reads Unsloth's file as it is, and setup prepares it for the engine first, which takes a few minutes.", ""))
+    out.append(Notice("warn", f"{title} is community-supported: the engine reads Unsloth's file as it is, and setup prepares it for the engine first, which takes a few minutes.", ""))
     if short:
-        out.append(Notice("warn", f"{qwen4_family.GGUF_TITLE} needs about {total:.0f} GiB of memory in all (video memory and RAM together, an estimate); this computer has less, so it may not load or may be very slow.",
+        out.append(Notice("warn", f"{title} needs about {total:.0f} GiB of memory in all (video memory and RAM together, an estimate); this computer has less, so it may not load or may be very slow.",
                           "Compact, Balanced or Ultra fit a smaller computer."))
-    if (s.mtp in (None, "auto")) and not qwen4_fit.mtp_auto_on(vram_gb, bool(unified), qwen4_family.GGUF_BUILD, ((cards or [{}])[0] or {}).get("name")):          # MTP Auto resolves to off here
+    if (s.mtp in (None, "auto")) and not qwen4_fit.mtp_auto_on(vram_gb, bool(unified), build, ((cards or [{}])[0] or {}).get("name")):          # MTP Auto resolves to off here
         out.append(Notice("warn", qwen4_fit.mtp_auto_note(vram_gb, ((cards or [{}])[0] or {}).get("name")), ""))
     if s.ple:
-        out.append(Notice("warn", f"--ple is not used with {qwen4_family.GGUF_TITLE}: its PLE table is in the second file.", ""))
+        out.append(Notice("warn", f"--ple is not used with {title}: its PLE table is in the second file.", ""))
     if s.loop == "on":
         gbe = {"amd": "hip", "apple": "metal", "intel": "sycl"}.get(str(vendor or "").lower()) or "cuda"
-        if qwen4_family.loop_ready(qwen4_family.GGUF_BUILD, gbe):
+        if qwen4_family.loop_ready(build, gbe):
             out.append(Notice("warn", qwen4_family.LOOP_HELP, "Take --loop on away (or --loop off) for the normal speed."))
         else:
-            out.append(Notice("warn", qwen4_family.loop_coming_note(qwen4_family.GGUF_BUILD, gbe), ""))
+            out.append(Notice("warn", qwen4_family.loop_coming_note(build, gbe), ""))
     return out
 
 

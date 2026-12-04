@@ -142,6 +142,11 @@ def model_files(folder: Path, family: str, family_def: dict | None = None) -> li
     return find_shards(folder) or (find_single(folder) if (family_def or {}).get("feed") else [])
 
 
+def _is_qwen4_gguf(model) -> bool:
+    from strata_control import qwen4_family
+    return qwen4_family.is_gguf_build(model)
+
+
 def _qwen4_metal_plan(folder: Path, build: str, model_name: str, context: int, kv: str | None, log: Path, src: Path, data_dir: Path, ple: str | None, backend: str | None, loop: str | None = None) -> tuple[dict | None, list[str]]:
     """(config, problems) for a .strata tier on a Mac: the files the Mac install made under <models>/qwen4-35b-a3b/metal/<tier>/ (the converted GGUF, the pack, the neutral profile, the MTP runtime when
     there is one), the PLE table beside the .strata, the engine arguments of qwen4_family.metal_engine_args, the environment the recipe wants.  No pictures; Loop only when asked (`loop` "on") and its file is there."""
@@ -312,15 +317,15 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         if backend:
             cfg["backend"] = backend
         return cfg, []
-    if family == "qwen4-35b-a3b" and model == "UD-Q4_K_XL":      # the fourth build: Unsloth's GGUF, prepared by setup (trunk40.gguf next to the shards, then the MTP rt folder)
+    if family == "qwen4-35b-a3b" and _is_qwen4_gguf(model):      # the GGUF builds (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS): Unsloth's file, prepared by setup (the trunk view next to the shards, then the MTP rt folder)
         from strata_control import qwen4_family
         folder = Path(model_dir)
-        trunk = folder / qwen4_family.GGUF_TRUNK_VIEW
+        trunk = folder / qwen4_family.gguf_trunk_view(model)
         shard2 = folder / qwen4_family.GGUF_FILES["shard2"][0]
         tag = (pack_name or (qwen4_family.TAG + model)).lower()
         tokenizer = Path(data_dir) / "packs" / tag / "tokenizer"
         if not trunk.is_file():
-            problems.append(f"{qwen4_family.GGUF_TRUNK_VIEW} (the prepared view of the model) is not in {folder}: setup writes it from the two Unsloth files")
+            problems.append(f"{qwen4_family.gguf_trunk_view(model)} (the prepared view of the model) is not in {folder}: setup writes it from the two Unsloth files")
         if not shard2.is_file():
             problems.append(f"{shard2.name} (it holds the PLE table) is not in {folder}")
         if not any((tokenizer / n).is_file() for n in ("vocab.json", "tokenizer.json", "tiktoken.model")):
@@ -339,7 +344,7 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
                 profile = None
         # pictures need the strata-vision program of the engine package, which only setup places in the config (its "vision" section): a re-adopted config starts without them
         args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack if pack.is_dir() else None, profile=profile, mtp_rt=None, vision=None, ctx=context, kv=kv, backend=backend, vram_gb=vram_gb or None, ram_gb=ram_gb or None)
-        cfg = {"exe": qwen4_family.exe_reference(qwen4_family.GGUF_BUILD), "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
+        cfg = {"exe": qwen4_family.exe_reference(model), "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
                "model_name": model_name, "arch": qwen4_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
                "drafting": "off", qwen4_family.EFFORT_CONFIG_KEY: qwen4_family.DEFAULT_EFFORT, "thinking": "off" if qwen4_family.DEFAULT_EFFORT == "off" else "on"}
         if mtp_rt is not None:                               # the sidecar's rt folder is a config key like the other builds' (serve adds `--mtp <rt> --spec 4` at the start)
