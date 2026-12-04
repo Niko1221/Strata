@@ -82,13 +82,13 @@ export function SettingsStorage() {
         }
     }
     const downloading = !!native?.jobs.some(j => j.state === 'running' && j.kind !== 'models-move') || !!library?.downloads.active || !!state.imageModels?.variants.some(v => v.state === 'downloading');
+    const hasNativeFolderCard = !!(native?.available && native.downloadDirectory);
     return <>
-    {native?.available && native.downloadDirectory ? <ModelsFolderCard blocked={downloading}/> : null}
-    <section className="storage-directory" aria-labelledby="storage-directory-title">
+    {hasNativeFolderCard ? <ModelsFolderCard blocked={downloading}/> : null}
+    {!hasNativeFolderCard ? <section className="storage-directory" aria-labelledby="storage-directory-title">
       <div className="storage-directory__heading"><span><Icon name="folder" size={18}/><strong id="storage-directory-title">{tr("Model directory")}</strong></span><Btn size="sm" disabled={!currentDirectory || directoryPending || pending} onClick={() => { setDirectory(currentDirectory); setEditing(!editing); setDirectoryError(''); setNotice(''); }}>{tr(editing ? 'Cancel' : 'Change directory')}</Btn></div>
       <p className="small muted">{tr("Your models are saved here. Use an existing folder to reuse supported downloads.")}</p>
       <code className="storage-directory__path">{currentDirectory || 'Reading model directory…'}</code>
-      {tr(native?.available && native.downloadDirectory ? <div className="storage-native-directory"><span className="small muted">{tr("Optimized Strata model files")}</span><code className="storage-directory__path">{native.downloadDirectory}</code><p className="xs muted">{tr("Chosen during setup. Prepared models keep using their existing files.")}</p></div> : null)}
       {tr(editing ? <form className="storage-directory__edit" onSubmit={e => {
                 e.preventDefault();
                 if (!directoryBlocked && directory.trim())
@@ -104,7 +104,7 @@ export function SettingsStorage() {
       {tr(state.setup?.app.modelsDirNotice && !notice ? <p className="small storage-directory__notice" role="status"><Icon name="info" size={15}/>{tr(state.setup.app.modelsDirNotice)}</p> : null)}
       {tr(notice ? <p className="small storage-directory__notice" role="status"><Icon name="check" size={15}/>{tr(notice)}</p> : null)}
       {tr(directoryError ? <ErrorNotice message={directoryError}/> : null)}
-    </section>
+    </section> : null}
     <Field wide label={tr("Downloaded models")} hint={tr("{0} on this computer. Choose a version to delete its files.", [sizeGb(totalGb)])}>
       {tr(rows ? <ul className="storage-models" aria-label={tr("Downloaded models")}>
         {tr(nativeModels.map(m => <li className="storage-model" key={m.model}><span className="storage-model__name" title={m.model_name || m.model}><strong>{nativeShortName(m.model)}</strong>{tr(native?.instances.some(i => i.model === m.model) ? <small className="muted">{tr('Loaded')}</small> : null)}</span><span className="storage-model__size muted">{tr(sizeGb(m.diskGb ?? 0))}</span><Btn size="sm" variant="danger" disabled={!!native?.jobs.some(j => j.state === 'running')} onClick={() => setNativeDeleting(m.model)}>{tr("Delete")}</Btn></li>))}

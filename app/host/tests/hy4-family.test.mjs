@@ -35,11 +35,11 @@ test('the run config says it is Hy4-Flash by its arch or its program', () => {
   assert.equal(isHy4Family('qwen'), false);
 });
 
-test('the catalog lists Hy4-Flash as a group of its own, with no KV choice and pictures on', () => {
+test('the catalog lists Hy4-Flash as a group of its own with SQ-128 first, no KV choice, and pictures on', () => {
   const groups = catalog.nativeCatalogModels(FAMILIES);
   const hy4 = groups.find(g => g.family === 'hy4-flash');
   assert.ok(hy4, 'the group exists (a family nobody whitelisted used to be dropped)');
-  assert.deepEqual(hy4.sizes.map(s => s.model), ['SQ-64', 'SQ-128']);
+  assert.deepEqual(hy4.sizes.map(s => s.model), ['SQ-128', 'SQ-64']);
   assert.equal(hy4.sizes[0].sourceFamily, 'hy4-flash');
   assert.equal(hy4.images, true, 'images are on by default (owner, 2026-11-19)');
   assert.equal(catalog.hasKvChoice('hy4-flash'), false);
@@ -145,16 +145,16 @@ test('Hy4-Flash on-demand Vision fetch, Step 4 tune() vision preservation, and U
   const guided = read('../src/components/GuidedSetup.tsx');
   const settings = read('../src/components/NativeSettings.tsx');
   const sidebar = read('../src/app/Sidebar.tsx');
-  assert.match(nc, /vision:\(isHy4\(current\.config\)\|\|isInkling\(current\.config\)\|\|current\.config\.vision\)\?args\.vision:'no'/);
+  assert.match(nc, /vision:\(isNativeStrata\(current\.config\)\|\|current\.config\.vision\)\?args\.vision:'no'/);
   assert.match(nc, /withoutHy4Vision/);
   assert.match(bridge, /known\.vision === false && vision === true/);
   assert.match(bridge, /isHy4Route = route\.kind === 'local' && \/\^hy4-flash\/i\.test/);
   assert.match(composer, /hy4Efforts = \['Off', 'High', 'Max'\]/);
-  assert.match(composer, /isHy4Active[\s\S]*'High' : isInklingActive \? 'Low' : 'Medium'/);
-  assert.match(models, /isHy4Selected = selectedFamily\?\.family === HY4_FAMILY/);
+  assert.match(composer, /isHy4Active[\s\S]*'High' : isInklingActive \? 'Low' : isLingActive \? 'Off' : 'Medium'/);
+  assert.match(models, /isHy4Selected = isNativeStrataFamily\(selectedFamily\?\.family\)/);
   assert.match(models, /!isHy4Selected \? <NativeTuneBadge/);
   assert.match(models, /!isHy4Selected \? <Btn icon="gauge"/);
-  assert.match(guided, /isHy4Selected = selectedFamily\?\.family === HY4_FAMILY/);
+  assert.match(guided, /isHy4Selected = isNativeStrataFamily\(selectedFamily\?\.family\)/);
   assert.match(settings, /HY4_HIDDEN_FIELDS/);
   assert.match(settings, /isHy4 \? \['dfly2', 'off'\]/);
   assert.match(sidebar, /nativeFamily\?\.title \?\? nativeCurrent\?\.label/);

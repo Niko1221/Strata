@@ -192,6 +192,25 @@ int main(int argc, char** argv) {
     std::printf("model_family_test\n");
     TempDir d;
     {
+        // the .strata families by architecture string (a .strata file names its family in the manifest, not in GGUF metadata)
+        using strata::ModelFamily;
+        check(strata::model_family_from_arch("bailing_moe_v3_vl") == ModelFamily::Ling32Air &&
+                  strata::model_family_from_arch("bailing_moe_v3") == ModelFamily::Ling32Air &&
+                  strata::model_family_from_arch("bailing_moe_v3_vision") == ModelFamily::Ling32Air &&
+                  strata::model_family_from_arch("ling_3_2_air") == ModelFamily::Ling32Air,
+              "Ling-3.2-Air's architecture names map to Ling32Air");
+        check(std::string(strata::model_family_title(ModelFamily::Ling32Air)) == "Ling-3.2-Air" &&
+                  strata::model_family_from_arch(strata::model_family_arch(ModelFamily::Ling32Air)) == ModelFamily::Ling32Air &&
+                  !strata::model_family_runs(ModelFamily::Ling32Air),
+              "Ling32Air: title, arch round trip, not a family of Flash-Next's engine path (it has its own runner, strata-ling32)");
+        check(strata::model_family_from_arch("hy_v4_flash") == ModelFamily::Hy4Flash &&
+                  strata::model_family_from_arch("inkling2") == ModelFamily::Inkling2Loop &&
+                  strata::model_family_from_arch("qwen4exp") == ModelFamily::Qwen4Exp &&
+                  strata::model_family_from_arch("qwen35moe") == ModelFamily::Qwen35Moe &&
+                  strata::model_family_from_arch("llama") == ModelFamily::Unknown,
+              "the existing families map as before");
+    }
+    {
         // the guards
         const fs::path q36 = d.path / "q36.gguf", fn = d.path / "fn.gguf", other = d.path / "other.gguf";
         fixture::write(q36, metadata("qwen35moe", kQwen36, 8), {});
@@ -216,6 +235,16 @@ int main(int argc, char** argv) {
         fixture::write(miss, kv, {});
         check(strata::check_architecture(strata::GgufFile(miss.string())).find("ssm.time_step_rank") != std::string::npos,
               "a qwen35moe file without ssm.time_step_rank is refused, naming the key");
+    }
+    {
+        // Test architecture recognition separately from engine availability.
+        check(strata::model_family_from_arch("hy_v4_flash") == strata::ModelFamily::Hy4Flash,
+              "model_family_from_arch: hy_v4_flash -> Hy4Flash");
+        const std::string e = strata::model_family_not_supported(strata::ModelFamily::Hy4Flash);
+        check(e.find("hy_v4_flash") != std::string::npos && e.find("STRATA_BUILD_HY4_FLASH") != std::string::npos,
+              "its refusal names the architecture and the build flag");
+        check(!strata::model_family_runs(strata::ModelFamily::Hy4Flash),
+              "Flash-Next's engine path does not claim to run it");
     }
     {
         // the geometry of the real models, from their metadata values
