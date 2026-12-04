@@ -11349,12 +11349,32 @@ def qwen4_gguf_have(a, dst: Path, size) -> bool:
     return bool(done(dst) or getattr(a, "gguf_dir", None) or size is None or dst.stat().st_size == size)
 
 
+def qwen4_gguf_own_file(role: str, folder: Path, build: str | None = None) -> Path | None:
+    """A file of a GGUF build in the person's own folder under another name than the one Strata downloads (#7881): Unsloth's UD-IQ4_XS folder holds shard 2 as ...-UD-IQ4_XS-00002-of-00002.gguf, the same
+    PLE table that Strata keeps under the Q4_K_XL name; the picture reader may be mmproj-F16.gguf or mmproj-F32.gguf.  The build's own name wins, then another quant's.  None when there is none."""
+    try:
+        if role == "shard2":
+            found = sorted(p for p in Path(folder).glob("Qwen4-35B-A3B-UD-*-00002-of-00002.gguf") if p.is_file())
+            own_first = [p for p in found if f"-{build}-" in p.name]
+            return (own_first or found or [None])[0]
+        if role == "mmproj":
+            found = sorted(p for p in Path(folder).glob("mmproj-*.gguf") if p.is_file())
+            return (found or [None])[0]
+    except OSError:
+        pass
+    return None
+
+
 def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = None) -> Path:
     """One file of a GGUF build in `folder` (its folder-less name: the MTP file lives under MTP/ in the repo, beside the shards here; shard 2 and the picture reader are the same file for every quant, so a
     second quant finds them already there).  A pinned size and hash are checked; a file with no pin yet is taken at any size, with one plain notice (nothing is verified by hash)."""
     name, size, sha = qwen4_family.gguf_files(build)[role]
     base = name.rsplit("/", 1)[-1]
     dst = folder / base
+    if own and not qwen4_gguf_have(a, dst, size):
+        alt = qwen4_gguf_own_file(role, folder, build)         # the person's own Unsloth folder keeps shard 2 under its own quant's name (#7881)
+        if alt is not None:
+            dst, base = alt, alt.name
     if qwen4_gguf_have(a, dst, size):
         ok(f"{base} already downloaded")
     else:
@@ -11460,6 +11480,8 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     for r in roles:
         base = files[r][0].rsplit("/", 1)[-1]
         p = folder / base
+        if own and not qwen4_gguf_have(a, p, files[r][1]):
+            p = qwen4_gguf_own_file(r, folder, model) or p        # the person's own folder: shard 2 under its quant's name (#7881)
         if not qwen4_gguf_have(a, p, files[r][1]):
             part = p.with_name(p.name + ".part")
             left += (qwen4_gguf_bytes(r, model) - (part.stat().st_size if part.is_file() else 0)) / 1e9
