@@ -148,6 +148,149 @@ class RouteChoice(unittest.TestCase):
         self.assertEqual(ReplicaEngine([FakeEngine(4), FakeEngine(4)]).batch, 8)
         self.assertEqual(ReplicaEngine([FakeEngine(0), FakeEngine(0)]).batch, 2)
 
+    def test_heterogeneous_slots_are_never_overfilled(self):
+        e = ReplicaEngine([FakeEngine(16), FakeEngine(32)])
+        e.prefill_ewma = [20000.0, 4000.0]
+        gate = threading.Barrier(48)
+        picks = []
+        def choose():
+            gate.wait()
+            picks.append(e.route([17] * 300))
+        threads = [threading.Thread(target=choose) for _ in range(48)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+            self.assertFalse(t.is_alive())
+        self.assertEqual((picks.count(0), picks.count(1)), (16, 32))
+        self.assertEqual(e.inflight, [16, 32])
+        # The fast replica immediately gets the next request as soon as a slot is free.
+        e.inflight[0] -= 1
+        self.assertEqual(e.route([17] * 300), 0)
+        self.assertEqual(e.inflight, [16, 32])
+
+    def test_equal_capacities_preserve_affinity_until_speed_skew_is_known(self):
+        e = ReplicaEngine([FakeEngine(4), FakeEngine(4)], load_tokens=1)
+        ids = list(range(BLOCK * 20))
+        e.router.note(0, ids)
+        e.inflight = [4, 0]
+        self.assertEqual(e.route(ids), 0)
+        e.inflight = [4, 0]
+        e.decode_ewma = [100, 20]
+        self.assertEqual(e.route(ids), 1)
+        # Once every replica is saturated, retain the cost ordering rather than refusing work.
+        e.inflight = [4, 4]
+        self.assertEqual(e.route(ids), 0)
+
+    def test_idle_falls_back_to_decode_speed_until_prefill_is_known(self):
+        e = ReplicaEngine([FakeEngine(16), FakeEngine(32)])
+        for k, rate in enumerate((70, 21)):
+            e._observe_speed(k, {"prompt_read": 63, "prompt_ms": 10, "generated": 512,
+                                 "decode_tok_s": rate, "finish": "length"}, 63, None)
+        self.assertEqual(e.prefill_ewma, [None, None])
+        self.assertEqual(e.decode_ewma, [70, 21])
+        e.routed = [1000, 1]
+        self.assertEqual(e.route([7] * 13700), 0)
+        e.inflight = [0, 0]
+        e.prefill_ewma = [10000, None]
+        self.assertEqual(e.route([7] * 13700), 0)
+        # A cached prefix still wins over decode-speed tie-breaking.
+        ids = list(range(BLOCK * 100))
+        e.router.note(1, ids)
+        e.inflight = [0, 0]
+        self.assertEqual(e.route(ids), 1)
+        # A partial decode sample must not bias the routing.
+        e.inflight = [0, 0]
+        e.prefill_ewma = [None, None]
+        e.decode_ewma = [70, None]
+        self.assertEqual(e.route([9] * 300), 1)
+
+
+    def test_speeds_override_historical_request_counts_and_long_prefill_cost(self):
+        e = ReplicaEngine([FakeEngine(16), FakeEngine(32)])
+        e._observe_speed(0, {"prompt_read": 13700, "prompt_ms": 685, "generated": 50, "decode_ms": 100}, 13700, None)
+        e._observe_speed(1, {"prompt_read": 13700, "prompt_ms": 3425, "generated": 20, "decode_ms": 100}, 13700, None)
+        self.assertEqual(e.prefill_ewma, [20000, 4000])
+        self.assertEqual(e.decode_ewma, [500, 200])
+        e.routed = [1000, 10]
+        self.assertEqual(e.route([0] * 13700), 0)
+        e.inflight = [0, 0]
+        # Zero unmatched tokens: speed breaks a cost tie before historical request counts.
+        self.assertEqual(e.route([]), 0)
+        e.inflight = [0, 0]
+        picks = [e.route([i] * 13700) for i in range(4)]
+        self.assertEqual(picks, [0, 0, 0, 0])
+        # A long cached prefix still wins when it removes the slower replica's prefill.
+        ids = list(range(BLOCK * 200))
+        e.router.note(1, ids)
+        e.inflight = [0, 0]
+        self.assertEqual(e.route(ids), 1)
+
+    def test_equal_and_partial_speeds_preserve_original_order(self):
+        for speeds in ([None, None], [2000, None], [2000, 2000], [2000, 2050]):
+            e = ReplicaEngine([FakeEngine(), FakeEngine()])
+            e.prefill_ewma = speeds
+            e.routed = [5, 0]
+            self.assertEqual(e.route([1] * 300), 1)
+
+    def test_speed_observation_ignores_invalid_short_and_cancelled(self):
+        e = ReplicaEngine([FakeEngine(), FakeEngine()])
+        for figures in ({"prompt_read": 255, "prompt_ms": 1},
+                        {"prompt_read": 512, "prompt_ms": float("nan")},
+                        {"prompt_read": 513, "prompt_ms": 1},
+                        {"reused": float("nan"), "prompt_ms": 1},
+                        {"reused": -1, "prompt_ms": 1},
+                        {"prompt_read": 512, "prompt_ms": 20, "finish": "cancel"}):
+            e._observe_speed(0, figures, 512, None)
+        self.assertIsNone(e.prefill_ewma[0])
+        e._observe_speed(0, {"prompt_read": 512, "prompt_ms": 100}, 512, None)
+        e._observe_speed(0, {"prompt_read": 512, "prompt_ms": 50}, 512, None)
+        self.assertAlmostEqual(e.prefill_ewma[0], 6144)
+        e._observe_speed(1, {"prompt_read": 512}, 512, 0.25)
+        self.assertEqual(e.prefill_ewma[1], 2048)
+
+    def test_generate_uses_its_own_done_figures_and_does_not_learn_from_close(self):
+        class Timed(FakeEngine):
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                yield 7
+                self.last = {"prompt_read": len(ids), "prompt_ms": 100, "generated": 1, "decode_ms": 10, "finish": "stop"}
+        a, b = Timed(), Timed()
+        e = ReplicaEngine([a, b])
+        with mock.patch.object(e, "route", return_value=0):
+            e.inflight[0] += 1
+            self.assertEqual(list(e.generate([1] * 512, 1, {}, None)), [7])
+        self.assertEqual(e.prefill_ewma[0], 5120)
+        self.assertEqual(e.decode_ewma[0], 100)
+        with mock.patch.object(e, "route", return_value=1):
+            e.inflight[1] += 1
+            gen = e.generate([2] * 512, 1, {}, None)
+            self.assertEqual(next(gen), 7)
+            gen.close()
+        self.assertIsNone(e.prefill_ewma[1])
+        self.assertEqual(e.inflight, [0, 0])
+
+
+    def test_drained_frontend_stop_learns_but_client_cancel_does_not(self):
+        class Drained(FakeEngine):
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                try:
+                    yield 7
+                finally:
+                    self.last = {"prompt_read": len(ids), "prompt_ms": 100, "finish": "cancel"}
+        e = ReplicaEngine([Drained(), Drained()])
+        for k in (0, 1):
+            cancel = threading.Event()
+            with mock.patch.object(e, "route", return_value=k):
+                e.inflight[k] += 1
+                gen = e.generate([1] * 512, 1, {}, cancel)
+                self.assertEqual(next(gen), 7)
+                if k == 1:
+                    cancel.set()
+                gen.close()
+        self.assertEqual(e.prefill_ewma, [5120, None])
+        self.assertEqual(e.inflight, [0, 0])
+
+
     def test_selected_replica_is_reported_for_solo_requests_too(self):
         engine = ReplicaEngine([FakeEngine(), FakeEngine()])
         engine.inflight[0] = 1
@@ -243,6 +386,13 @@ class ReplicaService(unittest.TestCase):
 
     def chat(self, text, max_tokens=64):
         return self.post([{"role": "user", "content": text}], max_tokens)
+
+    def test_large_prompt_records_a_real_request_prefill_rate(self):
+        self.start()
+        self.chat("hello " * 100, max_tokens=16)
+        self.assertEqual(sum(v is not None for v in self.engine.prefill_ewma), 1)
+        self.assertTrue(any(v is not None and v > 0 for v in self.engine.prefill_ewma))
+
 
     def served(self):
         return [sum(1 for l in p.read_text().splitlines() if l.split()[0] in ("GEN", "BGEN")) if p.exists() else 0
