@@ -5642,6 +5642,30 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DENSE_I8_TC_MIN_OUT",
+   "backends": ["cuda-hip"],
+   "reads": [{"file": "engine/src/kernels/cuda/native_mmvq.cu", "line": 3777, "backend": "cuda-hip", "fn": "getenv"}],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1024",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Minimum output width for INT8 tensor-core dense GEMM; default 1024. Set 4096 to exclude narrower projections.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DENSE_I8_TC_MIN_T",
    "backends": [
     "cuda-hip"

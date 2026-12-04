@@ -198,7 +198,7 @@ int run_case(const Case& c, bool bench, cudaStream_t s) {
             return 1;
         ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "copy x");
         quantize_q8_1_rows(dx, T, c.n_in, xq, s);
-        if (T >= 2) native_q8_1_interleave(xq, xil, c.n_in, T, s);
+        if (T >= 2 && T <= 8) native_q8_1_interleave(xq, xil, c.n_in, T, s);
         native_mmvq(c.type, dw[0], xq, yref, c.n_in, c.n_out, T, s);
         ck(cudaStreamSynchronize(s), "ref");
         auto gap = [&]() {   // --gap: other weights' reads between the timed calls (the window's traffic)
@@ -206,6 +206,31 @@ int run_case(const Case& c, bool bench, cudaStream_t s) {
         };
         std::vector<uint32_t> a((std::size_t) T * c.n_out), b(a.size());
         ck(cudaMemcpy(a.data(), yref, ybytes, cudaMemcpyDeviceToHost), "read ref");
+        // Head window regression: compare one wide dispatch with the previous <=8-row chunks.
+        // Enable with MMVQ_IL_TMIN=16 MMVQ_IL_TMAX=16; differences include any dispatch-dependent rounding.
+        if (!bench && T > 8 && T <= 16) {
+            for (int h0 = 0; h0 < T; h0 += 8) {
+                const int ht = std::min(8, T - h0);
+                const auto* q = static_cast<const uint8_t*>(xq) + (size_t) h0 * native_q8_1_bytes(c.n_in, 1);
+                const char* il = std::getenv("STRATA_MMVQ_IL");
+                if ((!il || il[0] != '0') && native_mmvq_il_supported(c.type, ht, c.n_out)) {
+                    if (ht >= 2) native_q8_1_interleave(q, xil, c.n_in, ht, s);
+                    native_mmvq_il(c.type, dw[0], q, xil, yil + (size_t) h0 * c.n_out, c.n_in, c.n_out, ht, s);
+                } else {
+                    native_mmvq(c.type, dw[0], q, yil + (size_t) h0 * c.n_out, c.n_in, c.n_out, ht, s);
+                }
+            }
+            if (!ck(cudaStreamSynchronize(s), "head chunks") ||
+                !ck(cudaMemcpy(b.data(), yil, ybytes, cudaMemcpyDeviceToHost), "read head chunks")) return 1;
+            long long diff = 0;
+            for (size_t i = 0; i < a.size(); ++i) diff += a[i] != b[i];
+            std::printf("head wide vs chunks %-26s T=%d: %lld/%zu differing logits\n", c.name, T, diff, a.size());
+            if (diff) ++bad;
+        }
+        if (T > 8) {
+            cudaFree(dx); cudaFree(xq); cudaFree(xil); cudaFree(yref); cudaFree(yil);
+            continue;   // interleaved kernels and their tuning loop support at most eight columns
+        }
         double best_ref = 0, best_il[5] = {0, 0, 0, 0, 0};
         std::vector<std::array<double, 5>> pf_il(g_pf.size(), std::array<double, 5>{0, 0, 0, 0, 0});   // per --pf variant
         int table_r = 0;
