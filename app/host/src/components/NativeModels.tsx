@@ -191,6 +191,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
             setDrafting(installed.drafting ?? 'auto');
             setLingMtp(installed.lingMtp ?? 'auto');
             setLingSkip(installed.lingSkip ?? 'off');
+            setQ4Loop(installed.q4Loop === 'on' ? 'on' : 'off');    // the saved Loop shows as saved (a saved On was shown as Off after a restart, and a re-prepare then left it out of setup, which turns it Off)
             // A model never tuned has no saved choice: keep the page's own (Leave room for my work) rather than flipping to Full performance.
             if (installed.resourceProfile && !loadedSelected?.resourceProfile)
                 setResourceProfile(installed.resourceProfile);
@@ -198,12 +199,13 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
         else {
             setLingMtp('auto');
             setLingSkip('off');
+            setQ4Loop('off');    // a model that is not installed has no saved Loop: Off, never the last model's
             setDrafting('auto');    // a model that is not installed has no saved choice: Auto (the page never carries the last model's Drafting over to another one)
             setVision(shownVision(visionPicks.current.get(selectedSize.id), undefined));
             if (!contextPicked)    // a context the person picked stays; otherwise 128K
                 setContext(defaultContext(contextList));
         }
-    }, [selectedSize?.id, installed?.model, installed?.ready, installed?.context, installed?.contextChosen, installed?.kv, installed?.lowRamMode, installed?.drafting, installed?.resourceProfile]);    // drafting too: the saved choice that arrives after the page opened (an app restart) is the one shown, not Auto (0.2.15 release test)
+    }, [selectedSize?.id, installed?.model, installed?.ready, installed?.context, installed?.contextChosen, installed?.kv, installed?.lowRamMode, installed?.drafting, installed?.q4Loop, installed?.resourceProfile]);    // drafting too: the saved choice that arrives after the page opened (an app restart) is the one shown, not Auto (0.2.15 release test)
     const pickVision = (next: string) => { if (selectedSize) visionPicks.current.set(selectedSize.id, next); setVision(next); };
     useEffect(() => { if (jobId && job?.state === 'done' && job.id !== toastedJob && (job.kind === 'load' || job.kind === 'install')) {
         setToastedJob(job.id);
