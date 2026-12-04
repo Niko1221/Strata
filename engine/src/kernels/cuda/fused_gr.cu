@@ -2604,7 +2604,16 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
                     r.z = fmaf(b.z, gwk[k], r.z); r.w = fmaf(b.w, gwk[k], r.w);
                 }
                 const float4 g = gn[k];
+#if defined(__HIPCC__)
                 ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+#else
+                // Each thread owns at most one float4 here. Fix the contraction order
+                // so a speculative row gets the same RMS scale at every window width.
+                float ss = __fmul_rn(r.x, r.x);
+                ss = __fmaf_rn(r.y, r.y, ss);
+                ss = __fmaf_rn(r.z, r.z, ss);
+                ssp[k] = __fmaf_rn(r.w, r.w, ss);
+#endif
                 *reinterpret_cast<float4*>(&xs[k][4 * t]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
             }
         }
