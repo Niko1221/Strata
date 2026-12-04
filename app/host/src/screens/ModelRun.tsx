@@ -253,7 +253,7 @@ function LegacyModelRunScreen({ importFirst = false, importPath, preferredBacken
         if (model)
             familySelections.current.set(model.family, model.id);
     }, [model?.id]);
-    // Load with Strata (Hikari PQ2 / TurboQuant): pin bundled PrismML after import lands on the run screen.
+    // Keep the selected local adapter when import lands on the run screen.
     useEffect(() => {
         if (!config || !model?.local || selectionPending || missingVariant)
             return;

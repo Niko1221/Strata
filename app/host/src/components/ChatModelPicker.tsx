@@ -29,7 +29,7 @@ export function ChatModelPicker() {
     const nativeBusy = nativePending || !!native?.jobs.some(isNativeJobBusy);
     const version = library?.variants.find(v => v.id === selected);
     const backend = engine?.expert.find(p => p.id === 'runtime.backend')?.value;
-    const explicitAdapter = backend === 'PrismML' || backend === 'TurboQuant';
+    const explicitAdapter = backend === 'PrismML' || backend === 'TurboQuant' || backend === 'BasinKV';
     // Returning to a running import needs no new runtime. New loads retain server-side adapter verification.
     // While native is serving, selecting a legacy variant would not change chat routing.
     const groups = library && !current ? pickerGroups(library.mode === 'real' ? {

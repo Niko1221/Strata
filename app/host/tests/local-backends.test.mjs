@@ -95,7 +95,7 @@ test('explicit backends use their own payload and never pick an old generic engi
   assert.equal(localBackendChoice(),'Automatic');
   for(const name of ['other','__proto__','constructor'])assert.throws(()=>localBackendChoice([setting('runtime.backend',name)]));
  assert.equal(findBinary({...options,backend:'TurboQuant'}),null);
- for(const choice of Object.keys(LOCAL_BACKENDS)) {
+ for(const choice of ['PrismML', 'TurboQuant']) {
   const definition=LOCAL_BACKENDS[choice],folder=join(root,'local-backends',definition.id);mkdirSync(folder,{recursive:true});
   const path=join(folder,exe),payload=Buffer.from(choice);writeFileSync(path,payload);
    const manifest={schema:1,version:'0.4.0',backend:definition.id,source:{repository:definition.repository,commit:definition.versions['0.4.0'].commit,dirty:false,patches:[]},cacheTypes:choice==='TurboQuant'?['f16','q8_0','turbo3']:['f16','q8_0'],files:[{path:exe,sha256:createHash('sha256').update(payload).digest('hex')}]};
@@ -125,7 +125,8 @@ test('explicit backends use their own payload and never pick an old generic engi
 
 test('each runtime admits only its exact reviewed standard-sm120 patch',async t=>{
  const root=mkdtempSync(join(tmpdir(),'hakua-patched-runtimes-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
- for(const [choice,definition] of Object.entries(LOCAL_BACKENDS)) {
+ for(const choice of ['PrismML', 'TurboQuant']) {
+  const definition=LOCAL_BACKENDS[choice];
   const folder=join(root,'local-backends',definition.id);mkdirSync(folder,{recursive:true});
   const exe=process.platform==='win32'?'llama-server.exe':'llama-server',payload=Buffer.from('fixture executable');
   const patch=readFileSync(new URL('../../../tools/'+(choice==='PrismML'?'spin8_backend_sm120.patch':'turboquant_backend_sm120.patch'),import.meta.url));

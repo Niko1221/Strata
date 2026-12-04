@@ -5,11 +5,11 @@ export const RAM_FLOOR_BYTES = 3 * GiB;
 // Leave time for cancellation and process shutdown, rather than reacting at the floor.
 export const RAM_STOP_BYTES = 5 * GiB;
 
-export function admitLocalMemory(availableBytes, { fullyOffloaded = false, modelBytes = 0, mapped = true } = {}) {
+export function admitLocalMemory(availableBytes, { fullyOffloaded = false, modelBytes = 0, mapped = true, hostCacheBytes = 0 } = {}) {
   // Fully GPU-resident weights can still occupy staging RAM and mapped pages.
   // This conservative load allowance is not used for disk-streamed large models.
   const staging = fullyOffloaded && Number.isFinite(modelBytes) && modelBytes > 0 ? modelBytes * (mapped ? 2 : 1) : 0;
-  const required = RAM_STOP_BYTES + staging;
+  const required = RAM_STOP_BYTES + staging + hostCacheBytes;
   if (!Number.isFinite(availableBytes) || availableBytes <= required)
     throw new Error(`RAM protection: this load needs more than ${(required / GiB).toFixed(1)} GiB of available system memory, including its staging allowance. Close applications or disable memory mapping, then try again. Context and user settings were not changed.`);
 }

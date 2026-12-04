@@ -23,7 +23,8 @@ test('installed engine components supply explicit backends and honor a component
  for(const version of ['0.4.0','0.5.0']){
   const folder=version+'-windows-x86_64-cuda-cuda13',component=join(root,'engine',folder);folders.push(folder);
   const files=[];
-  for(const [choice,definition] of Object.entries(LOCAL_BACKENDS)){
+  for(const choice of ['PrismML', 'TurboQuant']){
+   const definition=LOCAL_BACKENDS[choice];
    const prefix='local-backends/'+definition.id,dir=join(component,prefix);mkdirSync(dir,{recursive:true});
    const payload=choice+' '+version;writeFileSync(join(dir,exe),payload);
     const manifest={schema:1,version:'0.4.0',backend:definition.id,source:{repository:definition.repository,commit:definition.versions['0.4.0'].commit,dirty:false,patches:[]},cacheTypes:['f16'],files:[{path:exe,sha256:hash(payload)}]};
@@ -38,7 +39,7 @@ test('installed engine components supply explicit backends and honor a component
  writeFileSync(join(staged,'engine-component.json'),JSON.stringify(stagedManifest));
  const outside=join(root,'not-installed');cpSync(staged,outside,{recursive:true});
  symlinkSync(outside,join(root,'engine','0.6.0-windows-x86_64-cuda-cuda13'),process.platform==='win32'?'junction':'dir');
- for(const choice of Object.keys(LOCAL_BACKENDS)){
+ for(const choice of ['PrismML', 'TurboQuant']){
   const selected=findLocalBackend(choice,options);assert.ok(selected,'The official engine component must supply '+choice);
   assert.equal(selected.path,join(root,'engine',folders[1],'local-backends',LOCAL_BACKENDS[choice].id,exe),'linked and staging payloads are excluded');
    assert.equal(selected.version,'0.4.0');await verifyLocalBackend(selected,choice);
@@ -48,7 +49,7 @@ test('installed engine components supply explicit backends and honor a component
  const digest=hash(readFileSync(join(previous,'engine-component.json'))).slice(0,8);
  folders[1]+='-'+digest;renameSync(previous,join(root,'engine',folders[1]));
  cpSync(join(root,'engine',folders[1]),join(root,'engine',folders[1].slice(0,-8)+(digest==='00000000'?'11111111':'00000000')),{recursive:true});
- for(const choice of Object.keys(LOCAL_BACKENDS))assert.equal(findLocalBackend(choice,options).path,join(root,'engine',folders[1],'local-backends',LOCAL_BACKENDS[choice].id,exe));
+ for(const choice of ['PrismML', 'TurboQuant'])assert.equal(findLocalBackend(choice,options).path,join(root,'engine',folders[1],'local-backends',LOCAL_BACKENDS[choice].id,exe));
  // This is the real Control engine_component.UPDATE_STATE contract.
  mkdirSync(join(root,'.updates'),{recursive:true});
  writeFileSync(join(root,'.updates','state.json'),JSON.stringify({engine:{pinned:folders[0]}}));

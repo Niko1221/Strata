@@ -4,6 +4,18 @@ import {readFileSync,existsSync,realpathSync,createReadStream,readdirSync} from 
 import {dirname,join,resolve,relative,isAbsolute} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
+import { BASINKV_BACKEND } from './basinkv.mjs';
+
+const BASINKV = Object.freeze({
+  commit: 'ca123ba76311290ec6ab041dd2058fed8d9f03d2',
+  basinCommit: '267036b8d1c9a1f5ba5521027b339f34114b0c03',
+  patchFiles: Object.freeze([
+    Object.freeze({path:'source/llamacpp_wiring.patch',sha256:'d2bd5265c937207bab7fab3d450e9ba53232edd0a98897146cb5e0b4c677f00a'}),
+    Object.freeze({path:'source/oasiskv_ggml.h',sha256:'9514ce0ba43ff1c6e57930825cfe0e4698b83ac70ac5e21d99df21648b883cc4'}),
+    Object.freeze({path:'source/oasiskv_ggml_cuda.cu',sha256:'78dd9b05537ef79ce60ebc0a37409a7aaac667070ec5d58223c985736f39fee1'}),
+    Object.freeze({path:'source/oasiskv_gpu_compat.cuh',sha256:'7b9648908080a5118e37fd56c05efde76f7bba0de1a1fa634de65c6eb8e1eff2'}),
+  ]),
+});
 const PRISM_BASE='73bfe6cc485554822f80c473a3c0c4f25e80f41b';
 const PRISM_PATCH='a291a22cd8915edee441e39b08b1c948e5ecc18b41060529c120701bfcf26ddd';
 const PRISM_041=Object.freeze({
@@ -20,7 +32,11 @@ export const LOCAL_BACKENDS=Object.freeze({
   versions:Object.freeze({'0.4.0':Object.freeze({commit:PRISM_BASE,patchSHA256:PRISM_PATCH}),'0.4.1':PRISM_041})}),
  TurboQuant:Object.freeze({id:'turboquant',packageVersion:'0.4.0',repository:'https://github.com/TheTom/llama-cpp-turboquant.git',commit:'643956891dfdf51aecdbd05ca508dd21e21e8195',
   versions:Object.freeze({'0.4.0':Object.freeze({commit:'643956891dfdf51aecdbd05ca508dd21e21e8195',patchSHA256:'41301159b543700425038d569926ed68b131d5f0692d89ab8e1efd1488399144'})})}),
+ [BASINKV_BACKEND]:Object.freeze({id:'basinkv',packageVersion:'0.1.1',repository:'https://github.com/ggml-org/llama.cpp.git',
+  commit:BASINKV.commit,versions:Object.freeze({'0.1.1':BASINKV})}),
 });
+
+export const isLocalBackend = choice => Object.hasOwn(LOCAL_BACKENDS, choice);
 
 /** Version-specific provenance. Integrity approval is not general model/release qualification. */
 export function verifyLocalBackendSource(manifest,choice) {
@@ -30,6 +46,15 @@ export function verifyLocalBackendSource(manifest,choice) {
  if(manifest.schema!==1||manifest.backend!==expected.id||source?.repository!==expected.repository||source.commit!==approved.commit)throw new Error('The selected local runtime has an unknown source identity.');
  const patches=source.patches??[];
  if(!Array.isArray(patches))throw new Error('The local runtime has unreviewed source changes.');
+ if (choice === BASINKV_BACKEND) {
+  if (source.dirty !== true || source.basinCommit !== approved.basinCommit ||
+      manifest.target !== 'windows-x86_64-cuda-sm120a' || manifest.releaseQualified !== false ||
+      patches.length !== approved.patchFiles.length ||
+      patches.some((patch, i) => patch?.path !== approved.patchFiles[i].path || patch?.sha256 !== approved.patchFiles[i].sha256)) {
+   throw new Error('The selected BasinKV runtime does not match the reviewed Windows build.');
+  }
+  return {approved,patchFiles:approved.patchFiles};
+ }
  if(approved.manifestSHA256) {
   // This exact private artifact has raw-byte evidence for Git's dirty-status
   // false positive. It grants no exception to any other source or package.
@@ -77,7 +102,8 @@ function componentBackendRoots(componentsDir,definition,platform) {
 }
 export function findLocalBackend(choice,{componentsDir,installRoot=resolve(dirname(fileURLToPath(import.meta.url)),'../..'),platform=process.platform}={}) {
  const definition=Object.hasOwn(LOCAL_BACKENDS,choice)?LOCAL_BACKENDS[choice]:null;
- if(!definition)throw new Error('Choose PrismML or TurboQuant explicitly.');
+ if(!definition)throw new Error('Choose a supported local llama-server adapter explicitly.');
+ if(choice===BASINKV_BACKEND&&platform!=='win32')return null;
  const roots=[{dir:join(installRoot,'local-backends',definition.id)},...(componentsDir?[{dir:join(componentsDir,'local-backends',definition.id)}]:[]),...componentBackendRoots(componentsDir,definition,platform)];
  const candidates=[];
  for(const {dir:root,componentRuntimeSha256} of roots) {

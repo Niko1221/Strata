@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import './sandbox-start.mjs';    // first: a start with a relocated profile (a sandbox) takes every folder from there or does not start
-import { localBackendChoice } from './local-backends.mjs';
+import { localBackendChoice, isLocalBackend } from './local-backends.mjs';
 import { loopAdapterStatus, downloadLoopAdapter } from './loop-adapter.mjs';
 import { engineProgressMark } from './agent/engine-progress.mjs';
 import { helperLimitMin } from './agent/children.mjs';
@@ -2165,7 +2165,7 @@ async function api(req, res, path, method, url) {
         await engine.patch({ expert: [{ id: 'runtime.backend', value: 'PrismML' }] });
         loadConfig.expert=engine.params();
       }
-      if (!['PrismML', 'TurboQuant'].includes(localBackendChoice(loadConfig.expert))) {
+      if (!isLocalBackend(localBackendChoice(loadConfig.expert))) {
         if(control)try{
           const path=models.pathFor(candidate),preview=await native.localPreview(path);
           if(preview.file_set_status==='plausible'&&preview.candidate_selection?.family==='qwen38_dense'){
@@ -2173,7 +2173,7 @@ async function api(req, res, path, method, url) {
             return json(res,200,{...runtimeModels.libraryState(models.library()),nativeJob:job});
           }
         }catch(err){return error(res,409,err.message);}
-        return error(res, 409, 'Strata runs models on its own engine. Choose a verified PrismML or TurboQuant adapter explicitly for this imported model.');
+        return error(res, 409, 'Strata runs models on its own engine. Choose a verified llama-server adapter explicitly for this imported model.');
       }
       try{requireModelKvCompatible(candidate,loadConfig.expert);}catch(err){return error(res,409,err.message);}
       const lib = await models.load(id, {

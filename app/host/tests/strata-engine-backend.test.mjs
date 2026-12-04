@@ -30,3 +30,12 @@ test('pinStrataEngineBackend sets runtime.backend for Hikari', () => {
   assert.notEqual(pinned, doc);
   assert.equal(pinStrataEngineBackend(pinned, { local: true, quant: 'PQ2_0' }), pinned);
 });
+
+test('the BasinKV import choice uses FP16 without changing the normal fallback', () => {
+  const doc = { expert: { 'ctx.kType': 'Q8_0', 'ctx.vType': 'Inherit' } };
+  const variant = { local: true, quant: 'Q4_K_M' };
+  assert.equal(pinStrataEngineBackend(doc, variant), doc);
+  assert.deepEqual(pinStrataEngineBackend(doc, variant, 'BasinKV').expert, {
+    'runtime.backend': 'BasinKV', 'ctx.kType': 'FP16', 'ctx.vType': 'FP16',
+  });
+});

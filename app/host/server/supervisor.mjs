@@ -14,7 +14,8 @@ import { MODELS_DIR } from './store.mjs';
 import { componentsDirectory } from './control-runtime.mjs';
 import { buildSpin8Args, probeBackendCapabilities } from './spin8-backend.mjs';
 import { resolveKvSettings, explicitKvEnvironment } from './kv-settings.mjs';
-import {localBackendChoice,findLocalBackend,verifyLocalBackend,requireRuntimeKv} from './local-backends.mjs';
+import { BASINKV_BACKEND, basinKvArgs, basinKvDevice, basinKvHostBytes } from './basinkv.mjs';
+import {localBackendChoice,findLocalBackend,verifyLocalBackend,requireRuntimeKv,isLocalBackend} from './local-backends.mjs';
 import {createRunObservation,requestedFromArgs,observationEnabled} from './lifecycle-observation.mjs';
 import {createStartupDiagnostics} from './startup-diagnostics.mjs';
 import {readGGUF,qwen35MissingMtp} from './gguf.mjs';
@@ -77,7 +78,7 @@ export function init(hub) {
 
 /* Explicit adapters only: never search environment, PATH, Homebrew or generic GGUF components. */
 export function findBinary({ platform = process.platform, env = process.env, componentsDir = componentsDirectory({ env, platform }), backend = 'Automatic', installRoot } = {}) {
-  if (!['PrismML', 'TurboQuant'].includes(backend)) return null;
+  if (!isLocalBackend(backend)) return null;
   return findLocalBackend(backend, { componentsDir, platform, installRoot });
 }
 
@@ -103,17 +104,20 @@ export async function probeCapabilities({ backend = 'Automatic', manifestPath = 
  * Turn the tuning configuration into a real llama-server command line.
  * Exported so the UI can show exactly what will run.
  */
+function llamaContext(config) {
+  const configured = config.beginner?.contextLength;
+  return configured === 'recommended' ? 131072 : CONTEXT_TOKENS[String(configured).toLowerCase()] ?? 32768;
+}
+
 export function buildArgs({ modelPath, config, hardware, port = state.port }) {
   // Check before lifecycle changes: an unsupported request must not stop a server.
   const spin8Args = buildSpin8Args(config);
-  const beginner = config.beginner ?? {};
   const params = new Map((config.expert ?? []).map((p) => [p.id, p.value]));
   const num = (id, fallback) => {
     const v = Number(params.get(id));
     return Number.isFinite(v) ? v : fallback;
   };
-  const ctxLabel = beginner.contextLength === 'recommended' ? '128K' : String(beginner.contextLength).toUpperCase();
-  const ctx = CONTEXT_TOKENS[ctxLabel.toLowerCase()] ?? 32768;
+  const ctx = llamaContext(config);
 
   const args = [
     '-m', modelPath,
@@ -164,6 +168,11 @@ export function buildArgs({ modelPath, config, hardware, port = state.port }) {
 
   if (config.serving?.apiKey) args.push('--api-key', config.serving.apiKey);
 
+  if (localBackendChoice(config.expert) === BASINKV_BACKEND) {
+    if (kv.k !== 'f16' || kv.v !== 'f16') throw new Error('Set K and V cache precision to FP16 before loading with BasinKV.');
+    if (spin8Args.length) throw new Error('BasinKV cannot use Strata-specific Spin8 settings.');
+    args.push(...basinKvArgs({ context:ctx, parallel, flashAttention:params.get('perf.flashAttn')!==false, gpuLayers:ngl }));
+  }
   return [...args, ...spin8Args];
 }
 
@@ -246,20 +255,25 @@ async function readContextCapacity(port, modelPath, key) {
 /** Validate a selected runtime before an already loaded model is stopped. */
 export async function preflight({config,modelPath}) {
   const backend=localBackendChoice(config?.expert);
-  if(!['PrismML','TurboQuant'].includes(backend))throw new Error('Strata runs models on its own engine. Select a verified PrismML or TurboQuant adapter explicitly.');
+  if(!isLocalBackend(backend))throw new Error('Strata runs models on its own engine. Select a verified llama-server adapter explicitly.');
   const binary=await resolveBinary({backend,updateState:false});
   if(!binary)throw new Error(`No ${backend==='Automatic'?'llama-server':backend} runtime found. Install the matching local runtime first.`);
   if(!existsSync(modelPath))throw new Error(`Model file missing: ${modelPath}`);
   const kv=resolveKvSettings(config?.expert);
   const runtime=await verifyLocalBackend(binary,backend);
   requireRuntimeKv(runtime,kv);
-  return {binary,backend,runtime};
+  const requestedContext = llamaContext(config ?? {});
+  const hostCacheBytes = backend===BASINKV_BACKEND
+    ? basinKvHostBytes(readGGUF(modelPath,{retainAttentionArrays:true}).metadata,requestedContext)
+    : 0;
+  const device = backend === BASINKV_BACKEND ? await basinKvDevice() : null;
+  return {binary,backend,runtime,hostCacheBytes,device};
 }
 
 export async function start({ modelId, modelPath, port = 8080, config, hardware, timeoutMs = 120_000, privateMemory = false, beforeStart, runObservation: captureRun = observationEnabled(), observationProbe }) {
   const ordinaryArgs = buildArgs({ modelPath, config, hardware, port });
   const args = privateMemory ? privateLlamaArgs(ordinaryArgs) : ordinaryArgs;
-  const {binary,backend,runtime}=await preflight({config,modelPath});
+  const {binary,backend,runtime,hostCacheBytes,device}=await preflight({config,modelPath});
   if (state.status === 'running' && state.modelId === modelId && state.port === port && state.binary===binary.path && state.requestedBackend===backend && JSON.stringify(state.args)===JSON.stringify(args)) {
     return status();
   }
@@ -269,7 +283,7 @@ export async function start({ modelId, modelPath, port = 8080, config, hardware,
   if (process.platform === 'win32') {
     const modelBytes = statSync(modelPath).size;
     const fullyOffloaded = args[args.indexOf('-ngl') + 1] === '999' && hardware?.gpus?.some(gpu => !gpu.unified && gpu.vramGb * 1024 ** 3 > modelBytes + 1024 ** 3);
-    admitLocalMemory(freemem(), { fullyOffloaded: !!fullyOffloaded, modelBytes, mapped: !args.includes('--no-mmap') });
+    admitLocalMemory(freemem(), { fullyOffloaded: !!fullyOffloaded, modelBytes, mapped: !args.includes('--no-mmap'), hostCacheBytes });
   }
   await beforeStart?.();
   if (child) await stop();
@@ -303,7 +317,9 @@ export async function start({ modelId, modelPath, port = 8080, config, hardware,
   child = spawn(binary.path, state.args, {
     cwd: join(MODELS_DIR, '..'),
     windowsHide: true,
-    env: { ...explicitKvEnvironment(), LLAMA_CACHE: join(MODELS_DIR, '..', 'cache'), ...(privateKey?{LLAMA_API_KEY:privateKey}:{}) },
+    env: { ...explicitKvEnvironment(), LLAMA_CACHE: join(MODELS_DIR, '..', 'cache'),
+      ...(device ? { CUDA_VISIBLE_DEVICES: device } : {}),
+      ...(privateKey ? { LLAMA_API_KEY: privateKey } : {}) },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   const launched = child;
@@ -315,7 +331,14 @@ export async function start({ modelId, modelPath, port = 8080, config, hardware,
   state.pid = child.pid;
   state.startedAt = new Date().toISOString();
 
+  let basinReady = false;
+  let basinLogTail = '';
   const onData = (stream) => (chunk) => {
+    if (backend === BASINKV_BACKEND && stream === 'err' && !basinReady) {
+      const combined = basinLogTail + chunk.toString();
+      basinReady = /OasisKV enabled \(\d+ full-attn layers across \d+ GPU device/.test(combined);
+      basinLogTail = combined.slice(-200);
+    }
     diagnostics.consume(stream,chunk);
     capture?.consume(stream,chunk);
     for (const line of chunk.toString().split('\n')) {
@@ -361,6 +384,7 @@ export async function start({ modelId, modelPath, port = 8080, config, hardware,
   try {
     await waitForHealth(port, timeoutMs, launched, () => memoryFailure ?? spawnError, diagnostics);
     if (memoryFailure) throw memoryFailure;
+    if (backend === BASINKV_BACKEND && !basinReady) throw new Error('The engine did not confirm that BasinKV was active.');
     if (child !== launched) throw new Error('The engine was stopped while loading.');
   } catch (err) {
     // Exit can clear child before this continuation runs. A generation also

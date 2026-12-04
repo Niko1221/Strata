@@ -125,7 +125,10 @@ export function NativeLocalModel({ onBack, onAlternative }: { onBack: () => void
        <label>{tr('Conversation memory')}<select aria-label={tr('Conversation memory')} className="st-input" value={denseKv} onChange={e=>setDenseKv(e.target.value)}><option value="">Keep saved choice (new model: auto)</option>{['auto','f16','k8v4','spin8_k8v4','f16_turbo2','f16_turbo3','f16_turbo4'].map(k=><option key={k} value={k}>{k}</option>)}</select></label>
        <p className="small muted">98,304 / 131,072-token full-input quality and five-minute first response remain unqualified. Native admission keeps the selected context or reports failure. MTP and native private KV persistence are unavailable.</p>
       </div> : null}
-      {!launchOnly && <div className="native-model-actions"><Btn variant="primary" icon="models" disabled={pending || !!active || (isCustom && !cleanDisplayName(label))} onClick={() => void prepare()}>{tr(pending ? 'Checking…' : 'Prepare and load')}</Btn>{tr(selection?.family === 'qwen36' ? <Btn disabled={pending || !!active} onClick={() => onAlternative(checked!.path, 'PrismML')}>{tr("Try with llama-server")}</Btn> : null)}</div>}
+      {!launchOnly && <div className="native-model-actions"><Btn variant="primary" icon="models" disabled={pending || !!active || (isCustom && !cleanDisplayName(label))} onClick={() => void prepare()}>{tr(pending ? 'Checking…' : 'Prepare and load')}</Btn>{tr(selection?.family === 'qwen36' ? <>
+          <Btn disabled={pending || !!active} onClick={() => onAlternative(checked!.path, 'PrismML')}>{tr("Try with llama-server")}</Btn>
+          {checked?.preview.file_kind === 'gguf' && <Btn disabled={pending || !!active} onClick={() => onAlternative(checked.path, 'BasinKV')}>{tr("Try with BasinKV")}</Btn>}
+      </> : null)}</div>}
      </> : strataEngine ? <>
       <h2 className="h3">{tr("Ready for Strata")}</h2>
       <p className="small muted">{tr("These files use {0}. Strata starts them with its bundled {0} engine — same Models screen, same chat, tools and web search. No separate pack preparation.", [strataEngine])}</p>

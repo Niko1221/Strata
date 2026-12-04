@@ -5,7 +5,7 @@ const MAX_HEADER = 96 * 1024 ** 2, MAX_COUNT = 2_000_000;
 const widths = { 0:1, 1:1, 2:2, 3:2, 4:4, 5:4, 6:4, 7:1, 10:8, 11:8, 12:8 };
 // ggml block width / bytes. See gguf-py/gguf/constants.py, GGML_QUANT_SIZES.
 const tensorSizes = {0:[1,4],1:[1,2],2:[32,18],3:[32,20],6:[32,22],7:[32,24],8:[32,34],9:[32,36],10:[256,84],11:[256,110],12:[256,144],13:[256,176],14:[256,210],15:[256,292],16:[256,66],17:[256,74],18:[256,98],19:[256,50],20:[32,18],21:[256,110],22:[256,82],23:[256,136],24:[1,1],25:[1,2],26:[1,4],27:[1,8],28:[1,8],29:[256,56],30:[1,2],34:[256,54],35:[256,66],39:[32,17],40:[64,36],41:[128,18],42:[64,18],142:[128,34],143:[128,28]};
-export function readGGUF(file,{includeTensors=false}={}) {
+export function readGGUF(file,{includeTensors=false,retainAttentionArrays=false}={}) {
  const fd=openSync(file,'r');
  try {
   const stat=fstatSync(fd);if(!stat.isFile())throw new Error('Choose a GGUF file.');
@@ -18,7 +18,7 @@ export function readGGUF(file,{includeTensors=false}={}) {
   function value(type,keep,depth=0,keepRecurrent=false){
    if(type===8)return string(keep);
    if(type===9){if(depth>4)throw new Error('GGUF metadata arrays are too deeply nested.');const element=u32(),count=u64();if(count>MAX_COUNT)throw new Error('GGUF metadata array is too large.');
-    // Only the layer map may retain array elements. Tokenizer and arbitrary
+    // Only explicitly requested attention geometry and the layer map retain array elements. Tokenizer and arbitrary
     // arrays retain a count only; invalid explicit maps cannot become defaults.
     if(keepRecurrent&&count<=4096&&[0,1,2,3,4,5,7,10,11].includes(element)){
      bounded(count*widths[element]);return Array.from({length:count},()=>value(element,true,depth+1));
@@ -35,7 +35,11 @@ export function readGGUF(file,{includeTensors=false}={}) {
    const key=string(true,65535);if(keys.has(key))throw new Error('GGUF metadata contains a duplicate key.');keys.add(key);
     const recurrent=/\.attention\.recurrent_layers$/.test(key);
    const keep=/^(general\.(architecture|name|type|file_type|alignment|size_label)|split\.(no|count|tensors.count)|tokenizer\.(ggml.model|ggml.tokens|chat_template))$/.test(key)||/\.(context_length|block_count|embedding_length|feed_forward_length|expert_count|full_attention_interval|nextn_predict_layers|ssm\.(conv_kernel|inner_size|state_size|time_step_rank|group_count)|attention\.(head_count|head_count_kv|key_length|value_length|recurrent_layers))$/.test(key);
-   const item=value(u32(),keep,0,recurrent);if(keep)metadata[key]=key==='tokenizer.chat_template'?!!item:item;
+   const attentionArray = retainAttentionArrays && /^qwen35moe\.attention\.head_count(?:_kv)?$/.test(key);
+   const type = u32();
+   const item = value(type, keep, 0, recurrent || attentionArray);
+   if (attentionArray && type === 9 && !Array.isArray(item)) throw new Error('The GGUF attention geometry is incompatible with BasinKV.');
+   if(keep)metadata[key]=key==='tokenizer.chat_template'?!!item:item;
   }
   const alignment=metadata['general.alignment']??32;if(!Number.isInteger(alignment)||alignment<1||alignment>4096||(alignment&(alignment-1)))throw new Error('GGUF tensor alignment is invalid.');
   if(includeTensors&&tensorCount>100_000)throw new Error('The GGUF tensor directory is too large for a compatibility inspection.');

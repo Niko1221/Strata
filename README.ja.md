@@ -10,6 +10,8 @@ Hakua は Windows 向けの [Strata](https://github.com/Niko1221/Strata) フォ�
 
 Hakua では、対応するローカル GGUF の直接読み込み、チャット単位のモデル選択、GPU の役割指定、ターンごとの Agent メモリ参照許可を引き続き使えます。Qwen3.6 の層別メタデータを含む GGUF の読み込みに対応し、Inkling では適応配置と SSD 上のエキスパート保存を維持しています。[Ergo](docs/ERGO_12GB_VRAM.md) は明示的に有効化するソースビルドです。
 
+BasinKV を Windows CUDA SM120a 向けの実験機能として選べます。対象は対応する Qwen3.6 系のローカル GGUF です。全注意層の KV キャッシュの一部を GPU に置き、長い履歴はシステム RAM に保存します。[BasinKV の導入方法](docs/BASINKV.md)
+
 ## Windows での導入・上書き更新
 
 1. 実行中のリクエストが終わったら、タスクトレイから Strata を終了します。

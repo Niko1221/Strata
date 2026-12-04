@@ -39,7 +39,7 @@ export function probeRefusalProjection(exe, { run = spawnSync, hash = q36FileSha
 }
 
 export function projectionModelReason(config, { policy, family, backend } = {}) {
-  if (policy?.id !== 'q38' || /prism|turboquant/i.test(String(backend ?? ''))) return 'This serving adapter does not support refusal-direction removal (Qwen3.6, PrismML, TurboQuant and DeepSeek are unsupported).';
+  if (policy?.id !== 'q38' || /prism|turboquant|basinkv/i.test(String(backend ?? ''))) return 'This serving adapter does not support refusal-direction removal (Qwen3.6, PrismML, TurboQuant, BasinKV and DeepSeek are unsupported).';
   // setup.py enables the shipped vector only for these original residual-stream families.
   if (!['qwen', 'coder'].includes(config.family ?? family))
     return 'The bundled vector is for the original Qwen3.8-Flash-Next only; this model has no verified compatible vector.';

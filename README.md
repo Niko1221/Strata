@@ -10,6 +10,8 @@ This release follows Strata 0.2.25. It adds the Ling-3.2-Air model catalog and s
 
 Hakua keeps direct loading of supported local GGUF files, chat-specific model selection, explicit GPU roles, and per-turn permission to read Agent memory. Qwen3.6 accepts more GGUFs with per-layer attention metadata. Inkling keeps adaptive placement and SSD expert storage. [Ergo](docs/ERGO_12GB_VRAM.md) remains an opt-in source build.
 
+BasinKV is available as an experimental option for compatible Qwen3.6-class local GGUFs on Windows CUDA SM120a. It keeps a bounded full-attention cache on the GPU and uses system RAM for longer history. [Install and select BasinKV](docs/BASINKV.md).
+
 ## Install or update on Windows
 
 1. Finish active requests and quit Strata from the system tray.

@@ -15,7 +15,7 @@ async function makePage(browser, origin) {
   const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1440, height: 960 } });
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
-  page.setDefaultTimeout(15000);
+  page.setDefaultTimeout(30000);
   await page.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
   const response = await page.goto(origin, { waitUntil: 'domcontentloaded', timeout: 30000 });
   assert.equal(response.status(), 200);
@@ -24,7 +24,7 @@ async function makePage(browser, origin) {
   return { page, errors };
 }
 
-test('actual Host connection and model/settings navigation in the production bundle', { timeout: 125000 }, async () => {
+test('actual Host connection and model/settings navigation in the production bundle', { timeout: 240000 }, async () => {
   const host = localOrigin('STRATA_E2E_HOST');
   const preview = localOrigin('STRATA_E2E_PREVIEW');
   assert.notEqual(preview, host);
@@ -55,7 +55,21 @@ test('actual Host connection and model/settings navigation in the production bun
     await page.locator('button.enginechip[aria-current=page]').waitFor();
     await page.getByRole('button', { name: 'New chat', exact: true }).click();
     await page.locator('button.enginechip[aria-current=page]').waitFor({ state: 'hidden' });
-    await page.locator('textarea:visible').first().waitFor();
+    await page.waitForURL(/#\/chat(?:\/|$)/);
+    const localPath = 'C:/fixture/basinkv-qwen36.gguf';
+    await page.route('**/api/native/local/preview', async route => {
+      assert.deepEqual(route.request().postDataJSON(), { path: localPath });
+      await route.fulfill({ json: { path: localPath, preview: {
+        file_kind: 'gguf', file_count: 1, total_bytes: 262144,
+        file_set_status: 'plausible', issues: [], candidate_selection: { family: 'qwen36', model: 'q2_0' },
+      } } });
+    });
+    await page.goto(preview + '/#/models/local-import');
+    await page.getByPlaceholder('Full path to the folder or the file').fill(localPath);
+    await page.getByRole('button', { name: 'Check files', exact: true }).click();
+    await page.getByRole('button', { name: 'Try with llama-server', exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Try with BasinKV', exact: true }).click();
+    await page.getByRole('dialog', { name: 'Use a local model', exact: true }).waitFor();
     assert.deepEqual(errors, []);
     if (process.env.STRATA_E2E_SCREENSHOT) await page.screenshot({ path: process.env.STRATA_E2E_SCREENSHOT });
   } finally {
