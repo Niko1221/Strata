@@ -199,10 +199,10 @@ class EngineFlags(unittest.TestCase):
     def test_engine_args_come_from_the_one_table(self):
         args = F.engine_args("/m/Q.strata", ple="/m/P.gguf", vision="/m/V.strata", ctx=65536)
         S = F.STRATA_BUILD_FLAGS
-        self.assertEqual(args, [S["model"], "/m/Q.strata", S["ple"], "/m/P.gguf", S["ctx"], "65536", S["vision"], "/m/V.strata"])
-        self.assertEqual(F.engine_args("/m/Q.strata", ctx=8192, device=1), ["--model", "/m/Q.strata", "--max-ctx", "8192", "--device", "1"])
-        self.assertEqual(F.engine_args("/m/Q.strata", loop="/m/L.safetensors")[2:], ["--loop", "2", "--loop-file", "/m/L.safetensors"])      # a .strata build: the engine's own Loop spelling
-        self.assertEqual(F.engine_args("/m/Q.strata"), [S["model"], "/m/Q.strata"])        # Loop off: nothing
+        self.assertEqual(args, [S["model"], "/m/Q.strata", S["ple"], "/m/P.gguf", S["ctx"], "65536", "--kv", "int8", S["vision"], "/m/V.strata"])
+        self.assertEqual(F.engine_args("/m/Q.strata", ctx=8192, device=1), ["--model", "/m/Q.strata", "--max-ctx", "8192", "--device", "1", "--kv", "int8"])
+        self.assertEqual(F.engine_args("/m/Q.strata", loop="/m/L.safetensors")[4:], ["--loop-adapter", "/m/L.safetensors", "--loop-passes", "2"])      # a .strata build: the SAME names as the GGUF engine, no coda (auto), no direct-t1 (after --kv int8)
+        self.assertEqual(F.engine_args("/m/Q.strata"), [S["model"], "/m/Q.strata", "--kv", "int8"])        # Loop off: nothing but the K/V format
         self.assertEqual(F.model_arg(F.engine_args("/m/Q.strata", ple="/m/P.gguf")), "/m/Q.strata")
         self.assertEqual(F.model_arg(["--native", "/t/trunk40.gguf"]), "/t/trunk40.gguf")
 
@@ -210,7 +210,8 @@ class EngineFlags(unittest.TestCase):
     def test_the_loop_coda_rule(self):
         self.assertEqual([F.loop_coda(b) for b in ("Compact", "Balanced", "Ultra", "UD-Q4_K_XL", None)], ["compact", "universal", "universal", "universal", "universal"])
         self.assertEqual(F.loop_engine_args(None), [])
-        self.assertEqual(F.loop_engine_args("/m/L", "Ultra"), ["--loop", "2", "--loop-file", "/m/L"])                 # the standalone strata-q4-lite engine
+        self.assertEqual(F.loop_engine_args("/m/L", "Ultra"), ["--loop-adapter", "/m/L", "--loop-passes", "2"])                 # the standalone strata-q4-lite engine: no coda (it picks compact for the Compact tier itself)
+        self.assertEqual(F.loop_engine_args("/m/L", "Compact"), ["--loop-adapter", "/m/L", "--loop-passes", "2"])
         self.assertEqual(F.loop_engine_args("/m/L", "UD-Q4_K_XL"), ["--loop-adapter", "/m/L", "--loop-passes", "2", "--loop-coda", "universal", "--loop-direct-t1"])     # the qwen4exp engine
         self.assertEqual(F.ENGINE_LOOP_FLAGS, ("--loop-adapter", "--loop-passes", "--loop-coda", "--loop-direct-t1"))
         g = F.gguf_engine_args("/t/trunk", "/t/s2", loop="/m/L")
@@ -232,21 +233,22 @@ class StrataFlagTable(unittest.TestCase):
     def test_the_default_table_writes_only_the_flags_the_engine_takes_today(self):
         self.assertEqual(F.STRATA_BUILD_FLAGS["model"], "--model")
         self.assertEqual(F.STRATA_BUILD_FLAGS["ctx"], "--max-ctx")
-        self.assertEqual({k: v for k, v in F.STRATA_BUILD_FLAG_READY.items() if k in ("mtp", "vision", "loop")}, {"mtp": False, "vision": False, "loop": False})
+        self.assertEqual({k: v for k, v in F.STRATA_BUILD_FLAG_READY.items() if k in ("mtp", "vision", "loop")}, {"mtp": False, "vision": False, "loop": True})   # loop: Q4-LOOP's engine takes it (INT #45); LOOP_READY decides whether it is offered
         args = F.engine_args("/m/Qwen4-35B-A3B-Compact.strata", ple="/m/P.gguf", mtp="/m/M.strata", vision="/m/V.strata", loop="/m/L.safetensors", ctx=8192, device=0)
-        self.assertEqual(args, ["--model", "/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "/m/P.gguf", "--max-ctx", "8192", "--device", "0"])      # nothing the engine would reject with exit 2
-        for flag in ("--native", "--ctx", "--vision", "--mtp", "--spec", "--loop", "--loop-file"):
+        self.assertEqual(args, ["--model", "/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "/m/P.gguf", "--max-ctx", "8192", "--device", "0", "--kv", "int8",
+                                "--loop-adapter", "/m/L.safetensors", "--loop-passes", "2"])      # nothing the engine would reject with exit 2; --kv int8 because its own default is fp16; Loop is Q4-LOOP's (the engine picks the coda)
+        for flag in ("--native", "--ctx", "--vision", "--mtp", "--spec"):
             self.assertNotIn(flag, args)
         self.assertEqual(F.mtp_engine_args("/m/M.strata", "auto"), [])                    # a .strata build: no sidecar flag until the engine takes it
         self.assertEqual(F.mtp_engine_args("/m/rt", "auto", gguf=True), ["--mtp", "/m/rt", "--spec", "3", "--spec-min-p", "0.5"])          # K defaults to 3
         self.assertEqual(F.mtp_engine_args("/m/rt", "auto", gguf=True, spec_k=4), ["--mtp", "/m/rt", "--spec", "4", "--spec-min-p", "0.5"])     # the GGUF build is unchanged
 
     def test_each_optional_flag_follows_its_own_word(self):
-        for role, flag in (("mtp", "--mtp"), ("vision", "--vision"), ("loop", "--loop")):
-            with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {role: True}):
+        for role, flag in (("mtp", "--mtp"), ("vision", "--vision"), ("loop", "--loop-adapter")):
+            with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {role: True, "loop": role == "loop"}):
                 args = F.engine_args("/m/Q.strata", mtp="/m/M", vision="/m/V", loop="/m/L")
                 self.assertIn(flag, args, role)
-                for other in {"mtp": ("--vision", "--loop"), "vision": ("--mtp", "--loop"), "loop": ("--mtp", "--vision")}[role]:
+                for other in {"mtp": ("--vision", "--loop-adapter"), "vision": ("--mtp", "--loop-adapter"), "loop": ("--mtp", "--vision")}[role]:
                     self.assertNotIn(other, args, (role, other))
 
     def test_the_readiness_helpers(self):
@@ -300,20 +302,22 @@ class KvChoice(unittest.TestCase):
     def test_the_defaults_per_source(self):
         self.assertEqual(F.kv_default("UD-Q4_K_XL"), "int8")
         for b in ("Compact", "Balanced", "Ultra"):
-            self.assertEqual(F.kv_default(b), "fp16", b)
+            self.assertEqual(F.kv_default(b), "int8", b)     # int8 on both engines (test_q4_kv.py has the table both ways)
 
     def test_only_the_formats_the_engine_takes_are_offered(self):
-        self.assertEqual(F.kv_choices("UD-Q4_K_XL"), ["int8", "fp16", "k8v4", "q4_0"])        # fp8 is not in int-0226 yet: behind KV_READY
+        for be in (None, "cuda"):
+            self.assertEqual(F.kv_choices("UD-Q4_K_XL", be), ["int8", "fp16", "k8v4", "fp8", "q4_0"])
+        self.assertEqual(F.kv_choices("UD-Q4_K_XL", "hip"), ["int8", "fp16", "k8v4", "q4_0"])         # fp8: NVIDIA first
         self.assertNotIn("k8v8", F.kv_choices("UD-Q4_K_XL"))
         for b in ("Compact", "Balanced", "Ultra"):
-            self.assertEqual(F.kv_choices(b), ["fp16"], b)
-        with mock.patch.dict(F.KV_READY, {("gguf", "fp8"): True}):
-            self.assertIn("fp8", F.kv_choices("UD-Q4_K_XL"))
-            self.assertIn("fp8", F.kv_choices("UD-Q4_K_XL", "cuda"))
-            self.assertNotIn("fp8", F.kv_choices("UD-Q4_K_XL", "hip"))                      # NVIDIA first
-            self.assertNotIn("fp8", F.kv_choices("UD-Q4_K_XL", "metal"))
-            self.assertEqual(F.kv_choices("Compact"), ["fp16"])                              # a .strata build still takes fp16 only
-        self.assertEqual(F.kv_choices("UD-Q4_K_XL", "hip"), ["int8", "fp16", "k8v4", "q4_0"])
+            self.assertEqual(F.kv_choices(b), ["int8", "fp16", "k8v4", "fp8", "q4_0"], b)    # the standalone host takes the same five (its crash on four of them is fixed)
+            self.assertEqual(F.kv_choices(b, "hip"), ["int8", "fp16", "k8v4", "q4_0"], b)
+        for b in ("UD-Q4_K_XL", "Compact", "Balanced", "Ultra"):
+            self.assertEqual(F.kv_choices(b, "metal"), ["int8"], b)                          # a Mac: int8 only, both sources
+        with mock.patch.dict(F.KV_READY, {("gguf", "fp8"): False}):
+            self.assertNotIn("fp8", F.kv_choices("UD-Q4_K_XL"))                              # each source has its own entries
+        with mock.patch.dict(F.KV_READY, {("strata", "fp8"): False, ("strata", "int8"): False}):
+            self.assertEqual(F.kv_choices("Compact"), ["fp16", "k8v4", "q4_0"])
 
     def test_an_unsupported_word_falls_back_with_a_note(self):
         self.assertEqual(F.kv_word(None, "UD-Q4_K_XL"), ("int8", None))
@@ -321,12 +325,14 @@ class KvChoice(unittest.TestCase):
         kv, note = F.kv_word("k8v8", "UD-Q4_K_XL")
         self.assertEqual(kv, "int8")
         self.assertIn("k8v8", note)
-        kv, note = F.kv_word("fp8", "UD-Q4_K_XL")                                            # not ready yet
+        self.assertEqual(F.kv_word("fp8", "UD-Q4_K_XL"), ("fp8", None))                      # ready on an NVIDIA card (the default backend)
+        kv, note = F.kv_word("fp8", "UD-Q4_K_XL", "hip")                                      # NVIDIA first
         self.assertEqual(kv, "int8")
         self.assertIsNotNone(note)
-        kv, note = F.kv_word("int8", "Compact")
-        self.assertEqual(kv, "fp16")
-        self.assertIn("keep the K/V cache in fp16", note)
+        self.assertEqual(F.kv_word("int8", "Compact"), ("int8", None))                    # a .strata build takes the same formats
+        kv, note = F.kv_word("fp8", "Compact", "hip")                                      # fp8 is NVIDIA first
+        self.assertEqual(kv, "int8")
+        self.assertIn("does not take that K/V format yet", note)
         self.assertEqual(F.kv_word("fp16", "Compact"), ("fp16", None))
 
     def test_the_memory_follows_the_format(self):
@@ -352,7 +358,8 @@ class KvChoice(unittest.TestCase):
             self.assertEqual(g[g.index("--kv") + 1], kv)
         g = F.gguf_engine_args("/t/trunk", "/t/s2", kv="k8v8")                               # a word the build does not take
         self.assertEqual(g[g.index("--kv") + 1], "int8")
-        self.assertNotIn("--kv", F.engine_args("/m/Q.strata", ple="/m/P.gguf", ctx=8192))     # the standalone host takes no --kv (it would exit 2)
+        a = F.engine_args("/m/Q.strata", ple="/m/P.gguf", ctx=8192)
+        self.assertEqual(a[a.index("--kv") + 1], "int8")                                      # the standalone host takes --kv; its own default is fp16, so int8 is passed
 
 
 class MtpSpecK(unittest.TestCase):

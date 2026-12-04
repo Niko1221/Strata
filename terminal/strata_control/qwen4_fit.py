@@ -197,6 +197,53 @@ def mode_of(build: str, vram_gib: float | None, ram_gib: float, ple: str = "Q4",
     return "hybrid" if float(ram_gib or 0.0) - OS_RESERVE_GIB >= ple_gib(ple) + spill else "short"
 
 
+def gguf_plan(vram_gib: float | None, ram_gib: float | None, *, unified: bool = False, ctx: int | None = None, mtp: bool = True, loop: bool = False, kv: str | None = None) -> tuple[float, float, str]:
+    """(video memory need GiB, RAM need GiB, mode) of the UD-Q4_K_XL build: the trunk (+ drafter, Loop file) + the K/V memory of `ctx` + the working memory on the card; the PLE table (shard 2) and what does
+    not fit the card in RAM (or in the one pool).  setup.qwen4_gguf_advise and kv_fits use this one rule."""
+    need = (GGUF_TRUNK_BYTES + (GGUF_MTP_BYTES if mtp else 0) + (LOOP_BYTES if loop else 0)) / GIB + kv_gib(ctx, kv=kv) + WORK_GIB
+    ple = GGUF_PLE_BYTES / GIB
+    if unified:
+        pool = float(vram_gib or ram_gib or 0.0)
+        return need, need + ple + UMA_RESERVE_GIB, "unified" if need + ple <= pool - UMA_RESERVE_GIB else "short"
+    spill = max(0.0, need - float(vram_gib or 0.0))
+    mode = "short" if float(ram_gib or 0.0) - OS_RESERVE_GIB < ple + spill else ("resident" if spill <= 0.0 else "hybrid")
+    return need, ple + spill + OS_RESERVE_GIB, mode
+
+
+#: The automatic K/V step-down when the chosen context does not fit the memory: int8 -> k8v4 -> q4_0 (each a smaller cache: KV_BYTES_PER_TOKEN).  fp8 is NEVER chosen automatically (new, slightly less exact) and fp16
+#: only when the person asks; a format the person named is never changed.  One list: setup, the launcher, the catalog row and the app's panel all go through kv_step_down.
+KV_STEP_ORDER = ("int8", "k8v4", "q4_0")
+
+
+def kv_fits(build: str, ctx: int | None, vram_gib: float | None, ram_gib: float | None, kv: str | None, *, unified: bool = False, ple: str = "Q4", mtp: bool = False, loop: bool = False,
+            vision: bool = False) -> bool:
+    """Does `build` with this K/V format and context load on this PC (any mode but "short")?"""
+    if build == GGUF_BUILD:
+        return gguf_plan(vram_gib, ram_gib, unified=unified, ctx=ctx, mtp=mtp, loop=loop, kv=kv)[2] != "short"
+    return mode_of(build, vram_gib, float(ram_gib or 0.0), ple, unified=unified, ctx=ctx, vision=vision, mtp=mtp, loop=loop, kv=kv) != "short"
+
+
+def kv_step_down(build: str, ctx: int | None, vram_gib: float | None, ram_gib: float | None, *, kv: str | None = None, chosen: bool = False, ready=None, unified: bool = False, ple: str = "Q4",
+                 mtp: bool = False, loop: bool = False, vision: bool = False) -> tuple[str, bool]:
+    """(format, stepped): the K/V format to start with.  `kv` is the wanted one (None: the build's default, qwen4_family.kv_default); the person's own word (`chosen`) is kept whatever the memory.  Otherwise the
+    first format of KV_STEP_ORDER from the wanted one on that the engine takes (`ready`, default qwen4_family.kv_choices(build)) and with which the context fits.  Nothing fits: the wanted one stays
+    (a smaller cache cannot save a build that is too big anyway).  fp8 and fp16 are never a result of the step-down."""
+    from strata_control import qwen4_family
+    wanted = str(kv or "").strip().lower() or qwen4_family.kv_default(build)
+    if chosen or wanted not in KV_STEP_ORDER:
+        return wanted, False
+    allowed = set(qwen4_family.kv_choices(build) if ready is None else ready)
+    for word in KV_STEP_ORDER[KV_STEP_ORDER.index(wanted):]:
+        if word in allowed and kv_fits(build, ctx, vram_gib, ram_gib, word, unified=unified, ple=ple, mtp=mtp, loop=loop, vision=vision):
+            return word, word != wanted
+    return wanted, False
+
+
+def kv_step_note(build: str, wanted: str, used: str, ctx: int | None) -> str:
+    """The one plain line for a step-down: what changed and why."""
+    return f"The conversation memory (K/V cache) is {used} instead of {wanted} so that {int(ctx or DEFAULT_CONTEXT) // 1024}K tokens fit in this PC's memory."
+
+
 def recommend(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: int | None = None, backend: str | None = None) -> dict:
     """{"build", "ple"}: what this PC gets by default (the rule above).  `backend` "metal": the Mac's .strata tiers (metal_pool_gib)."""
     if unified:
@@ -209,13 +256,17 @@ def recommend(vram_gib: float | None, ram_gib: float, *, unified: bool = False, 
 
 
 def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: int | None = None, disk_free_gb: float | None = None, build: str | None = None,
-           ple: str | None = None, vision: bool = True, mtp: bool = True, loop: bool = False, backend: str | None = None, kv: str | None = None) -> dict:
+           ple: str | None = None, vision: bool = True, mtp: bool = True, loop: bool = False, backend: str | None = None, kv: str | None = None, kv_auto: bool = False) -> dict:
     """The whole answer for one PC: the chosen build and PLE table (the person's word wins over the rule), where it lives (`mode`), the files and the download, and the warnings.
     {"build", "ple", "mode", "mode_words", "vram_need_gib", "ram_need_gib", "download_gb", "files", "warnings", "recommended": {"build", "ple"}}."""
     metal = backend == "metal" and unified                    # a .strata tier on a Mac: converted at install, one pool, the PLE table read from the disk
     rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx, backend=backend)
     b = build if build in BUILD_BYTES else rec["build"]
     p = ple if ple in PLE_BYTES else (rec["ple"] if not build or b == rec["build"] else ple_for(b, ram_gib, vram_gib, unified=unified, pool_gib=vram_gib if unified else None, ctx=ctx, metal=metal))
+    kv_stepped = False
+    if kv_auto:                                           # nobody named a K/V format: the build's default, stepped down while the context does not fit (int8 -> k8v4 -> q4_0)
+        from strata_control import qwen4_family
+        kv, kv_stepped = kv_step_down(b, ctx, vram_gib, ram_gib, kv=kv, unified=unified, ple=p, mtp=mtp, loop=loop, ready=qwen4_family.kv_choices(b, backend))      # a Mac has int8 only: nothing to step to
     mode = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx, vision=False, mtp=mtp, loop=loop, kv=kv, metal=metal)
     need = metal_pool_gib(b, ctx, mtp, kv) if metal else vram_need_gib(b, ctx, False, mtp, loop, kv)
     warnings: list[str] = []
@@ -241,7 +292,7 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx
     if disk_free_gb is not None and disk_free_gb < dl + DISK_MARGIN_GB:
         warnings.append(f"The download is {dl:.1f} GB and the disk has {disk_free_gb:.1f} GB free; free some space first.")
     return {"build": b, "ple": p, "mode": mode, "mode_words": MODE_WORDS[mode], "vram_need_gib": round(need, 2), "ram_need_gib": round(ram_need, 2), "download_gb": round(dl, 2),
-            "files": files, "warnings": warnings, "recommended": rec, "backend": backend}
+            "files": files, "warnings": warnings, "recommended": rec, "backend": backend, "kv": kv, "kv_stepped": kv_stepped}
 
 
 def model_file_of(build: str) -> str:
@@ -252,16 +303,19 @@ def ple_file_of(ple: str) -> str:
     return {"Q4": "Qwen4-35B-A3B-PLE-Q4.gguf", "Q8": "Qwen4-35B-A3B-PLE-Q8_0.gguf"}[ple]
 
 
-def rows(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: int | None = None, backend: str | None = None) -> list[dict]:
-    """One row per build for the menus: {"build", "ple", "mode", "fits", "recommended"}, smallest first.  `backend` "metal": the Mac's .strata tiers (one pool, the PLE table read from the disk)."""
+def rows(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: int | None = None, backend: str | None = None, kv_auto: bool = False) -> list[dict]:
+    """One row per build for the menus: {"build", "ple", "mode", "fits", "recommended"}, smallest first.  `backend` "metal": the Mac's .strata tiers (one pool, the PLE table read from the disk).  `kv_auto`: each row
+    is worked out with the K/V format a start would use (the default, stepped down while the context does not fit: kv_step_down), and says which ("kv")."""
+    from strata_control import qwen4_family
     metal = backend == "metal" and unified
     rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx, backend=backend)
     out = []
     for b in ORDER:
         p = rec["ple"] if b == rec["build"] else ple_for(b, ram_gib, vram_gib, unified=unified, pool_gib=vram_gib if unified else None, ctx=ctx, metal=metal)
-        m = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx, metal=metal)
+        kv = kv_step_down(b, ctx, vram_gib, ram_gib, unified=unified, ple=p, ready=qwen4_family.kv_choices(b, backend))[0] if kv_auto else None
+        m = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx, kv=kv, metal=metal)
         out.append({"build": b, "ple": p, "mode": m, "fits": m != "short", "recommended": b == rec["build"],
-                    "download_gb": round(disk_gb(b, p) + (METAL_STRATA_DISK_EXTRA_GB[b] if metal else 0.0), 2)})
+                    "download_gb": round(disk_gb(b, p) + (METAL_STRATA_DISK_EXTRA_GB[b] if metal else 0.0), 2), **({"kv": kv} if kv_auto else {})})
     return out
 
 

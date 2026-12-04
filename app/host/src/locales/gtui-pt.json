@@ -130,8 +130,9 @@
  "q427": "int8: a mesma qualidade do fp16, leitura do prompt mais rápida.",
  "q428": "k8v4 e q4_0: menos memória com contexto longo.",
  "q429": "fp16: a referência, a que mais usa memória.",
- "q430": "fp8: como o int8, novo, primeiro para NVIDIA.",
+ "q430": "fp8: como o int8, um pouco menos exato; primeiro para NVIDIA.",
  "q431": "Auto liga a camada de rascunho em placas de vídeo de 6 GB ou mais.",
  "q432": "Auto mantém a camada de rascunho desligada nesta placa: ela tem menos de 6 GB ou aqui foi mais lenta.",
- "q433": "Auto liga a camada de rascunho em placas de vídeo de 6 GB ou mais. Ligado a força, Desligado nunca a carrega. O arquivo tem 0,4 GB."
+ "q433": "Auto liga a camada de rascunho em placas de vídeo de 6 GB ou mais. Ligado a força, Desligado nunca a carrega. O arquivo tem 0,4 GB.",
+ "q434": "No Mac, a memória de contexto é int8 (o único formato que o motor do Mac tem)."
 }

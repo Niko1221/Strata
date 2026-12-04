@@ -142,9 +142,9 @@ def model_files(folder: Path, family: str, family_def: dict | None = None) -> li
     return find_shards(folder) or (find_single(folder) if (family_def or {}).get("feed") else [])
 
 
-def _qwen4_metal_plan(folder: Path, build: str, model_name: str, context: int, kv: str | None, log: Path, src: Path, data_dir: Path, ple: str | None, backend: str | None) -> tuple[dict | None, list[str]]:
+def _qwen4_metal_plan(folder: Path, build: str, model_name: str, context: int, kv: str | None, log: Path, src: Path, data_dir: Path, ple: str | None, backend: str | None, loop: str | None = None) -> tuple[dict | None, list[str]]:
     """(config, problems) for a .strata tier on a Mac: the files the Mac install made under <models>/qwen4-35b-a3b/metal/<tier>/ (the converted GGUF, the pack, the neutral profile, the MTP runtime when
-    there is one), the PLE table beside the .strata, the engine arguments of qwen4_family.metal_engine_args, the environment the recipe wants.  No pictures, no Loop (coming)."""
+    there is one), the PLE table beside the .strata, the engine arguments of qwen4_family.metal_engine_args, the environment the recipe wants.  No pictures; Loop only when asked (`loop` "on") and its file is there."""
     from strata_control import qwen4_family
     paths = qwen4_family.metal_paths(folder, build)
     places = [folder, Path(data_dir) / "models" / qwen4_family.FAMILY]
@@ -163,13 +163,16 @@ def _qwen4_metal_plan(folder: Path, build: str, model_name: str, context: int, k
         problems.append(f"the PLE table ({qwen4_family.PLE_FILES['Q4']}) is not beside the model in {folder}")
     if problems:
         return None, problems
-    cfg = {"exe": qwen4_family.exe_reference(build, backend), "args": qwen4_family.metal_engine_args(paths, ple_path, context), "cwd": str(src), "tokenizer": str(tokenizer),
+    loop_path = qwen4_family.find_file(qwen4_family.LOOP_FILE, paths["gguf"], places) if loop == "on" and qwen4_family.loop_ready(build, "metal") else None
+    cfg = {"exe": qwen4_family.exe_reference(build, backend), "args": qwen4_family.metal_engine_args(paths, ple_path, context, False, loop_path, build), "cwd": str(src), "tokenizer": str(tokenizer),
            "model_name": model_name, "arch": qwen4_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080, "drafting": "off", "backend": "metal",
            "env": dict(qwen4_family.METAL_ENV), qwen4_family.EFFORT_CONFIG_KEY: qwen4_family.DEFAULT_EFFORT, "thinking": "off" if qwen4_family.DEFAULT_EFFORT == "off" else "on"}
     if (paths["mtp_rt"] / "dense.bin").is_file() or paths["mtp_gguf"].is_file():                 # the drafter (Auto / On / Off decide at the start; serve adds --mtp <rt>)
         cfg[qwen4_family.MTP_CONFIG_KEY] = str(paths["mtp_rt"])
         cfg[qwen4_family.MTP_MODE_KEY] = qwen4_family.DEFAULT_MTP_MODE
         cfg[qwen4_family.MTP_SPEC_CONFIG_KEY] = int(qwen4_family.METAL_SPEC_ARGS[1])
+    if loop_path is not None:
+        cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
     return cfg, []
 
 
@@ -334,7 +337,7 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
             except OSError:
                 profile = None
         # pictures need the strata-vision program of the engine package, which only setup places in the config (its "vision" section): a re-adopted config starts without them
-        args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack if pack.is_dir() else None, profile=profile, mtp_rt=None, vision=None, ctx=context, vram_gb=vram_gb or None, ram_gb=ram_gb or None)
+        args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack if pack.is_dir() else None, profile=profile, mtp_rt=None, vision=None, ctx=context, kv=kv, backend=backend, vram_gb=vram_gb or None, ram_gb=ram_gb or None)
         cfg = {"exe": qwen4_family.exe_reference(qwen4_family.GGUF_BUILD), "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
                "model_name": model_name, "arch": qwen4_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
                "drafting": "off", qwen4_family.EFFORT_CONFIG_KEY: qwen4_family.DEFAULT_EFFORT, "thinking": "off" if qwen4_family.DEFAULT_EFFORT == "off" else "on"}
@@ -360,7 +363,7 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         build = qwen4_family.build_of_file(native) or (model if model in qwen4_family.MODEL_FILES else qwen4_family.DEFAULT_BUILD)
         folder = native.parent
         if qwen4_family.uses_metal_converter(build, backend):          # a .strata tier on a Mac: the converted GGUF, the pack and the neutral profile setup made beside the files (strata_control/qwen4_family.py METAL_*)
-            return _qwen4_metal_plan(folder, build, model_name, context, kv, log, src, data_dir, ple, backend)
+            return _qwen4_metal_plan(folder, build, model_name, context, kv, log, src, data_dir, ple, backend, loop)
         tag = (pack_name or (qwen4_family.TAG + build)).lower()
         tokenizer = Path(data_dir) / "packs" / tag / "tokenizer"
         if not any((tokenizer / n).is_file() for n in ("vocab.json", "tokenizer.json", "tiktoken.model")):
@@ -376,7 +379,7 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         loop_path = qwen4_family.find_file(qwen4_family.LOOP_FILE, native, places) if loop == "on" and qwen4_family.loop_ready(build, backend) else None          # Loop is off unless asked: its file is only looked for when it is on
         if loop == "on" and qwen4_family.loop_ready(build, backend) and loop_path is None and notes is not None:
             notes.append(f"No {qwen4_family.LOOP_FILE} beside the model: it starts without Loop. `strata launch --loop on` downloads it for a model Strata installed.")
-        args = qwen4_family.engine_args(native, ple=ple_path, vision=vision_path, ctx=context)               # the sidecar and the Loop file are config keys (serve makes their flags at the start)
+        args = qwen4_family.engine_args(native, ple=ple_path, vision=vision_path, ctx=context, kv=kv, backend=backend)             # the sidecar and the Loop file are config keys (serve makes their flags at the start)
         cfg = {"exe": qwen4_family.exe_reference(build), "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
                "model_name": model_name, "arch": qwen4_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
                "drafting": "off", qwen4_family.EFFORT_CONFIG_KEY: qwen4_family.DEFAULT_EFFORT, "thinking": "off" if qwen4_family.DEFAULT_EFFORT == "off" else "on"}

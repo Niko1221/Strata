@@ -331,11 +331,17 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
             q4b = _q4.build_of_model_name(cfg.get("model_name")) or _q4.build_of_file(_q4.model_arg(args))
             if s.context:
                 put("--max-context" if _q4.is_gguf_build(q4b) else "--max-ctx", str(int(s.context)))
+            installed_kv = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--kv"), None)      # what setup wrote (possibly stepped down for the context): kept unless this launch names a format
             while "--kv" in args:
                 at = args.index("--kv")
                 del args[at:at + 2]
-            if _q4.is_gguf_build(q4b):
-                put("--kv", _q4.kv_word(s.kv, q4b, cfg.get("backend"))[0])
+            kv_word = _q4.kv_word(s.kv or installed_kv, q4b, cfg.get("backend"))[0]
+            if not _q4.kv_flag_wanted(cfg.get("backend")):
+                pass                                             # a Mac: the Metal engine stores int8 only and ignores --kv: none in the argv (any old one was removed above)
+            elif _q4.is_gguf_build(q4b):
+                put("--kv", kv_word)
+            elif _q4.strata_kv_args(kv_word, q4b):               # a .strata build: `--kv X` only once the standalone host takes the flag (qwen4_family.KV_READY)
+                put("--kv", _q4.strata_kv_args(kv_word, q4b)[1])
         elif s.context:
             put("--ctx", str(int(s.context)))
         if s.vision in ("off", "no"):

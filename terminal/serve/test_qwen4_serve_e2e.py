@@ -185,9 +185,19 @@ class Serve(unittest.TestCase):
         self.assertEqual(out["choices"][0]["finish_reason"], "stop")
 
     def test_the_start_line_has_only_the_flags_the_engine_takes(self):
-        h = self.run_harness(extra_args=["--mtp", "/nowhere/m.strata", "--vision", "/nowhere/v.strata", "--pool-workers", "4", "--spec", "3"])
+        h = self.run_harness(extra_args=["--mtp", "/nowhere/m.strata", "--vision", "/nowhere/v.strata", "--pool-workers", "4", "--spec", "3", "--kv", "int8"])
         ask(h)                                                         # the mock exits 2 on an unknown flag: it answered, so none went through
         self.assertEqual(len(h.gens()), 1)
+        argv = h.record_path.with_name(h.record_path.name + ".argv").read_text(encoding="utf-8").split()
+        self.assertEqual(argv[argv.index("--kv") + 1], "int8")           # the engine takes --kv (Q4-KV, crash fixed): passed, never dropped; its own default is fp16
+        for flag in ("--mtp", "--vision", "--pool-workers", "--spec"):
+            self.assertNotIn(flag, argv)
+
+    def test_a_kv_word_the_engine_does_not_take_is_the_default(self):
+        h = self.run_harness(extra_args=["--kv", "k8v8"])                # not a format: serve passes int8 (the host exits 2 on the word itself)
+        ask(h)
+        argv = h.record_path.with_name(h.record_path.name + ".argv").read_text(encoding="utf-8").split()
+        self.assertEqual(argv[argv.index("--kv") + 1], "int8")
 
     def test_the_gen_line_keys(self):
         h = self.run_harness(scripts=("</think>ok<|im_end|>", "</think>ok<|im_end|>"))
@@ -259,6 +269,30 @@ class Serve(unittest.TestCase):
                         finish = ch.get("finish_reason") or finish
         self.assertEqual(text, "hello")
         self.assertEqual(finish, "stop")
+
+    def loop_file(self):
+        d = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(d.cleanup)
+        p = Path(d.name) / "Qwen4-35B-A3B-Loop.safetensors"
+        p.write_bytes(b"x")
+        return str(p)
+
+    def test_loop_on_starts_with_the_two_flags_and_a_thinking_off_request_runs_the_stock_pass(self):
+        h = self.run_harness(scripts=("</think>ok<|im_end|>",), cfg_extra={"qwen4_loop": self.loop_file()})
+        ask(h, "hello", reasoning_effort="off")                        # the Loop file bypasses the loop with Effort Off: the server sends loop_passes=1 (loop_direct_t1 by default for a .strata Loop)
+        self.assertIn("loop_passes=1", h.gens()[-1][0])
+        ask(h, "hello", reasoning_effort="high")                       # thinking: the engine's own Loop (no key)
+        self.assertFalse([k for k in h.gens()[-1][0] if k.startswith("loop")], h.gens()[-1][0])
+        ask(h, "hello", reasoning_effort="high", loop_passes=2)        # an explicit request value (the loaded passes) is validated against the engine's INFO and sent
+        self.assertIn("loop_passes=2", h.gens()[-1][0])
+
+    def test_an_engine_older_than_the_loop_or_loop_off_gets_no_loop_keys(self):
+        h = self.run_harness(scripts=("</think>ok<|im_end|>",), cfg_extra={"qwen4_loop": self.loop_file()}, env={"Q4S_MOCK_OLD": "1"})      # INFO says loop=0: the keys would be answered ERR
+        ask(h, "hello", reasoning_effort="off")
+        self.assertFalse([k for k in h.gens()[-1][0] if k.startswith("loop")], h.gens()[-1][0])
+        h2 = self.run_harness(scripts=("</think>ok<|im_end|>",))       # no Loop key in the config: no flags, no keys
+        ask(h2, "hello", reasoning_effort="off")
+        self.assertFalse([k for k in h2.gens()[-1][0] if k.startswith("loop")], h2.gens()[-1][0])
 
     def test_an_err_answers_one_request_and_the_engine_stays_up(self):
         bad_id = ord("~")                                                   # a plain byte of the prompt: the mock answers ERR to a prompt that has it

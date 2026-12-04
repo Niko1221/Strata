@@ -129,8 +129,11 @@ LOOP_HELP = LOOP_WORDS + " It has no effect while Effort is Off."
 #: (which mirrors it once in app/host/server/qwen4.mjs and once in app/host/src/lib/qwen4.ts; the host test parses this dict and pins the three together).  False = "coming": Loop is shown disabled
 #: ("Loop (2 steps) - coming soon"), `--loop on` warns once and behaves as off (no qwen4_loop key, no --loop-adapter / --loop-passes / --loop-coda / --loop-direct-t1 arguments, no Loop file download).
 #: Sources: "strata" = the Compact / Balanced / Ultra .strata builds on the standalone strata-q4-lite host; "gguf" = UD-Q4_K_XL on the qwen4exp engine.  Loop runs ONLY on the qwen4exp engine, so
-#: ("gguf", "cuda") is True (Q4-LOOP is merged: the CUDA Loop of the qwen4exp engine) and so is ("gguf", "metal") (the Metal Loop, #7776 and the dual-coda file); the strata builds and HIP are not done and stay False.
-LOOP_READY = {("strata", "cuda"): False, ("strata", "hip"): False, ("strata", "metal"): False,
+#: ("gguf", "cuda") is True (Q4-LOOP is merged: the CUDA Loop of the qwen4exp engine) and so is ("gguf", "metal") (the Metal Loop, #7776 and the dual-coda file); ("strata", "cuda") is True since
+#: Q4-LOOP's strata-q4-lite --serve Loop (INFO loop=1 loop_passes=2, INT #48: an engine older than that rejects the per-request loop_passes key, so the server sends it only when the INFO says so);
+#: the strata builds on HIP and Metal are not done and stay False.
+# ("strata", "hip"): runtime evidence is the R9700 (RDNA4) only; RDNA2 / RDNA3 / gfx1151 are compile-checked (Q4-HIP, rx6000 / rx7900 / halo / rx9070 builds of strata-q4-lite with q4_loop.cu), see INT-0226.md.
+LOOP_READY = {("strata", "cuda"): True, ("strata", "hip"): True, ("strata", "metal"): True,
               ("gguf", "cuda"): True, ("gguf", "hip"): False, ("gguf", "metal"): True}
 LOOP_COMING_NOTE = "Loop (2 steps) is coming: its engine support is not in this release yet, so it stays off."
 LOOP_COMING_LABEL = "Loop (2 steps) - coming soon"
@@ -161,13 +164,14 @@ def loop_coda(build) -> str:
     return "compact" if str(build or "") == "Compact" else "universal"
 
 
-def loop_engine_args(path, build=None) -> list[str]:
+def loop_engine_args(path, build=None, backend=None) -> list[str]:
     """The engine's arguments with Loop ON (Q4-LOOP's real flags): `--loop-adapter <Loop file> --loop-passes 2 --loop-coda universal|compact`, and `--loop-direct-t1` (the server then runs requests with
     thinking disabled at T=1 by itself; the Loop file has bypass_effort_off = true).  Loop OFF passes nothing at all.  The engine clamps the lookup window itself."""
     if not path:
         return []
-    if loop_source(build) == "strata":                 # the standalone strata-q4-lite engine's own spelling (CORE-API.md): --loop 2 --loop-file PATH
-        return [STRATA_BUILD_FLAGS["loop"], STRATA_LOOP_PASSES, STRATA_BUILD_FLAGS["loop_file"], str(path)]
+    if loop_source(build) == "strata" and str(backend or "").strip().lower() != "metal":   # a .strata tier on a Mac runs `strata` (qwen4exp): the GGUF spelling below, with the tier's coda (compact only for Compact)
+        # the standalone strata-q4-lite engine (cuda / hip): the SAME names as the GGUF engine (--loop-adapter F --loop-passes 2); never --loop-coda (auto: compact on the
+        return [ENGINE_FILE_FLAGS["loop"], str(path), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS)]      # Compact tier, universal otherwise: the engine decides) and never --loop-direct-t1 (the Python server's own option)
     return [ENGINE_FILE_FLAGS["loop"], str(path), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS), ENGINE_LOOP_CODA_FLAG, loop_coda(build), ENGINE_LOOP_DIRECT_FLAG]
 
 
@@ -230,22 +234,23 @@ ENGINE_FLAGS_VERIFIED = True          # ENGINE_FILE_FLAGS is the table of the GG
 #: THE command line of the standalone strata-q4-lite engine, for the SOURCE "strata" (the Compact / Balanced / Ultra .strata builds): Q4-CORE's CORE-API.md section 0 (2026-12-04).  The engine
 #: rejects any flag it does not know with exit 2, so a flag is written ONLY when STRATA_BUILD_FLAG_READY says the engine takes it.  The GGUF build (UD-Q4_K_XL) runs on the qwen4exp engine and
 #: keeps ENGINE_FILE_FLAGS above (--native, --ctx is --max-context there).
-STRATA_BUILD_FLAGS = {"model": "--model", "ple": "--ple-gguf", "ctx": "--max-ctx", "device": "--device", "mtp": "--mtp", "spec": "--spec", "vision": "--vision", "loop": "--loop", "loop_file": "--loop-file"}
+STRATA_BUILD_FLAGS = {"model": "--model", "ple": "--ple-gguf", "ctx": "--max-ctx", "device": "--device", "mtp": "--mtp", "spec": "--spec", "vision": "--vision", "loop": ENGINE_FILE_FLAGS["loop"], "loop_passes": ENGINE_LOOP_STEPS_FLAG}
 #: which flags the strata-q4-lite engine takes today (CORE-API.md section 0): flip each to True when CORE-API.md / `strata-q4-lite --version` says it is there.  mtp (+ --spec K): the MTP worker, ETA
 #: 11:30; vision: after text + Loop; loop: Q4-LOOP's strata spelling `--loop 2 --loop-file PATH`; serve: the engine's `--serve` (SHIP worker), without which a strata build cannot be started by Strata.
-STRATA_BUILD_FLAG_READY = {"model": True, "ple": True, "ctx": True, "device": True, "mtp": False, "vision": False, "loop": False, "serve": True}
+STRATA_BUILD_FLAG_READY = {"model": True, "ple": True, "ctx": True, "device": True, "mtp": False, "vision": False, "loop": True, "serve": True}
 #: what a .strata tier takes on a Mac (Metal): converted at install and run on `strata` (qwen4exp), so the draft layer (`--mtp <rt> --spec 2`) and pictures (Vision.strata converted to the mmproj, the Metal
 #: tower) work today; Loop is coming (LOOP_READY).  ONE table, mirrored in app/host/server/qwen4.mjs and src/lib/qwen4.ts (the host test parses this dict and pins the three).
-STRATA_METAL_READY = {"mtp": True, "vision": True, "loop": False}
+STRATA_METAL_READY = {"mtp": True, "vision": True, "loop": True}
 STRATA_SPEC_ARGS = ["--spec", "4"]            # with --mtp PATH on a strata build (K is the engine's to confirm; only written when STRATA_BUILD_FLAG_READY["mtp"])
-STRATA_LOOP_PASSES = "2"                      # `--loop 2`
-STRATA_LOOP_FLAGS = (STRATA_BUILD_FLAGS["loop"], STRATA_BUILD_FLAGS["loop_file"])
-ALL_LOOP_FLAGS = ENGINE_LOOP_FLAGS + STRATA_LOOP_FLAGS         # every Loop flag of either source: stripped together when Loop is off or not ready
+STRATA_LOOP_ALIASES = ("--loop", "--loop-file")  # the engine's own short spelling (`--loop 2 --loop-file F`): accepted by it, never written by us, but stripped like the rest
+ALL_LOOP_FLAGS = ENGINE_LOOP_FLAGS + STRATA_LOOP_ALIASES        # every Loop flag of either spelling: stripped together when Loop is off or not ready
 #: THE flags of `strata-q4-lite --serve` (SHIP, GATE-Q4-SERVE; any other flag exits 2): {flag: values taken}.  Aliases the engine accepts: --native = --model, --max-context = --max-ctx, --gpu = --device.
 STRATA_SERVE_FLAGS = {"--model": 1, "--native": 1, "--ple-gguf": 1, "--max-ctx": 1, "--max-context": 1, "--device": 1, "--gpu": 1, "--chunk": 1, "--max-tokens": 1, "--eos": 1,
-                      "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1}
+                      "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1, "--loop-adapter": 1, "--loop-passes": 1, "--loop": 1, "--loop-file": 1, "--loop-coda": 1, "--kv": 1}      # the Loop flags: only with a Loop ready for the build (serve strips them otherwise)
+#: `--kv` is in the table for when the host takes it, but passed ONLY when strata_kv_flag_ready() (KV_READY of the "strata" source); before that serve drops it with the usual one line (exit 2 otherwise)
+STRATA_SERVE_GATED = ("--kv",)
 #: flags the engine ACCEPTS AND IGNORES (it prints a stderr note): the launcher's and the GGUF build's spellings of options this engine does not have yet.  Serve leaves them out of the start, quietly.
-STRATA_SERVE_IGNORED = frozenset({"--mtp", "--vision", "--loop", "--loop-file", "--loop-adapter", "--loop-passes", "--loop-coda", "--loop-direct-t1", "--spec", "--spec-min-p", "--conversation-cache-mib",
+STRATA_SERVE_IGNORED = frozenset({"--mtp", "--vision", "--loop-direct-t1", "--spec", "--spec-min-p", "--conversation-cache-mib",
                                   "--ple-io", "--threads", "--batch", "--logits-rows", "--kv-init", "--tail-role-token", "--session-save-reclaim", "--no-mmap", "--ple-ram"})
 #: the GEN keys the engine takes (a request sends nothing else; hold=, logprobs=, image= and the loop keys are answered ERR): serve/server.py StrataEngine.sampling_keys(q4s=True)
 STRATA_GEN_KEYS = ("temperature", "top_p", "top_k", "min_p", "seed", "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "pen_from", "thinking")
@@ -385,12 +390,14 @@ def metal_paths(models_folder, build: str) -> dict:
             "mtp_rt": d / "mtp" / "rt", "hf": d / "hf", "vision_dir": d / "vision", "mmproj": d / "vision" / METAL_VISION_GGUF}
 
 
-def metal_engine_args(paths: dict, ple, ctx=None, vision: bool = False) -> list[str]:
+def metal_engine_args(paths: dict, ple, ctx=None, vision: bool = False, loop=None, build=None) -> list[str]:
     """The engine's arguments of a .strata tier on a Mac: the converted GGUF as trunk and dense half, the pack, the PLE table, the neutral profile, `--spec 2`.  The MTP runtime is NOT here: it is the run
     config's `qwen4_mtp` key (serve adds `--mtp <rt>` at the start, so Auto / On / Off decide).  NEVER a `--kv`: the Metal window keeps the K/V cache in int8 only and ignores the flag (Q4-METAL).
     `vision`: the bare `--vision` (the picture reader itself is the config's "vision" section, metal_vision_section), like the GGUF build and Flash-Next."""
     out = ["--pack", str(paths["pack"]), "--native", str(paths["gguf"]), "--native-dense-gguf", str(paths["gguf"]), "--ple-gguf", str(ple), "--expert-profile", str(paths["profile"]), *METAL_RUN_ARGS,
            *METAL_SPEC_ARGS]
+    if loop:                                                  # Loop (2 steps): `--loop-adapter F --loop-passes 2 --loop-coda compact|universal --loop-direct-t1`; MTP stays on with it on Metal
+        out += loop_engine_args(loop, build, "metal")
     if vision:
         out += ["--vision"]
     if ctx:
@@ -419,39 +426,82 @@ def build_hf_dir(found: dict, hf) -> Path:
 # ---- the K/V cache format (owner 2026-12-04; Q4-KV's measurements on UD-Q4_K_XL, A6000, 36 probes, KL against fp16: int8 0.0070, k8v4 0.0101, q4_0 0.0113; int8 prefill at 32K 3604 tok/s against 2841) ----
 #: ONE table per source: the formats the engine takes for the GGUF build (qwen4exp engine) and for the .strata builds (the standalone strata-q4-lite host allocates fp16 for --max-ctx: no flag).  The
 #: .strata list gains a word when Q4-KV reports a --kv-style flag.  k8v8 is not offered.  The memory per format is qwen4_fit.KV_BYTES_PER_TOKEN.
-KV_CHOICES = {"gguf": ["int8", "fp16", "k8v4", "fp8", "q4_0"], "strata": ["fp16"]}
-KV_DEFAULT = {"gguf": "int8", "strata": "fp16"}
-#: a format the engine does not take yet, per (source, word): offered and written only where True.  fp8 (E4M3, CUDA first) is in Q4-KV's branch only; flip ("gguf", "fp8") when it merges.
-KV_READY = {("gguf", "fp8"): False}
+#: Q4-KV's final data (branch f-0226-q4-kv, tables in phaseA-tests/qwen4/KV-FORMATS.md): every format works on BOTH engines, the GGUF `strata` and the standalone `strata-q4-lite` (.strata builds).  KL against fp16 on
+#: UD-Q4_K_XL: int8 0.0070, fp8 0.0080, k8v4 0.0101, q4_0 0.0113; decode speed is equal, int8 reads the prompt faster on the GGUF engine.  The engines' own default without --kv is fp16, so Strata passes `--kv`.
+KV_CHOICES = {"gguf": ["int8", "fp16", "k8v4", "fp8", "q4_0"], "strata": ["int8", "fp16", "k8v4", "fp8", "q4_0"]}
+KV_DEFAULT = {"gguf": "int8", "strata": "int8"}                 # int8 on every VRAM class, both paths (owner's choice, 2026-12-04): the engines' own default without --kv is fp16, so Strata passes --kv
+#: a format the engine does not take, per (source, word): offered, written and passed only where True.  ONE table, mirrored by the app host (server/qwen4.mjs QWEN4_KV_READY; the host test parses this).
+#: Q4-KV is merged into int-0226 (f-0226-q4-kv 9ac2b10705): `--kv fp16|int8|fp8|k8v4|q4_0` on both engines.  The standalone strata-q4-lite crashed on the four non-fp16 formats on any real prompt (gdn_conv_l2_multi illegal memory
+#: access); the fix is f-0226-q4-kvfix e79432dd9c (INT #50, verified on all five at short and 32K prompts), so every entry is True.  A False entry turns a format off everywhere (choices, default, argv, serve's flag gate): an
+#: engine package from before the fix is switched off the same way (the four "strata" entries).
+KV_READY = {("gguf", "fp16"): True, ("gguf", "int8"): True, ("gguf", "k8v4"): True, ("gguf", "q4_0"): True, ("gguf", "fp8"): True,
+            ("strata", "fp16"): True, ("strata", "int8"): True, ("strata", "k8v4"): True, ("strata", "q4_0"): True, ("strata", "fp8"): True}
 #: a format that only some backends take: {word: backends}
 KV_BACKENDS = {"fp8": ("cuda",)}
+#: a backend whose engine has only some formats, for BOTH sources: the Metal window stores K/V as int8 and nothing else, and `--kv` is ignored there (Q4-METAL).  The panel shows the single value (the select is
+#: disabled), the Terminal offers only int8, and setup, the launcher and serve write and pass no `--kv` on a Mac (kv_flag_wanted).  The memory term is the int8 bytes.
+KV_BACKEND_CHOICES = {"metal": ["int8"]}
+KV_BACKEND_NOTES = {"metal": "On a Mac the context memory is int8 (the only format the Mac engine has)."}
+
+
+def kv_flag_wanted(backend=None) -> bool:
+    """Is `--kv` written and passed for this backend?  Not on a Mac: the Metal engine ignores it, so it stays out of the argv and the config."""
+    return str(backend or "").strip().lower() not in KV_BACKEND_CHOICES
 KV_WORDS = {"int8": "same quality as fp16, faster prompt reading", "k8v4": "less memory for long context", "q4_0": "less memory for long context", "fp16": "the reference, most memory",
-            "fp8": "like int8, new, NVIDIA first"}
+            "fp8": "like int8, slightly less exact; NVIDIA first"}
+#: the K/V format of a start that names none steps down this way (never to fp8, never to fp16) when the chosen context does not fit: qwen4_fit.KV_STEP_ORDER, the one list
+STRATA_KV_FLAG = "--kv"                                          # the standalone host's flag: it takes it once ANY format but fp16 is ready (fp16 is what it allocates without the flag)
+
+
+def kv_ready(build, word) -> bool:
+    """Does the engine of this build's source take this K/V format today (KV_READY)?  A word nobody lists is not ready."""
+    return bool(KV_READY.get((loop_source(build), str(word or "").strip().lower()), False))
 
 
 def kv_choices(build, backend=None) -> list[str]:
     """The K/V formats offered for this build on this backend: the source's list, minus a format whose readiness entry is False and a format this backend does not take (no backend means cuda)."""
     src = loop_source(build)
     be = str(backend or "cuda").lower()
-    return [k for k in KV_CHOICES[src] if KV_READY.get((src, k), True) and be in KV_BACKENDS.get(k, (be,))]
+    if be in KV_BACKEND_CHOICES:                             # a Mac: the Metal engine has int8 and nothing else, whatever the other engines' readiness says
+        return list(KV_BACKEND_CHOICES[be])
+    return [k for k in KV_CHOICES[src] if KV_READY.get((src, k), False) and be in KV_BACKENDS.get(k, (be,))]
 
 
 def kv_default(build) -> str:
-    """The K/V format of a start that names none: int8 for the GGUF build, fp16 for the .strata builds."""
-    return KV_DEFAULT[loop_source(build)]
+    """The K/V format of a start that names none: int8 where the engine takes it (the GGUF build; the .strata builds once KV_READY says so), else fp16 (what the engine allocates without a flag)."""
+    word = KV_DEFAULT[loop_source(build)]
+    return word if kv_ready(build, word) else "fp16"
+
+
+def strata_kv_flag_ready() -> bool:
+    """Does the standalone strata-q4-lite take `--kv` at all?  Only once a format other than fp16 is ready for the .strata builds: before that the host has the flag in no build and rejects it (exit 2)."""
+    return any(KV_READY.get(("strata", k), False) for k in KV_CHOICES["strata"] if k != "fp16")
+
+
+def strata_kv_args(kv, build=None, backend=None) -> list[str]:
+    """`["--kv", X]` for a .strata build's start when the host takes the flag and X is ready for it (an unknown or not-ready word becomes the build's default); [] before then, and on a Mac (the Metal engine
+    ignores the flag: kv_flag_wanted)."""
+    if not strata_kv_flag_ready() or not kv_flag_wanted(backend):
+        return []
+    word = str(kv or "").strip().lower()
+    return [STRATA_KV_FLAG, word if kv_ready(build or DEFAULT_BUILD, word) else kv_default(build or DEFAULT_BUILD)]
 
 
 def kv_word(word, build, backend=None) -> tuple[str, str | None]:
     """(format, note): the person's word when this build takes it, else the build's default with one plain note (None when there is nothing to say: no word, or a word that is fine)."""
     default = kv_default(build)
     w = str(word or "").strip().lower()
+    be = str(backend or "").strip().lower()
+    if be in KV_BACKEND_CHOICES:                             # a Mac: int8 is the only format there is (both sources), said in the one plain line
+        only = KV_BACKEND_CHOICES[be][0]
+        return only, (None if not w or w == only else KV_BACKEND_NOTES[be])
     if not w:
         return default, None
     choices = kv_choices(build, backend)
     if w in choices:
         return w, None
-    if loop_source(build) == "strata":
-        return default, f"--kv {w}: the .strata builds keep the K/V cache in {default} for now, so that is what is used"
+    if w in KV_CHOICES[loop_source(build)]:                  # a format of this source that its engine (or this backend) does not take yet
+        return default, f"--kv {w}: the engine for this build does not take that K/V format yet, so {default} is used"
     return default, f"--kv {w} is not a K/V format of this build (choose {', '.join(choices)}): {default} is used"
 
 
@@ -496,14 +546,15 @@ def kv_resident_args(vram_gb, ram_gb, ctx, *, unified: bool = False, kv: str = "
     return ["--kv-resident", str(int(n))] if n else []
 
 
-def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, vision=None, loop=None, ctx=None, kv=None, spec_k=None, vram_gb=None, ram_gb=None, unified: bool = False) -> list[str]:
+def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, vision=None, loop=None, ctx=None, kv=None, spec_k=None, vram_gb=None, ram_gb=None, unified: bool = False, backend=None) -> list[str]:
     """The engine's arguments of the GGUF build: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4 when the sidecar is on,
-    and --kv-resident N (the elastic KV) when the card and the RAM are given and the context is 64K or more (kv_resident_args)."""
+    and --kv-resident N (the elastic KV) when the card and the RAM are given and the context is 64K or more (kv_resident_args).  `--kv` is left out on a Mac (`backend` "metal": the Metal engine stores int8 only and ignores the flag)."""
     out = (["--pack", str(pack)] if pack else []) + ["--native", str(trunk), "--native-dense-gguf", str(trunk), "--ple-gguf", str(ple_shard)]
     if profile:
         out += ["--expert-profile", str(profile)]
     out += GGUF_RUN_ARGS
-    out += ["--kv", kv if kv in KV_CHOICES["gguf"] else KV_DEFAULT["gguf"]]          # the K/V format (default int8: same quality as fp16, faster prompt reading)
+    if kv_flag_wanted(backend):
+        out += ["--kv", kv if kv_ready(GGUF_BUILD, kv) else kv_default(GGUF_BUILD)]          # the K/V format (default int8: same quality as fp16, faster prompt reading); a format not ready (fp8 for now) becomes the default
     out += loop_engine_args(loop, GGUF_BUILD)             # the GGUF build's coda is universal
     if vision:
         out += ["--vision"]                      # a bare flag: the picture reader is the run config's "vision" section (strata-vision with the mmproj), as for Flash-Next
@@ -586,7 +637,7 @@ def is_qwen4_model_path(path) -> bool:
 
 
 def engine_args(model: str | os.PathLike, *, ple: str | os.PathLike | None = None, mtp: str | os.PathLike | None = None, vision: str | os.PathLike | None = None,
-                loop: str | os.PathLike | None = None, ctx: int | None = None, device: int | None = None) -> list[str]:
+                loop: str | os.PathLike | None = None, ctx: int | None = None, device: int | None = None, kv: str | None = None, backend: str | None = None) -> list[str]:
     """The engine's arguments for a .strata build (Compact / Balanced / Ultra): `--model P --ple-gguf P --max-ctx N` (+ `--device N`), CORE-API.md section 0.  An optional flag the engine does not take
     yet is NOT written (it would exit 2): `loop`, `vision` and `mtp` count only when STRATA_BUILD_FLAG_READY says so.  The MTP sidecar is NOT put here by the launcher: like Ling's, it is kept in the
     run config's `qwen4_mtp` and turned into the engine's flags at the start (mtp_engine_args), so Auto / On / Off can decide."""
@@ -599,8 +650,9 @@ def engine_args(model: str | os.PathLike, *, ple: str | os.PathLike | None = Non
         out += [f["ctx"], str(int(ctx))]
     if device is not None:
         out += [f["device"], str(int(device))]
+    out += strata_kv_args(kv, build_of_file(model), backend)            # `--kv int8` (the engine's own default is fp16): only once the host takes the flag (KV_READY), else nothing
     if loop and ready["loop"]:
-        out += loop_engine_args(loop, build_of_file(model))
+        out += loop_engine_args(loop, build_of_file(model), backend)
     if vision and ready["vision"]:
         out += [f["vision"], str(vision)]
     if mtp and ready["mtp"]:
