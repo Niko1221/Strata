@@ -55,7 +55,8 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
 }  // namespace
 
 struct Q4Engine::Impl {
-    cudaStream_t s = nullptr;
+    cudaStream_t s = nullptr, s2 = nullptr;   // s2: the shared expert runs beside the router and the routed experts
+    cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
     std::unique_ptr<Mixers> mix;
     strata::kernels::PleTable* ple = nullptr;
     PleHash hash;
@@ -91,6 +92,9 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     I.V = c.V;
     I.ple = ple;
     if (!cu_ok(cudaStreamCreateWithFlags(&I.s, cudaStreamNonBlocking), "stream", err)) return false;
+    if (!cu_ok(cudaStreamCreateWithFlags(&I.s2, cudaStreamNonBlocking), "stream 2", err) || !cu_ok(cudaEventCreateWithFlags(&I.ev_fork, cudaEventDisableTiming), "event", err) ||
+        !cu_ok(cudaEventCreateWithFlags(&I.ev_join, cudaEventDisableTiming), "event", err))
+        return false;
     const size_t M = opt.max_tokens, D = c.D, HD = c.hcD();
     bool ok = dalloc(&I.d_ids, M, "ids", err) && dalloc(&I.h, M * HD, "h", err) && dalloc(&I.hn, M * HD, "hn", err) && dalloc(&I.u, M * HD, "u", err) &&
               dalloc(&I.x, M * D, "x", err) && dalloc(&I.y, M * D, "y", err) && dalloc(&I.t, M * c.hc_rank, "t", err) && dalloc(&I.raw, M * c.hc, "raw", err) &&
@@ -142,6 +146,9 @@ void Q4Engine::destroy() {
     if (I.d_ids) { cudaFree(I.d_ids); I.d_ids = nullptr; }
     if (I.ridx) { cudaFree(I.ridx); I.ridx = nullptr; }
     if (I.s) { cudaStreamDestroy(I.s); I.s = nullptr; }
+    if (I.s2) { cudaStreamDestroy(I.s2); I.s2 = nullptr; }
+    if (I.ev_fork) { cudaEventDestroy(I.ev_fork); I.ev_fork = nullptr; }
+    if (I.ev_join) { cudaEventDestroy(I.ev_join); I.ev_join = nullptr; }
     m_ = nullptr;
 }
 
@@ -232,16 +239,22 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     auto f_inject = [&](cudaStream_t st) { gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, st); };
     auto f_moe = [&](int il, cudaStream_t st) {
         const MoeLayer& e = m_->layers[il].moe;
+        L::fwht128(I.x, I.xr, N, D, st);   // x in the FWHT-128 domain: the shared expert's dense weights and the routed experts read it
+        // the shared expert on a second stream (fork / join with events: also inside a captured graph) beside the router and the routed experts
+        const bool two = !opt.profile && I.s2 && !std::getenv("STRATA_Q4_ONE_STREAM");
+        cudaStream_t s2 = two ? I.s2 : st;
+        if (two) { cudaEventRecord(I.ev_fork, st); cudaStreamWaitEvent(s2, I.ev_fork, 0); }
+        L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
+        L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
+        gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
+        L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s2);   // BF16 tensors are plain (unrotated x)
+        if (two) cudaEventRecord(I.ev_join, s2);
         L::gemv_f32(e.gate, c.n_exp, D, I.x, N, I.rlog, st);
         gpu::route_topk(I.rlog, N, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, st);
-        L::fwht128(I.x, I.xr, N, D, st);   // x in the FWHT-128 domain: the shared expert's dense weights and the routed experts read it
-        L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, st);
-        L::fwht128(I.sh_a, I.shr, N, c.I_shared, st);
-        gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, st);
-        L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, st);   // BF16 tensors are plain (unrotated x)
         if (opt.profile) sec("router_shared");
         moe_routed(*m_, I.moe, opt.moe_tc_min_n, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st);
         if (opt.profile) sec("moe_routed");
+        if (two) cudaStreamWaitEvent(st, I.ev_join, 0);
         gpu::moe_merge(I.ye, I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, st);
     };
     auto f_final = [&](cudaStream_t st) {
