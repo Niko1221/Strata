@@ -799,7 +799,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2303,
+     "line": 2318,
      "value": "\"1\""
     }
    ],
@@ -954,7 +954,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2304,
+     "line": 2319,
      "value": "\"copy\""
     }
    ],
@@ -1806,7 +1806,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4601,
+     "line": 4798,
      "value": "\"1\""
     }
    ],
@@ -4782,7 +4782,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4599,
+     "line": 4796,
      "value": "\"1\""
     }
    ],
@@ -5406,7 +5406,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9288
+     "line": 9501
     }
    ],
    "doc_mentions": [
@@ -9122,7 +9122,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4602,
+     "line": 4799,
      "value": "\"1\""
     }
    ],
@@ -10691,7 +10691,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4598,
+     "line": 4795,
      "value": "\"1\""
     }
    ],
@@ -10837,7 +10837,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4598,
+     "line": 4795,
      "value": "\"1\""
     }
    ],
@@ -10943,7 +10943,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4598,
+     "line": 4795,
      "value": "\"1\""
     }
    ],
@@ -11082,7 +11082,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4598,
+     "line": 4795,
      "value": "\"2\""
     }
    ],
@@ -11269,7 +11269,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4602,
+     "line": 4799,
      "value": "\"1\""
     }
    ],
@@ -12636,6 +12636,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GR_DOWN_RPW",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 3964,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "4",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "ba384c8478",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "9f7f0a994a",
+   "last_date": "2026-12-04",
+   "status": "rollback",
+   "owner": "kernels/cuda",
+   "note": "Hyper-connection down kernel (gr_down_q8_fast_kernel), rows per warp. 1 gives four times the blocks of 4 at T=1 on a 170-SM card; per-row arithmetic is the same, so logits and greedy ids are bit-identical (UD-Q4_K_XL and UD-Q6_K_XL, 4 dumps each). RTX 5090 decode: Q4_K_XL 281 to 289, Q6_K_XL 256 to 262, Q8_K_XL 207 to 231 tok/s. STRATA_GR_DOWN_RPW=4 restores the old launch shape.",
+   "retire_after": "",
+   "retired_in": "",
+   "default": "unset = 1 for the single-token read (T=1), 4 for verify windows (T>1); a value of 1, 2 or 4 sets every T; any other value means 4"
+  },
+  {
    "name": "STRATA_GR_DOWN_SLICED",
    "backends": [
     "sycl"
@@ -12722,7 +12756,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4077,
+     "line": 4086,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12956,7 +12990,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4027,
+     "line": 4036,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13029,7 +13063,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 3997,
+     "line": 4006,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13079,7 +13113,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 3995,
+     "line": 4004,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13125,7 +13159,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4002,
+     "line": 4011,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13169,7 +13203,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4007,
+     "line": 4016,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13279,13 +13313,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4405,
+     "line": 4414,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4405,
+     "line": 4414,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -13551,7 +13585,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4306,
+     "line": 4315,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -13623,7 +13657,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4125,
+     "line": 4134,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13746,11 +13780,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "c0120dde42",
+   "first_date": "2026-12-04",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "c0120dde42",
+   "last_date": "2026-12-04",
    "status": "rollback",
    "owner": "q4ud",
    "note": "The decode expert kernels of the native GGUF path (native_gu_fused_kernel for gate/up, native_down_lds_kernel for down) run 512 threads (16 warps) a block instead of 256 for Q4_K / Q5_K / Q6_K / Q8_0 experts of an n_embd 2048 model (Qwen4-35B-A3B's Unsloth GGUFs): the same rows over more warps, the same per-row arithmetic, bit-identical logits. On by default on compute capability 12.0 and 8.9 (decode, RTX 5090 UD-Q4_K_XL +4.6 %, UD-Q6_K_XL +8.4 %; RTX 4090 +1.9 % / +6.1 %), off elsewhere (RTX 3090 not faster); 1 turns it on for any card, 0 off. Models with another n_embd and the IQ formats never take it.",
@@ -14003,13 +14037,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 5318,
+     "line": 5327,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 5338,
+     "line": 5347,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -14048,11 +14082,11 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "4058aa782b",
-   "last_date": "2026-11-17",
+   "last_commit": "9f7f0a994a",
+   "last_date": "2026-12-04",
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "[reviewed] Documented \"Opt-in for measurement on gfx103x\"; refused on gfx11/12. [docs/AMD_HIP.md:519]",
+   "note": "Opt-in for measurement on gfx103x (HIP only); refused on gfx11/12. On CUDA it is a no-op that logs 'off here: the persistent read is HIP-only': its self-check failed on an RTX 5090 and the failed launch left the context so that the server could not start (pinned-memory-exhausted), so the CUDA path is now skipped before any allocation. [docs/AMD_HIP.md:519]",
    "retire_after": "",
    "retired_in": ""
   },
@@ -14343,7 +14377,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4908,
+     "line": 4917,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -37655,7 +37689,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4602,
+     "line": 4799,
      "value": "\"1\""
     }
    ],
@@ -41011,7 +41045,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 13447,
+     "line": 13693,
      "value": "\"1\" if stream else \"0\""
     }
    ],
@@ -41651,7 +41685,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4881,
+     "line": 5078,
      "value": "\"1\""
     }
    ],
@@ -41871,7 +41905,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4601,
+     "line": 4798,
      "value": "\"1\""
     }
    ],
@@ -45241,7 +45275,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9287
+     "line": 9500
     }
    ],
    "doc_mentions": [
@@ -46687,7 +46721,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2301,
+     "line": 2316,
      "value": "\"1\""
     }
    ],
@@ -46841,7 +46875,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2300,
+     "line": 2315,
      "value": "\"1\""
     }
    ],
@@ -46927,7 +46961,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2302,
+     "line": 2317,
      "value": "\"0.0\""
     }
    ],
@@ -49311,7 +49345,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4599,
+     "line": 4796,
      "value": "\"1\""
     }
    ],
@@ -50465,7 +50499,7 @@
    "doc_mentions": [
     "docs/DETAILS.md:294",
     "docs/DETAILS.md:1695",
-    "docs/DOCKER.md:158",
+    "docs/DOCKER.md:159",
     "docs/TERMINAL_LAUNCH.md:81",
     "docs/bench-results/README.md:153",
     "docs/bench-results/2026-10-11-community-rtx3090-5600x-arena-pin-by-need/README.md:1",
@@ -51944,7 +51978,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4603,
+     "line": 4800,
      "value": "\"1\""
     }
    ],
@@ -58481,7 +58515,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4601,
+     "line": 4798,
      "value": "\"1\""
     }
    ],
@@ -58758,7 +58792,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4601,
+     "line": 4798,
      "value": "\"1\""
     }
    ],
@@ -58974,7 +59008,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4603,
+     "line": 4800,
      "value": "\"1\""
     }
    ],
@@ -60076,7 +60110,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4173,
+     "line": 4370,
      "value": "base.get(\"ramKeep\""
     }
    ],
@@ -60534,7 +60568,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 9262,
+     "line": 9475,
      "value": "6"
     },
     {
@@ -60618,7 +60652,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 7712,
+     "line": 7909,
      "value": "frozenset({\"0\""
     }
    ],
@@ -61304,17 +61338,17 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 303,
+     "line": 305,
      "value": "7"
     },
     {
      "file": "terminal/setup.py",
-     "line": 2344,
+     "line": 2359,
      "value": "7"
     },
     {
      "file": "terminal/setup.py",
-     "line": 4882,
+     "line": 5079,
      "value": "\"0\""
     },
     {
@@ -61330,7 +61364,7 @@
     "docs/DETAILS.md:1253",
     "docs/DETAILS.md:1254",
     "docs/DETAILS.md:1726",
-    "docs/DOCKER.md:160",
+    "docs/DOCKER.md:161",
     "docs/LOOPED_ADAPTER.md:66",
     "docs/NVFP4.md:71",
     "docs/NVFP4.md:72",
@@ -62725,7 +62759,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4603,
+     "line": 4800,
      "value": "\"1\""
     }
    ],
@@ -63447,7 +63481,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4083,
+     "line": 4092,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -69488,7 +69522,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 3994,
+     "line": 4003,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -69572,7 +69606,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4602,
+     "line": 4799,
      "value": "\"1\""
     }
    ],
