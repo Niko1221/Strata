@@ -102,6 +102,7 @@ struct Q4Mtp::Impl {
     AttnVerifyBuf vb;
     int K = 2;
     bool use_graphs = true;
+    int head_rows = 0;              // 0: the full vocabulary
     float* Rsel = nullptr;          // [hc*D] the drafter's residual streams of the selected row (input of the next draft step)
     int *d_dr = nullptr, *d_pn = nullptr, *d_pos = nullptr, *d_report = nullptr;
     int* h_report = nullptr;        // pinned
@@ -428,8 +429,14 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
         // final hyper-connection mixer + the target's lm_head on the selected row
         hc_read(fhc, Rsel, 1, false, x);
         L::fwht128(x, xlast, 1, D, s);
-        gemv_dense(tgt->head, xlast, 1, lg, c.V, s);
-        L::argmax_rows(lg, 1, c.V, d_tok_out, s);
+        if (head_rows > 0 && head_rows < c.V && tgt->head.qp && tgt->head.ep) {
+            // draft head over the first head_rows token ids only (the packed S8_K rows are contiguous): the lm_head read is the biggest part of a drafter pass
+            gpu::gemv_s8_split(tgt->head.qp, tgt->head.ep, head_rows, tgt->head.cols, xlast, lg, s);
+            L::argmax_rows(lg, 1, head_rows, d_tok_out, s);
+        } else {
+            gemv_dense(tgt->head, xlast, 1, lg, c.V, s);
+            L::argmax_rows(lg, 1, c.V, d_tok_out, s);
+        }
     }
     return true;
 }
@@ -460,6 +467,7 @@ bool Q4Mtp::step(const float* d_R, const int* toks, int n, int pos0, int* next_t
 
 // ------------------------------------------------------------------------------------------------ graph-based speculative cycle
 void Q4Mtp::set_graphs(bool on) { p_->use_graphs = on; }
+void Q4Mtp::set_head_rows(int n) { p_->head_rows = n; }
 
 bool Q4Mtp::spec_init(int K, std::string& err) {
     Impl& I = *p_;

@@ -60,6 +60,7 @@ public:
     bool spec_prime(int pn, int d1, int* drafts, std::string& err);
     bool spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std::string& err);
     void set_graphs(bool on);
+    void set_head_rows(int n);          // draft over the first n token ids only (0 = all): cheaper lm_head, the target still verifies every token
 
     uint64_t bytes() const;             // device bytes held (weights, experts, scratch, KV)
     std::string report() const;
