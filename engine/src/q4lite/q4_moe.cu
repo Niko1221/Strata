@@ -1383,6 +1383,21 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
 }
 
 void dense_release() {
+#ifdef Q4I8_PROF
+    {
+        unsigned long long h[32];
+        cudaDeviceSynchronize();
+        if (cudaMemcpyFromSymbol(h, g_i8prof, sizeof h) == cudaSuccess) {
+            static const char* nm[8] = {"prologue", "stage wait+sync", "decode", "sync1", "mma", "epilogue", "sync2+store_x", "final"};
+            for (int k = 0; k < 2; ++k) {
+                const unsigned long long* p = h + 16 * k;
+                std::fprintf(stderr, "i8prof %s: %llu blocks, mean block %.0f cycles;", k ? "dense" : "experts", p[8], p[8] ? double(p[9]) / double(p[8]) : 0.0);
+                for (int i = 0; i < 8; ++i) std::fprintf(stderr, " %s %.1f%%", nm[i], p[9] ? 100.0 * double(p[i]) / double(p[9]) : 0.0);
+                std::fprintf(stderr, "\n");
+            }
+        }
+    }
+#endif
     std::lock_guard<std::mutex> lk(g_dw_mu);
     for (auto& kv : dense_map()) {
         grouped_free(kv.second.g);
