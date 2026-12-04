@@ -14,4 +14,7 @@ void b60_make_mtp_q8_cache(const void*,int rows,int cols,unsigned token_mask,int
 const void* b60_cached_mtp_q8_weight(const void*,int rows,int cols,int tokens,int device);
 bool b60_has_mtp_q8_cache(const void*);
 void b60_release_mtp_q8_cache(const void*,int device,void* stream);
+void b60_register_dense_q8_candidate(const void* raw,int rows,int cols,int device);
+void b60_build_dense_q8_caches();
+void b60_release_dense_q8_caches();
 }

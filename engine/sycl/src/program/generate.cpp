@@ -1864,6 +1864,12 @@ int main(int argc, char **argv) try {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+#if defined(_WIN32)
+    if (std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2") == nullptr)
+        _putenv("SYCL_UR_USE_LEVEL_ZERO_V2=1");
+    if (std::getenv("UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS") == nullptr)
+        _putenv("UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS=1");
+#endif
     // `strata --version` / `-V` (also `strata generate --version`): the version and nothing else, before any GPU is touched, as the CUDA
     // and HIP engines have answered it. `strata update` runs it as the engine's smoke test, and the Intel package build runs it with
     // an empty environment.

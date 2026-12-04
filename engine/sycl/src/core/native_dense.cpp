@@ -9,6 +9,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/core/geometry.hpp"
+#include "b60_mtp_q8_cache.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -216,6 +217,7 @@ bool NativeDense::keep_unquantized_ple_key(const std::string& pack_dir, std::set
 }
 
 NativeDense::~NativeDense() {
+    strata::kernels::b60_release_dense_q8_caches();
     for (const void* p : packed_keys_) strata::kernels::native_q8_0_packed_unregister(p);
     if (scratch_) sycl::free(scratch_, dpct::get_in_order_queue());
     for (void *p : weights_)
@@ -466,6 +468,10 @@ bool NativeDense::load(const std::vector<std::string> &shards,
             item.ref->native_data = item.data.get();
             item.ref->native_type = item.type;
             item.ref->native_q8_1 = scratch.get();
+            if (item.type == 8 && !item.packed) {
+                strata::kernels::b60_register_dense_q8_candidate(
+                    item.data.get(), (int) item.ref->ne1, (int) item.ref->ne0, dpct::get_current_device_id());
+            }
             if (item.packed) {
                 strata::kernels::native_q8_0_packed_register(item.data.get(), item.packed.get(), (int) item.ref->ne0,
                                                              (int) item.ref->ne1);

@@ -17,6 +17,7 @@
 #include "strata/sycl_math.hpp"
 #include "strata/sycl_queue.hpp"
 #include "strata/workload_trace.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/iq_dequant_expert.hpp"
 #include "strata/kernels/dp4a.hpp"
@@ -4484,7 +4485,13 @@ inline int lanes_env(const char* name) {
     return n == 4 || n == 8 || n == 16 || n == 32 ? n : kExpertLanes;
 }
 inline int gu_lanes() { static const int v = lanes_env("STRATA_GU_LANES"); return v; }
-inline int down_lanes() { static const int v = lanes_env("STRATA_DOWN_LANES"); return v; }
+inline int down_lanes() {
+    static const int v = [] {
+        if (std::getenv("STRATA_DOWN_LANES")) return lanes_env("STRATA_DOWN_LANES");
+        return strata::core::kCompiledGeometry.n_embd != 2560 ? 16 : kExpertLanes;
+    }();
+    return v;
+}
 bool g_iq2xxs_reuse = [] {
     const char* value = std::getenv("STRATA_SYCL_EXPERT_MULTI16");
     return value && std::atoi(value) != 0;
@@ -4515,7 +4522,14 @@ void launch_gu_packed_fixed(unsigned groups, dpct::queue_ptr s, const unsigned l
 // STRATA_KQ_GU_LANES (opt-in): the lane split of the K-quant / Q8_0 gate/up rows alone (Unsloth's files), default STRATA_GU_LANES.
 // B70, 4-token windows, split on: 16 lanes reads Q4_K/Q5_1 experts at 439 GB/s against 426 at 8; the reduction order differs
 // (other bits), so it stays opt-in.
-inline int kq_gu_lanes() { static const int v = std::getenv("STRATA_KQ_GU_LANES") ? lanes_env("STRATA_KQ_GU_LANES") : gu_lanes(); return v; }
+inline int kq_gu_lanes() {
+    static const int v = [] {
+        if (std::getenv("STRATA_KQ_GU_LANES")) return lanes_env("STRATA_KQ_GU_LANES");
+        if (std::getenv("STRATA_GU_LANES")) return gu_lanes();
+        return strata::core::kCompiledGeometry.n_embd != 2560 ? 16 : gu_lanes();
+    }();
+    return v;
+}
 // Single output row, weight preparation shared across entries; original LN8.
 // GU16 preparation is the already byte-tested IQ2_XXS preparation from R2,
 // with no paired output row and no whole-packet Q8 staging array.

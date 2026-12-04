@@ -2184,10 +2184,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     }
     static const bool b60_decode_pool = [] {
         const char* v = std::getenv("STRATA_PRIVATE_B60_NEXT_POOL");
-        if (v) return v[0] == '1';
-        const char* sp = std::getenv("STRATA_GDN_SPLIT");
-        if (sp && sp[0] == '0') return false;
-        return strata::core::kCompiledGeometry.n_embd != 2560;
+        return v && v[0] == '1';
     }();
     const bool geom_match = (conv_channels == (int) strata::core::kCompiledGeometry.ssm_conv_channels &&
                              h_k == (int) strata::core::kCompiledGeometry.ssm_k_heads &&

@@ -1,4 +1,5 @@
 #include "b60_layout_state.hpp"
+#include "b60_mtp_q8_cache.hpp"
 // src/core/verify.cpp - see include/strata/core/verify.hpp.
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
@@ -995,6 +996,7 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
     std::fprintf(stderr, "strata verify: window up to %d tokens, %.1f MiB of device buffers%s\n", max_t,
                  (double) count.used / 1048576.0,
                  all_resident_ ? " (100% VRAM resident: zero-doorbell graph)" : "");
+    strata::kernels::b60_build_dense_q8_caches();
     return true;
 }
 catch (sycl::exception const &exc) {

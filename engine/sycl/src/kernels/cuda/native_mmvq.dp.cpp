@@ -2225,7 +2225,7 @@ void launch_wide32(const void* weights, const void* x_q8_1, float* y, int n_in, 
         }
 #define STRATA_W32R(RP) if (rpw == RP) { \
             const unsigned b = unsigned((std::size_t(n_out) + WARPS * RP - 1) / (WARPS * RP)); \
-            if constexpr (NCOLS >= 4) { \
+            if (mmvq_large_grf(s)) { \
                 strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_wide32_rpw_grf256, F, dpct_kernel_scalar<NCOLS>, dpct_kernel_scalar<RP>>>( \
                     sycl::nd_range<3>(sycl::range(1, 1, b) * sycl::range(1, WARPS, WARP), sycl::range(1, WARPS, WARP)), \
                     sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>}, \
