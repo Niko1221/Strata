@@ -74,6 +74,13 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
         return false;
     }
     if (!s0.empty()) {
+        // A 16 KiB-layout Section 0 (Ling-3.2-Air) is the manifest's zstd frame followed by a skippable alignment frame
+        // (magic 0x184D2A50..5F) that pads it to the page.  Decode only the first frame: the trailing one carries no data and
+        // a zstd build that does not step over skippable frames in ZSTD_decompress would fail on it.  A buffer that is not a
+        // zstd frame at all keeps the old path (and its error message).
+        size_t first_frame = ZSTD_findFrameCompressedSize(s0.data(), s0.size());
+        if (ZSTD_isError(first_frame) || first_frame == 0 || first_frame > s0.size()) first_frame = s0.size();
+        s0.resize(first_frame);
         unsigned long long const rsize = ZSTD_getFrameContentSize(s0.data(), s0.size());
         if (rsize == ZSTD_CONTENTSIZE_ERROR) {
             err = "Section 0 manifest is not valid ZSTD";

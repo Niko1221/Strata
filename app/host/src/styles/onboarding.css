@@ -179,29 +179,9 @@
 
 .onboard-loading{padding:48px 32px;text-align:center;color:var(--st-ink-muted)}
 
-.native-resource-choice{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:16px}.native-resource-choice>button{border:1px solid var(--st-line);border-radius:12px;background:var(--st-surface);padding:14px;display:flex;align-items:center;gap:9px;cursor:pointer;text-align:left}.native-resource-choice>button[data-selected=true]{background:var(--st-accent-tint);border-color:var(--st-accent)}.native-resource-choice span{flex:1}.native-resource-choice strong{font-size:12px;display:block}.native-resource-choice small{font-size:10px;color:var(--st-ink-muted);display:block;margin-top:5px}.native-resource-choice .st-icon{color:var(--st-accent-text)}.storage-native-directory{margin-top:16px;padding-top:12px;border-top:1px solid var(--st-line-soft)}
 @media(max-height:800px) and (min-width:701px){.onboard-header{height:52px}.onboard-stepper{padding-bottom:14px}.onboard-art{height:180px}.onboard-welcome-copy{padding:18px 32px}.onboard-welcome-copy h1{font-size:40px;margin:10px 0}.onboard-welcome-copy>p{font-size:14px;line-height:1.5}.onboard-benefits{margin-top:16px}.onboard-footer{padding:16px 32px}.onboard-footer--welcome{padding:18px 32px}.onboard-stage-heading{padding:20px 32px 18px}.onboard-stage-heading h1{font-size:30px}.onboard-versions>button{min-height:105px;padding:16px 18px}.onboard-download .onboard-art{height:240px}.onboard-resource-options>button{padding:15px}.onboard-resource-option-top{margin-bottom:9px}.onboard-resource-options p{margin:6px 0 9px}.onboard-resource-honesty{margin:10px 0}.onboard-calibration{padding:11px 15px}.onboard-tune-stage{padding-bottom:18px}}
-@media(max-width:700px){.native-resource-choice{grid-template-columns:1fr}}
-
 .onboard-folder-shortcuts{display:flex;gap:6px;margin-top:12px}
 @media(max-height:800px) and (min-width:701px){.onboard-calibration{padding-block:9px}}
-
-/* The first conversation puts the welcome and the real composer in one place. */
-.first-chat-start{width:100%;max-width:640px;margin:0 auto 30px;padding:0 16px;text-align:center}
-.first-chat-mark{position:relative;display:grid;place-items:center;width:80px;height:80px;border:1px solid var(--st-line);border-radius:24px;background:var(--st-accent-tint);box-shadow:var(--st-sh-card);margin:0 auto 28px;isolation:isolate}
-.first-chat-status{position:absolute;right:-4px;bottom:-4px;display:grid;place-items:center;width:21px;height:21px;background:var(--st-accent);color:var(--st-ink);border:3px solid var(--st-bg);border-radius:50%}
-.first-chat-start h2{font-size:var(--st-fs-display);font-weight:800;line-height:1.1;letter-spacing:-.02em;margin:0 0 14px}
-.first-chat-start>p{font-size:16px;line-height:1.6;color:var(--st-ink-muted);margin:0}
-.chatcol:has(.first-chat-start){justify-content:center;overflow:auto;padding:32px 0 clamp(40px,8vh,80px)}
-.chatcol:has(.first-chat-start)>.main__body.chat{flex:0 0 auto;overflow:visible;padding:0}
-.chatcol:has(.first-chat-start) .chat__inner{padding:0 28px}
-.chatcol:has(.first-chat-start) .composer{padding:0 28px;border:0;background:transparent;backdrop-filter:none;-webkit-backdrop-filter:none}
-.chatcol:has(.first-chat-start) .composer__inner{max-width:740px}
-.chatcol:has(.first-chat-start) .st-composer{background:var(--st-surface);border-color:var(--st-line);border-radius:20px}
-.chatcol:has(.first-chat-start) .st-composer:focus-within{border-color:var(--st-accent)}
-.chatcol:has(.first-chat-start) .st-composer textarea{min-height:70px;font-size:16px}
-@media(max-width:650px){.first-chat-mark{width:68px;height:68px;margin-bottom:22px}.first-chat-start{margin-bottom:26px}.first-chat-start h2{font-size:var(--st-fs-stat);letter-spacing:-.015em}.first-chat-start>p{font-size:14px}.chatcol:has(.first-chat-start){padding:24px 0 48px}.chatcol:has(.first-chat-start) .chat__inner,.chatcol:has(.first-chat-start) .composer{padding-inline:16px}}
-@media(max-height:650px){.chatcol:has(.first-chat-start){justify-content:flex-start;padding:28px 0}.first-chat-mark{width:56px;height:56px;margin-bottom:18px}.first-chat-start h2{font-size:var(--st-fs-stat)}.first-chat-start{margin-bottom:20px}}
 
 .onboard-load-vision{margin:12px 0;padding:14px;border:1px solid var(--st-line);border-radius:12px;background:var(--st-surface-2)}
 .onboard-engine-connect{display:grid;justify-items:start;gap:14px}
@@ -250,21 +230,8 @@
 /* ---- QA 2026-10-18: more versions, download parts ---- */
 .onboard-more-versions { margin-top: 12px; }
 .onboard-more-versions .version-trigger { background: var(--st-surface); }
-.native-parts { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: var(--st-fs-sm); }
-.native-parts li { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; border-top: 1px solid var(--st-line-soft); }
-.native-parts li[data-state="done"] > span::before { content: "\2713\00a0"; color: var(--st-accent-text); }
-.native-parts li[data-state="downloading"] > span { font-weight: 700; }
-.engine-warning { display: flex; gap: 10px; align-items: flex-start; margin: 12px 0; padding: 12px 14px; border-radius: var(--st-r-md); background: var(--st-warn-tint); color: var(--st-warn-text); font-size: var(--st-fs-sm); }
-.engine-warning p { margin: 0; }
-.engine-warning svg { flex: none; margin-top: 1px; }
-.engine-warning small { display: block; margin-top: 4px; }
 .onboard-language{margin-left:auto;min-width:132px}
 .guided-onboarding[data-step="1"] .onboard-language{position:relative;z-index:1}
 @media(max-width:700px){.guided-onboarding[data-step="1"] .onboard-header{justify-content:space-between}.guided-onboarding[data-step="1"] .onboard-header>.brand{position:static;transform:none}.onboard-language{min-width:120px}}
-.engine-update { align-items: center; }
-.engine-update > div { flex: 1; }
-
-/* The progress bar under the words in the engine update dialog. */
-.engine-update-progress { margin-top: 12px; }
 /* the bar and its figures belong together, above the part rows (the figures used to sit under the last row, the Engine) */
 .onboard-progress-meta+.native-parts{margin-top:12px}

@@ -20,7 +20,7 @@ import { FirstRunLanguage } from './FirstRunLanguage';
 import { DownloadParts } from './DownloadParts';
 import { EngineWarning } from './EngineWarning';
 import { OTHER_NOTE, PICK_NOTE, cardRoomGb, recommendedVersions } from '../lib/native-fit';
-import { nativeCatalogModels, catalogVersionLabel, startingChoice, HY4_FAMILY, INKLING_FAMILY } from '../lib/native-catalog';
+import { nativeCatalogModels, catalogVersionLabel, isInklingPrimary, startingChoice, INKLING_FAMILY, ORNITH_FAMILY, isNativeStrataFamily } from '../lib/native-catalog';
 type Choices = NonNullable<NonNullable<SetupState['choices']>['onboarding']>;
 function radioKeys(event: KeyboardEvent<HTMLDivElement>) { if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key))
     return; event.preventDefault(); const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role=radio]')); const current = items.indexOf(event.target as HTMLButtonElement); const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (current + (['ArrowLeft', 'ArrowUp'].includes(event.key) ? -1 : 1) + items.length) % items.length; items[next]?.focus(); items[next]?.click(); }
@@ -57,7 +57,7 @@ export function GuidedSetup() {
     const [pending, setPending] = useState(false), [checkingPlan, setCheckingPlan] = useState(false), [error, setError] = useState(''), [calibrate, setCalibrate] = useState(saved?.calibrate ?? true);
     const writes = useRef(Promise.resolve()), leaving = useRef(false), saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null), titleRef = useRef<HTMLHeadingElement>(null);
     const selectedFamily = families.find(f => f.family === family || f.sizes.some(size => size.sourceFamily === family)) ?? families[0];
-    const isHy4Selected = selectedFamily?.family === HY4_FAMILY || selectedFamily?.family === INKLING_FAMILY;
+    const isHy4Selected = isNativeStrataFamily(selectedFamily?.family);
     const version = selectedFamily?.sizes.find(s => s.id === size) ?? selectedFamily?.sizes[0];
     const installed = native?.installed?.models.find(m => m.model === version?.id);
     const contextList = native?.catalog?.contexts ?? [131072];
@@ -205,9 +205,16 @@ export function GuidedSetup() {
     const recommendedRows = recommendedVersions(selectedFamily?.sizes ?? [], native?.catalog?.recommendation);
     const recommendedCards = recommendedRows.map(x => x.v);
     const pickNote = (v: { id: string }) => recommendedRows.find(x => x.v.id === v.id && [PICK_NOTE, OTHER_NOTE].includes(x.r.note))?.r.note ?? '';
-    // The recommended four first, then a list with every other version (the Models page's version list); a family without a recommended set shows them all.
-    const cards = recommendedCards.length ? recommendedCards : selectedFamily?.sizes ?? [];
-    const others = recommendedCards.length ? (selectedFamily?.sizes ?? []).filter(v => !recommendedCards.includes(v)) : [];
+    // The primary choices as cards first, then a More versions dropdown with the rest.
+    const familySizes = selectedFamily?.sizes ?? [];
+    const cards = recommendedCards.length
+        ? recommendedCards
+        : selectedFamily?.family === INKLING_FAMILY
+            ? familySizes.filter(v => !v.custom && isInklingPrimary(v.model))
+            : selectedFamily?.family === 'qwen3.6'
+                ? familySizes.filter(v => !v.custom && v.sourceFamily !== ORNITH_FAMILY)
+                : familySizes;
+    const others = familySizes.filter(v => !cards.includes(v));
     /* A1: what is already on this computer, asked on the "Your model" step with the same plan the Prepare step reads (a look at the files' sizes, nothing is hashed or fetched), for the
        selected version and for each card, one after the other, so a version whose files are here says so on its card instead of showing a download size. Never blocks Continue;
        an error leaves that card as it was. */

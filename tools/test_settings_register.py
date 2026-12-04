@@ -72,5 +72,43 @@ class SettingsRegister(unittest.TestCase):
         self.assertGreater(len(self.engine), 900)
 
 
+class LaunchSettings(unittest.TestCase):
+    """The hand-kept launch_settings of a model family (Ling-3.2-Air): every flag and Python-side variable the family adds is in the register, and each is still defined where it says."""
+
+    def test_entries_are_whole_and_still_defined(self):
+        self.assertEqual(sr.launch_setting_problems(), [])
+
+    def test_ling_options_are_all_there(self):
+        names = {e["name"] for e in sr.launch_settings() if e.get("family") == "ling-3.2-air"}
+        for want in ("--thinking on|off", "--tier auto|A|B|C", "--vram-budget-gib N", "--ram-budget-gib N", "--turbo-ssd", "--cpu-coexec N", "--mtp auto/on/off", "--map-experts",
+                     "STRATA_LING32_SOURCE", "STRATA_LING32_SHOW"):
+            self.assertIn(want, names)
+        self.assertFalse([n for n in names if "dfly" in n.lower()])                       # no DFly for Ling
+
+    def test_every_ling_flag_of_the_launcher_is_registered(self):
+        import re
+        cmd = (sr.ROOT / "terminal" / "strata_cli" / "launch" / "cmd.py").read_text(encoding="utf-8")
+        flags = set(re.findall(r'add_argument\("(--[a-z0-9-]+)"', cmd))
+        text = " ".join(e["name"] for e in sr.launch_settings())
+        for flag in ("--thinking", "--tier", "--vram-budget-gib", "--ram-budget-gib", "--turbo-ssd", "--cpu-coexec"):
+            self.assertIn(flag, flags)
+            self.assertIn(flag, text)
+
+    def test_a_dead_entry_is_caught(self):
+        bad = sr.launch_setting_problems([{"name": "--gone", "kind": "launcher-flag", "family": "x", "status": "opt-in", "note": "n", "where": {"terminal/setup.py": "--no-such-flag-anywhere"}}])
+        self.assertEqual(len(bad), 1)
+        self.assertIn("does not contain", bad[0])
+        self.assertTrue(sr.launch_setting_problems([{"name": "x"}]))
+
+    def test_the_scan_keeps_them(self):
+        doc = sr.build(with_git=False)
+        self.assertEqual(doc[sr.LAUNCH_KEY], sr.launch_settings())
+
+    def test_the_page_names_the_ling_options(self):
+        page = sr.render_page(_register())
+        self.assertIn("## Ling-3.2-Air options", page)
+        self.assertIn("--turbo-ssd", page)
+
+
 if __name__ == "__main__":
     unittest.main()

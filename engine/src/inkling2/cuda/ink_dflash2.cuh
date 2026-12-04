@@ -576,8 +576,7 @@ struct InkDFlash2 {
         bool room = true;
         if (s >= 1) {
             size_t vf = 0, vt = 0;
-            const size_t margin = (s >= 8) ? (1024ull << 20) : (128ull << 20);
-            room = ink_cuda_mem_info(&vf, &vt) == cudaSuccess && vf > 2 * one + margin;
+            room = ink_cuda_mem_info(&vf, &vt) == cudaSuccess && ink2::df2_ring_room(vf, one, s);   // > 2 rings + 128 MiB (slots 1..7) or + 1 GiB (8 and up): ink_df2_budget.h
         }
         if (!room || cudaMalloc(&k, one) != cudaSuccess || cudaMalloc(&v, one) != cudaSuccess) {
             (void)cudaGetLastError();

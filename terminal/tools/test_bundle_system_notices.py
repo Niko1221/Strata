@@ -72,7 +72,7 @@ class BundledSystemLibraries(unittest.TestCase):
     def test_every_package_in_the_source_dockerfile_packs_the_notices(self):
         text = (PACK.parent / "docker" / "Dockerfile.src").read_text(encoding="utf-8")
         calls = [s for s in re.split(r";\s*\\?\n|;", text.replace("\\\n", " ")) if "package_engine.py --src" in s]
-        self.assertEqual(len(calls), 3, "the engine, Hy4 and Inkling packages")
+        self.assertEqual(len(calls), 4, "the engine, Hy4, Inkling and Ling-3.2-Air packages")
         for call in calls:
             with self.subTest(call=call.strip()[:90]):
                 self.assertIn("--include 'licenses/*'", call)
@@ -117,8 +117,13 @@ class VendorNotices(unittest.TestCase):
             self.assertTrue(notice.startswith("Intel oneAPI runtime libraries"))
             self.assertIn("libiomp5.so <- " + str(iomp), notice)
             self.assertNotIn("libstdc++", notice)
-            self.assertEqual((out / "licenses" / "intel-oneapi-license.txt").read_text(encoding="utf-8"), "INTEL LICENSE TEXT\n")
-            self.assertEqual((out / "licenses" / "intel-oneapi-third-party-programs.txt").read_text(encoding="utf-8"), "THIRD PARTY TEXT\n")
+            # the licence texts are the CHECKED-IN set of tools/packaging/notices/intel-oneapi/<platform>/ (never the build machine's: a package must not depend on it), byte for byte
+            import lib_notices
+            texts = lib_notices.intel_license_files("linux")
+            self.assertTrue(texts)
+            for src in texts:
+                self.assertEqual((out / "licenses" / src.name).read_bytes(), src.read_bytes(), src.name)
+            self.assertFalse((out / "licenses" / "intel-oneapi-license.txt").exists())              # the installation's own licence files are no longer copied
 
     def test_add_notices_writes_licenses_for_a_staging_folder(self):
         import tempfile
@@ -133,7 +138,7 @@ class VendorNotices(unittest.TestCase):
             (root / "licensing" / "2026.1" / "license.txt").write_text("L\n", encoding="utf-8")
             wrote = add_notices.add(stage, [str(root)])
             self.assertIn("licenses/intel-oneapi.txt", wrote)
-            self.assertIn("licenses/intel-oneapi-license.txt", wrote)
+            self.assertIn("licenses/intel-oneapi-license.htm", wrote)                                # a checked-in oneAPI licence text (tools/packaging/notices/intel-oneapi/)
             self.assertIn("licenses/microsoft-vc-runtime.txt", wrote)
             text = (stage / "licenses" / "intel-oneapi.txt").read_text(encoding="utf-8")
             self.assertIn("libiomp5.so", text)

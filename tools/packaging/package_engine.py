@@ -40,6 +40,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import binary_deps  # noqa: E402
+import lib_notices  # noqa: E402
+import elf_check  # noqa: E402
 from strata_control import engine_component as ec, shape_engine  # noqa: E402
 from strata_control.components import BACKEND_MATRIX, host_platform  # noqa: E402
 
@@ -176,9 +178,10 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
         raise SystemExit(f"unknown backend {backend!r}")
     if backend != "cpu" and not archs:
         raise SystemExit(f"a {backend} package needs at least one --arch (sm_86, gfx1201, ...)")
-    if backend == "cuda" and variant == "cuda12" and not any(a in ("sm_60", "sm_61", "sm_70") for a in archs):
+    if backend == "cuda" and variant == "cuda12" and shape != shape_engine.LING32_SHAPE and not any(a in ("sm_60", "sm_61", "sm_70") for a in archs):
         # #3503: the cuda12 package is what the feed and docs/DOCKER.md offer to GTX 10 / P100 / V100; one built for
         # sm_75 and up starts a restart loop on those cards ("this PC's GPU is sm_60")
+        # (not for the Ling-3.2-Air engine: it is built for Turing (sm_75) and newer, so its CUDA 12 package has no Pascal / Volta card to restart-loop on)
         raise SystemExit("refusing to package the cuda12 engine without sm_60, sm_61 or sm_70: it is the Pascal and Volta build "
                          "(CUDA 12.9, -DSTRATA_EXPERIMENTAL_SM60=ON, --arch sm_60 --arch sm_61 --arch sm_70 ...; see packaging/build_cuda_linux.sh)")
     if backend == "hip" and shape not in shape_engine.CUSTOM_SHAPES:         # custom shape runners (Hy4-Flash, Inkling-2-Mini) carry their own kernels (no hipBLASLt)
@@ -209,6 +212,12 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
             files.append({"path": rel, "sha256": sha256(destination), "bytes": destination.stat().st_size})
         files += _bundle_missing_libraries(staging, target, [f["path"] for f in files], search or [], allow_libs or [])
         files += _vc_runtime_notice(staging, target, files)
+        files += lib_notices.ensure(staging, files, entrypoint, backend)       # every bundled library has its licence text in licenses/ (or the packaging stops); the static-code notice goes in every package
+        if target.startswith("linux"):                                  # every ELF looks for its libraries beside itself (), never in a folder of the build machine
+            bad = _build_machine_runpaths(staging, files)
+            if bad:
+                raise SystemExit("refusing to package: a program or library looks for libraries in a folder of the build machine (RUNPATH / RPATH), so a PC without them would not start it:\n  "
+                                 + "\n  ".join(bad) + "\nBuild with -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN' (see tools/packaging/elf_check.py).")
         if target.startswith("macos"):
             _refuse_too_new_for_mac(staging)
         component_id = shape_engine.component_id(shape) if shape else ec.COMPONENT_ID     # the engine of a model shape is its own component (strata_control/shape_engine.py)
@@ -284,6 +293,21 @@ def _bundle_missing_libraries(staging: Path, target: str, rels: list[str], searc
 
 
 VC_RUNTIME_DLLS = ("vcomp140*.dll", "vcruntime140*.dll", "msvcp140*.dll", "concrt140*.dll", "vcamp140*.dll", "vccorlib140*.dll")
+
+
+def _build_machine_runpaths(staging: Path, files: list[dict]) -> list[str]:
+    """One line per RUNPATH / RPATH entry of an ELF file of the package that is not $ORIGIN based (tools/packaging/elf_check.py)."""
+    out = []
+    for f in files:
+        if f["bytes"] < 64:
+            continue
+        try:
+            data = (staging / f["path"]).read_bytes()
+        except OSError:
+            continue
+        if elf_check.is_elf(data):
+            out += [f"{f['path']}: {entry}" for entry in elf_check.bad_entries(data)]
+    return out
 
 
 def _vc_runtime_notice(staging: Path, target: str, files: list[dict]) -> list[dict]:
