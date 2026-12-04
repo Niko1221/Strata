@@ -418,7 +418,7 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
                               int64_t n_q, void* stream) {
     if (n_q <= 0) return true;
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
-        !pools.page_table || pools.k_q == nullptr || pools.v_q == nullptr || pools.k_q4 != nullptr ||
+        !pools.page_table || pools.fp8 || pools.k_q == nullptr || pools.v_q == nullptr || pools.k_q4 != nullptr ||
         pools.v_q4 != nullptr || !pools.k_scale || !pools.v_scale)
         return false;
     const cudaStream_t st = (cudaStream_t) stream;
