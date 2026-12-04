@@ -35,6 +35,9 @@ real=""; for a in $(echo "$archs" | tr ';,' '  '); do real="$real;${a}-real"; do
 last=$(echo "$archs" | tr ';,' '  ' | awk '{print $NF}')
 cd "$repo"
 . "$repo/tools/packaging/shape_build.sh"; shape_setup "$repo"
+# a shape package carries no RUNPATH of this machine (packaging/elf_check.py refuses it): the libraries are found beside the program
+shape_rpath=""
+[ -n "${SHAPE:-}" ] && shape_rpath='-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF -DCMAKE_INSTALL_RPATH=$ORIGIN'
 . "$repo/tools/packaging/symbols_build.sh"
 # STRATA_CMAKE_EXTRA: more configure arguments for the engine build, e.g. the model shape of a new family:
 #   STRATA_CMAKE_EXTRA="-DSTRATA_GEOMETRY_FILE=/abs/path/geometry.hpp"   (or -DSTRATA_GEOMETRY=<name>)
@@ -42,12 +45,24 @@ cd "$repo"
 cmake -G Ninja -S engine -B "$build" -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF \
     -DSTRATA_EXPERIMENTAL_SM60=$sm60 -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_Q6K_EXPERTS=ON \
     -DSTRATA_BUILD_HY4_FLASH=ON \
-    "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual" ${STRATA_CMAKE_EXTRA:-} $shape_cmake $sym_cmake
+    "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual" ${STRATA_CMAKE_EXTRA:-} $shape_cmake $shape_rpath $sym_cmake
 # (llama.cpp's MMQ and strata_kq left the tree in 0.2.16; MMQ comparison builds come from the v0.2.15 tag)
 . "$repo/tools/packaging/engine_targets.sh"
 targets=$(engine_targets cmake "$build")
 # shellcheck disable=SC2086
 cmake --build "$build" --target $targets -j "$(nproc)"
+
+# SHAPE=q4_lite: the package carries TWO programs, `strata` (the GGUF engine built above) and `strata-q4-lite` (the standalone host of the
+# owner's .strata files, engine/src/q4lite: its own CMake project, the main engine CMake does not build it).  Its arch lists are Q4-CORE's.
+q4lite_bin=""
+if [ "${SHAPE:-}" = q4_lite ] && [ -f engine/src/q4lite/CMakeLists.txt ]; then
+  case "$variant" in cuda12) q4a="60;61;70;75;80;86;89" ;; *) q4a="75;86;89;120" ;; esac
+  q4build=${Q4LITE_BUILD:-$repo/build-q4lite-$variant}
+  # shellcheck disable=SC2086
+  cmake -G Ninja -S engine/src/q4lite -B "$q4build" -DCMAKE_BUILD_TYPE=Release "-DQ4LITE_CUDA_ARCH=$q4a" -DQ4LITE_VENDORED_ZSTD=ON $shape_rpath
+  cmake --build "$q4build" --target strata-q4-lite -j "$(nproc)"
+  q4lite_bin="$q4build/strata-q4-lite"
+fi
 
 # The picture reader is built for the SAME architectures as the engine (#3669: a reader reused from an older build had no sm_60, and on
 # a Pascal card the engine ran while the reader died with "device kernel image is invalid"). BUILD_VISION=0 ships a text-only package.
@@ -63,6 +78,7 @@ ver=$(sed -n 's/^[[:space:]]*project([^)]*VERSION[[:space:]]*\([0-9][0-9.]*\).*/
 stage=$(mktemp -d "${TMPDIR:-/tmp}/strata-engine-stage.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 cp "$build/strata" "$stage/"
+[ -n "$q4lite_bin" ] && cp "$q4lite_bin" "$stage/strata-q4-lite"
 [ -f "$build/libstrata_kq.so" ] && cp "$build/libstrata_kq.so" "$stage/"
 vision_json=""
 if [ -f "$vision_dir/bin/strata-vision" ]; then
@@ -74,11 +90,17 @@ echo "{\"version\": \"$ver\", \"source\": \"tools/packaging/build_cuda_linux.sh\
 symbols_keep elf "$repo" "$(if [ -n "${SHAPE:-}" ]; then echo "strata-$(echo "$SHAPE" | tr _ -)"; else echo strata-engine; fi)-$ver-linux-x86_64-cuda-$variant" "$stage/strata" $( [ -f "$stage/strata-vision" ] && echo "$stage/strata-vision" )
 "$py" tools/packaging/collect_libs.py --binary "$build/strata" --search "${CUDA_HOME:-/usr/local/cuda}/lib64" --out "$stage" --also 'libcublasLt.so*'
 shape_check env LD_LIBRARY_PATH="$stage" "$stage/strata"
+if [ -n "$q4lite_bin" ]; then      # the second program: its libraries beside it too, and its own version check
+  "$py" tools/packaging/collect_libs.py --binary "$q4lite_bin" --search "${CUDA_HOME:-/usr/local/cuda}/lib64" --out "$stage"
+  said=$(env LD_LIBRARY_PATH="$stage" "$stage/strata-q4-lite" --version | head -n 1)
+  [ "$said" = "strata-q4-lite $ver" ] || { echo "build_cuda_linux.sh: strata-q4-lite --version says '$said', not 'strata-q4-lite $ver'" >&2; exit 1; }
+  echo "build_cuda_linux.sh: $said"
+fi
 arch_args=""; for a in $(echo "$archs" | tr ';,' '  '); do arch_args="$arch_args --arch sm_$a"; done
 mkdir -p "$out"
 # shellcheck disable=SC2086
 "$py" tools/packaging/package_engine.py --src "$stage" --backend cuda --version "$ver" --out "$out" $arch_args --arch "compute_$last" \
     --min-driver nvidia=$mindriver --variant "$variant" --platform linux-x86_64 --build-id "release-${ver}-${variant}-${cudafull}" \
-    --include SYSTEM-LIBS.txt --include 'libstrata_kq*' --include 'licenses/*' $shape_pkg
+    --include SYSTEM-LIBS.txt --include 'libstrata_kq*' --include 'licenses/*' $shape_pkg $( [ -n "$q4lite_bin" ] && echo "--include strata-q4-lite" )
 for d in "$out"/*/; do "$py" tools/packaging/package_engine.py --verify "$d"; "$py" tools/packaging/binary_deps.py "$d"; done
 echo "built: $out"
