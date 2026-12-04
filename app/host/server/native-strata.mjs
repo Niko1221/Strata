@@ -6,9 +6,11 @@
 import { isHy4, isHy4Family, hy4VisionShard, withoutHy4Vision } from './hy4.mjs';
 import { isInkling, isInklingFamily, inklingVisionShard, withoutInklingVision } from './inkling.mjs';
 import { isLing32, isLing32Family, ling32VisionShard, withoutLing32Vision } from './ling32.mjs';
-import { isQwen4, isQwen4Family, qwen4VisionShard, withoutQwen4Vision } from './qwen4.mjs';
+import { isQwen4, isQwen4Family, qwen4VisionShard, withoutQwen4Vision, qwen4VisionInSection } from './qwen4.mjs';
 
 export const isNativeStrata = config => isHy4(config) || isInkling(config) || isLing32(config) || isQwen4(config);
+/** A native-strata run config whose picture reader is a `--vision <shard>` file in its args. Not a Qwen4 GGUF build or Mac tier: those take a bare `--vision` and the "vision" section. */
+export const usesNativeVisionShard = config => isNativeStrata(config) && !qwen4VisionInSection(config);
 export const isNativeStrataFamily = family => isHy4Family(family) || isInklingFamily(family) || isLing32Family(family) || isQwen4Family(family);
 /** The picture reader file named in a native-strata run config's args, or null. */
 export const nativeStrataVisionShard = config => isQwen4(config) ? qwen4VisionShard(config) : isLing32(config) ? ling32VisionShard(config) : isInkling(config) ? inklingVisionShard(config) : hy4VisionShard(config);
