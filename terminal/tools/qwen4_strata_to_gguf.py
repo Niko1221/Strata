@@ -58,7 +58,9 @@ def put_bf16(name, a):
     n_t += 1
 
 
-DENSE = os.environ.get("Q4S_DENSE", "bf16")   # bf16 (default) or q8_0: the big matrices as GGML Q8_0 (half the bytes; the window's tuned Q8_0 kernels)
+DENSE = os.environ.get("Q4S_DENSE", "auto")   # bf16, q8_0 (the big matrices as GGML Q8_0: half the bytes, the window's tuned kernels) or auto: BF16 for Ultra (its KL is small enough that Q8_0 dense costs 12 %: gate +-10 %), Q8_0 for the other tiers
+if DENSE == "auto":
+    DENSE = "bf16" if S.manifest.get("tier", "") == "ultra" else "q8_0"
 
 
 def put_mat(name, a):
