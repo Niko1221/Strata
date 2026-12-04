@@ -75,6 +75,19 @@
   "strata-ling32-0.1.74-windows-x86_64-cuda-cuda12.tar.gz",
   "strata-ling32-0.1.74-windows-x86_64-cuda-cuda13.tar.gz",
   "strata-ling32-0.1.74-windows-x86_64-hip.tar.gz",
-  "strata-ling32-0.1.74-windows-x86_64-sycl.tar.gz"
+  "strata-ling32-0.1.74-windows-x86_64-sycl.tar.gz",
+  "strata-q4-lite-0.1.74-linux-aarch64-cuda-cuda13.tar.gz",
+  "strata-q4-lite-0.1.74-linux-x86_64-cuda-cuda12.tar.gz",
+  "strata-q4-lite-0.1.74-linux-x86_64-cuda-cuda13.tar.gz",
+  "strata-q4-lite-0.1.74-linux-x86_64-hip-halo.tar.gz",
+  "strata-q4-lite-0.1.74-linux-x86_64-hip-rx6000.tar.gz",
+  "strata-q4-lite-0.1.74-linux-x86_64-hip-rx7900.tar.gz",
+  "strata-q4-lite-0.1.74-linux-x86_64-hip-rx9070.tar.gz",
+  "strata-q4-lite-0.1.74-macos-arm64-metal.tar.gz",
+  "strata-q4-lite-0.1.74-windows-x86_64-cuda-cuda12.tar.gz",
+  "strata-q4-lite-0.1.74-windows-x86_64-cuda-cuda13.tar.gz",
+  "strata-q4-lite-0.1.74-windows-x86_64-hip-rdna2.tar.gz",
+  "strata-q4-lite-0.1.74-windows-x86_64-hip-rdna3.tar.gz",
+  "strata-q4-lite-0.1.74-windows-x86_64-hip-rx9070.tar.gz"
  ]
 }
