@@ -921,9 +921,9 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             cfg[qwen4_family.MTP_MODE_KEY] = "on" if s.mtp == "on" else "auto"
         if s.loop == "off" or not qwen4_family.LOOP_ENGINE_READY:      # (coming: an old config's key and flags go too) the Loop adapter (off by default): the key holds the file's path only when it is on; serve makes the engine flags from it
             cfg.pop(qwen4_family.LOOP_CONFIG_KEY, None)
-            if isinstance(cfg.get("args"), list):            # (setup also writes `--loop FILE --loop-steps N` into the arguments: off takes them out)
+            if isinstance(cfg.get("args"), list):            # (setup also writes `--loop-adapter FILE --loop-passes N --loop-coda C --loop-direct-t1` into the arguments: off takes them all out)
                 cargs2 = [str(a) for a in cfg["args"]]
-                for lflag in (qwen4_family.ENGINE_FILE_FLAGS["loop"], qwen4_family.ENGINE_LOOP_STEPS_FLAG):
+                for lflag in qwen4_family.ENGINE_LOOP_FLAGS:
                     while lflag in cargs2:
                         at = cargs2.index(lflag)
                         del cargs2[at:at + (2 if at + 1 < len(cargs2) and not cargs2[at + 1].startswith("--") else 1)]

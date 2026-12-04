@@ -267,11 +267,26 @@ const add = {
     q424: 'בקרוב: ל-Loop (2 צעדים) דרושה תמיכה במנוע שעדיין אינה בגרסה הזו. בינתיים הוא נשאר כבוי.',
   },
 };
+// Loop's real cost (Q4-LOOP, 0.2.26): the sentence that said "slower, a bit more accurate" now says what it costs. Applied to q414-q416 of every language, also when the key is already there.
+const costFix = {
+  en: ['Slower, a bit more accurate.', 'Slower (about 40% fewer words per second while writing, prompt reading about half as fast), a little closer to the original model.'],
+  de: ['Langsamer, etwas genauer.', 'Langsamer (beim Schreiben etwa 40 % weniger Wörter pro Sekunde, das Lesen des Prompts etwa halb so schnell), etwas näher am ursprünglichen Modell.'],
+  es: ['Más lento, algo más preciso.', 'Más lento (al escribir, un 40 % menos de palabras por segundo; la lectura del prompt va a la mitad de velocidad), algo más cercano al modelo original.'],
+  fr: ['Plus lent, un peu plus précis.', 'Plus lent (environ 40 % de mots en moins par seconde à l’écriture, lecture de l’invite environ deux fois plus lente), un peu plus proche du modèle d’origine.'],
+  pt: ['Mais lento, um pouco mais preciso.', 'Mais lento (cerca de 40 % menos palavras por segundo ao escrever, e a leitura do prompt é cerca de metade da velocidade), um pouco mais próximo do modelo original.'],
+  ru: ['Медленнее, чуть точнее.', 'Медленнее (примерно на 40 % меньше слов в секунду при написании, чтение запроса примерно вдвое медленнее), чуть ближе к исходной модели.'],
+  zh: ['更慢，略微更准确。', '更慢（写作时每秒词数约少 40%，读取提示约慢一半），略微更接近原始模型。'],
+  ja: ['遅くなりますが、少し正確になります。', '遅くなります（書き込み中の毎秒の語数が約 40% 減り、プロンプトの読み込みは約半分の速さ）が、元のモデルに少し近づきます。'],
+  ko: ['더 느리지만 조금 더 정확합니다.', '더 느립니다(쓰는 동안 초당 단어 수가 약 40% 줄고 프롬프트 읽기는 약 절반 속도). 대신 원래 모델에 조금 더 가까워집니다.'],
+  he: ['לאט יותר, מדויק קצת יותר.', 'לאט יותר (בכתיבה כ-40% פחות מילים בשנייה, וקריאת ההנחיה כמחצית מהמהירות), קרוב קצת יותר למודל המקורי.'],
+};
 for (const [lang, strings] of Object.entries(add)) {
   const file = join(dir, `gtui-${lang}.json`);
   const data = JSON.parse(readFileSync(file, 'utf8'));
   // French: a no-break space before ; : ? ! (tests/french-typography-all.test.mjs)
   for (const [k, v] of Object.entries(strings)) if (!(k in data)) data[k] = lang === 'fr' ? v.replace(/(?<=\S) ([;:?!])/g, '\u00a0$1') : v;
+  const [was, now] = costFix[lang];
+  for (const k of ['q414', 'q415', 'q416']) if (typeof data[k] === 'string' && data[k].includes(was)) data[k] = data[k].replace(was, now);
   writeFileSync(file, JSON.stringify(data, null, 1) + '\n');
 }
 console.log('ok');

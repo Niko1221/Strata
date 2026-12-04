@@ -13408,7 +13408,7 @@ def main() -> int:
     ap.add_argument("--thinking", choices=list(ling32_family.THINKING), metavar="on|off",
                     help="Ling-3.2-Air and Qwen4-35B-A3B only: whether it thinks before it answers (default: off; a request can ask the other way). For Qwen4-35B-A3B on = --effort high, off = --effort off")
     ap.add_argument("--loop", choices=("on", "off"), metavar="on|off",
-                    help="Qwen4-35B-A3B only: " + qwen4_family.LOOP_HELP + " Coming soon: the engine support is not in this release yet, so on stays off for now (then: its 0.15 GB file is downloaded only when it is on)")
+                    help="Qwen4-35B-A3B only: " + qwen4_family.LOOP_HELP.replace("%", "%%") + " Coming soon: the engine support is not in this release yet, so on stays off for now (then: its 0.15 GB file is downloaded only when it is on)")
     ap.add_argument("--effort", choices=list(qwen4_family.EFFORTS), metavar="off|low|high|xhigh",
                     help="Qwen4-35B-A3B only: how much it thinks before it answers (default: " + qwen4_family.DEFAULT_EFFORT + ", the model's own; a request can ask the other way)")
     ap.add_argument("--ple", type=str.lower, choices=[k.lower() for k in qwen4_family.PLE_KINDS], metavar="q4|q8",

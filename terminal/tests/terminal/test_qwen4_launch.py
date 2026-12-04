@@ -168,9 +168,9 @@ class Sidecars(unittest.TestCase):
         saved = {**self.base, F.LOOP_CONFIG_KEY: str(self.td / F.LOOP_FILE)}
         self.assertNotIn(F.LOOP_CONFIG_KEY, R.derive_config(saved, S.LaunchSettings(family=FAM, loop="off"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log"))
         self.assertNotIn("--loop", self.d(loop="on")["args"])                         # a key, not an argument: serve makes the flags
-        with_args = {**self.base, "args": [*self.base["args"], "--loop", str(self.td / F.LOOP_FILE), "--loop-steps", "2"], F.LOOP_CONFIG_KEY: str(self.td / F.LOOP_FILE)}
+        with_args = {**self.base, "args": [*self.base["args"], "--loop-adapter", str(self.td / F.LOOP_FILE), "--loop-passes", "2", "--loop-coda", "universal", "--loop-direct-t1"], F.LOOP_CONFIG_KEY: str(self.td / F.LOOP_FILE)}
         off = R.derive_config(with_args, S.LaunchSettings(family=FAM, loop="off"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")      # setup writes the flags into the arguments too: off takes them out
-        for flag in ("--loop", "--loop-steps"):
+        for flag in F.ENGINE_LOOP_FLAGS:
             self.assertNotIn(flag, off["args"])
         self.assertIn("--ctx", off["args"])
 
@@ -513,11 +513,11 @@ class LoopComing(unittest.TestCase):
 
     def test_an_old_configs_loop_key_and_flags_are_stripped_and_nothing_is_downloaded(self):
         saved = {"exe": "component:strata-q4-lite", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-compact", F.LOOP_CONFIG_KEY: "C:/m/Loop.safetensors",
-                 "args": ["--native", "C:/m/Q.strata", "--loop", "C:/m/Loop.safetensors", "--loop-steps", "2"]}
+                 "args": ["--native", "C:/m/Q.strata", "--loop-adapter", "C:/m/Loop.safetensors", "--loop-passes", "2", "--loop-coda", "universal", "--loop-direct-t1"]}
         for word in (None, "on"):
             cfg = R.derive_config(saved, S.LaunchSettings(family=FAM, loop=word), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
             self.assertNotIn(F.LOOP_CONFIG_KEY, cfg)
-            for flag in ("--loop", "--loop-steps"):
+            for flag in F.ENGINE_LOOP_FLAGS:
                 self.assertNotIn(flag, cfg["args"])
         out = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact", loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=[{"vendor": "nvidia", "arch": 89, "vram_gb": 24}])
         self.assertTrue(any(n.text == F.LOOP_COMING_NOTE for n in out))

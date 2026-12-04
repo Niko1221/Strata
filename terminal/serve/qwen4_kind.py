@@ -118,15 +118,22 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 args = _without(args, ("--spec", "--spec-min-p"))
             args += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto", gguf=gguf)
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
-    flag = qwen4_family.ENGINE_FILE_FLAGS["loop"]
     if not qwen4_family.LOOP_ENGINE_READY:                               # Loop is coming: an old config's key and flags are ignored
-        if loop or flag in args:
-            args = _without(args, (flag, qwen4_family.ENGINE_LOOP_STEPS_FLAG))
+        if loop or any(f in args for f in qwen4_family.ENGINE_LOOP_FLAGS):
+            args = _without(args, qwen4_family.ENGINE_LOOP_FLAGS)
             if announce:
                 print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_COMING_NOTE}", flush=True)
         loop = None
-    if loop and flag not in args and Path(str(loop)).is_file():          # (setup also writes the flags into the arguments: then they are there already, once)
-        args += [flag, str(loop), qwen4_family.ENGINE_LOOP_STEPS_FLAG, str(qwen4_family.LOOP_STEPS)]
+    if loop and Path(str(loop)).is_file():                               # (setup also writes the flags into the arguments: then they are there already, once; a flag the person wrote is kept)
+        build = qwen4_family.build_of_model_name(cfg.get("model_name"))
+        add = qwen4_family.loop_engine_args(loop, build)
+        pairs, i = [], 0
+        while i < len(add):                                              # [flag, value] pairs, and the bare --loop-direct-t1
+            pairs.append(add[i:i + 1] if add[i] == qwen4_family.ENGINE_LOOP_DIRECT_FLAG else add[i:i + 2])
+            i += len(pairs[-1])
+        for pair in pairs:
+            if pair[0] not in args:
+                args += pair
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_WORDS}", flush=True)
     return args

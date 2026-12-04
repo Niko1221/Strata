@@ -189,7 +189,7 @@ class LaunchSettings:
     expert_skip: str | None = None             # Ling-3.2-Air expert skip: None = as installed (off), "off", "medium" (--skip-tau 0.05: faster, slightly less exact; every Ling engine except the Mac's)
     turbo_ssd: bool = False                    # Ling-3.2-Air tier C: skip cold experts once memory covers enough of the routing weight: faster, may change answers (off unless asked)
     effort: str | None = None                  # Qwen4-35B-A3B: off | low | high | xhigh (None = the model's default, off; `--thinking on|off` is read as high | off)
-    loop: str | None = None                    # Qwen4-35B-A3B Loop adapter (2 steps: thinks each word twice, slower, a bit more accurate): on | off (None = off)
+    loop: str | None = None                    # Qwen4-35B-A3B Loop adapter (2 steps: thinks each word twice, slower, a little closer to the original model): on | off (None = off)
     ple: str | None = None                     # Qwen4-35B-A3B: q4 | q8 (None = the fit rule: Q4, Q8_0 when the RAM holds it; strata_control/qwen4_fit.py)
     mtp: str | None = None                     # None = as installed (draft layer on); "off" starts without it (less graphics memory and RAM, slower); "on" overrides an installed "off"
     tune: str = "skip"                         # quick | thorough | skip

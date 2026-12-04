@@ -41,21 +41,34 @@ PLE_FILES = {"Q4": "Qwen4-35B-A3B-PLE-Q4.gguf", "Q8": "Qwen4-35B-A3B-PLE-Q8_0.gg
 MTP_FILE = "Qwen4-35B-A3B-MTP.strata"
 VISION_FILE = "Qwen4-35B-A3B-Vision.strata"
 LOOP_FILE = "Qwen4-35B-A3B-Loop.safetensors"
-#: Loop (2 steps): the model's recurrent-depth adapter (147 MB).  When it is on, the engine runs a 2-step recurrent-depth pass (thinks each word twice: slower, a bit more accurate).  OFF by
+#: Loop (2 steps): the model's recurrent-depth adapter (147 MB).  When it is on, the engine runs a 2-step recurrent-depth pass (thinks each word twice: slower, a little closer to the original model).  OFF by
 #: default; optional and small: the file is fetched and handed to the engine ONLY when Loop is on.  Shown only for Qwen4 with Strata's own quant.  CLI: `--loop on|off`, run config key `qwen4_loop`.
 DEFAULT_LOOP = False
 LOOP_STEPS = 2
 LOOP_CONFIG_KEY = "qwen4_loop"          # the run config's path of the Loop file when Loop is on (absent = off)
-LOOP_WORDS = "Loop (2 steps): thinks each word twice. Slower, a bit more accurate."
+LOOP_WORDS = "Loop (2 steps): thinks each word twice. Slower (about 40% fewer words per second while writing, prompt reading about half as fast), a little closer to the original model."
 #: the Loop file's format is strata_dual_coda_loop_v1 with bypass_effort_off = true: when Effort is Off the engine bypasses the loop, so the option has no effect there (Q4-LOOP sends the flags)
 LOOP_BYPASS_EFFORT_OFF = True
 LOOP_HELP = LOOP_WORDS + " It has no effect while Effort is Off."
 #: THE Loop switch.  False = Loop is shown as "coming" and disabled everywhere (setup, `strata launch`, the catalog row, serve, the app): `--loop on` warns once and behaves as off (no qwen4_loop key,
-#: no --loop / --loop-steps arguments, no Loop file download).  Flip to True when Q4-LOOP's engine flags are in ENGINE_FILE_FLAGS["loop"] / ENGINE_LOOP_STEPS_FLAG (the app mirrors this word in
-#: app/host/server/qwen4.mjs and src/lib/qwen4.ts; the host test pins them to each other).
+#: no --loop-adapter / --loop-passes / --loop-coda / --loop-direct-t1 arguments, no Loop file download).  The flags are Q4-LOOP's (ENGINE_FILE_FLAGS["loop"], ENGINE_LOOP_*_FLAG below); flip this
+#: to True when Q4-LOOP is merged (the app mirrors this word in app/host/server/qwen4.mjs and src/lib/qwen4.ts; the host test pins them to each other).
 LOOP_ENGINE_READY = False
 LOOP_COMING_NOTE = "Loop (2 steps) is coming: its engine support is not in this release yet, so it stays off."
 LOOP_COMING_LABEL = "Loop (2 steps) - coming soon"
+
+
+def loop_coda(build) -> str:
+    """The `--loop-coda` of a build: "compact" ONLY for the Compact .strata build; "universal" for Balanced, Ultra and the GGUF build (UD-Q4_K_XL), and for anything unknown (the default)."""
+    return "compact" if str(build or "") == "Compact" else "universal"
+
+
+def loop_engine_args(path, build=None) -> list[str]:
+    """The engine's arguments with Loop ON (Q4-LOOP's real flags): `--loop-adapter <Loop file> --loop-passes 2 --loop-coda universal|compact`, and `--loop-direct-t1` (the server then runs requests with
+    thinking disabled at T=1 by itself; the Loop file has bypass_effort_off = true).  Loop OFF passes nothing at all.  The engine clamps the lookup window itself."""
+    if not path:
+        return []
+    return [ENGINE_FILE_FLAGS["loop"], str(path), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS), ENGINE_LOOP_CODA_FLAG, loop_coda(build), ENGINE_LOOP_DIRECT_FLAG]
 
 
 def loop_word(word) -> str:
@@ -108,10 +121,13 @@ MTP_CONFIG_KEY = "qwen4_mtp"          # the run config's path of the sidecar (se
 DEFAULT_VISION = True                 # pictures are in the default download set (the Vision shard)
 BACKENDS = ("cuda", "hip", "metal")   # NVIDIA, AMD discrete (Windows and Linux HIP) and Apple.  Intel (B70 / Arc) and Strix Halo are the owner's own work, not offered here
 #: How each companion file is handed to the engine: {role: flag}.  PROVISIONAL, one table (CORE-API.md decides): the model is the engine's `--native` file like the other .strata families, the
-#: PLE table is `--ple-gguf` (the flag the Flash-Next engine already has), the sidecar `--mtp`, the picture shard `--vision`, the loop file `--loop`.
-ENGINE_FILE_FLAGS = {"model": "--native", "ple": "--ple-gguf", "mtp": "--mtp", "vision": "--vision", "loop": "--loop"}
-#: the engine's switch for the number of Loop steps, next to the file (PROVISIONAL like the table above)
-ENGINE_LOOP_STEPS_FLAG = "--loop-steps"
+#: PLE table is `--ple-gguf` (the flag the Flash-Next engine already has), the sidecar `--mtp`, the picture shard `--vision`.  Loop's flags are Q4-LOOP's real ones (f-0226-q4-loop):
+#: `--loop-adapter FILE --loop-passes 2 --loop-coda universal|compact` and, with Loop on, the server's `--loop-direct-t1`.
+ENGINE_FILE_FLAGS = {"model": "--native", "ple": "--ple-gguf", "mtp": "--mtp", "vision": "--vision", "loop": "--loop-adapter"}
+ENGINE_LOOP_STEPS_FLAG = "--loop-passes"      # the number of passes (2; 3 also works, costs more: keep 2)
+ENGINE_LOOP_CODA_FLAG = "--loop-coda"         # compact | universal (loop_coda(build))
+ENGINE_LOOP_DIRECT_FLAG = "--loop-direct-t1"  # a bare flag, only with Loop on
+ENGINE_LOOP_FLAGS = (ENGINE_FILE_FLAGS["loop"], ENGINE_LOOP_STEPS_FLAG, ENGINE_LOOP_CODA_FLAG, ENGINE_LOOP_DIRECT_FLAG)   # every Loop flag: stripped together when Loop is off
 ENGINE_FLAGS_VERIFIED = False         # flips to True when the flags above are the ones CORE-API.md names
 LICENSE_NOTE = "Qwen's base model terms (the model card of Qwen/Qwen4-35B-A3B, Hugging Face revision 849378c8db0d4537b7c6731738147378729d8920)"
 HF_REVISION = "849378c8db0d4537b7c6731738147378729d8920"
@@ -201,8 +217,7 @@ def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, 
     if profile:
         out += ["--expert-profile", str(profile)]
     out += GGUF_RUN_ARGS
-    if loop:
-        out += [ENGINE_FILE_FLAGS["loop"], str(loop), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS)]
+    out += loop_engine_args(loop, GGUF_BUILD)             # the GGUF build's coda is universal
     if vision:
         out += ["--vision"]                      # a bare flag: the picture reader is the run config's "vision" section (strata-vision with the mmproj), as for Flash-Next
     out += (([ENGINE_FILE_FLAGS["mtp"], str(mtp_rt)] + GGUF_SPEC_ARGS) if mtp_rt else GGUF_PLAIN_SPEC)
@@ -290,8 +305,7 @@ def engine_args(model: str | os.PathLike, *, ple: str | os.PathLike | None = Non
     out = [flags["model"], str(model)]
     if ple:
         out += [flags["ple"], str(ple)]
-    if loop:
-        out += [flags["loop"], str(loop), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS)]
+    out += loop_engine_args(loop, build_of_file(model))      # Compact gets the compact coda, every other build universal
     if vision:
         out += [flags["vision"], str(vision)]
     if mtp:
