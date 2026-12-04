@@ -57,6 +57,30 @@ def program_for(build=None, backend=None) -> str:
     return PROGRAM_BY_SOURCE_BACKEND.get((src, str(backend or "cuda").lower()), GGUF_PROGRAM)
 
 
+#: The engine programs the package of the shape component holds on each backend (tools/packaging: the cuda and hip builds make strata-q4-lite next to `strata`; the SYCL packages hold only `strata`, the engine of the UD GGUF
+#: builds; a Mac runs the .strata tiers on `strata` through the converted GGUF).  tools/test_qwen4_offered_builds.py pins this table to the packaging scripts.  A .strata tier is offered on a backend only when the package
+#: holds the program it runs on, so the tiers appear by themselves once a SYCL strata-q4-lite ships (add it here, or the installed engine says so: engine_has_program).
+PACKAGE_PROGRAMS = {"cuda": (GGUF_PROGRAM, STRATA_PROGRAM), "hip": (GGUF_PROGRAM, STRATA_PROGRAM), "metal": (GGUF_PROGRAM,), "sycl": (GGUF_PROGRAM,)}
+
+
+def package_has_program(program: str, backend=None, components=None) -> bool:
+    """Does the engine package of this backend hold `program`?  The installed q4_lite engine says so itself when there is one (engine_has_program); else the PACKAGE_PROGRAMS table of what the packaging builds."""
+    if program != GGUF_PROGRAM and engine_has_program(components, program) is True:       # an installed engine that holds it: offered whatever the table says (a SYCL strata-q4-lite shows its tiers by itself)
+        return True
+    return program in PACKAGE_PROGRAMS.get(str(backend or "cuda").lower(), (GGUF_PROGRAM,))        # an old engine without it keeps the tiers listed: the Models page says "needs a newer engine" and updates
+
+
+def offered_builds(backend=None, components=None) -> tuple:
+    """The builds this backend's engine can run, in the order the lists show them: the .strata tiers whose program the package holds, then the UD GGUF builds (their program, `strata`, is in every package)."""
+    return tuple(b for b in BUILDS if package_has_program(program_for(b, backend), backend, components)) + tuple(GGUF_BUILDS)
+
+
+def default_build_for(backend=None, components=None) -> str:
+    """The build a list opens on and a setup without --model takes: Compact where the .strata tiers run, UD-Q4_K_XL where only the GGUF builds do (Intel Arc until a SYCL strata-q4-lite ships)."""
+    offered = offered_builds(backend, components)
+    return DEFAULT_BUILD if DEFAULT_BUILD in offered else offered[0]
+
+
 def uses_standalone_host(build=None, backend=None) -> bool:
     """Does this build run on the standalone `strata-q4-lite` (a .strata tier on NVIDIA or AMD)?  False for the GGUF build and for every build on a Mac."""
     return program_for(build, backend) == STRATA_PROGRAM

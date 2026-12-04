@@ -923,6 +923,13 @@ class Strata:
                 return [{"code": "amd_compiled", "card": name}]
         return []
 
+    @staticmethod
+    def qwen4_backend(usable) -> str:
+        """The engine backend of the main card of this PC ("cuda" when it cannot be told): what decides which Qwen4 builds the packages can run (qwen4_family.offered_builds)."""
+        cards = [g for g in (usable or []) if g.get("usable", True)]
+        card = max(cards, key=lambda g: float(g.get("vram_gb") or g.get("unified_gb") or 0.0), default=None)
+        return {"apple": "metal", "amd": "hip", "intel": "sycl"}.get(str((card or {}).get("vendor") or "").lower(), "cuda")
+
     def qwen4_size(self, family, model) -> dict | None:
         """One build of Qwen4-35B-A3B as a model-table row: the download is the build, its Q4 PLE table, the Loop file and the Vision shard and MTP sidecar (both on by default)."""
         d = (getattr(self.setup_module(), "QWEN4_FAMILIES", None) or {}).get(family)
@@ -2001,10 +2008,19 @@ class Strata:
         from strata_control import fit_label
         card_room = fit_label.card_room_gb(usable)
         have = {c.stem[len("strata-"):] for c in self.configs()}
+        q4_offered = None                                # Qwen4: the builds this PC's engine package can run (the .strata tiers only where it holds strata-q4-lite: not on Intel Arc yet); None = all
+        if ram is not None and usable:
+            try:
+                from strata_control import qwen4_family
+                q4_offered = qwen4_family.offered_builds(self.qwen4_backend(usable))
+            except Exception:                            # noqa: BLE001 - the catalog never fails on this
+                q4_offered = None
         out = []
         for f, fd in sorted(families.items(), key=lambda kv: bool(kv[1].get("feed"))):      # the signed feed's models after the built-in ones (False sorts first, the order is kept)
             sizes = []
             for m in self.sizes_of(models, f):
+                if q4_offered is not None and f == "qwen4-35b-a3b" and m not in q4_offered:
+                    continue
                 own = self.own_size(f, m)
                 d = own or models[m]
                 tag = (fd.get("tag", "") + m).lower()

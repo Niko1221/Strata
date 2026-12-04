@@ -11952,6 +11952,9 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     effort = qwen4_effort(a)
     ple_asked = qwen4_ple_choice(a)
     rec = qwen4_fit.recommend(vram_gib, ram_gib, unified=unified, backend=backend)
+    offered = qwen4_family.offered_builds(backend)        # the builds this backend's engine package can run: the .strata tiers only where it holds strata-q4-lite (not on Intel Arc until a SYCL one ships)
+    if rec["build"] not in offered:
+        rec = {**rec, "build": qwen4_family.default_build_for(backend)}
     model = a.model
     if model and model not in qwen4_family.ALL_BUILDS:
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(qwen4_family.ALL_BUILDS))
@@ -11961,12 +11964,15 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
         else:
             say()
             say("  Builds (the PLE table and the other small files come with every one):")
-            for i, r in enumerate(qwen4_fit.rows(vram_gib, ram_gib, unified=unified, backend=backend), 1):
+            menu_rows = [r for r in qwen4_fit.rows(vram_gib, ram_gib, unified=unified, backend=backend) if r["build"] in offered]
+            menu = [r["build"] for r in menu_rows]
+            for i, r in enumerate(menu_rows, 1):
                 say(f"  {i}) {r['build']:9s} {qwen4_family.BUILD_ABOUT[r['build']]}; download {r['download_gb']:.0f} GB   <- {qwen4_fit.MODE_WORDS[r['mode']]}"
                     + ("   (recommended)" if r["recommended"] else ""))
-            for i, g in enumerate(qwen4_family.GGUF_BUILDS, len(qwen4_family.BUILDS) + 1):          # Unsloth's quants are offered, never recommended
+            for i, g in enumerate(qwen4_family.GGUF_BUILDS, len(menu) + 1):          # Unsloth's quants are offered, never recommended
                 say(f"  {i}) {g:9s} {qwen4_family.BUILD_ABOUT[g]}; download about {qwen4_gguf_download_gb(build=g):.0f} GB")
-            model = qwen4_family.ALL_BUILDS[int(ask("Which build?", [str(i) for i in range(1, len(qwen4_family.ALL_BUILDS) + 1)], str(qwen4_family.BUILDS.index(rec["build"]) + 1), a.yes)) - 1]
+            menu = menu + list(qwen4_family.GGUF_BUILDS)
+            model = menu[int(ask("Which build?", [str(i) for i in range(1, len(menu) + 1)], str(menu.index(rec["build"]) + 1), a.yes)) - 1]
     ok(f"size: {model}")
     loop_on = qwen4_loop_wanted(a, model, backend)       # Loop counts only where the engine supports it for this build and backend (qwen4_family.LOOP_READY)
     kv, kv_note = qwen4_family.kv_word(getattr(a, "kv", None), model, backend)        # the K/V format: the GGUF build int8 by default, the .strata builds fp16 only (qwen4_family.KV_CHOICES)
