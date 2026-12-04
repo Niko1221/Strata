@@ -1279,8 +1279,9 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
             ms = new strata::prefill::mxfp8::State();
             mxfp8_state_ = ms;
         }
+        const void* w_key = mxfp8_nocache_ ? nullptr : (const void*) W;
         if (ms->init(workspace_, ws_bytes_) &&
-            ms->run_16(X, !x_f16, W, -2, W, true, Y, T, N, K, ldy, beta, (cudaStream_t) stream_, nullptr, nullptr,
+            ms->run_16(X, !x_f16, w_key, -2, W, true, Y, T, N, K, ldy, beta, (cudaStream_t) stream_, nullptr, nullptr,
                        nullptr)) {
             const int64_t T_al = T & ~15ll;
             const int64_t T_rem = T - T_al;

@@ -348,6 +348,7 @@ struct State {
     }
 
     bool find_cached(const void* src_ptr, int type, int64_t N, int64_t K, uint8_t*& out_fp8, uint8_t*& out_sf) const {
+        if (src_ptr == nullptr) return false;
         for (const auto& e : wcache) {
             if (e.src_ptr == src_ptr && e.type == type && e.n == N && e.k == K) {
                 out_fp8 = e.fp8;
