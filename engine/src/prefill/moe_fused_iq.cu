@@ -124,6 +124,16 @@ constexpr int ASTAGES_DEV = ASTAGES;
 constexpr bool T75_DEV = false;
 #endif
 constexpr int GU_ROWS_K = kMoeEmbd, D_ROWS_K = kMoeFF;   // K of gate/up (n_embd) and of down (n_ff): the compiled geometry's (2560 and 640 for Flash-Next)
+// The K-quant DOWNS of UD-Q4_K_XL / UD-IQ4_XS / UD-IQ3_XXS (a Q4_K or Q5_K gate/up with a Q5_K or Q6_K down) on the fused tensor-core kernels of this copy (STRATA_PF_FUSED_KQD, native_supported,
+// experts_native).  A K-quant down row is walked in 256-value super-blocks, so K of the down (n_ff) must be a multiple of 256: the q4_lite geometry (Qwen4-35B-A3B, n_ff 512).  Flash-Next's
+// 640 is not (its UD-Q4_K_XL has Q5_1 / Q8_0 downs: the pairs above), and the Qwen3.6 copy of this file (STRATA_FUSED_GEO_N_EMBD set by moe_fused_iq_q36.cu) has its own dispatch for the same
+// pairs (native_supported_ext), so both keep the code they had: this is false there and every line it guards is discarded at compile time.
+#if !defined(STRATA_FUSED_GEO_N_EMBD)
+constexpr bool kKqDownGeo = D_ROWS_K % 256 == 0;
+#else
+constexpr bool kKqDownGeo = false;
+#endif
+constexpr bool kKqDownDefault = false;   // STRATA_PF_FUSED_KQD unset, any card: off; the compute capability 12.0 cards (RTX 5090 / RTX PRO 6000, measured, phaseA-tests/notes-q4-bw.md) take it on top of this (dev_info)
 // the weight rows of a product: gate/up 2 n_ff (1280), down n_embd (2560)
 constexpr int GU_ROWS_N = kMoeGuRows, D_ROWS_N = kMoeEmbd;
 constexpr int H_ROW_BYTES = D_ROWS_K / 64 * AB;   // bytes of a row of H in the int8 activation layout (800 for Flash-Next)
@@ -2700,6 +2710,7 @@ struct DevInfo {
     bool s120 = false;  // compute capability 12.0 (sm120_series.hpp): the default for the formats measured there
     bool s121 = false;  // GB10 (sm_121, DGX Spark): 128-row tiles win from 65,536 routed rows a launch up (pick_ww)
     bool s86 = false;   // the sm_86 rule class, compute capability 8.0 / 8.6 / 8.9 (RTX A6000 / A40 / RTX 3090 class; A100 and RTX 40 since 11-12): the same default as s120 with 80+ SMs (STRATA_PF_FUSED_SM86=0 off)
+    bool s120_mid_all = false;   // sm_120 with 150+ SMs takes the mid rule of the 100-149 SM cards (fused_tile::Card::mid_all; STRATA_PF_S120_MID_ALL)
     int sms = 0, occ = 1;
     int occ_nt = 0;     // blocks per multiprocessor of the NT = 256 kernels (0: not set up)
     bool ws = false;    // STRATA_PF_FUSED_WS: the warp-specialized kernels are set up
@@ -2710,6 +2721,8 @@ struct DevInfo {
     int occ_kq = 1;     // their blocks per multiprocessor (their own, as occ_q50)
     bool kq8 = false;   // with kq: the Q8_0 down kernels are set up too (A2; UD-Q4_K_XL's five Q8_0-down layers)
     int occ_kq8 = 1;
+    bool kqd = false;   // with kq: the Q5_K / Q6_K down kernels are set up too (kKqDownGeo only: Qwen4's UD-Q4_K_XL, STRATA_PF_FUSED_KQD)
+    int occ_kqd5 = 1, occ_kqd6 = 1;   // their blocks per multiprocessor (the Q5_K and the Q6_K down's own)
     bool q8d = false;   // sm_80+ with STRATA_PF_FUSED_Q8D=1: the same Q8_0 down kernels behind an i-quant gate/up (opt-in, phase 4; their occupancy is occ_kq8)
     bool q8gu = false;  // sm_80+ with STRATA_PF_FUSED_Q8GU=1: the Q8_0 gate/up kernels, and the Q8_0 down ones behind them (opt-in, phase 4)
     int occ_q8gu = 1;   // the Q8_0 gate/up kernels' blocks per multiprocessor (the down keeps occ_kq8)
@@ -2927,6 +2940,14 @@ const DevInfo& dev_info() {
     // the sm_86 rule class (raw attributes, as s120; fused_tile::s86_class: compute capability 8.6, and since 11-12 8.0 and 8.9): STRATA_PF_FUSED_SM86=0 is a diagnostic for bug reports (MMQ on these cards again); it goes with MMQ
     static const bool sm86_off = [] { const char* v = std::getenv("STRATA_PF_FUSED_SM86"); return v != nullptr && v[0] == '0'; }();
     d.s86 = strata::prefill::fused_tile::s86_class(major, minor, sm86_off);
+    // STRATA_PF_S120_MID_ALL=0|1 (the 150+ SM sm_120 cards, RTX 5090 / RTX PRO 6000, take 128 routed rows from above 112 an expert like the 100-149 SM ones; the 64-row tile is what they ran there before;
+    // the output bits are the same at either tile).  Only the wide K-quant pairs (pick's `wide`) take it.  Unset = on in the q4_lite build (kKqDownGeo: Qwen4's UD-Q4_K_XL pairs, measured on an RTX 5090
+    // and an RTX PRO 6000), else fused_tile::kS120MidAllDefault (off: no other model's launches change).
+    static const bool mid_all = [] {
+        const char* v = std::getenv("STRATA_PF_S120_MID_ALL");
+        return v == nullptr || v[0] == '\0' ? (kKqDownGeo || strata::prefill::fused_tile::kS120MidAllDefault) : v[0] != '0';
+    }();
+    d.s120_mid_all = mid_all;
     major = strata::cc_major_of(major);   // STRATA_EMULATE_CC counts (tests)
     minor = strata::cc_minor_of(minor);
     cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev);
@@ -3003,6 +3024,13 @@ const DevInfo& dev_info() {
         // (A2) the Q8_0 down behind a K-quant gate/up: int8 codes and one scale per 32 values, no minimum (load_unit / convert<T_Q8_0>);
         // its own occupancy, and a failed setup leaves those layers on MMQ
         if (int o5 = 1 << 20; setup_one<T_Q8_0, false>(o5)) { d.kq8 = true; d.occ_kq8 = o5; }
+        // the Q5_K / Q6_K downs (kKqDownGeo: n_ff a whole number of 256-value super-blocks): the same instances the Qwen3.6 copy sets up for its UD-Q4_K_XL (kqdown_info); their own occupancies.
+        // STRATA_PF_FUSED_KQD=0 leaves them off (those layers stay on the int8 dp4a kernels), =1 sets them up, unset = kKqDownDefault.
+        if constexpr (kKqDownGeo) {
+            const char* kqd_v = std::getenv("STRATA_PF_FUSED_KQD");
+            const bool kqd_on = kqd_v == nullptr || kqd_v[0] == '\0' ? (kKqDownDefault || d.s120) : kqd_v[0] != '0';   // unset: on for the compute capability 12.0 cards (measured), else off
+            if (int o5 = 1 << 20, o6 = 1 << 20; kqd_on && setup_one<T_Q5_K, false>(o5) && setup_one<T_Q6_K, false>(o6)) { d.kqd = true; d.occ_kqd5 = o5; d.occ_kqd6 = o6; }
+        }
     }
     // STRATA_PF_FUSED_Q8D=1 (opt-in on CUDA, off by default): the Q8_0 down behind an i-quant gate/up on the same Q8_0 down instances as
     // A2's.  The Q8_0 down reads no code sums (has_min is false), so the i-quant gate/up epilogue's H feeds it unchanged.  The occupancy is
@@ -3373,7 +3401,7 @@ int pick_ww(int64_t n, int n_expert, bool staged, bool wide, int kq) {
     // the rule itself (the card classes, the thresholds and the measurements behind them) is include/strata/prefill/fused_tile_rule.hpp, a pure function the unit test
     // tests/prefill/fused_tile_rule_test.cpp pins for every measured card class.  STRATA_PF_TILE_DEBUG=1 prints the choice of every launch of a class that has its own rule.
     const DevInfo& d = dev_info();
-    const strata::prefill::fused_tile::Pick pk = strata::prefill::fused_tile::pick({d.s120, d.s121, d.sms, d.s86}, n, n_expert, staged, wide, kq);
+    const strata::prefill::fused_tile::Pick pk = strata::prefill::fused_tile::pick({d.s120, d.s121, d.sms, d.s86, d.s120_mid_all}, n, n_expert, staged, wide, kq);
     using strata::prefill::fused_tile::Why;
     if (pk.why != Why::kBand) {
         static const bool dbg = [] { const char* v = std::getenv("STRATA_PF_TILE_DEBUG"); return v != nullptr && v[0] == '1'; }();
@@ -3525,6 +3553,12 @@ bool native_supported(int gu_type, int d_type) {
     if (d_type == T_Q8_0 && gu_type != T_Q4_K && gu_type != T_Q5_K) {
         const DevInfo& d = dev_info();
         return gu_type != T_Q2_0 && d.ok && d.q8d && (!d.t75 || (d.t75_set & t75_bit(gu_type, true)) != 0) && d.occ_nt <= 0 && !d.ws;
+    }
+    if constexpr (kKqDownGeo) {   // Qwen4's UD-Q4_K_XL: a Q4_K / Q5_K gate/up with a Q5_K / Q6_K down (STRATA_PF_FUSED_KQD; the minimum's code sums come from the same gate/up epilogue as the Q5_1 down's)
+        if ((gu_type == T_Q4_K || gu_type == T_Q5_K) && (d_type == T_Q5_K || d_type == T_Q6_K)) {
+            const DevInfo& d = dev_info();
+            return d.ok && d.kq && d.kqd && !d.t75 && d.occ_nt <= 0 && !d.ws;
+        }
     }
     if (gu_type == T_Q4_K || gu_type == T_Q5_K || d_type == T_Q5_1 || d_type == T_Q8_0) {
         const DevInfo& d = dev_info();
@@ -3729,7 +3763,13 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #else
     constexpr bool t75_missing = false;
 #endif
-    if (!d.ok || !gu_covered(g.gu_type) || !d_covered_on(g.d_type, d) || t75_missing) {
+#if !defined(__HIPCC__)
+    // (d_covered_on says nothing for a K-quant down by itself: behind an i-quant gate/up it has no code sums to read, native_supported only takes it behind Q4_K / Q5_K)
+    const bool kqd_pair = kKqDownGeo && d.kqd && (g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) && (g.d_type == T_Q5_K || g.d_type == T_Q6_K);
+#else
+    constexpr bool kqd_pair = false;
+#endif
+    if (!d.ok || !gu_covered(g.gu_type) || (!d_covered_on(g.d_type, d) && !kqd_pair) || t75_missing) {
         std::fprintf(stderr, "prefill fused experts (native): types %d / %d are not covered here\n", g.gu_type, g.d_type);
         std::exit(1);
     }
@@ -3912,7 +3952,9 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     }
     // the launch's gate/up kernel is a staging instance: the tile rule then takes 128 rows (the gate/up is about two thirds of the layer; a down that is not staged, Q2_0 or Q8_0 or Q5_0,
     // still ran faster in the 128-row tile with it: IQ3_S / Q2_0 on the RTX A4000, RESULTS-P4-SM.md S1).  Either kernel staged: the blob check.
-    const bool staged = sw_on(g.gu_type, true), wide = g.gu_type == T_Q6_K || g.gu_type == T_Q8_0;   // wide: the Q6_K / Q8_0 gate/up class of the sm_86 tile line (40+ SMs)
+    // (kKqDownGeo: Qwen4's K-quant pairs are wide_pair too, the class the Qwen3.6 engine measured its 128-row tile line on: the same shapes, 256 experts top 8, K = 2048 / 512)
+    const bool staged = sw_on(g.gu_type, true) || (kKqDownGeo && sw_on(g.d_type, false) && strata::prefill::fused_tile::wide_pair(g.gu_type, g.d_type));
+    const bool wide = g.gu_type == T_Q6_K || g.gu_type == T_Q8_0 || (kKqDownGeo && strata::prefill::fused_tile::wide_pair(g.gu_type, g.d_type));   // wide: the Q6_K / Q8_0 gate/up class of the sm_86 tile line (40+ SMs)
     const int ww = launch_ww(b, g, n, n_expert, staged, wide, strata::prefill::fused_tile::kq_flash_kind(g.gu_type, g.d_type));   // (the staging check inside: a launch that fails it takes the unstaged 64-row kernel; the last argument: Flash-Next's K-quant pairs)
     // the most 64-row tiles the batch can have (every row in it, plus a partial tile per expert) - the items of the
     // ones inside a larger item end at once
@@ -3935,13 +3977,24 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     if (g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) {   // STRATA_PF_FUSED_KQ=1 (gu_covered / d_covered_on checked d.kq above); their own occupancy
         const unsigned k_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kq);
         const unsigned k_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kq);
-        if (g.d_type != T_Q5_1 && !(g.d_type == T_Q8_0 && d.kq8)) {
+        const bool kqd_down = kKqDownGeo && d.kqd && (g.d_type == T_Q5_K || g.d_type == T_Q6_K);   // the Q5_K / Q6_K down (STRATA_PF_FUSED_KQD)
+        if (g.d_type != T_Q5_1 && !(g.d_type == T_Q8_0 && d.kq8) && !kqd_down) {
             std::fprintf(stderr, "prefill fused experts (native): K-quant gate/up with down type %d is not covered here\n", g.d_type);
             std::exit(1);
         }
         if (g.gu_type == T_Q4_K) launch<T_Q4_K, true>(ww, k_gu, b, g, tb, xa, src, ha, nullptr, s);
         else launch<T_Q5_K, true>(ww, k_gu, b, g, tb, xa, src, ha, nullptr, s);
         dbg_sync(s, "gate/up", b, g.gu_type, g.d_type, n, n_expert, ww, k_gu);
+        if constexpr (kKqDownGeo) {
+            if (kqd_down) {   // a K-quant down row is walked in 256-value super-blocks (two a row at K = 512), reading the code sums the gate/up epilogue stored in H's spare bytes
+                const unsigned kk = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * (g.d_type == T_Q5_K ? d.occ_kqd5 : d.occ_kqd6));
+                if (g.d_type == T_Q5_K) launch<T_Q5_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s);
+                else launch<T_Q6_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s);
+                dbg_sync(s, "down", b, g.gu_type, g.d_type, n, n_expert, ww, kk);
+                ck(cudaGetLastError(), "experts_native");
+                return;
+            }
+        }
         if (g.d_type == T_Q8_0) {   // (A2) its own occupancy
             const unsigned k8 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kq8);
             launch<T_Q8_0, false>(ww, k8, b, g, tb, ha, src, nullptr, dm, s);
