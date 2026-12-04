@@ -5,12 +5,14 @@
 #include "q4_attn.hpp"
 #include "q4_glue.hpp"
 #include "q4_moe.hpp"
+#include "q4_spec.hpp"
 #include "ling32_kernels.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
 
 namespace strata::q4lite {
@@ -95,6 +97,20 @@ struct Q4Mtp::Impl {
     double load_seconds = 0;
     std::map<std::string, double> prof;
     long prof_calls = 0;
+    // graph-based speculative cycle
+    AttnWinDev win;
+    AttnVerifyBuf vb;
+    int K = 2;
+    bool use_graphs = true;
+    float* Rsel = nullptr;          // [hc*D] the drafter's residual streams of the selected row (input of the next draft step)
+    int *d_dr = nullptr, *d_pn = nullptr, *d_pos = nullptr, *d_report = nullptr;
+    int* h_report = nullptr;        // pinned
+    cudaGraphExec_t gstep[4] = {nullptr}, gref[17] = {nullptr};
+    int gstate_step[4] = {0}, gstate_ref[17] = {0};
+
+    bool body(int n, const float* d_R, const int* ids_dev, int mode, int pos0, const int* keep_dev, int* d_tok_out, const std::function<void(const char*)>& sec, std::string& err);
+    bool draft_step(int j, std::string& err);
+    bool run_graph(cudaGraphExec_t& ge, int& state, const std::function<bool(cudaStream_t)>& body_fn, std::string& err);
 
     void hc_read(const Hc& w, const float* R, int n, bool inject, float* xout) {
         gpu::hc_norm(R, w.norm, n, c.hc, c.D, c.eps, hn, s);
@@ -271,7 +287,8 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     size_t total = al(M * 4) * 2 + al(M * c.top_k * 4);   // d_ids, d_arg, ridx
     for (size_t n : fl) total += al(n * 4);
     const size_t asc_b = al(attn_scratch_bytes(I.as, I.M, I.max_ctx)), ast_b = al(attn_state_bytes(I.as, I.max_ctx));
-    total += asc_b + ast_b;
+    const size_t win_b = al(attn_win_dev_bytes(I.as)), vb_b = al(attn_verify_bytes(I.as));
+    total += asc_b + ast_b + win_b + vb_b + al(HD * 4) + al(64 * 4);
     if (!cu_ok(cudaMalloc(&I.arena, total), "cudaMalloc (MTP scratch + KV)", err)) return false;
     I.arena_bytes = total;
     uint8_t* p = static_cast<uint8_t*>(I.arena);
@@ -282,6 +299,13 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     for (size_t i = 0; i < sizeof(fl) / sizeof(fl[0]); ++i) *fp[i] = static_cast<float*>(take(fl[i] * 4));
     if (!attn_scratch_assign(I.as, I.M, I.max_ctx, take(asc_b), I.asc)) { err = "MTP attn scratch"; return false; }
     if (!attn_state_assign(I.as, I.max_ctx, take(ast_b), I.ast)) { err = "MTP attn state"; return false; }
+    if (!attn_win_dev_assign(I.as, take(win_b), I.win) || !attn_verify_assign(I.as, take(vb_b), I.vb)) { err = "MTP attn window buffers"; return false; }
+    I.Rsel = static_cast<float*>(take(HD * 4));
+    {
+        int* ip = static_cast<int*>(take(64 * 4));
+        I.d_dr = ip; I.d_pn = ip + 8; I.d_pos = ip + 16; I.d_report = ip + 24;
+    }
+    if (!I.h_report && !cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_report), 16 * sizeof(int)), "MTP pinned report", err)) return false;
     if (!gpu::moe_init(eo.device)) { err = "moe_init failed (MTP)"; return false; }
     if (!gpu::grouped_alloc(I.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed (MTP)"; return false; }
     I.have_gw = true;
@@ -294,6 +318,11 @@ void Q4Mtp::destroy() {
     Impl& I = *p_;
     cudaDeviceSynchronize();
     if (I.have_gw) { gpu::grouped_free(I.gw); I.have_gw = false; }
+    for (cudaGraphExec_t& g : I.gstep) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+    for (cudaGraphExec_t& g : I.gref) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+    for (int& v : I.gstate_step) v = 0;
+    for (int& v : I.gstate_ref) v = 0;
+    if (I.h_report) { cudaFreeHost(I.h_report); I.h_report = nullptr; }
     if (I.arena) { cudaFree(I.arena); I.arena = nullptr; }
     if (I.warena) { cudaFree(I.warena); I.warena = nullptr; }
     if (I.sec4) { cudaFree(I.sec4); I.sec4 = nullptr; }
@@ -335,16 +364,82 @@ std::string Q4Mtp::profile_report(bool reset) {
 }
 
 const float* Q4Mtp::streams() const { return p_->Rm; }
-const float* Q4Mtp::last_stream() const { return p_->last_n > 0 ? p_->Rm + static_cast<size_t>(p_->last_n - 1) * p_->c.hcD() : nullptr; }
+const float* Q4Mtp::last_stream() const { return p_->last_n > 0 ? p_->Rsel : nullptr; }
+
+// One drafter pass over n rows, launch-only (no host sync, capturable) except the attention call of mode 0.
+//   ids_dev  : device token ids of the n rows (the token at position p + 1 of row p)
+//   d_R      : device streams [n][hc*D] of the rows (may be Rsel: it is consumed before Rm is written)
+//   mode 0   : attn_run at the host position pos0 (prefill chunks; advances the indexer state)
+//   mode 1   : attn_window_dev at the device positions set by the caller (draft steps: the indexer tail is not advanced)
+//   mode 2   : mode 1 + the commit with *keep_dev rows (the refresh window of a speculative round)
+//   afterwards Rsel = row (keep_dev ? *keep_dev - 1 : n - 1) of the drafter's streams; head: its greedy token -> d_tok_out (device int)
+bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, int pos0, const int* keep_dev, int* d_tok_out, const std::function<void(const char*)>& sec, std::string& err) {
+    const Q4Cfg& c = this->c;
+    cudaStream_t s = this->s;
+    const int D = c.D, HD = c.hcD();
+    // e2 = fc_embedding @ rmsnorm(embed[t])   (the embedding rows are stored in the FWHT-128 domain: rotate back)
+    L::embed_s8k(tgt->embed.p, D, ids_dev, n, E, s);
+    L::fwht128(E, Ex, n, D, s);
+    rms_rows_kernel<<<n, 256, 0, s>>>(Ex, emb_n1, D, c.eps, en);
+    L::gemv_f32(fc_emb, D, D, en, n, e2, s);
+    // h2 = fc_hidden @ rmsnorm_flat(R) per stream; Rm = h2 + e2
+    sec("embed_fc_emb");
+    rms_rows_kernel<<<n, 256, 0, s>>>(d_R, hid_n1, HD, c.eps, HN);
+    L::gemv_f32(fc_hid, D, D, HN, n * c.hc, H2, s);
+    add_bcast_kernel<<<dim3((HD + 255) / 256, n), 256, 0, s>>>(H2, e2, c.hc, D, Rm);
+    // attention half
+    sec("fc_hid");
+    hc_read(ahc, Rm, n, true, x);
+    sec("hc_attn");
+    L::gemv_f32(wq, 2 * c.q_dim(), D, x, n, pq, s);
+    L::gemv_f32(wk, c.kv_dim(), D, x, n, pk, s);
+    L::gemv_f32(wv, c.kv_dim(), D, x, n, pv, s);
+    L::gemv_f32(w_ix, as.ix_width(), D, x, n, pix, s);
+    sec("qkv_gemv");
+    if (mode == 0) {
+        if (!attn_run(as, aw, ast, asc, pq, pk, pv, pix, n, pos0, po, s, err, aopt, nullptr)) return false;
+    } else {
+        if (!attn_window_dev(as, aw, ast, asc, win, vb, n, pq, pk, pv, pix, po, s, err)) return false;
+        if (mode == 2 && !attn_window_commit_dev(as, aw, ast, win, vb, n, keep_dev, s, err)) return false;
+    }
+    sec("attn_run");
+    L::gemv_f32(wo, D, c.q_dim(), po, n, y, s);
+    gpu::hc_inject(Rm, y, raw, n, c.hc, D, s);
+    // MoE half
+    sec("o_inject");
+    hc_read(mhc, Rm, n, true, x);
+    sec("hc_mlp");
+    L::gemv_f32(router, c.n_exp, D, x, n, rlog, s);
+    gpu::route_topk(rlog, n, c.n_exp, c.top_k, c.norm_topk, ridx, rw, s);
+    L::gemv_f32(sh_g, c.I_shared, D, x, n, shg, s);
+    L::gemv_f32(sh_u, c.I_shared, D, x, n, shu, s);
+    swiglu_kernel<<<(n * c.I_shared + 255) / 256, 256, 0, s>>>(shg, shu, n * c.I_shared, sha);
+    L::gemv_f32(sh_d, D, c.I_shared, sha, n, shy, s);
+    L::gemv_f32(sh_gate, 1, D, x, n, sg, s);
+    sec("router_shared");
+    L::fwht128(x, xr, n, D, s);
+    moe_routed(n);
+    sec("moe_routed");
+    gpu::moe_merge(ye, rw, shy, sg, n, c.top_k, D, y, s);
+    gpu::hc_inject(Rm, y, raw, n, c.hc, D, s);
+    sec("merge_inject");
+    gpu::select_row(Rm, keep_dev, n, HD, Rsel, s);
+    if (d_tok_out) {
+        // final hyper-connection mixer + the target's lm_head on the selected row
+        hc_read(fhc, Rsel, 1, false, x);
+        L::fwht128(x, xlast, 1, D, s);
+        gemv_dense(tgt->head, xlast, 1, lg, c.V, s);
+        L::argmax_rows(lg, 1, c.V, d_tok_out, s);
+    }
+    return true;
+}
 
 bool Q4Mtp::step(const float* d_R, const int* toks, int n, int pos0, int* next_tok, std::string& err) {
     Impl& I = *p_;
-    const Q4Cfg& c = I.c;
     if (!I.arena) { err = "Q4Mtp::step before init"; return false; }
     if (n < 1 || n > I.M) { err = "MTP step: n out of range"; return false; }
     if (pos0 < 0 || pos0 + n > I.max_ctx) { err = "MTP step: context full"; return false; }
     cudaStream_t s = I.s;
-    const int D = c.D, HD = c.hcD();
     auto tprev = std::chrono::steady_clock::now();
     auto sec = [&](const char* name) {
         if (!profile) return;
@@ -355,64 +450,96 @@ bool Q4Mtp::step(const float* d_R, const int* toks, int n, int pos0, int* next_t
     };
     ++I.prof_calls;
     if (!cu_ok(cudaMemcpyAsync(I.d_ids, toks, n * sizeof(int), cudaMemcpyHostToDevice, s), "MTP ids H2D", err)) return false;
-    // e2 = fc_embedding @ rmsnorm(embed[t])   (the embedding rows are stored in the FWHT-128 domain: rotate back)
-    L::embed_s8k(I.tgt->embed.p, D, I.d_ids, n, I.E, s);
-    L::fwht128(I.E, I.Ex, n, D, s);
-    rms_rows_kernel<<<n, 256, 0, s>>>(I.Ex, I.emb_n1, D, c.eps, I.en);
-    L::gemv_f32(I.fc_emb, D, D, I.en, n, I.e2, s);
-    // h2 = fc_hidden @ rmsnorm_flat(R) per stream; Rm = h2 + e2   (d_R may alias Rm's last row: it is consumed into HN first)
-    sec("embed_fc_emb");
-    rms_rows_kernel<<<n, 256, 0, s>>>(d_R, I.hid_n1, HD, c.eps, I.HN);
-    L::gemv_f32(I.fc_hid, D, D, I.HN, n * c.hc, I.H2, s);
-    add_bcast_kernel<<<dim3((HD + 255) / 256, n), 256, 0, s>>>(I.H2, I.e2, c.hc, D, I.Rm);
-    // attention half
-    sec("fc_hid");
-    I.hc_read(I.ahc, I.Rm, n, true, I.x);
-    sec("hc_attn");
-    L::gemv_f32(I.wq, 2 * c.q_dim(), D, I.x, n, I.pq, s);
-    L::gemv_f32(I.wk, c.kv_dim(), D, I.x, n, I.pk, s);
-    L::gemv_f32(I.wv, c.kv_dim(), D, I.x, n, I.pv, s);
-    L::gemv_f32(I.w_ix, I.as.ix_width(), D, I.x, n, I.pix, s);
-    sec("qkv_gemv");
-    if (!attn_run(I.as, I.aw, I.ast, I.asc, I.pq, I.pk, I.pv, I.pix, n, pos0, I.po, s, err, I.aopt, nullptr)) return false;
-    sec("attn_run");
-    L::gemv_f32(I.wo, D, c.q_dim(), I.po, n, I.y, s);
-    gpu::hc_inject(I.Rm, I.y, I.raw, n, c.hc, D, s);
-    // MoE half
-    sec("o_inject");
-    I.hc_read(I.mhc, I.Rm, n, true, I.x);
-    sec("hc_mlp");
-    L::gemv_f32(I.router, c.n_exp, D, I.x, n, I.rlog, s);
-    gpu::route_topk(I.rlog, n, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, s);
-    L::gemv_f32(I.sh_g, c.I_shared, D, I.x, n, I.shg, s);
-    L::gemv_f32(I.sh_u, c.I_shared, D, I.x, n, I.shu, s);
-    swiglu_kernel<<<(n * c.I_shared + 255) / 256, 256, 0, s>>>(I.shg, I.shu, n * c.I_shared, I.sha);
-    L::gemv_f32(I.sh_d, D, c.I_shared, I.sha, n, I.shy, s);
-    L::gemv_f32(I.sh_gate, 1, D, I.x, n, I.sg, s);
-    sec("router_shared");
-    L::fwht128(I.x, I.xr, n, D, s);
-    I.moe_routed(n);
-    sec("moe_routed");
-    gpu::moe_merge(I.ye, I.rw, I.shy, I.sg, n, c.top_k, D, I.y, s);
-    gpu::hc_inject(I.Rm, I.y, I.raw, n, c.hc, D, s);
-    sec("merge_inject");
+    if (!I.body(n, d_R, I.d_ids, 0, pos0, nullptr, next_tok ? I.d_arg : nullptr, sec, err)) return false;
     I.last_n = n;
-    if (next_tok) {
-        // final hyper-connection mixer + the target's lm_head on the last row
-        const float* Rl = I.Rm + static_cast<size_t>(n - 1) * HD;
-        I.hc_read(I.fhc, Rl, 1, false, I.x);
-        L::fwht128(I.x, I.xlast, 1, D, s);
-        gemv_dense(I.tgt->head, I.xlast, 1, I.lg, c.V, s);
-        L::argmax_rows(I.lg, 1, c.V, I.d_arg, s);
-        if (!cu_ok(cudaMemcpyAsync(next_tok, I.d_arg, sizeof(int), cudaMemcpyDeviceToHost, s), "MTP argmax D2H", err)) return false;
-    }
+    if (next_tok && !cu_ok(cudaMemcpyAsync(next_tok, I.d_arg, sizeof(int), cudaMemcpyDeviceToHost, s), "MTP argmax D2H", err)) return false;
     const bool okf = cu_ok(cudaStreamSynchronize(s), "MTP step", err);
     sec("head_sync");
     return okf;
 }
 
+// ------------------------------------------------------------------------------------------------ graph-based speculative cycle
+void Q4Mtp::set_graphs(bool on) { p_->use_graphs = on; }
+
+bool Q4Mtp::spec_init(int K, std::string& err) {
+    Impl& I = *p_;
+    if (!I.arena) { err = "Q4Mtp::spec_init before init"; return false; }
+    if (K < 1 || K > 3) { err = "spec_init: 1 <= K <= 3"; return false; }
+    I.K = K;
+    return true;
+}
+
+// d1 (host) is the first draft of the next window whose first position is pn; chains the draft steps 2..K from the drafter's Rsel.  drafts[0..K-1] out.
+bool Q4Mtp::spec_prime(int pn, int d1, int* drafts, std::string& err) {
+    Impl& I = *p_;
+    cudaStream_t s = I.s;
+    const int hp[2] = {pn, d1};
+    if (!cu_ok(cudaMemcpyAsync(I.d_pn, &hp[0], sizeof(int), cudaMemcpyHostToDevice, s), "pn H2D", err) || !cu_ok(cudaMemcpyAsync(I.d_dr, &hp[1], sizeof(int), cudaMemcpyHostToDevice, s), "d1 H2D", err))
+        return false;
+    for (int j = 1; j < I.K; ++j)
+        if (!I.draft_step(j, err)) return false;
+    gpu::pack_report(I.d_pn, I.d_pn, I.d_dr, I.d_report, s);   // (keep / am slots unused here)
+    if (!cu_ok(cudaMemcpyAsync(I.h_report, I.d_report, 16 * sizeof(int), cudaMemcpyDeviceToHost, s), "report D2H", err) || !cu_ok(cudaStreamSynchronize(s), "spec_prime", err)) return false;
+    for (int j = 0; j < I.K; ++j) drafts[j] = I.h_report[5 + j];
+    return true;
+}
+
+// draft step j (1-based, j >= 1): Rsel + the token d_dr[j - 1] at position (next window start) - 1 + j -> d_dr[j]; graph-captured after one eager call
+bool Q4Mtp::Impl::draft_step(int j, std::string& err) {
+    auto launch = [&](cudaStream_t st) -> bool {
+        gpu::scalar_sum(d_pos, d_pn, nullptr, j - 1, st);
+        attn_win_set_pos_dev(as, win, d_pos, 0, 1, st);
+        const std::function<void(const char*)> nosec = [](const char*) {};
+        return body(1, Rsel, d_dr + (j - 1), 1, 0, nullptr, d_dr + j, nosec, err);
+    };
+    return run_graph(gstep[j], gstate_step[j], launch, err);
+}
+
+bool Q4Mtp::Impl::run_graph(cudaGraphExec_t& ge, int& state, const std::function<bool(cudaStream_t)>& body_fn, std::string& err) {
+    if (state == 0 || !use_graphs) {   // first call: eagerly (kernel warm-up)
+        const bool ok = body_fn(s);
+        if (ok && use_graphs) state = 1;
+        return ok;
+    }
+    if (state == 1) {
+        if (!cu_ok(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "MTP graph begin", err)) return false;
+        const bool bok = body_fn(s);
+        cudaGraph_t g = nullptr;
+        cudaError_t e = cudaStreamEndCapture(s, &g);
+        if (!bok || e != cudaSuccess) { if (g) cudaGraphDestroy(g); if (e != cudaSuccess) err = std::string("MTP graph end: ") + cudaGetErrorString(e); return false; }
+        e = cudaGraphInstantiate(&ge, g, 0);
+        cudaGraphDestroy(g);
+        if (e != cudaSuccess) { err = std::string("MTP graph instantiate: ") + cudaGetErrorString(e); return false; }
+        state = 2;
+    }
+    return cu_ok(cudaGraphLaunch(ge, s), "MTP graph launch", err);
+}
+
+// after eng.spec_launch(window of N = K + 1 tokens): the refresh window with the TRUE residuals of the kept rows (the drafter's KV; draft 1 of the next round from its last
+// row), the draft steps 2..K, and the report [keep, argmax rows, drafts] -> rep[16] (host, one sync)
+bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std::string& err) {
+    Impl& I = *p_;
+    cudaStream_t s = I.s;
+    if (N != I.K + 1) { err = "spec: window size does not match K"; return false; }
+    auto refresh = [&](cudaStream_t st) -> bool {
+        gpu::build_refresh_ids(sd.ids, sd.am, sd.keep, N, I.d_ids, st);
+        attn_win_set_pos_dev(I.as, I.win, sd.p0, 0, N, st);
+        const std::function<void(const char*)> nosec = [](const char*) {};
+        if (!I.body(N, sd.R, I.d_ids, 2, 0, sd.keep, I.d_dr, nosec, err)) return false;
+        gpu::scalar_sum(I.d_pn, sd.p0, sd.keep, 0, st);   // the next window starts here
+        return true;
+    };
+    if (!I.run_graph(I.gref[N], I.gstate_ref[N], refresh, err)) return false;
+    for (int j = 1; j < I.K; ++j)
+        if (!I.draft_step(j, err)) return false;
+    gpu::pack_report(sd.keep, sd.am, I.d_dr, I.d_report, s);
+    if (!cu_ok(cudaMemcpyAsync(I.h_report, I.d_report, 16 * sizeof(int), cudaMemcpyDeviceToHost, s), "report D2H", err) || !cu_ok(cudaStreamSynchronize(s), "spec round", err)) return false;
+    std::memcpy(rep, I.h_report, 16 * sizeof(int));
+    return true;
+}
+
 // ------------------------------------------------------------------------------------------------ greedy speculative loop
-bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, std::vector<int>& out, SpecStats& st, std::string& err) {
+bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, std::vector<int>& out, SpecStats& st, std::string& err, bool graphs) {
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     if (P < 1 || K < 1 || K > 3) { err = "spec: P >= 1 and 1 <= K <= 3"; return false; }
@@ -437,6 +564,36 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
     }
     const auto t_start = clk::now();
     int win[16];
+    if (graphs && eng.window_ok(K + 1)) {
+        // graph-based cycle: per round one verify graph + commit graph + the drafter's graphs, one host sync (PLE rows, ids and positions go in, keep / tokens come out)
+        if (!mtp.spec_init(K, err)) return false;
+        int dr[4] = {0, 0, 0, 0}, rep[16];
+        if (!mtp.spec_prime(eng.pos(), d[0], dr, err)) return false;
+        while (static_cast<int>(out.size()) < gen) {
+            out.push_back(cur);
+            if (static_cast<int>(out.size()) >= gen) break;
+            if (eng.pos() + K + 1 > eng.opt.max_ctx) { err = "spec: context full"; return false; }
+            const auto t0 = clk::now();
+            win[0] = cur;
+            for (int j = 0; j < K; ++j) win[1 + j] = dr[j];
+            if (!eng.spec_launch(win, K + 1, err)) return false;
+            if (!mtp.spec_enqueue_wait(eng.spec_dev(), K + 1, rep, err)) return false;
+            const auto t1 = clk::now();
+            const int keep = rep[0], a = keep - 1;
+            if (keep < 1 || keep > K + 1) { err = "spec: bad accepted count " + std::to_string(keep); return false; }
+            for (int j = 0; j <= std::min(a, K - 1); ++j) st.tried[j]++;
+            for (int j = 0; j < a; ++j) st.accepted[j]++;
+            eng.spec_finish(keep);
+            for (int j = 0; j < a && static_cast<int>(out.size()) < gen; ++j) out.push_back(win[1 + j]);
+            cur = rep[1 + a];
+            for (int j = 0; j < K; ++j) dr[j] = rep[5 + j];
+            ++st.rounds;
+            st.verify_ms += ms(t0, t1);
+        }
+        st.emitted = static_cast<long>(out.size());
+        st.total_ms = ms(t_start, clk::now());
+        return true;
+    }
     while (static_cast<int>(out.size()) < gen) {
         out.push_back(cur);
         if (static_cast<int>(out.size()) >= gen) break;

@@ -60,6 +60,15 @@ public:
     // spec_commit must not be followed by anything else.
     bool forward_spec(const int* ids, int N, int* argmax_out, std::string& err);
     bool spec_commit(int n_keep, std::string& err);
+    // ---- graph-based speculative window (the mixers' window-graph interface, q4_mixers.hpp).  spec_launch enqueues, WITHOUT a host sync: the ids / PLE rows H2D, the verify
+    // graph of size N (embed -> 40 layers -> head -> device argmax -> device accept) and the commit graph (mixer state, PLE conv history of the first `keep` rows).  The
+    // results stay on the device (spec_dev()): argmax of every row, `keep` = 1 + the accepted drafts, the streams of the window rows.  After the host has read `keep`
+    // (one sync per round, done by the caller) it must call spec_finish(keep): positions, the PLE context, the mixers' host trackers.
+    bool window_ok(int N) const;
+    bool spec_launch(const int* ids, int N, std::string& err);
+    void spec_finish(int keep);
+    struct SpecDev { const int* ids; const int* am; const int* keep; const int* p0; const float* R; };
+    SpecDev spec_dev() const;
     // device [rows][hc*D]: the residual streams after layer 39 of the last forward() / forward_spec() (the MTP drafter's input); valid until the next forward
     const float* streams_dev() const;
     cudaStream_t stream() const;
