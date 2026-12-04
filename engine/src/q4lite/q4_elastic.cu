@@ -250,6 +250,66 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
             I.lt_tokens = lt_tokens;
             if (!opt.quiet) std::printf("q4lite tier: the placement starts from the usage profile %s (%.0f tokens)\n", opt.usage_path.c_str(), lt_tokens);
         }
+        // a floor of card residents per slab size class: the swaps pair slabs of the same size, so a class with nothing on the card (Balanced: the 1.39 MB class, the coldest by hit per byte) could never swap.
+        // The prefix that will be on the card is estimated from the free memory; the hottest members of a class that is short of the floor take the place of the coldest entries at the end of the prefix.
+        {
+            size_t fr = 0, tb = 0;
+            cudaMemGetInfo(&fr, &tb);
+            uint64_t av = fr > opt.floor_bytes ? fr - opt.floor_bytes : 0;
+            if (opt.vram_cap_bytes) av = std::min<uint64_t>(av, opt.vram_cap_bytes);
+            const uint64_t chunks = std::min<uint64_t>((I.total + gran_ - 1) / gran_, av / gran_);
+            const uint64_t pest = std::min<uint64_t>(I.total, chunks * gran_);
+            const size_t floor_n = static_cast<size_t>(std::max(1, cfg.n_layers));   // one per layer
+            std::map<uint32_t, size_t> in_prefix, in_all;
+            size_t cut = 0;
+            uint64_t acc = 0;
+            for (size_t i = 0; i < order.size(); ++i) {
+                const uint32_t sz = static_cast<uint32_t>(model.experts[order[i]].body_bytes);
+                ++in_all[sz];
+                if (cut == i && acc + sz <= pest) { acc += sz; cut = i + 1; ++in_prefix[sz]; }
+            }
+            if (cut > 0 && cut < order.size()) {
+                std::vector<uint32_t> prefix(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(cut)), rest(order.begin() + static_cast<std::ptrdiff_t>(cut), order.end());
+                bool changed = false;
+                for (const auto& c : in_all) {
+                    const uint32_t sz = c.first;
+                    const size_t want = std::min(floor_n, c.second);
+                    size_t have = in_prefix[sz];
+                    while (have < want) {
+                        auto it = std::find_if(rest.begin(), rest.end(), [&](uint32_t k) { return static_cast<uint32_t>(model.experts[k].body_bytes) == sz; });
+                        if (it == rest.end()) break;
+                        const uint32_t k = *it;
+                        rest.erase(it);
+                        uint64_t freed = 0;
+                        std::vector<uint32_t> out;
+                        while (freed < sz) {   // the coldest entries of other classes that stay above their own floor make room
+                            int found = -1;
+                            for (size_t j = prefix.size(); j-- > 0;) {
+                                const uint32_t sj = static_cast<uint32_t>(model.experts[prefix[j]].body_bytes);
+                                if (sj != sz && in_prefix[sj] > std::min(floor_n, in_all[sj])) { found = static_cast<int>(j); break; }
+                            }
+                            if (found < 0) break;
+                            const uint32_t sj = static_cast<uint32_t>(model.experts[prefix[static_cast<size_t>(found)]].body_bytes);
+                            freed += sj;
+                            --in_prefix[sj];
+                            out.push_back(prefix[static_cast<size_t>(found)]);
+                            prefix.erase(prefix.begin() + found);
+                        }
+                        if (freed < sz) { rest.insert(rest.begin(), k); rest.insert(rest.begin(), out.rbegin(), out.rend()); changed = true; break; }
+                        prefix.push_back(k);
+                        ++in_prefix[sz];
+                        ++have;
+                        rest.insert(rest.begin(), out.rbegin(), out.rend());
+                        changed = true;
+                    }
+                }
+                if (changed) {
+                    order = prefix;
+                    order.insert(order.end(), rest.begin(), rest.end());
+                    if (!opt.quiet) std::printf("q4lite tier: the placement keeps at least %zu experts of every slab size on the card so the swaps can pair them\n", floor_n);
+                }
+            }
+        }
         uint64_t at = 0;
         I.starts.clear();
         for (uint32_t k : order) {
