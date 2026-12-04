@@ -1,8 +1,10 @@
 // src/prefill/kernels.cu - see include/strata/prefill/kernels.hpp.
 #include "strata/prefill/kernels.hpp"
+#include "strata/prefill/qsa_query_rows.hpp"
 #include "strata/prefill/gdn_chunk.hpp"
 #include "strata/prefill/gdn_probe.hpp"
 #include "strata/kernels/mrope.hpp"
+#include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/router_top10.hpp"
 #include "strata/core/emulate.hpp"
@@ -2532,7 +2534,7 @@ __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, i
 // the query) in ONE pass over a head's row.  The same arithmetic in the same order as the pair: the sum of squares goes
 // through the same block_sum, the scaled value is (s * x) * w as a float (the pair stored it and reloaded it), and a
 // rotated pair is rotated with rope_kernel's own expressions.  What changes is the traffic: the q chain read and wrote
-// the 24 heads' rows four times (split, norm read, norm write, rope read/write), this reads the source once and writes
+// the query heads' rows four times (split, norm read, norm write, rope read/write), this reads the source once and writes
 // the result once, and the rope runs in the block that already holds the row instead of 32-thread blocks.
 // Idea: halo-box/strix-llama.cpp #213 ("fused RMS norm + multi-section RoPE", MIT, The ggml authors); the kernel is ours.
 // in[t * in_ts + h * in_hs + d] -> out[t * out_ts + h * dim + d]; in and out may be the same buffer (a block reads its whole
@@ -2579,18 +2581,17 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
         o[tid] = sv[tid];
     }
 }
-__global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T) {
+__global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * 24 * 256) return;
-    const int64_t t = i / (24 * 256), h = (i / 256) % 24, d = i % 256;
-    q[i] = qf[t * 24 * 512 + h * 512 + d];
+    if (i >= n) return;
+    q[i] = qf[CompiledQsaQueryRows::query_offset(i)];
 }
 __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __restrict__ qf, uint16_t* __restrict__ o16,
-                                 int64_t T, int64_t ld16) {
+                                 int64_t n, int64_t ld16) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * 24 * 256) return;
-    const int64_t t = i / (24 * 256), h = (i / 256) % 24, d = i % 256;
-    o16[t * ld16 + h * 256 + d] = hf(a[i] * (1.0f / (1.0f + expf(-qf[t * 24 * 512 + h * 512 + 256 + d]))));
+    if (i >= n) return;
+    const float gate = qf[CompiledQsaQueryRows::query_offset(i) + CompiledQsaQueryRows::head_dim];
+    o16[CompiledQsaQueryRows::output_offset(i, ld16)] = hf(a[i] * (1.0f / (1.0f + expf(-gate))));
 }
 
 // one block per (token, kv head, 64-value group); 64 threads. KV streaming: the pool page only if the block is
@@ -2598,7 +2599,7 @@ __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __res
 __global__ void kv_append_kernel(const float* __restrict__ K, const float* __restrict__ V, int64_t pos0,
                                  const int32_t* __restrict__ table, int64_t page_size, uint16_t* k_pool,
                                  uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-                                 strata::kernels::KvHostPools host, strata::kernels::KvHostPools stage) {
+                                 strata::kernels::KvHostPools host, strata::kernels::KvHostPools stage STRATA_KVF8_PARAM(fp8)) {
     const int64_t t = blockIdx.x;
     const int kvh = blockIdx.y, g = blockIdx.z >> 1;
     const bool is_v = (blockIdx.z & 1) != 0;
@@ -2621,9 +2622,12 @@ __global__ void kv_append_kernel(const float* __restrict__ K, const float* __res
     if ((threadIdx.x & 31) == 0) wm[threadIdx.x >> 5] = a;
     __syncthreads();
     const float amax = fmaxf(wm[0], wm[1]);
-    const uint16_t sb = hf(amax / 127.0f);
+    const uint16_t sb = hf(amax / (STRATA_KVF8_IS(fp8) ? strata::kernels::kKvFp8Max : 127.0f));
     const float sf = __half2float(__ushort_as_half(sb));
     int q = 0;
+    if (STRATA_KVF8_IS(fp8)) {   // --kv fp8: E4M3 bytes in the int8 layout (kv_fp8.hpp)
+        if (sf > 0.0f) q = (int) (int8_t) strata::kernels::kv_fp8_from_f32(x / sf);
+    } else
     if (sf > 0.0f) { q = __float2int_rn(x / sf); q = q < -127 ? -127 : (q > 127 ? 127 : q); }
     if (page >= 0) {
         (is_v ? v_q : k_q)[row * 256 + d] = (int8_t) q;
@@ -2903,7 +2907,7 @@ void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const in
     if (T <= 0) return;
     kv_append_kernel<<<dim3((unsigned) T, 2, 8), 64, 0, (cudaStream_t) stream>>>(
         K, V, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale,
-        host ? *host : strata::kernels::KvHostPools{}, stage ? *stage : strata::kernels::KvHostPools{});
+        host ? *host : strata::kernels::KvHostPools{}, stage ? *stage : strata::kernels::KvHostPools{} STRATA_KVF8_ARG);
     check("kv_append");
 }
 void set_act_f16(bool on) {
@@ -3578,12 +3582,14 @@ void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, in
     check("rms_rope_rows");
 }
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {
-    split_q_kernel<<<blocks_for(T * 24 * 256), 256, 0, (cudaStream_t) stream>>>(q_full, q, T);
+    const int64_t n = CompiledQsaQueryRows::elements(T);
+    split_q_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(q_full, q, n);
     check("split_q");
 }
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16) {
-    gate_attn_kernel<<<blocks_for(T * 24 * 256), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T,
-                                                                                ld16 > 0 ? ld16 : 24 * 256);
+    const int64_t n = CompiledQsaQueryRows::elements(T);
+    gate_attn_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, n,
+                                                                      CompiledQsaQueryRows::output_stride(ld16));
     check("gate_attn");
 }
 

@@ -17,6 +17,7 @@
 #include <mutex>
 #include <string>
 #include "strata/sycl_queue.hpp"
+#include "strata/core/geometry.hpp"
 
 namespace strata {
 // STRATA_SYCL_A770_FAST=1 (opt-in, experimental, PR #1710): the A770 router and 64-bit paired payload transfers.
@@ -168,7 +169,8 @@ inline uint32_t spin_max(const sycl::queue& q) {
     std::lock_guard<std::mutex> lk(mu);
     const char* e = std::getenv("STRATA_SPIN_MAX");
     const std::string drv = intel_gpu_driver();
-    const uint32_t v = spin_bound_for(e ? std::atol(e) : 0, drv, drv.empty() && intel_gpu_gen(d) == IntelGpuGen::Battlemage,
+    const long def_ov = (drv.empty() && strata::core::kCompiledGeometry.n_embd != 2560) ? 500000L : 0L;
+    const uint32_t v = spin_bound_for(e ? std::atol(e) : def_ov, drv, drv.empty() && intel_gpu_gen(d) == IntelGpuGen::Battlemage,
                                       spin_host_waits_flag().load(), spin_long_drafts_flag().load());
     auto it = cache.find(d);
     if (it == cache.end() || it->second != v) {

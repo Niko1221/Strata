@@ -792,6 +792,8 @@ class RocmSplitLayout(unittest.TestCase):
                          if rel.endswith("rocm_version.h") else "")
         if hipcc:
             (p / "bin/hipcc").chmod(0o755)              # shutil.which only answers for an executable file
+            if sys.platform == "win32":                 # ...and on Windows only for a name with an executable extension (ROCm there ships hipcc.exe): the same compiler, found on PATH
+                (p / "bin/hipcc.exe").write_text("")
         return p
 
     def env(self, **kw):

@@ -526,19 +526,17 @@ def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier:
 #: top-1 agreement with the unpruned run 100 / 98-100 / 97.5-98 %, mean KL 1e-4 / 1e-3 / 1.6e-2: medium is +9 to 10 % for about 1 word in 60 different on code).  Off by default; the person turns it on.
 SKIP_TAU_MEDIUM = 0.05
 EXPERT_SKIP_WORDS = ("off", "medium")
-EXPERT_SKIP_PLATFORMS = ("linux",)       # measured on Linux only; Windows, HIP, SYCL and Metal are not offered until they are measured
 EXPERT_SKIP_NOTE = "Faster, slightly less exact (about 1 word in 60 differs)."
+EXPERT_SKIP_NO_ENGINE = frozenset({"metal"})     # the Mac's engine has no skip kernel (0.2.26, owner 2026-12-04: every other Ling engine is offered it, as the desktop app does)
 
 
-def expert_skip_applies(backend: str | None, card_gib: float | None, tier: str | None, platform: str | None = None) -> bool:
-    """Is the expert skip offered here: the NVIDIA CUDA engine on Linux, a card of the 24 GB class (CLASS_24_GIB up to CLASS_32_GIB: the 3090 and 4090), and a plan that streams experts (tier B or C; tier A gains nothing)."""
-    import sys as _sys
-    if str(backend or "cuda").lower() != "cuda" or not str(platform or _sys.platform).startswith(EXPERT_SKIP_PLATFORMS):
-        return False
-    return bool(card_gib and CLASS_24_GIB <= float(card_gib) < CLASS_32_GIB and tier in ("B", "C"))
+def expert_skip_applies(backend: str | None, card_gib: float | None = None, tier: str | None = None, platform: str | None = None) -> bool:
+    """Is the expert skip offered here: every Ling engine except the Mac's (Metal), on any card, tier and platform (measured: an RTX 3090 on Linux in tier B, +9 to 10 %; an RTX 5070 12 GB on Windows in tier C, +9 to 11 %).
+    It stays opt-in and off by default.  `card_gib`, `tier` and `platform` are accepted for the callers that pass them and no longer matter."""
+    return str(backend or "cuda").lower() not in EXPERT_SKIP_NO_ENGINE
 
 
-def skip_tau_args(word: str | None, backend: str | None, card_gib: float | None, tier: str | None, platform: str | None = None) -> list[str]:
+def skip_tau_args(word: str | None, backend: str | None, card_gib: float | None = None, tier: str | None = None, platform: str | None = None) -> list[str]:
     """`--skip-tau 0.05` when the person chose "medium" and the expert skip is offered here, else nothing."""
     if str(word or "").lower() == "medium" and expert_skip_applies(backend, card_gib, tier, platform):
         return ["--skip-tau", f"{SKIP_TAU_MEDIUM:g}"]

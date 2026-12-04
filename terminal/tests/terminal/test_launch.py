@@ -590,7 +590,7 @@ class AdoptRules(unittest.TestCase):
             d, m = self.files(h.base)
             src = Path(__file__).resolve().parents[2]
             cfg, problems = adopt.plan(family="qwen", model="IQ3_XXS", model_dir=m, data_dir=d, src=src, context=32768, kv=None,
-                                       model_name="qwen3.8-flash-next-iq3_xxs", family_def={}, log=h.base / "x.log", backend="sycl")
+                                       model_name="qwen3.8-flash-next-iq3_xxs", family_def={}, log=h.base / "x.log", backend="sycl", platform="linux")
             self.assertEqual(problems, [])
             a = cfg["args"]
             self.assertEqual(a[a.index("--max-context") + 1], "32768")
@@ -608,7 +608,7 @@ class AdoptRules(unittest.TestCase):
                 d, m = self.files(h.base)
                 for ctx, reserve in ((32768, "1024"), (65536, "2048")):
                     cfg, problems = adopt.plan(family="qwen", model="IQ3_XXS", model_dir=m, data_dir=d, src=Path(__file__).resolve().parents[2],
-                                               context=ctx, kv=None, model_name="x", family_def={}, log=h.base / "x.log", backend="sycl")
+                                               context=ctx, kv=None, model_name="x", family_def={}, log=h.base / "x.log", backend="sycl", platform="linux")
                     self.assertEqual(problems, [])
                     a = cfg["args"]
                     for w in want:

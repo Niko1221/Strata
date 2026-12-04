@@ -2975,6 +2975,20 @@ struct InkCudaRunner {
     int tree_cap = 16;
     int max_passes_override = 0;  // 0 = full 3 passes (48 visits); 1 or 2 = early-pass exit probe!
     InkKvDtype kv_dtype = InkKvDtype::FP16;
+    // The 0.2.26 default rule of the tensor-core attention (ink_attn_tc.cuh, tcattn::kRuleMinCtx): the one-token step of an FP8 K/V, on a card whose set does not carry TC_ATTN, not COMPACT, one slot, sm_80+, no
+    // drafter loaded (tc_rule_block: set by the backend when it is). The kernel call itself checks the K/V capacity (65536 positions or more) and the step (M == 1, no tree).
+    bool tc_rule_block = false;
+    int tc_rule_cc8 = -1;   // -1 unknown, 0 no, 1 yes: the primary card is sm_80 or newer (asked once)
+    bool tc_rule_possible() {
+        if (tc_rule_block || !tcattn::rule_env_on() || kv_dtype != InkKvDtype::FP8 || max_slots != 1 || m.ls_active || m.ep2_active) return false;
+        const Sm120Cfg& c = sm120_cfg(m.primary_gpu);
+        if (c.tc_attn || c.compact) return false;
+        if (tc_rule_cc8 < 0) {
+            int major = 0;
+            tc_rule_cc8 = (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, m.primary_gpu) == cudaSuccess && major >= 8) ? 1 : 0;
+        }
+        return tc_rule_cc8 == 1;
+    }
 
     // KV Cache (48 visits: 40 SWA in VRAM, 8 Global split across VRAM + zero-copy mapped pinned host RAM!)
     InkKvVisitDesc kv_desc[kInkVisits]{};
@@ -3424,7 +3438,7 @@ struct InkCudaRunner {
             const size_t rtx_extra_res =
                 ((s120_r.fp8_cache && !m.ls_active) ? ((size_t)s120_r.ws_extra_fp8_mib << 20) : 0ull) +
                 ((s120_r.dspark_opt && !s120_r.exact && max_slots >= 2 && m.man.has_dspark) ? ((size_t)s120_r.ws_extra_dspark_mib << 20) : 0ull) +
-                (s120_r.tc_attn ? (size_t)tree_cap * (size_t)std::max(0, tcattn::splits_dev(m.primary_gpu) + 1 - kInkAttnMaxSplits) * kInkHeads * (kInkHeadDim + 2) * 4 : 0ull);   // TC_ATTN: the larger split-K partial buffers (a 5090: 32 x 54 x 24 x 130 x 4 = 13 MiB; a 5060 Ti: none)
+                ((s120_r.tc_attn || tc_rule_possible()) ? (size_t)tree_cap * (size_t)std::max(0, tcattn::splits_dev(m.primary_gpu) + 1 - kInkAttnMaxSplits) * kInkHeads * (kInkHeadDim + 2) * 4 : 0ull);   // TC_ATTN: the larger split-K partial buffers (a 5090: 32 x 54 x 24 x 130 x 4 = 13 MiB; a 5060 Ti: none)
             // RTX 5060 Ti row ("compact"): the all-VRAM expert set sizes the workspaces after the K/V itself, so its own, smaller reserve is used.
             // Every other case, with every switch off included, keeps the shipped reserve (the 5060 Ti hand-over applied the smaller one to every
             // all-VRAM load, which moved the KV split from 4352 to 4096 device tokens on an A4000: review finding B1).
@@ -3714,7 +3728,7 @@ struct InkCudaRunner {
 
         const size_t MB = (size_t)max_batch;
         const size_t sp_cap = std::max<size_t>(std::max<size_t>((size_t)kInkAttnMaxSplits, (size_t)tree_cap * kInkAttnMaxSplits),   // #6671: a tree uses the M == 1 split count
-                                               sm120_cfg(m.primary_gpu).tc_attn ? (size_t)tree_cap * (size_t)(tcattn::splits_dev(m.primary_gpu) + 1) : (size_t)0);   // TC_ATTN: the card's slices + the verify tail per head (85 on a 5090, 18 on a 5060 Ti)
+                                               (sm120_cfg(m.primary_gpu).tc_attn || tc_rule_possible()) ? (size_t)tree_cap * (size_t)(tcattn::splits_dev(m.primary_gpu) + 1) : (size_t)0);   // TC_ATTN: the card's slices + the verify tail per head (85 on a 5090, 18 on a 5060 Ti)
         const size_t x_bf16_elems = m.all_sf4_vram
             ? std::max<size_t>(MB * (size_t)(3 * kInkHidden), 256ull * kInkDsparkInter)
             : (MB * (size_t)std::max(kInkDsparkInter, std::max(kInkQDim, kInkHidden)));
@@ -5896,12 +5910,14 @@ struct InkCudaRunner {
                 dim3 gsp(kInkKVHeads, n_sp, M);
                 // fast only (STRATA_INK_SM120_TC_ATTN): tensor-core split-K for the global visits; falls back to the old kernels for K8V8 / K8V4 KV, SWA visits and prefill chunks
                 bool tc_done = false;
-                if (!is_swa && !dpol_short_kv && sm120_cfg(m.primary_gpu).tc_attn && (mode == 2 || (mode == 0 && M <= 16) || mode == 1)) {
+                const bool tc_set = sm120_cfg(m.primary_gpu).tc_attn;
+                const bool tc_by_rule = !tc_set && tc_rule_possible() && mode == 0 && M == 1;   // the 0.2.26 default rule: the one-token step only
+                if (!is_swa && !dpol_short_kv && (tc_set || tc_by_rule) && (mode == 2 || (mode == 0 && M <= 16) || mode == 1)) {
                     const bool deep = (mode == 2 && d_tree_anc32 != nullptr);
                     tc_done = tcattn::launch(st, d_q, d_rel_table, d_sinks, kv_desc[visit], (mode == 1) ? d_slots : nullptr, slot0, d_pos,
                                              (mode == 2) ? d_k : nullptr, (mode == 2) ? d_v : nullptr,
                                              (mode == 2) ? (deep ? d_tree_anc32 : d_tree_anc) : nullptr, (mode == 2) ? d_tree_dep : nullptr,
-                                             deep ? (int)kInkMaxTree : (int)kInkMaxTreeDepth, d_attn_pm, d_attn_pl, d_attn_po, M);
+                                             deep ? (int)kInkMaxTree : (int)kInkMaxTreeDepth, d_attn_pm, d_attn_pl, d_attn_po, M, 0, 0, tcattn::nbuf_cfg(), tcattn::depth_cfg(), tc_by_rule);
                 }
                 if (tc_done) {
                 } else if (mode == 2 && is_swa && M >= 2 && M <= 16 && d_tree_anc32 != nullptr && max_slots == 1 && ink_5090_draftpol_on(m.primary_gpu)) {
@@ -7467,10 +7483,22 @@ struct InkCudaRunner {
             v_cpu.push_back(run_lane(false));
             v_card.push_back(run_lane(true));
         }
+        // a noisy lane (its slowest round 25 % over its best) gets three more rounds, once
+        bool noisy = false;
+        if (!old_rule && (strata::core::ink_probe_spread(v_cpu) > 1.25 || strata::core::ink_probe_spread(v_card) > 1.25)) {
+            noisy = true;
+            for (int rep = 0; rep < 3; ++rep) {
+                v_cpu.push_back(run_lane(false));
+                v_card.push_back(run_lane(true));
+            }
+        }
         h.probing = false;
         const double t_cpu = strata::core::ink_probe_median(v_cpu);
         const double t_card = strata::core::ink_probe_median(v_card);
-        const bool exact = strata::core::ink_cold_lane_exact(t_cpu, t_card, old_rule);
+        // the lane rule compares the best round of each lane (a throttled or busy start only makes readings slower); the old rule keeps its single probe
+        const double b_cpu = old_rule ? t_cpu : strata::core::ink_probe_best(v_cpu);
+        const double b_card = old_rule ? t_card : strata::core::ink_probe_best(v_card);
+        const bool exact = strata::core::ink_cold_lane_exact(b_cpu, b_card, old_rule);
         h.set_lane(exact);
         if (ink_rtx5060ti_cfg(m.primary_gpu).compact_hybrid && !exact && t_cpu > 0.0 && t_card > 0.0 && h.dec_share_user < 0.0) {
             // COMPACT_HYBRID row: the split of the batched cold experts comes from this box's own two lane times (see auto_pcie_share)
@@ -7487,8 +7515,17 @@ struct InkCudaRunner {
         std::fill(h.h_use_batch.begin(), h.h_use_batch.end(), 0.0f);   // the eager copy lane counted its routing here
         if (h.d_trace_n) { INK_CK(cudaMemsetAsync(h.d_trace_n, 0, 4, st)); h.trace_flushed = 0; }
         INK_CK(cudaStreamSynchronize(st));
+        if (!old_rule) {
+            std::string rd_cpu, rd_card;
+            char nb[24];
+            for (double x : v_cpu) { std::snprintf(nb, sizeof(nb), "%s%.1f", rd_cpu.empty() ? "" : " ", x); rd_cpu += nb; }
+            for (double x : v_card) { std::snprintf(nb, sizeof(nb), "%s%.1f", rd_card.empty() ? "" : " ", x); rd_card += nb; }
+            std::fprintf(stderr, "[InkHybrid] cold experts: probe rounds (ms/token) CPU lane [%s], copy lane [%s]; best CPU %.1f / copy %.1f = %.2f (the CPU lane is kept below %.2f)%s\n",
+                         rd_cpu.c_str(), rd_card.c_str(), b_cpu, b_card, b_card > 0.0 ? b_cpu / b_card : 0.0, strata::core::kCpuClearlyFaster,
+                         noisy ? "; a noisy lane, three more rounds were taken" : "");
+        }
         std::fprintf(stderr, "[InkHybrid] cold experts: launch probe (%d decode steps each, median of %d): CPU lane %.1f ms/token, copy into the card %.1f ms/token -> %s%s\n",
-                     kTimed, (int)v_cpu.size(), t_cpu, t_card, exact ? "copied into the card and computed by its kernels (identical answers wherever an expert lives)"
+                     kTimed, (int)v_cpu.size(), t_cpu, t_card, exact ?"copied into the card and computed by its kernels (identical answers wherever an expert lives)"
                                                   : "computed on the CPU where they are (the answer can differ from an all-resident run in rounding)",
                      " (STRATA_INK_EXACT=1 or 0 forces a lane)");
     }

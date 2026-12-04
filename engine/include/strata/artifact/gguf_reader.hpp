@@ -908,6 +908,27 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;
 
+    // An in-file MTP tail is not a trunk layer.  `qwen4exp` files may carry nextn_predict_layers (Qwen4-35B-A3B:
+    // block_count 41 = 40 trunk + blk.40), as qwen35moe already does; the kernels and the layer split are the
+    // trunk's.  Read it here so block_count, compress_ratios and the compiled shape are compared on the trunk.
+    // Only a build whose compiled geometry has an in-file MTP block (q4_lite) reads it; the other shapes keep the
+    // code they had (no key read, no trunk subtraction), so their binaries do not change.
+    constexpr bool kMtpTail = core::kCompiledGeometry.n_mtp_layers > 0;
+    if constexpr (kMtpTail) {
+        int64_t n_mtp = 0;
+        if (const MetaValue* v = f.get(p + "nextn_predict_layers")) {
+            if (!v->is_num() || v->type == MetaType::F32 || v->type == MetaType::F64 || v->type == MetaType::BOOL)
+                return p + "nextn_predict_layers is not an integer";
+            n_mtp = (int64_t) v->u;
+            if (n_mtp < 0) return p + "nextn_predict_layers = " + std::to_string(n_mtp) + ", it cannot be negative";
+        }
+        if (n_mtp >= g.n_layers)
+            return p + "nextn_predict_layers = " + std::to_string(n_mtp) + " leaves no trunk in block_count = " +
+                   std::to_string(g.n_layers);
+        g.n_mtp_layers = n_mtp;
+        g.n_layers -= n_mtp;
+    }
+
     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
     if (!read_int("attention.value_length", value_length, false) ||
         !read_int("expert_shared_feed_forward_length", ff_shexp, false))
@@ -945,9 +966,15 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
     // block) exactly on the full-attention layers.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
+        // One entry per trunk layer; a file with an in-file MTP tail may list the tail too (Qwen4-35B-A3B lists 41
+        // for 40 trunk layers).  Only the trunk entries are checked - the tail is not a trunk layer.
+        // Only where the compiled shape has an in-file MTP block (q4_lite); every other shape accepts exactly the one entry per layer it always did.
+        const uint64_t listed = kMtpTail ? (uint64_t) g.n_layers + (uint64_t) g.n_mtp_layers : (uint64_t) g.n_layers;
+        if (v->type != MetaType::ARRAY || (v->count != (uint64_t) g.n_layers && v->count != listed) ||
+            v->items.size() != v->count)
             return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
-                   " layers";
+                   (kMtpTail ? " layers (or the " + std::to_string(listed) + " blocks with an in-file MTP tail)"
+                             : std::string(" layers"));
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's
         // Qwen3.8-Flash-Next-Uncensored GGUFs carry 48 zeros; 0.1.43 never read the key): it is treated as absent
         // and the compiled pooling block is used.  A list with any non-zero entry is checked in full below.

@@ -36,6 +36,9 @@ export const MAX_SESSIONS = 2;
 export const SCREENCAST_IDLE_MS = 10_000;
 export const TEMP_DIR_MAX_AGE_MS = 2 * 3600_000;
 const IDLE_TTL_MS = 5 * 60 * 1000;
+/** The first navigation of a browser that was just started also starts its renderer helper for the first time. On a cold machine (a new Chrome the system has not
+ *  verified yet, a CI virtual machine with two busy cores) that takes far longer than any later navigation, so it gets a longer wait than the 20 s of an ordinary command. */
+export const FIRST_NAVIGATE_TIMEOUT_MS = 75_000;
 
 /** The browser's DevTools address from the `DevToolsActivePort` file in its profile folder (line 1 the port, line 2 the path), or null while it is not there. */
 export function readDevToolsPortFile(profileDir) {
@@ -437,6 +440,8 @@ export function createVisualBrowserManager({
     ];
     const proc = spawn(found.path, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     sess.proc = proc;
+    sess.browserLog = '';                                  // the end of what the browser printed: said with a navigation that timed out
+    proc.stderr.on('data', chunk => { sess.browserLog = (sess.browserLog + chunk.toString('utf8')).slice(-2000); });
 
     const browserWsUrl = await new Promise((resolvePromise, rejectPromise) => {
       let stderr = '', settled = false;
@@ -630,6 +635,18 @@ export function createVisualBrowserManager({
     return snap;
   }
 
+  async function navigate(sess, url) {
+    const first = !sess.navigated;
+    try {
+      await sess.cdp.send('Page.navigate', { url }, first ? FIRST_NAVIGATE_TIMEOUT_MS : 20_000);
+      sess.navigated = true;
+    } catch (err) {
+      const said = String(sess.browserLog || '').split(/\r?\n/).map(x => x.trim()).filter(x => x && !/DevTools listening/i.test(x)).slice(-4).join(' | ').slice(-400);
+      if (said && /timed out/i.test(String(err?.message))) err.message += ` The browser said: ${said}`;
+      throw err;
+    }
+  }
+
   async function waitForLoad(sess, timeoutMs = 8000) {
     const start = Date.now();
     await sleep(180);
@@ -748,7 +765,7 @@ export function createVisualBrowserManager({
     sess.url = url;
     addStep(sess, 'open', stepLabel, sess.displayUrl);
     emit(sess, false);
-    await sess.cdp.send('Page.navigate', { url });
+    await navigate(sess, url);
     await waitForLoad(sess, 6000);
     const snap = await evaluate(sess, SNAPSHOT_EXPRESSION);
     await scanLoadedPage(sess, snap, `Viewing ${title}`);
@@ -825,7 +842,7 @@ export function createVisualBrowserManager({
       sess.displayUrl = `search://${q}`;
       sess.title = `${q} — Web Search`;
       sess.consoleErrors = [];
-      await sess.cdp.send('Page.navigate', { url: stageUrlFor(sess, q) });
+      await navigate(sess, stageUrlFor(sess, q));
       await waitForLoad(sess, 4000);
       const snap = await evaluate(sess, SNAPSHOT_EXPRESSION);
       await scanLoadedPage(sess, snap, `Results for "${q.slice(0, 28)}"`);
@@ -870,7 +887,7 @@ export function createVisualBrowserManager({
       sess.highlight = null;
       addStep(sess, 'open', `Opening ${checked.displayUrl.slice(0, 60)}`);
       emit(sess, false);
-      await sess.cdp.send('Page.navigate', { url: checked.url });
+      await navigate(sess, checked.url);
       await waitForLoad(sess, 9000);
       const snap = await evaluate(sess, SNAPSHOT_EXPRESSION);
       if (snap) {

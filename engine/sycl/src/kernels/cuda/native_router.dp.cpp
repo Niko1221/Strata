@@ -68,7 +68,7 @@ exceeds 128 bytes and may cause high register pressure. Consult with your
 hardware vendor to find the total register size available and adjust the code,
 or use smaller sub-group size to avoid high register pressure.
 */
-template <int NE>   // SYCL port: 512 (canonical) or 256 (the Coder) experts, 32 lanes x NE/32 values
+template <int NE, int K = 10>   // SYCL port: 512 (canonical) or 256 (Coder / Qwen4) experts, 32 lanes x NE/32 values
 __dpct_inline__ void route(const float *__restrict__ logits,
                            int32_t *__restrict__ ids,
                            float *__restrict__ weights) {
@@ -76,8 +76,8 @@ __dpct_inline__ void route(const float *__restrict__ logits,
     // blockIdx.x = the token (a multi-token launch; 0 for the single one)
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     logits += (size_t)item_ct1.get_group(2) * NE;
-        ids += (size_t)item_ct1.get_group(2) * 10;
-        weights += (size_t)item_ct1.get_group(2) * 10;
+        ids += (size_t)item_ct1.get_group(2) * K;
+        weights += (size_t)item_ct1.get_group(2) * K;
     if (item_ct1.get_local_id(1) != 0) return;
     const int lane = item_ct1.get_local_id(2);
     float values[NE / 32];
@@ -103,7 +103,7 @@ __dpct_inline__ void route(const float *__restrict__ logits,
         if (sycl::isnan(values[i])) values[i] = -FLT_MAX;
     }
     float selected = 0.0f, selected_sum = 0.0f;
-    for (int rank = 0; rank < 10; ++rank) {
+    for (int rank = 0; rank < K; ++rank) {
         float best = values[0];
         int expert = lane;
 #pragma unroll
@@ -112,19 +112,9 @@ __dpct_inline__ void route(const float *__restrict__ logits,
         }
 #pragma unroll
         for (int mask = 16; mask; mask >>= 1) {
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
             const float other = dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 best, mask);
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
             const int other_id = dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 expert, mask);
@@ -141,7 +131,7 @@ __dpct_inline__ void route(const float *__restrict__ logits,
     }
     selected_sum = sycl::max(warp_sum(selected_sum), 6.103515625e-5f);
     const float inverse_selected_sum = 1.0f / selected_sum;
-    if (lane < 10) weights[lane] = selected * inverse_selected_sum;
+    if (lane < K) weights[lane] = selected * inverse_selected_sum;
 }
 /*
 DPCT1110: The total declared local variable size in device function
@@ -309,5 +299,25 @@ void native_router_top10_multi_ne(const float* logits, int32_t* ids, float* weig
         ->template parallel_for<dpct_kernel_name<class route_256_multi>>(
             sycl::nd_range<3>(sycl::range(1, 1, (unsigned) n_tok) * sycl::range(1, 8, 32), sycl::range(1, 8, 32)),
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] { route<256>(logits, ids, weights); });
+}
+
+bool native_router_topk_supported(int n_expert, int k) {
+    return (n_expert == 512 && k == 10) || (n_expert == 256 && (k == 10 || k == 8));
+}
+
+void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream) {
+    if (k == 10 && (n_expert == 512 || n_expert == 256)) {
+        if (n_tok == 1 && n_expert == 512) native_router_top10(logits, ids, weights, stream);
+        else native_router_top10_multi_ne(logits, ids, weights, n_tok, n_expert, stream);
+        return;
+    }
+    if (!stream || n_tok < 1 || !(n_expert == 256 && k == 8) ||
+        !valid(logits, (size_t) n_tok * 256 * 4) || !valid(ids, (size_t) n_tok * 8 * 4) ||
+        !valid(weights, (size_t) n_tok * 8 * 4))
+        throw std::invalid_argument("native_router_topk: a stream, a supported (experts, k) and aligned buffers");
+    strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
+        ->template parallel_for<dpct_kernel_name<class route_256_top8_multi>>(
+            sycl::nd_range<3>(sycl::range(1, 1, (unsigned) n_tok) * sycl::range(1, 8, 32), sycl::range(1, 8, 32)),
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] { route<256, 8>(logits, ids, weights); });
 }
 }

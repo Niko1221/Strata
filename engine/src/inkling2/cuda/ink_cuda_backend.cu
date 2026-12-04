@@ -880,6 +880,7 @@ public:
             }
         }
         strata::ink::ink_alloc_throws() = false;
+        if (dspark_ && dspark_->ready) runner_->tc_rule_block = true;   // the default rule of the tensor-core attention is for a run without the drafter (a drafter's 12-row verify lost 4 to 6 % with it)
         // #6770: the K/V of one slot grows through virtual memory (no copy), so with --kv-offload off it can use every free byte; what it can still hold after the drafter took its share
         // is what the context may be. The plan at the start (before the drafter's fused weights, the DFlash 2 codebooks and rings) cannot know that: the context the server announces is
         // set here, to what the card really reaches (never above what was asked), instead of a number that fails at run time with a gigabyte free.

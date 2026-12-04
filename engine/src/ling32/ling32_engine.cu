@@ -139,8 +139,8 @@ struct Ling32Engine::StageCtx {
     std::vector<int*> h_ridx;
     std::vector<float*> h_rw;
     gpu::MoeTcWork tcw;
-    std::map<long, cudaGraphExec_t> graphs;   // captured steps, key = N * 2^20 + n_logits
-    std::set<long> graph_seen;                // keys that ran once eagerly (static kernel attributes are set then)
+    std::map<long long, cudaGraphExec_t> graphs;   // captured steps: key = N * 2^20 + n_logits (forward); 2^40 + Kt * 2^24 + N * 64 + K (speculative cycle).  64-bit: long is 32 bits on Windows
+    std::set<long long> graph_seen;                // keys that ran once eagerly (static kernel attributes are set then)
     void* hx_ws = nullptr;      // AMD expanded-form MLA (mla_hipx): workspace, the fp16 x 256 copies of wk_b / wv_b per MLA layer
     size_t hx_ws_bytes = 0;
     std::vector<uint16_t*> hx_wk, hx_wv;
@@ -1429,7 +1429,7 @@ bool Ling32Engine::forward_mm(const int* ids, int N, int n_logits, std::vector<f
     I.nev = 0;
     const bool use_graph = opt.cuda_graph && N <= opt.graph_max_n && !opt.lookahead && !opt.capture && !opt.profile && !provider_ && !mm_on;
     if (use_graph) {
-        const long key = static_cast<long>(N) * (1L << 20) + n_logits;
+        const long long key = static_cast<long long>(N) * (1LL << 20) + n_logits;
         auto it = I.graphs.find(key);
         if (it == I.graphs.end() && I.graph_seen.count(key)) {
             cudaGraph_t g = nullptr;
@@ -1625,9 +1625,9 @@ void Ling32Engine::spec_shutdown() {
     StageCtx& I = *p_->stages.front();
     cudaStreamSynchronize(I.st);
     for (auto it = I.graphs.begin(); it != I.graphs.end();) {   // the speculative cycle graphs (key >= 2^40) refer to the buffers freed below
-        if (it->first >= (1L << 40)) { cudaGraphExecDestroy(it->second); it = I.graphs.erase(it); } else ++it;
+        if (it->first >= (1LL << 40)) { cudaGraphExecDestroy(it->second); it = I.graphs.erase(it); } else ++it;
     }
-    for (auto it = I.graph_seen.begin(); it != I.graph_seen.end();) { if (*it >= (1L << 40)) it = I.graph_seen.erase(it); else ++it; }
+    for (auto it = I.graph_seen.begin(); it != I.graph_seen.end();) { if (*it >= (1LL << 40)) it = I.graph_seen.erase(it); else ++it; }
     plain_on_ = false;
     I.spec.destroy();
     I.mtp_free();
@@ -1861,7 +1861,7 @@ bool Ling32Engine::spec_cycle(std::vector<int>& committed, std::string& err) {
     const bool use_graph = opt.cuda_graph && !opt.lookahead && !provider_;
     bool done = false;
     if (use_graph) {
-        const long key = (1L << 40) + (static_cast<long>(I.Kt) << 24) + static_cast<long>(N) * 64 + Knext;
+        const long long key = (1LL << 40) + (static_cast<long long>(I.Kt) << 24) + static_cast<long long>(N) * 64 + Knext;
         auto it = I.graphs.find(key);
         if (it == I.graphs.end() && I.graph_seen.count(key)) {
             cudaGraph_t g = nullptr;

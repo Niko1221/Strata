@@ -10,7 +10,7 @@
 # building for a pre-Ampere arch would produce a binary that runs and is wrong about its own performance, which is
 # the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
-project(strata VERSION 0.1.73 LANGUAGES CXX)
+project(strata VERSION 0.1.74 LANGUAGES CXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
 # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
 # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.
@@ -232,6 +232,13 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(session_save_reclaim_test src/core/session_save_reclaim_test.cpp src/core/conversation_file.cpp)
   target_include_directories(session_save_reclaim_test PRIVATE include)
   add_test(NAME session_save_reclaim_test COMMAND session_save_reclaim_test)
+  if(STRATA_WITH_LOOP_BUILD)
+    add_executable(loop_adapter_test src/kernels/loop_adapter_test.cpp src/core/conversation_file.cpp)
+    target_include_directories(loop_adapter_test PRIVATE include)
+    target_compile_features(loop_adapter_test PRIVATE cxx_std_17)
+    target_link_libraries(loop_adapter_test PRIVATE Threads::Threads)
+    add_test(NAME loop_adapter_test COMMAND loop_adapter_test)
+  endif()
 endif()
 
 if(STRATA_HIP_GFX906)
@@ -499,6 +506,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(qsa_batch_check_test tests/prefill/qsa_batch_check_test.cpp)
   target_include_directories(qsa_batch_check_test PRIVATE include)
   add_test(NAME qsa_batch_check_test COMMAND qsa_batch_check_test)
+  # Unfused prompt query/gate rows, including a padded output projection (host arithmetic, no GPU).
+  add_executable(qsa_query_rows_test tests/prefill/qsa_query_rows_test.cpp)
+  target_include_directories(qsa_query_rows_test PRIVATE include)
+  add_test(NAME qsa_query_rows_test COMMAND qsa_query_rows_test)
 
   # #5715: strata-q36's one-session context check (the reporter's 12 GB card from its log): header-only, no GPU
   add_executable(q36_context_fit_test tests/program/q36_context_fit_test.cpp)

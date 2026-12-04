@@ -319,7 +319,7 @@ def step_pytest(name, targets, extra=(), need_node=False, cwd=None):
         junit = ctx.scratch.path(name + ".xml")
         log = ctx.scratch.path(name + ".log")
         cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "junit_family=xunit2",
-               "--junitxml=" + junit, "--maxfail=1000000", *extra, *paths]
+               "--junitxml=" + junit, "--maxfail=1000000", "--durations=25", "--durations-min=2", *extra, *paths]
         rc, secs = run_cmd(cmd, cwd or ROOT, ctx.scratch.env(), ctx.timeout(name), log)
         r.seconds = secs
         ok = parse_junit(junit, r)

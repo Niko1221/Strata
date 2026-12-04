@@ -838,6 +838,41 @@ class PhysicalCores(unittest.TestCase):
 class MacCatalog(unittest.TestCase):
     """A Mac (Apple Silicon): one pool of unified memory, judged by strata_control/mac_fit.py (the rules metal/setup_mac.py uses)."""
 
+    @staticmethod
+    def ling32_released(released):
+        """The shipped Ling-3.2-Air switch (terminal/data/ling32-sources.json "released") pinned: 0.2.25 ships it true; false is a build that does not publish the model
+        (no source set by hand, no STRATA_LING32_SHOW, nothing on the disk)."""
+        import contextlib
+        from strata_control import ling32_family
+
+        @contextlib.contextmanager
+        def pinned():
+            with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}):
+                os.environ.pop(ling32_family.SOURCE_ENV, None)
+                os.environ.pop("STRATA_LING32_SHOW", None)
+                f = Path(d) / "ling32-sources.json"
+                f.write_text(json.dumps({"released": released, "sources": [{"kind": "http", "base": "https://example.invalid/ling"}]}), encoding="utf-8")
+                with mock.patch.object(ling32_family, "SOURCES_FILE", f), mock.patch.object(M.Strata, "data_dir", return_value=Path(d) / "no-such-strata-dir"):
+                    yield
+        return pinned()
+
+    @staticmethod
+    def qwen4_released(released):
+        """The shipped Qwen4-35B-A3B switch (terminal/data/qwen4-sources.json "released") pinned: 0.2.26 ships it true; false is a build that does not publish the model."""
+        import contextlib
+        from strata_control import qwen4_family
+
+        @contextlib.contextmanager
+        def pinned():
+            with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}):
+                os.environ.pop(qwen4_family.SOURCE_ENV, None)
+                os.environ.pop(qwen4_family.SHOW_ENV, None)
+                f = Path(d) / "qwen4-sources.json"
+                f.write_text(json.dumps({"released": released, "sources": [{"kind": "http", "base": "https://example.invalid/qwen4"}]}), encoding="utf-8")
+                with mock.patch.object(qwen4_family, "SOURCES_FILE", f), mock.patch.object(M.Strata, "data_dir", return_value=Path(d) / "no-such-strata-dir"):
+                    yield
+        return pinned()
+
     def hw(self, ram, macos="27.2", chip="Apple M4"):
         from strata_control import mac_fit
         s = M.Strata(HERE.parent)
@@ -880,9 +915,11 @@ class MacCatalog(unittest.TestCase):
 
     def test_the_model_list_is_the_macs_sizes_with_unified_memory_verdicts(self):
         s, hw = self.hw(32)
-        fams = s.model_table(hw)
-        self.assertEqual([f["family"] for f in fams], ["qwen", "unsloth", "gyro", "hy4-flash", "inkling-2-mini"],
-                         "Unsloth's sets since round 0214 (the app repacks them), no Swift or NVFP4 on a Mac; Gyro after the regular sizes; Hy4-Flash & Inkling-2-Mini when offered")
+        with self.ling32_released(True), self.qwen4_released(False):
+            fams = s.model_table(hw)
+        self.assertEqual([f["family"] for f in fams], ["qwen", "unsloth", "gyro", "hy4-flash", "inkling-2-mini", "ling-3.2-air"],
+                         "Unsloth's sets since round 0214 (the app repacks them), no Swift or NVFP4 on a Mac; Gyro after the regular sizes; Hy4-Flash, Inkling-2-Mini and (released in 0.2.25) Ling-3.2-Air when offered")
+        self.assertEqual([x["model"] for x in fams[-1]["sizes"]], ["SQ-96"])
         by = {x["model"]: x for x in fams[0]["sizes"]}
         self.assertEqual(list(by), ["Q2_0", "IQ3_XXS", "IQ3_S"])
         un = {x["model"]: x for x in fams[1]["sizes"]}
@@ -898,8 +935,9 @@ class MacCatalog(unittest.TestCase):
         self.assertEqual(by["IQ3_S"]["on_this_pc"], "may run slower")
         self.assertTrue(all(x["images"] for x in by.values()), "the Mac engine carries the Metal picture reader: pictures are on")
         s, hw = self.hw(128)
-        table_128 = s.model_table(hw)
-        fits = {x["model"]: x["on_this_pc"] for f in table_128 if f["family"] not in ("hy4-flash", "inkling-2-mini") for x in f["sizes"]}
+        with self.ling32_released(True), self.qwen4_released(False):
+            table_128 = s.model_table(hw)
+        fits = {x["model"]: x["on_this_pc"] for f in table_128 if f["family"] not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air") for x in f["sizes"]}
         from strata_control import mac_fit
         for m, v in fits.items():                       # the 128 GB Mac keeps ~96 GB resident: UD-Q5_K_XL and UD-Q6_K_XL (104 / 115 GB to map) stream, said not refused
             self.assertEqual(v == "fits", not mac_fit.streams(m, 128.0), m)
@@ -908,7 +946,20 @@ class MacCatalog(unittest.TestCase):
         hy4_128 = {x["model"]: x["on_this_pc"] for f in table_128 if f["family"] == "hy4-flash" for x in f["sizes"]}
         self.assertEqual(hy4_128, {"SQ-64": "fits", "SQ-96": "fits", "SQ-128": "fits"})
         s, hw = self.hw(8)
-        self.assertEqual({x["on_this_pc"] for f in s.model_table(hw) for x in f["sizes"]}, {"may run slower"})      # too little memory: the same two words
+        with self.ling32_released(False), self.qwen4_released(False):               # the regular sizes (Ling-3.2-Air has its own fit rule, pinned in test_setup_ling32.py)
+            self.assertEqual({x["on_this_pc"] for f in s.model_table(hw) for x in f["sizes"]}, {"may run slower"})      # too little memory: the same two words
+
+    def test_the_model_list_is_without_ling_while_it_is_unreleased(self):
+        s, hw = self.hw(32)
+        with self.ling32_released(False), self.qwen4_released(False):
+            self.assertEqual([f["family"] for f in s.model_table(hw)], ["qwen", "unsloth", "gyro", "hy4-flash", "inkling-2-mini"])
+
+    def test_the_model_list_ends_with_qwen4_when_it_is_released(self):          # 0.2.26: Qwen4-35B-A3B is released (data/qwen4-sources.json)
+        s, hw = self.hw(32)
+        with self.ling32_released(True), self.qwen4_released(True):
+            self.assertEqual([f["family"] for f in s.model_table(hw)], ["qwen", "unsloth", "gyro", "hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"])
+        with self.ling32_released(True), self.qwen4_released(False):
+            self.assertNotIn("qwen4-35b-a3b", [f["family"] for f in s.model_table(hw)])
 
     def test_the_install_plan_on_a_mac_has_no_card_kv_or_ram_options(self):
         s, hw = self.hw(32)

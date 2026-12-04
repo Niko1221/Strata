@@ -30,7 +30,14 @@ ACCESS_WORDS = {"local": "This computer only", "lan": "My local network", "addre
                 "tailscale": "Tailscale"}
 TUNE_MODES = ("quick", "thorough", "skip")
 VISION_MODES = ("off", "on", "gpu", "cpu")
-MTP_MODES = ("on", "off", "auto")             # auto: Ling-3.2-Air only (the engine decides at start; the default there); the other models take it as nothing said
+MTP_MODES = ("on", "off", "auto")             # auto: Ling-3.2-Air and Qwen4-35B-A3B only (the engine decides at start; the default there); the other models take it as nothing said
+#: Qwen4-35B-A3B (strata_control/qwen4_family.py PLE_KINDS; tests/terminal/test_qwen4_launch.py keeps them the same): the PLE n-gram table, Q4 (the default) or Q8_0 (when the RAM holds it)
+PLE_MODES = ("q4", "q8")
+#: Qwen4-35B-A3B thinking effort (strata_control/qwen4_family.py EFFORTS; the test keeps them the same): `--effort off|low|high|xhigh`; `--thinking on|off` is the alias (on = high)
+EFFORT_MODES = ("off", "low", "high", "xhigh")
+#: Qwen4-35B-A3B Loop adapter (qwen4_family.LOOP_*): `--loop on|off`, off unless asked
+LOOP_MODES = ("on", "off")
+QWEN4_FAMILY = "qwen4-35b-a3b"
 #: strata_control/split_engine.py MODES: the all-cards split engine on NVIDIA and AMD gfx1201 cards (auto = by itself where it is supported, the default)
 SPLIT_MODES = ("auto", "on", "off")
 #: Ling-3.2-Air (strata_control/ling32_family.py THINKING, TIERS; tests/terminal/test_ling32_launch.py keeps them the same)
@@ -179,8 +186,11 @@ class LaunchSettings:
     tier: str | None = None                    # Ling-3.2-Air: auto | A | B | C (None = auto: Strata chooses from video memory, RAM and disk)
     vram_budget: float | None = None           # Ling-3.2-Air: GiB of the card the engine may use (None = what is free)
     ram_budget: float | None = None            # Ling-3.2-Air: GiB of RAM the engine may hold (None = the available RAM less 6 GiB)
-    expert_skip: str | None = None             # Ling-3.2-Air expert skip: None = as installed (off), "off", "medium" (--skip-tau 0.05: faster, slightly less exact; the NVIDIA 24 GB class in tier B / C on Linux only)
+    expert_skip: str | None = None             # Ling-3.2-Air expert skip: None = as installed (off), "off", "medium" (--skip-tau 0.05: faster, slightly less exact; every Ling engine except the Mac's)
     turbo_ssd: bool = False                    # Ling-3.2-Air tier C: skip cold experts once memory covers enough of the routing weight: faster, may change answers (off unless asked)
+    effort: str | None = None                  # Qwen4-35B-A3B: off | low | high | xhigh (None = the model's default, off; `--thinking on|off` is read as high | off)
+    loop: str | None = None                    # Qwen4-35B-A3B Loop adapter (2 steps: thinks each word twice, slower, a little closer to the original model): on | off (None = off)
+    ple: str | None = None                     # Qwen4-35B-A3B: q4 | q8 (None = the fit rule: Q4, Q8_0 when the RAM holds it; strata_control/qwen4_fit.py)
     mtp: str | None = None                     # None = as installed (draft layer on); "off" starts without it (less graphics memory and RAM, slower); "on" overrides an installed "off"
     tune: str = "skip"                         # quick | thorough | skip
     tune_allow_small: bool = False             # the "answer-changing" tick, off by default, as in the app
@@ -420,17 +430,13 @@ def old_nvidia_cards(cards) -> list[dict]:
 
 
 def expert_skip_applies(s: LaunchSettings, comp) -> bool:
-    """Is the Ling expert skip offered on this computer for these settings (ling32_fit.expert_skip_applies: NVIDIA, Linux, the 24 GB class, a plan in tier B or C).  Never raises."""
+    """Is the Ling expert skip offered on this computer for these settings (ling32_fit.expert_skip_applies: every Ling engine except the Mac's).  Never raises."""
     try:
-        if s.family != "ling-3.2-air" or str(getattr(comp, "engine_vendor", "") or "").lower() != "nvidia":
+        if s.family != "ling-3.2-air":
             return False
-        from strata_control import ling32_family, ling32_fit
-        vram_gb = getattr(comp, "main_vram_gb", None) or None
-        mtp_mode = ling32_fit.mtp_mode(s.mtp, default_on=ling32_family.DEFAULT_MTP, vram_gib=vram_gb, unified=False)
-        adv = ling32_fit.advise(vram_gb, float(getattr(comp, "ram_gb", 0.0) or 0.0), unified=False, tier=s.tier or "auto", vram_budget_gib=s.vram_budget or 0.0, ram_budget_gib=s.ram_budget or 0.0,
-                                turbo_ssd=bool(s.turbo_ssd), ctx=s.context, vision=s.vision not in ("off", "no"), vision_device=s.vision if s.vision in ("gpu", "cpu") else "auto",
-                                mtp="auto" if mtp_mode == "auto" else mtp_mode == "on", backend="cuda", card_gib=vram_gb)
-        return ling32_fit.expert_skip_applies("cuda", vram_gb, adv.get("tier"))
+        from strata_control import ling32_fit
+        vendor = str(getattr(comp, "engine_vendor", "") or "").lower()
+        return ling32_fit.expert_skip_applies({"apple": "metal", "amd": "hip", "intel": "sycl"}.get(vendor, "cuda"))
     except Exception:                                         # noqa: BLE001
         return False
 
@@ -442,7 +448,7 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
     model.  Never an error: recommend, never force."""
     out: list[Notice] = []
     is_ling = s.family == "ling-3.2-air"
-    chose = [n for n, v in (("--thinking", s.thinking), ("--tier", s.tier if s.tier not in (None, "auto") else None), ("--vram-budget-gib", s.vram_budget),
+    chose = [n for n, v in (("--thinking", s.thinking if s.family != QWEN4_FAMILY else None), ("--tier", s.tier if s.tier not in (None, "auto") else None), ("--vram-budget-gib", s.vram_budget),
                             ("--ram-budget-gib", s.ram_budget), ("--turbo-ssd", s.turbo_ssd or None)) if v]
     if not is_ling:
         if chose and s.family:
@@ -492,11 +498,124 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
         from strata_control import ling32_family
         out.append(Notice("warn", f"MTP sidecar licence: {ling32_family.MTP_LICENSE['spdx']}. {ling32_family.MTP_LICENSE['attribution']}", ""))
     if s.expert_skip == "medium":
-        out.append(Notice("warn", ling32_fit.EXPERT_SKIP_NOTE if ling32_fit.expert_skip_applies(engine_backend, vram_gb, adv["tier"]) else
-                          "--expert-skip changes nothing here: it is offered for an NVIDIA card of the 24 GB class (3090, 4090) on Linux when the plan streams experts (tier B or C).", ""))
+        out.append(Notice("warn", ling32_fit.EXPERT_SKIP_NOTE if ling32_fit.expert_skip_applies(engine_backend) else
+                          "--expert-skip changes nothing here: the Mac's engine has no expert skip.", ""))
     if s.turbo_ssd:
         out.append(Notice("warn", ling32_fit.TURBO_SSD_NOTE if adv["tier"] == "C" else "--turbo-ssd changes nothing here: it only acts in tier C and this computer plans another tier.",
                           "Take the flag away to get exact answers again."))
+    return out
+
+
+def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, disk_free_gb: float | None = None, unified: bool = False, vendor: str | None = None,
+                cards=None) -> list[Notice]:
+    """Qwen4-35B-A3B: the build and PLE table this computer gets (strata_control/qwen4_fit.py: the one table), where they live, whether the card has an engine, and a plain line for a
+    Qwen4-only flag (--ple) given to another model.  Never an error: recommend, never force."""
+    out: list[Notice] = []
+    if s.family != QWEN4_FAMILY:
+        chose4 = [n for n, v in (("--ple", s.ple), ("--effort", s.effort), ("--loop", s.loop if s.loop == "on" else None)) if v]
+        if chose4 and s.family:
+            out.append(Notice("warn", f"{', '.join(chose4)} {'is' if len(chose4) == 1 else 'are'} for Qwen4-35B-A3B only and {'is' if len(chose4) == 1 else 'are'} not used with this model.", ""))
+        return out
+    if s.model in ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS"):      # Unsloth's GGUF builds (qwen4_family.GGUF_BUILDS): never recommended, their own memory estimate (qwen4_fit.gguf_plan), no PLE file of their own
+        return _check_qwen4_gguf(s, vram_gb=vram_gb, ram_gb=ram_gb, disk_free_gb=disk_free_gb, unified=unified, vendor=vendor, cards=cards)
+    be = {"amd": "hip", "apple": "metal", "intel": "sycl"}.get(str(vendor or "").lower()) or "cuda"
+    try:
+        from strata_control import qwen4_family, qwen4_fit
+        build = s.model if s.model in qwen4_fit.BUILD_BYTES else None
+        ple = str(s.ple).upper() if s.ple else None
+        adv = qwen4_fit.advise(vram_gb, float(ram_gb or 0.0), unified=bool(unified), disk_free_gb=disk_free_gb, ctx=s.context, build=build,
+                               ple=ple if ple in qwen4_fit.PLE_BYTES else None, vision=s.vision not in ("off", "no"), mtp=s.mtp != "off", loop=s.loop == "on" and qwen4_family.loop_ready(build or qwen4_fit.recommend(vram_gb, float(ram_gb or 0.0), unified=bool(unified))["build"], be),
+                               kv=qwen4_family.kv_word(s.kv, build or qwen4_fit.recommend(vram_gb, float(ram_gb or 0.0), unified=bool(unified))["build"], be)[0], kv_auto=not s.kv, backend=be)
+    except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
+        return out
+    v = str(vendor or "").lower()
+    backend = {"amd": "hip", "apple": "metal", "intel": "sycl"}.get(v)
+    if v and v not in ("nvidia", "cuda", "amd", "apple", "intel"):
+        out.append(Notice("warn", "Qwen4-35B-A3B runs on NVIDIA, AMD, Intel Arc and Apple Silicon computers; this one is none of them.", "It will not start on this computer."))
+    elif backend != "metal":
+        for c in (cards or [])[:1]:                           # the main card: its row of the engine table
+            row = qwen4_fit.engine_pick(backend or "cuda", c.get("arch") or c.get("gfx") or c.get("cc"))
+            if not row.get("supported"):
+                out.append(Notice("warn", f"{row['words']}.", "It may not start on this card."))
+            elif row.get("level") in ("experimental", "unverified"):                 # a card with an engine build but slower kernels or no run yet: said; "compiled" and "tested" say nothing
+                out.append(Notice("warn", f"{row['words']}.", "It starts without any switch; the memory plan says how much of the model sits on the card."))
+    if s.ple and str(s.ple).upper() == "Q8" and adv["mode"] == "drive":
+        out.append(Notice("warn", "The Q8_0 PLE table needs about 10 GB more memory than Q4 and this computer is short already.", "Take --ple away to let Strata choose."))
+    out += [Notice("warn", w, "") for w in adv["warnings"]]
+    if adv["mode"] == "hybrid":
+        out.append(Notice("warn", f"{adv['build']} will not sit wholly in video memory here: part of it is read from RAM ({adv['mode_words']}).", "A card with more video memory, or a smaller build, is faster."))
+    if s.mtp == "on":
+        out.append(Notice("warn", "MTP drafts several tokens per step: the model's own multi-token-prediction layer proposes them and the model checks them in one pass, so the answers are the same.",
+                          "Take --mtp on away (or --mtp off) to start without it."))
+    if s.kv:                                                  # the K/V format: a word this build does not take is said once (qwen4_family.KV_CHOICES)
+        _, kv_note = qwen4_family.kv_word(s.kv, adv.get("build"), backend)
+        if kv_note:
+            out.append(Notice("warn", kv_note, ""))
+    elif adv.get("kv_stepped"):                               # nobody named a format: the default was stepped down so the context fits (qwen4_fit.kv_step_down)
+        out.append(Notice("warn", qwen4_fit.kv_step_note(adv["build"], qwen4_family.kv_default(adv["build"]), adv["kv"], s.context), "Take --context down, or name --kv, to choose it yourself."))
+    if (s.mtp in (None, "auto")) and not qwen4_fit.mtp_auto_on(vram_gb, bool(unified), adv.get("build"), ((cards or [{}])[0] or {}).get("name")):          # MTP Auto resolves to off here
+        out.append(Notice("warn", qwen4_fit.mtp_auto_note(vram_gb, ((cards or [{}])[0] or {}).get("name")), ""))
+    if adv.get("build") in qwen4_family.BUILDS:               # a .strata build: the engine has no MTP, pictures or server mode yet (qwen4_family.STRATA_BUILD_FLAG_READY)
+        if qwen4_family.uses_metal_converter(adv["build"], backend):          # a Mac: the draft layer and pictures work (the conversions run at install)
+            pass
+        else:
+            if not (qwen4_family.mtp_ready(adv["build"], backend) and qwen4_family.vision_ready(adv["build"])):
+                out.append(Notice("warn", qwen4_family.coming_note(adv["build"], backend), ""))
+            if qwen4_family.uses_standalone_host(adv["build"], backend) and not qwen4_family.strata_serve_ready():
+                out.append(Notice("warn", qwen4_family.STRATA_SERVE_NOTE, ""))
+    if s.loop == "on":
+        from strata_control import qwen4_family
+        if s.custom_id or s.model_path and qwen4_family.build_of_file(s.model_path) is None and qwen4_family.build_of_gguf_file(s.model_path) is None:
+            out.append(Notice("warn", "--loop is for Strata's own Qwen4-35B-A3B builds only and is not used with other files.", ""))
+        elif not qwen4_family.loop_ready(adv["build"], be):
+            out.append(Notice("warn", qwen4_family.loop_coming_note(adv["build"], be), ""))
+        else:
+            out.append(Notice("warn", qwen4_family.LOOP_HELP, "Take --loop on away (or --loop off) for the normal speed."))
+    return out
+
+
+def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, unified=False, vendor=None, cards=None) -> list[Notice]:
+    """Qwen4-35B-A3B's Unsloth GGUF builds (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS; community-supported; the same engine, one rule for all three): the card's engine row, a plain line when the memory is short (the trunk goes on the card,
+    the PLE table in shard 2 into RAM), the --ple word that does not apply, and the Loop help.  Numbers are qwen4_fit's GGUF_* estimates."""
+    out: list[Notice] = []
+    try:
+        from strata_control import qwen4_family, qwen4_fit
+        build = s.model if qwen4_family.is_gguf_build(s.model) else qwen4_family.GGUF_BUILD
+        title = qwen4_family.gguf_title(build)
+        gbe = {"apple": "metal", "amd": "hip", "intel": "sycl"}.get(str(vendor or "").lower(), "cuda")
+        kv = qwen4_family.kv_word(s.kv, build, gbe)[0]
+        if not s.kv:                                          # nobody named a K/V format: int8, stepped down while the context does not fit (qwen4_fit.kv_step_down); a Mac has int8 only
+            kv, _ = qwen4_fit.kv_step_down(build, s.context, vram_gb, ram_gb, kv=kv, unified=bool(unified), mtp=s.mtp != "off", ready=qwen4_family.kv_choices(build, gbe))
+        _need, total, mode = qwen4_fit.gguf_plan(vram_gb, ram_gb, unified=bool(unified), ctx=s.context, mtp=s.mtp != "off", kv=kv, build=build)       # the one rule (qwen4_fit.gguf_plan)
+        short = mode == "drive"
+    except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
+        return out
+    v = str(vendor or "").lower()
+    if s.kv:                                                  # the K/V word: one plain line when this build / card does not take it (on a Mac: int8 is the only format)
+        _, kv_note = qwen4_family.kv_word(s.kv, build, gbe)
+        if kv_note:
+            out.append(Notice("warn", kv_note, ""))
+    if v in ("nvidia", "cuda", "amd", "intel", ""):
+        for c in (cards or [])[:1]:
+            row = qwen4_fit.engine_pick("hip" if v == "amd" else "sycl" if v == "intel" else "cuda", c.get("arch") or c.get("gfx") or c.get("cc"))
+            if not row.get("supported"):
+                out.append(Notice("warn", f"{row['words']}.", "It may not start on this card."))
+            elif row.get("level") in ("experimental", "unverified"):
+                out.append(Notice("warn", f"{row['words']}.", "It starts without any switch; the memory plan says how much of the model sits on the card."))
+    out.append(Notice("warn", f"{title} is community-supported: the engine reads Unsloth's file as it is, and setup prepares it for the engine first, which takes a few minutes.", ""))
+    if short:
+        out.append(Notice("warn", f"{title} needs about {total:.0f} GiB of memory in all (video memory and RAM together, an estimate); this computer has less, so it may not load or may be very slow.",
+                          "Compact, Balanced or Ultra fit a smaller computer."))
+    if (s.mtp in (None, "auto")) and not qwen4_fit.mtp_auto_on(vram_gb, bool(unified), build, ((cards or [{}])[0] or {}).get("name")):          # MTP Auto resolves to off here
+        out.append(Notice("warn", qwen4_fit.mtp_auto_note(vram_gb, ((cards or [{}])[0] or {}).get("name")), ""))
+    if s.ple:
+        out.append(Notice("warn", f"--ple is not used with {title}: its PLE table is in the second file.", ""))
+    if s.loop == "on":
+        gbe = {"amd": "hip", "apple": "metal", "intel": "sycl"}.get(str(vendor or "").lower()) or "cuda"
+        if qwen4_family.loop_ready(build, gbe):
+            out.append(Notice("warn", qwen4_family.LOOP_HELP, "Take --loop on away (or --loop off) for the normal speed."))
+        else:
+            out.append(Notice("warn", qwen4_family.loop_coming_note(build, gbe), ""))
     return out
 
 
@@ -620,6 +739,12 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
             parts.append(f"--split-engine {s.split_engine}")
         if s.thinking:
             parts.append(f"--thinking {s.thinking}")
+        if s.effort:
+            parts.append(f"--effort {s.effort}")
+        if s.loop:
+            parts.append(f"--loop {s.loop}")
+        if s.ple:
+            parts.append(f"--ple {s.ple}")
         if s.tier and s.tier != "auto":
             parts.append(f"--tier {s.tier}")
         if s.vram_budget:
