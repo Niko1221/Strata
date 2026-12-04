@@ -264,6 +264,7 @@ int main(int argc, char** argv) {
     if (o.serve) {
         ServeCfg sc;
         sc.max_ctx = o.max_ctx;
+        sc.loop_passes = eo.loop_passes;
         sc.chunk = o.max_tokens;
         sc.layers = model.cfg.n_layers;
         sc.vocab = V;

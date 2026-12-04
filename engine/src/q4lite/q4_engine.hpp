@@ -56,6 +56,9 @@ public:
     void destroy();
 
     void reset();                        // empty context: position 0, zero recurrent state / histories / caches
+    // the owner's Loop (opt.loop_passes >= 2): true = the next forward() calls run the stock single pass (--serve: a request with loop_passes=1).  Change it only on an empty context (reset()).
+    void set_loop_bypass(bool b);
+    bool loop_loaded() const;
     int pos() const { return pos_; }
     // Runs ids[0..N) at positions pos .. pos+N-1.  Logits of the LAST n_logits of them go to `logits` [n_logits][V].
     // argmax_out (optional, n_logits ints): the greedy token of each returned logits row, computed on the device (logits may then be null: no logits D2H)

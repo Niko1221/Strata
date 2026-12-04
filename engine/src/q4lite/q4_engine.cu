@@ -76,6 +76,7 @@ struct Q4Engine::Impl {
     cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
     std::unique_ptr<Mixers> mix;
     std::unique_ptr<LoopAdapter> loop;   // opt.loop_passes >= 2
+    bool loop_bypass = false;            // set_loop_bypass: the stock single pass
     float *loop_anchor = nullptr, *loop_mprev = nullptr;   // [max_tokens, hc*D]: the core's input state, the previous pass's exit state
     strata::kernels::PleTable* ple = nullptr;
     PleHash hash;
@@ -262,6 +263,9 @@ void Q4Engine::destroy() {
     if (I.ev_join) { cudaEventDestroy(I.ev_join); I.ev_join = nullptr; }
     m_ = nullptr;
 }
+
+void Q4Engine::set_loop_bypass(bool b) { p_->loop_bypass = b; }
+bool Q4Engine::loop_loaded() const { return p_->loop != nullptr; }
 
 void Q4Engine::reset() {
     Impl& I = *p_;
@@ -529,6 +533,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     f_embed(s);
     capture(-1, "embed", I.x, D);
     sec("embed");
+    const bool loop_run = I.loop != nullptr && !I.loop_bypass;
     int loop_pass = 0;   // the core pass the layer body runs for (0 = stock; the owner's Loop adds LoRAs on the passes >= 1 and on the coda)
     auto run_layer = [&](int il) -> bool {
         const Layer& Ly = m_->layers[il];
@@ -543,7 +548,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         capture(il, "attn_x", I.x, D);
         const bool okm = Ly.is_full ? I.mix->attn(il, I.x, I.xr, N, pos_, I.y, s, err) : I.mix->gdn(il, I.x, I.xr, N, pos_, I.y, s, err);
         if (!okm) return false;
-        if (I.loop) I.loop->lora_add(0, loop_pass, il, I.x, I.y, N, s);   // the owner's Loop: attn LoRA on the token mixer's output
+        if (loop_run) I.loop->lora_add(0, loop_pass, il, I.x, I.y, N, s);   // the owner's Loop: attn LoRA on the token mixer's output
         capture(il, "mixer_y", I.y, D);
         sec(Ly.is_full ? "attn" : "gdn");
         f_inject(s);
@@ -552,7 +557,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         sec("hc_pre");
         capture(il, "mlp_x", I.x, D);
         f_moe(il, s);
-        if (I.loop) I.loop->lora_add(1, loop_pass, il, I.x, I.y, N, s);   // mlp LoRA on the MoE block's output
+        if (loop_run) I.loop->lora_add(1, loop_pass, il, I.x, I.y, N, s);   // mlp LoRA on the MoE block's output
         if (opt.capture) {
             capture(il, "moe_y", I.y, D);
             cudaStreamSynchronize(s);
@@ -568,7 +573,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         capture(il, "h_out", I.h, HD);
         return true;
     };
-    if (!I.loop) {
+    if (!loop_run) {
         for (int il = 0; il < c.n_layers; ++il)
             if (!run_layer(il)) return false;
     } else {
