@@ -1575,6 +1575,13 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     const gguf::Tensor& te = T("token_embd.weight");
     const size_t rb = ref::row_bytes(te.type, N);
     for (int t = 0; t < Tn; ++t) {
+        if (tokens[t] < 0 || (int64_t) tokens[t] >= n_vocab_) {
+            char b[160];
+            std::snprintf(b, sizeof b, "metal window: token id %d at row %d is outside the vocabulary (%lld)",
+                          tokens[t], t, (long long) n_vocab_);
+            err = b;
+            return false;
+        }
         float* r = R_.as<float>() + (size_t) t * HC * N;
         if (const float* img = img_row(pos0 + t)) std::memcpy(r, img, (size_t) N * 4);
         else ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[t] * rb, r, N);
@@ -2581,7 +2588,11 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
     madvise(fm_.map, fm_.map_bytes, MADV_WILLNEED);
     Wm_ = cx_->wrap(fm_.map, fm_.map_bytes);
     if (Wm_.handle == nullptr) { err = "metal mtp: cannot wrap " + gguf_path; return false; }
-    // vLLM's GemmaRMSNorm scales by (1 + w): the F32 norms folded once (tools/mtp_rt.py does the same for CUDA)
+    // vLLM's GemmaRMSNorm scales by (1 + w): the F32 norms folded once (tools/mtp_rt.py does the same for CUDA).
+    // An MTP GGUF whose norms are already the model's own RMSNorm weights (Qwen4's in-file nextn block, packed by
+    // tools/mtp_pack_q4.py) says so: strata.mtp.norm_fold = 0 keeps them as they are.
+    const auto nf = fm_.meta_num.find("strata.mtp.norm_fold");
+    const bool fold = nf == fm_.meta_num.end() || nf->second != 0.0;
     size_t tot = 0;
     for (const auto& kv : fm_.tensors)
         if (kv.second.type == 0) { mnorm_off_[kv.first] = tot; tot += (kv.second.bytes + 255) / 256 * 256; }
@@ -2590,7 +2601,7 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
         const gguf::Tensor& x = fm_.tensors.at(kv.first);
         const float* src = (const float*) ((const uint8_t*) fm_.map + x.offset);
         float* dst = (float*) (mnorm_.as<uint8_t>() + kv.second);
-        for (uint64_t i = 0; i < x.bytes / 4; ++i) dst[i] = src[i] + 1.0f;
+        for (uint64_t i = 0; i < x.bytes / 4; ++i) dst[i] = fold ? src[i] + 1.0f : src[i];
     }
     {
         const strata_metal::MslLib L = strata_metal::lib_mtp(engine_msl_dir());
@@ -2716,8 +2727,8 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
             }
         }
     }
-    std::fprintf(stderr, "strata metal: MTP draft layer from %s (%.2f GB, %zu norms folded), draft head over %s tokens\n",
-                 gguf_path.c_str(), fm_.file_bytes / 1e9, mnorm_off_.size(),
+    std::fprintf(stderr, "strata metal: MTP draft layer from %s (%.2f GB, %zu norms %s), draft head over %s tokens\n",
+                 gguf_path.c_str(), fm_.file_bytes / 1e9, mnorm_off_.size(), fold ? "folded" : "raw",
                  dvocab_.empty() ? "all" : std::to_string(dvocab_.size()).c_str());
     return true;
 }
