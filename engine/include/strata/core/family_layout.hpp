@@ -207,7 +207,7 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
         add("attn_output.weight", {g.n_head * g.head_dim, N});
         add("attn_q_norm.weight", {g.head_dim});
         add("attn_k_norm.weight", {g.head_dim});
-        if (g.has_indexer() && kind == LayerKind::Attention) {
+        if (g.has_indexer() && (kind == LayerKind::Attention || kind == LayerKind::Mtp)) {
             // `q_proj` is the QUERY count, `k_proj` the KEY width (round 194: they are different numbers)
             add("indexer.q_proj.weight", {N, g.idx_q_heads * g.idx_key_dim});
             add("indexer.k_proj.weight", {N, g.idx_key_dim});
@@ -219,8 +219,8 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
         // the GGUF-native MTP block: eh_proj over concat(enorm(embedding), hnorm(hidden))
         add("nextn.eh_proj.weight", {2 * N, N});
         add("nextn.enorm.weight", {N});
-        if (g.hc > 0) {
-            const int64_t H = g.hc * N;
+        if (g.has_hyper_connections()) {
+            const int64_t H = g.hc_dim();
             add("nextn.hnorm.weight", {H});
             add("nextn.hc_head_norm.weight", {H});
             add("nextn.hc_head_down.weight", {H, g.hc_lr});
