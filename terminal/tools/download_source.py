@@ -28,8 +28,8 @@ FILE_NAME = "download-source.json"
 KEY = "download_source"
 
 PROBE_CONNS = 4                 # ranges read side by side (a cold range on Hugging Face's CDN is slow on one connection and fast on several)
-PROBE_BYTES = 4 << 20           # bytes asked of each
-PROBE_CAP_S = 6.0               # seconds a measurement of one source may take at most
+PROBE_BYTES = 8 << 20           # bytes asked of each
+PROBE_CAP_S = 5.0               # seconds a measurement of one source may take at most
 MS_WINS_BY = 1.5                # ModelScope is chosen when it is this many times faster than Hugging Face (Hugging Face stays the default on a tie)
 MIN_RATE = 256 << 10            # bytes/s: a source below this has not answered usefully
 
@@ -85,6 +85,8 @@ def measure(url: str, size: int | None, opener: Callable, *, conns: int = PROBE_
     span = size if size and size > per * conns * 2 else None
     offsets = [(span - per) * (i + 1) // (conns + 1) for i in range(conns)] if span else [(256 << 20) * (i + 1) for i in range(conns)]
     got = [0] * conns
+    first = [None] * conns                                # (time, bytes) of the first block of each connection: the wait for it is the host's latency, not its speed
+    last = [None] * conns                                 # (time, bytes) of the latest block
     stop = threading.Event()
     t0 = clock()
 
@@ -99,6 +101,10 @@ def measure(url: str, size: int | None, opener: Callable, *, conns: int = PROBE_
                     if not block:
                         return
                     got[i] += len(block)
+                    now = clock()
+                    if first[i] is None:
+                        first[i] = (now, got[i])
+                    last[i] = (now, got[i])
         except Exception:                                 # noqa: BLE001 - a source that fails is a source that did not answer
             return
 
@@ -110,7 +116,20 @@ def measure(url: str, size: int | None, opener: Callable, *, conns: int = PROBE_
     stop.set()
     elapsed = max(clock() - t0, 1e-3)
     total = sum(got)
-    return total / elapsed if total > 0 else None
+    if total <= 0:
+        return None
+    # The pace each connection kept once its first block was there (a TLS handshake and a cold range's first byte cost 0.1-3 s on a host that then
+    # runs at 100 MB/s: counting them would rate a fast host by its latency), added up over the connections.  A connection too short to time
+    # counts as its bytes over the whole measurement.
+    rate = 0.0
+    for i in range(conns):
+        if got[i] <= 0:
+            continue
+        if first[i] and last[i] and last[i][0] - first[i][0] >= 0.03 and last[i][1] > first[i][1]:
+            rate += (last[i][1] - first[i][1]) / (last[i][0] - first[i][0])
+        else:
+            rate += got[i] / elapsed
+    return rate
 
 
 def choose(hf_rate: float | None, ms_rate: float | None) -> tuple[str, str]:

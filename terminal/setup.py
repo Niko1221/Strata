@@ -11607,7 +11607,7 @@ _SOURCE_PICK: dict = {}                              # this run's Automatic choi
 
 
 def qwen4_pick_source(hf_url: str, ms_url_: str, size: int | None) -> dict:
-    """The Automatic download source of this run, measured once (a few seconds: four 4 MiB ranges of each host, side by side) and said in one line, never
+    """The Automatic download source of this run, measured once (a few seconds: four 8 MiB ranges of each host, side by side) and said in one line, never
     silent.  {"choice": "huggingface" | "modelscope", "hf": bytes/s | None, "ms": bytes/s | None, "why": sentence}.  The two hosts hold the same bytes (the
     files are pinned by SHA-256, checked on the finished file whichever host served it), so the faster one wins; the other is the fallback and what a
     download that crawls or breaks switches to."""
