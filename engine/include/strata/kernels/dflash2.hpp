@@ -1,4 +1,4 @@
-// include/strata/kernels/dflash2.hpp - the small kernels of the DFlash2 drafter (core/dflash2.hpp) for Qwen3.8-Flash-Next.
+// include/strata/kernels/dflash2.hpp - the small kernels of the DFlash2 drafter (core/dflash2.hpp).
 //
 // The drafter's matrices run through the engine's multi-column MMVQ (native_q8_0_mmvq); what is here is everything between
 // them: the grouped dynamic 2-tap convolution, the per-head RMS norm + rotary rotation, the windowed non-causal attention over a
@@ -12,8 +12,8 @@
 namespace strata::kernels {
 
 constexpr int kDf2Rows = 8;            ///< block rows (the anchor + 7 masks) and the most context rows one update takes
-constexpr int kDf2Kv = 8;              ///< K/V heads
-constexpr int kDf2Gqa = 4;             ///< query heads per K/V head
+constexpr int kDf2Kv = 8;              ///< Flash-Next K/V heads
+constexpr int kDf2Gqa = 4;             ///< Flash-Next query heads per K/V head
 constexpr int kDf2Hd = 128;            ///< head dim
 constexpr int kDf2Chunk = 128;         ///< keys per attention block
 constexpr int kDf2MaxChunks = 17;      ///< ceil((2047 context keys + 8 block keys) / kDf2Chunk)
@@ -39,12 +39,15 @@ void df2_norm_rope(const float* in, int in_stride, const float* gamma, const int
 /// out[slot(r)][c] = in[r][c], slot as above (the value half of the ring write).
 void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod, int rows, int cols, void* stream);
 
-/// Attention of the block's 8 query rows (q: [8][32][128], already normed and rotated) over the context ring (kring, vring:
-/// head-major [8][ring_slots][128]) and the block's own keys (kblk, vblk: [8][8][128]).  Row i at position s + i sees context position j when
-/// s + i - j < window (j in [max(0, s - window + 1), s - 1], slot j % ring_slots) and every block key.  `s` is read from *anchor_pos
-/// on the device.  Partials in `part` ([kDf2MaxChunks][8][32][130] floats) are combined and the 8 output rows (4096 wide) written planar-quantized to xq / xd.
+/// Eight block rows attend over a head-major KV ring [kv_heads][ring_slots][128] and the block's own
+/// keys and values [8][kv_heads][128]. Row i sees context j when anchor + i - j < window; `causal` masks later block keys on CUDA/HIP.
+/// Four contiguous query heads share each tile. Partials are [kDf2MaxChunks][q_heads / 4][32][130].
+/// q and the planar-quantized output both have row width q_heads * 128.
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
-                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+                   int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
+/// Flash-Next geometry (also used by the SYCL backend; SYCL rejects causal mode).
+void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
 
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):
