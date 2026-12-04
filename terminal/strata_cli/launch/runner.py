@@ -34,6 +34,7 @@ from strata_cli.launch import modelstate
 from strata_cli.launch import settings as S
 from strata_cli.launch.catalog import Catalog, CatalogUnavailable, pick_row
 from strata_cli.launch.custom import custom_alias
+from strata_control.progress_words import STEP_RE
 
 ROOT = Path(__file__).resolve().parents[2]
 WINDOWS = os.name == "nt"
@@ -1982,6 +1983,7 @@ class Runner:
         env["PYTHONPATH"] = str(cat.src)
         p = self._spawn(argv, env=env, cwd=str(cat.src))
         lines: list[str] = []
+        older_step = None
         already: bool | None = None                          # all the model's files were on disk before this run wrote anything
         job = self.progress_job()
         pace, last_dl = DownloadPace(), None                 # T12: the last pieces of a big download crawl; say so
@@ -2004,8 +2006,12 @@ class Runner:
             if not line:
                 continue
             lines.append(line)
-            lines[:] = lines[-1500:]
-            prog = cat.mcp.install_progress(lines)
+            if len(lines) > 1500:
+                evicted = lines.pop(0)
+                if STEP_RE.search(evicted):
+                    older_step = evicted
+            # A long download can outlive the log tail. Keep its step without growing the diagnostic log.
+            prog = cat.mcp.install_progress([older_step, *lines] if older_step else lines)
             prog = cat.mcp.combined_progress(prog, job)
             dl, phase, label = prog.get("download"), prog.get("phase"), prog.get("label")
             if prog.get("step") != step_seen:

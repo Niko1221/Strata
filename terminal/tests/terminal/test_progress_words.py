@@ -142,6 +142,58 @@ class StepWords(unittest.TestCase):
 
 
 class CombinedFigure(unittest.TestCase):
+    def test_ling_multipart_progress_uses_joined_bytes_and_named_part_figure(self):
+        import tempfile
+        from unittest import mock
+        from strata_control import ling32_family
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(ling32_family, "PART_BYTES", 20_000_000):
+            folder = Path(tmp)
+            model = folder / ling32_family.MODEL_FILE
+            joining = model.with_name(model.name + ".joining")
+            reader = folder / ling32_family.VISION_FILE
+            model_size = 35_000_000
+            reader_size = 1_000_000
+            first_size, last_size = ling32_family.part_sizes(model_size)
+            total_gb = (model_size + reader_size) / 1e9
+            job = {"folder": tmp, "total_gb": total_gb, "files": [
+                {"path": str(model), "bytes": model_size, "role": "model"},
+                {"path": str(reader), "bytes": reader_size, "role": "vision"},
+            ]}
+
+            def progress(part, done, size):
+                lines = HEAD + STEP5 + [f"  {model.name} (part {part} of 2): {done:.2f} / {size / 1e9:.2f} GB (50%)"]
+                return strata_mcp.combined_progress(strata_mcp.install_progress(lines), job)
+
+            def sparse(path, size):
+                with path.open("wb") as handle:
+                    handle.truncate(size)
+
+            first = model.with_name(model.name + ".part-01.part")
+            sparse(first, first_size)  # out-of-order writes pushed the length to the full size already
+            self.assertEqual(progress(1, 0.01, first_size)["download"]["done_gb"], 0.01)
+            first.unlink()
+            sparse(joining, first_size)
+            self.assertEqual(progress(1, 0.01, first_size)["download"]["done_gb"], first_size / 1e9)
+
+            active = model.with_name(model.name + ".part-02.part")
+            sparse(active, last_size)
+            whole = model.with_name(model.name + ".part")
+            sparse(whole, model_size)  # a failed whole-file source left its resumable file behind
+            self.assertEqual(progress(2, 0.01, last_size)["download"]["done_gb"], 0.030)
+            whole_log = HEAD + STEP5 + [f"  {model.name}: 0.01 / 0.04 GB (25%)"]
+            self.assertEqual(strata_mcp.combined_progress(strata_mcp.install_progress(whole_log), job)["download"]["done_gb"], 0.01)
+            sparse(joining, first_size + 13_000_000)
+            self.assertEqual(progress(2, 0.01, last_size)["download"]["done_gb"], 0.033)
+
+            sparse(joining, model_size)
+            self.assertLess(progress(2, last_size / 1e9, last_size)["download"]["percent"], 100)
+            joining.rename(model)
+            sparse(reader, reader_size)
+            out = progress(2, last_size / 1e9, last_size)
+            self.assertEqual(out["download"]["total_gb"], total_gb)
+            self.assertEqual(out["download"]["percent"], 100)
+
     def test_a_part_file_the_pieces_filled_ahead_is_not_a_finished_download(self):
         """The parallel download writes the last pieces early, so the .part is full length while the pieces done are 50%: the log's
         figure is the truth (the bar used to jump to 99%)."""
