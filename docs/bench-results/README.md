@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 153 folders and 3 loose files, 2272 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 153 folders and 3 loose files, 2274 files in all.
 
 
 ## 2026-09
@@ -178,7 +178,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 
 | Folder | What | Files |
 | --- | --- | ---: |
-| [2026-12-03-community-rtx-5090-qwen4-35b-a3b](2026-12-03-community-rtx-5090-qwen4-35b-a3b/) | Community benchmark on NVIDIA GeForce RTX 5090 (Qwen4-35B-A3B UD-Q4_K_XL +/- Q8_0 MTP) | 4 |
+| [2026-12-03-community-rtx-5090-qwen4-35b-a3b](2026-12-03-community-rtx-5090-qwen4-35b-a3b/) | Community benchmark on NVIDIA GeForce RTX 5090 (Qwen4-35B-A3B 6 Unsloth quants +/- Q8_0 MTP) | 6 |
 
 ## Loose files
 

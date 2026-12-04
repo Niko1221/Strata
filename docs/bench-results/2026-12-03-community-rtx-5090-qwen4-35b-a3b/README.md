@@ -1,61 +1,95 @@
-# Community benchmark on NVIDIA GeForce RTX 5090 (`Qwen4-35B-A3B` `UD-Q4_K_XL` +/- `Q8_0` MTP)
+# Community benchmark on NVIDIA GeForce RTX 5090 (`Qwen4-35B-A3B` 6 Unsloth quants +/- `Q8_0` MTP)
 
-Measured on 2026-12-03 by @zacharyblasczyk with `tools/strata_bench.py --runs 3 --long` over loopback HTTP (`127.0.0.1`). Main limitation: measured on an unmerged `qwen4exp` (`q4_lite`) branch stack with the `Q8_0` `hc_*_inject` fix, 131,072-token FP16 KV context (`--max-context 131072 --kv fp16`), thinking off for the speed suite, and concurrency (`--clients`) not measured.
+Measured on 2026-12-03/04 by @zacharyblasczyk with `python tools/strata_bench.py --runs 3 --long` over loopback HTTP (`127.0.0.1`; `strata_bench.py` records default `--runs 3` as `--long` in `params.command`). Main limitation: measured on an unmerged `qwen4exp` (`q4_lite`) branch stack with the `Q8_0` `hc_*_inject` fix, 131,072-token FP16 KV context (`--max-context 131072 --kv fp16`), thinking off for the speed suite, and multi-client concurrency (`--clients`) not measured.
 
 ## Hardware and software
 
-- GPU and VRAM: NVIDIA GeForce RTX 5090, 32 GiB VRAM (`sm_120`, 32,607 MiB total; 10,240/10,240 experts resident = 19.92 GiB; 4,923 MiB free raw / 3,745 MiB free with MTP)
-- CPU: AMD Ryzen 9 9950X3D 16-Core Processor (16 cores, 32 threads); installed RAM: 150.0 GiB; storage: NVMe SSD; PCIe link: Gen5 x8 (PCIe probe 28.9 GB/s host->device)
-- OS: Debian GNU/Linux 13 (`trixie`), kernel `6.17.9-1-pve`; NVIDIA driver: `580.126.09`; CUDA: `13.0.88`
-- Strata source build: `engine 0.1.73` built from `Niko1221/Strata@781d7d55a` plus fork branches `zacharyblasczyk/Strata`: `qwen4-native-gguf` (zero-copy merged GGUF + `hc_*_inject` Q8_0 upload + `q4_lite` guards/kernels), `qwen4-serve-chat` (`qwen4` template/effort/pre-tokenizer), `qwen4-intake-fixture` (intake + fixture), and `qwen4-mtp-drafter` (`mtp_rt` + `mtp.cpp` scaling) (tracking `#7773` / `#7774`), compiled with `-DSTRATA_GEOMETRY=q4_lite`, `STRATA_HC_Q8=1`, and Blackwell `STRATA_SM120_PERF=1` defaults on
-- Background workloads and power limit: GPU idle beforehand, no concurrent compute jobs; `power_limit_w=575.00`
+- GPU and VRAM: NVIDIA GeForce RTX 5090, 32 GiB VRAM (`sm_120`, 32,607 MiB total)
+- CPU: AMD Ryzen 9 9950X3D 16-Core Processor (16 cores, 32 threads); installed RAM: 150.0 GiB; storage: NVMe SSDs; PCIe link: Gen5 x8
+- OS: Debian GNU/Linux 13 (`trixie`), kernel `6.17.9-1-pve`; NVIDIA driver: `580.126.09`; CUDA: `13.0`
+- Strata base build (`verify-base`): `engine 0.1.73` built from `Niko1221/Strata@781d7d55a` plus `zacharyblasczyk/Strata` branches `qwen4-native-gguf@80f10c765, qwen4-serve-chat@411887d78, qwen4-intake-fixture@d42ff55e7, qwen4-mtp-drafter@e1fc4aef5` (`-DSTRATA_GEOMETRY=q4_lite`, `STRATA_HC_Q8=1`, Blackwell `STRATA_SM120_PERF=1` defaults on)
+- Router A/B build (`verify-router`): `verify-base` plus `zacharyblasczyk/Strata` branch `qwen4-native-router-256@297c76b6d` (`native_router_topk (256,8)`), plus optional `STRATA_LFUSE=1` ablation
+- Parity oracle: mainline `llama.cpp@59b716523` built with CUDA on the same GPU (`-c 16384 -ngl auto -fit on --reasoning-budget 0 -fa on`)
+- Background workloads and power limit: GPU idle beforehand, dedicated single-slot server, `power_limit_w=575.00`
 
 ## Model and configuration
 
-- Model repository: `unsloth/Qwen4-35B-A3B-GGUF` (`Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`, `00002-of-00002.gguf`) + `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`
-- Quantization breakdown:
-  - Main trunk (40 layers x 256 experts, 19.92 GiB VRAM): Unsloth `UD-Q4_K_XL` K-quant mix (16 layers `Q5_K`/`Q6_K`, 16 layers `Q4_K`/`Q5_K`, 8 layers `Q4_K`/`Q6_K`); native `Q8_0` attention/GDN/shared experts/HC projections (`STRATA_HC_Q8=1`, `496` matrices = `1,770.66 MiB`, with `ssm_beta`/`ssm_alpha` converted `Q8_0 -> BF16`); native `Q6_K` LM head (`417.18 MB`); `IQ4_NL` token embedding (`273 MiB`) and PLE n-gram table (`160,003,584 x 128`) locked in host RAM (`--ple-io ram`)
-  - MTP drafter (`mtp-Qwen4-35B-A3B-Q8_0.gguf`, `1,167 MiB` VRAM total: `816 MiB` native `Q8_0` experts + `65 MiB` dense): converted via `tools/mtp_rt.py`
-- Vision encoder: not loaded (`images: false`)
-- Custom packs or profiles: zero-copy `iq_pack.py --compat-bf16` pack (`724 MB` dense + metadata) + neutral `40x256` `expert-profile.bin` (`10,240` slots)
-- Context, KV, cache, prefill: `131,072` tokens, `--kv fp16`, `--expert-cache auto` (`10,240/10,240` resident, `0` experts streamed), `--prefill auto` (`chunk 32768`), `--conversation-cache-mib 38400`, `--pcie-frac 0.35`, `15` CPU pool workers
-- MTP and sampling: compared raw (`--spec 4 --spec-min-p 0.5` with suffix lookup) vs live CUDA MTP (`--mtp <mtp-rt> --spec 4 --spec-min-p 0.5`); greedy decoding (`temperature 0`), thinking off for `strata_bench.py`
+- Model repository: `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ3_XXS`, `UD-IQ4_XS`, `UD-Q4_K_XL`, `UD-Q5_K_XL`, `UD-Q6_K_XL`, `Q8_0`, 2 shards each) + `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`
+- MTP drafter: `mtp-Qwen4-35B-A3B-Q8_0.gguf` converted via `tools/mtp_rt.py` (`924 MiB` VRAM reported at startup: `816 MiB` native `Q8_0` experts + `65 MiB` dense + `43 MiB` scratch/allocator overhead; total loaded free-VRAM delta including verify buffers is `936 MiB` at `16K` and `1,178 MiB` at `131K` on full-VRAM quants)
+- Context, KV, cache, prefill: `131,072` tokens for `strata_bench.py` (`16,384` for `llama.cpp` parity), `--kv fp16`, `--expert-cache auto`, `--prefill auto`, `--conversation-cache-mib 38400`, `--pcie-frac 0.35`, `--ple-io ram`, `15` CPU pool workers
+- MTP and sampling: raw (`--spec 4 --spec-min-p 0.5`, suffix lookup) vs live CUDA MTP (`--mtp <mtp-rt> --spec 4 --spec-min-p 0.5`), greedy (`temperature 0`), thinking off for `strata_bench.py`
 
 ```text
-<build>/strata --serve   --pack <pack>   --native <gguf>/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf   --expert-profile <pack>/expert-profile.bin   --expert-cache auto --prefill auto --spec 4 --spec-min-p 0.5   --mtp <mtp-rt>   --max-context 131072 --kv fp16 --ple-io ram --pcie-frac 0.35   --conversation-cache-mib 38400
+<build>/strata --serve --pack <pack> --native <gguf>/Qwen4-35B-A3B-<QUANT>-00001-of-00002.gguf --expert-profile <pack>/expert-profile.bin --expert-cache auto --prefill auto --spec 4 --spec-min-p 0.5 --mtp <mtp-rt> --max-context 131072 --kv fp16 --ple-io ram --pcie-frac 0.35 --conversation-cache-mib 38400
 ```
 
-(Raw baseline omits `--mtp <mtp-rt>`.)
-
-## Method
-
-- Script: `python tools/strata_bench.py --url http://127.0.0.1:18080 --runs 3 --long` against `serve/server.py` (1 slot, credentials redacted).
-- Warm-up and timing: model load not included in suite runtime (37.2 s raw, 35.6 s MTP); 1 warm-up chat + 1K prompt discarded before measured runs. Prompt and decode rates come from engine `timings` (`prompt_per_second`, `predicted_per_second`); TTFT is client HTTP dispatch to first non-empty token delta. Every fresh prompt uses a unique prefix (`0` reused tokens).
-- Output caps: `100` tokens for short chat (`3` prompts x `3` runs = `9`), `24` tokens for `4K`/`16K`/`32K` fresh prompts (`3` runs each), `64` tokens per turn across a `6`-turn tool-use agent session (`repo_docs` corpus, `3` sessions = `15` follow-up turns).
+(Raw baseline omits `--mtp <mtp-rt>`. Environment: `STRATA_HC_Q8=1`.)
 
 ## Results
 
-### Side-by-side summary (medians across runs)
+### Flagship quant (`UD-Q4_K_XL`, 131K FP16 KV, 10,240/10,240 experts resident)
+
+Free VRAM loaded: **4,923 MiB** raw / **3,745 MiB** MTP (`20,400 MiB` = `19.92 GiB` expert cache, `0` experts streamed). See [results-raw.json](results-raw.json), [results-mtp.json](results-mtp.json), and [engine-log-excerpt.txt](engine-log-excerpt.txt).
 
 | Suite case | Prompt tokens | Reused tokens | Runs | Raw decode / prompt tok/s | Raw TTFT s | MTP (`--spec 4`) decode / prompt tok/s | MTP TTFT s | Delta |
 | --- | ---: | ---: | ---: | --- | ---: | --- | ---: | --- |
-| Short chat | 57 (54-62) | 0 | 9 | **232.9** dec (231.5-240.9) | 0.13 (0.12-0.14) | **293.2** dec (272.8-344.5) | 0.13 (0.12-0.14) | **+25.9%** dec |
-| 4K prompt, fresh | 4020 | 0 | 3 | **7136.5** pp (7020.6-7137.8) | 0.57 (0.57-0.58) | **7039.0** pp (6952.6-7063.8) | 0.58 (0.58-0.58) | -1.4% pp |
-| 16K prompt, fresh | 16058 | 0 | 3 | **8409.1** pp (8225.6-8447.1) | 1.92 (1.91-1.96) | **8285.9** pp (8221.0-8333.2) | 1.95 (1.94-1.97) | -1.5% pp |
-| 32K prompt, fresh | 32049 | 0 | 3 | **8452.2** pp (8448.6-8464.2) | 3.81 (3.80-3.81) | **8366.8** pp (8330.7-8424.4) | 3.85 (3.82-3.86) | -1.0% pp |
-| Agent follow-up (6 turns) | 14904-14914 last turn | 70.7% hit (5 reread) | 15 | **222.6** dec (211.1-251.7) | 0.47 (0.32-0.64) | **294.1** dec (276.5-304.8) | 0.47 (0.32-0.64) | **+32.1%** dec |
-| MTP acceptance (`chat + agent`) | - | - | 24 | 58/145 suffix (40.0%) | - | **932/1295** (72.0%) | - | - |
+| Short chat | 57 (54-62) | 0 | 9 | **226.0** dec (218.7-234.8) | 0.14 (0.13-0.16) | **298.9** dec (257.7-347.6) | 0.14 (0.14-0.15) | **+32.3%** dec |
+| 4K prompt, fresh | 4020 | 0 | 3 | **6805.5** pp (6737.1-6943.0) | 0.60 (0.59-0.61) | **6633.7** pp (6559.0-6794.0) | 0.61 (0.60-0.62) | -2.5% pp |
+| 16K prompt, fresh | 16058 | 0 | 3 | **8090.9** pp (7952.3-8233.6) | 2.00 (1.96-2.03) | **8103.1** pp (8068.9-8159.6) | 2.00 (1.98-2.00) | +0.2% pp |
+| 32K prompt, fresh | 32049 | 0 | 3 | **8360.9** pp (8328.7-8364.4) | 3.85 (3.85-3.87) | **8252.0** pp (8244.5-8267.1) | 3.90 (3.90-3.90) | -1.3% pp |
+| Agent follow-up (6 turns) | 14899-14911 last turn | 70.7% hit (5 reread) | 15 follow-up turns (18 total agent turns incl. turn 0) | **218.7** dec (207.6-229.1) | 0.48 (0.31-0.65) | **275.7** dec (249.4-299.3) | 0.49 (0.33-0.64) | **+26.1%** dec |
+| MTP acceptance (`chat + 6-turn agent`) | - | - | 27 turns (9 chat + 18 agent, excl. 4K/16K/32K prompt runs) | 36/98 suffix (36.7%) | - | **926/1286** (72.0%) | - | - |
 
-### Per-run detail
+### Six-quant sweep (`131K` speed) and `llama.cpp` parity (`16K`)
 
-- Raw baseline per-request JSON: [results-raw.json](results-raw.json) (`chat` 232.9 tok/s, `4K` 7136.5 tok/s, `16K` 8409.1 tok/s, `32K` 8452.2 tok/s, `agent` 222.6 tok/s decode, `70.66%` cache hit, `4,923 MiB` VRAM free).
-- Live CUDA MTP (`--spec 4`) per-request JSON: [results-mtp.json](results-mtp.json) (`chat` 293.2 tok/s, `4K` 7039.0 tok/s, `16K` 8285.9 tok/s, `32K` 8366.8 tok/s, `agent` 294.1 tok/s decode, `70.66%` cache hit, `3,745 MiB` VRAM free).
-- Startup and request log excerpt: [engine-log-excerpt.txt](engine-log-excerpt.txt).
-- Direct engine greedy probes (`--max-context 32768`, no HTTP overhead, `--mtp <mtp-rt> --spec 4` vs `llama-server` `-ub 512`): `code` (27p/64g) `368.9 tok/s` (`41/45 = 91.1%` draft acc), `math` (28p/31g) `324.9 tok/s` (`19/28 = 67.9%`), `long_2500` (6283p/64g) `333.3 tok/s` decode / `7,559 tok/s` prompt (`40/51 = 78.4%`), vs `llama.cpp` `163.3-168.6 tok/s` raw and `260.1-267.9 tok/s` MTP on the same GPU.
+Full per-quant summary, individual run records, and parity artifacts: [results-6quant-summary.json](results-6quant-summary.json) and [parity-6quant.json](parity-6quant.json). `skipped=0`, `failures=0` across all 20 benchmark runs.
+
+| Quant | Resident (raw / MTP @ 131K) | Free MiB @ 131K (raw / MTP) | Raw chat / agent dec tok/s | MTP chat / agent dec tok/s | MTP pp 4K / 16K / 32K tok/s | Draft acc (27t) | `llama.cpp` TF top-1 (mean KL) | MTP vs raw greedy |
+| --- | --- | --- | ---: | ---: | --- | ---: | ---: | --- |
+| `UD-IQ3_XXS` | 10,240/10,240 (100%) | 12,007 / 10,829 | 244.1 / 236.0 | **298.3** / **293.0** | 5810 / 8409 / 8086 | 73.4% | 236/238 (99.16%, 0.00534) | 5/5 exact |
+| `UD-IQ4_XS` | 10,240/10,240 (100%) | 9,001 / 7,823 | 248.8 / 235.9 | **281.8** / **285.0** | 5875 / 8333 / 8216 | 67.9% | 231/238 (97.06%, 0.01529) | 5/5 exact |
+| `UD-Q4_K_XL` | 10,240/10,240 (100%) | 4,923 / 3,745 | 226.0 / 218.7 | **298.9** / **275.7** | 6634 / 8103 / 8252 | 72.0% | 232/238 (97.48%, 0.01567) | 5/5 exact |
+| `UD-Q5_K_XL` | 10,240/10,240 (100%) | 2,173 / 995 | 222.7 / 211.3 | **260.7** / **264.0** | 6790 / 8026 / 8250 | 70.5% | 234/238 (98.32%, 0.00893) | 5/5 exact |
+| `UD-Q6_K_XL` | 9,905 / 9,427 | 815 / 813 | 170.1 / 164.1 | **231.9** / **234.3** | 6614 / 8115 / 8323 | 72.6% | 233/238 (97.90%, 0.00664) | 5/5 exact |
+| `Q8_0` | 7,647 / 7,278 | 803 / 801 | 162.0 / 162.4 | **204.9** / **211.6** | 6183 / 9469 / 9922 | 70.1% | 228/233 (97.85%, 0.01177) | 5/5 w/ `--deterministic`* |
+
+*Under `--expert-cache auto` on 32 GiB VRAM at `16K` parity context, `Q8_0` shrinks its partial VRAM expert tier from `8,403` (raw) to `8,109` (with MTP) to hold the `924 MiB` drafter, shifting 294 experts between GPU and CPU FP rounding (yielding `3/5` greedy match at `auto`: `json` and `agent` diverge at near-ties; at `131K` benchmark context `--expert-cache auto` shifts `7,647 -> 7,278`, 369 experts). At `16K` context, pinning matched static residency plus GPU-computed misses (`--deterministic --expert-cache 8109 --adapt-every 0`) yields **5/5 bit-exact greedy equivalence** across `code`, `math`, `json`, `agent`, and `long_2500`.
+
+### Native router A/B (`pr7`: `native_router_topk (256,8)` and `STRATA_LFUSE=1`)
+
+Comparing `verify-base` against `verify-router` (`qwen4-native-router-256@297c76b6d`, wiring native shared-memory top-k `(256, 8)` into `verify.cpp`, `layer.cpp`, and `mtp.cpp` — see [#7774 comment](https://github.com/Niko1221/Strata/pull/7774#issuecomment-7405109409)) at `131K FP16 KV`, `--expert-cache auto` (`10,240/10,240` resident; chat TTFT reported to 3 decimals):
+
+| Quant | Variant | Chat dec tok/s (range) | Chat TTFT s | Agent dec tok/s (range) | Speedup vs `verify-base` |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `UD-Q4_K_XL` | Raw (`verify-base`) | **226.0** (218.7-234.8) | 0.140 | **218.7** (207.6-229.1) | baseline |
+| `UD-Q4_K_XL` | Raw (`verify-router`) | **257.5** (251.0-275.3) | 0.105 | **247.0** (233.3-260.3) | +13.9% chat / **+12.9%** agent |
+| `UD-Q4_K_XL` | MTP (`verify-base`) | **298.9** (257.7-347.6) | 0.139 | **275.7** (249.4-299.3) | baseline |
+| `UD-Q4_K_XL` | MTP (`verify-base` + `STRATA_LFUSE=1`) | **280.0** (242.6-341.4) | 0.142 | **276.6** (253.9-299.6) | -6.3% chat / **+0.3%** agent |
+| `UD-Q4_K_XL` | MTP (`verify-router`) | **350.9** (323.8-448.6) | 0.105 | **346.8** (302.6-367.8) | +17.4% chat / **+25.8%** agent |
+| `UD-Q4_K_XL` | MTP (`verify-router` + `STRATA_LFUSE=1`) | **341.3** (321.4-444.4) | 0.104 | **347.5** (317.1-369.3) | +14.2% chat / **+26.0%** agent |
+| `UD-IQ3_XXS` | Raw (`verify-base`) | **244.1** (239.4-248.3) | 0.126 | **236.0** (226.5-256.6) | baseline |
+| `UD-IQ3_XXS` | Raw (`verify-router`) | **275.2** (271.8-278.9) | 0.090 | **267.4** (250.1-337.7) | +12.7% chat / **+13.3%** agent |
+| `UD-IQ3_XXS` | MTP (`verify-base`) | **298.3** (266.4-373.3) | 0.127 | **293.0** (267.3-355.6) | baseline |
+| `UD-IQ3_XXS` | MTP (`verify-base` + `STRATA_LFUSE=1`) | **300.8** (270.3-383.3) | 0.126 | **288.6** (262.1-365.3) | +0.8% chat / **-1.5%** agent |
+| `UD-IQ3_XXS` | MTP (`verify-router`) | **364.3** (331.6-455.2) | 0.093 | **371.1** (355.6-407.6) | +22.1% chat / **+26.7%** agent |
+| `UD-IQ3_XXS` | MTP (`verify-router` + `STRATA_LFUSE=1`) | **368.6** (332.4-492.1) | 0.092 | **378.8** (336.6-426.1) | +23.6% chat / **+29.3%** agent |
+
+## VRAM residency and PLE n-gram table sizing
+
+`--ple-io` currently supports `direct|mmap|ram` (no VRAM placement tier in the engine yet). Below are the exact `per_layer_token_embd.weight` sizes read from the second shard of each Unsloth GGUF alongside the free RTX 5090 VRAM measured at `131K` and `16K` FP16 KV (largest expert blob sizes are decimal `MB` as logged by `strata`; VRAM/PLE capacities are binary `MiB`/`GiB`):
+
+| Quant | PLE type (`160,003,584 x 128`) | PLE table size | Largest expert blob | Token embedding | Free VRAM @ 16K (raw / MTP) | Free VRAM @ 131K (raw / MTP) | Fits 100% PLE inside remaining 32 GiB VRAM? |
+| --- | --- | ---: | ---: | --- | ---: | ---: | --- |
+| `UD-IQ3_XXS` | `IQ4_NL` | 10.73 GiB (`11,520,258,048` B / `10,986.57` MiB) | 1.70 MB | IQ4_NL (273 MiB) | 14,437 / 13,501 MiB | 12,007 / 10,829 MiB | Yes raw @ 131K (+1.00 GiB); Yes w/ MTP @ 16K (+2.46 GiB); -158 MiB MTP @ 131K |
+| `UD-IQ4_XS` | `IQ4_NL` | 10.73 GiB (`11,520,258,048` B / `10,986.57` MiB) | 1.70 MB | Q5_K (333 MiB) | 11,429 / 10,493 MiB | 9,001 / 7,823 MiB | Yes raw @ 16K (+0.43 GiB); No @ 131K (-1.94 GiB raw) |
+| `UD-Q4_K_XL` | `IQ4_NL` | 10.73 GiB (`11,520,258,048` B / `10,986.57` MiB) | 2.30 MB | IQ4_NL (273 MiB) | 7,353 / 6,417 MiB | 4,923 / 3,745 MiB | No (needs 10.73 GiB > 7.18 GiB free @ 16K; exact 10.73 GiB) |
+| `UD-Q5_K_XL` | `Q5_1` | 14.31 GiB (`15,360,344,064` B / `14,648.77` MiB) | 2.58 MB | Q6_K (398 MiB) | 4,601 / 3,665 MiB | 2,173 / 995 MiB | No (needs 14.31 GiB > 4.49 GiB free @ 16K; exact 14.31 GiB) |
+| `UD-Q6_K_XL` | `Q8_0` | 20.27 GiB (`21,760,487,424` B / `20,752.42` MiB) | 2.58 MB | Q8_0 (515 MiB) | 2,421 / 1,485 MiB | 815 / 813 MiB | No (needs 20.27 GiB > 2.36 GiB free @ 16K; exact 20.27 GiB) |
+| `Q8_0` | `Q8_0` | 20.27 GiB (`21,760,487,424` B / `20,752.42` MiB) | 3.34 MB | Q8_0 (515 MiB) | 821 / 823 MiB | 803 / 801 MiB | No (needs 20.27 GiB > 0.80 GiB free @ 16K; exact 20.27 GiB) |
 
 ## Correctness and limitations
 
-- Differential logit parity vs mainline `llama.cpp` across 5 greedy probes (`238` teacher-forced positions total: `code`, `math`, `json`, `agent`, `long_2500`): `232/238` (`97.48%`) top-1 agreement (`171/174 = 98.28%` on the short probes, `math` `31/31`, `json` `15/15`), `mean KL = 0.01567` with default `STRATA_SM120_PERF=1` (`233/238 = 97.90%`, `mean KL = 0.01507`, `json` KL `0.00116` with `STRATA_SM120_PERF=0` and `--prefill 512`).
-- MTP `--mtp --spec 2` and `--spec 4` matched non-MTP greedy token sequences bit-for-bit across `code` (`64/64`), `math` (`31/31`), and `long_2500` (`64/64`).
-- OpenAI `/v1/chat/completions` (all reasoning effort levels, SSE, XML `<tool_call>` + tool results) and Anthropic `/v1/messages` (thinking enabled and disabled) verified with 0 template errors.
-- Untested in this report: 262K/1M KV scaling (e.g. `--kv int8`), multi-client burst (`--clients N`), vision sidecar (`strata-vision`), and HIP/SYCL/Metal/Volta backends.
+- Differential logit parity vs mainline `llama.cpp@59b716523` across 5 greedy probes (`code`, `math`, `json`, `agent`, `long_2500`; `238` teacher-forced positions for `UD-IQ3_XXS`..`UD-Q6_K_XL`, `233` on `Q8_0` where the `json` probe stopped at EOS after 10 steps vs 15 on the other 5 quants): top-1 agreement **97.06%–99.16%**, `mean KL` **0.00534–0.01567**.
+- MTP `--spec 4` greedy equivalence vs raw non-MTP: **5/5 bit-exact** on all 5 full-VRAM quants (`UD-IQ3_XXS`..`UD-Q6_K_XL`) under default `--expert-cache auto`, and **5/5 bit-exact** on `Q8_0` at `16K` context with `--deterministic --expert-cache 8109 --adapt-every 0` (`parity-6quant.json`).
+- OpenAI `/v1/chat/completions` and Anthropic `/v1/messages` verified with `Qwen4` chat/thinking/tool-call template (`tools/check --only docs` clean: 7 passed, 0 failed).
+- Untested in this report: 262K/1M KV scaling (`--kv int8`/`q4_0`), multi-client burst (`--clients N`), vision sidecar (`strata-vision`), and HIP/SYCL/Metal/Volta backends.
