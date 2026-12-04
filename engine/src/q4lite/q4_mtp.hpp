@@ -1,0 +1,67 @@
+// src/q4lite/q4_mtp.hpp - the MTP drafter of Qwen4-35B-A3B (Qwen4-35B-A3B-MTP.strata: ONE hybrid full-attention layer) and greedy speculative decoding on top of Q4Engine.
+//
+// The chain (owner's qwen4_engine.py mtp_forward / 02b_cotrain_mtp.py forward_mtp_step), for a pair (R = the 4 residual streams of the target AFTER layer 39 at position p,
+// token t = the token at position p + 1), all weights plain (BF16 widened to fp32, NOT in the FWHT-128 domain; only the routed experts follow Ling's FWHT-128 convention):
+//   en  = RMSNorm(embed[t]; 1 + pre_fc_norm_embedding)                   (2048)
+//   e2  = fc_embedding @ en                                              (2048)
+//   hn  = RMSNorm over the FLAT 8192 of R (1 + pre_fc_norm_hidden)       (one group, not 4)
+//   h2  = fc_hidden @ hn_c for each of the 4 streams c                   (4 x 2048)
+//   Rm  = h2 + e2 (broadcast over the 4 streams)
+//   Rm += attention(attn_hc read(Rm))   (own KV cache, rope position p; the target's QSA layer without MTP-specific changes)
+//   Rm += MoE(mlp_hc read(Rm))          (own router / 256 experts (7,3) x208 + (3,3) x48 / shared expert)
+//   logits = lm_head(final hyper_connection_mixer(Rm))                    -> the token at p + 2 (lm_head and embedding are the target's)
+// Step 2 feeds (Rm, the drafted token, p + 1) in again.
+#pragma once
+
+#include "q4_engine.hpp"
+#include "strata/q4lite/q4_file.hpp"
+
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace strata::q4lite {
+
+struct SpecStats {
+    int K = 0;
+    long rounds = 0;
+    long emitted = 0;                 // tokens produced (including the first one)
+    long accepted[4] = {0, 0, 0, 0};  // accepted[j]: rounds in which draft j + 1 was accepted (all earlier ones too)
+    long tried[4] = {0, 0, 0, 0};     // tried[j]: rounds in which draft j + 1 was compared (all earlier ones accepted)
+    double verify_ms = 0, mtp_ms = 0, total_ms = 0;
+};
+
+class Q4Mtp {
+public:
+    Q4Mtp();
+    ~Q4Mtp();
+    Q4Mtp(const Q4Mtp&) = delete;
+    Q4Mtp& operator=(const Q4Mtp&) = delete;
+
+    // reads MTP.strata (BF16 trunk widened to fp32, the 256 routed experts as one block) onto the current device
+    bool load(const Q4File& f, int device, std::string& err);
+    // scratch for up to eo.max_tokens rows, the KV cache of eo.max_ctx positions; uses the target's embedding and lm_head and its stream
+    bool init(const GpuModel& target, const EngineOptions& eo, cudaStream_t stream, std::string& err);
+    void destroy();
+    void reset();                       // empty KV cache (the next call starts at position 0)
+
+    // n rows of (R, token): d_R [n][hc*D] device (target streams after the last layer, or the previous step's last_stream()); toks[i] = the token at position
+    // pos0 + i + 1; row i sits at position pos0 + i.  Writes the KV of those positions.  When next_tok != nullptr the head runs on the LAST row and *next_tok is
+    // its greedy token (blocking).  The streams of the rows stay available in last_streams() until the next call.
+    bool step(const float* d_R, const int* toks, int n, int pos0, int* next_tok, std::string& err);
+    const float* streams() const;       // device [n][hc*D] of the last call (the drafter's own residual streams)
+    const float* last_stream() const;   // the last row of streams(): the input of the next draft step
+
+    uint64_t bytes() const;             // device bytes held (weights, experts, scratch, KV)
+    std::string report() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> p_;
+};
+
+// Greedy speculative decoding (K drafts per round, 1 <= K <= 3).  The result is the token sequence plain greedy decoding gives (up to the numerics of a batched
+// verify window).  prompt: ids, P >= 1.  eng and mtp are initialised and empty (eng.reset(), mtp.reset() are called here).
+bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, std::vector<int>& out, SpecStats& st, std::string& err);
+
+}  // namespace strata::q4lite

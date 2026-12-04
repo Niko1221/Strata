@@ -67,6 +67,12 @@ struct Q4Engine::Impl {
     int* ridx = nullptr;
     float *ple_emb = nullptr, *ple_key = nullptr, *ple_kn = nullptr, *ple_qn = nullptr, *ple_val = nullptr, *ple_gv = nullptr, *ple_gvn = nullptr, *ple_hist = nullptr, *ple_tmp = nullptr;
     float *lg = nullptr, *xlast = nullptr;
+    int* d_argmax = nullptr;
+    float* ple_snap = nullptr;         // speculative window: PLE conv history before the window
+    int32_t ple_ctx_save[2] = {0, 0};
+    int spec_pos0 = 0, spec_n = 0;
+    bool spec_open = false;
+    std::vector<int> spec_ids;
     float *rot = nullptr, *trot = nullptr, *shr = nullptr, *ple_embr = nullptr;   // FWHT-128 domain copies (all dense S_K weights live in that domain)
     MoeScratch moe;
     bool graphs = true, graph_ready = false, gdn_pos_dirty = false, has_ple = false;
@@ -107,12 +113,14 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         const size_t pe = static_cast<size_t>(c.ple_dim);
         ok = dalloc(&I.ple_emb, M * pe, "ple_emb", err) && dalloc(&I.ple_embr, M * pe, "ple_embr", err) && dalloc(&I.ple_key, M * HD, "ple_key", err) && dalloc(&I.ple_kn, M * HD, "ple_kn", err) && dalloc(&I.ple_qn, M * HD, "ple_qn", err) &&
              dalloc(&I.ple_val, M * D, "ple_val", err) && dalloc(&I.ple_gv, M * HD, "ple_gv", err) && dalloc(&I.ple_gvn, M * HD, "ple_gvn", err) &&
-             dalloc(&I.ple_hist, HD * (c.ple_conv_k - 1) * c.ngram, "ple_hist", err) && dalloc(&I.ple_tmp, HD * (c.ple_conv_k - 1) * c.ngram, "ple_tmp", err);
+             dalloc(&I.ple_hist, HD * (c.ple_conv_k - 1) * c.ngram, "ple_hist", err) && dalloc(&I.ple_tmp, HD * (c.ple_conv_k - 1) * c.ngram, "ple_tmp", err) &&
+             dalloc(&I.ple_snap, HD * (c.ple_conv_k - 1) * c.ngram, "ple_snap", err);
         if (!ok) return false;
         I.ple_host.resize(M * pe);
         I.ple_rows.resize(M * c.ngram_heads * (c.ngram - 1));
         I.hash.init(c.ngram, c.ngram_heads, c.ngram_vocab_base, c.V, c.ngram_seed, 0, c.eos_id);
     }
+    if (!dalloc(&I.d_argmax, static_cast<size_t>(opt.logits_rows), "argmax", err)) return false;
     if (!gpu::moe_init(opt.device)) { err = "moe_init failed"; return false; }
     if (!dalloc(&I.moe.ctr, 32, "moe ctr", err)) return false;
     cudaMemset(I.moe.ctr, 0, 32 * sizeof(int));
@@ -136,9 +144,11 @@ void Q4Engine::destroy() {
     gpu::grouped_free(I.moe.gw);
     if (I.moe.ctr) { cudaFree(I.moe.ctr); I.moe.ctr = nullptr; }
     float** fp[] = {&I.h, &I.hn, &I.u, &I.x, &I.y, &I.t, &I.raw, &I.xr, &I.rlog, &I.rw, &I.sh_a, &I.sh_y, &I.sg, &I.gu, &I.act, &I.ye, &I.ple_emb, &I.ple_key, &I.ple_kn, &I.ple_qn, &I.ple_val,
-                    &I.ple_gv, &I.ple_gvn, &I.ple_hist, &I.ple_tmp, &I.lg, &I.xlast, &I.rot, &I.trot, &I.shr, &I.ple_embr};
+                    &I.ple_gv, &I.ple_gvn, &I.ple_hist, &I.ple_tmp, &I.lg, &I.xlast, &I.rot, &I.trot, &I.shr, &I.ple_embr, &I.ple_snap};
     for (float** p : fp) if (*p) { cudaFree(*p); *p = nullptr; }
     if (I.d_ids) { cudaFree(I.d_ids); I.d_ids = nullptr; }
+    if (I.d_argmax) { cudaFree(I.d_argmax); I.d_argmax = nullptr; }
+    I.spec_open = false;
     if (I.ridx) { cudaFree(I.ridx); I.ridx = nullptr; }
     if (I.s) { cudaStreamDestroy(I.s); I.s = nullptr; }
     m_ = nullptr;
@@ -175,7 +185,7 @@ bool Q4Engine::last_streams(std::vector<float>& out, int rows, std::string& err)
     return cu_ok(cudaMemcpy(out.data(), p_->h, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "streams D2H", err);
 }
 
-bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err) {
+bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out) {
     Impl& I = *p_;
     const Q4Cfg& c = m_->cfg;
     if (N < 1 || N > opt.max_tokens) { err = "forward: N must be 1.." + std::to_string(opt.max_tokens); return false; }
@@ -344,6 +354,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             logits->resize(static_cast<size_t>(n_logits) * c.V);
             if (!cu_ok(cudaMemcpyAsync(logits->data(), I.lg, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H", err)) return false;
         }
+        if (n_logits > 0 && argmax_out) {
+            L::argmax_rows(I.lg, n_logits, c.V, I.d_argmax, s);
+            if (!cu_ok(cudaMemcpyAsync(argmax_out, I.d_argmax, n_logits * sizeof(int), cudaMemcpyDeviceToHost, s), "argmax D2H", err)) return false;
+        }
         if (!cu_ok(cudaStreamSynchronize(s), "forward", err)) return false;
         I.graph_ready = true;
         I.gdn_pos_dirty = true;
@@ -400,12 +414,64 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         logits->resize(static_cast<size_t>(n_logits) * c.V);
         if (!cu_ok(cudaMemcpyAsync(logits->data(), I.lg, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H", err)) return false;
     }
+    if (n_logits > 0 && argmax_out) {
+        L::argmax_rows(I.lg, n_logits, c.V, I.d_argmax, s);
+        if (!cu_ok(cudaMemcpyAsync(argmax_out, I.d_argmax, n_logits * sizeof(int), cudaMemcpyDeviceToHost, s), "argmax D2H", err)) return false;
+    }
     if (!cu_ok(cudaStreamSynchronize(s), "forward", err)) return false;
     sec("head_sync");
     // PLE context: the last ngram - 1 tokens of the sequence
     for (int i = 0; i < N; ++i) { I.ple_ctx[0] = I.ple_ctx[1]; I.ple_ctx[1] = ids[i]; }
     pos_ += N;
     last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
+const float* Q4Engine::streams_dev() const { return p_->h; }
+cudaStream_t Q4Engine::stream() const { return p_->s; }
+
+bool Q4Engine::forward_spec(const int* ids, int N, int* argmax_out, std::string& err) {
+    Impl& I = *p_;
+    if (N < 2 || N > 16 || N > opt.max_tokens || N > opt.logits_rows) { err = "forward_spec: N must be 2..16 and within max_tokens / logits_rows"; return false; }
+    if (I.spec_open) { err = "forward_spec: the previous window was not committed"; return false; }
+    I.spec_pos0 = pos_;
+    I.spec_n = N;
+    I.spec_ids.assign(ids, ids + N);
+    I.ple_ctx_save[0] = I.ple_ctx[0];
+    I.ple_ctx_save[1] = I.ple_ctx[1];
+    const size_t hist_bytes = I.ple_hist ? sizeof(float) * static_cast<size_t>(m_->cfg.hcD()) * (m_->cfg.ple_conv_k - 1) * m_->cfg.ngram : 0;
+    if (hist_bytes && !cu_ok(cudaMemcpyAsync(I.ple_snap, I.ple_hist, hist_bytes, cudaMemcpyDeviceToDevice, I.s), "ple snapshot", err)) return false;
+    I.mix->checkpoint();
+    if (!forward(ids, N, N, nullptr, err, argmax_out)) return false;
+    I.spec_open = true;
+    return true;
+}
+
+bool Q4Engine::spec_commit(int n_keep, std::string& err) {
+    Impl& I = *p_;
+    const Q4Cfg& c = m_->cfg;
+    if (!I.spec_open) { err = "spec_commit: no open window"; return false; }
+    if (n_keep < 1 || n_keep > I.spec_n) { err = "spec_commit: n_keep out of range"; return false; }
+    I.spec_open = false;
+    if (!I.mix->rollback(I.spec_pos0, n_keep, err)) return false;
+    if (n_keep < I.spec_n) {
+        // PLE: the conv history back to before the window, then advanced by the kept tokens' normed gates (still in ple_gvn from the window); the context = the last two tokens
+        if (I.ple_hist) {
+            const size_t hist_bytes = sizeof(float) * static_cast<size_t>(c.hcD()) * (c.ple_conv_k - 1) * c.ngram;
+            if (!cu_ok(cudaMemcpyAsync(I.ple_hist, I.ple_snap, hist_bytes, cudaMemcpyDeviceToDevice, I.s), "ple restore", err)) return false;
+            for (const Layer& Ly : m_->layers)
+                if (Ly.ple.present) {
+                    gpu::ple_conv_add(I.hn, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.ple_hist, I.ple_tmp, n_keep, c.hcD(), c.ple_conv_k, c.ngram, I.s);   // h = scratch (hn): only the history matters
+                    break;
+                }
+            if (!cu_ok(cudaStreamSynchronize(I.s), "spec_commit", err)) return false;
+        }
+        I.ple_ctx[0] = I.ple_ctx_save[0];
+        I.ple_ctx[1] = I.ple_ctx_save[1];
+        for (int i = 0; i < n_keep; ++i) { I.ple_ctx[0] = I.ple_ctx[1]; I.ple_ctx[1] = I.spec_ids[i]; }
+    }
+    pos_ = I.spec_pos0 + n_keep;
+    I.gdn_pos_dirty = true;   // the next graph decode re-syncs the mixers' host position counters
     return true;
 }
 
