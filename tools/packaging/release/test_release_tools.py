@@ -42,6 +42,12 @@ def git(repo, *args, check=True):
     return r.stdout.strip()
 
 
+def head_commit():
+    """The checkout's HEAD, or a fixed 40-hex id when the tree is a copy without .git (the Linux test runners copy the working tree only)."""
+    got = git(REPO, "rev-parse", "HEAD", check=False)
+    return got if len(got) == 40 else "1" * 40
+
+
 def tracked_clean():
     r = subprocess.run(["git", "-C", str(REPO), "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True)
     return r.returncode == 0 and not r.stdout.strip()
@@ -54,7 +60,7 @@ def run_py(script, *args, cwd=None):
 def base_plan(**over):
     plan = {
         "app_version": "9.9.9", "control_version": "9.9.8", "engine_version": "9.9.8",
-        "commit": git(REPO, "rev-parse", "HEAD"), "tree_hash": "0" * 64, "repo": "example/strata",
+        "commit": head_commit(), "tree_hash": "0" * 64, "repo": "example/strata",
         "previous": {"tag": "v9.9.7", "feeds_dir": "live"},
         "feed_sequence_min": {"strata-feed.json": 5, "strata-feed-linux-aarch64.json": 3},
         "carried": [{"prefix": "strata-engine-", "tag": "v9.9.7", "version": "9.9.7"}],
