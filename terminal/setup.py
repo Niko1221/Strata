@@ -11882,7 +11882,7 @@ def qwen4_gguf_mtp_rt(folder: Path) -> Path | None:
             # next one (the tensors are checked against the same pinned SHA-256 either way); offline ends it.
             for j, repo in enumerate(repos):
                 say(f"  {what} from {repo.split('/')[2]} ...")
-                r = run([*cmd[:-1], repo], check=False)
+                r = run([sys.executable, str(fetch), "fetch", "--out", str(work), "--repo", repo], check=False)     # spelled out: the app's run() allow-list (and the app gate's scan) reads argv[1] as the bundled tool
                 code = 0 if r is None else r.returncode
                 if code == 0:
                     break
