@@ -907,34 +907,31 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             cfg[qwen4_family.EFFORT_CONFIG_KEY] = effort
             cfg["thinking"] = "off" if effort == "off" else "on"          # the plain switch beside it (an older serve reads only this one)
         cfg.pop("mtp", None)
-        if s.mtp == "off":
+        q4_build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
+        mtp_word = s.mtp if qwen4_family.mtp_ready(q4_build) else "off"       # a .strata build: the engine takes no MTP yet, so no key (STRATA_BUILD_FLAG_READY)
+        if mtp_word == "off":
             cfg.pop(qwen4_family.MTP_CONFIG_KEY, None)
             cfg.pop(qwen4_family.MTP_MODE_KEY, None)
-        elif s.mtp in ("on", "auto") and not cfg.get(qwen4_family.MTP_CONFIG_KEY):
-            cargs0 = [str(a) for a in cfg.get("args") or []]
-            flag0 = qwen4_family.ENGINE_FILE_FLAGS["model"]
-            model0 = cargs0[cargs0.index(flag0) + 1] if flag0 in cargs0[:-1] else None
-            found = qwen4_family.find_mtp(model0)
+        elif mtp_word in ("on", "auto") and not cfg.get(qwen4_family.MTP_CONFIG_KEY):
+            found = qwen4_family.find_mtp(qwen4_family.model_arg(cfg.get("args")))
             if found is not None:
                 cfg[qwen4_family.MTP_CONFIG_KEY] = str(found)
-        if s.mtp in ("on", "auto") and cfg.get(qwen4_family.MTP_CONFIG_KEY):
-            cfg[qwen4_family.MTP_MODE_KEY] = "on" if s.mtp == "on" else "auto"
+        if mtp_word in ("on", "auto") and cfg.get(qwen4_family.MTP_CONFIG_KEY):
+            cfg[qwen4_family.MTP_MODE_KEY] = "on" if mtp_word == "on" else "auto"
         if s.loop == "off" or not qwen4_family.loop_ready(qwen4_family.build_of_model_name(cfg.get("model_name")), cfg.get("backend")):      # (coming for this build on this backend: an old config's key and flags go too) the Loop adapter (off by default): the key holds the file's path only when it is on; serve makes the engine flags from it
             cfg.pop(qwen4_family.LOOP_CONFIG_KEY, None)
             if isinstance(cfg.get("args"), list):            # (setup also writes `--loop-adapter FILE --loop-passes N --loop-coda C --loop-direct-t1` into the arguments: off takes them all out)
                 cargs2 = [str(a) for a in cfg["args"]]
-                for lflag in qwen4_family.ENGINE_LOOP_FLAGS:
+                for lflag in qwen4_family.ALL_LOOP_FLAGS:
                     while lflag in cargs2:
                         at = cargs2.index(lflag)
                         del cargs2[at:at + (2 if at + 1 < len(cargs2) and not cargs2[at + 1].startswith("--") else 1)]
                 cfg["args"] = cargs2
         elif s.loop == "on" and not cfg.get(qwen4_family.LOOP_CONFIG_KEY):
-            cargs1 = [str(a) for a in cfg.get("args") or []]
-            flag1 = qwen4_family.ENGINE_FILE_FLAGS["model"]
-            found_loop = qwen4_family.find_file(qwen4_family.LOOP_FILE, cargs1[cargs1.index(flag1) + 1] if flag1 in cargs1[:-1] else None)
+            found_loop = qwen4_family.find_file(qwen4_family.LOOP_FILE, qwen4_family.model_arg(cfg.get("args")))
             if found_loop is not None:
                 cfg[qwen4_family.LOOP_CONFIG_KEY] = str(found_loop)
-        if isinstance(cfg.get("args"), list) and s.vision in ("off", "no"):         # pictures: off takes the Vision shard out of this start
+        if isinstance(cfg.get("args"), list) and (s.vision in ("off", "no") or not qwen4_family.vision_ready(q4_build)):         # pictures: off (or a .strata build, whose engine reads none yet) takes the Vision flag out of this start
             cargs = [str(a) for a in cfg["args"]]
             vflag = qwen4_family.ENGINE_FILE_FLAGS["vision"]
             while vflag in cargs:

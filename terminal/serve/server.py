@@ -10118,6 +10118,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             exe = _component_exe(cfg["exe"], cfg)
         else:
             exe = cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
+        if qwen4_kind.is_qwen4(cfg):                    # a Qwen4 .strata build while the strata-q4-lite engine has no server mode: one plain sentence, not the engine's exit 2
+            blocked = qwen4_kind.serve_blocked(cfg, exe)
+            if blocked:
+                raise SystemExit(f"[strata] {blocked}")
         try:
             silence = engine_silence_s(cfg)             # #481: checked before the (minutes-long) start
             apply_ready_timeout(cfg)

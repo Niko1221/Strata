@@ -124,5 +124,7 @@
  "q421": "Ultra",
  "q422": "La versión GGUF de Unsloth, con soporte de la comunidad. La instalación la prepara para el motor, lo que tarda unos minutos.",
  "q423": "Loop (2 pasos) - próximamente",
- "q424": "Próximamente: Loop (2 pasos) necesita compatibilidad del motor que aún no está en esta versión. Por ahora sigue desactivado."
+ "q424": "Próximamente: Loop (2 pasos) necesita compatibilidad del motor que aún no está en esta versión. Por ahora sigue desactivado.",
+ "q425": "Capa de borrador (MTP) - llegará con el motor",
+ "q426": "Llegará con el motor: la capa de borrador (MTP) y la lectura de imágenes aún no están en el motor para esta variante. Por ahora siguen desactivadas."
 }

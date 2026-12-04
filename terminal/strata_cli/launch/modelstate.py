@@ -161,6 +161,10 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
     not given)."""
     st = ModelState()
     mtp = mtp_choice(mtp, drafting)
+    if family == "qwen4-35b-a3b":                            # a .strata build: the engine takes no MTP yet (qwen4_family.mtp_ready), so no sidecar is a part of it
+        from strata_control import qwen4_family as _q4
+        if model in _q4.BUILDS and not _q4.mtp_ready(model):
+            mtp = "off"
     pool = (rows if rows is not None else catalog.rows()) if (family and model) else []
     row = (next((r for r in pool if custom_id and getattr(r, "custom", False) and r.id == custom_id), None)
            or next((r for r in pool if r.family == family and r.model == model and not getattr(r, "custom", False)), None))

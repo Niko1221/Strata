@@ -18,6 +18,7 @@ from strata_cli.launch import runner as R
 from strata_cli.launch import settings as S
 from strata_control import qwen4_family as F
 ALL_READY = {k: True for k in F.LOOP_READY}          # the table with every (source, backend) supported: the behaviour of Loop on
+STRATA_READY = {k: True for k in F.STRATA_BUILD_FLAG_READY}          # the strata-q4-lite flag table with every flag ready
 from strata_control import qwen4_fit, tune_knobs
 
 FAM = "qwen4-35b-a3b"
@@ -89,6 +90,7 @@ class Which(unittest.TestCase):
 
 
 class Config(unittest.TestCase):
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_derive_config_keeps_the_engine_and_its_arguments(self):
         cfg = derive()
         self.assertEqual((cfg["exe"], cfg["arch"], cfg["port"]), ("component:strata-q4-lite", "qwen4exp_q4_lite", 8123))
@@ -110,6 +112,7 @@ class Config(unittest.TestCase):
         self.assertEqual(derive(thinking="off")[F.EFFORT_CONFIG_KEY], "off")
         self.assertEqual(derive(effort="low", thinking="on")[F.EFFORT_CONFIG_KEY], "low")        # --effort wins
 
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_the_ple_and_vision_stay_and_off_takes_the_shard_out(self):
         self.assertEqual(value(derive(vision="on")["args"], "--vision"), "C:/m/Qwen4-35B-A3B-Vision.strata")
         off = derive(vision="off")
@@ -149,6 +152,7 @@ class Sidecars(unittest.TestCase):
     def d(self, **kw):
         return R.derive_config(self.base, S.LaunchSettings(family=FAM, **kw), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
 
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_mtp_on_and_auto_write_the_path_and_the_mode_and_off_takes_both_out(self):
         on = self.d(mtp="on")
         self.assertEqual((on[F.MTP_CONFIG_KEY], on[F.MTP_MODE_KEY]), (str(self.td / F.MTP_FILE), "on"))
@@ -203,22 +207,31 @@ class Adopt(unittest.TestCase):
         return adopt.plan(family=FAM, model="Balanced", model_dir=self.folder, data_dir=self.td, src=self.td, context=65536, kv=None, model_name="qwen4-35b-a3b-balanced",
                           family_def={}, log=self.td / "x.log", backend="cuda", pack_name="qwen4-35b-a3b-balanced", **kw)
 
+    def test_adopt_writes_no_sidecar_key_for_a_strata_build(self):
+        (self.folder / F.MTP_FILE).write_bytes(b"m")
+        cfg, problems = self.plan()
+        self.assertEqual(problems, [])
+        self.assertNotIn(F.MTP_CONFIG_KEY, cfg)
+        self.assertEqual(value(cfg["args"], "--model"), str(self.folder / "Qwen4-35B-A3B-Balanced.strata"))
+        self.assertNotIn("--vision", cfg["args"])
+
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_the_config_names_the_files_the_engine_and_the_defaults(self):
         cfg, problems = self.plan()
         self.assertEqual(problems, [])
         self.assertEqual((cfg["exe"], cfg["arch"], cfg["backend"]), ("component:strata-q4-lite", "qwen4exp_q4_lite", "cuda"))
         self.assertEqual((cfg[F.EFFORT_CONFIG_KEY], cfg["thinking"]), (F.DEFAULT_EFFORT, "on"))                  # the model's own default: high
-        self.assertEqual(value(cfg["args"], F.ENGINE_FILE_FLAGS["model"]), str(self.folder / "Qwen4-35B-A3B-Balanced.strata"))
-        self.assertEqual(value(cfg["args"], F.ENGINE_FILE_FLAGS["ple"]), str(self.folder / F.PLE_FILES["Q4"]))
-        self.assertEqual(value(cfg["args"], F.ENGINE_FILE_FLAGS["vision"]), str(self.folder / F.VISION_FILE))
-        self.assertEqual(value(cfg["args"], "--ctx"), "65536")
+        self.assertEqual(value(cfg["args"], F.STRATA_BUILD_FLAGS["model"]), str(self.folder / "Qwen4-35B-A3B-Balanced.strata"))
+        self.assertEqual(value(cfg["args"], F.STRATA_BUILD_FLAGS["ple"]), str(self.folder / F.PLE_FILES["Q4"]))
+        self.assertEqual(value(cfg["args"], F.STRATA_BUILD_FLAGS["vision"]), str(self.folder / F.VISION_FILE))
+        self.assertEqual(value(cfg["args"], "--max-ctx"), "65536")
         self.assertEqual(cfg[F.MTP_CONFIG_KEY], str(self.folder / F.MTP_FILE))
         self.assertNotIn(F.LOOP_CONFIG_KEY, cfg)                                       # Loop is off unless asked
 
     @mock.patch.dict(F.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
     def test_ple_q8_and_loop_on_are_taken_from_the_folder(self):
         cfg, _ = self.plan(ple="q8", loop="on")
-        self.assertEqual(value(cfg["args"], F.ENGINE_FILE_FLAGS["ple"]), str(self.folder / F.PLE_FILES["Q8"]))
+        self.assertEqual(value(cfg["args"], F.STRATA_BUILD_FLAGS["ple"]), str(self.folder / F.PLE_FILES["Q8"]))
         self.assertEqual(cfg[F.LOOP_CONFIG_KEY], str(self.folder / F.LOOP_FILE))
 
     def test_what_is_missing_is_said_in_plain_words(self):
@@ -285,6 +298,7 @@ class Notices(unittest.TestCase):
         again = S.check_ling32(S.LaunchSettings(family=FAM, effort="high", thinking="on"), vram_gb=24, ram_gb=64)      # Ling's check says nothing about Qwen4's own thinking
         self.assertEqual(again, [])
 
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_a_fitting_pc_says_nothing(self):
         cards = [{"vendor": "nvidia", "arch": 89, "vram_gb": 24}]
         self.assertEqual(S.check_qwen4(S.LaunchSettings(family=FAM, model="Balanced", context=32768), vram_gb=23.9, ram_gb=128, vendor="nvidia", cards=cards), [])
@@ -294,6 +308,7 @@ class Notices(unittest.TestCase):
         self.assertTrue(out)
         self.assertTrue(all(n.level == "warn" for n in out))
 
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_the_engine_table_speaks_for_old_and_new_cards(self):
         old = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=16, ram_gb=64, vendor="nvidia", cards=[{"vendor": "nvidia", "arch": 70, "vram_gb": 16}])
         self.assertTrue(any("plain kernels" in n.text for n in old))
@@ -556,6 +571,34 @@ class LoopComing(unittest.TestCase):
                         R.derive_config({**gguf, "backend": "metal"}, S.LaunchSettings(family=FAM, loop="on"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")):  # on a Mac
                 self.assertNotIn(F.LOOP_CONFIG_KEY, cfg)
                 self.assertNotIn("--loop-adapter", cfg["args"])
+
+
+class StrataFlagsComing(unittest.TestCase):
+    """A .strata build while the engine takes no --mtp, --vision or --loop: the launcher writes no key and no flag for them, and says so."""
+
+    def setUp(self):
+        self.base = {"exe": "component:strata-q4-lite", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-compact", "port": 8080, "drafting": "off", "args": ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--max-ctx", "32768"]}
+
+    def test_no_sidecar_key_and_no_vision_flag(self):
+        with_keys = {**self.base, F.MTP_CONFIG_KEY: "C:/m/M.strata", F.MTP_MODE_KEY: "auto", "args": [*self.base["args"], "--vision", "C:/m/V.strata", "--mtp", "C:/m/M.strata"]}
+        cfg = R.derive_config(with_keys, S.LaunchSettings(family=FAM, mtp="on", vision="on"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+        for key in (F.MTP_CONFIG_KEY, F.MTP_MODE_KEY):
+            self.assertNotIn(key, cfg)
+        self.assertNotIn("--vision", cfg["args"])
+        with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY):
+            kept = R.derive_config({**with_keys, F.MTP_CONFIG_KEY: "C:/m/M.strata"}, S.LaunchSettings(family=FAM, mtp="on", vision="on"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+        self.assertEqual(kept[F.MTP_CONFIG_KEY], "C:/m/M.strata")
+        self.assertIn("--vision", kept["args"])
+
+    def test_the_notices_say_it_is_coming(self):
+        cards = [{"vendor": "nvidia", "arch": 89, "vram_gb": 24}]
+        out = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
+        self.assertTrue(any(n.text == F.STRATA_COMING_NOTE for n in out))
+        gguf = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
+        self.assertFalse(any(n.text == F.STRATA_COMING_NOTE for n in gguf))                 # the GGUF build is unchanged
+        with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY):
+            ready = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
+        self.assertFalse(any(n.text == F.STRATA_COMING_NOTE for n in ready))
 
 
 if __name__ == "__main__":

@@ -46,8 +46,7 @@ def parse_info(text: str) -> dict:
 
 def _model_of(args: list) -> str | None:
     from strata_control import qwen4_family
-    flag = qwen4_family.ENGINE_FILE_FLAGS["model"]
-    return next((str(args[i + 1]) for i, a in enumerate(args) if a in (flag, "--native", "--model") and i + 1 < len(args)), None)
+    return qwen4_family.model_arg(args)                  # --model (a .strata build) or --native (the GGUF build's trunk view)
 
 
 def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float = 30.0) -> dict | None:
@@ -103,11 +102,16 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     from strata_control import qwen4_family
     args = list(base_args)
     info = probe(exe, args, cfg) if exe and ("--vision" in args or cfg.get(qwen4_family.MTP_CONFIG_KEY)) else None
-    if "--vision" in args and (info or {}).get("images") != "1":
+    build = qwen4_family.build_of_model_name(cfg.get("model_name"))
+    if "--vision" in args and (not qwen4_family.vision_ready(build) or (info or {}).get("images") != "1"):          # a .strata build: the engine takes no --vision yet (it would exit 2)
         args = _without(args, ("--vision", "--vision-device", "--vision-max-pixels"))
         if announce:
             print(f"[strata] {NO_IMAGES_NOTE}", flush=True)
     mtp = cfg.get(qwen4_family.MTP_CONFIG_KEY)
+    if mtp and not qwen4_family.mtp_ready(build):                        # a .strata build: the engine takes no --mtp yet (it would exit 2): the key is ignored
+        if announce:
+            print(f"[strata] Qwen4-35B-A3B: {qwen4_family.STRATA_COMING_NOTE}", flush=True)
+        mtp = None
     if mtp and str(cfg.get(qwen4_family.MTP_MODE_KEY) or "auto").lower() != "off":
         if info is not None and str(info.get("mtp", "1")) == "0":
             if announce:
@@ -118,11 +122,10 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 args = _without(args, ("--spec", "--spec-min-p"))
             args += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto", gguf=gguf)
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
-    build = qwen4_family.build_of_model_name(cfg.get("model_name"))
     backend = cfg.get("backend") or "cuda"
     if not qwen4_family.loop_ready(build, backend):                      # Loop is coming for this build on this backend: an old config's key and flags are ignored
-        if loop or any(f in args for f in qwen4_family.ENGINE_LOOP_FLAGS):
-            args = _without(args, qwen4_family.ENGINE_LOOP_FLAGS)
+        if loop or any(f in args for f in qwen4_family.ALL_LOOP_FLAGS):
+            args = _without(args, qwen4_family.ALL_LOOP_FLAGS)
             if announce:
                 print(f"[strata] Qwen4-35B-A3B: {qwen4_family.loop_coming_note(build, backend)}", flush=True)
         loop = None
@@ -138,6 +141,30 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_WORDS}", flush=True)
     return args
+
+
+def engine_serves(cfg: dict, exe: str | None = None) -> bool:
+    """THE readiness probe of the engine's server mode (`--serve`).  The GGUF build runs on the qwen4exp engine, which serves: True.  A .strata build runs on the standalone strata-q4-lite engine, which
+    has no `--serve` yet: False, unless the table says it has (qwen4_family.STRATA_BUILD_FLAG_READY["serve"]) or the engine's own `--info` line says `serve=1`.  Never raises."""
+    from strata_control import qwen4_family
+    build = qwen4_family.build_of_model_name((cfg or {}).get("model_name"))
+    if build is None:                                       # an unknown model (a custom file): the generic start decides
+        return True
+    if qwen4_family.is_gguf_build(build):
+        return True
+    if qwen4_family.strata_serve_ready():
+        return True
+    try:
+        info = probe(exe, list((cfg or {}).get("args") or []), cfg)
+    except Exception:                                       # noqa: BLE001
+        info = None
+    return str((info or {}).get("serve") or "") == "1"
+
+
+def serve_blocked(cfg: dict, exe: str | None = None) -> str | None:
+    """The one plain sentence when this config cannot be started yet (a .strata build while the engine has no server mode), else None."""
+    from strata_control import qwen4_family
+    return None if engine_serves(cfg, exe) else qwen4_family.STRATA_SERVE_NOTE
 
 
 def effort_default(cfg: dict) -> str | None:

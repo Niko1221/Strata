@@ -70796,7 +70796,7 @@
    "note": "COMING SOON (not in this release: Loop stays off per model source and graphics-card make until Q4-LOOP's engine support is merged, qwen4_family.LOOP_READY). The Loop file, 2 passes, the coda (compact only for the Compact build, universal for Balanced, Ultra and UD-Q4_K_XL) and the server's --loop-direct-t1, made from the run config key `qwen4_loop` at the start (only when Loop is on; off passes nothing)",
    "where": {
     "terminal/strata_control/qwen4_family.py": "ENGINE_LOOP_DIRECT_FLAG",
-    "terminal/serve/qwen4_kind.py": "ENGINE_LOOP_FLAGS"
+    "terminal/serve/qwen4_kind.py": "ALL_LOOP_FLAGS"
    }
   },
   {

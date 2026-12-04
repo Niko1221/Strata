@@ -2218,7 +2218,8 @@ def cuda_choice(archs, cuda=None, driver=None, ling=False, qwen4=False):
                                                    "on that card" if old else ""))
     if str(cuda) == "12":
         return 12, "--cuda 12 (as you chose" + ("; RTX 50 (sm_120) engines built with CUDA 12.8 crashed on long "
-                                                  "prompts, #220" if archs and archs[-1] >= 120 else "") + ")"
+                                                  "prompts, #220" if archs and archs[-1] >= 120 else "") + ("; Qwen4-35B-A3B on this card needs the CUDA 13 engine: the CUDA 12 build is about 9 times slower"
+                                                                                                            if qwen4 and archs and archs[-1] >= 100 else "") + ")"
     if old and ling:
         return 12, (f"sm_{old[0]} is older than CUDA 13 supports (it dropped Pascal and Volta): Ling-3.2-Air runs its CUDA 12 package on it, "
                     "with plain kernels (no tensor cores), slower than on an RTX 20 series or newer")
@@ -2228,6 +2229,9 @@ def cuda_choice(archs, cuda=None, driver=None, ling=False, qwen4=False):
     if old:
         return 12, (f"sm_{old[0]} is older than CUDA 13 supports (it dropped Pascal and Volta): this model runs the "
                     "experimental CUDA 12 engine")
+    if qwen4 and archs and archs[-1] >= 100:            # Blackwell (sm_100 / 103 / 120 / 121): a CUDA 12.8 build runs Qwen4-35B-A3B at 28 tok/s on an RTX 5090 against 249 on CUDA 13, so an old driver does not get the CUDA 12 engine
+        return 13, ("update the NVIDIA driver: Qwen4-35B-A3B on this card needs the CUDA 13 engine (the CUDA 12 build is about 9 times slower)"
+                    if driver and int(driver) < MIN_DRIVER else None)
     if driver and CUDA12_COMPAT_DRIVER <= int(driver) < MIN_DRIVER:      # #3843: a driver too old for CUDA 13 still runs the CUDA 12 engine
         return 12, (f"the NVIDIA driver {driver} is older than CUDA 13 needs ({MIN_DRIVER}): this model runs the CUDA 12 engine "
                     f"(a newer driver from https://www.nvidia.com/drivers gives the CUDA 13 engine)")
@@ -11663,6 +11667,15 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
             model = qwen4_family.ALL_BUILDS[int(ask("Which build?", [str(i) for i in range(1, len(qwen4_family.ALL_BUILDS) + 1)], str(qwen4_family.BUILDS.index(rec["build"]) + 1), a.yes)) - 1]
     ok(f"size: {model}")
     loop_on = qwen4_loop_wanted(a, model, backend)       # Loop counts only where the engine supports it for this build and backend (qwen4_family.LOOP_READY)
+    if mtp_mode == "auto" and not qwen4_fit.mtp_auto_on(vram_gib, unified, model, (gpu or {}).get("name")):       # MTP Auto: on for a card of 6 GB or more and a unified pool, off below (qwen4_fit.MTP_AUTO_*)
+        mtp_mode = "off"
+        say("  " + qwen4_fit.mtp_auto_note(vram_gib, (gpu or {}).get("name")))
+    if model in qwen4_family.BUILDS and (vision or mtp_mode != "off") and not (qwen4_family.vision_ready(model) and qwen4_family.mtp_ready(model)):
+        if not qwen4_family.vision_ready(model):         # a .strata build: the engine takes neither --vision nor --mtp yet (it would exit 2): no flag, no key, no file
+            vision = False
+        if not qwen4_family.mtp_ready(model):
+            mtp_mode = "off"
+        say("  " + qwen4_family.STRATA_COMING_NOTE)
     ctx = a.context or qwen4_family.DEFAULT_CONTEXT
     if not a.context and not a.yes:
         ctxs = qwen4_family.CONTEXTS
@@ -11782,6 +11795,10 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
     say(f"  Loop:             {'on' if loop_path is not None else 'off'}. {qwen4_family.LOOP_WORDS}" + ("" if qwen4_family.loop_ready(model, backend) else " (Coming soon.)") + " Change it with --loop on|off")
     say(f"  Effort:           {qwen4_family.EFFORT_WORDS[effort]} by default (how much it thinks; a request can ask the other way); change it with --effort off|low|high|xhigh")
+    if not qwen4_family.strata_serve_ready():            # the strata-q4-lite engine has no server mode yet: one plain sentence, nothing is started (it would exit 2)
+        say()
+        say("  " + qwen4_family.STRATA_SERVE_NOTE)
+        return 0
     say(f"  Next time:        just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script.name}) - it starts right away")
     if a.no_start:
         return 0

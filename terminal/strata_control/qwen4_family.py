@@ -91,6 +91,8 @@ def loop_engine_args(path, build=None) -> list[str]:
     thinking disabled at T=1 by itself; the Loop file has bypass_effort_off = true).  Loop OFF passes nothing at all.  The engine clamps the lookup window itself."""
     if not path:
         return []
+    if loop_source(build) == "strata":                 # the standalone strata-q4-lite engine's own spelling (CORE-API.md): --loop 2 --loop-file PATH
+        return [STRATA_BUILD_FLAGS["loop"], STRATA_LOOP_PASSES, STRATA_BUILD_FLAGS["loop_file"], str(path)]
     return [ENGINE_FILE_FLAGS["loop"], str(path), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS), ENGINE_LOOP_CODA_FLAG, loop_coda(build), ENGINE_LOOP_DIRECT_FLAG]
 
 
@@ -149,7 +151,44 @@ ENGINE_LOOP_STEPS_FLAG = "--loop-passes"      # the number of passes (2; 3 also 
 ENGINE_LOOP_CODA_FLAG = "--loop-coda"         # compact | universal (loop_coda(build))
 ENGINE_LOOP_DIRECT_FLAG = "--loop-direct-t1"  # a bare flag, only with Loop on
 ENGINE_LOOP_FLAGS = (ENGINE_FILE_FLAGS["loop"], ENGINE_LOOP_STEPS_FLAG, ENGINE_LOOP_CODA_FLAG, ENGINE_LOOP_DIRECT_FLAG)   # every Loop flag: stripped together when Loop is off
-ENGINE_FLAGS_VERIFIED = False         # flips to True when the flags above are the ones CORE-API.md names
+ENGINE_FLAGS_VERIFIED = True          # ENGINE_FILE_FLAGS is the table of the GGUF build on the qwen4exp engine (Q4-GGUF ran the real model with it); the .strata builds have STRATA_BUILD_FLAGS below
+#: THE command line of the standalone strata-q4-lite engine, for the SOURCE "strata" (the Compact / Balanced / Ultra .strata builds): Q4-CORE's CORE-API.md section 0 (2026-12-04).  The engine
+#: rejects any flag it does not know with exit 2, so a flag is written ONLY when STRATA_BUILD_FLAG_READY says the engine takes it.  The GGUF build (UD-Q4_K_XL) runs on the qwen4exp engine and
+#: keeps ENGINE_FILE_FLAGS above (--native, --ctx is --max-context there).
+STRATA_BUILD_FLAGS = {"model": "--model", "ple": "--ple-gguf", "ctx": "--max-ctx", "device": "--device", "mtp": "--mtp", "spec": "--spec", "vision": "--vision", "loop": "--loop", "loop_file": "--loop-file"}
+#: which flags the strata-q4-lite engine takes today (CORE-API.md section 0): flip each to True when CORE-API.md / `strata-q4-lite --version` says it is there.  mtp (+ --spec K): the MTP worker, ETA
+#: 11:30; vision: after text + Loop; loop: Q4-LOOP's strata spelling `--loop 2 --loop-file PATH`; serve: the engine's `--serve` (SHIP worker), without which a strata build cannot be started by Strata.
+STRATA_BUILD_FLAG_READY = {"model": True, "ple": True, "ctx": True, "device": True, "mtp": False, "vision": False, "loop": False, "serve": True}
+STRATA_SPEC_ARGS = ["--spec", "4"]            # with --mtp PATH on a strata build (K is the engine's to confirm; only written when STRATA_BUILD_FLAG_READY["mtp"])
+STRATA_LOOP_PASSES = "2"                      # `--loop 2`
+STRATA_LOOP_FLAGS = (STRATA_BUILD_FLAGS["loop"], STRATA_BUILD_FLAGS["loop_file"])
+ALL_LOOP_FLAGS = ENGINE_LOOP_FLAGS + STRATA_LOOP_FLAGS         # every Loop flag of either source: stripped together when Loop is off or not ready
+STRATA_COMING_NOTE = "Coming with the engine: the draft layer (MTP) and picture reading are not in the engine for this build yet. They stay off for now."
+STRATA_SERVE_NOTE = "The engine's server mode is not in this build yet: this build starts when the engine for it is updated."
+
+
+def mtp_ready(build) -> bool:
+    """Does the engine take the MTP sidecar for this build?  The GGUF build: yes (its drafter runtime); a .strata build: STRATA_BUILD_FLAG_READY["mtp"] (not yet)."""
+    return True if build in GGUF_BUILDS else bool(STRATA_BUILD_FLAG_READY["mtp"]) if build in BUILDS else False
+
+
+def vision_ready(build) -> bool:
+    """Does the engine read pictures for this build?  The GGUF build: yes (strata-vision with the mmproj); a .strata build: STRATA_BUILD_FLAG_READY["vision"] (not yet)."""
+    return True if build in GGUF_BUILDS else bool(STRATA_BUILD_FLAG_READY["vision"]) if build in BUILDS else False
+
+
+def strata_serve_ready() -> bool:
+    """The table's word for the strata-q4-lite engine's `--serve` (serve/qwen4_kind.engine_serves also asks the engine itself).  False today."""
+    return bool(STRATA_BUILD_FLAG_READY["serve"])
+
+
+def model_arg(args) -> str | None:
+    """The model file an engine argument list names: the value of `--model` (a .strata build) or `--native` (the GGUF build's trunk view), else None."""
+    a = [str(x) for x in (args or [])]
+    for flag in (STRATA_BUILD_FLAGS["model"], ENGINE_FILE_FLAGS["model"]):
+        if flag in a[:-1]:
+            return a[a.index(flag) + 1]
+    return None
 LICENSE_NOTE = "Qwen's base model terms (the model card of Qwen/Qwen4-35B-A3B, Hugging Face revision 849378c8db0d4537b7c6731738147378729d8920)"
 HF_REVISION = "849378c8db0d4537b7c6731738147378729d8920"
 
@@ -319,20 +358,25 @@ def is_qwen4_model_path(path) -> bool:
 
 
 def engine_args(model: str | os.PathLike, *, ple: str | os.PathLike | None = None, mtp: str | os.PathLike | None = None, vision: str | os.PathLike | None = None,
-                loop: str | os.PathLike | None = None, ctx: int | None = None) -> list[str]:
-    """The engine's arguments for the files chosen: the ONE place that names the flags (ENGINE_FILE_FLAGS).  The MTP sidecar is NOT put here by the launcher: like Ling's, it is kept in
-    the run config's `qwen4_mtp` and turned into the engine's flags at the start (so Auto / On / Off can decide), see mtp_engine_args."""
-    flags = ENGINE_FILE_FLAGS
-    out = [flags["model"], str(model)]
+                loop: str | os.PathLike | None = None, ctx: int | None = None, device: int | None = None) -> list[str]:
+    """The engine's arguments for a .strata build (Compact / Balanced / Ultra): `--model P --ple-gguf P --max-ctx N` (+ `--device N`), CORE-API.md section 0.  An optional flag the engine does not take
+    yet is NOT written (it would exit 2): `loop`, `vision` and `mtp` count only when STRATA_BUILD_FLAG_READY says so.  The MTP sidecar is NOT put here by the launcher: like Ling's, it is kept in the
+    run config's `qwen4_mtp` and turned into the engine's flags at the start (mtp_engine_args), so Auto / On / Off can decide."""
+    f = STRATA_BUILD_FLAGS
+    ready = STRATA_BUILD_FLAG_READY
+    out = [f["model"], str(model)]
     if ple:
-        out += [flags["ple"], str(ple)]
-    out += loop_engine_args(loop, build_of_file(model))      # Compact gets the compact coda, every other build universal
-    if vision:
-        out += [flags["vision"], str(vision)]
-    if mtp:
-        out += [flags["mtp"], str(mtp)]
+        out += [f["ple"], str(ple)]
     if ctx:
-        out += ["--ctx", str(int(ctx))]
+        out += [f["ctx"], str(int(ctx))]
+    if device is not None:
+        out += [f["device"], str(int(device))]
+    if loop and ready["loop"]:
+        out += loop_engine_args(loop, build_of_file(model))
+    if vision and ready["vision"]:
+        out += [f["vision"], str(vision)]
+    if mtp and ready["mtp"]:
+        out += [f["mtp"], str(mtp), *STRATA_SPEC_ARGS]
     return out
 
 
@@ -340,7 +384,9 @@ def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gg
     """The sidecar's flags for a start: nothing for off or no file; `--mtp FILE` for auto and on (the engine's own rule decides in auto, as for the other speculative sidecars).  PROVISIONAL (see ENGINE_FILE_FLAGS)."""
     if not mtp or str(mode or "auto").lower() == "off":
         return []
-    return [ENGINE_FILE_FLAGS["mtp"], str(mtp)] + (GGUF_SPEC_ARGS if gguf else [])
+    if not gguf:                                           # a .strata build: the engine's own spelling, only when it takes it (STRATA_BUILD_FLAG_READY["mtp"])
+        return [STRATA_BUILD_FLAGS["mtp"], str(mtp), *STRATA_SPEC_ARGS] if STRATA_BUILD_FLAG_READY["mtp"] else []
+    return [ENGINE_FILE_FLAGS["mtp"], str(mtp)] + GGUF_SPEC_ARGS
 
 
 # ---- download sources (the shipped list is the private Hugging Face repo until `released` is true) ----

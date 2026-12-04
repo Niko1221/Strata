@@ -10,7 +10,7 @@ import { build } from 'esbuild';
 import {
   QWEN4_ARCH, QWEN4_FAMILY, QWEN4_COMPONENT, QWEN4_MODELS, QWEN4_EFFORTS, QWEN4_DEFAULT_EFFORT, QWEN4_EFFORT_MENU, QWEN4_LOOP_FLAGS, QWEN4_LOOP_KEY, QWEN4_LOOP_FILE, QWEN4_LOOP_STEPS, QWEN4_READY_S,
   isQwen4, isQwen4Family, isQwen4Instance, qwen4VisionShard, withoutQwen4Vision, qwen4EffortWord, qwen4EffortChoice, qwen4MtpChoice, qwen4MtpPatch, qwen4LoopChoice, qwen4LoopArgs,
-  withoutQwen4Loop, qwen4WithLoop, qwen4LoopCoda, QWEN4_LOOP_READY, qwen4LoopReady, qwen4LoopSource, qwen4BuildOfConfig, qwen4LoopReadyFor, QWEN4_LOOP_COMING_LABEL, qwen4ModelArg, QWEN4_GGUF_BUILD, QWEN4_GGUF_TITLE, QWEN4_ALL_BUILDS, isQwen4GgufBuild,
+  withoutQwen4Loop, qwen4WithLoop, qwen4LoopCoda, QWEN4_STRATA_READY, qwen4MtpReady, qwen4VisionReady, qwen4MtpReadyFor, qwen4VisionReadyFor, QWEN4_STRATA_LOOP_FLAGS, QWEN4_STRATA_COMING_LABEL, QWEN4_STRATA_COMING_NOTE, QWEN4_LOOP_READY, qwen4LoopReady, qwen4LoopSource, qwen4BuildOfConfig, qwen4LoopReadyFor, QWEN4_LOOP_COMING_LABEL, qwen4ModelArg, QWEN4_GGUF_BUILD, QWEN4_GGUF_TITLE, QWEN4_ALL_BUILDS, isQwen4GgufBuild,
 } from '../server/qwen4.mjs';
 import { isLing32, ling32EffortWord } from '../server/ling32.mjs';
 import { isNativeStrata, isNativeStrataFamily, nativeStrataVisionShard, withoutNativeStrataVision } from '../server/native-strata.mjs';
@@ -439,4 +439,53 @@ test('Loop (2 steps) is "coming" per model source and backend: one table, the Py
   assert.match(settings, /disabled=\{field\.supported === false \|\| !loopReady\}/);
   assert.match(src('server/native-control.mjs'), /qwen4LoopReadyFor\(config\)\?args\.values\?\.q4_loop:/);
   assert.equal(qwen4Screen.nativeFieldShown('q4_loop', { isLing: false, isQwen4: true, ownQuant4: true }), true, 'visible, not hidden');
+});
+
+test('a .strata build: the engine takes no MTP, pictures or Loop yet: one table in the Python, the server and the screens, nothing written and the options say "coming with the engine"', async () => {
+  const family = py('qwen4_family.py');
+  const python = /STRATA_BUILD_FLAG_READY = \{([^}]*)\}/.exec(family)[1];
+  const table = Object.fromEntries([...python.matchAll(/"(\w+)":\s*(True|False)/g)].map(m => [m[1], m[2] === 'True']));
+  const optional = { mtp: table.mtp, vision: table.vision, loop: table.loop };
+  assert.deepEqual({ ...QWEN4_STRATA_READY }, optional, 'server/qwen4.mjs mirrors the Python table');
+  const screen = await bundle('./src/lib/qwen4');
+  assert.deepEqual({ ...screen.QWEN4_STRATA_READY }, optional, 'src/lib/qwen4.ts mirrors it');
+  assert.deepEqual(optional, { mtp: false, vision: false, loop: false }, 'none of them today');
+  assert.equal(QWEN4_STRATA_COMING_NOTE, /STRATA_COMING_NOTE = "([^"]+)"/.exec(family)[1]);
+  for (const ready of [qwen4MtpReady, qwen4VisionReady, screen.qwen4MtpReady, screen.qwen4VisionReady]) {
+    for (const b of ['Compact', 'Balanced', 'Ultra']) assert.equal(ready(b), false, b);
+    assert.equal(ready('UD-Q4_K_XL'), true, 'the GGUF build has them');
+    assert.equal(ready('Nope'), false);
+  }
+  const all = { mtp: true, vision: true, loop: true };
+  assert.equal(qwen4MtpReady('Compact', all), true);
+  assert.equal(screen.qwen4VisionReady('Ultra', all), true);
+  assert.equal(qwen4MtpReadyFor({ model_name: 'qwen4-35b-a3b-compact' }), false);
+  assert.equal(qwen4MtpReadyFor({ model_name: 'qwen4-35b-a3b-ud-q4_k_xl' }), true);
+  assert.equal(qwen4VisionReadyFor({ args: ['--model', '/m/Qwen4-35B-A3B-Ultra.strata'] }), false);
+  // the strata Loop spelling is `--loop 2 --loop-file PATH`: the server strips it with the other Loop flags
+  assert.deepEqual({ ...QWEN4_STRATA_LOOP_FLAGS }, { passes: '--loop', file: '--loop-file' });
+  assert.deepEqual(withoutQwen4Loop(['--model', '/m/Q.strata', '--loop', '2', '--loop-file', '/m/L', '--max-ctx', '8192']), ['--model', '/m/Q.strata', '--max-ctx', '8192']);
+  // the server: no key, no flag where the engine takes none; the screens: disabled select, the coming label and sentence, nothing sent to Download
+  const control = src('server/native-control.mjs');
+  assert.match(control, /isQwen4\(cfg\)&&!qwen4MtpReadyFor\(cfg\)\)\{delete cfg\.q4_mtp;delete cfg\[QWEN4_MTP_KEY\];delete cfg\[QWEN4_MTP_MODE_KEY\];\}/);
+  assert.match(control, /isQwen4\(cfg\)&&!qwen4VisionReadyFor\(cfg\)&&Array\.isArray\(cfg\.args\)\)cfg\.args=withoutQwen4Vision\(cfg\.args\)/);
+  const models = src('src/components/NativeModels.tsx');
+  assert.match(models, /mtpReady = qwen4MtpReady\(selectedModel\)/);
+  assert.match(models, /disabled=\{disabled \|\| !mtpReady\}/);
+  assert.match(models, /tr\(mtpReady \? "Draft layer \(MTP\)" : "Draft layer \(MTP\) - coming with the engine"\)/);
+  assert.match(models, /\(isQ4Selected && qwen4MtpReady\(selectedSize\?\.model\)\)\) && lingMtp !== 'auto'/);
+  const settings = src('src/components/NativeSettings.tsx');
+  assert.match(settings, /q4MtpReady = !isQwen4 \|\| qwen4MtpReady\(q4Size\?\.model\)/);
+  assert.match(settings, /mtpReady=\{q4MtpReady\}/);
+  assert.match(models, new RegExp(QWEN4_STRATA_COMING_NOTE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  // the label and the sentence, in every language
+  const dir = join(root, 'src', 'locales');
+  const en = JSON.parse(readFileSync(join(dir, 'gtui-en.json'), 'utf8'));
+  assert.equal(en.q425, QWEN4_STRATA_COMING_LABEL);
+  assert.equal(en.q426, QWEN4_STRATA_COMING_NOTE);
+  for (const l of ['de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he']) {
+    const c = JSON.parse(readFileSync(join(dir, `gtui-${l}.json`), 'utf8'));
+    assert.ok(typeof c.q425 === 'string' && c.q425.includes('MTP') && c.q425 !== en.q425, `${l} q425`);
+    assert.ok(typeof c.q426 === 'string' && c.q426.length > 30 && c.q426 !== en.q426, `${l} q426`);
+  }
 });

@@ -11,6 +11,10 @@ export const qwen4LoopReady = (build?: string | null, backend?: string | null, t
   const b = String(build ?? '').toLowerCase();
   return ['compact', 'balanced', 'ultra', 'ud-q4_k_xl'].includes(b) && table[`${b === 'ud-q4_k_xl' ? 'gguf' : 'strata'}/${String(backend || 'cuda').toLowerCase()}`] === true;
 };
+/** What the standalone strata-q4-lite engine (the .strata builds) takes today (qwen4_family.py STRATA_BUILD_FLAG_READY; server/qwen4.mjs mirrors it too; the host test pins the three together): false = "coming with the engine". The GGUF build has them all. */
+export const QWEN4_STRATA_READY: Readonly<Record<string, boolean>> = Object.freeze({ mtp: false, vision: false, loop: false });
+export const qwen4MtpReady = (build?: string | null, table: Readonly<Record<string, boolean>> = QWEN4_STRATA_READY): boolean => { const b = String(build ?? '').toLowerCase(); return b === 'ud-q4_k_xl' ? true : ['compact', 'balanced', 'ultra'].includes(b) && table.mtp === true; };
+export const qwen4VisionReady = (build?: string | null, table: Readonly<Record<string, boolean>> = QWEN4_STRATA_READY): boolean => { const b = String(build ?? '').toLowerCase(); return b === 'ud-q4_k_xl' ? true : ['compact', 'balanced', 'ultra'].includes(b) && table.vision === true; };
 export const QWEN4_BUILDS = ['Compact', 'Balanced', 'Ultra'] as const;
 export type Qwen4Build = typeof QWEN4_BUILDS[number];
 /** The fourth build, Unsloth's UD-Q4_K_XL GGUF (qwen4_family.GGUF_BUILD): listed after the three, never recommended, no PLE choice of its own. */

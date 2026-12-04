@@ -280,11 +280,29 @@ const costFix = {
   ko: ['더 느리지만 조금 더 정확합니다.', '더 느립니다(쓰는 동안 초당 단어 수가 약 40% 줄고 프롬프트 읽기는 약 절반 속도). 대신 원래 모델에 조금 더 가까워집니다.'],
   he: ['לאט יותר, מדויק קצת יותר.', 'לאט יותר (בכתיבה כ-40% פחות מילים בשנייה, וקריאת ההנחיה כמחצית מהמהירות), קרוב קצת יותר למודל המקורי.'],
 };
+// Strata builds: the engine takes no MTP or pictures yet (qwen4_family.STRATA_BUILD_FLAG_READY): the label and the sentence (q425, q426).
+const strataComing = {
+  en: ['coming with the engine', 'Coming with the engine: the draft layer (MTP) and picture reading are not in the engine for this build yet. They stay off for now.'],
+  de: ['kommt mit der Engine', 'Kommt mit der Engine: Die Entwurfsschicht (MTP) und das Lesen von Bildern sind in der Engine für diese Variante noch nicht enthalten. Sie bleiben vorerst aus.'],
+  es: ['llegará con el motor', 'Llegará con el motor: la capa de borrador (MTP) y la lectura de imágenes aún no están en el motor para esta variante. Por ahora siguen desactivadas.'],
+  fr: ['arrive avec le moteur', 'Arrive avec le moteur : la couche de brouillon (MTP) et la lecture des images ne sont pas encore dans le moteur pour cette version. Elles restent désactivées pour l’instant.'],
+  pt: ['chega com o motor', 'Chega com o motor: a camada de rascunho (MTP) e a leitura de imagens ainda não estão no motor para esta versão. Por enquanto ficam desligadas.'],
+  ru: ['появится вместе с движком', 'Появится вместе с движком: черновой слой (MTP) и чтение изображений пока не поддерживаются движком для этой сборки. Пока они остаются выключенными.'],
+  zh: ['随引擎推出', '随引擎推出：此版本的引擎尚不支持草稿层（MTP）和图片读取。暂时保持关闭。'],
+  ja: ['エンジン対応待ち', 'エンジン対応待ち：このビルドでは、ドラフトレイヤー（MTP）と画像の読み取りにエンジン側がまだ対応していません。当面はオフのままです。'],
+  ko: ['엔진과 함께 제공 예정', '엔진과 함께 제공 예정: 이 빌드의 엔진은 초안 레이어(MTP)과 이미지 읽기를 아직 지원하지 않습니다. 당분간 꺼진 상태로 유지됩니다.'],
+  he: ['יגיע עם המנוע', 'יגיע עם המנוע: שכבת הטיוטה (MTP) וקריאת תמונות עדיין אינן במנוע עבור הגרסה הזו. בינתיים הן נשארות כבויות.'],
+};
 for (const [lang, strings] of Object.entries(add)) {
   const file = join(dir, `gtui-${lang}.json`);
   const data = JSON.parse(readFileSync(file, 'utf8'));
   // French: a no-break space before ; : ? ! (tests/french-typography-all.test.mjs)
   for (const [k, v] of Object.entries(strings)) if (!(k in data)) data[k] = lang === 'fr' ? v.replace(/(?<=\S) ([;:?!])/g, '\u00a0$1') : v;
+  const [suffix, sentence] = strataComing[lang];
+  const guicEn = JSON.parse(readFileSync(join(dir, 'guic-en.json'), 'utf8'));          // the language's own "Draft layer (MTP)" is in the guic catalog
+  const guic = JSON.parse(readFileSync(join(dir, `guic-${lang}.json`), 'utf8'));
+  const mtpKey = Object.keys(guicEn).find(k => guicEn[k] === 'Draft layer (MTP)');
+  if (mtpKey && guic[mtpKey]) { const fr = t => lang === 'fr' ? t.replace(/(?<=\S) ([;:?!])/g, ' $1') : t; if (!('q425' in data)) data.q425 = fr(`${guic[mtpKey]} - ${suffix}`); if (!('q426' in data)) data.q426 = fr(sentence); }
   const [was, now] = costFix[lang];
   for (const k of ['q414', 'q415', 'q416']) if (typeof data[k] === 'string' && data[k].includes(was)) data[k] = data[k].replace(was, now);
   writeFileSync(file, JSON.stringify(data, null, 1) + '\n');
