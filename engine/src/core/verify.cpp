@@ -47,9 +47,7 @@
 #ifdef STRATA_Q4_OPT
 #include "strata/core/q4_opt.hpp"
 #endif
-#ifdef STRATA_WITH_LOOP
 #include "strata/kernels/router_top10.hpp"
-#endif
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -3022,9 +3020,36 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         bool sg_ready = false;
 #ifdef STRATA_Q4_OPT
         bool plan_fused = false;
-        // the batched native router: Flash-Next's 512 x 10 for 2+ rows; on the q4_lite shape (qwen4-opt) the 256 x 8 for 1+ rows
+        // Preserve the upstream opt-in Qwen4 native router and its plan fusion.
         const bool route_native_multi = dec_batch && w_router != nullptr && native_router_enabled() &&
                                         ((n > 1 && NE == 512 && K == 10) || (n >= 1 && strata::core::q4_router_fast(NE, K)));
+#endif
+#if !defined(STRATA_USE_HIP)
+        // Keep the generic FP64 router for Qwen when the upstream native or LoRA path is not selected.
+        const char* qwen_route_win = std::getenv("STRATA_ROUTE_WIN");
+        const bool qwen_batched_router = dec_batch && w_router != nullptr && NE == 256 && K == 8 &&
+            layer_native_bf16_enabled() && (!qwen_route_win || qwen_route_win[0] != '0') &&
+            !std::getenv("STRATA_CUDA_ROUTER_OLD") && !std::getenv("STRATA_ROUTE_PER_TOKEN") &&
+            !std::getenv("STRATA_ROUTE_PROJ_PER_TOKEN")
+#ifdef STRATA_Q4_OPT
+            && !route_native_multi
+#endif
+#ifdef STRATA_WITH_LOOP
+            && !has_gate_l
+#endif
+            ;
+        if (qwen_batched_router) {
+            try {
+                if (w_sgi != nullptr)
+                    sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
+                                                             logits_ + tb * NE, NE, N, NE, n,
+                                                             (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
+                if (!sg_ready)
+                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
+                                              logits_ + tb * NE, NE, N, NE, n, cs);
+                router_top10(logits_ + tb * NE, n, (int) NE, (int) K, ids_ + tb * K, w_ + tb * K, cs);
+            } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
+        } else
 #endif
 #ifdef STRATA_WITH_LOOP
         if (has_gate_l && w_router != nullptr) {
@@ -3089,6 +3114,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
         }
         stamp(l, 33, grp);   // the routing (projection + top-k) done; what follows in 17 is the plan / doorbell
+#if !defined(STRATA_USE_HIP)
+        strata::dispatch::notef("router layer: Qwen batched FP64 router=%ld", (long) qwen_batched_router);
+#endif
         strata::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10), (long) sg_ready, (long) (g_route_prior() > 0.0f));
         // STRATA_ROUTE_PRIOR=lambda (changes the output): the top-10 picked again with a logit bonus for the resident
         // experts; the weights stay the router's (route_prior.cu).  g_route_prior() above: off unless STRATA_ROUTE_PRIOR is set
@@ -3710,7 +3738,8 @@ std::string Verifier::profile_by_t_report() {
                                           "k/v+norm-rope", "kv+idx append", "q+q-idx", "scores+topk", "kv-resolve",
                                           "attention", "gate", "", "out-proj", "router+plan", "shared+quant",
                                           "waitA", "VRAM hits", "waitB", "PCIe grp", "waitCPU", "copy+combine",
-                                          "(gap)", "head", "hc0 norm", "hc0 down", "hc0 up", "hc1 norm", "hc1 down", "hc1 up"};
+                                          "(gap)", "head", "hc0 norm", "hc0 down", "hc0 up", "hc1 norm", "hc1 down", "hc1 up",
+                                          "router (proj+topk)"};
     std::string out;
     char b[96];
     for (int T = 1; T <= 16; ++T) {
