@@ -1189,8 +1189,14 @@ def run(cmd, cwd=None, env=None, check=True, quiet=False):
     if CONTROL:                                        # the app: only this Python running a bundled tool (or strata-hy4/strata-inkling/strata-ling32 --export-tokenizer)
         argv = [str(c) for c in cmd]
         hy4_tok = len(argv) >= 2 and Path(argv[0]).name.lower() in ("strata-hy4", "strata-hy4.exe", "strata-inkling", "strata-inkling.exe", "strata-ling32", "strata-ling32.exe") and argv[1] == "--export-tokenizer"
-        if not hy4_tok and (len(argv) < 2 or os.path.normcase(argv[0]) != os.path.normcase(sys.executable) or argv[1] == "-m" or
-                Path(argv[1]).resolve().parent not in ((ROOT / "tools").resolve(), (engine_src() / "metal" / "tools").resolve())):
+        # the interpreter's own flags may come first (the Qwen4 draft-layer chain runs each tool as `python -I -B tool`):
+        # skip them to find the tool, and keep rejecting `-m` (a module, not one of the bundled tools).
+        i = 1
+        while i < len(argv) and argv[i].startswith("-") and argv[i] != "-m":
+            i += 1
+        tool = argv[i] if i < len(argv) else ""
+        if not hy4_tok and (not tool or os.path.normcase(argv[0]) != os.path.normcase(sys.executable) or tool == "-m" or
+                Path(tool).resolve().parent not in ((ROOT / "tools").resolve(), (engine_src() / "metal" / "tools").resolve())):
             raise acquisition.AcquisitionRefused("the desktop app's installer only runs its bundled preparation tools; "
                                                  + " ".join(argv[:2]))
     say("  > " + " ".join(str(c) for c in cmd))
