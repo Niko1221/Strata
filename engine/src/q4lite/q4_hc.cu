@@ -143,6 +143,52 @@ void run_split2(const int8_t* q_down, const float* e_down, int rank, const int8_
     else k_s8_split2<NT><<<rank, 128, 0, s>>>(q_down, e_down, rank, q_down, e_down, hc, K, rot, t, raw);
 }
 
+// the same for NT = 2..4 tokens in one block: the up weights of a position are read once for all NT tokens (grid D / 2, no token axis); every token's arithmetic is the one of k_hc_up_mix
+template <int NT>
+__global__ void __launch_bounds__(256) k_hc_up_mix_n(const float* __restrict__ t_all, const int8_t* __restrict__ qu, const float* __restrict__ epu, const float* __restrict__ hn_all, int hc, int D,
+                                                     float inv_hc, float* __restrict__ x_all) {
+    __shared__ float trot[NT][256];
+    __shared__ float part[NT][8];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (warp < 2) {   // silu(t / hc) then FWHT-128 of each half, per token
+#pragma unroll
+        for (int tk = 0; tk < NT; ++tk) {
+            const float* t = t_all + static_cast<size_t>(tk) * 256;
+            float v[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] = siluf_(t[warp * 128 + lane * 4 + i] * inv_hc);
+            dk::fwht128_warp(v, lane);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) trot[tk][warp * 128 + lane * 4 + i] = v[i];
+        }
+    }
+    __syncthreads();
+    const int dloc = warp >> 2, c = warp & 3;
+    const int d = blockIdx.x * 2 + dloc;
+    const int row = c * D + d;
+    const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    const float eff = epu[static_cast<size_t>(row) * 4 + g];
+    const uint2 w = *reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0);
+    const uint32_t ww[2] = {w.x, w.y};
+#pragma unroll
+    for (int tk = 0; tk < NT; ++tk) {
+        float s = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * trot[tk][idx0 + j];
+        float acc = eff * s;
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+        if (lane == 0) part[tk][warp] = sigmoidf_(acc) * hn_all[static_cast<size_t>(tk) * hc * D + static_cast<size_t>(c) * D + d];
+    }
+    __syncthreads();
+    if (threadIdx.x < 2 * NT) {
+        const int tk = threadIdx.x >> 1, dd = blockIdx.x * 2 + (threadIdx.x & 1);
+        float sum = 0.0f;
+        for (int cc = 0; cc < 4; ++cc) sum += part[tk][(threadIdx.x & 1) * 4 + cc];   // fixed order over the branches (hc == 4)
+        x_all[static_cast<size_t>(tk) * D + dd] = sum / static_cast<float>(hc);
+    }
+}
+
 }  // namespace
 
 bool hc_fused_ok(int hc, int D, int rank, int K, int N) { return hc == 4 && D == 2048 && rank == 256 && K == hc * D && N >= 1 && N <= 4; }
@@ -157,7 +203,13 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
         case 3: run_split2<3>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
         default: run_split2<4>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
     }
-    k_hc_up_mix<<<dim3(D / 2, N), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, 1.0f / static_cast<float>(hc), x);
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    switch (N) {
+        case 1: k_hc_up_mix<<<dim3(D / 2, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); break;
+        case 2: k_hc_up_mix_n<2><<<D / 2, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); break;
+        case 3: k_hc_up_mix_n<3><<<D / 2, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); break;
+        default: k_hc_up_mix_n<4><<<D / 2, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); break;
+    }
 }
 
 }  // namespace strata::q4lite::gpu
