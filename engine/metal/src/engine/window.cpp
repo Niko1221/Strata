@@ -566,6 +566,9 @@ private:
     // share a barrier are inside the numbers.  Also the weight bytes read per part (dense from the tensor table, experts from the routed ids of
     // every layer: the distinct experts) and the GB/s each part reaches.  STRATA_METAL_STEPPROF_OUT=path: one line per group.
     void stepprof(const std::vector<mtl::Dispatch>& ds, int Tn);
+#ifdef STRATA_METAL_DEV_TOOLS
+    void nanscan(const std::vector<mtl::Dispatch>& ds, int Tn, const int32_t* tokens);   // tools/nanscan.inc (dev builds only)
+#endif
     void fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp);
     // the encoded window per (T, head, hp_): built once, then only the positions are patched (the host's encode cost)
     struct Cached {
@@ -1830,6 +1833,11 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
             static int seen2 = 0;
             static const int st_at = std::getenv("STRATA_METAL_STEPPROF_AT") ? std::atoi(std::getenv("STRATA_METAL_STEPPROF_AT")) : 20;
             if (st == Tn && head && ++seen2 == st_at && !stream_) stepprof(c.ds, Tn);
+#ifdef STRATA_METAL_DEV_TOOLS
+            static const int ns = std::getenv("STRATA_METAL_NANSCAN") ? std::atoi(std::getenv("STRATA_METAL_NANSCAN")) : 0;
+            static int seen3 = 0;
+            if (ns == Tn && ++seen3 == 1 && !stream_) nanscan(c.ds, Tn, tokens);
+#endif
         }
         tp_rg_ = now_ms() - r0;
         last_n_disp_ = (int) c.ds.size();
@@ -2140,6 +2148,10 @@ void Window::logpos(int Tn, const int32_t* tokens, int64_t pos0, bool head) {
     lp_pos_ = pos0;
     lp_pend_ = true;
 }
+
+#ifdef STRATA_METAL_DEV_TOOLS
+#include "../../tools/nanscan.inc"
+#endif
 
 void Window::kprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
     std::map<const mtl::Pipeline*, std::string> pname;
