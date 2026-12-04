@@ -163,6 +163,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         if (T0 == 0) { proto("ERR empty prompt"); return; }
         if (T0 >= max_ctx) { proto("ERR prompt exceeds context (%d of %d)", T0, max_ctx); return; }
         for (int t : q.ids) if (t < 0 || t >= V) { proto("ERR token id out of range (vocab %d)", V); return; }
+        in.stop.store(false);   // a STOP that ended the single request just before this BGEN (the server stops the solo request and re-sends it as a slot) must not cancel this admission
         Sl& s = sl[k];
         s.q = q;
         s.rng.seed(q.seed ? q.seed : std::random_device{}());
