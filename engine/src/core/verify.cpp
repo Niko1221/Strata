@@ -1999,7 +1999,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 }
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
-                if (batch_rec_ && g_batch_gdn_groups && te - tb <= 8) {
+                if (batch_rec_ && g_batch_gdn_groups && te - tb <= strata::kernels::kVerifyMaxT) {
                     strata::kernels::GdnGroups gg;
                     for (int t = tb; t < te;) {
                         const int first = t;
@@ -4787,7 +4787,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                 if (!wnm) { ok = false; break; }
                 // STRATA_BATCH_GDN_GROUPS=1: one-row groups (no --batch-mtp proposals) commit their recurrence
                 // in one launch for all slots; the conv commits stay per slot
-                bool one_row = S <= 8;
+                bool one_row = S <= strata::kernels::kVerifyMaxT;
                 for (int t = 1; one_row && t < S; ++t) one_row = rows[t] != rows[t - 1];
                 strata::kernels::GdnGroups gg;
                 for (int t = 0; t < S;) {

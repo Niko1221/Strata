@@ -148,7 +148,7 @@ void attn_case(int rows, bool int8) {
         for (int64_t i = 0; i < pages; ++i) table[i] = (int32_t) i;
         std::shuffle(table.begin(), table.end(), rng);   // each row's pool has its own page order
         pl.page_table = up(table);
-        const int64_t nkv = 900 + 641 * r + (r % 2) * 3;
+        const int64_t nkv = 900 + 641 * (r % 6) + (r % 2) * 3;
         const int64_t w = k::qsa_selection_width(nkv, s);
         std::vector<int32_t> all((size_t) nkv);
         for (int64_t c = 0; c < nkv; ++c) all[c] = (int32_t) c;
@@ -261,6 +261,7 @@ int main() {
         attn_case(r, true);
         attn_case(r, false);
     }
+    if (k::kAttnRowsMax >= 16) { attn_case(16, true); attn_case(16, false); }
     gdn_case({1}, false);
     gdn_case({1, 1, 1, 1}, false);
     gdn_case({2, 2, 2, 2}, false);
@@ -269,6 +270,10 @@ int main() {
     gdn_case({1}, true);
     gdn_case({1, 1, 1, 1}, true);
     gdn_case({1, 1, 1, 1, 1, 1, 1, 1}, true);
+    if (k::kVerifyMaxT >= 16) {
+        gdn_case(std::vector<int>(16, 1), false);
+        gdn_case(std::vector<int>(16, 1), true);
+    }
     std::printf("%s\n", bad ? "batch_rows_parity: FAILED" : "batch_rows_parity: ok");
     return bad ? 1 : 0;
 }
