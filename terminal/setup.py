@@ -8104,7 +8104,8 @@ def qwen4_off_cleaner(a, loop_on: bool):
     """The `after_carry` of a Qwen4 setup run: what this run says is OFF is off in the file it writes.  carry_over keeps every key setup does not write, and setup writes the Loop and the draft-layer
     keys only when they are on, so an earlier On came back after `--loop off` / `--mtp off`; the engine then started with `--loop-adapter … --loop-passes 2` / `--mtp … --spec 3` from the stale keys and
     from the Loop flags the app keeps in "user_args" (either spelling).  Said off here (or Loop asked for where the engine has none): the keys, the flags in "args" and in "user_args" go, and an explicit
-    `--mtp off` also writes the app's own switch ("mtp": false), which serve reads at every start.  Loop is opt-in: a run that does not say `--loop on` leaves it off (the app passes `--loop on` for a person who has it on); the draft layer
+    `--mtp off` also writes the app's own switch ("mtp": false), which serve reads at every start; a run with no --mtp word is Drafting Auto (the default) and clears that switch, so Off -> Auto works from a host that
+    sends no word for Auto.  Loop is opt-in: a run that does not say `--loop on` leaves it off (the app passes `--loop on` for a person who has it on); the draft layer
     keeps the earlier choice when nothing is said."""
     def clean(cfg: dict) -> None:
         if cfg.get("arch") != qwen4_family.ARCH:
@@ -8119,17 +8120,20 @@ def qwen4_off_cleaner(a, loop_on: bool):
                 cfg.pop(key, None)
             _drop_flags(cfg, frozenset(draft_layer.MTP_FLAGS))
             cfg["mtp"] = False
-        elif said_mtp in ("on", "auto") and cfg.get("mtp") is False:
-            cfg.pop("mtp", None)                                   # asked for again: the old switch must not hold it off
+        elif said_mtp != "off" and cfg.get("mtp") is False:
+            cfg.pop("mtp", None)                                   # Auto (nothing said, the app sends no word for Auto) or asked for again: the old Off must not hold it off
     return clean
 
 
 def ling32_off_cleaner(a):
-    """Same for Ling-3.2-Air: `--mtp off` drops the sidecar's keys (setup writes them only when on, carry_over would bring the earlier ones back)."""
+    """Same for Ling-3.2-Air: `--mtp off` drops the sidecar's keys (setup writes them only when on, carry_over would bring the earlier ones back); no word or `--mtp on` clears the app's Off switch."""
     def clean(cfg: dict) -> None:
-        if ling32_mtp_choice(a) == "off":
+        said = ling32_mtp_choice(a)
+        if said == "off":
             for key in (ling32_family.MTP_CONFIG_KEY, ling32_family.MTP_MODE_KEY):
                 cfg.pop(key, None)
+        elif cfg.get("mtp") is False:
+            cfg.pop("mtp", None)                                  # nothing said is the family default (on) and `--mtp on` is on: an Off the app saved earlier must not stay (Off -> Auto)
     return clean
 
 
