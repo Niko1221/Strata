@@ -1,5 +1,4 @@
 <<<<<<< Updated upstream
-<<<<<<< Updated upstream
 #!/usr/bin/env python3
 """Build the Windows package of the Ling-3.2-Air engine (strata-ling32.exe).  Local only: nothing is uploaded.
 
@@ -184,8 +183,6 @@ def main(argv=None) -> int:
 if __name__ == "__main__":
     raise SystemExit(main())
 =======
-=======
->>>>>>> Stashed changes
 #!/usr/bin/env python3
 """Build the Windows package of the Ling-3.2-Air engine (strata-ling32.exe).  Local only: nothing is uploaded.
 
@@ -364,7 +361,4 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-<<<<<<< Updated upstream
->>>>>>> Stashed changes
-=======
 >>>>>>> Stashed changes

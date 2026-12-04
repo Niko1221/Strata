@@ -82,11 +82,7 @@ def main(argv=None) -> int:
         caps = caps_of(os.environ)
         if "--kv" in args:
 <<<<<<< Updated upstream
-<<<<<<< Updated upstream
             say(f"arch=ling32 layers=42 vocab=157184 drafter=none images={caps.get('images', '0')}" + (f" vision={caps['vision']}" if caps.get("vision") in ("gpu", "cpu") else "") + " tiers=A,B,C" + (" mtp=1" if caps.get("mtp") == "1" else "") + (" mtp_auto=1" if caps.get("mtp_auto") == "1" else ""))
-=======
-            say(f"arch=ling32 layers=42 vocab=157184 drafter=none images={caps.get('images', '0')} tiers=A,B,C" + (" mtp=1" if caps.get("mtp") == "1" else "") + (" mtp_auto=1" if caps.get("mtp_auto") == "1" else ""))
->>>>>>> Stashed changes
 =======
             say(f"arch=ling32 layers=42 vocab=157184 drafter=none images={caps.get('images', '0')} tiers=A,B,C" + (" mtp=1" if caps.get("mtp") == "1" else "") + (" mtp_auto=1" if caps.get("mtp_auto") == "1" else ""))
 >>>>>>> Stashed changes

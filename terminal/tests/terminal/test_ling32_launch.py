@@ -605,7 +605,6 @@ class FamilyData(unittest.TestCase):
             self.assertEqual([s["base"] for s in got], ["https://r2.example/x", src[0]["base"]])
         shipped = _json.loads(ling32_family.SOURCES_FILE.read_text(encoding="utf-8"))
 <<<<<<< Updated upstream
-<<<<<<< Updated upstream
         self.assertIs(shipped["released"], True)                                                  # 0.2.25: the file in the repository is released
         self.assertEqual(shipped["sources"][0]["base"], "https://huggingface.co/strata-engine/Ling-3.2-Air-Strata/resolve/main")
         self.assertEqual([s["base"] for s in ling32_family.sources(env={})], [shipped["sources"][0]["base"]])      # so the shipped source is offered by default
@@ -649,25 +648,15 @@ class FamilyData(unittest.TestCase):
         self.assertEqual(shipped["sources"][0]["base"], "https://huggingface.co/strata-engine/Ling-3.2-Air-Strata/resolve/main")
         self.assertEqual(ling32_family.sources(env={}), [])                                      # so nothing is offered by default
 >>>>>>> Stashed changes
-=======
-        self.assertIs(shipped["released"], False)                                                 # the file in the repository is not released
-        self.assertEqual(shipped["sources"][0]["base"], "https://huggingface.co/strata-engine/Ling-3.2-Air-Strata/resolve/main")
-        self.assertEqual(ling32_family.sources(env={}), [])                                      # so nothing is offered by default
->>>>>>> Stashed changes
 
     def test_the_intel_switch_turns_the_no_engine_warning_into_the_normal_flow(self):
         def intel_notes():
             return " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=16.0, ram_gb=64.0, vendor="intel"))
 <<<<<<< Updated upstream
-<<<<<<< Updated upstream
         self.assertTrue(ling32_family.sycl_available())                                          # Ling on Intel ships in 0.2.25 (the switch is on)
         self.assertNotIn("no Intel engine yet", intel_notes())
         with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", False):                      # the switch off: the old words
             self.assertIn("no Intel engine yet", intel_notes())
-=======
-        self.assertFalse(ling32_family.sycl_available())                                         # until L32-SYCL's package is in the feed
-        self.assertIn("no Intel engine yet", intel_notes())
->>>>>>> Stashed changes
 =======
         self.assertFalse(ling32_family.sycl_available())                                         # until L32-SYCL's package is in the feed
         self.assertIn("no Intel engine yet", intel_notes())
@@ -680,13 +669,9 @@ class FamilyData(unittest.TestCase):
             b70 = notes("Intel Arc Pro B70 Graphics")
             self.assertEqual([n for n in b70 if "on Intel Arc:" in n.text], [])                   # the tested card: no card line
 <<<<<<< Updated upstream
-<<<<<<< Updated upstream
             self.assertEqual([n for n in b70 if "without MTP" in n.text], [])                       # MTP is verified on Intel: no such line
             with mock.patch.object(ling32_family, "SYCL_MTP_VERIFIED", False):
                 self.assertEqual(len([n for n in notes("Intel Arc Pro B70 Graphics") if "without MTP" in n.text]), 1)      # the switch off: said once
-=======
-            self.assertEqual(len([n for n in b70 if "without MTP" in n.text]), 1)                  # MTP is not verified on Intel: said once
->>>>>>> Stashed changes
 =======
             self.assertEqual(len([n for n in b70 if "without MTP" in n.text]), 1)                  # MTP is not verified on Intel: said once
 >>>>>>> Stashed changes
@@ -750,13 +735,10 @@ class FamilyData(unittest.TestCase):
             self.assertEqual(j.read_bytes(), b"xyz" * 20)
 
 <<<<<<< Updated upstream
-<<<<<<< Updated upstream
     def test_only_the_shipped_source_is_published_by_default(self):
         hf = "https://huggingface.co/strata-engine/Ling-3.2-Air-Strata/resolve/main"
         self.assertEqual([s["base"] for s in ling32_family.sources(env={})], [hf])        # released: the one prepared source, and nothing else
 =======
-=======
->>>>>>> Stashed changes
     def test_nothing_is_published_by_default(self):
         self.assertEqual(ling32_family.sources(env={}), [])
 >>>>>>> Stashed changes
@@ -768,11 +750,7 @@ class FamilyData(unittest.TestCase):
         self.assertEqual([s["base"] for s in ling32_family.sources(env={}, cfg={"ling32_source": "ftp://x"})], [hf])    # a bad configured source adds nothing
         shipped = (Path(__file__).resolve().parents[2] / "data" / "ling32-sources.json").read_text(encoding="utf-8")
 <<<<<<< Updated upstream
-<<<<<<< Updated upstream
         self.assertIn('"released": true', shipped)                                         # the release switch: released (0.2.25), so the shipped sources are used
-=======
-        self.assertIn('"released": false', shipped)                                        # the release switch: not released, so the prepared sources are ignored
->>>>>>> Stashed changes
 =======
         self.assertIn('"released": false', shipped)                                        # the release switch: not released, so the prepared sources are ignored
 >>>>>>> Stashed changes

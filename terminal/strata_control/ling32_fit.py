@@ -312,7 +312,6 @@ def describe(p: dict) -> str:
 
 
 <<<<<<< Updated upstream
-<<<<<<< Updated upstream
 #: The card classes by NOMINAL size.  A card reports a little less than its name (a 16 GB card 15.9 GiB, a 24 GB card 23.5, a 32 GB card 31.4, a 48 GB card 47.5) and the launcher passes the memory free
 #: after the desktop took its share, so each class starts well below its name: 14 GiB and up is a 16 GB card, 20 and up a 24 GB card, 27 and up a 32 GB card, 44 and up a 48 GB card.  No card is made in between.
 CLASS_12_GIB = 11.5      # a real 12 GB card (3060 12G, 4070, 5070, 3080 12G: 11.6 to 12.0 GiB); the 11 GB cards (2080 Ti, 1080 Ti) and the 10 GB 3080 stay below it
@@ -369,24 +368,11 @@ def chunk_for(vram_gib: float | None, unified: bool = False) -> int:
     24 GB card), 30 to 48 GB: the engine's own default (2048), from 48 GB the static layout keeps 1024 (a bigger chunk takes hot ranks)."""
     if unified or not vram_gib:
         return 1024
-=======
-def chunk_for(vram_gib: float | None, unified: bool = False) -> int:
-    """The prompt chunk the launcher starts the engine with.  The activation buffers scale with it (0.6 GiB at 256, about 2 GiB at 2048), and on a card that runs the pool layout every byte of
-    them is a pool slot, so a card with little memory takes a small chunk: under 16 GB 256 (P2 ran 8-16 GB plans at 256).  But the layer-major span prefill runs sub-chunks of `--chunk` rows,
-    so a small chunk multiplies the per-sub-chunk work and starves the tensor-core tiles: L32-CUDA measured on an RTX 5090 (tier B, plain decode unaffected) a 4062-token prompt 33 % slower
-    and a 32,496-token prompt 115 % slower at 256 than at the engine's default.  So 16 to 30 GB: 1024 (about 0.45 GiB, 100 slots of the pool, for a much faster long prefill; to be measured on a
-    24 GB card), 30 to 48 GB: the engine's own default (2048), from 48 GB the static layout keeps 1024 (a bigger chunk takes hot ranks)."""
-    if unified or not vram_gib:
-        return 1024
->>>>>>> Stashed changes
     if vram_gib < 16:
         return 256
     if vram_gib < 30:
         return 1024
     return 2048 if vram_gib < 48 else 1024
-<<<<<<< Updated upstream
->>>>>>> Stashed changes
-=======
 >>>>>>> Stashed changes
 
 
@@ -445,12 +431,8 @@ def mtp_mode(word: str | None, *, default_on: bool = False, vram_gib: float | No
 
 MTP_AUTO_NOTE = ("MTP: auto. The engine decides at start whether the sidecar pays here: it is loaded when the whole model is in video memory (or in one memory pool), never in tier C, and in "
 <<<<<<< Updated upstream
-<<<<<<< Updated upstream
                  "tier B only when the card holds a big pool of experts (4500 or more) over a link of 16 GB/s or more (or, with no pool figure, a link of 32 GB/s or more); the status line says which it chose. "
                  "--mtp on forces it, --mtp off leaves it out.")
-=======
-                 "tier B only when the card's link to the system memory is fast (32 GB/s or more); the status line says which it chose. --mtp on forces it, --mtp off leaves it out.")
->>>>>>> Stashed changes
 =======
                  "tier B only when the card's link to the system memory is fast (32 GB/s or more); the status line says which it chose. --mtp on forces it, --mtp off leaves it out.")
 >>>>>>> Stashed changes
@@ -465,11 +447,7 @@ def mtp_status_line(spec: str | None, h2d_gbps: float | None, mode: str | None =
     if on:
         return f"MTP: on (auto: {link})" if link else "MTP: on (auto)"
 <<<<<<< Updated upstream
-<<<<<<< Updated upstream
     return f"MTP: off (auto: it does not pay on this card, link {h2d_gbps:.0f} GB/s)" if h2d_gbps else "MTP: off (auto)"
-=======
-    return f"MTP: off (auto: {h2d_gbps:.0f} GB/s link: no gain)" if h2d_gbps else "MTP: off (auto)"
->>>>>>> Stashed changes
 =======
     return f"MTP: off (auto: {h2d_gbps:.0f} GB/s link: no gain)" if h2d_gbps else "MTP: off (auto)"
 >>>>>>> Stashed changes
@@ -486,21 +464,15 @@ def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier:
     `tier` (the mode letter), `vram_gb` / `ram_gb` / `ssd_gb` (GB placed in each, the Hy4 table's words), `unified`, `chunk`, `ctx`."""
     if mtp == "auto":
 <<<<<<< Updated upstream
-<<<<<<< Updated upstream
         # `--mtp auto`: the engine loads the sidecar in tier A and in one memory pool, never in tier C, and in tier B only with a big card pool (4500 experts and more) over a link it measures at start (16 GB/s and more).  The plan
         # counts it where it is certain (A, unified) and leaves it out otherwise (the common PCIe 4.0 card does not load it), with one note.
         args = dict(unified=unified, tier=tier, vram_budget_gib=vram_budget_gib, ram_budget_gib=ram_budget_gib, turbo_ssd=turbo_ssd, ctx=ctx, chunk=chunk, prefetch=prefetch,
                     vision=vision, vision_device=vision_device, gpu_cap_gib=gpu_cap_gib, ram_floor_gib=ram_floor_gib, spec_block=spec_block, backend=backend, card_gib=card_gib)
 =======
-=======
->>>>>>> Stashed changes
         # `--mtp auto`: the engine loads the sidecar in tier A and in one memory pool, never in tier C, and in tier B only over a fast link it measures at start (32 GB/s and more).  The plan
         # counts it where it is certain (A, unified) and leaves it out otherwise (the common PCIe 4.0 card does not load it), with one note.
         args = dict(unified=unified, tier=tier, vram_budget_gib=vram_budget_gib, ram_budget_gib=ram_budget_gib, turbo_ssd=turbo_ssd, ctx=ctx, chunk=chunk, prefetch=prefetch,
                     vision=vision, vision_device=vision_device, gpu_cap_gib=gpu_cap_gib, ram_floor_gib=ram_floor_gib, spec_block=spec_block)
-<<<<<<< Updated upstream
->>>>>>> Stashed changes
-=======
 >>>>>>> Stashed changes
         base = plan(vram_gib, ram_gib, mtp=False, **args)
         if base["ok"] and (base["mode"] == "A" or unified):
@@ -545,7 +517,6 @@ def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier:
                             turbo_ssd=turbo_ssd, ctx=n, chunk=ch, prefetch=prefetch, vision_vram=ev, vision_host=eh, pool="auto", kv_init=KV_INIT_ROWS,
                             logits_rows=SERVE_LOGITS_ROWS, mtp_file_bytes=MTP_SIDECAR_BYTES if mtp else 0, mtp_expert_bytes=MTP_EXPERT_BYTES if mtp else 0, mtp_vram=mv)
 <<<<<<< Updated upstream
-<<<<<<< Updated upstream
             if chunk is None and ch == 2048 and pin_half and small_card_class(vram_gib, card_gib, backend) and plan_tier(
                     int((vram_gib or 0.0) * GIB), int(min(ram_hw, float(ram_gib) / 2.0) * GIB), tier=engine_tier, vram_budget=int(vram_budget_gib * GIB), ram_budget=int(ram_budget_gib * GIB),
                     turbo_ssd=turbo_ssd, ctx=n, chunk=ch, prefetch=prefetch, vision_vram=ev, vision_host=eh, pool="auto", kv_init=KV_INIT_ROWS,
@@ -556,8 +527,6 @@ def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier:
                 got = plan_tier(int((vram_gib or 0.0) * GIB), int(ram_hw * GIB), tier=engine_tier, vram_budget=int(vram_budget_gib * GIB), ram_budget=int(ram_budget_gib * GIB),
                                 turbo_ssd=turbo_ssd, ctx=n, chunk=ch, prefetch=prefetch, vision_vram=ev, vision_host=eh, pool="auto", kv_init=KV_INIT_ROWS,
                                 logits_rows=SERVE_LOGITS_ROWS, mtp_file_bytes=MTP_SIDECAR_BYTES if mtp else 0, mtp_expert_bytes=MTP_EXPERT_BYTES if mtp else 0, mtp_vram=mv)
-=======
->>>>>>> Stashed changes
 =======
 >>>>>>> Stashed changes
     if gpu_cap_gib and not unified and got["ok"] and got["mode"] != "A":

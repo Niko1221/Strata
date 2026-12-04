@@ -304,7 +304,6 @@ int main(int argc, char** argv) {
         eopt.path = o.model;
         eopt.ring_slots = o.ring_slots;
         eopt.kv_reserve_bytes = kv_el.full_bytes_total() > kv_el.mapped_bytes() ? kv_el.full_bytes_total() - kv_el.mapped_bytes() : 0;
-        for (auto& k : kv_els) eopt.kv_reserve_bytes += k->full_bytes_total() > k->mapped_bytes() ? k->full_bytes_total() - k->mapped_bytes() : 0;   // every slot can grow to the full context
         if (o.ram_budget_mib >= 0) eopt.ram_budget_bytes = static_cast<uint64_t>(o.ram_budget_mib) << 20;
         else {   // auto: leave 10 GiB of the physical RAM to the system, the PLE table's reads and the rest; fewer than that and nothing is held back
             const uint64_t phys = strata::platform::total_physical_memory();
@@ -316,11 +315,6 @@ int main(int argc, char** argv) {
         if (!el_experts.init(f, model, eopt, err)) { std::fprintf(stderr, "elastic experts: %s\n", err.c_str()); return 1; }
         kv_el.set_source(&el_experts);
         for (auto& k : kv_els) k->set_source(&el_experts);
-        if (slots_asked > 1) {   // the slots grow from free card memory first (the tier is the fallback)
-            const uint64_t fl = (o.vram_reserve_mb + 1024) * (1ull << 20);
-            kv_el.set_driver_first(fl);
-            for (auto& k : kv_els) k->set_driver_first(fl);
-        }
         if (model.stager) eng.set_graphs(false);   // the SSD tier syncs the stream at every MoE layer
         std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB (elastic)\n", model.experts_vram, model.expert_vram_bytes / 1073741824.0,
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);

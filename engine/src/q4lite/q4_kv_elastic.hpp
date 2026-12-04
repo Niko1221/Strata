@@ -28,9 +28,6 @@ public:
     bool init(const std::vector<Pool>& pools, int64_t init_cells, std::string& err);
     void release();
     void set_source(ChunkPool* src) { src_ = src; }
-    // --parallel: the pools of the batch slots take chunks from the card's FREE memory first (while more than floor_bytes stay free) and only then from the expert tier: a big card keeps all its experts
-    // while the slots' contexts grow.  0 = off (the tier only, as before).
-    void set_driver_first(uint64_t floor_bytes) { drv_floor_ = floor_bytes; }
 
     uint8_t* pool(int i) const;
     int64_t cells_mapped() const;                 // cells every pool can hold now (the smallest)
@@ -46,7 +43,6 @@ private:
     struct Impl;
     Impl* p_ = nullptr;
     ChunkPool* src_ = nullptr;
-    uint64_t drv_floor_ = 0;
 };
 
 }  // namespace strata::q4lite
