@@ -658,23 +658,35 @@ class Catalog:
         """The folder a model's files are in under `base/models`. setup.py names it with the case kept (`models/IQ3_S`), the run-config tag is
         lower case (`iq3_s`): on a case-sensitive disk the two are different folders, so the one that exists wins, and a folder that differs
         only in case is found (#3996). When none exists yet it is setup's own name, because that is where the download will go."""
+        return self.model_folder_trace(base, family, model)["folder"]
+
+    def model_folder_trace(self, base: Path, family: str, model: str) -> dict:
+        """model_folder's lookup with its steps (#4887, `strata models explain`): {"folder", "rule", "tried": [{"path", "rule", "exists"}]}.
+        rule: "exact" (setup's spelling), "lower" (the run-config tag), "case" (a folder that differs only in letter case) or "fallback"
+        (none is there: setup's spelling, where a download goes).  This fork's lookup rules are kept and reported; upstream's entry point
+        is what `strata models explain` reads."""
         _m, families, _c, _s = self.tables()
         models = Path(base) / "models"
         meta = families[family]
         if meta.get('hy4') or meta.get('inkling') or meta.get('ling32'):
-            return models / family
+            folder = models / family
+            return {"folder": folder, "rule": "family", "tried": [{"path": folder, "rule": "family", "exists": folder.is_dir()}]}
         own = models / (meta.get('tag', '') + model)
         lower = models / self.tag_of(family, model)
-        for candidate in (own, lower):
-            if candidate.is_dir():
-                return candidate
+        tried = [{"path": own, "rule": "exact", "exists": own.is_dir()},
+                 {"path": lower, "rule": "lower", "exists": lower.is_dir()}]
+        if own.is_dir():
+            return {"folder": own, "rule": "exact", "tried": tried}
+        if lower.is_dir():
+            return {"folder": lower, "rule": "lower", "tried": tried}
         try:
             for entry in models.iterdir():
                 if entry.name.lower() == lower.name and entry.is_dir():
-                    return entry
+                    tried.append({"path": entry, "rule": "case", "exists": True})
+                    return {"folder": entry, "rule": "case", "tried": tried}
         except OSError:
             pass
-        return own
+        return {"folder": own, "rule": "fallback", "tried": tried}
 
     def kv_gb(self, tokens: int, kv: str = "int8", family: str | None = None) -> float:
         """The conversation memory for this many tokens, in GB (setup.py's UD_FIT_KV_BYTES: 13 attention layers; Hy4-Flash: hy4_fit)."""
