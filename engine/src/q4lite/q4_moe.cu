@@ -26,7 +26,18 @@ namespace dk = strata::ling32::gpu::dev;
 #define Q4_LDCG(p) __ldcg(p)
 #endif
 constexpr unsigned kFull = 0xFFFFFFFFu;
-constexpr int kRB = 4;       // rows per warp in the per-pair kernels
+#ifndef Q4_RB
+#define Q4_RB 2
+#endif
+#ifndef Q4_SB_UNROLL
+#define Q4_SB_UNROLL 8
+#endif
+#ifndef Q4_FRB
+#define Q4_FRB 4
+#endif
+constexpr int kFRB = Q4_FRB;   // rows per warp in the fused kernel
+constexpr int kRB = Q4_RB;   // rows per warp in the per-pair kernels
+constexpr int kSbUnroll = Q4_SB_UNROLL;
 constexpr int kGRB = 2;      // rows per warp in the grouped kernels
 constexpr int kGNT = 16;     // pairs per tile in the grouped kernels
 
@@ -52,6 +63,15 @@ __device__ __forceinline__ float warp_sum(float v) {
 __device__ __forceinline__ uint32_t ld16(const uint8_t* p) { return *reinterpret_cast<const uint16_t*>(p); }
 __device__ __forceinline__ uint32_t swar_sub4(uint32_t x, uint32_t y) {   // per-byte x - y modulo 256
     return ((x | 0x80808080u) - (y & 0x7F7F7F7Fu)) ^ ((x ^ ~y) & 0x80808080u);
+}
+
+// u / 255.0f correctly rounded without the slow division (reciprocal, then one fma residual step): checked against the true division for all 256 values by q4_moe_test
+__device__ __forceinline__ float div255(uint32_t u) {
+    const float uf = __uint_as_float(u | 0x4B000000u) - 8388608.0f;
+    const float rcp = 1.0f / 255.0f;
+    const float q = uf * rcp;
+    const float r = fmaf(-q, 255.0f, uf);
+    return fmaf(r, rcp, q);
 }
 
 template <class F>
@@ -129,10 +149,13 @@ __device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint
 }
 
 template <int C>
-__device__ __forceinline__ float qval(uint32_t w, int j) {   // weight j (0..3) of a word as the float q of the CPU reference
-    const uint32_t byte = (w >> (8 * j)) & 0xFFu;
-    if constexpr (code_signed(C)) return static_cast<float>(static_cast<int8_t>(byte));
-    else return static_cast<float>(byte) - sk_half(C);
+__device__ __forceinline__ uint32_t qprep(uint32_t w) { return code_signed(C) ? (w ^ 0x80808080u) : w; }   // signed codes: bytes become q + 128 (unsigned)
+// weight j (0..3) of a word (after qprep) as the float q of the CPU reference, without the slow int -> float conversion: 2^23 + byte as float bits, minus 2^23 (+ 128 / - half), all exact
+template <int C>
+__device__ __forceinline__ float qval(uint32_t wp, int j) {
+    const float f = __uint_as_float(((wp >> (8 * j)) & 0xFFu) | 0x4B000000u);
+    if constexpr (code_signed(C)) return f - 8388736.0f;
+    else return (f - 8388608.0f) - sk_half(C);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- the row dot
@@ -145,7 +168,7 @@ __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int ns
     for (int r = 0; r < RB; ++r)
 #pragma unroll
         for (int t = 0; t < NT; ++t) acc[r][t] = 0.0f;
-#pragma unroll 2
+#pragma unroll kSbUnroll
     for (int sb = 0; sb < nsb; ++sb) {
         uint32_t w0[RB], w1[RB];
         float eff[RB];
@@ -153,7 +176,7 @@ __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int ns
         for (int r = 0; r < RB; ++r) {
             const uint8_t* blk = rowp[r] + static_cast<size_t>(sb) * SB;
             const float D = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blk))));
-            eff[r] = D * (static_cast<float>(blk[2 + g]) / 255.0f);
+            eff[r] = D * div255(blk[2 + g]);
             unpack8<C>(blk, lane, tab, w0[r], w1[r]);
         }
         if constexpr (!Q8) {
@@ -161,7 +184,7 @@ __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int ns
 #pragma unroll
             for (int r = 0; r < RB; ++r)
 #pragma unroll
-                for (int j = 0; j < 8; ++j) q[r][j] = qval<C>(j < 4 ? w0[r] : w1[r], j & 3);
+                for (int j = 0; j < 8; ++j) q[r][j] = qval<C>(qprep<C>(j < 4 ? w0[r] : w1[r]), j & 3);
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
                 if (t < ntok) {
@@ -284,7 +307,7 @@ __global__ void __launch_bounds__(256) k_fused(const uint8_t* __restrict__ sec4,
     __shared__ __align__(16) uint32_t s_tab[512];
     __shared__ int s_unit;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5, nt = blockDim.x;
-    const int per_unit = nw * kRB;
+    const int per_unit = nw * kFRB;
     const int rows1 = 2 * I, u1 = (rows1 + per_unit - 1) / per_unit, u2 = (D + per_unit - 1) / per_unit;
     const int n1 = top_k * u1, n2 = top_k * u2;
     int cur = -1, tab_kind = 0;
@@ -295,7 +318,7 @@ __global__ void __launch_bounds__(256) k_fused(const uint8_t* __restrict__ sec4,
         __syncthreads();
         if (u >= n1 + n2) break;
         if (u < n1) {   // gate/up rows of expert slot p
-            const int p = u / u1, rbase = ((u % u1) * nw + warp) * kRB;
+            const int p = u / u1, rbase = ((u % u1) * nw + warp) * kFRB;
             const ExpertDesc d = desc[layer_base + idx[p]];
             const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + idx[p]] : sec4 + d.off;
             if (slab) {
@@ -303,15 +326,15 @@ __global__ void __launch_bounds__(256) k_fused(const uint8_t* __restrict__ sec4,
                     constexpr int C = decltype(cc)::value;
                     ensure_tab<C>(tab_kind, s_tab, e8p, tid, nt);
                     const int nsb = D >> 8;
-                    const uint8_t* rp[kRB];
+                    const uint8_t* rp[kFRB];
 #pragma unroll
-                    for (int r = 0; r < kRB; ++r) rp[r] = slab + 2 * I + static_cast<size_t>(min(rbase + r, rows1 - 1)) * nsb * sb_bytes(C);
-                    float acc[kRB][1];
+                    for (int r = 0; r < kFRB; ++r) rp[r] = slab + 2 * I + static_cast<size_t>(min(rbase + r, rows1 - 1)) * nsb * sb_bytes(C);
+                    float acc[kFRB][1];
                     const void* ap[1] = {act_in};
-                    row_dot<C, false, kRB, 1>(rp, nsb, ap, 1, lane, s_tab, acc);
+                    row_dot<C, false, kFRB, 1>(rp, nsb, ap, 1, lane, s_tab, acc);
                     if (lane == 0) {
 #pragma unroll
-                        for (int r = 0; r < kRB; ++r)
+                        for (int r = 0; r < kFRB; ++r)
                             if (rbase + r < rows1) gu[static_cast<size_t>(p) * rows1 + rbase + r] = acc[r][0];
                     }
                 });
@@ -322,7 +345,7 @@ __global__ void __launch_bounds__(256) k_fused(const uint8_t* __restrict__ sec4,
                 atomicAdd(&ctr[2 + p], 1);
             }
         } else {   // down rows of expert slot p
-            const int v = u - n1, p = v / u2, rbase = ((v % u2) * nw + warp) * kRB;
+            const int v = u - n1, p = v / u2, rbase = ((v % u2) * nw + warp) * kFRB;
             const ExpertDesc d = desc[layer_base + idx[p]];
             const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + idx[p]] : sec4 + d.off;
             if (!slab) continue;
@@ -355,15 +378,15 @@ __global__ void __launch_bounds__(256) k_fused(const uint8_t* __restrict__ sec4,
                 constexpr int C = decltype(cc)::value;
                 ensure_tab<C>(tab_kind, s_tab, e8p, tid, nt);
                 const int nsb = I >> 8;
-                const uint8_t* rp[kRB];
+                const uint8_t* rp[kFRB];
 #pragma unroll
-                for (int r = 0; r < kRB; ++r) rp[r] = slab + d.dn_off + static_cast<size_t>(min(rbase + r, D - 1)) * nsb * sb_bytes(C);
-                float acc[kRB][1];
+                for (int r = 0; r < kFRB; ++r) rp[r] = slab + d.dn_off + static_cast<size_t>(min(rbase + r, D - 1)) * nsb * sb_bytes(C);
+                float acc[kFRB][1];
                 const void* ap[1] = {act_s};
-                row_dot<C, false, kRB, 1>(rp, nsb, ap, 1, lane, s_tab, acc);
+                row_dot<C, false, kFRB, 1>(rp, nsb, ap, 1, lane, s_tab, acc);
                 if (lane == 0) {
 #pragma unroll
-                    for (int r = 0; r < kRB; ++r)
+                    for (int r = 0; r < kFRB; ++r)
                         if (rbase + r < D) ye[static_cast<size_t>(p) * D + rbase + r] = acc[r][0];
                 }
             });
@@ -488,13 +511,15 @@ __global__ void __launch_bounds__(32) k_debug_decode(int code, const uint8_t* __
         fill_tab<C>(s_tab, e8p, lane, 32);
         const uint8_t* blk = blocks + static_cast<size_t>(blockIdx.x) * sb_bytes(C);
         const float D = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blk))));
-        const float eff = D * (static_cast<float>(blk[2 + (lane >> 3)]) / 255.0f);
+        const float eff = D * div255(blk[2 + (lane >> 3)]);
         uint32_t w0, w1;
         unpack8<C>(blk, lane, s_tab, w0, w1);
 #pragma unroll
-        for (int j = 0; j < 8; ++j) out[static_cast<size_t>(blockIdx.x) * 256 + lane * 8 + j] = qval<C>(j < 4 ? w0 : w1, j & 3) * eff;
+        for (int j = 0; j < 8; ++j) out[static_cast<size_t>(blockIdx.x) * 256 + lane * 8 + j] = qval<C>(qprep<C>(j < 4 ? w0 : w1), j & 3) * eff;
     });
 }
+
+__global__ void k_div255(float* out) { out[threadIdx.x] = div255(threadIdx.x); }
 
 template <bool Q8>
 __global__ void __launch_bounds__(128) k_debug_dot(int code, const uint8_t* __restrict__ W, int rows, int K, const void* __restrict__ act, float* __restrict__ out, const uint32_t* __restrict__ e8p) {
@@ -618,7 +643,7 @@ void moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_ba
         cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
         sms[dev & 63].store(n);
     }
-    const int nw = I / 128, per_unit = nw * kRB;
+    const int nw = I / 128, per_unit = nw * kFRB;
     const int units = top_k * ((2 * I + per_unit - 1) / per_unit) + top_k * ((D + per_unit - 1) / per_unit);
     static const int mult = std::getenv("Q4_FUSED_BLK") ? std::atoi(std::getenv("Q4_FUSED_BLK")) : 4;
     const int blocks = std::min(units, mult * n);
@@ -665,6 +690,7 @@ void grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
 }
 
 namespace debug {
+void div255_all(float* out256, cudaStream_t s) { k_div255<<<1, 256, 0, s>>>(out256); }
 void decode_sb(int code, const uint8_t* blocks, int n_sb, float* out, cudaStream_t s) { k_debug_decode<<<n_sb, 32, 0, s>>>(code, blocks, out, e8p_dev()); }
 void dot_rows(int code, const uint8_t* W, int rows, int K, const float* x, const Q8Blk* q8, float* out, cudaStream_t s) {
     const int grid = (rows + 3) / 4;

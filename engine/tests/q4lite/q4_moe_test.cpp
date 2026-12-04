@@ -100,6 +100,20 @@ static void test_codecs(const q4t::Golden& g) {
         std::printf("GPU code %d: decode vs golden %zu / %zu bad, row dots vs CPU float %zu / q8 %zu of %d bad\n", c.code, bad, n, bad_f, bad_q, rows);
         cudaFree(draw); cudaFree(dout); cudaFree(ddot);
     }
+    {   // the kernels' replacement of the division u / 255.0f
+        float* d = dalloc<float>(256);
+        gpu::debug::div255_all(d, 0);
+        CK(cudaDeviceSynchronize());
+        const auto h = fetch(d, 256);
+        size_t bad = 0;
+        for (int u = 0; u < 256; ++u) {
+            const float ref = static_cast<float>(u) / 255.0f;
+            if (std::memcmp(&ref, &h[u], 4) != 0) ++bad;
+        }
+        Q4T_CHECK(bad == 0, "div255: %zu of 256 values differ from u / 255.0f", bad);
+        std::printf("div255 replacement: %zu of 256 values differ from the true division\n", bad);
+        cudaFree(d);
+    }
     // FWHT-128 and Q8_1 quantiser
     const int M = 5;
     std::vector<float> xs(M * K);
