@@ -6911,6 +6911,66 @@ bool Verifier::sample_rows(int S, std::string& err) {
     (void) S;
     err = "verify batch: sample_rows is the CUDA / HIP path";
     return false;
+#elif !defined(STRATA_USE_HIP)
+    const OnDevice on_device(device_);
+    using strata::kernels::SamplerSlotRow;
+    constexpr int kSlotHistMax = 4096;
+    std::vector<SamplerSlotRow> draws;
+    draws.reserve(S);
+    int max_hlen = 0;
+    for (int t = 0; t < S; ++t) {
+        auto sp = slot_sp_[(size_t) last_rows_[t]];
+        const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+        if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !sp.logit_bias) continue;
+        sp.counter = (uint64_t) last_pos_b_[t];
+        if (!pen) sp.penalty_last_n = 0;
+        else max_hlen = std::max(max_hlen, std::min(sp.penalty_last_n, kSlotHistMax));
+        SamplerSlotRow row{}; row.params = sp; row.logits_row = t; row.out_idx = t;
+        draws.push_back(row);
+    }
+    if (draws.empty()) return true;
+    std::vector<int32_t> hrows;
+    if (max_hlen > 0) {
+        std::vector<const int32_t*> tails(slots_.size(), nullptr);
+        std::vector<int64_t> n_tails(slots_.size(), 0);
+        for (size_t b = 0; b < slots_.size() && b < slot_tail_.size(); ++b) {
+            tails[b] = slot_tail_[b].data(); n_tails[b] = (int64_t) slot_tail_[b].size();
+        }
+        const size_t need = (size_t) S * max_hlen;
+        hrows.assign(need, -1);
+        strata::kernels::slot_penalty_rows(last_rows_, last_tokens_, S, tails.data(), n_tails.data(), max_hlen, hrows.data());
+        if (slot_hist_cap_ < need) {
+            if (slot_hist_d_) cudaFree(slot_hist_d_);
+            slot_hist_d_ = nullptr; slot_hist_cap_ = 0;
+            if (cudaMalloc((void**) &slot_hist_d_, need * sizeof(int32_t)) != cudaSuccess) {
+                err = "verify batch: the penalty-history allocation failed"; return false;
+            }
+            slot_hist_cap_ = need;
+        }
+        if (cudaMemcpyAsync(slot_hist_d_, hrows.data(), need * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+            err = "verify batch: the penalty-history copy failed"; return false;
+        }
+        for (auto& row : draws) if (row.params.penalty_last_n > 0) {
+            row.history = slot_hist_d_ + (size_t) row.logits_row * max_hlen; row.history_len = max_hlen;
+        }
+    }
+    ensure_full_logits(S, false);
+    std::vector<SamplerSlotRow> sampled;
+    sampled.reserve(draws.size());
+    for (const auto& row : draws) {
+        if (row.params.greedy || row.params.temperature <= 0.0f)
+            strata::kernels::sample_tokens(head_logits_ + (size_t) row.logits_row * n_vocab_, 1, (int) n_vocab_,
+                                          row.history, row.history_len, row.params, m_out_ + row.out_idx, cs_);
+        else sampled.push_back(row);
+    }
+    if (!sampled.empty() && !strata::kernels::sample_tokens_slots(head_logits_, (int) n_vocab_, sampled.data(),
+                                                                  (int) sampled.size(), m_out_, cs_)) {
+        for (const auto& row : sampled)
+            strata::kernels::sample_tokens(head_logits_ + (size_t) row.logits_row * n_vocab_, 1, (int) n_vocab_,
+                                          row.history, row.history_len, row.params, m_out_ + row.out_idx, cs_);
+    }
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
+    return true;
 #else
     bool any = false;
     std::vector<int32_t> hrows;
