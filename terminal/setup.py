@@ -11979,8 +11979,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
         if not qwen4_family.vision_ready(model, backend):         # a .strata build on the standalone host: the engine takes neither --vision nor --mtp yet (it would exit 2): no flag, no key, no file
             vision = False
         if not qwen4_family.mtp_ready(model, backend):
-            mtp_mode = "off"
-        say("  " + qwen4_family.coming_note(model, backend))
+            mtp_mode = "off"                                    # off, nothing said (owner rule: never block, no extra text)
     ctx = a.context or qwen4_family.DEFAULT_CONTEXT
     if not a.context and not a.yes:
         ctxs = qwen4_fit.contexts_for(model)                  # one maximum per source: 1M for the UD GGUF builds, 512K for the .strata builds
@@ -13123,9 +13122,7 @@ def mac_vision(asked, model: str, ram: float) -> str:
     if asked is None and not images_default(model, "qwen", ram):
         return "none"
     if MODELS.get(model, {}).get("vision") is False:
-        if asked is not None:
-            warn(f"images are not available with {model} yet: off")
-        return "none"
+        return "none"                                       # a model without a picture reader here: pictures off, nothing said (owner rule: never block, no extra text)
     mode = VR.wanted(asked, None, unified=True)
     if mode == "cpu":
         warn(VR.MAC_CPU_NOTE)
@@ -14440,9 +14437,7 @@ def main() -> int:
     if ctx > 8192:
         ok(f"KV cache: {KV_WORDS.get(kv, kv)}")
     if MODELS[model].get("vision", fam.get("vision")) is False:     # UD-IQ4_XS: images, unlike UD-Q4_K_XL
-        vision = "none"
-        if a.vision not in (None, "no", "none"):
-            warn(f"images are not available with {model} yet: off")
+        vision = "none"                                     # no picture reader for this build: pictures off, nothing said
     elif hip:
         # Unsloth's files on AMD: pictures on by default, the reader by the 24 GB rule (hip_vision; docs/QUANTS.md)
         vision = hip_vision(a.vision if a.vision is not None or not images_default(model, family, ram, gpu)

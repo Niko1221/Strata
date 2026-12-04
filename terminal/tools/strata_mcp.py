@@ -934,7 +934,8 @@ class Strata:
             return {"about": d["models"][model]["about"], "download_gb": round(S.qwen4_gguf_download_gb(qwen4_family.DEFAULT_VISION, qwen4_family.DEFAULT_MTP, build=model), 1), "ram_gb": d["models"][model]["ram_gb"],
                     "arena_gb": round(qwen4_fit.gguf_trunk_bytes(model) / 1e9, 1), "vision": qwen4_family.DEFAULT_VISION, "engine": None, "families": (family,), "context_fit": None, "qwen4": True,
                     "footprint_gb": round((qwen4_fit.gguf_trunk_bytes(model) + qwen4_fit.gguf_ple_bytes(model)) / 1e9, 1), "format": "gguf", "label": qwen4_family.gguf_title(model)}
-        vis4, mtp4 = qwen4_family.DEFAULT_VISION and qwen4_family.vision_ready(model), qwen4_family.DEFAULT_MTP and qwen4_family.mtp_ready(model)      # a .strata build: no Vision shard or MTP sidecar until the engine takes them
+        be4 = "metal" if sys.platform == "darwin" else None         # the engine this computer runs: a Mac reads pictures and runs the draft layer on every tier, the standalone host does not yet
+        vis4, mtp4 = qwen4_family.DEFAULT_VISION and qwen4_family.vision_ready(model, be4), qwen4_family.DEFAULT_MTP and qwen4_family.mtp_ready(model, be4)      # a .strata build: no Vision shard or MTP sidecar where the engine takes none
         names = qwen4_family.files_of(model, vision=vis4, mtp=mtp4, ple=qwen4_family.DEFAULT_PLE)
         foot = round(qwen4_fit.vram_need_gib(model) * qwen4_fit.GIB_TO_GB + qwen4_fit.PLE_BYTES["Q4"] / 1e9, 1)
         return {"about": d["models"][model]["about"], "download_gb": round(sum((qwen4_family.size_of(n) or 0) for n in names) / 1e9, 1), "ram_gb": d["models"][model]["ram_gb"],
@@ -2316,7 +2317,7 @@ def expected_files(S, family: str, model: str, models_dir: Path, vision: bool) -
                     out.append({"path": str(folder / fname.rsplit("/", 1)[-1]), "bytes": size, "role": "vision" if role == "mmproj" else "model"})
                 return out
             ple = "Q8" if (folder / qwen4_family.PLE_FILES["Q8"]).is_file() and not (folder / qwen4_family.PLE_FILES["Q4"]).is_file() else qwen4_family.DEFAULT_PLE
-            for name in qwen4_family.files_of(model, vision=bool(vision) and qwen4_family.vision_ready(model), mtp=False, ple=ple):      # the MTP sidecar is optional (`--mtp off` leaves it out): not checked here
+            for name in qwen4_family.files_of(model, vision=bool(vision) and qwen4_family.vision_ready(model, "metal" if sys.platform == "darwin" else None), mtp=False, ple=ple):      # the MTP sidecar is optional (`--mtp off` leaves it out): not checked here
                 role = "vision" if name == qwen4_family.VISION_FILE else ("ple" if name == qwen4_family.PLE_FILES[ple] else "model")
                 out.append({"path": str(folder / name), "bytes": qwen4_family.size_of(name), "role": role})
             return out
@@ -3168,7 +3169,7 @@ class Tools:
             if own:                                   # Qwen3.6: the largest size that fits the card when 128K does not (#5715, setup's own rule)
                 context = s.setup_module().own_path_context(own, max((g["vram_gb"] for g in usable), default=0.0), model)
         if vision in ("yes", "gpu", "cpu") and md.get("vision", families[family].get("vision")) is False:
-            raise ToolError(f"images are not available with {families[family]['title']} {model} yet: use vision=no")
+            vision = "no"                         # a model that cannot read pictures here installs and runs with them off: no error, no text (owner rule: never block)
         if vision is None:
             # owner rule (2026-10-18): pictures are on by default wherever the model can read them and the engine has a reader; setup picks
             # the reader (strata_control/vision_reader.py: the CPU under 24 GB, the GPU from 24 GB, every make of card; a Mac reads on its GPU).
@@ -3233,7 +3234,8 @@ class Tools:
                         left += qwen4_fit.GGUF_MTP_BYTES / 1e9                              # the draft layer is built at install (923 MiB), not downloaded as a file
                     md = {**md, "download_gb": round(left + (qwen4_fit_loop_gb if loop == "on" else 0.0), 1)}
                 else:
-                    names = qwen4_family.files_of(model, vision=vision != "no" and qwen4_family.vision_ready(model), mtp=mtp != "off" and qwen4_family.mtp_ready(model), ple=(ple or "q4").upper(), loop=loop == "on")
+                    be4 = "metal" if sys.platform == "darwin" else None
+                    names = qwen4_family.files_of(model, vision=vision != "no" and qwen4_family.vision_ready(model, be4), mtp=mtp != "off" and qwen4_family.mtp_ready(model, be4), ple=(ple or "q4").upper(), loop=loop == "on")
                     md = {**md, "download_gb": round(sum(qwen4_family.size_of(n) / 1e9 for n in names if n not in have_files), 1)}
         elif md.get("inkling"):
             from strata_control import inkling_family
