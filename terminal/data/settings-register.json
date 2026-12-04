@@ -14294,6 +14294,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HC_Q8_Q4",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 3912,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "-1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d52f0abc9c",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "d52f0abc9c",
+   "last_date": "2026-12-04",
+   "status": "default",
+   "owner": "engine",
+   "note": "on by default on sm_120 CUDA q4_lite (N=2048, HC=4, LR=256) under STRATA_Q4_OPT=1 when STRATA_HC_Q8_TC=1; =0 (or STRATA_Q4_OPT=0) falls back to gr_down_q8_fast_kernel + gr_up_q8_tc_kernel",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HC_Q8_TC",
    "backends": [
     "cuda-hip"
