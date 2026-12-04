@@ -13,7 +13,11 @@
 #include "ling32_kernels.hpp"
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstdio>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace strata::q4lite {
@@ -241,6 +245,7 @@ public:
     bool win_ok_ = true;   // the window kernels (n = 2..4) passed their warm-up
     void destroy() override {
         if (arena_) { cudaDeviceSynchronize(); cudaFree(arena_); arena_ = nullptr; }
+        pool_stop();
         if (own_) { cudaStreamDestroy(own_); own_ = nullptr; }
         for (cudaStream_t& w : wst_) if (w) { cudaStreamDestroy(w); w = nullptr; }
         for (cudaEvent_t& e : wev_) if (e) { cudaEventDestroy(e); e = nullptr; }
@@ -286,17 +291,15 @@ public:
         gemv_dense(W.z, xr, B, pj_z_, c.val_dim(), s);
         if (B <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, B, pj_a_, pj_b_, s);
         else { L::gemv_f32(W.a, gs_.hv, D_, x, B, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, B, pj_b_, s); }
-        const bool par = KW_ > 1 && B > 1;
-        if (par) fork_workers(B, s);
-        for (int r = 0; r < B; ++r) {
-            const int sl = il + slots_of[r] * nl_ * T_;
-            G& g = gdn_[sl];
-            if (!g.st.S) { err = "gdn_batch: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
-            if (!gdn_run(gs_, g.w, g.st, par ? wg_[r % KW_] : gsc_, pj_qkv_ + static_cast<size_t>(r) * c.conv_dim(), pj_z_ + static_cast<size_t>(r) * c.val_dim(), pj_a_ + static_cast<size_t>(r) * gs_.hv,
-                         pj_b_ + static_cast<size_t>(r) * gs_.hv, 1, pj_y_ + static_cast<size_t>(r) * c.val_dim(), par ? wst_[r % KW_] : s, err)) return false;
-            pos_[sl] = pos_of[r] + 1;
-        }
-        if (par) join_workers(B, s);
+        if (!for_rows(B, s, err, [&](int r, int k, cudaStream_t st, std::string& e) {
+                const int sl = il + slots_of[r] * nl_ * T_;
+                G& g = gdn_[sl];
+                if (!g.st.S) { e = "gdn_batch: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
+                if (!gdn_run(gs_, g.w, g.st, k >= 0 ? wg_[k] : gsc_, pj_qkv_ + static_cast<size_t>(r) * c.conv_dim(), pj_z_ + static_cast<size_t>(r) * c.val_dim(), pj_a_ + static_cast<size_t>(r) * gs_.hv,
+                             pj_b_ + static_cast<size_t>(r) * gs_.hv, 1, pj_y_ + static_cast<size_t>(r) * c.val_dim(), st, e)) return false;
+                pos_[sl] = pos_of[r] + 1;
+                return true;
+            })) return false;
         L::fwht128(pj_y_, pj_r_, B, c.val_dim(), s);
         gemv_dense(W.out, pj_r_, B, y, D_, s);
         return true;
@@ -311,18 +314,16 @@ public:
         gemv_dense(W.k, xr, B, pj_k_, c.kv_dim(), s);
         gemv_dense(W.v, xr, B, pj_v_, c.kv_dim(), s);
         gemv_dense(W.ix_qk, xr, B, pj_ix_, as_.ix_width(), s);
-        const bool par = KW_ > 1 && B > 1;
-        if (par) fork_workers(B, s);
-        for (int r = 0; r < B; ++r) {
-            const int sl = il + slots_of[r] * nl_ * T_;
-            A& a = attn_[sl];
-            if (!attn_state_present(a.st)) { err = "attn_batch: layer " + std::to_string(il) + " is not an attention layer"; return false; }
-            if (pos_of[r] != pos_[sl]) { err = "attn_batch: slot " + std::to_string(slots_of[r]) + " position " + std::to_string(pos_of[r]) + " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[sl]); return false; }
-            if (!attn_run(as_, a.w, a.st, par ? wa_[r % KW_] : asc_, pj_q_ + static_cast<size_t>(r) * 2 * c.q_dim(), pj_k_ + static_cast<size_t>(r) * c.kv_dim(), pj_v_ + static_cast<size_t>(r) * c.kv_dim(),
-                          pj_ix_ + static_cast<size_t>(r) * as_.ix_width(), 1, pos_of[r], pj_o_ + static_cast<size_t>(r) * c.q_dim(), par ? wst_[r % KW_] : s, err, opt_, nullptr)) return false;
-            pos_[sl] = pos_of[r] + 1;
-        }
-        if (par) join_workers(B, s);
+        if (!for_rows(B, s, err, [&](int r, int k, cudaStream_t st, std::string& e) {
+                const int sl = il + slots_of[r] * nl_ * T_;
+                A& a = attn_[sl];
+                if (!attn_state_present(a.st)) { e = "attn_batch: layer " + std::to_string(il) + " is not an attention layer"; return false; }
+                if (pos_of[r] != pos_[sl]) { e = "attn_batch: slot " + std::to_string(slots_of[r]) + " position " + std::to_string(pos_of[r]) + " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[sl]); return false; }
+                if (!attn_run(as_, a.w, a.st, k >= 0 ? wa_[k] : asc_, pj_q_ + static_cast<size_t>(r) * 2 * c.q_dim(), pj_k_ + static_cast<size_t>(r) * c.kv_dim(), pj_v_ + static_cast<size_t>(r) * c.kv_dim(),
+                              pj_ix_ + static_cast<size_t>(r) * as_.ix_width(), 1, pos_of[r], pj_o_ + static_cast<size_t>(r) * c.q_dim(), st, e, opt_, nullptr)) return false;
+                pos_[sl] = pos_of[r] + 1;
+                return true;
+            })) return false;
         L::fwht128(pj_o_, pj_r_, B, c.q_dim(), s);
         gemv_dense(W.o, pj_r_, B, y, D_, s);
         return true;
@@ -537,6 +538,79 @@ private:
     cudaEvent_t ev_fork_ = nullptr;
     std::vector<GdnScratch> wg_;
     std::vector<AttnScratch> wa_;
+    // the per-slot recurrences of a batched step: row r on worker k = r % K (its own stream, scratch and host thread: the launches of 64 slots x a few kernels are what limits a single thread)
+    template <class F>
+    bool for_rows(int B, cudaStream_t s, std::string& err, F&& fn) {   // fn(row, worker or -1, stream, error text) -> bool
+        if (KW_ <= 1 || B <= 1) {
+            for (int r = 0; r < B; ++r) if (!fn(r, -1, s, err)) return false;
+            return true;
+        }
+        pool_start();
+        const int K = std::min(KW_, B);
+        fork_workers(B, s);
+        std::vector<std::string> errs(K);
+        std::vector<char> ok(K, 1);
+        pool_run(K, [&](int k) {
+            for (int r = k; r < B; r += K)
+                if (!fn(r, k, wst_[k], errs[k])) { ok[k] = 0; return; }
+        });
+        join_workers(B, s);
+        for (int k = 0; k < K; ++k) if (!ok[k]) { err = errs[k]; return false; }
+        return true;
+    }
+    void pool_start() {
+        if (pool_started_) return;
+        pool_started_ = true;
+        int dev = 0;
+        cudaGetDevice(&dev);
+        for (int k = 1; k < KW_; ++k)
+            pool_th_.emplace_back([this, k, dev] {
+                cudaSetDevice(dev);
+                int seen = 0;
+                for (;;) {
+                    std::unique_lock<std::mutex> lk(pm_);
+                    pcv_.wait(lk, [&] { return pstop_ || pgen_ != seen; });
+                    if (pstop_) return;
+                    seen = pgen_;
+                    const int act = pact_;
+                    const std::function<void(int)> job = pjob_;
+                    lk.unlock();
+                    if (k < act) job(k);
+                    lk.lock();
+                    if (k < act && --ppend_ == 0) pdone_.notify_all();
+                }
+            });
+    }
+    void pool_run(int K, const std::function<void(int)>& f) {
+        {
+            std::lock_guard<std::mutex> lk(pm_);
+            pjob_ = f;
+            pact_ = K;
+            ppend_ = K - 1;
+            ++pgen_;
+        }
+        pcv_.notify_all();
+        f(0);
+        std::unique_lock<std::mutex> lk(pm_);
+        pdone_.wait(lk, [&] { return ppend_ == 0; });
+    }
+    void pool_stop() {
+        {
+            std::lock_guard<std::mutex> lk(pm_);
+            pstop_ = true;
+        }
+        pcv_.notify_all();
+        for (std::thread& t : pool_th_) if (t.joinable()) t.join();
+        pool_th_.clear();
+        pool_started_ = false;
+        pstop_ = false;
+    }
+    std::vector<std::thread> pool_th_;
+    std::mutex pm_;
+    std::condition_variable pcv_, pdone_;
+    std::function<void(int)> pjob_;
+    int pgen_ = 0, pact_ = 0, ppend_ = 0;
+    bool pstop_ = false, pool_started_ = false;
     // fork: the workers wait for everything queued on s so far; join: s waits for the workers
     void fork_workers(int B, cudaStream_t s) {
         cudaEventRecord(ev_fork_, s);
