@@ -2576,6 +2576,36 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 };
                 auto idx_append = [&](cudaStream_t ns) {
                     if (tree_rec_) return;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                    if (batch_rec_ && !g_no_batch_kv && te - tb <= QsaIndexerAppendGroups::kMax) {
+                        QsaIndexerAppendGroups groups{};
+                        bool ok = true;
+                        for (int t = tb; t < te && ok;) {
+                            const int first = t;
+                            while (t < te && brow_[t] == brow_[first]) ++t;
+                            for (int j = 0; j < groups.ng; ++j)
+                                if (brow_[tb + groups.group[j].first] == brow_[first]) ok = false;
+                            if (!ok) break;
+                            const auto& sx = slot_ss(first).qsa_states[qi];
+                            for (int j = 0; j < groups.ng; ++j) {
+                                const auto& prev = groups.group[j].buffers;
+                                if (prev.tail == sx.idx_tail || prev.dead == sx.idx_dead || prev.pooled == sx.idx_pooled ||
+                                    prev.block_pos == sx.idx_block_pos) ok = false;
+                            }
+                            if (!ok) break;
+                            auto& g = groups.group[groups.ng++];
+                            g.buffers = {sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
+                            g.max_cells = sx.max_cells;
+                            g.first = first - tb;
+                            g.ntok = t - first;
+                        }
+                        if (ok) {
+                            native_qsa_indexer_append_groups(idx_raw + tb * ID, step_ + tb * kStepCount + kStepPos,
+                                kStepCount, (const float*) wikn->data, EPS, groups, s, rope_scaling(), ns);
+                            return;
+                        }
+                    }
+#endif
                     if (dec_batch && !g_no_batch_kv && !batch_rec_) {
                         const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
                         native_qsa_indexer_append_steps(idx_raw + tb * ID, step_ + tb * kStepCount + kStepPos, kStepCount,
@@ -2845,9 +2875,42 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 8, grp);
                 if (!sidem) idx_snap(cs);
-                // #783 PR-d (stuchapin909): the window's K/V cells in one launch per pool instead of one per token (a
-                // batch's rows each have their own K/V, so that case keeps the loop)
-                if (dec_batch && !g_no_batch_kv && !batch_rec_) {
+                // Batch slot runs with distinct Q8 pools share one append launch; unsupported layouts keep the old path.
+                bool appended_q8_groups = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                if (batch_rec_ && !g_no_batch_kv && te - tb <= kKvAppendMaxGroups) {
+                    KvAppendQ8Groups groups{};
+                    bool ok = true;
+                    for (int t = tb; t < te && ok;) {
+                        const int first = t;
+                        while (t < te && brow_[t] == brow_[first]) ++t;
+                        for (int j = 0; j < groups.ng; ++j)
+                            if (brow_[tb + groups.group[j].first] == brow_[first]) ok = false;
+                        const auto& sx = slot_ss(first).qsa_states[qi];
+                        if (!ok || !sx.kv_int8 || sx.kv_q4 || sx.kv_hybrid) { ok = false; break; }
+                        for (int j = 0; j < groups.ng; ++j)
+                            if (groups.group[j].page_table == sx.page_table || groups.group[j].k_q == sx.k_q ||
+                                groups.group[j].v_q == sx.v_q || groups.group[j].k_scale == sx.k_scale ||
+                                groups.group[j].v_scale == sx.v_scale ||
+                                (sx.host.k_q && groups.group[j].host.k_q == sx.host.k_q) ||
+                                (sx.host.v_q && groups.group[j].host.v_q == sx.host.v_q) ||
+                                (sx.host.k_scale && groups.group[j].host.k_scale == sx.host.k_scale) ||
+                                (sx.host.v_scale && groups.group[j].host.v_scale == sx.host.v_scale)) ok = false;
+                        if (!ok) break;
+                        auto& g = groups.group[groups.ng++];
+                        g.k_q = sx.k_q; g.v_q = sx.v_q; g.k_scale = sx.k_scale; g.v_scale = sx.v_scale;
+                        g.page_table = sx.page_table; g.host = sx.host; g.first = first - tb; g.ntok = t - first;
+                    }
+                    if (ok) {
+                        kv_append_q8_groups(groups, step_ + tb * kStepCount, kStepCount, kcur_ + tb * NKV * HD,
+                                            vcur_ + tb * NKV * HD, (int) (NKV * HD), te - tb, s, cs);
+                        appended_q8_groups = true;
+                    }
+                }
+#endif
+                if (appended_q8_groups) {
+                    // Already appended all slot runs in one launch.
+                } else if (dec_batch && !g_no_batch_kv && !batch_rec_) {
                     const int32_t* step_b = step_ + tb * kStepCount;
                     const float* kc_b = kcur_ + tb * NKV * HD;
                     const float* vc_b = vcur_ + tb * NKV * HD;
