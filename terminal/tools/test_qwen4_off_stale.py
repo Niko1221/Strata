@@ -313,5 +313,74 @@ class LaunchOff(unittest.TestCase):
                 self.assertEqual(kept[F.MTP_CONFIG_KEY], MTP)
 
 
+class PresetKeepsTheOff(unittest.TestCase):
+    """Docker: `docker exec ... strata launch --preset docker --loop off` turned Loop off for the running engine, and after `docker restart` the preset said `loop on` again (APP-QA).  A Loop / draft-layer choice given next to
+    --preset on a Qwen4 preset now stays in it; the entrypoint's LOOP / DRAFTING go through `--save-preset` as before."""
+
+    def setUp(self):
+        sys.path.insert(0, str(HERE.parent / "tests" / "terminal"))
+        from launch_support import Home
+        from strata_cli.launch import settings as S
+        from strata_cli.launch import store
+        self.S, self.store = S, store
+        self.home = Home()
+        self.home.__enter__()
+        self.addCleanup(self.home.__exit__, None, None, None)
+
+    def preset(self, name="docker", family="qwen4-35b-a3b", **kw):
+        return self.store.save(self.S.LaunchSettings(name=name, family=family, model="Balanced", **kw), name)
+
+    def args(self, **kw):
+        import argparse
+        base = dict(preset="docker", loop=None, mtp=None, drafting=None)
+        base.update(kw)
+        return argparse.Namespace(**base)
+
+    def test_off_given_next_to_the_preset_is_kept_for_the_restart(self):
+        from strata_cli.launch import cmd as C
+        self.preset(loop="on", mtp="on")
+        self.assertTrue(C.keep_drafter_choices(self.args(loop="off")))
+        saved = self.store.load("docker")
+        self.assertEqual((saved.loop, saved.mtp), ("off", "on"), "only what was given changes")
+        self.assertTrue(C.keep_drafter_choices(self.args(drafting="off", mtp="off")))
+        saved = self.store.load("docker")
+        self.assertEqual((saved.loop, saved.mtp, saved.drafting), ("off", "off", "off"))
+        self.assertFalse(C.keep_drafter_choices(self.args(loop="off")), "nothing to change the second time")
+        self.assertTrue(C.keep_drafter_choices(self.args(loop="on")))                       # On is kept the same way
+        self.assertEqual(self.store.load("docker").loop, "on")
+
+    def test_nothing_else_and_no_other_family_changes(self):
+        from strata_cli.launch import cmd as C
+        self.assertFalse(C.keep_drafter_choices(self.args(loop="off")))                      # no such preset: nothing, no error
+        self.preset(name="other", family="qwen", loop="on")
+        self.assertFalse(C.keep_drafter_choices(self.args(preset="other", loop="off")))
+        self.assertEqual(self.store.load("other").loop, "on")
+        self.preset(context=65536)
+        self.assertFalse(C.keep_drafter_choices(self.args()))                                # no Loop / draft-layer flag given
+        self.assertEqual(self.store.load("docker").context, 65536)
+
+    def test_the_restart_reads_what_was_kept(self):
+        """the preset a container restarts from (`launch --preset docker`) derives a config without Loop, and with the draft layer off"""
+        from strata_cli.launch import cmd as C
+        from strata_cli.launch import runner as R
+        from strata_control import tune_knobs
+        self.preset(loop="on", mtp="on")
+        C.keep_drafter_choices(self.args(loop="off", drafting="off", mtp="off"))
+        s = self.store.load("docker")
+        base = {"exe": "component:strata-q4-lite", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-balanced", "port": 8095, "drafting": "off", "thinking": "off",
+                "args": ["--model", "C:/m/Qwen4-35B-A3B-Balanced.strata", "--ple-gguf", "C:/m/ple.gguf", "--max-ctx", "32768"], F.LOOP_CONFIG_KEY: LOOP, F.MTP_CONFIG_KEY: MTP, F.MTP_MODE_KEY: "on"}
+        with mock.patch.dict(F.LOOP_READY, T.ALL_READY), mock.patch.dict(F.STRATA_BUILD_FLAG_READY, T.STRATA_READY):
+            cfg = R.derive_config(base, s, bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+        for key in (F.LOOP_CONFIG_KEY, F.MTP_CONFIG_KEY, F.MTP_MODE_KEY):
+            self.assertNotIn(key, cfg, key)
+
+    def test_the_entrypoint_variables_reach_launch_with_save_preset(self):
+        text = (HERE.parents[1] / "tools" / "docker" / "entrypoint.sh").read_text(encoding="utf-8")
+        if '${LOOP:-}' in text:                                                              # (the LOOP variable ships with the image; a Control-only branch may not have it yet)
+            self.assertIn('set -- "$@" --loop "$loop_word"; have=1', text)                    # LOOP=on|off
+        self.assertIn('set -- "$@" --drafting "$DRAFTING"; have=1', text)                    # DRAFTING=...: Qwen4's --drafting off is --mtp off (the runner)
+        self.assertIn('[ -n "$have" ] && set -- "$@" --save-preset "$PRESET"', text)         # what the variables said is saved into the preset the restart reads
+
+
 if __name__ == "__main__":
     unittest.main()
