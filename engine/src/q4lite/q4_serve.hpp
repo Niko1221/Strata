@@ -21,6 +21,7 @@
 #pragma once
 
 #include "q4_engine.hpp"
+#include "q4_mtp.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -49,6 +50,8 @@ struct ServeCfg {
     std::vector<int> eos = {248046, 248044};          // <|im_end|>, <|endoftext|> (generation_config.json)
     int vram_ranks = 0, host_ranks = 0;
     double h2d_mb_per_tok = 0.0;                      // expert bytes the kernels read from host memory per decoded token (tier B), reported in STAT
+    Q4Mtp* mtp = nullptr;                             // the MTP drafter (--mtp): speculative decoding, `spec=mtp` in INFO
+    int spec_k = 2;                                   // drafts per round
 };
 
 namespace serve_detail {
@@ -256,8 +259,8 @@ inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng) {
 inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     using namespace serve_detail;
     const int V = cfg.vocab, max_ctx = cfg.max_ctx;
-    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=off images=0 loop=0%s",
-          cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.extra_info.c_str());
+    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=0 loop=0%s",
+          cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", cfg.extra_info.c_str());
     proto("READY %d stop", max_ctx);
 
     LineInput in;
@@ -267,6 +270,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     int fed = 0;               // positions of tok whose KV / state is resident (== E.pos() when valid)
     std::vector<float> lg;
     std::vector<int> cnt;
+    std::unique_ptr<SpecDecoder> spec;
+    if (cfg.mtp) spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
     auto is_eos = [&](int t) { return std::find(cfg.eos.begin(), cfg.eos.end(), t) != cfg.eos.end(); };
     while (in.next(line)) {
         if (line == "QUIT") break;
@@ -302,6 +307,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             E.reset();
             fed = 0;
         }
+        if (spec) spec->resume_at(start);   // keeps the drafter only when it covers exactly the resident positions
         tok.assign(q.ids.begin(), q.ids.end());
         if (start > 0) proto("RESUME %d", start);
 
@@ -309,6 +315,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         const double t0 = now_s();
         int done = start;
         bool cancelled = false;
+        int last_off = 0, last_n = 0;   // the last prefill chunk: the drafter's rows need it once the first token is known
         lg.clear();
         while (done < T0) {
             const int n = std::min(cfg.chunk, T0 - done);
@@ -317,6 +324,13 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             if (!E.forward(q.ids.data() + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) {
                 proto("ERR forward: %s", err.c_str());
                 return 1;
+            }
+            if (spec) {
+                if (last) { last_off = done; last_n = n; }
+                else if (!spec->chunk(q.ids.data() + done, n, done, q.ids[done + n], err)) {
+                    proto("ERR mtp: %s", err.c_str());
+                    return 1;
+                }
             }
             done += n;
             fed = done;
@@ -345,6 +359,35 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             if (is_eos(next)) { finish = "stop"; break; }
             if (in.stop.load()) { finish = "cancel"; break; }
             if (made >= limit) break;
+            if (spec && made == 1) {
+                // speculative rounds for the rest of the request (the first token above came from the prefill logits through the normal sampler)
+                SpecSampling sp;
+                sp.temperature = q.temperature; sp.top_p = q.top_p; sp.min_p = q.min_p; sp.top_k = q.top_k; sp.seed = q.seed;
+                sp.pen_repeat = q.pen_repeat; sp.pen_freq = q.pen_freq; sp.pen_present = q.pen_present; sp.pen_last_n = q.pen_last_n; sp.pen_from = q.pen_from;
+                SpecDecoder::DecodeEnd end = SpecDecoder::DecodeEnd::Done;
+                if (!spec->start(q.ids.data() + last_off, last_n, last_off, next, err) ||
+                    !spec->decode(tok, made, limit, sp, rng,
+                                  [&](int t) {
+                                      proto("T %d", t);
+                                      if (is_eos(t)) { finish = "stop"; return false; }
+                                      if (in.stop.load()) { finish = "cancel"; return false; }
+                                      return true;
+                                  },
+                                  [&]() { if (in.stop.load()) { finish = "cancel"; return true; } return false; }, nullptr, end, err)) {
+                    proto("ERR mtp: %s", err.c_str());
+                    return 1;
+                }
+                fed = E.pos();
+                if (end != SpecDecoder::DecodeEnd::NeedPlain) break;
+                // no room for another window: feed the pending token and finish one token at a time
+                if (!E.forward(&tok.back(), 1, 1, &lg, err)) {
+                    proto("ERR forward: %s", err.c_str());
+                    return 1;
+                }
+                fed = E.pos();
+                if (spec) spec->reset();   // the drafter no longer follows the engine
+                continue;
+            }
             if (!E.forward(&next, 1, 1, &lg, err)) {
                 proto("ERR forward: %s", err.c_str());
                 return 1;
@@ -352,7 +395,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             fed = E.pos();
         }
         const double decode_ms = (now_s() - t1) * 1000.0;
-        if (std::string(finish) == "nonfinite") { tok.clear(); fed = 0; E.reset(); }   // drop the cached state: the next request reads its prompt from the start
+        if (std::string(finish) == "nonfinite") { tok.clear(); fed = 0; E.reset(); if (spec) spec->reset(); }   // drop the cached state: the next request reads its prompt from the start
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f", cfg.h2d_mb_per_tok, made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
               T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0);
         proto("DONE %d %d %.1f %.1f %s 0 0 %d 0 0", made, T0, prompt_ms, decode_ms, finish, start);
