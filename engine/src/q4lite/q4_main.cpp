@@ -21,6 +21,7 @@
 #include "q4_elastic.hpp"
 #include "strata/core/vmm.hpp"
 #include "q4_kv_elastic.hpp"
+#include "strata/platform/memory.hpp"
 #include "strata/kernels/ngram.hpp"
 
 #ifdef _WIN32
@@ -75,6 +76,7 @@ struct Opts {
     int elastic = -1;                   // --elastic on|kv|off|auto (default auto: on when the driver has virtual memory; kv: only the KV pools are elastic, chunks from the driver)
     int vram_cap_mib = 0;               // --vram-cap-mib N: tests: an emulated card of N MiB (a ballast holds the rest)
     int kv_init_cells = 8192;           // --kv-init-cells N: KV cells mapped at start with --elastic
+    long long ram_budget_mib = -1;      // --ram-budget-mib N: pinned RAM the expert tier may hold; the coldest experts beyond it are read from the model file (the SSD tier). -1 auto: physical RAM less 10 GiB; 0: no limit
 };
 
 // flags the app / Control pass that this build does not use yet: value = how many arguments follow (Q4-APP's table ENGINE_FILE_FLAGS and the generic server flags)
@@ -122,6 +124,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--elastic") { const std::string v = next(); o.elastic = (v == "on" || v == "1") ? 1 : (v == "kv" ? 2 : (v == "off" || v == "0") ? 0 : -1); }
         else if (a == "--vram-cap-mib") o.vram_cap_mib = std::atoi(next());
         else if (a == "--kv-init-cells") o.kv_init_cells = std::atoi(next());
+        else if (a == "--ram-budget-mib") o.ram_budget_mib = std::atoll(next());
         else if (a == "--ids") o.ids_csv = next();
         else if (a == "--ids-file") o.ids_file = next();
         else if (a == "--gen") o.gen = std::atoi(next());
@@ -185,6 +188,9 @@ void topk_row(const float* lg, int V, int K, int* ids, float* vals, float& lse) 
 int main(int argc, char** argv) {
     Opts o;
     if (!parse_args(argc, argv, o)) return 2;
+    // the MTP drafter (203 MiB weights, 254 MiB experts, 147 MiB scratch + KV) and the graphs of its verify window are allocated AFTER the experts took the card: they come out of the reserve.
+    // Measured on a 12 GB RTX 3060: 640 MiB ends with "spec: window graph instantiate: out of memory", 900 MiB runs.
+    if (!o.mtp.empty() && o.vram_reserve_mb < 1000) o.vram_reserve_mb = 1000;
     if (o.version) { std::printf("strata-q4-lite %s\n", Q4LITE_VERSION); return 0; }
     if (o.model.empty()) { std::fprintf(stderr, "usage: strata-q4-lite --model FILE.strata [--ple-gguf PLE.gguf] (--ids ... | --jobs ... --out DIR | --info)\n"); return 2; }
     if (o.serve) {   // only protocol lines on stdout: keep a dup of it for them, point the process's own stdout (reports) at stderr
@@ -279,11 +285,19 @@ int main(int argc, char** argv) {
         const uint64_t freeb = q4_free_device_bytes(o.device);
         ElasticOptions eopt;
         eopt.floor_bytes = o.vram_reserve_mb * (1ull << 20);
+        eopt.path = o.model;
+        eopt.kv_reserve_bytes = kv_el.full_bytes_total() > kv_el.mapped_bytes() ? kv_el.full_bytes_total() - kv_el.mapped_bytes() : 0;
+        if (o.ram_budget_mib >= 0) eopt.ram_budget_bytes = static_cast<uint64_t>(o.ram_budget_mib) << 20;
+        else {   // auto: leave 10 GiB of the physical RAM to the system, the PLE table's reads and the rest; fewer than that and nothing is held back
+            const uint64_t phys = strata::platform::total_physical_memory();
+            eopt.ram_budget_bytes = phys > (14ull << 30) ? phys - (10ull << 30) : 0;
+        }
         if (o.vram_budget_gb >= 0.0) eopt.vram_cap_bytes = static_cast<uint64_t>(o.vram_budget_gb * 1073741824.0);
         std::string how = "expert id order";
         if (o.expert_order != "id" && !expert_hot_order(f, eopt.order, how)) { std::fprintf(stderr, "expert order: %s\n", how.c_str()); return 1; }
         if (!el_experts.init(f, model, eopt, err)) { std::fprintf(stderr, "elastic experts: %s\n", err.c_str()); return 1; }
         kv_el.set_source(&el_experts);
+        if (model.stager) eng.set_graphs(false);   // the SSD tier syncs the stream at every MoE layer
         std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB (elastic)\n", model.experts_vram, model.expert_vram_bytes / 1073741824.0,
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
         std::printf("%s\n%s\n", kv_el.report().c_str(), el_experts.report().c_str());
