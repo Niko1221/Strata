@@ -11507,6 +11507,8 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     ok(f"Loop: on ({loop_path.name}). {qwen4_family.LOOP_WORDS}" if loop_path is not None else f"Loop: off. {qwen4_family.LOOP_WORDS} (--loop on turns it on)")
     mtp_rt = qwen4_gguf_mtp_rt(folder) if mtp_mode != "off" else None
     ok(f"MTP: {'on' if mtp_mode == 'on' else 'auto (the engine decides at start whether it pays here)'} ({mtp_rt.name})" if mtp_rt is not None else "MTP: off")
+    if mtp_rt is not None and qwen4_family.loop_drops_mtp(model, backend, loop_path):
+        say("  " + qwen4_family.LOOP_MTP_NOTE + " Turn Loop off to get it back.")
     ok("pictures: " + (f"on ({mmproj.name})" if mmproj is not None else "off"))
     profile = folder / qwen4_family.GGUF_PROFILE_FILE                   # the uniform expert profile the engine wants beside the pack (81,944 B)
     if not profile.is_file():
@@ -11524,6 +11526,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         cfg["backend"] = backend
     if loop_path is not None:
         cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
+        cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)
     if mmproj is not None:                                              # pictures: strata-vision reads the mmproj on the CPU, the server adds --vision (docs/QWEN4_35B.md section 10)
         cfg["vision"] = {"exe": str(reader), "mmproj": str(mmproj), "model": str(trunk), "gpu": False, "max_tokens": vision_tokens(getattr(a, "vision_tokens", None), "cpu", None),
                          "threads": vision_threads()}
@@ -11830,6 +11833,7 @@ def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, 
         cfg[qwen4_family.MTP_SPEC_CONFIG_KEY] = qwen4_fit.mtp_spec_k((gpu or {}).get("name"), model, "metal")
     if loop_path is not None:
         cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)                # absent = Loop off
+        cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)
     if vision_ok:                                                       # pictures: strata-vision reads the converted mmproj with the Metal tower (the server adds --vision handling)
         cfg["vision"] = qwen4_family.metal_vision_section(reader, mp, vision_tokens(getattr(a, "vision_tokens", None), "gpu", None))
     if a.host:
@@ -12001,6 +12005,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
         cfg["backend"] = backend
     if loop_path is not None:
         cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)                          # absent = Loop off
+        cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)
     if mtp_path is not None:
         cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_path)
         cfg[qwen4_family.MTP_MODE_KEY] = "on" if mtp_mode == "on" else "auto"        # "on" forces it, "auto" lets the engine decide

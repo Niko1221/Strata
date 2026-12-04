@@ -71273,12 +71273,12 @@
    }
   },
   {
-   "name": "--loop-adapter FILE --loop-passes 2 --loop-coda universal|compact --loop-direct-t1 (engine)",
+   "name": "--loop-adapter FILE --loop-passes 2 --loop-coda universal|compact (engine)",
    "kind": "engine-flag",
    "family": "qwen4-35b-a3b",
    "status": "opt-in",
    "default": "off",
-   "note": "COMING SOON (not in this release: Loop stays off per model source and graphics-card make until Q4-LOOP's engine support is merged, qwen4_family.LOOP_READY). The Loop file, 2 passes, the coda (compact only for the Compact build, universal for Balanced, Ultra and UD-Q4_K_XL) and the server's --loop-direct-t1, made from the run config key `qwen4_loop` at the start (only when Loop is on; off passes nothing)",
+   "note": "Per model source and graphics-card make (qwen4_family.LOOP_READY: Strata builds on NVIDIA, AMD and Mac; the Unsloth UD-Q4_K_XL build on NVIDIA and Mac, coming on AMD). The Loop file, 2 passes and the coda (compact only for the Compact build, universal for Balanced, Ultra and UD-Q4_K_XL), never --loop-direct-t1 (the server's own option, made from the config key), made from the run config key `qwen4_loop` at the start (only when Loop is on; off passes nothing)",
    "where": {
     "terminal/strata_control/qwen4_family.py": "ENGINE_LOOP_DIRECT_FLAG",
     "terminal/serve/qwen4_kind.py": "ALL_LOOP_FLAGS"
@@ -71335,7 +71335,7 @@
    "family": "qwen4-35b-a3b",
    "status": "opt-in",
    "default": "absent (Loop off)",
-   "note": "COMING SOON (not in this release: Loop stays off per model source and graphics-card make until the engine support lands, qwen4_family.LOOP_READY). the Loop file's path in the run config, present only when Loop is on; serve makes `--loop-adapter FILE --loop-passes 2 --loop-coda C --loop-direct-t1` from it at the start",
+   "note": "Counts where qwen4_family.LOOP_READY says so (the Unsloth UD-Q4_K_XL build: NVIDIA and Mac; coming on AMD). The Loop file's path in the run config, present only when Loop is on; serve makes `--loop-adapter FILE --loop-passes 2 --loop-coda C` from it (the UD-Q4_K_XL build also starts without the draft layer while Loop is on; the server bypasses the Loop for Effort Off itself) at the start",
    "where": {
     "terminal/strata_control/qwen4_family.py": "LOOP_CONFIG_KEY = \"qwen4_loop\"",
     "terminal/serve/qwen4_kind.py": "qwen4_family.LOOP_CONFIG_KEY"
@@ -71370,7 +71370,7 @@
    "family": "qwen4-35b-a3b",
    "status": "opt-in",
    "default": "off",
-   "note": "COMING SOON (not in this release: Loop stays off per model source and graphics-card make until the engine support lands, qwen4_family.LOOP_READY). setup's Loop choice for Qwen4-35B-A3B: on fetches Qwen4-35B-A3B-Loop.safetensors (147 MB) and writes the run config key `qwen4_loop` and the engine's loop flags (--loop-adapter, --loop-passes, --loop-coda, --loop-direct-t1); off (the default) fetches and writes nothing",
+   "note": "Counts where qwen4_family.LOOP_READY says so (the Unsloth UD-Q4_K_XL build: NVIDIA and Mac; coming on AMD). setup's Loop choice for Qwen4-35B-A3B: on fetches Qwen4-35B-A3B-Loop.safetensors (147 MB) and writes the run config key `qwen4_loop` and the engine's loop flags (--loop-adapter, --loop-passes, --loop-coda); off (the default) fetches and writes nothing",
    "where": {
     "terminal/setup.py": "ap.add_argument(\"--loop\""
    }

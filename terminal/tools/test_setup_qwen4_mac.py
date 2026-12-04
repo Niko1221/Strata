@@ -259,7 +259,8 @@ class Install(unittest.TestCase):
         self.assertEqual(a[a.index("--loop-adapter") + 1], str(loop))
         self.assertEqual(a[a.index("--loop-passes") + 1], "2")
         self.assertEqual(a[a.index("--loop-coda") + 1], "compact")                       # the Metal engine takes universal | compact (never auto): compact for the Compact tier
-        self.assertIn("--loop-direct-t1", a)
+        self.assertNotIn("--loop-direct-t1", a)      # the server's own option, never an engine flag
+        self.assertIs(cfg[F.LOOP_DIRECT_CONFIG_KEY], True)
         self.assertNotIn("--kv", a)
         self.assertNotIn("--loop", a)                                                    # the standalone host's spelling is not here
         self.assertIn(F.MTP_CONFIG_KEY, cfg)                                             # MTP stays on with the Loop on a Mac

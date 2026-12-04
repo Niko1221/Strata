@@ -135,5 +135,6 @@
  "q432": "Auto lässt die Entwurfsschicht auf dieser Karte aus: sie hat unter 6 GB oder war hier langsamer.",
  "q433": "Auto schaltet die Entwurfsschicht für Grafikkarten ab 6 GB ein. Ein erzwingt sie, Aus lädt sie nie. Die Datei ist 0,4 GB groß.",
  "q434": "Auf einem Mac ist der Kontextspeicher int8 (das einzige Format, das die Mac-Engine hat).",
- "q435": "Reicht der Speicher des Computers für das ganze Modell nicht aus, werden die am wenigsten genutzten Teile von der Festplatte gelesen: Antworten werden langsamer, aber nie falsch."
+ "q435": "Reicht der Speicher des Computers für das ganze Modell nicht aus, werden die am wenigsten genutzten Teile von der Festplatte gelesen: Antworten werden langsamer, aber nie falsch.",
+ "q436": "Die Entwurfsebene ist aus, solange Loop (2 Schritte) an ist."
 }

@@ -173,6 +173,7 @@ def _qwen4_metal_plan(folder: Path, build: str, model_name: str, context: int, k
         cfg[qwen4_family.MTP_SPEC_CONFIG_KEY] = int(qwen4_family.METAL_SPEC_ARGS[1])
     if loop_path is not None:
         cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
+        cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)
     return cfg, []
 
 
@@ -347,6 +348,7 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         loop_path = qwen4_family.find_file(qwen4_family.LOOP_FILE, trunk, places) if loop == "on" and qwen4_family.loop_ready(model, backend) else None
         if loop_path is not None:
             cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
+            cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)
         if backend:
             cfg["backend"] = backend
         return cfg, []
@@ -389,6 +391,7 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
             cfg[qwen4_family.MTP_MODE_KEY] = qwen4_family.DEFAULT_MTP_MODE
         if loop_path is not None:
             cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
+            cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)
         if backend:
             cfg["backend"] = backend
         return cfg, []

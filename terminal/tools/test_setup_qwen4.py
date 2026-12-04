@@ -585,7 +585,49 @@ class GgufBuild(unittest.TestCase):
             _, w, _, _, _, _ = self.run_install(loop="on", source=True)
         self.assertIn("--loop-passes", w["cfg"]["args"])
         self.assertEqual(w["cfg"]["args"][w["cfg"]["args"].index("--loop-coda") + 1], "universal")      # the GGUF build: universal
-        self.assertIn("--loop-direct-t1", w["cfg"]["args"])
+        self.assertNotIn("--loop-direct-t1", w["cfg"]["args"])      # the server's own option (loop_direct_default), never an engine flag
+
+    @mock.patch.dict(qwen4_family.LOOP_READY, ALL_READY)
+    def test_gguf_loop_on_and_off_on_cuda_with_the_draft_layer_asked_for(self):
+        with mock.patch.dict(qwen4_family.FILES, TINY):
+            _, off, says_off, _, fetched_off, _ = self.run_install(source=True)                 # no --loop: nothing about Loop is written or fetched
+            _, absent, _, _, fetched_x, _ = self.run_install(loop="off", source=True)
+            _, on, says_on, _, fetched_on, root = self.run_install(loop="on", source=True)
+        for w, fetched in ((off, fetched_off), (absent, fetched_x)):
+            self.assertNotIn(qwen4_family.LOOP_CONFIG_KEY, w["cfg"])
+            for flag in qwen4_family.ALL_LOOP_FLAGS:
+                self.assertNotIn(flag, w["cfg"]["args"])
+            self.assertFalse(any(qwen4_family.LOOP_FILE in u for u in fetched))
+            self.assertIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
+        cfg = on["cfg"]
+        self.assertIs(cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY], True)                           # the server's option as a config key (loop_passes=1 for Effort Off)
+        self.assertNotIn(qwen4_family.LOOP_DIRECT_CONFIG_KEY, off["cfg"])
+        loop = root / "models" / "qwen4-35b-a3b" / qwen4_family.LOOP_FILE
+        self.assertEqual(cfg[qwen4_family.LOOP_CONFIG_KEY], str(loop))
+        self.assertTrue(any(qwen4_family.LOOP_FILE in u for u in fetched_on))
+        args = cfg["args"]
+        self.assertEqual(args[args.index("--loop-adapter") + 1], str(loop))
+        self.assertEqual(args[args.index("--loop-passes") + 1], "2")
+        self.assertEqual(args[args.index("--loop-coda") + 1], "universal")
+        self.assertNotIn("--loop-direct-t1", args)
+        self.assertNotIn("--mtp", args)                                                         # the MTP runtime is a config key: the server leaves it out while Loop is on
+        self.assertEqual(args[args.index("--spec") + 1], "2")
+        self.assertIn(qwen4_family.MTP_CONFIG_KEY, cfg)                                          # kept, so Loop off brings the draft layer back
+        self.assertTrue(any(qwen4_family.LOOP_MTP_NOTE in s for s in says_on))
+        self.assertFalse(any(qwen4_family.LOOP_MTP_NOTE in s for s in says_off))
+
+    def test_gguf_loop_per_backend_in_the_flags_and_the_switch(self):
+        for backend, ready in (("cuda", True), ("metal", True), ("hip", False)):
+            self.assertEqual(qwen4_family.loop_ready("UD-Q4_K_XL", backend), ready, backend)
+            with mock.patch.object(setup, "warn"):
+                self.assertEqual(setup.qwen4_loop_wanted(ns(loop="on"), "UD-Q4_K_XL", backend), ready, backend)
+        for backend in ("cuda", "metal"):
+            args = qwen4_family.gguf_engine_args("/t/trunk", "/t/s2", mtp_rt="/m/rt", loop="/m/L", backend=backend)
+            self.assertEqual(args[args.index("--loop-coda") + 1], "universal")
+            self.assertNotIn("--mtp", args)
+            self.assertNotIn("--loop-direct-t1", args)
+            plain = qwen4_family.gguf_engine_args("/t/trunk", "/t/s2", mtp_rt="/m/rt", backend=backend)
+            self.assertIn("--mtp", plain)
 
     def test_a_pinned_size_is_checked_and_a_wrong_one_is_refused(self):
         pins = {**qwen4_family.GGUF_FILES, "shard1": (qwen4_family.GGUF_FILES["shard1"][0], len(BLOB) + 1, None)}
