@@ -88,7 +88,7 @@ public:
             KvPoolSpec sp[4];
             np = attn_kv_pool_specs(as_, max_ctx_, sp);
             std::vector<KvElastic::Pool> pools;
-            for (int a = 0; a < n_a; ++a)
+            for (int a = 0; a < n_a + x_a; ++a)   // the Loop's extra attention slots are elastic too
                 for (int j = 0; j < np; ++j) pools.push_back({sp[j].per_cell, sp[j].full});
             if (!ke_->init(pools, std::min(opt.kv_init_cells, max_ctx_), err)) return false;
         }
@@ -131,7 +131,12 @@ public:
                     if (!gdn_verify_assign(gs_, take(gdn_verify_bytes(gs_)), g.vb)) { err = "gdn verify"; return false; }
                 } else {
                     A& a = attn_[sl];
-                    if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state"; return false; }
+                    if (ke_) {
+                        uint8_t* pl[4];
+                        for (int j = 0; j < np; ++j) pl[j] = ke_->pool(n_attn_seen * np + j);
+                        if (!attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st)) { err = "attn state"; return false; }
+                        ++n_attn_seen;
+                    } else if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state"; return false; }
                     a.w = attn_[il].w;
                     if (!attn_verify_assign(as_, take(attn_verify_bytes(as_)), a.vb)) { err = "attn verify"; return false; }
                 }
