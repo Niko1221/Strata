@@ -17,6 +17,8 @@
 #include "strata/q4lite/q4_file.hpp"
 
 #include <cstdint>
+#include <functional>
+#include <random>
 #include <memory>
 #include <string>
 #include <vector>
@@ -92,5 +94,31 @@ struct SpecSampling {
     bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
 };
 bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err);
+
+
+// The cycle as an object (CLI loops and --serve).  One per engine + drafter.  The caller prefills with Q4Engine::forward chunk by chunk and calls chunk() after each non-last chunk
+// (next_tok = the first token of the next chunk) and start() after the last one's forward, once the first token is known; the drafter's rows need the engine's streams of that
+// forward, so nothing else may run on the engine in between.  decode() then runs rounds: seq = the history INCLUDING the pending token (emitted, counted in `made`, not yet fed);
+// every produced token goes to seq, to `made` (up to `limit`) and to emit(); emit returning false ends the call (Stopped).  NeedPlain: there is no room for a window (or no window
+// graphs): the caller feeds seq.back() through Q4Engine::forward and goes on one token at a time.
+class SpecDecoder {
+public:
+    enum class DecodeEnd { Done, Stopped, Cancel, NeedPlain };
+    SpecDecoder(Q4Engine& e, Q4Mtp& m, int K);
+    bool force_host = false;               // the host-accept cycle even for greedy requests (tests)
+    void reset();                          // the engine was reset: the drafter starts empty
+    void resume_at(int start);             // a request resumes at position `start` of the resident state: keeps the drafter when it covers exactly that, else resets it
+    bool chunk(const int* ids, int n, int done, int next_tok, std::string& err);
+    bool start(const int* ids, int n, int done, int first_tok, std::string& err);
+    bool decode(std::vector<int>& seq, int& made, int limit, const SpecSampling& sp, std::mt19937_64& rng, const std::function<bool(int)>& emit,
+                const std::function<bool()>& cancelled, SpecStats* st, DecodeEnd& end, std::string& err);
+    int drafter_pos() const { return mtp_pos_; }
+private:
+    Q4Engine& eng_;
+    Q4Mtp& mtp_;
+    int K_;
+    int dr_[4] = {0, 0, 0, 0};
+    int mtp_pos_ = 0;
+};
 
 }  // namespace strata::q4lite

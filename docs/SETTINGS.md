@@ -490,7 +490,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (195)
+## Switches that go back to earlier behaviour (196)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -653,6 +653,7 @@ version made it the default.
 | `STRATA_Q4_GRAPH` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_Q4_HIP_NO_CHUNK` | on / off | AMD | - | - |
 | `STRATA_Q4_NOFUSE` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_Q4_NO_CHUNK` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_Q4_NO_PACK` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_Q4_ONE_STREAM` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_Q4_TC_MIN_N` | number | NVIDIA and AMD | - | - |
