@@ -1447,9 +1447,17 @@ class Strata:
         except OSError:
             return False
 
+    def prepared_by_strata(self, p: Path) -> bool:
+        """A file an install made (the model view for the engine, the expert table): it lies in Strata's own `prepared/<build>` folder (models/<family>/prepared/<quant>/)."""
+        try:
+            return p.parent.parent.name == "prepared" and self.allowed(p)
+        except (OSError, ValueError):
+            return False
+
     def removal_plan(self, config: Path) -> dict:
         """What deleting this model removes and what it keeps. A file or folder another installed model's config still names
         (the shared MTP draft, a shared PLE shard) is kept; so is anything outside Strata's own folders."""
+        from strata_control import provenance
         cfg = self.read_config(config)
         files, dirs = self.model_paths(cfg)
         files = self.shards_of(cfg, files)
@@ -1477,22 +1485,27 @@ class Strata:
             if custom and (not is_dir or not self.made_by_strata(p, True)):
                 # a custom build is removed from Strata's list, never from the disk: its model files (and the Engram / picture files an official install may share) stay
                 keep.append({"path": str(p), "reason": "your own model file: it stays where it is"})
+            elif not is_dir and provenance.is_user(p):
+                keep.append({"path": str(p), "reason": provenance.why_kept(p)})        # the person pointed Strata at it: never deleted, wherever it lies
             elif not self.allowed(p) and not self.made_by_strata(p, is_dir):
                 keep.append({"path": str(p), "reason": "outside Strata's folders"})
             elif shared(p, is_dir):
                 keep.append({"path": str(p), "reason": "another installed model still uses it"})
+            elif not is_dir and not (provenance.why_deletable(p, finish_mark=self.made_by_strata(p, False)) or self.prepared_by_strata(p)):
+                keep.append({"path": str(p), "reason": provenance.why_kept(p)})        # only files Strata downloaded (or made) are deleted
             else:
-                remove.append({"path": str(p), "kind": "folder" if is_dir else "file", "bytes": self.tree_bytes(p)})
+                why = "prepared by Strata" if is_dir else (provenance.why_deletable(p, finish_mark=self.made_by_strata(p, False)) or "prepared by Strata")
+                remove.append({"path": str(p), "kind": "folder" if is_dir else "file", "bytes": self.tree_bytes(p), "why": why})
                 if not is_dir:
                     for extra in (p.with_name(p.name + ".done"), p.with_name(p.name + ".part"),
                                   p.with_name(p.name + ".part.chunks")):
                         if extra.exists():
-                            remove.append({"path": str(extra), "kind": "file", "bytes": self.tree_bytes(extra)})
+                            remove.append({"path": str(extra), "kind": "file", "bytes": self.tree_bytes(extra), "why": "Strata's own bookkeeping for that file"})
         tag = config.stem[len("strata-"):]
         for extra in (config, config.with_name(config.name + ".bak"), config.with_name(f"strata-{tag}.log"),
                       self.root / f"run-{tag}.bat", self.root / f"run-{tag}.sh"):
             if extra.exists():
-                remove.append({"path": str(extra), "kind": "file", "bytes": self.tree_bytes(extra)})
+                remove.append({"path": str(extra), "kind": "file", "bytes": self.tree_bytes(extra), "why": "this model's settings"})
         total = sum(x["bytes"] for x in remove)
         return {"model": tag, "remove": remove, "keep": keep, "bytes": total, "gb": round(total / 1e9, 2)}
 
@@ -2860,6 +2873,19 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
                         "Read-only.",
          "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
          "annotations": ro},
+        {"name": "strata_scan", "title": "Scan my model files",
+         "description": "Say what the model files in a folder (or one .gguf / .strata file) the user already has are: the model build(s), the role of each file "
+                        "(model, per-layer embeddings (PLE), draft layer, picture reader), whether each is the published file (verified by size, optionally SHA-256), what is "
+                        "missing with its size and source, and the folder a download of the missing files would go to. Found by content, not by name. "
+                        "Read-only: nothing is moved, renamed, written or repaired. Use the result's `use` as gguf_dir of strata_install to run the files where they are.",
+         "inputSchema": {"type": "object", "additionalProperties": False, "required": ["path"], "properties": {
+             "path": {"type": "string", "maxLength": 520, "description": "an absolute folder with model files, or one .gguf / .strata file"},
+             "verify": {"type": "string", "enum": ["none", "size", "sha"], "description": "size (default) matches the exact size; sha also checks the SHA-256 (reads every file)"},
+             "dest": {"type": "string", "maxLength": 520, "description": "where missing files would be downloaded (default: the folder the files are in)"},
+             "pictures": {"type": "boolean", "description": "count the picture reader as missing (default true)"},
+             "draft": {"type": "boolean", "description": "count the draft layer as missing (default true)"},
+             "loop": {"type": "boolean", "description": "count the Loop adapter as missing (default false)"}}},
+         "annotations": ro},
         {"name": "strata_remove", "title": "Delete an installed model",
          "description": "Delete an installed model's own files (its model GGUFs, its pack folder, its run config) and nothing "
                         "another installed model still uses (a shared MTP draft or PLE file). Without confirm=true it only "
@@ -2937,6 +2963,12 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
              "gguf_dir": {"type": "string", "maxLength": 260,
                           "description": "a folder that already holds this model's GGUF files under their original names: setup "
                                          "checks them (size and SHA-256) and does not download them again"},
+             "gguf_files": {"type": "object", "additionalProperties": {"type": "string", "maxLength": 520},
+                            "description": "with gguf_dir (Qwen4 GGUF builds): files of the user's under names of their own, by role {shard1, shard2, mmproj, mtp: absolute path}, "
+                                           "as strata_scan found them by content; used where they are"},
+             "prepared_beside": {"type": "boolean",
+                                 "description": "with gguf_dir: write the prepared files (the model view for the engine, the expert table, the draft layer's runtime) next to the user's "
+                                                "files; default false: they go to one folder of Strata's own and the user's folder is not written to"},
              "confirm": {"type": "boolean", "description": "true = really start the install (after the user agreed "
                                                            "to the plan and the download size)"},
              "cancel": {"type": "boolean", "description": "true = stop the install in progress"}}},
@@ -3006,6 +3038,18 @@ class Tools:
             raise KeyError(name)
         args = check_schema(defs[name]["inputSchema"], args)
         return getattr(self, name)(**args)
+
+    # ---- strata_scan (strata_control/model_scan.py: read only)
+    def strata_scan(self, path, verify="size", dest=None, pictures=True, draft=True, loop=False) -> dict:
+        from strata_control import model_scan
+        p = Path(os.path.expandvars(path)).expanduser()
+        if not p.is_absolute() or ".." in p.parts:
+            raise ToolError("path must be an absolute folder or .gguf / .strata file")
+        result = model_scan.scan(p, verify=verify, dest=dest, wants={"vision": bool(pictures), "mtp": bool(draft), "loop": bool(loop)})
+        if not result.get("ok"):
+            raise ToolError(" ".join(result.get("problems") or ["nothing to scan"]))
+        found = ", ".join(b["title"] for b in result["builds"]) or "no model Strata knows"
+        return {"summary": f"{found}; your files are not changed.", "scan": result}
 
     # ---- strata_status
     def strata_status(self, port=None, hardware=True) -> dict:
@@ -3173,7 +3217,8 @@ class Tools:
 
     def strata_install(self, family=None, model=None, context=None, vision=None, kv=None, gpu=None, gpus=None,
                        backend=None, low_ram=None, port=None, data_dir=None, confirm=False, cancel=False,
-                       gguf_dir=None, drafter=None, mtp=None, custom_label=None, tier=None, ple=None, effort=None, loop=None) -> dict:
+                       gguf_dir=None, drafter=None, mtp=None, custom_label=None, tier=None, ple=None, effort=None, loop=None,
+                       gguf_files=None, prepared_beside=None) -> dict:
         s = self.s
         asked = time.monotonic()                         # when this call came in (before it waits for the lock)
         asked_seq = next(_INSTALL_SEQ)
@@ -3222,7 +3267,7 @@ class Tools:
                                 "fix the problem above and call strata_install again with confirm=true (finished "
                                 "steps are skipped)"}
             plan, args = self.install_plan(family, model, context, vision, kv, gpu, gpus, backend, low_ram, port,
-                                           data_dir, gguf_dir, drafter, mtp, custom_label, tier, ple, effort, loop)
+                                           data_dir, gguf_dir, drafter, mtp, custom_label, tier, ple, effort, loop, gguf_files, prepared_beside)
             tracked = s.tracked_server()
             if tracked and not tracked.get("ended"):
                 raise ToolError("Strata is running (started by strata_start): stop it first with strata_stop - setup "
@@ -3236,7 +3281,7 @@ class Tools:
                 raise ToolError(plan["disk_short"])
             return self.launch_install(plan, args)
 
-    def install_plan(self, family, model, context, vision, kv, gpu, gpus, backend, low_ram, port, data_dir, gguf_dir=None, drafter=None, mtp=None, custom_label=None, tier=None, ple=None, effort=None, loop=None):
+    def install_plan(self, family, model, context, vision, kv, gpu, gpus, backend, low_ram, port, data_dir, gguf_dir=None, drafter=None, mtp=None, custom_label=None, tier=None, ple=None, effort=None, loop=None, gguf_files=None, prepared_beside=None):
         s = self.s
         models, families, contexts, _src = s.tables()
         context_asked = context is not None
@@ -3390,6 +3435,15 @@ class Tools:
             if not local.is_absolute() or (not local.is_dir() and not is_model_file) or ".." in local.parts:
                 raise ToolError("gguf_dir must be an existing absolute folder or .gguf/.strata file")
             args += ["--gguf-dir", str(local)]
+            for role in ("shard1", "shard2", "mmproj", "mtp"):             # files strata_scan found by content, under names of the user's own
+                one = (gguf_files or {}).get(role)
+                if one:
+                    f = Path(os.path.expandvars(str(one))).expanduser()
+                    if not f.is_absolute() or ".." in f.parts or not f.is_file():
+                        raise ToolError(f"gguf_files.{role} must be an existing absolute file")
+                    args += ["--gguf-file", f"{role}={f}"]
+            if prepared_beside:
+                args += ["--prepared-beside-files"]
         run_id = None
         if custom_label is not None and gguf_dir and str(custom_label).strip():
             # the person's own files under a name of their own: setup writes a run config of its own (custom_models.py) and never the official one
@@ -3467,6 +3521,15 @@ class Tools:
 
     def launch_install(self, plan: dict, args: list) -> dict:
         s = self.s
+        try:                                              # the person's own files are recorded as theirs: they are never offered for deletion (strata_control/provenance.py)
+            from strata_control import provenance
+            for i, word in enumerate(args[:-1]):
+                if word == "--gguf-dir":
+                    provenance.record_user(args[i + 1], what="use model files I have")
+                elif word == "--gguf-file":
+                    provenance.record_user(args[i + 1].partition("=")[2], what="use model files I have")
+        except Exception:                                 # noqa: BLE001 - a ledger that cannot be written never stops an install
+            pass
         s.state_dir.mkdir(parents=True, exist_ok=True)
         job_id = f"{int(time.time())}-{os.getpid()}"
         log_path = s.state_dir / "setup.log"

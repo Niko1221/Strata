@@ -11739,13 +11739,37 @@ def qwen4_gguf_own_file(role: str, folder: Path, build: str | None = None) -> Pa
     return None
 
 
+def own_file_map(a) -> dict:
+    """`--gguf-file ROLE=PATH` (strata scan found the files by content): role -> the file, for the roles of a Qwen4 GGUF build.  A path that is not a file is ignored."""
+    out: dict = {}
+    for item in getattr(a, "gguf_file", None) or []:
+        role, _, raw = str(item).partition("=")
+        p = Path(os.path.expanduser(raw.strip()))
+        if role.strip() in ("shard1", "shard2", "mmproj", "mtp") and p.is_file():
+            out[role.strip()] = p
+            own_files_in(p)                                        # its finish mark is kept in Strata's marks/, never beside the file
+    return out
+
+
+def qwen4_prepared_folder(a, folder: Path, own: bool, data: Path, build: str | None) -> Path:
+    """Where the files an install of a GGUF build makes (the model view for the engine, the expert table, the draft layer's runtime) are written.  The person's own folder gets none of them
+    unless asked (`--prepared-beside-files`) or an earlier install already put the model view there (it is reused, not made twice); the default is ONE stable folder per build under Strata's
+    models folder.  A download into Strata's own folder keeps them beside the files, as always."""
+    if not own or getattr(a, "prepared_beside_files", False) or (folder / qwen4_family.gguf_trunk_view(build)).is_file():
+        return folder
+    return data / "models" / qwen4_family.FAMILY / "prepared" / qwen4_family._quant(build)
+
+
 def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = None) -> Path:
     """One file of a GGUF build in `folder` (its folder-less name: the MTP file lives under MTP/ in the repo, beside the shards here; shard 2 and the picture reader are the same file for every quant, so a
     second quant finds them already there).  A pinned size and hash are checked; a file with no pin yet is taken at any size, with one plain notice (nothing is verified by hash)."""
     name, size, sha = qwen4_family.gguf_files(build)[role]
     base = name.rsplit("/", 1)[-1]
     dst = folder / base
-    if own and not qwen4_gguf_have(a, dst, size):
+    mapped = own_file_map(a).get(role) if own else None        # strata scan found this file by its content: it may have any name
+    if mapped is not None:
+        dst, base = mapped, mapped.name
+    elif own and not qwen4_gguf_have(a, dst, size):
         alt = qwen4_gguf_own_file(role, folder, build)         # the person's own Unsloth folder keeps shard 2 under its own quant's name (#7881)
         if alt is not None:
             dst, base = alt, alt.name
@@ -11935,12 +11959,23 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         if not qwen4_gguf_have(a, p, files[r][1]):
             part = p.with_name(p.name + ".part")
             left += (qwen4_gguf_bytes(r, model) - (part.stat().st_size if part.is_file() else 0)) / 1e9
-    if mtp_mode != "off" and not (folder / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file():
-        left += (qwen4_fit.GGUF_MTP_FETCH_BYTES + qwen4_fit.GGUF_MTP_BYTES) / 1e9      # the draft layer is built at install: the fetched tensors (temporary) and the runtime
+    data0, _ = data_folder_for(a)
+    prep = qwen4_prepared_folder(a, folder, own, data0, model)       # the files the install makes: not in the person's own folder unless asked
+    rt_home = folder if (folder / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file() else prep
+    prep_need = 0.0                                                  # what lands in `prep` (a folder of Strata's own when the person's files stay untouched)
+    if mtp_mode != "off" and not (rt_home / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file():
+        prep_need += (qwen4_fit.GGUF_MTP_FETCH_BYTES + qwen4_fit.GGUF_MTP_BYTES) / 1e9      # the draft layer is built at install: the fetched tensors (temporary) and the runtime
     extra_gb = qwen4_fit.gguf_quant(model)["extra_gb"]
-    if not (folder / qwen4_family.gguf_trunk_view(model)).is_file():
-        left += extra_gb                                             # the trunk view (24.1 GB for UD-Q4_K_XL), the pack and the MTP runtime are written at install
-        say(f"  The install also writes about {extra_gb:.0f} GB of prepared files beside the download.")
+    if not (prep / qwen4_family.gguf_trunk_view(model)).is_file():
+        prep_need += extra_gb                                        # the trunk view (24.1 GB for UD-Q4_K_XL), the pack and the MTP runtime are written at install
+        say(f"  The install also writes about {extra_gb:.0f} GB of prepared files to {prep}" + (" (not in your folder)." if prep != folder else " beside the download."))
+    if prep != folder and prep_need:
+        nearest = next((p for p in (prep, *prep.parents) if p.exists()), None)      # the first folder of that path that is there: the same drive
+        pfree = free_gb(nearest) if nearest is not None else None
+        if pfree is not None and pfree < prep_need:
+            fail(f"not enough free disk space for the prepared files in {prep}: need ~{prep_need:.0f} GB, {pfree:.0f} GB free", "use --prepared-beside-files to write them next to your files, or free some space")
+    else:
+        left += prep_need
     free = free_gb(folder) if folder.exists() or folder.parent.exists() else None
     if left and free is not None and free < left:
         fail(f"not enough free disk space in {folder}: need ~{left:.0f} GB, {free:.0f} GB free", ("use --data-dir on a bigger drive (strata launch --data-dir)" if CONTROL else "use --models-dir on a bigger drive"))
@@ -11972,7 +12007,10 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     step(6, "preparing the model for Strata")
     data, _ = data_folder_for(a)
     pack = data / "packs" / tag.lower()
-    trunk = qwen4_gguf_prepare(folder, shard1, pack, model)
+    if prep != folder:
+        prep.mkdir(parents=True, exist_ok=True)                  # ONE stable folder per build under Strata's models folder (not a new one per attempt)
+        ok(f"prepared files go to {prep} (your folder is not written to)")
+    trunk = qwen4_gguf_prepare(prep, shard1, pack, model)
     ok(f"model prepared: {trunk}")
     tokdir = pack / "tokenizer"
     if not (tokdir / "vocab.json").is_file():
@@ -11982,12 +12020,12 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     step(7, "writing the start script")
     loop_path = qwen4_optional(a, qwen4_family.LOOP_FILE, folder, own, trunk, [data / "models" / qwen4_family.FAMILY], "Loop") if loop_on else None
     ok(f"Loop: on ({loop_path.name}). {qwen4_family.LOOP_WORDS}" if loop_path is not None else f"Loop: off. {qwen4_family.LOOP_WORDS} (--loop on turns it on)")
-    mtp_rt = qwen4_gguf_mtp_rt(folder) if mtp_mode != "off" else None
+    mtp_rt = qwen4_gguf_mtp_rt(rt_home) if mtp_mode != "off" else None
     ok(f"MTP: {'on' if mtp_mode == 'on' else 'auto (the engine decides at start whether it pays here)'} ({mtp_rt.name})" if mtp_rt is not None else "MTP: off")
     if mtp_rt is not None and qwen4_family.loop_drops_mtp(model, backend, loop_path):
         say("  " + qwen4_family.LOOP_MTP_NOTE + " Turn Loop off to get it back.")
     ok("pictures: " + (f"on ({mmproj.name})" if mmproj is not None else "off"))
-    profile = folder / qwen4_family.GGUF_PROFILE_FILE                   # the uniform expert profile the engine wants beside the pack (81,944 B)
+    profile = (folder if (folder / qwen4_family.GGUF_PROFILE_FILE).is_file() else prep) / qwen4_family.GGUF_PROFILE_FILE     # the uniform expert profile the engine wants beside the pack (81,944 B)
     if not profile.is_file():
         qwen4_family.write_uniform_profile(profile)
     reader = Path(eng) / VEXE
@@ -12001,6 +12039,11 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
            qwen4_family.EFFORT_CONFIG_KEY: effort, "thinking": "off" if effort == "off" else "on"}
     if backend != "cuda":
         cfg["backend"] = backend
+    if own:                                                            # the person's own folder: remembered, so a later load or a setting change uses the same files again (the model view is in Strata's folder now)
+        cfg["own_gguf_dir"] = str(folder)
+        mapped_files = own_file_map(a)
+        if mapped_files:
+            cfg["own_gguf_files"] = {r: str(p) for r, p in mapped_files.items()}
     if loop_path is not None:
         cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
         cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)
@@ -14094,6 +14137,12 @@ def main() -> int:
                          "or the release's (as `strata update --feed`; a folder is a local test feed)")
     ap.add_argument("--gguf-dir", help="use GGUF files you already have (a folder with every shard: "
                                        "<name>-00001-of-0000N.gguf ... -0000N-of-0000N.gguf)")
+    ap.add_argument("--gguf-file", action="append", metavar="ROLE=PATH",
+                    help="with --gguf-dir (Qwen4 GGUF builds): a file of yours under a name of its own, by role (shard1, shard2, mmproj, mtp): "
+                         "`strata scan` finds them by content and passes them. Used where it is: never copied, renamed or changed")
+    ap.add_argument("--prepared-beside-files", action="store_true",
+                    help="with --gguf-dir (Qwen4 GGUF builds): write the prepared files (the model view for the engine, the expert table, the draft layer's "
+                         "runtime) next to your files; the default is Strata's own folder, so nothing is added to yours")
     ap.add_argument("--custom-label", metavar="NAME", help="with --gguf-dir: your own model files (a fine-tune, a merge, another maker's "
                                                           "quantization) of a model Strata runs, under a name of your choice: they get their own settings "
                                                           "file and the official install of that model is left alone")

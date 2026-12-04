@@ -1,0 +1,611 @@
+"""Scan the model files a person already has: what they are, whether they are the published files, what is missing and where it would go.
+
+Given a folder or one file, `scan()` says by CONTENT which model build(s) it holds: it reads each file's header (GGUF metadata and tensor names, the
+.strata manifest) and matches the exact size, and with `verify="sha"` the SHA-256, against the pinned tables (strata_control/qwen4_family.py,
+hy4_gguf / ling32_family / inkling_family, and setup.py's OWN_PATH_FAMILIES and REPO_PINS). A renamed file is still found. Companion files (the PLE
+table, the MTP / draft layer, the picture reader, the Loop adapter) are told apart by role and are never taken for the model.
+
+THE RULE: this module never moves, renames, writes, repairs or deletes a user's file. A SHA mismatch is reported and the file is left as it is. It
+writes only its own cache (the hashes it computed, in Strata's state folder, keyed by path + size + modification time).
+
+The answer (all plain JSON, schema_version 1):
+  files   every model-like file found: name, path, bytes, role, family, build, format, verified ("yes" | "size" | "not_pinned" | "mismatch"), note
+  builds  one row per build that has its model file here: family, model, state ("complete" | "partial"), can_start, the files, `missing` (what is
+          needed and not here: name, bytes, role, source, to), `optional_missing`, download_gb, `prepared` (derived files an install would write)
+  write_to  the folder a download of the missing files would go to (the folder the person's own files are in, unless `dest` says another)
+  writes_nothing  true: nothing in the person's folder was changed
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+import struct
+import sys
+import time
+from pathlib import Path
+from typing import Callable
+
+SCHEMA = 1
+EXTENSIONS = (".gguf", ".strata", ".safetensors")
+MAX_FILES = 5000
+SHARD = re.compile(r"^(?P<base>.+)-(?P<no>\d{5})-of-(?P<count>\d{5})\.gguf$", re.I)
+KNOWN_ARCHS = {"qwen4exp", "qwen35moe", "hy_v4_flash", "inkling2", "inkling2_loop", "qwen3vl_moe", "qwen3moe", "bailing_moe_v3"}
+PLE_TENSOR = re.compile(r"per_layer_token_embd|ple_embd|ngram", re.I)
+MTP_TENSOR = re.compile(r"(^|\.)mtp\.|nextn|eh_proj", re.I)
+
+ROLE_WORDS = {"model": "model", "shard1": "model, part 1", "shard2": "per-layer embeddings (PLE), part 2", "ple": "per-layer embeddings (PLE)", "mtp": "draft layer (MTP)",
+              "mmproj": "picture reader", "vision": "picture reader", "loop": "Loop adapter", "other": "other file"}
+
+
+# ------------------------------------------------------------------------------------------------ headers (bounded, read only)
+def _read_gguf(path: Path) -> dict:
+    """The identity of one GGUF file from its header: architecture, name, file type, split index and count, tensor count and the interesting tensor
+    names. Only the header is read (never the weights); bounded like gguf_preflight."""
+    from strata_control.gguf_preflight import _Reader, MAX_METADATA_KEYS, MAX_TENSORS
+    with open(path, "rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        r = _Reader(stream, size)
+        if r.take(4) != b"GGUF":
+            raise ValueError("not a GGUF file")
+        version, tensors, keys = r.u32(), r.u64(), r.u64()
+        if version not in (2, 3):
+            raise ValueError("an unknown GGUF version")
+        if tensors > MAX_TENSORS or keys > MAX_METADATA_KEYS:
+            raise ValueError("a GGUF header that is too large to read")
+        want_str = {"general.architecture", "general.name", "general.basename", "clip.projector_type"}
+        want_int = {"general.file_type", "split.no", "split.count", "split.tensors.count"}
+        sizes = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 10: "<Q", 11: "<q"}
+        meta: dict = {}
+        for _ in range(keys):
+            key = r.string(capture=True)
+            kind = r.u32()
+            if kind == 8:
+                value = r.string(capture=key in want_str)
+                if key in want_str:
+                    meta[key] = value
+            elif kind in sizes and key in want_int:
+                n = struct.calcsize(sizes[kind])
+                meta[key] = struct.unpack(sizes[kind], r.take(n))[0]
+            else:
+                r.value(kind)
+        names: list[str] = []
+        for i in range(tensors):
+            name = r.string(capture=True) or ""
+            dims = r.u32()
+            r.skip(8 * dims + 4 + 8)
+            if i < 6 or PLE_TENSOR.search(name) or MTP_TENSOR.search(name):
+                if len(names) < 40:
+                    names.append(name)
+    arch = meta.get("general.architecture")
+    return {"format": "gguf", "version": version, "arch": arch, "name": meta.get("general.name") or meta.get("general.basename"),
+            "file_type": meta.get("general.file_type"), "split_no": meta.get("split.no"), "split_count": meta.get("split.count"),
+            "projector": meta.get("clip.projector_type"), "tensors": int(tensors), "tensor_names": names}
+
+
+def _read_strata(path: Path) -> dict:
+    """A .strata file's identity: its manifest says the family when it can be read here (no weights are read)."""
+    with open(path, "rb") as stream:
+        if stream.read(6) != b"STRATA":
+            raise ValueError("not a .strata file")
+    out: dict = {"format": "strata", "manifest": False}
+    try:
+        from strata_control import strata_manifest
+        manifest = strata_manifest.read_manifest(path)
+        out["manifest"] = True
+        out["arch"] = manifest.get("arch")
+        out["family"] = strata_manifest.family_of_manifest(manifest)
+    except Exception:                                     # noqa: BLE001 - a manifest that cannot be read here: size and name decide
+        pass
+    return out
+
+
+def _read_safetensors(path: Path) -> dict:
+    with open(path, "rb") as stream:
+        n = struct.unpack("<Q", stream.read(8))[0]
+        if not 2 <= n <= 64 * 1024 * 1024:
+            raise ValueError("not a safetensors file")
+        head = json.loads(stream.read(n).decode("utf-8"))
+    meta = head.get("__metadata__") if isinstance(head, dict) else None
+    return {"format": "safetensors", "format_tag": (meta or {}).get("format") if isinstance(meta, dict) else None}
+
+
+def identity(path: Path) -> dict:
+    """What the file says about itself (read only). {"error": text} when it cannot be read as the kind its extension claims."""
+    low = path.name.lower()
+    try:
+        if low.endswith(".gguf"):
+            return _read_gguf(path)
+        if low.endswith(".strata"):
+            return _read_strata(path)
+        return _read_safetensors(path)
+    except (OSError, ValueError, struct.error, UnicodeError, json.JSONDecodeError) as exc:
+        return {"format": low.rsplit(".", 1)[-1], "error": str(exc) or exc.__class__.__name__}
+    except Exception as exc:                              # noqa: BLE001 - ProfileError of the bounded reader and the like
+        return {"format": low.rsplit(".", 1)[-1], "error": str(exc) or exc.__class__.__name__}
+
+
+def role_from_content(ident: dict, name: str) -> str:
+    """The role of a file by what is in it (the name only breaks a tie): a picture reader has the clip architecture, a PLE table is a file of one
+    per-layer-embedding tensor, a draft layer has MTP tensors, a model has a model architecture."""
+    low = name.lower()
+    fmt = ident.get("format")
+    if ident.get("error"):
+        return "other"
+    if fmt == "safetensors":
+        return "loop" if "loop" in low else "other"
+    if fmt == "gguf":
+        arch = (ident.get("arch") or "").lower()
+        names = ident.get("tensor_names") or []
+        if arch == "clip" or ident.get("projector") or low.startswith("mmproj"):
+            return "mmproj"
+        if ident.get("tensors", 0) <= 3 and names and all(PLE_TENSOR.search(n) for n in names):
+            return "ple"
+        if ident.get("tensors", 0) and ident.get("tensors", 0) <= 64 and any(MTP_TENSOR.search(n) for n in names) or arch.endswith("mtp") or low.startswith("mtp"):
+            return "mtp"
+        if arch in KNOWN_ARCHS or ident.get("tensors", 0) == 0 or ident.get("split_count"):
+            return "model"
+        if "ple" in re.split(r"[-_.]", low) and ident.get("tensors", 0) <= 3:
+            return "ple"
+        return "model" if arch else "other"
+    if fmt == "strata":
+        if "vision" in low:
+            return "vision"
+        if re.search(r"(^|[-_.])mtp([-_.]|$)", low):
+            return "mtp"
+        return "model"
+    return "other"
+
+
+# ------------------------------------------------------------------------------------------------ the pinned tables
+def _load_setup():
+    """setup.py as a module (its tables only: nothing of its install path runs), or None."""
+    cached = getattr(_load_setup, "_mod", False)
+    if cached is not False:
+        return cached
+    mod = None
+    try:
+        import importlib.util
+        root = Path(__file__).resolve().parents[1]
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        spec = importlib.util.spec_from_file_location("strata_setup_for_scan", root / "setup.py")
+        loaded = importlib.util.module_from_spec(spec)
+        real = sys.stdout
+        sys.stdout = sys.stderr
+        try:
+            spec.loader.exec_module(loaded)
+        finally:
+            sys.stdout = real
+        mod = loaded if hasattr(loaded, "REPO_PINS") else None
+    except Exception:                                     # noqa: BLE001 - the family tables below still work
+        mod = None
+    _load_setup._mod = mod
+    return mod
+
+
+def _repo_of(url) -> str:
+    """The owner/repository part of a model download address (the host is not named here: only setup.py opens model hosts)."""
+    m = re.search(r"/([^/]+/[^/]+)/resolve/", str(url or ""))
+    return m.group(1) if m else ""
+
+
+def _pin(name, size, sha, family, model, role, optional=False, source="", group=""):
+    return {"name": name, "size": int(size) if size else None, "sha": sha, "family": family, "model": model, "role": role, "optional": optional,
+            "source": source, "group": group}
+
+
+def build_sets(setup=None) -> list[dict]:
+    """Every build Strata publishes (or knows files for) as a set of slots: {family, model, title, slots: [{role, pins, optional}]}. A slot is
+    filled by a file that matches one of its pins; `any_of` slots (the PLE table: Q4 or Q8) take any of their pins."""
+    sets: list[dict] = []
+    try:
+        from strata_control import qwen4_family as q4
+        fam = q4.FAMILY
+        for build in q4.BUILDS:
+            pins = lambda n, role, opt=False: _pin(n, q4.FILES[n][0], q4.FILES[n][1], fam, build, role, opt, "Strata Qwen4-35B-A3B files")
+            sets.append({"family": fam, "model": build, "title": f"Qwen4-35B-A3B {build}", "slots": [
+                {"role": "model", "pins": [pins(q4.MODEL_FILES[build], "model")], "optional": False},
+                {"role": "ple", "pins": [pins(q4.PLE_FILES[k], "ple") for k in q4.PLE_KINDS], "optional": False},
+                {"role": "vision", "pins": [pins(q4.VISION_FILE, "vision", True)], "optional": True},
+                {"role": "mtp", "pins": [pins(q4.MTP_FILE, "mtp", True)], "optional": True},
+                {"role": "loop", "pins": [pins(q4.LOOP_FILE, "loop", True)], "optional": True}],
+                "prepared": []})
+        for build in q4.GGUF_BUILDS:
+            files = q4.gguf_files(build)
+            src = f"Hugging Face {q4.GGUF_REPO}"
+            def gp(role, opt=False, _f=files, _b=build, _s=src):
+                n, size, sha = _f[role]
+                return _pin(n, size, sha, fam, _b, role, opt, _s)
+            quant = q4.GGUF_QUANTS[build]
+            sets.append({"family": fam, "model": build, "title": f"Qwen4-35B-A3B {build}", "slots": [
+                {"role": "shard1", "pins": [gp("shard1")], "optional": False},
+                {"role": "shard2", "pins": [gp("shard2")], "optional": False},
+                {"role": "mmproj", "pins": [gp("mmproj", True)], "optional": True},
+                {"role": "mtp", "pins": [gp("mtp", True)], "optional": True, "built": True}],
+                "prepared": [{"what": "model view for the engine", "name": q4.gguf_trunk_view(build), "bytes": int(quant.get("trunk_view") or 0)},
+                             {"what": "expert table", "name": q4.GGUF_PROFILE_FILE, "bytes": 81_944}]})
+    except Exception:                                     # noqa: BLE001
+        pass
+    for modname, fam_attr in (("hy4_gguf", "FAMILY"), ("ling32_family", "FAMILY"), ("inkling_family", "FAMILY")):
+        try:
+            mod = __import__(f"strata_control.{modname}", fromlist=["x"])
+            fam = getattr(mod, fam_attr, None) or modname
+            if modname == "hy4_gguf":
+                from strata_control import hy4_family
+                fam = hy4_family.FAMILY
+                builds = list(mod.BUILDS)
+                names_of = lambda b: mod.files_of(b, True)
+            elif modname == "ling32_family":
+                builds = [mod.BUILD]
+                names_of = lambda b: mod.files_of(b)
+            else:
+                builds = [b for b in mod.BUILD_ABOUT if mod.is_offered(b)] or list(mod.BUILD_ABOUT)
+                names_of = lambda b: mod.files_of(b, True)
+            for b in builds:
+                slots = []
+                for n in names_of(b):
+                    size = mod.size_of(n)
+                    low = n.lower()
+                    role = "vision" if ("vision" in low or "mmproj" in low) else "mtp" if re.search(r"[-_.]mtp[-_.]", low) else "model"
+                    slots.append({"role": role, "optional": role != "model",
+                                  "pins": [_pin(n, size, mod.sha256_of(n), fam, b, role, role != "model", "Strata files")]})
+                if slots:
+                    sets.append({"family": fam, "model": b, "title": f"{fam} {b}", "slots": slots, "prepared": []})
+        except Exception:                                 # noqa: BLE001
+            continue
+    setup = setup if setup is not None else _load_setup()
+    own = getattr(setup, "OWN_PATH_FAMILIES", None) or {}
+    for key, d in own.items():
+        try:
+            table = d.get("sha256") or {}
+            for q in (d.get("models") or {}):
+                name = d["file"].format(q=q)
+                if name not in table:
+                    continue
+                slots = [{"role": "model", "optional": False, "pins": [_pin(name, table[name][0], table[name][1], key, q, "model", False, "Hugging Face " + _repo_of(d.get("hf")))]}]
+                if d.get("mmproj") in table:
+                    m = d["mmproj"]
+                    slots.append({"role": "mmproj", "optional": True, "pins": [_pin(m, table[m][0], table[m][1], key, q, "mmproj", True, "Hugging Face")]})
+                sets.append({"family": key, "model": q, "title": f"{d.get('title', key)} {q}", "slots": slots, "prepared": []})
+        except Exception:                                 # noqa: BLE001
+            continue
+    return sets
+
+
+def _generic_pins(setup) -> list[dict]:
+    """Single files that setup pins by repository (Flash-Next's shards, the picture readers): used to name a split set whose own build row is not above."""
+    out = []
+    for repo, files in (getattr(setup, "REPO_PINS", None) or {}).items():
+        for name, pin in files.items():
+            try:
+                out.append(_pin(name, pin[0], pin[1], repo, None, "mmproj" if name.lower().startswith("mmproj") else "model", False, "Hugging Face " + repo))
+            except (TypeError, IndexError):
+                continue
+    return out
+
+
+class Registry:
+    def __init__(self, setup=None):
+        self.sets = build_sets(setup)
+        self.pins: list[dict] = [p for s in self.sets for sl in s["slots"] for p in sl["pins"]]
+        self.generic = _generic_pins(setup if setup is not None else _load_setup())
+        self.by_size: dict[int, list[dict]] = {}
+        self.by_name: dict[str, list[dict]] = {}
+        for p in self.pins + self.generic:
+            if p["size"]:
+                self.by_size.setdefault(p["size"], []).append(p)
+            self.by_name.setdefault(p["name"].lower(), []).append(p)
+
+    def match(self, name: str, size: int, role_hint: str) -> tuple[dict | None, str]:
+        """(the pin a file is, how it was found). By exact size first (a file that was renamed is still its pin), the name breaks ties; a file with
+        the name of a pin but another size is that pin's file with a wrong size ("mismatch")."""
+        cands = self.by_size.get(size) or []
+        if cands:
+            same = [p for p in cands if p["name"].lower() == name.lower()]
+            if same:
+                return same[0], "name+size"
+            fitting = [p for p in cands if p["role"] == role_hint or (role_hint == "model" and p["role"] in ("model", "shard1"))]
+            return (fitting or cands)[0], "size+header"
+        named = self.by_name.get(name.lower())
+        if named:
+            return named[0], "name_only"
+        return None, ""
+
+
+# ------------------------------------------------------------------------------------------------ hashing and the cache of results
+def state_folder() -> Path:
+    from strata_control import paths
+    return paths.state_base() / "scan"
+
+
+def _key(path: Path, st) -> str:
+    return f"{os.path.normcase(os.path.abspath(path))}|{st.st_size}|{st.st_mtime_ns}"
+
+
+def _cache_read() -> dict:
+    try:
+        data = json.loads((state_folder() / "hashes.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _cache_write(cache: dict) -> None:
+    try:
+        from strata_control import atomic
+        folder = state_folder()
+        folder.mkdir(parents=True, exist_ok=True)
+        if len(cache) > 4000:
+            cache = dict(list(cache.items())[-2000:])
+        atomic.write_text(folder / "hashes.json", json.dumps(cache))
+    except OSError:
+        pass                                              # a cache that cannot be written only costs a re-hash
+
+
+def sha256_of(path: Path, progress: Callable[[int, int], None] | None = None, chunk: int = 8 << 20) -> str:
+    """SHA-256 of a file, read only. `progress(done, total)` about twice a second."""
+    h = hashlib.sha256()
+    total = path.stat().st_size
+    done = 0
+    last = 0.0
+    with open(path, "rb", buffering=0) as stream:
+        while True:
+            block = stream.read(chunk)
+            if not block:
+                break
+            h.update(block)
+            done += len(block)
+            now = time.monotonic()
+            if progress and now - last >= 0.5:
+                last = now
+                progress(done, total)
+    if progress:
+        progress(total, total)
+    return h.hexdigest()
+
+
+# ------------------------------------------------------------------------------------------------ finding the files
+def _list(folder: Path) -> list[Path]:
+    out: list[Path] = []
+    try:
+        with os.scandir(folder) as entries:
+            for e in entries:
+                low = e.name.lower()
+                if not low.endswith(EXTENSIONS) or low.endswith((".part", ".bad")):
+                    continue
+                try:
+                    if e.is_file() or e.is_symlink():
+                        out.append(Path(e.path))
+                except OSError:
+                    continue
+                if len(out) >= MAX_FILES:
+                    break
+    except OSError:
+        pass
+    return sorted(out, key=lambda p: p.name.lower())
+
+
+def _places(path: Path) -> tuple[Path, list[Path], list[Path]]:
+    """(folder, files in it, other folders with model files below it) for the path the person picked."""
+    if path.is_file():
+        return path.parent, _list(path.parent), []
+    files = _list(path)
+    if files:
+        return path, files, []
+    below: list[Path] = []
+    try:
+        from strata_control import models
+        below = [p for p in models._folders_with_models(path) if p != path]
+    except Exception:                                     # noqa: BLE001
+        pass
+    if len(below) == 1:
+        return below[0], _list(below[0]), []
+    return path, [], below
+
+
+# ------------------------------------------------------------------------------------------------ the scan
+def _gb(n: int | None) -> float:
+    return round((n or 0) / 1e9, 2)
+
+
+def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_progress: Callable[[dict], None] | None = None,
+         wants: dict | None = None, registry: Registry | None = None) -> dict:
+    """Scan `path` (a folder, or one file). verify: "none" (headers only), "size" (default: the size is matched to the pin; a hash an earlier scan
+    computed for the same file is used), "sha" (every matched file is hashed and compared; `on_progress` gets {"event": "verify", name, done_bytes,
+    total_bytes}). `dest`: where files that are missing would be downloaded (default: the folder the files are in). `wants`: {"vision": bool, "mtp":
+    bool, "loop": bool} for the optional files that count as missing (default: pictures and the draft layer, not Loop). Nothing is written."""
+    wants = {"vision": True, "mtp": True, "loop": False, **(wants or {})}
+    raw = Path(os.path.abspath(os.path.expanduser(str(path))))
+    result = {"schema_version": SCHEMA, "ok": True, "path": str(raw), "kind": "file" if raw.is_file() else "folder", "writes_nothing": True,
+              "files": [], "builds": [], "other": [], "problems": [], "choices": [], "write_to": None, "verify": verify}
+    if not raw.exists():
+        result.update(ok=False, problems=[f"This {'file' if raw.suffix else 'folder'} does not exist: {raw}"])
+        return result
+    folder, files, below = _places(raw)
+    result["folder"] = str(folder)
+    if not files:
+        if below:
+            result["choices"] = [str(p) for p in below[:40]]
+            result["problems"].append("This folder holds several folders with model files. Choose one of them.")
+        else:
+            result["ok"] = False
+            result["problems"].append(f"No model files (.gguf or .strata) in {folder}.")
+        return result
+    reg = registry or Registry(setup)
+    cache = _cache_read()
+    dirty = False
+    rows: list[dict] = []
+    for p in files:
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        ident = identity(p)
+        role = role_from_content(ident, p.name)
+        pin, how = reg.match(p.name, st.st_size, role)
+        row = {"name": p.name, "path": str(p), "bytes": st.st_size, "role": role, "format": ident.get("format"), "arch": ident.get("arch"),
+               "quant": ident.get("file_type"), "split": ({"no": ident["split_no"], "count": ident["split_count"]} if ident.get("split_count") else None),
+               "family": None, "build": None, "verified": "not_pinned", "matched_by": None, "note": "", "pinned_name": None}
+        if ident.get("error"):
+            row.update(role="other", note=f"Cannot be read as a {ident.get('format')} file ({ident['error']}).", verified="not_pinned")
+            result["problems"].append(f"{p.name}: cannot be read ({ident['error']}). The file is not changed.")
+        if pin is not None:
+            row.update(family=pin["family"], build=pin["model"] if pin["role"] in ("model", "shard1") else None, pinned_name=pin["name"], matched_by=how)
+            if ident.get("error") is None and pin["role"] not in ("model", "shard1") and row["role"] in ("model", "other"):
+                row["role"] = pin["role"]
+            elif ident.get("error") is None and pin["role"] in ("model", "shard1", "shard2") and row["role"] in ("other",):
+                row["role"] = pin["role"]
+            if st.st_size != pin["size"]:
+                row.update(verified="mismatch", note=f"{p.name} is {st.st_size:,} bytes; the published file is {pin['size']:,}. Your file is not changed.")
+            else:
+                key = _key(p, st)
+                kept = cache.get(key)
+                if verify == "sha" and pin["sha"]:
+                    if kept is None:
+                        kept = sha256_of(p, (lambda d, t, n=p.name: on_progress({"event": "verify", "name": n, "done_bytes": d, "total_bytes": t})) if on_progress else None)
+                        cache[key] = kept
+                        dirty = True
+                if kept is not None and pin["sha"]:
+                    if kept == pin["sha"]:
+                        row["verified"] = "yes"
+                    else:
+                        row.update(verified="mismatch", note=f"{p.name} is not the published file (its checksum differs). It may be another version or a fine-tune. Your file is not changed.")
+                elif pin["sha"] is None and verify != "none":
+                    row["verified"] = "size"
+                else:
+                    row["verified"] = "size" if verify != "none" else "not_pinned"
+        rows.append(row)
+    if dirty:
+        _cache_write(cache)
+    by_pin: dict[tuple, dict] = {}
+    for r in rows:
+        if r["pinned_name"]:
+            by_pin.setdefault((r["family"], r["pinned_name"].lower()), r)
+    write_to = Path(dest).expanduser() if dest else folder
+    result["write_to"] = str(write_to)
+    used: set[str] = set()
+    builds: list[dict] = []
+    for s in reg.sets:
+        slots_found = []
+        primary_found = False
+        for slot in s["slots"]:
+            hit = None
+            for pin in slot["pins"]:
+                r = by_pin.get((pin["family"], pin["name"].lower()))
+                if r is not None:
+                    hit = (pin, r)
+                    break
+            slots_found.append((slot, hit))
+            if hit and not slot["optional"] and slot["role"] in ("model", "shard1"):
+                primary_found = True
+        if not primary_found:
+            continue
+        if raw.is_file() and not any(h is not None and os.path.normcase(h[1]["path"]) == os.path.normcase(str(raw)) for _s, h in slots_found):
+            continue                                       # a picked file: only the builds that file belongs to
+        missing, optional_missing, have = [], [], []
+        for slot, hit in slots_found:
+            if hit:
+                have.append({"role": slot["role"], "name": hit[1]["name"], "path": hit[1]["path"], "bytes": hit[1]["bytes"], "verified": hit[1]["verified"]})
+                used.add(hit[1]["path"])
+                continue
+            pin = slot["pins"][0]
+            if slot.get("built"):
+                continue                                   # the draft layer of a GGUF build is built at install, not a file to download
+            entry = {"name": pin["name"], "bytes": pin["size"], "sha256": pin["sha"], "role": slot["role"], "source": pin["source"],
+                     "to": str(write_to / pin["name"]), "key": f"{pin['family']}|{s['model']}|{slot['role']}|{pin['name']}"}
+            if slot["optional"] and not wants.get({"vision": "vision", "mmproj": "vision", "mtp": "mtp", "loop": "loop"}.get(slot["role"], ""), False):
+                optional_missing.append({**entry, "optional": True})
+            else:
+                missing.append({**entry, "optional": slot["optional"]})
+        prepared = [{**x, "to": "Strata's folder for prepared files"} for x in s.get("prepared", [])]
+        builds.append({"family": s["family"], "model": s["model"], "title": s["title"], "state": "complete" if not missing else "partial",
+                       "can_start": not any(not m["optional"] for m in missing), "files": have, "missing": missing, "optional_missing": optional_missing,
+                       "download_gb": _gb(sum(m["bytes"] or 0 for m in missing)), "prepared": prepared})
+    for r in rows:
+        if r["path"] in used:
+            continue
+        if r["role"] in ("ple", "mtp", "mmproj", "vision", "loop"):
+            r["note"] = r["note"] or f"A {ROLE_WORDS.get(r['role'], r['role'])} file, not a model."
+        result["other"].append(r["path"])
+    generic = _generic_sets(rows, reg, write_to, used) if not builds else []
+    builds += generic
+    if not builds:
+        guess = _unpinned_models(rows)
+        builds += guess
+    result["files"] = rows
+    result["builds"] = builds
+    if not builds:
+        models_here = [r for r in rows if r["role"] == "model"]
+        if models_here:
+            result["problems"].append("Strata does not know this model, or its files are a different build than any Strata publishes. Check the file's source.")
+        else:
+            result["problems"].append("These are companion files (per-layer embeddings (PLE), draft layer or picture reader), not a model. Add the model file to the folder.")
+    for b in builds:
+        for f in b["files"]:
+            if f["verified"] == "mismatch":
+                result["problems"].append(f"{f['name']}: not the published file. Your file is not changed.")
+    result["use"] = _use(builds, folder)
+    return result
+
+
+def _generic_sets(rows: list[dict], reg: Registry, write_to: Path, used: set) -> list[dict]:
+    """Split GGUF sets Strata pins file by file (Flash-Next and the like): the set is the shards that share a base name; a shard that is not here is
+    listed with its pinned size when setup pins it."""
+    groups: dict[str, list[dict]] = {}
+    for r in rows:
+        m = SHARD.match(r["name"])
+        if m and r["role"] == "model":
+            groups.setdefault(f"{m.group('base')}|{int(m.group('count'))}", []).append(r)
+    out = []
+    for key, members in groups.items():
+        base, count = key.split("|")
+        count = int(count)
+        have_no = {int(SHARD.match(r["name"]).group("no")) for r in members}
+        pins = {p["name"].lower(): p for p in reg.generic}
+        missing = []
+        for i in range(1, count + 1):
+            if i in have_no:
+                continue
+            name = f"{base}-{i:05d}-of-{count:05d}.gguf"
+            pin = pins.get(name.lower())
+            missing.append({"name": name, "bytes": pin["size"] if pin else None, "role": "model", "optional": False,
+                            "source": pin["source"] if pin else "", "to": str(write_to / name), "key": f"generic|{name}"})
+        first = members[0]
+        out.append({"family": first.get("family") or "", "model": first.get("build") or base, "title": base, "state": "complete" if not missing else "partial",
+                    "can_start": not missing, "files": [{"role": "model", "name": r["name"], "path": r["path"], "bytes": r["bytes"], "verified": r["verified"]} for r in members],
+                    "missing": missing, "optional_missing": [], "download_gb": _gb(sum(m["bytes"] or 0 for m in missing)), "prepared": []})
+        used.update(r["path"] for r in members)
+    return out
+
+
+def _unpinned_models(rows: list[dict]) -> list[dict]:
+    """A model file Strata has no pin for (a fine-tune, another maker's quantization): the family it has the layout of, when Control's own checker can tell."""
+    out = []
+    models_here = [r for r in rows if r["role"] == "model" and r["format"] == "gguf"]
+    if not models_here:
+        return out
+    try:
+        from strata_control import models
+        plan = models.plan_import(models_here[0]["path"])
+        sel = plan.get("candidate_selection")
+        if sel and not plan.get("issues"):
+            out.append({"family": sel["family"], "model": sel["model"], "title": f"{sel.get('family_title') or sel['family']} {sel['model']}", "state": "complete",
+                        "can_start": True, "custom": True,
+                        "files": [{"role": "model", "name": r["name"], "path": r["path"], "bytes": r["bytes"], "verified": "not_pinned"} for r in models_here],
+                        "missing": [], "optional_missing": [], "download_gb": 0.0, "prepared": []})
+    except Exception:                                     # noqa: BLE001
+        pass
+    return out
+
+
+def _use(builds: list[dict], folder: Path) -> dict | None:
+    """What to hand to the install to use these files where they are: the first build that has everything it needs, else None."""
+    for b in builds:
+        if b["can_start"]:
+            files = {f["role"]: f["path"] for f in b["files"]}
+            return {"family": b["family"], "model": b["model"], "gguf_dir": str(folder), "files": files}
+    return None

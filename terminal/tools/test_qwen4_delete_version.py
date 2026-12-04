@@ -10,16 +10,18 @@ and a custom build still keeps every file of the person's.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(1, str(HERE.parent))
 import strata_mcp as mcp  # noqa: E402
-from strata_control import qwen4_family as F  # noqa: E402
+from strata_control import provenance, qwen4_family as F  # noqa: E402
 
 
 class DeleteVersion(unittest.TestCase):
@@ -29,10 +31,16 @@ class DeleteVersion(unittest.TestCase):
         self.root = Path(self.tmp.name) / "strata"
         self.models = self.root / "models" / "qwen4-35b-a3b"
         self.models.mkdir(parents=True)
+        state = Path(self.tmp.name) / "state"                      # the provenance ledger (strata_control/provenance.py) lives in the state folder
+        env = mock.patch.dict(os.environ, {"LOCALAPPDATA": str(state), "XDG_STATE_HOME": str(state)})
+        env.start()
+        self.addCleanup(env.stop)
 
     def file(self, name: str, size: int = 10) -> Path:
+        """A model file Strata downloaded: only such files are deleted, so it is in the ledger the download service and setup keep."""
         p = self.models / name
         p.write_bytes(b"x" * size)
+        provenance.record_download(p, what="test")
         return p
 
     def strata_config(self, tag: str, model: Path, ple: Path, mtp: Path, loop: Path, vision: Path, **extra) -> Path:
