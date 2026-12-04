@@ -10,7 +10,7 @@ import { build } from 'esbuild';
 import {
   QWEN4_ARCH, QWEN4_FAMILY, QWEN4_COMPONENT, QWEN4_MODELS, QWEN4_EFFORTS, QWEN4_DEFAULT_EFFORT, QWEN4_EFFORT_MENU, QWEN4_LOOP_FLAGS, QWEN4_LOOP_KEY, QWEN4_LOOP_FILE, QWEN4_LOOP_STEPS, QWEN4_READY_S,
   isQwen4, isQwen4Family, isQwen4Instance, qwen4VisionShard, withoutQwen4Vision, qwen4EffortWord, qwen4EffortChoice, qwen4MtpChoice, qwen4MtpPatch, qwen4LoopChoice, qwen4LoopArgs,
-  withoutQwen4Loop, qwen4WithLoop, QWEN4_LOOP_ENGINE_READY, QWEN4_LOOP_COMING_LABEL, qwen4ModelArg, QWEN4_GGUF_BUILD, QWEN4_GGUF_TITLE, QWEN4_ALL_BUILDS, isQwen4GgufBuild,
+  withoutQwen4Loop, qwen4WithLoop, qwen4LoopCoda, QWEN4_LOOP_ENGINE_READY, QWEN4_LOOP_COMING_LABEL, qwen4ModelArg, QWEN4_GGUF_BUILD, QWEN4_GGUF_TITLE, QWEN4_ALL_BUILDS, isQwen4GgufBuild,
 } from '../server/qwen4.mjs';
 import { isLing32, ling32EffortWord } from '../server/ling32.mjs';
 import { isNativeStrata, isNativeStrataFamily, nativeStrataVisionShard, withoutNativeStrataVision } from '../server/native-strata.mjs';
@@ -79,6 +79,9 @@ test('the Python side and the screens agree: builds, fit table, effort levels, L
   assert.equal(/LOOP_STEPS = (\d+)/.exec(family)[1], String(QWEN4_LOOP_STEPS));
   assert.equal(/ENGINE_FILE_FLAGS = \{[^}]*"loop": "([^"]+)"/.exec(family)[1], QWEN4_LOOP_FLAGS.file);
   assert.equal(/ENGINE_LOOP_STEPS_FLAG = "([^"]+)"/.exec(family)[1], QWEN4_LOOP_FLAGS.steps);
+  assert.equal(/ENGINE_LOOP_CODA_FLAG = "([^"]+)"/.exec(family)[1], QWEN4_LOOP_FLAGS.coda);
+  assert.equal(/ENGINE_LOOP_DIRECT_FLAG = "([^"]+)"/.exec(family)[1], QWEN4_LOOP_FLAGS.direct);
+  assert.deepEqual(Object.values(QWEN4_LOOP_FLAGS), ['--loop-adapter', '--loop-passes', '--loop-coda', '--loop-direct-t1']);
   assert.equal(/MTP_CONFIG_KEY = "(\w+)"/.exec(family)[1], 'qwen4_mtp');
   assert.equal(/MTP_MODE_KEY = "(\w+)"/.exec(family)[1], 'qwen4_mtp_mode');
   assert.equal(/GGUF_BUILD = "([\w-]+)"/.exec(family)[1], QWEN4_GGUF_BUILD, 'the fourth build');
@@ -227,10 +230,15 @@ test('Loop (2 steps) is off by default and is the key plus the two flags, or nei
   const on = qwen4WithLoop(q4Cfg, 'on', '/m/Qwen4-35B-A3B-Loop.safetensors', true);       // the engine supports Loop: the switch's on behaviour
   assert.equal(on[QWEN4_LOOP_KEY], '/m/Qwen4-35B-A3B-Loop.safetensors');
   assert.equal(qwen4LoopChoice(on), 'on');
-  assert.deepEqual(on.args.slice(-4), ['--loop', '/m/Qwen4-35B-A3B-Loop.safetensors', '--loop-steps', '2'], 'the flag names are the one table');
-  assert.deepEqual(on.user_args, ['--loop', '/m/Qwen4-35B-A3B-Loop.safetensors', '--loop-steps', '2'], 'a later setup run keeps it');
-  assert.deepEqual(qwen4LoopArgs(['--ctx', '1'], '/x'), ['--ctx', '1', '--loop', '/x', '--loop-steps', '2']);
-  assert.deepEqual(qwen4LoopArgs(['--ctx', '1', '--loop', '/old', '--loop-steps', '4'], '/x'), ['--ctx', '1', '--loop', '/x', '--loop-steps', '2'], 'never twice');
+  assert.deepEqual(on.args.slice(-6), ['--loop-adapter', '/m/Qwen4-35B-A3B-Loop.safetensors', '--loop-passes', '2', '--loop-coda', 'compact'], 'Q4-LOOP\'s flags, the Compact build: the compact coda');
+  assert.ok(on.args.includes('--loop-direct-t1'), 'the server\'s direct flag is there with Loop on');
+  assert.equal(on.args.filter(a => a === '--loop-direct-t1').length, 1);
+  assert.deepEqual(on.user_args, ['--loop-adapter', '/m/Qwen4-35B-A3B-Loop.safetensors', '--loop-passes', '2', '--loop-coda', 'compact'], 'a later setup run keeps it (the bare flag is only in args)');
+  assert.deepEqual(qwen4LoopArgs(['--ctx', '1'], '/x', '/m/Qwen4-35B-A3B-Compact.strata'), ['--ctx', '1', '--loop-adapter', '/x', '--loop-passes', '2', '--loop-coda', 'compact', '--loop-direct-t1']);
+  assert.deepEqual(qwen4LoopArgs(['--ctx', '1', '--loop-adapter', '/old', '--loop-passes', '4', '--loop-coda', 'compact', '--loop-direct-t1'], '/x', '/m/Qwen4-35B-A3B-Ultra.strata'), ['--ctx', '1', '--loop-adapter', '/x', '--loop-passes', '2', '--loop-coda', 'universal', '--loop-direct-t1'], 'never twice; universal for every build but Compact');
+  for (const m of ['/m/Qwen4-35B-A3B-Balanced.strata', '/m/Qwen4-35B-A3B-Ultra.strata', '/m/trunk40.gguf', null]) assert.equal(qwen4LoopCoda(m), 'universal', String(m));
+  assert.equal(qwen4LoopCoda('C:\\m\\Qwen4-35B-A3B-Compact.strata'), 'compact');
+  assert.deepEqual(qwen4LoopArgs(['--ctx', '1'], null), ['--ctx', '1'], 'off passes nothing');
   const off = qwen4WithLoop(on, 'off', null);
   assert.equal(QWEN4_LOOP_KEY in off, false);
   assert.equal('user_args' in off, false);
@@ -330,7 +338,8 @@ test('the fourth build, Unsloth UD-Q4_K_XL, sits after the three, is never the r
   assert.deepEqual(withoutQwen4Vision(gguf.args), ['--native', '/m/trunk40.gguf', '--native-dense-gguf', '/m/trunk40.gguf', '--ple-gguf', '/m/shard2.gguf', '--mtp', '/m/mtp-rt', '--spec', '4']);
   assert.equal(qwen4ModelArg(gguf), '/m/trunk40.gguf');
   const on = qwen4WithLoop(gguf, 'on', '/m/Qwen4-35B-A3B-Loop.safetensors', true);
-  assert.deepEqual(on.args.slice(-4), ['--loop', '/m/Qwen4-35B-A3B-Loop.safetensors', '--loop-steps', '2'], 'Loop works like the other builds');
+  assert.deepEqual(on.args.slice(-6), ['--loop-adapter', '/m/Qwen4-35B-A3B-Loop.safetensors', '--loop-passes', '2', '--loop-coda', 'universal'], 'Loop works like the other builds: universal for the GGUF build');
+  assert.ok(on.args.includes('--loop-direct-t1'));
   assert.deepEqual(qwen4WithLoop(on, 'off', null).args, gguf.args);
   assert.equal(qwen4EffortChoice({ ...gguf, effort: 'low' }), 'low', 'Effort works like the other builds');
   assert.equal(qwen4MtpChoice(gguf), 'auto');
@@ -358,6 +367,12 @@ test('the fourth build, Unsloth UD-Q4_K_XL, sits after the three, is never the r
     assert.ok(typeof c.q424 === 'string' && c.q424.length > 30, `${l} q424`);
   }
   assert.equal(en.q423, 'Loop (2 steps) - coming soon');
+  for (const l of ['en', 'de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he']) {     // the real cost, in every language: about 40% fewer words per second, prompt reading about half as fast
+    const c = JSON.parse(readFileSync(join(dir, `gtui-${l}.json`), 'utf8'));
+    for (const k of ['q414', 'q415', 'q416']) assert.ok(/40/.test(c[k]), `${l} ${k} names the 40% cost`);
+  }
+  for (const k of ['q414', 'q415', 'q416']) assert.match(en[k], /Slower \(about 40% fewer words per second while writing, prompt reading about half as fast\), a little closer to the original model\./, k);
+  assert.ok(!/a bit more accurate/.test(JSON.stringify(en)), 'the old claim is gone');
 });
 
 test('Loop (2 steps) is "coming": one switch, the Python, the server and the screens agree, and on writes nothing', async () => {

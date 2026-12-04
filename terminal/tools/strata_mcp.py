@@ -2785,7 +2785,7 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
              "ple": {"type": "string", "enum": ["q4", "q8"],
                      "description": "Qwen4-35B-A3B only: the PLE table to download and use (q4 = 11.5 GB, the default; q8 = 21.8 GB, when the RAM holds it); omitted = what this computer holds"},
              "loop": {"type": "string", "enum": ["on", "off"],
-                      "description": "Qwen4-35B-A3B only: Loop (2 steps) thinks each word twice; slower, a bit more accurate; off by default (its small file is downloaded only when on)"},
+                      "description": "Qwen4-35B-A3B only: Loop (2 steps) thinks each word twice; slower (about 40% fewer words per second while writing), a little closer to the original model; off by default (its small file is downloaded only when on)"},
              "effort": {"type": "string", "enum": ["off", "low", "high", "xhigh"],
                         "description": "Qwen4-35B-A3B only: how much it thinks before it answers (default: off)"},
              "custom_label": {"type": "string", "maxLength": 80,
