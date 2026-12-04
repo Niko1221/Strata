@@ -254,8 +254,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 L::fwht128(I.sh_a, I.shr, N, c.I_shared, s);
                 L::gemv_sk(e.sh_down.p, e.sh_down.code, e.sh_down.rows, e.sh_down.cols, I.shr, false, N, I.sh_y, D, false, s);
                 L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s);   // BF16 tensors are plain (unrotated x)
+                sec("router_shared");
                 moe_routed(*m_, I.moe, opt.moe_tc_min_n, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, s);
-                sec("moe_route_shared");
+                sec("moe_routed");
                 gpu::moe_merge(I.ye, I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, s);
                 if (opt.capture) {
                     capture(il, "moe_y", I.y, D);
@@ -269,7 +270,6 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     cap_["L" + std::to_string(il) + ".route_w"] = std::move(rwv);
                 }
             }
-            if (sub == 1) sec("moe_experts");
             gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, s);
             capture(il, sub == 0 ? "h_attn" : "h_out", I.h, HD);
         }
