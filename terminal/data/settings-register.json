@@ -48437,6 +48437,42 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_HMMA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7951,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/NVIDIA_V100.md:39",
+    "docs/NVIDIA_V100.md:74"
+   ],
+   "first_commit": "dfb59d2328",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "dfb59d2328",
+   "last_date": "2026-12-04",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "[auto] documented for users (docs/NVIDIA_V100.md:39), 1 more",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_I8",
    "backends": [
     "sycl"
