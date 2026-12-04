@@ -879,6 +879,20 @@ class Strata:
         vendor = str((card or {}).get("vendor") or "").lower()
         return {"vram_gib": vram_gib, "ram_gib": ram_gib, "unified": unified, "card_name": (card or {}).get("name"), "backend": {"apple": "metal", "amd": "hip", "intel": "sycl"}.get(vendor, "cuda")}
 
+    @staticmethod
+    def _card_room(cards) -> float:
+        from strata_control import fit_label
+        return fit_label.card_room_gb(cards)
+
+    @staticmethod
+    def _qwen4_verdict(q4: dict, footprint_gb: float, ram, card_room_gb) -> str:
+        """The Qwen4 row's "fits" / "may run slower": "fits" when the build sits in the card and the pool (the memory plan's resident / unified) or, like every other family, when its files are no bigger than the RAM and the
+        card together (strata_control/fit_label.py): an MoE whose experts the engine tiers card -> RAM is "fits" while the two hold it (a UD-Q6_K_XL on a 32 GB card with 31 GB of RAM), "may run slower" only past that."""
+        from strata_control import fit_label
+        if q4["mode"] in ("resident", "unified"):
+            return fit_label.FITS
+        return fit_label.label(footprint_gb, ram, card_room_gb)
+
     def qwen4_download_gb(self, build, ram, usable, default_gb, *, vision=True, mtp_mode="auto", loop=False, ple=None, data_dir=None) -> float:
         """The GB the install of `build` fetches on THIS PC, minus what is already in the models folder: the list is qwen4_fit.strata_install_names for a .strata build (the PLE table the rule picks, the files the engine
         takes) and the shards, the picture reader and the drafter's tensors for a UD GGUF build.  The catalog label, the fit row and the install plan all say this figure.  `default_gb` when the PC is not known."""
@@ -1934,7 +1948,7 @@ class Strata:
                                   "experimental": False, "images": True,
                                   "ram_needed_gb": d["ram_gb"], "experts_gb": d.get("arena_gb"), "mem_total": False,
                                   "memory_gb": d["footprint_gb"], "fit_gb": d["footprint_gb"],
-                                  "on_this_pc": None if q4 is None else ("fits" if q4["mode"] in ("resident", "unified") else "may run slower"), "installed": tag in have, "id": tag, "gpu_options": None})
+                                  "on_this_pc": None if q4 is None else self._qwen4_verdict(q4, d["footprint_gb"], ram, self._card_room(usable)), "installed": tag in have, "id": tag, "gpu_options": None})
                 if sizes:
                     out.append({"family": f, "title": fd["title"], "about": fd.get("about"), "experimental": False,
                                 "images": True, "sizes": sizes})
@@ -2090,7 +2104,7 @@ class Strata:
                 if d.get("qwen4"):                            # Qwen Qwen4-35B-A3B: the build rule and the engine-pick table (strata_control/qwen4_fit.py)
                     memory_gb, fit_gb = d["footprint_gb"], d["footprint_gb"]
                     q4 = self.qwen4_fit_row(m, ram, usable)
-                    verdict = None if q4 is None else ("fits" if q4["mode"] in ("resident", "unified") else "may run slower")
+                    verdict = None if q4 is None else self._qwen4_verdict(q4, d["footprint_gb"], ram, card_room)
                 elif d.get("ling32"):                           # inclusionAI Ling-3.2-Air: the engine's memory-tier planner (strata_control/ling32_fit.py)
                     memory_gb, fit_gb = d["footprint_gb"], d["footprint_gb"]
                     ling = self.ling32_fit_row(m, ram, usable)       # pictures on, the default
