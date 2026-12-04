@@ -21,7 +21,7 @@ from serve.vision_cache import PictureCache
 
 class WorkDir(unittest.TestCase):
     def test_start_makes_a_removed_work_folder_again(self):
-        proc = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO("READY\n"), kill=lambda: None,
+        proc = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO("READY 2048 own\n"), kill=lambda: None,
                                wait=lambda timeout=None: 0, poll=lambda: None)
         with tempfile.TemporaryDirectory() as tmp:
             v = server.Vision.__new__(server.Vision)
