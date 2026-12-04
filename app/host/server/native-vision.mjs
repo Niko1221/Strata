@@ -1,11 +1,13 @@
 /** Prepared vision files stay in the source config; activation belongs to a loaded instance. */
 import { isNativeStrata, isNativeStrataFamily, nativeStrataVisionShard } from './native-strata.mjs';
+import { isQwen4 } from './qwen4.mjs';
 
 export function runtimeVision(config,requested){
  const mode=requested??(config.ui_vision_enabled===false?'no':config.ui_vision_device);
  if(mode!==undefined&&!['yes','no','cpu','gpu'].includes(mode))throw new Error('Choose whether to enable picture reading.');
  if(isNativeStrata(config)){   // Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air and Qwen4-35B-A3B pass `--vision <shard.strata>` in their args; there is no separate vision section
-  if(mode&&mode!=='no'&&!nativeStrataVisionShard(config))throw new Error('Prepare this model’s vision files before enabling picture reading.');
+  /* Qwen4: pictures asked for where the engine reads none (a .strata tier on NVIDIA / AMD, a GGUF without its reader) are a no-op, never a refusal: Control drops the flag at the start. The other native families need their shard. */
+  if(mode&&mode!=='no'&&!nativeStrataVisionShard(config)&&!isQwen4(config))throw new Error('Prepare this model’s vision files before enabling picture reading.');
   return undefined;
  }
  if(mode==='no')return undefined;
