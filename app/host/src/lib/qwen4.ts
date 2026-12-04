@@ -5,7 +5,7 @@
 export const QWEN4_FAMILY = 'qwen4-35b-a3b';
 /** THE Loop table (qwen4_family.py LOOP_READY; server/qwen4.mjs mirrors it too; tests/qwen4-family.test.mjs parses the Python dict and pins the three together): is Loop supported for a source of the model ("strata" = the .strata
  *  builds, "gguf" = UD-Q4_K_XL) on a backend of the engine? Keyed 'source/backend'. False = "Loop (2 steps) - coming soon", disabled. */
-export const QWEN4_LOOP_READY: Readonly<Record<string, boolean>> = Object.freeze({ 'strata/cuda': false, 'strata/hip': false, 'strata/metal': false, 'gguf/cuda': false, 'gguf/hip': false, 'gguf/metal': false });
+export const QWEN4_LOOP_READY: Readonly<Record<string, boolean>> = Object.freeze({ 'strata/cuda': false, 'strata/hip': false, 'strata/metal': false, 'gguf/cuda': true, 'gguf/hip': false, 'gguf/metal': false });
 /** Does the engine support Loop for this build on this backend (no backend means cuda; an unknown build or backend is false)? */
 export const qwen4LoopReady = (build?: string | null, backend?: string | null, table: Readonly<Record<string, boolean>> = QWEN4_LOOP_READY): boolean => {
   const b = String(build ?? '').toLowerCase();

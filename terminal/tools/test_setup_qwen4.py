@@ -702,8 +702,8 @@ class LoopComing(unittest.TestCase):
     def test_the_catalog_row_says_which_combination_has_loop(self):
         s = M.Strata(HERE.parent)
         cards = [{"vendor": "nvidia", "vram_gb": 24.0, "arch": "86", "usable": True}]
-        for build in ("Compact", "UD-Q4_K_XL"):
-            self.assertFalse(s.qwen4_fit_row(build, 64.0, cards, loop=True)["loop_available"], build)
+        self.assertFalse(s.qwen4_fit_row("Compact", 64.0, cards, loop=True)["loop_available"], "Compact: no Loop on the standalone host yet")
+        self.assertTrue(s.qwen4_fit_row("UD-Q4_K_XL", 64.0, cards, loop=True)["loop_available"], "UD-Q4_K_XL on CUDA is ready in this release")
         with mock.patch.dict(qwen4_family.LOOP_READY, {("gguf", "cuda"): True}):
             self.assertTrue(s.qwen4_fit_row("UD-Q4_K_XL", 64.0, cards, loop=True)["loop_available"])
             self.assertFalse(s.qwen4_fit_row("Compact", 64.0, cards, loop=True)["loop_available"])
