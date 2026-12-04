@@ -6639,7 +6639,8 @@ class Service:
                                 finish = "length"
                                 continue
                         if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
-                                and not answered and not wrap and not opens and parser.state == "reasoning"
+                                and not answered and not wrap and not opens and not force   # a forced call: opens writes it
+                                and parser.state == "reasoning"
                                 and not parser.pending              # a held call is delivered by finish("stop")
                                 and parser.buf != THINK_END         # #537: not after a held </think>, the end
                                 and (stops is None or stops.hit is None) and not cancel.is_set()):
