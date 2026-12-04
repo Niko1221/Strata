@@ -140,8 +140,12 @@ class Chain(unittest.TestCase):
                 first = len(ran)
                 self.assertEqual(setup.qwen4_metal_prepare(paths, strata, ple, tok_files(root), mtp), True)
             self.assertEqual((first, len(ran)), (4, 4))                                               # nothing ran the second time
+            # Give the fixture strictly ordered timestamps even on filesystems with coarse timestamps.
+            old = int(time.time()) - 30
+            for output in (paths["gguf"], paths["pack"] / ".strata-pack-fixed"):
+                os.utime(output, (old, old))
+            os.utime(strata, (old + 5, old + 5))
             with mock.patch.multiple(setup, run=fake_tools(ran), qwen4_ensure_zstd=lambda: None, say=lambda *x, **y: None):
-                os.utime(strata, None)                                                                # a newer .strata: the conversion and what depends on it run again, not the draft layer
                 setup.qwen4_metal_prepare(paths, strata, ple, tok_files(root), mtp)
             self.assertEqual([Path(c[1]).name for c in ran[4:]], ["qwen4_strata_to_gguf.py", "iq_pack.py", "qwen4_strata_pack_fix.py"])
 
