@@ -160,7 +160,7 @@ existing executable defaults may differ, so inspect the plan and choose the fami
 
 ## Installing this Hakua fork
 
-For Hakua on Windows, use [the installation guide](docs/HAKUA_INSTALL.md) and the per-user installer from [the Hakua release](https://github.com/zapabob/Strata/releases/tag/v0.10.1). See [the verification record](docs/HAKUA_RELEASE.md) for measured behavior.
+For Hakua on Windows, use [the installation guide](docs/HAKUA_INSTALL.md) and the per-user installer from [the Hakua release](https://github.com/zapabob/Strata/releases/tag/v0.11.0). See [the verification record](docs/HAKUA_RELEASE.md) for measured behavior.
 
 The model-family overview above is upstream reference. This fork Windows release has no native image input or separate native DeepSeek engine. See docs/HAKUA_RELEASE.md for the measured paths and limits.
 

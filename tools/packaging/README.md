@@ -7,6 +7,8 @@ How packages are signed and published is in [UPDATES.md](UPDATES.md), and the pa
 Release assets show what was published; the platform guides and retained reports show what was tested. A published package does not
 qualify every GPU, model or feature on its platform.
 
+For the Hakua Windows installer and an in-place update, follow the [Hakua installation guide](../../docs/HAKUA_INSTALL.md). The recipes below cover build and component packaging.
+
 ## Quick start
 
 | I want to | See |
