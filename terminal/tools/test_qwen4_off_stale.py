@@ -278,5 +278,24 @@ class LaunchOff(unittest.TestCase):
                 self.assertTrue(on[F.LOOP_CONFIG_KEY].endswith(F.LOOP_FILE))
 
 
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, T.STRATA_READY)
+    def test_drafting_off_is_mtp_off_for_qwen4_the_docker_variable(self):
+        """Docker DRAFTING=off reaches `launch --drafting off`; for Qwen4 that is the MTP layer, and the saved sidecar key and mode must not survive it (APP-QA: DRAFTING=off at container start kept --mtp)"""
+        for args in (["--model", "C:/m/Qwen4-35B-A3B-Balanced.strata", "--ple-gguf", "C:/m/ple.gguf", "--max-ctx", "32768"],
+                     ["--native", "C:/m/trunk40.gguf", "--ple-gguf", "C:/m/shard2.gguf", "--max-context", "32768"]):
+            with self.subTest(args=args[0]):
+                saved = {**self.stale(args), F.MTP_CONFIG_KEY: MTP, F.MTP_MODE_KEY: "on"}
+                off = self.derive(saved, drafting="off")
+                self.assertNotIn(F.MTP_CONFIG_KEY, off)
+                self.assertNotIn(F.MTP_MODE_KEY, off)
+                with tempfile.TemporaryDirectory() as d:
+                    mtp = Path(d) / F.MTP_FILE
+                    mtp.write_bytes(b"m")
+                    on = self.derive({**saved, F.MTP_CONFIG_KEY: str(mtp)}, drafting="mtp")
+                self.assertEqual(on[F.MTP_MODE_KEY], "on")
+                kept = self.derive(saved)                              # nothing said: the earlier choice stays
+                self.assertEqual(kept[F.MTP_CONFIG_KEY], MTP)
+
+
 if __name__ == "__main__":
     unittest.main()
