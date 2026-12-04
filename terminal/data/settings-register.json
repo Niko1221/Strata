@@ -58533,6 +58533,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_SH_W2",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 512,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "strata-q4-lite prompt batches without the CUDA dense tensor-core GEMM (HIP): 1 runs the shared expert's gate / up through gemv_dense (Ling's WMMA GEMM) and a SwiGLU instead of the scalar gemv2_swiglu.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_SMALL_ROWS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_gemv.cu",
+     "line": 16,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "strata-q4-lite prompt batches: 1 sends a matrix of at most 4 rows (the hyper-connection inject, 4 x 8192) to gemv_s8_rows_tok (one block per token) instead of a 128-row tensor-core tile with 4 live rows. Radeon 780M: 2.05 -> under 0.3 ms per call.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_TC_MIN_N",
    "backends": [
     "cuda-hip",
