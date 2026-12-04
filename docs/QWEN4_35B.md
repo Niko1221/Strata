@@ -254,10 +254,8 @@ refused on a layer split ("the pipelined groups run no slot drafts") and measure
 
 **DFlash2.** The RadixArk/Qwen4-35B-A3B-Dflash2 checkpoint (395M, 5 GQA layers, taps [19,23,27,31,35], width 8)
 packs with the existing `tools/dflash2_pack.py`: 81 tensors, 539.4 MB, taps carried in the pack and read by
-`df2.tap_layers()`.  It cannot be compared at 8 streams in this build: the server's drafting policy only knows the
-pinned Flash-Next pack (a custom `--draft-model` is stripped), and a layer split with `--batch` pipelines its
-groups, which run no slot drafts - the same restriction that disables `--batch-mtp`.  The 397 tok/s above is raw
-decode, no slot drafting.  DFlash2 stays a single-request option until the slot path supports it.
+`df2.tap_layers()`.  Section 13 has the server keys, the corrected block-input tap and the engine geometry port
+that still blocks it; the numbers above are raw decode, no slot drafting.
 
 ## 12. 16 x 128K profile (more users, same aggregate KV)
 
@@ -291,3 +289,40 @@ timings.
 The even mix is the best writer experience: eight readers prefilling serially while eight slots decode costs the
 writers nothing (35+ tok/s each, above the all-decode 30.6-33.4), and every reader still reads at 5.2-6.1K tok/s.
 Fewer writers buy much faster per-stream decode (4+12: 78-80 tok/s). This is the profile to optimize for.
+
+## 13. DFlash2 through the server: a config-chosen pack, the Qwen4 tap, and what still blocks it
+
+Since this section was first written the server takes a run config's own drafter (strata_control/drafting.py):
+`"drafting": "dflash2"` with either `"draft_model": "<path>"` or
+`"dflash2": {"pack": "<path>", "family": "qwen4", "tap": "block-input"}`.  Naming the pack lifts the
+Qwen3.8-Flash-Next family gate for that config only; `pack_ready()` checks the exact file (a whole DF2P v1 pack:
+magic, version, an index whose tensors lie inside the file, and its own size + SHA-256 kept in a `.ok` marker
+beside it - there is no repository pin to compare a locally made pack with), and nothing is fetched or converted
+for it.  The pinned Flash-Next flow is byte-identical when none of the keys is present.  `"tap": "block-input"`
+adds the engine's `--draft-tap block-input`.
+
+**The tap is the one thing that had to change in the engine.**  A pinned pack reads each target layer's completed
+output, averaged over the hyper-connection streams (`df2_tap_gr`).  The Qwen4/RadixArk checkpoint (and SGLang's
+DFLASH taps) was trained on the *next* layer's input instead: after the hyper-connection mix and per-stream
+GemmaRMSNorm, immediately before attention, shape [tokens, 2048] - vLLM captures it at `layer + 1`
+(`aux_hidden_state_layers`, qwen4_dflash2_taps.diff).  The CUDA/HIP verifier now has `--draft-tap output|block-input`
+(core/tap_plan.hpp): the default keeps the measured Flash-Next tap exactly, and block-input takes that tensor from
+the verifier's `mixed` buffer of layer `target + 1` and shifts the layer split's per-stage share and slot0 with it.
+The Metal engine refuses the flag (its window writes output taps only).
+
+**What still blocks the Qwen4 drafter in Strata's engine (not fixed here):** `Dflash2Drafter::load` refuses the
+pack's geometry outright - `NH_ != 32 || NKV_ != 8 || HD_ != 128 || rank_ != 256 || N_ != 2560` - and that is not a
+conservative check: the attention kernel is written for 8 K/V heads x 4 query heads (32 queries) and the ring log's
+activation row is 2560 bytes.  The Qwen4 pack is 16 heads / 2 K/V heads / hidden 2048.  Running it needs a second
+kernel instantiation (64 queries per K/V head, a 2048-byte log row), a port, not a flag.  So a Qwen4 config now
+reaches the engine with the right flags and fails there with the engine's own message until that port lands.
+
+**The vLLM Qwen4 notes that do not apply to Strata:** the draft K/V is already a fixed ring (`kRing` 2064 slots per
+layer, ~84 MB total, independent of the context; the "1520 MiB of draft head and buffers" in the old log is the
+248320-row draft head, not K/V), so there is no full-sequence allocation to cap; the ring is the drafter's own and
+has no attention-page divisibility constraint; and the selector reads exactly the rows it computed (`ndraft_`), so
+there are no unfilled gathers to clamp.  The one measured opportunity left is QSA index sharing: Strata builds the
+top-k per verify row, where vLLM's `index_share_for_mtp_iteration` reuses the anchor's blocks for the draft rows
+(a speed/accuracy trade-off to measure, not a correctness fix).  Per-slot DFlash2 drafts on a layer split still
+need serial windows (`--batch-groups 1`), where a draft-carrying window holds 8 rows: at 16 slots every row is a
+slot's token, so nothing is left to draft with - the reason `--batch-mtp` reads the same there.
