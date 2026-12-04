@@ -258,3 +258,19 @@ packs with the existing `tools/dflash2_pack.py`: 81 tensors, 539.4 MB, taps carr
 pinned Flash-Next pack (a custom `--draft-model` is stripped), and a layer split with `--batch` pipelines its
 groups, which run no slot drafts - the same restriction that disables `--batch-mtp`.  The 397 tok/s above is raw
 decode, no slot drafting.  DFlash2 stays a single-request option until the slot path supports it.
+
+## 12. 16 x 128K profile (more users, same aggregate KV)
+
+16 slots x 131,072 = 2,097,152 cells total, `--kv int8 --kv-resident 20480`, 16K answer cap, vision off.
+The win over the first 16-slot attempt is the **split and the prefill chunk**, not new engine code:
+
+- split **12,28** (CUDA1 layers 12-27, CUDA2 28-39 + head) instead of auto: every stage's expert cache now
+  holds all of its pairs (4,096 / 3,072), 16 writers **477.4 tok/s aggregate, 30.6-33.4 per stream** (auto was
+  435.9 / 28-30; `--batch-groups 4` was 413.0; prefill 4096 was 425.0; prefill 8192 + kv-resident 65536 was 162.3).
+- prefill 2048 stays the best chunk at this slot count.
+
+**Prefill (unique 32K prompts, 8 concurrent):** 5,464-5,817 tok/s per stream, **5,238 tok/s overall**.
+**16 streams x ~45.7K-token prompts (64K-context profile):** **5,214 tok/s aggregate prefill**, then **39.4-46.4
+tok/s decode per stream (one 88.3 outlier) = 751 tok/s aggregate decode** for 128-token answers.
+A fixed prompt sent from 8 streams returns byte-identical answers (conversation-cache hits make its measured
+prefill number meaningless, so only the equality is reported).
