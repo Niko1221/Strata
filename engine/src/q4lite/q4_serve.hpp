@@ -265,7 +265,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     std::string line, err;
     std::vector<int> tok;      // the tokens of the resident state (the last request's prompt and what it generated)
     int fed = 0;               // positions of tok whose KV / state is resident (== E.pos() when valid)
-    std::vector<float> lg, cnt;
+    std::vector<float> lg;
+    std::vector<int> cnt;
     auto is_eos = [&](int t) { return std::find(cfg.eos.begin(), cfg.eos.end(), t) != cfg.eos.end(); };
     while (in.next(line)) {
         if (line == "QUIT") break;
