@@ -31,6 +31,17 @@ bool tc8_split(GroupWork& w, const float* x, size_t n_rows, int K, int ns, cudaS
 
 template <bool DN, int NS, int TN, int C>
 void tc8_run(const TcArgs& a) {
+#if defined(STRATA_USE_HIP)
+    static const int use_dx = std::getenv("STRATA_Q4_PF_I8_DIRX") ? std::atoi(std::getenv("STRATA_Q4_PF_I8_DIRX")) : 1;   // 0: the LDS tile instead of the register-direct kernel
+    if (use_dx) {
+        const GroupWork& wd = *a.w;
+        const int max_tiles_d = std::min(wd.max_tiles, a.P / TN + wd.n_exp + 1);
+        const dim3 grid_d((a.rows + 127) / 128, max_tiles_d);
+        k_i8_dirx<C, DN, NS, TN / 16><<<grid_d, 128, 0, a.s>>>(a.sec4, a.desc, a.layer_base, a.slab_ptrs, wd.perm, wd.tile_e, wd.tile_j, wd.exp_start, wd.exp_cnt, wd.ntiles, a.top_k, a.rows, a.K, a.I,
+                                                               reinterpret_cast<const int8_t*>(wd.xh), reinterpret_cast<const int8_t*>(wd.xl), wd.xs, a.out, e8p_dev());
+        return;
+    }
+#endif
     const size_t smem = tc8_smem_bytes<C>(NS, TN);
     auto kern = k_tc8<C, DN, NS, TN>;
 #if !defined(STRATA_USE_HIP)

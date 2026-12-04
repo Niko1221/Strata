@@ -879,6 +879,9 @@ __global__ void __launch_bounds__(128) k_tc_dense(const uint8_t* __restrict__ W,
 #endif
 }
 #include "q4_moe_i8_dev.inc"   // the int8 tensor-core tile (STRATA_Q4_PF_I8)
+#if defined(STRATA_USE_HIP)
+#include "q4_moe_i8_direct.inc"   // HIP: the register-direct int8 WMMA kernels (trunk projections and routed experts)
+#endif
 // ---------------------------------------------------------------------------------------------------------------------------------------------- utilities
 template <bool FWHT>
 __global__ void k_quant_q8(const float* __restrict__ x, Q8Blk* __restrict__ out, int n128) {
@@ -1440,7 +1443,6 @@ __global__ void k_sum_z(const float* __restrict__ part, int nz, size_t zstride, 
     out[t * out_stride + r] = a;
 }
 #include "q4_moe_i8_dense.inc"   // dense8_ns: the int8 WMMA dense GEMM launchers
-#include "q4_moe_i8_direct.inc"  // k_i8_dir: the register-direct int8 WMMA GEMM of the trunk projections
 }  // namespace
 
 bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
