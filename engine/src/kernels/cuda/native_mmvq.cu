@@ -3793,7 +3793,8 @@ bool native_q8_0_wave_mmvq(const void* weights, const void* x_q8_1, float* y, in
         case 16: q8_wave_launch<16, 2>(w, x, y, n_out, ncols, s); break;
         case 64: q8_wave_launch<64, 1>(w, x, y, n_out, ncols, s); break;
         case 80: q8_wave_launch<80, 1>(w, x, y, n_out, ncols, s); break;
-        case 128: q8_wave_launch<128, 1>(w, x, y, n_out, ncols, s); break;
+        // 4096 -> 2048 (gfx1201 microbench, cold weights): one row a wave 16.0 us for 1 column but 28 us for 2; two rows 19.5 us
+        case 128: if (ncols == 1) q8_wave_launch<128, 1>(w, x, y, n_out, ncols, s); else q8_wave_launch<128, 2>(w, x, y, n_out, ncols, s); break;
         case 192: q8_wave_launch<192, 1>(w, x, y, n_out, ncols, s); break;
         default: return false;
     }
