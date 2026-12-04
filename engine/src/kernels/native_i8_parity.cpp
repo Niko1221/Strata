@@ -442,6 +442,11 @@ int main() {
         check(pr.first, pr.second, 512, 256, s, rng);
         check(pr.first, pr.second, 2048, 512, s, rng);
     }
+    // Q4_K as the down format (Ornith-1.5-35B Q4_K_M: Q4_K gate/up with Q4_K down in 20 of 41 layers, Q6_K in the rest), at the Qwen3.6 shape and a small one
+    for (const auto& pr : std::vector<std::pair<int, int>>{{12, 12}, {13, 12}, {14, 12}}) {
+        check(pr.first, pr.second, 512, 256, s, rng);
+        check(pr.first, pr.second, 2048, 512, s, rng);
+    }
     if (g_run == 0) { std::printf("native_i8_parity: nothing ran (%d skipped: not covered on this device)\n", g_skipped); return 77; }
     if (g_skipped) std::printf("native_i8_parity: %d format rows skipped: not covered on this device\n", g_skipped);
     std::printf("native_i8_parity: %s\n", g_fail ? "FAILED" : "all ok");
