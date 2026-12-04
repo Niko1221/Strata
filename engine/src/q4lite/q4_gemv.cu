@@ -73,6 +73,86 @@ __global__ void __launch_bounds__(128) k_s8_split(const int8_t* __restrict__ q, 
     }
 }
 
+// Wide windows (NT = 8, 12, 16 tokens, nv valid): RB rows per warp share every activation load (one float4 pair per token and superblock for RB rows instead of one per row).  The arithmetic of each
+// (row, token) is exactly that of k_s8_split: the same parity split of the superblocks over the WPR warps of a row, the same sequence per lane, the same butterfly and combine order.
+template <int WPR, int NT, int RB>
+__global__ void __launch_bounds__(128) k_s8_nt(const int8_t* __restrict__ q, const float* __restrict__ ep, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride, int nv) {
+    constexpr int RPB = 4 / WPR;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row_in_block = warp / WPR, part = warp % WPR;
+    const int row0 = (blockIdx.x * RPB + row_in_block) * RB;
+    const int nsb = K >> 8;
+    const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    float acc[RB][NT];
+#pragma unroll
+    for (int r = 0; r < RB; ++r)
+#pragma unroll
+        for (int t = 0; t < NT; ++t) acc[r][t] = 0.0f;
+    if (row0 < rows) {
+#pragma unroll 2
+        for (int sb = part; sb < nsb; sb += WPR) {
+            uint2 w[RB];
+            float eff[RB];
+#pragma unroll
+            for (int r = 0; r < RB; ++r) {
+                const int rr = min(row0 + r, rows - 1);
+                eff[r] = ep[static_cast<size_t>(rr) * (K >> 6) + sb * 4 + g];
+                w[r] = *reinterpret_cast<const uint2*>(q + static_cast<size_t>(rr) * K + sb * 256 + idx0);
+            }
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (t >= nv) break;
+                const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + sb * 256 + idx0);
+                const float4 xa = xp[0], xb = xp[1];
+                const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+                for (int r = 0; r < RB; ++r) {
+                    const uint32_t ww[2] = {w[r].x, w[r].y};
+                    float s = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * xs[j];
+                    acc[r][t] += eff[r] * s;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RB; ++r)
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+#pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) acc[r][t] += __shfl_xor_sync(0xFFFFFFFFu, acc[r][t], off);
+    if (WPR == 1) {
+        if (lane == 0)
+#pragma unroll
+            for (int r = 0; r < RB; ++r)
+                if (row0 + r < rows)
+#pragma unroll
+                    for (int t = 0; t < NT; ++t) if (t < nv) out[static_cast<size_t>(t) * out_stride + row0 + r] = acc[r][t];
+    } else {
+        __shared__ float part_sum[4][RB][NT];
+#pragma unroll
+        for (int r = 0; r < RB; ++r)
+#pragma unroll
+            for (int t = 0; t < NT; ++t)
+                if (lane == 0) part_sum[warp][r][t] = acc[r][t];
+        __syncthreads();
+        if (lane == 0 && part == 0 && row0 < rows) {
+#pragma unroll
+            for (int r = 0; r < RB; ++r)
+                if (row0 + r < rows)
+#pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        if (t >= nv) break;
+                        float v = part_sum[warp][r][t];
+#pragma unroll
+                        for (int p = 1; p < WPR; ++p) v += part_sum[warp + p][r][t];   // fixed order
+                        out[static_cast<size_t>(t) * out_stride + row0 + r] = v;
+                    }
+        }
+    }
+}
+
 // The same GEMV straight over the FILE form of an S8_K matrix (262-byte superblocks: fp16 D, 4 group bytes u, 256 int8 codes; rows are nsb * 262 bytes, so a superblock starts 2 mod 4 bytes
 // apart): the 8 codes of a lane are read as aligned 32-bit words (two words, or three and a funnel shift when the superblock phase is 2 mod 4: warp-uniform) and the group scale is
 // computed with the expression of ling32's repack_s8 (Dh * (u / 255.0f)), so every result is bit-identical to k_s8_split over the packed copy.  No packed copy needed (cards that are short of VRAM).
@@ -156,6 +236,12 @@ void launch_f(const uint8_t* W, int rows, int K, const float* x, float* out, int
 template <int NT>
 void launch(const int8_t* q, const float* ep, int rows, int K, const float* x, float* out, int out_stride, int nv, cudaStream_t s) {
     const int nsb = K >> 8;
+    if constexpr (NT > 4) {   // wide windows: two rows per warp share the activation loads (k_s8_nt, same arithmetic per row and token)
+        if (nsb >= 16) k_s8_nt<4, NT, 2><<<(rows + 1) / 2, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+        else if (nsb >= 4) k_s8_nt<2, NT, 2><<<(rows + 3) / 4, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+        else k_s8_nt<1, NT, 2><<<(rows + 7) / 8, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+        return;
+    }
     if (nsb >= 16) k_s8_split<4, (NT > 4 ? 2 : 8), NT><<<rows, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
     else if (nsb >= 4) k_s8_split<2, (NT > 4 ? 2 : 8), NT><<<(rows + 1) / 2, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
     else k_s8_split<1, 4, NT><<<(rows + 3) / 4, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);

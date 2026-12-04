@@ -591,7 +591,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         I.h_p0 = pos_;
         if (!cu_ok(cudaMemcpyAsync(I.d_p0, &I.h_p0, sizeof(int), cudaMemcpyHostToDevice, s), "p0 H2D", err)) return false;
         if (!I.mix->set_window_pos(pos_, N, s, err)) return false;
-        I.win_mode = true;
+        I.win_mode = true; g_win_gemv = true;
         auto body_verify = [&](cudaStream_t st) -> bool {
             f_embed(st);
             for (int il = 0; il < c.n_layers; ++il) {
@@ -650,7 +650,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             }
             ok = ok && cu_ok(cudaGraphLaunch(I.gwin[N], s), "window graph launch", err) && cu_ok(cudaGraphLaunch(I.gcom[N], s), "commit graph launch", err);
         }
-        I.win_mode = false;
+        I.win_mode = false; g_win_gemv = false;
         return ok;
     }
     const bool graphs = I.graphs && !I.batch && N == 1 && n_logits <= 1 && !opt.capture && !opt.profile && !m_->stager;   // the SSD tier syncs the stream at every MoE layer
