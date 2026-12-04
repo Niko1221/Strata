@@ -450,7 +450,7 @@ int main(int argc, char** argv) {
         EngineOptions eo;
         eo.max_tokens = o.max_tokens;
         eo.max_ctx = std::max(o.max_ctx, max_c + o.bench_gen + 64);
-        eo.logits_rows = std::max(16, o.mtp_steps + 2);
+        eo.logits_rows = std::max(o.max_tokens, o.mtp_steps + 2);   // the last prefill chunk goes through forward_top1(n = chunk): forward() refuses n_logits > logits_rows, and the warm-up then dereferenced an empty vector (0xC0000005)
         eo.act_q8 = o.act_q8;
         eo.device = o.device;
         eo.loop_passes = o.loop_passes;
