@@ -171,6 +171,29 @@ bool attn_state_assign(const AttnShape& s, int max_ctx, void* base, AttnState& o
     return cudaMemcpy(o.page_table, tab.data(), pages * 4, cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
+// Q4-ELASTIC: the same state with the K and V pools given from outside (virtual ranges mapped as the context grows, q4_kv_elastic.hpp); the rest is carved from base
+size_t attn_state_bytes_ext(const AttnShape& s, int max_ctx) {
+    const size_t pages = (size_t) max_ctx / 4;
+    return al16(pages * 4) + al16((size_t) kTail * s.ixd * 4) + al16((size_t) s.ixd * 4) + al16((pages + 1) * s.ixd * 4) + 16;
+}
+
+bool attn_state_assign_ext(const AttnShape& s, int max_ctx, void* base, uint8_t* k_pool, uint8_t* v_pool, AttnState& o) {
+    if (!base || !k_pool || !v_pool || max_ctx % 4 != 0 || max_ctx < 8) return false;
+    const size_t pages = (size_t) max_ctx / 4;
+    uint8_t* p = (uint8_t*) base;
+    o.max_ctx = max_ctx;
+    o.k_pool = (uint16_t*) k_pool;
+    o.v_pool = (uint16_t*) v_pool;
+    o.page_table = (int32_t*) p; p += al16(pages * 4);
+    o.ix_tail = (float*) p;   p += al16((size_t) kTail * s.ixd * 4);
+    o.ix_dead = (float*) p;   p += al16((size_t) s.ixd * 4);
+    o.ix_pooled = (float*) p; p += al16((pages + 1) * s.ixd * 4);
+    o.ix_block_pos = (int32_t*) p;
+    std::vector<int32_t> tab(pages);
+    for (size_t i = 0; i < pages; ++i) tab[i] = (int32_t) i;
+    return cudaMemcpy(o.page_table, tab.data(), pages * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+}
+
 void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stream) {
     const size_t pages = (size_t) st.max_ctx / 4;
     cudaMemsetAsync(st.ix_tail, 0, (size_t) kTail * s.ixd * 4, stream);

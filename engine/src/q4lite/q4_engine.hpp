@@ -21,6 +21,8 @@ namespace strata::kernels { class PleTable; }
 
 namespace strata::q4lite {
 
+class KvElastic;   // q4_kv_elastic.hpp
+
 struct EngineOptions {
     int max_tokens = 256;        // tokens per forward() call
     int max_ctx = 8192;          // KV rows per attention layer
@@ -29,6 +31,8 @@ struct EngineOptions {
     bool capture = false;        // keep named intermediates on the host (tests): captures()
     int device = 0;
     bool profile = false;        // STRATA_Q4_PROFILE=1 or --profile: per-section GPU time (syncs between sections: relative numbers only)
+    KvElastic* kv_elastic = nullptr;   // Q4-ELASTIC: the K / V pools are virtual ranges mapped as the context grows (owned by the caller, must outlive the engine)
+    int kv_init_cells = 8192;          // cells mapped at start with kv_elastic
     int moe_tc_min_n = 16;       // routed experts of batches with at least this many tokens: grouped tensor-core kernels (0 = per-pair)
 };
 

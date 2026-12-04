@@ -29,6 +29,8 @@ public:
     virtual void checkpoint() {}                                    // snapshot of the state before a verify batch
     virtual bool rollback(int pos0, int n_keep, std::string&) { (void)pos0; (void)n_keep; return false; }
     virtual size_t state_bytes() const { return 0; }
+    // Q4-ELASTIC: the KV pools hold at least cells positions (elastic pools map more chunks, taken from the expert tier); call between forward() calls, nothing in flight
+    virtual bool ensure_ctx(int cells, std::string& err) { (void)cells; (void)err; return true; }
     // after a run of CUDA-graph decode steps (the GDN layers were not called on the host): bring the GDN layers' host position counters to `pos`
     virtual void sync_gdn_pos(int pos) { (void)pos; }
     // CUDA-graph decode (N = 1): decode_graph_ok() says the attention layers can be captured.  Before EVERY graph launch (also the first) call set_decode_pos(pos, s) on the

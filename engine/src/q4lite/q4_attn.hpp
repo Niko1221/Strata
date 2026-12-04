@@ -47,6 +47,8 @@ struct AttnState {
 };
 size_t attn_state_bytes(const AttnShape& s, int max_ctx);               // all of the above (16 B aligned parts)
 bool attn_state_assign(const AttnShape& s, int max_ctx, void* base, AttnState& out);   // carve; also fills the page table (needs a stream sync by the caller)
+size_t attn_state_bytes_ext(const AttnShape& s, int max_ctx);           // Q4-ELASTIC: the same without the K / V pools (given from outside: q4_kv_elastic.hpp)
+bool attn_state_assign_ext(const AttnShape& s, int max_ctx, void* base, uint8_t* k_pool, uint8_t* v_pool, AttnState& out);
 void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stream);
 
 // per-call scratch for up to max_n tokens
