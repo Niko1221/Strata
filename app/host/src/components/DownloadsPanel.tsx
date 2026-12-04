@@ -12,7 +12,7 @@ export function DownloadRow({ item, eta, onAction, busy }: { item: DownloadItem;
     const verifying = item.phase === 'verifying' && item.state !== 'paused';
     const moving = item.state === 'running' || item.state === 'verifying';
     const left = eta ?? (moving && !verifying ? etaLabel(etaMinutes(item.eta_s)) : '');
-    const numbers = [`${item.percent}%`, item.total_bytes ? `${bytesLabel(item.done_bytes)} / ${bytesLabel(item.total_bytes)}` : '', moving && !verifying ? speedLabel(item.speed_bps) : '', left].filter(Boolean).join(' · ');
+    const numbers = [`${item.percent}%`, item.total_bytes ? `${bytesLabel(item.done_bytes) || '0 MB'} / ${bytesLabel(item.total_bytes)}` : '', moving && !verifying ? speedLabel(item.speed_bps) : '', left].filter(Boolean).join(' · ');
     const file = verifying ? tr('Verifying {0} {1}%', [item.current ?? '', item.verify_percent ?? 0]) : item.current ?? '';
     return <li className="dl-row" data-state={item.state}>
         <div className="dl-row__head"><strong>{item.title}</strong><span className="small muted">{tr(STATE_WORDS[item.state])}</span></div>
