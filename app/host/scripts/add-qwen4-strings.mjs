@@ -293,11 +293,25 @@ const strataComing = {
   ko: ['엔진과 함께 제공 예정', '엔진과 함께 제공 예정: 이 빌드의 엔진은 초안 레이어(MTP)과 이미지 읽기를 아직 지원하지 않습니다. 당분간 꺼진 상태로 유지됩니다.'],
   he: ['יגיע עם המנוע', 'יגיע עם המנוע: שכבת הטיוטה (MTP) וקריאת תמונות עדיין אינן במנוע עבור הגרסה הזו. בינתיים הן נשארות כבויות.'],
 };
+// the K/V format lines (q427 to q430) and the Auto help of the draft layer (q431 on, q432 off): qwen4_family.KV_WORDS, qwen4_fit.AUTO_HELP.
+const kvAuto = {
+  en: ['int8: same quality as fp16, faster prompt reading.', 'k8v4 and q4_0: less memory for long context.', 'fp16: the reference, most memory.', 'fp8: like int8, new, NVIDIA first.', 'Auto turns the draft layer on for graphics cards of 6 GB or more.', 'Auto keeps the draft layer off on this card: it is under 6 GB or it measured slower here.'],
+  de: ['int8: gleiche Qualität wie fp16, schnelleres Lesen des Prompts.', 'k8v4 und q4_0: weniger Speicher bei langem Kontext.', 'fp16: die Referenz, am meisten Speicher.', 'fp8: wie int8, neu, zuerst für NVIDIA.', 'Auto schaltet die Entwurfsschicht für Grafikkarten ab 6 GB ein.', 'Auto lässt die Entwurfsschicht auf dieser Karte aus: sie hat unter 6 GB oder war hier langsamer.'],
+  es: ['int8: la misma calidad que fp16, lectura del prompt más rápida.', 'k8v4 y q4_0: menos memoria con contexto largo.', 'fp16: la referencia, la que más memoria usa.', 'fp8: como int8, nuevo, primero para NVIDIA.', 'Auto activa la capa de borrador en tarjetas gráficas de 6 GB o más.', 'Auto deja la capa de borrador desactivada en esta tarjeta: tiene menos de 6 GB o aquí resultó más lenta.'],
+  fr: ['int8 : même qualité que fp16, lecture de l’invite plus rapide.', 'k8v4 et q4_0 : moins de mémoire pour un long contexte.', 'fp16 : la référence, la plus gourmande en mémoire.', 'fp8 : comme int8, nouveau, d’abord pour NVIDIA.', 'Auto active la couche de brouillon sur les cartes graphiques de 6 Go ou plus.', 'Auto laisse la couche de brouillon désactivée sur cette carte : elle a moins de 6 Go ou y était plus lente.'],
+  pt: ['int8: a mesma qualidade do fp16, leitura do prompt mais rápida.', 'k8v4 e q4_0: menos memória com contexto longo.', 'fp16: a referência, a que mais usa memória.', 'fp8: como o int8, novo, primeiro para NVIDIA.', 'Auto liga a camada de rascunho em placas de vídeo de 6 GB ou mais.', 'Auto mantém a camada de rascunho desligada nesta placa: ela tem menos de 6 GB ou aqui foi mais lenta.'],
+  ru: ['int8: то же качество, что у fp16, быстрее чтение запроса.', 'k8v4 и q4_0: меньше памяти при длинном контексте.', 'fp16: эталон, больше всего памяти.', 'fp8: как int8, новинка, сначала для NVIDIA.', 'Авто включает черновой слой на видеокартах от 6 ГБ.', 'Авто оставляет черновой слой выключенным на этой карте: у неё меньше 6 ГБ или здесь он работал медленнее.'],
+  zh: ['int8：质量与 fp16 相同，读取提示更快。', 'k8v4 和 q4_0：长上下文占用更少内存。', 'fp16：基准格式，占用内存最多。', 'fp8：类似 int8，较新，优先支持 NVIDIA。', '自动：6 GB 及以上的显卡会开启草稿层。', '自动：此显卡上草稿层保持关闭：显存不足 6 GB，或实测更慢。'],
+  ja: ['int8：fp16 と同じ品質で、プロンプトの読み込みが速くなります。', 'k8v4 と q4_0：長いコンテキストでメモリを節約します。', 'fp16：基準の形式で、メモリを最も使います。', 'fp8：int8 に近く、新しい形式で、まず NVIDIA 向けです。', '自動：6 GB 以上のグラフィックスカードでドラフトレイヤーをオンにします。', '自動：このカードではドラフトレイヤーをオフのままにします（6 GB 未満、または実測で遅いため）。'],
+  ko: ['int8: fp16과 같은 품질에 프롬프트 읽기가 더 빠릅니다.', 'k8v4와 q4_0: 긴 컨텍스트에서 메모리를 덜 씁니다.', 'fp16: 기준 형식으로 메모리를 가장 많이 씁니다.', 'fp8: int8과 비슷한 새 형식으로, NVIDIA가 먼저입니다.', '자동: 6GB 이상의 그래픽 카드에서 초안 레이어를 켭니다.', '자동: 이 카드에서는 초안 레이어를 끈 채로 둡니다(6GB 미만이거나 실측에서 더 느렸습니다).'],
+  he: ['int8: אותה איכות כמו fp16, קריאת ההנחיה מהירה יותר.', 'k8v4 ו-q4_0: פחות זיכרון בהקשר ארוך.', 'fp16: המדד, הכי הרבה זיכרון.', 'fp8: כמו int8, חדש, קודם כל ל-NVIDIA.', 'אוטומטי: שכבת הטיוטה מופעלת בכרטיסים גרפיים של 6 GB ומעלה.', 'אוטומטי: בכרטיס הזה שכבת הטיוטה נשארת כבויה: יש בו פחות מ-6 GB או שהיא התגלתה כאן איטית יותר.'],
+};
 for (const [lang, strings] of Object.entries(add)) {
   const file = join(dir, `gtui-${lang}.json`);
   const data = JSON.parse(readFileSync(file, 'utf8'));
   // French: a no-break space before ; : ? ! (tests/french-typography-all.test.mjs)
   for (const [k, v] of Object.entries(strings)) if (!(k in data)) data[k] = lang === 'fr' ? v.replace(/(?<=\S) ([;:?!])/g, '\u00a0$1') : v;
+  kvAuto[lang].forEach((text, i) => { const k = `q${427 + i}`; if (!(k in data)) data[k] = lang === 'fr' ? text.replace(/(?<=\S) ([;:?!])/g, '\u00a0$1') : text; });
   const [suffix, sentence] = strataComing[lang];
   const guicEn = JSON.parse(readFileSync(join(dir, 'guic-en.json'), 'utf8'));          // the language's own "Draft layer (MTP)" is in the guic catalog
   const guic = JSON.parse(readFileSync(join(dir, `guic-${lang}.json`), 'utf8'));

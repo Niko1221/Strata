@@ -233,25 +233,78 @@ GGUF_REMOTE = {"shard1": "UD-Q4_K_XL/" + GGUF_FILES["shard1"][0], "shard2": "UD-
 #: extra disk the install needs beyond the download (Q4-GGUF): the trunk view 24.1 GB, the pack 0.78 GB and the MTP runtime 1.9 GB
 GGUF_INSTALL_EXTRA_GB = 27.0
 GGUF_TRUNK_VIEW = "trunk40.gguf"                             # written by tools/qwen4_split_gguf.py beside the shards
-GGUF_MTP_RT = "mtp-rt"                                       # written by tools/mtp_qwen4_rt.py
+GGUF_MTP_RT = "mtp-rt"                                       # the drafter runtime the engine reads (built at install by the BF16 route below)
+#: THE drafter of the GGUF build (#7779's BF16 route, owner 2026-12-04): built at install from the public Qwen repo at the PINNED revision (HF_REVISION), only the `mtp.*` tensors by range requests (resumable, never
+#: R2): tools/mtp_fetch.py fetch -> tools/mtp_pack.py --experts q8_0 -> tools/mtp_rt.py -> <folder>/mtp-rt (923 MiB).  K of `--spec K` is 3 on every card (qwen4_fit.MTP_SPEC_DEFAULT).  Unsloth's 1.95 GB MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf is no longer downloaded.
+MTP_REPO = "Qwen/Qwen4-35B-A3B"                              # the public repo (setup.py makes the URL: <host>/<repo>/resolve/<HF_REVISION>/)
+GGUF_MTP_CHAIN = ("tools/mtp_fetch.py", "tools/mtp_pack.py", "tools/mtp_rt.py")
+GGUF_MTP_WORKDIR = "mtp-bf16"                                # the fetched tensors and the packed GGUF: temporary, removed once the runtime is built
+GGUF_MTP_PACKED = "mtp-q8_0.gguf"
+MTP_SPEC_CONFIG_KEY = "qwen4_mtp_spec"                       # the run config's K of `--spec K` (an int; setup and the launcher write it from the card, serve uses it, default 3)
 GGUF_SPLIT_TOOL = "tools/qwen4_split_gguf.py"
 GGUF_MTP_TOOL = "tools/mtp_qwen4_rt.py"
 GGUF_PACK_NAME = "pack-UD-Q4_K_XL"                           # the iq_pack output folder (data/packs/<tag>), the engine's --pack
 GGUF_PROFILE_FILE = "expert-profile-40x256.bin"              # a uniform 40-layer x 256-expert STRP profile (write_uniform_profile): tools/make_profile.py is hard-wired to 48 layers
 #: the engine's start flags that Q4-GGUF ran the real model with (strata --serve --pack P --native T --native-dense-gguf T --ple-gguf SHARD2 --expert-profile F --expert-cache auto --prefill 4096
 #: --max-context N --kv fp16 --vram-reserve-mib 512 --spec 2).  A native pack needs --spec >= 2 even for plain decode.  With MTP: --mtp <rt> --spec 4 --spec-min-p 0.5 in place of --spec 2.
-GGUF_RUN_ARGS = ["--expert-cache", "auto", "--prefill", "4096", "--kv", "fp16", "--vram-reserve-mib", "512"]
+GGUF_RUN_ARGS = ["--expert-cache", "auto", "--prefill", "4096", "--vram-reserve-mib", "512"]
 GGUF_PLAIN_SPEC = ["--spec", "2"]
-GGUF_SPEC_ARGS = ["--spec", "4", "--spec-min-p", "0.5"]       # with --mtp <rt>
+GGUF_SPEC_MIN_P = "0.5"                                      # `--spec-min-p` with --mtp <rt>; K is qwen4_fit.mtp_spec_k(card) and the config's qwen4_mtp_spec (default 3)
+GGUF_SPEC_DEFAULT_K = 3
+
+
+def gguf_spec_args(k=None) -> list[str]:
+    """The speculative flags of the GGUF build with the drafter: `--spec K --spec-min-p 0.5`."""
+    return ["--spec", str(int(k) if k else GGUF_SPEC_DEFAULT_K), "--spec-min-p", GGUF_SPEC_MIN_P]
 GGUF_ABOUT = "Unsloth's UD-Q4_K_XL GGUF of the model, community-supported (the same engine reads it); setup prepares it for the engine, which takes a few minutes"
+
+
+# ---- the K/V cache format (owner 2026-12-04; Q4-KV's measurements on UD-Q4_K_XL, A6000, 36 probes, KL against fp16: int8 0.0070, k8v4 0.0101, q4_0 0.0113; int8 prefill at 32K 3604 tok/s against 2841) ----
+#: ONE table per source: the formats the engine takes for the GGUF build (qwen4exp engine) and for the .strata builds (the standalone strata-q4-lite host allocates fp16 for --max-ctx: no flag).  The
+#: .strata list gains a word when Q4-KV reports a --kv-style flag.  k8v8 is not offered.  The memory per format is qwen4_fit.KV_BYTES_PER_TOKEN.
+KV_CHOICES = {"gguf": ["int8", "fp16", "k8v4", "fp8", "q4_0"], "strata": ["fp16"]}
+KV_DEFAULT = {"gguf": "int8", "strata": "fp16"}
+#: a format the engine does not take yet, per (source, word): offered and written only where True.  fp8 (E4M3, CUDA first) is in Q4-KV's branch only; flip ("gguf", "fp8") when it merges.
+KV_READY = {("gguf", "fp8"): False}
+#: a format that only some backends take: {word: backends}
+KV_BACKENDS = {"fp8": ("cuda",)}
+KV_WORDS = {"int8": "same quality as fp16, faster prompt reading", "k8v4": "less memory for long context", "q4_0": "less memory for long context", "fp16": "the reference, most memory",
+            "fp8": "like int8, new, NVIDIA first"}
+
+
+def kv_choices(build, backend=None) -> list[str]:
+    """The K/V formats offered for this build on this backend: the source's list, minus a format whose readiness entry is False and a format this backend does not take (no backend means cuda)."""
+    src = loop_source(build)
+    be = str(backend or "cuda").lower()
+    return [k for k in KV_CHOICES[src] if KV_READY.get((src, k), True) and be in KV_BACKENDS.get(k, (be,))]
+
+
+def kv_default(build) -> str:
+    """The K/V format of a start that names none: int8 for the GGUF build, fp16 for the .strata builds."""
+    return KV_DEFAULT[loop_source(build)]
+
+
+def kv_word(word, build, backend=None) -> tuple[str, str | None]:
+    """(format, note): the person's word when this build takes it, else the build's default with one plain note (None when there is nothing to say: no word, or a word that is fine)."""
+    default = kv_default(build)
+    w = str(word or "").strip().lower()
+    if not w:
+        return default, None
+    choices = kv_choices(build, backend)
+    if w in choices:
+        return w, None
+    if loop_source(build) == "strata":
+        return default, f"--kv {w}: the .strata builds keep the K/V cache in {default} for now, so that is what is used"
+    return default, f"--kv {w} is not a K/V format of this build (choose {', '.join(choices)}): {default} is used"
 
 
 def is_gguf_build(build) -> bool:
     return build in GGUF_BUILDS
 
 
-def gguf_files_of(vision: bool = DEFAULT_VISION, mtp: bool = DEFAULT_MTP) -> list[str]:
-    """The file names of the GGUF build, in download order: shard 1, shard 2 (the PLE table), then the picture reader and the MTP sidecar when wanted."""
+def gguf_files_of(vision: bool = DEFAULT_VISION, mtp: bool = False) -> list[str]:
+    """The file names of the GGUF build, in download order: shard 1, shard 2 (the PLE table), then the picture reader.  The drafter is NOT a download any more (it is built at install from the Qwen repo,
+    GGUF_MTP_CHAIN): `mtp=True` adds Unsloth's own 1.95 GB sidecar GGUF, an optional role kept defined for a person who wants that file."""
     order = ["shard1", "shard2"] + (["mmproj"] if vision else []) + (["mtp"] if mtp else [])
     return [GGUF_FILES[r][0] for r in order]
 
@@ -271,16 +324,17 @@ def write_uniform_profile(path, n_layer: int = 40, n_expert: int = 256) -> None:
             f.write(struct.pack("<%di" % n_expert, *table[l]))
 
 
-def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, vision=None, loop=None, ctx=None) -> list[str]:
+def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, vision=None, loop=None, ctx=None, kv=None, spec_k=None) -> list[str]:
     """The engine's arguments of the GGUF build: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4 when the sidecar is on."""
     out = (["--pack", str(pack)] if pack else []) + ["--native", str(trunk), "--native-dense-gguf", str(trunk), "--ple-gguf", str(ple_shard)]
     if profile:
         out += ["--expert-profile", str(profile)]
     out += GGUF_RUN_ARGS
+    out += ["--kv", kv if kv in KV_CHOICES["gguf"] else KV_DEFAULT["gguf"]]          # the K/V format (default int8: same quality as fp16, faster prompt reading)
     out += loop_engine_args(loop, GGUF_BUILD)             # the GGUF build's coda is universal
     if vision:
         out += ["--vision"]                      # a bare flag: the picture reader is the run config's "vision" section (strata-vision with the mmproj), as for Flash-Next
-    out += (([ENGINE_FILE_FLAGS["mtp"], str(mtp_rt)] + GGUF_SPEC_ARGS) if mtp_rt else GGUF_PLAIN_SPEC)
+    out += (([ENGINE_FILE_FLAGS["mtp"], str(mtp_rt)] + gguf_spec_args(spec_k)) if mtp_rt else GGUF_PLAIN_SPEC)
     if ctx:
         out += ["--max-context", str(int(ctx))]
     return out
@@ -380,13 +434,13 @@ def engine_args(model: str | os.PathLike, *, ple: str | os.PathLike | None = Non
     return out
 
 
-def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gguf: bool = False) -> list[str]:
+def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gguf: bool = False, spec_k=None) -> list[str]:
     """The sidecar's flags for a start: nothing for off or no file; `--mtp FILE` for auto and on (the engine's own rule decides in auto, as for the other speculative sidecars).  PROVISIONAL (see ENGINE_FILE_FLAGS)."""
     if not mtp or str(mode or "auto").lower() == "off":
         return []
     if not gguf:                                           # a .strata build: the engine's own spelling, only when it takes it (STRATA_BUILD_FLAG_READY["mtp"])
         return [STRATA_BUILD_FLAGS["mtp"], str(mtp), *STRATA_SPEC_ARGS] if STRATA_BUILD_FLAG_READY["mtp"] else []
-    return [ENGINE_FILE_FLAGS["mtp"], str(mtp)] + GGUF_SPEC_ARGS
+    return [ENGINE_FILE_FLAGS["mtp"], str(mtp)] + gguf_spec_args(spec_k)
 
 
 # ---- download sources (the shipped list is the private Hugging Face repo until `released` is true) ----

@@ -84,9 +84,13 @@ class Sidecars(unittest.TestCase):
         cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "2", "--max-context", "32768"]
         with with_info({"arch": "x", "images": "1", "mtp": "1"}):
             args = server.engine_args(cfg, EXE, announce=False)
-        self.assertEqual(args[args.index("--spec") + 1], "4")
+        self.assertEqual(args[args.index("--spec") + 1], "3")                        # the K of the config (qwen4_mtp_spec), default 3
         self.assertEqual(args[args.index("--spec-min-p") + 1], "0.5")
         self.assertEqual(args.count("--spec"), 1)
+        cfg[F.MTP_SPEC_CONFIG_KEY] = 4
+        with with_info({"arch": "x", "images": "1", "mtp": "1"}):
+            args4 = server.engine_args(cfg, EXE, announce=False)
+        self.assertEqual(args4[args4.index("--spec") + 1], "4")                      # the K setup / the launcher chose for a 24 GB card
         self.assertEqual(args[args.index("--mtp") + 1], str(self.mtp))
         cfg[F.MTP_MODE_KEY] = "off"
         with with_info({"arch": "x", "images": "1"}):

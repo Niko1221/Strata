@@ -121,7 +121,8 @@ class Config(unittest.TestCase):
 
     def test_apply_choices_uses_ctx_and_the_vision_flag(self):
         cfg = R.apply_choices(BASE, S.LaunchSettings(family=FAM, context=65536, vision="off"))
-        self.assertEqual(value(cfg["args"], "--ctx"), "65536")
+        self.assertEqual(value(cfg["args"], "--max-ctx"), "65536")                  # a .strata build: the standalone engine's own flag
+        self.assertNotIn("--kv", cfg["args"])
         self.assertNotIn("--vision", cfg["args"])
         self.assertNotIn("--max-context", cfg["args"])
 
@@ -390,8 +391,8 @@ class GgufBuild(unittest.TestCase):
             self.assertEqual(kinds, ["weights", "mtp", "mmproj"])
             for name in (self.G["shard1"][0], self.G["shard2"][0], self.G["mmproj"][0]):
                 (folder / name).write_bytes(b"x")
-            (folder / "MTP").mkdir()
-            (folder / self.G["mtp"][0]).write_bytes(b"x")
+            (folder / F.GGUF_MTP_RT).mkdir()                                      # the drafter is the runtime built at install, not Unsloth's sidecar file
+            (folder / F.GGUF_MTP_RT / "dense.bin").write_bytes(b"x")
             self.assertEqual(modelstate.assess(cat, FAM, "UD-Q4_K_XL", vision="on", data_dir=td, rows=[], mtp="auto", use_installed=False).parts, [])
             off = modelstate.assess(cat, FAM, "UD-Q4_K_XL", vision="off", data_dir=td, rows=[], mtp="off", use_installed=False, loop="on")
             self.assertEqual([p.kind for p in off.parts], ["loop"])

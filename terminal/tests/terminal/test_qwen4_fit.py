@@ -222,7 +222,8 @@ class EngineFlags(unittest.TestCase):
         self.assertEqual(F.mtp_engine_args("/m/M.strata", "off"), [])
         self.assertEqual(F.mtp_engine_args(None, "on"), [])
         self.assertEqual(F.mtp_engine_args("/m/M.strata", "auto"), ["--mtp", "/m/M.strata", "--spec", "4"])                  # a .strata build (the engine takes it: STRATA_READY)
-        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", gguf=True), ["--mtp", "/m/rt", "--spec", "4", "--spec-min-p", "0.5"])
+        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", gguf=True), ["--mtp", "/m/rt", "--spec", "3", "--spec-min-p", "0.5"])          # K defaults to 3
+        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", gguf=True, spec_k=4), ["--mtp", "/m/rt", "--spec", "4", "--spec-min-p", "0.5"])
 
 
 class StrataFlagTable(unittest.TestCase):
@@ -237,7 +238,8 @@ class StrataFlagTable(unittest.TestCase):
         for flag in ("--native", "--ctx", "--vision", "--mtp", "--spec", "--loop", "--loop-file"):
             self.assertNotIn(flag, args)
         self.assertEqual(F.mtp_engine_args("/m/M.strata", "auto"), [])                    # a .strata build: no sidecar flag until the engine takes it
-        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", gguf=True), ["--mtp", "/m/rt", "--spec", "4", "--spec-min-p", "0.5"])     # the GGUF build is unchanged
+        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", gguf=True), ["--mtp", "/m/rt", "--spec", "3", "--spec-min-p", "0.5"])          # K defaults to 3
+        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", gguf=True, spec_k=4), ["--mtp", "/m/rt", "--spec", "4", "--spec-min-p", "0.5"])     # the GGUF build is unchanged
 
     def test_each_optional_flag_follows_its_own_word(self):
         for role, flag in (("mtp", "--mtp"), ("vision", "--vision"), ("loop", "--loop")):
@@ -290,6 +292,129 @@ class MtpAuto(unittest.TestCase):
     def test_the_words(self):
         self.assertEqual(QF.AUTO_HELP, "Auto turns the draft layer on for graphics cards of 6 GB or more.")
         self.assertIn("under 6 GB", QF.mtp_auto_note(5.0))
+
+
+class KvChoice(unittest.TestCase):
+    """The K/V cache format: int8 by default for the GGUF build, fp16 only for the .strata builds; only the formats the engine takes are offered; the memory follows the format."""
+
+    def test_the_defaults_per_source(self):
+        self.assertEqual(F.kv_default("UD-Q4_K_XL"), "int8")
+        for b in ("Compact", "Balanced", "Ultra"):
+            self.assertEqual(F.kv_default(b), "fp16", b)
+
+    def test_only_the_formats_the_engine_takes_are_offered(self):
+        self.assertEqual(F.kv_choices("UD-Q4_K_XL"), ["int8", "fp16", "k8v4", "q4_0"])        # fp8 is not in int-0226 yet: behind KV_READY
+        self.assertNotIn("k8v8", F.kv_choices("UD-Q4_K_XL"))
+        for b in ("Compact", "Balanced", "Ultra"):
+            self.assertEqual(F.kv_choices(b), ["fp16"], b)
+        with mock.patch.dict(F.KV_READY, {("gguf", "fp8"): True}):
+            self.assertIn("fp8", F.kv_choices("UD-Q4_K_XL"))
+            self.assertIn("fp8", F.kv_choices("UD-Q4_K_XL", "cuda"))
+            self.assertNotIn("fp8", F.kv_choices("UD-Q4_K_XL", "hip"))                      # NVIDIA first
+            self.assertNotIn("fp8", F.kv_choices("UD-Q4_K_XL", "metal"))
+            self.assertEqual(F.kv_choices("Compact"), ["fp16"])                              # a .strata build still takes fp16 only
+        self.assertEqual(F.kv_choices("UD-Q4_K_XL", "hip"), ["int8", "fp16", "k8v4", "q4_0"])
+
+    def test_an_unsupported_word_falls_back_with_a_note(self):
+        self.assertEqual(F.kv_word(None, "UD-Q4_K_XL"), ("int8", None))
+        self.assertEqual(F.kv_word("Q4_0", "UD-Q4_K_XL"), ("q4_0", None))
+        kv, note = F.kv_word("k8v8", "UD-Q4_K_XL")
+        self.assertEqual(kv, "int8")
+        self.assertIn("k8v8", note)
+        kv, note = F.kv_word("fp8", "UD-Q4_K_XL")                                            # not ready yet
+        self.assertEqual(kv, "int8")
+        self.assertIsNotNone(note)
+        kv, note = F.kv_word("int8", "Compact")
+        self.assertEqual(kv, "fp16")
+        self.assertIn("keep the K/V cache in fp16", note)
+        self.assertEqual(F.kv_word("fp16", "Compact"), ("fp16", None))
+
+    def test_the_memory_follows_the_format(self):
+        self.assertEqual(QF.KV_BYTES_PER_TOKEN, {"fp16": 20_480, "int8": 10_560, "fp8": 10_560, "k8v4": 8_160, "q4_0": 5_760})
+        gdn = QF.GDN_STATE_BYTES
+        for kv, n in QF.KV_BYTES_PER_TOKEN.items():
+            self.assertAlmostEqual(QF.kv_gib(32768, kv=kv), (32768 * n + gdn) / QF.GIB, places=9)
+        self.assertEqual(QF.kv_gib(32768), QF.kv_gib(32768, kv="fp16"))                      # nothing named: fp16, as before
+        self.assertLess(QF.kv_gib(262144, kv="q4_0"), QF.kv_gib(262144, kv="k8v4"))
+        self.assertLess(QF.kv_gib(262144, kv="k8v4"), QF.kv_gib(262144, kv="int8"))
+        self.assertLess(QF.kv_gib(262144, kv="int8"), QF.kv_gib(262144))
+        self.assertAlmostEqual((QF.kv_gib(32768, kv="int8") - gdn / QF.GIB), 0.35, places=1)     # Q4-KV: 0.35 GB at 32K
+        self.assertAlmostEqual(QF.kv_gib(262144, kv="fp16") - gdn / QF.GIB, 5.0, places=0)
+        a16, a8 = QF.advise(24.0, 64.0, ctx=262144, build="Balanced", kv="fp16"), QF.advise(24.0, 64.0, ctx=262144, build="Balanced", kv="q4_0")
+        self.assertGreater(a16["vram_need_gib"], a8["vram_need_gib"])
+
+    def test_the_gguf_arguments_carry_the_format(self):
+        g = F.gguf_engine_args("/t/trunk", "/t/s2")
+        self.assertEqual(g[g.index("--kv") + 1], "int8")                                     # the default
+        self.assertEqual(g.count("--kv"), 1)
+        for kv in ("fp16", "k8v4", "q4_0"):
+            g = F.gguf_engine_args("/t/trunk", "/t/s2", kv=kv)
+            self.assertEqual(g[g.index("--kv") + 1], kv)
+        g = F.gguf_engine_args("/t/trunk", "/t/s2", kv="k8v8")                               # a word the build does not take
+        self.assertEqual(g[g.index("--kv") + 1], "int8")
+        self.assertNotIn("--kv", F.engine_args("/m/Q.strata", ple="/m/P.gguf", ctx=8192))     # the standalone host takes no --kv (it would exit 2)
+
+
+class MtpSpecK(unittest.TestCase):
+    """`--spec K --spec-min-p 0.5` of the GGUF build's drafter: K = 3 on every card (Q4-SMALL's matrix), one default and an empty per-card override table."""
+
+    def test_k_is_3_everywhere(self):
+        self.assertEqual(QF.MTP_SPEC_DEFAULT, 3)
+        self.assertEqual(QF.mtp_spec_k(), 3)
+        for card in ("NVIDIA GeForce RTX 5090", "RTX 5080", "RTX 3080", "RTX 3060", "RTX 5060", "Radeon RX 9070", "Apple M4"):
+            self.assertEqual(QF.mtp_spec_k(card), 3, card)
+
+    def test_the_per_card_table(self):
+        self.assertEqual(QF.MTP_SPEC_BY_CARD, {})
+        with mock.patch.dict(QF.MTP_SPEC_BY_CARD, {"3060": 2}):
+            self.assertEqual(QF.mtp_spec_k("NVIDIA GeForce RTX 3060"), 2)
+            self.assertEqual(QF.mtp_spec_k("NVIDIA GeForce RTX 4060 Ti"), 3)
+
+    def test_the_arguments(self):
+        self.assertEqual(F.gguf_spec_args(), ["--spec", "3", "--spec-min-p", "0.5"])
+        self.assertEqual(F.gguf_spec_args(2), ["--spec", "2", "--spec-min-p", "0.5"])
+        g = F.gguf_engine_args("/t/trunk", "/t/s2", mtp_rt="/t/rt", spec_k=2)
+        self.assertEqual(g[g.index("--spec") + 1], "2")
+        self.assertEqual(g[g.index("--spec-min-p") + 1], "0.5")
+        g = F.gguf_engine_args("/t/trunk", "/t/s2", mtp_rt="/t/rt")
+        self.assertEqual(g[g.index("--spec") + 1], "3")
+        self.assertEqual(F.MTP_SPEC_CONFIG_KEY, "qwen4_mtp_spec")
+        self.assertEqual(F.MTP_REPO, "Qwen/Qwen4-35B-A3B")                                       # the host name is only in setup.py
+        self.assertEqual(F.HF_REVISION, "849378c8db0d4537b7c6731738147378729d8920")
+        self.assertEqual(F.GGUF_MTP_CHAIN, ("tools/mtp_fetch.py", "tools/mtp_pack.py", "tools/mtp_rt.py"))
+        self.assertEqual(QF.MTP_AUTO_MIN_VRAM_GIB, 6.0)
+
+
+class StrataFloors(unittest.TestCase):
+    """The .strata builds hold the whole build on the card today: below a build's floor it is "short" (until the engine's memory tiering lands); the GGUF build is unaffected."""
+
+    def test_the_table(self):
+        self.assertEqual(QF.STRATA_MIN_VRAM_GIB, {"Compact": 13.0, "Balanced": 22.0, "Ultra": 29.0})
+
+    def test_below_the_floor_is_short_and_says_so(self):
+        for gib in (8.0, 10.0, 12.0, 12.9):
+            self.assertEqual(QF.mode_of("Compact", gib, 64.0), "short", gib)
+            a = QF.advise(gib, 64.0, build="Compact")
+            self.assertEqual(a["mode"], "short")
+            self.assertTrue(any("memory tiering lands" in w and "UD-Q4_K_XL" in w for w in a["warnings"]), a["warnings"])
+        self.assertNotEqual(QF.mode_of("Compact", 16.0, 64.0), "short")
+        self.assertNotEqual(QF.mode_of("Compact", 13.0, 64.0), "short")
+        self.assertEqual(QF.mode_of("Balanced", 21.0, 64.0), "short")
+        self.assertNotEqual(QF.mode_of("Balanced", 24.0, 64.0), "short")
+        self.assertEqual(QF.mode_of("Ultra", 24.0, 128.0), "short")
+        self.assertNotEqual(QF.mode_of("Ultra", 32.0, 128.0), "short")
+
+    def test_a_unified_pool_and_an_unknown_card_have_no_floor(self):
+        self.assertFalse(QF.strata_below_floor("Compact", None))
+        self.assertFalse(QF.strata_below_floor("Compact", 8.0, unified=True))
+        self.assertFalse(QF.strata_below_floor("UD-Q4_K_XL", 8.0))
+        self.assertTrue(QF.strata_below_floor("Compact", 8.0))
+
+    def test_the_rows_mark_the_short_build(self):
+        rows = {r["build"]: r for r in QF.rows(12.0, 64.0)}
+        self.assertEqual(rows["Compact"]["mode"], "short")
+        self.assertFalse(rows["Compact"]["fits"])
+        self.assertEqual(QF.recommend(12.0, 64.0)["build"], "Compact")                           # recommend() is unchanged (the lead decides with the coordinator)
 
 
 if __name__ == "__main__":

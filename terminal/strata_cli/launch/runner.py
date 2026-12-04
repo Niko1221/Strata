@@ -326,7 +326,17 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
             args.extend([flag, value])
 
     if s.family in ("ling-3.2-air", "qwen4-35b-a3b") or str(cfg.get("arch") or "").lower() in ("ling32", "qwen4exp_q4_lite"):     # Ling-3.2-Air and Qwen4-35B-A3B: `--ctx`, and the Vision shard (`--vision FILE`, the encoder's `--vision-device`)
-        if s.context:
+        if str(cfg.get("arch") or "").lower() == "qwen4exp_q4_lite" or s.family == "qwen4-35b-a3b":        # Qwen4: the .strata builds take --max-ctx and no --kv, the GGUF build --max-context and --kv (qwen4_family.KV_CHOICES)
+            from strata_control import qwen4_family as _q4
+            q4b = _q4.build_of_model_name(cfg.get("model_name")) or _q4.build_of_file(_q4.model_arg(args))
+            if s.context:
+                put("--max-context" if _q4.is_gguf_build(q4b) else "--max-ctx", str(int(s.context)))
+            while "--kv" in args:
+                at = args.index("--kv")
+                del args[at:at + 2]
+            if _q4.is_gguf_build(q4b):
+                put("--kv", _q4.kv_word(s.kv, q4b, cfg.get("backend"))[0])
+        elif s.context:
             put("--ctx", str(int(s.context)))
         if s.vision in ("off", "no"):
             for flag in ("--vision", "--vision-device", "--vision-max-pixels"):
@@ -1546,7 +1556,7 @@ class Runner:
         if ctx:
             args += ["--context", str(ctx)]
         args += ["--vision", self.vision_word()]             # (Hy4-Flash: images are on by default; setup takes any word but no / none as "on")
-        if s.kv and not self.is_native_strata_family():      # Qwen/Gyro KV formats
+        if s.kv and (not self.is_native_strata_family() or self.is_qwen4()):      # Qwen/Gyro KV formats, and Qwen4's (setup validates it per build: qwen4_family.KV_CHOICES)
             args += ["--kv", s.kv]
         elif s.kv and self.is_inkling():
             be = None
