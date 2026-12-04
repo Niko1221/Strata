@@ -383,7 +383,12 @@ although the shape is exactly the source's; the type change is what it rejects, 
 `(type changed: BF16 -> F16)` hint.
 
 On an 8 GB card the trade is VRAM against time per picture: the CPU reader costs no VRAM but 30x the time, the GPU
-reader costs 0.9-1.1 GiB, and on this card that comes straight out of the expert cache.
+reader costs 0.9-1.1 GiB, and on this card that comes straight out of the expert cache.  The charge is real and it is
+paid by the engine, not by the tower's own line in the log: with the Q8_0 tower resident on the GPU, the same text
+request decodes at 27-28 tok/s at 32K against 39-42 tok/s with the tower elsewhere, and at 128K the card runs out -
+the engine says `0 MiB of the card's memory are free at the start of this request` and decode collapses to about
+0.6 tok/s.  The CPU reader of section 10 has none of this, which on an 8 GB card is the reason to prefer it over the
+faster GPU encoder unless pictures are the whole workload.
 
 ### What a picture prompt costs the engine
 
