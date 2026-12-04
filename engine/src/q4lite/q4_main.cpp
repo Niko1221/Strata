@@ -38,9 +38,9 @@ struct Opts {
     std::string mtp_path, loop_path, loop_coda = "auto", vision_path;
     std::vector<std::string> image_paths;
     int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, bench_gen = 64;
-    int mtp_steps = 2, loop_passes = 0;
+    int mtp_steps = 2, loop_passes = -1;
     bool info = false, version = false, capture = false, selfcheck = false, ple_check = false;
-    bool act_q8 = false, mtp_check = false;
+    bool act_q8 = false, mtp_check = false, vision_check = false;
 };
 
 std::vector<int> parse_ids(const std::string& s) {
@@ -81,15 +81,22 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--mtp-check") o.mtp_check = true;
         else if (a == "--loop-adapter" || a == "--loop-file") o.loop_path = next();
         else if (a == "--loop-passes" || a == "--loop") o.loop_passes = std::atoi(next());
+        else if (a == "--effort") {
+            const std::string ef = next();
+            if (ef == "off" || ef == "none" || ef == "0") o.loop_passes = 0;
+            else if (ef == "max" || ef == "3") o.loop_passes = 3;
+            else o.loop_passes = 2;
+        }
         else if (a == "--loop-coda") o.loop_coda = next();
         else if (a == "--vision") o.vision_path = next();
+        else if (a == "--vision-check") o.vision_check = true;
         else if (a == "--image") o.image_paths.push_back(next());
         else if (a == "--capture-dir") { o.capture_dir = next(); o.capture = true; }
         else if (a == "--info") o.info = true;
         else if (a == "--version") o.version = true;
         else { std::fprintf(stderr, "strata-q4-lite: unknown option %s\n", a.c_str()); return false; }
     }
-    if (!o.loop_path.empty() && o.loop_passes == 0) o.loop_passes = 2;
+    if (o.loop_passes < 0) o.loop_passes = o.loop_path.empty() ? 0 : 2;
     return true;
 }
 
@@ -347,6 +354,11 @@ bool prefill_prompt_with_mtp(Q4Engine& eng, MtpEngine* mtp, const int* ids, int 
 }  // namespace
 
 int main(int argc, char** argv) {
+#if defined(_WIN32) && defined(STRATA_USE_SYCL)
+    if (!std::getenv("STRATA_SY_L0_V2") || std::getenv("STRATA_SY_L0_V2")[0] != '0') {
+        if (!std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2")) _putenv_s("SYCL_UR_USE_LEVEL_ZERO_V2", "1");
+    }
+#endif
     Opts o;
     if (!parse_args(argc, argv, o)) return 2;
     if (o.version) { std::printf("strata-q4-lite %s\n", Q4LITE_VERSION); return 0; }
@@ -371,6 +383,16 @@ int main(int argc, char** argv) {
     if (o.ple_check) {
         if (o.ple.empty()) { std::fprintf(stderr, "--ple-check requires --ple-gguf PATH\n"); return 2; }
         return run_ple_check(f.cfg(), o.ple, o.ple2);
+    }
+    if (o.vision_check) {
+        if (o.vision_path.empty() || o.image_paths.empty()) {
+            std::fprintf(stderr, "--vision-check requires --vision PATH and --image IMG.png\n");
+            return 2;
+        }
+        Q4Vision vis;
+        if (!vis.load(o.vision_path, o.device, err)) { std::fprintf(stderr, "Vision load: %s\n", err.c_str()); return 1; }
+        if (!vis.selfcheck_image(o.image_paths[0], err)) { std::fprintf(stderr, "Vision check: %s\n", err.c_str()); return 1; }
+        return 0;
     }
 
     GpuModel model;
@@ -521,7 +543,7 @@ int main(int argc, char** argv) {
             std::vector<int> mtp_toks;
             MtpStats ms{};
             const auto md0 = std::chrono::steady_clock::now();
-            if (!mtp_eng->generate_greedy(eng, first_tok, d_r39_save, o.bench_gen, o.mtp_steps, mtp_toks, ms, err)) {
+            if (!mtp_eng->generate_greedy(eng, first_tok, d_r39_save, o.bench_gen, o.mtp_steps, mtp_toks, ms, err, prompt.data(), p_len)) {
                 std::fprintf(stderr, "bench mtp decode: %s\n", err.c_str());
                 return 1;
             }
@@ -605,7 +627,7 @@ int main(int argc, char** argv) {
                 float* d_r39 = nullptr;
                 cudaMalloc(reinterpret_cast<void**>(&d_r39), h_last_r39.size() * sizeof(float));
                 cudaMemcpy(d_r39, h_last_r39.data(), h_last_r39.size() * sizeof(float), cudaMemcpyHostToDevice);
-                const bool ok = mtp_eng->generate_greedy(eng, first_tok, d_r39, o.gen, o.mtp_steps, out, ms, err);
+                const bool ok = mtp_eng->generate_greedy(eng, first_tok, d_r39, o.gen, o.mtp_steps, out, ms, err, ids.data(), static_cast<int>(ids.size()));
                 cudaFree(d_r39);
                 if (!ok) { std::fprintf(stderr, "mtp generate: %s\n", err.c_str()); return 1; }
             } else {

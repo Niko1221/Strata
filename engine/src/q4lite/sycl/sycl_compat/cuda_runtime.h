@@ -23,16 +23,28 @@ inline bool ensure_env() {
     const char* r = std::getenv("STRATA_SY_RELAXED_LIMITS");
     if (!r || r[0] != '0') {
 #ifdef _WIN32
+        const char* v2 = std::getenv("STRATA_SY_L0_V2");
+        if ((!v2 || v2[0] != '0') && !std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2"))
+            _putenv_s("SYCL_UR_USE_LEVEL_ZERO_V2", "1");
         if (!std::getenv("UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS"))
             _putenv_s("UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS", "1");
         if (!std::getenv("SYCL_UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS"))
             _putenv_s("SYCL_UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS", "1");
         if (!std::getenv("ZE_FLAT_DEVICE_HIERARCHY"))
             _putenv_s("ZE_FLAT_DEVICE_HIERARCHY", "FLAT");
+        if (!std::getenv("STRATA_L32_TRUNK_XMX_MIN"))
+            _putenv_s("STRATA_L32_TRUNK_XMX_MIN", "16");
+        if (!std::getenv("STRATA_L32_TRUNK_XMX_TILES"))
+            _putenv_s("STRATA_L32_TRUNK_XMX_TILES", "16");
+        if (!std::getenv("STRATA_L32_MOE_XMX_MIN"))
+            _putenv_s("STRATA_L32_MOE_XMX_MIN", "4");
 #else
         setenv("UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS", "1", 0);
         setenv("SYCL_UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS", "1", 0);
         setenv("ZE_FLAT_DEVICE_HIERARCHY", "FLAT", 0);
+        setenv("STRATA_L32_TRUNK_XMX_MIN", "16", 0);
+        setenv("STRATA_L32_TRUNK_XMX_TILES", "16", 0);
+        setenv("STRATA_L32_MOE_XMX_MIN", "4", 0);
 #endif
     }
     return true;

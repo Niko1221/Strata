@@ -38,23 +38,15 @@ inline float gelu_erf_host(float x) {
 }  // namespace
 
 struct Q4Vision::Impl {
-    float *d_fc1_w = nullptr, *d_fc1_b = nullptr;
-    float *d_fc2_w = nullptr, *d_fc2_b = nullptr;
-    uint64_t gpu_bytes = 0;
-    void release_gpu() {
-        if (d_fc1_w) { cudaFree(d_fc1_w); d_fc1_w = nullptr; }
-        if (d_fc1_b) { cudaFree(d_fc1_b); d_fc1_b = nullptr; }
-        if (d_fc2_w) { cudaFree(d_fc2_w); d_fc2_w = nullptr; }
-        if (d_fc2_b) { cudaFree(d_fc2_b); d_fc2_b = nullptr; }
-        gpu_bytes = 0;
-    }
+    gpu::Q4VisionGpuArena gpu_vit;
+    void release_gpu(int dev) { gpu::vision_gpu_free(gpu_vit, dev); }
 };
 
 Q4Vision::Q4Vision() : p_(new Impl) {}
 Q4Vision::~Q4Vision() { release(); delete p_; p_ = nullptr; }
 
 void Q4Vision::release() {
-    if (p_) p_->release_gpu();
+    if (p_) p_->release_gpu(device_);
     w_ = ling32::VisionWeights{};
     fc1_w_.clear(); fc1_b_.clear(); fc2_w_.clear(); fc2_b_.clear();
     total_bytes_ = 0;
@@ -178,25 +170,9 @@ bool Q4Vision::load(const std::string& path, int device, std::string& err) {
         if (!ok) return false;
     }
 
-    // Upload Qwen4 merger weights (~118 MiB FP32) to GPU if headroom permits; else compute merger on host seamlessly
-    if (cudaSetDevice(device) == cudaSuccess) {
-        size_t free_b = 0, tot_b = 0;
-        cudaMemGetInfo(&free_b, &tot_b);
-        const size_t need = (fc1_w_.size() + fc1_b_.size() + fc2_w_.size() + fc2_b_.size()) * 4;
-        if (free_b > need + (1536ull << 20)) {
-            if (cudaMalloc(reinterpret_cast<void**>(&p_->d_fc1_w), fc1_w_.size() * 4) == cudaSuccess &&
-                cudaMalloc(reinterpret_cast<void**>(&p_->d_fc1_b), fc1_b_.size() * 4) == cudaSuccess &&
-                cudaMalloc(reinterpret_cast<void**>(&p_->d_fc2_w), fc2_w_.size() * 4) == cudaSuccess &&
-                cudaMalloc(reinterpret_cast<void**>(&p_->d_fc2_b), fc2_b_.size() * 4) == cudaSuccess) {
-                cudaMemcpy(p_->d_fc1_w, fc1_w_.data(), fc1_w_.size() * 4, cudaMemcpyHostToDevice);
-                cudaMemcpy(p_->d_fc1_b, fc1_b_.data(), fc1_b_.size() * 4, cudaMemcpyHostToDevice);
-                cudaMemcpy(p_->d_fc2_w, fc2_w_.data(), fc2_w_.size() * 4, cudaMemcpyHostToDevice);
-                cudaMemcpy(p_->d_fc2_b, fc2_b_.data(), fc2_b_.size() * 4, cudaMemcpyHostToDevice);
-                p_->gpu_bytes = need;
-            } else {
-                p_->release_gpu();
-            }
-        }
+    {
+        std::string gerr;
+        (void)gpu::vision_gpu_upload(w_, fc1_w_, fc1_b_, fc2_w_, fc2_b_, device, p_->gpu_vit, gerr);
     }
 
     total_bytes_ = rd.header().sections[sec_id].byte_length;
@@ -205,12 +181,24 @@ bool Q4Vision::load(const std::string& path, int device, std::string& err) {
 }
 
 bool Q4Vision::encode_image(const std::string& image_path, std::vector<float>& out_embeds, std::pair<int, int>& grid_hw,
-                            double& encode_ms, std::string& err) {
+                            double& encode_ms, std::string& err, bool force_cpu) {
     if (!loaded_) { err = "vision encoder is not loaded"; return false; }
     const auto t0 = std::chrono::steady_clock::now();
     ling32::PreparedImage prep;
     if (!ling32::vision_prepare_file(w_.c, image_path, prep, err)) return false;
     grid_hw = {prep.gh, prep.gw};
+
+#if defined(STRATA_USE_SYCL)
+    if (!force_cpu && p_->gpu_vit.arena) {
+        std::string gerr;
+        if (gpu::vision_gpu_encode(w_.c, p_->gpu_vit, prep, device_, out_embeds, gerr)) {
+            encode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            return true;
+        }
+    }
+#else
+    (void)force_cpu;
+#endif
 
     ling32::VisionCheckpoints ck;
     std::vector<float> dummy_out;
@@ -223,26 +211,6 @@ bool Q4Vision::encode_image(const std::string& image_path, std::vector<float>& o
     }
 
     out_embeds.resize(static_cast<size_t>(T) * O);
-    if (p_->d_fc1_w && cudaSetDevice(device_) == cudaSuccess) {
-        float *d_in = nullptr, *d_mid = nullptr, *d_out = nullptr;
-        if (cudaMalloc(reinterpret_cast<void**>(&d_in), static_cast<size_t>(T) * MD * 4) == cudaSuccess &&
-            cudaMalloc(reinterpret_cast<void**>(&d_mid), static_cast<size_t>(T) * MD * 4) == cudaSuccess &&
-            cudaMalloc(reinterpret_cast<void**>(&d_out), static_cast<size_t>(T) * O * 4) == cudaSuccess) {
-            cudaMemcpy(d_in, ck.merged.data(), static_cast<size_t>(T) * MD * 4, cudaMemcpyHostToDevice);
-            L::gemv_f32(p_->d_fc1_w, MD, MD, d_in, T, d_mid, nullptr);
-            gpu::bias_gelu_erf(d_mid, p_->d_fc1_b, T, MD, nullptr);
-            L::gemv_f32(p_->d_fc2_w, O, MD, d_mid, T, d_out, nullptr);
-            gpu::bias_add(d_out, p_->d_fc2_b, T, O, nullptr);
-            cudaMemcpy(out_embeds.data(), d_out, out_embeds.size() * 4, cudaMemcpyDeviceToHost);
-            cudaDeviceSynchronize();
-            cudaFree(d_in); cudaFree(d_mid); cudaFree(d_out);
-            encode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            return true;
-        }
-        cudaFree(d_in); cudaFree(d_mid); cudaFree(d_out);
-    }
-
-    // Host fallback for merger (4608 -> 4608 -> 2048)
     std::vector<float> mid(static_cast<size_t>(T) * MD);
     for (int t = 0; t < T; ++t) {
         const float* xr = ck.merged.data() + static_cast<size_t>(t) * MD;
@@ -262,6 +230,29 @@ bool Q4Vision::encode_image(const std::string& image_path, std::vector<float>& o
         }
     }
     encode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
+bool Q4Vision::selfcheck_image(const std::string& image_path, std::string& err) {
+    if (!loaded_) { err = "vision encoder is not loaded"; return false; }
+    if (!p_->gpu_vit.arena) { err = "vision GPU encoder not uploaded (insufficient free VRAM)"; return false; }
+    std::vector<float> e_gpu, e_cpu;
+    std::pair<int, int> g1, g2;
+    double gpu_ms = 0.0, cpu_ms = 0.0;
+    if (!encode_image(image_path, e_gpu, g1, gpu_ms, err, false)) return false;
+    if (!encode_image(image_path, e_cpu, g2, cpu_ms, err, true)) return false;
+    if (e_gpu.size() != e_cpu.size() || e_gpu.empty()) { err = "vision selfcheck: size mismatch"; return false; }
+    double dot = 0.0, ng = 0.0, nc = 0.0, max_abs = 0.0;
+    for (size_t i = 0; i < e_gpu.size(); ++i) {
+        const double a = e_gpu[i], b = e_cpu[i];
+        dot += a * b; ng += a * a; nc += b * b;
+        max_abs = std::max(max_abs, std::fabs(a - b));
+    }
+    const double cos_v = dot / (std::sqrt(ng * nc) + 1e-30);
+    const bool ok = std::isfinite(cos_v) && cos_v > 0.999;
+    std::printf("VISION-CHECK %s: tokens=%zu gpu_vs_cpu_cos=%.6f max_abs=%.3e gpu_ms=%.1f cpu_ms=%.1f\n",
+                ok ? "PASS" : "FAIL", e_gpu.size() / static_cast<size_t>(w_.c.out_dim), cos_v, max_abs, gpu_ms, cpu_ms);
+    if (!ok) { err = "vision GPU vs CPU cosine below 0.999"; return false; }
     return true;
 }
 

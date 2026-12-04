@@ -116,6 +116,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     if (!loop || !loop->loaded()) opt.loop_passes = 0;
     const Q4Cfg& c = model.cfg;
     if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;
+    L::g_tc_min_n = opt.moe_tc_min_n;
     Impl& I = *p_;
     I.V = c.V;
     I.ple = ple;
@@ -284,7 +285,6 @@ bool Q4Engine::rollback(int n_keep, std::string& err) {
         if (n_keep > 0) {
             gpu::ple_hist_advance(I.ple_gvn, I.ple_hist, I.ple_tmp, n_keep, c.hcD(), c.ple_conv_k, c.ngram, I.s);
         }
-        cudaStreamSynchronize(I.s);
     }
     I.ple_ctx[0] = I.ple_ctx_save[0];
     I.ple_ctx[1] = I.ple_ctx_save[1];
@@ -406,28 +406,42 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
 
         for (int sub = 0; sub < 2; ++sub) {
             const HcWeights& hw = sub == 0 ? Ly.hc_attn : Ly.hc_mlp;
-            gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, s);
-            if (use_q8) {
-                L::quant_q8(I.hn, I.q8_hd, N, HD, true, s);
-                gemv_dense(hw.down, I.q8_hd, true, N, I.t, c.hc_rank, s);
-                gemv_dense(hw.inject, I.q8_hd, true, N, I.raw, c.hc, s);
-                gpu::hc_down_act(I.t, N, c.hc_rank, c.hc, s);
-                L::quant_q8(I.t, I.q8_hd, N, c.hc_rank, true, s);
-                gemv_dense(hw.up, I.q8_hd, true, N, I.u, HD, s);
+            const bool fuse_rot = !opt.capture;
+            if (fuse_rot) {
+                gpu::hc_norm_rot(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, I.rot, I.q8_hd, use_q8, s);
+                const void* hn_rot = use_q8 ? static_cast<const void*>(I.q8_hd) : static_cast<const void*>(I.rot);
+                gemv_dense(hw.down, hn_rot, use_q8, N, I.t, c.hc_rank, s);
+                gemv_dense(hw.inject, hn_rot, use_q8, N, I.raw, c.hc, s);
+                gpu::hc_down_act_rot(I.t, N, c.hc_rank, c.hc, I.trot, I.q8_hd, use_q8, s);
+                const void* t_rot = use_q8 ? static_cast<const void*>(I.q8_hd) : static_cast<const void*>(I.trot);
+                gemv_dense(hw.up, t_rot, use_q8, N, I.u, HD, s);
+                gpu::hc_mix_rot(I.u, I.hn, N, c.hc, D, I.x, I.xr, I.q8_hd, use_q8, s);
             } else {
-                L::fwht128(I.hn, I.rot, N, HD, s);
-                gemv_dense(hw.down, I.rot, false, N, I.t, c.hc_rank, s);
-                gpu::hc_down_act(I.t, N, c.hc_rank, c.hc, s);
-                L::fwht128(I.t, I.trot, N, c.hc_rank, s);
-                gemv_dense(hw.up, I.trot, false, N, I.u, HD, s);
-                gemv_dense(hw.inject, I.rot, false, N, I.raw, c.hc, s);
+                gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, s);
+                if (use_q8) {
+                    L::quant_q8(I.hn, I.q8_hd, N, HD, true, s);
+                    gemv_dense(hw.down, I.q8_hd, true, N, I.t, c.hc_rank, s);
+                    gemv_dense(hw.inject, I.q8_hd, true, N, I.raw, c.hc, s);
+                    gpu::hc_down_act(I.t, N, c.hc_rank, c.hc, s);
+                    L::quant_q8(I.t, I.q8_hd, N, c.hc_rank, true, s);
+                    gemv_dense(hw.up, I.q8_hd, true, N, I.u, HD, s);
+                } else {
+                    L::fwht128(I.hn, I.rot, N, HD, s);
+                    gemv_dense(hw.down, I.rot, false, N, I.t, c.hc_rank, s);
+                    gpu::hc_down_act(I.t, N, c.hc_rank, c.hc, s);
+                    L::fwht128(I.t, I.trot, N, c.hc_rank, s);
+                    gemv_dense(hw.up, I.trot, false, N, I.u, HD, s);
+                    gemv_dense(hw.inject, I.rot, false, N, I.raw, c.hc, s);
+                }
+                gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, s);
             }
-            gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, s);
             if (pass == 0 && opt.capture) capture(il, sub == 0 ? "attn_x" : "mlp_x", I.x, D);
 
             if (sub == 0) {
                 const void* act_rot = nullptr;
-                if (use_q8) {
+                if (fuse_rot) {
+                    act_rot = use_q8 ? static_cast<const void*>(I.q8_hd) : static_cast<const void*>(I.xr);
+                } else if (use_q8) {
                     L::quant_q8(I.x, I.q8_hd, N, D, true, s);
                     act_rot = I.q8_hd;
                 } else {
@@ -441,12 +455,11 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
                 if (pass == 0 && opt.capture) capture(il, "mixer_y", I.y, D);
             } else {
                 const MoeLayer& e = Ly.moe;
-                L::gemv_f32(e.gate, c.n_exp, D, I.x, N, I.rlog, s);
+                gpu::gemv2_f32(e.gate, c.n_exp, I.rlog, e.sh_gate_w, 1, I.sg, D, I.x, N, s);
                 gpu::route_topk(I.rlog, N, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, s);
-                L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s);
 
                 if (use_q8) {
-                    L::quant_q8(I.x, I.q8_hd, N, D, true, s);
+                    if (!fuse_rot) L::quant_q8(I.x, I.q8_hd, N, D, true, s);
                     gemv_dense(e.sh_gate, I.q8_hd, true, N, I.sh_g, c.I_shared, s);
                     gemv_dense(e.sh_up, I.q8_hd, true, N, I.sh_u, c.I_shared, s);
                     gpu::swiglu_f32(I.sh_g, I.sh_u, N * c.I_shared, I.sh_a, s);
@@ -454,8 +467,14 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
                     L::quant_q8(I.sh_a, I.q8_hd, N, c.I_shared, true, s);
                     gemv_dense(e.sh_down, I.q8_hd, true, N, I.sh_y, D, s);
                 } else {
-                    L::fwht128(I.x, I.xr, N, D, s);
-                    L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s);
+                    if (!fuse_rot) L::fwht128(I.x, I.xr, N, D, s);
+                    if (opt.moe_tc_min_n > 0 && N >= opt.moe_tc_min_n) {
+                        gemv_dense(e.sh_gate, I.xr, false, N, I.sh_g, c.I_shared, s);
+                        gemv_dense(e.sh_up, I.xr, false, N, I.sh_u, c.I_shared, s);
+                        gpu::swiglu_f32(I.sh_g, I.sh_u, N * c.I_shared, I.sh_a, s);
+                    } else {
+                        L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s);
+                    }
                     L::fwht128(I.sh_a, I.shr, N, c.I_shared, s);
                     gemv_dense(e.sh_down, I.shr, false, N, I.sh_y, D, s);
                     moe_routed(*m_, I.moe, opt.moe_tc_min_n, il, N, I.ridx, I.xr, false, I.gu, I.act, I.ye, s);

@@ -26,6 +26,13 @@ inline float bf16_to_f32(uint16_t b) {
     return f;
 }
 
+inline uint16_t f32_to_bf16(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
 bool cu_ok(cudaError_t e, const char* what, std::string& err) {
     if (e == cudaSuccess) return true;
     err = std::string(what) + ": " + cudaGetErrorString(e);
@@ -90,87 +97,104 @@ bool MtpModel::load(const std::string& path, int device, std::string& err) {
     struct Req {
         std::string name;
         int64_t numel;
-        const float** slot;
-        size_t f_off;
+        bool as_bf16;
+        void* slot_ptr;
+        size_t byte_off;
     };
     std::vector<Req> reqs;
-    size_t total_floats = 0;
-    auto plan = [&](const std::string& name, int64_t numel, const float** slot) {
-        total_floats = (total_floats + 63) & ~size_t(63);
-        reqs.push_back(Req{name, numel, slot, total_floats});
-        total_floats += static_cast<size_t>(numel);
+    size_t total_bytes = 0;
+    auto plan_f32 = [&](const std::string& name, int64_t numel, const float** slot) {
+        total_bytes = (total_bytes + 255) & ~size_t(255);
+        reqs.push_back(Req{name, numel, false, slot, total_bytes});
+        total_bytes += static_cast<size_t>(numel) * 4;
+    };
+    auto plan_bf16 = [&](const std::string& name, int64_t numel, const uint16_t** slot) {
+        total_bytes = (total_bytes + 255) & ~size_t(255);
+        reqs.push_back(Req{name, numel, true, slot, total_bytes});
+        total_bytes += static_cast<size_t>(numel) * 2;
     };
 
     constexpr int64_t D = 2048, HD = 8192, R = 256, I = 512;
-    plan("mtp.pre_fc_norm_embedding.weight", D,      &w.pre_emb_norm);
-    plan("mtp.pre_fc_norm_hidden.weight",    HD,     &w.pre_hid_norm);
-    plan("mtp.fc_embedding.weight",          D * D,  &w.fc_emb);
-    plan("mtp.fc_hidden.weight",             D * D,  &w.fc_hid);
+    plan_f32 ("mtp.pre_fc_norm_embedding.weight", D,      &w.pre_emb_norm);
+    plan_f32 ("mtp.pre_fc_norm_hidden.weight",    HD,     &w.pre_hid_norm);
+    plan_bf16("mtp.fc_embedding.weight",          D * D,  &w.fc_emb);
+    plan_bf16("mtp.fc_hidden.weight",             D * D,  &w.fc_hid);
 
-    plan("mtp.layers.0.attn_hyper_connection.hc_norm.weight",               HD,      &w.ahc_norm);
-    plan("mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight", R * HD,  &w.ahc_down);
-    plan("mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight",   HD * R,  &w.ahc_up);
-    plan("mtp.layers.0.attn_hyper_connection.block_inject_weight.weight",   4 * HD,  &w.ahc_inj);
+    plan_f32 ("mtp.layers.0.attn_hyper_connection.hc_norm.weight",               HD,      &w.ahc_norm);
+    plan_bf16("mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight", R * HD,  &w.ahc_down);
+    plan_bf16("mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight",   HD * R,  &w.ahc_up);
+    plan_bf16("mtp.layers.0.attn_hyper_connection.block_inject_weight.weight",   4 * HD,  &w.ahc_inj);
 
-    plan("mtp.layers.0.mlp_hyper_connection.hc_norm.weight",                HD,      &w.mhc_norm);
-    plan("mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight",  R * HD,  &w.mhc_down);
-    plan("mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight",    HD * R,  &w.mhc_up);
-    plan("mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight",    4 * HD,  &w.mhc_inj);
+    plan_f32 ("mtp.layers.0.mlp_hyper_connection.hc_norm.weight",                HD,      &w.mhc_norm);
+    plan_bf16("mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight",  R * HD,  &w.mhc_down);
+    plan_bf16("mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight",    HD * R,  &w.mhc_up);
+    plan_bf16("mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight",    4 * HD,  &w.mhc_inj);
 
-    plan("mtp.hyper_connection_mixer.hc_norm.weight",                       HD,      &w.fhc_norm);
-    plan("mtp.hyper_connection_mixer.input_mix_weight_down.weight",         R * HD,  &w.fhc_down);
-    plan("mtp.hyper_connection_mixer.input_mix_weight_up.weight",           HD * R,  &w.fhc_up);
+    plan_f32 ("mtp.hyper_connection_mixer.hc_norm.weight",                       HD,      &w.fhc_norm);
+    plan_bf16("mtp.hyper_connection_mixer.input_mix_weight_down.weight",         R * HD,  &w.fhc_down);
+    plan_bf16("mtp.hyper_connection_mixer.input_mix_weight_up.weight",           HD * R,  &w.fhc_up);
 
-    plan("mtp.layers.0.self_attn.q_proj.weight",                 8192 * D,    &w.q_proj);
-    plan("mtp.layers.0.self_attn.k_proj.weight",                 512 * D,     &w.k_proj);
-    plan("mtp.layers.0.self_attn.v_proj.weight",                 512 * D,     &w.v_proj);
-    plan("mtp.layers.0.self_attn.o_proj.weight",                 D * 4096,    &w.o_proj);
-    plan("mtp.layers.0.self_attn.q_norm.weight",                 256,         &w.q_norm);
-    plan("mtp.layers.0.self_attn.k_norm.weight",                 256,         &w.k_norm);
-    plan("mtp.layers.0.self_attn.indexer.index_qk_proj.weight",  640 * D,     &w.ix_qk);
-    plan("mtp.layers.0.self_attn.indexer.q_layernorm.weight",    128,         &w.ix_q_ln);
-    plan("mtp.layers.0.self_attn.indexer.k_layernorm.weight",    128,         &w.ix_k_ln);
+    plan_bf16("mtp.layers.0.self_attn.q_proj.weight",                 8192 * D,    &w.q_proj);
+    plan_bf16("mtp.layers.0.self_attn.k_proj.weight",                 512 * D,     &w.k_proj);
+    plan_bf16("mtp.layers.0.self_attn.v_proj.weight",                 512 * D,     &w.v_proj);
+    plan_bf16("mtp.layers.0.self_attn.o_proj.weight",                 D * 4096,    &w.o_proj);
+    plan_f32 ("mtp.layers.0.self_attn.q_norm.weight",                 256,         &w.q_norm);
+    plan_f32 ("mtp.layers.0.self_attn.k_norm.weight",                 256,         &w.k_norm);
+    plan_bf16("mtp.layers.0.self_attn.indexer.index_qk_proj.weight",  640 * D,     &w.ix_qk);
+    plan_f32 ("mtp.layers.0.self_attn.indexer.q_layernorm.weight",    128,         &w.ix_q_ln);
+    plan_f32 ("mtp.layers.0.self_attn.indexer.k_layernorm.weight",    128,         &w.ix_k_ln);
 
-    plan("mtp.layers.0.mlp.gate.weight",                         256 * D,     &w.router);
-    plan("mtp.layers.0.mlp.shared_expert.gate_proj.weight",      I * D,       &w.sh_g);
-    plan("mtp.layers.0.mlp.shared_expert.up_proj.weight",        I * D,       &w.sh_u);
-    plan("mtp.layers.0.mlp.shared_expert.down_proj.weight",      D * I,       &w.sh_d);
-    plan("mtp.layers.0.mlp.shared_expert_gate.weight",           D,           &w.sh_gate);
+    plan_f32 ("mtp.layers.0.mlp.gate.weight",                         256 * D,     &w.router);
+    plan_bf16("mtp.layers.0.mlp.shared_expert.gate_proj.weight",      I * D,       &w.sh_g);
+    plan_bf16("mtp.layers.0.mlp.shared_expert.up_proj.weight",        I * D,       &w.sh_u);
+    plan_bf16("mtp.layers.0.mlp.shared_expert.down_proj.weight",      D * I,       &w.sh_d);
+    plan_f32 ("mtp.layers.0.mlp.shared_expert_gate.weight",           D,           &w.sh_gate);
 
     const uint64_t sec1_base = rd.header().sections[1].file_offset;
-    std::vector<float> h_trunk(total_floats, 0.0f);
+    std::vector<uint8_t> h_trunk(total_bytes, 0);
     std::vector<uint16_t> bf_tmp;
+    std::vector<float> f32_tmp;
     for (const Req& r : reqs) {
         auto it = T.find(r.name);
         if (it == T.end()) { err = "MTP missing trunk tensor: " + r.name; return false; }
         int64_t ne = 1;
         for (int64_t d : it->second.shape) ne *= d;
         if (ne != r.numel) { err = "MTP shape mismatch on " + r.name; return false; }
-        float* dst = h_trunk.data() + r.f_off;
-        if (it->second.fmt == "BF16") {
-            if (it->second.bytes != static_cast<uint64_t>(r.numel) * 2) { err = "MTP byte size mismatch on " + r.name; return false; }
-            bf_tmp.resize(static_cast<size_t>(r.numel));
-            if (!rd.read_at(sec1_base + it->second.off, bf_tmp.data(), it->second.bytes, err)) return false;
-            for (int64_t i = 0; i < r.numel; ++i) dst[i] = bf16_to_f32(bf_tmp[static_cast<size_t>(i)]);
-        } else if (it->second.fmt == "F32") {
-            if (it->second.bytes != static_cast<uint64_t>(r.numel) * 4) { err = "MTP byte size mismatch on " + r.name; return false; }
-            if (!rd.read_at(sec1_base + it->second.off, dst, it->second.bytes, err)) return false;
+        uint8_t* dst = h_trunk.data() + r.byte_off;
+        if (r.as_bf16) {
+            uint16_t* dst16 = reinterpret_cast<uint16_t*>(dst);
+            if (it->second.fmt == "BF16") {
+                if (!rd.read_at(sec1_base + it->second.off, dst16, static_cast<size_t>(r.numel) * 2, err)) return false;
+            } else if (it->second.fmt == "F32") {
+                f32_tmp.resize(static_cast<size_t>(r.numel));
+                if (!rd.read_at(sec1_base + it->second.off, f32_tmp.data(), static_cast<size_t>(r.numel) * 4, err)) return false;
+                for (int64_t i = 0; i < r.numel; ++i) dst16[i] = f32_to_bf16(f32_tmp[static_cast<size_t>(i)]);
+            } else {
+                err = "MTP unsupported trunk format " + it->second.fmt + " on " + r.name;
+                return false;
+            }
         } else {
-            err = "MTP unsupported trunk format " + it->second.fmt + " on " + r.name;
-            return false;
+            float* dst32 = reinterpret_cast<float*>(dst);
+            if (it->second.fmt == "BF16") {
+                bf_tmp.resize(static_cast<size_t>(r.numel));
+                if (!rd.read_at(sec1_base + it->second.off, bf_tmp.data(), static_cast<size_t>(r.numel) * 2, err)) return false;
+                for (int64_t i = 0; i < r.numel; ++i) dst32[i] = bf16_to_f32(bf_tmp[static_cast<size_t>(i)]);
+            } else if (it->second.fmt == "F32") {
+                if (!rd.read_at(sec1_base + it->second.off, dst32, static_cast<size_t>(r.numel) * 4, err)) return false;
+            } else {
+                err = "MTP unsupported trunk format " + it->second.fmt + " on " + r.name;
+                return false;
+            }
         }
     }
 
-    // Load 256 routed experts from Section 3 + Section 4.
-    // Note: MTP.strata writes W_gu at slab offset 0 (without a 1024-byte S_xd prefix); when dn_offset == aligned(gu_bytes),
-    // we prepend 512 x fp16(1.0) (1024 B) so ExpertDesc matches main GpuModel's slab layout bit-for-bit.
     const auto& dir = rd.expert_directory();
     if (dir.size() != 256) { err = "MTP expected 256 experts in Section 3, got " + std::to_string(dir.size()); return false; }
     h_experts_.resize(256);
     std::vector<uint8_t> h_sec4;
     h_sec4.reserve(200ull << 20);
     uint16_t ones_f16[512];
-    for (int i = 0; i < 512; ++i) ones_f16[i] = 0x3C00u;   // IEEE fp16 1.0f
+    for (int i = 0; i < 512; ++i) ones_f16[i] = 0x3C00u;
 
     std::vector<uint8_t> body;
     const size_t sb_gu = (1024 * 2048) / 256;
@@ -186,11 +210,8 @@ bool MtpModel::load(const std::string& path, int device, std::string& err) {
         if (has_sxd) {
             h_sec4.insert(h_sec4.end(), body.begin(), body.end());
             ExpertDesc d{};
-            d.off = dst_off;
-            d.gu_code = ent.gu_code_id;
-            d.dn_code = ent.dn_code_id;
-            d.dn_off = ent.dn_offset;
-            d.body_bytes = ent.body_bytes;
+            d.off = dst_off; d.gu_code = ent.gu_code_id; d.dn_code = ent.dn_code_id;
+            d.dn_off = ent.dn_offset; d.body_bytes = ent.body_bytes;
             h_experts_[eid] = d;
         } else {
             if (ent.dn_offset != gu_al) {
@@ -201,19 +222,16 @@ bool MtpModel::load(const std::string& path, int device, std::string& err) {
             h_sec4.insert(h_sec4.end(), p1, p1 + 1024);
             h_sec4.insert(h_sec4.end(), body.begin(), body.end());
             ExpertDesc d{};
-            d.off = dst_off;
-            d.gu_code = ent.gu_code_id;
-            d.dn_code = ent.dn_code_id;
-            d.dn_off = ent.dn_offset + 1024;
-            d.body_bytes = static_cast<uint32_t>(body.size() + 1024);
+            d.off = dst_off; d.gu_code = ent.gu_code_id; d.dn_code = ent.dn_code_id;
+            d.dn_off = ent.dn_offset + 1024; d.body_bytes = static_cast<uint32_t>(body.size() + 1024);
             h_experts_[eid] = d;
         }
     }
 
     if (!cu_ok(cudaSetDevice(device), "MTP cudaSetDevice", err)) return false;
-    trunk_bytes_ = total_floats * sizeof(float);
+    trunk_bytes_ = total_bytes;
     sec4_bytes_  = h_sec4.size();
-    if (!dalloc(&trunk_arena_, total_floats, "MTP trunk", err) ||
+    if (!dalloc(&trunk_arena_, total_bytes, "MTP trunk", err) ||
         !dalloc(&sec4_, h_sec4.size(), "MTP experts", err) ||
         !dalloc(&d_experts_, 256, "MTP expert dir", err)) {
         release();
@@ -225,7 +243,10 @@ bool MtpModel::load(const std::string& path, int device, std::string& err) {
         release();
         return false;
     }
-    for (const Req& r : reqs) *r.slot = trunk_arena_ + r.f_off;
+    for (const Req& r : reqs) {
+        if (r.as_bf16) *static_cast<const uint16_t**>(r.slot_ptr) = reinterpret_cast<const uint16_t*>(trunk_arena_ + r.byte_off);
+        else *static_cast<const float**>(r.slot_ptr) = reinterpret_cast<const float*>(trunk_arena_ + r.byte_off);
+    }
     return true;
 }
 
@@ -256,8 +277,8 @@ struct MtpEngine::Impl {
     float *d_rlog = nullptr, *d_rw = nullptr, *d_sh_g = nullptr, *d_sh_u = nullptr, *d_sh_a = nullptr, *d_sh_y = nullptr, *d_sg = nullptr;
     float *d_gu = nullptr, *d_act = nullptr, *d_ye = nullptr;
     float *d_lg = nullptr;
+    L::Q8Blk *d_q8_in = nullptr, *d_q8_mid = nullptr;
 
-    // Step forward: computes d_Rout [N, 8192] and optionally top-1 argmax of the LAST row (when h_top1 != nullptr)
     bool step_batch(const GpuModel& main, const MtpModel& mtp, const float* d_R_in, const int* h_ids, int N, int pos0,
                     float* d_Rout, int* h_top1, AttnVerifyBuf* vb, std::string& err) {
         const Q4Cfg& c = main.cfg;
@@ -266,79 +287,70 @@ struct MtpEngine::Impl {
 
         if (!cu_ok(cudaMemcpyAsync(d_ids, h_ids, static_cast<size_t>(N) * sizeof(int), cudaMemcpyHostToDevice, s), "MTP ids H2D", err)) return false;
         L::embed_s8k(main.embed.p, D, d_ids, N, d_x, s);
-        L::fwht128(d_x, d_emb, N, D, s);   // un-rotate main embed_tokens back to plain domain
+        L::fwht128(d_x, d_emb, N, D, s);
 
         gpu::rmsnorm_1pw(d_emb, W.pre_emb_norm, N, D, c.eps, d_en, s);
-        L::gemv_f32(W.fc_emb, D, D, d_en, N, d_e2, s);
+        gpu::gemv_bf16(W.fc_emb, D, D, d_en, N, d_e2, s);
 
         gpu::rmsnorm_1pw(d_R_in, W.pre_hid_norm, N, HD, c.eps, d_hn, s);
-        L::gemv_f32(W.fc_hid, D, D, d_hn, N * c.hc, d_Rout, s);
+        gpu::gemv_bf16(W.fc_hid, D, D, d_hn, N * c.hc, d_Rout, s);
         gpu::mtp_add_emb(d_Rout, d_e2, N, c.hc, D, s);
 
-        // 1. Attention hyper-connection + QSA
         gpu::hc_norm(d_Rout, W.ahc_norm, N, c.hc, D, c.eps, d_hn, s);
-        L::gemv_f32(W.ahc_down, c.hc_rank, HD, d_hn, N, d_t, s);
+        gpu::gemv_bf16(W.ahc_down, c.hc_rank, HD, d_hn, N, d_t, s);
         gpu::hc_down_act(d_t, N, c.hc_rank, c.hc, s);
-        L::gemv_f32(W.ahc_up, HD, c.hc_rank, d_t, N, d_u, s);
+        gpu::gemv_bf16(W.ahc_up, HD, c.hc_rank, d_t, N, d_u, s);
         gpu::hc_mix(d_u, d_hn, N, c.hc, D, d_x, s);
-        L::gemv_f32(W.ahc_inj, c.hc, HD, d_hn, N, d_raw, s);
 
-        L::gemv_f32(W.q_proj, 2 * c.q_dim(), D, d_x, N, pj_q, s);
-        L::gemv_f32(W.k_proj, c.kv_dim(), D, d_x, N, pj_k, s);
-        L::gemv_f32(W.v_proj, c.kv_dim(), D, d_x, N, pj_v, s);
-        L::gemv_f32(W.ix_qk, as.ix_width(), D, d_x, N, pj_ix, s);
+        if (!h_top1) {
+            gpu::gemv_bf16(W.q_proj, 2 * c.q_dim(), D, d_x, N, pj_q, s);
+            gpu::gemv_bf16(W.k_proj, c.kv_dim(), D, d_x, N, pj_k, s);
+            gpu::gemv_bf16(W.v_proj, c.kv_dim(), D, d_x, N, pj_v, s);
+            gpu::gemv_bf16(W.ix_qk, as.ix_width(), D, d_x, N, pj_ix, s);
+            return attn_run(as, attn_w, attn_st, attn_sc, pj_q, pj_k, pj_v, pj_ix, N, pos0, pj_o, s, err, attn_opt, vb);
+        }
+
+        gpu::gemv_bf16(W.ahc_inj, c.hc, HD, d_hn, N, d_raw, s);
+        gpu::gemv_bf16(W.q_proj, 2 * c.q_dim(), D, d_x, N, pj_q, s);
+        gpu::gemv_bf16(W.k_proj, c.kv_dim(), D, d_x, N, pj_k, s);
+        gpu::gemv_bf16(W.v_proj, c.kv_dim(), D, d_x, N, pj_v, s);
+        gpu::gemv_bf16(W.ix_qk, as.ix_width(), D, d_x, N, pj_ix, s);
         if (!attn_run(as, attn_w, attn_st, attn_sc, pj_q, pj_k, pj_v, pj_ix, N, pos0, pj_o, s, err, attn_opt, vb)) return false;
-        L::gemv_f32(W.o_proj, D, c.q_dim(), pj_o, N, d_y, s);
+        gpu::gemv_bf16(W.o_proj, D, c.q_dim(), pj_o, N, d_y, s);
         gpu::hc_inject(d_Rout, d_y, d_raw, N, c.hc, D, s);
 
-        // 2. MLP hyper-connection + 256 routed experts (S2_E8P / S3_K) + BF16/FP32 shared expert
         gpu::hc_norm(d_Rout, W.mhc_norm, N, c.hc, D, c.eps, d_hn, s);
-        L::gemv_f32(W.mhc_down, c.hc_rank, HD, d_hn, N, d_t, s);
+        gpu::gemv_bf16(W.mhc_down, c.hc_rank, HD, d_hn, N, d_t, s);
         gpu::hc_down_act(d_t, N, c.hc_rank, c.hc, s);
-        L::gemv_f32(W.mhc_up, HD, c.hc_rank, d_t, N, d_u, s);
-        gpu::hc_mix(d_u, d_hn, N, c.hc, D, d_x, s);
-        L::gemv_f32(W.mhc_inj, c.hc, HD, d_hn, N, d_raw, s);
+        gpu::gemv_bf16(W.mhc_up, HD, c.hc_rank, d_t, N, d_u, s);
+        gpu::hc_mix_rot(d_u, d_hn, N, c.hc, D, d_x, d_xr, d_q8_in, true, s);
+        gpu::gemv_bf16(W.mhc_inj, c.hc, HD, d_hn, N, d_raw, s);
 
-        L::gemv_f32(W.router, c.n_exp, D, d_x, N, d_rlog, s);
+        gpu::gemv2_f32(W.router, c.n_exp, d_rlog, W.sh_gate, 1, d_sg, D, d_x, N, s);
         gpu::route_topk(d_rlog, N, c.n_exp, c.top_k, c.norm_topk, d_ridx, d_rw, s);
 
-        // Shared expert (plain domain)
-        L::gemv_f32(W.sh_g, c.I_shared, D, d_x, N, d_sh_g, s);
-        L::gemv_f32(W.sh_u, c.I_shared, D, d_x, N, d_sh_u, s);
+        gpu::gemv_bf16(W.sh_g, c.I_shared, D, d_x, N, d_sh_g, s);
+        gpu::gemv_bf16(W.sh_u, c.I_shared, D, d_x, N, d_sh_u, s);
         gpu::swiglu_f32(d_sh_g, d_sh_u, N * c.I_shared, d_sh_a, s);
-        L::gemv_f32(W.sh_d, D, c.I_shared, d_sh_a, N, d_sh_y, s);
-        L::gemv_f32(W.sh_gate, 1, D, d_x, N, d_sg, s);
+        gpu::gemv_bf16(W.sh_d, D, c.I_shared, d_sh_a, N, d_sh_y, s);
 
-        // Routed experts (FWHT-128 domain)
-        L::fwht128(d_x, d_xr, N, D, s);
-        const int P = N * c.top_k;
-        if (N >= 16 && gw.perm) {
-            gpu::grouped_route(gw, d_ridx, P, s);
-            gpu::grouped_gu(gw, mtp.sec4_, mtp.d_experts_, 0, nullptr, P, c.top_k, D, c.I_moe, d_xr, d_gu, s);
-            gpu::moe_act(mtp.sec4_, mtp.d_experts_, 0, d_ridx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, nullptr);
-            gpu::grouped_dn(gw, mtp.sec4_, mtp.d_experts_, 0, nullptr, P, c.top_k, D, c.I_moe, d_act, d_ye, s);
-        } else {
-            gpu::moe_gu(mtp.sec4_, mtp.d_experts_, 0, d_ridx, N, c.top_k, c.n_exp, D, c.I_moe, d_xr, false, d_gu, s, nullptr);
-            gpu::moe_act(mtp.sec4_, mtp.d_experts_, 0, d_ridx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, nullptr);
-            gpu::moe_dn(mtp.sec4_, mtp.d_experts_, 0, d_ridx, N, c.top_k, c.n_exp, D, c.I_moe, d_act, false, d_ye, s, nullptr);
-        }
+        gpu::moe_gu(mtp.sec4_, mtp.d_experts_, 0, d_ridx, N, c.top_k, c.n_exp, D, c.I_moe, d_q8_in, true, d_gu, s, nullptr);
+        gpu::moe_act(mtp.sec4_, mtp.d_experts_, 0, d_ridx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_q8_mid, true, s, nullptr);
+        gpu::moe_dn(mtp.sec4_, mtp.d_experts_, 0, d_ridx, N, c.top_k, c.n_exp, D, c.I_moe, d_q8_mid, true, d_ye, s, nullptr);
+
         gpu::moe_merge(d_ye, d_rw, d_sh_y, d_sg, N, c.top_k, D, d_y, s);
         gpu::hc_inject(d_Rout, d_y, d_raw, N, c.hc, D, s);
 
-        // 3. Final HC mixer + main lm_head + GPU argmax (only when drafting!)
-        if (h_top1) {
-            const float* r_last = d_Rout + static_cast<size_t>(N - 1) * HD;
-            gpu::hc_norm(r_last, W.fhc_norm, 1, c.hc, D, c.eps, d_hn, s);
-            L::gemv_f32(W.fhc_down, c.hc_rank, HD, d_hn, 1, d_t, s);
-            gpu::hc_down_act(d_t, 1, c.hc_rank, c.hc, s);
-            L::gemv_f32(W.fhc_up, HD, c.hc_rank, d_t, 1, d_u, s);
-            gpu::hc_mix(d_u, d_hn, 1, c.hc, D, d_x, s);
-            L::fwht128(d_x, d_xr, 1, D, s);
-            gemv_dense(main.head, d_xr, false, 1, d_lg, c.V, s);
-            gpu::argmax_rows(d_lg, 1, c.V, d_top1, s);
-            if (!cu_ok(cudaMemcpyAsync(h_top1, d_top1, sizeof(int), cudaMemcpyDeviceToHost, s), "MTP top1 D2H", err)) return false;
-            if (!cu_ok(cudaStreamSynchronize(s), "MTP step sync", err)) return false;
-        }
+        const float* r_last = d_Rout + static_cast<size_t>(N - 1) * HD;
+        gpu::hc_norm(r_last, W.fhc_norm, 1, c.hc, D, c.eps, d_hn, s);
+        gpu::gemv_bf16(W.fhc_down, c.hc_rank, HD, d_hn, 1, d_t, s);
+        gpu::hc_down_act(d_t, 1, c.hc_rank, c.hc, s);
+        gpu::gemv_bf16(W.fhc_up, HD, c.hc_rank, d_t, 1, d_u, s);
+        gpu::hc_mix_rot(d_u, d_hn, 1, c.hc, D, d_x, d_xr, d_q8_in, true, s);
+        gemv_dense(main.head, d_q8_in, true, 1, d_lg, c.V, s);
+        gpu::argmax_rows(d_lg, 1, c.V, d_top1, s);
+        if (!cu_ok(cudaMemcpyAsync(h_top1, d_top1, sizeof(int), cudaMemcpyDeviceToHost, s), "MTP top1 D2H", err)) return false;
+        if (!cu_ok(cudaStreamSynchronize(s), "MTP step sync", err)) return false;
         return true;
     }
 };
@@ -415,10 +427,11 @@ bool MtpEngine::init(const GpuModel& main_model, const MtpModel& mtp_model, int 
         dalloc(&p_->d_gu, M * c.top_k * 2 * c.I_moe, "mtp gu", err) &&
         dalloc(&p_->d_act, M * c.top_k * c.I_moe, "mtp act", err) &&
         dalloc(&p_->d_ye, M * c.top_k * D, "mtp ye", err) &&
-        dalloc(&p_->d_lg, static_cast<size_t>(c.V), "mtp lg", err);
+        dalloc(&p_->d_lg, static_cast<size_t>(c.V), "mtp lg", err) &&
+        dalloc(&p_->d_q8_in, M * (D / 64), "mtp q8_in", err) &&
+        dalloc(&p_->d_q8_mid, M * c.top_k * (c.I_moe / 64), "mtp q8_mid", err);
     if (!ok) return false;
     if (!gpu::grouped_alloc(p_->gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "MTP grouped_alloc failed"; return false; }
-
     reset();
     return true;
 }
@@ -429,10 +442,14 @@ void MtpEngine::destroy() {
     if (p_->attn_arena) { cudaFree(p_->attn_arena); p_->attn_arena = nullptr; }
     float** fp[] = {&p_->d_x, &p_->d_xr, &p_->d_emb, &p_->d_en, &p_->d_e2, &p_->d_Rm, &p_->d_Rnext, &p_->d_r39_cur, &p_->d_r39_win,
                     &p_->d_hn, &p_->d_u, &p_->d_t, &p_->d_raw, &p_->d_y, &p_->pj_q, &p_->pj_k, &p_->pj_v, &p_->pj_ix, &p_->pj_o,
-                    &p_->d_rlog, &p_->d_rw, &p_->d_sh_g, &p_->d_sh_u, &p_->d_sh_a, &p_->d_sh_y, &p_->d_sg, &p_->d_gu, &p_->d_act, &p_->d_ye, &p_->d_lg};
+                    &p_->d_rlog, &p_->d_rw, &p_->d_sh_g, &p_->d_sh_u, &p_->d_sh_a, &p_->d_sh_y, &p_->d_sg,
+                    &p_->d_gu, &p_->d_act, &p_->d_ye, &p_->d_lg};
     for (float** q : fp) if (*q) { cudaFree(*q); *q = nullptr; }
-    int** ip[] = {&p_->d_ids, &p_->d_ridx, &p_->d_top1};
-    for (int** q : ip) if (*q) { cudaFree(*q); *q = nullptr; }
+    if (p_->d_q8_in) { cudaFree(p_->d_q8_in); p_->d_q8_in = nullptr; }
+    if (p_->d_q8_mid) { cudaFree(p_->d_q8_mid); p_->d_q8_mid = nullptr; }
+    if (p_->d_ids) { cudaFree(p_->d_ids); p_->d_ids = nullptr; }
+    if (p_->d_ridx) { cudaFree(p_->d_ridx); p_->d_ridx = nullptr; }
+    if (p_->d_top1) { cudaFree(p_->d_top1); p_->d_top1 = nullptr; }
     if (p_->s) { cudaStreamDestroy(p_->s); p_->s = nullptr; }
     main_ = nullptr;
     mtp_ = nullptr;
@@ -441,7 +458,7 @@ void MtpEngine::destroy() {
 
 void MtpEngine::reset() {
     pos_ = 0;
-    if (p_ && p_->attn_arena) {
+    if (p_ && p_->attn_st.k_pool) {
         attn_state_reset(p_->as, p_->attn_st, p_->s);
         cudaStreamSynchronize(p_->s);
     }
@@ -450,19 +467,19 @@ void MtpEngine::reset() {
 bool MtpEngine::prefill_kv(const float* d_R_prev, const int* next_ids, int N, std::string& err) {
     if (N <= 0) return true;
     int done = 0;
-    const size_t HD = main_->cfg.hcD();
     while (done < N) {
         const int n = std::min(p_->max_n, N - done);
-        if (!p_->step_batch(*main_, *mtp_, d_R_prev + static_cast<size_t>(done) * HD, next_ids + done, n, pos_, p_->d_Rm, nullptr, nullptr, err)) return false;
-        if (!cu_ok(cudaStreamSynchronize(p_->s), "MTP prefill sync", err)) return false;
+        if (!p_->step_batch(*main_, *mtp_, d_R_prev + static_cast<size_t>(done) * main_->cfg.hcD(), next_ids + done, n, pos_, p_->d_Rm, nullptr, nullptr, err))
+            return false;
         pos_ += n;
         done += n;
     }
-    return true;
+    return cu_ok(cudaStreamSynchronize(p_->s), "MTP prefill sync", err);
 }
 
 bool MtpEngine::generate_greedy(Q4Engine& main_eng, int first_tok, const float* d_last_r39, int gen_tokens, int draft_k,
-                                std::vector<int>& out_tokens, MtpStats& stats, std::string& err) {
+                                std::vector<int>& out_tokens, MtpStats& stats, std::string& err,
+                                const int* prompt_ids, int prompt_len) {
     if (gen_tokens <= 0) return true;
     out_tokens.push_back(first_tok);
     int emitted = 1;
@@ -470,7 +487,14 @@ bool MtpEngine::generate_greedy(Q4Engine& main_eng, int first_tok, const float* 
 
     const size_t HD = main_->cfg.hcD();
     if (!cu_ok(cudaMemcpyAsync(p_->d_r39_cur, d_last_r39, HD * sizeof(float), cudaMemcpyDeviceToDevice, p_->s), "MTP init r39", err)) return false;
-    if (!cu_ok(cudaStreamSynchronize(p_->s), "MTP init sync", err)) return false;
+
+    static const bool use_pld = (!std::getenv("STRATA_Q4_PLD") || std::atoi(std::getenv("STRATA_Q4_PLD")) != 0);
+    std::vector<int> hist;
+    if (use_pld && prompt_ids && prompt_len > 0) {
+        const int tail = std::min(prompt_len, 16384);
+        hist.assign(prompt_ids + (prompt_len - tail), prompt_ids + prompt_len);
+    }
+    hist.push_back(first_tok);
 
     int cur_tok = first_tok;
     int draft_tok[8] = {};
@@ -479,23 +503,51 @@ bool MtpEngine::generate_greedy(Q4Engine& main_eng, int first_tok, const float* 
 
     while (emitted < gen_tokens) {
         const int rem = gen_tokens - emitted;
-        const int K = std::max(0, std::min({draft_k, rem - 1, 6}));
+        int K = std::max(0, std::min({draft_k, rem - 1, 6}));
+        bool used_pld = false;
 
-        // 1. Draft K tokens on MTP
+        // Lossless Prompt+Output Suffix N-Gram Lookup (PLD): zero-cost multi-token draft when last 4/3 tokens match earlier span!
+        if (use_pld && rem - 1 >= 2 && hist.size() >= 8) {
+            const int H = static_cast<int>(hist.size());
+            const int s_lo = std::max(0, H - 8192);
+            int m_end = -1;
+            for (int ng = 4; ng >= 3 && m_end < 0; --ng) {
+                const int a0 = H - ng;
+                for (int i = H - 3; i >= s_lo + ng - 1; --i) {
+                    bool eq = true;
+                    for (int j = 0; j < ng; ++j) {
+                        if (hist[static_cast<size_t>(i - ng + 1 + j)] != hist[static_cast<size_t>(a0 + j)]) { eq = false; break; }
+                    }
+                    if (eq && (H - 1 - i) >= 2) { m_end = i; break; }
+                }
+            }
+            if (m_end >= 0) {
+                const int k_pld = std::min({rem - 1, 6, H - 1 - m_end});
+                if (k_pld >= 2) {
+                    K = k_pld;
+                    used_pld = true;
+                    for (int k = 0; k < K; ++k) draft_tok[k] = hist[static_cast<size_t>(m_end + 1 + k)];
+                    stats.draft_proposed += K;
+                    for (int k = 0; k < K; ++k) stats.step_proposed[k]++;
+                }
+            }
+        }
+
         const auto td0 = std::chrono::steady_clock::now();
-        for (int k = 0; k < K; ++k) {
-            const float* r_in = (k == 0) ? p_->d_r39_cur : ((k & 1) ? p_->d_Rm : p_->d_Rnext);
-            float* r_out      = (k & 1) ? p_->d_Rnext : p_->d_Rm;
-            const int tok_in  = (k == 0) ? cur_tok : draft_tok[k - 1];
-            AttnVerifyBuf* vb = (k == 0) ? &p_->attn_vb : nullptr;   // saves ix_tail & step-0 raw before any draft writes
-            if (!p_->step_batch(*main_, *mtp_, r_in, &tok_in, 1, pos_ + k, r_out, &draft_tok[k], vb, err)) return false;
-            stats.draft_proposed++;
-            stats.step_proposed[k]++;
+        if (!used_pld) {
+            for (int k = 0; k < K; ++k) {
+                const float* r_in = (k == 0) ? p_->d_r39_cur : ((k & 1) ? p_->d_Rm : p_->d_Rnext);
+                float* r_out      = (k & 1) ? p_->d_Rnext : p_->d_Rm;
+                const int tok_in  = (k == 0) ? cur_tok : draft_tok[k - 1];
+                AttnVerifyBuf* vb = (k == 0) ? &p_->attn_vb : nullptr;
+                if (!p_->step_batch(*main_, *mtp_, r_in, &tok_in, 1, pos_ + k, r_out, &draft_tok[k], vb, err)) return false;
+                stats.draft_proposed++;
+                stats.step_proposed[k]++;
+            }
         }
         const auto td1 = std::chrono::steady_clock::now();
         stats.draft_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
 
-        // 2. Verify window [cur_tok, draft_0 .. draft_{K-1}] in a SINGLE main_eng forward pass
         win.resize(static_cast<size_t>(1 + K));
         win[0] = cur_tok;
         for (int k = 0; k < K; ++k) win[static_cast<size_t>(1 + k)] = draft_tok[k];
@@ -514,21 +566,34 @@ bool MtpEngine::generate_greedy(Q4Engine& main_eng, int first_tok, const float* 
 
         for (int j = 0; j < acc && emitted < gen_tokens; ++j) {
             out_tokens.push_back(draft_tok[j]);
+            hist.push_back(draft_tok[j]);
             ++emitted;
         }
         const int next_tok = v_top1[static_cast<size_t>(acc)];
         if (emitted < gen_tokens) {
             out_tokens.push_back(next_tok);
+            hist.push_back(next_tok);
             ++emitted;
         }
 
-        // Save main R39[0 .. acc] BEFORE rollback (needed if continuing generation)
         const bool more = (emitted < gen_tokens);
         if (more) {
-            if (!cu_ok(cudaMemcpy(p_->d_r39_win, main_eng.device_last_streams(), static_cast<size_t>(acc + 1) * HD * sizeof(float), cudaMemcpyDeviceToDevice), "MTP save win R39", err))
-                return false;
-            if (!cu_ok(cudaMemcpy(p_->d_r39_cur, p_->d_r39_win + static_cast<size_t>(acc) * HD, HD * sizeof(float), cudaMemcpyDeviceToDevice), "MTP set next R39", err))
-                return false;
+            if (used_pld) {
+                // Assemble [d_r39_cur (prev), main R39[0 .. acc - 1]] into d_r39_win[0 .. acc] for batched KV populate!
+                if (!cu_ok(cudaMemcpyAsync(p_->d_r39_win, p_->d_r39_cur, HD * sizeof(float), cudaMemcpyDeviceToDevice, p_->s), "PLD r39[0]", err))
+                    return false;
+                if (acc > 0) {
+                    if (!cu_ok(cudaMemcpyAsync(p_->d_r39_win + HD, main_eng.device_last_streams(), static_cast<size_t>(acc) * HD * sizeof(float), cudaMemcpyDeviceToDevice, p_->s), "PLD r39[1..acc]", err))
+                        return false;
+                }
+                if (!cu_ok(cudaMemcpyAsync(p_->d_r39_cur, main_eng.device_last_streams() + static_cast<size_t>(acc) * HD, HD * sizeof(float), cudaMemcpyDeviceToDevice, p_->s), "PLD next r39", err))
+                    return false;
+            } else {
+                if (!cu_ok(cudaMemcpyAsync(p_->d_r39_win, main_eng.device_last_streams(), static_cast<size_t>(acc + 1) * HD * sizeof(float), cudaMemcpyDeviceToDevice, p_->s), "MTP save win R39", err))
+                    return false;
+                if (!cu_ok(cudaMemcpyAsync(p_->d_r39_cur, p_->d_r39_win + static_cast<size_t>(acc) * HD, HD * sizeof(float), cudaMemcpyDeviceToDevice, p_->s), "MTP set next R39", err))
+                    return false;
+            }
         }
         if (K > 0) {
             if (!main_eng.rollback(1 + acc, err)) return false;
@@ -538,18 +603,17 @@ bool MtpEngine::generate_greedy(Q4Engine& main_eng, int first_tok, const float* 
 
         if (!more) break;
 
-        // Reconcile MTP KV cache to exact R39-anchored states for [pos_ .. pos_ + acc]:
-        // Step 0 already wrote exact (R39_prev, cur_tok) into KV slot pos_; restore indexer tail to pos_ + 1, then refresh slots pos_+1 .. pos_+acc if acc > 0.
-        if (K > 0) {
+        if (used_pld) {
+            if (!p_->step_batch(*main_, *mtp_, p_->d_r39_win, win.data(), 1 + acc, pos_, p_->d_Rm, nullptr, nullptr, err)) return false;
+            pos_ += 1 + acc;
+        } else if (K > 0) {
             if (!attn_rollback(p_->as, p_->attn_w, p_->attn_st, p_->attn_sc, p_->attn_vb, 1, p_->s, err, p_->attn_opt)) return false;
             pos_ += 1;
             if (acc > 0) {
                 if (!p_->step_batch(*main_, *mtp_, p_->d_r39_win, draft_tok, acc, pos_, p_->d_Rm, nullptr, nullptr, err)) return false;
                 pos_ += acc;
             }
-            if (!cu_ok(cudaStreamSynchronize(p_->s), "MTP reconcile sync", err)) return false;
         } else {
-            // K == 0 (only happens when rem == 1, so `more` is false above; kept for completeness)
             if (!p_->step_batch(*main_, *mtp_, p_->d_r39_cur, &cur_tok, 1, pos_, p_->d_Rm, nullptr, nullptr, err)) return false;
             pos_ += 1;
         }

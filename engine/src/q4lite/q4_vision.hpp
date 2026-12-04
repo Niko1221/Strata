@@ -38,7 +38,8 @@ public:
 
     // Encode a single image file (PNG/JPEG/BMP/GIF) -> out_embeds [tokens * 2048], grid_hw = {gh, gw}
     bool encode_image(const std::string& image_path, std::vector<float>& out_embeds, std::pair<int, int>& grid_hw,
-                      double& encode_ms, std::string& err);
+                      double& encode_ms, std::string& err, bool force_cpu = false);
+    bool selfcheck_image(const std::string& image_path, std::string& err);
 
     // Prepare multimodal prompt: expands single <|image_pad|> placeholders if needed, builds [max_ctx * 3] M-RoPE table,
     // and returns the visual embedding spans to inject into prompt positions.

@@ -358,7 +358,7 @@ inline void bytes8_to_h2x4(uint32_t w0, uint32_t w1, uint32_t wq[4]) {
 
 template <int C, bool DN>
 inline void xmx_phase_a(const sy::Blk& b, XmxSmem& sm, const uint8_t* wbase, int rows, int nsb, int row0, int sb, int g,
-                        const float* x, int K, int nt, int top_k) {
+                        const float* x, int K, int nt, int top_k, bool one_pass) {
     constexpr int SBB = sb_bytes(C);
     const int tid = b.tid();
     const int r = tid;   // kXmxWg == kXmxBmr == 128: one thread per weight row
@@ -376,7 +376,7 @@ inline void xmx_phase_a(const sy::Blk& b, XmxSmem& sm, const uint8_t* wbase, int
     const float Dh = sy::h2f(static_cast<uint16_t>(ld16(rowg)));
     sm.sEff[r] = (row0 + r < rows) ? Dh * sy::kDiv255.v[rowg[2 + g]] : 0.0f;
 
-    // 128 threads = 16 pairs x 8 threads (each thread converts 8 floats into hi+lo fp16)
+    // 128 threads = 16 pairs x 8 threads
     const int kk8 = (tid & 7) * 8;
     const int pr = tid >> 3;
     const bool x_ok = pr < nt;
@@ -400,20 +400,20 @@ inline void xmx_phase_a(const sy::Blk& b, XmxSmem& sm, const uint8_t* wbase, int
     for (int i = 0; i < 8; ++i) {
         const float sv = v[i] * sc;
         hi[i] = sy::f2h(sv);
-        lo[i] = sy::f2h(sv - sy::h2f(hi[i]));
+        if (!one_pass) lo[i] = sy::f2h(sv - sy::h2f(hi[i]));
     }
     uint32_t* xh32 = reinterpret_cast<uint32_t*>(sm.sXh) + (pr * kXmxXld + kk8) / 2;
     uint32_t* xl32 = reinterpret_cast<uint32_t*>(sm.sXl) + (pr * kXmxXld + kk8) / 2;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         xh32[i] = pack_h2_u16(hi[2 * i], hi[2 * i + 1]);
-        xl32[i] = pack_h2_u16(lo[2 * i], lo[2 * i + 1]);
+        if (!one_pass) xl32[i] = pack_h2_u16(lo[2 * i], lo[2 * i + 1]);
     }
 }
 
 template <int C, bool DN>
 inline void xmx_tile_body(const sy::Blk& b, XmxSmem& sm, const uint8_t* wbase, int rows, int K, const float* x, float* out,
-                          const int* pairs, int nt, int top_k, int row0, const uint32_t* e8p) {
+                          const int* pairs, int nt, int top_k, int row0, const uint32_t* e8p, bool one_pass) {
     constexpr int JN = 16;
     fill_tab<C>(b, sm.sTab, e8p);
     const int tid = b.tid(), nsb = K >> 8;
@@ -436,7 +436,7 @@ inline void xmx_tile_body(const sy::Blk& b, XmxSmem& sm, const uint8_t* wbase, i
     jm::joint_matrix_fill(sg, t1, 0.0f);
     for (int sb = 0; sb < nsb; ++sb) {
         for (int g = 0; g < 4; ++g) {
-            xmx_phase_a<C, DN>(b, sm, wbase, rows, nsb, row0, sb, g, x, K, nt, top_k);
+            xmx_phase_a<C, DN>(b, sm, wbase, rows, nsb, row0, sb, g, x, K, nt, top_k, one_pass);
             b.sync();
             jm::joint_matrix_fill(sg, c0, 0.0f);
             jm::joint_matrix_fill(sg, c1, 0.0f);
@@ -447,10 +447,12 @@ inline void xmx_tile_body(const sy::Blk& b, XmxSmem& sm, const uint8_t* wbase, i
                 jm::joint_matrix_load(sg, a1, pH + 8 * kXmxXld + ks * 16, kXmxXld);
                 jm::joint_matrix_mad(sg, c0, a0, bm, c0);
                 jm::joint_matrix_mad(sg, c1, a1, bm, c1);
-                jm::joint_matrix_load(sg, a0, pL + ks * 16, kXmxXld);
-                jm::joint_matrix_load(sg, a1, pL + 8 * kXmxXld + ks * 16, kXmxXld);
-                jm::joint_matrix_mad(sg, c0, a0, bm, c0);
-                jm::joint_matrix_mad(sg, c1, a1, bm, c1);
+                if (!one_pass) {
+                    jm::joint_matrix_load(sg, a0, pL + ks * 16, kXmxXld);
+                    jm::joint_matrix_load(sg, a1, pL + 8 * kXmxXld + ks * 16, kXmxXld);
+                    jm::joint_matrix_mad(sg, c0, a0, bm, c0);
+                    jm::joint_matrix_mad(sg, c1, a1, bm, c1);
+                }
             }
             const float eff = sm.sEff[rbase + lane];
             int ia = 0;
@@ -473,7 +475,7 @@ inline void xmx_tile_body(const sy::Blk& b, XmxSmem& sm, const uint8_t* wbase, i
     for (int m = 0; m < kXmxTn; ++m) tot[m] = 0.0f;
     for (int sb = 0; sb < nsb; ++sb) {
         for (int g = 0; g < 4; ++g) {
-            xmx_phase_a<C, DN>(b, sm, wbase, rows, nsb, row0, sb, g, x, K, nt, top_k);
+            xmx_phase_a<C, DN>(b, sm, wbase, rows, nsb, row0, sb, g, x, K, nt, top_k, false);
             b.sync();
             float cg[kXmxTn];
             for (int m = 0; m < kXmxTn; ++m) cg[m] = 0.0f;
@@ -500,8 +502,10 @@ bool try_q4_grouped_xmx(const GroupWork& w, const uint8_t* sec4, const ExpertDes
                         int P, int top_k, int rows, int K, int I, const float* x, float* out, const uint32_t* e8p, cudaStream_t s) {
     static const int xmx_on = std::getenv("Q4_MOE_XMX") ? std::atoi(std::getenv("Q4_MOE_XMX")) : 1;
     static const int min_avg = std::getenv("Q4_MOE_XMX_MIN") ? std::atoi(std::getenv("Q4_MOE_XMX_MIN")) : 4;
+    static const int moe_1p = std::getenv("STRATA_Q4_MOE_1PASS") ? std::atoi(std::getenv("STRATA_Q4_MOE_1PASS")) : 1;
     if (!xmx_on || (K & 255) != 0 || strata::ling32::gpu::moe_is_xe2(s) == 0) return false;
     if (P / std::max(1, w.n_exp) < min_avg && !std::getenv("Q4_MOE_XMX")) return false;
+    const bool one_pass = (moe_1p != 0) && (P >= 256);
 
     const int gx = (rows + kXmxBmr - 1) / kXmxBmr;
     const int max_tiles = std::min(w.max_tiles, P / kGNT + w.n_exp + 1);
@@ -527,7 +531,7 @@ bool try_q4_grouped_xmx(const GroupWork& w, const uint8_t* sec4, const ExpertDes
             const int row0 = bx * kXmxBmr;
             dispatch_code(code, [&](auto cc) {
                 constexpr int C = decltype(cc)::value;
-                xmx_tile_body<C, DN>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0, e8p);
+                xmx_tile_body<C, DN>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0, e8p, one_pass);
             });
         };
         const size_t total = static_cast<size_t>(gx) * max_tiles * kXmxWg;

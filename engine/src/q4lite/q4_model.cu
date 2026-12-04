@@ -336,15 +336,19 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
 
 bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
     std::vector<DevMat*> mats;
+#if defined(STRATA_USE_SYCL)
+    auto add = [&](DevMat& m) { if (m.p && (m.code == 8 || m.code == 6) && m.cols % 64 == 0) mats.push_back(&m); };
+#else
     auto add = [&](DevMat& m) { if (m.p && m.code == 8 && m.cols % 64 == 0) mats.push_back(&m); };
+#endif
     add(head);
     add(mixer.down); add(mixer.up);
     for (Layer& L : layers) {
         add(L.hc_attn.down); add(L.hc_attn.up); add(L.hc_attn.inject);
         add(L.hc_mlp.down); add(L.hc_mlp.up); add(L.hc_mlp.inject);
-        add(L.gdn.out);
+        add(L.gdn.qkv); add(L.gdn.z); add(L.gdn.out);
         add(L.attn.q); add(L.attn.k); add(L.attn.v); add(L.attn.o); add(L.attn.ix_qk);
-        add(L.moe.sh_down);
+        add(L.moe.sh_gate); add(L.moe.sh_up); add(L.moe.sh_down);
         add(L.ple.key); add(L.ple.value);
     }
     auto al256 = [](size_t x) { return (x + 255) & ~size_t(255); };
@@ -354,8 +358,7 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
     cudaMemGetInfo(&freeb, &totalb);
     if (need + keep_free > freeb) return true;   // not enough room: keep plain S8_K GEMV
 #if defined(STRATA_USE_SYCL)
-    // Stay below 20 GiB total device usage on Level Zero unless explicitly forced (avoids >20 GiB 2 MiB page-alias driver quirk)
-    if (!std::getenv("STRATA_Q4_PACK_FORCE") && (trunk_bytes + expert_bytes + need > (19ull << 30))) return true;
+    if (!std::getenv("STRATA_Q4_PACK_FORCE") && (trunk_bytes + expert_bytes + need > (25600ull << 20))) return true;
 #endif
     constexpr size_t kSlabCap = 1ull << 30;
     size_t i0 = 0;
@@ -379,7 +382,11 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
             const size_t eb = al256(static_cast<size_t>(m->rows) * (m->cols / 64) * 4);
             int8_t* q = reinterpret_cast<int8_t*>(slab + cur); cur += qb;
             float* ep = reinterpret_cast<float*>(slab + cur);  cur += eb;
+#if defined(STRATA_USE_SYCL)
+            gpu::repack_sk_s8(m->p, m->code, m->rows, m->cols, q, ep, nullptr);
+#else
             ling32::gpu::repack_s8(m->p, m->rows, m->cols, q, ep, nullptr);
+#endif
             m->qp = q;
             m->ep = ep;
         }

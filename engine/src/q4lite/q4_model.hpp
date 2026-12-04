@@ -7,6 +7,7 @@
 #pragma once
 
 #include "ling32_model.hpp"          // DevMat, ExpertDesc (src/ling32, included, not edited)
+#include "q4_glue.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
 #include <cuda_runtime.h>
@@ -65,10 +66,24 @@ struct Layer {
 };
 
 // out[t][r] = W_row(r) . act_t for an S_K matrix (act is float* in FWHT-128 domain when !act_q8, or Q8Blk* when act_q8).
-// N == 1 (!act_q8) uses aligned packed S8_K (gemv_s8p1, bit-identical to gemv_sk) when available; N >= 16 uses Xe2 XMX (trunk_xmx_try).
 inline void gemv_dense(const DevMat& m, const void* act, bool act_q8, int N, float* out, int out_stride, cudaStream_t s) {
-    if (!act_q8 && N == 1 && m.qp && m.ep) ling32::gpu::gemv_s8p1(m.qp, m.ep, m.rows, m.cols, static_cast<const float*>(act), out, false, s);
-    else ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, act, act_q8, N, out, out_stride, false, s);
+#if defined(STRATA_USE_SYCL)
+    if (m.qp && m.ep) {
+        if (!act_q8 && N >= 16 && gpu::gemm_s8p_xmx(m.qp, m.ep, m.rows, m.cols, static_cast<const float*>(act), N, out, out_stride, s))
+            return;
+        if (N < 16) {
+            if (act_q8) gpu::gemv_s8p_q8(m.qp, m.ep, m.rows, m.cols, act, N, out, out_stride, s);
+            else gpu::gemv_s8p_f32(m.qp, m.ep, m.rows, m.cols, static_cast<const float*>(act), N, out, out_stride, s);
+            return;
+        }
+    }
+#else
+    if (!act_q8 && N == 1 && m.qp && m.ep) {
+        ling32::gpu::gemv_s8p1(m.qp, m.ep, m.rows, m.cols, static_cast<const float*>(act), out, false, s);
+        return;
+    }
+#endif
+    ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, act, act_q8, N, out, out_stride, false, s);
 }
 
 struct LoadOptions {
