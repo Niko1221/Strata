@@ -8500,9 +8500,11 @@ def calibrate_config(cfg_path: Path) -> bool:
         cfg["env"] = CAL.apply_env(cfg.get("env"), res["env"])
     write_config(cfg_path, cfg)
     st = load_settings()
+    from strata_control import calibration as _cal
     st.setdefault("calibration", {})[hardware_key(cfg)] = {"settings": res["settings"], "env": res.get("env") or {},
                                                            "tok_s": res["report"].get("tok_s"),
-                                                           "date": time.strftime("%Y-%m-%d")}
+                                                           "date": time.strftime("%Y-%m-%d"),
+                                                           **({"engine": _ek} if (_ek := _cal.engine_key(cfg)) else {})}       # the engine it was measured on: another engine does not get it on its own
     save_settings(st)
     chosen = {**res["settings"], **(res.get("env") or {})}
     if chosen:
@@ -8526,7 +8528,14 @@ def setup_calibration(cfg: dict, hip: bool) -> dict | None:
     only: each control is verified on HIP first."""
     if hip and WIN:
         return None
-    return saved_calibration(cfg)
+    entry = saved_calibration(cfg)
+    if entry:                                          # Strata's own old measurement: not applied on its own to another engine (the person's explicit settings are never touched here)
+        from strata_control import calibration as _cal
+        why = _cal.stale_words(entry, _cal.engine_key(cfg))
+        if why:
+            warn(f"{why}, so it is not used now. Measure again with {setup_command()} --calibrate (about 15-30 minutes); the defaults of this version are used meanwhile")
+            return None
+    return entry
 
 
 def upgrade_config(cfg_path: Path, cfg: dict) -> dict:
