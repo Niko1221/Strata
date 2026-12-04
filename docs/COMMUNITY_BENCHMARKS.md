@@ -20,6 +20,12 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-04: 2x Tesla PG500-216 + 1x Tesla V100-PCIE-32GB (sm_70), dual Xeon E5-2696 v3, 128 GiB RAM](bench-results/2026-12-04-community-3x-tesla-32gb-qwen4-35b-a3b/README.md):
+  engine built from the qwen4 bring-up (PR #7774, 0.1.73, q4_lite/sm_70), Qwen4-35B-A3B Unsloth
+  UD-Q8_K_XL with the PLE shard and the converted MTP sidecar, 262,144-token context; standard
+  suite on two forms (2x PG500 NUMA-local: chat decode 104.5, 16K prompt 3 620.6, agent 112.5;
+  3-card even 13/14/13: chat 105.3, 16K prompt 4 161.3, agent 110.5), plus single-card and
+  3-replicated-instance observations, MTP acceptance 33-51 %, and a llama.cpp b12973 comparison.
 - [2026-09-30: RTX 5090, Core Ultra 9 285K, 64 GB RAM](bench-results/2026-09-30-community-rtx-5090/README.md):
   Strata 0.1.29, original Flash-Next IQ2_XS, 131,072-token context; three runs
   each at 4,096, 32,768, and 128,000 prompt tokens, plus six recall checks.
