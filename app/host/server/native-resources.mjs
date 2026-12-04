@@ -3,6 +3,8 @@ import {isQwen36Config} from './q36-run-contract.mjs';
 import {isHy4} from './hy4.mjs';
 import {isInkling} from './inkling.mjs';
 import {parseEngineVersion} from './engine-version.mjs';
+import {isLing32} from './ling32.mjs';
+import {isNativeStrata} from './native-strata.mjs';
 
 /** The engine's own default reserve, and the one setup writes for pictures read on the GPU: neither is a choice of the person. */
 const ENGINE_DEFAULT_RESERVE_MIB=700;
@@ -65,7 +67,8 @@ const computeOnly=g=>g?.drives_display===false;
 /** Headroom is a worker/memory budget, not a hard utilisation throttle. */
 export function resourceSettings(config,hardware,profile,model={},values={}){
  if(!['work','performance'].includes(profile))throw new Error('Choose a resource preference.');
- if(isHy4(config))return {args:[...(config.args??[])],ui_resource_baseline:{}};
+ /* Hy4 and Ling keep setup's arguments. Inkling applies its own compatible resource options below. */
+ if(isNativeStrata(config)&&!isInkling(config))return {args:[...(config.args??[])],ui_resource_baseline:{}};
  const args=[...(config.args??[])];
  const remove=flag=>{for(let at=args.indexOf(flag);at>=0;at=args.indexOf(flag))args.splice(at,2);};
  // strata-inkling has no --pool-workers; it uses --cpu-threads / its own pool.
@@ -170,6 +173,7 @@ export const engineVersionOfExe=exe=>{const m=/engine[\\/](\d+(?:\.\d+)+)-/.exec
 export function saferStart(config,hardware,model,failure){
  /* Qwen3.6 ignores --resident-budget-gib and --vram-reserve-mib. A second try that changes them, or that shortens context, would report a different run as a recovery of the same one. */
  if(isQwen36Config(config))return null;
+ if(isHy4(config)||isLing32(config))return null;/* no Flash-Next memory flag to retry with: the engine's own message is the answer */
  const text=String(failure??'');
  // The engine refused an oversized prompt chunk at the start (an APU whose pool the expert cache fills; the person or the environment named the chunk): the same chunk would fail again, and a memory setting is not the cause.
  if(/prompt chunk does not fit/i.test(text))return null;

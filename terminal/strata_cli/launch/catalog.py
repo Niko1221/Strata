@@ -20,6 +20,23 @@ from typing import Any
 from strata_cli.launch import settings as S
 
 
+def _merge_families(cat: Any, families: dict) -> dict:
+    """Flash-Next families plus own-path families (Qwen3.6, Hy4-Flash) so CLI/plan/resolve handle every family setup knows (works with StubCatalog and monkeypatched Catalog)."""
+    all_fams = dict(families)
+    try:
+        strata = getattr(cat, "strata", None)
+        if strata is not None:
+            all_fams.update(strata.own_families())
+            s = strata.setup_module()
+            if s is not None:
+                for tbl in ("OWN_PATH_FAMILIES", "MULTI_FILE_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES"):
+                    for f, d in (getattr(s, tbl, None) or {}).items():
+                        all_fams.setdefault(f, d)
+    except Exception:                                  # noqa: BLE001
+        pass
+    return all_fams
+
+
 class CatalogUnavailable(RuntimeError):
     """The installer files (setup.py, tools/strata_mcp.py) are not there; the message is for the user."""
 
@@ -392,6 +409,17 @@ class Catalog:
             pass
         return None
 
+    def installed_engine_root(self) -> str | None:
+        """The folder of the installed engine (where its BUILD.json is), None when there is no usable engine yet."""
+        try:
+            from strata_control import engine_component as ec
+            rep = ec.status()
+            if rep.get("usable"):
+                return (rep.get("engine") or {}).get("root")
+        except Exception:                                    # noqa: BLE001
+            pass
+        return None
+
     def engine_vendor(self, hw: dict | None = None) -> str | None:
         """The make of card the engine drives: the installed engine's; with none installed, the engine setup would fetch (NVIDIA first when the
         computer has several makes)."""
@@ -409,7 +437,7 @@ class Catalog:
     # ---- the tables
     def tables(self):
         models, families, contexts, source = self.strata.tables()
-        return models, families, list(contexts), source
+        return models, _merge_families(self, families), list(contexts), source
 
     def contexts(self) -> list[int]:
         return [int(c) for c in self.tables()[2]]
@@ -420,6 +448,16 @@ class Catalog:
         if family and self.strata.multi_family(family):
             from strata_control import dsv41_context
             return dsv41_context.choices(self.pack_limit(family, model))
+        """The context sizes to offer for this model: Hy4-Flash's own list (8K..128K), else the shared list."""
+        if family == "hy4-flash":
+            from strata_control import hy4_family
+            return list(hy4_family.CONTEXTS)
+        if family == "inkling-2-mini":
+            from strata_control import inkling_family
+            return list(inkling_family.CONTEXTS)
+        if family == "ling-3.2-air":
+            from strata_control import ling32_family
+            return list(ling32_family.CONTEXTS)
         return self.contexts()
 
     def pack_limit(self, family: str | None, model: str | None) -> int | None:
@@ -538,6 +576,10 @@ class Catalog:
                         from strata_control import inkling_family
                         got = sum(f.stat().st_size for f in folder.glob("*.strata")
                                   if f.name in inkling_family.ALL_FILES) / 1e9
+                    elif r.family == "ling-3.2-air":
+                        from strata_control import ling32_family
+                        got = sum(f.stat().st_size for f in folder.glob("*.strata")
+                                  if f.name in ling32_family.FILES) / 1e9
                     else:
                         got = sum(f.stat().st_size for f in folder.glob("*.gguf")
                                   if not f.name.lower().startswith("mmproj")) / 1e9
@@ -570,10 +612,7 @@ class Catalog:
         if family == "hy4-flash" and model.lower() == "q4_k_m":
             return family, "Q4_K_M"
         models, families, _ctx, _src = self.tables()
-        names = list(models)
-        for fam_name, fam_d in families.items():       # DeepSeek-V4.1-Flash's size is not one of setup's MODELS
-            if fam_d.get("multi_file"):
-                names += [m for m in self.strata.sizes_of(models, fam_name) if m not in names]
+        names = list(dict.fromkeys([*models, *self.strata.own_size_names()]))
         import re
         wanted = re.sub(r"(?i)^ista-das(?=-\d)", "IST-DAS", model)     # the set's name on screen is ISTA-DAS; its ids keep the first spelling
         wanted = re.sub(r"(?i)^ist-das(?=-coder$)", "ISTA-DAS", wanted)  # (the Coder has only the longer spelling; the shorter one is accepted)
@@ -621,7 +660,10 @@ class Catalog:
         only in case is found (#3996). When none exists yet it is setup's own name, because that is where the download will go."""
         _m, families, _c, _s = self.tables()
         models = Path(base) / "models"
-        own = models / (families[family].get("tag", "") + model)
+        meta = families[family]
+        if meta.get('hy4') or meta.get('inkling') or meta.get('ling32'):
+            return models / family
+        own = models / (meta.get('tag', '') + model)
         lower = models / self.tag_of(family, model)
         for candidate in (own, lower):
             if candidate.is_dir():
@@ -634,8 +676,17 @@ class Catalog:
             pass
         return own
 
-    def kv_gb(self, tokens: int, kv: str = "int8") -> float:
-        """The conversation memory for this many tokens, in GB (setup.py's UD_FIT_KV_BYTES: 13 attention layers)."""
+    def kv_gb(self, tokens: int, kv: str = "int8", family: str | None = None) -> float:
+        """The conversation memory for this many tokens, in GB (setup.py's UD_FIT_KV_BYTES: 13 attention layers; Hy4-Flash: hy4_fit)."""
+        if family == "hy4-flash":
+            from strata_control import hy4_fit
+            return tokens * hy4_fit.KV_GB_PER_TOKEN
+        if family == "inkling-2-mini":
+            from strata_control import inkling_fit
+            return inkling_fit.kv_cache_gb(tokens)
+        if family == "ling-3.2-air":
+            from strata_control import ling32_fit
+            return tokens * ling32_fit.LATENT_BYTES_PER_TOKEN / 1e9          # the 7 MLA layers' float32 latent cache; the 35 KDA layers keep a fixed state
         mod = self.strata.setup_module()
         table = getattr(mod, "UD_FIT_KV_BYTES", None) or {"fp16": 2112, "int8": 1056, "q4_0": 576, "k8v4": 816}
         return tokens * 13 * table.get(kv, 1056) / 1e9
@@ -645,11 +696,45 @@ class Catalog:
         the one rule of the app, the Terminal and setup). A Mac keeps its unified-memory rule."""
         from strata_control import default_context
         hw = hw or self.hardware()
-        if hw.get("mac") and hw.get("ram_gb") and not self.strata.multi_family(family):
+        if hw.get("mac") and hw.get("ram_gb") and not self.strata.multi_family(family) and family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air"):
             mac = self.strata.mac()                           # a Mac: the context by unified memory (strata_control/mac_fit.py)
             if mac is not None:
                 return int(mac.recommend_context(float(hw["ram_gb"])))
+        if family == "inkling-2-mini":
+            return self.inkling_context(str(model or ""), hw)["context"]       # 128K, or the largest size that fits this computer (inkling_fit.default_context)
         return default_context.pick(self.contexts_for(family, model))
+
+    def inkling_context(self, model: str, hw: dict | None = None, ctx: int | None = None) -> dict:
+        """Inkling-2-Mini's start context on this computer (owner, 2026-12-02): with `ctx` None the default, 128K or the largest size of the bucket list that fits this machine's memory
+        ({"context", "stepped", "note"}: the note is the one plain line saying why it stepped down); with `ctx` named by the person, the check that refuses it with the number that would fit
+        ({"fits", "fits_at", "message"}). The same planner as setup's (strata_control/inkling_fit.py); a failed look keeps 128K and accepts the named size."""
+        from strata_control import inkling_family, inkling_fit
+        top = inkling_family.DEFAULT_CONTEXT
+        try:
+            hw = hw or self.hardware()
+            comp = Computer(ram_gb=hw.get("ram_gb"), gpus=list(hw.get("gpus") or []), engine_vendor=self.engine_vendor(hw))
+            gpus = comp.usable_gpus
+            g0 = gpus[0] if gpus else {}
+            unified = bool(hw.get("mac") or g0.get("unified_gb") or g0.get("uma") or g0.get("unified"))
+            ram = float(comp.ram_gb or 0.0)
+            vendor = str(comp.engine_vendor or "")
+            backend = "metal" if hw.get("mac") else {"amd": "hip", "intel": "sycl"}.get(vendor, "cuda" if gpus else None)
+            arch = str(g0.get("arch") or "")
+            kw = dict(backend=backend, sm=int(arch) if arch.isdigit() else None)
+            if unified:
+                vram = None
+            else:
+                vram = max(0.0, float(comp.main_vram_gb or 0.0) - 0.75)         # the driver and the desktop keep about 0.75 GiB (as the slot plan)
+                kw["desktop"] = True
+                if inkling_fit.engine_elastic_experts(self.installed_engine_root()):      # the installed engine says "elastic_experts": true in its BUILD.json
+                    kw["elastic_experts"] = True
+            if ctx is None:
+                return inkling_fit.default_context(model, vram, ram, unified, **kw)
+            return inkling_fit.context_check(model, int(ctx), vram, ram, unified, **kw)
+        except Exception:                                    # noqa: BLE001 - a plan that cannot be made keeps the old behaviour
+            if ctx is None:
+                return {"context": top, "default": top, "stepped": False, "note": None}
+            return {"fits": True, "fits_at": int(ctx), "refuse": False, "message": None}
 
     # ---- pictures
     def engine_backend(self) -> str | None:
@@ -664,9 +749,11 @@ class Catalog:
             return {"nvidia": "cuda", "amd": "hip", "intel": "sycl"}.get(v)
         return None
 
-    def reader_state(self) -> str:
+    def reader_state(self, family: str | None = None) -> str:
         """"present" when the installed engine carries the picture reader (strata-vision), "missing" when an engine is installed without it,
         "unknown" before any engine is installed (the first launch fetches one that has it)."""
+        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air"):
+            return "present"
         try:
             from strata_control import engine_component as ec
             rep = ec.status()
@@ -679,10 +766,12 @@ class Catalog:
         found = VR.find(Path(str(exe)).parent, os.name == "nt")
         return "present" if (found["cpu"] or found["gpu"]) else "missing"
 
-    def picture_default(self, images: bool) -> str:
+    def picture_default(self, images: bool, family: str | None = None) -> str:
         """The picture setting nobody chose: off for a model that cannot read pictures or an engine without the reader; else on, with the
         reader the one rule of strata_control/vision_reader.py gives: the CPU reader under 24 GB of graphics memory, the GPU reader from 24 GB,
         on every make of card (owner decision 2026-10-18); on a Mac the Metal reader (unified memory). Without a usable graphics card there is nothing to read on: the CPU reader."""
+        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air"):
+            return "on" if images else "off"
         from strata_control import vision_reader as VR
         if not images or self.reader_state() == "missing":
             return "off"
@@ -691,6 +780,17 @@ class Catalog:
         comp = self.computer()
         vram = comp.main_vram_gb
         return VR.default_mode(vram, "intel" if comp.engine_vendor == "intel" else "") if vram > 0 else "cpu"      # no usable card: nothing to read on, the CPU reader
+
+    def pictures_not_on_card(self, family: str | None = None) -> bool:
+        """T14: an Intel Arc card on Linux whose engine does not carry the picture reader (the engine route that builds the model's pack from the files itself
+        fetches none) starts the engine text-only, so offering "Yes" would say "Pictures on" and then answer "I don't see a picture" (USERTEST-LIN, A750).
+        An engine that carries the reader (reader_state "present", the B-series decision of 2026-10-22; or strata-hy4's native SYCL vision) keeps pictures on."""
+        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air") or not sys.platform.startswith("linux"):
+            return False
+        try:
+            return self.engine_backend() == 'sycl' and self.reader_state() != 'present'
+        except Exception:  # noqa: BLE001
+            return False
 
     def _mac_hardware(self) -> bool:
         try:

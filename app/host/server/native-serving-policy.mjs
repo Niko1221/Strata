@@ -5,7 +5,7 @@ import { q36KvFields, parseQ36KvCapabilities, verifiedQ36MemoryCapability } from
 import { q36MemoryRequest } from './q36-run-contract.mjs';
 
 const Q38_FAMILIES = new Set(['qwen', 'swift', 'coder', 'unsloth', 'gyro']);
-const RUNTIME_ARCH = {q38:'qwen4exp',q38dense:'qwen38_dense',q36:'qwen35moe',deepseek41:'deepseek41',hy4flash:'hy4flash',inkling2_loop:'inkling2_loop'};
+const RUNTIME_ARCH = {q38:'qwen4exp',q38dense:'qwen38_dense',q36:'qwen35moe',deepseek41:'deepseek41',hy4flash:'hy4flash',inkling2_loop:'inkling2_loop',ling32:'ling32'};
 export const DENSE_KV = ['auto','f16','k8v4','spin8_k8v4','f16_turbo2','f16_turbo3','f16_turbo4'];
 export const ORDINARY_KV = ['fp16', 'int8', 'q4_0', 'k8v4'];
 export const SERVING_FLAGS = {
@@ -20,6 +20,7 @@ export function nativeServingPolicy(config = {}, family = null, capability = nul
   const id = identity === 'qwen38_dense' ? 'q38dense' : identity === 'qwen35moe' || identity === 'qwen36' ? 'q36' : identity === 'deepseek41' ? 'deepseek41'
     : identity === 'hy4flash' || identity === 'hy4-flash' ? 'hy4flash'
     : identity === 'inkling2_loop' || identity === 'inkling-2-mini' ? 'inkling2_loop'
+    : identity === 'ling32' || identity === 'ling-3.2-air' ? 'ling32'
     : identity === 'qwen4exp' || Q38_FAMILIES.has(identity) ? 'q38' : 'unknown';
   const { binarySha256, ...marker } = capability ?? {};
   const kvCapability = id === 'q36' && /^[a-f0-9]{64}$/.test(binarySha256 ?? '') &&
@@ -29,6 +30,7 @@ export function nativeServingPolicy(config = {}, family = null, capability = nul
     : id === 'deepseek41' ? 'DeepSeek uses its own packed FP8 window and FP4 latent/index cache, not generic Qwen KV or Spin(8) controls.'
     : id === 'hy4flash' ? 'Tencent Hy4-Flash uses its own strata-hy4 engine with FP16 KV and DFly2 drafting.'
     : id === 'inkling2_loop' ? 'Inkling-2-Mini uses its own strata-inkling engine with native KV and DSpark drafting.'
+    : id === 'ling32' ? 'Ling-3.2-Air uses its own context cache and MTP sidecar.'
     : 'The serving adapter is unknown. Generic KV and Spin(8) choices are unavailable.';
   return { id, runtimeArch: RUNTIME_ARCH[id] ?? null, ordinaryKv: id === 'q38dense' ? [...DENSE_KV] : id === 'q38' ? [...ORDINARY_KV] : [], note, kvCapability,
     memoryCapability: id === 'q36' ? verifiedQ36MemoryCapability(memoryCapability) : null };

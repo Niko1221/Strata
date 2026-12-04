@@ -2690,7 +2690,7 @@ export async function sendMessage(text: string, options: SendMessageOptions = {}
         useTools: turnPrefs.useTools,
         // A chat set to plain talk (preferences.agent === false) never runs a tool: the host answers it directly.
         ...(turnPrefs.agent === false ? { agent: false } : {}),
-        thinking: turnPrefs.thinking ?? ((() => { const n = nativeState(); const i: any = n?.instances.find((x: any) => x.id === n.defaultId) ?? n?.instances[0]; return !state.remoteModel && !!i && (i.arch === 'inkling2_loop' || /^inkling-2-mini/i.test(String(i.model ?? i.apiModelId ?? ''))); })() ? 'Low' : 'Medium'),
+        thinking: turnPrefs.thinking ?? ((() => { const n = nativeState(); const i: any = n?.instances.find((x: any) => x.id === n.defaultId) ?? n?.instances[0]; if (state.remoteModel || !i) return 'Medium'; const model = String(i.model ?? i.apiModelId ?? ''); if (i.arch === 'inkling2_loop' || /^inkling-2-mini/i.test(model)) return 'Low'; if (i.arch === 'ling32' || /^ling-3\.2-air/i.test(model)) return 'Off'; return 'Medium'; })()),
         thinkingBudget: turnPrefs.thinkingBudget,
         // The Mode menu's choice for this chat, read when the turn starts; the host applies it to the agent.
         mode: turnPrefs.mode,

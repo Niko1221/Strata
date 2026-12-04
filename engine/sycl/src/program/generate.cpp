@@ -147,6 +147,27 @@ namespace strata::prefill { void set_nonresident_share(double share); }   // SYC
 #include <string>
 #include <set>
 #include <vector>
+#ifdef _WIN32
+// windows.h (pulled in by the SYCL headers) defines these as macros; the engine uses them as names
+#ifdef small
+#undef small
+#endif
+#ifdef OUT
+#undef OUT
+#endif
+#ifdef IN
+#undef IN
+#endif
+// memmem is a GNU extension
+static const void* memmem(const void* h, size_t hn, const void* n, size_t nn) {
+    if (nn == 0) return h;
+    const unsigned char* hp = static_cast<const unsigned char*>(h);
+    const unsigned char* np = static_cast<const unsigned char*>(n);
+    for (size_t i = 0; i + nn <= hn; ++i)
+        if (hp[i] == np[0] && std::memcmp(hp + i, np, nn) == 0) return hp + i;
+    return nullptr;
+}
+#endif
 
 namespace {
 bool sycl_mirror_adapt() {
@@ -627,6 +648,7 @@ struct Options {
     /// and the KV state, minus this reserve for the graphs, the hit scratch and the head.
     int vram_reserve_mib = 700;
     bool vram_reserve_given = false;   ///< --vram-reserve-mib on the command line (#496: no smaller automatic reserve)
+    int vram_reserve_floor_mib = 0;    ///< --vram-reserve-floor-mib N: with --expert-cache auto, a reserve above N shrinks (down to N) when that holds EVERY expert of the profile in VRAM (the zero-doorbell window graph); 0 = off
     /// #533 (opt-in): the expert cache in physical segments (CUDA virtual memory management), so the serve loop's
     /// `VRAM <reserve_mib>` command can give part of it back to other programs and take it again.  Off: one cudaMalloc.
     bool vram_elastic = false;
@@ -1183,6 +1205,24 @@ struct GpuStage {
     bool adapt_live = false;                             ///< swaps of this request are in flight on it
     int32_t* mrope = nullptr;                            ///< --vision: the image-position table on its device
 };
+
+// The RAM the process can still get (bytes; 0 = unknown).  Windows: the available physical memory (the Linux build reads
+// /proc/meminfo, which Windows does not have: without this the pinned expert mirror and the KV streaming rule saw 0 bytes).
+static uint64_t host_avail_bytes() {
+#if defined(_WIN32)
+    strata::core::detail::HostMemory hm;
+    return strata::core::detail::host_available_memory(hm) ? hm.available : 0;
+#else
+    uint64_t avail = 0;
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char key[64]; unsigned long long kb = 0;
+        while (std::fscanf(f, "%63s %llu kB", key, &kb) == 2)
+            if (std::strcmp(key, "MemAvailable:") == 0) { avail = kb << 10; break; }
+        std::fclose(f);
+    }
+    return avail;
+#endif
+}
 
 // ---- issue #31: what the watchdog prints before it stops a stalled engine
 struct MemSample {
@@ -2013,6 +2053,7 @@ int main(int argc, char **argv) try {
         else if (a == "--expert-cache-remote-placement")
             o.expert_cache_remote_placement = next("--expert-cache-remote-placement");
         else if (a == "--vram-reserve-mib") { o.vram_reserve_mib = std::atoi(next("--vram-reserve-mib")); o.vram_reserve_given = true; }
+        else if (a == "--vram-reserve-floor-mib") o.vram_reserve_floor_mib = std::max(0, std::atoi(next("--vram-reserve-floor-mib")));
         else if (a == "--vram-reserve-later-mib")
             o.vram_reserve_later_mib = std::atoi(next("--vram-reserve-later-mib"));
         else if (a == "--prefill") {
@@ -4254,14 +4295,7 @@ int main(int argc, char **argv) try {
         if (pick > 0) {
             // the pinned RAM the streamed K/V takes (it is a copy of the whole context per session): 1.8 GB a session at 128K int8
             int64_t host_avail = -1;
-            if (std::FILE* mf = std::fopen("/proc/meminfo", "r")) {
-                char line[256];
-                while (std::fgets(line, sizeof(line), mf)) {
-                    long long kb = 0;
-                    if (std::sscanf(line, "MemAvailable: %lld kB", &kb) == 1) { host_avail = (int64_t) kb << 10; break; }
-                }
-                std::fclose(mf);
-            }
+            if (const uint64_t ha = host_avail_bytes(); ha > 0) host_avail = (int64_t) ha;
             const int64_t host_need = n_sess * (int64_t) o.max_context * 13 * 1056 + (6ll << 30);
             if (host_avail >= 0 && host_avail < host_need) {
                 std::fprintf(stderr, "strata generate: the context does not fit in VRAM and %.1f GiB of free RAM is less than the %.1f GiB KV streaming would take: not turned on\n",
@@ -4880,6 +4914,23 @@ int main(int argc, char **argv) try {
         std::fprintf(stderr, "strata generate: expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
                              "draft head) -> %d slots\n",
                      (double) free_b / 1073741824.0, o.vram_reserve_mib, (long long) (mtp_bind >> 20), o.expert_cache);
+        // --vram-reserve-floor-mib: a card that holds every expert of the profile once the reserve is cut to the floor runs the
+        // zero-doorbell window graph (no host round trip per layer: Arc Pro B70, Coder IQ1_M, 4 K context: decode +13% at the
+        // default window, +35% for one-token steps).  What is allocated after the cache (the prompt path's own buffers, the draft
+        // head, the pipeline's window) is priced into the reserve above, so the floor is only the margin for the driver and the graphs.
+        if (o.vram_reserve_floor_mib > 0 && o.vram_reserve_mib > o.vram_reserve_floor_mib && !profile.empty() &&
+            o.expert_cache < (int64_t) profile.size()) {
+            const int64_t short_b = ((int64_t) profile.size() - (int64_t) o.expert_cache) * blob;
+            const int64_t need_mib = (short_b + (1 << 20) - 1) >> 20;
+            const int64_t r = (int64_t) o.vram_reserve_mib - need_mib;
+            if (r >= o.vram_reserve_floor_mib) {
+                std::fprintf(stderr, "strata generate: expert cache auto: every expert of the profile (%lld) fits with a %lld MiB reserve (the floor is %d MiB): "
+                                     "%d MiB reserve instead of %d -> %lld slots, all in VRAM\n",
+                             (long long) profile.size(), (long long) r, o.vram_reserve_floor_mib, (int) r, o.vram_reserve_mib, (long long) profile.size());
+                o.vram_reserve_mib = (int) r;
+                o.expert_cache = (int) profile.size();
+            }
+        }
         // #496: the verify window cannot start without a cache (#174), and a cache too small to lend the prompt path
         // a 256-token chunk's buffers (plus the 128 slots a loan leaves; one slot without --prefill) makes it
         // allocate its own on top - more than the reserve.  When the default reserve leaves less than that (a 6 GB
@@ -5465,15 +5516,16 @@ int main(int argc, char **argv) try {
                             miss.push_back({l, e});
             }
         }
-        uint64_t avail = 0;
-        if (FILE* f = std::fopen("/proc/meminfo", "r")) {
-            char key[64]; unsigned long long kb = 0;
-            while (std::fscanf(f, "%63s %llu kB", key, &kb) == 2)
-                if (std::strcmp(key, "MemAvailable:") == 0) { avail = kb << 10; break; }
-            std::fclose(f);
-        }
+        const uint64_t avail = host_avail_bytes();
         const char* mv = std::getenv("STRATA_MIRROR_MIB");
-        uint64_t cap = mv ? (uint64_t) std::atoll(mv) << 20 : (avail > (4ull << 30) ? avail - (4ull << 30) : 0);
+        #if defined(_WIN32)
+        // Windows counts the file cache as available and the OS needs room for the engine's own working set, the KV and the page cache of
+        // the GGUF reads: keep 8 GiB free (Linux: 4 GiB).  IQ3_S on a 32 GB PC with the 4 GiB rule pinned 17.8 GiB and ran out of RAM.
+        const uint64_t mirror_keep = 8ull << 30;
+#else
+        const uint64_t mirror_keep = 4ull << 30;
+#endif
+        uint64_t cap = mv ? (uint64_t) std::atoll(mv) << 20 : (avail > mirror_keep ? avail - mirror_keep : 0);
         // #6448: on an integrated GPU the mirror comes out of the pool the cache was sized from.  An auto cache took what
         // the pool allows, so what it left is the reserve of the allocations still to come, not room for a mirror: the
         // experts it could not hold are read from the file by the host, or, with STRATA_VERIFY_NO_HOST, refused below

@@ -5,6 +5,9 @@ import {missingFilesError,missingNames} from './missing-files.mjs';
 import {deepseekRuntime} from './deepseek-runtime.mjs';
 import {configureDesktopMemory,privateMemoryArgs} from './hakua-desktop.mjs';
 import { createJobStore } from './native-job-store.mjs';
+import { isHy4Gguf, isHy4GgufModel, withoutHy4GgufDrafting } from './hy4.mjs';
+import { isLing32, isLing32Family, ling32VisionShard, LING32_ARCH, LING32_MTP_KEY, LING32_MTP_FILE, ling32MtpChoice, ling32MtpPatch, LING32_READY_S, LING32_DRAIN_S } from './ling32.mjs';
+import { isNativeStrata, isNativeStrataFamily, nativeStrataVisionShard, withoutNativeStrataVision } from './native-strata.mjs';
 import { spawn } from 'node:child_process';
 import { probe } from './util.mjs';
 import {chooseParallel,applyParallel,withoutParallel,FALLBACK_NOTE} from './native-parallel.mjs';
@@ -42,6 +45,8 @@ import { INKLING_ARCH, isInkling, isInklingFamily, inklingVisionShard, withoutIn
 import { parseSaved as parseRoles, mirror as mirrorRoles } from './gpu-roles.mjs';
 import { configContextLimit } from './dsv41-context.mjs';
 import { PROJECTION_KEY, probeRefusalProjection, projectionModelReason, projectionView, projectionRequested, admitProjection, applyProjection, clearOwnedProjection } from './refusal-projection.mjs';
+import { slotCacheMib } from './slot-cache-policy.mjs';
+import { announcedContext, effectiveContext, announcedContextNote } from './announced-context.mjs';
 
 const ROOT=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 /** The owner-approved words (11-15) when the draft layer cannot be downloaded offline and no other drafter runs: the Terminal's strata_control/drafting.py MTP_OFFLINE_NOTE. */
@@ -451,7 +456,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   const runtime=deepseekRuntime(cfg,entry.configPath??join(repo(),entry.config),{family:catalog?.families?.find(f=>f.sizes?.some(s=>s.id===entry.model))?.family,missing:entry.engineMissing?[{part:"engine",status:"invalid"}]:entry.missing});
   if(runtime)entry={...entry,runtime};
   const pictures=dsPictures(cfg)??(hasPreparedPictures(cfg)&&entry.picturesMissing!==true);
-  return {...entry,...(cfg.custom===true?{custom:true,display_name:cfg.display_name,base_family:cfg.base_family,base_model:cfg.base_model,custom_bytes:cfg.custom_bytes,custom_source:typeof cfg.custom_source==='string'?cfg.custom_source:undefined}:{}),servingPolicy,...(packaged?{kv:savedKv(cfg,entry.model,catalog)}:{}),ownGgufDir,runDataFolder,contextMax:configContextLimit(cfg)??undefined,diskGb:entry.diskGb??entry.disk_gb,diskBytes:entry.diskBytes??entry.disk_bytes??(entry.custom===true?(entry.custom_bytes??cfg.custom_bytes):undefined),sharedBytes:entry.sharedBytes??entry.shared_bytes,removableGb:entry.removableGb??entry.removable_gb,dataFolder,contextChosen:cfg.ui_context_chosen===true,visionPrepared:pictures,images:pictures?'yes':'off',draftLayer:cfg.mtp!==false,drafting:cfg.drafting??'auto',visionChosen:cfg.ui_vision_chosen===true,visionEnabled:cfg.ui_vision_enabled??(()=>{const running=[...instances.values()].find(i=>i.model===entry.model&&i.status==='ready');return running?!!running.vision:undefined;})(),visionDevice:cfg.ui_vision_device,resourceProfile:cfg.ui_resource_profile,lowRamMode:cfg.args?.includes('--resident-experts')?'resident':cfg.args?.includes('--mmap-experts')?'mmap':'auto'};
+  return {...entry,...(cfg.custom===true?{custom:true,display_name:cfg.display_name,base_family:cfg.base_family,base_model:cfg.base_model,custom_bytes:cfg.custom_bytes,custom_source:typeof cfg.custom_source==='string'?cfg.custom_source:undefined}:{}),servingPolicy,...(packaged?{kv:savedKv(cfg,entry.model,catalog)}:{}),ownGgufDir,runDataFolder,contextMax:configContextLimit(cfg)??undefined,diskGb:entry.diskGb??entry.disk_gb??(entry.custom===true&&Number.isFinite(entry.custom_bytes??cfg.custom_bytes)?(entry.custom_bytes??cfg.custom_bytes)/1024**3:undefined),diskBytes:entry.diskBytes??entry.disk_bytes??(entry.custom===true?(entry.custom_bytes??cfg.custom_bytes):undefined),sharedBytes:entry.sharedBytes??entry.shared_bytes,removableGb:entry.removableGb??entry.removable_gb,dataFolder,contextChosen:cfg.ui_context_chosen===true,visionPrepared:pictures,images:pictures?'yes':'off',gpuRoles:cfg.gpu_roles&&typeof cfg.gpu_roles==='object'&&!Array.isArray(cfg.gpu_roles)?{...cfg.gpu_roles}:undefined,draftLayer:isLing32(cfg)?(cfg.mtp===true||(cfg.mtp!==false&&!!cfg[LING32_MTP_KEY])):cfg.mtp!==false,lingMtp:isLing32(cfg)?ling32MtpChoice(cfg):undefined,drafting:cfg.drafting??'auto',visionChosen:cfg.ui_vision_chosen===true,visionEnabled:cfg.ui_vision_enabled??(()=>{const running=[...instances.values()].find(i=>i.model===entry.model&&i.status==='ready');return running?!!running.vision:undefined;})(),visionDevice:cfg.ui_vision_device,resourceProfile:cfg.ui_resource_profile,lowRamMode:cfg.args?.includes('--resident-experts')?'resident':cfg.args?.includes('--mmap-experts')?'mmap':'auto'};
  })};}
  function installRoot(){const found=[preferences.installDir].find(d=>d&&existsSync(d));if(found)return realpathSync(found);mkdirSync(defaultInstall(),{recursive:true});return realpathSync(defaultInstall());}
  /* The settings file Strata Control and the installer read (control-runtime.mjs sets STRATA_SETTINGS_FILE to it): the app's data folder is written there. */
@@ -613,10 +618,10 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   // DeepSeek has its own checked executable; generic Qwen availability says nothing about it.
   if(!exe&&packaged){
    const report=await control.engine(denseConfig(config)?{backend:'cuda',nativeRunner:'qwen38_dense'}:{});
-   const inkling=isInkling(config);
-   const engine=inkling?report.shapes?.find(s=>s.shape==='inkling2'):report;
-   if(!engine?.usable||inkling&&!engine.engine?.exe){
-    const notice=engine?.notice??(inkling?'The Inkling-2 engine component (strata-inkling) is missing.':'');
+   const shape=isLing32(config)?'ling32':isInkling(config)?'inkling2':isHy4(config)?'hy4':null;
+   const engine=shape?report.shapes?.find(s=>s.shape===shape):report;
+   if(!engine?.usable||shape&&!engine.engine?.exe){
+    const notice=engine?.notice??(shape?'The required model engine component is missing.':'');
     throw new Error(ENGINE_NOT_RECOGNISED+(notice?` ${notice}`:''));
    }
    exe=engine.engine?.exe??null;
@@ -633,7 +638,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   return trusted;
  }
  const q36Config=(config,model)=>policyFor(model,config).id==='q36';
- function settings(model){const {entry,config}=record(model);const values=Object.fromEntries(NATIVE_FIELDS.map(f=>[f.id,servingValue(config,f.id)]));if(values[PROJECTION_KEY]===null&&projectionRequested(config,packaged?control.control.dir:repo()))values[PROJECTION_KEY]=true;if(typeof values.aliases==='string')values.aliases=values.aliases.split(',').map(v=>v.trim()).filter(Boolean);values.sampling=config.sampling??{};values.args=config.args??[];values.env=publicNativeEnv(config.env??{});return {model,values,mcp:publicMcpServers(config.mcp_servers??config.mcpServers??{}),restartNeeded:true,capabilities:{dsExperts:ownEngine(config,model)&&dsExpertsSupported(config),...(q36Config(config,model)?{q36Kv:{status:'unknown',defaultK:'f32',defaultV:'f32',quality:'experimental-unqualified'}}:{})},speedSwitches:speedSwitchRows(config.env??{},{deepseek:ownEngine(config,model),arch:config.arch??null,vision:hasPreparedPictures(config),backend:config.backend??entry?.backend??snapshot.installed?.engine?.backend??null,gpus:snapshot.hardware?.gpus??[]})};}
+ function settings(model){const {entry,config}=record(model);const values=Object.fromEntries(NATIVE_FIELDS.map(f=>[f.id,servingValue(config,f.id)]));if(values[PROJECTION_KEY]===null&&projectionRequested(config,packaged?control.control.dir:repo()))values[PROJECTION_KEY]=true;if(typeof values.aliases==='string')values.aliases=values.aliases.split(',').map(v=>v.trim()).filter(Boolean);if(isLing32(config)){values.ling_mtp=ling32MtpChoice(config);values.mtp=null;values.thinking=config.thinking??'off';}values.sampling=config.sampling??{};values.args=config.args??[];values.env=publicNativeEnv(config.env??{});return {model,values,mcp:publicMcpServers(config.mcp_servers??config.mcpServers??{}),restartNeeded:true,capabilities:{dsExperts:ownEngine(config,model)&&dsExpertsSupported(config),...(q36Config(config,model)?{q36Kv:{status:'unknown',defaultK:'f32',defaultV:'f32',quality:'experimental-unqualified'}}:{})},speedSwitches:speedSwitchRows(config.env??{},{deepseek:ownEngine(config,model),arch:config.arch??null,vision:hasPreparedPictures(config),backend:config.backend??entry?.backend??snapshot.installed?.engine?.backend??null,gpus:snapshot.hardware?.gpus??[]})};}
  async function settingsKv(model){
   const {config}=record(model);
   let kvCapability=null,memoryCapability=null;
@@ -662,6 +667,10 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   if(patch.ds_experts!=null&&!dsExpertsSupported(config))throw new Error('The Speed choice needs the newer DeepSeek engine. Update the engine in Settings, then choose it.');
   for(const field of servingSettingsView(next,policy,nativeFields()).fields)if(field.supported===false&&patch[field.id]!=null&&JSON.stringify(patch[field.id])!==JSON.stringify(config[field.id]))throw new Error(`${field.label} needs a newer native Strata installation. Update it in Settings → About.`);
   let baseValues=null;try{if(base&&typeof base==='object'&&!Array.isArray(base))baseValues=validateNativeSettings(base);}catch{baseValues=null;}
+  if(isLing32(config)&&Object.hasOwn(patch,'ling_mtp')){
+   delete next.ling_mtp;
+   if(!baseValues||baseValues.ling_mtp!==patch.ling_mtp)for(const [key,value] of Object.entries(ling32MtpPatch(patch.ling_mtp))){if(value===null)delete next[key];else next[key]=value;}
+  }
   if('env' in patch)next.env=restoreNativeEnv(baseValues?mergeEnvChanges(patch.env,baseValues.env??{},config.env??{}):patch.env,config.env??{});
   validateNativeSettings({spin8_mode:next.spin8_mode??null,spin8_native_config:next.spin8_native_config??null,spin8_native_sha256:next.spin8_native_sha256??null});
   if('vram_reserve_mib' in patch){const base=captureUserArgs(next);const mine=setUserFlag(base,'--vram-reserve-mib',patch.vram_reserve_mib);if(mine.length)next[USER_KEY]=mine;else delete next[USER_KEY];next.args=mine.length&&patch.vram_reserve_mib!==null?mergeUserArgs(next.args??[],mine):setUserFlag(next.args??[],'--vram-reserve-mib',null);delete next.ui_reserve_applied;if(Array.isArray(next.args_written))next.args_written=[...next.args];}
@@ -688,13 +697,13 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
  }
  async function plan(args){await refresh();if(!snapshot.available)throw new Error(snapshot.error);await preflightInstall(args);args=await controlDrafter(args);const result=await tool('strata_install',installArgs(args,false));
   /* A chosen drafter that is not on this computer yet is part of the download: its size is listed beside the model's (Control decides; nothing is fetched here). */
-  const choice=args.drafting??(dflash2Served===true?'auto':undefined);if(packaged&&typeof choice==='string'&&typeof control.draftingPlan==='function'){try{const size=snapshot.catalog?.families?.find(f=>f.family===args.family)?.sizes.find(s=>s.model===args.model),here=snapshot.installed?.models?.find(m=>m.model===size?.id);const d=await control.draftingPlan({mode:choice,family:args.family??null,model:args.model??null,dataDir:here?.runDataFolder??snapshot.installed?.data_folder??null,...(unloadsRunning(args)?{unloading:true}:{})});if(d.needed||d.mtp_needed)return {...result,drafting:{needed:true,drafter:d.needed?'dflash2':'mtp',gb:d.needed?d.gb:d.mtp_gb,line:d.line,...(d.needed&&d.tuned===true?{tuned:true}:{})}};}catch{/* the model plan still stands */}}
+  const choice=args.drafting??(dflash2Served===true?'auto':undefined);if(packaged&&!isLing32Family(args.family)&&typeof choice==='string'&&typeof control.draftingPlan==='function'){try{const size=snapshot.catalog?.families?.find(f=>f.family===args.family)?.sizes.find(s=>s.model===args.model),here=snapshot.installed?.models?.find(m=>m.model===size?.id);const d=await control.draftingPlan({mode:choice,family:args.family??null,model:args.model??null,dataDir:here?.runDataFolder??snapshot.installed?.data_folder??null,...(unloadsRunning(args)?{unloading:true}:{})});if(d.needed||d.mtp_needed)return {...result,drafting:{needed:true,drafter:d.needed?'dflash2':'mtp',gb:d.needed?d.gb:d.mtp_gb,line:d.line,...(d.needed&&d.tuned===true?{tuned:true}:{})}};}catch{/* the model plan still stands */}}
   return result;}
  /* Which drafter the install prepares: Control's plan decides, as at the load (strata_control/drafting.py, the per-card Auto). The host's own rule said DFlash2 wherever it is
     served, so a card where Auto means the MTP (a 12 GB CUDA card streaming IQ3_S, an RX 9070) was set up without the MTP layer and its first load ran undrafted (QAGUI 0213).
     No plan (an older Control, an error): the old rule (installArgs). A drafter named by the caller (the MTP layer fetch) is kept. */
  async function controlDrafter(args){
-  if(!packaged||args.drafter!==undefined||typeof control.draftingPlan!=='function')return args;
+  if(!packaged||args.drafter!==undefined||typeof control.draftingPlan!=='function'||isLing32Family(args.family)||(args.family==='hy4-flash'&&isHy4GgufModel(args.model)))return args;   /* a Hy4-Flash GGUF has no DFlash 2 or Qwen draft pack to plan */
   const choice=args.drafting??(dflash2Served===true?'auto':undefined);if(typeof choice!=='string')return args;
   try{const size=snapshot.catalog?.families?.find(f=>f.family===args.family)?.sizes.find(s=>s.model===args.model),here=snapshot.installed?.models?.find(m=>m.model===size?.id);
    const d=await control.draftingPlan({mode:choice,family:args.family??null,model:args.model??null,dataDir:here?.runDataFolder??snapshot.installed?.data_folder??null});
@@ -703,7 +712,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
  }
  /* The folder the person picked in the first-run chooser can be the one that holds their GGUF files (or a folder inside it). It is theirs, not a Strata data folder: packs are never made in it, and a Strata folder around it (<Strata>/models/<tag>) is used instead (#3507, #3424). */
  function ownFilesDataFolder(candidate,args){if(!candidate||args.data_dir!==undefined||!args.gguf_dir)return candidate;const same=(a,b)=>{const x=resolve(a),y=resolve(b);return process.platform==='win32'?x.toLowerCase()===y.toLowerCase():x===y;};const inside=(a,b)=>{const rel=relative(resolve(b),resolve(a));return rel===''||(!!rel&&!rel.startsWith('..')&&!isAbsolute(rel));};if(!same(candidate,args.gguf_dir)&&!inside(candidate,args.gguf_dir))return candidate;const models=dirname(resolve(args.gguf_dir)),top=dirname(models);return basename(models).toLowerCase()==='models'&&/strata/i.test(basename(top))?top:undefined;}
- function installArgs(args,confirm){const allowed=['family','model','context','vision','kv','gpu','gpus','backend','low_ram','port','gguf_dir','drafter','mtp'];/* A custom build (the person's own fine-tune or quantization, named by them): the name is cleaned to a short printable string, never a path, and the build is never matched to the official install of the same size (its own run config is written). */const custom=customLabel(args.custom_label);args={...args,custom_label:custom};if(custom)allowed.push('custom_label');/* One drafter per run: when the choice means DFlash2 the installer does not fetch the MTP layer's ~5 GB (the drafter is fetched by the load); choosing the MTP later fetches the layer once. */if(args.drafter===undefined&&args.drafting!==undefined||args.drafter===undefined&&dflash2Served===true){const d=resolveDrafter(args.drafting,args.family,dflash2Served,dflash2Split);if(d==='dflash2')args={...args,drafter:'dflash2'};else if(d==='off'&&args.mtp===undefined)args={...args,mtp:'off'};}/* Drafting Off: setup is told `--mtp off`, so it fetches no draft layer (the Mac's setup step too: the Terminal's 1821f298d) */const size=snapshot.catalog?.families?.find(f=>f.family===args.family)?.sizes.find(s=>s.model===args.model);const existing=custom?undefined:snapshot.installed?.models?.find(m=>m.model===size?.id);/* A model adopted from the person's own GGUF folder reports that folder's parent as its data folder: it is theirs, not Strata's, so a second preparation never uses it for the packs. */if(args.gguf_dir===undefined&&existing?.ownGgufDir)args={...args,gguf_dir:existing.ownGgufDir};if(args.gguf_dir===undefined&&!existing?.ready&&size?.local_files_path&&existsSync(size.local_files_path))args={...args,gguf_dir:size.local_files_path};/* A model that is installed keeps working in the data folder its own run config names (where its pack and draft layer are), whether its files are under it or in the person's own folder: that is never changed or written to the settings from here. Only a folder taken from the app's models folder is the person's choice, and the one the installer is told about. */const own=args.data_dir===undefined?existing?.runDataFolder:undefined;const data=own??nativeDataDirectory(ownFilesDataFolder(args.data_dir??(args.gguf_dir?undefined:existing?.dataFolder)??preferences.downloadDirectory??modelsDirectory?.(),args));if(data&&packaged&&!args.data_dir&&!own)rememberDataFolder(controlSettingsFile(),data);return {...(data?{data_dir:data}:{}),...Object.fromEntries(allowed.filter(k=>args[k]!==undefined).map(k=>[k,args[k]])),/* One card is "gpu", never "gpus" (the installer wants two or more there: "Gpus='0' is not valid", #3203). */...(/^\d{1,2}$/.test(String(args.gpus??''))?{gpu:Number(args.gpus),gpus:undefined}:{}),/* Picture reading is only downloaded when it was asked for (Read pictures); the default stays the smaller download (Hy4-Flash and Inkling-2-Mini default pictures on). */...(packaged&&args.vision===undefined&&!isHy4Family(args.family)&&!isInklingFamily(args.family)&&args.family!=='deepseek41'?{vision:'no'}:{}),confirm};}
+ function installArgs(args,confirm){const allowed=['family','model','context','vision','kv','gpu','gpus','backend','low_ram','port','gguf_dir','drafter','mtp','tier'];/* A custom build (the person's own fine-tune or quantization, named by them): the name is cleaned to a short printable string, never a path, and the build is never matched to the official install of the same size (its own run config is written). */const custom=customLabel(args.custom_label);args={...args,custom_label:custom};if(custom)allowed.push('custom_label');/* A Hy4-Flash GGUF build (AngelSlim's, NVIDIA only): its drafter is the built-in MTP, so the only choice that reaches setup is Off; and a context the person did not pick is left to the engine's own fit (128K, or the largest step the card holds). */const hy4Gguf=args.family==='hy4-flash'&&isHy4GgufModel(args.model);if(hy4Gguf){const off=[args.drafting,args.drafter,args.mtp].some(v=>String(v??'').toLowerCase()==='off');args={...args,drafting:undefined,drafter:off?'off':undefined,mtp:off?'off':undefined,...(args.contextChosen===true?{}:{context:undefined})};}/* One drafter per run: when the choice means DFlash2 the installer does not fetch the MTP layer's ~5 GB (the drafter is fetched by the load); choosing the MTP later fetches the layer once. *//* Ling-3.2-Air: no Qwen draft pack or DFlash 2; its draft layer is the MTP sidecar, and the only choice that reaches setup is `--mtp on|off` (nothing = the family default: on, except on a card of 12 GB or less); a context the person did not pick is the family's 128K. */const ling=isLing32Family(args.family);if(ling){const word=[args.mtp,args.drafting,args.drafter].map(v=>String(v??'').toLowerCase()).find(v=>v==='on'||v==='off'||v==='mtp');args={...args,drafting:undefined,drafter:undefined,mtp:word==='off'?'off':word?'on':undefined};}if(!hy4Gguf&&!ling&&(args.drafter===undefined&&args.drafting!==undefined||args.drafter===undefined&&dflash2Served===true)){const d=resolveDrafter(args.drafting,args.family,dflash2Served,dflash2Split);if(d==='dflash2')args={...args,drafter:'dflash2'};else if(d==='off'&&args.mtp===undefined)args={...args,mtp:'off'};}/* Drafting Off: setup is told `--mtp off`, so it fetches no draft layer (the Mac's setup step too: the Terminal's 1821f298d) */const size=snapshot.catalog?.families?.find(f=>f.family===args.family)?.sizes.find(s=>s.model===args.model);const existing=custom?undefined:snapshot.installed?.models?.find(m=>m.model===size?.id);/* A model adopted from the person's own GGUF folder reports that folder's parent as its data folder: it is theirs, not Strata's, so a second preparation never uses it for the packs. */if(args.gguf_dir===undefined&&existing?.ownGgufDir)args={...args,gguf_dir:existing.ownGgufDir};if(args.gguf_dir===undefined&&!existing?.ready&&size?.local_files_path&&existsSync(size.local_files_path))args={...args,gguf_dir:size.local_files_path};/* A model that is installed keeps working in the data folder its own run config names (where its pack and draft layer are), whether its files are under it or in the person's own folder: that is never changed or written to the settings from here. Only a folder taken from the app's models folder is the person's choice, and the one the installer is told about. */const own=args.data_dir===undefined?existing?.runDataFolder:undefined;const data=own??nativeDataDirectory(ownFilesDataFolder(args.data_dir??(args.gguf_dir?undefined:existing?.dataFolder)??preferences.downloadDirectory??modelsDirectory?.(),args));if(data&&packaged&&!args.data_dir&&!own)rememberDataFolder(controlSettingsFile(),data);return {...(data?{data_dir:data}:{}),...Object.fromEntries(allowed.filter(k=>args[k]!==undefined).map(k=>[k,args[k]])),/* One card is "gpu", never "gpus" (the installer wants two or more there: "Gpus='0' is not valid", #3203). */...(/^\d{1,2}$/.test(String(args.gpus??''))?{gpu:Number(args.gpus),gpus:undefined}:{}),/* Picture reading is only downloaded when it was asked for (Read pictures); the default stays the smaller download (Hy4-Flash and Inkling-2-Mini default pictures on). */...(packaged&&args.vision===undefined&&!isNativeStrataFamily(args.family)&&args.family!=='deepseek41'?{vision:'no'}:{}),confirm};}
 
  function begin(kind,run,metadata={}){if([...jobs.values()].some(j=>j.state==='running'||j.state==='cancelling'))throw new Error('Finish or cancel the current engine operation first.');const job={id:randomUUID(),kind,state:'running',startedAt:new Date().toISOString(),summary:'Starting…',result:null,error:null,...metadata};for(const [id,old] of jobs)if(jobs.size>=12&&old.state!=='running'&&old.state!=='cancelling')jobs.delete(id);jobs.set(job.id,job);emit();void run(job).then(result=>{if(job.state==='running'){Object.assign(job,{state:'done',summary:result?.summary??'Complete',result,finishedAt:new Date().toISOString()});}}).catch(error=>{if(job.state==='running')Object.assign(job,{state:'error',error:error.message,summary:error.message,...(error.details?{details:error.details}:{}),finishedAt:new Date().toISOString()});}).finally(()=>{if(['install','remove','models-move','pictures','update-engine','update-strata','rollback','install-engine-file'].includes(job.kind))invalidateDiskSpace();if(job.kind.startsWith('update')||job.kind==='rollback')disconnect();lastRead=0;emit();void refresh(true);});return state().jobs.find(j=>j.id===job.id);}
  /** Drop an instance only when this job still owns it. A cancelled load must not unload a newer ready model that reused the id. */
@@ -739,7 +748,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
      one in the signed feed) through Control's component updater, and shows it in the job's own progress (install.engine, install.parts,
      one combined download total). A failed engine download keeps the model files and ends with a retry message. */
   job.engineAbort=new AbortController();
-  const engineStep=!isHy4Family(args.family)&&!isInklingFamily(args.family)&&packaged&&typeof control.update==='function'?createEngineStep({control,signal:job.engineAbort.signal,onChange:()=>{if(job.rawResult)publish(job.rawResult);else emit();}}):null;
+  const engineStep=(!isHy4Family(args.family)||isHy4GgufModel(args.model))&&!isInklingFamily(args.family)&&!isLing32Family(args.family)&&packaged&&typeof control.update==='function'?createEngineStep({control,signal:job.engineAbort.signal,onChange:()=>{if(job.rawResult)publish(job.rawResult);else emit();}}):null;
   const publish=r=>{job.rawResult=r;job.summary=r.summary;job.result=engineStep&&r.install?{...r,install:engineStep.merge(r.install)}:r;emit();};
   /* No usable engine on this PC yet (a first run): the engine comes first, then setup. Setup reads the picture reader and the model families
      from the engine folder (step 4); while the engine was still coming it set pictures off, and Qwen3.6 came up text-only (0.2.15 release
@@ -865,14 +874,14 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   const gb=fromDisk||Number((snapshot.catalog?.families??[]).flatMap(f=>f.sizes??[]).find(s=>s.id===model)?.download_gb)||0;
   const sized=gb>40?Math.max(300,600+(gb-40)*8):300;
   const offload=isInkling(config)&&config.args?.includes('--expert-cache-dir')?1500:300;
-  return Math.trunc(Math.max(300,Math.min(ceiling,Math.max(ready,sized,offload))));
+  return Math.trunc(Math.max(300,Math.min(ceiling,Math.max(ready,sized,offload,isLing32(config)?LING32_READY_S:300))));
  }
  function buildConfig(args,config,drafter=null,trusted={}){
   if(denseConfig(config))return {cfg:denseRunConfig(config,args),resources:null,visionPreferences:{},parallelChoice:{explicit:true},parallelNote:null,dsNote:null,q36Note:null};
   config=servingConfig(args,config,trusted);
   /* `visionUnavailable`: this engine has no picture reader, so the run goes without pictures but nothing is saved: the model's own setting stays what the person had (it used to save "off", and the model stayed off after the engine got the reader). */
   const noReader=args.visionUnavailable===true;
-  const nativePictures=isInkling(config)||isHy4(config);
+  const nativePictures=isNativeStrata(config);
   const vision=ownEngine(config,args.model)?undefined:runtimeVision(config,noReader?'no':args.vision);
   const visionPreferences=args.vision!==undefined&&!noReader?{ui_vision_enabled:args.vision!=='no',ui_vision_device:args.vision==='no'?config.ui_vision_device??'yes':args.vision,ui_vision_chosen:true}:{};
   /* The engine options the person set by hand (user_args, and what they wrote into "args" since the last write) go over everything the app generates, and an
@@ -886,9 +895,10 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   const setupSuggestedInkling=trusted.inklingAdaptive&&config.gpus_by==='setup'&&!config.gpu_roles;
   const namedInFile=((Array.isArray(config.gpu)?config.gpu.length>0:config.gpu!==undefined&&config.gpu!==null&&config.gpu!=='')||!!config.gpu_roles)&&!setupPickedOneCard(config,snapshot.hardware)&&!setupSuggestedInkling;
   /* Roles chosen in the screen (Main / Helper / Off per card, gpu-roles.mjs): the card list is the roles' mirror - Helpers first, the Main card LAST, Off cards left out - with "gpu_roles" beside it. Every card Off is allowed: the server says plainly what the engine can do. */
-  if(args.gpuRoles!==undefined){const make=snapshot.hardware?.engine_vendor,cards=(snapshot.hardware?.gpus??[]).filter(g=>!make||!g.vendor||g.vendor===make),named=parseRoles(args.gpuRoles);if(!named)throw new Error('Choose Main, Helper or Off for each graphics card, with one Main.');const known=new Set(cards.map(g=>g.index));if(Object.keys(named).some(k=>!known.has(Number(k))))throw new Error('Choose detected graphics cards.');const roles=Object.fromEntries(cards.map(g=>[g.index,named[g.index]??'off'])),m=mirrorRoles(roles,cards);for(const k of ['gpu','gpu_order','gpu_none','gpu_roles','gpu_cards','hip_ordinal'])delete cfg[k];Object.assign(cfg,m);const count=Array.isArray(m.gpu)?m.gpu.length:m.gpu_none?0:1;cfg.layer_split=count>1?validateNativeSettings({layer_split:args.layerSplit??'auto'}).layer_split:'auto';if(cfg.layer_split!=='auto'&&cfg.layer_split.split(',').length!==count-1)throw new Error('Choose one layer split point between each pair of GPUs.');}
-  else   if(args.gpus!==undefined&&!(args.gpusFromRecommendation&&namedInFile)){const detected=new Set((snapshot.hardware?.gpus??[]).map(g=>g.index));if(!Array.isArray(args.gpus)||!args.gpus.length||new Set(args.gpus).size!==args.gpus.length||args.gpus.some(g=>!Number.isInteger(g)||!detected.has(g)))throw new Error('Choose distinct detected GPUs. CPU-only text inference is not supported by this native adapter.');cfg.gpu=args.gpus.length===1?args.gpus[0]:args.gpus;for(const k of ['gpu_roles','gpu_cards','gpu_none'])delete cfg[k];delete cfg.hip_ordinal;cfg.layer_split=args.gpus.length>1?validateNativeSettings({layer_split:args.layerSplit??'auto'}).layer_split:'auto';if(cfg.layer_split!=='auto'&&cfg.layer_split.split(',').length!==args.gpus.length-1)throw new Error('Choose one layer split point between each pair of GPUs.');}
-  if(cfg.vram_reserve_mib!==undefined&&cfg.vram_reserve_mib!==null){cfg.args=[...(cfg.args??[])];const at=cfg.args.indexOf('--vram-reserve-mib');if(at>=0)cfg.args.splice(at,2);cfg.args.push('--vram-reserve-mib',String(cfg.vram_reserve_mib));}
+  const nativeEp=isNativeStrata(cfg)&&!isInkling(cfg);
+  if(args.gpuRoles!==undefined){const make=snapshot.hardware?.engine_vendor,cards=(snapshot.hardware?.gpus??[]).filter(g=>!make||!g.vendor||g.vendor===make),named=parseRoles(args.gpuRoles);if(!named)throw new Error('Choose Main, Helper or Off for each graphics card, with one Main.');const known=new Set(cards.map(g=>g.index));if(Object.keys(named).some(k=>!known.has(Number(k))))throw new Error('Choose detected graphics cards.');const roles=Object.fromEntries(cards.map(g=>[g.index,named[g.index]??'off'])),m=mirrorRoles(roles,cards);for(const k of ['gpu','gpu_order','gpu_none','gpu_roles','gpu_cards','hip_ordinal'])delete cfg[k];Object.assign(cfg,m);const count=Array.isArray(m.gpu)?m.gpu.length:m.gpu_none?0:1;if(nativeEp){delete cfg.layer_split;}else{cfg.layer_split=count>1?validateNativeSettings({layer_split:args.layerSplit??'auto'}).layer_split:'auto';if(cfg.layer_split!=='auto'&&cfg.layer_split.split(',').length!==count-1)throw new Error('Choose one layer split point between each pair of GPUs.');}}
+  else   if(args.gpus!==undefined&&!(args.gpusFromRecommendation&&namedInFile)){const detected=new Set((snapshot.hardware?.gpus??[]).map(g=>g.index));if(!Array.isArray(args.gpus)||!args.gpus.length||new Set(args.gpus).size!==args.gpus.length||args.gpus.some(g=>!Number.isInteger(g)||!detected.has(g)))throw new Error('Choose distinct detected GPUs. CPU-only text inference is not supported by this native adapter.');cfg.gpu=args.gpus.length===1?args.gpus[0]:args.gpus;for(const k of ['gpu_roles','gpu_cards','gpu_none'])delete cfg[k];delete cfg.hip_ordinal;if(nativeEp){delete cfg.layer_split;}else{cfg.layer_split=args.gpus.length>1?validateNativeSettings({layer_split:args.layerSplit??'auto'}).layer_split:'auto';if(cfg.layer_split!=='auto'&&cfg.layer_split.split(',').length!==args.gpus.length-1)throw new Error('Choose one layer split point between each pair of GPUs.');}}
+  if(!nativeEp&&cfg.vram_reserve_mib!==undefined&&cfg.vram_reserve_mib!==null){cfg.args=[...(cfg.args??[])];const at=cfg.args.indexOf('--vram-reserve-mib');if(at>=0)cfg.args.splice(at,2);cfg.args.push('--vram-reserve-mib',String(cfg.vram_reserve_mib));}
   if(mine.length){cfg.args=mergeUserArgs(cfg.args??[],mine);cfg[USER_KEY]=mine;}else delete cfg[USER_KEY];
   const fixedGpuArgs = mine.some(flag => ['--gpu', '--gpus', '--devices', '--layer-split', '--ep-split'].includes(flag));
   const automaticPlacement = applyInklingAutomaticPlacement(cfg, {supported:trusted.inklingAdaptive, recommended:args.gpusFromRecommendation,
@@ -911,19 +921,23 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(cfg.vision){if(cfg.vision_tokens!=null)cfg.vision={...cfg.vision,max_tokens:cfg.vision_tokens};if(cfg.vision_min_tokens!=null)cfg.vision={...cfg.vision,min_tokens:cfg.vision_min_tokens};}cfg.mcp={...(cfg.mcp??{}),...(cfg.mcp_timeout_s!=null?{timeout_s:cfg.mcp_timeout_s}:{}),...(cfg.mcp_max_rounds!=null?{max_rounds:cfg.mcp_max_rounds}:{}),...(cfg.mcp_max_result_chars!=null?{max_result_chars:cfg.mcp_max_result_chars}:{})};
   /* The model's own choices win over what setup wrote into the arguments: "Draft layer (MTP)" off leaves --mtp out of every start, and a picture reading that is off leaves --vision out (setup writes both again whenever it runs; the saved settings are applied here, on every load). */
   if((cfg.mtp===false||cfg.drafting==='off')&&Array.isArray(cfg.args))cfg.args=withoutDraftLayer(cfg.args);
+  if((cfg.mtp===false||cfg.drafting==='off')&&isHy4Gguf(cfg)&&Array.isArray(cfg.args))cfg.args=withoutHy4GgufDrafting(cfg.args);   /* a Hy4-Flash GGUF also drafts with --draft-tokens N (or Dfly): all of it goes */
   /* The Qwen engine's --vision stands alone, so it goes (with a picture word after it, if an older file has one). The DeepSeek engine's is a pair, `--vision on|off`, that setup wrote and the engine reads: it stays whole (taking out only the name left `off` behind: `--eos 1 off`, "unknown option off", #4358 #4359 #4505 #4507). */
   if(nativePictures){
    const disabled=noReader||args.vision==='no'||(args.vision===undefined&&config.ui_vision_enabled===false);
-   if(disabled)cfg.args=isInkling(cfg)?withoutInklingVision(cfg.args):withoutHy4Vision(cfg.args);
+   if(disabled&&Array.isArray(cfg.args))cfg.args=withoutNativeStrataVision(cfg,cfg.args);
    if(isInkling(cfg)){
     if(disabled)cfg.args=setUserFlag(cfg.args,'--vision-reader',null);
     else if(inklingVisionShard(cfg)&&['yes','cpu','gpu'].includes(args.vision))cfg.args=setUserFlag(cfg.args,'--vision-reader',args.vision==='yes'?'auto':args.vision);
    }
   }else if(!cfg.vision&&!ownEngine(config,args.model)&&Array.isArray(cfg.args))cfg.args=withoutVisionFlag(cfg.args);
   if(ownEngine(config,args.model)&&Array.isArray(cfg.args)&&args.vision!==undefined)cfg.args=dsVisionPair(cfg.args,args.vision==='no'?'off':dsPictures(cfg)?'on':null);
+  if(isLing32(cfg)&&cfg.ling_mtp!==undefined){if(cfg.ling_mtp!==null)for(const [k,v] of Object.entries(ling32MtpPatch(cfg.ling_mtp))){if(v===null)delete cfg[k];else cfg[k]=v;}delete cfg.ling_mtp;}   /* the Draft layer menu of the Models page (a Load's values) or the settings: off / on / auto */
+  if(isLing32(cfg)){if(cfg.mtp===false)delete cfg[LING32_MTP_KEY];else if(cfg.mtp===true&&!cfg[LING32_MTP_KEY]){const at=(cfg.args??[]).indexOf('--model'),model=at>=0?cfg.args[at+1]:null,side=model?join(dirname(resolve(repo(),model)),LING32_MTP_FILE):null;if(side&&existsSync(side))cfg[LING32_MTP_KEY]=side;}}
   for(const arg of cfg.args??[])if(arg.endsWith('.gguf')&&!existsSync(resolve(repo(),arg)))throw new Error('An engine argument names a missing GGUF. Restore the saved arguments or repair the files.');
+  for(const arg of cfg.args??[])if(isNativeStrata(cfg)&&arg.endsWith('.strata')&&!existsSync(resolve(repo(),arg)))throw new Error('A model file is missing. Restore the saved arguments or download the model again.');
   /* The app's own choice of request slots (4, fewer where the card has no room) is part of the configuration, so a tune measures the engine a load will start: slots take VRAM from the expert cache. */
-  const parallelChoice=packaged&&!ownEngine(config,args.model)?chooseParallel({config:cfg,values:args.values??{},drafter,hardware:snapshot.hardware?.gpus?.length?snapshot.hardware:{gpus:hardwareProbe()??[]}}):null;
+  const parallelChoice=packaged&&!ownEngine(config,args.model)&&!isHy4(cfg)&&!isLing32(cfg)?chooseParallel({config:cfg,values:args.values??{},drafter,hardware:snapshot.hardware?.gpus?.length?snapshot.hardware:{gpus:hardwareProbe()??[]}}):null;
   let parallelNote=null,dsNote='',q36Note='';
   /* The agent asks for long answers (a thinking model can use most of the window): let the engine clamp the output to what is left of the context instead of refusing the request. */
   if(packaged&&!ownEngine(config,args.model)&&cfg.fit_max_tokens===undefined)cfg.fit_max_tokens=true;
@@ -931,6 +945,8 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(cfg.effort_position===undefined)cfg.effort_position='end';
   if(isInkling(cfg)&&cfg.env?.STRATA_INKLING_SHARED_PREFIX===undefined)cfg.env={...(cfg.env??{}),STRATA_INKLING_SHARED_PREFIX:'1'};
   if(parallelChoice){const applied=applyParallel(cfg,parallelChoice);for(const k of Object.keys(cfg))if(!(k in applied.cfg))delete cfg[k];Object.assign(cfg,applied.cfg);parallelNote=applied.note;}
+  /* One slot: the engine parks the chat in host RAM before a helper request would overwrite it (#7620; slot-cache-policy.mjs). Serve passes it to an engine that has the option. */
+  if(isInkling(cfg)){const mib=slotCacheMib({parallel:cfg.parallel,ramGb:snapshot.hardware?.ram_gb,configured:cfg.slot_cache_mib});if(mib>0)cfg.slot_cache_mib=mib;}
   /* DeepSeek's Speed choice: the engine decides by itself (--experts auto: 5 when the cards total 16 GB or less, else 6), so nothing is passed unless the person chose 5 or 6. */
   if(ownEngine(config,args.model)){const list=[];const old=Array.isArray(cfg.args)?cfg.args:[];for(let i=0;i<old.length;i++){if(old[i]==='--experts'){i++;continue;}list.push(old[i]);}if(dsExpertsSupported(config)&&(cfg.ds_experts==='5'||cfg.ds_experts==='6'))list.push('--experts',cfg.ds_experts);else if(!dsExpertsSupported(config)&&old.includes('--experts'))list.splice(0,list.length,...old);cfg.args=list;delete cfg.ds_experts;
    /* Only the options strata-dsv41 takes go to it (#4504): --vram-reserve-mib is its --reserve-mib, and --pool-workers and the other Qwen-engine names are left out, in the arguments and in the person's saved options. */
@@ -954,12 +970,12 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     if(Array.isArray(resources.args))resources.args=resources.args.filter((value,index,list)=>value!=='--vram-reserve-mib'&&list[index-1]!=='--vram-reserve-mib');
    }
    if(prepared.contract.requested.q36_memory==='legacy'&&Array.isArray(cfg[USER_KEY]))cfg[USER_KEY]=setUserFlag(cfg[USER_KEY],'--q36-memory',null);
-  }else if(privacyRequired && cfg.arch!=='inkling2_loop')privateMemoryArgs(cfg);
+  }else if(privacyRequired && !isNativeStrata(cfg))privateMemoryArgs(cfg);
   if(projectionRequested(cfg,packaged?control.control.dir:repo()))Object.assign(cfg,applyProjection(cfg,projectionContext(args.model,cfg,trusted.exe)));
   else if(cfg[PROJECTION_KEY]===false)Object.assign(cfg,clearOwnedProjection(cfg,packaged?control.control.dir:repo()));
   // These shared Flash-Next controls apply to engines that implement the options.
   let launch = cfg;
-  if (!ownEngine(cfg,args.model) && !q36Config(cfg,args.model) && !isHy4(cfg) && !isInkling(cfg)) {
+  if (!ownEngine(cfg,args.model) && !q36Config(cfg,args.model) && !isNativeStrata(cfg)) {
    launch = withRamReserve(cfg,ramReserve().gib);
    if (args.resourceProfile && Array.isArray(launch.args)) launch.args = launchBudgetArgs(launch,args.resourceProfile);
    if (Array.isArray(launch.args)) {
@@ -975,7 +991,8 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
  function unloadsRunning(args){return instances.size>0&&args?.multiple!==true;}
  async function draftPlan(args,configFile,{noSplit=false,config=null}={}){
   if(!packaged||typeof control.draftingPlan!=='function')return null;
-  if(denseConfig(config??checkedSettingsConfig(readFileSync(configFile,'utf8'))))return null;
+  const drafterConfig=config??checkedSettingsConfig(readFileSync(configFile,'utf8'));
+  if(denseConfig(drafterConfig)||isLing32(drafterConfig)||isHy4Gguf(drafterConfig))return null;
   const asked=args.values?.drafting;
   try{return await withPlanFile(args,configFile,planFile=>control.draftingPlan({configPath:planFile,...(asked===undefined?{}:{mode:asked===null?'auto':asked}),...(noSplit?{noSplit:true}:{}),...(unloadsRunning(args)?{unloading:true}:{})}));}catch{return null;}
  }
@@ -1034,10 +1051,12 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
  /* One key of a model's settings file, set or removed (the Drafting choice): written like the Settings screen writes it, to be there for the next load. */
  function rememberSetting(configFile,key,value){try{const current=readJson(configFile);if(value===null?!(key in current):current[key]===value)return;const next={...current};if(value===null)delete next[key];else next[key]=value;const temp=configFile+'.ui-tmp';writeFileSync(temp,JSON.stringify(next,null,2)+'\n',{mode:0o600});renameSync(temp,configFile);}catch{/* the load goes on with the choice for this start */}}
  /* Which drafter runs, when it is not the one that was asked for (the engine's own words, "Drafting: MTP (DFlash2 didn't fit)"): under Details of the load. */
+ /* What the server really serves (announced-context.mjs): the context the engine sized, when it is less than the Load asked for. The agent's window and the chat's follow it. */
+ async function noteContext(job,instance,key){try{const r=await fetcher(`http://127.0.0.1:${instance.port}/v1/models`,{headers:{authorization:`Bearer ${key}`},signal:AbortSignal.timeout(2000)});if(!r.ok)return;const announced=announcedContext(await r.json());const asked=Number(instance.context);const use=effectiveContext(asked,announced);if(announced>0&&asked>0&&use<asked){instance.askedContext=asked;instance.context=use;const note=announcedContextNote(asked,announced);if(note)job.details=[job.details,note].filter(Boolean).join('\n');}}catch{/* a convenience: the asked-for context stays */}}
  async function noteDrafting(job,instance,key){
   const capture=observations.get(instance.id)?.capture;
   capture?.ready();if(capture)void capture.sampleGpu({ownedPids:processes.get(instance.id)?.pid?[processes.get(instance.id).pid]:[]});
-  let note='',fellBack=false;try{const r=await fetcher(`http://127.0.0.1:${instance.port}/metrics`,{headers:{authorization:`Bearer ${key}`},signal:AbortSignal.timeout(2000)});if(r.ok){const engine=(await r.json())?.engine;capture?.observeContext(engine?.max_context);note=String(engine?.drafting_note??'');fellBack=engine?.split_fallback===true;
+  let note='',fellBack=false;try{const r=await fetcher(`http://127.0.0.1:${instance.port}/metrics`,{headers:{authorization:`Bearer ${key}`},signal:AbortSignal.timeout(2000)});if(r.ok){const engine=(await r.json())?.engine;capture?.observeContext(engine?.max_context);note=String(engine?.drafting_note??'');fellBack=engine?.split_fallback===true;instance.slotCache=Number(engine?.slot_cache_mib)||0;
    if(instance.placementCandidates&&engine?.backend==='cuda')instance.gpus=[instance.placementCandidates.at(-1)];
   }}catch{/* a convenience */}/* the all-cards split engine: the line of what runs (the server starts the normal layer split by itself when the split engine would not come up) */const lines=[job.drafterNote,fellBack?SPLIT_FELL_BACK:instance.splitNote,note].filter(Boolean);if(lines.length)job.details=[job.details,...lines].filter(Boolean).join('\n');}
  /* ---- The picture files of an installed model that has none (strata_control/pictures.py, run by Control) ----
@@ -1057,9 +1076,10 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
  async function ensurePictures(job,args,configFile,config,{strict=false,missing=false}={}){
   const keep={config,args,note:null};
   if(!packaged||ownEngine(config,args.model)||args.visionUnavailable===true)return keep;
-  const nativeFamily=isInkling(config)?'inkling-2-mini':isHy4(config)?'hy4-flash':null;
-  const shard=inklingVisionShard(config)??hy4VisionShard(config);
+  const nativeFamily=isLing32(config)?'ling-3.2-air':isInkling(config)?'inkling-2-mini':isHy4(config)?'hy4-flash':null;
+  const shard=nativeStrataVisionShard(config);
   const prepared=nativeFamily?!!shard:!!config.vision,asked=askedPictures(args.vision);
+  if(isHy4Gguf(config)&&(!shard||missing||!existsSync(resolve(repo(),shard))))return asked||shard?{config,args:{...args,vision:'no',visionUnavailable:true},note:PICTURES_WORDS.gone}:keep;
   /* Control says the picture file is gone (missing) or, when pictures were asked for, this look at the disk says so; a load that asked for nothing never second-guesses Control. */
   if(prepared&&!missing&&(!asked||(nativeFamily?existsSync(resolve(repo(),shard)):!pictureFileGone(config))))return keep;
   if(!asked){const none={...args,vision:'no',visionUnavailable:true};return prepared?{config,args:none,note:PICTURES_WORDS.gone}:keep;}
@@ -1106,17 +1126,19 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(!packaged)throw new Error('The picture files are downloaded by the installed app.');
   if(ownEngine(config,args.model))throw new Error('This model reads pictures with its own files.');
   const {entry}=recordFile(args.model);
-  if(config.vision&&!entry.picturesMissing&&!pictureFileGone(config))return {summary:'The picture files are ready.'};
+  const nativeShard=nativeStrataVisionShard(config);
+  if(isNativeStrata(config)?(nativeShard&&!entry.picturesMissing&&existsSync(resolve(repo(),nativeShard))):(config.vision&&!entry.picturesMissing&&!pictureFileGone(config)))return {summary:'The picture files are ready.'};
   await ensurePictures(job,{...args,vision:askedPictures(args.vision)?args.vision:'yes'},configFile,config,{strict:true,missing:entry.picturesMissing===true});
   if(job.state!=='running')return;
   await refresh(true);
   return {summary:'The picture files are ready.'};
  }
  async function loadEngineCore(job,args,captured=null){
-  await refresh(true);if(job.state!=='running')return;const {entry,path:configFile}=captured??recordFile(args.model);let config=checkedSettingsConfig(captured?.text??readFileSync(configFile,'utf8'));
+  repairAllControlPaths();await refresh(true);if(job.state!=='running')return;const {entry,path:configFile}=captured??recordFile(args.model);let config=checkedSettingsConfig(captured?.text??readFileSync(configFile,'utf8'));
   // Recheck the actual dedicated executable at dispatch, before acquisition or writes.
   const runtime=deepseekRuntime(config,configFile,{family:snapshot.catalog?.families?.find(f=>f.sizes?.some(s=>s.id===args.model))?.family,missing:entry.engineMissing?[{part:"engine",status:"invalid"}]:entry.missing});
   if(runtime?.available===false)throw new Error(runtime.reason);
+  if(entry.retired&&!runtime)throw new Error(entry.retired.refusal);
   if(!entry.ready){const error=missingFilesError(args.model,entry.missing);append(args.model,error.details[0]);throw error;}
   if(externalRunning().length)throw new Error('A Strata server is already running outside this UI. Stop it before loading here, or connect its API in Settings → Models.');
   if(args.multiple&&instances.size>=8)throw new Error('Unload an instance before adding another. Up to eight native instances can run here.');
@@ -1164,7 +1186,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(q36Config(cfg,args.model)&&!cfg.log)cfg.log=join(work,`${id}.engine.log`);
   writeFileSync(configPath,JSON.stringify(cfg,null,2),{mode:0o600});
   if(memoryAccess)desktopMemoryAccess.set(id,{...memoryAccess,runtimeId:randomUUID()});
-  const instance={id,apiModelId,fingerprint,loadArgs:normalizeLoadArgs(args,cfg.port),context:sc117RunContext(args.model,cfg.arch,args.context)??entry.context??0,aliases:cfg.aliases??[],arch:(String(cfg.arch??'').toLowerCase()==='hy4flash'?'hy4flash':String(cfg.arch??'').toLowerCase()==='inkling2_loop'?'inkling2_loop':(cfg.arch??null)),vision:hasPreparedPictures(cfg),resourceProfile:cfg.ui_resource_profile??null,model:args.model,...(entry.custom===true?{custom:true}:{}),label:((entry.custom===true&&(entry.display_name||entry.model_name))||friendlyModelName(snapshot.catalog,args.model))??entry.model_name??args.model,port:cfg.port,gpus:Array.isArray(cfg.gpu)?cfg.gpu:cfg.gpu===undefined?[]:[cfg.gpu],status:'loading',phase:'loading',parallel:cfg.parallel??1,mcpServers:cfg.mcp_servers??cfg.mcpServers??{},mcpTimeoutS:cfg.mcp_timeout_s??null,key,configPath,ownerJob:job.id,loadedAt:new Date().toISOString(),metrics:null,error:null,...(picturesNote?{picturesNote}:{})};
+  const instance={id,apiModelId,fingerprint,loadArgs:normalizeLoadArgs(args,cfg.port),context:sc117RunContext(args.model,cfg.arch,args.context)??entry.context??0,aliases:cfg.aliases??[],arch:isHy4(cfg)?'hy4flash':isInkling(cfg)?INKLING_ARCH:isLing32(cfg)?LING32_ARCH:(cfg.arch??null),vision:hasPreparedPictures(cfg),resourceProfile:cfg.ui_resource_profile??null,model:args.model,...(entry.custom===true?{custom:true}:{}),label:((entry.custom===true&&(entry.display_name||entry.model_name))||friendlyModelName(snapshot.catalog,args.model))??entry.model_name??args.model,port:cfg.port,gpus:Array.isArray(cfg.gpu)?cfg.gpu:cfg.gpu===undefined?[]:[cfg.gpu],status:'loading',phase:'loading',parallel:cfg.parallel??1,mcpServers:cfg.mcp_servers??cfg.mcpServers??{},mcpTimeoutS:cfg.mcp_timeout_s??null,key,configPath,ownerJob:job.id,loadedAt:new Date().toISOString(),metrics:null,error:null,...(picturesNote?{picturesNote}:{})};
   instance.servingPolicy=policyFor(args.model,cfg).id;
   if(automaticPlacement)instance.placementCandidates=placement;
   instance.refusalProjection={vectorVerified:projectionRequested(cfg,packaged?control.control.dir:repo()),requested:projectionRequested(config,packaged?control.control.dir:repo())};
@@ -1223,7 +1245,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     finally{for(const f of [input,output]){try{rmSync(f,{force:true});}catch{/* best effort */}}}
     return value;
    };
-   const startWith=async(value,split=true)=>{instance.q36Startup=null;instance.phase='loading';const run=split?await splitStart(value):value;beginQ36Attempt(run);writeFileSync(configPath,JSON.stringify(run,null,2),{mode:0o600});return control.stop(instance.profile).catch(()=>{}).then(()=>control.saveProfile(instance.profile,configPath)).then(()=>control.start(instance.profile,{waitSeconds:startWait}));};
+   const startWith=async(value,split=true)=>{instance.q36Startup=null;instance.phase='loading';const run=split?await splitStart(value):value;beginQ36Attempt(run);writeFileSync(configPath,JSON.stringify(run,null,2),{mode:0o600});return control.stop(instance.profile).catch(()=>{}).then(()=>control.saveProfile(instance.profile,configPath)).then(()=>control.start(instance.profile,{waitSeconds:startWait,...(isLing32(run)?{drainSeconds:LING32_DRAIN_S}:{})}));};
    /* A Control whose wait ran out has NOT stopped the engine: `runtime start` answers "startup_wait_expired" (exit 8), or "runtime operation wait expired" when the owner was too busy to answer in time, while the engine is still loading (#5177 #4293). That is not a failure: Control is asked, and a start it still reports as starting (or ready) is kept and watched below instead of being stopped and marked failed. */
    const stillLoading=async e=>{if(!/startup_wait_expired|runtime operation wait expired/i.test(String(e?.message??'')+JSON.stringify(e?.output??'')))return false;if(!instance.profile||typeof control.status!=='function'||job.state!=='running')return false;try{const st=await control.status(instance.profile);return st?.state==='starting'||st?.state==='ready';}catch{return false;}};
    started=startWith(cfg);
@@ -1268,15 +1290,16 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   const deadline=Date.now()+(adopted?Math.max(300,startWait??300)*1000:300000);let lastAsked=0;while(Date.now()<deadline&&job.state==='running'){
    if(instance.status==='error')throw new Error(instance.error);
    if(adopted&&instance.profile&&Date.now()-lastAsked>10000){lastAsked=Date.now();const st=await control.status(instance.profile).catch(()=>null);if(st&&['failed','stopped','stale'].includes(st.state)){const error={message:st.error||'server_exited',output:st};instance.status='error';instance.error=humanStartError(error);emit();throw startFailure(error,instance.error);}}
-   try{const response=await fetcher(`http://127.0.0.1:${instance.port}/health`,{headers:{authorization:`Bearer ${key}`},signal:AbortSignal.timeout(2000)});if(job.state!=='running'){await stopCancelledLoad(job,instance,id);return;}if(response.ok){instance.status='ready';instance.phase='idle';await noteDrafting(job,instance,key);
+   try{const response=await fetcher(`http://127.0.0.1:${instance.port}/health`,{headers:{authorization:`Bearer ${key}`},signal:AbortSignal.timeout(2000)});if(job.state!=='running'){await stopCancelledLoad(job,instance,id);return;}if(response.ok){instance.status='ready';instance.phase='idle';await noteDrafting(job,instance,key);await noteContext(job,instance,key);
+    const rolePatch=args.gpuRoles!==undefined?{gpu:cfg.gpu,gpu_order:cfg.gpu_order,gpu_none:cfg.gpu_none,gpu_roles:cfg.gpu_roles,gpu_cards:cfg.gpu_cards,hip_ordinal:undefined,gpus_asked:true}:null;
     // Persist only load-owned choices into the current file; later edits and READY survive save failure.
     const runContextOverride=sc117RunContext(args.model,cfg.arch,args.context)!==undefined;
-    if(!runContextOverride&&(denseConfig(cfg)||resources||args.kv!==undefined||args.vision!==undefined||args.contextChosen===true||JSON.stringify(cfg[USER_KEY]??null)!==JSON.stringify(config[USER_KEY]??null))){
+    if(!runContextOverride&&(denseConfig(cfg)||resources||rolePatch||args.kv!==undefined||args.vision!==undefined||args.contextChosen===true||JSON.stringify(cfg[USER_KEY]??null)!==JSON.stringify(config[USER_KEY]??null))){
      try{const path=record(args.model).path;const current=readJson(path);
       // Dense raw choices own both this run and future loads. If the file was
       // edited while loading, reconcile that newer file instead of overwriting it.
       const selected=denseConfig(cfg)?denseRunConfig(JSON.stringify(current)===JSON.stringify(config)?{...current,max_context:cfg.max_context,dense_kv:cfg.dense_kv,output_language:cfg.output_language,[USER_KEY]:cfg[USER_KEY]}:current):persistOrdinaryKv(current,config,args.kv,policyFor(args.model,config));
-      writeModelConfig(path,{...selected,...(resources?{...resources,ui_resource_profile:args.resourceProfile}:{}),...visionPreferences,...(args.contextChosen===true?{ui_context_chosen:true}:{}),...(!denseConfig(cfg)&&args.kv===undefined&&cfg[USER_KEY]?{[USER_KEY]:cfg[USER_KEY]}:{})});instance.configSave={status:'saved'};
+      writeModelConfig(path,{...selected,...(resources?{...resources,ui_resource_profile:args.resourceProfile}:{}),...(rolePatch??{}),...visionPreferences,...(args.contextChosen===true?{ui_context_chosen:true}:{}),...(!denseConfig(cfg)&&args.kv===undefined&&cfg[USER_KEY]?{[USER_KEY]:cfg[USER_KEY]}:{})});instance.configSave={status:'saved'};
      }catch(error){instance.configSave={status:'failed',code:error.code??'save_failed',message:error.message,retryable:true};append(id,`Settings were not saved after load: ${error.message}`);}
     }else instance.configSave={status:'not_requested'};
     emit();ensurePoll();noteLastLoaded(args);instance.parallelNote=parallelNote;return {summary:retried?`${instance.label} is ready, after a second try: ${retried.words}`:`${instance.label} is ready.${parallelNote?' '+parallelNote:''}${picturesNote?' '+picturesNote:''}`,instanceId:id};}}catch{}
@@ -1569,11 +1592,12 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
      capture=beginObservation(instance.id,job,cfg,{executable,version:executable===engine?.engine?.exe?engine?.engine?.version:undefined});
     }
     if(job.state!=='running'){capture?.finish('cancelled');await stopCancelledLoad(job,instance,instance.id);return;}
-    await control.start(instance.profile,{waitSeconds:wait});
+    await control.start(instance.profile,{waitSeconds:wait,...(instance.arch===LING32_ARCH?{drainSeconds:LING32_DRAIN_S}:{})});
     const deadline=Date.now()+300000;let ready=false;
     while(!ready&&Date.now()<deadline&&job.state==='running'){try{const response=await fetcher(`http://127.0.0.1:${instance.port}/health`,{headers:{authorization:`Bearer ${instance.key}`},signal:AbortSignal.timeout(2000)});ready=response.ok;}catch{/* not yet */}if(!ready)await new Promise(resolve=>setTimeout(resolve,1200));}
     if(job.state!=='running'){capture?.finish('cancelled');await stopCancelledLoad(job,instance,instance.id);return;}
     if(!ready)throw new Error('Loading took more than five minutes. Check the engine log and free memory.');
+    await noteContext(job,instance,instance.key);
     instance.status='ready';instance.phase='idle';if(capture)await noteDrafting(job,instance,instance.key);
     if(job.state!=='running'){capture?.finish('cancelled');await stopCancelledLoad(job,instance,instance.id);return;}
     ensurePoll();emit();labels.push(instance.label);
@@ -1614,7 +1638,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(job.state!=='running')return;
   writeModelConfig(current.path,next);
   job.summary='Applying your resource preference and loading the model…';emit();
-  const loaded=await loadEngine(job,{model:args.model,multiple:false,vision:(isHy4(current.config)||isInkling(current.config)||current.config.vision)?args.vision:'no',...(args.visionUnavailable===true?{visionUnavailable:true}:{})});
+  const loaded=await loadEngine(job,{model:args.model,multiple:false,vision:(isNativeStrata(current.config)||current.config.vision)?args.vision:'no',...(args.visionUnavailable===true?{visionUnavailable:true}:{})});
   if(job.state!=='running'||!loaded?.instanceId)return;
   job.summary='Checking your model’s speed…';emit();
   const measured=await benchmark(job,{instanceId:loaded.instanceId});

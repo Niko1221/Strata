@@ -25,6 +25,8 @@ export const NATIVE_FIELDS=[
  {id:'inkling_output_ortho',label:'Output projective orthogonalization',group:'Serving',type:'enum',choices:['off','mean','prev','loop'],defaultLabel:'Off (default)',choiceLabels:{off:'Off (default)',mean:'Mean (<v′, 1> = 0, 0 KL)',prev:'Prev (<v′, vₜ₋₁> = 0)',loop:'Loop (<v′, u_ema> = 0)'},hint:'Opt-in projective-geometry zero-inner-product projection (STRATA_INK_OUTPUT_ORTHO). Mean preserves softmax identically; prev/loop break collinear repetition attractors.'},
  {id:'qwen38_loop_passes',label:'Looped Qwen3.8-Flash-Next passes',group:'Serving',type:'enum',choices:['off','2','3','4','6','8'],defaultLabel:'Off (default)',choiceLabels:{off:'Off (stock 48L)',2:'2 passes (64L · recommended)',3:'3 passes (80L)',4:'4 passes (96L)',6:'6 passes (128L)',8:'8 passes (160L)'},hint:'Opt-in recurrent core adapter (alesha-pro/Looped-Qwen3.8-Flash-Next, --loop-adapter --loop-passes). Download the 268 MB adapter below before enabling.'},
  {id:'qwen38_loop_cuda_profile',label:'Looped CUDA kernel schedule',group:'Serving',type:'enum',choices:['rh_evolved','baseline'],defaultLabel:'RH-ShinkaEvolve (recommended)',choiceLabels:{rh_evolved:'RH-ShinkaEvolve (float4 + smem + tiled)',baseline:'Baseline (scalar reference)'},hint:'CUDA kernel schedule (STRATA_LOOP_CUDA_CFG) optimized with RH-conditional SakanaAI ShinkaEvolve search. Both modes are FP32 parity verified.'},
+ {id:'ling_mtp',label:'Draft layer (MTP)',group:'Serving',type:'enum',choices:['auto','on','off'],hint:'Auto: the engine loads the MTP draft layer only where it speeds answers up on this card (it measures the link when it starts). On forces it, Off never loads it. The file is 1 GB.'},
+ {id:'thinking',label:'Thinking by default',group:'Responses',type:'enum',choices:['off','on'],hint:'Ling-3.2-Air thinks only when a request asks for it (the Thinking menu of a chat does). On makes every request that says nothing think first: slower, better on hard questions.'},
  {id:'parallel',label:'Concurrent requests',group:'Serving',type:'number',min:1,max:8,hint:'More slots need more memory and can slow each response.'},
  {id:'engine_silence_s',label:'Engine stall timeout (seconds)',group:'Recovery',type:'number',min:10,max:3600},
  {id:'api_monitor',label:'Keep API request metadata',group:'Recovery',type:'boolean'},
@@ -75,6 +77,7 @@ const smallNvidia=gpus=>(gpus??[]).some(g=>{
 export function speedSwitchApplies(id,{deepseek=false,backend=null,gpus=[],arch=null,vision=false}={}){
  if(id==='deepseek_speedups')return !!deepseek;
  if(deepseek)return false;                                              // the Qwen engine's switches
+ if(arch==='hy4flash'||arch==='hy4-flash'||arch==='inkling2_loop'||arch==='ling32')return false;
  if(id==='picture_reader')return !!vision;                              // a Qwen model that reads pictures (its run config has a "vision" section)
  if(id==='faster_long_prompts')return !arch&&(backend==='cuda'||backend==='hip');
  if(id==='faster_12gb_nvidia')return !arch&&backend==='cuda'&&smallNvidia(gpus);   // the engine's routing needs the Flash-Next shape (512 experts, top-10) and a CUDA build

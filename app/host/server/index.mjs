@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import './sandbox-start.mjs';    // first: a start with a relocated profile (a sandbox) takes every folder from there or does not start
 import { localBackendChoice } from './local-backends.mjs';
 import { loopAdapterStatus, downloadLoopAdapter } from './loop-adapter.mjs';
 import { engineProgressMark } from './agent/engine-progress.mjs';
@@ -23,7 +24,9 @@ import { systemFonts } from './fonts.mjs';
 import { tuningDir } from './platform-paths.mjs';
 import { createAgentBridge, plainTurnFailure } from './agent/agent-bridge.mjs';
 import { contextOptimizerSettings, probeContextOptimizer, savedContextOptimizer } from './agent/context-optimizer.mjs';
-import { mcpSkippedNotices, setCompactionChoice, compactionNumber, thresholdRatio, headroomFraction, compactionThreshold, localOutputBudget, DEFAULT_THRESHOLD_RATIO, DEFAULT_HEADROOM_FRACTION } from './agent/profile.mjs';
+import { agentWindowVerdict, agentWindowNote } from './agent/agent-window.mjs';
+import { skipAutoTitle } from './title-policy.mjs';
+import { connectionReasoningEfforts, mcpSkippedNotices, setCompactionChoice, compactionNumber, thresholdRatio, headroomFraction, compactionThreshold, localOutputBudget, DEFAULT_THRESHOLD_RATIO, DEFAULT_HEADROOM_FRACTION } from './agent/profile.mjs';
 import { createAgentTools } from './agent/tools-settings.mjs';
 import { withPlainStatus } from './agent/status.mjs';
 import { findBrowser, findPlaywrightMcp } from './agent/browser-probe.mjs';
@@ -89,6 +92,7 @@ import { prepareOversized } from './oversize.mjs';
 import { createChatFolders, chatRootOf, openFile, resolveChatFile, previewFile, rawFile, fileResponseHeaders, createAttachments, withAttachments } from './chat-files.mjs';
 import { createUserRules, rulesFile } from './user-rules.mjs';
 import { createLlmProxy, samplingFromExpert } from './agent/llm-shape.mjs';
+import { isLing32Instance, ling32EffortWord } from './ling32.mjs';
 import { checkUpdates, checkComponentUpdates, engineFirstRun } from './updates.mjs';
 import { withLocalChatDocuments } from './local-chat-documents.mjs';
 import { handleMemoryRoute, getSoulDirective, getRecallContext } from './memory.mjs';
@@ -216,7 +220,7 @@ const native=createNativeControl({control,beforeUpdate:()=>agent.prepareForUpdat
    state and the chat falls back to the direct path with a notice, never silently to another model. */
 // What the person chose in Settings -> Tools (tool groups, web search service and key, the browser, their own tools).
 const applyChatDocuments = (base, messages, options) => withLocalChatDocuments(store.DATA_DIR, base, messages, { defaultPersona: SYSTEM_PROMPT, ...options });
-const llmProxy = createLlmProxy({ applyChatDocuments, targetOf: key => agent.llmTarget(key), samplingNow: () => samplingFromExpert(store.get().expert),
+const llmProxy = createLlmProxy({ applyChatDocuments, onMarker: marker => agent.noteToolMarker(marker), targetOf: key => agent.llmTarget(key), samplingNow: () => samplingFromExpert(store.get().expert),
   policyOf: base => native.readyInstances().find(i => base === `http://127.0.0.1:${i.port}/v1`)?.servingPolicy });
 const agentTools = createAgentTools({ read: () => store.get().agentTools, write: value => store.update({ agentTools: value }, { durable: true }), dataDir: store.DATA_DIR, browser: () => ({ ...findBrowser(), cli: findPlaywrightMcp(agent.harnessDir()) }) });
 const rustxng = createRustxngRuntime();
@@ -971,13 +975,21 @@ async function runAgentTurn({ res, controller, chatId, body, message, workspaceI
   }
 }
 
+/** The upstream agent window guard also applies to Hakua's local chat path. */
+function agentWindowNoteFor(body) {
+  if (body?.remoteModel || !(native.hasLive() || body?.nativeModelId)) return null;
+  let window = 0;
+  try { window = Number(native.resolveInstance(body.nativeModelId ?? native.state().defaultId)?.context) || 0; } catch { return null; }
+  const verdict = agentWindowVerdict(window);
+  return verdict.ok ? null : agentWindowNote(verdict);
+}
 async function runTurn({ message, history = [], onFrame, signal, client, workspaceId = null, sessionId = null, remoteModel = null, runtimeModelId = undefined, nativeModelId, images=[], useTools=false, thinking='medium', thinkingBudget=0, webReferences=null, plainOnly=false, chatDocuments=null }) {
   skillLearning?.interrupt();
   if (remoteModel) return runRemoteTurn({ selection: remoteModel, message, history, images, thinking, onFrame, signal, workspaceId, webReferences });
   if(native.hasLive()||nativeModelId){
     let instance;try{instance=native.resolveInstance(nativeModelId??native.state().defaultId);}catch(e){const message=plainNoModel(e.message);onFrame({type:'error',message});return {error:message};}const started=Date.now(),cancel=new AbortController();
     const entry=serving.open({client:client??'Strata chat',endpoint:'/chat/completions',model:instance.apiModelId,instanceId:instance.id,gpuIds:instance.gpus.map(String),cancel:()=>cancel.abort()});
-    try{serving.mark(entry.id,{state:'generating'});const applied=selectSkills(skillState,message,workspaceId);const hy4Local=instance.arch==='hy4flash'||/^hy4-flash/i.test(String(instance.model??instance.apiModelId??''));const inklingLocal=instance.arch==='inkling2_loop'||/^inkling-2-mini/i.test(String(instance.model??instance.apiModelId??''));const thinkKey=String(thinking).toLowerCase();const effortWord=hy4Local?(thinkKey==='xhigh'?'max':({off:'none',minimal:'high',low:'high',medium:'high',high:'high',max:'max'}[thinkKey]??'high')):inklingLocal?({off:'none',xhigh:'max',minimal:'minimal'}[thinkKey]??thinkKey):({off:'none',max:'high'}[thinkKey]??(thinkKey==='xhigh'?'high':thinkKey));const result=await proxyCompletion({baseUrl:`http://127.0.0.1:${instance.port}/v1`,modelId:instance.apiModelId,servingPolicy:instance.servingPolicy,authorization:instance.key,message:withSkills(skillState,message,workspaceId),history:historyWithSkills(skillState,referenceHistory(history,webReferences),workspaceId),images,extra:{...(sessionId?{strata_cache_session:createHash('sha256').update(String(sessionId)).digest('hex')}:{}),strata_mcp:!webReferences&&useTools===true,...(thinkingBudget>0&&thinkKey!=='off'?{reasoning_budget_tokens:thinkingBudget}:{}),reasoning_effort:effortWord},systemPrompt:getEffectiveSystemPrompt([]),chatDocuments,signal:signal?AbortSignal.any([signal,cancel.signal]):cancel.signal,onFrame:frame=>onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:applied.map(s=>s.name)})});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){serving.finish(entry.id,{durationMs:Date.now()-started,error:e.message});onFrame({type:'error',message:e.message,requestId:entry.id});return {error:e.message};}
+    try{serving.mark(entry.id,{state:'generating'});const applied=selectSkills(skillState,message,workspaceId);const hy4Local=instance.arch==='hy4flash'||/^hy4-flash/i.test(String(instance.model??instance.apiModelId??''));const inklingLocal=instance.arch==='inkling2_loop'||/^inkling-2-mini/i.test(String(instance.model??instance.apiModelId??''));const thinkKey=String(thinking).toLowerCase();const effortWord=isLing32Instance(instance)?ling32EffortWord(thinkKey):hy4Local?(thinkKey==='xhigh'?'max':({off:'none',minimal:'high',low:'high',medium:'high',high:'high',max:'max'}[thinkKey]??'high')):inklingLocal?({off:'none',xhigh:'max',minimal:'minimal'}[thinkKey]??thinkKey):({off:'none',max:'high'}[thinkKey]??(thinkKey==='xhigh'?'high':thinkKey));const result=await proxyCompletion({baseUrl:`http://127.0.0.1:${instance.port}/v1`,modelId:instance.apiModelId,servingPolicy:instance.servingPolicy,authorization:instance.key,message:withSkills(skillState,message,workspaceId),history:historyWithSkills(skillState,referenceHistory(history,webReferences),workspaceId),images,extra:{...(sessionId?{strata_cache_session:createHash('sha256').update(String(sessionId)).digest('hex')}:{}),strata_mcp:!webReferences&&useTools===true,...(thinkingBudget>0&&thinkKey!=='off'?{reasoning_budget_tokens:thinkingBudget}:{}),reasoning_effort:effortWord},systemPrompt:getEffectiveSystemPrompt([]),chatDocuments,signal:signal?AbortSignal.any([signal,cancel.signal]):cancel.signal,onFrame:frame=>onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:applied.map(s=>s.name)})});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){serving.finish(entry.id,{durationMs:Date.now()-started,error:e.message});onFrame({type:'error',message:e.message,requestId:entry.id});return {error:e.message};}
   }
   runtimeState();
   let instance;
@@ -2852,6 +2864,7 @@ async function api(req, res, path, method, url) {
     if (native.hasLive() || b?.nativeModelId) {
       try { instance = native.resolveInstance(b?.nativeModelId ?? native.state().defaultId); } catch { instance = null; }
     }
+    if (instance && skipAutoTitle(instance)) return json(res, 200, { title: null });   // one slot: the request would replace the chat the agent works in (title-policy.mjs)
     if (instance) {
       try {
         const r = await fetch(`http://127.0.0.1:${instance.port}/v1/chat/completions`, {
@@ -2991,7 +3004,7 @@ async function api(req, res, path, method, url) {
       nativeLive: native.hasLive(),
       supervisorLive: !!supervisorAgentRow(),
       supervisorContextUnavailable: supervisorIsReady(supervisor.status()) && !supervisorAgentRow(),
-    });
+    }) ?? agentWindowNoteFor(body);
     if (chatId && !agentSkip) {
       const capability = agent.status();
       const turnCwd = chatFolders.get(chatId) ?? (workspaceId ? workspaces.find(w => w.id === workspaceId)?.path : null) ?? WORKSPACE;
@@ -3058,8 +3071,11 @@ async function api(req, res, path, method, url) {
             const instance = native.resolveInstance(body.nativeModelId ?? native.state().defaultId);
             const hy4Local = instance.arch === 'hy4flash' || /^hy4-flash/i.test(String(instance.model ?? instance.apiModelId ?? ''));
             const inklingLocal = instance.arch === 'inkling2_loop' || /^inkling-2-mini/i.test(String(instance.model ?? instance.apiModelId ?? ''));
-            const thinkKey = String(body.thinking ?? 'high').toLowerCase();
-            const effortWord = hy4Local
+            const lingLocal = isLing32Instance(instance);
+            const thinkKey = String(body.thinking ?? (lingLocal ? 'off' : 'high')).toLowerCase();
+            const effortWord = lingLocal
+              ? ling32EffortWord(thinkKey)
+              : hy4Local
               ? (thinkKey === 'xhigh' ? 'max' : ({ off: 'none', minimal: 'high', low: 'high', medium: 'high', high: 'high', max: 'max' }[thinkKey] ?? 'high'))
               : inklingLocal
                 ? ({ off: 'none', xhigh: 'max', minimal: 'minimal' }[thinkKey] ?? thinkKey)

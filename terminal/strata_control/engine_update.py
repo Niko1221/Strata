@@ -44,17 +44,20 @@ def _installed_words(root) -> dict:
 def notice(root=None) -> dict | None:
     """What the last check found newer, as {"engine": v|None, "dsv41": v|None, "have": {...}, "line": plain sentence}, or None.  Local files only."""
     offers = ec.cached_offers(root)
-    engine, dsv = offers.get("engine"), offers.get("dsv41")
-    if not engine and not dsv:
-        return None
+    engine = offers.get("engine")
+    shapes = offers.get("shapes") or {}
     have = _installed_words(root)
-    parts = []
-    if engine:
-        parts.append(f"engine {engine}" + (f" (you have {have['engine']})" if have["engine"] else ""))
+    if engine and not have["engine"]:       # no engine yet: the launch installs the newest one itself, so there is nothing to update first
+        engine = None
+    dsv = offers.get('dsv41')
+    if not engine and not shapes and not dsv:
+        return None
+    parts = ([f"engine {engine} (you have {have['engine']})"] if engine else []) + \
+            [f"engine {row['version']} for {row.get('title') or shape} (you have {row.get('installed')})" for shape, row in shapes.items()]   # 0.2.25: the engine of an Inkling-2-Mini or other model-shape install
     if dsv:
-        parts.append(f"DeepSeek engine {dsv}" + (f" (you have {have['dsv41']})" if have["dsv41"] else ""))
-    head = "A new " + parts[0] + " is available" if len(parts) == 1 else "New engines are available: " + ", ".join(parts)
-    return {"engine": engine, "dsv41": dsv, "have": have, "line": head}
+        parts.append(f"DeepSeek engine {dsv}")
+    head = "A new " + " and a new ".join(parts) + (" is" if len(parts) == 1 else " are") + " available"
+    return {"engine": engine, "dsv41": dsv, "shapes": shapes, "have": have, "line": head}
 
 
 def notice_line(root=None, how: str = f"Update with {NEXT_STEP}.") -> str | None:
@@ -141,10 +144,11 @@ def monitor_note(root=None) -> str | None:
     found = notice(root)
     if found is None:
         return None
-    if found["engine"] and found["dsv41"]:
-        return "New engines are available. Press u to update."
-    return (f"New engine {found['engine']} is available. Press u to update." if found["engine"]
-            else f"New DeepSeek engine {found['dsv41']} is available. Press u to update.")
+    parts = ([f"engine {found['engine']}"] if found.get("engine") else []) + \
+            [f"engine {row['version']} for {row.get('title') or shape}" for shape, row in (found.get("shapes") or {}).items()]
+    if found.get('dsv41'):
+        parts.append(f"DeepSeek engine {found['dsv41']}")
+    return "New " + " and ".join(parts) + (" is" if len(parts) == 1 else " are") + " available. Press u to update."
 
 
 # ---------------------------------------------------------------------------------------------------- models that are loaded
@@ -444,14 +448,26 @@ def build_context(root=None, feed: str | None = None, emit: Callable[[dict], Non
 def summary(out: dict) -> str:
     """One plain sentence for what an update did, for a screen that has one line (the monitor)."""
     parts = []
+    restart = False
     for r in out.get("results", []):
-        name = {"engine": "Engine", "dsv41": "DeepSeek engine", "control": "Control"}.get(r.get("component"), str(r.get("component")))
         status = r.get("status")
+        if r.get("shape"):                               # the engine of a model shape (Inkling-2-Mini's): named by the model, never by its component id
+            who = f"The engine for {r.get('title') or r.get('shape')}"
+            if status in ("updated", "installed"):
+                parts.append(f"{who} is now {r.get('installed_after') if isinstance(r.get('installed_after'), str) else 'new'}")
+                restart = restart or bool(r.get("restart_needed"))
+            elif status == "failed":
+                parts.append(f"{who} was not changed: {str(r.get('error', '')).rstrip('.')}")
+            continue
+        name = {"engine": "Engine", "control": "Control"}.get(r.get("component"), str(r.get("component")))
         if status == "updated":
             parts.append(f"{name} is now {r.get('installed_after') if isinstance(r.get('installed_after'), str) else (r.get('installed_after') or {}).get('version', 'new')}")
         elif status == "failed":
             parts.append(f"{name} was not changed: {str(r.get('error', '')).rstrip('.')}")
     text = "; ".join(parts) or "Nothing needed updating."
+    if restart:                                          # the new engine is beside the old one: a model that was serving during the update keeps the old one
+        from strata_control import shape_engine
+        text += ". " + shape_engine.WORDS["restart"]
     for r in (out.get("models") or {}).get("restarts", []):
         text += " " + (r.get("message") or (f"{r['name']} is stopped." if not r.get("restarted") else f"{r['name']} is serving again."))
     return text

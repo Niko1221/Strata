@@ -204,16 +204,10 @@ int main(int argc, char** argv) {
         const auto paths = write_model(d.path, [](int i, auto&, auto&, uint64_t& cut) {
             if (i == 2) cut = 100;                          // the last tensor of shard 3 is cut short
         });
-        bool truncated = false, first_ok = false;
-        try {
-            const strata::GgufModel m(paths);
-            size_t s = 0;
-            const strata::TensorInfo* q = m.find("blk.12.attn_q.weight", &s);
-            const strata::TensorInfo* g = m.find("blk.11.ffn_gate_exps.weight");
-            truncated = q && !m.in_bounds(*q, s);
-            first_ok = g && m.in_bounds(*g, 2);
-        } catch (...) {}
-        check(truncated && first_ok, "a truncated shard: its last tensor is out of bounds, the others are not");
+        const std::string err = error_of(paths);
+        check(err.find("truncated file") != std::string::npos &&
+              err.find("blk.12.attn_q.weight") != std::string::npos,
+              "a truncated shard is refused, naming its incomplete tensor");
     }
     std::printf(g_fail ? "gguf_split_test: %d FAILED\n" : "gguf_split_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;

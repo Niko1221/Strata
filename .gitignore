@@ -115,3 +115,5 @@ Microsoft/
 # Local Python virtual environments (any depth)
 .venv/
 **/.venv/
+# scratch folder of local audit scripts (never committed)
+_tmp_audit/

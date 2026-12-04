@@ -639,6 +639,9 @@ MODEL_CARD_SAMPLING = {
     # Hy4-Flash (HY-4-Flash-200B): HuggingFace model card defaults when request/config omits sampling
     "hy4flash": {"thinking": {"temperature": 0.9, "top_p": 1.0},
                  "instruct": {"temperature": 0.9, "top_p": 1.0}},
+    # Ling-3.2-Air: the sampling of the engine's run mode (tools/ling32_tokenizer.py SAMPLING_DEFAULTS, P1-RESULTS.md): temperature 0.6, top_p 0.95, top_k 20, both thinking states
+    "ling32": {"thinking": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+               "instruct": {"temperature": 0.6, "top_p": 0.95, "top_k": 20}},
 }
 # Inkling-2-Mini (#7092): the model card's own sampling is the generation_config.json of thinkingmachines/Inkling-2-Mini (read 2026-11-25):
 # {"do_sample": true, "temperature": 1.0}.  The README names no other sampling value (no top_p, top_k, min_p or penalty), so only the temperature is set here and the

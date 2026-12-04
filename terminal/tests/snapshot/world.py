@@ -66,8 +66,8 @@ class World:
         self.pack = self.data / "packs" / mset.key
         self.mtp = self.data / "mtp" / "rt"
         self.gguf_dir = self.models / mset.model
-        self.exe = self.engine_dir / ("strata-dsv41" if mset.multi_file else "strata")
-        self.tag = ((mset.model_name + "-" if mset.multi_file else {"qwen": "", "unsloth": "unsloth-"}[mset.family]) + mset.model).lower()
+        self.exe = self.engine_dir / ("strata-dsv41" if mset.multi_file else "strata-ling32" if mset.family == "ling-3.2-air" else "strata")
+        self.tag = ((mset.model_name + "-" if mset.multi_file else {"qwen": "", "unsloth": "unsloth-", "ling-3.2-air": "ling-3.2-air-"}[mset.family]) + mset.model).lower()
         self.config_path = self.install / f"strata-{self.tag}.json"
         self.env = {
             "HOME": str(self.home), "USERPROFILE": str(self.home),
@@ -135,6 +135,11 @@ class World:
             if m.backend in ("hip", "metal", "sycl"):
                 cfg["backend"] = m.backend
             return cfg
+        if s.family == "ling-3.2-air":                          # what setup.py install_ling32_air writes: the model by --model, the context by --ctx, the sidecar by a key of its own
+            return {"exe": str(self.exe), "arch": "ling32", "args": ["--model", str(self.gguf_dir / s.shards[0]), "--ctx", str(ctx), "--vision", str(self.gguf_dir / s.shards[1]),
+                                                                          "--graph"],
+                    "cwd": str(ROOT), "tokenizer": str(self.pack / "tokenizer"), "model_name": s.model_name, "log": str(self.install / f"strata-{self.tag}.log"), "lib_dirs": [],
+                    "port": 8080, "drafting": "off", "thinking": "off", "ling32_mtp": str(self.gguf_dir / s.shards[2]), **({"backend": m.backend} if m.backend != "cuda" else {})}
         shard1 = self.gguf_dir / s.shards[0]
         ple = self.gguf_dir / s.shards[min(1, len(s.shards) - 1)]
         args = ["--pack", str(self.pack), "--native", str(shard1)]

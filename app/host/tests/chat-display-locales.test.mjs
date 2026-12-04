@@ -33,7 +33,7 @@ const compiled = await build({
     b.onLoad({filter: /.*/, namespace: 'state'}, args => ({loader: 'js', contents: args.path === 'store'
       ? `export const useStore = fn => fn({monitor: null, engine: {beginner: {contextLength: '4k'}}});
          export const dismissActionError=()=>{},dismissToast=()=>{},holdToast=()=>{},releaseToast=()=>{};`
-      : `export const useNative = () => ({instances: [], defaultId: null});`}));
+      : `export const useNative = () => ({instances: [], defaultId: null}); export const refreshNative = async () => {};`}));
   }}],
 });
 const module = {exports: {}};

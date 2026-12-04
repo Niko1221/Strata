@@ -152,7 +152,7 @@ def ensure_upstream_remote(remote: str, url: str, *, fetch: bool) -> None:
 
 
 def rev_parse(ref: str) -> str:
-    proc = run_git(["rev-parse", ref])
+    proc = run_git(["rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"])
     if proc.returncode != 0:
         raise RuntimeError(f"Cannot resolve ref {ref}: {proc.stderr.strip()}")
     return proc.stdout.strip()
@@ -179,46 +179,18 @@ def left_right_count(left: str, right: str) -> tuple[int, int]:
     return int(parts[0]), int(parts[1])
 
 
-def merge_tree_conflicts(ours: str, base: str, theirs: str) -> List[str]:
-    """Best-effort conflict preview via git merge-tree (no working-tree change)."""
-    proc = run_git(["merge-tree", base, ours, theirs], timeout=300)
-    conflicts: List[str] = []
-    if proc.returncode != 0 and not proc.stdout and not proc.stderr:
-        return [f"merge-tree failed ({proc.returncode})"]
-    text = proc.stdout + "\n" + proc.stderr
-    current: Optional[str] = None
-    for line in text.splitlines():
-        if line.startswith("changed in both"):
-            # older merge-tree style
-            current = line
-        if line.startswith("+<<<<<<<") or line.startswith("<<<<<<<"):
-            if current and current not in conflicts:
-                conflicts.append(current)
-        if line.startswith("CONFLICT"):
-            conflicts.append(line.strip())
-        # modern merge-tree --write-tree style markers are different; also parse "merged"
-        if "Auto-merging" in line and "CONFLICT" in text:
-            pass
-    # Fallback: parse paths after "changed in both\n  base\n  our\n  their"
-    if not conflicts:
-        lines = text.splitlines()
-        for idx, line in enumerate(lines):
-            if line.strip() == "changed in both" and idx + 1 < len(lines):
-                # next non-empty indented path-ish lines often include filenames
-                for j in range(idx + 1, min(idx + 8, len(lines))):
-                    candidate = lines[j].strip()
-                    if candidate and not candidate.startswith(("+", "-", "@", "merged")):
-                        if "/" in candidate or candidate.endswith((".py", ".mjs", ".ts", ".md", ".cpp", ".h")):
-                            conflicts.append(candidate)
-                            break
-    # Deduplicate while preserving order
-    seen = set()
-    ordered: List[str] = []
-    for item in conflicts:
-        if item not in seen:
-            seen.add(item)
-            ordered.append(item)
-    return ordered[:200]
+def merge_tree_conflicts(ours: str, theirs: str) -> List[str]:
+    """Preview the same recursive merge bases and rename handling as git merge."""
+    proc = run_git(
+        ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", ours, theirs],
+        timeout=300,
+    )
+    if proc.returncode not in (0, 1):
+        raise RuntimeError(f"git merge-tree failed: {proc.stderr.strip()}")
+    if proc.returncode == 0:
+        return []
+    # The first NUL-terminated field is the merged tree ID.
+    return list(dict.fromkeys(filter(None, proc.stdout.split("\0")[1:])))
 
 
 def path_exists(rel: str) -> bool:
@@ -271,19 +243,20 @@ def build_plan(
     ahead = behind = 0
     conflicts: List[str] = []
     if upstream_sha:
-        mb = run_git(["merge-base", "HEAD", upstream_ref])
+        mb = run_git(["merge-base", head, upstream_sha])
         if mb.returncode != 0:
             blockers.append(f"No merge-base between HEAD and {upstream_ref}")
         else:
             merge_base = mb.stdout.strip()
-            ahead, behind = left_right_count("HEAD", upstream_ref)
+            ahead, behind = left_right_count(head, upstream_sha)
             if behind == 0:
                 notes.append(f"Already up to date with {upstream_ref} (behind=0).")
             else:
                 notes.append(f"Fork is ahead={ahead}, behind={behind} vs {upstream_ref}.")
-            conflicts = merge_tree_conflicts(head, merge_base, upstream_sha)
-            if conflicts:
-                notes.append(f"merge-tree heuristic flagged {len(conflicts)} conflict hint(s).")
+            if behind:
+                conflicts = merge_tree_conflicts(head, upstream_sha)
+                if conflicts:
+                    notes.append(f"Git reported {len(conflicts)} conflicted path(s).")
 
     dirty_paths = porcelain_paths()
     dirty = bool(dirty_paths)
@@ -349,6 +322,10 @@ def execute_merge(plan: MergePlan, *, stash_dirty: bool, no_commit: bool) -> Mer
             plan.notes.append("Execute refused due to blockers: " + "; ".join(remaining))
             return plan
 
+    if rev_parse("HEAD") != plan.head_sha:
+        plan.execute_result = "refused: HEAD changed after planning"
+        return plan
+
     stash_label = None
     if stash_dirty and plan.dirty:
         stash_label = stash_if_dirty(message="pre-upstream-merge-hakua")
@@ -361,9 +338,12 @@ def execute_merge(plan: MergePlan, *, stash_dirty: bool, no_commit: bool) -> Mer
         plan.execute_result = "refused: blockers remain after stash"
         return plan
 
-    args = ["merge", "--no-ff", plan.upstream_ref, "-m", f"Merge {plan.upstream_ref} into fork (preserve proprietary)"]
+    args = ["merge", "--no-ff"]
     if no_commit:
-        args = ["merge", "--no-ff", "--no-commit", plan.upstream_ref]
+        args.append("--no-commit")
+    else:
+        args.extend(["-m", f"Merge {plan.upstream_ref} into fork (preserve proprietary)"])
+    args.extend(["--", plan.upstream_sha])
     proc = run_git(args, timeout=600)
     if proc.returncode != 0:
         plan.executed = False
@@ -375,9 +355,11 @@ def execute_merge(plan: MergePlan, *, stash_dirty: bool, no_commit: bool) -> Mer
         return plan
 
     plan.executed = True
-    plan.execute_result = "merge completed"
+    plan.execute_result = "merge prepared for review" if no_commit else "merge completed"
     plan.head_sha = rev_parse("HEAD")
-    if stash_label:
+    if stash_label and no_commit:
+        plan.notes.append(f"Restore local work after committing or aborting this merge: git stash list (label {stash_label}).")
+    elif stash_label:
         pop = run_git(["stash", "pop"])
         if pop.returncode != 0:
             plan.notes.append(

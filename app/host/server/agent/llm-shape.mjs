@@ -137,6 +137,7 @@ export function shapeBody(body, { sampling = null, budget = 0, nativeAgent = fal
   const out = { ...body };
   const isHy4 = hy4 || /^hy4-flash/i.test(String(out.model ?? ''));
   const isInkling = /^inkling-2-mini/i.test(String(out.model ?? ''));
+  const isLing = /^ling-3\.2-air/i.test(String(out.model ?? ''));   // Ling-3.2-Air pins nothing through strata_prefix either (its own cache, serve/ling32_kind.py)
   if (isHy4) {
     if (typeof out.reasoning_effort === 'string') out.reasoning_effort = clampHy4Effort(out.reasoning_effort);
     if (out.chat_template_kwargs && typeof out.chat_template_kwargs === 'object' && !Array.isArray(out.chat_template_kwargs)) {
@@ -177,7 +178,7 @@ export function shapeBody(body, { sampling = null, budget = 0, nativeAgent = fal
   }
   // Pin the shared system + tool-schema prefix on Turn 1 of an agent session so every new chat and subagent reuses the ~10.8K root checkpoint.
   // Inkling-2 handles its own chunk-aligned prefix pinning inside serve/server.py via STRATA_INKLING_SHARED_PREFIX=1.
-  if (nativeAgent && !isHy4 && !isInkling && out.strata_prefix === undefined
+  if (nativeAgent && !isHy4 && !isInkling && !isLing && out.strata_prefix === undefined
       && Array.isArray(out.tools) && out.tools.length > 0
       && Array.isArray(out.messages) && out.messages.length >= 2
       && !out.messages.some(m => m?.role === 'assistant' || m?.role === 'tool')
@@ -202,11 +203,79 @@ export function isPrivateHost(url) {
 
 const HOP = new Set(['host', 'connection', 'content-length', 'transfer-encoding', 'keep-alive', 'upgrade', 'proxy-connection']);
 
+/** The two fields the Strata server adds to a reply whose tool call could not run (serve/server.py; RESULTS-SERVE-1116 "Interface"). */
+export const MARKER_FIELDS = Object.freeze(['strata_rejected_tool_calls', 'strata_unread_tool_markup']);
+const MARKER_HINT = /strata_(?:rejected_tool_calls|unread_tool_markup)/;
+
+/** The two fields of one reply object, wherever the server puts them: top level (chat chunk or body, Anthropic message_delta or message), or the response object (/v1/responses). */
+export function markersOf(obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  for (const o of [obj, obj.response, obj.message]) {
+    if (!o || typeof o !== 'object') continue;
+    const rejected = Array.isArray(o.strata_rejected_tool_calls) && o.strata_rejected_tool_calls.length ? o.strata_rejected_tool_calls : null;
+    const unread = o.strata_unread_tool_markup && typeof o.strata_unread_tool_markup === 'object' ? o.strata_unread_tool_markup : null;
+    if (rejected || unread) return { rejected, unread };
+  }
+  return null;
+}
+
+/** The text of a chat message's content (a string, or text parts). */
+const contentText = c => (typeof c === 'string' ? c : Array.isArray(c) ? c.map(p => (typeof p?.text === 'string' ? p.text : '')).join('') : '');
+
+/** What a request asked: its user-role texts (newest last) and the tool names it declared. Read only when a reply carried a marker. */
+export function requestFacts(body) {
+  let doc;
+  try { doc = JSON.parse(Buffer.isBuffer(body) ? body.toString('utf8') : String(body ?? '')); } catch { return { users: [], declared: [] }; }
+  const users = (Array.isArray(doc?.messages) ? doc.messages : []).filter(m => m?.role === 'user').map(m => contentText(m.content));
+  if (Array.isArray(doc?.input)) for (const m of doc.input) if (m?.role === 'user') users.push(contentText(m.content));
+  const declared = (Array.isArray(doc?.tools) ? doc.tools : []).map(t => t?.function?.name ?? t?.name).filter(n => typeof n === 'string' && n);
+  return { users, declared };
+}
+
+/**
+ * Reads a reply as it passes, without changing it: SSE lines (`data: {...}`) or one JSON body. Only a line that names one of the two fields is
+ * parsed, so an ordinary reply costs a substring search per line. `found(markers)` is called the moment a marker is read (before those bytes are
+ * passed on), at most once per reply.
+ */
+export class MarkerTap {
+  constructor({ found, sse = true, limit = 8 << 20 }) {
+    this.found = found; this.sse = sse; this.limit = limit;
+    this.decoder = new TextDecoder('utf-8'); this.line = ''; this.body = ''; this.done = false; this.overflow = false;
+  }
+  #take(text) {
+    if (this.done || !MARKER_HINT.test(text)) return;
+    let obj = null;
+    try { obj = JSON.parse(text); } catch { return; }
+    const m = markersOf(obj);
+    if (m) { this.done = true; this.found(m); }
+  }
+  push(chunk) {
+    if (this.done) return;
+    const text = this.decoder.decode(chunk, { stream: true });
+    if (!this.sse) { if (!this.overflow) { this.body += text; if (this.body.length > this.limit) { this.overflow = true; this.body = ''; } } return; }
+    this.line += text;
+    let at;
+    while ((at = this.line.indexOf('\n')) >= 0) {
+      const one = this.line.slice(0, at).replace(/\r$/, '');
+      this.line = this.line.slice(at + 1);
+      if (one.startsWith('data:')) this.#take(one.slice(5).trim());
+    }
+    if (this.line.length > this.limit) this.line = '';
+  }
+  end() {
+    if (this.done) return;
+    const rest = this.decoder.decode();
+    if (!this.sse) { if (!this.overflow) this.#take(this.body + rest); return; }
+    const one = (this.line + rest).replace(/\r$/, '');
+    if (one.startsWith('data:')) this.#take(one.slice(5).trim());
+  }
+}
+
 /**
  * The forwarding endpoint. `targetOf(key)` gives the real base address or the resident Inkling2 route, `samplingNow()` the Expert fields that
  * differ from the defaults right now. Called for `/api/internal/agent-llm/<key>/<path>`; this computer's own address only.
  */
-export function createLlmProxy({ targetOf, samplingNow, policyOf = () => null, applyChatDocuments = null }) {
+export function createLlmProxy({ targetOf, samplingNow, policyOf = () => null, applyChatDocuments = null, onMarker = null }) {
   return function handle(req, res, key, rest) {
     const remote = req.socket?.remoteAddress ?? '';
     if (!/^(::1|127\.|::ffff:127\.)/.test(remote)) { res.writeHead(403, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'This endpoint is for the assistant on this computer only.' })); return; }
@@ -218,6 +287,7 @@ export function createLlmProxy({ targetOf, samplingNow, policyOf = () => null, a
     req.on('error', () => res.destroy());
     req.on('end', async () => {
       let body = Buffer.concat(chunks);
+      const sent = body;
       const budget = nearestBudget(req.headers['x-strata-budget']);
       const sampling = samplingForPolicy(samplingNow(), policyOf(base));
       const nativeAgent = /^strata-local(?:-|~|$)/.test(key);
@@ -271,6 +341,16 @@ export function createLlmProxy({ targetOf, samplingNow, policyOf = () => null, a
       const upstream = lib.request(target, { method: req.method, headers }, reply => {
         const out = { ...reply.headers }; delete out['transfer-encoding']; delete out.connection;
         res.writeHead(reply.statusCode ?? 502, out);
+        // Read the reply for the two markers as it passes (this listener runs before pipe's own, so a marker is known before the assistant
+        // has the reply's end). An encoded body (gzip) is not read.
+        const type = String(reply.headers['content-type'] ?? '');
+        if (onMarker && req.method === 'POST' && !reply.headers['content-encoding'] && (reply.statusCode ?? 0) < 300 && /event-stream|json/i.test(type)) {
+          const tap = new MarkerTap({ sse: /event-stream/i.test(type), found: m => {
+            try { onMarker({ key, at: Date.now(), ...requestFacts(sent), ...m }); } catch { /* the reply goes on regardless */ }
+          } });
+          reply.on('data', c => tap.push(c));
+          reply.on('end', () => tap.end());
+        }
         reply.pipe(res);
         reply.on('error', () => res.destroy());
       });

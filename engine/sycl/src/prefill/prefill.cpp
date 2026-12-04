@@ -63,7 +63,9 @@
 #include "strata/prefill/kernels.hpp"
 #include "bmg_gdn_tiles.hpp"
 #include "bmg_gdn_residual.hpp"
+#ifndef STRATA_SYCL_NO_ONEMKL
 #include <oneapi/mkl.hpp>   // SYCL port: the QSA block scores as GEMM tiles
+#endif
 namespace strata::kernels {   // SYCL port, kept out of the shared headers: qsa_select.dp.cpp, qsa_decode_attn.dp.cpp
 void qsa_block_scores_reduce(const float* S, int64_t ld, int64_t b0, int64_t nb, const float* dead, const float* q_idx,
                              const int32_t* steps, int64_t nq, int64_t max_blocks, float* scores, void* stream);
@@ -78,6 +80,7 @@ void qsa_prompt_attn_percell(const float* q, const QsaAttnPools& pools, const in
 #include <chrono>
 #include <stdexcept>
 #include <sys/stat.h>
+#include <filesystem>
 #include <tuple>
 #include "strata/prefill/f16_expert_pair.hpp"
 #include <chrono>
@@ -993,7 +996,7 @@ void i8_cache_write(const std::string& key, const I8Cross& c) {
     }
     std::FILE* f = std::fopen(path.c_str(), "w");
     if (!f) {
-        ::mkdir(dir.c_str(), 0755);
+        { std::error_code ec; std::filesystem::create_directories(dir, ec); }
         f = std::fopen(path.c_str(), "w");
         if (!f) return;
     }
@@ -3684,8 +3687,13 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         // +0.6% (16K to 128K: its prompts are bound by expert streaming over PCIe), under the 5% bar.
                         static const int sel_gemm_mode = [] { const char* v = std::getenv("STRATA_SELECT_GEMM"); return v ? std::atoi(v) : -1; }();
                         static const int64_t sel_gemm_min = [] { const char* v = std::getenv("STRATA_SELECT_GEMM_MIN"); return v ? (int64_t) std::atoll(v) : (int64_t) 2048; }();   // blocks (4 cells each)
+#ifdef STRATA_SYCL_NO_ONEMKL
+                        const bool sel_gemm = false;   // no oneMKL in this build: the warp / tensor-core block scores below
+                        (void) sel_gemm_mode; (void) sel_gemm_min;
+#else
                         const bool sel_gemm = sel_gemm_mode > 0 || (sel_gemm_mode < 0 && active >= sel_gemm_min &&
                                                                     strata::intel_gpu_gen(m.cs->get_device()) == strata::IntelGpuGen::Battlemage);
+#endif
                         const int64_t sel_tile = std::min<int64_t>(8192, (int64_t) ((uint64_t) m.attn_batch *
                             strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s) / (uint64_t) (nb * 4)));
                         bool sel_done = false;
@@ -3694,11 +3702,13 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             try {
                                 for (int64_t b0 = 0; b0 < active; b0 += sel_tile) {
                                     const int64_t nbk = std::min<int64_t>(sel_tile, active - b0);
+#ifndef STRATA_SYCL_NO_ONEMKL
                                     oneapi::mkl::blas::column_major::gemm(*m.cs, oneapi::mkl::transpose::trans,
                                                                           oneapi::mkl::transpose::nontrans, nbk, nb * 4, 128,
                                                                           1.0f, st.idx_pooled + b0 * 128, 128,
                                                                           m.q_idx + t0 * kIdxQW, 128, 0.0f, m.attn_scratch,
                                                                           sel_tile);
+#endif
                                     strata::kernels::qsa_block_scores_reduce(m.attn_scratch, sel_tile, b0, nbk, st.idx_dead,
                                                                              m.q_idx + t0 * kIdxQW, steps0, nb, m.max_blocks,
                                                                              m.sel_scores, m.cs);

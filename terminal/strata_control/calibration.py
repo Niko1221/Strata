@@ -34,8 +34,10 @@ SUITE = "legacy-decode-v1"
 MAX_REPORT_BYTES = 2 * 1024 * 1024
 MAX_APPLICATION_BYTES = 8 * 1024
 MAX_AGE_SECONDS = 30 * 24 * 3600
+# --prefill-pipe: the prompt-chunk winner of a layer-split sweep (tools/calibrate.py puts it in the result whenever the sweep picks a chunk); #7170: the report was refused
+# with "unsupported settings" AFTER the 25-minute sweep, so the whole run was lost. A whole number of tokens like the others (1 = chunks evened out, up to the 6144 chunk).
 ALLOWED_SETTINGS = {"--pcie-frac", "--spec-min-p", "--pool-workers",
-                    "--adapt-every", "--adapt-swaps", "--adapt-decay"}
+                    "--adapt-every", "--adapt-swaps", "--adapt-decay", "--prefill-pipe"}
 
 
 def _full_folder(name: str):
@@ -106,7 +108,7 @@ def preview(ref: str) -> dict:
             "tool_available": _tools_available(),
             "estimated_minutes": [15, 30], "requires_exclusive_engine": True,
             "settings_measured": ["--pcie-frac", "--spec-min-p", "--pool-workers",
-                                  "--adapt-every", "--adapt-swaps", "--adapt-decay"],
+                                  "--adapt-every", "--adapt-swaps", "--adapt-decay", "--prefill-pipe"],
             "component_preflight": components, "hardware_identity": "unverified_until_measurement",
             "would_start_engine": False, "would_write_config": False}
 

@@ -62,9 +62,11 @@ class ChatTemplate:
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols", _GenerationExtension])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
-        raw_source = source if source is not None else Path(path).read_text(encoding="utf-8")
-        # HuggingFace transformers uses `{% generation %}...{% endgeneration %}` markers for assistant loss masking.
-        self.source = raw_source
+        self.source = source if source is not None else Path(path).read_text(encoding="utf-8")
+        self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
+        self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
+        from serve import toolformat as _toolformat
+        self._is_ling32 = _toolformat.tool_format(self.source) == "ling32"        # Ling-3.2-Air (serve/ling32_dialect.py)
         self.template = env.from_string(self.source)
         from serve import toolformat
         self._is_inkling = toolformat.tool_format(self.source) == "inkling2"
@@ -82,6 +84,9 @@ class ChatTemplate:
             from serve import inkling_dialect
             messages = inkling_dialect.prepare_messages(messages)
             kwargs = inkling_dialect.template_kwargs(kwargs)
+        elif self._is_ling32:                                    # the template thinks when `enable_thinking` is missing: it is always passed
+            from serve import ling32_dialect
+            kwargs = ling32_dialect.template_kwargs(kwargs)
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
@@ -133,6 +138,45 @@ class ChatTemplate:
 
         history = [user, {"role": "assistant", "content": "strata_caps_answer",
                           "reasoning_content": "strata_caps_reasoning"}, user]
+        if "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source:
+            def inkling_calls(count):
+                calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}} for i in range(count)]
+                messages = [user, {"role": "assistant", "content": "", "tool_calls": [{"function": call} for call in calls]}]
+                messages += [{"role": "tool", "name": f"strata_caps_call_{i}", "content": f"strata_caps_result_{i}"} for i in range(count)] + [user]
+                prompt = render(messages, tools)
+                return all(f"<|message_model|>strata_caps_call_{i}<|content_invoke_tool_json|>" in prompt
+                           and f"strata_caps_result_{i}" in prompt for i in range(count))
+            return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description", "tool_declare<|content_xml|>")),
+                    "supports_tool_calls": inkling_calls(1),
+                    "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
+                    "supports_parallel_tool_calls": inkling_calls(2),
+                    "supports_preserve_reasoning": False}
+        if self._is_ling32:                      # Ling-3.2-Air (serve/ling32_dialect.py): `<tool_call>NAME\n<arg_key>K</arg_key>\n<arg_value>V</arg_value>\n</tool_call>`
+            def ling_calls(count):
+                calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}} for i in range(count)]
+                messages = [user, {"role": "assistant", "content": "", "tool_calls": [{"function": call} for call in calls]}]
+                messages += [{"role": "tool", "content": f"strata_caps_result_{i}"} for i in range(count)] + [user]
+                prompt = render(messages, tools)
+                return all(f"<tool_call>strata_caps_call_{i}\n<arg_key>arg</arg_key>\n<arg_value>strata_caps_arg_{i}</arg_value>\n</tool_call>" in prompt
+                           and f"strata_caps_result_{i}" in prompt for i in range(count))
+            return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description", "<tool_call>", "<arg_key>")),
+                    "supports_tool_calls": ling_calls(1),
+                    "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
+                    "supports_parallel_tool_calls": ling_calls(2),
+                    "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
+        if "<tool_calls{}>" in self.source:      # Hy4-Flash (serve/hy4_dialect.py): its own spelling of the same capabilities
+            def hy4_calls(count):
+                calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}} for i in range(count)]
+                messages = [user, {"role": "assistant", "content": "", "tool_calls": [{"function": call} for call in calls]}]
+                messages += [{"role": "tool", "content": f"strata_caps_result_{i}"} for i in range(count)] + [user]
+                prompt = render(messages, tools)
+                return all(f"<tool_call:opensource>strata_caps_call_{i}<arg_key:opensource>arg</arg_key:opensource><arg_value:opensource>strata_caps_arg_{i}" in prompt
+                           and f"strata_caps_result_{i}" in prompt for i in range(count))
+            return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description", "<tool_calls:opensource>")),
+                    "supports_tool_calls": hy4_calls(1),
+                    "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
+                    "supports_parallel_tool_calls": hy4_calls(2),
+                    "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
         return {"supports_tools": all(s in tool_prompt for s in
                                       ("strata_caps_call_0", "strata_caps_description", "<tool_call>", "<function=")),
                 "supports_tool_calls": calls_supported(1),
@@ -742,6 +786,8 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     for k, v in ctk.items():
         if k == "enable_thinking" and not v:
             kwargs = dict(_OFF_KWARGS)
+        elif k == "enable_thinking" and _FAMILY == "ling32":     # Ling's default is OFF (the launcher's --thinking), so a client's `true` has to reach the template
+            kwargs = {"enable_thinking": True}
         elif k in ("reasoning_effort", "thinking_mode") and "enable_thinking" not in kwargs:
             kwargs.update(effort_kwargs(v))
     if (req.get("chat_template_kwargs") or {}).get("enable_thinking") is False:
@@ -3079,63 +3125,6 @@ class JsonOutputParser(OutputParser):
                          declared_only=declared_only, deferred=deferred)
 
 
-class InklingOutputParser(JsonOutputParser):
-    """Streaming parser for Inkling-2-Mini channel tokens (`<|message_model|>`, `<|content_thinking|>`,
-    `<|content_text|>`, `<|content_invoke_tool_json|>`, `<|end_message|>`), translating into JsonOutputParser."""
-
-    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
-        super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
-                         declared_only=declared_only, deferred=deferred)
-        from serve import inkling_dialect
-        self._dialect = inkling_dialect.InklingDialect()
-        self._inkling_thinking = thinking
-        self.wrap_up = inkling_dialect.REASONING_WRAP_UP       # what closes the thinking when its budget is spent (#6734)
-        self.wrap_up_short = inkling_dialect.END_MSG          # ... and when the room left to answer is short: just the block's end
-
-    @property
-    def reasoning_now(self) -> bool:
-        """#6734: the model is inside a `<|content_thinking|>` block.  The base parser starts in content mode (the dialect hides the
-        thinking and sends only a truncated one as an event), so its own `state` never says "reasoning"; the server's thinking
-        budget reads this instead."""
-        return self._dialect.state in ("think", "think_end")
-
-    @property
-    def clean(self) -> bool:
-        """A clean point to close the thinking at: nothing held in the base parser, the dialect holds no half tag, and the
-        block's end is not waiting to be confirmed (`think_end`: the next token decides whether `<|end_message|>` was quoted)."""
-        return super().clean and not self._dialect.buf and self._dialect.state != "think_end"
-
-    def _emit_channels(self, channels: list[tuple[str, str]]) -> list[Event]:
-        out: list[Event] = []
-        for kind, chunk in channels:
-            if not chunk:
-                continue
-            if kind == "reasoning":
-                if self._inkling_thinking:
-                    out.append(Event("reasoning", chunk))
-            else:
-                out.extend(super().feed(chunk))
-        return out
-
-    def feed(self, text: str) -> list[Event]:
-        return self._emit_channels(self._dialect.feed_channels(text, final=False))
-
-    def feed_token(self, piece: str, *, is_special: bool) -> list[Event]:
-        return self._emit_channels(self._dialect.feed_token(piece, is_special=is_special))
-
-    def finish(self, reason: str | None = None) -> list[Event]:
-        out = self._emit_channels(self._dialect.feed_channels("", final=True, reason=reason))
-        return out + super().finish(reason)
-
-    def _dispatch(self, chunks: list[tuple[str, str]]) -> list[Event]:
-        out: list[Event] = []
-        for kind, chunk in chunks:
-            if kind == "reasoning":
-                out.append(Event("reasoning", chunk))
-            elif chunk:
-                out.extend(super().feed(chunk))
-        return out
 
 
 
@@ -3160,6 +3149,77 @@ class Hy4OutputParser(OutputParser):
         return out + super().finish(reason)
 
 
+class Ling32OutputParser(OutputParser):
+    """The parser for Ling-3.2-Air: the model writes its calls as `<tool_call>NAME\\n<arg_key>K</arg_key>\\n<arg_value>V</arg_value>\\n</tool_call>` and its reasoning as
+    `<think>...</think>`; serve/ling32_dialect.py turns the first into the form OutputParser reads as the text arrives, and everything else (reasoning, content, declared-tool
+    rules, recovery) is OutputParser's.  Thinking ON ends the prompt with `<think>`, so the reply starts in the reasoning state (`thinking=True`); OFF starts in the answer."""
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+        super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=recover,
+                         declared_only=declared_only, deferred=deferred)
+        from serve import ling32_dialect
+        self._dialect = ling32_dialect.Ling32Dialect()
+
+    def feed(self, delta: str) -> list[Event]:
+        return super().feed(self._dialect.feed(delta))
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        tail = self._dialect.feed("", final=True)
+        out = super().feed(tail) if tail else []
+        return out + super().finish(reason)
+
+
+class InklingOutputParser(JsonOutputParser):
+    """The parser for Inkling-2-Mini: translates `<|content_thinking|>`, `<|content_text|>`, `<|content_invoke_tool_json|>`,
+    `<|content_invoke_tool_text|>`, and `<|content_xml|>` channels via serve/inkling_dialect.py.
+    Starts in content mode (`thinking=False`) because Inkling-2-Mini opens and closes thinking explicitly with `<|content_thinking|>`,
+    so `reasoning_effort=none`, interleaved thinking, and direct tool calls all parse cleanly."""
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+        super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
+                         declared_only=declared_only, deferred=deferred)
+        from serve import inkling_dialect
+        self._dialect = inkling_dialect.InklingDialect()
+        self._inkling_thinking = thinking
+        self.wrap_up = inkling_dialect.REASONING_WRAP_UP       # what closes the thinking when its budget is spent (#6734)
+        self.wrap_up_short = inkling_dialect.END_MSG          # ... and when the room left to answer is short: just the block's end
+
+    @property
+    def reasoning_now(self) -> bool:
+        """#6734: the model is inside a `<|content_thinking|>` block.  The base parser starts in content mode (the dialect hides the
+        thinking and sends only a truncated one as an event), so its own `state` never says "reasoning"; the server's thinking
+        budget reads this instead."""
+        return self._dialect.state in ("think", "think_end")
+
+    @property
+    def clean(self) -> bool:
+        """A clean point to close the thinking at: nothing held in the base parser, the dialect holds no half tag, and the
+        block's end is not waiting to be confirmed (`think_end`: the next token decides whether `<|end_message|>` was quoted)."""
+        return super().clean and not self._dialect.buf and self._dialect.state != "think_end"
+
+    def _dispatch(self, chunks: list[tuple[str, str]]) -> list[Event]:
+        out: list[Event] = []
+        for kind, chunk in chunks:
+            if kind == "reasoning":
+                if self._inkling_thinking:
+                    out.append(Event("reasoning", chunk))
+            elif chunk:
+                out.extend(super().feed(chunk))
+        return out
+
+    def feed(self, delta: str) -> list[Event]:
+        return self._dispatch(self._dialect.feed_channels(delta))
+
+    def feed_token(self, piece: str, *, is_special: bool) -> list[Event]:
+        return self._dispatch(self._dialect.feed_token(piece, is_special=is_special))
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        out = self._dispatch(self._dialect.feed_channels("", final=True, reason=reason))
+        return out + super().finish(reason)
+
+
 def parser_for_template(source: str | None):
     """The OutputParser class for a chat template's text, by the tool-call form the template documents (serve/toolformat.py):
     the JSON form gets JsonOutputParser; the Inkling-2-Mini channel form gets InklingOutputParser; the XML form every Strata
@@ -3167,6 +3227,10 @@ def parser_for_template(source: str | None):
     by the model family (Service.set_family), not here."""
     from serve import toolformat
     fmt = toolformat.tool_format(source or "")
+    if fmt == "hy4":
+        return Hy4OutputParser
+    if fmt == "ling32":
+        return Ling32OutputParser
     if fmt == "inkling2":
         return InklingOutputParser
     return JsonOutputParser if fmt == "json" else OutputParser

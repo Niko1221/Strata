@@ -90,6 +90,9 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
   const hy4List = versions.length > 0 && versions.every(v => v.sourceFamily === 'hy4-flash')
     ? orderHy4Sizes(versions.filter(v => !apart.has(v.id)))
     : null;
+  const lingList = versions.length > 0 && versions.every(v => v.sourceFamily === 'ling-3.2-air')        // Ling-3.2-Air: the one build, always at the top
+    ? versions.filter(v => !apart.has(v.id))
+    : null;
   const qwen36List = versions.length > 0 && versions.every(v => v.sourceFamily === 'qwen36' || v.sourceFamily === 'ornith')
     ? orderQwen36Sizes(versions.filter(v => !apart.has(v.id)))
     : null;
@@ -97,8 +100,8 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
     ? (showRecommended
         ? { top: inklingList.filter(v => !v.custom && isInklingPrimary(v.model)) as CatalogVersion[], more: inklingList.filter(v => v.custom || !isInklingPrimary(v.model)) as CatalogVersion[] }
         : { top: inklingList as CatalogVersion[], more: [] as CatalogVersion[] })
-    : hy4List
-      ? { top: hy4List as CatalogVersion[], more: [] as CatalogVersion[] }
+    : hy4List ?? lingList
+      ? { top: (hy4List ?? lingList) as CatalogVersion[], more: [] as CatalogVersion[] }
       : qwen36List
         ? { top: qwen36List as CatalogVersion[], more: [] as CatalogVersion[] }
         : versionGroups(versions, apart, downloaded, recommendedIds);

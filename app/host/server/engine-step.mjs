@@ -30,7 +30,7 @@ export function createEngineStep({ control, signal = null, onChange = () => {} }
       try { usable = !!(await control.engine()).usable; } catch { /* treated as not usable */ }
       let report = null;
       try {
-        report = await control.updateCheck();
+        report = await control.updateCheck({ wantEngine: true });   // this step runs for a Qwen model: the Strata engine is wanted even on an Inkling-only PC (rc1 fix #8)
       } catch (error) {
         if (usable) { set({ state: 'skipped', message: 'The engine for this PC is installed.' }); return { ...part }; }
         throw error;
@@ -56,7 +56,7 @@ export function createEngineStep({ control, signal = null, onChange = () => {} }
       const change = before && version && before !== version ? `Updating the engine from ${before} to ${version}. The engine you have now is kept, and Settings can go back to it.` : null;
       set({ state: 'downloading', version, name: `Engine ${version ?? ''}`.trim(), total_gb: round((engine.download_bytes ?? 0) / GB), message: change ?? 'Downloading the engine for this PC…' });
       const result = await control.update({
-        engine: true, control: false, signal,
+        engine: true, control: false, wantEngine: true, signal,
         onEvent: event => {
           if (event.event === 'progress') {
             set({ state: 'downloading', percent: event.percent ?? 0, done_gb: round((event.done ?? 0) / GB), total_gb: round((event.total ?? 0) / GB), message: `${change ? `Updating the engine from ${before} to ${version}` : 'Downloading the engine for this PC'}: ${event.percent ?? 0}%` });

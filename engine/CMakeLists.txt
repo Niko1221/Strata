@@ -322,7 +322,15 @@ if(STRATA_BUILD_TESTS)
   add_executable(ink_batch_budget_test tests/core/ink_batch_budget_test.cpp)
   target_include_directories(ink_batch_budget_test PRIVATE src/inkling2)
   add_test(NAME ink_batch_budget_test COMMAND ink_batch_budget_test)
+  # the elastic expert pool of strata-inkling (the K/V takes 2 MiB chunks from the coldest experts) and the FP16 scaling of the K8V8 / K8V4 tensor-core attention: simulated chunks, no GPU
+  add_executable(ink_elastic_sec4_test tests/core/ink_elastic_sec4_test.cpp)
+  target_include_directories(ink_elastic_sec4_test PRIVATE include src/inkling2)
+  add_test(NAME ink_elastic_sec4_test COMMAND ink_elastic_sec4_test)
+  set_tests_properties(ink_elastic_sec4_test PROPERTIES TIMEOUT 60)
   # #6770 / #6755: when strata-inkling's CUDA global K/V may grow in VRAM (net growth, not the whole new K/V; no GPU)
+  add_executable(ink_cold_lane_test tests/core/ink_cold_lane_test.cpp)
+  target_include_directories(ink_cold_lane_test PRIVATE include)
+  add_test(NAME ink_cold_lane_test COMMAND ink_cold_lane_test)
   add_executable(ink_kv_grow_test tests/core/ink_kv_grow_test.cpp)
   target_include_directories(ink_kv_grow_test PRIVATE include)
   add_test(NAME ink_kv_grow_test COMMAND ink_kv_grow_test)
@@ -727,6 +735,10 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(io_priority_test PRIVATE include)
   add_test(NAME io_priority_test COMMAND io_priority_test)
   set_tests_properties(io_priority_test PROPERTIES SKIP_RETURN_CODE 77)
+  # the live VRAM pressure guard of the elastic expert / K/V pool: the policy (shed, reclaim, hysteresis) and the throttle with a made-up card and clock (no GPU)
+  add_executable(vram_guard_test tests/platform/vram_guard_test.cpp src/platform/vram_guard.cpp)
+  target_include_directories(vram_guard_test PRIVATE include)
+  add_test(NAME vram_guard_test COMMAND vram_guard_test)
 endif()
 
 # ---- strata_plan ----------------------------------------------------------
@@ -966,6 +978,14 @@ strata_hip_gfx906_sources()
 option(STRATA_BUILD_SPLIT "Build strata-split: sFNX's split-every-layer engine, host-memory exchange (Linux, CUDA or HIP gfx1201, 2-4 cards)" OFF)
 if(STRATA_BUILD_SPLIT)
   add_subdirectory(src/split)
+endif()
+
+# ---- strata-ling32: inclusionAI Ling-3.2-Air .strata v1.1 engine (src/ling32: 35 KDA + 7 absorbed MLA, 40 x 512-expert ALF-LB MoE, CUDA) ----
+# OFF by default.  A standalone project (own zstd lookup, own tests): `cmake -S engine/src/ling32 -B build-ling32 -DLING32_CUDA=ON`, or turn this on to build it
+# inside the engine tree (the CUDA targets also need -DLING32_CUDA=ON).  No existing target depends on it.
+option(STRATA_BUILD_LING32 "Build strata-ling32: Ling-3.2-Air .strata v1.1 engine (CUDA, Mode A)" OFF)
+if(STRATA_BUILD_LING32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ling32/CMakeLists.txt")
+  add_subdirectory(src/ling32 ling32)
 endif()
 
 # ---- strata-hy4: Tencent Hy4-Flash 220B-A12B .strata engine (src/hy4flash/run, CUDA sm_70+ or HIP) ----

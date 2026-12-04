@@ -98,7 +98,7 @@ def resolved_drafting(drafting: str | None, family: str | None, *, model_name: s
 def drafting_for_family(choice: str | None, family: str | None) -> str | None:
     """The Drafting choice to keep when the model changes to `family`: DFlash2/MTP/Off belong to Qwen3.8-Flash-Next (qwen, gyro, unsloth);
     native .strata models (Inkling-2-Mini, Hy4-Flash) keep 'off' or 'auto'; any other model (Coder, Swift, NVFP4) goes back to Auto (None)."""
-    if family in ("inkling-2-mini", "hy4-flash"):
+    if family in ("inkling-2-mini", "hy4-flash", "ling-3.2-air"):
         return choice if choice in ("auto", "off") else None
     from strata_control import drafting as _d
     return choice if (not family or family in _d.SUPPORTED_FAMILIES) else None
@@ -129,6 +129,15 @@ def mtp_choice(mtp: str | None, drafting: str | None = None) -> str | None:
 
 
 def mmproj_name(catalog, family: str | None) -> str:
+    if family == "hy4-flash":
+        from strata_control import hy4_family
+        return hy4_family.VISION_FILE
+    if family == "inkling-2-mini":
+        from strata_control import inkling_family
+        return inkling_family.VISION_FILE
+    if family == "ling-3.2-air":
+        from strata_control import ling32_family
+        return ling32_family.VISION_FILE
     try:
         _m, families, _c, _s = catalog.tables()
         name = (families.get(family or "") or {}).get("mmproj")
@@ -160,6 +169,14 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
     data = Path(data_dir) if data_dir else None
     if model_path:
         st.own_files = True
+        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air"):
+            from strata_control import hy4_family, inkling_family, ling32_family
+            fam_mod = inkling_family if family == "inkling-2-mini" else ling32_family if family == "ling-3.2-air" else hy4_family
+            p = Path(model_path)
+            own_dir = p if p.is_dir() else p.parent
+            if wants_pictures and not reader_present(catalog, family, [data, *data_places(catalog, data)], own=own_dir):
+                st.parts.append(Part("mmproj", "the picture reader", round(fam_mod.FILES[fam_mod.VISION_FILE][0] / 1e9, 2)))
+            return st
         first = _first_gguf(Path(model_path))
         beside = discovery.prepared_beside(first, data_places(catalog, data)) if first else {}     # the model folder's own layout, then --data-dir and the remembered folder (where setup writes the draft layer)
         st.folder = beside.get("data_dir")
@@ -194,15 +211,60 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
                 st.parts.append(Part("mmproj", "the picture reader", MMPROJ_GB))
         images = (desc or {}).get("images") if desc is not None else ("cpu" if fp.mmproj else "off")
         if wants_pictures and (images in (None, "off")) and not any(p.kind == "mmproj" for p in st.parts):
-            base = st.folder / "models" if st.folder else data
-            have = (base / mmproj_name(catalog, family)) if base else None
-            if have is None or not have.exists():
-                st.parts.append(Part("mmproj", "the picture reader", MMPROJ_GB))
+            if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air"):
+                own_dir = fp.weights[0].parent if fp.weights else None
+                if not reader_present(catalog, family, [st.folder, *data_places(catalog, data)], own=own_dir):
+                    from strata_control import hy4_family, inkling_family, ling32_family
+                    native = {"hy4-flash": hy4_family, "inkling-2-mini": inkling_family, "ling-3.2-air": ling32_family}[family]
+                    st.parts.append(Part("mmproj", "the picture reader", round(native.FILES[native.VISION_FILE][0] / 1e9, 2)))
+            else:
+                base = st.folder / "models" if st.folder else data
+                have = (base / mmproj_name(catalog, family)) if base else None
+                if have is None or not have.exists():
+                    st.parts.append(Part("mmproj", "the picture reader", MMPROJ_GB))
         return st
     # not installed: whatever of the weights is in the model's folder counts
     if family and model:
         base = data or Path(catalog.data_dir())
         folder = catalog.model_folder(base, family, model)
+        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air"):
+            from strata_control import hy4_family, inkling_family, ling32_family
+            fam_mod = inkling_family if family == "inkling-2-mini" else ling32_family if family == "ling-3.2-air" else hy4_family
+            weight_names = fam_mod.files_of(model, False)
+            got_weights = 0
+            missing_weights = 0
+            for n in weight_names:
+                expected = fam_mod.FILES[n][0]
+                p = folder / n
+                part = folder / (n + ".part")
+                try:
+                    if p.is_file() and p.stat().st_size == expected and not part.exists():
+                        got_weights += expected
+                    elif part.is_file():
+                        got_weights += min(part.stat().st_size, expected)
+                        missing_weights += max(0, expected - part.stat().st_size)
+                    else:
+                        missing_weights += expected
+                except OSError:
+                    missing_weights += expected
+            v_size = fam_mod.FILES[fam_mod.VISION_FILE][0]
+            v_have = False
+            if wants_pictures:
+                vp = folder / fam_mod.VISION_FILE
+                vpart = folder / (fam_mod.VISION_FILE + ".part")
+                try:
+                    if vp.is_file() and vp.stat().st_size == v_size and not vpart.exists():
+                        v_have = True
+                        got_weights += v_size
+                except OSError:
+                    pass
+            st.on_disk_gb = got_weights / 1e9
+            if missing_weights > 0:
+                rem = missing_weights + (0 if (not wants_pictures or v_have) else v_size)
+                st.parts.append(Part("weights", "the model", rem / 1e9))
+            elif wants_pictures and not v_have:
+                st.parts.append(Part("mmproj", "the picture reader", round(v_size / 1e9, 2)))
+            return st
         got = 0
         try:
             got = sum(f.stat().st_size for f in folder.glob("*.gguf") if not f.name.lower().startswith("mmproj"))

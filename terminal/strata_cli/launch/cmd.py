@@ -61,6 +61,36 @@ def _port(value: str) -> int:
     return p
 
 
+def _tier(value: str) -> str:
+    v = str(value).strip()
+    word = "auto" if v.lower() == "auto" else v.upper()
+    if word in S.TIER_MODES:
+        return word
+    raise argparse.ArgumentTypeError(f"'{value}' is not a memory tier. Choose one of: {', '.join(S.TIER_MODES)}.")
+
+
+def _positive_float(value: str) -> float:
+    try:
+        v = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"'{value}' is not a number of GiB. Write it like 12 or 24.5.") from None
+    if not v > 0:
+        raise argparse.ArgumentTypeError(f"{value} GiB is not a size. Use a number above 0.")
+    return v
+
+
+def _disk_free(catalog) -> float | None:
+    """Free GB on the drive of the data folder (None when it cannot be told)."""
+    try:
+        import shutil
+        base = Path(catalog.data_dir())
+        while not base.exists() and base != base.parent:
+            base = base.parent
+        return shutil.disk_usage(base).free / 1e9
+    except Exception:                                        # noqa: BLE001 - a hint only
+        return None
+
+
 def _parallel(value: str) -> int:
     try:
         p = int(value)
@@ -107,9 +137,10 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "'on' picks the reader by your graphics memory: the CPU reader under 24 GB, the GPU reader from 24 GB (any make); "
                         "gpu / cpu choose one; off turns pictures off")
     g.add_argument("--parallel", type=_parallel, metavar="N", help="requests answered at the same time, 1 to 64 (Inkling-2-Mini runs up to 64; the Qwen engine keeps 16 on NVIDIA and AMD cards and 8 elsewhere; Hy4-Flash answers one; default: fit to your graphics card; one request at a time with the DFlash2 drafter)")
-    g.add_argument("--mtp", type=_choice("a draft layer setting", S.MTP_MODES), metavar="on|off",
+    g.add_argument("--mtp", type=_choice("a draft layer setting", S.MTP_MODES), metavar="on|off|auto",
                    help="the draft layer that makes answers faster. off starts without it: about 1 GB less graphics memory and less RAM, "
-                        "slower answers; use it when the engine stops at start on a small card or a PC with little RAM. Default: on")
+                        "slower answers; use it when the engine stops at start on a small card or a PC with little RAM. Default: on. Ling-3.2-Air: its MTP sidecar "
+                        "(a file in the download set that drafts several tokens per step; the answer is the same; MIT licence) is auto by default: the engine decides at start whether it pays (loaded when the whole model is on the card, never in tier C, in tier B only over a fast link); not on a card of 12 GB or less; on forces it, off starts without it.")
     g.add_argument("--drafting", type=_choice("a drafting setting", (*S.DRAFTING_MODES, "dfly")), metavar="auto|mtp|dflash2|dfly|off",
                    help="which drafter guesses words ahead to make answers faster, one at a time: auto (recommended: DFlash2 for Qwen3.8-Flash-Next where the engine has it, "
                         "else the MTP), mtp, dflash2 (downloads its drafter once, 0.3 to 1.2 GB depending on the model; the size is shown before the download) or off. Hy4-Flash GGUF also accepts dfly with --dfly-model. Auto uses the MTP when several requests run at once; --drafting dflash2 runs with the --parallel count you set. "
@@ -124,6 +155,21 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                    help="NVIDIA, two or more cards: the engine that splits every layer across the cards (faster answers). auto (the default) uses it by itself "
                         "where it is supported and starts the normal layer split everywhere else; on asks for it and says in one line why it cannot run; "
                         "off never uses it. Your choice is saved with the preset")
+    g.add_argument("--thinking", type=_choice("a thinking setting", S.THINKING_MODES), metavar="on|off",
+                   help="Ling-3.2-Air only: whether it thinks before it answers. off (the default) answers at once; on shows its thinking as reasoning_content first. "
+                        "A request can still ask the other way (enable_thinking or reasoning_effort)")
+    g.add_argument("--tier", type=_tier, metavar="auto|A|B|C",
+                   help="Ling-3.2-Air only: where its experts live. auto (the default) lets Strata choose from your video memory, RAM and disk; A = all in video memory, "
+                        "B = the hot ones in video memory and the rest in RAM, C = the rest read from the SSD (slow)")
+    g.add_argument("--vram-budget-gib", type=_positive_float, metavar="N", help="Ling-3.2-Air only: use at most N GiB of the card (default: what is free)")
+    g.add_argument("--ram-budget-gib", type=_positive_float, metavar="N", help="Ling-3.2-Air only: let the engine hold at most N GiB of RAM (default: the available RAM less 6 GiB)")
+    g.add_argument("--turbo-ssd", action="store_true",
+                   help="Ling-3.2-Air tier C only: faster, may change answers. The engine skips a cold expert read from the SSD once the experts in memory cover enough of the "
+                        "routing weight. Off unless you ask")
+    g.add_argument("--expert-skip", choices=("off", "medium"), metavar="LEVEL",
+                   help="Ling-3.2-Air only: medium = faster, slightly less exact (about 1 word in 60 differs): the engine leaves out an expert that carries little of a token's routing weight. "
+                        "Offered for an NVIDIA card of the 24 GB class (3090, 4090) on Linux when the plan streams experts (tier B or C). Off unless you ask")
+    g.add_argument("--cpu-coexec", type=_parallel, metavar="N", help="Ling-3.2-Air only: N CPU threads work on the experts that are not on the card (answers stay identical; off unless you ask)")
     g.add_argument("--speed", type=_choice("a speed", S.SPEED_MODES), metavar="faster|full",
                    help="DeepSeek: faster uses 5 of 6 experts per word (a small quality change, usually not noticeable; the default on a PC with 16 GB "
                         "of graphics memory or less, and on a single Radeon RX 9000 / AI PRO R9700 card, or several that hold half of the experts), full uses all 6")
@@ -267,6 +313,11 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         if not a.model:
             s.family = s.model = None
             s.custom_id = s.custom_label = None
+    from strata_control import hy4_gguf
+    if a.model and hy4_gguf.canonical(a.model) and not a.model_path and (not a.family or a.family == hy4_gguf.FAMILY):
+        # AngelSlim's Hy4-Flash GGUF builds are downloaded by the app (Models) or by setup.py; `strata launch` starts files that are already here
+        raise ValueError(f"{hy4_gguf.canonical(a.model)} is a Hy4-Flash GGUF build: download it in the app (Models), or give its first file with "
+                         f"--family hy4-flash --model-path <folder or {hy4_gguf.first_shard_name(hy4_gguf.canonical(a.model))}>. " + hy4_gguf.ENGINE_NOTE)
     if a.model:
         if catalog is None:
             raise ValueError("The model list is not available in this Terminal; run it from the full Terminal install.")
@@ -316,6 +367,20 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.speed = "full"
     elif getattr(a, "speed", None):
         s.speed = a.speed
+    if getattr(a, "thinking", None):                         # Ling-3.2-Air (strata_control/ling32_family.py): the chat template's thinking switch, serve's default
+        s.thinking = a.thinking
+    if getattr(a, "tier", None):
+        s.tier = a.tier
+    if getattr(a, "vram_budget_gib", None) is not None:
+        s.vram_budget = a.vram_budget_gib
+    if getattr(a, "ram_budget_gib", None) is not None:
+        s.ram_budget = a.ram_budget_gib
+    if getattr(a, "turbo_ssd", False):
+        s.turbo_ssd = True
+    if getattr(a, "expert_skip", None):
+        s.expert_skip = a.expert_skip
+    if getattr(a, "cpu_coexec", None):
+        s.extra = {**s.extra, "--cpu-coexec": str(a.cpu_coexec)}
     if a.gpu and getattr(a, "gpu_roles", None):
         raise ValueError("Use --gpu (which cards) or --gpu-roles (a role for each card), not both.")
     if a.gpu:
@@ -512,7 +577,17 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
     if broken:
         notices.append(S.Notice("warn", broken, ""))
     if s.family and s.model:
-        if s.context is None:
+        if s.family == "inkling-2-mini" and s.model:
+            if s.context is None:       # 128K, or the largest size that fits with one plain line saying so (owner, 2026-12-02)
+                dc = catalog.inkling_context(str(s.model), hw)
+                s.context = dc["context"]
+                if dc["note"]:
+                    notices.append(S.Notice("warn", dc["note"], ""))
+            else:                       # a context named or saved (a preset) is never changed; refused only when it cannot load (nothing that ran in 0.2.24 is refused), else said
+                chk = catalog.inkling_context(str(s.model), hw, int(s.context))
+                if chk["message"]:
+                    notices.append(S.Notice("error" if chk["refuse"] else "warn", chk["message"], ""))
+        elif s.context is None:
             s.context = catalog.max_context(s.family, s.model, hw)
         from strata_control import gpu_fit as _gf
         _q4 = _gf.strix_q4_stall_note(s.model, comp.gpus)       # REMOVE with the Strix stall fix (gpu_fit.STRIX_Q4_NOTE)
@@ -540,8 +615,8 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
                 notices.append(S.Notice("warn", f"{r.title} cannot read pictures yet, so pictures are off.", ""))
                 s.vision = "off"
             if s.vision is None:                             # nobody chose: on when the model and the engine can, silently off otherwise
-                s.vision = catalog.picture_default(r.images)
-                if s.vision == "off" and r.images and catalog.reader_state() == "missing":
+                s.vision = ("on" if r.images else "off") if s.family in ("hy4-flash", "ling-3.2-air") else catalog.picture_default(r.images)
+                if s.vision == "off" and r.images and s.family not in ("hy4-flash", "ling-3.2-air") and catalog.reader_state() == "missing":
                     notices.append(S.Notice("warn", "The engine installed here has no picture reader, so pictures are off.",
                                             "Update the engine to read pictures, or add --vision off to silence this."))
         if catalog.strata.multi_family(s.family):           # DeepSeek-V4.1-Flash: one request at a time unless --parallel N, no tuning
@@ -568,6 +643,7 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
     notices += S.check_access(s)
     vram = comp.main_vram_gb or None
     notices += S.check_parallel(s, vram_gb=vram, ram_gb=comp.ram_gb, vendor=comp.engine_vendor)
+    notices += S.check_ling32(s, vram_gb=vram, ram_gb=comp.ram_gb, disk_free_gb=_disk_free(catalog), vendor=comp.engine_vendor, cards=comp.gpus)
     return s, notices
 
 

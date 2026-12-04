@@ -43,6 +43,7 @@ const stubs = {
 const bundle = await build({
     stdin: { contents: `import React from 'react'; import {createRoot} from 'react-dom/client'; import {ModelRunScreen} from './src/screens/ModelRun'; window.__root=createRoot(document.getElementById('root')); window.__root.render(React.createElement(ModelRunScreen));`, resolveDir: root, loader: 'tsx' },
     bundle: true, write: false, format: 'iife', platform: 'browser', jsx: 'automatic',
+    loader: { '.css': 'empty' },
     define: { 'process.env.NODE_ENV': '"test"' },
     plugins: [{ name: 'controlled-component-boundaries', setup(b) {
         b.onResolve({ filter: /\/components\/|\.\/Models$/ }, () => ({ path: 'ui', namespace: 'boundary' }));

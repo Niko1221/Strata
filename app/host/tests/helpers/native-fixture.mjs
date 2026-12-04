@@ -30,10 +30,11 @@ export function nativeFixture({modelsDirectory,tuneHandler,engineStatus,q36Capab
   else queueMicrotask(()=>{if(command==='git')child.stdout.emit('data',Buffer.from(args[0]==='describe'?'v0.1.40\n':args[0]==='status'?' M local.py\n':'https://github.com/Niko1221/Strata\n'));if(command==='git'||args[0]==='-c'&&!programWait){child.exitCode=0;child.emit('exit',0);}});
   return child;
  };
- let benchmarkWait=false,healthWait=false,releaseHealth=null,healthStatus=200,metricsStatus=200,runtimeStatus={state:'ready'},stopError=null;
+ let benchmarkWait=false,healthWait=false,releaseHealth=null,healthStatus=200,metricsStatus=200,runtimeStatus={state:'ready'},stopError=null,announcedContext=null;
  const fetcher=async(url,options)=>{
   if(url.endsWith('/health')&&healthWait)await new Promise(resolve=>releaseHealth=resolve);
   if(url.includes('/metrics'))return Response.json({engine:{max_context:32768},live:{state:'idle'},hardware:{cpu:12,ram_used:48*1024**3,ram_total:128*1024**3},requests:[{time:Date.now()/1000,decode_tok_s:41,prompt_tokens:120,reused:20,prompt_ms:100,output_tokens:80,duration_s:2}],history:{tok_s:[40,41]}},{status:metricsStatus});
+  if(url.endsWith('/v1/models')&&announcedContext!==null)return Response.json({object:'list',data:[{id:'m',context_length:announcedContext,meta:{n_ctx:announcedContext}}]});
   if(url.endsWith('/mcp'))return Response.json({tools:1,servers:[{name:'files',status:'ready',tools:[{name:'read_file'}]}]});
   if(url.endsWith('/v1/chat/completions')){if(benchmarkWait)await new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>reject(new DOMException('Stopped','AbortError')),{once:true}));return Response.json({usage:{prompt_tokens:30,completion_tokens:200},timings:{predicted_per_second:41,prompt_per_second:1000}});}
   if(url.endsWith('/health'))return Response.json({status:'fixture'},{status:healthStatus});
@@ -49,6 +50,6 @@ export function nativeFixture({modelsDirectory,tuneHandler,engineStatus,q36Capab
  }:null;
  if(packagedControl){mkdirSync(directory,{recursive:true});writeFileSync(join(directory,'native-host.json'),JSON.stringify({installDir:repo}));}
   const control=createNativeControl({directory,defaultRepo:repo,spawnProcess,fetcher,modelsDirectory,observationProbe,beforeLoad:async()=>{effects.push('before-load');},requests:()=>requests,control:packagedControl,q36CapabilityProbe,refusalCapabilityProbe,resolveInklingScratch});
- return {control,repo,directory,catalog,installed,requests,calls,rpcCalls,children,packagedStarts,effects,launchConfigs,setMetricsStatus:value=>metricsStatus=value,setRuntimeStatus:value=>runtimeStatus=value,setStopError:value=>stopError=value,setExternal:value=>external=value,setHardware:value=>hardware=value,setBenchmarkWait:value=>benchmarkWait=value,setProgramWait:value=>programWait=value,setHealthStatus:value=>healthStatus=value,setHealthWait:value=>healthWait=value,hasPendingHealth:()=>!!releaseHealth,releaseHealth:()=>{healthWait=false;releaseHealth?.();releaseHealth=null;},cleanup:async()=>{await control.close();rmSync(root,{recursive:true,force:true});}};
+ return {control,repo,directory,catalog,installed,requests,calls,rpcCalls,children,packagedStarts,effects,launchConfigs,setMetricsStatus:value=>metricsStatus=value,setRuntimeStatus:value=>runtimeStatus=value,setStopError:value=>stopError=value,setExternal:value=>external=value,setHardware:value=>hardware=value,setBenchmarkWait:value=>benchmarkWait=value,setProgramWait:value=>programWait=value,setHealthStatus:value=>healthStatus=value,setHealthWait:value=>healthWait=value,setAnnouncedContext:value=>announcedContext=value,hasPendingHealth:()=>!!releaseHealth,releaseHealth:()=>{healthWait=false;releaseHealth?.();releaseHealth=null;},cleanup:async()=>{await control.close();rmSync(root,{recursive:true,force:true});}};
 }
 export async function finishJob(control,id){for(let n=0;n<400;n++){const job=control.state().jobs.find(j=>j.id===id);if(job.state!=='running')return job;await new Promise(r=>setTimeout(r,10));}throw new Error('Fixture operation timed out');}
