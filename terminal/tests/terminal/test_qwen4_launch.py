@@ -220,7 +220,7 @@ class Adopt(unittest.TestCase):
     def test_the_config_names_the_files_the_engine_and_the_defaults(self):
         cfg, problems = self.plan()
         self.assertEqual(problems, [])
-        self.assertEqual((cfg["exe"], cfg["arch"], cfg["backend"]), ("component:strata-q4-lite", "qwen4exp_q4_lite", "cuda"))
+        self.assertEqual((cfg["exe"], cfg["arch"], cfg["backend"]), ("component:strata-q4-lite/strata-q4-lite", "qwen4exp_q4_lite", "cuda"))      # a .strata build: the standalone host in the component folder
         self.assertEqual((cfg[F.EFFORT_CONFIG_KEY], cfg["thinking"]), (F.DEFAULT_EFFORT, "on"))                  # the model's own default: high
         self.assertEqual(value(cfg["args"], F.STRATA_BUILD_FLAGS["model"]), str(self.folder / "Qwen4-35B-A3B-Balanced.strata"))
         self.assertEqual(value(cfg["args"], F.STRATA_BUILD_FLAGS["ple"]), str(self.folder / F.PLE_FILES["Q4"]))
@@ -362,6 +362,7 @@ class GgufBuild(unittest.TestCase):
             cfg, problems = adopt.plan(family=FAM, model="UD-Q4_K_XL", model_dir=folder, data_dir=td, src=td, context=32768, kv=None, model_name="qwen4-35b-a3b-ud-q4_k_xl",
                                        family_def={}, log=td / "x.log", backend="cuda", pack_name="qwen4-35b-a3b-ud-q4_k_xl")
             self.assertEqual(problems, [])
+            self.assertEqual(cfg["exe"], "component:strata-q4-lite")                 # the GGUF build runs on the component's own program (`strata`): the reference is the plain one, byte for byte as before
             self.assertEqual(value(cfg["args"], "--native"), str(folder / F.GGUF_TRUNK_VIEW))
             self.assertEqual(value(cfg["args"], "--native-dense-gguf"), str(folder / F.GGUF_TRUNK_VIEW))
             self.assertEqual(value(cfg["args"], "--ple-gguf"), str(folder / self.G["shard2"][0]))

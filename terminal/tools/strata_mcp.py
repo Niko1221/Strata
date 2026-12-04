@@ -847,6 +847,20 @@ class Strata:
                 "ram_gb": d["models"][model]["ram_gb"], "arena_gb": round(ling32_fit.rank_table().total / 1e9, 1), "vision": ling32_family.DEFAULT_VISION, "engine": None, "families": (family,),
                 "context_fit": None, "ling32": True, "footprint_gb": foot}
 
+    @staticmethod
+    def qwen4_program_row(build) -> dict:
+        """{"engine_has_program": bool} on the size row of a Qwen4 .strata build: does the installed q4_lite engine folder hold `strata-q4-lite` (the host those builds run on)?  False makes the
+        app say "needs a newer engine" and offer the update (app/host/server/engine-version.mjs markEngine).  Nothing for the GGUF build, and nothing when no engine is installed yet (the install fetches it)."""
+        try:
+            from strata_control import qwen4_family
+            if build in qwen4_family.BUILDS:
+                has = qwen4_family.engine_has_program()
+                if has is not None:
+                    return {"engine_has_program": has}
+        except Exception:                               # noqa: BLE001 - the catalog never fails on this
+            pass
+        return {}
+
     def qwen4_fit_row(self, build, ram, usable, ctx: int | None = None, vision: bool = True, loop: bool = False, kv: str | None = None) -> dict | None:
         """Where Qwen4-35B-A3B `build` lives on this PC (strata_control/qwen4_fit.py): whole on the card, card + RAM, one memory pool, or too little memory; which PLE table (Q4 / Q8) the rule picks,
         whether `build` is the recommended one, and the engine-pick row of the card (how far the model was run on it).  None when the RAM is not known."""
@@ -1837,7 +1851,7 @@ class Strata:
                     q4 = self.qwen4_fit_row(m, ram if ram else None, usable)
                     on_disk, rem_gb = (False, None) if tag in have else self._local_build_status(S, f, m, d, fd)
                     sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"],
-                                  **({"qwen4": q4} if q4 else {}),
+                                  **({"qwen4": q4} if q4 else {}), **self.qwen4_program_row(m),
                                   **({"files_on_disk": True, "remaining_download_gb": rem_gb} if on_disk else {}),
                                   "experimental": False, "images": True,
                                   "ram_needed_gb": d["ram_gb"], "experts_gb": d.get("arena_gb"), "mem_total": False,
@@ -2008,7 +2022,7 @@ class Strata:
                               **({"hy4": hy4} if hy4 else {}),
                               **({"inkling": ink} if ink else {}),
                               **({"ling32": ling} if ling else {}),
-                              **({"qwen4": q4} if q4 else {}),
+                              **({"qwen4": q4} if q4 else {}), **self.qwen4_program_row(m),
                               **({"format": d["format"]} if d.get("format") else {}),
                               **({"gpu_vendor": d["gpu_vendor"], "label": d["label"]} if d.get("gpu_vendor") else {}),
                               **({"offered": False} if d.get("offered") is False else {}),
