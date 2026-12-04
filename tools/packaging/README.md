@@ -15,6 +15,7 @@ qualify every GPU, model or feature on its platform.
 | Build an engine package | [ENGINE-COMPONENT.md](ENGINE-COMPONENT.md#building-a-package) |
 | Build the Terminal archive | [The Terminal archive](#the-terminal-archive) |
 | Sign and publish a release | [UPDATES.md](UPDATES.md#releasing) |
+| Assemble, check and publish a release with the scripts (one release plan) | [release/README.md](release/README.md) |
 | Test an update against a local feed | [UPDATES.md](UPDATES.md#testing-locally) |
 
 ## The target matrix
