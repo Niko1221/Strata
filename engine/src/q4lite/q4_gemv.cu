@@ -148,16 +148,16 @@ __global__ void __launch_bounds__(128) k_s8f_split(const uint8_t* __restrict__ W
 template <int NT>
 void launch_f(const uint8_t* W, int rows, int K, const float* x, float* out, int out_stride, int nv, cudaStream_t s) {
     const int nsb = K >> 8;
-    if (nsb >= 16) k_s8f_split<4, 8, NT><<<rows, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
-    else if (nsb >= 4) k_s8f_split<2, 8, NT><<<(rows + 1) / 2, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
+    if (nsb >= 16) k_s8f_split<4, (NT > 4 ? 2 : 8), NT><<<rows, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
+    else if (nsb >= 4) k_s8f_split<2, (NT > 4 ? 2 : 8), NT><<<(rows + 1) / 2, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
     else k_s8f_split<1, 4, NT><<<(rows + 3) / 4, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
 }
 
 template <int NT>
 void launch(const int8_t* q, const float* ep, int rows, int K, const float* x, float* out, int out_stride, int nv, cudaStream_t s) {
     const int nsb = K >> 8;
-    if (nsb >= 16) k_s8_split<4, 8, NT><<<rows, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
-    else if (nsb >= 4) k_s8_split<2, 8, NT><<<(rows + 1) / 2, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+    if (nsb >= 16) k_s8_split<4, (NT > 4 ? 2 : 8), NT><<<rows, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+    else if (nsb >= 4) k_s8_split<2, (NT > 4 ? 2 : 8), NT><<<(rows + 1) / 2, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
     else k_s8_split<1, 4, NT><<<(rows + 3) / 4, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
 }
 
