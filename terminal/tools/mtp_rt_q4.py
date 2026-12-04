@@ -4,7 +4,8 @@
 
 The engine's MtpDrafter (src/core/mtp.cpp) is geometry-driven (kCompiledGeometry): built with the q4_35b header it
 expects n_embd 2048, n_ff 512, 256 experts, hc_dim 8192. Its compute is mathematically the Flash-Next drafter's, so
-this packer maps Qwen4's nextn block onto the same runtime contract as tools/mtp_rt.py (dense.txt rows=ne0 cols=ne1,
+this packer maps Qwen4's nextn block onto the same runtime contract as tools/mtp_rt.py (dense.txt rows=OUTPUT rows,
+cols=INPUT width: for a GGUF [ne0, ne1] matrix that is rows=ne1, cols=ne0;
 Q8_0 projections quantized over the ne0-contiguous flat buffer, BF16 hc/router, F32 norms, Q2_0 expert blobs):
 
   nextn.eh_proj [2N,N]  -> fc_embedding (input cols 0..N) + fc_hidden (input cols N..2N), Q8_0
@@ -77,14 +78,14 @@ def main() -> int:
         return sh[0], int(np.prod(sh[1:])) if len(sh) > 1 else 1
 
     rows_out = []
-    def emit(name, kind, ne0, ne1, raw):
-        rows_out.append((name, kind, ne0, ne1, raw))
+    def emit(name, kind, rows, cols, raw):
+        rows_out.append((name, kind, rows, cols, raw))
     def q8t(name, t):
-        ne0, ne1 = dims(t)
-        emit(name, "q8_0", ne0, ne1, np.asarray(q8_0(f32_of(t)), dtype=np.uint8).tobytes())
+        ne0, ne1 = dims(t)   # ne0 = input width, ne1 = output rows (the GGUF order)
+        emit(name, "q8_0", ne1, ne0, np.asarray(q8_0(f32_of(t)), dtype=np.uint8).tobytes())   # dense.txt: rows, cols
     def bf16t(name, t):
         ne0, ne1 = dims(t)
-        emit(name, "bf16", ne0, ne1, bf16_bytes(f32_of(t)))
+        emit(name, "bf16", ne1, ne0, bf16_bytes(f32_of(t)))   # dense.txt: rows, cols
     def f32t(name, t):
         v = f32_of(t).astype(np.float32)
         emit(name, "f32", 1, v.size, v.tobytes())
@@ -122,8 +123,8 @@ def main() -> int:
     # ---- hyper-connections: down_inject [ne0=HD, ne1=hc_lr+hc] split along output rows
     for src, dst in (("hc_attn", "attn_hyper_connection"), ("hc_ffn", "mlp_hyper_connection")):
         di = f32_of(T(src + "_down_inject.weight")).reshape(HCLR + HC, HD)   # [out rows, HD in]
-        emit(dst + ".input_mix_weight_down.weight", "bf16", HD, HCLR, bf16_bytes(di[:HCLR]))
-        emit(dst + ".block_inject_weight.weight", "bf16", HD, HC, bf16_bytes(di[HCLR:]))
+        emit(dst + ".input_mix_weight_down.weight", "bf16", HCLR, HD, bf16_bytes(di[:HCLR]))
+        emit(dst + ".block_inject_weight.weight", "bf16", HC, HD, bf16_bytes(di[HCLR:]))
         bf16t(dst + ".input_mix_weight_up.weight", T(src + "_up.weight"))
         f32t(dst + ".hc_norm.weight", T(src + "_norm.weight"))
     # ---- draft head mixer
@@ -139,11 +140,11 @@ def main() -> int:
 
     lines, off = [], 0
     with open(out / "dense.bin", "wb") as f:
-        for name, kind, ne0, ne1, raw in rows_out:
+        for name, kind, rows, cols, raw in rows_out:
             pad = (-off) % 256
             f.write(b"\0" * pad); off += pad
             f.write(raw)
-            lines.append(f"{name} {kind} {ne0} {ne1} {off} {len(raw)}")
+            lines.append(f"{name} {kind} {rows} {cols} {off} {len(raw)}")
             off += len(raw)
     (out / "dense.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"nextn blk.{L}: experts.bin {NE * BLOB} B ({NE} experts), dense.bin {off} B, {len(lines)} tensors -> {out}")
