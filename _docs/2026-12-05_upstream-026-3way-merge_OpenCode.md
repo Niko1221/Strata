@@ -346,6 +346,27 @@ Then, and only then: re-run `tools/check` in full (upstream's `AGENTS.md` states
 "Before a merge run the whole check, not the folder you changed"), push to main, build +
 overwrite-install, rewrite the README, and tag the release.
 
+## 11. `tools/check`, step by step
+
+| step | before the intake | after | |
+|---|---|---|---|
+| `py-tests` | 55 collection errors, 7,749 tests | **0 errors, 10,044 tests** | repaired, section 10 |
+| `py-tools` | 138 collection errors | 138 collection errors | **unbroken, unchanged** |
+| `py-serve`, `host-*`, `cmake-cpu`, `snapshot`, `docs` | not run here | not run here | unmeasured |
+
+`py-tools` is red on both sides of the intake, **identically**: run against the pre-merge baseline
+worktree it gives the same 138 collection errors as the merged tree, with 0 new and 0 fixed. Its
+causes are this fork's own tool modules, not the intake - `huggingface-hub==1.7.2` against a
+`>=0.34.0,<1.0` requirement, `run_set.py` with no `PROMPTS`, `run_set`-style helper modules
+missing `BUILDER_OLD`, and a `test_setup_rocm_pins.py` JSON decode. Repairing them is a separate
+job from this merge and is not attempted here.
+
+So the merge's honest status is: the engine builds and runs (`strata 0.1.74`, geometry
+`flash_next`, families `qwen4exp qwen35moe`), `py-tests` went from 55 errors to 0 while the test
+count rose from 7,749 to 10,044, `py-tools` is no worse, `release_manifest.py --check` reports 0
+problems against 103 before, and the four runtime locks all pass their own check. Nothing has run
+on real weights, and 59 of the 78 conflicts still hold the fork's bytes.
+
 ## 10. The pre-existing test-collection errors: repaired
 
 Section 5 recorded 54 collection errors in `py-tests`, present identically in the pre-merge
