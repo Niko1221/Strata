@@ -333,8 +333,24 @@ def write_uniform_profile(path, n_layer: int = 40, n_expert: int = 256) -> None:
             f.write(struct.pack("<%di" % n_expert, *table[l]))
 
 
-def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, vision=None, loop=None, ctx=None, kv=None, spec_k=None) -> list[str]:
-    """The engine's arguments of the GGUF build: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4 when the sidecar is on."""
+#: Qwen4's KV is small (10 attention layers, 2 KV heads: 0.67 GiB at 32K in fp16, 2.7 GiB at 128K), so streaming it to RAM does not pay below 64K: measured on an A6000 held to a 12 GB budget,
+#: UD-Q4_K_XL at 32K, --kv-resident 16384 gave 160 more expert slots (3,660 to 3,820) but cost 17 % of the prefill speed (2,719 to 2,243 tok/s, fp16 K/V).  The Unsloth rule applies from 64K up.
+KV_RESIDENT_MIN_CTX = 65536
+
+
+def kv_resident_args(vram_gb, ram_gb, ctx, *, unified: bool = False, kv: str = "fp16") -> list[str]:
+    """Q4-ELASTIC: the elastic KV of the Unsloth quants (#6354, gpu_fit.unsloth_kv_resident_default): on a discrete card with at least 16 GB of RAM the older KV pages of a long context
+    stream to pinned RAM (`--kv-resident N`), so the card's memory stays with the expert cache.  Nothing when the card or the RAM is unknown, on a unified-memory PC, or below 64K."""
+    if not vram_gb or not ram_gb or not ctx or int(ctx) < KV_RESIDENT_MIN_CTX:
+        return []
+    from strata_control import gpu_fit
+    n = gpu_fit.unsloth_kv_resident_default(float(vram_gb), float(ram_gb), int(ctx), kv=kv, uma=bool(unified))
+    return ["--kv-resident", str(int(n))] if n else []
+
+
+def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, vision=None, loop=None, ctx=None, kv=None, spec_k=None, vram_gb=None, ram_gb=None, unified: bool = False) -> list[str]:
+    """The engine's arguments of the GGUF build: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4 when the sidecar is on,
+    and --kv-resident N (the elastic KV) when the card and the RAM are given and the context is 64K or more (kv_resident_args)."""
     out = (["--pack", str(pack)] if pack else []) + ["--native", str(trunk), "--native-dense-gguf", str(trunk), "--ple-gguf", str(ple_shard)]
     if profile:
         out += ["--expert-profile", str(profile)]
@@ -346,6 +362,7 @@ def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, 
     out += (([ENGINE_FILE_FLAGS["mtp"], str(mtp_rt)] + gguf_spec_args(spec_k)) if mtp_rt else GGUF_PLAIN_SPEC)
     if ctx:
         out += ["--max-context", str(int(ctx))]
+        out += kv_resident_args(vram_gb, ram_gb, ctx, unified=unified, kv=kv if kv in KV_CHOICES["gguf"] else KV_DEFAULT["gguf"])
     return out
 
 #: every file the family knows (any build, the PLE tables, the sidecar, the Vision shard, the Loop file)
