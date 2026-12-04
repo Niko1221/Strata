@@ -1038,7 +1038,7 @@ def _config_component_id(source) -> str:
         return ec.COMPONENT_ID
     exe = str(cfg.get("exe") or "").strip()
     if ec.is_reference(exe):
-        comp = exe[len(ec.REFERENCE_PREFIX):].strip()
+        comp = ec.reference_component(exe)                       # "component:strata-q4-lite/strata-q4-lite" names the same component as the plain reference
         if comp and comp != ec.COMPONENT_ID:
             return comp
     exe_base = exe.replace("\\", "/").rsplit("/", 1)[-1].lower()
@@ -1055,6 +1055,8 @@ def _config_component_id(source) -> str:
         return "strata-inkling"
     if arch == "ling32":
         return "strata-ling32"
+    if arch == "qwen4exp_q4_lite":                       # Qwen4-35B-A3B: the shape engine of q4_lite (strata_control/qwen4_family.py COMPONENT)
+        return "strata-q4-lite"
     args = cfg.get("args")
     if isinstance(args, list):
         arg_list = [str(a) for a in args]
@@ -1066,7 +1068,7 @@ def _config_component_id(source) -> str:
         native = next((arg_list[i + 1] for i, a in enumerate(arg_list) if a in ("--native", "--model") and i + 1 < len(arg_list)), "")
         low = native.lower()
         if low.endswith(".strata"):
-            return "strata-inkling" if "inkling" in low else "strata-ling32" if "ling-3.2" in low else "strata-hy4"
+            return "strata-inkling" if "inkling" in low else "strata-ling32" if "ling-3.2" in low else "strata-q4-lite" if "qwen4-35b-a3b" in low else "strata-hy4"
         if arg_set & _SHAPE_ONLY_FLAGS:                  # --vram-experts-gb and the like belong to a shape engine, never to `strata`
             return "strata-inkling" if "inkling" in low else "strata-hy4"
     return ec.COMPONENT_ID
@@ -1550,7 +1552,12 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
             if not ctx.allow_no_model_smoke:
                 raise TestStartFailed(component.version, "no installed model matching this engine component")
             return binary_smoke(component, ctx=ctx)
-        cfg["exe"] = ec.REFERENCE_PREFIX + target_comp
+        program = ec.reference_program(cfg.get("exe"))               # "component:strata-q4-lite/strata-q4-lite": the program the config runs, kept for the test
+        if program and not ec.program_path(component.exe, program).is_file():
+            if not ctx.allow_no_model_smoke:                           # a package without that program (the GGUF-only engine): it is tested without this config's model
+                raise TestStartFailed(component.version, "no installed model matching this engine's programs")
+            return binary_smoke(component, ctx=ctx)
+        cfg["exe"] = ec.program_reference(target_comp, program)
         cfg["backend"] = component.backend
         cfg.pop("lib_dirs", None)
         if isinstance(cfg.get("args"), list):

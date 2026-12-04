@@ -6,7 +6,7 @@
  * about 10 GB left for the system; whatever is left is read from the SSD. The same rules setup uses to choose its low-RAM mode
  * (setup.py: low_ram_gpu_gb, LOW_RAM_HEADROOM_GB), so the page and the engine agree.
  */
-export interface FitInput { ram_needed_gb?: number; experts_gb?: number | null; memory_gb?: number; mem_total?: boolean; /** the weight files without the lookup table, when the catalog states them */ fit_gb?: number | null; /** Qwen3.6: its own context rule (below) */ context_fit?: ContextFit | null; /** Tencent Hy4-Flash: the author's rank-cut verdict from the catalog (strata_control/hy4_fit.py) */ hy4?: { mode: string; gguf?: boolean; ram_need_gb?: number; fit?: { level: string; suggest: string | null } } | null; /** Inkling-2-Mini: hardware fit verdict from the catalog (strata_control/inkling_fit.py) */ inkling?: { mode: string } | null; /** inclusionAI Ling-3.2-Air: the memory tier verdict from the catalog (strata_control/ling32_fit.py): tier C reads part of the experts from the SSD */ ling32?: { mode: string } | null }
+export interface FitInput { ram_needed_gb?: number; experts_gb?: number | null; memory_gb?: number; mem_total?: boolean; /** the weight files without the lookup table, when the catalog states them */ fit_gb?: number | null; /** Qwen3.6: its own context rule (below) */ context_fit?: ContextFit | null; /** Tencent Hy4-Flash: the author's rank-cut verdict from the catalog (strata_control/hy4_fit.py) */ qwen4?: { mode: string } | null; /** Qwen4-35B-A3B: the catalog's verdict from qwen4_fit.py (mode short = too little memory) */ hy4?: { mode: string; gguf?: boolean; ram_need_gb?: number; fit?: { level: string; suggest: string | null } } | null; /** Inkling-2-Mini: hardware fit verdict from the catalog (strata_control/inkling_fit.py) */ inkling?: { mode: string } | null; /** inclusionAI Ling-3.2-Air: the memory tier verdict from the catalog (strata_control/ling32_fit.py): tier C reads part of the experts from the SSD */ ling32?: { mode: string } | null }
 export interface FitHardware { ram_gb?: number | null; vram_gb?: number | null }
 export interface Fit {
   /** RAM + VRAM the version needs (the n-gram table not counted). */
@@ -151,6 +151,7 @@ export function versionFit(v: FitInput & { on_this_pc?: string | null }, hw: Fit
   if (v.hy4) return v.hy4.mode === 'cross_tier_ssd' ? 'ssd' : 'fits';
   if (v.inkling) return v.inkling.mode === 'cross_tier_ssd' ? 'ssd' : 'fits';
   if (v.ling32) return v.ling32.mode === 'cross_tier_ssd' ? 'ssd' : 'fits';
+  if (v.qwen4) return v.qwen4.mode === 'short' || v.qwen4.mode === 'drive' ? 'ssd' : 'fits';        // Qwen4-35B-A3B: terminal/strata_control/qwen4_fit.py (mode_of)
   const size = typeof v.fit_gb === 'number' && Number.isFinite(v.fit_gb) ? v.fit_gb : fit.memoryGb;
   return size <= Number(hw?.ram_gb) + (Number(hw?.vram_gb) || 0) ? 'fits' : 'ssd';
 }

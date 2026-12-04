@@ -56,8 +56,7 @@ original shard 2 and is read with `--ple-gguf`.
 dense list as well, and every tensor it holds twice is refused as a duplicate.  `--ple-gguf` is **shard 2** (the
 file that holds `per_layer_token_embd.weight`), not shard 1.
 
-The expert profile is a uniform 40 x 256 ranking (the pack's table; `tools/make_profile.py --no-base --n-expert
-256` with 40 layers).
+The expert profile is a uniform 40 x 256 ranking (the pack's table; `tools/make_profile.py --no-base --n-layer 40 --n-expert 256`).
 
 ## 4. Measured
 
@@ -83,7 +82,11 @@ Raw report: [2026-12-03-qwen4-35b-a3b-3x-v100](bench-results/2026-12-03-qwen4-35
 - **MTP drafting.** The published `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` sidecar is a 41-block `qwen4exp` file whose
   block uses `nextn.hc_head_down/up/norm`; the current runtime (`core/mtp.cpp`) is Flash-Next's `fc_*` layout.  The
   engine runs without it (`--spec 2` still gives lookup drafting; 2-5 drafts/check accepted on the probes above).
-- **KV formats.** `--kv fp16|int8|q4_0|k8v4` are the existing ones; no bf16/fp8 storage on this path.
+- **KV formats.** `--kv fp16|int8|fp8|k8v4|q4_0`. Only the 10 full-attention layers have a cache (2 KV heads x 256), so the cache is small: per token 20,480 B in fp16,
+  10,560 B in int8 and fp8 (one fp16 scale per 64 values), 8,160 B in k8v4 (int8 K, rotated 4-bit V), 5,760 B in q4_0; at 32K tokens 0.62 / 0.32 / 0.32 / 0.25 / 0.18 GiB, at 256K 5.0 / 2.6 / 2.6 / 2.0 / 1.4 GiB.
+  fp8 is E4M3 with the int8 pool layout (CUDA, builds with the q4_lite geometry). Measured on UD-Q4_K_XL (RTX A6000, 36 probes, KL against the fp16-KV run of the same engine):
+  int8 0.0070, fp8 0.0080, k8v4 0.0101, q4_0 0.0113; the needle at 4K and 32K is found in every format; int8 prompt processing is the fastest (3,604 against 2,841 tok/s at 32K), decode is the same within noise.
+  The recommended default for this path is int8.
 
 ## 6. Multi-GPU and parallel slots (all measured)
 
@@ -254,7 +257,75 @@ refused on a layer split ("the pipelined groups run no slot drafts") and measure
 
 **DFlash2.** The RadixArk/Qwen4-35B-A3B-Dflash2 checkpoint (395M, 5 GQA layers, taps [19,23,27,31,35], width 8)
 packs with the existing `tools/dflash2_pack.py`: 81 tensors, 539.4 MB, taps carried in the pack and read by
-`df2.tap_layers()`.  It cannot be compared at 8 streams in this build: the server's drafting policy only knows the
-pinned Flash-Next pack (a custom `--draft-model` is stripped), and a layer split with `--batch` pipelines its
-groups, which run no slot drafts - the same restriction that disables `--batch-mtp`.  The 397 tok/s above is raw
-decode, no slot drafting.  DFlash2 stays a single-request option until the slot path supports it.
+`df2.tap_layers()`.  Section 13 has the server keys, the corrected block-input tap and the engine geometry port
+that still blocks it; the numbers above are raw decode, no slot drafting.
+
+## 12. 16 x 128K profile (more users, same aggregate KV)
+
+16 slots x 131,072 = 2,097,152 cells total, `--kv int8 --kv-resident 20480`, 16K answer cap, vision off.
+The win over the first 16-slot attempt is the **split and the prefill chunk**, not new engine code:
+
+- split **12,28** (CUDA1 layers 12-27, CUDA2 28-39 + head) instead of auto: every stage's expert cache now
+  holds all of its pairs (4,096 / 3,072), 16 writers **477.4 tok/s aggregate, 30.6-33.4 per stream** (auto was
+  435.9 / 28-30; `--batch-groups 4` was 413.0; prefill 4096 was 425.0; prefill 8192 + kv-resident 65536 was 162.3).
+- prefill 2048 stays the best chunk at this slot count.
+
+**Prefill (unique 32K prompts, 8 concurrent):** 5,464-5,817 tok/s per stream, **5,238 tok/s overall**.
+**16 streams x ~45.7K-token prompts (64K-context profile):** **5,214 tok/s aggregate prefill**, then **39.4-46.4
+tok/s decode per stream (one 88.3 outlier) = 751 tok/s aggregate decode** for 128-token answers.
+A fixed prompt sent from 8 streams returns byte-identical answers (conversation-cache hits make its measured
+prefill number meaningless, so only the equality is reported).
+
+### 16-slot mix matrix (128K slots, split 12,28, prefill 2048)
+
+Writers force 600-token decodes; readers send unique ~45K prompts. Per-stream figures are each request's own engine
+timings.
+
+| Writers + readers | Writer tok/s each | Reader tok/s each |
+| --- | ---: | ---: |
+| 16 + 0 | 30.6-33.4 | - |
+| 15 + 1 | 28.9-33.6 | 4,051 |
+| 14 + 2 | 23.5-34.5 | 3,849-3,994 |
+| 8 + 8 | **35.1-35.9** | 5,180-6,120 |
+| 4 + 12 | **78.2-80.1** | 5,852-6,296 |
+
+The even mix is the best writer experience: eight readers prefilling serially while eight slots decode costs the
+writers nothing (35+ tok/s each, above the all-decode 30.6-33.4), and every reader still reads at 5.2-6.1K tok/s.
+Fewer writers buy much faster per-stream decode (4+12: 78-80 tok/s). This is the profile to optimize for.
+
+## 13. DFlash2 through the server: a config-chosen pack, the Qwen4 tap, and what still blocks it
+
+Since this section was first written the server takes a run config's own drafter (strata_control/drafting.py):
+`"drafting": "dflash2"` with either `"draft_model": "<path>"` or
+`"dflash2": {"pack": "<path>", "family": "qwen4", "tap": "block-input"}`.  Naming the pack lifts the
+Qwen3.8-Flash-Next family gate for that config only; `pack_ready()` checks the exact file (a whole DF2P v1 pack:
+magic, version, an index whose tensors lie inside the file, and its own size + SHA-256 kept in a `.ok` marker
+beside it - there is no repository pin to compare a locally made pack with), and nothing is fetched or converted
+for it.  The pinned Flash-Next flow is byte-identical when none of the keys is present.  `"tap": "block-input"`
+adds the engine's `--draft-tap block-input`.
+
+**The tap is the one thing that had to change in the engine.**  A pinned pack reads each target layer's completed
+output, averaged over the hyper-connection streams (`df2_tap_gr`).  The Qwen4/RadixArk checkpoint (and SGLang's
+DFLASH taps) was trained on the *next* layer's input instead: after the hyper-connection mix and per-stream
+GemmaRMSNorm, immediately before attention, shape [tokens, 2048] - vLLM captures it at `layer + 1`
+(`aux_hidden_state_layers`, qwen4_dflash2_taps.diff).  The CUDA/HIP verifier now has `--draft-tap output|block-input`
+(core/tap_plan.hpp): the default keeps the measured Flash-Next tap exactly, and block-input takes that tensor from
+the verifier's `mixed` buffer of layer `target + 1` and shifts the layer split's per-stage share and slot0 with it.
+The Metal engine refuses the flag (its window writes output taps only).
+
+**What still blocks the Qwen4 drafter in Strata's engine (not fixed here):** `Dflash2Drafter::load` refuses the
+pack's geometry outright - `NH_ != 32 || NKV_ != 8 || HD_ != 128 || rank_ != 256 || N_ != 2560` - and that is not a
+conservative check: the attention kernel is written for 8 K/V heads x 4 query heads (32 queries) and the ring log's
+activation row is 2560 bytes.  The Qwen4 pack is 16 heads / 2 K/V heads / hidden 2048.  Running it needs a second
+kernel instantiation (64 queries per K/V head, a 2048-byte log row), a port, not a flag.  So a Qwen4 config now
+reaches the engine with the right flags and fails there with the engine's own message until that port lands.
+
+**The vLLM Qwen4 notes that do not apply to Strata:** the draft K/V is already a fixed ring (`kRing` 2064 slots per
+layer, ~84 MB total, independent of the context; the "1520 MiB of draft head and buffers" in the old log is the
+248320-row draft head, not K/V), so there is no full-sequence allocation to cap; the ring is the drafter's own and
+has no attention-page divisibility constraint; and the selector reads exactly the rows it computed (`ndraft_`), so
+there are no unfilled gathers to clamp.  The one measured opportunity left is QSA index sharing: Strata builds the
+top-k per verify row, where vLLM's `index_share_for_mtp_iteration` reuses the anchor's blocks for the draft rows
+(a speed/accuracy trade-off to measure, not a correctness fix).  Per-slot DFlash2 drafts on a layer split still
+need serial windows (`--batch-groups 1`), where a draft-carrying window holds 8 rows: at 16 slots every row is a
+slot's token, so nothing is left to draft with - the reason `--batch-mtp` reads the same there.

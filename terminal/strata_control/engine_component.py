@@ -1339,24 +1339,75 @@ def is_reference(value: object) -> bool:
     return isinstance(value, str) and value.startswith(REFERENCE_PREFIX)
 
 
+#: A shape's component can hold more than one program (strata-q4-lite: `strata` for the GGUF build, `strata-q4-lite` for the .strata builds). A run config names the one it wants after the
+#: component: "component:strata-q4-lite/strata-q4-lite". Without the suffix the reference is the component's own program (the manifest's exe), exactly as before.
+PROGRAM_SEP = "/"
+PROGRAM_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
+
+
+def split_reference(value: object) -> tuple[str, str]:
+    """("strata-q4-lite", "strata-q4-lite") for "component:strata-q4-lite/strata-q4-lite"; ("strata-q4-lite", "") for the plain reference; ("", "") for a value that is not a reference.
+    A program name has no .exe (a trailing one is dropped) and no path."""
+    if not is_reference(value):
+        return "", ""
+    name, _, program = value[len(REFERENCE_PREFIX):].partition(PROGRAM_SEP)
+    name, program = name.strip(), program.strip()
+    if program.lower().endswith(".exe"):
+        program = program[:-4]
+    return name, program
+
+
+def reference_component(value: object) -> str:
+    """The component a reference names, whatever program it asks for ("" when it is not a reference)."""
+    return split_reference(value)[0]
+
+
+def reference_program(value: object) -> str:
+    """The program a reference asks for inside the component ("" = the component's own)."""
+    return split_reference(value)[1]
+
+
+def program_reference(component: str, program: str = "") -> str:
+    """"component:<component>" for no program, "component:<component>/<program>" for one; byte-identical to the plain reference when `program` is empty."""
+    return REFERENCE_PREFIX + component + (PROGRAM_SEP + program if program else "")
+
+
+def program_path(exe: Path, program: str) -> Path:
+    """The sibling program of the component's own program, in the same folder, with the platform's suffix (.exe beside a .exe)."""
+    suffix = ".exe" if (os.name == "nt" or str(exe).lower().endswith(".exe")) else ""
+    return Path(exe).parent / (program + suffix)
+
+
 def expand(value: str, cfg: dict | None = None, *, root: Path | None = None, full: bool = True) -> str:
     """The engine path for `value`: unchanged when it is a path, resolved when it is a component reference. This is the
-    start path, so every file's SHA-256 is checked (`full`): a changed file refuses the start instead of running."""
+    start path, so every file's SHA-256 is checked (`full`): a changed file refuses the start instead of running.
+    "component:<id>/<program>" resolves the component the same way (hashes, signature) and returns that program from the same folder."""
     if not is_reference(value):
         return value
-    name = value[len(REFERENCE_PREFIX):]
+    name, program = split_reference(value)
     backend = (cfg or {}).get("backend")
+    if program and not PROGRAM_RE.fullmatch(program):
+        raise EngineMissing(f"the run config names an unknown program {program!r} of the component {name!r}", root or components_dir())
     if name not in ("", COMPONENT_ID):
         from strata_control import shape_engine
         shape = shape_engine.shape_of_component(name)
         if shape is None:
             raise EngineMissing(f"the run config names an unknown component {name!r}", root or components_dir())
         try:                                              # the engine of a model shape: its own folder, never the Strata engine's
-            return str(resolve(shape_engine.root(shape, root), backend=backend if backend in BACKEND_MATRIX else None, full=full, component_id=name).exe)
+            found = resolve(shape_engine.root(shape, root), backend=backend if backend in BACKEND_MATRIX else None, full=full, component_id=name)
         except EngineIntegrityError:
             raise
         except EngineMissing as exc:
             raise shape_engine.ShapeEngineMissing(shape, exc.reason, shape_engine.root(shape, root), problems=exc.problems, title=(cfg or {}).get("shape_title")) from None
+        if not program:
+            return str(found.exe)
+        wanted = program_path(found.exe, program)
+        if wanted.is_file():
+            return str(wanted)
+        raise shape_engine.ShapeEngineMissing(shape, f"the installed engine {found.version} has no {program}", shape_engine.root(shape, root),
+                                              title=(cfg or {}).get("shape_title"), plain=shape_engine.needs_newer_words(shape, (cfg or {}).get("shape_title")))
+    if program:
+        raise EngineMissing(f"the run config names a program {program!r} of the component {name or COMPONENT_ID!r}, which has only its own", root or components_dir())
     return str(resolve(root, backend=backend if backend in BACKEND_MATRIX else None, full=full).exe)
 
 
