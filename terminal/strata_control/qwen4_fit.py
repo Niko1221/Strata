@@ -1,0 +1,276 @@
+"""Which Qwen4-35B-A3B build and PLE table a PC gets, and where the memory goes: the one rule `strata launch`, setup, the serve start line and the app's estimate use.
+
+Qwen4-35B-A3B comes as three `.strata` builds (Compact 11.49 GB, Balanced 22.64 GB, Ultra 28.08 GB) and a PLE n-gram table as a GGUF (Q4 11.52 GB or Q8_0 21.76 GB), plus a small MTP
+sidecar, a Vision shard and a Loop file.  The rule, written after Ling's ling32_fit.py but much smaller, because the numbers live in ONE table each and the engine lanes refine them:
+
+    build  by video memory (VRAM_BUILDS): Compact for a 12 to 16 GB card, Balanced for a 24 GB card, Ultra for 32 GB or more; a unified-memory pool (Mac, DGX Spark) takes the biggest build
+           whose model and PLE table both fit the pool (UNIFIED_BUILDS reads the same bytes).
+    ple    Q4 by default; Q8_0 when the RAM holds it as well (PLE_Q8_RAM_EXTRA_GIB over what Q4 needs), never on less.
+    where  the build is placed on the card; what does not fit the card is held in RAM (hybrid); the PLE table is held in RAM (host side) on a discrete card, in the pool on a unified one.
+
+Nothing here changes a start: the result is a recommendation and warnings (recommend, never force).  Figures marked MEASURED come from a run; the others are the first estimate and are
+marked ESTIMATE so a lane that measures can change one line.
+"""
+
+from __future__ import annotations
+
+GIB = 1 << 30
+GIB_TO_GB = 1.073741824
+
+FAMILY = "qwen4-35b-a3b"
+
+# ---- the files (bytes; the sha256 pins are in qwen4_family.FILES) ----
+BUILD_BYTES = {"Compact": 11_489_329_152, "Balanced": 22_636_199_936, "Ultra": 28_078_309_376}
+PLE_BYTES = {"Q4": 11_520_226_288, "Q8": 21_760_423_792}
+MTP_BYTES = 375_226_368
+VISION_BYTES = 893_190_144
+LOOP_BYTES = 147_355_424
+ORDER = ("Compact", "Balanced", "Ultra")          # smallest first: the builds the rule recommends from
+#: the fourth build, Unsloth's UD-Q4_K_XL GGUF (owner, 2026-12-04): NEVER recommended by the rule, offered next to the three; ESTIMATE until Q4-GGUF sends the real sizes.  Its trunk is read
+#: from the card like a build; shard 2 holds the PLE table (11.5 GB IQ4_NL), which the engine reads with --ple-gguf, so no separate PLE file is downloaded for it.
+GGUF_BUILD = "UD-Q4_K_XL"
+GGUF_TRUNK_BYTES = 24_719_106_144          # shard 1 (the model without the PLE table), the real size
+GGUF_PLE_BYTES = 11_520_258_240            # shard 2: the per_layer_token_embd (IQ4_NL), the real size
+GGUF_MMPROJ_BYTES = 902_822_144            # mmproj-BF16.gguf, the real size
+GGUF_MTP_BYTES = 2_006_805_984             # mtp-Qwen4-35B-A3B-Q8_0.gguf (the runtime made from it is 1.9 GB and sits on the card: 1.99 GB of VRAM)
+GGUF_VRAM_MIN_GIB = 22.0                   # ESTIMATE: same floor as Balanced (a 24 GB card holds the trunk)
+
+# ---- THE table of the build rule: the video memory a card needs for each build (GiB, as the driver reports it: a 24 GB card shows about 23.99, a 32 GB card about 31.8) ----
+#: ESTIMATE until a lane measures: Balanced (22.64 GB = 21.1 GiB) and Ultra (28.08 GB = 26.2 GiB) plus the engine's working memory and the K/V cache of the default context.
+VRAM_BUILDS = {"Compact": 0.0, "Balanced": 22.0, "Ultra": 30.0}
+#: cards below this much video memory still run Compact (the experts spill to RAM), with a plain warning
+COMPACT_COMFORT_GIB = 11.5
+
+# ---- memory terms (ESTIMATE; engine lanes refine) ----
+DEFAULT_CONTEXT = 131072
+CONTEXTS = [8192, 32768, 65536, 131072, 262144]
+MAX_CONTEXT = 262144
+#: K/V of the 10 full-attention layers: 2 KV heads x head_dim 256 x (K + V) x 2 bytes, a token; the 30 GDN layers keep a fixed state (about 63 MB a sequence)
+KV_BYTES_PER_TOKEN = 10 * 2 * 256 * 2 * 2
+GDN_STATE_BYTES = 30 * 32 * 128 * 128 * 4
+WORK_GIB = 1.5                    # CUDA / HIP / Metal context, activations and the engine's buffers beside the weights
+VISION_GPU_GIB = 1.2              # the picture encoder's weights (0.83 GB) and its activations while it runs
+OS_RESERVE_GIB = 6.0              # the system's RAM on a discrete-card PC
+UMA_RESERVE_GIB = 8.0             # a unified-memory pool: the system, the engine's host side and the driver keep this much
+PLE_Q8_RAM_EXTRA_GIB = 4.0        # RAM left beside the Q8_0 table beyond the Q4 need: it is read in random rows, so it should stay in memory
+DISK_MARGIN_GB = 5.0
+
+#: how the memory is used, in words (no speed figure: nothing is measured yet)
+MODE_WORDS = {"resident": "the whole model in video memory", "hybrid": "video memory + RAM (part of the experts in RAM)", "unified": "one memory pool",
+              "short": "too little memory for this build"}
+
+
+def gb(nbytes: float) -> float:
+    return float(nbytes) / 1e9
+
+
+def gib(nbytes: float) -> float:
+    return float(nbytes) / GIB
+
+
+def kv_gib(ctx: int | None = None, parallel: int = 1) -> float:
+    """The K/V and state memory of `ctx` tokens (GiB); `parallel` sequences keep their own."""
+    c = int(ctx or DEFAULT_CONTEXT)
+    return (c * KV_BYTES_PER_TOKEN + GDN_STATE_BYTES) * max(1, int(parallel)) / GIB
+
+
+def weights_gib(build: str, vision: bool = False, mtp: bool = False, loop: bool = False) -> float:
+    """What the build's own memory holds on the card (GiB): the `.strata` file, the MTP sidecar, the Loop file and the Vision encoder when wanted (Loop is off by default)."""
+    n = BUILD_BYTES[build] + (LOOP_BYTES if loop else 0) + (MTP_BYTES if mtp else 0)
+    return n / GIB + (VISION_GPU_GIB if vision else 0.0)
+
+
+def vram_need_gib(build: str, ctx: int | None = None, vision: bool = False, mtp: bool = False, loop: bool = False) -> float:
+    """The video memory to keep the whole build on the card."""
+    return weights_gib(build, vision, mtp, loop) + kv_gib(ctx) + WORK_GIB
+
+
+def ple_gib(ple: str) -> float:
+    return PLE_BYTES[ple] / GIB
+
+
+def disk_gb(build: str, ple: str = "Q4", vision: bool = True, mtp: bool = True, loop: bool = False) -> float:
+    """The download of one choice (GB, as the file sizes say)."""
+    return gb(BUILD_BYTES[build] + PLE_BYTES[ple] + (VISION_BYTES if vision else 0) + (MTP_BYTES if mtp else 0) + (LOOP_BYTES if loop else 0))
+
+
+# ---- the rule ----
+
+def build_for_vram(vram_gib: float | None) -> str:
+    """The build a card of `vram_gib` gets (the largest whose floor in VRAM_BUILDS the card reaches); None (no card) is Compact."""
+    if not vram_gib or vram_gib <= 0:
+        return "Compact"
+    best = "Compact"
+    for b in ORDER:
+        if vram_gib >= VRAM_BUILDS[b]:
+            best = b
+    return best
+
+
+def build_for_pool(pool_gib: float | None, ctx: int | None = None) -> str:
+    """The build of a unified-memory pool (Mac, DGX Spark): the largest whose model plus its PLE table (Q4) plus the work and K/V memory fit what the pool keeps after UMA_RESERVE_GIB."""
+    free = float(pool_gib or 0.0) - UMA_RESERVE_GIB
+    best = "Compact"
+    for b in ORDER:
+        if weights_gib(b) + ple_gib("Q4") + WORK_GIB + kv_gib(ctx) <= free:
+            best = b
+    return best
+
+
+def ple_for(build: str, ram_gib: float | None, vram_gib: float | None = None, *, unified: bool = False, pool_gib: float | None = None, ctx: int | None = None) -> str:
+    """The PLE table: Q4 unless the memory also holds Q8_0.  A discrete card: the RAM must hold the Q8_0 table, the experts that spill (none when the build fits the card) and the system, with
+    PLE_Q8_RAM_EXTRA_GIB over.  A unified pool: the pool must hold the model, Q8_0, the work and K/V memory, and UMA_RESERVE_GIB."""
+    if unified:
+        free = float(pool_gib or ram_gib or 0.0) - UMA_RESERVE_GIB
+        return "Q8" if weights_gib(build) + ple_gib("Q8") + WORK_GIB + kv_gib(ctx) <= free else "Q4"
+    ram = float(ram_gib or 0.0)
+    spill = max(0.0, vram_need_gib(build, ctx) - float(vram_gib or 0.0)) if vram_gib else vram_need_gib(build, ctx)
+    return "Q8" if ram >= ple_gib("Q8") + spill + OS_RESERVE_GIB + PLE_Q8_RAM_EXTRA_GIB else "Q4"
+
+
+def mode_of(build: str, vram_gib: float | None, ram_gib: float, ple: str = "Q4", *, unified: bool = False, ctx: int | None = None, vision: bool = False, mtp: bool = False, loop: bool = False) -> str:
+    """"resident" / "hybrid" / "unified" / "short": where the build lives on this PC."""
+    need = vram_need_gib(build, ctx, vision, mtp, loop)
+    if unified:
+        return "unified" if need + ple_gib(ple) <= float(vram_gib or ram_gib or 0.0) - UMA_RESERVE_GIB else "short"
+    spill = max(0.0, need - float(vram_gib or 0.0))
+    if spill <= 0.0:
+        return "resident" if float(ram_gib or 0.0) - OS_RESERVE_GIB >= ple_gib(ple) else "short"
+    return "hybrid" if float(ram_gib or 0.0) - OS_RESERVE_GIB >= ple_gib(ple) + spill else "short"
+
+
+def recommend(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: int | None = None) -> dict:
+    """{"build", "ple"}: what this PC gets by default (the rule above)."""
+    if unified:
+        pool = float(vram_gib or ram_gib or 0.0)
+        build = build_for_pool(pool, ctx)
+        return {"build": build, "ple": ple_for(build, ram_gib, vram_gib, unified=True, pool_gib=pool, ctx=ctx)}
+    build = build_for_vram(vram_gib)
+    return {"build": build, "ple": ple_for(build, ram_gib, vram_gib, ctx=ctx)}
+
+
+def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: int | None = None, disk_free_gb: float | None = None, build: str | None = None,
+           ple: str | None = None, vision: bool = True, mtp: bool = True, loop: bool = False, backend: str | None = None) -> dict:
+    """The whole answer for one PC: the chosen build and PLE table (the person's word wins over the rule), where it lives (`mode`), the files and the download, and the warnings.
+    {"build", "ple", "mode", "mode_words", "vram_need_gib", "ram_need_gib", "download_gb", "files", "warnings", "recommended": {"build", "ple"}}."""
+    rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx)
+    b = build if build in BUILD_BYTES else rec["build"]
+    p = ple if ple in PLE_BYTES else (rec["ple"] if not build or b == rec["build"] else ple_for(b, ram_gib, vram_gib, unified=unified, pool_gib=vram_gib if unified else None, ctx=ctx))
+    mode = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx, vision=False, mtp=mtp, loop=loop)
+    need = vram_need_gib(b, ctx, False, mtp, loop)
+    warnings: list[str] = []
+    if unified:
+        ram_need = need + ple_gib(p) + UMA_RESERVE_GIB
+    else:
+        spill = max(0.0, need - float(vram_gib or 0.0)) if vram_gib else need
+        ram_need = ple_gib(p) + spill + OS_RESERVE_GIB
+    if mode == "short":
+        warnings.append(f"{b} with the {p} PLE table needs about {ram_need:.0f} GiB of memory in all (video memory and RAM together); this PC has less, so it may not load or may be very slow. A smaller build is better here.")
+    elif not unified and vram_gib and vram_gib < COMPACT_COMFORT_GIB and b == "Compact":
+        warnings.append(f"A card of {vram_gib:.0f} GB holds only part of Compact; the rest of the model is read from RAM, which is slower.")
+    if build in BUILD_BYTES and build != rec["build"] and ORDER.index(build) > ORDER.index(rec["build"]):
+        warnings.append(f"{build} is bigger than this PC's memory suits (the rule recommends {rec['build']}).")
+    if p == "Q8" and ple not in PLE_BYTES and mode == "short":
+        p = "Q4"
+    files = [model_file_of(b), ple_file_of(p)] + (["Qwen4-35B-A3B-Vision.strata"] if vision else []) + (["Qwen4-35B-A3B-MTP.strata"] if mtp else []) + (["Qwen4-35B-A3B-Loop.safetensors"] if loop else [])
+    dl = disk_gb(b, p, vision, mtp, loop)
+    if disk_free_gb is not None and disk_free_gb < dl + DISK_MARGIN_GB:
+        warnings.append(f"The download is {dl:.1f} GB and the disk has {disk_free_gb:.1f} GB free; free some space first.")
+    return {"build": b, "ple": p, "mode": mode, "mode_words": MODE_WORDS[mode], "vram_need_gib": round(need, 2), "ram_need_gib": round(ram_need, 2), "download_gb": round(dl, 2),
+            "files": files, "warnings": warnings, "recommended": rec, "backend": backend}
+
+
+def model_file_of(build: str) -> str:
+    return f"Qwen4-35B-A3B-{build}.strata"
+
+
+def ple_file_of(ple: str) -> str:
+    return {"Q4": "Qwen4-35B-A3B-PLE-Q4.gguf", "Q8": "Qwen4-35B-A3B-PLE-Q8_0.gguf"}[ple]
+
+
+def rows(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: int | None = None) -> list[dict]:
+    """One row per build for the menus: {"build", "ple", "mode", "fits", "recommended"}, smallest first."""
+    rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx)
+    out = []
+    for b in ORDER:
+        p = rec["ple"] if b == rec["build"] else ple_for(b, ram_gib, vram_gib, unified=unified, pool_gib=vram_gib if unified else None, ctx=ctx)
+        m = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx)
+        out.append({"build": b, "ple": p, "mode": m, "fits": m != "short", "recommended": b == rec["build"], "download_gb": round(disk_gb(b, p), 2)})
+    return out
+
+
+def build_of_model_name(model_name: str | None) -> str | None:
+    low = str(model_name or "").lower()
+    for b in ORDER:
+        if low == f"{FAMILY}-{b.lower()}":
+            return b
+    return ORDER[0] if low == FAMILY else None
+
+
+# ---- THE engine-pick table: which engine program (backend and CUDA toolkit) a card runs, and how far the model was run on it ----
+#: One row per card class, newest rules first.  `match` is the compute capability (NVIDIA: the number setup reads as gpu["arch"], 75 = sm_75) or the gfx prefix (AMD).  `cuda` is the CUDA
+#: toolkit of the engine package (12 or 13: CUDA 13 dropped Pascal and Volta).  `level`: "tested" (the model ran on it), "compiled" (the engine has code for it, never run with this model),
+#: "experimental" (an older card: slower plain kernels, no tensor cores), "unverified".  ESTIMATE: every row starts at "compiled" or "experimental" and the engine lanes (Q4-CORE and the
+#: kernel lanes) move a row when they run the model.  Strix Halo (gfx115x) and Intel (B70 / Arc) are the owner's own work and are not offered here.
+ENGINE_PICK = (
+    {"key": "gtx10", "label": "GTX 10 / P100 (Pascal)", "backend": "cuda", "arch": (60, 61, 62), "cuda": 12, "level": "experimental"},
+    {"key": "v100", "label": "V100 (Volta)", "backend": "cuda", "arch": (70, 72), "cuda": 12, "level": "experimental"},
+    {"key": "rtx16_20", "label": "RTX 16 / 20 (Turing)", "backend": "cuda", "arch": (75,), "cuda": 13, "level": "compiled"},
+    {"key": "rtx30", "label": "RTX 30 / A-series (Ampere)", "backend": "cuda", "arch": (80, 86, 87), "cuda": 13, "level": "compiled"},
+    {"key": "rtx40", "label": "RTX 40 (Ada)", "backend": "cuda", "arch": (89,), "cuda": 13, "level": "compiled"},
+    {"key": "hopper", "label": "H100 (Hopper)", "backend": "cuda", "arch": (90,), "cuda": 13, "level": "compiled"},
+    {"key": "rtx50", "label": "RTX 50 / Blackwell", "backend": "cuda", "arch": (100, 103, 120), "cuda": 13, "level": "compiled"},
+    {"key": "spark", "label": "DGX Spark (GB10)", "backend": "cuda", "arch": (121,), "cuda": 13, "level": "compiled", "unified": True},
+    {"key": "rdna2", "label": "Radeon RX 6000 (RDNA 2)", "backend": "hip", "gfx": ("gfx1030", "gfx1031", "gfx1032", "gfx1034"), "level": "compiled"},
+    {"key": "rdna3", "label": "Radeon RX 7000 / Pro W7000 (RDNA 3)", "backend": "hip", "gfx": ("gfx1100", "gfx1101", "gfx1102"), "level": "compiled"},
+    {"key": "rdna4", "label": "Radeon RX 9000 / AI PRO R9700 (RDNA 4)", "backend": "hip", "gfx": ("gfx1200", "gfx1201"), "level": "compiled"},
+    {"key": "metal", "label": "Apple silicon (Metal)", "backend": "metal", "level": "compiled", "unified": True},
+)
+#: not offered: Strix Halo and the 780M class iGPUs (gfx1103 / gfx115x) and Intel are the owner's own work
+NOT_OFFERED_GFX = ("gfx1103", "gfx1150", "gfx1151", "gfx1152")
+
+
+def engine_pick(backend: str | None, arch=None) -> dict:
+    """The engine row of a card: `backend` ("cuda" / "hip" / "metal"), `arch` the NVIDIA compute capability (number) or the AMD gcnArchName ("gfx1100:sramecc-:xnack-").  Returns the row
+    plus "supported" (True when the model is offered on it) and "words"; an unknown card is {"key": "", "supported": False}."""
+    be = str(backend or "").lower()
+    if be == "metal":
+        row = next(r for r in ENGINE_PICK if r["key"] == "metal")
+        return {**row, "supported": True, "words": f"{row['label']}: the engine is built for it, not run with this model yet"}
+    if be == "hip":
+        name = str(arch or "").split(":")[0].lower()
+        if name in NOT_OFFERED_GFX:
+            return {"key": "", "backend": "hip", "level": "unsupported", "supported": False, "words": f"{name}: Strix Halo / integrated Radeon cards are not offered Qwen4-35B-A3B in this release"}
+        for r in ENGINE_PICK:
+            if r["backend"] == "hip" and name in r["gfx"]:
+                return {**r, "supported": True, "words": _level_words(r, name)}
+        return {"key": "", "backend": "hip", "level": "unsupported", "supported": False, "words": f"{name or 'this AMD card'}: no engine build for it (RDNA 2, 3 and 4 cards only)"}
+    try:
+        cc = int(arch)
+    except (TypeError, ValueError):
+        cc = None
+    if cc is not None:
+        for r in ENGINE_PICK:
+            if r["backend"] == "cuda" and cc in r["arch"]:
+                return {**r, "supported": True, "words": _level_words(r, f"sm_{cc}")}
+    return {"key": "", "backend": "cuda", "level": "unsupported", "supported": False, "words": f"sm_{cc}: no engine build for a card older than Pascal" if cc is not None else "this card is not known to the engine table"}
+
+
+def _level_words(row: dict, name: str) -> str:
+    lvl = row["level"]
+    if lvl == "tested":
+        return f"{row['label']} ({name}): tested with this model"
+    if lvl == "experimental":
+        return f"{row['label']} ({name}): runs the CUDA {row.get('cuda', 12)} engine with plain kernels (no tensor cores), slower than an RTX 20 series or newer"
+    return f"{row['label']} ({name}): the engine is built for it, not run with this model yet"
+
+
+def cuda_toolkit(arch) -> int:
+    """12 or 13 for a compute capability (13 for Turing and newer; unknown is 13)."""
+    row = engine_pick("cuda", arch)
+    return int(row.get("cuda") or 13)
+
+
+# ---- the engine's "needs a newer engine" words (Inkling's and Ling's pattern): an engine that is installed but too old for this family ----
+ENGINE_TOO_OLD = ("Qwen4-35B-A3B needs a newer engine than the one installed. Run `strata update` (or Download / repair in the app) to fetch the engine for it; "
+                  "the Strata engine and your other models are not changed.")

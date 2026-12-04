@@ -28,6 +28,7 @@ struct EngineOptions {
     bool act_q8 = false;         // trunk projections on Q8_1 activations (the fast path); false = float activations (accuracy reference)
     bool capture = false;        // keep named intermediates on the host (tests): captures()
     int device = 0;
+    bool profile = false;        // STRATA_Q4_PROFILE=1 or --profile: per-section GPU time (syncs between sections: relative numbers only)
     int moe_tc_min_n = 16;       // routed experts of batches with at least this many tokens: grouped tensor-core kernels (0 = per-pair)
 };
 
@@ -53,6 +54,7 @@ public:
 
     // test hook: named intermediates "L<il>.<tag>" of the last forward() when opt.capture: [N][width] floats
     const std::map<std::string, std::vector<float>>& captures() const { return cap_; }
+    std::string profile_report(bool reset = true);
     EngineOptions opt;
     double last_forward_ms = 0;
 
@@ -62,6 +64,8 @@ private:
     GpuModel* m_ = nullptr;
     int pos_ = 0;
     std::map<std::string, std::vector<float>> cap_;
+    std::map<std::string, double> prof_ms_;
+    int prof_calls_ = 0;
     friend class Mixers;
 };
 

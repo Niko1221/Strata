@@ -104,6 +104,26 @@ class LaunchSettings(unittest.TestCase):
         doc = sr.build(with_git=False)
         self.assertEqual(doc[sr.LAUNCH_KEY], sr.launch_settings())
 
+    def test_qwen4_options_are_all_there(self):
+        names = {e["name"] for e in sr.launch_settings() if e.get("family") == "qwen4-35b-a3b"}
+        for want in ("--effort off|low|high|xhigh", "--thinking on|off", "--loop on|off", "--ple q4|q8", "--model Compact|Balanced|Ultra|UD-Q4_K_XL", "--mtp auto/on/off", "--vision on/off/gpu/cpu", "STRATA_QWEN4_SOURCE",
+                     "STRATA_QWEN4_SHOW", "qwen4_mtp (run config key)", "qwen4_loop (run config key)", "effort (run config key)"):
+            self.assertIn(want, names)
+
+    def test_every_qwen4_flag_of_the_launcher_is_registered(self):
+        import re
+        cmd = (sr.ROOT / "terminal" / "strata_cli" / "launch" / "cmd.py").read_text(encoding="utf-8")
+        flags = set(re.findall(r'add_argument\("(--[a-z0-9-]+)"', cmd))
+        text = " ".join(e["name"] for e in sr.launch_settings() if e.get("family") == "qwen4-35b-a3b")
+        for flag in ("--effort", "--loop", "--ple"):
+            self.assertIn(flag, flags)
+            self.assertIn(flag, text)
+
+    def test_the_page_names_the_qwen4_options(self):
+        page = sr.render_page(_register())
+        self.assertIn("## Qwen4-35B-A3B options", page)
+        self.assertIn("--effort", page)
+
     def test_the_page_names_the_ling_options(self):
         page = sr.render_page(_register())
         self.assertIn("## Ling-3.2-Air options", page)

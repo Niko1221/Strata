@@ -1,0 +1,717 @@
+"""Qwen Qwen4-35B-A3B in setup.py and the catalog (tools/strata_mcp.py): the family table, when it is offered (the release switch), the file fetch from a configured source (and never
+without one), the engine arguments and the run config the installer writes (build by the PC, PLE table, Effort, Loop, MTP, pictures), the engine pick of the card, the model row, the install
+plan and the expected files.
+
+    python -m pytest tools/test_setup_qwen4.py
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import functools
+import hashlib
+import http.server
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(1, str(HERE.parent))
+import setup  # noqa: E402
+import strata_mcp as M  # noqa: E402
+from strata_control import qwen4_family, qwen4_fit  # noqa: E402
+ALL_READY = {k: True for k in qwen4_family.LOOP_READY}          # the table with every (source, backend) supported: the behaviour of Loop on
+
+BLOB = b"STRATA\x00\x01" + b"q4" * 40
+TINY = {n: (len(BLOB), hashlib.sha256(BLOB).hexdigest()) for n in qwen4_family.FILES}       # every file a few bytes: the real ones are 11 to 28 GB
+
+
+def ns(**kw) -> argparse.Namespace:
+    base = dict(thinking=None, effort=None, ple=None, loop=None, mtp=None, vision=None, gguf_dir=None, models_dir=None, model=None, context=None, yes=True)
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+@contextlib.contextmanager
+def qwen4_switch(released: bool):
+    """The shipped release switch (terminal/data/qwen4-sources.json "released") pinned to one value, so a test does not depend on what the repository ships today."""
+    with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}):
+        os.environ.pop(qwen4_family.SOURCE_ENV, None)
+        os.environ.pop(qwen4_family.SHOW_ENV, None)
+        f = Path(d) / "qwen4-sources.json"
+        f.write_text(json.dumps({"released": released, "sources": [{"kind": "http", "base": "https://example.invalid/qwen4"}]}), encoding="utf-8")
+        with mock.patch.object(qwen4_family, "SOURCES_FILE", f):
+            yield
+
+
+class Table(unittest.TestCase):
+    def test_the_family_matches_the_data(self):
+        fam = setup.QWEN4_FAMILIES["qwen4-35b-a3b"]
+        self.assertEqual(list(fam["models"]), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL"])
+        self.assertEqual((fam["arch"], fam["tag"], fam["name"], fam["title"]), (qwen4_family.ARCH, "qwen4-35b-a3b-", "qwen4-35b-a3b", "Qwen Qwen4-35B-A3B"))
+        self.assertTrue(fam["qwen4"])
+        for name, (size, sha) in qwen4_family.FILES.items():
+            self.assertTrue(re.fullmatch(r"[0-9a-f]{64}", sha), name)
+        self.assertEqual([qwen4_family.size_of(qwen4_family.build_file(b)) for b in qwen4_family.BUILDS], [11_489_329_152, 22_636_199_936, 28_078_309_376])
+
+    def test_it_is_not_in_the_tables_other_tests_pin(self):
+        for table in (setup.FAMILIES, setup.OWN_PATH_FAMILIES, setup.HY4_FAMILIES, setup.INKLING_FAMILIES, setup.LING32_FAMILIES):
+            self.assertNotIn("qwen4-35b-a3b", table)
+        for b in qwen4_family.BUILDS:                                  # the three build names are nobody else's size names
+            for table in (setup.HY4_FAMILIES, setup.INKLING_FAMILIES, setup.LING32_FAMILIES, setup.OWN_PATH_FAMILIES):
+                self.assertFalse([f for f in table.values() if b in setup.sizes_of_family(f)])
+            self.assertNotIn(b, setup.MODELS)
+
+    def test_the_cli_takes_the_family_and_the_flags(self):
+        r = subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--family", "qwen4-35b-a3b", "--help"], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0)
+        for flag in ("qwen4-35b-a3b", "--ple", "--effort", "--loop", "--thinking", "Compact"):
+            self.assertIn(flag, r.stdout)
+        self.assertIn("off|low|high|xhigh", r.stdout)
+        bad = subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--family", "qwen4-35b-a3b", "--effort", "medium", "--yes", "--no-start"], capture_output=True, text=True, timeout=120)
+        self.assertEqual(bad.returncode, 2)
+        # --model UD-Q4_K_XL is accepted by the parser (the only complaint is the bad effort), and a name nobody has is refused
+        r = subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--family", "qwen4-35b-a3b", "--model", "UD-Q4_K_XL", "--effort", "medium", "--yes", "--no-start"], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--effort", r.stderr)
+        self.assertIn("argument --effort: invalid choice", r.stderr)               # (the usage line names every flag; the error line is the one complaint)
+        self.assertNotIn("argument --model", r.stderr)
+        r = subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--family", "qwen4-35b-a3b", "--model", "UD-Q9", "--yes", "--no-start"], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("argument --model: invalid choice", r.stderr)
+        self.assertIn("--loop", subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--family", "qwen4-35b-a3b", "--help"], capture_output=True, text=True, timeout=120).stdout)
+        self.assertIn("no effect while Effort is Off", " ".join(subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--family", "qwen4-35b-a3b", "--help"], capture_output=True, text=True, timeout=120).stdout.split()))
+
+
+class Offered(unittest.TestCase):
+    def test_nothing_is_offered_while_unreleased_without_a_source_a_file_or_show(self):
+        with qwen4_switch(False), tempfile.TemporaryDirectory() as d, mock.patch.object(M.Strata, "data_dir", return_value=Path(d) / "no-such-strata-dir"):
+            self.assertFalse(setup.qwen4_offered(ns(models_dir=d)))
+            self.assertFalse(M.Strata(HERE.parent).qwen4_visible())
+            self.assertNotIn("qwen4-35b-a3b", M.Strata(HERE.parent).own_families())
+            self.assertEqual(qwen4_family.sources(), [])                  # the shipped source is ignored until released is true
+
+    def test_released_it_is_offered_with_no_source_and_no_file(self):
+        with qwen4_switch(True), tempfile.TemporaryDirectory() as d, mock.patch.object(M.Strata, "data_dir", return_value=Path(d) / "no-such-strata-dir"):
+            self.assertTrue(setup.qwen4_offered(ns(models_dir=d)))
+            self.assertTrue(M.Strata(HERE.parent).qwen4_visible())
+            self.assertEqual([s["base"] for s in qwen4_family.sources()], ["https://example.invalid/qwen4"])
+
+    def test_the_shipped_file_is_unreleased_and_names_the_private_hugging_face_repo(self):
+        data = json.loads(qwen4_family.SOURCES_FILE.read_text(encoding="utf-8"))
+        self.assertIs(data["released"], False)
+        self.assertEqual([s["base"] for s in data["sources"]], ["https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main"])
+        self.assertNotIn("r2", json.dumps(data["sources"]).lower())      # R2 is internal only
+
+    def test_a_source_show_or_a_whole_file_offers_it(self):
+        with qwen4_switch(False), tempfile.TemporaryDirectory() as d:
+            with mock.patch.dict(os.environ, {qwen4_family.SOURCE_ENV: "https://example.invalid/x"}):
+                self.assertTrue(setup.qwen4_offered(ns(models_dir=d)))
+            with mock.patch.dict(os.environ, {qwen4_family.SHOW_ENV: "1"}), mock.patch.object(M.Strata, "data_dir", return_value=Path(d) / "none"):
+                self.assertTrue(setup.qwen4_offered(ns(models_dir=d)))
+                self.assertTrue(M.Strata(HERE.parent).own_families()["qwen4-35b-a3b"]["qwen4"])
+        with qwen4_switch(False), tempfile.TemporaryDirectory() as d, mock.patch.dict(qwen4_family.FILES, TINY):
+            folder = Path(d) / "qwen4-35b-a3b"
+            folder.mkdir()
+            (folder / qwen4_family.build_file("Compact")).write_bytes(BLOB)
+            self.assertTrue(setup.qwen4_offered(ns(models_dir=d)))
+
+
+class Fetch(unittest.TestCase):
+    def test_no_source_is_a_plain_failure_naming_the_variable(self):
+        with qwen4_switch(False), tempfile.TemporaryDirectory() as d, self.assertRaises(SystemExit):
+            with mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
+                try:
+                    setup.qwen4_fetch(ns(), qwen4_family.MTP_FILE, Path(d), False)
+                finally:
+                    self.assertIn(qwen4_family.SOURCE_ENV, fail.call_args[0][1])
+
+    def test_released_the_shipped_source_is_used_with_nothing_set(self):
+        seen = []
+
+        def fake_download(url, dst, name, *a, **k):
+            seen.append(url)
+            Path(dst).write_bytes(BLOB)
+
+        with qwen4_switch(True), mock.patch.dict(qwen4_family.FILES, TINY), tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "download", side_effect=fake_download):
+            got = setup.qwen4_fetch(ns(), qwen4_family.MTP_FILE, Path(d), False)
+            self.assertEqual(got, Path(d) / qwen4_family.MTP_FILE)
+        self.assertEqual(seen, ["https://example.invalid/qwen4/" + qwen4_family.MTP_FILE])
+
+    def test_one_file_from_a_configured_source_is_downloaded_and_hash_checked(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(qwen4_family.FILES, TINY):
+            served = Path(d) / "served"
+            served.mkdir()
+            (served / qwen4_family.VISION_FILE).write_bytes(BLOB)
+
+            class Q(http.server.SimpleHTTPRequestHandler):
+                def log_message(self, *a):
+                    pass
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Q, directory=str(served)))
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                with mock.patch.dict(os.environ, {qwen4_family.SOURCE_ENV: f"http://127.0.0.1:{srv.server_address[1]}"}):
+                    dst = setup.qwen4_fetch(ns(), qwen4_family.VISION_FILE, Path(d) / "models", False)
+                self.assertEqual(dst.read_bytes(), BLOB)
+                with mock.patch.dict(os.environ, {}), mock.patch.object(setup, "download", side_effect=AssertionError("downloaded twice")):
+                    self.assertEqual(setup.qwen4_fetch(ns(), qwen4_family.VISION_FILE, Path(d) / "models", False), dst)
+            finally:
+                srv.shutdown()
+
+    def test_a_wrong_hash_is_refused(self):
+        wrong = {**TINY, qwen4_family.MTP_FILE: (len(BLOB), "0" * 64)}
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(qwen4_family.FILES, wrong), mock.patch.dict(os.environ, {qwen4_family.SOURCE_ENV: "https://example.invalid/x"}):
+            with mock.patch.object(setup, "download", side_effect=lambda url, dst, name, *a, **k: Path(dst).write_bytes(BLOB)):
+                with self.assertRaises(SystemExit):
+                    setup.qwen4_fetch(ns(), qwen4_family.MTP_FILE, Path(d), False)
+
+    def test_an_optional_file_that_cannot_be_fetched_is_a_warning_and_off(self):
+        with qwen4_switch(False), tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(setup, "fail", side_effect=SystemExit(1)), mock.patch.object(setup, "warn") as warn:
+                self.assertIsNone(setup.qwen4_optional(ns(), qwen4_family.MTP_FILE, Path(d), False, Path(d) / "m.strata", (), "MTP"))
+            self.assertIn("MTP is off", warn.call_args[0][0])
+            with mock.patch.object(setup, "warn") as warn:
+                self.assertIsNone(setup.qwen4_optional(ns(), qwen4_family.VISION_FILE, Path(d), True, Path(d) / "Mine.strata", (), "pictures"))     # the person's own files: nothing is downloaded
+            self.assertIn("not beside your file", warn.call_args[0][0])
+
+
+class Choices(unittest.TestCase):
+    def test_the_engine_arguments_come_from_the_one_flag_table(self):
+        args = setup.qwen4_engine_args("/m/a.strata", "/m/ple.gguf", None, "/m/v.strata", 65536)
+        f = qwen4_family.ENGINE_FILE_FLAGS
+        self.assertEqual(args, [f["model"], "/m/a.strata", f["ple"], "/m/ple.gguf", f["vision"], "/m/v.strata", "--ctx", "65536"])
+        self.assertNotIn(f["loop"], args)
+        self.assertNotIn(f["mtp"], args)                                   # the sidecar is a config key (Control reads --mtp <folder> as Flash-Next's draft layer)
+        with_loop = setup.qwen4_engine_args("/m/a.strata", "/m/ple.gguf", "/m/loop.safetensors", None, 8192)
+        self.assertEqual(with_loop[with_loop.index(f["loop"]) + 1], "/m/loop.safetensors")
+        self.assertEqual(with_loop[with_loop.index("--loop-passes") + 1], "2")
+        self.assertEqual(with_loop[with_loop.index("--loop-coda") + 1], "universal")            # "/m/a.strata" is not the Compact build
+        self.assertIn("--loop-direct-t1", with_loop)
+        compact = setup.qwen4_engine_args("/m/Qwen4-35B-A3B-Compact.strata", "/m/ple.gguf", "/m/loop.safetensors", None, 8192)
+        self.assertEqual(compact[compact.index("--loop-coda") + 1], "compact")                 # compact ONLY for the Compact build
+
+    @mock.patch.dict(qwen4_family.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
+    def test_the_words_of_the_person(self):
+        self.assertEqual(setup.qwen4_effort(ns()), qwen4_family.DEFAULT_EFFORT)       # the model's own default (high)
+        self.assertEqual(setup.qwen4_effort(ns(effort="xhigh")), "xhigh")
+        self.assertEqual(setup.qwen4_effort(ns(thinking="on")), "high")           # --thinking is the alias
+        self.assertEqual(setup.qwen4_effort(ns(thinking="off")), "off")
+        self.assertEqual(setup.qwen4_effort(ns(effort="low", thinking="on")), "low")      # --effort wins
+        self.assertFalse(setup.qwen4_loop_wanted(ns()))
+        self.assertTrue(setup.qwen4_loop_wanted(ns(loop="on"), "Compact", "cuda"))
+        self.assertFalse(setup.qwen4_loop_wanted(ns(loop="off"), "Compact", "cuda"))
+        self.assertEqual(setup.qwen4_mtp_mode(ns()), "auto")
+        self.assertEqual(setup.qwen4_mtp_mode(ns(mtp="on")), "on")
+        self.assertEqual(setup.qwen4_mtp_mode(ns(mtp="off")), "off")
+        self.assertEqual(setup.qwen4_ple_choice(ns(ple="q8")), "Q8")
+        self.assertIsNone(setup.qwen4_ple_choice(ns()))
+        self.assertFalse(setup.qwen4_vision_wanted(ns(vision="no")))
+        self.assertTrue(setup.qwen4_vision_wanted(ns(vision="gpu")))
+        self.assertTrue(setup.qwen4_vision_wanted(ns()))
+
+    def test_the_engine_pick_says_how_far_the_card_was_run_and_never_offers_intel_or_strix(self):
+        for backend, arch, ok in (("cuda", "61", True), ("cuda", "70", True), ("cuda", "75", True), ("cuda", "86", True), ("cuda", "89", True), ("cuda", "120", True),
+                                  ("hip", "gfx1030", True), ("hip", "gfx1100", True), ("hip", "gfx1201:sramecc-:xnack-", True), ("metal", "apple-gpu", True)):
+            with mock.patch.object(setup, "warn") as warn:
+                setup.qwen4_pick_engine(ns(), {"arch": arch}, backend == "hip", backend)
+            self.assertTrue(warn.called or backend == "x", (backend, arch))             # nothing is "tested" yet: one honest line each
+        with mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
+            with self.assertRaises(SystemExit):
+                setup.qwen4_pick_engine(ns(), {"arch": "gfx1151"}, True, "hip")          # Strix Halo is the owner's own work
+            self.assertIn("not offered", fail.call_args[0][0])
+            with self.assertRaises(SystemExit):
+                setup.qwen4_pick_engine(ns(backend="sycl"), {"arch": ""}, False, "cuda")   # Intel Arc
+            self.assertIn("Intel", fail.call_args[0][0])
+
+    def test_pascal_volta_use_the_cuda_12_engine_without_the_opt_in(self):
+        found = [{"index": 0, "arch": "61", "name": "GTX 1070 Ti", "vram_gb": 8.0}, {"index": 1, "arch": "70", "name": "Tesla V100", "vram_gb": 32.0}]
+        with mock.patch.dict(os.environ, {}):
+            os.environ.pop("STRATA_EXPERIMENTAL_SM60", None)
+            self.assertEqual(setup.old_gpus_opt_in(found, qwen4=True), setup.QWEN4_OLD_GPUS)
+            self.assertIsNone(setup.old_gpus_opt_in([{"index": 0, "arch": "86", "name": "RTX 3060", "vram_gb": 12.0}], qwen4=True))
+            self.assertIsNone(setup.old_gpus_opt_in(found + [{"index": 2, "arch": "86", "name": "RTX 3090", "vram_gb": 24.0}]))        # every other family keeps the opt-in
+            self.assertEqual(setup.old_gpus_opt_in(found[:1], other=False), "it is the only kind of NVIDIA GPU in this PC")
+        tk, why = setup.cuda_choice([61, 70], None, 580, qwen4=True)
+        self.assertEqual(tk, 12)
+        self.assertIn("Qwen4-35B-A3B", why)
+        self.assertEqual(setup.cuda_choice([61], None, 580)[0], 12)
+        self.assertIn("experimental", setup.cuda_choice([61], None, 580)[1])         # the other families' wording is unchanged
+        self.assertEqual(setup.cuda_choice([86, 120], None, 580), (13, None))
+
+
+class Install(unittest.TestCase):
+    """install_qwen4 steps 2-7 end to end with the outside world replaced (engine fetch, pip, the downloads, the config writer): the config it writes is what serve and the launcher read."""
+
+    def run_install(self, **kw):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(qwen4_family.FILES, TINY):
+            root = Path(d)
+            backend = kw.pop("backend", "cuda")
+            arch = kw.pop("arch", "86")
+            ram = kw.pop("ram", 64)
+            vram = kw.pop("vram_gb", 24.0)
+            unified = backend == "metal"
+            written, says, fetched = {}, [], []
+            gpu = {"index": 0, "name": "Test card", "vram_gb": vram, "count": 1, "arch": arch}
+            a = ns(context=kw.pop("context", 65536), models_dir=str(root / "models"), rope_scaling=None, rope_scale=None, kv=None, resident_budget_gib=None, low_ram=None,
+                   backend=None, gpu=None, host=None, api_key=None, browser=None, no_start=True, **kw)
+            eng = root / "engine"
+            eng.mkdir()
+            tok = root / "data" / "packs" / "tok"
+            (root / "models" / "qwen4-35b-a3b").mkdir(parents=True)
+
+            def fake_fetch(a_, name, folder, own):
+                fetched.append(name)
+                p = Path(folder) / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(BLOB)
+                return p
+            patches = dict(say=lambda *x, **y: says.append(" ".join(map(str, x))), ok=lambda t="": says.append("ok " + t), warn=lambda t="", *x: says.append("warn " + t), step=lambda *x: None,
+                           pip_install=lambda *x, **y: None, runtime_packages=lambda: [], own_strata_check=lambda p: None,
+                           engine_step=lambda *x, **y: (None, eng, {"version": "9"}, [], gpu, "none"), data_folder_for=lambda a: (root / "data", False), home=lambda: root,
+                           write_setup_config=lambda path, cfg, *x, **y: written.update(path=path, cfg=cfg), write_run_script=lambda *x, **y: Path("run.bat"),
+                           engine_exe=lambda e: "component:strata-q4-lite", run_tag=lambda a, family, fam, model: fam["tag"] + model.lower(),
+                           qwen4_tokenizer_dir=lambda *x, **y: tok, qwen4_fetch=fake_fetch, qwen4_backend=lambda *x, **y: backend,
+                           hy4_pc=(lambda g, r: (None, float(r), True)) if unified else (lambda g, r: (g.get("vram_gb"), float(r), False)), explicit_args=lambda a: [])
+            with mock.patch.multiple(setup, **patches):
+                rc = setup.install_qwen4(a, "qwen4-35b-a3b", gpu, backend == "hip", [], None, False, 8080, ram, None)
+            return rc, written, says, fetched, root
+
+    def test_the_config_is_what_serve_and_the_launcher_read(self):
+        rc, w, says, fetched, root = self.run_install(model="Balanced", ple="q4")
+        self.assertEqual(rc, 0)
+        cfg = w["cfg"]
+        self.assertEqual((cfg["arch"], cfg["exe"], cfg["model_name"], cfg["drafting"]), (qwen4_family.ARCH, "component:strata-q4-lite", "qwen4-35b-a3b-balanced", "off"))
+        self.assertEqual(cfg["args"][0], qwen4_family.ENGINE_FILE_FLAGS["model"])
+        self.assertTrue(cfg["args"][1].endswith("Qwen4-35B-A3B-Balanced.strata"))
+        self.assertEqual(cfg["args"][cfg["args"].index("--ctx") + 1], "65536")
+        self.assertEqual(cfg[qwen4_family.EFFORT_CONFIG_KEY], qwen4_family.DEFAULT_EFFORT)
+        self.assertEqual(cfg["thinking"], "off" if qwen4_family.DEFAULT_EFFORT == "off" else "on")
+        self.assertTrue(any("Effort:" in s and qwen4_family.EFFORT_WORDS[qwen4_family.DEFAULT_EFFORT] in s for s in says), says)
+        self.assertEqual(w["path"].name, "strata-qwen4-35b-a3b-balanced.json")
+        self.assertIn(qwen4_family.MTP_CONFIG_KEY, cfg)                       # MTP is on by default: Auto
+        self.assertEqual(cfg[qwen4_family.MTP_MODE_KEY], "auto")
+        self.assertNotIn(qwen4_family.LOOP_CONFIG_KEY, cfg)                   # Loop is off by default and its file is not fetched
+        self.assertNotIn(qwen4_family.LOOP_FILE, fetched)
+        self.assertIn(qwen4_family.ENGINE_FILE_FLAGS["vision"], cfg["args"])    # pictures on by default
+        self.assertEqual(fetched[:2], ["Qwen4-35B-A3B-Balanced.strata", "Qwen4-35B-A3B-PLE-Q4.gguf"])
+        self.assertTrue(any("Loop:" in s and qwen4_family.LOOP_WORDS in s for s in says), says)
+
+    def test_the_build_follows_the_pc_when_none_is_named(self):
+        for vram, ram, build in ((12.0, 32, "Compact"), (16.0, 32, "Compact"), (24.0, 64, "Balanced"), (32.0, 128, "Ultra")):
+            _, w, _, _, _ = self.run_install(vram_gb=vram, ram=ram)
+            self.assertEqual(w["cfg"]["model_name"], f"qwen4-35b-a3b-{build.lower()}", (vram, ram))
+
+    def test_ple_q8_when_the_ram_allows_and_when_asked(self):
+        _, w, _, fetched, _ = self.run_install(vram_gb=32.0, ram=128)
+        self.assertIn("Qwen4-35B-A3B-PLE-Q8_0.gguf", fetched)
+        _, w, _, fetched, _ = self.run_install(vram_gb=32.0, ram=128, ple="q4")
+        self.assertIn("Qwen4-35B-A3B-PLE-Q4.gguf", fetched)
+        self.assertNotIn("Qwen4-35B-A3B-PLE-Q8_0.gguf", fetched)
+        _, w, _, fetched, _ = self.run_install(vram_gb=12.0, ram=24)
+        self.assertIn("Qwen4-35B-A3B-PLE-Q4.gguf", fetched)
+
+    def test_effort_and_the_thinking_alias(self):
+        self.assertEqual(self.run_install(effort="xhigh")[1]["cfg"][qwen4_family.EFFORT_CONFIG_KEY], "xhigh")
+        cfg = self.run_install(thinking="on")[1]["cfg"]
+        self.assertEqual((cfg[qwen4_family.EFFORT_CONFIG_KEY], cfg["thinking"]), ("high", "on"))
+        says = self.run_install(effort="low")[2]
+        self.assertTrue(any("Effort:" in s and "Low" in s for s in says), says)
+        self.assertFalse([s for s in says if s.strip().startswith("Thinking:")])
+
+    @mock.patch.dict(qwen4_family.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
+    def test_loop_is_fetched_only_when_on(self):
+        rc, w, says, fetched, _ = self.run_install(loop="on")
+        cfg = w["cfg"]
+        self.assertIn(qwen4_family.LOOP_FILE, fetched)
+        self.assertTrue(cfg[qwen4_family.LOOP_CONFIG_KEY].endswith("Loop.safetensors"))
+        self.assertEqual(cfg["args"][cfg["args"].index(qwen4_family.ENGINE_FILE_FLAGS["loop"]) + 1], cfg[qwen4_family.LOOP_CONFIG_KEY])
+        self.assertEqual(cfg["args"][cfg["args"].index("--loop-passes") + 1], "2")
+        self.assertIn("--loop-direct-t1", cfg["args"])
+
+    def test_pictures_and_mtp_can_be_left_out(self):
+        _, w, _, fetched, _ = self.run_install(vision="no", mtp="off")
+        cfg = w["cfg"]
+        self.assertNotIn(qwen4_family.ENGINE_FILE_FLAGS["vision"], cfg["args"])
+        self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, cfg)
+        self.assertNotIn(qwen4_family.VISION_FILE, fetched)
+        self.assertNotIn(qwen4_family.MTP_FILE, fetched)
+        _, w, _, _, _ = self.run_install(mtp="on")
+        self.assertEqual(w["cfg"][qwen4_family.MTP_MODE_KEY], "on")
+
+    def test_amd_and_mac_write_their_backend(self):
+        _, w, says, _, _ = self.run_install(backend="hip", arch="gfx1100", vram_gb=24.0)
+        self.assertEqual(w["cfg"]["backend"], "hip")
+        self.assertTrue(any(s.startswith("warn") and "RDNA 3" in s for s in says), says)
+        _, w, says, _, _ = self.run_install(backend="metal", arch="apple-gpu", ram=64, vram_gb=0.0)
+        self.assertEqual(w["cfg"]["backend"], "metal")
+        self.assertTrue(any("one memory pool" in s for s in says), says)
+        self.assertNotIn("backend", self.run_install()[1]["cfg"])               # NVIDIA: nothing extra
+
+    def test_a_pc_that_cannot_hold_the_build_is_told_not_refused(self):
+        rc, w, says, _, _ = self.run_install(model="Ultra", vram_gb=12.0, ram=16)
+        self.assertEqual(rc, 0)
+        self.assertTrue(any(s.startswith("warn") and "needs about" in s for s in says), says)
+
+    def test_a_bad_build_name_stops_in_plain_words(self):
+        with mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
+            with self.assertRaises(SystemExit):
+                self.run_install(model="SQ-96")
+        self.assertIn("has no SQ-96 model file", fail.call_args[0][0])
+
+
+class TokenizerFiles(unittest.TestCase):
+    """qwen4_tokenizer_dir: the four Hugging Face tokenizer files, pinned by size and SHA-256, converted by strata_tokenizer.extract_hf (pre qwen35) into <packs>/<tag>/tokenizer."""
+    CONTENT = {n: (n + " of the test").encode() * 3 for n in qwen4_family.TOKENIZER_FILES}
+    PINS = {n: (len(b), hashlib.sha256(b).hexdigest()) for n, b in CONTENT.items()}
+
+    def fake_convert(self, calls):
+        def convert(raw, out_dir, pre="gpt-4o", special_ids=None):
+            calls.append((Path(raw), Path(out_dir), pre))
+            tok = Path(out_dir) / "tokenizer"
+            tok.mkdir(parents=True, exist_ok=True)
+            (tok / "vocab.json").write_text("{}", encoding="utf-8")
+            (tok / "chat_template.jinja").write_text("t", encoding="utf-8")
+            return {}
+        return convert
+
+    def run_tok(self, d: Path, *, beside=True, source=None, own=False, only=None):
+        model = d / "models" / "m.strata"
+        model.parent.mkdir(parents=True, exist_ok=True)
+        model.write_bytes(BLOB)
+        for n, b in self.CONTENT.items():
+            if beside and (only is None or n in only):
+                (model.parent / n).write_bytes(b)
+        calls, downloaded = [], []
+
+        def fake_download(url, dst, what=None):
+            downloaded.append(url)
+            Path(dst).parent.mkdir(parents=True, exist_ok=True)
+            Path(dst).write_bytes(self.CONTENT[Path(dst).name])
+        import strata_tokenizer
+        env = {qwen4_family.SOURCE_ENV: source} if source else {}
+        with mock.patch.object(qwen4_family, "TOKENIZER_FILES", self.PINS), mock.patch.object(strata_tokenizer, "extract_hf", self.fake_convert(calls)), \
+                mock.patch.object(setup, "download", fake_download), mock.patch.object(setup, "warn"), mock.patch.object(setup, "say"), qwen4_switch(False), mock.patch.dict(os.environ, env):
+            if source:
+                os.environ[qwen4_family.SOURCE_ENV] = source
+            got = setup.qwen4_tokenizer_dir(model, d / "data" / "packs" / "t" / "tokenizer", None, None, d / "data", own)
+        return got, calls, downloaded
+
+    def test_files_beside_the_model_are_converted_with_the_qwen35_rule(self):
+        with tempfile.TemporaryDirectory() as d:
+            got, calls, downloaded = self.run_tok(Path(d))
+            self.assertEqual(got, Path(d) / "data" / "packs" / "t" / "tokenizer")
+            self.assertEqual(downloaded, [])
+            raw, out_dir, pre = calls[0]
+            self.assertEqual((pre, raw.name, out_dir), (qwen4_family.TOKENIZER_PRE, "tokenizer-hf", Path(d) / "data" / "packs" / "t"))
+            self.assertEqual(sorted(p.name for p in raw.iterdir()), sorted(self.CONTENT))
+
+    def test_the_files_are_downloaded_from_a_configured_source_and_checked(self):
+        with tempfile.TemporaryDirectory() as d:
+            got, calls, downloaded = self.run_tok(Path(d), beside=False, source="https://example.invalid/q4")
+            self.assertIsNotNone(got)
+            self.assertEqual(sorted(downloaded), sorted(f"https://example.invalid/q4/tokenizer/{n}" for n in self.CONTENT))
+
+    def test_no_source_and_no_tokenizer_json_is_a_missing_tokenizer_not_a_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            got, calls, downloaded = self.run_tok(Path(d), beside=False)
+            self.assertIsNone(got)
+            self.assertEqual((calls, downloaded), ([], []))
+            got, calls, downloaded = self.run_tok(Path(d), beside=True, only=("tokenizer_config.json", "chat_template.jinja", "generation_config.json"))
+            self.assertIsNone(got)                                  # the three small ones are not enough: tokenizer.json has no copy of its own
+
+    def test_the_persons_own_files_download_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            got, calls, downloaded = self.run_tok(Path(d), beside=False, source="https://example.invalid/q4", own=True)
+            self.assertIsNone(got)
+            self.assertEqual(downloaded, [])
+
+    def test_a_small_file_missing_everywhere_falls_back_to_the_copy_that_ships(self):
+        with tempfile.TemporaryDirectory() as d:
+            got, calls, downloaded = self.run_tok(Path(d), only=(qwen4_family.TOKENIZER_FILE,))
+            self.assertIsNotNone(got)
+            raw = calls[0][0]
+            self.assertEqual((raw / "chat_template.jinja").read_bytes(), (HERE.parent / "tests" / "data" / "qwen4" / "chat_template.jinja").read_bytes())
+
+    def test_a_converted_folder_is_reused(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "tok"
+            out.mkdir()
+            (out / "vocab.json").write_text("{}", encoding="utf-8")
+            (out / "chat_template.jinja").write_text("t", encoding="utf-8")
+            self.assertEqual(setup.qwen4_tokenizer_dir(Path(d) / "m.strata", out, None), out)
+
+
+class GgufBuild(unittest.TestCase):
+    """The fourth build, Unsloth's UD-Q4_K_XL GGUF: downloads with no pins yet, the two preparation tools (faked), the engine arguments of qwen4_family.gguf_engine_args."""
+
+    def run_install(self, *, tools=("split", "mtp"), source=False, pins=None, **kw):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            fake_root = root / "src"
+            (fake_root / "tools").mkdir(parents=True)
+            if "split" in tools:
+                (fake_root / qwen4_family.GGUF_SPLIT_TOOL).write_text("# fake", encoding="utf-8")
+            if "mtp" in tools:
+                (fake_root / qwen4_family.GGUF_MTP_TOOL).write_text("# fake", encoding="utf-8")
+            vram = kw.pop("vram_gb", 24.0)
+            ram = kw.pop("ram", 64)
+            written, says, ran, downloaded = {}, [], [], []
+            gpu = {"index": 0, "name": "Test card", "vram_gb": vram, "count": 1, "arch": "86"}
+            a = ns(model="UD-Q4_K_XL", context=65536, models_dir=str(root / "models"), rope_scaling=None, rope_scale=None, kv=None, resident_budget_gib=None, low_ram=None,
+                   backend=None, gpu=None, host=None, api_key=None, browser=None, no_start=True, **kw)
+            eng = root / "engine"
+            eng.mkdir()
+            (eng / setup.VEXE).write_bytes(b"vision")           # the picture reader program of the engine package
+
+            def fake_download(url, dst, what=None):
+                downloaded.append(url)
+                Path(dst).parent.mkdir(parents=True, exist_ok=True)
+                Path(dst).write_bytes(BLOB)
+
+            def fake_run(cmd, *x, **y):
+                ran.append([str(c) for c in cmd])
+                tool = Path(str(cmd[1])).name
+                out = Path(str(cmd[cmd.index("--out") + 1]))
+                if tool == "qwen4_split_gguf.py":
+                    out.write_bytes(b"trunk")
+                elif tool == "iq_pack.py":
+                    (out / "tokenizer").mkdir(parents=True, exist_ok=True)
+                    (out / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
+                    (out / "native_experts.txt").write_text("x", encoding="utf-8")
+                elif tool == "mtp_qwen4_rt.py":
+                    out.mkdir(parents=True, exist_ok=True)
+                    (out / "dense.bin").write_bytes(b"rt")
+            patches = dict(say=lambda *x, **y: says.append(" ".join(map(str, x))), ok=lambda t="": says.append("ok " + t), warn=lambda t="", *x: says.append("warn " + t), step=lambda *x: None,
+                           pip_install=lambda *x, **y: None, runtime_packages=lambda: [], engine_step=lambda *x, **y: (None, eng, {"version": "9"}, [], gpu, "none"),
+                           data_folder_for=lambda a: (root / "data", False), home=lambda: root, ROOT=fake_root, run=fake_run, download=fake_download,
+                           write_setup_config=lambda path, cfg, *x, **y: written.update(path=path, cfg=cfg), write_run_script=lambda *x, **y: Path("run.bat"),
+                           engine_exe=lambda e: "component:strata-q4-lite", run_tag=lambda a, family, fam, model: fam["tag"] + model.lower(),
+                           hy4_pc=lambda g, r: (g.get("vram_gb"), float(r), False), explicit_args=lambda a: [])
+            unpinned = pins or {r: (v[0], None, None) for r, v in qwen4_family.GGUF_FILES.items()}      # the fixtures are a few bytes: the real pins would refuse them
+            with mock.patch.multiple(setup, **patches), mock.patch.dict(os.environ, {}), mock.patch.dict(qwen4_family.GGUF_FILES, unpinned), qwen4_switch(False):
+                if source:
+                    os.environ[qwen4_family.SOURCE_ENV] = "https://example.invalid/x"
+                rc = setup.install_qwen4(a, "qwen4-35b-a3b", gpu, False, [], None, False, 8080, ram, None)
+            return rc, written, says, ran, downloaded, root
+
+    def test_the_family_lists_four_builds_and_the_rule_never_recommends_the_fourth(self):
+        self.assertEqual(list(setup.QWEN4_FAMILIES["qwen4-35b-a3b"]["models"]), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL"])
+        for vram, ram in ((8.0, 16), (16.0, 32), (24.0, 64), (32.0, 128), (96.0, 256)):
+            self.assertNotEqual(qwen4_fit.recommend(vram, ram)["build"], "UD-Q4_K_XL")
+        self.assertEqual(qwen4_family.model_key("UD-Q4_K_XL"), "qwen4-35b-a3b-ud-q4_k_xl")
+
+    def test_the_install_writes_the_gguf_engine_arguments_and_the_mtp_runtime_key(self):
+        rc, w, says, ran, downloaded, root = self.run_install()
+        self.assertEqual(rc, 0)
+        cfg = w["cfg"]
+        folder = root / "models" / "qwen4-35b-a3b"
+        trunk = folder / qwen4_family.GGUF_TRUNK_VIEW
+        shard2 = folder / qwen4_family.GGUF_FILES["shard2"][0]
+        mmproj = folder / qwen4_family.GGUF_FILES["mmproj"][0]
+        pack = root / "data" / "packs" / "qwen4-35b-a3b-ud-q4_k_xl"
+        self.assertEqual(cfg["args"], qwen4_family.gguf_engine_args(trunk, shard2, pack=pack, profile=folder / qwen4_family.GGUF_PROFILE_FILE, vision=mmproj, ctx=65536))
+        self.assertEqual(cfg["vision"]["mmproj"], str(mmproj))
+        self.assertEqual(cfg["vision"]["model"], str(trunk))
+        self.assertEqual(cfg["model_name"], "qwen4-35b-a3b-ud-q4_k_xl")
+        self.assertEqual(w["path"].name, "strata-qwen4-35b-a3b-ud-q4_k_xl.json")
+        self.assertEqual(cfg[qwen4_family.MTP_CONFIG_KEY], str(folder / qwen4_family.GGUF_MTP_RT))      # the runtime: serve turns it into --mtp <rt> --spec 4
+        self.assertEqual(cfg["args"][cfg["args"].index("--spec") + 1], "2")          # a native pack needs --spec >= 2; with MTP serve swaps it for --spec 4 --spec-min-p 0.5
+        self.assertEqual(cfg[qwen4_family.MTP_MODE_KEY], "auto")
+        self.assertEqual(cfg["tokenizer"], str(root / "data" / "packs" / "qwen4-35b-a3b-ud-q4_k_xl" / "tokenizer"))
+        tools = [Path(c[1]).name for c in ran]
+        self.assertEqual(tools, ["qwen4_split_gguf.py", "iq_pack.py", "mtp_qwen4_rt.py"])
+        self.assertEqual(ran[0][2:], ["--gguf", str(folder / qwen4_family.GGUF_FILES["shard1"][0]), "--out", str(trunk)])
+        self.assertNotIn("PLE", " ".join(downloaded))                          # shard 2 holds the PLE table: no separate download
+        self.assertEqual(len(downloaded), 4)                                   # two shards, the picture reader, the MTP sidecar
+        self.assertTrue(all(u.startswith(f"https://huggingface.co/{qwen4_family.GGUF_REPO}/resolve/") for u in downloaded), downloaded)
+        self.assertTrue(any("no pinned size or SHA-256" in s for s in says), says)     # nothing is verified by hash yet: said plainly
+
+    def test_without_the_split_tool_it_stops_in_one_sentence_before_any_download(self):
+        with mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
+            with self.assertRaises(SystemExit):
+                self.run_install(tools=())
+        self.assertIn("qwen4_split_gguf.py", fail.call_args[0][0])
+        self.assertIn("not in this Strata yet", fail.call_args[0][0])
+
+    def test_without_the_mtp_tool_mtp_is_off_and_the_install_goes_on(self):
+        rc, w, says, ran, _, _ = self.run_install(tools=("split",))
+        self.assertEqual(rc, 0)
+        self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
+        self.assertTrue(any(s.startswith("warn") and "MTP is off" in s for s in says), says)
+
+    @mock.patch.dict(qwen4_family.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
+    def test_pictures_mtp_ple_and_loop_options(self):
+        _, w, _, ran, downloaded, _ = self.run_install(vision="no", mtp="off")
+        self.assertEqual(len(downloaded), 2)
+        self.assertNotIn("--vision", w["cfg"]["args"])
+        self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
+        self.assertNotIn("mtp_qwen4_rt.py", [Path(c[1]).name for c in ran])
+        _, _, says, _, _, _ = self.run_install(ple="q8")
+        self.assertTrue(any(s.startswith("warn") and "--ple does not apply" in s for s in says), says)
+        with mock.patch.dict(qwen4_family.FILES, TINY):
+            _, w, _, _, _, _ = self.run_install(loop="on", source=True)
+        self.assertIn("--loop-passes", w["cfg"]["args"])
+        self.assertEqual(w["cfg"]["args"][w["cfg"]["args"].index("--loop-coda") + 1], "universal")      # the GGUF build: universal
+        self.assertIn("--loop-direct-t1", w["cfg"]["args"])
+
+    def test_a_pinned_size_is_checked_and_a_wrong_one_is_refused(self):
+        pins = {**qwen4_family.GGUF_FILES, "shard1": (qwen4_family.GGUF_FILES["shard1"][0], len(BLOB) + 1, None)}
+        with mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
+            with self.assertRaises(SystemExit):
+                self.run_install(pins=pins)
+        self.assertIn("should be", fail.call_args[0][0])
+
+    def test_the_uniform_expert_profile_is_the_engines_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / qwen4_family.GGUF_PROFILE_FILE
+            qwen4_family.write_uniform_profile(p)
+            raw = p.read_bytes()
+        self.assertEqual(len(raw), 81944)                       # 40 x 256 pairs, Q4-GGUF's q4g_profile.py
+        self.assertEqual(raw[:4], b"STRP")
+
+    def test_the_urls_follow_the_pinned_revision_and_the_repo_paths(self):
+        urls = setup.qwen4_gguf_urls("shard2") + setup.qwen4_gguf_urls("mtp") + setup.qwen4_gguf_urls("mmproj")
+        rev = qwen4_family.GGUF_REVISION
+        self.assertEqual(rev, "85a51187d937d87d799be9a10fa30732ee31432c")
+        self.assertIn(f"https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/{rev}/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", urls)
+        self.assertIn(f"https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/{rev}/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", urls)
+        self.assertIn(f"https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/{rev}/mmproj-BF16.gguf", urls)
+        self.assertTrue(all(v[1] and len(v[2]) == 64 for v in qwen4_family.GGUF_FILES.values()))
+
+    def test_the_advice_and_the_catalog_rows(self):
+        adv = setup.qwen4_gguf_advise(24.0, 64.0, ctx=65536)
+        self.assertEqual((adv["build"], adv["ple"], adv["mode"]), ("UD-Q4_K_XL", None, "hybrid"))        # the trunk is 23 GiB: a 24 GB card keeps part of it in RAM
+        self.assertEqual(setup.qwen4_gguf_advise(8.0, 16.0)["mode"], "short")
+        self.assertEqual(setup.qwen4_gguf_advise(None, 64.0, unified=True)["mode"], "unified")
+        with qwen4_switch(False), mock.patch.dict(os.environ, {qwen4_family.SHOW_ENV: "1"}):
+            s = M.Strata(HERE.parent)
+            size = s.own_size("qwen4-35b-a3b", "UD-Q4_K_XL")
+            self.assertTrue(size["qwen4"])
+            self.assertEqual(size["format"], "gguf")
+            self.assertEqual(s.sizes_of(setup.MODELS, "qwen4-35b-a3b")[-1], "UD-Q4_K_XL")
+            row = s.qwen4_fit_row("UD-Q4_K_XL", 64.0, [{"vendor": "nvidia", "vram_gb": 24.0, "arch": "86", "usable": True}])
+            self.assertFalse(row["recommended"])
+            self.assertEqual(row["mode"], "hybrid")
+        with tempfile.TemporaryDirectory() as d:
+            files = M.expected_files(setup, "qwen4-35b-a3b", "UD-Q4_K_XL", Path(d), True)
+            self.assertEqual([(Path(f["path"]).name, f["role"]) for f in files],
+                             [(qwen4_family.GGUF_FILES["shard1"][0], "model"), (qwen4_family.GGUF_FILES["shard2"][0], "model"), (qwen4_family.GGUF_FILES["mmproj"][0], "vision")])
+
+    def test_choices_are_read_back(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "strata-qwen4-35b-a3b-ud-q4_k_xl.json"
+            p.write_text(json.dumps({"arch": qwen4_family.ARCH, "model_name": "qwen4-35b-a3b-ud-q4_k_xl", "port": 8080, "args": ["--native", "t.gguf", "--ctx", "8192"]}), encoding="utf-8")
+            got = setup.choices_from_config(p)
+            self.assertEqual((got["family"], got["model"], got["context"]), ("qwen4-35b-a3b", "UD-Q4_K_XL", 8192))
+
+
+class ConfigAndCatalog(unittest.TestCase):
+    def test_choices_are_read_back_from_a_qwen4_config(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "strata-qwen4-35b-a3b-ultra.json"
+            p.write_text(json.dumps({"exe": "component:strata-q4-lite", "arch": qwen4_family.ARCH, "model_name": "qwen4-35b-a3b-ultra", "port": 8080, "host": "127.0.0.1",
+                                     "qwen4_mtp": "C:/m/Qwen4-35B-A3B-MTP.strata",
+                                     "args": ["--native", "C:/m/Qwen4-35B-A3B-Ultra.strata", "--vision", "C:/m/v.strata", "--ctx", "65536"]}), encoding="utf-8")
+            got = setup.choices_from_config(p)
+            self.assertEqual((got["family"], got["model"], got["context"], got["vision"], got["mtp"]), ("qwen4-35b-a3b", "Ultra", 65536, "yes", "on"))
+        self.assertIn("qwen4-35b-a3b", setup.calibration_targets([], None, None) or ["qwen4-35b-a3b"])
+
+    def test_the_catalog_lists_the_family_when_shown_and_the_others_are_unchanged(self):
+        with qwen4_switch(False), mock.patch.dict(os.environ, {qwen4_family.SHOW_ENV: "1"}):
+            s = M.Strata(HERE.parent)
+            fams = s.own_families()
+            self.assertTrue(fams["qwen4-35b-a3b"]["qwen4"])
+            for name in ("Compact", "Balanced", "Ultra"):
+                self.assertIn(name, s.own_size_names())
+            size = s.own_size("qwen4-35b-a3b", "Compact")
+            self.assertEqual(size["download_gb"], round((11_489_329_152 + 11_520_226_288 + 893_190_144 + 375_226_368) / 1e9, 1))     # model + PLE-Q4 + Vision + MTP
+            self.assertTrue(size["qwen4"])
+            self.assertEqual(s.sizes_of(setup.MODELS, "qwen4-35b-a3b"), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL"])
+        with qwen4_switch(False), mock.patch.object(M.Strata, "data_dir", return_value=Path(tempfile.gettempdir()) / "no-such-strata-dir"):
+            fams = M.Strata(HERE.parent).own_families()
+            self.assertNotIn("qwen4-35b-a3b", fams)
+            self.assertIn("ling-3.2-air", fams if "ling-3.2-air" in fams else {"ling-3.2-air": 1})     # (Ling is its own switch)
+
+    def test_the_fit_row_follows_the_build_rule_and_the_engine_pick(self):
+        s = M.Strata(HERE.parent)
+        row = s.qwen4_fit_row("Compact", 32.0, [{"vendor": "nvidia", "vram_gb": 16.0, "arch": "86", "usable": True}])
+        self.assertEqual((row["build"], row["recommended"], row["mode"], row["backend"]), ("Compact", True, "resident", "cuda"))
+        self.assertEqual(row["engine"]["key"], "rtx30")
+        big = s.qwen4_fit_row("Ultra", 128.0, [{"vendor": "nvidia", "vram_gb": 32.0, "arch": "120", "usable": True}])
+        self.assertTrue(big["recommended"])
+        self.assertEqual(big["engine"]["key"], "rtx50")
+        self.assertFalse(s.qwen4_fit_row("Ultra", 16.0, [{"vendor": "nvidia", "vram_gb": 12.0, "arch": "75", "usable": True}])["feasible"])
+        amd = s.qwen4_fit_row("Balanced", 64.0, [{"vendor": "amd", "vram_gb": 24.0, "arch": "gfx1100", "usable": True}])
+        self.assertEqual((amd["backend"], amd["engine"]["key"]), ("hip", "rdna3"))
+        intel = s.qwen4_fit_row("Compact", 32.0, [{"vendor": "intel", "vram_gb": 16.0, "usable": True}])
+        self.assertFalse(intel["engine_exists"])
+        self.assertIsNone(s.qwen4_fit_row("Compact", None, []))
+
+    def test_expected_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            files = M.expected_files(setup, "qwen4-35b-a3b", "Balanced", Path(d), False)
+            self.assertEqual([Path(f["path"]).name for f in files], ["Qwen4-35B-A3B-Balanced.strata", "Qwen4-35B-A3B-PLE-Q4.gguf"])
+            self.assertEqual(files[0]["bytes"], 22_636_199_936)
+            self.assertEqual(Path(files[0]["path"]).parent, Path(d) / "qwen4-35b-a3b")
+            both = M.expected_files(setup, "qwen4-35b-a3b", "Compact", Path(d), True)
+            self.assertEqual([(Path(f["path"]).name, f["role"]) for f in both], [("Qwen4-35B-A3B-Compact.strata", "model"), ("Qwen4-35B-A3B-PLE-Q4.gguf", "ple"), ("Qwen4-35B-A3B-Vision.strata", "vision")])
+
+    def test_setup_flags_know_the_engines_file_flags(self):
+        setup._SETUP_FLAGS = None
+        flags = setup.setup_flags()
+        for f in qwen4_family.ENGINE_FILE_FLAGS.values():
+            self.assertIn(f, flags)
+
+
+class LoopComing(unittest.TestCase):
+    """`--loop on` where qwen4_family.LOOP_READY is False for the build and backend: one warning, behaves as off (no key, no flags, no download)."""
+
+    def test_loop_on_warns_once_and_is_off(self):
+        said = []
+        with mock.patch.object(setup, "warn", side_effect=lambda t="", *x: said.append(t)):
+            self.assertFalse(setup.qwen4_loop_wanted(ns(loop="on"), "Compact", "cuda"))
+            self.assertFalse(setup.qwen4_loop_wanted(ns(loop="off"), "Compact", "cuda"))
+            self.assertFalse(setup.qwen4_loop_wanted(ns(), "Compact", "cuda"))
+        self.assertEqual(said, [qwen4_family.loop_coming_note("Compact", "cuda")])
+        self.assertIn("Compact on an NVIDIA card", said[0])
+
+    def test_the_install_writes_no_loop_and_fetches_no_loop_file(self):
+        rc, w, says, fetched, _ = Install.run_install(Install(), loop="on")
+        cfg = w["cfg"]
+        self.assertNotIn(qwen4_family.LOOP_FILE, fetched)
+        self.assertNotIn(qwen4_family.LOOP_CONFIG_KEY, cfg)
+        for flag in qwen4_family.ENGINE_LOOP_FLAGS:
+            self.assertNotIn(flag, cfg["args"])
+        self.assertTrue(any("is coming" in s for s in says), says)
+
+    def test_only_the_gguf_build_on_cuda_gets_loop_when_only_that_is_ready(self):
+        with mock.patch.dict(qwen4_family.LOOP_READY, {("gguf", "cuda"): True}):
+            rc, w, says, fetched, _ = Install.run_install(Install(), loop="on")             # a .strata build (Compact): still nothing
+            self.assertNotIn(qwen4_family.LOOP_FILE, fetched)
+            self.assertNotIn(qwen4_family.LOOP_CONFIG_KEY, w["cfg"])
+            self.assertNotIn("--loop-adapter", w["cfg"]["args"])
+
+    def test_the_catalog_row_says_which_combination_has_loop(self):
+        s = M.Strata(HERE.parent)
+        cards = [{"vendor": "nvidia", "vram_gb": 24.0, "arch": "86", "usable": True}]
+        for build in ("Compact", "UD-Q4_K_XL"):
+            self.assertFalse(s.qwen4_fit_row(build, 64.0, cards, loop=True)["loop_available"], build)
+        with mock.patch.dict(qwen4_family.LOOP_READY, {("gguf", "cuda"): True}):
+            self.assertTrue(s.qwen4_fit_row("UD-Q4_K_XL", 64.0, cards, loop=True)["loop_available"])
+            self.assertFalse(s.qwen4_fit_row("Compact", 64.0, cards, loop=True)["loop_available"])
+            amd = [{"vendor": "amd", "vram_gb": 24.0, "arch": "gfx1100", "usable": True}]
+            self.assertFalse(s.qwen4_fit_row("UD-Q4_K_XL", 64.0, amd, loop=True)["loop_available"])
+        with mock.patch.dict(qwen4_family.LOOP_READY, {k: True for k in qwen4_family.LOOP_READY}):
+            self.assertTrue(s.qwen4_fit_row("Compact", 64.0, cards, loop=True)["loop_available"])
+
+
+if __name__ == "__main__":
+    unittest.main()

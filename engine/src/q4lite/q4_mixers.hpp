@@ -29,6 +29,8 @@ public:
     virtual void checkpoint() {}                                    // snapshot of the state before a verify batch
     virtual bool rollback(int pos0, int n_keep, std::string&) { (void)pos0; (void)n_keep; return false; }
     virtual size_t state_bytes() const { return 0; }
+    // after a run of CUDA-graph decode steps (the GDN layers were not called on the host): bring the GDN layers' host position counters to `pos`
+    virtual void sync_gdn_pos(int pos) { (void)pos; }
 };
 
 // Defined by the implementation (q4_mixers_fn.cu): a new instance of the production mixers
