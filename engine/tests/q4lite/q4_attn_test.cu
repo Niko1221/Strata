@@ -73,10 +73,12 @@ int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: q4_attn_test DIR [--no-tc] [--fp32-indexer] [--time]\n"); return 2; }
     DIR = argv[1];
     bool no_tc = false, fp32_ix = false, do_time = false;
+    int bench_ctx = 0;
     for (int i = 2; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--no-tc")) no_tc = true;
         else if (!std::strcmp(argv[i], "--fp32-indexer")) fp32_ix = true;
         else if (!std::strcmp(argv[i], "--time")) do_time = true;
+        else if (!std::strcmp(argv[i], "--bench") && i + 1 < argc) bench_ctx = std::atoi(argv[++i]);
     }
     MKDIR((DIR + "/gpu").c_str());
     auto mb = readfile(DIR + "/manifest.json");
@@ -204,6 +206,44 @@ int main(int argc, char** argv) {
             cudaEventRecord(e1, st); cudaEventSynchronize(e1);
             float ms; cudaEventElapsedTime(&ms, e0, e1);
             std::printf("TIME attention decode step at ctx %d (norm+rope, kv, indexer, select, attn, gate; 1 layer): %.1f us\n", ctx, ms * 1000.0f / 100);
+        }
+        if (bench_ctx > 0 && !bad) {   // timing only: fill a long context with the first op's inputs repeated (random data), then time decode steps at its end
+            const int mc = (bench_ctx + 64 + 3) / 4 * 4;
+            attn_global_init(s, mc, e2);
+            void* stm2 = nullptr; void* scm2 = nullptr;
+            CK(cudaMalloc(&stm2, attn_state_bytes(s, mc)));
+            CK(cudaMalloc(&scm2, attn_scratch_bytes(s, max_n, mc)));
+            AttnState st2; AttnScratch sc2;
+            attn_state_assign(s, mc, stm2, st2);
+            attn_state_reset(s, st2, st);
+            attn_scratch_assign(s, max_n, mc, scm2, sc2);
+            float* q = upload("op0.q.f32"); float* k = upload("op0.k.f32"); float* v = upload("op0.v.f32"); float* ix = upload("op0.idx.f32");
+            int p = 0;
+            const int chunk = ops[0].n;   // op0 is a run of n tokens
+            while (p + chunk <= bench_ctx) {
+                if (!attn_run(s, w, st2, sc2, q, k, v, ix, chunk, p, out, st, err, opt)) { std::printf("bench fill failed: %s\n", err.c_str()); bad = 1; break; }
+                p += chunk;
+            }
+            while (!bad && p < bench_ctx) {
+                if (!attn_run(s, w, st2, sc2, q, k, v, ix, 1, p, out, st, err, opt)) { std::printf("bench fill failed: %s\n", err.c_str()); bad = 1; break; }
+                ++p;
+            }
+            CK(cudaStreamSynchronize(st));
+            if (!bad) {
+                cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+                for (int rep = 0; rep < 10; ++rep) attn_run(s, w, st2, sc2, q, k, v, ix, 1, bench_ctx - 1, out, st, err, opt);
+                cudaEventRecord(e0, st);
+                for (int rep = 0; rep < 100; ++rep) attn_run(s, w, st2, sc2, q, k, v, ix, 1, bench_ctx - 1, out, st, err, opt);
+                cudaEventRecord(e1, st); cudaEventSynchronize(e1);
+                float ms; cudaEventElapsedTime(&ms, e0, e1);
+                std::printf("TIME attention decode step at ctx %d: %.1f us (1 layer; norm+rope, kv append, indexer append, scores, top-k, attention, gate)\n", bench_ctx, ms * 1000.0f / 100);
+                // prefill speed of the chunk path at this context depth: one chunk of `chunk` tokens
+                cudaEventRecord(e0, st);
+                for (int rep = 0; rep < 5; ++rep) attn_run(s, w, st2, sc2, q, k, v, ix, chunk, bench_ctx - chunk, out, st, err, opt);
+                cudaEventRecord(e1, st); cudaEventSynchronize(e1);
+                cudaEventElapsedTime(&ms, e0, e1);
+                std::printf("TIME attention prefill chunk of %d tokens ending at ctx %d: %.1f us per layer (%.0f tokens/s per layer)\n", chunk, bench_ctx, ms * 1000.0f / 5, chunk / (ms / 5 / 1000.0f));
+            }
         }
     }
     CK(cudaStreamSynchronize(st));

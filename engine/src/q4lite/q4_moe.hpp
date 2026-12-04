@@ -75,6 +75,8 @@ void grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
 
 // ---- test hooks
 namespace debug {
+// out[u] = the kernels' u / 255 (u = 0..255), to be compared with the true division
+void div255_all(float* out256, cudaStream_t s);
 // out[sb * 256 + i] = decoded weight (q * eff, float32) of superblock sb (n_sb superblocks at blocks)
 void decode_sb(int code, const uint8_t* blocks, int n_sb, float* out, cudaStream_t s);
 // out[r] = dot(W_row r, x) for W [rows, K] of `code`: the plain kernel's row dot (float activations; q8 != nullptr: Q8_1 blocks of x instead)
