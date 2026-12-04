@@ -167,6 +167,11 @@ public:
         return true;
     }
 
+    void sync_gdn_pos(int pos) override {
+        for (size_t il = 0; il < gdn_.size(); ++il)
+            if (gdn_[il].st.S) { pos_[il] = pos; gdn_[il].pending = false; }
+    }
+
     void checkpoint() override { verify_mode_ = true; }
 
     bool rollback(int pos0, int n_keep, std::string& err) override {
