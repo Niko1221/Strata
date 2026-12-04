@@ -28,7 +28,7 @@ struct EngineOptions {
     bool act_q8 = false;         // trunk projections on Q8_1 activations (the fast path); false = float activations (accuracy reference)
     bool capture = false;        // keep named intermediates on the host (tests): captures()
     int device = 0;
-    int moe_tc_min_n = 0;        // routed experts of batches with at least this many tokens: grouped tensor-core kernels (0 = per-pair)
+    int moe_tc_min_n = 16;       // routed experts of batches with at least this many tokens: grouped tensor-core kernels (0 = per-pair)
 };
 
 class Mixers;   // q4_mixers.hpp
