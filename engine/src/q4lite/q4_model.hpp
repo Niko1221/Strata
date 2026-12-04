@@ -6,7 +6,8 @@
 // The structure mirrors strata::ling32::GpuModel on purpose (the Metal / HIP ports follow Ling's).
 #pragma once
 
-#include "ling32_model.hpp"          // DevMat, ExpertDesc (src/ling32, included, not edited)
+#include "ling32_model.hpp"
+#include "q4_gemv.hpp"          // DevMat, ExpertDesc (src/ling32, included, not edited)
 #include "strata/q4lite/q4_file.hpp"
 
 #include <cuda_runtime.h>
@@ -66,7 +67,7 @@ struct Layer {
 
 // out[t][r] = W_row(r) . x_t for an S_K matrix.  N == 1 reads the packed copy of an S8_K matrix when the model built one (Ling's gemv_s8p1: aligned wide loads, bit-identical to gemv_sk).
 inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
-    if (N == 1 && m.qp && m.ep) ling32::gpu::gemv_s8p1(m.qp, m.ep, m.rows, m.cols, x, out, false, s);
+    if (N == 1 && m.qp && m.ep) gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, out, s);
     else ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, x, false, N, out, out_stride, false, s);
 }
 
