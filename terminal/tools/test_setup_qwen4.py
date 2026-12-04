@@ -536,7 +536,7 @@ class GgufBuild(unittest.TestCase):
         shard2 = folder / qwen4_family.GGUF_FILES["shard2"][0]
         mmproj = folder / qwen4_family.GGUF_FILES["mmproj"][0]
         pack = root / "data" / "packs" / "qwen4-35b-a3b-ud-q4_k_xl"
-        self.assertEqual(cfg["args"], qwen4_family.gguf_engine_args(trunk, shard2, pack=pack, profile=folder / qwen4_family.GGUF_PROFILE_FILE, vision=mmproj, ctx=65536))
+        self.assertEqual(cfg["args"], qwen4_family.gguf_engine_args(trunk, shard2, pack=pack, profile=folder / qwen4_family.GGUF_PROFILE_FILE, vision=mmproj, ctx=65536, vram_gb=24.0, ram_gb=64))   # the elastic KV: a 24 GB card at 64K keeps 32768 cells
         self.assertEqual(cfg["vision"]["mmproj"], str(mmproj))
         self.assertEqual(cfg["vision"]["model"], str(trunk))
         self.assertEqual(cfg["model_name"], "qwen4-35b-a3b-ud-q4_k_xl")

@@ -8,6 +8,7 @@
 #include "q4_gdn.hpp"
 #include "q4_mixers.hpp"
 #include "q4_router.hpp"
+#include "q4_kv_elastic.hpp"
 
 #include "ling32_kernels.hpp"
 
@@ -55,7 +56,8 @@ public:
                             al(M * as_.ix_width() * 4) + al(M * c.q_dim() * 4) + al(M * c.val_dim() * 4);
         const size_t gsc = al(gdn_scratch_bytes(gs_, maxn_)), asc = al(attn_scratch_bytes(as_, maxn_, max_ctx_));
         size_t per_gdn = al(gdn_state_bytes(gs_)) + al(gdn_hist_bytes(gs_)) + al((size_t) gs_.hv * 4) + al(gdn_verify_bytes(gs_));
-        size_t per_attn = al(attn_state_bytes(as_, max_ctx_)) + al((size_t) (2 * as_.hd + 2 * as_.ixd) * 4) + al(attn_verify_bytes(as_));
+        ke_ = opt.kv_elastic;
+        size_t per_attn = al(ke_ ? attn_state_bytes_ext(as_, max_ctx_) : attn_state_bytes(as_, max_ctx_)) + al((size_t) (2 * as_.hd + 2 * as_.ixd) * 4) + al(attn_verify_bytes(as_));
         int n_g = 0, n_a = 0;
         for (int il = 0; il < nl; ++il) (c.is_full[il] ? n_a : n_g)++;
         int x_g = 0, x_a = 0;   // the Loop's extra slots
@@ -81,6 +83,15 @@ public:
         if (!attn_scratch_assign(as_, maxn_, max_ctx_, take(asc), asc_)) { err = "attn scratch"; return false; }
         if (!attn_decode_dev_assign(take(attn_decode_dev_bytes()), dec_)) { err = "attn decode buffers"; return false; }
         if (!attn_win_dev_assign(as_, take(attn_win_dev_bytes(as_)), win_)) { err = "attn window buffers"; return false; }
+        int n_attn_seen = 0, np = 0;
+        if (ke_) {   // Q4-ELASTIC: 2 virtual pools (K, V) per attention layer, the first kv_init_cells mapped now
+            KvPoolSpec sp[4];
+            np = attn_kv_pool_specs(as_, max_ctx_, sp);
+            std::vector<KvElastic::Pool> pools;
+            for (int a = 0; a < n_a + x_a; ++a)   // the Loop's extra attention slots are elastic too
+                for (int j = 0; j < np; ++j) pools.push_back({sp[j].per_cell, sp[j].full});
+            if (!ke_->init(pools, std::min(opt.kv_init_cells, max_ctx_), err)) return false;
+        }
         for (int il = 0; il < nl; ++il) {
             if (!c.is_full[il]) {
                 G& g = gdn_[il];
@@ -93,7 +104,12 @@ public:
                 if (!gdn_verify_assign(gs_, take(gdn_verify_bytes(gs_)), g.vb)) { err = "gdn verify"; return false; }
             } else {
                 A& a = attn_[il];
-                if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state"; return false; }
+                if (ke_) {
+                    uint8_t* pl[4];
+                    for (int j = 0; j < np; ++j) pl[j] = ke_->pool(n_attn_seen * np + j);
+                    if (!attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st)) { err = "attn state"; return false; }
+                    ++n_attn_seen;
+                } else if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state"; return false; }
                 float* gam = (float*) take((size_t) (2 * as_.hd + 2 * as_.ixd) * 4);
                 const AttnLayer& L = m.layers[il].attn;
                 attn_gamma_1pw(L.q_norm, gam, as_.hd, 0);
@@ -115,7 +131,12 @@ public:
                     if (!gdn_verify_assign(gs_, take(gdn_verify_bytes(gs_)), g.vb)) { err = "gdn verify"; return false; }
                 } else {
                     A& a = attn_[sl];
-                    if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state"; return false; }
+                    if (ke_) {
+                        uint8_t* pl[4];
+                        for (int j = 0; j < np; ++j) pl[j] = ke_->pool(n_attn_seen * np + j);
+                        if (!attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st)) { err = "attn state"; return false; }
+                        ++n_attn_seen;
+                    } else if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state"; return false; }
                     a.w = attn_[il].w;
                     if (!attn_verify_assign(as_, take(attn_verify_bytes(as_)), a.vb)) { err = "attn verify"; return false; }
                 }
@@ -184,6 +205,7 @@ public:
         }
         cudaDeviceSynchronize();
         verify_mode_ = false;
+        if (ke_) ke_->shrink_to_initial();   // a new context: the KV chunks above the first cells go back to the experts
     }
 
     bool gdn(int il, const float* x, const float* xr, int N, int pos0, float* y, cudaStream_t s, std::string& err) override {
@@ -359,6 +381,7 @@ public:
     }
 
     size_t state_bytes() const override { return arena_bytes_; }
+    bool ensure_ctx(int cells, std::string& err) override { return !ke_ || ke_->ensure(cells, err); }
 
 private:
     struct G { GdnWeights w; GdnState st; GdnVerifyBuf vb; bool pending = false; };
@@ -389,6 +412,7 @@ private:
     int maxn_ = 0, max_ctx_ = 0, D_ = 0;
     bool verify_mode_ = false, global_ = false;
     cudaStream_t own_ = nullptr;   // the native Flash-Next kernels refuse the legacy default stream: warm-up and rollback use this one
+    KvElastic* ke_ = nullptr;
     void* arena_ = nullptr;
     size_t arena_bytes_ = 0;
     float *pj_qkv_ = nullptr, *pj_z_ = nullptr, *pj_a_ = nullptr, *pj_b_ = nullptr, *pj_y_ = nullptr, *pj_q_ = nullptr, *pj_k_ = nullptr, *pj_v_ = nullptr, *pj_ix_ = nullptr,

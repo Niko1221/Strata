@@ -254,6 +254,49 @@ bool attn_state_assign(const AttnShape& s, int max_ctx, void* base, AttnState& o
     return cudaMemcpy(o.page_table, tab.data(), pages * 4, cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
+// Q4-ELASTIC: the same state with the K and V pools given from outside (virtual ranges mapped as the context grows, q4_kv_elastic.hpp); the rest is carved from base
+size_t attn_state_bytes_ext(const AttnShape& s, int max_ctx) {
+    const size_t pages = (size_t) max_ctx / 4;
+    return al16(pages * 4) + al16((size_t) kTail * s.ixd * 4) + al16((size_t) s.ixd * 4) + al16((pages + 1) * s.ixd * 4) + 16;
+}
+
+int attn_kv_pool_specs(const AttnShape& s, int max_ctx, KvPoolSpec out[4]) {
+    const uint64_t pos = (uint64_t) max_ctx;
+    const uint64_t nkv = (uint64_t) s.nkv, hd = (uint64_t) s.hd;
+    auto put = [&](int i, uint64_t per_cell) { out[i].per_cell = per_cell; out[i].full = per_cell * pos; };
+    const uint64_t scale = nkv * (hd / 64) * 2, q4 = nkv * (uint64_t) K::kv_q4_bytes_per_head(s.hd);
+    if (g_kv_fmt == kKvFp16) { put(0, nkv * hd * 2); put(1, nkv * hd * 2); return 2; }
+    if (g_kv_fmt == kKvInt8 || g_kv_fmt == kKvFp8) { put(0, nkv * hd); put(1, nkv * hd); put(2, scale); put(3, scale); return 4; }
+    if (g_kv_fmt == kKvQ4) { put(0, q4); put(1, q4); return 2; }
+    put(0, nkv * hd); put(1, scale); put(2, q4); return 3;   // k8v4: K int8 + its scales, V q4_0
+}
+
+bool attn_state_assign_ext(const AttnShape& s, int max_ctx, void* base, uint8_t* const* pools, int n_pools, AttnState& o) {
+    KvPoolSpec sp[4];
+    if (!base || !pools || max_ctx % 4 != 0 || max_ctx < 8 || n_pools != attn_kv_pool_specs(s, max_ctx, sp)) return false;
+    const size_t pg = (size_t) max_ctx / 4;
+    uint8_t* p = (uint8_t*) base;
+    o.max_ctx = max_ctx;
+    o.kv_fmt = g_kv_fmt;
+    if (g_kv_fmt == kKvFp16) {
+        o.k_pool = (uint16_t*) pools[0]; o.v_pool = (uint16_t*) pools[1];
+    } else if (g_kv_fmt == kKvInt8 || g_kv_fmt == kKvFp8) {
+        o.k_q = (int8_t*) pools[0]; o.v_q = (int8_t*) pools[1]; o.k_scale = (uint16_t*) pools[2]; o.v_scale = (uint16_t*) pools[3];
+    } else if (g_kv_fmt == kKvQ4) {
+        o.k_q4 = pools[0]; o.v_q4 = pools[1];
+    } else {
+        o.k_q = (int8_t*) pools[0]; o.k_scale = (uint16_t*) pools[1]; o.v_q4 = pools[2];
+    }
+    o.page_table = (int32_t*) p; p += al16(pg * 4);
+    o.ix_tail = (float*) p;   p += al16((size_t) kTail * s.ixd * 4);
+    o.ix_dead = (float*) p;   p += al16((size_t) s.ixd * 4);
+    o.ix_pooled = (float*) p; p += al16((pg + 1) * s.ixd * 4);
+    o.ix_block_pos = (int32_t*) p;
+    std::vector<int32_t> tab(pg);
+    for (size_t i = 0; i < pg; ++i) tab[i] = (int32_t) i;
+    return cudaMemcpy(o.page_table, tab.data(), pg * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+}
+
 void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stream) {
     const size_t pages = (size_t) st.max_ctx / 4;
     cudaMemsetAsync(st.ix_tail, 0, (size_t) kTail * s.ixd * 4, stream);
