@@ -1,0 +1,7 @@
+{
+ "note": "Download sources for Ling-3.2-Air (Ling-3.2-Air-SQ-96.strata, Ling-3.2-Air-Vision.strata, Ling-3.2-Air-MTP.strata). THE RELEASE SWITCH is the word `released`: true (0.2.25, flipped for the release) = Ling is in every model list and these sources are used in order; false = the model is not published, the sources below are ignored, and Ling is offered only for files on the disk, a source set by hand (STRATA_LING32_SOURCE, the config key ling32_source) or STRATA_LING32_SHOW=1. The Hugging Face repo has to be public from the moment a build with true ships. Add the public R2 base here if it is wanted as the second source.",
+ "released": true,
+ "sources": [
+  {"kind": "http-parts", "base": "https://huggingface.co/strata-engine/Ling-3.2-Air-Strata/resolve/main"}
+ ]
+}

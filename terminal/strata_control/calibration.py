@@ -34,8 +34,10 @@ SUITE = "legacy-decode-v1"
 MAX_REPORT_BYTES = 2 * 1024 * 1024
 MAX_APPLICATION_BYTES = 8 * 1024
 MAX_AGE_SECONDS = 30 * 24 * 3600
+# --prefill-pipe: the prompt-chunk winner of a layer-split sweep (tools/calibrate.py puts it in the result whenever the sweep picks a chunk); #7170: the report was refused
+# with "unsupported settings" AFTER the 25-minute sweep, so the whole run was lost. A whole number of tokens like the others (1 = chunks evened out, up to the 6144 chunk).
 ALLOWED_SETTINGS = {"--pcie-frac", "--spec-min-p", "--pool-workers",
-                    "--adapt-every", "--adapt-swaps", "--adapt-decay"}
+                    "--adapt-every", "--adapt-swaps", "--adapt-decay", "--prefill-pipe"}
 
 
 def _full_folder(name: str):
@@ -106,7 +108,7 @@ def preview(ref: str) -> dict:
             "tool_available": _tools_available(),
             "estimated_minutes": [15, 30], "requires_exclusive_engine": True,
             "settings_measured": ["--pcie-frac", "--spec-min-p", "--pool-workers",
-                                  "--adapt-every", "--adapt-swaps", "--adapt-decay"],
+                                  "--adapt-every", "--adapt-swaps", "--adapt-decay", "--prefill-pipe"],
             "component_preflight": components, "hardware_identity": "unverified_until_measurement",
             "would_start_engine": False, "would_write_config": False}
 
@@ -389,6 +391,7 @@ def _smoke(cfg: dict, source_path: Path) -> int:
     """Start the candidate and require at least one generated token before writing it."""
     import strata_tokenizer as st
     from serve.server import StrataEngine, child_env, engine_args
+    from serve import inkling_kind
     cal = _full_folder("tools.calibrate")
     tokdir = _resolved(cfg["tokenizer"], cfg, source_path)
     vocab = json.loads((tokdir / "vocab.json").read_text(encoding="utf-8"))
@@ -398,7 +401,8 @@ def _smoke(cfg: dict, source_path: Path) -> int:
     tok = st.Tokenizer(tokens, (tokdir / "merges.txt").read_text(encoding="utf-8").split("\n"),
                        json.loads((tokdir / "token_type.json").read_text(encoding="utf-8")))
     engine = StrataEngine(str(_resolved(cfg["exe"], cfg, source_path)), engine_args(cfg),
-                          cwd=cfg.get("cwd"), log=cfg.get("log"), env=child_env(cfg))
+                          cwd=cfg.get("cwd"), log=cfg.get("log"), env=child_env(cfg),
+                          inkling=inkling_kind.is_inkling(cfg))
     try:
         ids = cal.chat_ids(tok, "Say OK.")
         count = sum(token is not None for token in engine.generate(ids, 16, {"temperature": 0}, threading.Event()))

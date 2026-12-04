@@ -438,10 +438,17 @@ def os_info() -> dict:
     return {"name": name or sysinfo.system(), "version": sysinfo.release()}
 
 
+def checkout_root(folder: Path = ROOT) -> Path | None:
+    """The git checkout this client runs from, or None for a release archive (the one rule of strata_cli/handover.py; #6312)."""
+    from strata_cli import handover
+    return handover.checkout_root(folder)
+
+
 def git_commit(folder: Path = ROOT) -> str | None:
     """The full commit of this checkout, or the COMMIT file a release archive carries; None for neither."""
-    if (folder / ".git").exists():
-        out = run_cmd(["git", "-C", str(folder), "rev-parse", "HEAD"]).strip().lower()
+    checkout = checkout_root(folder)
+    if checkout is not None:
+        out = run_cmd(["git", "-C", str(checkout), "rev-parse", "HEAD"]).strip().lower()
         if HEX40.match(out):
             return out
     try:
@@ -482,7 +489,7 @@ def software(why: Why, machine: dict, *, engine_version: str | None, build_optio
     drivers = [{"name": "gpu-driver", "version": machine["driver"]}] if machine.get("driver") else []
     block = {"os": os_info(), "drivers": drivers or None, "runtime": runtime or None,
              "strata_commit": commit, "engine_version": engine_version,
-             "build_kind": "source" if (ROOT / ".git").exists() else "release",
+             "build_kind": "source" if checkout_root() is not None else "release",
              "runner_commit": commit, "build_options": build_options}
     if not drivers:
         why.add("/software/drivers", "no GPU driver version was reported by the local tools")

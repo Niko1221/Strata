@@ -209,7 +209,9 @@ def cached_notice(root: Path | None = None) -> str | None:
     The notice belongs to the versions the check was made for: it is dropped when Control or the installed engine is not the one
     recorded then (an app install, an update, a rollback), and an engine that is not newer than the installed one is never offered."""
     offers = cached_offers(root)
-    parts = ([f"engine {offers['engine']}"] if offers.get("engine") else []) + ([f"app {offers['app']}"] if offers.get("app") else [])
+    parts = ([f"engine {offers['engine']}"] if offers.get("engine") else []) + \
+            [f"engine {row['version']} for {row.get('title') or shape}" for shape, row in (offers.get("shapes") or {}).items()] + \
+            ([f"app {offers['app']}"] if offers.get("app") else [])
     return f"update available ({', '.join(parts)}): run `strata update`" if parts else None
 
 
@@ -218,7 +220,7 @@ def cached_offers(root: Path | None = None) -> dict:
     check, the installed packages), never the network.  The same rules as `cached_notice`: it belongs to the Control and the packages it was made for,
     and a package that is not newer than the installed one is never offered."""
     base = root or components_dir()
-    none = {"engine": None, "app": None}
+    none = {"engine": None, "app": None, "shapes": {}}
     try:
         last = (json.loads((base / UPDATE_STATE).read_text(encoding="utf-8-sig")).get("last_check") or {})
     except (OSError, ValueError, AttributeError):
@@ -234,7 +236,28 @@ def cached_offers(root: Path | None = None) -> dict:
         engine = None
     if engine and installed and _version_key(str(engine)) <= _version_key(installed):
         engine = None
-    return {"engine": engine or None, "app": app or None}
+    return {"engine": engine or None, "app": app or None, "shapes": _cached_shape_offers(last, base)}
+
+
+def _cached_shape_offers(last: dict, base: Path) -> dict:
+    """The engines of model shapes (Inkling-2-Mini's) the last check found newer: {shape: {"version", "title", "installed"}}.  Same rules as the Strata engine's: a shape
+    engine that is installed now at another version than the one the check was made for, or that is not older than the offer, is not offered."""
+    out: dict = {}
+    shapes = last.get("shapes")
+    if not isinstance(shapes, dict):
+        return out
+    try:
+        from strata_control import shape_engine
+    except Exception:                                   # noqa: BLE001 - informational only
+        return out
+    for shape, row in shapes.items():
+        if not isinstance(row, dict) or not shape_engine.valid(shape) or not row.get("version"):
+            continue
+        have = shape_engine.newest_version(shape, base)
+        if not have or have != row.get("installed") or _version_key(str(row["version"])) <= _version_key(have):
+            continue
+        out[shape] = {"version": str(row["version"]), "title": str(row.get("title") or shape), "installed": have, "bytes": int(row.get("bytes") or 0)}
+    return out
 
 
 def previous_folder(root: Path | None = None) -> str | None:

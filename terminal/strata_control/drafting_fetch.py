@@ -146,19 +146,28 @@ def _present(folders: list[Path], spec) -> dict[str, Path]:
 
 
 def convert_selector(data_dir: str | Path, *, progress: Progress | None = None, source_bytes: int | None = None, source_sha256: str | None = None,
-                     size: int | None = None, sha256: str | None = None) -> Path | None:
+                     size: int | None = None, sha256: str | None = None, prune_source: bool | None = None) -> Path | None:
     """Make the pack with the Q4_0 selector (drafting.CONVERTED_NAME, 174 MiB less in graphics memory) from the verified Q4_0 pack, on this computer. No network, a second
     or two on a fast machine, about 120 MB of memory. Called only by setup, `strata drafting fetch` and Load (launch), never by a start or a serve. The Q4_0 pack must be
     the pinned bytes (PACK_BYTES / PACK_SHA256) and the result the pinned bytes (CONVERTED_BYTES / CONVERTED_SHA256); anything else is deleted and None is returned:
-    the Q4_0 pack with the bf16 selector keeps being used, nothing is reported as an error. The idea and the bytes are nazeshinjite's
-    (https://huggingface.co/nazeshinjite/Qwen3.8-Flash-Next-DFlash2-GGUF). The keyword arguments are for tests, which convert a small synthetic pack."""
+    the Q4_0 pack with the bf16 selector keeps being used, nothing is reported as an error. On non-SYCL backends, once the selq4 pack is verified complete, the
+    intermediate 522.5 MB bf16-selector pack is unlinked. The keyword arguments are for tests, which convert a small synthetic pack."""
     report = progress or (lambda *_: None)
-    want_size = drafting.CONVERTED_BYTES if size is None else size
+    want_size = drafting.PACK_BYTES_SELQ4 if size is None else size
     want_sha = drafting.CONVERTED_SHA256 if sha256 is None else sha256
-    if drafting.converted_ok(data_dir, size=want_size, sha256=want_sha):
-        return drafting.converted_path(data_dir)
     src = drafting.target_path(data_dir)
     out = drafting.converted_path(data_dir)
+    do_prune = (
+        size is None and sha256 is None and source_bytes is None and source_sha256 is None
+        and drafting.detect_hardware()[0] != "sycl" and drafting.engine_has_selector_q4()
+    ) if prune_source is None else prune_source
+    if drafting.converted_ok(data_dir, size=want_size, sha256=want_sha):
+        if do_prune and drafting.pack_complete(out, want_size):
+            try:
+                src.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return out
     tmp = out.with_suffix(".tmp")
     try:
         if not src.is_file():
@@ -176,6 +185,11 @@ def convert_selector(data_dir: str | Path, *, progress: Progress | None = None, 
         out.with_name(out.name + ".ok").unlink(missing_ok=True)
         if not drafting.converted_ok(data_dir, size=want_size, sha256=want_sha):        # writes the marker
             return None
+        if do_prune and drafting.pack_complete(out, want_size):
+            try:
+                src.unlink(missing_ok=True)
+            except OSError:
+                pass
         report("The DFlash2 drafter's smaller selector is ready.", 1, 1)
         return out
     except Exception:                                    # noqa: BLE001 - never a reason to stop a setup or a launch: the bf16-selector pack runs
@@ -438,6 +452,8 @@ def ensure(data_dir: str | Path, *, progress: Progress | None = None, cancel: th
         pass
     drafting.provide_vocab(data_dir)                 # the draft vocabulary comes with the pack: an install that never had the MTP layer needs it
     if files is None and drafting.engine_has_selector_q4():
-        convert_selector(data_dir, progress=report)  # the smaller selector (174 MiB), made here from the pack just checked; the bf16-selector pack stays beside it
+        selq4 = convert_selector(data_dir, progress=report)
+        if selq4 is not None and not out.is_file():
+            out = selq4
     report("The DFlash2 drafter is ready.", total, total)
     return out

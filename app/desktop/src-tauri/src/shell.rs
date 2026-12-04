@@ -190,8 +190,31 @@ mod native {
 
     const TRAY_ID: &str = "strata-tray";
 
-    fn show_main(app: &AppHandle) {
+    #[cfg(windows)]
+    fn set_webview_memory_low(window: &tauri::WebviewWindow, low: bool) {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        use windows_core::Interface;
+        let level = if low {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+        } else {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+        };
+        let _ = window.with_webview(move |platform| unsafe {
+            if let Ok(core) = platform.controller().CoreWebView2() {
+                if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                    let _ = core19.SetMemoryUsageTargetLevel(level);
+                }
+            }
+        });
+    }
+
+    pub fn show_main(app: &AppHandle) {
         if let Some(window) = app.get_webview_window("main") {
+            #[cfg(windows)]
+            set_webview_memory_low(&window, false);
             let _ = window.unminimize();
             let _ = window.show();
             let _ = window.set_focus();
@@ -233,6 +256,8 @@ mod native {
         }
         if let Some(window) = app.get_webview_window("main") {
             let _ = window.hide();
+            #[cfg(windows)]
+            set_webview_memory_low(&window, true);
         }
     }
 
@@ -256,7 +281,91 @@ mod native {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub use native::{hide_to_tray, notify, tray_exists};
+pub use native::{hide_to_tray, notify, show_main, tray_exists};
+
+/// Pure formatting helpers for OS login autostart entries (tested without touching the host machine).
+pub fn windows_autostart_args(exe: &str, enabled: bool) -> Vec<String> {
+    if enabled {
+        vec![
+            "add".into(),
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".into(),
+            "/v".into(),
+            "Strata".into(),
+            "/t".into(),
+            "REG_SZ".into(),
+            "/d".into(),
+            format!("\"{exe}\""),
+            "/f".into(),
+        ]
+    } else {
+        vec![
+            "delete".into(),
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".into(),
+            "/v".into(),
+            "Strata".into(),
+            "/f".into(),
+        ]
+    }
+}
+
+pub fn macos_launchagent_plist(exe: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>io.strata.desktop</string>\n  <key>ProgramArguments</key><array><string>{exe}</string></array>\n  <key>RunAtLoad</key><true/>\n</dict>\n</plist>\n"
+    )
+}
+
+pub fn linux_desktop_entry(exe: &str) -> String {
+    format!("[Desktop Entry]\nType=Application\nName=Strata\nExec=\"{exe}\"\nX-GNOME-Autostart-enabled=true\n")
+}
+
+/// Register or unregister Strata to start when the user logs in.
+pub fn apply_autostart(enabled: bool) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe_str = exe.to_string_lossy().into_owned();
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let args = windows_autostart_args(&exe_str, enabled);
+        let status = std::process::Command::new("reg.exe")
+            .args(&args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| e.to_string())?;
+        // Deleting an absent Run entry returns exit code 1 on Windows; treat unregister as idempotent.
+        if !status.success() && enabled {
+            return Err(format!("reg.exe exited with {}", status));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").ok_or_else(|| "HOME is not set".to_string())?;
+        let path = PathBuf::from(home).join("Library/LaunchAgents/io.strata.desktop.plist");
+        if enabled {
+            if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
+            std::fs::write(&path, macos_launchagent_plist(&exe_str)).map_err(|e| e.to_string())
+        } else {
+            let _ = std::fs::remove_file(&path);
+            Ok(())
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .ok_or_else(|| "HOME is not set".to_string())?;
+        let path = base.join("autostart/strata.desktop");
+        if enabled {
+            if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
+            std::fs::write(&path, linux_desktop_entry(&exe_str)).map_err(|e| e.to_string())
+        } else {
+            let _ = std::fs::remove_file(&path);
+            Ok(())
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -338,5 +447,18 @@ mod tests {
             }
         }
         assert_eq!(tray_labels("xx"), tray_labels("en"));
+    }
+
+    #[test]
+    fn autostart_helpers_format_clean_os_entries() {
+        let add = windows_autostart_args(r"C:\Program Files\Strata\Strata.exe", true);
+        assert_eq!(add[0], "add");
+        assert!(add.iter().any(|a| a.contains("Strata.exe")));
+        let del = windows_autostart_args(r"C:\Program Files\Strata\Strata.exe", false);
+        assert_eq!(del[0], "delete");
+        let plist = macos_launchagent_plist("/Applications/Strata.app/Contents/MacOS/Strata");
+        assert!(plist.contains("io.strata.desktop") && plist.contains("<true/>"));
+        let desktop = linux_desktop_entry("/usr/bin/strata");
+        assert!(desktop.contains("Exec=\"/usr/bin/strata\"") && desktop.contains("X-GNOME-Autostart-enabled=true"));
     }
 }
