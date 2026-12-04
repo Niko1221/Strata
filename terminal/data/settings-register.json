@@ -1686,12 +1686,27 @@
      "line": 907,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_attn.cu",
+     "line": 216,
+     "backend": "cuda-hip",
+     "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": null,
+   "default_state": "on",
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/q4lite/q4_attn.cu",
+     "line": 218
+    },
+    {
+     "file": "engine/src/q4lite/q4_attn.cu",
+     "line": 220
+    }
+   ],
    "engine_defaults": [
     {
      "file": "engine/src/core/nv_defaults.cpp",
@@ -56646,7 +56661,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 317,
+     "line": 409,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56679,7 +56694,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 41,
+     "line": 45,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56712,13 +56727,13 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 110,
+     "line": 155,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 110,
+     "line": 155,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56744,6 +56759,90 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_MOE_TC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 123,
+     "backend": "cuda-hip",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "kTcDefault",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "q4lite",
+   "note": "strata-q4-lite (CUDA sm_70+): routed experts of prefill batches on the tensor-core grouped kernels (default 1; 0 = the scalar grouped kernels).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_MOE_TC_MIN_N",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 175,
+     "backend": "cuda-hip",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "64",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "q4lite",
+   "note": "strata-q4-lite: smallest batch (tokens) for the tensor-core grouped experts (default 64); smaller batches use the scalar grouped / per-pair kernels.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_MOE_TC_MODE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 176,
+     "backend": "cuda-hip",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "q4lite",
+   "note": "strata-q4-lite: activation split of the tensor-core grouped experts: 0 = fp16 hi + lo (default), 1 = three terms, 4 = fp16 activations only.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_NOFUSE",
    "backends": [
     "cuda-hip"
@@ -56751,7 +56850,13 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 222,
+     "line": 301,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 332,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56784,7 +56889,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_main.cpp",
-     "line": 114,
+     "line": 233,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56817,7 +56922,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 244,
+     "line": 323,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56850,7 +56955,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_main.cpp",
-     "line": 128,
+     "line": 218,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56872,6 +56977,96 @@
    "status": "research",
    "owner": "q4lite",
    "note": "strata-q4-lite: set (or --profile) prints the GPU time of each section; it syncs between sections, so the numbers are relative only.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_TC_MIN_N",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 121,
+     "backend": "cuda-hip",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "32",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "q4lite",
+   "note": "strata-q4-lite (CUDA sm_70+): dense S_K projections of batches with at least this many tokens run on the tensor-core GEMM (default 32; 0 = the scalar GEMV). HIP keeps Ling's gemv_sk path.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_TC_MODE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 122,
+     "backend": "cuda-hip",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "q4lite",
+   "note": "strata-q4-lite: activation split of the dense tensor-core GEMM: 0 = fp16 hi + lo (22 bits, default), 1 = three terms, 4 = fp16 activations only (faster, KL +1 % on Compact).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_TC_TN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_moe.cu",
+     "line": 1215,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_moe.cu",
+     "line": 1215,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "q4lite",
+   "note": "strata-q4-lite: force the pairs-per-tile of the tensor-core grouped experts (16 / 32 / 64); default by pairs per expert of the batch (measurement switch).",
    "retire_after": "",
    "retired_in": ""
   },

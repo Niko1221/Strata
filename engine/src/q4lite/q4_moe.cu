@@ -1136,6 +1136,11 @@ __global__ void __launch_bounds__(128) k_s8_rows_tok(const int8_t* __restrict__ 
 
 bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
     if (!W || (K & 255) || N < 1 || rows < 1) return false;
+    {
+        int dv = 0;
+        cudaGetDevice(&dv);
+        if (!grouped_tc_available(dv)) return false;   // Pascal and older: no tensor cores, the scalar GEMV stays
+    }
     if (rows <= 8 && code == 8 && qp && ep) {
         const unsigned blocks = static_cast<unsigned>((N + 3) / 4);
         switch (rows) {
