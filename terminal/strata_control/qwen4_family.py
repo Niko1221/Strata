@@ -31,8 +31,9 @@ COMPONENT = "strata-q4-lite"
 #: standalone host (the owner's .strata builds Compact / Balanced / Ultra; `strata-q4-lite --version` prints `strata-q4-lite <version>`). The run config's exe names the one its source needs.
 GGUF_PROGRAM = "strata"
 STRATA_PROGRAM = "strata-q4-lite"
-#: The first component version that holds STRATA_PROGRAM, filled when packaging reports it.  None = decided by the program being in the installed folder (engine_has_program).
-QWEN4_STRATA_ENGINE_MIN = None
+#: The first component version that holds STRATA_PROGRAM: 0.2.26 stamps ONE engine version, 0.1.74, on every engine and on Control (the coordinator's decision, as 0.2.25 stamped 0.1.73), the shape
+#: component strata-q4-lite included.  An older installed component says "needs a newer engine" for the .strata builds even when the file is there (engine_has_program).
+QWEN4_STRATA_ENGINE_MIN = "0.1.74"
 
 
 def program_file(program: str) -> str:
