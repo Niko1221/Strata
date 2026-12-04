@@ -118,8 +118,13 @@ class SetupOff(unittest.TestCase):
                 self.assertNotIn(F.LOOP_CONFIG_KEY, again)
                 for flag in F.ALL_LOOP_FLAGS:
                     self.assertNotIn(flag, again["args"])
-                self.assertIs(again["mtp"], False, "the switch the person's Off wrote is carried")
+                self.assertNotIn("mtp", again, "a setup run with no --mtp word is Drafting Auto: the Off the person wrote earlier is cleared (the host sends no word for Auto)")
+                self.assertTrue(again[F.MTP_CONFIG_KEY], "and Auto's sidecar is written, so it can decide at the start")
+                self.assertEqual(again[F.MTP_MODE_KEY], "auto")
                 self.assertNotIn("--mtp", again["args"])
+                still = run(off, mtp="off")                                       # an explicit Off survives a re-setup that passes it
+                self.assertIs(still["mtp"], False)
+                self.assertNotIn(F.MTP_CONFIG_KEY, still)
                 back = run(again, loop="on", mtp="on")                     # and On again really is On
                 self.assertTrue(str(back[F.LOOP_CONFIG_KEY]).endswith("Loop.safetensors"))
                 self.assertIn("--loop-adapter", back["args"])
@@ -171,6 +176,10 @@ class SetupOff(unittest.TestCase):
         kept = {ling32_family.MTP_CONFIG_KEY: "C:/m/l.mtp", "args": []}
         setup.ling32_off_cleaner(T.ns(mtp=None))(kept)
         self.assertIn(ling32_family.MTP_CONFIG_KEY, kept)
+        for word in (None, "on"):                                                       # Off -> Auto / On: the app's Off switch an earlier run saved does not stay
+            stuck = {"mtp": False, "args": []}
+            setup.ling32_off_cleaner(T.ns(mtp=word))(stuck)
+            self.assertNotIn("mtp", stuck, word)
 
 
 class ServeOff(unittest.TestCase):
