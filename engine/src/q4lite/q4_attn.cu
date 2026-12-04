@@ -5,6 +5,9 @@
 
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/kv_fp8.hpp"
+#include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
@@ -130,7 +133,51 @@ K::QsaAttnPools pools_of(const AttnState& st) {
     p.k_pool = st.k_pool;
     p.v_pool = st.v_pool;
     p.page_table = st.page_table;
+    if (st.kv_fmt != kKvFp16) {   // --kv int8 | fp8 | k8v4 (p.fp8 took the process-wide switch when p was built)
+        p.k_q = st.k_q;
+        p.v_q = st.v_q;
+        p.k_scale = st.k_scale;
+        p.v_scale = st.v_scale;
+        p.v_q4 = st.v_q4;
+        p.k_q4 = st.k_q4;
+    }
     return p;
+}
+
+int g_kv_fmt = kKvFp16;
+
+// bytes of the K/V pools of `pages` pages (4 cells each) per format; fp16 is the 2 x al16 it always was
+size_t kv_pool_bytes(const AttnShape& s, size_t pages, int fmt) {
+    const size_t cells = pages * s.nkv * 4;
+    if (fmt == kKvInt8 || fmt == kKvFp8) return 2 * al16(cells * s.hd) + 2 * al16(cells * (s.hd / 64) * 2);
+    if (fmt == kKvQ4) return 2 * al16(cells * K::kv_q4_bytes_per_head(s.hd));
+    if (fmt == kKvK8V4) return al16(cells * s.hd) + al16(cells * (s.hd / 64) * 2) + al16(cells * K::kv_q4_bytes_per_head(s.hd));
+    return 2 * al16(cells * s.hd * 2);
+}
+
+// KV append of N tokens (host positions: the step records of sc.steps are already uploaded) or of the one token of the device step record `d_steps`
+void kv_append_fmt(const AttnShape& s, const AttnState& st, AttnScratch& sc, const float* k, const float* v, int N, const int32_t* d_steps, cudaStream_t stream) {
+    const K::QsaShapes q = qshapes(s);
+    const bool one = d_steps != nullptr;
+    if (st.kv_fmt == kKvInt8 || st.kv_fmt == kKvFp8) {
+        if (one) K::kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, d_steps, k, v, q, stream);
+        else K::kv_append_q8_steps(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, sc.steps, K::kStepCount, k, v, s.kv_width(), N, q, stream, nullptr);
+    } else if (st.kv_fmt == kKvQ4) {   // q4_0: K and V rotated (K in place in sc.k, V into sc.v_rot), the queries are rotated by the caller
+        K::fwht256_cuda(k, sc.k, (int64_t) (one ? 1 : N) * s.nkv, stream);
+        K::fwht256_cuda(v, sc.v_rot, (int64_t) (one ? 1 : N) * s.nkv, stream);
+        if (one) K::kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, d_steps, sc.k, sc.v_rot, q, stream);
+        else K::kv_append_q4_steps(st.k_q4, st.v_q4, st.page_table, sc.steps, K::kStepCount, N, sc.k, sc.v_rot, q, stream);
+    } else {   // k8v4: int8 K (unrotated, so the scores stay exact; both halves of the call write K's array) + rotated q4_0 V
+        if (one) {
+            K::kv_append_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, d_steps, k, k, q, stream);
+            K::fwht256_cuda(v, sc.v_rot, (int64_t) s.nkv, stream);
+            K::kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, d_steps, sc.v_rot, sc.v_rot, q, stream);
+        } else {
+            K::kv_append_q8_steps(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, sc.steps, K::kStepCount, k, k, s.kv_width(), N, q, stream, nullptr);
+            K::fwht256_cuda(v, sc.v_rot, (int64_t) N * s.nkv, stream);
+            K::kv_append_q4_steps(st.v_q4, st.v_q4, st.page_table, sc.steps, K::kStepCount, N, sc.v_rot, sc.v_rot, q, stream);
+        }
+    }
 }
 
 // the indexer append of N raw keys at p0 (steps already uploaded for these positions when !native)
@@ -149,9 +196,27 @@ void indexer_append(const AttnShape& s, const AttnWeights& w, const AttnState& s
 
 }  // namespace
 
+bool attn_set_kv_format(int fmt) {
+    if (fmt < kKvFp16 || fmt > kKvQ4 || (fmt == kKvFp8 && !K::kKvFp8Built)) return false;
+    g_kv_fmt = fmt;
+    K::kv_set_fp8(fmt == kKvFp8);
+    return true;
+}
+int attn_kv_format() { return g_kv_fmt; }
+bool attn_parse_kv_format(const char* name, int& fmt) {
+    const std::string n = name ? name : "";
+    if (n == "fp16") fmt = kKvFp16;
+    else if (n == "int8") fmt = kKvInt8;
+    else if (n == "fp8") fmt = kKvFp8;
+    else if (n == "k8v4") fmt = kKvK8V4;
+    else if (n == "q4_0" || n == "q4") fmt = kKvQ4;
+    else return false;
+    return true;
+}
+const char* attn_kv_format_name(int fmt) { return fmt == kKvInt8 ? "int8" : fmt == kKvFp8 ? "fp8" : fmt == kKvK8V4 ? "k8v4" : fmt == kKvQ4 ? "q4_0" : "fp16"; }
 size_t attn_state_bytes(const AttnShape& s, int max_ctx) {
     const size_t pages = (size_t) max_ctx / 4;
-    return 2 * al16(pages * s.nkv * 4 * s.hd * 2) + al16(pages * 4) + al16((size_t) kTail * s.ixd * 4) + al16((size_t) s.ixd * 4) + al16((pages + 1) * s.ixd * 4) + 16;
+    return kv_pool_bytes(s, pages, g_kv_fmt) + al16(pages * 4) + al16((size_t) kTail * s.ixd * 4) + al16((size_t) s.ixd * 4) + al16((pages + 1) * s.ixd * 4) + 16;
 }
 
 bool attn_state_assign(const AttnShape& s, int max_ctx, void* base, AttnState& o) {
@@ -159,8 +224,26 @@ bool attn_state_assign(const AttnShape& s, int max_ctx, void* base, AttnState& o
     const size_t pages = (size_t) max_ctx / 4;
     uint8_t* p = (uint8_t*) base;
     o.max_ctx = max_ctx;
-    o.k_pool = (uint16_t*) p; p += al16(pages * s.nkv * 4 * s.hd * 2);
-    o.v_pool = (uint16_t*) p; p += al16(pages * s.nkv * 4 * s.hd * 2);
+    o.kv_fmt = g_kv_fmt;
+    {
+        const size_t cells = pages * s.nkv * 4;
+        if (g_kv_fmt == kKvFp16) {
+            o.k_pool = (uint16_t*) p; p += al16(cells * s.hd * 2);
+            o.v_pool = (uint16_t*) p; p += al16(cells * s.hd * 2);
+        } else if (g_kv_fmt == kKvInt8 || g_kv_fmt == kKvFp8) {
+            o.k_q = (int8_t*) p;      p += al16(cells * s.hd);
+            o.v_q = (int8_t*) p;      p += al16(cells * s.hd);
+            o.k_scale = (uint16_t*) p; p += al16(cells * (s.hd / 64) * 2);
+            o.v_scale = (uint16_t*) p; p += al16(cells * (s.hd / 64) * 2);
+        } else if (g_kv_fmt == kKvQ4) {
+            o.k_q4 = (uint8_t*) p;    p += al16(cells * K::kv_q4_bytes_per_head(s.hd));
+            o.v_q4 = (uint8_t*) p;    p += al16(cells * K::kv_q4_bytes_per_head(s.hd));
+        } else {
+            o.k_q = (int8_t*) p;      p += al16(cells * s.hd);
+            o.k_scale = (uint16_t*) p; p += al16(cells * (s.hd / 64) * 2);
+            o.v_q4 = (uint8_t*) p;    p += al16(cells * K::kv_q4_bytes_per_head(s.hd));
+        }
+    }
     o.page_table = (int32_t*) p; p += al16(pages * 4);
     o.ix_tail = (float*) p;   p += al16((size_t) kTail * s.ixd * 4);
     o.ix_dead = (float*) p;   p += al16((size_t) s.ixd * 4);
@@ -210,7 +293,7 @@ size_t attn_scratch_bytes(const AttnShape& s, int max_n, int max_ctx) {
     const size_t attn_scr = (size_t) 32 * K::qsa_decode_attn_scratch_floats(cap, q) * 4;
     return 2 * al16((size_t) max_n * s.q_width() * 4) + al16((size_t) max_n * s.kv_width() * 4) + al16((size_t) max_n * s.ixh * s.ixd * 4) +
            al16((size_t) max_n * s.ixd * 4) + al16((size_t) max_n * s.nh * 4) + al16((size_t) max_n * K::kStepCount * 4) + al16((size_t) 256 * max_blocks * 4) +
-           al16((size_t) max_n * cap * 4) + al16(attn_scr) + 64;
+           al16((size_t) max_n * cap * 4) + al16(attn_scr) + ((g_kv_fmt == kKvK8V4 || g_kv_fmt == kKvQ4) ? al16((size_t) max_n * s.kv_width() * 4) : 0) + 64;
 }
 
 bool attn_scratch_assign(const AttnShape& s, int max_n, int max_ctx, void* base, AttnScratch& o) {
@@ -232,6 +315,7 @@ bool attn_scratch_assign(const AttnShape& s, int max_n, int max_ctx, void* base,
     o.sel_scores = (float*) p; p += al16((size_t) 256 * o.max_blocks * 4);
     o.sel_ids = (int32_t*) p;  p += al16((size_t) max_n * o.cap * 4);
     o.attn_scratch = (float*) p;
+    if (g_kv_fmt == kKvK8V4 || g_kv_fmt == kKvQ4) o.v_rot = (float*) (p + al16((size_t) 32 * K::qsa_decode_attn_scratch_floats(o.cap, q) * 4));
     return true;
 }
 
@@ -301,7 +385,12 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
         fill_pos_kernel<<<(N * s.ixh + 255) / 256, 256, 0, stream>>>(sc.pos, N * s.ixh, s.ixh, pos0);
         norm_rope_rows(sc.qi, s.ixd, w.ixq_g, sc.qi, N * s.ixh, s.ixd, s.n_rot, kEps, K::rope_scaling(), sc.pos, stream);
         // 2. KV append
-        kv_append_batch_kernel<<<(unsigned) (((size_t) N * s.kv_width() + 255) / 256), 256, 0, stream>>>(st.k_pool, st.v_pool, sc.k, v_proj, N, pos0, s.nkv, s.hd);
+        if (st.kv_fmt == kKvFp16) {
+            kv_append_batch_kernel<<<(unsigned) (((size_t) N * s.kv_width() + 255) / 256), 256, 0, stream>>>(st.k_pool, st.v_pool, sc.k, v_proj, N, pos0, s.nkv, s.hd);
+        } else {
+            upload_steps(s, sc, N, pos0, stream);
+            kv_append_fmt(s, st, sc, sc.k, v_proj, N, nullptr, stream);
+        }
         // 3. indexer append (a window keeps what it needs to be undone)
         if (vb) {
             cudaMemcpyAsync(vb->tail_save, st.ix_tail, (size_t) kTail * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
@@ -324,6 +413,7 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
             K::qsa_block_topk(sc.sel_scores, steps0, nb, sc.max_blocks, sc.cap, q, sc.sel_ids + (size_t) t0 * sc.cap, stream, active);
         }
         // 5. attention over the selected tokens
+        if (st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) N * s.nh, stream);   // <Hq, Hk> = <q, k>
         const K::QsaAttnPools pools = pools_of(st);
         bool done = false;
         if (opt.prompt_tc && N >= 8)
@@ -335,6 +425,7 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
                                          q, sc.attn_scratch, sc.attn + (size_t) t0 * s.q_width(), nb, stream);
             }
         }
+        if (st.kv_fmt == kKvK8V4 || st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.attn, (int64_t) N * s.nh, stream);   // the values are stored rotated: rotate the mix back
         // 6. sigmoid output gate (second half of each q_proj head row)
         K::native_qsa_gate_apply(sc.attn, q_proj, out, N * s.nh, s.hd, stream);
     } catch (const std::exception& e) {
@@ -381,12 +472,15 @@ bool attn_decode_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
         K::native_qsa_rms_norm_rope(k_proj, s.hd, w.k_g, sc.k, s.nkv, s.hd, s.n_rot, kEps, K::rope_scaling(), d.pos, stream);
         split_idx_kernel<<<(unsigned) ((qw + s.ixd + 255) / 256), 256, 0, stream>>>(idx_qk, sc.qi, sc.raw, 1, qw, s.ixd);
         K::native_qsa_rms_norm_rope(sc.qi, s.ixd, w.ixq_g, sc.qi, s.ixh, s.ixd, s.n_rot, kEps, K::rope_scaling(), d.pos, stream);
-        K::kv_append_step(st.k_pool, st.v_pool, st.page_table, d.steps, sc.k, v_proj, q, stream);
+        if (st.kv_fmt == kKvFp16) K::kv_append_step(st.k_pool, st.v_pool, st.page_table, d.steps, sc.k, v_proj, q, stream);
+        else kv_append_fmt(s, st, sc, sc.k, v_proj, 1, d.steps, stream);
         const K::QsaIndexerBuffers ib{st.ix_tail, st.ix_dead, st.ix_pooled, st.ix_block_pos};
         K::native_qsa_indexer_append(sc.raw, d.steps + K::kStepPos, 0, w.ixk_g, kEps, ib, q, st.max_ctx, K::rope_scaling(), stream);
         K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.qi, d.steps, 1, sc.max_blocks, q, sc.sel_scores, stream);          // capacity grid (active = -1)
         K::qsa_block_topk(sc.sel_scores, d.steps, 1, sc.max_blocks, sc.cap, q, sc.sel_ids, stream);
+        if (st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) s.nh, stream);
         K::qsa_decode_attn_batch(sc.q, pools_of(st), sc.sel_ids, d.steps, sc.cap, q, sc.attn_scratch, sc.attn, 1, stream);
+        if (st.kv_fmt == kKvK8V4 || st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.attn, (int64_t) s.nh, stream);
         K::native_qsa_gate_apply(sc.attn, q_proj, out, s.nh, s.hd, stream);
     } catch (const std::exception& e) {
         char dbg[512];

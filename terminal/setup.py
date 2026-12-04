@@ -7867,6 +7867,8 @@ def engine_exe(eng: Path) -> str:
         return str(SHAPE_ENGINE["local_exe"])
     if SHAPE_ENGINE.get("shape"):
         from strata_control import shape_engine
+        if SHAPE_ENGINE.get("program"):               # a component with two programs (strata-q4-lite): the one this model's source runs on
+            return engine_component.program_reference(shape_engine.component_id(SHAPE_ENGINE["shape"]), SHAPE_ENGINE["program"])
         return shape_engine.reference(SHAPE_ENGINE["shape"])
     return "component:strata-engine" if CONTROL else str(eng / EXE)
 
@@ -7958,7 +7960,7 @@ def write_setup_config(cfg_path: Path, cfg: dict, source: Path | None = None, ex
     to it: the keys setup does not write are carried over (carry_over), and the earlier file is kept as
     strata-<model>.json.bak when it changes.  `source`: an earlier install's config to carry the keys over from when
     this folder has none yet (a copy set up like the last one).  A line says what was kept, one what was not."""
-    if SHAPE_ENGINE.get("title") and SHAPE_ENGINE.get("shape") and cfg.get("exe") == engine_component.REFERENCE_PREFIX + "strata-" + SHAPE_ENGINE["shape"].replace("_", "-"):
+    if SHAPE_ENGINE.get("title") and SHAPE_ENGINE.get("shape") and engine_component.reference_component(cfg.get("exe")) == "strata-" + SHAPE_ENGINE["shape"].replace("_", "-"):
         cfg["shape_title"] = SHAPE_ENGINE["title"]                  # the engine's refusal at a start names the model, not the geometry (strata_control/shape_engine.py)
     old_path = cfg_path if cfg_path.is_file() else source
     old = None
@@ -11752,6 +11754,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     step(4, "the Qwen4-35B-A3B engine")
     SHAPE_ENGINE.clear()
     SHAPE_ENGINE["shape"], SHAPE_ENGINE["title"] = qwen4_family.SHAPE, fam["title"]
+    SHAPE_ENGINE["program"] = qwen4_family.STRATA_PROGRAM          # a .strata build runs on the standalone host in the same component folder: "component:strata-q4-lite/strata-q4-lite"
     llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, amd, cuda_tk, "none")
     engine_program = None
     if meta.get("component") == "missing":
@@ -11759,6 +11762,8 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     else:
         engine_program = Path(eng) / qwen4_family.EXE
         ok(f"engine: {engine_program}")
+        if not (Path(eng) / qwen4_family.STRATA_EXE).is_file():
+            warn(f"the installed engine has no {qwen4_family.STRATA_EXE} yet: {fam['title']} {model} starts after the engine is updated (Download / repair in the app, or `strata update`)")
 
     step(5, f"downloading {fam['title']} {model}")
     paths = {n: qwen4_fetch(a, n, folder, own) for n in files}

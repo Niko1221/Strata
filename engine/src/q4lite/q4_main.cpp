@@ -10,7 +10,7 @@
 //   --info                              print the file's tiers / codes and exit
 //   --mtp MTP.strata [--spec K]         speculative decoding (K drafts per round, 1..3, default 2) for --ids ... --gen N (greedy: the ids are the plain greedy ones)
 //   --prompts FILE --gen N [--mtp ...]  one comma-separated id list per line: plain greedy, then (with --mtp) speculative, compared, with tok/s and the acceptance per step
-// Options: --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
+// Options: --kv fp16|int8|fp8|k8v4|q4_0 (fp16) --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
 #include "strata/ling32/ling32_json.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
@@ -50,7 +50,11 @@ using namespace strata::q4lite;
 namespace {
 struct Opts {
     std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts;
-    int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, spec = 2;
+#if defined(STRATA_USE_HIP)
+    int gen = 0, max_tokens = 1024, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;   // HIP: 1024-token prompt chunks (R9700 Compact: 4K prefill 4.7 s at 256, 3.6 s at 1024)
+#else
+    int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;
+#endif
     bool info = false, version = false, capture = false, nan_check = true, profile = false;
     // --serve (q4_serve.hpp) and the flags of features that are not built yet (accepted, ignored, noted on stderr)
     bool serve = false;
@@ -124,6 +128,11 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--max-tokens") o.max_tokens = std::atoi(next());
         else if (a == "--max-ctx") o.max_ctx = std::atoi(next());
         else if (a == "--device") o.device = std::atoi(next());
+        else if (a == "--kv") {   // fp16 | int8 | fp8 | k8v4
+            const std::string v = next();
+            if (v == "fp16") o.kv_format = 0; else if (v == "int8") o.kv_format = 1; else if (v == "fp8") o.kv_format = 2; else if (v == "k8v4") o.kv_format = 3; else if (v == "q4_0" || v == "q4") o.kv_format = 4;
+            else { std::fprintf(stderr, "--kv must be fp16, int8, fp8, k8v4 or q4_0\n"); return false; }
+        }
         else if (a == "--top") o.top = std::atoi(next());
         else if (a == "--capture-dir") { o.capture_dir = next(); o.capture = true; }
         else if (a == "--info") o.info = true;
@@ -230,6 +239,7 @@ int main(int argc, char** argv) {
     EngineOptions eo;
     eo.max_tokens = o.max_tokens;
     eo.max_ctx = o.max_ctx;
+    eo.kv_format = o.kv_format;
     eo.device = o.device;
     eo.capture = o.capture;
     if (o.serve) eo.logits_rows = 16;   // the serve loop asks for the last row only
@@ -332,6 +342,7 @@ int main(int argc, char** argv) {
             while (done < ids.size()) {
                 const int n = static_cast<int>(std::min<size_t>(o.max_tokens, ids.size() - done));
                 const bool last = done + n == ids.size();
+                if (!last) eng.hint_next(ids.data() + done + n, static_cast<int>(std::min<size_t>(o.max_tokens, ids.size() - done - n)));
                 if (!eng.forward(ids.data() + done, n, last ? 1 : 0, nullptr, err, last ? &cur : nullptr)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
                 done += n;
             }
@@ -412,6 +423,7 @@ int main(int argc, char** argv) {
             const int P = static_cast<int>(ids.size());
             if (co + rows > P - 1 || rows > eo.max_tokens) { std::fprintf(stderr, "job %s: bad cont_offset / rows\n", id.c_str()); return 1; }
             const auto t0 = std::chrono::steady_clock::now();
+            double fwd_ms = 0;   // engine time of the prefill chunks (without the host top-k of the logits)
             eng.reset();
             const int K = std::min(o.top, V);
             std::vector<int32_t> top_ids(static_cast<size_t>(rows) * K);
@@ -426,7 +438,9 @@ int main(int argc, char** argv) {
                 const int lo_p = std::max(a, co), hi_p = std::min(b, co + rows);
                 const int nl = hi_p > lo_p ? hi_p - lo_p : 0;
                 if (nl && hi_p != b) { std::fprintf(stderr, "job %s: internal chunking error\n", id.c_str()); return 1; }
+                if (b < P - 1) eng.hint_next(ids.data() + b, std::min(o.max_tokens, P - 1 - b));
                 if (!eng.forward(ids.data() + a, n, nl, nl ? &lg : nullptr, err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+                fwd_ms += eng.last_forward_ms;
                 for (int r = 0; r < nl; ++r) {
                     const int row = lo_p - co + r;
                     const float* l = lg.data() + static_cast<size_t>(r) * V;
@@ -452,7 +466,8 @@ int main(int argc, char** argv) {
                 g << "{\"nan\": " << (nan ? "true" : "false") << "}\n";
             }
             const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            std::printf("job %s: %d tokens, %.1f s%s\n", id.c_str(), P, s, nan ? " NAN" : "");
+            std::printf("job %s: %d tokens, %.1f s (%.0f tok/s), engine %.2f s (%.0f tok/s)%s\n", id.c_str(), P, s, P / std::max(1e-9, s), fwd_ms * 1e-3, P / std::max(1e-9, fwd_ms * 1e-3), nan ? " NAN" : "");
+            if (eo.profile) std::printf("profile (ms per forward call, %d-token chunks):\n%s", eo.max_tokens, eng.profile_report(true).c_str());
             std::fflush(stdout);
             ++n_jobs;
         }
