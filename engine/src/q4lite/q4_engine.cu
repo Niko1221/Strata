@@ -313,6 +313,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         bool first = true;   // the first segment starts with the embedding
         auto seg_begin_layer = [&](int il) {};
         (void)seg_begin_layer;
+        // attention layers inside the graph (device-side position, constant-grid kernels) when the mixers support it: the only eager point left is the PLE gather
+        const bool attn_in_graph = I.mix->decode_graph_ok() && !std::getenv("STRATA_Q4_ATTN_EAGER");
+        if (attn_in_graph && !I.mix->set_decode_pos(pos_, s, err)) return false;
         int il = 0;
         bool carry_sub1 = false;   // layer il's attention mixer has just run eagerly: its inject and the mlp half come first in the next segment
         while (il < c.n_layers && ok) {
@@ -325,7 +328,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             std::vector<int> layers_here;
             for (int l = il; l < c.n_layers; ++l) {
                 layers_here.push_back(l);
-                if (m_->layers[l].is_full && !(l == il && carry)) { stop_attn = l; break; }
+                if (!attn_in_graph && m_->layers[l].is_full && !(l == il && carry)) { stop_attn = l; break; }
                 if (l + 1 < c.n_layers && m_->layers[l + 1].ple.present && I.ple) break;   // the next layer needs a PLE gather first
             }
             ok = run_seg([&](cudaStream_t st) -> bool {
@@ -336,8 +339,12 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     const Layer& Ly = m_->layers[l];
                     if (!(k == 0 && carry)) {
                         f_hc_read(Ly.hc_attn, true, st);
-                        if (Ly.is_full) break;   // the segment ends before the attention mixer
-                        if (!I.mix->gdn(l, I.x, I.xr, N, pos_, I.y, st, err)) return false;
+                        if (Ly.is_full) {
+                            if (!attn_in_graph) break;   // the segment ends before the attention mixer
+                            if (!I.mix->attn_decode(l, I.x, I.xr, I.y, st, err)) return false;
+                        } else if (!I.mix->gdn(l, I.x, I.xr, N, pos_, I.y, st, err)) {
+                            return false;
+                        }
                     }
                     f_inject(st);
                     f_hc_read(Ly.hc_mlp, false, st);
