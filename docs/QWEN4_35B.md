@@ -216,3 +216,18 @@ Run it on the CPU and keep it resident (no VRAM, no unload between pictures):
 The server adds `--vision` to the engine's arguments when the section is present.  Verified with a four-quadrant
 image: "Top-left: Red / Top-right: Green / Bottom-left: Blue / Bottom-right: Yellow", 1.0 s for encode + answer,
 reader at 916 MB RSS, `images: true` in `/health`.
+
+### Concurrent read + decode (`STRATA_PIPED_CONCURRENT=1`)
+
+The engine's reader-thread path (`generate.cpp:21161`, documented in BATCHING.md) decodes while a prompt is being
+read.  It was not on in the earlier runs; with it on:
+
+| Mixed workload | Writers before | Writers now | Reader now |
+| --- | ---: | ---: | ---: |
+| 3 writers + one 45K read | 9-33 tok/s | **29-47 tok/s** | 4,442 tok/s (was 5,900) |
+| 7 writers + one 45K read | 7-14 tok/s | **22-38 tok/s** | 4,260 tok/s (was 5,900) |
+
+Solo throughput does not regress; the 8-stream 512-token decode reaches **277.7 tok/s aggregate** (best measured),
+4 streams 132 tok/s at 53-72 per stream.  The trade is the reader: it reads about 25% slower while the slots
+decode.  This is the zero-engine-change answer to "one user reading must not stop the others"; the offline
+chunked-prefill work (a decode window between chunks) is only needed if the remaining gap matters.
