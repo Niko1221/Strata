@@ -122,3 +122,12 @@ left alone.
 - No app installer, no offline bundle and no hosted CI assets: this is an engine
   release, per the user's decision to leave the 0.11.0 app, Control `0.8.0` and
   profiles in place.
+
+**Note on the tag target.** The GitHub tag `v0.11.1` sits on `57cdef247` (the
+release commit). Moving it to `2dd1fc0cb` (this receipt and the `AGENTS.md`
+version line, which came after the release was published) was **rejected by a
+repository rule**: `! [remote rejected] v0.11.1 -> v0.11.1 (push declined due to
+repository rule violations)`. Release tags are immutable on this fork, which is
+the right default. The local tag object was moved (the rule only stops the push),
+so `git rev-list -n1 v0.11.1` reads `2dd1fc0cb` locally while GitHub's ref stays
+at `57cdef247`. The release itself targets the branch, so it is not affected.
