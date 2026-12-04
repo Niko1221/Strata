@@ -969,6 +969,14 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
     a_changes, e_changes = S.as_argv_changes(extra, bool_flags, word_flags) if extra else ({}, {})
     server_set = take_server_options(a_changes)              # a server setting (--set idle-unload=...) never rides to the engine
     arg_layers.layer(cfg, a_changes, prev, bool_flags)       # the one place that decides which value an option has
+    if is_qwen4 and not cfg.get(qwen4_family.LOOP_CONFIG_KEY):      # Loop is OFF (--loop off, or no Loop key): none of its flags stays, in either spelling, in "args" or in the person's copy in "user_args" (the layers above put them back from the installed config and the earlier launch)
+        from strata_control import user_args as _ua_off
+        loop_flags = frozenset(qwen4_family.ALL_LOOP_FLAGS)
+        for key in ("args", _ua_off.USER_KEY):
+            if isinstance(cfg.get(key), list):
+                cfg[key] = _ua_off.flat([g for g in _ua_off.groups(cfg[key]) if _ua_off.flag_of(g) not in loop_flags])
+        if not cfg.get(_ua_off.USER_KEY):
+            cfg.pop(_ua_off.USER_KEY, None)
     if e_changes:
         cfg["env"] = tune_knobs.apply_to_env(dict(cfg.get("env") or {}), e_changes)
     from strata_control import draft_layer

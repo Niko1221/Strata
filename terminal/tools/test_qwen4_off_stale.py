@@ -239,5 +239,44 @@ class ServeOff(unittest.TestCase):
                 self.assertIn("--mtp", self.start({**off, "mtp": True}))
 
 
+class LaunchOff(unittest.TestCase):
+    """`strata launch --loop off` (what the Docker image's LOOP=off, the app and the Terminal pass): off clears the key, the flags in both spellings, and the person's copy in user_args, even when the
+    installed config and the earlier launch config both still hold them."""
+
+    def derive(self, base, **kw):
+        from strata_cli.launch import runner as R
+        from strata_cli.launch import settings as S
+        from strata_control import tune_knobs
+        return R.derive_config(base, S.LaunchSettings(family="qwen4-35b-a3b", port=8123, **kw), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+
+    def stale(self, model_args):
+        flags = ["--loop-adapter", LOOP, "--loop-passes", "2", "--loop", "2", "--loop-file", LOOP, "--loop-direct-t1"]
+        return {"exe": "component:strata-q4-lite", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-balanced", "port": 8095, "drafting": "off", "thinking": "off",
+                "args": model_args + flags, "user_args": flags, "args_written": model_args, F.LOOP_CONFIG_KEY: LOOP, F.LOOP_DIRECT_CONFIG_KEY: True}
+
+    @mock.patch.dict(F.LOOP_READY, T.ALL_READY)
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, T.STRATA_READY)
+    def test_loop_off_leaves_no_flag_anywhere_and_loop_on_still_works(self):
+        for args in (["--model", "C:/m/Qwen4-35B-A3B-Balanced.strata", "--ple-gguf", "C:/m/ple.gguf", "--max-ctx", "32768"],
+                     ["--native", "C:/m/trunk40.gguf", "--ple-gguf", "C:/m/shard2.gguf", "--max-context", "32768"]):
+            with self.subTest(args=args[0]):
+                off = self.derive(self.stale(args), loop="off")
+                for flag in F.ALL_LOOP_FLAGS:
+                    self.assertNotIn(flag, off["args"], flag)
+                    self.assertNotIn(flag, off.get("user_args") or [], flag)
+                self.assertNotIn(F.LOOP_CONFIG_KEY, off)
+                self.assertNotIn(F.LOOP_DIRECT_CONFIG_KEY, off)
+                again = self.derive(off, loop="off")                    # the next launch reads the file just written
+                for flag in F.ALL_LOOP_FLAGS:
+                    self.assertNotIn(flag, again["args"], flag)
+                    self.assertNotIn(flag, again.get("user_args") or [], flag)
+                keep = {**self.stale(args), F.LOOP_CONFIG_KEY: LOOP}
+                with tempfile.TemporaryDirectory() as d:
+                    loop_file = Path(d) / F.LOOP_FILE
+                    loop_file.write_bytes(b"l")
+                    on = self.derive({**keep, F.LOOP_CONFIG_KEY: str(loop_file)}, loop="on")
+                self.assertTrue(on[F.LOOP_CONFIG_KEY].endswith(F.LOOP_FILE))
+
+
 if __name__ == "__main__":
     unittest.main()
