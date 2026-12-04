@@ -34,6 +34,18 @@ bool dense_i8_tc_prefill_enabled();
 bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int T, void* stream);
 
+struct DenseI8TcStackTarget {
+    const void* weights = nullptr;
+    float* y = nullptr;
+    int n_out = 0;
+};
+
+/// Launch 2–3 independent matrices sharing one activation in a single grid.
+/// Supports T in [1..32]; returns false if unsupported or invalid, in which case callers must launch separately.
+/// Descriptors reside on the host; output ranges must not overlap.
+bool dense_i8_tc_mmvq_stack(int ggml_type, const void* x_q8_1, const DenseI8TcStackTarget* targets,
+                             int n_targets, int n_in, int T, void* stream);
+
 /// Required scratch bytes for `dense_i8_tc_prefill` (holds quantized `block_q8_1` rows for `T` tokens of width `K`).
 size_t dense_i8_tc_prefill_scratch_bytes(int64_t T, int64_t K);
 

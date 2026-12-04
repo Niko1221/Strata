@@ -30,6 +30,9 @@
 #include "strata/kernels/s2_gemv_q8.hpp"
 #include "strata/kernels/s_gemv.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+#include "strata/kernels/dense_i8_tc.hpp"
+#endif
 #include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -240,14 +243,24 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     // S26 STRATA_LFUSE (gate_deferred): gate and up in one launch where the pair applies (bitwise the two calls).
     // When interleaved MMVQ covers gate/up (e.g. IQ4_XS / Q4_K / Q5_K / Q6_K) and q8_1_il scratch is provided,
     // use bit-exact native_mmvq_il instead of plain native_mmvq for much higher memory bandwidth.
-    const bool use_gu_il = (nw.q8_1_il != nullptr) && (n_tok >= 2) &&
+    bool stacked_gu = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    static const bool dense_stack = [] { const char* e = std::getenv("STRATA_DENSE_STACK"); return e && e[0] == '1'; }();
+    if (dense_stack && n_tok >= 9 && n_tok <= 32 && n_embd <= INT_MAX && n_ff <= INT_MAX &&
+        nw.gate_type == nw.up_type && dense_i8_tc_type_ok(nw.gate_type) && dense_i8_tc_decode_enabled()) {
+        const DenseI8TcStackTarget targets[] = {
+            {nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
+        stacked_gu = dense_i8_tc_mmvq_stack(nw.gate_type, x_q8_1, targets, 2, (int) n_embd, n_tok, stream);
+    }
+#endif
+    const bool use_gu_il = !stacked_gu && (nw.q8_1_il != nullptr) && (n_tok >= 2) &&
                            (native_mmvq_il_supported(nw.gate_type, n_tok, (int) n_ff) ||
                             native_mmvq_il_supported(nw.up_type, n_tok, (int) n_ff));
     if (use_gu_il) {
         native_q8_1_interleave(x_q8_1, nw.q8_1_il, (int) n_embd, n_tok, stream);
         native_mmvq_il(nw.gate_type, nw.gate_data, x_q8_1, nw.q8_1_il, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         native_mmvq_il(nw.up_type, nw.up_data, x_q8_1, nw.q8_1_il, up, (int) n_embd, (int) n_ff, n_tok, stream);
-    } else if (!(pair && nw.gate_type == nw.up_type &&
+    } else if (!stacked_gu && !(pair && nw.gate_type == nw.up_type &&
                  native_mmvq_pair(nw.gate_type, nw.gate_data, nw.up_data, x_q8_1, gate, up, (int) n_embd, (int) n_ff,
                                   n_tok, stream))) {
         native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);

@@ -64,6 +64,9 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+#include "strata/kernels/dense_i8_tc.hpp"
+#endif
 #include "strata/kernels/megakernel.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
 #include "strata/core/dispatch_stats.hpp"
@@ -203,6 +206,9 @@ inline bool g_qdedup() { static const bool on = [] { const char* v = std::getenv
 // fork F4 (Eddoursul): 2-4 token dense projections read an interleaved copy of the q8_1 activations (bitwise the same
 // outputs); STRATA_MMVQ_IL=0 keeps native_mmvq's multi-column kernels
 inline bool g_mmvq_il() { static const bool on = [] { const char* v = std::getenv("STRATA_MMVQ_IL"); return v == nullptr || v[0] != '0'; }(); return on; }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+inline bool dense_stack_on() { static const bool on = [] { const char* e = std::getenv("STRATA_DENSE_STACK"); return e && e[0] == '1'; }(); return on; }
+#endif
 // STRATA_SELECT_LONG=1 (opt-in): a window graph past select_long_at() cells takes the long-context QSA select
 // (qsa_block_topk_long's multi-CTA top-k through topk_scratch_, qsa_block_scores_long's shuffle-free decode scorer;
 // both compute capability 6.x by default, the same ids and score bits).  Each costs ~6 more kernels a call, which only
@@ -2196,10 +2202,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the GDN gates' branch could not join"; return false; }
                 }
                 if (!q8_attn) quant_in(xm, (int) N);
+                bool gdn_stacked = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
 #ifdef STRATA_WITH_LOOP
-                if (gdn_side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
+                const bool gdn_stack_allowed = !has_gdn_l;
 #else
-                if (side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
+                constexpr bool gdn_stack_allowed = true;
+#endif
+                if (gdn_stack_allowed && dense_stack_on() && n >= 9 && n <= 32 && wqkv->native_type == wg->native_type &&
+                    dense_i8_tc_type_ok(wqkv->native_type) && dense_i8_tc_decode_enabled()) {
+                    const DenseI8TcStackTarget targets[] = {
+                        {wqkv->native_data, qkv + (size_t) tb * C, (int) C},
+                        {wg->native_data, z_ + (size_t) tb * ZV, (int) ZV}};
+                    gdn_stacked = dense_i8_tc_mmvq_stack(wqkv->native_type, xq_, targets, 2, (int) N, n, cs);
+                }
+#endif
+#ifdef STRATA_WITH_LOOP
+                if (gdn_side_proj && !gdn_stacked) {   // the gate projection beside qkv and the conv
+#else
+                if (side_proj && !gdn_stacked) {
 #endif
                     // the branch reads F4's interleaved copy too (written on cs before the fork; bitwise native_mmvq's
                     // output), and qkv is recorded before the branch's launch, so its grid is dispatched first and the
@@ -2225,23 +2246,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                                  (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
                                  (int) HV, n, df_side_[0]);
-                    fork(1);
-                    native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n,
-                                df_side_[1]);
+                    if (!gdn_stacked) {
+                        fork(1);
+                        native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n,
+                                    df_side_[1]);
+                    }
                 }
 #ifdef STRATA_WITH_LOOP
                 const bool fuse_ab = fuse_convab_on() && !gdn_br && !batch_rec_ && !prof_on_ && !gdn_sidem && !has_ab_l;
                 strata::dispatch::notef("gdn layer: side_gates=%ld side_proj=%ld df_branch=%ld", (long) gdn_sidem, (long) gdn_side_proj, (long) gdn_br);
 #else
                 const bool fuse_ab = fuse_convab_on() && !br && !batch_rec_ && !prof_on_ && !sidem;   // the side mixer computes the gates on its branch
-                strata::dispatch::notef("gdn layer: side_gates=%ld side_proj=%ld df_branch=%ld", (long) sidem, (long) side_proj, (long) br);
+                strata::dispatch::notef("gdn layer: side_gates=%ld side_proj=%ld df_branch=%ld", (long) sidem, (long) (side_proj && !gdn_stacked), (long) br);
 #endif
+                strata::dispatch::notef("gdn layer: dense_stack=%ld", (long) gdn_stacked);
                 strata::dispatch::notef("gdn layer: conv+ab fused=%ld batch_rows=%ld", (long) fuse_ab, (long) batch_rec_);
 #ifdef STRATA_WITH_LOOP
-                if (!gdn_side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
+                if (!gdn_side_proj && !gdn_stacked) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
                 if (has_gdn_l) loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
 #else
-                if (!side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
+                if (!side_proj && !gdn_stacked) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
 #endif
                 stamp(l, 2, grp);
                 if (batch_rec_) {   // contiguous rows may be proposals for the same slot
@@ -2272,7 +2296,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (br) {   // gate, beta and z, before the recurrence reads them
 #endif
                     join(0);
-                    join(1);
+                    if (!gdn_stacked) join(1);
                 } else {
 #ifdef STRATA_WITH_LOOP
                 if (has_ab_l) {
@@ -2292,16 +2316,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                              n, cs);
                 stamp(l, 4, grp);
 #ifdef STRATA_WITH_LOOP
-                if (!gdn_side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                if (!gdn_side_proj && !gdn_stacked) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
                 if (has_gdn_l) loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
 #else
-                if (!side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                if (!side_proj && !gdn_stacked) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
 #endif
                 stamp(l, 5, grp);
 #ifdef STRATA_WITH_LOOP
-                if (gdn_side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                if (gdn_side_proj && !gdn_stacked && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
 #else
-                if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                if (side_proj && !gdn_stacked && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
 #endif
                     err = "verify: the gate projection's branch could not join";
                     return false;
@@ -2418,6 +2442,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
                 const bool qbr = br && qb;
 #endif
+                bool qsa_stacked = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+#ifdef STRATA_WITH_LOOP
+                const bool qsa_stack_allowed = !has_qsa_l;
+#else
+                constexpr bool qsa_stack_allowed = true;
+#endif
+                if (qsa_stack_allowed && dense_stack_on() && !qbr && n >= 9 && n <= 32 && wq->native_type == wk->native_type &&
+                    wq->native_type == wv->native_type && dense_i8_tc_type_ok(wq->native_type) && dense_i8_tc_decode_enabled()) {
+                    const DenseI8TcStackTarget targets[] = {
+                        {wq->native_data, qfull_ + tb * NH * 2 * HD, (int) (NH * 2 * HD)},
+                        {wk->native_data, kcur_ + tb * NKV * HD, (int) (NKV * HD)},
+                        {wv->native_data, vcur_ + tb * NKV * HD, (int) (NKV * HD)}};
+                    qsa_stacked = dense_i8_tc_mmvq_stack(wq->native_type, xq_, targets, 3, (int) N, n, cs);
+                }
+#endif
+                strata::dispatch::notef("qsa layer: dense_stack=%ld", (long) qsa_stacked);
+                const bool q_side_proj = side_proj && !qsa_stacked;
                 if (qbr) {
                     fork(0);
                     native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
@@ -2635,14 +2677,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // the attention's queries: the projection (mm on cs, which may read F4's interleaved copy; on a branch
                 // F4's kernel too, its copy written on cs before the fork - bitwise the same), the q/gate
                 // split with norm and RoPE, the rotation
-                const bool q_il = side_proj && g_mmvq_il() &&
+                const bool q_il = q_side_proj && g_mmvq_il() &&
                                   strata::kernels::native_mmvq_il_supported(wq->native_type, n, (int) (NH * 2 * HD));
                 auto q_chain = [&](cudaStream_t ns) -> bool {
-                    if (ns == cs) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
-                    else if (q_il) strata::kernels::native_mmvq_il(wq->native_type, wq->native_data, xq_, xil_,
-                                                                   qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), n, ns);
-                    else native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
-                                     (int) (NH * 2 * HD), n, ns);
+                    if (!qsa_stacked) {
+                        if (ns == cs) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
+                        else if (q_il) strata::kernels::native_mmvq_il(wq->native_type, wq->native_data, xq_, xil_,
+                                                                       qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), n, ns);
+                        else native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
+                                         (int) (NH * 2 * HD), n, ns);
+                    }
 #ifdef STRATA_WITH_LOOP
                     if (has_qsa_l)
                         loop_lora_add(xm, (int) N, qfull_ + (size_t) tb * NH * 2 * HD, (int) (NH * 2 * HD), pass, l,
@@ -2687,7 +2731,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     note_prio_tail(side_, 1);
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the indexer's branch could not join"; return false; }
                 }
-                if (side_proj) {   // the queries beside the keys and values (fork b063c13)
+                if (q_side_proj) {   // the queries beside the keys and values (fork b063c13)
                     if (q_il && !il_ready && n >= 2) {   // the copy before the fork (mm(wk) / mm(wv) on cs reuse it)
                         strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, n, cs);
                         il_ready = true;
@@ -2697,8 +2741,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 if (!sidem) idx_key(cs);
                 stamp(l, 7, grp);
-                mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
-                mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                if (!qsa_stacked) {
+                    mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                    mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                }
 #ifdef STRATA_WITH_LOOP
                 if (has_qsa_l) {
                     loop_lora_add(xm, (int) N, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
@@ -2783,7 +2829,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (qbr) {
                     join(1);   // the indexer query, for the block scores
                 } else {
-                    if (!side_proj && !q_chain(cs)) return false;
+                    if (!q_side_proj && !q_chain(cs)) return false;
                     if (!sidem) idx_query(cs);
                 }
                 stamp(l, 10, grp);
@@ -2798,7 +2844,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         strata::kernels::kv_stream_resolve_groups(rg, sel_ + (size_t) tb * cap_,
                                                                   step_ + tb * kStepCount, cap_, s, cs);
                     stamp(l, 12, grp);
-                    if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                    if (q_side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                         err = "verify: the queries' branch could not join";
                         return false;
                     }
@@ -2829,7 +2875,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                     stamp(l, 11, grp);
                     stamp(l, 12, grp);
-                    if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                    if (q_side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                         err = "verify: the queries' branch could not join";
                         return false;
                     }
@@ -2848,7 +2894,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         }
                         stamp(l, 11, grp);
                         stamp(l, 12, grp);
-                        if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                        if (q_side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                             err = "verify: the queries' branch could not join";
                             return false;
                         }
@@ -2867,7 +2913,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                           attn_ + t * NH * HD, 1, cs);
                         }
                     } else {
-                        if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                        if (q_side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                             err = "verify: the queries' branch could not join";
                             return false;
                         }
@@ -2909,7 +2955,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         }
                         stamp(l, 11, grp);
                     }
-                    if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                    if (q_side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                         err = "verify: the queries' branch could not join";
                         return false;
                     }
@@ -2937,7 +2983,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     err = "verify: the indexer's branch could not join";
                     return false;
                 }
-                if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                if (q_side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                     err = "verify: the queries' branch could not join";
                     return false;
                 }
