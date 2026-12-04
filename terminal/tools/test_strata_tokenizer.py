@@ -418,8 +418,19 @@ class PreTokenizerType(unittest.TestCase):
         self.assertEqual(q35, ["a\u0301", "-"])
         self.assertEqual(q2, ["a", "\u0301-"])
 
+    def test_qwen4_is_the_qwen35_rule_that_ignores_merges(self):
+        # llama.cpp L2586: `qwen4` = LLAMA_VOCAB_PRE_TYPE_QWEN35 + ignore_merges.  Same split, different BPE rule,
+        # so a qwen4 prompt must tokenize exactly like a qwen35 one piece-for-piece.
+        self.assertEqual(ST.pre_tokenizer_kind("qwen4"), "qwen35")
+        toks = ["a", "b", "ab", "a\u0301", "\u0301-"]
+        text = "a\u0301-ab"
+        self.assertEqual(ST.Tokenizer(toks, [], None, "qwen4")._split(text),
+                         ST.Tokenizer(toks, [], None, "qwen35")._split(text))
+        self.assertTrue(ST.Tokenizer(toks, [], None, "qwen4").ignore_merges)
+        self.assertFalse(ST.Tokenizer(toks, [], None, "qwen35").ignore_merges)
+
     def test_unknown_types_are_refused_with_the_name(self):
-        for p in ("qwen3", "qwen4", "default", "gpt2", "llama-bpe", "joyai-llm", "Qwen35", " qwen35"):
+        for p in ("qwen3", "default", "gpt2", "llama-bpe", "joyai-llm", "Qwen35", " qwen35"):
             with self.subTest(p):
                 self.assertIsNone(ST.pre_tokenizer_kind(p))
                 with self.assertRaises(ST.UnknownPreTokenizer) as cm:
@@ -434,7 +445,7 @@ class PreTokenizerType(unittest.TestCase):
         from gguf_writer import GGUFWriter
         w = GGUFWriter()
         w.add("tokenizer.ggml.model", "gpt2")
-        w.add("tokenizer.ggml.pre", "qwen4")
+        w.add("tokenizer.ggml.pre", "llama-bpe")
         w.add("tokenizer.ggml.tokens", ["a", "b"], "array:string")
         w.add("tokenizer.ggml.merges", ["a b"], "array:string")
         with tempfile.TemporaryDirectory() as d:

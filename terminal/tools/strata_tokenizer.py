@@ -94,6 +94,9 @@ O200K_PATTERN = (
     r"|\s+"
 )
 O200K_PRES = ("o200k", "o200k_base", "gpt-4o", "inkling", "inkling2")
+# Pre-tokenizers llama.cpp marks `ignore_merges = true`: a merge only applies to a piece that is a single token already
+# (llama-vocab.cpp L2586: `qwen4` sets it beside the qwen35 regex, O200K-style).
+IGNORE_MERGES_PRES = O200K_PRES + ("qwen4",)
 
 
 # The `qwen2` pre-tokenizer (Qwen2 / Qwen3-Next; llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN2,
@@ -141,7 +144,9 @@ def pre_tokenizer_kind(pre) -> str | None:
     """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "qwen2", "deepseek3", "o200k", or
     None for a type this file does not know.  An empty or missing value is the qwen35 default, as it always was."""
     p = "qwen35" if pre is None or pre == "" else str(pre)
-    if p == "qwen35":
+    # llama.cpp L2586: `qwen4` is LLAMA_VOCAB_PRE_TYPE_QWEN35 with `ignore_merges = true` - the same regex, a different
+    # BPE admission rule.  Transcribed from the oracle, not guessed from the name (see QWEN4_PRES below).
+    if p == "qwen35" or p == "qwen4":
         return "qwen35"
     if p == "qwen2":
         return "qwen2"
@@ -157,7 +162,7 @@ class Tokenizer:
                  pre: str = "qwen35", special_ids: dict[str, int] | None = None):
         self.tokens = tokens
         self.pre = pre
-        self.ignore_merges = pre in O200K_PRES
+        self.ignore_merges = pre in IGNORE_MERGES_PRES
         if pre_tokenizer_kind(pre) is None:
             # Not a fallback: another model's pre-tokenizer splits text differently, so encoding with the qwen35 rule would
             # change every prompt without any error (llama.cpp has one rule per `tokenizer.ggml.pre` type for the same reason).
