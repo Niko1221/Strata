@@ -28,7 +28,7 @@ struct SpecStats {
     long emitted = 0;                 // tokens produced (including the first one)
     long accepted[4] = {0, 0, 0, 0};  // accepted[j]: rounds in which draft j + 1 was accepted (all earlier ones too)
     long tried[4] = {0, 0, 0, 0};     // tried[j]: rounds in which draft j + 1 was compared (all earlier ones accepted)
-    double verify_ms = 0, mtp_ms = 0, total_ms = 0;
+    double verify_ms = 0, mtp_ms = 0, total_ms = 0, launch_ms = 0;   // graph mode: GPU time of the window + commit graphs (incl. the PLE gather idle), of the drafter graphs, host time of spec_launch
 };
 
 class Q4Mtp {

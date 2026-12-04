@@ -581,6 +581,7 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
             cudaEventRecord(ev[0], eng.stream());
             if (!eng.spec_launch(win, K + 1, err)) return false;
             cudaEventRecord(ev[1], eng.stream());
+            st.launch_ms += ms(t0, clk::now());
             if (!mtp.spec_enqueue_wait(eng.spec_dev(), K + 1, rep, err)) return false;
             const auto t1 = clk::now();
             {   // graph mode: verify_ms / mtp_ms are GPU times (events): the window + commit graphs, the drafter graphs
