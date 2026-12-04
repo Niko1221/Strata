@@ -915,6 +915,7 @@ class StrataEngine:
         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
         self.progress_ms = 0             # PP's own milliseconds since the prompt started (its third field)
         self.reused = 0                  # RESUME: prompt tokens not read again (a client takes them out of the work)
+        self.q4s_resident = None         # strata-q4-lite: (process, the last request's prompt + the tokens it made) - what the engine holds for the next one (Service._q4s_resume_ids)
         self.silent_note = None
         self.last_err = None
         self._last_exit_code = None
@@ -2941,6 +2942,9 @@ class StrataEngine:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
             head = "GEN 0 prefill=1"
         line = f"{head} {','.join(str(int(t)) for t in ids)}\n"   # (a bad id stays the request's own ValueError)
+        # strata-q4-lite keeps this prompt and the tokens it makes for the next request (q4_serve.hpp: prefix reuse); an ERR or a non-finite end leaves nothing known
+        held = list(ids) if getattr(self, "q4s_engine", False) is True and not embeddings and not prefill_only else None
+        self.q4s_resident = (proc0, held) if held is not None else None
         try:
             self.proc.stdin.write(line)
             self.proc.stdin.flush()
@@ -2998,6 +3002,8 @@ class StrataEngine:
                     stall_state.clear()
                 if line.startswith("T "):
                     allow = silence
+                    if held is not None:
+                        held.append(int(line[2:]))
                     if cancel.is_set():
                         return
                     t = int(line[2:])
@@ -3036,11 +3042,13 @@ class StrataEngine:
                     self._parse_done(line)
                     done = True
                     if self.last.get("finish") == "nonfinite":   # #879
+                        self.q4s_resident = None
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
                     self._raise_if_closed_under(self.last.get("finish"), cancel)
                     return
                 elif line.startswith("ERR"):
                     done = True
+                    self.q4s_resident = None
                     self._raise_if_fatal_gpu(line)
                     self._swallow_trailing_done(lines_q)  # an engine that ended the request on ERR may still print its DONE
                     raise ValueError(line[4:].strip())
@@ -3075,7 +3083,10 @@ class StrataEngine:
                         raise self._silent("the engine did not finish the request after it was stopped (STOP) "
                                            f"within {allow:.0f} s") from None
                     if line is None or line.startswith("ERR"):
+                        self.q4s_resident = None
                         break
+                    if held is not None and line.startswith("T "):
+                        held.append(int(line[2:]))   # made after the STOP: the engine holds it too
                     if line.startswith("STAT "):
                         self.stat = ling32_kind.parse_stat(line)
                     if line.startswith("DONE"):
@@ -6044,6 +6055,33 @@ class Service:
         if self.prompts is not None:
             self.prompts.forget(ids)
 
+    def _q4s_resume_ids(self, ids, kwargs):
+        """Qwen4 on strata-q4-lite: the prompt with the engine's own reply turns put back where the client sent them without their reasoning
+        (qwen4_dialect.splice_resident), so it extends what the engine holds and the conversation is not read again from its first token.  Every
+        other model, engine, a client that asks for preserve_thinking false, or a prompt that does not continue the engine's: `ids` unchanged."""
+        eng = self.engine
+        if getattr(self, "family", None) != "qwen4" or getattr(eng, "q4s_engine", False) is not True:
+            return ids
+        held = getattr(eng, "q4s_resident", None)
+        if not held or held[0] is None or held[0] is not getattr(eng, "proc", None) or (kwargs or {}).get("preserve_thinking") is False:
+            return ids
+        marks = getattr(self, "_q4s_marks", None)
+        if marks is None:
+            one = lambda s: self.tok.encode(s, parse_special=True)   # noqa: E731
+            ims, ime, te = one("<|im_start|>"), one(IM_END), one(THINK_END)
+            marks = self._q4s_marks = (ims[0], ime[0], te[0], one("assistant\n")) if len(ims) == len(ime) == len(te) == 1 else ()
+        if not marks:
+            return ids
+        out = qwen4_dialect.splice_resident(list(ids), held[1], im_start=marks[0], im_end=marks[1], think_end=marks[2], assistant=marks[3],
+                                            decode=self.tok.decode)
+        if out is ids or out == list(ids):
+            return ids
+        ctx = int(getattr(eng, "max_context", 0) or 0)
+        if ctx > 0 and len(out) > ctx - CTX_SLACK - fit_floor(ctx):     # the reasoning put back must not cost the answer its room: read it again instead
+            return ids
+        print(f"[strata] Qwen4: the client's history continues the engine's {len(held[1])} tokens once its reply turns keep their reasoning "
+              f"({len(ids)} -> {len(out)} prompt tokens)", flush=True)
+        return out
 
     def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
@@ -6073,6 +6111,10 @@ class Service:
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
+        if getattr(self, "family", None) == "qwen4" and not images_of(messages):
+            ids = self._q4s_resume_ids(ids, kwargs)
+
+
         if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
