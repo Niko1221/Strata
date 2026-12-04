@@ -99,6 +99,20 @@ struct AttnOptions {
 bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const float* q_proj, const float* k_proj, const float* v_proj,
               const float* idx_qk, int N, int pos0, float* out, cudaStream_t stream, std::string& err, const AttnOptions& opt = AttnOptions(),
               AttnVerifyBuf* vb = nullptr);
+// ---- graph-capturable single-token decode.  Everything that depends on the position lives in DEVICE memory (a step record {pos, n_kv, n_bid, width} and the rope
+// positions of the rows), written by attn_decode_set_pos BEFORE each graph launch (one 1-thread kernel launch outside the graph); attn_decode_dev then launches
+// only kernels whose arguments and grids are constant for the whole context (capacity-sized grids, counts read from the step record), so it can be captured once
+// and replayed for every token.  Needs a warm-up call outside the capture (lazy kernel attributes): attn_decode_dev once, eagerly, before the first capture.
+struct AttnDecodeDev {
+    int32_t* pos = nullptr;     // [16] the position, repeated (rope positions of the 16 query rows)
+    int32_t* steps = nullptr;   // [4] step record of the token
+};
+size_t attn_decode_dev_bytes();
+bool attn_decode_dev_assign(void* base, AttnDecodeDev& out);
+void attn_decode_set_pos(const AttnShape& s, const AttnDecodeDev& d, int pos, cudaStream_t stream);
+bool attn_decode_dev(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const AttnDecodeDev& d, const float* q_proj, const float* k_proj,
+                     const float* v_proj, const float* idx_qk, float* out, cudaStream_t stream, std::string& err);
+
 // the state after the first n_keep tokens of the window attn_run(..., vb) processed (0 <= n_keep <= vb.n): KV needs nothing (positions are overwritten), the indexer's
 // tail is restored and the kept tokens' raw keys re-appended
 bool attn_rollback(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, AttnVerifyBuf& vb, int n_keep, cudaStream_t stream,
