@@ -183,6 +183,15 @@ class ContextOverflow(unittest.TestCase):
         status, _, body = self.post(path, key, tight, 200)
         self.assertEqual(status, 200, body)
 
+    def test_agent_reserve_above_default_obeys_window_and_explicit_output_cap(self):
+        path, key = APIS[0]
+        agent = {"strata_min_completion_tokens": CTX}
+        for room, budget, expected in ((CTX // 4, None, 200), (CTX // 4 - 1, None, 400),
+                                       (200, 200, 200), (199, 200, 400)):
+            with self.subTest(room=room, budget=budget):
+                status, _, body = self.post(path, key, CTX - CTX_SLACK - room, budget, extra=agent)
+                self.assertEqual(status, expected, body)
+
     def test_one_token_of_room_still_answers_but_zero_is_rejected(self):
         for path, key in APIS:
             for fit in (False, True):

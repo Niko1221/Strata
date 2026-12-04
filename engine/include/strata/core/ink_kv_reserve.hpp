@@ -19,4 +19,14 @@ inline size_t ink_runner_ws_reserve_bytes(int max_slots, bool drafter_in_file) {
     return (max_slots >= 8 ? kInkWsReserveManySlotsBytes : kInkWsReserveFewSlotsBytes) + (drafter_in_file ? kInkWsReserveDrafterBytes : 0);
 }
 
+// A compact trunk whose experts are all on the card but not all SF4 (COMPACT_HYBRID with e.g. SQ-15, one slot): the workspaces after the K/V keep their
+// non-compact sizes (moe_ws S_K buffers, d_w_scratch, d_ctrl_*, d_img_emb, the BF16 screen, cuBLAS' own workspace, no slab), about 144 KiB more per batch row
+// and 116 MiB more fixed than COMPACT's 520 KiB per row + 237 MiB. RTX 5080, SQ-15, max_batch 256: ~471 MiB measured after the K/V; this gives 519 MiB.
+constexpr size_t kInkCompactResidentWsPerRowBytes = 664ull << 10;
+constexpr size_t kInkCompactResidentWsConstBytes  = 353ull << 20;
+
+inline size_t ink_compact_resident_ws_reserve_bytes(int max_batch) {
+    return (size_t)(max_batch > 0 ? max_batch : 1) * kInkCompactResidentWsPerRowBytes + kInkCompactResidentWsConstBytes;
+}
+
 }  // namespace strata::core

@@ -56,7 +56,7 @@ class SwiftPleShardPaths(unittest.TestCase):
             cat.tag_of.return_value = "swift-iq3_xxs"
             cat.installed_config.return_value = installed_json
             cat.tables.return_value = ({}, {"swift": {"tag": "swift-", "name": "swift-1.5"}}, [], "test")
-            cat.computer.return_value = mock.Mock(main_vram_gb=24.0)
+            cat.computer.return_value = mock.Mock(main_vram_gb=24.0, ram_gb=32.0)
 
             s = S.LaunchSettings(family="swift", model="IQ3_XXS", context=65536, model_path=None)
             r = runner.Runner(s, catalog=cat)

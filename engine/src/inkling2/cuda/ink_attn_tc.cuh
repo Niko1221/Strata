@@ -15,8 +15,8 @@
 // Tensor-core split-K: 32-key tiles, FP16 probabilities scaled by 2^15 for PV, FP32 denominator, per-row slices that depend only on the row's own key count.
 //
 // Semantics are those of the old kernel: bias = rel_table[row, head, min(qpos - key, 1024)], per-query sink in the denominator (folded into split 0 for a
-// plain step, into the tail slot of a verify step), 24:8 GQA, head_dim 128, FP16 and FP8 (E4M3 x per-(cell, head) FP32 scale) KV, host-tail cells
-// (kv.dev_cap / kv.host_cap) read like ink_kv_load4 does. K8V8 / K8V4 are not handled (the caller keeps the old kernel).
+// plain step, into the tail slot of a verify step), 24:8 GQA, head_dim 128, FP16, FP8 (E4M3), K8V8 (INT8), and K8V4 (INT8 K + packed INT4 V) KV, host-tail
+// cells (kv.dev_cap / kv.host_cap) read like ink_kv_load4 does.
 //
 // Partial layout (consumed by k_ink_flash_gqa_merge / _merge_h2 with n_splits = kInkTcSlots): slot s < kInkTcSplits is the s-th slice of the committed
 // keys [0, nc), slot kInkTcSplits is the verify tail (the row's own ancestors, FP32, exact) with the sink; inactive slots hold m = -1e30, l = 0.
@@ -26,6 +26,7 @@
 #include "ink_pdl_dev.cuh"
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 
@@ -86,12 +87,30 @@ __device__ __forceinline__ uint32_t e4m3x2_to_h2(uint32_t two) {
     const __half2_raw r = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(two & 0xFFFFu), __NV_E4M3);
     return (uint32_t)r.x | ((uint32_t)r.y << 16);
 }
+// 2 signed INT8 bytes -> 2 halves (exact in FP16 for [-128..+127])
+__device__ __forceinline__ uint32_t s8x2_to_h2(uint32_t two) {
+    const int8_t lo = (int8_t)(two & 0xFFu);
+    const int8_t hi = (int8_t)((two >> 8) & 0xFFu);
+    return pack_h2((float)lo, (float)hi);
+}
+// K8V8 V pre-scaled by 4.0f ([-508..+508], exact in FP16) while svs *= 0.25f so p * v_sc * 2^15 never saturates 65504!
+__device__ __forceinline__ uint32_t s8x2_v4x_to_h2(uint32_t two) {
+    const int8_t lo = (int8_t)(two & 0xFFu);
+    const int8_t hi = (int8_t)((two >> 8) & 0xFFu);
+    return pack_h2((float)((int)lo * 4), (float)((int)hi * 4));
+}
+// K8V4 packed byte (2 biased nibbles in [1..15] -> [-7..+7]) pre-scaled by 64.0f ([-448..+448], exact in FP16) while svs *= 1/64!
+__device__ __forceinline__ uint32_t u4x2_v64x_to_h2(uint32_t byte_val) {
+    const int lo = ((int)(byte_val & 0xFu) - 8) * 64;
+    const int hi = ((int)((byte_val >> 4) & 0xFu) - 8) * 64;
+    return pack_h2((float)lo, (float)hi);
+}
 
 // One cell of the global visit: the block's KV head of key `key` (the same addressing as ink_kv_load4).
 struct CellPtr {
-    const uint8_t* k;   // row of this head: 128 bytes (FP8) or 256 bytes (FP16)
-    const uint8_t* v;
-    const float* ks;    // FP8 only
+    const uint8_t* k;   // row of this head: 128 bytes (FP8/K8V8/K8V4) or 256 bytes (FP16)
+    const uint8_t* v;   // row of this head: 64 bytes (K8V4), 128 bytes (FP8/K8V8), or 256 bytes (FP16)
+    const float* ks;    // FP8 / K8V8 / K8V4
     const float* vs;
 };
 __device__ __forceinline__ CellPtr cell_of(const InkKvVisitDesc& kv, int sl, int key, int kh) {
@@ -104,6 +123,11 @@ __device__ __forceinline__ CellPtr cell_of(const InkKvVisitDesc& kv, int sl, int
         c.k = reinterpret_cast<const uint8_t*>(use_host ? kv.h_k_f16 : kv.k_f16) + hbase * 256;
         c.v = reinterpret_cast<const uint8_t*>(use_host ? kv.h_v_f16 : kv.v_f16) + hbase * 256;
         c.ks = nullptr; c.vs = nullptr;
+    } else if (kv.kv_fmt == 3) {
+        c.k = (use_host ? kv.h_k_f8 : kv.k_f8) + hbase * 128;
+        c.v = (use_host ? kv.h_v_f8 : kv.v_f8) + hbase * 64;
+        c.ks = (use_host ? kv.h_k_sc : kv.k_sc) + hbase;
+        c.vs = (use_host ? kv.h_v_sc : kv.v_sc) + hbase;
     } else {
         c.k = (use_host ? kv.h_k_f8 : kv.k_f8) + hbase * 128;
         c.v = (use_host ? kv.h_v_f8 : kv.v_f8) + hbase * 128;
@@ -150,8 +174,13 @@ __device__ __forceinline__ void load_tile(RawTile<FMT>& t, const InkKvVisitDesc&
         if (key < hi) {
             const CellPtr c = cell_of(kv, sl, key, kh);
             t.k[i] = __ldcs(reinterpret_cast<const uint4*>(c.k) + piece);
-            t.v[i] = __ldcs(reinterpret_cast<const uint4*>(c.v) + piece);
-            if constexpr (FMT == 1) {
+            if constexpr (FMT == 3) {
+                const uint2 vp = __ldcs(reinterpret_cast<const uint2*>(c.v) + piece);
+                t.v[i] = make_uint4(vp.x, vp.y, 0u, 0u);
+            } else {
+                t.v[i] = __ldcs(reinterpret_cast<const uint4*>(c.v) + piece);
+            }
+            if constexpr (FMT >= 1) {
                 t.ks[i] = __ldg(c.ks);
                 t.vs[i] = __ldg(c.vs);
             }
@@ -169,7 +198,7 @@ __device__ __forceinline__ void store_tile(const RawTile<FMT>& t, __half (*sk)[k
         if constexpr (FMT == 0) {
             *reinterpret_cast<uint4*>(&sk[j][piece * 8]) = t.k[i];
             *reinterpret_cast<uint4*>(&sv[j][piece * 8]) = t.v[i];
-        } else {
+        } else if constexpr (FMT == 1) {
             const uint32_t kw[4] = {t.k[i].x, t.k[i].y, t.k[i].z, t.k[i].w};
             const uint32_t vw[4] = {t.v[i].x, t.v[i].y, t.v[i].z, t.v[i].w};
             uint32_t ko[8], vo[8];
@@ -187,6 +216,46 @@ __device__ __forceinline__ void store_tile(const RawTile<FMT>& t, __half (*sk)[k
             if (piece == 0) {
                 sks[j] = t.ks[i];
                 svs[j] = t.vs[i];
+            }
+        } else if constexpr (FMT == 2) {
+            const uint32_t kw[4] = {t.k[i].x, t.k[i].y, t.k[i].z, t.k[i].w};
+            const uint32_t vw[4] = {t.v[i].x, t.v[i].y, t.v[i].z, t.v[i].w};
+            uint32_t ko[8], vo[8];
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                ko[2 * w] = s8x2_to_h2(kw[w]);
+                ko[2 * w + 1] = s8x2_to_h2(kw[w] >> 16);
+                vo[2 * w] = s8x2_v4x_to_h2(vw[w]);
+                vo[2 * w + 1] = s8x2_v4x_to_h2(vw[w] >> 16);
+            }
+            *reinterpret_cast<uint4*>(&sk[j][piece * 16]) = make_uint4(ko[0], ko[1], ko[2], ko[3]);
+            *reinterpret_cast<uint4*>(&sk[j][piece * 16 + 8]) = make_uint4(ko[4], ko[5], ko[6], ko[7]);
+            *reinterpret_cast<uint4*>(&sv[j][piece * 16]) = make_uint4(vo[0], vo[1], vo[2], vo[3]);
+            *reinterpret_cast<uint4*>(&sv[j][piece * 16 + 8]) = make_uint4(vo[4], vo[5], vo[6], vo[7]);
+            if (piece == 0) {
+                sks[j] = t.ks[i];
+                svs[j] = t.vs[i] * 0.25f;
+            }
+        } else {
+            const uint32_t kw[4] = {t.k[i].x, t.k[i].y, t.k[i].z, t.k[i].w};
+            uint32_t ko[8], vo[8];
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                ko[2 * w] = s8x2_to_h2(kw[w]);
+                ko[2 * w + 1] = s8x2_to_h2(kw[w] >> 16);
+            }
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                vo[b]     = u4x2_v64x_to_h2((t.v[i].x >> (8 * b)) & 0xFFu);
+                vo[4 + b] = u4x2_v64x_to_h2((t.v[i].y >> (8 * b)) & 0xFFu);
+            }
+            *reinterpret_cast<uint4*>(&sk[j][piece * 16]) = make_uint4(ko[0], ko[1], ko[2], ko[3]);
+            *reinterpret_cast<uint4*>(&sk[j][piece * 16 + 8]) = make_uint4(ko[4], ko[5], ko[6], ko[7]);
+            *reinterpret_cast<uint4*>(&sv[j][piece * 16]) = make_uint4(vo[0], vo[1], vo[2], vo[3]);
+            *reinterpret_cast<uint4*>(&sv[j][piece * 16 + 8]) = make_uint4(vo[4], vo[5], vo[6], vo[7]);
+            if (piece == 0) {
+                sks[j] = t.ks[i];
+                svs[j] = t.vs[i] * 0.015625f;
             }
         }
     }
@@ -253,7 +322,7 @@ __device__ __forceinline__ void tail_rows(const float* q, const float* rel_table
     }
 }
 
-// FMT 0 = FP16 KV, 1 = FP8 E4M3 KV. NBUF = number of K/V tile buffers in shared memory. D = tiles of raw K/V kept in flight in registers (1..3).
+// FMT 0 = FP16 KV, 1 = FP8 E4M3 KV, 2 = K8V8 (INT8 K and V), 3 = K8V4 (INT8 K, 4-bit V). NBUF = number of K/V tile buffers in shared memory. D = tiles of raw K/V kept in flight in registers (1..3).
 // nslab = number of 16-row slabs that compute (warps 0..nslab-1; rows of a group = 16 * nslab / 3); the other warps only load and convert.
 // Grid: (8 KV heads, nsp + 1, groups). y == nsp is the verify tail (tree mode only).
 template <int FMT, int NBUF, int D>
@@ -386,7 +455,7 @@ __global__ void __launch_bounds__(128, 2) k_ink_attn_tc(
                     const int j = 8 * n + 2 * c + e;
                     const int key = tile + j;
                     float ksc = 1.0f;
-                    if constexpr (FMT == 1) ksc = sm.ks[buf][j];
+                    if constexpr (FMT >= 1) ksc = sm.ks[buf][j];
                     float a = sc[n][e] * (ksc * scale), b = sc[n][2 + e] * (ksc * scale);
                     if (key < hi) {
                         if (near_rows) {
@@ -432,7 +501,7 @@ __global__ void __launch_bounds__(128, 2) k_ink_attn_tc(
 #pragma unroll
             for (int kk = 0; kk < 2; ++kk) {
                 float v0 = kPScale, v1 = kPScale, v2 = kPScale, v3 = kPScale;
-                if constexpr (FMT == 1) {
+                if constexpr (FMT >= 1) {
                     const float* svs = sm.vs[buf];
                     v0 = svs[16 * kk + 2 * c] * kPScale;     v1 = svs[16 * kk + 2 * c + 1] * kPScale;
                     v2 = svs[16 * kk + 8 + 2 * c] * kPScale; v3 = svs[16 * kk + 8 + 2 * c + 1] * kPScale;
@@ -608,12 +677,34 @@ inline void launch_one(cudaStream_t st, const float* q, const float* rel, const 
     k_ink_attn_tc<FMT, NBUF, D><<<grid, 128, kSmem, st>>>(q, rel, sinks, kv, slots, slot0, q_pos, tk, tv, anc, dep, anc_stride, chain_k, flags, pm, pl, po, M, rows_per_cta, nslab, nsp);
 }
 
+// STRATA_INK_TC_ATTN_MIN_CTX=<n>: below this KV capacity (kv.cap_pos: the allocated global positions, i.e. the context the run was started with, NOT the current
+// sequence length: the host does not know that during a captured step) the old kernel keeps the global visits. Default 0 = no gate (nothing changes for any format).
+inline int min_ctx_cur() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_INK_TC_ATTN_MIN_CTX");
+        return e ? std::max(0, std::atoi(e)) : 0;
+    }();
+    return v;
+}
+
+// K8V8 / K8V4 through this kernel are opt-in (STRATA_INK_TC_ATTN_KV8=1, or force_ref() == 1 in the tests): they are not bit-exact against the old kernel and the K8V4
+// quality is the K8V4 cache's own (KL ten times FP8's), so a card whose set carries TC_ATTN keeps the old kernel for them unless asked.
+inline bool kv8_enabled() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_INK_TC_ATTN_KV8");
+        return e && e[0] == '1';
+    }();
+    return v;
+}
+
 // Returns false when the kernel does not apply (the caller keeps the old one). tree = verify step (tk / tv / anc / dep set); else a plain step / batched rows.
 inline bool launch(cudaStream_t st, const float* q, const float* rel, const float* sinks, const InkKvVisitDesc& kv, const int32_t* slots, int slot0, const int32_t* q_pos,
                    const float* tk, const float* tv, const uint8_t* anc, const uint8_t* dep, int anc_stride, float* pm, float* pl, float* po, int M, int chain_k = 0, int flags = 0,
                    int nbuf = nbuf_cfg(), int depth = depth_cfg()) {
-    if (kv.is_swa || (kv.kv_fmt != 0 && kv.kv_fmt != 1) || M < 1) return false;
+    if (kv.is_swa || kv.kv_fmt > 3 || M < 1) return false;
     if (!tc_attn_dev_ok()) return false;   // sm_80+ only (mma.m16n8k16): an older card keeps the old kernels even if the part is asked for by name
+    if (kv.kv_fmt >= 2 && force_ref() != 1 && !kv8_enabled()) return false;   // K8V8 / K8V4: opt-in
+    if (force_ref() < 0 && kv.cap_pos < min_ctx_cur()) return false;
     const bool tree = (tk != nullptr);
     int nslab = 1, rows = 1;
     if (chain_k > 0) {   // batched drafting: M = slots x chain_k rows, one group per slot
@@ -630,6 +721,8 @@ inline bool launch(cudaStream_t st, const float* q, const float* rel, const floa
         launch_one<F, NB, DD>(st, q, rel, sinks, kv, slots, slot0, q_pos, tk, tv, anc, dep, anc_stride, chain_k, flags, pm, pl, po, M, rows, nslab);    \
         return true;                                                                                                                    \
     }
+    INK_TC_CASE(3, 2, 1) INK_TC_CASE(3, 2, 2) INK_TC_CASE(3, 2, 3) INK_TC_CASE(3, 1, 1) INK_TC_CASE(3, 1, 2) INK_TC_CASE(3, 1, 3)
+    INK_TC_CASE(2, 2, 1) INK_TC_CASE(2, 2, 2) INK_TC_CASE(2, 2, 3) INK_TC_CASE(2, 1, 1) INK_TC_CASE(2, 1, 2) INK_TC_CASE(2, 1, 3)
     INK_TC_CASE(1, 2, 1) INK_TC_CASE(1, 2, 2) INK_TC_CASE(1, 2, 3) INK_TC_CASE(1, 1, 1) INK_TC_CASE(1, 1, 2) INK_TC_CASE(1, 1, 3)
     INK_TC_CASE(0, 2, 1) INK_TC_CASE(0, 2, 2) INK_TC_CASE(0, 2, 3) INK_TC_CASE(0, 1, 1) INK_TC_CASE(0, 1, 2) INK_TC_CASE(0, 1, 3)
 #undef INK_TC_CASE
