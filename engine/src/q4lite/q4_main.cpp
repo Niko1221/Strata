@@ -8,7 +8,7 @@
 //                                       (int32 P, int32 K, ids[P,K], logits[P,K], lse[P]), DIR/<id>.R39.f32 (4 x 2048 streams after layer 39, last position)
 //                                       and DIR/<id>.gen.json ({"nan": bool})
 //   --info                              print the file's tiers / codes and exit
-//   --mtp MTP.strata [--spec K]         speculative decoding (K drafts per round, 1..3, default 2) for --ids ... --gen N (greedy: the ids are the plain greedy ones)
+//   --mtp MTP.strata [--spec K] [--mtp-vocab N (draft head over the first N token ids, default 65536, 0 = all)] [--spec-eager]         speculative decoding (K drafts per round, 1..3, default 2) for --ids ... --gen N (greedy: the ids are the plain greedy ones)
 //   --prompts FILE --gen N [--mtp ...]  one comma-separated id list per line: plain greedy, then (with --mtp) speculative, compared, with tok/s and the acceptance per step
 // Options: --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
 #include "strata/ling32/ling32_json.hpp"
@@ -47,7 +47,7 @@ using namespace strata::q4lite;
 namespace {
 struct Opts {
     std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts;
-    bool mtp_screen = false; int mtp_vocab = 0, gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, spec = 2;
+    bool mtp_screen = false; int mtp_vocab = 65536, gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, spec = 2;
     bool spec_eager = false, info = false, version = false, capture = false, nan_check = true, profile = false;
     // --serve (q4_serve.hpp) and the flags of features that are not built yet (accepted, ignored, noted on stderr)
     bool serve = false;
