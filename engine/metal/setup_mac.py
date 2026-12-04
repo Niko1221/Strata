@@ -138,7 +138,7 @@ def build_engine(llama: Path, jobs: int | None = None) -> Path:
     log = BUILD_DIR / "build.log"
     env = dict(os.environ, PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", ""))
     cfg = [tool("cmake"), "-S", str(ROOT / "metal"), "-B", str(BUILD_DIR), "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
-           f"-DCMAKE_MAKE_PROGRAM={tool('ninja')}", f"-DMETAL_CPP_DIR={mcpp}", *S.ggml_defs(llama)]
+           f"-DCMAKE_MAKE_PROGRAM={tool('ninja')}", f"-DMETAL_CPP_DIR={mcpp}"]
     build = [tool("ninja"), "-C", str(BUILD_DIR), "strata"] + (["-j", str(jobs)] if jobs else [])
     with open(log, "w", encoding="utf-8") as f:
         for cmd in (cfg, build):
@@ -474,7 +474,7 @@ def main(argv=None) -> int:
 
     # ---- 4. the engine
     S.step(4, "the Strata engine (Metal)")
-    llama = S.llama_override()                         # None: ggml is the vendored third_party/strata-ggml (STRATA_GGML_DIR overrides)
+    llama = S.llama_override()                         # None: the engine links no ggml
     S.ok(f"llama.cpp {S.LLAMA_CPP_COMMIT[:7]} (ggml, gguf-py)")
     if a.build:
         (BUILD_DIR / "BUILD.json").unlink(missing_ok=True)
@@ -525,7 +525,7 @@ def main(argv=None) -> int:
     # ---- 6. the pack and the MTP draft layer
     S.step(6, "preparing the model for Strata")
     pack = S.find_in(roots, f"packs/{tag.lower()}") or data / "packs" / tag.lower()
-    env = dict(os.environ, **S.gguf_py_env())
+    env = dict(os.environ)
     # The repack and the pack move 100+ GB through the disk and the pack's python holds up to 20 GB: no engine may run beside
     # them (an engine of 70-90 GB with a repack froze the 128 GB M5 Max twice).  A lock beside the GPU's file tells the engine
     # and start() to wait; a running engine stops setup here.

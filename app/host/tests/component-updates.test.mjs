@@ -25,8 +25,11 @@ function controlDir(parent, name, version) {
 test('only the update step may acquire: Control keeps STRATA_NO_ACQUIRE unless `acquire` is asked for', () => {
   const control = { dir: '/c', python: '/c/python/python3', cli: '/c/strata.py' };
   assert.equal(controlEnvironment(control, { env: {}, components: '/k' }).STRATA_NO_ACQUIRE, '1');
-  const env = controlEnvironment(control, { env: { STRATA_NO_ACQUIRE: '1' }, components: '/k', acquire: true });
+  const env = controlEnvironment(control, { env: {}, components: '/k', acquire: true });
   assert.equal('STRATA_NO_ACQUIRE' in env, false);
+  assert.equal('STRATA_NO_ACQUIRE' in controlEnvironment(control, { env: { STRATA_NO_ACQUIRE: '1' }, components: '/k', acquire: true }), false, 'the packaged host always has it set: the explicit step still downloads');
+  // a sandbox or offline QA run (STRATA_OFFLINE=1) keeps downloads off for the explicit steps too (0.2.25, INCIDENT-0224-owner-data)
+  assert.equal(controlEnvironment(control, { env: { STRATA_OFFLINE: '1' }, components: '/k', acquire: true }).STRATA_NO_ACQUIRE, '1');
   assert.equal(env.STRATA_COMPONENTS_DIR, '/k');
   assert.equal(env.PYTHONNOUSERSITE, '1');
 });
@@ -428,7 +431,7 @@ test('plain words in the app: codes, hashes and exit codes stay in details, neve
     assert.ok(plain.next.length > 0);
   }
   assert.match(plainUpdateError(new Error(raw[0])).message, /internet connection/);
-  assert.match(plainUpdateError(new Error(raw[4])).message, /Unload the model/);
+  assert.match(plainUpdateError(new Error(raw[4])).message, /Unload (?:the model|it in Models)/);
 });
 
 test('a failed update job shows plain words and keeps the technical reason as details', async () => {
@@ -461,4 +464,21 @@ test('the app updater and the host never reach the network by themselves: only c
   assert.equal(calls.length, 0, 'creating the updater makes no call');
   await updater.check();
   assert.equal(calls.length, 1);
+});
+
+test('rc1 fix #8: --want-engine goes to Control; an older Control that rejects it (argparse exit 2) is called again without it, once, for the check and for the update', async () => {
+  const control = { dir: '/c', python: '/c/python/python3', cli: '/c/strata.py' };
+  const seen = [];
+  const refuse = args => ({ code: 2, json: null, text: '', stderr: 'strata.py update: error: unrecognized arguments: --want-engine' });
+  const old = createControl({ control, run: async args => { seen.push(args.slice()); return args.includes('--want-engine') ? refuse(args) : { code: 0, json: { ok: true, engine: { status: 'install' }, results: [{ component: 'engine', status: 'updated' }] }, text: '', stderr: '' }; } });
+  const checked = await old.updateCheck({ feed: null, appVersion: null, wantEngine: true });
+  assert.equal(checked.ok, true);
+  const done = await old.update({ feed: null, engine: true, control: false, wantEngine: true });
+  assert.equal(done.ok, true);
+  assert.deepEqual(seen.map(a => a.includes('--want-engine')), [true, false, true, false], 'each call tried with the flag, then once without');
+  const fresh = [];
+  const current = createControl({ control, run: async args => { fresh.push(args.slice()); return { code: 0, json: { ok: true, results: [] }, text: '', stderr: '' }; } });
+  await current.update({ feed: null, engine: true, control: false, wantEngine: true });
+  await current.update({ feed: null, engine: true, control: false });
+  assert.deepEqual(fresh.map(a => a.includes('--want-engine')), [true, false], 'a Control that knows the flag is called once, and a plain update never carries it');
 });

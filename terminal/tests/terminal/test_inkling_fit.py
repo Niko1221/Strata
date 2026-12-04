@@ -34,30 +34,31 @@ class TestInklingFitAndHardwareSelection(unittest.TestCase):
             self.assertTrue(rec["fits"])
 
     def test_discrete_16gb_and_24gb_mac_select_sq15(self):
+        # (every plan here is the 32K plan: since 0.2.25 the default context is 128K, which test_inkling_default_context.py covers)
         # #6613: 16 GiB discrete GPU at 32K plans SQ-15 as safe hybrid (never OOMing on KV growth),
         # while speed preference selects 100%-VRAM SQ-10 and 24 GiB Mac UMA fits SQ-15 100% in memory.
         # quality: the biggest build with part of its experts in RAM (safe on HIP, slow); CUDA balanced: SQ-15 all in the card, K/V in RAM
-        rec_16 = inkling_fit.recommend(vram_gib=16, ram_gib=32, preference="quality")
+        rec_16 = inkling_fit.recommend(vram_gib=16, ram_gib=32, preference="quality", fp8_kv=False, ctx=32768)
         self.assertEqual(rec_16["build"], "SQ-15")
         self.assertEqual(rec_16["mode"], "ram_vram_zero_ssd")
         self.assertTrue(rec_16["fits"])
         self.assertLessEqual(rec_16["placement"]["vram_gb"], 10.6)
-        rec_16_cuda = inkling_fit.recommend(vram_gib=16, ram_gib=32, backend="cuda", preference="balanced")
+        rec_16_cuda = inkling_fit.recommend(vram_gib=16, ram_gib=32, backend="cuda", preference="balanced", fp8_kv=False, ctx=32768)
         self.assertEqual(rec_16_cuda["build"], "SQ-15")
         self.assertEqual(rec_16_cuda["mode"], "full_vram")
         self.assertGreater(rec_16_cuda["placement"]["host_kv_gb"], 0.5)
         # "balanced" with a backend that is not named, or HIP, keeps SQ-10 (the K/V grow pool of #6613 has no room beside SQ-15)
         for bkd in (None, "hip"):
-            rec_16_safe = inkling_fit.recommend(vram_gib=16, ram_gib=32, backend=bkd, preference="balanced")
+            rec_16_safe = inkling_fit.recommend(vram_gib=16, ram_gib=32, backend=bkd, preference="balanced", fp8_kv=False, ctx=32768)
             self.assertEqual(rec_16_safe["build"], "SQ-10", bkd)
             self.assertEqual(rec_16_safe["mode"], "full_vram", bkd)
 
-        rec_16_speed = inkling_fit.recommend(vram_gib=16, ram_gib=32, preference="speed")
+        rec_16_speed = inkling_fit.recommend(vram_gib=16, ram_gib=32, preference="speed", fp8_kv=False, ctx=32768)
         self.assertEqual(rec_16_speed["build"], "SQ-10")
         self.assertEqual(rec_16_speed["mode"], "full_vram")
         self.assertTrue(rec_16_speed["fits"])
 
-        rec_mac24 = inkling_fit.recommend(vram_gib=None, ram_gib=24, unified=True)
+        rec_mac24 = inkling_fit.recommend(vram_gib=None, ram_gib=24, unified=True, ctx=32768)      # 32K: see the 16 GB Mac above
         self.assertEqual(rec_mac24["build"], "SQ-15")
         self.assertEqual(rec_mac24["mode"], "full_vram")
         self.assertTrue(rec_mac24["fits"])
@@ -82,7 +83,8 @@ class TestInklingFitAndHardwareSelection(unittest.TestCase):
         self.assertEqual(rec_8["build"], "SQ-10")
         self.assertTrue(rec_8["fits"])
 
-        rec_mac16 = inkling_fit.recommend(vram_gib=None, ram_gib=16, unified=True)
+        # at 32K: the default context is 128K since 0.2.25, which a 16 GB Mac does not hold; it steps down (test_inkling_default_context.py), this test is about the build
+        rec_mac16 = inkling_fit.recommend(vram_gib=None, ram_gib=16, unified=True, ctx=32768)
         self.assertEqual(rec_mac16["build"], "SQ-10")
         self.assertTrue(rec_mac16["fits"])
 
@@ -99,8 +101,8 @@ class TestInklingFitAndHardwareSelection(unittest.TestCase):
         self.assertTrue(rec_strix["fits"])
 
     def test_4tier_host_kv_offload_and_low_vram_contract(self):
-        # Lossless FP16 KV stays default on 8/12/16/24 GiB GPUs via Host KV Offload (#552)!
-        p8 = inkling_fit.compute("SQ-10", 8, 32, 32768)
+        # `--kv fp16` (explicit): lossless FP16 KV on 8/12/16/24 GiB GPUs via Host KV Offload (#552). The default is FP8 since 0.2.24 (test_auto_kv_is_fp8 below).
+        p8 = inkling_fit.compute("SQ-10", 8, 32, 32768, fp8_kv=False)
         self.assertEqual(p8["kv_dtype"], "fp16")
         self.assertEqual(p8["kv_offload"], "on")
         self.assertGreater(p8["host_kv_gb"], 0.9)
@@ -117,7 +119,7 @@ class TestInklingFitAndHardwareSelection(unittest.TestCase):
         self.assertEqual(p8_vis["vram_gb"], p8_novis["vram_gb"])
 
         # 12 GiB + SQ-15 + 32K keeps > 7.5 GB hot 3x-looped experts in VRAM with lossless FP16 Host KV Offload
-        p12 = inkling_fit.compute("SQ-15", 12, 32, 32768)
+        p12 = inkling_fit.compute("SQ-15", 12, 32, 32768, fp8_kv=False)
         self.assertEqual(p12["kv_dtype"], "fp16")
         self.assertGreater(p12["vram_gb"], 7.5)
         self.assertEqual(p12["ssd_gb"], 0.0)
@@ -126,7 +128,7 @@ class TestInklingFitAndHardwareSelection(unittest.TestCase):
         # (12.28 GB experts leaves <100 MiB for HIP kv grow_pool); it keeps safe VRAM headroom (~10.44-10.53 GB experts)
         # while SQ-10 fits 100% in VRAM at 32K and SQ-15 fits 100% in VRAM at 8K.
         for v_16, bkd in ((15.92, "hip"), (15.92, None)):
-            p16 = inkling_fit.compute("SQ-15", v_16, 64, 32768, backend=bkd)
+            p16 = inkling_fit.compute("SQ-15", v_16, 64, 32768, backend=bkd, fp8_kv=False)
             self.assertEqual(p16["kv_dtype"], "fp16")
             self.assertFalse(p16["full_vram"], (v_16, bkd, p16))
             self.assertLessEqual(p16["vram_gb"], 10.6, (v_16, bkd, p16))
@@ -136,21 +138,21 @@ class TestInklingFitAndHardwareSelection(unittest.TestCase):
 
         # CUDA names itself: all 12.28 GB of SQ-15 experts in the card, the K/V in RAM (the engine does this by itself on a card this size;
         # an A4000 16 GB kept 0.4 GiB free after start-up and answered 8K prompts: RESULTS-0221-INKCUDA.md)
-        p16_cuda = inkling_fit.compute("SQ-15", 15.5, 64, 32768, backend="cuda")
+        p16_cuda = inkling_fit.compute("SQ-15", 15.5, 64, 32768, backend="cuda", fp8_kv=False)
         self.assertTrue(p16_cuda["full_vram"], p16_cuda)
         self.assertEqual(p16_cuda["ram_gb"], 0.0)
         self.assertGreater(p16_cuda["host_kv_gb"], 0.5)
 
-        p16_radeon_vis = inkling_fit.compute("SQ-15", 15.92, 64, 32768, vision=True, backend="hip")
+        p16_radeon_vis = inkling_fit.compute("SQ-15", 15.92, 64, 32768, vision=True, backend="hip", fp8_kv=False)
         self.assertFalse(p16_radeon_vis["full_vram"])
         self.assertLessEqual(p16_radeon_vis["vram_gb"], 10.0)
         self.assertEqual(p16_radeon_vis["ssd_gb"], 0.0)
 
-        p16_sq10 = inkling_fit.compute("SQ-10", 15.92, 64, 32768, vision=True, backend="hip")
+        p16_sq10 = inkling_fit.compute("SQ-10", 15.92, 64, 32768, vision=True, backend="hip", fp8_kv=False)
         self.assertTrue(p16_sq10["full_vram"])
         self.assertEqual(p16_sq10["ram_gb"], 0.0)
 
-        p16_sq15_8k = inkling_fit.compute("SQ-15", 16.0, 32, 8192)
+        p16_sq15_8k = inkling_fit.compute("SQ-15", 16.0, 32, 8192, fp8_kv=False)
         self.assertTrue(p16_sq15_8k["full_vram"])
 
         # 4 GiB & 6 GiB GPUs never produce negative VRAM; low-RAM 4 GiB auto-activates SSD tier
@@ -188,7 +190,7 @@ class TestInklingFitAndHardwareSelection(unittest.TestCase):
         # Discrete tiers: 4, 6, 8, 10, 12, 16, 24, 32 GiB
         for vram, ram in ((4, 16), (6, 16), (8, 32), (10, 32), (12, 32), (16, 64), (24, 64), (32, 128)):
             for b in all_builds:
-                p = inkling_fit.compute(b, vram, ram, 32768)
+                p = inkling_fit.compute(b, vram, ram, 32768, fp8_kv=False)      # the FP16 plan (the FP8 default needs less: test_auto_kv_is_fp8)
                 self.assertGreaterEqual(p["vram_gb"], 0.0, (vram, b, p))
                 self.assertGreaterEqual(p["ram_gb"], 0.0, (vram, b, p))
                 self.assertGreaterEqual(p["ssd_gb"], 0.0, (vram, b, p))

@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import difflib
 import re
+import sys
+from pathlib import Path
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any
 
@@ -28,9 +30,13 @@ ACCESS_WORDS = {"local": "This computer only", "lan": "My local network", "addre
                 "tailscale": "Tailscale"}
 TUNE_MODES = ("quick", "thorough", "skip")
 VISION_MODES = ("off", "on", "gpu", "cpu")
-MTP_MODES = ("on", "off")
+MTP_MODES = ("on", "off", "auto")             # auto: Ling-3.2-Air only (the engine decides at start; the default there); the other models take it as nothing said
 #: strata_control/split_engine.py MODES: the all-cards split engine on NVIDIA and AMD gfx1201 cards (auto = by itself where it is supported, the default)
 SPLIT_MODES = ("auto", "on", "off")
+#: Ling-3.2-Air (strata_control/ling32_family.py THINKING, TIERS; tests/terminal/test_ling32_launch.py keeps them the same)
+THINKING_MODES = ("on", "off")
+TIER_MODES = ("auto", "A", "B", "C")
+TURBO_SSD_NOTE = "--turbo-ssd: faster, may change answers. It only acts in tier C (part of the experts read from the SSD); off unless you ask."
 #: strata_control/drafting.py MODES (tests/terminal/test_drafting.py keeps the two the same)
 DRAFTING_MODES = ("auto", "mtp", "dflash2", "off")
 #: setup.py DRAFT_VOCABS (tests/terminal/test_launch_draft_vocab.py keeps the two the same)
@@ -119,6 +125,30 @@ def words_for(tokens: int) -> str:
     return f"about {int(round(words / mag) * mag):,} words"
 
 
+#: the name of a Hy4-Flash GGUF launch that was given none: the family's own, which is what the model's README tells people to stop
+#: (`strata launch --stop --preset hy4-flash`) and what launch-hy4-flash.sh saves it as
+HY4_GGUF_LAUNCH_NAME = "hy4-flash"
+
+
+def unnamed_hy4_gguf_name(s) -> str | None:
+    """The name a launch gets when its settings carry none and it is a Hy4-Flash GGUF: "hy4-flash", so that `--stop --preset hy4-flash` finds the
+    launch however it was started (there is one Hy4 GGUF engine at a time). None for every other launch: they keep "<model> <context>"."""
+    return HY4_GGUF_LAUNCH_NAME if is_hy4_gguf(s) and not getattr(s, "custom_id", None) else None
+
+
+def is_hy4_gguf(s) -> bool:
+    if s.family != "hy4-flash":
+        return False
+    if s.model_path:
+        path = Path(s.model_path).expanduser()
+        if path.is_dir():
+            if s.model and s.model != "Q4_K_M":
+                return False
+            return any(f for f in path.glob("*.gguf") if not f.name.lower().startswith("mmproj"))
+        return path.suffix.lower() == ".gguf"
+    return s.model == "Q4_K_M"
+
+
 @dataclass
 class LaunchSettings:
     """Every choice of `strata launch`. `None` means "the recommendation for this computer"."""
@@ -129,6 +159,12 @@ class LaunchSettings:
     model_path: str | None = None              # "Use model files I already have": a .gguf file or a folder
     custom_id: str | None = None               # a custom build (the person's own .strata / .gguf files): its run config's id (strata-<id>.json); family / model are its base model
     custom_label: str | None = None            # the display name the person gave that build (--custom-label); setup writes it into the run config
+    engine_path: str | None = None           # hy4-flash source build, kept in saved launch presets
+    pack_path: str | None = None
+    expert_vram: float | None = None           # hy4-flash resident expert budget, GiB
+    resident_experts: bool = False             # split hy4-flash trunk experts across GPU and RAM
+    dfly_model: str | None = None             # external hy4-flash draft GGUF
+    draft_tokens: int | None = None            # hy4-flash speculative tokens per verify window (1..7)
     data_dir: str | None = None                # where model files are stored (None: the Strata default)
     gpus: list[int] | None = None              # None = the engine's choice (all usable cards)
     gpu_roles: dict[str, str] | None = None    # {"1": "main", "0": "helper", "2": "off"}: a role for every card; None = the recommendation
@@ -139,6 +175,12 @@ class LaunchSettings:
     drafting: str | None = None                # None = Auto (recommended): the table in strata_control/drafting.py; mtp | dflash2 | off choose one. Saved in the launch config
     draft_vocab: str | None = None              # setup's token subset for the MTP/DFlash2 draft head
     split_engine: str | None = None            # None = auto (the all-cards split engine runs by itself where it is supported); on | off. Saved in the preset and the launch config
+    thinking: str | None = None                # Ling-3.2-Air: on | off (None = the model's default, off: it answers at once; a request can ask the other way)
+    tier: str | None = None                    # Ling-3.2-Air: auto | A | B | C (None = auto: Strata chooses from video memory, RAM and disk)
+    vram_budget: float | None = None           # Ling-3.2-Air: GiB of the card the engine may use (None = what is free)
+    ram_budget: float | None = None            # Ling-3.2-Air: GiB of RAM the engine may hold (None = the available RAM less 6 GiB)
+    expert_skip: str | None = None             # Ling-3.2-Air expert skip: None = as installed (off), "off", "medium" (--skip-tau 0.05: faster, slightly less exact; the NVIDIA 24 GB class in tier B / C on Linux only)
+    turbo_ssd: bool = False                    # Ling-3.2-Air tier C: skip cold experts once memory covers enough of the routing weight: faster, may change answers (off unless asked)
     mtp: str | None = None                     # None = as installed (draft layer on); "off" starts without it (less graphics memory and RAM, slower); "on" overrides an installed "off"
     tune: str = "skip"                         # quick | thorough | skip
     tune_allow_small: bool = False             # the "answer-changing" tick, off by default, as in the app
@@ -174,6 +216,18 @@ class LaunchSettings:
             clean["extra"] = {str(k): str(v) for k, v in clean["extra"].items()}
         else:
             clean.pop("extra", None)
+        if clean.get("family") == "hy4next":
+            clean["family"] = "hy4-flash"
+            overrides = clean.get("extra", {})
+            for key in list(overrides):
+                for old, new in (("STRATA_HY4_", "STRATA_HY4_FLASH_"), ("HY4_", "HY4_FLASH_")):
+                    if key.startswith(old) and not key.startswith(new):
+                        overrides.setdefault(new + key[len(old):], overrides.pop(key))
+                        break
+        # Older hy4-flash presets named a prefetch size. It cannot determine whether
+        # the caller wants a full host copy or exclusive ownership of each expert.
+        if clean.get("family") == "hy4-flash" and (data or {}).get("expert_host") is not None and "resident_experts" not in clean:
+            clean.setdefault("extra", {}).setdefault("--expert-host", str(data["expert_host"]))
         return cls(**clean)
 
     def copy(self, **changes: Any) -> "LaunchSettings":
@@ -278,7 +332,7 @@ def max_parallel(family: str | None, vendor: str | None = None) -> int:
     """The most slots the engine of this family really runs (one card)."""
     if family == "inkling-2-mini":
         return INKLING_MAX_PARALLEL
-    if family == "hy4-flash":
+    if family in ("hy4-flash", "ling-3.2-air"):
         return 1
     return QWEN_WINDOW.get(str(vendor or "").lower(), QWEN_WINDOW_OTHER)
 
@@ -334,6 +388,11 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
             out.append(Notice("warn", f"Hy4-Flash answers one request at a time, so --parallel {s.parallel} is not used.",
                               "Other requests wait their turn. Inkling-2-Mini runs up to 64 at once."))
         return out
+    if s.family == "ling-3.2-air":
+        if int(s.parallel) > 1:
+            out.append(Notice("warn", f"Ling-3.2-Air answers one request at a time, so --parallel {s.parallel} is not used.",
+                              "Other requests wait their turn. Inkling-2-Mini runs up to 64 at once."))
+        return out
     cap = max_parallel(s.family, vendor)
     if int(s.parallel) > cap:
         out.append(Notice("warn", f"{s.parallel} requests at once is more than this engine runs on one card: it keeps {cap} (its batch window holds {cap} requests).",
@@ -347,8 +406,106 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
     return out
 
 
+def old_nvidia_cards(cards) -> list[dict]:
+    """The NVIDIA cards in `cards` with a compute capability from 6.0 to 7.0 (GTX 10, Titan Xp, P100, V100): a card dict's `arch` / `cc` as 61, "sm_70" or "6.1"."""
+    import re
+    out = []
+    for c in cards or []:
+        if str(c.get("vendor") or "nvidia").lower() not in ("nvidia", "cuda"):
+            continue
+        m = re.search(r"(\d)\.?(\d)\b", str(c.get("arch") or c.get("cc") or "").replace("sm_", ""))
+        if m and 60 <= int(m.group(1)) * 10 + int(m.group(2)) < 75:
+            out.append(c)
+    return out
+
+
+def expert_skip_applies(s: LaunchSettings, comp) -> bool:
+    """Is the Ling expert skip offered on this computer for these settings (ling32_fit.expert_skip_applies: NVIDIA, Linux, the 24 GB class, a plan in tier B or C).  Never raises."""
+    try:
+        if s.family != "ling-3.2-air" or str(getattr(comp, "engine_vendor", "") or "").lower() != "nvidia":
+            return False
+        from strata_control import ling32_family, ling32_fit
+        vram_gb = getattr(comp, "main_vram_gb", None) or None
+        mtp_mode = ling32_fit.mtp_mode(s.mtp, default_on=ling32_family.DEFAULT_MTP, vram_gib=vram_gb, unified=False)
+        adv = ling32_fit.advise(vram_gb, float(getattr(comp, "ram_gb", 0.0) or 0.0), unified=False, tier=s.tier or "auto", vram_budget_gib=s.vram_budget or 0.0, ram_budget_gib=s.ram_budget or 0.0,
+                                turbo_ssd=bool(s.turbo_ssd), ctx=s.context, vision=s.vision not in ("off", "no"), vision_device=s.vision if s.vision in ("gpu", "cpu") else "auto",
+                                mtp="auto" if mtp_mode == "auto" else mtp_mode == "on", backend="cuda", card_gib=vram_gb)
+        return ling32_fit.expert_skip_applies("cuda", vram_gb, adv.get("tier"))
+    except Exception:                                         # noqa: BLE001
+        return False
+
+
+def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, disk_free_gb: float | None = None, unified: bool = False, vendor: str | None = None,
+                 cards=None) -> list[Notice]:
+    """Ling-3.2-Air: what the memory tier will be on this computer and what the person chose for it (strata_control/ling32_fit.py, the engine's planner): the tier and its
+    speed as one warning when the model is not all in video memory, the --turbo-ssd note (faster, may change answers), and a plain line for a Ling-only flag given to another
+    model.  Never an error: recommend, never force."""
+    out: list[Notice] = []
+    is_ling = s.family == "ling-3.2-air"
+    chose = [n for n, v in (("--thinking", s.thinking), ("--tier", s.tier if s.tier not in (None, "auto") else None), ("--vram-budget-gib", s.vram_budget),
+                            ("--ram-budget-gib", s.ram_budget), ("--turbo-ssd", s.turbo_ssd or None)) if v]
+    if not is_ling:
+        if chose and s.family:
+            out.append(Notice("warn", f"{', '.join(chose)} {'is' if len(chose) == 1 else 'are'} for Ling-3.2-Air only and {'is' if len(chose) == 1 else 'are'} not used with this model.", ""))
+        return out
+    try:
+        from strata_control import ling32_family, ling32_fit
+        mtp_mode = ling32_fit.mtp_mode(s.mtp, default_on=ling32_family.DEFAULT_MTP, vram_gib=vram_gb, unified=bool(unified))      # auto (the default), on (forced) or off
+        engine_backend = {"amd": "hip", "intel": "sycl" if ling32_family.sycl_available() else "cuda", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")      # the chunk of the card class follows the backend (Intel only once its engine ships: the notice below says it)
+        adv = ling32_fit.advise(vram_gb, float(ram_gb or 0.0), unified=unified, disk_free_gb=disk_free_gb, tier=s.tier or "auto", vram_budget_gib=s.vram_budget or 0.0,
+                                ram_budget_gib=s.ram_budget or 0.0, turbo_ssd=bool(s.turbo_ssd), ctx=s.context, vision=s.vision not in ("off", "no"),
+                                vision_device=s.vision if s.vision in ("gpu", "cpu") else "auto", mtp="auto" if mtp_mode == "auto" else mtp_mode == "on", backend=engine_backend, pin_half=sys.platform == "win32")
+    except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
+        return out
+    v = str(vendor or "").lower()
+    if v == "intel" and not ling32_family.sycl_available():
+        out.append(Notice("warn", "Ling-3.2-Air has no Intel engine yet (it runs on NVIDIA, AMD and Apple Silicon).", "It will not start on this computer until one exists."))
+    elif v == "intel":
+        level, words = ling32_family.sycl_support(next((c.get("name") for c in (cards or []) if str(c.get("vendor") or "").lower() == "intel"), None))
+        if level != "tested":
+            out.append(Notice("warn", f"Ling-3.2-Air on Intel Arc: {words}.", "The first start compiles the kernels for this card (a few minutes); later starts are quick."))
+        if not ling32_family.SYCL_MTP_VERIFIED and s.mtp in (None, "auto"):
+            out.append(Notice("warn", "Ling-3.2-Air on Intel Arc starts without MTP (the faster-writing helper is not verified on Intel yet).", "--mtp on asks for it."))
+    elif v == "amd":
+        out.append(Notice("warn", "Ling-3.2-Air on AMD: tested on Radeon RX 9070 and Strix Halo class cards (RDNA 4, gfx1201 and gfx1151); other cards run unverified, older ones use slow fallback kernels.",
+                          "Windows and Linux; the engine picks its kernels by the card."))
+    elif v == "apple":
+        low = ling32_family.metal_ram_below_advice(ram_gb)
+        out.append(Notice("warn", "Ling-3.2-Air on a Mac keeps the whole model in memory (about 84 GiB, no tiers; pictures are read on the Mac's GPU). " + ling32_family.metal_ram_advice(),
+                          (f"This Mac has {float(ram_gb):.0f} GB of memory: it is started anyway." if low else "")))
+    elif v and v not in ("nvidia", "cuda"):
+        out.append(Notice("warn", "Ling-3.2-Air runs on NVIDIA, AMD and Apple Silicon computers; this one is none of them.", "It will not start on this computer."))
+    if v in ("nvidia", "cuda", "") and (old := old_nvidia_cards(cards)):                     # the owner (2026-12-02): V100 and GTX 10 are supported, with their honest speed
+        out.append(Notice("warn", f"{', '.join(str(c.get('name') or 'This card') for c in old)}: no tensor cores for this engine, so Ling-3.2-Air runs on it with plain kernels (its CUDA 12 package), slower than on an RTX 20 series or newer.",
+                          "It starts without any switch; the memory plan says how much of the model sits on the card."))
+    if not adv["plan"]["ok"] and v != "apple":
+        out.append(Notice("warn", adv["plan"]["error"], "The engine would stop at the start with this choice. Take --tier away to let Strata choose."))
+    elif adv["tier"] not in (None, "A") and v != "apple":              # a Mac has no tiers (its own notice above)
+        out.append(Notice("warn", f"Memory tier {adv['tier']} ({ling32_fit.TIER_WORDS[adv['tier']]}) on this computer: {adv['speed']}.",
+                          "A card with more video memory, or more RAM, moves it up a tier." if adv["tier"] == "B" else "More RAM or video memory shortens the SSD reads; an NVMe drive matters most."))
+    if mtp_mode == "auto" and adv["tier"] == "B":           # the engine measures the card's link at start and loads the sidecar only over a fast one: said once, with the way to force or drop it
+        out.append(Notice("warn", ling32_fit.MTP_AUTO_NOTE, "--mtp on forces it, --mtp off leaves it out."))
+    if s.mtp == "on":                                       # asked for by hand: what it is, and the licence (on by default it is part of the plan and says nothing more)
+        out.append(Notice("warn", ling32_fit.MTP_NOTE if adv["tier"] in ("A", None) else ling32_fit.MTP_NOTE_TIERED, "Take --mtp on away (or --mtp off) to start without it."))
+        if ling32_fit.mtp_small_card(vram_gb, bool(unified)):
+            out.append(Notice("warn", ling32_fit.MTP_SMALL_CARD_NOTE, ""))
+        from strata_control import ling32_family
+        out.append(Notice("warn", f"MTP sidecar licence: {ling32_family.MTP_LICENSE['spdx']}. {ling32_family.MTP_LICENSE['attribution']}", ""))
+    if s.expert_skip == "medium":
+        out.append(Notice("warn", ling32_fit.EXPERT_SKIP_NOTE if ling32_fit.expert_skip_applies(engine_backend, vram_gb, adv["tier"]) else
+                          "--expert-skip changes nothing here: it is offered for an NVIDIA card of the 24 GB class (3090, 4090) on Linux when the plan streams experts (tier B or C).", ""))
+    if s.turbo_ssd:
+        out.append(Notice("warn", ling32_fit.TURBO_SSD_NOTE if adv["tier"] == "C" else "--turbo-ssd changes nothing here: it only acts in tier C and this computer plans another tier.",
+                          "Take the flag away to get exact answers again."))
+    return out
+
+
 def check_context(s: LaunchSettings, *, max_fit_tokens: int | None = None) -> list[Notice]:
     out: list[Notice] = []
+    if is_hy4_gguf(s):
+        if s.context and s.context > 131072:
+            out.append(Notice("warn", f"{context_label(s.context)} is more than Hy4-Flash is set up for (128K).", ""))
+        return out
     if s.context is not None and s.context > 262144:
         out.append(Notice("warn", f"{context_label(s.context)} is more than the model was trained on (256K).",
                           "Setup adds rope scaling for it (experimental); answers may get less reliable."))
@@ -390,7 +547,7 @@ def settings_from_pairs(pairs: list[str]) -> dict[str, str]:
 #: Options whose value is a WORD the engine reads (on, off, auto, none): the word goes through as typed (none since DeepSeek's --dspark left, #3959).
 #: --draft (Inkling-2-Mini): `on` asks for DFlash 2 by name, so the engine never leaves it out to keep the model on the card; without this the word "on" read as "the flag is present"
 #: and the engine got a bare `--draft` (`strata launch --set draft=on`, the Advanced screen).
-WORD_VALUE_FLAGS: frozenset[str] = frozenset({"--draft"})
+WORD_VALUE_FLAGS: frozenset[str] = frozenset({"--draft", "--prefetch"})        # --prefetch on|off is Ling-3.2-Air's engine option (the lookahead prefetch): a bare --prefetch would swallow the next flag
 
 
 def as_argv_changes(extra: dict[str, str], bool_flags: frozenset[str],
@@ -439,6 +596,12 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
                 parts.append(f"--model {s.model.lower()}" + (f" --family {s.family}" if s.family and s.family != "qwen" else ""))
         if s.data_dir:
             parts.append(f'--data-dir "{s.data_dir}"')
+        for key in ("engine_path", "pack_path", "expert_vram", "draft_tokens", "dfly_model"):
+            value = getattr(s, key)
+            if value is not None:
+                parts.append(f'--{key.replace("_", "-")} "{value}"')
+        if s.resident_experts:
+            parts.append("--resident-experts")
         if s.context:
             parts.append(f"--context {context_label(s.context).lower()}")
         if s.kv:
@@ -455,6 +618,18 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
             parts.append(f"--draft-vocab {s.draft_vocab}")
         if s.split_engine:
             parts.append(f"--split-engine {s.split_engine}")
+        if s.thinking:
+            parts.append(f"--thinking {s.thinking}")
+        if s.tier and s.tier != "auto":
+            parts.append(f"--tier {s.tier}")
+        if s.vram_budget:
+            parts.append(f"--vram-budget-gib {s.vram_budget:g}")
+        if s.ram_budget:
+            parts.append(f"--ram-budget-gib {s.ram_budget:g}")
+        if s.turbo_ssd:
+            parts.append("--turbo-ssd")
+        if s.expert_skip:
+            parts.append(f"--expert-skip {s.expert_skip}")
         parts.append(f"--tune {s.tune}")
         if s.tune_allow_small:
             parts.append("--tune-allow-small")
@@ -467,6 +642,12 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
     for k, v in sorted(s.extra.items()):
         if k == "STRATA_INK_TAIL_SKIP" and v in ("turbo", "turbo-max"):
             parts.append("--" + v)                      # the copyable line says --turbo / --turbo-max, as typed
+            continue
+        if k == "STRATA_DETERMINISTIC" and v == "1":
+            parts.append("--deterministic")              # the copyable line says --deterministic, as typed
+            continue
+        if k == "STRATA_INK_FAST_KERNELS" and v == "1":
+            parts.append("--fast-kernels")               # the copyable line says --fast-kernels, as typed
             continue
         parts.append(f"--set {k[2:] if k.startswith('--') else k}={v}" if v else f"--set {k[2:] if k.startswith('--') else k}")
     return " ".join(parts)
