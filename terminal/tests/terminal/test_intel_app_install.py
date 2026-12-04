@@ -275,7 +275,8 @@ class SetupControlMode(unittest.TestCase):
                 mock.patch.object(setup, "prepare_pack_only", fake_pack), \
                 mock.patch.object(intel_app, "arc_cards", lambda root="": [dict(A750)]), \
                 mock.patch("strata_cli.launch.adopt.intel_driver", lambda: driver), \
-                mock.patch.object(intel_app, "supported_here", lambda platform=None: True):
+                mock.patch.object(intel_app, "supported_here", lambda platform=None: True), \
+                mock.patch.object(sys, "platform", "linux"):       # the Linux Arc route these tests describe (Windows runs only the packs QFN-B70 gated: route_here, adopt.py win_sycl)
             return setup.intel_control_setup(a)
 
     def test_the_pack_and_the_run_config_are_written_as_the_terminal_writes_them(self):

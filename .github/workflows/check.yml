@@ -117,7 +117,11 @@ jobs:
       matrix:
         include:
           - { name: cpu CMake preset (MSVC), only: cmake-cpu }
-          - { name: Python tests/, only: py-tests }
+          # the whole of terminal/tests takes more than an hour on this runner (it hit the 3600 s limit at 90 %): four jobs, each a quarter of the test files
+          - { name: Python tests/ (1 of 4), only: py-tests, shard: "1/4" }
+          - { name: Python tests/ (2 of 4), only: py-tests, shard: "2/4" }
+          - { name: Python tests/ (3 of 4), only: py-tests, shard: "3/4" }
+          - { name: Python tests/ (4 of 4), only: py-tests, shard: "4/4" }
           - { name: Python terminal/serve/, only: py-serve }
           - { name: Python terminal/tools/, only: py-tools }
           - { name: host typecheck + test + build, only: "host-typecheck,host-test,host-build" }
@@ -157,7 +161,7 @@ jobs:
           python -c "import sys; sys.path.insert(0, 'terminal'); import setup; print(repr(setup.cpu_info()))"
       # tools/check finds Visual Studio's compiler itself (vcvars64.bat); bash is Git for Windows' (the tester-README tests need it)
       - name: tools/check
-        run: python tools/check --only "${{ matrix.only }}" --keep --scratch "$env:RUNNER_TEMP\check" --json "$env:RUNNER_TEMP\check\result.json"
+        run: python tools/check --only "${{ matrix.only }}" ${{ matrix.shard && format('--shard {0}', matrix.shard) || '' }} --keep --scratch "$env:RUNNER_TEMP\check" --json "$env:RUNNER_TEMP\check\result.json"
       - name: Logs
         if: ${{ failure() }}
         uses: actions/upload-artifact@v4

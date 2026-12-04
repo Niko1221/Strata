@@ -3,7 +3,10 @@
 // "Hide failed steps" (Settings > General) hides every failed card. The owner decides the default; it is one constant (features.ts), and today it is "show".
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile as readRaw } from 'node:fs/promises';
+// The source files are matched as text with `\n` in the patterns below. A Windows checkout with core.autocrlf=true (GitHub's Windows runner,
+// most developers' PCs) holds them with CRLF, so the line ends are made the same first.
+const readFile = async (url, enc) => (await readRaw(url, enc)).replace(/\r\n/g, '\n');
 import { transform } from 'esbuild';
 import { TurnProjector, callSignature } from '../server/agent/events.mjs';
 
