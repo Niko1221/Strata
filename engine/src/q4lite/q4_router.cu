@@ -29,6 +29,13 @@ __device__ __forceinline__ float row_dot_f32(const float* __restrict__ w, const 
 __global__ void __launch_bounds__(256) k_router(const float* __restrict__ gate, const float* __restrict__ x, const float* __restrict__ sgw, int E, int D, int top_k, int norm_topk,
                                                 float* __restrict__ logits, float* __restrict__ sg, int* __restrict__ out_idx, float* __restrict__ out_w, unsigned int* __restrict__ ctr) {
     __shared__ int is_last;
+    const int tok = blockIdx.y;
+    x += static_cast<size_t>(tok) * D;
+    logits += static_cast<size_t>(tok) * E;
+    sg += tok;
+    out_idx += tok * top_k;
+    out_w += tok * top_k;
+    ctr += tok;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (blockIdx.x < E / 8) {
         const int row = blockIdx.x * 8 + warp;
@@ -101,22 +108,23 @@ __global__ void __launch_bounds__(256) k_gemv_pair(const float* __restrict__ A, 
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r = blockIdx.x * 8 + warp;
     if (r >= 2 * rows_each) return;
+    const int tok = blockIdx.y;
     const bool isb = r >= rows_each;
     const int row = isb ? r - rows_each : r;
-    const float v = row_dot_f32((isb ? B : A) + static_cast<size_t>(row) * D, x, D, lane);
-    if (lane == 0) (isb ? out_b : out_a)[row] = v;
+    const float v = row_dot_f32((isb ? B : A) + static_cast<size_t>(row) * D, x + static_cast<size_t>(tok) * D, D, lane);
+    if (lane == 0) (isb ? out_b : out_a)[static_cast<size_t>(tok) * rows_each + row] = v;
 }
 
 }  // namespace
 
-bool router_fused_ok(int E, int D, int top_k) { return E % 8 == 0 && E <= 256 && D % 128 == 0 && top_k <= 16; }
+bool router_fused_ok(int E, int D, int top_k, int N) { return E % 8 == 0 && E <= 256 && D % 128 == 0 && top_k <= 16 && N >= 1 && N <= 4; }
 
-void router_fused(const float* gate, const float* x, const float* sgw, int E, int D, int top_k, bool norm_topk, float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s) {
-    k_router<<<E / 8 + 1, 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, logits, sg, idx, w, ctr);
+void router_fused(const float* gate, const float* x, const float* sgw, int E, int D, int top_k, bool norm_topk, int N, float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s) {
+    k_router<<<dim3(E / 8 + 1, N), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, logits, sg, idx, w, ctr);
 }
 
-void gemv_f32_pair(const float* A, const float* B, int rows_each, int D, const float* x, float* out_a, float* out_b, cudaStream_t s) {
-    k_gemv_pair<<<(2 * rows_each + 7) / 8, 256, 0, s>>>(A, B, rows_each, D, x, out_a, out_b);
+void gemv_f32_pair(const float* A, const float* B, int rows_each, int D, const float* x, int N, float* out_a, float* out_b, cudaStream_t s) {
+    k_gemv_pair<<<dim3((2 * rows_each + 7) / 8, N), 256, 0, s>>>(A, B, rows_each, D, x, out_a, out_b);
 }
 
 }  // namespace strata::q4lite::gpu
