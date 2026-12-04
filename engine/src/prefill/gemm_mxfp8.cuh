@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -503,19 +504,21 @@ inline bool enabled() {
         return std::atoi(v) != 0 ? 1 : 0;
     }();
     if (env == 0) return false;
-    static int dev_ok[64] = {};
+    static std::atomic<int> dev_ok[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         (void) cudaGetLastError();
         return false;
     }
-    if (dev_ok[dev] == 0) {
+    int state = dev_ok[dev].load(std::memory_order_relaxed);
+    if (state == 0) {
         int ma = 0;
         const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && ma >= 12;
         if (!ok) (void) cudaGetLastError();
-        dev_ok[dev] = ok ? 1 : -1;
+        state = ok ? 1 : -1;
+        dev_ok[dev].store(state, std::memory_order_relaxed);
     }
-    return dev_ok[dev] > 0;
+    return state > 0;
 }
 
 }  // namespace strata::prefill::mxfp8
