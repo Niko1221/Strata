@@ -1911,6 +1911,60 @@ def _without_flag(args: list[str], flag: str) -> list[str]:
     return out
 
 
+def _pack_target(path: Path) -> dict[str, Any] | None:
+    try:
+        with path.open("rb") as f:
+            head = f.read(_PACK_HEAD)
+    except OSError:
+        return None
+    if len(head) < 12 or head[:4] != b"DF2P":
+        return None
+    (n,) = struct.unpack_from("<I", head, 8)
+    facts = {}
+    for ln in head[12:12 + n].decode("utf-8", "replace").splitlines():
+        parts = ln.split()
+        if len(parts) >= 3 and parts[0] == "cfg":
+            try:
+                if parts[1] in ("hidden", "vocab"):
+                    facts[parts[1]] = int(parts[2])
+                elif parts[1] == "taps":
+                    facts["taps"] = tuple(int(x) for x in parts[2].split(","))
+            except ValueError:
+                pass
+    return facts
+
+
+def q4_lite_draft_mode(cfg: dict[str, Any], family: str | None = None) -> str | None:
+    """An explicit DFlash2 pack for a Qwen4-35B target. Stock Flash-Next packs do not apply to this geometry."""
+    mine = cfg.get("user_args") or []
+    args = cfg.get("args") or []
+
+    def option(flag: str) -> str | None:
+        return _flag_value(mine, flag) or _flag_value(args, flag)
+
+    mode = normalize(cfg.get("drafting"))
+    pack = option("--draft-model")
+    if not pack or (mode == "auto" and option("--draft") != "dflash2"):
+        return None
+    if mode == "auto":  # --draft dflash2 was given explicitly
+        mode = "dflash2"
+    if any(str(value or "").lower() in ("q4_lite", "qwen4exp_q4_lite") for value in
+           (family, cfg.get("family"), cfg.get("geometry"), cfg.get("arch"), cfg.get("model_name"))):
+        return mode
+    if cfg.get("exe") == "component:strata-q4-lite" or re.search(r"(?:^|/)qwen4-35b-a3b(?:$|[-_.])", str(cfg.get("model_name") or ""), re.I):
+        return mode
+    native = option("--native")
+    directory = Path(cfg.get("cwd") or ".")
+    facts = gguf_facts(directory / native) if native else None
+    if facts:
+        return mode if facts["arch"] == TARGET_ARCH and facts["hidden"] == 2048 and facts["layers"] in (40, 41) else None
+    if TARGET_ARCH in (cfg.get("arch"), family, cfg.get("family")):
+        target = _pack_target(directory / pack)
+        if target and target.get("hidden") == 2048 and target.get("taps") == (19, 23, 27, 31, 35):
+            return mode
+    return None
+
+
 def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | None = None, family: str | None = None,
           backend: str | None = None, archs: Any = None, vram_mib: float | None = None, split: bool = False, slots: int = 0,
           engine: str | os.PathLike[str] | None = None, stages: int = 1) -> Decision:
@@ -1934,6 +1988,28 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     if cfg.get("split_engine_note") and _flag_value(args, "--draft") == "dflash2":   # the all-cards split engine started with DFlash2 as its drafter (split_engine.split_config): its flags are its own, nothing is added or taken out
         return Decision("dflash2", "dflash2")
     mine = cfg.get("user_args") or []
+    q4_mode = q4_lite_draft_mode(cfg, family)
+    if q4_mode is not None:
+        from . import user_args
+        args = user_args.merge(args, cfg.get("user_args"))
+        if q4_mode in ("off", "mtp"):
+            base = strip_draft_flags(args)
+            cfg["args"] = strip_mtp_flags(base) if q4_mode == "off" else base
+            cfg["mtp"] = q4_mode == "mtp"
+            return Decision(q4_mode, q4_mode)
+        form = engine_form(engine)
+        if backend != "cuda" or form == FORM_NONE:
+            cfg["args"] = strip_draft_flags(args)
+            return Decision("dflash2", "mtp", NOT_THIS_CARD if backend != "cuda" else NOT_SERVED)
+        pack = _flag_value(args, "--draft-model")
+        head = (cfg.get("env") or {}).get("STRATA_DF2_HEAD", os.getenv("STRATA_DF2_HEAD", ""))
+        vocab = None
+        if not str(head).startswith("n") and not (_flag_value(args, "--mtp-draft-vocab") or _flag_value(args, "--mtp")):
+            vocab = vocab_path(args, data_dir)
+        tap = custom_tap(cfg) or (_flag_value(mine, "--draft-tap") or _flag_value(args, "--draft-tap") or None)
+        flags = engine_flags(pack, vocab, form, tap=tap)
+        cfg["args"] = user_args.merge(list(flags), _without_flag(args, "--draft"))
+        return Decision("dflash2", "dflash2", flags=flags)
     pinned_pack = _flag_value(mine, "--draft-model")     # the person's own drafter file, in either place: the config's keys or --draft-model in user_args
     name = cfg.get("model_name")
     named_pack = custom_pack(cfg) or (Path(pinned_pack) if pinned_pack else None)     # a named pack is the person's assertion: the family gate does not apply
