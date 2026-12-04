@@ -40,6 +40,8 @@ if(_strata_geo_header)
        "// written by cmake/strata_geometry.cmake: the shape this build is compiled for\n#pragma once\n#include \"${_strata_geo_header}\"\n")
   configure_file("${_strata_geo_out}/strata/core/geometry_selected.hpp.tmp" "${_strata_geo_out}/strata/core/geometry_selected.hpp" COPYONLY)
   include_directories(BEFORE "${_strata_geo_out}")
+  # --kv fp8 (include/strata/kernels/kv_fp8.hpp) is compiled into the non-default geometries only: the Flash-Next kernels stay the text they were
+  add_compile_definitions(STRATA_KV_FP8=1)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_strata_geo_header}")
   message(STATUS "strata: compiled geometry ${_strata_geo_label} (${_strata_geo_header})")
 else()

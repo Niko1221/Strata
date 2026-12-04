@@ -187,7 +187,7 @@ void indexer_append(const AttnShape& s, const AttnWeights& w, const AttnState& s
 }  // namespace
 
 bool attn_set_kv_format(int fmt) {
-    if (fmt < kKvFp16 || fmt > kKvQ4) return false;
+    if (fmt < kKvFp16 || fmt > kKvQ4 || (fmt == kKvFp8 && !K::kKvFp8Built)) return false;
     g_kv_fmt = fmt;
     K::kv_set_fp8(fmt == kKvFp8);
     return true;

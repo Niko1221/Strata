@@ -58,7 +58,7 @@ __device__ __forceinline__ void load8_q8(const QsaAttnPools& p, bool value, long
     const float sc = __half2float(__ushort_as_half(sbits));
     const uint2 raw = *reinterpret_cast<const uint2*>(codes);
     const int8_t* c = reinterpret_cast<const int8_t*>(&raw);
-    if (p.fp8) {   // --kv fp8: E4M3 bytes in the int8 layout (kv_fp8.hpp); uniform per launch
+    if (qsa_pools_fp8(p)) {   // --kv fp8: E4M3 bytes in the int8 layout (kv_fp8.hpp); uniform per launch
 #pragma unroll
         for (int j = 0; j < 8; ++j) out[j] = kv_fp8_to_f32((uint8_t) c[j]) * sc;
     } else {
@@ -68,7 +68,7 @@ __device__ __forceinline__ void load8_q8(const QsaAttnPools& p, bool value, long
 }
 // One int8-layout code of V as a float (before the scale): an INT8 code, or an E4M3 byte under --kv fp8.
 __device__ __forceinline__ float q8_code(const QsaAttnPools& p, int8_t c) {
-    return p.fp8 ? kv_fp8_to_f32((uint8_t) c) : (float) c;
+    return qsa_pools_fp8(p) ? kv_fp8_to_f32((uint8_t) c) : (float) c;
 }
 __device__ __forceinline__ void load8_q4(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
     constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);

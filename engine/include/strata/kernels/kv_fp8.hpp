@@ -5,8 +5,12 @@
 // E4M3 (1 sign, 4 exponent, 3 mantissa bits, bias 7, max 448, no infinity, NaN = 0x7F / 0xFF, never written):
 //     scale = fp16(max|x| / 448),  code = e4m3(x / scale)  (round to nearest even, saturating),  x' = fp16(e4m3 * scale)
 // The conversions are plain integer / float arithmetic (no cuda_fp8.h), so the same code runs on CUDA of every
-// architecture and on HIP.  The format is a process-wide switch (the engine runs one KV format): kv_fp8_enabled() is
-// what `QsaAttnPools::fp8` takes at construction, and what the INT8 append / gather launchers read.
+// architecture and on HIP.
+//
+// COMPILED ONLY WHERE THE BUILD ASKS FOR IT: STRATA_KV_FP8 is defined by cmake/strata_geometry.cmake for every geometry
+// except the default flash_next (the q4_lite builds), so the Flash-Next engine's kernels and their parameter lists are the
+// text they were: the macros below are empty / false there.  The format is a process-wide switch (the engine runs one KV
+// format): kv_fp8_enabled() is what `QsaAttnPools::fp8` takes at construction and what the INT8 append / gather launchers read.
 #pragma once
 
 #include <cstdint>
@@ -20,12 +24,19 @@
 
 namespace strata::kernels {
 
+#if defined(STRATA_KV_FP8)
+inline constexpr bool kKvFp8Built = true;
 inline bool& kv_fp8_flag() {
     static bool on = false;
     return on;
 }
 inline bool kv_fp8_enabled() { return kv_fp8_flag(); }
 inline void kv_set_fp8(bool on) { kv_fp8_flag() = on; }
+#else
+inline constexpr bool kKvFp8Built = false;
+inline constexpr bool kv_fp8_enabled() { return false; }
+inline void kv_set_fp8(bool) {}
+#endif
 
 inline constexpr float kKvFp8Max = 448.0f;
 
@@ -67,3 +78,16 @@ STRATA_KVF8_HD uint8_t kv_fp8_from_f32(float x) {
 }
 
 }  // namespace strata::kernels
+
+// An extra kernel parameter / launch argument / test that exists only in the builds that have the format.
+#if defined(STRATA_KV_FP8)
+#define STRATA_KVF8_PARAM(name) , bool name = false
+#define STRATA_KVF8_ARG , ::strata::kernels::kv_fp8_enabled()
+#define STRATA_KVF8_ARG3 , 0, 0, ::strata::kernels::kv_fp8_enabled()
+#define STRATA_KVF8_IS(name) (name)
+#else
+#define STRATA_KVF8_PARAM(name)
+#define STRATA_KVF8_ARG
+#define STRATA_KVF8_ARG3
+#define STRATA_KVF8_IS(name) false
+#endif
