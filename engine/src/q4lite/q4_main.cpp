@@ -233,6 +233,20 @@ int main(int argc, char** argv) {
     // the MTP drafter (203 MiB weights, 254 MiB experts, 147 MiB scratch + KV) and the graphs of its verify window are allocated AFTER the experts took the card: they come out of the reserve.
     // Measured on a 12 GB RTX 3060: 640 MiB ends with "spec: window graph instantiate: out of memory", 900 MiB runs.
     if (!o.mtp.empty() && o.vram_reserve_mb < 1000) o.vram_reserve_mb = 1000;
+#if defined(STRATA_USE_HIP)
+    // HIP: the serve loop's speculative rounds (SpecDecoder) run on the verify-window GRAPHS, which are off by default on HIP (plain decode is faster without them while the shared expert forks a
+    // second stream).  Without them window_ok() is false and every request decodes plain although the drafter is loaded (#7882: spec=mtp in INFO, no speed-up, no drafts).  With the drafter on, run
+    // the graphs on one stream (the two-stream fork/join breaks hipGraph, 46 vs 129 tok/s greedy MTP on the R9700; one stream + graphs = plain decode speed).  An explicit setting wins.
+    if (o.serve && !o.mtp.empty() && o.spec > 0) {
+#ifdef _WIN32
+        if (!std::getenv("STRATA_Q4_GRAPH")) _putenv_s("STRATA_Q4_GRAPH", "1");
+        if (!std::getenv("STRATA_Q4_ONE_STREAM")) _putenv_s("STRATA_Q4_ONE_STREAM", "1");
+#else
+        setenv("STRATA_Q4_GRAPH", "1", 0);
+        setenv("STRATA_Q4_ONE_STREAM", "1", 0);
+#endif
+    }
+#endif
     if (o.version) { std::printf("strata-q4-lite %s\n", Q4LITE_VERSION); return 0; }
     if (o.model.empty()) { std::fprintf(stderr, "usage: strata-q4-lite --model FILE.strata [--ple-gguf PLE.gguf] (--ids ... | --jobs ... --out DIR | --info)\n"); return 2; }
     if (o.serve) {   // only protocol lines on stdout: keep a dup of it for them, point the process's own stdout (reports) at stderr
