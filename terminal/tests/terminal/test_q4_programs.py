@@ -223,7 +223,7 @@ class Family(Installed):
         self.assertEqual(F.exe_reference(None), PLAIN)
         self.assertEqual((F.STRATA_PROGRAM, F.GGUF_PROGRAM), ("strata-q4-lite", "strata"))
         self.assertEqual((F.program_file("strata"), F.STRATA_EXE, F.EXE), ("strata" + SUFFIX, SECOND_FILE, TS.EXE))
-        self.assertIsNone(F.QWEN4_STRATA_ENGINE_MIN)
+        self.assertEqual(F.QWEN4_STRATA_ENGINE_MIN, "0.1.74")           # 0.2.26's one engine version, every engine and Control
 
     def test_program_of(self):
         self.assertEqual(F.program_of(HOST), "strata-q4-lite")
@@ -241,9 +241,15 @@ class Family(Installed):
         self.put(second=True, version="0.2.30")
         self.assertIs(F.engine_has_program(self.comp), True)                                  # the newest installed one decides
         with mock.patch.object(F, "QWEN4_STRATA_ENGINE_MIN", "0.2.31"):
-            self.assertIs(F.engine_has_program(self.comp), False)                             # the version floor, once packaging names it
+            self.assertIs(F.engine_has_program(self.comp), False)                             # the version floor
         with mock.patch.object(F, "QWEN4_STRATA_ENGINE_MIN", "0.2.30"):
             self.assertIs(F.engine_has_program(self.comp), True)
+
+    def test_the_0_1_74_floor(self):
+        self.put(second=True, version="0.1.73")
+        self.assertIs(F.engine_has_program(self.comp), False)                                 # 0.2.25's component (0.1.73) is below the 0.1.74 floor even with the file there
+        self.put(second=True, version="0.1.74")
+        self.assertIs(F.engine_has_program(self.comp), True)                                  # 0.2.26's stamp
 
     def test_the_catalog_row_carries_it_for_the_strata_builds_only(self):
         from tools import strata_mcp
