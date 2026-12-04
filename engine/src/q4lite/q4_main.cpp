@@ -76,6 +76,7 @@ struct Opts {
     int elastic = -1;                   // --elastic on|kv|off|auto (default auto: on when the driver has virtual memory; kv: only the KV pools are elastic, chunks from the driver)
     int vram_cap_mib = 0;               // --vram-cap-mib N: tests: an emulated card of N MiB (a ballast holds the rest)
     int kv_init_cells = 8192;           // --kv-init-cells N: KV cells mapped at start with --elastic
+    int ring_slots = 0;                 // --ring-slots N: slots of the SSD tier's pinned ring (default 256)
     long long ram_budget_mib = -1;      // --ram-budget-mib N: pinned RAM the expert tier may hold; the coldest experts beyond it are read from the model file (the SSD tier). -1 auto: physical RAM less 10 GiB; 0: no limit
 };
 
@@ -125,6 +126,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--vram-cap-mib") o.vram_cap_mib = std::atoi(next());
         else if (a == "--kv-init-cells") o.kv_init_cells = std::atoi(next());
         else if (a == "--ram-budget-mib") o.ram_budget_mib = std::atoll(next());
+        else if (a == "--ring-slots") o.ring_slots = std::atoi(next());
         else if (a == "--ids") o.ids_csv = next();
         else if (a == "--ids-file") o.ids_file = next();
         else if (a == "--gen") o.gen = std::atoi(next());
@@ -286,6 +288,7 @@ int main(int argc, char** argv) {
         ElasticOptions eopt;
         eopt.floor_bytes = o.vram_reserve_mb * (1ull << 20);
         eopt.path = o.model;
+        eopt.ring_slots = o.ring_slots;
         eopt.kv_reserve_bytes = kv_el.full_bytes_total() > kv_el.mapped_bytes() ? kv_el.full_bytes_total() - kv_el.mapped_bytes() : 0;
         if (o.ram_budget_mib >= 0) eopt.ram_budget_bytes = static_cast<uint64_t>(o.ram_budget_mib) << 20;
         else {   // auto: leave 10 GiB of the physical RAM to the system, the PLE table's reads and the rest; fewer than that and nothing is held back

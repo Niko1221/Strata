@@ -221,7 +221,7 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         uint64_t max_body = 0;
         for (size_t z = 0; z < n; ++z) max_body = std::max<uint64_t>(max_body, model.experts[z].body_bytes);
         I.stride = static_cast<size_t>((max_body + I.align - 1) / I.align * I.align);
-        I.slots = cfg.n_exp;   // a layer selects at most n_exp distinct experts
+        I.slots = std::max<int>(cfg.n_exp, opt.ring_slots);   // a layer selects at most n_exp distinct experts; more slots keep the experts of earlier tokens
         I.slot_owner.assign(static_cast<size_t>(I.slots), -1);
         I.slot_stamp.assign(static_cast<size_t>(I.slots), 0);
         if (cudaMallocHost(reinterpret_cast<void**>(&I.ring), I.stride * static_cast<size_t>(I.slots)) != cudaSuccess) { I.ring = nullptr; (void) cudaGetLastError(); err = "pinned ring for the SSD tier"; return false; }
