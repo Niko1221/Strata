@@ -4061,9 +4061,14 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
         wb = scratch;
     }
     const bool ct = g_cold.begin();
+    // hc_bf16_view (w->hc_q8) and STRATA_HC_REQ8 (w->q8_scale) expand into reused scratch buffers;
+    // never key the MXFP8 weight cache by a transient scratch address across layers.
+    const bool transient_w = (w->hc_q8 != nullptr || w->q8_scale != nullptr);
+    gm.set_bf16_nocache(transient_w);
     gm.bf16(X, wb, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy, 0.0f, ldx, x_f16);
     if (ct) g_cold.end("bf16", name, T, w->ne1, w->ne0);
     if (X_lo) gm.bf16(X_lo, wb, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy, 1.0f);
+    if (transient_w) gm.set_bf16_nocache(false);
     return true;
 }
 
