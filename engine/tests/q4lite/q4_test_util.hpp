@@ -127,6 +127,12 @@ inline uint16_t f32_to_f16_bits(float f) {   // round to nearest even
     return static_cast<uint16_t>(sign | h);
 }
 
+// bitwise equal, except that +0.0 and -0.0 are the same weight (the python golden decodes an E8P magnitude 0 with the sign bit set to -0.0)
+inline bool same_f32(float a, float b) {
+    if (a == 0.0f && b == 0.0f) return true;
+    return std::memcmp(&a, &b, 4) == 0;
+}
+
 struct Rng {   // xorshift64*, deterministic
     uint64_t s;
     explicit Rng(uint64_t seed) : s(seed ? seed : 88172645463325252ull) {}

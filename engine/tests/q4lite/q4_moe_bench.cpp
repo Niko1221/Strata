@@ -6,11 +6,13 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cmath>
 #include <cstdlib>
 #include <map>
 
 #include "q4_moe.hpp"
 #include "q4_moe_cpu.hpp"
+#include "strata/artifact/strata_reader.hpp"
 
 using namespace strata::q4lite;
 namespace gpu = strata::q4lite::gpu;
@@ -38,7 +40,9 @@ int main(int argc, char** argv) {
     int memclk = 0, buswidth = 0, l2 = 0;
     cudaDeviceGetAttribute(&memclk, cudaDevAttrMemoryClockRate, 0);
     cudaDeviceGetAttribute(&buswidth, cudaDevAttrGlobalMemoryBusWidth, 0);
+#ifndef STRATA_USE_HIP
     cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, 0);
+#endif
     const double peak = 2.0 * memclk * 1e3 * (buswidth / 8) / 1e9;
     std::printf("device: %s sm_%d%d, %d SMs, memory peak %.0f GB/s (clock x bus), L2 %d MB\n", pr.name, pr.major, pr.minor, pr.multiProcessorCount, peak, l2 >> 20);
     gpu::moe_init();

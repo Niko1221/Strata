@@ -13,6 +13,7 @@ using namespace strata::q4lite;
 namespace cpu = strata::q4lite::cpu;
 
 static int g_fail = 0;
+static bool f16_to_f32_is_zero(uint16_t h) { return (h & 0x7FFF) == 0; }   // the golden decodes an E8P zero magnitude with its sign bit set to -0.0
 
 static void test_e8p_table(const q4t::Golden& g) {
     uint8_t mine[2048];
@@ -27,7 +28,14 @@ static void test_golden_decode(const q4t::Golden& g) {
         cpu::decode_row(c.code, c.raw.data(), static_cast<int>(c.dec.size()), w.data());
         size_t bad = 0;
         for (size_t i = 0; i < w.size(); ++i)
-            if (std::memcmp(&w[i], &c.dec[i], 4) != 0) ++bad;
+            if (!q4t::same_f32(w[i], c.dec[i])) ++bad;
+        for (size_t i = 0, shown = 0; i < w.size() && bad && shown < 6; ++i)
+            if (!q4t::same_f32(w[i], c.dec[i])) {
+                const int sb = static_cast<int>(i / 256), l = static_cast<int>((i % 256) / 8);
+                const uint8_t* pl = c.raw.data() + static_cast<size_t>(sb) * sb_bytes(c.code) + 6;
+                std::printf("  mismatch w %zu (sb %d lane %d j %d) mine %g golden %g  idx %d sg %d\n", i, sb, l, static_cast<int>(i % 8), w[i], c.dec[i], pl[2 * l], pl[2 * l + 1]);
+                ++shown;
+            }
         Q4T_CHECK(bad == 0, "code %d: CPU decode differs from the python golden in %zu of %zu weights", c.code, bad, w.size());
         std::printf("golden decode code %d (%d superblocks): %zu mismatches\n", c.code, c.n_sb, bad);
     }
@@ -140,7 +148,7 @@ static void test_file(const std::string& path) {
         int ulp1 = 0, bad = 0;
         double dot = 0, doth = 0, mag = 0, magh = 0;
         for (int i = 0; i < K; ++i) {
-            const int d = std::abs(static_cast<int>(q4t::f32_to_f16_bits(w[i])) - static_cast<int>(r.dec_f16[i]));
+            const int d = (w[i] == 0.0f && f16_to_f32_is_zero(r.dec_f16[i])) ? 0 : std::abs(static_cast<int>(q4t::f32_to_f16_bits(w[i])) - static_cast<int>(r.dec_f16[i]));
             if (d > 1) ++bad; else if (d == 1) ++ulp1;
             dot += static_cast<double>(w[i]) * s5.x[i];
             doth += static_cast<double>(w[i]) * xh[i];

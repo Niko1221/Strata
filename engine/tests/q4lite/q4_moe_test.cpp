@@ -73,7 +73,9 @@ static void test_codecs(const q4t::Golden& g) {
         gpu::debug::decode_sb(c.code, draw, c.n_sb, dout, 0);
         CK(cudaDeviceSynchronize());
         const auto out = fetch(dout, n);
-        const size_t bad = count_diff(out.data(), c.dec.data(), n, 4);
+        size_t bad = 0;
+        for (size_t i = 0; i < n; ++i)
+            if (!q4t::same_f32(out[i], c.dec[i])) ++bad;
         Q4T_CHECK(bad == 0, "GPU decode of code %d differs from the python golden in %zu weights", c.code, bad);
         // row dots: rows of 8 superblocks (K = 2048)
         const int rows = c.n_sb / 8;
