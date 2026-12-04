@@ -14,7 +14,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DESKTOP="$(cd "$HERE/.." && pwd)"
 BUNDLE="$DESKTOP/src-tauri/target/release/bundle"
-APP="$BUNDLE/macos/Strata.app"
+APP="$BUNDLE/macos/The Stats.app"
 VERSION="$(grep -m1 '^version = ' "$DESKTOP/src-tauri/Cargo.toml" | cut -d'"' -f2)"   # the one place the app version is written
 OUT="${1:-$BUNDLE/dmg/Strata_${VERSION}_aarch64.dmg}"
 
@@ -51,7 +51,7 @@ rm -f "$OUT"
 # --skip-jenkins: no Finder AppleScript. Everything else is the same code path Tauri uses.
 "$SCRIPT" \
   --volname "Strata $VERSION" \
-  --volicon "$BUNDLE/macos/Strata.app/Contents/Resources/Strata.icns" \
+  --volicon "$BUNDLE/macos/The Stats.app/Contents/Resources/Strata.icns" \
   --app-drop-link 400 200 \
   --skip-jenkins \
   --no-internet-enable \

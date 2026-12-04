@@ -73,6 +73,7 @@ def plan(
     system: str | None = None,
     machine: str | None = None,
     arena_gb: float | None = None,
+    process_cap_gb: float | None = None,
 ) -> MemoryPlan | None:
     """Compute a resident-memory plan. Returns None when unsupported."""
     if not _darwin_arm64(system, machine):
@@ -103,6 +104,19 @@ def plan(
         default_arena = None
 
     cap = _arena_cap(ram, keep_free_gb)
+    if process_cap_gb is not None:
+        # A hard process ceiling (the person's, e.g. 7.9 GB on a 16 GB Mac):
+        # the engine caps its footprint at RAM - keep, so the ceiling is a floor
+        # on what must stay free.  Never below zero.
+        try:
+            wanted = float(process_cap_gb)
+        except Exception:
+            wanted = None
+        if wanted is not None and wanted > 0:
+            keep_free_gb = max(keep_free_gb, round(ram - wanted, 2))
+            keep_free_gb = min(keep_free_gb, ram)
+            cap = max(0.0, min(cap, ram - keep_free_gb))
+            target_resident_gb = min(float(target_resident_gb), cap)
     chosen_arena = default_arena
     if arena_gb is not None:
         try:
@@ -132,6 +146,7 @@ def tuned_plan(
     system: str | None = None,
     machine: str | None = None,
     arena_gb: float | None = None,
+    process_cap_gb: float | None = None,
 ) -> MemoryPlan | None:
     """``plan`` plus the launch flags that keep the arena's share of the cap.
 
@@ -141,6 +156,7 @@ def tuned_plan(
     base = plan(
         ram_gb, model, mode, capability,
         system=system, machine=machine, arena_gb=arena_gb,
+        process_cap_gb=process_cap_gb,
     )
     if base is None:
         return None

@@ -117,6 +117,12 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "off never uses it. Your choice is saved with the preset")
     g.add_argument("--mac-memory", type=_choice("a Mac memory mode", ("max", "safe", "off")), metavar="max|safe|off",
                    help="Apple silicon 16 GB+: max aims for 12 GB of resident model memory, safe keeps about 7 GB for macOS, off keeps the engine default")
+    g.add_argument("--max-ram-gb", type=float, metavar="GB",
+                   help="a hard ceiling on the engine's memory, e.g. 7.9. The planner keeps the rest of this Mac's RAM free and sizes the arena "
+                        "and the context to fit inside the ceiling")
+    g.add_argument("--thermal-limit", type=float, metavar="C",
+                   help="the thermal guard: at this many degrees the engine is backed off first and paused if it stays hot, then resumed when "
+                        "it is 5 degrees cooler (default 95). macOS reports thermal pressure, not a die temperature, without root")
     g.add_argument("--speed", metavar="WORD", help=argparse.SUPPRESS)                # DeepSeek (no longer run): accepted, answered in plain words
     g.add_argument("--full-quality", action="store_true", help=argparse.SUPPRESS)    # DeepSeek (no longer run): accepted, answered in plain words
     g.add_argument("--gpu", metavar="LIST", help="graphics card numbers to use, e.g. 0 or 0,1 (default: the engine's choice). "
@@ -337,6 +343,10 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.split_engine = a.split_engine
     if getattr(a, "mac_memory", None):
         s.mac_memory = a.mac_memory
+    if getattr(a, "max_ram_gb", None):
+        s.max_ram_gb = a.max_ram_gb
+    if getattr(a, "thermal_limit", None):
+        s.thermal_limit_c = a.thermal_limit
     if a.gpu and getattr(a, "gpu_roles", None):
         raise ValueError("Use --gpu (which cards) or --gpu-roles (a role for each card), not both.")
     if a.gpu:

@@ -826,7 +826,8 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             cfg[key] = value
     if s.mac_memory and s.mac_memory != "off" and ram_gb and not is_inkling and not is_hy4:
         from strata_control import mac_memory
-        found = mac_memory.tuned_plan(float(ram_gb), str(s.model or cfg.get("model_name") or ""), "safe" if s.mac_memory == "safe" else "max")
+        found = mac_memory.tuned_plan(float(ram_gb), str(s.model or cfg.get("model_name") or ""), "safe" if s.mac_memory == "safe" else "max",
+                                      process_cap_gb=getattr(s, "max_ram_gb", None))
         if found:
             cfg = mac_memory.apply(found, cfg)
             cfg["ui_mac_memory"] = {"mode": found.mode, "target_resident_gb": found.target_resident_gb,
@@ -2740,6 +2741,30 @@ class Runner:
         warmed = bool(r.get("generation_ready"))
         self.emit("start", "The model is loaded and answering." + (MAC_FIRST_ANSWER if not warmed and self.mac_first_start() else ""), 100)
         self.report_drafting()
+        self.start_thermal_guard()
+
+    def start_thermal_guard(self) -> None:
+        """The 95 °C guard: back the engine off, pause it if it stays hot, resume when cool.
+
+        macOS exposes no die temperature without root, so `machine_budget` reads the OS's
+        own thermal state (and a real sensor only when one was opted in to).  Finding the
+        engine by name keeps this out of the start path: a guard that cannot find it is silent.
+        """
+        limit = float(getattr(self.s, "thermal_limit_c", 0) or 0)
+        if limit <= 0:
+            return
+        try:
+            from strata_control import machine_budget
+        except Exception:                                    # noqa: BLE001 - the guard is never a reason to fail a launch
+            return
+        try:
+            pids = machine_budget.find_engine_pids()
+        except Exception:                                    # noqa: BLE001
+            return
+        if not pids:
+            return
+        machine_budget.guard_engines(limit)
+        self.emit("start", f"Thermal guard on: the engine is backed off at {limit:g} °C and paused if it stays hot.", None)
 
     def probe_drafting(self) -> None:
         """0221 DSPARK wiring: before the first start of a placement, when the run config wants the measured drafting choice (needs_drafting_probe: "auto" on any backend,
