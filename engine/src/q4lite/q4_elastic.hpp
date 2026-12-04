@@ -38,10 +38,15 @@ struct ElasticOptions {
     uint64_t floor_bytes = 640ull << 20;      // free card memory kept after the experts are placed (driver, desktop, WDDM headroom: the guard floor)
     uint64_t vram_cap_bytes = 0;              // 0: the whole card; else the experts use at most this much (tests: an emulated smaller card)
     std::vector<uint32_t> order;              // (layer * n_exp + expert), hottest first (expert_hot_order, q4_tier.hpp); empty: id order
+    // the SSD tier: pinned RAM the tier may hold for experts (0: no limit, every expert not on the card is in RAM).  The coldest experts beyond it stay in the model file and are
+    // read into a pinned ring when a layer selects them (ExpertStager).  kv_reserve_bytes: what the KV pools can still take from the card prefix (their home in RAM).
+    uint64_t ram_budget_bytes = 0;
+    uint64_t kv_reserve_bytes = 0;
+    std::string path;                         // the model file (for the SSD reads)
     bool quiet = false;
 };
 
-class ElasticExperts : public ChunkPool {
+class ElasticExperts : public ChunkPool, public ExpertStager {
 public:
     ElasticExperts();
     ~ElasticExperts() override;
@@ -56,6 +61,9 @@ public:
     uint64_t granularity() const override { return gran_; }
     bool take(int64_t n, std::vector<unsigned long long>& out) override;
     void give(const std::vector<unsigned long long>& chunks) override;
+    // ExpertStager: the experts of layer il selected by d_ridx that live on the drive are read into the pinned ring and the slab table points at them (synchronises s)
+    bool stage(int il, int n_pairs, const int* d_ridx, cudaStream_t s, std::string& err) override;
+    bool has_ssd() const;
 
     // chunks that are free on the card right now (not mapped under experts or KV) cannot exist here: the tier maps everything it can; this says how many
     // chunks the KV can still take: mapped expert chunks (all of them can leave)
