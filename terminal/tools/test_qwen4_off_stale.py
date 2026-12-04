@@ -128,12 +128,28 @@ class SetupOff(unittest.TestCase):
 
     @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, T.STRATA_READY)
     @mock.patch.dict(F.LOOP_READY, T.ALL_READY)
-    def test_nothing_said_keeps_the_earlier_choice(self):
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, T.STRATA_READY)
+    @mock.patch.dict(F.LOOP_READY, T.ALL_READY)
+    def test_loop_is_opt_in_a_setup_without_loop_leaves_it_off_and_the_draft_layer_keeps_its_choice(self):
+        """what the 0.2.26 / 0.2.27 app and `strata setup` in the Terminal send for Off: no --loop at all.  The key, both spellings in args and user_args go; `--loop on` keeps it on; the draft layer is not touched"""
         for name, run, base in self.builds():
-            with self.subTest(build=name):
+            with self.subTest(build=name, said="nothing"):
                 cfg = run(old_on(base))
-                self.assertEqual(cfg[F.LOOP_CONFIG_KEY], LOOP)
+                self.assertNotIn(F.LOOP_CONFIG_KEY, cfg)
+                self.assertNotIn(F.LOOP_DIRECT_CONFIG_KEY, cfg)
+                for flag in F.ALL_LOOP_FLAGS:
+                    self.assertNotIn(flag, cfg["args"], flag)
+                    self.assertNotIn(flag, cfg.get("user_args") or [], flag)
                 self.assertTrue(cfg[F.MTP_CONFIG_KEY])                            # (this run writes its own sidecar path)
+            with self.subTest(build=name, said="--loop on"):
+                on = run(old_on(base), loop="on")
+                self.assertTrue(str(on[F.LOOP_CONFIG_KEY]).endswith("Loop.safetensors"))
+                self.assertIn("--loop-adapter", on["args"])
+                again = run(on, loop="on")                                        # a re-setup that passes it keeps it
+                self.assertTrue(str(again[F.LOOP_CONFIG_KEY]).endswith("Loop.safetensors"))
+            with self.subTest(build=name, said="a host-written config (key only, no flags)"):
+                key_only = {"arch": F.ARCH, "model_name": "x", "args": list(base), "args_written": list(base), F.LOOP_CONFIG_KEY: LOOP, F.LOOP_DIRECT_CONFIG_KEY: True}
+                self.assertNotIn(F.LOOP_CONFIG_KEY, run(key_only))                # APP-QA lx3: key present, no flags anywhere, setup run without --loop
 
     def test_the_cleaner_alone_for_every_spelling_and_a_loop_that_is_asked_for_where_there_is_none(self):
         a = T.ns(loop="on")

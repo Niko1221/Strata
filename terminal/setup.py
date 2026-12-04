@@ -7844,12 +7844,13 @@ def qwen4_off_cleaner(a, loop_on: bool):
     """The `after_carry` of a Qwen4 setup run: what this run says is OFF is off in the file it writes.  carry_over keeps every key setup does not write, and setup writes the Loop and the draft-layer
     keys only when they are on, so an earlier On came back after `--loop off` / `--mtp off`; the engine then started with `--loop-adapter … --loop-passes 2` / `--mtp … --spec 3` from the stale keys and
     from the Loop flags the app keeps in "user_args" (either spelling).  Said off here (or Loop asked for where the engine has none): the keys, the flags in "args" and in "user_args" go, and an explicit
-    `--mtp off` also writes the app's own switch ("mtp": false), which serve reads at every start.  Nothing said: the earlier choice stays, as before."""
+    `--mtp off` also writes the app's own switch ("mtp": false), which serve reads at every start.  Loop is opt-in: a run that does not say `--loop on` leaves it off (the app passes `--loop on` for a person who has it on); the draft layer
+    keeps the earlier choice when nothing is said."""
     def clean(cfg: dict) -> None:
         if cfg.get("arch") != qwen4_family.ARCH:
             return
         said_loop, said_mtp = getattr(a, "loop", None), qwen4_mtp_choice(a)
-        if said_loop == "off" or (said_loop == "on" and not loop_on):
+        if said_loop != "on" or not loop_on:                   # Loop is opt-in (qwen4_family.DEFAULT_LOOP off, `--loop on` asks): a run that does not ask leaves it OFF, so a re-setup after Off, from a host that never sends `--loop off`, does not bring it back
             for key in (qwen4_family.LOOP_CONFIG_KEY, qwen4_family.LOOP_DIRECT_CONFIG_KEY):
                 cfg.pop(key, None)
             _drop_flags(cfg, frozenset(qwen4_family.ALL_LOOP_FLAGS))
