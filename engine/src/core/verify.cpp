@@ -6041,7 +6041,7 @@ bool Verifier::prepare(int T, bool& no_vram, std::string& err) {
 }
 
 bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
-                           std::string& err) {
+                           std::string& err, bool allow_ple_overlap) {
     using namespace strata::kernels;
     // the row layout: a slot may own a contiguous group of rows (--batch-mtp), also across the stages of a layer split,
     // whose hand-off buffers hold kVerifyNarrowT rows, or set_handoff_rows' (a stage that hands rows on or takes them); a
@@ -6051,6 +6051,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         err = why;
         return false;
     }
+    batch_ple_pending_ = false;
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     const ModelGeometry& g = *g_;
     for (int t = 0; t < S; ++t)
@@ -6092,7 +6093,12 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             }
             ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
         }
-        if (!ss_->ple.table->gather_batch(ple_rows, (size_t) S, h_ple_, err)) return false;
+        static const bool overlap = env_on("STRATA_BATCH_PLE_OVERLAP");
+        if (overlap && allow_ple_overlap && ar_on() && lb_ == 0 && le_ >= g.n_layers && next_ == nullptr &&
+            (peer_ == nullptr || !peer_->valid()) && !peer_autonomous_ && early_ple_flag_mode() == 0) {
+            batch_ple_rows_.assign(ple_rows, ple_rows + (size_t) S * PLE_N_HEADS);
+            batch_ple_pending_ = true;
+        } else if (!ss_->ple.table->gather_batch(ple_rows, (size_t) S, h_ple_, err)) return false;
     }
     // Each slot owns a contiguous group. The default commit keeps all its rows; speculative
     // decoding may change the prefix length after comparing the draft with these picks.
@@ -6167,7 +6173,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     split_logits_materialized_ = false;
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
-    if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
+    if (!stage_batch(rows, S, 0, tokens, pos, err, true)) return false;
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
@@ -6184,6 +6190,25 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     // graph waits on host doorbells the skipped service never raises (GPU at 100%, host in the sync below).
     if (ar_on()) {
         if (ss_->ple.ready() && ple_stage()) {
+            if (batch_ple_pending_) {
+                const Clock::time_point tp = Clock::now();
+                bool ok = false;
+                try {
+                    ok = ss_->ple.table->gather_batch(batch_ple_rows_.data(), (size_t) S, h_ple_, err);
+                } catch (const std::exception& e) {
+                    err = std::string("verify batch: PLE gather: ") + e.what();
+                } catch (...) {
+                    err = "verify batch: PLE gather failed";
+                }
+                const double gather_ms = ms_since(tp);
+                ms_host += gather_ms;
+                batch_ple_pending_ = false;
+                if (prof_on_) std::fprintf(stderr, "strata verify: batch PLE overlap gather %.3f ms (%d rows)\n", gather_ms, S);
+                if (!ok) {
+                    err += released_note(release_gpu_waits(5000));
+                    return false;
+                }
+            }
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
             *flag = 1;
