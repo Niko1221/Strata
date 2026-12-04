@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace strata::q4lite {
@@ -190,7 +191,15 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
     static const bool no_chunk = std::getenv("STRATA_Q4_HIP_NO_CHUNK") != nullptr;
     const int T64 = no_chunk ? 0 : N / 64 * 64;
 #else
-    const int T64 = N / 64 * 64;
+    // Pascal (sm_60 / sm_61) cannot give prefill/gdn_chunk.cu its dynamic shared memory (> 48 KB per block: "gdn_chunk kkt: invalid argument"): below compute capability 7 every token goes through the
+    // window kernels, as on HIP.  STRATA_Q4_NO_CHUNK=1 forces that path on any card (A/B)
+    static const bool no_chunk = [] {
+        if (std::getenv("STRATA_Q4_NO_CHUNK") != nullptr) return true;
+        int dev = 0, major = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) return major < 7;
+        return false;
+    }();
+    const int T64 = no_chunk ? 0 : N / 64 * 64;
 #endif
     if (T64 > 0) {
         strata::prefill::gdn_chunk_recurrence(st.S, sc.h, sc.gate, sc.beta, sc.oc, T64, stream);

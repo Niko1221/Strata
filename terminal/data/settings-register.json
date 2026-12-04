@@ -57024,6 +57024,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_NO_CHUNK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_gdn.cu",
+     "line": 197,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "strata-q4-lite on CUDA: set sends every prompt token through the window kernels instead of the FP32 chunk scan of prefill/gdn_chunk.cu (A/B). Cards below compute capability 7 (Pascal) do this without the variable: the chunk scan needs more than 48 KB of shared memory per block.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_NO_PACK",
    "backends": [
     "cuda-hip"
