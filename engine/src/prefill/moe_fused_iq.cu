@@ -1382,7 +1382,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                             continue;
                         }
                     }
-                    if constexpr (has_min(WT)) {
+                    if constexpr (has_min(WT) || (kKqDownGeo && WT == T_IQ4_XS)) {   // (kKqDownGeo: UD-IQ4_XS's IQ4_XS gate/up feeds a Q4_K down, which has a minimum: the sums are written behind it too)
                         // (K-quant gate/up, STRATA_PF_FUSED_KQ=1, CUDA) the down formats with a minimum (Q5_1) read the codes' sum
                         // per 32 values from the H block's spare bytes 72-79, as quant_act_nat_kernel writes them for the
                         // activations and HIP's native_w11_kernel for H: the same codes, summed over the warp's 32 features
@@ -2723,6 +2723,8 @@ struct DevInfo {
     int occ_kq8 = 1;
     bool kqd = false;   // with kq: the Q5_K / Q6_K down kernels are set up too (kKqDownGeo only: Qwen4's UD-Q4_K_XL, STRATA_PF_FUSED_KQD)
     int occ_kqd5 = 1, occ_kqd6 = 1;   // their blocks per multiprocessor (the Q5_K and the Q6_K down's own)
+    bool kqd4 = false;  // the Q4_K down kernel is set up too (UD-IQ4_XS: an IQ4_XS gate/up with a Q4_K down; kKqDownGeo, STRATA_PF_FUSED_KQD)
+    int occ_kqd4 = 1;
     bool q8d = false;   // sm_80+ with STRATA_PF_FUSED_Q8D=1: the same Q8_0 down kernels behind an i-quant gate/up (opt-in, phase 4; their occupancy is occ_kq8)
     bool q8gu = false;  // sm_80+ with STRATA_PF_FUSED_Q8GU=1: the Q8_0 gate/up kernels, and the Q8_0 down ones behind them (opt-in, phase 4)
     int occ_q8gu = 1;   // the Q8_0 gate/up kernels' blocks per multiprocessor (the down keeps occ_kq8)
@@ -3035,6 +3037,7 @@ const DevInfo& dev_info() {
         // STRATA_PF_FUSED_KQD=0 leaves them off (those layers stay on the int8 dp4a kernels), =1 sets them up, unset = the per-card default above.
         if constexpr (kKqDownGeo) {
             if (int o5 = 1 << 20, o6 = 1 << 20; kqd_on && setup_one<T_Q5_K, false>(o5) && setup_one<T_Q6_K, false>(o6)) { d.kqd = true; d.occ_kqd5 = o5; d.occ_kqd6 = o6; }
+            if (int o4d = 1 << 20; kqd_on && setup_one<T_Q4_K, false>(o4d)) { d.kqd4 = true; d.occ_kqd4 = o4d; }
         }
     }
     // STRATA_PF_FUSED_Q8D=1 (opt-in on CUDA, off by default): the Q8_0 down behind an i-quant gate/up on the same Q8_0 down instances as
@@ -3565,6 +3568,10 @@ bool native_supported(int gu_type, int d_type) {
             const DevInfo& d = dev_info();
             return d.ok && d.kq && d.kqd && !d.t75 && d.occ_nt <= 0 && !d.ws;
         }
+        if (gu_type == T_IQ4_XS && d_type == T_Q4_K) {   // UD-IQ4_XS: the i-quant gate/up writes the code sums the Q4_K down's minimum reads (kKqDownGeo, above); the card class is the K-quant set's (d.kq)
+            const DevInfo& d = dev_info();
+            return d.ok && d.kq && d.kqd4 && !d.t75 && d.occ_nt <= 0 && !d.ws;
+        }
     }
     if (gu_type == T_Q4_K || gu_type == T_Q5_K || d_type == T_Q5_1 || d_type == T_Q8_0) {
         const DevInfo& d = dev_info();
@@ -3771,7 +3778,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #endif
 #if !defined(__HIPCC__)
     // (d_covered_on says nothing for a K-quant down by itself: behind an i-quant gate/up it has no code sums to read, native_supported only takes it behind Q4_K / Q5_K)
-    const bool kqd_pair = kKqDownGeo && d.kqd && ((g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) && (g.d_type == T_Q5_K || g.d_type == T_Q6_K) || (g.gu_type == T_Q6_K && g.d_type == T_Q6_K && d.q6k));
+    const bool kqd_pair = kKqDownGeo && d.kqd && ((g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) && (g.d_type == T_Q5_K || g.d_type == T_Q6_K) || (g.gu_type == T_Q6_K && g.d_type == T_Q6_K && d.q6k) || (g.gu_type == T_IQ4_XS && g.d_type == T_Q4_K && d.kqd4));
 #else
     constexpr bool kqd_pair = false;
 #endif
@@ -4048,6 +4055,9 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     } else if (g.d_type == T_Q8_0) {   // STRATA_PF_FUSED_Q8D=1 (d_covered_on checked d.q8d above); A2's instances and occupancy
         const unsigned g8 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kq8);
         launch<T_Q8_0, false>(ww, g8, b, g, tb, ha, src, nullptr, dm, s);
+    } else if (kKqDownGeo && g.d_type == T_Q4_K) {   // UD-IQ4_XS: an IQ4_XS gate/up (whose epilogue wrote the code sums) with a Q4_K down (kqd_pair checked d.kqd4 above)
+        const unsigned g4 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kqd4);
+        launch<T_Q4_K, false>(ww, g4, b, g, tb, ha, src, nullptr, dm, s);
     } else if (kKqDownGeo && g.d_type == T_Q6_K) {   // a Q6_K gate/up (UD-Q6_K_XL) with a Q6_K down (kqd_pair checked d.kqd above): the K-quant set's Q6_K down instance and occupancy
         const unsigned g6 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kqd6);
         launch<T_Q6_K, false>(ww, g6, b, g, tb, ha, src, nullptr, dm, s);

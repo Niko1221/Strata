@@ -11693,19 +11693,19 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3105,
+     "line": 3108,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3196,
+     "line": 3199,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3230,
+     "line": 3233,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -11857,13 +11857,13 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3166,
+     "line": 3169,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3192,
+     "line": 3195,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -47296,7 +47296,7 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3708,
+     "line": 3715,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -47498,19 +47498,19 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3459,
+     "line": 3462,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3475,
+     "line": 3478,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3493,
+     "line": 3496,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -47651,7 +47651,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2827,
+     "line": 2829,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47687,7 +47687,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3458,
+     "line": 3461,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47722,7 +47722,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3474,
+     "line": 3477,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -47762,19 +47762,19 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2975,
+     "line": 2977,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3018,
+     "line": 3020,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3099,
+     "line": 3102,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47836,7 +47836,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3025,
+     "line": 3027,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47869,7 +47869,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3484,
+     "line": 3487,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47905,7 +47905,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2831,
+     "line": 2833,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47941,7 +47941,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3003,
+     "line": 3005,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47980,13 +47980,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2765,
+     "line": 2767,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3188,
+     "line": 3191,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -48020,13 +48020,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2783,
+     "line": 2785,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3267,
+     "line": 3270,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -48060,13 +48060,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2771,
+     "line": 2773,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3212,
+     "line": 3215,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -48100,13 +48100,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2777,
+     "line": 2779,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3260,
+     "line": 3263,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -48146,13 +48146,13 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3019,
+     "line": 3021,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3603,
+     "line": 3610,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -48197,7 +48197,7 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2955,
+     "line": 2957,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48232,7 +48232,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2962,
+     "line": 2964,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48265,7 +48265,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2973,
+     "line": 2975,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48298,7 +48298,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2941,
+     "line": 2943,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48331,7 +48331,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3397,
+     "line": 3400,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48369,7 +48369,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3219,
+     "line": 3222,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -48408,7 +48408,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2835,
+     "line": 2837,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48745,7 +48745,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3850,
+     "line": 3857,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -48916,7 +48916,7 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2868,
+     "line": 2870,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -48949,7 +48949,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2881,
+     "line": 2883,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -49055,7 +49055,7 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3689,
+     "line": 3696,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -49135,7 +49135,7 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3699,
+     "line": 3706,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -49670,7 +49670,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3169,
+     "line": 3172,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -49703,7 +49703,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2947,
+     "line": 2949,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -50030,7 +50030,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3412,
+     "line": 3415,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -50063,7 +50063,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3241,
+     "line": 3244,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -50096,7 +50096,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3226,
+     "line": 3229,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -53980,13 +53980,13 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3544,
+     "line": 3547,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3631,
+     "line": 3638,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -57088,11 +57088,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "b6644b8ca0",
+   "first_date": "2026-12-04",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "58763cd3c7",
+   "last_date": "2026-12-04",
    "status": "rollback",
    "owner": "q4lite",
    "note": "strata-q4-lite decode: multi-block argmax with a ticket merge (default on; 0 = Ling's single-block kernel). Same tie rule, greedy ids identical.",
@@ -57121,11 +57121,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "b6644b8ca0",
+   "first_date": "2026-12-04",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "b6644b8ca0",
+   "last_date": "2026-12-04",
    "status": "research",
    "owner": "q4lite",
    "note": "strata-q4-lite: first token count for the scalar grouped expert kernels outside verify windows (default 16, STRATA_Q4_MOE_TC_MIN_N for the tensor-core ones).",
@@ -57154,11 +57154,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "b6644b8ca0",
+   "first_date": "2026-12-04",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "58763cd3c7",
+   "last_date": "2026-12-04",
    "status": "rollback",
    "owner": "q4lite",
    "note": "strata-q4-lite decode, one token: the hyper-connection read in two launches (norm + rotation + down + inject, then up + mix) with explicit non-contracted products so the result is bit-identical to the three-kernel path (default on; 0 = off).",
@@ -57187,11 +57187,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "b6644b8ca0",
+   "first_date": "2026-12-04",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "58763cd3c7",
+   "last_date": "2026-12-04",
    "status": "rollback",
    "owner": "q4lite",
    "note": "strata-q4-lite decode graph, one token: moe_merge and hc_inject in one launch (default on; 0 = off).",
@@ -57220,11 +57220,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "42ef567065",
+   "first_date": "2026-12-04",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "42ef567065",
+   "last_date": "2026-12-04",
    "status": "opt-in",
    "owner": "q4lite",
    "note": "strata-q4-lite, sm_90+: programmatic dependent launch for the hc up/mix kernel and Ling's single-token GEMVs (default off).",
@@ -57253,11 +57253,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "b6644b8ca0",
+   "first_date": "2026-12-04",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "58763cd3c7",
+   "last_date": "2026-12-04",
    "status": "rollback",
    "owner": "q4lite",
    "note": "strata-q4-lite decode graph, one token: the PLE rows are issued at the top of forward and collected just before the PLE layer so the GPU runs embed + layer 0 meanwhile (default on; 0 = gather first).",
@@ -57292,11 +57292,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "b6644b8ca0",
+   "first_date": "2026-12-04",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "58763cd3c7",
+   "last_date": "2026-12-04",
    "status": "rollback",
    "owner": "q4lite",
    "note": "strata-q4-lite decode: the router and the GDN a/b dot rows issue all float4 loads before the first use (same arithmetic, default on; 0 = off).",
@@ -57325,11 +57325,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "b6644b8ca0",
+   "first_date": "2026-12-04",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "b6644b8ca0",
+   "last_date": "2026-12-04",
    "status": "rollback",
    "owner": "q4lite",
    "note": "strata-q4-lite decode: GEMV straight over the file form of S8_K (262-byte superblocks), bit-identical to the packed kernel, used for the S8_K matrices that have no packed copy (default on; 0 = Ling's generic gemv_sk).",
@@ -57358,11 +57358,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "b6644b8ca0",
+   "first_date": "2026-12-04",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "98067df92a",
+   "last_date": "2026-12-04",
    "status": "rollback",
    "owner": "q4lite",
    "note": "strata-q4-lite: windows of 5..16 rows (verify windows) run on the packed / file-form GEMV with NT = N (default on inside a window; 0 = Ling's generic GEMV, 1 = also outside windows).",
@@ -57696,7 +57696,7 @@
    "first_commit": "db1c9fc905",
    "first_date": "2026-12-04",
    "since": "v0.2.26",
-   "last_commit": "7982ba207a",
+   "last_commit": "ca2926e64d",
    "last_date": "2026-12-04",
    "status": "rollback",
    "owner": "q4lite",
@@ -57798,11 +57798,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "b6644b8ca0",
+   "first_date": "2026-12-04",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "b6644b8ca0",
+   "last_date": "2026-12-04",
    "status": "research",
    "owner": "q4lite",
    "note": "strata-q4-lite test switch: skip the packed S8_K copies (runs the file-form kernels).",
@@ -58036,11 +58036,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "b6644b8ca0",
+   "first_date": "2026-12-04",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "b6644b8ca0",
+   "last_date": "2026-12-04",
    "status": "research",
    "owner": "q4lite",
    "note": "strata-q4-lite CLI test hook: ram = PLE table memory-mapped and locked in RAM, mmap = memory-mapped, default direct SSD reads.",
@@ -58214,11 +58214,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "b6644b8ca0",
+   "first_date": "2026-12-04",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "b6644b8ca0",
+   "last_date": "2026-12-04",
    "status": "research",
    "owner": "q4lite",
    "note": "strata-q4-lite: prints the host time of the PLE gather per single-token forward when the engine is destroyed.",
