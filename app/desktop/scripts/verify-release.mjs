@@ -1,7 +1,7 @@
 /** Refuse to package a current shell around stale GUI, Control or engine payloads. */
 import {existsSync,readFileSync,readdirSync,realpathSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
-import {resolve,join,relative} from 'node:path';
+import {dirname,resolve,join,relative} from 'node:path';
 import {files,sha256,verifyHost,verifyTree,verifyEngine,verifyNativeBuild,verifyControlData} from '../../host/scripts/release-integrity.mjs';
 import {HARNESS_BUDGET_PATCH} from './harness-budget.mjs';
 import {HARNESS_SEARCH_PATCH} from './harness-search-partial.mjs';
@@ -88,7 +88,11 @@ if(process.platform==='win32') {
  const nodeProbe=spawnSync(node,['--version'],{encoding:'utf8',timeout:15000,windowsHide:true});
  if(nodeProbe.status!==0||nodeProbe.stdout.trim()!=='v24.22.3')throw new Error('Bundled Node runtime version mismatch');
  for(const choice of Object.keys(LOCAL_BACKENDS)) {
-  const binary=findLocalBackend(choice,{installRoot:resources});
+  const staged=findLocalBackend(choice,{installRoot:resources});
+  // The Windows installer omits these archives. Staging may point at a
+  // previously verified archive root; resolve only that root before hashing.
+  const directory=staged&&realpathSync(dirname(staged.path));
+  const binary=directory?{...staged,path:join(directory,'llama-server.exe'),manifestPath:join(directory,'runtime.json')}:null;
   const manifest=await verifyLocalBackend(binary,choice);
   if(manifest.version!==LOCAL_BACKENDS[choice].packageVersion)throw new Error(`Stale ${choice} runtime version`);
   if(choice==='TurboQuant' && (JSON.stringify(manifest.cacheTypesK)!==JSON.stringify(['f16','bf16','q8_0','q4_0']) || JSON.stringify(manifest.cacheTypesV)!==JSON.stringify(['f16','bf16','q8_0','q4_0','turbo2','turbo3','turbo4'])))throw new Error('Stage the TurboQuant runtime with independently qualified K/V capabilities');

@@ -11,6 +11,8 @@ The release was held to incorporate the BasinKV Windows companion with a separat
 - The standard native CUDA package passed manifest, DLL dependency and notice checks. The Ling-3.2 Windows CUDA companion passed version and shape-package verification.
 - The staged Control reported Terminal 0.11.0 with Control build 0.8.0. The Tauri executable reported product version 0.11.0.
 - The focused Host suite passed 42 tests, including BasinKV launch settings, metadata accounting, source pins, GPU selection and the existing local runtime integrations.
+- Production Playwright passed the real Host connection, settings and chat navigation, and the BasinKV GGUF import from an empty model library. The BasinKV route uses an isolated model-preview response. The Windows server is validated separately.
+- The Inkling component passed the Windows dependency and manifest checks. Its package version is 0.10.0 and the standalone runner reports its own version, 0.9.0.
 - The Windows BasinKV build used CUDA 13.5 with the toolkit’s nested CCCL include directory and the NVML header from CUDA 13.3. The upstream wiring and standalone CUDA core compiled in the llama.cpp tree. The server link and runtime verification are tracked separately.
 
 ## Release status
