@@ -9280,6 +9280,35 @@ def desktop_reserve_note() -> list[str]:
             "  (remembered for this model; the expert cache gets ~2.3 GB less, a few % of speed)"]
 
 
+def in_file_mtp(shard) -> bool:
+    """True when the model's own MTP (nextn) block is INSIDE the GGUF: Qwen4-35B-A3B's `qwen4exp.nextn_predict_layers`
+    > 0 and a blk.<block_count - nextn> .nextn.eh_proj.weight.  Its draft layer is packed from that block
+    (tools/mtp_pack_q4.py for the Metal engine, tools/mtp_rt_q4.py for the CUDA/HIP drafter) - there are no `mtp.*`
+    tensors to fetch, which is what Qwen3.8-Flash-Next's external MTP needs."""
+    try:
+        sys.path.insert(0, str(ROOT / "tools"))
+        from gguf_reader import GGUFFile
+        f = GGUFFile(Path(shard))
+        n = int(f.metadata.get("qwen4exp.nextn_predict_layers", 0) or 0)
+        blocks = int(f.metadata.get("qwen4exp.block_count", 0) or 0)
+    except Exception:                                  # noqa: BLE001 - not a readable qwen4exp file: not an in-file MTP model
+        return False
+    if n <= 0 or blocks <= n:
+        return False
+    want = f"blk.{blocks - n}.nextn.eh_proj.weight"
+    return any(t.name == want for t in f.tensors)
+
+
+def prepare_in_file_mtp(shard, mtp: Path, env=None) -> None:
+    """The MTP draft layer from the model's own nextn block: <mtp>/mtp-q2_0.gguf (the Metal window's draft layer) and
+    <mtp>/rt (the CUDA/HIP drafter's runtime pack).  Written from the GGUF itself; no tensors are downloaded."""
+    mtp.mkdir(parents=True, exist_ok=True)
+    if not (mtp / "mtp-q2_0.gguf").exists():
+        run([sys.executable, str(ROOT / "tools" / "mtp_pack_q4.py"), "--gguf", str(shard), "--out", str(mtp)], env=env)
+    if not (mtp / "rt" / "dense.txt").exists():
+        run([sys.executable, str(ROOT / "tools" / "mtp_rt_q4.py"), "--gguf", str(shard), "--out", str(mtp / "rt")], env=env)
+
+
 def mtp_corrupt(mtp: Path, env=None) -> bool:
     """#327: True when the MTP tensors an install fetched are not the pinned checkpoint's (tools/mtp_fetch.py verify,
     which hashes only files that changed since they last checked out).  A mirror that ignored range requests left the
@@ -12389,10 +12418,16 @@ def mac_control_setup(a) -> int:
         use_mtp = False
     mtp = (find_in(roots, "mtp/mtp-q2_0.gguf") or data / "mtp" / "mtp-q2_0.gguf").parent
     rt = mtp / "rt"
+    # Qwen4-35B-A3B carries its draft layer in the model file (blk.40's nextn block), so it needs no ~5 GB download and a
+    # streaming Mac keeps it: measured on a 32 GB M1 Max, UD-Q4_K_XL with its 22 GB expert arena resident, 41.3 tok/s
+    # decode with the in-file MTP against 25.5 without; two drafts beat three there (30.4 tok/s at --spec 3).
+    infile = bool(shards) and not prepared and in_file_mtp(shards[0])
+    if infile and not no_layer:
+        use_mtp = True
     if stream and not use_mtp:
         ok("the experts stream from the SSD" + ("" if no_layer else ": no MTP draft layer (one token per step is faster there)"))
     elif stream:
-        ok(f"the experts stream from the SSD; the MTP draft layer stays on, with --spec {MF.STREAM_SPEC}")
+        ok(f"the experts stream from the SSD; the MTP draft layer stays on, with --spec {2 if infile else MF.STREAM_SPEC}")
     if use_mtp and a.mtp == "off" and not (mtp / "mtp-q2_0.gguf").exists():
         ok("the draft layer (MTP) is off: its ~5 GB are not downloaded (`--mtp on` fetches it later)")   # round 8, N3
         use_mtp = False
@@ -12400,7 +12435,9 @@ def mac_control_setup(a) -> int:
         ok("DFlash2 is the drafter: the MTP draft layer's ~5 GB are not downloaded (choosing the MTP later fetches it once)")
         provide_dflash2_vocab(data, a.draft_vocab or "cjk")
         use_mtp = False
-    if use_mtp and not (mtp / "mtp-q2_0.gguf").exists():
+    if use_mtp and infile:
+        prepare_in_file_mtp(shards[0], mtp, env)         # the model's own nextn block: no download
+    elif use_mtp and not (mtp / "mtp-q2_0.gguf").exists():
         say("  The MTP draft layer (speculative decoding) comes from the original Qwen checkpoint: only its ~5 GB of MTP tensors are downloaded.")
         if fetch_mtp(mtp, env) is False:                   # offline: the model starts without the layer
             use_mtp = False
@@ -12409,7 +12446,8 @@ def mac_control_setup(a) -> int:
                  "--out", str(mtp / "mtp-q2_0.gguf")], env=env)
     if use_mtp:
         rt.mkdir(parents=True, exist_ok=True)          # the Metal engine reads mtp-q2_0.gguf beside it (no rt pack)
-        refresh_draft_vocab(rt, a.draft_vocab or "cjk")
+        if not infile:                                 # (the shipped subsets are Qwen3.8-Flash-Next's token ids; an in-file MTP drafts over its own head)
+            refresh_draft_vocab(rt, a.draft_vocab or "cjk")
         ok(f"MTP draft layer: {mtp / 'mtp-q2_0.gguf'}")
     if repacked and stream and ram < MF.STREAM_MTP_FROM_GB:
         mac_experts_file(shards[0])                    # a small Mac: its misses are many; a big Mac's arena holds most experts
@@ -12422,7 +12460,7 @@ def mac_control_setup(a) -> int:
         sys.path.insert(0, str(ROOT / "tools"))
         from gguf_reader import GGUFFile
         profile = neutral(profile, shards[0], pack, GGUFFile, say)
-    args = MF.engine_args(pack, shards, rt, ctx, stream, ram, profile, model)     # Unsloth: --native the repacked file, --ple-gguf the table's shard
+    args = MF.engine_args(pack, shards, rt, ctx, stream, ram, profile, model, infile_mtp=infile)     # Unsloth: --native the repacked file, --ple-gguf the table's shard
     cfg = {"exe": engine_exe(Path("engine")), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            "model_name": f"{fam['name']}-{model.lower()}", "log": str(home() / f"strata-{tag.lower()}.log"),
            "lib_dirs": [], "port": port, "backend": "metal", "env": {"STRATA_METAL_STREAM": "1" if stream else "0"}}
@@ -13647,6 +13685,7 @@ def main() -> int:
     mtp = ready_paths(model, models_dir)["mtp"] if prepared else \
         (find_in(roots, "mtp/rt/experts.bin") or data / "mtp/rt/experts.bin").parent.parent
     rt = mtp / "rt"
+    infile = bool(shards) and not prepared and in_file_mtp(shards[0])   # Qwen4-35B-A3B: its nextn block is the draft layer (no fetch)
     corrupt = (rt / "experts.bin").exists() and not prepared and mtp_corrupt(mtp, env)
     if corrupt:
         warn("some MTP tensors are not the checkpoint's (a download mirror that ignored range requests, #327): "
@@ -13658,6 +13697,8 @@ def main() -> int:
     elif getattr(a, "drafter", None) == "dflash2" and not (rt / "experts.bin").exists():
         ok("DFlash2 is the drafter: the MTP draft layer's ~5 GB are not downloaded (choosing the MTP later fetches it once)")
         provide_dflash2_vocab(data, a.draft_vocab or saved_draft_vocab(home() / f"strata-{tag.lower()}.json") or "cjk")
+    elif infile and (corrupt or not (rt / "experts.bin").exists()):
+        prepare_in_file_mtp(shards[0], mtp, env)           # the model's own nextn block: no ~5 GB of tensors to fetch
     elif corrupt or not (rt / "experts.bin").exists():
         say("  The MTP draft layer (speculative decoding, ~2x faster output) comes from the original Qwen checkpoint:")
         say("  only its ~5 GB of MTP tensors are downloaded.")
@@ -13669,7 +13710,8 @@ def main() -> int:
     # a setup run again without --draft-vocab keeps the subset this model's config chose before (cyrillic, fr, en)
     draft_vocab = a.draft_vocab or saved_draft_vocab(home() / f"strata-{tag.lower()}.json")
     if (rt / "experts.bin").exists():
-        refresh_draft_vocab(rt, draft_vocab or "cjk")
+        if not infile:                                 # (the shipped subsets are Qwen3.8-Flash-Next's token ids; an in-file MTP drafts over its own head)
+            refresh_draft_vocab(rt, draft_vocab or "cjk")
         ok(f"MTP draft layer: {rt}")
     refresh_dflash2_vocab(data, draft_vocab or "cjk")        # an existing DFlash2 copy follows the choice too
     for line in draft_vocab_note(gpu.get("vram_gb", 0.0), draft_vocab):   # #474: a recommendation, nothing changes
