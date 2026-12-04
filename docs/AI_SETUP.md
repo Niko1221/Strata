@@ -1,6 +1,6 @@
 # Set up Strata for a user
 
-Use this guide when a user asks an AI agent to install Strata (version 0.2.25). There are two release routes. Pick
+Use this guide when a user asks an AI agent to install Strata (version 0.2.26). There are two release routes. Pick
 one; do not start from a source checkout.
 
 - **The Terminal and `strata launch`** (below). This is the route for an agent that has a shell.
