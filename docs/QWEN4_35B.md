@@ -1,0 +1,86 @@
+# Qwen4-35B-A3B on 3x Tesla V100 (q4_lite)
+
+Qwen4-35B-A3B is the first public model on the `qwen4exp` architecture at the `q4_lite` shape.  The engine has the
+shape (`-DSTRATA_GEOMETRY=q4_lite`); the published GGUF needs three conversions first.  This page is the recipe that
+ran on 3x V100-PCIE-16GB (GPUs 1-3, 48 GiB total), CUDA 12.6, engine 0.1.73.
+
+## 1. Build
+
+```sh
+cmake -S engine -B build-q4lite -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DSTRATA_ENABLE_CUDA=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_BUILD_TESTS=OFF \
+      -DSTRATA_EXPERIMENTAL_SM60=ON -DCMAKE_CUDA_ARCHITECTURES=70 \
+      -DSTRATA_GEOMETRY=q4_lite
+cmake --build build-q4lite --target strata -j 10
+```
+
+## 2. The trunk view and the pack
+
+The published file is `block_count` 41 (40 trunk + the in-file MTP block `blk.40`) and uses llama.cpp's merged
+tensors.  Write the 40-block trunk view, then pack it:
+
+```sh
+python terminal/tools/qwen4_split_gguf.py \
+    --gguf Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+    --out  qwen4-35b-a3b-trunk40.gguf
+
+python terminal/tools/iq_pack.py \
+    --gguf qwen4-35b-a3b-trunk40.gguf --out pack-trunk40 --compat-bf16
+```
+
+`qwen4_split_gguf.py` cuts `block_count`, `nextn_predict_layers`, `compress_ratios` and `recurrent_layers` to the
+trunk and splits `attn_qkv_gate` / `ssm_beta_alpha` / `hc_*_down_inject` along the output dimension in llama.cpp's
+order.  A quantized row is self-contained, so the parts are byte-exact slices of the source - Q8_0/Q5_K/Q4_K/IQ4_XS
+bytes are not re-quantized.  The PLE/engram table (`per_layer_token_embd.weight`, 11.5 GB, IQ4_NL) stays in the
+original shard 2 and is read with `--ple-gguf`.
+
+## 3. Run
+
+```JSON
+{
+ "exe": "build-q4lite/strata",
+ "args": ["--pack", "pack-trunk40",
+          "--native", "qwen4-35b-a3b-trunk40.gguf",
+          "--native-dense-gguf", "qwen4-35b-a3b-trunk40.gguf",
+          "--ple-gguf", "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+          "--expert-profile", "expert-profile.bin",
+          "--expert-cache", "auto", "--prefill", "4096",
+          "--max-context", "32768", "--kv", "fp16",
+          "--spec", "2", "--vram-reserve-mib", "512"],
+ "gpu": [1, 2, 3], "layer_split": "auto",
+ "env": {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "STRATA_NO_ARENA_THP": "1"}
+}
+```
+
+`--native-dense-gguf` must name the trunk view: with only `--native` the engine adds the `--ple-gguf` file to the
+dense list as well, and every tensor it holds twice is refused as a duplicate.  `--ple-gguf` is **shard 2** (the
+file that holds `per_layer_token_embd.weight`), not shard 1.
+
+The expert profile is a uniform 40 x 256 ranking (the pack's table; `tools/make_profile.py --no-base --n-expert
+256` with 40 layers).
+
+## 4. Measured
+
+3x V100-PCIE-16GB, layer split 12/14/14 (0-11, 12-25, 26-39), `--kv fp16`, `--prefill 4096`, Q4_K_M.
+`tools/strata_bench.py`, 2 runs, thinking off:
+
+| Test | Result |
+| --- | --- |
+| chat decode (100 tokens) | 100.6-104.3 tok/s, first token 0.30-0.42 s |
+| 4K prompt | 2,550-2,626 tok/s, first token 1.55-1.60 s |
+| 16K prompt | 4,490-4,756 tok/s, first token 3.41-3.61 s |
+| agent turn decode | 98.8 tok/s median, cache hit 70.7% |
+
+Native context (`--max-context 1048576 --kv int8 --kv-resident 20480`): 1,048,576 cells live; a 1,035,830-token
+prompt answered its needle correctly after reading 560,694 new tokens at 2,883 tok/s (475,136 reused), 110 tok/s
+decode.  480,822-token prompt: 4,583 tok/s, 87 s.  94,518-token prompt: 6,327 tok/s, 15 s.  Pinned K/V for the full
+context is 3.09 GiB.
+
+Raw report: [2026-12-03-qwen4-35b-a3b-3x-v100](bench-results/2026-12-03-qwen4-35b-a3b-3x-v100/README.md).
+
+## 5. Not yet
+
+- **MTP drafting.** The published `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` sidecar is a 41-block `qwen4exp` file whose
+  block uses `nextn.hc_head_down/up/norm`; the current runtime (`core/mtp.cpp`) is Flash-Next's `fc_*` layout.  The
+  engine runs without it (`--spec 2` still gives lookup drafting; 2-5 drafts/check accepted on the probes above).
+- **KV formats.** `--kv fp16|int8|q4_0|k8v4` are the existing ones; no bf16/fp8 storage on this path.
