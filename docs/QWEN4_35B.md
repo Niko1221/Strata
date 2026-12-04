@@ -190,3 +190,29 @@ long prompts pay a few percent for the verify windows.
 
 Raw reports: [2x MTP](bench-results/2026-12-03-qwen4-35b-a3b-2x-v100-mtp/README.md),
 [1x MTP](bench-results/2026-12-03-qwen4-35b-a3b-1x-v100-mtp/README.md).
+
+## 10. Vision (picture reader) on the CPU, resident in RAM
+
+Qwen4-35B-A3B ships `mmproj-BF16.gguf` (0.9 GB, `qwen3vl_merger`).  The reader that works with this model is the
+0.2.25 own-tower `strata-vision` (no llama.cpp inside); the 0.1.59 `strata-vision` binary fails on the file's
+`qwen4` tokenizer ("unknown pre-tokenizer type").  Build it from the source tree:
+
+```sh
+cmake -S terminal/tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_PORTABLE=OFF
+cmake --build build-vision --target strata-vision -j 8
+```
+
+Run it on the CPU and keep it resident (no VRAM, no unload between pictures):
+
+```json
+"vision": {
+  "exe": "build-vision/bin/strata-vision",
+  "mmproj": "mmproj-BF16.gguf",
+  "model": "qwen4-35b-a3b-trunk40.gguf",
+  "gpu": false, "max_tokens": 300, "threads": 28
+}
+```
+
+The server adds `--vision` to the engine's arguments when the section is present.  Verified with a four-quadrant
+image: "Top-left: Red / Top-right: Green / Bottom-left: Blue / Bottom-right: Yellow", 1.0 s for encode + answer,
+reader at 916 MB RSS, `images: true` in `/health`.
