@@ -62,6 +62,8 @@ const char* name_of(int t) {
         case 23: return "IQ4_XS";
         case 29: return "IQ1_M";
         case 42: return "Q2_0";
+        case 10: return "Q2_K";
+        case 11: return "Q3_K";
         case 12: return "Q4_K";
         case 13: return "Q5_K";
         case 7: return "Q5_1";
@@ -83,6 +85,14 @@ std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& r
             // sign and the exponent's top bits: 0x1 / 0x2 (or 0x9 / 0xA) keeps it in 2^-11 .. 2^-3
             const uint8_t nib = (uint8_t) ((sgn(rng) == 0 ? 0x8 : 0x0) | (1 + (byte(rng) & 1)));
             w[o + 55] = (uint8_t) ((w[o + 55] & 0x0F) | (nib << 4));
+        } else if (t == 10) {
+            const uint16_t h  = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));   // Q2_K: dm at block end (offset 80)
+            const uint16_t h2 = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));
+            std::memcpy(&w[o + 80], &h, 2);
+            std::memcpy(&w[o + 82], &h2, 2);
+        } else if (t == 11) {
+            const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));    // Q3_K: d at block end (offset 108)
+            std::memcpy(&w[o + 108], &h, 2);
         } else {
             const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));   // 2^-13 .. 2^-6
             std::memcpy(&w[o], &h, 2);
@@ -291,6 +301,32 @@ void check_grouped(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::m
     }
 }
 
+void check_grouped_mode8(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& rng) {
+    Grouped G(gu, dt, H, FF, {1, 3, 4, 5, 0, 8, 2, 11, 1}, 8, rng);
+    const int saved_ed = k::native_expert_expdec();
+    k::native_expert_set_expdec(0);
+    k::native_expert_set_mode(0, 0);
+    const auto a = G.result(true, s);
+    k::native_expert_set_mode(8, 0);
+    const auto b = G.result(false, s);
+    k::native_expert_set_mode(-1, 0);
+    k::native_expert_set_expdec(saved_ed);
+    size_t diff = 0;
+    bool finite = true;
+    for (size_t i = 0; i < a.size(); ++i) {
+        diff += std::memcmp(&a[i], &b[i], 4) != 0;
+        if (i < (size_t) G.n_ent * H) finite = finite && std::isfinite(b[i]);
+    }
+    const bool ok = diff == 0 && finite;
+    std::printf("%-8s/%-7s %5lld x %4lld  mode 8 LDS down vs mode 0, %d groups, %d entries: %s\n", name_of(gu),
+                name_of(dt), (long long) H, (long long) FF, G.n_groups, G.n_ent,
+                ok ? "bitwise equal" : "FAIL");
+    if (!ok) {
+        std::printf("  %zu of %zu floats differ%s\n", diff, a.size(), finite ? "" : ", non-finite outputs");
+        ++g_fail;
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ --bench
 float time_ms(cudaStream_t s, int it, const auto& fn) {
     cudaEvent_t e0, e1;
@@ -444,6 +480,18 @@ int main(int argc, char** argv) {
     for (int gu : {12, 13})
         for (int dt : {7, 8}) check_grouped(gu, dt, 2560, 640, s, rng);
     for (int gu : {12, 13}) check_grouped(gu, 13, 2048, 512, s, rng);   // Qwen3.6-35B-A3B's geometry
+    for (int dt : {10, 11}) {
+        check_grouped(12, dt, 2048, 512, s, rng);
+        check_grouped_mode8(12, dt, 2048, 512, s, rng);
+        check_grouped_mode8(12, dt, 2048, 1024, s, rng);
+    }
+    for (int dt : {16, 17, 22}) {
+        if (k::native_expert_supported(dt, dt, 2048, 512)) {
+            check_grouped(dt, dt, 2048, 512, s, rng);
+            check_grouped_mode8(dt, dt, 2048, 512, s, rng);
+        }
+        if (k::native_expert_supported(dt, dt, 2048, 1024)) check_grouped_mode8(dt, dt, 2048, 1024, s, rng);
+    }
     // Q8_0 gate/up (UD-Q6_K_XL's layer 2, the rt-q8 drafter's experts): 320 calls a row at 2560, the full-warp rows - with
     // STRATA_KQ_SPLIT=1 a 16-row grid left the up rows unwritten (native_expert_grouped's gu_sub16_rows)
     check_grouped(8, 8, 2560, 640, s, rng);
