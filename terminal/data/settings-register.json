@@ -799,7 +799,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2318,
+     "line": 2328,
      "value": "\"1\""
     }
    ],
@@ -954,7 +954,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2319,
+     "line": 2329,
      "value": "\"copy\""
     }
    ],
@@ -1806,7 +1806,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4798,
+     "line": 4861,
      "value": "\"1\""
     }
    ],
@@ -4782,7 +4782,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4796,
+     "line": 4859,
      "value": "\"1\""
     }
    ],
@@ -5406,7 +5406,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9501
+     "line": 9568
     }
    ],
    "doc_mentions": [
@@ -9122,7 +9122,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4799,
+     "line": 4862,
      "value": "\"1\""
     }
    ],
@@ -10691,7 +10691,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4795,
+     "line": 4858,
      "value": "\"1\""
     }
    ],
@@ -10837,7 +10837,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4795,
+     "line": 4858,
      "value": "\"1\""
     }
    ],
@@ -10943,7 +10943,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4795,
+     "line": 4858,
      "value": "\"1\""
     }
    ],
@@ -11082,7 +11082,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4795,
+     "line": 4858,
      "value": "\"2\""
     }
    ],
@@ -11269,7 +11269,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4799,
+     "line": 4862,
      "value": "\"1\""
     }
    ],
@@ -12666,8 +12666,7 @@
    "owner": "kernels/cuda",
    "note": "Hyper-connection down kernel (gr_down_q8_fast_kernel), rows per warp. 1 gives four times the blocks of 4 at T=1 on a 170-SM card; per-row arithmetic is the same, so logits and greedy ids are bit-identical (UD-Q4_K_XL and UD-Q6_K_XL, 4 dumps each). RTX 5090 decode: Q4_K_XL 281 to 289, Q6_K_XL 256 to 262, Q8_K_XL 207 to 231 tok/s. STRATA_GR_DOWN_RPW=4 restores the old launch shape.",
    "retire_after": "",
-   "retired_in": "",
-   "default": "unset = 1 for the single-token read (T=1), 4 for verify windows (T>1); a value of 1, 2 or 4 sets every T; any other value means 4"
+   "retired_in": ""
   },
   {
    "name": "STRATA_GR_DOWN_SLICED",
@@ -35719,12 +35718,27 @@
      "line": 488,
      "backend": "sycl",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/sycl/port/sycl/sycl_compat/cuda_runtime.h",
+     "line": 39,
+     "backend": "sycl",
+     "fn": "getenv"
     }
    ],
-   "parse": "int",
+   "parse": "string",
    "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/q4lite/sycl/port/sycl/sycl_compat/cuda_runtime.h",
+     "line": 40
+    },
+    {
+     "file": "engine/src/q4lite/sycl/port/sycl/sycl_compat/cuda_runtime.h",
+     "line": 47
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -35733,8 +35747,8 @@
    "first_commit": "ec5bdcc141",
    "first_date": "2026-12-02",
    "since": "v0.2.25",
-   "last_commit": "ec5bdcc141",
-   "last_date": "2026-12-02",
+   "last_commit": "0a307f52e2",
+   "last_date": "2026-12-04",
    "status": "research",
    "owner": "",
    "note": "Intel Arc (SYCL) engine tuning and measurement knob of the Ling-3.2-Air engine (L32-SYCL, f-ling32-sycl efddd28358): research, not set by the launcher, leave unset.",
@@ -37168,12 +37182,27 @@
      "line": 553,
      "backend": "sycl",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/sycl/port/sycl/sycl_compat/cuda_runtime.h",
+     "line": 35,
+     "backend": "sycl",
+     "fn": "getenv"
     }
    ],
-   "parse": "int",
+   "parse": "flag",
    "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/q4lite/sycl/port/sycl/sycl_compat/cuda_runtime.h",
+     "line": 36
+    },
+    {
+     "file": "engine/src/q4lite/sycl/port/sycl/sycl_compat/cuda_runtime.h",
+     "line": 45
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -37182,8 +37211,8 @@
    "first_commit": "1e3bee96b1",
    "first_date": "2026-12-02",
    "since": "v0.2.25",
-   "last_commit": "1e3bee96b1",
-   "last_date": "2026-12-02",
+   "last_commit": "0a307f52e2",
+   "last_date": "2026-12-04",
    "status": "research",
    "owner": "",
    "note": "Intel Arc (SYCL) engine tuning and measurement knob of the Ling-3.2-Air engine (L32-SYCL, f-ling32-sycl efddd28358): research, not set by the launcher, leave unset.",
@@ -37207,12 +37236,27 @@
      "line": 561,
      "backend": "sycl",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/sycl/port/sycl/sycl_compat/cuda_runtime.h",
+     "line": 37,
+     "backend": "sycl",
+     "fn": "getenv"
     }
    ],
-   "parse": "int",
+   "parse": "flag",
    "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/q4lite/sycl/port/sycl/sycl_compat/cuda_runtime.h",
+     "line": 38
+    },
+    {
+     "file": "engine/src/q4lite/sycl/port/sycl/sycl_compat/cuda_runtime.h",
+     "line": 46
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -37221,8 +37265,8 @@
    "first_commit": "1e3bee96b1",
    "first_date": "2026-12-02",
    "since": "v0.2.25",
-   "last_commit": "1e3bee96b1",
-   "last_date": "2026-12-02",
+   "last_commit": "0a307f52e2",
+   "last_date": "2026-12-04",
    "status": "research",
    "owner": "",
    "note": "Intel Arc (SYCL) engine tuning and measurement knob of the Ling-3.2-Air engine (L32-SYCL, f-ling32-sycl efddd28358): research, not set by the launcher, leave unset.",
@@ -37689,7 +37733,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4799,
+     "line": 4862,
      "value": "\"1\""
     }
    ],
@@ -37935,7 +37979,7 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3983,
+     "line": 3984,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -38461,13 +38505,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2050,
+     "line": 2051,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2050,
+     "line": 2051,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -38533,13 +38577,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2051,
+     "line": 2052,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2051,
+     "line": 2052,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -38572,7 +38616,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2049,
+     "line": 2050,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -38649,13 +38693,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2548,
+     "line": 2549,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2548,
+     "line": 2549,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -38801,19 +38845,19 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2871,
+     "line": 2872,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3926,
+     "line": 3927,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3931,
+     "line": 3932,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -38879,7 +38923,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2063,
+     "line": 2064,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -39212,13 +39256,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1258,
+     "line": 1259,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1258,
+     "line": 1259,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39424,7 +39468,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2048,
+     "line": 2049,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39459,13 +39503,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2016,
+     "line": 2017,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2016,
+     "line": 2017,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39500,13 +39544,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1825,
+     "line": 1826,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1825,
+     "line": 1826,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39541,13 +39585,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2757,
+     "line": 2758,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2757,
+     "line": 2758,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39621,7 +39665,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2052,
+     "line": 2053,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39656,7 +39700,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2110,
+     "line": 2111,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39794,7 +39838,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2897,
+     "line": 2898,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39837,7 +39881,7 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 4043,
+     "line": 4044,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -39915,7 +39959,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2817,
+     "line": 2818,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39950,7 +39994,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2373,
+     "line": 2374,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40024,7 +40068,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2014,
+     "line": 2015,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40180,19 +40224,19 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2342,
+     "line": 2343,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2362,
+     "line": 2363,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3942,
+     "line": 3943,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40227,13 +40271,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 4076,
+     "line": 4077,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 4076,
+     "line": 4077,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40275,7 +40319,7 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3370,
+     "line": 3371,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40311,7 +40355,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3392,
+     "line": 3393,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40346,19 +40390,19 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2080,
+     "line": 2081,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3357,
+     "line": 3358,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 4083,
+     "line": 4084,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40394,13 +40438,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3361,
+     "line": 3362,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 4084,
+     "line": 4085,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40466,13 +40510,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 4080,
+     "line": 4081,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 4080,
+     "line": 4081,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40505,7 +40549,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3395,
+     "line": 3396,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40612,7 +40656,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3908,
+     "line": 3909,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40873,13 +40917,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1828,
+     "line": 1829,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1828,
+     "line": 1829,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40912,13 +40956,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1830,
+     "line": 1831,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1830,
+     "line": 1831,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40951,13 +40995,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2292,
+     "line": 2293,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2292,
+     "line": 2293,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40990,13 +41034,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2255,
+     "line": 2256,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2255,
+     "line": 2256,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -41045,7 +41089,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 13693,
+     "line": 13844,
      "value": "\"1\" if stream else \"0\""
     }
    ],
@@ -41150,13 +41194,13 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2403,
+     "line": 2404,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3796,
+     "line": 3797,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -41685,7 +41729,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 5078,
+     "line": 5141,
      "value": "\"1\""
     }
    ],
@@ -41905,7 +41949,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4798,
+     "line": 4861,
      "value": "\"1\""
     }
    ],
@@ -45275,7 +45319,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9500
+     "line": 9567
     }
    ],
    "doc_mentions": [
@@ -46721,7 +46765,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2316,
+     "line": 2326,
      "value": "\"1\""
     }
    ],
@@ -46875,7 +46919,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2315,
+     "line": 2325,
      "value": "\"1\""
     }
    ],
@@ -46961,7 +47005,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2317,
+     "line": 2327,
      "value": "\"0.0\""
     }
    ],
@@ -49345,7 +49389,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4796,
+     "line": 4859,
      "value": "\"1\""
     }
    ],
@@ -51978,7 +52022,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4800,
+     "line": 4863,
      "value": "\"1\""
     }
    ],
@@ -57102,7 +57146,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 709,
+     "line": 714,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57135,13 +57179,13 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_moe.cu",
-     "line": 1345,
+     "line": 1348,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/q4lite/q4_moe.cu",
-     "line": 1345,
+     "line": 1348,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57207,7 +57251,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 265,
+     "line": 270,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57273,7 +57317,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 750,
+     "line": 755,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57306,7 +57350,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 189,
+     "line": 194,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57339,7 +57383,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 595,
+     "line": 600,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57505,13 +57549,20 @@
   {
    "name": "STRATA_Q4_FUSED",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
      "line": 55,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/sycl/port/q4_engine.cu",
+     "line": 45,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -57527,7 +57578,7 @@
    "first_commit": "08c92d18d5",
    "first_date": "2026-12-04",
    "since": "v0.2.26",
-   "last_commit": "08c92d18d5",
+   "last_commit": "3f5c542471",
    "last_date": "2026-12-04",
    "status": "research",
    "owner": "q4lite",
@@ -57577,25 +57628,25 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 242,
+     "line": 247,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 242,
+     "line": 247,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 244,
+     "line": 249,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 244,
+     "line": 249,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57687,6 +57738,46 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_MOE_1PASS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/sycl/port/sycl/q4_sy_moe.cpp",
+     "line": 505,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/sycl/port/sycl/q4_sy_moe.cpp",
+     "line": 505,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "0a307f52e2",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "0a307f52e2",
+   "last_date": "2026-12-04",
+   "status": "rollback",
+   "owner": "L32-SYCL",
+   "note": "Intel Arc (SYCL), Battlemage: the grouped routed-expert XMX kernels run the 1-pass path when the prompt batch has at least 256 expert rows (P >= 256). STRATA_Q4_MOE_1PASS=0 uses the older 2-pass XMX path.",
+   "retire_after": "",
+   "retired_in": "",
+   "default": "1 (on)"
+  },
+  {
    "name": "STRATA_Q4_MOE_TC",
    "backends": [
     "cuda-hip",
@@ -57734,13 +57825,13 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 266,
+     "line": 271,
      "backend": "cuda-hip",
      "fn": "env_int"
     },
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 946,
+     "line": 951,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57773,7 +57864,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 267,
+     "line": 272,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -57806,13 +57897,13 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 471,
+     "line": 476,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 511,
+     "line": 516,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57873,7 +57964,8 @@
   {
    "name": "STRATA_Q4_NO_PACK",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
@@ -57886,6 +57978,12 @@
      "file": "engine/src/q4lite/q4_main.cpp",
      "line": 399,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/sycl/port/q4_main.cpp",
+     "line": 403,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -57950,7 +58048,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 497,
+     "line": 502,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -58007,6 +58105,40 @@
    "note": "In a q4_lite CUDA build (Qwen4-35B-A3B, the qwen4exp engine) the qwen4-opt speed-ups of alesha-pro/Strata (fused 256x8 router, lfuse and the one-token self-commit, 2048-wide BF16 reads, Q4_K as the i8 expert down type) are on by default; 0 turns them off at run time. Not compiled into any other build (and not into HIP).",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_PACK_FORCE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/sycl/port/q4_model.cu",
+     "line": 361,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3f5c542471",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "0a307f52e2",
+   "last_date": "2026-12-04",
+   "status": "opt-in",
+   "owner": "L32-SYCL",
+   "note": "Intel Arc (SYCL): the packed S8/S6 trunk copy (the fast dp4a / XMX layout, +2.3 GiB on Compact) is skipped when trunk + experts + the packed copy would exceed 25,600 MiB of VRAM (keeps Ultra at 28.3 / 31.2 GiB resident on a 32 GB B70 without a shared-memory spill). Setting this to any value builds the pack anyway; it can push a 32 GB card into Windows shared memory: use it only to measure.",
+   "retire_after": "",
+   "retired_in": "",
+   "default": "unset"
   },
   {
    "name": "STRATA_Q4_PF_GDN_TC",
@@ -58259,6 +58391,46 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_PLD",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/sycl/port/q4_mtp.cu",
+     "line": 491,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/sycl/port/q4_mtp.cu",
+     "line": 491,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "0a307f52e2",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "0a307f52e2",
+   "last_date": "2026-12-04",
+   "status": "rollback",
+   "owner": "L32-SYCL",
+   "note": "Intel Arc (SYCL) .strata: the MTP drafter also takes drafts from a lookup of the prompt (the last 16,384 prompt tokens) and the output so far (prompt-lookup decoding: zero-cost extra draft tokens, lossless, the verify still decides). STRATA_Q4_PLD=0 turns the lookup off and keeps the plain MTP drafts.",
+   "retire_after": "",
+   "retired_in": "",
+   "default": "on (unset, or non-zero)"
+  },
+  {
    "name": "STRATA_Q4_PLE_IO",
    "backends": [
     "cuda-hip"
@@ -58339,7 +58511,7 @@
     },
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 200,
+     "line": 205,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -58405,13 +58577,13 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_moe.cu",
-     "line": 1510,
+     "line": 1573,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/q4lite/q4_moe.cu",
-     "line": 1510,
+     "line": 1573,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -58444,7 +58616,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 335,
+     "line": 340,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -58468,6 +58640,46 @@
    "note": "strata-q4-lite: prints the host time of the PLE gather per single-token forward when the engine is destroyed.",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_TRUNK_1PASS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/sycl/port/sycl/q4_sy_glue.cpp",
+     "line": 762,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/sycl/port/sycl/q4_sy_glue.cpp",
+     "line": 762,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "0a307f52e2",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "0a307f52e2",
+   "last_date": "2026-12-04",
+   "status": "rollback",
+   "owner": "L32-SYCL",
+   "note": "Intel Arc (SYCL), Battlemage only: a 1-pass block-FP16 Xe2 XMX GEMM for the packed trunk matrices when a batch has N >= 16 rows (prompt reading). STRATA_Q4_TRUNK_1PASS=0 goes back to the per-token dp4a GEMV path (slower prefill, same results within the band).",
+   "retire_after": "",
+   "retired_in": "",
+   "default": "1 (on)"
   },
   {
    "name": "STRATA_Q50_512_MIN",
@@ -58626,7 +58838,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4798,
+     "line": 4861,
      "value": "\"1\""
     }
    ],
@@ -58903,7 +59115,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4798,
+     "line": 4861,
      "value": "\"1\""
     }
    ],
@@ -59119,7 +59331,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4800,
+     "line": 4863,
      "value": "\"1\""
     }
    ],
@@ -60221,7 +60433,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4370,
+     "line": 4433,
      "value": "base.get(\"ramKeep\""
     }
    ],
@@ -60679,7 +60891,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 9475,
+     "line": 9542,
      "value": "6"
     },
     {
@@ -60763,7 +60975,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 7909,
+     "line": 7972,
      "value": "frozenset({\"0\""
     }
    ],
@@ -60991,6 +61203,22 @@
     {
      "file": "engine/src/q4lite/q4_attn.cu",
      "line": 351
+    },
+    {
+     "file": "engine/src/q4lite/sycl/port/q4_attn.cu",
+     "line": 209
+    },
+    {
+     "file": "engine/src/q4lite/sycl/port/q4_attn.cu",
+     "line": 211
+    },
+    {
+     "file": "engine/src/q4lite/sycl/port/sycl/q4_sy_attn.cpp",
+     "line": 229
+    },
+    {
+     "file": "engine/src/q4lite/sycl/port/sycl/q4_sy_attn.cpp",
+     "line": 231
     }
    ],
    "engine_defaults": [],
@@ -61001,7 +61229,7 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "4b2e806742",
+   "last_commit": "610e96ee36",
    "last_date": "2026-12-04",
    "status": "research",
    "owner": "kernels/cuda",
@@ -61449,17 +61677,17 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 305,
+     "line": 315,
      "value": "7"
     },
     {
      "file": "terminal/setup.py",
-     "line": 2359,
+     "line": 2369,
      "value": "7"
     },
     {
      "file": "terminal/setup.py",
-     "line": 5079,
+     "line": 5142,
      "value": "\"0\""
     },
     {
@@ -62870,7 +63098,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4800,
+     "line": 4863,
      "value": "\"1\""
     }
    ],
@@ -67961,6 +68189,52 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SY_L0_V2",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/sycl/port/q4_main.cpp",
+     "line": 358,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/sycl/port/q4_main.cpp",
+     "line": 358,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/sycl/port/sycl/sycl_compat/cuda_runtime.h",
+     "line": 26,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "0a307f52e2",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "0a307f52e2",
+   "last_date": "2026-12-04",
+   "status": "rollback",
+   "owner": "L32-SYCL",
+   "note": "Intel Arc (SYCL), Windows: the engine sets SYCL_UR_USE_LEVEL_ZERO_V2=1 (the Level Zero v2 adapter, which removes the per-launch submission stall of the v1 adapter on WDDM) before the Level Zero adapter is created, unless SYCL_UR_USE_LEVEL_ZERO_V2 is already set by the user. STRATA_SY_L0_V2=0 leaves the default adapter. Linux ignores it.",
+   "retire_after": "",
+   "retired_in": "",
+   "default": "on (unset, or any value not starting with 0)"
+  },
+  {
    "name": "STRATA_SY_PROF_TOP",
    "backends": [
     "sycl"
@@ -67996,9 +68270,16 @@
   {
    "name": "STRATA_SY_RELAXED_LIMITS",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
+    {
+     "file": "engine/src/q4lite/sycl/port/sycl/sycl_compat/cuda_runtime.h",
+     "line": 23,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
     {
      "file": "engine/include/strata/sycl_compat/cuda_runtime.h",
      "line": 69,
@@ -68007,7 +68288,7 @@
     }
    ],
    "parse": "flag",
-   "default_state": null,
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -68018,8 +68299,8 @@
    "first_commit": "7f3db446e7",
    "first_date": "2026-12-02",
    "since": "v0.2.25",
-   "last_commit": "7f3db446e7",
-   "last_date": "2026-12-02",
+   "last_commit": "610e96ee36",
+   "last_date": "2026-12-04",
    "status": "research",
    "owner": "",
    "note": "Intel Arc (SYCL) engine tuning and measurement knob of the Ling-3.2-Air engine (L32-SYCL, f-ling32-sycl efddd28358): research, not set by the launcher, leave unset.",
@@ -68029,9 +68310,16 @@
   {
    "name": "STRATA_SY_VERBOSE",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
+    {
+     "file": "engine/src/q4lite/sycl/port/sycl/sycl_compat/cuda_runtime.h",
+     "line": 199,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
     {
      "file": "engine/include/strata/sycl_compat/cuda_runtime.h",
      "line": 165,
@@ -68051,8 +68339,8 @@
    "first_commit": "32e1a628b6",
    "first_date": "2026-12-02",
    "since": "v0.2.25",
-   "last_commit": "32e1a628b6",
-   "last_date": "2026-12-02",
+   "last_commit": "610e96ee36",
+   "last_date": "2026-12-04",
    "status": "research",
    "owner": "",
    "note": "Intel Arc (SYCL) engine tuning and measurement knob of the Ling-3.2-Air engine (L32-SYCL, f-ling32-sycl efddd28358): research, not set by the launcher, leave unset.",
@@ -69717,7 +70005,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4799,
+     "line": 4862,
      "value": "\"1\""
     }
    ],
