@@ -211,9 +211,12 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
     if mine:
         args = [str(a) for a in user_args.merge(args, mine)]
     out, dropped, i = [], [], 0
-    known = {k: v for k, v in qwen4_family.STRATA_SERVE_FLAGS.items()
-             if k not in qwen4_family.STRATA_SERVE_GATED or (qwen4_family.strata_kv_flag_ready() and qwen4_family.kv_flag_wanted(cfg.get("backend")))}      # --kv only when the host takes it and this is not a Mac (Metal ignores it)
     build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(args)) or qwen4_family.DEFAULT_BUILD
+    known = {k: v for k, v in qwen4_family.STRATA_SERVE_FLAGS.items()
+             if k not in qwen4_family.STRATA_SERVE_GATED
+             or (k in qwen4_family.PARALLEL_FLAGS and qwen4_family.parallel_offered(build, cfg.get("backend")))
+             or (k == "--ram-reserve-mib" and qwen4_family.ram_reserve_flag_ready())
+             or (k == qwen4_family.STRATA_KV_FLAG and qwen4_family.strata_kv_flag_ready() and qwen4_family.kv_flag_wanted(cfg.get("backend")))}      # --kv only when the host takes it and this is not a Mac (Metal ignores it)
     while i < len(args):
         a = args[i]
         if a in known:
@@ -268,7 +271,50 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
     if qwen4_family.VRAM_RESERVE_FLAG not in out:                       # a Windows display card (WDDM): 1536 MB kept free, not the engine's 640 (the display driver pages otherwise); a value of the person's stays
         device = out[out.index("--device") + 1] if "--device" in out[:-1] else None
         out += qwen4_family.vram_reserve_args(cfg.get("backend"), device)
-    return out
+    return _with_parallel(out, cfg, build, announce=announce)
+
+
+def _requested_parallel(out: list, cfg: dict):
+    """The number of requests asked for: an explicit --parallel / --batch / --slots of the arguments (a person's own), else the config's "parallel" key (the Terminal's --parallel, the app's Concurrent requests)."""
+    from strata_control import qwen4_family
+    for k in qwen4_family.PARALLEL_FLAGS:
+        if k in out and out.index(k) + 1 < len(out):
+            try:
+                return int(out[out.index(k) + 1])
+            except ValueError:
+                return None
+    n = cfg.get("parallel")
+    return n if isinstance(n, int) and not isinstance(n, bool) else None
+
+
+def _with_parallel(out: list, cfg: dict, build, *, announce: bool = True) -> list[str]:
+    """`--parallel N` once, where the engine takes it: not before Q4-CORE's batching is ready (the flags go, quietly), and never with the Loop on (one request at a time: said once)."""
+    from strata_control import qwen4_family
+    asked = _requested_parallel(out, cfg)
+    out = _without(out, qwen4_family.PARALLEL_FLAGS)
+    if not qwen4_family.parallel_offered(build, cfg.get("backend")):
+        return out
+    loop_on = qwen4_family.ENGINE_FILE_FLAGS["loop"] in out
+    if loop_on:
+        if announce and (asked or 0) > 1:
+            print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_ONE_REQUEST_NOTE}", flush=True)
+        return out
+    device = out[out.index("--device") + 1] if "--device" in out[:-1] else None
+    ctx = out[out.index("--max-ctx") + 1] if "--max-ctx" in out[:-1] else None
+    try:
+        ctx = int(ctx)
+    except (TypeError, ValueError):
+        ctx = None
+    vram = qwen4_family.card_vram_gib(device) if cfg.get("backend") in (None, "cuda") else None
+    if asked is None:                                                    # nobody chose: the measured rule for this card and context (1 on a card it cannot read, and on AMD: not measured)
+        asked = qwen4_family.parallel_for(build, vram, ctx, False, backend=cfg.get("backend"))
+        if announce and asked > 1:
+            print(f"[strata] Qwen4-35B-A3B: {asked} requests at once (what this card holds at {int(ctx or qwen4_family.qwen4_fit.DEFAULT_CONTEXT) // 1024}K context; Concurrent requests changes it)", flush=True)
+    elif announce:
+        note = qwen4_family.parallel_note(build, asked, vram, ctx)
+        if note:
+            print(f"[strata] Qwen4-35B-A3B: {note}", flush=True)
+    return out + qwen4_family.parallel_args(asked, build, cfg.get("backend"))
 
 
 def loop_direct_default(cfg: dict | None) -> bool:

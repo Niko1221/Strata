@@ -684,8 +684,8 @@ class GgufBuild(unittest.TestCase):
                 self.assertEqual(row["contexts"], qwen4_fit.CONTEXTS)
                 self.assertEqual(row["quant_hint"], qwen4_family.GGUF_QUANTS[b]["hint"])
             row = s.qwen4_fit_row("Compact", 64.0, [{"vendor": "nvidia", "vram_gb": 24.0, "arch": "86", "usable": True}])
-            self.assertEqual(row["contexts"], qwen4_fit.CONTEXTS_STRATA)                                    # the .strata builds: up to 512K (one maximum per source)
-            self.assertEqual(row["contexts"][-1], 524288)
+            self.assertEqual(row["contexts"], qwen4_fit.CONTEXTS_STRATA)                                    # the .strata builds: one maximum per source, 1M since 0.2.27
+            self.assertEqual(row["contexts"][-1], 1048576)
             self.assertTrue(row["loop_available"])
         with tempfile.TemporaryDirectory() as d:
             for b in qwen4_family.GGUF_BUILDS[1:]:
@@ -1063,7 +1063,9 @@ class MtpChain(unittest.TestCase):
         self.assertNotIn(qwen4_family.GGUF_FILES["mtp"][0], setup.qwen4_gguf_advise(24.0, 64.0)["files"])
         self.assertIn(qwen4_family.GGUF_FILES["mtp"][0], qwen4_family.gguf_files_of(True, mtp=True))      # the optional role is still defined
         with_mtp, without = setup.qwen4_gguf_download_gb(True, True), setup.qwen4_gguf_download_gb(True, False)
-        self.assertAlmostEqual(with_mtp - without, qwen4_fit.GGUF_MTP_BYTES / 1e9, places=3)               # +0.97 GB, not +2.0 GB
+        self.assertAlmostEqual(with_mtp - without, qwen4_fit.GGUF_MTP_DOWNLOAD_BYTES / 1e9, places=3)      # the download is what the install FETCHES (the 1.717 GB of BF16 tensors REL measured), not the 0.92 GB runtime built from them and not the 1.95 GB Unsloth sidecar
+        self.assertEqual(qwen4_fit.GGUF_MTP_DOWNLOAD_BYTES, 1_717_000_000)
+        self.assertEqual(qwen4_fit.GGUF_MTP_FETCH_BYTES, qwen4_fit.GGUF_MTP_DOWNLOAD_BYTES)
 
 
 class GgufRamAndSlots(unittest.TestCase):

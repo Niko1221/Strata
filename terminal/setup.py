@@ -11356,7 +11356,7 @@ def qwen4_gguf_bytes(role: str, build: str | None = None) -> int:
 
 
 def qwen4_gguf_download_gb(vision: bool = True, mtp: bool = True, loop: bool = False, build: str | None = None) -> float:
-    n = qwen4_gguf_bytes("shard1", build) + qwen4_gguf_bytes("shard2", build) + (qwen4_gguf_bytes("mmproj", build) if vision else 0) + (qwen4_gguf_bytes("mtp", build) if mtp else 0) + (qwen4_fit.LOOP_BYTES if loop else 0)
+    n = qwen4_gguf_bytes("shard1", build) + qwen4_gguf_bytes("shard2", build) + (qwen4_gguf_bytes("mmproj", build) if vision else 0) + (qwen4_fit.GGUF_MTP_DOWNLOAD_BYTES if mtp else 0) + (qwen4_fit.LOOP_BYTES if loop else 0)
     return n / 1e9
 
 
@@ -11988,7 +11988,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
             mtp_mode = "off"                                    # off, nothing said (owner rule: never block, no extra text)
     ctx = a.context or qwen4_family.DEFAULT_CONTEXT
     if not a.context and not a.yes:
-        ctxs = qwen4_fit.contexts_for(model)                  # one maximum per source: 1M for the UD GGUF builds, 512K for the .strata builds
+        ctxs = qwen4_fit.contexts_for(model)                  # one maximum per source (qwen4_fit.contexts_for)
         say()
         say(f"  Context length = how much text the model can see at once ({qwen4_family.DEFAULT_CONTEXT // 1024}K by default).")
         for i, c in enumerate(ctxs, 1):

@@ -863,6 +863,43 @@ class Strata:
             pass
         return {}
 
+    def qwen4_pc(self, ram, usable) -> dict:
+        """The PC as the install sees it (setup.install_qwen4): the card's memory (None for one shared pool), the RAM, whether the pool is unified, the main card's name and the engine backend."""
+        from strata_control import qwen4_fit
+        uni = next((g for g in usable if g.get("unified_gb")), None)
+        uma = next((g for g in usable if g.get("uma")), None)
+        cards = [g for g in (usable or []) if g.get("usable", True)]
+        card = max(cards, key=lambda g: float(g.get("vram_gb") or g.get("unified_gb") or 0.0), default=None)
+        if uni:
+            vram_gib, ram_gib, unified = None, float(uni["unified_gb"]), True
+        elif uma:
+            vram_gib, ram_gib, unified = None, float(uma.get("vram_gb") or ram) / qwen4_fit.GIB_TO_GB, True
+        else:
+            vram_gib, ram_gib, unified = max((float(g["vram_gb"]) for g in usable), default=0.0), float(ram), False
+        vendor = str((card or {}).get("vendor") or "").lower()
+        return {"vram_gib": vram_gib, "ram_gib": ram_gib, "unified": unified, "card_name": (card or {}).get("name"), "backend": {"apple": "metal", "amd": "hip", "intel": "sycl"}.get(vendor, "cuda")}
+
+    def qwen4_download_gb(self, build, ram, usable, default_gb, *, vision=True, mtp_mode="auto", loop=False, ple=None, data_dir=None) -> float:
+        """The GB the install of `build` fetches on THIS PC, minus what is already in the models folder: the list is qwen4_fit.strata_install_names for a .strata build (the PLE table the rule picks, the files the engine
+        takes) and the shards, the picture reader and the drafter's tensors for a UD GGUF build.  The catalog label, the fit row and the install plan all say this figure.  `default_gb` when the PC is not known."""
+        if ram is None or not usable:
+            return default_gb
+        from strata_control import qwen4_family, qwen4_fit
+        pc = self.qwen4_pc(ram, usable)
+        folder = Path(data_dir or self.data_dir()) / "models" / qwen4_family.FAMILY
+        if qwen4_family.is_gguf_build(build):
+            gfiles = qwen4_family.gguf_files(build)
+            S = self.setup_module()
+            left = sum(S.qwen4_gguf_bytes(r, build) for r in ("shard1", "shard2") + (("mmproj",) if vision else ()) if not (folder / gfiles[r][0].rsplit("/", 1)[-1]).is_file())
+            mtp = str(mtp_mode).lower() != "off" and not (str(mtp_mode).lower() == "auto" and not qwen4_fit.mtp_auto_on(None if pc["unified"] else pc["vram_gib"], pc["unified"], build, pc["card_name"]))
+            if mtp and not (folder / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file():
+                left += qwen4_fit.GGUF_MTP_DOWNLOAD_BYTES
+            return round((left + (qwen4_fit.LOOP_BYTES if loop and qwen4_family.loop_ready(build, pc["backend"]) else 0)) / 1e9, 1)
+        names = qwen4_fit.strata_install_names(build, backend=pc["backend"], vram_gib=pc["vram_gib"], ram_gib=pc["ram_gib"], unified=pc["unified"], ctx=qwen4_family.DEFAULT_CONTEXT, ple=ple,
+                                               vision=vision, mtp_mode=mtp_mode, loop=loop, card_name=pc["card_name"])
+        have = qwen4_family.local_files(folder)
+        return round(sum(qwen4_family.size_of(n) / 1e9 for n in names if n not in have), 1)
+
     def qwen4_fit_row(self, build, ram, usable, ctx: int | None = None, vision: bool = True, loop: bool = False, kv: str | None = None) -> dict | None:
         """Where Qwen4-35B-A3B `build` lives on this PC (strata_control/qwen4_fit.py): whole on the card, card + RAM, one memory pool, or too little memory; which PLE table (Q4 / Q8) the rule picks,
         whether `build` is the recommended one, and the engine-pick row of the card (how far the model was run on it).  None when the RAM is not known."""
@@ -898,7 +935,7 @@ class Strata:
         pick = qwen4_fit.engine_pick(backend, arch)
         return {"build": adv["build"], "ple": adv["ple"], "mode": adv["mode"], "mode_words": adv["mode_words"], "recommended": adv["recommended"]["build"] == build,
                 "recommended_build": adv["recommended"]["build"], "unified": unified, "context": int(ctx or qwen4_fit.DEFAULT_CONTEXT), "warnings": adv["warnings"], "feasible": True,
-                "placement": {"vram_gb": adv["vram_need_gib"], "ram_gb": adv["ram_need_gib"]}, "download_gb": adv["download_gb"], "files": adv["files"],
+                "placement": {"vram_gb": adv["vram_need_gib"], "ram_gb": adv["ram_need_gib"]}, "download_gb": self.qwen4_download_gb(build, ram, usable, adv["download_gb"], vision=vision, loop=loop and qwen4_family.loop_ready(build, backend)), "files": adv["files"],
                 "backend": backend, "engine_exists": bool(pick.get("supported")), "engine": {"key": pick.get("key"), "level": pick.get("level"), "cuda": pick.get("cuda"), "words": pick.get("words")},
                 # the app's panel (app/host/src/lib/native.ts NativeSize.qwen4): the same facts in its own words
                 "expert_slots": qwen4_fit.gguf_expert_slots(None if unified else vram_gib) if qwen4_family.is_gguf_build(build) else None, "expert_slots_total": qwen4_fit.GGUF_EXPERT_SLOTS_TOTAL if qwen4_family.is_gguf_build(build) else None, "quant_hint": qwen4_family.GGUF_QUANTS[build]["hint"] if qwen4_family.is_gguf_build(build) else None,
@@ -906,6 +943,9 @@ class Strata:
                 "mtp_default": qwen4_fit.mtp_auto_on(None if unified else vram_gib, unified, build, (card or {}).get("name")), "mtp_available": qwen4_family.mtp_ready(build, backend),
                 "recommended_ple": adv["recommended"]["ple"], "vram_need_gib": adv["vram_need_gib"], "ram_need_gib": adv["ram_need_gib"], "loop_available": qwen4_family.loop_ready(build, backend),
                 "contexts": qwen4_fit.contexts_for(build),      # this build's own context menu (UD GGUF: 8K to 1M, .strata: 8K to 512K): the app's table shows this one for Qwen4, not the global list
+                # parallel requests (the .strata builds on strata-q4-lite; READY-TO-FILL: parallel_ready stays False until Q4-CORE's batching is merged)
+                "parallel_ready": qwen4_family.parallel_offered(build, backend), "parallel_choices": list(qwen4_family.PARALLEL_CHOICES), "parallel_max": qwen4_family.PARALLEL_MAX,
+                "parallel_default": qwen4_family.parallel_for(build, None if unified else vram_gib, ctx, loop, backend=backend),
                 "notes": self._qwen4_notes(cards, backend, pick)}
 
     @staticmethod
@@ -1879,7 +1919,7 @@ class Strata:
                     tag = (fd.get("tag", "") + m).lower()
                     q4 = self.qwen4_fit_row(m, ram if ram else None, usable)
                     on_disk, rem_gb = (False, None) if tag in have else self._local_build_status(S, f, m, d, fd)
-                    sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"],
+                    sizes.append({"model": m, "about": d["about"], "download_gb": self.qwen4_download_gb(m, ram if ram else None, usable, d["download_gb"]),
                                   **({"qwen4": q4} if q4 else {}), **self.qwen4_program_row(m, (q4 or {}).get("backend")),
                                   **({"files_on_disk": True, "remaining_download_gb": rem_gb} if on_disk else {}),
                                   "experimental": False, "images": True,
@@ -2055,7 +2095,7 @@ class Strata:
                     ink = self.inkling_fit_row(m, ram, usable)
                     verdict = None if ink is None else ("may run slower" if ink["mode"] == "cross_tier_ssd" else "fits")
                 intel_blocked = any(g.get("vendor") == "intel" for g in usable) and not _intel_route_here(d, m, f)
-                sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"],
+                sizes.append({"model": m, "about": d["about"], "download_gb": self.qwen4_download_gb(m, ram, usable, d["download_gb"]) if d.get("qwen4") else d["download_gb"],
                               **({"offered": False, "offered_note": "No Intel Arc engine for Windows yet for this model: it runs on Linux; Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next Coder IQ1_M, IQ2_XS and IQ3_S sizes run on an Arc card on Windows."} if intel_blocked else {}),
                               **({"hy4": hy4} if hy4 else {}),
                               **({"inkling": ink} if ink else {}),
@@ -3239,20 +3279,9 @@ class Tools:
             if gguf_dir:
                 md = {**md, "download_gb": 0.0}
             else:
-                have_files = qwen4_family.local_files(target / "models" / qwen4_family.FAMILY)
-                if qwen4_family.is_gguf_build(model):
-                    roles = ["shard1", "shard2"] + (["mmproj"] if vision != "no" else [])
-                    from strata_control import qwen4_fit
-                    gdir = target / "models" / qwen4_family.FAMILY
-                    gfiles = qwen4_family.gguf_files(model)
-                    left = sum(s.setup_module().qwen4_gguf_bytes(r, model) / 1e9 for r in roles if not (gdir / gfiles[r][0].rsplit("/", 1)[-1]).is_file())
-                    if mtp != "off" and not (gdir / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file():
-                        left += qwen4_fit.GGUF_MTP_BYTES / 1e9                              # the draft layer is built at install (923 MiB), not downloaded as a file
-                    md = {**md, "download_gb": round(left + (qwen4_fit_loop_gb if loop == "on" else 0.0), 1)}
-                else:
-                    be4 = "metal" if sys.platform == "darwin" else None
-                    names = qwen4_family.files_of(model, vision=vision != "no" and qwen4_family.vision_ready(model, be4), mtp=mtp != "off" and qwen4_family.mtp_ready(model, be4), ple=(ple or "q4").upper(), loop=loop == "on")
-                    md = {**md, "download_gb": round(sum(qwen4_family.size_of(n) / 1e9 for n in names if n not in have_files), 1)}
+                # the figure the label says: the files this PC's install fetches (the PLE table its RAM picks, the files the engine takes), minus what is in the models folder
+                md = {**md, "download_gb": s.qwen4_download_gb(model, hw.get("ram_gb"), s.engine_gpus(hw), md["download_gb"], vision=vision != "no", mtp_mode=mtp or "auto", loop=loop == "on", ple=ple,
+                                                               data_dir=target)}
         elif md.get("inkling"):
             from strata_control import inkling_family
             if gguf_dir:

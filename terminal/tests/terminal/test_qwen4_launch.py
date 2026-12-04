@@ -434,7 +434,7 @@ class Quants(unittest.TestCase):
                 menu = cat.contexts_for(FAM, b)
                 self.assertIn(524288, menu, b)                                              # 512K
                 self.assertEqual(menu, qwen4_fit.contexts_for(b), b)                              # one maximum per source: 1M for the GGUF builds, 512K for the .strata builds
-                self.assertEqual(1048576 in menu, b in F.GGUF_BUILDS, b)
+                self.assertIn(1048576, menu, b)                                             # 1M for every build (0.2.27 lifted the .strata cap)
                 self.assertEqual(cat.model_name_of(FAM, b), "qwen4-35b-a3b-" + b.lower())
                 self.assertEqual(cat.model_folder(Path(d), FAM, b), Path(d) / "models" / FAM)   # one folder for every build: the shared shard 2 and picture reader are found
             self.assertEqual(S.context_label(524288), "512K")
@@ -486,9 +486,9 @@ class Quants(unittest.TestCase):
                 for name in (model.name, F.LOOP_FILE):
                     (td / name).write_bytes(b"x")
                 base = {**BASE, "model_name": F.model_key(b), "args": ["--native", str(model), "--ctx", "32768"]}
-                for ctx in (524288, 1048576):                   # one maximum per source: a 1M ask is written as 512K for a .strata build
+                for ctx in (524288, 1048576):                   # one maximum per source (1M for every build): the ask is written as asked
                     chosen = S.LaunchSettings(family=FAM, model=b, port=8123, context=ctx, loop="on")
-                    self.assertEqual(value(R.apply_choices(base, chosen)["args"], "--max-ctx"), "524288", b)
+                    self.assertEqual(value(R.apply_choices(base, chosen)["args"], "--max-ctx"), str(ctx), b)
                     cfg = R.derive_config(base, chosen, bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
                     self.assertEqual(cfg[F.LOOP_CONFIG_KEY], str(td / F.LOOP_FILE), b)
 

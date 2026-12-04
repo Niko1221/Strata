@@ -10,6 +10,7 @@ import { build } from 'esbuild';
 import {
   QWEN4_ARCH, QWEN4_FAMILY, QWEN4_COMPONENT, QWEN4_GGUF_BUILDS, QWEN4_GGUF_TITLES, qwen4GgufBuildOf, QWEN4_MODELS, QWEN4_EFFORTS, QWEN4_DEFAULT_EFFORT, QWEN4_EFFORT_MENU, QWEN4_LOOP_FLAGS, QWEN4_LOOP_KEY, QWEN4_LOOP_FILE, QWEN4_LOOP_STEPS, QWEN4_READY_S,
   isQwen4, isQwen4Family, isQwen4Instance, qwen4VisionShard, withoutQwen4Vision, qwen4EffortWord, qwen4EffortChoice, qwen4MtpChoice, qwen4MtpPatch, qwen4LoopChoice, qwen4LoopArgs,
+  QWEN4_PARALLEL_CHOICES, QWEN4_PARALLEL_MAX, QWEN4_PARALLEL_DEFAULT_CAP, QWEN4_PARALLEL_EXPERT_GIB, QWEN4_PARALLEL_FREE_BY_CARD, QWEN4_PARALLEL_ENGINE_FLOOR_GIB, QWEN4_PARALLEL_SLOT_BASE_GIB, QWEN4_PARALLEL_SLOT_MIN_KV_GIB, QWEN4_PARALLEL_SLOT_KV_GIB_PER_K, qwen4ParallelOffered, qwen4ParallelDefault, qwen4ParallelFor,
   withoutQwen4Loop, qwen4WithLoop, qwen4LoopCoda, QWEN4_KV_CHOICES, QWEN4_KV_DEFAULT, QWEN4_KV_READY, QWEN4_KV_BACKENDS, QWEN4_KV_BACKEND_CHOICES, QWEN4_KV_MAC_NOTE, qwen4KvChoices, qwen4KvDefault, qwen4KvPick, QWEN4_STRATA_READY, QWEN4_STRATA_METAL_READY, qwen4MtpReady, qwen4VisionReady, qwen4MtpReadyFor, qwen4VisionReadyFor, QWEN4_STRATA_LOOP_FLAGS, QWEN4_STRATA_COMING_LABEL, QWEN4_STRATA_COMING_NOTE, QWEN4_LOOP_READY, qwen4LoopReady, qwen4LoopSource, qwen4BuildOfConfig, qwen4LoopReadyFor, QWEN4_LOOP_COMING_LABEL, qwen4ModelArg, QWEN4_GGUF_BUILD, QWEN4_GGUF_TITLE, QWEN4_ALL_BUILDS, isQwen4GgufBuild,
 } from '../server/qwen4.mjs';
 import { isLing32, ling32EffortWord } from '../server/ling32.mjs';
@@ -441,11 +442,11 @@ test('a .strata build: the engine takes the draft layer and the Loop, not pictur
   const family = py('qwen4_family.py');
   const python = /STRATA_BUILD_FLAG_READY = \{([^}]*)\}/.exec(family)[1];
   const table = Object.fromEntries([...python.matchAll(/"(\w+)":\s*(True|False)/g)].map(m => [m[1], m[2] === 'True']));
-  const optional = { mtp: table.mtp, vision: table.vision, loop: table.loop };
+  const optional = { mtp: table.mtp, vision: table.vision, loop: table.loop, parallel: table.parallel };
   assert.deepEqual({ ...QWEN4_STRATA_READY }, optional, 'server/qwen4.mjs mirrors the Python table');
   const screen = await bundle('./src/lib/qwen4');
   assert.deepEqual({ ...screen.QWEN4_STRATA_READY }, optional, 'src/lib/qwen4.ts mirrors it');
-  assert.deepEqual(optional, { mtp: true, vision: false, loop: true }, 'the Loop (INT #48) and the draft layer (Q4-CORE #53/#56, `--mtp <MTP.strata> --spec 2`); pictures are not in the engine yet');
+  assert.deepEqual(optional, { mtp: true, vision: false, loop: true, parallel: true }, 'parallel requests are ready (0.2.27: the engine takes --parallel); the Loop (INT #48) and the draft layer (Q4-CORE #53/#56, `--mtp <MTP.strata> --spec 2`); pictures are not in the engine yet');
   assert.equal(QWEN4_STRATA_COMING_NOTE, /STRATA_COMING_NOTE = "([^"]+)"/.exec(family)[1]);
   for (const ready of [qwen4MtpReady, screen.qwen4MtpReady]) {
     for (const b of ['Compact', 'Balanced', 'Ultra']) assert.equal(ready(b), true, b);
@@ -656,10 +657,10 @@ test('the app\'s table offers 512K and 1M context and Loop (2 steps) for the .st
   assert.deepEqual(python, [8192, 32768, 65536, 131072, 262144, 524288, 1048576]);
   assert.deepEqual([...screen.QWEN4_CONTEXTS], python, 'src/lib/qwen4.ts QWEN4_CONTEXTS is qwen4_fit.CONTEXTS');
   assert.ok(python.includes(524288) && python.includes(1048576), '512K and 1M');
-  // one maximum per source (qwen4_fit.CONTEXTS_STRATA / contexts_for): the .strata builds go up to 512K, the three UD GGUF builds up to 1M
-  assert.match(fit, /^CONTEXTS_STRATA = \[c for c in CONTEXTS if c <= 524288\]/m);
-  assert.deepEqual([...screen.QWEN4_CONTEXTS_STRATA], python.filter(c => c <= 524288), 'src/lib/qwen4.ts QWEN4_CONTEXTS_STRATA is qwen4_fit.CONTEXTS_STRATA');
-  for (const b of ['Compact', 'Balanced', 'Ultra']) assert.deepEqual(screen.qwen4Contexts(b), python.filter(c => c <= 524288), `${b}: up to 512K`);
+  // one maximum per source (qwen4_fit.CONTEXTS_STRATA / contexts_for): 0.2.27 lifted the .strata cap, every build goes up to 1M (in 0.2.26 the .strata builds stopped at 512K)
+  assert.match(fit, /^CONTEXTS_STRATA = list\(CONTEXTS\)/m);
+  assert.deepEqual([...screen.QWEN4_CONTEXTS_STRATA], python, 'src/lib/qwen4.ts QWEN4_CONTEXTS_STRATA is qwen4_fit.CONTEXTS_STRATA');
+  for (const b of ['Compact', 'Balanced', 'Ultra']) assert.deepEqual(screen.qwen4Contexts(b), python, `${b}: up to 1M`);
   for (const b of ['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS']) assert.deepEqual(screen.qwen4Contexts(b), python, `${b}: up to 1M`);
   const models = src('src/components/NativeModels.tsx');
   assert.match(models, /const contextList = \(isQ4Selected \? \(q4\?\.contexts\?\.length \? q4\.contexts : qwen4Contexts\(selectedSize\?\.model\)\) : null\)/, 'a Qwen4 build shows its own menu (the catalog row\'s, whichever build it is)');
@@ -671,4 +672,73 @@ test('the app\'s table offers 512K and 1M context and Loop (2 steps) for the .st
     assert.equal(screen.qwen4LoopReady(b, 'cuda'), true, `${b}: Loop (2 steps) is offered and ready on CUDA`);
     assert.equal(qwen4LoopReady(b, 'cuda'), true, `${b} (server)`);
   }
+});
+
+test('parallel requests on the .strata builds (0.2.27): one table in the Python, the server and the screens; the engine takes the flag, the default is the measured rule, Loop on is one request, the string is in ten languages', async () => {
+  const family = py('qwen4_family.py');
+  const choices = /PARALLEL_CHOICES = \(([^)]*)\)/.exec(family)[1].split(',').map(s => s.trim()).filter(Boolean).map(Number);
+  const max = Number(/PARALLEL_MAX = (\d+)/.exec(family)[1]);
+  const cap = Number(/PARALLEL_DEFAULT_CAP = (\d+)/.exec(family)[1]);
+  const num = name => Number(new RegExp(`${name} = ([\\d.]+)`).exec(family)[1]);
+  const experts = Object.fromEntries([...(/PARALLEL_EXPERT_GIB = \{([^}]*)\}/.exec(family)[1]).matchAll(/"(\w+)": ([\d.]+)/g)].map(m => [m[1].toLowerCase(), Number(m[2])]));
+  const freeByCard = [...(/PARALLEL_FREE_BY_CARD = \(((?:\([^)]*\),?\s*)+)\)/.exec(family)[1]).matchAll(/\(([\d.]+),\s*([\d.]+)\)/g)].map(m => [Number(m[1]), Number(m[2])]);
+  assert.deepEqual([...QWEN4_PARALLEL_CHOICES], choices, 'server/qwen4.mjs mirrors PARALLEL_CHOICES');
+  assert.equal(QWEN4_PARALLEL_MAX, max);
+  assert.equal(QWEN4_PARALLEL_DEFAULT_CAP, cap, 'and the default cap');
+  assert.deepEqual(QWEN4_PARALLEL_EXPERT_GIB, experts, 'and the expert GiB of each tier');
+  assert.deepEqual(QWEN4_PARALLEL_FREE_BY_CARD.map(r => [...r]), freeByCard, 'and the card free after the trunk');
+  assert.equal(QWEN4_PARALLEL_ENGINE_FLOOR_GIB, num('PARALLEL_ENGINE_FLOOR_GIB'));
+  assert.equal(QWEN4_PARALLEL_SLOT_BASE_GIB, num('PARALLEL_SLOT_BASE_GIB'));
+  assert.equal(QWEN4_PARALLEL_SLOT_MIN_KV_GIB, num('PARALLEL_SLOT_MIN_KV_GIB'));
+  assert.equal(QWEN4_PARALLEL_SLOT_KV_GIB_PER_K, num('PARALLEL_SLOT_KV_GIB_PER_K'));
+  assert.deepEqual(choices, [1, 2, 4, 8, 16, 32, 64]);
+  assert.equal(max, 64);
+  assert.equal(cap, 16);
+  const screen = await bundle('./src/lib/qwen4');
+  assert.deepEqual([...screen.QWEN4_PARALLEL_CHOICES], choices);
+  assert.equal(screen.QWEN4_PARALLEL_MAX, max);
+  assert.equal(QWEN4_STRATA_READY.parallel, true, 'the engine takes --parallel');
+  assert.equal(screen.QWEN4_STRATA_READY.parallel, true);
+  for (const offered of [qwen4ParallelOffered, screen.qwen4ParallelOffered]) {
+    assert.equal(offered('Compact', 'cuda'), true, 'ready: a .strata build on NVIDIA');
+    assert.equal(offered('Compact', 'cuda', { parallel: false }), false, 'not ready: hidden');
+    assert.equal(offered('Compact', 'cuda', { parallel: true }), true, 'ready: a .strata build on NVIDIA');
+    assert.equal(offered('Ultra', 'hip', { parallel: true }), true);
+    assert.equal(offered('Compact', 'metal', { parallel: true }), false, 'a Mac runs `strata`: one request at a time');
+    assert.equal(offered('UD-Q4_K_XL', 'cuda', { parallel: true }), false, 'the GGUF build');
+  }
+  // Q4-CORE's measured rule: Balanced 24 GB 9 at 8K and 4 at 32K, Compact 24 GB 16 (the cap), Compact 12 GB 3 at 4K, Ultra 24 GB 1, every 48 GB card 16; the same numbers as qwen4_family.parallel_default
+  assert.equal(qwen4ParallelDefault('Balanced', 24, 8192), 9);
+  assert.equal(qwen4ParallelDefault('Balanced', 24, 32768), 4);
+  assert.equal(qwen4ParallelDefault('Compact', 24, 32768), 16);
+  assert.equal(qwen4ParallelDefault('Compact', 12, 4096), 3);
+  assert.equal(qwen4ParallelDefault('Ultra', 24, 8192), 1);
+  for (const b of ['Compact', 'Balanced', 'Ultra']) assert.equal(qwen4ParallelDefault(b, 48, 32768), 16, `${b} on 48 GB`);
+  assert.equal(qwen4ParallelDefault('Compact', 24, 32768, true), 1, 'Loop on = one request');
+  assert.equal(qwen4ParallelDefault('Compact', 24, 32768, false, 'hip'), 1, 'an AMD card is not measured');
+  assert.equal(qwen4ParallelDefault('Compact', 24, 32768, false, 'metal'), 1);
+  assert.equal(qwen4ParallelDefault('UD-Q4_K_XL', 24, 32768), 1, 'the GGUF build');
+  assert.equal(qwen4ParallelDefault('Compact', 0, 32768), 1, 'an unknown card');
+  const cfg = { model_name: 'qwen4-35b-a3b-compact', backend: 'cuda', parallel: 4 };
+  assert.equal(qwen4ParallelFor(cfg, { parallel: false }), undefined, 'not ready: the saved number is dropped, one request at a time');
+  assert.equal(qwen4ParallelFor(cfg), 4, 'ready: the saved number');
+  assert.equal(qwen4ParallelFor({ ...cfg, parallel: 99 }), 64, 'clamped to the maximum');
+  assert.equal(qwen4ParallelFor({ ...cfg, parallel: 1 }), 1, 'an explicit 1 stays one request (nothing saved = the measured default at the start)');
+  assert.equal(qwen4ParallelFor({ ...cfg, parallel: undefined }), undefined);
+  assert.equal(qwen4ParallelFor({ ...cfg, qwen4_loop: 'x/Loop.safetensors' }), undefined, 'Loop on: one request at a time');
+  assert.equal(qwen4ParallelFor({ ...cfg, model_name: 'qwen4-35b-a3b-ud-q4_k_xl' }), undefined, 'the GGUF build');
+  assert.match(src('server/native-control.mjs'), /isQwen4\(cfg\)&&cfg\.parallel!==undefined\)\{const slots=qwen4ParallelFor\(cfg\)/);
+  const settings = src('src/components/NativeSettings.tsx');
+  assert.match(settings, /q4ParallelOffered = ownQuant4 && qwen4ParallelOffered\(q4Size\?\.model, q4Size\?\.qwen4\?\.backend\)/);
+  assert.match(settings, /q4ParallelLocked = q4ParallelOffered && values\.q4_loop === 'on'/);
+  assert.match(settings, /f\.id === 'parallel' && q4ParallelOffered/, 'the field is shown for a ready .strata build only (the Qwen4 hidden set otherwise)');
+  assert.match(settings, /parallelDefault=\{q4Size\?\.qwen4\?\.parallel_default\}/, 'the select shows the card\'s measured default until the person picks');
+  const note = /LOOP_ONE_REQUEST_NOTE = "([^"]+)"/.exec(family)[1];
+  assert.ok(settings.includes(`"${note}"`), 'the Settings screen says it');
+  const dir = join(root, 'src', 'locales');
+  for (const l of ['en', 'de', 'es', 'fr', 'pt', 'ru', 'zh', 'ja', 'ko', 'he']) {
+    const c = JSON.parse(readFileSync(join(dir, `gtui-${l}.json`), 'utf8'));
+    assert.ok(typeof c.q437 === 'string' && c.q437.length > 10, `${l} q437`);
+  }
+  assert.equal(JSON.parse(readFileSync(join(dir, 'gtui-en.json'), 'utf8')).q437, note);
 });

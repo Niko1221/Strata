@@ -160,6 +160,7 @@ LOOP_HELP = LOOP_WORDS
 LOOP_READY = {("strata", "cuda"): True, ("strata", "hip"): True, ("strata", "metal"): True,
               ("gguf", "cuda"): True, ("gguf", "hip"): False, ("gguf", "metal"): True}
 LOOP_MTP_NOTE = "The draft layer is off while Loop (2 steps) is on."
+LOOP_ONE_REQUEST_NOTE = "Loop (2 steps) runs one request at a time."
 LOOP_COMING_NOTE = "Loop (2 steps) is coming: its engine support is not in this release yet, so it stays off."
 LOOP_COMING_LABEL = "Loop (2 steps) - coming soon"
 _BACKEND_WORDS = {"cuda": "an NVIDIA card", "hip": "an AMD card", "metal": "a Mac", "sycl": "an Intel Arc card"}
@@ -199,6 +200,118 @@ def loop_engine_args(path, build=None, backend=None) -> list[str]:
         # the standalone strata-q4-lite engine (cuda / hip): the SAME names as the GGUF engine (--loop-adapter F --loop-passes 2); never --loop-coda (auto: compact on the
         return [ENGINE_FILE_FLAGS["loop"], str(path), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS)]      # Compact tier, universal otherwise: the engine decides)
     return [ENGINE_FILE_FLAGS["loop"], str(path), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS), ENGINE_LOOP_CODA_FLAG, loop_coda(build)]
+
+
+# ---- parallel requests on the .strata builds (strata-q4-lite --parallel N; Q4-CORE's continuous batching, branch f-0226-q4-par): READY-TO-FILL, nothing is passed until the engine head is merged ----
+#: The Parallel choice of the .strata builds on the standalone host (NVIDIA and AMD; a Mac's .strata tier and the GGUF build run on the `strata` program and keep one request at a time).  `--parallel N` (aliases
+#: --batch / --slots) is in the host's flag table but written ONLY when STRATA_BUILD_FLAG_READY["parallel"] says the engine takes it (flip it to True when INT merges Q4-CORE's head; the engine says what it runs
+#: in its INFO line, batch_slots=K with K <= N).  The engine facts: MTP is used only while ONE slot is active; Loop on = ONE slot (this table forces 1).
+#: 0.2.27: the engine takes it (Q4-CORE, f-0227-q4-batch merged).  The menu goes to 64 (measured: Compact 64 slots 600 tok/s aggregate on 24 GB and 48 GB); the DEFAULT is capped at 16 (a speed choice: above it
+#: a reply gets under 12 tok/s); a person may ask for more, and the start says "replies get slower" (and "experts move to RAM" when the experts and the slots no longer fit the card).
+PARALLEL_CHOICES = (1, 2, 4, 8, 16, 32, 64)
+PARALLEL_MAX = 64
+PARALLEL_DEFAULT_CAP = 16
+#: THE default number of requests (Q4-CORE's measured rule, A6000, int8 K/V): N0 = clamp(1 + floor((V - W - 0.625) / S(C)), 1, 16) with V = the card's free GiB after the trunk (`parallel_free_gib`), W = the GiB of the
+#: tier's experts, 0.625 = the engine's 640 MiB floor, S(C) = 0.105 + max(0.078, 0.0107 * C) GiB a slot for a planned context of C thousand tokens (mixers' state 108 MiB, K/V 11 MiB a 1K tokens, a 2 MiB chunk a pool
+#: mapped from the start).  Balanced 24 GB: 9 at 8K, 4 at 32K; Compact 24 GB: 16; Compact 12 GB: 1-3; Ultra 24 GB: 1 (it spills even at one slot); every 48 GB card: 16.
+PARALLEL_EXPERT_GIB = {"Compact": 8.0, "Balanced": 18.2, "Ultra": 23.3}
+PARALLEL_ENGINE_FLOOR_GIB = 0.625
+PARALLEL_SLOT_BASE_GIB = 0.105
+PARALLEL_SLOT_MIN_KV_GIB = 0.078
+PARALLEL_SLOT_KV_GIB_PER_K = 0.0107
+#: The card's free GiB after the trunk as the engine prints it ("card free before"): measured 9.0 on a 12 GB, 20.5 on a 24 GB, 43.6 on a 48 GB card; in between by straight line, above 48 GB at 0.96 a GB, below 12 GB 3 GB under the card.
+PARALLEL_FREE_BY_CARD = ((12.0, 9.0), (24.0, 20.5), (48.0, 43.6))
+PARALLEL_FLAGS = ("--parallel", "--batch", "--slots")      # the engine's spellings (the Python server's arguments scan knows the same three)
+
+
+def strata_parallel_ready() -> bool:
+    """Does the standalone strata-q4-lite take `--parallel`?  False until Q4-CORE's continuous batching is merged (STRATA_BUILD_FLAG_READY["parallel"])."""
+    return bool(STRATA_BUILD_FLAG_READY.get("parallel"))
+
+
+def parallel_offered(build=None, backend=None) -> bool:
+    """Is the Parallel choice offered for this build on this backend?  A .strata tier on the standalone host, once the engine takes the flag."""
+    return uses_standalone_host(build, backend) and strata_parallel_ready()
+
+
+def parallel_free_gib(vram_gib) -> float:
+    """The card's free GiB after the trunk (PARALLEL_FREE_BY_CARD); 0.0 for an unknown card."""
+    gb = float(vram_gib or 0.0)
+    if gb <= 0:
+        return 0.0
+    pts = PARALLEL_FREE_BY_CARD
+    if gb < pts[0][0]:
+        return max(0.0, gb - 3.0)
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        if gb <= x1:
+            return y0 + (y1 - y0) * (gb - x0) / (x1 - x0)
+    return pts[-1][1] + (gb - pts[-1][0]) * 0.96
+
+
+def card_vram_gib(device=None, *, models=None) -> float | None:
+    """The total video memory (GiB) of the NVIDIA card a start uses (nvidia-smi memory.total, asked once per 30 s through engine_component); None when it cannot be read.  `models`: the lines per card (tests)."""
+    if models is None:
+        try:
+            from strata_control import engine_component
+            models = engine_component._smi_query("memory.total")
+        except Exception:                                     # noqa: BLE001 - not judged: no default above one request
+            return None
+    try:
+        index = int(device) if device is not None else 0
+        words = str(models[index] if 0 <= index < len(models) else models[0]).split()
+        return float(words[0]) / 1024.0 if words else None
+    except (IndexError, TypeError, ValueError):
+        return None
+
+
+def parallel_slot_gib(ctx=None) -> float:
+    """S(C): the GiB one more slot takes at a planned context (None: the default context)."""
+    c = float(ctx or qwen4_fit.DEFAULT_CONTEXT) / 1024.0
+    return PARALLEL_SLOT_BASE_GIB + max(PARALLEL_SLOT_MIN_KV_GIB, PARALLEL_SLOT_KV_GIB_PER_K * c)
+
+
+def parallel_default(build=None, vram_gib=None, ctx=None) -> int:
+    """N0, the default number of requests for a .strata tier on a card of `vram_gib` GiB at a planned context (PARALLEL_* above); 1 for an unknown card or build."""
+    w = PARALLEL_EXPERT_GIB.get(build or "")
+    v = parallel_free_gib(vram_gib)
+    if w is None or v <= 0:
+        return 1
+    n = 1 + int((v - w - PARALLEL_ENGINE_FLOOR_GIB) // parallel_slot_gib(ctx))
+    return max(1, min(PARALLEL_DEFAULT_CAP, n))
+
+
+def parallel_for(build=None, vram_gib=None, ctx=None, loop_on=False, backend=None) -> int:
+    """The number of requests a start asks for when nobody chose one: 1 when Loop is on (Loop runs one request at a time), for a build that is not on the standalone host or while the engine has no slots; else the rule's
+    (an AMD card is not measured: 1 there, a person can still ask)."""
+    if loop_on or not parallel_offered(build, backend) or str(backend or "cuda").lower() != "cuda":
+        return 1
+    return parallel_default(build, vram_gib, ctx)
+
+
+def parallel_note(build, n, vram_gib=None, ctx=None) -> str | None:
+    """The one plain line a start says when a person asked for more requests than the default: replies get slower, and the experts move to RAM when they and the slots no longer fit the card; None otherwise."""
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return None
+    if n <= 1 or n <= parallel_default(build, vram_gib, ctx) and n <= PARALLEL_DEFAULT_CAP:
+        return None
+    words = f"{n} requests at once: each reply gets slower"
+    w, v = PARALLEL_EXPERT_GIB.get(build or ""), parallel_free_gib(vram_gib)
+    if w is not None and v > 0 and w + PARALLEL_ENGINE_FLOOR_GIB + (n - 1) * parallel_slot_gib(ctx) > v:
+        words += ", and some experts move to RAM"
+    return words + "."
+
+
+def parallel_args(n, build=None, backend=None, loop_on=False) -> list[str]:
+    """`["--parallel", N]` for a .strata build's start when the engine takes it, Loop is off and N > 1 (clamped to PARALLEL_MAX); [] otherwise (one request at a time is the engine's default)."""
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return []
+    if loop_on or n <= 1 or not parallel_offered(build, backend):
+        return []
+    return [STRATA_BUILD_FLAGS["parallel"], str(min(n, PARALLEL_MAX))]
 
 
 def loop_drops_mtp(build, backend=None, loop=None) -> bool:
@@ -268,10 +381,10 @@ ENGINE_FLAGS_VERIFIED = True          # ENGINE_FILE_FLAGS is the table of the GG
 #: THE command line of the standalone strata-q4-lite engine, for the SOURCE "strata" (the Compact / Balanced / Ultra .strata builds): Q4-CORE's CORE-API.md section 0 (2026-12-04).  The engine
 #: rejects any flag it does not know with exit 2, so a flag is written ONLY when STRATA_BUILD_FLAG_READY says the engine takes it.  The GGUF build (UD-Q4_K_XL) runs on the qwen4exp engine and
 #: keeps ENGINE_FILE_FLAGS above (--native, --ctx is --max-context there).
-STRATA_BUILD_FLAGS = {"model": "--model", "ple": "--ple-gguf", "ctx": "--max-ctx", "device": "--device", "mtp": "--mtp", "spec": "--spec", "vision": "--vision", "loop": ENGINE_FILE_FLAGS["loop"], "loop_passes": ENGINE_LOOP_STEPS_FLAG}
+STRATA_BUILD_FLAGS = {"model": "--model", "ple": "--ple-gguf", "ctx": "--max-ctx", "device": "--device", "mtp": "--mtp", "spec": "--spec", "vision": "--vision", "loop": ENGINE_FILE_FLAGS["loop"], "loop_passes": ENGINE_LOOP_STEPS_FLAG, "parallel": "--parallel"}
 #: which flags the strata-q4-lite engine takes today (CORE-API.md section 0): flip each to True when CORE-API.md / `strata-q4-lite --version` says it is there.  mtp (+ --spec K): the MTP worker, ETA
 #: 11:30; vision: after text + Loop; loop: Q4-LOOP's strata spelling `--loop 2 --loop-file PATH`; serve: the engine's `--serve` (SHIP worker), without which a strata build cannot be started by Strata.
-STRATA_BUILD_FLAG_READY = {"model": True, "ple": True, "ctx": True, "device": True, "mtp": True, "vision": False, "loop": True, "serve": True}
+STRATA_BUILD_FLAG_READY = {"model": True, "ple": True, "ctx": True, "device": True, "mtp": True, "vision": False, "loop": True, "serve": True, "parallel": True}
 #: what a .strata tier takes on a Mac (Metal): converted at install and run on `strata` (qwen4exp), so the draft layer (`--mtp <rt> --spec 2`) and pictures (Vision.strata converted to the mmproj, the Metal
 #: tower) work today; Loop is coming (LOOP_READY).  ONE table, mirrored in app/host/server/qwen4.mjs and src/lib/qwen4.ts (the host test parses this dict and pins the three).
 STRATA_METAL_READY = {"mtp": True, "vision": True, "loop": True}
@@ -280,12 +393,12 @@ STRATA_LOOP_ALIASES = ("--loop", "--loop-file")  # the engine's own short spelli
 ALL_LOOP_FLAGS = ENGINE_LOOP_FLAGS + STRATA_LOOP_ALIASES        # every Loop flag of either spelling: stripped together when Loop is off or not ready
 #: THE flags of `strata-q4-lite --serve` (SHIP, GATE-Q4-SERVE; any other flag exits 2): {flag: values taken}.  Aliases the engine accepts: --native = --model, --max-context = --max-ctx, --gpu = --device.
 STRATA_SERVE_FLAGS = {"--model": 1, "--native": 1, "--ple-gguf": 1, "--max-ctx": 1, "--max-context": 1, "--device": 1, "--gpu": 1, "--chunk": 1, "--max-tokens": 1, "--eos": 1,
-                      "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1, "--mtp": 1, "--spec": 1, "--loop-adapter": 1, "--loop-passes": 1, "--loop": 1, "--loop-file": 1, "--loop-coda": 1, "--kv": 1}      # the Loop flags: only with a Loop ready for the build (serve strips them otherwise)
+                      "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1, "--mtp": 1, "--spec": 1, "--loop-adapter": 1, "--loop-passes": 1, "--loop": 1, "--loop-file": 1, "--loop-coda": 1, "--kv": 1, "--parallel": 1, "--batch": 1, "--slots": 1}      # the Loop flags: only with a Loop ready for the build (serve strips them otherwise)
 #: `--kv` is in the table for when the host takes it, but passed ONLY when strata_kv_flag_ready() (KV_READY of the "strata" source); before that serve drops it with the usual one line (exit 2 otherwise)
-STRATA_SERVE_GATED = ("--kv",)
+STRATA_SERVE_GATED = ("--kv", "--parallel", "--batch", "--slots")
 #: flags the engine ACCEPTS AND IGNORES (it prints a stderr note): the launcher's and the GGUF build's spellings of options this engine does not have yet.  Serve leaves them out of the start, quietly.
 STRATA_SERVE_IGNORED = frozenset({"--vision", "--loop-direct-t1", "--spec-min-p", "--conversation-cache-mib",
-                                  "--ple-io", "--threads", "--batch", "--logits-rows", "--kv-init", "--tail-role-token", "--session-save-reclaim", "--no-mmap", "--ple-ram"})
+                                  "--ple-io", "--threads", "--logits-rows", "--kv-init", "--tail-role-token", "--session-save-reclaim", "--no-mmap", "--ple-ram"})
 #: the GEN keys the engine takes (a request sends nothing else; hold=, logprobs=, image= and the loop keys are answered ERR): serve/server.py StrataEngine.sampling_keys(q4s=True)
 STRATA_GEN_KEYS = ("temperature", "top_p", "top_k", "min_p", "seed", "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "pen_from", "thinking")
 STRATA_TOP_K_CAP = 64
@@ -488,7 +601,7 @@ def metal_engine_args(paths: dict, ple, ctx=None, vision: bool = False, loop=Non
     if vision:
         out += ["--vision"]
     if ctx:
-        out += ["--max-context", str(qwen4_fit.clamp_context(build, ctx))]        # the .strata tiers: up to 512K (qwen4_fit.CONTEXTS_STRATA)
+        out += ["--max-context", str(qwen4_fit.clamp_context(build, ctx))]        # the .strata tiers: up to qwen4_fit.MAX_CONTEXT_STRATA
     return out
 
 
@@ -822,7 +935,7 @@ def engine_args(model: str | os.PathLike, *, ple: str | os.PathLike | None = Non
     if ple:
         out += [f["ple"], str(ple)]
     if ctx:
-        out += [f["ctx"], str(qwen4_fit.clamp_context(None, ctx))]        # a .strata build takes up to 512K (qwen4_fit.CONTEXTS_STRATA): the largest it takes goes to the engine
+        out += [f["ctx"], str(qwen4_fit.clamp_context(None, ctx))]        # a .strata build takes up to qwen4_fit.MAX_CONTEXT_STRATA: the largest it takes goes to the engine
     if device is not None:
         out += [f["device"], str(int(device))]
     out += strata_kv_args(kv, build_of_file(model), backend)            # `--kv int8` (the engine's own default is fp16): only once the host takes the flag (KV_READY), else nothing
@@ -951,3 +1064,59 @@ def local_files(folder: str | os.PathLike) -> dict[str, Path]:
         except OSError:
             continue
     return found
+
+
+# ---- the RAM the system keeps (owner rule, 0.2.26): 2 GiB for "Full performance", 20 % of the physical RAM for "Leave room for my work", the person's own RAM-reserve setting over both ----
+#: The engines' flag for it, by SOURCE of the build.  strata-q4-lite (the .strata builds on CUDA and HIP): `--ram-reserve-mib N` (ELASTIC, branch f-0226-q4-ramfirst-q4: the pinned-RAM budget for experts is the
+#: physical RAM minus this; `--ram-budget-mib` would override the budget directly and the app never passes it).  The qwen4exp `strata` (the UD GGUF builds and the Mac .strata tier on Metal) has NO reserve
+#: flag today (None here: filled when INT accepts one for that engine), so nothing is passed there; the person's own reserve (Settings) still reaches it as the host's STRATA_RAM_KEEP_GIB, as before.
+RAM_RESERVE_FLAG = {"strata": "--ram-reserve-mib", "gguf": None}
+RAM_RESERVE_SYSTEM_MIB = 2048                      # "Full performance": the system keeps 2 GiB
+RAM_RESERVE_WORK_FRACTION = 0.20                   # "Leave room for my work": 20 % of the physical RAM
+#: The VIDEO memory the system keeps (0.2.28, the other half of the Computer use choice): "Leave room for my work" keeps this many MiB free for the person's other programs (strata-q4-lite `--vram-reserve MB`, the
+#: qwen4exp `strata`'s `--vram-reserve-mib`); "Full performance" passes nothing (the engine's own default).  server/qwen4.mjs QWEN4_VRAM_RESERVE_WORK_MIB mirrors it (the host test pins the two).
+VRAM_RESERVE_WORK_MIB = 2048
+RAM_RESERVE_PROFILES = ("work", "performance")
+RAM_RESERVE_DEFAULT_PROFILE = "work"               # the app's own default of the Computer use choice
+#: Does the engine take the flag yet?  False until INT merges ELASTIC's commit: while False NOTHING is added to any engine argv (the engines end an unknown flag with exit 2).
+STRATA_BUILD_FLAG_READY["ram_reserve"] = True
+STRATA_SERVE_FLAGS["--ram-reserve-mib"] = 1
+STRATA_SERVE_GATED = (*STRATA_SERVE_GATED, "--ram-reserve-mib")
+#: the small text of the two Computer use buttons for a Qwen4 model (every other family keeps its own words)
+RAM_RESERVE_WORK_HINT = "Keeps 20% of memory free for other programs."
+RAM_RESERVE_PERFORMANCE_HINT = "Keeps 2 GB of memory free for the system."
+
+
+def qwen4_ram_reserve_mib(profile=None, ram_gib=None, user_gib=None) -> int:
+    """The RAM, in MiB, the system keeps while a Qwen4 model runs: the person's own reserve (`user_gib`, GiB, Settings) when they set one; else 2048 for the "performance" profile ("Full performance");
+    else 20 % of the physical RAM (`ram_gib`, GiB) for "work" ("Leave room for my work", also what an unknown or missing profile means).  0 when the RAM is not known and the 20 % cannot be made."""
+    try:
+        if user_gib is not None and float(user_gib) > 0:
+            return int(round(float(user_gib) * 1024))
+    except (TypeError, ValueError):
+        pass
+    if str(profile or "").lower() == "performance":
+        return RAM_RESERVE_SYSTEM_MIB
+    try:
+        ram = float(ram_gib or 0.0)
+    except (TypeError, ValueError):
+        ram = 0.0
+    return int(round(ram * 1024 * RAM_RESERVE_WORK_FRACTION)) if ram > 0 else 0
+
+
+def ram_reserve_flag_ready() -> bool:
+    return bool(STRATA_BUILD_FLAG_READY.get("ram_reserve", False))
+
+
+def ram_reserve_args(build=None, backend=None, mib=None) -> list[str]:
+    """`["--ram-reserve-mib", "N"]` for a start of strata-q4-lite when its engine takes the flag and N is known; [] for the qwen4exp `strata` (the UD GGUF builds, a Mac tier: no flag there), and before the
+    flag is ready."""
+    if not ram_reserve_flag_ready() or not mib or int(mib) <= 0:
+        return []
+    flag = RAM_RESERVE_FLAG.get("strata") if uses_standalone_host(build, backend) else RAM_RESERVE_FLAG.get("gguf")
+    return [flag, str(int(mib))] if flag else []
+
+
+def ram_reserve_hint(profile) -> str:
+    """The words under a Computer use button for a Qwen4 model."""
+    return RAM_RESERVE_PERFORMANCE_HINT if str(profile or "").lower() == "performance" else RAM_RESERVE_WORK_HINT

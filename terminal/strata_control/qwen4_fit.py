@@ -35,7 +35,10 @@ GGUF_PLE_BYTES = 11_520_258_240            # shard 2: the per_layer_token_embd (
 GGUF_PLE_BYTES_BY_KIND = {"IQ4_NL": GGUF_PLE_BYTES, "Q5_1": 15_360_344_256, "Q8_0": 21_760_487_616}      # the PLE table of each type (qwen4_family.GGUF_PLE_SHARDS pins the same numbers)
 GGUF_MMPROJ_BYTES = 902_822_144            # mmproj-BF16.gguf, the real size
 GGUF_MTP_BYTES = 923 * 2 ** 20            # the BF16-route drafter runtime (#7779, built at install): 923 MiB on the card (the Unsloth Q8_0 sidecar's 1.95 GB is no longer used)
-GGUF_MTP_FETCH_BYTES = 5_200_000_000       # ESTIMATE: the BF16 `mtp.*` tensors of the Qwen repo that the install reads by range requests (the fused experts dominate); temporary, deleted once the runtime is built
+#: MEASURED (REL's real app-mode draft-layer build of 2026-12-04, C:\r0226rel2\sandbox\real-patched.log: "MTP draft layer: 1.72 / 1.72 GB", the tensor table "31 tensors, 1.717 GB, in 3 shards"): the BF16 `mtp.*` tensors the
+#: install reads by range requests from the public Qwen repo at the pinned revision.  They are temporary; the runtime built from them is GGUF_MTP_BYTES (experts.bin 855,638,016 + dense.bin 69,106,688 = 924,744,704 B, the "882 MiB" of the scratch folder).
+GGUF_MTP_DOWNLOAD_BYTES = 1_717_000_000      # what the install FETCHES for the draft layer of a UD GGUF build: the figure of the label and the plan
+GGUF_MTP_FETCH_BYTES = GGUF_MTP_DOWNLOAD_BYTES
 GGUF_VRAM_MIN_GIB = 22.0                   # ESTIMATE: same floor as Balanced (a 24 GB card holds the trunk)
 
 # ---- THE table of the build rule: the video memory a card needs for each build (GiB, as the driver reports it: a 24 GB card shows about 23.99, a 32 GB card about 31.8) ----
@@ -49,14 +52,14 @@ DEFAULT_CONTEXT = 131072
 #: The model is natively 1,048,576 tokens (Q4-1M proved it on UD-Q4_K_XL: needles at 256K, 512K and 1M, no crash, no cap): NO YaRN and no rope flags are ever added.  The default stays 128K.
 CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
 MAX_CONTEXT = 1048576
-#: ONE per-source maximum (0.2.26): the three UD GGUF builds go up to 1M; the .strata builds (Compact, Balanced, Ultra on strata-q4-lite) go up to 512K until the engine's elastic K/V can grow
-#: past it (0.2.27).  Setup, `strata launch`, the catalog row, the MCP row and the app's menu all read these; app/host/src/lib/qwen4.ts mirrors them once and the host test pins it.
-CONTEXTS_STRATA = [c for c in CONTEXTS if c <= 524288]
+#: ONE per-source maximum, in one place (0.2.27): the three UD GGUF builds and the .strata builds both go up to 1M now (kvgrow, the engine's elastic K/V, ran Compact and Ultra at 1M 3/3 on strata-q4-lite; in 0.2.26
+#: the .strata builds stopped at 512K).  Setup, `strata launch`, the catalog row, the MCP row and the app's menu read these; app/host/src/lib/qwen4.ts mirrors them once and the host test pins it.
+CONTEXTS_STRATA = list(CONTEXTS)
 MAX_CONTEXT_STRATA = CONTEXTS_STRATA[-1]
 
 
 def contexts_for(build: str | None) -> list[int]:
-    """The context menu of this build: 8K to 1M for an Unsloth GGUF build, 8K to 512K for a .strata build (an unknown build gets the smaller one)."""
+    """The context menu of this build (8K to 1M for every build today; a source with a smaller maximum only has to say so in CONTEXTS_STRATA)."""
     return list(CONTEXTS) if build in GGUF_QUANT_NAMES else list(CONTEXTS_STRATA)
 
 
@@ -67,6 +70,8 @@ def max_context_for(build: str | None) -> int:
 def clamp_context(build: str | None, ctx: int | None) -> int | None:
     """`ctx` as the build takes it: kept up to the build's maximum, the maximum above it (None stays None)."""
     return ctx if ctx is None else min(int(ctx), max_context_for(build))
+
+
 #: K/V of the 10 full-attention layers: 2 KV heads x head_dim 256 x (K + V) x 2 bytes, a token; the 30 GDN layers keep a fixed state (about 63 MB a sequence)
 #: the K/V cache bytes per token by format (Q4-KV's real numbers, 10 quasi-sparse-attention layers x 2 KV heads x 256; NOT the 13-layer tables of setup.py / vram_fit.py): fp16 20,480, int8 and fp8 10,560,
 #: k8v4 8,160, q4_0 5,760 (at 32K: 0.67 / 0.35 / 0.27 / 0.19 GB).  ONE table; the 30 GDN layers keep a fixed state (GDN_STATE_BYTES) whatever the format.
@@ -114,6 +119,39 @@ def weights_gib(build: str, vision: bool = False, mtp: bool = False, loop: bool 
 def vram_need_gib(build: str, ctx: int | None = None, vision: bool = False, mtp: bool = False, loop: bool = False, kv: str | None = None) -> float:
     """The video memory to keep the whole build on the card."""
     return weights_gib(build, vision, mtp, loop) + kv_gib(ctx, kv=kv) + WORK_GIB
+
+
+# ---- parallel requests (the .strata builds on strata-q4-lite --parallel N): what one more slot costs, ESTIMATES until Q4-CORE sends the measured slots at 32K per tier ----
+#: A slot keeps its own recurrent state (the 30 GDN layers: GDN_STATE_BYTES, about 60 MiB, to be confirmed) and its own K/V (kv_bytes_per_token, elastic pages that grow with that slot's context).
+PARALLEL_SLOT_GDN_BYTES = GDN_STATE_BYTES
+_MODE_RANK = {"resident": 0, "unified": 0, "hybrid": 1, "drive": 2}
+
+
+def parallel_slot_gib(ctx: int | None = None, kv: str | None = None) -> float:
+    """The memory one extra request slot takes at `ctx` tokens (GiB)."""
+    return kv_gib(ctx, 1, kv)
+
+
+def parallel_fits(build: str, vram_gib: float | None, ram_gib: float, ctx: int | None = None, n: int = 1, *, kv: str | None = None, unified: bool = False, backend: str | None = None, **kw) -> bool:
+    """Do `n` slots keep the build where one slot keeps it?  The extra slots' memory comes out of the card (the elastic engine takes it from the coldest experts): true while the plan does not fall to a slower
+    place than with one slot (resident < hybrid < drive).  Warn-only: nothing is refused for a no (the engine runs fewer slots, `batch_slots=K` in its INFO line, and says so)."""
+    n = max(1, int(n))
+    base = mode_of(build, vram_gib, ram_gib, unified=unified, ctx=ctx, kv=kv, backend=backend, **kw)
+    if n == 1:
+        return True
+    extra = (n - 1) * parallel_slot_gib(ctx, kv)
+    less = max(0.0, float(vram_gib or ram_gib or 0.0) - extra)
+    more = mode_of(build, less, ram_gib, unified=unified, ctx=ctx, kv=kv, backend=backend, **kw)
+    return _MODE_RANK.get(more, 2) <= _MODE_RANK.get(base, 2)
+
+
+def max_parallel(build: str, vram_gib: float | None, ram_gib: float, ctx: int | None = None, *, choices=(1, 2, 4, 8), kv: str | None = None, unified: bool = False, backend: str | None = None, **kw) -> int:
+    """The largest of `choices` that parallel_fits (at least 1)."""
+    best = 1
+    for n in sorted(int(c) for c in choices):
+        if parallel_fits(build, vram_gib, ram_gib, ctx, n, kv=kv, unified=unified, backend=backend, **kw):
+            best = max(best, n)
+    return best
 
 
 def ple_gib(ple: str) -> float:
@@ -508,6 +546,25 @@ def mtp_auto_off_card(card_name) -> str | None:
         if str(word).lower() in low:
             return str(why)
     return None
+
+
+def strata_install_names(build: str, *, backend: str | None = None, vram_gib: float | None = None, ram_gib: float = 0.0, unified: bool = False, ctx: int | None = None, ple: str | None = None,
+                         vision: bool = True, mtp_mode: str = "auto", loop: bool = False, card_name: str | None = None) -> list[str]:
+    """The files setup.install_qwen4 fetches for a .strata build on this PC, in download order: the build, the PLE table the rule picks (Q8 where the RAM holds it, the person's own --ple over the rule), then the Vision shard,
+    the MTP sidecar and the Loop file only where the engine takes them and the choice wants them.  The ONE list the plan, the catalog label and the download figure read; tools/test_qwen4_download_label.py runs
+    the real install over every tier to prove it is what setup fetches."""
+    from strata_control import qwen4_family as F
+    mtp = str(mtp_mode or "auto").lower() != "off"
+    if str(mtp_mode or "auto").lower() == "auto" and not mtp_auto_on(None if unified else vram_gib, unified, build, card_name):       # MTP Auto: off on a small card (setup does the same)
+        mtp = False
+    if build in F.BUILDS and (vision or mtp) and not (F.vision_ready(build, backend) and F.mtp_ready(build, backend)):
+        if not F.vision_ready(build, backend):
+            vision = False
+        if not F.mtp_ready(build, backend):
+            mtp = False
+    loop = bool(loop) and F.loop_ready(build, backend)
+    chosen = (str(ple).upper() if ple else None) or advise(None if unified else vram_gib, float(ram_gib or 0.0), unified=unified, ctx=ctx, build=build, ple=None, vision=vision, mtp=mtp, loop=loop, backend=backend)["ple"]
+    return F.files_of(build, vision=bool(vision), mtp=mtp, ple=chosen, loop=loop)
 
 
 def mtp_auto_on(vram_gib: float | None, unified: bool = False, build: str | None = None, card_name: str | None = None) -> bool:
