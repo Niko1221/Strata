@@ -567,7 +567,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
         return;
     }
 #if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch) {
+    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -647,7 +647,7 @@ bool PleTable::issue(const uint32_t* rows16) {
         return true;
     }
 #if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch) {
+    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -741,7 +741,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     // MADV_WILLNEED, a hint that cannot change a value: an unfetched page is faulted by the read) while this window is read.
     constexpr size_t kWin = 4096;   // rows a window
     auto hint = [&](size_t a, size_t b) {
-        if (impl_->data == nullptr || !g_ple_prefetch) return;
+        if (impl_->data == nullptr || !g_ple_prefetch || impl_->locked || impl_->faulted) return;
 #if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
         ULONG_PTR k = 0;
@@ -830,6 +830,27 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         impl_->bytes_read += valid_rows.load(std::memory_order_relaxed) * (uint64_t) rb;
         return true;
     }
+    if (impl_->data != nullptr && (impl_->locked || impl_->faulted)) {
+        const uint8_t* data = impl_->data;
+        const uint64_t n_rows = impl_->n_rows;
+        const size_t rb = impl_->rb;
+        uint64_t valid_rows = 0;
+        for (size_t i = 0; i < n; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+            if (i + 4 < n && rows[i + 4] < n_rows)
+                __builtin_prefetch(data + (size_t) rows[i + 4] * rb, 0, 0);
+#endif
+            if (rows[i] >= n_rows) {
+                std::memset(out + i * PLE_HEAD_DIM, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                continue;
+            }
+            impl_->decode(data + (size_t) rows[i] * rb, out + i * PLE_HEAD_DIM);
+            ++valid_rows;
+        }
+        strata::core::progress_beat();
+        impl_->bytes_read += valid_rows * (uint64_t) rb;
+        return true;
+    }
     hint(0, std::min(n, kWin));
     for (size_t w = 0; w < n; w += kWin) {
         if (w + kWin < n) hint(w + kWin, std::min(n, w + 2 * kWin));
@@ -905,7 +926,7 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // and cannot change the answer - a range it does not fetch is simply faulted in by the read that follows -
     // so the only risk is that it does nothing.
 #if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch) {
+    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
