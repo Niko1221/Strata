@@ -2,7 +2,7 @@
 
 Hakua is a Windows-focused fork of [Strata](https://github.com/Niko1221/Strata). Use supported local models for chat, file analysis and agent tasks. The desktop app and Terminal share the model library, and you control when an agent reads your memory documents.
 
-[Windows x64 installer](https://github.com/zapabob/Strata/releases/download/v0.11.2/Strata-0.11.2-windows-x64-setup.exe) — [Release files](https://github.com/zapabob/Strata/releases/tag/v0.11.2) — [日本語](README.ja.md) — [中文](README.zh-CN.md) — [Deutsch](README.de.md) — [Francais](README.fr.md) — [Espanol](README.es.md) — [Portugues](README.pt-BR.md) — [Polski](README.pl.md)
+[Release files](https://github.com/zapabob/Strata/releases/tag/v0.11.2) (engine archive, no app installer — see below) — [日本語](README.ja.md) — [中文](README.zh-CN.md) — [Deutsch](README.de.md) — [Francais](README.fr.md) — [Espanol](README.es.md) — [Portugues](README.pt-BR.md) — [Polski](README.pl.md)
 
 ## What changed
 
@@ -29,7 +29,7 @@ Three defects this fork carried, each found by running the merge rather than tru
 | **197 files the fork tracked as empty** that upstream carries with content | restored byte-exact; a test importing from a 0-byte module fails `cannot import name`, which was 33 of the collection errors |
 | The build-foundation files took upstream wholesale and **dropped four things the fork needs** | the qwen35 expert sources, `bcrypt`/`crypt32`, the Ergo subdirectory and three fork test targets — all back |
 
-`tools/check`'s `py-tests`: **55 collection errors and 7,749 tests before → 0 errors and 10,044 tests now.** `tools/release_manifest.py --check`: **103 problems → 0.**
+`tools/check`'s `py-tests`: **55 collection errors and 7,749 tests before → 0 errors and 10,038 tests now.** `tools/release_manifest.py --check`: **103 problems → 0.**
 
 ## Not done, and not claimed
 
@@ -40,12 +40,23 @@ Three defects this fork carried, each found by running the merge rather than tru
 
 ## Install or update on Windows
 
-1. Finish active requests and quit Strata from the system tray.
-2. Download the x64 setup and check its SHA-256 against the release's `SHA256SUMS.txt`.
-3. Run the setup with your usual Windows account. Reopen Strata and check Settings → About. The installer updates the per-user app in place and uses the existing profile and model directories.
-4. Use the separate engine component for your model and GPU if needed. The [installation guide](docs/HAKUA_INSTALL.md) covers offline setup and engine files. Obtain model weights separately from their publishers.
+**What this release publishes is the engine, not an app installer.** 0.11.2 changes the engine and
+the Terminal; the app-level release gates were not run, so no `Strata-0.11.2-windows-x64-setup.exe`
+was built and the link above deliberately does not offer one. The installed desktop app stays on
+the installer you already ran (0.11.1, or 0.11.0 if you skipped it) and keeps its profile, models
+and settings. The published asset is
+`strata-engine-0.11.2-windows-x86_64-cuda-cuda13.tar.gz` (448,405,690 bytes, SHA-256
+`55f3817f4bb60d8fc9afccc3bb64236ed9b20009523df9c338595e65bb8a849e`, also listed in the release's
+`SHA256SUMS.txt`), which holds `strata.exe` and the CUDA 13 / MSVC runtime libraries it needs.
 
-App and Terminal 0.11.2 — Control 0.8.0 — CUDA engine 0.1.74. The [release record](docs/HAKUA_RELEASE.md) describes the packages and what was tested. See the [Terminal guide](docs/TERMINAL.md) for command-line use.
+1. Finish active requests and quit Strata from the system tray.
+2. Check the archive's SHA-256 against the release's `SHA256SUMS.txt` before unpacking it.
+3. Install the engine component for your model and GPU through the app's own update path, or
+   unpack the archive into an engine component folder by hand. The [installation guide](docs/HAKUA_INSTALL.md)
+   covers offline setup and engine files. Obtain model weights separately from their publishers.
+4. The app and the Terminal report 0.11.2; the engine answers `strata 0.1.74`, which is upstream's
+   engine version, not the product number. The [release record](docs/HAKUA_RELEASE.md) keeps the
+   two apart on purpose.
 
 ## Trying Qwen4-35B-A3B (Uncensored) on the command line
 
