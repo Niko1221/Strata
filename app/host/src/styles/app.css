@@ -7666,6 +7666,9 @@ html[data-motion='reduced'] .native-progress__bar[data-indeterminate] > i { anim
 
 /* ---- Context memory: the one line under the chosen format (#3723) ---- */
 .native-kv-hint { display: block; margin-top: 6px; line-height: 1.5; }
+/* the info icon after a Models-page label (Loop (2 steps)): the popover is the version tooltip */
+.native-info-icon { display: inline-flex; align-items: center; margin-left: 6px; padding: 0; border: 0; background: none; color: var(--st-ink-muted); cursor: help; vertical-align: middle; }
+.native-info-icon:hover, .native-info-icon:focus-visible { color: var(--st-ink); }
 
 /* ---- a message for one helper, under its row (#4749) ---- */
 .subagent-row__actions, .subagent-overview__actions { display: flex; gap: 6px; flex-wrap: wrap; }
