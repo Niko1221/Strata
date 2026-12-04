@@ -705,7 +705,9 @@ void SpecDecoder::reset() {
 }
 
 void SpecDecoder::resume_at(int start) {
-    if (start == 0 || mtp_pos_ != start) reset();   // the drafter's KV must cover exactly the resident positions; otherwise start it cold (draft quality only)
+    // the drafter's KV pool keeps the old rows of positions < start (dense attention reads them); a gap (a few plain-decoded tokens) only costs draft quality, so nothing is cleared
+    if (start == 0) reset();
+    else mtp_pos_ = start;
 }
 
 bool SpecDecoder::chunk(const int* ids, int n, int done, int next_tok, std::string& err) {
@@ -742,7 +744,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     Dist dist;
     while (made < limit) {
         if (cancelled && cancelled()) { end = DecodeEnd::Cancel; return true; }
-        if (eng_.pos() + K + 1 > eng_.opt.max_ctx) { end = DecodeEnd::NeedPlain; return true; }
+        if (eng_.pos() + K + 1 > eng_.opt.max_ctx || limit - made < K + 1) { end = DecodeEnd::NeedPlain; return true; }   // no room, or a window could produce tokens beyond the limit (they would be fed for nothing)
         const auto t0 = clk::now();
         win[0] = seq.back();   // the pending token: emitted and counted, not yet fed
         for (int j = 0; j < K; ++j) win[1 + j] = dr_[j];
@@ -837,7 +839,14 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
         std::mt19937_64 rng(1);
         SpecDecoder::DecodeEnd end;
         if (!dec.decode(seq, made, gen, SpecSampling(), rng, [&](int t) { out.push_back(t); return true; }, nullptr, &st, end, err)) return false;
-        if (end == SpecDecoder::DecodeEnd::NeedPlain) { err = "spec: context full"; return false; }
+        while (end == SpecDecoder::DecodeEnd::NeedPlain && made < gen) {   // the last tokens one at a time
+            int nxt = -1;
+            if (eng.pos() + 1 > eng.opt.max_ctx) { err = "spec: context full"; return false; }
+            if (!eng.forward(&seq.back(), 1, 1, nullptr, err, &nxt)) return false;
+            seq.push_back(nxt);
+            out.push_back(nxt);
+            ++made;
+        }
         st.emitted = static_cast<long>(out.size());
         st.total_ms = ms(t_start, clk::now());
         return true;
@@ -931,7 +940,15 @@ bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, 
     int made = 1;
     SpecDecoder::DecodeEnd end;
     if (!dec.decode(seq, made, gen, sp, rng, [&](int t) { out.push_back(t); return true; }, nullptr, &st, end, err)) return false;
-    if (end == SpecDecoder::DecodeEnd::NeedPlain) { err = "spec: context full"; return false; }
+    while (end == SpecDecoder::DecodeEnd::NeedPlain && made < gen) {   // the last tokens one at a time
+        if (eng.pos() + 1 > eng.opt.max_ctx) { err = "spec: context full"; return false; }
+        if (!eng.forward(&seq.back(), 1, 1, &lg, err)) return false;
+        make_dist(lg.data(), V, sp, seq, copy, scratch, dist);
+        const int nxt = dist.draw(rng);
+        seq.push_back(nxt);
+        out.push_back(nxt);
+        ++made;
+    }
     st.emitted = static_cast<long>(out.size());
     st.total_ms = ms(t_start, clk::now());
     return true;

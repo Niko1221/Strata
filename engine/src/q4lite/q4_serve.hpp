@@ -385,7 +385,6 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                     return 1;
                 }
                 fed = E.pos();
-                if (spec) spec->reset();   // the drafter no longer follows the engine
                 continue;
             }
             if (!E.forward(&next, 1, 1, &lg, err)) {
