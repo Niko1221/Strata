@@ -4,6 +4,7 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/defaults_026.hpp"
+#include "strata/core/q4_opt.hpp"
 #define STRATA_Q81_FASTMATH_DIV 1   // #3948: the q8_1 tails divide as native_mmvq.cu (--use_fast_math) does, see q8_1_finite.hpp
 #include "strata/kernels/q8_1_finite.hpp"   // #606: q8_1_ds
 #include "strata/core/geometry.hpp"
@@ -3902,12 +3903,13 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_kernel(GrMulti m, const f
 #endif
 }
 
-#if defined(STRATA_Q4_OPT) && STRATA_GR_Q8_TC_SM80
+#if defined(STRATA_Q4_OPT)
 static bool hc_q8_sm120_q4_opt() {
 #if defined(__HIPCC__)
     return false;
 #else
     if constexpr (N != 2048 || HC != 4 || LR != 256) return false;
+    if (!strata::core::q4_opt_enabled()) return false;
     static const int env = [] {
         const char* v = std::getenv("STRATA_HC_Q8_Q4");
         return (v && v[0] != '\0') ? (std::atoi(v) != 0 ? 1 : 0) : -1;
@@ -3938,6 +3940,7 @@ static bool hc_q8_sm120_q4_opt() {
 template <int T, int RPW, bool STREAM_W>
 __global__ void __launch_bounds__(THREADS, 2)
 gr_down_q8_q4_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
+#if STRATA_GR_Q8_TC_SM80
     constexpr int P = pow2_ceil(T);
     constexpr int RG_ = LR / (WARPS * RPW);
     __shared__ __align__(16) float xs[T][Q8_KC];
@@ -4065,12 +4068,16 @@ gr_down_q8_q4_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ss
         const float v = tsum<P>(acc, lane);
         if (owner) part[((size_t) tk * Q8_NKC + kc) * PR + prow] = v;
     }
+#else
+    (void) m; (void) part; (void) ssg;
+#endif
 }
 
 // Mid kernel for T>=3: 1 CTA per token reduces part + ssg once globally -> rsS, lo_q, lo_d, inject_out
 template <int T>
 __global__ void __launch_bounds__(THREADS) gr_mid_q8_tc_q4_kernel(GrMulti m, const float* __restrict__ part,
                                                                     float* __restrict__ ssg) {
+#if STRATA_GR_Q8_TC_SM80
     constexpr int NB_UP = LR / 32;
     __shared__ float rsS[HC];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -4124,12 +4131,16 @@ __global__ void __launch_bounds__(THREADS) gr_mid_q8_tc_q4_kernel(GrMulti m, con
         }
         m.a[k].inject_out[t] = sum;
     }
+#else
+    (void) m; (void) part; (void) ssg;
+#endif
 }
 
 // Up 8-col INT8 TC kernel for q4_lite: T-sized smem + warp-shuffle 4-stream reduction (no g_out smem, 1 fewer barrier)
 template <int T, bool FROM_MID>
 __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_q4_8_kernel(GrMulti m, const float* __restrict__ part,
                                                                    const float* __restrict__ ssg) {
+#if STRATA_GR_Q8_TC_SM80
     constexpr int NB_UP = LR / 32;
     constexpr int STREAM_BYTES = UP8_COLS * NB_UP * Q8B;
     constexpr int STREAM_U4 = STREAM_BYTES / 16;
@@ -4279,6 +4290,9 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_q4_8_kernel(GrMulti m, co
         }
     }
     if (m.a[0].q8_mixed != nullptr) gr_q8_tail_n<4>(m, d0);
+#else
+    (void) m; (void) part; (void) ssg;
+#endif
 }
 #endif
 
@@ -4344,21 +4358,26 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     // =2 uses TC down (336 CTAs, uint2 coalesced) + TC up (320 CTAs, uint4 coalesced)).
     const int tc_mode = hc_q8_tc_mode();
 #if defined(STRATA_Q4_OPT) && STRATA_GR_Q8_TC_SM80
-    if (tc_mode == 1 && hc_q8_sm120_q4_opt()) {
-        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
-        if constexpr (T <= 2) {
-            gr_down_q8_q4_kernel<T, 1, false><<<dim3(LR / WARPS + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
-        } else {
-            gr_down_q8_q4_kernel<T, 2, true><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+    if constexpr (N == 2048 && HC == 4 && LR == 256) {
+        static_assert(!(N == 2048 && HC == 4 && LR == 256) ||
+                      ((LR / 32) <= WARPS && PR % 4 == 0 && (Q8_NKC * PR + Q8_NKC + HC + (LR / 32) + LR / 4) <= D),
+                      "q4_lite HC Q8 scratch layout exceeds allocation");
+        if (tc_mode == 1 && (reinterpret_cast<uintptr_t>(ssg) & 15u) == 0 && hc_q8_sm120_q4_opt()) {
+            if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+            if constexpr (T <= 2) {
+                gr_down_q8_q4_kernel<T, 1, false><<<dim3(LR / WARPS + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+            } else {
+                gr_down_q8_q4_kernel<T, 2, true><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+            }
+            if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+            if constexpr (T <= 2) {
+                gr_up_q8_tc_q4_8_kernel<T, false><<<UP8_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
+            } else {
+                gr_mid_q8_tc_q4_kernel<T><<<T, THREADS, 0, st>>>(m, part, ssg);
+                gr_up_q8_tc_q4_8_kernel<T, true><<<UP8_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
+            }
+            return;
         }
-        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
-        if constexpr (T <= 2) {
-            gr_up_q8_tc_q4_8_kernel<T, false><<<UP8_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
-        } else {
-            gr_mid_q8_tc_q4_kernel<T><<<T, THREADS, 0, st>>>(m, part, ssg);
-            gr_up_q8_tc_q4_8_kernel<T, true><<<UP8_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
-        }
-        return;
     }
 #endif
     if (tc_mode >= 1 && (LR % 32 == 0) && ((Q8_KC / 32) % 2 == 0) && ((LR / 32) % 2 == 0)) {
