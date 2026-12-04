@@ -573,8 +573,8 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
 
 
 def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, unified=False, vendor=None, cards=None) -> list[Notice]:
-    """Qwen4-35B-A3B's Unsloth GGUF builds (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS; community-supported; the same engine, one rule for all three): the card's engine row, a plain line when the memory is short (the trunk goes on the card,
-    the PLE table in shard 2 into RAM), the --ple word that does not apply, and the Loop help.  Numbers are qwen4_fit's GGUF_* estimates."""
+    """Qwen4-35B-A3B's Unsloth GGUF builds (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS; community-supported; the same engine, one rule for all three): the card's engine row (no memory paragraph: the owner's rule), the K/V word,
+    the --ple word that does not apply, and the Loop help."""
     out: list[Notice] = []
     try:
         from strata_control import qwen4_family, qwen4_fit
@@ -584,8 +584,6 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
         kv = qwen4_family.kv_word(s.kv, build, gbe)[0]
         if not s.kv:                                          # nobody named a K/V format: int8, stepped down while the context does not fit (qwen4_fit.kv_step_down); a Mac has int8 only
             kv, _ = qwen4_fit.kv_step_down(build, s.context, vram_gb, ram_gb, kv=kv, unified=bool(unified), mtp=s.mtp != "off", ready=qwen4_family.kv_choices(build, gbe))
-        _need, total, mode = qwen4_fit.gguf_plan(vram_gb, ram_gb, unified=bool(unified), ctx=s.context, mtp=s.mtp != "off", kv=kv, build=build)       # the one rule (qwen4_fit.gguf_plan)
-        short = mode == "drive"
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     v = str(vendor or "").lower()
