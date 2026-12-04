@@ -47,8 +47,8 @@ STRATA_EXE = program_file(STRATA_PROGRAM)
 
 #: THE program table: which program of the component a build runs on, by (source, backend).  The GGUF build and every Mac build run on `strata` (the qwen4exp engine at q4_lite: on a Mac the
 #: .strata tiers are converted to a dense GGUF plus the .strata experts, see METAL_* below); the .strata tiers on NVIDIA and AMD run on the standalone host `strata-q4-lite`.
-PROGRAM_BY_SOURCE_BACKEND = {("strata", "cuda"): STRATA_PROGRAM, ("strata", "hip"): STRATA_PROGRAM, ("strata", "metal"): GGUF_PROGRAM,
-                             ("gguf", "cuda"): GGUF_PROGRAM, ("gguf", "hip"): GGUF_PROGRAM, ("gguf", "metal"): GGUF_PROGRAM}
+PROGRAM_BY_SOURCE_BACKEND = {("strata", "cuda"): STRATA_PROGRAM, ("strata", "hip"): STRATA_PROGRAM, ("strata", "metal"): GGUF_PROGRAM, ("strata", "sycl"): STRATA_PROGRAM,
+                             ("gguf", "cuda"): GGUF_PROGRAM, ("gguf", "hip"): GGUF_PROGRAM, ("gguf", "metal"): GGUF_PROGRAM, ("gguf", "sycl"): GGUF_PROGRAM}
 
 
 def program_for(build=None, backend=None) -> str:
@@ -137,7 +137,7 @@ LOOP_READY = {("strata", "cuda"): True, ("strata", "hip"): True, ("strata", "met
               ("gguf", "cuda"): True, ("gguf", "hip"): False, ("gguf", "metal"): True}
 LOOP_COMING_NOTE = "Loop (2 steps) is coming: its engine support is not in this release yet, so it stays off."
 LOOP_COMING_LABEL = "Loop (2 steps) - coming soon"
-_BACKEND_WORDS = {"cuda": "an NVIDIA card", "hip": "an AMD card", "metal": "a Mac"}
+_BACKEND_WORDS = {"cuda": "an NVIDIA card", "hip": "an AMD card", "metal": "a Mac", "sycl": "an Intel Arc card"}
 
 
 def loop_source(build) -> str:
@@ -221,7 +221,7 @@ DEFAULT_MTP_MODE = "auto"
 MTP_MODE_KEY = "qwen4_mtp_mode"       # the run config's word next to the path: "auto" (also when absent) or "on"; no path = off
 MTP_CONFIG_KEY = "qwen4_mtp"          # the run config's path of the sidecar (serve turns it into the engine's flags; like Ling's `ling32_mtp`)
 DEFAULT_VISION = True                 # pictures are in the default download set (the Vision shard)
-BACKENDS = ("cuda", "hip", "metal")   # NVIDIA, AMD discrete (Windows and Linux HIP) and Apple.  Intel (B70 / Arc) and Strix Halo are the owner's own work, not offered here
+BACKENDS = ("cuda", "hip", "metal", "sycl")   # NVIDIA, AMD (discrete + Strix Halo), Apple and Intel Arc / Battlemage (SYCL)
 #: How each companion file is handed to the engine: {role: flag}.  PROVISIONAL, one table (CORE-API.md decides): the model is the engine's `--native` file like the other .strata families, the
 #: PLE table is `--ple-gguf` (the flag the Flash-Next engine already has), the sidecar `--mtp`, the picture shard `--vision`.  Loop's flags are Q4-LOOP's real ones (f-0226-q4-loop):
 #: `--loop-adapter FILE --loop-passes 2 --loop-coda universal|compact` and, with Loop on, the server's `--loop-direct-t1`.

@@ -8982,6 +8982,31 @@ int main(int argc, char** argv) {
             env_headroom = (uint64_t) (std::atof(v) * 1073741824.0);
         return strata::core::fallback_headroom(env_headroom, o.ram_keep, strata::core::fallback_safety_headroom(kWindowsHost));
     }();
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+    if (!o.mmap_experts && !multi_gpu && !profile.empty() &&
+        (o.expert_cache < 0 || (int64_t) o.expert_cache >= g.n_layers * g.n_expert) &&
+        (int64_t) profile.size() >= g.n_layers * g.n_expert) {
+        const char* d1 = std::getenv("STRATA_GFX1151_DEFAULTS");
+        cudaDeviceProp cv_prop{};
+        int cv_dev = 0;
+        const bool win_igpu_1151 = !(d1 != nullptr && d1[0] == '0') &&
+                                   cudaGetDevice(&cv_dev) == cudaSuccess &&
+                                   cudaGetDeviceProperties(&cv_prop, cv_dev) == cudaSuccess &&
+                                   cv_prop.integrated != 0 &&
+                                   strata::kernels::gfx_arch_is_gfx1151(cv_prop.gcnArchName);
+        if (!win_igpu_1151) (void) cudaGetLastError();
+        const uint64_t host_tot = strata::platform::total_physical_memory();
+        const uint64_t gpu_free = strata::core::device_free_bytes();
+        const uint64_t exp_tot = strata::kernels::cpu::expert_layout().total;
+        if (strata::core::uma_carveout_all_vram_default(win_igpu_1151, o.no_prefill_borrow, !o.shared_expert_arena.empty(),
+                                                        host_tot, gpu_free, exp_tot)) {
+            std::fprintf(stderr, "strata generate: gfx1151 carve-out mode (%.1f GiB GPU free, %.1f GiB Windows RAM): "
+                                 "%.2f GiB of experts fit in GPU carve-out; skipping duplicate host RAM arena\n",
+                         (double) gpu_free / 1073741824.0, (double) host_tot / 1073741824.0, (double) exp_tot / 1073741824.0);
+            o.mmap_experts = true;
+        }
+    }
+#endif
     for (bool again = true; again;) {
     again = false;
     if (o.mmap_experts) {

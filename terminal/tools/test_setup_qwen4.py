@@ -217,19 +217,21 @@ class Choices(unittest.TestCase):
         self.assertTrue(setup.qwen4_vision_wanted(ns(vision="gpu")))
         self.assertTrue(setup.qwen4_vision_wanted(ns()))
 
-    def test_the_engine_pick_says_how_far_the_card_was_run_and_never_offers_intel_or_strix(self):
+    def test_the_engine_pick_says_how_far_the_card_was_run_and_offers_strix_and_intel_while_blocking_small_igpus(self):
         for backend, arch, ok in (("cuda", "61", True), ("cuda", "70", True), ("cuda", "75", True), ("cuda", "86", True), ("cuda", "89", True), ("cuda", "120", True),
                                   ("hip", "gfx1030", True), ("hip", "gfx1100", True), ("hip", "gfx1201:sramecc-:xnack-", True), ("metal", "apple-gpu", True)):
             with mock.patch.object(setup, "warn") as warn:
                 setup.qwen4_pick_engine(ns(), {"arch": arch}, backend == "hip", backend)
-            self.assertTrue(warn.called or backend == "x", (backend, arch))             # nothing is "tested" yet: one honest line each
+            self.assertTrue(warn.called or backend == "x", (backend, arch))             # compiled / experimental rows warn once
+        for backend, arch in (("hip", "gfx1151"), ("sycl", "")):
+            with mock.patch.object(setup, "warn") as warn, mock.patch.object(setup, "fail") as fail:
+                setup.qwen4_pick_engine(ns(backend="sycl" if backend == "sycl" else None), {"arch": arch}, backend == "hip", backend)
+            self.assertFalse(warn.called, (backend, arch))                              # Strix Halo & Intel SYCL are level="tested": no warn, no fail
+            self.assertFalse(fail.called, (backend, arch))
         with mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
             with self.assertRaises(SystemExit):
-                setup.qwen4_pick_engine(ns(), {"arch": "gfx1151"}, True, "hip")          # Strix Halo is the owner's own work
+                setup.qwen4_pick_engine(ns(), {"arch": "gfx1103"}, True, "hip")         # 780M iGPU remains in NOT_OFFERED_GFX
             self.assertIn("not offered", fail.call_args[0][0])
-            with self.assertRaises(SystemExit):
-                setup.qwen4_pick_engine(ns(backend="sycl"), {"arch": ""}, False, "cuda")   # Intel Arc
-            self.assertIn("Intel", fail.call_args[0][0])
 
     def test_pascal_volta_use_the_cuda_12_engine_without_the_opt_in(self):
         found = [{"index": 0, "arch": "61", "name": "GTX 1070 Ti", "vram_gb": 8.0}, {"index": 1, "arch": "70", "name": "Tesla V100", "vram_gb": 32.0}]
@@ -679,8 +681,11 @@ class ConfigAndCatalog(unittest.TestCase):
         self.assertEqual(small["mode"], "drive")
         amd = s.qwen4_fit_row("Balanced", 64.0, [{"vendor": "amd", "vram_gb": 24.0, "arch": "gfx1100", "usable": True}])
         self.assertEqual((amd["backend"], amd["engine"]["key"]), ("hip", "rdna3"))
+        strix = s.qwen4_fit_row("Ultra", 31.65, [{"vendor": "amd", "vram_gb": 107.7, "arch": "gfx1151", "uma": True, "usable": True}])
+        self.assertEqual((strix["backend"], strix["engine"]["key"], strix["engine"]["level"], strix["notes"]), ("hip", "strix", "tested", []))
         intel = s.qwen4_fit_row("Compact", 32.0, [{"vendor": "intel", "vram_gb": 16.0, "usable": True}])
-        self.assertFalse(intel["engine_exists"])
+        self.assertTrue(intel["engine_exists"])
+        self.assertEqual((intel["backend"], intel["engine"]["key"], intel["engine"]["level"]), ("sycl", "intel", "tested"))
         self.assertIsNone(s.qwen4_fit_row("Compact", None, []))
 
     @mock.patch.dict(qwen4_family.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour

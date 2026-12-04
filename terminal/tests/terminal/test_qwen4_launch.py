@@ -314,14 +314,17 @@ class Notices(unittest.TestCase):
     def test_the_engine_table_speaks_for_old_and_new_cards(self):
         old = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=16, ram_gb=64, vendor="nvidia", cards=[{"vendor": "nvidia", "arch": 70, "vram_gb": 16}])
         self.assertTrue(any("plain kernels" in n.text for n in old))
-        none = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=16, ram_gb=64, vendor="amd", cards=[{"vendor": "amd", "arch": "gfx1151", "vram_gb": 16}])
+        none = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=16, ram_gb=64, vendor="amd", cards=[{"vendor": "amd", "arch": "gfx1103", "vram_gb": 16}])
         self.assertTrue(any("not offered" in n.text for n in none))
+        strix = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=96, ram_gb=32, unified=True, vendor="amd", cards=[{"vendor": "amd", "arch": "gfx1151", "vram_gb": 96}])
+        self.assertEqual(strix, [])                                                         # Strix Halo (gfx1151) is tested and offered
         rdna = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=16, ram_gb=64, vendor="amd", cards=[{"vendor": "amd", "arch": "gfx1100", "vram_gb": 16}])
         self.assertEqual(rdna, [])                                                          # an RDNA 3 card has an engine build: nothing to warn about
 
-    def test_intel_has_no_engine_in_this_release(self):
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)
+    def test_intel_sycl_engine_is_offered(self):
         out = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=16, ram_gb=64, vendor="intel", cards=[{"vendor": "intel", "vram_gb": 16}])
-        self.assertTrue(any("no Intel engine" in n.text for n in out))
+        self.assertEqual(out, [])
 
     @mock.patch.dict(F.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
     def test_loop_says_what_it_costs_and_not_for_custom_files(self):

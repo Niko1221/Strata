@@ -161,6 +161,15 @@ def build_for_vram(vram_gib: float | None) -> str:
 STRATA_TRUNK_BYTES = int(2.6 * GIB)                  # the dense trunk inside a .strata (CORE-API.md: 2.6 GiB), replaced on a Mac by the converted dense GGUF
 METAL_DENSE_BYTES = {"Compact": 3_600_000_000, "Balanced": 3_600_000_000, "Ultra": 5_700_000_000}
 METAL_STRATA_DISK_EXTRA_GB = {"Compact": 3.6, "Balanced": 3.6, "Ultra": 5.7}      # the converted dense GGUF written beside the download (plus the small MTP GGUF and the pack: under 1 GB)
+IGPU_CAP_RESERVE_GIB = 4.0            # Strix Halo / Windows iGPU: card budget = min(free, cap - 4 GiB) (measured --probe-cap 107.7 GiB on 96/32 BIOS split)
+IGPU_PLE_Q8_MIN_RAM_GIB = 40.0        # Strix Halo 96/32 BIOS carve-out has 31.65 GiB Windows RAM (PLE is read on the host / SSD side): keep Q4 below 40 GiB Windows RAM, Q8 on 64/64 or Auto
+
+
+def strix_card_budget_gib(vram_gib: float | None, gpu_cap_gib: float | None) -> float:
+    """The card budget (GiB) of a Windows iGPU (Strix Halo) from `--probe-cap`: `min(free, cap - 4 GiB)`."""
+    cap = float(gpu_cap_gib or 0.0)
+    free = float(vram_gib) if vram_gib else cap
+    return max(0.0, min(free, cap - IGPU_CAP_RESERVE_GIB))
 
 
 def metal_pool_gib(build: str, ctx: int | None = None, mtp: bool = False, kv: str | None = None) -> float:
@@ -169,39 +178,48 @@ def metal_pool_gib(build: str, ctx: int | None = None, mtp: bool = False, kv: st
     return n / GIB + kv_gib(ctx, kv=kv) + WORK_GIB
 
 
-def build_for_pool(pool_gib: float | None, ctx: int | None = None, metal: bool = False) -> str:
-    """The build of a unified-memory pool (Mac, DGX Spark): the largest whose model plus its PLE table (Q4) plus the work and K/V memory fit what the pool keeps after UMA_RESERVE_GIB.  `metal`: the Mac's
-    .strata tiers (metal_pool_gib: the PLE table is read from the disk)."""
-    free = float(pool_gib or 0.0) - UMA_RESERVE_GIB
+def build_for_pool(pool_gib: float | None, ctx: int | None = None, metal: bool = False, *, gpu_cap_gib: float | None = None, ple_on_ssd: bool = False) -> str:
+    """The build of a unified-memory pool (Mac, DGX Spark, Strix Halo): the largest whose model plus its PLE table (Q4, unless read from SSD) plus the work and K/V memory fit what the pool keeps
+    after UMA_RESERVE_GIB (or `strix_card_budget_gib` when `--probe-cap` measured a Windows iGPU allocation cap).  `metal`: the Mac's .strata tiers (metal_pool_gib: the PLE table is read from the disk)."""
+    free = strix_card_budget_gib(pool_gib, gpu_cap_gib) if gpu_cap_gib is not None else float(pool_gib or 0.0) - UMA_RESERVE_GIB
+    ple_pool = 0.0 if (ple_on_ssd or gpu_cap_gib is not None) else ple_gib("Q4")
     best = "Compact"
     for b in ORDER:
-        if (metal_pool_gib(b, ctx) if metal else weights_gib(b) + ple_gib("Q4") + WORK_GIB + kv_gib(ctx)) <= free:
+        if (metal_pool_gib(b, ctx) if metal else weights_gib(b) + ple_pool + WORK_GIB + kv_gib(ctx)) <= free:
             best = b
     return best
 
 
-def ple_for(build: str, ram_gib: float | None, vram_gib: float | None = None, *, unified: bool = False, pool_gib: float | None = None, ctx: int | None = None, metal: bool = False) -> str:
+def ple_for(build: str, ram_gib: float | None, vram_gib: float | None = None, *, unified: bool = False, pool_gib: float | None = None, ctx: int | None = None, metal: bool = False,
+            gpu_cap_gib: float | None = None, ple_on_ssd: bool = False) -> str:
     """The PLE table: Q4 unless the memory also holds Q8_0.  A discrete card: the RAM must hold the Q8_0 table, the experts that spill (none when the build fits the card) and the system, with
-    PLE_Q8_RAM_EXTRA_GIB over.  A unified pool: the pool must hold the model, Q8_0, the work and K/V memory, and UMA_RESERVE_GIB.  A .strata tier on a Mac reads the table from the disk: Q4 (the smaller download)."""
+    PLE_Q8_RAM_EXTRA_GIB over.  A unified pool: the pool must hold the model, Q8_0, the work and K/V memory, and UMA_RESERVE_GIB; on Strix Halo (PLE on SSD / host side, or a 96/32 BIOS carve-out
+    where `vram_gib > ram_gib`) Windows host RAM must also be at least IGPU_PLE_Q8_MIN_RAM_GIB (40 GiB).  A .strata tier on a Mac reads the table from the disk: Q4 (the smaller download)."""
     if metal:
         return "Q4"
     if unified:
-        free = float(pool_gib or ram_gib or 0.0) - UMA_RESERVE_GIB
-        return "Q8" if weights_gib(build) + ple_gib("Q8") + WORK_GIB + kv_gib(ctx) <= free else "Q4"
+        is_carveout = bool(vram_gib and ram_gib and float(vram_gib) > float(ram_gib) + 4.0)
+        if (gpu_cap_gib is not None or ple_on_ssd or is_carveout) and float(ram_gib or 0.0) < IGPU_PLE_Q8_MIN_RAM_GIB:
+            return "Q4"
+        free = strix_card_budget_gib(pool_gib or vram_gib, gpu_cap_gib) if gpu_cap_gib is not None else float(pool_gib or ram_gib or 0.0) - UMA_RESERVE_GIB
+        ple_pool = 0.0 if (ple_on_ssd or gpu_cap_gib is not None) else ple_gib("Q8")
+        return "Q8" if weights_gib(build) + ple_pool + WORK_GIB + kv_gib(ctx) <= free else "Q4"
     ram = float(ram_gib or 0.0)
     spill = max(0.0, vram_need_gib(build, ctx) - float(vram_gib or 0.0)) if vram_gib else vram_need_gib(build, ctx)
     return "Q8" if ram >= ple_gib("Q8") + spill + OS_RESERVE_GIB + PLE_Q8_RAM_EXTRA_GIB else "Q4"
 
 
 def mode_of(build: str, vram_gib: float | None, ram_gib: float, ple: str = "Q4", *, unified: bool = False, ctx: int | None = None, vision: bool = False, mtp: bool = False, loop: bool = False, kv: str | None = None,
-            metal: bool = False, backend: str | None = None) -> str:
+            metal: bool = False, backend: str | None = None, gpu_cap_gib: float | None = None, ple_on_ssd: bool = False) -> str:
     """"resident" / "hybrid" / "unified" / "drive": where the build lives on this PC.  "drive": the build does not fit the memory it may use, so the least-used parts are read from the drive (slower, never wrong);
     nothing is refused for it (owner ruling: the app never blocks a download or a run)."""
     if metal:                                                 # a .strata tier on a Mac: one pool, the PLE table read from the disk (metal_pool_gib)
         return "unified" if metal_pool_gib(build, ctx, mtp, kv) <= float(vram_gib or ram_gib or 0.0) - UMA_RESERVE_GIB else "drive"
     need = vram_need_gib(build, ctx, vision, mtp, loop, kv)
     if unified:
-        return "unified" if need + ple_gib(ple) <= float(vram_gib or ram_gib or 0.0) - UMA_RESERVE_GIB else "drive"
+        budget = strix_card_budget_gib(vram_gib or ram_gib, gpu_cap_gib) if gpu_cap_gib is not None else float(vram_gib or ram_gib or 0.0) - UMA_RESERVE_GIB
+        ple_pool = 0.0 if (ple_on_ssd or gpu_cap_gib is not None) else ple_gib(ple)
+        return "unified" if need + ple_pool <= budget else "drive"
     spill = max(0.0, need - float(vram_gib or 0.0))
     if build in BUILD_BYTES and str(backend or "cuda").lower() in ("cuda", "hip"):      # a .strata build on NVIDIA or AMD: the engine reads the PLE table from the drive and tiers the experts (card, pinned RAM, drive); HIP launches the same way with the engine defaults
         if spill <= 0.0:
@@ -259,36 +277,40 @@ def kv_step_note(build: str, wanted: str, used: str, ctx: int | None) -> str:
     return f"The conversation memory (K/V cache) is {used} instead of {wanted} so that {int(ctx or DEFAULT_CONTEXT) // 1024}K tokens fit in this PC's memory."
 
 
-def recommend(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: int | None = None, backend: str | None = None) -> dict:
+def recommend(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: int | None = None, backend: str | None = None,
+              gpu_cap_gib: float | None = None, ple_on_ssd: bool = False) -> dict:
     """{"build", "ple"}: what this PC gets by default (the rule above).  `backend` "metal": the Mac's .strata tiers (metal_pool_gib)."""
     if unified:
         pool = float(vram_gib or ram_gib or 0.0)
         metal = backend == "metal"
-        build = build_for_pool(pool, ctx, metal)
-        return {"build": build, "ple": ple_for(build, ram_gib, vram_gib, unified=True, pool_gib=pool, ctx=ctx, metal=metal)}
+        build = build_for_pool(pool, ctx, metal, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=ple_on_ssd)
+        return {"build": build, "ple": ple_for(build, ram_gib, vram_gib, unified=True, pool_gib=pool, ctx=ctx, metal=metal, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=ple_on_ssd)}
     build = build_for_vram(vram_gib)
     return {"build": build, "ple": ple_for(build, ram_gib, vram_gib, ctx=ctx)}
 
 
 def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: int | None = None, disk_free_gb: float | None = None, build: str | None = None,
-           ple: str | None = None, vision: bool = True, mtp: bool = True, loop: bool = False, backend: str | None = None, kv: str | None = None, kv_auto: bool = False) -> dict:
+           ple: str | None = None, vision: bool = True, mtp: bool = True, loop: bool = False, backend: str | None = None, kv: str | None = None, kv_auto: bool = False,
+           gpu_cap_gib: float | None = None, ple_on_ssd: bool = False) -> dict:
     """The whole answer for one PC: the chosen build and PLE table (the person's word wins over the rule), where it lives (`mode`), the files and the download, and the warnings.
     {"build", "ple", "mode", "mode_words", "vram_need_gib", "ram_need_gib", "download_gb", "files", "warnings", "recommended": {"build", "ple"}}."""
     metal = backend == "metal" and unified                    # a .strata tier on a Mac: converted at install, one pool, the PLE table read from the disk
-    rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx, backend=backend)
+    strix_ssd = bool(ple_on_ssd or gpu_cap_gib is not None)
+    rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx, backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd)
     b = build if build in BUILD_BYTES else rec["build"]
-    p = ple if ple in PLE_BYTES else (rec["ple"] if not build or b == rec["build"] else ple_for(b, ram_gib, vram_gib, unified=unified, pool_gib=vram_gib if unified else None, ctx=ctx, metal=metal))
+    p = ple if ple in PLE_BYTES else (rec["ple"] if not build or b == rec["build"] else ple_for(b, ram_gib, vram_gib, unified=unified, pool_gib=vram_gib if unified else None, ctx=ctx, metal=metal,
+                                                                                                gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd))
     kv_stepped = False
     if kv_auto:                                           # nobody named a K/V format: the build's default, stepped down while the context does not fit (int8 -> k8v4 -> q4_0)
         from strata_control import qwen4_family
         kv, kv_stepped = kv_step_down(b, ctx, vram_gib, ram_gib, kv=kv, unified=unified, ple=p, mtp=mtp, loop=loop, ready=qwen4_family.kv_choices(b, backend))      # a Mac has int8 only: nothing to step to
-    mode = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx, vision=False, mtp=mtp, loop=loop, kv=kv, metal=metal, backend=backend)
+    mode = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx, vision=False, mtp=mtp, loop=loop, kv=kv, metal=metal, backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd)
     need = metal_pool_gib(b, ctx, mtp, kv) if metal else vram_need_gib(b, ctx, False, mtp, loop, kv)
     warnings: list[str] = []
     if metal:
         ram_need = need + UMA_RESERVE_GIB
     elif unified:
-        ram_need = need + ple_gib(p) + UMA_RESERVE_GIB
+        ram_need = (need + IGPU_CAP_RESERVE_GIB) if strix_ssd else (need + ple_gib(p) + UMA_RESERVE_GIB)
     else:
         spill = max(0.0, need - float(vram_gib or 0.0)) if vram_gib else need
         ram_need = ple_gib(p) + spill + OS_RESERVE_GIB
@@ -318,17 +340,20 @@ def ple_file_of(ple: str) -> str:
     return {"Q4": "Qwen4-35B-A3B-PLE-Q4.gguf", "Q8": "Qwen4-35B-A3B-PLE-Q8_0.gguf"}[ple]
 
 
-def rows(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: int | None = None, backend: str | None = None, kv_auto: bool = False) -> list[dict]:
+def rows(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: int | None = None, backend: str | None = None, kv_auto: bool = False,
+         gpu_cap_gib: float | None = None, ple_on_ssd: bool = False) -> list[dict]:
     """One row per build for the menus: {"build", "ple", "mode", "fits", "recommended"}, smallest first.  `backend` "metal": the Mac's .strata tiers (one pool, the PLE table read from the disk).  `kv_auto`: each row
     is worked out with the K/V format a start would use (the default, stepped down while the context does not fit: kv_step_down), and says which ("kv")."""
     from strata_control import qwen4_family
     metal = backend == "metal" and unified
-    rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx, backend=backend)
+    strix_ssd = bool(ple_on_ssd or gpu_cap_gib is not None)
+    rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx, backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd)
     out = []
     for b in ORDER:
-        p = rec["ple"] if b == rec["build"] else ple_for(b, ram_gib, vram_gib, unified=unified, pool_gib=vram_gib if unified else None, ctx=ctx, metal=metal)
+        p = rec["ple"] if b == rec["build"] else ple_for(b, ram_gib, vram_gib, unified=unified, pool_gib=vram_gib if unified else None, ctx=ctx, metal=metal,
+                                                         gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd)
         kv = kv_step_down(b, ctx, vram_gib, ram_gib, unified=unified, ple=p, ready=qwen4_family.kv_choices(b, backend))[0] if kv_auto else None
-        m = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx, kv=kv, metal=metal, backend=backend)
+        m = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx, kv=kv, metal=metal, backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd)
         out.append({"build": b, "ple": p, "mode": m, "fits": True, "recommended": b == rec["build"],
                     "download_gb": round(disk_gb(b, p) + (METAL_STRATA_DISK_EXTRA_GB[b] if metal else 0.0), 2), **({"kv": kv} if kv_auto else {})})
     return out
@@ -345,8 +370,7 @@ def build_of_model_name(model_name: str | None) -> str | None:
 # ---- THE engine-pick table: which engine program (backend and CUDA toolkit) a card runs, and how far the model was run on it ----
 #: One row per card class, newest rules first.  `match` is the compute capability (NVIDIA: the number setup reads as gpu["arch"], 75 = sm_75) or the gfx prefix (AMD).  `cuda` is the CUDA
 #: toolkit of the engine package (12 or 13: CUDA 13 dropped Pascal and Volta).  `level`: "tested" (the model ran on it), "compiled" (the engine has code for it, never run with this model),
-#: "experimental" (an older card: slower plain kernels, no tensor cores), "unverified".  ESTIMATE: every row starts at "compiled" or "experimental" and the engine lanes (Q4-CORE and the
-#: kernel lanes) move a row when they run the model.  Strix Halo (gfx115x) and Intel (B70 / Arc) are the owner's own work and are not offered here.
+#: "experimental" (an older card: slower plain kernels, no tensor cores), "unverified".  Strix Halo (gfx1151) and Intel Arc / Battlemage (SYCL) are tested and offered.
 ENGINE_PICK = (
     {"key": "gtx10", "label": "GTX 10 / P100 (Pascal)", "backend": "cuda", "arch": (60, 61, 62), "cuda": 12, "level": "experimental"},
     {"key": "v100", "label": "V100 (Volta)", "backend": "cuda", "arch": (70, 72), "cuda": 12, "level": "experimental"},
@@ -360,28 +384,33 @@ ENGINE_PICK = (
     {"key": "spark", "label": "DGX Spark (GB10)", "backend": "cuda", "arch": (121,), "cuda": 13, "cuda12_allowed": False, "level": "compiled", "unified": True},
     {"key": "rdna2", "label": "Radeon RX 6000 (RDNA 2)", "backend": "hip", "gfx": ("gfx1030", "gfx1031", "gfx1032", "gfx1034"), "level": "compiled"},
     {"key": "rdna3", "label": "Radeon RX 7000 / Pro W7000 (RDNA 3)", "backend": "hip", "gfx": ("gfx1100", "gfx1101", "gfx1102"), "level": "compiled"},
+    {"key": "strix", "label": "AMD Ryzen AI Max+ / Radeon 8060S (Strix Halo)", "backend": "hip", "gfx": ("gfx1151",), "level": "tested", "unified": True},
     {"key": "rdna4", "label": "Radeon RX 9000 / AI PRO R9700 (RDNA 4)", "backend": "hip", "gfx": ("gfx1200", "gfx1201"), "level": "compiled"},
+    {"key": "intel", "label": "Intel Arc / Battlemage (SYCL)", "backend": "sycl", "level": "tested"},
     {"key": "metal", "label": "Apple silicon (Metal)", "backend": "metal", "level": "compiled", "unified": True},
 )
-#: not offered: Strix Halo and the 780M class iGPUs (gfx1103 / gfx115x) and Intel are the owner's own work
-NOT_OFFERED_GFX = ("gfx1103", "gfx1150", "gfx1151", "gfx1152")
+#: not offered: the smaller 780M / 890M class iGPUs (gfx1103 / gfx1150 / gfx1152); Strix Halo (gfx1151) is in ENGINE_PICK above
+NOT_OFFERED_GFX = ("gfx1103", "gfx1150", "gfx1152")
 
 
 def engine_pick(backend: str | None, arch=None) -> dict:
-    """The engine row of a card: `backend` ("cuda" / "hip" / "metal"), `arch` the NVIDIA compute capability (number) or the AMD gcnArchName ("gfx1100:sramecc-:xnack-").  Returns the row
+    """The engine row of a card: `backend` ("cuda" / "hip" / "metal" / "sycl"), `arch` the NVIDIA compute capability (number) or the AMD gcnArchName ("gfx1100:sramecc-:xnack-").  Returns the row
     plus "supported" (True when the model is offered on it) and "words"; an unknown card is {"key": "", "supported": False}."""
     be = str(backend or "").lower()
     if be == "metal":
         row = next(r for r in ENGINE_PICK if r["key"] == "metal")
         return {**row, "supported": True, "words": f"{row['label']}: the engine is built for it, not run with this model yet"}
+    if be == "sycl":
+        row = next(r for r in ENGINE_PICK if r["backend"] == "sycl")
+        return {**row, "supported": True, "words": _level_words(row, str(arch or "sycl"))}
     if be == "hip":
         name = str(arch or "").split(":")[0].lower()
         if name in NOT_OFFERED_GFX:
-            return {"key": "", "backend": "hip", "level": "unsupported", "supported": False, "words": f"{name}: Strix Halo / integrated Radeon cards are not offered Qwen4-35B-A3B in this release"}
+            return {"key": "", "backend": "hip", "level": "unsupported", "supported": False, "words": f"{name}: smaller integrated Radeon cards are not offered Qwen4-35B-A3B in this release"}
         for r in ENGINE_PICK:
             if r["backend"] == "hip" and name in r["gfx"]:
                 return {**r, "supported": True, "words": _level_words(r, name)}
-        return {"key": "", "backend": "hip", "level": "unsupported", "supported": False, "words": f"{name or 'this AMD card'}: no engine build for it (RDNA 2, 3 and 4 cards only)"}
+        return {"key": "", "backend": "hip", "level": "unsupported", "supported": False, "words": f"{name or 'this AMD card'}: no engine build for it (RDNA 2, 3, Strix Halo and 4 cards only)"}
     try:
         cc = int(arch)
     except (TypeError, ValueError):

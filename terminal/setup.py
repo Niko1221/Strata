@@ -11583,7 +11583,9 @@ def qwen4_ple_choice(a) -> str | None:
 
 
 def qwen4_backend(a, hip) -> str:
-    """The engine backend of this computer: "metal" on a Mac, "hip" with an AMD card, else "cuda".  Intel (SYCL) has no Qwen4 engine: install_qwen4 says so before this is used."""
+    """The engine backend of this computer: "sycl" when requested for Intel Arc, "metal" on a Mac, "hip" with an AMD card, else "cuda"."""
+    if getattr(a, "backend", None) == "sycl":
+        return "sycl"
     return "metal" if sys.platform == "darwin" else "hip" if hip else "cuda"
 
 
@@ -11610,14 +11612,13 @@ def qwen4_engine_args(model, ple, loop, vision, ctx, kv=None, backend=None) -> l
 
 
 def qwen4_pick_engine(a, gpu, hip, backend: str) -> None:
-    """The engine-pick table (strata_control/qwen4_fit.py ENGINE_PICK) for this card: says plainly how far Qwen4-35B-A3B was run on it.  Intel and Strix Halo are not offered (they are the
-    owner's own work): that stops here with one sentence; any other card without a tested engine is a warning, never a refusal."""
-    if getattr(a, "backend", None) == "sycl":
-        fail("Qwen4-35B-A3B is not offered on Intel Arc cards in this release", "choose another model, or use a PC with an NVIDIA or AMD card (or a Mac)")
+    """The engine-pick table (strata_control/qwen4_fit.py ENGINE_PICK) for this card: says plainly how far Qwen4-35B-A3B was run on it.  Smaller iGPUs in NOT_OFFERED_GFX stop here with one
+    sentence; any card with an engine build that is not yet tested is a warning, never a refusal."""
+    eff_backend = "sycl" if getattr(a, "backend", None) == "sycl" else backend
     arch = (gpu or {}).get("arch")
-    pick = qwen4_fit.engine_pick(backend, arch)
-    if backend == "hip" and str(arch or "").split(":")[0].lower() in qwen4_fit.NOT_OFFERED_GFX:
-        fail(pick["words"], "choose another model, or use a PC with an NVIDIA card or a discrete Radeon card (RX 6000, 7000 or 9000 series)")
+    pick = qwen4_fit.engine_pick(eff_backend, arch)
+    if eff_backend == "hip" and str(arch or "").split(":")[0].lower() in qwen4_fit.NOT_OFFERED_GFX:
+        fail(pick["words"], "choose another model, or use a PC with an NVIDIA card, Intel Arc card, Strix Halo or a discrete Radeon card (RX 6000, 7000 or 9000 series)")
     if pick["level"] != "tested":
         warn(pick["words"])
 
