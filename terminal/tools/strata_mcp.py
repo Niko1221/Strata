@@ -1447,6 +1447,13 @@ class Strata:
         except OSError:
             return False
 
+    def prepared_by_strata(self, p: Path) -> bool:
+        """A file an install made (the model view for the engine, the expert table): it lies in Strata's own `prepared/<build>` folder (models/<family>/prepared/<quant>/)."""
+        try:
+            return p.parent.parent.name == "prepared" and self.allowed(p)
+        except (OSError, ValueError):
+            return False
+
     def removal_plan(self, config: Path) -> dict:
         """What deleting this model removes and what it keeps. A file or folder another installed model's config still names
         (the shared MTP draft, a shared PLE shard) is kept; so is anything outside Strata's own folders."""
@@ -1484,10 +1491,10 @@ class Strata:
                 keep.append({"path": str(p), "reason": "outside Strata's folders"})
             elif shared(p, is_dir):
                 keep.append({"path": str(p), "reason": "another installed model still uses it"})
-            elif not is_dir and not provenance.why_deletable(p, finish_mark=self.made_by_strata(p, False)):
-                keep.append({"path": str(p), "reason": provenance.why_kept(p)})        # only files Strata downloaded are deleted
+            elif not is_dir and not (provenance.why_deletable(p, finish_mark=self.made_by_strata(p, False)) or self.prepared_by_strata(p)):
+                keep.append({"path": str(p), "reason": provenance.why_kept(p)})        # only files Strata downloaded (or made) are deleted
             else:
-                why = "prepared by Strata" if is_dir else provenance.why_deletable(p, finish_mark=self.made_by_strata(p, False))
+                why = "prepared by Strata" if is_dir else (provenance.why_deletable(p, finish_mark=self.made_by_strata(p, False)) or "prepared by Strata")
                 remove.append({"path": str(p), "kind": "folder" if is_dir else "file", "bytes": self.tree_bytes(p), "why": why})
                 if not is_dir:
                     for extra in (p.with_name(p.name + ".done"), p.with_name(p.name + ".part"),

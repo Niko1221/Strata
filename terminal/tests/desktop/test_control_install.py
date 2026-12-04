@@ -536,6 +536,24 @@ class DeleteModelTests(unittest.TestCase):
         self.assertTrue(mine.is_file())
         self.assertTrue(theirs.is_file())
 
+    def test_the_prepared_files_of_an_own_folder_install_go_but_the_users_shards_stay(self):
+        """Own files in place: the model view for the engine is in Strata's prepared/<quant> folder (deleted with the version), the shards are the person's."""
+        from strata_control import provenance
+        theirs = self.make(self.root / "elsewhere" / "q4-first-part.gguf", 5000)
+        provenance.record_user(theirs)
+        prepared = self.make(self.data / "models" / "qwen4-35b-a3b" / "prepared" / "UD-Q4_K_XL" / "trunk40.gguf", 700)
+        cfg = self.root / "strata-q4own.json"
+        cfg.write_text(json.dumps({"exe": "component:strata-q4-lite", "own_gguf_dir": str(theirs.parent),
+                                   "args": ["--native", str(prepared), "--native-dense-gguf", str(prepared), "--ple-gguf", str(theirs)]}), encoding="utf-8")
+        plan = self.tools.strata_remove(model="q4own")["plan"]
+        removed = {Path(x["path"]).name: x["why"] for x in plan["remove"]}
+        kept = {Path(x["path"]).name: x["reason"] for x in plan["keep"]}
+        self.assertEqual(removed["trunk40.gguf"], "prepared by Strata")
+        self.assertIn("your own file", kept["q4-first-part.gguf"])
+        self.tools.strata_remove(model="q4own", confirm=True)
+        self.assertFalse(prepared.exists())
+        self.assertTrue(theirs.is_file())
+
     def test_a_recorded_download_is_deleted_until_it_changes(self):
         from strata_control import provenance
         folder = self.data / "models" / "iq3_s"

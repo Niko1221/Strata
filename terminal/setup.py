@@ -12039,6 +12039,11 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
            qwen4_family.EFFORT_CONFIG_KEY: effort, "thinking": "off" if effort == "off" else "on"}
     if backend != "cuda":
         cfg["backend"] = backend
+    if own:                                                            # the person's own folder: remembered, so a later load or a setting change uses the same files again (the model view is in Strata's folder now)
+        cfg["own_gguf_dir"] = str(folder)
+        mapped_files = own_file_map(a)
+        if mapped_files:
+            cfg["own_gguf_files"] = {r: str(p) for r, p in mapped_files.items()}
     if loop_path is not None:
         cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
         cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)

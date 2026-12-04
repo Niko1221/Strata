@@ -1,6 +1,7 @@
 import './helpers/isolate-profile.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createControl } from '../server/control-runtime.mjs';
 import { cleanPath, createDownloads } from '../server/downloads.mjs';
 
@@ -101,4 +102,12 @@ test('without Control (a source checkout) the files screens say they are part of
   const files = createDownloads({ control: null });
   await assert.rejects(async () => files.scan('/models'), /part of the Strata app/);
   await assert.rejects(() => files.list(), /part of the Strata app/);
+});
+
+test('a model set up from the own folder of the person remembers that folder and its files, so a later load or setting change uses them again', () => {
+  const source = readFileSync(new URL('../server/native-control.mjs', import.meta.url), 'utf8');
+  assert.match(source, /cfg\.own_gguf_dir/);                                  // read from the run config (the model view is in Strata's folder, not beside the files)
+  assert.match(source, /cfg\.own_gguf_files/);
+  assert.match(source, /gguf_files:existing\.ownGgufFiles/);                   // handed to setup again
+  assert.match(source, /'gguf_dir','gguf_files','prepared_beside'/);           // and allowed through installArgs
 });
