@@ -187,7 +187,7 @@ def gdn_ref(qkv, z, a, b, conv_w, A_log, dt_bias, norm_w, conv_state, S_state, c
 
 
 # ------------------------------------------------------------------ QSA attention + indexer (single sequence, whole stream at once)
-def attn_ref(q_proj, k_proj, v_proj, idx_qk, q_w, k_w, iq_w, ik_w, with_sel=True):
+def attn_ref(q_proj, k_proj, v_proj, idx_qk, q_w, k_w, iq_w, ik_w, with_sel=True, override=None):
     """The stream of L tokens at positions 0..L-1 -> out [L, 4096] (attention * sigmoid(gate), before o_proj), plus per-query selection data.
     q_proj [L, 16*512] per head [q | gate], k_proj, v_proj [L, 512], idx_qk [L, 640]; *_w are the RAW norm weights (the norms apply 1 + w)."""
     L = q_proj.shape[0]
@@ -223,7 +223,7 @@ def attn_ref(q_proj, k_proj, v_proj, idx_qk, q_w, k_w, iq_w, ik_w, with_sel=True
         if cg_ > 0:
             sc = F.relu(torch.einsum("hd,gd->hg", qi[p], pooled[:cg_])).sum(0) / math.sqrt(IXD)
             kk = min(width, cg_)
-            top = torch.topk(sc, kk).indices
+            top = torch.sort(sc, descending=True, stable=True).indices[:kk]   # HF select_topk_indices(deterministic=True): ties -> lowest index (what the GPU does)
             srt = torch.sort(sc, descending=True).values
             cut[p, 0] = srt[kk - 1]
             cut[p, 1] = srt[kk] if kk < cg_ else float("-inf")
@@ -231,6 +231,8 @@ def attn_ref(q_proj, k_proj, v_proj, idx_qk, q_w, k_w, iq_w, ik_w, with_sel=True
             grp = torch.sort(top).values
             toks = (grp[:, None] * IXB + torch.arange(IXB)[None, :]).reshape(-1).tolist()
         toks += list(range(cg_ * IXB, n_kv))                                    # the unfinished group's tokens
+        if override is not None and p in override:
+            toks = override[p]
         t = torch.tensor(toks, dtype=torch.long)
         sel[p, : len(toks)] = t.to(torch.int32)
         kt = k[t]                                                               # [T, 2, 256]
@@ -403,6 +405,8 @@ def cmp_(args):
             worst = [float("inf")] * 3
             continue
         e = err_line("y", ygpu, yref)
+        if os.environ.get("CMP_VERBOSE"):
+            print(f"  op{i} {op['kind']:6s} n={n:4d} keep={keep:4d} rows {op['row']}..{op['row'] + keep - 1} rms_rel={e[2]:.2e} max_abs={e[0]:.2e}")
         key = (op["kind"], n if n in (1, 4, 16, 64, 1000) else "other")
         cur = per_kind.setdefault(key, [0.0, 0.0, 0.0])
         for j in range(3):
