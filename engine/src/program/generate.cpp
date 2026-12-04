@@ -73,6 +73,7 @@
 #include "strata/core/peer_autonomous_policy.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/core/q4_opt.hpp"
 #include "strata/core/kv_grow_rules.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
@@ -25740,7 +25741,11 @@ int main(int argc, char** argv) {
                 wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
                 T = strata::spec::choose_window(wr);
             }
+#ifdef STRATA_Q4_OPT   // qwen4-opt: no drafter at all on the q4_lite shape = one-token windows (a lookup draft below can still widen it)
+            if (first_window || (!draft_on && strata::core::q4_opt_enabled())) T = 1;
+#else
             if (first_window) T = 1;
+#endif
             std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) o.spec, dwin.begin());
             if (!t_cycle.empty() && !first_window) T = t_cycle[(size_t) (rounds % (int64_t) t_cycle.size())];
             if (o.suffix_draft > 0 && !first_window) {

@@ -1,4 +1,5 @@
 #include "strata/core/bw_dense_defaults.hpp"
+#include "strata/core/q4_opt.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "s26_tsum.cuh"
@@ -69,6 +70,19 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
     if (t < 32) partials[t] = 0.0f;
     __syncthreads();
     float acc = 0.0f;
+#ifdef STRATA_Q4_OPT   // qwen4-opt: the q4_lite width (2048 inputs, 256 threads: four passes of one weight pair), the same FMAs in the same order as the loop below
+    if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2048) {
+        uint32_t wv[4];
+        float2 xv[4];
+#pragma unroll
+        for (int qq = 0; qq < 4; ++qq) { wv[qq] = weights2[t + qq * BLOCK_SIZE]; xv[qq] = inputs2[t + qq * BLOCK_SIZE]; }
+#pragma unroll
+        for (int qq = 0; qq < 4; ++qq) {
+            acc = __fmaf_rn(f32_from_bf16((uint16_t) wv[qq]), xv[qq].x, acc);
+            acc = __fmaf_rn(f32_from_bf16((uint16_t) (wv[qq] >> 16)), xv[qq].y, acc);
+        }
+    } else
+#endif
     if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2560) {
         // STRATA_SMALL_UNR bit 0: the router-shaped single-column read, five passes of one weight pair each (all in range), constant
         // trip count so the weight and activation loads of the five passes are in flight together.  The same FMAs in the same order.
@@ -139,6 +153,30 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const u
         wpre[q] = pair < n_in / 2 ? __ldg(weights2 + pair) : 0u;
     }
     pdl_wait();
+#ifdef STRATA_Q4_OPT   // qwen4-opt: the q4_lite width, as in bf16_f32_mmvf_kernel
+    if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2048) {
+        float2 xin[NT][4];
+#pragma unroll
+        for (int qq = 0; qq < 4; ++qq)
+#pragma unroll
+            for (int k = 0; k < NT; ++k)
+                if (EXACT_T || k < n_tok) xin[k][qq] = __ldg(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + (t + qq * BLOCK_SIZE));
+#pragma unroll
+        for (int qq = 0; qq < 4; ++qq) {
+            uint32_t weight;
+            if constexpr (PRE >= 4) weight = wpre[qq];
+            else weight = __ldg(weights2 + t + qq * BLOCK_SIZE);
+            const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
+#pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                if (EXACT_T || k < n_tok) {
+                    acc[k] = __fmaf_rn(w0, xin[k][qq].x, acc[k]);
+                    acc[k] = __fmaf_rn(w1, xin[k][qq].y, acc[k]);
+                }
+            }
+        }
+    } else
+#endif
     if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2560) {
         // BW-DENSE (STRATA_SMALL_UNR bit 0): the router-shaped read (2560 inputs, 256 threads: five passes of one weight pair each, all
         // in range) with constant trip counts, so the activation loads of every pass are in flight together instead of one memory
@@ -384,10 +422,162 @@ int mmvf_block_size(int64_t n_in) {
 
 }  // namespace
 
+#ifdef STRATA_Q4_OPT
+// ---- qwen4-opt (alesha-pro/Strata 0d42d69f1a): the shared expert's gate row (w_aux -> y_aux) rides in the router GEMV launch of a 1..4 row window, one extra CTA
+// (STRATA_LFUSE; before, only the rows kernels took it, opt-in STRATA_MMVF_ROWS).  Each CTA is the plain / multi kernel's: bitwise the separate launches.
+template <int BLOCK_SIZE>
+__global__ void bf16_f32_mmvf_aux1_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
+                                          float* __restrict__ y, const uint16_t* __restrict__ w_aux,
+                                          float* __restrict__ y_aux, int n_in, int n_out, int fast) {
+    const int t = threadIdx.x;
+    const bool is_aux = (int) blockIdx.x >= n_out;
+    const uint16_t* row = is_aux ? w_aux : (w + (size_t) blockIdx.x * n_in);
+    const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
+    const float2* inputs2 = reinterpret_cast<const float2*>(x);
+    __shared__ float partials[32];
+    if (t < 32) partials[t] = 0.0f;
+    __syncthreads();
+    float acc = 0.0f;
+    if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2048) {
+        uint32_t wv[4];
+        float2 xv[4];
+#pragma unroll
+        for (int qq = 0; qq < 4; ++qq) { wv[qq] = weights2[t + qq * BLOCK_SIZE]; xv[qq] = inputs2[t + qq * BLOCK_SIZE]; }
+#pragma unroll
+        for (int qq = 0; qq < 4; ++qq) {
+            acc = __fmaf_rn(f32_from_bf16((uint16_t) wv[qq]), xv[qq].x, acc);
+            acc = __fmaf_rn(f32_from_bf16((uint16_t) (wv[qq] >> 16)), xv[qq].y, acc);
+        }
+    } else
+    for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
+        const uint32_t weight = weights2[pair];
+        const float2 input = inputs2[pair];
+        acc = __fmaf_rn(f32_from_bf16((uint16_t) weight), input.x, acc);
+        acc = __fmaf_rn(f32_from_bf16((uint16_t) (weight >> 16)), input.y, acc);
+    }
+    acc = mmvf_warp_sum(acc);
+    if constexpr (BLOCK_SIZE > 32) {
+        if ((t & 31) == 0) partials[t / 32] = acc;
+        __syncthreads();
+        if (t < 32) acc = mmvf_warp_sum(partials[t]);
+    }
+    if (t == 0) {
+        if (is_aux) y_aux[0] = acc;
+        else y[blockIdx.x] = acc;
+    }
+}
+
+template <int BLOCK_SIZE, int NT>
+__global__ void bf16_f32_mmvf_multi_aux_cta_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
+                                                   float* __restrict__ y, int64_t ldy, const uint16_t* __restrict__ w_aux,
+                                                   float* __restrict__ y_aux, int64_t ldy_aux, int n_in, int n_out, int fast) {
+    const int t = threadIdx.x;
+    const bool is_aux = (int) blockIdx.x >= n_out;
+    const uint16_t* row = is_aux ? w_aux : (w + (size_t) blockIdx.x * n_in);
+    const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
+    __shared__ float partials[NT][32];
+    if (t < 32) {
+#pragma unroll
+        for (int k = 0; k < NT; ++k) partials[k][t] = 0.0f;
+    }
+    __syncthreads();
+    float acc[NT];
+#pragma unroll
+    for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
+    if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2048) {
+        float2 xin[NT][4];
+#pragma unroll
+        for (int qq = 0; qq < 4; ++qq)
+#pragma unroll
+            for (int k = 0; k < NT; ++k)
+                xin[k][qq] = __ldg(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + (t + qq * BLOCK_SIZE));
+#pragma unroll
+        for (int qq = 0; qq < 4; ++qq) {
+            const uint32_t weight = __ldg(weights2 + t + qq * BLOCK_SIZE);
+            const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
+#pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                acc[k] = __fmaf_rn(w0, xin[k][qq].x, acc[k]);
+                acc[k] = __fmaf_rn(w1, xin[k][qq].y, acc[k]);
+            }
+        }
+    } else {
+        for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
+            const uint32_t weight = __ldg(weights2 + pair);
+            const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
+#pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                const float2 input = __ldg(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + pair);
+                acc[k] = __fmaf_rn(w0, input.x, acc[k]);
+                acc[k] = __fmaf_rn(w1, input.y, acc[k]);
+            }
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < NT; ++k) {
+        acc[k] = mmvf_warp_sum(acc[k]);
+        if constexpr (BLOCK_SIZE > 32) {
+            if ((t & 31) == 0) partials[k][t / 32] = acc[k];
+        }
+    }
+    if constexpr (BLOCK_SIZE > 32) {
+        __syncthreads();
+        if (t < 32) {
+#pragma unroll
+            for (int k = 0; k < NT; ++k) acc[k] = mmvf_warp_sum(partials[k][t]);
+        }
+    }
+    if (t == 0) {
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            if (is_aux) y_aux[(size_t) k * ldy_aux] = acc[k];
+            else y[(size_t) k * ldy + blockIdx.x] = acc[k];
+        }
+    }
+}
+#endif   // STRATA_Q4_OPT
+
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream) {
+#ifdef STRATA_Q4_OPT
+    if (strata::core::q4_opt_enabled() && n_tok == 1 && n_out >= 64 && n_in > 0 && (n_in & 1) == 0 && x != nullptr && w != nullptr &&
+        y != nullptr && w_aux != nullptr && y_aux != nullptr && (reinterpret_cast<uintptr_t>(x) & 7u) == 0) {
+        const cudaStream_t st = (cudaStream_t) stream;
+        const int ni = (int) n_in, no = (int) n_out, f = mmvf_fast();
+        switch (mmvf_block_size(n_in)) {
+            case 32:  bf16_f32_mmvf_aux1_kernel<32> <<<(unsigned)(no + 1), 32,  0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
+            case 64:  bf16_f32_mmvf_aux1_kernel<64> <<<(unsigned)(no + 1), 64,  0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
+            case 96:  bf16_f32_mmvf_aux1_kernel<96> <<<(unsigned)(no + 1), 96,  0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
+            case 128: bf16_f32_mmvf_aux1_kernel<128><<<(unsigned)(no + 1), 128, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
+            case 160: bf16_f32_mmvf_aux1_kernel<160><<<(unsigned)(no + 1), 160, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
+            case 192: bf16_f32_mmvf_aux1_kernel<192><<<(unsigned)(no + 1), 192, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
+            case 224: bf16_f32_mmvf_aux1_kernel<224><<<(unsigned)(no + 1), 224, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
+            default:  bf16_f32_mmvf_aux1_kernel<256><<<(unsigned)(no + 1), 256, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
+        }
+        const cudaError_t result = cudaGetLastError();
+        if (result != cudaSuccess)
+            throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_aux1 launch: ") + cudaGetErrorString(result));
+        return true;
+    }
+#endif
     static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
+#ifdef STRATA_Q4_OPT
+    if (strata::core::q4_opt_enabled() && !rows && n_tok >= 2 && n_tok <= 4 && n_out >= 64 && n_in > 0 && (n_in & 1) == 0 && (ldx & 1) == 0 &&
+        x != nullptr && w != nullptr && y != nullptr && w_aux != nullptr && y_aux != nullptr &&
+        (reinterpret_cast<uintptr_t>(x) & 7u) == 0 && mmvf_block_size(n_in) == 256) {
+        // the multi kernel's layout with n_out + 1 CTAs: block n_out computes w_aux -> y_aux
+        const cudaStream_t st = (cudaStream_t) stream;
+        const int ni = (int) n_in, no = (int) n_out, f = mmvf_fast();
+        if (n_tok == 2)      bf16_f32_mmvf_multi_aux_cta_kernel<256, 2><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f);
+        else if (n_tok == 3) bf16_f32_mmvf_multi_aux_cta_kernel<256, 3><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f);
+        else                 bf16_f32_mmvf_multi_aux_cta_kernel<256, 4><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f);
+        const cudaError_t result = cudaGetLastError();
+        if (result != cudaSuccess)
+            throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi_aux_cta launch: ") + cudaGetErrorString(result));
+        return true;
+    }
+#endif
     // exactly the conditions under which both calls would take the rows / multi kernels at the same block size
     if (!rows || n_out < 64 || n_tok < 2 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || (ldx & 1) != 0 || x == nullptr ||
         w == nullptr || y == nullptr || w_aux == nullptr || y_aux == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
