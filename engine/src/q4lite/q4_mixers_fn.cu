@@ -7,6 +7,7 @@
 #include "q4_attn.hpp"
 #include "q4_gdn.hpp"
 #include "q4_mixers.hpp"
+#include "q4_router.hpp"
 
 #include "ling32_kernels.hpp"
 
@@ -149,8 +150,11 @@ public:
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
         gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
-        L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
-        L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s);
+        if (N == 1) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, pj_a_, pj_b_, s);
+        else {
+            L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
+            L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s);
+        }
         if (verify_mode_ && N <= kGdnVerifyMax) {
             if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, N, pj_y_, s, err)) return false;
             g.pending = true;
