@@ -1048,9 +1048,21 @@ I8Cross i8_calibrate(M& m, const strata::kernels::cpu::NativeFmt& f) {
         uint32_t s = 12345;
         auto rnd = [&] { s = s * 1664525u + 1013904223u; return s >> 8; };
         for (size_t i = 0; i < hb.size(); ++i) hb[i] = (uint8_t) rnd();
-        const int gb = f.gu_type == 21 ? 110 : f.gu_type == 18 ? 98 : 82;
-        for (size_t o = 0; o + 2 <= f.up_off * 2 && o < hb.size(); o += gb) { hb[o] = 0x00; hb[o + 1] = 0x2C; }
-        for (size_t o = f.down_off; o + 2 <= f.bytes; o += 18) { hb[o] = 0x00; hb[o + 1] = 0x2C; }
+        auto stamp_scales = [&](size_t beg, size_t end, int ty) {
+            const int bb = ty == 14 ? 210 : ty == 13 ? 176 : ty == 12 ? 144 :
+                           ty == 21 ? 110 : ty == 18 ? 98  : ty == 22 ? 82  :
+                           ty == 8  ? 34  : 18;
+            for (size_t o = beg; o + (size_t) bb <= end && o + (size_t) bb <= hb.size(); o += (size_t) bb) {
+                if (ty == 14) {
+                    hb[o + 208] = 0x00; hb[o + 209] = 0x2C;
+                } else {
+                    hb[o] = 0x00; hb[o + 1] = 0x2C;
+                    if (ty == 12 || ty == 13) { hb[o + 2] = 0x00; hb[o + 3] = 0x28; }
+                }
+            }
+        };
+        stamp_scales(0, f.down_off, f.gu_type);
+        stamp_scales(f.down_off, f.bytes, f.d_type);
         for (int i = 0; i < E; ++i) q.memcpy(blobs[i], hb.data(), f.bytes);
         std::vector<uint16_t> hx(rmax * N);
         for (auto& x : hx) x = (uint16_t) (0x3400 + (rnd() & 0x3ff));   // ~0.25..0.5, no zeros
@@ -4783,11 +4795,19 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         // 151-b70: the fused int8 DPAS products (IQ3_S gate/up, IQ4_NL down, the 640 x 2560 expert), the same
                         // held group of staged experts as above
                         const int i8m = i8_mode(m.cs);
+                        const auto& f_i8 = lay.fmt[(size_t) l];
+                        const bool ok_i8_fmt = strata::core::kCompiledGeometry.n_embd == 2560
+                            ? ((f_i8.gu_type == 21 || f_i8.gu_type == 18 || f_i8.gu_type == 22) &&
+                               (f_i8.d_type == 20 || f_i8.d_type == 42) &&
+                               f_i8.n_ff == 640 && f_i8.n_embd == 2560)
+                            : ((f_i8.gu_type == 21 || f_i8.gu_type == 18 || f_i8.gu_type == 22 ||
+                                f_i8.gu_type == 12 || f_i8.gu_type == 13 || f_i8.gu_type == 14 || f_i8.gu_type == 8) &&
+                               (f_i8.d_type == 20 || f_i8.d_type == 42 ||
+                                f_i8.d_type == 12 || f_i8.d_type == 13 || f_i8.d_type == 14 || f_i8.d_type == 8) &&
+                               f_i8.n_ff >= 256 && f_i8.n_ff % 256 == 0 &&
+                               f_i8.n_embd >= 256 && f_i8.n_embd % 256 == 0);
                         const bool i8on = !xmx2_only && i8m != 0 && !use_mmq && lay.native && !had_gu && !had_d &&
-                                          (lay.fmt[(size_t) l].gu_type == 21 || lay.fmt[(size_t) l].gu_type == 18 || lay.fmt[(size_t) l].gu_type == 22) &&
-                                          (lay.fmt[(size_t) l].d_type == 20 || lay.fmt[(size_t) l].d_type == 42) &&
-                                          lay.fmt[(size_t) l].n_ff == 640 && lay.fmt[(size_t) l].n_embd == 2560 &&
-                                          strata::prefill::i8::available(m.cs);
+                                          ok_i8_fmt && strata::prefill::i8::available(m.cs);
                         const bool xmx2 = xmx2_only || i8on;
                         if (i8_env() != nullptr && i8m != 0 && lay.native) {
                             static std::set<std::tuple<int, int, int, int, int>> said_fmt;
@@ -5508,7 +5528,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                 } else if (wnn) {
                     const int64_t row_stride = ldx > 0 ? ldx : D;
                     if (half == 0 && !core::is_qsa_layer(g, l) && !m.f16_io &&
-                        use_bmg_gdn_tiles(*m.cs, T) && N == 2560 && HC == 4 && row_stride % 2 == 0 &&
+                        use_bmg_gdn_tiles(*m.cs, T) &&
+                        N == strata::core::kCompiledGeometry.n_embd && N % 256 == 0 &&
+                        HC == 4 && HC == strata::core::kCompiledGeometry.hc && row_stride % 2 == 0 &&
                         ((reinterpret_cast<uintptr_t>(m.R) | reinterpret_cast<uintptr_t>(m.bo) |
                           reinterpret_cast<uintptr_t>(wnn->data)) & 7u) == 0 &&
                         ((reinterpret_cast<uintptr_t>(m.xn16) | reinterpret_cast<uintptr_t>(m.xn16_lo)) & 3u) == 0) {

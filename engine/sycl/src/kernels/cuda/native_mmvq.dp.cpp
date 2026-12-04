@@ -43,6 +43,7 @@
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/iq4_lut.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/core/geometry.hpp"
 #include "s26_tsum.dp.hpp"
 
 #include <algorithm>
@@ -1654,10 +1655,14 @@ void launch_q6k_wide(const void* weights, const void* x_q8_1, float* y, int n_in
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         if constexpr (NCOLS > 1) {
             static const bool shape_grf = strata::bm_default_on("STRATA_Q6_SHAPE_GRF", s->get_device(), false);
-            const bool eligible = (n_in == 6144 && n_out == 2560) ||
-                (n_in == 2560 && (n_out == 512 || n_out == 640)) ||
-                (NCOLS >= 3 && n_in == 2560 && n_out == 6144) ||
-                (NCOLS >= 4 && n_in == 2560 && (n_out == 10240 || n_out == 12288));
+            const bool eligible = strata::core::kCompiledGeometry.n_embd == 2560
+                ? ((n_in == 6144 && n_out == 2560) ||
+                   (n_in == 2560 && (n_out == 512 || n_out == 640)) ||
+                   (NCOLS >= 3 && n_in == 2560 && n_out == 6144) ||
+                   (NCOLS >= 4 && n_in == 2560 && (n_out == 10240 || n_out == 12288)))
+                : ((n_in == 4096 && n_out == 2048) ||
+                   (n_in == 2048 && n_out == 512) ||
+                   (NCOLS >= 3 && n_in == 2048 && (n_out == 4096 || n_out == 8192)));
             const bool bounded_grf = shape_grf && eligible &&
                 std::getenv("STRATA_MMVQ_LARGE_GRF") == nullptr &&
                 strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage;
@@ -1968,10 +1973,13 @@ void launch_wide(const void* weights, const void* x_q8_1, float* y, int n_in, in
         strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage) {
         bool eligible = false;
         if constexpr (std::is_same_v<F, WideQ4K>)
-            eligible = (n_in == 2560 && (n_out == 6144 || n_out == 10240 || n_out == 12288)) ||
-                       (n_in == 6144 && n_out == 2560);
+            eligible = strata::core::kCompiledGeometry.n_embd == 2560
+                ? ((n_in == 2560 && (n_out == 6144 || n_out == 10240 || n_out == 12288)) || (n_in == 6144 && n_out == 2560))
+                : ((n_in == 2048 && (n_out == 4096 || n_out == 8192)) || (n_in == 4096 && n_out == 2048));
         if constexpr (std::is_same_v<F, WideQ5K>)
-            eligible = (n_in == 2560 && n_out == 12288) || (n_in == 6144 && n_out == 2560);
+            eligible = strata::core::kCompiledGeometry.n_embd == 2560
+                ? ((n_in == 2560 && n_out == 12288) || (n_in == 6144 && n_out == 2560))
+                : ((n_in == 2048 && (n_out == 4096 || n_out == 8192)) || (n_in == 4096 && n_out == 2048));
         if (eligible && NCOLS <= 4) {
             rpw = 2;
             static const bool note = [] {
@@ -2091,17 +2099,25 @@ struct Wide32Q8 {
     using Block = Q80Block;
     static constexpr int LPB = 2;
     struct W { sycl::int4 q; float d; int half; };
+    struct A { sycl::int4 q; float d; };
     static W load(const Block* b, int l) {
         W r; r.half = l; r.q = load16_a2(b->qs + 16 * l); r.d = (float) b->d; return r;
     }
+    static A act(const Q81Block* xb, int l) {
+        return {ld_q8_16(xb, l), (float) xb->ds[0]};
+    }
+    static float dot(const W& r, const A& a) {
+        return r.d * a.d * (float) dp4a4(r.q, a.q, 0);
+    }
     static float apply(const W& r, const Q81Block* xb) {
-        return r.d * (float) xb->ds[0] * (float) dp4a4(r.q, ld_q8_16(xb, r.half), 0);
+        return dot(r, act(xb, r.half));
     }
 };
 struct Wide32IQ4NL {
     using Block = IQ4NLBlock;
     static constexpr int LPB = 1;
     struct W { sycl::int4 lo, hi; float d; };
+    struct A { sycl::int4 q0, q1; float d; };
     static W load(const Block* b, int) {
         W r;
         const sycl::int4 q = load16_a2(b->qs);
@@ -2113,10 +2129,52 @@ struct Wide32IQ4NL {
         r.d = (float) b->d;
         return r;
     }
+    static A act(const Q81Block* xb, int) {
+        return {ld_q8_16(xb, 0), ld_q8_16(xb, 1), (float) xb->ds[0]};
+    }
+    static float dot(const W& r, const A& a) {
+        return r.d * a.d * (float) dp4a4(r.hi, a.q1, dp4a4(r.lo, a.q0, 0));
+    }
     static float apply(const W& r, const Q81Block* xb) {
-        return r.d * (float) xb->ds[0] * (float) dp4a4(r.hi, ld_q8_16(xb, 1), dp4a4(r.lo, ld_q8_16(xb, 0), 0));
+        return dot(r, act(xb, 0));
     }
 };
+template <typename F, int NCOLS, int RPW>
+void native_mmvq_wide32_rpw_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                   float* __restrict__ y, int n_in, int n_out) {
+    auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int lane = int(item.get_local_id(2)), warp = int(item.get_local_id(1));
+    const int row0 = (int(item.get_group(2)) * WARPS + warp) * RPW;
+    if (row0 >= n_out) return;
+    constexpr int BPS = WARP / F::LPB;
+    const int blocks_per_row = n_in / 32;
+    const int l = lane % F::LPB, sub = lane / F::LPB;
+    const typename F::Block* wr[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) wr[r] = w + std::size_t(row0 + (row0 + r < n_out ? r : 0)) * blocks_per_row;
+    float acc[RPW][NCOLS] = {};
+    for (int kb = sub; kb < blocks_per_row; kb += BPS) {
+        typename F::W wv[RPW];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) wv[r] = F::load(wr[r] + kb, l);
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const typename F::A a = F::act(x + std::size_t(j) * blocks_per_row + kb, l);
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) acc[r][j] += F::dot(wv[r], a);
+        }
+    }
+    auto sg = item.get_sub_group();
+#pragma unroll
+    for (int r = 0; r < RPW; ++r)
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            float v = acc[r][j];
+#pragma unroll
+            for (int o = WARP / 2; o > 0; o >>= 1) v += sycl::permute_group_by_xor(sg, v, o);
+            if (lane == 0 && row0 + r < n_out) y[std::size_t(j) * n_out + row0 + r] = v;
+        }
+}
 template <typename F, int NCOLS>
 void native_mmvq_wide32_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
                                float* __restrict__ y, int n_in, int n_out) {
@@ -2147,6 +2205,23 @@ template <typename F, int NCOLS>
 void launch_wide32(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, dpct::queue_ptr s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    if constexpr (strata::core::kCompiledGeometry.n_embd != 2560 && std::is_same_v<F, Wide32Q8>) {
+        int rpw = std::getenv("STRATA_MMVQ_WIDE_K_RPW") != nullptr ? wide_k_rpw() : 1;
+        static const bool shape_reuse = strata::bm_default_on("STRATA_MMVQ_SHAPE_RPW", s->get_device());
+        if (shape_reuse && std::getenv("STRATA_MMVQ_WIDE_K_RPW") == nullptr &&
+            strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage &&
+            NCOLS >= 2 && NCOLS <= 6 && n_out >= 1024) {
+            rpw = 2;
+        }
+#define STRATA_W32R(RP) if (rpw == RP) { \
+            const unsigned b = unsigned((std::size_t(n_out) + WARPS * RP - 1) / (WARPS * RP)); \
+            strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_wide32_rpw, F, dpct_kernel_scalar<NCOLS>, dpct_kernel_scalar<RP>>>( \
+                sycl::nd_range<3>(sycl::range(1, 1, b) * sycl::range(1, WARPS, WARP), sycl::range(1, WARPS, WARP)), \
+                [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { native_mmvq_wide32_rpw_kernel<F, NCOLS, RP>(w, x, y, n_in, n_out); }); \
+            return; }
+        STRATA_W32R(2) STRATA_W32R(4)
+#undef STRATA_W32R
+    }
     const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
     strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_wide32, F, dpct_kernel_scalar<NCOLS>>>(
         sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, WARPS, WARP), sycl::range(1, WARPS, WARP)),
