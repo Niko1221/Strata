@@ -934,7 +934,7 @@ int main(int argc, char** argv) {
                 done += n;
             }
             const double pf = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            if (eo.profile) eng.profile_report(true);
+            if (eo.profile) std::printf("prefill profile:\n%s", eng.profile_report(true).c_str());
             auto t1 = std::chrono::steady_clock::now();
             for (int g = 0; g < o.gen; ++g) {
                 out.push_back(cur);
