@@ -748,7 +748,17 @@ int cmd_run(const RunOpts& o_in) {
     {
         cudaSetDevice(o.device);
         size_t fr = 0, tot = 0;
-        cudaMemGetInfo(&fr, &tot);
+        {   // the first query of a process can fail (Windows iGPU: runtime not settled yet); planning with fr = 0 gave "card budget 0.0 GiB", a tier C plan and a crash (0xC0000005) in the h2d probe: retry, else stop with a message
+            cudaError_t qe = cudaMemGetInfo(&fr, &tot);
+            for (int attempt = 0; attempt < 5 && (qe != cudaSuccess || tot == 0 || fr == 0); ++attempt) {
+                (void)cudaGetLastError();
+                std::fprintf(stderr, "strata-ling32: cudaMemGetInfo failed (%s, total %zu bytes); retrying\n", cudaGetErrorString(qe), tot);
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                fr = tot = 0;
+                qe = cudaMemGetInfo(&fr, &tot);
+            }
+            if (qe != cudaSuccess || tot == 0 || fr == 0) { std::fprintf(stderr, "strata-ling32: the GPU reports no usable memory (cudaMemGetInfo: %s, free %zu of %zu bytes); not planning with 0 bytes\n", cudaGetErrorString(qe), fr, tot); return 1; }
+        }
         if (!o.vis.file.empty() && (o.vis.backend == "gpu" || (o.vis.backend == "auto" && vision_default_backend(tot)[0] == 'g')))
             fr = fr > (1600ull << 20) ? fr - (1600ull << 20) : 0;   // the GPU picture encoder (829 MiB of weights + the activations of one picture) is not the planner's to give to experts
         cudaDeviceProp prop;
@@ -841,15 +851,8 @@ int cmd_run(const RunOpts& o_in) {
             int min_card = kMtpAutoMinCardExperts;
             if (const char* ev = std::getenv("STRATA_L32_MTP_AUTO_MIN_CARD")) if (ev[0]) min_card = std::atoi(ev);   // test hook: the pool-size cut by hand (0: off; ling32_mtp_auto_regress)
             bool pays = mtp_auto_pays(tiered ? plan.mode : TierMode::A, integrated, h2d_gbps, &why, tiered ? plan.dyn_slots + plan.vram_ranks * 40 : -1, min_card);   // 40 routed layers
-            bool hip_uma_safety = false;
-#if defined(STRATA_USE_HIP)
-            // 0.2.25 SAFETY (HIP builds only): on a HIP unified-memory device (Strix Halo, gfx1151) some engine starts decoded a different greedy text with the MTP sidecar than without it (the warm-up "Say hello."
-            // ran 32 tokens instead of 12 in two of three app starts, with 2 of 912 drafts accepted); --mtp-auto therefore does not load the sidecar there until that is understood.  --mtp FILE still forces it.
-            if (pays && integrated) { pays = false; hip_uma_safety = true; }
-#endif
             if (tiered) std::printf("tier store: host-to-device link moved %.1f GB/s (pinned 256 MiB copies, median of 3)\n", h2d_gbps);
-            if (hip_uma_safety) std::printf("MTP sidecar (--mtp-auto): not loaded: unified-memory HIP (0.2.25 safety)\n");
-            else std::printf("MTP sidecar (--mtp-auto): %s: %s\n", pays ? "loaded" : "not loaded (--mtp FILE forces it)", why.c_str());
+            std::printf("MTP sidecar (--mtp-auto): %s: %s\n", pays ? "loaded" : "not loaded (--mtp FILE forces it)", why.c_str());
             if (!pays) {
                 o.mtp_file.clear();
                 o.spec_mtp = false;

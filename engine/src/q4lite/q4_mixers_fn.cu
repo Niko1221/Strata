@@ -127,8 +127,8 @@ public:
         if (N < 1 || N > maxn_) { err = "gdn: N out of range"; return false; }
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
-        L::gemv_sk(W.qkv.p, W.qkv.code, c.conv_dim(), D_, xr, false, N, pj_qkv_, c.conv_dim(), false, s);
-        L::gemv_sk(W.z.p, W.z.code, c.val_dim(), D_, xr, false, N, pj_z_, c.val_dim(), false, s);
+        gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
+        gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
         L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
         L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s);
         if (verify_mode_ && N <= kGdnVerifyMax) {
@@ -141,7 +141,7 @@ public:
             pos_[il] = pos0 + N;
         }
         L::fwht128(pj_y_, pj_r_, N, c.val_dim(), s);   // out_proj is stored in the FWHT-128 domain on K
-        L::gemv_sk(W.out.p, W.out.code, D_, c.val_dim(), pj_r_, false, N, y, D_, false, s);
+        gemv_dense(W.out, pj_r_, N, y, D_, s);
         return true;
     }
 
@@ -154,17 +154,22 @@ public:
         if (N < 1 || N > maxn_) { err = "attn: N out of range"; return false; }
         const AttnLayer& W = m_->layers[il].attn;
         const Q4Cfg& c = m_->cfg;
-        L::gemv_sk(W.q.p, W.q.code, 2 * c.q_dim(), D_, xr, false, N, pj_q_, 2 * c.q_dim(), false, s);
-        L::gemv_sk(W.k.p, W.k.code, c.kv_dim(), D_, xr, false, N, pj_k_, c.kv_dim(), false, s);
-        L::gemv_sk(W.v.p, W.v.code, c.kv_dim(), D_, xr, false, N, pj_v_, c.kv_dim(), false, s);
-        L::gemv_sk(W.ix_qk.p, W.ix_qk.code, as_.ix_width(), D_, xr, false, N, pj_ix_, as_.ix_width(), false, s);
+        gemv_dense(W.q, xr, N, pj_q_, 2 * c.q_dim(), s);
+        gemv_dense(W.k, xr, N, pj_k_, c.kv_dim(), s);
+        gemv_dense(W.v, xr, N, pj_v_, c.kv_dim(), s);
+        gemv_dense(W.ix_qk, xr, N, pj_ix_, as_.ix_width(), s);
         const bool vm = verify_mode_ && N <= kAttnVerifyMax;
         if (verify_mode_ && !vm) { err = "attn: a verify window holds at most 16 tokens"; return false; }
         if (!attn_run(as_, a.w, a.st, asc_, pj_q_, pj_k_, pj_v_, pj_ix_, N, pos0, pj_o_, s, err, opt_, vm ? &a.vb : nullptr)) return false;
         if (vm) { a.pending = true; pending_n_[il] = N; } else pos_[il] = pos0 + N;
         L::fwht128(pj_o_, pj_r_, N, c.q_dim(), s);
-        L::gemv_sk(W.o.p, W.o.code, D_, c.q_dim(), pj_r_, false, N, y, D_, false, s);
+        gemv_dense(W.o, pj_r_, N, y, D_, s);
         return true;
+    }
+
+    void sync_gdn_pos(int pos) override {
+        for (size_t il = 0; il < gdn_.size(); ++il)
+            if (gdn_[il].st.S) { pos_[il] = pos; gdn_[il].pending = false; }
     }
 
     void checkpoint() override { verify_mode_ = true; }

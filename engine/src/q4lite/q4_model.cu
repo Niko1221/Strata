@@ -12,7 +12,7 @@ namespace {
 constexpr size_t kAlign = 256;
 constexpr size_t kStage = 64ull << 20;
 inline size_t align_up(size_t n, size_t a = kAlign) { return (n + a - 1) / a * a; }
-std::string cuda_err(cudaError_t e, const char* what) { return std::string(what) + ": " + cudaGetErrorString(e); }
+std::string cuda_err(cudaError_t e, const std::string& what) { return what + ": " + cudaGetErrorString(e); }
 }  // namespace
 
 struct LoaderImpl {
@@ -263,7 +263,45 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     return true;
 }
 
+bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
+    std::vector<DevMat*> mats;
+    auto add = [&](DevMat& m) { if (m.p && m.code == 8 && m.cols % 64 == 0) mats.push_back(&m); };
+    add(head);
+    add(mixer.down); add(mixer.up);
+    for (Layer& L : layers) {
+        add(L.hc_attn.down); add(L.hc_attn.up); add(L.hc_attn.inject);
+        add(L.hc_mlp.down); add(L.hc_mlp.up); add(L.hc_mlp.inject);
+        add(L.gdn.out);
+        add(L.attn.q); add(L.attn.k); add(L.attn.v); add(L.attn.o); add(L.attn.ix_qk);
+        add(L.moe.sh_down);
+        add(L.ple.key); add(L.ple.value);
+    }
+    uint64_t need = 0;
+    for (DevMat* m : mats) need += static_cast<uint64_t>(m->rows) * m->cols + static_cast<uint64_t>(m->rows) * (m->cols / 64) * 4;
+    size_t freeb = 0, totalb = 0;
+    cudaMemGetInfo(&freeb, &totalb);
+    if (need + keep_free > freeb) return true;   // not enough room: the plain S8_K GEMV stays
+    for (DevMat* m : mats) {
+        const size_t qb = static_cast<size_t>(m->rows) * m->cols, eb = static_cast<size_t>(m->rows) * (m->cols / 64) * 4;
+        void* buf = nullptr;
+        cudaError_t e = cudaMalloc(&buf, qb + eb);
+        if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (packed S8_K)"); return false; }
+        packed_bufs_.push_back(buf);
+        int8_t* q = static_cast<int8_t*>(buf);
+        float* ep = reinterpret_cast<float*>(static_cast<uint8_t*>(buf) + qb);
+        ling32::gpu::repack_s8(m->p, m->rows, m->cols, q, ep, 0);
+        m->qp = q;
+        m->ep = ep;
+        packed_bytes += qb + eb;
+    }
+    cudaDeviceSynchronize();
+    return true;
+}
+
 void GpuModel::release() {
+    for (void* p : packed_bufs_) cudaFree(p);
+    packed_bufs_.clear();
+    packed_bytes = 0;
     if (arena_) cudaFree(arena_);
     if (sec4_) cudaFree(sec4_);
     if (d_experts) cudaFree(d_experts);

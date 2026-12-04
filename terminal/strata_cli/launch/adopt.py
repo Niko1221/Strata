@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 SHARD = re.compile(r"^(?P<stem>.+)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$")
-FAMILIES = ("qwen", "swift", "coder", "gyro", "unsloth", "inkling-2-mini", "hy4-flash", "ling-3.2-air")      # the catalog offers Gyro-S / Gyro-M on an Arc card too (round 8, N11); Unsloth's sets since round 0214; Inkling-2-Mini & Hy4-Flash local .strata/.gguf/.safetensors since 0.2.20
+FAMILIES = ("qwen", "swift", "coder", "gyro", "unsloth", "inkling-2-mini", "hy4-flash", "ling-3.2-air", "qwen4-35b-a3b")      # the catalog offers Gyro-S / Gyro-M on an Arc card too (round 8, N11); Unsloth's sets since round 0214; Inkling-2-Mini & Hy4-Flash local .strata/.gguf/.safetensors since 0.2.20
 _INKLING_AUX = re.compile(r"^(?:mmproj|dspark|imatrix|mtp[-_]).*\.gguf$", re.I)
 UNSUPPORTED = ("no nvidia gpu found", "no amd gpu", "nvidia gpu", "not supported", "cannot be used")
 
@@ -123,6 +123,13 @@ def model_files(folder: Path, family: str, family_def: dict | None = None) -> li
             return [target]
         stratas = [p for p in sorted(target.glob("*.strata")) if p.is_file() and "vision" not in p.name.lower()]
         return stratas[:1] if len(stratas) == 1 else []
+    if family == "qwen4-35b-a3b":                            # Qwen4-35B-A3B: the one build's .strata (the sidecar and the Vision shard are not models)
+        from strata_control import qwen4_family
+        target = Path(folder)
+        if target.is_file() and target.suffix.lower() == ".strata":
+            return [target]
+        stratas = [p for p in sorted(target.glob("*.strata")) if p.is_file() and p.name in qwen4_family.MODEL_FILES.values()]
+        return stratas[:1] if len(stratas) == 1 else []
     if family == "hy4-flash":
         target = Path(folder)
         if target.is_file() and target.suffix.lower() == ".strata":
@@ -137,7 +144,7 @@ def model_files(folder: Path, family: str, family_def: dict | None = None) -> li
 
 def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path, context: int, kv: str | None, model_name: str, family_def: dict,
          log: Path, backend: str | None, vram_gb: float = 0.0, notes: list | None = None, pack_name: str | None = None,
-         drafting: str | None = None, platform: str | None = None, ram_gb: float = 0.0, pin_half: bool | None = None) -> tuple[dict | None, list[str]]:
+         drafting: str | None = None, platform: str | None = None, ram_gb: float = 0.0, pin_half: bool | None = None, ple: str | None = None, loop: str | None = None) -> tuple[dict | None, list[str]]:
     """(config, problems): the config to write, or None with plain-words problems (what is missing). `pack_name`: the pack folder under
     packs/ (default the model's name in lower case; Gyro's is its tag, gyro-gyro-s)."""
     problems: list[str] = []
@@ -267,6 +274,85 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         cfg = {"exe": f"component:{ling32_family.COMPONENT}", "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
                "model_name": model_name, "arch": ling32_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
                "drafting": "off", "thinking": ling32_family.DEFAULT_THINKING}
+        if backend:
+            cfg["backend"] = backend
+        return cfg, []
+    if family == "qwen4-35b-a3b" and model == "UD-Q4_K_XL":      # the fourth build: Unsloth's GGUF, prepared by setup (trunk40.gguf next to the shards, then the MTP rt folder)
+        from strata_control import qwen4_family
+        folder = Path(model_dir)
+        trunk = folder / qwen4_family.GGUF_TRUNK_VIEW
+        shard2 = folder / qwen4_family.GGUF_FILES["shard2"][0]
+        tag = (pack_name or (qwen4_family.TAG + model)).lower()
+        tokenizer = Path(data_dir) / "packs" / tag / "tokenizer"
+        if not trunk.is_file():
+            problems.append(f"{qwen4_family.GGUF_TRUNK_VIEW} (the prepared view of the model) is not in {folder}: setup writes it from the two Unsloth files")
+        if not shard2.is_file():
+            problems.append(f"{shard2.name} (it holds the PLE table) is not in {folder}")
+        if not any((tokenizer / n).is_file() for n in ("vocab.json", "tokenizer.json", "tiktoken.model")):
+            problems.append(f"the tokenizer {tokenizer} is missing")
+        if problems:
+            return None, problems
+        places = [folder, Path(data_dir) / "models" / qwen4_family.FAMILY]
+        mmproj = next((p for p in (d / qwen4_family.GGUF_FILES["mmproj"][0] for d in places) if p.is_file()), None)
+        mtp_rt = next((p for p in (d / qwen4_family.GGUF_MTP_RT for d in places) if p.exists()), None)
+        pack = Path(data_dir) / 'packs' / tag
+        profile = folder / qwen4_family.GGUF_PROFILE_FILE
+        if not profile.is_file():
+            try:
+                qwen4_family.write_uniform_profile(profile)
+            except OSError:
+                profile = None
+        # pictures need the strata-vision program of the engine package, which only setup places in the config (its "vision" section): a re-adopted config starts without them
+        args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack if pack.is_dir() else None, profile=profile, mtp_rt=None, vision=None, ctx=context)
+        cfg = {"exe": f"component:{qwen4_family.COMPONENT}", "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
+               "model_name": model_name, "arch": qwen4_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
+               "drafting": "off", qwen4_family.EFFORT_CONFIG_KEY: qwen4_family.DEFAULT_EFFORT, "thinking": "off" if qwen4_family.DEFAULT_EFFORT == "off" else "on"}
+        if mtp_rt is not None:                               # the sidecar's rt folder is a config key like the other builds' (serve adds `--mtp <rt> --spec 4` at the start)
+            cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_rt)
+            cfg[qwen4_family.MTP_MODE_KEY] = qwen4_family.DEFAULT_MTP_MODE
+        loop_path = qwen4_family.find_file(qwen4_family.LOOP_FILE, trunk, places) if loop == "on" else None
+        if loop_path is not None:
+            cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
+        if backend:
+            cfg["backend"] = backend
+        return cfg, []
+    if family == "qwen4-35b-a3b":
+        from strata_control import qwen4_family, qwen4_fit
+        shards = model_files(model_dir, family, family_def)
+        if not shards:
+            cand = Path(model_dir) / qwen4_family.MODEL_FILES.get(model, "")
+            if model in qwen4_family.MODEL_FILES and cand.is_file():
+                shards = [cand]
+        if not shards:
+            return None, [f"the Qwen4-35B-A3B .strata file ({qwen4_family.MODEL_FILES.get(model, 'Qwen4-35B-A3B-<build>.strata')}) is not in {model_dir}"]
+        native = shards[0]
+        build = qwen4_family.build_of_file(native) or (model if model in qwen4_family.MODEL_FILES else qwen4_family.DEFAULT_BUILD)
+        folder = native.parent
+        tag = (pack_name or (qwen4_family.TAG + build)).lower()
+        tokenizer = Path(data_dir) / "packs" / tag / "tokenizer"
+        if not any((tokenizer / n).is_file() for n in ("vocab.json", "tokenizer.json", "tiktoken.model")):
+            problems.append(f"the tokenizer {tokenizer} is missing")
+        places = [folder, Path(data_dir) / "models" / qwen4_family.FAMILY]
+        ple_kind = "Q8" if str(ple or "").upper() == "Q8" else "Q4"
+        ple_path = next((p for p in (qwen4_family.find_file(qwen4_family.PLE_FILES[k], native, places) for k in ((ple_kind, "Q4") if ple_kind == "Q8" else ("Q4", "Q8"))) if p is not None), None)
+        if ple_path is None:
+            problems.append(f"the PLE table ({qwen4_family.PLE_FILES['Q4']}) is not beside the model in {folder}")
+        if problems:
+            return None, problems
+        vision_path = qwen4_family.find_file(qwen4_family.VISION_FILE, native, places)
+        loop_path = qwen4_family.find_file(qwen4_family.LOOP_FILE, native, places) if loop == "on" else None          # Loop is off unless asked: its file is only looked for when it is on
+        if loop == "on" and loop_path is None and notes is not None:
+            notes.append(f"No {qwen4_family.LOOP_FILE} beside the model: it starts without Loop. `strata launch --loop on` downloads it for a model Strata installed.")
+        args = qwen4_family.engine_args(native, ple=ple_path, vision=vision_path, ctx=context)               # the sidecar and the Loop file are config keys (serve makes their flags at the start)
+        cfg = {"exe": f"component:{qwen4_family.COMPONENT}", "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
+               "model_name": model_name, "arch": qwen4_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
+               "drafting": "off", qwen4_family.EFFORT_CONFIG_KEY: qwen4_family.DEFAULT_EFFORT, "thinking": "off" if qwen4_family.DEFAULT_EFFORT == "off" else "on"}
+        mtp_path = qwen4_family.find_mtp(native, places)
+        if mtp_path is not None:                             # the sidecar is a config key (serve makes the engine flags from it at the start, so Auto / On / Off decide)
+            cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_path)
+            cfg[qwen4_family.MTP_MODE_KEY] = qwen4_family.DEFAULT_MTP_MODE
+        if loop_path is not None:
+            cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
         if backend:
             cfg["backend"] = backend
         return cfg, []

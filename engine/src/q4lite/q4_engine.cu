@@ -3,6 +3,8 @@
 
 #include "q4_glue.hpp"
 #include "q4_mixers.hpp"
+#include "q4_hc.hpp"
+#include "q4_moe.hpp"
 #include "ling32_kernels.hpp"
 #include "strata/kernels/ngram.hpp"
 
@@ -10,6 +12,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 
 namespace strata::q4lite {
 
@@ -26,18 +29,34 @@ bool dalloc(T** p, size_t n, const char* what, std::string& err) {
     return cu_ok(cudaMalloc(reinterpret_cast<void**>(p), n * sizeof(T)), what, err);
 }
 
-// the routed-expert math of one layer: the single place that knows which kernels run them (KEXP swaps this for the S1.5 / S2_E8P capable ones)
-void moe_routed(const GpuModel& m, int il, int N, const int* d_idx, const float* d_xr, float* d_gu, float* d_act, float* d_ye, cudaStream_t s) {
+// the routed-expert math of one layer (KEXP's kernels: per-expert codes 1..8; xr is the FWHT-128 rotated input)
+struct MoeScratch {
+    gpu::GroupWork gw;
+    int* ctr = nullptr;
+};
+void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, int N, const int* d_idx, const float* d_xr, float* d_gu, float* d_act, float* d_ye, cudaStream_t s) {
     const Q4Cfg& c = m.cfg;
     const int lb = il * c.n_exp;
-    L::moe_gu(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_xr, false, d_gu, s, m.d_slab_ptrs);
-    L::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, m.d_slab_ptrs);
-    L::moe_dn(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_act, false, d_ye, s, m.d_slab_ptrs);
+    const int P = N * c.top_k;
+    static const bool use_fused = std::getenv("STRATA_Q4_FUSED") != nullptr;   // the three-kernel chain is faster at N = 1 (KEXP: 33-43 us vs 52-58 us)
+    if (use_fused && N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
+        gpu::moe_experts_fused(m.d_sec4, m.d_experts, lb, d_idx, c.top_k, c.D, c.I_moe, d_xr, 0.0f, false, d_gu, d_ye, ms.ctr, m.d_slab_ptrs, s);
+    } else if (grouped_min_n > 0 && N >= grouped_min_n && ms.gw.perm) {
+        gpu::grouped_route(ms.gw, d_idx, P, s);
+        gpu::grouped_gu(ms.gw, m.d_sec4, m.d_experts, lb, m.d_slab_ptrs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, s);
+        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, m.d_slab_ptrs);
+        gpu::grouped_dn(ms.gw, m.d_sec4, m.d_experts, lb, m.d_slab_ptrs, P, c.top_k, c.D, c.I_moe, d_act, d_ye, s);
+    } else {
+        gpu::moe_gu(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_xr, false, d_gu, s, m.d_slab_ptrs);
+        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, m.d_slab_ptrs);
+        gpu::moe_dn(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_act, false, d_ye, s, m.d_slab_ptrs);
+    }
 }
 }  // namespace
 
 struct Q4Engine::Impl {
-    cudaStream_t s = nullptr;
+    cudaStream_t s = nullptr, s2 = nullptr;   // s2: the shared expert runs beside the router and the routed experts
+    cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
     std::unique_ptr<Mixers> mix;
     strata::kernels::PleTable* ple = nullptr;
     PleHash hash;
@@ -51,6 +70,9 @@ struct Q4Engine::Impl {
     float *ple_emb = nullptr, *ple_key = nullptr, *ple_kn = nullptr, *ple_qn = nullptr, *ple_val = nullptr, *ple_gv = nullptr, *ple_gvn = nullptr, *ple_hist = nullptr, *ple_tmp = nullptr;
     float *lg = nullptr, *xlast = nullptr;
     float *rot = nullptr, *trot = nullptr, *shr = nullptr, *ple_embr = nullptr;   // FWHT-128 domain copies (all dense S_K weights live in that domain)
+    MoeScratch moe;
+    bool graphs = true, graph_ready = false, gdn_pos_dirty = false, has_ple = false;
+    std::vector<cudaGraphExec_t> gexec;   // decode graphs: one per segment between two eager points
     std::vector<float> ple_host;
     std::vector<uint32_t> ple_rows;
     int V = 0;
@@ -70,6 +92,9 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     I.V = c.V;
     I.ple = ple;
     if (!cu_ok(cudaStreamCreateWithFlags(&I.s, cudaStreamNonBlocking), "stream", err)) return false;
+    if (!cu_ok(cudaStreamCreateWithFlags(&I.s2, cudaStreamNonBlocking), "stream 2", err) || !cu_ok(cudaEventCreateWithFlags(&I.ev_fork, cudaEventDisableTiming), "event", err) ||
+        !cu_ok(cudaEventCreateWithFlags(&I.ev_join, cudaEventDisableTiming), "event", err))
+        return false;
     const size_t M = opt.max_tokens, D = c.D, HD = c.hcD();
     bool ok = dalloc(&I.d_ids, M, "ids", err) && dalloc(&I.h, M * HD, "h", err) && dalloc(&I.hn, M * HD, "hn", err) && dalloc(&I.u, M * HD, "u", err) &&
               dalloc(&I.x, M * D, "x", err) && dalloc(&I.y, M * D, "y", err) && dalloc(&I.t, M * c.hc_rank, "t", err) && dalloc(&I.raw, M * c.hc, "raw", err) &&
@@ -81,6 +106,8 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     if (!ok) return false;
     bool has_ple = false;
     for (const Layer& l : model.layers) has_ple = has_ple || l.ple.present;
+    I.has_ple = has_ple;
+    I.graphs = std::getenv("STRATA_Q4_GRAPH") == nullptr || std::getenv("STRATA_Q4_GRAPH")[0] != '0';
     if (has_ple) {
         const size_t pe = static_cast<size_t>(c.ple_dim);
         ok = dalloc(&I.ple_emb, M * pe, "ple_emb", err) && dalloc(&I.ple_embr, M * pe, "ple_embr", err) && dalloc(&I.ple_key, M * HD, "ple_key", err) && dalloc(&I.ple_kn, M * HD, "ple_kn", err) && dalloc(&I.ple_qn, M * HD, "ple_qn", err) &&
@@ -91,6 +118,10 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         I.ple_rows.resize(M * c.ngram_heads * (c.ngram - 1));
         I.hash.init(c.ngram, c.ngram_heads, c.ngram_vocab_base, c.V, c.ngram_seed, 0, c.eos_id);
     }
+    if (!gpu::moe_init(opt.device)) { err = "moe_init failed"; return false; }
+    if (!dalloc(&I.moe.ctr, 32, "moe ctr", err)) return false;
+    cudaMemset(I.moe.ctr, 0, 32 * sizeof(int));
+    if (!gpu::grouped_alloc(I.moe.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed"; return false; }
     I.mix = make_mixers();
     if (!I.mix || !I.mix->init(model, opt, err)) {
         if (err.empty()) err = "the token mixers failed to initialise";
@@ -103,13 +134,21 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
 void Q4Engine::destroy() {
     if (!p_) return;
     Impl& I = *p_;
+    for (cudaGraphExec_t g : I.gexec) if (g) cudaGraphExecDestroy(g);
+    I.gexec.clear();
+    I.graph_ready = false;
     if (I.mix) { I.mix->destroy(); I.mix.reset(); }
+    gpu::grouped_free(I.moe.gw);
+    if (I.moe.ctr) { cudaFree(I.moe.ctr); I.moe.ctr = nullptr; }
     float** fp[] = {&I.h, &I.hn, &I.u, &I.x, &I.y, &I.t, &I.raw, &I.xr, &I.rlog, &I.rw, &I.sh_a, &I.sh_y, &I.sg, &I.gu, &I.act, &I.ye, &I.ple_emb, &I.ple_key, &I.ple_kn, &I.ple_qn, &I.ple_val,
                     &I.ple_gv, &I.ple_gvn, &I.ple_hist, &I.ple_tmp, &I.lg, &I.xlast, &I.rot, &I.trot, &I.shr, &I.ple_embr};
     for (float** p : fp) if (*p) { cudaFree(*p); *p = nullptr; }
     if (I.d_ids) { cudaFree(I.d_ids); I.d_ids = nullptr; }
     if (I.ridx) { cudaFree(I.ridx); I.ridx = nullptr; }
     if (I.s) { cudaStreamDestroy(I.s); I.s = nullptr; }
+    if (I.s2) { cudaStreamDestroy(I.s2); I.s2 = nullptr; }
+    if (I.ev_fork) { cudaEventDestroy(I.ev_fork); I.ev_fork = nullptr; }
+    if (I.ev_join) { cudaEventDestroy(I.ev_join); I.ev_join = nullptr; }
     m_ = nullptr;
 }
 
@@ -121,6 +160,21 @@ void Q4Engine::reset() {
     if (I.ple_hist) cudaMemsetAsync(I.ple_hist, 0, sizeof(float) * m_->cfg.hcD() * (m_->cfg.ple_conv_k - 1) * m_->cfg.ngram, I.s);
     if (I.mix) I.mix->reset();
     cudaStreamSynchronize(I.s);
+}
+
+std::string Q4Engine::profile_report(bool reset) {
+    std::string r;
+    double tot = 0;
+    for (auto& kv : prof_ms_) tot += kv.second;
+    char b[160];
+    for (auto& kv : prof_ms_) {
+        std::snprintf(b, sizeof b, "  %-18s %8.3f ms/call  %5.1f %%\n", kv.first.c_str(), kv.second / std::max(1, prof_calls_), tot > 0 ? 100.0 * kv.second / tot : 0.0);
+        r += b;
+    }
+    std::snprintf(b, sizeof b, "  total %.3f ms/call over %d calls\n", tot / std::max(1, prof_calls_), prof_calls_);
+    r += b;
+    if (reset) { prof_ms_.clear(); prof_calls_ = 0; }
+    return r;
 }
 
 bool Q4Engine::last_streams(std::vector<float>& out, int rows, std::string& err) {
@@ -146,102 +200,228 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         cudaMemcpy(v.data(), d, v.size() * sizeof(float), cudaMemcpyDeviceToHost);
         cap_["L" + std::to_string(il) + "." + tag] = std::move(v);
     };
-    if (!cu_ok(cudaMemcpyAsync(I.d_ids, ids, N * sizeof(int), cudaMemcpyHostToDevice, s), "ids H2D", err)) return false;
-    // embedding -> the 4 branches
+    auto tprev = std::chrono::steady_clock::now();
+    auto sec = [&](const char* name) {
+        if (!opt.profile) return;
+        cudaStreamSynchronize(s);
+        const auto t = std::chrono::steady_clock::now();
+        prof_ms_[name] += std::chrono::duration<double, std::milli>(t - tprev).count();
+        tprev = std::chrono::steady_clock::now();
+    };
+    ++prof_calls_;
     if (!m_->embed.p) { err = "embed_tokens is not on the device (embed_on_host is not wired yet)"; return false; }
-    L::embed_s8k(m_->embed.p, D, I.d_ids, N, I.x, s);
-    L::fwht128(I.x, I.xr, N, D, s);   // the embedding rows are stored in the FWHT-128 domain
-    gpu::hc_repeat(I.xr, N, c.hc, D, I.h, s);
-    capture(-1, "embed", I.x, D);
+    if (!cu_ok(cudaMemcpyAsync(I.d_ids, ids, N * sizeof(int), cudaMemcpyHostToDevice, s), "ids H2D", err)) return false;
 
-    for (int il = 0; il < c.n_layers; ++il) {
+    // ---- the pieces of a forward pass: every one is plain kernel launches (no host work, no sync), so a run of them can be captured into a CUDA graph
+    auto f_embed = [&](cudaStream_t st) {
+        L::embed_s8k(m_->embed.p, D, I.d_ids, N, I.x, st);
+        L::fwht128(I.x, I.xr, N, D, st);   // the embedding rows are stored in the FWHT-128 domain
+        gpu::hc_repeat(I.xr, N, c.hc, D, I.h, st);
+    };
+    // hyper-connection read: h -> x (the mixed input of the sub-layer) and raw (the inject weights); optionally xr = fwht128(x)
+    static const bool no_fuse = std::getenv("STRATA_Q4_NOFUSE") != nullptr;
+    auto f_hc_read = [&](const HcWeights& hw, bool want_xr, cudaStream_t st) {
+        if (!no_fuse && N == 1 && hw.down.qp && hw.up.qp && (!hw.inject.p || hw.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD)) {
+            gpu::hc_read_fused(I.h, hw.norm, hw.down.qp, hw.down.ep, hw.up.qp, hw.up.ep, hw.inject.p ? hw.inject.qp : nullptr, hw.inject.p ? hw.inject.ep : nullptr, c.hc, D, c.hc_rank, c.eps, I.hn,
+                               I.rot, I.t, I.raw, I.x, st);
+        } else {
+            gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, st);
+            L::fwht128(I.hn, I.rot, N, HD, st);
+            gemv_dense(hw.down, I.rot, N, I.t, c.hc_rank, st);
+            gpu::hc_down_act(I.t, N, c.hc_rank, c.hc, st);
+            L::fwht128(I.t, I.trot, N, c.hc_rank, st);
+            gemv_dense(hw.up, I.trot, N, I.u, HD, st);
+            gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, st);
+            if (hw.inject.p) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
+        }
+        if (want_xr) L::fwht128(I.x, I.xr, N, D, st);
+    };
+    auto f_inject = [&](cudaStream_t st) { gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, st); };
+    auto f_moe = [&](int il, cudaStream_t st) {
+        const MoeLayer& e = m_->layers[il].moe;
+        L::fwht128(I.x, I.xr, N, D, st);   // x in the FWHT-128 domain: the shared expert's dense weights and the routed experts read it
+        // the shared expert on a second stream (fork / join with events: also inside a captured graph) beside the router and the routed experts
+        const bool two = !opt.profile && I.s2 && !std::getenv("STRATA_Q4_ONE_STREAM");
+        cudaStream_t s2 = two ? I.s2 : st;
+        if (two) { cudaEventRecord(I.ev_fork, st); cudaStreamWaitEvent(s2, I.ev_fork, 0); }
+        L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
+        L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
+        gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
+        L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s2);   // BF16 tensors are plain (unrotated x)
+        if (two) cudaEventRecord(I.ev_join, s2);
+        L::gemv_f32(e.gate, c.n_exp, D, I.x, N, I.rlog, st);
+        gpu::route_topk(I.rlog, N, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, st);
+        if (opt.profile) sec("router_shared");
+        moe_routed(*m_, I.moe, opt.moe_tc_min_n, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st);
+        if (opt.profile) sec("moe_routed");
+        if (two) cudaStreamWaitEvent(st, I.ev_join, 0);
+        gpu::moe_merge(I.ye, I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, st);
+    };
+    auto f_final = [&](cudaStream_t st) {
+        f_hc_read(m_->mixer, false, st);
+        if (n_logits > 0) {
+            const float* xl = I.x + static_cast<size_t>(N - n_logits) * D;
+            L::fwht128(xl, I.xlast, n_logits, D, st);
+            gemv_dense(m_->head, I.xlast, n_logits, I.lg, c.V, st);
+        }
+    };
+    // PLE: host hash + SSD gather + upload (eager), then kernels
+    auto e_ple_gather = [&](bool& ok) {
+        I.hash.rows(ids, N, I.ple_ctx, I.ple_rows.data());
+        if (!I.ple->gather_batch(I.ple_rows.data(), static_cast<size_t>(N), I.ple_host.data(), err)) { err = "PLE gather: " + err; ok = false; return; }
+        if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host.data(), static_cast<size_t>(N) * c.ple_dim * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) { ok = false; return; }
+    };
+    auto f_ple = [&](int il, cudaStream_t st) {
         const Layer& Ly = m_->layers[il];
-        if (opt.capture) capture(il, "h_in", I.h, HD);
-        // ---- PLE (adds the hashed n-gram embedding to every branch)
-        if (Ly.ple.present && I.ple) {
-            const int nh = c.ngram_heads * (c.ngram - 1);
-            I.hash.rows(ids, N, I.ple_ctx, I.ple_rows.data());
-            if (!I.ple->gather_batch(I.ple_rows.data(), static_cast<size_t>(N), I.ple_host.data(), err)) { err = "PLE gather: " + err; return false; }
-            (void)nh;
-            if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host.data(), static_cast<size_t>(N) * c.ple_dim * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) return false;
-            cudaStreamSynchronize(s);   // the host buffer is reused by the next layer / call
-            L::fwht128(I.ple_emb, I.ple_embr, N, c.ple_dim, s);
-            L::gemv_sk(Ly.ple.key.p, Ly.ple.key.code, Ly.ple.key.rows, Ly.ple.key.cols, I.ple_embr, false, N, I.ple_key, HD, false, s);
-            gpu::hc_norm(I.ple_key, Ly.ple.norm_key, N, c.hc, D, c.eps, I.ple_kn, s);
-            L::gemv_sk(Ly.ple.value.p, Ly.ple.value.code, Ly.ple.value.rows, Ly.ple.value.cols, I.ple_embr, false, N, I.ple_val, D, false, s);
-            gpu::hc_norm(I.h, Ly.ple.norm_query, N, c.hc, D, c.eps, I.ple_qn, s);
-            gpu::ple_gate(I.ple_kn, I.ple_qn, I.ple_val, N, c.hc, D, I.ple_gv, s);
-            gpu::hc_norm(I.ple_gv, Ly.ple.norm_conv, N, c.hc, D, c.eps, I.ple_gvn, s);
-            gpu::ple_conv_add(I.h, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.ple_hist, I.ple_tmp, N, HD, c.ple_conv_k, c.ngram, s);
-            capture(il, "after_ple", I.h, HD);
-        }
-        // ---- token mixer behind hc_attn
-        for (int sub = 0; sub < 2; ++sub) {
-            const HcWeights& hw = sub == 0 ? Ly.hc_attn : Ly.hc_mlp;
-            gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, s);
-            L::fwht128(I.hn, I.rot, N, HD, s);
-            L::gemv_sk(hw.down.p, hw.down.code, hw.down.rows, hw.down.cols, I.rot, false, N, I.t, c.hc_rank, false, s);
-            gpu::hc_down_act(I.t, N, c.hc_rank, c.hc, s);
-            L::fwht128(I.t, I.trot, N, c.hc_rank, s);
-            L::gemv_sk(hw.up.p, hw.up.code, hw.up.rows, hw.up.cols, I.trot, false, N, I.u, HD, false, s);
-            gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, s);
-            L::gemv_sk(hw.inject.p, hw.inject.code, hw.inject.rows, hw.inject.cols, I.rot, false, N, I.raw, c.hc, false, s);
-            capture(il, sub == 0 ? "attn_x" : "mlp_x", I.x, D);
-            if (sub == 0) {
-                L::fwht128(I.x, I.xr, N, D, s);
-                const bool okm = Ly.is_full ? I.mix->attn(il, I.x, I.xr, N, pos_, I.y, s, err) : I.mix->gdn(il, I.x, I.xr, N, pos_, I.y, s, err);
-                if (!okm) return false;
-                capture(il, "mixer_y", I.y, D);
-            } else {
-                const MoeLayer& e = Ly.moe;
-                L::gemv_f32(e.gate, c.n_exp, D, I.x, N, I.rlog, s);
-                gpu::route_topk(I.rlog, N, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, s);
-                // shared expert
-                L::fwht128(I.x, I.xr, N, D, s);   // x in the FWHT-128 domain: the shared expert's dense weights and the routed experts read it
-                L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s);
-                L::fwht128(I.sh_a, I.shr, N, c.I_shared, s);
-                L::gemv_sk(e.sh_down.p, e.sh_down.code, e.sh_down.rows, e.sh_down.cols, I.shr, false, N, I.sh_y, D, false, s);
-                L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s);   // BF16 tensors are plain (unrotated x)
-                moe_routed(*m_, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, s);
-                gpu::moe_merge(I.ye, I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, s);
-                if (opt.capture) {
-                    capture(il, "moe_y", I.y, D);
-                    cudaStreamSynchronize(s);
-                    std::vector<int> ri(static_cast<size_t>(N) * c.top_k);
-                    std::vector<float> rwv(ri.size());
-                    cudaMemcpy(ri.data(), I.ridx, ri.size() * sizeof(int), cudaMemcpyDeviceToHost);
-                    cudaMemcpy(rwv.data(), I.rw, rwv.size() * sizeof(float), cudaMemcpyDeviceToHost);
-                    std::vector<float> rf(ri.begin(), ri.end());
-                    cap_["L" + std::to_string(il) + ".route_idx"] = std::move(rf);
-                    cap_["L" + std::to_string(il) + ".route_w"] = std::move(rwv);
-                }
+        L::fwht128(I.ple_emb, I.ple_embr, N, c.ple_dim, st);
+        gemv_dense(Ly.ple.key, I.ple_embr, N, I.ple_key, HD, st);
+        gpu::hc_norm(I.ple_key, Ly.ple.norm_key, N, c.hc, D, c.eps, I.ple_kn, st);
+        gemv_dense(Ly.ple.value, I.ple_embr, N, I.ple_val, D, st);
+        gpu::hc_norm(I.h, Ly.ple.norm_query, N, c.hc, D, c.eps, I.ple_qn, st);
+        gpu::ple_gate(I.ple_kn, I.ple_qn, I.ple_val, N, c.hc, D, I.ple_gv, st);
+        gpu::hc_norm(I.ple_gv, Ly.ple.norm_conv, N, c.hc, D, c.eps, I.ple_gvn, st);
+        gpu::ple_conv_add(I.h, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.ple_hist, I.ple_tmp, N, HD, c.ple_conv_k, c.ngram, st);
+    };
+
+    if (I.ple && I.has_ple) {
+        bool pok = true;
+        e_ple_gather(pok);
+        if (!pok) return false;
+    }
+    const bool graphs = I.graphs && N == 1 && n_logits <= 1 && !opt.capture && !opt.profile;
+    if (graphs) {
+        // ---- decode with CUDA graphs: the GDN / MoE / hyper-connection work between two eager points (the PLE gather, an attention mixer) is one captured graph
+        if (I.gdn_pos_dirty || !I.graph_ready) { I.mix->sync_gdn_pos(pos_); I.gdn_pos_dirty = false; }
+        int seg = 0;
+        bool ok = true;
+        auto run_seg = [&](const std::function<bool(cudaStream_t)>& body) -> bool {
+            if (static_cast<int>(I.gexec.size()) <= seg) I.gexec.resize(seg + 1, nullptr);
+            if (!I.gexec[seg]) {
+                if (!cu_ok(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "graph begin", err)) return false;
+                const bool bok = body(s);
+                cudaGraph_t g = nullptr;
+                cudaError_t e = cudaStreamEndCapture(s, &g);
+                if (!bok || e != cudaSuccess) { if (g) cudaGraphDestroy(g); if (e != cudaSuccess) err = std::string("graph end: ") + cudaGetErrorString(e); return false; }
+                e = cudaGraphInstantiate(&I.gexec[seg], g, 0);
+                cudaGraphDestroy(g);
+                if (e != cudaSuccess) { err = std::string("graph instantiate: ") + cudaGetErrorString(e); return false; }
             }
-            gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, s);
-            capture(il, sub == 0 ? "h_attn" : "h_out", I.h, HD);
+            ++seg;
+            return cu_ok(cudaGraphLaunch(I.gexec[seg - 1], s), "graph launch", err);
+        };
+        // the sequence of segments is the same for every token: each begins where the previous eager point ended
+        bool first = true;   // the first segment starts with the embedding
+        auto seg_begin_layer = [&](int il) {};
+        (void)seg_begin_layer;
+        int il = 0;
+        bool carry_sub1 = false;   // layer il's attention mixer has just run eagerly: its inject and the mlp half come first in the next segment
+        while (il < c.n_layers && ok) {
+            const bool is_ple = m_->layers[il].ple.present && I.ple && !(il == 0 && false);
+            // one segment: [embed] [ple] ... layers ... up to (and including) the hc read of the next attention layer, or the end
+            const int il0 = il;
+            const bool carry = carry_sub1;
+            const bool first_here = first;
+            int stop_attn = -1;   // the attention layer that ends this segment
+            std::vector<int> layers_here;
+            for (int l = il; l < c.n_layers; ++l) {
+                layers_here.push_back(l);
+                if (m_->layers[l].is_full && !(l == il && carry)) { stop_attn = l; break; }
+                if (l + 1 < c.n_layers && m_->layers[l + 1].ple.present && I.ple) break;   // the next layer needs a PLE gather first
+            }
+            ok = run_seg([&](cudaStream_t st) -> bool {
+                if (first_here) f_embed(st);
+                if (is_ple) f_ple(il0, st);
+                for (size_t k = 0; k < layers_here.size(); ++k) {
+                    const int l = layers_here[k];
+                    const Layer& Ly = m_->layers[l];
+                    if (!(k == 0 && carry)) {
+                        f_hc_read(Ly.hc_attn, true, st);
+                        if (Ly.is_full) break;   // the segment ends before the attention mixer
+                        if (!I.mix->gdn(l, I.x, I.xr, N, pos_, I.y, st, err)) return false;
+                    }
+                    f_inject(st);
+                    f_hc_read(Ly.hc_mlp, false, st);
+                    f_moe(l, st);
+                    f_inject(st);
+                }
+                if (stop_attn < 0 && layers_here.back() + 1 == c.n_layers) f_final(st);
+                return true;
+            });
+            first = false;
+            if (!ok) return false;
+            if (stop_attn >= 0) {
+                // eager attention mixer (position-dependent host arguments), then the next segment carries on with its inject
+                if (!I.mix->attn(stop_attn, I.x, I.xr, N, pos_, I.y, s, err)) return false;
+                carry_sub1 = true;
+                il = stop_attn;
+            } else {
+                carry_sub1 = false;
+                il = layers_here.back() + 1;
+            }
         }
-    }
-    // ---- final hyper-connection mixer (no inject) and the head
-    {
-        const HcWeights& hw = m_->mixer;
-        gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, s);
-        L::fwht128(I.hn, I.rot, N, HD, s);
-        L::gemv_sk(hw.down.p, hw.down.code, hw.down.rows, hw.down.cols, I.rot, false, N, I.t, c.hc_rank, false, s);
-        gpu::hc_down_act(I.t, N, c.hc_rank, c.hc, s);
-        L::fwht128(I.t, I.trot, N, c.hc_rank, s);
-        L::gemv_sk(hw.up.p, hw.up.code, hw.up.rows, hw.up.cols, I.trot, false, N, I.u, HD, false, s);
-        gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, s);
-        capture(c.n_layers, "mixer_out", I.x, D);
-    }
-    if (n_logits > 0) {
-        const float* xl = I.x + static_cast<size_t>(N - n_logits) * D;
-        L::fwht128(xl, I.xlast, n_logits, D, s);
-        L::gemv_sk(m_->head.p, m_->head.code, m_->head.rows, m_->head.cols, I.xlast, false, n_logits, I.lg, c.V, false, s);
-        if (logits) {
+        if (!ok) return false;
+        if (n_logits > 0 && logits) {
             logits->resize(static_cast<size_t>(n_logits) * c.V);
             if (!cu_ok(cudaMemcpyAsync(logits->data(), I.lg, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H", err)) return false;
         }
+        if (!cu_ok(cudaStreamSynchronize(s), "forward", err)) return false;
+        I.graph_ready = true;
+        I.gdn_pos_dirty = true;
+        for (int i = 0; i < N; ++i) { I.ple_ctx[0] = I.ple_ctx[1]; I.ple_ctx[1] = ids[i]; }
+        pos_ += N;
+        last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return true;
+    }
+
+    // ---- generic path (prefill, verify batches, capture, profile)
+    if (I.gdn_pos_dirty) { I.mix->sync_gdn_pos(pos_); I.gdn_pos_dirty = false; }
+    f_embed(s);
+    capture(-1, "embed", I.x, D);
+    sec("embed");
+    for (int il = 0; il < c.n_layers; ++il) {
+        const Layer& Ly = m_->layers[il];
+        if (opt.capture) capture(il, "h_in", I.h, HD);
+        if (Ly.ple.present && I.ple) {
+            f_ple(il, s);
+            capture(il, "after_ple", I.h, HD);
+        }
+        sec("ple");
+        f_hc_read(Ly.hc_attn, true, s);
+        sec("hc_pre");
+        capture(il, "attn_x", I.x, D);
+        const bool okm = Ly.is_full ? I.mix->attn(il, I.x, I.xr, N, pos_, I.y, s, err) : I.mix->gdn(il, I.x, I.xr, N, pos_, I.y, s, err);
+        if (!okm) return false;
+        capture(il, "mixer_y", I.y, D);
+        sec(Ly.is_full ? "attn" : "gdn");
+        f_inject(s);
+        capture(il, "h_attn", I.h, HD);
+        f_hc_read(Ly.hc_mlp, false, s);
+        sec("hc_pre");
+        capture(il, "mlp_x", I.x, D);
+        f_moe(il, s);
+        if (opt.capture) {
+            capture(il, "moe_y", I.y, D);
+            cudaStreamSynchronize(s);
+            std::vector<int> ri(static_cast<size_t>(N) * c.top_k);
+            std::vector<float> rwv(ri.size());
+            cudaMemcpy(ri.data(), I.ridx, ri.size() * sizeof(int), cudaMemcpyDeviceToHost);
+            cudaMemcpy(rwv.data(), I.rw, rwv.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            std::vector<float> rf(ri.begin(), ri.end());
+            cap_["L" + std::to_string(il) + ".route_idx"] = std::move(rf);
+            cap_["L" + std::to_string(il) + ".route_w"] = std::move(rwv);
+        }
+        f_inject(s);
+        capture(il, "h_out", I.h, HD);
+    }
+    f_final(s);
+    capture(c.n_layers, "mixer_out", I.x, D);
+    sec("hc_final");
+    if (n_logits > 0 && logits) {
+        logits->resize(static_cast<size_t>(n_logits) * c.V);
+        if (!cu_ok(cudaMemcpyAsync(logits->data(), I.lg, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H", err)) return false;
     }
     if (!cu_ok(cudaStreamSynchronize(s), "forward", err)) return false;
+    sec("head_sync");
     // PLE context: the last ngram - 1 tokens of the sequence
     for (int i = 0; i < N; ++i) { I.ple_ctx[0] = I.ple_ctx[1]; I.ple_ctx[1] = ids[i]; }
     pos_ += N;
