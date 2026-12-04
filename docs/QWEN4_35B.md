@@ -239,17 +239,17 @@ decode a forced 600-token counting prompt (no early EOS); readers send a unique 
 
 | Writers + readers | Writer tok/s each | Reader prompt tok/s |
 | --- | ---: | ---: |
-| 8 + 0 | **52.1-54.1** (397 aggregate) | - |
+| 8 + 0 | **51.7-54.1** (407-412 aggregate steady; 317 on the first run after a restart) | - |
 | 7 + 1 | 34.2-37.0 | 3,166 |
 | 6 + 2 | 32.4-32.8 | 4,156 / 4,405 |
 | 5 + 3 | 34.0-34.4 | 4,210 / 4,446 / 5,188 |
 | 4 + 4 | 41.0-41.5 | 4,133-5,201 |
 
-The 8-writer run is the target: **52-54 tok/s per stream at 256K context**.  Readers cost the writers throughput
+The 8-writer run is the target: **52-54 tok/s per stream at 256K context** (407-412 tok/s aggregate; warm runs).  Readers cost the writers throughput
 (they share the cards), but with `STRATA_PIPED_CONCURRENT=1` no writer falls below ~32 tok/s.
 
 **Split balance.** `--layer-split 12,28` (16 layers on CUDA1, 12 on the head card CUDA2) measured 389.9 tok/s
-aggregate, 50.4-53.9 per stream - slightly *worse* than the automatic 12/26 split (397.0).  `--batch-mtp` is
+aggregate, 50.4-53.9 per stream - slightly *worse* than the automatic split's steady 407-412.  `--batch-mtp` is
 refused on a layer split ("the pipelined groups run no slot drafts") and measured 315.7.  Both stay off.
 
 **DFlash2.** The RadixArk/Qwen4-35B-A3B-Dflash2 checkpoint (395M, 5 GQA layers, taps [19,23,27,31,35], width 8)
