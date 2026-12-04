@@ -187,6 +187,12 @@ def _load_setup():
     return mod
 
 
+def _repo_of(url) -> str:
+    """The owner/repository part of a model download address (the host is not named here: only setup.py opens model hosts)."""
+    m = re.search(r"/([^/]+/[^/]+)/resolve/", str(url or ""))
+    return m.group(1) if m else ""
+
+
 def _pin(name, size, sha, family, model, role, optional=False, source="", group=""):
     return {"name": name, "size": int(size) if size else None, "sha": sha, "family": family, "model": model, "role": role, "optional": optional,
             "source": source, "group": group}
@@ -260,7 +266,7 @@ def build_sets(setup=None) -> list[dict]:
                 name = d["file"].format(q=q)
                 if name not in table:
                     continue
-                slots = [{"role": "model", "optional": False, "pins": [_pin(name, table[name][0], table[name][1], key, q, "model", False, "Hugging Face " + str(d.get("hf", "")).split("huggingface.co/")[-1].split("/resolve")[0])]}]
+                slots = [{"role": "model", "optional": False, "pins": [_pin(name, table[name][0], table[name][1], key, q, "model", False, "Hugging Face " + _repo_of(d.get("hf")))]}]
                 if d.get("mmproj") in table:
                     m = d["mmproj"]
                     slots.append({"role": "mmproj", "optional": True, "pins": [_pin(m, table[m][0], table[m][1], key, q, "mmproj", True, "Hugging Face")]})

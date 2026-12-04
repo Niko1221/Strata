@@ -340,7 +340,8 @@ def ensure_worker(owner_pid: int | None = None) -> bool:
         if not any(i["state"] == "queued" for i in data["items"]):
             return False
         cmd = worker_command(owner_pid)
-        env = {k: v for k, v in os.environ.items() if k != "STRATA_EXIT_WITH_PARENT"}      # this worker outlives the command that started it
+        from strata_control.childenv import quiet_crash_env
+        env = quiet_crash_env({k: v for k, v in os.environ.items() if k != "STRATA_EXIT_WITH_PARENT"})      # this worker outlives the command that started it
         env["PYTHONUNBUFFERED"] = "1"
         p = _detached(cmd, folder() / "worker.log", env)
         _worker_file().write_text(json.dumps({"pid": p.pid, "token": _token(p.pid), "started": time.time(), "owner_pid": owner_pid}), encoding="utf-8")
@@ -427,7 +428,8 @@ def run_item(item_id: str, *, child: Callable[[dict, Path], list] | None = None,
     spec_file = folder() / f"{item_id}.job.json"
     spec_file.write_text(json.dumps(spec), encoding="utf-8")
     cmd = (child or child_command)(item, spec_file)
-    env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+    from strata_control.childenv import quiet_crash_env
+    env = quiet_crash_env(dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8"))
     log = open(folder() / f"{item_id}.log", "ab")
     kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log, env=env, close_fds=True)
     if WIN:
