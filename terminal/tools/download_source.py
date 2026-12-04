@@ -1,11 +1,11 @@
 """Where a model file comes from when two sources hold the same pinned bytes: the "Download source" setting and the Automatic choice.
 
-Setting (owner 2026-12-04: ModelScope first for EU users, Hugging Face as the fallback, and the choice is the person's):
+Setting (owner 2026-12-04: only files pinned identical by SHA-256 may come from either host, and the choice is the person's):
 
 * ``auto`` (the default): at the start of a download of a file that both Hugging Face and ModelScope hold (Unsloth's Qwen4 GGUFs and the Qwen4
   draft layer: the files Strata pins by SHA-256, so a copy from either is checked against the same hash) the two are measured for a few seconds
-  and the faster one is used; the other is the fallback, and a download that crawls or breaks switches to it.  Never silent: the choice and its
-  reason are said.
+  and the faster one is used, wherever the PC is (Hugging Face from the US or Spain, ModelScope where it measures faster); the other is the
+  fallback, and a download that crawls or breaks switches to it.  Never silent: the choice and its reason are said.
 * ``huggingface`` / ``modelscope``: that source (ModelScope keeps Hugging Face as its fallback after an error; Hugging Face has none).
 
 Where it is kept: ``download-source.json`` in Strata's data home (``{"download_source": "auto"}``); the app's settings screen and
