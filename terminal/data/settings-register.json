@@ -14181,6 +14181,37 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HC_Q8_UP_STAGE",
+   "backends": ["cuda-hip"],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 4041,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "kernels/cuda",
+   "note": "Opt-in staged Q8 HC-up preparation on CUDA; validate parity and speed for the target workload.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HC_REQ8",
    "backends": [
     "cuda-hip"
