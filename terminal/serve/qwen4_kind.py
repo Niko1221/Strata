@@ -228,6 +228,9 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
                 out += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto")
             elif announce:
                 print(f"[strata] Qwen4-35B-A3B: the draft layer file {mtp} is not there, so the model starts without it", flush=True)
+    if qwen4_family.VRAM_RESERVE_FLAG not in out:                       # a Windows display card (WDDM): 1536 MB kept free, not the engine's 640 (the display driver pages otherwise); a value of the person's stays
+        device = out[out.index("--device") + 1] if "--device" in out[:-1] else None
+        out += qwen4_family.vram_reserve_args(cfg.get("backend"), device)
     return out
 
 

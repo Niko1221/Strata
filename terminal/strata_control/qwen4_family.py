@@ -525,6 +525,41 @@ def strata_kv_args(kv, build=None, backend=None) -> list[str]:
     return [STRATA_KV_FLAG, word if kv_ready(build or DEFAULT_BUILD, word) else kv_default(build or DEFAULT_BUILD)]
 
 
+#: The video memory (MB) strata-q4-lite keeps free on a Windows card that drives a display (WDDM).  The engine's own default is 640 MB: with another app using about 1.4 GB of video memory the
+#: display driver pages (ELASTIC's RTX 5070 run: prompt reading 3.5 s -> 29-44 s, decode halved once); 1536 was stable in every run and costs about 7% of decode on a clean card.  The engine's
+#: existing flag `--vram-reserve` (MB, q4_main.cpp), not the newer `-mib` spelling.  Linux, Mac, a TCC / headless card and an explicit `--vram-reserve` of the person keep the engine's default.
+WDDM_VRAM_RESERVE_MB = 1536
+VRAM_RESERVE_FLAG = "--vram-reserve"
+
+
+def wddm_card(device=None, *, windows: bool | None = None, models=None) -> bool:
+    """Is the NVIDIA card this start uses a Windows display card (nvidia-smi's driver model WDDM, as against TCC / MCDM headless)?  Only on Windows; False when nvidia-smi cannot say.  `device`: the engine's
+    --device index (None: the first card; with one card the answer is that card's).  `models`: the driver-model lines per card (default: asked once per 30 s through engine_component)."""
+    if not (os.name == "nt" if windows is None else windows):
+        return False
+    if models is None:
+        try:
+            from strata_control import engine_component
+            models = engine_component._smi_query("driver_model.current")
+        except Exception:                                     # noqa: BLE001 - not judged: the engine's default
+            return False
+    kinds = [str(m).strip().upper() for m in models or []]
+    if not kinds:
+        return False
+    try:
+        index = int(device) if device is not None else 0
+    except (TypeError, ValueError):
+        index = 0
+    return (kinds[index] if 0 <= index < len(kinds) else kinds[0]) == "WDDM"
+
+
+def vram_reserve_args(backend=None, device=None, *, windows: bool | None = None, models=None) -> list[str]:
+    """`["--vram-reserve", "1536"]` for a .strata build on a Windows display card (NVIDIA), else [] (the engine's default of 640 MB).  A Mac, Linux, a TCC / headless card and an AMD card are left alone."""
+    if str(backend or "cuda").strip().lower() != "cuda" or not wddm_card(device, windows=windows, models=models):
+        return []
+    return [VRAM_RESERVE_FLAG, str(WDDM_VRAM_RESERVE_MB)]
+
+
 def kv_word(word, build, backend=None) -> tuple[str, str | None]:
     """(format, note): the person's word when this build takes it, else the build's default with one plain note (None when there is nothing to say: no word, or a word that is fine)."""
     default = kv_default(build)
