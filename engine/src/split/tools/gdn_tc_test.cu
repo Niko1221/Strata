@@ -8,7 +8,6 @@
 #include "../src/kernels.cu"
 
 #include <cstdint>
-#include <limits>
 #include <random>
 
 namespace fnx { std::vector<Q8Twin>& q8_twins() { static std::vector<Q8Twin> v; return v; } }   // part 0 has it; nothing here registers a twin
@@ -27,10 +26,6 @@ struct Rng {
 double rel_diff(const std::vector<float>& r, const std::vector<float>& x, double& maxval) {
     double md = 0, mv = 0;
     for (size_t i = 0; i < r.size(); ++i) {
-        if (!std::isfinite(r[i]) || !std::isfinite(x[i])) {
-            maxval = std::numeric_limits<double>::quiet_NaN();
-            return std::numeric_limits<double>::infinity();
-        }
         md = std::max(md, (double) std::fabs(r[i] - x[i]));
         mv = std::max(mv, (double) std::fabs(r[i]));
     }
@@ -40,17 +35,6 @@ double rel_diff(const std::vector<float>& r, const std::vector<float>& x, double
 }  // namespace
 
 int main(int argc, char** argv) {
-#if FNX_SM75_COMPUTE
-    int count = 0;
-    const auto err = cudaGetDeviceCount(&count);
-    if (err == cudaErrorNoDevice || err == cudaErrorInsufficientDriver || (err == cudaSuccess && !count)) return 77;
-    CK(err);
-    constexpr const char* comparison = "row recurrence";
-    constexpr double tolerance = 2e-4;
-#else
-    constexpr const char* comparison = "tensor-core";
-    constexpr double tolerance = 2e-3;
-#endif
     int nk = 8, nv = 24;
     std::vector<int> cases = {33, 1000, 2048, 8192, 32768};
     if (argc >= 3) { nk = std::atoi(argv[1]); nv = std::atoi(argv[2]); }
@@ -100,17 +84,7 @@ int main(int argc, char** argv) {
                 k_gdn_ch_prep<<<dim3((C + GCH - 1) / GCH, nv), GCH_THREADS, 0, s>>>(d_xc, d_ab, d_dt, d_a, d_vmap, nk, nv, C, d_chw);
                 k_gdn_ch_rec<<<nv * GCH_REC_BLOCKS_PER_HEAD, GCR_THREADS, GCH_REC_SMEM, s>>>(d_xc, d_chw, d_S, d_y0, nk, nv, d_vmap, C);
             };
-#if FNX_SM75_COMPUTE
-            // Run the row recurrence on the same starting state. Its square sums
-            // fit in the chunk scratch, which is idle during this launch.
-            static_assert(GCH_PREP_FLOATS >= GCH * GDN_Q);
-            auto run_new = [&]() -> bool {
-                k_gdn_pf_rec<<<nv * GDN_Q, GDN_PF_THREADS, 0, s>>>(d_xc, d_ab, d_dt, d_a, d_S, d_y1, d_chw, nk, nv, d_vmap, C);
-                return true;
-            };
-#else
             auto run_new = [&]() -> bool { return gdn_tc_run(d_xc, d_ab, d_dt, d_a, d_S, d_y1, nk, nv, d_vmap, C, s); };
-#endif
             CK(cudaMemcpy(d_S, d_S0, ns * 4, cudaMemcpyDeviceToDevice));
             run_old();
             CK(cudaStreamSynchronize(s));
@@ -135,10 +109,10 @@ int main(int argc, char** argv) {
             CK(cudaEventRecord(e0, s));
             for (int r = 0; r < reps; ++r) run_new();
             CK(cudaEventRecord(e1, s)); CK(cudaEventSynchronize(e1)); CK(cudaEventElapsedTime(&t_new, e0, e1));
-            const bool ok = dy < tolerance && ds < tolerance;
+            const bool ok = dy < 2e-3 && ds < 2e-3 && std::isfinite(dy) && std::isfinite(ds);
             fails += !ok;
-            std::printf("%s C %6d: y diff %.2e (max |y| %.3g), end state diff %.2e (max |S| %.3g) | chunk %.3f ms, %s %.3f ms (%.2fx) %s\n",
-                        variant ? "zero state  " : "random state", C, dy, my, ds, ms_, t_old / reps, comparison, t_new / reps, t_old / std::max(t_new, 1e-9f), ok ? "ok" : "FAIL");
+            std::printf("%s C %6d: y diff %.2e (max |y| %.3g), end state diff %.2e (max |S| %.3g) | old %.3f ms, tensor-core %.3f ms (%.2fx) %s\n",
+                        variant ? "zero state  " : "random state", C, dy, my, ds, ms_, t_old / reps, t_new / reps, t_old / std::max(t_new, 1e-9f), ok ? "ok" : "FAIL");
             cudaEventDestroy(e0); cudaEventDestroy(e1);
             cudaFree(d_xc); cudaFree(d_ab); cudaFree(d_dt); cudaFree(d_a); cudaFree(d_S); cudaFree(d_S0); cudaFree(d_y0); cudaFree(d_y1); cudaFree(d_chw);
         }

@@ -67,7 +67,8 @@ checks are removed because the path they protect no longer exists.
 ## NVIDIA Turing compute paths
 
 For two SM75 cards on Linux, configure the CUDA build with `-DSTRATA_BUILD_SPLIT=ON -DSTRATA_SPLIT_CARDS=2 -DSTRATA_SPLIT_ARCH=75 -DSTRATA_SPLIT_SM75_COMPUTE=ON`.
-Start the engine explicitly with `--split-engine on`. The compute option enables IQ2_XXS and IQ2_XS expert blocks and uses a 16-column state tile for the chunked GDN prompt scan.
+Start the engine explicitly with `--split-engine on`. On the 0.2.22 base, set `FNX_PF_GDN_CHUNK=0` to select the row recurrence for prompt GDN on Turing.
+The compute option enables IQ2_XXS and IQ2_XS expert blocks.
 The following switches are off by default. They can be tested separately on the same model and prompt.
 
 | Runtime switch | What it selects |
