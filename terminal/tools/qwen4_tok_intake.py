@@ -298,9 +298,11 @@ def main(argv=None) -> int:
     ap.add_argument("--golden")
     a = ap.parse_args(argv)
     rep, golden = run(pathlib.Path(a.dir))
-    pathlib.Path(a.out).write_text(json.dumps(rep, indent=1, ensure_ascii=False), encoding="utf-8")
+    with open(a.out, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(rep, f, indent=1, ensure_ascii=False)
     if a.golden:
-        pathlib.Path(a.golden).write_text(json.dumps(golden, indent=1, ensure_ascii=False), encoding="utf-8")
+        with open(a.golden, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(golden, f, indent=1, ensure_ascii=False)
     v, t, p = rep["vocabulary"], rep["template"], rep["parse"]
     print(f"vocab {v['n_vocab']} ok={v['vocab_ok']}  pattern==qwen35 {v['pattern_equal_to_strata_qwen35']}  id bytes mismatch {v['id_bytes_mismatch']}  "
           f"corpus diffs {v['corpus_id_differences']}/{v['corpus_strings']}  control ids agree {v['control_ids_agree']}")
