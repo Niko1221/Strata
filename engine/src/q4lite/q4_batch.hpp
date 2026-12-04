@@ -89,8 +89,7 @@ inline int par_selftest(Q4Engine& E, const std::vector<std::vector<int>>& plist,
         if (E.opt.profile) E.profile_report(true);   // the profile below is the batched decode only (plus the prompts)
         if (!batch_greedy(E, grp, gen, chunk, bat, &bs, err)) { std::fprintf(stderr, "par-test batch: %s\n", err.c_str()); return 1; }
         batch_s += bs;
-        if (E.opt.profile) std::printf("batch profile (%zu slots, %d steps):
-%s", grp.size(), gen - 1, E.profile_report(true).c_str());
+        if (E.opt.profile) std::printf("batch profile (%zu slots, %d steps):\n%s", grp.size(), gen - 1, E.profile_report(true).c_str());
         batch_tok += static_cast<long>(grp.size()) * (gen - 1);
         int same = 0;
         for (size_t i = 0; i < grp.size(); ++i) {
