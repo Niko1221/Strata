@@ -42726,6 +42726,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MTP_FUSE_HEAD_GR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 1177,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "5e1abe4e29",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "5e1abe4e29",
+   "last_date": "2026-12-04",
+   "status": "default",
+   "owner": "engine",
+   "note": "MTP-only override for STRATA_FUSE_HEAD_GR; on by default under STRATA_Q4_OPT (0 disables without touching main Verifier)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MTP_FUSE_PICK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 1570,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "5e1abe4e29",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "5e1abe4e29",
+   "last_date": "2026-12-04",
+   "status": "default",
+   "owner": "engine",
+   "note": "on by default under STRATA_Q4_OPT on CUDA: fuses MTP argmax, top-1 prob, optional dvocab mapping, and R row select; =0 falls back to separate kernels",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MTP_HIP_PRIO",
    "backends": [
     "cuda-hip"
