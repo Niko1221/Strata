@@ -12729,7 +12729,7 @@ def main() -> int:
     ap.add_argument("--vram-budget-gib", type=float, metavar="N", help="Ling-3.2-Air only: use at most N GiB of the card (default: what is free)")
     ap.add_argument("--ram-budget-gib", type=float, metavar="N", help="Ling-3.2-Air only: let the engine hold at most N GiB of RAM (default: the available RAM less 6 GiB)")
     ap.add_argument("--expert-skip", choices=("off", "medium"), default=None,
-                    help="Ling-3.2-Air only: medium = faster, slightly less exact (about 1 word in 60 differs); offered for an NVIDIA card of the 24 GB class on Linux when the plan streams experts. Off unless asked")
+                    help="Ling-3.2-Air only: medium = faster, slightly less exact (about 1 word in 60 differs); offered on every Ling engine except the Mac's. Off unless asked")
     ap.add_argument("--turbo-ssd", action="store_true",
                     help="Ling-3.2-Air only: faster, may change answers. In tier C the engine skips a cold expert read from the SSD once the experts in memory cover enough of the "
                          "routing weight. Off unless you ask")

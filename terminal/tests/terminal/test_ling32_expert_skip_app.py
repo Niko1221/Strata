@@ -3,7 +3,7 @@ The app writes the choice in the form the Terminal already uses, so the two are 
   * a config the app wrote for Medium (the pair in "args" and in "user_args") starts with exactly one pair, from serve's own merge (strata_control/user_args.py);
   * the Terminal reads it back unchanged (nothing set: kept), `--expert-skip off` takes the pair out of "args" AND "user_args" (or the next start would put it back), `--expert-skip medium` leaves one pair;
   * a config the Terminal wrote for Medium (the pair in "args" only) is what the app calls Medium, and the app's Off removes it;
-  * Medium where the Terminal does not offer it (Windows, a card outside the 24 GB class) leaves the app's choice alone: "changes nothing here" must not turn it off;
+  * Medium where the Terminal does not offer it (the Mac's engine; derive_config's expert_skip_ok False) leaves the app's choice alone: "changes nothing here" must not turn it off;
   * the default: no choice anywhere, the same args as before.
 Offline: nothing runs but Python."""
 
