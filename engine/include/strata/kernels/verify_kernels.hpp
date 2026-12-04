@@ -62,6 +62,32 @@ struct GdnGroups {
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
                           const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
                           void* stream);
+
+/// Experimental deferred GDN state, one independently owned record per value head. Zero-initialize before use.
+/// Rank-one expansion changes FP32 rounding; validate error and performance against the ordinary recurrence.
+inline constexpr int kGdnDeferredR = 8;
+inline constexpr int kGdnDeferredS = 128;
+struct GdnDeferredHead {
+    int32_t count;
+    float g[kGdnDeferredR];
+    float k[kGdnDeferredR][kGdnDeferredS];
+    float delta[kGdnDeferredR][kGdnDeferredS];
+};
+struct GdnDeferredGroups {
+    float* state[kVerifyMaxT] = {};
+    GdnDeferredHead* deferred[kVerifyMaxT] = {};
+    int first[kVerifyMaxT] = {};
+    int ntok[kVerifyMaxT] = {};
+    int n = 0;
+};
+static_assert(sizeof(GdnDeferredGroups) < 3800, "CUDA kernel argument limit");
+/// Self-committing, exactly one row per group. Input, output, states and records must not overlap.
+/// Buffers and their device-side counts must remain alive through any captured graph replay.
+void gdn_step_norm_groups_deferred(const GdnDeferredGroups& groups, const float* h, int conv_channels,
+                                   const float* gate, const float* beta, const float* z, const float* gamma,
+                                   float eps, float* y, int h_k, int h_v, void* stream);
+/// Materialize the pending updates for all heads. Must be ordered on the same stream as recurrence calls.
+void gdn_deferred_flush(float* state, GdnDeferredHead* deferred, int h_v, void* stream);
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);
