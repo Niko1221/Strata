@@ -384,10 +384,10 @@ test('Loop (2 steps) is "coming" per model source and backend: one table, the Py
   assert.deepEqual({ ...QWEN4_LOOP_READY }, table, 'server/qwen4.mjs mirrors the Python table');
   const qwen4Screen = await bundle('./src/lib/qwen4');
   assert.deepEqual({ ...qwen4Screen.QWEN4_LOOP_READY }, table, 'src/lib/qwen4.ts mirrors it');
-  assert.deepEqual(Object.entries(table).filter(([, v]) => v).map(([k]) => k), ['gguf/cuda'], 'only the Unsloth GGUF build on CUDA is ready in this release; every other combination is "coming"');
+  assert.deepEqual(Object.entries(table).filter(([, v]) => v).map(([k]) => k), ['gguf/cuda', 'gguf/metal'], 'only the Unsloth GGUF build on CUDA and on Metal is ready in this release; every other combination is "coming"');
   assert.equal(QWEN4_LOOP_COMING_LABEL, /LOOP_COMING_LABEL = "([^"]+)"/.exec(family)[1]);
   // the rule, both mirrors: no backend means cuda, an unknown build or backend is false, UD-Q4_K_XL is the gguf source
-  const only = { ...table, 'gguf/cuda': true };
+  const only = { ...table, 'gguf/cuda': true, 'gguf/metal': false };
   for (const ready of [(b, be) => qwen4LoopReady(b, be, only), (b, be) => qwen4Screen.qwen4LoopReady(b, be, only)]) {
     assert.equal(ready('UD-Q4_K_XL'), true);
     assert.equal(ready('UD-Q4_K_XL', 'cuda'), true);

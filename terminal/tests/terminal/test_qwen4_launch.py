@@ -506,14 +506,14 @@ class Unchanged(unittest.TestCase):
 class LoopComing(unittest.TestCase):
     """Loop (2 steps) is shown as coming until qwen4_family.LOOP_READY says the engine supports it for the model's source (strata | gguf) and the backend (cuda | hip | metal)."""
 
-    GGUF_CUDA = {("gguf", "cuda"): True}
+    GGUF_CUDA = {(s, b): (s, b) == ("gguf", "cuda") for s in ("strata", "gguf") for b in ("cuda", "hip", "metal")}   # the whole table, only gguf/cuda ready
 
-    def test_only_the_gguf_cuda_combination_is_ready_in_this_release(self):
+    def test_only_the_gguf_cuda_and_metal_combinations_are_ready_in_this_release(self):
         self.assertEqual(set(F.LOOP_READY), {(s, b) for s in ("strata", "gguf") for b in ("cuda", "hip", "metal")})
-        self.assertEqual({k for k, v in F.LOOP_READY.items() if v}, {("gguf", "cuda")})
+        self.assertEqual({k for k, v in F.LOOP_READY.items() if v}, {("gguf", "cuda"), ("gguf", "metal")})
         for build in F.ALL_BUILDS:
             for be in (None, "cuda", "hip", "metal"):
-                want = F.loop_source(build) == "gguf" and be in (None, "cuda")             # no backend means cuda
+                want = F.loop_source(build) == "gguf" and be in (None, "cuda", "metal")    # no backend means cuda
                 self.assertEqual(F.loop_ready(build, be), want, (build, be))
         self.assertEqual((F.loop_source("UD-Q4_K_XL"), F.loop_source("Compact"), F.loop_source("Ultra")), ("gguf", "strata", "strata"))
         self.assertFalse(F.loop_ready("Nope", "cuda"))

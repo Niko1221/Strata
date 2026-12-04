@@ -54,9 +54,9 @@ LOOP_HELP = LOOP_WORDS + " It has no effect while Effort is Off."
 #: (which mirrors it once in app/host/server/qwen4.mjs and once in app/host/src/lib/qwen4.ts; the host test parses this dict and pins the three together).  False = "coming": Loop is shown disabled
 #: ("Loop (2 steps) - coming soon"), `--loop on` warns once and behaves as off (no qwen4_loop key, no --loop-adapter / --loop-passes / --loop-coda / --loop-direct-t1 arguments, no Loop file download).
 #: Sources: "strata" = the Compact / Balanced / Ultra .strata builds on the standalone strata-q4-lite host; "gguf" = UD-Q4_K_XL on the qwen4exp engine.  Loop runs ONLY on the qwen4exp engine, so
-#: ("gguf", "cuda") is True (Q4-LOOP is merged: the CUDA Loop of the qwen4exp engine); the strata builds, HIP and Metal are not done and stay False.
+#: ("gguf", "cuda") is True (Q4-LOOP is merged: the CUDA Loop of the qwen4exp engine) and so is ("gguf", "metal") (the Metal Loop, #7776 and the dual-coda file); the strata builds and HIP are not done and stay False.
 LOOP_READY = {("strata", "cuda"): False, ("strata", "hip"): False, ("strata", "metal"): False,
-              ("gguf", "cuda"): True, ("gguf", "hip"): False, ("gguf", "metal"): False}
+              ("gguf", "cuda"): True, ("gguf", "hip"): False, ("gguf", "metal"): True}
 LOOP_COMING_NOTE = "Loop (2 steps) is coming: its engine support is not in this release yet, so it stays off."
 LOOP_COMING_LABEL = "Loop (2 steps) - coming soon"
 _BACKEND_WORDS = {"cuda": "an NVIDIA card", "hip": "an AMD card", "metal": "a Mac"}
