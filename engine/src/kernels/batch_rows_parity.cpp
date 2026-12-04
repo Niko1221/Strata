@@ -281,6 +281,57 @@ void gdn_case(const std::vector<int>& ntok, bool commit) {
         cudaFree(d_xqr);
     }
 }
+// Grouped conv must match the same per-slot calls, including self-commit history writes.
+void conv_case(const std::vector<int>& ntok, bool commit) {
+    constexpr int C = 512, QH = 2;
+    int T = 0;
+    for (int n : ntok) T += n;
+    std::mt19937 rng(91 + T + (int) ntok.size() + commit);
+    std::normal_distribution<float> nd(0.f, 0.2f);
+    std::vector<float> qkv((size_t) T * C), w((size_t) C * 4);
+    for (float& v : qkv) v = nd(rng);
+    for (float& v : w) v = nd(rng);
+    const float* dq = up(qkv); const float* dw = up(w);
+    float *out = nullptr, *ref = nullptr;
+    ck(cudaMalloc(&out, (size_t) T * C * sizeof(float)), "conv out");
+    ck(cudaMalloc(&ref, (size_t) T * C * sizeof(float)), "conv ref");
+    k::GdnConvGroups groups;
+    std::vector<float*> original, ref_hist;
+    int first = 0;
+    for (int n : ntok) {
+        std::vector<float> hist((size_t) C * 3);
+        for (float& v : hist) v = nd(rng);
+        groups.conv[groups.n] = up(hist);
+        ref_hist.push_back(up(hist));
+        original.push_back(up(hist));
+        groups.first[groups.n] = first;
+        groups.ntok[groups.n++] = n;
+        first += n;
+    }
+    k::gdn_conv_l2_groups(groups, dq, dw, out, C, QH, 1e-6f, commit, nullptr);
+    for (int i = 0; i < groups.n; ++i) {
+        const int f = groups.first[i];
+        k::gdn_conv_l2_multi(ref_hist[i], dq + (size_t) f * C, dw, ref + (size_t) f * C,
+                             C, QH, 1e-6f, groups.ntok[i], nullptr, 0, commit);
+    }
+    ck(cudaDeviceSynchronize(), "conv sync");
+    const auto a = down(out, (size_t) T * C), b = down(ref, (size_t) T * C);
+    bool same = std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    for (int i = 0; i < groups.n; ++i) {
+        const auto x = down(groups.conv[i], (size_t) C * 3), y = down(ref_hist[i], (size_t) C * 3);
+        same = same && std::memcmp(x.data(), y.data(), x.size() * sizeof(float)) == 0;
+        if (!commit) {
+            const auto z = down(original[i], (size_t) C * 3);
+            same = same && std::memcmp(x.data(), z.data(), x.size() * sizeof(float)) == 0;
+        }
+        cudaFree(groups.conv[i]); cudaFree(ref_hist[i]); cudaFree(original[i]);
+    }
+    cudaFree((void*) dq); cudaFree((void*) dw); cudaFree(out); cudaFree(ref);
+    char name[96];
+    std::snprintf(name, sizeof name, "gdn_conv_l2_groups: %d groups, %d rows, commit=%d", groups.n, T, (int) commit);
+    report(name, same);
+}
+
 }  // namespace
 
 int main() {
@@ -298,6 +349,12 @@ int main() {
     gdn_case({1}, true);
     gdn_case({1, 1, 1, 1}, true);
     gdn_case({1, 1, 1, 1, 1, 1, 1, 1}, true);
+    conv_case({1, 2, 1, 3, 1}, false);
+    conv_case({1, 1, 1, 1}, true);
+    if (k::kVerifyMaxT >= 16) {
+        conv_case(std::vector<int>(16, 1), false);
+        conv_case(std::vector<int>(16, 1), true);
+    }
     std::printf("%s\n", bad ? "batch_rows_parity: FAILED" : "batch_rows_parity: ok");
     return bad ? 1 : 0;
 }
