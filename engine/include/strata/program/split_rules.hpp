@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cmath>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -274,6 +275,53 @@ inline std::string fewer_cards_advice(const std::string& gone, const std::string
     how += ". In the Terminal set the card(s) named above as left out to Off in the card roles (`strata launch --gpu-roles`, docs/MULTI_GPU.md). "
            "The CUDA numbers follow the card order of this start. STRATA_SPLIT_FEWER_PCT=0 turns this line off.";
     return std::string(head) + how;
+}
+
+// ---- Near-tie pipeline balance (multi-GPU boost-clock jitter):
+// Identical GPUs frequently differ by 1-3% in reported nominal clock (e.g. 1.70 vs 1.73 GHz across two RTX 3090s).
+// With tie_eps = 1e-6 ms, a ~0.6% predicted decode difference bypasses the stage_max tie-breaker and packs most layers
+// onto one card, underutilizing the other card's VRAM and bottlenecking pipelined prefill on the heavier stage.
+// Among feasible placements within kBalanceTiePct of the fastest predicted decode time that preserve held expert mass,
+// pick the one with the smallest slowest stage (stage_max), breaking remaining ties by largest tightest-stage spare
+// room (min_spare). STRATA_SPLIT_BALANCE_PCT=0 restores exact 1e-6 ms tie breaking.
+constexpr double kBalanceTiePct = 1.5;
+
+struct BalanceCandidate {
+    std::vector<int64_t> cuts;
+    double ms = 0.0;
+    double stage_max = 0.0;
+    double held_mass = 0.0;
+    int64_t held = 0;
+    int64_t min_spare = 0;
+};
+
+inline double balance_tie_pct_resolve(const char* env) {
+    if (env == nullptr || env[0] == '\0') return kBalanceTiePct;
+    char* end = nullptr;
+    const double v = std::strtod(env, &end);
+    return end != env && v >= 0.0 ? v : kBalanceTiePct;
+}
+
+inline size_t pick_balanced_near_tie(const std::vector<BalanceCandidate>& c, double tol_pct) {
+    if (c.empty()) return 0;
+    constexpr double eps = 1e-6;
+    size_t fastest_i = 0;
+    for (size_t i = 1; i < c.size(); ++i)
+        if (c[i].ms < c[fastest_i].ms) fastest_i = i;
+    const double min_ms = c[fastest_i].ms;
+    const double limit = tol_pct > 0.0 ? min_ms * (1.0 + tol_pct / 100.0) + eps : min_ms + eps;
+    size_t pick = fastest_i;
+    for (size_t i = 0; i < c.size(); ++i) {
+        if (c[i].ms > limit) continue;
+        if (c[i].held_mass + eps < c[fastest_i].held_mass) continue;
+        const bool better_max = c[i].stage_max < c[pick].stage_max - eps;
+        const bool tie_max = std::abs(c[i].stage_max - c[pick].stage_max) <= eps;
+        const bool better_spare = tie_max && c[i].min_spare > c[pick].min_spare;
+        const bool tie_spare = tie_max && c[i].min_spare == c[pick].min_spare;
+        if (better_max || better_spare || (tie_spare && c[i].ms < c[pick].ms - eps))
+            pick = i;
+    }
+    return pick;
 }
 
 }  // namespace strata::program::split_rules

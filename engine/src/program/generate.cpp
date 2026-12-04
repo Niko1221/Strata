@@ -7575,6 +7575,16 @@ int main(int argc, char** argv) {
         // #1428: 2 and 3 GPUs - every placement priced, kept (a few hundred) so the near-tie warning below can name the
         // best placement that is really a different one (not the neighbour one layer over)
         std::vector<std::pair<double, std::vector<int64_t>>> priced;
+        const double balance_tie_pct = strata::program::split_rules::balance_tie_pct_resolve(std::getenv("STRATA_SPLIT_BALANCE_PCT"));
+        std::vector<strata::program::split_rules::BalanceCandidate> feasible;
+        auto min_spare_of = [&](const std::vector<PartStat>& parts) -> int64_t {
+            int64_t ms_spare = INT64_MAX;
+            for (const auto& pt : parts) {
+                const int64_t sp = pt.cap - pt.used;
+                if (sp < ms_spare) ms_spare = sp;
+            }
+            return ms_spare == INT64_MAX ? 0 : ms_spare;
+        };
         auto consider = [&]() {
             if (min_stage_layers > 1 && strata::program::split_rules::smallest_stage(at, g.n_layers) < min_stage_layers)
                 return;
@@ -7587,11 +7597,16 @@ int main(int argc, char** argv) {
             ++tried;
             if (ns <= 3) priced.emplace_back(ms, at);
             const double mx = stage_max(at);
-            if (ms < best_ms - tie_eps || (ms <= best_ms + tie_eps && mx < best_max - tie_eps)) {
+            const double cap_limit = best_ms < 1e29 ? best_ms * (1.0 + balance_tie_pct / 100.0) + tie_eps : 1e30;
+            if (ms <= cap_limit) {
+                const auto parts = parts_of(at);
                 // feasibility gate: mirrors the serve path (`fits_one` + own_fits) for the 512-token last resort;
                 // a placement the prompt path cannot start is not chosen (#1094) - unless nothing can start, below
-                if (gate_on && !can_start(parts_of(at))) return;
-                best = at; best_ms = std::min(ms, best_ms); best_mass = hm; best_held = held; best_max = mx;
+                if (gate_on && !can_start(parts)) return;
+                feasible.push_back({at, ms, mx, hm, held, min_spare_of(parts)});
+                if (ms < best_ms - tie_eps || (ms <= best_ms + tie_eps && mx < best_max - tie_eps)) {
+                    best = at; best_ms = std::min(ms, best_ms); best_mass = hm; best_held = held; best_max = mx;
+                }
             }
         };
         const int64_t L = g.n_layers;
@@ -7620,6 +7635,7 @@ int main(int argc, char** argv) {
         };
         auto search = [&]() {
         priced.clear();
+        feasible.clear();
         if (ns == 2) {
             for (int64_t k = 2; k < L; ++k) { at[0] = k; consider(); }
             // a model with fewer than three layers enumerates nothing: keep the proportional guess rather than
@@ -7727,26 +7743,29 @@ int main(int argc, char** argv) {
                         if (slot_floor && strata::program::split_rules::later_stage_empty({held_at[a], held_at[b], held_at[c], held_at[d]})) continue;
                         ++tried;
                         const double mx = stage_max({k1, k2, k3});
-                        if (!(ms < best_ms - tie_eps || (ms <= best_ms + tie_eps && mx < best_max - tie_eps))) continue;
-                        if (gate_on) {   // the same startability gate as `consider`, over the memoised fills
-                            const int64_t lbs[4] = {0, k1, k2, k3};
-                            const int64_t les[4] = {k1, k2, k3, L};
-                            std::vector<PartStat> parts((size_t) ns);
-                            for (int i = 0; i < ns; ++i) {
-                                const size_t key = i == 0 ? a : i == 1 ? b : i == 2 ? c : d;
-                                parts[i].lb = lbs[i];
-                                parts[i].le = les[i];
-                                parts[i].used = used_at[key];
-                                parts[i].cnt = held_at[key];
-                                parts[i].cap = stage_left(i, lbs[i], les[i]);
-                            }
-                            if (!can_start(parts)) continue;
+                        const double cap_limit = best_ms < 1e29 ? best_ms * (1.0 + balance_tie_pct / 100.0) + tie_eps : 1e30;
+                        if (ms > cap_limit) continue;
+                        const int64_t lbs[4] = {0, k1, k2, k3};
+                        const int64_t les[4] = {k1, k2, k3, L};
+                        std::vector<PartStat> parts((size_t) ns);
+                        for (int i = 0; i < ns; ++i) {
+                            const size_t key = i == 0 ? a : i == 1 ? b : i == 2 ? c : d;
+                            parts[i].lb = lbs[i];
+                            parts[i].le = les[i];
+                            parts[i].used = used_at[key];
+                            parts[i].cnt = held_at[key];
+                            parts[i].cap = stage_left(i, lbs[i], les[i]);
                         }
-                        best = {k1, k2, k3};
-                        best_ms = std::min(ms, best_ms);
-                        best_max = mx;
-                        best_mass = hm / denom;
-                        best_held = held_at[a] + held_at[b] + held_at[c] + held_at[d];
+                        if (gate_on && !can_start(parts)) continue;
+                        const int64_t h_sum = held_at[a] + held_at[b] + held_at[c] + held_at[d];
+                        feasible.push_back({{k1, k2, k3}, ms, mx, hm / denom, h_sum, min_spare_of(parts)});
+                        if (ms < best_ms - tie_eps || (ms <= best_ms + tie_eps && mx < best_max - tie_eps)) {
+                            best = {k1, k2, k3};
+                            best_ms = std::min(ms, best_ms);
+                            best_max = mx;
+                            best_mass = hm / denom;
+                            best_held = h_sum;
+                        }
                     }
             // Four stages into fewer than five layers: nothing was enumerated, so keep the old guess rather
             // than leave `best` empty - an empty split would leave every stage's lb/le unset.
@@ -7755,6 +7774,10 @@ int main(int argc, char** argv) {
             // Beyond four GPUs the placements outnumber any budget worth spending at startup (C(46,4) is
             // 163,185 at five).  Nothing on this rig reaches it.
             proportional();
+        }
+        if (!feasible.empty()) {
+            const auto& win = feasible[strata::program::split_rules::pick_balanced_near_tie(feasible, balance_tie_pct)];
+            best = win.cuts; best_ms = win.ms; best_mass = win.held_mass; best_held = win.held; best_max = win.stage_max;
         }
         };
         search();
