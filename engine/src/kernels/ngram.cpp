@@ -835,10 +835,11 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         const uint64_t n_rows = impl_->n_rows;
         const size_t rb = impl_->rb;
         uint64_t valid_rows = 0;
+        const size_t pf = n >= 64 ? 16 : 4;
         for (size_t i = 0; i < n; ++i) {
 #if defined(__GNUC__) || defined(__clang__)
-            if (i + 4 < n && rows[i + 4] < n_rows)
-                __builtin_prefetch(data + (size_t) rows[i + 4] * rb, 0, 0);
+            if (i + pf < n && rows[i + pf] < n_rows)
+                __builtin_prefetch(data + (size_t) rows[i + pf] * rb, 0, 0);
 #endif
             if (rows[i] >= n_rows) {
                 std::memset(out + i * PLE_HEAD_DIM, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
