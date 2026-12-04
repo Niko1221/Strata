@@ -107,7 +107,12 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     bool has_ple = false;
     for (const Layer& l : model.layers) has_ple = has_ple || l.ple.present;
     I.has_ple = has_ple;
+#if defined(STRATA_USE_HIP)
+    // HIP graphs cost more than they save on RDNA (R9700, Compact: 46 tok/s with, 68 without): off unless STRATA_Q4_GRAPH=1
+    I.graphs = std::getenv("STRATA_Q4_GRAPH") != nullptr && std::getenv("STRATA_Q4_GRAPH")[0] == '1';
+#else
     I.graphs = std::getenv("STRATA_Q4_GRAPH") == nullptr || std::getenv("STRATA_Q4_GRAPH")[0] != '0';
+#endif
     if (has_ple) {
         const size_t pe = static_cast<size_t>(c.ple_dim);
         ok = dalloc(&I.ple_emb, M * pe, "ple_emb", err) && dalloc(&I.ple_embr, M * pe, "ple_embr", err) && dalloc(&I.ple_key, M * HD, "ple_key", err) && dalloc(&I.ple_kn, M * HD, "ple_kn", err) && dalloc(&I.ple_qn, M * HD, "ple_qn", err) &&

@@ -186,7 +186,9 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
     if (!launch_ok(err, "gdn_run(conv)")) return false;
     // the 64-token chunks (FP32 chunk-parallel scan, prefill/gdn_chunk.cu) then the remainder through the window kernels in groups of <= 16
 #if defined(STRATA_USE_HIP)
-    const int T64 = 0;   // HIP: the 64-token chunk scan (prefill/gdn_chunk.cu) is CUDA only; the window kernels below take every token
+    // HIP: the FP32 chunk scan of prefill/gdn_chunk.cu runs too (its wmma variant is CUDA-only); STRATA_Q4_HIP_NO_CHUNK=1 sends every token through the window kernels (A/B)
+    static const bool no_chunk = std::getenv("STRATA_Q4_HIP_NO_CHUNK") != nullptr;
+    const int T64 = no_chunk ? 0 : N / 64 * 64;
 #else
     const int T64 = N / 64 * 64;
 #endif

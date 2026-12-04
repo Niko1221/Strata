@@ -10378,7 +10378,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gdn_chunk.cu",
-     "line": 548,
+     "line": 556,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -10543,7 +10543,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gdn_chunk.cu",
-     "line": 587,
+     "line": 599,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40672,7 +40672,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 13095,
+     "line": 13096,
      "value": "\"1\" if stream else \"0\""
     }
    ],
@@ -56674,18 +56674,31 @@
   {
    "name": "STRATA_Q4_GRAPH",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "hip"
    ],
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 110,
+     "line": 112,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 112,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 114,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 110,
+     "line": 114,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56711,6 +56724,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_HIP_NO_CHUNK",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_gdn.cu",
+     "line": 190,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_NOFUSE",
    "backends": [
     "cuda-hip"
@@ -56718,7 +56764,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 222,
+     "line": 227,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56784,7 +56830,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 244,
+     "line": 249,
      "backend": "cuda-hip",
      "fn": "getenv"
     }

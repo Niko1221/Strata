@@ -143,7 +143,7 @@ int main(int argc, char** argv) {
         }
         const double pf = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::printf("prefill %zu tokens: %.2f s\n", ids.size(), pf);
-        if (eo.profile) eng.profile_report(true);
+        if (eo.profile) std::printf("prefill profile (per %d-token call):\n%s", o.max_tokens, eng.profile_report(true).c_str());
         const auto t1 = std::chrono::steady_clock::now();
         for (int g = 0; g < o.gen; ++g) {
             const int tok = static_cast<int>(std::max_element(lg.begin(), lg.begin() + V) - lg.begin());
