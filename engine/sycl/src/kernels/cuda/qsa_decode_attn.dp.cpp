@@ -974,7 +974,7 @@ uint64_t qsa_merge_two_stage_scratch_floats(int n_chunks) {
     if (n_chunks <= 0 || n_chunks > INT_MAX / NH)
         throw std::invalid_argument("QSA two-stage scratch arguments");
     const uint64_t n_groups = (uint64_t(n_chunks) + 31) / 32;
-    return n_groups * 24 * (HD + 2) + 64;
+    return n_groups * (uint64_t) NH * (HD + 2) + 64;
 }
 
 void qsa_merge_two_stage_probe(int mode, const float* scratch, int n_chunks,
@@ -985,15 +985,15 @@ void qsa_merge_two_stage_probe(int mode, const float* scratch, int n_chunks,
     auto* queue = strata::q_of(stream);
     if (!queue->is_in_order())
         throw std::invalid_argument("QSA two-stage probe requires an in-order queue");
-    const float* part_m = scratch + size_t(n_chunks) * 24 * HD;
-    const float* part_l = part_m + size_t(n_chunks) * 24;
+    const float* part_m = scratch + size_t(n_chunks) * NH * HD;
+    const float* part_l = part_m + size_t(n_chunks) * NH;
     if (mode == 0) {
         launch_qsa_merge_two_stage_original(scratch, part_m, part_l, n_chunks, out, queue);
         return;
     }
     const int n_groups = (n_chunks + 31) / 32;
-    float* group_m = group_scratch + size_t(n_groups) * 24 * HD;
-    float* group_l = group_m + size_t(n_groups) * 24;
+    float* group_m = group_scratch + size_t(n_groups) * NH * HD;
+    float* group_l = group_m + size_t(n_groups) * NH;
     launch_qsa_merge_two_stage_partial(scratch, part_m, part_l, n_chunks,
                                       group_scratch, group_m, group_l, n_groups, out, queue);
 }
