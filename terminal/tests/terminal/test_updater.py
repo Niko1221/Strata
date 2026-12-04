@@ -206,6 +206,28 @@ class EngineUpdate(UpdaterCase):
         self.assertEqual(again["results"][0]["status"], "current")
         self.assertEqual(len(self.archive_requests()), 1)
 
+    def test_failed_test_shutdown_keeps_the_current_engine_and_allows_a_retry(self):
+        from strata_control import runtime
+        self.install_current()
+        self.publish(("0.1.46", fx.GOOD_ENGINE))
+        started = {"ok": True, "state": "ready", "generation_ready": True}
+        failed = {"ok": False, "state": "failed", "error": "leftover_process_not_ended"}
+        stopped = {"ok": True, "state": "stopped"}
+        with mock.patch.object(runtime, "start", return_value=started), \
+                mock.patch.object(runtime, "stop", side_effect=[failed, stopped]):
+            out = updater.run_update(self.ctx(), control=False)
+            result = out["results"][0]
+            self.assertEqual((out["exit_code"], result["status"], result["changed"]), (6, "failed", False), out)
+            self.assertIn("could not confirm that the test server stopped", result["error"])
+            self.assertIn("leftover_process_not_ended", result["error"])
+            self.assertEqual(self.resolved(), "0.1.45")
+            records = self.components / ".updates" / "logs" / "test-start-0.1.46-failed"
+            self.assertTrue((records / "run.json").is_file())
+            self.assertEqual(list((self.components / ".s").iterdir()), [])
+            retried = updater.run_update(self.ctx(), control=False)
+        self.assertEqual((retried["exit_code"], retried["results"][0]["status"]), (0, "updated"), retried)
+        self.assertEqual(self.resolved(), "0.1.46")
+
     def test_updates_keep_active_and_one_previous_engine_and_prune_older(self):
         self.install_current()
         self.publish(("0.1.46", fx.GOOD_ENGINE))
@@ -541,7 +563,7 @@ class TestStartLog(unittest.TestCase):
 class LazyModel(UpdaterCase):
     """A server that is "ready" with its model unloaded has not generated anything yet; the test start forces the load and the probe."""
 
-    def run_default(self, started, verified, tail=None):
+    def run_default(self, started, verified, tail=None, *, stop_fault=None):
         from strata_control import runtime
         self.install_current()
         folder = fx.build_package(self.root / "lazy", "0.1.46", key=self.key)
@@ -549,20 +571,37 @@ class LazyModel(UpdaterCase):
         (stage / "engine").mkdir(parents=True)
         shutil.copytree(folder, stage / "engine" / folder.name)
         component = ec.read_manifest(stage / "engine" / folder.name)
-        with mock.patch.object(runtime, "start", return_value=started), mock.patch.object(runtime, "verify", return_value=verified) as verify,                 mock.patch.object(runtime, "stop", return_value={}):
+        with mock.patch.object(runtime, "start", return_value=started) as start, \
+                mock.patch.object(runtime, "verify", return_value=verified) as verify, \
+                mock.patch.object(runtime, "stop", return_value={"ok": True, "state": "stopped"}, side_effect=stop_fault) as stop:
             with mock.patch.object(updater, "_log_tail", return_value=tail or ""):
                 result = updater.default_test_start(stage, component, self.ctx())
-        return result, verify
+        return result, verify, start, stop
 
     def test_an_unloaded_ready_server_is_made_to_answer_before_the_engine_passes(self):
-        result, verify = self.run_default({"ok": True, "state": "ready", "generation_ready": False},
-                                          {"ok": True, "state": "ready", "generation_ready": True})
+        result, verify, start, stop = self.run_default({"ok": True, "state": "ready", "generation_ready": False},
+                                                       {"ok": True, "state": "ready", "generation_ready": True})
         self.assertEqual(result["generation_ready"], True)
         self.assertEqual(verify.call_args.kwargs["load"], True)
+        start.assert_called_once()
+        self.assertEqual(start.call_args.kwargs["die_with_pid"], os.getpid())
+        stop.assert_called_once_with("updtest", timeout=60)
 
     def test_an_engine_that_cannot_answer_does_not_pass(self):
         with self.assertRaisesRegex(updater.TestStartFailed, "before it answered a test question"):
             self.run_default({"ok": True, "state": "ready", "generation_ready": False}, {"ok": False, "state": "failed", "error": "probe_generation_no_tokens"})
+
+    def test_a_stop_exception_after_a_successful_probe_does_not_pass(self):
+        started = {"ok": True, "state": "ready", "generation_ready": True}
+        with self.assertRaisesRegex(updater.UpdateError, "OSError: owner did not answer"):
+            self.run_default(started, {}, stop_fault=OSError("owner did not answer"))
+
+    def test_a_stop_exception_does_not_hide_a_generation_failure(self):
+        started = {"ok": True, "state": "ready", "generation_ready": False}
+        verified = {"ok": False, "state": "failed", "error": "probe_generation_no_tokens"}
+        with self.assertRaisesRegex(updater.TestStartFailed, "before it answered a test question"):
+            self.run_default(started, verified, stop_fault=OSError("owner did not answer"))
+
     def expired(self, phase, words, busy):
         # #3683: the engine log always mentions VRAM, so a wait that expired used to be blamed on a busy graphics card
         tail = " | strata serve: 358 MiB of VRAM free with everything loaded"
@@ -602,7 +641,8 @@ class LazyModel(UpdaterCase):
             return {"ok": True, "state": "ready", "generation_ready": True}
 
         from strata_control import runtime
-        with mock.patch.object(runtime, "start", side_effect=fake_start), mock.patch.object(runtime, "stop", return_value={}):
+        with mock.patch.object(runtime, "start", side_effect=fake_start), \
+                mock.patch.object(runtime, "stop", return_value={"ok": True, "state": "stopped"}):
             updater.default_test_start(stage, component, ctx)
         lines = [e["message"] for e in events if e.get("phase") == "test"]
         self.assertEqual(len(lines), 2)                                       # one per phase change, not one per poll
@@ -1006,7 +1046,8 @@ class GoneVersionPathsInTheTestStart(UpdaterCase):
             seen.append(json.loads(Path(profile["source_config"]).read_text(encoding="utf-8")))
             return {"ok": True, "state": "ready", "generation_ready": True}
 
-        with mock.patch.object(runtime, "start", side_effect=start), mock.patch.object(runtime, "stop", return_value={}):
+        with mock.patch.object(runtime, "start", side_effect=start), \
+                mock.patch.object(runtime, "stop", return_value={"ok": True, "state": "stopped"}):
             result = updater.default_test_start(stage, component, self.ctx())
         self.assertEqual(result["generation_ready"], True)
         self.assertEqual(len(seen), 1)
@@ -1040,7 +1081,8 @@ class RunConfigEnvInTheTestStart(UpdaterCase):
             return {"ok": True, "state": "ready", "generation_ready": True}
 
         with mock.patch.dict(os.environ, {"STRATA_HC_Q8_TC": "1", "STRATA_HC_Q8_BF16TC": "1"}), \
-                mock.patch.object(runtime, "start", side_effect=start), mock.patch.object(runtime, "stop", return_value={}):
+                mock.patch.object(runtime, "start", side_effect=start), \
+                mock.patch.object(runtime, "stop", return_value={"ok": True, "state": "stopped"}):
             updater.default_test_start(stage, component, self.ctx())
             self.assertEqual(len(seen), 1)
             self.assertEqual(seen[0]["env"], {"STRATA_HC_Q8_TC": "0", "STRATA_HC_Q8_BF16TC": "0", "STRATA_HC_Q8": "0", **updater.TEST_ENV})
