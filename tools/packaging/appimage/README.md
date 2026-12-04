@@ -29,6 +29,10 @@ python tools/packaging/appimage/drive_builder.py all --host root@IP --port N --i
      --commit <40 hex> --tree-hash <64 hex> --out <local folder>
 ```
 
+In Git Bash on Windows set `MSYS_NO_PATHCONV=1` first, or a `--state /root/...` argument is rewritten into a Windows path. Rented-box tips: check the
+real IP of the instance (the listing's location was wrong once), test one 3 MB `scp` before anything else (a host that resets connections is replaced, not repaired),
+and destroy the box when `fetch` is done.
+
 `all` = `up` (the kit and the inputs, skipping files whose sha256 is already there) + `start` (detached with setsid; refuses a second run) + `poll` (prints
 `<state>/status` lines until `BUILD-APPIMAGE-DONE` or `BUILD-APPIMAGE-FAIL <stage>`) + `fetch` (AppImage, REPORT.txt, file list, logs). Each can be run alone, so a
 dropped connection costs nothing.
@@ -74,6 +78,12 @@ To change an input, change the manifest in the same commit as the product pin it
 ## Tests
 
 `python -m unittest tools.test_appimage_build` (offline): bash syntax, manifest against `harness-pin.json` and `fetch-node.sh`, stage order, ldwrap never overwriting the cached downloads, wrapper header, digests, `patch_gtk.py`, no release-specific constants in the scripts.
+
+## Observed (v0.2.25 commit, 16-thread Ryzen host, Tokyo, Ubuntu 24.04 host, two cold runs)
+
+preflight to report in 15.5 min (jammy 3 min, chroot packages 4 min, rust + node + inputs + source 30 s, Terminal archive 1 min, build1 2 min, build2 3 min, pack + finish 1.5 min), first try, on a box that cost 0.108 USD/h.
+Both runs: GATE-SRC OK (8456 files), Harness gate OK, `repack --check` 0 files differ, ELF test OK (16 tests), `--self-test` ok. Size 289,147,384 B both times; sha256 differs
+between the two runs (the Control payload is not byte-reproducible: pip writes build-path hashes into the entry-point lines of the wheels' `RECORD` files); the Harness, node and host payload digests are identical.
 
 ## Not done / limits
 
