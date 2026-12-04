@@ -116,6 +116,7 @@ test('the host: a Load or a settings save with the choice writes it; a Load with
   assert.match(src('server/index.mjs'), /method==='PATCH'\)\{const saved=native\.save\(nativeSettings\[1\],await readBody\(req\)\);Promise\.resolve\(native\.refresh\?\.\(true\)\)/, 'a settings save re-reads the installed list, so the Models page shows the new choice');
   // the app owns this field (the host turns it into the run config pair): without this the settings call it "needs a newer native Strata installation" (serve/server.py never names it) and refuse to save it
   assert.ok(APP_OWNED_FIELDS.includes('ling_skip'), 'a supported settings field');
+  assert.ok(APP_OWNED_FIELDS.includes('ling_mtp'), 'Draft layer (MTP) for Ling is the app\'s own too: it was disabled in the settings and a save was refused (0.2.25)');
 });
 
 test('the screens: a row next to the Draft layer, Off / Medium, only on a Ling card with an engine, and the plain explanation', () => {
