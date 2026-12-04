@@ -187,31 +187,53 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
     }
     // ---- experts: Section 4 as one block, the Section 3 directory (layer 0 only)
     {
-        std::string derr;
-        if (!f.validate_directory(derr)) { err = "MTP expert directory: " + derr; return false; }
+        // The sidecar's slabs are [W_gu][pad to 256][W_dn] with NO S_xd prefix (02b_cotrain_mtp.py: the gate-up / down codes were encoded from the FWHT-128-rotated true weights,
+        // no activation scale).  The kernels expect fp16 S_xd[I] first and read it as a divisor, so the experts are repacked at load into [S_xd = 1.0 x I][W_gu][pad][W_dn].
         const uint64_t tot = f.section_bytes(4), base = f.section_offset(4);
-        if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.sec4), static_cast<size_t>(tot)), "cudaMalloc (MTP experts)", err)) return false;
-        I.expert_bytes = tot;
+        const size_t sx = static_cast<size_t>(c.I_moe) * 2;
+        std::vector<uint8_t> raw(static_cast<size_t>(tot));
         constexpr size_t kStage = 64ull << 20;
-        std::vector<uint8_t> stage(kStage);
         for (uint64_t done = 0; done < tot; done += kStage) {
             const size_t n = static_cast<size_t>(std::min<uint64_t>(kStage, tot - done));
-            if (!f.reader().read_at(base + done, stage.data(), n, err)) return false;
-            if (!cu_ok(cudaMemcpy(I.sec4 + done, stage.data(), n, cudaMemcpyHostToDevice), "MTP experts H2D", err)) return false;
+            if (!f.reader().read_at(base + done, raw.data() + done, n, err)) return false;
         }
         std::vector<ExpertDesc> desc(c.n_exp);
-        std::vector<const uint8_t*> slabs(c.n_exp);
+        std::vector<size_t> at(c.n_exp);
+        size_t cur = 0;
         for (int e = 0; e < c.n_exp; ++e) {
             const auto& en = f.expert(0, e);
+            const size_t gu_b = static_cast<size_t>(2) * c.I_moe * c.D / 256 * sk_bytes(en.gu_code_id), dn_b = static_cast<size_t>(c.D) * c.I_moe / 256 * sk_bytes(en.dn_code_id);
+            if (!sk_bytes(en.gu_code_id) || !sk_bytes(en.dn_code_id) || en.expert_id != static_cast<uint32_t>(e) || en.dn_offset < gu_b || en.dn_offset + dn_b > en.body_bytes ||
+                en.body_offset + en.body_bytes > tot) {
+                err = "MTP expert " + std::to_string(e) + ": unexpected directory entry";
+                return false;
+            }
             ExpertDesc d;
-            d.off = en.body_offset;
             d.gu_code = en.gu_code_id;
             d.dn_code = en.dn_code_id;
-            d.dn_off = static_cast<int>(en.dn_offset);
-            d.body_bytes = static_cast<int>(en.body_bytes);
+            d.dn_off = static_cast<int>(sx + en.dn_offset);
+            d.body_bytes = static_cast<int>((sx + en.dn_offset + dn_b + 255) / 256 * 256);
+            d.off = cur;
+            at[e] = cur;
+            cur += static_cast<size_t>(d.body_bytes);
             desc[e] = d;
-            slabs[e] = I.sec4 + d.off;
         }
+        std::vector<uint8_t> packed(cur, 0);
+        for (int e = 0; e < c.n_exp; ++e) {
+            const auto& en = f.expert(0, e);
+            uint16_t* sxd = reinterpret_cast<uint16_t*>(packed.data() + at[e]);
+            for (int i = 0; i < c.I_moe; ++i) sxd[i] = 0x3C00;   // fp16 1.0
+            const size_t dn_b = static_cast<size_t>(c.D) * c.I_moe / 256 * sk_bytes(en.dn_code_id);
+            std::memcpy(packed.data() + at[e] + sx, raw.data() + en.body_offset, static_cast<size_t>(en.dn_offset) + dn_b);
+        }
+        raw.clear();
+        raw.shrink_to_fit();
+        if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.sec4), cur), "cudaMalloc (MTP experts)", err) ||
+            !cu_ok(cudaMemcpy(I.sec4, packed.data(), cur, cudaMemcpyHostToDevice), "MTP experts H2D", err))
+            return false;
+        I.expert_bytes = cur;
+        std::vector<const uint8_t*> slabs(c.n_exp);
+        for (int e = 0; e < c.n_exp; ++e) slabs[e] = I.sec4 + desc[e].off;
         if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_experts), desc.size() * sizeof(ExpertDesc)), "MTP expert table", err) ||
             !cu_ok(cudaMemcpy(I.d_experts, desc.data(), desc.size() * sizeof(ExpertDesc), cudaMemcpyHostToDevice), "MTP expert table H2D", err) ||
             !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.slab_tab), slabs.size() * sizeof(void*)), "MTP slab table", err) ||
