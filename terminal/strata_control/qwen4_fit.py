@@ -32,7 +32,8 @@ GGUF_BUILD = "UD-Q4_K_XL"
 GGUF_TRUNK_BYTES = 24_719_106_144          # shard 1 (the model without the PLE table), the real size
 GGUF_PLE_BYTES = 11_520_258_240            # shard 2: the per_layer_token_embd (IQ4_NL), the real size
 GGUF_MMPROJ_BYTES = 902_822_144            # mmproj-BF16.gguf, the real size
-GGUF_MTP_BYTES = 2_006_805_984             # mtp-Qwen4-35B-A3B-Q8_0.gguf (the runtime made from it is 1.9 GB and sits on the card: 1.99 GB of VRAM)
+GGUF_MTP_BYTES = 923 * 2 ** 20            # the BF16-route drafter runtime (#7779, built at install): 923 MiB on the card (the Unsloth Q8_0 sidecar's 1.95 GB is no longer used)
+GGUF_MTP_FETCH_BYTES = 5_200_000_000       # ESTIMATE: the BF16 `mtp.*` tensors of the Qwen repo that the install reads by range requests (the fused experts dominate); temporary, deleted once the runtime is built
 GGUF_VRAM_MIN_GIB = 22.0                   # ESTIMATE: same floor as Balanced (a 24 GB card holds the trunk)
 
 # ---- THE table of the build rule: the video memory a card needs for each build (GiB, as the driver reports it: a 24 GB card shows about 23.99, a 32 GB card about 31.8) ----
@@ -46,7 +47,15 @@ DEFAULT_CONTEXT = 131072
 CONTEXTS = [8192, 32768, 65536, 131072, 262144]
 MAX_CONTEXT = 262144
 #: K/V of the 10 full-attention layers: 2 KV heads x head_dim 256 x (K + V) x 2 bytes, a token; the 30 GDN layers keep a fixed state (about 63 MB a sequence)
-KV_BYTES_PER_TOKEN = 10 * 2 * 256 * 2 * 2
+#: the K/V cache bytes per token by format (Q4-KV's real numbers, 10 quasi-sparse-attention layers x 2 KV heads x 256; NOT the 13-layer tables of setup.py / vram_fit.py): fp16 20,480, int8 and fp8 10,560,
+#: k8v4 8,160, q4_0 5,760 (at 32K: 0.67 / 0.35 / 0.27 / 0.19 GB).  ONE table; the 30 GDN layers keep a fixed state (GDN_STATE_BYTES) whatever the format.
+KV_BYTES_PER_TOKEN = {"fp16": 20_480, "int8": 10_560, "fp8": 10_560, "k8v4": 8_160, "q4_0": 5_760}
+DEFAULT_KV = "fp16"                # the format of the .strata builds and of every caller that names none (the GGUF build's default is qwen4_family.KV_DEFAULT["gguf"])
+
+
+def kv_bytes_per_token(kv: str | None = None) -> int:
+    """The K/V bytes per token of a format; an unknown or missing word counts as fp16."""
+    return KV_BYTES_PER_TOKEN.get(str(kv or DEFAULT_KV).lower(), KV_BYTES_PER_TOKEN[DEFAULT_KV])
 GDN_STATE_BYTES = 30 * 32 * 128 * 128 * 4
 WORK_GIB = 1.5                    # CUDA / HIP / Metal context, activations and the engine's buffers beside the weights
 VISION_GPU_GIB = 1.2              # the picture encoder's weights (0.83 GB) and its activations while it runs
@@ -68,10 +77,10 @@ def gib(nbytes: float) -> float:
     return float(nbytes) / GIB
 
 
-def kv_gib(ctx: int | None = None, parallel: int = 1) -> float:
+def kv_gib(ctx: int | None = None, parallel: int = 1, kv: str | None = None) -> float:
     """The K/V and state memory of `ctx` tokens (GiB); `parallel` sequences keep their own."""
     c = int(ctx or DEFAULT_CONTEXT)
-    return (c * KV_BYTES_PER_TOKEN + GDN_STATE_BYTES) * max(1, int(parallel)) / GIB
+    return (c * kv_bytes_per_token(kv) + GDN_STATE_BYTES) * max(1, int(parallel)) / GIB
 
 
 def weights_gib(build: str, vision: bool = False, mtp: bool = False, loop: bool = False) -> float:
@@ -80,9 +89,9 @@ def weights_gib(build: str, vision: bool = False, mtp: bool = False, loop: bool 
     return n / GIB + (VISION_GPU_GIB if vision else 0.0)
 
 
-def vram_need_gib(build: str, ctx: int | None = None, vision: bool = False, mtp: bool = False, loop: bool = False) -> float:
+def vram_need_gib(build: str, ctx: int | None = None, vision: bool = False, mtp: bool = False, loop: bool = False, kv: str | None = None) -> float:
     """The video memory to keep the whole build on the card."""
-    return weights_gib(build, vision, mtp, loop) + kv_gib(ctx) + WORK_GIB
+    return weights_gib(build, vision, mtp, loop) + kv_gib(ctx, kv=kv) + WORK_GIB
 
 
 def ple_gib(ple: str) -> float:
@@ -92,6 +101,34 @@ def ple_gib(ple: str) -> float:
 def disk_gb(build: str, ple: str = "Q4", vision: bool = True, mtp: bool = True, loop: bool = False) -> float:
     """The download of one choice (GB, as the file sizes say)."""
     return gb(BUILD_BYTES[build] + PLE_BYTES[ple] + (VISION_BYTES if vision else 0) + (MTP_BYTES if mtp else 0) + (LOOP_BYTES if loop else 0))
+
+
+# ---- fit facts measured by Q4-CORE and Q4-SMALL (2026-12-04), ONE table each ----
+#: the .strata builds on the standalone strata-q4-lite engine are fully resident today: Compact needs 12.9 GiB of video memory (trunk 2.6 + experts 8.2 + reserve), so it loads from 16 GB cards up and a 10 to 12 GB
+#: card fails with "not enough device memory"; Balanced about 22 GB and Ultra about 29 GB (Q4-CORE).  Below its floor a build is "short" until the engine's memory tiering (Q4-ELASTIC) lands; the GGUF build
+#: (UD-Q4_K_XL) does run there.  A unified pool has no floor of its own (the pool rule counts it).
+STRATA_MIN_VRAM_GIB = {"Compact": 13.0, "Balanced": 22.0, "Ultra": 29.0}
+STRATA_ELASTIC_NOTE = "needs more video memory until the engine's memory tiering lands"
+#: the GGUF build (UD-Q4_K_XL) runs on every tested card with `--expert-cache auto` (the experts that do not fit the card go to RAM; the PLE table, 10.7 GiB, sits in RAM): about 64 GB of RAM in all is the
+#: recommended amount (a warning below it, never a refusal).  All 10240 expert slots fit video memory only on a 32 GB card; slots held by card size (informational, no limit): 16 GB ~5800, 12 GB ~3800, 10 GB ~2700, 8 GB ~1500 to 2000.
+GGUF_RAM_NEED_GIB = 64.0
+GGUF_EXPERT_SLOTS_TOTAL = 10240
+GGUF_EXPERT_SLOTS_BY_VRAM = ((32.0, 10240), (16.0, 5800), (12.0, 3800), (10.0, 2700), (8.0, 1500))
+
+
+def gguf_expert_slots(vram_gib: float | None) -> int | None:
+    """About how many of the 10240 expert slots a discrete card of `vram_gib` holds (the largest row of GGUF_EXPERT_SLOTS_BY_VRAM it reaches); None below 8 GB or unknown.  Informational."""
+    if not vram_gib:
+        return None
+    for floor, slots in GGUF_EXPERT_SLOTS_BY_VRAM:
+        if float(vram_gib) >= floor:
+            return slots
+    return None
+
+
+def strata_below_floor(build: str, vram_gib: float | None, unified: bool = False) -> bool:
+    """Is this .strata build short of video memory on this discrete card (below STRATA_MIN_VRAM_GIB)?  Never for the GGUF build, a unified pool or an unknown card."""
+    return (not unified) and build in STRATA_MIN_VRAM_GIB and vram_gib is not None and 0 < float(vram_gib) < STRATA_MIN_VRAM_GIB[build]
 
 
 # ---- the rule ----
@@ -128,9 +165,11 @@ def ple_for(build: str, ram_gib: float | None, vram_gib: float | None = None, *,
     return "Q8" if ram >= ple_gib("Q8") + spill + OS_RESERVE_GIB + PLE_Q8_RAM_EXTRA_GIB else "Q4"
 
 
-def mode_of(build: str, vram_gib: float | None, ram_gib: float, ple: str = "Q4", *, unified: bool = False, ctx: int | None = None, vision: bool = False, mtp: bool = False, loop: bool = False) -> str:
+def mode_of(build: str, vram_gib: float | None, ram_gib: float, ple: str = "Q4", *, unified: bool = False, ctx: int | None = None, vision: bool = False, mtp: bool = False, loop: bool = False, kv: str | None = None) -> str:
     """"resident" / "hybrid" / "unified" / "short": where the build lives on this PC."""
-    need = vram_need_gib(build, ctx, vision, mtp, loop)
+    if strata_below_floor(build, vram_gib, unified):          # the standalone engine holds the whole build on the card today
+        return "short"
+    need = vram_need_gib(build, ctx, vision, mtp, loop, kv)
     if unified:
         return "unified" if need + ple_gib(ple) <= float(vram_gib or ram_gib or 0.0) - UMA_RESERVE_GIB else "short"
     spill = max(0.0, need - float(vram_gib or 0.0))
@@ -150,21 +189,23 @@ def recommend(vram_gib: float | None, ram_gib: float, *, unified: bool = False, 
 
 
 def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: int | None = None, disk_free_gb: float | None = None, build: str | None = None,
-           ple: str | None = None, vision: bool = True, mtp: bool = True, loop: bool = False, backend: str | None = None) -> dict:
+           ple: str | None = None, vision: bool = True, mtp: bool = True, loop: bool = False, backend: str | None = None, kv: str | None = None) -> dict:
     """The whole answer for one PC: the chosen build and PLE table (the person's word wins over the rule), where it lives (`mode`), the files and the download, and the warnings.
     {"build", "ple", "mode", "mode_words", "vram_need_gib", "ram_need_gib", "download_gb", "files", "warnings", "recommended": {"build", "ple"}}."""
     rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx)
     b = build if build in BUILD_BYTES else rec["build"]
     p = ple if ple in PLE_BYTES else (rec["ple"] if not build or b == rec["build"] else ple_for(b, ram_gib, vram_gib, unified=unified, pool_gib=vram_gib if unified else None, ctx=ctx))
-    mode = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx, vision=False, mtp=mtp, loop=loop)
-    need = vram_need_gib(b, ctx, False, mtp, loop)
+    mode = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx, vision=False, mtp=mtp, loop=loop, kv=kv)
+    need = vram_need_gib(b, ctx, False, mtp, loop, kv)
     warnings: list[str] = []
     if unified:
         ram_need = need + ple_gib(p) + UMA_RESERVE_GIB
     else:
         spill = max(0.0, need - float(vram_gib or 0.0)) if vram_gib else need
         ram_need = ple_gib(p) + spill + OS_RESERVE_GIB
-    if mode == "short":
+    if strata_below_floor(b, vram_gib, unified):
+        warnings.append(f"{b} needs {STRATA_MIN_VRAM_GIB[b]:g} GB of video memory on a card of this make: a card of {vram_gib:.0f} GB {STRATA_ELASTIC_NOTE}. UD-Q4_K_XL (the Unsloth GGUF build) does run on this card.")
+    elif mode == "short":
         warnings.append(f"{b} with the {p} PLE table needs about {ram_need:.0f} GiB of memory in all (video memory and RAM together); this PC has less, so it may not load or may be very slow. A smaller build is better here.")
     elif not unified and vram_gib and vram_gib < COMPACT_COMFORT_GIB and b == "Compact":
         warnings.append(f"A card of {vram_gib:.0f} GB holds only part of Compact; the rest of the model is read from RAM, which is slower.")
@@ -219,8 +260,10 @@ ENGINE_PICK = (
     {"key": "rtx30", "label": "RTX 30 / A-series (Ampere)", "backend": "cuda", "arch": (80, 86, 87), "cuda": 13, "level": "compiled"},
     {"key": "rtx40", "label": "RTX 40 (Ada)", "backend": "cuda", "arch": (89,), "cuda": 13, "level": "compiled"},
     {"key": "hopper", "label": "H100 (Hopper)", "backend": "cuda", "arch": (90,), "cuda": 13, "level": "compiled"},
-    {"key": "rtx50", "label": "RTX 50 / Blackwell", "backend": "cuda", "arch": (100, 103, 120), "cuda": 13, "level": "compiled"},
-    {"key": "spark", "label": "DGX Spark (GB10)", "backend": "cuda", "arch": (121,), "cuda": 13, "level": "compiled", "unified": True},
+    #: Blackwell (sm_100 / 103 / 120 / 121) runs ONLY the CUDA 13 engine: a CUDA 12.8 build measured 28 tok/s on an RTX 5090 against 249 on CUDA 13 (Q4-SMALL), so `cuda12_allowed` is False: no
+    #: setting and no old driver picks the CUDA 12 package for these (setup.cuda_choice says "update the NVIDIA driver").  Only an explicit `--cuda 12` still wins, with the speed warning.
+    {"key": "rtx50", "label": "RTX 50 / Blackwell", "backend": "cuda", "arch": (100, 103, 120), "cuda": 13, "cuda12_allowed": False, "level": "compiled"},
+    {"key": "spark", "label": "DGX Spark (GB10)", "backend": "cuda", "arch": (121,), "cuda": 13, "cuda12_allowed": False, "level": "compiled", "unified": True},
     {"key": "rdna2", "label": "Radeon RX 6000 (RDNA 2)", "backend": "hip", "gfx": ("gfx1030", "gfx1031", "gfx1032", "gfx1034"), "level": "compiled"},
     {"key": "rdna3", "label": "Radeon RX 7000 / Pro W7000 (RDNA 3)", "backend": "hip", "gfx": ("gfx1100", "gfx1101", "gfx1102"), "level": "compiled"},
     {"key": "rdna4", "label": "Radeon RX 9000 / AI PRO R9700 (RDNA 4)", "backend": "hip", "gfx": ("gfx1200", "gfx1201"), "level": "compiled"},
@@ -269,6 +312,69 @@ def cuda_toolkit(arch) -> int:
     """12 or 13 for a compute capability (13 for Turing and newer; unknown is 13)."""
     row = engine_pick("cuda", arch)
     return int(row.get("cuda") or 13)
+
+
+# ---- MTP Auto (owner decision 2026-12-04): the draft layer is ON by default for every discrete card of MTP_AUTO_MIN_VRAM_GIB or more and for a unified pool, OFF below; `--mtp on|off` always wins ----
+#: ONE table for the threshold (GiB of video memory on a DISCRETE card; a unified pool always counts as on).  ESTIMATE-free: the owner's rule.  The measured speeds behind the cards that are off are
+#: Q4-SMALL's (2080 Ti 11 GB 64 tok/s without MTP against 60 with the 1.95 GB drafter; 3060 12 GB 66 against 59; on: 4060 Ti 16 GB 68 to 90, V100 32 GB 106 to 144, 5090 249 to 285).
+MTP_AUTO_MIN_VRAM_GIB = 6.0        # the owner's rule (>= 6 GB); Q4-SMALL measured the gain from 8 GB up (5060 8 GB: 62 -> 76 tok/s) and recommends 8, the 6 GB line stays
+#: THE per-card fallback: a card whose name contains one of these words (lower case) has the draft layer OFF under Auto because it MEASURED slower there; {name word: why}.  Empty until Q4-SMALL's rows
+#: name a card (2080 Ti, 3060 with the big drafter; a card may go back to on when the smaller drafter wins there).  An explicit `--mtp on` still forces it.
+MTP_AUTO_OFF_CARDS: dict = {}
+
+
+def mtp_auto_off_card(card_name) -> str | None:
+    """Why Auto leaves the draft layer off on this card (it measured slower there), or None when the card is not in MTP_AUTO_OFF_CARDS."""
+    low = str(card_name or "").lower()
+    for word, why in MTP_AUTO_OFF_CARDS.items():
+        if str(word).lower() in low:
+            return str(why)
+    return None
+
+
+def mtp_auto_on(vram_gib: float | None, unified: bool = False, build: str | None = None, card_name: str | None = None) -> bool:
+    """What `--mtp auto` (the default) comes to: True for a unified pool and for a discrete card of MTP_AUTO_MIN_VRAM_GIB or more, False below that and for a card in MTP_AUTO_OFF_CARDS.  (`build` is
+    for a future per-build row: the .strata builds' sidecar is 0.35 GB and the GGUF build's 1.95 GB drafter follow the same rule today.)"""
+    if unified:
+        return True
+    if mtp_auto_off_card(card_name) is not None:
+        return False
+    return bool(vram_gib) and float(vram_gib) >= MTP_AUTO_MIN_VRAM_GIB
+
+
+def mtp_mode_resolved(word: str | None, vram_gib: float | None, unified: bool = False, build: str | None = None, card_name: str | None = None) -> str:
+    """The draft-layer mode of a start: an explicit "on" or "off" wins; "auto" (or nothing said) is "auto" (the engine decides at start) where mtp_auto_on, else "off"."""
+    w = str(word or "auto").lower()
+    if w in ("on", "off"):
+        return w
+    return "auto" if mtp_auto_on(vram_gib, unified, build, card_name) else "off"
+
+
+def mtp_auto_note(vram_gib: float | None, card_name: str | None = None) -> str:
+    """The plain sentence for an Auto that resolved to off: the card is under the threshold, or it is a card that measured slower."""
+    why = mtp_auto_off_card(card_name)
+    if why:
+        return f"The draft layer (MTP) is off by default on this card because it measured slower here ({why}); --mtp on turns it on."
+    return f"The draft layer (MTP) is off by default on a card under {MTP_AUTO_MIN_VRAM_GIB:g} GB; --mtp on turns it on."
+
+
+AUTO_HELP = f"Auto turns the draft layer on for graphics cards of {MTP_AUTO_MIN_VRAM_GIB:g} GB or more."
+
+#: the speculative depth K of the draft layer (`--spec K --spec-min-p 0.5`): 3 on EVERY card (Q4-SMALL, GGUF path, decode tok/s without MTP / Q8 sidecar K=3 / BF16 drafter K=3 / BF16 K=4: 5090 248/346/344/327,
+#: 5080 16G 134/185/182/186, 5070 Ti 16G 134/174/184/178, 3080 10G 100/116/127/118, 3060 12G 61/71/86/69, 5060 8G 62/69/76/73: K=4 is never clearly better and loses on the 5090, 3080, 3060 and 5060).  One
+#: default, no boundary; MTP_SPEC_BY_CARD overrides by card-name substring (lower case) once a card is measured to want another K.
+MTP_SPEC_DEFAULT = 3
+MTP_SPEC_BY_CARD: dict = {}
+MTP_SPEC_MIN_P = 0.5
+
+
+def mtp_spec_k(card_name: str | None = None) -> int:
+    """The K of `--spec K` for this card: a per-card override first, else MTP_SPEC_DEFAULT (3)."""
+    low = str(card_name or "").lower()
+    for word, k in MTP_SPEC_BY_CARD.items():
+        if str(word).lower() in low:
+            return int(k)
+    return MTP_SPEC_DEFAULT
 
 
 # ---- the engine's "needs a newer engine" words (Inkling's and Ling's pattern): an engine that is installed but too old for this family ----

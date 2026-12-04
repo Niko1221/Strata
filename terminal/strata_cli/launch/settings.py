@@ -518,12 +518,13 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
         return out
     if s.model == "UD-Q4_K_XL":                               # the fourth build (Unsloth's GGUF): never recommended, its own memory estimate (qwen4_fit.GGUF_*), no PLE file of its own
         return _check_qwen4_gguf(s, vram_gb=vram_gb, ram_gb=ram_gb, disk_free_gb=disk_free_gb, unified=unified, vendor=vendor, cards=cards)
+    be = {"amd": "hip", "apple": "metal"}.get(str(vendor or "").lower()) or "cuda"
     try:
         from strata_control import qwen4_family, qwen4_fit
         build = s.model if s.model in qwen4_fit.BUILD_BYTES else None
         ple = str(s.ple).upper() if s.ple else None
         adv = qwen4_fit.advise(vram_gb, float(ram_gb or 0.0), unified=bool(unified), disk_free_gb=disk_free_gb, ctx=s.context, build=build,
-                               ple=ple if ple in qwen4_fit.PLE_BYTES else None, vision=s.vision not in ("off", "no"), mtp=s.mtp != "off", loop=s.loop == "on" and qwen4_family.LOOP_ENGINE_READY)
+                               ple=ple if ple in qwen4_fit.PLE_BYTES else None, vision=s.vision not in ("off", "no"), mtp=s.mtp != "off", loop=s.loop == "on" and qwen4_family.loop_ready(build or qwen4_fit.recommend(vram_gb, float(ram_gb or 0.0), unified=bool(unified))["build"], be))
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     v = str(vendor or "").lower()
@@ -547,12 +548,23 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
     if s.mtp == "on":
         out.append(Notice("warn", "MTP drafts several tokens per step: the model's own multi-token-prediction layer proposes them and the model checks them in one pass, so the answers are the same.",
                           "Take --mtp on away (or --mtp off) to start without it."))
+    if s.kv:                                                  # the K/V format: a word this build does not take is said once (qwen4_family.KV_CHOICES)
+        _, kv_note = qwen4_family.kv_word(s.kv, adv.get("build"), backend)
+        if kv_note:
+            out.append(Notice("warn", kv_note, ""))
+    if (s.mtp in (None, "auto")) and not qwen4_fit.mtp_auto_on(vram_gb, bool(unified), adv.get("build"), ((cards or [{}])[0] or {}).get("name")):          # MTP Auto resolves to off here
+        out.append(Notice("warn", qwen4_fit.mtp_auto_note(vram_gb, ((cards or [{}])[0] or {}).get("name")), ""))
+    if adv.get("build") in qwen4_family.BUILDS:               # a .strata build: the engine has no MTP, pictures or server mode yet (qwen4_family.STRATA_BUILD_FLAG_READY)
+        if not (qwen4_family.mtp_ready(adv["build"]) and qwen4_family.vision_ready(adv["build"])):
+            out.append(Notice("warn", qwen4_family.STRATA_COMING_NOTE, ""))
+        if not qwen4_family.strata_serve_ready():
+            out.append(Notice("warn", qwen4_family.STRATA_SERVE_NOTE, ""))
     if s.loop == "on":
         from strata_control import qwen4_family
         if s.custom_id or s.model_path and qwen4_family.build_of_file(s.model_path) is None:
             out.append(Notice("warn", "--loop is for Strata's own Qwen4-35B-A3B builds only and is not used with other files.", ""))
-        elif not qwen4_family.LOOP_ENGINE_READY:
-            out.append(Notice("warn", qwen4_family.LOOP_COMING_NOTE, ""))
+        elif not qwen4_family.loop_ready(adv["build"], be):
+            out.append(Notice("warn", qwen4_family.loop_coming_note(adv["build"], be), ""))
         else:
             out.append(Notice("warn", qwen4_family.LOOP_HELP, "Take --loop on away (or --loop off) for the normal speed."))
     return out
@@ -590,13 +602,16 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
     if short:
         out.append(Notice("warn", f"{qwen4_family.GGUF_TITLE} needs about {total:.0f} GiB of memory in all (video memory and RAM together, an estimate); this computer has less, so it may not load or may be very slow.",
                           "Compact, Balanced or Ultra fit a smaller computer."))
+    if (s.mtp in (None, "auto")) and not qwen4_fit.mtp_auto_on(vram_gb, bool(unified), qwen4_family.GGUF_BUILD, ((cards or [{}])[0] or {}).get("name")):          # MTP Auto resolves to off here
+        out.append(Notice("warn", qwen4_fit.mtp_auto_note(vram_gb, ((cards or [{}])[0] or {}).get("name")), ""))
     if s.ple:
         out.append(Notice("warn", f"--ple is not used with {qwen4_family.GGUF_TITLE}: its PLE table is in the second file.", ""))
     if s.loop == "on":
-        if qwen4_family.LOOP_ENGINE_READY:
+        gbe = {"amd": "hip", "apple": "metal"}.get(str(vendor or "").lower()) or "cuda"
+        if qwen4_family.loop_ready(qwen4_family.GGUF_BUILD, gbe):
             out.append(Notice("warn", qwen4_family.LOOP_HELP, "Take --loop on away (or --loop off) for the normal speed."))
         else:
-            out.append(Notice("warn", qwen4_family.LOOP_COMING_NOTE, ""))
+            out.append(Notice("warn", qwen4_family.loop_coming_note(qwen4_family.GGUF_BUILD, gbe), ""))
     return out
 
 

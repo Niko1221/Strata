@@ -6300,6 +6300,10 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
         return false;
     }
     try {
+        {   // a Qwen4 .strata model: the routed experts are in the owner's file (qwen4exp.strata_experts names it; the Metal window reads them), not in this GGUF
+            strata::GgufFile head(gguf);
+            if (head.get("qwen4exp.strata_experts") != nullptr) return true;
+        }
         std::map<std::string, std::unique_ptr<strata::GgufFile>> files;
         for (int64_t l = 0; l < lay.n_layers; ++l) {
             const auto& fm = lay.fmt[(size_t) l];
