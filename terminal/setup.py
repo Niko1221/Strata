@@ -7827,6 +7827,51 @@ def flag_value(args: list, flag: str):
     return None
 
 
+def _drop_flags(cfg: dict, flags) -> list[str]:
+    """Take every option in `flags` (with its value) out of the config's "args" and "user_args"; returns the ones that were there."""
+    gone = []
+    for key in ("args", user_args.USER_KEY):
+        if isinstance(cfg.get(key), list):
+            kept = [g for g in user_args.groups(cfg[key]) if user_args.flag_of(g) not in flags]
+            gone += [user_args.flag_of(g) for g in user_args.groups(cfg[key]) if user_args.flag_of(g) in flags]
+            cfg[key] = user_args.flat(kept)
+    if not cfg.get(user_args.USER_KEY):
+        cfg.pop(user_args.USER_KEY, None)
+    return gone
+
+
+def qwen4_off_cleaner(a, loop_on: bool):
+    """The `after_carry` of a Qwen4 setup run: what this run says is OFF is off in the file it writes.  carry_over keeps every key setup does not write, and setup writes the Loop and the draft-layer
+    keys only when they are on, so an earlier On came back after `--loop off` / `--mtp off`; the engine then started with `--loop-adapter … --loop-passes 2` / `--mtp … --spec 3` from the stale keys and
+    from the Loop flags the app keeps in "user_args" (either spelling).  Said off here (or Loop asked for where the engine has none): the keys, the flags in "args" and in "user_args" go, and an explicit
+    `--mtp off` also writes the app's own switch ("mtp": false), which serve reads at every start.  Nothing said: the earlier choice stays, as before."""
+    def clean(cfg: dict) -> None:
+        if cfg.get("arch") != qwen4_family.ARCH:
+            return
+        said_loop, said_mtp = getattr(a, "loop", None), qwen4_mtp_choice(a)
+        if said_loop == "off" or (said_loop == "on" and not loop_on):
+            for key in (qwen4_family.LOOP_CONFIG_KEY, qwen4_family.LOOP_DIRECT_CONFIG_KEY):
+                cfg.pop(key, None)
+            _drop_flags(cfg, frozenset(qwen4_family.ALL_LOOP_FLAGS))
+        if said_mtp == "off":
+            for key in (qwen4_family.MTP_CONFIG_KEY, qwen4_family.MTP_MODE_KEY, qwen4_family.MTP_SPEC_CONFIG_KEY):
+                cfg.pop(key, None)
+            _drop_flags(cfg, frozenset(draft_layer.MTP_FLAGS))
+            cfg["mtp"] = False
+        elif said_mtp in ("on", "auto") and cfg.get("mtp") is False:
+            cfg.pop("mtp", None)                                   # asked for again: the old switch must not hold it off
+    return clean
+
+
+def ling32_off_cleaner(a):
+    """Same for Ling-3.2-Air: `--mtp off` drops the sidecar's keys (setup writes them only when on, carry_over would bring the earlier ones back)."""
+    def clean(cfg: dict) -> None:
+        if ling32_mtp_choice(a) == "off":
+            for key in (ling32_family.MTP_CONFIG_KEY, ling32_family.MTP_MODE_KEY):
+                cfg.pop(key, None)
+    return clean
+
+
 def carry_profile_args(old: dict, cfg: dict) -> list[str]:
     """#775: a learned expert profile the user wired in by hand (--expert-profile <their file>, --expert-profile-save
     <file>) survives a setup run: setup writes the shipped profile, which a measured one of their own beats (2.5-3.1x at
@@ -11152,7 +11197,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
     if a.browser is not None:
         cfg["open_browser"] = a.browser
     cfg_path = home() / f"strata-{tag.lower()}.json"
-    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
+    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a), after_carry=ling32_off_cleaner(a))
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
     ok(f"start script: {script.name}")
     say()
@@ -11581,7 +11626,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if a.browser is not None:
         cfg["open_browser"] = a.browser
     cfg_path = home() / f"strata-{tag.lower()}.json"
-    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
+    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a), after_carry=qwen4_off_cleaner(a, loop_on))
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
     ok(f"start script: {script.name}")
     say()
@@ -11876,7 +11921,7 @@ def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, 
     if a.browser is not None:
         cfg["open_browser"] = a.browser
     cfg_path = home() / f"strata-{tag.lower()}.json"
-    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
+    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a), after_carry=qwen4_off_cleaner(a, loop_on))
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
     ok(f"start script: {script.name}")
     say()
@@ -12058,7 +12103,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     if a.browser is not None:
         cfg["open_browser"] = a.browser
     cfg_path = home() / f"strata-{tag.lower()}.json"
-    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
+    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a), after_carry=qwen4_off_cleaner(a, loop_on))
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
     ok(f"start script: {script.name}")
     say()

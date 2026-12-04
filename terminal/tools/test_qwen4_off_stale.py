@@ -1,0 +1,243 @@
+"""Off means off (owner: "why cant loop be turned off????"; APP-QA's drafting twin): the Loop and the draft layer (MTP) that a person turned Off in the app start the engine again.
+
+Cause: setup writes the Loop keys (qwen4_loop, loop_direct_t1) and the draft-layer keys (qwen4_mtp, qwen4_mtp_mode, qwen4_mtp_spec) only when they are ON, and setup.carry_over keeps every key it does not
+write, so `--loop off` / `--mtp off` brought the earlier On back from the old file; and the app keeps the Loop flags in "user_args" (either spelling), which setup and every start put back over the generated
+arguments.  Fixed twice, at the source and at the start:
+
+* setup (`qwen4_off_cleaner`, the `after_carry` of the three Qwen4 installs, and Ling's for its sidecar): what the run says is off is off in the file: the keys, the flags in "args" and "user_args", and an
+  explicit `--mtp off` also writes the app's own switch "mtp": false.  Nothing said: the earlier choice stays.
+* serve (serve/qwen4_kind.py, both engines): no Loop key = no Loop flag of either spelling reaches the engine, whoever wrote it; "mtp": false (or the mode word off) = no sidecar and no --mtp / --spec-min-p,
+  over any stale key or flag.
+
+    python -m pytest tools/test_qwen4_off_stale.py
+"""
+from __future__ import annotations
+
+import copy
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(1, str(HERE.parent))
+import setup  # noqa: E402
+import test_setup_qwen4 as T  # noqa: E402
+from serve import qwen4_kind as K  # noqa: E402
+from serve import server  # noqa: E402
+from strata_control import ling32_family, qwen4_family as F, user_args  # noqa: E402
+
+LOOP = "C:/m/Qwen4-35B-A3B-Loop.safetensors"
+MTP = "C:/m/mtp.strata"
+BOTH_SPELLINGS = ["--loop-adapter", LOOP, "--loop-passes", "2", "--loop-coda", "universal", "--loop", "2", "--loop-file", LOOP, "--loop-direct-t1"]
+EXE = "C:/engine/strata-q4-lite.exe"
+
+
+def old_on(build_args: list, *, mtp_mode: str = "on", hand: bool = True) -> dict:
+    """The run config of a model whose Loop and draft layer were On: setup's keys, the flags in "args", and the app's copy of the Loop flags in "user_args"."""
+    args = list(build_args) + BOTH_SPELLINGS + ["--mtp", MTP, "--spec", "3", "--spec-min-p", "0.5"]
+    cfg = {"arch": F.ARCH, "model_name": "x", "args": args, "args_written": list(args), F.LOOP_CONFIG_KEY: LOOP, F.LOOP_DIRECT_CONFIG_KEY: True,
+           F.MTP_CONFIG_KEY: MTP, F.MTP_MODE_KEY: mtp_mode, F.MTP_SPEC_CONFIG_KEY: 3}
+    if hand:
+        cfg["user_args"] = ["--loop-adapter", LOOP, "--loop-passes", "2", "--loop", "2", "--loop-file", LOOP]
+    return cfg
+
+
+def run_setup_over(old: dict, run_install, **kw) -> dict:
+    """Run a real Qwen4 install (a harness of tools/test_setup_qwen4.py: the outside world replaced) and write its config over `old` as setup does: carry_over, then the `after_carry` it passed."""
+    cleaners = []
+    real = setup.qwen4_off_cleaner
+
+    def spy(a, loop_on):
+        cleaners.append(real(a, loop_on))
+        return cleaners[-1]
+    with mock.patch.object(setup, "qwen4_off_cleaner", side_effect=spy):
+        rc, written, *_ = run_install(**kw)
+    assert rc == 0 and cleaners, "the install must hand its after_carry to write_setup_config"
+    new = copy.deepcopy(written["cfg"])
+    setup.carry_over(copy.deepcopy(old), new, [])
+    cleaners[-1](new)
+    user_args.stamp(new)                                              # write_setup_config stamps args_written after the cleaner
+    return new
+
+
+def flags_of(args) -> set:
+    return {a for a in (args or []) if str(a).startswith("--")}
+
+
+class SetupOff(unittest.TestCase):
+    """Off in setup, for the .strata build (standalone host) and the GGUF build, from every earlier state."""
+
+    def strata(self, old, **kw):
+        return run_setup_over(old, T.Install().run_install, model="Balanced", ple="q4", **kw)
+
+    def gguf(self, old, **kw):
+        with mock.patch.dict(F.FILES, T.TINY):
+            return run_setup_over(old, lambda **k: T.GgufBuild().run_install(source=True, **k), model="UD-Q4_K_XL", **kw)
+
+    def builds(self):
+        yield "strata", self.strata, ["--model", "C:/m/Qwen4-35B-A3B-Balanced.strata"]
+        yield "gguf", self.gguf, ["--native", "C:/m/trunk40.gguf"]
+
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, T.STRATA_READY)
+    @mock.patch.dict(F.LOOP_READY, T.ALL_READY)
+    def test_loop_on_then_off_leaves_nothing_in_any_spelling(self):
+        for name, run, base in self.builds():
+            with self.subTest(build=name):
+                cfg = run(old_on(base), loop="off")
+                self.assertNotIn(F.LOOP_CONFIG_KEY, cfg)
+                self.assertNotIn(F.LOOP_DIRECT_CONFIG_KEY, cfg)
+                for flag in F.ALL_LOOP_FLAGS:
+                    self.assertNotIn(flag, cfg["args"], flag)
+                    self.assertNotIn(flag, cfg.get("user_args") or [], flag)
+                self.assertNotIn(LOOP, " ".join(map(str, cfg["args"])))
+                self.assertEqual(flags_of(cfg["args_written"]) & set(F.ALL_LOOP_FLAGS), set())
+
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, T.STRATA_READY)
+    @mock.patch.dict(F.LOOP_READY, T.ALL_READY)
+    def test_mtp_on_or_auto_then_off_leaves_no_sidecar_and_the_switch_says_off(self):
+        for name, run, base in self.builds():
+            for mode in ("on", "auto"):
+                with self.subTest(build=name, was=mode):
+                    cfg = run(old_on(base, mtp_mode=mode), mtp="off")
+                    for key in (F.MTP_CONFIG_KEY, F.MTP_MODE_KEY, F.MTP_SPEC_CONFIG_KEY):
+                        self.assertNotIn(key, cfg, key)
+                    self.assertIs(cfg["mtp"], False)
+                    self.assertNotIn("--mtp", cfg["args"])
+                    self.assertNotIn("--spec-min-p", cfg["args"])
+
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, T.STRATA_READY)
+    @mock.patch.dict(F.LOOP_READY, T.ALL_READY)
+    def test_off_then_setup_again_with_nothing_said_stays_off_and_on_again_turns_on(self):
+        for name, run, base in self.builds():
+            with self.subTest(build=name):
+                off = run(old_on(base), loop="off", mtp="off")
+                again = run(off)                                           # the next setup says nothing about either
+                self.assertNotIn(F.LOOP_CONFIG_KEY, again)
+                for flag in F.ALL_LOOP_FLAGS:
+                    self.assertNotIn(flag, again["args"])
+                self.assertIs(again["mtp"], False, "the switch the person's Off wrote is carried")
+                self.assertNotIn("--mtp", again["args"])
+                back = run(again, loop="on", mtp="on")                     # and On again really is On
+                self.assertTrue(str(back[F.LOOP_CONFIG_KEY]).endswith("Loop.safetensors"))
+                self.assertIn("--loop-adapter", back["args"])
+                self.assertNotIn("mtp", back)
+                self.assertEqual(back[F.MTP_MODE_KEY], "on")
+
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, T.STRATA_READY)
+    @mock.patch.dict(F.LOOP_READY, T.ALL_READY)
+    def test_nothing_said_keeps_the_earlier_choice(self):
+        for name, run, base in self.builds():
+            with self.subTest(build=name):
+                cfg = run(old_on(base))
+                self.assertEqual(cfg[F.LOOP_CONFIG_KEY], LOOP)
+                self.assertTrue(cfg[F.MTP_CONFIG_KEY])                            # (this run writes its own sidecar path)
+
+    def test_the_cleaner_alone_for_every_spelling_and_a_loop_that_is_asked_for_where_there_is_none(self):
+        a = T.ns(loop="on")
+        cfg = old_on(["--model", "m"])
+        setup.qwen4_off_cleaner(a, False)(cfg)                            # --loop on, but the engine has none for this build: nothing of it stays
+        self.assertNotIn(F.LOOP_CONFIG_KEY, cfg)
+        for flag in F.ALL_LOOP_FLAGS:
+            self.assertNotIn(flag, cfg["args"])
+        other = {"arch": "qwen3_next", "args": ["--loop", "2"], F.LOOP_CONFIG_KEY: LOOP}
+        setup.qwen4_off_cleaner(T.ns(loop="off", mtp="off"), False)(other)
+        self.assertEqual(other["args"], ["--loop", "2"], "only a Qwen4 config is touched")
+        self.assertIn(F.LOOP_CONFIG_KEY, other)
+
+    def test_ling_mtp_off(self):
+        cfg = {ling32_family.MTP_CONFIG_KEY: "C:/m/l.mtp", ling32_family.MTP_MODE_KEY: "on", "args": []}
+        setup.ling32_off_cleaner(T.ns(mtp="off"))(cfg)
+        self.assertNotIn(ling32_family.MTP_CONFIG_KEY, cfg)
+        self.assertNotIn(ling32_family.MTP_MODE_KEY, cfg)
+        kept = {ling32_family.MTP_CONFIG_KEY: "C:/m/l.mtp", "args": []}
+        setup.ling32_off_cleaner(T.ns(mtp=None))(kept)
+        self.assertIn(ling32_family.MTP_CONFIG_KEY, kept)
+
+
+class ServeOff(unittest.TestCase):
+    """The start: whatever is stale in the file, Off is Off."""
+
+    STRATA = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-balanced", "backend": "cuda", "drafting": "off",
+              "args": ["--model", "C:/m/Qwen4-35B-A3B-Balanced.strata", "--ple-gguf", "C:/m/ple.gguf", "--max-ctx", "32768"]}
+    GGUF = {"exe": "component:strata-q4-lite", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-ud-q4_k_xl", "backend": "cuda", "drafting": "off",
+            "args": ["--native", "C:/m/trunk40.gguf", "--native-dense-gguf", "C:/m/trunk40.gguf", "--ple-gguf", "C:/m/shard2.gguf", "--spec", "2", "--max-context", "32768"]}
+
+    def start(self, cfg, exe=EXE):
+        with mock.patch.object(K, "probe", return_value=None), mock.patch("builtins.print"), \
+                mock.patch.dict(F.STRATA_BUILD_FLAG_READY, T.STRATA_READY), mock.patch.dict(F.LOOP_READY, T.ALL_READY):
+            return server.engine_args(copy.deepcopy(cfg), exe, announce=True)
+
+    def with_files(self, base, **extra):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        loop, mtp = Path(d.name) / F.LOOP_FILE, Path(d.name) / F.MTP_FILE
+        loop.write_bytes(b"l")
+        mtp.write_bytes(b"m")
+        return {**base, **extra}, str(loop), str(mtp)
+
+    def test_stale_loop_flags_without_the_key_never_reach_the_engine(self):
+        for base in (self.STRATA, self.GGUF):
+            for flags in (["--loop-adapter", LOOP, "--loop-passes", "2"], ["--loop", "2", "--loop-file", LOOP], BOTH_SPELLINGS):
+                with self.subTest(model=base["model_name"], flags=flags[:2]):
+                    cfg = {**base, "args": base["args"] + flags, "user_args": flags}
+                    args = self.start(cfg)
+                    for flag in F.ALL_LOOP_FLAGS:
+                        self.assertNotIn(flag, args, flag)
+                    self.assertNotIn(LOOP, args)
+
+    def test_loop_on_still_starts_with_the_loop(self):
+        for base in (self.STRATA, self.GGUF):
+            with self.subTest(model=base["model_name"]):
+                cfg, loop, _ = self.with_files(base)
+                cfg[F.LOOP_CONFIG_KEY] = loop
+                args = self.start(cfg)
+                self.assertEqual(args[args.index("--loop-adapter") + 1], loop)
+                self.assertEqual(args[args.index("--loop-passes") + 1], "2")
+
+    def test_the_sidecar_key_and_flags_never_start_the_draft_layer_when_the_switch_is_off(self):
+        for base in (self.STRATA, self.GGUF):
+            for off in ({"mtp": False}, {F.MTP_MODE_KEY: "off"}):
+                with self.subTest(model=base["model_name"], off=list(off)):
+                    cfg, _, mtp = self.with_files(base, **off)
+                    cfg[F.MTP_CONFIG_KEY] = mtp
+                    cfg.setdefault(F.MTP_MODE_KEY, "on")
+                    cfg["args"] = base["args"] + ["--mtp", mtp, "--spec", "3", "--spec-min-p", "0.5"]
+                    args = self.start(cfg)
+                    for flag in ("--mtp", "--spec-min-p", "--batch-mtp"):
+                        self.assertNotIn(flag, args, flag)
+                    self.assertNotIn(mtp, args)
+                    if base is self.GGUF:
+                        self.assertEqual(args[args.index("--spec") + 1], "2", "the GGUF build keeps its plain --spec 2")
+                    else:
+                        self.assertNotIn("--spec", args)
+
+    def test_the_draft_layer_on_still_starts_with_the_sidecar(self):
+        for base in (self.STRATA, self.GGUF):
+            with self.subTest(model=base["model_name"]):
+                cfg, _, mtp = self.with_files(base)
+                cfg[F.MTP_CONFIG_KEY] = mtp
+                cfg[F.MTP_MODE_KEY] = "on"
+                args = self.start(cfg)
+                self.assertEqual(args[args.index("--mtp") + 1], mtp)
+
+    def test_off_after_on_after_off_after_restart(self):
+        """the same file read again by a new start (an app restart): the keys decide, never an earlier start"""
+        for base in (self.STRATA, self.GGUF):
+            with self.subTest(model=base["model_name"]):
+                cfg, loop, mtp = self.with_files(base)
+                on = {**cfg, F.LOOP_CONFIG_KEY: loop, F.MTP_CONFIG_KEY: mtp, F.MTP_MODE_KEY: "on"}
+                off = {**on, "mtp": False}
+                off.pop(F.LOOP_CONFIG_KEY)
+                self.assertIn("--loop-adapter", self.start(on))
+                for _ in range(2):
+                    args = self.start(off)
+                    self.assertNotIn("--loop-adapter", args)
+                    self.assertNotIn("--mtp", args)
+                self.assertIn("--mtp", self.start({**off, "mtp": True}))
+
+
+if __name__ == "__main__":
+    unittest.main()

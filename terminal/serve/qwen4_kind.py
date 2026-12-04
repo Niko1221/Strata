@@ -101,6 +101,12 @@ def bare_vision(args: list) -> list:
     return out
 
 
+def draft_layer_off(cfg: dict) -> bool:
+    """The run config says the draft layer is off: the app's own switch (`"mtp": false`, strata_control/draft_layer.py) or the sidecar's mode word `off`."""
+    from strata_control import draft_layer, qwen4_family
+    return draft_layer.is_off(cfg) or str((cfg or {}).get(qwen4_family.MTP_MODE_KEY) or "").lower() == "off"
+
+
 def has_vision_block(cfg: dict) -> bool:
     """The run config has a usable reader: a "vision" section that names the reader program and the picture file (mmproj)."""
     section = (cfg or {}).get("vision")
@@ -132,6 +138,10 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         if announce:
             print(f"[strata] {NO_IMAGES_NOTE}", flush=True)
     mtp = cfg.get(qwen4_family.MTP_CONFIG_KEY)
+    if draft_layer_off(cfg):                                            # the draft layer is OFF (the app's switch "mtp": false, or the mode word): authoritative over a sidecar key or flags an earlier On left behind
+        mtp = None
+        if any(f in args for f in ("--mtp", "--spec-min-p", "--batch-mtp")):
+            args = _without(args, ("--mtp", "--spec", "--spec-min-p", "--batch-mtp")) + qwen4_family.GGUF_PLAIN_SPEC
     if mtp and not qwen4_family.mtp_ready(build, be):                    # a .strata build on the standalone host: the engine takes no --mtp yet (it would exit 2): the key is ignored
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.STRATA_COMING_NOTE}", flush=True)
@@ -161,6 +171,8 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             if announce:
                 print(f"[strata] Qwen4-35B-A3B: {qwen4_family.loop_coming_note(build, backend)}", flush=True)
         loop = None
+    if not loop:                                                        # Loop is OFF (the key is the one switch: absent = off): no Loop flag of either spelling reaches the engine, whoever wrote it (args, user_args, an earlier On)
+        args = _without(args, qwen4_family.ALL_LOOP_FLAGS)
     args = _without(args, (qwen4_family.ENGINE_LOOP_DIRECT_FLAG,))       # no engine takes --loop-direct-t1 (an older setup wrote it into the arguments): it is the server's own option (loop_direct_default)
     if loop and Path(str(loop)).is_file():                               # (setup also writes the flags into the arguments: then they are there already, once; a flag the person wrote is kept)
         add = qwen4_family.loop_engine_args(loop, build, be)
@@ -249,6 +261,10 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
                 out += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto")
             elif announce:
                 print(f"[strata] Qwen4-35B-A3B: the draft layer file {mtp} is not there, so the model starts without it", flush=True)
+    if draft_layer_off(cfg):                                            # the draft layer is OFF: authoritative over the sidecar key and any --mtp / --spec an earlier On left in the arguments
+        out = _without(out, ("--mtp", "--spec", "--spec-min-p", "--batch-mtp"))
+    if not cfg.get(qwen4_family.LOOP_CONFIG_KEY):                       # Loop is OFF (no key): no Loop flag of either spelling reaches the engine
+        out = _without(out, qwen4_family.ALL_LOOP_FLAGS)
     if qwen4_family.VRAM_RESERVE_FLAG not in out:                       # a Windows display card (WDDM): 1536 MB kept free, not the engine's 640 (the display driver pages otherwise); a value of the person's stays
         device = out[out.index("--device") + 1] if "--device" in out[:-1] else None
         out += qwen4_family.vram_reserve_args(cfg.get("backend"), device)
