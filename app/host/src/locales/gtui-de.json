@@ -114,13 +114,15 @@
  "q411": "Auto: Die Entwurfsebene wird nur verwendet, wo sie auf diesem PC Antworten beschleunigt; die Engine prüft das beim Start. Die Datei ist 0,4 GB groß.",
  "q412": "Die Entwurfsebene rät mehrere Wörter im Voraus, um schneller zu antworten. Die Datei ist 0,4 GB groß.",
  "q413": "Loop (2 Schritte)",
- "q414": "Loop (2 Schritte): denkt jedes Wort zweimal. Langsamer, etwas genauer. Ohne Wirkung, solange der Aufwand aus ist.",
- "q415": "Loop (2 Schritte): denkt jedes Wort zweimal. Langsamer, etwas genauer. Die Datei (147 MB) wird einmal heruntergeladen, danach lädt das Modell mit ihr. Ohne Wirkung, solange der Aufwand aus ist.",
- "q416": "Loop (2 Schritte): denkt jedes Wort zweimal. Langsamer, etwas genauer. Standardmäßig aus. Braucht eine Datei von 147 MB, die der Download-Schritt lädt, wenn Loop an ist. Ohne Wirkung, solange der Aufwand aus ist.",
+ "q414": "Loop (2 Schritte): denkt jedes Wort zweimal. Langsamer (beim Schreiben etwa 40 % weniger Wörter pro Sekunde, das Lesen des Prompts etwa halb so schnell), etwas näher am ursprünglichen Modell. Ohne Wirkung, solange der Aufwand aus ist.",
+ "q415": "Loop (2 Schritte): denkt jedes Wort zweimal. Langsamer (beim Schreiben etwa 40 % weniger Wörter pro Sekunde, das Lesen des Prompts etwa halb so schnell), etwas näher am ursprünglichen Modell. Die Datei (147 MB) wird einmal heruntergeladen, danach lädt das Modell mit ihr. Ohne Wirkung, solange der Aufwand aus ist.",
+ "q416": "Loop (2 Schritte): denkt jedes Wort zweimal. Langsamer (beim Schreiben etwa 40 % weniger Wörter pro Sekunde, das Lesen des Prompts etwa halb so schnell), etwas näher am ursprünglichen Modell. Standardmäßig aus. Braucht eine Datei von 147 MB, die der Download-Schritt lädt, wenn Loop an ist. Ohne Wirkung, solange der Aufwand aus ist.",
  "q417": "Aufwand als Standard",
  "q418": "Wie intensiv Qwen4-35B-A3B nachdenkt, wenn eine Anfrage nichts sagt (das Denken-Menü eines Chats tut es). Aus antwortet sofort; Niedrig, Hoch und Sehr hoch denken zuerst nach, jeweils länger: langsamer, besser bei schweren Fragen.",
  "q419": "Sehr hoch",
  "q420": "Auto: Die Engine lädt die MTP-Entwurfsebene nur dort, wo sie auf diesem PC Antworten beschleunigt (sie prüft das beim Start). Ein erzwingt sie, Aus lädt sie nie. Die Datei ist 0,4 GB groß.",
  "q421": "Ultra",
- "q422": "Unsloths GGUF-Variante, von der Community unterstützt. Das Setup bereitet sie für die Engine vor, das dauert einige Minuten."
+ "q422": "Unsloths GGUF-Variante, von der Community unterstützt. Das Setup bereitet sie für die Engine vor, das dauert einige Minuten.",
+ "q423": "Loop (2 Schritte) - bald verfügbar",
+ "q424": "Bald verfügbar: Loop (2 Schritte) braucht Engine-Unterstützung, die in dieser Version noch nicht enthalten ist. Es bleibt vorerst aus."
 }

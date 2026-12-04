@@ -189,7 +189,7 @@ class LaunchSettings:
     expert_skip: str | None = None             # Ling-3.2-Air expert skip: None = as installed (off), "off", "medium" (--skip-tau 0.05: faster, slightly less exact; every Ling engine except the Mac's)
     turbo_ssd: bool = False                    # Ling-3.2-Air tier C: skip cold experts once memory covers enough of the routing weight: faster, may change answers (off unless asked)
     effort: str | None = None                  # Qwen4-35B-A3B: off | low | high | xhigh (None = the model's default, off; `--thinking on|off` is read as high | off)
-    loop: str | None = None                    # Qwen4-35B-A3B Loop adapter (2 steps: thinks each word twice, slower, a bit more accurate): on | off (None = off)
+    loop: str | None = None                    # Qwen4-35B-A3B Loop adapter (2 steps: thinks each word twice, slower, a little closer to the original model): on | off (None = off)
     ple: str | None = None                     # Qwen4-35B-A3B: q4 | q8 (None = the fit rule: Q4, Q8_0 when the RAM holds it; strata_control/qwen4_fit.py)
     mtp: str | None = None                     # None = as installed (draft layer on); "off" starts without it (less graphics memory and RAM, slower); "on" overrides an installed "off"
     tune: str = "skip"                         # quick | thorough | skip
@@ -519,11 +519,11 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
     if s.model == "UD-Q4_K_XL":                               # the fourth build (Unsloth's GGUF): never recommended, its own memory estimate (qwen4_fit.GGUF_*), no PLE file of its own
         return _check_qwen4_gguf(s, vram_gb=vram_gb, ram_gb=ram_gb, disk_free_gb=disk_free_gb, unified=unified, vendor=vendor, cards=cards)
     try:
-        from strata_control import qwen4_fit
+        from strata_control import qwen4_family, qwen4_fit
         build = s.model if s.model in qwen4_fit.BUILD_BYTES else None
         ple = str(s.ple).upper() if s.ple else None
         adv = qwen4_fit.advise(vram_gb, float(ram_gb or 0.0), unified=bool(unified), disk_free_gb=disk_free_gb, ctx=s.context, build=build,
-                               ple=ple if ple in qwen4_fit.PLE_BYTES else None, vision=s.vision not in ("off", "no"), mtp=s.mtp != "off", loop=s.loop == "on")
+                               ple=ple if ple in qwen4_fit.PLE_BYTES else None, vision=s.vision not in ("off", "no"), mtp=s.mtp != "off", loop=s.loop == "on" and qwen4_family.LOOP_ENGINE_READY)
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     v = str(vendor or "").lower()
@@ -551,6 +551,8 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
         from strata_control import qwen4_family
         if s.custom_id or s.model_path and qwen4_family.build_of_file(s.model_path) is None:
             out.append(Notice("warn", "--loop is for Strata's own Qwen4-35B-A3B builds only and is not used with other files.", ""))
+        elif not qwen4_family.LOOP_ENGINE_READY:
+            out.append(Notice("warn", qwen4_family.LOOP_COMING_NOTE, ""))
         else:
             out.append(Notice("warn", qwen4_family.LOOP_HELP, "Take --loop on away (or --loop off) for the normal speed."))
     return out
@@ -591,7 +593,10 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
     if s.ple:
         out.append(Notice("warn", f"--ple is not used with {qwen4_family.GGUF_TITLE}: its PLE table is in the second file.", ""))
     if s.loop == "on":
-        out.append(Notice("warn", qwen4_family.LOOP_HELP, "Take --loop on away (or --loop off) for the normal speed."))
+        if qwen4_family.LOOP_ENGINE_READY:
+            out.append(Notice("warn", qwen4_family.LOOP_HELP, "Take --loop on away (or --loop off) for the normal speed."))
+        else:
+            out.append(Notice("warn", qwen4_family.LOOP_COMING_NOTE, ""))
     return out
 
 

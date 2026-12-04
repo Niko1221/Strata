@@ -114,13 +114,15 @@
  "q411": "Auto: the draft layer is used only where it speeds answers up on this PC; the engine checks when it starts. The file is 0.4 GB.",
  "q412": "The draft layer guesses several words ahead to answer faster. It is a 0.4 GB file.",
  "q413": "Loop (2 steps)",
- "q414": "Loop (2 steps): thinks each word twice. Slower, a bit more accurate. It has no effect while Effort is Off.",
- "q415": "Loop (2 steps): thinks each word twice. Slower, a bit more accurate. Its 147 MB file is downloaded once, then the model loads with it. It has no effect while Effort is Off.",
- "q416": "Loop (2 steps): thinks each word twice. Slower, a bit more accurate. Off by default. Needs a 147 MB file that the Download step fetches when Loop is on. It has no effect while Effort is Off.",
+ "q414": "Loop (2 steps): thinks each word twice. Slower (about 40% fewer words per second while writing, prompt reading about half as fast), a little closer to the original model. It has no effect while Effort is Off.",
+ "q415": "Loop (2 steps): thinks each word twice. Slower (about 40% fewer words per second while writing, prompt reading about half as fast), a little closer to the original model. Its 147 MB file is downloaded once, then the model loads with it. It has no effect while Effort is Off.",
+ "q416": "Loop (2 steps): thinks each word twice. Slower (about 40% fewer words per second while writing, prompt reading about half as fast), a little closer to the original model. Off by default. Needs a 147 MB file that the Download step fetches when Loop is on. It has no effect while Effort is Off.",
  "q417": "Effort by default",
  "q418": "How hard Qwen4-35B-A3B thinks when a request says nothing (the Reasoning menu of a chat does). Off answers straight away; Low, High and X-High think first, longer each step: slower, better on hard questions.",
  "q419": "X-High",
  "q420": "Auto: the engine loads the MTP draft layer only where it speeds answers up on this PC (it checks when it starts). On forces it, Off never loads it. The file is 0.4 GB.",
  "q421": "Ultra",
- "q422": "Unsloth’s GGUF build, supported by the community. Setup prepares it for the engine, which takes a few minutes."
+ "q422": "Unsloth’s GGUF build, supported by the community. Setup prepares it for the engine, which takes a few minutes.",
+ "q423": "Loop (2 steps) - coming soon",
+ "q424": "Coming soon: Loop (2 steps) needs engine support that is not in this release yet. It stays off for now."
 }

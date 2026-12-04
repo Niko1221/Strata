@@ -27,6 +27,7 @@
 #include "strata/core/flag_order.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -233,6 +234,39 @@ public:
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
+    /// floats per token in a cyclic split's hand-off: the residual hand-off, then a relayed m_prev (hc x n_embd)
+    static int64_t cyclic_handoff_floats(const ModelGeometry& g) { return handoff_floats(g) + (int64_t) g.hc * g.n_embd; }
+
+    /// CYCLIC LAYER SPLIT (looped adapter, a stage boundary inside the recurrent core): the window visits the
+    /// physical stages in the order of `hops` (shared by every stage; each entry is a stage's verifier and its
+    /// visit), one captured graph per visit and window size.  This stage runs `visits` (from
+    /// build_loop_itinerary, owner == this stage) and writes visit j's residual to `hand_out[j]` (null on the
+    /// final visit); every visit but the first reads `hand_in`, sized for cyclic_handoff_floats rows.  `run` on
+    /// the first stage runs the whole itinerary; `commit` and the tap gather keep following the physical chain.
+    /// Set before `init`, after set_stage; overlapped hand-offs and pipelined windows are not used with it.
+    struct CycHop {
+        Verifier* ver = nullptr;
+        int visit = 0;
+    };
+    void set_cyclic(std::vector<strata::kernels::LoopVisit> visits, std::vector<float*> hand_out, const float* hand_in,
+                    const std::vector<CycHop>* hops) {
+        cyc_visits_ = std::move(visits);
+        cyc_out_ = std::move(hand_out);
+        cyc_hand_in_ = hand_in;
+        cyc_hops_ = hops;
+        cyc_graphs_.assign(cyc_visits_.size(), CycGraphs{});
+        cyc_loaded_ = 0;
+    }
+    bool cyclic() const { return cyc_hops_ != nullptr; }
+
+    /// Per-request Looped adapter configuration (propagates down `next_` to every stage in a layer split):
+    /// `passes == 1` switches to a lazily-captured stock 48-layer CUDA graph bank (bypassing extra passes, LoRAs,
+    /// workspace/mixer, and LoopCD); `passes >= 2` runs the loaded looped graphs with live per-token LoopCD-Hidden
+    /// (`cd_omega`, optional `<think>`-span gating starting from `in_thinking`).
+    bool set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err);
+
+    /// Update the committed `<think>`-span tracking state on this stage and any successors without changing `passes`.
+    void set_loop_cd_in_thinking(bool in_thinking);
 
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.
     bool commit(int n_keep, std::string& err);
@@ -641,6 +675,37 @@ private:
     bool chain_overlap() const;          ///< this stage hands off through a flag to a next stage that waits on it
     Verifier* next_ = nullptr;
     void* next_user_ = nullptr;
+    // set_cyclic: this stage's visits, their hand-offs, the shared itinerary, the visit being recorded / run, and
+    // the window graphs of the visits not loaded into exec_ / exec_nr_ (cyc_select swaps them in)
+    struct CycGraphs {
+        cudaGraphExec_t exec[2][strata::kernels::kVerifyLongT + 1] = {};
+        cudaGraphExec_t exec_nr[2][strata::kernels::kVerifyLongT + 1] = {};
+        bool launched[2][strata::kernels::kVerifyLongT + 1] = {};
+        bool launched_nr[2][strata::kernels::kVerifyLongT + 1] = {};
+    };
+    std::vector<strata::kernels::LoopVisit> cyc_visits_;
+    std::vector<float*> cyc_out_;
+    const float* cyc_hand_in_ = nullptr;
+    const std::vector<CycHop>* cyc_hops_ = nullptr;
+    std::vector<CycGraphs> cyc_graphs_;
+    int cyc_loaded_ = 0;      ///< the visit whose graphs are in exec_ / exec_nr_
+    int cyc_visit_ = 0;       ///< the visit being recorded / run
+    int cyc_hop_ = 0;         ///< its place in the itinerary (set by the hop before it)
+    bool cyc_entered_ = false;   ///< run() was entered from the previous hop (not from the caller)
+    void cyc_select(int visit);
+    std::vector<strata::kernels::LoopStep> cyc_owner_steps() const;   ///< every step this stage runs in a window
+    // Per-request loop_passes == 1 stock single-pass bypass graph bank (lazily captured on first T=1 request)
+    CycGraphs bypass_graphs_;
+    cudaGraphExec_t bypass_commit_exec_ = nullptr;
+    bool bypass_loaded_ = false;
+    void select_loop_bypass(bool bypass);
+    // Per-request LoopCD-Hidden state (read via mapped staging h_cd_omega_/m_cd_omega_ inside captured graphs)
+    bool loop_req_set_ = false;
+    float loop_cd_omega_ = 0.0f;
+    bool loop_cd_thinking_ = false;
+    bool loop_cd_in_thinking_ = false;
+    float* h_cd_omega_ = nullptr;
+    float* m_cd_omega_ = nullptr;
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
     void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
     bool staged_ = false;
@@ -764,7 +829,7 @@ private:
     bool commit_pending_ = false;
     cudaStream_t copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)
     using FlagSet = strata::core::FlagRaise;
-    FlagSet flag_sets_[2 * 64 * 2] = {};                          // host-function arguments, one per (layer, group)
+    FlagSet flag_sets_[2 * 160 * 2] = {};                         // host-function arguments, one per (step, group)
     static void fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes);
     static void raise_flag(uint32_t* flag, uint32_t value);
     /// Flag B for `want`, behind every copy queued on copy_ (an empty plan must not overtake an earlier layer's DMA).
@@ -788,6 +853,9 @@ private:
     void* arena_ = nullptr;
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
+    float *R_anchor_ = nullptr, *R_mprev_ = nullptr, *R_m0_ = nullptr;   // Looped adapter residual checkpoints
+    float *ab_alpha_ = nullptr, *ab_beta_ = nullptr;                     // Looped adapter GDN a/b LoRA scratch
+    float *cd_omega_ = nullptr;                                          // Looped adapter per-token LoopCD omega [T]
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     uint8_t* xil_ = nullptr;                                  // fork F4: the interleaved copy of xq_'s 2-4 columns
