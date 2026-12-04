@@ -12,6 +12,7 @@ namespace {
 std::string g_loop_path;   // --loop-adapter
 int g_loop_passes = 0;     // --loop-passes (0: kLoopDefaultPasses)
 float g_loop_omega = 0.0f; // --loop-cd-omega (0: off)
+bool g_loop_collapse = false;   // --loop-collapse
 
 constexpr int kLoopDefaultPasses = 2;       // T when --loop-passes is not given (the checkpoint's evaluated setting)
 constexpr int kLoopMaxPasses = 8;           // the checkpoint's pass_delta / rem_delta rows (7 extra passes)
@@ -53,7 +54,8 @@ bool loop_json_str_is(const std::string& s, const char* key, const char* want) {
 }
 }  // namespace
 
-void loop_adapter_set(const char* path, int passes, float cd_omega) {
+void loop_adapter_set(const char* path, int passes, float cd_omega, bool collapse) {
+    g_loop_collapse = collapse;
     g_loop_path = path ? path : "";
     g_loop_passes = passes;
     g_loop_omega = cd_omega;
@@ -394,10 +396,11 @@ void Window::loop_layers(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0) {
         return;
     }
     LoopA& L = *lp_;
-    // STRATA_LOOP_COLLAPSE=1 (experiment): pass 0's core is skipped and the last pass reads the core's input as m_prev.  The
-    // entry and mixer gates are ~1% (|gs| 0.010, |gm| 0.007, |g| 0.0075 in alesha-pro's checkpoint), so pass 0's output
-    // reaches the last pass only at that level; this runs 48 layers instead of 16 T + 32.
-    static const bool collapse = std::getenv("STRATA_LOOP_COLLAPSE") && std::string(std::getenv("STRATA_LOOP_COLLAPSE")) == "1";
+    // --loop-collapse: the core runs once, as the last pass (its LoRAs, entry and mixers), reading the core's input as m_prev:
+    // pass 0's core is skipped.  The entry and mixer gates are ~1% (|gs| 0.010, |gm| 0.007, |g| 0.0075 in alesha-pro's
+    // checkpoint), so pass 0's output reaches the last pass only at that level; 48 layers a token instead of 16 T + 32.
+    // Not the trained computation: measured, not derived (docs/MAC.md).
+    const bool collapse = g_loop_collapse;
     pass_ = 0;
     for (int l = 1; l < (collapse ? L.core_start : L.core_end); ++l) {
         layer(ds, l, Tn, pos0);
