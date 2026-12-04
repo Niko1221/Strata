@@ -92,6 +92,8 @@ def rank_profile(base_pairs, trace_freq, n_expert=N_EXPERT, no_base=False, reord
     def take(pairs, key):
         for p in pairs:
             p = (int(p[0]), int(p[1]))
+            if not (0 <= p[0] < nl and 0 <= p[1] < n_expert):
+                continue
             if p not in seen:
                 seen.add(p)
                 ranked.append(p)

@@ -75,6 +75,16 @@ class RankProfile(unittest.TestCase):
         base = full_base()
         self.assertEqual(MP.rank_profile(base, defaultdict(int), NE, reorder=True)[0], base)
 
+    def test_out_of_range_pairs_are_filtered_for_custom_n_layer(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "q4.bin"
+            ranked, counts = MP.rank_profile([(40, 0)], {(40, 1): 10, (5, 2): 5}, n_expert=4, no_base=False, n_layer=40)
+            self.assertEqual(counts["base"], 0)
+            self.assertEqual(ranked[0], (5, 2))
+            self.assertEqual(len(ranked), 40 * 4)
+            MP.write_profile(str(out), ranked, n_expert=4, n_layer=40)
+            self.assertEqual(MP.read_profile(str(out), n_expert=4, n_layer=40), ranked)
+
 
 class Main(unittest.TestCase):
     def run_main(self, argv):

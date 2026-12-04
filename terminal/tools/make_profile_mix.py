@@ -31,10 +31,7 @@ def main():
     ap.add_argument("--n-layer", type=int, default=None, help="model layers (default 48)")
     ap.add_argument("--n-expert", type=int, default=mp.N_EXPERT)
     a = ap.parse_args()
-    nl = mp.N_LAYER if a.n_layer is None else a.n_layer
-    ne = a.n_expert
-    if nl <= 0 or ne <= 0:
-        raise SystemExit(f"invalid profile shape {nl}x{ne}: layers and experts must be positive")
+    nl, ne = mp._resolve_shape(a.n_layer, a.n_expert)
     score = defaultdict(float)
     for spec in a.traces:
         path, weight = spec, 1.0
