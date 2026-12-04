@@ -70,7 +70,7 @@ await field.press('Enter');
 await page.waitForTimeout(1200);
 await shot('2-found');
 items.push(item({}));
-await page.locator('button:has(svg use[href*="i-download"])').first().click();
+await page.locator('.native-model-actions button:has(svg use[href*="i-download"])').first().click();
 await page.waitForTimeout(2500);
 await shot('3-downloading');
 items[0] = item({ state: 'verifying', phase: 'verifying', percent: 99, verify_percent: 41, speed_bps: 0, eta_s: null, files: [{ name: 'mmproj-BF16.gguf', to: `${FOLDER}\\mmproj-BF16.gguf`, state: 'verifying', done_bytes: 0.9 * GB, total_bytes: 0.9 * GB, verify_done: 0.37 * GB }] });

@@ -19,7 +19,7 @@ const isQwen4Gguf = (b: ScanBuild) => b.family === QWEN4 && /^UD-/.test(b.model)
 export function UseModelFiles({ onBack, onCustom, initialPath = '' }: { onBack: () => void; onCustom: (path: string) => void; initialPath?: string }) {
     const native = useNative(), ime = useImeKeys(), downloads = useDownloads();
     const [typed, setTyped] = useState(initialPath), [scan, setScan] = useState<ScanResult | null>(null), [pending, setPending] = useState(false), [error, setError] = useState('');
-    const [verify, setVerify] = useState<VerifyStatus | null>(null), [itemId, setItemId] = useState(''), [jobId, setJobId] = useState(''), [beside, setBeside] = useState(false);
+    const [verify, setVerify] = useState<VerifyStatus | null>(null), [itemId, setItemId] = useState(''), [jobId, setJobId] = useState(''), [beside, setBeside] = useState(false), [preparedTo, setPreparedTo] = useState('');
     const job: NativeJob | undefined = native?.jobs.find(j => j.id === jobId);
     const running = native?.jobs.find(j => j.state === 'running');
     const build = scan?.builds[0];
@@ -39,6 +39,18 @@ export function UseModelFiles({ onBack, onCustom, initialPath = '' }: { onBack: 
     /* The download of the missing files ended: look again, so Start is there. */
     const finished = useRef('');
     useEffect(() => { if (item?.state === 'done' && finished.current !== item.id && scan) { finished.current = item.id; void check(scan.path); } }, [item?.state, item?.id]);
+    /* Where the prepared files would go: Control's own install plan says the data folder (the same answer Start uses), the rest is setup's fixed layout. */
+    useEffect(() => {
+        setPreparedTo('');
+        const b = scan?.builds[0];
+        if (!scan?.use || !b || !isQwen4Gguf(b) || !b.prepared.length)
+            return;
+        let live = true;
+        void api.post<{ plan?: { data_folder?: string } }>('/api/native/plan', { family: scan.use.family, model: scan.use.model, gguf_dir: scan.use.gguf_dir, vision: 'no', kv: 'int8' })
+            .then(r => { const d = r.plan?.data_folder; if (live && d) { const sep = d.includes(String.fromCharCode(92)) ? String.fromCharCode(92) : '/'; setPreparedTo([d, 'models', QWEN4, 'prepared', b.model].join(sep)); } })
+            .catch(() => { /* the line then says Strata's own folder */ });
+        return () => { live = false; };
+    }, [scan]);
     async function startVerify() {
         if (!scan) return;
         setError('');
@@ -81,7 +93,6 @@ export function UseModelFiles({ onBack, onCustom, initialPath = '' }: { onBack: 
     }
     const verifying = verify?.state === 'running';
     const busy = pending || !!running || downloading;
-    const dataFolder = native?.downloadDirectory;
     return <div className="use-files stack stack--lg">
         <section className="st-card native-choice">
             <h2 className="h3">{tr("Use model files I have")}</h2>
@@ -96,7 +107,7 @@ export function UseModelFiles({ onBack, onCustom, initialPath = '' }: { onBack: 
                 {build.missing.map(m => <li key={m.name} data-verified="missing"><Icon name="x" size={16}/><span className="files-list__role">{tr(ROLE_LABEL[m.role] ?? 'Other file')}</span><span className="files-list__size">{bytesLabel(m.bytes)}</span><span className="small muted files-list__name">{m.name}</span><span className="small files-list__state">{tr("Missing")}</span></li>)}
             </ul>
             {build.missing.length ? <p className="small">{tr("Download goes to: {0}", [scan.write_to ?? ''])}</p> : null}
-            {build.prepared.length ? <p className="small">{tr("Prepared files go to: {0}", [beside ? (scan.folder ?? '') : dataFolder ? `${dataFolder}` : tr("Strata's own folder")])}</p> : null}
+            {build.prepared.length ? <p className="small">{tr("Prepared files go to: {0}", [beside ? (scan.folder ?? '') : preparedTo || tr("Strata's own folder")])}</p> : null}
             {build.prepared.length ? <label className="check-row small"><input type="checkbox" checked={beside} disabled={busy} onChange={e => setBeside(e.target.checked)}/><span>{tr("Write prepared files next to my files")}</span></label> : null}
             {scan.writes_nothing ? <p className="small muted">{tr("Your files are not changed.")}</p> : null}
             {scan.problems.map(p => <p className="small muted" key={p}>{p}</p>)}
