@@ -899,6 +899,7 @@ class StrataEngine:
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
+        self.can_manifest = False        # GENI / BGENI take a manifest of the picture records (READY ... svem)
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
@@ -986,6 +987,7 @@ class StrataEngine:
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
+                self.can_manifest = "svem" in f[2:]
                 break
         loading.set()
         if self.max_context <= 0:
@@ -3678,6 +3680,29 @@ class Vision:
             self.fingerprint = (self.spawn, vision_cache.reader_fingerprint(args, os.environ if env is None else env))
         return self.fingerprint[1]
 
+    def manifest(self, records: list) -> tuple[str, list[str]] | None:
+        """The picture manifest of a request's records (encode_all's, in prompt order) for an engine that reads them itself
+        (READY ... svem; engine/include/strata/program/picture_records.hpp), and the keys it holds until release(): the
+        engine reads them while the request runs.  None when the records are not kept on disk (vision.cache_mib)."""
+        if self.cache.dir is None:
+            return None
+        with self.lock:
+            lines = ["SVEM 1"]
+            for path, tokens in records:
+                nx, ny = self.cache.meta[Path(path).stem]["grid"]
+                lines.append(f"{tokens} {nx} {ny} {os.path.abspath(path)}")
+            keys = sorted({Path(path).stem for path, _ in records})
+            for key in keys:
+                self.cache.pins[key] = self.cache.pins.get(key, 0) + 1
+        return "\n".join(lines) + "\n", keys
+
+    def release(self, keys: list[str]) -> None:
+        """The request of manifest() has ended: its records go back to the cache's budget."""
+        with self.lock:
+            self.cache.release(keys)
+            if not self.cache_batches:
+                self.cache.trim()
+
     def restart(self):
         """Start the encoder again after an unload (or if it died); the cache of encoded images is kept."""
         if self.proc is not None:
@@ -6104,12 +6129,10 @@ class Service:
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
-        self.embeddings.path = None
+        self.drop_embeddings()                      # an earlier pass of this request left its files and records: gone first
         self.embeddings.keys = None
         images = images_of(messages)
         had_images = bool(images)
-        self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
-        self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))      # an earlier pass of this request left its files: gone first
         gguf_images = False
         if images and (self.hy4 or self.inkling or getattr(self, "ling32", False)):    # Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air: in-process engine reads pictures directly (INFO images=1)
             kind_mod = inkling_kind if self.inkling else ling32_kind if getattr(self, "ling32", False) else hy4_kind
@@ -6257,13 +6280,19 @@ class Service:
                 # The request's images in one file for GENI (~10 MB a picture), written once nothing above refuses the
                 # request: one refused after it (the engine starting, no room) left it in the vision directory for good,
                 # one more for every retry of a 503.  run() deletes it; drop_embeddings() if run() never starts.
-                combined = combined_embeddings_path(self.vision.dir, sum(Path(p).stat().st_size for p, _ in encoded))
-                self.embeddings.path = combined             # first, so a half-written one is found as well
                 # #2228: each picture's key is its cache key (vision_cache.picture_key, the encoder's file name), so the engine's
                 # conversation cache matches a picture by what it is, not by its embedding floats: a picture encoded again
                 # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
                 self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
-                write_temporary(combined, [p for p, _ in encoded])
+                manifest = self.vision.manifest(encoded) if getattr(self.engine, "can_manifest", False) is True else None
+                if manifest is not None:
+                    text, self.embeddings.pinned = manifest
+                    self.embeddings.path = combined_embeddings_path(self.vision.dir, len(text))
+                    self.embeddings.path.write_bytes(text.encode("utf-8"))
+                else:
+                    combined = combined_embeddings_path(self.vision.dir, sum(Path(p).stat().st_size for p, _ in encoded))
+                    self.embeddings.path = combined             # first, so a half-written one is found as well
+                    write_temporary(combined, [p for p, _ in encoded])
         auto_prefix = False
         inkling_shared_ok = str((getattr(self.engine, "info", None) or {}).get("shared_prefix")) == "1"
         if (req is not None and "strata_prefix" not in req and self.inkling and not had_images and
@@ -6385,6 +6414,9 @@ class Service:
         path, self.embeddings.path = getattr(self.embeddings, "path", None), None
         if path is not None:
             Path(path).unlink(missing_ok=True)
+        pinned, self.embeddings.pinned = getattr(self.embeddings, "pinned", None), None
+        if pinned:
+            self.vision.release(pinned)
         self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))
 
@@ -6594,6 +6626,7 @@ class Service:
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
+        pinned, self.embeddings.pinned = getattr(self.embeddings, "pinned", None), None
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
         pictures, self.embeddings.vision_timings = getattr(self.embeddings, "vision_timings", None), None
         if emb and img_keys:
@@ -7192,6 +7225,8 @@ class Service:
                 self._terminal_event_locked(request_id, event, finish)
             if emb:
                 Path(emb).unlink(missing_ok=True)
+            if pinned:
+                self.vision.release(pinned)
         if not parser_done:
             for ev in cut(parser.finish(finish)):
                 answered = answered or ev.kind in ("content", "tool_start", "tool_call") and bool((ev.text or "").strip() or ev.kind != "content")
