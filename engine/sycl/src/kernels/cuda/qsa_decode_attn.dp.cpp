@@ -26,6 +26,7 @@ namespace {
 
 constexpr int HD = 256;          // head_dim
 constexpr int G = strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv;   // query heads per KV head (12 for Flash-Next; 1..16, a multiple of 4)
+constexpr int NH = strata::core::kCompiledGeometry.n_head;   // query heads (24 Flash-Next, 16 q4_35b/q4_lite); the merge grids launch one work-group per head
 static_assert(G % 4 == 0 && G <= 16, "qsa_decode_attn: query heads per KV head must be 4, 8, 12 or 16 (float4 probability rows, the 16-lane score reduce)");
 static_assert(HD == strata::core::kCompiledGeometry.head_dim && G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv, "qsa_decode_attn is compiled for core/geometry.hpp");
 constexpr int CHUNK = 64;        // cells per block
@@ -724,7 +725,7 @@ void launch_qsa_merge_two_stage_original(const float* part_acc,
     sycl::queue* queue) {
     auto props = sycl::ext::oneapi::experimental::properties{};
     queue->parallel_for<QsaMergeTwoStageOriginal>(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(24) * THREADS),
+        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(NH) * THREADS),
                           sycl::range<3>(1, 1, THREADS)), props,
         [=](sycl::nd_item<3>) {
             attn_merge_kernel(part_acc, part_m, part_l, n_chunks, out, 0);
@@ -735,10 +736,10 @@ void launch_qsa_merge_two_stage_partial(const float* part_acc,
     const float* part_m, const float* part_l, int n_chunks,
     float* group_acc, float* group_m, float* group_l, int n_groups,
     float* out, sycl::queue* queue) {
-    static_assert(HD == 256 && G == 12 && THREADS == 256);
+    static_assert(HD == 256 && (G == 8 || G == 12) && THREADS == 256);
     auto props = sycl::ext::oneapi::experimental::properties{};
     queue->parallel_for<QsaMergeTwoStagePartial>(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(24) * n_groups * THREADS),
+        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(NH) * n_groups * THREADS),
                           sycl::range<3>(1, 1, THREADS)), props,
         [=](sycl::nd_item<3> item) {
             const size_t index = item.get_group(2);
@@ -757,7 +758,7 @@ void launch_qsa_merge_two_stage_partial(const float* part_acc,
     // The caller's in-order queue/capture supplies the inter-kernel dependency.
     // No new wait/event/node API, SLM or global barrier is introduced here.
     queue->parallel_for<QsaMergeTwoStageFinal>(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(24) * THREADS),
+        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(NH) * THREADS),
                           sycl::range<3>(1, 1, THREADS)), props,
         [=](sycl::nd_item<3>) {
             attn_merge_kernel(group_acc, group_m, group_l, n_groups, out, 0);
@@ -970,7 +971,7 @@ bool qsa_chunk_down_supported(int64_t cap, int64_t n_q, const QsaShapes& s, void
 }
 // BEGIN PRIVATE QSA TWO STAGE ENTRY
 uint64_t qsa_merge_two_stage_scratch_floats(int n_chunks) {
-    if (n_chunks <= 0 || n_chunks > INT_MAX / 24)
+    if (n_chunks <= 0 || n_chunks > INT_MAX / NH)
         throw std::invalid_argument("QSA two-stage scratch arguments");
     const uint64_t n_groups = (uint64_t(n_chunks) + 31) / 32;
     return n_groups * 24 * (HD + 2) + 64;
@@ -979,7 +980,7 @@ uint64_t qsa_merge_two_stage_scratch_floats(int n_chunks) {
 void qsa_merge_two_stage_probe(int mode, const float* scratch, int n_chunks,
                                float* group_scratch, float* out, void* stream) {
     if (mode < 0 || mode > 1 || !scratch || !out || !stream || n_chunks <= 0 ||
-        n_chunks > INT_MAX / 24 || (mode == 1 && !group_scratch))
+        n_chunks > INT_MAX / NH || (mode == 1 && !group_scratch))
         throw std::invalid_argument("QSA two-stage diagnostic arguments");
     auto* queue = strata::q_of(stream);
     if (!queue->is_in_order())
