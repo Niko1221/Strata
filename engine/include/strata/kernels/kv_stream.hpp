@@ -92,7 +92,7 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
 /// Multi-slot grouped KV resolve: resolves up to kKvResolveMaxGroups distinct streamed slots in
 /// one resolve launch (`grid = ng`) and one copy launch (`grid = (copy_x, ng)`). Every group in `g` MUST name a
 /// distinct KvStreamMap (cross-slot disjointness) and satisfy `ntok[i] * max_pages_per_q <= map[i].n_slots`.
-inline constexpr int kKvResolveMaxGroups = 8;
+inline constexpr int kKvResolveMaxGroups = kWindowMaxT < 16 ? kWindowMaxT : 16;
 struct KvResolveGroups {
     KvStreamMap  map[kKvResolveMaxGroups] = {};
     QsaAttnPools slots[kKvResolveMaxGroups] = {};
