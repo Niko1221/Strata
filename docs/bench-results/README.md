@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 152 folders and 3 loose files, 2268 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 154 folders and 4 loose files, 2285 files in all.
 
 
 ## 2026-09
@@ -173,11 +173,14 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-11-23-standard-rx-9070-xt-3900x-0e6041d3](2026-11-23-standard-rx-9070-xt-3900x-0e6041d3/) | Strata standard benchmark: AMD Radeon | 8 |
 | [2026-11-23-standard-rx-9070-xt-3900x-1e463ce6](2026-11-23-standard-rx-9070-xt-3900x-1e463ce6/) | Strata standard benchmark: AMD Radeon | 8 |
 | [2026-11-23-standard-rx-9070-xt-3900x-bbb73d60](2026-11-23-standard-rx-9070-xt-3900x-bbb73d60/) | Strata standard benchmark: AMD Radeon | 8 |
+| [2026-11-30-standard-rtx-4070-laptop-gpu-c5b2a7ae](2026-11-30-standard-rtx-4070-laptop-gpu-c5b2a7ae/) | Strata standard benchmark: NVIDIA GeForce RTX 4070 Laptop GPU | 8 |
+| [2026-11-30-standard-rtx-4070-laptop-gpu-d7f6ff55](2026-11-30-standard-rtx-4070-laptop-gpu-d7f6ff55/) | Strata standard benchmark: NVIDIA GeForce RTX 4070 Laptop GPU (failed attempt) | 8 |
 
 ## Loose files
 
 | File |
 | --- |
 | [COMMUNITY.md](COMMUNITY.md) |
+| [_verify_rtx4070_publish.py](_verify_rtx4070_publish.py) |
 | [exchange-rotation-ab.json](exchange-rotation-ab.json) |
 | [exchange-rotation-token-ids.json](exchange-rotation-token-ids.json) |
