@@ -1450,6 +1450,7 @@ class Strata:
     def removal_plan(self, config: Path) -> dict:
         """What deleting this model removes and what it keeps. A file or folder another installed model's config still names
         (the shared MTP draft, a shared PLE shard) is kept; so is anything outside Strata's own folders."""
+        from strata_control import provenance
         cfg = self.read_config(config)
         files, dirs = self.model_paths(cfg)
         files = self.shards_of(cfg, files)
@@ -1477,22 +1478,27 @@ class Strata:
             if custom and (not is_dir or not self.made_by_strata(p, True)):
                 # a custom build is removed from Strata's list, never from the disk: its model files (and the Engram / picture files an official install may share) stay
                 keep.append({"path": str(p), "reason": "your own model file: it stays where it is"})
+            elif not is_dir and provenance.is_user(p):
+                keep.append({"path": str(p), "reason": provenance.why_kept(p)})        # the person pointed Strata at it: never deleted, wherever it lies
             elif not self.allowed(p) and not self.made_by_strata(p, is_dir):
                 keep.append({"path": str(p), "reason": "outside Strata's folders"})
             elif shared(p, is_dir):
                 keep.append({"path": str(p), "reason": "another installed model still uses it"})
+            elif not is_dir and not provenance.why_deletable(p, finish_mark=self.made_by_strata(p, False)):
+                keep.append({"path": str(p), "reason": provenance.why_kept(p)})        # only files Strata downloaded are deleted
             else:
-                remove.append({"path": str(p), "kind": "folder" if is_dir else "file", "bytes": self.tree_bytes(p)})
+                why = "prepared by Strata" if is_dir else provenance.why_deletable(p, finish_mark=self.made_by_strata(p, False))
+                remove.append({"path": str(p), "kind": "folder" if is_dir else "file", "bytes": self.tree_bytes(p), "why": why})
                 if not is_dir:
                     for extra in (p.with_name(p.name + ".done"), p.with_name(p.name + ".part"),
                                   p.with_name(p.name + ".part.chunks")):
                         if extra.exists():
-                            remove.append({"path": str(extra), "kind": "file", "bytes": self.tree_bytes(extra)})
+                            remove.append({"path": str(extra), "kind": "file", "bytes": self.tree_bytes(extra), "why": "Strata's own bookkeeping for that file"})
         tag = config.stem[len("strata-"):]
         for extra in (config, config.with_name(config.name + ".bak"), config.with_name(f"strata-{tag}.log"),
                       self.root / f"run-{tag}.bat", self.root / f"run-{tag}.sh"):
             if extra.exists():
-                remove.append({"path": str(extra), "kind": "file", "bytes": self.tree_bytes(extra)})
+                remove.append({"path": str(extra), "kind": "file", "bytes": self.tree_bytes(extra), "why": "this model's settings"})
         total = sum(x["bytes"] for x in remove)
         return {"model": tag, "remove": remove, "keep": keep, "bytes": total, "gb": round(total / 1e9, 2)}
 
@@ -3508,6 +3514,15 @@ class Tools:
 
     def launch_install(self, plan: dict, args: list) -> dict:
         s = self.s
+        try:                                              # the person's own files are recorded as theirs: they are never offered for deletion (strata_control/provenance.py)
+            from strata_control import provenance
+            for i, word in enumerate(args[:-1]):
+                if word == "--gguf-dir":
+                    provenance.record_user(args[i + 1], what="use model files I have")
+                elif word == "--gguf-file":
+                    provenance.record_user(args[i + 1].partition("=")[2], what="use model files I have")
+        except Exception:                                 # noqa: BLE001 - a ledger that cannot be written never stops an install
+            pass
         s.state_dir.mkdir(parents=True, exist_ok=True)
         job_id = f"{int(time.time())}-{os.getpid()}"
         log_path = s.state_dir / "setup.log"

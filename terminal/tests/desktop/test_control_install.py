@@ -470,7 +470,8 @@ class DeleteModelTests(unittest.TestCase):
         self.data = base / "Strata-data"
         # The data folder Control may delete from is the one the settings file names (strata_mcp.Strata.data_dir): without this a PC that has its own settings
         # file (Windows: %APPDATA%\Strata\settings.json, the person's data_dir) made every folder of this test's fake data "outside Strata's folders".
-        isolated = mock.patch.dict(os.environ, {"STRATA_SETTINGS_FILE": str(base / "no-settings.json")})
+        isolated = mock.patch.dict(os.environ, {"STRATA_SETTINGS_FILE": str(base / "no-settings.json"),
+                                                "LOCALAPPDATA": str(base / "state"), "XDG_STATE_HOME": str(base / "state")})     # the provenance ledger lives in the state folder
         isolated.start()
         self.addCleanup(isolated.stop)
         spec = importlib.util.spec_from_file_location("strata_mcp_for_delete", ROOT / "tools" / "strata_mcp.py")
@@ -488,6 +489,7 @@ class DeleteModelTests(unittest.TestCase):
         mtp = self.data / "mtp" / "rt"
         make(mtp / "experts.bin", 3000)
         shared_ple = make(self.data / "models" / "Q2_0" / "shard-2.gguf", 2000)     # the same second shard in both models
+        make(shared_ple.with_name(shared_ple.name + ".done"), 1)                    # Strata downloaded it (only such files are deleted)
         for tag, size in (("iq3_s", 10000), ("q2_0", 4000)):
             folder = self.data / "models" / tag
             first = make(folder / "shard-1.gguf", size)
@@ -507,6 +509,47 @@ class DeleteModelTests(unittest.TestCase):
         self.assertIn("strata-iq3_s.json", removed)
         self.assertEqual(kept, {"shard-2.gguf", "rt"})                     # the shared PLE shard and the shared MTP draft
         self.assertEqual(plan["bytes"], 10000 + 1 + 500 + 3 + (self.root / "strata-iq3_s.json").stat().st_size)
+
+    def test_the_plan_lists_why_each_file_goes(self):
+        plan = self.tools.strata_remove(model="iq3_s")["plan"]
+        for item in plan["remove"]:
+            self.assertTrue(item.get("why"), item)
+        by_name = {Path(x["path"]).name: x["why"] for x in plan["remove"]}
+        self.assertIn("downloaded by Strata", by_name["shard-1.gguf"])
+
+    def test_only_files_strata_downloaded_are_deleted(self):
+        """A file the person dropped into Strata's models folder (no finish mark, no record) and a file they pointed Strata at are kept."""
+        from strata_control import provenance
+        folder = self.data / "models" / "iq3_s"
+        mine = self.make(folder / "shard-3.gguf", 123)                      # nobody recorded it
+        theirs = self.make(folder / "shard-4.gguf", 456)
+        provenance.record_user(theirs)                                      # pointed at with "Use model files I have"
+        cfg = self.root / "strata-iq3_s.json"
+        data = json.loads(cfg.read_text())
+        data["args"] += ["--ple-gguf", str(mine), "--mmproj", str(theirs)]
+        cfg.write_text(json.dumps(data), encoding="utf-8")
+        plan = self.tools.strata_remove(model="iq3_s")["plan"]
+        kept = {Path(x["path"]).name: x["reason"] for x in plan["keep"]}
+        self.assertIn("no record", kept["shard-3.gguf"])
+        self.assertIn("your own file", kept["shard-4.gguf"])
+        self.tools.strata_remove(model="iq3_s", confirm=True)
+        self.assertTrue(mine.is_file())
+        self.assertTrue(theirs.is_file())
+
+    def test_a_recorded_download_is_deleted_until_it_changes(self):
+        from strata_control import provenance
+        folder = self.data / "models" / "iq3_s"
+        extra = self.make(folder / "shard-5.gguf", 321)
+        provenance.record_download(extra, what="test")
+        cfg = self.root / "strata-iq3_s.json"
+        data = json.loads(cfg.read_text())
+        data["args"] += ["--ple-gguf", str(extra)]
+        cfg.write_text(json.dumps(data), encoding="utf-8")
+        plan = self.tools.strata_remove(model="iq3_s")["plan"]
+        self.assertIn("shard-5.gguf", {Path(x["path"]).name for x in plan["remove"]})
+        extra.write_bytes(b"y" * 321 + b"changed")                           # the person edited it since
+        plan = self.tools.strata_remove(model="iq3_s")["plan"]
+        self.assertIn("changed since", {Path(x["path"]).name: x["reason"] for x in plan["keep"]}["shard-5.gguf"])
 
     def test_confirm_deletes_only_that_model_and_the_other_still_has_everything(self):
         result = self.tools.strata_remove(model="iq3_s", confirm=True)
