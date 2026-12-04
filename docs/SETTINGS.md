@@ -653,6 +653,7 @@ version made it the default.
 | `STRATA_Q4_GRAPH` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_Q4_HIP_NO_CHUNK` | on / off | AMD | - | - |
 | `STRATA_Q4_NOFUSE` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_Q4_NO_CHUNK` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_Q4_NO_PACK` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_Q4_ONE_STREAM` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_Q4_TC_MIN_N` | number | NVIDIA and AMD | - | - |
