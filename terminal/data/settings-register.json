@@ -12342,7 +12342,14 @@
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
-   "engine_defaults": [],
+   "engine_defaults": [
+    {
+     "file": "engine/src/core/nv_defaults.cpp",
+     "line": 148,
+     "value": "1",
+     "arch": "sm_120 (q4_lite)"
+    }
+   ],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
@@ -12354,7 +12361,7 @@
    "since": "v0.2.16",
    "last_commit": "4058aa782b",
    "last_date": "2026-11-17",
-   "status": "opt-in",
+   "status": "default",
    "owner": "core",
    "note": "[reviewed] Documented in the DETAILS settings table as =1 graph node priority. [docs/DETAILS.md:1622]",
    "retire_after": "",
@@ -37819,7 +37826,14 @@
    "default_state": "on",
    "code_default": null,
    "engine_sets": [],
-   "engine_defaults": [],
+   "engine_defaults": [
+    {
+     "file": "engine/src/core/nv_defaults.cpp",
+     "line": 149,
+     "value": "0",
+     "arch": "sm_120 (q4_lite)"
+    }
+   ],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],

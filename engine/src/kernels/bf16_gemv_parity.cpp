@@ -11,6 +11,9 @@
 //      activation is the rival reading, computed and required to differ, because it is what the engine did
 //      before `docs/activation-contract.md` settled the question and it produces perfectly plausible output.
 #include "strata/kernels/bf16_bits.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/q4_opt.hpp"
+#endif
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
@@ -18,6 +21,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <random>
 #include <string>
@@ -140,6 +144,76 @@ int main(int argc, char** argv) {
         }
         cudaFree(d_x); cudaFree(d_w); cudaFree(d_y);
     }
+
+#ifdef STRATA_Q4_OPT
+    // Bitwise check of the q4_lite aux router GEMV (bf16_gemv_fp32_mmvf_multi_aux across n_tok = 1..8)
+    {
+        const char* rows_env = std::getenv("STRATA_MMVF_ROWS");
+        if (strata::core::q4_opt_enabled() && !(rows_env && rows_env[0] == '1')) {
+            cudaStream_t st = nullptr;
+            check(cudaStreamCreate(&st), "aux stream");
+            struct AuxCase { int ni, no, max_nt; };
+            const AuxCase cases[] = {{2048, 256, 8}, {1024, 256, 8}, {256, 64, 1}, {64, 64, 1}};
+            size_t aux_bad = 0;
+            for (const AuxCase& ac : cases) {
+                const int ni = ac.ni, no = ac.no;
+                for (int nt = 1; nt <= ac.max_nt; ++nt) {
+                    for (int pad : {0, 2}) {
+                        if (ac.max_nt == 1 && pad != 0) continue;
+                        const int ldx = ni + pad, ldy = no + pad + 1;
+                        std::mt19937 arng(777u + (unsigned) ni * 3u + (unsigned) nt * 19u + (unsigned) pad * 37u);
+                    std::uniform_real_distribution<float> ad(-1.f, 1.f);
+                    std::vector<float> hx((size_t) nt * ldx);
+                    std::vector<uint16_t> hw((size_t) (no + 1) * ni);
+                    for (auto& v : hx) v = ad(arng);
+                    for (auto& v : hw) {
+                        const float f = ad(arng) * 0.25f;
+                        uint32_t u; std::memcpy(&u, &f, 4);
+                        v = (uint16_t) (u >> 16);
+                    }
+                    float *dx = nullptr, *dref = nullptr, *dgot = nullptr, *daref = nullptr, *daux = nullptr;
+                    uint16_t* dw = nullptr;
+                    check(cudaMalloc(&dx, hx.size() * 4), "aux dx");
+                    check(cudaMalloc(&dw, hw.size() * 2), "aux dw");
+                    check(cudaMalloc(&dref, (size_t) nt * ldy * 4), "aux ref");
+                    check(cudaMalloc(&dgot, (size_t) nt * ldy * 4), "aux got");
+                    check(cudaMalloc(&daref, (size_t) nt * 3 * 4), "aux aref");
+                    check(cudaMalloc(&daux, (size_t) nt * 3 * 4), "aux gota");
+                    check(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "aux cx");
+                    check(cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice), "aux cw");
+                    check(cudaMemset(dref, 0xff, (size_t) nt * ldy * 4), "aux z1");
+                    check(cudaMemset(dgot, 0xff, (size_t) nt * ldy * 4), "aux z2");
+                    check(cudaMemset(daref, 0xff, (size_t) nt * 12), "aux z3");
+                    check(cudaMemset(daux, 0xff, (size_t) nt * 12), "aux z4");
+                    for (int t = 0; t < nt; ++t) {
+                        strata::kernels::bf16_gemv_fp32_mmvf(dx + (size_t) t * ldx, dw, dref + (size_t) t * ldy, ni, no, st);
+                        strata::kernels::bf16_gemv_fp32_mmvf(dx + (size_t) t * ldx, dw + (size_t) no * ni, daref + t * 3, ni, 1, st);
+                    }
+                    const bool used = strata::kernels::bf16_gemv_fp32_mmvf_multi_aux(
+                        dx, ldx, dw, dgot, ldy, ni, no, nt, dw + (size_t) no * ni, daux, 3, st);
+                    check(cudaStreamSynchronize(st), "aux sync");
+                    if (!used) {
+                        std::printf("  aux router T=%d pad=%d: NOT FUSED\n", nt, pad);
+                        ++aux_bad;
+                    } else {
+                        std::vector<uint32_t> hr((size_t) nt * ldy), hg(hr.size()), har((size_t) nt * 3), hag(har.size());
+                        check(cudaMemcpy(hr.data(), dref, hr.size() * 4, cudaMemcpyDeviceToHost), "aux rr");
+                        check(cudaMemcpy(hg.data(), dgot, hg.size() * 4, cudaMemcpyDeviceToHost), "aux rg");
+                        check(cudaMemcpy(har.data(), daref, har.size() * 4, cudaMemcpyDeviceToHost), "aux rar");
+                        check(cudaMemcpy(hag.data(), daux, hag.size() * 4, cudaMemcpyDeviceToHost), "aux rag");
+                        for (size_t i = 0; i < hr.size(); ++i) if (hr[i] != hg[i]) ++aux_bad;
+                        for (size_t i = 0; i < har.size(); ++i) if (har[i] != hag[i]) ++aux_bad;
+                    }
+                        cudaFree(dx); cudaFree(dw); cudaFree(dref); cudaFree(dgot); cudaFree(daref); cudaFree(daux);
+                    }
+                }
+            }
+            cudaStreamDestroy(st);
+            std::printf("  %-34s %s (%zu diff)\n", "q4_opt multi_aux bitwise", aux_bad ? "*** FAIL ***" : "ok", aux_bad);
+            if (aux_bad) ++bad;
+        }
+    }
+#endif
 
     std::printf("\nbf16_gemv: %d failures\n", bad);
     if (bad) return 1;
