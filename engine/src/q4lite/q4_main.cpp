@@ -78,6 +78,8 @@ struct Opts {
     int kv_init_cells = 8192;           // --kv-init-cells N: KV cells mapped at start with --elastic
     int ring_slots = 0;                 // --ring-slots N: slots of the SSD tier's pinned ring (default 1024)
     std::string ple_io = "auto";         // --ple-io auto|direct|ram|mmap: the PLE (engram) table. auto: locked in RAM when it fits the RAM left after the experts, else read from the drive; direct: always the drive; ram: always RAM
+    int usage_swaps = 64;               // --usage-swaps N: swaps per round of the runtime expert usage tracking (0 = off)
+    std::string usage_profile = "auto"; // --usage-profile PATH|auto|off: the per-user profile of the experts the runs really used (auto: STRATA_HOME/q4lite-usage/<model file>.bin)
     long long ram_budget_mib = -1;      // --ram-budget-mib N: pinned RAM the expert tier may hold; the coldest experts beyond it are read from the model file (the SSD tier). -1 auto: physical RAM less --ram-reserve-mib (2 GiB); 0: no limit
 };
 
@@ -137,6 +139,8 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--kv-init-cells") o.kv_init_cells = std::atoi(next());
         else if (a == "--ram-budget-mib") o.ram_budget_mib = std::atoll(next());
         else if (a == "--ple-io") o.ple_io = next();
+        else if (a == "--usage-swaps") o.usage_swaps = std::atoi(next());
+        else if (a == "--usage-profile") o.usage_profile = next();
         else if (a == "--ram-reserve-mib") g_ram_reserve_mib = static_cast<uint64_t>(std::max<long long>(0, std::atoll(next())));
         else if (a == "--ring-slots") o.ring_slots = std::atoi(next());
         else if (a == "--ids") o.ids_csv = next();
@@ -300,6 +304,19 @@ int main(int argc, char** argv) {
         ElasticOptions eopt;
         eopt.floor_bytes = o.vram_reserve_mb * (1ull << 20);
         eopt.path = o.model;
+        eopt.swaps_per_round = std::max(0, o.usage_swaps);
+        if (o.usage_profile == "auto") {
+            const char* sh = std::getenv("STRATA_HOME");
+            const char* hm = std::getenv("HOME");
+            if (!hm) hm = std::getenv("USERPROFILE");
+            std::string dir = sh && *sh ? std::string(sh) : (hm && *hm ? std::string(hm) + "/.strata" : std::string());
+            std::string base = o.model;
+            const size_t sl = base.find_last_of("/\\");
+            if (sl != std::string::npos) base = base.substr(sl + 1);
+            if (!dir.empty()) eopt.usage_path = dir + "/q4lite-usage/" + base + ".bin";
+        } else if (o.usage_profile != "off") {
+            eopt.usage_path = o.usage_profile;
+        }
         eopt.ring_slots = o.ring_slots;
         eopt.kv_reserve_bytes = kv_el.full_bytes_total() > kv_el.mapped_bytes() ? kv_el.full_bytes_total() - kv_el.mapped_bytes() : 0;
         if (o.ram_budget_mib >= 0) eopt.ram_budget_bytes = static_cast<uint64_t>(o.ram_budget_mib) << 20;

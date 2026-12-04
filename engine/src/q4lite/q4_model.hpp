@@ -96,6 +96,14 @@ struct ExpertStager {
     virtual bool stage(int il, int n_pairs, const int* d_ridx, cudaStream_t s, std::string& err) = 0;
 };
 
+// Runtime expert usage tracking (the elastic tier, q4_elastic.hpp): the engine counts the experts every MoE layer routed into d_usage (device, [layer * n_exp + expert], one atomic add per pick, inside
+// the captured graphs too) and calls tick() at the start of every forward().  Once in a while tick() synchronises the stream, reads and clears the counts and swaps a hot expert of the RAM tier with a
+// cold one of the card between two forward() calls.  Placement only: the arithmetic never depends on where a slab is.
+struct ExpertTracker {
+    virtual ~ExpertTracker() = default;
+    virtual bool tick(int n_tokens, cudaStream_t s, std::string& err) = 0;
+};
+
 class GpuModel {
 public:
     GpuModel() = default;
@@ -108,6 +116,8 @@ public:
     bool load_experts(const Q4File& f, const ExpertPlan& plan, std::string& err);
     uint64_t expert_vram_bytes = 0, expert_host_bytes = 0;
     int experts_vram = 0, experts_host = 0;
+    ExpertTracker* tracker = nullptr;      // set by the elastic tier when the usage tracking is on
+    float* d_usage = nullptr;              // the routed-expert counts since the last tick
     ExpertStager* stager = nullptr;        // set by the elastic tier when some experts live on the drive
     std::vector<uint8_t> expert_in_vram;   // [il * n_exp + eid]
     // packed copies (int8 codes + fp32 group scales) of every S8_K trunk matrix for the single-token GEMV (gemv_dense); skipped (returns true, nothing built)
