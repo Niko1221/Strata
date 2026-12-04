@@ -65,7 +65,10 @@ const char* attn_kv_format_name(int fmt);
 size_t attn_state_bytes(const AttnShape& s, int max_ctx);               // all of the above (16 B aligned parts)
 bool attn_state_assign(const AttnShape& s, int max_ctx, void* base, AttnState& out);   // carve; also fills the page table (needs a stream sync by the caller)
 size_t attn_state_bytes_ext(const AttnShape& s, int max_ctx);           // Q4-ELASTIC: the same without the K / V pools (given from outside: q4_kv_elastic.hpp)
-bool attn_state_assign_ext(const AttnShape& s, int max_ctx, void* base, uint8_t* k_pool, uint8_t* v_pool, AttnState& out);
+// one KV array of an attention layer (the pools of the current KV format: fp16 2, int8 / fp8 4, q4_0 2, k8v4 3 arrays): bytes per position and for max_ctx positions
+struct KvPoolSpec { uint64_t per_cell = 0, full = 0; };
+int attn_kv_pool_specs(const AttnShape& s, int max_ctx, KvPoolSpec out[4]);   // the count, in the order attn_state_assign_ext takes the pools
+bool attn_state_assign_ext(const AttnShape& s, int max_ctx, void* base, uint8_t* const* pools, int n_pools, AttnState& out);
 void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stream);
 
 // per-call scratch for up to max_n tokens

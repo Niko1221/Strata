@@ -76,10 +76,14 @@ public:
         if (!attn_scratch_assign(as_, maxn_, max_ctx_, take(asc), asc_)) { err = "attn scratch"; return false; }
         if (!attn_decode_dev_assign(take(attn_decode_dev_bytes()), dec_)) { err = "attn decode buffers"; return false; }
         if (!attn_win_dev_assign(as_, take(attn_win_dev_bytes(as_)), win_)) { err = "attn window buffers"; return false; }
-        int n_attn_seen = 0;
+        int n_attn_seen = 0, np = 0;
         if (ke_) {   // Q4-ELASTIC: 2 virtual pools (K, V) per attention layer, the first kv_init_cells mapped now
-            const uint64_t full = (uint64_t) (max_ctx_ / 4) * as_.nkv * 4 * as_.hd * 2;
-            if (!ke_->init(2 * n_a, full, (uint64_t) as_.nkv * as_.hd * 2, std::min(opt.kv_init_cells, max_ctx_), err)) return false;
+            KvPoolSpec sp[4];
+            np = attn_kv_pool_specs(as_, max_ctx_, sp);
+            std::vector<KvElastic::Pool> pools;
+            for (int a = 0; a < n_a; ++a)
+                for (int j = 0; j < np; ++j) pools.push_back({sp[j].per_cell, sp[j].full});
+            if (!ke_->init(pools, std::min(opt.kv_init_cells, max_ctx_), err)) return false;
         }
         for (int il = 0; il < nl; ++il) {
             if (!c.is_full[il]) {
@@ -94,7 +98,9 @@ public:
             } else {
                 A& a = attn_[il];
                 if (ke_) {
-                    if (!attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), ke_->pool(2 * n_attn_seen), ke_->pool(2 * n_attn_seen + 1), a.st)) { err = "attn state"; return false; }
+                    uint8_t* pl[4];
+                    for (int j = 0; j < np; ++j) pl[j] = ke_->pool(n_attn_seen * np + j);
+                    if (!attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st)) { err = "attn state"; return false; }
                     ++n_attn_seen;
                 } else if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state"; return false; }
                 float* gam = (float*) take((size_t) (2 * as_.hd + 2 * as_.ixd) * 4);

@@ -22,14 +22,15 @@ public:
     KvElastic(const KvElastic&) = delete;
     KvElastic& operator=(const KvElastic&) = delete;
 
-    // n_pools pools of full_bytes each (the pool of max_ctx cells); `bytes_per_cell` converts cells to bytes (a 4-cell page is 4096 B: 1024 per cell);
-    // init_cells are mapped now.  `src` may be null (chunks come from the driver) and may be set later (set_source).
-    bool init(int n_pools, uint64_t full_bytes, uint64_t bytes_per_cell, int64_t init_cells, std::string& err);
+    // one pool per entry of `pools`: bytes per position and bytes for max_ctx positions (the arrays of the KV format differ: K / V 1024 B per position in fp16,
+    // their scales 16 B); init_cells are mapped now.  The source of the chunks may be null (the driver) and may be set later (set_source).
+    struct Pool { uint64_t per_cell = 0, full = 0; };
+    bool init(const std::vector<Pool>& pools, int64_t init_cells, std::string& err);
     void release();
     void set_source(ChunkPool* src) { src_ = src; }
 
     uint8_t* pool(int i) const;
-    int64_t cells_mapped() const;                 // cells every pool can hold now
+    int64_t cells_mapped() const;                 // cells every pool can hold now (the smallest)
     // every pool holds at least `cells` cells (maps chunks); false: no chunk left anywhere
     bool ensure(int64_t cells, std::string& err);
     // back to the initial cells: the chunks above them go back to the source
