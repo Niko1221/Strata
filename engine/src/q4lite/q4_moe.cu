@@ -33,7 +33,11 @@ constexpr unsigned kFull = 0xFFFFFFFFu;
 #define Q4_RB 2
 #endif
 #ifndef Q4_SB_UNROLL
+#if defined(STRATA_USE_HIP)
+#define Q4_SB_UNROLL 2   // HIP: plain decode on the R9700 87.1 tok/s at 2, 83.9 at 8 (unroll 1: 86.9; 4 rows per warp 86.3)
+#else
 #define Q4_SB_UNROLL 8
+#endif
 #endif
 #ifndef Q4_FRB
 #define Q4_FRB 4
