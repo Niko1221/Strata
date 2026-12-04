@@ -11548,7 +11548,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         warn(f"the picture reader program ({VEXE}) is not in the engine package yet: pictures are off for now")
         mmproj = None
     spec_k = qwen4_fit.mtp_spec_k((gpu or {}).get("name"))                  # K = 3 on every card (Q4-SMALL's matrix), a per-card override in qwen4_fit.MTP_SPEC_BY_CARD
-    args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack, profile=profile, vision=mmproj, loop=loop_path, ctx=ctx, kv=kv)         # the MTP runtime is a config key, turned into --mtp <rt> --spec 4 --spec-min-p 0.5 (in place of --spec 2) at the start
+    args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack, profile=profile, vision=mmproj, loop=loop_path, ctx=ctx, kv=kv, vram_gb=None if unified else vram_gib, ram_gb=ram_gib, unified=unified)         # the MTP runtime is a config key, turned into --mtp <rt> --spec 4 --spec-min-p 0.5 (in place of --spec 2) at the start
     cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir), "model_name": qwen4_family.model_key(model), "arch": fam["arch"],
            "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off",
            qwen4_family.EFFORT_CONFIG_KEY: effort, "thinking": "off" if effort == "off" else "on"}

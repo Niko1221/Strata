@@ -307,6 +307,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     const Q4Cfg& c = m_->cfg;
     if (N < 1 || N > opt.max_tokens) { err = "forward: N must be 1.." + std::to_string(opt.max_tokens); return false; }
     if (pos_ + N > opt.max_ctx) { err = "forward: context full (" + std::to_string(opt.max_ctx) + ")"; return false; }
+    if (opt.kv_elastic && !I.mix->ensure_ctx(pos_ + N, err)) return false;   // Q4-ELASTIC: map the KV chunks this call needs (the expert tier gives them up)
     if (n_logits > N || n_logits > opt.logits_rows) { err = "forward: n_logits too large"; return false; }
     const auto t0 = std::chrono::steady_clock::now();
     const int D = c.D, HD = c.hcD();

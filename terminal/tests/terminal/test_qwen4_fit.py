@@ -370,6 +370,18 @@ class MtpSpecK(unittest.TestCase):
             self.assertEqual(QF.mtp_spec_k("NVIDIA GeForce RTX 3060"), 2)
             self.assertEqual(QF.mtp_spec_k("NVIDIA GeForce RTX 4060 Ti"), 3)
 
+    def test_the_elastic_kv_of_the_gguf_build(self):
+        # Q4-ELASTIC: --kv-resident (the Unsloth rule, gpu_fit.unsloth_kv_resident_default) when the card and the RAM are known and the context is 64K or more
+        g = F.gguf_engine_args("/t/trunk", "/t/s2", ctx=131072, vram_gb=12, ram_gb=32)
+        self.assertEqual(g[g.index("--kv-resident") + 1], "16384")
+        self.assertEqual(F.kv_resident_args(24, 64, 131072), ["--kv-resident", "32768"])
+        self.assertEqual(F.kv_resident_args(12, 32, 8192), [])                      # a short context stays on the card
+        self.assertEqual(F.kv_resident_args(12, 32, 32768), [])                     # 32K: the KV is 0.67 GiB, streaming it cost 17 % of the prefill (measured)
+        self.assertEqual(F.kv_resident_args(12, 8, 131072), [])                     # no room in RAM
+        self.assertEqual(F.kv_resident_args(12, 32, 131072, unified=True), [])      # one pool: nothing to gain
+        self.assertEqual(F.kv_resident_args(None, 32, 131072), [])
+        self.assertNotIn("--kv-resident", F.gguf_engine_args("/t/trunk", "/t/s2", ctx=131072))
+
     def test_the_arguments(self):
         self.assertEqual(F.gguf_spec_args(), ["--spec", "3", "--spec-min-p", "0.5"])
         self.assertEqual(F.gguf_spec_args(2), ["--spec", "2", "--spec-min-p", "0.5"])

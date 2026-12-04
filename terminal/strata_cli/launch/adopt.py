@@ -303,7 +303,7 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
             except OSError:
                 profile = None
         # pictures need the strata-vision program of the engine package, which only setup places in the config (its "vision" section): a re-adopted config starts without them
-        args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack if pack.is_dir() else None, profile=profile, mtp_rt=None, vision=None, ctx=context)
+        args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack if pack.is_dir() else None, profile=profile, mtp_rt=None, vision=None, ctx=context, vram_gb=vram_gb or None, ram_gb=ram_gb or None)
         cfg = {"exe": qwen4_family.exe_reference(qwen4_family.GGUF_BUILD), "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
                "model_name": model_name, "arch": qwen4_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
                "drafting": "off", qwen4_family.EFFORT_CONFIG_KEY: qwen4_family.DEFAULT_EFFORT, "thinking": "off" if qwen4_family.DEFAULT_EFFORT == "off" else "on"}
