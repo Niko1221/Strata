@@ -300,11 +300,52 @@ clean in isolation (`qsa_decode_attn.cu` was verified that way, `NVCC_EXIT=0`), 
 
 ## 9. Next actions
 
-1. Resolve the 78 conflicts (per-file 3-way, `git merge-file` with the base blob from
-   `781d7d55`), then re-run `python tools/settings_register.py --check`, which must report 0
-   absent settings.
+1. Resolve the remaining both-sides-changed conflicts (69 of the original 78), per-file 3-way with
+   `git merge-file` and the base blob from `781d7d55`.
 2. Re-run `tools/check` in full - upstream's own `AGENTS.md` now states the rule plainly: "Before
    a merge run the whole check, not the folder you changed".
-3. Repair the 54 pre-existing test-collection errors (a separate task from this merge).
-4. Then, and only then: commit and push to main, build + overwrite-install, rewrite the README,
-   and tag the release.
+3. Then, and only then: push to main, build + overwrite-install, rewrite the README, and tag the
+   release.
+
+## 10. The pre-existing test-collection errors: repaired
+
+Section 5 recorded 54 collection errors in `py-tests`, present identically in the pre-merge
+baseline worktree and therefore not intake damage. They are now **all repaired**: the collection
+stands at **10,044 tests, 0 errors**. The repairs, in the commit order they landed:
+
+1. **`ROOT / "apps"` paths** (3 files): `terminal/tests/desktop/test_nsis_layout.py`,
+   `terminal/tests/test_dsv41_context.py` and `terminal/tests/test_release_keys.py` built
+   `ROOT / "apps" / ...` while `ROOT` is `terminal/`, so they read `terminal/apps/...`. Upstream
+   0.2.26 spells the fix as `ROOT.parent / "app" / ...`; that was applied.
+2. **185 tracked paths the merge's first pass deleted** were restored, 142 of them fork-only
+   `research/` content plus the vendored `third_party/strata-llama` (42 files) that
+   `tools/vision/CMakeLists.txt` points at and `tests/test_full_machine_infer.py`.
+3. **197 fork-emptied files upstream carries with content**, restored byte-exact from
+   `upstream/main`: 13 in the first sweep, 184 in the second, including most of
+   `terminal/tests/terminal/`. A test importing a symbol from a 0-byte module fails with
+   "cannot import name", which accounted for 33 of the 54 errors.
+4. **The perf131k family's `ROOT`** (15 files) computed `parents[2]`, which from
+   `terminal/tests/perf131k/x.py` is `terminal/`; the repo root is `parents[3]`.
+5. **`sys.path` for the repo-root `tools/` package**: `test_startup_budget.py` and
+   `test_statistics.py` import `tools.perf131k.*`, and the `qwen36` and `gdn_experiment` tests
+   import `tools.qwen35.*`. `tools/` has no `__init__.py`, so `tools.*` resolves only when the
+   **repo root** is on `sys.path`; two of my first attempts inserted the `tools` directory itself,
+   which makes `qwen35` top-level instead of `tools.qwen35`, and that was corrected.
+6. **`terminal/tests/test_dsv41_update_path.py`** imported `tests.terminal.test_dsv41_upgrade`,
+   which exists at no path in the fork's, upstream's or the merge base's history; the module is
+   `tests.test_dsv41_upgrade`.
+7. **`terminal/tests/desktop/test_tester_readme.py`** read a UTF-8 `Cargo.toml` with no encoding
+   argument, so Python used the PC's cp932 locale and failed on the description line's em-dash.
+
+One fork feature was carried across rather than dropped: `tests/test_gpu_roles.py` at the old
+path held four `nvidia_speeds` probe tests (`SpeedDiscovery`) that upstream's copy at
+`terminal/tests/terminal/test_gpu_roles.py` does not have. They are now in the new-path module,
+which passes 18 of 18; the old-path file is removed because it holds nothing else. Four stale
+old-path duplicates were removed the same way after checking each one adds nothing
+(`test_drafting_file_fit`, `test_monitor_bundle`, `test_gpu_roles`, `test_dsv41_update_path`
+was kept: its `UpdatePath` subclass adds tests of its own).
+
+Also adopted from upstream while resolving a conflict: `model_folder_trace` in
+`terminal/strata_cli/launch/catalog.py` (#4887, `strata models explain`), with this fork's own
+lookup rules - exact, lower, case, fallback - reported unchanged. That was the API alignment the
+instruction asked for.
