@@ -29,6 +29,7 @@ struct EngineOptions {
     bool capture = false;        // keep named intermediates on the host (tests): captures()
     int device = 0;
     bool profile = false;        // STRATA_Q4_PROFILE=1 or --profile: per-section GPU time (syncs between sections: relative numbers only)
+    int kv_format = 0;           // --kv: 0 fp16 (default), 1 int8, 2 fp8 (E4M3), 3 k8v4 - the attention layers' K/V pools (q4_attn.hpp AttnKvFormat)
     int moe_tc_min_n = 16;       // routed experts of batches with at least this many tokens: grouped tensor-core kernels (0 = per-pair)
 };
 

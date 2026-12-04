@@ -44,7 +44,22 @@ struct AttnState {
     float* ix_pooled = nullptr;        // [max_ctx / 4 + 1][ixd]
     int32_t* ix_block_pos = nullptr;   // [1]
     int max_ctx = 0;
+    // --kv int8 | fp8 | k8v4 (lane Q4-KV; the Flash-Next kv_q8 / kv_q4 pools, same layout): k_pool / v_pool are null then.
+    //   int8, fp8: k_q, v_q [page][kv_head][4][hd] bytes + k_scale, v_scale [page][kv_head][4][hd/64] fp16;  k8v4: k_q + k_scale (int8 K), v_q4 (rotated q4_0 V)
+    int kv_fmt = 0;                    // kKvFp16 .. kKvK8V4 (attn_kv_format() when the state was carved)
+    int8_t* k_q = nullptr;
+    int8_t* v_q = nullptr;
+    uint16_t* k_scale = nullptr;
+    uint16_t* v_scale = nullptr;
+    uint8_t* v_q4 = nullptr;
 };
+enum AttnKvFormat : int { kKvFp16 = 0, kKvInt8 = 1, kKvFp8 = 2, kKvK8V4 = 3 };
+// the process-wide KV format of every attention layer (set once before attn_state_bytes / attn_state_assign; default fp16 = the code as it was).  fp8 also flips the
+// kernels' E4M3 switch.  Returns false for an unknown value.
+bool attn_set_kv_format(int fmt);
+int attn_kv_format();
+bool attn_parse_kv_format(const char* name, int& fmt);   // fp16 | int8 | fp8 | k8v4
+const char* attn_kv_format_name(int fmt);
 size_t attn_state_bytes(const AttnShape& s, int max_ctx);               // all of the above (16 B aligned parts)
 bool attn_state_assign(const AttnShape& s, int max_ctx, void* base, AttnState& out);   // carve; also fills the page table (needs a stream sync by the caller)
 void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stream);
@@ -61,6 +76,7 @@ struct AttnScratch {
     int32_t* sel_ids = nullptr;        // [max_n][cap]
     float* attn = nullptr;             // [max_n][nh*hd]
     float* attn_scratch = nullptr;     // attn_batch x per-query split-K partials
+    float* v_rot = nullptr;            // [max_n][nkv*hd] the rotated V of --kv k8v4 (null otherwise)
     int max_n = 0, max_blocks = 0, cap = 0, sel_batch = 256, attn_batch = 32;
 };
 size_t attn_scratch_bytes(const AttnShape& s, int max_n, int max_ctx);

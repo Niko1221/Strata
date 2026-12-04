@@ -8,7 +8,7 @@
 //                                       (int32 P, int32 K, ids[P,K], logits[P,K], lse[P]), DIR/<id>.R39.f32 (4 x 2048 streams after layer 39, last position)
 //                                       and DIR/<id>.gen.json ({"nan": bool})
 //   --info                              print the file's tiers / codes and exit
-// Options: --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
+// Options: --kv fp16|int8|fp8|k8v4 (fp16) --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
 #include "strata/ling32/ling32_json.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
@@ -36,7 +36,7 @@ using namespace strata::q4lite;
 namespace {
 struct Opts {
     std::string model, ple, ids_csv, jobs, out, capture_dir;
-    int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256;
+    int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, kv_format = 0;
     bool info = false, version = false, capture = false, nan_check = true, profile = false;
 };
 
@@ -61,6 +61,11 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--max-tokens") o.max_tokens = std::atoi(next());
         else if (a == "--max-ctx") o.max_ctx = std::atoi(next());
         else if (a == "--device") o.device = std::atoi(next());
+        else if (a == "--kv") {   // fp16 | int8 | fp8 | k8v4
+            const std::string v = next();
+            if (v == "fp16") o.kv_format = 0; else if (v == "int8") o.kv_format = 1; else if (v == "fp8") o.kv_format = 2; else if (v == "k8v4") o.kv_format = 3;
+            else { std::fprintf(stderr, "--kv must be fp16, int8, fp8 or k8v4\n"); return false; }
+        }
         else if (a == "--top") o.top = std::atoi(next());
         else if (a == "--capture-dir") { o.capture_dir = next(); o.capture = true; }
         else if (a == "--info") o.info = true;
@@ -123,6 +128,7 @@ int main(int argc, char** argv) {
     EngineOptions eo;
     eo.max_tokens = o.max_tokens;
     eo.max_ctx = o.max_ctx;
+    eo.kv_format = o.kv_format;
     eo.device = o.device;
     eo.capture = o.capture;
     eo.profile = o.profile || std::getenv("STRATA_Q4_PROFILE") != nullptr;
