@@ -1242,15 +1242,24 @@ class Strata:
             return {}
 
     # ---- what a model owns on disk (Delete, and the per-model disk usage in Storage)
-    FILE_FLAGS = ("--native", "--ple-gguf", "--embd-gguf", "--native-dense-gguf")
+    FILE_FLAGS = ("--native", "--ple-gguf", "--embd-gguf", "--native-dense-gguf", "--model", "--vision", "--loop-adapter", "--loop-file")      # (a .strata build names its model with --model, its picture reader after --vision, its Loop file after --loop-adapter / --loop-file; a bare --vision names nothing)
     DIR_FLAGS = ("--pack", "--mtp")
+    CONFIG_PATH_KEYS = ("qwen4_mtp", "qwen4_loop", "ling32_mtp")      # a file or folder a run config names in a key of its own (the draft layer and the Loop of a Qwen4 build, Ling's draft layer): part of the model's files too
 
     def model_paths(self, cfg: dict) -> tuple[list, list]:
         """(the GGUF files, the folders) a run config names: --native/--ple-gguf/... and --pack/--mtp, plus any other .gguf."""
         a = [x for x in (cfg.get("args") or []) if isinstance(x, str)]
-        files = [Path(a[i + 1]) for i, x in enumerate(a[:-1]) if x in self.FILE_FLAGS]
+        files = [Path(a[i + 1]) for i, x in enumerate(a[:-1]) if x in self.FILE_FLAGS and not a[i + 1].startswith("--")]
         files += [Path(x) for x in a if x.lower().endswith(".gguf")]
         dirs = [Path(a[i + 1]) for i, x in enumerate(a[:-1]) if x in self.DIR_FLAGS and not a[i + 1].startswith("--")]      # a Hy4-Flash GGUF's --mtp is a switch, not a folder
+        for key in self.CONFIG_PATH_KEYS:                    # Delete took only the PLE file of a Qwen4 .strata build: the model, the draft layer, the Loop file and the picture reader are named elsewhere
+            value = cfg.get(key)
+            if isinstance(value, str) and value:
+                (dirs if Path(value).is_dir() else files).append(Path(value))
+        vision = cfg.get("vision")
+        mm = vision.get("mmproj") if isinstance(vision, dict) else None
+        if isinstance(mm, str) and mm.lower().endswith(".gguf") and cfg.get("arch") == "qwen4exp_q4_lite":
+            files.append(Path(mm))                           # (a Qwen4 GGUF build's picture file; another installed model that names it keeps it: removal_plan's `shared`)
         seen, once = set(), []
         for f in files:                                 # one file named by several flags is still one file
             if norm(f) not in seen:
