@@ -204,7 +204,7 @@
 namespace strata::metal_engine {
 void set_model_shard(const char* shard1);   // metal/src/engine/window.cpp
 void set_batch_slots(int n);   // metal/src/engine/window.cpp: how many --batch slots the window keeps state for
-void loop_adapter_set(const char* path, int passes, float cd_omega, bool collapse);   // metal/src/engine/loop.inc: --loop-adapter
+void loop_adapter_set(const char* path, int passes, float cd_omega, bool collapse, float lora_scale);   // metal/src/engine/loop.inc: --loop-adapter
 // batch slot b <-> the main sequence: the running state (unless kv_only) and the first `upto` cells of K/V
 bool window_slot_copy_main(bool into_slot, int slot, int64_t upto, bool kv_only, std::string& err);
 std::string draft_vocab_default();   // metal/src/engine/window.cpp: the packaged default draft subset (data/draft_vocab.bin)
@@ -1096,6 +1096,7 @@ struct Options {
     int loop_passes = 0;        ///< --loop-passes T (0: the window's default, 2)
     float loop_cd_omega = 0.0f; ///< --loop-cd-omega F: LoopCD-Hidden on the core's last pass (0: off)
     bool loop_collapse = false; ///< --loop-collapse: the core once, as the adapter's last pass (48 layers a token)
+    float loop_lora_scale = 1.0f; ///< --loop-lora-scale S: the adapter's LoRA deltas times S (1: as trained)
     int64_t conversation_cache_mib = -1; // host RAM for independent conversations; -1: not given, --serve sizes it from the free RAM (#3493), 0: off
     int conversation_cache_slots = 4;
     int conversation_cache_swap_block_mib = strata::core::conversation_cache_swap_default_block_mib;
@@ -1372,6 +1373,7 @@ void usage() {
                  "  --loop-passes T      the core's passes with --loop-adapter (2..8)\n"
                  "  --loop-cd-omega F    LoopCD-Hidden on the core's last pass, against pass 0's output (default 0 = off)\n"
                  "  --loop-collapse      the core once, as the adapter's last pass (pass 0's core skipped): stock speed\n"
+                 "  --loop-lora-scale S  the adapter's LoRA deltas times S (default 1, as trained; 0: no LoRAs)\n"
                  "  --draft mtp|dflash2  the draft source (default mtp); dflash2 needs --draft-model PACK (tools/dflash2_pack.py)\n"
                  "                       and loads no MTP layer (--draft-fallback mtp keeps it as the fallback) (opt-in, Flash-Next, CUDA / HIP)\n"
                  "  --draft-fallback mtp|none  with --draft dflash2 (default none): none = the MTP layer is not loaded at all, DFlash2 is the only drafter and a DFlash2 that cannot start is an error;\n"
@@ -4206,6 +4208,7 @@ int main(int argc, char** argv) {
         else if (a == "--loop-passes") o.loop_passes = std::atoi(next("--loop-passes"));
         else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(next("--loop-cd-omega"), nullptr);
         else if (a == "--loop-collapse") o.loop_collapse = true;
+        else if (a == "--loop-lora-scale") o.loop_lora_scale = std::strtof(next("--loop-lora-scale"), nullptr);
         else if (a == "--conversation-cache-swap-block-mib") {
             const std::string value = next(a.c_str());
             if (value == "-h" || (value.size() >= 2 && value[0] == '-' && value[1] == '-')) {
@@ -5486,7 +5489,7 @@ int main(int argc, char** argv) {
         // the looped core's extra K/V and GDN slots live only in the window: a parked conversation would come back without them
         if (o.conversation_cache_mib != 0) std::fprintf(stderr, "strata generate: --loop-adapter: conversation cache off\n");
         o.conversation_cache_mib = 0;
-        strata::metal_engine::loop_adapter_set(o.loop_adapter.c_str(), o.loop_passes, o.loop_cd_omega, o.loop_collapse);
+        strata::metal_engine::loop_adapter_set(o.loop_adapter.c_str(), o.loop_passes, o.loop_cd_omega, o.loop_collapse, o.loop_lora_scale);
     }
     o.mmap_experts = true;   // ... experts included: no resident copy of them (the GGUF shards in place)
     if (false) {

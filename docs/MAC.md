@@ -183,7 +183,8 @@ mixer gates are about 1%, so pass 0's output reaches the last pass only at that 
 
 Measured on an M4 Max 64 GB, streamed IQ3_S (abliterated GSQ-RCO), greedy, thinking mode, DFlash2, 15 AIME 2025 problems, 12000-token
 cap: stock 15/15 correct, collapse 13/15 (two still reasoning at the cap), T=2 13/15 (two wrong answers), T=2 with
-`--loop-cd-omega 0.15` 13/15 (two wrong, 38.5K tokens / 822 s on the 12). On the 12 not-first-3 problems:
+`--loop-cd-omega 0.15` 13/15 (two wrong, 38.5K tokens / 822 s on the 12). `--loop-collapse --loop-lora-scale 0.5` (the LoRA deltas at half
+strength): 13/15 (two wrong), 36.4K tokens / 627 s on the 12, the only arm faster than stock there. On the 12 not-first-3 problems:
 stock 42.3K tokens in 698 s of decode, collapse 46.2K in 773 s, T=2 37.1K in 793 s. Fewer tokens on most problems did not pay for the
 lost answers or, for T=2, the slower decode. On a streamed Mac the prompt runs on the prompt GEMMs with the
 extra passes (2712 tokens: 172.6 tok/s, stock 207.8, decode windows 53.0); a resident Mac's prompt chain has no extra passes, so

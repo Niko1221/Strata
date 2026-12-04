@@ -13,6 +13,7 @@ std::string g_loop_path;   // --loop-adapter
 int g_loop_passes = 0;     // --loop-passes (0: kLoopDefaultPasses)
 float g_loop_omega = 0.0f; // --loop-cd-omega (0: off)
 bool g_loop_collapse = false;   // --loop-collapse
+float g_loop_scale = 1.0f;      // --loop-lora-scale: every LoRA delta times this (1: as trained)
 
 constexpr int kLoopDefaultPasses = 2;       // T when --loop-passes is not given (the checkpoint's evaluated setting)
 constexpr int kLoopMaxPasses = 8;           // the checkpoint's pass_delta / rem_delta rows (7 extra passes)
@@ -54,7 +55,8 @@ bool loop_json_str_is(const std::string& s, const char* key, const char* want) {
 }
 }  // namespace
 
-void loop_adapter_set(const char* path, int passes, float cd_omega, bool collapse) {
+void loop_adapter_set(const char* path, int passes, float cd_omega, bool collapse, float lora_scale) {
+    g_loop_scale = lora_scale;
     g_loop_collapse = collapse;
     g_loop_path = path ? path : "";
     g_loop_passes = passes;
@@ -214,7 +216,7 @@ bool Window::loop_open(std::string& err) {
         const int rank = (int) sa[0];
         std::vector<float> gate((size_t) rank, 1.0f);
         if (p_idx >= 0) fold_pass(pfx + ".pass_delta", pfx + ".rem_delta", gate, p_idx, rem_idx);
-        const float scale = L.alpha > 0.0f ? L.alpha / (float) rank : 1.0f;
+        const float scale = (L.alpha > 0.0f ? L.alpha / (float) rank : 1.0f) * g_loop_scale;
         for (int64_t o = 0; o < sb[0]; ++o)
             for (int r = 0; r < rank; ++r) B[(size_t) o * rank + r] *= gate[(size_t) r] * scale;
         // GDN value heads: HF's grouped order into the GGUF's tiled one (loop_vhead.h): the rows of qkv's V block, of z, a
