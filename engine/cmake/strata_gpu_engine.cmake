@@ -1360,7 +1360,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(WIN32)   # the replicas' shared expert arena as a named section (src/core/pinned.cu): two arenas, a child process, the last handle
     add_executable(pinned_shared_win_test src/core/pinned_shared_win_test.cpp)
     target_include_directories(pinned_shared_win_test PRIVATE include)
-    target_link_libraries(pinned_shared_win_test PRIVATE strata_core ${_strata_gpu_runtime_target})
+    target_link_libraries(pinned_shared_win_test PRIVATE strata_core strata_kernels_cpu ${_strata_gpu_runtime_target})
     add_test(NAME pinned_shared_win_test COMMAND pinned_shared_win_test)
     set_tests_properties(pinned_shared_win_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   endif()
