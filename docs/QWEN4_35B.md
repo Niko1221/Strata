@@ -231,3 +231,30 @@ Solo throughput does not regress; the 8-stream 512-token decode reaches **277.7 
 4 streams 132 tok/s at 53-72 per stream.  The trade is the reader: it reads about 25% slower while the slots
 decode.  This is the zero-engine-change answer to "one user reading must not stop the others"; the offline
 chunked-prefill work (a decode window between chunks) is only needed if the remaining gap matters.
+
+## 11. Mixed-workload matrix, split balance, and DFlash2
+
+All on the 2M/8-stream config (8 x 256K, int8, KV pinned, MTP, vision, `STRATA_PIPED_CONCURRENT=1`).  Writers
+decode a forced 600-token counting prompt (no early EOS); readers send a unique ~45K-token prompt.
+
+| Writers + readers | Writer tok/s each | Reader prompt tok/s |
+| --- | ---: | ---: |
+| 8 + 0 | **52.1-54.1** (397 aggregate) | - |
+| 7 + 1 | 34.2-37.0 | 3,166 |
+| 6 + 2 | 32.4-32.8 | 4,156 / 4,405 |
+| 5 + 3 | 34.0-34.4 | 4,210 / 4,446 / 5,188 |
+| 4 + 4 | 41.0-41.5 | 4,133-5,201 |
+
+The 8-writer run is the target: **52-54 tok/s per stream at 256K context**.  Readers cost the writers throughput
+(they share the cards), but with `STRATA_PIPED_CONCURRENT=1` no writer falls below ~32 tok/s.
+
+**Split balance.** `--layer-split 12,28` (16 layers on CUDA1, 12 on the head card CUDA2) measured 389.9 tok/s
+aggregate, 50.4-53.9 per stream - slightly *worse* than the automatic 12/26 split (397.0).  `--batch-mtp` is
+refused on a layer split ("the pipelined groups run no slot drafts") and measured 315.7.  Both stay off.
+
+**DFlash2.** The RadixArk/Qwen4-35B-A3B-Dflash2 checkpoint (395M, 5 GQA layers, taps [19,23,27,31,35], width 8)
+packs with the existing `tools/dflash2_pack.py`: 81 tensors, 539.4 MB, taps carried in the pack and read by
+`df2.tap_layers()`.  It cannot be compared at 8 streams in this build: the server's drafting policy only knows the
+pinned Flash-Next pack (a custom `--draft-model` is stripped), and a layer split with `--batch` pipelines its
+groups, which run no slot drafts - the same restriction that disables `--batch-mtp`.  The 397 tok/s above is raw
+decode, no slot drafting.  DFlash2 stays a single-request option until the slot path supports it.
