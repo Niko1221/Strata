@@ -5488,7 +5488,17 @@ bool fused_gr_read_persist(const FusedGrArgs* a, int n_tok, void* stream) {
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;
     const hcp::DevState& st = hcp::g_dev[dev];
-    if (n_tok > st.max_t) return false;
+    if (n_tok > st.max_t) {
+        if (a[0].q8_down != nullptr || a[0].q8_up != nullptr) return false;
+        if (a[0].s_down != nullptr || a[0].s_up != nullptr) return false;
+        for (int t = 0; t < n_tok; ++t)
+            if (a[t].q8_mixed != nullptr) return false;
+        for (int off = 0; off < n_tok; off += st.max_t) {
+            const int chunk = (n_tok - off < st.max_t) ? (n_tok - off) : st.max_t;
+            hcp::launch(a + off, chunk, st, (cudaStream_t) stream, hcp::kTicksRun);
+        }
+        return true;
+    }
     if (a[0].q8_down != nullptr || a[0].q8_up != nullptr) return false;    // STRATA_HC_Q8: the default read
     if (a[0].s_down != nullptr || a[0].s_up != nullptr) return false;      // #5560 STRATA_HC_REQ8: int8 rows + scales, the default read (it knows them)
     for (int t = 0; t < n_tok; ++t)

@@ -2009,28 +2009,39 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         drafts[0] = ((volatile int32_t*) h_out_)[0];
         float pj = ((volatile float*) h_prob_)[0];
         if (probs) probs[0] = pj;
+        static const int drop_tail = [] { const char* v = std::getenv("STRATA_MTP_DROP_TAIL"); return v ? std::atoi(v) : 0; }();
+        static const float min_cum_p = [] { const char* v = std::getenv("STRATA_MTP_MIN_CUM_P"); return v ? (float) std::atof(v) : 0.0f; }();
+        float cum_p = pj;
         n = 1;
-        for (int j = 1; j < max_steps && (chain_rule_ ? chain_rule_(j - 1, pj) : pj >= min_p); ++j) {
-            if (dt) cudaEventRecord(g_dt.eb[j], cs_);
-            tl = Clock::now();
-            if (cudaGraphLaunch(cp ? step_exec_c_[j] : step_exec_[j], cs_) != cudaSuccess) {
-                err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
+        if (drop_tail >= 2 && pj < min_p) {
+            n = 0;
+        } else {
+            for (int j = 1; j < max_steps && (chain_rule_ ? chain_rule_(j - 1, pj) : (pj >= min_p && (min_cum_p <= 0.0f || cum_p >= min_cum_p))); ++j) {
+                if (dt) cudaEventRecord(g_dt.eb[j], cs_);
+                tl = Clock::now();
+                if (cudaGraphLaunch(cp ? step_exec_c_[j] : step_exec_[j], cs_) != cudaSuccess) {
+                    err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                if (dt) g_dt.launch_ms += hms(tl);
+                if (dt) cudaEventRecord(g_dt.ea[j], cs_);
+                (void) cudaStreamQuery(cs_);
+                prefetch_ple(drafts[j - 1]);
+                tl = Clock::now();
+                wait_step(j);
+                if (dt) g_dt.waitj_ms += hms(tl);
+                drafts[j] = ((volatile int32_t*) h_out_)[j];
+                pj = ((volatile float*) h_prob_)[j];
+                if (probs) probs[j] = pj;
+                cum_p *= pj;
+                if (drop_tail >= 1 && (pj < min_p || (min_cum_p > 0.0f && cum_p < min_cum_p))) {
+                    break;
+                }
+                ++n;
             }
-            if (dt) g_dt.launch_ms += hms(tl);
-            if (dt) cudaEventRecord(g_dt.ea[j], cs_);
-            (void) cudaStreamQuery(cs_);
-            prefetch_ple(drafts[j - 1]);
-            tl = Clock::now();
-            wait_step(j);
-            if (dt) g_dt.waitj_ms += hms(tl);
-            drafts[j] = ((volatile int32_t*) h_out_)[j];
-            pj = ((volatile float*) h_prob_)[j];
-            if (probs) probs[j] = pj;
-            ++n;
         }
         if (chain_rule_ && n >= max_steps) (void) chain_rule_(n - 1, pj);   // the last step of a full chain
-        prefetch_ple(drafts[n - 1]);
+        if (n > 0) prefetch_ple(drafts[n - 1]);
         const Clock::time_point t_pre_sync = Clock::now();
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
