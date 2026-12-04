@@ -113,6 +113,8 @@ def main():
                 raise SystemExit(l)
             take(l, k)
             if l.startswith("BADM %d" % k):
+                if l.split()[2] == "0":
+                    done[k] = "admission"   # the request ended with its first token (no BDONE follows)
                 break
         if k == 0:
             e.send("BGEN 0 4 1,2,3")   # slot 0 is busy: refused
