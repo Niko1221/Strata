@@ -126,5 +126,11 @@
  "q423": "Loop (2 passos) - em breve",
  "q424": "Em breve: o Loop (2 passos) precisa de suporte do motor que ainda não está nesta versão. Por enquanto fica desligado.",
  "q425": "Camada de rascunho (MTP) - chega com o motor",
- "q426": "Chega com o motor: a camada de rascunho (MTP) e a leitura de imagens ainda não estão no motor para esta versão. Por enquanto ficam desligadas."
+ "q426": "Chega com o motor: a camada de rascunho (MTP) e a leitura de imagens ainda não estão no motor para esta versão. Por enquanto ficam desligadas.",
+ "q427": "int8: a mesma qualidade do fp16, leitura do prompt mais rápida.",
+ "q428": "k8v4 e q4_0: menos memória com contexto longo.",
+ "q429": "fp16: a referência, a que mais usa memória.",
+ "q430": "fp8: como o int8, novo, primeiro para NVIDIA.",
+ "q431": "Auto liga a camada de rascunho em placas de vídeo de 6 GB ou mais.",
+ "q432": "Auto mantém a camada de rascunho desligada nesta placa: ela tem menos de 6 GB ou aqui foi mais lenta."
 }

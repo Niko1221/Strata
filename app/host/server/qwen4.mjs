@@ -55,6 +55,15 @@ export const qwen4MtpReady = (build, table = QWEN4_STRATA_READY) => String(build
 export const qwen4VisionReady = (build, table = QWEN4_STRATA_READY) => String(build ?? '').toLowerCase() === 'ud-q4_k_xl' ? true : ['compact', 'balanced', 'ultra'].includes(String(build ?? '').toLowerCase()) && table.vision === true;
 export const QWEN4_STRATA_COMING_LABEL = 'Draft layer (MTP) - coming with the engine';
 export const QWEN4_STRATA_COMING_NOTE = 'Coming with the engine: the draft layer (MTP) and picture reading are not in the engine for this build yet. They stay off for now.';
+/** The K/V cache format (mirrors qwen4_family.py KV_CHOICES / KV_DEFAULT / KV_READY / KV_BACKENDS and src/lib/qwen4.ts; the host test pins the three): which formats a build takes and which it starts with. */
+export const QWEN4_KV_CHOICES = Object.freeze({ gguf: Object.freeze(['int8', 'fp16', 'k8v4', 'fp8', 'q4_0']), strata: Object.freeze(['fp16']) });
+export const QWEN4_KV_DEFAULT = Object.freeze({ gguf: 'int8', strata: 'fp16' });
+export const QWEN4_KV_READY = Object.freeze({ 'gguf/fp8': false });
+export const QWEN4_KV_BACKENDS = Object.freeze({ fp8: Object.freeze(['cuda']) });
+const kvSource = build => String(build ?? '').toLowerCase() === 'ud-q4_k_xl' ? 'gguf' : 'strata';
+export const qwen4KvChoices = (build, backend) => { const src = kvSource(build), be = String(backend || 'cuda').toLowerCase(); return QWEN4_KV_CHOICES[src].filter(k => QWEN4_KV_READY[`${src}/${k}`] !== false && (QWEN4_KV_BACKENDS[k] ?? [be]).includes(be)); };
+export const qwen4KvDefault = build => QWEN4_KV_DEFAULT[kvSource(build)];
+export const qwen4KvPick = (build, backend, kv) => kv && qwen4KvChoices(build, backend).includes(kv) ? kv : qwen4KvDefault(build);
 /** The Loop table's source of a build name: gguf for UD-Q4_K_XL, strata for the others. */
 export const qwen4LoopSource = build => String(build ?? '').toLowerCase() === 'ud-q4_k_xl' ? 'gguf' : 'strata';
 /** Does the engine support Loop for this build on this backend (no backend means cuda; an unknown build or backend is false)? */

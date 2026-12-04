@@ -548,6 +548,10 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
     if s.mtp == "on":
         out.append(Notice("warn", "MTP drafts several tokens per step: the model's own multi-token-prediction layer proposes them and the model checks them in one pass, so the answers are the same.",
                           "Take --mtp on away (or --mtp off) to start without it."))
+    if s.kv:                                                  # the K/V format: a word this build does not take is said once (qwen4_family.KV_CHOICES)
+        _, kv_note = qwen4_family.kv_word(s.kv, adv.get("build"), backend)
+        if kv_note:
+            out.append(Notice("warn", kv_note, ""))
     if (s.mtp in (None, "auto")) and not qwen4_fit.mtp_auto_on(vram_gb, bool(unified), adv.get("build"), ((cards or [{}])[0] or {}).get("name")):          # MTP Auto resolves to off here
         out.append(Notice("warn", qwen4_fit.mtp_auto_note(vram_gb, ((cards or [{}])[0] or {}).get("name")), ""))
     if adv.get("build") in qwen4_family.BUILDS:               # a .strata build: the engine has no MTP, pictures or server mode yet (qwen4_family.STRATA_BUILD_FLAG_READY)

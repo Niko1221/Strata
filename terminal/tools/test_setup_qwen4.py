@@ -260,7 +260,7 @@ class Install(unittest.TestCase):
             unified = backend == "metal"
             written, says, fetched = {}, [], []
             gpu = {"index": 0, "name": "Test card", "vram_gb": vram, "count": 1, "arch": arch}
-            a = ns(context=kw.pop("context", 65536), models_dir=str(root / "models"), rope_scaling=None, rope_scale=None, kv=None, resident_budget_gib=None, low_ram=None,
+            a = ns(context=kw.pop("context", 65536), models_dir=str(root / "models"), rope_scaling=None, rope_scale=None, kv=kw.pop("kv", None), resident_budget_gib=None, low_ram=None,
                    backend=None, gpu=None, host=None, api_key=None, browser=None, no_start=True, **kw)
             eng = root / "engine"
             eng.mkdir()
@@ -363,7 +363,10 @@ class Install(unittest.TestCase):
     def test_a_pc_that_cannot_hold_the_build_is_told_not_refused(self):
         rc, w, says, _, _ = self.run_install(model="Ultra", vram_gb=12.0, ram=16)
         self.assertEqual(rc, 0)
-        self.assertTrue(any(s.startswith("warn") and "needs about" in s for s in says), says)
+        self.assertTrue(any(s.startswith("warn") and ("needs about" in s or "memory tiering lands" in s) for s in says), says)
+        rc, w, says, _, _ = self.run_install(model="Compact", vram_gb=12.0, ram=64)                      # a 12 GB card: Compact is short of video memory until the engine's tiering lands
+        self.assertEqual(rc, 0)
+        self.assertTrue(any(s.startswith("warn") and "needs 13 GB of video memory" in s and "UD-Q4_K_XL" in s for s in says), says)
 
     def test_a_bad_build_name_stops_in_plain_words(self):
         with mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
@@ -457,20 +460,24 @@ class TokenizerFiles(unittest.TestCase):
 class GgufBuild(unittest.TestCase):
     """The fourth build, Unsloth's UD-Q4_K_XL GGUF: downloads with no pins yet, the two preparation tools (faked), the engine arguments of qwen4_family.gguf_engine_args."""
 
-    def run_install(self, *, tools=("split", "mtp"), source=False, pins=None, **kw):
+    def run_install(self, *, tools=("split", "mtp"), source=False, pins=None, fail_steps=(), **kw):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             fake_root = root / "src"
             (fake_root / "tools").mkdir(parents=True)
             if "split" in tools:
                 (fake_root / qwen4_family.GGUF_SPLIT_TOOL).write_text("# fake", encoding="utf-8")
-            if "mtp" in tools:
-                (fake_root / qwen4_family.GGUF_MTP_TOOL).write_text("# fake", encoding="utf-8")
+            for step in ("mtp", "mtp_fetch", "mtp_pack", "mtp_rt"):                        # the BF16-route chain: fetch -> pack -> rt (a tool name leaves its step out)
+                if step in tools or ("mtp" in tools and step != "mtp"):
+                    if step != "mtp" and step not in tools and ("no_" + step) in tools:
+                        continue
+                    if step != "mtp":
+                        (fake_root / "tools" / f"{step}.py").write_text("# fake", encoding="utf-8")
             vram = kw.pop("vram_gb", 24.0)
             ram = kw.pop("ram", 64)
             written, says, ran, downloaded = {}, [], [], []
             gpu = {"index": 0, "name": "Test card", "vram_gb": vram, "count": 1, "arch": "86"}
-            a = ns(model="UD-Q4_K_XL", context=65536, models_dir=str(root / "models"), rope_scaling=None, rope_scale=None, kv=None, resident_budget_gib=None, low_ram=None,
+            a = ns(model="UD-Q4_K_XL", context=65536, models_dir=str(root / "models"), rope_scaling=None, rope_scale=None, kv=kw.pop("kv", None), resident_budget_gib=None, low_ram=None,
                    backend=None, gpu=None, host=None, api_key=None, browser=None, no_start=True, **kw)
             eng = root / "engine"
             eng.mkdir()
@@ -483,15 +490,22 @@ class GgufBuild(unittest.TestCase):
 
             def fake_run(cmd, *x, **y):
                 ran.append([str(c) for c in cmd])
-                tool = Path(str(cmd[1])).name
+                tool = Path(next(str(c) for c in cmd if str(c).endswith(".py"))).name
                 out = Path(str(cmd[cmd.index("--out") + 1]))
+                if tool in fail_steps:
+                    raise SystemExit(1)
                 if tool == "qwen4_split_gguf.py":
                     out.write_bytes(b"trunk")
                 elif tool == "iq_pack.py":
                     (out / "tokenizer").mkdir(parents=True, exist_ok=True)
                     (out / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
                     (out / "native_experts.txt").write_text("x", encoding="utf-8")
-                elif tool == "mtp_qwen4_rt.py":
+                elif tool == "mtp_fetch.py":
+                    out.mkdir(parents=True, exist_ok=True)
+                    (out / "mtp-manifest.json").write_text("{}", encoding="utf-8")
+                elif tool == "mtp_pack.py":
+                    out.write_bytes(b"packed")
+                elif tool == "mtp_rt.py":
                     out.mkdir(parents=True, exist_ok=True)
                     (out / "dense.bin").write_bytes(b"rt")
             patches = dict(say=lambda *x, **y: says.append(" ".join(map(str, x))), ok=lambda t="": says.append("ok " + t), warn=lambda t="", *x: says.append("warn " + t), step=lambda *x: None,
@@ -527,15 +541,20 @@ class GgufBuild(unittest.TestCase):
         self.assertEqual(cfg["vision"]["model"], str(trunk))
         self.assertEqual(cfg["model_name"], "qwen4-35b-a3b-ud-q4_k_xl")
         self.assertEqual(w["path"].name, "strata-qwen4-35b-a3b-ud-q4_k_xl.json")
-        self.assertEqual(cfg[qwen4_family.MTP_CONFIG_KEY], str(folder / qwen4_family.GGUF_MTP_RT))      # the runtime: serve turns it into --mtp <rt> --spec 4
+        self.assertEqual(cfg[qwen4_family.MTP_CONFIG_KEY], str(folder / qwen4_family.GGUF_MTP_RT))      # the runtime: serve turns it into --mtp <rt> --spec K --spec-min-p 0.5
+        self.assertEqual(cfg[qwen4_family.MTP_SPEC_CONFIG_KEY], 3)                                      # K = 3 on every card
         self.assertEqual(cfg["args"][cfg["args"].index("--spec") + 1], "2")          # a native pack needs --spec >= 2; with MTP serve swaps it for --spec 4 --spec-min-p 0.5
         self.assertEqual(cfg[qwen4_family.MTP_MODE_KEY], "auto")
         self.assertEqual(cfg["tokenizer"], str(root / "data" / "packs" / "qwen4-35b-a3b-ud-q4_k_xl" / "tokenizer"))
-        tools = [Path(c[1]).name for c in ran]
-        self.assertEqual(tools, ["qwen4_split_gguf.py", "iq_pack.py", "mtp_qwen4_rt.py"])
+        tools = [Path(next(x for x in c if x.endswith(".py"))).name for c in ran]
+        self.assertEqual(tools, ["qwen4_split_gguf.py", "iq_pack.py", "mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])          # the BF16 route, in order
+        self.assertEqual(ran[2][ran[2].index("--repo") + 1], f"https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/{qwen4_family.HF_REVISION}/")      # the PINNED revision, public Hugging Face
+        self.assertIn("q8_0", ran[3])
+        self.assertFalse((root / "models" / "qwen4-35b-a3b" / qwen4_family.GGUF_MTP_WORKDIR).exists())                       # the fetched tensors are removed once the runtime is built
         self.assertEqual(ran[0][2:], ["--gguf", str(folder / qwen4_family.GGUF_FILES["shard1"][0]), "--out", str(trunk)])
         self.assertNotIn("PLE", " ".join(downloaded))                          # shard 2 holds the PLE table: no separate download
-        self.assertEqual(len(downloaded), 4)                                   # two shards, the picture reader, the MTP sidecar
+        self.assertEqual(len(downloaded), 3)                                   # two shards and the picture reader: the 1.95 GB Unsloth MTP file is not downloaded any more
+        self.assertFalse(any("mtp-Qwen4-35B-A3B-Q8_0" in u for u in downloaded), downloaded)
         self.assertTrue(all(u.startswith(f"https://huggingface.co/{qwen4_family.GGUF_REPO}/resolve/") for u in downloaded), downloaded)
         self.assertTrue(any("no pinned size or SHA-256" in s for s in says), says)     # nothing is verified by hash yet: said plainly
 
@@ -558,7 +577,7 @@ class GgufBuild(unittest.TestCase):
         self.assertEqual(len(downloaded), 2)
         self.assertNotIn("--vision", w["cfg"]["args"])
         self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
-        self.assertNotIn("mtp_qwen4_rt.py", [Path(c[1]).name for c in ran])
+        self.assertFalse([c for c in ran if "mtp_" in c[1] or any("mtp_" in x for x in c)])               # MTP off: no step of the chain runs
         _, _, says, _, _, _ = self.run_install(ple="q8")
         self.assertTrue(any(s.startswith("warn") and "--ple does not apply" in s for s in says), says)
         with mock.patch.dict(qwen4_family.FILES, TINY):
@@ -777,6 +796,89 @@ class BlackwellCudaChoice(unittest.TestCase):
         self.assertEqual(setup.cuda_choice([89], None, old_driver, qwen4=True)[0], 12)                         # Ada with an old driver: the old fallback, as before
         self.assertEqual(setup.cuda_choice([70], None, None, qwen4=True)[0], 12)                              # Volta: CUDA 12 plain kernels
         self.assertEqual(setup.cuda_choice([86, 120], None, None, qwen4=True), (13, None))
+
+
+class KvInstall(unittest.TestCase):
+    """setup --kv for Qwen4: validated against qwen4_family.KV_CHOICES; the GGUF build writes `--kv X` (int8 by default), a .strata build writes none and says so."""
+
+    def test_a_strata_build_writes_no_kv_and_a_word_gets_one_note(self):
+        rc, w, says, _, _ = Install.run_install(Install(), kv="int8")
+        self.assertNotIn("--kv", w["cfg"]["args"])
+        self.assertTrue(any(s.startswith("warn") and "keep the K/V cache in fp16" in s for s in says), says)
+        rc, w, says, _, _ = Install.run_install(Install())
+        self.assertNotIn("--kv", w["cfg"]["args"])
+        self.assertFalse(any("K/V cache" in s for s in says), says)
+
+    def test_the_gguf_build_defaults_to_int8_and_takes_the_listed_words(self):
+        rc, w, says, _, _, _ = GgufBuild.run_install(GgufBuild())
+        a = w["cfg"]["args"]
+        self.assertEqual(a[a.index("--kv") + 1], "int8")
+        for kv in ("q4_0", "k8v4", "fp16"):
+            rc, w, says, _, _, _ = GgufBuild.run_install(GgufBuild(), kv=kv)
+            a = w["cfg"]["args"]
+            self.assertEqual(a[a.index("--kv") + 1], kv)
+        rc, w, says, _, _, _ = GgufBuild.run_install(GgufBuild(), kv="k8v8")
+        a = w["cfg"]["args"]
+        self.assertEqual(a[a.index("--kv") + 1], "int8")
+        self.assertTrue(any(s.startswith("warn") and "k8v8" in s for s in says), says)
+
+    def test_the_catalog_row_lists_what_this_build_takes(self):
+        s = M.Strata(HERE.parent)
+        cards = [{"vendor": "nvidia", "vram_gb": 24.0, "arch": "86", "usable": True}]
+        g = s.qwen4_fit_row("UD-Q4_K_XL", 64.0, cards)
+        self.assertEqual((g["kv"], g["kv_default"], g["kv_choices"]), ("int8", "int8", ["int8", "fp16", "k8v4", "q4_0"]))
+        c = s.qwen4_fit_row("Compact", 64.0, cards)
+        self.assertEqual((c["kv"], c["kv_default"], c["kv_choices"]), ("fp16", "fp16", ["fp16"]))
+        self.assertEqual(s.qwen4_fit_row("UD-Q4_K_XL", 64.0, cards, kv="q4_0")["kv"], "q4_0")
+        self.assertLess(s.qwen4_fit_row("UD-Q4_K_XL", 64.0, cards, ctx=262144, kv="q4_0")["placement"]["vram_gb"], s.qwen4_fit_row("UD-Q4_K_XL", 64.0, cards, ctx=262144, kv="fp16")["placement"]["vram_gb"])
+
+
+class MtpChain(unittest.TestCase):
+    """The GGUF build's drafter is built at install: fetch (pinned Qwen revision) -> pack q8_0 -> rt; any failing step is MTP off with one warning, never a failed install."""
+
+    def test_a_failing_step_is_mtp_off_with_one_warning_and_the_install_goes_on(self):
+        for step in ("mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"):
+            rc, w, says, ran, downloaded, root = GgufBuild.run_install(GgufBuild(), fail_steps=(step,))
+            self.assertEqual(rc, 0, step)
+            self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"], step)
+            self.assertNotIn(qwen4_family.MTP_SPEC_CONFIG_KEY, w["cfg"], step)
+            self.assertEqual(len([s for s in says if s.startswith("warn") and "MTP is off for this build" in s]), 1, (step, says))
+            self.assertEqual(w["cfg"]["args"][w["cfg"]["args"].index("--spec") + 1], "2")              # the plain native-pack start
+
+    def test_a_missing_tool_is_mtp_off_too(self):
+        for gone in ("no_mtp_fetch", "no_mtp_pack", "no_mtp_rt"):
+            rc, w, says, ran, _, _ = GgufBuild.run_install(GgufBuild(), tools=("split", "mtp", gone))
+            self.assertEqual(rc, 0, gone)
+            self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"], gone)
+
+    def test_the_drafter_is_counted_as_the_runtime_not_the_sidecar_file(self):
+        self.assertEqual(setup.qwen4_gguf_bytes("mtp"), qwen4_fit.GGUF_MTP_BYTES)
+        self.assertEqual(qwen4_fit.GGUF_MTP_BYTES, 923 * 2 ** 20)
+        self.assertNotIn(qwen4_family.GGUF_FILES["mtp"][0], qwen4_family.gguf_files_of(True))
+        self.assertNotIn(qwen4_family.GGUF_FILES["mtp"][0], setup.qwen4_gguf_advise(24.0, 64.0)["files"])
+        self.assertIn(qwen4_family.GGUF_FILES["mtp"][0], qwen4_family.gguf_files_of(True, mtp=True))      # the optional role is still defined
+        with_mtp, without = setup.qwen4_gguf_download_gb(True, True), setup.qwen4_gguf_download_gb(True, False)
+        self.assertAlmostEqual(with_mtp - without, qwen4_fit.GGUF_MTP_BYTES / 1e9, places=3)               # +0.97 GB, not +2.0 GB
+
+
+class GgufRamAndSlots(unittest.TestCase):
+    """UD-Q4_K_XL: about 64 GB of RAM is recommended (a warning below it), and the expert slots a card holds are said in words."""
+
+    def test_the_ram_recommendation(self):
+        self.assertEqual(qwen4_fit.GGUF_RAM_NEED_GIB, 64.0)
+        low = setup.qwen4_gguf_advise(24.0, 32.0)
+        self.assertTrue(any("about 64 GB of RAM" in w for w in low["warnings"]), low["warnings"])
+        self.assertFalse(any("about 64 GB of RAM" in w for w in setup.qwen4_gguf_advise(24.0, 64.0)["warnings"]))
+        self.assertFalse(any("about 64 GB of RAM" in w for w in setup.qwen4_gguf_advise(None, 16.0, unified=True)["warnings"]))     # a unified pool has its own rule
+
+    def test_the_slots_by_card(self):
+        for gib, n in ((32.0, 10240), (31.5, 5800), (16.0, 5800), (12.0, 3800), (10.0, 2700), (8.0, 1500)):
+            self.assertEqual(qwen4_fit.gguf_expert_slots(gib), n, gib)
+        self.assertIsNone(qwen4_fit.gguf_expert_slots(6.0))
+        self.assertIsNone(qwen4_fit.gguf_expert_slots(None))
+        self.assertTrue(any("about 3800 of the 10240 expert slots" in w for w in setup.qwen4_gguf_advise(12.0, 64.0)["warnings"]))
+        row = M.Strata(HERE.parent).qwen4_fit_row("UD-Q4_K_XL", 64.0, [{"vendor": "nvidia", "vram_gb": 12.0, "arch": "86", "usable": True}])
+        self.assertEqual((row["expert_slots"], row["expert_slots_total"]), (3800, 10240))
 
 
 if __name__ == "__main__":
