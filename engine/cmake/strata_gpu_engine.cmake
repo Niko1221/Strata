@@ -1285,6 +1285,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(cvec_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME cvec_parity COMMAND cvec_parity)
 
+  # STRATA_Q8_WAVE: the one-wave-per-row dense Q8_0 GEMV against the default kernels (bitwise) and a double reference.
+  # `--bench` adds both kernels' times at Qwen4-35B-A3B's and Flash-Next's shapes.
+  add_executable(q8_wave_parity src/kernels/q8_wave_parity.cpp)
+  target_include_directories(q8_wave_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(q8_wave_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME q8_wave_parity COMMAND q8_wave_parity)
+
   # The rewritten per-hit and grouped expert kernels vs the previous ones, bitwise (GPU, synthetic, no model).
   # `--bench` adds previous/new timings on engine-like shapes.
   add_executable(s2_expert_grouped_parity src/kernels/s2_expert_grouped_parity.cpp)

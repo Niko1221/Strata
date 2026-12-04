@@ -97,6 +97,9 @@ void native_q5_0_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_q5_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream);
 
+/// STRATA_Q8_WAVE's kernel without the switch (q8_wave_parity): one wave32 per row, bitwise native_q8_0_mmvq's default
+/// kernels; 1..4 columns, n_in / 32 in {16, 64, 80, 128, 192}.  False (nothing launched) for any other shape.
+bool native_q8_0_wave_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream);
 
