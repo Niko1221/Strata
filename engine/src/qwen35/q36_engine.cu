@@ -4326,6 +4326,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                 CK(cudaMemcpy(L->blobs + (size_t) e * L->stride, blob.data(), L->L.bytes, cudaMemcpyHostToDevice));
             }
             L->n_slots = (int) ne;
+            if (m.file) m.file->drop_pages();
         }
         std::fprintf(stderr, "strata-q36: every routed expert in VRAM (%.2f GiB) in %.1f s\n", (double) total / (1 << 30),
                      ms_since(t0) / 1000.0);
