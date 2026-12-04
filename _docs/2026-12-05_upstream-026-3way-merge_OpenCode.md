@@ -300,12 +300,51 @@ clean in isolation (`qsa_decode_attn.cu` was verified that way, `NVCC_EXIT=0`), 
 
 ## 9. Next actions
 
-1. Resolve the remaining both-sides-changed conflicts (69 of the original 78), per-file 3-way with
-   `git merge-file` and the base blob from `781d7d55`.
-2. Re-run `tools/check` in full - upstream's own `AGENTS.md` now states the rule plainly: "Before
-   a merge run the whole check, not the folder you changed".
-3. Then, and only then: push to main, build + overwrite-install, rewrite the README, and tag the
-   release.
+**14 of the 78 both-sides-changed files are resolved** (a full diff of each against the pre-merge
+fork, upstream, and the working tree): `docs/data/release.json`, `docs/AI_REFERENCE.md`,
+`docs/AI_SETUP.md`, `docs/SETTINGS.md`, `terminal/requirements.txt` and the four
+`tools/packaging/locks/runtime-*.txt`, `engine/include/strata/kernels/loop_adapter.hpp`,
+`engine/src/kernels/cuda/loop_adapter.cu`, `terminal/strata_cli/launch/catalog.py`,
+`terminal/tests/terminal/test_backend_mixed_pc.py` and
+`terminal/tests/terminal/test_engine_deps.py`. Sections 7 and 10 say what each resolution cost
+and why.
+
+**59 remain, holding the fork's bytes, so upstream's 0.2.26 edits to them are not integrated.**
+They are, roughly in order of how much they change:
+
+- the engine, with its conflict-hunk counts from the driver: `engine/src/core/verify.cpp` (60),
+  `engine/src/prefill/prefill.cpp` (53), `engine/src/program/generate.cpp` (12),
+  `engine/src/core/session.cpp` (6), `engine/src/kernels/cuda/shared_expert.cu` (6),
+  `engine/include/strata/core/verify.hpp` (2),
+  `engine/include/strata/artifact/gguf_reader.hpp` (2),
+  `engine/include/strata/core/geometries/q4_lite.hpp`,
+  `engine/include/strata/kernels/shared_expert.hpp`, `engine/metal/CMakeLists.txt`,
+  `engine/src/inkling2/{CMakeLists.txt, cuda/ink_hybrid.cuh, ink_main.cpp}`;
+- the app host: `native-control.mjs` (15), `NativeModels.tsx` (7), `native-catalog.ts` (5),
+  `NativeSettings.tsx` (5), `index.mjs` (2), `native-resources.mjs`, `native-settings.mjs`,
+  `native-vision.mjs`, `run-config-check.mjs`, `native.ts`, `store.ts`, plus the four
+  `package.json` / `package-lock.json` / `Cargo.toml` / `Cargo.lock` version files;
+- the Terminal: `terminal/setup.py` (10), `terminal/serve/server.py` (8), `strata_cli/__init__.py`,
+  `strata_cli/launch/{runner, settings}.py`, `strata_cli/launch/catalog.py`'s siblings,
+  `strata_control/{drafting, engine_component, models, pictures, updater, user_args}.py`,
+  `serve/frontend.py`, `serve/test_family_name.py`;
+- docs and data: `README.md`, `docs/CAPABILITIES.md`, `docs/QWEN4_35B.md`,
+  `docs/data/capabilities.json`, `terminal/data/settings-register.json` (127 hunks);
+- CI and tooling: `.github/workflows/check.yml`, `tools/check`, `tools/release_manifest.py`,
+  `tools/packaging/package_terminal.py`, `terminal/tools/{strata_mcp, strata_tokenizer,
+  test_strata_tokenizer, test_setup_pins}.py`,
+  `terminal/tools/hip/package_windows.py`,
+  `terminal/tools/hip/gfx1151-hipblaslt-100401.txt`,
+  `terminal/tests/terminal/test_tui2_023_versions.py`.
+
+What to do with them: per-file 3-way, `git merge-file` with the base blob from `781d7d55`,
+resolving by the rule this intake has followed throughout - upstream's structure and API, the
+fork's content and advantage where they differ. The two engine files with the largest hunks are
+the ones to start with.
+
+Then, and only then: re-run `tools/check` in full (upstream's `AGENTS.md` states the rule plainly:
+"Before a merge run the whole check, not the folder you changed"), push to main, build +
+overwrite-install, rewrite the README, and tag the release.
 
 ## 10. The pre-existing test-collection errors: repaired
 
