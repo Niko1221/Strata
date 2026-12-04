@@ -124,5 +124,13 @@
  "q421": "Ultra",
  "q422": "La versión GGUF de Unsloth, con soporte de la comunidad. La instalación la prepara para el motor, lo que tarda unos minutos.",
  "q423": "Loop (2 pasos) - próximamente",
- "q424": "Próximamente: Loop (2 pasos) necesita compatibilidad del motor que aún no está en esta versión. Por ahora sigue desactivado."
+ "q424": "Próximamente: Loop (2 pasos) necesita compatibilidad del motor que aún no está en esta versión. Por ahora sigue desactivado.",
+ "q425": "Capa de borrador (MTP) - llegará con el motor",
+ "q426": "Llegará con el motor: la capa de borrador (MTP) y la lectura de imágenes aún no están en el motor para esta variante. Por ahora siguen desactivadas.",
+ "q427": "int8: la misma calidad que fp16, lectura del prompt más rápida.",
+ "q428": "k8v4 y q4_0: menos memoria con contexto largo.",
+ "q429": "fp16: la referencia, la que más memoria usa.",
+ "q430": "fp8: como int8, nuevo, primero para NVIDIA.",
+ "q431": "Auto activa la capa de borrador en tarjetas gráficas de 6 GB o más.",
+ "q432": "Auto deja la capa de borrador desactivada en esta tarjeta: tiene menos de 6 GB o aquí resultó más lenta."
 }

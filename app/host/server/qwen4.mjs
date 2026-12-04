@@ -39,13 +39,31 @@ export const QWEN4_LOOP_FILE = 'Qwen4-35B-A3B-Loop.safetensors';
 export const QWEN4_LOOP_KEY = 'qwen4_loop';
 export const QWEN4_LOOP_STEPS = 2;
 export const QWEN4_LOOP_FLAGS = Object.freeze({ file: '--loop-adapter', steps: '--loop-passes', coda: '--loop-coda', direct: '--loop-direct-t1' });
+/** The standalone strata-q4-lite engine's own Loop spelling (the .strata builds): `--loop 2 --loop-file PATH`. */
+export const QWEN4_STRATA_LOOP_FLAGS = Object.freeze({ passes: '--loop', file: '--loop-file' });
 /** The `--loop-coda` of the model a run config names: compact ONLY for the Compact .strata build; universal for Balanced, Ultra and the GGUF build (qwen4_family.loop_coda). */
 export const qwen4LoopCoda = model => /(^|[\\/])Qwen4-35B-A3B-Compact\.strata$/i.test(String(model ?? '')) ? 'compact' : 'universal';
 export const QWEN4_LOOP_CHOICES = ['off', 'on'];
 /** THE Loop table (mirrors terminal/strata_control/qwen4_family.py LOOP_READY; src/lib/qwen4.ts mirrors it once more; tests/qwen4-family.test.mjs parses the Python dict and pins the three together): is Loop supported for a
  *  SOURCE of the model ("strata" = the Compact / Balanced / Ultra .strata builds, "gguf" = UD-Q4_K_XL) on a BACKEND of the engine? Keyed 'source/backend'. False = shown as "coming soon" and disabled, a request for `on` is written
  *  as off (no key, no flags, no download) and a saved key is stripped at the next Load. Loop runs only on the qwen4exp engine: 'gguf/cuda' flips to true when Q4-LOOP merges. */
-export const QWEN4_LOOP_READY = Object.freeze({ 'strata/cuda': false, 'strata/hip': false, 'strata/metal': false, 'gguf/cuda': true, 'gguf/hip': false, 'gguf/metal': false });
+export const QWEN4_LOOP_READY = Object.freeze({ 'strata/cuda': false, 'strata/hip': false, 'strata/metal': false, 'gguf/cuda': true, 'gguf/hip': false, 'gguf/metal': true });
+/** What the standalone strata-q4-lite engine (the .strata builds) takes today: mirrors terminal/strata_control/qwen4_family.py STRATA_BUILD_FLAG_READY (mtp, vision, loop); the GGUF build (UD-Q4_K_XL, the qwen4exp engine) has them all.
+ *  False = "coming with the engine": the app writes no key, no flag, downloads no file for it. tests/qwen4-family.test.mjs parses the Python dict and pins this and src/lib/qwen4.ts to it. */
+export const QWEN4_STRATA_READY = Object.freeze({ mtp: false, vision: false, loop: false });
+export const qwen4MtpReady = (build, table = QWEN4_STRATA_READY) => String(build ?? '').toLowerCase() === 'ud-q4_k_xl' ? true : ['compact', 'balanced', 'ultra'].includes(String(build ?? '').toLowerCase()) && table.mtp === true;
+export const qwen4VisionReady = (build, table = QWEN4_STRATA_READY) => String(build ?? '').toLowerCase() === 'ud-q4_k_xl' ? true : ['compact', 'balanced', 'ultra'].includes(String(build ?? '').toLowerCase()) && table.vision === true;
+export const QWEN4_STRATA_COMING_LABEL = 'Draft layer (MTP) - coming with the engine';
+export const QWEN4_STRATA_COMING_NOTE = 'Coming with the engine: the draft layer (MTP) and picture reading are not in the engine for this build yet. They stay off for now.';
+/** The K/V cache format (mirrors qwen4_family.py KV_CHOICES / KV_DEFAULT / KV_READY / KV_BACKENDS and src/lib/qwen4.ts; the host test pins the three): which formats a build takes and which it starts with. */
+export const QWEN4_KV_CHOICES = Object.freeze({ gguf: Object.freeze(['int8', 'fp16', 'k8v4', 'fp8', 'q4_0']), strata: Object.freeze(['fp16']) });
+export const QWEN4_KV_DEFAULT = Object.freeze({ gguf: 'int8', strata: 'fp16' });
+export const QWEN4_KV_READY = Object.freeze({ 'gguf/fp8': false });
+export const QWEN4_KV_BACKENDS = Object.freeze({ fp8: Object.freeze(['cuda']) });
+const kvSource = build => String(build ?? '').toLowerCase() === 'ud-q4_k_xl' ? 'gguf' : 'strata';
+export const qwen4KvChoices = (build, backend) => { const src = kvSource(build), be = String(backend || 'cuda').toLowerCase(); return QWEN4_KV_CHOICES[src].filter(k => QWEN4_KV_READY[`${src}/${k}`] !== false && (QWEN4_KV_BACKENDS[k] ?? [be]).includes(be)); };
+export const qwen4KvDefault = build => QWEN4_KV_DEFAULT[kvSource(build)];
+export const qwen4KvPick = (build, backend, kv) => kv && qwen4KvChoices(build, backend).includes(kv) ? kv : qwen4KvDefault(build);
 /** The Loop table's source of a build name: gguf for UD-Q4_K_XL, strata for the others. */
 export const qwen4LoopSource = build => String(build ?? '').toLowerCase() === 'ud-q4_k_xl' ? 'gguf' : 'strata';
 /** Does the engine support Loop for this build on this backend (no backend means cuda; an unknown build or backend is false)? */
@@ -60,6 +78,9 @@ export function qwen4BuildOfConfig(config) {
 }
 /** Loop is supported for the build and backend this run config names. */
 export const qwen4LoopReadyFor = (config, table = QWEN4_LOOP_READY) => qwen4LoopReady(qwen4BuildOfConfig(config), config?.backend, table);
+/** The sidecar and the picture reader are supported for the build this run config names. */
+export const qwen4MtpReadyFor = (config, table = QWEN4_STRATA_READY) => qwen4MtpReady(qwen4BuildOfConfig(config), table);
+export const qwen4VisionReadyFor = (config, table = QWEN4_STRATA_READY) => qwen4VisionReady(qwen4BuildOfConfig(config), table);
 export const QWEN4_LOOP_COMING_LABEL = 'Loop (2 steps) - coming soon';
 export const QWEN4_LOOP_COMING_NOTE = 'Coming soon: Loop (2 steps) needs engine support that is not in this release yet. It stays off for now.';
 /** The Loop choice of a saved run config as the menu says it: on when the key names a file, else off. */
@@ -69,6 +90,7 @@ export function withoutQwen4Loop(args) {
   const list = (Array.isArray(args) ? args : []).map(String), out = [];
   for (let i = 0; i < list.length; i++) {
     if (list[i] === QWEN4_LOOP_FLAGS.direct) continue;
+    if (list[i] === QWEN4_STRATA_LOOP_FLAGS.passes || list[i] === QWEN4_STRATA_LOOP_FLAGS.file) { if (i + 1 < list.length && !list[i + 1].startsWith('--')) i++; continue; }
     if (list[i] === QWEN4_LOOP_FLAGS.file || list[i] === QWEN4_LOOP_FLAGS.steps || list[i] === QWEN4_LOOP_FLAGS.coda) { if (i + 1 < list.length && !list[i + 1].startsWith('--')) i++; continue; }
     out.push(list[i]);
   }

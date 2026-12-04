@@ -20625,6 +20625,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_I8_PASCAL_GRID",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 6873,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1225"
+   ],
+   "first_commit": "b569fd723b",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "b569fd723b",
+   "last_date": "2026-12-04",
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "1: the sm_61 (Pascal GP102/GP104) int8 expert kernel may take a larger tile with a global grid lookup when the shared table does not fit (PR 7775, Codex). Not set: off, the stock tile pick is used.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_I8_SM70",
    "backends": [
     "cuda-hip"
@@ -70908,7 +70943,7 @@
    "note": "COMING SOON (not in this release: Loop stays off per model source and graphics-card make until Q4-LOOP's engine support is merged, qwen4_family.LOOP_READY). The Loop file, 2 passes, the coda (compact only for the Compact build, universal for Balanced, Ultra and UD-Q4_K_XL) and the server's --loop-direct-t1, made from the run config key `qwen4_loop` at the start (only when Loop is on; off passes nothing)",
    "where": {
     "terminal/strata_control/qwen4_family.py": "ENGINE_LOOP_DIRECT_FLAG",
-    "terminal/serve/qwen4_kind.py": "ENGINE_LOOP_FLAGS"
+    "terminal/serve/qwen4_kind.py": "ALL_LOOP_FLAGS"
    }
   },
   {

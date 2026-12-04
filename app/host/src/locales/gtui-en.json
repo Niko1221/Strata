@@ -124,5 +124,13 @@
  "q421": "Ultra",
  "q422": "Unsloth’s GGUF build, supported by the community. Setup prepares it for the engine, which takes a few minutes.",
  "q423": "Loop (2 steps) - coming soon",
- "q424": "Coming soon: Loop (2 steps) needs engine support that is not in this release yet. It stays off for now."
+ "q424": "Coming soon: Loop (2 steps) needs engine support that is not in this release yet. It stays off for now.",
+ "q425": "Draft layer (MTP) - coming with the engine",
+ "q426": "Coming with the engine: the draft layer (MTP) and picture reading are not in the engine for this build yet. They stay off for now.",
+ "q427": "int8: same quality as fp16, faster prompt reading.",
+ "q428": "k8v4 and q4_0: less memory for long context.",
+ "q429": "fp16: the reference, most memory.",
+ "q430": "fp8: like int8, new, NVIDIA first.",
+ "q431": "Auto turns the draft layer on for graphics cards of 6 GB or more.",
+ "q432": "Auto keeps the draft layer off on this card: it is under 6 GB or it measured slower here."
 }

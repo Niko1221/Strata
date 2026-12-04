@@ -5,12 +5,30 @@
 export const QWEN4_FAMILY = 'qwen4-35b-a3b';
 /** THE Loop table (qwen4_family.py LOOP_READY; server/qwen4.mjs mirrors it too; tests/qwen4-family.test.mjs parses the Python dict and pins the three together): is Loop supported for a source of the model ("strata" = the .strata
  *  builds, "gguf" = UD-Q4_K_XL) on a backend of the engine? Keyed 'source/backend'. False = "Loop (2 steps) - coming soon", disabled. */
-export const QWEN4_LOOP_READY: Readonly<Record<string, boolean>> = Object.freeze({ 'strata/cuda': false, 'strata/hip': false, 'strata/metal': false, 'gguf/cuda': true, 'gguf/hip': false, 'gguf/metal': false });
+export const QWEN4_LOOP_READY: Readonly<Record<string, boolean>> = Object.freeze({ 'strata/cuda': false, 'strata/hip': false, 'strata/metal': false, 'gguf/cuda': true, 'gguf/hip': false, 'gguf/metal': true });
 /** Does the engine support Loop for this build on this backend (no backend means cuda; an unknown build or backend is false)? */
 export const qwen4LoopReady = (build?: string | null, backend?: string | null, table: Readonly<Record<string, boolean>> = QWEN4_LOOP_READY): boolean => {
   const b = String(build ?? '').toLowerCase();
   return ['compact', 'balanced', 'ultra', 'ud-q4_k_xl'].includes(b) && table[`${b === 'ud-q4_k_xl' ? 'gguf' : 'strata'}/${String(backend || 'cuda').toLowerCase()}`] === true;
 };
+/** What the standalone strata-q4-lite engine (the .strata builds) takes today (qwen4_family.py STRATA_BUILD_FLAG_READY; server/qwen4.mjs mirrors it too; the host test pins the three together): false = "coming with the engine". The GGUF build has them all. */
+export const QWEN4_STRATA_READY: Readonly<Record<string, boolean>> = Object.freeze({ mtp: false, vision: false, loop: false });
+export const qwen4MtpReady = (build?: string | null, table: Readonly<Record<string, boolean>> = QWEN4_STRATA_READY): boolean => { const b = String(build ?? '').toLowerCase(); return b === 'ud-q4_k_xl' ? true : ['compact', 'balanced', 'ultra'].includes(b) && table.mtp === true; };
+export const qwen4VisionReady = (build?: string | null, table: Readonly<Record<string, boolean>> = QWEN4_STRATA_READY): boolean => { const b = String(build ?? '').toLowerCase(); return b === 'ud-q4_k_xl' ? true : ['compact', 'balanced', 'ultra'].includes(b) && table.vision === true; };
+/** The K/V cache format (qwen4_family.py KV_CHOICES / KV_DEFAULT / KV_READY / KV_BACKENDS; server/qwen4.mjs mirrors it too; the host test parses the Python and pins the three together): the GGUF build (UD-Q4_K_XL) takes
+ *  int8 (the default), fp16, k8v4, q4_0 and fp8 once it is ready (CUDA first); the .strata builds only fp16 for now. The catalog row (qwen4.kv_choices) says the same per card; this is the fallback and the pin. */
+export const QWEN4_KV_CHOICES: Readonly<Record<string, readonly string[]>> = Object.freeze({ gguf: ['int8', 'fp16', 'k8v4', 'fp8', 'q4_0'], strata: ['fp16'] });
+export const QWEN4_KV_DEFAULT: Readonly<Record<string, string>> = Object.freeze({ gguf: 'int8', strata: 'fp16' });
+export const QWEN4_KV_READY: Readonly<Record<string, boolean>> = Object.freeze({ 'gguf/fp8': false });
+export const QWEN4_KV_BACKENDS: Readonly<Record<string, readonly string[]>> = Object.freeze({ fp8: ['cuda'] });
+const kvSource = (build?: string | null) => String(build ?? '').toLowerCase() === 'ud-q4_k_xl' ? 'gguf' : 'strata';
+export const qwen4KvChoices = (build?: string | null, backend?: string | null): string[] => { const src = kvSource(build), be = String(backend || 'cuda').toLowerCase(); return QWEN4_KV_CHOICES[src].filter(k => QWEN4_KV_READY[`${src}/${k}`] !== false && (QWEN4_KV_BACKENDS[k] ?? [be]).includes(be)); };
+export const qwen4KvDefault = (build?: string | null): string => QWEN4_KV_DEFAULT[kvSource(build)];
+/** The format a start uses: the person's word when this build takes it, else the build's default. */
+export const qwen4KvPick = (build?: string | null, backend?: string | null, kv?: string | null, offered?: readonly string[] | null): string => { const list = offered?.length ? offered : qwen4KvChoices(build, backend); return kv && list.includes(kv) ? kv : qwen4KvDefault(build); };
+export const QWEN4_KV_LABELS: Readonly<Record<string, string>> = Object.freeze({ int8: 'INT8', fp16: 'FP16', k8v4: 'K8 / V4', q4_0: 'Q4', fp8: 'FP8' });
+/** What each format is for, in one line (qwen4_family.KV_WORDS): the strings q427 to q430. */
+export const QWEN4_KV_HINTS: Readonly<Record<string, string>> = Object.freeze({ int8: 'int8: same quality as fp16, faster prompt reading.', k8v4: 'k8v4 and q4_0: less memory for long context.', q4_0: 'k8v4 and q4_0: less memory for long context.', fp16: 'fp16: the reference, most memory.', fp8: 'fp8: like int8, new, NVIDIA first.' });
 export const QWEN4_BUILDS = ['Compact', 'Balanced', 'Ultra'] as const;
 export type Qwen4Build = typeof QWEN4_BUILDS[number];
 /** The fourth build, Unsloth's UD-Q4_K_XL GGUF (qwen4_family.GGUF_BUILD): listed after the three, never recommended, no PLE choice of its own. */
