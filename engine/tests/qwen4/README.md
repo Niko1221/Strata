@@ -42,6 +42,14 @@ Prints per probe: top-1, owner's top-1, KL, owner's KL, ratio, top-5 (two readin
 Exit code 0 = pass. Owner tier numbers are built in (Compact 0.89288 / 0.213052, Balanced 0.96788 / 0.026649, Ultra 0.97622 / 0.013379); `--owner` takes his
 `drift_report_<tier>_v2.json` (R2 `qwen4-35b-a3b/evals/`) for the per-probe numbers.
 
+## Prompt sets (q4_prompts.py, data/)
+
+Ling's short set (chat, code, JSON/YAML, tool calls, prose, one 1500-token HTML probe) plus low/high/xhigh effort variants, a 4K document prompt (frozen `data/doc_corpus.txt`) and a
+picture prompt (`data/pic_448.png`, 196 image tokens), tokenised with Qwen4's own encoder: `python -I -B q4_prompts.py tokenize --hf HFDIR --out tokenized.json` (HFDIR = tiktoken.model,
+encoding_qwen4.py, tokenizer_config.json of the HF repo). `selfcheck` reproduces the ids printed in the HF README, and the framing of effort `off` matches the golden's own prompts
+(`...<|im_start|>assistant\n<think></think>`). These have no reference logits yet: use them for engine-vs-engine checks (backends, KV precision, long prompt) or, once a same-quant
+reference exists, with `q4_exact.py make-jobs --prompts tokenized.json` / `compare`. The picture prompt needs the vision tower and `Qwen4-35B-A3B-Vision.strata`.
+
 ## Definitions (inferred, see phaseA-tests/notes-q4-ref.md)
 
 KL(BF16 || engine) over the BF16 top-128 plus one tail bucket; top-1 = argmax equal to the BF16 top-1; flip rate = among the 4659 of 5760 positions where BF16 p(top-1) >= 0.9, the
