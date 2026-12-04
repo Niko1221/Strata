@@ -8,11 +8,14 @@
 //                                       (int32 P, int32 K, ids[P,K], logits[P,K], lse[P]), DIR/<id>.R39.f32 (4 x 2048 streams after layer 39, last position)
 //                                       and DIR/<id>.gen.json ({"nan": bool})
 //   --info                              print the file's tiers / codes and exit
+//   --mtp MTP.strata [--spec K]         speculative decoding (K drafts per round, 1..3, default 2) for --ids ... --gen N (greedy: the ids are the plain greedy ones)
+//   --prompts FILE --gen N [--mtp ...]  one comma-separated id list per line: plain greedy, then (with --mtp) speculative, compared, with tok/s and the acceptance per step
 // Options: --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
 #include "strata/ling32/ling32_json.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
 #include "q4_engine.hpp"
+#include "q4_mtp.hpp"
 #include "strata/kernels/ngram.hpp"
 
 #include <algorithm>
@@ -35,8 +38,8 @@ using namespace strata::q4lite;
 
 namespace {
 struct Opts {
-    std::string model, ple, ids_csv, jobs, out, capture_dir;
-    int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256;
+    std::string model, ple, ids_csv, jobs, out, capture_dir, mtp, prompts;
+    int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, spec = 2;
     bool info = false, version = false, capture = false, nan_check = true, profile = false;
 };
 
@@ -56,6 +59,9 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--ple-gguf") o.ple = next();
         else if (a == "--ids") o.ids_csv = next();
         else if (a == "--gen") o.gen = std::atoi(next());
+        else if (a == "--mtp") o.mtp = next();
+        else if (a == "--spec") o.spec = std::atoi(next());
+        else if (a == "--prompts") o.prompts = next();
         else if (a == "--jobs") o.jobs = next();
         else if (a == "--out") o.out = next();
         else if (a == "--max-tokens") o.max_tokens = std::atoi(next());
@@ -130,33 +136,106 @@ int main(int argc, char** argv) {
     if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
 
     const int V = model.cfg.V;
-    if (!o.ids_csv.empty()) {
-        std::vector<int> ids = parse_ids(o.ids_csv), out;
-        std::vector<float> lg;
-        const auto t0 = std::chrono::steady_clock::now();
-        size_t done = 0;
-        while (done < ids.size()) {
-            const int n = static_cast<int>(std::min<size_t>(o.max_tokens, ids.size() - done));
-            const bool last = done + n == ids.size();
-            if (!eng.forward(ids.data() + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
-            done += n;
+    Q4Mtp mtp;
+    const bool use_mtp = !o.mtp.empty();
+    if (use_mtp) {
+        Q4File mf;
+        if (!mf.open(o.mtp, err)) { std::fprintf(stderr, "MTP open: %s\n", err.c_str()); return 1; }
+        if (!mtp.load(mf, o.device, err)) { std::fprintf(stderr, "MTP load: %s\n", err.c_str()); return 1; }
+        if (!mtp.init(model, eo, eng.stream(), err)) { std::fprintf(stderr, "MTP init: %s\n", err.c_str()); return 1; }
+        mtp.profile = eo.profile;
+        std::printf("%s\n", mtp.report().c_str());
+    }
+    if (!o.ids_csv.empty() || !o.prompts.empty()) {
+        std::vector<std::vector<int>> plist;
+        if (!o.ids_csv.empty()) plist.push_back(parse_ids(o.ids_csv));
+        if (!o.prompts.empty()) {
+            std::ifstream pf(o.prompts);
+            if (!pf) { std::fprintf(stderr, "cannot read %s\n", o.prompts.c_str()); return 1; }
+            std::string line;
+            while (std::getline(pf, line)) {
+                std::vector<int> v = parse_ids(line);
+                if (!v.empty()) plist.push_back(std::move(v));
+            }
         }
-        const double pf = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        std::printf("prefill %zu tokens: %.2f s\n", ids.size(), pf);
-        if (eo.profile) eng.profile_report(true);
-        const auto t1 = std::chrono::steady_clock::now();
-        for (int g = 0; g < o.gen; ++g) {
-            const int tok = static_cast<int>(std::max_element(lg.begin(), lg.begin() + V) - lg.begin());
-            out.push_back(tok);
-            if (!eng.forward(&tok, 1, 1, &lg, err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+        int n_same = 0, n_run = 0;
+        double sum_plain_ms = 0, sum_spec_ms = 0;
+        long plain_toks = 0, spec_toks = 0;
+        SpecStats tot;
+        tot.K = o.spec;
+        for (size_t pi = 0; pi < plist.size(); ++pi) {
+            const std::vector<int>& ids = plist[pi];
+            std::vector<int> out, sout;
+            // plain greedy (device argmax, CUDA-graph decode)
+            eng.reset();
+            auto t0 = std::chrono::steady_clock::now();
+            int cur = -1;
+            size_t done = 0;
+            while (done < ids.size()) {
+                const int n = static_cast<int>(std::min<size_t>(o.max_tokens, ids.size() - done));
+                const bool last = done + n == ids.size();
+                if (!eng.forward(ids.data() + done, n, last ? 1 : 0, nullptr, err, last ? &cur : nullptr)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+                done += n;
+            }
+            const double pf = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (eo.profile) eng.profile_report(true);
+            auto t1 = std::chrono::steady_clock::now();
+            for (int g = 0; g < o.gen; ++g) {
+                out.push_back(cur);
+                int nxt = -1;   // not &cur: forward() reads ids[] after it has written argmax_out
+                if (g + 1 < o.gen && !eng.forward(&cur, 1, 1, nullptr, err, &nxt)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+                cur = nxt;
+            }
+            const double dg = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+            std::printf("prompt %zu (%zu tokens): prefill %.2f s; plain decode %d tokens %.2f s (%.2f tok/s)\n", pi, ids.size(), pf, o.gen, dg, (o.gen - 1) / std::max(1e-9, dg));
+            if (plist.size() == 1 && !use_mtp) {
+                std::printf("ids:");
+                for (int t : out) std::printf(" %d", t);
+                std::printf("\n");
+                if (eo.profile) std::printf("decode profile:\n%s", eng.profile_report(true).c_str());
+            }
+            if (!use_mtp) continue;
+            SpecStats st;
+            if (eo.profile) eng.profile_report(true);
+            auto t2 = std::chrono::steady_clock::now();
+            if (!spec_generate_greedy(eng, mtp, ids.data(), static_cast<int>(ids.size()), o.gen, o.spec, sout, st, err)) { std::fprintf(stderr, "spec: %s\n", err.c_str()); return 1; }
+            const double sp = std::chrono::duration<double>(std::chrono::steady_clock::now() - t2).count() - st.total_ms / 1000.0;
+            size_t first_diff = 0;
+            while (first_diff < out.size() && first_diff < sout.size() && out[first_diff] == sout[first_diff]) ++first_diff;
+            if (eo.profile) std::printf("MTP profile:\n%s", mtp.profile_report(true).c_str());
+            if (eo.profile) std::printf("spec profile (prefill chunks + verify windows):\n%s", eng.profile_report(true).c_str());
+            const bool same = out == sout;
+            std::printf("  spec K=%d: %ld tokens, %ld rounds (%.2f tok/round), decode %.2f s (%.2f tok/s; verify %.1f ms/round, mtp %.1f ms/round), prefill+mtp %.2f s -> %s",
+                        o.spec, st.emitted, st.rounds, st.rounds ? (st.emitted - 1.0) / st.rounds : 0.0, st.total_ms / 1000.0, (st.emitted - 1) / std::max(1e-9, st.total_ms / 1000.0),
+                        st.rounds ? st.verify_ms / st.rounds : 0.0, st.rounds ? st.mtp_ms / st.rounds : 0.0, sp, same ? "IDENTICAL" : "DIFFERENT");
+            if (!same) std::printf(" (first difference at token %zu: plain %d, spec %d)", first_diff, first_diff < out.size() ? out[first_diff] : -1, first_diff < sout.size() ? sout[first_diff] : -1);
+            std::printf("\n  acceptance per step:");
+            for (int j = 0; j < o.spec; ++j) std::printf(" step%d %.3f (%ld/%ld)", j + 1, st.tried[j] ? double(st.accepted[j]) / st.tried[j] : 0.0, st.accepted[j], st.tried[j]);
+            std::printf("\n");
+            if (plist.size() == 1) {
+                std::printf("ids:");
+                for (int t : sout) std::printf(" %d", t);
+                std::printf("\n");
+            }
+            ++n_run;
+            n_same += same;
+            sum_plain_ms += dg * 1000.0;
+            plain_toks += o.gen - 1;
+            sum_spec_ms += st.total_ms;
+            spec_toks += st.emitted - 1;
+            for (int j = 0; j < 4; ++j) { tot.accepted[j] += st.accepted[j]; tot.tried[j] += st.tried[j]; }
+            tot.rounds += st.rounds;
+            tot.emitted += st.emitted - 1;
+            std::fflush(stdout);
         }
-        const double dg = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
-        std::printf("ids:");
-        for (int t : out) std::printf(" %d", t);
-        std::printf("\n");
-        if (o.gen) std::printf("decode %d tokens: %.2f s (%.2f tok/s)\n", o.gen, dg, o.gen / std::max(1e-9, dg));
-        if (eo.profile) std::printf("decode profile:\n%s", eng.profile_report(true).c_str());
-        return 0;
+        if (use_mtp) {
+            std::printf("SUMMARY: %d / %d prompts identical; plain %.2f tok/s, spec K=%d %.2f tok/s (x%.2f); %.2f tokens/round; acceptance per step:", n_same, n_run, plain_toks / std::max(1e-9, sum_plain_ms / 1000.0),
+                        o.spec, spec_toks / std::max(1e-9, sum_spec_ms / 1000.0), (spec_toks / std::max(1e-9, sum_spec_ms)) / (plain_toks / std::max(1e-9, sum_plain_ms)),
+                        tot.rounds ? double(tot.emitted) / tot.rounds : 0.0);
+            for (int j = 0; j < o.spec; ++j) std::printf(" step%d %.3f", j + 1, tot.tried[j] ? double(tot.accepted[j]) / tot.tried[j] : 0.0);
+            std::printf("\n");
+        }
+        return n_same == n_run ? 0 : 3;
     }
 
     if (!o.jobs.empty()) {

@@ -257,6 +257,13 @@ private:
     struct G { GdnWeights w; GdnState st; GdnVerifyBuf vb; bool pending = false; };
     struct A { AttnWeights w; AttnState st; AttnVerifyBuf vb; bool pending = false; };
 
+    // a non-null stream for the commit / rollback kernels (the native indexer refuses the default stream); synchronised by rollback() itself
+    cudaStream_t rb_stream() {
+        if (!rb_stream_) cudaStreamCreateWithFlags(&rb_stream_, cudaStreamNonBlocking);
+        return rb_stream_;
+    }
+    cudaStream_t rb_stream_ = nullptr;
+
     void gdn_assign_scratch(void* base) { gdn_scratch_assign(gs_, maxn_, base, gsc_); }
 
     const GpuModel* m_ = nullptr;
