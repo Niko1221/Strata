@@ -1,24 +1,48 @@
-"""strata_to_gguf.py - Qwen4-35B-A3B .strata (Compact / Balanced / Ultra) -> the dense half of a qwen4exp GGUF for the Metal window.
+"""qwen4_strata_to_gguf.py - Qwen4-35B-A3B .strata (Compact / Balanced / Ultra) -> the dense half of a qwen4exp GGUF for the Metal window.
 
 The dense tensors are decoded, un-rotated (the file stores W @ H128 on the K axis), put in the layer layout the Unsloth qwen4exp file has
-(GDN value heads in tiled order, norm weights as 1 + w, fused-name tensors as separate ones) and written as BF16 / F32.  The routed experts
+(GDN value heads in tiled order, norm weights as 1 + w, fused-name tensors as separate ones) and written as BF16 / F32 / Q8_0.  The routed experts
 stay in the .strata (read by the window through the path in the key qwen4exp.strata_experts); tiny placeholder tensors keep the window's
-tensor lookups happy.   usage: strata_to_gguf.py <pydir with q4s.py> <gguf-py dir> <strata> <template gguf (Unsloth trunk view)> <out gguf> [layers]
+tensor lookups happy.  The GGUF header (model facts, tokenizer, PLE hash tables) is written by qwen4_gguf_meta.py from the .strata's own config,
+the Hugging Face repo's tokenizer-compat files and the PLE GGUF: no Unsloth file is needed.
+
+    python qwen4_strata_to_gguf.py --strata Qwen4-35B-A3B-Compact.strata --hf-dir HFDIR --ple-gguf Qwen4-35B-A3B-PLE-Q4.gguf --out Compact.gguf
+        [--check-template UNSLOTH_TRUNK.gguf]   compare the header key by key with another qwen4exp GGUF and stop when anything differs
+        [--layers N] [--alignment 16384] [--manifest manifest.json]   (the manifest is read from the file with zstandard, or from this JSON)
+HFDIR holds tokenizer-compat/{tokenizer.json, tokenizer_config.json, chat_template.jinja} and generation_config.json of Qwen/Qwen4-35B-A3B.
 """
-import os, sys, time
+import argparse, os, sys, time
 import numpy as np
 
-sys.path.insert(0, sys.argv[1])
-sys.path.insert(0, sys.argv[2])
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+ap.add_argument("--strata", required=True)
+ap.add_argument("--out", required=True)
+ap.add_argument("--hf-dir", required=True)
+ap.add_argument("--ple-gguf", required=True)
+ap.add_argument("--layers", type=int, default=40)
+ap.add_argument("--alignment", type=int, default=16384)
+ap.add_argument("--check-template")
+ap.add_argument("--manifest", help="manifest JSON (when zstandard is not installed)")
+ap.add_argument("--gguf-py", help="a gguf-py directory (default: the vendored copy)")
+A = ap.parse_args()
+if A.manifest:
+    os.environ["Q4S_MANIFEST"] = A.manifest
+if A.gguf_py:
+    sys.path.insert(0, A.gguf_py)
+else:
+    from _paths import add_gguf_py
+    add_gguf_py()
 import qwen4_strata_reader as q4s
+import qwen4_gguf_meta as meta
 import gguf
 from gguf.quants import quantize
 gguf.GGUFWriter.ggml_pad = staticmethod(lambda x, n: ((int(x) + n - 1) // n) * n)   # numpy uint32 nbytes wrapped the offsets past 4 GiB
 
-S = q4s.Strata(sys.argv[3])
-TPL = gguf.GGUFReader(sys.argv[4])
-OUT = sys.argv[5]
-NL = int(sys.argv[6]) if len(sys.argv) > 6 else 40
+S = q4s.Strata(A.strata)
+OUT = A.out
+NL = A.layers
 LM = "model.language_model."
 JP = np.array([2 * (p % 16) + p // 16 for p in range(32)])   # GGUF (tiled) value head p holds HF head JP[p]
 
@@ -33,15 +57,18 @@ def unrot(w):
     return q4s.fwht128_cols(w)
 
 
+ents = meta.entries(S.manifest, A.hf_dir, A.ple_gguf, S.manifest.get("tier", ""), A.alignment, gguf)
+if A.check_template:
+    bad = meta.diff_template(ents, A.check_template, gguf)
+    for line in bad:
+        print("HEADER DIFFERENCE:", line)
+    if bad:
+        sys.exit("the header differs from the template in %d keys" % len(bad))
+    print("header: every key equals the template's (%d keys)" % len(ents))
 w = gguf.GGUFWriter(OUT, arch="qwen4exp")
-w.data_alignment = int(TPL.alignment)
-for key, f in TPL.fields.items():
-    if key.startswith("GGUF.") or key == "general.architecture" or key.startswith("split."):
-        continue
-    vtype = gguf.GGUFValueType(f.types[0])
-    subtype = gguf.GGUFValueType(f.types[1]) if len(f.types) > 1 else None
-    w.add_key_value(key, f.contents(), vtype, subtype)
-w.add_key_value("qwen4exp.strata_experts", os.path.abspath(sys.argv[3]), gguf.GGUFValueType.STRING)
+w.data_alignment = int(A.alignment)
+meta.write(w, ents)
+w.add_key_value("qwen4exp.strata_experts", os.path.abspath(A.strata), gguf.GGUFValueType.STRING)
 w.add_key_value("qwen4exp.strata_tier", S.manifest.get("tier", ""), gguf.GGUFValueType.STRING)
 
 keep = []     # arrays must outlive write_tensors_to_file

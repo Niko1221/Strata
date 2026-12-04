@@ -4,23 +4,37 @@ tensor names and layout), with the routed experts left in the .strata (key qwen4
 The trunk of MTP.strata is plain BF16 / F32 (no FWHT domain), so this is a copy with the GGUF dimension order; the two indexer layer norms (BF16 in the
 file) become F32 as the loader expects.  The routed experts (S2_E8P gate/up, S3_K down, FWHT-128 convention) are read by the window's q4m_moe kernels.
 
-usage: qwen4_mtp_strata_to_gguf.py <dir with qwen4_strata_reader.py> <gguf-py dir> <MTP.strata> <out.gguf>      (Q4S_MANIFEST=<manifest json> when zstandard is missing)
+usage: qwen4_mtp_strata_to_gguf.py --strata Qwen4-35B-A3B-MTP.strata --out mtp-q2_0.gguf [--manifest manifest.json] [--gguf-py DIR]
+(the engine reads the file as <dir>/mtp-q2_0.gguf next to the rt folder given to --mtp)
 """
-import os, sys
+import argparse, os, sys
 import numpy as np
 
-sys.path.insert(0, sys.argv[1])
-sys.path.insert(0, sys.argv[2])
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+ap = argparse.ArgumentParser()
+ap.add_argument("--strata", required=True)
+ap.add_argument("--out", required=True)
+ap.add_argument("--manifest")
+ap.add_argument("--gguf-py")
+A = ap.parse_args()
+if A.manifest:
+    os.environ["Q4S_MANIFEST"] = A.manifest
+if A.gguf_py:
+    sys.path.insert(0, A.gguf_py)
+else:
+    from _paths import add_gguf_py
+    add_gguf_py()
 import qwen4_strata_reader as q4s
 import gguf
 gguf.GGUFWriter.ggml_pad = staticmethod(lambda x, n: ((int(x) + n - 1) // n) * n)   # numpy uint32 sizes wrapped tensor offsets at 4 GiB
 
-S = q4s.Strata(sys.argv[3])
-OUT = sys.argv[4]
+S = q4s.Strata(A.strata)
+OUT = A.out
 w = gguf.GGUFWriter(OUT, arch="qwen4exp")
 w.data_alignment = 16384
 w.add_key_value("general.alignment", 16384, gguf.GGUFValueType.UINT32)   # the reader pads tensor data to this
-w.add_key_value("qwen4exp.strata_experts", os.path.abspath(sys.argv[3]), gguf.GGUFValueType.STRING)
+w.add_key_value("qwen4exp.strata_experts", os.path.abspath(A.strata), gguf.GGUFValueType.STRING)
 w.add_key_value("qwen4exp.mtp_tag", str(S.manifest.get("tag", "")), gguf.GGUFValueType.STRING)
 keep = []
 n_t = 0
