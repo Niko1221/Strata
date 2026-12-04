@@ -244,15 +244,17 @@ __global__ void __launch_bounds__(128) k_s8f_split(const uint8_t* __restrict__ W
 template <int NT>
 void launch_f(const uint8_t* W, int rows, int K, const float* x, float* out, int out_stride, int nv, cudaStream_t s) {
     const int nsb = K >> 8;
-    if constexpr (NT > 4) {   // wide windows over the file form: the same row-blocked kernel
+    if constexpr (NT > 4) {   // wide windows over the file form: the same row-blocked kernel (the one-row kernels below are only instantiated for NT <= 4)
         if (nsb >= 16) k_s8_nt<4, NT, 2, true><<<(rows + 1) / 2, 128, 0, s>>>(W, nullptr, rows, K, x, out, out_stride, nv);
         else if (nsb >= 4) k_s8_nt<2, NT, 2, true><<<(rows + 3) / 4, 128, 0, s>>>(W, nullptr, rows, K, x, out, out_stride, nv);
         else k_s8_nt<1, NT, 2, true><<<(rows + 7) / 8, 128, 0, s>>>(W, nullptr, rows, K, x, out, out_stride, nv);
         return;
     }
-    if (nsb >= 16) k_s8f_split<4, (NT > 4 ? 2 : 8), NT><<<rows, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
-    else if (nsb >= 4) k_s8f_split<2, (NT > 4 ? 2 : 8), NT><<<(rows + 1) / 2, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
+    if constexpr (NT <= 4) {
+    if (nsb >= 16) k_s8f_split<4, 8, NT><<<rows, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
+    else if (nsb >= 4) k_s8f_split<2, 8, NT><<<(rows + 1) / 2, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
     else k_s8f_split<1, 4, NT><<<(rows + 3) / 4, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
+    }
 }
 
 template <int NT>
@@ -264,9 +266,11 @@ void launch(const int8_t* q, const float* ep, int rows, int K, const float* x, f
         else k_s8_nt<1, NT, 2, false><<<(rows + 7) / 8, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
         return;
     }
-    if (nsb >= 16) k_s8_split<4, (NT > 4 ? 2 : 8), NT><<<rows, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
-    else if (nsb >= 4) k_s8_split<2, (NT > 4 ? 2 : 8), NT><<<(rows + 1) / 2, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+    if constexpr (NT <= 4) {
+    if (nsb >= 16) k_s8_split<4, 8, NT><<<rows, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+    else if (nsb >= 4) k_s8_split<2, 8, NT><<<(rows + 1) / 2, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
     else k_s8_split<1, 4, NT><<<(rows + 3) / 4, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+    }
 }
 
 }  // namespace
@@ -277,7 +281,19 @@ void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* o
         case 2: launch_f<2>(W, rows, K, x, out, out_stride, N, s); break;
         case 3: launch_f<3>(W, rows, K, x, out, out_stride, N, s); break;
         case 4: launch_f<4>(W, rows, K, x, out, out_stride, N, s); break;
-        default: if (N <= 8) launch_f<8>(W, rows, K, x, out, out_stride, N, s); else if (N <= 12) launch_f<12>(W, rows, K, x, out, out_stride, N, s); else launch_f<16>(W, rows, K, x, out, out_stride, N, s); break;
+        case 5: launch_f<5>(W, rows, K, x, out, out_stride, N, s); break;
+        case 6: launch_f<6>(W, rows, K, x, out, out_stride, N, s); break;
+        case 7: launch_f<7>(W, rows, K, x, out, out_stride, N, s); break;
+        case 8: launch_f<8>(W, rows, K, x, out, out_stride, N, s); break;
+        case 9: launch_f<9>(W, rows, K, x, out, out_stride, N, s); break;
+        case 10: launch_f<10>(W, rows, K, x, out, out_stride, N, s); break;
+        case 11: launch_f<11>(W, rows, K, x, out, out_stride, N, s); break;
+        case 12: launch_f<12>(W, rows, K, x, out, out_stride, N, s); break;
+        case 13: launch_f<13>(W, rows, K, x, out, out_stride, N, s); break;
+        case 14: launch_f<14>(W, rows, K, x, out, out_stride, N, s); break;
+        case 15: launch_f<15>(W, rows, K, x, out, out_stride, N, s); break;
+        case 16: launch_f<16>(W, rows, K, x, out, out_stride, N, s); break;
+        default: launch_f<16>(W, rows, K, x, out, out_stride, N, s); break;
     }
 }
 
@@ -287,7 +303,19 @@ void gemv_s8_split(const int8_t* q, const float* ep, int rows, int K, const floa
         case 2: launch<2>(q, ep, rows, K, x, out, out_stride, N, s); break;
         case 3: launch<3>(q, ep, rows, K, x, out, out_stride, N, s); break;
         case 4: launch<4>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        default: if (N <= 8) launch<8>(q, ep, rows, K, x, out, out_stride, N, s); else if (N <= 12) launch<12>(q, ep, rows, K, x, out, out_stride, N, s); else launch<16>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 5: launch<5>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 6: launch<6>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 7: launch<7>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 8: launch<8>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 9: launch<9>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 10: launch<10>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 11: launch<11>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 12: launch<12>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 13: launch<13>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 14: launch<14>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 15: launch<15>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 16: launch<16>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        default: launch<16>(q, ep, rows, K, x, out, out_stride, N, s); break;
     }
 }
 
