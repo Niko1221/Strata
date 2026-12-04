@@ -1,12 +1,12 @@
 import type {NativeFamily,NativeSize} from './native';
 import {tr} from './i18n';
 import {nvfp4Version} from './native-names';
-import {QWEN4_FAMILY,QWEN4_GGUF_TITLE,isQwen4GgufBuild,orderQwen4Sizes} from './qwen4';
+import {QWEN4_FAMILY,QWEN4_GGUF_TITLES,qwen4GgufBuildOf,orderQwen4Sizes} from './qwen4';
 import {withCustomBuilds,type CustomRow} from './custom-models';
 export interface CatalogVersion extends NativeSize{sourceFamily:string;edition:string;images:boolean}
 export interface CatalogModel extends Omit<NativeFamily,'sizes'>{sizes:CatalogVersion[]}
 export function nativeVersionLabel(model:string){const nv=nvfp4Version(model);if(nv)return tr(nv.name);return tr(({Q2_0:'Fastest',IQ2_XS:'Compact',IQ3_XXS:'Balanced',IQ3_S:'High quality',IQ1_M:'Coding','Gyro-S':'Smallest','Gyro-M':'Small memory','SQ-64':'Flagship','SQ-96':'High quality','SQ-128':'Highest quality','SQ-20':'Lossless','SQ-15':'Flagship','SQ-10':'Compact',Q4_K_M_MTP_Q8_0:'Full model',Q4_K_M_MTP_Q8_0_Prune25:'Less RAM'} as Record<string,string>)[model]??model);}
-export const catalogVersionLabel=(version:CatalogVersion)=>{if(version.custom&&version.displayName)return version.displayName;if(version.sourceFamily===QWEN4_FAMILY&&isQwen4GgufBuild(version.model))return QWEN4_GGUF_TITLE;if(version.sourceFamily===INKLING_FAMILY&&/^UD-/i.test(version.model))return version.model;if(version.sourceFamily===INKLING_FAMILY&&/^GSQ-RCO-/i.test(version.model))return `GSQ-RCO · ${version.model.replace(/^GSQ-RCO-/i,'')}`;const label=nativeVersionLabel(version.model);return [tr(version.edition),label===version.model&&version.edition?'':label].filter(Boolean).join(' · ');};
+export const catalogVersionLabel=(version:CatalogVersion)=>{if(version.custom&&version.displayName)return version.displayName;if(version.sourceFamily===QWEN4_FAMILY&&qwen4GgufBuildOf(version.model))return QWEN4_GGUF_TITLES[qwen4GgufBuildOf(version.model) as string];if(version.sourceFamily===INKLING_FAMILY&&/^UD-/i.test(version.model))return version.model;if(version.sourceFamily===INKLING_FAMILY&&/^GSQ-RCO-/i.test(version.model))return `GSQ-RCO · ${version.model.replace(/^GSQ-RCO-/i,'')}`;const label=nativeVersionLabel(version.model);return [tr(version.edition),label===version.model&&version.edition?'':label].filter(Boolean).join(' · ');};
 /**
  * Models whose picture files Load fetches by itself (strata_control/pictures.py): the Flash-Next GGUF families, which share the original's reader (Swift has its own file).
  * NVFP4 packs and Qwen3.6 keep the installer for their pictures. With these the Load of a model that is on this computer never runs the installer again just

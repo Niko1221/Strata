@@ -291,6 +291,26 @@ class MillionContext(unittest.TestCase):
         self.assertEqual((F.CONTEXTS, F.MAX_CONTEXT), (QF.CONTEXTS, QF.MAX_CONTEXT))
         self.assertFalse([n for n in dir(F) if "yarn" in n.lower() or "rope" in n.lower()], "Qwen4 never gets YaRN or rope scaling")
 
+    def test_one_maximum_per_source(self):
+        """0.2.26: the .strata builds (strata-q4-lite, elastic K/V) go up to 512K; the three UD GGUF builds up to 1M.  One table: fit, setup, the TUI, the catalog row, the MCP row and the app read it."""
+        from strata_control import qwen4_family as F
+        self.assertEqual(QF.CONTEXTS_STRATA, [8192, 32768, 65536, 131072, 262144, 524288])
+        for b in F.BUILDS:
+            self.assertEqual(QF.contexts_for(b), QF.CONTEXTS_STRATA, b)
+            self.assertEqual(QF.max_context_for(b), 524288, b)
+            self.assertEqual(QF.clamp_context(b, 1048576), 524288, b)
+            self.assertEqual(QF.clamp_context(b, 262144), 262144, b)
+        for b in F.GGUF_BUILDS:
+            self.assertEqual(QF.contexts_for(b), QF.CONTEXTS, b)
+            self.assertEqual(QF.max_context_for(b), 1048576, b)
+            self.assertEqual(QF.clamp_context(b, 1048576), 1048576, b)
+        self.assertIsNone(QF.clamp_context("Compact", None))
+        # the engine's flags carry the clamp (a saved or typed 1M never reaches strata-q4-lite)
+        args = F.engine_args("C:/m/Compact.strata", ple="C:/m/ple.gguf", ctx=1048576, backend="cuda")
+        self.assertEqual(args[args.index("--max-ctx") + 1], "524288")
+        gguf = F.gguf_engine_args("t.gguf", "s2.gguf", ctx=1048576, kv="int8", backend="cuda")
+        self.assertEqual(gguf[gguf.index("--max-context") + 1], "1048576")
+
     def test_the_kv_numbers_at_one_million_tokens(self):
         n = 1048576
         gdn = QF.GDN_STATE_BYTES / QF.GIB

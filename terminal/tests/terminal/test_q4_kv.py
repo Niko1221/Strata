@@ -275,8 +275,25 @@ class StepDown(unittest.TestCase):
             with self.subTest(build=build):
                 self.check_order(self.sweep(build, ram, 262144, unified=False))
 
-    def test_the_gguf_build_steps_down_in_order(self):
-        self.check_order(self.sweep(GGUF, 30.0, 262144, mtp=True))
+    def test_the_gguf_build_steps_down_int8_to_q4_0_and_skips_k8v4(self):
+        """Q4-KV: on the GGUF engine k8v4 decodes at 25.8 tok/s at 128K with the streamed K/V (58-64 for the others), so its step-down is int8 -> q4_0; the .strata builds keep int8 -> k8v4 -> q4_0."""
+        self.assertEqual(QF.KV_STEP_ORDER_GGUF, ("int8", "q4_0"))
+        self.assertEqual(QF.KV_STEP_ORDER, ("int8", "k8v4", "q4_0"))
+        for build in F.GGUF_BUILDS:
+            self.assertEqual(QF.kv_step_order(build), ("int8", "q4_0"), build)
+        for build in F.BUILDS:
+            self.assertEqual(QF.kv_step_order(build), ("int8", "k8v4", "q4_0"), build)
+        with mock.patch.object(QF, "kv_fits", side_effect=lambda build, ctx, v, r, word, **kw: word == "q4_0"):
+            self.assertEqual(QF.kv_step_down(GGUF, 262144, 12.0, 30.0, kv="int8", ready=FIVE), ("q4_0", True))
+        with mock.patch.object(QF, "kv_fits", side_effect=lambda build, ctx, v, r, word, **kw: word in ("k8v4", "q4_0")):
+            self.assertEqual(QF.kv_step_down(GGUF, 262144, 12.0, 30.0, kv="int8", ready=FIVE), ("q4_0", True), "k8v4 would fit but is skipped on a GGUF build")
+            self.assertEqual(QF.kv_step_down("Compact", 262144, 12.0, 30.0, kv="int8", ready=FIVE), ("k8v4", True), "a .strata build takes k8v4 first")
+        self.assertEqual(QF.kv_step_down(GGUF, 262144, 12.0, 30.0, kv="k8v4", chosen=True, ready=FIVE), ("k8v4", False), "k8v4 stays pickable")
+        rows = self.sweep(GGUF, 30.0, 262144, mtp=True)
+        self.assertNotIn("k8v4", [r[1] for r in rows])
+        self.assertEqual({r[1] for r in rows} - {"int8", "q4_0"}, set())
+        for vram, kv, stepped in rows:
+            self.assertEqual(stepped, kv == "q4_0", (vram, kv))
 
     def test_a_context_that_fits_keeps_the_default(self):
         self.assertEqual(QF.kv_step_down("Balanced", 32768, 24.0, 64.0, kv="int8", ready=FIVE), ("int8", False))

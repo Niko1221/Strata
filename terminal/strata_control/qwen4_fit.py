@@ -29,7 +29,8 @@ ORDER = ("Compact", "Balanced", "Ultra")          # smallest first: the builds t
 #: the fourth build, Unsloth's UD-Q4_K_XL GGUF (owner, 2026-12-04): NEVER recommended by the rule, offered next to the three; ESTIMATE until Q4-GGUF sends the real sizes.  Its trunk is read
 #: from the card like a build; shard 2 holds the PLE table (11.5 GB IQ4_NL), which the engine reads with --ple-gguf, so no separate PLE file is downloaded for it.
 GGUF_BUILD = "UD-Q4_K_XL"
-GGUF_TRUNK_BYTES = 24_719_106_144          # shard 1 (the model without the PLE table), the real size
+GGUF_QUANT_NAMES = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS")      # the same three as qwen4_family.GGUF_BUILDS (a test pins it); the per-quant numbers are qwen4_family.GGUF_QUANTS
+GGUF_TRUNK_BYTES = 24_719_106_144          # shard 1 of the DEFAULT build (the model without the PLE table), the real size; gguf_trunk_bytes(build) for each quant
 GGUF_PLE_BYTES = 11_520_258_240            # shard 2: the per_layer_token_embd (IQ4_NL), the real size
 GGUF_MMPROJ_BYTES = 902_822_144            # mmproj-BF16.gguf, the real size
 GGUF_MTP_BYTES = 923 * 2 ** 20            # the BF16-route drafter runtime (#7779, built at install): 923 MiB on the card (the Unsloth Q8_0 sidecar's 1.95 GB is no longer used)
@@ -47,6 +48,24 @@ DEFAULT_CONTEXT = 131072
 #: The model is natively 1,048,576 tokens (Q4-1M proved it on UD-Q4_K_XL: needles at 256K, 512K and 1M, no crash, no cap): NO YaRN and no rope flags are ever added.  The default stays 128K.
 CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
 MAX_CONTEXT = 1048576
+#: ONE per-source maximum (0.2.26): the three UD GGUF builds go up to 1M; the .strata builds (Compact, Balanced, Ultra on strata-q4-lite) go up to 512K until the engine's elastic K/V can grow
+#: past it (0.2.27).  Setup, `strata launch`, the catalog row, the MCP row and the app's menu all read these; app/host/src/lib/qwen4.ts mirrors them once and the host test pins it.
+CONTEXTS_STRATA = [c for c in CONTEXTS if c <= 524288]
+MAX_CONTEXT_STRATA = CONTEXTS_STRATA[-1]
+
+
+def contexts_for(build: str | None) -> list[int]:
+    """The context menu of this build: 8K to 1M for an Unsloth GGUF build, 8K to 512K for a .strata build (an unknown build gets the smaller one)."""
+    return list(CONTEXTS) if build in GGUF_QUANT_NAMES else list(CONTEXTS_STRATA)
+
+
+def max_context_for(build: str | None) -> int:
+    return contexts_for(build)[-1]
+
+
+def clamp_context(build: str | None, ctx: int | None) -> int | None:
+    """`ctx` as the build takes it: kept up to the build's maximum, the maximum above it (None stays None)."""
+    return ctx if ctx is None else min(int(ctx), max_context_for(build))
 #: K/V of the 10 full-attention layers: 2 KV heads x head_dim 256 x (K + V) x 2 bytes, a token; the 30 GDN layers keep a fixed state (about 63 MB a sequence)
 #: the K/V cache bytes per token by format (Q4-KV's real numbers, 10 quasi-sparse-attention layers x 2 KV heads x 256; NOT the 13-layer tables of setup.py / vram_fit.py): fp16 20,480, int8 and fp8 10,560,
 #: k8v4 8,160, q4_0 5,760 (at 32K: 0.67 / 0.35 / 0.27 / 0.19 GB).  ONE table; the 30 GDN layers keep a fixed state (GDN_STATE_BYTES) whatever the format.
@@ -232,10 +251,27 @@ def mode_of(build: str, vram_gib: float | None, ram_gib: float, ple: str = "Q4",
     return "hybrid" if float(ram_gib or 0.0) - OS_RESERVE_GIB >= ple_gib(ple) + spill else "drive"
 
 
-def gguf_plan(vram_gib: float | None, ram_gib: float | None, *, unified: bool = False, ctx: int | None = None, mtp: bool = True, loop: bool = False, kv: str | None = None) -> tuple[float, float, str]:
+def gguf_quant(build: str | None = None) -> dict:
+    """The per-quant row of qwen4_family.GGUF_QUANTS (the default build's for an unknown or empty name)."""
+    from strata_control import qwen4_family
+    return qwen4_family.GGUF_QUANTS[qwen4_family._quant(build)]
+
+
+def gguf_trunk_bytes(build: str | None = None) -> int:
+    """Shard 1 of a quant (the model without the PLE table): its pinned size; the default build's is GGUF_TRUNK_BYTES."""
+    q = gguf_quant(build)
+    return int(q["shard1"][1]) if q["shard1"][1] else GGUF_TRUNK_BYTES
+
+
+def gguf_vram_min_gib(build: str | None = None) -> float:
+    """The card that holds the trunk of a quant (a hint: below it the rest streams from RAM)."""
+    return float(gguf_quant(build)["vram_min_gib"])
+
+
+def gguf_plan(vram_gib: float | None, ram_gib: float | None, *, unified: bool = False, ctx: int | None = None, mtp: bool = True, loop: bool = False, kv: str | None = None, build: str | None = None) -> tuple[float, float, str]:
     """(video memory need GiB, RAM need GiB, mode) of the UD-Q4_K_XL build: the trunk (+ drafter, Loop file) + the K/V memory of `ctx` + the working memory on the card; the PLE table (shard 2) and what does
     not fit the card in RAM (or in the one pool).  setup.qwen4_gguf_advise and kv_fits use this one rule."""
-    need = (GGUF_TRUNK_BYTES + (GGUF_MTP_BYTES if mtp else 0) + (LOOP_BYTES if loop else 0)) / GIB + kv_gib(ctx, kv=kv) + WORK_GIB
+    need = (gguf_trunk_bytes(build) + (GGUF_MTP_BYTES if mtp else 0) + (LOOP_BYTES if loop else 0)) / GIB + kv_gib(ctx, kv=kv) + WORK_GIB
     ple = GGUF_PLE_BYTES / GIB
     if unified:
         pool = float(vram_gib or ram_gib or 0.0)
@@ -248,13 +284,21 @@ def gguf_plan(vram_gib: float | None, ram_gib: float | None, *, unified: bool = 
 #: The automatic K/V step-down when the chosen context does not fit the memory: int8 -> k8v4 -> q4_0 (each a smaller cache: KV_BYTES_PER_TOKEN).  fp8 is NEVER chosen automatically (new, slightly less exact) and fp16
 #: only when the person asks; a format the person named is never changed.  One list: setup, the launcher, the catalog row and the app's panel all go through kv_step_down.
 KV_STEP_ORDER = ("int8", "k8v4", "q4_0")
+#: The Unsloth GGUF builds step down int8 -> q4_0 and skip k8v4 (Q4-KV, 3060, 128K, --kv-resident 16384: k8v4 decodes at 25.8 tok/s with the streamed KV against 58-64 for int8 / fp16 / fp8 / q4_0).
+#: k8v4 stays pickable on them; the .strata builds on strata-q4-lite keep KV_STEP_ORDER (Compact k8v4 at 128K is normal: 55 tok/s on a 3060, 104 on a 3090).
+KV_STEP_ORDER_GGUF = ("int8", "q4_0")
+
+
+def kv_step_order(build: str | None) -> tuple[str, ...]:
+    """The automatic step-down list of this build: KV_STEP_ORDER_GGUF for an Unsloth GGUF build, KV_STEP_ORDER for a .strata build."""
+    return KV_STEP_ORDER_GGUF if build in GGUF_QUANT_NAMES else KV_STEP_ORDER
 
 
 def kv_fits(build: str, ctx: int | None, vram_gib: float | None, ram_gib: float | None, kv: str | None, *, unified: bool = False, ple: str = "Q4", mtp: bool = False, loop: bool = False,
             vision: bool = False) -> bool:
     """Does `build` with this K/V format and context sit in the memory this PC may use (any mode but "drive")?  (It runs either way: a context that does not fit steps the K/V format down first.)"""
-    if build == GGUF_BUILD:
-        return gguf_plan(vram_gib, ram_gib, unified=unified, ctx=ctx, mtp=mtp, loop=loop, kv=kv)[2] != "drive"
+    if build in GGUF_QUANT_NAMES:
+        return gguf_plan(vram_gib, ram_gib, unified=unified, ctx=ctx, mtp=mtp, loop=loop, kv=kv, build=build)[2] != "drive"
     return mode_of(build, vram_gib, float(ram_gib or 0.0), ple, unified=unified, ctx=ctx, vision=vision, mtp=mtp, loop=loop, kv=kv) != "drive"
 
 
@@ -265,10 +309,11 @@ def kv_step_down(build: str, ctx: int | None, vram_gib: float | None, ram_gib: f
     (a smaller cache cannot save a build that is too big anyway).  fp8 and fp16 are never a result of the step-down."""
     from strata_control import qwen4_family
     wanted = str(kv or "").strip().lower() or qwen4_family.kv_default(build)
-    if chosen or wanted not in KV_STEP_ORDER:
+    order = kv_step_order(build)                                         # a GGUF build skips k8v4 (slow with the streamed K/V at long context)
+    if chosen or wanted not in order:
         return wanted, False
     allowed = set(qwen4_family.kv_choices(build) if ready is None else ready)
-    for word in KV_STEP_ORDER[KV_STEP_ORDER.index(wanted):]:
+    for word in order[order.index(wanted):]:
         if word in allowed and kv_fits(build, ctx, vram_gib, ram_gib, word, unified=unified, ple=ple, mtp=mtp, loop=loop, vision=vision):
             return word, word != wanted
     return wanted, False

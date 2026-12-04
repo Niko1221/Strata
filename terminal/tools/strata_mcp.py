@@ -853,7 +853,9 @@ class Strata:
         app say "needs a newer engine" and offer the update (app/host/server/engine-version.mjs markEngine).  Nothing for the GGUF build, and nothing when no engine is installed yet (the install fetches it)."""
         try:
             from strata_control import qwen4_family
-            if build in qwen4_family.BUILDS and qwen4_family.uses_standalone_host(build, backend):          # a Mac runs the .strata tiers on `strata`: no second program needed
+            if backend is None and sys.platform == "darwin":                                              # no fit row (RAM unknown) on a Mac: still the Mac's engine, not cuda's
+                backend = "metal"
+            if build in qwen4_family.BUILDS and qwen4_family.uses_standalone_host(build, backend):        # a Mac runs the .strata tiers on `strata`: no second program needed
                 has = qwen4_family.engine_has_program()
                 if has is not None:
                     return {"engine_has_program": has}
@@ -890,7 +892,7 @@ class Strata:
         kv_eff, kv_stepped = qwen4_fit.kv_step_down(build, ctx, vram_gib, ram_gib, kv=kv_eff, chosen=bool(kv), ready=qwen4_family.kv_choices(build, backend), unified=unified, mtp=True,
                                                     loop=loop and qwen4_family.loop_ready(build, backend))      # nobody named one: stepped down int8 -> k8v4 -> q4_0 while the context does not fit
         if qwen4_family.is_gguf_build(build):
-            adv = self.setup_module().qwen4_gguf_advise(vram_gib, ram_gib, unified=unified, ctx=ctx, vision=vision, loop=loop and qwen4_family.loop_ready(build, backend), kv=kv_eff)
+            adv = self.setup_module().qwen4_gguf_advise(vram_gib, ram_gib, unified=unified, ctx=ctx, vision=vision, loop=loop and qwen4_family.loop_ready(build, backend), kv=kv_eff, build=build)
         else:
             adv = qwen4_fit.advise(vram_gib, ram_gib, unified=unified, ctx=ctx, build=build, vision=vision, loop=loop and qwen4_family.loop_ready(build, backend), backend=backend, kv=kv_eff)
         pick = qwen4_fit.engine_pick(backend, arch)
@@ -899,10 +901,11 @@ class Strata:
                 "placement": {"vram_gb": adv["vram_need_gib"], "ram_gb": adv["ram_need_gib"]}, "download_gb": adv["download_gb"], "files": adv["files"],
                 "backend": backend, "engine_exists": bool(pick.get("supported")), "engine": {"key": pick.get("key"), "level": pick.get("level"), "cuda": pick.get("cuda"), "words": pick.get("words")},
                 # the app's panel (app/host/src/lib/native.ts NativeSize.qwen4): the same facts in its own words
-                "expert_slots": qwen4_fit.gguf_expert_slots(None if unified else vram_gib) if qwen4_family.is_gguf_build(build) else None, "expert_slots_total": qwen4_fit.GGUF_EXPERT_SLOTS_TOTAL if qwen4_family.is_gguf_build(build) else None,
+                "expert_slots": qwen4_fit.gguf_expert_slots(None if unified else vram_gib) if qwen4_family.is_gguf_build(build) else None, "expert_slots_total": qwen4_fit.GGUF_EXPERT_SLOTS_TOTAL if qwen4_family.is_gguf_build(build) else None, "quant_hint": qwen4_family.GGUF_QUANTS[build]["hint"] if qwen4_family.is_gguf_build(build) else None,
                 "strata_floor_gib": qwen4_fit.strata_floor(build, backend), "kv": kv_eff, "kv_stepped": kv_stepped, "kv_note": qwen4_fit.kv_step_note(build, kv_want, kv_eff, ctx) if kv_stepped else None, "kv_choices": qwen4_family.kv_choices(build, backend), "kv_default": qwen4_family.kv_word(None, build, backend)[0], "kv_words": {k: qwen4_family.KV_WORDS[k] for k in qwen4_family.kv_choices(build, backend)},
                 "mtp_default": qwen4_fit.mtp_auto_on(None if unified else vram_gib, unified, build, (card or {}).get("name")), "mtp_available": qwen4_family.mtp_ready(build, backend),
                 "recommended_ple": adv["recommended"]["ple"], "vram_need_gib": adv["vram_need_gib"], "ram_need_gib": adv["ram_need_gib"], "loop_available": qwen4_family.loop_ready(build, backend),
+                "contexts": qwen4_fit.contexts_for(build),      # this build's own context menu (UD GGUF: 8K to 1M, .strata: 8K to 512K): the app's table shows this one for Qwen4, not the global list
                 "notes": self._qwen4_notes(cards, backend, pick)}
 
     @staticmethod
@@ -926,11 +929,11 @@ class Strata:
         if not d or model not in d["models"]:
             return None
         from strata_control import qwen4_family, qwen4_fit
-        if qwen4_family.is_gguf_build(model):           # the fourth build, Unsloth's UD-Q4_K_XL GGUF: two shards (the second holds the PLE table), the picture reader and the MTP sidecar; sizes are estimates until pinned
+        if qwen4_family.is_gguf_build(model):           # Unsloth's GGUF builds (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS): two shards (the second holds the PLE table), the picture reader and the drafter; a file with no pin is an estimate
             S = self.setup_module()
-            return {"about": d["models"][model]["about"], "download_gb": round(S.qwen4_gguf_download_gb(qwen4_family.DEFAULT_VISION, qwen4_family.DEFAULT_MTP), 1), "ram_gb": d["models"][model]["ram_gb"],
-                    "arena_gb": round(qwen4_fit.GGUF_TRUNK_BYTES / 1e9, 1), "vision": qwen4_family.DEFAULT_VISION, "engine": None, "families": (family,), "context_fit": None, "qwen4": True,
-                    "footprint_gb": round((qwen4_fit.GGUF_TRUNK_BYTES + qwen4_fit.GGUF_PLE_BYTES) / 1e9, 1), "format": "gguf", "label": qwen4_family.GGUF_TITLE}
+            return {"about": d["models"][model]["about"], "download_gb": round(S.qwen4_gguf_download_gb(qwen4_family.DEFAULT_VISION, qwen4_family.DEFAULT_MTP, build=model), 1), "ram_gb": d["models"][model]["ram_gb"],
+                    "arena_gb": round(qwen4_fit.gguf_trunk_bytes(model) / 1e9, 1), "vision": qwen4_family.DEFAULT_VISION, "engine": None, "families": (family,), "context_fit": None, "qwen4": True,
+                    "footprint_gb": round((qwen4_fit.gguf_trunk_bytes(model) + qwen4_fit.GGUF_PLE_BYTES) / 1e9, 1), "format": "gguf", "label": qwen4_family.gguf_title(model)}
         vis4, mtp4 = qwen4_family.DEFAULT_VISION and qwen4_family.vision_ready(model), qwen4_family.DEFAULT_MTP and qwen4_family.mtp_ready(model)      # a .strata build: no Vision shard or MTP sidecar until the engine takes them
         names = qwen4_family.files_of(model, vision=vis4, mtp=mtp4, ple=qwen4_family.DEFAULT_PLE)
         foot = round(qwen4_fit.vram_need_gib(model) * qwen4_fit.GIB_TO_GB + qwen4_fit.PLE_BYTES["Q4"] / 1e9, 1)
@@ -2297,7 +2300,7 @@ def expected_files(S, family: str, model: str, models_dir: Path, vision: bool) -
             folder = Path(models_dir) / qwen4_family.FAMILY
             if qwen4_family.is_gguf_build(model):                                   # the fourth build: the two shards and the picture reader (a size that is not pinned yet is None)
                 for role in ("shard1", "shard2") + (("mmproj",) if vision else ()):
-                    fname, size, _sha = qwen4_family.GGUF_FILES[role]
+                    fname, size, _sha = qwen4_family.gguf_files(model)[role]
                     out.append({"path": str(folder / fname.rsplit("/", 1)[-1]), "bytes": size, "role": "vision" if role == "mmproj" else "model"})
                 return out
             ple = "Q8" if (folder / qwen4_family.PLE_FILES["Q8"]).is_file() and not (folder / qwen4_family.PLE_FILES["Q4"]).is_file() else qwen4_family.DEFAULT_PLE
@@ -3212,7 +3215,8 @@ class Tools:
                     roles = ["shard1", "shard2"] + (["mmproj"] if vision != "no" else [])
                     from strata_control import qwen4_fit
                     gdir = target / "models" / qwen4_family.FAMILY
-                    left = sum(s.setup_module().qwen4_gguf_bytes(r) / 1e9 for r in roles if not (gdir / qwen4_family.GGUF_FILES[r][0].rsplit("/", 1)[-1]).is_file())
+                    gfiles = qwen4_family.gguf_files(model)
+                    left = sum(s.setup_module().qwen4_gguf_bytes(r, model) / 1e9 for r in roles if not (gdir / gfiles[r][0].rsplit("/", 1)[-1]).is_file())
                     if mtp != "off" and not (gdir / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file():
                         left += qwen4_fit.GGUF_MTP_BYTES / 1e9                              # the draft layer is built at install (923 MiB), not downloaded as a file
                     md = {**md, "download_gb": round(left + (qwen4_fit_loop_gb if loop == "on" else 0.0), 1)}
