@@ -10308,14 +10308,20 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
             # another size of this model has it already (the same file, kept beside each size): linked here, not fetched again
             if share_sibling_file(mmproj, Path(a.models_dir), mmproj.name, fam["sha256"][mmproj.name][0]):
                 say(f"  {mmproj.name}: the copy of another {fam['title']} size is used (no download)")
-        if have(mmproj):
-            ok(f"{mmproj.name} already downloaded")
+        if a.gguf_dir and not have(mmproj):            # the person's own folder has no picture reader: pictures are optional, the model installs without them
+            warn(f"{mmproj.name} is not in {folder}: pictures are off (put it there and run this again to read pictures)")
+            vision = "none"
         else:
-            if a.gguf_dir:
-                fail(f"{mmproj} is missing", f"put {mmproj.name} in {folder}, or drop --gguf-dir to download it")
-            download(fam["mmproj_hf"] + mmproj.name, mmproj, "vision encoder")
-        verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=mmproj_own)
-        ok(f"vision encoder: {mmproj}")
+            try:
+                if have(mmproj):
+                    ok(f"{mmproj.name} already downloaded")
+                else:
+                    download(fam["mmproj_hf"] + mmproj.name, mmproj, "vision encoder")
+                verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=mmproj_own)
+                ok(f"vision encoder: {mmproj}")
+            except SystemExit:                          # a picture reader that cannot be fetched or checked never stops the model's install
+                warn(f"the picture reader ({mmproj.name}) could not be fetched or checked: pictures are off (run this again when it can, or put the file in {folder})")
+                vision = "none"
 
     step(6, "preparing the model for Strata")
     data, _ = data_folder_for(a)
