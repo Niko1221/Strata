@@ -163,6 +163,15 @@ STRATA_SPEC_ARGS = ["--spec", "4"]            # with --mtp PATH on a strata buil
 STRATA_LOOP_PASSES = "2"                      # `--loop 2`
 STRATA_LOOP_FLAGS = (STRATA_BUILD_FLAGS["loop"], STRATA_BUILD_FLAGS["loop_file"])
 ALL_LOOP_FLAGS = ENGINE_LOOP_FLAGS + STRATA_LOOP_FLAGS         # every Loop flag of either source: stripped together when Loop is off or not ready
+#: THE flags of `strata-q4-lite --serve` (SHIP, GATE-Q4-SERVE; any other flag exits 2): {flag: values taken}.  Aliases the engine accepts: --native = --model, --max-context = --max-ctx, --gpu = --device.
+STRATA_SERVE_FLAGS = {"--model": 1, "--native": 1, "--ple-gguf": 1, "--max-ctx": 1, "--max-context": 1, "--device": 1, "--gpu": 1, "--chunk": 1, "--max-tokens": 1, "--eos": 1,
+                      "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1}
+#: flags the engine ACCEPTS AND IGNORES (it prints a stderr note): the launcher's and the GGUF build's spellings of options this engine does not have yet.  Serve leaves them out of the start, quietly.
+STRATA_SERVE_IGNORED = frozenset({"--mtp", "--vision", "--loop", "--loop-file", "--loop-adapter", "--loop-passes", "--loop-coda", "--loop-direct-t1", "--spec", "--spec-min-p", "--conversation-cache-mib",
+                                  "--ple-io", "--threads", "--batch", "--logits-rows", "--kv-init", "--tail-role-token", "--session-save-reclaim", "--no-mmap", "--ple-ram"})
+#: the GEN keys the engine takes (a request sends nothing else; hold=, logprobs=, image= and the loop keys are answered ERR): serve/server.py StrataEngine.sampling_keys(q4s=True)
+STRATA_GEN_KEYS = ("temperature", "top_p", "top_k", "min_p", "seed", "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "pen_from", "thinking")
+STRATA_TOP_K_CAP = 64
 STRATA_COMING_NOTE = "Coming with the engine: the draft layer (MTP) and picture reading are not in the engine for this build yet. They stay off for now."
 STRATA_SERVE_NOTE = "The engine's server mode is not in this build yet: this build starts when the engine for it is updated."
 

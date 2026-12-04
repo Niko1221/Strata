@@ -144,6 +144,64 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     return args
 
 
+def is_strata_q4_exe(exe) -> bool:
+    """The program is the standalone `strata-q4-lite` (the .strata builds' engine), not the Strata engine program that runs the GGUF build."""
+    return str(exe or "").replace("\\", "/").rsplit("/", 1)[-1].lower().startswith("strata-q4-lite")
+
+
+def is_strata_build(cfg: dict | None) -> bool:
+    """The run config is a Qwen4 .strata build (Compact / Balanced / Ultra) that runs on strata-q4-lite: its model name or model file names one of the three builds."""
+    if not is_qwen4(cfg):
+        return False
+    from strata_control import qwen4_family
+    build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
+    return build in qwen4_family.BUILDS
+
+
+def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
+    """The arguments of a `strata-q4-lite --serve` start: the config's (setup wrote --model, --ple-gguf, --max-ctx), the options the person set by hand over them, `--pool-workers` dropped, only the flags the engine
+    takes (qwen4_family.STRATA_SERVE_FLAGS), and the ones it accepts and ignores left out.  Any other flag would end the start with exit 2, so it is dropped with one line, never passed."""
+    from strata_control import qwen4_family, user_args
+    args = [str(a) for a in cfg.get("args") or []]
+    mine = user_args.capture(cfg)
+    if mine:
+        args = [str(a) for a in user_args.merge(args, mine)]
+    out, dropped, i = [], [], 0
+    known = qwen4_family.STRATA_SERVE_FLAGS
+    while i < len(args):
+        a = args[i]
+        if a in known:
+            out.append(a)
+            if known[a] and i + 1 < len(args):
+                out.append(args[i + 1])
+                i += 1
+        elif a.startswith("--"):
+            if a not in qwen4_family.STRATA_SERVE_IGNORED:
+                dropped.append(a)
+            if i + 1 < len(args) and not str(args[i + 1]).startswith("--"):
+                i += 1
+        else:
+            out.append(a)                                       # a stray value stays where it was
+        i += 1
+    if dropped and announce:
+        print(f"[strata] Qwen4-35B-A3B: the engine does not take {', '.join(sorted(set(dropped)))}, so they are left out of its start", flush=True)
+    return out
+
+
+REFUSED = {"logprobs": "logprobs: not supported by the Qwen4-35B-A3B engine yet", "logit_bias": "logit_bias: not supported by the Qwen4-35B-A3B engine yet"}
+
+
+def refuse(engine, req: dict) -> None:
+    """A request for something the strata-q4-lite engine cannot do is a 400 with the reason, never a silent difference in the answer (min_p and the penalties are fine: it takes them)."""
+    if getattr(engine, "q4s_engine", False) is not True:
+        return
+    from serve.server_parts.core import top_logprobs
+    if top_logprobs(req) is not None:
+        raise ValueError(REFUSED["logprobs"])
+    if isinstance(req, dict) and req.get("logit_bias"):
+        raise ValueError(REFUSED["logit_bias"])
+
+
 def engine_serves(cfg: dict, exe: str | None = None) -> bool:
     """THE readiness probe of the engine's server mode (`--serve`).  The GGUF build runs on the qwen4exp engine, which serves: True.  A .strata build runs on the standalone strata-q4-lite engine, which
     has no `--serve` yet: False, unless the table says it has (qwen4_family.STRATA_BUILD_FLAG_READY["serve"]) or the engine's own `--info` line says `serve=1`.  Never raises."""
