@@ -159,6 +159,8 @@ def parser() -> argparse.ArgumentParser:
     components_engine.add_argument("--output", choices=("human", "json"), default="human")
     from strata_cli import update_cmd
     update_parsers = update_cmd.add_parsers(sp, components_sp)
+    from strata_cli import scan_cmd
+    scan_cmd.add_parsers(sp)
     models = sp.add_parser("models", help="inspect setup-written local model run configs")
     models_sp = models.add_subparsers(dest="models_command", required=True)
     models_list = models_sp.add_parser("list", help="list local installed-model config candidates")
@@ -2299,6 +2301,9 @@ def _run(a: argparse.Namespace) -> int:
             return _doctor(a)
         if a.command == "models":
             return _models(a)
+        if a.command == "scan":
+            from strata_cli import scan_cmd
+            return scan_cmd.run(a)
         if a.command == "engine":
             return _calibration(a)
         if a.command == "drafting":

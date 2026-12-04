@@ -275,5 +275,33 @@ class Odd(Base):
         self.assertEqual(reg.match("x.gguf", q4.FILES[q4.PLE_FILES["Q8"]][0], "ple")[0]["name"], q4.PLE_FILES["Q8"])
 
 
+class Cli(Base):
+    def test_strata_scan_json_and_words(self):
+        import io
+        from contextlib import redirect_stdout
+        from strata_cli import cli, scan_cmd
+        self.put("renamed.gguf", gguf_bytes(arch="llama", tensors=(("token_embd.weight", 0),), extra=b"?"))
+        before = self.snapshot()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = cli.main(["scan", str(self.folder), "--output", "json"])
+        import json
+        data = json.loads(buf.getvalue())
+        self.assertEqual(code, 0)
+        self.assertEqual(data["schema_version"], 1)
+        self.assertTrue(data["writes_nothing"])
+        self.assertEqual(data["files"][0]["verified"], "not_pinned")
+        text = scan_cmd.words(data)
+        self.assertIn("Your files are not changed.", text)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_strata_scan_missing_folder_exits_5(self):
+        import io
+        from contextlib import redirect_stdout
+        from strata_cli import cli
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["scan", str(self.root / "nope"), "--output", "json"]), 5)
+
+
 if __name__ == "__main__":
     unittest.main()

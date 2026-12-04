@@ -2860,6 +2860,19 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
                         "Read-only.",
          "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
          "annotations": ro},
+        {"name": "strata_scan", "title": "Scan my model files",
+         "description": "Say what the model files in a folder (or one .gguf / .strata file) the user already has are: the model build(s), the role of each file "
+                        "(model, n-gram table, draft layer, picture reader), whether each is the published file (verified by size, optionally SHA-256), what is "
+                        "missing with its size and source, and the folder a download of the missing files would go to. Found by content, not by name. "
+                        "Read-only: nothing is moved, renamed, written or repaired. Use the result's `use` as gguf_dir of strata_install to run the files where they are.",
+         "inputSchema": {"type": "object", "additionalProperties": False, "required": ["path"], "properties": {
+             "path": {"type": "string", "maxLength": 520, "description": "an absolute folder with model files, or one .gguf / .strata file"},
+             "verify": {"type": "string", "enum": ["none", "size", "sha"], "description": "size (default) matches the exact size; sha also checks the SHA-256 (reads every file)"},
+             "dest": {"type": "string", "maxLength": 520, "description": "where missing files would be downloaded (default: the folder the files are in)"},
+             "pictures": {"type": "boolean", "description": "count the picture reader as missing (default true)"},
+             "draft": {"type": "boolean", "description": "count the draft layer as missing (default true)"},
+             "loop": {"type": "boolean", "description": "count the Loop adapter as missing (default false)"}}},
+         "annotations": ro},
         {"name": "strata_remove", "title": "Delete an installed model",
          "description": "Delete an installed model's own files (its model GGUFs, its pack folder, its run config) and nothing "
                         "another installed model still uses (a shared MTP draft or PLE file). Without confirm=true it only "
@@ -3006,6 +3019,18 @@ class Tools:
             raise KeyError(name)
         args = check_schema(defs[name]["inputSchema"], args)
         return getattr(self, name)(**args)
+
+    # ---- strata_scan (strata_control/model_scan.py: read only)
+    def strata_scan(self, path, verify="size", dest=None, pictures=True, draft=True, loop=False) -> dict:
+        from strata_control import model_scan
+        p = Path(os.path.expandvars(path)).expanduser()
+        if not p.is_absolute() or ".." in p.parts:
+            raise ToolError("path must be an absolute folder or .gguf / .strata file")
+        result = model_scan.scan(p, verify=verify, dest=dest, wants={"vision": bool(pictures), "mtp": bool(draft), "loop": bool(loop)})
+        if not result.get("ok"):
+            raise ToolError(" ".join(result.get("problems") or ["nothing to scan"]))
+        found = ", ".join(b["title"] for b in result["builds"]) or "no model Strata knows"
+        return {"summary": f"{found}; your files are not changed.", "scan": result}
 
     # ---- strata_status
     def strata_status(self, port=None, hardware=True) -> dict:
