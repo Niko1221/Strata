@@ -80,7 +80,7 @@ __global__ void __launch_bounds__(256) k_ink_sconv_slot_copy(
     const int v = blockIdx.x;
     const int strm = blockIdx.y;
     const int tid = threadIdx.x;
-    if (v >= kInkVisits || strm >= 4) return;
+    if (v >= kInkStateVisits || strm >= 4) return;
     constexpr int c_off[4] = {0, kInkKVDim, 2 * kInkKVDim, 2 * kInkKVDim + kInkHidden};
     constexpr int c_len[4] = {kInkKVDim, kInkKVDim, kInkHidden, kInkHidden};
     const int ch_off = c_off[strm];
@@ -202,10 +202,13 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
     // The rings of the 40 sliding-window visits are in mapped host memory from 16 slots on whenever the table's COMPACT runs (the runner: swa_in_host = compact_vram && slots >= 16), with or without
     // the C64_SPEC part: the plan must not hold 5.7 GB of VRAM back for them at 64 slots (the 12 / 8 GB hybrid rows have no C64_SPEC and kept 0 experts on the card: PLAN-0225 item 23).
     const bool swa_host = (in.max_slots >= 16) && (p.c64_host_kv || opt5060.compact_vram);
-    p.swa_host_bytes = swa_host ? (size_t)40 * in.max_slots * p.swa_r * p.per_visit_pos : 0ull;
-    p.min_kv_bytes = (swa_host ? 0ull : (size_t)40 * in.max_slots * p.swa_r * p.per_visit_pos)
-                   + (size_t)strata::ink::kInkVisits * in.max_slots * 3 * strata::ink::kInkSconvCh * 4
-                   + (size_t)8 * in.max_slots * p.init_glob * p.per_visit_pos;
+    const int lcd_ref_v = strata::ink::ink_loopcd_plan_visits() - strata::ink::kInkVisits;   // opt-in LoopCD: the reference coda's visits own state too
+    const int lcd_ref_glob = lcd_ref_v > 0 ? strata::ink::ink_loopcd_ref_global_visits() : 0;
+    const size_t swa_ring_bytes = (size_t)(40 + lcd_ref_v - lcd_ref_glob) * in.max_slots * p.swa_r * p.per_visit_pos;
+    p.swa_host_bytes = swa_host ? swa_ring_bytes : 0ull;
+    p.min_kv_bytes = (swa_host ? 0ull : swa_ring_bytes)
+                   + (size_t)(strata::ink::kInkVisits + lcd_ref_v) * in.max_slots * 3 * strata::ink::kInkSconvCh * 4
+                   + (size_t)(8 + lcd_ref_glob) * in.max_slots * p.init_glob * p.per_visit_pos;
     // Include O(1) prefill ws (~114 MiB) + DSpark (~224 MiB when enabled) + activation ws (WDDM floor added inside loader!)
     // Note: unembed_screen (441 MiB) is allocated INSIDE load_from_model_file BEFORE expert packing.
     p.dspark_pad = in.build_screen ? (opt5060.pack ? (540ull << 20) : (224ull << 20)) : 0ull;
@@ -228,8 +231,8 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
     if (in.kv_offload_mode != 1 && in.max_slots == 1 && !p.c64_host_kv && in.total_vram <= (20ull << 30) && strata::ink::sm120_cfg_detail::env_get("STRATA_INK_KV_FIRST") &&
         strata::ink::sm120_cfg_detail::env_get("STRATA_INK_KV_FIRST")[0] == '1') {
         const size_t ctx = (size_t)std::max(256, opts.max_ctx);
-        const size_t glob_all = (size_t)8 * ctx * p.per_visit_pos;
-        const size_t glob_rest = (size_t)8 * (ctx > (size_t)p.init_glob ? ctx - (size_t)p.init_glob : 0) * p.per_visit_pos;
+        const size_t glob_all = (size_t)(8 + lcd_ref_glob) * ctx * p.per_visit_pos;
+        const size_t glob_rest = (size_t)(8 + lcd_ref_glob) * (ctx > (size_t)p.init_glob ? ctx - (size_t)p.init_glob : 0) * p.per_visit_pos;
         const size_t dspark_ctx = in.build_screen ? ctx * 4096ull : 0ull;
         const size_t margin = glob_all / 8 + (256ull << 20);
         const size_t kv_extra = glob_rest + dspark_ctx + margin;
@@ -290,7 +293,7 @@ static int plan_prefill_chunk(const VramPlanIn& in, const VramPlan& p, bool all_
         if (!(auto_env && std::atoi(auto_env) == 0)) {
             // the K/V still to be allocated for every slot to reach the context stays free of the chunk's working memory (kv offload on: it is host RAM)
             const double kv_grow_mib = (in.kv_offload_mode == 1) ? 0.0
-                : (double)8 * in.max_slots * std::max(0, std::max(256, opts.max_ctx) - p.init_glob) * (double)p.per_visit_pos / 1048576.0;
+                : (double)(8 + (strata::ink::ink_loopcd_wanted() ? strata::ink::ink_loopcd_ref_global_visits() : 0)) * in.max_slots * std::max(0, std::max(256, opts.max_ctx) - p.init_glob) * (double)p.per_visit_pos / 1048576.0;
             chunk_try = std::max(chunk_try, strata::core::ink_auto_chunk(led_loaded, in.max_slots, kv_grow_mib));
             const auto& s120 = *in.sm120;
             if (s120.fast && s120.c1_chunk_big > 0 && in.max_slots == 1 && (led_loaded - kv_grow_mib) >= (double)s120.c1_chunk_big_headroom_mib) {
@@ -323,7 +326,7 @@ public:
     // bytes of one more context position on this card: all global visits of the K/V plus the classic drafter's global context
     size_t kv_bytes_per_position() const {
         int n_glob = 0;
-        for (int v = 0; v < strata::ink::kInkVisits; ++v) if (!model_.man.c.is_swa[strata::ink::ink_visit_phys(v)]) ++n_glob;
+        for (int v = 0; v < runner_->n_sv; ++v) if (!model_.man.c.is_swa[strata::ink::ink_visit_phys(v)]) ++n_glob;
         return (size_t)std::max(1, n_glob) * strata::ink::InkCudaRunner::kv_bytes_per_visit_pos(runner_->kv_dtype)
              + ((dspark_ && dspark_->ready && !dspark_->df2) ? (size_t)4096u : (size_t)0u);
     }
@@ -855,7 +858,10 @@ public:
         }
         const double led_runner = free_mib();
 
-        if (opts.enable_dspark && model_.man.has_dspark && !model_.ls_active) {
+        if (runner_->loopcd && opts.enable_dspark && model_.man.has_dspark) {
+            std::fprintf(stderr, "[InkCUDA] LoopCD: the drafter stays off (its verify paths do not run the reference visits)\n");
+        }
+        if (opts.enable_dspark && model_.man.has_dspark && !model_.ls_active && !runner_->loopcd) {
             strata::ink::df2_model_path() = mf.path;   // where DFlash 2 looks for its sidecar weights (STRATA_INK_DRAFTER=dflash2)
             dspark_ = std::make_unique<strata::ink::InkDSpark>(*runner_);
             dspark_->adapt.on = strata::ink::sm120_cfg(gpu_id_).spec_adapt && !strata::ink::rtx5090::exact_mode_on();   // fast only; the exact form keeps the static window model
@@ -914,10 +920,15 @@ public:
 
         // Allocate snapshot buffer (3.83 MB) + selected hidden gather buffers
         if (!model_.ls_active) {
-            d_sconv_snap_ = strata::ink::dalloc<float>((size_t)strata::ink::kInkVisits * 3 * strata::ink::kInkSconvCh);
+            d_sconv_snap_ = strata::ink::dalloc<float>((size_t)runner_->n_sv * 3 * strata::ink::kInkSconvCh);
         }
         d_h_sel_      = strata::ink::dalloc<float>((size_t)runner_->max_batch * strata::ink::kInkHidden);
         d_sel_idx_    = strata::ink::dalloc<int32_t>(runner_->max_batch);
+        if (runner_->loopcd) {
+            d_h_ref_sel_  = strata::ink::dalloc<float>((size_t)runner_->max_batch * strata::ink::kInkHidden);
+            d_lcd_think_  = strata::ink::dalloc<uint8_t>(runner_->max_batch);
+            lcd_think_.assign(max_slots_, {});
+        }
         slot_alloc_.assign(max_slots_, false);
         snap_active_.assign(max_slots_, false);
         snap_p0_.assign(max_slots_, 0);
@@ -963,6 +974,7 @@ public:
         if (slot >= 0 && slot < (int)slot_hists_.size()) slot_hists_[slot].clear();
         if (slot == 0) { dspark_slot_ = -1; tree_snap_ready_ = false; pld_hist_.clear(); slot0_hist_.clear(); }
         if (bspec_) bspec_->reset_slot(slot);
+        if (slot < (int)lcd_think_.size()) lcd_think_[slot].ctrl.clear();
     }
 
     // #6627: Save/restore slot's ShortConv (3.83 MB) + 40 SWA KV ring windows (<=160 MiB in host RAM) + DSpark SWA KV
@@ -1005,7 +1017,7 @@ public:
     void ls_sconv_io(int slot, float* host, bool to_host) {
         constexpr int c_off[4] = {0, strata::ink::kInkKVDim, 2 * strata::ink::kInkKVDim, 2 * strata::ink::kInkKVDim + strata::ink::kInkHidden};
         constexpr int c_len[4] = {strata::ink::kInkKVDim, strata::ink::kInkKVDim, strata::ink::kInkHidden, strata::ink::kInkHidden};
-        for (int v = 0; v < strata::ink::kInkVisits; ++v) {
+        for (int v = 0; v < runner_->n_sv; ++v) {
             cudaStream_t vs = visit_stream(v);
             for (int g = 0; g < 4; ++g) {
                 float* dev = runner_->d_sconv_pool[v] + (size_t)c_off[g] * 3 * runner_->max_slots + (size_t)slot * 3 * c_len[g];
@@ -1024,12 +1036,12 @@ public:
         ck.seq_len = seq_len;
         if (model_.ls_active) ckpt_sync();             // the stage streams finished the step before the state is read
         // 1. Copy 48-visit ShortConv state via d_sconv_snap_ -> host RAM (3.83 MB)
-        const size_t sc_elems = (size_t)strata::ink::kInkVisits * 3 * strata::ink::kInkSconvCh;
+        const size_t sc_elems = (size_t)runner_->n_sv * 3 * strata::ink::kInkSconvCh;
         ck.sconv.resize(sc_elems);
         if (model_.ls_active) {
             ls_sconv_io(slot, ck.sconv.data(), true);
         } else {
-            strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+            strata::ink::k_ink_sconv_slot_copy<<<dim3(runner_->n_sv, 4), 256, 0, runner_->st>>>(
                 runner_->d_sconv_pool_arr, d_sconv_snap_, slot, runner_->max_slots, true);
             INK_CK(cudaMemcpyAsync(ck.sconv.data(), d_sconv_snap_, sc_elems * sizeof(float), cudaMemcpyDeviceToHost, runner_->st));
         }
@@ -1041,7 +1053,7 @@ public:
         ck.swa_k.clear(); ck.swa_v.clear(); ck.swa_ksc.clear(); ck.swa_vsc.clear();
         {   // one allocation per array (the copies below are asynchronous into page-locked memory: the vectors must not move while they run)
             size_t nk = 0, nv = 0, nks = 0, nvs = 0;
-            for (int v = 0; v < strata::ink::kInkVisits; ++v) {
+            for (int v = 0; v < runner_->n_sv; ++v) {
                 const auto& kv = runner_->kv_desc[v];
                 if (!kv.is_swa) continue;
                 if (kv.kv_fmt == 0) {
@@ -1057,7 +1069,7 @@ public:
             }
             ck.swa_k.reserve(nk); ck.swa_v.reserve(nv); ck.swa_ksc.reserve(nks); ck.swa_vsc.reserve(nvs);
         }
-        for (int v = 0; v < strata::ink::kInkVisits; ++v) {
+        for (int v = 0; v < runner_->n_sv; ++v) {
             const auto& kv = runner_->kv_desc[v];
             if (!kv.is_swa) continue;
             cudaStream_t vs = visit_stream(v);
@@ -1129,6 +1141,7 @@ public:
             ck.has_dspark = true;
         }
         ckpt_sync();
+        ck.lcd_ctrl = slot < (int)lcd_think_.size() ? lcd_think_[slot].ctrl : std::vector<std::pair<int, bool>>{};
         ck.valid = true;
         return true;
     }
@@ -1141,21 +1154,22 @@ public:
         if (!ck.valid || ck.seq_len != seq_len) return false;
         snap_active_[slot] = false;
         if (slot == 0) tree_snap_ready_ = false;
+        if (slot < (int)lcd_think_.size()) lcd_think_[slot].ctrl = ck.lcd_ctrl;   // LoopCD skip-thinking: the flags of the conversation put back, not of the one the slot held
         // 1. Restore ShortConv state
-        const size_t sc_elems = (size_t)strata::ink::kInkVisits * 3 * strata::ink::kInkSconvCh;
+        const size_t sc_elems = (size_t)runner_->n_sv * 3 * strata::ink::kInkSconvCh;
         if (model_.ls_active) {
             ckpt_sync();                                // (the stage streams are idle: this request's read has not started)
             ls_sconv_io(slot, const_cast<float*>(ck.sconv.data()), false);
         } else {
             INK_CK(cudaMemcpyAsync(d_sconv_snap_, ck.sconv.data(), sc_elems * sizeof(float), cudaMemcpyHostToDevice, runner_->st));
-            strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+            strata::ink::k_ink_sconv_slot_copy<<<dim3(runner_->n_sv, 4), 256, 0, runner_->st>>>(
                 runner_->d_sconv_pool_arr, d_sconv_snap_, slot, runner_->max_slots, false);
         }
         // 2. Restore 40 SWA KV ring windows (Global KV is append-only and already intact at [0..seq_len-1]!)
         size_t ok = 0, ov = 0, oks = 0, ovs = 0;
         const int start_pos = ck.swa_start;
         const int n_pos = ck.swa_len;
-        for (int v = 0; v < strata::ink::kInkVisits; ++v) {
+        for (int v = 0; v < runner_->n_sv; ++v) {
             const auto& kv = runner_->kv_desc[v];
             if (!kv.is_swa) continue;
             cudaStream_t vs = visit_stream(v);
@@ -1256,7 +1270,7 @@ public:
     size_t kv_park_bytes(int n) const {
         size_t total = 0;
         KvPark a[4];
-        for (int v = 0; v < strata::ink::kInkVisits; ++v) {
+        for (int v = 0; v < runner_->n_sv; ++v) {   // with LoopCD on, the reference coda's global visit too
             const int na = kv_park_arrays(v, a);
             for (int i = 0; i < na; ++i) total += a[i].row * (size_t)n;
         }
@@ -1267,7 +1281,7 @@ public:
         size_t off = 0;
         cudaSetDevice(gpu_id_);
         INK_CK(cudaStreamSynchronize(runner_->st));
-        for (int v = 0; v < strata::ink::kInkVisits; ++v) {
+        for (int v = 0; v < runner_->n_sv; ++v) {
             const int na = kv_park_arrays(v, a);
             if (na == 0) continue;
             if (n > runner_->kv_desc[v].cap_pos) return false;
@@ -1306,13 +1320,13 @@ public:
         return parked;
     }
     // 0.2.25 item 1: a parked state read back from a conversation file. The layout checks beyond the file's identity string: the K/V bytes must be exactly what this engine's
-    // kv_park_io writes for that many positions, and the checkpoint arrays must have the sizes save_checkpoint gives (ShortConv for 48 visits, the same K/V formats).
+    // kv_park_io writes for that many positions, and the checkpoint arrays must have the sizes save_checkpoint gives (ShortConv for every visit that owns state: 48, or 54 with LoopCD on; the same K/V formats).
     std::unique_ptr<ParkedState> parked_from_bytes(const uint8_t* p, size_t n) override {
         if (!initialized_ || model_.ls_active || !runner_) return nullptr;
         auto cp = CudaParked::from_bytes(p, n);
         if (!cp) return nullptr;
         if (cp->ck.seq_len > eff_max_ctx_ || cp->kv.size() != kv_park_bytes(cp->ck.seq_len)) return nullptr;
-        if (cp->ck.sconv.size() != (size_t)strata::ink::kInkVisits * 3 * strata::ink::kInkSconvCh) return nullptr;
+        if (cp->ck.sconv.size() != (size_t)runner_->n_sv * 3 * strata::ink::kInkSconvCh) return nullptr;
         if (cp->ck.swa_len != cp->ck.seq_len - std::max(0, cp->ck.seq_len - strata::ink::kInkSwaWin) || cp->ck.swa_start != std::max(0, cp->ck.seq_len - strata::ink::kInkSwaWin)) return nullptr;
         return cp;
     }
@@ -1324,13 +1338,13 @@ public:
         if (*reinterpret_cast<const uint8_t*>(&one) != 1) return std::string();
         if (strata::ink::ink_elastic_1m_enabled(gpu_id_)) return std::string();
         uint64_t layout = 1469598103934665603ull;
-        for (int v = 0; v < strata::ink::kInkVisits; ++v) {
+        for (int v = 0; v < runner_->n_sv; ++v) {
             const auto& kv = runner_->kv_desc[v];
             layout = (layout ^ static_cast<uint64_t>(kv.kv_fmt * 4 + (kv.is_swa ? 1 : 0) + 2)) * 1099511628211ull;
         }
         char b[256];
         std::snprintf(b, sizeof b, "cuda;kvdtype=%d;kvbytes=%zu;layout=%016llx;visits=%d;swa=%d;dspark=%d", static_cast<int>(kv_dtype_), kv_park_bytes(1),
-                      static_cast<unsigned long long>(layout), strata::ink::kInkVisits, strata::ink::kInkSwaWin, (dspark_ && dspark_->ready && !dspark_->df2) ? 1 : 0);
+                      static_cast<unsigned long long>(layout), runner_->n_sv, strata::ink::kInkSwaWin, (dspark_ && dspark_->ready && !dspark_->df2) ? 1 : 0);
         return b;
     }
     bool unpark_slot(int slot, int seq_len, ParkedState& st) override {
@@ -1348,7 +1362,7 @@ public:
 
     void snapshot_slot(int slot) override {
         if (!initialized_ || slot < 0 || slot >= max_slots_ || model_.ls_active || !d_sconv_snap_) return;
-        strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+        strata::ink::k_ink_sconv_slot_copy<<<dim3(runner_->n_sv, 4), 256, 0, runner_->st>>>(
             runner_->d_sconv_pool_arr, d_sconv_snap_, slot, runner_->max_slots, true);
         snap_active_[slot] = true;
         snap_M_[slot] = 0;
@@ -1362,13 +1376,13 @@ public:
         if (!initialized_ || slot < 0 || slot >= max_slots_ || model_.ls_active || !d_sconv_snap_) return;
         if (snap_active_[slot]) {
             const int n_keep = std::max(0, std::min(snap_M_[slot], keep_len - snap_p0_[slot]));
-            strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+            strata::ink::k_ink_sconv_slot_copy<<<dim3(runner_->n_sv, 4), 256, 0, runner_->st>>>(
                 runner_->d_sconv_pool_arr, d_sconv_snap_, slot, runner_->max_slots, false);
             if (n_keep > 0) {
                 int32_t path[16];
                 for (int i = 0; i < n_keep; ++i) path[i] = i;
                 INK_CK(cudaMemcpyAsync(runner_->d_acc_path, path, (size_t)n_keep * 4, cudaMemcpyHostToDevice, runner_->st));
-                strata::ink::k_ink_commit_sconv_all48<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+                strata::ink::k_ink_commit_sconv_all48<<<dim3(runner_->n_sv, 4), 256, 0, runner_->st>>>(
                     runner_->d_sconv_pool_arr, runner_->d_stage_sconv, runner_->d_acc_path, n_keep, slot, runner_->max_slots, runner_->tree_cap);
             }
             snap_active_[slot] = false;
@@ -1377,11 +1391,11 @@ public:
         if (slot == 0 && tree_snap_ready_) {
             // Exact multi-branch tree rewind on early EOS / stop_tok / anti-loop!
             const int n_keep = std::max(0, std::min(tree_snap_M_, keep_len - tree_snap_p0_));
-            strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+            strata::ink::k_ink_sconv_slot_copy<<<dim3(runner_->n_sv, 4), 256, 0, runner_->st>>>(
                 runner_->d_sconv_pool_arr, d_sconv_snap_, 0, runner_->max_slots, false);
             if (n_keep > 0) {
                 INK_CK(cudaMemcpyAsync(runner_->d_acc_path, tree_snap_path_, (size_t)n_keep * 4, cudaMemcpyHostToDevice, runner_->st));
-                strata::ink::k_ink_commit_sconv_all48<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+                strata::ink::k_ink_commit_sconv_all48<<<dim3(runner_->n_sv, 4), 256, 0, runner_->st>>>(
                     runner_->d_sconv_pool_arr, runner_->d_stage_sconv, runner_->d_acc_path, n_keep, 0, runner_->max_slots, runner_->tree_cap);
             }
             tree_snap_ready_ = false;
@@ -1508,8 +1522,15 @@ public:
         // Pre-compute packed output row index for every token with want_logits[i] != 0
         std::vector<int> out_row(N, -1);
         int total_want = 0;
+        const bool lcd_skip = runner_->loopcd_skip_thinking;
+        std::vector<uint8_t> lcd_flag;   // LoopCD skip-thinking: is the output row inside a thinking block
         for (int i = 0; i < N; ++i) {
-            if (batch.want_logits[i]) out_row[i] = total_want++;
+            const bool th = lcd_skip && batch.slot_ids[i] >= 0 && batch.slot_ids[i] < (int)lcd_think_.size() &&
+                            lcd_think_[batch.slot_ids[i]].feed(batch.pos[i], batch.token_ids[i]);
+            if (batch.want_logits[i]) {
+                out_row[i] = total_want++;
+                if (lcd_skip) lcd_flag.push_back(th ? 1 : 0);
+            }
         }
 
         if (taps_out) {
@@ -1531,6 +1552,25 @@ public:
                     strata::ink::k_ink_gather_rows<<<nw, 256, 0, runner_->st>>>(runner_->d_h_norm, d_sel_idx_, d_h_sel_, nw);
                     h_src = d_h_sel_;
                 }
+            }
+            // LoopCD: tell the head which reference rows and thinking flags belong to the selected rows (for the head calls of this selection only)
+            struct LcdBind { strata::ink::InkCudaRunner& r; ~LcdBind() { r.lcd_rows = 0; } } lcd_bind{*runner_};
+            if (runner_->loopcd) {
+                if (h_src == d_h_sel_) {
+                    strata::ink::k_ink_gather_rows<<<nw, 256, 0, runner_->st>>>(runner_->d_h_ref, d_sel_idx_, d_h_ref_sel_, nw);
+                    runner_->lcd_ref = d_h_ref_sel_;
+                } else {
+                    runner_->lcd_ref = runner_->d_h_ref + (h_src - runner_->d_h_norm);
+                }
+                runner_->lcd_think = nullptr;
+                if (lcd_skip) {
+                    std::vector<uint8_t> fl(nw);
+                    for (int k = 0; k < nw; ++k) fl[k] = lcd_flag[dst_rows[k]];
+                    INK_CK(cudaMemcpyAsync(d_lcd_think_, fl.data(), (size_t)nw, cudaMemcpyHostToDevice, runner_->st));
+                    runner_->lcd_think = d_lcd_think_;
+                }
+                runner_->lcd_src = h_src;
+                runner_->lcd_rows = nw;
             }
             const bool hp = runner_->prof_enabled;
             auto hnow = [] { return std::chrono::steady_clock::now(); };
@@ -1785,9 +1825,9 @@ public:
                     int32_t path[16];
                     for (int k = 0; k < M; ++k) path[k] = k;
                     INK_CK(cudaMemcpyAsync(runner_->d_acc_path, path, (size_t)M * 4, cudaMemcpyHostToDevice, runner_->st));
-                    strata::ink::k_ink_commit_sconv_all48<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+                    strata::ink::k_ink_commit_sconv_all48<<<dim3(runner_->n_sv, 4), 256, 0, runner_->st>>>(
                         runner_->d_sconv_pool_arr, runner_->d_stage_sconv, runner_->d_acc_path, M, slot, runner_->max_slots, runner_->tree_cap);
-                    strata::ink::k_ink_commit_kv_all48<<<dim3(strata::ink::kInkVisits, strata::ink::kInkKVHeads), 128, 0, runner_->st>>>(
+                    strata::ink::k_ink_commit_kv_all48<<<dim3(runner_->n_sv, strata::ink::kInkKVHeads), 128, 0, runner_->st>>>(
                         runner_->d_kv_desc_arr, runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, p0, M, slot, runner_->tree_cap);
                     runner_->elastic_kv.commit_tier2_tree(
                         runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, p0, M, slot, runner_->tree_cap, runner_->st);
@@ -2101,7 +2141,7 @@ public:
             }
 
             // Snapshot ShortConv ONLY when tr.M >= 2 (mid-tree EOS rollback cannot occur at M == 1)
-            strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+            strata::ink::k_ink_sconv_slot_copy<<<dim3(runner_->n_sv, 4), 256, 0, runner_->st>>>(
                 runner_->d_sconv_pool_arr, d_sconv_snap_, 0, runner_->max_slots, true);
 
             runner_->forward_tree_verify(tr, anchor_pos, 0, true);
@@ -2137,9 +2177,9 @@ public:
 
             // Commit accepted path + direct DFlash 2 gather from runner_->d_taps via path[] (saves 4 k_ink_compact_taps launches!)
             INK_CK(cudaMemcpyAsync(runner_->d_acc_path, path, (size_t)n_emit * 4, cudaMemcpyHostToDevice, runner_->st));
-            strata::ink::k_ink_commit_sconv_all48<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+            strata::ink::k_ink_commit_sconv_all48<<<dim3(runner_->n_sv, 4), 256, 0, runner_->st>>>(
                 runner_->d_sconv_pool_arr, runner_->d_stage_sconv, runner_->d_acc_path, n_emit, 0, runner_->max_slots, runner_->tree_cap);
-            strata::ink::k_ink_commit_kv_all48<<<dim3(strata::ink::kInkVisits, strata::ink::kInkKVHeads), 128, 0, runner_->st>>>(
+            strata::ink::k_ink_commit_kv_all48<<<dim3(runner_->n_sv, strata::ink::kInkKVHeads), 128, 0, runner_->st>>>(
                 runner_->d_kv_desc_arr, runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, 0, runner_->tree_cap);
             runner_->elastic_kv.commit_tier2_tree(
                 runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, 0, runner_->tree_cap, runner_->st);
@@ -2193,7 +2233,7 @@ public:
         }
 
         // 1. Snapshot slot-0 ShortConv pre-verify state (2.5 us) for exact mid-tree EOS rollback if needed!
-        strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+        strata::ink::k_ink_sconv_slot_copy<<<dim3(runner_->n_sv, 4), 256, 0, runner_->st>>>(
             runner_->d_sconv_pool_arr, d_sconv_snap_, 0, runner_->max_slots, true);
 
         // 2. Build the verify tree. The card table picks the builder: the 5090-family one (Root-PLD-First spine, leaf graft, 2-block chain)
@@ -2508,9 +2548,9 @@ public:
 
         // 5. Commit ONLY the accepted tree path across all 48 visits (2 launches) + compact & ingest DSpark taps!
         INK_CK(cudaMemcpyAsync(runner_->d_acc_path, path, (size_t)n_emit * 4, cudaMemcpyHostToDevice, runner_->st));
-        strata::ink::k_ink_commit_sconv_all48<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+        strata::ink::k_ink_commit_sconv_all48<<<dim3(runner_->n_sv, 4), 256, 0, runner_->st>>>(
             runner_->d_sconv_pool_arr, runner_->d_stage_sconv, runner_->d_acc_path, n_emit, 0, runner_->max_slots, runner_->tree_cap);
-        strata::ink::k_ink_commit_kv_all48<<<dim3(strata::ink::kInkVisits, strata::ink::kInkKVHeads), 128, 0, runner_->st>>>(
+        strata::ink::k_ink_commit_kv_all48<<<dim3(runner_->n_sv, strata::ink::kInkKVHeads), 128, 0, runner_->st>>>(
             runner_->d_kv_desc_arr, runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, 0, runner_->tree_cap);
         runner_->elastic_kv.commit_tier2_tree(
             runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, 0, runner_->tree_cap, runner_->st);
@@ -2898,6 +2938,31 @@ public:
                 return false;
             }
         }
+        if (strata::ink::ink_loopcd_wanted()) {   // LoopCD (ink_loopcd.cuh), with the flag set: the guide kernel against the host arithmetic, without flags and in the skip-thinking form (row 1 is a thinking row)
+            constexpr int R = 3, V = 5000, n_ord = 4990;
+            std::vector<float> f((size_t)R * V), r((size_t)R * V), got((size_t)R * V);
+            uint32_t x = 20261203u;
+            auto rnd = [&x] { x = x * 1664525u + 1013904223u; return (float)(x >> 8) * (1.0f / 16777216.0f); };
+            for (size_t i = 0; i < f.size(); ++i) { f[i] = 30.0f * std::tanh((rnd() * 24.0f - 12.0f) / 30.0f); r[i] = 30.0f * std::tanh((rnd() * 24.0f - 12.0f) / 30.0f); }
+            f[7] = f[4242] = 14.0f;              // row 0: two equal leaders, the margin is zero and the strength is the largest
+            f[(size_t)2 * V + 99] = 28.0f;       // row 2: one clear leader, the strength is close to zero
+            const uint8_t flags[R] = {0, 1, 0};
+            float *d_f = strata::ink::dalloc<float>(f.size()), *d_r = strata::ink::dalloc<float>(r.size());
+            uint8_t* d_fl = strata::ink::dalloc<uint8_t>(R);
+            INK_CK(cudaMemcpy(d_r, r.data(), r.size() * 4, cudaMemcpyHostToDevice));
+            INK_CK(cudaMemcpy(d_fl, flags, R, cudaMemcpyHostToDevice));
+            bool ok = true;
+            for (int skip = 0; skip < 2 && ok; ++skip) {
+                INK_CK(cudaMemcpy(d_f, f.data(), f.size() * 4, cudaMemcpyHostToDevice));
+                strata::ink::k_ink_loopcd_guide<<<R, 1024>>>(d_f, d_r, skip ? d_fl : nullptr, V, n_ord);
+                INK_CK(cudaMemcpy(got.data(), d_f, got.size() * 4, cudaMemcpyDeviceToHost));
+                std::vector<float> want = f;
+                for (int row = 0; row < R; ++row) strata::ink::ink_loopcd_guide_host(want.data() + (size_t)row * V, r.data() + (size_t)row * V, V, n_ord, skip ? (int)flags[row] : -1);
+                for (size_t i = 0; i < got.size() && ok; ++i) ok = std::fabs(got[i] - want[i]) <= 2e-4f;
+            }
+            INK_CK(cudaFree(d_f)); INK_CK(cudaFree(d_r)); INK_CK(cudaFree(d_fl));
+            if (!ok) { err = "CUDA LoopCD guide selfcheck mismatch"; return false; }
+        }
         return true;
     }
 
@@ -2917,6 +2982,8 @@ private:
         if (d_sconv_snap_) { cudaFree(d_sconv_snap_); d_sconv_snap_ = nullptr; }
         if (d_test_steal_) { cudaFree(d_test_steal_); d_test_steal_ = nullptr; }
         if (d_h_sel_)      { cudaFree(d_h_sel_); d_h_sel_ = nullptr; }
+        if (d_h_ref_sel_)  { cudaFree(d_h_ref_sel_); d_h_ref_sel_ = nullptr; }
+        if (d_lcd_think_)  { cudaFree(d_lcd_think_); d_lcd_think_ = nullptr; }
         if (d_sel_idx_)    { cudaFree(d_sel_idx_); d_sel_idx_ = nullptr; }
         if (h_logits_pin_) { cudaFreeHost(h_logits_pin_); h_logits_pin_ = nullptr; h_logits_cap_ = 0; }
         topk_.free_all();
@@ -2936,6 +3003,7 @@ private:
         strata::ink::PinnedVec<uint8_t> swa_k, swa_v, swa_ksc, swa_vsc;
         strata::ink::PinnedVec<uint8_t> dspark_k, dspark_v;
         strata::ink::PinnedVec<float> dspark_frnn;
+        std::vector<std::pair<int, bool>> lcd_ctrl;   // LoopCD skip-thinking: the slot's control tokens up to the checkpoint (in memory only, a conversation file does not carry them)
     };
     // #7620: a parked conversation: the slot's prompt-end checkpoint and the global K/V up to it (kv_park_io's layout)
     struct CudaParked final : ParkedState {
@@ -3024,6 +3092,10 @@ private:
     void* d_test_steal_ = nullptr;   // STRATA_INK_TEST_STEAL_MIB test hook
     float* d_h_sel_ = nullptr;
     int32_t* d_sel_idx_ = nullptr;
+    // opt-in LoopCD (ink_loopcd.cuh): the reference rows of a gathered selection, the rows' thinking flags, each slot's control tokens
+    float* d_h_ref_sel_ = nullptr;
+    uint8_t* d_lcd_think_ = nullptr;
+    std::vector<strata::ink::InkLoopcdThinking> lcd_think_;
     float* h_logits_pin_ = nullptr;
     strata::ink::InkTopkScratch topk_;   // candidate rows (ink_topk.cuh)
     int h_logits_cap_ = 0;

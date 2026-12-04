@@ -23,6 +23,7 @@
 #include "ink_rtx5090_bspec_kernels.cuh"
 #include "ink_pdl_kernels.cuh"   // PERF-STEP: programmatic dependent launch of the decode graphs
 #include "ink_head_screen.cuh"   // PERF-STEP: INT8-screened exact top-128 of the head (STRATA_INK_HEAD_SCREEN)
+#include "ink_loopcd.cuh"        // opt-in STRATA_INK_LOOPCD: the one-pass reference visits and the guided head
 
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/core/ink_cold_lane.hpp"
@@ -468,7 +469,7 @@ struct InkCudaModel {
             if (do_compact_vram && plan_slots_pre == 1 && !hybrid_going) {   // COMPACT_HYBRID has no all-VRAM end state: the hybrid loader keeps its own reserve (the estimate would refuse every 8 / 12 GB card)
                 const size_t per_visit = (size_t)kInkKVDim * 2u + (size_t)(2 * kInkKVHeads * 4);   // the FP8 K/V of COMPACT (InkCudaRunner::kv_bytes_per_visit_pos)
                 int n_swa = 0, n_glob = 0;
-                for (int v = 0; v < kInkVisits; ++v) {
+                for (int v = 0; v < ink_loopcd_plan_visits(); ++v) {
                     if (man.c.is_swa[ink_visit_phys(v)]) ++n_swa; else ++n_glob;
                 }
                 const int mb = 256;   // the compact prefill chunk (max_batch)
@@ -2966,7 +2967,7 @@ struct InkCudaRunner {
     bool kv_vmm = false;
     bool ce_kv_vmm = false;       // COMPACT elastic pool: the global K/V is in virtual memory beside the slab (the slab keeps the SWA rings and ShortConv state), grows by taking chunks from the coldest experts
     struct KvVmmBuf { strata::core::VmmRange r; size_t bpp = 0; };
-    KvVmmBuf kv_vmm_buf[kInkVisits][4];   // per visit: K, V, K scales, V scales (FP16: only K and V)
+    KvVmmBuf kv_vmm_buf[kInkStateVisits][4];   // per visit: K, V, K scales, V scales (FP16: only K and V)
     int kv_dev_ctx = 0;           // Global KV positions resident in VRAM
     int kv_host_ctx = 0;          // Global KV positions offloaded to mapped pinned host RAM
     int kv_offload_mode = 0;      // 0 = auto, 1 = on (100% host global KV), -1 = off (VRAM-only)
@@ -2974,17 +2975,29 @@ struct InkCudaRunner {
     int swa_ring = 1024 + 512;
     int tree_cap = 16;
     int max_passes_override = 0;  // 0 = full 3 passes (48 visits); 1 or 2 = early-pass exit probe!
+    // opt-in LoopCD (ink_loopcd.cuh). On: n_sv = kInkStateVisits, the visits kInkVisits.. are the reference coda and every head row is guided by its reference row
+    bool loopcd = false, loopcd_skip_thinking = false;
+    int n_sv = kInkVisits;            // visits that own K/V and ShortConv state
+    bool lcd_in_ref = false;          // emit_48_visits is in the reference visits
+    float *d_h_ref = nullptr;         // [max_batch, 2304] final-norm hidden of the reference (the rows of d_h_norm)
+    float *d_fp_cur = nullptr, *d_fp_blocks[8] = {};   // cur and the block bank as the first core pass left them
+    float *d_logits_ref = nullptr;    // [logits_cap, 200058]
+    // the rows the backend is about to read: the head rows start at lcd_src, their reference rows at lcd_ref, their thinking flags at lcd_think
+    // (nullptr: none, every token is guided). Unset (lcd_rows = 0): head rows are rows of d_h_norm and their reference is the same row of d_h_ref.
+    const float *lcd_src = nullptr, *lcd_ref = nullptr;
+    const uint8_t* lcd_think = nullptr;
+    int lcd_rows = 0;
     InkKvDtype kv_dtype = InkKvDtype::FP16;
 
     // KV Cache (48 visits: 40 SWA in VRAM, 8 Global split across VRAM + zero-copy mapped pinned host RAM!)
-    InkKvVisitDesc kv_desc[kInkVisits]{};
-    void* host_kv_raw_k[kInkVisits]   = {};
-    void* host_kv_raw_v[kInkVisits]   = {};
-    void* host_kv_raw_ksc[kInkVisits] = {};
-    void* host_kv_raw_vsc[kInkVisits] = {};
+    InkKvVisitDesc kv_desc[kInkStateVisits]{};
+    void* host_kv_raw_k[kInkStateVisits]   = {};
+    void* host_kv_raw_v[kInkStateVisits]   = {};
+    void* host_kv_raw_ksc[kInkStateVisits] = {};
+    void* host_kv_raw_vsc[kInkStateVisits] = {};
     // ShortConv state pool: [48 visits] x 4 states (k [1024], v [1024], attn [2304], mlp [2304]) -> 1 contiguous buffer!
     // Layout: visit -> [max_slots, 3, 6656] F32 (or 256 MB for 64 slots)
-    float* d_sconv_pool[kInkVisits] = {};
+    float* d_sconv_pool[kInkStateVisits] = {};
 
     // Activation workspaces
     float *d_cur = nullptr, *d_res = nullptr, *d_prelude = nullptr;
@@ -3008,7 +3021,7 @@ struct InkCudaRunner {
     unsigned long long* d_dbg_hash = nullptr;
     static constexpr int kDbgSlots = 212;
     void dbg_hash(int slot, const float* ptr, int rows, int dim) {
-        if (!dbg_hash_on || rows > 16 || rows < 1) return;
+        if (!dbg_hash_on || rows > 16 || rows < 1 || lcd_in_ref) return;
         k_ink_dbg_hash_rows<<<rows, 256, 0, st>>>(ptr, dim, d_dbg_hash, slot, kDbgSlots);
     }
     void dbg_hash_print(const char* tag, int M, const int32_t* pos, const int32_t* dep, const int32_t* tok, const int32_t* par, int anchor) {
@@ -3069,10 +3082,10 @@ struct InkCudaRunner {
     void    *d_cublas_ws = nullptr;
     InkC64KvPrefetch c64_kv_pf;
     bool     mc_kv_pf_active = false;
-    bool     swa_pinned[kInkVisits] = {};
+    bool     swa_pinned[kInkStateVisits] = {};
     int      n_swa_pinned = 0;
-    int      mc_pf_slot[kInkVisits] = {};
-    int      mc_pf_next[kInkVisits] = {};
+    int      mc_pf_slot[kInkStateVisits] = {};
+    int      mc_pf_next[kInkStateVisits] = {};
 
     // Step metadata in device memory (CUDA-Graph capturable!) + 64-slot pinned host ring (zero async H2D overwrite!)
     int32_t *d_tok_ids = nullptr;     // [max_batch]
@@ -3369,6 +3382,15 @@ struct InkCudaRunner {
         cur_moe_ws = &moe_ws;
 
         INK_CK(cudaSetDevice(m.primary_gpu));
+        loopcd = ink_loopcd_wanted();
+        if (loopcd && (m.ls_active || m.ep2_active || ink_elastic_1m_enabled(m.primary_gpu) || (ink_rtx5060ti_cfg(m.primary_gpu).compact_vram && max_slots >= 16) ||
+                       m.man.c.num_passes < 2 || m.man.c.core_end >= m.man.c.n_phys)) {
+            std::fprintf(stderr, "[InkCUDA] STRATA_INK_LOOPCD ignored: it needs a looped model on one card, without the elastic 1M K/V and without the SWA ring in host memory\n");
+            loopcd = false;
+        }
+        loopcd_skip_thinking = loopcd && ink_loopcd_skip_thinking_wanted();
+        n_sv = loopcd ? kInkStateVisits : kInkVisits;
+        if (loopcd) std::fprintf(stderr, "[InkCUDA] LoopCD on (STRATA_INK_LOOPCD): %d reference visits per token with their own K/V%s\n", kInkRefVisits, loopcd_skip_thinking ? ", thinking blocks and control tokens left as they are" : "");
         (void)ink_verify_shared_cfg();   // STRATA_INK_VERIFY_SHARED_KV: read the switch and run its start-up check here, outside any graph capture
         {
             const char* hv = std::getenv("STRATA_INK_HASH");
@@ -3410,7 +3432,7 @@ struct InkCudaRunner {
             }
             const size_t per_visit_pos = kv_bytes_per_visit_pos(kv_dtype);
             int n_swa_g0 = 0, n_glob_g0 = 0;
-            for (int v = 0; v < kInkVisits; ++v) {
+            for (int v = 0; v < n_sv; ++v) {
                 const int ip = ink_visit_phys(v);
                 if (!m.ls_active || m.layer_owner[ip] == 0) {
                     if (m.man.c.is_swa[ip]) ++n_swa_g0; else ++n_glob_g0;
@@ -3470,7 +3492,9 @@ struct InkCudaRunner {
             // Check mapped host RAM budget for Host KV Offloading (8 global visits total!)
             const uint64_t host_avail = ink_ram_available_bytes();
             const uint64_t host_os_res = 2ull << 30;
-            const size_t per_pos_all_glob = (size_t)8 * max_slots * per_visit_pos;
+            int n_ref_glob = 0;   // LoopCD: the global visits of the reference coda
+            for (int v = kInkVisits; v < n_sv; ++v) if (!m.man.c.is_swa[ink_visit_phys(v)]) ++n_ref_glob;
+            const size_t per_pos_all_glob = (size_t)(8 + n_ref_glob) * max_slots * per_visit_pos;
             const int host_fit_ctx = (host_avail > host_os_res)
                 ? (int)std::min<size_t>((size_t)max_ctx, ((size_t)(host_avail - host_os_res) / std::max<size_t>(1, per_pos_all_glob)) & ~(size_t)63)
                 : max_ctx;
@@ -3582,7 +3606,7 @@ struct InkCudaRunner {
             return o;
         };
         if (use_slab) {
-            for (int v = 0; v < kInkVisits; ++v) {
+            for (int v = 0; v < n_sv; ++v) {
                 const int ip = ink_visit_phys(v);
                 const bool swa = m.man.c.is_swa[ip] != 0;
                 const int dcap = swa ? swa_ring : kv_dev_ctx;
@@ -3612,7 +3636,7 @@ struct InkCudaRunner {
             const size_t o = kv_bump(bytes);
             return d_kv_slab + o;
         };
-        for (int v = 0; v < kInkVisits; ++v) {
+        for (int v = 0; v < n_sv; ++v) {
             const int ip = ink_visit_phys(v);
             const int dev = m.ls_active ? m.stage_gpu[m.layer_owner[ip]] : m.primary_gpu;
             INK_CK(cudaSetDevice(dev));
@@ -3771,6 +3795,11 @@ struct InkCudaRunner {
             al(d_moe_raw, MB * kInkHidden);
             al(d_moe_conv, MB * kInkHidden);
             al(d_h_norm, MB * kInkHidden);
+            if (loopcd) {
+                al(d_h_ref, MB * kInkHidden);
+                al(d_fp_cur, MB * kInkHidden);
+                for (int i = 0; i < (m.man.c.core_end + m.man.c.block_size - 1) / m.man.c.block_size; ++i) al(d_fp_blocks[i], MB * kInkHidden);   // the blocks started before the core ends
+            }
             for (int i = 0; i < 4; ++i) {
                 al(d_taps[i], MB * kInkHidden);
                 al(d_taps_compact[i], (size_t)tree_cap * kInkHidden);
@@ -3783,12 +3812,12 @@ struct InkCudaRunner {
             al(d_attn_pl, sp_cap * kInkHeads);
             al(d_attn_po, sp_cap * kInkHeads * kInkHeadDim);
             if (!(use_slab && max_slots >= 16)) {
-                al(d_stage_k, (size_t)kInkVisits * tree_cap * kInkKVDim);
-                al(d_stage_v, (size_t)kInkVisits * tree_cap * kInkKVDim);
-                al(d_stage_sconv, (size_t)kInkVisits * tree_cap * kInkSconvCh);
+                al(d_stage_k, (size_t)n_sv * tree_cap * kInkKVDim);
+                al(d_stage_v, (size_t)n_sv * tree_cap * kInkKVDim);
+                al(d_stage_sconv, (size_t)n_sv * tree_cap * kInkSconvCh);
             }
-            al(d_kv_desc_arr, kInkVisits);
-            al(d_sconv_pool_arr, kInkVisits);
+            al(d_kv_desc_arr, kInkStateVisits);
+            al(d_sconv_pool_arr, kInkStateVisits);
             al(d_acc_path, kInkMaxTree);
             al(d_x_bf16, x_bf16_elems);
             al(d_w_scratch, w_scr_elems);
@@ -4063,14 +4092,14 @@ struct InkCudaRunner {
     }
     bool kv_vmm_map_all(int upto_pos) {
         cudaSetDevice(m.primary_gpu);
-        for (int v = 0; v < kInkVisits; ++v) {
+        for (int v = 0; v < n_sv; ++v) {
             if (kv_desc[v].is_swa) continue;
             if (!kv_vmm_map(v, upto_pos)) return false;
         }
         return true;
     }
     void kv_vmm_publish(int cap) {                   // the new capacity into the descriptors the kernels read; the pointers did not move
-        for (int v = 0; v < kInkVisits; ++v) {
+        for (int v = 0; v < n_sv; ++v) {
             if (kv_desc[v].is_swa) continue;
             kv_desc[v].cap_pos = cap;
             kv_desc[v].dev_cap = cap;
@@ -4094,7 +4123,7 @@ struct InkCudaRunner {
         const uint64_t g = strata::core::vmm_granularity();
         int64_t missing = 0;
         if (g == 0) return 0;
-        for (int v = 0; v < kInkVisits; ++v) {
+        for (int v = 0; v < n_sv; ++v) {   // with LoopCD on, the reference coda's global visit too
             if (kv_desc[v].is_swa) continue;
             for (int b = 0; b < kv_vmm_nbuf(); ++b) {
                 const int64_t want_c = (int64_t)(((uint64_t)pos * kv_vmm_buf[v][b].bpp + g - 1) / g);
@@ -4200,7 +4229,7 @@ struct InkCudaRunner {
         cudaSetDevice(m.primary_gpu);
         cudaDeviceSynchronize();
         int64_t returned = 0;
-        for (int v = 0; v < kInkVisits; ++v) {
+        for (int v = 0; v < n_sv; ++v) {
             if (kv_desc[v].is_swa) continue;
             for (int b = 0; b < kv_vmm_nbuf(); ++b) {
                 const int64_t keep_c = (int64_t)(((uint64_t)target * kv_vmm_buf[v][b].bpp + g - 1) / g);
@@ -4246,7 +4275,7 @@ struct InkCudaRunner {
                                 cudaStreamSynchronize(st);
                             }
                             bool all_ok = true;
-                            for (int v = 0; v < kInkVisits && all_ok; ++v) {
+                            for (int v = 0; v < n_sv && all_ok; ++v) {
                                 if (kv_desc[v].is_swa) continue;
                                 const int ip = ink_visit_phys(v);
                                 const int dev = m.ls_active ? m.stage_gpu[m.layer_owner[ip]] : m.primary_gpu;
@@ -4266,7 +4295,7 @@ struct InkCudaRunner {
                             }
                             cudaSetDevice(m.primary_gpu);
                             if (all_ok) {
-                                for (int v = 0; v < kInkVisits; ++v) {
+                                for (int v = 0; v < n_sv; ++v) {
                                     if (kv_desc[v].is_swa) continue;
                                     kv_desc[v].dev_cap  = kv_dev_ctx;
                                     kv_desc[v].host_cap = hcap;
@@ -4280,7 +4309,7 @@ struct InkCudaRunner {
                                              kv_dev_ctx, kv_host_ctx, kv_alloc_ctx);
                                 return true;
                             }
-                            for (int v = 0; v < kInkVisits; ++v) if (!kv_desc[v].is_swa) free_host_kv_visit(v);
+                            for (int v = 0; v < n_sv; ++v) if (!kv_desc[v].is_swa) free_host_kv_visit(v);
                         }
                       }
                     }
@@ -4299,7 +4328,7 @@ struct InkCudaRunner {
         const size_t per_pos = kv_bytes_per_visit_pos(kv_dtype);
         for (int s = 0; s < (m.ls_active ? m.n_stages : 1); ++s) {
             int n_glob_s = 0;
-            for (int v = 0; v < kInkVisits; ++v) {
+            for (int v = 0; v < n_sv; ++v) {
                 const int ip = ink_visit_phys(v);
                 if (!m.man.c.is_swa[ip] && (!m.ls_active || m.layer_owner[ip] == s)) ++n_glob_s;
             }
@@ -4334,7 +4363,7 @@ struct InkCudaRunner {
             cudaStreamSynchronize(st);
         }
 
-        for (int v = 0; v < kInkVisits; ++v) {
+        for (int v = 0; v < n_sv; ++v) {
             if (kv_desc[v].is_swa) continue;
             const int ip = ink_visit_phys(v);
             const int s  = m.ls_active ? m.layer_owner[ip] : 0;
@@ -4420,7 +4449,7 @@ struct InkCudaRunner {
         }
         constexpr int c_off[4] = {0, kInkKVDim, 2 * kInkKVDim, 2 * kInkKVDim + kInkHidden};
         constexpr int c_len[4] = {kInkKVDim, kInkKVDim, kInkHidden, kInkHidden};
-        for (int v = 0; v < kInkVisits; ++v) {
+        for (int v = 0; v < n_sv; ++v) {
             const int ip = ink_visit_phys(v);
             const int s = m.ls_active ? m.layer_owner[ip] : 0;
             if (m.ls_active) cudaSetDevice(m.stage_gpu[s]);
@@ -4439,6 +4468,10 @@ struct InkCudaRunner {
         if (d_logits) INK_CK(cudaFree(d_logits));
         logits_cap = M;
         d_logits = dalloc<float>((size_t)logits_cap * m.man.c.vocab_unpadded);
+        if (loopcd) {
+            if (d_logits_ref) INK_CK(cudaFree(d_logits_ref));
+            d_logits_ref = dalloc<float>((size_t)logits_cap * m.man.c.vocab_unpadded);
+        }
     }
 
     // ---- High-Speed Rank-64 Loop Controller + RMSNorm Dispatcher (100x faster than single-CTA!) ----
@@ -5117,7 +5150,7 @@ struct InkCudaRunner {
         const bool has_msg = (bank_stp != nullptr);
         const bool exact_x = (mode == 2);
         const size_t n_hid = (size_t)M * kInkHidden;
-        ink_tail_cur_visit() = visit;   // the opt-in tail skip (ink_tail_skip.cuh) reads the visit number at launch time
+        ink_tail_cur_visit() = visit < kInkVisits ? visit : visit - kInkRefVisits;   // the opt-in tail skip (ink_tail_skip.cuh) reads the visit number at launch time; a LoopCD reference visit counts as the coda visit it repeats
 
         // 1. Attention-Residual Depth Mix (+ Fused Looped Pre-Attn Msg + CatRMS -> eliminates 48+72 launches!)
         prof_mark_start();
@@ -6464,6 +6497,7 @@ struct InkCudaRunner {
         for (int b = 0; b < n_pre_blk; ++b) {
             INK_CK(cudaMemcpyAsync(d_prelude_blocks[b], block_ptrs[b], blk_bytes, cudaMemcpyDeviceToDevice, st));
         }
+        int n_fp_blocks = 0;
 
         // 2. Looped Core: physical layers 6..17 x 3 passes (visits 6..41)
         const int n_passes = (max_passes_override > 0 && max_passes_override < m.man.c.num_passes)
@@ -6505,6 +6539,13 @@ struct InkCudaRunner {
                 run_visit(visit, ip, (pass > 0) ? &bst : nullptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, pf_bf16_res);
                 ++visit;
             }
+            if (loopcd && pass == 0) {   // LoopCD: the reference coda (below) starts from what the first pass left
+                INK_CK(cudaMemcpyAsync(d_fp_cur, d_cur, n_hid * 4, cudaMemcpyDeviceToDevice, st));
+                n_fp_blocks = n_blocks;
+                for (int b = 0; b < n_blocks; ++b) {
+                    INK_CK(cudaMemcpyAsync(d_fp_blocks[b], block_ptrs[b], blk_bytes, cudaMemcpyDeviceToDevice, st));
+                }
+            }
         }
 
         // 3. Coda: physical layers 18..23 (visits 42..47)
@@ -6522,7 +6563,7 @@ struct InkCudaRunner {
         if (m.ls_active && cur_stage != 0) {
             switch_stage_handoff(0, M, mode, n_blocks, block_ptrs, nullptr, 0);
         }
-        {
+        auto readout = [&](float* d_out) {
             DepthStatePtrs stp{};
             for (int b = 0; b < n_blocks; ++b) stp.p[b] = block_ptrs[b];
             stp.p[n_blocks] = d_cur;
@@ -6533,9 +6574,28 @@ struct InkCudaRunner {
             } else {
                 k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, M, kInkHidden);
             }
-            k_ink_rms_norm<<<M, 256, 0, st>>>(d_moe_in, (const float*)m.trunk_ptr("model.llm.norm.weight"), d_h_norm, nullptr, M, kInkHidden);
-            if (want_taps) INK_CK(cudaMemcpyAsync(d_taps[3], d_h_norm, n_hid * 4, cudaMemcpyDeviceToDevice, st));
-            dbg_hash(192, d_h_norm, M, kInkHidden);
+            k_ink_rms_norm<<<M, 256, 0, st>>>(d_moe_in, (const float*)m.trunk_ptr("model.llm.norm.weight"), d_out, nullptr, M, kInkHidden);
+        };
+        readout(d_h_norm);
+        if (want_taps) INK_CK(cudaMemcpyAsync(d_taps[3], d_h_norm, n_hid * 4, cudaMemcpyDeviceToDevice, st));
+        dbg_hash(192, d_h_norm, M, kInkHidden);
+
+        // LoopCD reference (opt-in): the coda once more on the first pass's state, into the K/V and ShortConv state of the visits kInkVisits.., read out to d_h_ref
+        if (loopcd) {
+            lcd_in_ref = true;
+            INK_CK(cudaMemcpyAsync(d_cur, d_fp_cur, n_hid * 4, cudaMemcpyDeviceToDevice, st));
+            n_blocks = n_fp_blocks;
+            for (int b = 0; b < n_blocks; ++b) {
+                INK_CK(cudaMemcpyAsync(d_blocks[b], d_fp_blocks[b], blk_bytes, cudaMemcpyDeviceToDevice, st));
+                block_ptrs[b] = d_blocks[b];
+            }
+            visit = kInkVisits;
+            for (int ip = m.man.c.core_end; ip < m.man.c.n_phys; ++ip) {
+                run_visit(visit, ip, nullptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, pf_bf16_res);
+                ++visit;
+            }
+            readout(d_h_ref);
+            lcd_in_ref = false;
         }
     }
 
@@ -6548,7 +6608,7 @@ struct InkCudaRunner {
     }
 
     bool can_layer_major_prefill() const noexcept {
-        if (!ink_rtx5060ti_cfg(m.primary_gpu).prefill_lm || !sm120::available()) return false;
+        if (!ink_rtx5060ti_cfg(m.primary_gpu).prefill_lm || !sm120::available() || loopcd) return false;
         if (m.ls_active || m.ep2_active || !m.hybrid.active || m.hybrid.ssd_only || m.hybrid.tier_on) return false;
         if (max_passes_override != 0 || m.n_host_experts == 0) return false;
         if (m.elastic_compact) return false;   // the elastic pool takes experts from the middle of layers, not whole coda layers: this path streams whole layers only
@@ -6662,7 +6722,7 @@ struct InkCudaRunner {
     }
 
     bool can_allvram_macro_prefill() const noexcept {
-        if (!ink_rtx5060ti_cfg(m.primary_gpu).prefill_lm || !sm120::available()) return false;
+        if (!ink_rtx5060ti_cfg(m.primary_gpu).prefill_lm || !sm120::available() || loopcd) return false;
         if (!m.all_sf4_vram || m.ls_active || m.ep2_active || max_passes_override != 0 || (m.n_host_experts != 0 && !macro_host_pass_ok())) return false;
         return (d_pf_slab != nullptr && d_pf_slab_bytes >= (72ull << 20));
     }
@@ -7576,7 +7636,7 @@ struct InkCudaRunner {
             return;
         }
         // Opt-in RTX 5060 Ti 42/43-Visit Prefix+Core CUDA Graph even when Coda layers live in Host RAM!
-        if (ink_rtx5060ti_cfg(m.primary_gpu).core_graph && use_cuda_graph && !m.ls_active && max_passes_override == 0 &&
+        if (ink_rtx5060ti_cfg(m.primary_gpu).core_graph && use_cuda_graph && !m.ls_active && max_passes_override == 0 && !loopcd &&
             slot0 == 0 && M <= tree_cap && m.n_host_experts > 0 && !m.hybrid.tier_on && !elastic_kv.needs_eager_for_pos(cur_max_pos)) {
             const int fhc = first_host_coda_layer();
             if (fhc >= m.man.c.core_end && fhc < m.man.c.n_phys) {
@@ -7816,6 +7876,7 @@ struct InkCudaRunner {
     // ---- Unembed + Softcap(30.0) + Argmax ----
     // Fast exact 2-stage screened argmax (0.14 ms on RTX 5090, 100.000% mathematically bit-exact up to M <= 32!)
     void head_argmax_exact(int M, int32_t* h_out_ids) {
+        if (loopcd) { head_argmax_exact_batch(M, h_out_ids); return; }   // the guided rows have no screened form
         prof_mark_start();
         const auto& ui = m.tinfo("model.llm.unembed.weight");
         // Opt-in RTX 5090 fast exact FMT_Q8ROW argmax (SQ-20 unembed is in-place Q8_ROW -> 0 extra VRAM, 0.28 ms!)
@@ -7943,8 +8004,8 @@ struct InkCudaRunner {
     // Opt-in Batched Exact Screened Argmax for M up to max_batch (e.g. C64 x 8 = 512 rows, ZERO 400 MiB d_logits!)
     void head_argmax_exact_batch(int M, int32_t* h_out_ids) {
         const auto& ui = m.tinfo("model.llm.unembed.weight");
-        if (ui.fmt == FMT_Q8ROW && head_argmax_q8row_tc(M, h_out_ids)) return;
-        if (m.unembed_screen.ready && (ui.fmt == FMT_BF16 || ui.fmt == FMT_S6_K) && M <= max_batch) {
+        if (!loopcd && ui.fmt == FMT_Q8ROW && head_argmax_q8row_tc(M, h_out_ids)) return;
+        if (!loopcd && m.unembed_screen.ready && (ui.fmt == FMT_BF16 || ui.fmt == FMT_S6_K) && M <= max_batch) {
             const int V = m.man.c.vocab_unpadded;
             const int g1 = (V + 7) / 8;
             for (int m0 = 0; m0 < M; m0 += 8) {
@@ -7997,7 +8058,7 @@ struct InkCudaRunner {
     bool dpol_short_kv = false;
     bool head_screen_cands(const float* d_h, InkTopkScratch& tk) {
         const auto& ui = m.tinfo("model.llm.unembed.weight");
-        if (ui.fmt != FMT_BF16 || !m.unembed_screen.ready || m.unembed_screen.borrowed || m.unembed_screen.eps == nullptr) return false;
+        if (loopcd || ui.fmt != FMT_BF16 || !m.unembed_screen.ready || m.unembed_screen.borrowed || m.unembed_screen.eps == nullptr) return false;
         const int V = m.man.c.vocab_unpadded;
         if (!hs.ensure(V) || !tk.ensure(1)) return false;
         const uint16_t* W = reinterpret_cast<const uint16_t*>(m.trunk_ptr("model.llm.unembed.weight"));
@@ -8020,6 +8081,18 @@ struct InkCudaRunner {
 
     void head_logits_from(const float* d_h_src, int n_want) {
         ensure_logits(n_want);
+        head_rows(d_h_src, d_logits, n_want);
+        if (!loopcd) return;
+        // LoopCD: the same head on the reference rows, then the guided rows in place of the final ones (ink_loopcd.cuh)
+        const bool sel = lcd_rows > 0 && d_h_src >= lcd_src && d_h_src + (size_t)n_want * kInkHidden <= lcd_src + (size_t)lcd_rows * kInkHidden;
+        const size_t off = (size_t)(d_h_src - (sel ? lcd_src : d_h_norm));
+        head_rows((sel ? lcd_ref : d_h_ref) + off, d_logits_ref, n_want);
+        const int V = m.man.c.vocab_unpadded;
+        k_ink_loopcd_guide<<<n_want, 1024, 0, st>>>(d_logits, d_logits_ref, (sel && lcd_think) ? lcd_think + off / kInkHidden : nullptr,
+                                                    V, std::min(V, (int)kInkLoopcdFirstControl));
+    }
+    // softcapped logits [n_want, 200058] of the hidden rows d_h_src -> d_out
+    void head_rows(const float* d_h_src, float* d_out, int n_want) {
         const int V = m.man.c.vocab_unpadded;
         const auto& ui = m.tinfo("model.llm.unembed.weight");
         if (ui.fmt == FMT_Q8ROW && m.unembed_screen.ready) {
@@ -8028,12 +8101,12 @@ struct InkCudaRunner {
             k_ink_quant_x_row_i8<<<n_want, 256, 0, st>>>(d_h_src, x_i8, x_sc, n_want, kInkHidden);
             const int grid = (V + 7) / 8;
             k_ink_q8row_unembed_dp4a<<<grid, 256, 0, st>>>(
-                m.unembed_screen.q8, m.unembed_screen.sc, x_i8, x_sc, d_logits, n_want, V, kInkHidden);
+                m.unembed_screen.q8, m.unembed_screen.sc, x_i8, x_sc, d_out, n_want, V, kInkHidden);
         } else {
-            linear("model.llm.unembed.weight", d_h_src, d_logits, n_want, V);
+            linear("model.llm.unembed.weight", d_h_src, d_out, n_want, V);
         }
         const size_t n = (size_t)n_want * V;
-        k_ink_softcap<<<(n + 255) / 256, 256, 0, st>>>(d_logits, n, m.man.c.logit_softcap);
+        k_ink_softcap<<<(n + 255) / 256, 256, 0, st>>>(d_out, n, m.man.c.logit_softcap);
     }
 
     // Full exact softcapped logits [M, 200058] into d_logits
@@ -8116,7 +8189,7 @@ struct InkCudaRunner {
         moe_ws.free_all();
         const bool had_kv_slab = (d_kv_slab != nullptr);
         if (d_kv_slab) { cudaFree(d_kv_slab); d_kv_slab = nullptr; }
-        for (int v = 0; v < kInkVisits; ++v) {
+        for (int v = 0; v < n_sv; ++v) {
             const int ip = ink_visit_phys(v);
             const int dev = m.ls_active ? m.stage_gpu[m.layer_owner[ip]] : m.primary_gpu;
             cudaSetDevice(dev);
@@ -8150,6 +8223,8 @@ struct InkCudaRunner {
         fr_act(d_k_dyn); fr_act(d_v_dyn); fr_act(d_sinks); fr_act(d_gate_attn); fr_act(d_rel_table);
         fr_act(d_attn_out); fr_act(d_wo_raw); fr_act(d_wo_conv); fr_act(d_moe_in); fr_act(d_moe_raw); fr_act(d_moe_conv);
         fr_act(d_h_norm);
+        fr_act(d_h_ref); fr_act(d_fp_cur); fr(d_logits_ref);
+        for (int i = 0; i < 8; ++i) fr_act(d_fp_blocks[i]);
         for (int i = 0; i < 4; ++i) { fr_act(d_taps[i]); fr_act(d_taps_compact[i]); }
         fr_act(d_ctrl_cat); fr_act(d_ctrl_gate); fr_act(d_ctrl_gain); fr_act(d_ctrl_forget);
         fr_act(d_attn_pm); fr_act(d_attn_pl); fr_act(d_attn_po);

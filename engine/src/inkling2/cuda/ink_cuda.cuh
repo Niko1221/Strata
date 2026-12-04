@@ -177,6 +177,8 @@ constexpr int kInkVisits      = 48;
 constexpr int kInkCoreStart   = 6;
 constexpr int kInkCoreEnd     = 18;
 constexpr int kInkCorePasses  = 3;
+constexpr int kInkRefVisits   = kInkPhysLayers - kInkCoreEnd;   // opt-in LoopCD (ink_loopcd.cuh): the coda once more, on the state the first core pass left
+constexpr int kInkStateVisits = kInkVisits + kInkRefVisits;      // capacity of the per-visit state (K/V, ShortConv); visits kInkVisits.. exist only with LoopCD on
 constexpr int kInkHidden      = 2304;
 constexpr int kInkInter       = 1152;
 constexpr int kInkHeads       = 24;
@@ -259,6 +261,7 @@ __host__ __device__ constexpr float ink_sk_half(int fmt) {
 }
 
 __host__ __device__ inline int ink_visit_phys(int visit) {
+    if (visit >= kInkVisits) visit -= kInkRefVisits;   // a LoopCD reference visit runs the coda layer of the visit kInkRefVisits before it
     if (visit < kInkCoreStart) return visit;
     const int core_len = kInkCoreEnd - kInkCoreStart;
     if (visit < kInkCoreStart + kInkCorePasses * core_len) {
