@@ -132,7 +132,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--eos") o.eos_csv = next();
         else if (a == "--vram-budget") o.vram_budget_gb = std::atof(next());
         else if (a == "--expert-frac") o.expert_frac = std::atof(next());
-        else if (a == "--vram-reserve") o.vram_reserve_mb = static_cast<uint64_t>(std::atoll(next()));
+        else if (a == "--vram-reserve" || a == "--vram-reserve-mib") o.vram_reserve_mb = static_cast<uint64_t>(std::atoll(next()));
         else if (a == "--embed-host") { const std::string v = next(); o.embed_host = v == "on" ? 1 : v == "off" ? 0 : -1; }
         else if (a == "--expert-order") o.expert_order = next();
         else if (a == "--elastic") { const std::string v = next(); o.elastic = (v == "on" || v == "1") ? 1 : (v == "kv" ? 2 : (v == "off" || v == "0") ? 0 : -1); }
