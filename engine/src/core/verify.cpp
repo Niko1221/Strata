@@ -2587,8 +2587,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             return;
                         }
                         if (g_qsa_slots && !streamed) {
-                            for (int t0 = tb; t0 < te; t0 += kQsaAttnMaxSlots) {
-                                const int m = std::min(te - t0, kQsaAttnMaxSlots);
+                            for (int t0 = tb; t0 < te; t0 += 8) {
+                                const int m = std::min(te - t0, 8);
                                 const float* pooled[kQsaAttnMaxSlots];
                                 const float* dead[kQsaAttnMaxSlots];
                                 for (int i = 0; i < m; ++i) {
@@ -2871,8 +2871,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             err = "verify: the queries' branch could not join";
                             return false;
                         }
-                        for (int t0 = tb; t0 < te; t0 += kQsaAttnMaxSlots) {
-                            const int m = std::min(te - t0, kQsaAttnMaxSlots);
+                        const char* wide_attn = std::getenv("STRATA_QSA_ATTN_BATCH64");
+                        const int attn_group = wide_attn && wide_attn[0] == '1' && wide_attn[1] == '\0' ? kQsaAttnMaxSlots : 8;
+                        for (int t0 = tb; t0 < te; t0 += attn_group) {
+                            const int m = std::min(te - t0, attn_group);
                             const float* pooled[kQsaAttnMaxSlots];
                             const float* dead[kQsaAttnMaxSlots];
                             QsaAttnSlotPools px;
@@ -2882,12 +2884,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 dead[i] = sx.idx_dead;
                                 px.p[i] = qsa_attn_pools(sx);
                             }
-                            // a launcher that would not run the per-row call's kernel launches nothing: per-row calls
-                            if (!qsa_block_scores_slots(pooled, dead, qidx_ + t0 * IQ * ID, step_ + t0 * kStepCount, m,
-                                                        max_blocks_, s, scores_ + (size_t) t0 * max_blocks_, cs))
-                                for (int t = t0; t < t0 + m; ++t)
-                                    qsa_block_scores(pooled[t - t0], dead[t - t0], qidx_ + t * IQ * ID, step_ + t * kStepCount,
-                                                     1, max_blocks_, s, scores_ + (size_t) t * max_blocks_, cs);
+                            // The score kernel has its own 8-row descriptor limit.
+                            for (int j = 0; j < m; j += 8) {
+                                const int count = std::min(m - j, 8);
+                                const int first = t0 + j;
+                                if (!qsa_block_scores_slots(pooled + j, dead + j, qidx_ + first * IQ * ID,
+                                                            step_ + first * kStepCount, count, max_blocks_, s,
+                                                            scores_ + (size_t) first * max_blocks_, cs))
+                                    for (int t = first; t < first + count; ++t)
+                                        qsa_block_scores(pooled[t - t0], dead[t - t0], qidx_ + t * IQ * ID,
+                                                         step_ + t * kStepCount, 1, max_blocks_, s,
+                                                         scores_ + (size_t) t * max_blocks_, cs);
+                            }
                             qsa_block_topk(scores_ + (size_t) t0 * max_blocks_, step_ + t0 * kStepCount, m, max_blocks_,
                                            cap_, s, sel_ + (size_t) t0 * cap_, cs);
                             if (!qsa_decode_attn_slots(qcur_ + t0 * NH * HD, px, sel_ + (size_t) t0 * cap_,
