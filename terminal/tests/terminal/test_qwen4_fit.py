@@ -231,11 +231,11 @@ class EngineFlags(unittest.TestCase):
         self.assertEqual(F.loop_engine_args(None), [])
         self.assertEqual(F.loop_engine_args("/m/L", "Ultra"), ["--loop-adapter", "/m/L", "--loop-passes", "2"])                 # the standalone strata-q4-lite engine: no coda (it picks compact for the Compact tier itself)
         self.assertEqual(F.loop_engine_args("/m/L", "Compact"), ["--loop-adapter", "/m/L", "--loop-passes", "2"])
-        self.assertEqual(F.loop_engine_args("/m/L", "UD-Q4_K_XL"), ["--loop-adapter", "/m/L", "--loop-passes", "2", "--loop-coda", "universal", "--loop-direct-t1"])     # the qwen4exp engine
+        self.assertEqual(F.loop_engine_args("/m/L", "UD-Q4_K_XL"), ["--loop-adapter", "/m/L", "--loop-passes", "2", "--loop-coda", "universal"])     # the qwen4exp engine; never --loop-direct-t1: no engine takes it (the server's own option)
         self.assertEqual(F.ENGINE_LOOP_FLAGS, ("--loop-adapter", "--loop-passes", "--loop-coda", "--loop-direct-t1"))
         g = F.gguf_engine_args("/t/trunk", "/t/s2", loop="/m/L")
         self.assertEqual(g[g.index("--loop-coda") + 1], "universal")
-        self.assertIn("--loop-direct-t1", g)
+        self.assertNotIn("--loop-direct-t1", g)
 
     @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_the_sidecar_flags_follow_the_mode(self):

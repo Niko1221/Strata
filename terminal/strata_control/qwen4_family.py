@@ -135,6 +135,7 @@ LOOP_HELP = LOOP_WORDS + " It has no effect while Effort is Off."
 # ("strata", "hip"): runtime evidence is the R9700 (RDNA4) only; RDNA2 / RDNA3 / gfx1151 are compile-checked (Q4-HIP, rx6000 / rx7900 / halo / rx9070 builds of strata-q4-lite with q4_loop.cu), see INT-0226.md.
 LOOP_READY = {("strata", "cuda"): True, ("strata", "hip"): True, ("strata", "metal"): True,
               ("gguf", "cuda"): True, ("gguf", "hip"): False, ("gguf", "metal"): True}
+LOOP_MTP_NOTE = "The draft layer is off while Loop (2 steps) is on."
 LOOP_COMING_NOTE = "Loop (2 steps) is coming: its engine support is not in this release yet, so it stays off."
 LOOP_COMING_LABEL = "Loop (2 steps) - coming soon"
 _BACKEND_WORDS = {"cuda": "an NVIDIA card", "hip": "an AMD card", "metal": "a Mac", "sycl": "an Intel Arc card"}
@@ -165,14 +166,22 @@ def loop_coda(build) -> str:
 
 
 def loop_engine_args(path, build=None, backend=None) -> list[str]:
-    """The engine's arguments with Loop ON (Q4-LOOP's real flags): `--loop-adapter <Loop file> --loop-passes 2 --loop-coda universal|compact`, and `--loop-direct-t1` (the server then runs requests with
-    thinking disabled at T=1 by itself; the Loop file has bypass_effort_off = true).  Loop OFF passes nothing at all.  The engine clamps the lookup window itself."""
+    """The engine's arguments with Loop ON (Q4-LOOP's real flags): `--loop-adapter <Loop file> --loop-passes 2 --loop-coda universal|compact`.  NEVER `--loop-direct-t1`: no engine takes it (the `strata`
+    engine exits 2 on it, the standalone host skips it); it is the Python server's own option, which serve/qwen4_kind.loop_direct_default turns on from the config's Loop key (the server then sends
+    loop_passes=1 for requests with thinking disabled; the Loop file has bypass_effort_off = true).  Loop OFF passes nothing at all.  The engine clamps the lookup window itself."""
     if not path:
         return []
     if loop_source(build) == "strata" and str(backend or "").strip().lower() != "metal":   # a .strata tier on a Mac runs `strata` (qwen4exp): the GGUF spelling below, with the tier's coda (compact only for Compact)
         # the standalone strata-q4-lite engine (cuda / hip): the SAME names as the GGUF engine (--loop-adapter F --loop-passes 2); never --loop-coda (auto: compact on the
-        return [ENGINE_FILE_FLAGS["loop"], str(path), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS)]      # Compact tier, universal otherwise: the engine decides) and never --loop-direct-t1 (the Python server's own option)
-    return [ENGINE_FILE_FLAGS["loop"], str(path), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS), ENGINE_LOOP_CODA_FLAG, loop_coda(build), ENGINE_LOOP_DIRECT_FLAG]
+        return [ENGINE_FILE_FLAGS["loop"], str(path), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS)]      # Compact tier, universal otherwise: the engine decides)
+    return [ENGINE_FILE_FLAGS["loop"], str(path), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS), ENGINE_LOOP_CODA_FLAG, loop_coda(build)]
+
+
+def loop_drops_mtp(build, backend=None, loop=None) -> bool:
+    """Does the Loop stand in for the draft layer?  Yes on the GGUF build (CUDA, Metal: Q4-LOOP has not run the MTP drafter together with --loop-adapter on the `strata` engine) and on a .strata tier
+    on the standalone strata-q4-lite (the engine turns it off with the Loop); NOT on a .strata tier on a Mac (measured: MTP works there with the Loop).  The start has no `--mtp` and, where it needs
+    one (the GGUF pack), the plain `--spec 2`.  `loop` is the Loop file's path or None (Loop off: nothing changes)."""
+    return bool(loop) and loop_ready(build, backend) and (is_gguf_build(build) or uses_standalone_host(build, backend))
 
 
 
@@ -228,7 +237,8 @@ BACKENDS = ("cuda", "hip", "metal", "sycl")   # NVIDIA, AMD (discrete + Strix Ha
 ENGINE_FILE_FLAGS = {"model": "--native", "ple": "--ple-gguf", "mtp": "--mtp", "vision": "--vision", "loop": "--loop-adapter"}
 ENGINE_LOOP_STEPS_FLAG = "--loop-passes"      # the number of passes (2; 3 also works, costs more: keep 2)
 ENGINE_LOOP_CODA_FLAG = "--loop-coda"         # compact | universal (loop_coda(build))
-ENGINE_LOOP_DIRECT_FLAG = "--loop-direct-t1"  # a bare flag, only with Loop on
+ENGINE_LOOP_DIRECT_FLAG = "--loop-direct-t1"  # the Python SERVER's flag, never an engine argument (kept here only so Loop off and a stale config strip it)
+LOOP_DIRECT_CONFIG_KEY = "loop_direct_t1"   # the run config key the server reads (true while Loop is on: requests with Effort Off send loop_passes=1)
 ENGINE_LOOP_FLAGS = (ENGINE_FILE_FLAGS["loop"], ENGINE_LOOP_STEPS_FLAG, ENGINE_LOOP_CODA_FLAG, ENGINE_LOOP_DIRECT_FLAG)   # every Loop flag: stripped together when Loop is off
 ENGINE_FLAGS_VERIFIED = True          # ENGINE_FILE_FLAGS is the table of the GGUF build on the qwen4exp engine (Q4-GGUF ran the real model with it); the .strata builds have STRATA_BUILD_FLAGS below
 #: THE command line of the standalone strata-q4-lite engine, for the SOURCE "strata" (the Compact / Balanced / Ultra .strata builds): Q4-CORE's CORE-API.md section 0 (2026-12-04).  The engine
@@ -409,7 +419,7 @@ def metal_engine_args(paths: dict, ple, ctx=None, vision: bool = False, loop=Non
     `vision`: the bare `--vision` (the picture reader itself is the config's "vision" section, metal_vision_section), like the GGUF build and Flash-Next."""
     out = ["--pack", str(paths["pack"]), "--native", str(paths["gguf"]), "--native-dense-gguf", str(paths["gguf"]), "--ple-gguf", str(ple), "--expert-profile", str(paths["profile"]), *METAL_RUN_ARGS,
            *METAL_SPEC_ARGS]
-    if loop:                                                  # Loop (2 steps): `--loop-adapter F --loop-passes 2 --loop-coda compact|universal --loop-direct-t1`; MTP stays on with it on Metal
+    if loop:                                                  # Loop (2 steps): `--loop-adapter F --loop-passes 2 --loop-coda compact|universal`; MTP stays on with it on Metal
         out += loop_engine_args(loop, build, "metal")
     if vision:
         out += ["--vision"]
@@ -571,7 +581,7 @@ def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, 
     out += loop_engine_args(loop, GGUF_BUILD)             # the GGUF build's coda is universal
     if vision:
         out += ["--vision"]                      # a bare flag: the picture reader is the run config's "vision" section (strata-vision with the mmproj), as for Flash-Next
-    out += (([ENGINE_FILE_FLAGS["mtp"], str(mtp_rt)] + gguf_spec_args(spec_k)) if mtp_rt else GGUF_PLAIN_SPEC)
+    out += (([ENGINE_FILE_FLAGS["mtp"], str(mtp_rt)] + gguf_spec_args(spec_k)) if mtp_rt and not loop_drops_mtp(GGUF_BUILD, backend, loop) else GGUF_PLAIN_SPEC)      # Loop on: no --mtp (loop_drops_mtp)
     if ctx:
         out += ["--max-context", str(int(ctx))]
         out += kv_resident_args(vram_gb, ram_gb, ctx, unified=unified, kv=kv if kv in KV_CHOICES["gguf"] else KV_DEFAULT["gguf"])

@@ -234,12 +234,12 @@ test('Loop (2 steps) is off by default and is the key plus the two flags, or nei
   assert.ok(!on.args.includes('--loop-direct-t1') && !on.args.includes('--loop-coda'), 'neither the coda nor the direct flag go to strata-q4-lite (the server itself sends loop_passes=1 for thinking off)');
   assert.deepEqual(on.user_args, ['--loop-adapter', '/m/Qwen4-35B-A3B-Loop.safetensors', '--loop-passes', '2'], 'a later setup run keeps it');
   assert.deepEqual(qwen4LoopArgs(['--ctx', '1'], '/x', '/m/Qwen4-35B-A3B-Compact.strata'), ['--ctx', '1', '--loop-adapter', '/x', '--loop-passes', '2']);
-  assert.deepEqual(qwen4LoopArgs(['--ctx', '1'], '/x', '/m/trunk40.gguf'), ['--ctx', '1', '--loop-adapter', '/x', '--loop-passes', '2', '--loop-coda', 'universal', '--loop-direct-t1'], 'the GGUF build keeps the coda and the direct flag');
+  assert.deepEqual(qwen4LoopArgs(['--ctx', '1'], '/x', '/m/trunk40.gguf'), ['--ctx', '1', '--loop-adapter', '/x', '--loop-passes', '2', '--loop-coda', 'universal'], 'the GGUF build keeps the coda, never the direct flag (no engine takes it)');
   assert.deepEqual(qwen4LoopArgs(['--ctx', '1', '--loop-adapter', '/old', '--loop-passes', '4', '--loop-coda', 'compact', '--loop-direct-t1'], '/x', '/m/Qwen4-35B-A3B-Ultra.strata'), ['--ctx', '1', '--loop-adapter', '/x', '--loop-passes', '2']);
   for (const m of ['/m/Qwen4-35B-A3B-Balanced.strata', '/m/Qwen4-35B-A3B-Ultra.strata', '/m/trunk40.gguf', null]) assert.equal(qwen4LoopCoda(m), 'universal', String(m));
   assert.equal(qwen4LoopCoda('C:\\m\\Qwen4-35B-A3B-Compact.strata'), 'compact');
-  assert.deepEqual(qwen4LoopArgs(['--ctx', '1'], '/x', '/m/Qwen4-35B-A3B-Compact.strata', 'metal'), ['--ctx', '1', '--loop-adapter', '/x', '--loop-passes', '2', '--loop-coda', 'compact', '--loop-direct-t1'], 'a Mac tier: the qwen4exp `strata` spelling with the tier coda');
-  assert.deepEqual(qwen4LoopArgs(['--ctx', '1'], '/x', '/m/Qwen4-35B-A3B-Ultra.strata', 'metal'), ['--ctx', '1', '--loop-adapter', '/x', '--loop-passes', '2', '--loop-coda', 'universal', '--loop-direct-t1']);
+  assert.deepEqual(qwen4LoopArgs(['--ctx', '1'], '/x', '/m/Qwen4-35B-A3B-Compact.strata', 'metal'), ['--ctx', '1', '--loop-adapter', '/x', '--loop-passes', '2', '--loop-coda', 'compact'], 'a Mac tier: the qwen4exp `strata` spelling with the tier coda');
+  assert.deepEqual(qwen4LoopArgs(['--ctx', '1'], '/x', '/m/Qwen4-35B-A3B-Ultra.strata', 'metal'), ['--ctx', '1', '--loop-adapter', '/x', '--loop-passes', '2', '--loop-coda', 'universal']);
   assert.deepEqual(qwen4LoopArgs(['--ctx', '1'], '/x', '/m/Qwen4-35B-A3B-Compact.strata', 'hip'), ['--ctx', '1', '--loop-adapter', '/x', '--loop-passes', '2'], 'the standalone host on AMD: the two flags');
   assert.deepEqual(qwen4LoopArgs(['--ctx', '1'], null), ['--ctx', '1'], 'off passes nothing');
   const off = qwen4WithLoop(on, 'off', null);
@@ -342,7 +342,7 @@ test('the fourth build, Unsloth UD-Q4_K_XL, sits after the three, is never the r
   assert.equal(qwen4ModelArg(gguf), '/m/trunk40.gguf');
   const on = qwen4WithLoop(gguf, 'on', '/m/Qwen4-35B-A3B-Loop.safetensors', true);
   assert.deepEqual(on.args.slice(-6), ['--loop-adapter', '/m/Qwen4-35B-A3B-Loop.safetensors', '--loop-passes', '2', '--loop-coda', 'universal'], 'Loop works like the other builds: universal for the GGUF build');
-  assert.ok(on.args.includes('--loop-direct-t1'));
+  assert.ok(!on.args.includes('--loop-direct-t1'), 'no engine takes the direct flag: the server bypasses the Loop for Effort Off itself');
   assert.deepEqual(qwen4WithLoop(on, 'off', null).args, gguf.args);
   assert.equal(qwen4EffortChoice({ ...gguf, effort: 'low' }), 'low', 'Effort works like the other builds');
   assert.equal(qwen4MtpChoice(gguf), 'auto');
@@ -425,7 +425,7 @@ test('Loop (2 steps) is "coming" per model source and backend: one table, the Py
   const wrote = qwen4WithLoop(gguf, 'on', path, qwen4LoopReadyFor(gguf, only));
   assert.equal(wrote[QWEN4_LOOP_KEY], path);
   assert.equal(wrote.args[wrote.args.indexOf('--loop-coda') + 1], 'universal');
-  assert.ok(wrote.args.includes('--loop-direct-t1'));
+  assert.ok(!wrote.args.includes('--loop-direct-t1'));
   assert.equal(qwen4WithLoop(q4Cfg, 'on', path, qwen4LoopReadyFor(q4Cfg, only))[QWEN4_LOOP_KEY], undefined);
   assert.equal(qwen4WithLoop({ ...gguf, backend: 'hip' }, 'on', path, qwen4LoopReadyFor({ ...gguf, backend: 'hip' }, only))[QWEN4_LOOP_KEY], undefined);
   // a key an earlier version saved is taken out when the choice is written as off
@@ -503,7 +503,8 @@ test('a .strata build: the engine takes the draft layer and the Loop, not pictur
   assert.match(control, /isQwen4\(cfg\)&&!qwen4VisionReadyFor\(cfg\)&&Array\.isArray\(cfg\.args\)\)cfg\.args=withoutQwen4Vision\(cfg\.args\)/);
   const models = src('src/components/NativeModels.tsx');
   assert.match(models, /mtpReady = qwen4MtpReady\(selectedModel, undefined, q4\.backend\)/);
-  assert.match(models, /disabled=\{disabled \|\| !mtpReady\}/);
+  assert.match(models, /disabled=\{disabled \|\| !mtpReady \|\| mtpPaused\}/);
+  assert.match(models, /mtpPaused = mtpReady && loopOffered && loopReady && loop === 'on' && \(isQwen4GgufBuild\(selectedModel\) \|\| q4\.backend !== 'metal'\)/);      // Loop on: no draft layer on the GGUF build and the standalone host; a Mac tier keeps it
   assert.match(models, /tr\(mtpReady \? "Draft layer \(MTP\)" : "Draft layer \(MTP\) - coming with the engine"\)/);
   assert.match(models, /\(isQ4Selected && qwen4MtpReady\(selectedSize\?\.model, undefined, selectedSize\?\.qwen4\?\.backend\)\)\) && lingMtp !== 'auto'/);
   const settings = src('src/components/NativeSettings.tsx');

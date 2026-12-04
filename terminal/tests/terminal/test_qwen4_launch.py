@@ -174,6 +174,9 @@ class Sidecars(unittest.TestCase):
         saved = {**self.base, F.LOOP_CONFIG_KEY: str(self.td / F.LOOP_FILE)}
         self.assertNotIn(F.LOOP_CONFIG_KEY, R.derive_config(saved, S.LaunchSettings(family=FAM, loop="off"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log"))
         self.assertNotIn("--loop", self.d(loop="on")["args"])                         # a key, not an argument: serve makes the flags
+        self.assertIs(self.d(loop="on")[F.LOOP_DIRECT_CONFIG_KEY], True)             # the server's own option as a config key, never an engine flag
+        self.assertNotIn("--loop-direct-t1", self.d(loop="on")["args"])
+        self.assertNotIn(F.LOOP_DIRECT_CONFIG_KEY, self.d())
         with_args = {**self.base, "args": [*self.base["args"], "--loop-adapter", str(self.td / F.LOOP_FILE), "--loop-passes", "2", "--loop-coda", "universal", "--loop-direct-t1"], F.LOOP_CONFIG_KEY: str(self.td / F.LOOP_FILE)}
         off = R.derive_config(with_args, S.LaunchSettings(family=FAM, loop="off"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")      # setup writes the flags into the arguments too: off takes them out
         for flag in F.ENGINE_LOOP_FLAGS:

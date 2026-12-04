@@ -114,7 +114,8 @@ class Sidecars(unittest.TestCase):
             on = server.engine_args(self.cfg(**{F.LOOP_CONFIG_KEY: str(self.loop)}), EXE, announce=False)
             gone = server.engine_args(self.cfg(**{F.LOOP_CONFIG_KEY: str(self.td / "missing.safetensors")}), EXE, announce=False)
         i = on.index("--loop-adapter")
-        self.assertEqual(on[i:i + 7], ["--loop-adapter", str(self.loop), "--loop-passes", "2", "--loop-coda", "universal", "--loop-direct-t1"])      # the GGUF build: the qwen4exp engine's spelling
+        self.assertEqual(on[i:i + 6], ["--loop-adapter", str(self.loop), "--loop-passes", "2", "--loop-coda", "universal"])      # the GGUF build: the qwen4exp engine's spelling; never --loop-direct-t1 (no engine takes it)
+        self.assertNotIn("--loop-direct-t1", on)
         self.assertNotIn("--loop-adapter", gone)
 
     @mock.patch.dict(F.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
@@ -122,9 +123,54 @@ class Sidecars(unittest.TestCase):
         cfg = self.cfg(args=[*GGUF["args"], "--loop-adapter", str(self.loop), "--loop-passes", "2", "--loop-coda", "universal", "--loop-direct-t1"], **{F.LOOP_CONFIG_KEY: str(self.loop)})
         with with_info({"arch": "x", "images": "1"}):
             args = server.engine_args(cfg, EXE, announce=False)
-        for flag in F.ENGINE_LOOP_FLAGS:
+        for flag in F.ENGINE_LOOP_FLAGS[:3]:
             self.assertEqual(args.count(flag), 1, flag)
+        self.assertNotIn("--loop-direct-t1", args)                                      # an older setup wrote it into the arguments: no engine takes it, so it is taken out
         self.assertEqual(args[args.index("--loop-coda") + 1], "universal")              # a flag the person wrote is kept, not replaced and not doubled
+
+    @mock.patch.dict(F.LOOP_READY, ALL_READY)
+    def test_gguf_loop_on_starts_without_the_draft_layer_and_says_so_once(self):
+        both = self.cfg(args=[*GGUF["args"], "--mtp", str(self.mtp), "--spec", "3", "--spec-min-p", "0.5"], **{F.MTP_CONFIG_KEY: str(self.mtp), F.LOOP_CONFIG_KEY: str(self.loop)})
+        with with_info({"arch": "x", "images": "1"}), mock.patch("builtins.print") as pr:
+            args = server.engine_args(both, EXE, announce=True)
+        self.assertNotIn("--mtp", args)
+        self.assertNotIn("--spec-min-p", args)
+        self.assertEqual(args[args.index("--spec") + 1], "2")                           # the plain lookahead a native pack needs
+        self.assertEqual(args.count("--spec"), 1)
+        self.assertEqual(args.count("--loop-adapter"), 1)
+        self.assertEqual(sum(F.LOOP_MTP_NOTE in str(c) for c in pr.call_args_list), 1)
+        with with_info({"arch": "x", "images": "1"}):                                   # Loop off (no key): the draft layer stays
+            off = server.engine_args(self.cfg(**{F.MTP_CONFIG_KEY: str(self.mtp)}), EXE, announce=False)
+        self.assertIn("--mtp", off)
+        with mock.patch.dict(F.LOOP_READY, {("gguf", "hip"): False}), with_info({"arch": "x", "images": "1"}):      # coming (hip): Loop is stripped and MTP is not touched
+            hip = server.engine_args({**both, "backend": "hip"}, EXE, announce=False)
+        self.assertNotIn("--loop-adapter", hip)
+
+    @mock.patch.dict(F.LOOP_READY, ALL_READY)
+    def test_no_engine_argv_ever_has_loop_direct_t1_through_the_real_engine_args_path(self):
+        stale = ["--loop-adapter", str(self.loop), "--loop-passes", "2", "--loop-coda", "universal", "--loop-direct-t1"]          # what an older setup wrote into the arguments
+        strata_args = ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "C:/m/P.gguf", "--max-ctx", "32768"]
+        cases = {"gguf cuda": {**GGUF, "backend": "cuda"}, "gguf metal": {**GGUF, "backend": "metal"},
+                 "strata metal": {**GGUF, "model_name": "qwen4-35b-a3b-compact", "backend": "metal"},
+                 "strata cuda": {**CFG, "args": strata_args, "backend": "cuda"}, "strata hip": {**CFG, "args": strata_args, "backend": "hip"}}
+        for name, base in cases.items():
+            for with_stale in (False, True):
+                cfg = {**base, F.LOOP_CONFIG_KEY: str(self.loop), F.MTP_CONFIG_KEY: str(self.mtp), "args": [*base["args"], *(stale if with_stale else [])]}
+                with with_info({"arch": "x", "images": "1"}):
+                    args = server.engine_args(cfg, EXE, announce=False)
+                self.assertNotIn("--loop-direct-t1", args, (name, with_stale))
+                self.assertEqual(args.count("--loop-adapter"), 1, (name, with_stale))
+                self.assertTrue(K.loop_direct_default(cfg), name)                      # the server sends loop_passes=1 itself
+            self.assertEqual(("--mtp" in args), name == "strata metal", name)        # Loop on: no draft layer on the GGUF build and the standalone host; a Mac tier keeps it
+
+    @mock.patch.dict(F.LOOP_READY, ALL_READY)
+    def test_the_server_bypasses_the_loop_for_thinking_off_on_the_gguf_build(self):
+        on = self.cfg(**{F.LOOP_CONFIG_KEY: str(self.loop)})
+        for backend in ("cuda", "metal"):
+            self.assertTrue(K.loop_direct_default({**on, "backend": backend}), backend)     # the server's loop_direct_t1 (loop_passes=1 per request); the flag itself never reaches the engine
+        self.assertFalse(K.loop_direct_default(self.cfg()))                              # no Loop key
+        with mock.patch.dict(F.LOOP_READY, {("gguf", "hip"): False}):
+            self.assertFalse(K.loop_direct_default({**on, "backend": "hip"}))
 
     def test_the_config_keys_never_reach_the_generic_path(self):
         cfg = self.cfg(**{F.MTP_CONFIG_KEY: str(self.mtp), F.LOOP_CONFIG_KEY: str(self.loop)})
@@ -219,7 +265,7 @@ class LoopComing(unittest.TestCase):
             with mock.patch.dict(F.LOOP_READY, {("gguf", "cuda"): True, ("strata", "cuda"): False}):
                 on = K.extra_args(gguf, gguf["args"], None, announce=False)
                 self.assertEqual(on[on.index("--loop-coda") + 1], "universal")
-                self.assertIn("--loop-direct-t1", on)
+                self.assertNotIn("--loop-direct-t1", on)
                 for cfg in (compact, {**gguf, "backend": "hip"}, {**gguf, "backend": "sycl"}):          # (gguf, metal) is ready since the Loop merge
                     args = K.extra_args(cfg, cfg["args"], None, announce=False)
                     for flag in F.ENGINE_LOOP_FLAGS:
@@ -337,7 +383,7 @@ class StrataServe(unittest.TestCase):
             self.assertEqual(K.strata_engine_args(cfg2, None, announce=False).count("--loop-adapter"), 1)      # flags already in the arguments: not doubled
             self.assertTrue(K.loop_direct_default(cfg))
             self.assertFalse(K.loop_direct_default(self.CFG))                           # no Loop key: nothing to bypass
-            self.assertFalse(K.loop_direct_default({**cfg, "model_name": "qwen4-35b-a3b-ud-q4_k_xl"}))      # the GGUF build has its own --loop-direct-t1 engine flag
+            self.assertTrue(K.loop_direct_default({**cfg, "model_name": "qwen4-35b-a3b-ud-q4_k_xl"}))      # the GGUF build too: the server bypasses the Loop for thinking off (no engine flag)
             with mock.patch.dict(F.LOOP_READY, {("strata", "cuda"): False}):
                 self.assertFalse(K.loop_direct_default(cfg))
 
