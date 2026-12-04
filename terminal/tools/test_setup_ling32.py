@@ -66,7 +66,8 @@ class Table(unittest.TestCase):
             self.assertNotIn("ling-3.2-air", table)
 
     def test_the_cli_takes_the_family_and_the_flags(self):
-        r = subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--help"], capture_output=True, text=True, timeout=120)
+        # (a bare `--help` on a Mac is the Metal installer's own help, metal/setup_mac.py, which lists three families; a Ling request goes on in setup.py on every platform)
+        r = subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--family", "ling-3.2-air", "--help"], capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 0)
         for flag in ("ling-3.2-air", "--tier", "--vram-budget-gib", "--ram-budget-gib", "--turbo-ssd", "--cpu-coexec", "--thinking"):
             self.assertIn(flag, r.stdout)
