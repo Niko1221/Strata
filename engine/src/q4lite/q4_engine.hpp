@@ -33,6 +33,10 @@ struct EngineOptions {
     bool profile = false;        // STRATA_Q4_PROFILE=1 or --profile: per-section GPU time (syncs between sections: relative numbers only)
     KvElastic* kv_elastic = nullptr;   // Q4-ELASTIC: the K / V pools are virtual ranges mapped as the context grows (owned by the caller, must outlive the engine)
     int kv_init_cells = 8192;          // cells mapped at start with kv_elastic
+    int loop_passes = 0;         // the owner's Loop (q4_loop.hpp): 0 = off (today's code path), 2 / 3 = recurrent core passes; CUDA graphs are off with it
+    std::string loop_file;       // Qwen4-35B-A3B-Loop.safetensors
+    std::string loop_coda = "universal";   // coda LoRA set: "compact" for the Compact tier, "universal" for Balanced / Ultra
+    int loop_core_start = 12, loop_core_end = 28;   // set from the file when it is loaded (the mixers' extra state slots follow it)
     int kv_format = 0;           // --kv: 0 fp16 (default), 1 int8, 2 fp8 (E4M3), 3 k8v4, 4 q4_0 - the attention layers' K/V pools (q4_attn.hpp AttnKvFormat)
     int moe_tc_min_n = 16;       // routed experts of batches with at least this many tokens: grouped kernels (0 = per-pair)
     int tc_min_n = -1;           // dense S_K projections of batches with at least this many tokens: Ling's tensor-core GEMM (0 = the scalar GEMV; -1 = STRATA_Q4_TC_MIN_N, else the default)

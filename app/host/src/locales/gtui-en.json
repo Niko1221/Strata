@@ -132,5 +132,6 @@
  "q429": "fp16: the reference, most memory.",
  "q430": "fp8: like int8, new, NVIDIA first.",
  "q431": "Auto turns the draft layer on for graphics cards of 6 GB or more.",
- "q432": "Auto keeps the draft layer off on this card: it is under 6 GB or it measured slower here."
+ "q432": "Auto keeps the draft layer off on this card: it is under 6 GB or it measured slower here.",
+ "q433": "Auto turns the draft layer on for graphics cards of 6 GB or more. On forces it, Off never loads it. The file is 0.4 GB."
 }
