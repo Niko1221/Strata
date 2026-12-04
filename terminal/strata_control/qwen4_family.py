@@ -121,10 +121,10 @@ LOOP_FILE = "Qwen4-35B-A3B-Loop.safetensors"
 DEFAULT_LOOP = False
 LOOP_STEPS = 2
 LOOP_CONFIG_KEY = "qwen4_loop"          # the run config's path of the Loop file when Loop is on (absent = off)
-LOOP_WORDS = "Loop (2 steps): thinks each word twice. Slower (about 40% fewer words per second while writing, prompt reading about half as fast), a little closer to the original model."
+LOOP_WORDS = "Looped transformer loops over each word twice. Performance will be slower but the quality of response will be higher with much less thinking."      # the one sentence of the Loop info popover in the app
 #: the Loop file's format is strata_dual_coda_loop_v1 with bypass_effort_off = true: when Effort is Off the engine bypasses the loop, so the option has no effect there (Q4-LOOP sends the flags)
 LOOP_BYPASS_EFFORT_OFF = True
-LOOP_HELP = LOOP_WORDS + " It has no effect while Effort is Off."
+LOOP_HELP = LOOP_WORDS
 #: THE Loop table: is Loop (2 steps) supported for a SOURCE of the model on a BACKEND of the engine?  ONE table, every use reads it (loop_ready): setup, `strata launch`, the catalog row, serve, the app
 #: (which mirrors it once in app/host/server/qwen4.mjs and once in app/host/src/lib/qwen4.ts; the host test parses this dict and pins the three together).  False = "coming": Loop is shown disabled
 #: ("Loop (2 steps) - coming soon"), `--loop on` warns once and behaves as off (no qwen4_loop key, no --loop-adapter / --loop-passes / --loop-coda / --loop-direct-t1 arguments, no Loop file download).

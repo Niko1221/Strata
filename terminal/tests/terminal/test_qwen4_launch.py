@@ -310,13 +310,13 @@ class Notices(unittest.TestCase):
 
     def test_a_short_pc_and_a_too_big_build_are_warnings(self):
         out = S.check_qwen4(S.LaunchSettings(family=FAM, model="Ultra"), vram_gb=12, ram_gb=16, vendor="nvidia", cards=[{"vendor": "nvidia", "arch": 86, "vram_gb": 12}])
-        self.assertTrue(out)
-        self.assertTrue(all(n.level == "warn" for n in out))
+        self.assertTrue(all(n.level == "warn" for n in out))                                 # never an error; 0.2.26.1: no memory-plan or fit paragraph for a short PC
+        self.assertFalse(any("memory" in n.text.lower() and "needs" in n.text.lower() for n in out))
 
     @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_the_engine_table_speaks_for_old_and_new_cards(self):
         old = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=16, ram_gb=64, vendor="nvidia", cards=[{"vendor": "nvidia", "arch": 70, "vram_gb": 16}])
-        self.assertTrue(any("plain kernels" in n.text for n in old))
+        self.assertFalse(any("plain kernels" in n.text for n in old))                       # 0.2.26.1: no slower-kernels paragraph
         none = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=16, ram_gb=64, vendor="amd", cards=[{"vendor": "amd", "arch": "gfx1103", "vram_gb": 16}])
         self.assertTrue(any("not offered" in n.text for n in none))
         strix = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=96, ram_gb=32, unified=True, vendor="amd", cards=[{"vendor": "amd", "arch": "gfx1151", "vram_gb": 96}])
@@ -348,11 +348,11 @@ class GgufBuild(unittest.TestCase):
         cards = [{"vendor": "nvidia", "arch": 89, "vram_gb": 24}]
         out = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL", ple="q8", loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
         texts = [n.text for n in out]
-        self.assertTrue(any("community-supported" in t for t in texts))
+        self.assertFalse(any("community-supported" in t for t in texts))                    # 0.2.26.1: no paragraph about the build
         self.assertTrue(any("--ple is not used" in t for t in texts))
         self.assertIn(F.LOOP_HELP, texts)
         short = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL"), vram_gb=12, ram_gb=16, vendor="nvidia", cards=[{"vendor": "nvidia", "arch": 89, "vram_gb": 12}])
-        self.assertTrue(any("needs about" in n.text for n in short))
+        self.assertFalse(any("needs about" in n.text for n in short))                       # no fit paragraph
         self.assertFalse(any("needs about" in n.text for n in out))
 
     def test_adopt_writes_the_gguf_arguments(self):
@@ -524,10 +524,10 @@ class Quants(unittest.TestCase):
         for b in F.GGUF_BUILDS:
             out = S.check_qwen4(S.LaunchSettings(family=FAM, model=b, ple="q8"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=self.CARD)
             texts = [n.text for n in out]
-            self.assertTrue(any(F.gguf_title(b) in t and "community-supported" in t for t in texts), (b, texts))
+            self.assertFalse(any("community-supported" in t for t in texts), (b, texts))
             self.assertTrue(any("--ple is not used" in t and b in t for t in texts), b)
             short = S.check_qwen4(S.LaunchSettings(family=FAM, model=b), vram_gb=8, ram_gb=16, vendor="nvidia", cards=[{"vendor": "nvidia", "arch": 89, "vram_gb": 8}])
-            self.assertTrue(any("needs about" in n.text and b in n.text for n in short), b)               # a warning, never an error
+            self.assertFalse(any("needs about" in n.text for n in short), b)                              # no fit paragraph; never an error
             self.assertTrue(all(n.level == "warn" for n in short), b)
         small = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-IQ3_XXS", context=131072), vram_gb=12, ram_gb=64, vendor="nvidia", cards=[{"vendor": "nvidia", "arch": 89, "vram_gb": 12}])
         self.assertFalse(any("needs about" in n.text for n in small))                                    # 12 GB with 64 GB of RAM: the smallest quant fits the memory plan
@@ -748,7 +748,7 @@ class StrataFlagsComing(unittest.TestCase):
         note = F.coming_note("Compact", "cuda")
         self.assertIn("picture reading", note)
         self.assertNotIn("draft layer", note)                                               # the draft layer is ready: only pictures are coming
-        self.assertTrue(any(n.text == note for n in out))
+        self.assertFalse(any(n.text == note for n in out))                                   # 0.2.26.1: not said in the launcher (the model starts, pictures off)
         gguf = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
         self.assertFalse(any(n.text in (note, F.STRATA_COMING_NOTE) for n in gguf))        # the GGUF build is unchanged
         with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY):
