@@ -110,7 +110,6 @@ bool Window::pc_setup(int C) {
             if (!std::getenv("STRATA_PROMPT_DN")) { b.dn3[1] = 32; b.dn3[2] = 32; b.dn3[3] = 4; }
         }
     }
-    if (rot_ && lmm_ < 0) lmm_ = cx_->compile({"sk_codes.metal", "q4m_moe.metal", "q4m_mm.metal"}, "");   // (q4m_unrot_f16)
     // the .strata experts on the matrix units (q4m_mm.metal): the ragged-tile plan of v6, tiles gate/up 16,32,4 and down 32,32,4 (Q4M_PF_MM=0: the pair kernels;
     // Q4M_PF_MS = the group size 2..4; Q4M_PF_GU / Q4M_PF_DN = TN,TK,SG)
     if (sx_on_ && b.k4 && !(std::getenv("Q4M_PF_MM") && std::string(std::getenv("Q4M_PF_MM")) == "0")) {
@@ -126,7 +125,10 @@ bool Window::pc_setup(int C) {
         b.dn3[1] = 32; b.dn3[2] = 32; b.dn3[3] = 4;
         if (const char* e = std::getenv("Q4M_PF_GU")) std::sscanf(e, "%d,%d,%d", &b.gu3[1], &b.gu3[2], &b.gu3[3]);
         if (const char* e = std::getenv("Q4M_PF_DN")) std::sscanf(e, "%d,%d,%d", &b.dn3[1], &b.dn3[2], &b.dn3[3]);
-        if (lmm_ < 0) lmm_ = cx_->compile({"sk_codes.metal", "q4m_moe.metal", "q4m_mm.metal"}, "");
+        if (lmm_ < 0) {   // the only library of the .strata chain that holds an MPP kernel: compiled here, behind b.k4 (macOS 26, the M5 layout), never on a Mac without MPP
+            const strata_metal::MslLib L = strata_metal::lib_q4m_mm();
+            lmm_ = cx_->compile(L.files, L.prelude);
+        }
     }
     if (b.dn3[0] != b.tm) { std::fprintf(stderr, "strata metal: STRATA_PROMPT_GU/DN tile heights differ: using %d for both\n", b.tm); b.dn3[0] = b.tm; }
     b.maxrows = (int) MT * TOPK + nexp_ * b.tm;
@@ -325,7 +327,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
           (n_in / pc_unit_of(t.type) + 63) / 64, n_out, 64);
         if (rot_ && pc_rotated(t.name)) {   // stored in the rotated domain (W H128 on K): the chunk's fp16 weights are de-rotated here, the activations stay as they are
             const uint32_t nk = (uint32_t) n_in;
-            D(P_(lmm_, "q4m_unrot_f16"), {mtl::Arg::B(out, out_off), mtl::Arg::V(nk)}, (uint32_t) ((n_in / 128 + 3) / 4), (uint32_t) n_out, 128);
+            D(P_(lsx_, "q4m_unrot_f16"), {mtl::Arg::B(out, out_off), mtl::Arg::V(nk)}, (uint32_t) ((n_in / 128 + 3) / 4), (uint32_t) n_out, 128);
         }
     };
     auto act16 = [&](const mtl::Buffer& x, const mtl::Buffer& xh, size_t n) {

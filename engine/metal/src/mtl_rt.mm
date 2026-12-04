@@ -308,6 +308,11 @@ int Context::compile_try(const std::vector<std::string>& files, const std::strin
         std::string p = (f.size() && f[0] == '/') ? f : kernel_dir + "/" + f;
         src += "#line 1 \"" + f + "\"\n" + read_file(p) + "\n";
     }
+    if (const char* e = std::getenv("STRATA_METAL_EMULATE_PRE26"); e && std::atoi(e) != 0 && src.find("MetalPerformancePrimitives/") != std::string::npos) {
+        // test hook: a Mac below macOS 26 has no MetalPerformancePrimitives header; a library that includes it does not build there (test_mac_pre26_metal_env)
+        if (why) *why = "emulated macOS below 26: <MetalPerformancePrimitives/MetalPerformancePrimitives.h> is not available (STRATA_METAL_EMULATE_PRE26)";
+        return -1;
+    }
     if (const char* dump = std::getenv("STRATA_METAL_MSL_DUMP")) {   // research: the full text of every library, as the compiler gets it
         static int ndump = 0;
         char name[32];

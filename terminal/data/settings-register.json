@@ -38772,6 +38772,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_EMULATE_PRE26",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/mtl_rt.mm",
+     "line": 311,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "q4-metal",
+   "note": "Test hook: 1 makes every Metal library that includes <MetalPerformancePrimitives/...> fail to compile, as on a Mac below macOS 26 (engine/metal/src/mtl_rt.mm compile_try); with Control's pre-26 settings (STRATA_METAL_PROMPT=window, STRATA_METAL_PROMPT_GEMM=0, COOP_K4=0) the engine must still run (test_mac_pre26_metal_env).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_EXPERT_PROFILE",
    "backends": [
     "metal"
@@ -39595,7 +39628,7 @@
     },
     {
      "file": "engine/metal/src/mtl_rt.mm",
-     "line": 330,
+     "line": 335,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39628,7 +39661,7 @@
    "reads": [
     {
      "file": "engine/metal/src/mtl_rt.mm",
-     "line": 396,
+     "line": 401,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39661,7 +39694,7 @@
    "reads": [
     {
      "file": "engine/metal/src/mtl_rt.mm",
-     "line": 311,
+     "line": 316,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40074,7 +40107,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/prompt_chain.inc",
-     "line": 730,
+     "line": 732,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -40169,7 +40202,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/prompt_chain.inc",
-     "line": 708,
+     "line": 710,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -40333,7 +40366,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/prompt_chain.inc",
-     "line": 667,
+     "line": 669,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40545,7 +40578,7 @@
    "reads": [
     {
      "file": "engine/metal/src/mtl_rt.mm",
-     "line": 782,
+     "line": 787,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -40584,7 +40617,7 @@
    "reads": [
     {
      "file": "engine/metal/src/mtl_rt.mm",
-     "line": 798,
+     "line": 803,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40617,7 +40650,7 @@
    "reads": [
     {
      "file": "engine/metal/src/mtl_rt.mm",
-     "line": 716,
+     "line": 721,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40650,7 +40683,7 @@
    "reads": [
     {
      "file": "engine/metal/src/mtl_rt.mm",
-     "line": 709,
+     "line": 714,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40722,25 +40755,25 @@
    "reads": [
     {
      "file": "engine/metal/src/mtl_rt.mm",
-     "line": 613,
+     "line": 618,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/mtl_rt.mm",
-     "line": 613,
+     "line": 618,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/mtl_rt.mm",
-     "line": 644,
+     "line": 649,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/mtl_rt.mm",
-     "line": 644,
+     "line": 649,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -41044,7 +41077,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/prompt_chain.inc",
-     "line": 730,
+     "line": 732,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -41232,13 +41265,13 @@
    "reads": [
     {
      "file": "engine/metal/src/mtl_rt.mm",
-     "line": 448,
+     "line": 453,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/mtl_rt.mm",
-     "line": 448,
+     "line": 453,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -55922,13 +55955,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/prompt_chain.inc",
-     "line": 221,
+     "line": 223,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/prompt_chain.inc",
-     "line": 665,
+     "line": 667,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -55961,7 +55994,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/prompt_chain.inc",
-     "line": 452,
+     "line": 454,
      "backend": "metal",
      "fn": "getenv"
     }
