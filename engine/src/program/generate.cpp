@@ -204,6 +204,7 @@
 namespace strata::metal_engine {
 void set_model_shard(const char* shard1);   // metal/src/engine/window.cpp
 void set_batch_slots(int n);   // metal/src/engine/window.cpp: how many --batch slots the window keeps state for
+void loop_adapter_set(const char* path, int passes, float cd_omega, bool collapse, float lora_scale);   // metal/src/engine/loop.inc: --loop-adapter
 // batch slot b <-> the main sequence: the running state (unless kv_only) and the first `upto` cells of K/V
 bool window_slot_copy_main(bool into_slot, int slot, int64_t upto, bool kv_only, std::string& err);
 std::string draft_vocab_default();   // metal/src/engine/window.cpp: the packaged default draft subset (data/draft_vocab.bin)
@@ -1091,6 +1092,11 @@ struct Options {
     /// prompt again, the v0.1.2 behaviour).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and
     /// the PLE history (~118 MB of host RAM); the KV cache itself is positional and stays where it is.
     int prompt_cache = 6;
+    std::string loop_adapter;   ///< --loop-adapter FILE: Looped Qwen3.8-Flash-Next recurrent-core adapter (.safetensors + sibling .json), Metal
+    int loop_passes = 0;        ///< --loop-passes T (0: the window's default, 2)
+    float loop_cd_omega = 0.0f; ///< --loop-cd-omega F: LoopCD-Hidden on the core's last pass (0: off)
+    bool loop_collapse = false; ///< --loop-collapse: the core once, as the adapter's last pass (48 layers a token)
+    float loop_lora_scale = 1.0f; ///< --loop-lora-scale S: the adapter's LoRA deltas times S (1: as trained)
     int64_t conversation_cache_mib = -1; // host RAM for independent conversations; -1: not given, --serve sizes it from the free RAM (#3493), 0: off
     int conversation_cache_slots = 4;
     int conversation_cache_swap_block_mib = strata::core::conversation_cache_swap_default_block_mib;
@@ -1362,6 +1368,12 @@ void usage() {
                  "  --mtp-q4 all|proj|head  opt-in: the draft layer's projections and/or draft head as 4-bit copies\n"
                  "                       (head/all need the draft head's subset: --mtp-draft-vocab / rt/draft_vocab.bin)\n"
                  "  --mtp-draft-vocab FILE  opt-in: the draft head's token subset (default <mtp>/draft_vocab.bin)\n"
+                 "  --loop-adapter FILE  opt-in, Metal: a Looped Qwen3.8-Flash-Next adapter (ckpt_final.safetensors + .json): the core layers\n"
+                 "                       16..31 run --loop-passes times (default 2); no --batch, no conversation cache, prompts read in windows\n"
+                 "  --loop-passes T      the core's passes with --loop-adapter (2..8)\n"
+                 "  --loop-cd-omega F    LoopCD-Hidden on the core's last pass, against pass 0's output (default 0 = off)\n"
+                 "  --loop-collapse      the core once, as the adapter's last pass (pass 0's core skipped): stock speed\n"
+                 "  --loop-lora-scale S  the adapter's LoRA deltas times S (default 1, as trained; 0: no LoRAs)\n"
                  "  --draft mtp|dflash2  the draft source (default mtp); dflash2 needs --draft-model PACK (tools/dflash2_pack.py)\n"
                  "                       and loads no MTP layer (--draft-fallback mtp keeps it as the fallback) (opt-in, Flash-Next, CUDA / HIP)\n"
                  "  --draft-fallback mtp|none  with --draft dflash2 (default none): none = the MTP layer is not loaded at all, DFlash2 is the only drafter and a DFlash2 that cannot start is an error;\n"
@@ -4192,6 +4204,11 @@ int main(int argc, char** argv) {
         else if (a == "--vision") o.vision = true;
         else if (a == "--session-save-reclaim") o.session_save_reclaim = true;
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
+        else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
+        else if (a == "--loop-passes") o.loop_passes = std::atoi(next("--loop-passes"));
+        else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(next("--loop-cd-omega"), nullptr);
+        else if (a == "--loop-collapse") o.loop_collapse = true;
+        else if (a == "--loop-lora-scale") o.loop_lora_scale = std::strtof(next("--loop-lora-scale"), nullptr);
         else if (a == "--conversation-cache-swap-block-mib") {
             const std::string value = next(a.c_str());
             if (value == "-h" || (value.size() >= 2 && value[0] == '-' && value[1] == '-')) {
@@ -5461,9 +5478,19 @@ int main(int argc, char** argv) {
     // The experimental older-CPU build (STRATA_ISA_FLOOR=avx|none, compiled on that PC; #394 #595 #623) has ggml-cpu
     // for that floor, so a native pack's experts run there on ggml-cpu (every AVX2 kernel is behind cpu_avx2_ok).
     const char* isa_floor = strata::kernels::cpu::isa_floor_build();
+#if !defined(STRATA_GPU_METAL)
+    if (!o.loop_adapter.empty()) { std::fprintf(stderr, "strata generate: --loop-adapter runs on the Metal engine only\n"); return 2; }
+#endif
 #if defined(STRATA_GPU_METAL)   // Apple Silicon: every expert is on the GPU; ggml-cpu (NEON) is the only CPU expert code
     strata::metal_engine::set_model_shard(o.native_preset.c_str());   // the decode window reads the model GGUF itself
     strata::metal_engine::set_batch_slots(o.batch);
+    if (!o.loop_adapter.empty()) {
+        if (o.batch > 0) { std::fprintf(stderr, "strata generate: --loop-adapter does not run --batch slots yet\n"); return 2; }
+        // the looped core's extra K/V and GDN slots live only in the window: a parked conversation would come back without them
+        if (o.conversation_cache_mib != 0) std::fprintf(stderr, "strata generate: --loop-adapter: conversation cache off\n");
+        o.conversation_cache_mib = 0;
+        strata::metal_engine::loop_adapter_set(o.loop_adapter.c_str(), o.loop_passes, o.loop_cd_omega, o.loop_collapse, o.loop_lora_scale);
+    }
     o.mmap_experts = true;   // ... experts included: no resident copy of them (the GGUF shards in place)
     if (false) {
 #else

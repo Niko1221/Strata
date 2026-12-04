@@ -165,6 +165,37 @@ Gyro-M runs on the same kernels (checked tensor by tensor) but no Mac tested her
 checks the decoder against the format definition and the expert kernels against a double-precision reference.
 `STRATA_METAL_GYRO_TILES=0` turns off the dense-weight tiles.
 
+### Looped Flash-Next (`--loop-adapter`, opt-in)
+
+`--loop-adapter ckpt_final.safetensors [--loop-passes T]` runs a recurrent-depth adapter such as
+[alesha-pro/Looped-Qwen3.8-Flash-Next](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) (268 MB, FP32, no
+change to the model file). The core layers 16..31 run T times (default 2, up to 8) on the same weights and experts. Each extra
+pass keeps its own GDN state and K/V, starts with the adapter's workspace entry, mixes in the previous pass before every layer,
+and adds per-pass LoRAs to the core's projections. The next 8 layers carry their own LoRAs. The sibling `ckpt_final.json`
+supplies the core range, the LoRA alpha and `t_max`. Absent or `null` fields take the defaults (16, 32, 32, no slot clamp). The
+math is the CUDA fork's (`loop_adapter.cu`), with the GDN LoRAs put in the GGUF's value-head order (llama.cpp tiles the heads;
+the checkpoint groups them). `engine/metal/tests/loop_parity.cpp` checks the kernels against a double-precision reference and
+the head map against the converter's permutation. Without `--loop-adapter` nothing of it is loaded or encoded.
+
+Each token reads 64 layers' experts instead of 48, so decode is slower. `--loop-cd-omega F` adds LoopCD-Hidden after the last pass (default off).
+`--loop-collapse` runs the core once, as the adapter's last pass (pass 0's core skipped, 48 layers a token): the entry and
+mixer gates are about 1%, so pass 0's output reaches the last pass only at that level. This is not the trained computation.
+
+Measured on an M4 Max 64 GB, streamed IQ3_S (abliterated GSQ-RCO), greedy, thinking mode, DFlash2, 15 AIME 2025 problems, 12000-token
+cap: stock 15/15 correct, collapse 13/15 (two still reasoning at the cap), T=2 13/15 (two wrong answers), T=2 with
+`--loop-cd-omega 0.15` 13/15 (two wrong, 38.5K tokens / 822 s on the 12). `--loop-collapse --loop-lora-scale 0.5` (the LoRA deltas at half
+strength): 13/15 (two wrong), 36.4K tokens / 627 s on the 12, faster than stock there. `--loop-collapse --loop-lora-scale 0.25`: 15/15 correct, 42.9K tokens and about 741 s of
+decode on the 15 against stock's 50.7K and about 826 s (-15% tokens, -10% time, same answers). On all 30 AIME 2025 problems
+(12000-token cap): stock 22/30, collapse + 0.25 24/30. It solved two that stock missed (I-10, I-13) and missed none that stock
+solved; 165K tokens against 177K (-7%), decode time about the same (-2%). With a 24000-token cap on the problems that hit 12000:
+stock 26/30, collapse + 0.25 27/30 (it solves I-10 and I-13 that stock misses, stock solves I-11 that it does not), and on those
+hard problems it thinks longer (143K against 114K tokens on the six). At this sample size the two are not distinguishable. On the 12 not-first-3 problems:
+stock 42.3K tokens in 698 s of decode, collapse 46.2K in 773 s, T=2 37.1K in 793 s. Fewer tokens on most problems did not pay for the
+lost answers or, for T=2, the slower decode. On a streamed Mac the prompt runs on the prompt GEMMs with the
+extra passes (2712 tokens: 172.6 tok/s, stock 207.8, decode windows 53.0); a resident Mac's prompt chain has no extra passes, so
+there it is read in decode windows. Limits: `--batch` is refused, the conversation cache is off. DFlash2 drafting works with it
+(a tapped core layer is tapped on its last pass): greedy output is the same with and without the drafter.
+
 ## Measured (M5 Max, 128 GB)
 
 **Measured on:** Apple M5 Max, 128 GB, macOS 27.2, Qwen3.8-Flash-Next packs, greedy, 200 generated tokens, Strata engine version
