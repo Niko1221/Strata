@@ -1,3 +1,28 @@
+## 0.11.2 Windows release
+
+Hakua 0.11.2 takes in official Strata 0.2.26 (`upstream/main` at `067c61cde`, 438 commits past
+the previous merge base) with a Python three-way merge, and keeps every Hakua feature. The
+engine is rebuilt from the merged source and replaced in place in the installed engine component
+folders. The desktop, Terminal and re-stamped engine archive are 0.11.2, Control stays 0.8.0 and
+the engine source is upstream's 0.1.74.
+
+**Verified on this PC.** The engine builds serially for `sm_86` (CUDA 13.5, MSVC 14.44.35207):
+`BUILD_OK_AFTER_1_ATTEMPTS`, `strata.exe` 49,343,488 bytes, SHA-256
+`eb6bb78b507ffbf08f4330e5b12dba4c975edd41b9ff7a8f0c1dc0831ed8a80e`, answering `strata 0.1.74`,
+`flash_next` and `qwen4exp qwen35moe`. **Nine** installed engine component folders now hold that
+binary with each manifest re-hashed from disk and a `.bak` of the previous one beside it; 9 of 9
+verified by re-hashing. `tools/check`'s `py-tests` went from 55 collection errors and 7,749 tests
+to 0 errors and 10,044 tests, and the `docs` step is 7/7.
+
+**Not done.** No chat turn on real weights. 51 of 73 both-sides-changed files still hold the
+fork's bytes, so upstream's 0.2.26 edits to those are not integrated; the engine's `prefill.cpp`
+(53 conflict hunks) and `generate.cpp` (12) hold the fork's bytes by decision, because a real
+three-way was attempted on each twice and both results failed to build. `py-tools` was already
+red before this intake and still is (138 collection errors, from this fork's own tool modules).
+No app-level release gates were run. `releaseQualified=false`. The installer and CUDA components
+remain unsigned. See [the implementation log](../_docs/2026-12-05_hakua-v0112-upstream-0226-intake-release_OpenCode.md)
+and [the intake log](../_docs/2026-12-05_upstream-026-3way-merge_OpenCode.md).
+
 ## 0.11.1 Windows release
 
 Hakua 0.11.1 makes **Qwen4-35B-A3B (Uncensored)** runnable. The GGUFs
