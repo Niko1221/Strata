@@ -516,7 +516,8 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
         if chose4 and s.family:
             out.append(Notice("warn", f"{', '.join(chose4)} {'is' if len(chose4) == 1 else 'are'} for Qwen4-35B-A3B only and {'is' if len(chose4) == 1 else 'are'} not used with this model.", ""))
         return out
-    if s.model in ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS"):      # Unsloth's GGUF builds (qwen4_family.GGUF_BUILDS): never recommended, their own memory estimate (qwen4_fit.gguf_plan), no PLE file of their own
+    from strata_control import qwen4_family as _q4f                  # the GGUF builds: one list (qwen4_family.GGUF_BUILDS)
+    if s.model in _q4f.GGUF_BUILDS:      # Unsloth's GGUF builds (qwen4_family.GGUF_BUILDS): never recommended, their own memory estimate (qwen4_fit.gguf_plan), no PLE file of their own
         return _check_qwen4_gguf(s, vram_gb=vram_gb, ram_gb=ram_gb, disk_free_gb=disk_free_gb, unified=unified, vendor=vendor, cards=cards)
     be = {"amd": "hip", "apple": "metal", "intel": "sycl"}.get(str(vendor or "").lower()) or "cuda"
     try:

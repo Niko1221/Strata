@@ -5406,7 +5406,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9243
+     "line": 9288
     }
    ],
    "doc_mentions": [
@@ -8851,7 +8851,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 6838,
+     "line": 6860,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -9093,7 +9093,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7153,
+     "line": 7175,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -9152,7 +9152,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7171,
+     "line": 7193,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -9202,13 +9202,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 6766,
+     "line": 6788,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 6812,
+     "line": 6834,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -12409,7 +12409,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 6833,
+     "line": 6855,
      "backend": "cuda-hip",
      "fn": "env_on"
     },
@@ -13721,6 +13721,39 @@
    "status": "research",
    "owner": "sycl/kernels",
    "note": "[reviewed] Lane-count tuning knob for SYCL quants; measurement note only. [notes-intel-quants.md:75]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GU_NT512",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 6605,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "q4ud",
+   "note": "The decode expert kernels of the native GGUF path (native_gu_fused_kernel for gate/up, native_down_lds_kernel for down) run 512 threads (16 warps) a block instead of 256 for Q4_K / Q5_K / Q6_K / Q8_0 experts of an n_embd 2048 model (Qwen4-35B-A3B's Unsloth GGUFs): the same rows over more warps, the same per-row arithmetic, bit-identical logits. On by default on compute capability 12.0 and 8.9 (decode, RTX 5090 UD-Q4_K_XL +4.6 %, UD-Q6_K_XL +8.4 %; RTX 4090 +1.9 % / +6.1 %), off elsewhere (RTX 3090 not faster); 1 turns it on for any card, 0 off. Models with another n_embd and the IQ formats never take it.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -15756,7 +15789,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7354,
+     "line": 7394,
      "backend": "hip",
      "fn": "env_on"
     },
@@ -20441,7 +20474,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7058,
+     "line": 7080,
      "backend": "cuda-hip",
      "fn": "i8_env_int"
     }
@@ -20575,7 +20608,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 6941,
+     "line": 6963,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20713,7 +20746,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7058,
+     "line": 7080,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20759,7 +20792,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 6874,
+     "line": 6896,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20794,7 +20827,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 6872,
+     "line": 6894,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20881,7 +20914,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7015,
+     "line": 7037,
      "backend": "cuda-hip",
      "fn": "i8_env_int"
     }
@@ -38793,11 +38826,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "7b2ecb413c",
+   "first_date": "2026-12-04",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "7b2ecb413c",
+   "last_date": "2026-12-04",
    "status": "research",
    "owner": "q4-metal",
    "note": "Test hook: 1 makes every Metal library that includes <MetalPerformancePrimitives/...> fail to compile, as on a Mac below macOS 26 (engine/metal/src/mtl_rt.mm compile_try); with Control's pre-26 settings (STRATA_METAL_PROMPT=window, STRATA_METAL_PROMPT_GEMM=0, COOP_K4=0) the engine must still run (test_mac_pre26_metal_env).",
@@ -40978,7 +41011,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 13357,
+     "line": 13447,
      "value": "\"1\" if stream else \"0\""
     }
    ],
@@ -45208,7 +45241,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9242
+     "line": 9287
     }
    ],
    "doc_mentions": [
@@ -47886,7 +47919,7 @@
    "first_commit": "cc169b5ea6",
    "first_date": "2026-12-04",
    "since": null,
-   "last_commit": "b1808a0f48",
+   "last_commit": "f0193c5daa",
    "last_date": "2026-12-04",
    "status": "rollback",
    "owner": "q4lite",
@@ -50243,7 +50276,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7948,
+     "line": 8003,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57410,7 +57443,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_kv_elastic.cu",
-     "line": 135,
+     "line": 137,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -57424,10 +57457,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "",
+   "first_commit": "34b21d389c",
    "first_date": "2026-12-04",
    "since": null,
-   "last_commit": "",
+   "last_commit": "34b21d389c",
    "last_date": "2026-12-04",
    "status": "rollback",
    "owner": "q4lite",
@@ -60501,7 +60534,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 9217,
+     "line": 9262,
      "value": "6"
     },
     {
@@ -63246,7 +63279,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 6793,
+     "line": 6815,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -63291,7 +63324,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 6786,
+     "line": 6808,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -63332,7 +63365,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 6791,
+     "line": 6813,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -63420,7 +63453,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 6783,
+     "line": 6805,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -69461,13 +69494,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7156,
+     "line": 7178,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7195,
+     "line": 7217,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
