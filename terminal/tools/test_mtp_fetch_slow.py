@@ -273,7 +273,7 @@ class Sources(unittest.TestCase):
                 returncode = mtp_fetch.SLOW
 
             def fake_run(cmd, **kw):
-                calls.append(Path(cmd[3]).name)
+                calls.append(Path(cmd[1]).name)
                 return R()
 
             warned = []
