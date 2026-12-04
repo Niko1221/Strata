@@ -77,7 +77,7 @@ struct Opts {
     int vram_cap_mib = 0;               // --vram-cap-mib N: tests: an emulated card of N MiB (a ballast holds the rest)
     int kv_init_cells = 8192;           // --kv-init-cells N: KV cells mapped at start with --elastic
     int ring_slots = 0;                 // --ring-slots N: slots of the SSD tier's pinned ring (default 1024)
-    std::string ple_io = "auto";         // --ple-io auto|direct|ram: the PLE (engram) table. auto: locked in RAM when it fits the RAM left after the experts, else read from the drive; direct: always the drive; ram: always RAM
+    std::string ple_io = "auto";         // --ple-io auto|direct|ram|mmap: the PLE (engram) table. auto: locked in RAM when it fits the RAM left after the experts, else read from the drive; direct: always the drive; ram: always RAM
     long long ram_budget_mib = -1;      // --ram-budget-mib N: pinned RAM the expert tier may hold; the coldest experts beyond it are read from the model file (the SSD tier). -1 auto: physical RAM less --ram-reserve-mib (2 GiB); 0: no limit
 };
 
@@ -341,14 +341,14 @@ int main(int argc, char** argv) {
         const uint64_t pinned = el_mode == 1 ? el_experts.pinned_bytes() : model.expert_host_bytes;
         const uint64_t room = cap > pinned ? cap - pinned : 0;
         const uint64_t need = ple.table_bytes();
-        if (o.ple_io == "ram" || (cap > 0 && need + (1ull << 30) <= room)) {
+        if (o.ple_io == "ram" || o.ple_io == "mmap" || (cap > 0 && need + (1ull << 30) <= room)) {
             strata::kernels::PleIoOptions rio;
             rio.mode = strata::kernels::PleIo::Mmap;
-            rio.lock = true;
+            rio.lock = o.ple_io != "mmap";   // mmap: mapped, not locked (the OS file cache holds the pages as far as the RAM allows)
             ple.close();
             std::string perr;
-            if (ple.open(o.ple, perr, rio) && ple.locked()) {
-                std::printf("PLE table: locked in RAM (%.1f GiB; RAM budget %.1f GiB, experts pinned %.1f GiB): no PLE read touches the drive\n", need / 1073741824.0, cap / 1073741824.0, pinned / 1073741824.0);
+            if (ple.open(o.ple, perr, rio) && (ple.locked() || o.ple_io == "mmap")) {
+                std::printf("PLE table: %s in RAM (%.1f GiB; RAM budget %.1f GiB, experts pinned %.1f GiB)\n", ple.locked() ? "locked" : "mapped", need / 1073741824.0, cap / 1073741824.0, pinned / 1073741824.0);
             } else {
                 std::fprintf(stderr, "PLE table: the lock in RAM failed (%s): reading rows from the drive\n", perr.c_str());
                 ple.close();
