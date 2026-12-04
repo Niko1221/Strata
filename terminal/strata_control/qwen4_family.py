@@ -45,11 +45,34 @@ EXE = program_file(GGUF_PROGRAM)                             # the GGUF build's 
 STRATA_EXE = program_file(STRATA_PROGRAM)
 
 
-def exe_reference(build=None) -> str:
-    """The run config's `exe` of a build: "component:strata-q4-lite" for the GGUF build (the component's own program, `strata`: byte-identical to what setup wrote before),
-    "component:strata-q4-lite/strata-q4-lite" for the .strata builds (the same folder, the standalone host)."""
+#: THE program table: which program of the component a build runs on, by (source, backend).  The GGUF build and every Mac build run on `strata` (the qwen4exp engine at q4_lite: on a Mac the
+#: .strata tiers are converted to a dense GGUF plus the .strata experts, see METAL_* below); the .strata tiers on NVIDIA and AMD run on the standalone host `strata-q4-lite`.
+PROGRAM_BY_SOURCE_BACKEND = {("strata", "cuda"): STRATA_PROGRAM, ("strata", "hip"): STRATA_PROGRAM, ("strata", "metal"): GGUF_PROGRAM,
+                             ("gguf", "cuda"): GGUF_PROGRAM, ("gguf", "hip"): GGUF_PROGRAM, ("gguf", "metal"): GGUF_PROGRAM}
+
+
+def program_for(build=None, backend=None) -> str:
+    """The program of the component this build runs on for this backend (no backend means cuda; an unknown build is the GGUF build's `strata`)."""
+    src = "strata" if build in BUILDS else "gguf"
+    return PROGRAM_BY_SOURCE_BACKEND.get((src, str(backend or "cuda").lower()), GGUF_PROGRAM)
+
+
+def uses_standalone_host(build=None, backend=None) -> bool:
+    """Does this build run on the standalone `strata-q4-lite` (a .strata tier on NVIDIA or AMD)?  False for the GGUF build and for every build on a Mac."""
+    return program_for(build, backend) == STRATA_PROGRAM
+
+
+def uses_metal_converter(build=None, backend=None) -> bool:
+    """Is this build a .strata tier on a Mac (converted at install: METAL_* below, runs on `strata`)?"""
+    return build in BUILDS and str(backend or "").lower() == "metal"
+
+
+def exe_reference(build=None, backend=None) -> str:
+    """The run config's `exe` of a build: "component:strata-q4-lite" for a build that runs on the component's own program `strata` (the GGUF build, and every build on a Mac: byte-identical to what
+    setup wrote before), "component:strata-q4-lite/strata-q4-lite" for a .strata tier on NVIDIA or AMD (the same folder, the standalone host)."""
     from strata_control import engine_component as ec
-    return ec.program_reference(COMPONENT, "" if is_gguf_build(build) or build not in BUILDS else STRATA_PROGRAM)
+    program = program_for(build, backend)
+    return ec.program_reference(COMPONENT, "" if program == GGUF_PROGRAM else program)
 
 
 def program_of(exe) -> str:
@@ -211,6 +234,9 @@ STRATA_BUILD_FLAGS = {"model": "--model", "ple": "--ple-gguf", "ctx": "--max-ctx
 #: which flags the strata-q4-lite engine takes today (CORE-API.md section 0): flip each to True when CORE-API.md / `strata-q4-lite --version` says it is there.  mtp (+ --spec K): the MTP worker, ETA
 #: 11:30; vision: after text + Loop; loop: Q4-LOOP's strata spelling `--loop 2 --loop-file PATH`; serve: the engine's `--serve` (SHIP worker), without which a strata build cannot be started by Strata.
 STRATA_BUILD_FLAG_READY = {"model": True, "ple": True, "ctx": True, "device": True, "mtp": False, "vision": False, "loop": False, "serve": True}
+#: what a .strata tier takes on a Mac (Metal): converted at install and run on `strata` (qwen4exp), so the draft layer (`--mtp <rt> --spec 2`) and pictures (Vision.strata converted to the mmproj, the Metal
+#: tower) work today; Loop is coming (LOOP_READY).  ONE table, mirrored in app/host/server/qwen4.mjs and src/lib/qwen4.ts (the host test parses this dict and pins the three).
+STRATA_METAL_READY = {"mtp": True, "vision": True, "loop": False}
 STRATA_SPEC_ARGS = ["--spec", "4"]            # with --mtp PATH on a strata build (K is the engine's to confirm; only written when STRATA_BUILD_FLAG_READY["mtp"])
 STRATA_LOOP_PASSES = "2"                      # `--loop 2`
 STRATA_LOOP_FLAGS = (STRATA_BUILD_FLAGS["loop"], STRATA_BUILD_FLAGS["loop_file"])
@@ -226,15 +252,22 @@ STRATA_GEN_KEYS = ("temperature", "top_p", "top_k", "min_p", "seed", "penalty_re
 STRATA_TOP_K_CAP = 64
 STRATA_COMING_NOTE = "Coming with the engine: the draft layer (MTP) and picture reading are not in the engine for this build yet. They stay off for now."
 STRATA_SERVE_NOTE = "The engine's server mode is not in this build yet: this build starts when the engine for it is updated."
+METAL_COMING_NOTE = "Picture reading is off for this build on this Mac: the tool that prepares it is not in this Strata, or it did not finish. Everything else works."
 
 
-def mtp_ready(build) -> bool:
-    """Does the engine take the MTP sidecar for this build?  The GGUF build: yes (its drafter runtime); a .strata build: STRATA_BUILD_FLAG_READY["mtp"] (not yet)."""
+def mtp_ready(build, backend=None) -> bool:
+    """Does the engine take the MTP sidecar for this build?  The GGUF build: yes (its drafter runtime); a .strata tier on a Mac: yes (the Metal drafter, `--mtp <rt> --spec 2`, Q4-METAL); a .strata
+    tier on the standalone host: STRATA_BUILD_FLAG_READY["mtp"] (not yet)."""
+    if uses_metal_converter(build, backend):
+        return bool(STRATA_METAL_READY["mtp"])
     return True if build in GGUF_BUILDS else bool(STRATA_BUILD_FLAG_READY["mtp"]) if build in BUILDS else False
 
 
-def vision_ready(build) -> bool:
-    """Does the engine read pictures for this build?  The GGUF build: yes (strata-vision with the mmproj); a .strata build: STRATA_BUILD_FLAG_READY["vision"] (not yet)."""
+def vision_ready(build, backend=None) -> bool:
+    """Does the engine read pictures for this build?  The GGUF build: yes (strata-vision with the mmproj); a .strata tier on a Mac: yes (Vision.strata converted to the mmproj, the Metal tower);
+    a .strata tier on the standalone host: STRATA_BUILD_FLAG_READY["vision"] (not yet)."""
+    if uses_metal_converter(build, backend):
+        return bool(STRATA_METAL_READY["vision"])
     return True if build in GGUF_BUILDS else bool(STRATA_BUILD_FLAG_READY["vision"]) if build in BUILDS else False
 
 
@@ -318,6 +351,69 @@ def gguf_spec_args(k=None) -> list[str]:
     """The speculative flags of the GGUF build with the drafter: `--spec K --spec-min-p 0.5`."""
     return ["--spec", str(int(k) if k else GGUF_SPEC_DEFAULT_K), "--spec-min-p", GGUF_SPEC_MIN_P]
 GGUF_ABOUT = "Unsloth's UD-Q4_K_XL GGUF of the model, community-supported (the same engine reads it); setup prepares it for the engine, which takes a few minutes"
+
+
+# ---- the Mac install of the .strata tiers (Q4-METAL, INT #36): the tier's dense half is converted to a qwen4exp GGUF, the routed experts stay in the .strata (read through the key qwen4exp.strata_experts),
+#: and the engine is `strata` (Metal).  Everything is made once, under the tier's own folder D = <models>/qwen4-35b-a3b/metal/<tier>/:
+#:   D/<Tier>.gguf            qwen4_strata_to_gguf.py --strata <Tier>.strata --hf-dir D/hf --ple-gguf <PLE> --out D/<Tier>.gguf   (the .strata must stay where it is: its path is in the GGUF)
+#:   D/mtp/mtp-q2_0.gguf      qwen4_mtp_strata_to_gguf.py --strata MTP.strata --out D/mtp/mtp-q2_0.gguf   and the folder D/mtp/rt (the engine reads the GGUF next to the rt folder it is given)
+#:   D/pack/                  iq_pack.py --gguf D/<Tier>.gguf --out D/pack --compat-bf16, then qwen4_strata_pack_fix.py D/pack
+#:   D/profile.bin            the neutral 40 x 256 expert profile (the same STRP bytes as write_uniform_profile)
+#:   D/hf/                    the layout the converter reads: tokenizer-compat/{tokenizer.json, tokenizer_config.json, chat_template.jinja} and generation_config.json
+#:   D/vision/mmproj-Qwen4-35B-A3B-Vision.gguf   qwen4_vision_strata_to_gguf.py --strata Qwen4-35B-A3B-Vision.strata --out <that file> (about 1 s, 0.9 GB, tensor-identical to Unsloth's mmproj-BF16.gguf, so the
+#:                            existing picture reader takes it: the config's "vision" section {exe: strata-vision, mmproj, model: D/<Tier>.gguf, gpu: true} and a bare --vision in the engine args)
+METAL_TOOLS = {"to_gguf": "tools/qwen4_strata_to_gguf.py", "mtp_to_gguf": "tools/qwen4_mtp_strata_to_gguf.py", "pack_fix": "tools/qwen4_strata_pack_fix.py", "iq_pack": "tools/iq_pack.py",
+               "vision_to_gguf": "tools/qwen4_vision_strata_to_gguf.py"}
+METAL_VISION_GGUF = "mmproj-Qwen4-35B-A3B-Vision.gguf"
+METAL_SUBDIR = "metal"                                       # <models>/qwen4-35b-a3b/metal/<tier>/
+METAL_MTP_GGUF = "mtp-q2_0.gguf"
+METAL_PROFILE_FILE = "profile.bin"
+#: the engine's start line on a Mac (Q4-METAL): strata --pack D/pack --native D/<Tier>.gguf --native-dense-gguf D/<Tier>.gguf --ple-gguf <PLE> --expert-profile D/profile.bin --expert-cache 64
+#: --mmap-experts --prefill auto --spec 2 [--mtp D/mtp/rt] --max-context N; the environment below is part of the recipe (measured on an M5 Max).
+METAL_RUN_ARGS = ["--expert-cache", "64", "--mmap-experts", "--prefill", "auto"]
+METAL_SPEC_ARGS = ["--spec", "2"]
+METAL_ENV = {"STRATA_METAL_STREAM": "0", "STRATA_HC_Q8": "0", "STRATA_PREFILL_CPU_SHARE": "0"}
+#: the tokenizer files the converter reads, by name, and where each sits in its HF directory (the repo's tokenizer/ folder is flat, the converter wants tokenizer-compat/ for three of them)
+HF_DIR_LAYOUT = {"tokenizer.json": "tokenizer-compat/tokenizer.json", "tokenizer_config.json": "tokenizer-compat/tokenizer_config.json",
+                 "chat_template.jinja": "tokenizer-compat/chat_template.jinja", "generation_config.json": "generation_config.json"}
+
+
+def metal_paths(models_folder, build: str) -> dict:
+    """Every file of the Mac install of one tier, as paths: {"dir", "gguf", "pack", "profile", "mtp_dir", "mtp_gguf", "mtp_rt", "hf"}."""
+    d = Path(models_folder) / METAL_SUBDIR / build.lower()
+    return {"dir": d, "gguf": d / (build + ".gguf"), "pack": d / "pack", "profile": d / METAL_PROFILE_FILE, "mtp_dir": d / "mtp", "mtp_gguf": d / "mtp" / METAL_MTP_GGUF,
+            "mtp_rt": d / "mtp" / "rt", "hf": d / "hf", "vision_dir": d / "vision", "mmproj": d / "vision" / METAL_VISION_GGUF}
+
+
+def metal_engine_args(paths: dict, ple, ctx=None, vision: bool = False) -> list[str]:
+    """The engine's arguments of a .strata tier on a Mac: the converted GGUF as trunk and dense half, the pack, the PLE table, the neutral profile, `--spec 2`.  The MTP runtime is NOT here: it is the run
+    config's `qwen4_mtp` key (serve adds `--mtp <rt>` at the start, so Auto / On / Off decide).  NEVER a `--kv`: the Metal window keeps the K/V cache in int8 only and ignores the flag (Q4-METAL).
+    `vision`: the bare `--vision` (the picture reader itself is the config's "vision" section, metal_vision_section), like the GGUF build and Flash-Next."""
+    out = ["--pack", str(paths["pack"]), "--native", str(paths["gguf"]), "--native-dense-gguf", str(paths["gguf"]), "--ple-gguf", str(ple), "--expert-profile", str(paths["profile"]), *METAL_RUN_ARGS,
+           *METAL_SPEC_ARGS]
+    if vision:
+        out += ["--vision"]
+    if ctx:
+        out += ["--max-context", str(int(ctx))]
+    return out
+
+
+def metal_vision_section(reader, paths: dict, max_tokens: int) -> dict:
+    """The run config's "vision" section of a Mac tier: the picture reader program `strata-vision` of the engine package, the mmproj converted from Vision.strata, the converted model (opened vocab-only)
+    and the Metal tower on (`gpu`: true is the Mac build's default)."""
+    return {"exe": str(reader), "mmproj": str(paths["mmproj"]), "model": str(paths["gguf"]), "gpu": True, "max_tokens": int(max_tokens)}
+
+
+def build_hf_dir(found: dict, hf) -> Path:
+    """The directory the converter reads, made from the flat tokenizer files: `found` is {file name: path}; each is copied to its place in HF_DIR_LAYOUT under `hf` (a copy already there is kept)."""
+    import shutil
+    hf = Path(hf)
+    for name, rel in HF_DIR_LAYOUT.items():
+        dst = hf / rel
+        if not dst.is_file():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(found[name], dst)
+    return hf
 
 
 # ---- the K/V cache format (owner 2026-12-04; Q4-KV's measurements on UD-Q4_K_XL, A6000, 36 probes, KL against fp16: int8 0.0070, k8v4 0.0101, q4_0 0.0113; int8 prefill at 32K 3604 tok/s against 2841) ----
@@ -512,10 +608,13 @@ def engine_args(model: str | os.PathLike, *, ple: str | os.PathLike | None = Non
     return out
 
 
-def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gguf: bool = False, spec_k=None) -> list[str]:
-    """The sidecar's flags for a start: nothing for off or no file; `--mtp FILE` for auto and on (the engine's own rule decides in auto, as for the other speculative sidecars).  PROVISIONAL (see ENGINE_FILE_FLAGS)."""
+def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gguf: bool = False, spec_k=None, metal: bool = False) -> list[str]:
+    """The sidecar's flags for a start: nothing for off or no file; `--mtp FILE` for auto and on (the engine's own rule decides in auto, as for the other speculative sidecars).  PROVISIONAL (see ENGINE_FILE_FLAGS).
+    On a Mac (`metal`, a .strata tier): `--mtp <rt>` only, the depth stays the `--spec 2` already in the arguments (Q4-METAL's measurements)."""
     if not mtp or str(mode or "auto").lower() == "off":
         return []
+    if metal:
+        return [ENGINE_FILE_FLAGS["mtp"], str(mtp)]
     if not gguf:                                           # a .strata build: the engine's own spelling, only when it takes it (STRATA_BUILD_FLAG_READY["mtp"])
         return [STRATA_BUILD_FLAGS["mtp"], str(mtp), *STRATA_SPEC_ARGS] if STRATA_BUILD_FLAG_READY["mtp"] else []
     return [ENGINE_FILE_FLAGS["mtp"], str(mtp)] + gguf_spec_args(spec_k)

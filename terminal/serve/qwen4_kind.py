@@ -104,12 +104,14 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     args = list(base_args)
     info = probe(exe, args, cfg) if exe and ("--vision" in args or cfg.get(qwen4_family.MTP_CONFIG_KEY)) else None
     build = qwen4_family.build_of_model_name(cfg.get("model_name"))
-    if "--vision" in args and (not qwen4_family.vision_ready(build) or (info or {}).get("images") != "1"):          # a .strata build: the engine takes no --vision yet (it would exit 2)
+    be = str(cfg.get("backend") or "cuda").lower()
+    metal = qwen4_family.uses_metal_converter(build, be)                   # a .strata tier on a Mac: the converted GGUF on `strata` (--mtp <rt> with the --spec 2 already in the arguments)
+    if "--vision" in args and (not qwen4_family.vision_ready(build, be) or (info or {}).get("images") != "1"):          # a .strata build: the engine takes no --vision yet (it would exit 2)
         args = _without(args, ("--vision", "--vision-device", "--vision-max-pixels"))
         if announce:
             print(f"[strata] {NO_IMAGES_NOTE}", flush=True)
     mtp = cfg.get(qwen4_family.MTP_CONFIG_KEY)
-    if mtp and not qwen4_family.mtp_ready(build):                        # a .strata build: the engine takes no --mtp yet (it would exit 2): the key is ignored
+    if mtp and not qwen4_family.mtp_ready(build, be):                    # a .strata build on the standalone host: the engine takes no --mtp yet (it would exit 2): the key is ignored
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.STRATA_COMING_NOTE}", flush=True)
         mtp = None
@@ -119,10 +121,10 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 print(f"[strata] {NO_MTP_NOTE}", flush=True)
         else:
             gguf = qwen4_family.is_gguf_build(qwen4_family.build_of_model_name(cfg.get("model_name")))
-            if gguf:                                                    # the plain start has --spec 2 (a native pack needs >= 2); with the drafter it is --spec 4 --spec-min-p 0.5
+            if gguf:                                                    # the plain start has --spec 2 (a native pack needs >= 2); with the drafter it is --spec K --spec-min-p 0.5
                 args = _without(args, ("--spec", "--spec-min-p"))
             spec_k = cfg.get(qwen4_family.MTP_SPEC_CONFIG_KEY)                      # the K the launcher / setup chose for this card (default 3)
-            args += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto", gguf=gguf, spec_k=spec_k if isinstance(spec_k, int) and not isinstance(spec_k, bool) else None)
+            args += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto", gguf=gguf, spec_k=spec_k if isinstance(spec_k, int) and not isinstance(spec_k, bool) else None, metal=metal)
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     backend = cfg.get("backend") or "cuda"
     if not qwen4_family.loop_ready(build, backend):                      # Loop is coming for this build on this backend: an old config's key and flags are ignored
@@ -156,7 +158,7 @@ def is_strata_build(cfg: dict | None) -> bool:
         return False
     from strata_control import qwen4_family
     build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
-    return build in qwen4_family.BUILDS
+    return qwen4_family.uses_standalone_host(build, cfg.get("backend")) if build in qwen4_family.BUILDS else False
 
 
 def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
@@ -210,7 +212,7 @@ def engine_serves(cfg: dict, exe: str | None = None) -> bool:
     build = qwen4_family.build_of_model_name((cfg or {}).get("model_name"))
     if build is None:                                       # an unknown model (a custom file): the generic start decides
         return True
-    if qwen4_family.is_gguf_build(build):
+    if qwen4_family.is_gguf_build(build) or not qwen4_family.uses_standalone_host(build, (cfg or {}).get("backend")):         # the GGUF build and every Mac build run on `strata`, which serves
         return True
     if qwen4_family.strata_serve_ready():
         return True
