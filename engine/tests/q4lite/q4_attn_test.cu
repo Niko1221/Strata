@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -102,16 +103,53 @@ static bool graph_step(const AttnShape& s, const AttnWeights& w, const AttnState
     return true;
 }
 
+// --graphwin: verify windows through captured graphs (one verify graph and one commit graph per window size n; the accepted count goes in as a device int, the position
+// through attn_win_set_pos), replayed for every window of that size
+struct WinGraphs { cudaGraphExec_t v = nullptr, c = nullptr; };
+static std::map<int, WinGraphs> g_wg;
+static int32_t* g_keep = nullptr;
+static AttnWinDev g_win;
+static float *gw_q = nullptr, *gw_k = nullptr, *gw_v = nullptr, *gw_ix = nullptr;       // attention window inputs (fixed addresses)
+static float *gw_qkv = nullptr, *gw_z = nullptr, *gw_a = nullptr, *gw_b = nullptr;     // GDN window inputs
+
+static void win_set_keep(int keep, cudaStream_t st) { CK(cudaMemcpyAsync(g_keep, &keep, 4, cudaMemcpyHostToDevice, st)); CK(cudaStreamSynchronize(st)); }
+template <class FV, class FC>
+static bool win_graphs(int n, cudaStream_t st, FV fv, FC fc, std::string& err) {
+    if (g_wg.count(n)) return true;
+    // warm-up (eager): verify, then commit nothing (keep 0) so the state is as before
+    win_set_keep(0, st);
+    if (!fv(err) || !fc(err)) return false;
+    CK(cudaStreamSynchronize(st));
+    WinGraphs g;
+    for (int which = 0; which < 2; ++which) {
+        CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        const bool ok = which == 0 ? fv(err) : fc(err);
+        cudaGraph_t gr = nullptr;
+        CK(cudaStreamEndCapture(st, &gr));
+        if (!ok) return false;
+        CK(cudaGraphInstantiate(which == 0 ? &g.v : &g.c, gr, 0));
+        cudaGraphDestroy(gr);
+    }
+    g_wg[n] = g;
+    std::printf("window graphs captured for n=%d\n", n);
+    return true;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: q4_attn_test DIR [--no-tc] [--fp32-indexer] [--time]\n"); return 2; }
     DIR = argv[1];
-    bool no_tc = false, fp32_ix = false, do_time = false, use_graph = false;
+    bool no_tc = false, fp32_ix = false, do_time = false, use_graph = false, use_gw = false;
+    int arg_maxn = 0, arg_maxctx = 0, bigrun = 0;
     int bench_ctx = 0;
     for (int i = 2; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--no-tc")) no_tc = true;
         else if (!std::strcmp(argv[i], "--fp32-indexer")) fp32_ix = true;
         else if (!std::strcmp(argv[i], "--time")) do_time = true;
         else if (!std::strcmp(argv[i], "--graph")) use_graph = true;
+        else if (!std::strcmp(argv[i], "--graphwin")) use_gw = true;
+        else if (!std::strcmp(argv[i], "--maxn") && i + 1 < argc) arg_maxn = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--bigrun") && i + 1 < argc) bigrun = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--maxctx") && i + 1 < argc) arg_maxctx = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--bench") && i + 1 < argc) bench_ctx = std::atoi(argv[++i]);
     }
     MKDIR((DIR + "/gpu").c_str());
@@ -159,7 +197,25 @@ int main(int argc, char** argv) {
             float* b = upload("op" + std::to_string(i) + ".b.f32");
             bool ok;
             if (o.kind == "run") ok = gdn_run(s, w, state, sc, qkv, z, a, b, o.n, y, st, err);
-            else {
+            else if (use_gw) {
+                if (!g_keep) {
+                    CK(cudaMalloc(&g_keep, 16));
+                    CK(cudaMalloc(&gw_qkv, (size_t) 16 * s.conv_dim() * 4)); CK(cudaMalloc(&gw_z, (size_t) 16 * s.val_dim() * 4));
+                    CK(cudaMalloc(&gw_a, 16 * s.hv * 4)); CK(cudaMalloc(&gw_b, 16 * s.hv * 4));
+                }
+                auto fv = [&](std::string& e) { return gdn_verify(s, w, state, sc, vb, gw_qkv, gw_z, gw_a, gw_b, o.n, y, st, e); };
+                auto fc = [&](std::string& e) { return gdn_commit_dev(s, w, state, sc, vb, o.n, g_keep, st, e); };
+                CK(cudaMemcpyAsync(gw_qkv, qkv, (size_t) o.n * s.conv_dim() * 4, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(gw_z, z, (size_t) o.n * s.val_dim() * 4, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(gw_a, a, (size_t) o.n * s.hv * 4, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(gw_b, b, (size_t) o.n * s.hv * 4, cudaMemcpyDeviceToDevice, st));
+                ok = win_graphs(o.n, st, fv, fc, err);
+                if (ok) {
+                    CK(cudaGraphLaunch(g_wg[o.n].v, st));
+                    win_set_keep(o.keep, st);
+                    CK(cudaGraphLaunch(g_wg[o.n].c, st));
+                }
+            } else {
                 ok = gdn_verify(s, w, state, sc, vb, qkv, z, a, b, o.n, y, st, err);
                 if (ok) ok = gdn_commit(s, w, state, sc, vb, o.keep, st, err);
             }
@@ -182,7 +238,7 @@ int main(int argc, char** argv) {
         }
     } else {
         AttnShape s;
-        const int max_n = 1024, max_ctx = 8192;
+        const int max_n = arg_maxn ? arg_maxn : 1024, max_ctx = arg_maxctx ? arg_maxctx : 8192;
         std::string e2;
         if (!attn_global_init(s, max_ctx, e2)) { std::fprintf(stderr, "%s\n", e2.c_str()); return 2; }
         float *qw = upload("w.q_norm.f32"), *kw = upload("w.k_norm.f32"), *iqw = upload("w.ix_q_ln.f32"), *ikw = upload("w.ix_k_ln.f32");
@@ -220,7 +276,30 @@ int main(int argc, char** argv) {
             bool ok;
             if (o.kind == "run" && o.n == 1 && use_graph) ok = graph_step(s, w, state, sc, q, k, v, ix, pos, out, st, err);
             else if (o.kind == "run") ok = attn_run(s, w, state, sc, q, k, v, ix, o.n, pos, out, st, err, opt);
-            else {
+            else if (use_gw) {
+                if (!g_keep) {
+                    CK(cudaMalloc(&g_keep, 16));
+                    void* wm = nullptr;
+                    CK(cudaMalloc(&wm, attn_win_dev_bytes(s)));
+                    attn_win_dev_assign(s, wm, g_win);
+                    CK(cudaMalloc(&gw_q, (size_t) 16 * s.nh * 2 * s.hd * 4)); CK(cudaMalloc(&gw_k, (size_t) 16 * s.kv_width() * 4));
+                    CK(cudaMalloc(&gw_v, (size_t) 16 * s.kv_width() * 4)); CK(cudaMalloc(&gw_ix, (size_t) 16 * s.ix_width() * 4));
+                }
+                auto fv = [&](std::string& e) { return attn_window_dev(s, w, state, sc, g_win, vb, o.n, gw_q, gw_k, gw_v, gw_ix, out, st, e); };
+                auto fc = [&](std::string& e) { return attn_window_commit_dev(s, w, state, g_win, vb, o.n, g_keep, st, e); };
+                CK(cudaMemcpyAsync(gw_q, q, (size_t) o.n * s.nh * 2 * s.hd * 4, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(gw_k, k, (size_t) o.n * s.kv_width() * 4, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(gw_v, v, (size_t) o.n * s.kv_width() * 4, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(gw_ix, ix, (size_t) o.n * s.ix_width() * 4, cudaMemcpyDeviceToDevice, st));
+                attn_win_set_pos(s, g_win, pos, o.n, st);
+                ok = win_graphs(o.n, st, fv, fc, err);   // warm-up + capture use the positions just set (eager verify writes the window, the keep-0 commit restores the tail)
+                if (ok) {
+                    attn_win_set_pos(s, g_win, pos, o.n, st);
+                    CK(cudaGraphLaunch(g_wg[o.n].v, st));
+                    win_set_keep(o.keep, st);
+                    CK(cudaGraphLaunch(g_wg[o.n].c, st));
+                }
+            } else {
                 ok = attn_run(s, w, state, sc, q, k, v, ix, o.n, pos, out, st, err, opt, &vb);
                 if (ok) ok = attn_rollback(s, w, state, sc, vb, o.keep, st, err, opt);
             }
@@ -241,6 +320,42 @@ int main(int argc, char** argv) {
             cudaEventRecord(e1, st); cudaEventSynchronize(e1);
             float ms; cudaEventElapsedTime(&ms, e0, e1);
             std::printf("TIME attention decode step at ctx %d (norm+rope, kv, indexer, select, attn, gate; 1 layer): %.1f us\n", ctx, ms * 1000.0f / 100);
+        }
+        if (bigrun > 0 && !bad) {   // one attn_run of `bigrun` tokens (op0's inputs tiled): the long-chunk limits; checks only that it runs and the output is finite
+            const int mc = (bigrun + 64 + 3) / 4 * 4;
+            attn_global_init(s, mc, e2);
+            void* stm2 = nullptr; void* scm2 = nullptr;
+            CK(cudaMalloc(&stm2, attn_state_bytes(s, mc)));
+            CK(cudaMalloc(&scm2, attn_scratch_bytes(s, bigrun, mc)));
+            AttnState st2; AttnScratch sc2;
+            attn_state_assign(s, mc, stm2, st2);
+            attn_state_reset(s, st2, st);
+            attn_scratch_assign(s, bigrun, mc, scm2, sc2);
+            const int n0 = ops[0].n;
+            size_t c0 = 0;
+            float* q0 = upload("op0.q.f32", &c0); float* k0 = upload("op0.k.f32"); float* v0 = upload("op0.v.f32"); float* ix0 = upload("op0.idx.f32");
+            float *q = nullptr, *k = nullptr, *v = nullptr, *ix = nullptr, *o2 = nullptr;
+            const size_t wq = (size_t) s.nh * 2 * s.hd, wk = (size_t) s.kv_width(), wi = (size_t) s.ix_width();
+            CK(cudaMalloc(&q, (size_t) bigrun * wq * 4)); CK(cudaMalloc(&k, (size_t) bigrun * wk * 4)); CK(cudaMalloc(&v, (size_t) bigrun * wk * 4));
+            CK(cudaMalloc(&ix, (size_t) bigrun * wi * 4)); CK(cudaMalloc(&o2, (size_t) bigrun * s.q_width() * 4));
+            for (int t = 0; t < bigrun; ++t) {
+                const int r = t % n0;
+                CK(cudaMemcpyAsync(q + (size_t) t * wq, q0 + (size_t) r * wq, wq * 4, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(k + (size_t) t * wk, k0 + (size_t) r * wk, wk * 4, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(v + (size_t) t * wk, v0 + (size_t) r * wk, wk * 4, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(ix + (size_t) t * wi, ix0 + (size_t) r * wi, wi * 4, cudaMemcpyDeviceToDevice, st));
+            }
+            CK(cudaStreamSynchronize(st));
+            auto t0 = std::chrono::steady_clock::now();
+            const bool ok = attn_run(s, w, st2, sc2, q, k, v, ix, bigrun, 0, o2, st, err, opt);
+            CK(cudaStreamSynchronize(st));
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::vector<float> h((size_t) bigrun * s.q_width());
+            CK(cudaMemcpy(h.data(), o2, h.size() * 4, cudaMemcpyDeviceToHost));
+            size_t nonfinite = 0;
+            for (float f : h) if (!(f == f) || f > 1e30f || f < -1e30f) ++nonfinite;
+            std::printf("BIGRUN N=%d: %s %s, %.1f ms (%.0f tokens/s per layer), %zu non-finite outputs\n", bigrun, ok ? "ok" : "FAILED", ok ? "" : err.c_str(), ms, bigrun / (ms / 1000.0), nonfinite);
+            if (!ok || nonfinite) bad = 1;
         }
         if (bench_ctx > 0 && !bad) {   // timing only: fill a long context with the first op's inputs repeated (random data), then time decode steps at its end
             const int mc = (bench_ctx + 64 + 3) / 4 * 4;
