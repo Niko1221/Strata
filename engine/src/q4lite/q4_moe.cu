@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <type_traits>
@@ -489,9 +490,9 @@ __global__ void __launch_bounds__(128) k_grouped(const uint8_t* __restrict__ sec
 // activations come pre-split by k_split_act into fp16 terms (hi + lo = 22 bits, mid for the 3-term mode, MODE & 4: hi only) with a power-of-two scale per 64-group; the tensor cores form the
 // group sums in fp32 (mma m16n8k16 on sm_80+, two k8 steps on sm_75, WMMA on sm_70: Ling's helpers) and each group sum is scaled by eff * (1 / activation scale) in fp32.  This is the arithmetic of
 // Ling's moe_tc (ling32_moe_tc.cu) for the codes it has, extended by the codes 1 (S1.5) and 7 (S2_E8P) and by the activation pre-split.  Not on HIP (the scalar grouped kernels stay there).
-#if !defined(STRATA_USE_HIP)
 constexpr int kTcM = 64, kTcLd = 72, kTcCl = kTcM + 4;
 
+#if !defined(STRATA_USE_HIP)
 template <int C>
 struct TcStage {   // the staged superblock of 64 rows (4-byte cp.async words covering a span of sb_bytes(C) at any byte offset), padded to 128 B
     static constexpr int kB = sb_bytes(C);
@@ -513,10 +514,16 @@ __device__ __forceinline__ const uint8_t* tc_stage_row(const uint8_t* stage, con
     const uint64_t ua = reinterpret_cast<uint64_t>(wbase + static_cast<size_t>(row) * nsb * TcStage<C>::kB + static_cast<size_t>(sb) * TcStage<C>::kB);
     return stage + r * TcStage<C>::kNw * 4 + (ua & 3);
 }
+#endif   // !STRATA_USE_HIP
 constexpr int tc_nterms(int mode) { return (mode & 4) ? 1 : (mode & 1) ? 3 : 2; }
 template <int C>
 constexpr size_t tc_smem_bytes(int mode, int tn, size_t vx) {
+#if defined(STRATA_USE_HIP)
+    // HIP: no staging buffers (plain loads from global memory); the epilogue tile Cb aliases the start of the area and is at most TN * kTcCl * 4 = 17.4 KiB
+    return kTcM * kTcLd * 2 + static_cast<size_t>(tc_nterms(mode)) * tn * kTcLd * 2 + ((C == 1 || C == 7) ? 2048 : 0) + tn * 4 + vx;
+#else
     return 2 * TcStage<C>::kBytes + kTcM * kTcLd * 2 + static_cast<size_t>(tc_nterms(mode)) * tn * kTcLd * 2 + ((C == 1 || C == 7) ? 2048 : 0) + tn * 4 + vx;
+#endif
 }
 
 // x [n_groups * 64] floats -> hi / lo / mid fp16 [n_groups * 64] and isc [n_groups] (the inverse of the group's power-of-two scale).  One warp per 64-group.
@@ -544,6 +551,139 @@ __global__ void __launch_bounds__(256) k_split_act(const float* __restrict__ x, 
 //
 // tc_body: the tile itself.  wbase: the weight rows (row stride K / 256 superblocks); the K range is the superblocks [sb0, sb1) (split-K slices of the dense GEMM; the experts do all of them); pairs: the tile's
 // pair ids (null: the tokens tok0 .. tok0 + nt - 1 of a dense GEMM); the x row of pair p is p (DN) or p / top_k, its output row is p, out[row * out_stride + r].
+#if defined(STRATA_USE_HIP)
+// HIP (wave32 WMMA, gfx11 / gfx12): the same tile, group arithmetic and epilogue as the CUDA body below; no cp.async / ldmatrix / mma.sync: the 64-row weight tile is decoded straight from global memory
+// (each lane decodes 4 chunks of 8 weights of one row), the group step is 16x16x16 f16 WMMA with A = the weight tile (rows), B = the activation tile (tokens) from LDS, fp32 accumulators.  The accumulator
+// element i of a lane is (row wmma_row_of(i, lane), token lane & 15), so the per-row group scale is read per element.
+template <int C, bool DN, int MODE, int TN>
+__device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int rows, int K, int sb0, int sb1, const int* pairs, int tok0, int nt, int top_k, const __half* __restrict__ xh,
+                                        const __half* __restrict__ xl, const __half* __restrict__ xm, const float* __restrict__ xs, float* __restrict__ out, int out_stride, const uint32_t* __restrict__ e8p) {
+    constexpr int NQ = TN / 16, SBB = sb_bytes(C);
+    auto pair_of = [&](int tk) { return pairs ? pairs[tk] : tok0 + tk; };
+    __half* Ws = reinterpret_cast<__half*>(smem);
+    __half* Xh = Ws + kTcM * kTcLd;
+    __half* Xl = Xh + TN * kTcLd;
+    __half* Xm = Xl + ((MODE & 4) ? 0 : TN * kTcLd);
+    uint32_t* s_tab = reinterpret_cast<uint32_t*>(Xm + ((MODE & 1) ? TN * kTcLd : 0));
+    float* Sx = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(s_tab) + ((C == 1 || C == 7) ? 2048 : 0));
+    float* Cb = reinterpret_cast<float*>(smem);   // the weight tile again, after the last group
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int row0 = blockIdx.x * kTcM;
+    const int nsb = K >> 8, ngr = K >> 6;
+    const int wr = tid >> 1;
+    const int grow = row0 + wr < rows ? row0 + wr : row0;
+    const uint8_t* wrow = wbase + static_cast<size_t>(grow) * nsb * SBB;
+    const int xc8 = (tid & 7) * 8, xr0 = tid >> 3;
+    int xrow[NQ];
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) {
+        const int tk = xr0 + 16 * q;
+        xrow[q] = tk < nt ? (DN ? pair_of(tk) : pair_of(tk) / top_k) : -1;
+    }
+    const int sxrow = tid < nt ? (DN ? pair_of(tid) : pair_of(tid) / top_k) : -1;
+    fill_tab<C>(s_tab, e8p, tid, 128);   // block-uniform (C is compile-time): contains a __syncthreads
+    // accumulator rows of this lane (same for every token tile)
+    int arow[8];
+    bool aok[8];
+    const uint8_t* abase[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        arow[i] = warp * 16 + dk::wmma_row_of(i, lane);
+        aok[i] = row0 + arow[i] < rows;
+        abase[i] = wbase + static_cast<size_t>(aok[i] ? row0 + arow[i] : row0) * nsb * SBB;
+    }
+    float tot[NQ][8];
+#pragma unroll
+    for (int q = 0; q < NQ; ++q)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) tot[q][i] = 0.0f;
+    uint4 rh[NQ], rl[NQ], rm[NQ];
+    float rs = 1.0f;
+    auto fetch_x = [&](int gi) {
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+            if (xrow[q] >= 0) {
+                const size_t o = static_cast<size_t>(xrow[q]) * K + static_cast<size_t>(gi) * 64 + xc8;
+                rh[q] = *reinterpret_cast<const uint4*>(xh + o);
+                if (!(MODE & 4)) rl[q] = *reinterpret_cast<const uint4*>(xl + o);
+                if (MODE & 1) rm[q] = *reinterpret_cast<const uint4*>(xm + o);
+            }
+        }
+        if (tid < TN) rs = sxrow >= 0 ? xs[static_cast<size_t>(sxrow) * ngr + gi] : 1.0f;
+    };
+    auto store_x = [&]() {
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+            if (xrow[q] >= 0) {
+                const int tk = xr0 + 16 * q;
+                *reinterpret_cast<uint4*>(Xh + tk * kTcLd + xc8) = rh[q];
+                if (!(MODE & 4)) *reinterpret_cast<uint4*>(Xl + tk * kTcLd + xc8) = rl[q];
+                if (MODE & 1) *reinterpret_cast<uint4*>(Xm + tk * kTcLd + xc8) = rm[q];
+            }
+        }
+        if (tid < TN) Sx[tid] = rs;
+    };
+    fetch_x(sb0 * 4);
+    store_x();
+    constexpr float kHalfScale = code_signed(C) ? 1.0f : 0.5f;
+    for (int sb = sb0; sb < sb1; ++sb) {
+        const uint8_t* blk = wrow + static_cast<size_t>(sb) * SBB;
+        float Dh[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) Dh[i] = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(abase[i] + static_cast<size_t>(sb) * SBB))));
+#pragma unroll 1
+        for (int g = 0; g < 4; ++g) {
+            const int gi = sb * 4 + g;
+            if (gi + 1 < sb1 * 4) fetch_x(gi + 1);
+            uint4* wd = reinterpret_cast<uint4*>(Ws + wr * kTcLd + (tid & 1) * 32);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                uint32_t w0, w1;
+                unpack8<C>(blk, g * 8 + (tid & 1) * 4 + c, s_tab, w0, w1);
+                const uint32_t w[2] = {w0, w1};
+                wd[c] = dk::decode8_int<code_signed(C) ? 8 : C>(w);
+            }
+            __syncthreads();   // the weight tile of the group and the activation tile are complete
+            dk::wacc_t cg[NQ];
+#pragma unroll
+            for (int q = 0; q < NQ; ++q) cg[q] = dk::wacc_t{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (int k16 = 0; k16 < 4; ++k16) {
+                const dk::wfrag_t a = dk::wmma_load(Ws + (warp * 16 + (lane & 15)) * kTcLd + k16 * 16, lane);
+#pragma unroll
+                for (int q = 0; q < NQ; ++q) {
+                    if (q * 16 < nt) {   // block-uniform: 16-token groups beyond the tile's tokens are skipped
+                        const int off = (q * 16 + (lane & 15)) * kTcLd + k16 * 16;
+                        cg[q] = dk::wmma_f16(a, dk::wmma_load(Xh + off, lane), cg[q]);
+                        if (MODE & 1) cg[q] = dk::wmma_f16(a, dk::wmma_load(Xm + off, lane), cg[q]);
+                        if (!(MODE & 4)) cg[q] = dk::wmma_f16(a, dk::wmma_load(Xl + off, lane), cg[q]);
+                    }
+                }
+            }
+            float eff[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) eff[i] = aok[i] ? Dh[i] * (static_cast<float>(abase[i][static_cast<size_t>(sb) * SBB + 2 + g]) / 255.0f) * kHalfScale : 0.0f;
+#pragma unroll
+            for (int q = 0; q < NQ; ++q) {
+                const float c0 = Sx[q * 16 + (lane & 15)];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) tot[q][i] += (eff[i] * c0) * cg[q][i];
+            }
+            __syncthreads();   // the weight and activation tiles are free again
+            if (gi + 1 < sb1 * 4) store_x();
+        }
+    }
+#pragma unroll
+    for (int q = 0; q < NQ; ++q)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) Cb[(q * 16 + (lane & 15)) * kTcCl + arow[i]] = tot[q][i];
+    __syncthreads();
+    for (int i = tid; i < TN * kTcM; i += 128) {
+        const int c = i / kTcM, r = i % kTcM;
+        if (c < nt && row0 + r < rows) out[static_cast<size_t>(pair_of(c)) * out_stride + row0 + r] = Cb[c * kTcCl + r];
+    }
+}
+#else
 template <int C, bool DN, int MODE, int TN>
 __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int rows, int K, int sb0, int sb1, const int* pairs, int tok0, int nt, int top_k, const __half* __restrict__ xh,
                                         const __half* __restrict__ xl, const __half* __restrict__ xm, const float* __restrict__ xs, float* __restrict__ out, int out_stride, const uint32_t* __restrict__ e8p) {
@@ -696,6 +836,8 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
     }
 }
 
+#endif   // STRATA_USE_HIP: tc_body
+
 // the expert kernel: one tile of one expert per blockIdx.y; only the tiles whose expert has code C work
 template <int C, bool DN, int MODE, int TN>
 __global__ void __launch_bounds__(128) k_tc(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs, const int* __restrict__ perm,
@@ -732,8 +874,6 @@ __global__ void __launch_bounds__(128) k_tc_dense(const uint8_t* __restrict__ W,
     tc_body<C, true, MODE, TN>(smem, W, rows, K, blockIdx.z * per, (blockIdx.z + 1) * per, nullptr, tok0, min(TN, N - tok0), 1, xh, xl, xm, xs, out + blockIdx.z * zstride, out_stride, e8p);
 #endif
 }
-#endif   // !STRATA_USE_HIP
-
 // ---------------------------------------------------------------------------------------------------------------------------------------------- utilities
 template <bool FWHT>
 __global__ void k_quant_q8(const float* __restrict__ x, Q8Blk* __restrict__ out, int n128) {
@@ -936,7 +1076,6 @@ void grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- host side of the tensor-core grouped kernels
-#if !defined(STRATA_USE_HIP)
 namespace {
 struct TcArgs {
     const GroupWork* w;
@@ -952,13 +1091,27 @@ struct TcArgs {
 
 template <bool DN, int MODE, int TN, int C>
 void tc_run(const TcArgs& a) {
+#if defined(STRATA_USE_HIP)
+    const size_t smem = tc_smem_bytes<C>(MODE, TN, 0);
+#else
     const size_t smem = tc_smem_bytes<C>(MODE, TN, dk::volta_extra_smem());
+#endif
     auto kern = k_tc<C, DN, MODE, TN>;
+#if !defined(STRATA_USE_HIP)
     cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+#endif
     const GroupWork& w = *a.w;
     const int max_tiles = std::min(w.max_tiles, a.P / TN + w.n_exp + 1);
     const dim3 grid((a.rows + kTcM - 1) / kTcM, max_tiles);
     kern<<<grid, 128, smem, a.s>>>(a.sec4, a.desc, a.layer_base, a.slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, a.top_k, a.rows, a.K, a.I, w.xh, w.xl, w.xm, w.xs, a.out, e8p_dev());
+    {
+        static bool said = false;
+        const cudaError_t le = cudaGetLastError();
+        if (le != cudaSuccess && !said) {
+            said = true;
+            std::fprintf(stderr, "q4lite: tensor-core expert kernel (code %d, TN %d) did not launch: %s (dynamic smem %zu, grid %u x %u)\n", C, TN, cudaGetErrorString(le), smem, grid.x, grid.y);
+        }
+    }
 }
 template <bool DN, int MODE, int TN>
 void tc_codes(const TcArgs& a) {
@@ -988,10 +1141,15 @@ void tc_mode(int mode, const TcArgs& a) {
 }
 
 bool tc_is_volta(int dev) {
+#if defined(STRATA_USE_HIP)
+    (void) dev;
+    return false;
+#else
     int maj = 0, mnr = 0;
     cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
     cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev);
     return maj == 7 && mnr == 0;
+#endif
 }
 
 // x [n_rows][K] floats -> the fp16 terms and scales in w
@@ -1032,12 +1190,15 @@ bool tc_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, i
 }  // namespace
 
 bool grouped_tc_available(int device) {
+#if defined(STRATA_USE_HIP)
+    // wave32 WMMA: gfx11 (RDNA3 / 3.5) and gfx12 (RDNA4)
+    cudaDeviceProp dp{};
+    return cudaGetDeviceProperties(&dp, device < 0 ? 0 : device) == cudaSuccess && (std::strncmp(dp.gcnArchName, "gfx11", 5) == 0 || std::strncmp(dp.gcnArchName, "gfx12", 5) == 0);
+#else
     int maj = 0;
     return cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, device < 0 ? 0 : device) == cudaSuccess && maj >= 7;
-}
-#else
-bool grouped_tc_available(int) { return false; }
 #endif
+}
 bool grouped_tc_code_ok(int code) { return code == 1 || (code >= 3 && code <= 8); }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- dense GEMM on the tensor cores (q4_prefill.hpp)
@@ -1207,22 +1368,12 @@ void grouped_tc_route(GroupWork& w, const int* idx, int P, cudaStream_t s) {
 
 bool grouped_tc_gu(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu, int mode,
                    unsigned code_mask, cudaStream_t s) {
-#if !defined(STRATA_USE_HIP)
     return tc_go(false, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, x, gu, mode, code_mask, s);
-#else
-    (void)w; (void)sec4; (void)desc; (void)layer_base; (void)slab_ptrs; (void)P; (void)top_k; (void)D; (void)I; (void)x; (void)gu; (void)mode; (void)code_mask; (void)s;
-    return false;
-#endif
 }
 
 bool grouped_tc_dn(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, int mode,
                    unsigned code_mask, cudaStream_t s) {
-#if !defined(STRATA_USE_HIP)
     return tc_go(true, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, act, ye, mode, code_mask, s);
-#else
-    (void)w; (void)sec4; (void)desc; (void)layer_base; (void)slab_ptrs; (void)P; (void)top_k; (void)D; (void)I; (void)act; (void)ye; (void)mode; (void)code_mask; (void)s;
-    return false;
-#endif
 }
 
 namespace debug {

@@ -38,6 +38,14 @@ struct MoeScratch {
     int tc_min_n = 64, tc_mode = 0;
     unsigned tc_mask = 0;     // the expert codes of the model
 };
+// the expert codes of the model are known only after the staged load (the engine is initialised before the experts are read): look at them per call
+static bool tc_codes_ok(const GpuModel& m, MoeScratch& ms) {
+    unsigned mask = 0;
+    for (int code = 0; code < 16; ++code)
+        if (m.has_code[code]) mask |= 1u << code;
+    ms.tc_mask = mask;
+    return mask != 0 && (mask & ~((1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8))) == 0;   // code 2 (and unknown ones): scalar kernels
+}
 void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, int N, const int* d_idx, const float* d_xr, float* d_gu, float* d_act, float* d_ye, cudaStream_t s) {
     const Q4Cfg& c = m.cfg;
     const int lb = il * c.n_exp;
@@ -45,7 +53,7 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
     static const bool use_fused = std::getenv("STRATA_Q4_FUSED") != nullptr;   // the three-kernel chain is faster at N = 1 (KEXP: 33-43 us vs 52-58 us)
     if (use_fused && N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
         gpu::moe_experts_fused(m.d_sec4, m.d_experts, lb, d_idx, c.top_k, c.D, c.I_moe, d_xr, 0.0f, false, d_gu, d_ye, ms.ctr, m.d_slab_ptrs, s);
-    } else if (ms.tc && N >= ms.tc_min_n && ms.gw.perm) {
+    } else if (ms.tc && N >= ms.tc_min_n && ms.gw.perm && tc_codes_ok(m, ms)) {
         gpu::grouped_tc_route(ms.gw, d_idx, P, s);
         gpu::grouped_tc_gu(ms.gw, m.d_sec4, m.d_experts, lb, m.d_slab_ptrs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, ms.tc_mode, ms.tc_mask, s);
         gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, m.d_slab_ptrs);
@@ -103,7 +111,11 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     auto env_int = [](const char* name, int dflt) { const char* e = std::getenv(name); return e && e[0] ? std::atoi(e) : dflt; };
     if (opt.tc_min_n < 0) opt.tc_min_n = env_int("STRATA_Q4_TC_MIN_N", 0);
     if (opt.tc_mode < 0) opt.tc_mode = env_int("STRATA_Q4_TC_MODE", 0);
+#if defined(STRATA_USE_HIP)
+    if (opt.moe_tc < 0) opt.moe_tc = env_int("STRATA_Q4_MOE_TC", 1);   // HIP: the WMMA grouped experts are on by default (gfx11 / gfx12; golden unchanged); STRATA_Q4_MOE_TC=0 turns them off
+#else
     if (opt.moe_tc < 0) opt.moe_tc = env_int("STRATA_Q4_MOE_TC", 0);
+#endif
     gpu::g_dense_tc_min_n = opt.tc_min_n;   // process-wide switch of the dense projections (q4_model.hpp gemv_dense): batches with N >= tc_min_n go to the tensor-core GEMM
     gpu::g_dense_tc_mode = opt.tc_mode;
     const Q4Cfg& c = model.cfg;

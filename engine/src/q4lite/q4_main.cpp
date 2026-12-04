@@ -44,7 +44,11 @@ using namespace strata::q4lite;
 namespace {
 struct Opts {
     std::string model, ple, ids_csv, jobs, out, capture_dir;
+#if defined(STRATA_USE_HIP)
+    int gen = 0, max_tokens = 1024, max_ctx = 8192, device = 0, top = 256;   // HIP: 1024-token prompt chunks (4K prefill 4.7 s at 256, 3.6 s at 1024 on the R9700)
+#else
     int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256;
+#endif
     bool info = false, version = false, capture = false, nan_check = true, profile = false;
     // --serve (q4_serve.hpp) and the flags of features that are not built yet (accepted, ignored, noted on stderr)
     bool serve = false;
