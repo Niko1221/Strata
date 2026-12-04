@@ -16,6 +16,7 @@
 #include "q4_engine.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -77,5 +78,19 @@ private:
 // verify window).  prompt: ids, P >= 1.  eng and mtp are initialised and empty (eng.reset(), mtp.reset() are called here).
 // graphs: the graph-based cycle (needs the mixers' window graphs for K + 1 tokens), else the eager one (forward_spec / spec_commit / Q4Mtp::step)
 bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, std::vector<int>& out, SpecStats& st, std::string& err, bool graphs = true);
+
+
+// Speculative SAMPLING (also greedy with penalties): the same cycle with the greedy drafts as point-mass proposals and the acceptance decided on the host from the window logits:
+// draft d of row j is kept with probability p_j(d), p_j = the filtered / penalised distribution of the serve's sampler; a rejection draws from p_j without d, a fully accepted window
+// draws a bonus token from the last row.  The output distribution equals plain sampling from p (lossless); temperature <= 0 and no penalties gives the greedy ids.
+struct SpecSampling {
+    float temperature = 0.0f, top_p = 1.0f, min_p = 0.0f;
+    int top_k = 64;
+    uint64_t seed = 0;
+    float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
+    int pen_last_n = 64, pen_from = -1;
+    bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
+};
+bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err);
 
 }  // namespace strata::q4lite
