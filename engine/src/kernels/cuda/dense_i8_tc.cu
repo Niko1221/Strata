@@ -985,7 +985,7 @@ __device__ __forceinline__ void eval_kchunk_tc_smem(
 //   - Compute phase: warp w (0..7) owns sub-block b = w (32 elements of the 256-elem superblock), executing just ONE
 //     mma.m16n8k32.s8 (or two m16n8k16 for Q6_K) per 8-token tile!
 //   - Epilogue: single warp-reduction across the 8 warps at the very end of the K loop!
-template <int GTYPE, int NTILES>
+template <int GTYPE, int NTILES, int ROWS = 16, bool SPLIT = false>
 __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T) {
@@ -1026,7 +1026,12 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
     const uint8_t* blk0 = reinterpret_cast<const uint8_t*>(s_w[g]);
     const uint8_t* blk1 = reinterpret_cast<const uint8_t*>(s_w[8 + g]);
 
-    for (int k_blk0 = 0; k_blk0 < nb32; k_blk0 += 8) {
+    const int chunks = (nb32 + 7) / 8;
+    const int chunks_per_part = SPLIT ? (chunks + (int) gridDim.y - 1) / (int) gridDim.y : chunks;
+    const int chunk_begin = SPLIT ? (int) blockIdx.y * chunks_per_part : 0;
+    const int chunk_end = SPLIT ? min(chunks, chunk_begin + chunks_per_part) : chunks;
+    const int k_end = SPLIT ? min(nb32, chunk_end * 8) : nb32;
+    for (int k_blk0 = chunk_begin * 8; k_blk0 < k_end; k_blk0 += 8) {
         const int nb_here = min(8, nb32 - k_blk0);
         const int n_bytes = (GTYPE == kTypeQ8_0) ? (nb_here * 34) :
                             (GTYPE == kTypeIQ4_NL) ? (nb_here * 18) : (int) kChunkBytes;
@@ -1439,12 +1444,23 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
             float sum = 0.0f;
 #pragma unroll
             for (int w = 0; w < 8; ++w) sum += s_red[w][tk][lr];
-            y[(size_t) tk * n_out + row] = sum;
+            const size_t out = (size_t) tk * n_out + row;
+            y[(SPLIT ? (size_t) blockIdx.y * T * n_out : 0) + out] = sum;
         }
     }
 #else
     (void) weights; (void) xq; (void) y; (void) n_in; (void) n_out; (void) T;
 #endif
+}
+
+__global__ void dense_i8_tc_split_reduce(const float* __restrict__ partial, float* __restrict__ y,
+                                         int n_out, int T, int parts) {
+    const size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t count = (size_t) n_out * T;
+    if (idx >= count) return;
+    float sum = 0.0f;
+    for (int p = 0; p < parts; ++p) sum += partial[(size_t) p * count + idx];
+    y[idx] = sum;
 }
 
 // ---- Decode / Verify Kernel (legacy multi-warp, unused when ksplit runs) ----
@@ -1732,20 +1748,58 @@ bool dense_i8_tc_prefill_enabled() {
 bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int T, void* stream) {
     if (!dense_i8_tc_supported() || !dense_i8_tc_type_ok(ggml_type)) return false;
-    if (weights == nullptr || x_q8_1 == nullptr || y == nullptr || T < 1 || T > 16 || n_out <= 0 || n_in <= 0)
+    if (weights == nullptr || x_q8_1 == nullptr || y == nullptr || T < 1 || T > 32 || n_out <= 0 || n_in <= 0)
         return false;
     const int align_k = (ggml_type == kTypeQ8_0 || ggml_type == kTypeIQ4_NL) ? 32 : 256;
     if ((n_in % align_k) != 0) return false;
 
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    static const bool split_enabled = [] {
+        const char* e = std::getenv("STRATA_DENSE_I8_TC_SPLITK");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    float* partial = nullptr;
+    int parts = 1;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11020 && !defined(__HIPCC__)
+    // Stream-ordered allocation isolates concurrent invocations and is represented
+    // by allocation/free nodes during graph capture (never a synchronous cudaMalloc).
+    int device = 0;
+    int pools_supported = 0;
+    if (split_enabled && T > 8 && n_in >= 2048 && n_in <= 4096 && n_out <= 4096 &&
+        (n_out <= 2048 || n_in > 2048) && cudaGetDevice(&device) == cudaSuccess &&
+        cudaDeviceGetAttribute(&pools_supported, cudaDevAttrMemoryPoolsSupported, device) == cudaSuccess &&
+        pools_supported) {
+        parts = ((n_in + 255) / 256 + 3) / 4;
+        if (parts > 1 && cudaMallocAsync(reinterpret_cast<void**>(&partial),
+                                        (size_t) parts * T * n_out * sizeof(float), s) != cudaSuccess) {
+            return false;
+        }
+    }
+#else
+    (void) split_enabled;
+#endif
+    const bool split = partial != nullptr;
     const unsigned grid = (unsigned) ((n_out + 15) / 16);
     const auto* w = reinterpret_cast<const uint8_t*>(weights);
     const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
 
     auto launch = [&](auto type_tag) {
         constexpr int GT = decltype(type_tag)::value;
-        if (T <= 8) {
+        if (split) {
+            const dim3 split_grid(grid, (unsigned) parts);
+            if (T > 24) {
+                dense_i8_tc_decode_ksplit_kernel<GT, 4, 16, true><<<split_grid, 256, 0, s>>>(w, xq, partial, n_in, n_out, T);
+            } else if (T > 16) {
+                dense_i8_tc_decode_ksplit_kernel<GT, 3, 16, true><<<split_grid, 256, 0, s>>>(w, xq, partial, n_in, n_out, T);
+            } else {
+                dense_i8_tc_decode_ksplit_kernel<GT, 2, 16, true><<<split_grid, 256, 0, s>>>(w, xq, partial, n_in, n_out, T);
+            }
+        } else if (T <= 8) {
             dense_i8_tc_decode_ksplit_kernel<GT, 1><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+        } else if (T > 24) {
+            dense_i8_tc_decode_ksplit_kernel<GT, 4><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+        } else if (T > 16) {
+            dense_i8_tc_decode_ksplit_kernel<GT, 3><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
         } else {
             dense_i8_tc_decode_ksplit_kernel<GT, 2><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
         }
@@ -1764,7 +1818,19 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
         case kTypeIQ4_XS: launch(std::integral_constant<int, kTypeIQ4_XS>{}); break;
         default: return false;
     }
-    return cudaGetLastError() == cudaSuccess;
+    const cudaError_t launch_error = cudaGetLastError();
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11020 && !defined(__HIPCC__)
+    if (split) {
+        if (launch_error == cudaSuccess) {
+            const unsigned blocks = (unsigned) (((size_t) T * n_out + 255) / 256);
+            dense_i8_tc_split_reduce<<<blocks, 256, 0, s>>>(partial, y, n_out, T, parts);
+        }
+        const cudaError_t reduce_error = cudaGetLastError();
+        const cudaError_t free_error = cudaFreeAsync(partial, s);
+        return launch_error == cudaSuccess && reduce_error == cudaSuccess && free_error == cudaSuccess;
+    }
+#endif
+    return launch_error == cudaSuccess;
 }
 
 size_t dense_i8_tc_prefill_scratch_bytes(int64_t T, int64_t K) {
