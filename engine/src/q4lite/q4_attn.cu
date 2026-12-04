@@ -211,6 +211,15 @@ bool attn_global_init(const AttnShape& s, int max_pos, std::string& err) {
 #else
     setenv("STRATA_ROPE_TABLE", "1", 1);
 #endif
+    // the decode attention variant with the lower latency at this geometry (attn_chunk_kernel_pre75 + merge v2, qsa_decode_attn.cu): 83 -> 55 us per layer at 4K on an A6000,
+    // same results (tests); a user setting of STRATA_ATTN_DAILY (0 / 1) wins.  Read once at the first attention call.
+    if (std::getenv("STRATA_ATTN_DAILY") == nullptr) {
+#if defined(_WIN32)
+        _putenv_s("STRATA_ATTN_DAILY", "1");
+#else
+        setenv("STRATA_ATTN_DAILY", "1", 1);
+#endif
+    }
     if (g_cos) attn_global_release();
     const int pairs = s.n_rot / 2;
     std::vector<float> hc((size_t) max_pos * pairs), hs((size_t) max_pos * pairs);
