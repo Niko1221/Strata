@@ -21,6 +21,8 @@ namespace k = strata::kernels;
 
 namespace {
 
+cudaStream_t g_stream = nullptr;   // native_mmvq refuses the legacy null stream
+
 void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) {
         std::fprintf(stderr, "CUDA error in %s: %s\n", w, cudaGetErrorString(e));
@@ -50,15 +52,15 @@ double time_us(bool wave, const std::vector<void*>& ws, const void* xq, float* y
     cudaEventCreate(&a);
     cudaEventCreate(&b);
     auto run = [&](int i) {
-        if (wave) k::native_q8_0_wave_mmvq(ws[i % ws.size()], xq, y, s.n_in, s.n_out, ncols, nullptr);
-        else k::native_q8_0_mmvq(ws[i % ws.size()], xq, y, s.n_in, s.n_out, ncols, nullptr);
+        if (wave) k::native_q8_0_wave_mmvq(ws[i % ws.size()], xq, y, s.n_in, s.n_out, ncols, g_stream);
+        else k::native_q8_0_mmvq(ws[i % ws.size()], xq, y, s.n_in, s.n_out, ncols, g_stream);
     };
     for (int i = 0; i < 20; ++i) run(i);
     ck(cudaDeviceSynchronize(), "warm");
     const int iters = 500;
-    cudaEventRecord(a);
+    cudaEventRecord(a, g_stream);
     for (int i = 0; i < iters; ++i) run(i);
-    cudaEventRecord(b);
+    cudaEventRecord(b, g_stream);
     ck(cudaEventSynchronize(b), "time");
     float ms = 0;
     cudaEventElapsedTime(&ms, a, b);
@@ -75,6 +77,7 @@ int main(int argc, char** argv) {
     unsetenv("STRATA_Q8_WAVE");   // native_q8_0_mmvq: the default kernels
     unsetenv("STRATA_Q8_PACKED");
 #endif
+    ck(cudaStreamCreate(&g_stream), "stream");
     const Shape shapes[] = {{512, 2048}, {2048, 512}, {2048, 4096}, {2048, 8192}, {4096, 2048}, {2560, 640}, {6144, 2560}};
     std::mt19937 rng(1234);
     int fail = 0;
@@ -101,13 +104,13 @@ int main(int argc, char** argv) {
         ck(cudaMalloc(&y0, size_t(4) * s.n_out * 4), "y0");
         ck(cudaMalloc(&y1, size_t(4) * s.n_out * 4), "y1");
         ck(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "x up");
-        k::native_quantize_q8_1(dx, dq, s.n_in, 4, nullptr);
+        k::native_quantize_q8_1(dx, dq, s.n_in, 4, g_stream);
         std::vector<uint8_t> hq(size_t(4) * nb * 36);
         ck(cudaMemcpy(hq.data(), dq, hq.size(), cudaMemcpyDeviceToHost), "xq down");
         for (int ncols = 1; ncols <= 4; ++ncols) {
             ck(cudaMemset(y0, 0xff, size_t(4) * s.n_out * 4), "clr0");
             ck(cudaMemset(y1, 0xee, size_t(4) * s.n_out * 4), "clr1");
-            k::native_q8_0_mmvq(dw, dq, y0, s.n_in, s.n_out, ncols, nullptr);
+            k::native_q8_0_mmvq(dw, dq, y0, s.n_in, s.n_out, ncols, g_stream);
             if (!k::native_q8_0_wave_mmvq(dw, dq, y1, s.n_in, s.n_out, ncols, nullptr)) {
                 std::printf("FAIL %d->%d ncols %d: the wave kernel declined the shape\n", s.n_in, s.n_out, ncols);
                 ++fail;
