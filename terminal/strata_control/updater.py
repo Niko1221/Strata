@@ -2077,6 +2077,13 @@ def expire_fallback_pin(root: Path | None = None, *, hardware: dict | None = Non
     use again and "unproven": its first real start is its test (a failure goes back once more and remembers the version in failed_unproven, so this never loops).  Left alone: a pin
     the person made (rollback, `components use`: no pin_by), a newer engine that already failed (failed / failed_unproven), no newer engine.  Returns what changed, else None."""
     root = Path(root) if root else ec.components_dir()
+    # Every start comes through here: looking is read-only and cheap (no `.updates` folder is made for a computer that never updated, no lock, no hardware probe)
+    # until the file says there is a pin of Strata's own to judge.
+    if not (updates_dir(root) / "state.json").is_file():
+        return None
+    peek = State(root).data.get("engine")
+    if not isinstance(peek, dict) or not peek.get("pinned") or peek.get("pin_by") != "fallback":
+        return None
     hardware = hardware if hardware is not None else detect_hardware()
     try:
         with update_lock(root):

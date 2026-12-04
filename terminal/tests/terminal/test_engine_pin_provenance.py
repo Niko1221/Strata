@@ -52,6 +52,18 @@ class FallbackPin(UpdaterCase):
         self.assertEqual(ec.pinned_folder(self.components), old, "the pin is back as it was")
         self.assertEqual(self.resolved(), "0.1.45")
 
+    def test_looking_is_free_for_a_computer_with_no_pin_of_ours(self):
+        """Every start asks: no update folder may be made, no lock taken and no hardware probed unless the file names a pin Strata made itself."""
+        from unittest import mock
+        fresh = self.components / "never-updated"
+        fresh.mkdir(parents=True)
+        with mock.patch.object(updater, "detect_hardware", side_effect=AssertionError("probed")), mock.patch.object(updater, "update_lock", side_effect=AssertionError("locked")):
+            self.assertIsNone(updater.expire_fallback_pin(fresh))
+            self.assertEqual(list(fresh.iterdir()), [], "nothing is created by looking")
+            old = self.two_engines()
+            self.pin(old)                               # the person's pin: nothing to judge, still no probe
+            self.assertIsNone(updater.expire_fallback_pin(self.components))
+
     def test_without_a_newer_engine_the_pin_stays(self):
         old = self.install_current("0.1.45").name
         self.pin(old, by="fallback")
