@@ -59,6 +59,45 @@ def carried_rule(plan, name):
     return best
 
 
+def archive_release_problems(path: Path, families) -> list:
+    """The release switch INSIDE a shipped archive: for every family in `families`, every `data/<family>-sources.json` of the archive (a Control, a Terminal, or the Mac app's
+    Strata.app.tar.gz; .tar.gz or .zip) must say `"released": true` (what strata_control reads at run time), and there must be at least one. [] = nothing to say."""
+    families = list(families or [])
+    if not families:
+        return []
+    hits: dict = {f: [] for f in families}
+    try:
+        if str(path).lower().endswith(".zip"):
+            import zipfile
+            with zipfile.ZipFile(path) as z:
+                for n in z.namelist():
+                    parts = n.split("/")
+                    for f in families:
+                        if len(parts) >= 2 and parts[-2] == "data" and parts[-1] == f + "-sources.json":
+                            hits[f].append((n, z.read(n)))
+        else:
+            with tarfile.open(path, "r:*") as t:
+                for m in t:
+                    parts = m.name.split("/")
+                    for f in families:
+                        if m.isfile() and len(parts) >= 2 and parts[-2] == "data" and parts[-1] == f + "-sources.json":
+                            hits[f].append((m.name, t.extractfile(m).read()))
+    except (OSError, ValueError, tarfile.TarError) as e:
+        return ["%s: cannot read the archive to check the release switches (%s)" % (Path(path).name, e)]
+    bad = []
+    for f in families:
+        if not hits[f]:
+            bad.append("%s: no data/%s-sources.json inside: the shipped family %s is not in this archive" % (Path(path).name, f, f))
+        for n, data in hits[f]:
+            try:
+                released = json.loads(data.decode("utf-8")).get("released") is True
+            except (ValueError, AttributeError):
+                released = False
+            if not released:
+                bad.append('%s: %s does not say "released": true: the family %s is hidden in this build' % (Path(path).name, n, f))
+    return bad
+
+
 def check(up: Path, plan: dict, pub=None, heads=False, src=None, win_folder=None, appimage_log=None, head_fn=head_length, log=print) -> list:
     """Run every check; returns the list of failures (empty = OK). `log` receives the informational lines."""
     src = Path(src) if src else rp.REPO
@@ -78,6 +117,7 @@ def check(up: Path, plan: dict, pub=None, heads=False, src=None, win_folder=None
     log("trusted key ids: %s" % sorted(trusted))
     cache: dict = {}
     entry_sha: dict = {}
+    switch_checked: set = set()
     uploaded: set = set()
     carried_n = 0
     parsed: dict = {}
@@ -135,6 +175,9 @@ def check(up: Path, plan: dict, pub=None, heads=False, src=None, win_folder=None
             uploaded.add(c.url)
             if not p.is_file() or p.stat().st_size != c.size or cache.setdefault(c.url, rp.sha256_file(p)) != c.sha256 or c.version != cv:
                 bad.append("%s: Control %s differs from its entry (version %s, plan %s)" % (fname, c.url, c.version, cv))
+            elif c.url not in switch_checked:
+                switch_checked.add(c.url)
+                bad += archive_release_problems(p, plan.get("shipped_families", []))
         if f.app and "installers" not in without:
             lj = json.loads((up / "latest.json").read_text(encoding="utf-8"))
             if fname == "strata-feed.json":
@@ -223,6 +266,8 @@ def check(up: Path, plan: dict, pub=None, heads=False, src=None, win_folder=None
             bad.append("%s differs from the release commit" % n)
     # the planned families are released
     bad += rm.release_switch_problems(plan["planned_families"], data_dir=str(src / "terminal" / "data"))
+    if "installers" not in without and (up / names["mac_app"]).is_file():            # the Mac app archive carries a Control too (plan `shipped_families`, optional)
+        bad += archive_release_problems(up / names["mac_app"], plan.get("shipped_families", []))
     # the Harness inside every installer is the pinned one
     if "installers" in without:
         log("HARNESS GATE SKIPPED (the plan says without: installers; a full check never skips it)")

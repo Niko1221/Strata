@@ -45,6 +45,7 @@ release grid (`docs/RELEASE_GRID.md`, `grid.py stage-feed`).
 | `carried_expect` | optional: the number of carried entries over both feeds |
 | `required_packages` | packages that must be in the feeds, with `{engine_version}` and friends filled in (e.g. the Windows SYCL packages) |
 | `planned_families` | model families the release ships; each `terminal/data/<family>-sources.json` must not say `"released": false` |
+| `shipped_families` | optional: model families whose `data/<family>-sources.json` must say `"released": true` INSIDE every Control (all feeds), and the Mac app archive `Strata.app.tar.gz`: the release switch of the shipped build, not of the source tree (what Control reads at run time); `check_release.py` fails an archive that hides a family or lacks the file |
 | `release_key_id` | the feed key id a real release is signed with; a test run must not use it |
 | `without` | parts this run leaves out: `installers` (all installers, `latest.json`, the app member), `appimage`, `dmg`, `aarch64` |
 | `forbidden_name_parts` | file name parts no release file may have |
