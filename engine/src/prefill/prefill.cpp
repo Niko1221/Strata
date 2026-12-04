@@ -34,6 +34,7 @@
 #if defined(__cpp_lib_atomic_wait)
 #define STRATA_ATOMIC_WAIT 1   // #1488: std::atomic::wait / notify_all are a GCC 11 library feature; GCC 10 spins instead
 #endif
+#include "per_device_cache.hpp"
 #include "mmq_resident_sort.hpp"
 #include "wmma_gemm.h"
 #include "strata/core/kv_host_dma.hpp"
@@ -2024,7 +2025,15 @@ bool gp100_fp16_default(const char* env) {
 #endif
 }
 const MmqPlan& mmq_plan() {
-    static const MmqPlan plan = [] {
+    // Fused coverage depends on the current device; one process-wide plan can otherwise let the first stage
+    // choose both the dispatch and buffer layout for a different GPU in a heterogeneous layer split.
+    static strata::prefill::PerDeviceCache<MmqPlan> plans;
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); dev = -1; }
+    static thread_local int last_dev = -2;
+    static thread_local const MmqPlan* last_plan = nullptr;
+    if (dev == last_dev && last_plan) return *last_plan;
+    const MmqPlan& plan = plans.get(dev, [] {
         MmqPlan p;
         const auto& lay = strata::kernels::cpu::expert_layout();
         const char* env = std::getenv("STRATA_PREFILL_MMQ");
@@ -2185,8 +2194,10 @@ const MmqPlan& mmq_plan() {
                                                     std::to_string(nt) + " of " + std::to_string(layers) + " layers");
         }
         return p;
-    }();
-    return plan;
+    });
+    last_dev = dev;
+    last_plan = &plan;
+    return *last_plan;
 }
 // the FP16 buffers (Xs, Hh): the FP16 path's, or pf_wmma's activations and down input
 bool fp16_bufs(const MmqPlan& mp) { return mp.fallback || pf_wmma(); }
@@ -2194,7 +2205,7 @@ bool fp16_bufs(const MmqPlan& mp) { return mp.fallback || pf_wmma(); }
 // has no MMQ buffers when no layer takes the fused kernels (mmq_plan().any is false); the int8 groups need one row table of theirs (the identity ids_identity),
 // which carve and bytes_needed then take on their own.
 bool i8_wants_identity() {
-    static const bool on = [] {
+    const bool on = [] {
         const auto& lay = strata::kernels::cpu::expert_layout();
         if (!lay.native) return false;
         for (const auto& f : lay.fmt) {
@@ -2215,14 +2226,15 @@ bool i8_wants_identity() {
 bool pf_group_scratch() {
     static const bool on = [] { const char* v = std::getenv("STRATA_PF_GROUP_SCRATCH"); return v != nullptr && std::atoi(v) != 0; }();
     if (!on) return false;
-    // decided once, with a line saying why when it stays off (recommend, never force: the switch is ignored, the prompt path is as before)
-    static const bool ok = [] {
+    // The plan is per device; do not freeze this decision on the first stage of a layer split.
+    const bool ok = [] {
         const MmqPlan& mp = mmq_plan();
         const char* why = nullptr;
         if (!mp.any || fp16_bufs(mp)) why = "the prompt path runs the FP16 path or pf_wmma here, not MMQ";   // the FP16 path's or pf_wmma's buffers
         else for (char c : mp.layer) if (!c) { why = "a layer does not take MMQ"; break; }
         if (why == nullptr) for (char c : mp.direct) if (c) { why = "STRATA_MMQ_DIRECT is on for a layer (its guard tables are per whole group)"; break; }   // per whole group
-        if (why != nullptr)
+        static std::atomic_flag warned = ATOMIC_FLAG_INIT;
+        if (why != nullptr && !warned.test_and_set(std::memory_order_relaxed))
             std::fprintf(stderr, "strata prefill: STRATA_PF_GROUP_SCRATCH=1 is ignored: %s%s", why, "\n");
         return why == nullptr;
     }();

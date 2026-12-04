@@ -50,6 +50,7 @@
 #include "../kernels/cuda/tq_lut_i8.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <vector>
 #include <cstdio>
 #include <cstdlib>
@@ -60,6 +61,7 @@
 #if !defined(STRATA_FUSED_DECODE_ONLY) && !defined(STRATA_FUSED_GEO_N_EMBD)
 namespace strata::prefill::fp4_tc {
 bool available();
+bool wanted();
 }  // namespace strata::prefill::fp4_tc
 #endif
 
@@ -2878,9 +2880,13 @@ static int occ_blocks(bool w12, int type, bool gu) {
 #endif
 const DevInfo& dev_info() {
     int dev = 0;
-    cudaGetDevice(&dev);
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
+        (void) cudaGetLastError();
+        static const DevInfo unavailable{};
+        return unavailable;
+    }
     std::lock_guard<std::mutex> lk(g_mu);
-    DevInfo& d = g_dev[dev & 31];
+    DevInfo& d = g_dev[dev];
     if (d.done) return d;
     d.done = true;
 #if defined(STRATA_HIP_GFX906)
@@ -3060,7 +3066,9 @@ const DevInfo& dev_info() {
 // opt-in on top of STRATA_PF_FUSED=1: STRATA_PF_FUSED_KQ=1 takes UD-Q4_K_XL's formats (the output differs from the FP16
 // expert path's at rounding level; KL-gated, see aurora_s23.md)
 bool kq_on() {
-    static const bool on = [] {
+    // The explicit switch is process-wide; the default depends on the current device and must not be
+    // frozen by whichever GPU happened to call first.
+    const bool on = [] {
         const char* v = std::getenv("STRATA_PF_FUSED_KQ");
         if (v != nullptr && v[0] != '\0') return v[0] == '1';
 #if defined(__HIPCC__) && defined(_WIN32)
@@ -3460,7 +3468,14 @@ bool native_supported(int gu_type, int d_type) {
     }();
     // the small-card prompt path (pf_fused_override.hpp) reads an unset STRATA_PF_FUSED as 1
     const int env = strata::prefill::pf_fused_env_effective(env_set, strata::prefill::pf_fused_override().load(std::memory_order_relaxed));
-    if (off || env == 0 || !gu_covered(gu_type)) return false;
+    if (off || env == 0) return false;
+    bool covered = gu_covered(gu_type);
+#if !defined(__HIPCC__) && !defined(STRATA_FUSED_GEO_N_EMBD)
+    // The native W4A4 kernels are independent of W4A8 setup: a failed W4A8 occupancy check must not
+    // suppress W4A4 on a capable device. wanted() also checks the model's input scales.
+    if (!covered && gu_type == T_NVFP4 && d_type == T_NVFP4) covered = strata::prefill::fp4_tc::wanted();
+#endif
+    if (!covered) return false;
     if (strata::prefill::pf_fused_override().load(std::memory_order_relaxed) == 0) return false;   // the small-card prompt path (pf_fused_override.hpp)
 #if !defined(__HIPCC__)
     // CUDA, a K-quant gate/up: a Q4_K / Q5_K gate/up with a Q5_1 (or, with the Q8_0 down kernels set up, Q8_0) down takes the fused
@@ -3505,20 +3520,23 @@ bool native_supported(int gu_type, int d_type) {
         constexpr bool fp4_avail = false;
 #endif
         bool degraded = false;
+        // This branch requires explicit STRATA_PF_FUSED=1 below. Prefer its W4A8 kernels on a non-FP4
+        // device even if an MMQ build is present; fp16 still explicitly selects the reference path.
         const bool mode_ok = strata::prefill::nvfp4_fused_covers(std::getenv("STRATA_PREFILL_NVFP4"), fp4_avail,
-                                                                 strata::prefill::mmq::built(), &degraded);
-        if (degraded) {
-            static bool said_deg = false;
-            if (!said_deg) {
-                said_deg = true;
+                                                                 false, &degraded);
+        const DevInfo& d = dev_info();
+        const bool dev_covers = fp4_avail || (d.ok && d.nvfp4);
+        const bool takes = gu_type == T_NVFP4 && d_type == T_NVFP4 && env_set == 1 && mode_ok && dev_covers &&
+                           !d.t75 && d.occ_nt <= 0 && !d.ws;
+        if (degraded && takes) {
+            static std::atomic_flag said_deg = ATOMIC_FLAG_INIT;
+            if (!said_deg.test_and_set(std::memory_order_relaxed)) {
                 std::fprintf(stderr, "strata: STRATA_PREFILL_NVFP4=w4a4 requested, but native Blackwell FP4 tensor-core "
                                      "prompt kernels are not active on this device/build; staying on fused W4A8 tensor "
                                      "cores instead of falling back to FP16 cuBLAS\n");
             }
         }
-        const DevInfo& d = dev_info();
-        const bool dev_covers = fp4_avail || (d.ok && d.nvfp4);
-        return gu_type == T_NVFP4 && d_type == T_NVFP4 && env_set == 1 && mode_ok && dev_covers && !d.t75 && d.occ_nt <= 0 && !d.ws;
+        return takes;
     }
     if (d_type == T_Q8_0 && gu_type != T_Q4_K && gu_type != T_Q5_K) {
         const DevInfo& d = dev_info();
@@ -3645,9 +3663,9 @@ bool p1a_wanted() {
 #if defined(__HIPCC__)
     static const bool on = [] {
         const char* v = std::getenv("STRATA_PF_P1A");
-        return v != nullptr && v[0] == '1' && v[1] == '\0' && dev_info().g11_wmma;
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
-    return on;
+    return on && dev_info().g11_wmma;
 #else
     return false;
 #endif
@@ -3664,9 +3682,10 @@ bool h11p_wanted() {
 #if defined(__HIPCC__)
     static const bool on = [] {
         const char* v = std::getenv("STRATA_PF_F16");
-        return v != nullptr && v[0] == '2' && dev_info().g11_wmma && !dev_info().w12;
+        return v != nullptr && v[0] == '2';
     }();
-    return on;
+    const DevInfo& d = dev_info();
+    return on && d.g11_wmma && !d.w12;
 #else
     return false;
 #endif
