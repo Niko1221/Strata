@@ -12,6 +12,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cfloat>
 #include <cstdio>
@@ -2204,19 +2205,10 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slot_groups_row
     QsaScoreGroups groups, const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int64_t max_blocks,
     float* __restrict__ out) {
     const unsigned g = blockIdx.y;
-    const float* pooled = groups.pooled[0];
-    const float* dead = groups.dead[0];
-    int first = groups.first[0];
-    int ntok = groups.ntok[0];
-#pragma unroll
-    for (unsigned i = 1; i < (unsigned) kScoreMaxGroups; ++i) {
-        if (g == i) {
-            pooled = groups.pooled[i];
-            dead = groups.dead[i];
-            first = groups.first[i];
-            ntok = groups.ntok[i];
-        }
-    }
+    const float* pooled = groups.pooled[g];
+    const float* dead = groups.dead[g];
+    const int first = groups.first[g];
+    const int ntok = groups.ntok[g];
     block_scores_rows_body<MAX_NQ>(pooled, dead, q_idx + (size_t) first * IDX_HEADS * IDX_DIM,
                                    steps + (size_t) first * kStepCount, ntok, max_blocks,
                                    out + (size_t) first * max_blocks);
@@ -2227,19 +2219,10 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slot_groups_mul
     QsaScoreGroups groups, const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int64_t max_blocks,
     float* __restrict__ out, bool early_exit) {
     const unsigned g = blockIdx.y;
-    const float* pooled = groups.pooled[0];
-    const float* dead = groups.dead[0];
-    int first = groups.first[0];
-    int ntok = groups.ntok[0];
-#pragma unroll
-    for (unsigned i = 1; i < (unsigned) kScoreMaxGroups; ++i) {
-        if (g == i) {
-            pooled = groups.pooled[i];
-            dead = groups.dead[i];
-            first = groups.first[i];
-            ntok = groups.ntok[i];
-        }
-    }
+    const float* pooled = groups.pooled[g];
+    const float* dead = groups.dead[g];
+    const int first = groups.first[g];
+    const int ntok = groups.ntok[g];
     block_scores_multi_body(pooled, dead, q_idx + (size_t) first * IDX_HEADS * IDX_DIM,
                             steps + (size_t) first * kStepCount, ntok, max_blocks, out + (size_t) first * max_blocks,
                             early_exit, QsaScoreRows{});
@@ -3080,7 +3063,8 @@ bool qsa_block_scores_slot_groups(const QsaScoreGroups& groups, const float* q_i
         const char* v = std::getenv("STRATA_QSA_ROWS");
         return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
-    const dim3 grid(256u, (unsigned) groups.ng);
+    const unsigned bx = (unsigned) std::min<int64_t>(256, std::max<int64_t>(1, (max_blocks + SCORE_WARPS - 1) / SCORE_WARPS));
+    const dim3 grid(bx, (unsigned) groups.ng);
     const cudaStream_t st = (cudaStream_t) stream;
     if (rows_env && max_ntok <= 4) {
         if (max_ntok == 1)
