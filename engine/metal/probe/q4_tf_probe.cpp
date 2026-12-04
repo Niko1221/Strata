@@ -47,7 +47,7 @@ int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: q4_tf_probe <model-metal.gguf> --ple F --cells N --out DIR --job ID:OFF:ROWS:IDS.txt ...\n"); return 2; }
     std::string ple_path, outdir = ".";
     int64_t cells = 8192;
-    int K = 256;
+    int K = 256, bench_n = 0;
     std::vector<Job> jobs;
     for (int i = 2; i + 1 < argc; i += 2) {
         const std::string a = argv[i];
@@ -55,6 +55,7 @@ int main(int argc, char** argv) {
         else if (a == "--cells") cells = std::atoll(argv[i + 1]);
         else if (a == "--out") outdir = argv[i + 1];
         else if (a == "--topk") K = std::atoi(argv[i + 1]);
+        else if (a == "--bench") bench_n = std::atoi(argv[i + 1]);
         else if (a == "--job") {
             Job j;
             std::string s = argv[i + 1];
@@ -113,6 +114,7 @@ int main(int argc, char** argv) {
     if (!strata::metal_engine::window_init(w, strata::core::kCompiledGeometry, ss, 8, cells, &nv, err)) { std::printf("init failed: %s\n", err.c_str()); return 3; }
     std::printf("q4_tf_probe: init ok, vocabulary %lld, %lld cells, %.0f ms; teacher forcing by decode windows of 8 rows (not one prefill pass)\n",
                 (long long) nv, (long long) cells, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    int64_t last_pos = 0;
     std::vector<float> lg((size_t) nv);
     std::vector<int32_t> idx((size_t) nv);
     for (const Job& j : jobs) {
@@ -161,6 +163,7 @@ int main(int argc, char** argv) {
             }
             if (!strata::metal_engine::window_commit(w, T, err)) { std::printf("%s: commit failed: %s\n", j.id.c_str(), err.c_str()); return 9; }
         }
+        last_pos = j.off + j.rows;
         std::ofstream f(outdir + "/" + j.id + ".tf.bin", std::ios::binary | std::ios::trunc);
         const int32_t P = j.rows, KK = K;
         f.write((const char*) &P, 4); f.write((const char*) &KK, 4);
@@ -172,6 +175,21 @@ int main(int argc, char** argv) {
         std::printf("%s: prompt %lld tokens in %.2f s, %d rows, total %.2f s, nan=%d\n", j.id.c_str(), (long long) j.off, t_pre, j.rows,
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count(), (int) nan);
         std::fflush(stdout);
+    }
+    if (bench_n > 0) {   // decode speed: single-token windows after the last job's context, the head on (no sampling, no host work beyond the window)
+        const int64_t p0 = last_pos;
+        int32_t tok = 1000, out = 0;
+        std::vector<double> ms;
+        for (int i = 0; i < bench_n; ++i) {
+            const auto tb = std::chrono::steady_clock::now();
+            if (!strata::metal_engine::window_run(w, 1, &tok, p0 + i, true, &out, err) || !strata::metal_engine::window_commit(w, 1, err)) { std::printf("bench window %d failed: %s\n", i, err.c_str()); return 10; }
+            ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb).count());
+            tok = out;
+        }
+        std::sort(ms.begin(), ms.end());
+        double sum = 0;
+        for (double v : ms) sum += v;
+        std::printf("q4_tf_probe: bench %d single-token windows at position %lld: median %.2f ms, mean %.2f ms, p90 %.2f ms -> %.1f tok/s (median)\n", bench_n, (long long) p0, ms[ms.size() / 2], sum / ms.size(), ms[(size_t) (ms.size() * 0.9)], 1000.0 / ms[ms.size() / 2]);
     }
     std::printf("q4_tf_probe: ok\n");
     return 0;
