@@ -342,7 +342,7 @@ prints anything else, stop; a guessed arch is refused by the engine.
            "--expert-profile", "expert-profile.bin", "--expert-cache", "auto",
            "--ple-io", "ram", "--prefill", "2048",
            "--max-context", "262144", "--kv", "int8", "--kv-resident", "4096",
-           "--mtp", "mtp/rt", "--spec", "2", "--vram-reserve-mib", "1024"],
+           "--mtp", "mtp/rt", "--spec", "2", "--spec-min-p", "0.5", "--vram-reserve-mib", "1024"],
   "env": { "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "STRATA_NO_ARENA_THP": "1" },
   "vision": { "exe": "<INSTALL_PREFIX>/strata-vision",
               "mmproj": "<MODEL_DIR>/mmproj-BF16.gguf",
@@ -358,6 +358,13 @@ Rules that are easy to get wrong:
 - `lib_dirs` must list your real CUDA install directories (entries that are not directories are silently dropped).
 - `vision.threads` is your CPU's core count (16 on the reference machine); `vision.gpu` stays `false` — the reader
   runs on CPU, ~0.9 GiB RSS, 0 VRAM. To ship text-only, delete the whole `vision` block instead.
+- **Always pair the MTP drafter with `--spec-min-p 0.5`.** Independent reports on RTX 3080/3090 and V100-class cards
+  measure the drafter at roughly break-even without the gate (43% acceptance, +1% decode) and clearly positive with
+  it (72-90% acceptance, +9-12%): rejected drafts cost verify windows. Depth 2 with the gate beat depth 4 on every
+  card that measured both; a controlled A/B on one RTX 3090 (median of 3 rounds, engine restarted between configs)
+  put final throughput at a wash (+0.7%, inside noise) but draft acceptance at 73.2% vs 49.8% — the efficiency win
+  matters under contention (subagent waves, long sessions) where wasted draft compute steals slots. `--spec 4`
+  remains a valid choice; the gate is not.
 - `--ple-io ram` pins ~10.7 GiB in RAM. If the engine cannot lock it, the log shows
   `resident PLE table failed` or `PLE table lock given back`; the one fallback is `"--ple-io", "mmap"` in the same
   position. Never invent another value.
