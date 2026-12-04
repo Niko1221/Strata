@@ -48455,6 +48455,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_MXFP8_MIN_N",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/gemm_mxfp8.cuh",
+     "line": 443,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "prefill",
+   "note": "Minimum output width for opt-in MXFP8 dense prefill; 256 on the 2048/4/256 geometry, 1024 otherwise.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_MXFP8_MIN_T",
    "backends": [
     "cuda-hip"
