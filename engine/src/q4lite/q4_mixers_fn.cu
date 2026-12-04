@@ -74,8 +74,10 @@ public:
             for (int il = opt.loop_core_start; il < opt.loop_core_end; ++il) (c.is_full[il] ? x_a : x_g)++;
         // slots 1.. need no verify buffers (MTP runs in slot 0 only)
         const size_t per_gdn_nv = per_gdn - al(gdn_verify_bytes(gs_)), per_attn_nv = per_attn - al(attn_verify_bytes(as_));
+        KW_ = S_ > 1 ? std::min(8, S_) : 0;   // worker streams of the batched recurrences, each with its own N = 1 scratch
+        const size_t wscr = static_cast<size_t>(KW_) * (al(gdn_scratch_bytes(gs_, 1)) + al(attn_scratch_bytes(as_, 1, max_ctx_)));
         total = proj + gsc + asc + al(attn_decode_dev_bytes()) + al(attn_win_dev_bytes(as_)) + per_gdn * (n_g + x_g) + per_attn * (n_a + x_a) +
-                static_cast<size_t>(S_ - 1) * (per_gdn_nv * n_g + per_attn_nv * n_a);
+                static_cast<size_t>(S_ - 1) * (per_gdn_nv * n_g + per_attn_nv * n_a) + wscr;
         MX_CK(cudaMalloc(&arena_, total), err);
         arena_bytes_ = total;
         uint8_t* p = (uint8_t*) arena_;
@@ -95,6 +97,14 @@ public:
         if (!attn_scratch_assign(as_, maxn_, max_ctx_, take(asc), asc_)) { err = "attn scratch"; return false; }
         if (!attn_decode_dev_assign(take(attn_decode_dev_bytes()), dec_)) { err = "attn decode buffers"; return false; }
         if (!attn_win_dev_assign(as_, take(attn_win_dev_bytes(as_)), win_)) { err = "attn window buffers"; return false; }
+        wst_.assign(KW_, nullptr); wev_.assign(KW_, nullptr); wg_.assign(KW_, {}); wa_.assign(KW_, {});
+        if (KW_ > 0) MX_CK(cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming), err);
+        for (int k = 0; k < KW_; ++k) {
+            MX_CK(cudaStreamCreateWithFlags(&wst_[k], cudaStreamNonBlocking), err);
+            MX_CK(cudaEventCreateWithFlags(&wev_[k], cudaEventDisableTiming), err);
+            if (!gdn_scratch_assign(gs_, 1, take(gdn_scratch_bytes(gs_, 1)), wg_[k])) { err = "gdn worker scratch"; return false; }
+            if (!attn_scratch_assign(as_, 1, max_ctx_, take(attn_scratch_bytes(as_, 1, max_ctx_)), wa_[k])) { err = "attn worker scratch"; return false; }
+        }
         int n_attn_seen = 0, np = 0;
         if (ke_) {   // Q4-ELASTIC: 2 virtual pools (K, V) per attention layer, the first kv_init_cells mapped now
             KvPoolSpec sp[4];
@@ -232,6 +242,9 @@ public:
     void destroy() override {
         if (arena_) { cudaDeviceSynchronize(); cudaFree(arena_); arena_ = nullptr; }
         if (own_) { cudaStreamDestroy(own_); own_ = nullptr; }
+        for (cudaStream_t& w : wst_) if (w) { cudaStreamDestroy(w); w = nullptr; }
+        for (cudaEvent_t& e : wev_) if (e) { cudaEventDestroy(e); e = nullptr; }
+        if (ev_fork_) { cudaEventDestroy(ev_fork_); ev_fork_ = nullptr; }
         if (global_) { attn_global_release(); global_ = false; }
     }
 
@@ -273,14 +286,17 @@ public:
         gemv_dense(W.z, xr, B, pj_z_, c.val_dim(), s);
         if (B <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, B, pj_a_, pj_b_, s);
         else { L::gemv_f32(W.a, gs_.hv, D_, x, B, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, B, pj_b_, s); }
+        const bool par = KW_ > 1 && B > 1;
+        if (par) fork_workers(B, s);
         for (int r = 0; r < B; ++r) {
             const int sl = il + slots_of[r] * nl_ * T_;
             G& g = gdn_[sl];
             if (!g.st.S) { err = "gdn_batch: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
-            if (!gdn_run(gs_, g.w, g.st, gsc_, pj_qkv_ + static_cast<size_t>(r) * c.conv_dim(), pj_z_ + static_cast<size_t>(r) * c.val_dim(), pj_a_ + static_cast<size_t>(r) * gs_.hv,
-                         pj_b_ + static_cast<size_t>(r) * gs_.hv, 1, pj_y_ + static_cast<size_t>(r) * c.val_dim(), s, err)) return false;
+            if (!gdn_run(gs_, g.w, g.st, par ? wg_[r % KW_] : gsc_, pj_qkv_ + static_cast<size_t>(r) * c.conv_dim(), pj_z_ + static_cast<size_t>(r) * c.val_dim(), pj_a_ + static_cast<size_t>(r) * gs_.hv,
+                         pj_b_ + static_cast<size_t>(r) * gs_.hv, 1, pj_y_ + static_cast<size_t>(r) * c.val_dim(), par ? wst_[r % KW_] : s, err)) return false;
             pos_[sl] = pos_of[r] + 1;
         }
+        if (par) join_workers(B, s);
         L::fwht128(pj_y_, pj_r_, B, c.val_dim(), s);
         gemv_dense(W.out, pj_r_, B, y, D_, s);
         return true;
@@ -295,15 +311,18 @@ public:
         gemv_dense(W.k, xr, B, pj_k_, c.kv_dim(), s);
         gemv_dense(W.v, xr, B, pj_v_, c.kv_dim(), s);
         gemv_dense(W.ix_qk, xr, B, pj_ix_, as_.ix_width(), s);
+        const bool par = KW_ > 1 && B > 1;
+        if (par) fork_workers(B, s);
         for (int r = 0; r < B; ++r) {
             const int sl = il + slots_of[r] * nl_ * T_;
             A& a = attn_[sl];
             if (!attn_state_present(a.st)) { err = "attn_batch: layer " + std::to_string(il) + " is not an attention layer"; return false; }
             if (pos_of[r] != pos_[sl]) { err = "attn_batch: slot " + std::to_string(slots_of[r]) + " position " + std::to_string(pos_of[r]) + " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[sl]); return false; }
-            if (!attn_run(as_, a.w, a.st, asc_, pj_q_ + static_cast<size_t>(r) * 2 * c.q_dim(), pj_k_ + static_cast<size_t>(r) * c.kv_dim(), pj_v_ + static_cast<size_t>(r) * c.kv_dim(),
-                          pj_ix_ + static_cast<size_t>(r) * as_.ix_width(), 1, pos_of[r], pj_o_ + static_cast<size_t>(r) * c.q_dim(), s, err, opt_, nullptr)) return false;
+            if (!attn_run(as_, a.w, a.st, par ? wa_[r % KW_] : asc_, pj_q_ + static_cast<size_t>(r) * 2 * c.q_dim(), pj_k_ + static_cast<size_t>(r) * c.kv_dim(), pj_v_ + static_cast<size_t>(r) * c.kv_dim(),
+                          pj_ix_ + static_cast<size_t>(r) * as_.ix_width(), 1, pos_of[r], pj_o_ + static_cast<size_t>(r) * c.q_dim(), par ? wst_[r % KW_] : s, err, opt_, nullptr)) return false;
             pos_[sl] = pos_of[r] + 1;
         }
+        if (par) join_workers(B, s);
         L::fwht128(pj_o_, pj_r_, B, c.q_dim(), s);
         gemv_dense(W.o, pj_r_, B, y, D_, s);
         return true;
@@ -512,6 +531,20 @@ private:
     std::vector<KvElastic*> kes_;   // one per batch slot (slot 0: opt.kv_elastic)
     int pass_ = 0, T_ = 1, nl_ = 40;
     int S_ = 1, slot_ = 0, base_ = 0;   // batch slots, the current slot, its first state index
+    int KW_ = 0;                          // worker streams for the per-slot recurrences of a batched step (0: run them on the caller's stream)
+    std::vector<cudaStream_t> wst_;
+    std::vector<cudaEvent_t> wev_;
+    cudaEvent_t ev_fork_ = nullptr;
+    std::vector<GdnScratch> wg_;
+    std::vector<AttnScratch> wa_;
+    // fork: the workers wait for everything queued on s so far; join: s waits for the workers
+    void fork_workers(int B, cudaStream_t s) {
+        cudaEventRecord(ev_fork_, s);
+        for (int k = 0; k < std::min(KW_, B); ++k) cudaStreamWaitEvent(wst_[k], ev_fork_, 0);
+    }
+    void join_workers(int B, cudaStream_t s) {
+        for (int k = 0; k < std::min(KW_, B); ++k) { cudaEventRecord(wev_[k], wst_[k]); cudaStreamWaitEvent(s, wev_[k], 0); }
+    }
     int maxn_ = 0, max_ctx_ = 0, D_ = 0;
     bool verify_mode_ = false, global_ = false;
     cudaStream_t own_ = nullptr;   // the native Flash-Next kernels refuse the legacy default stream: warm-up and rollback use this one

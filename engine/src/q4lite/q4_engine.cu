@@ -847,9 +847,15 @@ bool Q4Engine::forward_batch(const int* slots, const int* ids, int B, std::vecto
     }
     I.pre_valid = false;
     I.hint.clear();
+    // the routed experts of a batched step: the tensor-core grouped kernels from 8 rows (the scalar grouped ones are slow for 16..63 rows: 16 slots 141 -> 206 tok/s, 32 slots 226 -> 380);
+    // an explicit STRATA_Q4_MOE_TC_MIN_N keeps the user's value
+    static const bool tc_env = std::getenv("STRATA_Q4_MOE_TC_MIN_N") != nullptr;
+    const int tc_saved = I.moe.tc_min_n;
+    if (!tc_env && B >= 8) I.moe.tc_min_n = std::min(tc_saved, 8);
     I.batch = true;
     const bool ok = forward(ids, B, B, logits, err, argmax_out);
     I.batch = false;
+    I.moe.tc_min_n = tc_saved;
     return ok;
 }
 
