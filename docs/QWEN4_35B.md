@@ -111,3 +111,31 @@ Raw reports: [2x V100](bench-results/2026-12-03-qwen4-35b-a3b-2x-v100/README.md)
 The 8-slot 1M run keeps the K/V in 1.29 GiB of pinned RAM per slot (10.3 GiB total), the expert arena in
 RAM, and lands at 10.2 / 11.5 / 13.1 GiB of the three cards' 16 GiB.  Two cards at the same 256K/8 slots:
 218.5 tok/s aggregate, 13.9 / 14.5 GiB used.
+
+## 7. 2M total KV across 8 streams (optimization pass)
+
+Target: 8 slots x 262,144 cells = 2,097,152 total, int8 KV, KV pinned in RAM, prefill strong, decode good for
+several users.  Config: `strata-qwen4-35b-a3b-2m-8s.json` (8 slots, `--kv int8 --kv-resident 20480
+--prefill 2048 --no-prefill-borrow --vram-reserve-mib 256`, `STRATA_BATCH_DECODE_SHARE=2.0`, GPUs 1-3).
+
+`--expert-cache auto` fits **all 10,240 profiled pairs** (3,072 + 3,584 + 3,584 slots, 5.31 / 6.34 / 7.11 GiB), so
+no expert misses are left to buy with VRAM; the free 2.4-4.5 GiB per card is prompt-path headroom.  Cards sit at
+11.5 / 12.8 / 13.6 GiB of 16.
+
+### Long decode (512 new tokens each)
+
+| Streams | Aggregate | Per stream |
+| ---: | ---: | ---: |
+| 4 | 145-181 tok/s | 62-75 tok/s (one outlier at 42) |
+| 8 | 224-250 tok/s | 35-58 tok/s |
+
+c=4 is the per-stream sweet spot (62-75 tok/s, the 50-60 target at 256K context); c=8 trades per-stream for
+aggregate throughput.
+
+### One reader + writers (45K-token prompt while 3 streams decode)
+
+The reader runs at ~5,900 tok/s (7.5 s for 44.6K tokens) and the writers fall to 9-33 tok/s during it (aggregate
+28-65 across runs).  This is compute contention, not expert-cache thrash: every expert is resident.  Tried and
+measured, none fixed it: `--batch-groups 2` (worse solo), `--prefill 8192` (same prompt speed, worse solo),
+`STRATA_BATCH_DECODE_SHARE=2.0` + `--no-prefill-borrow` (no gain here).  Interleaving decode inside a prefill
+chunk is the next engine change, not a flag.
