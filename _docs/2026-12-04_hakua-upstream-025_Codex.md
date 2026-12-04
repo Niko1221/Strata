@@ -32,3 +32,11 @@ Evidence is under `H:/Strata/evidence/hakua-upstream-025`. Browser runs use disp
 Results included 48 Playwright regression cases, the standalone production GUI run and the Hakua memory browser run. Windows CPU tests passed 195 cases and skipped five hardware-specific cases. The Terminal and API tests passed 183 cases. All three Python Git-driver tests passed in their separate run. Ling and locale tests passed 25 cases. Host API and sandbox tests passed 30 with one skipped integration case.
 
 No real model weights were used in the browser and API tests. Those tests do not measure inference, scheduling or model quality.
+
+## Ergo from the active feature branch
+
+The local worktree was on `feat/ergo-12gb-vram`. The sole feature-only commit `8bb89eee2` was carried on top of the upstream merge by cherry-pick `9a3aa17b2`. The Ergo sources match the original commit. The CMake switch `STRATA_BUILD_ERGO` stays off by default.
+
+The integrated MSVC CPU target and standalone CUDA 13.5 SM120 target both built. The Ergo CPU test ran a synthetic small model against NumPy. It reported cosine 1.0000000, maximum absolute logit error 1.192093e-06, and the same top token. Its 12 GB test checks the planner's estimates. A real 1.1T model and physical 12 GB GPU were not exercised.
+
+The Ling-3.2-Air CUDA 13.5 SM120 target also built and its binary reported its version. All five Ling CPU fixture and reader, codec and tier-planner checks passed. CUDA inference, other accelerator builds, installer assembly and publication were not exercised. The original worktree, fork main and public release were left in place.
