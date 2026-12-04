@@ -17,4 +17,4 @@ The release was held to incorporate the BasinKV Windows companion with a separat
 
 ## Release status
 
-The public tag and overwrite installation are pending the BasinKV companion build and package, production GUI regression, and installer verification. There is no performance or real-model claim for BasinKV at this stage.
+The patched llama-server linked successfully and reported source ca123ba. The staged executable exposed the OasisKV launch flags on Windows with only System32 on PATH. The runtime manifest and each package member are bound to the SHA-256 approved by this release. The release uses an experimental BasinKV companion. Measurements of end-to-end generation throughput, output quality and 128K real-model inference were outside the qualification.

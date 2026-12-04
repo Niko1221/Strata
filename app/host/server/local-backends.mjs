@@ -7,6 +7,7 @@ import {fileURLToPath} from 'node:url';
 import { BASINKV_BACKEND } from './basinkv.mjs';
 
 const BASINKV = Object.freeze({
+  manifestSHA256: '2af4461cd242de11e5ca0e008630f46ba3508d0f329590f955c696bc82940756',
   commit: 'ca123ba76311290ec6ab041dd2058fed8d9f03d2',
   basinCommit: '267036b8d1c9a1f5ba5521027b339f34114b0c03',
   patchFiles: Object.freeze([

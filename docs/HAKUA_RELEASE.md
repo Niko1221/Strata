@@ -1,3 +1,10 @@
+## 0.11.0 Windows release
+
+Hakua 0.11.0 merges Strata 0.2.25 at 781d7d55. The separate Ling-3.2-Air CUDA component provides the upstream serving path. The optional BasinKV companion supports compatible Qwen3.6-class MoE GGUFs on Windows CUDA SM120a with one slot and FP16 device KV. BasinKV uses a bounded GPU cache and INT8 backing in system RAM. The desktop and CLI are version 0.11.0, Control is 0.8.0 and the native CUDA component packages are 0.10.0.
+
+Validation covered the native component manifests and DLL dependencies, the BasinKV source identity and executable flags, 42 focused Host tests, 40 model settings and ownership regressions, and two production Playwright scenarios. The model-import test starts with an empty model library and a controlled GGUF preview response. Real-model BasinKV throughput, quality and full-window inference were outside the test scope. This release uses manual installations and SHA-256 package checks. See the [0.11.0 integration record](../_docs/2026-12-04_hakua-v0110-basinkv-release_Codex.md) and the [BasinKV installation guide](BASINKV.md).
+
+
 ## 0.10.4 Windows release
 
 Hakua 0.10.4 is a verified re-cut of 0.10.3 from the same source (no product code change). It exists to prove the local overwrite-install path end to end: the 0.10.3 local install had been blocked because the app was still running at logon, so quit Strata from the tray before updating. The engine source is unchanged since 0.10.2; the separate `0.10.4` archive re-packages the verified engine binary with a `0.10.4` component manifest (installed component `0.10.4-windows-x86_64-cuda-cuda13`).

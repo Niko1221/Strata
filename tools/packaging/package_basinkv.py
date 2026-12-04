@@ -63,7 +63,7 @@ def package(basin: Path, llama: Path, binary_dir: Path, out: Path, search: list[
 
     redistributables = [
         item for item in inventory(out)
-        if not re.fullmatch(r"(?:ggml(?:-[a-z0-9]+)?|llama|mtmd|llama-common)\.dll", item["path"], re.I)
+        if not re.fullmatch(r"(?:ggml(?:-[a-z0-9]+)?|llama|mtmd|llama-common|llama-server-impl)\.dll", item["path"], re.I)
     ]
     redistributables.extend(_vc_runtime_notice(out, TARGET, redistributables))
     lib_notices.ensure(out, redistributables, ENTRY, "cuda")
