@@ -102,7 +102,11 @@ bool Window::pc_setup(int C) {
     // Q4M_PF_MS = the group size 2..4; Q4M_PF_GU / Q4M_PF_DN = TN,TK,SG)
     if (sx_on_ && b.k4 && !(std::getenv("Q4M_PF_MM") && std::string(std::getenv("Q4M_PF_MM")) == "0")) {
         b.sxmm = true; b.v3e = true; b.v6 = true;
-        b.sxhl = std::getenv("Q4M_PF_HL") && std::atoi(std::getenv("Q4M_PF_HL")) != 0;   // opt-in: hi/lo activations (two matmuls, +20 % of the expert time); its KL effect is within the +-3 % noise of the golden (Balanced +9.2 -> +8.1 %, Ultra +3.3 -> +6.4 %)
+        {   // hi/lo activations: on by default for Balanced (its golden KL is +9.2 % hi only, +8.1 % hi/lo; the band is +-10 %), off elsewhere (+20 % of the expert time, no gain there); Q4M_PF_HL=0/1 forces
+            const auto ti = f_.meta_str.find("qwen4exp.strata_tier");
+            const bool hl_def = ti != f_.meta_str.end() && ti->second == "balanced";
+            b.sxhl = std::getenv("Q4M_PF_HL") ? std::atoi(std::getenv("Q4M_PF_HL")) != 0 : hl_def;
+        }
         b.ms = std::getenv("Q4M_PF_MS") ? std::max(2, std::min(4, std::atoi(std::getenv("Q4M_PF_MS")))) : 4;
         b.tm = 16; b.gu3[0] = b.dn3[0] = 16;
         b.gu3[1] = 16; b.gu3[2] = 32; b.gu3[3] = 4;

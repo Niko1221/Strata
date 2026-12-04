@@ -8,6 +8,58 @@
 struct SxDesc { ulong off; int gu_code; int dn_code; int dn_off; int body_bytes; };
 struct SxArgs { int layer_base; int topk; int n_embd; int n_ff; int n_tok; int sxd; };   // sxd: 1 = the expert body starts with fp16 S_xd[n_ff] (the trunk tiers), 0 = it does not (MTP.strata: W_gu at 0, no scaling)
 
+// threadgroup table: [0, 512) the E8P magnitudes (8 bytes an entry, as two uints), [512, 768) the five trits of a byte as 2-bit fields (digit 0 lowest)
+constant int QM_TAB = 768;
+static inline void qm_load_tab(threadgroup uint* tab, uint tid, uint nthr) {
+    for (uint i = tid; i < 512; i += nthr)
+        tab[i] = uint(E8P_TAB[4 * i]) | (uint(E8P_TAB[4 * i + 1]) << 8) | (uint(E8P_TAB[4 * i + 2]) << 16) | (uint(E8P_TAB[4 * i + 3]) << 24);
+    for (uint v = tid; v < 256; v += nthr) {
+        uint x = 0, t = v;
+        for (int d = 0; d < 5; ++d) { x |= (t % 3u) << (2 * d); t /= 3u; }
+        tab[512 + v] = v < 243 ? x : 0x155u;
+    }
+}
+
+// weights j .. j+3 (j % 4 == 0) of a superblock payload (the code's centre removed), as in sk_load8
+template <int CODE>
+static inline float4 qm_q4(device const uchar* pl, int j, threadgroup const uint* tab) {
+    if (CODE == 8) {
+        device const ushort* p = (device const ushort*)(pl + j);
+        const char2 c0 = as_type<char2>(p[0]), c1 = as_type<char2>(p[1]);
+        return float4(float(c0.x), float(c0.y), float(c1.x), float(c1.y));
+    }
+    if (CODE == 7) {
+        const uint pr = *(device const ushort*)(pl + 2 * (j >> 3));
+        const uint idx = pr & 255u, sg = (pr >> 8) >> (j & 4);
+        const float4 m = float4(as_type<uchar4>(tab[2 * idx + ((j >> 2) & 1)]));
+        return float4((sg & 1u) ? -m.x : m.x, (sg & 2u) ? -m.y : m.y, (sg & 4u) ? -m.z : m.z, (sg & 8u) ? -m.w : m.w);
+    }
+    if (CODE == 1) {
+        const int b0 = j / 5, r0 = j - b0 * 5;
+        const uint x = (tab[512 + pl[b0]] | (tab[512 + pl[b0 + 1]] << 10)) >> (2 * r0);
+        return float4(float(x & 3u), float((x >> 2) & 3u), float((x >> 4) & 3u), float((x >> 6) & 3u)) - 1.0f;
+    }
+    if (CODE == 2 || CODE == 3) {
+        const uint c = pl[j >> 2];
+        float4 q = float4(float(c & 3u), float((c >> 2) & 3u), float((c >> 4) & 3u), float((c >> 6) & 3u));
+        if (CODE == 3) {
+            const uint hb = uint(pl[64 + (j >> 3)]) >> (j & 4);
+            q += float4(float((hb & 1u) << 2), float((hb & 2u) << 1), float(hb & 4u), float((hb & 8u) >> 1));
+        }
+        return q - (CODE == 2 ? 1.5f : 3.5f);
+    }
+    const uint u = *(device const ushort*)(pl + (j >> 1));
+    float4 q = float4(float(u & 15u), float((u >> 4) & 15u), float((u >> 8) & 15u), float((u >> 12) & 15u));
+    if (CODE == 5) {
+        const uint hb = uint(pl[128 + (j >> 3)]) >> (j & 4);
+        q += float4(float((hb & 1u) << 4), float((hb & 2u) << 3), float((hb & 4u) << 2), float((hb & 8u) << 1));
+    } else if (CODE == 6) {
+        const uint h = pl[128 + (j >> 2)];
+        q += float4(float((h & 3u) << 4), float(((h >> 2) & 3u) << 4), float(((h >> 4) & 3u) << 4), float(((h >> 6) & 3u) << 4));
+    }
+    return q - (CODE == 4 ? 7.5f : CODE == 5 ? 15.5f : 31.5f);
+}
+
 inline int sk_sb_rt(int code) { return code == 1 ? 58 : (code == 2 || code == 7) ? 70 : code == 3 ? 102 : code == 4 ? 134 : code == 5 ? 166 : code == 6 ? 198 : 262; }
 
 inline float sk_dot_code(int code, device const uchar* rowp, int nsb, device const float* x, uint lane) {

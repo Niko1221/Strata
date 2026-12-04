@@ -96,10 +96,26 @@ if DENSE == "auto":
     DENSE = "bf16" if S.manifest.get("tier", "") == "ultra" else "q8_0"
 
 
+# Q4S_Q8=gdn,qsa,shared,hc: those classes of dense matrices as Q8_0 even where DENSE is bf16 (a per-class trade of bytes against KL, for Ultra)
+Q8CLS = set(c for c in os.environ.get("Q4S_Q8", "").split(",") if c)
+if "Q4S_Q8" not in os.environ and DENSE == "bf16" and S.manifest.get("tier", "") == "ultra":
+    Q8CLS = {"gdn", "qsa", "shared"}   # Ultra: the big dense classes as Q8_0 (decode 79 -> 96 tok/s, golden KL +3.3 % -> +8.1 %, band +-10 %); the hyper-connection matrices stay BF16 (Q4S_Q8=- for all BF16)
+
+
+def cls_of(name):
+    if "hc_" in name:
+        return "hc"
+    if "shexp" in name:
+        return "shared"
+    if "attn_qkv" in name or "attn_gate" in name or "ssm_" in name:
+        return "gdn"
+    return "qsa"
+
+
 def put_mat(name, a, q8=False):   # q8: this tensor as Q8_0 whatever the dense format (the engine's native head wants a Q8_0 / K-quant output.weight)
     global n_t
     a = np.ascontiguousarray(a, dtype=np.float32)
-    if (DENSE == "q8_0" or q8) and a.shape[-1] % 32 == 0:
+    if (DENSE == "q8_0" or q8 or cls_of(name) in Q8CLS) and a.shape[-1] % 32 == 0:
         q = np.ascontiguousarray(quantize(a, gguf.GGMLQuantizationType.Q8_0))
         keep.append(q)
         w.add_tensor(name, q, raw_dtype=gguf.GGMLQuantizationType.Q8_0)
