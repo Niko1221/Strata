@@ -3,6 +3,7 @@
 
 #include "q4_glue.hpp"
 #include "q4_mixers.hpp"
+#include "q4_loop.hpp"
 #include "q4_hc.hpp"
 #include "q4_moe.hpp"
 #include "q4_router.hpp"
@@ -75,6 +76,9 @@ struct Q4Engine::Impl {
     cudaStream_t s = nullptr, s2 = nullptr;   // s2: the shared expert runs beside the router and the routed experts
     cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
     std::unique_ptr<Mixers> mix;
+    std::unique_ptr<LoopAdapter> loop;   // opt.loop_passes >= 2
+    bool loop_bypass = false;            // set_loop_bypass: the stock single pass
+    float *loop_anchor = nullptr, *loop_mprev = nullptr;   // [max_tokens, hc*D]: the core's input state, the previous pass's exit state
     strata::kernels::PleTable* ple = nullptr;
     PleHash hash;
     int32_t ple_ctx[2];
@@ -225,6 +229,15 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     I.moe.tc_min_n = opt.moe_tc_min_tokens;
     I.moe.tc_mode = opt.moe_tc_mode;
     I.moe.tc = opt.moe_tc > 0 && gpu::grouped_tc_available(opt.device);   // the expert codes are read per call (the experts may be loaded after init)
+    if (opt.loop_passes >= 2) {   // the owner's Loop: loaded before the mixers so that they know the core range
+        I.loop.reset(new LoopAdapter);
+        if (!I.loop->load(opt.loop_file, opt.loop_coda, opt.loop_passes, c.D, c.hc, c.n_layers, opt.max_tokens, opt.device, err)) return false;
+        opt.loop_core_start = I.loop->core_start();
+        opt.loop_core_end = I.loop->core_end();
+        if (!dalloc(&I.loop_anchor, M * HD, "loop anchor", err) || !dalloc(&I.loop_mprev, M * HD, "loop mprev", err)) return false;
+        I.graphs = false;   // the decode graphs know nothing of the extra passes
+        std::fprintf(stderr, "q4lite: %s\n", I.loop->summary().c_str());
+    }
     I.mix = make_mixers();
     if (!I.mix || !I.mix->init(model, opt, err)) {
         if (err.empty()) err = "the token mixers failed to initialise";
@@ -250,6 +263,9 @@ void Q4Engine::destroy() {
     if (I.d_p0) { cudaFree(I.d_p0); I.d_p0 = nullptr; }
     I.graph_ready = false;
     if (I.mix) { I.mix->destroy(); I.mix.reset(); }
+    if (I.loop) { I.loop->destroy(); I.loop.reset(); }
+    if (I.loop_anchor) { cudaFree(I.loop_anchor); I.loop_anchor = nullptr; }
+    if (I.loop_mprev) { cudaFree(I.loop_mprev); I.loop_mprev = nullptr; }
     gpu::grouped_free(I.moe.gw);
     gpu::dense_release();
     if (I.moe.ctr) { cudaFree(I.moe.ctr); I.moe.ctr = nullptr; }
@@ -270,6 +286,9 @@ void Q4Engine::destroy() {
     if (I.ev_join) { cudaEventDestroy(I.ev_join); I.ev_join = nullptr; }
     m_ = nullptr;
 }
+
+void Q4Engine::set_loop_bypass(bool b) { p_->loop_bypass = b; }
+bool Q4Engine::loop_loaded() const { return p_->loop != nullptr; }
 
 void Q4Engine::reset() {
     Impl& I = *p_;
@@ -609,7 +628,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     f_embed(s);
     capture(-1, "embed", I.x, D);
     sec("embed");
-    for (int il = 0; il < c.n_layers; ++il) {
+    const bool loop_run = I.loop != nullptr && !I.loop_bypass;
+    int loop_pass = 0;   // the core pass the layer body runs for (0 = stock; the owner's Loop adds LoRAs on the passes >= 1 and on the coda)
+    auto run_layer = [&](int il) -> bool {
         const Layer& Ly = m_->layers[il];
         if (opt.capture) capture(il, "h_in", I.h, HD);
         if (Ly.ple.present && I.ple) {
@@ -622,6 +643,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         capture(il, "attn_x", I.x, D);
         const bool okm = Ly.is_full ? I.mix->attn(il, I.x, I.xr, N, pos_, I.y, s, err) : I.mix->gdn(il, I.x, I.xr, N, pos_, I.y, s, err);
         if (!okm) return false;
+        if (loop_run) I.loop->lora_add(0, loop_pass, il, I.x, I.y, N, s);   // the owner's Loop: attn LoRA on the token mixer's output
         capture(il, "mixer_y", I.y, D);
         sec(Ly.is_full ? "attn" : "gdn");
         f_inject(s);
@@ -630,6 +652,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         sec("hc_pre");
         capture(il, "mlp_x", I.x, D);
         f_moe(il, s);
+        if (loop_run) I.loop->lora_add(1, loop_pass, il, I.x, I.y, N, s);   // mlp LoRA on the MoE block's output
         if (opt.capture) {
             capture(il, "moe_y", I.y, D);
             cudaStreamSynchronize(s);
@@ -643,6 +666,35 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
         f_inject(s);
         capture(il, "h_out", I.h, HD);
+        return true;
+    };
+    if (!loop_run) {
+        for (int il = 0; il < c.n_layers; ++il)
+            if (!run_layer(il)) return false;
+    } else {
+        // the owner's Loop (q4_loop.hpp): the stock pass over the prelude and the core, T - 1 extra core passes from the core's input state, then the coda
+        LoopAdapter& LA = *I.loop;
+        const size_t hb = static_cast<size_t>(N) * HD * sizeof(float);
+        LA.set_flags(ids, N, pos_, s);
+        for (int il = 0; il < LA.core_end(); ++il) {
+            if (!run_layer(il)) return false;
+            if (il == LA.core_start() - 1) cudaMemcpyAsync(I.loop_anchor, I.h, hb, cudaMemcpyDeviceToDevice, s);
+        }
+        cudaMemcpyAsync(I.loop_mprev, I.h, hb, cudaMemcpyDeviceToDevice, s);
+        for (int p = 1; p < LA.passes(); ++p) {
+            loop_pass = p;
+            I.mix->set_pass(p);
+            cudaMemcpyAsync(I.h, I.loop_anchor, hb, cudaMemcpyDeviceToDevice, s);
+            for (int il = LA.core_start(); il < LA.core_end(); ++il) {
+                LA.mixer(il, I.h, I.loop_mprev, N, s);
+                if (!run_layer(il)) { I.mix->set_pass(0); return false; }
+            }
+            cudaMemcpyAsync(I.loop_mprev, I.h, hb, cudaMemcpyDeviceToDevice, s);
+        }
+        loop_pass = 0;
+        I.mix->set_pass(0);
+        for (int il = LA.core_end(); il < c.n_layers; ++il)
+            if (!run_layer(il)) return false;
     }
     f_final(s);
     if (I.ple && I.has_ple && !I.hint.empty() && !opt.profile) {

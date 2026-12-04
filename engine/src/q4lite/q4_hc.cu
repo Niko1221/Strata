@@ -10,6 +10,7 @@
 #include "ling32_dev.cuh"
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace strata::q4lite::gpu {
 
@@ -137,6 +138,61 @@ __global__ void __launch_bounds__(256) k_hc_up_mix(const float* __restrict__ t_a
     }
 }
 
+#if defined(STRATA_USE_HIP)
+// HIP: the same arithmetic as k_hc_up_mix (bit-identical), DPB output positions per block instead of 2: the silu + FWHT of the 256 down outputs is done once per block (it was repeated by every
+// 2-position block, 1024 times) and the DPB / 2 row loads of a warp are issued together.  grid (D / DPB, N), block 256.
+template <int DPB>
+__global__ void __launch_bounds__(256) k_hc_up_mix_m(const float* __restrict__ t_all, const int8_t* __restrict__ qu, const float* __restrict__ epu, const float* __restrict__ hn_all, int hc, int D,
+                                                     float inv_hc, float* __restrict__ x_all) {
+    constexpr int IT = DPB / 2;
+    __shared__ float trot[256];
+    __shared__ float part[DPB * 4];
+    const int tok = blockIdx.y;
+    const float* t = t_all + static_cast<size_t>(tok) * 256;
+    const float* hn = hn_all + static_cast<size_t>(tok) * hc * D;
+    float* x = x_all + static_cast<size_t>(tok) * D;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int c = warp & 3, pj = warp >> 2;
+    const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    uint2 w[IT];
+    float eff[IT], hv[IT];
+#pragma unroll
+    for (int it = 0; it < IT; ++it) {   // the weight rows do not depend on trot: issue their loads before the FWHT
+        const int d = blockIdx.x * DPB + it * 2 + pj;
+        const int row = c * D + d;
+        eff[it] = epu[static_cast<size_t>(row) * 4 + g];
+        w[it] = *reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0);
+        hv[it] = hn[static_cast<size_t>(c) * D + d];
+    }
+    if (warp < 2) {   // silu(t / hc) then FWHT-128 of each half
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = siluf_(t[warp * 128 + lane * 4 + i] * inv_hc);
+        dk::fwht128_warp(v, lane);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) trot[warp * 128 + lane * 4 + i] = v[i];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int it = 0; it < IT; ++it) {
+        const uint32_t ww[2] = {w[it].x, w[it].y};
+        float s = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * trot[idx0 + j];
+        float acc = eff[it] * s;
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+        if (lane == 0) part[(it * 2 + pj) * 4 + c] = sigmoidf_(acc) * hv[it];
+    }
+    __syncthreads();
+    if (threadIdx.x < DPB) {
+        float sum = 0.0f;
+        for (int cc = 0; cc < 4; ++cc) sum += part[threadIdx.x * 4 + cc];   // fixed order over the branches (hc == 4)
+        x[blockIdx.x * DPB + threadIdx.x] = sum / static_cast<float>(hc);
+    }
+}
+#endif
+
 template <int NT>
 void run_split2(const int8_t* q_down, const float* e_down, int rank, const int8_t* q_inj, const float* e_inj, int hc, int K, const float* rot, float* t, float* raw, cudaStream_t s) {
     if (q_inj) k_s8_split2<NT><<<rank + hc, 128, 0, s>>>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw);
@@ -204,7 +260,13 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
         default: run_split2<4>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
     }
     const float inv_hc = 1.0f / static_cast<float>(hc);
-    switch (N) {
+#if defined(STRATA_USE_HIP)
+    if (D % 4 == 0) {
+        k_hc_up_mix_m<4><<<dim3(D / 4, N), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);   // 4 positions per block: 6.4 us per call against 23.6 us for the 2-position kernel (R9700; 8 positions: 17 us, 16: 7.5 us)
+        return;
+    }
+#endif
+    switch (N) {   // CUDA: a window of 2..4 tokens in one block (the up weights are read once for all tokens)
         case 1: k_hc_up_mix<<<dim3(D / 2, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); break;
         case 2: k_hc_up_mix_n<2><<<D / 2, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); break;
         case 3: k_hc_up_mix_n<3><<<D / 2, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); break;

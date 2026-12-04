@@ -22,6 +22,7 @@ public:
     // allocate state for `opt.max_ctx` positions and scratch for `opt.max_tokens` tokens; may use the model's weights
     virtual bool init(const GpuModel& m, const EngineOptions& opt, std::string& err) = 0;
     virtual void destroy() = 0;
+    virtual void set_pass(int p) { (void)p; }                        // the owner's Loop: the core pass the next gdn() / attn() calls belong to (0 = the stock state)
     virtual void reset() = 0;                                        // position 0: zero recurrent state / histories / KV
     virtual bool gdn(int il, const float* x, const float* xr, int N, int pos0, float* y, cudaStream_t s, std::string& err) = 0;
     virtual bool attn(int il, const float* x, const float* xr, int N, int pos0, float* y, cudaStream_t s, std::string& err) = 0;
