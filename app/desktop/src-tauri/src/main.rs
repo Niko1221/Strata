@@ -181,6 +181,21 @@ mod job {
         pub fn assign_current(&self) -> bool {
             self.assign_raw(unsafe { GetCurrentProcess() })
         }
+
+        /// Stop ending the job's processes when its last handle closes: they keep running after this app exits. Only the app updater asks,
+        /// when the installer could not be started outside the job and must outlive the app.
+        pub fn disarm(&self) -> bool {
+            unsafe {
+                let mut info = ExtendedLimits::default();
+                info.basic.limit_flags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+                SetInformationJobObject(
+                    self.0,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    &mut info as *mut ExtendedLimits as *mut c_void,
+                    std::mem::size_of::<ExtendedLimits>() as u32,
+                ) != 0
+            }
+        }
     }
 
     impl Drop for Job {
@@ -196,6 +211,12 @@ mod job {
 /// process ends, by any route, and that is the moment the job ends what is left in it.
 #[cfg(windows)]
 static APP_JOB: std::sync::OnceLock<job::Job> = std::sync::OnceLock::new();
+
+/// Make the app's kill-on-close job leave its processes alone when the app exits (the installer is one of them). False if there is no such job.
+#[cfg(windows)]
+pub(crate) fn disarm_app_job() -> bool {
+    APP_JOB.get().map(|job| job.disarm()).unwrap_or(false)
+}
 
 /// Is the app inside a job object right now? Always false off Windows.
 fn app_is_contained() -> bool {
