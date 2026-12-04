@@ -182,6 +182,17 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restric
     gdn_ab_body<MAX_T, EXACT_T>(blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T, fast);
 }
 
+// Wider batches: split token rows across CTAs while retaining each row's exact dot order.
+__global__ void __launch_bounds__(64) gdn_ab_tiled_kernel(const float* x, const uint16_t* wa, const uint16_t* wb,
+                                                          const float* dt, const float* ssm_a, float* gate, float* beta,
+                                                          int n, int h_v, int T, int fast) {
+    const int first = (int) blockIdx.y * kVerifyNarrowT;
+    const int count = min(kVerifyNarrowT, T - first);
+    gdn_ab_body<kVerifyNarrowT, false>(blockIdx.x, x + (size_t) first * n, wa, wb, dt, ssm_a,
+                                      gate + (size_t) first * h_v, beta + (size_t) first * h_v,
+                                      n, h_v, count, fast);
+}
+
 // 143-amdk (STRATA_FUSE_CONVAB): the conv + L2 norm and the a/b projections in ONE launch.  They read different inputs (the qkv
 // projection and the layer input) and write different outputs, so they only share a node: blocks [0, conv) run the conv body,
 // the following blocks (token row 0 only) the a/b body, each exactly as its own kernel.
@@ -1280,6 +1291,13 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
     }
     const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
     cudaStream_t st = (cudaStream_t) stream;
+    static const bool tiled = [] { const char* v = std::getenv("STRATA_GDN_AB_TILED"); return v && v[0] == '1' && v[1] == '\0'; }();
+    if (tiled && n_tok > kVerifyNarrowT) {
+        const dim3 grid(blocks, (n_tok + kVerifyNarrowT - 1) / kVerifyNarrowT);
+        gdn_ab_tiled_kernel<<<grid, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast());
+        check("gdn_ab_tiled");
+        return;
+    }
     switch (n_tok) {
         case 1: gdn_ab_multi_kernel<1, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
         case 2: gdn_ab_multi_kernel<2, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
