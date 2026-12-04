@@ -1088,7 +1088,7 @@
    "reads": [
     {
      "file": "engine/src/core/expert_source.cpp",
-     "line": 6698,
+     "line": 6702,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -1201,7 +1201,7 @@
    "reads": [
     {
      "file": "engine/src/core/expert_source.cpp",
-     "line": 6573,
+     "line": 6577,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -1403,7 +1403,7 @@
    "reads": [
     {
      "file": "engine/src/core/expert_source.cpp",
-     "line": 6646,
+     "line": 6650,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -1736,8 +1736,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "534802c8dc",
-   "last_date": "2026-11-22",
+   "last_commit": "9d2c4871de",
+   "last_date": "2026-12-04",
    "status": "default",
    "owner": "kernels/cuda",
    "note": "[auto] on by default for some GPU architectures only (sm_86 src/core/nv_defaults.cpp:35=1); opt-in elsewhere; the variable overrides it",
@@ -5449,7 +5449,7 @@
    "reads": [
     {
      "file": "engine/src/core/expert_source.cpp",
-     "line": 6829,
+     "line": 6833,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -9911,7 +9911,7 @@
    "reads": [
     {
      "file": "engine/src/core/expert_source.cpp",
-     "line": 7389,
+     "line": 7393,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -9977,7 +9977,7 @@
    "reads": [
     {
      "file": "engine/src/core/expert_source.cpp",
-     "line": 7388,
+     "line": 7392,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -10010,7 +10010,7 @@
    "reads": [
     {
      "file": "engine/src/core/expert_source.cpp",
-     "line": 7390,
+     "line": 7394,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -10043,7 +10043,7 @@
    "reads": [
     {
      "file": "engine/src/core/expert_source.cpp",
-     "line": 7376,
+     "line": 7380,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -10093,7 +10093,7 @@
    "reads": [
     {
      "file": "engine/src/core/expert_source.cpp",
-     "line": 7391,
+     "line": 7395,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -14000,7 +14000,7 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1051,
+     "line": 1055,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -20668,9 +20668,9 @@
    "since": null,
    "last_commit": "b569fd723b",
    "last_date": "2026-12-04",
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "1: the sm_61 (Pascal GP102/GP104) int8 expert kernel may take a larger tile with a global grid lookup when the shared table does not fit (PR 7775, Codex). Not set: off, the stock tile pick is used.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -37756,7 +37756,7 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3889,
+     "line": 3932,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -38315,7 +38315,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2001,
+     "line": 2005,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -38392,13 +38392,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2493,
+     "line": 2497,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2493,
+     "line": 2497,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -38544,19 +38544,19 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2810,
+     "line": 2820,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3832,
+     "line": 3875,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3837,
+     "line": 3880,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -38589,7 +38589,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2013,
+     "line": 2017,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -38702,13 +38702,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 549,
+     "line": 553,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 549,
+     "line": 553,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -38848,7 +38848,7 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1164,
+     "line": 1168,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -38881,13 +38881,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1152,
+     "line": 1156,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1152,
+     "line": 1156,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -38922,13 +38922,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1228,
+     "line": 1232,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1228,
+     "line": 1232,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -38994,13 +38994,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 834,
+     "line": 838,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 834,
+     "line": 838,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39134,7 +39134,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2000,
+     "line": 2004,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39169,13 +39169,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1968,
+     "line": 1972,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1968,
+     "line": 1972,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39210,13 +39210,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1780,
+     "line": 1784,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1780,
+     "line": 1784,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39251,13 +39251,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2702,
+     "line": 2706,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2702,
+     "line": 2706,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39292,13 +39292,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 546,
+     "line": 550,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 546,
+     "line": 550,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39331,7 +39331,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2002,
+     "line": 2006,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39366,7 +39366,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2060,
+     "line": 2064,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39504,7 +39504,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2836,
+     "line": 2846,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39547,7 +39547,7 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3949,
+     "line": 3992,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -39586,13 +39586,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 681,
+     "line": 685,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 681,
+     "line": 685,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39625,7 +39625,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2756,
+     "line": 2766,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39660,7 +39660,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2318,
+     "line": 2322,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39746,7 +39746,7 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1105,
+     "line": 1109,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -39857,19 +39857,19 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2287,
+     "line": 2291,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2307,
+     "line": 2311,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3848,
+     "line": 3891,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39904,13 +39904,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3982,
+     "line": 4025,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3982,
+     "line": 4025,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39952,7 +39952,7 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3276,
+     "line": 3319,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39988,7 +39988,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3298,
+     "line": 3341,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40023,19 +40023,19 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2030,
+     "line": 2034,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3263,
+     "line": 3306,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3989,
+     "line": 4032,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40071,13 +40071,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3267,
+     "line": 3310,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3990,
+     "line": 4033,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40143,13 +40143,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3986,
+     "line": 4029,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3986,
+     "line": 4029,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40182,7 +40182,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3301,
+     "line": 3344,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40289,7 +40289,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3814,
+     "line": 3857,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40550,13 +40550,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1783,
+     "line": 1787,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1783,
+     "line": 1787,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40589,13 +40589,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1785,
+     "line": 1789,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1785,
+     "line": 1789,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40628,13 +40628,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2237,
+     "line": 2241,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2237,
+     "line": 2241,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40667,13 +40667,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2200,
+     "line": 2204,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2200,
+     "line": 2204,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40827,13 +40827,13 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2348,
+     "line": 2352,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3702,
+     "line": 3745,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40970,13 +40970,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 865,
+     "line": 869,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 865,
+     "line": 869,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -43936,7 +43936,7 @@
    "reads": [
     {
      "file": "engine/src/core/expert_source.cpp",
-     "line": 6714,
+     "line": 6718,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -56749,11 +56749,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "c42156a88e",
+   "first_date": "2026-12-04",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "c42156a88e",
+   "last_date": "2026-12-04",
    "status": "research",
    "owner": "q4lite",
    "note": "strata-q4-lite: force the tokens per tile of the dense tensor-core GEMM (16 / 32 / 64); default by blocks available (measurement switch).",
@@ -56872,9 +56872,9 @@
    "since": null,
    "last_commit": "252100fd2c",
    "last_date": "2026-12-04",
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "strata-q4-lite on HIP: set sends every prompt token through the window kernels instead of the FP32 chunk scan of prefill/gdn_chunk.cu (A/B and bug hunting).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -57015,7 +57015,7 @@
    "first_commit": "db1c9fc905",
    "first_date": "2026-12-04",
    "since": null,
-   "last_commit": "1170c1b43c",
+   "last_commit": "94dd9f37dd",
    "last_date": "2026-12-04",
    "status": "rollback",
    "owner": "q4lite",
@@ -57154,11 +57154,11 @@
    "first_commit": "38cebb6cc2",
    "first_date": "2026-12-04",
    "since": null,
-   "last_commit": "58ffc3a8ff",
+   "last_commit": "8981f2dc2a",
    "last_date": "2026-12-04",
-   "status": "default",
+   "status": "rollback",
    "owner": "q4lite",
-   "note": "strata-q4-lite (CUDA sm_70+): dense S_K projections of batches with at least this many tokens run on the tensor-core GEMM (default 32; 0 = the scalar GEMV). HIP keeps Ling's gemv_sk path.",
+   "note": "strata-q4-lite on HIP gfx11 / gfx12: the batch size from which prompt batches use Ling's WMMA trunk GEMM (default 16); 0 turns it off (the dp4a / float GEMV runs).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -68966,7 +68966,7 @@
    "reads": [
     {
      "file": "engine/src/core/expert_source.cpp",
-     "line": 6941,
+     "line": 6945,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -69198,7 +69198,7 @@
     },
     {
      "file": "engine/src/core/expert_source.cpp",
-     "line": 7380,
+     "line": 7384,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -69281,7 +69281,7 @@
     },
     {
      "file": "engine/src/core/expert_source.cpp",
-     "line": 7379,
+     "line": 7383,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -71101,7 +71101,7 @@
    "family": "qwen4-35b-a3b",
    "status": "opt-in",
    "default": "off",
-   "note": "COMING SOON (not in this release: Loop stays off until the engine support lands, qwen4_family.LOOP_ENGINE_READY). Qwen4-35B-A3B Loop adapter (2 steps): thinks each word twice. Slower (about 40% fewer words per second while writing, prompt reading about half as fast), a little closer to the original model. It has no effect while Effort is Off (the Loop file is strata_dual_coda_loop_v1 with bypass_effort_off). Strata's own builds only. On downloads the Loop file (Qwen4-35B-A3B-Loop.safetensors, 147 MB) and counts it in the memory plan; off leaves it out of the download and the plan",
+   "note": "COMING SOON (not in this release: Loop stays off per model source and graphics-card make until the engine support lands, qwen4_family.LOOP_READY). Qwen4-35B-A3B Loop adapter (2 steps): thinks each word twice. Slower (about 40% fewer words per second while writing, prompt reading about half as fast), a little closer to the original model. It has no effect while Effort is Off (the Loop file is strata_dual_coda_loop_v1 with bypass_effort_off). Strata's own builds only. On downloads the Loop file (Qwen4-35B-A3B-Loop.safetensors, 147 MB) and counts it in the memory plan; off leaves it out of the download and the plan",
    "where": {
     "terminal/strata_cli/launch/cmd.py": "It has no effect while --effort is off",
     "terminal/strata_control/qwen4_family.py": "LOOP_HELP"
@@ -71185,10 +71185,10 @@
    "family": "qwen4-35b-a3b",
    "status": "opt-in",
    "default": "off",
-   "note": "COMING SOON (not in this release: Loop stays off until Q4-LOOP's engine support is merged, qwen4_family.LOOP_ENGINE_READY). The Loop file, 2 passes, the coda (compact only for the Compact build, universal for Balanced, Ultra and UD-Q4_K_XL) and the server's --loop-direct-t1, made from the run config key `qwen4_loop` at the start (only when Loop is on; off passes nothing)",
+   "note": "COMING SOON (not in this release: Loop stays off per model source and graphics-card make until Q4-LOOP's engine support is merged, qwen4_family.LOOP_READY). The Loop file, 2 passes, the coda (compact only for the Compact build, universal for Balanced, Ultra and UD-Q4_K_XL) and the server's --loop-direct-t1, made from the run config key `qwen4_loop` at the start (only when Loop is on; off passes nothing)",
    "where": {
     "terminal/strata_control/qwen4_family.py": "ENGINE_LOOP_DIRECT_FLAG",
-    "terminal/serve/qwen4_kind.py": "ENGINE_LOOP_FLAGS"
+    "terminal/serve/qwen4_kind.py": "ALL_LOOP_FLAGS"
    }
   },
   {
@@ -71242,7 +71242,7 @@
    "family": "qwen4-35b-a3b",
    "status": "opt-in",
    "default": "absent (Loop off)",
-   "note": "COMING SOON (not in this release: Loop stays off until the engine support lands, qwen4_family.LOOP_ENGINE_READY). the Loop file's path in the run config, present only when Loop is on; serve makes `--loop-adapter FILE --loop-passes 2 --loop-coda C --loop-direct-t1` from it at the start",
+   "note": "COMING SOON (not in this release: Loop stays off per model source and graphics-card make until the engine support lands, qwen4_family.LOOP_READY). the Loop file's path in the run config, present only when Loop is on; serve makes `--loop-adapter FILE --loop-passes 2 --loop-coda C --loop-direct-t1` from it at the start",
    "where": {
     "terminal/strata_control/qwen4_family.py": "LOOP_CONFIG_KEY = \"qwen4_loop\"",
     "terminal/serve/qwen4_kind.py": "qwen4_family.LOOP_CONFIG_KEY"
@@ -71277,7 +71277,7 @@
    "family": "qwen4-35b-a3b",
    "status": "opt-in",
    "default": "off",
-   "note": "COMING SOON (not in this release: Loop stays off until the engine support lands, qwen4_family.LOOP_ENGINE_READY). setup's Loop choice for Qwen4-35B-A3B: on fetches Qwen4-35B-A3B-Loop.safetensors (147 MB) and writes the run config key `qwen4_loop` and the engine's loop flags (--loop-adapter, --loop-passes, --loop-coda, --loop-direct-t1); off (the default) fetches and writes nothing",
+   "note": "COMING SOON (not in this release: Loop stays off per model source and graphics-card make until the engine support lands, qwen4_family.LOOP_READY). setup's Loop choice for Qwen4-35B-A3B: on fetches Qwen4-35B-A3B-Loop.safetensors (147 MB) and writes the run config key `qwen4_loop` and the engine's loop flags (--loop-adapter, --loop-passes, --loop-coda, --loop-direct-t1); off (the default) fetches and writes nothing",
    "where": {
     "terminal/setup.py": "ap.add_argument(\"--loop\""
    }
