@@ -463,7 +463,7 @@ class TokenizerFiles(unittest.TestCase):
 class GgufBuild(unittest.TestCase):
     """The fourth build, Unsloth's UD-Q4_K_XL GGUF: downloads with no pins yet, the two preparation tools (faked), the engine arguments of qwen4_family.gguf_engine_args."""
 
-    def run_install(self, *, tools=("split", "mtp"), source=False, pins=None, fail_steps=(), **kw):
+    def run_install(self, *, tools=("split", "mtp"), source=False, pins=None, fail_steps=(), saved_vision=None, **kw):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             fake_root = root / "src"
@@ -479,6 +479,9 @@ class GgufBuild(unittest.TestCase):
             vram = kw.pop("vram_gb", 24.0)
             ram = kw.pop("ram", 64)
             model = kw.pop("model", "UD-Q4_K_XL")
+            if saved_vision is not None:
+                previous = {"model_name": qwen4_family.model_key(model), "vision": saved_vision}
+                (root / f"strata-{previous['model_name']}.json").write_text(json.dumps(previous), encoding="utf-8")
             written, says, ran, downloaded = {}, [], [], []
             gpu = {"index": 0, "name": "Test card", "vram_gb": vram, "count": 1, "arch": "86"}
             a = ns(model=model, context=65536, models_dir=str(root / "models"), rope_scaling=None, rope_scale=None, kv=kw.pop("kv", None), resident_budget_gib=None, low_ram=None,
@@ -563,6 +566,14 @@ class GgufBuild(unittest.TestCase):
         self.assertFalse(any("mtp-Qwen4-35B-A3B-Q8_0" in u for u in downloaded), downloaded)
         self.assertTrue(all(u.startswith(f"https://huggingface.co/{qwen4_family.GGUF_REPO}/resolve/") for u in downloaded), downloaded)
         self.assertTrue(any("no pinned size or SHA-256" in s for s in says), says)     # nothing is verified by hash yet: said plainly
+
+    def test_reinstall_keeps_the_saved_cpu_image_token_limit(self):
+        saved = {"gpu": False, "max_tokens": 1024}
+        for requested, expected in ((None, 1024), (1536, 1536)):
+            with self.subTest(requested=requested):
+                rc, written, *_ = self.run_install(saved_vision=saved, vision_tokens=requested)
+                self.assertEqual(rc, 0)
+                self.assertEqual(written["cfg"]["vision"]["max_tokens"], expected)
 
     def test_each_quant_installs_with_the_same_flow_and_its_own_files(self):
         for quant in ("UD-IQ4_XS", "UD-IQ3_XXS"):
