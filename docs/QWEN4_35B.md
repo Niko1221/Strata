@@ -274,3 +274,20 @@ The win over the first 16-slot attempt is the **split and the prefill chunk**, n
 tok/s decode per stream (one 88.3 outlier) = 751 tok/s aggregate decode** for 128-token answers.
 A fixed prompt sent from 8 streams returns byte-identical answers (conversation-cache hits make its measured
 prefill number meaningless, so only the equality is reported).
+
+### 16-slot mix matrix (128K slots, split 12,28, prefill 2048)
+
+Writers force 600-token decodes; readers send unique ~45K prompts. Per-stream figures are each request's own engine
+timings.
+
+| Writers + readers | Writer tok/s each | Reader tok/s each |
+| --- | ---: | ---: |
+| 16 + 0 | 30.6-33.4 | - |
+| 15 + 1 | 28.9-33.6 | 4,051 |
+| 14 + 2 | 23.5-34.5 | 3,849-3,994 |
+| 8 + 8 | **35.1-35.9** | 5,180-6,120 |
+| 4 + 12 | **78.2-80.1** | 5,852-6,296 |
+
+The even mix is the best writer experience: eight readers prefilling serially while eight slots decode costs the
+writers nothing (35+ tok/s each, above the all-decode 30.6-33.4), and every reader still reads at 5.2-6.1K tok/s.
+Fewer writers buy much faster per-stream decode (4+12: 78-80 tok/s). This is the profile to optimize for.
