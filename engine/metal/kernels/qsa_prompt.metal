@@ -28,6 +28,7 @@ kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* 
                         device float* part [[buffer(6)]], constant QsaArgs& a [[buffer(7)]],
                         uint3 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
     constexpr int HPG = QH / QKV, NCH = (QBUDGET + QCH - 1) / QCH;
+    static_assert(QH % QKV == 0 && HPG <= 16, "heads per kv head: at most 16 (the 16-row matmul tile)");
     threadgroup float s[16 * QCH];
     threadgroup half p[16 * QCH];
     threadgroup int cid[QCH];
@@ -91,7 +92,7 @@ kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* 
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
     if (qsa_stop == 2) { if (lane < HPG) { pp[lane * (QD + 2) + QD] = 2.0f; pp[lane * (QD + 2) + QD + 1] = 1.0f; } return; }
-    // ---- softmax pieces per head (lane = head for the reductions; 12 heads)
+    // ---- softmax pieces per head (lane = head for the reductions; HPG heads: 12 / 8)
     float mh = -INFINITY, lh = 0.0f;
     if (lane < HPG) {
         for (int c = 0; c < nc; ++c) mh = max(mh, s[lane * QCH + c] * 0.0625f);
@@ -242,6 +243,7 @@ kernel void qsa_flash(device const half* qh [[buffer(0)]], device const char* kq
                       uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     constexpr int HPG = QH / QKV;
+    static_assert(QH % QKV == 0 && HPG <= 16, "heads per kv head: at most 16 (the 16-row matmul tile)");
     threadgroup float sp[4][16 * QCH];
     threadgroup half p[16 * QCH];
     threadgroup int cid[QCH];
