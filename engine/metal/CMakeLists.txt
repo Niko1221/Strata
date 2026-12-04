@@ -15,6 +15,10 @@ set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "the oldest macOS the binari
 project(strata_metal LANGUAGES C CXX OBJCXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/strata_symbols.cmake)   # -DSTRATA_KEEP_SYMBOLS=ON: host debug information, same machine code
 include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name> (default flash_next, no flag added)
+# the Metal engine has its own looped window (src/engine/loop.inc, #7776 and the dual-coda file): the CUDA / HIP loop code of the q4_lite shape
+# (STRATA_WITH_LOOP) is not compiled here
+set(STRATA_WITH_LOOP_BUILD OFF)
+remove_definitions(-DSTRATA_WITH_LOOP=1)
 
 if(NOT APPLE)
   message(FATAL_ERROR "metal/ builds on macOS only")
