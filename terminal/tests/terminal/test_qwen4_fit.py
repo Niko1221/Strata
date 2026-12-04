@@ -145,8 +145,8 @@ class Rule(unittest.TestCase):
         self.assertEqual(a["warnings"], [])
         self.assertIn("Qwen4-35B-A3B-Loop.safetensors", T.advise(24, 64, loop=True)["files"])
         self.assertGreater(T.advise(24, 64, loop=True)["download_gb"], a["download_gb"])
-        low = T.advise(24, 16)
-        self.assertEqual(low["mode"], "short")
+        low = T.advise(8, 16)
+        self.assertEqual(low["mode"], "drive")
         self.assertTrue(low["warnings"])
         small_disk = T.advise(24, 64, disk_free_gb=10)
         self.assertTrue(any("free" in w for w in small_disk["warnings"]))
@@ -405,35 +405,51 @@ class MtpSpecK(unittest.TestCase):
 
 
 class StrataFloors(unittest.TestCase):
-    """The .strata builds hold the whole build on the card today: below a build's floor it is "short" (until the engine's memory tiering lands); the GGUF build is unaffected."""
+    """OWNER RULING: nothing is blocked.  The per-backend floors are only a HINT for the warning text; a build that does not fit the memory it may use is "drive" (the least-used parts are read from the
+    drive: slower, never wrong) and every answer stays feasible / enabled."""
 
-    def test_the_table(self):
-        self.assertEqual(QF.STRATA_MIN_VRAM_GIB, {"Compact": 13.0, "Balanced": 22.0, "Ultra": 29.0})
+    def test_the_table_is_by_backend_and_only_a_hint(self):
+        self.assertEqual(QF.STRATA_MIN_VRAM_GIB, {"cuda": {"Compact": 6.0, "Balanced": 6.0, "Ultra": 6.0}, "hip": {"Compact": 13.0, "Balanced": 22.0, "Ultra": 29.0}})
+        self.assertEqual((QF.strata_floor("Balanced", None), QF.strata_floor("Balanced", "cuda"), QF.strata_floor("Balanced", "hip")), (6.0, 6.0, 22.0))
+        self.assertIsNone(QF.strata_floor("Balanced", "metal"))
+        self.assertIsNone(QF.strata_floor("UD-Q4_K_XL", "cuda"))
 
-    def test_below_the_floor_is_short_and_says_so(self):
-        for gib in (8.0, 10.0, 12.0, 12.9):
-            self.assertEqual(QF.mode_of("Compact", gib, 64.0), "short", gib)
-            a = QF.advise(gib, 64.0, build="Compact")
-            self.assertEqual(a["mode"], "short")
-            self.assertTrue(any("memory tiering lands" in w and "UD-Q4_K_XL" in w for w in a["warnings"]), a["warnings"])
-        self.assertNotEqual(QF.mode_of("Compact", 16.0, 64.0), "short")
-        self.assertNotEqual(QF.mode_of("Compact", 13.0, 64.0), "short")
-        self.assertEqual(QF.mode_of("Balanced", 21.0, 64.0), "short")
-        self.assertNotEqual(QF.mode_of("Balanced", 24.0, 64.0), "short")
-        self.assertEqual(QF.mode_of("Ultra", 24.0, 128.0), "short")
-        self.assertNotEqual(QF.mode_of("Ultra", 32.0, 128.0), "short")
+    def test_no_card_size_is_refused_on_any_backend(self):
+        for backend in (None, "cuda", "hip", "metal"):
+            for gib in (3.0, 5.0, 6.0, 8.0, 12.0, 16.0, 24.0):
+                for ram in (8.0, 16.0, 64.0):
+                    for b in QF.ORDER:
+                        a = QF.advise(gib, ram, build=b, backend=backend)
+                        self.assertNotEqual(a["mode"], "short", (backend, gib, ram, b))
+                        self.assertIn(a["mode"], ("resident", "hybrid", "drive", "unified"))
+            for r in QF.rows(5.0, 8.0, backend=backend):
+                self.assertTrue(r["fits"])
 
-    def test_a_unified_pool_and_an_unknown_card_have_no_floor(self):
+    def test_cuda_streams_from_ram_and_the_drive(self):
+        self.assertEqual(QF.mode_of("Balanced", 12.0, 64.0, backend="cuda"), "hybrid")              # a 12 GB card, 64 GB RAM: part of the experts in RAM
+        self.assertEqual(QF.mode_of("Balanced", 12.0, 16.0, backend="cuda"), "drive")               # little RAM: the least-used parts are read from the drive
+        self.assertEqual(QF.mode_of("Compact", 6.0, 64.0), "hybrid")
+        a = QF.advise(12.0, 16.0, build="Balanced")
+        self.assertEqual(a["mode"], "drive")
+        self.assertTrue(any("read from the drive" in w and "never wrong" in w for w in a["warnings"]), a["warnings"])
+        self.assertIn("drive", QF.MODE_WORDS)
+
+    def test_a_small_card_is_a_hint_not_a_block(self):
+        a = QF.advise(5.0, 64.0, build="Compact")
+        self.assertNotEqual(a["mode"], "short")
+        self.assertTrue(any("holds only a small part of Compact" in w for w in a["warnings"]), a["warnings"])
+        h = QF.advise(12.0, 64.0, build="Compact", backend="hip")                                    # AMD keeps its hint numbers
+        self.assertNotEqual(h["mode"], "short")
+        self.assertTrue(any("holds only a small part" in w for w in h["warnings"]) or h["mode"] in ("hybrid", "drive"))
+
+    def test_the_floor_helper(self):
         self.assertFalse(QF.strata_below_floor("Compact", None))
-        self.assertFalse(QF.strata_below_floor("Compact", 8.0, unified=True))
-        self.assertFalse(QF.strata_below_floor("UD-Q4_K_XL", 8.0))
-        self.assertTrue(QF.strata_below_floor("Compact", 8.0))
-
-    def test_the_rows_mark_the_short_build(self):
-        rows = {r["build"]: r for r in QF.rows(12.0, 64.0)}
-        self.assertEqual(rows["Compact"]["mode"], "short")
-        self.assertFalse(rows["Compact"]["fits"])
-        self.assertEqual(QF.recommend(12.0, 64.0)["build"], "Compact")                           # recommend() is unchanged (the lead decides with the coordinator)
+        self.assertFalse(QF.strata_below_floor("Compact", 4.0, unified=True))
+        self.assertFalse(QF.strata_below_floor("UD-Q4_K_XL", 4.0))
+        self.assertTrue(QF.strata_below_floor("Compact", 4.0))
+        self.assertFalse(QF.strata_below_floor("Compact", 8.0))
+        self.assertTrue(QF.strata_below_floor("Compact", 12.0, backend="hip"))
+        self.assertEqual(QF.recommend(12.0, 64.0)["build"], "Compact")                              # recommend() is unchanged
 
 
 if __name__ == "__main__":

@@ -263,7 +263,9 @@ class StepDown(unittest.TestCase):
     def check_order(self, rows):
         formats = [r[1] for r in rows]
         runs = [formats[0]] + [f for prev, f in zip(formats, formats[1:]) if f != prev]
-        self.assertEqual(runs, ["int8", "q4_0", "k8v4", "int8"], "from a card with too little memory to a roomy one: nothing fits (the wanted one stays), q4_0, k8v4, int8")
+        if runs[:2] == ["int8", "q4_0"]:                       # a card with too little memory for anything: the wanted one stays (the .strata builds on NVIDIA stream from RAM and the drive: no such card in the sweep)
+            runs = runs[1:]
+        self.assertEqual(runs, ["q4_0", "k8v4", "int8"], "from a small card to a roomy one: q4_0, k8v4, int8")
         for vram, kv, stepped in rows:
             self.assertEqual(stepped, kv in ("k8v4", "q4_0"), (vram, kv))
             self.assertNotIn(kv, ("fp8", "fp16"), "never automatic")
