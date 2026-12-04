@@ -568,6 +568,8 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
         // graph-based cycle: per round one verify graph + commit graph + the drafter's graphs, one host sync (PLE rows, ids and positions go in, keep / tokens come out)
         if (!mtp.spec_init(K, err)) return false;
         int dr[4] = {0, 0, 0, 0}, rep[16];
+        cudaEvent_t ev[3];
+        for (cudaEvent_t& e : ev) cudaEventCreate(&e);
         if (!mtp.spec_prime(eng.pos(), d[0], dr, err)) return false;
         while (static_cast<int>(out.size()) < gen) {
             out.push_back(cur);
@@ -576,9 +578,20 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
             const auto t0 = clk::now();
             win[0] = cur;
             for (int j = 0; j < K; ++j) win[1 + j] = dr[j];
+            cudaEventRecord(ev[0], eng.stream());
             if (!eng.spec_launch(win, K + 1, err)) return false;
+            cudaEventRecord(ev[1], eng.stream());
             if (!mtp.spec_enqueue_wait(eng.spec_dev(), K + 1, rep, err)) return false;
             const auto t1 = clk::now();
+            {   // graph mode: verify_ms / mtp_ms are GPU times (events): the window + commit graphs, the drafter graphs
+                float a_ms = 0, b_ms = 0;
+                cudaEventRecord(ev[2], eng.stream());
+                cudaEventSynchronize(ev[2]);
+                cudaEventElapsedTime(&a_ms, ev[0], ev[1]);
+                cudaEventElapsedTime(&b_ms, ev[1], ev[2]);
+                st.verify_ms += a_ms;
+                st.mtp_ms += b_ms;
+            }
             const int keep = rep[0], a = keep - 1;
             if (keep < 1 || keep > K + 1) { err = "spec: bad accepted count " + std::to_string(keep); return false; }
             for (int j = 0; j <= std::min(a, K - 1); ++j) st.tried[j]++;
@@ -588,8 +601,8 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
             cur = rep[1 + a];
             for (int j = 0; j < K; ++j) dr[j] = rep[5 + j];
             ++st.rounds;
-            st.verify_ms += ms(t0, t1);
         }
+        for (cudaEvent_t& e : ev) cudaEventDestroy(e);
         st.emitted = static_cast<long>(out.size());
         st.total_ms = ms(t_start, clk::now());
         return true;
