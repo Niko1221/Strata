@@ -565,7 +565,7 @@ def strata_install_names(build: str, *, backend: str | None = None, vram_gib: fl
             mtp = False
     loop = bool(loop) and F.loop_ready(build, backend)
     chosen = (str(ple).upper() if ple else None) or advise(None if unified else vram_gib, float(ram_gib or 0.0), unified=unified, ctx=ctx, build=build, ple=None, vision=vision, mtp=mtp, loop=loop, backend=backend)["ple"]
-    return F.files_of(build, vision=bool(vision), mtp=mtp, ple=chosen, loop=loop)
+    return F.files_of(build, vision=True, mtp=mtp, ple=chosen, loop=loop)          # the Vision file always comes with the model (owner, 0.2.28): the box decides use, not the download
 
 
 def mtp_auto_on(vram_gib: float | None, unified: bool = False, build: str | None = None, card_name: str | None = None) -> bool:

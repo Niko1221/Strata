@@ -349,7 +349,7 @@ class Install(unittest.TestCase):
         cfg = w["cfg"]
         self.assertNotIn(qwen4_family.ENGINE_FILE_FLAGS["vision"], cfg["args"])
         self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, cfg)
-        self.assertNotIn(qwen4_family.VISION_FILE, fetched)
+        self.assertIn(qwen4_family.VISION_FILE, fetched, "0.2.28 (owner): the picture file comes with the model; the box only decides USE (no flag above)")
         self.assertNotIn(qwen4_family.MTP_FILE, fetched)
         _, w, _, _, _ = self.run_install(mtp="on")
         self.assertEqual(w["cfg"][qwen4_family.MTP_MODE_KEY], "on")
@@ -709,8 +709,9 @@ class GgufBuild(unittest.TestCase):
     @mock.patch.dict(qwen4_family.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
     def test_pictures_mtp_ple_and_loop_options(self):
         _, w, _, ran, downloaded, _ = self.run_install(vision="no", mtp="off")
-        self.assertEqual(len(downloaded), 2)
+        self.assertEqual(len(downloaded), 3, "the two shards and the picture file (0.2.28: it comes with the model whatever the box says)")
         self.assertNotIn("--vision", w["cfg"]["args"])
+        self.assertNotIn("vision", w["cfg"], "downloaded, not used: no reader section")
         self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
         self.assertFalse([c for c in ran if "mtp_" in c[1] or any("mtp_" in x for x in c)])               # MTP off: no step of the chain runs
         _, _, says, _, _, _ = self.run_install(ple="q8")
@@ -940,7 +941,8 @@ class StrataFlagsComing(unittest.TestCase):
         self.assertIn(qwen4_family.MTP_CONFIG_KEY, cfg)                         # the draft layer is ready on the standalone host (6 GB cards and up): its file is downloaded and the key written
         self.assertIn(qwen4_family.MTP_FILE, fetched)
         self.assertNotIn(qwen4_family.LOOP_CONFIG_KEY, cfg)
-        self.assertNotIn(qwen4_family.VISION_FILE, fetched)
+        self.assertIn(qwen4_family.VISION_FILE, fetched, "the picture file is downloaded with the model; no flag is written while the engine reads none")
+        self.assertNotIn(qwen4_family.ENGINE_FILE_FLAGS["vision"], cfg["args"])
         self.assertFalse(any("images are not available" in s or qwen4_family.coming_note("Compact", "cuda") in s for s in says), says)       # pictures are off and nothing is said (owner rule: never block, no extra text)
 
     def test_the_draft_layer_follows_the_card_and_the_word(self):

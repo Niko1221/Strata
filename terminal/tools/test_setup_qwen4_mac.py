@@ -285,10 +285,10 @@ class Install(unittest.TestCase):
         self.assertNotIn(F.MTP_CONFIG_KEY, w["cfg"])
         self.assertTrue(any(s.startswith("warn") and "MTP is off" in s for s in says), says)
 
-    def test_pictures_off_leaves_the_reader_out(self):
+    def test_pictures_off_downloads_the_reader_but_does_not_use_it(self):
         rc, w, says, fetched, ran, root = self.run_install(model="Compact", vision="no")
         cfg = w["cfg"]
-        self.assertNotIn(F.VISION_FILE, fetched)
+        self.assertIn(F.VISION_FILE, fetched, "0.2.28 (owner): the picture file comes with the model; the box only decides use")
         self.assertNotIn("--vision", cfg["args"])
         self.assertNotIn("vision", cfg)
         self.assertNotIn("qwen4_vision_strata_to_gguf.py", [Path(c[1]).name for c in ran])

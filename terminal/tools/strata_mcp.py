@@ -904,7 +904,7 @@ class Strata:
         if qwen4_family.is_gguf_build(build):
             gfiles = qwen4_family.gguf_files(build)
             S = self.setup_module()
-            left = sum(S.qwen4_gguf_bytes(r, build) for r in ("shard1", "shard2") + (("mmproj",) if vision else ()) if not (folder / gfiles[r][0].rsplit("/", 1)[-1]).is_file())
+            left = sum(S.qwen4_gguf_bytes(r, build) for r in ("shard1", "shard2", "mmproj") if not (folder / gfiles[r][0].rsplit("/", 1)[-1]).is_file())
             mtp = str(mtp_mode).lower() != "off" and not (str(mtp_mode).lower() == "auto" and not qwen4_fit.mtp_auto_on(None if pc["unified"] else pc["vram_gib"], pc["unified"], build, pc["card_name"]))
             if mtp and not (folder / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file():
                 left += qwen4_fit.GGUF_MTP_DOWNLOAD_BYTES
