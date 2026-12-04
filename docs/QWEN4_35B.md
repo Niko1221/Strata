@@ -84,3 +84,30 @@ Raw report: [2026-12-03-qwen4-35b-a3b-3x-v100](bench-results/2026-12-03-qwen4-35
   block uses `nextn.hc_head_down/up/norm`; the current runtime (`core/mtp.cpp`) is Flash-Next's `fc_*` layout.  The
   engine runs without it (`--spec 2` still gives lookup drafting; 2-5 drafts/check accepted on the probes above).
 - **KV formats.** `--kv fp16|int8|q4_0|k8v4` are the existing ones; no bf16/fp8 storage on this path.
+
+## 6. Multi-GPU and parallel slots (all measured)
+
+Every run is `--kv int8`, thinking off, GPUs 1-3 (GPU 0 stays on the production NAMD job), stock `strata_bench.py`
+suite unless marked "concurrency" (8 simultaneous 128-token requests through `/v1/chat/completions`).
+
+### Default suite, one request at a time (c=1), 256K context
+
+| Cards | chat decode | 4K prompt | 16K prompt | agent decode |
+| --- | ---: | ---: | ---: | ---: |
+| 2x V100 | 101.7 tok/s (TTFT 0.28 s) | 2,548 tok/s (1.61 s) | 4,083 tok/s (3.98 s) | 96.7 tok/s |
+| 1x V100 | 77.8 tok/s | 2,498 tok/s | 2,606 tok/s | 81.0 tok/s |
+
+Raw reports: [2x V100](bench-results/2026-12-03-qwen4-35b-a3b-2x-v100/README.md),
+[1x V100](bench-results/2026-12-03-qwen4-35b-a3b-1x-v100/README.md).
+
+### Parallel streams (3x V100)
+
+| Config | Total KV | Per stream | Aggregate decode | Per stream |
+| --- | ---: | ---: | ---: | ---: |
+| 4 slots, 256K total | 262,144 | 65,536 | 166.6 tok/s | 47-72 tok/s |
+| 8 slots, 256K total (mini) | 262,144 | 32,768 | 205.0 tok/s | 28-50 tok/s |
+| 8 slots, 1M total | 1,048,576 | 131,072 | 200.2 tok/s | 24-51 tok/s |
+
+The 8-slot 1M run keeps the K/V in 1.29 GiB of pinned RAM per slot (10.3 GiB total), the expert arena in
+RAM, and lands at 10.2 / 11.5 / 13.1 GiB of the three cards' 16 GiB.  Two cards at the same 256K/8 slots:
+218.5 tok/s aggregate, 13.9 / 14.5 GiB used.
