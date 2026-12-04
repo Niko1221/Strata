@@ -2173,6 +2173,11 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
         else if (c.rfind("moe_down", 0) == 0) part = "experts down";
         else if (c.rfind("moe_route", 0) == 0) part = "router";
         else if (c.rfind("moe_combine", 0) == 0) part = "combine";
+        else if (c.rfind("q4m_moe_gu", 0) == 0) part = "experts gate+up";       // the .strata experts (q4m_moe.metal)
+        else if (c.rfind("q4m_moe_act", 0) == 0) part = "experts act";
+        else if (c.rfind("q4m_moe_dn", 0) == 0) part = "experts down";
+        else if (c.rfind("q4m_fwht128", 0) == 0) part = "xprep";
+        else if (c.rfind("q4m_combine", 0) == 0) part = "combine";
         else if (c.rfind("gr_", 0) == 0) { part = "hc"; wb = c.rfind("gr_down", 0) == 0 ? tsize(0) + tsize(1) : c.rfind("gr_up", 0) == 0 ? tsize(0) : 0; }
         else if (c.rfind("gdn_", 0) == 0) part = "gdn other";
         else if (c.rfind("qsa_", 0) == 0) part = "qsa other";
