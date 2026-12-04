@@ -37,7 +37,7 @@ constexpr int kMoeFF = (int) strata::core::kCompiledGeometry.n_ff;
 #endif
 constexpr int kMoeGuRows = 2 * kMoeFF;
 /// Experts per launch: their blob pointers travel in the launch's parameters (1 KB).
-constexpr int kMaxBatch = 128;
+constexpr int kMaxBatch = 256;
 /// The room of WideBatch::blob (below): a whole layer of 512 experts, which STRATA_PF_BATCH=512 (opt-in) launches at
 /// once on the native kernels' NT = 256 instances when all of them are resident (4 KB of kernel parameters: CUDA 12.1+,
 /// Volta and newer).  HIP, gfx906 and the Pascal / Volta build (STRATA_EXPERIMENTAL_SM60): kMaxBatch.
