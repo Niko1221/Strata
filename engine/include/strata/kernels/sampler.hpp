@@ -44,6 +44,17 @@ struct SamplerParams {
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p, int* out, void* stream);
 
+// Host descriptors, one per non-greedy row; history and logit_bias are device pointers. Keep the descriptor array
+// alive until stream completion. Returns false without launching if the split path cannot be used.
+struct SamplerSlotRow {
+    SamplerParams params;
+    const int* history = nullptr;
+    int history_len = 0;
+    int logits_row = 0;
+    int out_idx = 0;
+};
+bool sample_tokens_slots(const float* logits, int n_vocab, const SamplerSlotRow* rows, int n_rows, int* out, void* stream);
+
 // The greedy pick (no penalties) on a thread-block cluster of 8 CTAs per row (sm_90+, CUDA; S19): the same token as
 // sample_tokens' one-block argmax, which takes it unless STRATA_ARGMAX_MULTI=0.  False (nothing launched) where it
 // cannot run: HIP, a card or a build below sm_90.  Device pointers; capturable.
