@@ -50,6 +50,9 @@ __global__ void add_bcast_kernel(const float* __restrict__ h2, const float* __re
     const size_t at = static_cast<size_t>(t) * hc * D + i;
     R[at] = h2[at] + e2[static_cast<size_t>(t) * D + (i % D)];
 }
+__global__ void clamp_ids_kernel(const int* __restrict__ ids, int limit, int n, int* __restrict__ out) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = ids[i] < limit ? ids[i] : 0;
+}
 __global__ void gather_token_kernel(const int* __restrict__ ids, const int* __restrict__ idx, int* __restrict__ out) {
     if (threadIdx.x == 0) *out = ids[*idx];
 }
@@ -106,6 +109,10 @@ struct Q4Mtp::Impl {
     int K = 2;
     bool use_graphs = true;
     int head_rows = 0;              // 0: the full vocabulary
+    // embed_tokens on the host (12 GB cards): the drafter keeps its own device copy of the first emb_rows rows (S8_K); other ids embed as id 0 (only the draft quality suffers)
+    uint8_t* emb_dev = nullptr;
+    int emb_rows = 0;
+    int* d_embids = nullptr;
     DevMat screen;                  // the owner's 64K screen head (S4_K [65536, 2048], Section 2 of the target file) + its token ids
     int* d_screen_ids = nullptr;
     void* screen_buf = nullptr;
@@ -278,7 +285,7 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     Impl& I = *p_;
     const Q4Cfg& c = I.c;
     if (!I.warena) { err = "Q4Mtp::init before load"; return false; }
-    if (!target.embed.p) { err = "MTP: the target's embed_tokens is not on the device"; return false; }
+    if (!target.embed.p && !target.h_embed) { err = "MTP: the target has no embed_tokens"; return false; }
     if (!cu_ok(cudaSetDevice(eo.device), "cudaSetDevice", err)) return false;
     I.tgt = &target;
     I.s = stream;
@@ -316,6 +323,15 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
         I.d_dr = ip; I.d_pn = ip + 8; I.d_pos = ip + 16; I.d_report = ip + 24;
     }
     if (!I.h_report && !cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_report), 16 * sizeof(int)), "MTP pinned report", err)) return false;
+    if (!target.embed.p) {
+        const int rows = std::min(c.V, 65536);
+        const size_t rb = static_cast<size_t>(c.D / 256) * 262;
+        if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.emb_dev), static_cast<size_t>(rows) * rb), "MTP embedding rows", err) ||
+            !cu_ok(cudaMemcpy(I.emb_dev, target.h_embed, static_cast<size_t>(rows) * rb, cudaMemcpyHostToDevice), "MTP embedding rows H2D", err) ||
+            !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_embids), static_cast<size_t>(I.M) * sizeof(int)), "MTP ids", err))
+            return false;
+        I.emb_rows = rows;
+    }
     if (!gpu::moe_init(eo.device)) { err = "moe_init failed (MTP)"; return false; }
     if (!gpu::grouped_alloc(I.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed (MTP)"; return false; }
     I.have_gw = true;
@@ -334,6 +350,9 @@ void Q4Mtp::destroy() {
     for (int& v : I.gstate_ref) v = 0;
     if (I.h_report) { cudaFreeHost(I.h_report); I.h_report = nullptr; }
     if (I.screen_buf) { cudaFree(I.screen_buf); I.screen_buf = nullptr; }
+    if (I.emb_dev) { cudaFree(I.emb_dev); I.emb_dev = nullptr; }
+    if (I.d_embids) { cudaFree(I.d_embids); I.d_embids = nullptr; }
+    I.emb_rows = 0;
     if (I.d_screen_ids) { cudaFree(I.d_screen_ids); I.d_screen_ids = nullptr; }
     if (I.d_screen_idx) { cudaFree(I.d_screen_idx); I.d_screen_idx = nullptr; }
     I.use_screen = false;
@@ -393,7 +412,12 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
     cudaStream_t s = this->s;
     const int D = c.D, HD = c.hcD();
     // e2 = fc_embedding @ rmsnorm(embed[t])   (the embedding rows are stored in the FWHT-128 domain: rotate back)
-    L::embed_s8k(tgt->embed.p, D, ids_dev, n, E, s);
+    if (emb_dev) {
+        clamp_ids_kernel<<<1, 256, 0, s>>>(ids_dev, emb_rows, n, d_embids);
+        L::embed_s8k(emb_dev, D, d_embids, n, E, s);
+    } else {
+        L::embed_s8k(tgt->embed.p, D, ids_dev, n, E, s);
+    }
     L::fwht128(E, Ex, n, D, s);
     rms_rows_kernel<<<n, 256, 0, s>>>(Ex, emb_n1, D, c.eps, en);
     L::gemv_f32(fc_emb, D, D, en, n, e2, s);
