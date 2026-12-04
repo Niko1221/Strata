@@ -44,3 +44,35 @@ test('pictures turned off stay off and need nothing', () => {
   assert.equal(runtimeVision(strata(), 'no'), undefined);
   assert.equal(runtimeVision(gguf(), 'no'), undefined);
 });
+
+// Q4-UD / APP-QA (UD-Q4_K_XL, Read pictures ticked): runtimeVision returned undefined for every Qwen4 config, so the launch copy lost the run config's "vision" section (strata-vision + the mmproj),
+// the engine reported images false and the first picture got a 400 "started without the vision encoder". The program strata (the UD GGUF builds, a Mac tier) reads with the section.
+const section = { exe: 'C:/engine/strata-vision.exe', mmproj: 'C:/m/mmproj-BF16.gguf', model: 'C:/m/trunk40.gguf', gpu: false, max_tokens: 1024, cpu_exe: 'C:/engine/strata-vision-cpu.exe' };
+const metalTier = (extra = {}) => ({ ...strata({ backend: 'metal' }), ...extra });
+
+test('a UD GGUF config with pictures on gets the strata-vision / mmproj section (images true), whatever picture mode', () => {
+  for (const make of [gguf, metalTier]) {
+    const cfg = make({ vision: section });
+    assert.deepEqual(runtimeVision(cfg, 'yes'), section, 'ticked');
+    assert.deepEqual(runtimeVision(cfg, undefined), section, 'nothing said: the saved section stays');
+    assert.deepEqual(runtimeVision(cfg, 'gpu'), { ...section, gpu: true });
+    const cpu = runtimeVision(cfg, 'cpu');
+    assert.equal(cpu.exe, section.cpu_exe); assert.equal(cpu.gpu, false);
+    assert.equal(runtimeVision(cfg, 'no'), undefined, 'pictures off: no reader process');
+  }
+});
+
+test('a UD GGUF config without a section never refuses a load: no reader for this start', () => {
+  assert.equal(runtimeVision(gguf(), 'yes'), undefined);
+  assert.equal(runtimeVision(gguf(), undefined), undefined);
+});
+
+test('a .strata tier on the standalone host still has no section (its engine reads none yet) and still never refuses', () => {
+  assert.equal(runtimeVision(strata({ vision: section }), 'yes'), undefined);
+});
+
+test('the instance of such a config reports the reader from the section, not from a --vision shard', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('../server/native-control.mjs', import.meta.url), 'utf8');
+  assert.match(src, /vision:isNativeStrata\(cfg\)&&!qwen4ReadsWithASection\(cfg\)\?!!nativeStrataVisionShard\(cfg\):!!cfg\.vision,/);
+});

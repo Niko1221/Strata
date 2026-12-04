@@ -56,6 +56,28 @@ class VisionIsFetchedWithTheModel(unittest.TestCase):
                 self.assertTrue(str(raised.exception))
 
 
+class TheGgufReaderIsTheMmprojOfTheSection(unittest.TestCase):
+    """0.2.28: a UD GGUF build (and a Mac tier) reads pictures with the run config's "vision" section: pictures.fetch answers with its mmproj when it is on the disk and downloads nothing"""
+
+    def test_the_mmproj_that_is_there_is_the_answer_and_nothing_is_fetched(self):
+        for backend, build in (("cuda", "UD-Q4_K_XL"), ("cuda", "UD-Q8_K_XL"), ("metal", "Balanced")):
+            with self.subTest(backend=backend, build=build):
+                with tempfile.TemporaryDirectory() as d, mock.patch.object(pictures, "_fetch_strata_vision", side_effect=AssertionError("nothing is downloaded")) as fetched:
+                    tmp = Path(d)
+                    mm = tmp / "mmproj-BF16.gguf"
+                    mm.write_bytes(b"m")
+                    path = config(tmp, model_name=F.model_key(build), backend=backend, model_file=F.build_file(build) if build in F.BUILDS else "trunk40.gguf")
+                    cfg = json.loads(path.read_text(encoding="utf-8"))
+                    cfg["vision"] = {"exe": str(tmp / "strata-vision.exe"), "mmproj": str(mm), "model": str(tmp / "trunk40.gguf"), "gpu": False, "max_tokens": 1024}
+                    path.write_text(json.dumps(cfg), encoding="utf-8")
+                    engine = tmp / "engine"
+                    engine.mkdir()
+                    got = pictures.fetch(path, engine_dir=engine, asked="yes", data_dir=tmp)
+                    self.assertEqual(got["mmproj"], str(mm))
+                    self.assertFalse(got["fetched"])
+                    self.assertEqual(fetched.call_count, 0)
+
+
 class TheStartDropsWhatTheEngineCannotRead(unittest.TestCase):
     """with the reader fetched and `--vision <Vision.strata>` in the run config, a .strata tier on cuda / hip starts without the flag (the standalone engine takes none yet): pictures ticked never stops a load"""
 
