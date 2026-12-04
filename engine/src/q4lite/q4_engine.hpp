@@ -70,6 +70,7 @@ public:
     // ---- batch slots (--parallel N = opt.slots): every slot is an independent sequence with its own position, GDN / KV state, PLE context and decode graphs.  Everything above (forward, reset,
     // pos, the speculative windows ...) works on the CURRENT slot (select_slot); with one slot nothing changes.  MTP speculation is for slot 0 only.  reset() empties the current slot.
     int slots() const;
+    size_t state_bytes() const;          // the mixers' state arena (all slots): GDN / conv / KV (static pools) / indexer state + scratch
     int slot() const;
     bool select_slot(int k);
     int slot_pos(int k) const;

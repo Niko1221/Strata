@@ -296,6 +296,7 @@ int main(int argc, char** argv) {
     }
     Q4Engine eng;
     if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
+    std::printf("q4lite: mixers state arena %.1f MiB for %d slot(s)\n", eng.state_bytes() / 1048576.0, eng.slots());
     ElasticExperts el_experts;
     if (el_mode == 1) {
         const uint64_t freeb = q4_free_device_bytes(o.device);

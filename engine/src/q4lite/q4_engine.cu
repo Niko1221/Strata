@@ -271,6 +271,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
 }
 
 int Q4Engine::slots() const { return p_ ? p_->nslots : 1; }
+size_t Q4Engine::state_bytes() const { return p_ && p_->mix ? p_->mix->state_bytes() : 0; }
 int Q4Engine::slot() const { return p_ ? p_->cur : 0; }
 int Q4Engine::slot_pos(int k) const { return !p_ || k < 0 || k >= p_->nslots ? 0 : (k == p_->cur ? pos_ : p_->slots[k].pos); }
 
