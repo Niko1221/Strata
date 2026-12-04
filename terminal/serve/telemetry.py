@@ -1702,6 +1702,9 @@ def pcie_bottleneck(reads) -> dict | None:
 
 
 class Telemetry:
+    ACTIVE_INTERVAL_S = 1.0
+    IDLE_AFTER_S = 15.0
+    IDLE_INTERVAL_S = 10.0
     def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False):
         """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpu_index`: the card the
         engine runs on, numbered as nvidia-smi and NVML number them (by PCI bus); `gpu_indices`: all of them when
@@ -1755,6 +1758,9 @@ class Telemetry:
         }
         self._disk_prev = None
         self._stop = threading.Event()
+        self._wake = threading.Condition()
+        self._last_read = time.monotonic()
+        self._idle_wait = False
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
@@ -1822,9 +1828,22 @@ class Telemetry:
     def close(self):
         """Ends the sampler thread (a server that stops, a test's service): it used to run for the life of the process."""
         self._stop.set()
+        with self._wake:
+            self._wake.notify_all()
+
+    def _wait_next(self) -> None:
+        with self._wake:
+            if self._stop.is_set():
+                return
+            idle = (time.monotonic() - self._last_read) > self.IDLE_AFTER_S
+            self._idle_wait = idle
+            try:
+                self._wake.wait(self.IDLE_INTERVAL_S if idle else self.ACTIVE_INTERVAL_S)
+            finally:
+                self._idle_wait = False
 
     def _loop(self):
-        """One sample a second, for as long as the server lives.
+        """One sample a second while monitored, backing off to 10 s when idle (>15 s without a reader).
 
         A failing sample must not end the thread: on a machine where the GPU/psutil source is not readable
         (a CI runner, a container without NVML) the first exception used to kill the sampler outright, so
@@ -1839,7 +1858,7 @@ class Telemetry:
                 if not complained:                    # once, not once a second
                     print(f"[strata] metrics: a sample failed ({e}); the sampler keeps trying", flush=True)
                     complained = True
-                self._stop.wait(1.0)
+                self._wait_next()
                 continue
             with self.lock:
                 self.now = s
@@ -1847,9 +1866,14 @@ class Telemetry:
                           "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
                     v = s.get(k)
                     self.hist[k].append(round(v, 2) if isinstance(v, float) else v)
-            self._stop.wait(1.0)
+            self._wait_next()
 
     def snapshot(self):
+        self._last_read = time.monotonic()
+        if self._idle_wait:
+            with self._wake:
+                if self._idle_wait:
+                    self._wake.notify_all()
         with self.lock:
             return {"now": dict(self.now), "history": {k: list(v) for k, v in self.hist.items()},
                     "static": dict(self.static)}

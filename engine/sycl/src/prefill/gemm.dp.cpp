@@ -8,7 +8,10 @@
 #include "strata/prefill/gemm.hpp"
 #include "strata/workload_trace.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
+#ifndef STRATA_SYCL_NO_ONEMKL
 #include <dpct/blas_utils.hpp>
+#endif
+#include "strata/prefill/xmx_dense_gemm.hpp"
 
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
 #include "strata/prefill/moe_mmq.hpp"
@@ -40,7 +43,9 @@
 #include <memory>
 #include <cmath>
 
+#ifndef STRATA_SYCL_NO_ONEMKL
 #include <dpct/lib_common_utils.hpp>
+#endif
 
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
 #include "hipblaslt_tuning.hpp"
@@ -392,7 +397,9 @@ Gemm::~Gemm() {
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     delete static_cast<HipLtState*>(hipblaslt_state_);
 #endif
+#ifndef STRATA_SYCL_NO_ONEMKL
     if (handle_) delete ((dpct::blas::descriptor_ptr)handle_);
+#endif
     if (tc_w_) sycl::free(tc_w_, dpct::get_in_order_queue());
     if (tc_x_) sycl::free(tc_x_, dpct::get_in_order_queue());
     if (!external_) {
@@ -404,6 +411,7 @@ Gemm::~Gemm() {
 bool Gemm::init_external(void *stream, uint16_t *scratch, int64_t scratch_elems,
                          void *workspace, size_t ws_bytes,
                          std::string &err) try {
+#ifndef STRATA_SYCL_NO_ONEMKL
     dpct::blas::descriptor_ptr h = nullptr;
     if (const int s = DPCT_CHECK_ERROR(h = new dpct::blas::descriptor());
         s != 0) {
@@ -411,18 +419,23 @@ bool Gemm::init_external(void *stream, uint16_t *scratch, int64_t scratch_elems,
         return false;
     }
     handle_ = h;
+#endif
     stream_ = stream;
     external_ = true;
+#ifndef STRATA_SYCL_NO_ONEMKL
     note(DPCT_CHECK_ERROR(h->set_queue(strata::q_of(stream))),
          "cublasSetStream");
+#endif
     workspace_ = workspace;
     /*
     DPCT1027: The call to cublasSetWorkspace was replaced with 0 because
     this functionality is redundant in SYCL.
     */
     note(0, "cublasSetWorkspace");
+#ifndef STRATA_SYCL_NO_ONEMKL
     note(DPCT_CHECK_ERROR(h->set_math_mode(dpct::blas::math_mode::mm_default)),
          "cublasSetMathMode");
+#endif
     scratch_ = scratch;
     scratch_elems_ = scratch_elems;
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
@@ -455,6 +468,7 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
 
 bool Gemm::init(void *stream, int64_t scratch_elems, std::string &err) try {
     // #240: every failure names the call and the real status, so "no VRAM" can be told from a broken install
+#ifndef STRATA_SYCL_NO_ONEMKL
     dpct::blas::descriptor_ptr h = nullptr;
     if (const int s = DPCT_CHECK_ERROR(h = new dpct::blas::descriptor());
         s != 0) {
@@ -462,9 +476,12 @@ bool Gemm::init(void *stream, int64_t scratch_elems, std::string &err) try {
         return false;
     }
     handle_ = h;
+#endif
     stream_ = stream;
+#ifndef STRATA_SYCL_NO_ONEMKL
     note(DPCT_CHECK_ERROR(h->set_queue(strata::q_of(stream))),
          "cublasSetStream");
+#endif
     // A fixed workspace so the handle never allocates on the way (and graphs could capture it later).
     const size_t ws = 32u << 20;
     /*
@@ -492,8 +509,10 @@ bool Gemm::init(void *stream, int64_t scratch_elems, std::string &err) try {
     this functionality is redundant in SYCL.
     */
     note(0, "cublasSetWorkspace");
+#ifndef STRATA_SYCL_NO_ONEMKL
     note(DPCT_CHECK_ERROR(h->set_math_mode(dpct::blas::math_mode::mm_default)),
          "cublasSetMathMode");
+#endif
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     hipblaslt_state_ = create_hipblaslt_state(workspace_, ws).release();
 #endif
@@ -802,8 +821,30 @@ uint8_t* gemm_stage(size_t need, sycl::queue& q) {
     }
     return p;
 }
+
+// One dense GEMM, Y[t][n] = alpha * sum_k X[t][k] W[n][k] + beta Y[t][n] (the column-major call Y^T = W^T X).  oneMKL where this
+// build has it (STRATA_DENSE_XMX=1 takes the engine's own XMX kernel instead, for A/B runs); without oneMKL
+// (STRATA_SYCL_NO_ONEMKL, the Windows build) the own kernel always.
+enum class GemmDt { f16, bf16 };
+inline void gemm_run(sycl::queue& q, void* handle, GemmDt dt, const uint16_t* W, int64_t lda, const uint16_t* X, int64_t ldx,
+                     float* Y, int64_t ldy, int64_t N, int64_t T, int64_t K, float alpha, float beta) {
+#ifndef STRATA_SYCL_NO_ONEMKL
+    static const bool own = [] { const char* v = std::getenv("STRATA_DENSE_XMX"); return v && v[0] == '1'; }();
+    if (!own) {
+        const auto lt = dt == GemmDt::bf16 ? dpct::library_data_t::real_bfloat16 : dpct::library_data_t::real_half;
+        dpct::blas::gemm((dpct::blas::descriptor_ptr) handle, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans,
+                         (int) N, (int) T, (int) K, &alpha, W, lt, (int) lda, X, lt, (int) ldx, &beta, Y,
+                         dpct::library_data_t::real_float, (int) ldy, dpct::compute_type::f32);
+        return;
+    }
+#else
+    (void) handle;
+#endif
+    strata::prefill::xmxd::gemm_tn(q, dt == GemmDt::bf16 ? strata::prefill::xmxd::Elem::bf16 : strata::prefill::xmxd::Elem::f16,
+                                   W, lda, X, ldx, Y, ldy, N, T, K, alpha, beta);
+}
 inline bool staged_gemm(sycl::queue& q, void* handle, const uint16_t* W, int lda, const uint16_t* X, int ldb,
-                        dpct::library_data_t dt, int64_t N, int64_t T, int64_t K, float alpha, float beta,
+                        GemmDt dt, int64_t N, int64_t T, int64_t K, float alpha, float beta,
                         float* Y, int64_t ldy) {
     // STRATA_SYCL_GEMM_NO_STAGE: the tests' negative control.  0.1.43: not on Battlemage either (the A770 oneMKL bug above did not
     // show on a B70: 4K and 49K prompts, operands at 18 GiB into the cache arena, first-token logits byte-identical with and
@@ -830,10 +871,7 @@ inline bool staged_gemm(sycl::queue& q, void* handle, const uint16_t* W, int lda
     if (far_x) q.memcpy(sx, X, x_bytes);
     const uint16_t* Wu = far_w ? (const uint16_t*) sw : W;
     const uint16_t* Xu = far_x ? (const uint16_t*) sx : X;
-    ck(DPCT_CHECK_ERROR(dpct::blas::gemm(
-           (dpct::blas::descriptor_ptr) handle, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans,
-           (int) N, (int) T, (int) K, &alpha, Wu, dt, lda, Xu, dt, ldb, &beta, Y,
-           dpct::library_data_t::real_float, (int) ldy, dpct::compute_type::f32)),
+    ck(DPCT_CHECK_ERROR(gemm_run(q, handle, dt, Wu, lda, Xu, ldb, Y, ldy, N, T, K, alpha, beta)),
        "cublasGemmEx (staged)");
     return true;
 }
@@ -929,17 +967,11 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     }
 #endif
 #endif
-    if (staged_gemm(*strata::q_of(stream_), handle_, W, (int) K, X, (int) (ldx ? ldx : K), dpct::library_data_t::real_bfloat16, N, T, K,
+    if (staged_gemm(*strata::q_of(stream_), handle_, W, (int) K, X, (int) (ldx ? ldx : K), GemmDt::bf16, N, T, K,
                     alpha, beta, Y, ldy))
         return;
     // Column-major view: Y^T[N, T] = W[N, K] (stored K x N col-major, transposed) . X^T[K, T].
-    ck(DPCT_CHECK_ERROR(dpct::blas::gemm(
-           (dpct::blas::descriptor_ptr)handle_, oneapi::mkl::transpose::trans,
-           oneapi::mkl::transpose::nontrans, (int)N, (int)T, (int)K, &alpha, W,
-           dpct::library_data_t::real_bfloat16, (int)K, X,
-           dpct::library_data_t::real_bfloat16, (int)(ldx ? ldx : K), &beta, Y,
-           dpct::library_data_t::real_float, (int)ldy,
-           dpct::compute_type::f32)),
+    ck(DPCT_CHECK_ERROR(gemm_run(*strata::q_of(stream_), handle_, GemmDt::bf16, W, K, X, ldx ? ldx : K, Y, ldy, N, T, K, alpha, beta)),
        "cublasGemmEx");
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx");
 }
@@ -972,15 +1004,9 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
         return;
     }
 #endif
-    if (staged_gemm(*strata::q_of(stream_), handle_, W, (int) K, X, (int) K, dpct::library_data_t::real_half, N, T, K, alpha, beta, Y, ldy))
+    if (staged_gemm(*strata::q_of(stream_), handle_, W, (int) K, X, (int) K, GemmDt::f16, N, T, K, alpha, beta, Y, ldy))
         return;
-    ck(DPCT_CHECK_ERROR(dpct::blas::gemm(
-           (dpct::blas::descriptor_ptr)handle_, oneapi::mkl::transpose::trans,
-           oneapi::mkl::transpose::nontrans, (int)N, (int)T, (int)K, &alpha, W,
-           dpct::library_data_t::real_half, (int)K, X,
-           dpct::library_data_t::real_half, (int)K, &beta, Y,
-           dpct::library_data_t::real_float, (int)ldy,
-           dpct::compute_type::f32)),
+    ck(DPCT_CHECK_ERROR(gemm_run(*strata::q_of(stream_), handle_, GemmDt::f16, W, K, X, K, Y, ldy, N, T, K, alpha, beta)),
        "cublasGemmEx f16");
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx f16");
 }
@@ -1082,13 +1108,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     auto multiply = [&](int64_t n, float* out) {
         workload_trace::Scope trace("gemm.native_f16_to_f32", stream_, T, n, K, ldx, ldy, ggml_type);
         const float alpha = 1.0f;
-        ck(DPCT_CHECK_ERROR(dpct::blas::gemm(
-               (dpct::blas::descriptor_ptr)handle_, oneapi::mkl::transpose::trans,
-               oneapi::mkl::transpose::nontrans, (int)n, (int)T, (int)K, &alpha, scratch_,
-               dpct::library_data_t::real_half, (int)K, X,
-               dpct::library_data_t::real_half, (int)ldx, &beta, out,
-               dpct::library_data_t::real_float, (int)ldy,
-               dpct::compute_type::f32)),
+        ck(DPCT_CHECK_ERROR(gemm_run(*strata::q_of(stream_), handle_, GemmDt::f16, scratch_, K, X, ldx, out, ldy, n, T, K, alpha, beta)),
            "cublasGemmEx native");
     };
     if (N * K > scratch_elems_) {

@@ -2043,7 +2043,7 @@ const MmqPlan& mmq_plan() {
         std::map<std::string, int64_t> mf_layers;   // STRATA_MANIFEST: "path|reason|formats" -> layers (filled only when it is on)
         const bool mf = strata::core::manifest::enabled();
         auto mf_note = [&](const char* path, const std::string& why, int gt, int dt) {
-            if (mf) ++mf_layers[std::string(path) + "|" + why + "|gate_up " + strata::ggml_type_name((uint32_t) gt) + ", down " + strata::ggml_type_name((uint32_t) dt)];
+            if (mf) ++mf_layers[std::string(path) + "|" + why + "|gate_up " + strata::gguf_type_name((uint32_t) gt) + ", down " + strata::gguf_type_name((uint32_t) dt)];
         };
         for (int64_t l = 0; on && l < layers; ++l) {
             const int gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42, dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;

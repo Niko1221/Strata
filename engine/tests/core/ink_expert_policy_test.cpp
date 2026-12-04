@@ -105,6 +105,23 @@ int main() {
             for (int k = 0; k < 10; ++k) CHECK(p.resident(k) && p.slot_of(k) < 0);
         }
     }
+    // 9. a slot the card gives up (the elastic K/V grew into its memory): its owner goes out, no round uses the slot, revive makes it empty and usable again
+    {
+        auto p = make(100, 0, 4);                        // keys 0..3 in slots 0..3
+        const int out = p.kill_slot(3);
+        CHECK(out == 3 && !p.resident(3) && p.slot_of(3) < 0 && !p.slot_alive(3) && p.n_alive_slots() == 3 && p.n_resident() == 3);
+        CHECK(p.kill_slot(3) == -1);                     // twice: nothing
+        for (int i = 0; i < 10; ++i) { p.add_use(50); p.add_use(51); p.add_use(52); p.add_use(53); p.add_use(54); }
+        auto sw = p.round();
+        for (const auto& s : sw) CHECK(s.slot != 3);     // the dead slot is never handed out
+        p.revive_slot(3);
+        CHECK(p.slot_alive(3) && p.n_alive_slots() == 4 && !p.resident(3));
+        for (int i = 0; i < 10; ++i) p.add_use(60);
+        sw = p.round();
+        bool used3 = false;
+        for (const auto& s : sw) { if (s.slot == 3) { used3 = true; CHECK(s.out_key < 0 && s.in_key == 60); } }
+        CHECK(used3);                                    // the empty revived slot takes the hot expert at once
+    }
     // 8. pin_count: a quarter of the card, at least one
     CHECK(InkExpertPolicy::pin_count(1000, 0.25f) == 250);
     CHECK(InkExpertPolicy::pin_count(2, 0.25f) == 1);

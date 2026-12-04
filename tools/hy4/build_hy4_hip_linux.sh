@@ -23,7 +23,7 @@ for c in "$Z"/common/*.c "$Z"/decompress/*.c; do
   [ "$o" -nt "$c" ] || "$CC" -O3 -DZSTD_DISABLE_ASM=1 -DXXH_NAMESPACE=ZSTD_ $INC -c "$c" -o "$o" &
   objs+=("$o")
 done
-for c in "$E/src/artifact/strata_reader.cpp" "$E/src/quant/sk_codecs.cpp" "$RUN/hy4_engram.cpp" "$RUN/hy4_cpu_experts.cpp"; do
+for c in "$E/src/artifact/strata_reader.cpp" "$E/src/quant/sk_codecs.cpp" "$RUN/hy4_engram.cpp" "$RUN/hy4_cpu_experts.cpp" "$RUN/hy4_cpu_k512.cpp"; do   # hy4_cpu_k512.cpp (AVX-512 expert kernels): its own target pragmas, no -m flag
   o="$OUT/obj/$(basename "$c" .cpp).o"
   [ "$o" -nt "$c" ] || "$CXX" -std=c++17 -O3 -pthread $INC -c "$c" -o "$o" &
   objs+=("$o")

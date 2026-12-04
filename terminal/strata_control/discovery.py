@@ -369,8 +369,8 @@ def footprint(cfg: dict, config: Path | None = None) -> Footprint:
         v = _flag_value(args, flag)
         if v and v.lower().endswith(".gguf") and Path(v) not in fp.weights and flag != "--ple-gguf":
             fp.weights.append(Path(v))
-    if not fp.weights and str(cfg.get("arch") or "").lower() in ("hy4flash", "inkling2_loop"):
-        for flag in ("--native", "--engram"):
+    if not fp.weights and str(cfg.get("arch") or "").lower() in ("hy4flash", "inkling2_loop", "ling32"):
+        for flag in ("--native", "--model", "--engram"):
             v = _flag_value(args, flag)
             if v and v.lower().endswith(".strata") and Path(v) not in fp.weights:
                 fp.weights.append(Path(v))
@@ -379,7 +379,7 @@ def footprint(cfg: dict, config: Path | None = None) -> Footprint:
     pack = _flag_value(args, "--pack")
     fp.pack = Path(pack) if pack else None
     mtp = _flag_value(args, "--mtp")
-    fp.mtp = Path(mtp) if mtp and not mtp.isdigit() else None
+    fp.mtp = Path(mtp) if mtp and not mtp.isdigit() and not mtp.startswith("--") else None      # a Hy4-Flash GGUF's --mtp is a switch (--draft-tokens 3 follows), not a folder
     vision = cfg.get("vision")
     if isinstance(vision, dict) and vision.get("mmproj"):
         fp.mmproj = Path(str(vision["mmproj"]))
