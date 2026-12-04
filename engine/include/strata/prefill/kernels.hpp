@@ -159,9 +159,9 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
 void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
                    int64_t heads, int64_t dim, float eps, int64_t pos0, const strata::kernels::RopeScaling& scaling,
                    void* stream);
-/// q_full [T, 24, 512] (q | gate per head) -> q [T, 24, 256]
+/// q_full [T, n_head, 2 * head_dim] (q | gate per head) -> q [T, n_head, head_dim]
 void split_q(const float* q_full, float* q, int64_t T, void* stream);
-/// attn[t, h, d] *= sigmoid(q_full[t, h, 256 + d]) -> out16 (fp16 bits: the o-projection is quantized)
+/// out16[t, h, d] = fp16(attn[t, h, d] * sigmoid(q_full[t, h, head_dim + d])). ld16 = 0 selects packed rows.
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16 = 0);
 
 /// K and V of T consecutive cells (positions pos0..pos0+T-1; K normed and rotated) into the paged pools: FP16

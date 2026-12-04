@@ -125,7 +125,7 @@ class SetupAndApp(unittest.TestCase):
         self.assertEqual(setup.DSV41_MAC_CONTEXT, 8192)               # nothing was run on a Mac at 128K: a Mac keeps its 8K
         with Home(), mock.patch.object(Catalog, "hardware", lambda self, fresh=False: dict(HW_4X32)):
             self.assertEqual(catalog(HW_4X32).max_context("deepseek41", "UD-Q8_K_XL"), 131072)
-        screen = (ROOT / "apps" / "host" / "src" / "components" / "NativeModels.tsx").read_text(encoding="utf-8")
+        screen = (ROOT.parent / "app" / "host" / "src" / "components" / "NativeModels.tsx").read_text(encoding="utf-8")
         self.assertRegex(screen, r"setContext\(defaultContext\(contextList\)\)")
         self.assertRegex(screen, r"openingContext\(installed\.context, contextList, installed\.contextChosen === true, selectedSize\.multi_file \? \[OLD_DEEPSEEK_CONTEXT\] : undefined\)")
 

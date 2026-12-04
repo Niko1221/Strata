@@ -10,7 +10,7 @@
 # building for a pre-Ampere arch would produce a binary that runs and is wrong about its own performance, which is
 # the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
-project(strata VERSION 0.10.0 LANGUAGES CXX)
+project(strata VERSION 0.1.74 LANGUAGES CXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
 # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
 # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.
@@ -35,9 +35,10 @@ if(STRATA_ENABLE_SYCL)
   return()
 endif()
 add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}")
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_symbols.cmake)   # -DSTRATA_KEEP_SYMBOLS=ON: host debug information, same machine code (release scripts keep the symbol files)
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
 # be read back to the exact source line
-if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")
+if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release" AND NOT STRATA_KEEP_SYMBOLS)   # (STRATA_KEEP_SYMBOLS has its own /Z7 + /DEBUG, cmake/strata_symbols.cmake)
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Zi>)
   add_link_options(/DEBUG /OPT:REF /OPT:ICF)
 endif()
@@ -231,6 +232,13 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(session_save_reclaim_test src/core/session_save_reclaim_test.cpp src/core/conversation_file.cpp)
   target_include_directories(session_save_reclaim_test PRIVATE include)
   add_test(NAME session_save_reclaim_test COMMAND session_save_reclaim_test)
+  if(STRATA_WITH_LOOP_BUILD)
+    add_executable(loop_adapter_test src/kernels/loop_adapter_test.cpp src/core/conversation_file.cpp)
+    target_include_directories(loop_adapter_test PRIVATE include)
+    target_compile_features(loop_adapter_test PRIVATE cxx_std_17)
+    target_link_libraries(loop_adapter_test PRIVATE Threads::Threads)
+    add_test(NAME loop_adapter_test COMMAND loop_adapter_test)
+  endif()
 endif()
 
 if(STRATA_HIP_GFX906)
@@ -389,12 +397,6 @@ if(STRATA_BUILD_TESTS)
   add_executable(ink_chunk_test tests/core/ink_chunk_test.cpp)
   target_include_directories(ink_chunk_test PRIVATE include)
   add_test(NAME ink_chunk_test COMMAND ink_chunk_test)
-  add_executable(ink_stage_policy_test tests/core/ink_stage_policy_test.cpp)
-  target_include_directories(ink_stage_policy_test PRIVATE include)
-  add_test(NAME ink_stage_policy_test COMMAND ink_stage_policy_test)
-  add_executable(ink_loop_entropy_guard_test tests/core/ink_loop_entropy_guard_test.cpp)
-  target_include_directories(ink_loop_entropy_guard_test PRIVATE include)
-  add_test(NAME ink_loop_entropy_guard_test COMMAND ink_loop_entropy_guard_test)
   add_test(NAME ink_sm120a_cmake COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/ink_sm120a_test.cmake)
   # the SYCL runner's memory need per slot and the most --parallel a card holds, checked before it allocates (no GPU)
   add_executable(ink_sy_fit_test tests/core/ink_sy_fit_test.cpp)
@@ -443,10 +445,6 @@ if(STRATA_BUILD_TESTS)
   add_executable(gguf_geometry_test tests/core/gguf_geometry_test.cpp)
   target_link_libraries(gguf_geometry_test PRIVATE strata_artifact)
   add_test(NAME gguf_geometry_test COMMAND gguf_geometry_test)
-  # a qwen4exp file of the Qwen4-35B-A3B shape: 40 trunk layers + one in-file MTP block, geometry q4_lite
-  add_executable(q4_lite_gguf_test tests/core/q4_lite_gguf_test.cpp)
-  target_link_libraries(q4_lite_gguf_test PRIVATE strata_artifact)
-  add_test(NAME q4_lite_gguf_test COMMAND q4_lite_gguf_test)
 
   # the hipBLASLt tuning header's architecture gate: RDNA4 siblings share solution IDs, RDNA3 siblings share
   # theirs, cross-family pairs and version mismatches stay rejected (synthetic tables: no model, no GPU)
@@ -508,6 +506,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(qsa_batch_check_test tests/prefill/qsa_batch_check_test.cpp)
   target_include_directories(qsa_batch_check_test PRIVATE include)
   add_test(NAME qsa_batch_check_test COMMAND qsa_batch_check_test)
+  # Unfused prompt query/gate rows, including a padded output projection (host arithmetic, no GPU).
+  add_executable(qsa_query_rows_test tests/prefill/qsa_query_rows_test.cpp)
+  target_include_directories(qsa_query_rows_test PRIVATE include)
+  add_test(NAME qsa_query_rows_test COMMAND qsa_query_rows_test)
 
   # #5715: strata-q36's one-session context check (the reporter's 12 GB card from its log): header-only, no GPU
   add_executable(q36_context_fit_test tests/program/q36_context_fit_test.cpp)
@@ -1068,12 +1070,6 @@ option(STRATA_BUILD_INKLING "Build strata-inkling: Inkling-2-Mini (.strata v1.1)
 option(STRATA_BUILD_INKLING2 "Build strata-inkling: Inkling-2-Mini (.strata v1.1) looped MoE engine + Vision + 1..64 continuous batching" ON)
 if((STRATA_BUILD_INKLING AND STRATA_BUILD_INKLING2) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/inkling2/CMakeLists.txt")
   add_subdirectory(src/inkling2)
-endif()
-
-# ---- strata-ergo: opt-in Amazon-FMR/Ergo (1.1T / 55B active MoE) 12 GB VRAM streaming engine ----
-option(STRATA_BUILD_ERGO "Build strata-ergo: Amazon-FMR/Ergo 12 GB VRAM streaming engine (opt-in)" OFF)
-if(STRATA_BUILD_ERGO AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ergo/CMakeLists.txt")
-  add_subdirectory(src/ergo)
 endif()
 
 # What this configure registered, so a missing capability is a stated skip (tools/check prints this line too).

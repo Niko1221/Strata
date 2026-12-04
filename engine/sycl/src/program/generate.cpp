@@ -1864,6 +1864,12 @@ int main(int argc, char **argv) try {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+#if defined(_WIN32)
+    if (std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2") == nullptr)
+        _putenv("SYCL_UR_USE_LEVEL_ZERO_V2=1");
+    if (std::getenv("UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS") == nullptr)
+        _putenv("UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS=1");
+#endif
     // `strata --version` / `-V` (also `strata generate --version`): the version and nothing else, before any GPU is touched, as the CUDA
     // and HIP engines have answered it. `strata update` runs it as the engine's smoke test, and the Intel package build runs it with
     // an empty environment.
@@ -3907,7 +3913,7 @@ int main(int argc, char **argv) try {
     // those allocations are already made before a stage's cache is sized, so what has to be held back here is
     // the windows and - only on the stage that carries them - the drafter and the head.
     const int64_t kWindowMib = 96;       // the verify windows; 75 MiB measured, rounded up
-    const int64_t kDrafterMib = 1000;    // the MTP drafter (839 MiB) + the head, on the last stage only
+    const int64_t kDrafterMib = !o.mtp.empty() ? strata::core::MtpDrafter::reserve_mib(o.mtp, 1000) : 1000;    // the MTP drafter + the head, on the last stage only
     // --pipeline-windows: a second verifier on every stage (its arena alone is 70-75 MiB and its graphs come on top:
     // 64 MiB left two RTX 5070 Ti under Linux short of it) and, with the decode pipelined, two copies of the first
     // stage's GDN state (sized from its session where the first card's cache is sized; this is the split search's
@@ -4280,7 +4286,8 @@ int main(int argc, char **argv) try {
     // pool for both that is the K/V twice, so a context that does not fit there does not fit streamed either.
     if (o.kv_resident <= 0 && o.max_context > 20480 && !multi_gpu && !o.kv_grow && o.expert_cache != 0 &&
         !strata::core::device_unified_memory()) {
-        const int64_t kLateLoadMib = (!o.mtp.empty() || o.draft == "dflash2") ? 1500 : 700;   // Arc A750: MTP 835 + head 417 + verify 70 + the rest; DFlash2 alone is about the same
+        const int64_t kLateLoadMib = !o.mtp.empty() ? strata::core::MtpDrafter::reserve_mib(o.mtp, 1000) + 500
+                                   : (o.draft == "dflash2" ? 1500 : 700);   // Arc A750: MTP 835 + head 417 + verify 70 + the rest; DFlash2 alone is about the same
         const int64_t blob_b = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
         const int64_t n_sess = 1 + std::max(o.batch, 0);
         const int64_t reserve_b = (int64_t) (o.vram_reserve_given ? o.vram_reserve_mib : std::min(o.vram_reserve_mib, 300)) << 20;

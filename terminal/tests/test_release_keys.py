@@ -15,7 +15,7 @@ from tests.terminal import update_fixture as fx
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE_KEY_ID = "5d1bc23abbeffd0d"
 HAKUA_RELEASE_KEY_ID = "1daf8588d50b1049"
-TAURI_CONF = ROOT / "apps" / "desktop" / "src-tauri" / "tauri.conf.json"
+TAURI_CONF = ROOT.parent / "app" / "desktop" / "src-tauri" / "tauri.conf.json"
 
 
 class ShippedKeys(unittest.TestCase):

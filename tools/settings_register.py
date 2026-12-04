@@ -592,6 +592,22 @@ def render_page(entries):
         for e in ling:
             out.append(f"| `{e['name'].replace('|', '/')}` | {e['note'].replace('|', '/')} | {e['kind']} | {e['status']} |")      # (a pipe would end the table cell)
         out.append("")
+    q4 = [e for e in launch_settings() if e.get("family") == "qwen4-35b-a3b"]
+    if q4:
+        out += [
+            "",
+            f"## Qwen4-35B-A3B options ({len(q4)})",
+            "",
+            "These are command-line options and variables of `strata launch` and setup, not engine variables. Nothing here is on unless you ask,",
+            "except the build and the PLE table (chosen for your computer), pictures and the MTP sidecar (on by default; `--mtp off` and `--vision off` leave them out).",
+            "The engine flags named here are provisional until the engine's own list is final.",
+            "",
+            "| Option | What it does | Kind | Status |",
+            "|---|---|---|---|",
+        ]
+        for e in q4:
+            out.append(f"| `{e['name'].replace('|', '/')}` | {e['note'].replace('|', '/')} | {e['kind']} | {e['status']} |")
+        out.append("")
     out.append("")
     return "\n".join(out)
 

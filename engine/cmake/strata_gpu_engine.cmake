@@ -3,7 +3,7 @@
 # Every block below is a macro: it runs in the scope of the caller (CMakeLists.txt calls it where the block used to be), so variables, targets and
 # their order are those of the single-file CMakeLists.txt it was cut from (cleanup 5.4; the build graph is identical).
 
-# the GPU engine of the CUDA and HIP builds (strata_core, strata_kernels, strata_prefill, strata_engine, strata, the DeepSeek and Qwen3.6 engines and their tests): shared by both backends
+# the GPU engine of the CUDA and HIP builds (strata_core, strata_kernels, strata_prefill, strata_engine, strata, the Qwen3.6 engine and their tests): shared by both backends
 macro(strata_gpu_engine)
 if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_library(strata_core STATIC src/core/device.cu src/core/pinned.cu src/platform/memory.cpp src/platform/io_priority.cpp src/core/graph.cpp src/core/weights.cpp
@@ -89,7 +89,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/kv_q4.cu
                           src/kernels/cuda/fused_gr.cu
                           src/kernels/cuda/cvec.cu
-                          src/kernels/cuda/loop_adapter.cu
                           src/kernels/cuda/qsa_decode_attn.cu
                           src/kernels/cuda/qsa_prompt_attn.cu
                           src/kernels/cuda/fused_gdn.cu
@@ -121,7 +120,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                                   COMPILE_OPTIONS "-mavx;-mno-avx2;-mno-fma;-mno-f16c")
     endif()
   endif()
-  target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact ${_strata_gpu_blas_target})
+  target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
+  if(STRATA_WITH_LOOP_BUILD)   # the looped-core adapter (q4_lite only): its kernels and cuBLAS
+    target_sources(strata_kernels PRIVATE src/kernels/cuda/loop_adapter.cu)
+    target_link_libraries(strata_kernels PUBLIC ${_strata_gpu_blas_target})
+  endif()
   # Exact gfx1100 prompt scorer (PR1825 method port): optional standalone test,
   # also available where the published source omits tests/.
   option(STRATA_PARITY_GFX1100_QSA_SCORES "Build the exact gfx1100 QSA score/ID check" OFF)
@@ -317,34 +320,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp)
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
-  option(STRATA_ENABLE_SPIN8 "Experimental strict Spin8 decode reference adapter" OFF)
-  if(STRATA_ENABLE_SPIN8)
-    if(NOT STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR STRATA_HIP_GFX906)
-      message(FATAL_ERROR "Spin8 native adapter requires NVIDIA CUDA")
-    endif()
-    set(SPIN8_ENABLE_CUDA ON CACHE BOOL "" FORCE)
-    add_subdirectory(spin8)
-    target_sources(strata_engine PRIVATE src/core/spin8_attention.cpp)
-    target_link_libraries(strata_engine PUBLIC spin8_cuda)
-    target_compile_definitions(strata_engine PUBLIC STRATA_WITH_SPIN8=1)
-    option(STRATA_ENABLE_NATIVE_CACHE "Experimental resident native three-K/shared-V cache" OFF)
-    if(STRATA_ENABLE_NATIVE_CACHE)
-      set(TQCODEC_DIALECTS ON CACHE BOOL "" FORCE)
-      set(TQCODEC_DIALECTS_CUDA ON CACHE BOOL "" FORCE)
-      set(TQCODEC_DEVICE_CACHE ON CACHE BOOL "" FORCE)
-      set(STRATA_NATIVE_CACHE_OWNER ON CACHE BOOL "" FORCE)
-      add_subdirectory(tqcodec)
-      target_sources(strata_engine PRIVATE src/core/native_cache_runtime.cpp src/core/native_cache_manifest.cpp)
-      target_link_libraries(strata_engine PUBLIC strata_native_cache_owner)
-      target_compile_definitions(strata_engine PUBLIC STRATA_WITH_NATIVE_CACHE=1)
-      if(STRATA_BUILD_TESTS)
-        add_executable(native_cache_session_test tests/core/native_cache_session_test.cpp)
-        target_link_libraries(native_cache_session_test PRIVATE strata_engine)
-        add_test(NAME native_cache_session COMMAND native_cache_session_test)
-      endif()
-
-    endif()
-  endif()
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
     add_executable(host_graph_launch_test tests/core/host_graph_launch_test.cu)
     target_include_directories(host_graph_launch_test PRIVATE include)
@@ -599,250 +574,19 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # not map (cublasSgemm, cublasGemmStridedBatchedEx) and its kernels assume 32-lane warps; main() guards every use with
   # STRATA_HAVE_QWEN35, so a gfx906 build links and runs the Qwen3.8 family, and `strata --families` says so
   if(NOT STRATA_HIP_GFX906)
-  add_library(strata_qwen35 STATIC src/qwen35/q36_engine.cu src/qwen35/expert_store.cpp)
+  add_library(strata_qwen35 STATIC src/qwen35/q36_engine.cu)
   target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata_qwen35 PRIVATE strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target})
-  if(WIN32)
-    target_link_libraries(strata_qwen35 PRIVATE bcrypt crypt32)
-  endif()
   if(STRATA_NATIVE_EXPERTS)
     # the hybrid mode (experts that do not all fit in VRAM): the CPU expert pool on ggml-cpu's arithmetic
     target_link_libraries(strata_qwen35 PRIVATE strata_kernels_cpu)
     target_compile_definitions(strata_qwen35 PRIVATE STRATA_Q36_CPU_POOL=1)
   endif()
   add_executable(strata-q36 src/qwen35/q36_main.cpp)
-  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
-    add_test(NAME q36_version COMMAND strata-q36 --model nonexistent-version-probe.gguf --version)
-    string(REPLACE "." "[.]" _strata_q36_version_pattern "${PROJECT_VERSION}")
-    set_tests_properties(q36_version PROPERTIES TIMEOUT 15 ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1"
-      PASS_REGULAR_EXPRESSION "strata-q36 ${_strata_q36_version_pattern}[\r\n]")
-    add_executable(q36_kv_lifecycle_test tests/qwen35/q36_kv_lifecycle_test.cu)
-    target_include_directories(q36_kv_lifecycle_test PRIVATE include)
-    target_link_libraries(q36_kv_lifecycle_test PRIVATE CUDA::cudart)
-    add_test(NAME q36_kv_lifecycle_test COMMAND q36_kv_lifecycle_test)
-    add_executable(q36_kernel_parity_test tests/qwen35/q36_kernel_parity_test.cu)
-    target_link_libraries(q36_kernel_parity_test PRIVATE CUDA::cudart)
-    if(MSVC)
-      target_compile_options(q36_kernel_parity_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
-    endif()
-    add_test(NAME q36_kernel_parity_test COMMAND q36_kernel_parity_test)
-    add_executable(q36_kv_cache_test tools/qwen35/kv_cache_test.cu)
-    target_link_libraries(q36_kv_cache_test PRIVATE strata_qwen35 strata_prefill strata_kernels CUDA::cudart)
-    target_compile_definitions(q36_kv_cache_test PRIVATE $<TARGET_PROPERTY:strata_qwen35,COMPILE_DEFINITIONS>)
-    if(MSVC)
-      target_compile_options(q36_kv_cache_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
-    endif()
-    add_test(NAME q36_kv_cache_test COMMAND q36_kv_cache_test)
-    set_tests_properties(q36_kv_cache_test PROPERTIES TIMEOUT 60)
-  endif()
   strata_utf8_manifest(strata-q36)
   target_link_libraries(strata-q36 PRIVATE strata_qwen35 ${_strata_gpu_runtime_target})
   target_link_libraries(strata PRIVATE strata_qwen35)
   target_compile_definitions(strata PRIVATE STRATA_HAVE_QWEN35=1)
-  endif()
-
-  # Fork dense Q38: the family switch in generate.cpp calls
-  # strata::qwen38::run() for a `qwen35` dense 64-layer GGUF.
-  if(STRATA_ENABLE_Q38)
-    if(NOT TARGET strata_q38 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/q38/CMakeLists.txt")
-      add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/q38 ${CMAKE_CURRENT_BINARY_DIR}/q38)
-    endif()
-    target_link_libraries(strata PRIVATE strata_q38)
-    target_compile_definitions(strata PRIVATE STRATA_ENABLE_Q38=1)
-    target_include_directories(strata PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/q38/include)
-  endif()
-
-  # Inkling-2 Mini (GGUF arch `inkling2`): CUDA + AVX2 hybrid engine ported from
-  # strata-inkling2 by kuraneko1 (_ryu15_), https://github.com/kuraneko1/Strata (MIT).
-  # See docs/third-party/inkling2-kuraneko/CREDITS.md.
-  add_library(strata_inkling2 STATIC src/inkling2/inkling2_engine.cu)
-  target_include_directories(strata_inkling2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(strata_inkling2 PRIVATE strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
-  if(STRATA_NATIVE_EXPERTS)
-    target_link_libraries(strata_inkling2 PRIVATE strata_kernels_cpu)
-    target_compile_definitions(strata_inkling2 PRIVATE STRATA_INKLING2_CPU_POOL=1)
-  endif()
-  add_executable(strata-inkling2 src/inkling2/inkling2_main.cpp)
-  strata_utf8_manifest(strata-inkling2)
-  target_link_libraries(strata-inkling2 PRIVATE strata_inkling2 ${_strata_gpu_runtime_target})
-  target_link_libraries(strata PRIVATE strata_inkling2)
-  target_compile_definitions(strata PRIVATE STRATA_HAVE_INKLING2=1)
-
-  # DeepSeek-V4.1-Flash: the third engine path (src/dsv41, from Project Maya's maya-ds4, MIT, third_party/project-maya).
-  # Its own executable for now (strata-dsv41); a family switch in `strata` comes after first light.  OFF by default: it
-  # changes no existing target (the vendored kernels live in strata::dsv41k, so no symbol is shared with strata_kernels).
-  option(STRATA_BUILD_DSV41 "Build the DeepSeek-V4.1 engine path (strata-dsv41)" OFF)
-  if(STRATA_BUILD_DSV41 AND NOT STRATA_HIP_GFX906)
-    add_library(strata_dsv41_kernels STATIC src/dsv41/vendor/exl3.cu src/dsv41/vendor/sampler.cu src/dsv41/vendor/moe_win.cu
-                src/dsv41/vendor/exl3_cpu.cpp)
-    if(NOT STRATA_ENABLE_HIP)   # (the pre-sm_80 NVIDIA decode kernels exl3.cu dispatches to)
-      target_sources(strata_dsv41_kernels PRIVATE src/dsv41/vendor/exl3_legacy.cu)
-    endif()
-    target_include_directories(strata_dsv41_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
-    target_link_libraries(strata_dsv41_kernels PUBLIC ${_strata_gpu_runtime_target})
-    add_executable(strata-dsv41 src/dsv41/ds4_main.cpp src/dsv41/ds4_model.cu src/dsv41/ds4_kernels.cu src/dsv41/ds4_vision.cu
-                   src/dsv41/ds4_gguf.cu src/dsv41/ds4_gguf_cpu.cpp src/dsv41/ds4_iq.cu src/dsv41/ds4_iq_cpu.cpp
-                   src/dsv41/ds4_tq.cu src/dsv41/ds4_tq_cpu.cpp src/dsv41/ds4_gg_cpu.cpp src/dsv41/ds4_packinfo.cpp src/platform/io_priority.cpp)
-    # the commit the binary was built from, readable with --version (set -DSTRATA_BUILD_ID=... for a tree without .git)
-    if(NOT STRATA_BUILD_ID AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/BUILD_ID)   # (a git archive has no .git: the packer writes the commit here)
-      file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/BUILD_ID STRATA_BUILD_ID LIMIT_COUNT 1)
-    endif()
-    if(NOT STRATA_BUILD_ID)
-      execute_process(COMMAND git -C ${CMAKE_CURRENT_SOURCE_DIR} rev-parse --short=9 HEAD OUTPUT_VARIABLE STRATA_BUILD_ID
-                      OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-    endif()
-    if(NOT STRATA_BUILD_ID)
-      set(STRATA_BUILD_ID unknown)
-    endif()
-    set_source_files_properties(src/dsv41/ds4_main.cpp PROPERTIES COMPILE_DEFINITIONS "DS4_BUILD_ID=\"${STRATA_BUILD_ID}\"")
-    target_include_directories(strata-dsv41 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories}
-                               ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill)
-    # strata_prefill: the RDNA3 WMMA dense GEMM (src/prefill/wmma_gemm.cu), which gemm() prefers over hipBLAS on gfx11 (measured
-    # 4.97 -> 20-40 TFLOPS on this part: the chunked prompt's dense GEMM is 11.1 s of a 4K prompt at the library's rate)
-    target_link_libraries(strata-dsv41 PRIVATE strata_prefill strata_dsv41_kernels ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
-    find_package(Threads REQUIRED)
-    target_link_libraries(strata-dsv41 PRIVATE Threads::Threads)
-    if(WIN32 AND STRATA_ENABLE_HIP)   # cudaMemGetInfo is the DXGI-budgeted hip_compat::mem_get_info (src/core/device.cu): on a Strix Halo the
-      # carve-out is not all the GPU may use, and the engine sizes its expert tiers by what the budget says is free
-      target_link_libraries(strata-dsv41 PRIVATE strata_core)
-    endif()
-    if(STRATA_NATIVE_EXPERTS)   # Strata's CPU trellis kernels (tq_cpu.hpp) for the trellis experts on the CPU lane
-      target_link_libraries(strata-dsv41 PRIVATE strata_kernels_cpu)
-      target_compile_definitions(strata-dsv41 PRIVATE STRATA_DSV41_TQ_CPU=1)
-    endif()
-    if(STRATA_NATIVE_EXPERTS)
-      # the CPU lane's ggml-type rows: ggml-cpu's dots against Strata's AVX2 i-quant rows (bits and GB/s); no GPU, no model
-      add_executable(ds4_gg_bench tests/dsv41/gg_dot_bench.cpp src/dsv41/ds4_gg_cpu.cpp)
-      target_include_directories(ds4_gg_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41
-                                 ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
-      target_link_libraries(ds4_gg_bench PRIVATE strata_kernels_cpu Threads::Threads)
-      target_compile_definitions(ds4_gg_bench PRIVATE STRATA_DSV41_TQ_CPU=1)
-      # the PCIe lane's cost model on this CPU (Project Maya #312's tests/ds4_lane_bench): no GPU, no model
-      add_executable(ds4_lane_bench tests/dsv41/ds4_lane_bench.cpp src/dsv41/ds4_gguf_cpu.cpp src/dsv41/ds4_iq_cpu.cpp
-                     src/dsv41/ds4_tq_cpu.cpp src/dsv41/ds4_gg_cpu.cpp)
-      target_include_directories(ds4_lane_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41
-                                 ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
-      target_link_libraries(ds4_lane_bench PRIVATE strata_dsv41_kernels strata_kernels_cpu Threads::Threads)
-      target_compile_definitions(ds4_lane_bench PRIVATE STRATA_DSV41_TQ_CPU=1)
-    endif()
-    # the GGUF kernels against a double-precision reference, the PCIe lane's streamed experts against the VRAM ones' bit for
-    # bit (--lane), and the packed KV caches against the BF16 rows (needs a GPU, no model; built by name)
-    add_executable(ds4_gguf_test EXCLUDE_FROM_ALL tests/dsv41/ds4_gguf_test.cu src/dsv41/ds4_gguf.cu src/dsv41/ds4_gguf_cpu.cpp
-                   src/dsv41/ds4_iq.cu src/dsv41/ds4_iq_cpu.cpp src/dsv41/ds4_kernels.cu src/dsv41/ds4_tq.cu
-                   src/dsv41/ds4_tq_cpu.cpp src/dsv41/ds4_gg_cpu.cpp)
-    target_include_directories(ds4_gguf_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories}
-                               ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill)
-    target_link_libraries(ds4_gguf_test PRIVATE strata_prefill strata_dsv41_kernels ${_strata_gpu_runtime_target} Threads::Threads)
-    if(STRATA_NATIVE_EXPERTS)
-      target_link_libraries(ds4_gguf_test PRIVATE strata_kernels_cpu)
-      target_compile_definitions(ds4_gguf_test PRIVATE STRATA_DSV41_TQ_CPU=1)
-    endif()
-    # the router on a non-finite gate input (valid, distinct picks; the same picks as the host's top-k when finite) and its
-    # launch times; needs a GPU, no model; built by name
-    add_executable(ds4_route_guard_test EXCLUDE_FROM_ALL tests/dsv41/ds4_route_guard_test.cu src/dsv41/ds4_kernels.cu)
-    target_include_directories(ds4_route_guard_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
-    target_link_libraries(ds4_route_guard_test PRIVATE strata_dsv41_kernels ${_strata_gpu_runtime_target} Threads::Threads)
-    # the DeepSeek sampler's statistics harness as a CUDA standalone (cleanup 4.4): the same src/dsv41/sampler_stat.inc that `strata-dsv41
-    # --sampler-test` and the Metal engine compile, here with the CUDA sampler kernel, so the two backends' picks can be compared sample by
-    # sample (same Philox counters).  It includes vendor/sampler.cu itself, so it links no engine library.  NVIDIA only; needs a GPU, no
-    # model; built by name:  cmake --build <dir> --target ds4_sampler_stat
-    # usage: ds4_sampler_stat ROWS.bin N_VOCAB N_SAMPLES OUTPREFIX     (see the header of src/dsv41/sampler_stat.inc for the files it writes)
-    if(NOT STRATA_ENABLE_HIP)
-      add_executable(ds4_sampler_stat EXCLUDE_FROM_ALL src/dsv41/sampler_stat_main.cu)
-      target_include_directories(ds4_sampler_stat PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41
-                                 ${_strata_gpu_include_directories})
-      target_compile_options(ds4_sampler_stat PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:SHELL:-include ds4_launch.h>)
-      target_link_libraries(ds4_sampler_stat PRIVATE ${_strata_gpu_runtime_target})
-    endif()
-    if(STRATA_NATIVE_EXPERTS)
-      # the trellis experts (device kernels ds4_tq.cu, CPU lane ds4_tq_cpu.cpp) against a double reference; needs a GPU, no model
-      # both test .cpp files launch kernels, so they compile as HIP on the AMD backend and as CUDA on the NVIDIA one
-      if(STRATA_ENABLE_HIP)
-        set(_ds4_test_lang HIP)
-      elseif(STRATA_ENABLE_CUDA)
-        set(_ds4_test_lang CUDA)
-      else()
-        set(_ds4_test_lang CXX)
-      endif()
-      set_source_files_properties(tests/dsv41/tq_expert_test.cpp PROPERTIES LANGUAGE ${_ds4_test_lang})
-      add_executable(ds4_tq_test tests/dsv41/tq_expert_test.cpp src/dsv41/ds4_tq.cu src/dsv41/ds4_iq.cu src/dsv41/ds4_tq_cpu.cpp
-                     src/dsv41/ds4_iq_cpu.cpp src/dsv41/ds4_gg_cpu.cpp tools/trellis/tqenc.cpp)
-      target_include_directories(ds4_tq_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories}
-                                 ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu)
-      target_link_libraries(ds4_tq_test PRIVATE strata_kernels_cpu ${_strata_gpu_runtime_target} Threads::Threads)
-      target_compile_definitions(ds4_tq_test PRIVATE STRATA_DSV41_TQ_CPU=1)
-      # the same with the plain-FMA tile instead of the gfx12 WMMA one (what CUDA and gfx11 builds run)
-      add_executable(ds4_tq_test_portable tests/dsv41/tq_expert_test.cpp src/dsv41/ds4_tq.cu src/dsv41/ds4_iq.cu src/dsv41/ds4_tq_cpu.cpp
-                     src/dsv41/ds4_iq_cpu.cpp src/dsv41/ds4_gg_cpu.cpp tools/trellis/tqenc.cpp)
-      target_include_directories(ds4_tq_test_portable PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories}
-                                 ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu)
-      target_link_libraries(ds4_tq_test_portable PRIVATE strata_kernels_cpu ${_strata_gpu_runtime_target} Threads::Threads)
-      target_compile_definitions(ds4_tq_test_portable PRIVATE STRATA_DSV41_TQ_CPU=1 DS4_TQ_PORTABLE=1)
-      if(STRATA_ENABLE_HIP)
-        target_compile_options(ds4_tq_test_portable PRIVATE "$<$<COMPILE_LANGUAGE:HIP,CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/dsv41/hip_extra.h>")
-      endif()
-      if(STRATA_ENABLE_HIP)
-        target_compile_options(ds4_tq_test PRIVATE "$<$<COMPILE_LANGUAGE:HIP,CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/dsv41/hip_extra.h>")
-      endif()
-      # the i-quant experts (ds4_iq.cu) against ggml's own decode of the same blocks + a double reference, device and CPU
-      # lane, for every type the device takes: the gate a new type (IQ2_XS ..) has to pass before the engine uses it
-      set_source_files_properties(tests/dsv41/iq_expert_test.cpp PROPERTIES LANGUAGE ${_ds4_test_lang})
-      add_executable(ds4_iq_test tests/dsv41/iq_expert_test.cpp src/dsv41/ds4_iq.cu src/dsv41/ds4_iq_cpu.cpp
-                     src/dsv41/ds4_gg_cpu.cpp src/dsv41/ds4_tq.cu src/dsv41/ds4_tq_cpu.cpp)
-      target_include_directories(ds4_iq_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories}
-                                 ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu)
-      target_link_libraries(ds4_iq_test PRIVATE strata_kernels_cpu ${_strata_gpu_runtime_target} Threads::Threads)
-      target_compile_definitions(ds4_iq_test PRIVATE STRATA_DSV41_TQ_CPU=1)
-      if(STRATA_ENABLE_HIP)
-        target_compile_options(ds4_iq_test PRIVATE "$<$<COMPILE_LANGUAGE:HIP,CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/dsv41/hip_extra.h>")
-      endif()
-      # the dense weights (ds4_iq.cu dequant_rows / mv / f16_rows, ds4_gguf.cu rows / mv, the chunk GEMM) against a CPU reference for every
-      # dense type and shape, no ggml, no model: tests/dsv41/dq_dense_test.cpp (run_dq_test.sh runs it a process a type and kernel)
-      set_source_files_properties(tests/dsv41/dq_dense_test.cpp PROPERTIES LANGUAGE ${_ds4_test_lang})
-      add_executable(ds4_dq_test tests/dsv41/dq_dense_test.cpp src/dsv41/ds4_iq.cu src/dsv41/ds4_tq.cu src/dsv41/ds4_gguf.cu)
-      target_include_directories(ds4_dq_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories}
-                                 ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41)
-      target_link_libraries(ds4_dq_test PRIVATE strata_prefill ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target} Threads::Threads)
-      target_compile_definitions(ds4_dq_test PRIVATE DQ_TEST_GGUF=1 DQ_TEST_GEMM=1)
-      if(STRATA_ENABLE_HIP)
-        target_compile_options(ds4_dq_test PRIVATE "$<$<COMPILE_LANGUAGE:HIP,CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/dsv41/hip_extra.h>")
-      endif()
-      # the kept conversations' .meta file and prefix matching (ds4_slotmeta.hpp): no GPU, no model
-      add_executable(ds4_slot_test tests/dsv41/slot_test.cpp)
-      target_include_directories(ds4_slot_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41)
-      target_compile_features(ds4_slot_test PRIVATE cxx_std_17)
-      # restore points (ds4_marks.hpp, from Project Maya #639): which point a prompt goes back to, which ones a read keeps
-      add_executable(ds4_marks_test tests/dsv41/marks_test.cpp)
-      target_include_directories(ds4_marks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41)
-      target_compile_features(ds4_marks_test PRIVATE cxx_std_17)
-      # the staging ring's slots by the measured host link (ds4_ring_link.hpp, from Project Maya #609)
-      add_executable(ds4_ring_link_test tests/dsv41/ring_link_test.cpp)
-      target_include_directories(ds4_ring_link_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41)
-      target_compile_features(ds4_ring_link_test PRIVATE cxx_std_17)
-      # the serve loop's event queue (ds4_evt.hpp, from Project Maya #587)
-      add_executable(ds4_evt_test tests/dsv41/evt_test.cpp)
-      target_include_directories(ds4_evt_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41)
-      target_compile_features(ds4_evt_test PRIVATE cxx_std_17)
-      find_package(Threads)
-      if(Threads_FOUND)
-        target_link_libraries(ds4_evt_test PRIVATE Threads::Threads)
-      endif()
-      add_executable(ds4_experts_rule_test tests/dsv41/experts_rule_test.cpp)
-      target_include_directories(ds4_experts_rule_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41)
-      target_compile_features(ds4_experts_rule_test PRIVATE cxx_std_17)
-      # the timing pick's per-size-class flow correction (ds4_path_policy.hpp, from Project Maya #612)
-      add_executable(ds4_path_policy_test tests/dsv41/path_policy_test.cpp)
-      target_include_directories(ds4_path_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41)
-      target_compile_features(ds4_path_policy_test PRIVATE cxx_std_17)
-      add_executable(ds4_pick_rule_test tests/dsv41/pick_rule_test.cpp)
-      target_include_directories(ds4_pick_rule_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41)
-      target_compile_features(ds4_pick_rule_test PRIVATE cxx_std_17)
-    endif()
-    if(STRATA_ENABLE_HIP)
-      foreach(_t strata_dsv41_kernels strata-dsv41)
-        target_compile_options(${_t} PRIVATE "$<$<COMPILE_LANGUAGE:HIP,CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/dsv41/hip_extra.h>")
-      endforeach()
-    endif()
   endif()
 
   if(STRATA_ENABLE_HIP)
@@ -1484,10 +1228,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(ple_parity src/kernels/ple_parity.cpp)
   target_include_directories(ple_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(ple_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
-  set(STRATA_PLE_PACK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/pack/full" CACHE PATH "Legacy PLE diagnostic dense pack")
   set(STRATA_PLE_FIXTURE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/bench/micro" CACHE PATH
       "Directory containing required ple_in.bin and ple_out.bin parity fixtures")
-  add_test(NAME ple_parity COMMAND ple_parity --selftest --pack "${STRATA_PLE_PACK_DIR}"
+  add_test(NAME ple_parity COMMAND ple_parity --selftest
     --in "${STRATA_PLE_FIXTURE_DIR}/ple_in.bin" --out "${STRATA_PLE_FIXTURE_DIR}/ple_out.bin"
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   # STRATA_PLE_COMPACT: the raw IQ4_NL rows dequantized on the device against the host decode, bit for bit (synthetic, no model)

@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-TEMPLATE = ROOT / "apps" / "desktop" / "src-tauri" / "nsis" / "installer.nsi"
+TEMPLATE = ROOT.parent / "app" / "desktop" / "src-tauri" / "nsis" / "installer.nsi"
 MAKENSIS = Path(os.environ.get("MAKENSIS") or
                 str(Path(os.environ.get("LOCALAPPDATA", "")) / "tauri" / "NSIS" / "makensis.exe"))
 DATA = ["components/engine/0.1.45/strata.exe", "install/strata-iq3_s.json", "procs/p.json", "runtime/r.json", "time-skip/t.json",
@@ -43,7 +43,7 @@ class TemplateTests(unittest.TestCase):
         self.assertEqual(match.group(1), "SkipIfPassive")
         self.assertIn('WriteRegStr SHCTX "${MANUPRODUCTKEY}" "" $INSTDIR', text)
         self.assertIn("Call RestorePreviousInstallLocation", text)
-        conf = (ROOT / "apps" / "desktop" / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8")
+        conf = (ROOT.parent / "app" / "desktop" / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8")
         self.assertIn('"installMode": "currentUser"', conf)
 
     def test_the_uninstaller_removes_files_one_by_one_and_only_empty_folders(self):
