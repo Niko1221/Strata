@@ -90,6 +90,23 @@ def _without(args: list, flags: tuple) -> list:
     return out
 
 
+def bare_vision(args: list) -> list:
+    """`--vision` as the program `strata` takes it: a switch.  A value after it (a picture file path an older Load wrote) is dropped; the next flag is kept."""
+    out, i = [], 0
+    while i < len(args):
+        out.append(args[i])
+        if args[i] == "--vision" and i + 1 < len(args) and not str(args[i + 1]).startswith("--"):
+            i += 1
+        i += 1
+    return out
+
+
+def has_vision_block(cfg: dict) -> bool:
+    """The run config has a usable reader: a "vision" section that names the reader program and the picture file (mmproj)."""
+    section = (cfg or {}).get("vision")
+    return isinstance(section, dict) and bool(section.get("exe")) and bool(section.get("mmproj"))
+
+
 def split_config(cfg: dict) -> dict:
     """The config the generic (Flash-Next) engine_args sees: without this module's keys, marked so it is not unpacked again."""
     inner = {k: v for k, v in cfg.items() if k not in CONFIG_KEYS}
@@ -106,7 +123,11 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     build = qwen4_family.build_of_model_name(cfg.get("model_name"))
     be = str(cfg.get("backend") or "cuda").lower()
     metal = qwen4_family.uses_metal_converter(build, be)                   # a .strata tier on a Mac: the converted GGUF on `strata` (--mtp <rt> with the --spec 2 already in the arguments)
-    if "--vision" in args and (not qwen4_family.vision_ready(build, be) or (info is not None and info.get("images") != "1")):          # a .strata build: the engine takes no --vision yet (it would exit 2); an engine that cannot be asked (the Metal `strata` has no --info: probe gives None) keeps it
+    on_strata = not qwen4_family.uses_standalone_host(build or qwen4_family.build_of_file(qwen4_family.model_arg(args)), be)        # the program `strata` (the GGUF builds of any quant name, and every build on a Mac): `--vision` is a bare switch there and the reader is the config's "vision" section
+    if on_strata and "--vision" in args:
+        args = bare_vision(args)                                          # an older Load wrote `--vision <Vision.strata>` (issue 7905): the engine would stop at "unknown argument"
+    block = on_strata and has_vision_block(cfg)                           # a valid reader (exe + mmproj) keeps the switch whatever the quant is called (Q8_0, a custom name); the engine's own answer below still decides
+    if "--vision" in args and ((not qwen4_family.vision_ready(build, be) and not block) or (info is not None and info.get("images") != "1")):          # a .strata build: the engine takes no --vision yet (it would exit 2); an engine that cannot be asked (the Metal `strata` has no --info: probe gives None) keeps it
         args = _without(args, ("--vision", "--vision-device", "--vision-max-pixels"))
         if announce:
             print(f"[strata] {NO_IMAGES_NOTE}", flush=True)
