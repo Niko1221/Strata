@@ -44,6 +44,10 @@
 #include <string>
 #include <vector>
 
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+namespace strata::kernels { struct Bf16CublasCtx; }
+#endif
+
 namespace strata::core {
 
 class PeerExperts;
@@ -754,6 +758,9 @@ private:
     int64_t last_pos0_ = 0;
     int32_t last_tokens_[strata::kernels::kVerifyLongT] = {};
     int64_t n_vocab_ = 0;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    strata::kernels::Bf16CublasCtx* bf16_cublas_ = nullptr; // main stream only; serialized graph replays
+#endif
     cudaStream_t cs_ = nullptr;
     cudaStream_t sh_cs_ = nullptr;
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
