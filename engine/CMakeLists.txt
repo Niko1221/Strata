@@ -506,6 +506,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(qsa_batch_check_test tests/prefill/qsa_batch_check_test.cpp)
   target_include_directories(qsa_batch_check_test PRIVATE include)
   add_test(NAME qsa_batch_check_test COMMAND qsa_batch_check_test)
+  # Unfused prompt query/gate rows, including a padded output projection (host arithmetic, no GPU).
+  add_executable(qsa_query_rows_test tests/prefill/qsa_query_rows_test.cpp)
+  target_include_directories(qsa_query_rows_test PRIVATE include)
+  add_test(NAME qsa_query_rows_test COMMAND qsa_query_rows_test)
 
   # #5715: strata-q36's one-session context check (the reporter's 12 GB card from its log): header-only, no GPU
   add_executable(q36_context_fit_test tests/program/q36_context_fit_test.cpp)
