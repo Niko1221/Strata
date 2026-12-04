@@ -79,7 +79,7 @@ public:
         // slots 1.. need no verify buffers (MTP runs in slot 0 only)
         const size_t per_gdn_nv = per_gdn - al(gdn_verify_bytes(gs_)), per_attn_nv = per_attn - al(attn_verify_bytes(as_));
         KW_ = S_ > 1 ? std::min(8, S_) : 0;   // worker streams of the batched recurrences, each with its own N = 1 scratch
-        const size_t wscr = static_cast<size_t>(KW_) * (al(gdn_scratch_bytes(gs_, 1)) + al(attn_scratch_bytes(as_, 1, max_ctx_)));
+        const size_t wscr = static_cast<size_t>(KW_) * (al(gdn_scratch_bytes(gs_, 1)) + al(attn_scratch_bytes(as_, 1, max_ctx_)) + al(attn_decode_dev_bytes()));
         total = proj + gsc + asc + al(attn_decode_dev_bytes()) + al(attn_win_dev_bytes(as_)) + per_gdn * (n_g + x_g) + per_attn * (n_a + x_a) +
                 static_cast<size_t>(S_ - 1) * (per_gdn_nv * n_g + per_attn_nv * n_a) + wscr;
         MX_CK(cudaMalloc(&arena_, total), err);
@@ -101,13 +101,14 @@ public:
         if (!attn_scratch_assign(as_, maxn_, max_ctx_, take(asc), asc_)) { err = "attn scratch"; return false; }
         if (!attn_decode_dev_assign(take(attn_decode_dev_bytes()), dec_)) { err = "attn decode buffers"; return false; }
         if (!attn_win_dev_assign(as_, take(attn_win_dev_bytes(as_)), win_)) { err = "attn window buffers"; return false; }
-        wst_.assign(KW_, nullptr); wev_.assign(KW_, nullptr); wg_.assign(KW_, {}); wa_.assign(KW_, {});
+        wst_.assign(KW_, nullptr); wev_.assign(KW_, nullptr); wg_.assign(KW_, {}); wa_.assign(KW_, {}); wd_.assign(KW_, {});
         if (KW_ > 0) MX_CK(cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming), err);
         for (int k = 0; k < KW_; ++k) {
             MX_CK(cudaStreamCreateWithFlags(&wst_[k], cudaStreamNonBlocking), err);
             MX_CK(cudaEventCreateWithFlags(&wev_[k], cudaEventDisableTiming), err);
             if (!gdn_scratch_assign(gs_, 1, take(gdn_scratch_bytes(gs_, 1)), wg_[k])) { err = "gdn worker scratch"; return false; }
             if (!attn_scratch_assign(as_, 1, max_ctx_, take(attn_scratch_bytes(as_, 1, max_ctx_)), wa_[k])) { err = "attn worker scratch"; return false; }
+            if (!attn_decode_dev_assign(take(attn_decode_dev_bytes()), wd_[k])) { err = "attn worker decode buffers"; return false; }
         }
         int n_attn_seen = 0, np = 0;
         if (ke_) {   // Q4-ELASTIC: 2 virtual pools (K, V) per attention layer, the first kv_init_cells mapped now
@@ -319,8 +320,18 @@ public:
                 A& a = attn_[sl];
                 if (!attn_state_present(a.st)) { e = "attn_batch: layer " + std::to_string(il) + " is not an attention layer"; return false; }
                 if (pos_of[r] != pos_[sl]) { e = "attn_batch: slot " + std::to_string(slots_of[r]) + " position " + std::to_string(pos_of[r]) + " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[sl]); return false; }
-                if (!attn_run(as_, a.w, a.st, k >= 0 ? wa_[k] : asc_, pj_q_ + static_cast<size_t>(r) * 2 * c.q_dim(), pj_k_ + static_cast<size_t>(r) * c.kv_dim(), pj_v_ + static_cast<size_t>(r) * c.kv_dim(),
-                              pj_ix_ + static_cast<size_t>(r) * as_.ix_width(), 1, pos_of[r], pj_o_ + static_cast<size_t>(r) * c.q_dim(), st, e, opt_, nullptr)) return false;
+                const float* qp = pj_q_ + static_cast<size_t>(r) * 2 * c.q_dim();
+                const float* kp = pj_k_ + static_cast<size_t>(r) * c.kv_dim();
+                const float* vp = pj_v_ + static_cast<size_t>(r) * c.kv_dim();
+                const float* ip = pj_ix_ + static_cast<size_t>(r) * as_.ix_width();
+                float* op = pj_o_ + static_cast<size_t>(r) * c.q_dim();
+                if (dec_ok_) {   // the same kernels as the single request's graph decode (device position record per worker)
+                    const AttnDecodeDev& dd = k >= 0 ? wd_[k] : dec_;
+                    attn_decode_set_pos(as_, dd, pos_of[r], st);
+                    if (!attn_decode_dev(as_, a.w, a.st, k >= 0 ? wa_[k] : asc_, dd, qp, kp, vp, ip, op, st, e)) return false;
+                } else if (!attn_run(as_, a.w, a.st, k >= 0 ? wa_[k] : asc_, qp, kp, vp, ip, 1, pos_of[r], op, st, e, opt_, nullptr)) {
+                    return false;
+                }
                 pos_[sl] = pos_of[r] + 1;
                 return true;
             })) return false;
@@ -538,6 +549,7 @@ private:
     cudaEvent_t ev_fork_ = nullptr;
     std::vector<GdnScratch> wg_;
     std::vector<AttnScratch> wa_;
+    std::vector<AttnDecodeDev> wd_;   // one device position record per worker: a batched step runs the lone-request decode kernels (attn_decode_dev) of every slot, so the K/V formats give the same bits as a single request
     // the per-slot recurrences of a batched step: row r on worker k = r % K (its own stream, scratch and host thread: the launches of 64 slots x a few kernels are what limits a single thread)
     template <class F>
     bool for_rows(int B, cudaStream_t s, std::string& err, F&& fn) {   // fn(row, worker or -1, stream, error text) -> bool
