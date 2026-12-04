@@ -95,6 +95,7 @@ class Sidecars(unittest.TestCase):
         self.assertNotIn(F.ENGINE_FILE_FLAGS["mtp"], args)
         self.assertTrue(any("does not take the MTP sidecar" in str(c) for c in pr.call_args_list))
 
+    @mock.patch.object(F, "LOOP_ENGINE_READY", True)          # the engine supports Loop: the behaviour of the switch on
     def test_loop_is_added_only_with_its_key_and_the_file(self):
         with with_info({"arch": "x", "images": "1"}):
             on = server.engine_args(self.cfg(**{F.LOOP_CONFIG_KEY: str(self.loop)}), EXE, announce=False)
@@ -103,6 +104,7 @@ class Sidecars(unittest.TestCase):
         self.assertEqual(on[i:i + 4], [F.ENGINE_FILE_FLAGS["loop"], str(self.loop), F.ENGINE_LOOP_STEPS_FLAG, str(F.LOOP_STEPS)])
         self.assertNotIn(F.ENGINE_FILE_FLAGS["loop"], gone)
 
+    @mock.patch.object(F, "LOOP_ENGINE_READY", True)          # the engine supports Loop: the behaviour of the switch on
     def test_loop_flags_already_in_the_arguments_are_not_doubled(self):
         cfg = self.cfg(args=[*CFG["args"], "--loop", str(self.loop), "--loop-steps", "2"], **{F.LOOP_CONFIG_KEY: str(self.loop)})
         with with_info({"arch": "x", "images": "1"}):
@@ -170,6 +172,23 @@ class Others(unittest.TestCase):
             args = server.engine_args(dict(cfg), EXE, announce=False)
             probe.assert_not_called()
         self.assertEqual(args[:4], ["--gguf", "x.gguf", "--vision", "v.gguf"])
+
+
+class LoopComing(unittest.TestCase):
+    """A config from an earlier setup with the Loop key or flags starts without them while LOOP_ENGINE_READY is False, with one log line."""
+
+    def test_the_key_and_the_flags_are_ignored(self):
+        with tempfile.TemporaryDirectory() as d:
+            loop = Path(d) / F.LOOP_FILE
+            loop.write_bytes(b"x")
+            cfg = dict(CFG, **{F.LOOP_CONFIG_KEY: str(loop)})
+            cfg["args"] = [*cfg["args"], "--loop", str(loop), "--loop-steps", "2"]
+            args = K.extra_args(cfg, cfg["args"], None, announce=False)
+        self.assertNotIn("--loop", args)
+        self.assertNotIn("--loop-steps", args)
+        with mock.patch("builtins.print") as pr:
+            K.extra_args(cfg, cfg["args"], None, announce=True)
+        self.assertEqual(sum(F.LOOP_COMING_NOTE in str(c) for c in pr.call_args_list), 1)
 
 
 if __name__ == "__main__":

@@ -193,6 +193,7 @@ class Choices(unittest.TestCase):
         self.assertEqual(with_loop[with_loop.index(f["loop"]) + 1], "/m/loop.safetensors")
         self.assertEqual(with_loop[with_loop.index("--loop-steps") + 1], "2")
 
+    @mock.patch.object(qwen4_family, "LOOP_ENGINE_READY", True)          # the engine supports Loop: the behaviour of the switch on
     def test_the_words_of_the_person(self):
         self.assertEqual(setup.qwen4_effort(ns()), qwen4_family.DEFAULT_EFFORT)       # the model's own default (high)
         self.assertEqual(setup.qwen4_effort(ns(effort="xhigh")), "xhigh")
@@ -320,6 +321,7 @@ class Install(unittest.TestCase):
         self.assertTrue(any("Effort:" in s and "Low" in s for s in says), says)
         self.assertFalse([s for s in says if s.strip().startswith("Thinking:")])
 
+    @mock.patch.object(qwen4_family, "LOOP_ENGINE_READY", True)          # the engine supports Loop: the behaviour of the switch on
     def test_loop_is_fetched_only_when_on(self):
         rc, w, says, fetched, _ = self.run_install(loop="on")
         cfg = w["cfg"]
@@ -539,6 +541,7 @@ class GgufBuild(unittest.TestCase):
         self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
         self.assertTrue(any(s.startswith("warn") and "MTP is off" in s for s in says), says)
 
+    @mock.patch.object(qwen4_family, "LOOP_ENGINE_READY", True)          # the engine supports Loop: the behaviour of the switch on
     def test_pictures_mtp_ple_and_loop_options(self):
         _, w, _, ran, downloaded, _ = self.run_install(vision="no", mtp="off")
         self.assertEqual(len(downloaded), 2)
@@ -658,6 +661,35 @@ class ConfigAndCatalog(unittest.TestCase):
         flags = setup.setup_flags()
         for f in qwen4_family.ENGINE_FILE_FLAGS.values():
             self.assertIn(f, flags)
+
+
+class LoopComing(unittest.TestCase):
+    """`--loop on` while LOOP_ENGINE_READY is False: one warning, behaves as off (no key, no flags, no download)."""
+
+    def test_loop_on_warns_once_and_is_off(self):
+        said = []
+        with mock.patch.object(setup, "warn", side_effect=lambda t="", *x: said.append(t)):
+            self.assertFalse(setup.qwen4_loop_wanted(ns(loop="on")))
+            self.assertFalse(setup.qwen4_loop_wanted(ns(loop="off")))
+            self.assertFalse(setup.qwen4_loop_wanted(ns()))
+        self.assertEqual(said, [qwen4_family.LOOP_COMING_NOTE])
+
+    def test_the_install_writes_no_loop_and_fetches_no_loop_file(self):
+        rc, w, says, fetched, _ = Install.run_install(Install(), loop="on")
+        cfg = w["cfg"]
+        self.assertNotIn(qwen4_family.LOOP_FILE, fetched)
+        self.assertNotIn(qwen4_family.LOOP_CONFIG_KEY, cfg)
+        self.assertNotIn(qwen4_family.ENGINE_FILE_FLAGS["loop"], cfg["args"])
+        self.assertNotIn("--loop-steps", cfg["args"])
+        self.assertTrue(any(qwen4_family.LOOP_COMING_NOTE in s for s in says), says)
+
+    def test_the_catalog_row_says_loop_is_not_available(self):
+        s = M.Strata(HERE.parent)
+        row = s.qwen4_fit_row("Compact", 64.0, [{"vendor": "nvidia", "vram_gb": 24.0, "arch": "86", "usable": True}], loop=True)
+        self.assertFalse(row["loop_available"])
+        with mock.patch.object(qwen4_family, "LOOP_ENGINE_READY", True):
+            row = s.qwen4_fit_row("Compact", 64.0, [{"vendor": "nvidia", "vram_gb": 24.0, "arch": "86", "usable": True}], loop=True)
+        self.assertTrue(row["loop_available"])
 
 
 if __name__ == "__main__":

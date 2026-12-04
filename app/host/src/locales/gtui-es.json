@@ -122,5 +122,7 @@
  "q419": "Muy alto",
  "q420": "Auto: el motor carga la capa de borrador MTP solo donde acelera las respuestas en este PC (lo comprueba al iniciar). Activado la fuerza, Desactivado nunca la carga. El archivo ocupa 0,4 GB.",
  "q421": "Ultra",
- "q422": "La versión GGUF de Unsloth, con soporte de la comunidad. La instalación la prepara para el motor, lo que tarda unos minutos."
+ "q422": "La versión GGUF de Unsloth, con soporte de la comunidad. La instalación la prepara para el motor, lo que tarda unos minutos.",
+ "q423": "Loop (2 pasos) - próximamente",
+ "q424": "Próximamente: Loop (2 pasos) necesita compatibilidad del motor que aún no está en esta versión. Por ahora sigue desactivado."
 }

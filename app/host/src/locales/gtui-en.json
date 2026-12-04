@@ -122,5 +122,7 @@
  "q419": "X-High",
  "q420": "Auto: the engine loads the MTP draft layer only where it speeds answers up on this PC (it checks when it starts). On forces it, Off never loads it. The file is 0.4 GB.",
  "q421": "Ultra",
- "q422": "Unsloth’s GGUF build, supported by the community. Setup prepares it for the engine, which takes a few minutes."
+ "q422": "Unsloth’s GGUF build, supported by the community. Setup prepares it for the engine, which takes a few minutes.",
+ "q423": "Loop (2 steps) - coming soon",
+ "q424": "Coming soon: Loop (2 steps) needs engine support that is not in this release yet. It stays off for now."
 }
