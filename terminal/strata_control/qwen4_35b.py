@@ -7,9 +7,10 @@ Qwen3.8-Flash-Next's: 40 layers, 2048 hidden, 16 query heads and 2 KV heads,
 (engine/include/strata/core/geometries/q4_lite.hpp), so the model runs on the
 ``strata-q4-lite`` component rather than the shipped Flash-Next engine.
 
-Files are pinned to one Hugging Face commit by exact size and SHA-256 (the
-Git LFS object id), the same way every other Strata model is pinned.  The
-source GGUFs are text only: this repository carries no vision projector.
+Files are pinned to one Hugging Face commit by exact byte size; the SHA-256 of
+the content is only a pin once it has been measured on a downloaded copy (see
+``_docs/2026-12-04_qwen4-35b-gguf-support_OpenCode.md`` for why).  The source
+GGUFs are text only: this repository carries no vision projector.
 """
 from __future__ import annotations
 

@@ -1446,7 +1446,7 @@ class Strata:
         (`sizes` empty when it is not offered, kept when the owner's rule allows the install: feed_models.UNAVAILABLE_POLICY)."""
         unavailable = (getattr(S, "FEED_UNAVAILABLE", None) or {}) if S else {}
         for row in out:
-            if (getattr(S, "FEED_MODELS", None) or {}).get(row["family"]):
+            if (getattr(S, "FEED_MODELS", None) or {}).get(row["family"]) or row["family"] in getattr(S, "FEED_FAMILY_TABLE", {}):
                 row["feed"] = True
                 if row["family"] in unavailable:
                     row["available"], row["unavailable_reason"] = False, unavailable[row["family"]]["reason"]

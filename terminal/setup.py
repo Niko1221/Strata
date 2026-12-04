@@ -1260,6 +1260,7 @@ HF_REVISIONS[qwen4_35b.REPO] = qwen4_35b.REVISION
 REPO_PINS[qwen4_35b.REPO] = qwen4_35b.FILES
 FAMILIES[qwen4_35b.FAMILY] = qwen4_35b.family_entry(hf(qwen4_35b.REPO).split(f"/{qwen4_35b.REPO}/resolve/")[0])
 MODELS.update(qwen4_35b.model_entries())
+_QWEN4_35B_FAMILY = qwen4_35b.FAMILY      # marked as a feed family below (FEED_FAMILY_TABLE)
 # EXPERIMENTAL, off by default (setup asks): a control vector shipped with the repository, see its README
 ESP_VECTOR = ROOT / "data" / "experimental-speed-projection" / "Qwen3.8-Flash-Next-experimental-speed-projection.gguf"
 # the image encoder on the GPU (~1.2 GB at 1024 image tokens) warms up before the engine starts, so the engine
@@ -9943,6 +9944,8 @@ def engine_families(eng: Path) -> set:
 _FEED_FAMILIES: dict = {}
 FEED_MODELS = None            # the feed's models added to the tables below (id -> FeedModel); None until a feed with a models member was read
 FEED_UNAVAILABLE: dict = {}   # id -> {"title", "by", "family", "reason"}: feed models the installed engine does not run, listed and never offered
+FEED_FAMILY_TABLE: dict = {}  # built-in families of the feed layout (their own shape engine, feed: True marks): the model table's `feed` flag reads it
+FEED_FAMILY_TABLE[_QWEN4_35B_FAMILY] = FAMILIES[_QWEN4_35B_FAMILY]      # MouseWurX's Qwen4-35B-A3B GGUFs: its own shape engine
 
 
 def feed_engine_families() -> set | None:
