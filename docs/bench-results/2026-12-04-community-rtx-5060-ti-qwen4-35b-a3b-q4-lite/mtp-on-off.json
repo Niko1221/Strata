@@ -1,0 +1,61 @@
+{
+ "note": "Custom greedy single runs, temperature 0; ranges are run-to-run variation. The verify window decides every token, so MTP does not change the greedy text.",
+ "rows": [
+  {
+   "workload": "code is_prime",
+   "prompt_tokens": 55,
+   "no_mtp_tps": 86.3,
+   "mtp_tps": [
+    124,
+    149
+   ],
+   "accepted": "70-75%"
+  },
+  {
+   "workload": "tool call get_weather",
+   "prompt_tokens": 177,
+   "no_mtp_tps": 92.1,
+   "mtp_tps": [
+    127.7
+   ],
+   "accepted": "28/30 = 93.3%"
+  },
+  {
+   "workload": "prose 600 tokens",
+   "prompt_tokens": 56,
+   "no_mtp_tps": 92.7,
+   "mtp_tps": [
+    121,
+    131
+   ],
+   "accepted": "53-58%"
+  },
+  {
+   "workload": "needle 6K",
+   "prompt_tokens": 5910,
+   "no_mtp_tps": 95.4,
+   "mtp_tps": [
+    106.9
+   ],
+   "accepted": "24/32 = 75.0%"
+  },
+  {
+   "workload": "needle 120K",
+   "prompt_tokens": 119039,
+   "no_mtp_tps": 100.6,
+   "mtp_tps": [
+    126.6
+   ],
+   "accepted": "26/30 = 86.7%"
+  },
+  {
+   "workload": "needle 1M",
+   "prompt_tokens": 1014918,
+   "no_mtp_tps": 53.4,
+   "mtp_tps": [
+    83.9
+   ],
+   "accepted": "26/31 = 83.9%"
+  }
+ ]
+}
