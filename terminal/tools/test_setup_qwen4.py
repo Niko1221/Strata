@@ -362,10 +362,12 @@ class Install(unittest.TestCase):
     def test_a_pc_that_cannot_hold_the_build_is_told_not_refused(self):
         rc, w, says, _, _ = self.run_install(model="Ultra", vram_gb=12.0, ram=16)
         self.assertEqual(rc, 0)
-        self.assertTrue(any(s.startswith("warn") and ("needs about" in s or "memory tiering lands" in s) for s in says), says)
-        rc, w, says, _, _ = self.run_install(model="Compact", vram_gb=12.0, ram=64)                      # a 12 GB card: Compact is short of video memory until the engine's tiering lands
+        self.assertTrue(any(s.startswith("warn") and "read from the drive" in s and "never wrong" in s for s in says), says)       # owner ruling: it runs, slower, never blocked
+        rc, w, says, _, _ = self.run_install(model="Compact", vram_gb=12.0, ram=64)                      # a 12 GB card: Compact runs (elastic memory on NVIDIA): no warning that says it is too big
         self.assertEqual(rc, 0)
-        self.assertTrue(any(s.startswith("warn") and "needs 13 GB of video memory" in s and "UD-Q4_K_XL" in s for s in says), says)
+        self.assertFalse(any("needs 13 GB of video memory" in s or "memory tiering lands" in s for s in says), says)
+        rc, w, says, _, _ = self.run_install(model="Compact", vram_gb=4.0, ram=64)                       # even a 4 GB card is not refused
+        self.assertEqual(rc, 0)
 
     def test_a_bad_build_name_stops_in_plain_words(self):
         with mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
@@ -612,7 +614,7 @@ class GgufBuild(unittest.TestCase):
     def test_the_advice_and_the_catalog_rows(self):
         adv = setup.qwen4_gguf_advise(24.0, 64.0, ctx=65536)
         self.assertEqual((adv["build"], adv["ple"], adv["mode"]), ("UD-Q4_K_XL", None, "hybrid"))        # the trunk is 23 GiB: a 24 GB card keeps part of it in RAM
-        self.assertEqual(setup.qwen4_gguf_advise(8.0, 16.0)["mode"], "short")
+        self.assertEqual(setup.qwen4_gguf_advise(8.0, 16.0)["mode"], "drive")                              # nothing is refused: the least-used parts are read from the drive
         self.assertEqual(setup.qwen4_gguf_advise(None, 64.0, unified=True)["mode"], "unified")
         with qwen4_switch(False), mock.patch.dict(os.environ, {qwen4_family.SHOW_ENV: "1"}):
             s = M.Strata(HERE.parent)
@@ -672,7 +674,9 @@ class ConfigAndCatalog(unittest.TestCase):
         big = s.qwen4_fit_row("Ultra", 128.0, [{"vendor": "nvidia", "vram_gb": 32.0, "arch": "120", "usable": True}])
         self.assertTrue(big["recommended"])
         self.assertEqual(big["engine"]["key"], "rtx50")
-        self.assertFalse(s.qwen4_fit_row("Ultra", 16.0, [{"vendor": "nvidia", "vram_gb": 12.0, "arch": "75", "usable": True}])["feasible"])
+        small = s.qwen4_fit_row("Ultra", 16.0, [{"vendor": "nvidia", "vram_gb": 12.0, "arch": "75", "usable": True}])
+        self.assertTrue(small["feasible"])                                                           # owner ruling: never blocked
+        self.assertEqual(small["mode"], "drive")
         amd = s.qwen4_fit_row("Balanced", 64.0, [{"vendor": "amd", "vram_gb": 24.0, "arch": "gfx1100", "usable": True}])
         self.assertEqual((amd["backend"], amd["engine"]["key"]), ("hip", "rdna3"))
         intel = s.qwen4_fit_row("Compact", 32.0, [{"vendor": "intel", "vram_gb": 16.0, "usable": True}])

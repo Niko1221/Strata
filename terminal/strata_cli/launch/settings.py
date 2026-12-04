@@ -541,7 +541,7 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
                 out.append(Notice("warn", f"{row['words']}.", "It may not start on this card."))
             elif row.get("level") in ("experimental", "unverified"):                 # a card with an engine build but slower kernels or no run yet: said; "compiled" and "tested" say nothing
                 out.append(Notice("warn", f"{row['words']}.", "It starts without any switch; the memory plan says how much of the model sits on the card."))
-    if s.ple and str(s.ple).upper() == "Q8" and adv["mode"] == "short":
+    if s.ple and str(s.ple).upper() == "Q8" and adv["mode"] == "drive":
         out.append(Notice("warn", "The Q8_0 PLE table needs about 10 GB more memory than Q4 and this computer is short already.", "Take --ple away to let Strata choose."))
     out += [Notice("warn", w, "") for w in adv["warnings"]]
     if adv["mode"] == "hybrid":
@@ -587,7 +587,7 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
         if not s.kv:                                          # nobody named a K/V format: int8, stepped down while the context does not fit (qwen4_fit.kv_step_down); a Mac has int8 only
             kv, _ = qwen4_fit.kv_step_down(qwen4_family.GGUF_BUILD, s.context, vram_gb, ram_gb, kv=kv, unified=bool(unified), mtp=s.mtp != "off", ready=qwen4_family.kv_choices(qwen4_family.GGUF_BUILD, gbe))
         _need, total, mode = qwen4_fit.gguf_plan(vram_gb, ram_gb, unified=bool(unified), ctx=s.context, mtp=s.mtp != "off", kv=kv)       # the one rule (qwen4_fit.gguf_plan)
-        short = mode == "short"
+        short = mode == "drive"
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     v = str(vendor or "").lower()

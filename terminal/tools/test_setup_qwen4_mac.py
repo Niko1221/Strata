@@ -341,14 +341,14 @@ class Install(unittest.TestCase):
 class Fit(unittest.TestCase):
     def test_a_mac_tier_is_one_pool_with_the_ple_table_on_the_disk(self):
         rows = {r["build"]: r for r in qwen4_fit.rows(None, 36, unified=True, backend="metal")}
-        self.assertEqual({b: r["mode"] for b, r in rows.items()}, {"Compact": "unified", "Balanced": "unified", "Ultra": "short"})
+        self.assertEqual({b: r["mode"] for b, r in rows.items()}, {"Compact": "unified", "Balanced": "unified", "Ultra": "drive"})       # nothing is refused: Ultra on a 36 GB Mac streams from the drive
         self.assertTrue(all(r["ple"] == "Q4" for r in rows.values()))
         self.assertEqual([b for b, r in rows.items() if r["recommended"]], ["Balanced"])
         c, u = qwen4_fit.metal_pool_gib("Compact"), qwen4_fit.metal_pool_gib("Ultra")
         self.assertLess(c, u)
         self.assertGreater(c, 11.0)                                                     # about 8 GB of experts + 3.6 GB dense (Q4-METAL) + the cache and the work memory
         adv = qwen4_fit.advise(None, 16, unified=True, build="Compact", backend="metal")
-        self.assertEqual(adv["mode"], "short")
+        self.assertEqual(adv["mode"], "drive")                                          # nothing is refused: a 16 GB Mac streams from the drive (slower, never wrong)
         self.assertEqual(qwen4_fit.advise(None, 64, unified=True, build="Ultra", backend="metal")["mode"], "unified")
         self.assertEqual(qwen4_fit.advise(None, 64, unified=True, build="Compact", backend="metal")["ram_need_gib"], round(qwen4_fit.metal_pool_gib("Compact", None, True) + qwen4_fit.UMA_RESERVE_GIB, 2))
 

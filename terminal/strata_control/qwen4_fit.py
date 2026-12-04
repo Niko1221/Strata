@@ -66,7 +66,7 @@ DISK_MARGIN_GB = 5.0
 
 #: how the memory is used, in words (no speed figure: nothing is measured yet)
 MODE_WORDS = {"resident": "the whole model in video memory", "hybrid": "video memory + RAM (part of the experts in RAM)", "unified": "one memory pool",
-              "short": "too little memory for this build"}
+              "drive": "video memory, RAM and the drive: the least-used parts are read from the drive (replies are slower, never wrong)", "short": "too little memory for this build"}
 
 
 def gb(nbytes: float) -> float:
@@ -107,7 +107,13 @@ def disk_gb(build: str, ple: str = "Q4", vision: bool = True, mtp: bool = True, 
 #: the .strata builds on the standalone strata-q4-lite engine are fully resident today: Compact needs 12.9 GiB of video memory (trunk 2.6 + experts 8.2 + reserve), so it loads from 16 GB cards up and a 10 to 12 GB
 #: card fails with "not enough device memory"; Balanced about 22 GB and Ultra about 29 GB (Q4-CORE).  Below its floor a build is "short" until the engine's memory tiering (Q4-ELASTIC) lands; the GGUF build
 #: (UD-Q4_K_XL) does run there.  A unified pool has no floor of its own (the pool rule counts it).
-STRATA_MIN_VRAM_GIB = {"Compact": 13.0, "Balanced": 22.0, "Ultra": 29.0}
+#: OWNER RULING (2026-12-04): the app never blocks anyone from downloading or running anything; a model bigger than the machine streams from SSD, RAM, CPU and GPU (as Flash-Next does).  So there is NO "too big"
+#: state any more: the table below is only a HINT for the warning text (a card under the number holds little of the build, so more is read from RAM and the drive), by backend; ELASTIC's memory elasticity (#47) and
+#: drive tier (#55) were proven on NVIDIA (a 3060 runs Compact down to 6.5 GB of video memory, Balanced on 12 GB with experts on the drive, byte-identical); AMD keeps its old numbers as the hint, because elastic has not
+#: run on HIP yet.  Metal and unified pools have no row.  mode_of answers "drive" where the old rule said "short"; nothing refuses, hides or greys out on it.
+STRATA_MIN_VRAM_GIB = {"cuda": {"Compact": 6.0, "Balanced": 6.0, "Ultra": 6.0}, "hip": {"Compact": 13.0, "Balanced": 22.0, "Ultra": 29.0}}
+#: what the engine keeps for the system when it pins experts in RAM (physical RAM less this, `--ram-budget-mib` auto); the experts beyond that stay in the model file on the drive
+ENGINE_RAM_RESERVE_GIB = 10.0
 STRATA_ELASTIC_NOTE = "needs more video memory until the engine's memory tiering lands"
 #: the GGUF build (UD-Q4_K_XL) runs on every tested card with `--expert-cache auto` (the experts that do not fit the card go to RAM; the PLE table, 10.7 GiB, sits in RAM): about 64 GB of RAM in all is the
 #: recommended amount (a warning below it, never a refusal).  All 10240 expert slots fit video memory only on a 32 GB card; slots held by card size (informational, no limit): 16 GB ~5800, 12 GB ~3800, 10 GB ~2700, 8 GB ~1500 to 2000.
@@ -126,9 +132,15 @@ def gguf_expert_slots(vram_gib: float | None) -> int | None:
     return None
 
 
-def strata_below_floor(build: str, vram_gib: float | None, unified: bool = False) -> bool:
-    """Is this .strata build short of video memory on this discrete card (below STRATA_MIN_VRAM_GIB)?  Never for the GGUF build, a unified pool or an unknown card."""
-    return (not unified) and build in STRATA_MIN_VRAM_GIB and vram_gib is not None and 0 < float(vram_gib) < STRATA_MIN_VRAM_GIB[build]
+def strata_floor(build: str, backend: str | None = None) -> float | None:
+    """The video memory below which a .strata build streams a lot from RAM and the drive on a discrete card of `backend` (None = cuda): a HINT (STRATA_MIN_VRAM_GIB); None for the GGUF build, Metal and an unknown backend."""
+    return (STRATA_MIN_VRAM_GIB.get(str(backend or "cuda").lower()) or {}).get(build)
+
+
+def strata_below_floor(build: str, vram_gib: float | None, unified: bool = False, backend: str | None = None) -> bool:
+    """Is this card under the hint for this .strata build (it will stream more)?  Never for the GGUF build, a unified pool or an unknown card.  Only a hint: it never blocks."""
+    floor = strata_floor(build, backend)
+    return (not unified) and floor is not None and vram_gib is not None and 0 < float(vram_gib) < floor
 
 
 # ---- the rule ----
@@ -182,19 +194,22 @@ def ple_for(build: str, ram_gib: float | None, vram_gib: float | None = None, *,
 
 
 def mode_of(build: str, vram_gib: float | None, ram_gib: float, ple: str = "Q4", *, unified: bool = False, ctx: int | None = None, vision: bool = False, mtp: bool = False, loop: bool = False, kv: str | None = None,
-            metal: bool = False) -> str:
-    """"resident" / "hybrid" / "unified" / "short": where the build lives on this PC."""
+            metal: bool = False, backend: str | None = None) -> str:
+    """"resident" / "hybrid" / "unified" / "drive": where the build lives on this PC.  "drive": the build does not fit the memory it may use, so the least-used parts are read from the drive (slower, never wrong);
+    nothing is refused for it (owner ruling: the app never blocks a download or a run)."""
     if metal:                                                 # a .strata tier on a Mac: one pool, the PLE table read from the disk (metal_pool_gib)
-        return "unified" if metal_pool_gib(build, ctx, mtp, kv) <= float(vram_gib or ram_gib or 0.0) - UMA_RESERVE_GIB else "short"
-    if strata_below_floor(build, vram_gib, unified):          # the standalone engine holds the whole build on the card today
-        return "short"
+        return "unified" if metal_pool_gib(build, ctx, mtp, kv) <= float(vram_gib or ram_gib or 0.0) - UMA_RESERVE_GIB else "drive"
     need = vram_need_gib(build, ctx, vision, mtp, loop, kv)
     if unified:
-        return "unified" if need + ple_gib(ple) <= float(vram_gib or ram_gib or 0.0) - UMA_RESERVE_GIB else "short"
+        return "unified" if need + ple_gib(ple) <= float(vram_gib or ram_gib or 0.0) - UMA_RESERVE_GIB else "drive"
     spill = max(0.0, need - float(vram_gib or 0.0))
+    if build in BUILD_BYTES and str(backend or "cuda").lower() in ("cuda", "hip"):      # a .strata build on NVIDIA or AMD: the engine reads the PLE table from the drive and tiers the experts (card, pinned RAM, drive); HIP launches the same way with the engine defaults
+        if spill <= 0.0:
+            return "resident"
+        return "hybrid" if float(ram_gib or 0.0) - ENGINE_RAM_RESERVE_GIB >= spill else "drive"
     if spill <= 0.0:
-        return "resident" if float(ram_gib or 0.0) - OS_RESERVE_GIB >= ple_gib(ple) else "short"
-    return "hybrid" if float(ram_gib or 0.0) - OS_RESERVE_GIB >= ple_gib(ple) + spill else "short"
+        return "resident" if float(ram_gib or 0.0) - OS_RESERVE_GIB >= ple_gib(ple) else "drive"
+    return "hybrid" if float(ram_gib or 0.0) - OS_RESERVE_GIB >= ple_gib(ple) + spill else "drive"
 
 
 def gguf_plan(vram_gib: float | None, ram_gib: float | None, *, unified: bool = False, ctx: int | None = None, mtp: bool = True, loop: bool = False, kv: str | None = None) -> tuple[float, float, str]:
@@ -204,9 +219,9 @@ def gguf_plan(vram_gib: float | None, ram_gib: float | None, *, unified: bool = 
     ple = GGUF_PLE_BYTES / GIB
     if unified:
         pool = float(vram_gib or ram_gib or 0.0)
-        return need, need + ple + UMA_RESERVE_GIB, "unified" if need + ple <= pool - UMA_RESERVE_GIB else "short"
+        return need, need + ple + UMA_RESERVE_GIB, "unified" if need + ple <= pool - UMA_RESERVE_GIB else "drive"
     spill = max(0.0, need - float(vram_gib or 0.0))
-    mode = "short" if float(ram_gib or 0.0) - OS_RESERVE_GIB < ple + spill else ("resident" if spill <= 0.0 else "hybrid")
+    mode = "drive" if float(ram_gib or 0.0) - OS_RESERVE_GIB < ple + spill else ("resident" if spill <= 0.0 else "hybrid")
     return need, ple + spill + OS_RESERVE_GIB, mode
 
 
@@ -217,10 +232,10 @@ KV_STEP_ORDER = ("int8", "k8v4", "q4_0")
 
 def kv_fits(build: str, ctx: int | None, vram_gib: float | None, ram_gib: float | None, kv: str | None, *, unified: bool = False, ple: str = "Q4", mtp: bool = False, loop: bool = False,
             vision: bool = False) -> bool:
-    """Does `build` with this K/V format and context load on this PC (any mode but "short")?"""
+    """Does `build` with this K/V format and context sit in the memory this PC may use (any mode but "drive")?  (It runs either way: a context that does not fit steps the K/V format down first.)"""
     if build == GGUF_BUILD:
-        return gguf_plan(vram_gib, ram_gib, unified=unified, ctx=ctx, mtp=mtp, loop=loop, kv=kv)[2] != "short"
-    return mode_of(build, vram_gib, float(ram_gib or 0.0), ple, unified=unified, ctx=ctx, vision=vision, mtp=mtp, loop=loop, kv=kv) != "short"
+        return gguf_plan(vram_gib, ram_gib, unified=unified, ctx=ctx, mtp=mtp, loop=loop, kv=kv)[2] != "drive"
+    return mode_of(build, vram_gib, float(ram_gib or 0.0), ple, unified=unified, ctx=ctx, vision=vision, mtp=mtp, loop=loop, kv=kv) != "drive"
 
 
 def kv_step_down(build: str, ctx: int | None, vram_gib: float | None, ram_gib: float | None, *, kv: str | None = None, chosen: bool = False, ready=None, unified: bool = False, ple: str = "Q4",
@@ -267,7 +282,7 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx
     if kv_auto:                                           # nobody named a K/V format: the build's default, stepped down while the context does not fit (int8 -> k8v4 -> q4_0)
         from strata_control import qwen4_family
         kv, kv_stepped = kv_step_down(b, ctx, vram_gib, ram_gib, kv=kv, unified=unified, ple=p, mtp=mtp, loop=loop, ready=qwen4_family.kv_choices(b, backend))      # a Mac has int8 only: nothing to step to
-    mode = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx, vision=False, mtp=mtp, loop=loop, kv=kv, metal=metal)
+    mode = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx, vision=False, mtp=mtp, loop=loop, kv=kv, metal=metal, backend=backend)
     need = metal_pool_gib(b, ctx, mtp, kv) if metal else vram_need_gib(b, ctx, False, mtp, loop, kv)
     warnings: list[str] = []
     if metal:
@@ -277,15 +292,15 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx
     else:
         spill = max(0.0, need - float(vram_gib or 0.0)) if vram_gib else need
         ram_need = ple_gib(p) + spill + OS_RESERVE_GIB
-    if strata_below_floor(b, vram_gib, unified):
-        warnings.append(f"{b} needs {STRATA_MIN_VRAM_GIB[b]:g} GB of video memory on a card of this make: a card of {vram_gib:.0f} GB {STRATA_ELASTIC_NOTE}. UD-Q4_K_XL (the Unsloth GGUF build) does run on this card.")
-    elif mode == "short":
-        warnings.append(f"{b} with the {p} PLE table needs about {ram_need:.0f} GiB of memory in all (video memory and RAM together); this PC has less, so it may not load or may be very slow. A smaller build is better here.")
+    if mode == "drive":
+        warnings.append(f"{b} with the {p} PLE table needs about {ram_need:.0f} GiB of memory in all (video memory and RAM together); this PC has less, so the least-used parts of the model are read from the drive. It runs, replies are slower, never wrong.")
+    elif strata_below_floor(b, vram_gib, unified, backend):
+        warnings.append(f"A card of {vram_gib:.0f} GB holds only a small part of {b}: the rest of the model is read from RAM, which is slower.")
     elif not unified and vram_gib and vram_gib < COMPACT_COMFORT_GIB and b == "Compact":
         warnings.append(f"A card of {vram_gib:.0f} GB holds only part of Compact; the rest of the model is read from RAM, which is slower.")
     if build in BUILD_BYTES and build != rec["build"] and ORDER.index(build) > ORDER.index(rec["build"]):
         warnings.append(f"{build} is bigger than this PC's memory suits (the rule recommends {rec['build']}).")
-    if p == "Q8" and ple not in PLE_BYTES and mode == "short":
+    if p == "Q8" and ple not in PLE_BYTES and mode == "drive":
         p = "Q4"
     files = [model_file_of(b), ple_file_of(p)] + (["Qwen4-35B-A3B-Vision.strata"] if vision else []) + (["Qwen4-35B-A3B-MTP.strata"] if mtp else []) + (["Qwen4-35B-A3B-Loop.safetensors"] if loop else [])
     dl = disk_gb(b, p, vision, mtp, loop) + (METAL_STRATA_DISK_EXTRA_GB[b] if metal else 0.0)       # (a Mac also writes the converted dense GGUF)
@@ -313,8 +328,8 @@ def rows(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: 
     for b in ORDER:
         p = rec["ple"] if b == rec["build"] else ple_for(b, ram_gib, vram_gib, unified=unified, pool_gib=vram_gib if unified else None, ctx=ctx, metal=metal)
         kv = kv_step_down(b, ctx, vram_gib, ram_gib, unified=unified, ple=p, ready=qwen4_family.kv_choices(b, backend))[0] if kv_auto else None
-        m = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx, kv=kv, metal=metal)
-        out.append({"build": b, "ple": p, "mode": m, "fits": m != "short", "recommended": b == rec["build"],
+        m = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx, kv=kv, metal=metal, backend=backend)
+        out.append({"build": b, "ple": p, "mode": m, "fits": True, "recommended": b == rec["build"],
                     "download_gb": round(disk_gb(b, p) + (METAL_STRATA_DISK_EXTRA_GB[b] if metal else 0.0), 2), **({"kv": kv} if kv_auto else {})})
     return out
 
