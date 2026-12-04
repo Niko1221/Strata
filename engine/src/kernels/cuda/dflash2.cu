@@ -1794,6 +1794,23 @@ static int df2_q4_auto(int rows) {
                (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) || strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName));
     });
     if (rdna34) return rows <= 640 ? 31 : 26;
+#else
+    // Ampere (sm_86, measured on RTX 3090 with dflash2_gemm_bench 50 q4 and end-to-end Qwen4 DFlash2, all bitwise identical):
+    // 31 (1w x 1r x u1) on <= 640 rows (-26..28%), 24 (1w x 2r x u2) on 1024..6144 rows (-12..43%, fc 0.099 -> 0.050 ms),
+    // 41 (1w x 4r x u1) on > 6144 rows (gate+up 0.152 -> 0.129 ms).
+    static strata::core::PerDeviceFlag<> sm86_dev;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) (void) cudaGetLastError();
+    const bool sm86 = sm86_dev.get(dev, [](int d) {
+        int maj = 0, mnr = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return maj == 8 && mnr == 6;
+    });
+    if (sm86) return rows <= 640 ? 31 : rows <= 6144 ? 24 : 41;
 #endif
     (void) rows;
     return 17;
@@ -1923,8 +1940,23 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         return;
     }
     static const int tune = [] { const char* e = std::getenv("STRATA_DF2_GEMM"); return e ? std::atoi(e) : 1; }();   // 1 (default): rows a warp by matrix size, bitwise the same results; 0: 8 rows a warp as before
+    static strata::core::PerDeviceFlag<> sm86_q8_dev;
+    int dev8 = 0;
+    if (cudaGetDevice(&dev8) != cudaSuccess) (void) cudaGetLastError();
+    const bool sm86_q8 = sm86_q8_dev.get(dev8, [](int d) {
+        int maj = 0, mnr = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return maj == 8 && mnr == 6;
+    });
+    // Ampere (sm_86, measured on RTX 3090 with dflash2_gemm_bench 50 and end-to-end Qwen4 DFlash2 Q8, all bitwise identical):
+    // 11 (4w x 2r x u2) beats 13 by +16..31% across all >640 row matrices and covers Qwen4's 12288-row gate+up.
     const int variant = g_gemm_variant != 0 ? g_gemm_variant
                         : tune == 0         ? (rows % 32 == 0 ? 1 : 2)
+                        : sm86_q8           ? (rows <= 640 ? 20 : 11)
                         : rows <= 1024      ? 20
                         : rows <= 3072      ? 13
                         : rows >= 15000     ? 10
