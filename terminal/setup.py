@@ -2950,6 +2950,9 @@ DL_SAVE_EVERY = 5.0             # seconds between writes of the progress file
 HEDGE_MIN_WAIT_S = 3.0          # end game: a piece whose connection would still need longer than this (and than twice a healthy connection's time) is read by a second one too
 HEDGE_MAX_EXTRA = 2             # end game: at most this many more connections read the same piece (a new one every HEDGE_MIN_WAIT_S)
 HEDGE_POLL_S = 0.25             # end game: how often an idle connection looks again for a piece worth helping with
+CRAWL_WINDOW_S = 20.0           # a connection whose pace over this long is under CRAWL_FRACTION of the other connections' median is dropped and asked again
+CRAWL_FRACTION = 0.1
+CRAWL_MIN_MEDIAN_BPS = 256 << 10    # ... but only when the others run faster than this (a thin line or a throttled host slows all of them: nobody is cut)
 
 
 def dl_connections() -> int:
@@ -3184,6 +3187,19 @@ class _Pieces:
         with self.lock:
             return any(i not in self.done for rd in self.readers for i in rd.pieces)
 
+    def crawling(self, rd: "_Reader") -> bool:
+        """Is this connection crawling while the others are not?  One connection of 16 can sit on a route that gives 10 KB/s for twenty minutes
+        (measured on Hugging Face's Xet CDN: 12 MB in 1229 s) while the rest run at megabytes; it keeps sending bytes, so the 60 s stall rule never
+        fires.  Judged on the last CRAWL_WINDOW_S seconds against the median of the other connections' pace, and only when at least three others
+        have one and they are not slow themselves (a thin line or a throttled host slows every connection alike: then nobody is cut)."""
+        now = self.clock()
+        with self.lock:
+            others = sorted(r.rate for r in self.readers if r is not rd and r.rate > 0 and now - r.win_t < 3 * CRAWL_WINDOW_S)
+        if len(others) < 3:
+            return False
+        median = others[len(others) // 2]
+        return median >= CRAWL_MIN_MEDIAN_BPS and rd.rate < CRAWL_FRACTION * median
+
     def have(self) -> int:
         with self.lock:
             return sum(self.size(i) for i in self.done) + sum(self.flight.values())
@@ -3325,6 +3341,7 @@ class _Reader:
 
     def __init__(self, pieces: list, t0: float, hedge: bool = False):
         self.pieces, self.t0, self.hedge, self.got, self.complete = pieces, t0, hedge, 0, False
+        self.win_t, self.win_got, self.rate = t0, 0, 0.0      # the pace over the last CRAWL_WINDOW_S seconds (bytes/s), 0.0 until one window has passed
 
     def speed(self, now: float) -> float:
         return self.got / max(now - self.t0, 0.05)
@@ -3402,6 +3419,12 @@ def _fetch_run_body(src: _Source, st: _Pieces, f, run: list, hedge: bool, rd: _R
                                         if i not in st.done and st.flight.get(i) == 0:
                                             st.flight.pop(i, None)
                             return
+                    now = st.clock()
+                    if now - rd.win_t >= CRAWL_WINDOW_S:                          # a window has passed: this connection's pace, and is it crawling?
+                        rd.rate, rd.win_t, rd.win_got = (rd.got - rd.win_got) / (now - rd.win_t), now, rd.got
+                        if pos <= req_end and st.crawling(rd):
+                            rd.rate = 0.0                                          # the new connection is judged on its own window
+                            raise _Resume()                                        # drop it and ask again from this byte (another route, often a faster one)
             rd.complete = pos > end
             if pos > end:
                 return

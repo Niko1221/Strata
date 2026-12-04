@@ -145,6 +145,41 @@ class EndGame(unittest.TestCase):
         self.assertTrue(st.tail)                                                         # the last hand-out switches the end game on
         self.assertTrue(third)
 
+    def test_a_crawling_connection_is_dropped_and_asked_again_while_the_others_run(self):
+        crawler_at = 8 * CHUNK                                                           # the request that starts here crawls on its first try
+
+        def faults(path, start, end, nth):
+            if end - start < 1:
+                return None
+            return ("slow", 0.25) if (start == crawler_at and nth == 1) else ("slow", 0.05)       # 16 KiB per 0.25 s against 16 KiB per 0.05 s
+
+        t = time.monotonic()
+        with base.Server(delay=0.0, faults=faults) as srv, \
+                base.small_pieces(DL_RUN=8, CRAWL_WINDOW_S=0.3, CRAWL_FRACTION=0.25, CRAWL_MIN_MEDIAN_BPS=1000, HEDGE_MAX_EXTRA=0), tempfile.TemporaryDirectory() as d:
+            code, out = base.run(srv, d)
+            self.assertIsNone(code, out)
+            self.assertEqual((Path(d) / base.NAME).read_bytes(), base.DATA)
+            took = time.monotonic() - t
+            starts = [s for s, e in srv.gets if e - s > 1]
+        # alone it needs 8 pieces x 64 KiB at 64 KiB/s = 8 s; dropped after its first window and asked again it is as fast as the rest
+        self.assertLess(took, 5.5, f"{took:.1f}s")
+        self.assertGreaterEqual(starts.count(crawler_at), 1)
+        self.assertTrue(any(s > crawler_at and s < crawler_at + 8 * CHUNK for s in starts), starts)        # asked again from where it had got to, not from the start
+
+    def test_nobody_is_cut_when_every_connection_is_equally_slow(self):
+        st = setup._Pieces(CHUNK * 8, set(), 4)
+        rds = [st.attach([i]) for i in range(4)]
+        for rd in rds:
+            rd.rate, rd.win_t = 5000.0, st.clock()                                        # a throttled host: all alike, slow
+        with mock.patch.object(setup, "CRAWL_MIN_MEDIAN_BPS", 256 << 10):
+            self.assertFalse(st.crawling(rds[0]))
+        for rd in rds[1:]:
+            rd.rate = 5_000_000.0                                                         # the others fast, this one crawls
+        rds[0].rate = 20_000.0
+        with mock.patch.object(setup, "CRAWL_MIN_MEDIAN_BPS", 256 << 10):
+            self.assertTrue(st.crawling(rds[0]))
+            self.assertFalse(st.crawling(rds[1]))
+
     def test_a_healthy_tail_is_not_read_twice(self):
         with base.Server(delay=0.0) as srv:
             self._run(srv, hedge=True)
