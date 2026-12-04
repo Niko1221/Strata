@@ -14,7 +14,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from strata_control import dsv41_paths, engine_update, signing, updater  # noqa: E402
-from tests.terminal.test_dsv41_engine import Dsv41Engine  # noqa: E402
+from tests.test_dsv41_engine import Dsv41Engine  # noqa: E402
 
 LINUX = sys.platform.startswith("linux")
 RUNNING = [{"profile": "launch-deepseek", "state": "ready"}]

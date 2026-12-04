@@ -12,7 +12,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from strata_control import dsv41_engine  # noqa: E402
 from tests.terminal import update_fixture as fx  # noqa: E402
-from tests.terminal.test_dsv41_engine import Dsv41Engine, build  # noqa: E402
+from tests.test_dsv41_engine import Dsv41Engine, build  # noqa: E402
 import feed_tool  # noqa: E402
 
 
