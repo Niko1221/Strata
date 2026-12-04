@@ -100,6 +100,9 @@ O200K_PATTERN = (
 )
 O200K_PRES = ("o200k", "o200k_base", "gpt-4o", "inkling", "inkling2")
 
+# qwen4 uses the qwen35 split with ignore_merges=True: llama.cpp master src/llama-vocab.cpp L2586-2589 and L410-415.
+QWEN4_PRES = ("qwen4",)
+
 
 # The `qwen2` pre-tokenizer (Qwen2 / Qwen3-Next; llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN2,
 # `.ref`-equivalent src/llama-vocab.cpp L391-398, fetched master 2026-11-12).  It is the `qwen35` pattern
@@ -151,11 +154,13 @@ class UnknownPreTokenizer(ValueError):
 
 
 def pre_tokenizer_kind(pre) -> str | None:
-    """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "qwen2", "deepseek3", "o200k", or
+    """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "qwen4", "qwen2", "deepseek3", "o200k", or
     None for a type this file does not know.  An empty or missing value is the qwen35 default, as it always was."""
     p = "qwen35" if pre is None or pre == "" else str(pre)
     if p == "qwen35":
         return "qwen35"
+    if p in QWEN4_PRES:
+        return "qwen4"
     if p == "qwen2":
         return "qwen2"
     if p == "ling32":
@@ -176,7 +181,7 @@ class Tokenizer:
         if normalizer not in (None, "", "nfc"):
             raise ValueError("this tokenizer names a text normalizer Strata does not have (%r)" % (normalizer,))
         self.nfc = normalizer == "nfc"
-        self.ignore_merges = pre in O200K_PRES
+        self.ignore_merges = pre in O200K_PRES or pre in QWEN4_PRES
         if pre_tokenizer_kind(pre) is None:
             # Not a fallback: another model's pre-tokenizer splits text differently, so encoding with the qwen35 rule would
             # change every prompt without any error (llama.cpp has one rule per `tokenizer.ggml.pre` type for the same reason).
@@ -227,6 +232,9 @@ class Tokenizer:
             self._split = self._re.findall
         elif pre_tokenizer_kind(pre) == "inkling2":
             self._re = regex.compile(O200K_PATTERN)
+            self._split = self._re.findall
+        elif pre_tokenizer_kind(pre) == "qwen4":
+            self._re = regex.compile(QWEN35_PATTERN)
             self._split = self._re.findall
         else:
             self._re = regex.compile(QWEN35_PATTERN)

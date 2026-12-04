@@ -4386,6 +4386,7 @@ class UsageAndStatus(unittest.TestCase):
         self.assertFalse(s["vision"]["available"])
         self.assertEqual(s["activity"]["in_flight"], 0)
         self.assertGreaterEqual(s["activity"]["requests"], 1)
+        self.assertEqual(s["activity"]["idle_unload_s"], 0)   # the server reports its idle timeout, so a client can count down
         self.assertEqual(s["last_timings"]["cache_n"], ClockedEngine.REUSED)
         self.assertIn("at", s["last_timings"])
 
@@ -4493,6 +4494,7 @@ class SharingTheGpu(unittest.TestCase):
     def test_idle_unload(self):
         self.svc.idle_unload_s = 1
         self.svc.last_request_at = time.time()
+        self.assertEqual(self.svc.v1_status()["activity"]["idle_unload_s"], 1)   # /v1/status reports it: a client counts down from this, not a hardcoded number
         self.assertEqual(self.svc.unload(idle_for=1), "busy")       # a request just now: not idle yet
         self.svc.start_idle_unload()
         deadline = time.time() + 10

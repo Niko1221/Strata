@@ -5785,7 +5785,9 @@ class Service:
             "image_generation": self.images.status() if self.images is not None else {"enabled": False},
             "activity": {"requests": totals["requests"] + running,
                          "in_flight": running + int(s.get("queued") or 0),
-                         "last_request_at": int(last_at) if last_at else None},
+                         "last_request_at": int(last_at) if last_at else None,
+                         # the --idle-unload value: the model unloads this many seconds after the last request (#1997-style GPU sharing)
+                         "idle_unload_s": self.idle_unload_s},
             "last_timings": last_t,
             **({"ling32": ling32_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals, args=(getattr(self.engine, "spawn", None) or (None, []))[1])}
                if getattr(self.engine, "ling32_engine", False) is True else {}),
