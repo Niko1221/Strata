@@ -87,5 +87,8 @@ between the two runs (the Control payload is not byte-reproducible: pip writes b
 
 ## Not done / limits
 
+- **Known limit: the Control payload in the AppImage is not byte-reproducible.** Two builds of the same commit give AppImages with different sha256. The differences are in `control/`: the wheels' `RECORD` files (pip writes build-path hashes into the entry-point lines) and `BUNDLE.json` (it records the hash-locked file, the wheel versions and the digest of the Terminal archive it was staged from; the 0.2.25 AppImage was built from a wheelhouse and recorded none of them). The Harness, host and node payloads are identical. Compare two AppImages by payload digests, not by file hash.
+- `gate_src.py` is not in this folder: the one copy is `tools/packaging/release/gate_src.py`, and `drive_builder.py up` puts it into the kit it uploads.
+
 - The chroot path is the only path. A host that has `/proc` in a chroot (a VM) could build natively; it was not needed and is not implemented.
 - The Harness stage is not rebuilt here (pnpm, the Harness repo, patches): it is an input.

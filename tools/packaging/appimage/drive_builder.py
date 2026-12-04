@@ -130,6 +130,12 @@ def cmd_up(b, a):
                     ti.uname = ti.gname = "root"
                     with open(f, "rb") as fh:
                         tf.addfile(ti, fh)
+            # gate_src.py has one copy, tools/packaging/release/gate_src.py; the builder runs it from the kit folder
+            gs = KIT.parent / "release" / "gate_src.py"
+            ti = tf.gettarinfo(str(gs), arcname="gate_src.py")
+            ti.mode, ti.uid, ti.gid, ti.uname, ti.gname = 0o644, 0, 0, "root", "root"
+            with open(gs, "rb") as fh:
+                tf.addfile(ti, fh)
         b.scp_to(tgz, "%s/kit.tgz" % REMOTE_KIT)
     b.ssh("cd %s && tar xzf kit.tgz && rm kit.tgz && chmod +x *.sh" % REMOTE_KIT)
     m = json.loads((KIT / "inputs.manifest.json").read_text(encoding="utf-8"))

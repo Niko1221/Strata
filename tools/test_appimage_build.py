@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 KIT = ROOT / "tools" / "packaging" / "appimage"
 BUILD = (KIT / "build_appimage.sh").read_text(encoding="utf-8")
 sys.path.insert(0, str(KIT))
+sys.path.insert(0, str(KIT.parent / "release"))      # the one gate_src.py
 import tree_digest  # noqa: E402
 
 BASH = shutil.which("bash")
@@ -126,7 +127,13 @@ class Stages(unittest.TestCase):
 
     def test_gates_are_printed(self):
         for s in ("GATE-SRC", "GATE-INPUT", "GATE-BIN", "BUILD-APPIMAGE-DONE", "BUILD-APPIMAGE-FAIL"):
-            self.assertIn(s, BUILD + (KIT / "gate_src.py").read_text(encoding="utf-8"))
+            self.assertIn(s, BUILD + (KIT.parent / "release" / "gate_src.py").read_text(encoding="utf-8"))
+
+    def test_gate_src_has_one_copy_and_the_driver_ships_it_in_the_kit(self):
+        self.assertFalse((KIT / "gate_src.py").exists())
+        self.assertTrue((KIT.parent / "release" / "gate_src.py").is_file())
+        self.assertIn('KIT.parent / "release" / "gate_src.py"', (KIT / "drive_builder.py").read_text(encoding="utf-8"))
+        self.assertIn('"$HERE/gate_src.py"', BUILD)
 
     def test_chroot_build_has_no_proc_dependent_steps(self):
         t = (KIT / "chroot_build.sh").read_text(encoding="utf-8")
