@@ -91,7 +91,7 @@ identically before and after, no app-level gates, `releaseQualified=false`.
 
 | step | before the intake | after |
 | --- | --- | --- |
-| `py-tests` | 55 collection errors, 7,749 tests | **0 errors, 10,044 tests** |
+| `py-tests` | 55 collection errors, 7,749 tests | **0 errors, 10,038 tests** |
 | `py-tools` | 138 collection errors | 138 collection errors (unchanged; this fork's own tool modules) |
 | `docs` | — | **7/7 passed** |
 | `py-serve`, host trio, `cmake-cpu`, `snapshot` | not run here | not run here |
@@ -111,3 +111,36 @@ which stayed ok throughout.
 - No app-level release gates (host typecheck/tests/build, NSIS bundle, Electron/WebView2).
 - `py-tools` was already red before this work and still is.
 - `releaseQualified=false`. The installer and CUDA components remain unsigned.
+
+## 7. Publication
+
+The tag `v0.11.2` (annotated) is on commit `0f4f9f7fb` and pushed to the fork. The branch
+`codex/hakua-basinkv` was then pushed onto the remote `main` as a plain fast-forward
+(`a153148c8..0f4f9f7fb`, 35 commits, 0 rewound), so `main` now holds this release.
+
+`main` was **not** switched to in the primary checkout. `git worktree list` shows `main` is
+checked out in `H:\Strata\worktrees\hakua-memory-main-release`, which holds uncommitted work — a
+modified `engine/src/kernels/cuda/bf16_gemv.cu`, an untracked
+`_docs/2026-12-04_shinka_bf16_gemv_optimization_Antigravity.md` and two `research/` trees, 67
+untracked files in all. Checking `main` out there would have to overwrite none of them (the
+paths do not collide), but it would have rewritten that worktree's tracked files under it, so
+the fast-forward push was used instead and that worktree was left exactly as it was. The primary
+checkout's own four untracked directories (1,210 files: a `_docs/local-archive` tree, a Python
+runtime, `node_modules`, Prism DLLs, notices) were measured against both the branch and `main`
+before anything ran: **1,206 of them are on neither ref**, and the single file that is on both
+(`_docs/2026-12-03_hakua-v0101-swarm-q38-hermes-offrail-inkstorage_Antigravity.md`) is
+byte-identical to the blob git writes (git sha1 `710c0b45`), so nothing could be lost.
+
+The GitHub release `v0.11.2` ("Hakua 0.11.2 — upstream Strata 0.2.26 intake, engine rebuilt and
+installed in place") carries two assets, and both were downloaded back anonymously and re-hashed:
+
+| asset | bytes | SHA-256 |
+| --- | --- | --- |
+| `strata-engine-0.11.2-windows-x86_64-cuda-cuda13.tar.gz` | 448,405,690 | `55f3817f4bb60d8fc9afccc3bb64236ed9b20009523df9c338595e65bb8a849e` |
+| `SHA256SUMS.txt` | 122 | matches the line above |
+
+The tarball's own `strata.exe` is 49,343,488 bytes with SHA-256
+`eb6bb78b507ffbf08f4330e5b12dba4c975edd41b9ff7a8f0c1dc0831ed8a80e` — the same binary that is
+installed in the nine engine component folders. No desktop installer was published: 0.11.2
+changes the engine and the Terminal, the app-level release gates were not run, and publishing an
+unsigned installer that had not passed them would misstate what was tested.

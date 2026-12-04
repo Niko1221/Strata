@@ -12,7 +12,20 @@ the engine source is upstream's 0.1.74.
 `flash_next` and `qwen4exp qwen35moe`. **Nine** installed engine component folders now hold that
 binary with each manifest re-hashed from disk and a `.bak` of the previous one beside it; 9 of 9
 verified by re-hashing. `tools/check`'s `py-tests` went from 55 collection errors and 7,749 tests
-to 0 errors and 10,044 tests, and the `docs` step is 7/7.
+to 0 errors and 10,038 tests, and the `docs` step is 7/7.
+
+**Published.** The tag [`v0.11.2`](https://github.com/zapabob/Strata/releases/tag/v0.11.2) is on
+this release's commit `0f4f9f7fb`, which `main` now holds: the branch was pushed onto the remote
+`main` as a plain fast-forward (`a153148c8..0f4f9f7fb`, 35 commits, 0 rewound), because `main` is
+checked out in the `hakua-memory-main-release` worktree, which holds uncommitted work that was left
+untouched. The release carries two assets — `strata-engine-0.11.2-windows-x86_64-cuda-cuda13.tar.gz`
+(448,405,690 bytes, SHA-256
+`55f3817f4bb60d8fc9afccc3bb64236ed9b20009523df9c338595e65bb8a849e`) and `SHA256SUMS.txt` — and
+both were downloaded back anonymously and re-hashed; the tarball's own `strata.exe` is
+49,343,488 bytes with SHA-256
+`eb6bb78b507ffbf08f4330e5b12dba4c975edd41b9ff7a8f0c1dc0831ed8a80e`, the same binary that is
+installed. Only the engine archive is published: no desktop installer was built, because 0.11.2
+changes the engine and the Terminal, not the app, and the app-level release gates were not run.
 
 **Not done.** No chat turn on real weights. 51 of 73 both-sides-changed files still hold the
 fork's bytes, so upstream's 0.2.26 edits to those are not integrated; the engine's `prefill.cpp`
