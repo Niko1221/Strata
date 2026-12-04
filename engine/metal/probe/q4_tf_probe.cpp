@@ -12,6 +12,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/kernels/ngram.hpp"
+#include "strata/artifact/gguf_reader.hpp"
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -79,6 +80,25 @@ int main(int argc, char** argv) {
         if (!table.open(ple_path, err, pio)) { std::printf("PLE table: %s\n", err.c_str()); return 5; }
         ss.ple.table = &table;
         ss.ple.consts = strata::kernels::ple_artifact_consts();
+        {   // the model file's own PLE hash constants (generate.cpp does the same); Qwen4's head sizes are not Flash-Next's
+            strata::GgufFile mg(argv[1]);
+            strata::GgufFile mp(ple_path);
+            const std::string pfx = std::string(strata::model_family_arch(strata::core::kCompiledGeometry.family)) + ".";
+            auto arr = [&](const char* k, std::vector<uint64_t>& out) {
+                const strata::MetaValue* v = mg.get(pfx + k);
+                if (v == nullptr) v = mp.get(pfx + k);
+                if (v == nullptr || v->type != strata::MetaType::ARRAY) return false;
+                for (const strata::MetaValue& e : v->items) out.push_back(e.u);
+                return true;
+            };
+            std::vector<uint64_t> pm, pv, po;
+            if (arr("ple.layer_multipliers", pm) && arr("ple.head_vocab_sizes", pv) && arr("ple.head_offsets", po)) {
+                if (!strata::kernels::ple_consts_from_arrays(pm, pv, po, table.rows(), ss.ple.consts, err)) { std::printf("PLE constants: %s\n", err.c_str()); return 5; }
+                std::printf("q4_tf_probe: PLE hash constants from the model file (head 0 vocabulary %llu)\n", (unsigned long long) pv[0]);
+            } else {
+                std::printf("q4_tf_probe: the model file carries no PLE hash constants: Flash-Next's defaults\n");
+            }
+        }
         ss.ple.hist = dummy_f; ss.ple.emb_dev = dummy_f; ss.ple.emb_host = dummy_f; ss.ple.scratch = dummy_f;
         ss.ple.token = dummy_i; ss.ple.prev = dummy_i;
         ss.ple.w.key_bf16 = dummy_h; ss.ple.w.value_bf16 = dummy_h; ss.ple.w.norm_key = dummy_f; ss.ple.w.norm_query = dummy_f;
