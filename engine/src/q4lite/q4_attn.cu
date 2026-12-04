@@ -118,6 +118,16 @@ void upload_steps(const AttnShape& s, AttnScratch& sc, int N, int pos0, cudaStre
     steps_kernel<<<(N + 127) / 128, 128, 0, st>>>(sc.steps, N, pos0, s.ix_budget, s.ixb);
 }
 
+// native_qsa_rms_norm_rope launches one block per row and refuses more than 65535 rows: long prefill chunks (N * 16 query rows) go in slices
+void norm_rope_rows(const float* x, int in_stride, const float* gamma, float* out, int rows, int head_dim, int n_rot, float eps, const K::RopeScaling& sc, const int32_t* pos,
+                    cudaStream_t stream) {
+    constexpr int kMaxRows = 65535;
+    for (int r0 = 0; r0 < rows; r0 += kMaxRows) {
+        const int nr = std::min(kMaxRows, rows - r0);
+        K::native_qsa_rms_norm_rope(x + (size_t) r0 * in_stride, in_stride, gamma, out + (size_t) r0 * head_dim, nr, head_dim, n_rot, eps, sc, pos + r0, stream);
+    }
+}
+
 K::QsaAttnPools pools_of(const AttnState& st) {
     K::QsaAttnPools p;
     p.k_pool = st.k_pool;
@@ -345,12 +355,12 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
     try {
         // 1. q / k norm + rope (q rows are the per-head [query | gate] rows of q_proj: stride 2*hd, the gate half is skipped), index split
         fill_pos_kernel<<<(N * s.nh + 255) / 256, 256, 0, stream>>>(sc.pos, N * s.nh, s.nh, pos0);
-        K::native_qsa_rms_norm_rope(q_proj, 2 * s.hd, w.q_g, sc.q, N * s.nh, s.hd, s.n_rot, kEps, K::rope_scaling(), sc.pos, stream);
+        norm_rope_rows(q_proj, 2 * s.hd, w.q_g, sc.q, N * s.nh, s.hd, s.n_rot, kEps, K::rope_scaling(), sc.pos, stream);
         fill_pos_kernel<<<(N * s.nkv + 255) / 256, 256, 0, stream>>>(sc.pos, N * s.nkv, s.nkv, pos0);
-        K::native_qsa_rms_norm_rope(k_proj, s.hd, w.k_g, sc.k, N * s.nkv, s.hd, s.n_rot, kEps, K::rope_scaling(), sc.pos, stream);
+        norm_rope_rows(k_proj, s.hd, w.k_g, sc.k, N * s.nkv, s.hd, s.n_rot, kEps, K::rope_scaling(), sc.pos, stream);
         split_idx_kernel<<<(unsigned) (((size_t) N * (qw + s.ixd) + 255) / 256), 256, 0, stream>>>(idx_qk, sc.qi, sc.raw, N, qw, s.ixd);
         fill_pos_kernel<<<(N * s.ixh + 255) / 256, 256, 0, stream>>>(sc.pos, N * s.ixh, s.ixh, pos0);
-        K::native_qsa_rms_norm_rope(sc.qi, s.ixd, w.ixq_g, sc.qi, N * s.ixh, s.ixd, s.n_rot, kEps, K::rope_scaling(), sc.pos, stream);
+        norm_rope_rows(sc.qi, s.ixd, w.ixq_g, sc.qi, N * s.ixh, s.ixd, s.n_rot, kEps, K::rope_scaling(), sc.pos, stream);
         // 2. KV append
         if (st.kv_fmt == kKvFp16) {
             kv_append_batch_kernel<<<(unsigned) (((size_t) N * s.kv_width() + 255) / 256), 256, 0, stream>>>(st.k_pool, st.v_pool, sc.k, v_proj, N, pos0, s.nkv, s.hd);
@@ -457,6 +467,101 @@ bool attn_decode_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
         return false;
     }
     return launch_ok(err, "attn_decode_dev");
+}
+
+// ---- graph-capturable windows
+namespace {
+__global__ void win_pos_kernel(const AttnShape s, int32_t* pos_q, int32_t* pos_k, int32_t* pos_i, int32_t* steps, int pos0, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < 16 * 16) pos_q[i] = pos0 + min(i / s.nh, n - 1);
+    if (i < 16 * 16) pos_k[i] = pos0 + min(i / s.nkv, n - 1);
+    if (i < 16 * 16) pos_i[i] = pos0 + min(i / s.ixh, n - 1);
+    if (i < n) {
+        const int n_kv = pos0 + i + 1;
+        int32_t* r = steps + (size_t) i * K::kStepCount;
+        r[K::kStepPos] = pos0 + i;
+        r[K::kStepNKv] = n_kv;
+        r[K::kStepNBid] = n_kv / s.ixb;
+        r[K::kStepWidth] = min(n_kv, s.ix_budget + n_kv % s.ixb);
+    }
+}
+// fp16 KV append of n cells at the positions of the step records
+__global__ void kv_append_win_kernel(uint16_t* __restrict__ kp, uint16_t* __restrict__ vp, const float* __restrict__ k, const float* __restrict__ v, int n, int nkv, int hd,
+                                     const int32_t* __restrict__ steps) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = (size_t) n * nkv * hd;
+    if (i >= total) return;
+    const size_t t = i / ((size_t) nkv * hd);
+    const int r = (int) (i % ((size_t) nkv * hd));
+    const int h = r / hd, dd = r % hd;
+    const size_t cell = (size_t) steps[t * K::kStepCount + K::kStepPos];
+    const size_t row = ((cell / 4) * nkv + h) * 4 + (cell % 4);
+    kp[row * hd + dd] = K::f16_from_f32(k[i]);
+    vp[row * hd + dd] = K::f16_from_f32(v[i]);
+}
+// positions of the commit's re-append: the first *keep tokens keep their position, the others become -1 (the append skips out-of-range positions)
+__global__ void commit_pos_kernel(int32_t* posc, const int32_t* steps, const int32_t* keep, int n) {
+    const int t = threadIdx.x;
+    if (t < n) posc[t] = t < *keep ? steps[t * K::kStepCount + K::kStepPos] : -1;
+}
+}  // namespace
+
+size_t attn_win_dev_bytes(const AttnShape&) { return 4096; }
+bool attn_win_dev_assign(const AttnShape&, void* base, AttnWinDev& o) {
+    if (!base) return false;
+    uint8_t* p = (uint8_t*) base;
+    o.pos_q = (int32_t*) p;  p += 1024;
+    o.pos_k = (int32_t*) p;  p += 1024;
+    o.pos_i = (int32_t*) p;  p += 1024;
+    o.steps = (int32_t*) p;  p += 512;
+    o.posc = (int32_t*) p;
+    return true;
+}
+void attn_win_set_pos(const AttnShape& s, const AttnWinDev& d, int pos0, int n, cudaStream_t stream) {
+    win_pos_kernel<<<1, 256, 0, stream>>>(s, d.pos_q, d.pos_k, d.pos_i, d.steps, pos0, n);
+}
+
+bool attn_window_dev(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const AttnWinDev& d, const AttnVerifyBuf& vb, int n, const float* q_proj,
+                     const float* k_proj, const float* v_proj, const float* idx_qk, float* out, cudaStream_t stream, std::string& err) {
+    if (!shape_ok(s, err)) return false;
+    if (n < 1 || n > kAttnVerifyMax || n > sc.max_n || s.nh > 16 || s.nkv > 16 || s.ixh > 16) { err = "attn_window_dev: n out of range"; return false; }
+    const K::QsaShapes q = qshapes(s);
+    const int qw = s.ixh * s.ixd;
+    try {
+        K::native_qsa_rms_norm_rope(q_proj, 2 * s.hd, w.q_g, sc.q, n * s.nh, s.hd, s.n_rot, kEps, K::rope_scaling(), d.pos_q, stream);
+        K::native_qsa_rms_norm_rope(k_proj, s.hd, w.k_g, sc.k, n * s.nkv, s.hd, s.n_rot, kEps, K::rope_scaling(), d.pos_k, stream);
+        split_idx_kernel<<<(unsigned) (((size_t) n * (qw + s.ixd) + 255) / 256), 256, 0, stream>>>(idx_qk, sc.qi, sc.raw, n, qw, s.ixd);
+        K::native_qsa_rms_norm_rope(sc.qi, s.ixd, w.ixq_g, sc.qi, n * s.ixh, s.ixd, s.n_rot, kEps, K::rope_scaling(), d.pos_i, stream);
+        kv_append_win_kernel<<<(unsigned) (((size_t) n * s.kv_width() + 255) / 256), 256, 0, stream>>>(st.k_pool, st.v_pool, sc.k, v_proj, n, s.nkv, s.hd, d.steps);
+        cudaMemcpyAsync(vb.tail_save, st.ix_tail, (size_t) kTail * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
+        cudaMemcpyAsync(vb.raw, sc.raw, (size_t) n * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
+        const K::QsaIndexerBuffers ib{st.ix_tail, st.ix_dead, st.ix_pooled, st.ix_block_pos};
+        K::native_qsa_indexer_append_steps(sc.raw, d.steps + K::kStepPos, K::kStepCount, n, 0, w.ixk_g, kEps, ib, q, st.max_ctx, K::rope_scaling(), stream);
+        K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.qi, d.steps, n, sc.max_blocks, q, sc.sel_scores, stream);             // capacity grid (active = -1)
+        K::qsa_block_topk(sc.sel_scores, d.steps, n, sc.max_blocks, sc.cap, q, sc.sel_ids, stream);
+        K::qsa_decode_attn_batch(sc.q, pools_of(st), sc.sel_ids, d.steps, sc.cap, q, sc.attn_scratch, sc.attn, n, stream);
+        K::native_qsa_gate_apply(sc.attn, q_proj, out, n * s.nh, s.hd, stream);
+    } catch (const std::exception& e) {
+        err = std::string("attn_window_dev: ") + e.what();
+        return false;
+    }
+    return launch_ok(err, "attn_window_dev");
+}
+
+bool attn_window_commit_dev(const AttnShape& s, const AttnWeights& w, const AttnState& st, const AttnWinDev& d, const AttnVerifyBuf& vb, int n, const int32_t* keep_dev,
+                            cudaStream_t stream, std::string& err) {
+    if (n < 1 || n > kAttnVerifyMax) { err = "attn_window_commit_dev: n out of range"; return false; }
+    const K::QsaShapes q = qshapes(s);
+    try {
+        cudaMemcpyAsync(st.ix_tail, vb.tail_save, (size_t) kTail * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
+        commit_pos_kernel<<<1, 32, 0, stream>>>(d.posc, d.steps, keep_dev, n);
+        const K::QsaIndexerBuffers ib{st.ix_tail, st.ix_dead, st.ix_pooled, st.ix_block_pos};
+        K::native_qsa_indexer_append_steps(vb.raw, d.posc, 1, n, 0, w.ixk_g, kEps, ib, q, st.max_ctx, K::rope_scaling(), stream);
+    } catch (const std::exception& e) {
+        err = std::string("attn_window_commit_dev: ") + e.what();
+        return false;
+    }
+    return launch_ok(err, "attn_window_commit_dev");
 }
 
 bool attn_rollback(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, AttnVerifyBuf& vb, int n_keep, cudaStream_t stream, std::string& err,

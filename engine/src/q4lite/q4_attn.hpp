@@ -131,6 +131,25 @@ void attn_decode_set_pos(const AttnShape& s, const AttnDecodeDev& d, int pos, cu
 bool attn_decode_dev(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const AttnDecodeDev& d, const float* q_proj, const float* k_proj,
                      const float* v_proj, const float* idx_qk, float* out, cudaStream_t stream, std::string& err);
 
+// ---- graph-capturable speculative windows of n = 1..16 tokens (the same idea for several tokens): positions / step records of the window in device memory
+// (attn_win_set_pos, one kernel launch outside the graph), attn_window_dev = attn_run with device positions and capacity-sized grids (n is a constant of the capture),
+// attn_window_commit_dev = the rollback with the accepted count read from device memory (restores the indexer's raw tail and re-appends the kept tokens).
+// Warm each n up once eagerly before capturing it.
+struct AttnWinDev {
+    int32_t* pos_q = nullptr;   // [16 * nh]   rope positions of the query rows
+    int32_t* pos_k = nullptr;   // [16 * nkv]
+    int32_t* pos_i = nullptr;   // [16 * ixh]
+    int32_t* steps = nullptr;   // [16][4] step records
+    int32_t* posc = nullptr;    // [16] positions of the commit's re-append (-1 = skipped)
+};
+size_t attn_win_dev_bytes(const AttnShape& s);
+bool attn_win_dev_assign(const AttnShape& s, void* base, AttnWinDev& out);
+void attn_win_set_pos(const AttnShape& s, const AttnWinDev& d, int pos0, int n, cudaStream_t stream);
+bool attn_window_dev(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const AttnWinDev& d, const AttnVerifyBuf& vb, int n, const float* q_proj,
+                     const float* k_proj, const float* v_proj, const float* idx_qk, float* out, cudaStream_t stream, std::string& err);
+bool attn_window_commit_dev(const AttnShape& s, const AttnWeights& w, const AttnState& st, const AttnWinDev& d, const AttnVerifyBuf& vb, int n, const int32_t* keep_dev,
+                            cudaStream_t stream, std::string& err);
+
 // the state after the first n_keep tokens of the window attn_run(..., vb) processed (0 <= n_keep <= vb.n): KV needs nothing (positions are overwritten), the indexer's
 // tail is restored and the kept tokens' raw keys re-appended
 bool attn_rollback(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, AttnVerifyBuf& vb, int n_keep, cudaStream_t stream,

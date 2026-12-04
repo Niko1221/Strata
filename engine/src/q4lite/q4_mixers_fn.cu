@@ -40,9 +40,13 @@ public:
         if (!attn_global_init(as_, max_ctx_, err)) return false;
         global_ = true;
         const int nl = c.n_layers;
-        gdn_.assign(nl, {});
-        attn_.assign(nl, {});
-        pos_.assign(nl, 0);
+        // the owner's Loop (opt.loop_passes >= 2): the core layers get T - 1 extra state slots, slot = il + pass * n_layers (set_pass picks the pass)
+        T_ = std::max(1, opt.loop_passes);
+        nl_ = nl;
+        pass_ = 0;
+        gdn_.assign(nl * T_, {});
+        attn_.assign(nl * T_, {});
+        pos_.assign(nl * T_, 0);
         // arena
         size_t total = 0;
         auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
@@ -54,7 +58,10 @@ public:
         size_t per_attn = al(attn_state_bytes(as_, max_ctx_)) + al((size_t) (2 * as_.hd + 2 * as_.ixd) * 4) + al(attn_verify_bytes(as_));
         int n_g = 0, n_a = 0;
         for (int il = 0; il < nl; ++il) (c.is_full[il] ? n_a : n_g)++;
-        total = proj + gsc + asc + al(attn_decode_dev_bytes()) + per_gdn * n_g + per_attn * n_a;
+        int x_g = 0, x_a = 0;   // the Loop's extra slots
+        for (int p = 1; p < T_; ++p)
+            for (int il = opt.loop_core_start; il < opt.loop_core_end; ++il) (c.is_full[il] ? x_a : x_g)++;
+        total = proj + gsc + asc + al(attn_decode_dev_bytes()) + al(attn_win_dev_bytes(as_)) + per_gdn * (n_g + x_g) + per_attn * (n_a + x_a);
         MX_CK(cudaMalloc(&arena_, total), err);
         arena_bytes_ = total;
         uint8_t* p = (uint8_t*) arena_;
@@ -73,6 +80,7 @@ public:
         gdn_assign_scratch(take(gsc));
         if (!attn_scratch_assign(as_, maxn_, max_ctx_, take(asc), asc_)) { err = "attn scratch"; return false; }
         if (!attn_decode_dev_assign(take(attn_decode_dev_bytes()), dec_)) { err = "attn decode buffers"; return false; }
+        if (!attn_win_dev_assign(as_, take(attn_win_dev_bytes(as_)), win_)) { err = "attn window buffers"; return false; }
         for (int il = 0; il < nl; ++il) {
             if (!c.is_full[il]) {
                 G& g = gdn_[il];
@@ -96,6 +104,22 @@ public:
                 if (!attn_verify_assign(as_, take(attn_verify_bytes(as_)), a.vb)) { err = "attn verify"; return false; }
             }
         }
+        for (int p = 1; p < T_; ++p)
+            for (int il = opt.loop_core_start; il < opt.loop_core_end; ++il) {
+                const int sl = il + p * nl;
+                if (!c.is_full[il]) {
+                    G& g = gdn_[sl];
+                    g.st.S = (float*) take(gdn_state_bytes(gs_));
+                    g.st.hist = (float*) take(gdn_hist_bytes(gs_));
+                    g.w = gdn_[il].w;
+                    if (!gdn_verify_assign(gs_, take(gdn_verify_bytes(gs_)), g.vb)) { err = "gdn verify"; return false; }
+                } else {
+                    A& a = attn_[sl];
+                    if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state"; return false; }
+                    a.w = attn_[il].w;
+                    if (!attn_verify_assign(as_, take(attn_verify_bytes(as_)), a.vb)) { err = "attn verify"; return false; }
+                }
+            }
         MX_CK(cudaDeviceSynchronize(), err);
         // warm-up of the graph-capturable decode kernels (lazy attributes / statics must not first run inside a stream capture)
         {
@@ -113,6 +137,29 @@ public:
                 } else {
                     MX_CK(cudaDeviceSynchronize(), err);
                 }
+                // the window kernels (n = 2..4), eagerly once: verify + commit of one GDN and one attention layer
+                int gfirst = -1;
+                for (int il = 0; il < nl && gfirst < 0; ++il) if (!c.is_full[il]) gfirst = il;
+                const int32_t one = 1;
+                cudaMemcpy(gsc_.keep, &one, 4, cudaMemcpyHostToDevice);
+                cudaMemset(pj_qkv_, 0, (size_t) 4 * c.conv_dim() * 4); cudaMemset(pj_z_, 0, (size_t) 4 * c.val_dim() * 4);
+                cudaMemset(pj_a_, 0, (size_t) 4 * gs_.hv * 4); cudaMemset(pj_b_, 0, (size_t) 4 * gs_.hv * 4);
+                for (int n = 2; n <= 4 && win_ok_; ++n) {
+                    std::string e2;
+                    attn_win_set_pos(as_, win_, 8, n, own_);
+                    bool ok = attn_window_dev(as_, attn_[first].w, attn_[first].st, asc_, win_, attn_[first].vb, n, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, own_, e2);
+                    if (ok && gfirst >= 0) {
+                        G& g = gdn_[gfirst];
+                        ok = gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, n, pj_y_, own_, e2) &&
+                             gdn_commit_dev(gs_, g.w, g.st, gsc_, g.vb, n, gsc_.keep, own_, e2);
+                    }
+                    if (ok) ok = attn_window_commit_dev(as_, attn_[first].w, attn_[first].st, win_, attn_[first].vb, n, gsc_.keep, own_, e2);
+                    cudaDeviceSynchronize();
+                    if (!ok || cudaGetLastError() != cudaSuccess) {
+                        std::fprintf(stderr, "q4lite: graph-capturable verify windows unavailable (%s)\n", e2.c_str());
+                        win_ok_ = false;
+                    }
+                }
             }
         }
         reset();
@@ -121,6 +168,7 @@ public:
     }
 
     bool dec_ok_ = true;   // the device-position decode attention passed its warm-up
+    bool win_ok_ = true;   // the window kernels (n = 2..4) passed their warm-up
     void destroy() override {
         if (arena_) { cudaDeviceSynchronize(); cudaFree(arena_); arena_ = nullptr; }
         if (own_) { cudaStreamDestroy(own_); own_ = nullptr; }
@@ -140,6 +188,7 @@ public:
 
     bool gdn(int il, const float* x, const float* xr, int N, int pos0, float* y, cudaStream_t s, std::string& err) override {
         namespace L = strata::ling32::gpu;
+        il += pass_ * nl_;   // the state slot of the current Loop pass (pass 0: the layer itself)
         G& g = gdn_[il];
         if (!g.st.S) { err = "gdn: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
         if (g.pending) {   // an earlier window that was not rolled back: all of it was accepted
@@ -149,7 +198,7 @@ public:
         }
         // (no position check for GDN layers: graph decode replays them without the host)
         if (N < 1 || N > maxn_) { err = "gdn: N out of range"; return false; }
-        const GdnLayer& W = m_->layers[il].gdn;
+        const GdnLayer& W = m_->layers[il % nl_].gdn;
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
         gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
@@ -174,12 +223,13 @@ public:
 
     bool attn(int il, const float* x, const float* xr, int N, int pos0, float* y, cudaStream_t s, std::string& err) override {
         namespace L = strata::ling32::gpu;
+        il += pass_ * nl_;
         A& a = attn_[il];
         if (!attn_state_present(a.st)) { err = "attn: layer " + std::to_string(il) + " is not an attention layer"; return false; }
         if (a.pending) { a.pending = false; pos_[il] += pending_n_[il]; }   // previous window accepted in full
         if (pos0 != pos_[il]) { err = "attn: position " + std::to_string(pos0) + " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[il]) + " (after graph decode steps call set_decode_pos for each token)"; return false; }
         if (N < 1 || N > maxn_) { err = "attn: N out of range"; return false; }
-        const AttnLayer& W = m_->layers[il].attn;
+        const AttnLayer& W = m_->layers[il % nl_].attn;
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.q, xr, N, pj_q_, 2 * c.q_dim(), s);
         gemv_dense(W.k, xr, N, pj_k_, c.kv_dim(), s);
@@ -209,7 +259,7 @@ public:
         namespace L = strata::ling32::gpu;
         A& a = attn_[il];
         if (!attn_state_present(a.st)) { err = "attn_decode: layer " + std::to_string(il) + " is not an attention layer"; return false; }
-        const AttnLayer& W = m_->layers[il].attn;
+        const AttnLayer& W = m_->layers[il % nl_].attn;
         const Q4Cfg& c = m_->cfg;
         (void) x;
         gemv_dense(W.q, xr, 1, pj_q_, 2 * c.q_dim(), s);
@@ -220,6 +270,62 @@ public:
         L::fwht128(pj_o_, pj_r_, 1, c.q_dim(), s);
         gemv_dense(W.o, pj_r_, 1, y, D_, s);
         return true;
+    }
+
+    void set_pass(int p) override { pass_ = p; }
+
+    // ---- graph-capturable speculative windows (see q4_mixers.hpp)
+    bool window_graph_ok(int n) const override { return m_ != nullptr && win_ok_ && n >= 1 && n <= kGdnVerifyMax; }
+
+    bool set_window_pos(int pos, int n, cudaStream_t s, std::string& err) override {
+        if (!m_ || n < 1 || n > kGdnVerifyMax || pos < 0 || pos + n > max_ctx_) { err = "set_window_pos: out of range"; return false; }
+        attn_win_set_pos(as_, win_, pos, n, s);
+        return true;
+    }
+
+    bool gdn_window(int il, const float* x, const float* xr, int n, float* y, cudaStream_t s, std::string& err) override {
+        namespace L = strata::ling32::gpu;
+        G& g = gdn_[il];
+        if (!g.st.S) { err = "gdn_window: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
+        const GdnLayer& W = m_->layers[il].gdn;
+        const Q4Cfg& c = m_->cfg;
+        gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
+        gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
+        L::gemv_f32(W.a, gs_.hv, D_, x, n, pj_a_, s);
+        L::gemv_f32(W.b, gs_.hv, D_, x, n, pj_b_, s);
+        if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, n, pj_y_, s, err)) return false;
+        L::fwht128(pj_y_, pj_r_, n, c.val_dim(), s);
+        gemv_dense(W.out, pj_r_, n, y, D_, s);
+        return true;
+    }
+
+    bool attn_window(int il, const float* x, const float* xr, int n, float* y, cudaStream_t s, std::string& err) override {
+        namespace L = strata::ling32::gpu;
+        A& a = attn_[il];
+        if (!a.st.k_pool) { err = "attn_window: layer " + std::to_string(il) + " is not an attention layer"; return false; }
+        const AttnLayer& W = m_->layers[il].attn;
+        const Q4Cfg& c = m_->cfg;
+        (void) x;
+        gemv_dense(W.q, xr, n, pj_q_, 2 * c.q_dim(), s);
+        gemv_dense(W.k, xr, n, pj_k_, c.kv_dim(), s);
+        gemv_dense(W.v, xr, n, pj_v_, c.kv_dim(), s);
+        gemv_dense(W.ix_qk, xr, n, pj_ix_, as_.ix_width(), s);
+        if (!attn_window_dev(as_, a.w, a.st, asc_, win_, a.vb, n, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, s, err)) return false;
+        L::fwht128(pj_o_, pj_r_, n, c.q_dim(), s);
+        gemv_dense(W.o, pj_r_, n, y, D_, s);
+        return true;
+    }
+
+    bool commit_window(int n, const int32_t* keep_dev, cudaStream_t s, std::string& err) override {
+        for (size_t il = 0; il < gdn_.size(); ++il) {
+            if (gdn_[il].st.S) { if (!gdn_commit_dev(gs_, gdn_[il].w, gdn_[il].st, gsc_, gdn_[il].vb, n, keep_dev, s, err)) return false; }
+            else if (attn_[il].st.k_pool) { if (!attn_window_commit_dev(as_, attn_[il].w, attn_[il].st, win_, attn_[il].vb, n, keep_dev, s, err)) return false; }
+        }
+        return true;
+    }
+
+    void window_committed(int pos0, int n_keep) override {
+        for (size_t il = 0; il < pos_.size(); ++il) { pos_[il] = pos0 + n_keep; gdn_[il].pending = false; attn_[il].pending = false; }
     }
 
     void sync_gdn_pos(int pos) override {
@@ -274,10 +380,12 @@ private:
     GdnScratch gsc_;
     AttnScratch asc_;
     AttnDecodeDev dec_;
+    AttnWinDev win_;
     std::vector<G> gdn_;
     std::vector<A> attn_;
     std::vector<int> pos_;
-    int pending_n_[64] = {};
+    int pending_n_[160] = {};
+    int pass_ = 0, T_ = 1, nl_ = 40;
     int maxn_ = 0, max_ctx_ = 0, D_ = 0;
     bool verify_mode_ = false, global_ = false;
     cudaStream_t own_ = nullptr;   // the native Flash-Next kernels refuse the legacy default stream: warm-up and rollback use this one
