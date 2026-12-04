@@ -478,8 +478,9 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
             require(count > 0 && count <= cache.max_extra_slots, "decode did not borrow slots");
             seen[c].resize(count);
             download(seen[c].data(), cache.owner + cache.n_slots, count * sizeof(int));
-            require(std::any_of(seen[c].begin(), seen[c].end(), [](int owner) { return owner >= 0; }),
-                    "decode left every borrowed slot unused");
+            const auto occupied = std::count_if(seen[c].begin(), seen[c].end(), [](int owner) { return owner >= 0; });
+            require(occupied > 0, "decode left every borrowed slot unused");
+            std::printf("reclaim: card %d occupied borrowed slots %zu/%d\n", c, (size_t) occupied, count);
         }
         e.prefill({toks.begin() + resume, toks.begin() + resume + second});
         for (int c = 0; c < fnx::NCARD; ++c) {
@@ -489,6 +490,7 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
             int count = -1;
             download(&count, cache.extra_count, sizeof(count));
             require(count == 0, "second prefill left borrowed slots published");
+            int restored = 0;
             for (int owner : seen[c]) {
                 if (owner < 0) continue;
                 int slot = 0;
@@ -499,7 +501,9 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
                 download(&dn, cache.ep_dn + owner, sizeof(dn));
                 require(slot == -1 && gu == card.ec_host_gu[owner] && dn == card.ec_host_dn[owner],
                         "an evicted expert still uses its borrowed address");
+                ++restored;
             }
+            std::printf("reclaim: card %d owner addresses restored %d\n", c, restored);
         }
         e.verify({toks[resume + second]});
         e.commit(1);
