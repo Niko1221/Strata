@@ -378,6 +378,10 @@ def header_text(s: dict, label: str, source: str) -> str:
          ("hc", "hc"), ("hc_lr", "hc_lr"), ("n_expert", "n_expert"), ("n_expert_used", "n_expert_used"), ("n_ff", "n_ff")]
     for k, c in m:
         lines.append(f"    g.{c} = {s[k]};")
+    if s.get("n_mtp", 0):
+        # in-file MTP (Qwen4-35B-A3B): the trunk is block_count - nextn_predict_layers; the nextn block is
+        # packed as the drafter, and read_geometry sets n_mtp_layers from the same key, so the guard agrees
+        lines.append(f"    g.n_mtp_layers = {s['n_mtp']};")
     lines += ["    g.n_ff_shexp = g.n_ff;",
               "    g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_state_size * g.ssm_v_heads;",
               "    g.ssm_value_dim = g.ssm_state_size * g.ssm_v_heads;", "    return g;", "}();", "", "}  // namespace strata::core", ""]
@@ -391,7 +395,8 @@ def shape_from_gguf(path: str) -> dict:
     p = "qwen4exp."
     gi = lambda k, d=None: int(md[p + k]) if (p + k) in md else d
     s = dict(FLASH)
-    s.update(n_embd=gi("embedding_length"), n_layers=gi("block_count"), n_head=gi("attention.head_count"),
+    nextn = gi("nextn_predict_layers", 0) or 0   # in-file MTP (Qwen4-35B-A3B): block_count counts it too
+    s.update(n_embd=gi("embedding_length"), n_layers=gi("block_count") - nextn, n_head=gi("attention.head_count"),
              n_head_kv=gi("attention.head_count_kv"), head_dim=gi("attention.key_length", 256), n_rot=gi("rope.dimension_count", 64),
              ssm_state=gi("ssm.state_size", 128), ssm_k_heads=gi("ssm.group_count", 16), ssm_v_heads=gi("ssm.time_step_rank", 48),
              ssm_d_conv=gi("ssm.conv_kernel", 4), idx_q_heads=gi("attention.indexer.head_count", 4),
@@ -406,6 +411,7 @@ def shape_from_gguf(path: str) -> dict:
             s["idx_block"] = nz[0]
     s["conv_ch"] = 2 * s["ssm_state"] * s["ssm_k_heads"] + s["ssm_state"] * s["ssm_v_heads"]
     s["value_dim"] = s["ssm_state"] * s["ssm_v_heads"]
+    s["n_mtp"] = nextn
     return s
 
 

@@ -908,6 +908,21 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;
 
+    // In-file MTP (Qwen4-35B-A3B): block_count counts the nextn block too; the trunk is what the kernels run.
+    // Flash-Next files carry no nextn_predict_layers key: n_layers stays block_count and n_mtp_layers stays
+    // the compiled value (0), byte-identical to before.
+    if (const MetaValue* v = f.get(p + "nextn_predict_layers")) {
+        if (!v->is_num() || v->type == MetaType::F32 || v->type == MetaType::F64 || v->type == MetaType::BOOL)
+            return p + "nextn_predict_layers is not an integer";
+        const int64_t nextn = (int64_t) v->u;
+        if (nextn >= g.n_layers)
+            return p + "nextn_predict_layers is not smaller than " + p + "block_count";
+        if (nextn > 0) {
+            g.n_mtp_layers = nextn;
+            g.n_layers -= nextn;
+        }
+    }
+
     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
     if (!read_int("attention.value_length", value_length, false) ||
         !read_int("expert_shared_feed_forward_length", ff_shexp, false))
@@ -945,14 +960,15 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
     // block) exactly on the full-attention layers.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
-            return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
-                   " layers";
+        const int64_t n_blocks = g.n_layers + g.n_mtp_layers;   // the nextn block has an entry too (Qwen4-35B-A3B)
+        if (v->type != MetaType::ARRAY || v->count != (uint64_t) n_blocks || v->items.size() != v->count)
+            return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(n_blocks) +
+                   " blocks";
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's
         // Qwen3.8-Flash-Next-Uncensored GGUFs carry 48 zeros; 0.1.43 never read the key): it is treated as absent
         // and the compiled pooling block is used.  A list with any non-zero entry is checked in full below.
         bool given = false;
-        for (int64_t l = 0; l < g.n_layers && !given; ++l) given = v->items[(size_t) l].u != 0;
+        for (int64_t l = 0; l < n_blocks && !given; ++l) given = v->items[(size_t) l].u != 0;
         if (!given) {
             static bool said = false;   // the guard runs several times in one process: one line
             if (!said) {
@@ -964,12 +980,15 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
             return {};
         }
         int64_t block = 0;
-        for (int64_t l = 0; l < g.n_layers; ++l) {
+        for (int64_t l = 0; l < n_blocks; ++l) {
             const int64_t r = (int64_t) v->items[(size_t) l].u;
-            if ((r != 0) != core::is_qsa_layer(g, l) || r < 0 || (block && r && r != block))
+            const bool want_qsa = l < g.n_layers ? core::is_qsa_layer(g, l) : true;   // the nextn block is full attention
+            if ((r != 0) != want_qsa || r < 0 || (block && r && r != block))
                 return p + "attention.compress_ratios[" + std::to_string(l) + "] = " + std::to_string(r) +
-                       ", but full_attention_interval = " + std::to_string(g.qsa_interval) + " makes layer " +
-                       std::to_string(l) + (core::is_qsa_layer(g, l) ? " full attention" : " linear attention") +
+                       (l < g.n_layers
+                            ? ", but full_attention_interval = " + std::to_string(g.qsa_interval) + " makes layer " +
+                                  std::to_string(l) + (want_qsa ? " full attention" : " linear attention")
+                            : ", but the nextn block is full attention") +
                        (block && r ? " (and the other full-attention layers pool " + std::to_string(block) + ")" : "");
             if (r) block = r;
         }

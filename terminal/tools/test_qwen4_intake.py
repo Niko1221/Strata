@@ -340,11 +340,11 @@ class SyntheticSets(unittest.TestCase):
         self.assertTrue(any("Q2_K" in b for b in v["blockers"]), v["blockers"])
 
     def test_an_unknown_pre_tokenizer_is_case_c(self):
-        r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "pre", lambda fs: fs[0]["metadata"].__setitem__("tokenizer.ggml.pre", "qwen4")),
+        r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "pre", lambda fs: fs[0]["metadata"].__setitem__("tokenizer.ggml.pre", "qwen42")),
                     build_tokenizer=True)
         v = r["verdict"]
         self.assertEqual(v["case"], "C")
-        self.assertTrue(any("'qwen4'" in b and "pre" in b for b in v["blockers"]), v["blockers"])
+        self.assertTrue(any("'qwen42'" in b and "pre" in b for b in v["blockers"]), v["blockers"])
 
     def test_known_layers_under_a_new_architecture_name_are_case_b(self):
         def rename(files):
@@ -497,7 +497,23 @@ class TablesMatchTheSources(unittest.TestCase):
                 py |= {n for n, _ in Q.layer_tensors(g, l)}
             py |= {n for n, _ in Q.global_tensors(g)}
         py |= {n for n, _ in Q.layer_tensors(Q.Geometry(n_mtp_layers=1), 48)}      # the MTP kind on the hyper-connection side
+        gf = Q.Geometry(n_layers=40, n_mtp_layers=1, n_embd=2048, n_head=16, ssm_v_heads=32, ssm_value_dim=4096,
+                        ssm_conv_channels=8192, hc_lr=256, n_expert=256, n_expert_used=8, n_ff=512, n_ff_shexp=512)
+        for l in range(gf.n_layers + gf.n_mtp_layers):                             # the fused (Qwen4-35B-A3B) form
+            py |= {n for n, _ in Q.layer_tensors(gf, l, fused=True)}
         self.assertEqual(py, cpp)
+
+    def test_fused_layout_accepted(self):
+        g = Q.Geometry(n_layers=40, n_mtp_layers=1, n_embd=2048, n_head=16, ssm_v_heads=32, ssm_value_dim=4096,
+                       ssm_conv_channels=8192, hc_lr=256, n_expert=256, n_expert_used=8, n_ff=512, n_ff_shexp=512)
+        names = {}
+        for l in range(g.n_layers + g.n_mtp_layers):
+            for n, s in Q.layer_tensors(g, l, fused=True):
+                names["blk.%d.%s" % (l, n)] = s
+        for n, s in Q.global_tensors(g):
+            names[n] = s
+        r = Q.check_layout(names, g, complete=False)
+        self.assertTrue(r["ok"], r)
 
     def test_family_names_and_runs(self):
         text = _read("include/strata/artifact/model_family.hpp")

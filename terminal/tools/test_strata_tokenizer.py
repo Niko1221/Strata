@@ -344,6 +344,37 @@ class PieceCache(unittest.TestCase):
         self.assertLessEqual(len(t._piece_ids), 5)
 
 
+class Qwen4IgnoreMerges(unittest.TestCase):
+    """pre 'qwen4' (Qwen4-35B-A3B): the qwen35 split, but a whole byte-mapped piece that is a vocabulary entry
+    is emitted as one token before BPE runs (llama.cpp llama-vocab.cpp tokenize_st, get_ignore_merges)."""
+
+    def test_kind_and_unknown_still_refused(self):
+        self.assertEqual(ST.pre_tokenizer_kind("qwen4"), "qwen4")
+        self.assertEqual(ST.pre_tokenizer_kind("qwen35"), "qwen35")
+        self.assertIsNone(ST.pre_tokenizer_kind("qwen42"))
+        with self.assertRaises(ST.UnknownPreTokenizer):
+            ST.Tokenizer(["a"], [], pre="qwen42")
+
+    def test_whole_piece_wins_over_bpe(self):
+        # 'ab' is a vocabulary entry the merge list would never build: qwen4 emits it whole, qwen35 splits it
+        tokens, merges = ["a", "b", "ab"], []
+        self.assertEqual(ST.Tokenizer(tokens, merges, pre="qwen4").encode("ab"), [2])
+        self.assertEqual(ST.Tokenizer(tokens, merges, pre="qwen35").encode("ab"), [0, 1])
+
+    def test_shortcut_precedes_merges_and_falls_back_to_bpe(self):
+        tokens, merges = ["a", "b", "ab"], ["a b"]
+        t = ST.Tokenizer(tokens, merges, pre="qwen4")
+        self.assertEqual(t.encode("ab"), [2])          # whole entry, even though a merge could build it
+        self.assertEqual(t.encode("ba"), [1, 0])       # not an entry: ordinary BPE (no merge applies)
+        self.assertEqual(t.encode("ab"), [2])          # warm piece cache gives the same ids
+
+    def test_roundtrip_mixed_probe(self):
+        tokens = ["a", "b", "c", "ab", "abc", ST.BYTE_TO_UNICODE[32], "x", "y"]
+        t = ST.Tokenizer(tokens, ["a b", "ab c"], pre="qwen4")
+        probe = "abc ab ba x y"
+        self.assertEqual(t.decode(t.encode(probe)), probe)
+
+
 class ByteCache(unittest.TestCase):
     def test_decode_before_encode_cold_and_warm(self):
         t = toy()
@@ -419,7 +450,7 @@ class PreTokenizerType(unittest.TestCase):
         self.assertEqual(q2, ["a", "\u0301-"])
 
     def test_unknown_types_are_refused_with_the_name(self):
-        for p in ("qwen3", "qwen4", "default", "gpt2", "llama-bpe", "joyai-llm", "Qwen35", " qwen35"):
+        for p in ("qwen3", "qwen42", "default", "gpt2", "llama-bpe", "joyai-llm", "Qwen35", " qwen35"):
             with self.subTest(p):
                 self.assertIsNone(ST.pre_tokenizer_kind(p))
                 with self.assertRaises(ST.UnknownPreTokenizer) as cm:
@@ -434,7 +465,7 @@ class PreTokenizerType(unittest.TestCase):
         from gguf_writer import GGUFWriter
         w = GGUFWriter()
         w.add("tokenizer.ggml.model", "gpt2")
-        w.add("tokenizer.ggml.pre", "qwen4")
+        w.add("tokenizer.ggml.pre", "qwen42")
         w.add("tokenizer.ggml.tokens", ["a", "b"], "array:string")
         w.add("tokenizer.ggml.merges", ["a b"], "array:string")
         with tempfile.TemporaryDirectory() as d:

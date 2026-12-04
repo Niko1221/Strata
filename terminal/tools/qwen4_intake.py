@@ -174,6 +174,16 @@ def geometry_qwen4(md: dict, arch: str, ntokens: int | None) -> tuple[Geometry, 
     g, problems, p = Geometry(), [], arch + "."
     for key, field, required in QWEN4_KEYS:
         setattr(g, field, _int_key(md, p + key, required, getattr(g, field), problems))
+    # in-file MTP (Qwen4-35B-A3B): block_count counts the nextn block too; absent key = Flash-Next, unchanged
+    nextn = md.get(p + "nextn_predict_layers")
+    if nextn is not None:
+        if not isinstance(nextn, int) or isinstance(nextn, bool):
+            problems.append(p + "nextn_predict_layers is not an integer")
+        elif nextn >= g.n_layers:
+            problems.append(p + "nextn_predict_layers is not smaller than " + p + "block_count")
+        elif nextn > 0:
+            g.n_mtp_layers = nextn
+            g.n_layers -= nextn
     vlen = _int_key(md, p + "attention.value_length", False, g.head_dim, problems)
     shexp = _int_key(md, p + "expert_shared_feed_forward_length", False, g.n_ff, problems)
     if problems:
@@ -206,14 +216,18 @@ def geometry_qwen4(md: dict, arch: str, ntokens: int | None) -> tuple[Geometry, 
         problems.append("%srope.dimension_count = %d is not an even slice of the head widths" % (p, g.n_rot))
     ratios = md.get(p + "attention.compress_ratios")
     if ratios is not None:
-        if not isinstance(ratios, list) or len(ratios) != g.n_layers:
-            problems.append("%sattention.compress_ratios must list one entry for each of the %d layers" % (p, g.n_layers))
+        n_blocks = g.n_layers + g.n_mtp_layers   # the nextn block has an entry too (Qwen4-35B-A3B)
+        if not isinstance(ratios, list) or len(ratios) != n_blocks:
+            problems.append("%sattention.compress_ratios must list one entry for each of the %d blocks" % (p, n_blocks))
         elif any(ratios):                       # an all-zero list is a converter's placeholder (#2396): treated as absent
             block = 0
             for l, r in enumerate(ratios):
-                if (r != 0) != g.is_qsa(l) or r < 0 or (block and r and r != block):
-                    problems.append("%sattention.compress_ratios[%d] = %d, but full_attention_interval = %d makes layer %d %s"
-                                    % (p, l, r, g.qsa_interval, l, "full attention" if g.is_qsa(l) else "linear attention"))
+                want_qsa = g.is_qsa(l) if l < g.n_layers else True   # the nextn block is full attention
+                if (r != 0) != want_qsa or r < 0 or (block and r and r != block):
+                    problems.append("%sattention.compress_ratios[%d] = %d, but %s" % (p, l, r,
+                        ("full_attention_interval = %d makes layer %d %s"
+                         % (g.qsa_interval, l, "full attention" if want_qsa else "linear attention"))
+                        if l < g.n_layers else "the nextn block is full attention"))
                     break
                 if r:
                     block = r
@@ -298,7 +312,7 @@ def qwen35_limit_violations(g: Geometry, arch: str) -> list[dict]:
 # include/strata/core/family_layout.hpp layer_tensors() / global_tensors(); shapes are GGUF order (dim 0 contiguous).
 
 
-def layer_tensors(g: Geometry, layer: int) -> list[tuple[str, list[int]]]:
+def layer_tensors(g: Geometry, layer: int, fused: bool = False) -> list[tuple[str, list[int]]]:
     kind = g.kind(layer)
     N, NE, FF, FS = g.n_embd, g.n_expert, g.n_ff, g.n_ff_shexp
     t = [("ffn_gate_inp.weight", [N, NE]), ("ffn_gate_inp_shexp.weight", [N]), ("ffn_gate_shexp.weight", [N, FS]),
@@ -306,26 +320,46 @@ def layer_tensors(g: Geometry, layer: int) -> list[tuple[str, list[int]]]:
          ("ffn_up_exps.weight", [N, FF, NE]), ("ffn_down_exps.weight", [FF, N, NE])]
     if g.has_hc:
         H = g.hc_dim
-        t += [("hc_attn_down.weight", [H, g.hc_lr]), ("hc_attn_up.weight", [g.hc_lr, H]), ("hc_attn_inject.weight", [H, g.hc]),
-              ("hc_attn_norm.weight", [H]), ("hc_ffn_down.weight", [H, g.hc_lr]), ("hc_ffn_up.weight", [g.hc_lr, H]),
-              ("hc_ffn_inject.weight", [H, g.hc]), ("hc_ffn_norm.weight", [H])]
+        if fused:
+            # [down | inject] in one weight, down first (llama.cpp qwen4exp build_hc_mix: n_lo = ne[1] - hc)
+            t += [("hc_attn_down_inject.weight", [H, g.hc_lr + g.hc]), ("hc_attn_up.weight", [g.hc_lr, H]),
+                  ("hc_attn_norm.weight", [H]), ("hc_ffn_down_inject.weight", [H, g.hc_lr + g.hc]),
+                  ("hc_ffn_up.weight", [g.hc_lr, H]), ("hc_ffn_norm.weight", [H])]
+        else:
+            t += [("hc_attn_down.weight", [H, g.hc_lr]), ("hc_attn_up.weight", [g.hc_lr, H]), ("hc_attn_inject.weight", [H, g.hc]),
+                  ("hc_attn_norm.weight", [H]), ("hc_ffn_down.weight", [H, g.hc_lr]), ("hc_ffn_up.weight", [g.hc_lr, H]),
+                  ("hc_ffn_inject.weight", [H, g.hc]), ("hc_ffn_norm.weight", [H])]
     else:
         t += [("attn_norm.weight", [N]), ("post_attention_norm.weight", [N])]
     if kind == "gdn":
-        t += [("attn_qkv.weight", [N, g.ssm_conv_channels]), ("attn_gate.weight", [N, g.ssm_value_dim]),
-              ("ssm_out.weight", [g.ssm_value_dim, N]), ("ssm_conv1d.weight", [g.ssm_d_conv, g.ssm_conv_channels]),
-              ("ssm_alpha.weight", [N, g.ssm_v_heads]), ("ssm_beta.weight", [N, g.ssm_v_heads]), ("ssm_a", [g.ssm_v_heads]),
-              ("ssm_dt.bias", [g.ssm_v_heads]), ("ssm_norm.weight", [g.ssm_state_size])]
+        if fused:
+            # [qkv | gate] and [beta | alpha], each part's width as in the separate form
+            t += [("attn_qkv_gate.weight", [N, g.ssm_conv_channels + g.ssm_value_dim]),
+                  ("ssm_out.weight", [g.ssm_value_dim, N]), ("ssm_conv1d.weight", [g.ssm_d_conv, g.ssm_conv_channels]),
+                  ("ssm_beta_alpha.weight", [N, 2 * g.ssm_v_heads]), ("ssm_a", [g.ssm_v_heads]),
+                  ("ssm_dt.bias", [g.ssm_v_heads]), ("ssm_norm.weight", [g.ssm_state_size])]
+        else:
+            t += [("attn_qkv.weight", [N, g.ssm_conv_channels]), ("attn_gate.weight", [N, g.ssm_value_dim]),
+                  ("ssm_out.weight", [g.ssm_value_dim, N]), ("ssm_conv1d.weight", [g.ssm_d_conv, g.ssm_conv_channels]),
+                  ("ssm_alpha.weight", [N, g.ssm_v_heads]), ("ssm_beta.weight", [N, g.ssm_v_heads]), ("ssm_a", [g.ssm_v_heads]),
+                  ("ssm_dt.bias", [g.ssm_v_heads]), ("ssm_norm.weight", [g.ssm_state_size])]
     else:
         t += [("attn_q.weight", [N, 2 * g.n_head * g.head_dim]), ("attn_k.weight", [N, g.n_head_kv * g.head_dim]),
               ("attn_v.weight", [N, g.n_head_kv * g.head_dim]), ("attn_output.weight", [g.n_head * g.head_dim, N]),
               ("attn_q_norm.weight", [g.head_dim]), ("attn_k_norm.weight", [g.head_dim])]
-        if g.has_indexer and kind == "attention":
+        # the fused form's MTP block is a full QSA layer and carries the indexer too
+        if g.has_indexer and (kind == "attention" or (fused and kind == "mtp")):
             t += [("indexer.q_proj.weight", [N, g.idx_q_heads * g.idx_key_dim]), ("indexer.k_proj.weight", [N, g.idx_key_dim]),
                   ("indexer.q_norm.weight", [g.idx_key_dim]), ("indexer.k_norm.weight", [g.idx_key_dim])]
     if kind == "mtp":
-        t += [("nextn.eh_proj.weight", [2 * N, N]), ("nextn.enorm.weight", [N]), ("nextn.hnorm.weight", [N]),
-              ("nextn.shared_head_norm.weight", [N])]
+        t += [("nextn.eh_proj.weight", [2 * N, N]), ("nextn.enorm.weight", [N])]
+        if fused:
+            # Qwen4-35B-A3B: hnorm is the flat hyper-connection stream (n_embd x hc cells), and the draft head
+            # mixes it with its own hc_head down/up/norm (the output_hc_* shapes)
+            t += [("nextn.hnorm.weight", [g.hc_dim]), ("nextn.hc_head_norm.weight", [g.hc_dim]),
+                  ("nextn.hc_head_down.weight", [g.hc_dim, g.hc_lr]), ("nextn.hc_head_up.weight", [g.hc_lr, g.hc_dim])]
+        else:
+            t += [("nextn.hnorm.weight", [N]), ("nextn.shared_head_norm.weight", [N])]
     return t
 
 
@@ -345,9 +379,10 @@ QWEN4_UNLISTED = re.compile(r"^(per_layer_token_embd\.weight|blk\.\d+\.ple_(conv
 
 
 def check_layout(tensors: dict[str, list[int]], g: Geometry, complete: bool) -> dict:
+    fused = any(n.endswith(".attn_qkv_gate.weight") for n in tensors)   # Qwen4-35B-A3B merged weights
     wanted: dict[str, list[int]] = dict(global_tensors(g))
     for l in range(g.n_layers + g.n_mtp_layers):
-        for name, shape in layer_tensors(g, l):
+        for name, shape in layer_tensors(g, l, fused):
             wanted["blk.%d.%s" % (l, name)] = shape
     missing = sorted(n for n in wanted if n not in tensors)
     reshaped = [{"name": n, "got": tensors[n], "want": s} for n, s in wanted.items() if n in tensors and list(tensors[n]) != s]
@@ -574,7 +609,7 @@ def tokenizer_report(md: dict, build: bool, text_probe: bool = True) -> dict:
     if r["model"] != "gpt2":
         problems.append("tokenizer.ggml.model is %r; tools/strata_tokenizer.py builds the byte-level BPE ('gpt2') only" % (r["model"],))
     if r["pre_rule"] is None:
-        problems.append("tokenizer.ggml.pre is %r: no splitting rule for it in tools/strata_tokenizer.py (knows qwen35, deepseek*)" % (pre,))
+        problems.append("tokenizer.ggml.pre is %r: no splitting rule for it in tools/strata_tokenizer.py (knows qwen35, qwen4, deepseek*)" % (pre,))
     if not isinstance(merges, list):
         problems.append("the file carries no tokenizer.ggml.merges")
     r["problems"] = problems

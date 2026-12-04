@@ -4638,6 +4638,11 @@ class Service:
                 self.stop_ids = {int(eos)}
         import serve.frontend as _frontend
         _frontend.use_family(family)
+        # Qwen-table families: refine the client->template effort map from the words this model's template accepts
+        # (Qwen4-35B-A3B knows off/low/high/xhigh, not the Flash-Next low/medium/xhigh). The hy4/inkling2 dialects
+        # above handle their own effort words, so they are left alone.
+        if family not in ("hy4-flash", "hy4", "inkling2"):
+            _frontend.use_template_efforts(getattr(self.template, "efforts", ()))
 
     _force_text = None
 

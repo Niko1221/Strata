@@ -69,6 +69,20 @@ class ChatTemplate:
         self._is_ling32 = _toolformat.tool_format(self.source) == "ling32"        # Ling-3.2-Air (serve/ling32_dialect.py)
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
+        self.efforts = self._detect_efforts()
+
+    def _detect_efforts(self) -> tuple:
+        """The reasoning_effort words this template accepts, probed by rendering: Qwen4-35B-A3B knows
+        off/low/high/xhigh, Flash-Next low/medium/xhigh. The accepted set drives the client->template effort map
+        (use_template_efforts), so a client word is never sent that the template would reject."""
+        accepted = []
+        for word in ("off", "low", "medium", "high", "xhigh"):
+            try:
+                self.render([{"role": "user", "content": "strata_effort_probe"}], reasoning_effort=word)
+                accepted.append(word)
+            except Exception:                # noqa: BLE001 - a rejected word is the signal, never a start-up failure
+                pass
+        return tuple(accepted)
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
@@ -227,6 +241,32 @@ def use_family(family: str | None) -> None:
         EFFORT.update(inkling_dialect.EFFORT)
         return
     EFFORT.update(_EFFORT_QWEN)
+
+
+def use_template_efforts(efforts) -> None:
+    """Rebuild the client->template effort map from the words the model's template actually accepts
+    (ChatTemplate._detect_efforts). Qwen4-35B-A3B's template knows off/low/high/xhigh (no medium, a distinct high),
+    while Flash-Next's knows low/medium/xhigh (high means xhigh); the static Qwen table fits the latter, so without
+    this a Qwen4 client gets 'medium' rejected and 'high' silently turned into xhigh. Each client word maps to its
+    own template word when present, else the nearest accepted one. Empty detection keeps the family default.
+    The none/off entries stay (effort_kwargs renders them through the family's _OFF_KWARGS)."""
+    acc = set(efforts or ())
+    if not acc:
+        return
+    def pick(*prefs):
+        for p in prefs:
+            if p in acc:
+                return p
+        return None
+    table = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None}
+    for client, prefs in (("low", ("low",)), ("medium", ("medium", "high", "low")),
+                          ("high", ("high", "xhigh", "medium")), ("xhigh", ("xhigh", "high")),
+                          ("max", ("xhigh", "high")), ("maximum", ("xhigh", "high"))):
+        v = pick(*prefs)
+        if v is not None:
+            table[client] = v
+    EFFORT.clear()
+    EFFORT.update(table)
 
 
 def effort_kwargs(value) -> dict:

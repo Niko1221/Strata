@@ -60,8 +60,9 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     num("ssm.inner_size", g.ssm_value_dim);
     num("full_attention_interval", g.qsa_interval);
     g.head_dim = key_length;
+    num("nextn_predict_layers", g.n_mtp_layers);   // the in-file MTP block counts toward block_count (both families;
+                                                   // Qwen4-35B-A3B carries it under qwen4exp too, Flash-Next has no key)
     if (family == strata::ModelFamily::Qwen35Moe) {
-        num("nextn_predict_layers", g.n_mtp_layers);
         // #6522: Ollama/llama.cpp GGUFs may encode attention.head_count_kv (and head_count) as a per-layer array
         // (e.g. [0,0,0,2] x 10); resolve via the shared helper so we never fall back to entry 0 or defaults.
         std::string per_err = strata::read_qwen35moe_layer_int(meta, "qwen35moe.attention.head_count", block_count,
@@ -158,8 +159,11 @@ struct TensorWant {
     std::vector<int64_t> shape;
 };
 
-/// Every tensor of layer `layer` (kind from `layer_kind`), by family.
-inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t layer) {
+/// Every tensor of layer `layer` (kind from `layer_kind`), by family.  `fused` is the Qwen4-35B-A3B convention:
+/// [A|B] merged weights (attn_qkv_gate, ssm_beta_alpha, hc_*_down_inject) and an in-file MTP block whose draft
+/// head has its own hyper-connection mixer; the loader splits the merged weights into the separate buffers the
+/// kernels read.  The default (false) is the Flash-Next / Qwen3.6 form, unchanged.
+inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t layer, bool fused = false) {
     const LayerKind kind = layer_kind(g, layer);
     const int64_t N = g.n_embd, NE = g.n_expert, FF = g.n_ff, FS = g.n_ff_shexp;
     std::vector<TensorWant> t;
@@ -176,29 +180,50 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
     if (g.has_hyper_connections()) {
         // gated residual (Flash-Next): `gr_read` transposes, so the file's orientation is [hc_dim, hc_lr] / [hc_lr, hc_dim]
         const int64_t H = g.hc_dim();
-        add("hc_attn_down.weight", {H, g.hc_lr});
-        add("hc_attn_up.weight", {g.hc_lr, H});
-        add("hc_attn_inject.weight", {H, g.hc});
-        add("hc_attn_norm.weight", {H});
-        add("hc_ffn_down.weight", {H, g.hc_lr});
-        add("hc_ffn_up.weight", {g.hc_lr, H});
-        add("hc_ffn_inject.weight", {H, g.hc});
-        add("hc_ffn_norm.weight", {H});
+        if (fused) {
+            // [down | inject] in one weight, down first (llama.cpp qwen4exp build_hc_mix: n_lo = ne[1] - hc)
+            add("hc_attn_down_inject.weight", {H, g.hc_lr + g.hc});
+            add("hc_attn_up.weight", {g.hc_lr, H});
+            add("hc_attn_norm.weight", {H});
+            add("hc_ffn_down_inject.weight", {H, g.hc_lr + g.hc});
+            add("hc_ffn_up.weight", {g.hc_lr, H});
+            add("hc_ffn_norm.weight", {H});
+        } else {
+            add("hc_attn_down.weight", {H, g.hc_lr});
+            add("hc_attn_up.weight", {g.hc_lr, H});
+            add("hc_attn_inject.weight", {H, g.hc});
+            add("hc_attn_norm.weight", {H});
+            add("hc_ffn_down.weight", {H, g.hc_lr});
+            add("hc_ffn_up.weight", {g.hc_lr, H});
+            add("hc_ffn_inject.weight", {H, g.hc});
+            add("hc_ffn_norm.weight", {H});
+        }
     } else {
         // plain pre-norm residual (qwen35moe): x += mixer(rms(x)); x += moe(rms(x))
         add("attn_norm.weight", {N});
         add("post_attention_norm.weight", {N});
     }
     if (kind == LayerKind::Gdn) {
-        add("attn_qkv.weight", {N, g.ssm_conv_channels});
-        add("attn_gate.weight", {N, g.ssm_value_dim});
-        add("ssm_out.weight", {g.ssm_value_dim, N});
-        add("ssm_conv1d.weight", {g.ssm_d_conv, g.ssm_conv_channels});
-        add("ssm_alpha.weight", {N, g.ssm_v_heads});
-        add("ssm_beta.weight", {N, g.ssm_v_heads});
-        add("ssm_a", {g.ssm_v_heads});
-        add("ssm_dt.bias", {g.ssm_v_heads});
-        add("ssm_norm.weight", {g.ssm_state_size});
+        if (fused) {
+            // [qkv | gate] and [beta | alpha], each part's width as in the separate form
+            add("attn_qkv_gate.weight", {N, g.ssm_conv_channels + g.ssm_value_dim});
+            add("ssm_out.weight", {g.ssm_value_dim, N});
+            add("ssm_conv1d.weight", {g.ssm_d_conv, g.ssm_conv_channels});
+            add("ssm_beta_alpha.weight", {N, 2 * g.ssm_v_heads});
+            add("ssm_a", {g.ssm_v_heads});
+            add("ssm_dt.bias", {g.ssm_v_heads});
+            add("ssm_norm.weight", {g.ssm_state_size});
+        } else {
+            add("attn_qkv.weight", {N, g.ssm_conv_channels});
+            add("attn_gate.weight", {N, g.ssm_value_dim});
+            add("ssm_out.weight", {g.ssm_value_dim, N});
+            add("ssm_conv1d.weight", {g.ssm_d_conv, g.ssm_conv_channels});
+            add("ssm_alpha.weight", {N, g.ssm_v_heads});
+            add("ssm_beta.weight", {N, g.ssm_v_heads});
+            add("ssm_a", {g.ssm_v_heads});
+            add("ssm_dt.bias", {g.ssm_v_heads});
+            add("ssm_norm.weight", {g.ssm_state_size});
+        }
     } else {
         // attention (query + output gate in attn_q), also the MTP block's
         add("attn_q.weight", {N, 2 * g.n_head * g.head_dim});
@@ -207,7 +232,8 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
         add("attn_output.weight", {g.n_head * g.head_dim, N});
         add("attn_q_norm.weight", {g.head_dim});
         add("attn_k_norm.weight", {g.head_dim});
-        if (g.has_indexer() && kind == LayerKind::Attention) {
+        // the fused form's MTP block is a full QSA layer and carries the indexer too
+        if (g.has_indexer() && (kind == LayerKind::Attention || (fused && kind == LayerKind::Mtp))) {
             // `q_proj` is the QUERY count, `k_proj` the KEY width (round 194: they are different numbers)
             add("indexer.q_proj.weight", {N, g.idx_q_heads * g.idx_key_dim});
             add("indexer.k_proj.weight", {N, g.idx_key_dim});
@@ -219,8 +245,17 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
         // the GGUF-native MTP block: eh_proj over concat(enorm(embedding), hnorm(hidden))
         add("nextn.eh_proj.weight", {2 * N, N});
         add("nextn.enorm.weight", {N});
-        add("nextn.hnorm.weight", {N});
-        add("nextn.shared_head_norm.weight", {N});
+        if (fused) {
+            // Qwen4-35B-A3B: hnorm is the flat hyper-connection stream (n_embd x hc cells), and the draft head
+            // mixes it with its own hc_head down/up/norm (the output_hc_* shapes)
+            add("nextn.hnorm.weight", {g.hc_dim()});
+            add("nextn.hc_head_norm.weight", {g.hc_dim()});
+            add("nextn.hc_head_down.weight", {g.hc_dim(), g.hc_lr});
+            add("nextn.hc_head_up.weight", {g.hc_lr, g.hc_dim()});
+        } else {
+            add("nextn.hnorm.weight", {N});
+            add("nextn.shared_head_norm.weight", {N});
+        }
     }
     return t;
 }
@@ -275,8 +310,10 @@ inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g
     };
     for (const TensorWant& w : global_tensors(g))
         if (!check(w.name, w.shape)) return false;
+    size_t fs = 0;
+    const bool fused = m.find("blk.0.attn_qkv_gate.weight", &fs) != nullptr;   // Qwen4-35B-A3B merged weights
     for (int64_t l = 0; l < g.n_layers + g.n_mtp_layers; ++l)
-        for (const TensorWant& w : layer_tensors(g, l))
+        for (const TensorWant& w : layer_tensors(g, l, fused))
             if (!check("blk." + std::to_string(l) + "." + w.name, w.shape)) return false;
     if (layout_table_complete(g)) {
         for (size_t s = 0; s < m.size(); ++s)

@@ -94,6 +94,50 @@ FORM = {
 NATIVE_PLE_KEY = {"Q2_0", "Q8_0", "IQ3_XXS", "IQ4_XS"}
 KIND = {"BF16": "4", "F16": "5", "F32": "2"}
 
+# Qwen4-35B-A3B merged weights ([A|B] along the output dim ne1; llama.cpp qwen4exp create_merged). Each part becomes
+# its own index row in the engine's separate form; the widths come from the geometry. NativeDense serves the
+# quantized native parts as row-range views of the merged GGUF tensor; the pack parts are dequantized from their row
+# range. The order is the file's: [qkv|gate], [beta|alpha], [down|inject].
+FUSED = {
+    "attn_qkv_gate.weight": ("attn_qkv.weight", "attn_gate.weight"),
+    "ssm_beta_alpha.weight": ("ssm_beta.weight", "ssm_alpha.weight"),
+    "hc_attn_down_inject.weight": ("hc_attn_down.weight", "hc_attn_inject.weight"),
+    "hc_ffn_down_inject.weight": ("hc_ffn_down.weight", "hc_ffn_inject.weight"),
+}
+
+
+def trunk_layers(md: dict) -> int:
+    """block_count minus the in-file nextn (MTP) block: the trunk the engine runs. Flash-Next has no nextn key, so
+    this is block_count for it, byte-identical to before."""
+    p = "qwen4exp."
+    return int(md[p + "block_count"]) - int(md.get(p + "nextn_predict_layers", 0) or 0)
+
+
+def is_nextn(name: str, n_trunk: int) -> bool:
+    """A blk.<l>. tensor of the in-file MTP block (l >= the trunk count): packed as the drafter, not the trunk."""
+    return name.startswith("blk.") and int(name.split(".")[1]) >= n_trunk
+
+
+def fused_parts(name: str, shape, md: dict):
+    """[(part_name, ne0, ne1, row_start)] for a merged weight, or None for an ordinary tensor. The widths are the
+    geometry's, as the engine's separate-form layout (family_layout.hpp) reads them; the merged width must equal
+    their sum or the file is refused rather than split wrong."""
+    suf = re.sub(r"^blk\.\d+\.", "", name)
+    if suf not in FUSED or len(shape) != 2:
+        return None
+    p = "qwen4exp."
+    gi = lambda k, d: int(md.get(p + k, d))
+    state, kh, vh = gi("ssm.state_size", 128), gi("ssm.group_count", 16), gi("ssm.time_step_rank", 48)
+    conv_ch, value_dim = 2 * state * kh + state * vh, state * vh
+    hc, hc_lr = gi("hyper_connection.count", 4), gi("hyper_connection.low_rank", 320)
+    w0, w1 = {"attn_qkv_gate.weight": (conv_ch, value_dim), "ssm_beta_alpha.weight": (vh, vh),
+              "hc_attn_down_inject.weight": (hc_lr, hc), "hc_ffn_down_inject.weight": (hc_lr, hc)}[suf]
+    if w0 + w1 != int(shape[1]):
+        raise ValueError(f"{name}: merged width {shape[1]} != the geometry's {w0}+{w1}")
+    pre = name[:len(name) - len(suf)]
+    a, b = FUSED[suf]
+    return [(pre + a, int(shape[0]), w0, 0), (pre + b, int(shape[0]), w1, w0)]
+
 
 def form_of(name: str):
     return FORM.get(re.sub(r"^blk\.\d+\.", "", name))
@@ -279,21 +323,28 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
 def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
     reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
+    md = model.files[0].metadata
+    n_trunk = trunk_layers(md)
     todo, problems = [], []
     for name, (g, t, mm, p) in model.where.items():
-        if is_expert(t.name) or t.name in NOT_IN_PACK:
+        if is_expert(t.name) or t.name in NOT_IN_PACK or is_nextn(t.name, n_trunk):
             continue
         if len(t.shape) > 3:
             print("tensor %s has %d dimensions; the index holds three" % (t.name, len(t.shape)))
             return 1
-        # quantized: served from the GGUF unless the engine reads it from the pack (FORM), which takes
-        # --compat-bf16 to dequantize - except the native PLE key encodings
-        form = form_of(name)
-        native = t.type_name not in FLOAT and (form is None or (
-            name == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
-        if t.type_name not in FLOAT and not native and not compat_bf16:
-            problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
-        todo.append((name, g, t, mm, p, native))
+        # a merged weight (Qwen4-35B-A3B) becomes its separate parts; an ordinary tensor is one whole part
+        parts = fused_parts(name, t.shape, md)
+        whole = [(name, int(t.shape[0]), int(t.shape[1]) if len(t.shape) > 1 else 0, 0)]
+        for pname, ne0, ne1, rstart in (parts if parts is not None else whole):
+            is_part = parts is not None
+            # quantized: served from the GGUF unless the engine reads it from the pack (FORM), which takes
+            # --compat-bf16 to dequantize - except the native PLE key encodings
+            form = form_of(pname)
+            native = t.type_name not in FLOAT and (form is None or (
+                pname == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
+            if t.type_name not in FLOAT and not native and not compat_bf16:
+                problems.append(f"{pname} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
+            todo.append((pname, g, t, mm, p, native, rstart, ne1, is_part))
     # refused before anything is written: the previous pack stays as it was
     if problems:
         for m in problems[:8]:
@@ -305,17 +356,20 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     served = 0
     converted, records = [], []
     with open(out / "dense.bin.tmp", "wb") as fo:
-        for name, g, t, mm, p, native in todo:
+        for name, g, t, mm, p, native, rstart, rcount, is_part in todo:
             ne0 = int(t.shape[0])
-            ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
-            # Use zero for an absent third dimension, as for absent ne1.
-            ne2 = int(t.shape[2]) if len(t.shape) > 2 else 0
+            ne1 = rcount if is_part else (int(t.shape[1]) if len(t.shape) > 1 else 0)
+            # Use zero for an absent third dimension, as for absent ne1. A merged weight's parts are 2-D.
+            ne2 = 0 if is_part else (int(t.shape[2]) if len(t.shape) > 2 else 0)
             if native:
                 served += 1
-                rows.append([t.name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), str(ne2), "8", "0", "32"]
+                rows.append([name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), str(ne2), "8", "0", "32"]
                             + ["0"] * 7)
                 continue
             raw = tensor_bytes(mm, g, t)
+            if is_part:
+                rb = raw.nbytes // int(t.shape[1])
+                raw = raw[rstart * rb:(rstart + rcount) * rb]
             try:
                 got = convert(name, t.type_name, raw, compat_bf16)
             except ValueError as e:
@@ -332,7 +386,7 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
                 records.append(rec)
                 if "--compat-bf16" in rec["method"]:          # the rounding the flag allowed
                     converted.append({"name": name, "source_type": t.type_name, "bytes": len(data)})
-            rows.append([t.name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
+            rows.append([name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
                          str(ne2), "0", "0", "1"] + ["0"] * 7)
             fo.write(data)
             pad = (-len(data)) % ALIGN
@@ -452,6 +506,8 @@ def expert_layout(model: Model, src: pathlib.Path):
         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"
     # Enumerate routing blocks after the dense prefix.
     blocks = sorted({int(n.split(".")[1]) for n in exps})
+    # the in-file nextn (MTP) block's experts are the drafter's, not the trunk's (Qwen4-35B-A3B): exclude them
+    blocks = [b for b in blocks if b < trunk_layers(model.files[0].metadata)]
     block_base = blocks[0]
     # "layer" as ever, where every block routes experts (every model packed before hy4-flash); "block" where the dense prefix makes the two differ
     noun = "layer" if block_base == 0 else "block"
