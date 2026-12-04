@@ -220,7 +220,7 @@ GGUF_BUILD = "UD-Q4_K_XL"
 GGUF_TITLE = "UD-Q4_K_XL (Unsloth GGUF)"
 ALL_BUILDS = BUILDS + GGUF_BUILDS
 GGUF_REPO = "unsloth/Qwen4-35B-A3B-GGUF"                   # public Hugging Face, never re-hosted
-GGUF_REVISION = "85a51187d937d87d799be9a10fa30732ee31432c"   # pinned by Q4-GGUF (2026-12-04); URLs https://huggingface.co/<repo>/resolve/<revision>/<path>
+GGUF_REVISION = "85a51187d937d87d799be9a10fa30732ee31432c"   # pinned by Q4-GGUF (2026-12-04); setup.py builds the file addresses from the repo, this revision and the path
 #: role -> (local file name, bytes, sha256 = the HF LFS oid, checked after the download); verified on the real model by Q4-GGUF (36-probe golden top-1 0.97691, KL 0.015312 vs BF16)
 GGUF_FILES = {
     "shard1": ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 24_719_106_144, "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"),
