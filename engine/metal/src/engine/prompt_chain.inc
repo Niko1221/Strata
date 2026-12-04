@@ -98,6 +98,19 @@ bool Window::pc_setup(int C) {
             if (!std::getenv("STRATA_PROMPT_DN")) { b.dn3[1] = 32; b.dn3[2] = 32; b.dn3[3] = 4; }
         }
     }
+    // the .strata experts on the matrix units (q4m_mm.metal): the ragged-tile plan of v6, tiles gate/up 16,32,4 and down 32,32,4 (Q4M_PF_MM=0: the pair kernels;
+    // Q4M_PF_MS = the group size 2..4; Q4M_PF_GU / Q4M_PF_DN = TN,TK,SG)
+    if (sx_on_ && b.k4 && !(std::getenv("Q4M_PF_MM") && std::string(std::getenv("Q4M_PF_MM")) == "0")) {
+        b.sxmm = true; b.v3e = true; b.v6 = true;
+        b.sxhl = std::getenv("Q4M_PF_HL") && std::atoi(std::getenv("Q4M_PF_HL")) != 0;   // opt-in: hi/lo activations (two matmuls, +20 % of the expert time); its KL effect is within the +-3 % noise of the golden (Balanced +9.2 -> +8.1 %, Ultra +3.3 -> +6.4 %)
+        b.ms = std::getenv("Q4M_PF_MS") ? std::max(2, std::min(4, std::atoi(std::getenv("Q4M_PF_MS")))) : 4;
+        b.tm = 16; b.gu3[0] = b.dn3[0] = 16;
+        b.gu3[1] = 16; b.gu3[2] = 32; b.gu3[3] = 4;
+        b.dn3[1] = 32; b.dn3[2] = 32; b.dn3[3] = 4;
+        if (const char* e = std::getenv("Q4M_PF_GU")) std::sscanf(e, "%d,%d,%d", &b.gu3[1], &b.gu3[2], &b.gu3[3]);
+        if (const char* e = std::getenv("Q4M_PF_DN")) std::sscanf(e, "%d,%d,%d", &b.dn3[1], &b.dn3[2], &b.dn3[3]);
+        if (lmm_ < 0) lmm_ = cx_->compile({"sk_codes.metal", "q4m_moe.metal", "q4m_mm.metal"}, "");
+    }
     if (b.dn3[0] != b.tm) { std::fprintf(stderr, "strata metal: STRATA_PROMPT_GU/DN tile heights differ: using %d for both\n", b.tm); b.dn3[0] = b.tm; }
     b.maxrows = (int) MT * TOPK + nexp_ * b.tm;
     const int nblk_max = ((int) MT * TOPK + 1023) / 1024;
@@ -128,7 +141,8 @@ bool Window::pc_setup(int C) {
     b.bcnt = alloc(4 * (size_t) nblk_max * nexp_); b.boff = alloc(4 * (size_t) nblk_max * nexp_);
     b.eoff = alloc(4 * nexp_); b.tiles = alloc(8 * (size_t) (b.maxrows / b.tm + 1)); b.meta = alloc(64);
     b.stok = alloc(4 * (size_t) b.maxrows); b.sw = F32(b.maxrows); b.pos = alloc(4 * MT * TOPK);
-    b.XS = F16((size_t) b.maxrows * N); b.HS = F16((size_t) b.maxrows * NFF); b.YE = F32((size_t) b.maxrows * N);
+    b.XS = F16((size_t) b.maxrows * N * (b.sxhl ? 2 : 1)); b.HS = F16((size_t) b.maxrows * NFF * (b.sxhl ? 2 : 1)); b.YE = F32((size_t) b.maxrows * N);
+    if (b.sxmm) b.GU = F32((size_t) b.maxrows * NFF);
     b.yr = F32(MT * N); b.gsh = F32(MT * NFF); b.ush = F32(MT * NFF); b.hh = F16(MT * NFF); b.ys = F32(MT * N); b.sgv = F32(MT);
     b.WD = F16((size_t) (LR + HC) * HC * N); b.WU = F16((size_t) HC * N * LR);
     if (b.fused) {
@@ -450,6 +464,63 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             const uint32_t npair = (uint32_t) nT * TOPK;
             const int nn = N;
             D(P_(lsx_, "q4m_fwht128"), {mtl::Arg::B(b.mixed), mtl::Arg::B(sxp_xr_), mtl::Arg::V(nn)}, (uint32_t) ((N / 128 + 3) / 4), (uint32_t) nT, 128);
+            if (b.sxmm) {
+                // the matrix-unit chunk: moe_mm.metal's plan (ragged tiles of one expert), the FWHT'd rows gathered as fp16, S_K gate/up (q4m_mm_gu),
+                // the S_xd division + FWHT-128 of the activation (q4m_mm_act), S_K down (q4m_mm_dn), then mm_combine's weighted sum into yr
+                const int nent = nT * TOPK, nblk = (nent + 1023) / 1024;
+                PcMmPlanArgs pa{(uint32_t) nent, TOPK, (uint32_t) nexp_, (uint32_t) b.ms, (uint32_t) nblk,
+                                (uint32_t) moe_grid_x(NFF, b.gu3[1], b.gu3[3]), (uint32_t) moe_grid_x(N, b.dn3[1], b.dn3[3])};
+                const uint32_t nclr = (uint32_t) b.maxrows;
+                D(P_(b.lib, "mm_clear"), {mtl::Arg::B(b.stok), mtl::Arg::V(nclr)}, (b.maxrows + 255) / 256, 1, 256);
+                D(P_(b.lib, "mm_hist"), {mtl::Arg::B(b.ids), mtl::Arg::B(b.bcnt), mtl::Arg::V(pa)}, nblk, 1, 1024);
+                D(P_(b.lib, "mm_scan6"), {mtl::Arg::B(b.bcnt), mtl::Arg::B(b.boff), mtl::Arg::B(b.eoff), mtl::Arg::B(b.tiles), mtl::Arg::B(b.meta),
+                                          mtl::Arg::V(pa)}, 1, 1, nexp_);
+                D(P_(b.lib, "mm_place"), {mtl::Arg::B(b.ids), mtl::Arg::B(b.wts), mtl::Arg::B(b.boff), mtl::Arg::B(b.eoff), mtl::Arg::B(b.stok),
+                                          mtl::Arg::B(b.sw), mtl::Arg::B(b.pos), mtl::Arg::V(pa)}, nblk, 1, 1024);
+                struct QmArgs { int32_t layer_base, n_embd, n_ff, hl; } qa{l * nexp_, N, NFF, b.sxhl ? b.maxrows : 0};
+                const uint32_t ne = N;
+                {
+                    mtl::Dispatch g;
+                    g.p = P_(lmm_, "q4m_mm_gather");
+                    g.args = {mtl::Arg::B(sxp_xr_), mtl::Arg::B(b.stok), mtl::Arg::B(b.XS), mtl::Arg::V(qa)};
+                    g.tg[0] = 256;
+                    g.indirect = &b.meta;
+                    g.ind_off = 8 * 4;
+                    ds.push_back(g);
+                }
+                auto tl4 = [](const char* what, const int* t, int ms) { return std::string(what) + std::to_string(ms) + "_" + std::to_string(t[1]) + "_" + std::to_string(t[2]) + "_" + std::to_string(t[3]); };
+                {
+                    mtl::Dispatch gu;
+                    const std::string fn = tl4("q4m_mm_gu_", b.gu3, b.ms);
+                    gu.p = P_(lmm_, fn);
+                    gu.args = {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(b.XS), mtl::Arg::B(b.GU), mtl::Arg::B(b.tiles), mtl::Arg::V(qa)};
+                    gu.tg[0] = 32 * b.gu3[3];
+                    gu.indirect = &b.meta;
+                    gu.ind_off = 2 * 4;
+                    ds.push_back(gu);
+                }
+                {
+                    mtl::Dispatch ac;
+                    ac.p = P_(lmm_, "q4m_mm_act");
+                    ac.args = {mtl::Arg::B(b.GU), mtl::Arg::B(b.HS), mtl::Arg::V(qa)};
+                    ac.tg[0] = 32 * (NFF / 128);
+                    ac.indirect = &b.meta;
+                    ac.ind_off = 8 * 4;
+                    ds.push_back(ac);
+                }
+                {
+                    mtl::Dispatch dn;
+                    const std::string fn = tl4("q4m_mm_dn_", b.dn3, b.ms);
+                    dn.p = P_(lmm_, fn);
+                    dn.args = {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(b.HS), mtl::Arg::B(b.YE), mtl::Arg::B(b.tiles), mtl::Arg::V(qa)};
+                    dn.tg[0] = 32 * b.dn3[3];
+                    dn.indirect = &b.meta;
+                    dn.ind_off = 5 * 4;
+                    ds.push_back(dn);
+                }
+                const uint32_t ca[4] = {(uint32_t) nT, N, TOPK, 0};
+                D(P_(b.lib, "mm_combine"), {mtl::Arg::B(b.YE), mtl::Arg::B(b.pos), mtl::Arg::B(b.sw), mtl::Arg::B(b.yr), mtl::Arg::V(ca)}, (nT * N + 255) / 256, 1, 256);
+            } else {
             // the pairs grouped by expert: counts, offsets, order; then each expert's weights are decoded once for 8 pairs at a time
             D(P_(lsx_, "q4m_g_clear"), {mtl::Arg::B(sxp_g_)}, 4, 1, 256);
             D(P_(lsx_, "q4m_g_hist"), {mtl::Arg::B(b.ids), mtl::Arg::B(sxp_g_), mtl::Arg::V(sa)}, (npair + 255) / 256, 1, 256);
@@ -462,6 +533,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             D(P_(lsx_, "q4m_moe_dn_t"), {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(sxp_g_), mtl::Arg::B(sxp_act_), mtl::Arg::B(sxp_ye_), mtl::Arg::V(sa)},
               (uint32_t) ((N + 3) / 4), (uint32_t) nexp_, 128);
             D(P_(lsx_, "q4m_wsum"), {mtl::Arg::B(sxp_ye_), mtl::Arg::B(b.wts), mtl::Arg::B(b.yr), mtl::Arg::V(sa)}, (uint32_t) ((nT * N + 255) / 256), 1, 256);
+            }
         } else {
         const int nent = nT * TOPK, nblk = (nent + 1023) / 1024;
         // this layer's tiles and the grid x each one is dispatched over, computed together (src/moe_tiles.h)
