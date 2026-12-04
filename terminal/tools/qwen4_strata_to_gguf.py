@@ -85,7 +85,7 @@ def put_f32(name, a):
 
 def put_placeholder(name):
     global n_t
-    z = np.zeros((1, 1, 144), dtype=np.uint8)
+    z = np.zeros((256, 1, 144), dtype=np.uint8)   # ne = [256, 1, 256]: 256 whole Q4_K blocks of one row for 256 experts (iq_pack wants [*, *, 256]); a few KB
     keep.append(z)
     w.add_tensor(name, z, raw_dtype=gguf.GGMLQuantizationType.Q4_K)
     n_t += 1
