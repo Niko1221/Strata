@@ -8,7 +8,7 @@
 //                                       (int32 P, int32 K, ids[P,K], logits[P,K], lse[P]), DIR/<id>.R39.f32 (4 x 2048 streams after layer 39, last position)
 //                                       and DIR/<id>.gen.json ({"nan": bool})
 //   --info                              print the file's tiers / codes and exit
-// Options: --kv fp16|int8|fp8|k8v4 (fp16) --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
+// Options: --kv fp16|int8|fp8|k8v4|q4_0 (fp16) --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
 #include "strata/ling32/ling32_json.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
@@ -55,6 +55,12 @@ bool parse_args(int argc, char** argv, Opts& o) {
         if (a == "--model") o.model = next();
         else if (a == "--ple-gguf") o.ple = next();
         else if (a == "--ids") o.ids_csv = next();
+        else if (a == "--ids-file") {   // the same comma separated ids from a file (a 32K prompt does not fit one argument)
+            std::ifstream idf(next());
+            std::stringstream sb;
+            sb << idf.rdbuf();
+            o.ids_csv = sb.str();
+        }
         else if (a == "--gen") o.gen = std::atoi(next());
         else if (a == "--jobs") o.jobs = next();
         else if (a == "--out") o.out = next();
@@ -63,8 +69,8 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--device") o.device = std::atoi(next());
         else if (a == "--kv") {   // fp16 | int8 | fp8 | k8v4
             const std::string v = next();
-            if (v == "fp16") o.kv_format = 0; else if (v == "int8") o.kv_format = 1; else if (v == "fp8") o.kv_format = 2; else if (v == "k8v4") o.kv_format = 3;
-            else { std::fprintf(stderr, "--kv must be fp16, int8, fp8 or k8v4\n"); return false; }
+            if (v == "fp16") o.kv_format = 0; else if (v == "int8") o.kv_format = 1; else if (v == "fp8") o.kv_format = 2; else if (v == "k8v4") o.kv_format = 3; else if (v == "q4_0" || v == "q4") o.kv_format = 4;
+            else { std::fprintf(stderr, "--kv must be fp16, int8, fp8, k8v4 or q4_0\n"); return false; }
         }
         else if (a == "--top") o.top = std::atoi(next());
         else if (a == "--capture-dir") { o.capture_dir = next(); o.capture = true; }

@@ -52,13 +52,14 @@ struct AttnState {
     uint16_t* k_scale = nullptr;
     uint16_t* v_scale = nullptr;
     uint8_t* v_q4 = nullptr;
+    uint8_t* k_q4 = nullptr;           // q4_0: K and V both rotated q4_0 (k_q4, v_q4), queries rotated, output rotated back
 };
-enum AttnKvFormat : int { kKvFp16 = 0, kKvInt8 = 1, kKvFp8 = 2, kKvK8V4 = 3 };
+enum AttnKvFormat : int { kKvFp16 = 0, kKvInt8 = 1, kKvFp8 = 2, kKvK8V4 = 3, kKvQ4 = 4 };
 // the process-wide KV format of every attention layer (set once before attn_state_bytes / attn_state_assign; default fp16 = the code as it was).  fp8 also flips the
 // kernels' E4M3 switch.  Returns false for an unknown value.
 bool attn_set_kv_format(int fmt);
 int attn_kv_format();
-bool attn_parse_kv_format(const char* name, int& fmt);   // fp16 | int8 | fp8 | k8v4
+bool attn_parse_kv_format(const char* name, int& fmt);   // fp16 | int8 | fp8 | k8v4 | q4_0
 const char* attn_kv_format_name(int fmt);
 size_t attn_state_bytes(const AttnShape& s, int max_ctx);               // all of the above (16 B aligned parts)
 bool attn_state_assign(const AttnShape& s, int max_ctx, void* base, AttnState& out);   // carve; also fills the page table (needs a stream sync by the caller)
@@ -76,7 +77,7 @@ struct AttnScratch {
     int32_t* sel_ids = nullptr;        // [max_n][cap]
     float* attn = nullptr;             // [max_n][nh*hd]
     float* attn_scratch = nullptr;     // attn_batch x per-query split-K partials
-    float* v_rot = nullptr;            // [max_n][nkv*hd] the rotated V of --kv k8v4 (null otherwise)
+    float* v_rot = nullptr;            // [max_n][nkv*hd] the rotated V of --kv k8v4 / q4_0 (null otherwise)
     int max_n = 0, max_blocks = 0, cap = 0, sel_batch = 256, attn_batch = 32;
 };
 size_t attn_scratch_bytes(const AttnShape& s, int max_n, int max_ctx);
