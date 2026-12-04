@@ -1,0 +1,64 @@
+[strata] 2026-12-04 13:48:44 engine started: %LOCALAPPDATA%\Strata\components\shapes\q4_lite\engine\0.1.74-windows-x86_64-cuda-cuda13\strata.exe --serve --pack <data>\packs\qwen4-35b-a3b-ud-iq4_xs --native <data>\models\qwen4-35b-a3b\trunk40-UD-IQ4_XS.gguf --native-dense-gguf <data>\models\qwen4-35b-a3b\trunk40-UD-IQ4_XS.gguf --ple-gguf <data>\models\qwen4-35b-a3b\Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf --expert-profile <data>\models\qwen4-35b-a3b\expert-profile-40x256.bin --expert-cache auto --prefill 4096 --vram-reserve-mib 512 --kv int8 --max-context 131072 --kv-resident 32768 --mtp <data>\models\qwen4-35b-a3b\mtp-rt --spec 3 --spec-min-p 0.5
+strata generate: memory guard: limit 61.4 GiB (source: meminfo), current 24.0 GiB, reclaimable cache credited 0.0 GiB; available 37.4 GiB (MemAvailable 37.4 GiB), floor 2560 MiB
+strata generate: --ple-io ram chosen by the residency policy (the table is 10.7 GiB, the expert arena still to fill 16.2 GiB and 36.8 GiB of RAM is available; STRATA_PLE_AUTO_RAM=0 keeps the direct reads, --ple-io direct forces them)
+strata generate: PLE table locked in RAM (--ple-io ram chosen by the residency policy) in 7.2 s
+strata: pinned-memory headroom: holding 800 MiB for the buffers allocated after the expert arena (released after it: 640 MiB; kept until needed: 160 MiB; STRATA_PIN_RESERVE_MIB changes it)
+strata generate: expert arena read unbuffered (0 of 16 probe reads from the file cache; 7.5 GiB available, 18.6 GiB of files)
+strata: pinned-memory headroom: 640 MiB handed back after the expert arena
+strata generate: expert arena: cudaHostRegister PORTABLE ok; large pages refused for 17450401792 B (GetLargePageMinimum=2097152, VirtualAlloc error 1314); using 4 KB pages
+strata generate: expert cache auto: 25.89 GiB free, 512 MiB reserved (+7 MiB for the draft head, +192 MiB for what is allocated after the cache) -> 10240 slots
+strata generate: expert cache 10240 slots, 16.25 GiB of VRAM; policy is
+strata serve: Windows commit: 147.0 GiB left of a 253.4 GiB limit (RAM + page file)
+strata serve: PLE table lock given back: the lock left 7.0 GiB of RAM for the conversation cache, 7.0 GiB without it (the table stays cached; --conversation-cache-mib N and --ple-io ram are kept as asked)
+strata serve: conversation cache sized from the free RAM: 1792 MiB for up to 4 parked conversations, so an agent's next turn reuses its prompt (--conversation-cache-mib N sets it, 0 turns it off)
+strata serve: conversation cache: SSD tier in <data>\conversation-spill\83368-36fe57cd3e8c7b2f, up to 32768 MiB, 1 folder of ended engines removed
+strata serve: 9767 MiB of VRAM free with everything loaded
+strata serve: after the expert cache was written 9867 MiB were free; 100 MiB were taken since (priced: 7 MiB of draft head and buffers + 192 MiB for the rest), 93 MiB of it for the rest
+strata serve: conversation cache: parked 68 tokens in 7.6 ms; parked=1 bytes=133244904 evictions=0 snapshot_bytes=133244904 reused_kv_bytes=0
+strata serve: conversation cache: parked 271 tokens in 8.8 ms; parked=2 bytes=269117188 evictions=0 snapshot_bytes=135872284 reused_kv_bytes=0
+strata serve: conversation cache: parked 917 tokens in 12.8 ms; parked=3 bytes=413351248 evictions=0 snapshot_bytes=144234060 reused_kv_bytes=0
+strata serve: conversation cache: parked 1035 tokens in 11.6 ms; parked=4 bytes=559082160 evictions=0 snapshot_bytes=145730912 reused_kv_bytes=0
+strata serve: conversation cache: not spilling 68 tokens (evicted from RAM): reading them again (about 15 ms here) costs less than the SSD round trip of 127 MiB (about 266 ms)
+strata serve: conversation cache: parked 161 tokens in 16.2 ms; parked=4 bytes=560315496 evictions=1 snapshot_bytes=134478240 reused_kv_bytes=0
+strata serve: conversation cache: not spilling 271 tokens (evicted from RAM): reading them again (about 59 ms here) costs less than the SSD round trip of 129 MiB (about 272 ms)
+strata serve: conversation cache: parked 153 tokens in 8.2 ms; parked=4 bytes=558818220 evictions=2 snapshot_bytes=134375008 reused_kv_bytes=0
+strata serve: conversation cache: not spilling 917 tokens (evicted from RAM): reading them again (about 201 ms here) costs less than the SSD round trip of 137 MiB (about 288 ms)
+strata serve: conversation cache: parked 156 tokens in 8.2 ms; parked=4 bytes=548964312 evictions=3 snapshot_bytes=134380152 reused_kv_bytes=0
+strata serve: conversation cache: not spilling 1035 tokens (evicted from RAM): reading them again (about 227 ms here) costs less than the SSD round trip of 138 MiB (about 291 ms)
+strata serve: conversation cache: parked 161 tokens in 8.1 ms; parked=4 bytes=537711640 evictions=4 snapshot_bytes=134478240 reused_kv_bytes=0
+strata serve: conversation cache: not spilling 161 tokens (evicted from RAM): reading them again (about 35 ms here) costs less than the SSD round trip of 128 MiB (about 269 ms)
+strata serve: conversation cache: parked 153 tokens in 8.1 ms; parked=4 bytes=537608408 evictions=5 snapshot_bytes=134375008 reused_kv_bytes=0
+strata serve: conversation cache: not spilling 153 tokens (evicted from RAM): reading them again (about 34 ms here) costs less than the SSD round trip of 128 MiB (about 269 ms)
+strata serve: conversation cache: parked 156 tokens in 11.7 ms; parked=4 bytes=537613552 evictions=6 snapshot_bytes=134380152 reused_kv_bytes=0
+strata serve: conversation cache: not spilling 156 tokens (evicted from RAM): reading them again (about 34 ms here) costs less than the SSD round trip of 128 MiB (about 269 ms)
+strata serve: conversation cache: parked 161 tokens in 8.2 ms; parked=4 bytes=537711640 evictions=7 snapshot_bytes=134478240 reused_kv_bytes=0
+strata serve: conversation cache: not spilling 161 tokens (evicted from RAM): reading them again (about 35 ms here) costs less than the SSD round trip of 128 MiB (about 269 ms)
+strata serve: conversation cache: parked 153 tokens in 8.4 ms; parked=4 bytes=537608408 evictions=8 snapshot_bytes=134375008 reused_kv_bytes=0
+strata serve: conversation cache: not spilling 153 tokens (evicted from RAM): reading them again (about 34 ms here) costs less than the SSD round trip of 128 MiB (about 269 ms)
+strata serve: conversation cache: parked 156 tokens in 11.9 ms; parked=4 bytes=537613552 evictions=9 snapshot_bytes=134380152 reused_kv_bytes=0
+strata serve: conversation cache: not spilling 156 tokens (evicted from RAM): reading them again (about 25 ms here) costs less than the SSD round trip of 128 MiB (about 269 ms)
+strata serve: conversation cache: parked 4043 tokens in 24.0 ms; parked=4 bytes=587779480 evictions=10 snapshot_bytes=184546080 reused_kv_bytes=0
+strata serve: conversation cache: not spilling 161 tokens (evicted from RAM): reading them again (about 22 ms here) costs less than the SSD round trip of 128 MiB (about 269 ms)
+strata serve: conversation cache: parked 4043 tokens in 22.5 ms; parked=4 bytes=637847320 evictions=11 snapshot_bytes=184546080 reused_kv_bytes=0
+strata serve: conversation cache: not spilling 153 tokens (evicted from RAM): reading them again (about 19 ms here) costs less than the SSD round trip of 128 MiB (about 269 ms)
+strata serve: conversation cache: parked 4043 tokens in 22.3 ms; parked=4 bytes=688018392 evictions=12 snapshot_bytes=184546080 reused_kv_bytes=0
+strata serve: conversation cache: not spilling 156 tokens (evicted from RAM): reading them again (about 18 ms here) costs less than the SSD round trip of 128 MiB (about 269 ms)
+strata serve: conversation cache: parked 16081 tokens in 73.3 ms; parked=4 bytes=893548464 evictions=13 snapshot_bytes=339910224 reused_kv_bytes=0
+strata serve: conversation cache: not spilling 4043 tokens (evicted from RAM): reading them again (about 434 ms here) costs less than the SSD round trip of 175 MiB (about 369 ms)
+strata serve: conversation cache: parked 16081 tokens in 65.6 ms; parked=4 bytes=1048912608 evictions=14 snapshot_bytes=339910224 reused_kv_bytes=0
+strata serve: conversation cache: not spilling 4043 tokens (evicted from RAM): reading them again (about 417 ms here) costs less than the SSD round trip of 175 MiB (about 369 ms)
+strata serve: conversation cache: parked 16081 tokens in 64.3 ms; parked=4 bytes=1204276752 evictions=15 snapshot_bytes=339910224 reused_kv_bytes=0
+strata serve: conversation cache: spilled 4043 tokens to the SSD tier (evicted from RAM, written in the background) in 149.6 ms; on SSD 1, 175 MiB
+strata serve: conversation cache: parked 14977 tokens in 176.6 ms; parked=4 bytes=1676426776 evictions=16 snapshot_bytes=656696104 reused_kv_bytes=0
+strata serve: conversation cache: parked 15014 tokens in 197.7 ms; parked=3 bytes=1653767748 evictions=18 snapshot_bytes=657161420 reused_kv_bytes=0
+strata serve: conversation cache: spilled 16081 tokens to the SSD tier (evicted from RAM, written in the background) in 240.7 ms; on SSD 2, 500 MiB
+strata serve: conversation cache: spilled 16081 tokens to the SSD tier (evicted from RAM, written in the background) in 240.4 ms; on SSD 3, 824 MiB
+strata serve: conversation cache: parked 14982 tokens in 143.5 ms; parked=2 bytes=1313909196 evictions=20 snapshot_bytes=656747776 reused_kv_bytes=0
+strata serve: conversation cache: spilled 16081 tokens to the SSD tier (evicted from RAM, written in the background) in 215.7 ms; on SSD 4, 1148 MiB
+
+# free-RAM watchdog (outside the engine): samples every 30 s; free = Windows free physical RAM, ws/priv = the server tree
+13:48:42 start pid 65752 free 40.9 GB floor 6.0
+13:48:42 free 40.90 ws 0.01 priv 0.00
+13:49:12 free 7.38 ws 33.73 priv 45.43
+13:49:32 FLOOR free 5.74 < 6.0: killing tree
+ram_floor_run: floor fired, free 5.74 GB; peak ws 36.07 priv 47.79
