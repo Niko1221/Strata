@@ -77,14 +77,15 @@ struct Opts {
     int vram_cap_mib = 0;               // --vram-cap-mib N: tests: an emulated card of N MiB (a ballast holds the rest)
     int kv_init_cells = 8192;           // --kv-init-cells N: KV cells mapped at start with --elastic
     int ring_slots = 0;                 // --ring-slots N: slots of the SSD tier's pinned ring (default 1024)
-    long long ram_budget_mib = -1;      // --ram-budget-mib N: pinned RAM the expert tier may hold; the coldest experts beyond it are read from the model file (the SSD tier). -1 auto: physical RAM less 10 GiB; 0: no limit
+    std::string ple_io = "auto";         // --ple-io auto|direct|ram: the PLE (engram) table. auto: locked in RAM when it fits the RAM left after the experts, else read from the drive; direct: always the drive; ram: always RAM
+    long long ram_budget_mib = -1;      // --ram-budget-mib N: pinned RAM the expert tier may hold; the coldest experts beyond it are read from the model file (the SSD tier). -1 auto: physical RAM less --ram-reserve-mib (2 GiB); 0: no limit
 };
 
 // flags the app / Control pass that this build does not use yet: value = how many arguments follow (Q4-APP's table ENGINE_FILE_FLAGS and the generic server flags)
 int ignored_flag_arity(const std::string& a) {
     static const struct { const char* f; int n; } tab[] = {
         {"--vision", 1}, {"--loop", 1}, {"--loop-file", 1}, {"--loop-adapter", 1}, {"--loop-passes", 1}, {"--loop-coda", 1}, {"--loop-direct-t1", 0},
-        {"--spec-min-p", 1}, {"--conversation-cache-mib", 1}, {"--ple-io", 1}, {"--threads", 1}, {"--batch", 1},
+        {"--spec-min-p", 1}, {"--conversation-cache-mib", 1}, {"--threads", 1}, {"--batch", 1},
         {"--logits-rows", 1}, {"--kv-init", 1}, {"--tail-role-token", 1}, {"--session-save-reclaim", 0}, {"--no-mmap", 0}, {"--ple-ram", 0}};
     for (const auto& t : tab) if (a == t.f) return t.n;
     return -1;
@@ -104,6 +105,15 @@ std::vector<int> parse_ids(const std::string& s) {
         i = static_cast<size_t>(e - s.c_str());
     }
     return v;
+}
+
+// The RAM the engine may pin for experts and the PLE table: the physical RAM less what the system keeps.  The owner's rule (12-04) is RAM before the drive: the reserve is 2 GiB, or what the app asks for
+// with --ram-reserve-mib (20 % of the RAM when the user picks "leave room for my work"); 0 (no limit) only when the RAM is unknown.
+uint64_t g_ram_reserve_mib = 2048;
+uint64_t auto_ram_budget(uint64_t phys) {
+    if (phys == 0) return 0;
+    const uint64_t reserve = g_ram_reserve_mib << 20;
+    return phys > reserve + (1ull << 30) ? phys - reserve : (1ull << 30);
 }
 
 bool parse_args(int argc, char** argv, Opts& o) {
@@ -126,6 +136,8 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--vram-cap-mib") o.vram_cap_mib = std::atoi(next());
         else if (a == "--kv-init-cells") o.kv_init_cells = std::atoi(next());
         else if (a == "--ram-budget-mib") o.ram_budget_mib = std::atoll(next());
+        else if (a == "--ple-io") o.ple_io = next();
+        else if (a == "--ram-reserve-mib") g_ram_reserve_mib = static_cast<uint64_t>(std::max<long long>(0, std::atoll(next())));
         else if (a == "--ring-slots") o.ring_slots = std::atoi(next());
         else if (a == "--ids") o.ids_csv = next();
         else if (a == "--ids-file") o.ids_file = next();
@@ -292,8 +304,7 @@ int main(int argc, char** argv) {
         eopt.kv_reserve_bytes = kv_el.full_bytes_total() > kv_el.mapped_bytes() ? kv_el.full_bytes_total() - kv_el.mapped_bytes() : 0;
         if (o.ram_budget_mib >= 0) eopt.ram_budget_bytes = static_cast<uint64_t>(o.ram_budget_mib) << 20;
         else {   // auto: leave 10 GiB of the physical RAM to the system, the PLE table's reads and the rest; fewer than that and nothing is held back
-            const uint64_t phys = strata::platform::total_physical_memory();
-            eopt.ram_budget_bytes = phys > (14ull << 30) ? phys - (10ull << 30) : 0;
+            eopt.ram_budget_bytes = auto_ram_budget(strata::platform::total_physical_memory());
         }
         if (o.vram_budget_gb >= 0.0) eopt.vram_cap_bytes = static_cast<uint64_t>(o.vram_budget_gb * 1073741824.0);
         std::string how = "expert id order";
@@ -320,6 +331,33 @@ int main(int argc, char** argv) {
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
         if (!std::getenv("STRATA_Q4_NO_PACK") && model.experts_host == 0 && !model.build_packed_s8(reserve, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
         std::printf("%s, packed S8 copies %.2f GiB%s\n", model.report().c_str(), model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
+    }
+
+    // ---- the PLE (engram) table: RAM before the drive.  The experts took their share of the RAM budget first (they are read hundreds of times a token, the table 16 rows); when the table fits what is
+    // left it is locked in RAM, otherwise its rows are read from the drive (4 KiB direct reads with a row cache).
+    if (!o.ple.empty() && o.ple_io != "direct") {
+        const uint64_t phys = strata::platform::total_physical_memory();
+        const uint64_t cap = o.ram_budget_mib > 0 ? static_cast<uint64_t>(o.ram_budget_mib) << 20 : auto_ram_budget(phys);
+        const uint64_t pinned = el_mode == 1 ? el_experts.pinned_bytes() : model.expert_host_bytes;
+        const uint64_t room = cap > pinned ? cap - pinned : 0;
+        const uint64_t need = ple.table_bytes();
+        if (o.ple_io == "ram" || (cap > 0 && need + (1ull << 30) <= room)) {
+            strata::kernels::PleIoOptions rio;
+            rio.mode = strata::kernels::PleIo::Mmap;
+            rio.lock = true;
+            ple.close();
+            std::string perr;
+            if (ple.open(o.ple, perr, rio) && ple.locked()) {
+                std::printf("PLE table: locked in RAM (%.1f GiB; RAM budget %.1f GiB, experts pinned %.1f GiB): no PLE read touches the drive\n", need / 1073741824.0, cap / 1073741824.0, pinned / 1073741824.0);
+            } else {
+                std::fprintf(stderr, "PLE table: the lock in RAM failed (%s): reading rows from the drive\n", perr.c_str());
+                ple.close();
+                strata::kernels::PleIoOptions dio;
+                if (!ple.open(o.ple, err, dio)) { std::fprintf(stderr, "PLE open: %s\n", err.c_str()); return 1; }
+            }
+        } else {
+            std::printf("PLE table: stays on the drive (%.1f GiB needs more than the %.1f GiB of the RAM budget left after the experts)\n", need / 1073741824.0, room / 1073741824.0);
+        }
     }
 
     const int V = model.cfg.V;

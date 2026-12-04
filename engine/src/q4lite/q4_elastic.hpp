@@ -65,6 +65,7 @@ public:
     // ExpertStager: the experts of layer il selected by d_ridx that live on the drive are read into the pinned ring and the slab table points at them (synchronises s)
     bool stage(int il, int n_pairs, const int* d_ridx, cudaStream_t s, std::string& err) override;
     bool has_ssd() const;
+    uint64_t pinned_bytes() const;            // pinned RAM the tier holds: the host copy of the experts plus the ring of the SSD tier
 
     // chunks that are free on the card right now (not mapped under experts or KV) cannot exist here: the tier maps everything it can; this says how many
     // chunks the KV can still take: mapped expert chunks (all of them can leave)
