@@ -106,9 +106,9 @@ class Offered(unittest.TestCase):
             self.assertTrue(M.Strata(HERE.parent).qwen4_visible())
             self.assertEqual([s["base"] for s in qwen4_family.sources()], ["https://example.invalid/qwen4"])
 
-    def test_the_shipped_file_is_unreleased_and_names_the_private_hugging_face_repo(self):
+    def test_the_shipped_file_is_released_and_names_the_public_hugging_face_repo(self):
         data = json.loads(qwen4_family.SOURCES_FILE.read_text(encoding="utf-8"))
-        self.assertIs(data["released"], False)
+        self.assertIs(data["released"], True)                                # 0.2.26: the file in the repository is released
         self.assertEqual([s["base"] for s in data["sources"]], ["https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main"])
         self.assertNotIn("r2", json.dumps(data["sources"]).lower())      # R2 is internal only
 

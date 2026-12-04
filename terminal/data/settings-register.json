@@ -71290,7 +71290,7 @@
    "family": "qwen4-35b-a3b",
    "status": "opt-in",
    "default": "",
-   "note": "a base URL that holds the Qwen4-35B-A3B files (the model is not published; the shipped list is the private Hugging Face repo and counts only when `released` is true in data/qwen4-sources.json)",
+   "note": "a base URL that holds the Qwen4-35B-A3B files (a source set by hand comes first; the shipped list is the public Hugging Face repo, `released` is true in data/qwen4-sources.json since 0.2.26)",
    "where": {
     "terminal/strata_control/qwen4_family.py": "SOURCE_ENV = \"STRATA_QWEN4_SOURCE\""
    }

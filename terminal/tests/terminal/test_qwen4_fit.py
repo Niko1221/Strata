@@ -75,19 +75,24 @@ class Files(unittest.TestCase):
 
 
 class Sources(unittest.TestCase):
-    def test_the_shipped_list_is_the_private_hugging_face_repo_and_not_released(self):
+    def test_the_shipped_list_is_the_public_hugging_face_repo_and_released(self):
         data = json.loads(F.SOURCES_FILE.read_text(encoding="utf-8"))
-        self.assertIs(data["released"], False)
+        self.assertIs(data["released"], True)                                      # 0.2.26: the file in the repository is released
         self.assertEqual([s["base"] for s in data["sources"]], ["https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main"])
         for s in data["sources"]:                                                   # never the internal bucket
             self.assertTrue(s["base"].startswith("https://huggingface.co/"))
             self.assertNotIn("r2", s["base"].lower().replace("strata-engine", ""))
-        self.assertFalse(F.released())
+        self.assertTrue(F.released())
+        self.assertEqual([s["base"] for s in F.sources(env={}, cfg={})], [data["sources"][0]["base"]])      # so the shipped source is offered by default
 
     def test_unreleased_means_no_shipped_source_and_no_listing(self):
         with tempfile.TemporaryDirectory() as td:
-            self.assertEqual(F.sources(env={}, cfg={}), [])
-            self.assertFalse(F.offered(td, env={}, cfg={}))
+            p = Path(td) / "s.json"
+            p.write_text(json.dumps({"released": False, "sources": [{"kind": "http", "base": "https://example.invalid/m"}]}), encoding="utf-8")
+            self.assertFalse(F.released(p))
+            self.assertEqual(F.sources(env={}, cfg={}, shipped=p), [])
+            with mock.patch.object(F, "SOURCES_FILE", p):
+                self.assertFalse(F.offered(td, env={}, cfg={}))
 
     def test_released_true_uses_the_shipped_list(self):
         with tempfile.TemporaryDirectory() as td:
@@ -103,9 +108,13 @@ class Sources(unittest.TestCase):
         self.assertTrue(F.offered(None, env={F.SHOW_ENV: "1"}, cfg={}))
         self.assertTrue(F.offered(None, env={}, cfg={"qwen4_source": "https://example.invalid/y"}))
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(F.FILES, {"Qwen4-35B-A3B-Compact.strata": (3, "0" * 64)}):
-            self.assertFalse(F.offered(td, env={}, cfg={}))
-            (Path(td) / "Qwen4-35B-A3B-Compact.strata").write_bytes(b"abc")
-            self.assertTrue(F.offered(td, env={}, cfg={}))
+            unreleased = Path(td) / "s.json"                       # 0.2.26 ships released true: the unreleased case is pinned with a file of its own
+            unreleased.write_text(json.dumps({"released": False, "sources": [{"kind": "http", "base": "https://example.invalid/m"}]}), encoding="utf-8")
+            with mock.patch.object(F, "SOURCES_FILE", unreleased):
+                self.assertFalse(F.offered(td, env={}, cfg={}))
+                (Path(td) / "Qwen4-35B-A3B-Compact.strata").write_bytes(b"abc")
+                self.assertTrue(F.offered(td, env={}, cfg={}))
+            self.assertTrue(F.offered(td, env={}, cfg={}))         # released (the shipped file): offered with or without the file
 
 
 class Efforts(unittest.TestCase):

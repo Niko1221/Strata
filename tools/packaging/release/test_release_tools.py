@@ -359,6 +359,44 @@ class Bodies(unittest.TestCase):
             fill_body.fill(assets, "# Strata 9\n")
 
 
+class ArchiveReleaseSwitch(unittest.TestCase):
+    """plan `shipped_families`: every Control / Terminal / Mac app archive must carry data/<family>-sources.json with "released": true (what Control reads at run time)."""
+
+    def make(self, d, name, files):
+        path = Path(d) / name
+        if name.endswith(".zip"):
+            import zipfile
+            with zipfile.ZipFile(path, "w") as z:
+                for n, b in files.items():
+                    z.writestr(n, b)
+        else:
+            with tarfile.open(path, "w:gz") as t:
+                for n, b in files.items():
+                    ti = tarfile.TarInfo(n)
+                    ti.size = len(b)
+                    import io
+                    t.addfile(ti, io.BytesIO(b))
+        return path
+
+    def test_released_true_passes_false_or_missing_fails_in_tar_and_zip(self):
+        on, off = json.dumps({"released": True}).encode(), json.dumps({"released": False}).encode()
+        with tempfile.TemporaryDirectory() as d:
+            good = self.make(d, "strata-control-1.0.0-linux-x86_64.tar.gz", {"data/qwen4-sources.json": on, "data/ling32-sources.json": on, "strata.py": b"x"})
+            app = self.make(d, "Strata.app.tar.gz", {"Strata.app/Contents/Resources/control/data/qwen4-sources.json": on})
+            hidden = self.make(d, "strata-control-1.0.0-windows-x86_64.zip", {"data/qwen4-sources.json": off})
+            absent = self.make(d, "strata-terminal-1.0.0-darwin-arm64.tar.gz", {"t/data/other-sources.json": on})
+            garbage = self.make(d, "strata-control-1.0.0-macos-arm64.tar.gz", {"data/qwen4-sources.json": b"not json"})
+            self.assertEqual(cr.archive_release_problems(good, ["qwen4", "ling32"]), [])
+            self.assertEqual(cr.archive_release_problems(app, ["qwen4"]), [])
+            self.assertEqual(cr.archive_release_problems(good, []), [])                          # no shipped families: nothing to check
+            self.assertIn('"released": true', "\n".join(cr.archive_release_problems(hidden, ["qwen4"])))
+            self.assertIn("hidden in this build", "\n".join(cr.archive_release_problems(hidden, ["qwen4"])))
+            self.assertIn("no data/qwen4-sources.json inside", "\n".join(cr.archive_release_problems(absent, ["qwen4"])))
+            self.assertTrue(cr.archive_release_problems(garbage, ["qwen4"]))
+            self.assertIn("ling32", "\n".join(cr.archive_release_problems(app, ["qwen4", "ling32"])))     # a second family the archive does not carry
+            self.assertIn("cannot read", "\n".join(cr.archive_release_problems(Path(d) / "missing.tar.gz", ["qwen4"])))
+
+
 class MacChecks(unittest.TestCase):
     def tar(self, path, members):
         with tarfile.open(path, "w:gz") as t:
