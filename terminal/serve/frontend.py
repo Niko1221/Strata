@@ -68,6 +68,7 @@ class ChatTemplate:
         from serve import toolformat as _toolformat
         self._is_ling32 = _toolformat.tool_format(self.source) == "ling32"        # Ling-3.2-Air (serve/ling32_dialect.py)
         self.template = env.from_string(self.source)
+        self._is_qwen4, self._qwen4_strict_effort = self._detect_qwen4()
         self.caps = self._detect_caps()
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
@@ -88,8 +89,31 @@ class ChatTemplate:
         elif self._is_ling32:                                    # the template thinks when `enable_thinking` is missing: it is always passed
             from serve import ling32_dialect
             kwargs = ling32_dialect.template_kwargs(kwargs)
+        elif self._is_qwen4:
+            messages = _qwen4_prepare_messages(messages)
+            kwargs = _qwen4_template_kwargs(kwargs, strict_effort=self._qwen4_strict_effort)
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
+
+    def _detect_qwen4(self) -> tuple[bool, bool]:
+        """Detect Qwen4's compact `<think></think>` template and whether it rejects `reasoning_effort='medium'`."""
+        if self._is_hy4 or self._is_inkling2 or self._is_ling32:
+            return False, False
+        probe_msgs = [{"role": "user", "content": "x"}]
+        try:
+            probe = self.template.render(messages=probe_msgs, add_generation_prompt=True, enable_thinking=False)
+        except Exception:
+            return False, False
+        if "<|im_start|>assistant\n<think></think>" not in probe:
+            return False, False
+        strict = False
+        try:
+            self.template.render(messages=probe_msgs, add_generation_prompt=True, reasoning_effort="medium")
+        except TemplateRequestError:
+            strict = True
+        except Exception:
+            pass
+        return True, strict
 
     def _detect_caps(self) -> dict[str, bool]:
         """llama.cpp's capability names, checked at load time against this template and Strata's tool-call format.
@@ -264,9 +288,82 @@ def budget_effort(tokens) -> dict:
     return {"reasoning_effort": level}
 
 
+_QWEN4_EFFORT_MAP = {
+    "none": "off", "off": "off", "minimal": "off", "disabled": "off", "false": "off", "no_think": "off",
+    "low": "low", "min": "low",
+    "high": "high",
+    "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh",
+}
+
+
+def _qwen4_prepare_messages(messages: list[dict]) -> list[dict]:
+    """Coerce JSON-string `tool_calls[].function.arguments` into dicts without mutating the caller's list."""
+    out = []
+    for m in messages:
+        if not isinstance(m, dict) or not m.get("tool_calls"):
+            out.append(m)
+            continue
+        new_calls = []
+        changed = False
+        for tc in m["tool_calls"]:
+            if not isinstance(tc, dict):
+                new_calls.append(tc)
+                continue
+            fn = tc.get("function")
+            if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                changed = True
+                new_calls.append({**tc, "function": {**fn, "arguments": tool_arguments(fn["arguments"])}})
+            elif not isinstance(fn, dict) and isinstance(tc.get("arguments"), str):
+                changed = True
+                new_calls.append({**tc, "arguments": tool_arguments(tc["arguments"])})
+            else:
+                new_calls.append(tc)
+        out.append({**m, "tool_calls": new_calls} if changed else m)
+    return out
+
+
+def _qwen4_template_kwargs(kwargs: dict, *, strict_effort: bool = True) -> dict:
+    """Normalize `enable_thinking` and `reasoning_effort` for Qwen4's strict template checks."""
+    out = dict(kwargs)
+    if "thinking_mode" in out:
+        tm = out.pop("thinking_mode")
+        if out.get("reasoning_effort") in (None, ""):
+            out["reasoning_effort"] = tm
+    if out.get("enable_thinking") is False:
+        out["reasoning_effort"] = "off"
+        return out
+    if "reasoning_effort" not in out:
+        return out
+    effort = out["reasoning_effort"]
+    if effort is None or effort == "":
+        out.pop("reasoning_effort", None)
+        return out
+    if effort is False:
+        out["enable_thinking"] = False
+        out["reasoning_effort"] = "off"
+        return out
+    key = str(effort).strip().lower()
+    if key in _QWEN4_EFFORT_MAP:
+        mapped = _QWEN4_EFFORT_MAP[key]
+        out["reasoning_effort"] = mapped
+        if mapped == "off":
+            out["enable_thinking"] = False
+    elif strict_effort and key in ("medium", "med", "auto", "default"):
+        out["reasoning_effort"] = "high"
+    return out
+
+
 def thinking_enabled(kwargs: dict) -> bool:
     """The parser's initial state must match the model's rendered generation prefix."""
-    return kwargs.get("enable_thinking") is not False and not (_FAMILY == "hy4-flash" and kwargs.get("reasoning_effort") == "no_think")
+    if kwargs.get("enable_thinking") is False:
+        return False
+    for key in ("reasoning_effort", "thinking_mode"):
+        effort = kwargs.get(key)
+        if effort is False:
+            return False
+        if isinstance(effort, str) and effort.strip().lower() in ("off", "none", "no_think", "disabled", "minimal", "false"):
+            return False
+    return True
 
 
 def _has_image(content) -> bool:

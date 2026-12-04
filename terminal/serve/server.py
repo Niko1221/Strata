@@ -324,7 +324,7 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             Hy4OutputParser, InklingOutputParser, JsonOutputParser, OutputParser,
                             parser_for_template, anthropic_to_messages, anthropic_tools,
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
-                            tool_choice_of, unmark_think_literals, thinking_enabled)
+                            tool_choice_of, unmark_think_literals, thinking_enabled, _qwen4_template_kwargs)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
 from serve.hy4_flash_pictures import Hy4FlashPictures
@@ -5822,6 +5822,20 @@ class Service:
             return inkling_dialect.finish_prompt(rendered + tail, has_tools=bool(tools), thinking=on)
         effort = kwargs.get("reasoning_effort")
         off = not thinking_enabled(kwargs)
+        is_qwen4 = getattr(self.template, "_is_qwen4", False)
+        if is_qwen4:
+            qkw = _qwen4_template_kwargs(kwargs, strict_effort=getattr(self.template, "_qwen4_strict_effort", True))
+            q_effort = qkw.get("reasoning_effort")
+            if not self.effort_end or (not off and q_effort in (None, "", "high")):
+                return self.template.render(messages, tools=tools, **kwargs)
+            base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking", "thinking_mode")}
+            history = self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
+            full = self.template.render(messages, tools=tools, add_generation_prompt=True, **kwargs)
+            mine = self.template.render(messages, tools=tools, add_generation_prompt=False, **kwargs)
+            if not full.startswith(mine):
+                return full
+            tail = "" if off else EFFORT_TURN.format(f"Reasoning effort is set to {q_effort}.")
+            return history + tail + full[len(mine):]
         if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
             return self.template.render(messages, tools=tools, **kwargs)
         base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
@@ -6169,8 +6183,14 @@ class Service:
             marked, marked_tools, changed = mark_think_literals(msgs, tools, self.literals)
             effort = kwargs.get("reasoning_effort")
             off = not thinking_enabled(kwargs)                # render_prompt's rule for #458's effort_end
-            kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
-                  if self.effort_end and (self.inkling or off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))   # #7241: Inkling's history is always at the constant level
+            is_qwen4 = getattr(self.template, "_is_qwen4", False)
+            if is_qwen4:
+                q_effort = _qwen4_template_kwargs(kwargs, strict_effort=getattr(self.template, "_qwen4_strict_effort", True)).get("reasoning_effort")
+                kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking", "thinking_mode")}
+                      if self.effort_end and (off or q_effort not in (None, "", "high")) else dict(kwargs))
+            else:
+                kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
+                      if self.effort_end and (self.inkling or off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))   # #7241: Inkling's history is always at the constant level
             kw["add_generation_prompt"] = False
             if self.inkling:
                 marked = inkling_dialect.prepare_messages(marked)
@@ -6736,7 +6756,8 @@ class Service:
                             # #1053: the model wrote its reasoning and stopped before </think>: the client would get
                             # an empty answer.  Close the thinking once and let it answer.
                             close_retried = True
-                            extra = self.tok.encode(REASONING_CLOSE.replace(THINK_END, self.think_end), parse_special=True)
+                            close_text = self.think_end if getattr(self.template, "_is_qwen4", False) else REASONING_CLOSE.replace(THINK_END, self.think_end)
+                            extra = self.tok.encode(close_text, parse_special=True)
                             if max_new - n - len(extra) >= 1:
                                 print("[strata] the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
@@ -6785,8 +6806,9 @@ class Service:
                                         parse_special=True,
                                     )
                                 else:
+                                    empty_think = "<think></think>" if getattr(self.template, "_is_qwen4", False) else "<think>\n\n</think>\n\n"
                                     extra = self.tok.encode(IM_END + "\n<|im_start|>user\n" + note + IM_END
-                                                            + "\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                                                            + "\n<|im_start|>assistant\n" + empty_think
                                                             + (forced_text or ""), parse_special=True)
                                 if max_new - n - len(extra) >= TOOL_RETRY_MIN_ROOM:
                                     dropped = hold.drop()
@@ -6834,7 +6856,12 @@ class Service:
                                     opener = INKLING_ANSWER_OPENER
                             else:
                                 budget = st["thinking_budget"] = None
-                            text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)) + opener + (force or "")
+                            wrap_up = getattr(parser, "wrap_up", None)
+                            if wrap_up is None:
+                                wrap_up = (REASONING_WRAP_UP.replace("</think>\n\n", self.think_end)
+                                           if getattr(self.template, "_is_qwen4", False)
+                                           else REASONING_WRAP_UP.replace(THINK_END, self.think_end))
+                            text = wrap_up + opener + (force or "")
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
@@ -9458,7 +9485,13 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
 
 
 def arch_from_tokenizer(arch, pre):
-    return arch or ("hy4-flash" if pre == "hy_v4" else None)
+    if arch:
+        return arch
+    if pre == "hy_v4":
+        return "hy4-flash"
+    if pre == "qwen4":
+        return "qwen4exp"
+    return None
 
 
 #: AMD (HIP): the rule works there (the HIP reader starts on the first picture, +5.4 s on an R9700, and stops when idle) but is OFF by default: with no shrinking
