@@ -102,6 +102,7 @@ private:
     uint8_t* arena_ = nullptr;
     size_t arena_size_ = 0;
     uint8_t* sec4_ = nullptr;
+    std::vector<uint8_t*> sec4_chunks_;
     uint8_t* h_embed_buf_ = nullptr;
     const uint8_t** slab_tab_ = nullptr;
     friend struct LoaderImpl;

@@ -1,5 +1,6 @@
 // src/q4lite/q4_model.cu - see q4_model.hpp
 #include "q4_model.hpp"
+#include "q4_moe.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -228,13 +229,82 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     if (!L.trunk()) { cudaFreeHost(st); return false; }
     if (L.verify_fail) { err = std::to_string(L.verify_fail) + " tensor chunks differ after upload"; cudaFreeHost(st); return false; }
 
+    // Upload sq.e8p_tables from Section 1 if present in manifest (2048 B E8 lattice codebook)
+    if (const TensorInfo* te8 = f.man().find("sq.e8p_tables")) {
+        if (te8->bytes == 2048) {
+            std::vector<uint8_t> raw_e8;
+            if (!f.read_tensor(*te8, 1, raw_e8, err) || !gpu::moe_set_e8p_table(raw_e8.data())) {
+                if (err.empty()) err = "failed to upload sq.e8p_tables";
+                cudaFreeHost(st);
+                return false;
+            }
+        }
+    } else {
+        gpu::moe_init(opt.device);
+    }
+
     if (opt.load_experts) {
         std::string d_err;
         if (!f.validate_directory(d_err)) { err = "expert directory: " + d_err; cudaFreeHost(st); return false; }
-        if (!L.experts()) { cudaFreeHost(st); return false; }
         const size_t n = static_cast<size_t>(cfg.n_layers) * cfg.n_exp;
         experts.resize(n);
-        std::vector<const uint8_t*> slabs(n);
+        std::vector<const uint8_t*> slabs(n, nullptr);
+#if defined(STRATA_USE_SYCL)
+        // Allocate Section 4 in <= 2 GiB expert-aligned chunks on SYCL / Level Zero so no single USM buffer
+        // exceeds 4 GiB (avoids 32-bit stateful surface wrap and >20 GiB 2 MiB page-alias driver issues on B70).
+        struct ExpLoc { uint64_t off, bytes; size_t k; };
+        std::vector<ExpLoc> order;
+        order.reserve(n);
+        for (int il = 0; il < cfg.n_layers; ++il) {
+            for (int eid = 0; eid < cfg.n_exp; ++eid) {
+                const auto& en = f.expert(il, eid);
+                ExpertDesc d;
+                d.off = en.body_offset;
+                d.gu_code = en.gu_code_id;
+                d.dn_code = en.dn_code_id;
+                d.dn_off = static_cast<int>(en.dn_offset);
+                d.body_bytes = static_cast<int>(en.body_bytes);
+                const size_t k = static_cast<size_t>(il) * cfg.n_exp + eid;
+                experts[k] = d;
+                min_code = std::min({min_code, d.gu_code, d.dn_code});
+                has_code[d.gu_code & 15] = has_code[d.dn_code & 15] = true;
+                order.push_back({en.body_offset, en.body_bytes, k});
+            }
+        }
+        std::sort(order.begin(), order.end(), [](const ExpLoc& a, const ExpLoc& b) { return a.off < b.off; });
+        constexpr uint64_t kMaxChunk = 2ull << 30;
+        const uint64_t s4_base = f.section_offset(4);
+        size_t i0 = 0;
+        while (i0 < order.size()) {
+            const uint64_t c_off = order[i0].off;
+            uint64_t c_end = c_off;
+            size_t i1 = i0;
+            while (i1 < order.size() && (order[i1].off + order[i1].bytes - c_off <= kMaxChunk || i1 == i0)) {
+                c_end = order[i1].off + order[i1].bytes;
+                ++i1;
+            }
+            const uint64_t c_len = c_end - c_off;
+            uint8_t* c_ptr = nullptr;
+            e = cudaMalloc(reinterpret_cast<void**>(&c_ptr), static_cast<size_t>(c_len));
+            if (e != cudaSuccess) {
+                err = cuda_err(e, ("cudaMalloc (expert chunk " + std::to_string(c_len >> 20) + " MiB)").c_str());
+                cudaFreeHost(st);
+                return false;
+            }
+            sec4_chunks_.push_back(c_ptr);
+            for (uint64_t done = 0; done < c_len; done += kStage) {
+                const size_t nb = static_cast<size_t>(std::min<uint64_t>(kStage, c_len - done));
+                if (!f.reader().read_at(s4_base + c_off + done, L.stage, nb, err)) { cudaFreeHost(st); return false; }
+                e = cudaMemcpy(c_ptr + done, L.stage, nb, cudaMemcpyHostToDevice);
+                if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (expert chunk)"); cudaFreeHost(st); return false; }
+            }
+            for (size_t j = i0; j < i1; ++j) slabs[order[j].k] = c_ptr + (order[j].off - c_off);
+            expert_bytes += c_len;
+            i0 = i1;
+        }
+        d_sec4 = sec4_chunks_.empty() ? nullptr : sec4_chunks_[0];
+#else
+        if (!L.experts()) { cudaFreeHost(st); return false; }
         for (int il = 0; il < cfg.n_layers; ++il)
             for (int eid = 0; eid < cfg.n_exp; ++eid) {
                 const auto& en = f.expert(il, eid);
@@ -250,6 +320,7 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
                 min_code = std::min({min_code, d.gu_code, d.dn_code});
                 has_code[d.gu_code & 15] = has_code[d.dn_code & 15] = true;
             }
+#endif
         e = cudaMalloc(reinterpret_cast<void**>(&d_experts), n * sizeof(ExpertDesc));
         if (e == cudaSuccess) e = cudaMemcpy(d_experts, experts.data(), n * sizeof(ExpertDesc), cudaMemcpyHostToDevice);
         if (e == cudaSuccess) e = cudaMalloc(reinterpret_cast<void**>(&slab_tab_), n * sizeof(void*));
@@ -266,6 +337,8 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
 void GpuModel::release() {
     if (arena_) cudaFree(arena_);
     if (sec4_) cudaFree(sec4_);
+    for (uint8_t* p : sec4_chunks_) if (p) cudaFree(p);
+    sec4_chunks_.clear();
     if (d_experts) cudaFree(d_experts);
     if (slab_tab_) cudaFree(const_cast<uint8_t**>(slab_tab_));
     if (h_embed_buf_) cudaFreeHost(h_embed_buf_);
