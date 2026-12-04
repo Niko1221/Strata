@@ -23,7 +23,7 @@ __device__ __forceinline__ float warp_sum(float v) {
 // dot of an fp32 row (D % 128 == 0) with x: lane l reads float4 chunks l, l + 32, ...
 __device__ __forceinline__ float row_dot_f32(const float* __restrict__ w, const float* __restrict__ x, int D, int lane, bool fast) {
     float acc = 0.0f;
-    if (fast && D == 2048) {   // STRATA_Q4_D_ROUTER=1: all 16 weight and 16 activation float4 loads in flight before the first use; the same arithmetic in the same order
+    if (fast && D == 2048) {   // STRATA_Q4_D_ROUTER (default on, =0 off): all 16 weight and 16 activation float4 loads in flight before the first use; the same arithmetic in the same order
         float4 a[16], b[16];
 #pragma unroll
         for (int k = 0; k < 16; ++k) { a[k] = reinterpret_cast<const float4*>(w)[lane + 32 * k]; b[k] = reinterpret_cast<const float4*>(x)[lane + 32 * k]; }
@@ -133,12 +133,12 @@ __global__ void __launch_bounds__(256) k_gemv_pair(const float* __restrict__ A, 
 bool router_fused_ok(int E, int D, int top_k, int N) { return E % 8 == 0 && E <= 256 && D % 128 == 0 && top_k <= 16 && N >= 1 && N <= 16; }   // one ticket per token row (ctr[tok]): the engine allocates 32
 
 void router_fused(const float* gate, const float* x, const float* sgw, int E, int D, int top_k, bool norm_topk, int N, float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s) {
-    static const bool fast = [] { const char* e = std::getenv("STRATA_Q4_D_ROUTER"); return e && e[0] == '1'; }();
+    static const bool fast = [] { const char* e = std::getenv("STRATA_Q4_D_ROUTER"); return !(e && e[0] == '0'); }();
     k_router<<<dim3(E / 8 + 1, N), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, logits, sg, idx, w, ctr, fast);
 }
 
 void gemv_f32_pair(const float* A, const float* B, int rows_each, int D, const float* x, int N, float* out_a, float* out_b, cudaStream_t s) {
-    static const bool fast = [] { const char* e = std::getenv("STRATA_Q4_D_ROUTER"); return e && e[0] == '1'; }();
+    static const bool fast = [] { const char* e = std::getenv("STRATA_Q4_D_ROUTER"); return !(e && e[0] == '0'); }();
     k_gemv_pair<<<dim3((2 * rows_each + 7) / 8, N), 256, 0, s>>>(A, B, rows_each, D, x, out_a, out_b, fast);
 }
 

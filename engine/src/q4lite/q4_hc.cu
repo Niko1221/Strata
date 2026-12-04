@@ -193,7 +193,7 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_m(const float* __restrict__ t
 }
 #endif
 
-// STRATA_Q4_D_HC=1, one token: norm + rotation + down + inject in ONE kernel (4 warps = the 4 branches).  Every block recomputes the group RMS and the FWHT-128 rotation of the whole 8192-vector in shared
+// STRATA_Q4_D_HC (default on, =0 off), one token: norm + rotation + down + inject in ONE kernel (4 warps = the 4 branches).  Every block recomputes the group RMS and the FWHT-128 rotation of the whole 8192-vector in shared
 // memory with the very operations of the three-kernel path (the summation order of the 256-thread block of k_hc_norm_rot is emulated; the products h * r * (1 + w) are explicit __fmul_rn / __fadd_rn: the
 // compiler would contract them into an FMA and change the last bit, see phaseA-tests/qwen4/decode/hctest.cu), after it has issued every global load up front (weight row, the warp's group of h and of w).
 // It writes t (down), raw (inject) and the four group rstd values (rstd_out, read by k_hc_up_mix_r: hn = h * rstd * (1 + w) is formed there, bit-identical to hn).
@@ -509,7 +509,7 @@ bool hc_fused_ok(int hc, int D, int rank, int K, int N) { return hc == 4 && D ==
 void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, const float* e_down, const int8_t* q_up, const float* e_up, const int8_t* q_inj, const float* e_inj, int hc, int D, int rank,
                    float eps, int N, float* hn, float* rot, float* t, float* raw, float* x, cudaStream_t s) {
 #if !defined(STRATA_USE_HIP)
-    static const bool nd = [] { const char* e = std::getenv("STRATA_Q4_D_HC"); return e && e[0] == '1'; }();
+    static const bool nd = [] { const char* e = std::getenv("STRATA_Q4_D_HC"); return !(e && e[0] == '0'); }();
     if (nd && N == 1 && hc == 4 && D == 2048 && rank == 256) {   // two launches instead of three (hn holds the four group rstd values)
         k_hc_nd<<<rank + (q_inj ? hc : 0), 128, 0, s>>>(q_down, e_down, rank, q_inj ? q_inj : q_down, q_inj ? e_inj : e_down, h, norm_w, eps, t, raw, hn);
         k_hc_up_mix_r<<<D / 2, 256, 0, s>>>(t, q_up, e_up, h, norm_w, hn, hc, D, 1.0f / static_cast<float>(hc), x);

@@ -564,9 +564,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         else gpu::ple_conv_add(I.h, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.ple_hist, I.ple_tmp, N, HD, c.ple_conv_k, c.ngram, st);
     };
 
-    // STRATA_Q4_D_PLE=1 (decode graph, one token): the PLE rows are only ISSUED here (the SSD reads run on the reader's thread) and collected just before the segment that holds the PLE layer, so the
+    // STRATA_Q4_D_PLE (default on, =0 off) (decode graph, one token): the PLE rows are only ISSUED here (the SSD reads run on the reader's thread) and collected just before the segment that holds the PLE layer, so the
     // GPU runs embed + the layers before it meanwhile (PleTable::issue / collect; the rows and their decode are the ones gather_batch returns)
-    static const bool ple_overlap = [] { const char* e = std::getenv("STRATA_Q4_D_PLE"); return e && e[0] == '1'; }();
+    static const bool ple_overlap = [] { const char* e = std::getenv("STRATA_Q4_D_PLE"); return !(e && e[0] == '0'); }();
     const bool ple_split = ple_overlap && I.ple && I.has_ple && N == 1 && n_logits <= 1 && I.graphs && !opt.capture && !opt.profile && !m_->stager && !I.win_req && !I.loop;
     bool ple_collected = !ple_split;
     if (I.ple && I.has_ple) {
@@ -721,7 +721,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     }
                     f_inject(st);
                     f_hc_read(Ly.hc_mlp, false, st);
-                    static const bool mi = [] { const char* e = std::getenv("STRATA_Q4_D_MI"); return e && e[0] == '1'; }();
+                    static const bool mi = [] { const char* e = std::getenv("STRATA_Q4_D_MI"); return !(e && e[0] == '0'); }();
                     if (mi && Ly.hc_mlp.inject.p) {   // moe_merge + hc_inject in one launch
                         f_moe(l, st, true);
                     } else {

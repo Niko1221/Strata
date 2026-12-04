@@ -28,11 +28,11 @@ void moe_merge(const float* ye, const float* w, const float* sh, const float* sg
 
 // greedy token of every row of logits [N, V] -> out[N]: a multi-block scan with a ticket merge (Ling's single-block argmax_rows needs ~230 us over 248K logits).  Same result:
 // the lowest index among the equal maxima.  slot: first scratch slot (row r uses slot + r, < 4096): calls that can be in flight together use different slots.
-// STRATA_Q4_D_ARGMAX=1 turns it on (argmax_rows_q4 falls back to Ling's kernel otherwise).
+// STRATA_Q4_D_ARGMAX (default on, =0 off) turns it on (argmax_rows_q4 falls back to Ling's kernel otherwise).
 void argmax_rows_par(const float* logits, int N, int V, int* out, int slot, cudaStream_t s);
 void argmax_rows_q4(const float* logits, int N, int V, int* out, int slot, cudaStream_t s);
 
-// one token: moe_merge and hc_inject in one launch (h[c][d] += y[d] * 2 * sigmoid(raw[c] / hc), y as moe_merge builds it); STRATA_Q4_D_MI=1 in the decode graph
+// one token: moe_merge and hc_inject in one launch (h[c][d] += y[d] * 2 * sigmoid(raw[c] / hc), y as moe_merge builds it); STRATA_Q4_D_MI (default on, =0 off) in the decode graph
 void moe_merge_inject(const float* ye, const float* w, const float* sh, const float* sg, const float* raw, int top_k, int D, int hc, float* h, cudaStream_t s);
 
 // ---- PLE (Qwen4MoeTextPLELayer).  key_n / q_n: group-normed key projection / residual stream [N, hc*D]; value [N, D]

@@ -281,7 +281,7 @@ void argmax_rows_par(const float* logits, int N, int V, int* out, int slot, cuda
 }
 
 void argmax_rows_q4(const float* logits, int N, int V, int* out, int slot, cudaStream_t s) {
-    static const bool par = [] { const char* e = std::getenv("STRATA_Q4_D_ARGMAX"); return e && e[0] == '1'; }();
+    static const bool par = [] { const char* e = std::getenv("STRATA_Q4_D_ARGMAX"); return !(e && e[0] == '0'); }();
     if (par) argmax_rows_par(logits, N, V, out, slot, s);
     else strata::ling32::gpu::argmax_rows(logits, N, V, out, s);
 }
