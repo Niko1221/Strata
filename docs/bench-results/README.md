@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 152 folders and 3 loose files, 2268 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 182 folders and 3 loose files, 2508 files in all.
 
 
 ## 2026-09
@@ -173,6 +173,36 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-11-23-standard-rx-9070-xt-3900x-0e6041d3](2026-11-23-standard-rx-9070-xt-3900x-0e6041d3/) | Strata standard benchmark: AMD Radeon | 8 |
 | [2026-11-23-standard-rx-9070-xt-3900x-1e463ce6](2026-11-23-standard-rx-9070-xt-3900x-1e463ce6/) | Strata standard benchmark: AMD Radeon | 8 |
 | [2026-11-23-standard-rx-9070-xt-3900x-bbb73d60](2026-11-23-standard-rx-9070-xt-3900x-bbb73d60/) | Strata standard benchmark: AMD Radeon | 8 |
+| [2026-11-30-standard-gtx-1080-coder-iq1-m](2026-11-30-standard-gtx-1080-coder-iq1-m/) | Strata standard benchmark: NVIDIA GeForce GTX 1080 | 8 |
+| [2026-11-30-standard-gtx-1080-iq2-xs](2026-11-30-standard-gtx-1080-iq2-xs/) | Strata standard benchmark: NVIDIA GeForce GTX 1080 | 8 |
+| [2026-11-30-standard-gtx-1080-iq3-s](2026-11-30-standard-gtx-1080-iq3-s/) | Strata standard benchmark: NVIDIA GeForce GTX 1080 | 8 |
+| [2026-11-30-standard-gtx-1080-iq3-xxs](2026-11-30-standard-gtx-1080-iq3-xxs/) | Strata standard benchmark: NVIDIA GeForce GTX 1080 | 8 |
+| [2026-11-30-standard-gtx-1080-q2-0](2026-11-30-standard-gtx-1080-q2-0/) | Strata standard benchmark: NVIDIA GeForce GTX 1080 | 8 |
+| [2026-11-30-standard-gtx-1080-ud-q4-k-xl](2026-11-30-standard-gtx-1080-ud-q4-k-xl/) | Strata standard benchmark: NVIDIA GeForce GTX 1080 | 8 |
+| [2026-11-30-standard-gtx-1080ti-coder-iq1-m](2026-11-30-standard-gtx-1080ti-coder-iq1-m/) | Strata standard benchmark: NVIDIA GeForce GTX 1080 Ti | 8 |
+| [2026-11-30-standard-gtx-1080ti-iq2-xs](2026-11-30-standard-gtx-1080ti-iq2-xs/) | Strata standard benchmark: NVIDIA GeForce GTX 1080 Ti | 8 |
+| [2026-11-30-standard-gtx-1080ti-iq3-s](2026-11-30-standard-gtx-1080ti-iq3-s/) | Strata standard benchmark: NVIDIA GeForce GTX 1080 Ti | 8 |
+| [2026-11-30-standard-gtx-1080ti-iq3-xxs](2026-11-30-standard-gtx-1080ti-iq3-xxs/) | Strata standard benchmark: NVIDIA GeForce GTX 1080 Ti | 8 |
+| [2026-11-30-standard-gtx-1080ti-q2-0](2026-11-30-standard-gtx-1080ti-q2-0/) | Strata standard benchmark: NVIDIA GeForce GTX 1080 Ti | 8 |
+| [2026-11-30-standard-gtx-1080ti-ud-q4-k-xl](2026-11-30-standard-gtx-1080ti-ud-q4-k-xl/) | Strata standard benchmark: NVIDIA GeForce GTX 1080 Ti | 8 |
+| [2026-11-30-standard-p100-coder-iq1-m](2026-11-30-standard-p100-coder-iq1-m/) | Strata standard benchmark: Tesla P100-PCIE-16GB | 8 |
+| [2026-11-30-standard-p100-iq2-xs](2026-11-30-standard-p100-iq2-xs/) | Strata standard benchmark: Tesla P100-PCIE-16GB | 8 |
+| [2026-11-30-standard-p100-iq3-s](2026-11-30-standard-p100-iq3-s/) | Strata standard benchmark: Tesla P100-PCIE-16GB | 8 |
+| [2026-11-30-standard-p100-iq3-xxs](2026-11-30-standard-p100-iq3-xxs/) | Strata standard benchmark: Tesla P100-PCIE-16GB | 8 |
+| [2026-11-30-standard-p100-q2-0](2026-11-30-standard-p100-q2-0/) | Strata standard benchmark: Tesla P100-PCIE-16GB | 8 |
+| [2026-11-30-standard-p100-ud-q4-k-xl](2026-11-30-standard-p100-ud-q4-k-xl/) | Strata standard benchmark: Tesla P100-PCIE-16GB | 8 |
+| [2026-11-30-standard-p40-coder-iq1-m](2026-11-30-standard-p40-coder-iq1-m/) | Strata standard benchmark: Tesla P40 | 8 |
+| [2026-11-30-standard-p40-iq2-xs](2026-11-30-standard-p40-iq2-xs/) | Strata standard benchmark: Tesla P40 | 8 |
+| [2026-11-30-standard-p40-iq3-s](2026-11-30-standard-p40-iq3-s/) | Strata standard benchmark: Tesla P40 | 8 |
+| [2026-11-30-standard-p40-iq3-xxs](2026-11-30-standard-p40-iq3-xxs/) | Strata standard benchmark: Tesla P40 | 8 |
+| [2026-11-30-standard-p40-q2-0](2026-11-30-standard-p40-q2-0/) | Strata standard benchmark: Tesla P40 | 8 |
+| [2026-11-30-standard-p40-ud-q4-k-xl](2026-11-30-standard-p40-ud-q4-k-xl/) | Strata standard benchmark: Tesla P40 | 8 |
+| [2026-11-30-standard-v100-coder-iq1-m](2026-11-30-standard-v100-coder-iq1-m/) | Strata standard benchmark: Tesla V100-PCIE-32GB | 8 |
+| [2026-11-30-standard-v100-iq2-xs](2026-11-30-standard-v100-iq2-xs/) | Strata standard benchmark: Tesla V100-PCIE-32GB | 8 |
+| [2026-11-30-standard-v100-iq3-s](2026-11-30-standard-v100-iq3-s/) | Strata standard benchmark: Tesla V100-PCIE-32GB | 8 |
+| [2026-11-30-standard-v100-iq3-xxs](2026-11-30-standard-v100-iq3-xxs/) | Strata standard benchmark: Tesla V100-PCIE-32GB | 8 |
+| [2026-11-30-standard-v100-q2-0](2026-11-30-standard-v100-q2-0/) | Strata standard benchmark: Tesla V100-PCIE-32GB | 8 |
+| [2026-11-30-standard-v100-ud-q4-k-xl](2026-11-30-standard-v100-ud-q4-k-xl/) | Strata standard benchmark: Tesla V100-PCIE-32GB | 8 |
 
 ## Loose files
 
