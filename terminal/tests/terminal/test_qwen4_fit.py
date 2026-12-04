@@ -11,6 +11,8 @@ from pathlib import Path
 from unittest import mock
 
 from strata_control import qwen4_family as F
+from strata_control import qwen4_fit as QF
+STRATA_READY = {k: True for k in F.STRATA_BUILD_FLAG_READY}          # the strata-q4-lite flag table with every flag ready
 from strata_control import qwen4_fit as T
 
 #: the owner's SHA256SUMS.txt of 2026-12-04 (the files at the model folder), as the brief lists them
@@ -193,26 +195,101 @@ class EnginePick(unittest.TestCase):
 
 
 class EngineFlags(unittest.TestCase):
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_engine_args_come_from_the_one_table(self):
         args = F.engine_args("/m/Q.strata", ple="/m/P.gguf", vision="/m/V.strata", ctx=65536)
-        self.assertEqual(args, [F.ENGINE_FILE_FLAGS["model"], "/m/Q.strata", F.ENGINE_FILE_FLAGS["ple"], "/m/P.gguf", F.ENGINE_FILE_FLAGS["vision"], "/m/V.strata", "--ctx", "65536"])
-        self.assertEqual(F.engine_args("/m/Q.strata", loop="/m/L.safetensors")[2:], ["--loop-adapter", "/m/L.safetensors", "--loop-passes", "2", "--loop-coda", "universal", "--loop-direct-t1"])
-        self.assertEqual(F.engine_args("/m/Qwen4-35B-A3B-Compact.strata", loop="/m/L.safetensors")[2:][4:6], ["--loop-coda", "compact"])
-        self.assertEqual(F.engine_args("/m/Q.strata"), [F.ENGINE_FILE_FLAGS["model"], "/m/Q.strata"])        # Loop off: nothing
+        S = F.STRATA_BUILD_FLAGS
+        self.assertEqual(args, [S["model"], "/m/Q.strata", S["ple"], "/m/P.gguf", S["ctx"], "65536", S["vision"], "/m/V.strata"])
+        self.assertEqual(F.engine_args("/m/Q.strata", ctx=8192, device=1), ["--model", "/m/Q.strata", "--max-ctx", "8192", "--device", "1"])
+        self.assertEqual(F.engine_args("/m/Q.strata", loop="/m/L.safetensors")[2:], ["--loop", "2", "--loop-file", "/m/L.safetensors"])      # a .strata build: the engine's own Loop spelling
+        self.assertEqual(F.engine_args("/m/Q.strata"), [S["model"], "/m/Q.strata"])        # Loop off: nothing
+        self.assertEqual(F.model_arg(F.engine_args("/m/Q.strata", ple="/m/P.gguf")), "/m/Q.strata")
+        self.assertEqual(F.model_arg(["--native", "/t/trunk40.gguf"]), "/t/trunk40.gguf")
 
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_the_loop_coda_rule(self):
         self.assertEqual([F.loop_coda(b) for b in ("Compact", "Balanced", "Ultra", "UD-Q4_K_XL", None)], ["compact", "universal", "universal", "universal", "universal"])
         self.assertEqual(F.loop_engine_args(None), [])
-        self.assertEqual(F.loop_engine_args("/m/L", "Ultra"), ["--loop-adapter", "/m/L", "--loop-passes", "2", "--loop-coda", "universal", "--loop-direct-t1"])
+        self.assertEqual(F.loop_engine_args("/m/L", "Ultra"), ["--loop", "2", "--loop-file", "/m/L"])                 # the standalone strata-q4-lite engine
+        self.assertEqual(F.loop_engine_args("/m/L", "UD-Q4_K_XL"), ["--loop-adapter", "/m/L", "--loop-passes", "2", "--loop-coda", "universal", "--loop-direct-t1"])     # the qwen4exp engine
         self.assertEqual(F.ENGINE_LOOP_FLAGS, ("--loop-adapter", "--loop-passes", "--loop-coda", "--loop-direct-t1"))
         g = F.gguf_engine_args("/t/trunk", "/t/s2", loop="/m/L")
         self.assertEqual(g[g.index("--loop-coda") + 1], "universal")
         self.assertIn("--loop-direct-t1", g)
 
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_the_sidecar_flags_follow_the_mode(self):
         self.assertEqual(F.mtp_engine_args("/m/M.strata", "off"), [])
         self.assertEqual(F.mtp_engine_args(None, "on"), [])
-        self.assertEqual(F.mtp_engine_args("/m/M.strata", "auto"), [F.ENGINE_FILE_FLAGS["mtp"], "/m/M.strata"])
+        self.assertEqual(F.mtp_engine_args("/m/M.strata", "auto"), ["--mtp", "/m/M.strata", "--spec", "4"])                  # a .strata build (the engine takes it: STRATA_READY)
+        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", gguf=True), ["--mtp", "/m/rt", "--spec", "4", "--spec-min-p", "0.5"])
+
+
+class StrataFlagTable(unittest.TestCase):
+    """The standalone strata-q4-lite engine's command line (CORE-API.md section 0): --model, --ple-gguf, --max-ctx, --device; an optional flag only when the table says the engine takes it."""
+
+    def test_the_default_table_writes_only_the_flags_the_engine_takes_today(self):
+        self.assertEqual(F.STRATA_BUILD_FLAGS["model"], "--model")
+        self.assertEqual(F.STRATA_BUILD_FLAGS["ctx"], "--max-ctx")
+        self.assertEqual({k: v for k, v in F.STRATA_BUILD_FLAG_READY.items() if k in ("mtp", "vision", "loop")}, {"mtp": False, "vision": False, "loop": False})
+        args = F.engine_args("/m/Qwen4-35B-A3B-Compact.strata", ple="/m/P.gguf", mtp="/m/M.strata", vision="/m/V.strata", loop="/m/L.safetensors", ctx=8192, device=0)
+        self.assertEqual(args, ["--model", "/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "/m/P.gguf", "--max-ctx", "8192", "--device", "0"])      # nothing the engine would reject with exit 2
+        for flag in ("--native", "--ctx", "--vision", "--mtp", "--spec", "--loop", "--loop-file"):
+            self.assertNotIn(flag, args)
+        self.assertEqual(F.mtp_engine_args("/m/M.strata", "auto"), [])                    # a .strata build: no sidecar flag until the engine takes it
+        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", gguf=True), ["--mtp", "/m/rt", "--spec", "4", "--spec-min-p", "0.5"])     # the GGUF build is unchanged
+
+    def test_each_optional_flag_follows_its_own_word(self):
+        for role, flag in (("mtp", "--mtp"), ("vision", "--vision"), ("loop", "--loop")):
+            with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {role: True}):
+                args = F.engine_args("/m/Q.strata", mtp="/m/M", vision="/m/V", loop="/m/L")
+                self.assertIn(flag, args, role)
+                for other in {"mtp": ("--vision", "--loop"), "vision": ("--mtp", "--loop"), "loop": ("--mtp", "--vision")}[role]:
+                    self.assertNotIn(other, args, (role, other))
+
+    def test_the_readiness_helpers(self):
+        self.assertEqual([F.mtp_ready(b) for b in ("Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "Nope")], [False, False, False, True, False])
+        self.assertEqual([F.vision_ready(b) for b in ("Compact", "Ultra", "UD-Q4_K_XL")], [False, False, True])
+        with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"mtp": True, "vision": True}):
+            self.assertTrue(F.mtp_ready("Compact") and F.vision_ready("Ultra"))
+        self.assertTrue(F.strata_serve_ready())                                          # the engine's --serve is there (SHIP, GATE-Q4-SERVE)
+        self.assertIn("oming with the engine", F.STRATA_COMING_NOTE)
+
+
+class MtpAuto(unittest.TestCase):
+    """`--mtp auto` (the default): on for a discrete card of 6 GB or more and for a unified pool, off below; the per-card fallback table; an explicit word always wins."""
+
+    def test_the_threshold(self):
+        self.assertEqual(QF.MTP_AUTO_MIN_VRAM_GIB, 6.0)
+        for gib, want in ((5.0, False), (5.9, False), (6.0, True), (8.0, True), (11.0, True), (12.0, True), (16.0, True), (32.0, True)):
+            self.assertEqual(QF.mtp_auto_on(gib), want, gib)
+        self.assertFalse(QF.mtp_auto_on(None))
+        self.assertFalse(QF.mtp_auto_on(0))
+
+    def test_a_unified_pool_is_on(self):
+        self.assertTrue(QF.mtp_auto_on(None, unified=True))
+        self.assertTrue(QF.mtp_auto_on(4.0, unified=True))
+
+    def test_the_words_of_the_person_win(self):
+        self.assertEqual(QF.mtp_mode_resolved("on", 4.0), "on")                       # forced on a 4 GB card
+        self.assertEqual(QF.mtp_mode_resolved("off", 32.0), "off")                    # forced off on a big one
+        self.assertEqual(QF.mtp_mode_resolved(None, 11.0), "auto")
+        self.assertEqual(QF.mtp_mode_resolved("auto", 5.0), "off")
+        self.assertEqual(QF.mtp_mode_resolved("auto", None, unified=True), "auto")
+
+    def test_the_fallback_table_is_empty_until_a_card_is_measured_and_works_by_name(self):
+        self.assertEqual(QF.MTP_AUTO_OFF_CARDS, {})
+        self.assertTrue(QF.mtp_auto_on(11.0, False, "Compact", "NVIDIA GeForce RTX 2080 Ti"))
+        with mock.patch.dict(QF.MTP_AUTO_OFF_CARDS, {"2080 ti": "64 tok/s without it, 60 with it"}):
+            self.assertFalse(QF.mtp_auto_on(11.0, False, "UD-Q4_K_XL", "NVIDIA GeForce RTX 2080 Ti"))
+            self.assertTrue(QF.mtp_auto_on(16.0, False, "UD-Q4_K_XL", "NVIDIA GeForce RTX 4060 Ti"))
+            self.assertEqual(QF.mtp_mode_resolved("auto", 11.0, False, "UD-Q4_K_XL", "RTX 2080 Ti"), "off")
+            self.assertEqual(QF.mtp_mode_resolved("on", 11.0, False, "UD-Q4_K_XL", "RTX 2080 Ti"), "on")      # --mtp on still forces it
+            self.assertIn("measured slower", QF.mtp_auto_note(11.0, "RTX 2080 Ti"))
+
+    def test_the_words(self):
+        self.assertEqual(QF.AUTO_HELP, "Auto turns the draft layer on for graphics cards of 6 GB or more.")
+        self.assertIn("under 6 GB", QF.mtp_auto_note(5.0))
 
 
 if __name__ == "__main__":

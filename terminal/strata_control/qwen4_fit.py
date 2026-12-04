@@ -219,8 +219,10 @@ ENGINE_PICK = (
     {"key": "rtx30", "label": "RTX 30 / A-series (Ampere)", "backend": "cuda", "arch": (80, 86, 87), "cuda": 13, "level": "compiled"},
     {"key": "rtx40", "label": "RTX 40 (Ada)", "backend": "cuda", "arch": (89,), "cuda": 13, "level": "compiled"},
     {"key": "hopper", "label": "H100 (Hopper)", "backend": "cuda", "arch": (90,), "cuda": 13, "level": "compiled"},
-    {"key": "rtx50", "label": "RTX 50 / Blackwell", "backend": "cuda", "arch": (100, 103, 120), "cuda": 13, "level": "compiled"},
-    {"key": "spark", "label": "DGX Spark (GB10)", "backend": "cuda", "arch": (121,), "cuda": 13, "level": "compiled", "unified": True},
+    #: Blackwell (sm_100 / 103 / 120 / 121) runs ONLY the CUDA 13 engine: a CUDA 12.8 build measured 28 tok/s on an RTX 5090 against 249 on CUDA 13 (Q4-SMALL), so `cuda12_allowed` is False: no
+    #: setting and no old driver picks the CUDA 12 package for these (setup.cuda_choice says "update the NVIDIA driver").  Only an explicit `--cuda 12` still wins, with the speed warning.
+    {"key": "rtx50", "label": "RTX 50 / Blackwell", "backend": "cuda", "arch": (100, 103, 120), "cuda": 13, "cuda12_allowed": False, "level": "compiled"},
+    {"key": "spark", "label": "DGX Spark (GB10)", "backend": "cuda", "arch": (121,), "cuda": 13, "cuda12_allowed": False, "level": "compiled", "unified": True},
     {"key": "rdna2", "label": "Radeon RX 6000 (RDNA 2)", "backend": "hip", "gfx": ("gfx1030", "gfx1031", "gfx1032", "gfx1034"), "level": "compiled"},
     {"key": "rdna3", "label": "Radeon RX 7000 / Pro W7000 (RDNA 3)", "backend": "hip", "gfx": ("gfx1100", "gfx1101", "gfx1102"), "level": "compiled"},
     {"key": "rdna4", "label": "Radeon RX 9000 / AI PRO R9700 (RDNA 4)", "backend": "hip", "gfx": ("gfx1200", "gfx1201"), "level": "compiled"},
@@ -269,6 +271,53 @@ def cuda_toolkit(arch) -> int:
     """12 or 13 for a compute capability (13 for Turing and newer; unknown is 13)."""
     row = engine_pick("cuda", arch)
     return int(row.get("cuda") or 13)
+
+
+# ---- MTP Auto (owner decision 2026-12-04): the draft layer is ON by default for every discrete card of MTP_AUTO_MIN_VRAM_GIB or more and for a unified pool, OFF below; `--mtp on|off` always wins ----
+#: ONE table for the threshold (GiB of video memory on a DISCRETE card; a unified pool always counts as on).  ESTIMATE-free: the owner's rule.  The measured speeds behind the cards that are off are
+#: Q4-SMALL's (2080 Ti 11 GB 64 tok/s without MTP against 60 with the 1.95 GB drafter; 3060 12 GB 66 against 59; on: 4060 Ti 16 GB 68 to 90, V100 32 GB 106 to 144, 5090 249 to 285).
+MTP_AUTO_MIN_VRAM_GIB = 6.0
+#: THE per-card fallback: a card whose name contains one of these words (lower case) has the draft layer OFF under Auto because it MEASURED slower there; {name word: why}.  Empty until Q4-SMALL's rows
+#: name a card (2080 Ti, 3060 with the big drafter; a card may go back to on when the smaller drafter wins there).  An explicit `--mtp on` still forces it.
+MTP_AUTO_OFF_CARDS: dict = {}
+
+
+def mtp_auto_off_card(card_name) -> str | None:
+    """Why Auto leaves the draft layer off on this card (it measured slower there), or None when the card is not in MTP_AUTO_OFF_CARDS."""
+    low = str(card_name or "").lower()
+    for word, why in MTP_AUTO_OFF_CARDS.items():
+        if str(word).lower() in low:
+            return str(why)
+    return None
+
+
+def mtp_auto_on(vram_gib: float | None, unified: bool = False, build: str | None = None, card_name: str | None = None) -> bool:
+    """What `--mtp auto` (the default) comes to: True for a unified pool and for a discrete card of MTP_AUTO_MIN_VRAM_GIB or more, False below that and for a card in MTP_AUTO_OFF_CARDS.  (`build` is
+    for a future per-build row: the .strata builds' sidecar is 0.35 GB and the GGUF build's 1.95 GB drafter follow the same rule today.)"""
+    if unified:
+        return True
+    if mtp_auto_off_card(card_name) is not None:
+        return False
+    return bool(vram_gib) and float(vram_gib) >= MTP_AUTO_MIN_VRAM_GIB
+
+
+def mtp_mode_resolved(word: str | None, vram_gib: float | None, unified: bool = False, build: str | None = None, card_name: str | None = None) -> str:
+    """The draft-layer mode of a start: an explicit "on" or "off" wins; "auto" (or nothing said) is "auto" (the engine decides at start) where mtp_auto_on, else "off"."""
+    w = str(word or "auto").lower()
+    if w in ("on", "off"):
+        return w
+    return "auto" if mtp_auto_on(vram_gib, unified, build, card_name) else "off"
+
+
+def mtp_auto_note(vram_gib: float | None, card_name: str | None = None) -> str:
+    """The plain sentence for an Auto that resolved to off: the card is under the threshold, or it is a card that measured slower."""
+    why = mtp_auto_off_card(card_name)
+    if why:
+        return f"The draft layer (MTP) is off by default on this card because it measured slower here ({why}); --mtp on turns it on."
+    return f"The draft layer (MTP) is off by default on a card under {MTP_AUTO_MIN_VRAM_GIB:g} GB; --mtp on turns it on."
+
+
+AUTO_HELP = f"Auto turns the draft layer on for graphics cards of {MTP_AUTO_MIN_VRAM_GIB:g} GB or more."
 
 
 # ---- the engine's "needs a newer engine" words (Inkling's and Ling's pattern): an engine that is installed but too old for this family ----

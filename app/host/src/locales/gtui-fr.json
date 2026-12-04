@@ -124,5 +124,7 @@
  "q421": "Ultra",
  "q422": "La version GGUF d’Unsloth, prise en charge par la communauté. L’installation la prépare pour le moteur, ce qui prend quelques minutes.",
  "q423": "Loop (2 étapes) - bientôt disponible",
- "q424": "Bientôt disponible : Loop (2 étapes) a besoin d’une prise en charge du moteur qui n’est pas encore dans cette version. Il reste désactivé pour l’instant."
+ "q424": "Bientôt disponible : Loop (2 étapes) a besoin d’une prise en charge du moteur qui n’est pas encore dans cette version. Il reste désactivé pour l’instant.",
+ "q425": "Couche de brouillon (MTP) - arrive avec le moteur",
+ "q426": "Arrive avec le moteur : la couche de brouillon (MTP) et la lecture des images ne sont pas encore dans le moteur pour cette version. Elles restent désactivées pour l’instant."
 }

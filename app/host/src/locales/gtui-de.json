@@ -124,5 +124,7 @@
  "q421": "Ultra",
  "q422": "Unsloths GGUF-Variante, von der Community unterstützt. Das Setup bereitet sie für die Engine vor, das dauert einige Minuten.",
  "q423": "Loop (2 Schritte) - bald verfügbar",
- "q424": "Bald verfügbar: Loop (2 Schritte) braucht Engine-Unterstützung, die in dieser Version noch nicht enthalten ist. Es bleibt vorerst aus."
+ "q424": "Bald verfügbar: Loop (2 Schritte) braucht Engine-Unterstützung, die in dieser Version noch nicht enthalten ist. Es bleibt vorerst aus.",
+ "q425": "Entwurfsschicht (MTP) - kommt mit der Engine",
+ "q426": "Kommt mit der Engine: Die Entwurfsschicht (MTP) und das Lesen von Bildern sind in der Engine für diese Variante noch nicht enthalten. Sie bleiben vorerst aus."
 }

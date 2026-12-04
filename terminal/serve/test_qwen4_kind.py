@@ -21,6 +21,7 @@ from serve import server  # noqa: E402
 from serve.server_parts import http_api  # noqa: E402
 from strata_control import qwen4_family as F  # noqa: E402
 ALL_READY = {k: True for k in F.LOOP_READY}          # the table with every (source, backend) supported: the behaviour of Loop on
+STRATA_READY = {k: True for k in F.STRATA_BUILD_FLAG_READY}          # the strata-q4-lite flag table with every flag ready
 
 CFG = {"exe": "component:strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-compact", "drafting": "off",
        "args": ["--native", "C:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "C:/m/Qwen4-35B-A3B-PLE-Q4.gguf", "--vision", "C:/m/Qwen4-35B-A3B-Vision.strata", "--ctx", "32768"]}
@@ -59,6 +60,7 @@ class Sidecars(unittest.TestCase):
     def cfg(self, **kw):
         return {**CFG, **kw}
 
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_nothing_is_added_without_the_keys_and_the_arguments_are_the_generic_ones(self):
         with with_info({"arch": "qwen4exp_q4_lite", "images": "1"}):
             args = server.engine_args(self.cfg(), EXE, announce=False)
@@ -67,6 +69,7 @@ class Sidecars(unittest.TestCase):
         self.assertEqual(args[:2], ["--native", "C:/m/Qwen4-35B-A3B-Compact.strata"])
         self.assertIn("--vision", args)
 
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_the_sidecar_becomes_the_engines_flag_for_auto_and_on_and_not_for_off(self):
         for mode in ("auto", "on"):
             with with_info({"arch": "x", "images": "1", "mtp": "1"}):
@@ -90,6 +93,7 @@ class Sidecars(unittest.TestCase):
             args = server.engine_args(cfg, EXE, announce=False)
         self.assertEqual(args[args.index("--spec") + 1], "2")                   # a native pack needs --spec >= 2 even without the drafter
 
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_an_engine_that_says_mtp_0_starts_without_it_with_one_line(self):
         with with_info({"arch": "x", "images": "1", "mtp": "0"}), mock.patch("builtins.print") as pr:
             args = server.engine_args(self.cfg(**{F.MTP_CONFIG_KEY: str(self.mtp)}), EXE, announce=True)
@@ -97,13 +101,14 @@ class Sidecars(unittest.TestCase):
         self.assertTrue(any("does not take the MTP sidecar" in str(c) for c in pr.call_args_list))
 
     @mock.patch.dict(F.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_loop_is_added_only_with_its_key_and_the_file(self):
         with with_info({"arch": "x", "images": "1"}):
             on = server.engine_args(self.cfg(**{F.LOOP_CONFIG_KEY: str(self.loop)}), EXE, announce=False)
             gone = server.engine_args(self.cfg(**{F.LOOP_CONFIG_KEY: str(self.td / "missing.safetensors")}), EXE, announce=False)
-        i = on.index(F.ENGINE_FILE_FLAGS["loop"])
-        self.assertEqual(on[i:i + 7], ["--loop-adapter", str(self.loop), "--loop-passes", "2", "--loop-coda", "compact", "--loop-direct-t1"])      # the Compact build: the compact coda
-        self.assertNotIn(F.ENGINE_FILE_FLAGS["loop"], gone)
+        i = on.index("--loop")
+        self.assertEqual(on[i:i + 4], ["--loop", "2", "--loop-file", str(self.loop)])      # a .strata build (Compact): the standalone engine's own spelling
+        self.assertNotIn("--loop-file", gone)
 
     @mock.patch.dict(F.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
     def test_loop_flags_already_in_the_arguments_are_not_doubled(self):
@@ -124,6 +129,7 @@ class Sidecars(unittest.TestCase):
 
 
 class Pictures(unittest.TestCase):
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_the_reader_stays_only_on_an_engine_that_says_images_1(self):
         with with_info({"arch": "x", "images": "1", "vision": "gpu"}):
             self.assertIn("--vision", server.engine_args(dict(CFG), EXE, announce=False))
@@ -206,6 +212,40 @@ class LoopComing(unittest.TestCase):
                     args = K.extra_args(cfg, cfg["args"], None, announce=False)
                     for flag in F.ENGINE_LOOP_FLAGS:
                         self.assertNotIn(flag, args)
+
+
+class StrataFlagsComing(unittest.TestCase):
+    """A .strata build while the engine takes no --mtp, --vision or --loop: serve never passes them (the engine exits 2 on an unknown flag), with one line each."""
+
+    def test_the_sidecar_key_and_the_vision_flag_are_ignored(self):
+        with tempfile.TemporaryDirectory() as d:
+            mtp = Path(d) / F.MTP_FILE
+            mtp.write_bytes(b"m")
+            cfg = dict(CFG, **{F.MTP_CONFIG_KEY: str(mtp), F.MTP_MODE_KEY: "auto"})
+            with mock.patch("builtins.print") as pr:
+                args = K.extra_args(cfg, cfg["args"], None, announce=True)
+        for flag in ("--mtp", "--spec", "--vision"):
+            self.assertNotIn(flag, args, flag)
+        said = " ".join(str(c) for c in pr.call_args_list)
+        self.assertIn(F.STRATA_COMING_NOTE, said)
+        with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY), tempfile.TemporaryDirectory() as d:
+            mtp = Path(d) / F.MTP_FILE
+            mtp.write_bytes(b"m")
+            cfg = dict(CFG, **{F.MTP_CONFIG_KEY: str(mtp), F.MTP_MODE_KEY: "auto"})
+            with with_info({"arch": "x", "images": "1", "mtp": "1"}):
+                args = K.extra_args(cfg, cfg["args"], EXE, announce=False)
+        self.assertEqual(args[args.index("--mtp") + 1], str(mtp))
+        self.assertEqual(args[args.index("--spec") + 1], "4")
+
+    def test_the_serve_probe(self):
+        self.assertTrue(F.strata_serve_ready())
+        self.assertTrue(K.engine_serves(CFG))                                 # the engine has --serve (SHIP, GATE-Q4-SERVE)
+        self.assertIsNone(K.serve_blocked(CFG))
+        with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"serve": False}):
+            self.assertEqual(K.serve_blocked(CFG), F.STRATA_SERVE_NOTE)       # a table that says "not yet": one plain sentence, never the engine's exit 2
+            gguf = dict(CFG, model_name="qwen4-35b-a3b-ud-q4_k_xl")
+            self.assertIsNone(K.serve_blocked(gguf))                          # the GGUF build is unaffected
+            self.assertIsNone(K.serve_blocked({"model_name": "something-else"}))
 
 
 if __name__ == "__main__":
