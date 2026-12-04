@@ -87,6 +87,23 @@ class DeleteVersion(unittest.TestCase):
         plan = mcp.Strata(self.root).removal_plan(config)
         self.assertEqual(self.removed(plan), {trunk.name, shard2.name, mmproj.name, rt.name, config.name}, plan)
 
+    def test_the_first_shard_of_a_quant_whose_ple_shard_is_another_quants_goes_with_it(self):
+        """UD-Q8_K_XL's --ple-gguf is the UD-Q6_K_XL shard 2 (the same Q8_0 PLE table), so nothing in its config named its own first shard (40 GB): Delete took the trunk view and left the shard"""
+        q8_trunk, q8_shard1 = self.file("trunk40-UD-Q8_K_XL.gguf", 100), self.file("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", 100)
+        q6_trunk, q6_shard1, q6_shard2 = self.file("trunk40-UD-Q6_K_XL.gguf", 100), self.file("Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf", 100), self.file("Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf", 100)
+        configs = {}
+        for tag, trunk in (("ud-q8_k_xl", q8_trunk), ("ud-q6_k_xl", q6_trunk)):
+            cfg = {"arch": F.ARCH, "model_name": f"qwen4-35b-a3b-{tag}", "args": ["--native", str(trunk), "--native-dense-gguf", str(trunk), "--ple-gguf", str(q6_shard2)]}
+            configs[tag] = self.root / f"strata-qwen4-35b-a3b-{tag}.json"
+            configs[tag].write_text(json.dumps(cfg), encoding="utf-8")
+        plan = mcp.Strata(self.root).removal_plan(configs["ud-q8_k_xl"])
+        self.assertEqual(self.removed(plan), {q8_trunk.name, q8_shard1.name, configs["ud-q8_k_xl"].name}, plan)     # the Q6 files stay: the Q6 config names them
+        self.assertTrue(any(Path(k["path"]) == q6_shard2 for k in plan["keep"]), plan["keep"])
+        plan = mcp.Strata(self.root).removal_plan(configs["ud-q6_k_xl"])
+        self.assertIn(q6_shard1.name, self.removed(plan))
+        self.assertNotIn(q8_shard1.name, self.removed(plan))
+        self.assertTrue(any(Path(k["path"]) == q6_shard2 for k in plan["keep"]), plan["keep"])                        # the Q8 config still names the shared shard 2
+
     def test_a_custom_build_keeps_every_file_of_the_person(self):
         model, ple = self.file("my-own.strata"), self.file("my-ple.gguf")
         cfg = {"arch": F.ARCH, "custom": True, "model_name": "mine", "args": ["--model", str(model), "--ple-gguf", str(ple)], F.LOOP_CONFIG_KEY: str(self.file("my-loop.safetensors"))}

@@ -1323,6 +1323,14 @@ class Strata:
         mm = vision.get("mmproj") if isinstance(vision, dict) else None
         if isinstance(mm, str) and mm.lower().endswith(".gguf") and cfg.get("arch") == "qwen4exp_q4_lite":
             files.append(Path(mm))                           # (a Qwen4 GGUF build's picture file; another installed model that names it keeps it: removal_plan's `shared`)
+        for f in list(files):                           # a Qwen4 GGUF build's trunk view is made from its first shard, which no argument names (the PLE argument names shard 2, which for UD-Q8_K_XL is the UD-Q6_K_XL file): Delete took the view and left that shard (40 GB for UD-Q8_K_XL) behind
+            m = TRUNK_VIEW_NAME.match(f.name)
+            if m and cfg.get("arch") == "qwen4exp_q4_lite":
+                try:
+                    from strata_control import qwen4_family
+                    files.append(f.parent / qwen4_family.gguf_files(m.group(1) or qwen4_family.GGUF_BUILD)["shard1"][0].rsplit("/", 1)[-1])
+                except (ImportError, KeyError, ValueError):
+                    pass
         seen, once = set(), []
         for f in files:                                 # one file named by several flags is still one file
             if norm(f) not in seen:
@@ -1334,6 +1342,11 @@ class Strata:
                 seen_d.add(norm(d))
                 once_d.append(d)
         return once, once_d
+
+    def shards_of(self, cfg: dict, files: list) -> list:
+        """A Qwen4 GGUF build names its files itself (model_paths: the trunk view, its own first shard, the PLE shard), so the other parts of a shard are not taken
+        along: UD-Q8_K_XL's PLE argument is the UD-Q6_K_XL shard 2, and its sibling (the whole UD-Q6_K_XL first shard) is not a file of the UD-Q8_K_XL build."""
+        return list(files) if cfg.get("arch") == "qwen4exp_q4_lite" else self.with_shards(files)
 
     @staticmethod
     def with_shards(files: list) -> list:
@@ -1439,13 +1452,14 @@ class Strata:
         (the shared MTP draft, a shared PLE shard) is kept; so is anything outside Strata's own folders."""
         cfg = self.read_config(config)
         files, dirs = self.model_paths(cfg)
-        files = self.with_shards(files)
+        files = self.shards_of(cfg, files)
         used_files, used_dirs = set(), set()
         for other in self.configs():
             if norm(other) == norm(config):
                 continue
-            f, d = self.model_paths(self.read_config(other))
-            f = self.with_shards(f)
+            other_cfg = self.read_config(other)
+            f, d = self.model_paths(other_cfg)
+            f = self.shards_of(other_cfg, f)
             used_files |= {norm(x) for x in f}
             used_dirs |= {norm(x) for x in d}
         remove, keep = [], []
@@ -2347,6 +2361,7 @@ class Strata:
 
 
 SHARD_NAME = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$")
+TRUNK_VIEW_NAME = re.compile(r"^trunk40(?:-(UD-[A-Za-z0-9_]+))?\.gguf$")      # qwen4_family.gguf_trunk_view: trunk40.gguf (the default build) or trunk40-<build>.gguf
 DEFAULT_MMPROJ_BYTES = 907_543_008          # the Flash-Next picture reader (mmproj BF16), when a family does not pin its size
 
 
