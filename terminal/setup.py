@@ -847,7 +847,7 @@ PREVIEW_FAMILIES = OWN_PATH_FAMILIES             # the earlier name (tools and t
 # Tencent Hy4-Flash (220B-A12B), Strata's own `.strata` v1.0 builds: a family with its own engine program (strata-hy4, a component like a model shape's engine), its own files
 # (one build + the Engram shard every build shares + an optional Vision shard) and its own installer, install_hy4_flash.  Not in OWN_PATH_FAMILIES: that table's installer is
 # the single-GGUF one (mmproj, MTP, GGUF tokenizer) and its membership is pinned by tests.  The files, sizes and rules are strata_control/hy4_family.py and hy4_fit.py.
-from strata_control import custom_models, hy4_family, hy4_fit, hy4_gguf, inkling_family, inkling_fit, ling32_family, ling32_fit  # noqa: E402
+from strata_control import custom_models, hy4_family, hy4_fit, hy4_gguf, inkling_family, inkling_fit, ling32_family, ling32_fit, qwen4_family, qwen4_fit  # noqa: E402
 HF_REVISIONS[hy4_gguf.REPO] = hy4_gguf.REVISION                  # AngelSlim's Hy4-Flash GGUF builds (0.2.25), pinned to the commit hy4_gguf.FILES was read at
 HY4_FAMILIES = {
     hy4_family.FAMILY: {
@@ -2140,9 +2140,10 @@ def maxwell_note(found) -> str:
 
 
 LING_OLD_GPUS = "Ling-3.2-Air runs on them through its CUDA 12 package"
+QWEN4_OLD_GPUS = "Qwen4-35B-A3B runs on them through its CUDA 12 engine"
 
 
-def old_gpus_opt_in(found, named=(), cuda=None, other=False, ling=False):
+def old_gpus_opt_in(found, named=(), cuda=None, other=False, ling=False, qwen4=False):
     """Why this run may use Pascal / Volta cards (the experimental CUDA 12 engine), or None.  The cards are an opt-in:
     the user named one (`named`: --gpu / --gpus), asked for --cuda 12, set STRATA_EXPERIMENTAL_SM60=1, or the PC has
     no card the ready-made engine runs on and no supported AMD card (`other`; it used to stop there).  A PC with a
@@ -2153,6 +2154,8 @@ def old_gpus_opt_in(found, named=(), cuda=None, other=False, ling=False):
         return None
     if ling:
         return LING_OLD_GPUS
+    if qwen4:                                          # Qwen4-35B-A3B: the engine-pick table (strata_control/qwen4_fit.py) lists GTX 10 / P100 and V100 on the CUDA 12 engine, no opt-in
+        return QWEN4_OLD_GPUS
     if os.environ.get("STRATA_EXPERIMENTAL_SM60", "").strip() == "1":
         return "STRATA_EXPERIMENTAL_SM60=1"
     if str(cuda) == "12":
@@ -2204,7 +2207,7 @@ def cuda12_min_driver(feed: bool = False) -> tuple[int, str, str]:
     return got
 
 
-def cuda_choice(archs, cuda=None, driver=None, ling=False):
+def cuda_choice(archs, cuda=None, driver=None, ling=False, qwen4=False):
     """The CUDA toolkit of one model's engine: (12 or 13, why).  13 (the ready-made engine) unless a card is older
     than CUDA 13 supports (Pascal / Volta: CUDA 13 cannot compile for them) - one engine runs per model, so its oldest
     card decides.  `cuda` (--cuda 12|13) overrides it; setup recommends, it does not refuse (the caller warns)."""
@@ -2218,6 +2221,9 @@ def cuda_choice(archs, cuda=None, driver=None, ling=False):
                                                   "prompts, #220" if archs and archs[-1] >= 120 else "") + ")"
     if old and ling:
         return 12, (f"sm_{old[0]} is older than CUDA 13 supports (it dropped Pascal and Volta): Ling-3.2-Air runs its CUDA 12 package on it, "
+                    "with plain kernels (no tensor cores), slower than on an RTX 20 series or newer")
+    if old and qwen4:
+        return 12, (f"sm_{old[0]} is older than CUDA 13 supports (it dropped Pascal and Volta): Qwen4-35B-A3B runs its CUDA 12 engine on it, "
                     "with plain kernels (no tensor cores), slower than on an RTX 20 series or newer")
     if old:
         return 12, (f"sm_{old[0]} is older than CUDA 13 supports (it dropped Pascal and Volta): this model runs the "
@@ -7763,7 +7769,7 @@ def setup_flags() -> frozenset:
     if _SETUP_FLAGS is None:
         try:
             text = Path(__file__).read_text(encoding="utf-8")
-            _SETUP_FLAGS = frozenset(re.findall(r'"(--[a-z][a-z0-9-]+)"', text))
+            _SETUP_FLAGS = frozenset(re.findall(r'"(--[a-z][a-z0-9-]+)"', text)) | frozenset(qwen4_family.ENGINE_FILE_FLAGS.values())
         except OSError:
             _SETUP_FLAGS = frozenset()
     return _SETUP_FLAGS
@@ -8040,7 +8046,7 @@ def choices_from_config(cfg_path: Path) -> dict:
     tag = cfg_path.stem[len("strata-"):]
     if custom_models.is_custom_cfg(cfg):               # a custom build is read as the published size it is run as (base_family, base_model), whatever its own tag says
         tag = custom_models.FAMILY_TAGS.get(cfg["base_family"], "") + str(cfg.get("base_model") or "")
-    special_fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES}
+    special_fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES}
     own = next((f for f, d in special_fams.items() if tag.startswith(d["tag"])), None)
     if own is not None:                                # Qwen3.6 / Hy4-Flash / Inkling-2-Mini: own sizes; no Flash-Next KV / projection settings
         d = special_fams[own]
@@ -8050,11 +8056,12 @@ def choices_from_config(cfg_path: Path) -> dict:
         ctx = a[a.index(ctx_flag) + 1] if ctx_flag in a and a.index(ctx_flag) + 1 < len(a) else None
         vis = cfg.get("vision")
         return {"family": own, "model": size, "context": int(ctx) if ctx and ctx.isdigit() else None, "kv": None,
-                "vision": ("yes" if ("--vision" in a or "--vision-shard" in a) else "none") if (d.get("hy4") or d.get("inkling") or d.get("ling32")) else (("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none"),
+                "vision": ("yes" if ("--vision" in a or "--vision-shard" in a) else "none") if (d.get("hy4") or d.get("inkling") or d.get("ling32") or d.get("qwen4")) else (("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none"),
                 "esp": "off", "host": cfg.get("host"), "api_key": cfg.get("api_key"),
                 "port": cfg.get("port"), "gpu": cfg.get("gpu"), "layer_split": None,
                 "cuda": 12 if config_toolkit(cfg) == 12 else None, "vram_reserve_mib": None,
-                **({"mtp": "on" if cfg.get(ling32_family.MTP_CONFIG_KEY) else "off"} if d.get("ling32") else {})}
+                **({"mtp": "on" if cfg.get(ling32_family.MTP_CONFIG_KEY) else "off"} if d.get("ling32") else {}),
+                **({"mtp": "on" if cfg.get(qwen4_family.MTP_CONFIG_KEY) else "off"} if d.get("qwen4") else {})}
     family = next((f for f, d in FAMILIES.items() if d["tag"] and tag.startswith(d["tag"])), "qwen")
     model = (tag[len(FAMILIES[family]["tag"]):] if tag.startswith(FAMILIES[family]["tag"]) else tag).upper()
     model = next((m for m in MODELS if m.upper() == model), model)       # (the catalog's spelling: UD-IQ4_XS-v31 has a lower-case v)
@@ -8079,7 +8086,7 @@ def choices_from_config(cfg_path: Path) -> dict:
 
 def calibration_targets(have: list, model: str | None, family: str | None) -> list:
     """#2036: the installed configs `--calibrate --model X` (and/or --family) means; every config with neither."""
-    skip = set(OWN_PATH_FAMILIES) | set(HY4_FAMILIES) | set(INKLING_FAMILIES) | set(LING32_FAMILIES)
+    skip = set(OWN_PATH_FAMILIES) | set(HY4_FAMILIES) | set(INKLING_FAMILIES) | set(LING32_FAMILIES) | set(QWEN4_FAMILIES)
     have = [c for c in have if not config_is_custom(c)]      # a custom build is the person's own files: calibration would rewrite the settings of the official size it is run as
     if not (model or family):
         return [c for c in have if choices_from_config(c)["family"] not in skip]
@@ -8881,7 +8888,7 @@ def _start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open
         global OLD_GPUS                                # Pascal / Volta: named on this start, or this model's CUDA 12 engine
         OLD_GPUS = OLD_GPUS or old_gpus_opt_in(found, gpu if isinstance(gpu, list) else [gpu] if gpu is not None else
                                                cfg.get("gpu") if isinstance(cfg.get("gpu"), list) else [cfg.get("gpu")],
-                                               12 if config_toolkit(cfg) == 12 else None, ling=cfg.get("arch") == "ling32")
+                                               12 if config_toolkit(cfg) == 12 else None, ling=cfg.get("arch") == "ling32", qwen4=cfg.get("arch") == qwen4_family.ARCH)
     if cfg.get("backend") == "hip":
         pass
     elif isinstance(gpu, list):                        # --gpus: saved, this model runs on these cards from now on
@@ -9635,6 +9642,8 @@ def intel_control_setup(a) -> int:
     say("Strata on an Intel Arc card (the SYCL engine)")
     step(1, "checking this computer")
     family = a.family or "qwen"
+    if family in QWEN4_FAMILIES:
+        fail("Qwen4-35B-A3B is not offered on Intel Arc cards in this release", "choose another model, or use a PC with an NVIDIA or AMD card (or a Mac)")
     kind = "inkling" if family in INKLING_FAMILIES else "hy4" if family in HY4_FAMILIES else "qwen"
     if not intel_app.route_here(kind, model=a.model if kind == "qwen" else None, family=family if kind == "qwen" else None):
         fail("this model has no Intel Arc engine for this computer yet", "Linux runs every Intel route; Windows runs Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next Coder IQ1_M, IQ2_XS and IQ3_S sizes; there is no Mac Intel engine")
@@ -11145,6 +11154,661 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
     return start(cfg_path, port)
 
 
+#: Qwen Qwen4-35B-A3B (`.strata` v1.2, three builds Compact / Balanced / Ultra + a PLE n-gram GGUF + optional Vision, MTP and Loop): the engine is the shape engine of the q4_lite geometry
+#: (component strata-q4-lite, a compile of the Strata engine program; strata_control/shape_engine.py).  Its own installer, install_qwen4; files, sizes, the build rule and the engine-pick
+#: table are strata_control/qwen4_family.py and qwen4_fit.py.  The command line the engine takes is qwen4_family.ENGINE_FILE_FLAGS (provisional until Q4-CORE's CORE-API.md).
+QWEN4_FAMILIES = {
+    qwen4_family.FAMILY: {
+        "title": qwen4_family.TITLE, "by": qwen4_family.BY, "tag": qwen4_family.TAG, "name": qwen4_family.FAMILY, "arch": qwen4_family.ARCH, "qwen4": True, "vision": qwen4_family.DEFAULT_VISION,
+        "about": "a 35B-A3B mixture-of-experts model (3B active, thinking on or off, reads pictures): three builds, Compact for a 12 to 16 GB card, Balanced for 24 GB, Ultra for 32 GB and more",
+        "license": qwen4_family.LICENSE_NOTE,
+        "models": {**{b: {"about": qwen4_family.BUILD_ABOUT[b], "ram_gb": int(-(-qwen4_fit.disk_gb(b, "Q4", False, False, False) // 1))} for b in qwen4_family.BUILDS},
+                   # the fourth build, Unsloth's UD-Q4_K_XL GGUF: never recommended by the rule; its second file holds the PLE table
+                   **{b: {"about": qwen4_family.BUILD_ABOUT[b], "ram_gb": int(-(-(qwen4_fit.GGUF_TRUNK_BYTES + qwen4_fit.GGUF_PLE_BYTES) // 10 ** 9))} for b in qwen4_family.GGUF_BUILDS}},
+    }
+}
+
+
+def qwen4_folder(a) -> Path:
+    """Where the Qwen4-35B-A3B files live: --gguf-dir (the person's own folder or file), else <models>/qwen4-35b-a3b."""
+    if getattr(a, "gguf_dir", None):
+        p = Path(a.gguf_dir)
+        return p.parent if p.is_file() else p
+    return Path(getattr(a, "models_dir", None) or (home() / "models")) / qwen4_family.FAMILY
+
+
+def qwen4_offered(a=None) -> bool:
+    """Is Qwen4-35B-A3B in the menu: released (data/qwen4-sources.json), a source set by hand (STRATA_QWEN4_SOURCE), STRATA_QWEN4_SHOW=1, or a model file already in the folder.  Unreleased
+    with none of those, nothing is offered."""
+    try:
+        return qwen4_family.offered(qwen4_folder(a) if a is not None else None)
+    except Exception:                                  # noqa: BLE001 - the menu never fails on this
+        return False
+
+
+def qwen4_have(a, dst: Path) -> bool:
+    if not dst.is_file():
+        return False
+    if done(dst) or bool(getattr(a, "gguf_dir", None)):
+        return True
+    pin = qwen4_family.FILES.get(dst.name)
+    return bool(pin and dst.stat().st_size == pin[0] and not dst.with_name(dst.name + ".part").exists())
+
+
+def qwen4_verify(dst: Path, name: str, own: bool) -> None:
+    size, sha = qwen4_family.FILES[name]
+    verify_sha256(dst, size, sha, own=own)
+
+
+def qwen4_fetch(a, name: str, folder: Path, own: bool) -> Path:
+    """One Qwen4-35B-A3B file in `folder`, whole and checked: already there, or downloaded from the configured sources in order (a source that fails is left for the next one).  The
+    file is checked against its pinned size and SHA-256 (qwen4_family.FILES)."""
+    dst = folder / name
+    if qwen4_have(a, dst):
+        ok(f"{name} already downloaded")
+        qwen4_verify(dst, name, own)
+        return dst
+    if own:
+        fail(f"{dst} is missing", f"put {name} in {folder}, or drop --gguf-dir to download it")
+    srcs = qwen4_family.sources()
+    if not srcs:
+        fail(f"no download source for {name} is configured", f"put the file in {folder} (or set {qwen4_family.SOURCE_ENV} to a base URL that holds it) and run this again")
+    last = None
+    for i, src in enumerate(srcs):
+        urls = qwen4_family.urls_for(name, src)
+        if not urls:
+            continue
+        try:
+            download(urls[0], dst, name)
+            qwen4_verify(dst, name, own)
+            return dst
+        except SystemExit as e:                        # fail() ended this source: the next one gets its turn
+            last = e
+            if i + 1 >= len(srcs):
+                raise
+            warn(f"{name}: that source did not work; trying the next one")
+    if last is not None:
+        raise last
+    fail(f"no source lists {name}")
+
+
+def qwen4_tokenizer_find(name: str, dirs) -> Path | None:
+    """One of the four tokenizer files (qwen4_family.TOKENIZER_FILES) in one of `dirs`, taken only at its pinned size and SHA-256."""
+    size, sha = qwen4_family.TOKENIZER_FILES[name]
+    for d in dirs:
+        p = Path(d) / name
+        try:
+            if p.is_file() and p.stat().st_size == size and _hash_file(p, size) == sha:
+                return p
+        except OSError:
+            continue
+    return None
+
+
+def qwen4_tokenizer_dir(model: Path, out: Path, engine: Path | None, folder: Path | None = None, data: Path | None = None, own: bool = False) -> Path | None:
+    """The tokenizer directory serve reads, for Qwen4-35B-A3B: `out` (<data>/packs/<tag>/tokenizer: vocab.json, merges.txt, the converted tokenizer.json and chat_template.jinja), made from
+    the model's four Hugging Face tokenizer files (qwen4_family.TOKENIZER_FILES: tokenizer.json, tokenizer_config.json, chat_template.jinja, generation_config.json, pinned by size and SHA-256) by
+    strata_tokenizer.extract_hf (pre "qwen35").  The four files are, in this order, 1) already converted at `out`, 2) found beside the model, in the model folder's tokenizer/ folder or in
+    <packs>/tokenizer-hf, 3) downloaded from a configured source (<base>/tokenizer/<name>; never for the person's own files), 4) for the three small ones, the copies Strata ships
+    (tests/data/qwen4).  tokenizer.json is the one with no copy of its own: without it this returns None and setup says the tokenizer is missing."""
+    out = Path(out)
+    if (out / "vocab.json").is_file() and (out / qwen4_family.CHAT_TEMPLATE_FILE).is_file():
+        return out
+    raw = out.parent / (qwen4_family.TOKENIZER_DIR + "-hf")             # the four files as published: the conversion writes tokenizer/ beside it (its tokenizer.json is another file)
+    near = [d for d in (raw, Path(model).parent / qwen4_family.TOKENIZER_DIR if model else None, Path(model).parent if model else None,
+                        Path(folder) / qwen4_family.TOKENIZER_DIR if folder else None, Path(data) / "models" / qwen4_family.FAMILY / qwen4_family.TOKENIZER_DIR if data else None) if d is not None]
+    shipped = ROOT / "tests" / "data" / "qwen4"
+    got: dict = {}
+    for name in qwen4_family.TOKENIZER_FILES:
+        p = qwen4_tokenizer_find(name, near)
+        if p is None and not own:
+            for src in qwen4_family.sources():
+                listed = (src.get("files") or {}).get(name)
+                urls = ([listed] if isinstance(listed, str) else list(listed)) if listed else ([f"{src['base']}/{qwen4_family.TOKENIZER_DIR}/{name}"] if src.get("base") else [])
+                for url in urls:
+                    try:
+                        raw.mkdir(parents=True, exist_ok=True)
+                        download(url, raw / name, name)
+                        size, sha = qwen4_family.TOKENIZER_FILES[name]
+                        verify_sha256(raw / name, size, sha)
+                        p = raw / name
+                        break
+                    except SystemExit:
+                        warn(f"{name}: that source did not work")
+                if p is not None:
+                    break
+        if p is None and name != qwen4_family.TOKENIZER_FILE:
+            p = (shipped / name) if (shipped / name).is_file() else None      # the three small files ship with Strata (its own vendored copies, not checked against the pins)
+            if p is not None:
+                say(f"  {name}: using the copy that ships with Strata")
+        if p is None:
+            return None
+        got[name] = p
+    raw.mkdir(parents=True, exist_ok=True)
+    for name, p in got.items():
+        if p.parent != raw:
+            shutil.copyfile(p, raw / name)
+    if str(ROOT / "tools") not in sys.path:                            # the Control that runs setup (packaged app) has no tools folder on its path
+        sys.path.insert(0, str(ROOT / "tools"))
+    import strata_tokenizer
+    strata_tokenizer.extract_hf(raw, out.parent, pre=qwen4_family.TOKENIZER_PRE)         # writes <out.parent>/tokenizer/
+    return out if (out / "vocab.json").is_file() else None
+
+
+def qwen4_vision_wanted(a) -> bool:
+    """Pictures are on by default (the Vision shard is in the download set); `--vision no` / `none` leaves it out."""
+    return getattr(a, "vision", None) not in ("no", "none")
+
+
+def qwen4_mtp_choice(a) -> str | None:
+    """What the person said about the MTP sidecar: "auto", "on", "off", or None (nothing: the family default, auto)."""
+    word = getattr(a, "mtp", None)
+    return word if word in qwen4_family.MTP_MODES else None
+
+
+def qwen4_mtp_mode(a) -> str:
+    """"auto" (the default: the engine decides at start), "on" (forced) or "off" (no sidecar)."""
+    choice = qwen4_mtp_choice(a)
+    if choice in ("on", "off"):
+        return choice
+    return qwen4_family.DEFAULT_MTP_MODE if qwen4_family.DEFAULT_MTP else "off"
+
+
+def qwen4_gguf_bytes(role: str) -> int:
+    """The size of one file of the UD-Q4_K_XL build: the pinned size when qwen4_family.GGUF_FILES has one, else the estimate of qwen4_fit (nothing is pinned until lane Q4-GGUF reports)."""
+    pinned = qwen4_family.GGUF_FILES[role][1]
+    if pinned:
+        return int(pinned)
+    return {"shard1": qwen4_fit.GGUF_TRUNK_BYTES, "shard2": qwen4_fit.GGUF_PLE_BYTES, "mmproj": qwen4_fit.GGUF_MMPROJ_BYTES, "mtp": qwen4_fit.GGUF_MTP_BYTES}[role]
+
+
+def qwen4_gguf_download_gb(vision: bool = True, mtp: bool = True, loop: bool = False) -> float:
+    n = qwen4_gguf_bytes("shard1") + qwen4_gguf_bytes("shard2") + (qwen4_gguf_bytes("mmproj") if vision else 0) + (qwen4_gguf_bytes("mtp") if mtp else 0) + (qwen4_fit.LOOP_BYTES if loop else 0)
+    return n / 1e9
+
+
+def qwen4_gguf_advise(vram_gib, ram_gib, *, unified: bool = False, ctx=None, vision: bool = True, mtp: bool = True, loop: bool = False, disk_free_gb=None) -> dict:
+    """Where the UD-Q4_K_XL build lives on this PC, the same answer as qwen4_fit.advise gives for the other builds (the rule never recommends this build): the trunk on the card, what does not fit
+    in RAM, the PLE table (shard 2) in RAM or in the one pool.  Estimates (qwen4_fit.GGUF_*) until the real sizes are pinned."""
+    F = qwen4_fit
+    need = (F.GGUF_TRUNK_BYTES + (F.GGUF_MTP_BYTES if mtp else 0) + (F.LOOP_BYTES if loop else 0)) / F.GIB + F.kv_gib(ctx) + F.WORK_GIB
+    ple = F.GGUF_PLE_BYTES / F.GIB
+    if unified:
+        pool = float(vram_gib or ram_gib or 0.0)
+        ram_need = need + ple + F.UMA_RESERVE_GIB
+        mode = "unified" if need + ple <= pool - F.UMA_RESERVE_GIB else "short"
+    else:
+        v = float(vram_gib or 0.0)
+        spill = max(0.0, need - v)
+        ram_need = ple + spill + F.OS_RESERVE_GIB
+        mode = "short" if float(ram_gib or 0.0) - F.OS_RESERVE_GIB < ple + spill else ("resident" if spill <= 0.0 else "hybrid")
+    warnings = []
+    if mode == "short":
+        warnings.append(f"UD-Q4_K_XL needs about {ram_need:.0f} GiB of memory in all (video memory and RAM together); this PC has less, so it may not load or may be very slow. A smaller build is better here.")
+    elif not unified and vram_gib and vram_gib < F.GGUF_VRAM_MIN_GIB:
+        warnings.append(f"A card of {vram_gib:.0f} GB holds only part of UD-Q4_K_XL; the rest of the model is read from RAM, which is slower.")
+    dl = qwen4_gguf_download_gb(vision, mtp, loop)
+    if disk_free_gb is not None and disk_free_gb < dl + F.DISK_MARGIN_GB:
+        warnings.append(f"The download is {dl:.1f} GB and the disk has {disk_free_gb:.1f} GB free; free some space first.")
+    return {"build": qwen4_family.GGUF_BUILD, "ple": None, "mode": mode, "mode_words": F.MODE_WORDS[mode], "vram_need_gib": round(need, 2), "ram_need_gib": round(ram_need, 2),
+            "download_gb": round(dl, 2), "files": qwen4_family.gguf_files_of(vision, mtp), "warnings": warnings, "recommended": F.recommend(vram_gib, ram_gib, unified=unified, ctx=ctx), "backend": None}
+
+
+def qwen4_gguf_urls(role: str) -> list:
+    """Where one file of the UD-Q4_K_XL build comes from: a source the person or the feed lists it under (qwen4_family.sources files map), then Unsloth's Hugging Face repo."""
+    name = qwen4_family.GGUF_FILES[role][0]
+    remote = qwen4_family.GGUF_REMOTE.get(role, name)
+    out: list = []
+    for src in qwen4_family.sources():
+        listed = (src.get("files") or {}).get(name)
+        if listed:
+            out += [listed] if isinstance(listed, str) else list(listed)
+    out.append(f"https://huggingface.co/{qwen4_family.GGUF_REPO}/resolve/{qwen4_family.GGUF_REVISION or 'main'}/{remote}")
+    return out
+
+
+def qwen4_gguf_have(a, dst: Path, size) -> bool:
+    if not dst.is_file() or dst.with_name(dst.name + ".part").exists():
+        return False
+    return bool(done(dst) or getattr(a, "gguf_dir", None) or size is None or dst.stat().st_size == size)
+
+
+def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool) -> Path:
+    """One file of the UD-Q4_K_XL build in `folder` (its folder-less name: the MTP file lives under MTP/ in the repo, beside the shards here).  A pinned size and hash are checked; a file with no
+    pin yet is taken at any size, with one plain notice (nothing is verified by hash)."""
+    name, size, sha = qwen4_family.GGUF_FILES[role]
+    base = name.rsplit("/", 1)[-1]
+    dst = folder / base
+    if qwen4_gguf_have(a, dst, size):
+        ok(f"{base} already downloaded")
+    else:
+        if own:
+            fail(f"{dst} is missing", f"put {base} in {folder}, or drop --gguf-dir to download it")
+        urls = qwen4_gguf_urls(role)
+        last = None
+        for i, url in enumerate(urls):
+            try:
+                download(url, dst, base)
+                last = None
+                break
+            except SystemExit as e:                    # fail() ended this source: the next one gets its turn
+                last = e
+                if i + 1 < len(urls):
+                    warn(f"{base}: that source did not work; trying the next one")
+        if last is not None:
+            raise last
+    if size is not None and sha:
+        verify_sha256(dst, size, sha, own=own)
+    elif size is not None and dst.stat().st_size != size and not own:
+        fail(f"{base} is {dst.stat().st_size:,} bytes, not the {size:,} it should be", "delete it and run this again")
+    else:
+        say(f"  {base}: no pinned size or SHA-256 for this file yet, so it is used as downloaded and not checked")
+    return dst
+
+
+def qwen4_gguf_tool(rel: str, what: str) -> Path:
+    """A preparation tool of the UD-Q4_K_XL build (tools/qwen4_split_gguf.py, tools/mtp_qwen4_rt.py): its path, or one plain sentence and a stop when this Strata does not have it."""
+    p = ROOT / rel
+    if not p.is_file():
+        fail(f"the tool that {what} ({rel}) is not in this Strata yet, so the UD-Q4_K_XL build cannot be prepared", "choose Compact, Balanced or Ultra, or update Strata")
+    return p
+
+
+def qwen4_gguf_prepare(folder: Path, shard1: Path, pack: Path) -> Path:
+    """Step 6 of the UD-Q4_K_XL build: the 40-block trunk view (tools/qwen4_split_gguf.py writes it beside the shards), then the pack (tools/iq_pack.py: the experts as the GGUF stores them, and the
+    tokenizer).  Each is skipped when it is already there.  Returns the trunk file."""
+    trunk = folder / qwen4_family.GGUF_TRUNK_VIEW
+    if not (trunk.is_file() and trunk.stat().st_size > 0 and trunk.stat().st_mtime >= shard1.stat().st_mtime):
+        say("  Preparing the trunk view of the model for the engine (a few minutes, one time) ...")
+        run([sys.executable, str(qwen4_gguf_tool(qwen4_family.GGUF_SPLIT_TOOL, "prepares the UD-Q4_K_XL file for the engine")), "--gguf", str(shard1), "--out", str(trunk)])
+    if not (pack / "native_experts.txt").exists() or not (pack / "tokenizer" / "vocab.json").exists():
+        run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(trunk), "--out", str(pack), "--compat-bf16"])
+    return trunk
+
+
+def qwen4_gguf_mtp_rt(folder: Path, mtp_gguf: Path) -> Path | None:
+    """The MTP sidecar of the UD-Q4_K_XL build as the engine's drafter runtime (tools/mtp_qwen4_rt.py writes <folder>/mtp-rt from the sidecar's GGUF).  None (with one warning, MTP off) when this
+    Strata has no such tool or the conversion failed: MTP is optional and never stops the install."""
+    rt = folder / qwen4_family.GGUF_MTP_RT
+    if (rt / "dense.bin").is_file():
+        return rt
+    tool = ROOT / qwen4_family.GGUF_MTP_TOOL
+    if not tool.is_file():
+        warn(f"the tool that prepares the MTP sidecar ({qwen4_family.GGUF_MTP_TOOL}) is not in this Strata yet: MTP is off for this build")
+        return None
+    try:
+        rt.mkdir(parents=True, exist_ok=True)
+        run([sys.executable, str(tool), "--gguf", str(mtp_gguf), "--out", str(rt)])
+    except (SystemExit, subprocess.SubprocessError, OSError) as e:
+        warn(f"the MTP sidecar could not be prepared ({e}): MTP is off for this build")
+        return None
+    return rt
+
+
+def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, vision, mtp_mode, effort, loop_on, ple_asked):
+    """Steps 2-7 for the fourth Qwen4-35B-A3B build, Unsloth's UD-Q4_K_XL GGUF (community-supported), run by the same engine of the shape q4_lite: the two shards (shard 2 holds the PLE table:
+    no separate PLE download), the picture reader and the MTP sidecar when wanted, the trunk view and the pack prepared at install, the engine arguments from qwen4_family.gguf_engine_args."""
+    qwen4_gguf_tool(qwen4_family.GGUF_SPLIT_TOOL, "prepares the UD-Q4_K_XL file for the engine")       # before anything is downloaded
+    if ple_asked:
+        warn("--ple does not apply to UD-Q4_K_XL: its second file holds the PLE table")
+    adv = qwen4_gguf_advise(vram_gib if not unified else None, ram_gib, unified=unified, ctx=ctx, vision=vision, mtp=mtp_mode != "off", loop=loop_on)
+    say()
+    say(f"  {qwen4_family.GGUF_ABOUT}.")
+    say(f"  Memory plan for this PC: {adv['mode_words']}")
+    say(f"    about {adv['vram_need_gib']:.1f} GiB of video memory for the trunk, {adv['ram_need_gib']:.1f} GiB of RAM (the PLE table in the second file and what does not fit the card)")
+    for w in adv["warnings"]:
+        warn(w)
+    left = 0.0
+    roles = ["shard1", "shard2"] + (["mmproj"] if vision else []) + (["mtp"] if mtp_mode != "off" else [])
+    for r in roles:
+        base = qwen4_family.GGUF_FILES[r][0].rsplit("/", 1)[-1]
+        p = folder / base
+        if not qwen4_gguf_have(a, p, qwen4_family.GGUF_FILES[r][1]):
+            part = p.with_name(p.name + ".part")
+            left += (qwen4_gguf_bytes(r) - (part.stat().st_size if part.is_file() else 0)) / 1e9
+    if not (folder / qwen4_family.GGUF_TRUNK_VIEW).is_file():
+        left += qwen4_family.GGUF_INSTALL_EXTRA_GB                   # the trunk view (24.1 GB), the pack and the MTP runtime are written at install
+        say(f"  The install also writes about {qwen4_family.GGUF_INSTALL_EXTRA_GB:.0f} GB of prepared files beside the download.")
+    free = free_gb(folder) if folder.exists() or folder.parent.exists() else None
+    if left and free is not None and free < left:
+        fail(f"not enough free disk space in {folder}: need ~{left:.0f} GB, {free:.0f} GB free", ("use --data-dir on a bigger drive (strata launch --data-dir)" if CONTROL else "use --models-dir on a bigger drive"))
+    if left and free is not None and free < left + 1:
+        warn(f"little free disk space in {folder}: {free:.1f} GB free for about {left:.1f} GB. Setup goes on and should fit")
+
+    step(3, "Python packages")
+    pip_install(runtime_packages(), "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil, textual (the screens)")
+
+    step(4, "the Qwen4-35B-A3B engine")
+    SHAPE_ENGINE.clear()
+    SHAPE_ENGINE["shape"], SHAPE_ENGINE["title"] = qwen4_family.SHAPE, fam["title"]
+    llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, amd, cuda_tk, "none")
+    if meta.get("component") != "missing":
+        ok(f"engine: {Path(eng) / qwen4_family.EXE}")
+
+    step(5, f"downloading {fam['title']} {model}")
+    shard1 = qwen4_gguf_fetch(a, "shard1", folder, own)
+    shard2 = qwen4_gguf_fetch(a, "shard2", folder, own)
+    mmproj = mtp_gguf = None
+    if vision:
+        try:
+            mmproj = qwen4_gguf_fetch(a, "mmproj", folder, own)
+        except SystemExit:
+            warn("the picture reader could not be fetched: pictures are off (run this again when it can, or put the file in " + str(folder) + ")")
+    if mtp_mode != "off":
+        try:
+            mtp_gguf = qwen4_gguf_fetch(a, "mtp", folder, own)
+        except SystemExit:
+            warn("the MTP sidecar could not be fetched: MTP is off (run this again when it can, or put the file in " + str(folder) + ")")
+    ok(f"model files: {shard1.name}, {shard2.name}")
+
+    step(6, "preparing the model for Strata")
+    data, _ = data_folder_for(a)
+    pack = data / "packs" / tag.lower()
+    trunk = qwen4_gguf_prepare(folder, shard1, pack)
+    ok(f"model prepared: {trunk}")
+    tokdir = pack / "tokenizer"
+    if not (tokdir / "vocab.json").is_file():
+        tokdir = qwen4_tokenizer_dir(trunk, tokdir, None, folder) or tokdir
+    ok(f"tokenizer: {tokdir}")
+
+    step(7, "writing the start script")
+    loop_path = qwen4_optional(a, qwen4_family.LOOP_FILE, folder, own, trunk, [data / "models" / qwen4_family.FAMILY], "Loop") if loop_on else None
+    ok(f"Loop: on ({loop_path.name}). {qwen4_family.LOOP_WORDS}" if loop_path is not None else f"Loop: off. {qwen4_family.LOOP_WORDS} (--loop on turns it on)")
+    mtp_rt = qwen4_gguf_mtp_rt(folder, mtp_gguf) if mtp_gguf is not None else None
+    ok(f"MTP: {'on' if mtp_mode == 'on' else 'auto (the engine decides at start whether it pays here)'} ({mtp_rt.name})" if mtp_rt is not None else "MTP: off")
+    ok("pictures: " + (f"on ({mmproj.name})" if mmproj is not None else "off"))
+    profile = folder / qwen4_family.GGUF_PROFILE_FILE                   # the uniform expert profile the engine wants beside the pack (81,944 B)
+    if not profile.is_file():
+        qwen4_family.write_uniform_profile(profile)
+    reader = Path(eng) / VEXE
+    if mmproj is not None and not reader.is_file():
+        warn(f"the picture reader program ({VEXE}) is not in the engine package yet: pictures are off for now")
+        mmproj = None
+    args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack, profile=profile, vision=mmproj, loop=loop_path, ctx=ctx)         # the MTP runtime is a config key, turned into --mtp <rt> --spec 4 --spec-min-p 0.5 (in place of --spec 2) at the start
+    cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir), "model_name": qwen4_family.model_key(model), "arch": fam["arch"],
+           "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off",
+           qwen4_family.EFFORT_CONFIG_KEY: effort, "thinking": "off" if effort == "off" else "on"}
+    if backend != "cuda":
+        cfg["backend"] = backend
+    if loop_path is not None:
+        cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
+    if mmproj is not None:                                              # pictures: strata-vision reads the mmproj on the CPU, the server adds --vision (docs/QWEN4_35B.md section 10)
+        cfg["vision"] = {"exe": str(reader), "mmproj": str(mmproj), "model": str(trunk), "gpu": False, "max_tokens": vision_tokens(getattr(a, "vision_tokens", None), "cpu", None),
+                         "threads": vision_threads()}
+    if mtp_rt is not None:
+        cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_rt)
+        cfg[qwen4_family.MTP_MODE_KEY] = "on" if mtp_mode == "on" else "auto"
+    if isinstance(getattr(a, "_roles", None), dict):
+        from strata_control import gpu_roles as GR
+        rcards = getattr(a, "_roles_cards", None) or [gpu]
+        cfg.update(GR.mirror(GR.parse_saved(a._roles) or a._roles, rcards))
+        cfg["gpus_asked"] = True
+    elif gpu.get("count", 1) > 1 or a.gpu is not None:
+        cfg["gpu"] = gpu["index"]
+        cfg["gpus_asked"] = True
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    if a.browser is not None:
+        cfg["open_browser"] = a.browser
+    cfg_path = home() / f"strata-{tag.lower()}.json"
+    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
+    script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
+    ok(f"start script: {script.name}")
+    say()
+    say("All set.")
+    say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: {qwen4_family.FAMILY})")
+    say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
+    say(f"  Loop:             {'on' if loop_path is not None else 'off'}. {qwen4_family.LOOP_WORDS} Change it with --loop on|off")
+    say(f"  Effort:           {qwen4_family.EFFORT_WORDS[effort]} by default (how much it thinks; a request can ask the other way); change it with --effort off|low|high|xhigh")
+    say(f"  Next time:        just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script.name}) - it starts right away")
+    if a.no_start:
+        return 0
+    return start(cfg_path, port)
+
+
+def qwen4_effort(a) -> str:
+    """The thinking effort of the start: `--effort off|low|high|xhigh`, else `--thinking on|off` as its alias (on = high), else the family default (off)."""
+    return qwen4_family.effort_of(getattr(a, "effort", None)) or qwen4_family.effort_of(getattr(a, "thinking", None)) or qwen4_family.DEFAULT_EFFORT
+
+
+def qwen4_loop_wanted(a) -> bool:
+    """Loop (2 steps: the model runs each word twice): `--loop on|off`, off unless asked (qwen4_family.DEFAULT_LOOP).  Its file is fetched only when it is on."""
+    word = getattr(a, "loop", None)
+    return word == "on" if word in ("on", "off") else bool(qwen4_family.DEFAULT_LOOP)
+
+
+def qwen4_ple_choice(a) -> str | None:
+    """`--ple q4|q8` as the family's word ("Q4" / "Q8"), or None (nothing said: the fit rule decides)."""
+    word = str(getattr(a, "ple", None) or "").upper()
+    return word if word in qwen4_family.PLE_KINDS else None
+
+
+def qwen4_backend(a, hip) -> str:
+    """The engine backend of this computer: "metal" on a Mac, "hip" with an AMD card, else "cuda".  Intel (SYCL) has no Qwen4 engine: install_qwen4 says so before this is used."""
+    return "metal" if sys.platform == "darwin" else "hip" if hip else "cuda"
+
+
+def qwen4_optional(a, name: str, folder: Path, own: bool, model: Path | None, extra_dirs=(), what: str = "") -> Path | None:
+    """An optional file of the family (the Vision shard, the MTP sidecar): beside the model, in the data folder's family folder, or downloaded from a configured source.  None (with one
+    warning) when it is nowhere and cannot be fetched: a missing optional file never stops the install."""
+    found = qwen4_family.find_file(name, model, [folder, *extra_dirs])
+    if found is not None and (own or qwen4_have(a, found)):
+        return found
+    if own:
+        warn(f"{name} is not beside your file: {what or name} is off (put it in {folder} to use it)")
+        return None
+    try:
+        return qwen4_fetch(a, name, folder, False)
+    except SystemExit:
+        warn(f"{name} could not be fetched: {what or name} is off (run this again when a source has it, or put the file in {folder})")
+        return None
+
+
+def qwen4_engine_args(model, ple, loop, vision, ctx) -> list:
+    """The engine arguments of a Qwen4-35B-A3B start: the files and the context, from qwen4_family.engine_args (the ONE table of flags).  The MTP sidecar is NOT in them: it is kept in the run config's
+    `qwen4_mtp` (Control reads an `--mtp <folder>` as Flash-Next's draft layer) and turned into the engine's flags at the start."""
+    return qwen4_family.engine_args(model, ple=ple, loop=loop, vision=vision, ctx=ctx)
+
+
+def qwen4_pick_engine(a, gpu, hip, backend: str) -> None:
+    """The engine-pick table (strata_control/qwen4_fit.py ENGINE_PICK) for this card: says plainly how far Qwen4-35B-A3B was run on it.  Intel and Strix Halo are not offered (they are the
+    owner's own work): that stops here with one sentence; any other card without a tested engine is a warning, never a refusal."""
+    if getattr(a, "backend", None) == "sycl":
+        fail("Qwen4-35B-A3B is not offered on Intel Arc cards in this release", "choose another model, or use a PC with an NVIDIA or AMD card (or a Mac)")
+    arch = (gpu or {}).get("arch")
+    pick = qwen4_fit.engine_pick(backend, arch)
+    if backend == "hip" and str(arch or "").split(":")[0].lower() in qwen4_fit.NOT_OFFERED_GFX:
+        fail(pick["words"], "choose another model, or use a PC with an NVIDIA card or a discrete Radeon card (RX 6000, 7000 or 9000 series)")
+    if pick["level"] != "tested":
+        warn(pick["words"])
+
+
+def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
+    """Steps 2-7 for Qwen Qwen4-35B-A3B (QWEN4_FAMILIES): the build (recommended by strata_control/qwen4_fit.py for this PC's video memory and RAM, any build can be chosen), the PLE table
+    (Q4, or Q8_0 when the RAM allows; --ple), the context, the engine of the shape q4_lite (component strata-q4-lite, fetched through the signed feed like a model shape's), the files
+    (pinned sizes and SHA-256, from the configured sources or already in the folder), the tokenizer, the config and the start script."""
+    fam = QWEN4_FAMILIES[family]
+    say()
+    say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
+    ok(f"model: {fam['title']}")
+    say(f"  Its license: {fam['license']}")
+    backend = qwen4_backend(a, hip)
+    qwen4_pick_engine(a, gpu, hip, backend)
+    vram_gib, ram_gib, unified = hy4_pc(gpu, ram)
+    vision = qwen4_vision_wanted(a)
+    mtp_mode = qwen4_mtp_mode(a)
+    effort = qwen4_effort(a)
+    loop_on = qwen4_loop_wanted(a)
+    ple_asked = qwen4_ple_choice(a)
+    rec = qwen4_fit.recommend(vram_gib, ram_gib, unified=unified)
+    model = a.model
+    if model and model not in qwen4_family.ALL_BUILDS:
+        fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(qwen4_family.ALL_BUILDS))
+    if not model:                                      # the build: asked (the recommended one is the default), or the recommended one with --yes
+        if a.yes or getattr(a, "gguf_dir", None):
+            model = rec["build"] if not getattr(a, "gguf_dir", None) else (qwen4_family.build_of_file(a.gguf_dir) or rec["build"])
+        else:
+            say()
+            say("  Builds (the PLE table and the other small files come with every one):")
+            for i, r in enumerate(qwen4_fit.rows(vram_gib, ram_gib, unified=unified), 1):
+                say(f"  {i}) {r['build']:9s} {qwen4_family.BUILD_ABOUT[r['build']]}; download {r['download_gb']:.0f} GB   <- {qwen4_fit.MODE_WORDS[r['mode']]}"
+                    + ("   (recommended)" if r["recommended"] else ""))
+            for i, g in enumerate(qwen4_family.GGUF_BUILDS, len(qwen4_family.BUILDS) + 1):          # the fourth build is offered, never recommended
+                say(f"  {i}) {g:9s} {qwen4_family.BUILD_ABOUT[g]}; download about {qwen4_gguf_download_gb():.0f} GB")
+            model = qwen4_family.ALL_BUILDS[int(ask("Which build?", [str(i) for i in range(1, len(qwen4_family.ALL_BUILDS) + 1)], str(qwen4_family.BUILDS.index(rec["build"]) + 1), a.yes)) - 1]
+    ok(f"size: {model}")
+    ctx = a.context or qwen4_family.DEFAULT_CONTEXT
+    if not a.context and not a.yes:
+        ctxs = qwen4_family.CONTEXTS
+        say()
+        say(f"  Context length = how much text the model can see at once ({qwen4_family.DEFAULT_CONTEXT // 1024}K by default).")
+        for i, c in enumerate(ctxs, 1):
+            say(f"  {i}) {c // 1024}K tokens" + ("   (recommended)" if c == qwen4_family.DEFAULT_CONTEXT else ""))
+        ctx = ctxs[int(ask("Context?", [str(i) for i in range(1, len(ctxs) + 1)], str(ctxs.index(qwen4_family.DEFAULT_CONTEXT) + 1), a.yes)) - 1]
+    if ctx > qwen4_family.MAX_CONTEXT:
+        warn(f"{ctx} tokens is beyond the {qwen4_family.MAX_CONTEXT} the model was trained for")
+    ok(f"context: {ctx} tokens")
+    tag = run_tag(a, family, fam, model)
+    folder = qwen4_folder(a)
+    own = bool(getattr(a, "gguf_dir", None))
+    if qwen4_family.is_gguf_build(model):              # the fourth build: Unsloth's GGUF, prepared at install (its own steps 2-7 below)
+        return install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, model=model, ctx=ctx, tag=tag, folder=folder, own=own, backend=backend, vram_gib=vram_gib, ram_gib=ram_gib,
+                                  unified=unified, vision=vision, mtp_mode=mtp_mode, effort=effort, loop_on=loop_on, ple_asked=ple_asked)
+    local_native = None
+    if own and Path(a.gguf_dir).is_file() and Path(a.gguf_dir).suffix.lower() == ".strata" and Path(a.gguf_dir).name not in qwen4_family.FILES:
+        local_native = Path(a.gguf_dir)                # the person's own .strata (a fine-tune or another build): used as it is, never hash-checked
+        own_strata_check(local_native)
+    adv = qwen4_fit.advise(vram_gib if not unified else None, ram_gib, unified=unified, ctx=ctx, build=model, ple=ple_asked, vision=vision, mtp=mtp_mode != "off", loop=loop_on, backend=backend)
+    ple = ple_asked or adv["ple"]
+    say()
+    say(f"  Memory plan for this PC: {adv['mode_words']}; the PLE table is {ple}" + (" (Q8_0: the RAM holds it)" if ple == "Q8" and not ple_asked else ""))
+    say(f"    about {adv['vram_need_gib']:.1f} GiB of video memory for the whole build, {adv['ram_need_gib']:.1f} GiB of RAM (the PLE table and what does not fit the card)")
+    for w in adv["warnings"]:
+        warn(w)
+    if backend == "metal":
+        say("  Mac engine: the model and the PLE table share the one memory pool.")
+    files = qwen4_family.files_of(model, vision=False, mtp=False, ple=ple, loop=False)       # model and PLE table: required; the Vision shard, the MTP sidecar and the Loop file are fetched on their own below
+    if local_native is not None:
+        files = [n for n in files if n != qwen4_family.build_file(model)]
+    left = 0.0
+    want = list(files) + ([qwen4_family.VISION_FILE] if vision and not own else []) + ([qwen4_family.MTP_FILE] if mtp_mode != "off" and not own else []) + ([qwen4_family.LOOP_FILE] if loop_on and not own else [])
+    for n in want:
+        p = folder / n
+        if not qwen4_have(a, p) and not (n in (qwen4_family.VISION_FILE, qwen4_family.MTP_FILE, qwen4_family.LOOP_FILE) and qwen4_family.find_file(n, None, [folder])):
+            part = p.with_name(p.name + ".part")
+            left += (qwen4_family.FILES[n][0] - (part.stat().st_size if part.is_file() else 0)) / 1e9
+    free = free_gb(folder) if folder.exists() or folder.parent.exists() else None
+    if left and free is not None and free < left:
+        fail(f"not enough free disk space in {folder}: need ~{left:.0f} GB, {free:.0f} GB free", ("use --data-dir on a bigger drive (strata launch --data-dir)" if CONTROL else "use --models-dir on a bigger drive"))
+    if left and free is not None and free < left + 1:
+        warn(f"little free disk space in {folder}: {free:.1f} GB free for about {left:.1f} GB. Setup goes on and should fit")
+    if a.rope_scaling or a.rope_scale or a.kv or a.resident_budget_gib is not None or a.low_ram not in (None, "auto"):
+        warn(f"--rope-scaling / --kv / --resident-budget-gib / --low-ram are Flash-Next settings: {fam['title']} does not use them")
+
+    step(3, "Python packages")
+    pip_install(runtime_packages(), "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil, textual (the screens)")
+
+    step(4, "the Qwen4-35B-A3B engine")
+    SHAPE_ENGINE.clear()
+    SHAPE_ENGINE["shape"], SHAPE_ENGINE["title"] = qwen4_family.SHAPE, fam["title"]
+    llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, amd, cuda_tk, "none")
+    engine_program = None
+    if meta.get("component") == "missing":
+        pass                                           # no engine yet: the files download now, the engine is looked up when the model loads (set up again to finish the tokenizer)
+    else:
+        engine_program = Path(eng) / qwen4_family.EXE
+        ok(f"engine: {engine_program}")
+
+    step(5, f"downloading {fam['title']} {model}")
+    paths = {n: qwen4_fetch(a, n, folder, own) for n in files}
+    model_path = local_native if local_native is not None else paths[qwen4_family.build_file(model)]
+    ok(f"model file: {model_path}")
+
+    step(6, "preparing the model for Strata")
+    data, _ = data_folder_for(a)
+    tokdir = qwen4_tokenizer_dir(model_path, data / "packs" / tag.lower() / "tokenizer", engine_program, folder, data, own)
+    if tokdir is None:
+        warn("the tokenizer is missing: its files (tokenizer.json and three small ones) were not found beside the model and no source could give them. Run this again once they can be fetched (nothing is downloaded twice)")
+        tokdir = data / "packs" / tag.lower() / "tokenizer"
+    else:
+        ok(f"tokenizer: {tokdir}")
+
+    step(7, "writing the start script")
+    extra = [data / "models" / qwen4_family.FAMILY]
+    vis_path = qwen4_optional(a, qwen4_family.VISION_FILE, folder, own, model_path, extra, "pictures") if vision else None
+    ok("pictures: " + (f"on ({vis_path.name})" if vis_path is not None else "off"))
+    mtp_path = qwen4_optional(a, qwen4_family.MTP_FILE, folder, own, model_path, extra, "MTP") if mtp_mode != "off" else None
+    ok(f"MTP: {'on' if mtp_mode == 'on' else 'auto (the engine decides at start whether it pays here)'} ({mtp_path.name})" if mtp_path is not None else "MTP: off")
+    loop_path = qwen4_optional(a, qwen4_family.LOOP_FILE, folder, own, model_path, extra, "Loop") if loop_on else None
+    ok(f"Loop: on ({loop_path.name}). {qwen4_family.LOOP_WORDS}" if loop_path is not None else f"Loop: off. {qwen4_family.LOOP_WORDS} (--loop on turns it on)")
+    args = qwen4_engine_args(model_path, paths.get(qwen4_family.ple_file(ple)), loop_path, vis_path, ctx)
+    cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir), "model_name": qwen4_family.model_key(model), "arch": fam["arch"],
+           "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off",
+           qwen4_family.EFFORT_CONFIG_KEY: effort, "thinking": "off" if effort == "off" else "on"}
+    if backend != "cuda":
+        cfg["backend"] = backend
+    if loop_path is not None:
+        cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)                          # absent = Loop off
+    if mtp_path is not None:
+        cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_path)
+        cfg[qwen4_family.MTP_MODE_KEY] = "on" if mtp_mode == "on" else "auto"        # "on" forces it, "auto" lets the engine decide
+    if isinstance(getattr(a, "_roles", None), dict):
+        from strata_control import gpu_roles as GR
+        rcards = getattr(a, "_roles_cards", None) or [gpu]
+        cfg.update(GR.mirror(GR.parse_saved(a._roles) or a._roles, rcards))
+        cfg["gpus_asked"] = True
+    elif gpu.get("count", 1) > 1 or a.gpu is not None:
+        cfg["gpu"] = gpu["index"]
+        cfg["gpus_asked"] = True
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    if a.browser is not None:
+        cfg["open_browser"] = a.browser
+    cfg_path = home() / f"strata-{tag.lower()}.json"
+    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
+    script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
+    ok(f"start script: {script.name}")
+    say()
+    say("All set.")
+    say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: {qwen4_family.FAMILY})")
+    say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
+    say(f"  Loop:             {'on' if loop_path is not None else 'off'}. {qwen4_family.LOOP_WORDS} Change it with --loop on|off")
+    say(f"  Effort:           {qwen4_family.EFFORT_WORDS[effort]} by default (how much it thinks; a request can ask the other way); change it with --effort off|low|high|xhigh")
+    say(f"  Next time:        just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script.name}) - it starts right away")
+    if a.no_start:
+        return 0
+    return start(cfg_path, port)
+
+
+def mac_qwen4_setup(a) -> int:
+    """Qwen Qwen4-35B-A3B on a Mac (Apple Silicon, Metal): unified memory, the model and the PLE table in the one pool, the q4_lite Metal engine component.  The same installer as every
+    other platform (install_qwen4 with the Metal backend); this only does what the Mac needs before it: the check of the Mac and the unified-memory card."""
+    from strata_control import mac_fit as MF
+    say("Strata - Qwen Qwen4-35B-A3B on a Mac (Apple Silicon, Metal)")
+    step(1, "checking your Mac")
+    info = MF.mac_info()
+    ram = float(info["ram_gb"] or ram_gb())
+    ok(f"{info['chip']}, {ram:.0f} GB unified memory, macOS {info['macos'] or '?'}")
+    problems = MF.mac_problems(info, need_compiler=False)
+    for p in problems:
+        warn(p)
+    data, _ = data_folder_for(a)
+    if a.models_dir is None:
+        a.models_dir = str(data / "models")
+    free = free_gb(data if data.exists() else home())
+    ok(f"free disk: {free:.0f} GB at {data}")
+    if a.check:
+        return 1 if problems else 0
+    if problems:
+        fail(problems[0])
+    gpu = {"index": 0, "name": info["chip"], "vendor": "apple", "vram_gb": 0.0, "unified_gb": ram, "uma": True, "count": 1}
+    return install_qwen4(a, a.family or qwen4_family.FAMILY, gpu, False, False, None, False, a.port or 8080, ram, None)
+
+
 def install_hy4_flash(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     """Steps 2-7 for Tencent Hy4-Flash (HY4_FAMILIES): the build (recommended by strata_control/hy4_fit.py for this PC's RAM and card, any build can be chosen), the context, the
     engine program strata-hy4 (its own component, fetched through the signed feed like a model shape's), the build's file and the Engram shard every build shares (pinned sizes
@@ -12582,24 +13246,28 @@ def main() -> int:
     _hy4_ask = _peek("--family") in HY4_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in HY4_FAMILIES["hy4-flash"]["models"])
     _ink_ask = _peek("--family") in INKLING_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in sizes_of_family(INKLING_FAMILIES["inkling-2-mini"]))
     _ling_ask = _peek("--family") in LING32_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in sizes_of_family(LING32_FAMILIES[ling32_family.FAMILY]))
+    _q4_ask = _peek("--family") in QWEN4_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in qwen4_family.BUILDS)      # (UD-Q4_K_XL alone is Unsloth's Flash-Next size: the fourth Qwen4 build needs --family)
+    _ink_ask = _ink_ask or _q4_ask                    # Qwen4-35B-A3B goes on below like Inkling-2-Mini (its own Mac path, mac_qwen4_setup)
     if sys.platform == "darwin" and not CONTROL and not _hy4_ask and not _ink_ask and not _ling_ask:       # a Mac: metal/setup_mac.py (the Metal engine); the app (Control mode), Hy4-Flash and Inkling-2-Mini go on below.
         return mac_setup(sys.argv[1:])                 # (after the retired names above, so a Mac gets the same sentence and exit 2, M1 11-16)
-    if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES}) \
+    if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES}) \
             or (_peek("--model") and not _peek("--family") and model_alias(_peek("--model")) not in MODELS
-                and not any(model_alias(_peek("--model")) in sizes_of_family(f) for f in {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES}.values())):
+                and not any(model_alias(_peek("--model")) in sizes_of_family(f) for f in {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES}.values())):
         feed_models_setup(_peek("--feed"))             # a name the built-in tables do not know may be a model of the signed feed
         if _peek("--family") in FEED_UNAVAILABLE:
             fail(f"{FEED_UNAVAILABLE[_peek('--family')]['title']} is {FEED_UNAVAILABLE[_peek('--family')]['reason']}")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--family", choices=list(FAMILIES) + list(PREVIEW_FAMILIES) + list(HY4_FAMILIES) + list(INKLING_FAMILIES) + list(LING32_FAMILIES),
+    ap.add_argument("--family", choices=list(FAMILIES) + list(PREVIEW_FAMILIES) + list(HY4_FAMILIES) + list(INKLING_FAMILIES) + list(LING32_FAMILIES) + list(QWEN4_FAMILIES),
                     help="qwen = Qwen3.8-Flash-Next, swift = Swift 1.5, qwen36 = Qwen3.6-35B-A3B (pictures with --vision, "
                          "several requests at once with --parallel; docs/QWEN36.md), ornith = Ornith-1.5-35B-A3B (the same engine path; Q4_K_M / Q5_K_M / Q6_K / Q8_0), hy4-flash = Tencent Hy4-Flash (SQ-64 / SQ-96 / SQ-128), "
                          "inkling-2-mini = Thinking Machines Inkling-2-Mini (SQ-20 / SQ-15 / SQ-10 / GSQ-RCO-IQ3_S / UD-Q4_K_XL), "
-                         "ling-3.2-air = inclusionAI Ling-3.2-Air (SQ-96; --tier, --thinking)")
+                         "ling-3.2-air = inclusionAI Ling-3.2-Air (SQ-96; --tier, --thinking), "
+                         "qwen4-35b-a3b = Qwen Qwen4-35B-A3B (Compact / Balanced / Ultra; --ple, --thinking)")
     ap.add_argument("--model", type=model_alias, choices=list(dict.fromkeys([*MODELS, *(m for f in PREVIEW_FAMILIES.values()
                                                                        for m in f["models"]), *(m for f in HY4_FAMILIES.values() for m in f["models"]),
                                                                        *(m for f in INKLING_FAMILIES.values() for m in sizes_of_family(f)),
-                                                                       *(m for f in LING32_FAMILIES.values() for m in f["models"])])))
+                                                                       *(m for f in LING32_FAMILIES.values() for m in f["models"]),
+                                                                       *(m for f in QWEN4_FAMILIES.values() for m in f["models"])])))
     ap.add_argument("--context", type=int)
     ap.add_argument("--rope-scaling", choices=["none", "linear", "yarn"],
                     help="the RoPE extension for a context past the model's trained 262144: linear (position "
@@ -12735,7 +13403,13 @@ def main() -> int:
                          "routing weight. Off unless you ask")
     ap.add_argument("--cpu-coexec", type=int, metavar="N", help="Ling-3.2-Air only: N CPU threads work on experts that are not on the card (bit-identical answers; off unless you ask)")
     ap.add_argument("--thinking", choices=list(ling32_family.THINKING), metavar="on|off",
-                    help="Ling-3.2-Air only: whether it thinks before it answers (default: off; a request can ask the other way)")
+                    help="Ling-3.2-Air and Qwen4-35B-A3B only: whether it thinks before it answers (default: off; a request can ask the other way). For Qwen4-35B-A3B on = --effort high, off = --effort off")
+    ap.add_argument("--loop", choices=("on", "off"), metavar="on|off",
+                    help="Qwen4-35B-A3B only: " + qwen4_family.LOOP_HELP + " Off unless you ask; its 0.15 GB file is downloaded only when it is on")
+    ap.add_argument("--effort", choices=list(qwen4_family.EFFORTS), metavar="off|low|high|xhigh",
+                    help="Qwen4-35B-A3B only: how much it thinks before it answers (default: " + qwen4_family.DEFAULT_EFFORT + ", the model's own; a request can ask the other way)")
+    ap.add_argument("--ple", type=str.lower, choices=[k.lower() for k in qwen4_family.PLE_KINDS], metavar="q4|q8",
+                    help="Qwen4-35B-A3B only: the PLE table to download and use. Default: q4, or q8 (Q8_0, 21.8 GB) when the RAM holds it")
     ap.add_argument("--vram-reserve-mib", type=int, metavar="N",
                     help="VRAM in MiB the engine leaves free for other programs (a game, another model; the engine's "
                          "default: 700); the expert cache takes that much less")
@@ -12799,8 +13473,8 @@ def main() -> int:
     if getattr(a, "dsv41_package", None):              # DeepSeek's engine package: no longer offered (strata_control/retired.py)
         say("  " + retired.NOT_OFFERED)
         return 2
-    if a.model and a.model not in MODELS and a.family not in PREVIEW_FAMILIES and a.family not in HY4_FAMILIES and a.family not in INKLING_FAMILIES and a.family not in LING32_FAMILIES:
-        ap.error(f"--model {a.model} is a size of " + ", ".join(f"--family {f}" for f, d in {**PREVIEW_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES}.items()
+    if a.model and a.model not in MODELS and a.family not in PREVIEW_FAMILIES and a.family not in HY4_FAMILIES and a.family not in INKLING_FAMILIES and a.family not in LING32_FAMILIES and a.family not in QWEN4_FAMILIES:
+        ap.error(f"--model {a.model} is a size of " + ", ".join(f"--family {f}" for f, d in {**PREVIEW_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES}.items()
                                                               if a.model in sizes_of_family(d)))
     if a.source:
         os.environ["STRATA_SOURCE"] = a.source
@@ -12815,12 +13489,16 @@ def main() -> int:
             return mac_inkling_setup(a)
         if a.family in LING32_FAMILIES or (not a.family and a.model in sizes_of_family(LING32_FAMILIES[ling32_family.FAMILY])):
             return mac_ling32_setup(a)
+        if a.family in QWEN4_FAMILIES or (not a.family and a.model in qwen4_family.BUILDS):
+            return mac_qwen4_setup(a)
         if CONTROL:           # the app on a Mac: model files only; the Metal engine is a component
             return mac_control_setup(a)
     if a.family in LING32_FAMILIES and a.backend in (None, "sycl"):       # Ling on an Intel Arc card: asked for (--backend sycl), or the only usable card of this PC
         intel = ling32_intel_cards()
         if a.backend == "sycl" or (intel and not any(gpu_problem(g) is None for g in gpus()) and not any(amd_problem(g) is None for g in amd_gpus())):
             return ling32_intel_setup(a, intel)
+    if a.family in QWEN4_FAMILIES and a.backend == "sycl":
+        fail("Qwen4-35B-A3B is not offered on Intel Arc cards in this release", "choose another model, or use a PC with an NVIDIA or AMD card (or a Mac)")
     if a.backend == "sycl":                            # Intel Arc: the app / Terminal's installer mode prepares the files and writes the config; a checkout builds from source
         if CONTROL:
             return intel_control_setup(a)
@@ -12859,7 +13537,7 @@ def main() -> int:
             a.gpus = ",".join(str(i) for i in order)
         else:
             a.gpu = order[0]
-    _fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES}
+    _fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES}
     say("Strata - " + (_fams[a.family]["title"] if a.family in _fams else "Qwen3.8-Flash-Next")
         + " on a normal PC (a GPU + system RAM + CPU)")
     have = installed_configs()
@@ -12974,10 +13652,14 @@ def main() -> int:
     amd_ok = [g for g in amd if amd_problem(g) is None]
     # older NVIDIA GPUs (Pascal / Volta): the experimental CUDA 12 engine, when chosen (docs/OLDER_GPUS.md)
     is_ling = a.family in LING32_FAMILIES
+    is_qwen4 = a.family in QWEN4_FAMILIES
     OLD_GPUS = OLD_GPUS or old_gpus_opt_in(found, named_gpus(a.gpu, a.gpus), a.cuda,
-                                           other=bool(amd_ok) or a.backend == "hip", ling=is_ling)
+                                           other=bool(amd_ok) or a.backend == "hip", ling=is_ling, qwen4=is_qwen4)
     if OLD_GPUS == LING_OLD_GPUS and a.backend != "hip":
         warn("older NVIDIA GPUs (Pascal / Volta) can run Ling-3.2-Air through its CUDA 12 package, with plain kernels (no tensor cores): slower than an RTX 20 series or newer, "
+             "and the speed depends mostly on how much of the model fits the card's memory")
+    elif OLD_GPUS == QWEN4_OLD_GPUS and a.backend != "hip":
+        warn("older NVIDIA GPUs (GTX 10 series, P100, V100) can run Qwen4-35B-A3B through its CUDA 12 engine, with plain kernels (no tensor cores): slower than an RTX 20 series or newer, "
              "and the speed depends mostly on how much of the model fits the card's memory")
     elif OLD_GPUS and a.backend != "hip":
         warn(f"older NVIDIA GPUs (Pascal / Volta) can be used ({OLD_GPUS}): experimental, through a second engine "
@@ -13084,7 +13766,7 @@ def main() -> int:
             ok("GPUs: " + " + ".join(gpu_name(x) for x in chosen) + " together (the model's layers are split across them)")
         ok(f"GPU: {gpu['name']}, " + (f"unified memory ({gpu['vram_gb']:.0f} GB usable by the GPU)" if gpu.get("uma") else f"{gpu['vram_gb']:.1f} GB VRAM")
            + f", compute capability {cc(gpu)}, driver {gpu['driver']}")
-        cuda_tk, why = cuda_choice(gpu["archs"], a.cuda, driver_major(gpu), ling=a.family in LING32_FAMILIES)   # one engine per model: its oldest card decides
+        cuda_tk, why = cuda_choice(gpu["archs"], a.cuda, driver_major(gpu), ling=a.family in LING32_FAMILIES, qwen4=a.family in QWEN4_FAMILIES)   # one engine per model: its oldest card decides
         if why:
             (warn if cuda_tk == 13 or str(a.cuda) == "12" else ok)(f"CUDA {cuda_tk}: {why}")
         min_driver = CUDA12_COMPAT_DRIVER if cuda_tk == 12 else MIN_DRIVER
@@ -13198,9 +13880,10 @@ def main() -> int:
                 *(f for f in OWN_PATH_FAMILIES if OWN_PATH_FAMILIES[f].get("feed")), *feed_late,
                 *(f for f in HY4_FAMILIES if hy4_offered(a)),
                 *(f for f in INKLING_FAMILIES if inkling_offered(a)),
-                *(f for f in LING32_FAMILIES if ling32_offered(a))]
+                *(f for f in LING32_FAMILIES if ling32_offered(a)),
+                *(f for f in QWEN4_FAMILIES if qwen4_offered(a))]
         for j, f in enumerate(rest, len(fams) + 1):    # families with an engine path of their own
-            d = {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES}[f]
+            d = {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES}[f]
             say(f"  {j}) {cyan}{d['title']:20s}{reset} {d['by']} - {d['about']}   [new]" + (f"   ({FEED_UNAVAILABLE[f]['reason']})" if f in FEED_UNAVAILABLE else ""))
         for u in FEED_UNAVAILABLE.values():            # a feed model this engine does not run: said, never offered (unless the owner's rule allows it, above)
             if not u.get("allowed"):
@@ -13218,6 +13901,8 @@ def main() -> int:
         return install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     if family in LING32_FAMILIES:                      # Ling-3.2-Air: its own engine program (strata-ling32), one file, the memory tier by the PC, its own steps 2-7
         return install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
+    if family in QWEN4_FAMILIES:                       # Qwen4-35B-A3B: the engine of the shape q4_lite (strata-q4-lite), the build by the PC, its own steps 2-7
+        return install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     fam = FAMILIES[family]
     SHAPE_ENGINE.clear()
     if fam.get("shape"):                               # a feed model of its own shape: its own engine component (strata_control/shape_engine.py)

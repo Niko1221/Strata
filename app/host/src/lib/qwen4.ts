@@ -1,0 +1,44 @@
+/**
+ * Qwen Qwen4-35B-A3B in the screens: the words and numbers of its fit rule and its thinking levels, in ONE place (the server's side is server/qwen4.mjs; the rule itself is
+ * terminal/strata_control/qwen4_fit.py, and tests/qwen4-family.test.mjs reads that file and pins the numbers below to it).
+ */
+export const QWEN4_FAMILY = 'qwen4-35b-a3b';
+export const QWEN4_BUILDS = ['Compact', 'Balanced', 'Ultra'] as const;
+export type Qwen4Build = typeof QWEN4_BUILDS[number];
+/** The fourth build, Unsloth's UD-Q4_K_XL GGUF (qwen4_family.GGUF_BUILD): listed after the three, never recommended, no PLE choice of its own. */
+export const QWEN4_GGUF_BUILD = 'UD-Q4_K_XL';
+export const QWEN4_GGUF_TITLE = 'UD-Q4_K_XL (Unsloth GGUF)';
+export const isQwen4GgufBuild = (model?: string | null) => String(model ?? '').toLowerCase().replace(/^qwen4-35b-a3b-/, '') === QWEN4_GGUF_BUILD.toLowerCase();
+/** The fit rule (qwen4_fit.py VRAM_BUILDS): the video memory, in GiB as the driver reports it, from which a card gets each build; the PLE table is Q4 unless the RAM also holds Q8_0 (qwen4_fit.ple_for). */
+export const QWEN4_FIT = {
+  vramBuilds: { Compact: 0, Balanced: 22, Ultra: 30 } as Record<Qwen4Build, number>,
+  ple: ['Q4', 'Q8'] as const,
+  defaultPle: 'Q4' as const,
+};
+/** The build a card of `vramGib` gets (the largest whose floor it reaches); nothing known is Compact. */
+export function qwen4BuildForVram(vramGib: number | null | undefined): Qwen4Build {
+  const v = Number(vramGib);
+  let best: Qwen4Build = 'Compact';
+  if (Number.isFinite(v) && v > 0) for (const b of QWEN4_BUILDS) if (v >= QWEN4_FIT.vramBuilds[b]) best = b;
+  return best;
+}
+/** The builds in the order the screens list them (Compact, Balanced, Ultra, then UD-Q4_K_XL); anything else (a custom build) after them, in the order given. */
+export function orderQwen4Sizes<T extends { model: string; custom?: boolean }>(sizes: T[]): T[] {
+  const rank = (s: T) => s.custom ? 10 : (i => i >= 0 ? i : isQwen4GgufBuild(s.model) ? 3 : 5)((QWEN4_BUILDS as readonly string[]).indexOf(s.model));
+  return sizes.map((s, i) => ({ s, i })).sort((a, b) => rank(a.s) - rank(b.s) || a.i - b.i).map(x => x.s);
+}
+/** The chat's Effort menu for this model (the session preference "thinking"): four levels, never collapsed (qwen4_family.EFFORTS / EFFORT_WORDS). High is the default. */
+export const QWEN4_EFFORT_MENU = ['Off', 'Low', 'High', 'X-High'];
+export const QWEN4_DEFAULT_EFFORT_MENU = 'High';   // the model's own default (qwen4_family.DEFAULT_EFFORT)
+/** The saved-setting words of the same four levels, as the settings screen shows them (run config key "effort"). */
+export const QWEN4_EFFORT_CHOICES: { value: string; label: string }[] = [{ value: 'off', label: 'Off' }, { value: 'low', label: 'Low' }, { value: 'high', label: 'High' }, { value: 'xhigh', label: 'X-High' }];
+/** Which native-engine setting rows a model shows: the thinking default, the draft layer and the expert skip of Ling (`isLing`), the effort and the draft layer of Qwen4 (`isQwen4`), and Loop (2 steps) only
+ *  for Qwen4 with Strata's own quantization (`ownQuant4`); every other row is shown to everyone. Every other family sees none of these. */
+export function nativeFieldShown(id: string, who: { isLing: boolean; isQwen4: boolean; ownQuant4: boolean }): boolean {
+  if (id === 'thinking' || id === 'ling_mtp' || id === 'ling_skip') return who.isLing;
+  if (id === 'effort' || id === 'q4_mtp') return who.isQwen4;
+  if (id === 'q4_loop') return who.isQwen4 && who.ownQuant4;
+  return true;
+}
+/** Is this model (arch or id) Qwen4-35B-A3B. */
+export const isQwen4Model = (arch?: string | null, model?: string | null) => arch === 'qwen4exp_q4_lite' || /^qwen4-35b-a3b/i.test(String(model ?? ''));
