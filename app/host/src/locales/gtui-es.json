@@ -97,5 +97,8 @@
  "lg18": "Capa de borrador: activada.",
  "lg19": "Capa de borrador: desactivada. El enlace de esta tarjeta mueve {0} GB/s, que es muy poco para ganar algo.",
  "lg20": "Capa de borrador: desactivada.",
- "lg21": "Auto (activada cuando compensa)"
+ "lg21": "Auto (activada cuando compensa)",
+ "lg22": "Omitir expertos",
+ "lg23": "Respuestas más rápidas con una pequeña pérdida de precisión. Desactivado (el valor predeterminado) da las respuestas exactas. Medio deja que el motor omita los expertos que menos importan para cada palabra que escribe: cambia aproximadamente 1 palabra de cada 60. Se aplica la próxima vez que se cargue el modelo.",
+ "lg24": "Personalizado (definido en la configuración de ejecución)"
 }

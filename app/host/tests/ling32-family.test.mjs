@@ -146,7 +146,7 @@ test('the host installs and loads Ling like the other native programs, with a 30
 test('Ling\'s settings: a thinking default of its own, the draft layer switch, none of the Flash-Next fields', () => {
   const settings = src('src/components/NativeSettings.tsx');
   assert.match(settings, /const LING_HIDDEN_FIELDS = new Set\(\[[^\]]*'drafting'[^\]]*'parallel'/);
-  assert.match(settings, /\(isLing \|\| \(f\.id !== 'thinking' && f\.id !== 'ling_mtp'\)\)/, 'only Ling shows the thinking default');
+  assert.match(settings, /\(isLing \|\| \(f\.id !== 'thinking' && f\.id !== 'ling_mtp' && f\.id !== 'ling_skip'\)\)/, 'only Ling shows the thinking default');
   assert.match(settings, /const LING_HIDDEN_FIELDS = new Set\(\['mtp'/, 'the boolean switch is replaced by the Auto / On / Off choice');
   assert.match(settings, /f\.id !== 'ling_mtp'/, 'only Ling shows the choice');
   assert.match(src('server/native-settings.mjs'), /id:'ling_mtp',label:'Draft layer \(MTP\)',group:'Serving',type:'enum',choices:\['auto','on','off'\]/);
@@ -170,7 +170,7 @@ test('the strings of the Ling panel are in all ten languages with the same place
   const dir = join(root, 'src', 'locales');
   const langs = ['en', 'de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he'];
   const catalogs = Object.fromEntries(langs.map(l => [l, JSON.parse(readFileSync(join(dir, `gtui-${l}.json`), 'utf8'))]));
-  const keys = Array.from({ length: 21 }, (_, i) => `lg${String(i + 1).padStart(2, '0')}`);
+  const keys = Array.from({ length: 24 }, (_, i) => `lg${String(i + 1).padStart(2, '0')}`);
   for (const l of langs) for (const k of keys) assert.ok(typeof catalogs[l][k] === 'string' && catalogs[l][k].length > 0, `${l} ${k}`);
   const slots = s => (s.match(/\{\d+\}/g) ?? []).sort().join();
   for (const l of langs) for (const k of keys) assert.equal(slots(catalogs[l][k]), slots(catalogs.en[k]), `${l} ${k} placeholders`);

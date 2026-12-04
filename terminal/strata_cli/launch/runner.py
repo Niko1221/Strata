@@ -865,6 +865,17 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                 at = cargs0.index("--skip-tau")
                 del cargs0[at:at + (2 if at + 1 < len(cargs0) and not cargs0[at + 1].startswith("--") else 1)]
             cfg["args"] = cargs0
+        if (s.expert_skip == "off" or (s.expert_skip == "medium" and expert_skip_ok)) and isinstance(cfg.get("user_args"), list):    # the app (0.2.26) keeps its choice in user_args too (every start and setup run puts those over the generated args): a choice made here replaces it, or Off would come back
+            uargs = [str(a) for a in cfg["user_args"]]
+            while "--skip-tau" in uargs:
+                at = uargs.index("--skip-tau")
+                del uargs[at:at + (2 if at + 1 < len(uargs) and not uargs[at + 1].startswith("--") else 1)]
+            if s.expert_skip == "medium" and expert_skip_ok:
+                uargs += ["--skip-tau", f"{ling32_fit.SKIP_TAU_MEDIUM:g}"]
+            if uargs:
+                cfg["user_args"] = uargs
+            else:
+                cfg.pop("user_args", None)
         cfg.pop("mtp", None)
         from strata_control import ling32_family
         if s.mtp == "off":                                   # the MTP sidecar (strata_control/ling32_family.py): off drops the config keys serve makes the engine flags from
