@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <map>
 
 namespace strata::q4lite {
 
@@ -92,6 +93,8 @@ struct Q4Mtp::Impl {
     gpu::GroupWork gw;
     bool have_gw = false;
     double load_seconds = 0;
+    std::map<std::string, double> prof;
+    long prof_calls = 0;
 
     void hc_read(const Hc& w, const float* R, int n, bool inject, float* xout) {
         gpu::hc_norm(R, w.norm, n, c.hc, c.D, c.eps, hn, s);
@@ -315,6 +318,22 @@ std::string Q4Mtp::report() const {
     return b;
 }
 
+std::string Q4Mtp::profile_report(bool reset) {
+    Impl& I = *p_;
+    std::string r;
+    double tot = 0;
+    for (auto& kv : I.prof) tot += kv.second;
+    char b[160];
+    for (auto& kv : I.prof) {
+        std::snprintf(b, sizeof b, "  %-16s %8.3f ms/call  %5.1f %%\n", kv.first.c_str(), kv.second / std::max(1L, I.prof_calls), tot > 0 ? 100.0 * kv.second / tot : 0.0);
+        r += b;
+    }
+    std::snprintf(b, sizeof b, "  total %.3f ms/call over %ld calls\n", tot / std::max(1L, I.prof_calls), I.prof_calls);
+    r += b;
+    if (reset) { I.prof.clear(); I.prof_calls = 0; }
+    return r;
+}
+
 const float* Q4Mtp::streams() const { return p_->Rm; }
 const float* Q4Mtp::last_stream() const { return p_->last_n > 0 ? p_->Rm + static_cast<size_t>(p_->last_n - 1) * p_->c.hcD() : nullptr; }
 
@@ -326,6 +345,15 @@ bool Q4Mtp::step(const float* d_R, const int* toks, int n, int pos0, int* next_t
     if (pos0 < 0 || pos0 + n > I.max_ctx) { err = "MTP step: context full"; return false; }
     cudaStream_t s = I.s;
     const int D = c.D, HD = c.hcD();
+    auto tprev = std::chrono::steady_clock::now();
+    auto sec = [&](const char* name) {
+        if (!profile) return;
+        cudaStreamSynchronize(s);
+        const auto t = std::chrono::steady_clock::now();
+        I.prof[name] += std::chrono::duration<double, std::milli>(t - tprev).count();
+        tprev = std::chrono::steady_clock::now();
+    };
+    ++I.prof_calls;
     if (!cu_ok(cudaMemcpyAsync(I.d_ids, toks, n * sizeof(int), cudaMemcpyHostToDevice, s), "MTP ids H2D", err)) return false;
     // e2 = fc_embedding @ rmsnorm(embed[t])   (the embedding rows are stored in the FWHT-128 domain: rotate back)
     L::embed_s8k(I.tgt->embed.p, D, I.d_ids, n, I.E, s);
@@ -333,20 +361,27 @@ bool Q4Mtp::step(const float* d_R, const int* toks, int n, int pos0, int* next_t
     rms_rows_kernel<<<n, 256, 0, s>>>(I.Ex, I.emb_n1, D, c.eps, I.en);
     L::gemv_f32(I.fc_emb, D, D, I.en, n, I.e2, s);
     // h2 = fc_hidden @ rmsnorm_flat(R) per stream; Rm = h2 + e2   (d_R may alias Rm's last row: it is consumed into HN first)
+    sec("embed_fc_emb");
     rms_rows_kernel<<<n, 256, 0, s>>>(d_R, I.hid_n1, HD, c.eps, I.HN);
     L::gemv_f32(I.fc_hid, D, D, I.HN, n * c.hc, I.H2, s);
     add_bcast_kernel<<<dim3((HD + 255) / 256, n), 256, 0, s>>>(I.H2, I.e2, c.hc, D, I.Rm);
     // attention half
+    sec("fc_hid");
     I.hc_read(I.ahc, I.Rm, n, true, I.x);
+    sec("hc_attn");
     L::gemv_f32(I.wq, 2 * c.q_dim(), D, I.x, n, I.pq, s);
     L::gemv_f32(I.wk, c.kv_dim(), D, I.x, n, I.pk, s);
     L::gemv_f32(I.wv, c.kv_dim(), D, I.x, n, I.pv, s);
     L::gemv_f32(I.w_ix, I.as.ix_width(), D, I.x, n, I.pix, s);
+    sec("qkv_gemv");
     if (!attn_run(I.as, I.aw, I.ast, I.asc, I.pq, I.pk, I.pv, I.pix, n, pos0, I.po, s, err, I.aopt, nullptr)) return false;
+    sec("attn_run");
     L::gemv_f32(I.wo, D, c.q_dim(), I.po, n, I.y, s);
     gpu::hc_inject(I.Rm, I.y, I.raw, n, c.hc, D, s);
     // MoE half
+    sec("o_inject");
     I.hc_read(I.mhc, I.Rm, n, true, I.x);
+    sec("hc_mlp");
     L::gemv_f32(I.router, c.n_exp, D, I.x, n, I.rlog, s);
     gpu::route_topk(I.rlog, n, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, s);
     L::gemv_f32(I.sh_g, c.I_shared, D, I.x, n, I.shg, s);
@@ -354,10 +389,13 @@ bool Q4Mtp::step(const float* d_R, const int* toks, int n, int pos0, int* next_t
     swiglu_kernel<<<(n * c.I_shared + 255) / 256, 256, 0, s>>>(I.shg, I.shu, n * c.I_shared, I.sha);
     L::gemv_f32(I.sh_d, D, c.I_shared, I.sha, n, I.shy, s);
     L::gemv_f32(I.sh_gate, 1, D, I.x, n, I.sg, s);
+    sec("router_shared");
     L::fwht128(I.x, I.xr, n, D, s);
     I.moe_routed(n);
+    sec("moe_routed");
     gpu::moe_merge(I.ye, I.rw, I.shy, I.sg, n, c.top_k, D, I.y, s);
     gpu::hc_inject(I.Rm, I.y, I.raw, n, c.hc, D, s);
+    sec("merge_inject");
     I.last_n = n;
     if (next_tok) {
         // final hyper-connection mixer + the target's lm_head on the last row
@@ -368,7 +406,9 @@ bool Q4Mtp::step(const float* d_R, const int* toks, int n, int pos0, int* next_t
         L::argmax_rows(I.lg, 1, c.V, I.d_arg, s);
         if (!cu_ok(cudaMemcpyAsync(next_tok, I.d_arg, sizeof(int), cudaMemcpyDeviceToHost, s), "MTP argmax D2H", err)) return false;
     }
-    return cu_ok(cudaStreamSynchronize(s), "MTP step", err);
+    const bool okf = cu_ok(cudaStreamSynchronize(s), "MTP step", err);
+    sec("head_sync");
+    return okf;
 }
 
 // ------------------------------------------------------------------------------------------------ greedy speculative loop

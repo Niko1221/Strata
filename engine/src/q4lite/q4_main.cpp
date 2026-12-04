@@ -143,6 +143,7 @@ int main(int argc, char** argv) {
         if (!mf.open(o.mtp, err)) { std::fprintf(stderr, "MTP open: %s\n", err.c_str()); return 1; }
         if (!mtp.load(mf, o.device, err)) { std::fprintf(stderr, "MTP load: %s\n", err.c_str()); return 1; }
         if (!mtp.init(model, eo, eng.stream(), err)) { std::fprintf(stderr, "MTP init: %s\n", err.c_str()); return 1; }
+        mtp.profile = eo.profile;
         std::printf("%s\n", mtp.report().c_str());
     }
     if (!o.ids_csv.empty() || !o.prompts.empty()) {
@@ -201,6 +202,7 @@ int main(int argc, char** argv) {
             const double sp = std::chrono::duration<double>(std::chrono::steady_clock::now() - t2).count() - st.total_ms / 1000.0;
             size_t first_diff = 0;
             while (first_diff < out.size() && first_diff < sout.size() && out[first_diff] == sout[first_diff]) ++first_diff;
+            if (eo.profile) std::printf("MTP profile:\n%s", mtp.profile_report(true).c_str());
             if (eo.profile) std::printf("spec profile (prefill chunks + verify windows):\n%s", eng.profile_report(true).c_str());
             const bool same = out == sout;
             std::printf("  spec K=%d: %ld tokens, %ld rounds (%.2f tok/round), decode %.2f s (%.2f tok/s; verify %.1f ms/round, mtp %.1f ms/round), prefill+mtp %.2f s -> %s",

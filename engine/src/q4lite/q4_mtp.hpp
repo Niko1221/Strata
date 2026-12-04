@@ -54,6 +54,8 @@ public:
 
     uint64_t bytes() const;             // device bytes held (weights, experts, scratch, KV)
     std::string report() const;
+    bool profile = false;               // --profile: sync between the sections of step() and keep per-section times
+    std::string profile_report(bool reset = true);
 
 private:
     struct Impl;
