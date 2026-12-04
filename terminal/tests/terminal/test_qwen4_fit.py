@@ -137,6 +137,21 @@ class Rule(unittest.TestCase):
         self.assertEqual(T.recommend(48, 48, unified=True)["build"], "Balanced")
         self.assertEqual(T.recommend(128, 128, unified=True), {"build": "Ultra", "ple": "Q8"})
 
+    def test_strix_cap_budget_and_carveout_ple_guard(self):
+        # 96/32 BIOS carve-out (probed cap 107.7 GiB -> card budget 103.7 GiB, PLE on SSD, 31.65 GiB Windows RAM < 40 GiB): Ultra + Q4
+        self.assertAlmostEqual(T.strix_card_budget_gib(107.7, 107.7), 103.7, places=2)
+        self.assertEqual(T.recommend(107.7, 31.65, unified=True, gpu_cap_gib=107.7), {"build": "Ultra", "ple": "Q4"})
+        # 64/64 or Auto BIOS split (64..124 GiB Windows RAM >= 40 GiB): Ultra + Q8
+        self.assertEqual(T.recommend(107.7, 64.0, unified=True, gpu_cap_gib=107.7), {"build": "Ultra", "ple": "Q8"})
+        # Smaller 32 GiB cap (card budget 28 GiB, PLE on SSD): Balanced fits (22.6 GiB + work + KV <= 28 GiB), Ultra does not
+        self.assertEqual(T.recommend(32.0, 64.0, unified=True, gpu_cap_gib=32.0)["build"], "Balanced")
+        # Pinned UD-Q4_K_XL revision, byte sizes and SHA-256 hashes in qwen4_family
+        self.assertEqual(F.GGUF_REVISION, "85a51187d937d87d799be9a10fa30732ee31432c")
+        self.assertEqual(F.GGUF_FILES["shard1"][1:], (24_719_106_144, "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"))
+        self.assertEqual(F.GGUF_FILES["shard2"][1:], (11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"))
+        self.assertEqual(F.GGUF_FILES["mtp"][1:], (2_006_805_984, "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89"))
+        self.assertEqual(F.GGUF_FILES["mmproj"][1:], (902_822_144, "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"))
+
     def test_advise_names_files_download_and_warnings(self):
         a = T.advise(24, 64, disk_free_gb=200)
         self.assertEqual((a["build"], a["ple"]), ("Balanced", "Q8"))
@@ -175,11 +190,15 @@ class EnginePick(unittest.TestCase):
         self.assertFalse(T.engine_pick("cuda", 52)["supported"])               # Maxwell: nothing
         self.assertFalse(T.engine_pick("cuda", None)["supported"])
 
-    def test_amd_classes(self):
-        for gfx, key in (("gfx1030", "rdna2"), ("gfx1100:sramecc-:xnack-", "rdna3"), ("gfx1102", "rdna3"), ("gfx1201", "rdna4"), ("gfx1200", "rdna4")):
+    def test_amd_and_intel_classes(self):
+        for gfx, key in (("gfx1030", "rdna2"), ("gfx1100:sramecc-:xnack-", "rdna3"), ("gfx1102", "rdna3"), ("gfx1151", "strix"), ("gfx1201", "rdna4"), ("gfx1200", "rdna4")):
             row = T.engine_pick("hip", gfx)
             self.assertEqual((row["key"], row["supported"]), (key, True), gfx)
-        for gfx in ("gfx1151", "gfx1150", "gfx1103", "gfx906", ""):
+        strix = T.engine_pick("hip", "gfx1151:sramecc-:xnack-")
+        self.assertEqual((strix["key"], strix["level"], strix["unified"], strix["supported"]), ("strix", "tested", True, True))
+        intel = T.engine_pick("sycl")
+        self.assertEqual((intel["key"], intel["level"], intel["supported"]), ("intel", "tested", True))
+        for gfx in ("gfx1152", "gfx1150", "gfx1103", "gfx906", ""):
             self.assertFalse(T.engine_pick("hip", gfx)["supported"], gfx)
 
     def test_the_mac(self):

@@ -518,7 +518,7 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
         return out
     if s.model == "UD-Q4_K_XL":                               # the fourth build (Unsloth's GGUF): never recommended, its own memory estimate (qwen4_fit.GGUF_*), no PLE file of its own
         return _check_qwen4_gguf(s, vram_gb=vram_gb, ram_gb=ram_gb, disk_free_gb=disk_free_gb, unified=unified, vendor=vendor, cards=cards)
-    be = {"amd": "hip", "apple": "metal"}.get(str(vendor or "").lower()) or "cuda"
+    be = {"amd": "hip", "apple": "metal", "intel": "sycl"}.get(str(vendor or "").lower()) or "cuda"
     try:
         from strata_control import qwen4_family, qwen4_fit
         build = s.model if s.model in qwen4_fit.BUILD_BYTES else None
@@ -528,11 +528,9 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     v = str(vendor or "").lower()
-    backend = {"amd": "hip", "apple": "metal"}.get(v)
-    if v == "intel":
-        out.append(Notice("warn", "Qwen4-35B-A3B has no Intel engine in this release (it runs on NVIDIA, AMD Radeon RDNA 2, 3 and 4 and Apple Silicon).", "It will not start on this computer."))
-    elif v and v not in ("nvidia", "cuda", "amd", "apple"):
-        out.append(Notice("warn", "Qwen4-35B-A3B runs on NVIDIA, AMD and Apple Silicon computers; this one is none of them.", "It will not start on this computer."))
+    backend = {"amd": "hip", "apple": "metal", "intel": "sycl"}.get(v)
+    if v and v not in ("nvidia", "cuda", "amd", "apple", "intel"):
+        out.append(Notice("warn", "Qwen4-35B-A3B runs on NVIDIA, AMD, Intel Arc and Apple Silicon computers; this one is none of them.", "It will not start on this computer."))
     elif backend != "metal":
         for c in (cards or [])[:1]:                           # the main card: its row of the engine table
             row = qwen4_fit.engine_pick(backend or "cuda", c.get("arch") or c.get("gfx") or c.get("cc"))
@@ -589,11 +587,9 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     v = str(vendor or "").lower()
-    if v == "intel":
-        out.append(Notice("warn", "Qwen4-35B-A3B has no Intel engine in this release (it runs on NVIDIA, AMD Radeon RDNA 2, 3 and 4 and Apple Silicon).", "It will not start on this computer."))
-    elif v in ("nvidia", "cuda", "amd", ""):
+    if v in ("nvidia", "cuda", "amd", "intel", ""):
         for c in (cards or [])[:1]:
-            row = qwen4_fit.engine_pick("hip" if v == "amd" else "cuda", c.get("arch") or c.get("gfx") or c.get("cc"))
+            row = qwen4_fit.engine_pick("hip" if v == "amd" else "sycl" if v == "intel" else "cuda", c.get("arch") or c.get("gfx") or c.get("cc"))
             if not row.get("supported"):
                 out.append(Notice("warn", f"{row['words']}.", "It may not start on this card."))
             elif row.get("level") in ("experimental", "unverified"):
@@ -607,7 +603,7 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
     if s.ple:
         out.append(Notice("warn", f"--ple is not used with {qwen4_family.GGUF_TITLE}: its PLE table is in the second file.", ""))
     if s.loop == "on":
-        gbe = {"amd": "hip", "apple": "metal"}.get(str(vendor or "").lower()) or "cuda"
+        gbe = {"amd": "hip", "apple": "metal", "intel": "sycl"}.get(str(vendor or "").lower()) or "cuda"
         if qwen4_family.loop_ready(qwen4_family.GGUF_BUILD, gbe):
             out.append(Notice("warn", qwen4_family.LOOP_HELP, "Take --loop on away (or --loop off) for the normal speed."))
         else:

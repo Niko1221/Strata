@@ -71,7 +71,7 @@ def write_fixture(path: Path) -> dict[str, np.ndarray]:
 
 class TrunkView(unittest.TestCase):
     def test_trunk_metadata_and_splits(self):
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             src, out = Path(td) / "model-00001-of-00002.gguf", Path(td) / "trunk.gguf"
             vals = write_fixture(src)
             argv = sys.argv

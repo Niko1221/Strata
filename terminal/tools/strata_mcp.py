@@ -876,7 +876,7 @@ class Strata:
             adv = self.setup_module().qwen4_gguf_advise(vram_gib, ram_gib, unified=unified, ctx=ctx, vision=vision, loop=loop and qwen4_family.loop_ready(build, backend), kv=kv_eff)
         else:
             adv = qwen4_fit.advise(vram_gib, ram_gib, unified=unified, ctx=ctx, build=build, vision=vision, loop=loop and qwen4_family.loop_ready(build, backend), backend=backend, kv=kv_eff)
-        pick = qwen4_fit.engine_pick(backend, arch) if backend != "sycl" else {"key": "", "supported": False, "level": "unsupported", "words": "Intel Arc cards are not offered Qwen4-35B-A3B in this release"}
+        pick = qwen4_fit.engine_pick(backend, arch)
         return {"build": adv["build"], "ple": adv["ple"], "mode": adv["mode"], "mode_words": adv["mode_words"], "recommended": adv["recommended"]["build"] == build,
                 "recommended_build": adv["recommended"]["build"], "unified": unified, "context": int(ctx or qwen4_fit.DEFAULT_CONTEXT), "warnings": adv["warnings"], "feasible": adv["mode"] != "short",
                 "placement": {"vram_gb": adv["vram_need_gib"], "ram_gb": adv["ram_need_gib"]}, "download_gb": adv["download_gb"], "files": adv["files"],
@@ -897,7 +897,10 @@ class Strata:
         if backend == "cuda" and level == "experimental":
             return [{"code": "old_nvidia", "card": name}]
         if backend == "hip":
-            return [{"code": "amd_compiled" if pick.get("supported") else "amd_unsupported", "card": name}]
+            if not pick.get("supported"):
+                return [{"code": "amd_unsupported", "card": name}]
+            if level != "tested":
+                return [{"code": "amd_compiled", "card": name}]
         return []
 
     def qwen4_size(self, family, model) -> dict | None:
