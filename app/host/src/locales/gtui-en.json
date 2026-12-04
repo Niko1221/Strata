@@ -130,7 +130,10 @@
  "q427": "int8: same quality as fp16, faster prompt reading.",
  "q428": "k8v4 and q4_0: less memory for long context.",
  "q429": "fp16: the reference, most memory.",
- "q430": "fp8: like int8, new, NVIDIA first.",
+ "q430": "fp8: like int8, slightly less exact; NVIDIA first.",
  "q431": "Auto turns the draft layer on for graphics cards of 6 GB or more.",
- "q432": "Auto keeps the draft layer off on this card: it is under 6 GB or it measured slower here."
+ "q432": "Auto keeps the draft layer off on this card: it is under 6 GB or it measured slower here.",
+ "q433": "Auto turns the draft layer on for graphics cards of 6 GB or more. On forces it, Off never loads it. The file is 0.4 GB.",
+ "q434": "On a Mac the context memory is int8 (the only format the Mac engine has).",
+ "q435": "If the computer's memory is too small for the whole model, the least-used parts are read from the drive: replies get slower, never wrong."
 }

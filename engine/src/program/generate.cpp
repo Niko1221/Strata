@@ -1,4 +1,5 @@
 #include "strata/core/logit_bias.hpp"
+#include "strata/core/tap_plan.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
@@ -72,6 +73,7 @@
 #include "strata/core/peer_autonomous_policy.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/core/q4_opt.hpp"
 #include "strata/core/kv_grow_rules.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
@@ -102,6 +104,7 @@
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/spill_gate.hpp"
@@ -833,6 +836,7 @@ struct Options {
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
     bool ple_sync_submit = false;      ///< A/B arm: submit reads on the token thread, no I/O worker
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
+    bool kv_given = false;             ///< --kv was on the command line (the Metal build says what its int8-only KV does with another value)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
     std::string dump_residual;
@@ -1200,6 +1204,10 @@ struct Options {
     /// --draft dflash2 --draft-model PACK (opt-in, CUDA / HIP): the DFlash2 block drafter for Qwen3.8-Flash-Next (tools/dflash2_pack.py) drafts instead
     /// of the MTP layer, which is not loaded (--draft-fallback mtp loads it too, as the fallback).  Needs --mtp DIR (its draft_vocab.bin), --spec, --draft-model and a native pack; DFlash2 that cannot start is an error unless the fallback is mtp.
     std::string draft, draft_model;
+    /// --draft-tap output|block-input (with --draft dflash2; CUDA / HIP): which tensor of each target layer the pack reads (core/tap_plan.hpp).
+    /// output (the default) is the layer's completed output, the mean of the hc streams - every pinned pack (incoai/Flash-Next).  block-input is the
+    /// NEXT layer's input, after its hyper-connection mix and per-stream norm and before attention - the RadixArk/Qwen4-DFlash2 and SGLang taps.
+    bool draft_tap_block = false;
     /// --draft-fallback mtp|none (with --draft dflash2): none = the MTP layer is NOT loaded, DFlash2 is the only drafter (the draft vocabulary still comes
     /// from <mtp>/draft_vocab.bin).  A DFlash2 that cannot start then ends the start with an error: nothing drafts instead.  A per-run choice, not a per-round one.
     /// Unset: `--draft dflash2` means none (the owner's order: the DFlash2 and the MTP layer are never loaded together unless asked); `--draft auto` needs both.
@@ -1256,6 +1264,9 @@ void usage() {
                  "                       VRAM; default fp16 until gate G-C accepts int8\n"
                  "  --kv q4_0            4-bit K/V after a Hadamard rotation (PR #21): half of int8's memory,\n"
                  "                       slightly lower precision (see bench/results/2026-09-27-kv-q4)\n"
+#if defined(STRATA_KV_FP8)
+                 "  --kv fp8             E4M3 K and V with one fp16 scale per 64 values (int8's bytes, CUDA-tested; prompt attention on fp16 tensor cores)\n"
+#endif
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
@@ -1391,6 +1402,9 @@ void usage() {
 #endif
                  "  --draft mtp|dflash2  the draft source (default mtp); dflash2 needs --draft-model PACK (tools/dflash2_pack.py)\n"
                  "                       and loads no MTP layer (--draft-fallback mtp keeps it as the fallback) (opt-in, Flash-Next, CUDA / HIP)\n"
+                 "  --draft-tap output|block-input  which tensor of each target layer PACK reads (default output: the layer's completed output, the\n"
+                 "                       mean of the hc streams, every pinned pack; block-input: the next layer's input after its hyper-connection mix\n"
+                 "                       and per-stream norm, before attention - the RadixArk/Qwen4-DFlash2 tap) (CUDA / HIP)\n"
                  "  --draft-fallback mtp|none  with --draft dflash2 (default none): none = the MTP layer is not loaded at all, DFlash2 is the only drafter and a DFlash2 that cannot start is an error;\n"
                  "                       mtp = load both, the MTP drafts if DFlash2 cannot start (--draft auto always loads both)\n"
                  "                       (the MTP layer's ~0.9 GiB of VRAM goes to the expert cache; --mtp DIR is still needed for DIR/draft_vocab.bin)\n"
@@ -4059,7 +4073,7 @@ int main(int argc, char** argv) {
         else if (a == "--ple-inflight") o.ple_inflight = std::atoi(next("--ple-inflight"));
         else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(next("--ple-delay-us"));
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
-        else if (a == "--kv") o.kv = next("--kv");
+        else if (a == "--kv") { o.kv = next("--kv"); o.kv_given = true; }
         else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
@@ -4314,6 +4328,21 @@ int main(int argc, char** argv) {
         else if (a == "--draft-mtp-spec") { o.draft_mtp_spec = std::max(2, std::atoi(next("--draft-mtp-spec"))); o.draft_mtp_spec_set = true; }
         else if (a == "--draft-mtp-min-p") o.draft_mtp_min_p = std::clamp(std::atof(next("--draft-mtp-min-p")), 0.0, 1.0);
         else if (a == "--draft-model") o.draft_model = next("--draft-model");
+        else if (a == "--draft-tap") {
+            const std::string v = next("--draft-tap");
+#if defined(STRATA_GPU_METAL)
+            if (v != "output") {   // the Metal window writes each layer's completed output itself (metal/src/engine/window.cpp); nothing there takes the block input
+                std::fprintf(stderr, "strata generate: --draft-tap block-input is not implemented on the Metal engine (its taps are the layer's completed output)\n");
+                return 2;
+            }
+#else
+            if (v == "block-input" || v == "block_input" || v == "block") o.draft_tap_block = true;
+            else if (v != "output") {
+                std::fprintf(stderr, "strata generate: --draft-tap takes output or block-input\n");
+                return 2;
+            }
+#endif
+        }
         else if (a == "--draft-fallback") {
             o.draft_fallback = next("--draft-fallback");
             if (o.draft_fallback != "mtp" && o.draft_fallback != "none") {
@@ -5190,11 +5219,21 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (o.kv == "q4") o.kv = "q4_0";
+#if defined(STRATA_KV_FP8)
+    // --kv fp8 (lane Q4-KV, kv_fp8.hpp): the INT8 pools' layout with E4M3 bytes; the same process-wide switch every kernel reads
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "fp8") {
+        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, fp8, q4_0 or k8v4\n");
+        return 2;
+    }
+    strata::kernels::kv_set_fp8(o.kv == "fp8");
+    strata::core::qsa_set_kv_int8(o.kv == "int8" || o.kv == "fp8");
+#else
     if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
         std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0 or k8v4\n");
         return 2;
     }
     strata::core::qsa_set_kv_int8(o.kv == "int8");
+#endif
     strata::core::qsa_set_kv_q4(o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
     // STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation --kv q4_0 already uses. Opt-in: first-token KL to
     // fp16 K/V improved on an NVFP4 pack (0.0066 -> 0.0051) but not on IQ2_XS (0.0022 -> 0.0054)
@@ -5529,6 +5568,9 @@ int main(int argc, char** argv) {
 #endif
 #if defined(STRATA_GPU_METAL)   // Apple Silicon: every expert is on the GPU; ggml-cpu (NEON) is the only CPU expert code
     strata::metal_engine::set_model_shard(o.native_preset.c_str());   // the decode window reads the model GGUF itself
+    // the Metal window stores the QSA K/V as int8 (int8 codes + an fp16 scale per 64 values) and has no other format: say so, and report what runs
+    if (o.kv_given && o.kv != "int8")
+        std::fprintf(stderr, "strata generate: --kv %s: the Metal engine stores the KV cache as int8 only (10,560 B per Qwen4 token); running int8\n", o.kv.c_str());
     strata::metal_engine::set_batch_slots(o.batch);
 #if defined(STRATA_GPU_METAL)  // loop-metal
     if (!o.loop_adapter.empty()) {
@@ -8588,6 +8630,15 @@ int main(int argc, char** argv) {
             if (why == nullptr) {
                 if (df2.load(o.draft_model, multi_gpu && last_st != nullptr && !df2_first ? last_st->dev : 0, err)) {
                     use_df2 = true;
+                    // --draft-tap block-input reads the NEXT layer's input, so every pack tap needs a layer after it; the drafter allocated a landing row
+                    // for each tap and the verifier must keep exactly those (core/tap_plan.hpp).  A pack whose last target layer is the model's last-but-one
+                    // cannot be served this way: said once, and the start ends rather than the drafter silently reading a stale tap row.
+                    if (o.draft_tap_block && strata::core::tap_plan::total(df2.tap_layers(), (int) g.n_layers) != (int) df2.tap_layers().size()) {
+                        std::fprintf(stderr, "strata generate: --draft-tap block-input: %s names a target layer of the model's last two (%zu taps, %d layers); "
+                                             "the layer after it is not there, so the drafter's tap rows would be short\n",
+                                     o.draft_model.c_str(), df2.tap_layers().size(), (int) g.n_layers);
+                        return 1;
+                    }
                     // Per card class, from the measured A/Bs (notes-dflash2-p1.md, RESULTS-CONF.md 11-08; the numbers are in core/draft_cap.hpp): Strix Halo 8, Blackwell cc 12.0 with
                     // at least 48 GB 8, other Blackwell 6; a 12 GB NVIDIA card is slower with DFlash2 than with the MTP at every cap but code, which only the user can know.
                     // Recommend, never force: the window is capped for the card unless --draft-cap says otherwise, and a small NVIDIA card gets one plain line.
@@ -13752,7 +13803,7 @@ int main(int argc, char** argv) {
                                         st == 0 ? nullptr : hand[(size_t) st - 1], st + 1 < n_stages ? hand[(size_t) st] : nullptr);
                 if (hrows > strata::kernels::kVerifyNarrowT) stage_ver(st).set_handoff_rows(hrows);
 #if defined(STRATA_HAVE_DFLASH2)
-                if (use_df2 && st > 0) stage_ver(st).set_taps(df2.tap_layers());   // (stage 0 gets its taps below, as on one card)
+                if (use_df2 && st > 0) stage_ver(st).set_taps(df2.tap_layers(), o.draft_tap_block);   // (stage 0 gets its taps below, as on one card)
                 if (batch_df2 && st > 0) stage_ver(st).set_batch_taps(true);
 #endif
                 if (overlap)
@@ -13904,7 +13955,7 @@ int main(int argc, char** argv) {
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2) ver.set_taps(df2.tap_layers());
+        if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);
         if (batch_df2) ver.set_batch_taps(true);
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
@@ -25156,7 +25207,7 @@ int main(int argc, char** argv) {
         vh.n_slots = xcache.slots();
         if (pcie_balance()) ver.set_pcie_balance(&drive.d.pcie_model);
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2) ver.set_taps(df2.tap_layers());
+        if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
@@ -25715,7 +25766,11 @@ int main(int argc, char** argv) {
                 wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
                 T = strata::spec::choose_window(wr);
             }
+#ifdef STRATA_Q4_OPT   // qwen4-opt: no drafter at all on the q4_lite shape = one-token windows (a lookup draft below can still widen it)
+            if (first_window || (!draft_on && strata::core::q4_opt_enabled())) T = 1;
+#else
             if (first_window) T = 1;
+#endif
             std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) o.spec, dwin.begin());
             if (!t_cycle.empty() && !first_window) T = t_cycle[(size_t) (rounds % (int64_t) t_cycle.size())];
             if (o.suffix_draft > 0 && !first_window) {

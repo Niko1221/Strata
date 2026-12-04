@@ -847,6 +847,20 @@ class Strata:
                 "ram_gb": d["models"][model]["ram_gb"], "arena_gb": round(ling32_fit.rank_table().total / 1e9, 1), "vision": ling32_family.DEFAULT_VISION, "engine": None, "families": (family,),
                 "context_fit": None, "ling32": True, "footprint_gb": foot}
 
+    @staticmethod
+    def qwen4_program_row(build, backend=None) -> dict:
+        """{"engine_has_program": bool} on the size row of a Qwen4 .strata build: does the installed q4_lite engine folder hold `strata-q4-lite` (the host those builds run on)?  False makes the
+        app say "needs a newer engine" and offer the update (app/host/server/engine-version.mjs markEngine).  Nothing for the GGUF build, and nothing when no engine is installed yet (the install fetches it)."""
+        try:
+            from strata_control import qwen4_family
+            if build in qwen4_family.BUILDS and qwen4_family.uses_standalone_host(build, backend):          # a Mac runs the .strata tiers on `strata`: no second program needed
+                has = qwen4_family.engine_has_program()
+                if has is not None:
+                    return {"engine_has_program": has}
+        except Exception:                               # noqa: BLE001 - the catalog never fails on this
+            pass
+        return {}
+
     def qwen4_fit_row(self, build, ram, usable, ctx: int | None = None, vision: bool = True, loop: bool = False, kv: str | None = None) -> dict | None:
         """Where Qwen4-35B-A3B `build` lives on this PC (strata_control/qwen4_fit.py): whole on the card, card + RAM, one memory pool, or too little memory; which PLE table (Q4 / Q8) the rule picks,
         whether `build` is the recommended one, and the engine-pick row of the card (how far the model was run on it).  None when the RAM is not known."""
@@ -872,19 +886,22 @@ class Strata:
             arch = (int(m.group(1)) * 10 + int(m.group(2) or 0) if m and m.group(2) is not None else int(m.group(1))) if m else None
         from strata_control import qwen4_family
         kv_eff = qwen4_family.kv_word(kv, build, backend)[0]            # the K/V format this row is worked out with: the person's word, else the build's default
+        kv_want = kv_eff
+        kv_eff, kv_stepped = qwen4_fit.kv_step_down(build, ctx, vram_gib, ram_gib, kv=kv_eff, chosen=bool(kv), ready=qwen4_family.kv_choices(build, backend), unified=unified, mtp=True,
+                                                    loop=loop and qwen4_family.loop_ready(build, backend))      # nobody named one: stepped down int8 -> k8v4 -> q4_0 while the context does not fit
         if qwen4_family.is_gguf_build(build):
             adv = self.setup_module().qwen4_gguf_advise(vram_gib, ram_gib, unified=unified, ctx=ctx, vision=vision, loop=loop and qwen4_family.loop_ready(build, backend), kv=kv_eff)
         else:
             adv = qwen4_fit.advise(vram_gib, ram_gib, unified=unified, ctx=ctx, build=build, vision=vision, loop=loop and qwen4_family.loop_ready(build, backend), backend=backend, kv=kv_eff)
         pick = qwen4_fit.engine_pick(backend, arch)
         return {"build": adv["build"], "ple": adv["ple"], "mode": adv["mode"], "mode_words": adv["mode_words"], "recommended": adv["recommended"]["build"] == build,
-                "recommended_build": adv["recommended"]["build"], "unified": unified, "context": int(ctx or qwen4_fit.DEFAULT_CONTEXT), "warnings": adv["warnings"], "feasible": adv["mode"] != "short",
+                "recommended_build": adv["recommended"]["build"], "unified": unified, "context": int(ctx or qwen4_fit.DEFAULT_CONTEXT), "warnings": adv["warnings"], "feasible": True,
                 "placement": {"vram_gb": adv["vram_need_gib"], "ram_gb": adv["ram_need_gib"]}, "download_gb": adv["download_gb"], "files": adv["files"],
                 "backend": backend, "engine_exists": bool(pick.get("supported")), "engine": {"key": pick.get("key"), "level": pick.get("level"), "cuda": pick.get("cuda"), "words": pick.get("words")},
                 # the app's panel (app/host/src/lib/native.ts NativeSize.qwen4): the same facts in its own words
                 "expert_slots": qwen4_fit.gguf_expert_slots(None if unified else vram_gib) if qwen4_family.is_gguf_build(build) else None, "expert_slots_total": qwen4_fit.GGUF_EXPERT_SLOTS_TOTAL if qwen4_family.is_gguf_build(build) else None,
-                "strata_floor_gib": qwen4_fit.STRATA_MIN_VRAM_GIB.get(build), "kv": kv_eff, "kv_choices": qwen4_family.kv_choices(build, backend), "kv_default": qwen4_family.kv_default(build), "kv_words": {k: qwen4_family.KV_WORDS[k] for k in qwen4_family.kv_choices(build, backend)},
-                "mtp_default": qwen4_fit.mtp_auto_on(None if unified else vram_gib, unified, build, (card or {}).get("name")), "mtp_available": qwen4_family.mtp_ready(build),
+                "strata_floor_gib": qwen4_fit.strata_floor(build, backend), "kv": kv_eff, "kv_stepped": kv_stepped, "kv_note": qwen4_fit.kv_step_note(build, kv_want, kv_eff, ctx) if kv_stepped else None, "kv_choices": qwen4_family.kv_choices(build, backend), "kv_default": qwen4_family.kv_word(None, build, backend)[0], "kv_words": {k: qwen4_family.KV_WORDS[k] for k in qwen4_family.kv_choices(build, backend)},
+                "mtp_default": qwen4_fit.mtp_auto_on(None if unified else vram_gib, unified, build, (card or {}).get("name")), "mtp_available": qwen4_family.mtp_ready(build, backend),
                 "recommended_ple": adv["recommended"]["ple"], "vram_need_gib": adv["vram_need_gib"], "ram_need_gib": adv["ram_need_gib"], "loop_available": qwen4_family.loop_ready(build, backend),
                 "notes": self._qwen4_notes(cards, backend, pick)}
 
@@ -1840,12 +1857,12 @@ class Strata:
                     q4 = self.qwen4_fit_row(m, ram if ram else None, usable)
                     on_disk, rem_gb = (False, None) if tag in have else self._local_build_status(S, f, m, d, fd)
                     sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"],
-                                  **({"qwen4": q4} if q4 else {}),
+                                  **({"qwen4": q4} if q4 else {}), **self.qwen4_program_row(m, (q4 or {}).get("backend")),
                                   **({"files_on_disk": True, "remaining_download_gb": rem_gb} if on_disk else {}),
                                   "experimental": False, "images": True,
                                   "ram_needed_gb": d["ram_gb"], "experts_gb": d.get("arena_gb"), "mem_total": False,
                                   "memory_gb": d["footprint_gb"], "fit_gb": d["footprint_gb"],
-                                  "on_this_pc": None if q4 is None else ("fits" if q4["feasible"] and q4["mode"] != "hybrid" else "may run slower"), "installed": tag in have, "id": tag, "gpu_options": None})
+                                  "on_this_pc": None if q4 is None else ("fits" if q4["mode"] in ("resident", "unified") else "may run slower"), "installed": tag in have, "id": tag, "gpu_options": None})
                 if sizes:
                     out.append({"family": f, "title": fd["title"], "about": fd.get("about"), "experimental": False,
                                 "images": True, "sizes": sizes})
@@ -1992,7 +2009,7 @@ class Strata:
                 if d.get("qwen4"):                            # Qwen Qwen4-35B-A3B: the build rule and the engine-pick table (strata_control/qwen4_fit.py)
                     memory_gb, fit_gb = d["footprint_gb"], d["footprint_gb"]
                     q4 = self.qwen4_fit_row(m, ram, usable)
-                    verdict = None if q4 is None else ("fits" if q4["feasible"] and q4["mode"] != "hybrid" else "may run slower")
+                    verdict = None if q4 is None else ("fits" if q4["mode"] in ("resident", "unified") else "may run slower")
                 elif d.get("ling32"):                           # inclusionAI Ling-3.2-Air: the engine's memory-tier planner (strata_control/ling32_fit.py)
                     memory_gb, fit_gb = d["footprint_gb"], d["footprint_gb"]
                     ling = self.ling32_fit_row(m, ram, usable)       # pictures on, the default
@@ -2011,7 +2028,7 @@ class Strata:
                               **({"hy4": hy4} if hy4 else {}),
                               **({"inkling": ink} if ink else {}),
                               **({"ling32": ling} if ling else {}),
-                              **({"qwen4": q4} if q4 else {}),
+                              **({"qwen4": q4} if q4 else {}), **self.qwen4_program_row(m, (q4 or {}).get("backend")),
                               **({"format": d["format"]} if d.get("format") else {}),
                               **({"gpu_vendor": d["gpu_vendor"], "label": d["label"]} if d.get("gpu_vendor") else {}),
                               **({"offered": False} if d.get("offered") is False else {}),
@@ -3282,7 +3299,7 @@ class Tools:
                 fit = None if row is None else ("may run slower" if row["mode"] == "cross_tier_ssd" else "fits")
             elif md.get("qwen4"):
                 row = s.qwen4_fit_row(model, ram, s.engine_gpus(hw), context, vision != "no", loop == "on", kv)
-                fit = None if row is None else ("fits" if row["feasible"] and row["mode"] != "hybrid" else "may run slower")
+                fit = None if row is None else ("fits" if row["mode"] in ("resident", "unified") else "may run slower")
             elif md.get("inkling"):
                 row = s.inkling_fit_row(model, ram, s.engine_gpus(hw))
                 fit = None if row is None else ("may run slower" if row["mode"] == "cross_tier_ssd" else "fits")

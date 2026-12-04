@@ -968,7 +968,8 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
         // One entry per trunk layer; a file with an in-file MTP tail may list the tail too (Qwen4-35B-A3B lists 41
         // for 40 trunk layers).  Only the trunk entries are checked - the tail is not a trunk layer.
-        const uint64_t listed = (uint64_t) g.n_layers + (uint64_t) g.n_mtp_layers;   // = n_layers when no tail
+        // Only where the compiled shape has an in-file MTP block (q4_lite); every other shape accepts exactly the one entry per layer it always did.
+        const uint64_t listed = kMtpTail ? (uint64_t) g.n_layers + (uint64_t) g.n_mtp_layers : (uint64_t) g.n_layers;
         if (v->type != MetaType::ARRAY || (v->count != (uint64_t) g.n_layers && v->count != listed) ||
             v->items.size() != v->count)
             return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +

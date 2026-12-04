@@ -130,7 +130,10 @@
  "q427": "int8 : même qualité que fp16, lecture de l’invite plus rapide.",
  "q428": "k8v4 et q4_0 : moins de mémoire pour un long contexte.",
  "q429": "fp16 : la référence, la plus gourmande en mémoire.",
- "q430": "fp8 : comme int8, nouveau, d’abord pour NVIDIA.",
+ "q430": "fp8 : comme int8, un peu moins précis ; d’abord pour NVIDIA.",
  "q431": "Auto active la couche de brouillon sur les cartes graphiques de 6 Go ou plus.",
- "q432": "Auto laisse la couche de brouillon désactivée sur cette carte : elle a moins de 6 Go ou y était plus lente."
+ "q432": "Auto laisse la couche de brouillon désactivée sur cette carte : elle a moins de 6 Go ou y était plus lente.",
+ "q433": "Auto active la couche de brouillon sur les cartes graphiques de 6 Go ou plus. Activé la force, Désactivé ne la charge jamais. Le fichier fait 0,4 Go.",
+ "q434": "Sur un Mac, la mémoire de contexte est en int8 (le seul format du moteur Mac).",
+ "q435": "Si la mémoire de l’ordinateur est trop petite pour tout le modèle, les parties les moins utilisées sont lues sur le disque : les réponses sont plus lentes, jamais fausses."
 }

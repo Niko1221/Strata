@@ -130,7 +130,10 @@
  "q427": "int8: la misma calidad que fp16, lectura del prompt más rápida.",
  "q428": "k8v4 y q4_0: menos memoria con contexto largo.",
  "q429": "fp16: la referencia, la que más memoria usa.",
- "q430": "fp8: como int8, nuevo, primero para NVIDIA.",
+ "q430": "fp8: como int8, algo menos exacto; primero para NVIDIA.",
  "q431": "Auto activa la capa de borrador en tarjetas gráficas de 6 GB o más.",
- "q432": "Auto deja la capa de borrador desactivada en esta tarjeta: tiene menos de 6 GB o aquí resultó más lenta."
+ "q432": "Auto deja la capa de borrador desactivada en esta tarjeta: tiene menos de 6 GB o aquí resultó más lenta.",
+ "q433": "Auto activa la capa de borrador en tarjetas gráficas de 6 GB o más. Activado la fuerza, Desactivado nunca la carga. El archivo ocupa 0,4 GB.",
+ "q434": "En un Mac, la memoria de contexto es int8 (el único formato que tiene el motor de Mac).",
+ "q435": "Si la memoria del equipo es demasiado pequeña para todo el modelo, las partes menos usadas se leen del disco: las respuestas son más lentas, nunca incorrectas."
 }

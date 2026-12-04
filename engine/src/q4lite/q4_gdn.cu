@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace strata::q4lite {
@@ -190,7 +191,15 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
     static const bool no_chunk = std::getenv("STRATA_Q4_HIP_NO_CHUNK") != nullptr;
     const int T64 = no_chunk ? 0 : N / 64 * 64;
 #else
-    const int T64 = N / 64 * 64;
+    // Pascal (sm_60 / sm_61) cannot give prefill/gdn_chunk.cu its dynamic shared memory (> 48 KB per block: "gdn_chunk kkt: invalid argument"): below compute capability 7 every token goes through the
+    // window kernels, as on HIP.  STRATA_Q4_NO_CHUNK=1 forces that path on any card (A/B)
+    static const bool no_chunk = [] {
+        if (std::getenv("STRATA_Q4_NO_CHUNK") != nullptr) return true;
+        int dev = 0, major = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) return major < 7;
+        return false;
+    }();
+    const int T64 = no_chunk ? 0 : N / 64 * 64;
 #endif
     if (T64 > 0) {
         strata::prefill::gdn_chunk_recurrence(st.S, sc.h, sc.gate, sc.beta, sc.oc, T64, stream);
@@ -222,6 +231,18 @@ bool gdn_verify(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
     vb.n = N;
     (void) sc;
     return launch_ok(err, "gdn_verify");
+}
+
+// graph form of the commit: the window size n is a constant of the graph, the accepted count is read from DEVICE memory (0 .. n leaves nothing to do for 0)
+bool gdn_commit_dev(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, const GdnVerifyBuf& vb, int n, const int32_t* keep_dev, cudaStream_t stream,
+                    std::string& err) {
+    if (!shape_ok(s, err)) return false;
+    if (n < 1 || n > kGdnVerifyMax) return fail(err, "gdn_commit_dev: n out of range");
+    namespace K = strata::kernels;
+    const int C = s.conv_dim();
+    K::gdn_conv_commit(st.hist, vb.qkv, C, keep_dev, stream);
+    K::gdn_step_norm_multi(st.S, vb.h, C, vb.gate, vb.beta, vb.z, w.norm, kEps, sc.oc, s.hk, s.hv, n, keep_dev, stream);
+    return launch_ok(err, "gdn_commit_dev");
 }
 
 bool gdn_commit(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, GdnVerifyBuf& vb, int n_keep, cudaStream_t stream, std::string& err) {

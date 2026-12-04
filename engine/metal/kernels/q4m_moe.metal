@@ -6,7 +6,7 @@
 // One pair p = token * topk + slot per row of the grids; ids come from moe_route (the window's router), weights are applied by q4m_combine.
 
 struct SxDesc { ulong off; int gu_code; int dn_code; int dn_off; int body_bytes; };
-struct SxArgs { int layer_base; int topk; int n_embd; int n_ff; int n_tok; };
+struct SxArgs { int layer_base; int topk; int n_embd; int n_ff; int n_tok; int sxd; };   // sxd: 1 = the expert body starts with fp16 S_xd[n_ff] (the trunk tiers), 0 = it does not (MTP.strata: W_gu at 0, no scaling)
 
 inline int sk_sb_rt(int code) { return code == 1 ? 58 : (code == 2 || code == 7) ? 70 : code == 3 ? 102 : code == 4 ? 134 : code == 5 ? 166 : code == 6 ? 198 : 262; }
 
@@ -66,7 +66,7 @@ kernel void q4m_moe_gu(device const uchar* sec4 [[buffer(0)]], device const SxDe
     const uint lane = tid & 31;
     const SxDesc d = desc[a.layer_base + ids[p]];
     const int nsb = a.n_embd >> 8;
-    device const uchar* rowp = sec4 + d.off + (ulong)(2 * a.n_ff) + (ulong)row * nsb * sk_sb_rt(d.gu_code);
+    device const uchar* rowp = sec4 + d.off + (a.sxd ? (ulong)(2 * a.n_ff) : (ulong)0) + (ulong)row * nsb * sk_sb_rt(d.gu_code);
     float acc = sk_dot_code(d.gu_code, rowp, nsb, xr + (ulong)token * a.n_embd, lane);
     acc = simd_sum(acc);
     if (lane == 0) gu[(ulong)p * rows + row] = acc;
@@ -84,7 +84,7 @@ kernel void q4m_moe_act(device const uchar* sec4 [[buffer(0)]], device const SxD
     for (int i = 0; i < 4; ++i) {
         const int e = int(b) * 128 + int(lane) * 4 + i;
         const float gv = g[e];
-        v[i] = (gv / (1.0f + exp(-gv))) * g[a.n_ff + e] / float(sxd[e]);
+        v[i] = (gv / (1.0f + exp(-gv))) * g[a.n_ff + e] / (a.sxd ? float(sxd[e]) : 1.0f);
     }
     q4m_fwht128_simd(v, lane);
     *(device float4*)(act + (ulong)p * a.n_ff + b * 128 + lane * 4) = float4(v[0], v[1], v[2], v[3]);
@@ -209,7 +209,7 @@ kernel void q4m_moe_gu_t(device const uchar* sec4 [[buffer(0)]], device const Sx
     const uint lane = tid & 31;
     const SxDesc d = desc[a.layer_base + e];
     const int nsb = a.n_embd >> 8;
-    device const uchar* rowp = sec4 + d.off + (ulong)(2 * a.n_ff) + (ulong)row * nsb * sk_sb_rt(d.gu_code);
+    device const uchar* rowp = sec4 + d.off + (a.sxd ? (ulong)(2 * a.n_ff) : (ulong)0) + (ulong)row * nsb * sk_sb_rt(d.gu_code);
     for (int j0 = 0; j0 < n; j0 += 8) {
         int pr[8], xi[8];
         float acc[8];

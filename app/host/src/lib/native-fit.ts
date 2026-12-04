@@ -151,7 +151,7 @@ export function versionFit(v: FitInput & { on_this_pc?: string | null }, hw: Fit
   if (v.hy4) return v.hy4.mode === 'cross_tier_ssd' ? 'ssd' : 'fits';
   if (v.inkling) return v.inkling.mode === 'cross_tier_ssd' ? 'ssd' : 'fits';
   if (v.ling32) return v.ling32.mode === 'cross_tier_ssd' ? 'ssd' : 'fits';
-  if (v.qwen4) return v.qwen4.mode === 'short' ? 'ssd' : 'fits';        // Qwen4-35B-A3B: terminal/strata_control/qwen4_fit.py (mode_of)
+  if (v.qwen4) return v.qwen4.mode === 'short' || v.qwen4.mode === 'drive' ? 'ssd' : 'fits';        // Qwen4-35B-A3B: terminal/strata_control/qwen4_fit.py (mode_of)
   const size = typeof v.fit_gb === 'number' && Number.isFinite(v.fit_gb) ? v.fit_gb : fit.memoryGb;
   return size <= Number(hw?.ram_gb) + (Number(hw?.vram_gb) || 0) ? 'fits' : 'ssd';
 }

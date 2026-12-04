@@ -331,11 +331,17 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
             q4b = _q4.build_of_model_name(cfg.get("model_name")) or _q4.build_of_file(_q4.model_arg(args))
             if s.context:
                 put("--max-context" if _q4.is_gguf_build(q4b) else "--max-ctx", str(int(s.context)))
+            installed_kv = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--kv"), None)      # what setup wrote (possibly stepped down for the context): kept unless this launch names a format
             while "--kv" in args:
                 at = args.index("--kv")
                 del args[at:at + 2]
-            if _q4.is_gguf_build(q4b):
-                put("--kv", _q4.kv_word(s.kv, q4b, cfg.get("backend"))[0])
+            kv_word = _q4.kv_word(s.kv or installed_kv, q4b, cfg.get("backend"))[0]
+            if not _q4.kv_flag_wanted(cfg.get("backend")):
+                pass                                             # a Mac: the Metal engine stores int8 only and ignores --kv: none in the argv (any old one was removed above)
+            elif _q4.is_gguf_build(q4b):
+                put("--kv", kv_word)
+            elif _q4.strata_kv_args(kv_word, q4b):               # a .strata build: `--kv X` only once the standalone host takes the flag (qwen4_family.KV_READY)
+                put("--kv", _q4.strata_kv_args(kv_word, q4b)[1])
         elif s.context:
             put("--ctx", str(int(s.context)))
         if s.vision in ("off", "no"):
@@ -814,7 +820,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
               or exe_low.startswith("strata-hy4") or (s.family == "hy4-flash" and not S.is_hy4_gguf(s) and cfg.get("arch") != "hy4-flash"))
     is_ling32 = (cfg.get("arch") == "ling32" or cfg.get("exe") == "component:strata-ling32"
                  or exe_low.startswith("strata-ling32") or s.family == "ling-3.2-air")
-    is_qwen4 = (cfg.get("arch") == "qwen4exp_q4_lite" or cfg.get("exe") == "component:strata-q4-lite" or s.family == "qwen4-35b-a3b")
+    is_qwen4 = (cfg.get("arch") == "qwen4exp_q4_lite" or str(cfg.get("exe") or "").split("/")[0] == "component:strata-q4-lite" or s.family == "qwen4-35b-a3b")
     is_native_strata = is_inkling or is_hy4 or is_ling32 or is_qwen4
     drafting_off = _drafting.normalize(chosen if chosen is not None else cfg.get("drafting")) == "off"
     if is_inkling and isinstance(cfg.get("args"), list):
@@ -918,7 +924,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             cfg["thinking"] = "off" if effort == "off" else "on"          # the plain switch beside it (an older serve reads only this one)
         cfg.pop("mtp", None)
         q4_build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
-        mtp_word = s.mtp if qwen4_family.mtp_ready(q4_build) else "off"       # a .strata build: the engine takes no MTP yet, so no key (STRATA_BUILD_FLAG_READY)
+        mtp_word = s.mtp if qwen4_family.mtp_ready(q4_build, cfg.get("backend")) else "off"       # a .strata build on the standalone host: the engine takes no MTP yet, so no key (STRATA_BUILD_FLAG_READY); on a Mac it does
         if mtp_word == "off":
             cfg.pop(qwen4_family.MTP_CONFIG_KEY, None)
             cfg.pop(qwen4_family.MTP_MODE_KEY, None)
@@ -941,7 +947,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             found_loop = qwen4_family.find_file(qwen4_family.LOOP_FILE, qwen4_family.model_arg(cfg.get("args")))
             if found_loop is not None:
                 cfg[qwen4_family.LOOP_CONFIG_KEY] = str(found_loop)
-        if isinstance(cfg.get("args"), list) and (s.vision in ("off", "no") or not qwen4_family.vision_ready(q4_build)):         # pictures: off (or a .strata build, whose engine reads none yet) takes the Vision flag out of this start
+        if isinstance(cfg.get("args"), list) and (s.vision in ("off", "no") or not qwen4_family.vision_ready(q4_build, cfg.get("backend"))):         # pictures: off (or a .strata build, whose engine reads none yet) takes the Vision flag out of this start
             cargs = [str(a) for a in cfg["args"]]
             vflag = qwen4_family.ENGINE_FILE_FLAGS["vision"]
             while vflag in cargs:
@@ -1424,6 +1430,10 @@ class Runner:
             return
         found = shape_engine.find(shape, root, full=False, title=title)
         self.emit("engine", shape_engine.WORDS["ready"].format(model=name, version=found.version, backend=found.backend), 100)
+        from strata_control import qwen4_family
+        if self.is_qwen4() and getattr(self.s, "model", None) in qwen4_family.BUILDS:       # a .strata build needs the second program of the component: an older package has only `strata`
+            if qwen4_family.engine_has_program(root) is False:
+                self.emit("engine", shape_engine.needs_newer_words(shape, title), 100, level="warn")
 
     def needed_engine(self) -> tuple[int, ...] | None:
         """The oldest engine this model runs on, from setup.py's own tables (MIN_ENGINE for everything, GYRO_ENGINE for Gyro), or None."""
@@ -2408,6 +2418,7 @@ class Runner:
         return {"mode": mode, "klass": drafting.card_class(archs), "model_name": name, "family": self.s.family,
                 "data_dir": drafting.data_dir_of(args) or (Path(self.s.data_dir) if self.s.data_dir else None),
                 "backend": backend, "archs": archs, "mtp_here": drafting.mtp_ready(args) if cfg else None,
+                "pack": drafting.custom_pack(cfg), "tap": drafting.custom_tap(cfg),     # the config's own DFlash2 drafter (dflash2.pack / draft_model) and its tap style
                 "blocked": drafting.blocked_by(args, split=split, slots=int(self.s.parallel or 0), named=drafting.normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts),
                 "slots_none": drafting.slots_draft_nothing(drafting.merged_args(cfg), int(self.s.parallel or 0)),
                 "mtp_dropped": drafting.batch_mtp_dropped(drafting.merged_args(cfg), int(self.s.parallel or 0), len(self.s.gpus) if split else 1)}
@@ -2424,7 +2435,7 @@ class Runner:
             cfg = read_config(config)
             want = self.drafting_inputs(cfg)
             sig = self.drafting_signals(cfg, want)
-            if not drafting.wants_one_request(**want, **sig) or not drafting.drafter_ready(want["data_dir"], want["model_name"], want["backend"]):
+            if not drafting.wants_one_request(**want, **sig) or not drafting.drafter_ready(want["data_dir"], want["model_name"], want["backend"], pack=want.get("pack")):
                 return False                                 # (no drafter file after all, e.g. no internet: the MTP runs and the slots stay)
         except Exception:                                    # noqa: BLE001 - a note is never a reason to stop a launch
             return False

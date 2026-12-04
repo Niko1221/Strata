@@ -1,0 +1,23 @@
+// src/q4lite/q4_prefill.hpp - the dense trunk projections of prefill batches (N >= dense_tc_min_n tokens) on the tensor cores; the kernels live in q4_moe.cu (they share the expert tile body).
+//
+// dense_gemm(m, x, N, out, out_stride, s): out[t * out_stride + r] = W_row(r) . x[t] for an S_K matrix (codes 4, 5, 6, 8; K % 256 == 0) and float activations x [N][K].  The weights are decoded to exact fp16
+// integers, the activations are split into fp16 terms (mode 0: hi + lo, 1: three terms, 4: hi only) with a power-of-two scale per 64 values, the tensor cores accumulate in fp32, every 64-group sum is scaled
+// by its group scale in fp32 (Ling's gemm_sk_tc arithmetic).  Matrices with very few rows (the hyper-connection inject, 4 rows) use a plain fp32 kernel on the packed copy.  Long-K matrices with few blocks are
+// split along K (fixed-order sum).  Returns false when the matrix or the device cannot be handled (the caller uses the scalar GEMV).
+#pragma once
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+namespace strata::q4lite::gpu {
+
+extern int g_dense_tc_min_n;   // 0 = off; batches with at least this many tokens use dense_gemm
+extern int g_dense_tc_mode;    // activation split: 0 / 1 / 4 (see above)
+
+bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s);
+// out[i] = silu(g[i]) * u[i] (the shared expert's SwiGLU after two dense_gemm calls)
+void swiglu_mul(const float* g, const float* u, float* out, size_t n, cudaStream_t s);
+void dense_release();          // frees the per-stream workspaces (before the CUDA context goes away)
+
+}  // namespace strata::q4lite::gpu

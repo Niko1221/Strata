@@ -8,6 +8,7 @@
 
 #include "ling32_model.hpp"
 #include "q4_gemv.hpp"          // DevMat, ExpertDesc (src/ling32, included, not edited)
+#include "q4_prefill.hpp"       // dense_gemm: the tensor-core path of prefill batches
 #include "strata/q4lite/q4_file.hpp"
 
 #include <cuda_runtime.h>
@@ -67,7 +68,8 @@ struct Layer {
 
 // out[t][r] = W_row(r) . x_t for an S_K matrix.  N == 1 reads the packed copy of an S8_K matrix when the model built one (Ling's gemv_s8p1: aligned wide loads, bit-identical to gemv_sk).
 inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
-    if (N == 1 && m.qp && m.ep) gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, out, s);
+    if (N <= 4 && m.qp && m.ep) gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s);
+    else if (N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, s)) return;   // prefill batches: tensor cores (q4_prefill.hpp)
     else ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, x, false, N, out, out_stride, false, s);
 }
 
@@ -86,6 +88,14 @@ struct ExpertPlan {
     std::vector<uint32_t> order;       // (layer * n_exp + expert), hottest first; empty = expert id order
 };
 
+// An expert tier that has experts which are in neither the card nor pinned RAM (the SSD tier): before the routed experts of layer il run, the engine calls stage() with the
+// routing of the layer (d_ridx, n_pairs = N * top_k, on the device); the tier makes every selected expert addressable through the slab table (reads it from the drive into a pinned
+// ring), then returns.  It synchronises the stream, so the decode graphs are not used while a stager is set.
+struct ExpertStager {
+    virtual ~ExpertStager() = default;
+    virtual bool stage(int il, int n_pairs, const int* d_ridx, cudaStream_t s, std::string& err) = 0;
+};
+
 class GpuModel {
 public:
     GpuModel() = default;
@@ -98,6 +108,7 @@ public:
     bool load_experts(const Q4File& f, const ExpertPlan& plan, std::string& err);
     uint64_t expert_vram_bytes = 0, expert_host_bytes = 0;
     int experts_vram = 0, experts_host = 0;
+    ExpertStager* stager = nullptr;        // set by the elastic tier when some experts live on the drive
     std::vector<uint8_t> expert_in_vram;   // [il * n_exp + eid]
     // packed copies (int8 codes + fp32 group scales) of every S8_K trunk matrix for the single-token GEMV (gemv_dense); skipped (returns true, nothing built)
     // when less than keep_free bytes of device memory would remain

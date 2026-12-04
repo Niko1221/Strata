@@ -17,6 +17,11 @@ namespace strata::q4lite {
 // (per layer: the experts in rank order, ranks interleaved over layers), else expert id order.  `how` says which one was used.
 bool expert_hot_order(const Q4File& f, std::vector<uint32_t>& order, std::string& how);
 
+// Free device memory in bytes as the budget code should see it (q4_tier.cu).  Discrete cards: cudaMemGetInfo.  Integrated GPUs (cudaDevAttrIntegrated, GB10 / Strix / Apple-style
+// unified memory) share the system RAM and cudaMemGetInfo counts the page cache as used: there it is /proc/meminfo MemAvailable minus 6 GiB for the OS (Linux).
+// total_bytes / integrated may be null.
+uint64_t q4_free_device_bytes(int device, uint64_t* total_bytes = nullptr, bool* integrated = nullptr);
+
 // text for --info: what the profile / rank map blobs of the file look like (first bytes, sizes)
 std::string describe_profile(const Q4File& f);
 
