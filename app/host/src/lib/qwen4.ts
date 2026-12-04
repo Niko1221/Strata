@@ -3,8 +3,14 @@
  * terminal/strata_control/qwen4_fit.py, and tests/qwen4-family.test.mjs reads that file and pins the numbers below to it).
  */
 export const QWEN4_FAMILY = 'qwen4-35b-a3b';
-/** THE Loop switch (qwen4_family.py LOOP_ENGINE_READY; server/qwen4.mjs mirrors it; tests/qwen4-family.test.mjs pins them together): false = "Loop (2 steps) - coming soon", disabled. */
-export const QWEN4_LOOP_ENGINE_READY = false;
+/** THE Loop table (qwen4_family.py LOOP_READY; server/qwen4.mjs mirrors it too; tests/qwen4-family.test.mjs parses the Python dict and pins the three together): is Loop supported for a source of the model ("strata" = the .strata
+ *  builds, "gguf" = UD-Q4_K_XL) on a backend of the engine? Keyed 'source/backend'. False = "Loop (2 steps) - coming soon", disabled. */
+export const QWEN4_LOOP_READY: Readonly<Record<string, boolean>> = Object.freeze({ 'strata/cuda': false, 'strata/hip': false, 'strata/metal': false, 'gguf/cuda': false, 'gguf/hip': false, 'gguf/metal': false });
+/** Does the engine support Loop for this build on this backend (no backend means cuda; an unknown build or backend is false)? */
+export const qwen4LoopReady = (build?: string | null, backend?: string | null, table: Readonly<Record<string, boolean>> = QWEN4_LOOP_READY): boolean => {
+  const b = String(build ?? '').toLowerCase();
+  return ['compact', 'balanced', 'ultra', 'ud-q4_k_xl'].includes(b) && table[`${b === 'ud-q4_k_xl' ? 'gguf' : 'strata'}/${String(backend || 'cuda').toLowerCase()}`] === true;
+};
 export const QWEN4_BUILDS = ['Compact', 'Balanced', 'Ultra'] as const;
 export type Qwen4Build = typeof QWEN4_BUILDS[number];
 /** The fourth build, Unsloth's UD-Q4_K_XL GGUF (qwen4_family.GGUF_BUILD): listed after the three, never recommended, no PLE choice of its own. */

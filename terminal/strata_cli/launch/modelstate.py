@@ -156,7 +156,7 @@ def mmproj_name(catalog, family: str | None) -> str:
 
 def assess(catalog, family: str | None, model: str | None, *, vision: str = "off", model_path: str | None = None,
            data_dir: str | Path | None = None, config: Path | None = None, desc: dict | None = None, rows: list | None = None,
-           mtp: str | None = None, drafting: str | None = None, use_installed: bool = True, custom_id: str | None = None, loop: str | None = None, ple: str | None = None) -> ModelState:
+           mtp: str | None = None, drafting: str | None = None, use_installed: bool = True, custom_id: str | None = None, loop: str | None = None, ple: str | None = None, backend: str | None = None) -> ModelState:
     """The state of `family model` for these choices. `config` / `desc` are the installed run config and its description (looked up when
     not given)."""
     st = ModelState()
@@ -244,10 +244,10 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
                     st.parts.append(Part("mtp", "the draft layer", round(qwen4_fit.GGUF_MTP_BYTES / 1e9, 2)))
                 if wants_pictures and not (folder / fam_mod.GGUF_FILES["mmproj"][0]).is_file():
                     st.parts.append(Part("mmproj", "the picture reader", round(qwen4_fit.GGUF_MMPROJ_BYTES / 1e9, 2)))
-                if loop == "on" and fam_mod.LOOP_ENGINE_READY and not (folder / fam_mod.LOOP_FILE).is_file():
+                if loop == "on" and fam_mod.loop_ready(model, backend) and not (folder / fam_mod.LOOP_FILE).is_file():
                     st.parts.append(Part("loop", "the Loop file", round(fam_mod.size_of(fam_mod.LOOP_FILE) / 1e9, 2)))
                 return st
-            weight_names = (fam_mod.files_of(model, False, mtp=mtp != "off", ple=str(ple).upper() if ple else None, loop=loop == "on" and fam_mod.LOOP_ENGINE_READY) if family == "qwen4-35b-a3b"
+            weight_names = (fam_mod.files_of(model, False, mtp=mtp != "off", ple=str(ple).upper() if ple else None, loop=loop == "on" and fam_mod.loop_ready(model, backend)) if family == "qwen4-35b-a3b"
                             else fam_mod.files_of(model, False))
             got_weights = 0
             missing_weights = 0

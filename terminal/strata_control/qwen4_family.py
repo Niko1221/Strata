@@ -50,12 +50,35 @@ LOOP_WORDS = "Loop (2 steps): thinks each word twice. Slower (about 40% fewer wo
 #: the Loop file's format is strata_dual_coda_loop_v1 with bypass_effort_off = true: when Effort is Off the engine bypasses the loop, so the option has no effect there (Q4-LOOP sends the flags)
 LOOP_BYPASS_EFFORT_OFF = True
 LOOP_HELP = LOOP_WORDS + " It has no effect while Effort is Off."
-#: THE Loop switch.  False = Loop is shown as "coming" and disabled everywhere (setup, `strata launch`, the catalog row, serve, the app): `--loop on` warns once and behaves as off (no qwen4_loop key,
-#: no --loop-adapter / --loop-passes / --loop-coda / --loop-direct-t1 arguments, no Loop file download).  The flags are Q4-LOOP's (ENGINE_FILE_FLAGS["loop"], ENGINE_LOOP_*_FLAG below); flip this
-#: to True when Q4-LOOP is merged (the app mirrors this word in app/host/server/qwen4.mjs and src/lib/qwen4.ts; the host test pins them to each other).
-LOOP_ENGINE_READY = False
+#: THE Loop table: is Loop (2 steps) supported for a SOURCE of the model on a BACKEND of the engine?  ONE table, every use reads it (loop_ready): setup, `strata launch`, the catalog row, serve, the app
+#: (which mirrors it once in app/host/server/qwen4.mjs and once in app/host/src/lib/qwen4.ts; the host test parses this dict and pins the three together).  False = "coming": Loop is shown disabled
+#: ("Loop (2 steps) - coming soon"), `--loop on` warns once and behaves as off (no qwen4_loop key, no --loop-adapter / --loop-passes / --loop-coda / --loop-direct-t1 arguments, no Loop file download).
+#: Sources: "strata" = the Compact / Balanced / Ultra .strata builds on the standalone strata-q4-lite host; "gguf" = UD-Q4_K_XL on the qwen4exp engine.  Loop runs ONLY on the qwen4exp engine, so
+#: ("gguf", "cuda") flips to True when Q4-LOOP merges; the strata builds, HIP and Metal are not done and stay False.
+LOOP_READY = {("strata", "cuda"): False, ("strata", "hip"): False, ("strata", "metal"): False,
+              ("gguf", "cuda"): False, ("gguf", "hip"): False, ("gguf", "metal"): False}
 LOOP_COMING_NOTE = "Loop (2 steps) is coming: its engine support is not in this release yet, so it stays off."
 LOOP_COMING_LABEL = "Loop (2 steps) - coming soon"
+_BACKEND_WORDS = {"cuda": "an NVIDIA card", "hip": "an AMD card", "metal": "a Mac"}
+
+
+def loop_source(build) -> str:
+    """The Loop table's source of a build: "gguf" for UD-Q4_K_XL, "strata" for every other build."""
+    return "gguf" if build in GGUF_BUILDS else "strata"
+
+
+def loop_ready(build, backend=None) -> bool:
+    """Does the engine support Loop for this build on this backend (LOOP_READY)?  An unknown build or backend is False; no backend means "cuda"."""
+    if build not in ALL_BUILDS:
+        return False
+    return bool(LOOP_READY.get((loop_source(build), str(backend or "cuda").lower()), False))
+
+
+def loop_coming_note(build=None, backend=None) -> str:
+    """The line for `--loop on` that does not count yet: LOOP_COMING_NOTE, naming the model and the card when they are known."""
+    if build in ALL_BUILDS and str(backend or "").lower() in _BACKEND_WORDS:
+        return f"Loop (2 steps) is coming: its engine support is not in this release yet for {build} on {_BACKEND_WORDS[str(backend).lower()]}, so it stays off."
+    return LOOP_COMING_NOTE
 
 
 def loop_coda(build) -> str:
@@ -71,9 +94,7 @@ def loop_engine_args(path, build=None) -> list[str]:
     return [ENGINE_FILE_FLAGS["loop"], str(path), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS), ENGINE_LOOP_CODA_FLAG, loop_coda(build), ENGINE_LOOP_DIRECT_FLAG]
 
 
-def loop_word(word) -> str:
-    """The Loop choice that counts: "on" only when asked for AND the engine supports it (LOOP_ENGINE_READY); anything else is "off"."""
-    return "on" if str(word or "").lower() == "on" and LOOP_ENGINE_READY else "off"
+
 #: Q4-INTAKE vendors these (the tiktoken tokenizer and the chat template of the HF repo); the names are provisional until it reports
 TOKENIZER_FILE = "tokenizer.json"
 CHAT_TEMPLATE_FILE = "chat_template.jinja"

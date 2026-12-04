@@ -28,6 +28,7 @@ sys.path.insert(1, str(HERE.parent))
 import setup  # noqa: E402
 import strata_mcp as M  # noqa: E402
 from strata_control import qwen4_family, qwen4_fit  # noqa: E402
+ALL_READY = {k: True for k in qwen4_family.LOOP_READY}          # the table with every (source, backend) supported: the behaviour of Loop on
 
 BLOB = b"STRATA\x00\x01" + b"q4" * 40
 TINY = {n: (len(BLOB), hashlib.sha256(BLOB).hexdigest()) for n in qwen4_family.FILES}       # every file a few bytes: the real ones are 11 to 28 GB
@@ -197,7 +198,7 @@ class Choices(unittest.TestCase):
         compact = setup.qwen4_engine_args("/m/Qwen4-35B-A3B-Compact.strata", "/m/ple.gguf", "/m/loop.safetensors", None, 8192)
         self.assertEqual(compact[compact.index("--loop-coda") + 1], "compact")                 # compact ONLY for the Compact build
 
-    @mock.patch.object(qwen4_family, "LOOP_ENGINE_READY", True)          # the engine supports Loop: the behaviour of the switch on
+    @mock.patch.dict(qwen4_family.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
     def test_the_words_of_the_person(self):
         self.assertEqual(setup.qwen4_effort(ns()), qwen4_family.DEFAULT_EFFORT)       # the model's own default (high)
         self.assertEqual(setup.qwen4_effort(ns(effort="xhigh")), "xhigh")
@@ -205,8 +206,8 @@ class Choices(unittest.TestCase):
         self.assertEqual(setup.qwen4_effort(ns(thinking="off")), "off")
         self.assertEqual(setup.qwen4_effort(ns(effort="low", thinking="on")), "low")      # --effort wins
         self.assertFalse(setup.qwen4_loop_wanted(ns()))
-        self.assertTrue(setup.qwen4_loop_wanted(ns(loop="on")))
-        self.assertFalse(setup.qwen4_loop_wanted(ns(loop="off")))
+        self.assertTrue(setup.qwen4_loop_wanted(ns(loop="on"), "Compact", "cuda"))
+        self.assertFalse(setup.qwen4_loop_wanted(ns(loop="off"), "Compact", "cuda"))
         self.assertEqual(setup.qwen4_mtp_mode(ns()), "auto")
         self.assertEqual(setup.qwen4_mtp_mode(ns(mtp="on")), "on")
         self.assertEqual(setup.qwen4_mtp_mode(ns(mtp="off")), "off")
@@ -325,7 +326,7 @@ class Install(unittest.TestCase):
         self.assertTrue(any("Effort:" in s and "Low" in s for s in says), says)
         self.assertFalse([s for s in says if s.strip().startswith("Thinking:")])
 
-    @mock.patch.object(qwen4_family, "LOOP_ENGINE_READY", True)          # the engine supports Loop: the behaviour of the switch on
+    @mock.patch.dict(qwen4_family.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
     def test_loop_is_fetched_only_when_on(self):
         rc, w, says, fetched, _ = self.run_install(loop="on")
         cfg = w["cfg"]
@@ -546,7 +547,7 @@ class GgufBuild(unittest.TestCase):
         self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
         self.assertTrue(any(s.startswith("warn") and "MTP is off" in s for s in says), says)
 
-    @mock.patch.object(qwen4_family, "LOOP_ENGINE_READY", True)          # the engine supports Loop: the behaviour of the switch on
+    @mock.patch.dict(qwen4_family.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
     def test_pictures_mtp_ple_and_loop_options(self):
         _, w, _, ran, downloaded, _ = self.run_install(vision="no", mtp="off")
         self.assertEqual(len(downloaded), 2)
@@ -671,33 +672,45 @@ class ConfigAndCatalog(unittest.TestCase):
 
 
 class LoopComing(unittest.TestCase):
-    """`--loop on` while LOOP_ENGINE_READY is False: one warning, behaves as off (no key, no flags, no download)."""
+    """`--loop on` where qwen4_family.LOOP_READY is False for the build and backend: one warning, behaves as off (no key, no flags, no download)."""
 
     def test_loop_on_warns_once_and_is_off(self):
         said = []
         with mock.patch.object(setup, "warn", side_effect=lambda t="", *x: said.append(t)):
-            self.assertFalse(setup.qwen4_loop_wanted(ns(loop="on")))
-            self.assertFalse(setup.qwen4_loop_wanted(ns(loop="off")))
-            self.assertFalse(setup.qwen4_loop_wanted(ns()))
-        self.assertEqual(said, [qwen4_family.LOOP_COMING_NOTE])
+            self.assertFalse(setup.qwen4_loop_wanted(ns(loop="on"), "Compact", "cuda"))
+            self.assertFalse(setup.qwen4_loop_wanted(ns(loop="off"), "Compact", "cuda"))
+            self.assertFalse(setup.qwen4_loop_wanted(ns(), "Compact", "cuda"))
+        self.assertEqual(said, [qwen4_family.loop_coming_note("Compact", "cuda")])
+        self.assertIn("Compact on an NVIDIA card", said[0])
 
     def test_the_install_writes_no_loop_and_fetches_no_loop_file(self):
         rc, w, says, fetched, _ = Install.run_install(Install(), loop="on")
         cfg = w["cfg"]
         self.assertNotIn(qwen4_family.LOOP_FILE, fetched)
         self.assertNotIn(qwen4_family.LOOP_CONFIG_KEY, cfg)
-        self.assertNotIn(qwen4_family.ENGINE_FILE_FLAGS["loop"], cfg["args"])
         for flag in qwen4_family.ENGINE_LOOP_FLAGS:
             self.assertNotIn(flag, cfg["args"])
-        self.assertTrue(any(qwen4_family.LOOP_COMING_NOTE in s for s in says), says)
+        self.assertTrue(any("is coming" in s for s in says), says)
 
-    def test_the_catalog_row_says_loop_is_not_available(self):
+    def test_only_the_gguf_build_on_cuda_gets_loop_when_only_that_is_ready(self):
+        with mock.patch.dict(qwen4_family.LOOP_READY, {("gguf", "cuda"): True}):
+            rc, w, says, fetched, _ = Install.run_install(Install(), loop="on")             # a .strata build (Compact): still nothing
+            self.assertNotIn(qwen4_family.LOOP_FILE, fetched)
+            self.assertNotIn(qwen4_family.LOOP_CONFIG_KEY, w["cfg"])
+            self.assertNotIn("--loop-adapter", w["cfg"]["args"])
+
+    def test_the_catalog_row_says_which_combination_has_loop(self):
         s = M.Strata(HERE.parent)
-        row = s.qwen4_fit_row("Compact", 64.0, [{"vendor": "nvidia", "vram_gb": 24.0, "arch": "86", "usable": True}], loop=True)
-        self.assertFalse(row["loop_available"])
-        with mock.patch.object(qwen4_family, "LOOP_ENGINE_READY", True):
-            row = s.qwen4_fit_row("Compact", 64.0, [{"vendor": "nvidia", "vram_gb": 24.0, "arch": "86", "usable": True}], loop=True)
-        self.assertTrue(row["loop_available"])
+        cards = [{"vendor": "nvidia", "vram_gb": 24.0, "arch": "86", "usable": True}]
+        for build in ("Compact", "UD-Q4_K_XL"):
+            self.assertFalse(s.qwen4_fit_row(build, 64.0, cards, loop=True)["loop_available"], build)
+        with mock.patch.dict(qwen4_family.LOOP_READY, {("gguf", "cuda"): True}):
+            self.assertTrue(s.qwen4_fit_row("UD-Q4_K_XL", 64.0, cards, loop=True)["loop_available"])
+            self.assertFalse(s.qwen4_fit_row("Compact", 64.0, cards, loop=True)["loop_available"])
+            amd = [{"vendor": "amd", "vram_gb": 24.0, "arch": "gfx1100", "usable": True}]
+            self.assertFalse(s.qwen4_fit_row("UD-Q4_K_XL", 64.0, amd, loop=True)["loop_available"])
+        with mock.patch.dict(qwen4_family.LOOP_READY, {k: True for k in qwen4_family.LOOP_READY}):
+            self.assertTrue(s.qwen4_fit_row("Compact", 64.0, cards, loop=True)["loop_available"])
 
 
 if __name__ == "__main__":

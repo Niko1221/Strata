@@ -20,6 +20,7 @@ from serve import qwen4_kind as K  # noqa: E402
 from serve import server  # noqa: E402
 from serve.server_parts import http_api  # noqa: E402
 from strata_control import qwen4_family as F  # noqa: E402
+ALL_READY = {k: True for k in F.LOOP_READY}          # the table with every (source, backend) supported: the behaviour of Loop on
 
 CFG = {"exe": "component:strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-compact", "drafting": "off",
        "args": ["--native", "C:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "C:/m/Qwen4-35B-A3B-PLE-Q4.gguf", "--vision", "C:/m/Qwen4-35B-A3B-Vision.strata", "--ctx", "32768"]}
@@ -95,7 +96,7 @@ class Sidecars(unittest.TestCase):
         self.assertNotIn(F.ENGINE_FILE_FLAGS["mtp"], args)
         self.assertTrue(any("does not take the MTP sidecar" in str(c) for c in pr.call_args_list))
 
-    @mock.patch.object(F, "LOOP_ENGINE_READY", True)          # the engine supports Loop: the behaviour of the switch on
+    @mock.patch.dict(F.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
     def test_loop_is_added_only_with_its_key_and_the_file(self):
         with with_info({"arch": "x", "images": "1"}):
             on = server.engine_args(self.cfg(**{F.LOOP_CONFIG_KEY: str(self.loop)}), EXE, announce=False)
@@ -104,7 +105,7 @@ class Sidecars(unittest.TestCase):
         self.assertEqual(on[i:i + 7], ["--loop-adapter", str(self.loop), "--loop-passes", "2", "--loop-coda", "compact", "--loop-direct-t1"])      # the Compact build: the compact coda
         self.assertNotIn(F.ENGINE_FILE_FLAGS["loop"], gone)
 
-    @mock.patch.object(F, "LOOP_ENGINE_READY", True)          # the engine supports Loop: the behaviour of the switch on
+    @mock.patch.dict(F.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
     def test_loop_flags_already_in_the_arguments_are_not_doubled(self):
         cfg = self.cfg(args=[*CFG["args"], "--loop-adapter", str(self.loop), "--loop-passes", "2", "--loop-coda", "universal", "--loop-direct-t1"], **{F.LOOP_CONFIG_KEY: str(self.loop)})
         with with_info({"arch": "x", "images": "1"}):
@@ -176,7 +177,7 @@ class Others(unittest.TestCase):
 
 
 class LoopComing(unittest.TestCase):
-    """A config from an earlier setup with the Loop key or flags starts without them while LOOP_ENGINE_READY is False, with one log line."""
+    """A config from an earlier setup with the Loop key or flags starts without them where qwen4_family.LOOP_READY is False for its build and backend, with one log line."""
 
     def test_the_key_and_the_flags_are_ignored(self):
         with tempfile.TemporaryDirectory() as d:
@@ -189,7 +190,22 @@ class LoopComing(unittest.TestCase):
             self.assertNotIn(flag, args)
         with mock.patch("builtins.print") as pr:
             K.extra_args(cfg, cfg["args"], None, announce=True)
-        self.assertEqual(sum(F.LOOP_COMING_NOTE in str(c) for c in pr.call_args_list), 1)
+        self.assertEqual(sum(F.loop_coming_note("Compact", "cuda") in str(c) for c in pr.call_args_list), 1)
+
+    def test_only_the_patched_combination_gets_the_flags(self):
+        with tempfile.TemporaryDirectory() as d:
+            loop = Path(d) / F.LOOP_FILE
+            loop.write_bytes(b"x")
+            gguf = dict(CFG, **{F.LOOP_CONFIG_KEY: str(loop), "model_name": "qwen4-35b-a3b-ud-q4_k_xl"})
+            compact = dict(CFG, **{F.LOOP_CONFIG_KEY: str(loop)})
+            with mock.patch.dict(F.LOOP_READY, {("gguf", "cuda"): True}):
+                on = K.extra_args(gguf, gguf["args"], None, announce=False)
+                self.assertEqual(on[on.index("--loop-coda") + 1], "universal")
+                self.assertIn("--loop-direct-t1", on)
+                for cfg in (compact, {**gguf, "backend": "hip"}, {**gguf, "backend": "metal"}):
+                    args = K.extra_args(cfg, cfg["args"], None, announce=False)
+                    for flag in F.ENGINE_LOOP_FLAGS:
+                        self.assertNotIn(flag, args)
 
 
 if __name__ == "__main__":
