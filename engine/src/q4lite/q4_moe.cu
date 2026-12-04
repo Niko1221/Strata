@@ -1041,6 +1041,14 @@ bool grouped_tc_available(int) { return false; }
 bool grouped_tc_code_ok(int code) { return code == 1 || (code >= 3 && code <= 8); }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- dense GEMM on the tensor cores (q4_prefill.hpp)
+namespace {
+__global__ void k_swiglu_mul(const float* __restrict__ g, const float* __restrict__ u, float* __restrict__ out, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = q4_swiglu(g[i], u[i], 0.0f, 0);
+}
+}  // namespace
+void swiglu_mul(const float* g, const float* u, float* out, size_t n, cudaStream_t s) { k_swiglu_mul<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(g, u, out, n); }
+
 int g_dense_tc_min_n = 0;
 int g_dense_tc_mode = 0;
 

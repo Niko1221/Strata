@@ -138,6 +138,7 @@ int main(int argc, char** argv) {
         while (done < ids.size()) {
             const int n = static_cast<int>(std::min<size_t>(o.max_tokens, ids.size() - done));
             const bool last = done + n == ids.size();
+            if (!last) eng.hint_next(ids.data() + done + n, static_cast<int>(std::min<size_t>(o.max_tokens, ids.size() - done - n)));
             if (!eng.forward(ids.data() + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
             done += n;
         }
@@ -190,6 +191,7 @@ int main(int argc, char** argv) {
                 const int lo_p = std::max(a, co), hi_p = std::min(b, co + rows);
                 const int nl = hi_p > lo_p ? hi_p - lo_p : 0;
                 if (nl && hi_p != b) { std::fprintf(stderr, "job %s: internal chunking error\n", id.c_str()); return 1; }
+                if (b < P - 1) eng.hint_next(ids.data() + b, std::min(o.max_tokens, P - 1 - b));
                 if (!eng.forward(ids.data() + a, n, nl, nl ? &lg : nullptr, err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
                 fwd_ms += eng.last_forward_ms;
                 for (int r = 0; r < nl; ++r) {
@@ -217,7 +219,7 @@ int main(int argc, char** argv) {
                 g << "{\"nan\": " << (nan ? "true" : "false") << "}\n";
             }
             const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            std::printf("job %s: %d tokens, %.1f s (%.0f tok/s)%s\n", id.c_str(), P, s, P / std::max(1e-9, s), nan ? " NAN" : "");
+            std::printf("job %s: %d tokens, %.1f s (%.0f tok/s), engine %.2f s (%.0f tok/s)%s\n", id.c_str(), P, s, P / std::max(1e-9, s), fwd_ms * 1e-3, P / std::max(1e-9, fwd_ms * 1e-3), nan ? " NAN" : "");
             if (eo.profile) std::printf("profile (ms per forward call, %d-token chunks):\n%s", eo.max_tokens, eng.profile_report(true).c_str());
             std::fflush(stdout);
             ++n_jobs;

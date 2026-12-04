@@ -56,6 +56,8 @@ public:
     bool forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err);
     // the residual streams [N][hc*D] after the last layer for the last forward() (for the R39 comparison)
     bool last_streams(std::vector<float>& out, int rows, std::string& err);
+    // the ids of the NEXT forward() call (a prefill chunk): the engine gathers their PLE rows on the host while the GPU runs the current chunk.  Optional; one use (cleared by forward and reset).
+    void hint_next(const int* ids, int n);
 
     // test hook: named intermediates "L<il>.<tag>" of the last forward() when opt.capture: [N][width] floats
     const std::map<std::string, std::vector<float>>& captures() const { return cap_; }

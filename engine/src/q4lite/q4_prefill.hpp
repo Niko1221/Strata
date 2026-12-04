@@ -16,6 +16,8 @@ extern int g_dense_tc_min_n;   // 0 = off; batches with at least this many token
 extern int g_dense_tc_mode;    // activation split: 0 / 1 / 4 (see above)
 
 bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s);
+// out[i] = silu(g[i]) * u[i] (the shared expert's SwiGLU after two dense_gemm calls)
+void swiglu_mul(const float* g, const float* u, float* out, size_t n, cudaStream_t s);
 void dense_release();          // frees the per-stream workspaces (before the CUDA context goes away)
 
 }  // namespace strata::q4lite::gpu

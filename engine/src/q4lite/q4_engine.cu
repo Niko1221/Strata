@@ -85,6 +85,12 @@ struct Q4Engine::Impl {
     std::vector<cudaGraphExec_t> gexec;   // decode graphs: one per segment between two eager points
     std::vector<float> ple_host;
     std::vector<uint32_t> ple_rows;
+    // the PLE rows of the NEXT prefill chunk, gathered on the host while the GPU runs this one (hint_next): valid for exactly these ids and this context
+    std::vector<int32_t> hint, pre_ids;
+    std::vector<float> pre_host;
+    std::vector<uint32_t> pre_rows;
+    int32_t pre_ctx[2] = {0, 0};
+    bool pre_valid = false;
     int V = 0;
 };
 
@@ -132,6 +138,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         if (!ok) return false;
         I.ple_host.resize(M * pe);
         I.ple_rows.resize(M * c.ngram_heads * (c.ngram - 1));
+        I.pre_rows.resize(I.ple_rows.size());
         I.hash.init(c.ngram, c.ngram_heads, c.ngram_vocab_base, c.V, c.ngram_seed, 0, c.eos_id);
     }
     if (!gpu::moe_init(opt.device)) { err = "moe_init failed"; return false; }
@@ -183,9 +190,17 @@ void Q4Engine::reset() {
     pos_ = 0;
     I.ids_hist.clear();
     I.ple_ctx[0] = I.ple_ctx[1] = m_ ? m_->cfg.eos_id : 248044;
+    I.pre_valid = false;
+    I.hint.clear();
     if (I.ple_hist) cudaMemsetAsync(I.ple_hist, 0, sizeof(float) * m_->cfg.hcD() * (m_->cfg.ple_conv_k - 1) * m_->cfg.ngram, I.s);
     if (I.mix) I.mix->reset();
     cudaStreamSynchronize(I.s);
+}
+
+void Q4Engine::hint_next(const int* ids, int n) {
+    if (!p_) return;
+    if (ids && n > 0) p_->hint.assign(ids, ids + n);
+    else p_->hint.clear();
 }
 
 std::string Q4Engine::profile_report(bool reset) {
@@ -270,7 +285,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const bool two = !opt.profile && I.s2 && !std::getenv("STRATA_Q4_ONE_STREAM");
         cudaStream_t s2 = two ? I.s2 : st;
         if (two) { cudaEventRecord(I.ev_fork, st); cudaStreamWaitEvent(s2, I.ev_fork, 0); }
-        L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
+        const bool sh_tc = N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2) &&
+                           gpu::dense_gemm(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2);
+        if (sh_tc) gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);   // prefill batches: two tensor-core GEMMs + the SwiGLU
+        else L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
         L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
         gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
         const bool fused_router = N == 1 && !std::getenv("STRATA_Q4_NOFUSE") && gpu::router_fused_ok(c.n_exp, D, c.top_k);
@@ -298,8 +316,13 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     };
     // PLE: host hash + SSD gather + upload (eager), then kernels
     auto e_ple_gather = [&](bool& ok) {
-        I.hash.rows(ids, N, I.ple_ctx, I.ple_rows.data());
-        if (!I.ple->gather_batch(I.ple_rows.data(), static_cast<size_t>(N), I.ple_host.data(), err)) { err = "PLE gather: " + err; ok = false; return; }
+        if (I.pre_valid && static_cast<int>(I.pre_ids.size()) == N && std::equal(I.pre_ids.begin(), I.pre_ids.end(), ids) && I.pre_ctx[0] == I.ple_ctx[0] && I.pre_ctx[1] == I.ple_ctx[1]) {
+            I.ple_host.swap(I.pre_host);   // gathered during the previous chunk
+        } else {
+            I.hash.rows(ids, N, I.ple_ctx, I.ple_rows.data());
+            if (!I.ple->gather_batch(I.ple_rows.data(), static_cast<size_t>(N), I.ple_host.data(), err)) { err = "PLE gather: " + err; ok = false; return; }
+        }
+        I.pre_valid = false;
         if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host.data(), static_cast<size_t>(N) * c.ple_dim * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) { ok = false; return; }
     };
     auto f_ple = [&](int il, cudaStream_t st) {
@@ -452,6 +475,21 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         capture(il, "h_out", I.h, HD);
     }
     f_final(s);
+    if (I.ple && I.has_ple && !I.hint.empty() && !opt.profile) {
+        // the whole chunk is queued: gather the PLE rows of the next chunk (host hash + table reads) while the GPU works
+        const int n2 = static_cast<int>(I.hint.size());
+        if (n2 <= opt.max_tokens) {
+            int32_t ctx[2] = {N >= 2 ? ids[N - 2] : I.ple_ctx[1], ids[N - 1]};
+            I.pre_host.resize(I.ple_host.size());
+            I.hash.rows(I.hint.data(), n2, ctx, I.pre_rows.data());
+            std::string gerr;
+            I.pre_valid = I.ple->gather_batch(I.pre_rows.data(), static_cast<size_t>(n2), I.pre_host.data(), gerr);
+            I.pre_ids = I.hint;
+            I.pre_ctx[0] = ctx[0];
+            I.pre_ctx[1] = ctx[1];
+        }
+        I.hint.clear();
+    }
     capture(c.n_layers, "mixer_out", I.x, D);
     sec("hc_final");
     if (n_logits > 0 && logits) {
