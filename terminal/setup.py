@@ -1049,6 +1049,17 @@ def progress_event(label: str, done: float, total: float) -> None:
     event("progress", label=label, done_bytes=int(done), total_bytes=int(total))
 
 
+def progress_figures(have: float, total: float) -> str:
+    """`  1.23 / 5.04 GB (24%)`: the figures of a download's or a check's progress line.  Both the gigabytes and the percentage are
+    rounded DOWN, so the line never says 100% (or the whole size) before the last byte is there: a 37 GB file at 99.6% used to read
+    100% with ~150 MB still to come, which looked like a hang at the end (the app's parser reads this form: keep it)."""
+    total = max(float(total), 1.0)
+    have = max(0.0, min(float(have), total))
+    if have >= total:
+        return f"{total / 1e9:6.2f} / {total / 1e9:.2f} GB (100%)"
+    return f"{math.floor(have / 1e7) / 100:6.2f} / {total / 1e9:.2f} GB ({min(99, int(100 * have // total))}%)"
+
+
 def say(msg=""):
     print(msg, flush=True)
 
@@ -1230,6 +1241,8 @@ def fetch_mtp(mtp: Path, env: dict, tries: int = 3):
             return True
         if rc == 5:                                        # tools/mtp_fetch.py OFFLINE: its [X] lines above say so; the model is set up and starts without the layer,
             return False                                   # and the next launch with a connection fetches it (offline users: never a stop)
+        if rc == 6:                                        # tools/mtp_fetch.py SLOW: too slow or stalled for good (it said why, #7918); the layer is optional, the model
+            return False                                   # starts without it, and the next launch / `--mtp on` fetches what is missing (what came is kept)
         if rc == 4:                                       # tools/mtp_fetch.py NO_ANSWER: its [X] lines above name the host and the next step
             say("\nSetup stopped. Fix the item above and run it again - everything already done is kept and skipped.")
             sys.exit(1)
@@ -2924,13 +2937,19 @@ def drop_archive(z: Path) -> None:
 # ranged file of known length (no Range support, no length, a small file) is one stream, as before.
 DL_CONNECTIONS = 16             # STRATA_DL_CONNECTIONS=1 restores one stream (for testers)
 DL_CHUNK = 32 << 20             # bytes per piece: what the piece list records and what a failed request loses at most
-DL_RUN = 4                      # pieces one request asks for (4 x 32 MiB): a new connection per piece spends its first seconds
-                                # in TCP slow start (measured: 8 connections 66 MB/s with a request per piece, 73 with 128 MiB)
+DL_RUN = 32                     # pieces one request asks for (32 x 32 MiB = 1 GiB; the tail asks for fewer, _take_run).  Every request costs seconds before
+                                # its first byte and starts slow: TCP slow start (measured: 8 connections 66 MB/s with a request per piece, 73 with 128 MiB),
+                                # and, on Hugging Face's Xet CDN, a cold range is rebuilt by the server per request.  DL-SPEED 2026-12-04, three rented hosts
+                                # (NL, RO, US), cold files: 128 MiB requests (the old 4) 15-24 MB/s from the EU, 256 MiB 58, 1 GiB 45-129 (median 102),
+                                # 3 GiB 50-85, aria2 (one 1 GiB range per connection) 78-101 on the same line.  The piece list stays 32 MiB (resume, repair).
 DL_MIN_PARALLEL = 256 << 20     # smaller files are one stream
 DL_CHUNK_TRIES = 5              # tries per request (1, 2, 4, 8 s apart) before the round is given up and run again
 DL_ROUNDS = 30                  # rounds in a row without a new byte (10 s apart) before the download is given up; and 5 minutes without one (netpolicy)
 DL_BACKOFF = 1.0                # seconds before the second try of a request, doubled each time (tests set 0)
 DL_SAVE_EVERY = 5.0             # seconds between writes of the progress file
+HEDGE_MIN_WAIT_S = 3.0          # end game: a piece whose connection would still need longer than this (and than twice a healthy connection's time) is read by a second one too
+HEDGE_MAX_EXTRA = 2             # end game: at most this many more connections read the same piece (a new one every HEDGE_MIN_WAIT_S)
+HEDGE_POLL_S = 0.25             # end game: how often an idle connection looks again for a piece worth helping with
 
 
 def dl_connections() -> int:
@@ -3067,13 +3086,19 @@ class _Source:
 class _Pieces:
     """The shared state of one parallel download: finished pieces, bytes of the pieces in flight, the stop flags."""
 
-    def __init__(self, total: int, done: set, conns: int = 1):
+    def __init__(self, total: int, done: set, conns: int = 1, clock=time.monotonic):
         self.total, self.n, self.conns = total, -(-total // DL_CHUNK), conns
         self.done, self.flight = set(done), {}
         self.lock = threading.Lock()
         self.stop = threading.Event()                    # the whole download stops (Ctrl-C, a fatal error)
         self.abort_round = threading.Event()             # a piece failed for good: end this round, run the next
         self.fatal, self.errors = None, []
+        # the end game (see hedge_pick): who reads what, how fast requests go, which pieces a second connection already races
+        self.clock = clock
+        self.readers = []                                # _Reader of every request in flight
+        self.speeds = []                                 # bytes/s of the last requests that ended whole (the healthy pace)
+        self.raced = {}                                  # piece -> connections that read it in addition to the first
+        self.tail = False                                # nothing is left to hand out: connections read in small steps (to see a piece finished by another)
 
     def size(self, i: int) -> int:
         return min((i + 1) * DL_CHUNK, self.total) - i * DL_CHUNK
@@ -3082,10 +3107,82 @@ class _Pieces:
         with self.lock:
             self.flight[i] = self.flight.get(i, 0) + n
 
+    def reach(self, i: int, n: int):
+        """A reader of piece `i` has its first `n` bytes down.  Two connections may read the same piece (the end game): what counts is the
+        furthest one, not the sum, so the progress figure never runs ahead of the file."""
+        with self.lock:
+            if i not in self.done and n > self.flight.get(i, 0):
+                self.flight[i] = n
+
     def finish(self, i: int):
         with self.lock:
             self.flight.pop(i, None)
             self.done.add(i)
+
+    def finished(self, i: int) -> bool:
+        with self.lock:
+            return i in self.done
+
+    # ---- the end game ---------------------------------------------------------------------------------------------------------------------
+    # A download of tens of GB used to end on its slowest connection: the last pieces sit in flight on 16 connections, one of them on a
+    # throttled or stalled route (Hugging Face's CDN serves a cold range at 0.03-3 MB/s while a warm one comes at 100+), and the other 15
+    # idle until it ends - minutes for the last ~100 MB.  When nothing is left to hand out, a connection that has nothing to do reads the
+    # piece that would take longest on its current connection too; whichever finishes first wins, the other stops at its next read.
+    def attach(self, pieces: list, hedge: bool = False) -> "_Reader":
+        rd = _Reader(list(pieces), self.clock(), hedge)
+        with self.lock:
+            self.readers.append(rd)
+        return rd
+
+    def detach(self, rd: "_Reader", whole: bool = False):
+        with self.lock:
+            if rd in self.readers:
+                self.readers.remove(rd)
+            if whole and rd.got > 0 and not rd.hedge:
+                self.speeds.append(rd.speed(self.clock()))
+                del self.speeds[:-64]
+
+    def healthy_speed(self) -> float:
+        """The pace of requests that ended whole (median of the last ones), 0.0 when none has."""
+        with self.lock:
+            s = sorted(self.speeds)
+        return s[len(s) // 2] if s else 0.0
+
+    def hedge_pick(self, min_wait: float | None = None):
+        """The piece an idle connection should read as well, or None.  The reader that would end last (bytes still to read in its request
+        divided by the speed it has shown) is the slow one; its LAST unfinished piece is taken (it would reach it latest), or its only one.
+        Only when the wait it still has is worth a second connection: longer than `min_wait` seconds and than twice the time a healthy
+        connection needs for a piece.  A piece is raced by at most HEDGE_MAX_EXTRA more connections, a new one every `min_wait` seconds."""
+        min_wait = HEDGE_MIN_WAIT_S if min_wait is None else min_wait
+        now = self.clock()
+        healthy = self.healthy_speed()
+        with self.lock:
+            worst, worst_eta = None, 0.0
+            for rd in self.readers:
+                left = [i for i in rd.pieces if i not in self.done]
+                if not left or rd.hedge:
+                    continue
+                age = now - rd.t0
+                if age < min_wait:
+                    continue                             # a young request: its pace is not known yet
+                rest = sum(self.size(i) - (self.flight.get(i, 0) if i == left[0] else 0) for i in left)
+                eta = rest / max(rd.speed(now), 1.0)
+                if eta > worst_eta:
+                    worst, worst_eta = rd, eta
+            if worst is None:
+                return None
+            if worst_eta < max(min_wait, 2.0 * DL_CHUNK / healthy if healthy else 0.0):
+                return None
+            for i in reversed([i for i in worst.pieces if i not in self.done]):
+                tried = self.raced.get(i, [])
+                if len(tried) < HEDGE_MAX_EXTRA and (not tried or now - tried[-1] >= min_wait):
+                    self.raced.setdefault(i, []).append(now)
+                    return i
+            return None
+
+    def in_flight(self) -> bool:
+        with self.lock:
+            return any(i not in self.done for rd in self.readers for i in rd.pieces)
 
     def have(self) -> int:
         with self.lock:
@@ -3211,39 +3308,82 @@ def _take_run(st: _Pieces, todo: list) -> list:
     with st.lock:
         if not todo:
             return []
-        n = max(1, min(DL_RUN, len(todo) // (2 * st.conns)))
+        # Full runs while every connection can still get one; then each takes its equal share of what is left (shrinking as it goes), so the
+        # connections finish together.  (It used to be todo // (2 * conns): the requests shrank all the way from the first to the last piece, and
+        # the last third of a big file came in 128 MiB requests at a tenth of the speed - measured on a 29 GB file: 90 MB/s falling to 3.)
+        n = max(1, min(DL_RUN, len(todo) // st.conns))
         run = [todo.pop(0)]
         while len(run) < n and todo and todo[0] == run[-1] + 1:
             run.append(todo.pop(0))
+        if not todo:
+            st.tail = True                                 # the last pieces are handed out: the end game begins (see _Pieces.hedge_pick)
         return run
 
 
-def _fetch_run(src: _Source, st: _Pieces, f, run: list):
+class _Reader:
+    """One request in flight: the pieces it was asked for, when it began and how many bytes it has brought (the end game reads its pace)."""
+
+    def __init__(self, pieces: list, t0: float, hedge: bool = False):
+        self.pieces, self.t0, self.hedge, self.got, self.complete = pieces, t0, hedge, 0, False
+
+    def speed(self, now: float) -> float:
+        return self.got / max(now - self.t0, 0.05)
+
+
+class _Resume(Exception):
+    """A piece this request was about to read was finished by another connection: end this request, ask for what is still missing."""
+
+
+def _fetch_run(src: _Source, st: _Pieces, f, run: list, hedge: bool = False):
     """One ranged request for the neighbouring pieces in `run`, written at their offsets; each piece counts as finished
     when its last byte is down.  Every answer is checked to be exactly the range asked for (status, Content-Range, length,
-    ETag); a connection that breaks continues from the byte it reached."""
+    ETag); a connection that breaks continues from the byte it reached.  `hedge`: the end game, a second connection reading a
+    piece another one has not finished (identical bytes at the same offsets: the first to reach the piece's end counts it done,
+    the other goes on to the next piece or stops)."""
     start = run[0] * DL_CHUNK
     end = min((run[-1] + 1) * DL_CHUNK, st.total) - 1
     pos, tries = start, 0
-    with st.lock:
-        for i in run:
-            st.flight[i] = 0
+    if not hedge:
+        with st.lock:
+            for i in run:
+                st.flight[i] = 0
+    rd = st.attach(run, hedge)
+    try:
+        _fetch_run_body(src, st, f, run, hedge, rd, pos, end, tries)
+    finally:
+        st.detach(rd, whole=rd.complete)
+
+
+def _fetch_run_body(src: _Source, st: _Pieces, f, run: list, hedge: bool, rd: _Reader, pos: int, end: int, tries: int):
     while True:
         if st.stop.is_set():
             return
+        while pos <= end and st.finished(pos // DL_CHUNK):                    # finished by another connection meanwhile: not read twice
+            pos = min((pos // DL_CHUNK + 1) * DL_CHUNK, st.total)
+        if pos > end:
+            rd.complete = not hedge
+            return
+        req_end = end
+        while req_end > pos and st.finished(req_end // DL_CHUNK):             # nor the pieces at the far end that others took
+            req_end = (req_end // DL_CHUNK) * DL_CHUNK - 1
         url, err, wait, ra = None, None, None, 0.0
         attempt_pos = pos
         try:
             url = src.get()
-            req = urllib.request.Request(url, headers={"User-Agent": "strata-setup", "Range": f"bytes={pos}-{end}"})
+            req = urllib.request.Request(url, headers={"User-Agent": "strata-setup", "Range": f"bytes={pos}-{req_end}"})
             with _urlopen(req, timeout=netpolicy.RETRY_CONNECT_S) as r:
-                _check_ranged(r, pos, end, st.total, src.etag)
-                while pos <= end:
+                _check_ranged(r, pos, req_end, st.total, src.etag)
+                while pos <= req_end:
                     if st.stop.is_set():
                         return
                     cur = pos // DL_CHUNK
                     cur_end = min((cur + 1) * DL_CHUNK, st.total)             # one past the piece's last byte
-                    b = r.read(min(1 << 20, cur_end - pos))
+                    if st.finished(cur):
+                        raise _Resume()
+                    # Without an end game a read of 1 MiB waits until all of it is there: a connection at 30 KB/s holds the call for
+                    # half a minute.  While the tail is read, read1 gives what has arrived, so a finished piece is seen at once.
+                    read = getattr(r, "read1", r.read) if st.tail else r.read
+                    b = read(min(1 << 20, cur_end - pos))
                     if not b:
                         raise IOError("the connection closed early")
                     try:
@@ -3251,16 +3391,23 @@ def _fetch_run(src: _Source, st: _Pieces, f, run: list):
                     except OSError as e:
                         raise _DiskError(str(e)) from e
                     pos += len(b)
-                    st.add(cur, len(b))
+                    rd.got += len(b)
+                    st.reach(cur, pos - cur * DL_CHUNK)
                     if pos == cur_end:
                         st.finish(cur)
-                        if pos <= end and st.abort_round.is_set():            # a piece failed for good: stop at a piece edge
-                            with st.lock:
-                                for i in run:
-                                    if i not in st.done and st.flight.get(i) == 0:
-                                        st.flight.pop(i, None)
+                        if pos <= req_end and st.abort_round.is_set():        # a piece failed for good: stop at a piece edge
+                            if not hedge:
+                                with st.lock:
+                                    for i in run:
+                                        if i not in st.done and st.flight.get(i) == 0:
+                                            st.flight.pop(i, None)
                             return
-            return
+            rd.complete = pos > end
+            if pos > end:
+                return
+            continue                                                          # the far pieces were taken by others: nothing more to ask for
+        except _Resume:
+            continue
         except (_NoRange, _DiskError, _Changed):
             raise
         except urllib.error.HTTPError as e:
@@ -3295,9 +3442,18 @@ def _piece_worker(src: _Source, st: _Pieces, todo: list, part: Path):
         with open(part, "r+b", buffering=0) as f:
             while not (st.stop.is_set() or st.abort_round.is_set()):
                 run = _take_run(st, todo)
-                if not run:
+                if run:
+                    _fetch_run(src, st, f, run)
+                    continue
+                # nothing left to hand out: the end game.  Help with the piece that would end last, or wait for one to become worth it;
+                # leave when every piece is finished (or none is in flight any more: a failed round ends them).
+                piece = st.hedge_pick()
+                if piece is not None:
+                    _fetch_run(src, st, f, [piece], hedge=True)
+                elif not st.in_flight():
                     return
-                _fetch_run(src, st, f, run)
+                else:
+                    st.stop.wait(HEDGE_POLL_S)
     except _PieceFailed as e:
         st.errors.append(e)
         st.abort_round.set()
@@ -3390,7 +3546,7 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
         if now - last_print > 2 or force:
             last_print = now
             have = st.have()
-            print(f"\r  {label}: {have / 1e9:6.2f} / {total / 1e9:.2f} GB ({100 * have / total:.0f}%)   ", end="", flush=True)
+            print(f"\r  {label}: {progress_figures(have, total)}   ", end="", flush=True)
             progress_event(label, have, total)
             note = stall.check(have, total, now)
             if note:
@@ -3565,7 +3721,7 @@ def repair_download(url: str, path: Path, total: int, label: str, conns: int):
             if time.time() - last > 2:
                 last = time.time()
                 have = st.have()
-                print(f"\r  {label}: {have / 1e9:6.2f} / {total / 1e9:.2f} GB ({100 * have / total:.0f}%)   ", end="", flush=True)
+                print(f"\r  {label}: {progress_figures(have, total)}   ", end="", flush=True)
                 progress_event(label, have, total)
     except BaseException:
         st.stop.set()
@@ -3623,8 +3779,10 @@ def download_single(url: str, part: Path, total: int, label: str):
                         have += len(b)
                         if time.time() - last > 2:
                             last = time.time()
-                            size = f"{have / 1e9:6.2f} / {total / 1e9:.2f} GB ({100 * have / total:.0f}%)" if total                                 else f"{have / 1e6:7.1f} MB"
+                            size = progress_figures(have, total) if total else f"{have / 1e6:7.1f} MB"
                             print(f"\r  {label}: {size}   ", end="", flush=True)
+                            if total:
+                                progress_event(label, have, total)
                     f.flush()
                     os.fsync(f.fileno())
             print()
@@ -3755,7 +3913,8 @@ def download(url, dst: Path, what=None):
         fail(f"could not finish downloading {dst.name}: {part.stat().st_size:,} bytes on disk, the server says {total:,}",
              "check your internet connection and run it again (the download resumes where it stopped)")
     try:
-        atomic.replace(part, dst)                      # waits a moment for a virus scanner or indexer that holds the file
+        atomic.replace(part, dst, on_wait=lambda: say(f"  finishing {dst.name}: another program (a virus scanner or the indexer) has it open; waiting for it to let go ..."))
+        # (waits a moment for a virus scanner or indexer that holds the file)
     except OSError as e:
         fail(f"cannot finish {dst.name}: {e}", "close any program that has the file open and run setup again")
     for side in (".chunks", ".src"):
@@ -3904,9 +4063,20 @@ def gguf_dir_problem(folder: Path, first: Path, fam: dict, model: str) -> tuple 
     return f"{folder} has no {fam['title']} {model} file", hint
 
 
-def _hash_file(s: Path, size: int) -> str:
+def verify_label(name: str) -> str:
+    """The label of a SHA-256 check's progress events (--output jsonl) and lines: its own name, so the app shows "Verifying X: N%" and not a
+    download bar that sits at its end (a 25-37 GB file takes 20 s on an SSD and minutes on a hard disk or under a virus scanner)."""
+    return f"Verifying {name}"
+
+
+HASH_PROGRESS_FROM = 1 << 30    # a check of a file at least this big shows its progress (the tests lower it)
+
+
+def _hash_file(s: Path, size: int, clock=time.time) -> str:
     h = hashlib.sha256()
     seen, last = 0, 0.0
+    big = size >= HASH_PROGRESS_FROM
+    label = verify_label(s.name)
     with open(s, "rb") as f:
         while True:
             b = f.read(16 << 20)
@@ -3914,11 +4084,13 @@ def _hash_file(s: Path, size: int) -> str:
                 break
             h.update(b)
             seen += len(b)
-            if time.time() - last > 2 and size >= (1 << 30):    # a figure for the app and the Terminal: hashing 60 GB takes minutes
-                last = time.time()
-                print(f"\r  checking {s.name}: {seen / 1e9:6.2f} / {size / 1e9:.2f} GB ({100 * seen // size}%)   ", end="", flush=True)
-    if seen >= (1 << 30):
-        print()
+            if big and clock() - last > 2:                       # a figure for the app and the Terminal: hashing 60 GB takes minutes
+                last = clock()
+                print(f"\r  checking {s.name}: {progress_figures(seen, size)}   ", end="", flush=True)   # (the text line keeps its "checking" form: the app's parser keys on it)
+                progress_event(label, seen, size)
+    if big:
+        print(f"\r  checking {s.name}: {progress_figures(seen, size)}   ")
+        progress_event(label, seen, size)                        # the last one: always sent
     return h.hexdigest()
 
 
@@ -11339,7 +11511,9 @@ def qwen4_gguf_urls(role: str, build: str | None = None) -> list:
         listed = (src.get("files") or {}).get(name)
         if listed:
             out += [listed] if isinstance(listed, str) else list(listed)
-    out.append(f"https://huggingface.co/{qwen4_family.GGUF_REPO}/resolve/{qwen4_family.GGUF_REVISION or 'main'}/{remote}")
+    if model_source() == "modelscope":                 # --source modelscope: ModelScope's copy first (its files are the same bytes: size and SHA-256 are the pinned ones, checked after the download), Hugging Face after it
+        out.append(ms_url(qwen4_family.GGUF_REPO, remote))
+    out.append(f"{hf_endpoint()}/{qwen4_family.GGUF_REPO}/resolve/{qwen4_family.GGUF_REVISION or 'main'}/{remote}")      # (HF_ENDPOINT: a mirror chosen on purpose)
     return out
 
 
@@ -11402,6 +11576,15 @@ def qwen4_gguf_prepare(folder: Path, shard1: Path, pack: Path, build: str | None
     return trunk
 
 
+def qwen4_mtp_repo() -> str:
+    """Where the Qwen4 draft layer's tensors are read from, like every other download: --source modelscope reads ModelScope's copy of the repository
+    (its current files, every tensor still checked against the pinned SHA-256 in tools/mtp_fetch.py), HF_ENDPOINT a Hugging Face mirror, else
+    huggingface.co at the pinned revision (#7909: it named huggingface.co whatever the person chose)."""
+    if model_source() == "modelscope":
+        return f"{ms_endpoint()}/models/{qwen4_family.MTP_REPO}/resolve/master/"
+    return f"{hf_endpoint()}/{qwen4_family.MTP_REPO}/resolve/{qwen4_family.HF_REVISION}/"
+
+
 def qwen4_gguf_mtp_rt(folder: Path) -> Path | None:
     """The drafter of the UD-Q4_K_XL build, built at install the BF16 way (#7779): tools/mtp_fetch.py fetches only the `mtp.*` tensors of the PINNED Qwen revision by range requests (resumable, public Hugging Face),
     tools/mtp_pack.py packs them with q8_0 experts, tools/mtp_rt.py makes the runtime folder <folder>/mtp-rt (923 MiB).  An existing runtime is reused.  Any step that fails or whose tool this Strata does not have
@@ -11416,14 +11599,23 @@ def qwen4_gguf_mtp_rt(folder: Path) -> Path | None:
         return None
     work = folder / qwen4_family.GGUF_MTP_WORKDIR
     packed = work / qwen4_family.GGUF_MTP_PACKED
-    repo = f"https://huggingface.co/{qwen4_family.MTP_REPO}/resolve/{qwen4_family.HF_REVISION}/"        # the public Qwen repo at the PINNED revision (the one place that names the host)
+    repo = qwen4_mtp_repo()
     steps = (("fetching the draft layer's tensors", [sys.executable, "-I", "-B", str(fetch), "fetch", "--out", str(work), "--repo", repo]),
              ("packing the draft layer", [sys.executable, "-I", "-B", str(pack), "--src", str(work), "--experts", "q8_0", "--out", str(packed)]),
              ("making the draft layer's runtime", [sys.executable, "-I", "-B", str(make), "--gguf", str(packed), "--out", str(rt)]))
     try:
         work.mkdir(parents=True, exist_ok=True)
         for what, cmd in steps:
-            say(f"  {what} ...")
+            say(f"  {what} from {repo.split('/')[2]} ..." if cmd[4] == "fetch" else f"  {what} ...")
+            if cmd[4] == "fetch":                                                 # the one network step: its own exit codes (tools/mtp_fetch.py SLOW / OFFLINE / NO_ANSWER)
+                r = run(cmd, check=False)
+                code = 0 if r is None else r.returncode
+                if code in (5, 6):                                                # offline, or too slow / stalled for good: it said why (and kept what came)
+                    warn("MTP is off for this build" + (" (no connection)" if code == 5 else ": its tensors were too slow to download; run setup again later to get them"))
+                    return None
+                if code != 0:
+                    fail(f"command failed (exit {code}): mtp_fetch.py")
+                continue
             run(cmd)
     except (SystemExit, subprocess.SubprocessError, OSError) as e:
         warn(f"the draft layer could not be prepared ({e}): MTP is off for this build")
