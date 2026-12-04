@@ -456,7 +456,7 @@ private:
     // from the owner's file by q4m_moe.metal (per-expert S_K codes 1..8, FWHT-128 convention); sx_on_ replaces the window's expert dispatches
     bool sx_on_ = false;
     int lsx_ = -1;
-    mtl::Buffer sx4_, sxd_, sxr_, sgu_, sxp_xr_, sxp_gu_, sxp_act_, sxp_ye_;   // sxp_*: the prompt chunk's scratch
+    mtl::Buffer sx4_, sxd_, sxr_, sgu_, sxp_xr_, sxp_gu_, sxp_act_, sxp_ye_, sxp_g_, sxg_;   // sxp_*: the prompt chunk's scratch
     int sxp_rows_ = 0;
     void* sx_map_ = nullptr;
     size_t sx_len_ = 0;
@@ -888,7 +888,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     zL_ = A(4 * (size_t) G_NGDN * MAXT * G_ZV); ydump_ = A(4 * MAXT * G_ZV);
     keyn_ = A(4 * MAXT * G_HCD); qn_ = A(4 * MAXT * G_HCD); gated_ = A(4 * MAXT * G_HCD); normW_ = A(4 * MAXT * G_HCD);
     mrope_ = A(12 * (size_t) (MAXC + 16));
-    if (sx_on_) { sxr_ = A(4 * (size_t) MAXT * N); sgu_ = A(4 * (size_t) MAXT * TOPK * 2 * NFF); }
+    if (sx_on_) { sxr_ = A(4 * (size_t) MAXT * N); sgu_ = A(4 * (size_t) MAXT * TOPK * 2 * NFF); sxg_ = A(4 * (776 + (size_t) MAXT * TOPK)); }
     bigs_ok_ = g_slot_cap > 0;
     const size_t NSET = 1 + (size_t) std::max(0, g_slot_cap);
     auto R256 = [](size_t b) { return (b + 255) / 256 * 256; };
@@ -1415,6 +1415,21 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         fw.grid[1] = ntok;
         fw.tg[0] = 128;
         push(ds, fw);
+        static const bool sx_tiled = std::getenv("Q4M_DECODE_TILED") != nullptr;   // experts grouped by expert for decode windows too (dev switch)
+        if (sx_tiled) {
+            auto one = [&](const char* name, std::initializer_list<mtl::Arg> args, uint32_t gx, uint32_t gy, uint32_t tg) {
+                mtl::Dispatch d;
+                d.p = P(lsx_, name, {}, name);
+                d.args = args;
+                d.grid[0] = gx; d.grid[1] = gy; d.tg[0] = tg;
+                push(ds, d);
+            };
+            one("q4m_g_clear", {mtl::Arg::B(sxg_)}, 4, 1, 256);
+            one("q4m_g_hist", {mtl::Arg::B(ids_), mtl::Arg::B(sxg_), mtl::Arg::V(sa)}, (P_ + 255) / 256, 1, 256);
+            one("q4m_g_scan", {mtl::Arg::B(sxg_)}, 1, 1, 256);
+            one("q4m_g_scatter", {mtl::Arg::B(ids_), mtl::Arg::B(sxg_), mtl::Arg::V(sa)}, (P_ + 255) / 256, 1, 256);
+            one("q4m_moe_gu_t", {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(sxg_), mtl::Arg::B(sxr_), mtl::Arg::B(sgu_), mtl::Arg::V(sa)}, (2 * NFF + 3) / 4, (uint32_t) nexp_, 128);
+        } else {
         mtl::Dispatch gu;
         gu.p = P(lsx_, "q4m_moe_gu", {}, "q4m_moe_gu");
         gu.args = {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(ids_), mtl::Arg::B(sxr_), mtl::Arg::B(sgu_), mtl::Arg::V(sa)};
@@ -1422,12 +1437,23 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         gu.grid[1] = P_;
         gu.tg[0] = 128;
         push(ds, gu);
+        }
         mtl::Dispatch ac;
         ac.p = P(lsx_, "q4m_moe_act", {}, "q4m_moe_act");
         ac.args = {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(ids_), mtl::Arg::B(sgu_), mtl::Arg::B(h_), mtl::Arg::V(sa)};
         ac.grid[0] = P_;
         ac.tg[0] = 32 * (NFF / 128);
         push(ds, ac);
+        if (sx_tiled) {
+            auto one = [&](const char* name, std::initializer_list<mtl::Arg> args, uint32_t gx, uint32_t gy, uint32_t tg) {
+                mtl::Dispatch d;
+                d.p = P(lsx_, name, {}, name);
+                d.args = args;
+                d.grid[0] = gx; d.grid[1] = gy; d.tg[0] = tg;
+                push(ds, d);
+            };
+            one("q4m_moe_dn_t", {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(sxg_), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::V(sa)}, (N + 3) / 4, (uint32_t) nexp_, 128);
+        } else {
         mtl::Dispatch dn;
         dn.p = P(lsx_, "q4m_moe_dn", {}, "q4m_moe_dn");
         dn.args = {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(ids_), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::V(sa)};
@@ -1435,6 +1461,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         dn.grid[1] = P_;
         dn.tg[0] = 128;
         push(ds, dn);
+        }
         mtl::Dispatch cb;
         cb.p = P(lsx_, "q4m_combine", {}, "q4m_combine");
         cb.args = {mtl::Arg::B(ye_), mtl::Arg::B(wts_), mtl::Arg::B(ysh_), mtl::Arg::B(sg_), mtl::Arg::B(bo_), mtl::Arg::V(sa)};
