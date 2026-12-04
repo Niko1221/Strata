@@ -113,6 +113,7 @@ test('the host: a Load or a settings save with the choice writes it; a Load with
   // only a Ling config is ever touched
   assert.ok(control.includes('else if(!isLing32(cfg))delete cfg.ling_skip'), 'other families drop the key');
   assert.match(src('server/native-settings.mjs'), /id:'ling_skip',label:'Expert skip',group:'Serving',type:'enum',choices:\['off','medium','custom'\]/);
+  assert.match(src('server/index.mjs'), /method==='PATCH'\)\{const saved=native\.save\(nativeSettings\[1\],await readBody\(req\)\);Promise\.resolve\(native\.refresh\?\.\(true\)\)/, 'a settings save re-reads the installed list, so the Models page shows the new choice');
   // the app owns this field (the host turns it into the run config pair): without this the settings call it "needs a newer native Strata installation" (serve/server.py never names it) and refuse to save it
   assert.ok(APP_OWNED_FIELDS.includes('ling_skip'), 'a supported settings field');
 });
