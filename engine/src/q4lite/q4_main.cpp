@@ -19,6 +19,7 @@
 #include "q4_tier.hpp"
 #include "q4_mtp.hpp"
 #include "q4_batch.hpp"
+#include "q4_serve_batch.hpp"
 #include "q4_elastic.hpp"
 #include "strata/core/vmm.hpp"
 #include "q4_kv_elastic.hpp"
@@ -372,6 +373,8 @@ int main(int argc, char** argv) {
         if (sl != std::string::npos) sc.model_base = sc.model_base.substr(sl + 1);
         for (char& ch : sc.model_base) if (ch == ' ') ch = '_';
         if (use_mtp) { sc.mtp = &mtp; sc.spec_k = std::min(3, std::max(1, o.spec)); }
+        sc.slots = eng.slots();
+        if (sc.slots > 1) return q4_serve_batch(eng, sc);   // --parallel N: continuous batching (q4_serve_batch.hpp)
         return q4_serve(eng, sc);
     }
     if (o.par_test && !o.prompts.empty()) {   // --parallel P --par-test --prompts FILE --gen N: lone runs against the batch slots

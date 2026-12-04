@@ -53,6 +53,7 @@ struct ServeCfg {
     double h2d_mb_per_tok = 0.0;                      // expert bytes the kernels read from host memory per decoded token (tier B), reported in STAT
     Q4Mtp* mtp = nullptr;                             // the MTP drafter (--mtp): speculative decoding, `spec=mtp` in INFO
     int spec_k = 2;                                   // drafts per round
+    int slots = 1;                                    // --parallel N: batch slots (q4_serve_batch.hpp); 1 = the single-request loop below
 };
 
 namespace serve_detail {
@@ -107,6 +108,17 @@ public:
             state->eof = true;
             state->ready.notify_all();
         }).detach();
+    }
+    bool try_next(std::string& out) {   // a line if one is waiting (never blocks)
+        std::lock_guard<std::mutex> lk(state_->mutex);
+        if (state_->lines.empty()) return false;
+        out = std::move(state_->lines.front());
+        state_->lines.pop_front();
+        return true;
+    }
+    bool at_eof() {   // stdin is closed and every line was taken
+        std::lock_guard<std::mutex> lk(state_->mutex);
+        return state_->eof && state_->lines.empty();
     }
     bool next(std::string& out) {   // false at EOF with nothing left
         std::unique_lock<std::mutex> lk(state_->mutex);
