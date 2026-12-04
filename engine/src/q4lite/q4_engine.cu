@@ -1222,6 +1222,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 #endif
         const bool sh_tc = !sh_win_tc && N > 1 && sh_min && gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2) &&
                            gpu::dense_gemm(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2);
+        static const bool sh_w2 = [] { const char* e = std::getenv("STRATA_Q4_SH_W2"); return e && e[0] == '1'; }();   // opt-in (HIP prompt batches): gate / up through gemv_dense (Ling's WMMA GEMM) instead of the scalar gemv2_swiglu
         bool xr_q8_ready = false;
         if (sh_win_tc || sh_tc) {
             gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);   // verify & prefill batches: tensor-core GEMMs + SwiGLU
@@ -1229,6 +1230,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             gpu::quant_q8(I.xr, I.moe.q8x, N, D, false, st);
             xr_q8_ready = true;
             gpu::gemv2_swiglu_s8_q8_halo(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.moe.q8x, N, I.sh_a, c.I_shared, st);
+        } else if (sh_w2 && N > 4) {
+            gemv_dense(e.sh_gate, I.xr, N, I.sh_a, c.I_shared, s2);
+            gemv_dense(e.sh_up, I.xr, N, I.shr, c.I_shared, s2);
+            gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);
         } else {
             L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
         }

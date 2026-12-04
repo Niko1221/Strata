@@ -9,8 +9,11 @@
 #include <cuda_fp16.h>
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace strata::q4lite::gpu {
+
+bool g_small_rows_tok = [] { const char* e = std::getenv("STRATA_Q4_SMALL_ROWS"); return e && e[0] == '1'; }();
 
 namespace {
 
@@ -273,6 +276,45 @@ void launch(const int8_t* q, const float* ep, int rows, int K, const float* x, f
     }
 }
 
+// A matrix of 1..4 rows (the hyper-connection inject, 4 x 8192) over many tokens: one block per token, its 4 warps split the superblocks, every lane keeps the R row sums;
+// warp sums, then the 4 warps in a fixed order (deterministic).  The weights (<= 32 KB) stay in the cache; each token's activation row is read once.
+template <int R>
+__global__ void __launch_bounds__(128) k_s8_rows_tok(const int8_t* __restrict__ q, const float* __restrict__ ep, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, t = blockIdx.x;
+    const int nsb = K >> 8, g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    const float* xt = x + static_cast<size_t>(t) * K;
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+#pragma unroll 4
+    for (int sb = warp; sb < nsb; sb += 4) {
+        const float4* xp = reinterpret_cast<const float4*>(xt + sb * 256 + idx0);
+        const float4 xa = xp[0], xb = xp[1];
+        const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint2 w = *reinterpret_cast<const uint2*>(q + static_cast<size_t>(r) * K + sb * 256 + idx0);
+            const uint32_t ww[2] = {w.x, w.y};
+            float sacc = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) sacc += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * xs[j];
+            acc[r] += ep[static_cast<size_t>(r) * (K >> 6) + sb * 4 + g] * sacc;
+        }
+    }
+    __shared__ float part[4][R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) acc[r] += __shfl_xor_sync(0xFFFFFFFFu, acc[r], off);
+        if (lane == 0) part[warp][r] = acc[r];
+    }
+    __syncthreads();
+    if (threadIdx.x < R) {
+        const int r = threadIdx.x;
+        out[static_cast<size_t>(t) * out_stride + r] = ((part[0][r] + part[1][r]) + part[2][r]) + part[3][r];
+    }
+}
+
 }  // namespace
 
 void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
@@ -295,6 +337,17 @@ void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* o
         case 16: launch_f<16>(W, rows, K, x, out, out_stride, N, s); break;
         default: launch_f<16>(W, rows, K, x, out, out_stride, N, s); break;
     }
+}
+
+bool gemv_s8_rows_tok(const int8_t* q, const float* ep, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    if (rows < 1 || rows > 4 || (K & 255) != 0 || N < 1) return false;
+    switch (rows) {
+        case 1: k_s8_rows_tok<1><<<N, 128, 0, s>>>(q, ep, K, x, out, out_stride); break;
+        case 2: k_s8_rows_tok<2><<<N, 128, 0, s>>>(q, ep, K, x, out, out_stride); break;
+        case 3: k_s8_rows_tok<3><<<N, 128, 0, s>>>(q, ep, K, x, out, out_stride); break;
+        default: k_s8_rows_tok<4><<<N, 128, 0, s>>>(q, ep, K, x, out, out_stride); break;
+    }
+    return true;
 }
 
 void gemv_s8_split(const int8_t* q, const float* ep, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
