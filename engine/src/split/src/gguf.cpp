@@ -129,7 +129,57 @@ Gguf::Gguf(const std::string& first) {
     } else {
         load_shard(first, true);
     }
+    split_merged_tensors();
     convert_small_tensors();
+}
+
+// Qwen4-35B-A3B GGUFs fuse output-adjacent projections (llama.cpp's create_merged): attn_qkv_gate -> attn_qkv | attn_gate,
+// ssm_beta_alpha -> ssm_beta | ssm_alpha, hc_*_down_inject -> hc_*_down | hc_*_inject. Each quantized row is self-contained
+// along ne[0], so slicing along ne[1] creates byte-exact zero-copy views into the same mmap and file offsets for Stager.
+void Gguf::split_merged_tensors() {
+    const std::string p = "qwen4exp.";
+    if (!has(p + "block_count") || !has(p + "ssm.state_size") || !has(p + "ssm.group_count") ||
+        !has(p + "ssm.inner_size") || !has(p + "hyper_connection.count") || !has(p + "hyper_connection.low_rank"))
+        return;
+    const int64_t n_blocks = i(p + "block_count");
+    const int64_t state = i(p + "ssm.state_size");
+    const int64_t group = i(p + "ssm.group_count");
+    const int64_t inner = i(p + "ssm.inner_size");
+    const int64_t hc = i(p + "hyper_connection.count");
+    const int64_t lr = i(p + "hyper_connection.low_rank");
+    if (state <= 0 || group <= 0 || inner <= 0 || hc <= 0 || lr <= 0 || inner % state != 0) return;
+    const int64_t qkv_w = 2 * state * group + inner;
+    const int64_t gate_w = inner;
+    const int64_t beta_w = inner / state;
+    auto slice_pair = [&](const std::string& src, const std::string& dst0, int64_t r0, const std::string& dst1, int64_t r1) {
+        const auto it = tensors_.find(src);
+        if (it == tensors_.end()) return;
+        const Tensor orig = it->second;
+        if (orig.n_dims != 2 || orig.ne[1] != r0 + r1)
+            throw std::runtime_error("gguf: merged tensor " + src + " has " + std::to_string(orig.ne[1]) +
+                                     " rows, expected " + std::to_string(r0 + r1));
+        const size_t rb = orig.row_bytes();
+        Tensor t0 = orig;
+        t0.name = dst0;
+        t0.ne[1] = r0;
+        t0.nbytes = (size_t) r0 * rb;
+        Tensor t1 = orig;
+        t1.name = dst1;
+        t1.ne[1] = r1;
+        t1.nbytes = (size_t) r1 * rb;
+        t1.data = orig.data + (size_t) r0 * rb;
+        t1.offset = orig.offset + (uint64_t) r0 * rb;
+        tensors_.erase(it);
+        if (!tensors_.count(dst0)) tensors_[dst0] = t0;
+        if (!tensors_.count(dst1)) tensors_[dst1] = t1;
+    };
+    for (int64_t l = 0; l < n_blocks; ++l) {
+        const std::string b = "blk." + std::to_string(l) + ".";
+        slice_pair(b + "attn_qkv_gate.weight", b + "attn_qkv.weight", qkv_w, b + "attn_gate.weight", gate_w);
+        slice_pair(b + "ssm_beta_alpha.weight", b + "ssm_beta.weight", beta_w, b + "ssm_alpha.weight", beta_w);
+        slice_pair(b + "hc_attn_down_inject.weight", b + "hc_attn_down.weight", lr, b + "hc_attn_inject.weight", hc);
+        slice_pair(b + "hc_ffn_down_inject.weight", b + "hc_ffn_down.weight", lr, b + "hc_ffn_inject.weight", hc);
+    }
 }
 
 // A file with routed experts in the IQ types or Strata's 2-bit type (the ISTA IQ3_S set) also keeps its dense matrices, routers,

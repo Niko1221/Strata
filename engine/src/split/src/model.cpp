@@ -274,14 +274,32 @@ struct Up {
         c.bytes += bytes;
         return (T*) d;
     }
-    // a norm as the window reads it: exactly n floats. A tensor of another width would feed garbage rows silently;
-    // the whole tensor must match, so extra rows fail too (the window never reads them)
+    // a norm or small weight as the window reads it: exactly n floats (F32 as-is, F16/BF16 widened to F32).
+    // A tensor of another width would feed garbage rows silently; the whole tensor must match.
     float* f32(const Tensor& t, size_t n) {
-        if (t.type != T_F32) throw std::runtime_error(t.name + " is not F32");
-        if (t.nbytes != n * 4)
-            throw std::runtime_error(t.name + " holds " + std::to_string(t.nbytes / 4) + " floats, not the " + std::to_string(n) +
-                                     " the window reads it at");
-        return put<float>(t.data, t.nbytes);
+        if (t.type == T_F32) {
+            if (t.nbytes != n * 4)
+                throw std::runtime_error(t.name + " holds " + std::to_string(t.nbytes / 4) + " floats, not the " + std::to_string(n) +
+                                         " the window reads it at");
+            return put<float>(t.data, t.nbytes);
+        }
+        if (t.type == T_F16 || t.type == T_BF16) {
+            if (t.nbytes != n * 2)
+                throw std::runtime_error(t.name + " holds " + std::to_string(t.nbytes / 2) + " values, not the " + std::to_string(n) +
+                                         " the window reads it at");
+            std::vector<float> h(n);
+            const uint16_t* s = reinterpret_cast<const uint16_t*>(t.data);
+            if (t.type == T_F16) {
+                for (size_t i = 0; i < n; ++i) h[i] = f16_to_f32(s[i]);
+            } else {
+                for (size_t i = 0; i < n; ++i) {
+                    const uint32_t u = (uint32_t) s[i] << 16;
+                    std::memcpy(&h[i], &u, 4);
+                }
+            }
+            return put<float>(h.data(), h.size() * 4);
+        }
+        throw std::runtime_error(t.name + " is not F32, F16 or BF16");
     }
     // where a tensor's routed experts are assembled: with an ExpertCache (host_of) their mapped page-locked host copy,
     // else tmp
@@ -995,7 +1013,7 @@ struct MtpFiles {
         constexpr size_t ROW_GU = H / 4, ROW_D = F / 4, SC_GU = H / 64, SC_D = F / 64;
         constexpr size_t O_D = 2ull * F * ROW_GU, O_GS = O_D + (size_t) H * ROW_D, O_DS = O_GS + 2ull * F * SC_GU * 2;
         constexpr size_t BLOB = O_DS + (size_t) H * SC_D * 2;
-#if !FNX_27B
+#if !FNX_27B && !FNX_Q4_35B
         static_assert(BLOB == 1382400, "Strata's Q2_0 expert blob");
 #endif
         std::FILE* f = std::fopen(path.c_str(), "rb");
@@ -1167,6 +1185,75 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
         if (!d->s.q) throw std::runtime_error("mtp: a projection is not Q8_0");
 }
 
+// In-file MTP layer (blk.<NL>.* inside the model GGUF, e.g. Qwen4-35B-A3B blk.40.*): loaded directly with zero external
+// runtime files, byte-exact Q8_0 column slicing of eh_proj, native BF16 indexer, and native routed experts.
+void load_mtp_nextn_card(const Model& m, const CardW& c, const std::vector<int>& vocab, MtpCard& mc) {
+    ck(cudaSetDevice(c.dev), "cudaSetDevice");
+    CardW sink;
+    sink.dev = c.dev;
+    mc.dev = c.dev;
+    Up up{sink, nullptr, &mc.allocs};
+    const std::string p = "blk." + std::to_string(NL) + ".";
+    auto T = [&](const std::string& s) -> const Tensor& { return m.g.t(p + s); };
+    std::vector<int> woblocks;
+    for (int h = c.q0; h < c.q0 + c.nq; ++h)
+        for (int b = 0; b < HD / 32; ++b) woblocks.push_back(h * HD / 32 + b);
+    std::vector<int> qrows_all, kvrows_all;
+    for (int i = 0; i < NQH * 2 * HD; ++i) qrows_all.push_back(i);
+    for (int i = 0; i < NKVH * HD; ++i) kvrows_all.push_back(i);
+    LayerW& w = mc.L;
+    const char* hp[2] = {"hc_attn_", "hc_ffn_"};
+    for (int h = 0; h < 2; ++h) {
+        const std::string k = hp[h];
+        w.hc_norm[h] = up.f32(T(k + "norm.weight"), D);
+        w.hc_down[h] = up.q8split(T(k + "down.weight"));
+        w.hc_up[h] = up.q8split(T(k + "up.weight"));
+        w.hc_inj[h] = up.bf16(T(k + "inject.weight"));
+    }
+    {
+        const Tensor &gi = T("ffn_gate_inp.weight"), &gs = T("ffn_gate_inp_shexp.weight");
+        if (gi.ne[1] != NEXP || gs.ne[1] != 1)
+            throw std::runtime_error("mtp: " + gi.name + " / " + gs.name + " do not match NEXP=" + std::to_string(NEXP));
+        w.router = up.f32_cat(gi, gs, N);
+    }
+    w.wq = up.dense(up.rows(T("attn_q.weight"), qrows_all));
+    w.wk = up.dense(up.rows(T("attn_k.weight"), kvrows_all));
+    w.wv = up.dense(up.rows(T("attn_v.weight"), kvrows_all));
+    w.wo = up.dense(up.cols(T("attn_output.weight"), woblocks));
+    w.q_norm = up.f32(T("attn_q_norm.weight"), HD);
+    w.k_norm = up.f32(T("attn_k_norm.weight"), HD);
+    {
+        const Tensor &iq = T("indexer.q_proj.weight"), &ik = T("indexer.k_proj.weight");
+        if (iq.ne[1] != QSA_HEADS * QSA_KEY || iq.ne[0] != N || ik.ne[1] != QSA_KEY || ik.ne[0] != N)
+            throw std::runtime_error("mtp: indexer q/k proj shape mismatch");
+        w.idx_wq = up.bf16(iq);
+        w.idx_wk = up.bf16(ik);
+        w.idx_qn = up.f32(T("indexer.q_norm.weight"), QSA_KEY);
+        w.idx_kn = up.f32(T("indexer.k_norm.weight"), QSA_KEY);
+    }
+    w.gu_e = up.expert_rows2(T("ffn_gate_exps.weight"), T("ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride);
+    w.down_e = up.expert_cols(T("ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride);
+    w.sh_gu = up.dense(up.rows2(T("ffn_gate_shexp.weight"), range(c.ff0, c.ff1), T("ffn_up_shexp.weight"), range(c.ff0, c.ff1)));
+    w.sh_down = up.dense(up.cols(T("ffn_down_shexp.weight"), range(c.ff0 / 32, c.ff1 / 32)));
+    {
+        const Tensor& eh = T("nextn.eh_proj.weight");
+        if (eh.ne[0] != 2 * N || eh.ne[1] != N)
+            throw std::runtime_error("mtp: " + eh.name + " is " + std::to_string(eh.ne[0]) + " by " + std::to_string(eh.ne[1]) +
+                                     ", expected " + std::to_string(2 * N) + " by " + std::to_string(N));
+        mc.fc_emb = up.dense(up.cols(eh, range(0, N / 32)));
+        mc.fc_hid = up.dense(up.cols(eh, range(N / 32, 2 * N / 32)));
+    }
+    mc.norm_emb = up.f32(T("nextn.enorm.weight"), N);
+    mc.norm_hid = up.f32(T("nextn.hnorm.weight"), D);
+    mc.mix_norm = up.f32(T("nextn.hc_head_norm.weight"), D);
+    mc.mix_down = up.q8split(T("nextn.hc_head_down.weight"));
+    mc.mix_up = up.q8split(T("nextn.hc_head_up.weight"));
+    std::vector<int> rows(vocab.begin() + mc.dv0, vocab.begin() + mc.dv1);
+    mc.head = up.dense(up.rows(*m.g.find("output.weight"), rows));
+    for (const DW* d : {&mc.head, &w.wq, &w.wk, &w.wv, &w.wo, &w.sh_gu, &w.sh_down, &mc.fc_emb, &mc.fc_hid})
+        if (!d->s.q) throw std::runtime_error("mtp: a projection is not Q8_0");
+}
+
 }  // namespace
 
 #if FNX_27B
@@ -1228,7 +1315,11 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
 }
 #else
 Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) {
-    {
+    const bool in_file = dir == "nextn";
+    if (in_file && vocab_file.empty()) {
+        vocab.resize((size_t) m.vocab);
+        for (int i = 0; i < m.vocab; ++i) vocab[(size_t) i] = i;
+    } else {
         const std::string vf = vocab_file.empty() ? dir + "/draft_vocab.bin" : vocab_file;
         std::FILE* f = std::fopen(vf.c_str(), "rb");
         if (!f) throw std::runtime_error("mtp: cannot open " + vf);
@@ -1254,7 +1345,6 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
         for (int id2 : vocab)
             if (id2 < 0 || id2 >= m.vocab) throw std::runtime_error("mtp: " + vf + " holds a token outside the vocabulary");
     }
-    const MtpFiles files(dir);
     cards.resize(NCARD);
     const int step = ((int) vocab.size() + NCARD - 1) / NCARD;
     for (int c = 0; c < NCARD; ++c) {
@@ -1263,10 +1353,21 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
     }
     std::vector<std::thread> th;
     std::vector<std::string> errs(NCARD);
-    for (int c = 0; c < NCARD; ++c)
-        th.emplace_back([&, c] {
-            try { load_mtp_card(m, files, m.cards[c], vocab, cards[c]); } catch (const std::exception& e) { errs[c] = e.what(); }
-        });
+    if (in_file) {
+        std::fprintf(stderr, "fnx: draft layer loaded from in-file blk.%d (vocab=%zu)\n", NL, vocab.size());
+        for (int c = 0; c < NCARD; ++c)
+            th.emplace_back([&, c] {
+                try { load_mtp_nextn_card(m, m.cards[c], vocab, cards[c]); } catch (const std::exception& e) { errs[c] = e.what(); }
+            });
+    } else {
+        const MtpFiles files(dir);
+        for (int c = 0; c < NCARD; ++c)
+            th.emplace_back([&, c] {
+                try { load_mtp_card(m, files, m.cards[c], vocab, cards[c]); } catch (const std::exception& e) { errs[c] = e.what(); }
+            });
+        for (auto& t : th) t.join();
+        th.clear();
+    }
     for (auto& t : th) t.join();
     for (int c = 0; c < NCARD; ++c)
         if (!errs[c].empty()) {
@@ -1318,14 +1419,17 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         throw std::runtime_error("27b: this GGUF's geometry is not Qwen3.8-27B's");
 #else
     const std::string p = "qwen4exp.";
-    if (g.i(p + "block_count") != NL || g.i(p + "embedding_length") != N || g.i(p + "expert_count") != NEXP ||
+    const int64_t bc = g.i(p + "block_count");
+    const int64_t n_nextn = g.has(p + "nextn_predict_layers") ? g.i(p + "nextn_predict_layers") : 0;
+    const bool bc_ok = bc == NL || (n_nextn > 0 && bc == NL + n_nextn);
+    if (!bc_ok || g.i(p + "embedding_length") != N || g.i(p + "expert_count") != NEXP ||
         g.i(p + "ssm.group_count") != NKH || g.i(p + "ssm.time_step_rank") != NVH || g.i(p + "attention.head_count") != NQH ||
         g.i(p + "attention.head_count_kv") != NKVH || g.i(p + "hyper_connection.count") != HC ||
         g.i(p + "hyper_connection.low_rank") != LR || g.i(p + "expert_feed_forward_length") != FF ||
         g.i(p + "attention.indexer.head_count") != QSA_HEADS || g.i(p + "attention.indexer.key_length") != QSA_KEY ||
         g.i(p + "attention.indexer.top_k") != QSA_TOP_K || g.i(p + "expert_used_count") != TOPK ||
         g.i(p + "rope.dimension_count") != NROT)
-        throw std::runtime_error("fnx: this GGUF's geometry is not Flash-Next's");
+        throw std::runtime_error(FNX_Q4_35B ? "fnx: this GGUF's geometry is not Qwen4-35B-A3B's" : "fnx: this GGUF's geometry is not Flash-Next's");
     // the shared expert is split by the routed experts' ff ranges (CardW ff0, ff1)
     for (int l = 0; l < NL; ++l) {
         const std::string b = "blk." + std::to_string(l) + ".";
@@ -1362,8 +1466,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
 #else
     ple_table = &g.t("per_layer_token_embd.weight");
     if (tok_embd->type != T_Q8_0) throw std::runtime_error("fnx: token_embd.weight is not Q8_0 (the host's embedding reads Q8_0)");
-    if (ple_table->type != T_IQ4_NL && ple_table->type != T_Q8_0)
-        throw std::runtime_error("fnx: per_layer_token_embd.weight is neither IQ4_NL nor Q8_0 (the host's PLE rows read those)");
+    if (ple_table->type != T_IQ4_NL && ple_table->type != T_Q8_0 && ple_table->type != T_BF16)
+        throw std::runtime_error("fnx: per_layer_token_embd.weight is not IQ4_NL, Q8_0 or BF16 (the host's PLE rows read those)");
     vocab = (int) tok_embd->ne[1];
     // the host gathers rows of these two every window: a row read from the disk costs milliseconds, so keep them in RAM
     {
@@ -1523,7 +1627,7 @@ void Model::choose_residency() {
         throw std::runtime_error(std::string("fnx: FNX_ARENA: 0 or 1, not '") + arena_s + "'");
     arena = !arena_s || !std::strcmp(arena_s, "1");
     const bool cache = !(ram_s && !std::strcmp(ram_s, "off"));
-    double ram_gib = 3.0;
+    double ram_gib = FNX_Q4_35B ? 0.0 : 3.0;
     if (ram_s && cache) {
         char* end = nullptr;
         ram_gib = std::strtod(ram_s, &end);
@@ -1536,12 +1640,19 @@ void Model::choose_residency() {
         const char* prof_s = std::getenv("FNX_EXPERT_PROFILE");
         const std::string prof_d = std::string(FNX_DIR) + "/data/expert-routes.bin";
         const char* prof = prof_s ? prof_s : prof_d.c_str();
-        std::vector<unsigned> cnt((size_t) 2 * NL * NEXP);
+        std::vector<unsigned> cnt((size_t) 2 * NL * NEXP, 1u);
+        bool have_prof = false;
         {
             std::FILE* f = std::fopen(prof, "rb");
-            if (!f || std::fread(cnt.data(), sizeof(unsigned), cnt.size(), f) != cnt.size() || std::fgetc(f) != EOF)
-                throw std::runtime_error(std::string("fnx: FNX_EXPERT_PROFILE ") + prof + ": not " + std::to_string(cnt.size()) + " tallies");
-            std::fclose(f);
+            if (f) {
+                have_prof = std::fread(cnt.data(), sizeof(unsigned), cnt.size(), f) == cnt.size() && std::fgetc(f) == EOF;
+                std::fclose(f);
+            }
+            if (!have_prof) {
+                if (prof_s || !FNX_Q4_35B)
+                    throw std::runtime_error(std::string("fnx: FNX_EXPERT_PROFILE ") + prof + ": not " + std::to_string(cnt.size()) + " tallies");
+                cnt.assign((size_t) 2 * NL * NEXP, 1u);
+            }
         }
         // decode and prompt picks weighted equally (each kind's share of its total), per byte; the coldest go to RAM
         double td = 0, tp = 0;
@@ -1561,7 +1672,8 @@ void Model::choose_residency() {
         }
         auto plan = expert_residency(sizes, score, NEXP, EXPERT_WINDOW_SLOTS, want, ram_extra);
         resident = std::move(plan.resident);
-        std::fprintf(stderr, "fnx: %d of %d routed experts (%.1f GiB) in RAM, ranked by %s%s\n", plan.count, NL * NEXP, plan.moved / (1ull << 30), prof,
+        std::fprintf(stderr, "fnx: %d of %d routed experts (%.1f GiB) in RAM, ranked by %s%s\n", plan.count, NL * NEXP, plan.moved / (1ull << 30),
+                     have_prof ? prof : "uniform",
                      ram_extra ? (" (" + std::to_string(ram_extra) + " of them because VRAM was short)").c_str() : "");
     }
 }
@@ -1653,7 +1765,7 @@ void card_fields(CardW& c, F f) {
         f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv), f(c.bytes), f(c.host_bytes);
 }
 #if !FNX_27B   // the 27B has no holder (plain loads only)
-static_assert(sizeof(CardW) == 896, "CardW changed: put what load_card stores in card_fields, then update this size");
+static_assert(sizeof(CardW) == (FNX_Q4_35B ? 864 : 896), "CardW changed: put what load_card stores in card_fields, then update this size");
 #endif
 // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory
 template <typename F>
