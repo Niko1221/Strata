@@ -290,6 +290,8 @@ void Q4Engine::destroy() {
 void Q4Engine::set_loop_bypass(bool b) { p_->loop_bypass = b; }
 bool Q4Engine::loop_loaded() const { return p_->loop != nullptr; }
 
+void Q4Engine::set_graphs(bool on) { if (p_) p_->graphs = on && p_->graphs; }
+
 void Q4Engine::reset() {
     Impl& I = *p_;
     pos_ = 0;
@@ -392,6 +394,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (want_xr) L::fwht128(I.x, I.xr, N, D, st);
     };
     auto f_inject = [&](cudaStream_t st) { gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, st); };
+    std::string stage_err;   // the SSD tier's failure (f_moe cannot return one)
     auto f_moe = [&](int il, cudaStream_t st) {
         const MoeLayer& e = m_->layers[il].moe;
         L::fwht128(I.x, I.xr, N, D, st);   // x in the FWHT-128 domain: the shared expert's dense weights and the routed experts read it
@@ -415,6 +418,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             gpu::route_topk(I.rlog, N, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, st);
         }
         if (opt.profile) sec("router_shared");
+        if (m_->stager && !m_->stager->stage(il, N * c.top_k, I.ridx, st, stage_err) && stage_err.empty()) stage_err = "expert staging failed";   // the SSD tier: the selected experts become addressable
         moe_routed(*m_, I.moe, opt.moe_tc_min_n, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st);
         if (opt.profile) sec("moe_routed");
         if (two) cudaStreamWaitEvent(st, I.ev_join, 0);
@@ -477,6 +481,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 f_inject(st);
                 f_hc_read(Ly.hc_mlp, false, st);
                 f_moe(il, st);
+                if (!stage_err.empty()) { err = stage_err; return false; }
                 f_inject(st);
             }
             f_final(st);
@@ -527,7 +532,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         I.win_mode = false;
         return ok;
     }
-    const bool graphs = I.graphs && N == 1 && n_logits <= 1 && !opt.capture && !opt.profile;
+    const bool graphs = I.graphs && N == 1 && n_logits <= 1 && !opt.capture && !opt.profile && !m_->stager;   // the SSD tier syncs the stream at every MoE layer
     if (graphs) {
         // ---- decode with CUDA graphs: the GDN / MoE / hyper-connection work between two eager points (the PLE gather, an attention mixer) is one captured graph
         if (I.gdn_pos_dirty || !I.graph_ready) { I.mix->sync_gdn_pos(pos_); I.gdn_pos_dirty = false; }
@@ -652,6 +657,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         sec("hc_pre");
         capture(il, "mlp_x", I.x, D);
         f_moe(il, s);
+        if (!stage_err.empty()) { err = stage_err; return false; }
         if (loop_run) I.loop->lora_add(1, loop_pass, il, I.x, I.y, N, s);   // mlp LoRA on the MoE block's output
         if (opt.capture) {
             capture(il, "moe_y", I.y, D);
