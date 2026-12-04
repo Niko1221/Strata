@@ -153,7 +153,7 @@ public:
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
         gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
-        if (N == 1) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, pj_a_, pj_b_, s);
+        if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
         else {
             L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
             L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s);
@@ -257,6 +257,13 @@ public:
 private:
     struct G { GdnWeights w; GdnState st; GdnVerifyBuf vb; bool pending = false; };
     struct A { AttnWeights w; AttnState st; AttnVerifyBuf vb; bool pending = false; };
+
+    // a non-null stream for the commit / rollback kernels (the native indexer refuses the default stream); synchronised by rollback() itself
+    cudaStream_t rb_stream() {
+        if (!rb_stream_) cudaStreamCreateWithFlags(&rb_stream_, cudaStreamNonBlocking);
+        return rb_stream_;
+    }
+    cudaStream_t rb_stream_ = nullptr;
 
     void gdn_assign_scratch(void* base) { gdn_scratch_assign(gs_, maxn_, base, gsc_); }
 

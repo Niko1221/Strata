@@ -725,7 +725,7 @@ class Catalog:
             return tokens * ling32_fit.LATENT_BYTES_PER_TOKEN / 1e9          # the 7 MLA layers' float32 latent cache; the 35 KDA layers keep a fixed state
         if family == "qwen4-35b-a3b":
             from strata_control import qwen4_fit
-            return tokens * qwen4_fit.KV_BYTES_PER_TOKEN / 1e9               # the 10 full-attention layers' K/V; the 30 GDN layers keep a fixed state
+            return tokens * qwen4_fit.kv_bytes_per_token(kv) / 1e9           # the 10 full-attention layers' K/V by format; the 30 GDN layers keep a fixed state
         mod = self.strata.setup_module()
         table = getattr(mod, "UD_FIT_KV_BYTES", None) or {"fp16": 2112, "int8": 1056, "q4_0": 576, "k8v4": 816}
         return tokens * 13 * table.get(kv, 1056) / 1e9

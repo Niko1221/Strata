@@ -276,12 +276,34 @@ def check_geometry(exe: Path, shape: str, env: dict | None = None, timeout: floa
     return True, ""
 
 
+#: Model shapes whose CUDA 12 engine package is never chosen for a Blackwell card (sm_100 / 103 / 120 / 121): Qwen4-35B-A3B on an RTX 5090 measured 28 tok/s with a CUDA 12.8 build against 249 on CUDA 13
+#: (Q4-SMALL).  Only this shape: the Strata engine's own choice (feed.select_engine) is untouched.
+CUDA13_ONLY_ON_BLACKWELL = frozenset({"q4_lite"})
+BLACKWELL_CUDA12_REASON = "update the NVIDIA driver: Qwen4-35B-A3B on this card needs the CUDA 13 engine (the CUDA 12 build is about 9 times slower)"
+
+
+def blackwell_card(hardware: dict) -> bool:
+    """Is a Blackwell card (compute capability 10.0 or newer: sm_100 / 103 / 120 / 121) in this PC's CUDA archs?"""
+    for arch in (hardware or {}).get("cuda_archs") or []:
+        n = str(arch)[3:] if str(arch).startswith("sm_") else str(arch)
+        if n.isdigit() and int(n) >= 100:
+            return True
+    return False
+
+
 def choose(feed, shape: str, hardware: dict, title: str | None = None):
     """The feed's engine of `shape` that fits this PC: (package, reasons) as ``feed.select_engine``; package None when the feed has none for it."""
     from strata_control import feed as feedmod
     mine = [p for p in feed.shape_engines if p.shape == shape]
     if not mine:
         return None, [f"the feed lists no engine for {shown(shape, title)}"]
+    if shape in CUDA13_ONLY_ON_BLACKWELL and blackwell_card(hardware):         # an old driver must not turn the pick into the CUDA 12 package (28 tok/s against 249 on an RTX 5090)
+        kept = [p for p in mine if not (p.backend == "cuda" and str(p.variant or "").lower().startswith("cuda12"))]
+        if len(kept) != len(mine):
+            if not kept:
+                return None, [BLACKWELL_CUDA12_REASON]
+            picked, reasons = feedmod.select_engine(kept, hardware)
+            return picked, reasons + ([BLACKWELL_CUDA12_REASON] if picked is None else [])
     return feedmod.select_engine(mine, hardware)
 
 

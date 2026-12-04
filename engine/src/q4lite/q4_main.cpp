@@ -8,12 +8,23 @@
 //                                       (int32 P, int32 K, ids[P,K], logits[P,K], lse[P]), DIR/<id>.R39.f32 (4 x 2048 streams after layer 39, last position)
 //                                       and DIR/<id>.gen.json ({"nan": bool})
 //   --info                              print the file's tiers / codes and exit
+//   --mtp MTP.strata [--spec K]         speculative decoding (K drafts per round, 1..3, default 2) for --ids ... --gen N (greedy: the ids are the plain greedy ones)
+//   --prompts FILE --gen N [--mtp ...]  one comma-separated id list per line: plain greedy, then (with --mtp) speculative, compared, with tok/s and the acceptance per step
 // Options: --kv fp16|int8|fp8|k8v4|q4_0 (fp16) --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
 #include "strata/ling32/ling32_json.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
 #include "q4_engine.hpp"
+#include "q4_serve.hpp"
+#include "q4_tier.hpp"
+#include "q4_mtp.hpp"
 #include "strata/kernels/ngram.hpp"
+
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -35,16 +46,48 @@ using namespace strata::q4lite;
 
 namespace {
 struct Opts {
-    std::string model, ple, ids_csv, jobs, out, capture_dir;
-    int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, kv_format = 0;
+    std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts;
+#if defined(STRATA_USE_HIP)
+    int gen = 0, max_tokens = 1024, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;   // HIP: 1024-token prompt chunks (R9700 Compact: 4K prefill 4.7 s at 256, 3.6 s at 1024)
+#else
+    int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;
+#endif
     bool info = false, version = false, capture = false, nan_check = true, profile = false;
+    // --serve (q4_serve.hpp) and the flags of features that are not built yet (accepted, ignored, noted on stderr)
+    bool serve = false;
+    std::string eos_csv;
+    std::vector<std::string> ignored;   // "--flag [value]" words that were accepted and ignored
+    // the 12 GB fit (q4_tier.hpp)
+    double vram_budget_gb = -1.0;       // --vram-budget GB: VRAM for the routed experts (default: what is left on the card minus the reserve)
+    double expert_frac = -1.0;          // --expert-frac F: measurement, F of the expert bytes in VRAM
+    uint64_t vram_reserve_mb = 640;     // --vram-reserve MB
+    int embed_host = -1;                // --embed-host on|off|auto
+    std::string expert_order = "strp";  // --expert-order strp|id
 };
 
+// flags the app / Control pass that this build does not use yet: value = how many arguments follow (Q4-APP's table ENGINE_FILE_FLAGS and the generic server flags)
+int ignored_flag_arity(const std::string& a) {
+    static const struct { const char* f; int n; } tab[] = {
+        {"--vision", 1}, {"--loop", 1}, {"--loop-file", 1}, {"--loop-adapter", 1}, {"--loop-passes", 1}, {"--loop-coda", 1}, {"--loop-direct-t1", 0},
+        {"--spec-min-p", 1}, {"--conversation-cache-mib", 1}, {"--ple-io", 1}, {"--threads", 1}, {"--batch", 1},
+        {"--logits-rows", 1}, {"--kv-init", 1}, {"--tail-role-token", 1}, {"--session-save-reclaim", 0}, {"--no-mmap", 0}, {"--ple-ram", 0}};
+    for (const auto& t : tab) if (a == t.f) return t.n;
+    return -1;
+}
+
+// ids separated by commas and / or whitespace
 std::vector<int> parse_ids(const std::string& s) {
     std::vector<int> v;
-    std::stringstream ss(s);
-    std::string tok;
-    while (std::getline(ss, tok, ',')) if (!tok.empty()) v.push_back(std::atoi(tok.c_str()));
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && (s[i] == ',' || s[i] == ' ' || (s[i] >= 9 && s[i] <= 13))) ++i;
+        if (i >= s.size()) break;
+        char* e = nullptr;
+        const long x = std::strtol(s.c_str() + i, &e, 10);
+        if (e == s.c_str() + i) break;
+        v.push_back(static_cast<int>(x));
+        i = static_cast<size_t>(e - s.c_str());
+    }
     return v;
 }
 
@@ -52,16 +95,24 @@ bool parse_args(int argc, char** argv, Opts& o) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
-        if (a == "--model") o.model = next();
+        if (a == "--model" || a == "--native") o.model = next();
         else if (a == "--ple-gguf") o.ple = next();
+        else if (a == "--serve") o.serve = true;
+        else if (a == "--chunk") o.max_tokens = std::atoi(next());
+        else if (a == "--max-context") o.max_ctx = std::atoi(next());
+        else if (a == "--gpu") o.device = std::atoi(next());
+        else if (a == "--eos") o.eos_csv = next();
+        else if (a == "--vram-budget") o.vram_budget_gb = std::atof(next());
+        else if (a == "--expert-frac") o.expert_frac = std::atof(next());
+        else if (a == "--vram-reserve") o.vram_reserve_mb = static_cast<uint64_t>(std::atoll(next()));
+        else if (a == "--embed-host") { const std::string v = next(); o.embed_host = v == "on" ? 1 : v == "off" ? 0 : -1; }
+        else if (a == "--expert-order") o.expert_order = next();
         else if (a == "--ids") o.ids_csv = next();
-        else if (a == "--ids-file") {   // the same comma separated ids from a file (a 32K prompt does not fit one argument)
-            std::ifstream idf(next());
-            std::stringstream sb;
-            sb << idf.rdbuf();
-            o.ids_csv = sb.str();
-        }
+        else if (a == "--ids-file") o.ids_file = next();
         else if (a == "--gen") o.gen = std::atoi(next());
+        else if (a == "--mtp") o.mtp = next();
+        else if (a == "--spec") o.spec = std::atoi(next());
+        else if (a == "--prompts") o.prompts = next();
         else if (a == "--jobs") o.jobs = next();
         else if (a == "--out") o.out = next();
         else if (a == "--max-tokens") o.max_tokens = std::atoi(next());
@@ -77,6 +128,11 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--info") o.info = true;
         else if (a == "--profile") o.profile = true;
         else if (a == "--version") o.version = true;
+        else if (const int ar = ignored_flag_arity(a); ar >= 0) {
+            std::string w = a;
+            if (ar > 0) { w += " "; w += next(); }
+            o.ignored.push_back(w);
+        }
         else { std::fprintf(stderr, "strata-q4-lite: unknown option %s\n", a.c_str()); return false; }
     }
     return true;
@@ -105,6 +161,30 @@ int main(int argc, char** argv) {
     if (!parse_args(argc, argv, o)) return 2;
     if (o.version) { std::printf("strata-q4-lite %s\n", Q4LITE_VERSION); return 0; }
     if (o.model.empty()) { std::fprintf(stderr, "usage: strata-q4-lite --model FILE.strata [--ple-gguf PLE.gguf] (--ids ... | --jobs ... --out DIR | --info)\n"); return 2; }
+    if (o.serve) {   // only protocol lines on stdout: keep a dup of it for them, point the process's own stdout (reports) at stderr
+        std::fflush(stdout);
+#ifdef _WIN32
+        serve_detail::g_out = _fdopen(_dup(1), "w");
+        _dup2(2, 1);
+#else
+        serve_detail::g_out = fdopen(dup(1), "w");
+        dup2(2, 1);
+#endif
+    }
+    if (!o.ids_file.empty()) {   // --ids-file: one argv is capped (128 KB), a 32K-token prompt does not fit --ids
+        std::ifstream idf(o.ids_file);
+        if (!idf) { std::fprintf(stderr, "cannot read %s\n", o.ids_file.c_str()); return 1; }
+        std::stringstream buf;
+        buf << idf.rdbuf();
+        o.ids_csv = buf.str();
+    }
+    constexpr int kMaxChunk = 4096;   // native_qsa_rms_norm_rope fails above this (found on GB10 with --max-tokens 33000): prefill goes in chunks of at most 4096 tokens until ATTN fixes it
+    if (o.max_tokens > kMaxChunk) {
+        std::fprintf(stderr, "strata-q4-lite: note: the prefill chunk (--max-tokens / --chunk %d) is clamped to %d tokens (attention kernel limit); longer prompts are fed in several chunks\n", o.max_tokens, kMaxChunk);
+        o.max_tokens = kMaxChunk;
+    }
+    for (const std::string& w : o.ignored)
+        std::fprintf(stderr, "strata-q4-lite: note: %s is accepted and ignored (that feature is not built into this engine yet)\n", w.c_str());
     std::string err;
     Q4File f;
     if (!f.open(o.model, err)) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
@@ -114,16 +194,23 @@ int main(int argc, char** argv) {
         std::string derr;
         const bool dok = f.validate_directory(derr);
         std::printf("expert directory: %s%s\n", dok ? "ok" : "BAD: ", dok ? "" : derr.c_str());
+        std::printf("%s", describe_profile(f).c_str());
+        std::printf("prefill chunk limit: %d tokens (--max-tokens above it is clamped; attention kernel limit)\n", kMaxChunk);
         return dok ? 0 : 1;
     }
 
+    // ---- staged load: the trunk, then the engine's own buffers (KV, state, scratch), then the experts into what is left of the card (the hottest ones in a VRAM pool,
+    // the rest in pinned host memory read in place by the kernels), then the packed S8 copies if everything still fits (q4_tier.hpp)
     GpuModel model;
     LoadOptions lo;
     lo.device = o.device;
-    lo.reserve_bytes = 2ull << 30;
+    lo.load_experts = false;
+    uint64_t free0 = 0, total0 = 0;
+    cudaSetDevice(o.device);
+    bool integrated = false;
+    free0 = q4_free_device_bytes(o.device, &total0, &integrated);
+    lo.embed_on_host = o.embed_host == 1 || (o.embed_host < 0 && total0 < (20ull << 30));   // 12 GB cards: the 520 MB embedding table stays in pinned host memory (one row copy per token)
     if (!model.load(f, lo, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
-    if (!std::getenv("STRATA_Q4_NO_PACK") && !model.build_packed_s8(1ull << 30, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
-    std::printf("%s, packed S8 copies %.2f GiB\n", model.report().c_str(), model.packed_bytes / 1073741824.0);
 
     strata::kernels::PleTable ple;
     if (!o.ple.empty()) {
@@ -137,38 +224,152 @@ int main(int argc, char** argv) {
     eo.kv_format = o.kv_format;
     eo.device = o.device;
     eo.capture = o.capture;
+    if (o.serve) eo.logits_rows = 16;   // the serve loop asks for the last row only
     eo.profile = o.profile || std::getenv("STRATA_Q4_PROFILE") != nullptr;
     Q4Engine eng;
     if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
+    {
+        const uint64_t freeb = q4_free_device_bytes(o.device);
+        const uint64_t reserve = o.vram_reserve_mb * (1ull << 20);   // CUDA graphs, driver workspace, fragmentation (and the desktop on a display card)
+        ExpertPlan plan;
+        plan.vram_budget = freeb > reserve ? freeb - reserve : 0;
+        if (o.vram_budget_gb >= 0.0) plan.vram_budget = static_cast<uint64_t>(o.vram_budget_gb * 1073741824.0);
+        plan.vram_frac = o.expert_frac;
+        std::string how = "expert id order";
+        if (o.expert_order != "id" && !expert_hot_order(f, plan.order, how)) { std::fprintf(stderr, "expert order: %s\n", how.c_str()); return 1; }
+        if (!model.load_experts(f, plan, err)) { std::fprintf(stderr, "load experts: %s\n", err.c_str()); return 1; }
+        std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB\n", model.experts_vram, model.expert_vram_bytes / 1073741824.0,
+                    model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
+        if (!std::getenv("STRATA_Q4_NO_PACK") && model.experts_host == 0 && !model.build_packed_s8(reserve, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
+        std::printf("%s, packed S8 copies %.2f GiB%s\n", model.report().c_str(), model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
+    }
 
     const int V = model.cfg.V;
-    if (!o.ids_csv.empty()) {
-        std::vector<int> ids = parse_ids(o.ids_csv), out;
-        std::vector<float> lg;
-        const auto t0 = std::chrono::steady_clock::now();
-        size_t done = 0;
-        while (done < ids.size()) {
-            const int n = static_cast<int>(std::min<size_t>(o.max_tokens, ids.size() - done));
-            const bool last = done + n == ids.size();
-            if (!eng.forward(ids.data() + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
-            done += n;
+    if (o.serve) {
+        ServeCfg sc;
+        sc.max_ctx = o.max_ctx;
+        sc.chunk = o.max_tokens;
+        sc.layers = model.cfg.n_layers;
+        sc.vocab = V;
+        sc.vram_ranks = model.experts_vram / std::max(1, model.cfg.n_layers);   // per layer on average (Mode A: all 256)
+        sc.host_ranks = model.experts_host / std::max(1, model.cfg.n_layers);
+        sc.tier = model.experts_host ? "B" : "A";
+        {   // expected expert bytes the kernels read from pinned host memory per decoded token: top_k experts x layers x (host share) x mean slab
+            const double share = model.expert_bytes ? static_cast<double>(model.expert_host_bytes) / static_cast<double>(model.expert_bytes) : 0.0;
+            const double mean_slab = model.expert_bytes ? static_cast<double>(model.expert_bytes) / (static_cast<double>(model.cfg.n_layers) * model.cfg.n_exp) : 0.0;
+            sc.h2d_mb_per_tok = share * model.cfg.top_k * model.cfg.n_layers * mean_slab / 1048576.0;
+            char xb[160];
+            std::snprintf(xb, sizeof xb, " vram_experts=%d host_experts=%d embed_host=%d", model.experts_vram, model.experts_host, model.h_embed ? 1 : 0);
+            sc.extra_info = xb;
         }
-        const double pf = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        std::printf("prefill %zu tokens: %.2f s\n", ids.size(), pf);
-        if (eo.profile) eng.profile_report(true);
-        const auto t1 = std::chrono::steady_clock::now();
-        for (int g = 0; g < o.gen; ++g) {
-            const int tok = static_cast<int>(std::max_element(lg.begin(), lg.begin() + V) - lg.begin());
-            out.push_back(tok);
-            if (!eng.forward(&tok, 1, 1, &lg, err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+        if (!o.eos_csv.empty()) sc.eos = parse_ids(o.eos_csv);
+        sc.model_base = o.model;
+        const size_t sl = sc.model_base.find_last_of("/\\");
+        if (sl != std::string::npos) sc.model_base = sc.model_base.substr(sl + 1);
+        for (char& ch : sc.model_base) if (ch == ' ') ch = '_';
+        return q4_serve(eng, sc);
+    }
+    Q4Mtp mtp;
+    const bool use_mtp = !o.mtp.empty() && !o.serve;   // serve mode: the speculative cycle is not wired into the protocol yet (spec=off in INFO)
+    if (use_mtp) {
+        Q4File mf;
+        if (!mf.open(o.mtp, err)) { std::fprintf(stderr, "MTP open: %s\n", err.c_str()); return 1; }
+        if (!mtp.load(mf, o.device, err)) { std::fprintf(stderr, "MTP load: %s\n", err.c_str()); return 1; }
+        if (!mtp.init(model, eo, eng.stream(), err)) { std::fprintf(stderr, "MTP init: %s\n", err.c_str()); return 1; }
+        mtp.profile = eo.profile;
+        std::printf("%s\n", mtp.report().c_str());
+    }
+    if (!o.ids_csv.empty() || !o.prompts.empty()) {
+        std::vector<std::vector<int>> plist;
+        if (!o.ids_csv.empty()) plist.push_back(parse_ids(o.ids_csv));
+        if (!o.prompts.empty()) {
+            std::ifstream pf(o.prompts);
+            if (!pf) { std::fprintf(stderr, "cannot read %s\n", o.prompts.c_str()); return 1; }
+            std::string line;
+            while (std::getline(pf, line)) {
+                std::vector<int> v = parse_ids(line);
+                if (!v.empty()) plist.push_back(std::move(v));
+            }
         }
-        const double dg = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
-        std::printf("ids:");
-        for (int t : out) std::printf(" %d", t);
-        std::printf("\n");
-        if (o.gen) std::printf("decode %d tokens: %.2f s (%.2f tok/s)\n", o.gen, dg, o.gen / std::max(1e-9, dg));
-        if (eo.profile) std::printf("decode profile:\n%s", eng.profile_report(true).c_str());
-        return 0;
+        int n_same = 0, n_run = 0;
+        double sum_plain_ms = 0, sum_spec_ms = 0;
+        long plain_toks = 0, spec_toks = 0;
+        SpecStats tot;
+        tot.K = o.spec;
+        for (size_t pi = 0; pi < plist.size(); ++pi) {
+            const std::vector<int>& ids = plist[pi];
+            std::vector<int> out, sout;
+            // plain greedy (device argmax, CUDA-graph decode)
+            eng.reset();
+            auto t0 = std::chrono::steady_clock::now();
+            int cur = -1;
+            size_t done = 0;
+            while (done < ids.size()) {
+                const int n = static_cast<int>(std::min<size_t>(o.max_tokens, ids.size() - done));
+                const bool last = done + n == ids.size();
+                if (!last) eng.hint_next(ids.data() + done + n, static_cast<int>(std::min<size_t>(o.max_tokens, ids.size() - done - n)));
+                if (!eng.forward(ids.data() + done, n, last ? 1 : 0, nullptr, err, last ? &cur : nullptr)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+                done += n;
+            }
+            const double pf = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (eo.profile) eng.profile_report(true);
+            auto t1 = std::chrono::steady_clock::now();
+            for (int g = 0; g < o.gen; ++g) {
+                out.push_back(cur);
+                int nxt = -1;   // not &cur: forward() reads ids[] after it has written argmax_out
+                if (g + 1 < o.gen && !eng.forward(&cur, 1, 1, nullptr, err, &nxt)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+                cur = nxt;
+            }
+            const double dg = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+            std::printf("prompt %zu (%zu tokens): prefill %.2f s; plain decode %d tokens %.2f s (%.2f tok/s)\n", pi, ids.size(), pf, o.gen, dg, (o.gen - 1) / std::max(1e-9, dg));
+            if (plist.size() == 1 && !use_mtp) {
+                std::printf("ids:");
+                for (int t : out) std::printf(" %d", t);
+                std::printf("\n");
+                if (eo.profile) std::printf("decode profile:\n%s", eng.profile_report(true).c_str());
+            }
+            if (!use_mtp) continue;
+            SpecStats st;
+            if (eo.profile) eng.profile_report(true);
+            auto t2 = std::chrono::steady_clock::now();
+            if (!spec_generate_greedy(eng, mtp, ids.data(), static_cast<int>(ids.size()), o.gen, o.spec, sout, st, err)) { std::fprintf(stderr, "spec: %s\n", err.c_str()); return 1; }
+            const double sp = std::chrono::duration<double>(std::chrono::steady_clock::now() - t2).count() - st.total_ms / 1000.0;
+            size_t first_diff = 0;
+            while (first_diff < out.size() && first_diff < sout.size() && out[first_diff] == sout[first_diff]) ++first_diff;
+            if (eo.profile) std::printf("MTP profile:\n%s", mtp.profile_report(true).c_str());
+            if (eo.profile) std::printf("spec profile (prefill chunks + verify windows):\n%s", eng.profile_report(true).c_str());
+            const bool same = out == sout;
+            std::printf("  spec K=%d: %ld tokens, %ld rounds (%.2f tok/round), decode %.2f s (%.2f tok/s; verify %.1f ms/round, mtp %.1f ms/round), prefill+mtp %.2f s -> %s",
+                        o.spec, st.emitted, st.rounds, st.rounds ? (st.emitted - 1.0) / st.rounds : 0.0, st.total_ms / 1000.0, (st.emitted - 1) / std::max(1e-9, st.total_ms / 1000.0),
+                        st.rounds ? st.verify_ms / st.rounds : 0.0, st.rounds ? st.mtp_ms / st.rounds : 0.0, sp, same ? "IDENTICAL" : "DIFFERENT");
+            if (!same) std::printf(" (first difference at token %zu: plain %d, spec %d)", first_diff, first_diff < out.size() ? out[first_diff] : -1, first_diff < sout.size() ? sout[first_diff] : -1);
+            std::printf("\n  acceptance per step:");
+            for (int j = 0; j < o.spec; ++j) std::printf(" step%d %.3f (%ld/%ld)", j + 1, st.tried[j] ? double(st.accepted[j]) / st.tried[j] : 0.0, st.accepted[j], st.tried[j]);
+            std::printf("\n");
+            if (plist.size() == 1) {
+                std::printf("ids:");
+                for (int t : sout) std::printf(" %d", t);
+                std::printf("\n");
+            }
+            ++n_run;
+            n_same += same;
+            sum_plain_ms += dg * 1000.0;
+            plain_toks += o.gen - 1;
+            sum_spec_ms += st.total_ms;
+            spec_toks += st.emitted - 1;
+            for (int j = 0; j < 4; ++j) { tot.accepted[j] += st.accepted[j]; tot.tried[j] += st.tried[j]; }
+            tot.rounds += st.rounds;
+            tot.emitted += st.emitted - 1;
+            std::fflush(stdout);
+        }
+        if (use_mtp) {
+            std::printf("SUMMARY: %d / %d prompts identical; plain %.2f tok/s, spec K=%d %.2f tok/s (x%.2f); %.2f tokens/round; acceptance per step:", n_same, n_run, plain_toks / std::max(1e-9, sum_plain_ms / 1000.0),
+                        o.spec, spec_toks / std::max(1e-9, sum_spec_ms / 1000.0), (spec_toks / std::max(1e-9, sum_spec_ms)) / (plain_toks / std::max(1e-9, sum_plain_ms)),
+                        tot.rounds ? double(tot.emitted) / tot.rounds : 0.0);
+            for (int j = 0; j < o.spec; ++j) std::printf(" step%d %.3f", j + 1, tot.tried[j] ? double(tot.accepted[j]) / tot.tried[j] : 0.0);
+            std::printf("\n");
+        }
+        return n_same == n_run ? 0 : 3;
     }
 
     if (!o.jobs.empty()) {
@@ -187,6 +388,7 @@ int main(int argc, char** argv) {
             const int P = static_cast<int>(ids.size());
             if (co + rows > P - 1 || rows > eo.max_tokens) { std::fprintf(stderr, "job %s: bad cont_offset / rows\n", id.c_str()); return 1; }
             const auto t0 = std::chrono::steady_clock::now();
+            double fwd_ms = 0;   // engine time of the prefill chunks (without the host top-k of the logits)
             eng.reset();
             const int K = std::min(o.top, V);
             std::vector<int32_t> top_ids(static_cast<size_t>(rows) * K);
@@ -201,7 +403,9 @@ int main(int argc, char** argv) {
                 const int lo_p = std::max(a, co), hi_p = std::min(b, co + rows);
                 const int nl = hi_p > lo_p ? hi_p - lo_p : 0;
                 if (nl && hi_p != b) { std::fprintf(stderr, "job %s: internal chunking error\n", id.c_str()); return 1; }
+                if (b < P - 1) eng.hint_next(ids.data() + b, std::min(o.max_tokens, P - 1 - b));
                 if (!eng.forward(ids.data() + a, n, nl, nl ? &lg : nullptr, err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+                fwd_ms += eng.last_forward_ms;
                 for (int r = 0; r < nl; ++r) {
                     const int row = lo_p - co + r;
                     const float* l = lg.data() + static_cast<size_t>(r) * V;
@@ -227,7 +431,8 @@ int main(int argc, char** argv) {
                 g << "{\"nan\": " << (nan ? "true" : "false") << "}\n";
             }
             const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            std::printf("job %s: %d tokens, %.1f s%s\n", id.c_str(), P, s, nan ? " NAN" : "");
+            std::printf("job %s: %d tokens, %.1f s (%.0f tok/s), engine %.2f s (%.0f tok/s)%s\n", id.c_str(), P, s, P / std::max(1e-9, s), fwd_ms * 1e-3, P / std::max(1e-9, fwd_ms * 1e-3), nan ? " NAN" : "");
+            if (eo.profile) std::printf("profile (ms per forward call, %d-token chunks):\n%s", eo.max_tokens, eng.profile_report(true).c_str());
             std::fflush(stdout);
             ++n_jobs;
         }
