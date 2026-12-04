@@ -128,6 +128,9 @@ def main():
             e.send("BGEN 0 4 1,2,3")   # slot 0 is busy: refused
             while True:
                 l = e.line()
+                if l.startswith("BCOK "):
+                    cok[0] += 1
+                    continue
                 take(l)
                 if l.startswith("ERR"):
                     print("GATE-Q4-BATCH busy-slot", "PASS" if "no such free slot" in l else "FAIL", l)
