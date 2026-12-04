@@ -122,13 +122,23 @@ export const qwen4LoopArgs = (args, path, model, backend = undefined) => path ? 
 /** A run config with the Loop choice written: on = the key and the loop flags in "args" (the three with a value also in "user_args", so a later setup run or Load keeps them; never --loop-direct-t1), off = none of them. */
 export function qwen4WithLoop(config, choice, path, ready = qwen4LoopReadyFor(config)) {
   const on = choice === 'on' && ready && !!path;
-  let user = setUserFlag(captureUserArgs(config), QWEN4_LOOP_FLAGS.file, on ? path : null);
+  let user = captureUserArgs(config);
+  for (const flag of [QWEN4_STRATA_LOOP_FLAGS.passes, QWEN4_STRATA_LOOP_FLAGS.file, QWEN4_LOOP_FLAGS.direct]) user = setUserFlag(user, flag, null);      // the engine's own spelling (--loop N --loop-file F) and the server's flag are never the app's: Off, or On in the app's spelling, leaves none of them in "user_args"
+  user = setUserFlag(user, QWEN4_LOOP_FLAGS.file, on ? path : null);
   user = setUserFlag(user, QWEN4_LOOP_FLAGS.steps, on ? QWEN4_LOOP_STEPS : null);
   const strata = qwen4StandaloneHost(qwen4ModelArg(config) ?? config?.model_name, config?.backend);      // the standalone strata-q4-lite (cuda / hip) takes the two flags only; a Mac tier runs `strata` with the coda: the engine picks the coda, the server sends loop_passes=1 for thinking off itself
   user = setUserFlag(user, QWEN4_LOOP_FLAGS.coda, on && !strata ? qwen4LoopCoda(qwen4ModelArg(config)) : null);
   const next = { ...config, args: withoutQwen4Loop(config.args) };      // never --loop-direct-t1: no engine takes it (the server bypasses the Loop for Effort Off itself)
   if (on) { next[QWEN4_LOOP_KEY] = String(path); next[QWEN4_LOOP_DIRECT_KEY] = true; } else { delete next[QWEN4_LOOP_KEY]; delete next[QWEN4_LOOP_DIRECT_KEY]; }      // the server's own option as a config key (thinking off: loop_passes=1)
   return stampedUserArgs(next, user);
+}
+const QWEN4_ALL_LOOP_FLAGS = Object.freeze([QWEN4_LOOP_FLAGS.file, QWEN4_LOOP_FLAGS.steps, QWEN4_LOOP_FLAGS.coda, QWEN4_LOOP_FLAGS.direct, QWEN4_STRATA_LOOP_FLAGS.passes, QWEN4_STRATA_LOOP_FLAGS.file]);
+/** Does the run config carry a Loop flag, in "args" or in "user_args", in either spelling? */
+export const qwen4HasLoopFlags = config => [config?.args, config?.user_args].some(list => Array.isArray(list) && list.some(a => QWEN4_ALL_LOOP_FLAGS.includes(String(a))));
+/** Off is Off: a Qwen4 config whose Loop key is absent (Loop Off) and that still carries Loop flags (an older On, a setup run that put the app's own copy back, a hand edit) is written Off again: no key, no flag
+ *  of either spelling in "args" or "user_args". A config with Loop on, or with no Loop flag, comes back unchanged (same object). */
+export function qwen4WithoutStaleLoop(config) {
+  return qwen4LoopChoice(config) === 'off' && qwen4HasLoopFlags(config) ? qwen4WithLoop(config, 'off', null) : config;
 }
 /** The Loop file a start can use: the path the run config names, else the file beside the model (when it is there), else null. */
 export function qwen4LoopPath(config, baseDir) {
