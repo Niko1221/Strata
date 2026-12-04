@@ -11356,7 +11356,7 @@ def qwen4_gguf_bytes(role: str, build: str | None = None) -> int:
 
 
 def qwen4_gguf_download_gb(vision: bool = True, mtp: bool = True, loop: bool = False, build: str | None = None) -> float:
-    n = qwen4_gguf_bytes("shard1", build) + qwen4_gguf_bytes("shard2", build) + (qwen4_gguf_bytes("mmproj", build) if vision else 0) + (qwen4_gguf_bytes("mtp", build) if mtp else 0) + (qwen4_fit.LOOP_BYTES if loop else 0)
+    n = qwen4_gguf_bytes("shard1", build) + qwen4_gguf_bytes("shard2", build) + (qwen4_gguf_bytes("mmproj", build) if vision else 0) + (qwen4_fit.GGUF_MTP_DOWNLOAD_BYTES if mtp else 0) + (qwen4_fit.LOOP_BYTES if loop else 0)
     return n / 1e9
 
 

@@ -1063,7 +1063,9 @@ class MtpChain(unittest.TestCase):
         self.assertNotIn(qwen4_family.GGUF_FILES["mtp"][0], setup.qwen4_gguf_advise(24.0, 64.0)["files"])
         self.assertIn(qwen4_family.GGUF_FILES["mtp"][0], qwen4_family.gguf_files_of(True, mtp=True))      # the optional role is still defined
         with_mtp, without = setup.qwen4_gguf_download_gb(True, True), setup.qwen4_gguf_download_gb(True, False)
-        self.assertAlmostEqual(with_mtp - without, qwen4_fit.GGUF_MTP_BYTES / 1e9, places=3)               # +0.97 GB, not +2.0 GB
+        self.assertAlmostEqual(with_mtp - without, qwen4_fit.GGUF_MTP_DOWNLOAD_BYTES / 1e9, places=3)      # the download is what the install FETCHES (the 1.717 GB of BF16 tensors REL measured), not the 0.92 GB runtime built from them and not the 1.95 GB Unsloth sidecar
+        self.assertEqual(qwen4_fit.GGUF_MTP_DOWNLOAD_BYTES, 1_717_000_000)
+        self.assertEqual(qwen4_fit.GGUF_MTP_FETCH_BYTES, qwen4_fit.GGUF_MTP_DOWNLOAD_BYTES)
 
 
 class GgufRamAndSlots(unittest.TestCase):

@@ -35,7 +35,10 @@ GGUF_PLE_BYTES = 11_520_258_240            # shard 2: the per_layer_token_embd (
 GGUF_PLE_BYTES_BY_KIND = {"IQ4_NL": GGUF_PLE_BYTES, "Q5_1": 15_360_344_256, "Q8_0": 21_760_487_616}      # the PLE table of each type (qwen4_family.GGUF_PLE_SHARDS pins the same numbers)
 GGUF_MMPROJ_BYTES = 902_822_144            # mmproj-BF16.gguf, the real size
 GGUF_MTP_BYTES = 923 * 2 ** 20            # the BF16-route drafter runtime (#7779, built at install): 923 MiB on the card (the Unsloth Q8_0 sidecar's 1.95 GB is no longer used)
-GGUF_MTP_FETCH_BYTES = 5_200_000_000       # ESTIMATE: the BF16 `mtp.*` tensors of the Qwen repo that the install reads by range requests (the fused experts dominate); temporary, deleted once the runtime is built
+#: MEASURED (REL's real app-mode draft-layer build of 2026-12-04, C:\r0226rel2\sandbox\real-patched.log: "MTP draft layer: 1.72 / 1.72 GB", the tensor table "31 tensors, 1.717 GB, in 3 shards"): the BF16 `mtp.*` tensors the
+#: install reads by range requests from the public Qwen repo at the pinned revision.  They are temporary; the runtime built from them is GGUF_MTP_BYTES (experts.bin 855,638,016 + dense.bin 69,106,688 = 924,744,704 B, the "882 MiB" of the scratch folder).
+GGUF_MTP_DOWNLOAD_BYTES = 1_717_000_000      # what the install FETCHES for the draft layer of a UD GGUF build: the figure of the label and the plan
+GGUF_MTP_FETCH_BYTES = GGUF_MTP_DOWNLOAD_BYTES
 GGUF_VRAM_MIN_GIB = 22.0                   # ESTIMATE: same floor as Balanced (a 24 GB card holds the trunk)
 
 # ---- THE table of the build rule: the video memory a card needs for each build (GiB, as the driver reports it: a 24 GB card shows about 23.99, a 32 GB card about 31.8) ----
@@ -543,6 +546,25 @@ def mtp_auto_off_card(card_name) -> str | None:
         if str(word).lower() in low:
             return str(why)
     return None
+
+
+def strata_install_names(build: str, *, backend: str | None = None, vram_gib: float | None = None, ram_gib: float = 0.0, unified: bool = False, ctx: int | None = None, ple: str | None = None,
+                         vision: bool = True, mtp_mode: str = "auto", loop: bool = False, card_name: str | None = None) -> list[str]:
+    """The files setup.install_qwen4 fetches for a .strata build on this PC, in download order: the build, the PLE table the rule picks (Q8 where the RAM holds it, the person's own --ple over the rule), then the Vision shard,
+    the MTP sidecar and the Loop file only where the engine takes them and the choice wants them.  The ONE list the plan, the catalog label and the download figure read; tools/test_qwen4_download_label.py runs
+    the real install over every tier to prove it is what setup fetches."""
+    from strata_control import qwen4_family as F
+    mtp = str(mtp_mode or "auto").lower() != "off"
+    if str(mtp_mode or "auto").lower() == "auto" and not mtp_auto_on(None if unified else vram_gib, unified, build, card_name):       # MTP Auto: off on a small card (setup does the same)
+        mtp = False
+    if build in F.BUILDS and (vision or mtp) and not (F.vision_ready(build, backend) and F.mtp_ready(build, backend)):
+        if not F.vision_ready(build, backend):
+            vision = False
+        if not F.mtp_ready(build, backend):
+            mtp = False
+    loop = bool(loop) and F.loop_ready(build, backend)
+    chosen = (str(ple).upper() if ple else None) or advise(None if unified else vram_gib, float(ram_gib or 0.0), unified=unified, ctx=ctx, build=build, ple=None, vision=vision, mtp=mtp, loop=loop, backend=backend)["ple"]
+    return F.files_of(build, vision=bool(vision), mtp=mtp, ple=chosen, loop=loop)
 
 
 def mtp_auto_on(vram_gib: float | None, unified: bool = False, build: str | None = None, card_name: str | None = None) -> bool:
