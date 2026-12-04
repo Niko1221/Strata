@@ -1249,6 +1249,21 @@ class DiskUsageTest(unittest.TestCase):
         desc = s.describe_config(s.configs()[0])
         self.assertEqual([m for m in desc["missing_files"] if m.endswith(".gguf")], [])
 
+    def test_the_shared_ple_shard_of_an_iq_quant_does_not_need_the_other_quants_first_part(self):
+        # Qwen4-35B-A3B UD-IQ4_XS / UD-IQ3_XXS: setup keeps Unsloth's shared PLE table under its Q4_K_XL name (...-UD-Q4_K_XL-00002-of-00002.gguf) and names it
+        # as --ple-gguf; the config's "ready" looked for ...-UD-Q4_K_XL-00001-of-00002.gguf, which only the Q4_K_XL quant has: the app could not load the model
+        trunk = self.blob(self.own / "trunk40-UD-IQ4_XS.gguf", 10)
+        ple = self.blob(self.own / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", 10)
+        self.write_config("qwen4-iq4xs", ["--native", trunk, "--native-dense-gguf", trunk, "--ple-gguf", ple])
+        s = M.Strata(self.root)
+        desc = s.describe_config(s.configs()[0])
+        self.assertEqual(desc["missing_files"], [])
+        self.assertEqual(desc["parts_missing"], 0)
+        self.assertTrue(desc["ready"])
+        os.remove(ple)                                    # a PLE table that is really gone is still missing
+        desc = s.describe_config(s.configs()[0])
+        self.assertFalse(desc["ready"])
+
     def test_the_engine_component_is_missing_only_when_it_is_not_installed(self):
         # every install writes "exe": "component:strata-engine"; it is not a path, so it was always counted missing and the app listed
         # "the engine program" beside any file that really was missing (0.2.15 release test)
