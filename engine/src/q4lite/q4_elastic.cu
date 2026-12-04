@@ -95,6 +95,7 @@ ElasticExperts::~ElasticExperts() { release(); delete p_; }
 
 void ElasticExperts::release() {
     if (!p_) return;
+    if (p_->n_ssd && p_->st_calls && !p_->quiet) std::printf("%s\n", report().c_str());   // what the SSD tier did over the run
     cudaDeviceSynchronize();
     p_->range.release();
     if (p_->arena) { cudaFreeHost(p_->arena); p_->arena = nullptr; }
