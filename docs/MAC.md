@@ -191,7 +191,9 @@ solved; 165K tokens against 177K (-7%), decode time about the same (-2%). With a
 stock 26/30, collapse + 0.25 27/30 (it solves I-10 and I-13 that stock misses, stock solves I-11 that it does not), and on those
 hard problems it thinks longer (143K against 114K tokens on the six). At this sample size the two are not distinguishable.
 Held out (the 0.25 was chosen on AIME 2025), AIME 2024, 12000-token cap: stock 23/30 in 3053 s, collapse + 0.25 22/30 in 3228 s.
-Over the 60 problems the setting wins 3 that stock loses and loses 2 that stock wins: no measurable gain in accuracy or speed. On the 12 not-first-3 problems:
+Over the 60 problems the setting wins 3 that stock loses and loses 2 that stock wins: no measurable gain in accuracy or speed. A per-group search (each of seven LoRA / gate groups off or doubled,
+on 10 AIME 2024 problems) found output projections at 2x saving 39% of the tokens there; on all 30 AIME 2025 (not searched)
+it scored 21/30 against stock's 22/30. No setting of this checkpoint has beaten stock on problems it was not tuned on. On the 12 not-first-3 problems:
 stock 42.3K tokens in 698 s of decode, collapse 46.2K in 773 s, T=2 37.1K in 793 s. Fewer tokens on most problems did not pay for the
 lost answers or, for T=2, the slower decode. On a streamed Mac the prompt runs on the prompt GEMMs with the
 extra passes (2712 tokens: 172.6 tok/s, stock 207.8, decode windows 53.0); a resident Mac's prompt chain has no extra passes, so
