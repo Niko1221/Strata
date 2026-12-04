@@ -107,11 +107,31 @@ template <int T> struct HcUp {
     float gs[T][HC][H_UPC];
 };
 
-template <int T, int RPG, int H_DT>
-__device__ __forceinline__ void hc_down(const HcArgs& a, int vb, float (&xs)[T][H_SL], int8_t (&xq)[T][H_SL],
-                                       float (&xd)[T][H_SL / 32], float (&red)[T][H_DT / 32]) {
-    constexpr int H_RG = (H_ROWS + RPG - 1) / RPG;
+// ONE: one grid barrier instead of two: after it every block makes the whole of lo itself (the same sums in the same
+// order, so the same bits) from the slices' partials in L2, and block 0 the inject rows; ~T * 77 KB of L2 reads a block,
+// so for small windows only
+// WALK: the grid is short of H_BLOCKS and each block takes the shares vb = blockIdx.x + k * gridDim.x in turn; else
+// vb = blockIdx.x alone, without the loops (the walk costs a register over the 79 of 80 SMs' form, and a stack slot at
+// T = 15)
+template <int T, bool ONE, bool WALK>
+__global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
+    static_assert(sizeof(HcUp<T>) <= sizeof(float) * T * H_SL && LR % 16 == 0, "the up part's arrays inside xs, aligned");
+    __shared__ __align__(16) float xs[T][H_SL];
+    __shared__ __align__(16) int8_t xq[T][H_SL];
+    __shared__ float xd[T][H_SL / 32];
+    __shared__ float red[T][H_DT / 32];
+    HcUp<T>& up = *reinterpret_cast<HcUp<T>*>(&xs[0][0]);
+    auto& lq = up.lq;
+    auto& ld = up.ld;
+    auto& rs = up.rs;
+    auto& ms = up.ms;
+    auto& gs = up.gs;
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+    const unsigned grid = WALK ? gridDim.x : (unsigned) H_BLOCKS;
+    // ---------------- down, for each of the block's shares vb
+    int vb = blockIdx.x;
+    do {
+    if (vb != blockIdx.x) __syncthreads();   // the last share's dots are done with xs / xq / xd
     const int s = vb / H_RG, grp = vb % H_RG;
     const int col0 = s * H_SL, c = col0 / N, i0 = col0 - c * N;
     // thread t < H_SL takes column t of every row, the rows' loads side by side (a row at a time, each cost a memory
@@ -147,9 +167,9 @@ __device__ __forceinline__ void hc_down(const HcArgs& a, int vb, float (&xs)[T][
     __syncthreads();
     {
         constexpr int NQ = H_SL / 8 / H_TPRD;
-        const int j = t % H_TPRD, row = grp * RPG + t / H_TPRD;
+        const int j = t % H_TPRD, row = grp * H_RPG + t / H_TPRD;
         const int nrows = a.w_inj ? H_ROWS : LR;
-        const bool live = t / H_TPRD < RPG && row < nrows;
+        const bool live = t / H_TPRD < H_RPG && row < nrows;
         const int rr = live ? row : 0;
         // the thread's weights to registers, then one pass per row t (rolled: unrolled over T the kernel is tens of KB
         // of code, fetched cold at every launch)
@@ -196,110 +216,6 @@ __device__ __forceinline__ void hc_down(const HcArgs& a, int vb, float (&xs)[T][
             }
         }
     }
-}
-
-// Each warp reduces one token's lo quantization block or injection rows.
-template <int T, int H_DT>
-__device__ __forceinline__ void hc_reduce(const HcArgs& a, unsigned grid) {
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    constexpr int ITEMS = T * (LR / 32) + T;
-    for (int it = blockIdx.x * (H_DT / 32) + warp; it < ITEMS; it += grid * (H_DT / 32)) {
-        const bool inj_item = it >= T * (LR / 32);
-        const int k = inj_item ? it - T * (LR / 32) : it / (LR / 32);
-        // every lane runs the same path (q8_block shuffles across the warp); only an inject item's first HC lanes
-        // have a row
-        const bool active = !inj_item || (a.w_inj && lane < HC);
-        const int r = !active ? 0 : inj_item ? LR + lane : (it % (LR / 32)) * 32 + lane;
-        float pv[H_NS];
-#pragma unroll
-        for (int q = 0; q < H_NS; ++q) pv[q] = __ldcg(a.part + ((size_t) q * T + k) * H_ROWS + r);
-        float sum = 0.f;
-#pragma unroll
-        for (int cc = 0; cc < HC; ++cc) {
-            float p = 0.f;
-#pragma unroll
-            for (int ss = 0; ss < H_SPS; ++ss) p += pv[cc * H_SPS + ss];
-            sum = fmaf(rs_of(a, k, cc), p, sum);
-        }
-        if (inj_item) {
-            if (active) a.inject[k * HC + lane] = sum;
-        } else q8_block(silu_(sum / (float) HC), a.loq + k * LR + (r & ~31), a.lod + k * (LR / 32) + r / 32);
-    }
-}
-
-template <int T, int H_DT>
-__device__ __forceinline__ void hc_load_lo(const HcArgs& a, HcUp<T>& up) {
-    const int t = threadIdx.x;
-    if (t < T * HC) up.rs[t / HC][t % HC] = rs_of(a, t / HC, t % HC);
-    for (int e = t; e < T * LR / 4; e += H_DT) reinterpret_cast<int*>(&up.lq[0][0])[e] = __ldcg(reinterpret_cast<const int*>(a.loq) + e);
-    for (int e = t; e < T * (LR / 32); e += H_DT) up.ld[e / (LR / 32)][e % (LR / 32)] = __ldcg(a.lod + e);
-    __syncthreads();
-}
-
-template <int T, int H_DT>
-__device__ __forceinline__ void hc_finish(const HcArgs& a, HcUp<T>& up, int b) {
-    auto& rs = up.rs;
-    auto& ms = up.ms;
-    auto& gs = up.gs;
-    const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
-    __syncthreads();
-    // item (k, c, col): this block's 32 columns of stream c, row k, coalesced along the columns
-    for (int e = t; e < T * HC * H_UPC; e += H_DT) {
-        const int col = e % H_UPC, cc = (e / H_UPC) % HC, k = e / (H_UPC * HC), dc = b * H_UPC + col;
-        const float rv = rprime(a, k, cc, dc);
-        if (a.bo) a.R[(size_t) k * D + cc * N + dc] = rv;
-        gs[k][cc][col] = sigm(gs[k][cc][col]) * (rv * a.w_norm[cc * N + dc] * rs[k][cc]);
-    }
-    __syncthreads();
-    for (int e = t; e < T * H_UPC; e += H_DT) {
-        const int col = e % H_UPC, k = e / H_UPC;
-        const float sum = (gs[k][0][col] + gs[k][1][col] + gs[k][2][col] + gs[k][3][col]) / (float) HC;
-        a.mixed[(size_t) k * N + b * H_UPC + col] = sum;
-        ms[k][col] = sum;
-    }
-    if (!a.q8) return;
-    __syncthreads();
-    static_assert(H_UPC == 32, "one q8_1 block per token per up block");
-    if (warp < T) {
-        const float xi = ms[warp][lane];
-        const float amax = wmax(fabsf(xi)), sm = wsum(xi);
-        const float dq = amax / 127.0f;
-        block_q8_1& yq = a.q8[(size_t) warp * (N / 32) + b];
-        const int8_t qv = amax == 0.0f ? 0 : (int8_t) roundf(xi / dq);
-        yq.qs[lane] = qv;
-        if (lane == 0) yq.ds = make_half2(__float2half(dq), __float2half(sm));
-        if (a.tq) {
-            a.tq[(size_t) warp * N + b * 32 + lane] = qv;
-            if (lane == 0) a.td[(size_t) warp * (N / 32) + b] = __half2float(__float2half(dq));
-        }
-    }
-}
-
-// ONE: one grid barrier instead of two: after it every block makes the whole of lo itself (the same sums in the same
-// order, so the same bits) from the slices' partials in L2, and block 0 the inject rows; ~T * 77 KB of L2 reads a block,
-// so for small windows only
-// WALK: the grid is short of H_BLOCKS and each block takes the shares vb = blockIdx.x + k * gridDim.x in turn; else
-// vb = blockIdx.x alone, without the loops (the walk costs a register over the 79 of 80 SMs' form, and a stack slot at
-// T = 15)
-template <int T, bool ONE, bool WALK>
-__global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
-    static_assert(sizeof(HcUp<T>) <= sizeof(float) * T * H_SL && LR % 16 == 0, "the up part's arrays inside xs, aligned");
-    __shared__ __align__(16) float xs[T][H_SL];
-    __shared__ __align__(16) int8_t xq[T][H_SL];
-    __shared__ float xd[T][H_SL / 32];
-    __shared__ float red[T][H_DT / 32];
-    HcUp<T>& up = *reinterpret_cast<HcUp<T>*>(&xs[0][0]);
-    auto& lq = up.lq;
-    auto& ld = up.ld;
-    auto& rs = up.rs;
-    auto& gs = up.gs;
-    const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
-    const unsigned grid = WALK ? gridDim.x : (unsigned) H_BLOCKS;
-    // ---------------- down, for each of the block's shares vb
-    int vb = blockIdx.x;
-    do {
-    if (vb != blockIdx.x) __syncthreads();   // the last share's dots are done with xs / xq / xd
-    hc_down<T, H_RPG, H_DT>(a, vb, xs, xq, xd, red);
     } while (WALK && (vb += grid) < H_BLOCKS);
     // the up weights of share vb's 32 columns: lane uj < H_UB of column udd takes block uj of each stream's row. The
     // block's first share's are in flight through the reduction (nothing reads them before the barrier, so nothing
@@ -358,9 +274,38 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
         }
         __syncthreads();
     } else {
-    hc_reduce<T, H_DT>(a, grid);
+    // ---------------- reduce: item (token k, lo block b) per warp, then each token's inject rows
+    {
+        constexpr int ITEMS = T * (LR / 32) + T;
+        for (int it = blockIdx.x * (H_DT / 32) + warp; it < ITEMS; it += grid * (H_DT / 32)) {
+            const bool inj_item = it >= T * (LR / 32);
+            const int k = inj_item ? it - T * (LR / 32) : it / (LR / 32);
+            // every lane runs the same path (q8_block shuffles across the warp); only an inject item's first HC lanes
+            // have a row
+            const bool active = !inj_item || (a.w_inj && lane < HC);
+            const int r = !active ? 0 : inj_item ? LR + lane : (it % (LR / 32)) * 32 + lane;
+            float pv[H_NS];
+#pragma unroll
+            for (int q = 0; q < H_NS; ++q) pv[q] = __ldcg(a.part + ((size_t) q * T + k) * H_ROWS + r);
+            float sum = 0.f;
+#pragma unroll
+            for (int cc = 0; cc < HC; ++cc) {
+                float p = 0.f;
+#pragma unroll
+                for (int ss = 0; ss < H_SPS; ++ss) p += pv[cc * H_SPS + ss];
+                sum = fmaf(rs_of(a, k, cc), p, sum);
+            }
+            if (inj_item) {
+                if (active) a.inject[k * HC + lane] = sum;
+            } else q8_block(silu_(sum / (float) HC), a.loq + k * LR + (r & ~31), a.lod + k * (LR / 32) + r / 32);
+        }
+    }
     grid_sync(a.bar, a.err, grid);
-    hc_load_lo<T, H_DT>(a, up);
+    // ---------------- up
+    if (t < T * HC) rs[t / HC][t % HC] = rs_of(a, t / HC, t % HC);
+    for (int e = t; e < T * LR / 4; e += H_DT) reinterpret_cast<int*>(&lq[0][0])[e] = __ldcg(reinterpret_cast<const int*>(a.loq) + e);
+    for (int e = t; e < T * (LR / 32); e += H_DT) ld[e / (LR / 32)][e % (LR / 32)] = __ldcg(a.lod + e);
+    __syncthreads();
     }
     // ---------------- up, share vb = 32 columns b
     vb = blockIdx.x;
@@ -399,71 +344,40 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
             if (t < H_UPC * H_TPRU && uj == 0) gs[k][cc][udd] = acc[cc];   // the sigmoid below, once per element on
         }                                                                      // every lane (here a warp issued it for 2)
     }
-    hc_finish<T, H_DT>(a, up, vb);
+    __syncthreads();
+    // item (k, c, col): this block's 32 columns of stream c, row k, coalesced along the columns
+    const int b = vb;
+    for (int e = t; e < T * HC * H_UPC; e += H_DT) {
+        const int col = e % H_UPC, cc = (e / H_UPC) % HC, k = e / (H_UPC * HC), dc = b * H_UPC + col;
+        const float rv = rprime(a, k, cc, dc);
+        if (a.bo) a.R[(size_t) k * D + cc * N + dc] = rv;
+        gs[k][cc][col] = sigm(gs[k][cc][col]) * (rv * a.w_norm[cc * N + dc] * rs[k][cc]);
+    }
+    __syncthreads();
+    for (int e = t; e < T * H_UPC; e += H_DT) {
+        const int col = e % H_UPC, k = e / H_UPC;
+        const float sum = (gs[k][0][col] + gs[k][1][col] + gs[k][2][col] + gs[k][3][col]) / (float) HC;
+        a.mixed[(size_t) k * N + b * H_UPC + col] = sum;
+        ms[k][col] = sum;
+    }
+    if (!a.q8) continue;
+    __syncthreads();
+    static_assert(H_UPC == 32, "one q8_1 block per token per up block");
+    if (warp < T) {
+        const float xi = ms[warp][lane];
+        const float amax = wmax(fabsf(xi)), sm = wsum(xi);
+        const float dq = amax / 127.0f;
+        block_q8_1& yq = a.q8[(size_t) warp * (N / 32) + b];
+        const int8_t qv = amax == 0.0f ? 0 : (int8_t) roundf(xi / dq);
+        yq.qs[lane] = qv;
+        if (lane == 0) yq.ds = make_half2(__float2half(dq), __float2half(sm));
+        if (a.tq) {
+            a.tq[(size_t) warp * N + b * 32 + lane] = qv;
+            if (lane == 0) a.td[(size_t) warp * (N / 32) + b] = __half2float(__float2half(dq));
+        }
+    }
     } while (WALK && (vb += grid) < H_BLOCKS);
 }
-
-#if FNX_KPART == 3 && FNX_SM75_COMPUTE && !FNX_27B
-constexpr int H_SM75_RPG = 64;
-constexpr int H_SM75_THREADS = H_SM75_RPG * H_TPRD;
-constexpr int H_REDUCE_THREADS = 256;
-
-template <int T>
-__global__ void __launch_bounds__(H_SM75_THREADS) k_hc_sm75_down(HcArgs a) {
-    __shared__ __align__(16) float xs[T][H_SL];
-    __shared__ __align__(16) int8_t xq[T][H_SL];
-    __shared__ float xd[T][H_SL / 32];
-    __shared__ float red[T][H_SM75_THREADS / 32];
-    hc_down<T, H_SM75_RPG, H_SM75_THREADS>(a, blockIdx.x, xs, xq, xd, red);
-}
-
-template <int T>
-__global__ void k_hc_sm75_reduce(HcArgs a) {
-    hc_reduce<T, H_REDUCE_THREADS>(a, gridDim.x);
-}
-
-template <int T>
-__global__ void __launch_bounds__(512) k_hc_sm75_up(HcArgs a) {
-    __shared__ __align__(16) HcUp<T> up;
-    hc_load_lo<T, 512>(a, up);
-    // A warp computes the gates for eight columns of one HC stream against up to five tokens.
-    static_assert(T <= 8 && H_UPC == 32 && HC == 4);
-    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int stream = warp / 4, group = lane / 4, k4 = lane % 4;
-    const int col = (warp % 4) * 8 + group;
-    const size_t row = (size_t) stream * N + blockIdx.x * H_UPC + col;
-    float gate0 = 0.f, gate1 = 0.f;
-#pragma unroll
-    for (int b = 0; b < H_UB; ++b) {
-        const unsigned* w = reinterpret_cast<const unsigned*>(a.w_up.q + row * LR + b * 32);
-        // Repeat the last token in unused fragment rows so all lanes execute the MMA.
-        const unsigned* x = reinterpret_cast<const unsigned*>(&up.lq[min(group, T - 1)][b * 32]);
-        int dot0 = 0, dot1 = 0;
-        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
-                     "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%4}, {%5}, {%0,%1};\n"
-                     : "+r"(dot0), "+r"(dot1)
-                     : "r"(__ldg(w + k4)), "r"(x[k4]), "r"(__ldg(w + 4 + k4)), "r"(x[4 + k4]));
-        const float scale = f16(__ldg(a.w_up.d + row * H_UB + b));
-        gate0 = fmaf(scale * up.ld[min(2 * k4, T - 1)][b], (float) dot0, gate0);
-        gate1 = fmaf(scale * up.ld[min(2 * k4 + 1, T - 1)][b], (float) dot1, gate1);
-    }
-    if (2 * k4 < T) up.gs[2 * k4][stream][col] = gate0;
-    if (2 * k4 + 1 < T) up.gs[2 * k4 + 1][stream][col] = gate1;
-    hc_finish<T, 512>(a, up, blockIdx.x);
-}
-
-template <int T>
-void hc_sm75_launch(const HcArgs& a, cudaStream_t st) {
-    constexpr int groups = (H_ROWS + H_SM75_RPG - 1) / H_SM75_RPG;
-    constexpr int items = T * (H_UB + 1), warps = H_REDUCE_THREADS / 32;
-    k_hc_sm75_down<T><<<H_NS * groups, H_SM75_THREADS, 0, st>>>(a);
-    ck_launch("HC SM75 down");
-    k_hc_sm75_reduce<T><<<(items + warps - 1) / warps, H_REDUCE_THREADS, 0, st>>>(a);
-    ck_launch("HC SM75 reduce");
-    k_hc_sm75_up<T><<<N / H_UPC, 512, 0, st>>>(a);
-    ck_launch("HC SM75 up");
-}
-#endif
 
 // one: k_hc's one-barrier form (built for windows of up to 8 rows); grid: the card's, from hc_prepare
 template <int T> void hc_launch(const HcArgs& a, cudaStream_t st, bool one, int grid) {

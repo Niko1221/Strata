@@ -1204,9 +1204,9 @@ int hc_prepare(float* scratch, int cap) {
     return hc_grid_[dev];
 }
 
-static void hc_read_impl(float* R, const float* bo, const float* inj_prev, const float* w_norm, const Q8S& w_down, const Q8S& w_up,
+void hc_read(float* R, const float* bo, const float* inj_prev, const float* w_norm, const Q8S& w_down, const Q8S& w_up,
              const uint16_t* w_inj, float eps, float* mixed, float* inject, float* scratch, unsigned* err, int T, void* st,
-             void* q8, bool sm75) {
+             void* q8) {
     HcArgs a{R, bo, inj_prev, w_norm, w_down, w_up, w_inj, eps, mixed, inject, nullptr, nullptr, nullptr, nullptr, nullptr, err,
              (block_q8_1*) q8};
     a.part = scratch;
@@ -1219,17 +1219,6 @@ static void hc_read_impl(float* R, const float* bo, const float* inj_prev, const
     cudaStream_t s = (cudaStream_t) st;
     const bool one = T <= hc1_rows();
     const int grid = hc_grid();
-#if FNX_SM75_COMPUTE && !FNX_27B
-    if (sm75) {
-        switch (T) {
-            case 3: hc_sm75_launch<3>(a, s); return;
-            case 4: hc_sm75_launch<4>(a, s); return;
-            case 5: hc_sm75_launch<5>(a, s); return;
-        }
-    }
-#else
-    (void) sm75;
-#endif
     switch (T) {
         case 1: hc_launch<1>(a, s, one, grid); break;
         case 2: hc_launch<2>(a, s, one, grid); break;
@@ -1250,17 +1239,6 @@ static void hc_read_impl(float* R, const float* bo, const float* inj_prev, const
         default: throw std::runtime_error("hc_read: T out of range");
     }
     ck_launch("hc_read");
-}
-
-void hc_read(float* R, const float* bo, const float* inj_prev, const float* w_norm, const Q8S& w_down, const Q8S& w_up,
-             const uint16_t* w_inj, float eps, float* mixed, float* inject, float* scratch, unsigned* err, int T, void* st,
-             void* q8) {
-#if FNX_SM75_COMPUTE && !FNX_27B
-    static const bool sm75 = env_int("FNX_HC_MMA", 0) == 1;
-#else
-    constexpr bool sm75 = false;
-#endif
-    hc_read_impl(R, bo, inj_prev, w_norm, w_down, w_up, w_inj, eps, mixed, inject, scratch, err, T, st, q8, sm75);
 }
 
 void hc_preset_barrier(float* scratch, unsigned barriers_left) {
