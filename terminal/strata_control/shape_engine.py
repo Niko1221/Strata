@@ -147,6 +147,24 @@ def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
     return base + (".exe" if win else "")
 
 
+#: Programs a shape's component holds besides its own `exe_name` (the manifest's exe): q4_lite carries `strata` (the qwen4exp engine at the q4_lite geometry: the Unsloth GGUF builds) and
+#: `strata-q4-lite` (the standalone host of the owner's .strata builds). A package without the second one still installs and runs the GGUF build; a .strata build then says "needs a newer engine".
+EXTRA_PROGRAMS = {"q4_lite": ("strata-q4-lite",)}
+#: The model a person reads in the "needs a newer engine" line of a shape whose run config carries no title (Qwen4-35B-A3B is the only one with extra programs).
+PROGRAM_TITLES = {"q4_lite": "Qwen4-35B-A3B"}
+NEEDS_NEWER = ("{model} needs a newer engine than the one installed. Run `strata update` (or Download / repair in the app) to fetch the engine for it; "
+               "the Strata engine and your other models are not changed.")
+
+
+def needs_newer_words(shape: str, title: str | None = None) -> str:
+    """The plain sentence for an installed engine package that lacks a program the model needs (the same words as qwen4_fit.ENGINE_TOO_OLD)."""
+    return NEEDS_NEWER.format(model=PROGRAM_TITLES.get(shape) or shown(shape, title))
+
+
+def extra_programs(shape: str | None) -> tuple[str, ...]:
+    return tuple(EXTRA_PROGRAMS.get(shape or "", ()))
+
+
 # ---------------------------------------------------------------------------------------------- where, what is installed
 
 def shapes_dir(components: Path | None = None) -> Path:
@@ -195,13 +213,13 @@ class ShapeEngineMissing(ec.EngineMissing):
 
     code = "shape_engine_missing"
 
-    def __init__(self, shape: str, reason: str, where: Path | None = None, *, problems: list | None = None, title: str | None = None):
+    def __init__(self, shape: str, reason: str, where: Path | None = None, *, problems: list | None = None, title: str | None = None, plain: str | None = None):
         self.shape = shape
         self.reason = reason
         self.root = where
         self.problems = problems or []
-        self.plain_notice = None
-        RuntimeError.__init__(self, WORDS["missing"].format(model=shown(shape, title), reason=reason))
+        self.plain_notice = plain                                  # an installed engine that lacks a program of the component: the plain "needs a newer engine" sentence
+        RuntimeError.__init__(self, plain or WORDS["missing"].format(model=shown(shape, title), reason=reason))
         self.what = f"the engine for {shown(shape, title)}"
         self.command = "strata launch"
 
@@ -228,7 +246,8 @@ def _test_start(exe: Path, timeout: float = 120.0, shape: str | None = None) -> 
     library path first, as the start path does. With `shape`, ``strata --geometry`` (engine 0.2.13 and later) must name that shape: an engine compiled for another geometry than
     the signed manifest says is refused here, not at its first load, and so is one that cannot answer the flag (NO_SHAPE_ANSWER, owner 11-09)."""
     import subprocess
-    env = dict(os.environ)
+    from strata_control.childenv import quiet_crash_env
+    env = quiet_crash_env(dict(os.environ))                  # no debugger when a program of the package crashes in the test (strata_control/childenv.py)
     var = "PATH" if sys.platform == "win32" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
     dirs = [d for d in ec.package_lib_dirs(Path(exe).parent) if Path(d).is_dir()]
     if dirs:
@@ -257,7 +276,30 @@ def _test_start(exe: Path, timeout: float = 120.0, shape: str | None = None) -> 
         ok, why = check_geometry(exe, shape, env, timeout)
         if not ok:
             return False, why
+    for program in extra_programs(shape):
+        ok, why = check_program(ec.program_path(Path(exe), program), program, env, timeout)
+        if not ok:
+            return False, why
     return True, first
+
+
+def check_program(path: Path, program: str, env: dict | None = None, timeout: float = 60.0) -> tuple[bool, str]:
+    """An extra program of a shape's component (EXTRA_PROGRAMS) that is in the package: ``<program> --version`` must name itself ("strata-q4-lite <version>"), the way Ling's engine does.
+    A package without the program is fine (True): it is the GGUF-only engine, and a .strata build asks for the update. A program that does not answer is NO_SHAPE_ANSWER."""
+    import subprocess
+    if not Path(path).is_file():
+        return True, ""
+    if env is None:
+        from strata_control.childenv import quiet_crash_env
+        env = quiet_crash_env(dict(os.environ))
+    try:
+        done = subprocess.run([str(path), "--version"], capture_output=True, text=True, errors="replace", timeout=timeout, cwd=str(Path(path).parent), env=env)
+    except (OSError, subprocess.SubprocessError):
+        return False, NO_SHAPE_ANSWER
+    words = (((done.stdout or "").strip().splitlines() or [""])[0]).split()
+    if done.returncode != 0 or not words or words[0] != program:
+        return False, NO_SHAPE_ANSWER
+    return True, ""
 
 
 def check_geometry(exe: Path, shape: str, env: dict | None = None, timeout: float = 60.0) -> tuple[bool, str]:

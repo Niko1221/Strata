@@ -27,7 +27,58 @@ TAG = "qwen4-35b-a3b-"                # run config file: strata-qwen4-35b-a3b-co
 ARCH = "qwen4exp_q4_lite"
 SHAPE = "q4_lite"                     # the engine component is the shape q4_lite: component:strata-q4-lite (strata_control/shape_engine.py)
 COMPONENT = "strata-q4-lite"
-EXE = "strata.exe" if os.name == "nt" else "strata"          # the shape engine is a compile of the Strata engine program (shape_engine.exe_name)
+#: ONE component, two programs in its folder (packaging decision 2026-12-04): `strata` is the qwen4exp engine at the q4_lite geometry (the Unsloth GGUF build) and `strata-q4-lite` is SHIP's
+#: standalone host (the owner's .strata builds Compact / Balanced / Ultra; `strata-q4-lite --version` prints `strata-q4-lite <version>`). The run config's exe names the one its source needs.
+GGUF_PROGRAM = "strata"
+STRATA_PROGRAM = "strata-q4-lite"
+#: The first component version that holds STRATA_PROGRAM, filled when packaging reports it.  None = decided by the program being in the installed folder (engine_has_program).
+QWEN4_STRATA_ENGINE_MIN = None
+
+
+def program_file(program: str) -> str:
+    """The program's file name on this platform: "strata" -> "strata.exe" on Windows."""
+    return program + (".exe" if os.name == "nt" else "")
+
+
+EXE = program_file(GGUF_PROGRAM)                             # the GGUF build's program (shape_engine.exe_name("q4_lite"))
+STRATA_EXE = program_file(STRATA_PROGRAM)
+
+
+def exe_reference(build=None) -> str:
+    """The run config's `exe` of a build: "component:strata-q4-lite" for the GGUF build (the component's own program, `strata`: byte-identical to what setup wrote before),
+    "component:strata-q4-lite/strata-q4-lite" for the .strata builds (the same folder, the standalone host)."""
+    from strata_control import engine_component as ec
+    return ec.program_reference(COMPONENT, "" if is_gguf_build(build) or build not in BUILDS else STRATA_PROGRAM)
+
+
+def program_of(exe) -> str:
+    """Which program a run config's exe asks for: "strata-q4-lite" (a .strata build), "strata" (the plain reference or a path to it), "" for something else."""
+    from strata_control import engine_component as ec
+    text = str(exe or "")
+    if ec.is_reference(text):
+        name, program = ec.split_reference(text)
+        return (program or GGUF_PROGRAM) if name == COMPONENT else ""
+    base = text.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    base = base[:-4] if base.endswith(".exe") else base
+    return base if base in (GGUF_PROGRAM, STRATA_PROGRAM) else ""
+
+
+def engine_has_program(components=None, program: str = STRATA_PROGRAM) -> bool | None:
+    """Does the installed q4_lite component hold `program` (and, once QWEN4_STRATA_ENGINE_MIN is set, is it that version or newer)?  None when no component is installed here (nothing to
+    judge: the install fetches it), False when the newest installed one lacks it: the Models panel then says "needs a newer engine" for a .strata build.  Reads the manifests only, never raises."""
+    try:
+        from strata_control import engine_component as ec, shape_engine
+        have = shape_engine.installed(SHAPE, components)
+        if not have:
+            return None
+        newest = have[-1]
+        if not ec.program_path(newest.exe, program).is_file():
+            return False
+        if QWEN4_STRATA_ENGINE_MIN and ec._version_key(newest.version) < ec._version_key(QWEN4_STRATA_ENGINE_MIN):
+            return False
+        return True
+    except Exception:                                        # noqa: BLE001 - a missing or damaged folder: not judged
+        return None
 TITLE = "Qwen Qwen4-35B-A3B"
 BY = "Strata's own quantization of Qwen's model"
 BUILDS = ("Compact", "Balanced", "Ultra")

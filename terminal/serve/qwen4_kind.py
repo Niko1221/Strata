@@ -33,7 +33,8 @@ def is_qwen4(cfg) -> bool:
     if not isinstance(cfg, dict):
         return False
     exe = str(cfg.get("exe") or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
-    return cfg.get("arch") == ARCH or cfg.get("exe") == REFERENCE or exe.startswith("strata-q4-lite")
+    ref = cfg.get("exe")                                  # "component:strata-q4-lite" (the GGUF build) or "component:strata-q4-lite/strata-q4-lite" (a .strata build)
+    return cfg.get("arch") == ARCH or ref == REFERENCE or (isinstance(ref, str) and ref.startswith(REFERENCE + "/")) or exe.startswith("strata-q4-lite")
 
 
 def parse_info(text: str) -> dict:
