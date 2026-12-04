@@ -111,7 +111,8 @@ int main(int argc, char** argv) {
     lo.device = o.device;
     lo.reserve_bytes = 2ull << 30;
     if (!model.load(f, lo, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
-    std::printf("%s\n", model.report().c_str());
+    if (!std::getenv("STRATA_Q4_NO_PACK") && !model.build_packed_s8(1ull << 30, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
+    std::printf("%s, packed S8 copies %.2f GiB\n", model.report().c_str(), model.packed_bytes / 1073741824.0);
 
     strata::kernels::PleTable ple;
     if (!o.ple.empty()) {

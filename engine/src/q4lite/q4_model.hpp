@@ -64,6 +64,12 @@ struct Layer {
     PleLayer ple;
 };
 
+// out[t][r] = W_row(r) . x_t for an S_K matrix.  N == 1 reads the packed copy of an S8_K matrix when the model built one (Ling's gemv_s8p1: aligned wide loads, bit-identical to gemv_sk).
+inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    if (N == 1 && m.qp && m.ep) ling32::gpu::gemv_s8p1(m.qp, m.ep, m.rows, m.cols, x, out, false, s);
+    else ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, x, false, N, out, out_stride, false, s);
+}
+
 struct LoadOptions {
     bool load_experts = true;        // false: trunk only (tests on a small card)
     bool verify_upload = false;      // compare every uploaded tensor with the file's bytes (slow)
@@ -80,6 +86,10 @@ public:
     GpuModel& operator=(const GpuModel&) = delete;
 
     bool load(const Q4File& f, const LoadOptions& opt, std::string& err);
+    // packed copies (int8 codes + fp32 group scales) of every S8_K trunk matrix for the single-token GEMV (gemv_dense); skipped (returns true, nothing built)
+    // when less than keep_free bytes of device memory would remain
+    bool build_packed_s8(uint64_t keep_free, std::string& err);
+    uint64_t packed_bytes = 0;
     void release();
 
     Q4Cfg cfg;
@@ -103,6 +113,7 @@ private:
     size_t arena_size_ = 0;
     uint8_t* sec4_ = nullptr;
     uint8_t* h_embed_buf_ = nullptr;
+    std::vector<void*> packed_bufs_;
     const uint8_t** slab_tab_ = nullptr;
     friend struct LoaderImpl;
 };

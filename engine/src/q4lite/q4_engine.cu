@@ -36,7 +36,8 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
     const Q4Cfg& c = m.cfg;
     const int lb = il * c.n_exp;
     const int P = N * c.top_k;
-    if (N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
+    static const bool use_fused = std::getenv("STRATA_Q4_FUSED") != nullptr;   // the three-kernel chain is faster at N = 1 (KEXP: 33-43 us vs 52-58 us)
+    if (use_fused && N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
         gpu::moe_experts_fused(m.d_sec4, m.d_experts, lb, d_idx, c.top_k, c.D, c.I_moe, d_xr, 0.0f, false, d_gu, d_ye, ms.ctr, m.d_slab_ptrs, s);
     } else if (grouped_min_n > 0 && N >= grouped_min_n && ms.gw.perm) {
         gpu::grouped_route(ms.gw, d_idx, P, s);
@@ -213,9 +214,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host.data(), static_cast<size_t>(N) * c.ple_dim * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) return false;
             cudaStreamSynchronize(s);   // the host buffer is reused by the next layer / call
             L::fwht128(I.ple_emb, I.ple_embr, N, c.ple_dim, s);
-            L::gemv_sk(Ly.ple.key.p, Ly.ple.key.code, Ly.ple.key.rows, Ly.ple.key.cols, I.ple_embr, false, N, I.ple_key, HD, false, s);
+            gemv_dense(Ly.ple.key, I.ple_embr, N, I.ple_key, HD, s);
             gpu::hc_norm(I.ple_key, Ly.ple.norm_key, N, c.hc, D, c.eps, I.ple_kn, s);
-            L::gemv_sk(Ly.ple.value.p, Ly.ple.value.code, Ly.ple.value.rows, Ly.ple.value.cols, I.ple_embr, false, N, I.ple_val, D, false, s);
+            gemv_dense(Ly.ple.value, I.ple_embr, N, I.ple_val, D, s);
             gpu::hc_norm(I.h, Ly.ple.norm_query, N, c.hc, D, c.eps, I.ple_qn, s);
             gpu::ple_gate(I.ple_kn, I.ple_qn, I.ple_val, N, c.hc, D, I.ple_gv, s);
             gpu::hc_norm(I.ple_gv, Ly.ple.norm_conv, N, c.hc, D, c.eps, I.ple_gvn, s);
@@ -228,12 +229,12 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             const HcWeights& hw = sub == 0 ? Ly.hc_attn : Ly.hc_mlp;
             gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, s);
             L::fwht128(I.hn, I.rot, N, HD, s);
-            L::gemv_sk(hw.down.p, hw.down.code, hw.down.rows, hw.down.cols, I.rot, false, N, I.t, c.hc_rank, false, s);
+            gemv_dense(hw.down, I.rot, N, I.t, c.hc_rank, s);
             gpu::hc_down_act(I.t, N, c.hc_rank, c.hc, s);
             L::fwht128(I.t, I.trot, N, c.hc_rank, s);
-            L::gemv_sk(hw.up.p, hw.up.code, hw.up.rows, hw.up.cols, I.trot, false, N, I.u, HD, false, s);
+            gemv_dense(hw.up, I.trot, N, I.u, HD, s);
             gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, s);
-            L::gemv_sk(hw.inject.p, hw.inject.code, hw.inject.rows, hw.inject.cols, I.rot, false, N, I.raw, c.hc, false, s);
+            gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, s);
             sec("hc_pre");
             capture(il, sub == 0 ? "attn_x" : "mlp_x", I.x, D);
             if (sub == 0) {
@@ -250,7 +251,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 L::fwht128(I.x, I.xr, N, D, s);   // x in the FWHT-128 domain: the shared expert's dense weights and the routed experts read it
                 L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s);
                 L::fwht128(I.sh_a, I.shr, N, c.I_shared, s);
-                L::gemv_sk(e.sh_down.p, e.sh_down.code, e.sh_down.rows, e.sh_down.cols, I.shr, false, N, I.sh_y, D, false, s);
+                gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s);
                 L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s);   // BF16 tensors are plain (unrotated x)
                 sec("router_shared");
                 moe_routed(*m_, I.moe, opt.moe_tc_min_n, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, s);
@@ -277,10 +278,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const HcWeights& hw = m_->mixer;
         gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, s);
         L::fwht128(I.hn, I.rot, N, HD, s);
-        L::gemv_sk(hw.down.p, hw.down.code, hw.down.rows, hw.down.cols, I.rot, false, N, I.t, c.hc_rank, false, s);
+        gemv_dense(hw.down, I.rot, N, I.t, c.hc_rank, s);
         gpu::hc_down_act(I.t, N, c.hc_rank, c.hc, s);
         L::fwht128(I.t, I.trot, N, c.hc_rank, s);
-        L::gemv_sk(hw.up.p, hw.up.code, hw.up.rows, hw.up.cols, I.trot, false, N, I.u, HD, false, s);
+        gemv_dense(hw.up, I.trot, N, I.u, HD, s);
         gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, s);
         capture(c.n_layers, "mixer_out", I.x, D);
     }
@@ -288,7 +289,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     if (n_logits > 0) {
         const float* xl = I.x + static_cast<size_t>(N - n_logits) * D;
         L::fwht128(xl, I.xlast, n_logits, D, s);
-        L::gemv_sk(m_->head.p, m_->head.code, m_->head.rows, m_->head.cols, I.xlast, false, n_logits, I.lg, c.V, false, s);
+        gemv_dense(m_->head, I.xlast, n_logits, I.lg, c.V, s);
         if (logits) {
             logits->resize(static_cast<size_t>(n_logits) * c.V);
             if (!cu_ok(cudaMemcpyAsync(logits->data(), I.lg, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H", err)) return false;
