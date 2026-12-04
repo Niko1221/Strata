@@ -171,6 +171,14 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     gpu::g_dense_tc_mode = opt.tc_mode;
     const Q4Cfg& c = model.cfg;
     if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;
+#if !defined(STRATA_USE_HIP)
+    {   // STRATA_Q4_D_PDL=1: programmatic dependent launch (sm_90+) for the kernels that use launch_pdl (Ling's single-token GEMVs, the hc up/mix kernel)
+        const char* pd = std::getenv("STRATA_Q4_D_PDL");
+        int ccmaj = 0;
+        cudaDeviceGetAttribute(&ccmaj, cudaDevAttrComputeCapabilityMajor, opt.device);
+        if (pd && pd[0] == '1' && ccmaj >= 9) strata::ling32::gpu::g_pdl_on = true;
+    }
+#endif
 #if defined(STRATA_USE_HIP)
     {   // AMD wave32 WMMA (gfx11 / gfx12): the trunk projections of prompt batches go through Ling's WMMA GEMM (exact integer weights, group-scaled hi/lo activations, tc mode 2), as the Ling engine's defaults do;
         // other AMD targets (RDNA2) keep the dp4a / float GEMV.  STRATA_Q4_TC_MIN_N=0 turns it off, n > 0 sets the batch size from which it is used.

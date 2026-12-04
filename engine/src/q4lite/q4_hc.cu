@@ -8,6 +8,7 @@
 #include "q4_hc.hpp"
 
 #include "ling32_dev.cuh"
+#include "ling32_kernels.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -216,6 +217,7 @@ __global__ void __launch_bounds__(128) k_hc_nd(const int8_t* __restrict__ qa, co
         ev[i] = er[sb * 4 + g];
         wv[i] = *reinterpret_cast<const uint2*>(qr + sb * 256 + idx0);
     }
+    dk::pdl_trigger();   // STRATA_Q4_D_PDL: k_hc_up_mix_r (launched with the programmatic attribute) may start once every block of this grid is here; it waits for our completion before it reads t / rstd
     const float4* hg4 = reinterpret_cast<const float4*>(h + static_cast<size_t>(warp) * D);
     const float4* wg4 = reinterpret_cast<const float4*>(w + static_cast<size_t>(warp) * D);
     float4 hv[16], nw[16];
@@ -275,6 +277,7 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_r(const float* __restrict__ t
     const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
     const float eff = epu[static_cast<size_t>(row) * 4 + g];   // the weight loads first
     const uint2 wq = *reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0);
+    dk::pdl_wait();   // t and rstd come from k_hc_nd (the weight loads above do not depend on it)
     float hnv = 0.0f;
     if (lane == 0) hnv = __fmul_rn(__fmul_rn(h[static_cast<size_t>(c) * D + d], rstd[c]), __fadd_rn(1.0f, w[static_cast<size_t>(c) * D + d]));
     if (warp < 2) {   // silu(t / hc) then FWHT-128 of each half
@@ -512,7 +515,7 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
     static const bool nd = [] { const char* e = std::getenv("STRATA_Q4_D_HC"); return !(e && e[0] == '0'); }();
     if (nd && N == 1 && hc == 4 && D == 2048 && rank == 256) {   // two launches instead of three (hn holds the four group rstd values)
         k_hc_nd<<<rank + (q_inj ? hc : 0), 128, 0, s>>>(q_down, e_down, rank, q_inj ? q_inj : q_down, q_inj ? e_inj : e_down, h, norm_w, eps, t, raw, hn);
-        k_hc_up_mix_r<<<D / 2, 256, 0, s>>>(t, q_up, e_up, h, norm_w, hn, hc, D, 1.0f / static_cast<float>(hc), x);
+        strata::ling32::gpu::launch_pdl(k_hc_up_mix_r, dim3(D / 2), dim3(256), 0, s, t, q_up, e_up, h, norm_w, hn, hc, D, 1.0f / static_cast<float>(hc), x);   // programmatic launch when STRATA_Q4_D_PDL is on (sm_90+), a plain launch otherwise
         return;
     }
 #endif
