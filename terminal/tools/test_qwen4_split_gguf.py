@@ -114,6 +114,9 @@ class TrunkView(unittest.TestCase):
             np.testing.assert_array_equal(np.asarray(t["blk.0.hc_attn_down.weight"].data), hc[:LR])
             np.testing.assert_array_equal(np.asarray(t["blk.0.hc_attn_inject.weight"].data), hc[LR:])
 
+            # Windows cannot remove the temporary GGUF while this reader's memmap is alive.
+            del r, t
+
 
 if __name__ == "__main__":
     unittest.main()
