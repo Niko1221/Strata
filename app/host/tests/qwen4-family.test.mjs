@@ -10,7 +10,7 @@ import { build } from 'esbuild';
 import {
   QWEN4_ARCH, QWEN4_FAMILY, QWEN4_COMPONENT, QWEN4_MODELS, QWEN4_EFFORTS, QWEN4_DEFAULT_EFFORT, QWEN4_EFFORT_MENU, QWEN4_LOOP_FLAGS, QWEN4_LOOP_KEY, QWEN4_LOOP_FILE, QWEN4_LOOP_STEPS, QWEN4_READY_S,
   isQwen4, isQwen4Family, isQwen4Instance, qwen4VisionShard, withoutQwen4Vision, qwen4EffortWord, qwen4EffortChoice, qwen4MtpChoice, qwen4MtpPatch, qwen4LoopChoice, qwen4LoopArgs,
-  withoutQwen4Loop, qwen4WithLoop, qwen4LoopCoda, QWEN4_LOOP_ENGINE_READY, QWEN4_LOOP_COMING_LABEL, qwen4ModelArg, QWEN4_GGUF_BUILD, QWEN4_GGUF_TITLE, QWEN4_ALL_BUILDS, isQwen4GgufBuild,
+  withoutQwen4Loop, qwen4WithLoop, qwen4LoopCoda, QWEN4_LOOP_READY, qwen4LoopReady, qwen4LoopSource, qwen4BuildOfConfig, qwen4LoopReadyFor, QWEN4_LOOP_COMING_LABEL, qwen4ModelArg, QWEN4_GGUF_BUILD, QWEN4_GGUF_TITLE, QWEN4_ALL_BUILDS, isQwen4GgufBuild,
 } from '../server/qwen4.mjs';
 import { isLing32, ling32EffortWord } from '../server/ling32.mjs';
 import { isNativeStrata, isNativeStrataFamily, nativeStrataVisionShard, withoutNativeStrataVision } from '../server/native-strata.mjs';
@@ -256,7 +256,7 @@ test('Loop (2 steps) is off by default and is the key plus the two flags, or nei
   const control = src('server/native-control.mjs');
   assert.match(control, /if\(isQwen4Family\(args\.family\)&&args\.loop==='on'&&!custom\)allowed\.push\('loop'\)/);
   assert.match(control, /QWEN4_LOOP_MISSING/);
-  assert.match(src('src/components/NativeModels.tsx'), /\.\.\.\(q4Own && QWEN4_LOOP_ENGINE_READY && q4Loop === 'on' \? \{ loop: 'on' \} : \{\}\)/);
+  assert.match(src('src/components/NativeModels.tsx'), /\.\.\.\(q4LoopReady && q4Loop === 'on' \? \{ loop: 'on' \} : \{\}\)/);
 });
 
 test('Loop and the Qwen4 rows are hidden for every other family and for a custom build', async () => {
@@ -281,7 +281,7 @@ test('Loop and the Qwen4 rows are hidden for every other family and for a custom
   assert.match(models, /loopOffered && q4\.engine_exists !== false/);
   const natives = src('server/native-settings.mjs');
   assert.match(natives, /id:'effort',label:'Effort by default',group:'Responses',type:'enum',choices:\['off','low','high','xhigh'\]/);
-  assert.match(natives, /id:'q4_loop',label:'Loop \(2 steps\) - coming soon',group:'Serving',type:'enum',choices:\['off','on'\]/);
+  assert.match(natives, /id:'q4_loop',label:'Loop \(2 steps\)',group:'Serving',type:'enum',choices:\['off','on'\]/);
   assert.match(natives, /APP_OWNED_FIELDS=\[[^\]]*'q4_mtp','q4_loop'\]/);
   assert.ok(!/tok\/s/.test(models.slice(models.indexOf('function Qwen4Plan'), models.indexOf('function LingPlan'))), 'the app prints no speed figure');
 });
@@ -360,7 +360,8 @@ test('the fourth build, Unsloth UD-Q4_K_XL, sits after the three, is never the r
   }
   const en = JSON.parse(readFileSync(join(dir, 'gtui-en.json'), 'utf8'));
   for (const k of ['q414', 'q415', 'q416']) assert.ok(en[k].endsWith('It has no effect while Effort is Off.'), k);
-  assert.match(src('server/native-settings.mjs'), /Coming soon: Loop \(2 steps\) needs engine support that is not in this release yet\. It stays off for now\.'/, 'the settings hint says it is coming');
+  assert.match(src('src/components/NativeSettings.tsx'), /Coming soon: Loop \(2 steps\) needs engine support that is not in this release yet\. It stays off for now\./, 'the settings screen says it is coming where it is not ready');
+  assert.match(src('server/native-settings.mjs'), /Off by default\. Needs a 147 MB file that the Download step fetches when Loop is on\. It has no effect while Effort is Off\./, 'the settings hint, where it is ready');
   for (const l of ['en', 'de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he']) {       // the coming-soon label and sentence, in every language
     const c = JSON.parse(readFileSync(join(dir, `gtui-${l}.json`), 'utf8'));
     assert.ok(typeof c.q423 === 'string' && c.q423.length > 8 && c.q423 !== c.q413, `${l} q423`);
@@ -375,32 +376,67 @@ test('the fourth build, Unsloth UD-Q4_K_XL, sits after the three, is never the r
   assert.ok(!/a bit more accurate/.test(JSON.stringify(en)), 'the old claim is gone');
 });
 
-test('Loop (2 steps) is "coming": one switch, the Python, the server and the screens agree, and on writes nothing', async () => {
+test('Loop (2 steps) is "coming" per model source and backend: one table, the Python, the server and the screens agree, and on writes nothing where it is not ready', async () => {
   const family = py('qwen4_family.py');
-  assert.match(family, /^LOOP_ENGINE_READY = False$/m, 'qwen4_family.LOOP_ENGINE_READY');
-  assert.equal(QWEN4_LOOP_ENGINE_READY, false, 'server/qwen4.mjs mirrors it');
+  const python = /LOOP_READY = \{([^}]*)\}/.exec(family)[1];
+  const table = Object.fromEntries([...python.matchAll(/\("(\w+)", "(\w+)"\):\s*(True|False)/g)].map(m => [`${m[1]}/${m[2]}`, m[3] === 'True']));
+  assert.deepEqual(Object.keys(table).sort(), ['gguf/cuda', 'gguf/hip', 'gguf/metal', 'strata/cuda', 'strata/hip', 'strata/metal'], 'qwen4_family.LOOP_READY: two sources, three backends');
+  assert.deepEqual({ ...QWEN4_LOOP_READY }, table, 'server/qwen4.mjs mirrors the Python table');
   const qwen4Screen = await bundle('./src/lib/qwen4');
-  const screen = qwen4Screen.QWEN4_LOOP_ENGINE_READY;
-  assert.equal(screen, QWEN4_LOOP_ENGINE_READY, 'src/lib/qwen4.ts mirrors it');
+  assert.deepEqual({ ...qwen4Screen.QWEN4_LOOP_READY }, table, 'src/lib/qwen4.ts mirrors it');
+  assert.ok(Object.values(table).every(v => v === false), 'every combination is "coming" in this release');
   assert.equal(QWEN4_LOOP_COMING_LABEL, /LOOP_COMING_LABEL = "([^"]+)"/.exec(family)[1]);
-  // while it is false: on is written as off (no key, no flags), off changes nothing
+  // the rule, both mirrors: no backend means cuda, an unknown build or backend is false, UD-Q4_K_XL is the gguf source
+  const only = { ...table, 'gguf/cuda': true };
+  for (const ready of [(b, be) => qwen4LoopReady(b, be, only), (b, be) => qwen4Screen.qwen4LoopReady(b, be, only)]) {
+    assert.equal(ready('UD-Q4_K_XL'), true);
+    assert.equal(ready('UD-Q4_K_XL', 'cuda'), true);
+    for (const b of ['Compact', 'Balanced', 'Ultra']) assert.equal(ready(b, 'cuda'), false, b);
+    for (const be of ['hip', 'metal', 'sycl']) assert.equal(ready('UD-Q4_K_XL', be), false, be);
+    assert.equal(ready('Nope', 'cuda'), false);
+    assert.equal(ready(null, 'cuda'), false);
+  }
+  assert.deepEqual(['UD-Q4_K_XL', 'Compact', 'Ultra'].map(qwen4LoopSource), ['gguf', 'strata', 'strata']);
+  assert.equal(qwen4LoopReady('UD-Q4_K_XL', 'cuda'), false, 'the shipped table is all false');
+  // the build and backend of a saved run config
+  assert.equal(qwen4BuildOfConfig({ model_name: 'qwen4-35b-a3b-ud-q4_k_xl' }), 'UD-Q4_K_XL');
+  assert.equal(qwen4BuildOfConfig({ model_name: 'qwen4-35b-a3b-ultra' }), 'Ultra');
+  assert.equal(qwen4BuildOfConfig({ args: ['--native', '/m/Qwen4-35B-A3B-Balanced.strata'] }), 'Balanced');
+  assert.equal(qwen4BuildOfConfig({ args: ['--native', '/m/trunk40.gguf'] }), 'UD-Q4_K_XL');
+  assert.equal(qwen4BuildOfConfig({ args: [] }), null);
+  assert.equal(qwen4LoopReadyFor({ model_name: 'qwen4-35b-a3b-ud-q4_k_xl' }, only), true);
+  assert.equal(qwen4LoopReadyFor({ model_name: 'qwen4-35b-a3b-ud-q4_k_xl', backend: 'hip' }, only), false);
+  assert.equal(qwen4LoopReadyFor(q4Cfg, only), false, 'a .strata build on cuda');
+  // where it is not ready: on is written as off (no key, no flags), off changes nothing
   const path = '/m/Qwen4-35B-A3B-Loop.safetensors';
   const coming = qwen4WithLoop(q4Cfg, 'on', path);
   assert.equal(coming[QWEN4_LOOP_KEY], undefined);
   assert.deepEqual(coming.args, q4Cfg.args);
   assert.equal(qwen4LoopChoice(coming), 'off');
+  // where it is ready (the table patched for gguf/cuda only): the GGUF build gets the flags, Compact on cuda and the GGUF build on hip still get nothing
+  const gguf = { ...q4Cfg, model_name: 'qwen4-35b-a3b-ud-q4_k_xl', args: ['--native', '/m/trunk40.gguf', '--ctx', '1'] };
+  const wrote = qwen4WithLoop(gguf, 'on', path, qwen4LoopReadyFor(gguf, only));
+  assert.equal(wrote[QWEN4_LOOP_KEY], path);
+  assert.equal(wrote.args[wrote.args.indexOf('--loop-coda') + 1], 'universal');
+  assert.ok(wrote.args.includes('--loop-direct-t1'));
+  assert.equal(qwen4WithLoop(q4Cfg, 'on', path, qwen4LoopReadyFor(q4Cfg, only))[QWEN4_LOOP_KEY], undefined);
+  assert.equal(qwen4WithLoop({ ...gguf, backend: 'hip' }, 'on', path, qwen4LoopReadyFor({ ...gguf, backend: 'hip' }, only))[QWEN4_LOOP_KEY], undefined);
   // a key an earlier version saved is taken out when the choice is written as off
   const saved = qwen4WithLoop(q4Cfg, 'on', path, true);
   assert.equal(qwen4LoopChoice(saved), 'on');
   const stripped = qwen4WithLoop(saved, 'off', null);
   assert.equal(stripped[QWEN4_LOOP_KEY], undefined);
   assert.deepEqual(stripped.args, q4Cfg.args);
-  // the screens: disabled select with the coming label, nothing sent to Download or Load while it is false
+  // the screens: disabled select with the coming label per build and backend, nothing sent to Download or Load where it is not ready
   const models = src('src/components/NativeModels.tsx');
-  assert.match(models, /disabled=\{disabled \|\| !QWEN4_LOOP_ENGINE_READY\}/);
-  assert.match(models, /tr\(QWEN4_LOOP_ENGINE_READY \? "Loop \(2 steps\)" : "Loop \(2 steps\) - coming soon"\)/);
-  assert.match(models, /q4Own && QWEN4_LOOP_ENGINE_READY && q4Loop !== \(installed\?\.q4Loop \?\? 'off'\)/);
-  assert.match(src('src/components/NativeSettings.tsx'), /disabled=\{field\.supported === false \|\| !QWEN4_LOOP_ENGINE_READY\}/);
-  assert.match(src('server/native-control.mjs'), /QWEN4_LOOP_ENGINE_READY\?args\.values\?\.q4_loop:/);
+  assert.match(models, /q4LoopReady = q4Own && qwen4LoopReady\(selectedSize\?\.model, q4\?\.backend\)/);
+  assert.match(models, /loopReady = qwen4LoopReady\(selectedModel, q4\.backend\)/);
+  assert.match(models, /disabled=\{disabled \|\| !loopReady\}/);
+  assert.match(models, /tr\(loopReady \? "Loop \(2 steps\)" : "Loop \(2 steps\) - coming soon"\)/);
+  assert.match(models, /q4LoopReady && q4Loop !== \(installed\?\.q4Loop \?\? 'off'\)/);
+  const settings = src('src/components/NativeSettings.tsx');
+  assert.match(settings, /q4LoopReady = ownQuant4 && qwen4LoopReady\(q4Size\?\.model, q4Size\?\.qwen4\?\.backend\)/);
+  assert.match(settings, /disabled=\{field\.supported === false \|\| !loopReady\}/);
+  assert.match(src('server/native-control.mjs'), /qwen4LoopReadyFor\(config\)\?args\.values\?\.q4_loop:/);
   assert.equal(qwen4Screen.nativeFieldShown('q4_loop', { isLing: false, isQwen4: true, ownQuant4: true }), true, 'visible, not hidden');
 });

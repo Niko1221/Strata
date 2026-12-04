@@ -872,16 +872,16 @@ class Strata:
             arch = (int(m.group(1)) * 10 + int(m.group(2) or 0) if m and m.group(2) is not None else int(m.group(1))) if m else None
         from strata_control import qwen4_family
         if qwen4_family.is_gguf_build(build):
-            adv = self.setup_module().qwen4_gguf_advise(vram_gib, ram_gib, unified=unified, ctx=ctx, vision=vision, loop=loop)
+            adv = self.setup_module().qwen4_gguf_advise(vram_gib, ram_gib, unified=unified, ctx=ctx, vision=vision, loop=loop and qwen4_family.loop_ready(build, backend))
         else:
-            adv = qwen4_fit.advise(vram_gib, ram_gib, unified=unified, ctx=ctx, build=build, vision=vision, loop=loop, backend=backend)
+            adv = qwen4_fit.advise(vram_gib, ram_gib, unified=unified, ctx=ctx, build=build, vision=vision, loop=loop and qwen4_family.loop_ready(build, backend), backend=backend)
         pick = qwen4_fit.engine_pick(backend, arch) if backend != "sycl" else {"key": "", "supported": False, "level": "unsupported", "words": "Intel Arc cards are not offered Qwen4-35B-A3B in this release"}
         return {"build": adv["build"], "ple": adv["ple"], "mode": adv["mode"], "mode_words": adv["mode_words"], "recommended": adv["recommended"]["build"] == build,
                 "recommended_build": adv["recommended"]["build"], "unified": unified, "context": int(ctx or qwen4_fit.DEFAULT_CONTEXT), "warnings": adv["warnings"], "feasible": adv["mode"] != "short",
                 "placement": {"vram_gb": adv["vram_need_gib"], "ram_gb": adv["ram_need_gib"]}, "download_gb": adv["download_gb"], "files": adv["files"],
                 "backend": backend, "engine_exists": bool(pick.get("supported")), "engine": {"key": pick.get("key"), "level": pick.get("level"), "cuda": pick.get("cuda"), "words": pick.get("words")},
                 # the app's panel (app/host/src/lib/native.ts NativeSize.qwen4): the same facts in its own words
-                "recommended_ple": adv["recommended"]["ple"], "vram_need_gib": adv["vram_need_gib"], "ram_need_gib": adv["ram_need_gib"], "loop_available": bool(qwen4_family.LOOP_ENGINE_READY),
+                "recommended_ple": adv["recommended"]["ple"], "vram_need_gib": adv["vram_need_gib"], "ram_need_gib": adv["ram_need_gib"], "loop_available": qwen4_family.loop_ready(build, backend),
                 "notes": self._qwen4_notes(cards, backend, pick)}
 
     @staticmethod
@@ -3177,7 +3177,7 @@ class Tools:
                 md = {**md, "download_gb": round(sum(ling32_family.size_of(n) / 1e9 for n in ling32_family.files_of(vision=vision != "no") if n not in have_files), 1)}
         elif md.get("qwen4"):                                   # Qwen4-35B-A3B: the files in <models>/qwen4-35b-a3b (build, PLE table, Loop, Vision, MTP); the disk need is what is not there yet
             from strata_control import qwen4_family
-            loop = "off" if loop == "on" and not qwen4_family.LOOP_ENGINE_READY else loop       # Loop is coming: on counts as off (no download, no flag)
+            loop = "off" if loop == "on" and not qwen4_family.loop_ready(model, backend) else loop       # Loop is coming for this build and backend: on counts as off (no download, no flag)
             qwen4_fit_loop_gb = qwen4_family.size_of(qwen4_family.LOOP_FILE) / 1e9
             if gguf_dir:
                 md = {**md, "download_gb": 0.0}

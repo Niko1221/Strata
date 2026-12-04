@@ -17,6 +17,7 @@ from strata_cli.launch import modelstate
 from strata_cli.launch import runner as R
 from strata_cli.launch import settings as S
 from strata_control import qwen4_family as F
+ALL_READY = {k: True for k in F.LOOP_READY}          # the table with every (source, backend) supported: the behaviour of Loop on
 from strata_control import qwen4_fit, tune_knobs
 
 FAM = "qwen4-35b-a3b"
@@ -161,7 +162,7 @@ class Sidecars(unittest.TestCase):
         self.assertNotIn(F.MTP_MODE_KEY, off)
         self.assertNotIn(F.MTP_CONFIG_KEY, self.d())                                  # nothing said: no sidecar is looked for
 
-    @mock.patch.object(F, "LOOP_ENGINE_READY", True)          # the engine supports Loop: the behaviour of the switch on
+    @mock.patch.dict(F.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
     def test_loop_is_off_unless_asked(self):
         self.assertNotIn(F.LOOP_CONFIG_KEY, self.d())
         self.assertEqual(self.d(loop="on")[F.LOOP_CONFIG_KEY], str(self.td / F.LOOP_FILE))
@@ -214,7 +215,7 @@ class Adopt(unittest.TestCase):
         self.assertEqual(cfg[F.MTP_CONFIG_KEY], str(self.folder / F.MTP_FILE))
         self.assertNotIn(F.LOOP_CONFIG_KEY, cfg)                                       # Loop is off unless asked
 
-    @mock.patch.object(F, "LOOP_ENGINE_READY", True)          # the engine supports Loop: the behaviour of the switch on
+    @mock.patch.dict(F.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
     def test_ple_q8_and_loop_on_are_taken_from_the_folder(self):
         cfg, _ = self.plan(ple="q8", loop="on")
         self.assertEqual(value(cfg["args"], F.ENGINE_FILE_FLAGS["ple"]), str(self.folder / F.PLE_FILES["Q8"]))
@@ -305,7 +306,7 @@ class Notices(unittest.TestCase):
         out = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=16, ram_gb=64, vendor="intel", cards=[{"vendor": "intel", "vram_gb": 16}])
         self.assertTrue(any("no Intel engine" in n.text for n in out))
 
-    @mock.patch.object(F, "LOOP_ENGINE_READY", True)          # the engine supports Loop: the behaviour of the switch on
+    @mock.patch.dict(F.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
     def test_loop_says_what_it_costs_and_not_for_custom_files(self):
         on = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact", loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=[{"vendor": "nvidia", "arch": 89, "vram_gb": 24}])
         self.assertTrue(any(n.text == F.LOOP_HELP for n in on))                            # "... It has no effect while Effort is Off."
@@ -319,7 +320,7 @@ class GgufBuild(unittest.TestCase):
     """The fourth build, Unsloth's UD-Q4_K_XL GGUF: the same engine, two shards (shard 2 holds the PLE table), its own sidecar and picture reader files, never recommended."""
     G = F.GGUF_FILES
 
-    @mock.patch.object(F, "LOOP_ENGINE_READY", True)          # the engine supports Loop: the behaviour of the switch on
+    @mock.patch.dict(F.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
     def test_the_notices_name_the_build_and_ignore_ple(self):
         cards = [{"vendor": "nvidia", "arch": 89, "vram_gb": 24}]
         out = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL", ple="q8", loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
@@ -359,7 +360,7 @@ class GgufBuild(unittest.TestCase):
             self.assertIsNone(cfg2)
             self.assertIn(F.GGUF_TRUNK_VIEW, problems2[0])
 
-    @mock.patch.object(F, "LOOP_ENGINE_READY", True)          # the engine supports Loop: the behaviour of the switch on
+    @mock.patch.dict(F.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
     def test_the_plan_counts_the_shards_the_sidecar_and_the_reader(self):
         with tempfile.TemporaryDirectory() as td:
             cat = mock.Mock()
@@ -446,7 +447,7 @@ class ControlHooks(unittest.TestCase):
         self.assertEqual(modelstate.drafting_for_family("dflash2", FAM), None)
         self.assertEqual(modelstate.drafting_for_family("off", FAM), "off")
 
-    @mock.patch.object(F, "LOOP_ENGINE_READY", True)          # the engine supports Loop: the behaviour of the switch on
+    @mock.patch.dict(F.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
     def test_the_plan_counts_loop_only_when_it_is_on(self):
         with tempfile.TemporaryDirectory() as td:
             cat = mock.Mock()
@@ -488,40 +489,73 @@ class Unchanged(unittest.TestCase):
 
 
 class LoopComing(unittest.TestCase):
-    """Loop (2 steps) is shown as coming until qwen4_family.LOOP_ENGINE_READY is True: `--loop on` behaves as off, with one plain line."""
+    """Loop (2 steps) is shown as coming until qwen4_family.LOOP_READY says the engine supports it for the model's source (strata | gguf) and the backend (cuda | hip | metal)."""
 
-    def test_the_switch_is_off_in_this_release(self):
-        self.assertFalse(F.LOOP_ENGINE_READY)
-        self.assertEqual(F.loop_word("on"), "off")
-        with mock.patch.object(F, "LOOP_ENGINE_READY", True):
-            self.assertEqual(F.loop_word("on"), "on")
-            self.assertEqual(F.loop_word("off"), "off")
+    GGUF_CUDA = {("gguf", "cuda"): True}
+
+    def test_the_table_is_all_coming_in_this_release(self):
+        self.assertEqual(set(F.LOOP_READY), {(s, b) for s in ("strata", "gguf") for b in ("cuda", "hip", "metal")})
+        self.assertFalse(any(F.LOOP_READY.values()))
+        for build in F.ALL_BUILDS:
+            for be in (None, "cuda", "hip", "metal"):
+                self.assertFalse(F.loop_ready(build, be), (build, be))
+        self.assertEqual((F.loop_source("UD-Q4_K_XL"), F.loop_source("Compact"), F.loop_source("Ultra")), ("gguf", "strata", "strata"))
+        self.assertFalse(F.loop_ready("Nope", "cuda"))
+        self.assertFalse(F.loop_ready("Compact", "sycl"))
         self.assertIn("coming", F.LOOP_COMING_NOTE)
         self.assertIn("coming soon", F.LOOP_COMING_LABEL.lower())
 
-    def test_launch_loop_on_becomes_off_with_one_line(self):
+    def test_only_the_patched_combination_is_ready(self):
+        with mock.patch.dict(F.LOOP_READY, self.GGUF_CUDA):
+            self.assertTrue(F.loop_ready("UD-Q4_K_XL"))                      # no backend means cuda
+            self.assertTrue(F.loop_ready("UD-Q4_K_XL", "cuda"))
+            for build in ("Compact", "Balanced", "Ultra"):
+                self.assertFalse(F.loop_ready(build, "cuda"), build)
+            for be in ("hip", "metal"):
+                self.assertFalse(F.loop_ready("UD-Q4_K_XL", be), be)
+
+    def test_the_note_names_the_combination_when_it_is_known(self):
+        self.assertIn("UD-Q4_K_XL on an NVIDIA card", F.loop_coming_note("UD-Q4_K_XL", "cuda"))
+        self.assertIn("Compact on an AMD card", F.loop_coming_note("Compact", "hip"))
+        self.assertEqual(F.loop_coming_note(), F.LOOP_COMING_NOTE)
+
+    def test_launch_keeps_the_choice_and_says_coming_for_the_model_and_the_card(self):
         ap = argparse.ArgumentParser()
         C.add_parsers(ap.add_subparsers(dest="cmd"))
         a = ap.parse_args(["launch", "--family", FAM, "--loop", "on"])
         s, notes = C.settings_from_args(a)
-        self.assertEqual(s.loop, "off")
-        self.assertEqual(sum(F.LOOP_COMING_NOTE in str(n) for n in notes), 1, notes)
-        with mock.patch.object(F, "LOOP_ENGINE_READY", True):
-            s, notes = C.settings_from_args(a)
-        self.assertEqual(s.loop, "on")
-        self.assertFalse(any(F.LOOP_COMING_NOTE in str(n) for n in notes))
+        self.assertEqual(s.loop, "on")                                       # whether it counts is decided per build and backend (check_qwen4, derive_config)
+        cards = [{"vendor": "nvidia", "arch": 89, "vram_gb": 24}]
+        for model in ("Compact", "UD-Q4_K_XL"):
+            out = S.check_qwen4(S.LaunchSettings(family=FAM, model=model, loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
+            self.assertTrue(any(n.text == F.loop_coming_note(model, "cuda") for n in out), model)
+            self.assertFalse(any(n.text == F.LOOP_HELP for n in out))
+        with mock.patch.dict(F.LOOP_READY, self.GGUF_CUDA):
+            gguf = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL", loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
+            self.assertTrue(any(n.text == F.LOOP_HELP for n in gguf))        # ready here: the help line, not "coming"
+            compact = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact", loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
+            self.assertTrue(any(n.text == F.loop_coming_note("Compact", "cuda") for n in compact))
+            amd = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL", loop="on"), vram_gb=24, ram_gb=64, vendor="amd", cards=[{"vendor": "amd", "arch": "gfx1100", "vram_gb": 24}])
+            self.assertTrue(any(n.text == F.loop_coming_note("UD-Q4_K_XL", "hip") for n in amd))
 
     def test_an_old_configs_loop_key_and_flags_are_stripped_and_nothing_is_downloaded(self):
-        saved = {"exe": "component:strata-q4-lite", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-compact", F.LOOP_CONFIG_KEY: "C:/m/Loop.safetensors",
-                 "args": ["--native", "C:/m/Q.strata", "--loop-adapter", "C:/m/Loop.safetensors", "--loop-passes", "2", "--loop-coda", "universal", "--loop-direct-t1"]}
+        flags = ["--loop-adapter", "C:/m/Loop.safetensors", "--loop-passes", "2", "--loop-coda", "universal", "--loop-direct-t1"]
+        saved = {"exe": "component:strata-q4-lite", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-compact", F.LOOP_CONFIG_KEY: "C:/m/Loop.safetensors", "args": ["--native", "C:/m/Q.strata", *flags]}
         for word in (None, "on"):
             cfg = R.derive_config(saved, S.LaunchSettings(family=FAM, loop=word), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
             self.assertNotIn(F.LOOP_CONFIG_KEY, cfg)
             for flag in F.ENGINE_LOOP_FLAGS:
                 self.assertNotIn(flag, cfg["args"])
-        out = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact", loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=[{"vendor": "nvidia", "arch": 89, "vram_gb": 24}])
-        self.assertTrue(any(n.text == F.LOOP_COMING_NOTE for n in out))
-        self.assertFalse(any(n.text == F.LOOP_HELP for n in out))
+        gguf = {**saved, "model_name": "qwen4-35b-a3b-ud-q4_k_xl"}
+        with mock.patch.dict(F.LOOP_READY, self.GGUF_CUDA):
+            kept = R.derive_config(gguf, S.LaunchSettings(family=FAM, loop="on"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+            self.assertIn(F.LOOP_CONFIG_KEY, kept)                           # UD-Q4_K_XL on CUDA: ready, kept
+            self.assertIn("--loop-adapter", kept["args"])
+            for cfg in (R.derive_config(saved, S.LaunchSettings(family=FAM, loop="on"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log"),          # Compact on CUDA
+                        R.derive_config({**gguf, "backend": "hip"}, S.LaunchSettings(family=FAM, loop="on"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log"),     # UD-Q4_K_XL on AMD
+                        R.derive_config({**gguf, "backend": "metal"}, S.LaunchSettings(family=FAM, loop="on"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")):  # on a Mac
+                self.assertNotIn(F.LOOP_CONFIG_KEY, cfg)
+                self.assertNotIn("--loop-adapter", cfg["args"])
 
 
 if __name__ == "__main__":

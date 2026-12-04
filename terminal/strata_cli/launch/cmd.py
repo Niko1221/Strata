@@ -386,10 +386,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     if getattr(a, "effort", None):                           # Qwen4-35B-A3B: the thinking effort (strata_control/qwen4_family.py EFFORTS)
         s.effort = a.effort
     if getattr(a, "loop", None):
-        from strata_control import qwen4_family as _q4
-        s.loop = _q4.loop_word(a.loop) if a.loop == "on" else a.loop
-        if a.loop == "on" and s.loop != "on":                          # Loop is coming: on behaves as off, with one plain line
-            notices.append(S.Notice("warn", _q4.LOOP_COMING_NOTE, ""))
+        s.loop = a.loop                                              # (whether it counts is decided per build and backend: check_qwen4 says "coming", derive_config leaves it out)
     if getattr(a, "ple", None):                              # Qwen4-35B-A3B (strata_control/qwen4_family.py): the PLE table, q4 or q8
         s.ple = a.ple
     if getattr(a, "tier", None):
