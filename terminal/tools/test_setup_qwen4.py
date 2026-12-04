@@ -364,7 +364,8 @@ class Install(unittest.TestCase):
     def test_a_pc_that_cannot_hold_the_build_is_told_not_refused(self):
         rc, w, says, _, _ = self.run_install(model="Ultra", vram_gb=12.0, ram=16)
         self.assertEqual(rc, 0)
-        self.assertTrue(any(s.startswith("warn") and "read from the drive" in s and "never wrong" in s for s in says), says)       # owner ruling: it runs, slower, never blocked
+        self.assertTrue(any(s.startswith("warn") and re.fullmatch(r"warn Ultra needs about \d+ GB; this PC has \d+ GB\.", s) for s in says), says)       # owner ruling: it runs, never blocked; ONE short factual line, no explanation
+        self.assertFalse(any("Memory plan" in s or "never wrong" in s or "least-used" in s or "read from the drive" in s for s in says), says)
         rc, w, says, _, _ = self.run_install(model="Compact", vram_gb=12.0, ram=64)                      # a 12 GB card: Compact runs (elastic memory on NVIDIA): no warning that says it is too big
         self.assertEqual(rc, 0)
         self.assertFalse(any("needs 13 GB of video memory" in s or "memory tiering lands" in s for s in says), says)

@@ -246,7 +246,7 @@ class Install(unittest.TestCase):
             self.assertNotIn(f, cfg["args"])
         self.assertEqual([Path(c[1]).name for c in ran], ["qwen4_strata_to_gguf.py", "iq_pack.py", "qwen4_strata_pack_fix.py", "qwen4_mtp_strata_to_gguf.py", "qwen4_vision_strata_to_gguf.py"])
         self.assertEqual(ran[-1][2:], ["--strata", str(folder / F.VISION_FILE), "--out", str(paths["mmproj"])])
-        self.assertTrue(any("Memory plan for this Mac" in s for s in says), says)
+        self.assertFalse(any("Memory plan" in s or "never wrong" in s or "share the one memory pool" in s for s in says), says)
 
     def test_loop_on_fetches_the_file_and_writes_the_qwen4exp_flags_with_mtp_still_on(self):
         rc, w, says, fetched, ran, root = self.run_install(model="Compact", loop="on")

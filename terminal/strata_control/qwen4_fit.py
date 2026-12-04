@@ -93,7 +93,7 @@ DISK_MARGIN_GB = 5.0
 
 #: how the memory is used, in words (no speed figure: nothing is measured yet)
 MODE_WORDS = {"resident": "the whole model in video memory", "hybrid": "video memory + RAM (part of the experts in RAM)", "unified": "one memory pool",
-              "drive": "video memory, RAM and the drive: the least-used parts are read from the drive (replies are slower, never wrong)", "short": "too little memory for this build"}
+              "drive": "video memory, RAM and the drive", "short": "too little memory for this build"}
 
 
 def gb(nbytes: float) -> float:
@@ -408,7 +408,8 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx
         spill = max(0.0, need - float(vram_gib or 0.0)) if vram_gib else need
         ram_need = ple_gib(p) + spill + OS_RESERVE_GIB
     if mode == "drive":
-        warnings.append(f"{b} with the {p} PLE table needs about {ram_need:.0f} GiB of memory in all (video memory and RAM together); this PC has less, so the least-used parts of the model are read from the drive. It runs, replies are slower, never wrong.")
+        have = float(ram_gib or 0.0) if (unified or metal) else float(vram_gib or 0.0) + float(ram_gib or 0.0)
+        warnings.append(f"{b} needs about {ram_need:.0f} GB; this PC has {have:.0f} GB.")
     elif strata_below_floor(b, vram_gib, unified, backend):
         warnings.append(f"A card of {vram_gib:.0f} GB holds only a small part of {b}: the rest of the model is read from RAM, which is slower.")
     elif not unified and vram_gib and vram_gib < COMPACT_COMFORT_GIB and b == "Compact":
