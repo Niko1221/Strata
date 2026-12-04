@@ -135,6 +135,7 @@ LOOP_HELP = LOOP_WORDS + " It has no effect while Effort is Off."
 # ("strata", "hip"): runtime evidence is the R9700 (RDNA4) only; RDNA2 / RDNA3 / gfx1151 are compile-checked (Q4-HIP, rx6000 / rx7900 / halo / rx9070 builds of strata-q4-lite with q4_loop.cu), see INT-0226.md.
 LOOP_READY = {("strata", "cuda"): True, ("strata", "hip"): True, ("strata", "metal"): True,
               ("gguf", "cuda"): True, ("gguf", "hip"): False, ("gguf", "metal"): True}
+LOOP_MTP_NOTE = "The draft layer is off while Loop (2 steps) is on."
 LOOP_COMING_NOTE = "Loop (2 steps) is coming: its engine support is not in this release yet, so it stays off."
 LOOP_COMING_LABEL = "Loop (2 steps) - coming soon"
 _BACKEND_WORDS = {"cuda": "an NVIDIA card", "hip": "an AMD card", "metal": "a Mac", "sycl": "an Intel Arc card"}
@@ -165,14 +166,22 @@ def loop_coda(build) -> str:
 
 
 def loop_engine_args(path, build=None, backend=None) -> list[str]:
-    """The engine's arguments with Loop ON (Q4-LOOP's real flags): `--loop-adapter <Loop file> --loop-passes 2 --loop-coda universal|compact`, and `--loop-direct-t1` (the server then runs requests with
-    thinking disabled at T=1 by itself; the Loop file has bypass_effort_off = true).  Loop OFF passes nothing at all.  The engine clamps the lookup window itself."""
+    """The engine's arguments with Loop ON (Q4-LOOP's real flags): `--loop-adapter <Loop file> --loop-passes 2 --loop-coda universal|compact`.  NEVER `--loop-direct-t1`: no engine takes it (the `strata`
+    engine exits 2 on it, the standalone host skips it); it is the Python server's own option, which serve/qwen4_kind.loop_direct_default turns on from the config's Loop key (the server then sends
+    loop_passes=1 for requests with thinking disabled; the Loop file has bypass_effort_off = true).  Loop OFF passes nothing at all.  The engine clamps the lookup window itself."""
     if not path:
         return []
     if loop_source(build) == "strata" and str(backend or "").strip().lower() != "metal":   # a .strata tier on a Mac runs `strata` (qwen4exp): the GGUF spelling below, with the tier's coda (compact only for Compact)
         # the standalone strata-q4-lite engine (cuda / hip): the SAME names as the GGUF engine (--loop-adapter F --loop-passes 2); never --loop-coda (auto: compact on the
-        return [ENGINE_FILE_FLAGS["loop"], str(path), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS)]      # Compact tier, universal otherwise: the engine decides) and never --loop-direct-t1 (the Python server's own option)
-    return [ENGINE_FILE_FLAGS["loop"], str(path), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS), ENGINE_LOOP_CODA_FLAG, loop_coda(build), ENGINE_LOOP_DIRECT_FLAG]
+        return [ENGINE_FILE_FLAGS["loop"], str(path), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS)]      # Compact tier, universal otherwise: the engine decides)
+    return [ENGINE_FILE_FLAGS["loop"], str(path), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS), ENGINE_LOOP_CODA_FLAG, loop_coda(build)]
+
+
+def loop_drops_mtp(build, backend=None, loop=None) -> bool:
+    """Does the Loop stand in for the draft layer?  Yes on the GGUF build (CUDA, Metal: Q4-LOOP has not run the MTP drafter together with --loop-adapter on the `strata` engine) and on a .strata tier
+    on the standalone strata-q4-lite (the engine turns it off with the Loop); NOT on a .strata tier on a Mac (measured: MTP works there with the Loop).  The start has no `--mtp` and, where it needs
+    one (the GGUF pack), the plain `--spec 2`.  `loop` is the Loop file's path or None (Loop off: nothing changes)."""
+    return bool(loop) and loop_ready(build, backend) and (is_gguf_build(build) or uses_standalone_host(build, backend))
 
 
 
@@ -228,7 +237,8 @@ BACKENDS = ("cuda", "hip", "metal", "sycl")   # NVIDIA, AMD (discrete + Strix Ha
 ENGINE_FILE_FLAGS = {"model": "--native", "ple": "--ple-gguf", "mtp": "--mtp", "vision": "--vision", "loop": "--loop-adapter"}
 ENGINE_LOOP_STEPS_FLAG = "--loop-passes"      # the number of passes (2; 3 also works, costs more: keep 2)
 ENGINE_LOOP_CODA_FLAG = "--loop-coda"         # compact | universal (loop_coda(build))
-ENGINE_LOOP_DIRECT_FLAG = "--loop-direct-t1"  # a bare flag, only with Loop on
+ENGINE_LOOP_DIRECT_FLAG = "--loop-direct-t1"  # the Python SERVER's flag, never an engine argument (kept here only so Loop off and a stale config strip it)
+LOOP_DIRECT_CONFIG_KEY = "loop_direct_t1"   # the run config key the server reads (true while Loop is on: requests with Effort Off send loop_passes=1)
 ENGINE_LOOP_FLAGS = (ENGINE_FILE_FLAGS["loop"], ENGINE_LOOP_STEPS_FLAG, ENGINE_LOOP_CODA_FLAG, ENGINE_LOOP_DIRECT_FLAG)   # every Loop flag: stripped together when Loop is off
 ENGINE_FLAGS_VERIFIED = True          # ENGINE_FILE_FLAGS is the table of the GGUF build on the qwen4exp engine (Q4-GGUF ran the real model with it); the .strata builds have STRATA_BUILD_FLAGS below
 #: THE command line of the standalone strata-q4-lite engine, for the SOURCE "strata" (the Compact / Balanced / Ultra .strata builds): Q4-CORE's CORE-API.md section 0 (2026-12-04).  The engine
@@ -317,6 +327,8 @@ FILES = {
 }
 BUILD_ABOUT = {
     "UD-Q4_K_XL": "Unsloth's UD-Q4_K_XL GGUF of the model (community-supported); prepared for the engine at install",
+    "UD-IQ4_XS": "Unsloth's UD-IQ4_XS GGUF of the model (community-supported): faster, fits fully on a 24 GB card; prepared for the engine at install",
+    "UD-IQ3_XXS": "Unsloth's UD-IQ3_XXS GGUF of the model (community-supported): the smallest, for 12 to 16 GB cards; prepared for the engine at install",
     "Compact": "the smallest build: for a 12 to 16 GB graphics card, or a Mac or PC with limited memory",
     "Balanced": "the middle build: for a 24 GB graphics card",
     "Ultra": "the best quality: for a card of 32 GB or more",
@@ -327,23 +339,36 @@ BUILD_ABOUT = {
 #: ONE table.  The files: the model in two shards (shard 2 holds the PLE table, per_layer_token_embd 11.5 GB IQ4_NL, which the engine reads with --ple-gguf), the MTP sidecar
 #: MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf (setup builds the engine's rt file from it with tools/mtp_qwen4_rt.py) and mmproj-BF16.gguf for pictures.  Install runs tools/qwen4_split_gguf.py (it writes a
 #: 40-block trunk view, trunk40.gguf) and then iq_pack.  Engine argv: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4.
-GGUF_BUILDS = ("UD-Q4_K_XL",)
-GGUF_BUILD = "UD-Q4_K_XL"
+GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS")      # Unsloth's quants (owner 2026-12-04: "all quants able to be picked"); the first is the default pick
+GGUF_BUILD = "UD-Q4_K_XL"                                     # the default GGUF build (the old single name: every caller that names no quant means this one)
 GGUF_TITLE = "UD-Q4_K_XL (Unsloth GGUF)"
 ALL_BUILDS = BUILDS + GGUF_BUILDS
 GGUF_REPO = "unsloth/Qwen4-35B-A3B-GGUF"                   # public Hugging Face, never re-hosted
 GGUF_REVISION = "85a51187d937d87d799be9a10fa30732ee31432c"   # pinned by Q4-GGUF (2026-12-04); setup.py builds the file addresses from the repo, this revision and the path
-#: role -> (local file name, bytes, sha256 = the HF LFS oid, checked after the download); verified on the real model by Q4-GGUF (36-probe golden top-1 0.97691, KL 0.015312 vs BF16)
+#: THE per-quant table (all three at the SAME revision, pinned by Q4-GGUF 2026-12-04).  Only shard 1 differs per quant: (local name, bytes, sha256 = the HF LFS oid, checked after the download).  `trunk_view` is the
+#: size of the prepared trunk view (qwen4_split_gguf) and `pack` the iq_pack output, `extra_gb` the disk the install writes beyond the download (trunk view + pack + the drafter runtime), `vram_min_gib` the
+#: card that holds the trunk (below it the rest streams from RAM: a warning, never a block), `top1`/`kl` the golden probe against BF16.  trunk_view for UD-IQ4_XS is an ESTIMATE (not run); every other number was measured.
+GGUF_QUANTS = {
+    "UD-Q4_K_XL": {"title": "UD-Q4_K_XL (Unsloth GGUF)", "hint": "the default Unsloth pick", "top1": 0.9769, "kl": 0.0153, "vram_min_gib": 22.0, "extra_gb": 27.0, "trunk_view": 24_125_226_112, "pack": 782_000_000,
+                   "shard1": ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 24_719_106_144, "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8")},
+    "UD-IQ4_XS": {"title": "UD-IQ4_XS (Unsloth GGUF)", "hint": "faster, fits fully on a 24 GB card", "top1": 0.9705, "kl": 0.0207, "vram_min_gib": 20.0, "extra_gb": 23.0, "trunk_view": 20_000_000_000, "pack": 800_000_000,
+                  "shard1": ("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20_516_282_464, "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c")},
+    "UD-IQ3_XXS": {"title": "UD-IQ3_XXS (Unsloth GGUF)", "hint": "the smallest, for 12 to 16 GB cards", "top1": 0.9644, "kl": 0.0337, "vram_min_gib": 16.0, "extra_gb": 19.5, "trunk_view": 16_728_177_792, "pack": 819_744_211,
+                   "shard1": ("Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", 17_214_963_808, "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb")},
+}
+#: the files every quant shares, by role -> (local name, bytes, sha256).  Shard 2 (the PLE / n-gram table, IQ4_NL) is BYTE-IDENTICAL in all three quants: ONE local name and one download per folder (it keeps the
+#: name it always had, so an existing UD-Q4_K_XL install is already complete); the picture reader is one file at the repo root; `mtp` is Unsloth's optional sidecar (the drafter is built, see GGUF_MTP_CHAIN).
+#: `shard1` here is the DEFAULT build's (the old single-build name; gguf_files(build) swaps in another quant's).
 GGUF_FILES = {
-    "shard1": ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 24_719_106_144, "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"),
-    "shard2": ("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", 11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),     # the PLE / n-gram table (IQ4_NL)
+    "shard1": GGUF_QUANTS[GGUF_BUILD]["shard1"],
+    "shard2": ("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", 11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),     # the PLE / n-gram table (IQ4_NL), the same bytes in every quant
     "mtp": ("mtp-Qwen4-35B-A3B-Q8_0.gguf", 2_006_805_984, "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89"),
     "mmproj": ("mmproj-BF16.gguf", 902_822_144, "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"),
 }
-#: where a file is in the repo (the local name is the last part: every file lands beside the others)
-GGUF_REMOTE = {"shard1": "UD-Q4_K_XL/" + GGUF_FILES["shard1"][0], "shard2": "UD-Q4_K_XL/" + GGUF_FILES["shard2"][0], "mtp": "MTP/" + GGUF_FILES["mtp"][0], "mmproj": GGUF_FILES["mmproj"][0]}
-#: extra disk the install needs beyond the download (Q4-GGUF): the trunk view 24.1 GB, the pack 0.78 GB and the MTP runtime 1.9 GB
-GGUF_INSTALL_EXTRA_GB = 27.0
+#: where a file is in the repo (the local name is the last part: every file lands beside the others).  Shard 2 is fetched from the UD-Q4_K_XL folder for every quant (identical bytes, one local name).
+GGUF_REMOTE = {"shard1": GGUF_BUILD + "/" + GGUF_FILES["shard1"][0], "shard2": GGUF_BUILD + "/" + GGUF_FILES["shard2"][0], "mtp": "MTP/" + GGUF_FILES["mtp"][0], "mmproj": GGUF_FILES["mmproj"][0]}
+#: extra disk the install needs beyond the download of the default build (see GGUF_QUANTS[...]["extra_gb"]): the trunk view 24.1 GB, the pack 0.78 GB and the MTP runtime
+GGUF_INSTALL_EXTRA_GB = GGUF_QUANTS[GGUF_BUILD]["extra_gb"]
 GGUF_TRUNK_VIEW = "trunk40.gguf"                             # written by tools/qwen4_split_gguf.py beside the shards
 GGUF_MTP_RT = "mtp-rt"                                       # the drafter runtime the engine reads (built at install by the BF16 route below)
 #: THE drafter of the GGUF build (#7779's BF16 route, owner 2026-12-04): built at install from the public Qwen repo at the PINNED revision (HF_REVISION), only the `mtp.*` tensors by range requests (resumable, never
@@ -355,7 +380,7 @@ GGUF_MTP_PACKED = "mtp-q8_0.gguf"
 MTP_SPEC_CONFIG_KEY = "qwen4_mtp_spec"                       # the run config's K of `--spec K` (an int; setup and the launcher write it from the card, serve uses it, default 3)
 GGUF_SPLIT_TOOL = "tools/qwen4_split_gguf.py"
 GGUF_MTP_TOOL = "tools/mtp_qwen4_rt.py"
-GGUF_PACK_NAME = "pack-UD-Q4_K_XL"                           # the iq_pack output folder (data/packs/<tag>), the engine's --pack
+GGUF_PACK_NAME = "pack-UD-Q4_K_XL"                           # the iq_pack output folder of the default build (data/packs/<tag>), the engine's --pack; gguf_pack_name(build) for the others
 GGUF_PROFILE_FILE = "expert-profile-40x256.bin"              # a uniform 40-layer x 256-expert STRP profile (write_uniform_profile): tools/make_profile.py is hard-wired to 48 layers
 #: the engine's start flags that Q4-GGUF ran the real model with (strata --serve --pack P --native T --native-dense-gguf T --ple-gguf SHARD2 --expert-profile F --expert-cache auto --prefill 4096
 #: --max-context N --kv fp16 --vram-reserve-mib 512 --spec 2).  A native pack needs --spec >= 2 even for plain decode.  With MTP: --mtp <rt> --spec 4 --spec-min-p 0.5 in place of --spec 2.
@@ -409,12 +434,12 @@ def metal_engine_args(paths: dict, ple, ctx=None, vision: bool = False, loop=Non
     `vision`: the bare `--vision` (the picture reader itself is the config's "vision" section, metal_vision_section), like the GGUF build and Flash-Next."""
     out = ["--pack", str(paths["pack"]), "--native", str(paths["gguf"]), "--native-dense-gguf", str(paths["gguf"]), "--ple-gguf", str(ple), "--expert-profile", str(paths["profile"]), *METAL_RUN_ARGS,
            *METAL_SPEC_ARGS]
-    if loop:                                                  # Loop (2 steps): `--loop-adapter F --loop-passes 2 --loop-coda compact|universal --loop-direct-t1`; MTP stays on with it on Metal
+    if loop:                                                  # Loop (2 steps): `--loop-adapter F --loop-passes 2 --loop-coda compact|universal`; MTP stays on with it on Metal
         out += loop_engine_args(loop, build, "metal")
     if vision:
         out += ["--vision"]
     if ctx:
-        out += ["--max-context", str(int(ctx))]
+        out += ["--max-context", str(qwen4_fit.clamp_context(build, ctx))]        # the .strata tiers: up to 512K (qwen4_fit.CONTEXTS_STRATA)
     return out
 
 
@@ -522,11 +547,62 @@ def is_gguf_build(build) -> bool:
     return build in GGUF_BUILDS
 
 
-def gguf_files_of(vision: bool = DEFAULT_VISION, mtp: bool = False) -> list[str]:
+def _quant(build) -> str:
+    """The quant a caller means: an unknown or empty build is the default GGUF build (the old single name)."""
+    return build if build in GGUF_QUANTS else GGUF_BUILD
+
+
+def gguf_files(build=None) -> dict:
+    """role -> (local name, bytes, sha256) of one quant: the shared files plus that quant's shard 1."""
+    out = dict(GGUF_FILES)
+    q = _quant(build)
+    if q != GGUF_BUILD:
+        out["shard1"] = GGUF_QUANTS[q]["shard1"]
+    return out
+
+
+def gguf_remote(build=None) -> dict:
+    """role -> the path of the file in the repo, for one quant (shard 2 is the same bytes in every folder: one fetch)."""
+    q = _quant(build)
+    out = dict(GGUF_REMOTE)
+    out["shard1"] = q + "/" + gguf_files(q)["shard1"][0]
+    return out
+
+
+def gguf_pack_name(build=None) -> str:
+    return "pack-" + _quant(build)
+
+
+def gguf_trunk_view(build=None) -> str:
+    """The prepared trunk view's file name: `trunk40.gguf` for the default build (what every earlier install wrote), `trunk40-<quant>.gguf` for another, so two quants share one folder."""
+    q = _quant(build)
+    return GGUF_TRUNK_VIEW if q == GGUF_BUILD else GGUF_TRUNK_VIEW.replace(".gguf", "-" + q + ".gguf")
+
+
+def gguf_title(build=None) -> str:
+    return GGUF_QUANTS[_quant(build)]["title"]
+
+
+def gguf_about(build=None) -> str:
+    q = _quant(build)
+    return f"Unsloth's {q} GGUF of the model, community-supported (the same engine reads it); setup prepares it for the engine, which takes a few minutes"
+
+
+def build_of_gguf_file(path) -> str | None:
+    """"Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" (or the trunk view of a quant) -> "UD-IQ4_XS"; shard 2 and the picture reader name no quant; None for anything else."""
+    name = str(path or "").replace("\\", "/").rsplit("/", 1)[-1]
+    for b in GGUF_BUILDS:
+        if name == GGUF_QUANTS[b]["shard1"][0] or name == gguf_trunk_view(b):
+            return b
+    return None
+
+
+def gguf_files_of(vision: bool = DEFAULT_VISION, mtp: bool = False, build=None) -> list[str]:
     """The file names of the GGUF build, in download order: shard 1, shard 2 (the PLE table), then the picture reader.  The drafter is NOT a download any more (it is built at install from the Qwen repo,
     GGUF_MTP_CHAIN): `mtp=True` adds Unsloth's own 1.95 GB sidecar GGUF, an optional role kept defined for a person who wants that file."""
     order = ["shard1", "shard2"] + (["mmproj"] if vision else []) + (["mtp"] if mtp else [])
-    return [GGUF_FILES[r][0] for r in order]
+    files = gguf_files(build)
+    return [files[r][0] for r in order]
 
 
 def write_uniform_profile(path, n_layer: int = 40, n_expert: int = 256) -> None:
@@ -571,7 +647,7 @@ def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, 
     out += loop_engine_args(loop, GGUF_BUILD)             # the GGUF build's coda is universal
     if vision:
         out += ["--vision"]                      # a bare flag: the picture reader is the run config's "vision" section (strata-vision with the mmproj), as for Flash-Next
-    out += (([ENGINE_FILE_FLAGS["mtp"], str(mtp_rt)] + gguf_spec_args(spec_k)) if mtp_rt else GGUF_PLAIN_SPEC)
+    out += (([ENGINE_FILE_FLAGS["mtp"], str(mtp_rt)] + gguf_spec_args(spec_k)) if mtp_rt and not loop_drops_mtp(GGUF_BUILD, backend, loop) else GGUF_PLAIN_SPEC)      # Loop on: no --mtp (loop_drops_mtp)
     if ctx:
         out += ["--max-context", str(int(ctx))]
         out += kv_resident_args(vram_gb, ram_gb, ctx, unified=unified, kv=kv if kv in KV_CHOICES["gguf"] else KV_DEFAULT["gguf"])
@@ -660,7 +736,7 @@ def engine_args(model: str | os.PathLike, *, ple: str | os.PathLike | None = Non
     if ple:
         out += [f["ple"], str(ple)]
     if ctx:
-        out += [f["ctx"], str(int(ctx))]
+        out += [f["ctx"], str(qwen4_fit.clamp_context(None, ctx))]        # a .strata build takes up to 512K (qwen4_fit.CONTEXTS_STRATA): the largest it takes goes to the engine
     if device is not None:
         out += [f["device"], str(int(device))]
     out += strata_kv_args(kv, build_of_file(model), backend)            # `--kv int8` (the engine's own default is fp16): only once the host takes the flag (KV_READY), else nothing

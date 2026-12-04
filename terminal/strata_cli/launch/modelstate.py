@@ -239,10 +239,11 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
         if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
             from strata_control import hy4_family, inkling_family, ling32_family, qwen4_family
             fam_mod = inkling_family if family == "inkling-2-mini" else ling32_family if family == "ling-3.2-air" else qwen4_family if family == "qwen4-35b-a3b" else hy4_family
-            if family == "qwen4-35b-a3b" and model == "UD-Q4_K_XL":      # the fourth build: Unsloth's GGUF, in two shards (shard 2 holds the PLE table), the MTP gguf, the picture reader
+            if family == "qwen4-35b-a3b" and fam_mod.is_gguf_build(model):      # a GGUF build (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS): Unsloth's file, in two shards (shard 2 holds the PLE table), the MTP gguf, the picture reader
                 from strata_control import qwen4_fit
-                st.on_disk_gb = sum(p.stat().st_size for p in (folder / fam_mod.GGUF_FILES[r][0] for r in ("shard1", "shard2")) if p.is_file()) / 1e9
-                if not all((folder / fam_mod.GGUF_FILES[r][0]).is_file() for r in ("shard1", "shard2")):
+                gfiles = fam_mod.gguf_files(model)
+                st.on_disk_gb = sum(p.stat().st_size for p in (folder / gfiles[r][0] for r in ("shard1", "shard2")) if p.is_file()) / 1e9
+                if not all((folder / gfiles[r][0]).is_file() for r in ("shard1", "shard2")):
                     st.parts.append(Part("weights", "the model", max(st.total_gb - st.on_disk_gb, 0.0)))
                 if mtp != "off" and not (folder / fam_mod.GGUF_MTP_RT / "dense.bin").is_file():          # the drafter is built at install, not downloaded
                     st.parts.append(Part("mtp", "the draft layer", round(qwen4_fit.GGUF_MTP_BYTES / 1e9, 2)))

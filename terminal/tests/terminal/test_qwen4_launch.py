@@ -174,6 +174,9 @@ class Sidecars(unittest.TestCase):
         saved = {**self.base, F.LOOP_CONFIG_KEY: str(self.td / F.LOOP_FILE)}
         self.assertNotIn(F.LOOP_CONFIG_KEY, R.derive_config(saved, S.LaunchSettings(family=FAM, loop="off"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log"))
         self.assertNotIn("--loop", self.d(loop="on")["args"])                         # a key, not an argument: serve makes the flags
+        self.assertIs(self.d(loop="on")[F.LOOP_DIRECT_CONFIG_KEY], True)             # the server's own option as a config key, never an engine flag
+        self.assertNotIn("--loop-direct-t1", self.d(loop="on")["args"])
+        self.assertNotIn(F.LOOP_DIRECT_CONFIG_KEY, self.d())
         with_args = {**self.base, "args": [*self.base["args"], "--loop-adapter", str(self.td / F.LOOP_FILE), "--loop-passes", "2", "--loop-coda", "universal", "--loop-direct-t1"], F.LOOP_CONFIG_KEY: str(self.td / F.LOOP_FILE)}
         off = R.derive_config(with_args, S.LaunchSettings(family=FAM, loop="off"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")      # setup writes the flags into the arguments too: off takes them out
         for flag in F.ENGINE_LOOP_FLAGS:
@@ -415,6 +418,137 @@ class GgufBuild(unittest.TestCase):
         self.assertEqual(F.BUILDS, ("Compact", "Balanced", "Ultra"))
         self.assertEqual(qwen4_fit.ORDER, ("Compact", "Balanced", "Ultra"))
         self.assertNotEqual(qwen4_fit.recommend(32, 128)["build"], "UD-Q4_K_XL")        # never recommended
+
+
+class Quants(unittest.TestCase):
+    """The three Unsloth GGUF quants (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS) in `strata launch`: one flow, and the TUI offers the same Loop (2 steps) and 512K / 1M context as the app's table for the
+    .strata builds AND the GGUF builds (the app's side is app/host/tests/qwen4-family.test.mjs)."""
+    ALL = ("Compact", "Balanced", "Ultra") + F.GGUF_BUILDS
+    CARD = [{"vendor": "nvidia", "arch": 89, "vram_gb": 24}]
+
+    def test_the_model_list_and_the_context_menu_reach_512k_and_1m_for_every_build(self):
+        from strata_cli.launch.catalog import Catalog
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {F.SHOW_ENV: "1"}):
+            cat = Catalog(src=Path(__file__).resolve().parents[2], root=Path(d))
+            for b in self.ALL:
+                menu = cat.contexts_for(FAM, b)
+                self.assertIn(524288, menu, b)                                              # 512K
+                self.assertEqual(menu, qwen4_fit.contexts_for(b), b)                              # one maximum per source: 1M for the GGUF builds, 512K for the .strata builds
+                self.assertEqual(1048576 in menu, b in F.GGUF_BUILDS, b)
+                self.assertEqual(cat.model_name_of(FAM, b), "qwen4-35b-a3b-" + b.lower())
+                self.assertEqual(cat.model_folder(Path(d), FAM, b), Path(d) / "models" / FAM)   # one folder for every build: the shared shard 2 and picture reader are found
+            self.assertEqual(S.context_label(524288), "512K")
+            self.assertEqual(S.context_label(1048576), "1M")
+
+    def test_every_build_offers_loop_two_steps_on_cuda_and_says_the_same_line(self):
+        for b in self.ALL:
+            for backend_vendor in ("nvidia", "apple"):
+                out = S.check_qwen4(S.LaunchSettings(family=FAM, model=b, loop="on", context=1048576), vram_gb=48, ram_gb=128, vendor=backend_vendor, unified=backend_vendor == "apple",
+                                    cards=[{"vendor": backend_vendor, "arch": 89, "vram_gb": 48}])
+                texts = [n.text for n in out]
+                self.assertIn(F.LOOP_HELP, texts, (b, backend_vendor))                       # Loop (2 steps) is offered, not "coming soon"
+                self.assertFalse(any("coming" in t.lower() and "Loop" in t for t in texts), (b, backend_vendor, texts))
+                self.assertTrue(F.loop_ready(b, "metal" if backend_vendor == "apple" else "cuda"), b)
+            self.assertFalse(any(n.level == "error" for n in out), b)
+
+    def setUp(self):
+        patcher = mock.patch.dict(F.FILES, {n: (1, sha) for n, (_s, sha) in F.FILES.items()})          # the fixtures are one byte: the real pins would not match them
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_launch_writes_the_context_and_loop_for_every_quant_at_1m(self):
+        for b in F.GGUF_BUILDS:
+            with self.subTest(build=b), tempfile.TemporaryDirectory() as td:
+                td = Path(td)
+                trunk = td / F.gguf_trunk_view(b)
+                for name in (trunk.name, F.LOOP_FILE, F.GGUF_FILES["shard2"][0]):
+                    (td / name).write_bytes(b"x")
+                base = {**BASE, "model_name": F.model_key(b), "args": ["--native", str(trunk), "--native-dense-gguf", str(trunk), "--ple-gguf", str(td / F.GGUF_FILES["shard2"][0]), "--kv", "int8",
+                                                                      "--max-context", "131072", "--spec", "2"]}
+                for ctx in (524288, 1048576):
+                    chosen = S.LaunchSettings(family=FAM, model=b, port=8123, context=ctx, loop="on")
+                    args = R.apply_choices(base, chosen)["args"]                                  # the engine command of this launch
+                    self.assertEqual(value(args, "--max-context"), str(ctx), b)
+                    self.assertEqual(value(args, "--kv"), "int8", b)
+                    self.assertNotIn("--max-ctx", args)
+                    cfg = R.derive_config(base, chosen, bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+                    self.assertEqual(cfg[F.LOOP_CONFIG_KEY], str(td / F.LOOP_FILE), b)         # Loop on: the key (serve writes --loop-adapter F --loop-passes 2 --loop-coda universal)
+                self.assertEqual(F.loop_engine_args(td / F.LOOP_FILE, b), ["--loop-adapter", str(td / F.LOOP_FILE), "--loop-passes", "2", "--loop-coda", "universal"])
+                off = R.derive_config(base, S.LaunchSettings(family=FAM, model=b, port=8123, context=1048576, loop="off"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+                self.assertNotIn(F.LOOP_CONFIG_KEY, off)                                    # off by default, off when asked
+
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)
+    def test_launch_writes_the_context_and_loop_for_the_strata_builds_at_1m(self):
+        for b in F.BUILDS:
+            with self.subTest(build=b), tempfile.TemporaryDirectory() as td:
+                td = Path(td)
+                model = td / f"Qwen4-35B-A3B-{b}.strata"
+                for name in (model.name, F.LOOP_FILE):
+                    (td / name).write_bytes(b"x")
+                base = {**BASE, "model_name": F.model_key(b), "args": ["--native", str(model), "--ctx", "32768"]}
+                for ctx in (524288, 1048576):                   # one maximum per source: a 1M ask is written as 512K for a .strata build
+                    chosen = S.LaunchSettings(family=FAM, model=b, port=8123, context=ctx, loop="on")
+                    self.assertEqual(value(R.apply_choices(base, chosen)["args"], "--max-ctx"), "524288", b)
+                    cfg = R.derive_config(base, chosen, bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+                    self.assertEqual(cfg[F.LOOP_CONFIG_KEY], str(td / F.LOOP_FILE), b)
+
+    def test_adopt_finds_each_quant_by_its_own_trunk_view_and_the_shared_shard_2(self):
+        for b in F.GGUF_BUILDS:
+            with self.subTest(build=b), tempfile.TemporaryDirectory() as td:
+                td = Path(td)
+                folder = td / "models" / FAM
+                folder.mkdir(parents=True)
+                for name in (F.gguf_trunk_view(b), F.GGUF_FILES["shard2"][0], F.GGUF_FILES["mmproj"][0]):
+                    (folder / name).write_bytes(b"x")
+                (folder / F.GGUF_MTP_RT).mkdir()
+                tag = F.model_key(b)
+                tok = td / "packs" / tag / "tokenizer"
+                tok.mkdir(parents=True)
+                (tok / "tokenizer.json").write_text("{}", encoding="utf-8")
+                cfg, problems = adopt.plan(family=FAM, model=b, model_dir=folder, data_dir=td, src=td, context=1048576, kv=None, model_name=tag, family_def={}, log=td / "x.log", backend="cuda",
+                                           pack_name=tag)
+                self.assertEqual(problems, [], b)
+                self.assertEqual(value(cfg["args"], "--native"), str(folder / F.gguf_trunk_view(b)))
+                self.assertEqual(value(cfg["args"], "--ple-gguf"), str(folder / F.GGUF_FILES["shard2"][0]))
+                self.assertEqual(value(cfg["args"], "--max-context"), "1048576")
+                self.assertEqual(cfg["model_name"], tag)
+                self.assertEqual(cfg["exe"], "component:strata-q4-lite")
+                self.assertEqual(F.build_of_model_name(cfg["model_name"]), b)
+                (folder / F.gguf_trunk_view(b)).unlink()
+                cfg2, problems2 = adopt.plan(family=FAM, model=b, model_dir=folder, data_dir=td, src=td, context=32768, kv=None, model_name=tag, family_def={}, log=td / "x.log", backend="cuda",
+                                             pack_name=tag)
+                self.assertIsNone(cfg2)
+                self.assertIn(F.gguf_trunk_view(b), problems2[0])
+
+    def test_the_notices_name_the_quant_and_size_the_memory_per_quant(self):
+        for b in F.GGUF_BUILDS:
+            out = S.check_qwen4(S.LaunchSettings(family=FAM, model=b, ple="q8"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=self.CARD)
+            texts = [n.text for n in out]
+            self.assertTrue(any(F.gguf_title(b) in t and "community-supported" in t for t in texts), (b, texts))
+            self.assertTrue(any("--ple is not used" in t and b in t for t in texts), b)
+            short = S.check_qwen4(S.LaunchSettings(family=FAM, model=b), vram_gb=8, ram_gb=16, vendor="nvidia", cards=[{"vendor": "nvidia", "arch": 89, "vram_gb": 8}])
+            self.assertTrue(any("needs about" in n.text and b in n.text for n in short), b)               # a warning, never an error
+            self.assertTrue(all(n.level == "warn" for n in short), b)
+        small = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-IQ3_XXS", context=131072), vram_gb=12, ram_gb=64, vendor="nvidia", cards=[{"vendor": "nvidia", "arch": 89, "vram_gb": 12}])
+        self.assertFalse(any("needs about" in n.text for n in small))                                    # 12 GB with 64 GB of RAM: the smallest quant fits the memory plan
+
+    def test_the_modelstate_counts_each_quants_own_shard_1(self):
+        for b in F.GGUF_BUILDS:
+            with self.subTest(build=b), tempfile.TemporaryDirectory() as td:
+                cat = mock.Mock()
+                cat.data_dir.return_value = td
+                folder = Path(td) / "models" / FAM
+                folder.mkdir(parents=True)
+                cat.model_folder.return_value = folder
+                cat.rows.return_value = []
+                cat.installed_config.return_value = None
+                st = modelstate.assess(cat, FAM, b, vision="on", data_dir=td, rows=[], mtp="auto", use_installed=False)
+                self.assertEqual([p.kind for p in st.parts], ["weights", "mtp", "mmproj"], b)
+                (folder / F.GGUF_FILES["shard2"][0]).write_bytes(b"x")                              # the shared shard 2 alone does not complete this quant
+                (folder / F.GGUF_FILES["mmproj"][0]).write_bytes(b"x")
+                self.assertIn("weights", [p.kind for p in modelstate.assess(cat, FAM, b, vision="on", data_dir=td, rows=[], mtp="off", use_installed=False).parts], b)
+                (folder / F.gguf_files(b)["shard1"][0]).write_bytes(b"x")
+                self.assertNotIn("weights", [p.kind for p in modelstate.assess(cat, FAM, b, vision="on", data_dir=td, rows=[], mtp="off", use_installed=False).parts], b)
 
 
 class ControlHooks(unittest.TestCase):

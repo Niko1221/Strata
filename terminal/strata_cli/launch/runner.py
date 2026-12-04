@@ -330,7 +330,8 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
             from strata_control import qwen4_family as _q4
             q4b = _q4.build_of_model_name(cfg.get("model_name")) or _q4.build_of_file(_q4.model_arg(args))
             if s.context:
-                put("--max-context" if _q4.is_gguf_build(q4b) else "--max-ctx", str(int(s.context)))
+                from strata_control import qwen4_fit as _q4f
+                put("--max-context" if _q4.is_gguf_build(q4b) else "--max-ctx", str(_q4f.clamp_context(q4b, s.context)))      # one maximum per source: 512K for the .strata builds, 1M for the GGUF builds
             installed_kv = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--kv"), None)      # what setup wrote (possibly stepped down for the context): kept unless this launch names a format
             while "--kv" in args:
                 at = args.index("--kv")
@@ -947,6 +948,10 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             found_loop = qwen4_family.find_file(qwen4_family.LOOP_FILE, qwen4_family.model_arg(cfg.get("args")))
             if found_loop is not None:
                 cfg[qwen4_family.LOOP_CONFIG_KEY] = str(found_loop)
+        if cfg.get(qwen4_family.LOOP_CONFIG_KEY) and qwen4_family.loop_ready(qwen4_family.build_of_model_name(cfg.get("model_name")), cfg.get("backend")):
+            cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True       # the server's own option (thinking off: loop_passes=1), never an engine flag
+        else:
+            cfg.pop(qwen4_family.LOOP_DIRECT_CONFIG_KEY, None)
         if isinstance(cfg.get("args"), list) and (s.vision in ("off", "no") or not qwen4_family.vision_ready(q4_build, cfg.get("backend"))):         # pictures: off (or a .strata build, whose engine reads none yet) takes the Vision flag out of this start
             cargs = [str(a) for a in cfg["args"]]
             vflag = qwen4_family.ENGINE_FILE_FLAGS["vision"]
@@ -1431,8 +1436,9 @@ class Runner:
         found = shape_engine.find(shape, root, full=False, title=title)
         self.emit("engine", shape_engine.WORDS["ready"].format(model=name, version=found.version, backend=found.backend), 100)
         from strata_control import qwen4_family
-        if self.is_qwen4() and getattr(self.s, "model", None) in qwen4_family.BUILDS:       # a .strata build needs the second program of the component: an older package has only `strata`
-            if qwen4_family.engine_has_program(root) is False:
+        if self.is_qwen4() and getattr(self.s, "model", None) in qwen4_family.BUILDS:       # a .strata build on NVIDIA / AMD needs the second program of the component: an older package has only `strata`
+            # (a Mac runs the .strata tiers on `strata` through the converted file: no second program, so no line there)
+            if qwen4_family.uses_standalone_host(self.s.model, self.loop_backend() or ("metal" if sys.platform == "darwin" else None)) and qwen4_family.engine_has_program(root) is False:
                 self.emit("engine", shape_engine.needs_newer_words(shape, title), 100, level="warn")
 
     def needed_engine(self) -> tuple[int, ...] | None:

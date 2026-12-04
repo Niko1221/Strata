@@ -115,6 +115,13 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.STRATA_COMING_NOTE}", flush=True)
         mtp = None
+    loop_file = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
+    if qwen4_family.loop_drops_mtp(build, be, loop_file and Path(str(loop_file)).is_file() and loop_file):       # the GGUF build's Loop is on: no --mtp (Q4-LOOP has not run the drafter with the Loop on this engine yet)
+        had = "--mtp" in args or bool(mtp)
+        args = _without(args, ("--mtp", "--spec", "--spec-min-p")) + qwen4_family.GGUF_PLAIN_SPEC
+        mtp = None
+        if had and announce:
+            print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_MTP_NOTE}", flush=True)
     if mtp and str(cfg.get(qwen4_family.MTP_MODE_KEY) or "auto").lower() != "off":
         if info is not None and str(info.get("mtp", "1")) == "0":
             if announce:
@@ -133,11 +140,12 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             if announce:
                 print(f"[strata] Qwen4-35B-A3B: {qwen4_family.loop_coming_note(build, backend)}", flush=True)
         loop = None
+    args = _without(args, (qwen4_family.ENGINE_LOOP_DIRECT_FLAG,))       # no engine takes --loop-direct-t1 (an older setup wrote it into the arguments): it is the server's own option (loop_direct_default)
     if loop and Path(str(loop)).is_file():                               # (setup also writes the flags into the arguments: then they are there already, once; a flag the person wrote is kept)
-        add = qwen4_family.loop_engine_args(loop, build)
+        add = qwen4_family.loop_engine_args(loop, build, be)
         pairs, i = [], 0
-        while i < len(add):                                              # [flag, value] pairs, and the bare --loop-direct-t1
-            pairs.append(add[i:i + 1] if add[i] == qwen4_family.ENGINE_LOOP_DIRECT_FLAG else add[i:i + 2])
+        while i < len(add):                                              # [flag, value] pairs
+            pairs.append(add[i:i + 2])
             i += len(pairs[-1])
         for pair in pairs:
             if pair[0] not in args:
@@ -205,9 +213,15 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
             out = _without(out, qwen4_family.ALL_LOOP_FLAGS) + qwen4_family.loop_engine_args(loop, build)
             if announce:
                 print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_WORDS}", flush=True)
-    if not qwen4_family.mtp_ready(build or qwen4_family.DEFAULT_BUILD, cfg.get("backend")):
+    loop_file = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
+    loop_on = qwen4_family.loop_drops_mtp(build, cfg.get("backend"), loop_file and Path(str(loop_file)).is_file() and loop_file)
+    if loop_on and ("--mtp" in out or cfg.get(qwen4_family.MTP_CONFIG_KEY)):      # Loop on: the standalone host turns the draft layer off itself, so the start does not send both
+        out = _without(out, ("--mtp", "--spec"))
+        if announce:
+            print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_MTP_NOTE}", flush=True)
+    elif not qwen4_family.mtp_ready(build or qwen4_family.DEFAULT_BUILD, cfg.get("backend")):
         out = _without(out, ("--mtp", "--spec"))                        # an engine that does not take the draft layer: the flags never reach it (exit 2)
-    else:
+    elif not loop_on:
         mtp = cfg.get(qwen4_family.MTP_CONFIG_KEY)                      # setup / the launcher keep the sidecar in the config key (not in "args": Control would read --mtp <folder> as Flash-Next's draft layer)
         if mtp and "--mtp" not in out and str(cfg.get(qwen4_family.MTP_MODE_KEY) or "auto").lower() != "off":
             if Path(str(mtp)).is_file():                                # the engine takes `--mtp <MTP.strata> --spec 2`; no --embed-host workaround (Q4-CORE #56)
@@ -218,10 +232,10 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
 
 
 def loop_direct_default(cfg: dict | None) -> bool:
-    """Does a .strata start run requests with thinking off on the stock single pass?  Yes while its Loop is on (a Loop ready for the build and card, and the file in the config): the Loop file bypasses
-    the loop when Effort is Off, so the server sends loop_passes=1 for those requests (serve/server.py loop_direct_t1; the engine takes no --loop-direct-t1 itself)."""
+    """Does a Qwen4 start (a .strata build, the GGUF build) run requests with thinking off on the stock single pass?  Yes while its Loop is on (a Loop ready for the build and card, and the file in the config): the Loop file bypasses
+    the loop when Effort is Off, so the server sends loop_passes=1 for those requests (serve/server.py loop_direct_t1; no engine takes --loop-direct-t1 itself)."""
     from strata_control import qwen4_family
-    if not isinstance(cfg, dict) or not is_strata_build(cfg):
+    if not isinstance(cfg, dict) or not is_qwen4(cfg):
         return False
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     return bool(loop) and qwen4_family.loop_ready(qwen4_family.build_of_model_name(cfg.get("model_name")), cfg.get("backend"))

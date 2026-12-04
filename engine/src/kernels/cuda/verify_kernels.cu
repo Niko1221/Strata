@@ -1791,6 +1791,12 @@ __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
     }
 }
 
+#else   // sm_60 / sm_61: no __match_any_sync; never launched there (route_and_plan_256x8_supported() is false), but every pass must see the kernel
+__global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
+    const float* __restrict__, int32_t* __restrict__, float* __restrict__, int,
+    const int32_t* __restrict__, const uint8_t*,
+    const unsigned long long*, long long,
+    int32_t* __restrict__, long long, volatile uint32_t*) {}
 #endif
 __global__ void __launch_bounds__(256) route_and_plan_256x8_m8_kernel(
     const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights, int n_tok,
@@ -1978,6 +1984,14 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
         if (skip != nullptr) { __threadfence(); *skip = ring; }
     }
 }
+#else   // sm_60 / sm_61: see route_and_plan_256x8_m4_kernel
+__global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* __restrict__, int, int,
+                                                                const int32_t* __restrict__, int,
+                                                                const uint8_t*,
+                                                                const unsigned long long*, long long,
+                                                                int32_t* __restrict__, long long,
+                                                                uint32_t*, uint32_t,
+                                                                volatile uint32_t*) {}
 #endif
 #endif   // STRATA_Q4_OPT && !__HIPCC__
 

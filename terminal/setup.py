@@ -11169,8 +11169,8 @@ QWEN4_FAMILIES = {
         "about": "a 35B-A3B mixture-of-experts model (3B active, thinking on or off, reads pictures): three builds, Compact for a 12 to 16 GB card, Balanced for 24 GB, Ultra for 32 GB and more",
         "license": qwen4_family.LICENSE_NOTE,
         "models": {**{b: {"about": qwen4_family.BUILD_ABOUT[b], "ram_gb": int(-(-qwen4_fit.disk_gb(b, "Q4", False, False, False) // 1))} for b in qwen4_family.BUILDS},
-                   # the fourth build, Unsloth's UD-Q4_K_XL GGUF: never recommended by the rule; its second file holds the PLE table
-                   **{b: {"about": qwen4_family.BUILD_ABOUT[b], "ram_gb": int(-(-(qwen4_fit.GGUF_TRUNK_BYTES + qwen4_fit.GGUF_PLE_BYTES) // 10 ** 9))} for b in qwen4_family.GGUF_BUILDS}},
+                   # Unsloth's GGUF quants (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS): never recommended by the rule; the second file holds the PLE table
+                   **{b: {"about": qwen4_family.BUILD_ABOUT[b], "ram_gb": int(-(-(qwen4_fit.gguf_trunk_bytes(b) + qwen4_fit.GGUF_PLE_BYTES) // 10 ** 9))} for b in qwen4_family.GGUF_BUILDS}},
     }
 }
 
@@ -11294,45 +11294,46 @@ def qwen4_mtp_mode(a) -> str:
     return qwen4_family.DEFAULT_MTP_MODE if qwen4_family.DEFAULT_MTP else "off"
 
 
-def qwen4_gguf_bytes(role: str) -> int:
-    """The size of one file of the UD-Q4_K_XL build: the pinned size when qwen4_family.GGUF_FILES has one, else the estimate of qwen4_fit (nothing is pinned until lane Q4-GGUF reports)."""
+def qwen4_gguf_bytes(role: str, build: str | None = None) -> int:
+    """The size of one file of a GGUF build (default UD-Q4_K_XL): the pinned size when qwen4_family.gguf_files(build) has one, else the estimate of qwen4_fit (a file with no pin yet)."""
     if role == "mtp":                                       # the drafter is the runtime built at install (923 MiB), not Unsloth's 1.95 GB sidecar file
         return int(qwen4_fit.GGUF_MTP_BYTES)
-    pinned = qwen4_family.GGUF_FILES[role][1]
+    pinned = qwen4_family.gguf_files(build)[role][1]
     if pinned:
         return int(pinned)
-    return {"shard1": qwen4_fit.GGUF_TRUNK_BYTES, "shard2": qwen4_fit.GGUF_PLE_BYTES, "mmproj": qwen4_fit.GGUF_MMPROJ_BYTES, "mtp": qwen4_fit.GGUF_MTP_BYTES}[role]
+    return {"shard1": qwen4_fit.gguf_trunk_bytes(build), "shard2": qwen4_fit.GGUF_PLE_BYTES, "mmproj": qwen4_fit.GGUF_MMPROJ_BYTES, "mtp": qwen4_fit.GGUF_MTP_BYTES}[role]
 
 
-def qwen4_gguf_download_gb(vision: bool = True, mtp: bool = True, loop: bool = False) -> float:
-    n = qwen4_gguf_bytes("shard1") + qwen4_gguf_bytes("shard2") + (qwen4_gguf_bytes("mmproj") if vision else 0) + (qwen4_gguf_bytes("mtp") if mtp else 0) + (qwen4_fit.LOOP_BYTES if loop else 0)
+def qwen4_gguf_download_gb(vision: bool = True, mtp: bool = True, loop: bool = False, build: str | None = None) -> float:
+    n = qwen4_gguf_bytes("shard1", build) + qwen4_gguf_bytes("shard2", build) + (qwen4_gguf_bytes("mmproj", build) if vision else 0) + (qwen4_gguf_bytes("mtp", build) if mtp else 0) + (qwen4_fit.LOOP_BYTES if loop else 0)
     return n / 1e9
 
 
-def qwen4_gguf_advise(vram_gib, ram_gib, *, unified: bool = False, ctx=None, vision: bool = True, mtp: bool = True, loop: bool = False, disk_free_gb=None, kv: str | None = None) -> dict:
-    """Where the UD-Q4_K_XL build lives on this PC, the same answer as qwen4_fit.advise gives for the other builds (the rule never recommends this build): the trunk on the card, what does not fit
-    in RAM, the PLE table (shard 2) in RAM or in the one pool.  Estimates (qwen4_fit.GGUF_*) until the real sizes are pinned."""
+def qwen4_gguf_advise(vram_gib, ram_gib, *, unified: bool = False, ctx=None, vision: bool = True, mtp: bool = True, loop: bool = False, disk_free_gb=None, kv: str | None = None, build: str | None = None) -> dict:
+    """Where a GGUF build (default UD-Q4_K_XL) lives on this PC, the same answer as qwen4_fit.advise gives for the other builds (the rule never recommends these builds): the trunk on the card, what does not fit
+    in RAM, the PLE table (shard 2) in RAM or in the one pool.  Estimates (qwen4_fit.GGUF_*) where a file has no pin."""
     F = qwen4_fit
-    need, ram_need, mode = F.gguf_plan(vram_gib, ram_gib, unified=unified, ctx=ctx, mtp=mtp, loop=loop, kv=kv or qwen4_family.kv_default(qwen4_family.GGUF_BUILD))       # the one rule (qwen4_fit.gguf_plan)
+    build = build if build in qwen4_family.GGUF_BUILDS else qwen4_family.GGUF_BUILD
+    need, ram_need, mode = F.gguf_plan(vram_gib, ram_gib, unified=unified, ctx=ctx, mtp=mtp, loop=loop, kv=kv or qwen4_family.kv_default(build), build=build)       # the one rule (qwen4_fit.gguf_plan)
     warnings = []
     if mode == "drive":
-        warnings.append(f"UD-Q4_K_XL needs about {ram_need:.0f} GiB of memory in all (video memory and RAM together); this PC has less, so it may not load or may be very slow. A smaller build is better here.")
-    elif not unified and vram_gib and vram_gib < F.GGUF_VRAM_MIN_GIB:
+        warnings.append(f"{build} needs about {ram_need:.0f} GiB of memory in all (video memory and RAM together); this PC has less, so it may not load or may be very slow. A smaller build is better here.")
+    elif not unified and vram_gib and vram_gib < F.gguf_vram_min_gib(build):
         slots = F.gguf_expert_slots(vram_gib)
-        warnings.append(f"A card of {vram_gib:.0f} GB holds only part of UD-Q4_K_XL" + (f" (about {slots} of the {F.GGUF_EXPERT_SLOTS_TOTAL} expert slots)" if slots else "") + "; the rest of the model is read from RAM, which is slower.")
+        warnings.append(f"A card of {vram_gib:.0f} GB holds only part of {build}" + (f" (about {slots} of the {F.GGUF_EXPERT_SLOTS_TOTAL} expert slots)" if slots else "") + "; the rest of the model is read from RAM, which is slower.")
     if not unified and ram_gib is not None and float(ram_gib) < F.GGUF_RAM_NEED_GIB and mode != "drive":
-        warnings.append(f"UD-Q4_K_XL runs best with about {F.GGUF_RAM_NEED_GIB:.0f} GB of RAM (the experts that do not fit the card and the 10.7 GiB PLE table are held there); this PC has {float(ram_gib):.0f} GB, so it may be slow.")
-    dl = qwen4_gguf_download_gb(vision, mtp, loop)
+        warnings.append(f"{build} runs best with about {F.GGUF_RAM_NEED_GIB:.0f} GB of RAM (the experts that do not fit the card and the 10.7 GiB PLE table are held there); this PC has {float(ram_gib):.0f} GB, so it may be slow.")
+    dl = qwen4_gguf_download_gb(vision, mtp, loop, build)
     if disk_free_gb is not None and disk_free_gb < dl + F.DISK_MARGIN_GB:
         warnings.append(f"The download is {dl:.1f} GB and the disk has {disk_free_gb:.1f} GB free; free some space first.")
-    return {"build": qwen4_family.GGUF_BUILD, "ple": None, "mode": mode, "mode_words": F.MODE_WORDS[mode], "vram_need_gib": round(need, 2), "ram_need_gib": round(ram_need, 2),
-            "download_gb": round(dl, 2), "files": qwen4_family.gguf_files_of(vision), "warnings": warnings, "recommended": F.recommend(vram_gib, ram_gib, unified=unified, ctx=ctx), "backend": None}
+    return {"build": build, "ple": None, "mode": mode, "mode_words": F.MODE_WORDS[mode], "vram_need_gib": round(need, 2), "ram_need_gib": round(ram_need, 2),
+            "download_gb": round(dl, 2), "files": qwen4_family.gguf_files_of(vision, build=build), "warnings": warnings, "recommended": F.recommend(vram_gib, ram_gib, unified=unified, ctx=ctx), "backend": None}
 
 
-def qwen4_gguf_urls(role: str) -> list:
-    """Where one file of the UD-Q4_K_XL build comes from: a source the person or the feed lists it under (qwen4_family.sources files map), then Unsloth's Hugging Face repo."""
-    name = qwen4_family.GGUF_FILES[role][0]
-    remote = qwen4_family.GGUF_REMOTE.get(role, name)
+def qwen4_gguf_urls(role: str, build: str | None = None) -> list:
+    """Where one file of a GGUF build comes from: a source the person or the feed lists it under (qwen4_family.sources files map), then Unsloth's Hugging Face repo."""
+    name = qwen4_family.gguf_files(build)[role][0]
+    remote = qwen4_family.gguf_remote(build).get(role, name)
     out: list = []
     for src in qwen4_family.sources():
         listed = (src.get("files") or {}).get(name)
@@ -11348,10 +11349,10 @@ def qwen4_gguf_have(a, dst: Path, size) -> bool:
     return bool(done(dst) or getattr(a, "gguf_dir", None) or size is None or dst.stat().st_size == size)
 
 
-def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool) -> Path:
-    """One file of the UD-Q4_K_XL build in `folder` (its folder-less name: the MTP file lives under MTP/ in the repo, beside the shards here).  A pinned size and hash are checked; a file with no
-    pin yet is taken at any size, with one plain notice (nothing is verified by hash)."""
-    name, size, sha = qwen4_family.GGUF_FILES[role]
+def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = None) -> Path:
+    """One file of a GGUF build in `folder` (its folder-less name: the MTP file lives under MTP/ in the repo, beside the shards here; shard 2 and the picture reader are the same file for every quant, so a
+    second quant finds them already there).  A pinned size and hash are checked; a file with no pin yet is taken at any size, with one plain notice (nothing is verified by hash)."""
+    name, size, sha = qwen4_family.gguf_files(build)[role]
     base = name.rsplit("/", 1)[-1]
     dst = folder / base
     if qwen4_gguf_have(a, dst, size):
@@ -11359,7 +11360,7 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool) -> Path:
     else:
         if own:
             fail(f"{dst} is missing", f"put {base} in {folder}, or drop --gguf-dir to download it")
-        urls = qwen4_gguf_urls(role)
+        urls = qwen4_gguf_urls(role, build)
         last = None
         for i, url in enumerate(urls):
             try:
@@ -11381,21 +11382,21 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool) -> Path:
     return dst
 
 
-def qwen4_gguf_tool(rel: str, what: str) -> Path:
-    """A preparation tool of the UD-Q4_K_XL build (tools/qwen4_split_gguf.py, tools/mtp_qwen4_rt.py): its path, or one plain sentence and a stop when this Strata does not have it."""
+def qwen4_gguf_tool(rel: str, what: str, build: str | None = None) -> Path:
+    """A preparation tool of a GGUF build (tools/qwen4_split_gguf.py, tools/mtp_qwen4_rt.py): its path, or one plain sentence and a stop when this Strata does not have it."""
     p = ROOT / rel
     if not p.is_file():
-        fail(f"the tool that {what} ({rel}) is not in this Strata yet, so the UD-Q4_K_XL build cannot be prepared", "choose Compact, Balanced or Ultra, or update Strata")
+        fail(f"the tool that {what} ({rel}) is not in this Strata yet, so the {build or qwen4_family.GGUF_BUILD} build cannot be prepared", "choose Compact, Balanced or Ultra, or update Strata")
     return p
 
 
-def qwen4_gguf_prepare(folder: Path, shard1: Path, pack: Path) -> Path:
-    """Step 6 of the UD-Q4_K_XL build: the 40-block trunk view (tools/qwen4_split_gguf.py writes it beside the shards), then the pack (tools/iq_pack.py: the experts as the GGUF stores them, and the
-    tokenizer).  Each is skipped when it is already there.  Returns the trunk file."""
-    trunk = folder / qwen4_family.GGUF_TRUNK_VIEW
+def qwen4_gguf_prepare(folder: Path, shard1: Path, pack: Path, build: str | None = None) -> Path:
+    """Step 6 of a GGUF build: the 40-block trunk view (tools/qwen4_split_gguf.py writes it beside the shards; its own name per quant, qwen4_family.gguf_trunk_view), then the pack (tools/iq_pack.py: the experts
+    as the GGUF stores them, and the tokenizer).  Each is skipped when it is already there.  Returns the trunk file."""
+    trunk = folder / qwen4_family.gguf_trunk_view(build)
     if not (trunk.is_file() and trunk.stat().st_size > 0 and trunk.stat().st_mtime >= shard1.stat().st_mtime):
         say("  Preparing the trunk view of the model for the engine (a few minutes, one time) ...")
-        run([sys.executable, str(qwen4_gguf_tool(qwen4_family.GGUF_SPLIT_TOOL, "prepares the UD-Q4_K_XL file for the engine")), "--gguf", str(shard1), "--out", str(trunk)])
+        run([sys.executable, str(qwen4_gguf_tool(qwen4_family.GGUF_SPLIT_TOOL, "prepares the " + (build or qwen4_family.GGUF_BUILD) + " file for the engine", build)), "--gguf", str(shard1), "--out", str(trunk)])
     if not (pack / "native_experts.txt").exists() or not (pack / "tokenizer" / "vocab.json").exists():
         run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(trunk), "--out", str(pack), "--compat-bf16"])
     return trunk
@@ -11435,36 +11436,39 @@ def qwen4_gguf_mtp_rt(folder: Path) -> Path | None:
 
 
 def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, vision, mtp_mode, effort, loop_on, ple_asked, kv=None):
-    """Steps 2-7 for the fourth Qwen4-35B-A3B build, Unsloth's UD-Q4_K_XL GGUF (community-supported), run by the same engine of the shape q4_lite: the two shards (shard 2 holds the PLE table:
-    no separate PLE download), the picture reader and the MTP sidecar when wanted, the trunk view and the pack prepared at install, the engine arguments from qwen4_family.gguf_engine_args."""
-    qwen4_gguf_tool(qwen4_family.GGUF_SPLIT_TOOL, "prepares the UD-Q4_K_XL file for the engine")       # before anything is downloaded
+    """Steps 2-7 for a GGUF build of Qwen4-35B-A3B (`model`: UD-Q4_K_XL, UD-IQ4_XS or UD-IQ3_XXS, Unsloth's quants, community-supported), run by the same engine of the shape q4_lite: the two shards (shard 2 holds
+    the PLE table, the same file for every quant: no separate PLE download), the picture reader and the MTP drafter when wanted, the trunk view and the pack prepared at install, the engine arguments from
+    qwen4_family.gguf_engine_args (the same for every quant)."""
+    qwen4_gguf_tool(qwen4_family.GGUF_SPLIT_TOOL, "prepares the " + model + " file for the engine", model)       # before anything is downloaded
     if ple_asked:
-        warn("--ple does not apply to UD-Q4_K_XL: its second file holds the PLE table")
-    kv = kv or qwen4_family.kv_default(qwen4_family.GGUF_BUILD)
+        warn(f"--ple does not apply to {model}: its second file holds the PLE table")
+    kv = kv or qwen4_family.kv_default(model)
     kv_wanted = kv
-    kv, _stepped = qwen4_fit.kv_step_down(qwen4_family.GGUF_BUILD, ctx, vram_gib if not unified else None, ram_gib, kv=kv, chosen=bool(getattr(a, "kv", None)), unified=unified, mtp=mtp_mode != "off", loop=loop_on, ready=qwen4_family.kv_choices(qwen4_family.GGUF_BUILD, backend))
+    kv, _stepped = qwen4_fit.kv_step_down(model, ctx, vram_gib if not unified else None, ram_gib, kv=kv, chosen=bool(getattr(a, "kv", None)), unified=unified, mtp=mtp_mode != "off", loop=loop_on, ready=qwen4_family.kv_choices(qwen4_family.GGUF_BUILD, backend))
     if _stepped:
-        say("  " + qwen4_fit.kv_step_note(qwen4_family.GGUF_BUILD, kv_wanted, kv, ctx))
-    adv = qwen4_gguf_advise(vram_gib if not unified else None, ram_gib, unified=unified, ctx=ctx, vision=vision, mtp=mtp_mode != "off", loop=loop_on, kv=kv)
+        say("  " + qwen4_fit.kv_step_note(model, kv_wanted, kv, ctx))
+    adv = qwen4_gguf_advise(vram_gib if not unified else None, ram_gib, unified=unified, ctx=ctx, vision=vision, mtp=mtp_mode != "off", loop=loop_on, kv=kv, build=model)
     say()
-    say(f"  {qwen4_family.GGUF_ABOUT}.")
+    say(f"  {qwen4_family.gguf_about(model)}.")
     say(f"  Memory plan for this PC: {adv['mode_words']}")
     say(f"    about {adv['vram_need_gib']:.1f} GiB of video memory for the trunk, {adv['ram_need_gib']:.1f} GiB of RAM (the PLE table in the second file and what does not fit the card)")
     for w in adv["warnings"]:
         warn(w)
     left = 0.0
     roles = ["shard1", "shard2"] + (["mmproj"] if vision else [])                 # the drafter is built, not downloaded (qwen4_gguf_mtp_rt)
+    files = qwen4_family.gguf_files(model)
     for r in roles:
-        base = qwen4_family.GGUF_FILES[r][0].rsplit("/", 1)[-1]
+        base = files[r][0].rsplit("/", 1)[-1]
         p = folder / base
-        if not qwen4_gguf_have(a, p, qwen4_family.GGUF_FILES[r][1]):
+        if not qwen4_gguf_have(a, p, files[r][1]):
             part = p.with_name(p.name + ".part")
-            left += (qwen4_gguf_bytes(r) - (part.stat().st_size if part.is_file() else 0)) / 1e9
+            left += (qwen4_gguf_bytes(r, model) - (part.stat().st_size if part.is_file() else 0)) / 1e9
     if mtp_mode != "off" and not (folder / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file():
         left += (qwen4_fit.GGUF_MTP_FETCH_BYTES + qwen4_fit.GGUF_MTP_BYTES) / 1e9      # the draft layer is built at install: the fetched tensors (temporary) and the runtime
-    if not (folder / qwen4_family.GGUF_TRUNK_VIEW).is_file():
-        left += qwen4_family.GGUF_INSTALL_EXTRA_GB                   # the trunk view (24.1 GB), the pack and the MTP runtime are written at install
-        say(f"  The install also writes about {qwen4_family.GGUF_INSTALL_EXTRA_GB:.0f} GB of prepared files beside the download.")
+    extra_gb = qwen4_fit.gguf_quant(model)["extra_gb"]
+    if not (folder / qwen4_family.gguf_trunk_view(model)).is_file():
+        left += extra_gb                                             # the trunk view (24.1 GB for UD-Q4_K_XL), the pack and the MTP runtime are written at install
+        say(f"  The install also writes about {extra_gb:.0f} GB of prepared files beside the download.")
     free = free_gb(folder) if folder.exists() or folder.parent.exists() else None
     if left and free is not None and free < left:
         fail(f"not enough free disk space in {folder}: need ~{left:.0f} GB, {free:.0f} GB free", ("use --data-dir on a bigger drive (strata launch --data-dir)" if CONTROL else "use --models-dir on a bigger drive"))
@@ -11482,12 +11486,12 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         ok(f"engine: {Path(eng) / qwen4_family.EXE}")
 
     step(5, f"downloading {fam['title']} {model}")
-    shard1 = qwen4_gguf_fetch(a, "shard1", folder, own)
-    shard2 = qwen4_gguf_fetch(a, "shard2", folder, own)
+    shard1 = qwen4_gguf_fetch(a, "shard1", folder, own, model)
+    shard2 = qwen4_gguf_fetch(a, "shard2", folder, own, model)
     mmproj = None
     if vision:
         try:
-            mmproj = qwen4_gguf_fetch(a, "mmproj", folder, own)
+            mmproj = qwen4_gguf_fetch(a, "mmproj", folder, own, model)
         except SystemExit:
             warn("the picture reader could not be fetched: pictures are off (run this again when it can, or put the file in " + str(folder) + ")")
     ok(f"model files: {shard1.name}, {shard2.name}")
@@ -11495,7 +11499,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     step(6, "preparing the model for Strata")
     data, _ = data_folder_for(a)
     pack = data / "packs" / tag.lower()
-    trunk = qwen4_gguf_prepare(folder, shard1, pack)
+    trunk = qwen4_gguf_prepare(folder, shard1, pack, model)
     ok(f"model prepared: {trunk}")
     tokdir = pack / "tokenizer"
     if not (tokdir / "vocab.json").is_file():
@@ -11507,6 +11511,8 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     ok(f"Loop: on ({loop_path.name}). {qwen4_family.LOOP_WORDS}" if loop_path is not None else f"Loop: off. {qwen4_family.LOOP_WORDS} (--loop on turns it on)")
     mtp_rt = qwen4_gguf_mtp_rt(folder) if mtp_mode != "off" else None
     ok(f"MTP: {'on' if mtp_mode == 'on' else 'auto (the engine decides at start whether it pays here)'} ({mtp_rt.name})" if mtp_rt is not None else "MTP: off")
+    if mtp_rt is not None and qwen4_family.loop_drops_mtp(model, backend, loop_path):
+        say("  " + qwen4_family.LOOP_MTP_NOTE + " Turn Loop off to get it back.")
     ok("pictures: " + (f"on ({mmproj.name})" if mmproj is not None else "off"))
     profile = folder / qwen4_family.GGUF_PROFILE_FILE                   # the uniform expert profile the engine wants beside the pack (81,944 B)
     if not profile.is_file():
@@ -11524,6 +11530,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         cfg["backend"] = backend
     if loop_path is not None:
         cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
+        cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)
     if mmproj is not None:                                              # pictures: strata-vision reads the mmproj on the CPU, the server adds --vision (docs/QWEN4_35B.md section 10)
         cfg["vision"] = {"exe": str(reader), "mmproj": str(mmproj), "model": str(trunk), "gpu": False, "max_tokens": vision_tokens(getattr(a, "vision_tokens", None), "cpu", None),
                          "threads": vision_threads()}
@@ -11831,6 +11838,7 @@ def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, 
         cfg[qwen4_family.MTP_SPEC_CONFIG_KEY] = qwen4_fit.mtp_spec_k((gpu or {}).get("name"), model, "metal")
     if loop_path is not None:
         cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)                # absent = Loop off
+        cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)
     if vision_ok:                                                       # pictures: strata-vision reads the converted mmproj with the Metal tower (the server adds --vision handling)
         cfg["vision"] = qwen4_family.metal_vision_section(reader, mp, vision_tokens(getattr(a, "vision_tokens", None), "gpu", None))
     if a.host:
@@ -11876,15 +11884,15 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(qwen4_family.ALL_BUILDS))
     if not model:                                      # the build: asked (the recommended one is the default), or the recommended one with --yes
         if a.yes or getattr(a, "gguf_dir", None):
-            model = rec["build"] if not getattr(a, "gguf_dir", None) else (qwen4_family.build_of_file(a.gguf_dir) or rec["build"])
+            model = rec["build"] if not getattr(a, "gguf_dir", None) else (qwen4_family.build_of_file(a.gguf_dir) or qwen4_family.build_of_gguf_file(a.gguf_dir) or rec["build"])
         else:
             say()
             say("  Builds (the PLE table and the other small files come with every one):")
             for i, r in enumerate(qwen4_fit.rows(vram_gib, ram_gib, unified=unified, backend=backend), 1):
                 say(f"  {i}) {r['build']:9s} {qwen4_family.BUILD_ABOUT[r['build']]}; download {r['download_gb']:.0f} GB   <- {qwen4_fit.MODE_WORDS[r['mode']]}"
                     + ("   (recommended)" if r["recommended"] else ""))
-            for i, g in enumerate(qwen4_family.GGUF_BUILDS, len(qwen4_family.BUILDS) + 1):          # the fourth build is offered, never recommended
-                say(f"  {i}) {g:9s} {qwen4_family.BUILD_ABOUT[g]}; download about {qwen4_gguf_download_gb():.0f} GB")
+            for i, g in enumerate(qwen4_family.GGUF_BUILDS, len(qwen4_family.BUILDS) + 1):          # Unsloth's quants are offered, never recommended
+                say(f"  {i}) {g:9s} {qwen4_family.BUILD_ABOUT[g]}; download about {qwen4_gguf_download_gb(build=g):.0f} GB")
             model = qwen4_family.ALL_BUILDS[int(ask("Which build?", [str(i) for i in range(1, len(qwen4_family.ALL_BUILDS) + 1)], str(qwen4_family.BUILDS.index(rec["build"]) + 1), a.yes)) - 1]
     ok(f"size: {model}")
     loop_on = qwen4_loop_wanted(a, model, backend)       # Loop counts only where the engine supports it for this build and backend (qwen4_family.LOOP_READY)
@@ -11902,14 +11910,15 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
         say("  " + qwen4_family.coming_note(model, backend))
     ctx = a.context or qwen4_family.DEFAULT_CONTEXT
     if not a.context and not a.yes:
-        ctxs = qwen4_family.CONTEXTS
+        ctxs = qwen4_fit.contexts_for(model)                  # one maximum per source: 1M for the UD GGUF builds, 512K for the .strata builds
         say()
         say(f"  Context length = how much text the model can see at once ({qwen4_family.DEFAULT_CONTEXT // 1024}K by default).")
         for i, c in enumerate(ctxs, 1):
             say(f"  {i}) {c // 1024}K tokens" + ("   (recommended)" if c == qwen4_family.DEFAULT_CONTEXT else ""))
         ctx = ctxs[int(ask("Context?", [str(i) for i in range(1, len(ctxs) + 1)], str(ctxs.index(qwen4_family.DEFAULT_CONTEXT) + 1), a.yes)) - 1]
-    if ctx > qwen4_family.MAX_CONTEXT:
-        warn(f"{ctx} tokens is beyond the {qwen4_family.MAX_CONTEXT} the model was trained for")
+    if ctx > qwen4_fit.max_context_for(model):                # this build's maximum (qwen4_fit.contexts_for): the largest it takes is used
+        ctx = qwen4_fit.max_context_for(model)
+        say(f"  {model} takes up to {ctx // 1024}K tokens of context; using {ctx // 1024}K.")
     ok(f"context: {ctx} tokens")
     tag = run_tag(a, family, fam, model)
     folder = qwen4_folder(a)
@@ -12002,6 +12011,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
         cfg["backend"] = backend
     if loop_path is not None:
         cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)                          # absent = Loop off
+        cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)
     if mtp_path is not None:
         cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_path)
         cfg[qwen4_family.MTP_MODE_KEY] = "on" if mtp_mode == "on" else "auto"        # "on" forces it, "auto" lets the engine decide

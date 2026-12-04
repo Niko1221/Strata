@@ -259,7 +259,8 @@ class Install(unittest.TestCase):
         self.assertEqual(a[a.index("--loop-adapter") + 1], str(loop))
         self.assertEqual(a[a.index("--loop-passes") + 1], "2")
         self.assertEqual(a[a.index("--loop-coda") + 1], "compact")                       # the Metal engine takes universal | compact (never auto): compact for the Compact tier
-        self.assertIn("--loop-direct-t1", a)
+        self.assertNotIn("--loop-direct-t1", a)      # the server's own option, never an engine flag
+        self.assertIs(cfg[F.LOOP_DIRECT_CONFIG_KEY], True)
         self.assertNotIn("--kv", a)
         self.assertNotIn("--loop", a)                                                    # the standalone host's spelling is not here
         self.assertIn(F.MTP_CONFIG_KEY, cfg)                                             # MTP stays on with the Loop on a Mac
@@ -446,6 +447,28 @@ class Catalog(unittest.TestCase):
         with mock.patch.object(F, "engine_has_program", return_value=False):
             self.assertEqual(M.Strata.qwen4_program_row("Compact", "cuda"), {"engine_has_program": False})
             self.assertEqual(M.Strata.qwen4_program_row("Compact", "metal"), {})
+            with mock.patch.object(M.sys, "platform", "darwin"):                       # no fit row on a Mac (backend unknown): still no second program needed
+                self.assertEqual(M.Strata.qwen4_program_row("Compact", None), {})
+
+    def test_the_launch_says_nothing_about_a_second_program_on_a_mac(self):
+        """A q4_lite package with only `strata` (and `strata-vision`): the Terminal's Engine step warns "needs a newer engine" for a .strata build on cuda, never on metal."""
+        from strata_cli.launch import runner as R
+        from strata_control import shape_engine as SE
+        for backend, warned in (("metal", False), ("cuda", True)):
+            fake = mock.Mock()
+            fake.components_dir = None
+            fake.feed = "/feed"
+            fake.is_qwen4.return_value = True
+            fake.s = mock.Mock(model="Compact")
+            fake.model_title.return_value = "Qwen Qwen4-35B-A3B"
+            fake.loop_backend.return_value = backend
+            events = []
+            fake.emit.side_effect = lambda stage, text, *a, **k: events.append((text, k.get("level")))
+            found = mock.Mock(version="0.1.74", backend=backend)
+            with mock.patch.object(SE, "ensure", return_value=Path("/x/strata")), mock.patch.object(SE, "find", return_value=found), \
+                    mock.patch.object(F, "engine_has_program", return_value=False):
+                R.Runner.ensure_shape_engine(fake, "q4_lite")
+            self.assertEqual(any(level == "warn" and "needs a newer engine" in text for text, level in events), warned, (backend, events))
 
 
 class ZstandardForTheConverters(unittest.TestCase):
