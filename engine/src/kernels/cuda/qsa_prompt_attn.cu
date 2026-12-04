@@ -558,11 +558,15 @@ __device__ __forceinline__ void cp_async_wait1() {
 #endif
 }
 
+template <bool GATED = false>
 __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                  const int32_t* __restrict__ ids,
                                                                  const int32_t* __restrict__ steps, int n_kv_heads,
                                                                  int page_size, float scale_log2,
-                                                                 float* __restrict__ attn, int cap) {
+                                                                 float* __restrict__ attn, int cap,
+                                                                 const float* __restrict__ gate_qf = nullptr,
+                                                                 uint16_t* __restrict__ gate_o16 = nullptr,
+                                                                 int gate_ld = 0) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
 #if STRATA_PA_SM80
     Smem2& S = *reinterpret_cast<Smem2*>(smem_raw);
@@ -575,7 +579,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
     const int qi = blockIdx.x, kvh = blockIdx.y;
     const int n_head = n_kv_heads * G;
     q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
-    attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+    if constexpr (!GATED) attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
     ids += (size_t) qi * cap;
     const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -809,12 +813,32 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
     __syncthreads();
     const float l0 = S.lsum[gid], l1 = S.lsum[gid + 8];
     const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+    if constexpr (GATED) {
+        const float* qf_kv = gate_qf + ((size_t) qi * n_head + (size_t) kvh * G) * (size_t) (2 * HD);
+        uint16_t* o16_kv = gate_o16 + (size_t) qi * (size_t) gate_ld + (size_t) kvh * G * HD;
+        auto sig_h = [](float v, float g) -> uint16_t {
+            return __half_as_ushort(__float2half_rn(v * (1.0f / (1.0f + expf(-g)))));
+        };
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const int d = dim0 + j * 8 + 2 * tig;
-        *reinterpret_cast<float2*>(attn + (size_t) gid * HD + d) = make_float2(acc[j][0] * i0, acc[j][1] * i0);
-        if (gid + 8 < G)
-            *reinterpret_cast<float2*>(attn + (size_t) (gid + 8) * HD + d) = make_float2(acc[j][2] * i1, acc[j][3] * i1);
+        for (int j = 0; j < 8; ++j) {
+            const int d = dim0 + j * 8 + 2 * tig;
+            const float2 g0 = *reinterpret_cast<const float2*>(qf_kv + (size_t) gid * (2 * HD) + HD + d);
+            o16_kv[(size_t) gid * HD + d]     = sig_h(acc[j][0] * i0, g0.x);
+            o16_kv[(size_t) gid * HD + d + 1] = sig_h(acc[j][1] * i0, g0.y);
+            if (gid + 8 < G) {
+                const float2 g1 = *reinterpret_cast<const float2*>(qf_kv + (size_t) (gid + 8) * (2 * HD) + HD + d);
+                o16_kv[(size_t) (gid + 8) * HD + d]     = sig_h(acc[j][2] * i1, g1.x);
+                o16_kv[(size_t) (gid + 8) * HD + d + 1] = sig_h(acc[j][3] * i1, g1.y);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int d = dim0 + j * 8 + 2 * tig;
+            *reinterpret_cast<float2*>(attn + (size_t) gid * HD + d) = make_float2(acc[j][0] * i0, acc[j][1] * i0);
+            if (gid + 8 < G)
+                *reinterpret_cast<float2*>(attn + (size_t) (gid + 8) * HD + d) = make_float2(acc[j][2] * i1, acc[j][3] * i1);
+        }
     }
 }
 
@@ -1064,8 +1088,10 @@ __global__ void __launch_bounds__(HD) decode_attn_merge_kernel(const float* __re
 
 
 
+template <bool GATED = false>
 bool launch_i8(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
-               const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
+               const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st,
+               const float* gate_qf = nullptr, uint16_t* gate_o16 = nullptr, int64_t gate_ld = 0) {
     static bool attr[64] = {};   // the shared-memory opt-in is per device (a layer split runs this on several)
     static int t75[64] = {};     // 1: Turing (the kernel's single-stage layout, Smem2T), 2: not
     int dev = 0;
@@ -1078,7 +1104,7 @@ bool launch_i8(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     }
     const int bytes = (int) (t75[dev] == 1 ? sizeof(Smem2T) : sizeof(Smem2));
     if (!attr[dev]) {
-        if (cudaFuncSetAttribute(prompt_attn_i8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+        if (cudaFuncSetAttribute(prompt_attn_i8_kernel<GATED>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
             cudaSuccess) {
             cudaGetLastError();
             return false;
@@ -1088,9 +1114,11 @@ bool launch_i8(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        prompt_attn_i8_kernel<<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+        prompt_attn_i8_kernel<GATED><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
-            (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
+            (int) s.page_size, scale_log2, GATED ? nullptr : (attn + q0 * s.n_head * HD), (int) cap,
+            GATED ? (gate_qf + (size_t) q0 * s.n_head * 2 * HD) : nullptr,
+            GATED ? (gate_o16 + (size_t) q0 * gate_ld) : nullptr, (int) gate_ld);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -1168,17 +1196,21 @@ struct Smem3 {
     float mrow[16];
 };
 
+template <bool GATED = false>
 __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                       const int32_t* __restrict__ ids,
                                                                       const int32_t* __restrict__ steps, int n_kv_heads,
                                                                       int page_size, float scale_log2,
-                                                                      float* __restrict__ attn, int cap) {
+                                                                      float* __restrict__ attn, int cap,
+                                                                      const float* __restrict__ gate_qf = nullptr,
+                                                                      uint16_t* __restrict__ gate_o16 = nullptr,
+                                                                      int gate_ld = 0) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     Smem3& S = *reinterpret_cast<Smem3*>(smem_raw);
     const int qi = blockIdx.x, kvh = blockIdx.y;
     const int n_head = n_kv_heads * G;
     q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
-    attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+    if constexpr (!GATED) attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
     ids += (size_t) qi * cap;
     const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -1403,42 +1435,65 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
     __syncthreads();
     const float l0 = S.lsum[gid], l1 = gid + 8 < G ? S.lsum[gid + 8] : 0.0f;
     const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+    if constexpr (GATED) {
+        const int bqi = blockIdx.x, bkvh = blockIdx.y;
+        const size_t qf_base = ((size_t) bqi * (n_kv_heads * G) + (size_t) bkvh * G) * (size_t) (2 * HD);
+        const size_t o_base = (size_t) bqi * (size_t) gate_ld + (size_t) bkvh * (G * HD);
+        auto sig_h = [](float v, float g) -> uint16_t {
+            return __half_as_ushort(__float2half_rn(v * (1.0f / (1.0f + expf(-g)))));
+        };
+#pragma unroll 1
+        for (int j = 0; j < 8; ++j) {
+            const int d0 = dim0 + 16 * tig + j, d1 = d0 + 8;
+            gate_o16[o_base + (size_t) gid * HD + d0] = sig_h(acc[j][0] * i0, gate_qf[qf_base + (size_t) gid * (2 * HD) + HD + d0]);
+            gate_o16[o_base + (size_t) gid * HD + d1] = sig_h(acc[j][1] * i0, gate_qf[qf_base + (size_t) gid * (2 * HD) + HD + d1]);
+            if (gid + 8 < G) {
+                gate_o16[o_base + (size_t) (gid + 8) * HD + d0] = sig_h(acc[j][2] * i1, gate_qf[qf_base + (size_t) (gid + 8) * (2 * HD) + HD + d0]);
+                gate_o16[o_base + (size_t) (gid + 8) * HD + d1] = sig_h(acc[j][3] * i1, gate_qf[qf_base + (size_t) (gid + 8) * (2 * HD) + HD + d1]);
+            }
+        }
+    } else {
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {   // column 2 * tig is dim 16 * tig + j, column 2 * tig + 1 dim 16 * tig + 8 + j
-        const int d0 = dim0 + 16 * tig + j, d1 = d0 + 8;
-        attn[(size_t) gid * HD + d0] = acc[j][0] * i0;
-        attn[(size_t) gid * HD + d1] = acc[j][1] * i0;
-        if (gid + 8 < G) {
-            attn[(size_t) (gid + 8) * HD + d0] = acc[j][2] * i1;
-            attn[(size_t) (gid + 8) * HD + d1] = acc[j][3] * i1;
+        for (int j = 0; j < 8; ++j) {   // column 2 * tig is dim 16 * tig + j, column 2 * tig + 1 dim 16 * tig + 8 + j
+            const int d0 = dim0 + 16 * tig + j, d1 = d0 + 8;
+            attn[(size_t) gid * HD + d0] = acc[j][0] * i0;
+            attn[(size_t) gid * HD + d1] = acc[j][1] * i0;
+            if (gid + 8 < G) {
+                attn[(size_t) (gid + 8) * HD + d0] = acc[j][2] * i1;
+                attn[(size_t) (gid + 8) * HD + d1] = acc[j][3] * i1;
+            }
         }
     }
 }
 
+template <bool GATED = false>
 bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
-                 const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
+                 const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st,
+                 const float* gate_qf = nullptr, uint16_t* gate_o16 = nullptr, int64_t gate_ld = 0) {
     static bool attr[64] = {};
     int dev = 0;
     cudaGetDevice(&dev);
     const int bytes = (int) sizeof(Smem3);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev]) {
-        if (cudaFuncSetAttribute(prompt_attn_i8v3_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+        if (cudaFuncSetAttribute(prompt_attn_i8v3_kernel<GATED>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
             cudaSuccess) {
             cudaGetLastError();
             return false;
         }
         // the shared-memory side of the L1 split as large as it goes, so three blocks fit an SM
-        cudaFuncSetAttribute(prompt_attn_i8v3_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(prompt_attn_i8v3_kernel<GATED>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaGetLastError();
         attr[dev] = true;
     }
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        prompt_attn_i8v3_kernel<<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+        prompt_attn_i8v3_kernel<GATED><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
-            (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
+            (int) s.page_size, scale_log2, GATED ? nullptr : (attn + q0 * s.n_head * HD), (int) cap,
+            GATED ? (gate_qf + (size_t) q0 * s.n_head * 2 * HD) : nullptr,
+            GATED ? (gate_o16 + (size_t) q0 * gate_ld) : nullptr, (int) gate_ld);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -2477,12 +2532,38 @@ bool qsa_hip_wmma_active() { return qsa_prompt_attn_matrix_cores_requested(); }
 bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                                  int64_t cap, const QsaShapes& s, const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q,
                                  void* stream) {
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (n_q <= 0 || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (!qsa_pools_fp8(pools) && pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
         pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
         cap > 0 && ids && steps && pools.page_table && hip_wmma_usable(n_q, cap))
         return launch_wmma(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16);
+#elif !defined(__HIPCC__)
+    if (qsa_pools_fp8(pools) || pools.k_q == nullptr || pools.v_q == nullptr || pools.k_scale == nullptr || pools.v_scale == nullptr ||
+        pools.k_q4 != nullptr || pools.v_q4 != nullptr || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv ||
+        cap <= 0 || !ids || !steps || !pools.page_table)
+        return false;
+    static const bool v1 = std::getenv("STRATA_PROMPT_ATTN_V1") != nullptr;
+    if (v1) return false;
+    int dev = 0, major = 0, minor = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    const char* w = std::getenv("STRATA_QSA_WARP");
+    const int real_cc = strata::cc_of(major, minor);
+    const int eff_cc = w && (!std::strcmp(w, "1") || !std::strcmp(w, "attn")) && real_cc >= 75 ? 75 : real_cc;
+    if (eff_cc < 80) return false;
+    if (g_pa_imma < 0) {
+        const char* v = std::getenv("STRATA_PROMPT_ATTN_IMMA");
+        g_pa_imma = v == nullptr ? 2 : (v[0] == '1' ? 1 : 0);
+    }
+    cudaStream_t st = (cudaStream_t) stream;
+    if (g_pa_imma == 1 || (g_pa_imma == 2 && strata::prompt_attn_imma_default(false, 80, strata::qwen_defaults_026())))
+        return launch_i8v3<true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, qf, o16, ld16);
+    return launch_i8<true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, qf, o16, ld16);
 #else
     (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s; (void) qf; (void) o16; (void) ld16; (void) n_q; (void) stream;
 #endif
