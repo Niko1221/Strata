@@ -16,6 +16,11 @@
 #include <cstdint>
 #include <cstring>
 
+#if defined(__HIPCC__)
+#define STRATA_KVF8_MEMCPY __builtin_memcpy   // clang HIP with the MSVC STL (Windows): std::memcpy is host-only inside a __host__ __device__ function
+#else
+#define STRATA_KVF8_MEMCPY std::memcpy
+#endif
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define STRATA_KVF8_HD __host__ __device__ __forceinline__
 #else
@@ -47,10 +52,10 @@ STRATA_KVF8_HD float kv_fp8_to_f32(uint8_t c) {
     float f;
     if (mag < 8) {   // subnormal: m * 2^-9
         f = (float) mag * (1.0f / 512.0f);
-        std::memcpy(&bits, &f, 4);
+        STRATA_KVF8_MEMCPY(&bits, &f, 4);
     } else {         // normal: exponent + 120, mantissa in the top 3 bits
         bits = (mag << 20) + 0x3C000000u;
-        std::memcpy(&f, &bits, 4);
+        STRATA_KVF8_MEMCPY(&f, &bits, 4);
     }
     return (c & 0x80) ? -f : f;
 }
@@ -69,7 +74,7 @@ STRATA_KVF8_HD uint8_t kv_fp8_from_f32(float x) {
         code = r;   // 0..8; 8 = 0x08 = the smallest normal, as it should be
     } else {
         uint32_t bits;
-        std::memcpy(&bits, &a, 4);
+        STRATA_KVF8_MEMCPY(&bits, &a, 4);
         const uint32_t r = bits + 0x7FFFFu + ((bits >> 20) & 1u);   // round half to even on the 20 dropped bits
         code = (r >> 20) - (120u << 3);
         if (code > 0x7Eu) code = 0x7Eu;
