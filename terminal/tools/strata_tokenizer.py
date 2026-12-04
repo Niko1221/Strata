@@ -151,11 +151,19 @@ class UnknownPreTokenizer(ValueError):
 
 
 def pre_tokenizer_kind(pre) -> str | None:
-    """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "qwen2", "deepseek3", "o200k", or
+    """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "qwen4", "qwen2", "ling32", "deepseek3", "o200k", or
     None for a type this file does not know.  An empty or missing value is the qwen35 default, as it always was."""
     p = "qwen35" if pre is None or pre == "" else str(pre)
     if p == "qwen35":
         return "qwen35"
+    if p == "qwen4":
+        # Qwen4-35B-A3B-Uncensored's GGUF `tokenizer.ggml.pre` value.  Transcribed from the ORACLE, not from the
+        # family name: mousewurx/lamplight commit 8465b72 src/llama-vocab.cpp L2575-2578 maps "qwen4" onto
+        # LLAMA_VOCAB_PRE_TYPE_QWEN35 - the SAME splitting pattern as qwen35 - but additionally sets
+        # ignore_merges.  So a qwen4 piece that is one whole vocab token is emitted as that token and no BPE merge
+        # runs over it, which is the whole difference from qwen35.  Upstream llama.cpp master has no "qwen4"
+        # branch at all, so the converter this model was quantised with is the only primary source.
+        return "qwen4"
     if p == "qwen2":
         return "qwen2"
     if p == "ling32":
@@ -176,7 +184,8 @@ class Tokenizer:
         if normalizer not in (None, "", "nfc"):
             raise ValueError("this tokenizer names a text normalizer Strata does not have (%r)" % (normalizer,))
         self.nfc = normalizer == "nfc"
-        self.ignore_merges = pre in O200K_PRES
+        # qwen4 shares the o200k treatment of merges: a piece that is one whole token is that token.
+        self.ignore_merges = pre in O200K_PRES or str(pre) == "qwen4"
         if pre_tokenizer_kind(pre) is None:
             # Not a fallback: another model's pre-tokenizer splits text differently, so encoding with the qwen35 rule would
             # change every prompt without any error (llama.cpp has one rule per `tokenizer.ggml.pre` type for the same reason).
@@ -227,6 +236,10 @@ class Tokenizer:
             self._split = self._re.findall
         elif pre_tokenizer_kind(pre) == "inkling2":
             self._re = regex.compile(O200K_PATTERN)
+            self._split = self._re.findall
+        elif pre_tokenizer_kind(pre) == "qwen4":
+            # qwen4's pattern IS qwen35's (see pre_tokenizer_kind); only the merge treatment differs.
+            self._re = regex.compile(QWEN35_PATTERN)
             self._split = self._re.findall
         else:
             self._re = regex.compile(QWEN35_PATTERN)
