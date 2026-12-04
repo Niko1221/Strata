@@ -78,7 +78,7 @@ int main(int argc, char** argv) {
         CK(cudaMemcpy(dsec, host.data(), host.size(), cudaMemcpyHostToDevice));
         CK(cudaMalloc(&ddesc, n * sizeof(ExpertDesc)));
         CK(cudaMemcpy(ddesc, desc.data(), n * sizeof(ExpertDesc), cudaMemcpyHostToDevice));
-        const int nsets = n / 8;
+        const int nsets = std::max(1, n / 8);
         std::vector<int> idx(nsets * 8);
         for (int s = 0; s < nsets; ++s)
             for (int k = 0; k < 8; ++k) idx[s * 8 + k] = s * 8 + k;
@@ -86,7 +86,8 @@ int main(int argc, char** argv) {
         CK(cudaMalloc(&didx, idx.size() * 4));
         CK(cudaMemcpy(didx, idx.data(), idx.size() * 4, cudaMemcpyHostToDevice));
         std::printf("code pair (%d,%d): pool %d experts = %.1f MB (L2 %d MB), %d sets of 8\n", gc, dc, n, host.size() / 1048576.0, l2 >> 20, nsets);
-        for (int N : {1, 4, 16}) {
+        for (int N : {1, 4, 16, 8}) {   // N = 8: "wide" = 64 pairs on 64 DISTINCT experts (the streaming rate of a big batch, no re-reads)
+            if (N == 8 && n < 64) continue;
             const int P = N * kTop;
             // N > 1: pairs p use experts of the set cycling (several tokens hit the same experts)
             float *dx, *dgu, *dact, *dye, *dgf, *dyf;
@@ -104,14 +105,21 @@ int main(int argc, char** argv) {
             CK(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
             std::vector<int> pidx(nsets * P);
             for (int s = 0; s < nsets; ++s)
-                for (int p = 0; p < P; ++p) pidx[s * P + p] = idx[s * 8 + (p % 8)];
+                for (int p = 0; p < P; ++p) pidx[s * P + p] = (N == 8) ? ((s * 5 + p) % n) : idx[s * 8 + (p % 8)];
             int* dp;
             CK(cudaMalloc(&dp, pidx.size() * 4));
             CK(cudaMemcpy(dp, pidx.data(), pidx.size() * 4, cudaMemcpyHostToDevice));
+            gpu::Q8Blk *dq8, *dqa8;
+            CK(cudaMalloc(&dq8, static_cast<size_t>(N) * kD / 64 * sizeof(gpu::Q8Blk)));
+            CK(cudaMalloc(&dqa8, static_cast<size_t>(P) * kI / 64 * sizeof(gpu::Q8Blk)));
+            gpu::quant_q8(dx, dq8, N, kD, true, 0);
+            CK(cudaMemset(dqa8, 0, static_cast<size_t>(P) * kI / 64 * sizeof(gpu::Q8Blk)));
             auto run = [&](int what, int it) {
                 const int* ip = dp + (it % nsets) * P;
                 if (what == 0) gpu::moe_gu(dsec, ddesc, 0, ip, N, kTop, n, kD, kI, dx, false, dgu, 0);
                 else if (what == 1) gpu::moe_dn(dsec, ddesc, 0, ip, N, kTop, n, kD, kI, dact, false, dye, 0);
+                else if (what == 4) gpu::moe_gu(dsec, ddesc, 0, ip, N, kTop, n, kD, kI, dq8, true, dgu, 0);
+                else if (what == 5) gpu::moe_dn(dsec, ddesc, 0, ip, N, kTop, n, kD, kI, dqa8, true, dye, 0);
                 else if (what == 2) {
                     gpu::moe_gu(dsec, ddesc, 0, ip, N, kTop, n, kD, kI, dx, false, dgu, 0);
                     gpu::moe_act(dsec, ddesc, 0, ip, dgu, N, kTop, kI, 0.0f, false, dact, false, 0);
@@ -119,8 +127,8 @@ int main(int argc, char** argv) {
                 } else gpu::moe_experts_fused(dsec, ddesc, 0, ip, kTop, kD, kI, dx, 0.0f, false, dgf, dyf, dctr, nullptr, 0);
             };
             // weights read per call: distinct experts of the call (N tokens may share experts: bytes of the pairs' experts counted once per pair, the achieved rate is "pair GB/s")
-            const char* names[4] = {"gate/up", "down", "gu+act+dn", "fused"};
-            for (int what = 0; what < 4; ++what) {
+            const char* names[6] = {"gate/up", "down", "gu+act+dn", "fused", "gate/up q8", "down q8"};
+            for (int what = 0; what < 6; ++what) {
                 if (what == 3 && N != 1) continue;
                 for (int i = 0; i < 20; ++i) run(what, i);
                 CK(cudaDeviceSynchronize());
@@ -131,10 +139,60 @@ int main(int argc, char** argv) {
                 float ms;
                 cudaEventElapsedTime(&ms, e0, e1);
                 const double per = ms / iters * 1e-3;
-                const double b = (what == 0 ? bytes_gu : what == 1 ? bytes_dn : bytes_gu + bytes_dn) * P;   // pair-bytes (re-reads of an expert by several tokens count again)
-                std::printf("  N=%2d %-10s %8.1f us   %7.1f GB/s (%4.0f%% of peak, pair-bytes)\n", N, names[what], per * 1e6, b / per / 1e9, 100.0 * b / per / 1e9 / peak);
+                const double b = ((what == 0 || what == 4) ? bytes_gu : (what == 1 || what == 5) ? bytes_dn : bytes_gu + bytes_dn) * P;   // pair-bytes (re-reads of an expert by several tokens count again)
+                std::printf("  N=%2d%s %-11s %8.1f us   %7.1f GB/s (%4.0f%% of peak, pair-bytes)\n", N, N == 8 ? "w" : " ", names[what], per * 1e6, b / per / 1e9, 100.0 * b / per / 1e9 / peak);
             }
-            cudaFree(dx); cudaFree(dgu); cudaFree(dact); cudaFree(dye); cudaFree(dgf); cudaFree(dyf); cudaFree(dctr); cudaFree(dp);
+            cudaFree(dq8); cudaFree(dqa8); cudaFree(dx); cudaFree(dgu); cudaFree(dact); cudaFree(dye); cudaFree(dgf); cudaFree(dyf); cudaFree(dctr); cudaFree(dp);
+        }
+        // prefill: N tokens, top-8 over the pool (pseudo-random), grouped by expert
+        for (int N : {256, 2048}) {
+            if (n < 64) break;
+            const int P = N * kTop;
+            std::vector<int> pidx(P);
+            uint32_t st = 12345u;
+            for (int t = 0; t < N; ++t)
+                for (int k = 0; k < kTop; ++k) {
+                    int e;
+                    bool dup;
+                    do {
+                        st = st * 1664525u + 1013904223u;
+                        e = static_cast<int>((st >> 8) % n);
+                        dup = false;
+                        for (int j = 0; j < k; ++j) dup = dup || pidx[t * kTop + j] == e;
+                    } while (dup);
+                    pidx[t * kTop + k] = e;
+                }
+            int* dp;
+            float *dx, *dgu, *dact, *dye;
+            CK(cudaMalloc(&dp, P * 4));
+            CK(cudaMemcpy(dp, pidx.data(), P * 4, cudaMemcpyHostToDevice));
+            CK(cudaMalloc(&dx, static_cast<size_t>(N) * kD * 4));
+            CK(cudaMemset(dx, 0, static_cast<size_t>(N) * kD * 4));
+            CK(cudaMalloc(&dgu, static_cast<size_t>(P) * 2 * kI * 4));
+            CK(cudaMalloc(&dact, static_cast<size_t>(P) * kI * 4));
+            CK(cudaMalloc(&dye, static_cast<size_t>(P) * kD * 4));
+            gpu::GroupWork w;
+            gpu::grouped_alloc(w, P, n);
+            auto run = [&]() {
+                gpu::grouped_route(w, dp, P, 0);
+                gpu::grouped_gu(w, dsec, ddesc, 0, nullptr, P, kTop, kD, kI, dx, dgu, 0);
+                gpu::moe_act(dsec, ddesc, 0, dp, dgu, N, kTop, kI, 0.0f, false, dact, false, 0);
+                gpu::grouped_dn(w, dsec, ddesc, 0, nullptr, P, kTop, kD, kI, dact, dye, 0);
+            };
+            for (int i = 0; i < 2; ++i) run();
+            CK(cudaDeviceSynchronize());
+            cudaEventRecord(e0);
+            const int reps = 5;
+            for (int i = 0; i < reps; ++i) run();
+            cudaEventRecord(e1);
+            CK(cudaEventSynchronize(e1));
+            float ms;
+            cudaEventElapsedTime(&ms, e0, e1);
+            ms /= reps;
+            const double flop = static_cast<double>(P) * (2.0 * 2 * kI * kD + 2.0 * kD * kI);
+            std::printf("  prefill N=%4d (%d pairs on %d experts) grouped chain: %8.2f ms per layer  = %7.0f tokens/s per layer, %5.1f TFLOP/s equivalent\n", N, P, n, ms, N / (ms * 1e-3), flop / (ms * 1e-3) / 1e12);
+            cudaFree(dp); cudaFree(dx); cudaFree(dgu); cudaFree(dact); cudaFree(dye);
+            gpu::grouped_free(w);
         }
         cudaFree(dsec); cudaFree(ddesc); cudaFree(didx);
     }
