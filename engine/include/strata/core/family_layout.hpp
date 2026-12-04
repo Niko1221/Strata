@@ -53,6 +53,8 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     g.n_expert_used = top_k;
     num("expert_feed_forward_length", g.n_ff);
     num("expert_shared_feed_forward_length", g.n_ff_shexp);
+    // qwen4exp can carry its own MTP block (Qwen4-35B-A3B); qwen35moe reads the same key below
+    num("nextn_predict_layers", g.n_mtp_layers);
     num("ssm.conv_kernel", g.ssm_d_conv);
     num("ssm.state_size", g.ssm_state_size);
     num("ssm.group_count", g.ssm_k_heads);

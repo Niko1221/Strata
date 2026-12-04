@@ -443,6 +443,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(gguf_geometry_test tests/core/gguf_geometry_test.cpp)
   target_link_libraries(gguf_geometry_test PRIVATE strata_artifact)
   add_test(NAME gguf_geometry_test COMMAND gguf_geometry_test)
+  # a qwen4exp file of the Qwen4-35B-A3B shape: 40 trunk layers + one in-file MTP block, geometry q4_lite
+  add_executable(q4_lite_gguf_test tests/core/q4_lite_gguf_test.cpp)
+  target_link_libraries(q4_lite_gguf_test PRIVATE strata_artifact)
+  add_test(NAME q4_lite_gguf_test COMMAND q4_lite_gguf_test)
 
   # the hipBLASLt tuning header's architecture gate: RDNA4 siblings share solution IDs, RDNA3 siblings share
   # theirs, cross-family pairs and version mismatches stay rejected (synthetic tables: no model, no GPU)

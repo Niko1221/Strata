@@ -189,6 +189,13 @@ int real_model(const std::string& any) {
 
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--real") return real_model(argv[2]);
+    if (std::string(strata::core::kGeometryName) != "flash_next") {
+        // These fixtures pin Flash-Next's geometry on purpose; in a shape build they would compare a Flash-Next
+        // file with another compiled shape. The q4_lite shape has its own test (q4_lite_gguf_test).
+        std::printf("model_family_test: skipped (compiled geometry %s, fixtures pin flash_next)\n",
+                    strata::core::kGeometryName);
+        return 0;
+    }
     std::printf("model_family_test\n");
     TempDir d;
     {

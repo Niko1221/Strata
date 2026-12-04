@@ -77,6 +77,7 @@ from strata_control import ram_fit
 from strata_control.discovery import in_trash
 from strata_control import user_args
 from strata_control import custom_models, hy4_family, hy4_fit, inkling_family, inkling_fit  # noqa: E402
+from strata_control import qwen4_35b  # noqa: E402 - MouseWurX's Qwen4-35B-A3B GGUFs (q4_lite shape)
 
 ROOT = Path(__file__).resolve().parent
 
@@ -1250,6 +1251,15 @@ REPO_PINS = {
 }
 # the files of a repository at a commit other than HF_REVISIONS' (UNSLOTH_V31_REVISION): (repository, commit) -> name -> (bytes, sha256); file_pin looks here first
 REV_PINS = {(UNSLOTH_REPO, UNSLOTH_V31_REVISION): {**UNSLOTH_V31_SHARDS, **UNSLOTH_Q4_V31_SHARDS}}
+
+# MouseWurX's refusal-ablated Qwen4-35B-A3B GGUFs: architecture qwen4exp, geometry q4_lite. The Strata engine is
+# compiled for Flash-Next's different geometry, so setup fetches the separate strata-q4-lite component for this family
+# (the same path a signed feed model of this shape takes, strata_control/shape_engine.py). Every file is pinned to one
+# commit by size and SHA-256; the files carry the n-gram table and the MTP head, so no drafter is fetched beside them.
+HF_REVISIONS[qwen4_35b.REPO] = qwen4_35b.REVISION
+REPO_PINS[qwen4_35b.REPO] = qwen4_35b.FILES
+FAMILIES[qwen4_35b.FAMILY] = qwen4_35b.family_entry(hf(qwen4_35b.REPO).split(f"/{qwen4_35b.REPO}/resolve/")[0])
+MODELS.update(qwen4_35b.model_entries())
 # EXPERIMENTAL, off by default (setup asks): a control vector shipped with the repository, see its README
 ESP_VECTOR = ROOT / "data" / "experimental-speed-projection" / "Qwen3.8-Flash-Next-experimental-speed-projection.gguf"
 # the image encoder on the GPU (~1.2 GB at 1024 image tokens) warms up before the engine starts, so the engine

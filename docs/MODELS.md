@@ -11,7 +11,7 @@ remain separate from metadata preview and source tests.
 
 > **On this page:** [Quick start](#quick-start) · [Pick by memory](#pick-by-memory) ·
 > [Qwen3.8-Flash-Next](#qwen38-flash-next) ·
-> [Qwen3.6-35B-A3B](#qwen36-35b-a3b) · [Ornith-1.5-35B-A3B](#ornith-15-35b-a3b) ·
+> [Qwen3.6-35B-A3B](#qwen36-35b-a3b) · [Qwen4-35B-A3B Uncensored](#qwen4-35b-a3b-uncensored) · [Ornith-1.5-35B-A3B](#ornith-15-35b-a3b) ·
 > [Tencent Hy4-Flash](#tencent-hy4-flash) ·
 > [Inkling-2-Mini](#inkling-2-mini) · [Adding or switching models](#adding-or-switching-models) ·
 > [History](#history--older-measurements)
@@ -254,6 +254,24 @@ Pictures, parallel requests, full measurements and limits: [QWEN36.md](QWEN36.md
 ```sh
 strata launch --family qwen36 --model UD-Q4_K_XL
 ```
+
+## Qwen4-35B-A3B Uncensored
+
+[MouseWurX's Qwen4-35B-A3B-Uncensored GGUFs](QWEN4_35B.md) are a 35B-A3B MoE with
+the `qwen4exp` architecture and the `q4_lite` geometry: 40 trunk layers, 2048
+hidden, 16/2 heads, 256 experts top-8. This is not the same shape as
+Qwen3.8-Flash-Next, so Strata runs it on the `strata-q4-lite` shape engine with
+`drafter: none` and pictures off. The smallest size is Q3_K_M (28.9 GB) and the
+recommended one is Q4_K_M (36.1 GB).
+
+```sh
+strata launch --family qwen4exp_q4_lite --model Q4_K_M --plan
+```
+
+The catalog entry and download pins are in place, and the qwen4exp reader now
+splits an in-file MTP block out of `block_count`; the shape engine component
+comes from the signed feed or is built locally (see
+[QWEN4_35B.md](QWEN4_35B.md) for the exact commands).
 
 ## Ornith-1.5-35B-A3B
 

@@ -952,6 +952,16 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;
 
+    // A qwen4exp file can carry its own next-token-prediction block after the trunk (Qwen4-35B-A3B: block_count 41,
+    // nextn_predict_layers 1).  The kernels run the 40-layer trunk; the draft block is not part of the layer loop.
+    // Keep the trunk in n_layers and remember the trailing blocks for the layout and the compress-ratio list.
+    const int64_t blocks = g.n_layers;
+    int64_t mtp = 0;
+    if (!read_int("nextn_predict_layers", mtp, false)) return err;
+    if (mtp >= blocks) return p + "nextn_predict_layers is not smaller than block_count";
+    g.n_mtp_layers = mtp;
+    g.n_layers = blocks - mtp;
+
     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
     if (!read_int("attention.value_length", value_length, false) ||
         !read_int("expert_shared_feed_forward_length", ff_shexp, false))
@@ -989,14 +999,14 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
     // block) exactly on the full-attention layers.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
-            return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
-                   " layers";
+        if (v->type != MetaType::ARRAY || v->count != (uint64_t) blocks || v->items.size() != v->count)
+            return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(blocks) +
+                   " blocks";
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's
         // Qwen3.8-Flash-Next-Uncensored GGUFs carry 48 zeros; 0.1.43 never read the key): it is treated as absent
         // and the compiled pooling block is used.  A list with any non-zero entry is checked in full below.
         bool given = false;
-        for (int64_t l = 0; l < g.n_layers && !given; ++l) given = v->items[(size_t) l].u != 0;
+        for (int64_t l = 0; l < blocks && !given; ++l) given = v->items[(size_t) l].u != 0;
         if (!given) {
             static bool said = false;   // the guard runs several times in one process: one line
             if (!said) {
@@ -1008,12 +1018,14 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
             return {};
         }
         int64_t block = 0;
-        for (int64_t l = 0; l < g.n_layers; ++l) {
+        for (int64_t l = 0; l < blocks; ++l) {
             const int64_t r = (int64_t) v->items[(size_t) l].u;
-            if ((r != 0) != core::is_qsa_layer(g, l) || r < 0 || (block && r && r != block))
+            // an in-file MTP block is neither full nor linear attention: its pooling entry must be zero
+            const bool full = l < g.n_layers && core::is_qsa_layer(g, l);
+            if ((r != 0) != full || r < 0 || (block && r && r != block))
                 return p + "attention.compress_ratios[" + std::to_string(l) + "] = " + std::to_string(r) +
                        ", but full_attention_interval = " + std::to_string(g.qsa_interval) + " makes layer " +
-                       std::to_string(l) + (core::is_qsa_layer(g, l) ? " full attention" : " linear attention") +
+                       std::to_string(l) + (l >= g.n_layers ? " the MTP block" : full ? " full attention" : " linear attention") +
                        (block && r ? " (and the other full-attention layers pool " + std::to_string(block) + ")" : "");
             if (r) block = r;
         }
@@ -1033,6 +1045,7 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
     };
     const Pin pins[] = {
         {"block_count", &core::ModelGeometry::n_layers},
+        {"nextn_predict_layers", &core::ModelGeometry::n_mtp_layers},
         {"embedding_length", &core::ModelGeometry::n_embd},
         {"full_attention_interval", &core::ModelGeometry::qsa_interval},
         {"ssm.state_size", &core::ModelGeometry::ssm_state_size},

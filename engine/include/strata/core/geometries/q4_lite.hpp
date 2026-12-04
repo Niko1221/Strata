@@ -1,5 +1,9 @@
-// include/strata/core/geometries/q4_lite.hpp - G1, the 35B-A3B class scaled onto Flash-Next's layer set: hidden 2048, 40 layers, 16:2 heads, 32 GDN value heads, 256 experts top-8, ff 512, hc low rank 256
-// A synthetic target (phaseA-tests/qwen4/GEOMETRY-MAP.md section 5), not a published model.
+// include/strata/core/geometries/q4_lite.hpp - the 35B-A3B class scaled onto Flash-Next's layer set: hidden 2048,
+// 40 trunk layers, 16:2 heads, 32 GDN value heads, 256 experts top-8, ff 512, hc low rank 256.
+//
+// MouseWurX/Qwen4-35B-A3B-Uncensored-GGUF carries 41 blocks: 40 trunk layers and one in-file MTP block
+// (nextn_predict_layers = 1). The reader subtracts the draft block from block_count, so n_layers is the trunk
+// count here. The draft block itself is not part of the kernel layer loop (drafter: none).
 #pragma once
 
 namespace strata::core {
@@ -19,6 +23,7 @@ inline constexpr ModelGeometry kCompiledGeometry = [] {
     g.n_expert_used = 8;
     g.n_ff = 512;
     g.n_ff_shexp = 512;
+    g.n_mtp_layers = 1;         // Qwen4-35B-A3B's in-file draft block (blk.40); not used as a drafter
     return g;
 }();
 

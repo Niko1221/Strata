@@ -156,6 +156,13 @@ int real_model(const std::string& shard) {
 
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--real") return real_model(argv[2]);
+    if (std::string(strata::core::kGeometryName) != "flash_next") {
+        // The fixtures and the expected refusal strings pin Flash-Next's geometry. A build of another shape
+        // needs its own fixture (q4_lite_gguf_test for Qwen4-35B-A3B), not these Flash-Next expectations.
+        std::printf("gguf_geometry_test: skipped (compiled geometry %s, fixtures pin flash_next)\n",
+                    strata::core::kGeometryName);
+        return 0;
+    }
     std::printf("gguf_geometry_test\n");
     TempDir d;
     const std::string p = "qwen4exp.";
