@@ -73,14 +73,13 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         };
 #ifdef STRATA_Q4_OPT
         // Qwen4-35B-A3B (the q4_lite build only; alesha-pro/Strata qwen4-opt 0d42d69f1a, RTX 3090: decode 165.6 -> 181.4 tok/s, pp8192 1638 -> 3006).  These stay opt-in
-        // on the other shapes: STRATA_QFUSE (#6583: it disabled the one-token self-commit, which the q4_lite build now keeps - verify.cpp g_qfuse_no_self_commit) and
-        // STRATA_Q8_INPLACE (changes the FP accumulation order of the dense Q8_0 GEMVs, NVIDIA_V100.md).  STRATA_Q4_OPT=0 leaves them out.
+        // on the other shapes: STRATA_QFUSE (#6583: it disabled the one-token self-commit, which the q4_lite build now keeps - verify.cpp g_qfuse_no_self_commit).
+        // The fork's STRATA_Q8_INPLACE(_MIN_OUT) / STRATA_Q8_SM60_BPS defaults are NOT taken: on a 3090 with UD-IQ4_XS (Q4-OPT, 36-probe golden, K=256) they changed
+        // decode by -0.4% / +0.5% (plain 180.2 vs 180.9, MTP 263.7 vs 265.1), prefill by +2%, and raised the KL against BF16 from 0.0207 to 0.0217 (+5%): the dense Q8_0 GEMVs
+        // round in another order (NVIDIA_V100.md).  They stay opt-in.  STRATA_Q4_OPT=0 leaves the two defaults below out.
         if (strata::core::q4_opt_enabled()) {
             t.push_back({"STRATA_QFUSE", "1"});
             t.push_back({"STRATA_SMALL_UNR", "3"});
-            t.push_back({"STRATA_Q8_INPLACE", "1"});
-            t.push_back({"STRATA_Q8_INPLACE_MIN_OUT", "1"});
-            t.push_back({"STRATA_Q8_SM60_BPS", "6"});
         }
 #endif
         if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
