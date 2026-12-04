@@ -4,7 +4,7 @@ import { createJobStore } from './native-job-store.mjs';
 import { isHy4, isHy4Family, isHy4Gguf, isHy4GgufModel, hy4VisionShard, withoutHy4Vision, withoutHy4GgufDrafting } from './hy4.mjs';
 import { isInkling, isInklingFamily, inklingVisionShard, withoutInklingVision } from './inkling.mjs';
 import { isLing32, isLing32Family, ling32VisionShard, LING32_ARCH, LING32_MTP_KEY, LING32_MTP_FILE, LING32_MTP_MODE_KEY, ling32MtpChoice, ling32MtpPatch, ling32SkipChoice, ling32WithSkip, withoutLing32Skip, LING32_SKIP_FLAG, LING32_SKIP_MEDIUM, LING32_SKIP_CHOICES, LING32_READY_S, LING32_DRAIN_S } from './ling32.mjs';
-import { isQwen4, isQwen4Family, QWEN4_ARCH, QWEN4_MTP_KEY, QWEN4_MTP_FILE, QWEN4_MTP_MODE_KEY, qwen4MtpChoice, qwen4MtpPatch, qwen4EffortChoice, qwen4LoopChoice, qwen4LoopPath, qwen4WithLoop, QWEN4_LOOP_CHOICES, qwen4LoopReadyFor, qwen4MtpReadyFor, qwen4VisionReadyFor, withoutQwen4Vision, QWEN4_LOOP_MISSING, QWEN4_READY_S, QWEN4_DRAIN_S } from './qwen4.mjs';
+import { isQwen4, isQwen4Family, QWEN4_ARCH, QWEN4_MTP_KEY, QWEN4_MTP_FILE, QWEN4_MTP_MODE_KEY, qwen4MtpChoice, qwen4MtpPatch, qwen4EffortChoice, qwen4LoopChoice, qwen4LoopPath, qwen4WithLoop, QWEN4_LOOP_CHOICES, qwen4LoopReadyFor, qwen4ParallelFor, qwen4MtpReadyFor, qwen4VisionReadyFor, withoutQwen4Vision, QWEN4_LOOP_MISSING, QWEN4_READY_S, QWEN4_DRAIN_S, qwen4RamReserveArgs } from './qwen4.mjs';
 import { isNativeStrata, isNativeStrataFamily, nativeStrataVisionShard, withoutNativeStrataVision } from './native-strata.mjs';
 import { metricsPowerW, noteEnginePower } from './energy-meter.mjs';
 import { spawn } from 'node:child_process';
@@ -590,10 +590,13 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   /* Keep reasoning-effort overrides at the trailing turn (#458 / #7241) so switching thinking effort mid-chat never flushes the cached conversation prefix, and pin Inkling's shared system prefix across sessions. */
   if(cfg.effort_position===undefined)cfg.effort_position='end';
   if(isInkling(cfg)&&cfg.env?.STRATA_INKLING_SHARED_PREFIX===undefined)cfg.env={...(cfg.env??{}),STRATA_INKLING_SHARED_PREFIX:'1'};
+  if(isQwen4(cfg)&&cfg.parallel!==undefined){const slots=qwen4ParallelFor(cfg);if(slots===undefined)delete cfg.parallel;else cfg.parallel=slots;}   /* Qwen4 .strata: Concurrent requests only where the engine takes --parallel (off until it does) and never with Loop on (one request at a time) */
   if(parallelChoice){const applied=applyParallel(cfg,parallelChoice);for(const k of Object.keys(cfg))if(!(k in applied.cfg))delete cfg[k];Object.assign(cfg,applied.cfg);parallelNote=applied.note;}
   /* One slot: the engine parks the chat in host RAM before a helper request would overwrite it (#7620; slot-cache-policy.mjs). Serve passes it to an engine that has the option. */
   if(isInkling(cfg)){const mib=slotCacheMib({parallel:cfg.parallel,ramGb:snapshot.hardware?.ram_gb,configured:cfg.slot_cache_mib});if(mib>0)cfg.slot_cache_mib=mib;}
   const launch=withRamReserve(cfg,ramReserve().gib);
+  /* Qwen4 (owner rule, 0.2.26): the RAM the system keeps by the Computer use choice (2 GiB / 20 %), the person's own reserve over both; strata-q4-lite's flag only, and only when its engine takes it (qwen4.mjs). */
+  if(isQwen4(launch)&&Array.isArray(launch.args))launch.args=qwen4RamReserveArgs(launch,args.resourceProfile,snapshot.hardware?.ram_gb,ramReserve().gib);
   /* Apply the Work budget only to the launch copy, after the user's shared reserve. */
   if(args.resourceProfile&&Array.isArray(launch.args))launch.args=launchBudgetArgs(launch,args.resourceProfile);
   /* #6469: keep prompt cache checkpoints spaced geometrically back through long agent chats on Flash-Next/Gyro models so compaction resumes near the cut. */

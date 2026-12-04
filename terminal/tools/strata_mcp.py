@@ -906,6 +906,9 @@ class Strata:
                 "mtp_default": qwen4_fit.mtp_auto_on(None if unified else vram_gib, unified, build, (card or {}).get("name")), "mtp_available": qwen4_family.mtp_ready(build, backend),
                 "recommended_ple": adv["recommended"]["ple"], "vram_need_gib": adv["vram_need_gib"], "ram_need_gib": adv["ram_need_gib"], "loop_available": qwen4_family.loop_ready(build, backend),
                 "contexts": qwen4_fit.contexts_for(build),      # this build's own context menu (UD GGUF: 8K to 1M, .strata: 8K to 512K): the app's table shows this one for Qwen4, not the global list
+                # parallel requests (the .strata builds on strata-q4-lite; READY-TO-FILL: parallel_ready stays False until Q4-CORE's batching is merged)
+                "parallel_ready": qwen4_family.parallel_offered(build, backend), "parallel_choices": list(qwen4_family.PARALLEL_CHOICES), "parallel_max": qwen4_family.PARALLEL_MAX,
+                "parallel_default": qwen4_family.parallel_for(build, None if unified else vram_gib, ctx, loop, backend=backend),
                 "notes": self._qwen4_notes(cards, backend, pick)}
 
     @staticmethod

@@ -11988,7 +11988,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
             mtp_mode = "off"                                    # off, nothing said (owner rule: never block, no extra text)
     ctx = a.context or qwen4_family.DEFAULT_CONTEXT
     if not a.context and not a.yes:
-        ctxs = qwen4_fit.contexts_for(model)                  # one maximum per source: 1M for the UD GGUF builds, 512K for the .strata builds
+        ctxs = qwen4_fit.contexts_for(model)                  # one maximum per source (qwen4_fit.contexts_for)
         say()
         say(f"  Context length = how much text the model can see at once ({qwen4_family.DEFAULT_CONTEXT // 1024}K by default).")
         for i, c in enumerate(ctxs, 1):

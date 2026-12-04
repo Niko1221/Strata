@@ -525,6 +525,11 @@ def fit_parallel_for(catalog, s: S.LaunchSettings, vram_gb: float | None) -> int
     failed after the download): there setup's own rule for that model and context decides (own_path_parallel_recommend; 0 = one at a time),
     never more than the table's number."""
     table = S.fit_parallel(vram_gb)
+    if s.family == "qwen4-35b-a3b":
+        from strata_control import qwen4_family
+        build = str(s.model) if str(s.model) in qwen4_family.BUILDS else None
+        if build is not None:                                # a .strata build: the Qwen4 table (placeholders: 1), 1 with Loop on; the GGUF build keeps the generic rule
+            return qwen4_family.parallel_for(build, vram_gb, s.context, str(s.loop or "").lower() == "on", backend="cuda")      # (ensure_profile drops it for a backend that is not on the standalone host)
     if s.family == "inkling-2-mini":
         # Every slot reserves K/V for the whole context; slots whose fp16 K/V does not fit next to the experts spill it to host RAM and a long session
         # reads half of it over PCIe (Olares, 3 slots at 32K on 24 GB: decode 86 -> 44 tok/s after 30K tokens). The table's number, but no more
@@ -2669,6 +2674,10 @@ class Runner:
         parallel = self.s.parallel if self.s.parallel else (getattr(self, "four_card_parallel", None) or self.catalog_parallel())
         if self.is_hy4() or self.is_ling32():
             parallel = None                                  # one request at a time (the engine has no slots)
+        if self.is_qwen4():
+            from strata_control import qwen4_family          # a .strata build: the profile carries a number of requests only where the engine takes one (STRATA_BUILD_FLAG_READY["parallel"]) and Loop is off
+            if str(self.s.model) in qwen4_family.BUILDS and (not qwen4_family.parallel_offered(str(self.s.model), self.loop_backend()) or str(self.s.loop or "").lower() == "on"):
+                parallel = None
         if parallel and not self.s.parallel and self.one_request_for_dflash2(config):
             parallel = None                                  # the slots Strata fills in by itself would keep the MTP: DFlash2 answers one request at a time
         if parallel and self.run_config_owns_slots(config):

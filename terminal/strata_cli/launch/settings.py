@@ -382,6 +382,34 @@ def inkling_slots_notices(s: LaunchSettings, *, vram_gb: float | None, ram_gb: f
     return out
 
 
+def qwen4_parallel_notices(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, vendor: str | None = None) -> list[Notice]:
+    """`--parallel N` for Qwen4-35B-A3B: a .strata build on NVIDIA or AMD runs up to qwen4_family.PARALLEL_MAX requests at once once the engine takes the flag (READY-TO-FILL: STRATA_BUILD_FLAG_READY["parallel"]);
+    the GGUF build, a Mac and an engine without slots answer one at a time; Loop (2 steps) runs one request at a time.  Warn, never block."""
+    from strata_control import qwen4_family, qwen4_fit
+    out: list[Notice] = []
+    n = int(s.parallel or 1)
+    if n <= 1:
+        return out
+    build = str(s.model) if str(s.model) in qwen4_family.ALL_BUILDS else qwen4_family.DEFAULT_BUILD
+    backend = {"amd": "hip", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")
+    if not qwen4_family.parallel_offered(build, backend):
+        out.append(Notice("warn", f"Qwen4-35B-A3B answers one request at a time here, so --parallel {n} is not used.",
+                          "Other requests wait their turn."))
+        return out
+    if str(s.loop or "").lower() == "on":
+        out.append(Notice("warn", qwen4_family.LOOP_ONE_REQUEST_NOTE, f"--parallel {n} is not used while Loop is on."))
+        return out
+    if n > qwen4_family.PARALLEL_MAX:
+        out.append(Notice("warn", f"{n} requests at once is more than this engine runs for Qwen4-35B-A3B: it keeps {qwen4_family.PARALLEL_MAX}.", "The others wait their turn."))
+        return out
+    if vram_gb and ram_gb:
+        fits = qwen4_fit.max_parallel(build, float(vram_gb), float(ram_gb), int(s.context or qwen4_fit.DEFAULT_CONTEXT), choices=qwen4_family.PARALLEL_CHOICES, backend=backend)
+        if n > fits:
+            out.append(Notice("warn", f"{n} requests at once is more than a {vram_gb:.0f} GB card holds without reading more of the model from RAM or the drive (it fits {fits}).",
+                              "It still starts; the engine runs fewer slots if they do not fit and says so, and answers get slower."))
+    return out
+
+
 def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | None = None, ram_gb: float | None = None, vendor: str | None = None) -> list[Notice]:
     out: list[Notice] = []
     if s.parallel is None:
@@ -403,6 +431,8 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
             out.append(Notice("warn", f"Ling-3.2-Air answers one request at a time, so --parallel {s.parallel} is not used.",
                               "Other requests wait their turn. Inkling-2-Mini runs up to 64 at once."))
         return out
+    if s.family == "qwen4-35b-a3b":
+        return qwen4_parallel_notices(s, vram_gb=vram_gb, ram_gb=ram_gb, vendor=vendor)
     cap = max_parallel(s.family, vendor)
     if int(s.parallel) > cap:
         out.append(Notice("warn", f"{s.parallel} requests at once is more than this engine runs on one card: it keeps {cap} (its batch window holds {cap} requests).",

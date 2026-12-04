@@ -93,5 +93,11 @@
  "q425": "Camada de rascunho (MTP) - chega com o motor",
  "q426": "Chega com o motor: a camada de rascunho (MTP) e a leitura de imagens ainda não estão no motor para esta versão. Por enquanto ficam desligadas.",
  "q433": "Auto liga a camada de rascunho em placas de vídeo de 6 GB ou mais. Ligado a força, Desligado nunca a carrega. O arquivo tem 0,4 GB.",
+ "q434": "No Mac, a memória de contexto é int8 (o único formato que o motor do Mac tem).",
+ "q435": "Se a memória do computador for pequena demais para o modelo inteiro, as partes menos usadas são lidas do disco: as respostas ficam mais lentas, nunca erradas.",
+ "q436": "A camada de rascunho fica desligada enquanto o Loop (2 passos) está ligado.",
+ "q437": "O Loop (2 passos) atende um pedido por vez.",
+ "q438": "Mantém 20% da memória livre para outros programas.",
+ "q439": "Mantém 2 GB de memória livres para o sistema.",
  "q440": "Um transformer em loop percorre cada palavra duas vezes. O desempenho será mais lento, mas a qualidade da resposta será maior, com muito menos raciocínio."
 }

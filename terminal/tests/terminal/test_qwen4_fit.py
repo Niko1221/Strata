@@ -301,22 +301,27 @@ class MillionContext(unittest.TestCase):
         self.assertFalse([n for n in dir(F) if "yarn" in n.lower() or "rope" in n.lower()], "Qwen4 never gets YaRN or rope scaling")
 
     def test_one_maximum_per_source(self):
-        """0.2.26: the .strata builds (strata-q4-lite, elastic K/V) go up to 512K; the three UD GGUF builds up to 1M.  One table: fit, setup, the TUI, the catalog row, the MCP row and the app read it."""
+        """One maximum per source, one table (fit, setup, the TUI, the catalog row, the MCP row and the app read it): 0.2.27 lifted the .strata cap (512K in 0.2.26) because the engine's elastic K/V grows to 1M (kvgrow:
+        Compact and Ultra 3/3 at 1M), so every build goes up to 1M; a source with a smaller maximum only has to say so in CONTEXTS_STRATA."""
         from strata_control import qwen4_family as F
-        self.assertEqual(QF.CONTEXTS_STRATA, [8192, 32768, 65536, 131072, 262144, 524288])
+        self.assertEqual(QF.CONTEXTS_STRATA, [8192, 32768, 65536, 131072, 262144, 524288, 1048576])
+        self.assertEqual(QF.MAX_CONTEXT_STRATA, 1048576)
         for b in F.BUILDS:
             self.assertEqual(QF.contexts_for(b), QF.CONTEXTS_STRATA, b)
-            self.assertEqual(QF.max_context_for(b), 524288, b)
-            self.assertEqual(QF.clamp_context(b, 1048576), 524288, b)
+            self.assertEqual(QF.max_context_for(b), 1048576, b)
+            self.assertEqual(QF.clamp_context(b, 1048576), 1048576, b)
+            self.assertEqual(QF.clamp_context(b, 2097152), 1048576, b)
             self.assertEqual(QF.clamp_context(b, 262144), 262144, b)
         for b in F.GGUF_BUILDS:
             self.assertEqual(QF.contexts_for(b), QF.CONTEXTS, b)
             self.assertEqual(QF.max_context_for(b), 1048576, b)
             self.assertEqual(QF.clamp_context(b, 1048576), 1048576, b)
         self.assertIsNone(QF.clamp_context("Compact", None))
-        # the engine's flags carry the clamp (a saved or typed 1M never reaches strata-q4-lite)
+        # the engine's flags carry the clamp: 1M reaches strata-q4-lite, more than the maximum does not
         args = F.engine_args("C:/m/Compact.strata", ple="C:/m/ple.gguf", ctx=1048576, backend="cuda")
-        self.assertEqual(args[args.index("--max-ctx") + 1], "524288")
+        self.assertEqual(args[args.index("--max-ctx") + 1], "1048576")
+        args = F.engine_args("C:/m/Compact.strata", ple="C:/m/ple.gguf", ctx=4194304, backend="cuda")
+        self.assertEqual(args[args.index("--max-ctx") + 1], "1048576")
         gguf = F.gguf_engine_args("t.gguf", "s2.gguf", ctx=1048576, kv="int8", backend="cuda")
         self.assertEqual(gguf[gguf.index("--max-context") + 1], "1048576")
 

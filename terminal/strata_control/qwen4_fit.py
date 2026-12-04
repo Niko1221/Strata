@@ -49,14 +49,14 @@ DEFAULT_CONTEXT = 131072
 #: The model is natively 1,048,576 tokens (Q4-1M proved it on UD-Q4_K_XL: needles at 256K, 512K and 1M, no crash, no cap): NO YaRN and no rope flags are ever added.  The default stays 128K.
 CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
 MAX_CONTEXT = 1048576
-#: ONE per-source maximum (0.2.26): the three UD GGUF builds go up to 1M; the .strata builds (Compact, Balanced, Ultra on strata-q4-lite) go up to 512K until the engine's elastic K/V can grow
-#: past it (0.2.27).  Setup, `strata launch`, the catalog row, the MCP row and the app's menu all read these; app/host/src/lib/qwen4.ts mirrors them once and the host test pins it.
-CONTEXTS_STRATA = [c for c in CONTEXTS if c <= 524288]
+#: ONE per-source maximum, in one place (0.2.27): the three UD GGUF builds and the .strata builds both go up to 1M now (kvgrow, the engine's elastic K/V, ran Compact and Ultra at 1M 3/3 on strata-q4-lite; in 0.2.26
+#: the .strata builds stopped at 512K).  Setup, `strata launch`, the catalog row, the MCP row and the app's menu read these; app/host/src/lib/qwen4.ts mirrors them once and the host test pins it.
+CONTEXTS_STRATA = list(CONTEXTS)
 MAX_CONTEXT_STRATA = CONTEXTS_STRATA[-1]
 
 
 def contexts_for(build: str | None) -> list[int]:
-    """The context menu of this build: 8K to 1M for an Unsloth GGUF build, 8K to 512K for a .strata build (an unknown build gets the smaller one)."""
+    """The context menu of this build (8K to 1M for every build today; a source with a smaller maximum only has to say so in CONTEXTS_STRATA)."""
     return list(CONTEXTS) if build in GGUF_QUANT_NAMES else list(CONTEXTS_STRATA)
 
 
@@ -67,6 +67,8 @@ def max_context_for(build: str | None) -> int:
 def clamp_context(build: str | None, ctx: int | None) -> int | None:
     """`ctx` as the build takes it: kept up to the build's maximum, the maximum above it (None stays None)."""
     return ctx if ctx is None else min(int(ctx), max_context_for(build))
+
+
 #: K/V of the 10 full-attention layers: 2 KV heads x head_dim 256 x (K + V) x 2 bytes, a token; the 30 GDN layers keep a fixed state (about 63 MB a sequence)
 #: the K/V cache bytes per token by format (Q4-KV's real numbers, 10 quasi-sparse-attention layers x 2 KV heads x 256; NOT the 13-layer tables of setup.py / vram_fit.py): fp16 20,480, int8 and fp8 10,560,
 #: k8v4 8,160, q4_0 5,760 (at 32K: 0.67 / 0.35 / 0.27 / 0.19 GB).  ONE table; the 30 GDN layers keep a fixed state (GDN_STATE_BYTES) whatever the format.
@@ -114,6 +116,39 @@ def weights_gib(build: str, vision: bool = False, mtp: bool = False, loop: bool 
 def vram_need_gib(build: str, ctx: int | None = None, vision: bool = False, mtp: bool = False, loop: bool = False, kv: str | None = None) -> float:
     """The video memory to keep the whole build on the card."""
     return weights_gib(build, vision, mtp, loop) + kv_gib(ctx, kv=kv) + WORK_GIB
+
+
+# ---- parallel requests (the .strata builds on strata-q4-lite --parallel N): what one more slot costs, ESTIMATES until Q4-CORE sends the measured slots at 32K per tier ----
+#: A slot keeps its own recurrent state (the 30 GDN layers: GDN_STATE_BYTES, about 60 MiB, to be confirmed) and its own K/V (kv_bytes_per_token, elastic pages that grow with that slot's context).
+PARALLEL_SLOT_GDN_BYTES = GDN_STATE_BYTES
+_MODE_RANK = {"resident": 0, "unified": 0, "hybrid": 1, "drive": 2}
+
+
+def parallel_slot_gib(ctx: int | None = None, kv: str | None = None) -> float:
+    """The memory one extra request slot takes at `ctx` tokens (GiB)."""
+    return kv_gib(ctx, 1, kv)
+
+
+def parallel_fits(build: str, vram_gib: float | None, ram_gib: float, ctx: int | None = None, n: int = 1, *, kv: str | None = None, unified: bool = False, backend: str | None = None, **kw) -> bool:
+    """Do `n` slots keep the build where one slot keeps it?  The extra slots' memory comes out of the card (the elastic engine takes it from the coldest experts): true while the plan does not fall to a slower
+    place than with one slot (resident < hybrid < drive).  Warn-only: nothing is refused for a no (the engine runs fewer slots, `batch_slots=K` in its INFO line, and says so)."""
+    n = max(1, int(n))
+    base = mode_of(build, vram_gib, ram_gib, unified=unified, ctx=ctx, kv=kv, backend=backend, **kw)
+    if n == 1:
+        return True
+    extra = (n - 1) * parallel_slot_gib(ctx, kv)
+    less = max(0.0, float(vram_gib or ram_gib or 0.0) - extra)
+    more = mode_of(build, less, ram_gib, unified=unified, ctx=ctx, kv=kv, backend=backend, **kw)
+    return _MODE_RANK.get(more, 2) <= _MODE_RANK.get(base, 2)
+
+
+def max_parallel(build: str, vram_gib: float | None, ram_gib: float, ctx: int | None = None, *, choices=(1, 2, 4, 8), kv: str | None = None, unified: bool = False, backend: str | None = None, **kw) -> int:
+    """The largest of `choices` that parallel_fits (at least 1)."""
+    best = 1
+    for n in sorted(int(c) for c in choices):
+        if parallel_fits(build, vram_gib, ram_gib, ctx, n, kv=kv, unified=unified, backend=backend, **kw):
+            best = max(best, n)
+    return best
 
 
 def ple_gib(ple: str) -> float:

@@ -56,7 +56,7 @@ export const QWEN4_LOOP_CHOICES = ['off', 'on'];
 export const QWEN4_LOOP_READY = Object.freeze({ 'strata/cuda': true, 'strata/hip': true, 'strata/metal': true, 'gguf/cuda': true, 'gguf/hip': false, 'gguf/metal': true });
 /** What the standalone strata-q4-lite engine (the .strata builds) takes today: mirrors terminal/strata_control/qwen4_family.py STRATA_BUILD_FLAG_READY (mtp, vision, loop); the GGUF build (UD-Q4_K_XL, the qwen4exp engine) has them all.
  *  False = "coming with the engine": the app writes no key, no flag, downloads no file for it. tests/qwen4-family.test.mjs parses the Python dict and pins this and src/lib/qwen4.ts to it. */
-export const QWEN4_STRATA_READY = Object.freeze({ mtp: true, vision: false, loop: true });
+export const QWEN4_STRATA_READY = Object.freeze({ mtp: true, vision: false, loop: true, parallel: true });
 /** What a .strata tier takes on a Mac (Metal): converted at install and run on `strata`, so the draft layer and pictures work; Loop is coming. Mirrors qwen4_family.py STRATA_METAL_READY (the host test pins the Python, this and src/lib/qwen4.ts). */
 export const QWEN4_STRATA_METAL_READY = Object.freeze({ mtp: true, vision: true, loop: true });
 /** The draft layer / pictures for a build on a backend: the GGUF build yes everywhere; a .strata tier by the standalone host's table (QWEN4_STRATA_READY), or on Metal by QWEN4_STRATA_METAL_READY. */
@@ -201,3 +201,71 @@ export const qwen4EffortWord = level => {
 };
 /** The effort a saved Qwen4 run config says (key "effort"): one of the four ids, the default (high) when absent or unknown. */
 export const qwen4EffortChoice = config => qwen4EffortWord(config?.[QWEN4_EFFORT_KEY]);
+/** Parallel requests on the .strata builds (strata-q4-lite --parallel N; mirrors qwen4_family.PARALLEL_*, the host test pins them).  0.2.27: the engine takes it (QWEN4_STRATA_READY.parallel).  The menu goes to 64, the DEFAULT is capped
+ *  at 16 (a speed choice); the default is Q4-CORE's measured rule N0 = clamp(1 + floor((V - W - 0.625) / S(C)), 1, 16) (qwen4ParallelDefault).  Loop on = one request at a time. */
+export const QWEN4_PARALLEL_CHOICES = Object.freeze([1, 2, 4, 8, 16, 32, 64]);
+export const QWEN4_PARALLEL_MAX = 64;
+export const QWEN4_PARALLEL_DEFAULT_CAP = 16;
+export const QWEN4_PARALLEL_EXPERT_GIB = Object.freeze({ compact: 8.0, balanced: 18.2, ultra: 23.3 });
+export const QWEN4_PARALLEL_ENGINE_FLOOR_GIB = 0.625;
+export const QWEN4_PARALLEL_SLOT_BASE_GIB = 0.105;
+export const QWEN4_PARALLEL_SLOT_MIN_KV_GIB = 0.078;
+export const QWEN4_PARALLEL_SLOT_KV_GIB_PER_K = 0.0107;
+export const QWEN4_PARALLEL_FREE_BY_CARD = Object.freeze([[12, 9.0], [24, 20.5], [48, 43.6]]);
+/** Is the Parallel choice offered: a .strata tier (not the GGUF build) on NVIDIA or AMD (a Mac runs `strata`), once the engine takes the flag. */
+export const qwen4ParallelOffered = (build, backend = undefined, table = QWEN4_STRATA_READY) => ['compact', 'balanced', 'ultra'].includes(String(build ?? '').toLowerCase()) && String(backend ?? 'cuda').toLowerCase() !== 'metal' && table.parallel === true;
+/** The card's free GiB after the trunk (qwen4_family.parallel_free_gib). */
+export function qwen4ParallelFreeGib(vramGb) {
+  const gb = Number(vramGb) || 0;
+  if (gb <= 0) return 0;
+  const pts = QWEN4_PARALLEL_FREE_BY_CARD;
+  if (gb < pts[0][0]) return Math.max(0, gb - 3.0);
+  for (let i = 0; i + 1 < pts.length; i++) if (gb <= pts[i + 1][0]) return pts[i][1] + (pts[i + 1][1] - pts[i][1]) * (gb - pts[i][0]) / (pts[i + 1][0] - pts[i][0]);
+  return pts[pts.length - 1][1] + (gb - pts[pts.length - 1][0]) * 0.96;
+}
+/** S(C): the GiB one more slot takes at a planned context of ctx tokens (qwen4_family.parallel_slot_gib). */
+export const qwen4ParallelSlotGib = ctx => QWEN4_PARALLEL_SLOT_BASE_GIB + Math.max(QWEN4_PARALLEL_SLOT_MIN_KV_GIB, QWEN4_PARALLEL_SLOT_KV_GIB_PER_K * ((Number(ctx) || 131072) / 1024));
+/** The default number of requests for a card of vramGb at a planned context (1 while Loop is on, for a build that is not offered, an AMD card (not measured) or an unknown card). */
+export function qwen4ParallelDefault(build, vramGb, ctx = undefined, loopOn = false, backend = undefined, table = QWEN4_STRATA_READY) {
+  if (loopOn || !qwen4ParallelOffered(build, backend, table) || String(backend ?? 'cuda').toLowerCase() !== 'cuda') return 1;
+  const w = QWEN4_PARALLEL_EXPERT_GIB[String(build ?? '').toLowerCase()], v = qwen4ParallelFreeGib(vramGb);
+  if (w === undefined || !(v > 0)) return 1;
+  return Math.max(1, Math.min(QWEN4_PARALLEL_DEFAULT_CAP, 1 + Math.floor((v - w - QWEN4_PARALLEL_ENGINE_FLOOR_GIB) / qwen4ParallelSlotGib(ctx))));
+}
+/** The run config's number of requests for a Qwen4 start: the saved `parallel` (the Settings field, the Terminal's --parallel) clamped to 1..PARALLEL_MAX where the .strata build runs slots and Loop is off; undefined (= remove the key) otherwise, so one request at a time. */
+export function qwen4ParallelFor(config, table = QWEN4_STRATA_READY) {
+  if (!qwen4ParallelOffered(qwen4BuildOfConfig(config), config?.backend, table) || qwen4LoopChoice(config) === 'on') return undefined;
+  const n = Math.floor(Number(config?.parallel));
+  return Number.isFinite(n) && n >= 1 ? Math.min(n, QWEN4_PARALLEL_MAX) : undefined;        // an explicit 1 stays (one request at a time); nothing saved = the measured default at the start
+}
+
+/** The RAM the system keeps while a Qwen4 model runs (owner rule, 0.2.26): 2 GiB for "Full performance", 20 % of the physical RAM for "Leave room for my work", the person's own RAM reserve (Settings) over both.
+ *  Mirrors qwen4_family.py RAM_RESERVE_* / qwen4_ram_reserve_mib (the host test parses the Python and pins the numbers). The flag is strata-q4-lite's (cuda / hip); the qwen4exp `strata` (the UD GGUF builds, a Mac tier) has none yet. */
+export const QWEN4_RAM_RESERVE_FLAG = '--ram-reserve-mib';
+export const QWEN4_RAM_RESERVE_SYSTEM_MIB = 2048;
+export const QWEN4_RAM_RESERVE_WORK_FRACTION = 0.2;
+/** True since 0.2.27 (ELASTIC's strp: `--ram-reserve-mib`; qwen4_family.STRATA_BUILD_FLAG_READY["ram_reserve"]): false would add nothing to any engine start. */
+export const QWEN4_RAM_RESERVE_READY = Object.freeze({ strata: true });
+export const QWEN4_RAM_RESERVE_WORK_HINT = 'Keeps 20% of memory free for other programs.';
+export const QWEN4_RAM_RESERVE_PERFORMANCE_HINT = 'Keeps 2 GB of memory free for the system.';
+export const qwen4RamReserveHint = profile => String(profile ?? '').toLowerCase() === 'performance' ? QWEN4_RAM_RESERVE_PERFORMANCE_HINT : QWEN4_RAM_RESERVE_WORK_HINT;
+export function qwen4RamReserveMib(profile, ramGib, userGib = null) {
+  const user = Number(userGib);
+  if (userGib !== null && userGib !== undefined && Number.isFinite(user) && user > 0) return Math.round(user * 1024);
+  if (String(profile ?? '').toLowerCase() === 'performance') return QWEN4_RAM_RESERVE_SYSTEM_MIB;
+  const ram = Number(ramGib);
+  return Number.isFinite(ram) && ram > 0 ? Math.round(ram * 1024 * QWEN4_RAM_RESERVE_WORK_FRACTION) : 0;
+}
+/** The args of a Qwen4 run config for a Load: `--ram-reserve-mib N` for the standalone strata-q4-lite when its engine takes the flag; the args unchanged for the qwen4exp `strata` and before the flag is ready. */
+export function qwen4RamReserveArgs(config, profile, ramGib, userGib = null, ready = QWEN4_RAM_RESERVE_READY) {
+  const list = (Array.isArray(config?.args) ? config.args : []).map(String);
+  if (!ready?.strata || !qwen4StandaloneHost(qwen4ModelArg(config) ?? config?.model_name, config?.backend)) return list;
+  const mib = qwen4RamReserveMib(profile, ramGib, userGib);
+  if (!(mib > 0)) return list;
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] === QWEN4_RAM_RESERVE_FLAG) { if (i + 1 < list.length && !list[i + 1].startsWith('--')) i++; continue; }
+    out.push(list[i]);
+  }
+  return [...out, QWEN4_RAM_RESERVE_FLAG, String(mib)];
+}
