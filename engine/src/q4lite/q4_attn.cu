@@ -563,6 +563,27 @@ bool attn_win_dev_assign(const AttnShape&, void* base, AttnWinDev& o) {
 void attn_win_set_pos(const AttnShape& s, const AttnWinDev& d, int pos0, int n, cudaStream_t stream) {
     win_pos_kernel<<<1, 256, 0, stream>>>(s, d.pos_q, d.pos_k, d.pos_i, d.steps, pos0, n);
 }
+// the same with the first position in DEVICE memory: *pos0_dev + add (MTP drafter: the position depends on the accepted count of the window before)
+namespace {
+__global__ void win_pos_dev_kernel(const AttnShape s, int32_t* pos_q, int32_t* pos_k, int32_t* pos_i, int32_t* steps, const int32_t* pos0p, int add, int n) {
+    const int pos0 = *pos0p + add;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < 16 * 16) pos_q[i] = pos0 + min(i / s.nh, n - 1);
+    if (i < 16 * 16) pos_k[i] = pos0 + min(i / s.nkv, n - 1);
+    if (i < 16 * 16) pos_i[i] = pos0 + min(i / s.ixh, n - 1);
+    if (i < n) {
+        const int n_kv = pos0 + i + 1;
+        int32_t* r = steps + (size_t) i * K::kStepCount;
+        r[K::kStepPos] = pos0 + i;
+        r[K::kStepNKv] = n_kv;
+        r[K::kStepNBid] = n_kv / s.ixb;
+        r[K::kStepWidth] = min(n_kv, s.ix_budget + n_kv % s.ixb);
+    }
+}
+}  // namespace
+void attn_win_set_pos_dev(const AttnShape& s, const AttnWinDev& d, const int32_t* pos0_dev, int add, int n, cudaStream_t stream) {
+    win_pos_dev_kernel<<<1, 256, 0, stream>>>(s, d.pos_q, d.pos_k, d.pos_i, d.steps, pos0_dev, add, n);
+}
 
 bool attn_window_dev(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const AttnWinDev& d, const AttnVerifyBuf& vb, int n, const float* q_proj,
                      const float* k_proj, const float* v_proj, const float* idx_qk, float* out, cudaStream_t stream, std::string& err) {
