@@ -879,7 +879,22 @@ class Strata:
         return {"build": adv["build"], "ple": adv["ple"], "mode": adv["mode"], "mode_words": adv["mode_words"], "recommended": adv["recommended"]["build"] == build,
                 "recommended_build": adv["recommended"]["build"], "unified": unified, "context": int(ctx or qwen4_fit.DEFAULT_CONTEXT), "warnings": adv["warnings"], "feasible": adv["mode"] != "short",
                 "placement": {"vram_gb": adv["vram_need_gib"], "ram_gb": adv["ram_need_gib"]}, "download_gb": adv["download_gb"], "files": adv["files"],
-                "backend": backend, "engine_exists": bool(pick.get("supported")), "engine": {"key": pick.get("key"), "level": pick.get("level"), "cuda": pick.get("cuda"), "words": pick.get("words")}}
+                "backend": backend, "engine_exists": bool(pick.get("supported")), "engine": {"key": pick.get("key"), "level": pick.get("level"), "cuda": pick.get("cuda"), "words": pick.get("words")},
+                # the app's panel (app/host/src/lib/native.ts NativeSize.qwen4): the same facts in its own words
+                "recommended_ple": adv["recommended"]["ple"], "vram_need_gib": adv["vram_need_gib"], "ram_need_gib": adv["ram_need_gib"], "loop_available": True,
+                "notes": self._qwen4_notes(cards, backend, pick)}
+
+    @staticmethod
+    def _qwen4_notes(cards, backend, pick) -> list:
+        """The panel's note codes for a card: no_card, old_nvidia (Pascal / Volta: the CUDA 12 engine with plain kernels), amd_compiled (built for it, not run yet), amd_unsupported."""
+        if not cards:
+            return [{"code": "no_card"}]
+        level, name = pick.get("level"), cards[0].get("name") if cards else None
+        if backend == "cuda" and level == "experimental":
+            return [{"code": "old_nvidia", "card": name}]
+        if backend == "hip":
+            return [{"code": "amd_compiled" if pick.get("supported") else "amd_unsupported", "card": name}]
+        return []
 
     def qwen4_size(self, family, model) -> dict | None:
         """One build of Qwen4-35B-A3B as a model-table row: the download is the build, its Q4 PLE table, the Loop file and the Vision shard and MTP sidecar (both on by default)."""
