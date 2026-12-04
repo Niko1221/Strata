@@ -3324,6 +3324,7 @@ class Vision:
     conversation that sends the same picture again (every turn, with most clients) encodes it once."""
 
     cache_batches = 0   # requests inside batch(): their encoded files stay until they copied them
+    out_dim = 0
 
     @staticmethod
     def work_dir() -> Path:
@@ -3540,6 +3541,7 @@ class Vision:
         # Since 0.2.16 strata-vision has no other reader to fall back on: a GPU reader that does not start is replaced by the CPU reader (_start).
         words = line.split()
         self.reader = words[2] if len(words) > 2 else None
+        self.out_dim = int(words[1])
 
     #: how long a reader that has already ended may still hold its output pipe open (a debugger attached to it, a child it started) before the start is
     #: judged: the pipe's end does not come, the process's end is what counts.
@@ -3799,7 +3801,7 @@ class Vision:
         return out.getvalue()
 
     def _trim_cache(self):
-        """The caller holds self.lock; keep at most 64 images once no batch still needs their paths."""
+        """The caller holds self.lock; trim the cache once no batch still needs the paths of its records."""
         self.cache.trim()
 
 
@@ -3816,10 +3818,14 @@ class Vision:
                     self._trim_cache()
 
 
-    def encode_all(self, sources: list, cancel=None) -> list[tuple[Path, int]]:
+    def encode_all(self, sources: list, cancel=None, context: int = 0) -> list[tuple[Path, int]]:
         """encode() for every image of one request: the files of this request's earlier images are never evicted to
         make room for a later one (#1072: with more than 64 unique images the first was deleted before the request
-        had read it).  `cancel` (#1999): a request whose client left does not encode its next pictures."""
+        had read it).  `cancel` (#1999): a request whose client left does not encode its next pictures.  `context`:
+        the tokens of the engine's context in all its slots; without vision.cache_mib the cache keeps the records of
+        that many image tokens, so a conversation whose pictures fit is never encoded again."""
+        if self.cache.dir is None:
+            self.cache.budget = context * self.out_dim * 4
         out: list[tuple[Path, int]] = []
         for src in sources:
             if cancel is not None and cancel.is_set():
@@ -6208,7 +6214,8 @@ class Service:
                 if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
                     self._vision_up()
                 try:
-                    encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
+                    context = self.reported_ctx() * max(1, getattr(self.engine, "batch", 0))
+                    encoded = (self.vision.encode_all(images, cancel, context) if hasattr(self.vision, "encode_all")
                                else [self.vision.encode(src) for src in images])
                 finally:
                     self.last_image_at = time.time()

@@ -6,7 +6,8 @@ encoded once.  The reader decodes other formats its own way (a JPEG's IDCT, a GI
 their bytes, as before.  The reader's input does not change.  The digest of a file's bytes is kept with its picture, so a
 file sent before is not decoded again.
 
-By default the records stay where the reader wrote them, the 64 most recently used (#1072), until the server stops.  With
+By default the records stay where the reader wrote them until the server stops: as many bytes of them as the pictures of a
+full context in every slot of the engine take (Vision.encode_all), never fewer than the 64 most recently used (#1072).  With
 vision.cache_mib they stay in a folder of their own across restarts, up to that many MiB, and a picture's key also holds the
 reader's fingerprint (its program, files, arguments and switches), so another reader never finds them.  A record is moved
 there and its sidecar (.json) written after it is the commit: a crash leaves an orphan that the next start removes.  A
@@ -104,8 +105,8 @@ class PictureCache:
     Vision.lock."""
 
     def __init__(self, directory=None, budget: int = 0):
-        """`directory` None: the records stay where the reader wrote them, MEMORY_RECORDS of them, until the server stops.
-        A folder: they stay there across restarts, up to `budget` bytes."""
+        """`directory` None: the records stay where the reader wrote them until the server stops, up to `budget` bytes
+        and never fewer than MEMORY_RECORDS of them.  A folder: they stay there across restarts, up to `budget` bytes."""
         self.entries: collections.OrderedDict[str, tuple] = collections.OrderedDict()
         self.meta: dict[str, dict] = {}
         self.key_of_file: dict[str, str] = {}
@@ -123,7 +124,7 @@ class PictureCache:
         except OSError as e:
             why = f"the folder cannot be used ({e})"
         if why is not None:
-            print(f"[strata] images: {directory}: {why}; this server keeps the last {MEMORY_RECORDS} until it stops", flush=True)
+            print(f"[strata] images: {directory}: {why}; this server keeps its pictures until it stops", flush=True)
             return
         self.dir = Path(directory)
         self._load()
@@ -146,7 +147,7 @@ class PictureCache:
         """The reader's `record` of `tokens` tokens is `key`'s; -> (record path, tokens).  ValueError when a record to keep
         is not an SVE1 record of that many tokens."""
         if self.dir is None:
-            self._add(key, record, {"tokens": tokens, "size": 0, "files": [digest]})
+            self._add(key, record, {"tokens": tokens, "size": os.path.getsize(record), "files": [digest]})
             return self.entries[key]
         path = self.dir / f"{key}.sve"
         shutil.move(record, path)
@@ -201,8 +202,8 @@ class PictureCache:
                 self.pins[key] = left
 
     def trim(self, keep=()):
-        """The least recently used records go until MEMORY_RECORDS, or the budget of a folder, are left; a pinned one, or
-        one in `keep`, stays."""
+        """The least recently used records go until the budget is kept, without a folder never below MEMORY_RECORDS; a
+        pinned one, or one in `keep`, stays."""
         held = {str(p) for p in keep}
         for key in list(self.entries):
             if not self._full():
@@ -265,7 +266,7 @@ class PictureCache:
 
     def _full(self) -> bool:
         if self.dir is None:
-            return len(self.entries) > MEMORY_RECORDS
+            return len(self.entries) > MEMORY_RECORDS and self.total > self.budget
         return self.total > self.budget
 
     def _add(self, key: str, path, m: dict):

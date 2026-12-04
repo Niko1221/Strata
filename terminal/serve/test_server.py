@@ -37,6 +37,16 @@ ANSWER = "xy" * 1000                             # longer than the old 1024 fall
 
 
 class VisionDecode(unittest.TestCase):
+    class Reader(io.StringIO):
+        """The reader's stdin: the record an ENC line names is there when the reader answers OK."""
+        def __init__(self, root):
+            super().__init__()
+            self.root = root
+
+        def write(self, line):
+            (self.root / line.split()[2]).write_bytes(b'fake encoder output')
+            return super().write(line)
+
     def test_native_decoder_failure_uses_existing_normalization_once(self):
         for reply, expected_calls in (("ERR cannot read the image crop\nOK 450\n", 2),
                                       ("ERR the vision encoder failed\n", 1)):
@@ -44,13 +54,12 @@ class VisionDecode(unittest.TestCase):
                 vision = Vision.__new__(Vision)
                 vision.dir, vision.lock, vision.cache = Path(temp), threading.RLock(), PictureCache()
                 vision.cache_batches = 0
-                vision.proc = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO(reply))
+                vision.proc = SimpleNamespace(stdin=self.Reader(Path(temp)), stdout=io.StringIO(reply))
                 with mock.patch.object(Vision, 'load', return_value=b'original'), \
                         mock.patch.object(Vision, 'normalize', side_effect=lambda data, force=False:
                                      b'converted' if force else data) as normalize:
                     if expected_calls == 2:
                         encoded, tokens = vision.encode('crop')
-                        encoded.write_bytes(b'fake encoder output')
                         self.assertEqual(tokens, 450)
                         self.assertEqual(vision.encode('crop')[1], 450)
                         self.assertEqual(vision.proc.stdin.getvalue().count('ENC '), 2)
@@ -618,6 +627,7 @@ class VisionTempFiles(unittest.TestCase):
 
             def write(self, s):
                 self.lines.append(s)
+                (v.dir / s.split()[2]).write_bytes(b"sve")
 
             def flush(self):
                 pass
@@ -7547,6 +7557,7 @@ class PrepareCancelled(unittest.TestCase):
         from serve.server import ClientGone, Vision
         cancel, seen = threading.Event(), []
         v = Vision.__new__(Vision)
+        v.cache = PictureCache()
 
         def encode(src, keep=()):
             seen.append(src)

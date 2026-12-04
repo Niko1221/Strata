@@ -373,6 +373,23 @@ class VisionCacheLifetime(unittest.TestCase):
                 self.assertLessEqual(len(v.cache.entries), 64)
             self.assert_idle(svc, v)
 
+    def test_the_pictures_of_a_full_context_stay_by_their_bytes(self):
+        with self.service() as (svc, v, pipe):
+            v.out_dim = len(record(picture(0))) // 4
+            self.prepare(svc, range(130))
+            svc.drop_embeddings()
+            self.prepare(svc, range(130))
+            self.assertEqual(svc.embeddings.vision_timings, {"vision_ms": 0.0, "vision_encoded": 0, "vision_cached": 130})
+            svc.drop_embeddings()
+            svc.engine.max_context, svc.engine.batch = 2048, 2
+            self.prepare(svc, range(130, 140))
+            svc.drop_embeddings()
+            self.assertEqual(v.cache.budget, 2048 * 2 * v.out_dim * 4)
+            self.assertLessEqual(v.cache.total, v.cache.budget)
+            self.assertGreater(len(v.cache.entries), 64)
+            self.assertEqual([path.read_bytes() for path, _ in list(v.cache.entries.values())[-10:]],
+                             [record(picture(i)) for i in range(130, 140)])
+
 
 class ClockedEngine(server.MockEngine):
     """MockEngine with the engine's clock (StrataEngine.last), so run() reports `timings`."""
