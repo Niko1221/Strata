@@ -152,7 +152,7 @@ __host__ __device__ inline int kv_local_block(int j) { return j / NCARD; }
 // Flash-Next's, for the attention kernels of kernels.cu a 27B build compiles and never launches
 constexpr int KVP_BLOCKS = 48, KVP_POS = S27_PP, KVP_SLOTS = 13;
 #else
-constexpr int KVP_BLOCKS = 48, KVP_POS = 192, KVP_SLOTS = 13;   // slots: 12 attention layers + the draft layer
+constexpr int KVP_BLOCKS = 48, KVP_POS = 192, KVP_SLOTS = NL / 4 + 1;   // slots: NL / 4 attention layers + the draft layer
 #endif
 static_assert(KVP_BLOCKS % NCARD == 0, "a page holds whole rounds of the cards");
 constexpr float RING_MAX = 65504.0f;   // fp16's largest finite value: past it a sum between cards is out of range
