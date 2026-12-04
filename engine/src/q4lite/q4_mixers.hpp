@@ -38,6 +38,20 @@ public:
     virtual bool decode_graph_ok() const { return false; }
     virtual bool set_decode_pos(int pos, cudaStream_t s, std::string& err) { (void)pos; (void)s; err = "decode graphs are not supported by these mixers"; return false; }
     virtual bool attn_decode(int il, const float* x, const float* xr, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)y; (void)s; err = "attn_decode: not supported"; return false; }
+    // CUDA-graph speculative windows of n = 1..16 tokens (verify without state change + commit with a DEVICE keep count).  Per window:
+    //   set_window_pos(pos, n, s)            before EVERY launch of a window graph (one kernel: positions / step records of the n tokens in device memory)
+    //   gdn_window / attn_window (il, x, xr, n, y, s, err)   inside the capture of the window: like gdn()/attn() in verify mode at the device position (the GDN state, the conv history
+    //                                        and the indexer's raw tail are NOT advanced; the inputs of a commit are kept), launch-only with constant grids (n is a constant of the capture)
+    //   commit_window(n, keep_dev, s, err)   after acceptance: all GDN layers (conv history + recurrent state of the first *keep_dev tokens) and all attention layers (indexer tail restored,
+    //                                        kept tokens re-appended); keep_dev = DEVICE int32 in [0, n]; launch-only, capturable as one graph per n
+    //   window_committed(pos0, n_keep)       host bookkeeping after the engine has read the accepted count (position trackers)
+    // Each n needs one eager warm-up (Mixers::init does n = 2, 3, 4).  window_graph_ok(n) is false when the warm-up failed.
+    virtual bool window_graph_ok(int n) const { (void)n; return false; }
+    virtual bool set_window_pos(int pos, int n, cudaStream_t s, std::string& err) { (void)pos; (void)n; (void)s; err = "windows: not supported"; return false; }
+    virtual bool gdn_window(int il, const float* x, const float* xr, int n, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)n; (void)y; (void)s; err = "windows: not supported"; return false; }
+    virtual bool attn_window(int il, const float* x, const float* xr, int n, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)n; (void)y; (void)s; err = "windows: not supported"; return false; }
+    virtual bool commit_window(int n, const int32_t* keep_dev, cudaStream_t s, std::string& err) { (void)n; (void)keep_dev; (void)s; err = "windows: not supported"; return false; }
+    virtual void window_committed(int pos0, int n_keep) { (void)pos0; (void)n_keep; }
 };
 
 // Defined by the implementation (q4_mixers_fn.cu): a new instance of the production mixers

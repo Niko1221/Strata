@@ -332,7 +332,7 @@ def gen(args):
         man["total"] = total
     else:
         total = args.ctx
-        ops = make_ops(total, ("chunks", 1000) if total > 1100 else ("first", min(256, total - 80)))
+        ops = make_ops(total, ("chunks", args.chunk or 1000) if (total > 1100 or args.chunk) else ("first", min(256, total - 80)))
         qw = (0.1 * rng.standard_normal(HD)).astype(f32)
         kw = (0.1 * rng.standard_normal(HD)).astype(f32)
         iqw = (0.1 * rng.standard_normal(IXD)).astype(f32)
@@ -499,6 +499,7 @@ def main():
     g.add_argument("--ctx", type=int, default=300)
     g.add_argument("--out", required=True)
     g.add_argument("--seed", type=int, default=1)
+    g.add_argument("--chunk", type=int, default=0, help="attn: prefill chunk size (default 1000 for long contexts)")
     c = sub.add_parser("cmp")
     c.add_argument("--dir", required=True)
     sub.add_parser("selftest")

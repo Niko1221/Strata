@@ -222,6 +222,18 @@ bool gdn_verify(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
     return launch_ok(err, "gdn_verify");
 }
 
+// graph form of the commit: the window size n is a constant of the graph, the accepted count is read from DEVICE memory (0 .. n leaves nothing to do for 0)
+bool gdn_commit_dev(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, const GdnVerifyBuf& vb, int n, const int32_t* keep_dev, cudaStream_t stream,
+                    std::string& err) {
+    if (!shape_ok(s, err)) return false;
+    if (n < 1 || n > kGdnVerifyMax) return fail(err, "gdn_commit_dev: n out of range");
+    namespace K = strata::kernels;
+    const int C = s.conv_dim();
+    K::gdn_conv_commit(st.hist, vb.qkv, C, keep_dev, stream);
+    K::gdn_step_norm_multi(st.S, vb.h, C, vb.gate, vb.beta, vb.z, w.norm, kEps, sc.oc, s.hk, s.hv, n, keep_dev, stream);
+    return launch_ok(err, "gdn_commit_dev");
+}
+
 bool gdn_commit(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, GdnVerifyBuf& vb, int n_keep, cudaStream_t stream, std::string& err) {
     if (!shape_ok(s, err)) return false;
     if (n_keep < 0 || n_keep > vb.n) return fail(err, "gdn_commit: n_keep out of range");
