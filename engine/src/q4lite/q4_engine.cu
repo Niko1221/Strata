@@ -7,6 +7,7 @@
 #include "q4_hc.hpp"
 #include "q4_moe.hpp"
 #include "q4_router.hpp"
+#include "q4_spec.hpp"
 #include "ling32_kernels.hpp"
 #include "strata/kernels/ngram.hpp"
 
@@ -95,6 +96,19 @@ struct Q4Engine::Impl {
     int spec_pos0 = 0, spec_n = 0;
     bool spec_open = false;
     std::vector<int> spec_ids;
+    // graph-based speculative windows (spec_launch): one verify graph and one commit graph per window size n = 2..16
+    int* d_keep = nullptr;             // device: the accepted count of the last window
+    int* d_p0 = nullptr;               // device: the position of the window's first token
+    int h_p0 = 0;
+    bool win_req = false, win_mode = false;
+    int win_state[17] = {0};           // per n: 0 fresh, 1 warmed up (one eager window), 2 graphs captured
+    cudaGraphExec_t gwin[17] = {nullptr}, gcom[17] = {nullptr};
+    int win_start_ctx[2] = {0, 0};
+    // sampling windows (host accept): the verify graph without the accept kernel, the commit launched later with the host's keep
+    bool win_sample = false;
+    int win_n = 0;
+    int win_stateS[17] = {0}, win_stateCS[17] = {0};
+    cudaGraphExec_t gwinS[17] = {nullptr}, gcomS[17] = {nullptr};
     float *rot = nullptr, *trot = nullptr, *shr = nullptr, *ple_embr = nullptr;   // FWHT-128 domain copies (all dense S_K weights live in that domain)
     // embed_tokens on the host (12 GB cards): the S8_K rows of the N tokens are copied to d_embrows, embed_s8k then reads them with the ids 0..N-1 (d_iota)
     uint8_t *d_embrows = nullptr, *h_embstage = nullptr;
@@ -203,7 +217,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         I.pre_rows.resize(I.ple_rows.size());
         I.hash.init(c.ngram, c.ngram_heads, c.ngram_vocab_base, c.V, c.ngram_seed, 0, c.eos_id);
     }
-    if (!dalloc(&I.d_argmax, static_cast<size_t>(opt.logits_rows), "argmax", err)) return false;
+    if (!dalloc(&I.d_argmax, static_cast<size_t>(opt.logits_rows), "argmax", err) || !dalloc(&I.d_keep, 8, "keep", err) || !dalloc(&I.d_p0, 8, "p0", err)) return false;
     if (!gpu::moe_init(opt.device)) { err = "moe_init failed"; return false; }
     if (!dalloc(&I.moe.ctr, 32, "moe ctr", err)) return false;
     cudaMemset(I.moe.ctr, 0, 32 * sizeof(int));
@@ -238,6 +252,15 @@ void Q4Engine::destroy() {
     Impl& I = *p_;
     for (cudaGraphExec_t g : I.gexec) if (g) cudaGraphExecDestroy(g);
     I.gexec.clear();
+    for (int n = 0; n < 17; ++n) {
+        if (I.gwin[n]) { cudaGraphExecDestroy(I.gwin[n]); I.gwin[n] = nullptr; }
+        if (I.gcom[n]) { cudaGraphExecDestroy(I.gcom[n]); I.gcom[n] = nullptr; }
+        if (I.gwinS[n]) { cudaGraphExecDestroy(I.gwinS[n]); I.gwinS[n] = nullptr; }
+        if (I.gcomS[n]) { cudaGraphExecDestroy(I.gcomS[n]); I.gcomS[n] = nullptr; }
+        I.win_state[n] = I.win_stateS[n] = I.win_stateCS[n] = 0;
+    }
+    if (I.d_keep) { cudaFree(I.d_keep); I.d_keep = nullptr; }
+    if (I.d_p0) { cudaFree(I.d_p0); I.d_p0 = nullptr; }
     I.graph_ready = false;
     if (I.mix) { I.mix->destroy(); I.mix.reset(); }
     if (I.loop) { I.loop->destroy(); I.loop.reset(); }
@@ -266,6 +289,8 @@ void Q4Engine::destroy() {
 
 void Q4Engine::set_loop_bypass(bool b) { p_->loop_bypass = b; }
 bool Q4Engine::loop_loaded() const { return p_->loop != nullptr; }
+
+void Q4Engine::set_graphs(bool on) { if (p_) p_->graphs = on && p_->graphs; }
 
 void Q4Engine::reset() {
     Impl& I = *p_;
@@ -427,13 +452,84 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         gpu::hc_norm(I.h, Ly.ple.norm_query, N, c.hc, D, c.eps, I.ple_qn, st);
         gpu::ple_gate(I.ple_kn, I.ple_qn, I.ple_val, N, c.hc, D, I.ple_gv, st);
         gpu::hc_norm(I.ple_gv, Ly.ple.norm_conv, N, c.hc, D, c.eps, I.ple_gvn, st);
-        gpu::ple_conv_add(I.h, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.ple_hist, I.ple_tmp, N, HD, c.ple_conv_k, c.ngram, st);
+        if (I.win_mode) gpu::ple_conv_only(I.h, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.ple_hist, N, HD, c.ple_conv_k, c.ngram, st);   // a verify window leaves the history to ple_hist_commit
+        else gpu::ple_conv_add(I.h, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.ple_hist, I.ple_tmp, N, HD, c.ple_conv_k, c.ngram, st);
     };
 
     if (I.ple && I.has_ple) {
         bool pok = true;
         e_ple_gather(pok);
         if (!pok) return false;
+    }
+    if (I.win_req) {
+        // ---- graph-based verify window (spec_launch): embed -> layers (window mixers: state untouched) -> head -> argmax -> accept (device keep), then the commit graph.
+        // The first window of each size runs eagerly (kernel warm-up), the second one captures the two graphs, later ones launch them.  No host sync here.
+        I.win_req = false;
+        if (!I.mix->window_graph_ok(N)) { err = "window graphs are not available for N = " + std::to_string(N); return false; }
+        if (N < 2 || N > 16 || n_logits != N) { err = "window: N must be 2..16 with logits for every row"; return false; }
+        I.h_p0 = pos_;
+        if (!cu_ok(cudaMemcpyAsync(I.d_p0, &I.h_p0, sizeof(int), cudaMemcpyHostToDevice, s), "p0 H2D", err)) return false;
+        if (!I.mix->set_window_pos(pos_, N, s, err)) return false;
+        I.win_mode = true;
+        auto body_verify = [&](cudaStream_t st) -> bool {
+            f_embed(st);
+            for (int il = 0; il < c.n_layers; ++il) {
+                const Layer& Ly = m_->layers[il];
+                if (Ly.ple.present && I.ple) f_ple(il, st);
+                f_hc_read(Ly.hc_attn, true, st);
+                if (Ly.is_full ? !I.mix->attn_window(il, I.x, I.xr, N, I.y, st, err) : !I.mix->gdn_window(il, I.x, I.xr, N, I.y, st, err)) return false;
+                f_inject(st);
+                f_hc_read(Ly.hc_mlp, false, st);
+                f_moe(il, st);
+                f_inject(st);
+            }
+            f_final(st);
+            if (!I.win_sample) {   // greedy window: the argmax of every row and the accepted count on the device; a sampling window leaves the logits to the host
+                L::argmax_rows(I.lg, N, c.V, I.d_argmax, st);
+                gpu::spec_accept(I.d_argmax, I.d_ids, N, I.d_keep, st);
+            }
+            return true;
+        };
+        auto body_commit = [&](cudaStream_t st) -> bool {
+            if (!I.mix->commit_window(N, I.d_keep, st, err)) return false;
+            if (I.ple && I.has_ple) gpu::ple_hist_commit(I.ple_gvn, I.ple_hist, I.ple_tmp, I.d_keep, HD, c.ple_conv_k, c.ngram, st);
+            return true;
+        };
+        auto capture_graph = [&](cudaGraphExec_t& ge, const std::function<bool(cudaStream_t)>& body) -> bool {
+            if (!cu_ok(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "window graph begin", err)) return false;
+            const bool bok = body(s);
+            cudaGraph_t g = nullptr;
+            cudaError_t e = cudaStreamEndCapture(s, &g);
+            if (!bok || e != cudaSuccess) { if (g) cudaGraphDestroy(g); if (e != cudaSuccess) err = std::string("window graph end: ") + cudaGetErrorString(e); return false; }
+            e = cudaGraphInstantiate(&ge, g, 0);
+            cudaGraphDestroy(g);
+            if (e != cudaSuccess) { err = std::string("window graph instantiate: ") + cudaGetErrorString(e); return false; }
+            return true;
+        };
+        bool ok = true;
+        if (I.win_sample) {
+            if (I.win_stateS[N] == 0 || !I.graphs) {
+                ok = body_verify(s);
+                if (ok && I.graphs) I.win_stateS[N] = 1;
+            } else {
+                if (I.win_stateS[N] == 1) {
+                    ok = capture_graph(I.gwinS[N], body_verify);
+                    if (ok) I.win_stateS[N] = 2;
+                }
+                ok = ok && cu_ok(cudaGraphLaunch(I.gwinS[N], s), "window graph launch", err);
+            }
+        } else if (I.win_state[N] == 0 || !I.graphs) {
+            ok = body_verify(s) && body_commit(s);
+            if (ok && I.graphs) I.win_state[N] = 1;
+        } else {
+            if (I.win_state[N] == 1) {
+                ok = capture_graph(I.gwin[N], body_verify) && capture_graph(I.gcom[N], body_commit);
+                if (ok) I.win_state[N] = 2;
+            }
+            ok = ok && cu_ok(cudaGraphLaunch(I.gwin[N], s), "window graph launch", err) && cu_ok(cudaGraphLaunch(I.gcom[N], s), "commit graph launch", err);
+        }
+        I.win_mode = false;
+        return ok;
     }
     const bool graphs = I.graphs && N == 1 && n_logits <= 1 && !opt.capture && !opt.profile && !m_->stager;   // the SSD tier syncs the stream at every MoE layer
     if (graphs) {
@@ -639,6 +735,71 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return true;
 }
+
+bool Q4Engine::window_ok(int N) const { return m_ && p_->mix && p_->graphs && N >= 2 && N <= 16 && N <= opt.max_tokens && N <= opt.logits_rows && p_->mix->window_graph_ok(N); }
+
+bool Q4Engine::spec_launch(const int* ids, int N, std::string& err, bool sample) {
+    Impl& I = *p_;
+    if (!window_ok(N)) { err = "spec_launch: no window graphs for N = " + std::to_string(N); return false; }
+    if (I.spec_open) { err = "spec_launch: the eager window was not committed"; return false; }
+    I.spec_pos0 = pos_;
+    I.spec_ids.assign(ids, ids + N);
+    I.win_req = true;
+    I.win_sample = sample;
+    const bool ok = forward(ids, N, N, nullptr, err, nullptr);
+    I.win_sample = false;
+    I.win_n = N;
+    return ok;
+}
+
+bool Q4Engine::spec_logits(float* host, int N, std::string& err) {
+    Impl& I = *p_;
+    return cu_ok(cudaMemcpyAsync(host, I.lg, static_cast<size_t>(N) * m_->cfg.V * sizeof(float), cudaMemcpyDeviceToHost, I.s), "window logits D2H", err) && cu_ok(cudaStreamSynchronize(I.s), "window logits", err);
+}
+
+// the commit of a sampling window with the host's accepted count: d_keep and the token that follows the kept rows (the drafter's refresh reads it from the argmax slots) go in
+bool Q4Engine::spec_commit_keep(int keep, int next_tok, std::string& err) {
+    Impl& I = *p_;
+    const int N = I.win_n;
+    const Q4Cfg& c = m_->cfg;
+    if (keep < 1 || keep > N) { err = "spec_commit_keep: keep out of range"; return false; }
+    cudaStream_t s = I.s;
+    if (!cu_ok(cudaMemcpyAsync(I.d_keep, &keep, sizeof(int), cudaMemcpyHostToDevice, s), "keep H2D", err) ||
+        !cu_ok(cudaMemcpyAsync(I.d_argmax + (keep - 1), &next_tok, sizeof(int), cudaMemcpyHostToDevice, s), "next token H2D", err))
+        return false;
+    auto body = [&](cudaStream_t st) -> bool {
+        if (!I.mix->commit_window(N, I.d_keep, st, err)) return false;
+        if (I.ple && I.has_ple) gpu::ple_hist_commit(I.ple_gvn, I.ple_hist, I.ple_tmp, I.d_keep, c.hcD(), c.ple_conv_k, c.ngram, st);
+        return true;
+    };
+    if (I.win_stateCS[N] == 0 || !I.graphs) {
+        const bool ok = body(s);
+        if (ok && I.graphs) I.win_stateCS[N] = 1;
+        return ok;
+    }
+    if (I.win_stateCS[N] == 1) {
+        if (!cu_ok(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "commit graph begin", err)) return false;
+        const bool bok = body(s);
+        cudaGraph_t g = nullptr;
+        cudaError_t e = cudaStreamEndCapture(s, &g);
+        if (!bok || e != cudaSuccess) { if (g) cudaGraphDestroy(g); if (e != cudaSuccess) err = std::string("commit graph end: ") + cudaGetErrorString(e); return false; }
+        e = cudaGraphInstantiate(&I.gcomS[N], g, 0);
+        cudaGraphDestroy(g);
+        if (e != cudaSuccess) { err = std::string("commit graph instantiate: ") + cudaGetErrorString(e); return false; }
+        I.win_stateCS[N] = 2;
+    }
+    return cu_ok(cudaGraphLaunch(I.gcomS[N], s), "commit graph launch", err);
+}
+
+void Q4Engine::spec_finish(int keep) {
+    Impl& I = *p_;
+    for (int i = 0; i < keep && i < static_cast<int>(I.spec_ids.size()); ++i) { I.ple_ctx[0] = I.ple_ctx[1]; I.ple_ctx[1] = I.spec_ids[i]; }
+    I.mix->window_committed(I.spec_pos0, keep);
+    pos_ = I.spec_pos0 + keep;
+    I.gdn_pos_dirty = false;
+}
+
+Q4Engine::SpecDev Q4Engine::spec_dev() const { return SpecDev{p_->d_ids, p_->d_argmax, p_->d_keep, p_->d_p0, p_->h}; }
 
 const float* Q4Engine::streams_dev() const { return p_->h; }
 cudaStream_t Q4Engine::stream() const { return p_->s; }

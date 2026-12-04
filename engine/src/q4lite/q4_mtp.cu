@@ -5,13 +5,16 @@
 #include "q4_attn.hpp"
 #include "q4_glue.hpp"
 #include "q4_moe.hpp"
+#include "q4_spec.hpp"
 #include "ling32_kernels.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
+#include <random>
 
 namespace strata::q4lite {
 
@@ -47,6 +50,12 @@ __global__ void add_bcast_kernel(const float* __restrict__ h2, const float* __re
     if (i >= hc * D) return;
     const size_t at = static_cast<size_t>(t) * hc * D + i;
     R[at] = h2[at] + e2[static_cast<size_t>(t) * D + (i % D)];
+}
+__global__ void clamp_ids_kernel(const int* __restrict__ ids, int limit, int n, int* __restrict__ out) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = ids[i] < limit ? ids[i] : 0;
+}
+__global__ void gather_token_kernel(const int* __restrict__ ids, const int* __restrict__ idx, int* __restrict__ out) {
+    if (threadIdx.x == 0) *out = ids[*idx];
 }
 __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restrict__ u, int n, float* __restrict__ out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -95,6 +104,31 @@ struct Q4Mtp::Impl {
     double load_seconds = 0;
     std::map<std::string, double> prof;
     long prof_calls = 0;
+    // graph-based speculative cycle
+    AttnWinDev win;
+    AttnVerifyBuf vb;
+    int K = 2;
+    bool use_graphs = true;
+    int head_rows = 0;              // 0: the full vocabulary
+    // embed_tokens on the host (12 GB cards): the drafter keeps its own device copy of the first emb_rows rows (S8_K); other ids embed as id 0 (only the draft quality suffers)
+    uint8_t* emb_dev = nullptr;
+    int emb_rows = 0;
+    int* d_embids = nullptr;
+    DevMat screen;                  // the owner's 64K screen head (S4_K [65536, 2048], Section 2 of the target file) + its token ids
+    int* d_screen_ids = nullptr;
+    void* screen_buf = nullptr;
+    int* d_screen_idx = nullptr;
+    int screen_rows = 0;
+    bool use_screen = false;
+    float* Rsel = nullptr;          // [hc*D] the drafter's residual streams of the selected row (input of the next draft step)
+    int *d_dr = nullptr, *d_pn = nullptr, *d_pos = nullptr, *d_report = nullptr;
+    int* h_report = nullptr;        // pinned
+    cudaGraphExec_t gstep[4] = {nullptr}, gref[17] = {nullptr};
+    int gstate_step[4] = {0}, gstate_ref[17] = {0};
+
+    bool body(int n, const float* d_R, const int* ids_dev, int mode, int pos0, const int* keep_dev, int* d_tok_out, const std::function<void(const char*)>& sec, std::string& err);
+    bool draft_step(int j, std::string& err);
+    bool run_graph(cudaGraphExec_t& ge, int& state, const std::function<bool(cudaStream_t)>& body_fn, std::string& err);
 
     void hc_read(const Hc& w, const float* R, int n, bool inject, float* xout) {
         gpu::hc_norm(R, w.norm, n, c.hc, c.D, c.eps, hn, s);
@@ -252,7 +286,7 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     Impl& I = *p_;
     const Q4Cfg& c = I.c;
     if (!I.warena) { err = "Q4Mtp::init before load"; return false; }
-    if (!target.embed.p) { err = "MTP: the target's embed_tokens is not on the device"; return false; }
+    if (!target.embed.p && !target.h_embed) { err = "MTP: the target has no embed_tokens"; return false; }
     if (!cu_ok(cudaSetDevice(eo.device), "cudaSetDevice", err)) return false;
     I.tgt = &target;
     I.s = stream;
@@ -271,7 +305,8 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     size_t total = al(M * 4) * 2 + al(M * c.top_k * 4);   // d_ids, d_arg, ridx
     for (size_t n : fl) total += al(n * 4);
     const size_t asc_b = al(attn_scratch_bytes(I.as, I.M, I.max_ctx)), ast_b = al(attn_state_bytes(I.as, I.max_ctx));
-    total += asc_b + ast_b;
+    const size_t win_b = al(attn_win_dev_bytes(I.as)), vb_b = al(attn_verify_bytes(I.as));
+    total += asc_b + ast_b + win_b + vb_b + al(HD * 4) + al(64 * 4);
     if (!cu_ok(cudaMalloc(&I.arena, total), "cudaMalloc (MTP scratch + KV)", err)) return false;
     I.arena_bytes = total;
     uint8_t* p = static_cast<uint8_t*>(I.arena);
@@ -282,6 +317,22 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     for (size_t i = 0; i < sizeof(fl) / sizeof(fl[0]); ++i) *fp[i] = static_cast<float*>(take(fl[i] * 4));
     if (!attn_scratch_assign(I.as, I.M, I.max_ctx, take(asc_b), I.asc)) { err = "MTP attn scratch"; return false; }
     if (!attn_state_assign(I.as, I.max_ctx, take(ast_b), I.ast)) { err = "MTP attn state"; return false; }
+    if (!attn_win_dev_assign(I.as, take(win_b), I.win) || !attn_verify_assign(I.as, take(vb_b), I.vb)) { err = "MTP attn window buffers"; return false; }
+    I.Rsel = static_cast<float*>(take(HD * 4));
+    {
+        int* ip = static_cast<int*>(take(64 * 4));
+        I.d_dr = ip; I.d_pn = ip + 8; I.d_pos = ip + 16; I.d_report = ip + 24;
+    }
+    if (!I.h_report && !cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_report), 16 * sizeof(int)), "MTP pinned report", err)) return false;
+    if (!target.embed.p) {
+        const int rows = std::min(c.V, 65536);
+        const size_t rb = static_cast<size_t>(c.D / 256) * 262;
+        if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.emb_dev), static_cast<size_t>(rows) * rb), "MTP embedding rows", err) ||
+            !cu_ok(cudaMemcpy(I.emb_dev, target.h_embed, static_cast<size_t>(rows) * rb, cudaMemcpyHostToDevice), "MTP embedding rows H2D", err) ||
+            !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_embids), static_cast<size_t>(I.M) * sizeof(int)), "MTP ids", err))
+            return false;
+        I.emb_rows = rows;
+    }
     if (!gpu::moe_init(eo.device)) { err = "moe_init failed (MTP)"; return false; }
     if (!gpu::grouped_alloc(I.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed (MTP)"; return false; }
     I.have_gw = true;
@@ -294,6 +345,19 @@ void Q4Mtp::destroy() {
     Impl& I = *p_;
     cudaDeviceSynchronize();
     if (I.have_gw) { gpu::grouped_free(I.gw); I.have_gw = false; }
+    for (cudaGraphExec_t& g : I.gstep) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+    for (cudaGraphExec_t& g : I.gref) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+    for (int& v : I.gstate_step) v = 0;
+    for (int& v : I.gstate_ref) v = 0;
+    if (I.h_report) { cudaFreeHost(I.h_report); I.h_report = nullptr; }
+    if (I.screen_buf) { cudaFree(I.screen_buf); I.screen_buf = nullptr; }
+    if (I.emb_dev) { cudaFree(I.emb_dev); I.emb_dev = nullptr; }
+    if (I.d_embids) { cudaFree(I.d_embids); I.d_embids = nullptr; }
+    I.emb_rows = 0;
+    if (I.d_screen_ids) { cudaFree(I.d_screen_ids); I.d_screen_ids = nullptr; }
+    if (I.d_screen_idx) { cudaFree(I.d_screen_idx); I.d_screen_idx = nullptr; }
+    I.use_screen = false;
+    I.screen_rows = 0;
     if (I.arena) { cudaFree(I.arena); I.arena = nullptr; }
     if (I.warena) { cudaFree(I.warena); I.warena = nullptr; }
     if (I.sec4) { cudaFree(I.sec4); I.sec4 = nullptr; }
@@ -335,16 +399,97 @@ std::string Q4Mtp::profile_report(bool reset) {
 }
 
 const float* Q4Mtp::streams() const { return p_->Rm; }
-const float* Q4Mtp::last_stream() const { return p_->last_n > 0 ? p_->Rm + static_cast<size_t>(p_->last_n - 1) * p_->c.hcD() : nullptr; }
+const float* Q4Mtp::last_stream() const { return p_->last_n > 0 ? p_->Rsel : nullptr; }
+
+// One drafter pass over n rows, launch-only (no host sync, capturable) except the attention call of mode 0.
+//   ids_dev  : device token ids of the n rows (the token at position p + 1 of row p)
+//   d_R      : device streams [n][hc*D] of the rows (may be Rsel: it is consumed before Rm is written)
+//   mode 0   : attn_run at the host position pos0 (prefill chunks; advances the indexer state)
+//   mode 1   : attn_window_dev at the device positions set by the caller (draft steps: the indexer tail is not advanced)
+//   mode 2   : mode 1 + the commit with *keep_dev rows (the refresh window of a speculative round)
+//   afterwards Rsel = row (keep_dev ? *keep_dev - 1 : n - 1) of the drafter's streams; head: its greedy token -> d_tok_out (device int)
+bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, int pos0, const int* keep_dev, int* d_tok_out, const std::function<void(const char*)>& sec, std::string& err) {
+    const Q4Cfg& c = this->c;
+    cudaStream_t s = this->s;
+    const int D = c.D, HD = c.hcD();
+    // e2 = fc_embedding @ rmsnorm(embed[t])   (the embedding rows are stored in the FWHT-128 domain: rotate back)
+    if (emb_dev) {
+        clamp_ids_kernel<<<1, 256, 0, s>>>(ids_dev, emb_rows, n, d_embids);
+        L::embed_s8k(emb_dev, D, d_embids, n, E, s);
+    } else {
+        L::embed_s8k(tgt->embed.p, D, ids_dev, n, E, s);
+    }
+    L::fwht128(E, Ex, n, D, s);
+    rms_rows_kernel<<<n, 256, 0, s>>>(Ex, emb_n1, D, c.eps, en);
+    L::gemv_f32(fc_emb, D, D, en, n, e2, s);
+    // h2 = fc_hidden @ rmsnorm_flat(R) per stream; Rm = h2 + e2
+    sec("embed_fc_emb");
+    rms_rows_kernel<<<n, 256, 0, s>>>(d_R, hid_n1, HD, c.eps, HN);
+    L::gemv_f32(fc_hid, D, D, HN, n * c.hc, H2, s);
+    add_bcast_kernel<<<dim3((HD + 255) / 256, n), 256, 0, s>>>(H2, e2, c.hc, D, Rm);
+    // attention half
+    sec("fc_hid");
+    hc_read(ahc, Rm, n, true, x);
+    sec("hc_attn");
+    L::gemv_f32(wq, 2 * c.q_dim(), D, x, n, pq, s);
+    L::gemv_f32(wk, c.kv_dim(), D, x, n, pk, s);
+    L::gemv_f32(wv, c.kv_dim(), D, x, n, pv, s);
+    L::gemv_f32(w_ix, as.ix_width(), D, x, n, pix, s);
+    sec("qkv_gemv");
+    if (mode == 0) {
+        if (!attn_run(as, aw, ast, asc, pq, pk, pv, pix, n, pos0, po, s, err, aopt, nullptr)) return false;
+    } else {
+        if (!attn_window_dev(as, aw, ast, asc, win, vb, n, pq, pk, pv, pix, po, s, err)) return false;
+        if (mode == 2 && !attn_window_commit_dev(as, aw, ast, win, vb, n, keep_dev, s, err)) return false;
+    }
+    sec("attn_run");
+    L::gemv_f32(wo, D, c.q_dim(), po, n, y, s);
+    gpu::hc_inject(Rm, y, raw, n, c.hc, D, s);
+    // MoE half
+    sec("o_inject");
+    hc_read(mhc, Rm, n, true, x);
+    sec("hc_mlp");
+    L::gemv_f32(router, c.n_exp, D, x, n, rlog, s);
+    gpu::route_topk(rlog, n, c.n_exp, c.top_k, c.norm_topk, ridx, rw, s);
+    L::gemv_f32(sh_g, c.I_shared, D, x, n, shg, s);
+    L::gemv_f32(sh_u, c.I_shared, D, x, n, shu, s);
+    swiglu_kernel<<<(n * c.I_shared + 255) / 256, 256, 0, s>>>(shg, shu, n * c.I_shared, sha);
+    L::gemv_f32(sh_d, D, c.I_shared, sha, n, shy, s);
+    L::gemv_f32(sh_gate, 1, D, x, n, sg, s);
+    sec("router_shared");
+    L::fwht128(x, xr, n, D, s);
+    moe_routed(n);
+    sec("moe_routed");
+    gpu::moe_merge(ye, rw, shy, sg, n, c.top_k, D, y, s);
+    gpu::hc_inject(Rm, y, raw, n, c.hc, D, s);
+    sec("merge_inject");
+    gpu::select_row(Rm, keep_dev, n, HD, Rsel, s);
+    if (d_tok_out) {
+        // final hyper-connection mixer + the target's lm_head on the selected row
+        hc_read(fhc, Rsel, 1, false, x);
+        L::fwht128(x, xlast, 1, D, s);
+        if (use_screen && screen_rows > 0) {
+            gemv_dense(screen, xlast, 1, lg, screen_rows, s);
+            L::argmax_rows(lg, 1, screen_rows, d_screen_idx, s);
+            gather_token_kernel<<<1, 32, 0, s>>>(d_screen_ids, d_screen_idx, d_tok_out);
+        } else if (head_rows > 0 && head_rows < c.V && tgt->head.qp && tgt->head.ep) {
+            // draft head over the first head_rows token ids only (the packed S8_K rows are contiguous): the lm_head read is the biggest part of a drafter pass
+            gpu::gemv_s8_split(tgt->head.qp, tgt->head.ep, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
+            L::argmax_rows(lg, 1, head_rows, d_tok_out, s);
+        } else {
+            gemv_dense(tgt->head, xlast, 1, lg, c.V, s);
+            L::argmax_rows(lg, 1, c.V, d_tok_out, s);
+        }
+    }
+    return true;
+}
 
 bool Q4Mtp::step(const float* d_R, const int* toks, int n, int pos0, int* next_tok, std::string& err) {
     Impl& I = *p_;
-    const Q4Cfg& c = I.c;
     if (!I.arena) { err = "Q4Mtp::step before init"; return false; }
     if (n < 1 || n > I.M) { err = "MTP step: n out of range"; return false; }
     if (pos0 < 0 || pos0 + n > I.max_ctx) { err = "MTP step: context full"; return false; }
     cudaStream_t s = I.s;
-    const int D = c.D, HD = c.hcD();
     auto tprev = std::chrono::steady_clock::now();
     auto sec = [&](const char* name) {
         if (!profile) return;
@@ -355,64 +500,120 @@ bool Q4Mtp::step(const float* d_R, const int* toks, int n, int pos0, int* next_t
     };
     ++I.prof_calls;
     if (!cu_ok(cudaMemcpyAsync(I.d_ids, toks, n * sizeof(int), cudaMemcpyHostToDevice, s), "MTP ids H2D", err)) return false;
-    // e2 = fc_embedding @ rmsnorm(embed[t])   (the embedding rows are stored in the FWHT-128 domain: rotate back)
-    L::embed_s8k(I.tgt->embed.p, D, I.d_ids, n, I.E, s);
-    L::fwht128(I.E, I.Ex, n, D, s);
-    rms_rows_kernel<<<n, 256, 0, s>>>(I.Ex, I.emb_n1, D, c.eps, I.en);
-    L::gemv_f32(I.fc_emb, D, D, I.en, n, I.e2, s);
-    // h2 = fc_hidden @ rmsnorm_flat(R) per stream; Rm = h2 + e2   (d_R may alias Rm's last row: it is consumed into HN first)
-    sec("embed_fc_emb");
-    rms_rows_kernel<<<n, 256, 0, s>>>(d_R, I.hid_n1, HD, c.eps, I.HN);
-    L::gemv_f32(I.fc_hid, D, D, I.HN, n * c.hc, I.H2, s);
-    add_bcast_kernel<<<dim3((HD + 255) / 256, n), 256, 0, s>>>(I.H2, I.e2, c.hc, D, I.Rm);
-    // attention half
-    sec("fc_hid");
-    I.hc_read(I.ahc, I.Rm, n, true, I.x);
-    sec("hc_attn");
-    L::gemv_f32(I.wq, 2 * c.q_dim(), D, I.x, n, I.pq, s);
-    L::gemv_f32(I.wk, c.kv_dim(), D, I.x, n, I.pk, s);
-    L::gemv_f32(I.wv, c.kv_dim(), D, I.x, n, I.pv, s);
-    L::gemv_f32(I.w_ix, I.as.ix_width(), D, I.x, n, I.pix, s);
-    sec("qkv_gemv");
-    if (!attn_run(I.as, I.aw, I.ast, I.asc, I.pq, I.pk, I.pv, I.pix, n, pos0, I.po, s, err, I.aopt, nullptr)) return false;
-    sec("attn_run");
-    L::gemv_f32(I.wo, D, c.q_dim(), I.po, n, I.y, s);
-    gpu::hc_inject(I.Rm, I.y, I.raw, n, c.hc, D, s);
-    // MoE half
-    sec("o_inject");
-    I.hc_read(I.mhc, I.Rm, n, true, I.x);
-    sec("hc_mlp");
-    L::gemv_f32(I.router, c.n_exp, D, I.x, n, I.rlog, s);
-    gpu::route_topk(I.rlog, n, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, s);
-    L::gemv_f32(I.sh_g, c.I_shared, D, I.x, n, I.shg, s);
-    L::gemv_f32(I.sh_u, c.I_shared, D, I.x, n, I.shu, s);
-    swiglu_kernel<<<(n * c.I_shared + 255) / 256, 256, 0, s>>>(I.shg, I.shu, n * c.I_shared, I.sha);
-    L::gemv_f32(I.sh_d, D, c.I_shared, I.sha, n, I.shy, s);
-    L::gemv_f32(I.sh_gate, 1, D, I.x, n, I.sg, s);
-    sec("router_shared");
-    L::fwht128(I.x, I.xr, n, D, s);
-    I.moe_routed(n);
-    sec("moe_routed");
-    gpu::moe_merge(I.ye, I.rw, I.shy, I.sg, n, c.top_k, D, I.y, s);
-    gpu::hc_inject(I.Rm, I.y, I.raw, n, c.hc, D, s);
-    sec("merge_inject");
+    if (!I.body(n, d_R, I.d_ids, 0, pos0, nullptr, next_tok ? I.d_arg : nullptr, sec, err)) return false;
     I.last_n = n;
-    if (next_tok) {
-        // final hyper-connection mixer + the target's lm_head on the last row
-        const float* Rl = I.Rm + static_cast<size_t>(n - 1) * HD;
-        I.hc_read(I.fhc, Rl, 1, false, I.x);
-        L::fwht128(I.x, I.xlast, 1, D, s);
-        gemv_dense(I.tgt->head, I.xlast, 1, I.lg, c.V, s);
-        L::argmax_rows(I.lg, 1, c.V, I.d_arg, s);
-        if (!cu_ok(cudaMemcpyAsync(next_tok, I.d_arg, sizeof(int), cudaMemcpyDeviceToHost, s), "MTP argmax D2H", err)) return false;
-    }
+    if (next_tok && !cu_ok(cudaMemcpyAsync(next_tok, I.d_arg, sizeof(int), cudaMemcpyDeviceToHost, s), "MTP argmax D2H", err)) return false;
     const bool okf = cu_ok(cudaStreamSynchronize(s), "MTP step", err);
     sec("head_sync");
     return okf;
 }
 
+// ------------------------------------------------------------------------------------------------ graph-based speculative cycle
+void Q4Mtp::set_graphs(bool on) { p_->use_graphs = on; }
+void Q4Mtp::set_head_rows(int n) { p_->head_rows = n; }
+
+bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
+    Impl& I = *p_;
+    const TensorInfo* ti = f.man().find2("top64k_screen_ids_i32");
+    const TensorInfo* th = f.man().find2("dfly_screen_head_s4k");
+    if (!ti || !th) { err = "the target file has no Section 2 screen head (top64k_screen_ids_i32 / dfly_screen_head_s4k)"; return false; }
+    const int rows = static_cast<int>(ti->bytes / 4);
+    if (static_cast<uint64_t>(rows) * (I.c.D / 256) * sk_bytes(4) != th->bytes) { err = "screen head: byte count does not match [rows, D] S4_K"; return false; }
+    std::vector<uint8_t> raw;
+    if (!f.read_tensor(*ti, 2, raw, err)) return false;
+    if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_ids), raw.size()), "screen ids", err) || !cu_ok(cudaMemcpy(I.d_screen_ids, raw.data(), raw.size(), cudaMemcpyHostToDevice), "screen ids H2D", err) ||
+        !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_idx), 8), "screen idx", err))
+        return false;
+    if (!f.read_tensor(*th, 2, raw, err)) return false;
+    if (!cu_ok(cudaMalloc(&I.screen_buf, raw.size()), "screen head", err) || !cu_ok(cudaMemcpy(I.screen_buf, raw.data(), raw.size(), cudaMemcpyHostToDevice), "screen head H2D", err)) return false;
+    I.screen.p = static_cast<const uint8_t*>(I.screen_buf);
+    I.screen.code = 4;
+    I.screen.rows = rows;
+    I.screen.cols = I.c.D;
+    I.screen_rows = rows;
+    I.use_screen = true;
+    return true;
+}
+
+bool Q4Mtp::spec_init(int K, std::string& err) {
+    Impl& I = *p_;
+    if (!I.arena) { err = "Q4Mtp::spec_init before init"; return false; }
+    if (K < 1 || K > 3) { err = "spec_init: 1 <= K <= 3"; return false; }
+    I.K = K;
+    return true;
+}
+
+// d1 (host) is the first draft of the next window whose first position is pn; chains the draft steps 2..K from the drafter's Rsel.  drafts[0..K-1] out.
+bool Q4Mtp::spec_prime(int pn, int d1, int* drafts, std::string& err) {
+    Impl& I = *p_;
+    cudaStream_t s = I.s;
+    const int hp[2] = {pn, d1};
+    if (!cu_ok(cudaMemcpyAsync(I.d_pn, &hp[0], sizeof(int), cudaMemcpyHostToDevice, s), "pn H2D", err) || !cu_ok(cudaMemcpyAsync(I.d_dr, &hp[1], sizeof(int), cudaMemcpyHostToDevice, s), "d1 H2D", err))
+        return false;
+    for (int j = 1; j < I.K; ++j)
+        if (!I.draft_step(j, err)) return false;
+    gpu::pack_report(I.d_pn, I.d_pn, I.d_dr, I.d_report, s);   // (keep / am slots unused here)
+    if (!cu_ok(cudaMemcpyAsync(I.h_report, I.d_report, 16 * sizeof(int), cudaMemcpyDeviceToHost, s), "report D2H", err) || !cu_ok(cudaStreamSynchronize(s), "spec_prime", err)) return false;
+    for (int j = 0; j < I.K; ++j) drafts[j] = I.h_report[5 + j];
+    return true;
+}
+
+// draft step j (1-based, j >= 1): Rsel + the token d_dr[j - 1] at position (next window start) - 1 + j -> d_dr[j]; graph-captured after one eager call
+bool Q4Mtp::Impl::draft_step(int j, std::string& err) {
+    auto launch = [&](cudaStream_t st) -> bool {
+        gpu::scalar_sum(d_pos, d_pn, nullptr, j - 1, st);
+        attn_win_set_pos_dev(as, win, d_pos, 0, 1, st);
+        const std::function<void(const char*)> nosec = [](const char*) {};
+        return body(1, Rsel, d_dr + (j - 1), 1, 0, nullptr, d_dr + j, nosec, err);
+    };
+    return run_graph(gstep[j], gstate_step[j], launch, err);
+}
+
+bool Q4Mtp::Impl::run_graph(cudaGraphExec_t& ge, int& state, const std::function<bool(cudaStream_t)>& body_fn, std::string& err) {
+    if (state == 0 || !use_graphs) {   // first call: eagerly (kernel warm-up)
+        const bool ok = body_fn(s);
+        if (ok && use_graphs) state = 1;
+        return ok;
+    }
+    if (state == 1) {
+        if (!cu_ok(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "MTP graph begin", err)) return false;
+        const bool bok = body_fn(s);
+        cudaGraph_t g = nullptr;
+        cudaError_t e = cudaStreamEndCapture(s, &g);
+        if (!bok || e != cudaSuccess) { if (g) cudaGraphDestroy(g); if (e != cudaSuccess) err = std::string("MTP graph end: ") + cudaGetErrorString(e); return false; }
+        e = cudaGraphInstantiate(&ge, g, 0);
+        cudaGraphDestroy(g);
+        if (e != cudaSuccess) { err = std::string("MTP graph instantiate: ") + cudaGetErrorString(e); return false; }
+        state = 2;
+    }
+    return cu_ok(cudaGraphLaunch(ge, s), "MTP graph launch", err);
+}
+
+// after eng.spec_launch(window of N = K + 1 tokens): the refresh window with the TRUE residuals of the kept rows (the drafter's KV; draft 1 of the next round from its last
+// row), the draft steps 2..K, and the report [keep, argmax rows, drafts] -> rep[16] (host, one sync)
+bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std::string& err) {
+    Impl& I = *p_;
+    cudaStream_t s = I.s;
+    if (N != I.K + 1) { err = "spec: window size does not match K"; return false; }
+    auto refresh = [&](cudaStream_t st) -> bool {
+        gpu::build_refresh_ids(sd.ids, sd.am, sd.keep, N, I.d_ids, st);
+        attn_win_set_pos_dev(I.as, I.win, sd.p0, 0, N, st);
+        const std::function<void(const char*)> nosec = [](const char*) {};
+        if (!I.body(N, sd.R, I.d_ids, 2, 0, sd.keep, I.d_dr, nosec, err)) return false;
+        gpu::scalar_sum(I.d_pn, sd.p0, sd.keep, 0, st);   // the next window starts here
+        return true;
+    };
+    if (!I.run_graph(I.gref[N], I.gstate_ref[N], refresh, err)) return false;
+    for (int j = 1; j < I.K; ++j)
+        if (!I.draft_step(j, err)) return false;
+    gpu::pack_report(sd.keep, sd.am, I.d_dr, I.d_report, s);
+    if (!cu_ok(cudaMemcpyAsync(I.h_report, I.d_report, 16 * sizeof(int), cudaMemcpyDeviceToHost, s), "report D2H", err) || !cu_ok(cudaStreamSynchronize(s), "spec round", err)) return false;
+    std::memcpy(rep, I.h_report, 16 * sizeof(int));
+    return true;
+}
+
 // ------------------------------------------------------------------------------------------------ greedy speculative loop
-bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, std::vector<int>& out, SpecStats& st, std::string& err) {
+bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, std::vector<int>& out, SpecStats& st, std::string& err, bool graphs) {
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     if (P < 1 || K < 1 || K > 3) { err = "spec: P >= 1 and 1 <= K <= 3"; return false; }
@@ -438,6 +639,50 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
     }
     const auto t_start = clk::now();
     int win[16];
+    if (graphs && eng.window_ok(K + 1)) {
+        // graph-based cycle: per round one verify graph + commit graph + the drafter's graphs, one host sync (PLE rows, ids and positions go in, keep / tokens come out)
+        if (!mtp.spec_init(K, err)) return false;
+        int dr[4] = {0, 0, 0, 0}, rep[16];
+        cudaEvent_t ev[3];
+        for (cudaEvent_t& e : ev) cudaEventCreate(&e);
+        if (!mtp.spec_prime(eng.pos(), d[0], dr, err)) return false;
+        while (static_cast<int>(out.size()) < gen) {
+            out.push_back(cur);
+            if (static_cast<int>(out.size()) >= gen) break;
+            if (eng.pos() + K + 1 > eng.opt.max_ctx) { err = "spec: context full"; return false; }
+            const auto t0 = clk::now();
+            win[0] = cur;
+            for (int j = 0; j < K; ++j) win[1 + j] = dr[j];
+            cudaEventRecord(ev[0], eng.stream());
+            if (!eng.spec_launch(win, K + 1, err)) return false;
+            cudaEventRecord(ev[1], eng.stream());
+            st.launch_ms += ms(t0, clk::now());
+            if (!mtp.spec_enqueue_wait(eng.spec_dev(), K + 1, rep, err)) return false;
+            const auto t1 = clk::now();
+            {   // graph mode: verify_ms / mtp_ms are GPU times (events): the window + commit graphs, the drafter graphs
+                float a_ms = 0, b_ms = 0;
+                cudaEventRecord(ev[2], eng.stream());
+                cudaEventSynchronize(ev[2]);
+                cudaEventElapsedTime(&a_ms, ev[0], ev[1]);
+                cudaEventElapsedTime(&b_ms, ev[1], ev[2]);
+                st.verify_ms += a_ms;
+                st.mtp_ms += b_ms;
+            }
+            const int keep = rep[0], a = keep - 1;
+            if (keep < 1 || keep > K + 1) { err = "spec: bad accepted count " + std::to_string(keep); return false; }
+            for (int j = 0; j <= std::min(a, K - 1); ++j) st.tried[j]++;
+            for (int j = 0; j < a; ++j) st.accepted[j]++;
+            eng.spec_finish(keep);
+            for (int j = 0; j < a && static_cast<int>(out.size()) < gen; ++j) out.push_back(win[1 + j]);
+            cur = rep[1 + a];
+            for (int j = 0; j < K; ++j) dr[j] = rep[5 + j];
+            ++st.rounds;
+        }
+        for (cudaEvent_t& e : ev) cudaEventDestroy(e);
+        st.emitted = static_cast<long>(out.size());
+        st.total_ms = ms(t_start, clk::now());
+        return true;
+    }
     while (static_cast<int>(out.size()) < gen) {
         out.push_back(cur);
         if (static_cast<int>(out.size()) >= gen) break;
@@ -469,6 +714,173 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
         const auto t3 = clk::now();
         st.mtp_ms += ms(t0, t1) + ms(t2, t3);
         st.verify_ms += ms(t1, t2);
+    }
+    st.emitted = static_cast<long>(out.size());
+    st.total_ms = ms(t_start, clk::now());
+    return true;
+}
+
+
+// ------------------------------------------------------------------------------------------------ speculative SAMPLING
+namespace {
+struct Dist {
+    int n = 0;
+    int idx[64];
+    double pr[64];   // normalised after the cuts
+    double prob_of(int t) const { for (int i = 0; i < n; ++i) if (idx[i] == t) return pr[i]; return 0.0; }
+    int draw(std::mt19937_64& rng, int skip = -1) const {   // sample, optionally with token `skip` removed (the residual after a rejected draft)
+        double z = 0;
+        for (int i = 0; i < n; ++i) if (idx[i] != skip) z += pr[i];
+        if (z <= 0) return idx[0];
+        double r = std::uniform_real_distribution<double>(0, z)(rng);
+        int last = idx[0];
+        for (int i = 0; i < n; ++i) {
+            if (idx[i] == skip) continue;
+            last = idx[i];
+            r -= pr[i];
+            if (r <= 0) return idx[i];
+        }
+        return last;
+    }
+};
+
+void apply_pen(float* lg, int V, const SpecSampling& q, const std::vector<int>& seq, std::vector<int>& scratch) {
+    if (q.pen_last_n == 0 || (q.pen_repeat == 1.0f && q.pen_freq == 0.0f && q.pen_present == 0.0f)) return;
+    const int n = static_cast<int>(seq.size());
+    int lo = q.pen_last_n < 0 ? 0 : std::max(0, n - q.pen_last_n);
+    if (q.pen_from >= 0) lo = std::max(lo, std::min(q.pen_from, n));
+    scratch.clear();
+    for (int i = lo; i < n; ++i) if (seq[i] >= 0 && seq[i] < V) scratch.push_back(seq[i]);
+    std::sort(scratch.begin(), scratch.end());
+    for (size_t a = 0; a < scratch.size();) {
+        size_t b = a;
+        while (b < scratch.size() && scratch[b] == scratch[a]) ++b;
+        float& x = lg[scratch[a]];
+        if (q.pen_repeat != 1.0f) x = x > 0 ? x / q.pen_repeat : x * q.pen_repeat;
+        x -= q.pen_freq * static_cast<float>(b - a) + q.pen_present;
+        a = b;
+    }
+}
+
+// the candidate distribution the serve's pick() draws from (same tie rules, same cuts); greedy: a point mass on the first maximum.  lg_in is not modified (penalties work on a copy).
+void make_dist(const float* lg_in, int V, const SpecSampling& q, const std::vector<int>& seq, std::vector<float>& copy, std::vector<int>& scratch, Dist& d) {
+    const float* lg = lg_in;
+    if (q.has_penalty() && q.pen_last_n != 0) {
+        copy.assign(lg_in, lg_in + V);
+        apply_pen(copy.data(), V, q, seq, scratch);
+        lg = copy.data();
+    }
+    if (q.temperature <= 0.0f) {
+        int best = 0;
+        for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
+        d.n = 1; d.idx[0] = best; d.pr[0] = 1.0;
+        return;
+    }
+    const int K = std::min(std::max(1, q.top_k), 64);
+    float val[64];
+    int n = 0;
+    for (int i = 0; i < V; ++i) {
+        const float x = lg[i];
+        if (n == K && !(x > val[n - 1])) continue;
+        int p = n < K ? n++ : n - 1;
+        while (p > 0 && val[p - 1] < x) { val[p] = val[p - 1]; d.idx[p] = d.idx[p - 1]; --p; }
+        val[p] = x;
+        d.idx[p] = i;
+    }
+    double z = 0;
+    for (int i = 0; i < n; ++i) { d.pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / q.temperature); z += d.pr[i]; }
+    int cut = n;
+    if (q.min_p > 0.0f) {
+        int c2 = 1;
+        while (c2 < n && d.pr[c2] >= q.min_p) ++c2;
+        cut = std::min(cut, c2);
+    }
+    double acc = 0;
+    if (q.top_p < 1.0f) for (int i = 0; i < cut; ++i) { acc += d.pr[i] / z; if (acc >= q.top_p) { cut = i + 1; break; } }
+    double zc = 0;
+    for (int i = 0; i < cut; ++i) zc += d.pr[i];
+    for (int i = 0; i < cut; ++i) d.pr[i] /= zc;
+    d.n = cut;
+}
+}  // namespace
+
+bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err) {
+    using clk = std::chrono::steady_clock;
+    auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    if (P < 1 || K < 1 || K > 3) { err = "spec: P >= 1 and 1 <= K <= 3"; return false; }
+    if (!eng.window_ok(K + 1)) { err = "spec sampling needs the window graphs"; return false; }
+    st = SpecStats();
+    st.K = K;
+    out.clear();
+    eng.reset();
+    mtp.reset();
+    const int V = eng.vocab();
+    std::mt19937_64 rng(sp.seed ? sp.seed : std::random_device{}());
+    std::vector<int> seq(prompt, prompt + P), scratch;
+    std::vector<float> lg, copy, win_lg(static_cast<size_t>(K + 1) * V);
+    const int maxt = eng.opt.max_tokens;
+    int cur = -1, d1 = 0;
+    Dist dist;
+    for (int done = 0; done < P;) {
+        const int n = std::min(maxt, P - done);
+        const bool last = done + n == P;
+        if (!eng.forward(prompt + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) return false;
+        std::vector<int> nt(n);
+        for (int i = 0; i + 1 < n; ++i) nt[i] = prompt[done + i + 1];
+        if (last) {
+            make_dist(lg.data(), V, sp, seq, copy, scratch, dist);
+            cur = dist.draw(rng);
+            nt[n - 1] = cur;
+        } else {
+            nt[n - 1] = prompt[done + n];
+        }
+        if (!mtp.step(eng.streams_dev(), nt.data(), n, done, last ? &d1 : nullptr, err)) return false;
+        done += n;
+    }
+    const auto t_start = clk::now();
+    if (!mtp.spec_init(K, err)) return false;
+    int dr[4] = {0, 0, 0, 0}, rep[16], win[16];
+    if (!mtp.spec_prime(eng.pos(), d1, dr, err)) return false;
+    while (static_cast<int>(out.size()) < gen) {
+        out.push_back(cur);
+        seq.push_back(cur);
+        if (static_cast<int>(out.size()) >= gen) break;
+        if (eng.pos() + K + 1 > eng.opt.max_ctx) { err = "spec: context full"; return false; }
+        const auto t0 = clk::now();
+        win[0] = cur;
+        for (int j = 0; j < K; ++j) win[1 + j] = dr[j];
+        if (!eng.spec_launch(win, K + 1, err, true)) return false;
+        if (!eng.spec_logits(win_lg.data(), K + 1, err)) return false;
+        // lossless acceptance of the greedy drafts (point-mass proposals): draft d at row j is kept with probability p_j(d); a rejection samples from p_j without d; all kept: a bonus from row K
+        int keep = 1, next_tok = -1;
+        std::vector<int> hist = seq;   // penalties see the tokens up to the row's input
+        for (int j = 0; j < K; ++j) {
+            make_dist(win_lg.data() + static_cast<size_t>(j) * V, V, sp, hist, copy, scratch, dist);
+            const int d = win[1 + j];
+            st.tried[j]++;
+            const double u = std::uniform_real_distribution<double>(0, 1)(rng);
+            if (u < dist.prob_of(d)) {
+                st.accepted[j]++;
+                ++keep;
+                hist.push_back(d);
+                continue;
+            }
+            next_tok = dist.draw(rng, d);
+            break;
+        }
+        if (next_tok < 0) {
+            make_dist(win_lg.data() + static_cast<size_t>(K) * V, V, sp, hist, copy, scratch, dist);
+            next_tok = dist.draw(rng);
+        }
+        if (!eng.spec_commit_keep(keep, next_tok, err)) return false;
+        if (!mtp.spec_enqueue_wait(eng.spec_dev(), K + 1, rep, err)) return false;
+        const auto t1 = clk::now();
+        st.verify_ms += ms(t0, t1);
+        eng.spec_finish(keep);
+        for (int j = 0; j < keep - 1 && static_cast<int>(out.size()) < gen; ++j) { out.push_back(win[1 + j]); seq.push_back(win[1 + j]); }
+        cur = next_tok;
+        for (int j = 0; j < K; ++j) dr[j] = rep[5 + j];
+        ++st.rounds;
     }
     st.emitted = static_cast<long>(out.size());
     st.total_ms = ms(t_start, clk::now());

@@ -16,6 +16,7 @@
 #include "q4_engine.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -28,7 +29,7 @@ struct SpecStats {
     long emitted = 0;                 // tokens produced (including the first one)
     long accepted[4] = {0, 0, 0, 0};  // accepted[j]: rounds in which draft j + 1 was accepted (all earlier ones too)
     long tried[4] = {0, 0, 0, 0};     // tried[j]: rounds in which draft j + 1 was compared (all earlier ones accepted)
-    double verify_ms = 0, mtp_ms = 0, total_ms = 0;
+    double verify_ms = 0, mtp_ms = 0, total_ms = 0, launch_ms = 0;   // graph mode: GPU time of the window + commit graphs (incl. the PLE gather idle), of the drafter graphs, host time of spec_launch
 };
 
 class Q4Mtp {
@@ -52,6 +53,17 @@ public:
     const float* streams() const;       // device [n][hc*D] of the last call (the drafter's own residual streams)
     const float* last_stream() const;   // the last row of streams(): the input of the next draft step
 
+    // ---- graph-based speculative cycle (K drafts per round).  After prefill: spec_prime(pn = the first position of the next window, d1 = the first draft from the last
+    // prefill step) chains the other drafts.  Each round, after Q4Engine::spec_launch(window of K + 1): spec_enqueue_wait runs (graphs) the refresh window with the true
+    // residuals of the kept rows (device `keep`), the draft steps 2..K, and does the ONE host sync of the round: rep[0] = keep, rep[1 + i] = the target's token of window
+    // row i, rep[5 + j] = draft j + 1 of the next window.
+    bool spec_init(int K, std::string& err);
+    bool spec_prime(int pn, int d1, int* drafts, std::string& err);
+    bool spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std::string& err);
+    void set_graphs(bool on);
+    bool load_screen(const Q4File& target, std::string& err);   // draft over the 65536 token ids of the target file's Section 2 screen head (S4_K)
+    void set_head_rows(int n);          // draft over the first n token ids only (0 = all): cheaper lm_head, the target still verifies every token
+
     uint64_t bytes() const;             // device bytes held (weights, experts, scratch, KV)
     std::string report() const;
     bool profile = false;               // --profile: sync between the sections of step() and keep per-section times
@@ -64,6 +76,21 @@ private:
 
 // Greedy speculative decoding (K drafts per round, 1 <= K <= 3).  The result is the token sequence plain greedy decoding gives (up to the numerics of a batched
 // verify window).  prompt: ids, P >= 1.  eng and mtp are initialised and empty (eng.reset(), mtp.reset() are called here).
-bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, std::vector<int>& out, SpecStats& st, std::string& err);
+// graphs: the graph-based cycle (needs the mixers' window graphs for K + 1 tokens), else the eager one (forward_spec / spec_commit / Q4Mtp::step)
+bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, std::vector<int>& out, SpecStats& st, std::string& err, bool graphs = true);
+
+
+// Speculative SAMPLING (also greedy with penalties): the same cycle with the greedy drafts as point-mass proposals and the acceptance decided on the host from the window logits:
+// draft d of row j is kept with probability p_j(d), p_j = the filtered / penalised distribution of the serve's sampler; a rejection draws from p_j without d, a fully accepted window
+// draws a bonus token from the last row.  The output distribution equals plain sampling from p (lossless); temperature <= 0 and no penalties gives the greedy ids.
+struct SpecSampling {
+    float temperature = 0.0f, top_p = 1.0f, min_p = 0.0f;
+    int top_k = 64;
+    uint64_t seed = 0;
+    float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
+    int pen_last_n = 64, pen_from = -1;
+    bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
+};
+bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err);
 
 }  // namespace strata::q4lite
