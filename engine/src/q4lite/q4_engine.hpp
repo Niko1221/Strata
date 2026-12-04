@@ -29,6 +29,10 @@ struct EngineOptions {
     bool capture = false;        // keep named intermediates on the host (tests): captures()
     int device = 0;
     bool profile = false;        // STRATA_Q4_PROFILE=1 or --profile: per-section GPU time (syncs between sections: relative numbers only)
+    int loop_passes = 0;         // the owner's Loop (q4_loop.hpp): 0 = off (today's code path), 2 / 3 = recurrent core passes; CUDA graphs are off with it
+    std::string loop_file;       // Qwen4-35B-A3B-Loop.safetensors
+    std::string loop_coda = "universal";   // coda LoRA set: "compact" for the Compact tier, "universal" for Balanced / Ultra
+    int loop_core_start = 12, loop_core_end = 28;   // set from the file when it is loaded (the mixers' extra state slots follow it)
     int moe_tc_min_n = 16;       // routed experts of batches with at least this many tokens: grouped tensor-core kernels (0 = per-pair)
 };
 

@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -36,6 +37,8 @@ using namespace strata::q4lite;
 namespace {
 struct Opts {
     std::string model, ple, ids_csv, jobs, out, capture_dir;
+    std::string loop_file, loop_coda = "auto";   // the owner's Loop (--loop N --loop-file PATH [--loop-coda auto|universal|compact]); auto: compact on the Compact tier, universal otherwise
+    int loop_passes = 0;
     int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256;
     bool info = false, version = false, capture = false, nan_check = true, profile = false;
 };
@@ -66,6 +69,9 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--info") o.info = true;
         else if (a == "--profile") o.profile = true;
         else if (a == "--version") o.version = true;
+        else if (a == "--loop") o.loop_passes = std::atoi(next());
+        else if (a == "--loop-file") o.loop_file = next();
+        else if (a == "--loop-coda") o.loop_coda = next();
         else { std::fprintf(stderr, "strata-q4-lite: unknown option %s\n", a.c_str()); return false; }
     }
     return true;
@@ -126,6 +132,14 @@ int main(int argc, char** argv) {
     eo.device = o.device;
     eo.capture = o.capture;
     eo.profile = o.profile || std::getenv("STRATA_Q4_PROFILE") != nullptr;
+    if (o.loop_passes >= 2) {   // the owner's Loop; CUDA graphs and MTP are off while it runs
+        if (o.loop_file.empty()) { std::fprintf(stderr, "--loop %d needs --loop-file Qwen4-35B-A3B-Loop.safetensors\n", o.loop_passes); return 2; }
+        std::string tier = man.tier;
+        for (char& ch : tier) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        eo.loop_passes = o.loop_passes;
+        eo.loop_file = o.loop_file;
+        eo.loop_coda = o.loop_coda == "auto" ? (tier.find("compact") != std::string::npos ? "compact" : "universal") : o.loop_coda;
+    }
     Q4Engine eng;
     if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
 
