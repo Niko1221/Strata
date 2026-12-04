@@ -20,6 +20,11 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-04: RTX 2080 Ti 11 GB (sm_75, Turing), Xeon W-2145, 110 GiB RAM](bench-results/2026-12-04-standard-rtx-2080-ti-602c41ed/README.md):
+  Qwen4-35B-A3B Unsloth UD-Q4_K_M (GGUF), published engine 0.1.74 (`strata-q4-lite`, released in 0.2.26),
+  65,536-token context, MTP draft on; standard suite: short chat decode 98.8, 4K prompt 1 560.8 tok/s,
+  16K prompt 1 639.2 tok/s at decode 85.9 (TTFT 10.0 s); 10 of 12 sanity checks pass (the two strict-JSON
+  checks return prose while thinking is on); four requests at once against a one-slot server give 87.5-88.5 tok/s in total.
 - [2026-12-04: 2x Tesla PG500-216 + 1x Tesla V100-PCIE-32GB (sm_70), dual Xeon E5-2696 v3, 128 GiB RAM](bench-results/2026-12-04-community-3x-tesla-32gb-qwen4-35b-a3b/README.md):
   engine built from the qwen4 bring-up (PR #7774, 0.1.73, q4_lite/sm_70), Qwen4-35B-A3B Unsloth
   UD-Q8_K_XL with the PLE shard and the converted MTP sidecar, 262,144-token context; standard
