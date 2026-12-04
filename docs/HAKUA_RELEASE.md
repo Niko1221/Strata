@@ -1,3 +1,79 @@
+## 0.11.1 Windows release
+
+Hakua 0.11.1 makes **Qwen4-35B-A3B (Uncensored)** runnable. The GGUFs
+(`MouseWurX/Qwen4-35B-A3B-Uncensored-GGUF`, pinned to commit
+`2adc2540c2be23aa2180bfea407ff71f4e19e829`) declare `general.architecture =
+qwen4exp`, but their geometry is the `q4_lite` shape — 40 trunk layers, 2048
+hidden, 16 query heads and 2 KV heads, 256 experts at top-8, 512-wide expert FFN,
+hyper-connections of rank 256 — not the shipped Flash-Next geometry. Three
+engine changes make it loadable:
+
+1. `engine/include/strata/artifact/gguf_reader.hpp` now reads
+   `qwen4exp.nextn_predict_layers` for qwen4exp files. These files carry
+   `block_count = 41`: a 40-layer trunk plus one in-file MTP block. The reader
+   keeps the trunk in `n_layers`, records the trailing blocks in `n_mtp_layers`,
+   and checks `attention.compress_ratios` over every block (the MTP block's
+   entry must be zero). Without this, the geometry guard refused the file before
+   it could reach the kernels.
+2. `engine/include/strata/core/family_layout.hpp` reads the same key for qwen4exp
+   in the shared geometry reader.
+3. `engine/include/strata/core/geometries/q4_lite.hpp` declares one in-file MTP
+   layer, and `geometry_unsupported()` pins `nextn_predict_layers` so a file of
+   another trunk/tail split is refused by name.
+
+The kernels run the 40-layer trunk; the in-file MTP block is not a drafter
+(`drafter: none`), and the n-gram (`per_layer_token_embd`) table is read from the
+file. The model is text only: this repository carries no vision projector.
+
+The catalog entry lives in `terminal/strata_control/qwen4_35b.py`: seven quants
+(Q3_K_M, Q4_K_M, IQ4_XS, Q5_K_M, Q6_K, Q8_0, BF16), each pinned to the commit
+above by exact byte size, downloaded through the same checked path as the built-in
+models and grouped with `feed: true` so the app gives it its own Models page
+group. Selecting it is `--family qwen4exp_q4_lite`.
+
+**Verified.** The exact header metadata of
+`Qwen4-35B-A3B-Uncensored-Q3_K_M.gguf` was read over HTTP ranges (GGUF v3, 912
+tensors, the geometry keys above) and locked into a CPU-only fixture test,
+`engine/tests/core/q4_lite_gguf_test.cpp`. In a `-DSTRATA_GEOMETRY=q4_lite` build
+it reports **0 FAILED** over 9 checks, including the refusal of a 40-block file
+with no draft block and of a 40-entry pooling list. The default-geometry build
+still passes `gguf_geometry_test` (all passed) and `model_family_test` (ALL
+PASSED), so the reader change is backward compatible; the Flash-Next-pinned
+fixtures skip themselves in a q4_lite build instead of reporting false failures.
+The catalog entry is covered by `terminal/tests/terminal/test_qwen4_35b_family.py`
+(8/8 passed), and the app's catalog read (`/api/native`) lists 12 families with the
+new one present and all seven sizes.
+
+**The engine.** The CUDA engine is compiled with CUDA 13.5 for `sm_86`
+(RTX 3080) only, one architecture at a time. A build with both `sm_86` and
+`sm_120` failed reproducibly with `ptxas`/`cl.exe` access violations on the three
+heaviest kernel files (`src/kernels/cuda/gdn_chunk.cu`,
+`src/kernels/cuda/iq_kernels.cu` and `src/kernels/cuda/native_mmvq.cu`); a serial
+build then deadlocked with zero log output for 17 minutes. The
+single-architecture build passes (`exit=0`, `strata.exe` 49,575,424 bytes,
+SHA-256 `6ea3bdd7895ec44aabe13453383f3992c0a0646c9d9c6768fcf3c4d9459f3dbb`), so the
+Blackwell path is not covered in this release.
+
+**Not verified.** No chat turn on the model. The repository carries no signed
+`strata-q4-lite` engine component and no file has a measured SHA-256: the first
+pins were taken from Hugging Face's tree API `lfs.oid`, which is the LFS pointer
+oid rather than the content hash, so Strata's own check correctly refused the
+download and every pin was reset to `None` until a real file is measured. A
+download to `H:\Strata` then returned a different hash on each read
+(`8a8d6a19`, `499e14c4`, `b0f5b477`) with no writer, so the drive is not stable
+for a 36 GB measurement. `releaseQualified=false` remains.
+
+Installed by an engine-only overwrite: the freshly built `strata.exe` replaced
+the binary and its runtime libraries in **8** installed engine component folders
+(`0.6.9` through `0.10.4` and `strata-engine-0.6.9`, each `-windows-x86_64-cuda-cuda13`),
+and each manifest was rewritten from what is now on disk. A new `0.11.1-windows-x86_64-cuda-cuda13`
+package (576.8 MiB, 11 files, manifest `9e0ddc32f083cbc0a13704f293d9b7d85a50fbf2f345d5172e4f33fe6cd10269`)
+was staged beside them. The 0.11.0 app, Control `0.8.0` and profiles were left
+untouched.
+
+See [the 0.11.1 implementation log](../_docs/2026-12-05_hakua-v0111-qwen4-35b-release_OpenCode.md)
+and the [Qwen4-35B-A3B guide](QWEN4_35B.md).
+
 ## 0.11.0 Windows release
 
 Hakua 0.11.0 merges Strata 0.2.25 at 781d7d55. The separate Ling-3.2-Air CUDA component provides the upstream serving path. The optional BasinKV companion supports compatible Qwen3.6-class MoE GGUFs on Windows CUDA SM120a with one slot and FP16 device KV. BasinKV uses a bounded GPU cache and INT8 backing in system RAM. Hakua Memory 0.4.0 supplies the local memory store for the authenticated Agent memory path. The desktop and CLI are version 0.11.0, Control is 0.8.0 and the native CUDA component packages are 0.10.0.
