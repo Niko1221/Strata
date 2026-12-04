@@ -12,8 +12,8 @@ namespace strata::q4lite::gpu {
 
 namespace {
 
-template <int WPR, int UNR, int NT>
-__global__ void __launch_bounds__(128) k_s8_split(const int8_t* __restrict__ q, const float* __restrict__ ep, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride) {
+template <int WPR, int UNR, int NT, bool G = false>
+__global__ void __launch_bounds__(128) k_s8_split(const int8_t* __restrict__ q, const float* __restrict__ ep, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride, int nv = NT) {   // G: only the first nv of the NT token slots are real (the arithmetic of a token does not depend on NT)
     constexpr int RPB = 4 / WPR;                       // rows per block (4 warps per block)
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row_in_block = warp / WPR, part = warp % WPR;
@@ -33,6 +33,7 @@ __global__ void __launch_bounds__(128) k_s8_split(const int8_t* __restrict__ q, 
             const uint32_t ww[2] = {w.x, w.y};
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
+                if (G && t >= nv) continue;
                 const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + sb * 256 + idx0);
                 const float4 xa = xp[0], xb = xp[1];
                 const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
@@ -50,7 +51,7 @@ __global__ void __launch_bounds__(128) k_s8_split(const int8_t* __restrict__ q, 
     if (WPR == 1) {
         if (lane == 0 && row < rows)
 #pragma unroll
-            for (int t = 0; t < NT; ++t) out[static_cast<size_t>(t) * out_stride + row] = acc[t];
+            for (int t = 0; t < NT; ++t) { if (!G || t < nv) out[static_cast<size_t>(t) * out_stride + row] = acc[t]; }
     } else {
         __shared__ float part_sum[4][NT];
 #pragma unroll
@@ -60,6 +61,7 @@ __global__ void __launch_bounds__(128) k_s8_split(const int8_t* __restrict__ q, 
         if (lane == 0 && part == 0 && row < rows) {
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
+                if (G && t >= nv) continue;
                 float r = part_sum[warp][t];
 #pragma unroll
                 for (int p = 1; p < WPR; ++p) r += part_sum[warp + p][t];   // fixed order
@@ -77,6 +79,15 @@ void launch(const int8_t* q, const float* ep, int rows, int K, const float* x, f
     else k_s8_split<1, 4, NT><<<(rows + 3) / 4, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride);
 }
 
+// the wide variants (a batched decode step of 5..64 rows): NT token slots per launch, the first nv real
+template <int NT>
+void launch_g(const int8_t* q, const float* ep, int rows, int K, const float* x, float* out, int out_stride, int nv, cudaStream_t s) {
+    const int nsb = K >> 8;
+    if (nsb >= 16) k_s8_split<4, 8, NT, true><<<rows, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+    else if (nsb >= 4) k_s8_split<2, 8, NT, true><<<(rows + 1) / 2, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+    else k_s8_split<1, 4, NT, true><<<(rows + 3) / 4, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+}
+
 }  // namespace
 
 void gemv_s8_split(const int8_t* q, const float* ep, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
@@ -84,7 +95,16 @@ void gemv_s8_split(const int8_t* q, const float* ep, int rows, int K, const floa
         case 1: launch<1>(q, ep, rows, K, x, out, out_stride, s); break;
         case 2: launch<2>(q, ep, rows, K, x, out, out_stride, s); break;
         case 3: launch<3>(q, ep, rows, K, x, out, out_stride, s); break;
-        default: launch<4>(q, ep, rows, K, x, out, out_stride, s); break;
+        case 4: launch<4>(q, ep, rows, K, x, out, out_stride, s); break;
+        default:   // 5 and more rows: the same per-token arithmetic as N = 1, in launches of 8 / 16 / 32 token slots (the weights are read once per launch)
+            for (int off = 0; off < N;) {
+                const int left = N - off, nv = left > 32 ? 32 : left;
+                if (nv > 16) launch_g<32>(q, ep, rows, K, x + static_cast<size_t>(off) * K, out + static_cast<size_t>(off) * out_stride, out_stride, nv, s);
+                else if (nv > 8) launch_g<16>(q, ep, rows, K, x + static_cast<size_t>(off) * K, out + static_cast<size_t>(off) * out_stride, out_stride, nv, s);
+                else launch_g<8>(q, ep, rows, K, x + static_cast<size_t>(off) * K, out + static_cast<size_t>(off) * out_stride, out_stride, nv, s);
+                off += nv;
+            }
+            break;
     }
 }
 
