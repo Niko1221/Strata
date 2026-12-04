@@ -1,0 +1,107 @@
+// src/q4lite/q4_attn.hpp - the QSA full-attention token mixer of Qwen4-35B-A3B (attention with the sparse indexer) on the Flash-Next kernels at the q4_lite geometry.
+//
+// Inputs are the OUTPUTS OF THE PROJECTIONS (float32 device, token-major):
+//   q_proj [N, nh*2*hd]   per head [query (hd) | gate (hd)]
+//   k_proj [N, nkv*hd], v_proj [N, nkv*hd]
+//   idx_qk [N, (ixh+1)*ixd]   index_qk_proj: [ixh query heads (ixd each) | one key (ixd)]
+// Output: out [N, nh*hd] = attention(selected tokens) * sigmoid(gate), i.e. what o_proj consumes.
+//
+// What is done here: q/k RMSNorm (gamma = 1 + w, prepared by the caller or attn_gamma_1pw), partial RoPE (first n_rot dims, rotate_half pairs, theta 1e7, text:
+// all mrope streams equal the position), KV append (fp16, paged, page_size 4, identity page table), the indexer (raw keys -> mean of 4 -> RMSNorm -> RoPE at the
+// group's first position -> compressed-key cache incl. the unfinished tail), group scores sum_h relu(q.k), top 512 complete groups per query (+ the unfinished tail's
+// tokens), attention over exactly those tokens (softmax, GQA h / (nh / nkv)), sigmoid gate.
+// Selection follows the HF reference (select_compression_indices): 512 groups (2048 tokens) + the t = n_kv % 4 tail tokens, never 2051 cells (that is the GGUF engine's
+// rule): the step record is written with width = min(n_kv, 2048 + t).  For n_kv <= 2048 + t every token is selected (plain causal attention).
+//
+// Positions: token i of a call sits at absolute position pos0 + i; the caches hold positions [0, pos0) from earlier calls (pos0 = the engine's position).
+#pragma once
+
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace strata::q4lite {
+
+struct AttnShape {
+    int nh = 16, nkv = 2, hd = 256, n_rot = 64;
+    int ixh = 4, ixd = 128, ixb = 4, ix_budget = 2048;
+    int q_width() const { return nh * hd; }
+    int kv_width() const { return nkv * hd; }
+    int ix_width() const { return (ixh + 1) * ixd; }
+};
+
+inline constexpr int kAttnVerifyMax = 16;
+
+// caches of one attention layer for max_ctx positions (max_ctx a multiple of 4)
+struct AttnState {
+    uint16_t* k_pool = nullptr;        // fp16 [page][kv_head][4][hd]
+    uint16_t* v_pool = nullptr;
+    int32_t* page_table = nullptr;     // identity, max_ctx / 4 entries
+    float* ix_tail = nullptr;          // [3][ixd] raw tail keys
+    float* ix_dead = nullptr;          // [ixd]
+    float* ix_pooled = nullptr;        // [max_ctx / 4 + 1][ixd]
+    int32_t* ix_block_pos = nullptr;   // [1]
+    int max_ctx = 0;
+};
+size_t attn_state_bytes(const AttnShape& s, int max_ctx);               // all of the above (16 B aligned parts)
+bool attn_state_assign(const AttnShape& s, int max_ctx, void* base, AttnState& out);   // carve; also fills the page table (needs a stream sync by the caller)
+void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stream);
+
+// per-call scratch for up to max_n tokens
+struct AttnScratch {
+    float* q = nullptr;                // [max_n][nh*hd]  normed + roped queries
+    float* k = nullptr;                // [max_n][nkv*hd]
+    float* qi = nullptr;               // [max_n][ixh*ixd]
+    float* raw = nullptr;              // [max_n][ixd]
+    int32_t* pos = nullptr;            // [max_n * nh]  rope positions per row
+    int32_t* steps = nullptr;          // [max_n][4]
+    float* sel_scores = nullptr;       // [sel_batch][max_blocks]
+    int32_t* sel_ids = nullptr;        // [max_n][cap]
+    float* attn = nullptr;             // [max_n][nh*hd]
+    float* attn_scratch = nullptr;     // attn_batch x per-query split-K partials
+    int max_n = 0, max_blocks = 0, cap = 0, sel_batch = 256, attn_batch = 32;
+};
+size_t attn_scratch_bytes(const AttnShape& s, int max_n, int max_ctx);
+bool attn_scratch_assign(const AttnShape& s, int max_n, int max_ctx, void* base, AttnScratch& out);
+
+struct AttnWeights {               // device fp32
+    const float* q_g = nullptr;    // [hd]   1 + q_norm.weight
+    const float* k_g = nullptr;    // [hd]   1 + k_norm.weight
+    const float* ixq_g = nullptr;  // [ixd]  1 + q_layernorm.weight
+    const float* ixk_g = nullptr;  // [ixd]  1 + k_layernorm.weight
+};
+void attn_gamma_1pw(const float* w, float* out, int n, cudaStream_t st);   // out = 1 + w (load time)
+
+// once per process before the first call: builds the float64 RoPE table (device) and registers it; sets STRATA_ROPE_TABLE=1 (the fast-math angles of the
+// analytic path are ~1e-3 rad off at 32K).  max_pos >= the largest max_ctx.
+bool attn_global_init(const AttnShape& s, int max_pos, std::string& err);
+void attn_global_release();
+
+// what a speculative window needs to be undone: the indexer's raw tail (an accepted prefix's tokens share its slots with later tokens) and the window's raw keys
+struct AttnVerifyBuf {
+    float* tail_save = nullptr;        // [3][ixd]
+    float* raw = nullptr;              // [kAttnVerifyMax][ixd]
+    int n = 0, pos0 = 0;
+};
+size_t attn_verify_bytes(const AttnShape& s);
+bool attn_verify_assign(const AttnShape& s, void* base, AttnVerifyBuf& out);
+
+struct AttnOptions {
+    bool score_tc = true;              // tensor-core group scores on sm_80+ (3xTF32) when available; false: the FP32 warp kernel everywhere
+    bool prompt_tc = true;             // tensor-core prompt attention on sm_80+ when available; false: the split-K decode kernel (any arch)
+    bool ix_native = true;             // F16 raw-key native indexer append (llama-style rounding); false: per-token FP32 append (no rounding)
+    bool dump_sel = false;             // keep sel_ids of the last call readable in sc.sel_ids (they always are; this only skips nothing)
+};
+
+// N tokens at pos0 .. pos0 + N - 1; N <= sc.max_n; pos0 + N <= st.max_ctx.  With vb: the window can be undone by attn_rollback (N <= kAttnVerifyMax).
+bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const float* q_proj, const float* k_proj, const float* v_proj,
+              const float* idx_qk, int N, int pos0, float* out, cudaStream_t stream, std::string& err, const AttnOptions& opt = AttnOptions(),
+              AttnVerifyBuf* vb = nullptr);
+// the state after the first n_keep tokens of the window attn_run(..., vb) processed (0 <= n_keep <= vb.n): KV needs nothing (positions are overwritten), the indexer's
+// tail is restored and the kept tokens' raw keys re-appended
+bool attn_rollback(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, AttnVerifyBuf& vb, int n_keep, cudaStream_t stream,
+                   std::string& err, const AttnOptions& opt = AttnOptions());
+
+}  // namespace strata::q4lite

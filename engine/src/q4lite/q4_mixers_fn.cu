@@ -1,0 +1,225 @@
+// src/q4lite/q4_mixers_fn.cu - the production Mixers of strata-q4-lite: GatedDeltaNet (q4_gdn) and QSA attention (q4_attn) layers on the Flash-Next kernels at the q4_lite
+// geometry.  The projections are Ling's S_K GEMVs (float activations) / fp32 GEMVs on the GpuModel weights; everything between them is q4_gdn.cu / q4_attn.cu.
+//
+// Speculative verify (checkpoint / rollback): after checkpoint() the next forward of N <= 16 tokens runs every GDN layer in verify mode (outputs only, the recurrent
+// state and the conv history are NOT written; the inputs are kept) and every attention layer with an undo record for the indexer's raw tail.  rollback(pos0, n_keep)
+// then commits the first n_keep tokens (n_keep = N accepts the whole window).  A window that is not followed by rollback() is committed in full by the next forward.
+#include "q4_attn.hpp"
+#include "q4_gdn.hpp"
+#include "q4_mixers.hpp"
+
+#include "ling32_kernels.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <vector>
+
+namespace strata::q4lite {
+namespace {
+
+#define MX_CK(x, err) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { (err) = std::string(#x) + ": " + cudaGetErrorString(e_); return false; } } while (0)
+
+class Q4Mixers final : public Mixers {
+public:
+    ~Q4Mixers() override { destroy(); }
+
+    bool init(const GpuModel& m, const EngineOptions& opt, std::string& err) override {
+        destroy();
+        m_ = &m;
+        const Q4Cfg& c = m.cfg;
+        MX_CK(cudaSetDevice(opt.device), err);
+        gs_.hk = c.gdn_kheads; gs_.hv = c.gdn_vheads; gs_.S = c.gdn_kdim; gs_.conv_k = c.conv_k;
+        as_.nh = c.n_head; as_.nkv = c.n_kv; as_.hd = c.head_dim; as_.n_rot = c.rope_dim;
+        as_.ixh = c.ix_heads; as_.ixd = c.ix_dim; as_.ixb = c.ix_group; as_.ix_budget = c.ix_budget;
+        maxn_ = std::max(opt.max_tokens, kGdnVerifyMax);
+        max_ctx_ = (opt.max_ctx + 3) / 4 * 4;
+        D_ = c.D;
+        if (!attn_global_init(as_, max_ctx_, err)) return false;
+        global_ = true;
+        const int nl = c.n_layers;
+        gdn_.assign(nl, {});
+        attn_.assign(nl, {});
+        pos_.assign(nl, 0);
+        // arena
+        size_t total = 0;
+        auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
+        const size_t M = (size_t) maxn_;
+        const size_t proj = al(M * c.conv_dim() * 4) + al(M * c.val_dim() * 4) + 2 * al(M * gs_.hv * 4) + al(M * c.val_dim() * 4) + al(M * 2 * c.q_dim() * 4) + 2 * al(M * c.kv_dim() * 4) +
+                            al(M * as_.ix_width() * 4) + al(M * c.q_dim() * 4) + al(M * c.val_dim() * 4);
+        const size_t gsc = al(gdn_scratch_bytes(gs_, maxn_)), asc = al(attn_scratch_bytes(as_, maxn_, max_ctx_));
+        size_t per_gdn = al(gdn_state_bytes(gs_)) + al(gdn_hist_bytes(gs_)) + al((size_t) gs_.hv * 4) + al(gdn_verify_bytes(gs_));
+        size_t per_attn = al(attn_state_bytes(as_, max_ctx_)) + al((size_t) (2 * as_.hd + 2 * as_.ixd) * 4) + al(attn_verify_bytes(as_));
+        int n_g = 0, n_a = 0;
+        for (int il = 0; il < nl; ++il) (c.is_full[il] ? n_a : n_g)++;
+        total = proj + gsc + asc + per_gdn * n_g + per_attn * n_a;
+        MX_CK(cudaMalloc(&arena_, total), err);
+        arena_bytes_ = total;
+        uint8_t* p = (uint8_t*) arena_;
+        auto take = [&](size_t b) { uint8_t* r = p; p += al(b); return (void*) r; };
+        pj_qkv_ = (float*) take((size_t) maxn_ * c.conv_dim() * 4);
+        pj_z_ = (float*) take((size_t) maxn_ * c.val_dim() * 4);
+        pj_a_ = (float*) take((size_t) maxn_ * gs_.hv * 4);
+        pj_b_ = (float*) take((size_t) maxn_ * gs_.hv * 4);
+        pj_y_ = (float*) take((size_t) maxn_ * c.val_dim() * 4);
+        pj_q_ = (float*) take((size_t) maxn_ * 2 * c.q_dim() * 4);
+        pj_k_ = (float*) take((size_t) maxn_ * c.kv_dim() * 4);
+        pj_v_ = (float*) take((size_t) maxn_ * c.kv_dim() * 4);
+        pj_ix_ = (float*) take((size_t) maxn_ * as_.ix_width() * 4);
+        pj_o_ = (float*) take((size_t) maxn_ * c.q_dim() * 4);
+        pj_r_ = (float*) take((size_t) maxn_ * c.val_dim() * 4);
+        gdn_assign_scratch(take(gsc));
+        if (!attn_scratch_assign(as_, maxn_, max_ctx_, take(asc), asc_)) { err = "attn scratch"; return false; }
+        for (int il = 0; il < nl; ++il) {
+            if (!c.is_full[il]) {
+                G& g = gdn_[il];
+                g.st.S = (float*) take(gdn_state_bytes(gs_));
+                g.st.hist = (float*) take(gdn_hist_bytes(gs_));
+                float* ssm_a = (float*) take((size_t) gs_.hv * 4);
+                const GdnLayer& L = m.layers[il].gdn;
+                gdn_ssm_a_from_alog(L.A_log, ssm_a, gs_.hv, 0);
+                g.w = GdnWeights{L.conv, ssm_a, L.dt_bias, L.norm};
+                if (!gdn_verify_assign(gs_, take(gdn_verify_bytes(gs_)), g.vb)) { err = "gdn verify"; return false; }
+            } else {
+                A& a = attn_[il];
+                if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state"; return false; }
+                float* gam = (float*) take((size_t) (2 * as_.hd + 2 * as_.ixd) * 4);
+                const AttnLayer& L = m.layers[il].attn;
+                attn_gamma_1pw(L.q_norm, gam, as_.hd, 0);
+                attn_gamma_1pw(L.k_norm, gam + as_.hd, as_.hd, 0);
+                attn_gamma_1pw(L.ix_q_ln, gam + 2 * as_.hd, as_.ixd, 0);
+                attn_gamma_1pw(L.ix_k_ln, gam + 2 * as_.hd + as_.ixd, as_.ixd, 0);
+                a.w = AttnWeights{gam, gam + as_.hd, gam + 2 * as_.hd, gam + 2 * as_.hd + as_.ixd};
+                if (!attn_verify_assign(as_, take(attn_verify_bytes(as_)), a.vb)) { err = "attn verify"; return false; }
+            }
+        }
+        MX_CK(cudaDeviceSynchronize(), err);
+        reset();
+        MX_CK(cudaDeviceSynchronize(), err);
+        return true;
+    }
+
+    void destroy() override {
+        if (arena_) { cudaDeviceSynchronize(); cudaFree(arena_); arena_ = nullptr; }
+        if (global_) { attn_global_release(); global_ = false; }
+    }
+
+    void reset() override {
+        if (!m_) return;
+        for (size_t il = 0; il < gdn_.size(); ++il) {
+            if (gdn_[il].st.S) { gdn_state_reset(gs_, gdn_[il].st, 0); gdn_[il].pending = false; gdn_[il].vb.n = 0; }
+            if (attn_[il].st.k_pool) { attn_state_reset(as_, attn_[il].st, 0); attn_[il].vb.n = 0; }
+            pos_[il] = 0;
+        }
+        cudaDeviceSynchronize();
+        verify_mode_ = false;
+    }
+
+    bool gdn(int il, const float* x, const float* xr, int N, int pos0, float* y, cudaStream_t s, std::string& err) override {
+        namespace L = strata::ling32::gpu;
+        G& g = gdn_[il];
+        if (!g.st.S) { err = "gdn: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
+        if (g.pending) {   // an earlier window that was not rolled back: all of it was accepted
+            if (!gdn_commit(gs_, g.w, g.st, gsc_, g.vb, g.vb.n, s, err)) return false;
+            pos_[il] += pending_n_[il];
+            g.pending = false;
+        }
+        if (pos0 != pos_[il]) { err = "gdn: position " + std::to_string(pos0) + " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[il]); return false; }
+        if (N < 1 || N > maxn_) { err = "gdn: N out of range"; return false; }
+        const GdnLayer& W = m_->layers[il].gdn;
+        const Q4Cfg& c = m_->cfg;
+        L::gemv_sk(W.qkv.p, W.qkv.code, c.conv_dim(), D_, xr, false, N, pj_qkv_, c.conv_dim(), false, s);
+        L::gemv_sk(W.z.p, W.z.code, c.val_dim(), D_, xr, false, N, pj_z_, c.val_dim(), false, s);
+        L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
+        L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s);
+        if (verify_mode_ && N <= kGdnVerifyMax) {
+            if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, N, pj_y_, s, err)) return false;
+            g.pending = true;
+            pending_n_[il] = N;
+        } else {
+            if (verify_mode_) { err = "gdn: a verify window holds at most 16 tokens"; return false; }
+            if (!gdn_run(gs_, g.w, g.st, gsc_, pj_qkv_, pj_z_, pj_a_, pj_b_, N, pj_y_, s, err)) return false;
+            pos_[il] = pos0 + N;
+        }
+        L::fwht128(pj_y_, pj_r_, N, c.val_dim(), s);   // out_proj is stored in the FWHT-128 domain on K
+        L::gemv_sk(W.out.p, W.out.code, D_, c.val_dim(), pj_r_, false, N, y, D_, false, s);
+        return true;
+    }
+
+    bool attn(int il, const float* x, const float* xr, int N, int pos0, float* y, cudaStream_t s, std::string& err) override {
+        namespace L = strata::ling32::gpu;
+        A& a = attn_[il];
+        if (!a.st.k_pool) { err = "attn: layer " + std::to_string(il) + " is not an attention layer"; return false; }
+        if (a.pending) { a.pending = false; pos_[il] += pending_n_[il]; }   // previous window accepted in full
+        if (pos0 != pos_[il]) { err = "attn: position " + std::to_string(pos0) + " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[il]); return false; }
+        if (N < 1 || N > maxn_) { err = "attn: N out of range"; return false; }
+        const AttnLayer& W = m_->layers[il].attn;
+        const Q4Cfg& c = m_->cfg;
+        L::gemv_sk(W.q.p, W.q.code, 2 * c.q_dim(), D_, xr, false, N, pj_q_, 2 * c.q_dim(), false, s);
+        L::gemv_sk(W.k.p, W.k.code, c.kv_dim(), D_, xr, false, N, pj_k_, c.kv_dim(), false, s);
+        L::gemv_sk(W.v.p, W.v.code, c.kv_dim(), D_, xr, false, N, pj_v_, c.kv_dim(), false, s);
+        L::gemv_sk(W.ix_qk.p, W.ix_qk.code, as_.ix_width(), D_, xr, false, N, pj_ix_, as_.ix_width(), false, s);
+        const bool vm = verify_mode_ && N <= kAttnVerifyMax;
+        if (verify_mode_ && !vm) { err = "attn: a verify window holds at most 16 tokens"; return false; }
+        if (!attn_run(as_, a.w, a.st, asc_, pj_q_, pj_k_, pj_v_, pj_ix_, N, pos0, pj_o_, s, err, opt_, vm ? &a.vb : nullptr)) return false;
+        if (vm) { a.pending = true; pending_n_[il] = N; } else pos_[il] = pos0 + N;
+        L::fwht128(pj_o_, pj_r_, N, c.q_dim(), s);
+        L::gemv_sk(W.o.p, W.o.code, D_, c.q_dim(), pj_r_, false, N, y, D_, false, s);
+        return true;
+    }
+
+    void checkpoint() override { verify_mode_ = true; }
+
+    bool rollback(int pos0, int n_keep, std::string& err) override {
+        cudaDeviceSynchronize();   // the engine's stream is not ours: order the commit after its work (rollback has no stream argument)
+        for (size_t il = 0; il < gdn_.size(); ++il) {
+            G& g = gdn_[il];
+            if (g.pending) {
+                if (n_keep > g.vb.n) { err = "rollback: n_keep exceeds the window"; return false; }
+                if (!gdn_commit(gs_, g.w, g.st, gsc_, g.vb, n_keep, 0, err)) return false;
+                g.pending = false;
+                pos_[il] = pos0 + n_keep;
+            }
+            A& a = attn_[il];
+            if (a.pending) {
+                if (n_keep > a.vb.n) { err = "rollback: n_keep exceeds the window"; return false; }
+                if (!attn_rollback(as_, a.w, a.st, asc_, a.vb, n_keep, 0, err, opt_)) return false;
+                a.pending = false;
+                pos_[il] = pos0 + n_keep;
+            }
+        }
+        cudaDeviceSynchronize();
+        verify_mode_ = false;
+        return true;
+    }
+
+    size_t state_bytes() const override { return arena_bytes_; }
+
+private:
+    struct G { GdnWeights w; GdnState st; GdnVerifyBuf vb; bool pending = false; };
+    struct A { AttnWeights w; AttnState st; AttnVerifyBuf vb; bool pending = false; };
+
+    void gdn_assign_scratch(void* base) { gdn_scratch_assign(gs_, maxn_, base, gsc_); }
+
+    const GpuModel* m_ = nullptr;
+    GdnShape gs_;
+    AttnShape as_;
+    AttnOptions opt_;
+    GdnScratch gsc_;
+    AttnScratch asc_;
+    std::vector<G> gdn_;
+    std::vector<A> attn_;
+    std::vector<int> pos_;
+    int pending_n_[64] = {};
+    int maxn_ = 0, max_ctx_ = 0, D_ = 0;
+    bool verify_mode_ = false, global_ = false;
+    void* arena_ = nullptr;
+    size_t arena_bytes_ = 0;
+    float *pj_qkv_ = nullptr, *pj_z_ = nullptr, *pj_a_ = nullptr, *pj_b_ = nullptr, *pj_y_ = nullptr, *pj_q_ = nullptr, *pj_k_ = nullptr, *pj_v_ = nullptr, *pj_ix_ = nullptr,
+          *pj_o_ = nullptr, *pj_r_ = nullptr;
+};
+
+}  // namespace
+
+std::unique_ptr<Mixers> make_mixers() { return std::unique_ptr<Mixers>(new Q4Mixers()); }
+
+}  // namespace strata::q4lite
