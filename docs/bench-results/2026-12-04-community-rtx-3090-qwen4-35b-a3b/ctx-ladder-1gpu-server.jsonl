@@ -1,0 +1,5 @@
+{"ctx": 16384, "cards": "3090", "load_s": 15, "prompt_tokens": 15381, "prompt_tps": 4192.2, "gen_tokens": 256, "gen_tps": 178.9, "wall_s": 5, "rc": 0, "error": null}
+{"ctx": 131072, "cards": "3090", "load_s": 15, "prompt_tokens": 130054, "prompt_tps": 3944.7, "gen_tokens": 256, "gen_tps": 160.7, "wall_s": 35, "rc": 0, "error": null}
+{"ctx": 524288, "cards": "3090", "load_s": 15, "prompt_tokens": 523177, "prompt_tps": 3006.5, "gen_tokens": 256, "gen_tps": 119.0, "wall_s": 177, "rc": 0, "error": null}
+{"ctx": 786432, "cards": "3090", "load_s": 15, "prompt_tokens": 785235, "prompt_tps": 2598.7, "gen_tokens": 256, "gen_tps": 103.6, "wall_s": 306, "rc": 0, "error": null}
+{"ctx": 1048576, "cards": "3090", "load_s": 15, "prompt_tokens": 1047292, "prompt_tps": 2284.2, "gen_tokens": 256, "gen_tps": 86.3, "wall_s": 463, "rc": 0, "error": null}
