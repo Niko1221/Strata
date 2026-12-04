@@ -13575,8 +13575,9 @@ MAC_EXPERTS_MARGIN_GB = 10.0                # what stays free on the disk after 
 
 
 def mac_tools_dir() -> Path:
-    """metal/tools: metal_repack.py (many Unsloth shards -> one GGUF for the GPU) and stream_experts.py; both ship in the installer's bundle."""
-    return Path(ROOT, "metal", "tools")
+    """metal/tools: metal_repack.py (many Unsloth shards -> one GGUF for the GPU) and stream_experts.py.  They ship in the installer's bundle (ROOT/metal/tools, where engine_src() is ROOT)
+    and live in engine/metal/tools in a source checkout: engine_src() names both, and it is the folder run()'s app-mode allow-list accepts, so the two cannot disagree."""
+    return Path(engine_src(), "metal", "tools")
 
 
 def mac_ple_shard(files: list) -> Path:

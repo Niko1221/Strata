@@ -73,8 +73,18 @@ class ControlModeTests(unittest.TestCase):
             S.run([sys.executable, str(tool), "--help"], check=False)
         runner.assert_called_once()
 
+    def test_the_folder_mac_repack_runs_its_tools_from_is_the_folder_the_app_allows(self):
+        S = self.S
+        folder = S.mac_tools_dir()
+        self.assertEqual(folder.resolve(), (S.engine_src() / "metal" / "tools").resolve())
+        for tool in ("metal_repack.py", "stream_experts.py"):
+            self.assertTrue((folder / tool).is_file(), folder / tool)       # the file the install runs exists in this layout
+            with mock.patch.object(S.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as runner:
+                S.run([sys.executable, str(folder / tool), "--verify"], check=False)    # and the app's own allow-list takes exactly that path
+                runner.assert_called_once()
+
     def test_the_mac_preparation_tools_in_metal_tools_may_run_and_nothing_else_beside_them(self):
-        # mac_repack() and mac_stream run metal/tools/metal_repack.py and stream_experts.py (mac_tools_dir() = ROOT/metal/tools): the bundled Mac tools, like tools/*.py
+        # mac_repack() and mac_stream run metal/tools/metal_repack.py and stream_experts.py (mac_tools_dir() = engine_src()/metal/tools: ROOT/metal/tools in the bundle, engine/metal/tools in a checkout): the bundled Mac tools, like tools/*.py
         S = self.S
         done = subprocess.CompletedProcess([], 0)
         for tool in ("metal_repack.py", "stream_experts.py"):
