@@ -106,3 +106,19 @@ C: had ~9 GB free at the low point. Removed the expired `%TEMP%` scratch trees
 free went 9.13 GB → 15.69 GB. The NVIDIA driver payload (8.19 GB), the Python
 3.12 site-packages (20.63 GB) and an unrelated project's venv (2.47 GB) were
 left alone.
+
+## 8. Publication receipt (2026-12-05, JST)
+
+- Branch `codex/hakua-basinkv` pushed to `origin/zapabob/Strata`; the 0.11.1
+  release commit is `57cdef247`.
+- Tag `v0.11.1` pushed (`git tag -a v0.11.1`).
+- GitHub release **v0.11.1** published (not a draft) on target branch
+  `codex/hakua-basinkv`:
+  <https://github.com/zapabob/Strata/releases/tag/v0.11.1>
+- Assets uploaded, both in state `uploaded`:
+  `strata-engine-0.11.1-windows-x86_64-cuda-cuda13.tar.gz` (448,492,041 bytes,
+  SHA-256 `ead769b9b5af8c00f20f97fe1800d4d646462ff1827cbc779aabdd4a19f8df94`)
+  and `SHA256SUMS.txt` (122 bytes).
+- No app installer, no offline bundle and no hosted CI assets: this is an engine
+  release, per the user's decision to leave the 0.11.0 app, Control `0.8.0` and
+  profiles in place.
