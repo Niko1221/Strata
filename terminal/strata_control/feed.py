@@ -373,6 +373,8 @@ def _shape_engine_package(item: dict, skipped: list | None = None) -> EnginePack
 
 
 def _control_package(item: dict, version: str, skipped: list | None = None) -> ControlPackage | None:
+    if not isinstance(item, dict):
+        raise FeedError("a Control entry in the feed is not an object")
     where = "control entry"
     platform = _need(item, "platform", str, where)
     if platform not in PLATFORMS:
@@ -594,7 +596,12 @@ def parse(payload: bytes, *, source: str, key_id: str) -> Feed:
             raise FeedError("the feed's control member is not an object")
         cver = _need(raw_control, "version", str, "control entry")
         version_key(cver)
-        control = [c for c in (_control_package(item, cver, skipped) for item in (raw_control.get("packages") or [])) if c is not None]
+        packages = raw_control.get("packages")
+        if packages is None:
+            packages = []
+        if not isinstance(packages, list):
+            raise FeedError("the feed's control packages member is not a list")
+        control = [c for c in (_control_package(item, cver, skipped) for item in packages) if c is not None]
     engine = []
     raw_engine = data.get("engine")
     if raw_engine is not None:
