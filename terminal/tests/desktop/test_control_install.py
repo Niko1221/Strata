@@ -360,6 +360,48 @@ class InstallerServerTests(unittest.TestCase):
         # not a download once setup prepares the files
         self.assertNotIn("download", self.mcp.combined_progress({"step": "6/7: preparing the model for Strata", "download": {"x": 1}}, job))
 
+    def test_qwen4_counts_its_ple_table_as_a_part_of_its_own(self):
+        """Qwen4-35B-A3B Compact with the Q8_0 PLE table: the app showed "100% · 11.5 / 11.5 GB" for half an hour while the 21.8 GB PLE table
+        was still downloading, because the table's file was left out of the parts (and the Q4 one was expected).  Both files are counted now."""
+        from strata_control import qwen4_family
+        S = self.mcp.Strata(self.root, ROOT).setup_module()
+        models = self.root / "Strata-data" / "models"
+        folder = models / qwen4_family.FAMILY
+        folder.mkdir(parents=True)
+        # which PLE table: the one asked for, else the one in the folder (whole or still a .part), else the default
+        self.assertEqual(self.mcp.qwen4_ple_in(folder), qwen4_family.DEFAULT_PLE)
+        self.assertEqual(self.mcp.qwen4_ple_in(folder, "q8"), "Q8")
+        q8 = folder / qwen4_family.PLE_FILES["Q8"]
+        Path(str(q8) + ".part").write_bytes(b"x" * 1000)
+        self.assertEqual(self.mcp.qwen4_ple_in(folder), "Q8", "a Q8_0 table being downloaded is still a .part")
+        Path(str(q8) + ".part").unlink()
+        # setup's memory-plan line names the table its fit rule picked
+        said = self.mcp.QWEN4_PLE_LINE_RE.search("  Memory plan for this PC: video memory first, the rest in RAM; the PLE table is Q8 (Q8_0: the RAM holds it)")
+        self.assertEqual(said.group(1), "Q8")
+
+        files = self.mcp.expected_files(S, qwen4_family.FAMILY, "Compact", models, False, ple="Q8")
+        self.assertEqual([(Path(f["path"]).name, f["role"]) for f in files],
+                         [(qwen4_family.build_file("Compact"), "model"), (qwen4_family.PLE_FILES["Q8"], "ple")])
+        build, ple = (Path(f["path"]) for f in files)
+        job = {"folder": str(folder), "total_gb": 33.3, "files": files}
+        step5 = {"step": "5/7: downloading Qwen Qwen4-35B-A3B Compact"}
+        # the build whole, the PLE table half way: two parts, and the bar is not at its end
+        build.write_bytes(b"x" * 1000)
+        Path(str(ple) + ".part").write_bytes(b"x" * 1000)
+        prog = self.mcp.combined_progress(dict(step5, download={"file": ple.name, "done_gb": 10.9, "total_gb": 21.8, "percent": 50}), job)
+        self.assertEqual([(p["kind"], p["name"], p["state"]) for p in prog["parts"]],
+                         [("model", "Model files", "done"), ("ple", "PLE table", "downloading")])
+        table = prog["parts"][1]
+        self.assertAlmostEqual(table["total_gb"], qwen4_family.size_of(ple.name) / 1e9, places=2)
+        self.assertLess(prog["download"]["percent"], 99)
+        self.assertGreater(prog["download"]["total_gb"], table["total_gb"], "the whole download: the build and its PLE table")
+        # both whole: done
+        Path(str(ple) + ".part").unlink()
+        ple.write_bytes(b"x" * 1000)
+        prog = self.mcp.combined_progress(dict(step5), job)
+        self.assertTrue(all(p["state"] == "done" for p in prog["parts"]))
+        self.assertEqual(prog["download"]["percent"], 100)
+
     def test_a_pack_with_many_files_reports_the_whole_pack(self):
         S = self.mcp.Strata(self.root, ROOT).setup_module()
         files = self.mcp.expected_files(S, "nvfp4", "NVFP4", self.root / "models", False)

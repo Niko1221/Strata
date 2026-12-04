@@ -1886,10 +1886,11 @@ class Runner:
                 return
             yield ln
 
-    def progress_job(self) -> dict:
+    def progress_job(self, ple: str | None = None) -> dict:
         """What the download figure is counted over: the folder setup writes the model into (the data folder it is GIVEN, which may be the
         person's --data-dir and not the default one) and every file of the install with the catalog's total, so a model in several shards
-        shows 'of 66.4 GB' from the start and not the size of the file being fetched."""
+        shows 'of 66.4 GB' from the start and not the size of the file being fetched.  `ple`: Qwen4's PLE table as setup picked it (its
+        memory-plan line); else the person's --ple, else what the folder holds."""
         s, cat = self.s, self.catalog
         data = Path(s.data_dir) if s.data_dir else (self.existing_data_dir() or cat.data_dir())
         models_dir = data / "models"
@@ -1898,7 +1899,8 @@ class Runner:
         try:
             setup_module = cat.strata.setup_module()
             if setup_module is not None and not s.model_path:
-                job["files"] = cat.mcp.expected_files(setup_module, str(s.family), str(s.model), models_dir, self.vision_word() != "no")
+                job["files"] = cat.mcp.expected_files(setup_module, str(s.family), str(s.model), models_dir, self.vision_word() != "no",
+                                                      ple=ple or getattr(s, "ple", None))
                 first = next((f for f in job["files"] if f.get("role") == "model"), None)
                 if first:                                    # the folder setup names it (Q2_0), not the lower-case run-config tag (q2_0)
                     job["folder"] = str(Path(first["path"]).parent)
@@ -2005,6 +2007,10 @@ class Runner:
                 continue
             lines.append(line)
             lines[:] = lines[-1500:]
+            ple_line = getattr(cat.mcp, "QWEN4_PLE_LINE_RE", None)
+            ple_said = ple_line.search(line) if ple_line else None
+            if ple_said and ple_said.group(1) != job.get("ple"):     # setup's fit rule picked the PLE table (Q8_0 when the RAM holds it): count that file
+                job = dict(self.progress_job(ple_said.group(1)), ple=ple_said.group(1))
             prog = cat.mcp.install_progress(lines)
             prog = cat.mcp.combined_progress(prog, job)
             dl, phase, label = prog.get("download"), prog.get("phase"), prog.get("label")
