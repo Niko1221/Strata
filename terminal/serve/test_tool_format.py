@@ -144,14 +144,14 @@ class UnknownPreTokenizerAtStart(unittest.TestCase):
         import io
         from serve import server
         with tempfile.TemporaryDirectory() as d:
-            t = self.pack(Path(d), "qwen4")
+            t = self.pack(Path(d), "qwen5")
             err = io.StringIO()
             with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
                 server.main(["--engine", "mock", "--tokenizer", str(t), "--port", "0"])
             self.assertEqual(cm.exception.code, 2)
-            self.assertIn("'qwen4'", err.getvalue())
+            self.assertIn("'qwen5'", err.getvalue())
             self.assertIn("so it isn't loaded", err.getvalue())
-            self.assertIn("Strata doesn't have yet ('qwen4')", err.getvalue())
+            self.assertIn("Strata doesn't have yet ('qwen5')", err.getvalue())
             self.assertIn("the model's tokenizer (", err.getvalue())
             self.assertNotIn("Traceback", err.getvalue())
 
