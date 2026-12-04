@@ -3,7 +3,9 @@
 
 #include "q4_glue.hpp"
 #include "q4_mixers.hpp"
+#include "q4_hc.hpp"
 #include "q4_moe.hpp"
+#include "q4_router.hpp"
 #include "ling32_kernels.hpp"
 #include "strata/kernels/ngram.hpp"
 
@@ -54,7 +56,8 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
 }  // namespace
 
 struct Q4Engine::Impl {
-    cudaStream_t s = nullptr;
+    cudaStream_t s = nullptr, s2 = nullptr;   // s2: the shared expert runs beside the router and the routed experts
+    cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
     std::unique_ptr<Mixers> mix;
     strata::kernels::PleTable* ple = nullptr;
     PleHash hash;
@@ -75,6 +78,7 @@ struct Q4Engine::Impl {
     std::vector<int> spec_ids;
     float *rot = nullptr, *trot = nullptr, *shr = nullptr, *ple_embr = nullptr;   // FWHT-128 domain copies (all dense S_K weights live in that domain)
     MoeScratch moe;
+    unsigned int* rctr = nullptr;   // the fused router's ticket counter
     bool graphs = true, graph_ready = false, gdn_pos_dirty = false, has_ple = false;
     std::vector<cudaGraphExec_t> gexec;   // decode graphs: one per segment between two eager points
     std::vector<float> ple_host;
@@ -96,6 +100,9 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     I.V = c.V;
     I.ple = ple;
     if (!cu_ok(cudaStreamCreateWithFlags(&I.s, cudaStreamNonBlocking), "stream", err)) return false;
+    if (!cu_ok(cudaStreamCreateWithFlags(&I.s2, cudaStreamNonBlocking), "stream 2", err) || !cu_ok(cudaEventCreateWithFlags(&I.ev_fork, cudaEventDisableTiming), "event", err) ||
+        !cu_ok(cudaEventCreateWithFlags(&I.ev_join, cudaEventDisableTiming), "event", err))
+        return false;
     const size_t M = opt.max_tokens, D = c.D, HD = c.hcD();
     bool ok = dalloc(&I.d_ids, M, "ids", err) && dalloc(&I.h, M * HD, "h", err) && dalloc(&I.hn, M * HD, "hn", err) && dalloc(&I.u, M * HD, "u", err) &&
               dalloc(&I.x, M * D, "x", err) && dalloc(&I.y, M * D, "y", err) && dalloc(&I.t, M * c.hc_rank, "t", err) && dalloc(&I.raw, M * c.hc, "raw", err) &&
@@ -124,6 +131,8 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     if (!gpu::moe_init(opt.device)) { err = "moe_init failed"; return false; }
     if (!dalloc(&I.moe.ctr, 32, "moe ctr", err)) return false;
     cudaMemset(I.moe.ctr, 0, 32 * sizeof(int));
+    if (!dalloc(&I.rctr, 8, "router ctr", err)) return false;
+    cudaMemset(I.rctr, 0, 8 * sizeof(unsigned int));
     if (!gpu::grouped_alloc(I.moe.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed"; return false; }
     I.mix = make_mixers();
     if (!I.mix || !I.mix->init(model, opt, err)) {
@@ -143,6 +152,7 @@ void Q4Engine::destroy() {
     if (I.mix) { I.mix->destroy(); I.mix.reset(); }
     gpu::grouped_free(I.moe.gw);
     if (I.moe.ctr) { cudaFree(I.moe.ctr); I.moe.ctr = nullptr; }
+    if (I.rctr) { cudaFree(I.rctr); I.rctr = nullptr; }
     float** fp[] = {&I.h, &I.hn, &I.u, &I.x, &I.y, &I.t, &I.raw, &I.xr, &I.rlog, &I.rw, &I.sh_a, &I.sh_y, &I.sg, &I.gu, &I.act, &I.ye, &I.ple_emb, &I.ple_key, &I.ple_kn, &I.ple_qn, &I.ple_val,
                     &I.ple_gv, &I.ple_gvn, &I.ple_hist, &I.ple_tmp, &I.lg, &I.xlast, &I.rot, &I.trot, &I.shr, &I.ple_embr, &I.ple_snap};
     for (float** p : fp) if (*p) { cudaFree(*p); *p = nullptr; }
@@ -151,6 +161,9 @@ void Q4Engine::destroy() {
     I.spec_open = false;
     if (I.ridx) { cudaFree(I.ridx); I.ridx = nullptr; }
     if (I.s) { cudaStreamDestroy(I.s); I.s = nullptr; }
+    if (I.s2) { cudaStreamDestroy(I.s2); I.s2 = nullptr; }
+    if (I.ev_fork) { cudaEventDestroy(I.ev_fork); I.ev_fork = nullptr; }
+    if (I.ev_join) { cudaEventDestroy(I.ev_join); I.ev_join = nullptr; }
     m_ = nullptr;
 }
 
@@ -221,30 +234,47 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         gpu::hc_repeat(I.xr, N, c.hc, D, I.h, st);
     };
     // hyper-connection read: h -> x (the mixed input of the sub-layer) and raw (the inject weights); optionally xr = fwht128(x)
+    static const bool no_fuse = std::getenv("STRATA_Q4_NOFUSE") != nullptr;
     auto f_hc_read = [&](const HcWeights& hw, bool want_xr, cudaStream_t st) {
-        gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, st);
-        L::fwht128(I.hn, I.rot, N, HD, st);
-        gemv_dense(hw.down, I.rot, N, I.t, c.hc_rank, st);
-        gpu::hc_down_act(I.t, N, c.hc_rank, c.hc, st);
-        L::fwht128(I.t, I.trot, N, c.hc_rank, st);
-        gemv_dense(hw.up, I.trot, N, I.u, HD, st);
-        gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, st);
-        if (hw.inject.p) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
+        if (!no_fuse && hw.down.qp && hw.up.qp && (!hw.inject.p || hw.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N)) {
+            gpu::hc_read_fused(I.h, hw.norm, hw.down.qp, hw.down.ep, hw.up.qp, hw.up.ep, hw.inject.p ? hw.inject.qp : nullptr, hw.inject.p ? hw.inject.ep : nullptr, c.hc, D, c.hc_rank, c.eps, N, I.hn,
+                               I.rot, I.t, I.raw, I.x, st);
+        } else {
+            gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, st);
+            L::fwht128(I.hn, I.rot, N, HD, st);
+            gemv_dense(hw.down, I.rot, N, I.t, c.hc_rank, st);
+            gpu::hc_down_act(I.t, N, c.hc_rank, c.hc, st);
+            L::fwht128(I.t, I.trot, N, c.hc_rank, st);
+            gemv_dense(hw.up, I.trot, N, I.u, HD, st);
+            gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, st);
+            if (hw.inject.p) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
+        }
         if (want_xr) L::fwht128(I.x, I.xr, N, D, st);
     };
     auto f_inject = [&](cudaStream_t st) { gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, st); };
     auto f_moe = [&](int il, cudaStream_t st) {
         const MoeLayer& e = m_->layers[il].moe;
-        L::gemv_f32(e.gate, c.n_exp, D, I.x, N, I.rlog, st);
-        gpu::route_topk(I.rlog, N, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, st);
         L::fwht128(I.x, I.xr, N, D, st);   // x in the FWHT-128 domain: the shared expert's dense weights and the routed experts read it
-        L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, st);
-        L::fwht128(I.sh_a, I.shr, N, c.I_shared, st);
-        gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, st);
-        L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, st);   // BF16 tensors are plain (unrotated x)
+        // the shared expert on a second stream (fork / join with events: also inside a captured graph) beside the router and the routed experts
+        const bool two = !opt.profile && I.s2 && !std::getenv("STRATA_Q4_ONE_STREAM");
+        cudaStream_t s2 = two ? I.s2 : st;
+        if (two) { cudaEventRecord(I.ev_fork, st); cudaStreamWaitEvent(s2, I.ev_fork, 0); }
+        L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
+        L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
+        gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
+        const bool fused_router = !std::getenv("STRATA_Q4_NOFUSE") && gpu::router_fused_ok(c.n_exp, D, c.top_k, N);
+        if (!fused_router) L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s2);   // BF16 tensors are plain (unrotated x)
+        if (two) cudaEventRecord(I.ev_join, s2);
+        if (fused_router) {
+            gpu::router_fused(e.gate, I.x, e.sh_gate_w, c.n_exp, D, c.top_k, c.norm_topk, N, I.rlog, I.sg, I.ridx, I.rw, I.rctr, st);   // router + shared-expert gate dot + softmax/top-k in one launch
+        } else {
+            L::gemv_f32(e.gate, c.n_exp, D, I.x, N, I.rlog, st);
+            gpu::route_topk(I.rlog, N, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, st);
+        }
         if (opt.profile) sec("router_shared");
         moe_routed(*m_, I.moe, opt.moe_tc_min_n, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st);
         if (opt.profile) sec("moe_routed");
+        if (two) cudaStreamWaitEvent(st, I.ev_join, 0);
         gpu::moe_merge(I.ye, I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, st);
     };
     auto f_final = [&](cudaStream_t st) {
@@ -303,6 +333,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         bool first = true;   // the first segment starts with the embedding
         auto seg_begin_layer = [&](int il) {};
         (void)seg_begin_layer;
+        // attention layers inside the graph (device-side position, constant-grid kernels) when the mixers support it: the only eager point left is the PLE gather
+        const bool attn_in_graph = I.mix->decode_graph_ok() && !std::getenv("STRATA_Q4_ATTN_EAGER");
+        if (attn_in_graph && !I.mix->set_decode_pos(pos_, s, err)) return false;
         int il = 0;
         bool carry_sub1 = false;   // layer il's attention mixer has just run eagerly: its inject and the mlp half come first in the next segment
         while (il < c.n_layers && ok) {
@@ -315,7 +348,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             std::vector<int> layers_here;
             for (int l = il; l < c.n_layers; ++l) {
                 layers_here.push_back(l);
-                if (m_->layers[l].is_full && !(l == il && carry)) { stop_attn = l; break; }
+                if (!attn_in_graph && m_->layers[l].is_full && !(l == il && carry)) { stop_attn = l; break; }
                 if (l + 1 < c.n_layers && m_->layers[l + 1].ple.present && I.ple) break;   // the next layer needs a PLE gather first
             }
             ok = run_seg([&](cudaStream_t st) -> bool {
@@ -326,8 +359,12 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     const Layer& Ly = m_->layers[l];
                     if (!(k == 0 && carry)) {
                         f_hc_read(Ly.hc_attn, true, st);
-                        if (Ly.is_full) break;   // the segment ends before the attention mixer
-                        if (!I.mix->gdn(l, I.x, I.xr, N, pos_, I.y, st, err)) return false;
+                        if (Ly.is_full) {
+                            if (!attn_in_graph) break;   // the segment ends before the attention mixer
+                            if (!I.mix->attn_decode(l, I.x, I.xr, I.y, st, err)) return false;
+                        } else if (!I.mix->gdn(l, I.x, I.xr, N, pos_, I.y, st, err)) {
+                            return false;
+                        }
                     }
                     f_inject(st);
                     f_hc_read(Ly.hc_mlp, false, st);

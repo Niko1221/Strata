@@ -11560,7 +11560,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     say("All set.")
     say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: {qwen4_family.FAMILY})")
     say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
-    say(f"  Loop:             {'on' if loop_path is not None else 'off'}. {qwen4_family.LOOP_WORDS} Change it with --loop on|off")
+    say(f"  Loop:             {'on' if loop_path is not None else 'off'}. {qwen4_family.LOOP_WORDS}" + ("" if qwen4_family.LOOP_ENGINE_READY else " (Coming soon.)") + " Change it with --loop on|off")
     say(f"  Effort:           {qwen4_family.EFFORT_WORDS[effort]} by default (how much it thinks; a request can ask the other way); change it with --effort off|low|high|xhigh")
     say(f"  Next time:        just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script.name}) - it starts right away")
     if a.no_start:
@@ -11576,6 +11576,9 @@ def qwen4_effort(a) -> str:
 def qwen4_loop_wanted(a) -> bool:
     """Loop (2 steps: the model runs each word twice): `--loop on|off`, off unless asked (qwen4_family.DEFAULT_LOOP).  Its file is fetched only when it is on."""
     word = getattr(a, "loop", None)
+    if word == "on" and not qwen4_family.LOOP_ENGINE_READY:
+        warn(qwen4_family.LOOP_COMING_NOTE)                 # coming: --loop on behaves as off (no key, no flags, no download)
+        return False
     return word == "on" if word in ("on", "off") else bool(qwen4_family.DEFAULT_LOOP)
 
 
@@ -11776,7 +11779,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     say("All set.")
     say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: {qwen4_family.FAMILY})")
     say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
-    say(f"  Loop:             {'on' if loop_path is not None else 'off'}. {qwen4_family.LOOP_WORDS} Change it with --loop on|off")
+    say(f"  Loop:             {'on' if loop_path is not None else 'off'}. {qwen4_family.LOOP_WORDS}" + ("" if qwen4_family.LOOP_ENGINE_READY else " (Coming soon.)") + " Change it with --loop on|off")
     say(f"  Effort:           {qwen4_family.EFFORT_WORDS[effort]} by default (how much it thinks; a request can ask the other way); change it with --effort off|low|high|xhigh")
     say(f"  Next time:        just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script.name}) - it starts right away")
     if a.no_start:
@@ -13405,7 +13408,7 @@ def main() -> int:
     ap.add_argument("--thinking", choices=list(ling32_family.THINKING), metavar="on|off",
                     help="Ling-3.2-Air and Qwen4-35B-A3B only: whether it thinks before it answers (default: off; a request can ask the other way). For Qwen4-35B-A3B on = --effort high, off = --effort off")
     ap.add_argument("--loop", choices=("on", "off"), metavar="on|off",
-                    help="Qwen4-35B-A3B only: " + qwen4_family.LOOP_HELP + " Off unless you ask; its 0.15 GB file is downloaded only when it is on")
+                    help="Qwen4-35B-A3B only: " + qwen4_family.LOOP_HELP.replace("%", "%%") + " Coming soon: the engine support is not in this release yet, so on stays off for now (then: its 0.15 GB file is downloaded only when it is on)")
     ap.add_argument("--effort", choices=list(qwen4_family.EFFORTS), metavar="off|low|high|xhigh",
                     help="Qwen4-35B-A3B only: how much it thinks before it answers (default: " + qwen4_family.DEFAULT_EFFORT + ", the model's own; a request can ask the other way)")
     ap.add_argument("--ple", type=str.lower, choices=[k.lower() for k in qwen4_family.PLE_KINDS], metavar="q4|q8",

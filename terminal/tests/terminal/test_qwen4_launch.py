@@ -161,15 +161,16 @@ class Sidecars(unittest.TestCase):
         self.assertNotIn(F.MTP_MODE_KEY, off)
         self.assertNotIn(F.MTP_CONFIG_KEY, self.d())                                  # nothing said: no sidecar is looked for
 
+    @mock.patch.object(F, "LOOP_ENGINE_READY", True)          # the engine supports Loop: the behaviour of the switch on
     def test_loop_is_off_unless_asked(self):
         self.assertNotIn(F.LOOP_CONFIG_KEY, self.d())
         self.assertEqual(self.d(loop="on")[F.LOOP_CONFIG_KEY], str(self.td / F.LOOP_FILE))
         saved = {**self.base, F.LOOP_CONFIG_KEY: str(self.td / F.LOOP_FILE)}
         self.assertNotIn(F.LOOP_CONFIG_KEY, R.derive_config(saved, S.LaunchSettings(family=FAM, loop="off"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log"))
         self.assertNotIn("--loop", self.d(loop="on")["args"])                         # a key, not an argument: serve makes the flags
-        with_args = {**self.base, "args": [*self.base["args"], "--loop", str(self.td / F.LOOP_FILE), "--loop-steps", "2"], F.LOOP_CONFIG_KEY: str(self.td / F.LOOP_FILE)}
+        with_args = {**self.base, "args": [*self.base["args"], "--loop-adapter", str(self.td / F.LOOP_FILE), "--loop-passes", "2", "--loop-coda", "universal", "--loop-direct-t1"], F.LOOP_CONFIG_KEY: str(self.td / F.LOOP_FILE)}
         off = R.derive_config(with_args, S.LaunchSettings(family=FAM, loop="off"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")      # setup writes the flags into the arguments too: off takes them out
-        for flag in ("--loop", "--loop-steps"):
+        for flag in F.ENGINE_LOOP_FLAGS:
             self.assertNotIn(flag, off["args"])
         self.assertIn("--ctx", off["args"])
 
@@ -213,6 +214,7 @@ class Adopt(unittest.TestCase):
         self.assertEqual(cfg[F.MTP_CONFIG_KEY], str(self.folder / F.MTP_FILE))
         self.assertNotIn(F.LOOP_CONFIG_KEY, cfg)                                       # Loop is off unless asked
 
+    @mock.patch.object(F, "LOOP_ENGINE_READY", True)          # the engine supports Loop: the behaviour of the switch on
     def test_ple_q8_and_loop_on_are_taken_from_the_folder(self):
         cfg, _ = self.plan(ple="q8", loop="on")
         self.assertEqual(value(cfg["args"], F.ENGINE_FILE_FLAGS["ple"]), str(self.folder / F.PLE_FILES["Q8"]))
@@ -303,6 +305,7 @@ class Notices(unittest.TestCase):
         out = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=16, ram_gb=64, vendor="intel", cards=[{"vendor": "intel", "vram_gb": 16}])
         self.assertTrue(any("no Intel engine" in n.text for n in out))
 
+    @mock.patch.object(F, "LOOP_ENGINE_READY", True)          # the engine supports Loop: the behaviour of the switch on
     def test_loop_says_what_it_costs_and_not_for_custom_files(self):
         on = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact", loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=[{"vendor": "nvidia", "arch": 89, "vram_gb": 24}])
         self.assertTrue(any(n.text == F.LOOP_HELP for n in on))                            # "... It has no effect while Effort is Off."
@@ -316,6 +319,7 @@ class GgufBuild(unittest.TestCase):
     """The fourth build, Unsloth's UD-Q4_K_XL GGUF: the same engine, two shards (shard 2 holds the PLE table), its own sidecar and picture reader files, never recommended."""
     G = F.GGUF_FILES
 
+    @mock.patch.object(F, "LOOP_ENGINE_READY", True)          # the engine supports Loop: the behaviour of the switch on
     def test_the_notices_name_the_build_and_ignore_ple(self):
         cards = [{"vendor": "nvidia", "arch": 89, "vram_gb": 24}]
         out = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL", ple="q8", loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
@@ -355,6 +359,7 @@ class GgufBuild(unittest.TestCase):
             self.assertIsNone(cfg2)
             self.assertIn(F.GGUF_TRUNK_VIEW, problems2[0])
 
+    @mock.patch.object(F, "LOOP_ENGINE_READY", True)          # the engine supports Loop: the behaviour of the switch on
     def test_the_plan_counts_the_shards_the_sidecar_and_the_reader(self):
         with tempfile.TemporaryDirectory() as td:
             cat = mock.Mock()
@@ -441,6 +446,7 @@ class ControlHooks(unittest.TestCase):
         self.assertEqual(modelstate.drafting_for_family("dflash2", FAM), None)
         self.assertEqual(modelstate.drafting_for_family("off", FAM), "off")
 
+    @mock.patch.object(F, "LOOP_ENGINE_READY", True)          # the engine supports Loop: the behaviour of the switch on
     def test_the_plan_counts_loop_only_when_it_is_on(self):
         with tempfile.TemporaryDirectory() as td:
             cat = mock.Mock()
@@ -479,6 +485,43 @@ class Unchanged(unittest.TestCase):
         self.assertIn("ling-3.2-air", adopt.FAMILIES)
         self.assertEqual(S.max_parallel("qwen", "nvidia"), 16)
         self.assertEqual(S.max_parallel("ling-3.2-air"), 1)
+
+
+class LoopComing(unittest.TestCase):
+    """Loop (2 steps) is shown as coming until qwen4_family.LOOP_ENGINE_READY is True: `--loop on` behaves as off, with one plain line."""
+
+    def test_the_switch_is_off_in_this_release(self):
+        self.assertFalse(F.LOOP_ENGINE_READY)
+        self.assertEqual(F.loop_word("on"), "off")
+        with mock.patch.object(F, "LOOP_ENGINE_READY", True):
+            self.assertEqual(F.loop_word("on"), "on")
+            self.assertEqual(F.loop_word("off"), "off")
+        self.assertIn("coming", F.LOOP_COMING_NOTE)
+        self.assertIn("coming soon", F.LOOP_COMING_LABEL.lower())
+
+    def test_launch_loop_on_becomes_off_with_one_line(self):
+        ap = argparse.ArgumentParser()
+        C.add_parsers(ap.add_subparsers(dest="cmd"))
+        a = ap.parse_args(["launch", "--family", FAM, "--loop", "on"])
+        s, notes = C.settings_from_args(a)
+        self.assertEqual(s.loop, "off")
+        self.assertEqual(sum(F.LOOP_COMING_NOTE in str(n) for n in notes), 1, notes)
+        with mock.patch.object(F, "LOOP_ENGINE_READY", True):
+            s, notes = C.settings_from_args(a)
+        self.assertEqual(s.loop, "on")
+        self.assertFalse(any(F.LOOP_COMING_NOTE in str(n) for n in notes))
+
+    def test_an_old_configs_loop_key_and_flags_are_stripped_and_nothing_is_downloaded(self):
+        saved = {"exe": "component:strata-q4-lite", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-compact", F.LOOP_CONFIG_KEY: "C:/m/Loop.safetensors",
+                 "args": ["--native", "C:/m/Q.strata", "--loop-adapter", "C:/m/Loop.safetensors", "--loop-passes", "2", "--loop-coda", "universal", "--loop-direct-t1"]}
+        for word in (None, "on"):
+            cfg = R.derive_config(saved, S.LaunchSettings(family=FAM, loop=word), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+            self.assertNotIn(F.LOOP_CONFIG_KEY, cfg)
+            for flag in F.ENGINE_LOOP_FLAGS:
+                self.assertNotIn(flag, cfg["args"])
+        out = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact", loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=[{"vendor": "nvidia", "arch": 89, "vram_gb": 24}])
+        self.assertTrue(any(n.text == F.LOOP_COMING_NOTE for n in out))
+        self.assertFalse(any(n.text == F.LOOP_HELP for n in out))
 
 
 if __name__ == "__main__":

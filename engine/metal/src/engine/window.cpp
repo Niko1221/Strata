@@ -56,6 +56,7 @@ namespace strata::gpu { void* host_view(const void* device_pointer); }
 #include <set>
 #include <string>
 #include <sys/mman.h>
+#include <fcntl.h>
 #include <sys/sysctl.h>
 #include <mach/mach.h>
 #include <thread>
@@ -451,6 +452,14 @@ private:
     bool bigs_ok_ = false;
     std::vector<mtl::Buffer> gstBig_, hbBig_, kqBig_, vqBig_, kscBig_, vscBig_, tailBig_, deadBig_, pooledBig_;
     mtl::Buffer pleBig_, rinfo_;
+    // Qwen4-35B-A3B .strata (GGUF key qwen4exp.strata_experts): the dense half is in the GGUF (tools: strata_to_gguf.py), the routed experts are read
+    // from the owner's file by q4m_moe.metal (per-expert S_K codes 1..8, FWHT-128 convention); sx_on_ replaces the window's expert dispatches
+    bool sx_on_ = false;
+    int lsx_ = -1;
+    mtl::Buffer sx4_, sxd_, sxr_, sgu_;
+    void* sx_map_ = nullptr;
+    size_t sx_len_ = 0;
+    bool sx_open(const std::string& path, std::string& err);
     size_t st_gst_ = 0, st_hist_ = 0, st_kq_ = 0, st_sc_ = 0, st_tail_ = 0, st_dead_ = 0, st_pooled_ = 0, st_ple_ = 0;   // bytes between sets
     // --vision: the slots' own M-RoPE tables side by side (set idx at idx * st_mrope_), so a batch row rotates by its own
     // slot's table (rinfo_ row word 3: its offset in ints); allocated with the slots, only when the table is set
@@ -711,6 +720,63 @@ long repack_pid_running(const std::string& model_file) {
 }
 }  // namespace
 
+static constexpr int NEXP_SX = 256;   // routed experts per layer of Qwen4-35B-A3B
+// The routed experts of a Qwen4 .strata file: the header's section table (no zstd: the manifest is not needed), the expert directory
+// (Section 3, 32-byte entries, [layer * n_expert + expert]) as the descriptor table of q4m_moe.metal, Section 4 mapped and wrapped.
+bool Window::sx_open(const std::string& path, std::string& err) {
+    struct SxDescH { uint64_t off; int32_t gu, dn, dn_off, body; };
+    std::FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) { err = "metal window: cannot open the .strata experts file " + path; return false; }
+    uint8_t hdr[4096];
+    const size_t got = std::fread(hdr, 1, sizeof hdr, fp);
+    if (got != sizeof hdr || std::memcmp(hdr, "STRATA\0\1", 8) != 0) { std::fclose(fp); err = "metal window: " + path + " is not a .strata v1 file"; return false; }
+    uint16_t nsec = 0;
+    std::memcpy(&nsec, hdr + 14, 2);
+    uint64_t probe = 0;
+    std::memcpy(&probe, hdr + 0x10, 8);
+    const size_t toff = probe < 4096 ? 0x20 : 0x10;
+    if (nsec < 5 || nsec > 8) { std::fclose(fp); err = "metal window: unexpected section count in " + path; return false; }
+    uint64_t fo[8] = {}, bl[8] = {};
+    for (int i = 0; i < nsec; ++i) {
+        std::memcpy(&fo[i], hdr + toff + 64 * i, 8);
+        std::memcpy(&bl[i], hdr + toff + 64 * i + 8, 8);
+    }
+    const size_t n_ent = (size_t) (bl[3] / 32), want = (size_t) G_NL * (size_t) NEXP_SX;
+    if (n_ent != want) { std::fclose(fp); err = "metal window: the expert directory has " + std::to_string(n_ent) + " entries, expected " + std::to_string(want); return false; }
+    std::vector<uint8_t> dir((size_t) bl[3]);
+    if (std::fseek(fp, (long) fo[3], SEEK_SET) != 0 || std::fread(dir.data(), 1, dir.size(), fp) != dir.size()) { std::fclose(fp); err = "metal window: cannot read the expert directory"; return false; }
+    std::fclose(fp);
+    std::vector<SxDescH> d(n_ent);
+    for (size_t i = 0; i < n_ent; ++i) {
+        const uint8_t* e = dir.data() + 32 * i;
+        uint64_t off; uint32_t bb, dno;
+        std::memcpy(&off, e + 8, 8);
+        std::memcpy(&bb, e + 16, 4);
+        std::memcpy(&dno, e + 20, 4);
+        d[i] = {off, (int32_t) e[2], (int32_t) e[3], (int32_t) dno, (int32_t) bb};
+        const uint16_t eid = (uint16_t) (e[0] | (e[1] << 8));
+        if (eid != (uint16_t) (i % NEXP_SX)) { err = "metal window: the expert directory is not in layer * 256 + expert order"; return false; }
+    }
+    if (fo[4] % 16384 || bl[4] % 16384) { err = "metal window: Section 4 of " + path + " is not 16 KiB aligned"; return false; }
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) { err = "metal window: cannot open " + path; return false; }
+    sx_map_ = ::mmap(nullptr, (size_t) bl[4], PROT_READ, MAP_PRIVATE, fd, (off_t) fo[4]);
+    ::close(fd);
+    if (sx_map_ == MAP_FAILED) { sx_map_ = nullptr; err = "metal window: mmap of the experts of " + path + " failed"; return false; }
+    sx_len_ = (size_t) bl[4];
+    {   // read every page once so that no first token waits for the disk
+        volatile uint8_t sink = 0;
+        for (size_t o = 0; o < sx_len_; o += 16384) sink = sink + ((const uint8_t*) sx_map_)[o];
+        (void) sink;
+    }
+    sx4_ = cx_->wrap(sx_map_, sx_len_, (size_t) 8 << 20);
+    if (sx4_.handle == nullptr) { err = "metal window: cannot wrap the experts of " + path + " as a Metal buffer"; return false; }
+    sxd_ = cx_->alloc(n_ent * sizeof(SxDescH));
+    std::memcpy(sxd_.ptr, d.data(), n_ent * sizeof(SxDescH));
+    std::fprintf(stderr, "strata metal: Qwen4 .strata experts from %s (%.2f GiB, %zu experts)\n", path.c_str(), sx_len_ / 1073741824.0, n_ent);
+    return true;
+}
+
 bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionState& ss, const std::string& shard1,
                   int max_t, int64_t max_cells, std::string& err) {
     ss_ = &ss;
@@ -735,6 +801,10 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     }
     if (!f_.open(shard1, err)) return false;
     cx_ = std::make_unique<mtl::Context>();
+    if (const auto it = f_.meta_str.find("qwen4exp.strata_experts"); it != f_.meta_str.end()) {
+        sx_on_ = true;
+        if (!sx_open(it->second, err)) return false;
+    }
     stream_ = ExpertStream::wanted(f_, *cx_);
     g_f16_auto = f16_auto_for(f_.path, stream_);   // STRATA_METAL_F16 unset: a resident IQ3_S / Q2_0 pack takes the fp16 decode windows
     if (stream_) {
@@ -795,6 +865,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         lqsa_ = cc(lib_qsa());
         lsmp_ = cc(lib_sample());
         lple_ = cc(lib_ple(engine_msl_dir()));
+        if (sx_on_) lsx_ = cx_->compile({"sk_codes.metal", "q4m_moe.metal"}, "");
     }
 
     const int MAXC = (int) std::max<int64_t>(4096, (max_cells + 64) / 4 * 4 + 64), MB = MAXC / 4 + 2;
@@ -816,6 +887,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     zL_ = A(4 * (size_t) G_NGDN * MAXT * G_ZV); ydump_ = A(4 * MAXT * G_ZV);
     keyn_ = A(4 * MAXT * G_HCD); qn_ = A(4 * MAXT * G_HCD); gated_ = A(4 * MAXT * G_HCD); normW_ = A(4 * MAXT * G_HCD);
     mrope_ = A(12 * (size_t) (MAXC + 16));
+    if (sx_on_) { sxr_ = A(4 * (size_t) MAXT * N); sgu_ = A(4 * (size_t) MAXT * TOPK * 2 * NFF); }
     bigs_ok_ = g_slot_cap > 0;
     const size_t NSET = 1 + (size_t) std::max(0, g_slot_cap);
     auto R256 = [](size_t b) { return (b + 255) / 256 * 256; };
@@ -1308,7 +1380,68 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
     gemv(ds, T(b + "ffn_up_shexp.weight"), XF_, ush_, NFF, ntok);
     nb_ = true;
     gemv(ds, T(b + "ffn_gate_inp_shexp.weight"), XF_, sg_, 1, ntok);
-    {
+    if (sx_on_) {
+        // Qwen4 .strata routed experts: the router (moe_route: ids_ / wts_), the shared expert as in the GGUF path, then q4m_moe.metal
+        MoeArgs a{};
+        a.n_embd = N;
+        a.n_ff = NFF;
+        a.n_tok = ntok;
+        a.topk = TOPK;
+        a.n_expert = nexp_;
+        mtl::Dispatch r;
+        r.p = P(lib_, "moe_route", {}, "moe_route");
+        r.args = {mtl::Arg::B(logits_), mtl::Arg::B(ids_), mtl::Arg::B(wts_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
+        r.tg[0] = 512;
+        push(ds, r);
+        {
+            GlueArgs ga{NFF, MAXT, N, TOPK};
+            mtl::Dispatch d;
+            d.p = P(lib_, "swiglu_prep", x16c(), x16k("swiglu_prep"));
+            d.args = {mtl::Arg::B(gsh_), mtl::Arg::B(ush_), mtl::Arg::B(XH_.b), mtl::Arg::V(ga)};
+            d.grid[0] = NFF / 16;
+            d.grid[1] = ntok;
+            d.tg[0] = 16;
+            push(ds, d);
+        }
+        gemv(ds, T(b + "ffn_down_shexp.weight"), XH_, ysh_, N, ntok);
+        struct SxArgs { int32_t layer_base, topk, n_embd, n_ff, n_tok; } sa{l * nexp_, TOPK, N, NFF, ntok};
+        const int P_ = ntok * TOPK;
+        mtl::Dispatch fw;
+        const int nn = N;
+        fw.p = P(lsx_, "q4m_fwht128", {}, "q4m_fwht128");
+        fw.args = {mtl::Arg::B(XF_.b), mtl::Arg::B(sxr_), mtl::Arg::V(nn)};   // plane 0 of the prepared activation: the raw float x, row t at t * N
+        fw.grid[0] = (N / 128 + 3) / 4;
+        fw.grid[1] = ntok;
+        fw.tg[0] = 128;
+        push(ds, fw);
+        mtl::Dispatch gu;
+        gu.p = P(lsx_, "q4m_moe_gu", {}, "q4m_moe_gu");
+        gu.args = {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(ids_), mtl::Arg::B(sxr_), mtl::Arg::B(sgu_), mtl::Arg::V(sa)};
+        gu.grid[0] = (2 * NFF + 3) / 4;
+        gu.grid[1] = P_;
+        gu.tg[0] = 128;
+        push(ds, gu);
+        mtl::Dispatch ac;
+        ac.p = P(lsx_, "q4m_moe_act", {}, "q4m_moe_act");
+        ac.args = {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(ids_), mtl::Arg::B(sgu_), mtl::Arg::B(h_), mtl::Arg::V(sa)};
+        ac.grid[0] = P_;
+        ac.tg[0] = 32 * (NFF / 128);
+        push(ds, ac);
+        mtl::Dispatch dn;
+        dn.p = P(lsx_, "q4m_moe_dn", {}, "q4m_moe_dn");
+        dn.args = {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(ids_), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::V(sa)};
+        dn.grid[0] = (N + 3) / 4;
+        dn.grid[1] = P_;
+        dn.tg[0] = 128;
+        push(ds, dn);
+        mtl::Dispatch cb;
+        cb.p = P(lsx_, "q4m_combine", {}, "q4m_combine");
+        cb.args = {mtl::Arg::B(ye_), mtl::Arg::B(wts_), mtl::Arg::B(ysh_), mtl::Arg::B(sg_), mtl::Arg::B(bo_), mtl::Arg::V(sa)};
+        cb.grid[0] = (ntok * N + 255) / 256;
+        cb.tg[0] = 256;
+        push(ds, cb);
+    }
+    if (!sx_on_) {
         MoeArgs a{};
         const gguf::Tensor &tg_ = T(b + "ffn_gate_exps.weight"), &tu = T(b + "ffn_up_exps.weight"),
                            &td = T(b + "ffn_down_exps.weight");
@@ -1412,7 +1545,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         dd.ind_off = P_IDN * 4;
         push(ds, dd);
     }
-    {
+    if (!sx_on_) {
         GlueArgs a{N, (uint32_t) ntok, N, TOPK};
         mtl::Dispatch d;
         d.p = P(lib_, k_comb(), {}, k_comb());

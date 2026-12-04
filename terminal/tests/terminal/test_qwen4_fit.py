@@ -196,7 +196,18 @@ class EngineFlags(unittest.TestCase):
     def test_engine_args_come_from_the_one_table(self):
         args = F.engine_args("/m/Q.strata", ple="/m/P.gguf", vision="/m/V.strata", ctx=65536)
         self.assertEqual(args, [F.ENGINE_FILE_FLAGS["model"], "/m/Q.strata", F.ENGINE_FILE_FLAGS["ple"], "/m/P.gguf", F.ENGINE_FILE_FLAGS["vision"], "/m/V.strata", "--ctx", "65536"])
-        self.assertEqual(F.engine_args("/m/Q.strata", loop="/m/L.safetensors")[2:], [F.ENGINE_FILE_FLAGS["loop"], "/m/L.safetensors", F.ENGINE_LOOP_STEPS_FLAG, str(F.LOOP_STEPS)])
+        self.assertEqual(F.engine_args("/m/Q.strata", loop="/m/L.safetensors")[2:], ["--loop-adapter", "/m/L.safetensors", "--loop-passes", "2", "--loop-coda", "universal", "--loop-direct-t1"])
+        self.assertEqual(F.engine_args("/m/Qwen4-35B-A3B-Compact.strata", loop="/m/L.safetensors")[2:][4:6], ["--loop-coda", "compact"])
+        self.assertEqual(F.engine_args("/m/Q.strata"), [F.ENGINE_FILE_FLAGS["model"], "/m/Q.strata"])        # Loop off: nothing
+
+    def test_the_loop_coda_rule(self):
+        self.assertEqual([F.loop_coda(b) for b in ("Compact", "Balanced", "Ultra", "UD-Q4_K_XL", None)], ["compact", "universal", "universal", "universal", "universal"])
+        self.assertEqual(F.loop_engine_args(None), [])
+        self.assertEqual(F.loop_engine_args("/m/L", "Ultra"), ["--loop-adapter", "/m/L", "--loop-passes", "2", "--loop-coda", "universal", "--loop-direct-t1"])
+        self.assertEqual(F.ENGINE_LOOP_FLAGS, ("--loop-adapter", "--loop-passes", "--loop-coda", "--loop-direct-t1"))
+        g = F.gguf_engine_args("/t/trunk", "/t/s2", loop="/m/L")
+        self.assertEqual(g[g.index("--loop-coda") + 1], "universal")
+        self.assertIn("--loop-direct-t1", g)
 
     def test_the_sidecar_flags_follow_the_mode(self):
         self.assertEqual(F.mtp_engine_args("/m/M.strata", "off"), [])

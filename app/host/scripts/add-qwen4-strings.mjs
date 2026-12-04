@@ -29,6 +29,8 @@ const add = {
     q420: 'Auto: the engine loads the MTP draft layer only where it speeds answers up on this PC (it checks when it starts). On forces it, Off never loads it. The file is 0.4 GB.',
     q421: 'Ultra',
     q422: 'Unsloth’s GGUF build, supported by the community. Setup prepares it for the engine, which takes a few minutes.',
+    q423: 'Loop (2 steps) - coming soon',
+    q424: 'Coming soon: Loop (2 steps) needs engine support that is not in this release yet. It stays off for now.',
   },
   de: {
     q401: 'Speicherplan: Das ganze Modell passt in den Grafikspeicher; die PLE-Tabelle ({0}) liegt im RAM.',
@@ -53,6 +55,8 @@ const add = {
     q420: 'Auto: Die Engine lädt die MTP-Entwurfsebene nur dort, wo sie auf diesem PC Antworten beschleunigt (sie prüft das beim Start). Ein erzwingt sie, Aus lädt sie nie. Die Datei ist 0,4 GB groß.',
     q421: 'Ultra',
     q422: 'Unsloths GGUF-Variante, von der Community unterstützt. Das Setup bereitet sie für die Engine vor, das dauert einige Minuten.',
+    q423: 'Loop (2 Schritte) - bald verfügbar',
+    q424: 'Bald verfügbar: Loop (2 Schritte) braucht Engine-Unterstützung, die in dieser Version noch nicht enthalten ist. Es bleibt vorerst aus.',
   },
   es: {
     q401: 'Plan de memoria: todo el modelo cabe en la memoria de vídeo; la tabla PLE ({0}) se guarda en la RAM.',
@@ -77,6 +81,8 @@ const add = {
     q420: 'Auto: el motor carga la capa de borrador MTP solo donde acelera las respuestas en este PC (lo comprueba al iniciar). Activado la fuerza, Desactivado nunca la carga. El archivo ocupa 0,4 GB.',
     q421: 'Ultra',
     q422: 'La versión GGUF de Unsloth, con soporte de la comunidad. La instalación la prepara para el motor, lo que tarda unos minutos.',
+    q423: 'Loop (2 pasos) - próximamente',
+    q424: 'Próximamente: Loop (2 pasos) necesita compatibilidad del motor que aún no está en esta versión. Por ahora sigue desactivado.',
   },
   fr: {
     q401: 'Plan mémoire : tout le modèle tient dans la mémoire vidéo ; la table PLE ({0}) reste en RAM.',
@@ -101,6 +107,8 @@ const add = {
     q420: 'Auto : le moteur charge la couche brouillon MTP seulement là où elle accélère les réponses sur ce PC (il le vérifie au démarrage). Activé la force, Désactivé ne la charge jamais. Le fichier fait 0,4 Go.',
     q421: 'Ultra',
     q422: 'La version GGUF d’Unsloth, prise en charge par la communauté. L’installation la prépare pour le moteur, ce qui prend quelques minutes.',
+    q423: 'Loop (2 étapes) - bientôt disponible',
+    q424: 'Bientôt disponible : Loop (2 étapes) a besoin d’une prise en charge du moteur qui n’est pas encore dans cette version. Il reste désactivé pour l’instant.',
   },
   pt: {
     q401: 'Plano de memória: o modelo inteiro cabe na memória de vídeo; a tabela PLE ({0}) fica na RAM.',
@@ -125,6 +133,8 @@ const add = {
     q420: 'Auto: o motor carrega a camada de rascunho MTP só onde ela acelera as respostas neste PC (ele verifica ao iniciar). Ligado a força, Desligado nunca a carrega. O arquivo tem 0,4 GB.',
     q421: 'Ultra',
     q422: 'A versão GGUF da Unsloth, com suporte da comunidade. A configuração a prepara para o motor, o que leva alguns minutos.',
+    q423: 'Loop (2 passos) - em breve',
+    q424: 'Em breve: o Loop (2 passos) precisa de suporte do motor que ainda não está nesta versão. Por enquanto fica desligado.',
   },
   ru: {
     q401: 'План памяти: вся модель помещается в видеопамять; таблица PLE ({0}) хранится в ОЗУ.',
@@ -149,6 +159,8 @@ const add = {
     q420: 'Авто: движок загружает черновой слой MTP только там, где он ускоряет ответы на этом ПК (проверяет при запуске). Вкл. включает его всегда, Выкл. никогда не загружает. Файл занимает 0,4 ГБ.',
     q421: 'Ultra',
     q422: 'Версия GGUF от Unsloth, поддерживается сообществом. Установка подготавливает её для движка, это занимает несколько минут.',
+    q423: 'Loop (2 шага) - скоро',
+    q424: 'Скоро: для Loop (2 шага) нужна поддержка в движке, которой пока нет в этой версии. Пока он остаётся выключенным.',
   },
   zh: {
     q401: '内存方案：整个模型放得进显存；PLE 表（{0}）保存在内存中。',
@@ -173,6 +185,8 @@ const add = {
     q420: '自动：只有在这台电脑上能加快回答时，引擎才加载 MTP 草稿层（启动时检查）。开启则强制加载，关闭则从不加载。文件大小为 0.4 GB。',
     q421: 'Ultra',
     q422: 'Unsloth 的 GGUF 版本，由社区支持。安装程序会为引擎准备它，需要几分钟。',
+    q423: 'Loop（2 步）- 即将推出',
+    q424: '即将推出：Loop（2 步）需要引擎支持，当前版本尚未包含。暂时保持关闭。',
   },
   ja: {
     q401: 'メモリ計画：モデル全体がビデオメモリに収まり、PLE テーブル（{0}）は RAM に置かれます。',
@@ -197,6 +211,8 @@ const add = {
     q420: '自動：エンジンは、この PC で回答が速くなる場合にのみ MTP ドラフト層を読み込みます（起動時に確認します）。オンは強制し、オフは読み込みません。ファイルは 0.4 GB です。',
     q421: 'Ultra',
     q422: 'Unsloth の GGUF ビルドで、コミュニティがサポートしています。セットアップがエンジン用に準備するため、数分かかります。',
+    q423: 'Loop（2 ステップ）- 近日対応',
+    q424: '近日対応：Loop（2 ステップ）にはエンジン側の対応が必要で、このリリースにはまだ含まれていません。当面はオフのままです。',
   },
   ko: {
     q401: '메모리 계획: 모델 전체가 비디오 메모리에 들어가며, PLE 테이블({0})은 RAM에 보관됩니다.',
@@ -221,6 +237,8 @@ const add = {
     q420: '자동: 엔진은 이 PC에서 응답이 빨라질 때만 MTP 초안 레이어를 불러옵니다(시작할 때 확인). 켬은 강제로 불러오고, 끔은 절대 불러오지 않습니다. 파일 크기는 0.4 GB입니다.',
     q421: 'Ultra',
     q422: 'Unsloth의 GGUF 빌드이며 커뮤니티에서 지원합니다. 설정이 엔진용으로 준비하며 몇 분이 걸립니다.',
+    q423: 'Loop(2단계) - 곧 제공',
+    q424: '곧 제공: Loop(2단계)에는 엔진 지원이 필요하며 이번 릴리스에는 아직 없습니다. 당분간 꺼진 상태로 유지됩니다.',
   },
   he: {
     q401: 'תוכנית זיכרון: כל המודל נכנס בזיכרון הווידאו; טבלת ה-PLE ({0}) נשמרת ב-RAM.',
@@ -245,13 +263,30 @@ const add = {
     q420: 'אוטומטי: המנוע טוען את שכבת הטיוטה MTP רק במקום שבו היא מאיצה תשובות במחשב הזה (הוא בודק בהפעלה). מופעל כופה אותה, כבוי לא טוען אותה לעולם. הקובץ הוא 0.4 GB.',
     q421: 'Ultra',
     q422: 'גרסת ה-GGUF של Unsloth, בתמיכת הקהילה. ההתקנה מכינה אותה למנוע, וזה לוקח כמה דקות.',
+    q423: 'Loop (2 צעדים) - בקרוב',
+    q424: 'בקרוב: ל-Loop (2 צעדים) דרושה תמיכה במנוע שעדיין אינה בגרסה הזו. בינתיים הוא נשאר כבוי.',
   },
+};
+// Loop's real cost (Q4-LOOP, 0.2.26): the sentence that said "slower, a bit more accurate" now says what it costs. Applied to q414-q416 of every language, also when the key is already there.
+const costFix = {
+  en: ['Slower, a bit more accurate.', 'Slower (about 40% fewer words per second while writing, prompt reading about half as fast), a little closer to the original model.'],
+  de: ['Langsamer, etwas genauer.', 'Langsamer (beim Schreiben etwa 40 % weniger Wörter pro Sekunde, das Lesen des Prompts etwa halb so schnell), etwas näher am ursprünglichen Modell.'],
+  es: ['Más lento, algo más preciso.', 'Más lento (al escribir, un 40 % menos de palabras por segundo; la lectura del prompt va a la mitad de velocidad), algo más cercano al modelo original.'],
+  fr: ['Plus lent, un peu plus précis.', 'Plus lent (environ 40 % de mots en moins par seconde à l’écriture, lecture de l’invite environ deux fois plus lente), un peu plus proche du modèle d’origine.'],
+  pt: ['Mais lento, um pouco mais preciso.', 'Mais lento (cerca de 40 % menos palavras por segundo ao escrever, e a leitura do prompt é cerca de metade da velocidade), um pouco mais próximo do modelo original.'],
+  ru: ['Медленнее, чуть точнее.', 'Медленнее (примерно на 40 % меньше слов в секунду при написании, чтение запроса примерно вдвое медленнее), чуть ближе к исходной модели.'],
+  zh: ['更慢，略微更准确。', '更慢（写作时每秒词数约少 40%，读取提示约慢一半），略微更接近原始模型。'],
+  ja: ['遅くなりますが、少し正確になります。', '遅くなります（書き込み中の毎秒の語数が約 40% 減り、プロンプトの読み込みは約半分の速さ）が、元のモデルに少し近づきます。'],
+  ko: ['더 느리지만 조금 더 정확합니다.', '더 느립니다(쓰는 동안 초당 단어 수가 약 40% 줄고 프롬프트 읽기는 약 절반 속도). 대신 원래 모델에 조금 더 가까워집니다.'],
+  he: ['לאט יותר, מדויק קצת יותר.', 'לאט יותר (בכתיבה כ-40% פחות מילים בשנייה, וקריאת ההנחיה כמחצית מהמהירות), קרוב קצת יותר למודל המקורי.'],
 };
 for (const [lang, strings] of Object.entries(add)) {
   const file = join(dir, `gtui-${lang}.json`);
   const data = JSON.parse(readFileSync(file, 'utf8'));
   // French: a no-break space before ; : ? ! (tests/french-typography-all.test.mjs)
   for (const [k, v] of Object.entries(strings)) if (!(k in data)) data[k] = lang === 'fr' ? v.replace(/(?<=\S) ([;:?!])/g, '\u00a0$1') : v;
+  const [was, now] = costFix[lang];
+  for (const k of ['q414', 'q415', 'q416']) if (typeof data[k] === 'string' && data[k].includes(was)) data[k] = data[k].replace(was, now);
   writeFileSync(file, JSON.stringify(data, null, 1) + '\n');
 }
 console.log('ok');
