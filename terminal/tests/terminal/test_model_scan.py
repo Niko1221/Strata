@@ -275,6 +275,26 @@ class Odd(Base):
         self.assertEqual(reg.match("x.gguf", q4.FILES[q4.PLE_FILES["Q8"]][0], "ple")[0]["name"], q4.PLE_FILES["Q8"])
 
 
+class OldCheckerSeesTheSameFolder(Base):
+    """`strata models import --plan` (the check the app used before the scan) judged the PLE table to be "the model" in APP-QA's folder."""
+
+    def test_the_ple_gguf_is_not_a_model_candidate(self):
+        from strata_control import models
+        from tests.terminal.strata_fixtures import synthetic_strata
+        manifest = {"format": "strata-v1.1", "arch": "qwen4exp_q4_lite", "config": {"model_type": "qwen4_moe"}}
+        self.put(q4.MODEL_FILES["Balanced"], synthetic_strata(manifest))
+        self.put(q4.PLE_FILES["Q8"], gguf_bytes(tensors=(("per_layer_token_embd.weight", 0),)))
+        self.put(q4.MTP_FILE, synthetic_strata(manifest))
+        shards, _readers, _cut = models._list_gguf(self.folder)
+        self.assertEqual(shards, [])                                         # the PLE table is not listed as a model file
+        plan = models.plan_import(str(self.folder))
+        self.assertEqual(plan["file_kind"], "strata")
+        self.assertNotIn("unsupported_or_missing_architecture", plan["issues"])
+        with self.assertRaises(Exception) as caught:
+            models.plan_import(str(self.folder / q4.PLE_FILES["Q8"]))
+        self.assertIn("n-gram", str(caught.exception))
+
+
 class Cli(Base):
     def test_strata_scan_json_and_words(self):
         import io

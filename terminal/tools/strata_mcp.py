@@ -2950,6 +2950,12 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
              "gguf_dir": {"type": "string", "maxLength": 260,
                           "description": "a folder that already holds this model's GGUF files under their original names: setup "
                                          "checks them (size and SHA-256) and does not download them again"},
+             "gguf_files": {"type": "object", "additionalProperties": {"type": "string", "maxLength": 520},
+                            "description": "with gguf_dir (Qwen4 GGUF builds): files of the user's under names of their own, by role {shard1, shard2, mmproj, mtp: absolute path}, "
+                                           "as strata_scan found them by content; used where they are"},
+             "prepared_beside": {"type": "boolean",
+                                 "description": "with gguf_dir: write the prepared files (the model view for the engine, the expert table, the draft layer's runtime) next to the user's "
+                                                "files; default false: they go to one folder of Strata's own and the user's folder is not written to"},
              "confirm": {"type": "boolean", "description": "true = really start the install (after the user agreed "
                                                            "to the plan and the download size)"},
              "cancel": {"type": "boolean", "description": "true = stop the install in progress"}}},
@@ -3198,7 +3204,8 @@ class Tools:
 
     def strata_install(self, family=None, model=None, context=None, vision=None, kv=None, gpu=None, gpus=None,
                        backend=None, low_ram=None, port=None, data_dir=None, confirm=False, cancel=False,
-                       gguf_dir=None, drafter=None, mtp=None, custom_label=None, tier=None, ple=None, effort=None, loop=None) -> dict:
+                       gguf_dir=None, drafter=None, mtp=None, custom_label=None, tier=None, ple=None, effort=None, loop=None,
+                       gguf_files=None, prepared_beside=None) -> dict:
         s = self.s
         asked = time.monotonic()                         # when this call came in (before it waits for the lock)
         asked_seq = next(_INSTALL_SEQ)
@@ -3247,7 +3254,7 @@ class Tools:
                                 "fix the problem above and call strata_install again with confirm=true (finished "
                                 "steps are skipped)"}
             plan, args = self.install_plan(family, model, context, vision, kv, gpu, gpus, backend, low_ram, port,
-                                           data_dir, gguf_dir, drafter, mtp, custom_label, tier, ple, effort, loop)
+                                           data_dir, gguf_dir, drafter, mtp, custom_label, tier, ple, effort, loop, gguf_files, prepared_beside)
             tracked = s.tracked_server()
             if tracked and not tracked.get("ended"):
                 raise ToolError("Strata is running (started by strata_start): stop it first with strata_stop - setup "
@@ -3261,7 +3268,7 @@ class Tools:
                 raise ToolError(plan["disk_short"])
             return self.launch_install(plan, args)
 
-    def install_plan(self, family, model, context, vision, kv, gpu, gpus, backend, low_ram, port, data_dir, gguf_dir=None, drafter=None, mtp=None, custom_label=None, tier=None, ple=None, effort=None, loop=None):
+    def install_plan(self, family, model, context, vision, kv, gpu, gpus, backend, low_ram, port, data_dir, gguf_dir=None, drafter=None, mtp=None, custom_label=None, tier=None, ple=None, effort=None, loop=None, gguf_files=None, prepared_beside=None):
         s = self.s
         models, families, contexts, _src = s.tables()
         context_asked = context is not None
@@ -3415,6 +3422,15 @@ class Tools:
             if not local.is_absolute() or (not local.is_dir() and not is_model_file) or ".." in local.parts:
                 raise ToolError("gguf_dir must be an existing absolute folder or .gguf/.strata file")
             args += ["--gguf-dir", str(local)]
+            for role in ("shard1", "shard2", "mmproj", "mtp"):             # files strata_scan found by content, under names of the user's own
+                one = (gguf_files or {}).get(role)
+                if one:
+                    f = Path(os.path.expandvars(str(one))).expanduser()
+                    if not f.is_absolute() or ".." in f.parts or not f.is_file():
+                        raise ToolError(f"gguf_files.{role} must be an existing absolute file")
+                    args += ["--gguf-file", f"{role}={f}"]
+            if prepared_beside:
+                args += ["--prepared-beside-files"]
         run_id = None
         if custom_label is not None and gguf_dir and str(custom_label).strip():
             # the person's own files under a name of their own: setup writes a run config of its own (custom_models.py) and never the official one
