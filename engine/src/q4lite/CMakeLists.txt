@@ -88,7 +88,7 @@ if(Q4LITE_HIP)
   set_source_files_properties(${_q4_cu_files} ${engine_root}/src/kernels/cuda/mla_latent_attn.cu PROPERTIES LANGUAGE HIP)
   add_library(q4lite_hip_rt INTERFACE)
   target_include_directories(q4lite_hip_rt BEFORE INTERFACE "${_hc}" "${engine_root}/include")
-  target_compile_definitions(q4lite_hip_rt INTERFACE STRATA_USE_HIP=1 STRATA_WMMA_GFX11=1)
+  target_compile_definitions(q4lite_hip_rt INTERFACE STRATA_USE_HIP=1 STRATA_WMMA_GFX11=1 Q4LITE_TRUNK_TILE=1)   # Q4LITE_TRUNK_TILE: the opt-in tiled trunk GEMM (ling32_wmma2.inc, env STRATA_Q4_TRUNK_TILE=1)
   file(TO_CMAKE_PATH "${_hc}/cuda_runtime.h" _hc_force)
   file(TO_CMAKE_PATH "${_hc}/cuda_fp16.h" _hc_force_fp16)
   target_compile_options(q4lite_hip_rt INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:-include>" "$<$<COMPILE_LANGUAGE:CXX>:${_hc_force}>"
