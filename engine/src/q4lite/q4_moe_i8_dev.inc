@@ -74,9 +74,12 @@ __device__ __forceinline__ const uint8_t* tc8_stage_row(const uint8_t* stage, co
     const uint64_t ua = reinterpret_cast<uint64_t>(wbase + static_cast<size_t>(row) * nsb * Tc8Stage<C>::kB + static_cast<size_t>(sb) * Tc8Stage<C>::kB);
     return stage + r * Tc8Stage<C>::kNw * 4 + (ua & 3);
 }
+#ifndef Q4I8_NST
+#define Q4I8_NST 1   // staging buffers of the weight superblock: 1 = single (the S8_K dense tile 50 -> 33 KB, so 3 resident blocks an SM on a 100 KB card instead of 2; the experts 3-4 instead of 2-3), 2 = double buffered (the next superblock's cp.async overlaps the tile).  Bit-identical results; Ultra, 5090: +14 % prompt speed with 1
+#endif
 template <int C>
 constexpr size_t tc8_smem_bytes(int ns, int tn) {
-    return 2 * Tc8Stage<C>::kBytes + kTcM * kI8Ld + static_cast<size_t>(ns) * tn * kI8Ld + ((C == 1 || C == 7) ? 2048 : 0) + tn * 4;
+    return Q4I8_NST * Tc8Stage<C>::kBytes + kTcM * kI8Ld + static_cast<size_t>(ns) * tn * kI8Ld + ((C == 1 || C == 7) ? 2048 : 0) + tn * 4;
 }
 
 // x [n_groups * 64] floats -> NS int8 slices q1 / q2 [n_groups * 64] and sc [n_groups] (x ~ sc * (q1 * 254 + q2), or sc * q1).  One warp per 64-group.
@@ -117,8 +120,8 @@ __device__ __forceinline__ void tc8_body(uint8_t* smem, const uint8_t* wbase, in
                                          const int8_t* __restrict__ x2, const float* __restrict__ xs, float* __restrict__ out, int out_stride, const uint32_t* __restrict__ e8p) {
     constexpr int SB = Tc8Stage<C>::kBytes, NQ = TN / 16;
     auto pair_of = [&](int tk) { return pairs ? pairs[tk] : tok0 + tk; };
-    uint8_t* stg[2] = {smem, smem + SB};
-    uint8_t* Ws = smem + 2 * SB;
+    uint8_t* stg[2] = {smem, smem + (Q4I8_NST >= 2 ? SB : 0)};
+    uint8_t* Ws = smem + Q4I8_NST * SB;
     uint8_t* X1 = Ws + kTcM * kI8Ld;
     uint8_t* X2 = X1 + TN * kI8Ld;
     uint32_t* s_tab = reinterpret_cast<uint32_t*>(X1 + NS * TN * kI8Ld);
@@ -170,22 +173,30 @@ __device__ __forceinline__ void tc8_body(uint8_t* smem, const uint8_t* wbase, in
         }
         if (tid < TN) Sx[tid] = rs;
     };
-    tc8_stage_issue<C>(stg[0], wbase, row0, rows, nsb, sb0, tid);
-    dk::cp_async_commit();
+    if (Q4I8_NST >= 2) {
+        tc8_stage_issue<C>(stg[0], wbase, row0, rows, nsb, sb0, tid);
+        dk::cp_async_commit();
+    }
     fetch_x(sb0 * 4);
     store_x();
     P_MARK(0);
     for (int sb = sb0; sb < sb1; ++sb) {
-        if (sb + 1 < sb1) {
-            tc8_stage_issue<C>(stg[(sb - sb0 + 1) & 1], wbase, row0, rows, nsb, sb + 1, tid);
+        if (Q4I8_NST >= 2) {
+            if (sb + 1 < sb1) {
+                tc8_stage_issue<C>(stg[(sb - sb0 + 1) & 1], wbase, row0, rows, nsb, sb + 1, tid);
+                dk::cp_async_commit();
+                dk::cp_async_wait<1>();
+            } else {
+                dk::cp_async_wait<0>();
+            }
+        } else {   // one buffer: the __syncthreads that ends the last group of the previous superblock has released it
+            tc8_stage_issue<C>(stg[0], wbase, row0, rows, nsb, sb, tid);
             dk::cp_async_commit();
-            dk::cp_async_wait<1>();
-        } else {
             dk::cp_async_wait<0>();
         }
         __syncthreads();   // the staged superblock (and the first activation tile) is visible
         P_MARK(1);
-        const uint8_t* cur = stg[(sb - sb0) & 1];
+        const uint8_t* cur = stg[Q4I8_NST >= 2 ? ((sb - sb0) & 1) : 0];
         const uint8_t* blk = tc8_stage_row<C>(cur, wbase, grow, wr, nsb, sb);
         const uint8_t* blkA = tc8_stage_row<C>(cur, wbase, row0 + rA < rows ? row0 + rA : row0, rA, nsb, sb);
         const uint8_t* blkB = tc8_stage_row<C>(cur, wbase, row0 + rB < rows ? row0 + rB : row0, rB, nsb, sb);
