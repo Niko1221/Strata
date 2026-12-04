@@ -1,0 +1,110 @@
+{
+ "hy4-off": {
+  "total": "13/23",
+  "by_tier": {
+   "mmlu": "5/8",
+   "gpqa": "6/12",
+   "aime": "2/3"
+  },
+  "wall_sum_s": 284.7
+ },
+ "hy4-2048": {
+  "total": "13/23",
+  "by_tier": {
+   "mmlu": "5/8",
+   "gpqa": "6/12",
+   "aime": "2/3"
+  },
+  "wall_sum_s": 1609.1
+ },
+ "hy4-4096": {
+  "total": "16/23",
+  "by_tier": {
+   "mmlu": "6/8",
+   "gpqa": "7/12",
+   "aime": "3/3"
+  },
+  "wall_sum_s": 6395.9
+ },
+ "hy4-8192": {
+  "total": "20/23",
+  "by_tier": {
+   "mmlu": "6/8",
+   "gpqa": "11/12",
+   "aime": "3/3"
+  },
+  "wall_sum_s": 2943.8
+ },
+ "hy4-12288": {
+  "total": "19/23",
+  "by_tier": {
+   "mmlu": "5/8",
+   "gpqa": "11/12",
+   "aime": "3/3"
+  },
+  "wall_sum_s": 3234.3
+ },
+ "hy4-16384": {
+  "total": "19/23",
+  "by_tier": {
+   "mmlu": "5/8",
+   "gpqa": "11/12",
+   "aime": "3/3"
+  },
+  "wall_sum_s": 3537.1
+ },
+ "qwen-off": {
+  "total": "12/23",
+  "by_tier": {
+   "mmlu": "5/8",
+   "gpqa": "6/12",
+   "aime": "1/3"
+  },
+  "wall_sum_s": 345.3
+ },
+ "qwen-2048": {
+  "total": "16/23",
+  "by_tier": {
+   "mmlu": "5/8",
+   "gpqa": "9/12",
+   "aime": "2/3"
+  },
+  "wall_sum_s": 324.6
+ },
+ "qwen-4096": {
+  "total": "17/23",
+  "by_tier": {
+   "mmlu": "5/8",
+   "gpqa": "11/12",
+   "aime": "1/3"
+  },
+  "wall_sum_s": 423.4
+ },
+ "qwen-8192": {
+  "total": "19/23",
+  "by_tier": {
+   "mmlu": "5/8",
+   "gpqa": "12/12",
+   "aime": "2/3"
+  },
+  "wall_sum_s": 550.5
+ },
+ "qwen-12288": {
+  "total": "19/23",
+  "by_tier": {
+   "mmlu": "5/8",
+   "gpqa": "12/12",
+   "aime": "2/3"
+  },
+  "wall_sum_s": 531.6
+ },
+ "qwen-16384": {
+  "total": "20/23",
+  "by_tier": {
+   "mmlu": "5/8",
+   "gpqa": "12/12",
+   "aime": "3/3"
+  },
+  "wall_sum_s": 425.8
+ }
+}

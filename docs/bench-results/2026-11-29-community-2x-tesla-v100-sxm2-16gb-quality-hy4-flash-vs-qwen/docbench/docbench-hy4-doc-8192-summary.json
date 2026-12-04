@@ -1,0 +1,57 @@
+{
+  "tag": "hy4-doc-8192",
+  "budget": 8192,
+  "mode": "think",
+  "total_pass": 29,
+  "total": 30,
+  "prompt_tokens_sum": 368276,
+  "completion_tokens_sum": 127371,
+  "by_kind": {
+    "retrieval": {
+      "n": 10,
+      "ok": 10,
+      "trunc": 0,
+      "wall": 1980.3999999999999,
+      "qt": 24,
+      "qg": 24,
+      "hall": 0
+    },
+    "multihop": {
+      "n": 8,
+      "ok": 8,
+      "trunc": 0,
+      "wall": 2054.5,
+      "qt": 17,
+      "qg": 17,
+      "hall": 0
+    },
+    "report": {
+      "n": 5,
+      "ok": 4,
+      "trunc": 1,
+      "wall": 2085.1,
+      "qt": 12,
+      "qg": 12,
+      "hall": 0
+    },
+    "table": {
+      "n": 4,
+      "ok": 4,
+      "trunc": 0,
+      "wall": 1501.6,
+      "qt": 12,
+      "qg": 11,
+      "hall": 1
+    },
+    "contradiction": {
+      "n": 3,
+      "ok": 3,
+      "trunc": 0,
+      "wall": 754.5,
+      "qt": 8,
+      "qg": 8,
+      "hall": 0
+    }
+  },
+  "wall_sum_s": 8376.1
+}
