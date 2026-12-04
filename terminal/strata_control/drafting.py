@@ -18,6 +18,14 @@ strata_control/draft_layer.py), so a setup run that rewrites the engine argument
 Recommend, never force: a choice that cannot be applied (DFlash2 with several requests at once, no drafter file yet) does not stop the
 start. The other drafter runs if it is on this computer, else none, and ``Decision.note`` says why in one short line. Nothing is loaded twice and the
 engine never switches drafter mid-run.
+
+A run config may also name its own DFlash2 pack instead of the pinned incoai/Flash-Next ones: ``"draft_model": "<path>"`` beside ``"drafting"``, or a
+``"dflash2": {"pack": "<path>", "family": "<name>", "tap": "block-input"}`` block (custom_pack / custom_family / custom_tap). Naming the pack is the person's
+assertion that this drafter is the one for this model, so the model-family gate (supported_model) does not apply to that config and the pack's own bytes are
+what is checked (custom_pack_ok: there is no pin to compare a file made on this computer with). ``tap`` names which tensor of each target layer the pack
+reads: ``output`` (the default, the pinned packs' completed layer output) or ``block-input`` (the next layer's input after its hyper-connection mix and
+norm, just before attention: the RadixArk/Qwen4-DFlash2 checkpoint and SGLang's DFLASH taps), passed on as the engine's ``--draft-tap``. The pinned
+Flash-Next flow is unchanged: a config without those keys reads, packs, fetches and starts exactly as before.
 """
 
 from __future__ import annotations
@@ -508,9 +516,14 @@ NAMED_ONLY_FAMILIES = ("coder",)
 _NAMED_ONLY_NAME = re.compile(r"^qwen3\.8-flash-next-coder-[a-z0-9._-]+$", re.IGNORECASE)
 
 
-def supported_model(model_name: str | None = None, family: str | None = None, *, named: bool = False) -> bool:
+def supported_model(model_name: str | None = None, family: str | None = None, *, named: bool = False,
+                    pack: str | Path | None = None) -> bool:
     """DFlash2 is for Qwen3.8-Flash-Next only: by family when it is known (the Terminal), else by the run config's model name. ``named``: DFlash2 is the
-    person's own choice, which also takes the Coder (NAMED_ONLY_FAMILIES, #5240)."""
+    person's own choice, which also takes the Coder (NAMED_ONLY_FAMILIES, #5240). ``pack``: the run config names its own drafter file (custom_pack), which is
+    the person's assertion that this is the drafter for this model: the family gate does not apply (the pack's own ``cfg`` lines carry the geometry the engine
+    reads, so what can run it is the engine's answer, not a name)."""
+    if pack:
+        return True
     if family is not None:
         return family.lower() in SUPPORTED_FAMILIES or (named and family.lower() in NAMED_ONLY_FAMILIES)
     return bool(model_name and (_SUPPORTED_NAME.match(str(model_name)) or (named and _NAMED_ONLY_NAME.match(str(model_name)))))
@@ -623,45 +636,49 @@ def known_name_of_file(args: list[Any]) -> str | None:
         return None
 
 
-def pack_target(data_dir: str | Path | None = None) -> dict[str, Any]:
-    """What the drafter pack on this computer says it was made for (``hidden``, ``vocab``, ``taps`` from its ``cfg`` lines), else PACK_TARGET."""
+def pack_target(data_dir: str | Path | None = None, pack: str | Path | None = None) -> dict[str, Any]:
+    """What the drafter pack says it was made for (``hidden``, ``vocab``, ``taps`` from its ``cfg`` lines), else PACK_TARGET.  ``pack``: the file a run
+    config names itself (custom_pack), read first: the geometry a custom drafter was made for is the one file_fit and the vocabulary check compare with."""
     want = dict(PACK_TARGET)
+    candidates: list[Path] = [Path(pack)] if pack else []
     if data_dir:
         base = Path(data_dir) / FOLDER
-        for name in (TUNED_NAME, TUNED_BF16_NAME, CONVERTED_NAME, PACK_NAME):
-            try:
-                with open(base / name, "rb") as f:
-                    head = f.read(_PACK_HEAD)
-            except OSError:
-                continue
-            if len(head) < 12 or head[:4] != b"DF2P":
-                continue
-            (n,) = struct.unpack_from("<I", head, 8)
-            for ln in head[12:12 + n].decode("utf-8", "replace").splitlines():
-                parts = ln.split()
-                if len(parts) >= 3 and parts[0] == "cfg":
-                    try:
-                        if parts[1] in ("hidden", "vocab"):
-                            want[parts[1]] = int(parts[2])
-                        elif parts[1] == "taps":
-                            want["taps"] = tuple(int(x) for x in parts[2].split(","))
-                    except ValueError:
-                        pass
-            break
+        candidates += [base / name for name in (TUNED_NAME, TUNED_BF16_NAME, CONVERTED_NAME, PACK_NAME)]
+    for candidate in candidates:
+        try:
+            with open(candidate, "rb") as f:
+                head = f.read(_PACK_HEAD)
+        except OSError:
+            continue
+        if len(head) < 12 or head[:4] != b"DF2P":
+            continue
+        (n,) = struct.unpack_from("<I", head, 8)
+        for ln in head[12:12 + n].decode("utf-8", "replace").splitlines():
+            parts = ln.split()
+            if len(parts) >= 3 and parts[0] == "cfg":
+                try:
+                    if parts[1] in ("hidden", "vocab"):
+                        want[parts[1]] = int(parts[2])
+                    elif parts[1] == "taps":
+                        want["taps"] = tuple(int(x) for x in parts[2].split(","))
+                except ValueError:
+                    pass
+        break
     return want
 
 
-def file_fit(args: list[Any], data_dir: str | Path | None = None) -> str:
+def file_fit(args: list[Any], data_dir: str | Path | None = None, pack: str | Path | None = None) -> str:
     """Is the model file in the engine arguments (``--native``) the one the drafter pack was made for? ``fits`` (Qwen3.8-Flash-Next's architecture, the pack's hidden size and
     vocabulary, more layers than the last tap), ``family`` (the same architecture, other sizes: a different model of that family), ``other`` (another architecture) or
-    ``unknown`` (no file in the arguments, not a GGUF, or not readable)."""
+    ``unknown`` (no file in the arguments, not a GGUF, or not readable).  ``pack``: the file a run config names itself, whose ``cfg`` lines are what the file is
+    compared with (pack_target)."""
     path = _flag_value(args, "--native")
     facts = gguf_facts(path) if path else None
     if not facts:
         return "unknown"
     if facts["arch"] != TARGET_ARCH:
         return "other"
-    want = pack_target(data_dir)
+    want = pack_target(data_dir, pack)
     if facts["hidden"] == want["hidden"] and (facts["layers"] or 0) > max(want["taps"]) and facts["vocab"] in (None, want["vocab"]):
         return "fits"
     return "family"
@@ -829,10 +846,122 @@ def pack_path(data_dir: str | Path, engine: str | os.PathLike[str] | None = None
     return target_path(data_dir)
 
 
-def pack_ready(data_dir: str | Path | None) -> bool:
+def pack_ready(data_dir: str | Path | None, pack: str | Path | None = None) -> bool:
+    """Is a drafter file for this start on the computer? The stock selection for the model's data folder, or ``pack``: the exact file a run config names
+    (custom_pack), whose own size, index and SHA-256 are checked (custom_pack_ok), never the pinned pack's bytes."""
+    if pack is not None:
+        return custom_pack_ok(pack)
     try:
         return bool(data_dir) and _here(pack_path(data_dir))
     except OSError:
+        return False
+
+
+#: A run config may name its own DFlash2 pack: ``"draft_model": "<path>"`` beside ``"drafting"``, or the block
+#: ``"dflash2": {"pack": "<path>", "family": "<name>"}``.  The pinned incoai/Flash-Next packs are the default; a named pack is a file
+#: tools/dflash2_pack.py made from another checkpoint (or one copied in), and the config that names it is the person's word that it is the
+#: drafter for this model.  ``family`` is a word for the record (``qwen4``, ``qwen3``...): the geometry the engine reads is in the pack's
+#: own ``cfg`` lines, so a family here gates nothing.
+def custom_pack(cfg: dict[str, Any] | None) -> Path | None:
+    """The DFlash2 pack this run config names itself, or None: ``"draft_model": "<path>"``, or ``"dflash2": {"pack": "<path>"}`` (the block wins when
+    both are written; ``"dflash2": "<path>"`` is taken as its short form).  ``~`` is expanded; a relative path is relative to the folder the server is
+    started in, as every other path in a run config is.  None for anything else (no key, an empty value, a block without ``pack``)."""
+    if not isinstance(cfg, dict):
+        return None
+    block = cfg.get("dflash2")
+    raw: Any = None
+    if isinstance(block, dict):
+        raw = block.get("pack")
+    elif isinstance(block, str):
+        raw = block
+    if not raw:
+        raw = cfg.get("draft_model")
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        return Path(text).expanduser()
+    except (OSError, ValueError):
+        return None
+
+
+def custom_family(cfg: dict[str, Any] | None) -> str | None:
+    """The family word a config gives beside its own pack (``"dflash2": {"family": "qwen4"}``), or None.  For the record and the log only: naming the
+    pack is what bypasses the model-family gate (supported_model), and what the engine can read is decided by the pack's own ``cfg`` lines."""
+    block = cfg.get("dflash2") if isinstance(cfg, dict) else None
+    text = str((block or {}).get("family") or "").strip() if isinstance(block, dict) else ""
+    return text or None
+
+
+#: Which tensor of each target layer a drafter pack reads (the engine's --draft-tap; the pack's ``cfg taps`` are the target layer ids either way):
+#:   output       the layer's completed output (the mean over the hyper-connection streams): the incoai/Flash-Next pack, every pinned set, the default
+#:   block-input  the input of the NEXT layer, after its hyper-connection mix and per-stream norm, just before attention: the RadixArk/Qwen4-DFlash2
+#:                checkpoint and SGLang's DFLASH taps (vLLM captures it at layer+1, shape [tokens, hidden])
+TAP_STYLES = ("output", "block-input")
+
+
+def custom_tap(cfg: dict[str, Any] | None) -> str | None:
+    """The tap style a config gives for its own pack (``"dflash2": {"tap": "block-input"}``, or ``"draft_tap"`` beside ``"draft_model"``), or None for the
+    default (output).  A word this module does not know is None too: the default tap runs, so a typo cannot end a start (the engine's ``--draft-tap``
+    refuses a word it does not know when the flag is written by hand in ``user_args``)."""
+    if not isinstance(cfg, dict):
+        return None
+    block = cfg.get("dflash2")
+    raw = block.get("tap") if isinstance(block, dict) else None
+    if not raw:
+        raw = cfg.get("draft_tap")
+    text = str(raw or "").strip().lower()
+    return text if text in TAP_STYLES else None
+
+
+_PACK_MAGIC = b"DF2P"             # tools/dflash2_pack.py: "DF2P", u32 version 1, u32 index length, the index, then the tensors
+_PACK_INDEX_MAX = 4 << 20         # an index of 81 tensors is ~9 KB; anything past a few MiB is not this format
+
+
+def custom_pack_ok(path: str | Path | None) -> bool:
+    """Is this the complete DF2P v1 pack a run config names: the magic, the version, an index whose every tensor lies inside the file, and (once) the
+    file's SHA-256 recorded in a marker beside it, so a start after that reads one tiny file instead of the pack (converted_ok's rule, for a file nobody
+    pinned).  The size and the hash are the person's own: there is no repository pin to compare them with, so what is checked is that the file is whole and
+    that it has not changed under the same name since it was last looked at.  Nothing is written when the marker cannot be; a missing, short, cut or
+    unreadable file is simply "no".  Never raises."""
+    if not path:
+        return False
+    try:
+        p = Path(path)
+        stat = p.stat()
+        if not p.is_file() or stat.st_size <= (1 << 20):
+            return False
+        with p.open("rb") as f:
+            head = f.read(12)
+            if len(head) != 12 or head[:4] != _PACK_MAGIC:
+                return False
+            version, index_len = struct.unpack_from("<II", head, 4)
+            if version != 1 or index_len <= 0 or index_len > _PACK_INDEX_MAX or 12 + index_len > stat.st_size:
+                return False
+            index = f.read(index_len)
+        if len(index) != index_len:
+            return False
+        end = 0
+        for line in index.decode("utf-8", "replace").splitlines():
+            parts = line.split()
+            if len(parts) >= 7 and parts[0] == "t":      # t <name> <dtype> <rows> <cols> <offset> <bytes>
+                end = max(end, int(parts[5]) + int(parts[6]))
+        if end <= 0 or 12 + index_len + end > stat.st_size:
+            return False
+        marker = p.with_name(p.name + ".ok")
+        try:
+            known = json.loads(marker.read_text(encoding="utf-8"))
+            if known.get("size") == stat.st_size and known.get("mtime_ns") == stat.st_mtime_ns and known.get("sha256"):
+                return True
+        except (OSError, ValueError):
+            pass
+        digest = sha256_of(p)
+        try:
+            marker.write_text(json.dumps({"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": digest}), encoding="utf-8")
+        except OSError:
+            pass
+        return True
+    except (OSError, ValueError, struct.error):
         return False
 
 
@@ -868,9 +997,13 @@ def card_vram_mib(cfg: dict[str, Any], backend: str | None, archs: Any = None) -
         return None
 
 
-def drafter_ready(data_dir: str | Path | None, model_name: str | None = None, backend: str | None = None) -> bool:
-    """Is a drafter file for this start on the computer: a stock pack (pack_ready), or, where the set has a tuned entry, the verified tuned pack."""
+def drafter_ready(data_dir: str | Path | None, model_name: str | None = None, backend: str | None = None,
+                  pack: str | Path | None = None) -> bool:
+    """Is a drafter file for this start on the computer: a stock pack (pack_ready), or, where the set has a tuned entry, the verified tuned pack; with
+    ``pack`` the exact file a run config names itself (custom_pack_ok), and nothing else."""
     try:
+        if pack is not None:
+            return custom_pack_ok(pack)
         return pack_ready(data_dir) or (bool(data_dir) and uses_tuned(backend, model_name) and tuned_ok(data_dir, tuned_variant(backend, model_name)))
     except OSError:
         return False
@@ -1025,13 +1158,17 @@ def _read_form(path: Path) -> str | None:
         return None
 
 
-def engine_flags(pack: str | Path, vocab: str | Path | None = None, form: str | None = None) -> tuple[str, ...]:
+def engine_flags(pack: str | Path, vocab: str | Path | None = None, form: str | None = None,
+                 tap: str | None = None) -> tuple[str, ...]:
     """The engine arguments of a DFlash2 start: the drafter, its file, no MTP layer, the draft vocabulary, the window and the confidence. The vocabulary is
-    `--mtp-draft-vocab FILE`, or for an engine that only knows `--mtp DIR` (`form` FORM_DIR) the folder that holds it: the MTP layer is still not loaded."""
+    `--mtp-draft-vocab FILE`, or for an engine that only knows `--mtp DIR` (`form` FORM_DIR) the folder that holds it: the MTP layer is still not loaded.
+    `tap`: which tensor of each target layer the pack reads (TAP_STYLES); None or ``output`` is the pinned packs' tap and adds no flag, ``block-input``
+    adds ``--draft-tap block-input`` (a config-named pack whose checkpoint was trained on the layer input)."""
     where: tuple[str, ...] = ()
     if vocab:
         where = ("--mtp", str(Path(vocab).parent)) if form == FORM_DIR else ("--mtp-draft-vocab", str(vocab))
-    return ("--draft", "dflash2", "--draft-model", str(pack), "--draft-fallback", "none", *where, "--spec", str(SPEC_WINDOW), "--draft-conf", f"{DRAFT_CONF:g}")
+    extra: tuple[str, ...] = ("--draft-tap", tap) if tap in TAP_STYLES and tap != "output" else ()
+    return ("--draft", "dflash2", "--draft-model", str(pack), "--draft-fallback", "none", *where, "--spec", str(SPEC_WINDOW), "--draft-conf", f"{DRAFT_CONF:g}", *extra)
 
 
 def blackwell_w8(backend: str | None, archs: Any = None, vram_mib: float | None = None, slots: int | float | None = None) -> bool:
@@ -1432,10 +1569,11 @@ def vocab_ids_fit(path: Path, n_vocab: int | None = None) -> bool:
 
 
 def auto_vocab(cfg: dict, args: list[str], current: Path | None, form: str | None, data_dir: str | Path | None = None,
-               signals: dict[str, list[str]] | None = None) -> tuple[Path | None, str]:
+               signals: dict[str, list[str]] | None = None, pack: str | Path | None = None) -> tuple[Path | None, str]:
     """(file, line) for a DFlash2 start: the draft vocabulary file and one log line saying which and why. The person's own choice always wins and is kept as it was: ``draft_vocab`` saved in the run config (setup
     ``--draft-vocab``, also when it is the default one) or ``--mtp-draft-vocab`` in the arguments. Otherwise the file follows the computer's languages (vocab_for_languages) when the engine takes the file by name
-    (FORM_FILE, or an engine nobody can tell: the usual form), the shipped file is here and fits this model's vocabulary; anything else is today's default, said nothing about. Nothing is written to the config: it is worked out at every start."""
+    (FORM_FILE, or an engine nobody can tell: the usual form), the shipped file is here and fits this model's vocabulary; anything else is today's default, said nothing about. Nothing is written to the config: it is worked out at every start.
+    ``pack``: the file a run config names itself, whose own vocabulary the shipped subset must fit (pack_target)."""
     name = lambda p: Path(p).name if p else "none"       # noqa: E731
     saved = cfg.get("draft_vocab")
     if saved or _flag_value(args, "--mtp-draft-vocab") or _flag_value(cfg.get("user_args") or [], "--mtp-draft-vocab"):
@@ -1449,7 +1587,7 @@ def auto_vocab(cfg: dict, args: list[str], current: Path | None, form: str | Non
         choice, language = "cjk", ""
     if choice != "cjk":
         picked = shipped_vocab(choice)
-        if picked.is_file() and vocab_ids_fit(picked, pack_target(data_dir)["vocab"]):
+        if picked.is_file() and vocab_ids_fit(picked, pack_target(data_dir, pack)["vocab"]):
             return picked, f"draft vocabulary: {picked.name} (by this computer's language: {language})"
     return current, f"draft vocabulary: {name(current)} (the default)"
 
@@ -1527,10 +1665,11 @@ def vocab_path(args: list[Any], data_dir: str | Path | None = None) -> Path | No
     return shipped if shipped.is_file() else None
 
 
-def can_run_dflash2(model_name: str | None, family: str | None, backend: str | None, archs: Any = None, *, named: bool = False) -> bool:
-    """Is this model one the drafter was made for (``named``: or one it runs on when chosen by name, the Coder), and does this computer's engine have the DFlash2 code?
-    (The disk and the mode of the start are not looked at.)"""
-    return bool(supported_model(model_name, family, named=named) and ENGINE_SERVES_DFLASH2 and backend is not None and hardware_support(backend, archs).can_run)
+def can_run_dflash2(model_name: str | None, family: str | None, backend: str | None, archs: Any = None, *, named: bool = False,
+                    pack: str | Path | None = None) -> bool:
+    """Is this model one the drafter was made for (``named``: or one it runs on when chosen by name, the Coder; ``pack``: or one a run config names its own
+    drafter file for), and does this computer's engine have the DFlash2 code? (The disk and the mode of the start are not looked at.)"""
+    return bool(supported_model(model_name, family, named=named, pack=pack) and ENGINE_SERVES_DFLASH2 and backend is not None and hardware_support(backend, archs).can_run)
 
 
 def canonical_pack(args: list[Any] | None = None) -> bool:
@@ -1570,11 +1709,12 @@ def intel_plain(backend: str | None, model_name: str | None) -> bool:
 
 
 def choice_of(mode: Any, *, model_name: str | None = None, family: str | None = None, backend: str | None = None, archs: Any = None,
-              args: list[Any] | None = None, vram_mib: float | None = None, canonical: bool | None = None) -> str:
+              args: list[Any] | None = None, vram_mib: float | None = None, canonical: bool | None = None,
+              pack: str | Path | None = None) -> str:
     """The drafter the choice means for this model on this computer, before anything is looked up on disk: ``dflash2``, ``mtp`` or ``off``. Auto is DFlash2 wherever
     the engine has it (DFLASH2_BACKENDS) and the model is one it was made for, the MTP everywhere else and for a set whose entry in SET_DEFAULTS says MTP; DFlash2 asked for by name
     where it cannot run is MTP. Auto is also the MTP on a canonical pack (#7090; ``canonical`` says so for a pack that is not built yet, None reads ``--pack`` in ``args``):
-    the engine's DFlash2 needs a native pack."""
+    the engine's DFlash2 needs a native pack.  ``pack``: the drafter file this run config names itself (custom_pack): the model-family gate does not apply."""
     asked = normalize(mode)
     if asked == "off":
         return "off"
@@ -1592,52 +1732,56 @@ def choice_of(mode: Any, *, model_name: str | None = None, family: str | None = 
     klass = class_entry(backend, model_name, archs, args=args, vram_mib=vram_mib)
     if asked == "auto" and klass is not None and klass.drafter == "mtp":
         return "mtp"                                          # this set on this class of card (CLASS_DEFAULTS)
-    return "dflash2" if can_run_dflash2(model_name, family, backend, archs, named=asked == "dflash2") else "mtp"
+    return "dflash2" if can_run_dflash2(model_name, family, backend, archs, named=asked == "dflash2", pack=pack) else "mtp"
 
 
 def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, data_dir: str | Path | None = None,
            backend: str | None = None, archs: Any = None, mtp_here: bool | None = None, blocked: bool = False, vocab_here: bool = True,
            args: list[Any] | None = None, vram_mib: float | None = None, slots_none: bool = False, pack: str | Path | None = None,
-           mtp_dropped: bool = False) -> Decision:
+           mtp_dropped: bool = False, tap: str | None = None) -> Decision:
     """The drafter a start uses. Never raises. ``slots_none`` (slots_draft_nothing of the start's arguments and request count; False when the caller cannot know it): the reason for a
     DFlash2 that is not available here is NONE_IN_SLOTS instead of NOT_HERE, so the plan says what the server says. One drafter, never two. A choice that cannot be applied becomes the other drafter when that one is on this computer,
     else none, with a note in plain words. ``mtp_here`` says whether the MTP layer is on disk (None: not known, taken as there), ``blocked`` that this start is a layer
     split or has several requests at once (see blocked_by), ``vocab_here`` that the draft vocabulary DFlash2 needs is there. ``klass`` is not used any more (Auto
-    does not depend on the kind of card) and stays only so the callers keep working. ``pack`` pins the person's own runtime file instead of the automatic selection."""
+    does not depend on the kind of card) and stays only so the callers keep working. ``pack`` pins the person's own runtime file instead of the automatic selection
+    (a run config's own DFlash2 pack, custom_pack): its exact file is what must be there, and its presence also lifts the model-family gate. ``tap``: which tensor of
+    each target layer that pack reads (TAP_STYLES; ``block-input`` adds ``--draft-tap block-input``)."""
     asked = normalize(mode)
     if asked == "off":
         return Decision(asked, "off")
     if asked == "auto" and intel_plain(backend, model_name):
         return Decision(asked, "off")                         # no drafter, no note: it is what Auto means here
-    want = choice_of(asked, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib)
+    want = choice_of(asked, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib, pack=pack)
     have_mtp = mtp_here is not False
     # DFlash2 stands in for a missing MTP layer wherever it may run on this card: also where Auto picks the MTP for the card class (the 12 GB card with IQ3_S), so a
     # start never goes without a drafter while one is on disk; not where Auto keeps the MTP because DFlash2 stalls there (AUTO_MTP, gfx1201)
     # (and never as the stand-in for a chosen MTP either: owner 11-15, a chosen drafter stays chosen and its fallback must be safe on the card; DFlash2 named by
     # itself is the person's own choice and is not looked at here)
-    runnable = can_run_dflash2(model_name, family, backend, archs, named=asked == "dflash2") and not (asked != "dflash2" and auto_mtp_only(backend, archs))
+    runnable = can_run_dflash2(model_name, family, backend, archs, named=asked == "dflash2", pack=pack) and not (asked != "dflash2" and auto_mtp_only(backend, archs))
     if asked != "dflash2" and str(backend or "").strip().lower() != "metal" and canonical_pack(args):
         runnable = False                            # #7090: not a stand-in on a canonical pack either (the engine refuses it: "it needs a native pack"); the start goes without a drafter, and the safety net fetches the MTP
 
+    def ready() -> bool:
+        return pack_ready(None, pack) if pack is not None else drafter_ready(data_dir, model_name, backend)
+
     if want == "dflash2":
-        ready = _here(Path(pack)) if pack is not None else drafter_ready(data_dir, model_name, backend)
-        reason = NOT_HERE if (blocked or not vocab_here) else NOT_DOWNLOADED if not ready else ""
+        reason = NOT_HERE if (blocked or not vocab_here) else NOT_DOWNLOADED if not ready() else ""
         if reason == NOT_HERE and (slots_none or mtp_dropped):
             reason = NONE_IN_SLOTS
         if not reason:
-            return Decision(asked, "dflash2", flags=engine_flags(pack if pack is not None else pack_path(data_dir)))
+            return Decision(asked, "dflash2", flags=engine_flags(pack if pack is not None else pack_path(data_dir), tap=tap))
         return Decision(asked, "mtp", reason) if have_mtp else Decision(asked, "off", NONE_HERE)
     # the MTP: asked for, or all there is where DFlash2 cannot run
     if have_mtp:
         why = ""
         if asked == "dflash2":                      # named, and it cannot run on this model or this computer
-            why = NOT_SUPPORTED if not supported_model(model_name, family, named=True) else NOT_SERVED if not ENGINE_SERVES_DFLASH2 else NOT_THIS_CARD
+            why = NOT_SUPPORTED if not supported_model(model_name, family, named=True, pack=pack) else NOT_SERVED if not ENGINE_SERVES_DFLASH2 else NOT_THIS_CARD
         elif mtp_dropped:                           # --batch-mtp on a layer split whose slots are pipelined: the engine drops it, the slots draft nothing (batch_mtp_dropped)
             why = NONE_IN_SLOTS
         return Decision(asked, "mtp", why)
     # the layer is not on this computer: DFlash2 instead when it can run and its pack is here (said), else none (said)
-    if runnable and not blocked and vocab_here and (_here(Path(pack)) if pack is not None else drafter_ready(data_dir, model_name, backend)):
-        return Decision(asked, "dflash2", NO_MTP, engine_flags(pack if pack is not None else pack_path(data_dir)))
+    if runnable and not blocked and vocab_here and ready():
+        return Decision(asked, "dflash2", NO_MTP, engine_flags(pack if pack is not None else pack_path(data_dir), tap=tap))
     return Decision(asked, "off", NONE_HERE)
 
 
@@ -1648,30 +1792,41 @@ MTP_OFFLINE_NOTE = "There is no internet connection, so the draft layer can't be
 
 
 def wants_one_request(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, backend: str | None = None,
-                      archs: Any = None, args: list[Any] | None = None, vram_mib: float | None = None, **_ignored: Any) -> bool:
-    """The choice means DFlash2 on this model and computer (named, or Auto where the engine has it): the model then starts with one request at a time, because the
-    engine's request slots (``--batch``, which Strata fills in by itself on a card with room) are not filled in beside it. A number of requests the person chose stays as
-    they chose it: with DFlash2 named the start runs DFlash2 with that many (a drafter per request), with Auto it loads the MTP and says so; the callers check that."""
-    return choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib) == "dflash2"
+                      archs: Any = None, args: list[Any] | None = None, vram_mib: float | None = None, pack: str | Path | None = None,
+                      **_ignored: Any) -> bool:
+    """The choice means DFlash2 on this model and computer (named, or Auto where the engine has it; ``pack``: or the run config names its own drafter file): the model
+    then starts with one request at a time, because the engine's request slots (``--batch``, which Strata fills in by itself on a card with room) are not filled in
+    beside it. A number of requests the person chose stays as they chose it: with DFlash2 named the start runs DFlash2 with that many (a drafter per request), with Auto
+    it loads the MTP and says so; the callers check that."""
+    return choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib, pack=pack) == "dflash2"
 
 
 def needs_conversion(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, data_dir: str | Path | None = None,
-                     backend: str | None = None, archs: Any = None, args: list[Any] | None = None, vram_mib: float | None = None, **_ignored: Any) -> bool:
-    """Would this choice use DFlash2, is the Q4_0 pack here, and is the converted pack (Q4_0 selector) not made yet? (Then setup / Load makes it, locally, once.)"""
-    return (choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib) == "dflash2" and bool(data_dir)
-            and _here(Path(data_dir) / FOLDER / PACK_NAME) and not converted_ok(data_dir))
+                     backend: str | None = None, archs: Any = None, args: list[Any] | None = None, vram_mib: float | None = None,
+                     pack: str | Path | None = None, **_ignored: Any) -> bool:
+    """Would this choice use DFlash2, is the Q4_0 pack here, and is the converted pack (Q4_0 selector) not made yet? (Then setup / Load makes it, locally, once.)
+    False for a run config that names its own pack: the conversion is the pinned pack's, and a custom file is used as it is."""
+    return (pack is None and choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib) == "dflash2"
+            and bool(data_dir) and _here(Path(data_dir) / FOLDER / PACK_NAME) and not converted_ok(data_dir))
 
 
 def needs_pack(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, data_dir: str | Path | None = None,
-               backend: str | None = None, archs: Any = None, args: list[Any] | None = None, vram_mib: float | None = None, **_ignored: Any) -> bool:
-    """Would this choice use the DFlash2 drafter if its file were here, and is it not here yet? (Then it is fetched before the start, once.)"""
+               backend: str | None = None, archs: Any = None, args: list[Any] | None = None, vram_mib: float | None = None,
+               pack: str | Path | None = None, **_ignored: Any) -> bool:
+    """Would this choice use the DFlash2 drafter if its file were here, and is it not here yet? (Then it is fetched before the start, once.)  Never for a run config
+    that names its own pack: the person supplies that file, nothing is fetched for it (a missing one is said by the start's own line, not downloaded over)."""
+    if pack is not None:
+        return False
     return choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib) == "dflash2" and not drafter_ready(data_dir, model_name, backend)
 
 
 def needs_tuned(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, data_dir: str | Path | None = None,
-                backend: str | None = None, archs: Any = None, args: list[Any] | None = None, vram_mib: float | None = None, **_ignored: Any) -> bool:
+                backend: str | None = None, archs: Any = None, args: list[Any] | None = None, vram_mib: float | None = None,
+                pack: str | Path | None = None, **_ignored: Any) -> bool:
     """Would this choice use DFlash2 with the tuned drafter (this set has an entry in SET_DEFAULTS) and is that file not here yet? (Setup, Load and `strata drafting fetch`
-    fetch it, once; offline they skip it and the stock pack or the MTP runs.)"""
+    fetch it, once; offline they skip it and the stock pack or the MTP runs.)  Never for a run config that names its own pack: the tuned files are the pinned sets'."""
+    if pack is not None:
+        return False
     return (choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib) == "dflash2"
             and tuned_applies(backend, model_name, archs, args=args, vram_mib=vram_mib) and bool(data_dir) and not tuned_ok(data_dir, tuned_variant(backend, model_name)))
 
@@ -1685,7 +1840,7 @@ def needs_mtp(mode: Any, *, klass: str = "other", model_name: str | None = None,
 
 #: The engine options of the DFlash2 drafter; none of them goes with the MTP.
 DRAFT_FLAGS = {"--draft": True, "--draft-model": True, "--draft-conf": True, "--draft-mtp-spec": True, "--draft-fallback": True, "--draft-cap": True,
-               "--draft-rule": True, "--draft-mtp-min-p": True}
+               "--draft-rule": True, "--draft-mtp-min-p": True, "--draft-tap": True}
 #: The engine options of the MTP layer; none of them goes with DFlash2 (``--mtp-max-t`` is left: DFlash2 reads it too).
 MTP_ONLY_FLAGS = {"--mtp": True, "--mtp-q4": True, "--mtp-hnorm": True, "--mtp-window": True, "--mtp-draft-vocab": True, "--spec-min-p": True, "--batch-mtp": False}
 
@@ -1753,19 +1908,28 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     once: with Auto that is the MTP, said in one line (except the one class of slot_drafts_by_default: 2 requests on one large Blackwell card holding every expert, where it is
     DFlash2 with a drafter per request); with DFlash2 chosen by name it is DFlash2 with a drafter per request (blocked_by ``named``; ``split``, a layer
     split over several cards, is ignored: DFlash2 runs on it). A config from before this rule that names both drafters starts with the one chosen.
+    A config that names its own DFlash2 pack (``"draft_model"`` / ``"dflash2": {"pack": ...}``, custom_pack) uses that exact file, whatever the model is
+    called or which family it is: the family gate does not apply, the pinned pack, the tuned fallbacks and the conversion are not consulted, and its file is
+    checked by custom_pack_ok (whole, unchanged) instead of against the pinned bytes. ``"dflash2": {"tap": "block-input"}`` (or ``"draft_tap"``) adds
+    ``--draft-tap block-input``: the pack reads the next layer's input after its hyper-connection mix and norm (a Qwen4-style checkpoint), not the layer
+    output the pinned packs read. Nothing else about the start changes: the window, the confidence and the vocabulary keep their usual rules (a ``--spec`` /
+    ``--draft-conf`` / ``--mtp-draft-vocab`` in ``user_args`` stays the person's own).
     `engine` is the engine program that will start (None: not known, the usual flags): an engine that only takes `--mtp DIR` for the vocabulary gets that
     (still without the MTP layer), and an engine without `--draft-fallback` gets no DFlash2 flag at all (the MTP, said in one line)."""
     args = [str(a) for a in cfg.get("args") or []]
     if cfg.get("split_engine_note") and _flag_value(args, "--draft") == "dflash2":   # the all-cards split engine started with DFlash2 as its drafter (split_engine.split_config): its flags are its own, nothing is added or taken out
         return Decision("dflash2", "dflash2")
+    mine = cfg.get("user_args") or []
+    pinned_pack = _flag_value(mine, "--draft-model")     # the person's own drafter file, in either place: the config's keys or --draft-model in user_args
     name = cfg.get("model_name")
+    named_pack = custom_pack(cfg) or (Path(pinned_pack) if pinned_pack else None)     # a named pack is the person's assertion: the family gate does not apply
     fit = ""
-    if not supported_model(name, family):
+    if not supported_model(name, family, pack=named_pack):
         # the name is not one setup writes: what the FILE is decides (a renamed Flash-Next file, a hand-written config, a feed model under its own name); Coder, NVFP4 and Swift stay out by name
-        fit = file_fit(args, data_dir) if family is None and not _EXCLUDED_NAME.search(str(name or "")) else ""
+        fit = file_fit(args, data_dir, pack=named_pack) if family is None and not _EXCLUDED_NAME.search(str(name or "")) else ""
         if fit == "fits":
             name = known_name_of_file(args) or FILE_FITS_AS        # a file that is exactly a known set gets that set's table entry; any other the general defaults
-    if not supported_model(name, family, named=normalize(cfg.get("drafting")) == "dflash2"):     # another model: its drafting is not this choice's business (Swift, NVFP4, Qwen3.6, the Coder under Auto...)
+    if not supported_model(name, family, named=normalize(cfg.get("drafting")) == "dflash2", pack=named_pack):     # another model: its drafting is not this choice's business (Swift, NVFP4, Qwen3.6, the Coder under Auto...)
         asked = normalize(cfg.get("drafting"))
         if asked == "off" or cfg.get("mtp") is False:            # no drafter for this model (its draft layer is off, or a feed model whose entry says drafter: none): say so, start none
             # "mtp": false: the server's own draft-layer step takes the layer out (and says so); "drafting": "off" alone: taken out here
@@ -1786,27 +1950,26 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     mode = cfg.get("drafting")
     if cfg.get("mtp") is False and normalize(mode) == "auto":
         mode = "off"                                          # "Draft layer (MTP)" turned off by the person, and no drafter chosen since: no drafter
-    mine = cfg.get("user_args") or []
-    pinned_pack = _flag_value(mine, "--draft-model")
+    tap = custom_tap(cfg) or (_flag_value(mine, "--draft-tap") or None)     # which tensor of each target layer the pack reads (block-input for a Qwen4-style checkpoint)
     slot_drafts = slot_drafts_by_default(mode, backend=backend, archs=archs, vram_mib=vram_mib, args=args, slots=slots, split=split,
-                                         drafter_here=vocab is not None and form != FORM_NONE and (_here(Path(pinned_pack)) if pinned_pack is not None else drafter_ready(data_dir, name, backend)))
+                                         drafter_here=vocab is not None and form != FORM_NONE and (pack_ready(None, named_pack) if named_pack is not None else drafter_ready(data_dir, name, backend)))
     decision = decide(mode, model_name=name, family=family, data_dir=data_dir, backend=backend, archs=archs,
                       mtp_here=mtp_here, blocked=blocked_by(strip_draft_flags(args), split=split, slots=slots, named=normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts) or form == FORM_NONE,
                       vocab_here=vocab is not None, args=strip_mtp_flags(strip_draft_flags(args)), vram_mib=vram_mib,
-                      slots_none=slots_draft_nothing(args, slots), pack=pinned_pack,     # request slots with no --batch-mtp draft nothing: say that, not "DFlash2 isn't available in this mode" (MTP slot drafts keep that line)
+                      slots_none=slots_draft_nothing(args, slots), pack=named_pack, tap=tap,     # request slots with no --batch-mtp draft nothing: say that, not "DFlash2 isn't available in this mode" (MTP slot drafts keep that line)
                       mtp_dropped=batch_mtp_dropped(args, slots, stages))                # --batch-mtp on a layer split with pipelined groups: the engine drops it, same line
     pack = None
     fallback_tuned = False                                    # the tuned pack stands in for a missing stock pack (#5810): the stock pack's conf, not the tuned pack's measured one
     if decision.drafter == "dflash2":
         qualifies = tuned_applies(backend, name, archs, args=strip_mtp_flags(strip_draft_flags(args)), vram_mib=vram_mib)
-        pack = pinned_pack if pinned_pack is not None else pack_path(data_dir, engine, model_name=name, backend=backend, tuned=qualifies)
-        if pinned_pack is None and not qualifies and Path(pack) != tuned_path(data_dir, tuned_variant(backend, name)) and not pack_ready(data_dir):
+        pack = named_pack if named_pack is not None else pack_path(data_dir, engine, model_name=name, backend=backend, tuned=qualifies)
+        if named_pack is None and not qualifies and Path(pack) != tuned_path(data_dir, tuned_variant(backend, name)) and not pack_ready(data_dir):
             # #5810: the stock pack is the one for this start and it is not here, but the set's tuned pack is (setup fetched it for a start that held more
             # experts): the other DFlash2 pack of the set, before the MTP or no drafter (owner: the drafter stays on)
             other = pack_path(data_dir, engine, model_name=name, backend=backend, tuned=True)
             if Path(other) == tuned_path(data_dir, tuned_variant(backend, name)):
                 pack, fallback_tuned = other, True
-        if pinned_pack is None and Path(pack) != tuned_path(data_dir, tuned_variant(backend, name)) and not pack_ready(data_dir):         # (only the tuned pack is here and this engine cannot read it: no drafter file for it)
+        if named_pack is None and Path(pack) != tuned_path(data_dir, tuned_variant(backend, name)) and not pack_ready(data_dir):         # (only the tuned pack is here and this engine cannot read it: no drafter file for it)
             decision = Decision(decision.asked, "mtp", NOT_DOWNLOADED) if mtp_here is not False else Decision(decision.asked, "off", NONE_HERE)
     if decision.drafter == "off":
         cfg["args"] = strip_mtp_flags(strip_draft_flags(args))
@@ -1817,9 +1980,9 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
             cfg["mtp"] = True                                 # an explicit drafter choice overrides an older "mtp": false
     else:
         base = strip_mtp_flags(strip_draft_flags(args))
-        vocab, vocab_line = auto_vocab(cfg, args, vocab, form, data_dir)         # the person's own choice, else the computer's language, else the default
+        vocab, vocab_line = auto_vocab(cfg, args, vocab, form, data_dir, pack=named_pack)         # the person's own choice, else the computer's language, else the default
         decision.vocab = vocab_line
-        flags = list(engine_flags(pack, vocab, form))
+        flags = list(engine_flags(pack, vocab, form, tap=tap))
         kept_conf = _flag_value(mine, "--draft-conf")
         tuned_conf = tuned_conf_for(backend, name) if Path(pack) == tuned_path(data_dir, tuned_variant(backend, name)) and not fallback_tuned else None     # Metal: the conf the tuned pack was measured with; CUDA / HIP: None, the backend's own conf stays
         held = slots_of(base, vram_mib)
