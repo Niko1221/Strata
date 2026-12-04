@@ -131,7 +131,7 @@ public:
         if (!m_) return;
         for (size_t il = 0; il < gdn_.size(); ++il) {
             if (gdn_[il].st.S) { gdn_state_reset(gs_, gdn_[il].st, 0); gdn_[il].pending = false; gdn_[il].vb.n = 0; }
-            if (attn_[il].st.k_pool) { attn_state_reset(as_, attn_[il].st, 0); attn_[il].vb.n = 0; }
+            if (attn_state_present(attn_[il].st)) { attn_state_reset(as_, attn_[il].st, 0); attn_[il].vb.n = 0; }
             pos_[il] = 0;
         }
         cudaDeviceSynchronize();
@@ -175,7 +175,7 @@ public:
     bool attn(int il, const float* x, const float* xr, int N, int pos0, float* y, cudaStream_t s, std::string& err) override {
         namespace L = strata::ling32::gpu;
         A& a = attn_[il];
-        if (!a.st.k_pool) { err = "attn: layer " + std::to_string(il) + " is not an attention layer"; return false; }
+        if (!attn_state_present(a.st)) { err = "attn: layer " + std::to_string(il) + " is not an attention layer"; return false; }
         if (a.pending) { a.pending = false; pos_[il] += pending_n_[il]; }   // previous window accepted in full
         if (pos0 != pos_[il]) { err = "attn: position " + std::to_string(pos0) + " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[il]) + " (after graph decode steps call set_decode_pos for each token)"; return false; }
         if (N < 1 || N > maxn_) { err = "attn: N out of range"; return false; }
@@ -208,7 +208,7 @@ public:
     bool attn_decode(int il, const float* x, const float* xr, float* y, cudaStream_t s, std::string& err) override {
         namespace L = strata::ling32::gpu;
         A& a = attn_[il];
-        if (!a.st.k_pool) { err = "attn_decode: layer " + std::to_string(il) + " is not an attention layer"; return false; }
+        if (!attn_state_present(a.st)) { err = "attn_decode: layer " + std::to_string(il) + " is not an attention layer"; return false; }
         const AttnLayer& W = m_->layers[il].attn;
         const Q4Cfg& c = m_->cfg;
         (void) x;
