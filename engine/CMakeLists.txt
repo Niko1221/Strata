@@ -663,6 +663,13 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(mmq_resident_sort_test PRIVATE include)
   add_test(NAME mmq_resident_sort_test COMMAND mmq_resident_sort_test)
 
+  add_executable(per_device_cache_test tests/prefill/per_device_cache_test.cpp)
+  target_link_libraries(per_device_cache_test PRIVATE Threads::Threads)
+  add_test(NAME per_device_cache_test COMMAND per_device_cache_test)
+  add_executable(nvfp4_device_dispatch_test tests/prefill/nvfp4_device_dispatch_test.cpp)
+  target_include_directories(nvfp4_device_dispatch_test PRIVATE include)
+  add_test(NAME nvfp4_device_dispatch_test COMMAND nvfp4_device_dispatch_test)
+
   # STRATA_SELECT_TWO_PASS: the bound between the single-pass and 3xTF32 QSA block scores and the cut-off rule that
   # keeps the selection (header-only, no GPU)
   add_executable(qsa_two_pass_test tests/prefill/qsa_two_pass_test.cpp)
