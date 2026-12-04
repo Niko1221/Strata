@@ -75,8 +75,8 @@ __global__ void __launch_bounds__(128) k_s8_split(const int8_t* __restrict__ q, 
 
 // Wide windows (NT = 8, 12, 16 tokens, nv valid): RB rows per warp share every activation load (one float4 pair per token and superblock for RB rows instead of one per row).  The arithmetic of each
 // (row, token) is exactly that of k_s8_split: the same parity split of the superblocks over the WPR warps of a row, the same sequence per lane, the same butterfly and combine order.
-template <int WPR, int NT, int RB>
-__global__ void __launch_bounds__(128) k_s8_nt(const int8_t* __restrict__ q, const float* __restrict__ ep, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride, int nv) {
+template <int WPR, int NT, int RB, bool FILE>
+__global__ void __launch_bounds__(128) k_s8_nt(const void* __restrict__ qv, const float* __restrict__ ep, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride, int nv) {
     constexpr int RPB = 4 / WPR;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row_in_block = warp / WPR, part = warp % WPR;
@@ -96,8 +96,24 @@ __global__ void __launch_bounds__(128) k_s8_nt(const int8_t* __restrict__ q, con
 #pragma unroll
             for (int r = 0; r < RB; ++r) {
                 const int rr = min(row0 + r, rows - 1);
-                eff[r] = ep[static_cast<size_t>(rr) * (K >> 6) + sb * 4 + g];
-                w[r] = *reinterpret_cast<const uint2*>(q + static_cast<size_t>(rr) * K + sb * 256 + idx0);
+                if (FILE) {   // the file form: superblocks of 262 bytes, row = nsb of them
+                    const uint8_t* sbp = static_cast<const uint8_t*>(qv) + (static_cast<size_t>(rr) * nsb + sb) * 262;
+                    const float Dh = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sbp)));
+                    eff[r] = Dh * (static_cast<float>(sbp[2 + g]) / 255.0f);
+                    const uintptr_t a = reinterpret_cast<uintptr_t>(sbp + 6 + idx0);
+                    const uint32_t* wp = reinterpret_cast<const uint32_t*>(a & ~static_cast<uintptr_t>(3));
+                    if (a & 2) {
+                        const uint32_t w0 = wp[0], w1 = wp[1], w2 = wp[2];
+                        w[r].x = __funnelshift_r(w0, w1, 16);
+                        w[r].y = __funnelshift_r(w1, w2, 16);
+                    } else {
+                        w[r].x = wp[0];
+                        w[r].y = wp[1];
+                    }
+                } else {
+                    eff[r] = ep[static_cast<size_t>(rr) * (K >> 6) + sb * 4 + g];
+                    w[r] = *reinterpret_cast<const uint2*>(static_cast<const int8_t*>(qv) + static_cast<size_t>(rr) * K + sb * 256 + idx0);
+                }
             }
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
@@ -228,6 +244,12 @@ __global__ void __launch_bounds__(128) k_s8f_split(const uint8_t* __restrict__ W
 template <int NT>
 void launch_f(const uint8_t* W, int rows, int K, const float* x, float* out, int out_stride, int nv, cudaStream_t s) {
     const int nsb = K >> 8;
+    if constexpr (NT > 4) {   // wide windows over the file form: the same row-blocked kernel
+        if (nsb >= 16) k_s8_nt<4, NT, 2, true><<<(rows + 1) / 2, 128, 0, s>>>(W, nullptr, rows, K, x, out, out_stride, nv);
+        else if (nsb >= 4) k_s8_nt<2, NT, 2, true><<<(rows + 3) / 4, 128, 0, s>>>(W, nullptr, rows, K, x, out, out_stride, nv);
+        else k_s8_nt<1, NT, 2, true><<<(rows + 7) / 8, 128, 0, s>>>(W, nullptr, rows, K, x, out, out_stride, nv);
+        return;
+    }
     if (nsb >= 16) k_s8f_split<4, (NT > 4 ? 2 : 8), NT><<<rows, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
     else if (nsb >= 4) k_s8f_split<2, (NT > 4 ? 2 : 8), NT><<<(rows + 1) / 2, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
     else k_s8f_split<1, 4, NT><<<(rows + 3) / 4, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
@@ -237,9 +259,9 @@ template <int NT>
 void launch(const int8_t* q, const float* ep, int rows, int K, const float* x, float* out, int out_stride, int nv, cudaStream_t s) {
     const int nsb = K >> 8;
     if constexpr (NT > 4) {   // wide windows: two rows per warp share the activation loads (k_s8_nt, same arithmetic per row and token)
-        if (nsb >= 16) k_s8_nt<4, NT, 2><<<(rows + 1) / 2, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
-        else if (nsb >= 4) k_s8_nt<2, NT, 2><<<(rows + 3) / 4, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
-        else k_s8_nt<1, NT, 2><<<(rows + 7) / 8, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+        if (nsb >= 16) k_s8_nt<4, NT, 2, false><<<(rows + 1) / 2, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+        else if (nsb >= 4) k_s8_nt<2, NT, 2, false><<<(rows + 3) / 4, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+        else k_s8_nt<1, NT, 2, false><<<(rows + 7) / 8, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
         return;
     }
     if (nsb >= 16) k_s8_split<4, (NT > 4 ? 2 : 8), NT><<<rows, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
