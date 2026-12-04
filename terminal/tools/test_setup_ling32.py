@@ -491,7 +491,6 @@ class Install(unittest.TestCase):
         for flag in ("--graph", "--tc", "--tc-moe", "--mla-kernel"):
             self.assertNotIn(flag, cfg["args"])                                   # the SYCL engine ignores them: they stay out of the arguments
         self.assertEqual(cfg["args"][cfg["args"].index("--ctx") + 1], "65536")
-<<<<<<< Updated upstream
         self.assertNotIn("--vision-device", cfg["args"])                           # the engine chooses where it reads pictures (its vision= word); the plan counts the processor
         with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", True), mock.patch.object(ling32_family, "SYCL_VISION_DEVICE", "cpu"):      # the one-word fallback
             _, w2, _, _ = self.run_install(backend="sycl", gpu_name="Intel Arc Pro B70", vram_gb=32.0, vision_beside=True)
@@ -526,13 +525,6 @@ class Install(unittest.TestCase):
         self.assertEqual(ling32_family.with_pixel_cap(["--vision", "v"], "metal"), ["--vision", "v"])                # the Mac encodes on the GPU: no cap
         self.assertEqual(ling32_family.with_pixel_cap(["--ctx", "1"], "sycl"), ["--ctx", "1"])                  # no pictures, no cap
 
-=======
-        self.assertEqual(cfg["args"][cfg["args"].index("--vision-device") + 1], "cpu")      # no GPU picture encoder on Intel yet
-        self.assertNotIn(ling32_family.MTP_CONFIG_KEY, cfg)                       # MTP is not verified on Intel: off unless asked
-        self.assertFalse(any(s.startswith("warn Intel Arc") for s in says))        # the B70 is the tested card
-        self.assertTrue(any("Memory plan for this PC: tier" in s for s in says))
-
->>>>>>> Stashed changes
     def test_an_intel_arc_install_with_mtp_on_asks_for_it_and_an_untested_card_gets_one_line(self):
         with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", True):
             rc, w, says, _ = self.run_install(backend="sycl", gpu_name="Intel Arc A750", vram_gb=8.0, mtp_beside=True, mtp="on")
@@ -542,12 +534,8 @@ class Install(unittest.TestCase):
         self.assertEqual(len([s for s in says if s.startswith("warn Intel Arc A750")]), 1)
 
     def test_an_intel_arc_install_without_the_engine_says_so_and_still_writes_the_config(self):
-<<<<<<< Updated upstream
         with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", False):
             rc, w, says, _ = self.run_install(backend="sycl", gpu_name="Intel Arc Pro B70", vram_gb=32.0)
-=======
-        rc, w, says, _ = self.run_install(backend="sycl", gpu_name="Intel Arc Pro B70", vram_gb=32.0)
->>>>>>> Stashed changes
         self.assertEqual(rc, 0)
         self.assertTrue(any("no Intel engine yet" in s for s in says))
 

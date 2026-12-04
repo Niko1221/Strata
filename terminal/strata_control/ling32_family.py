@@ -44,17 +44,11 @@ DEFAULT_THINKING = "off"
 #: sidecar's memory whenever it is on.  No speed figure is written into any text of the launcher: the measurements are still moving.
 MTP_FILE = "Ling-3.2-Air-MTP.strata"            # the default: S2 experts + S6 non-expert + a 110 MB S2 draft head, 0.99 GB
 DEFAULT_MTP = True                              # the family default: nothing said = ON in every tier except a discrete card of 12 GB or less (ling32_fit.mtp_wanted); `--mtp off` always turns it off
-<<<<<<< Updated upstream
 MTP_MODES = ("auto", "on", "off")                # `--mtp auto` (the default): the ENGINE decides at start (`--mtp-auto FILE`: tier A or unified memory loads the sidecar, tier C never, tier B when the card holds 4500 experts or more and the link is 16 GB/s or more, else only over 32 GB/s); `on` forces it, `off` leaves it out
 DEFAULT_MTP_MODE = "auto"
 MTP_AUTO_MIN_LINK_GBPS = 32.0                    # the engine's kMtpAutoMinLinkGbps (ling32_tier_planner.hpp), the rule when the card's pool size is not known: between PCIe 4.0 x16 (24.4 GB/s measured) and PCIe 5.0 x16 (45 GB/s and more)
 MTP_AUTO_MIN_LINK_WITH_POOL_GBPS = 16.0          # kMtpAutoMinLinkWithPoolGbps (f-ling32-int 81e5e72729): with the pool size known only a floor (PCIe 3.0 x16 measures about 12 GB/s)
 MTP_AUTO_MIN_CARD_EXPERTS = 4500                 # kMtpAutoMinCardExperts: experts on the card (pool slots + card prefix x 40) from which a 2-token verify pays in tier B (22 % of the 20480 routed experts; R9700 5958 slots on, 3090 / 4090 about 4000 off)
-=======
-MTP_MODES = ("auto", "on", "off")                # `--mtp auto` (the default): the ENGINE decides at start (`--mtp-auto FILE`: tier A or unified memory loads the sidecar, tier C never, tier B only over a link of 32 GB/s or more); `on` forces it, `off` leaves it out
-DEFAULT_MTP_MODE = "auto"
-MTP_AUTO_MIN_LINK_GBPS = 32.0                    # the engine's kMtpAutoMinLinkGbps (ling32_tier_planner.hpp): between PCIe 4.0 x16 (24.4 GB/s measured) and PCIe 5.0 x16 (45 GB/s and more)
->>>>>>> Stashed changes
 MTP_MODE_KEY = "ling32_mtp_mode"                 # the run config's word next to the path: "auto" (also when the key is absent) or "on"; no path = off
 PLAN_TIER_KEY = "ling32_plan_tier"               # the tier the launcher's plan gave ("A" / "B" / "C"): what `auto` does with an engine that cannot decide by itself (no `mtp_auto=1` in its --info line)
 #: What a run config says: "ling32_mtp": the sidecar's path.  The engine flags (`--mtp FILE --spec mtp --spec-adaptive`) are made from it at the start (serve/ling32_kind.py), NOT kept in the
@@ -81,27 +75,18 @@ VISION_DEVICES = ("auto", "cpu", "gpu")
 #: the placeholder tokens the template writes for a picture: <|vision_start|> 157158, <|image_pad|> 157157, <|vision_end|> 157159.  The prompt holds ONE pad per picture; the engine reads
 #: the file, resizes it, encodes it and expands the pad to its embeddings (and puts the newline after <|vision_end|> that the model's processor adds).
 IMAGE_PAD_ID, VISION_START_ID, VISION_END_ID = 157157, 157158, 157159
-<<<<<<< Updated upstream
 BACKENDS = ("cuda", "hip", "metal", "sycl")   # engine backends that exist: NVIDIA, AMD (HIP, Windows and Linux), Apple (Metal), Intel Arc (SYCL, Windows and Linux: ships in 0.2.25)
 #: THE Intel switch: True since the owner / coordinator decision of 2026-12-03 (Ling on Intel ships in 0.2.25; engine gated by L32-SYCL on the Arc Pro B70, f-ling32-sycl efddd28358).  False would give an Intel
 #: PC "no Intel engine yet" (setup and launcher).  True: Intel is a normal backend of the family (setup installs the `ling32` engine component of backend `sycl`, the launcher says nothing against it,
 #: BACKEND_MATRIX lists windows-x86_64 for sycl).  The program's flags are ENGINE_FLAGS["sycl"] (none) / MTP_ENGINE_FLAGS["sycl"]; MTP stays off by default on Intel until SYCL_MTP_VERIFIED.  The release switch
 #: of the model itself is a different word: data/ling32-sources.json "released".
 SYCL_ENGINE_SHIPPED = True
-=======
-BACKENDS = ("cuda", "hip", "metal")   # engine backends that exist: NVIDIA, AMD (HIP, Windows and Linux), Apple (Metal); no Intel (SYCL) engine yet
-#: THE Intel switch: False until L32-SYCL's engine package is in the feed.  False: an Intel PC gets "no Intel engine yet" (setup and launcher).  True: Intel is a normal backend of the
-#: family (setup installs the `ling32` engine component of backend `sycl`, the launcher says nothing against it).  The program's flags are ENGINE_FLAGS["sycl"] / MTP_ENGINE_FLAGS["sycl"] (to be
-#: confirmed by L32-SYCL).  The release switch of the model itself is a different word: data/ling32-sources.json "released".
-SYCL_ENGINE_SHIPPED = False
->>>>>>> Stashed changes
 
 
 def sycl_available() -> bool:
     return bool(SYCL_ENGINE_SHIPPED)
 
 
-<<<<<<< Updated upstream
 #: The CPU picture encoder's cost grows with the number of patches squared (a full-HD photo ~24 s and a 12 MP photo up to ~85 s on an M5 Max), so on a backend that reads pictures on the
 #: processor the engine is told to downscale a big picture to about one megapixel (~1000 embeddings, ~6 s on an M5 Max).  The GPU encoder (CUDA, HIP) is uncapped: the model's own limit.
 #: SYCL has no GPU encoder today.  The Metal engine encodes pictures on the GPU (L32-METAL-VIS 22ff409079, in f-ling32-int 79a36f3f18: a full-HD photo 2 s, a 4 MP photo 7 s instead of 22 s and 81 s on the CPU), so the Mac
@@ -131,13 +116,10 @@ def with_pixel_cap(args, backend, planned_device: str | None = None, engine_visi
     return out
 
 
-=======
->>>>>>> Stashed changes
 #: What L32-SYCL ran the real model on (2026-12-02): the Arc Pro B70 (Windows: golden gate, speed).  The Arc A750 ran the kernels and the memory tier on fixtures only; the engine is built for
 #: Battlemage (bmg_g31 ahead of time) and Alchemist (acm_g10) and carries SPIR-V that any Intel GPU compiles at the first start (the first start is slower).  Anything else: "unverified".
 SYCL_TESTED = ("b70",)
 SYCL_BUILT_FOR = ("a750", "a770", "a580", "a380", "b580", "b570", "b60", "b50")
-<<<<<<< Updated upstream
 #: MTP on the Intel engine: verified (L32-SYCL's forced B70 gate, 2026-12-03: draft ids identical 30/30, 3.1 tokens per verify, slot-0 acceptance 0.90).  True: Intel gets the same `--mtp-auto` plus the adaptive
 #: controller as every backend (it turns the draft on only where it pays: on the 32 GB-RAM devcloud2 box, tier C, a verify costs 233 ms against 72.7 ms plain, so it runs plain there; a B70 with the RAM for tier B can
 #: gain).  False would start an Intel card without MTP unless `--mtp on` is given.
@@ -148,10 +130,6 @@ SYCL_MTP_VERIFIED = True
 #: `--vision-device cpu`.  The memory plan counts the reader on the processor either way.  Set to "cpu" if the frozen package's planner and the launcher's plan disagree about the ~1600 MiB the GPU encoder takes
 #: (a B70 at chunk 2048 could then run out of VRAM on a big picture): one word.
 SYCL_VISION_DEVICE = "auto"
-=======
-#: MTP on the Intel engine: ported, its accept kernel passes, the real sidecar was not run there yet.  False: an Intel card starts without MTP unless `--mtp on` is given.
-SYCL_MTP_VERIFIED = False
->>>>>>> Stashed changes
 
 
 def sycl_support(name) -> tuple[str, str]:

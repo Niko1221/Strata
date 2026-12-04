@@ -30,7 +30,6 @@ ACCESS_WORDS = {"local": "This computer only", "lan": "My local network", "addre
                 "tailscale": "Tailscale"}
 TUNE_MODES = ("quick", "thorough", "skip")
 VISION_MODES = ("off", "on", "gpu", "cpu")
-<<<<<<< Updated upstream
 MTP_MODES = ("on", "off", "auto")             # auto: Ling-3.2-Air and Qwen4-35B-A3B only (the engine decides at start; the default there); the other models take it as nothing said
 #: Qwen4-35B-A3B (strata_control/qwen4_family.py PLE_KINDS; tests/terminal/test_qwen4_launch.py keeps them the same): the PLE n-gram table, Q4 (the default) or Q8_0 (when the RAM holds it)
 PLE_MODES = ("q4", "q8")
@@ -39,9 +38,6 @@ EFFORT_MODES = ("off", "low", "high", "xhigh")
 #: Qwen4-35B-A3B Loop adapter (qwen4_family.LOOP_*): `--loop on|off`, off unless asked
 LOOP_MODES = ("on", "off")
 QWEN4_FAMILY = "qwen4-35b-a3b"
-=======
-MTP_MODES = ("on", "off", "auto")             # auto: Ling-3.2-Air only (the engine decides at start; the default there); the other models take it as nothing said
->>>>>>> Stashed changes
 #: strata_control/split_engine.py MODES: the all-cards split engine on NVIDIA and AMD gfx1201 cards (auto = by itself where it is supported, the default)
 SPLIT_MODES = ("auto", "on", "off")
 #: Ling-3.2-Air (strata_control/ling32_family.py THINKING, TIERS; tests/terminal/test_ling32_launch.py keeps them the same)
@@ -433,7 +429,6 @@ def old_nvidia_cards(cards) -> list[dict]:
     return out
 
 
-<<<<<<< Updated upstream
 def expert_skip_applies(s: LaunchSettings, comp) -> bool:
     """Is the Ling expert skip offered on this computer for these settings (ling32_fit.expert_skip_applies: every Ling engine except the Mac's).  Never raises."""
     try:
@@ -446,8 +441,6 @@ def expert_skip_applies(s: LaunchSettings, comp) -> bool:
         return False
 
 
-=======
->>>>>>> Stashed changes
 def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, disk_free_gb: float | None = None, unified: bool = False, vendor: str | None = None,
                  cards=None) -> list[Notice]:
     """Ling-3.2-Air: what the memory tier will be on this computer and what the person chose for it (strata_control/ling32_fit.py, the engine's planner): the tier and its
@@ -464,16 +457,10 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
     try:
         from strata_control import ling32_family, ling32_fit
         mtp_mode = ling32_fit.mtp_mode(s.mtp, default_on=ling32_family.DEFAULT_MTP, vram_gib=vram_gb, unified=bool(unified))      # auto (the default), on (forced) or off
-<<<<<<< Updated upstream
         engine_backend = {"amd": "hip", "intel": "sycl" if ling32_family.sycl_available() else "cuda", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")      # the chunk of the card class follows the backend (Intel only once its engine ships: the notice below says it)
         adv = ling32_fit.advise(vram_gb, float(ram_gb or 0.0), unified=unified, disk_free_gb=disk_free_gb, tier=s.tier or "auto", vram_budget_gib=s.vram_budget or 0.0,
                                 ram_budget_gib=s.ram_budget or 0.0, turbo_ssd=bool(s.turbo_ssd), ctx=s.context, vision=s.vision not in ("off", "no"),
                                 vision_device=s.vision if s.vision in ("gpu", "cpu") else "auto", mtp="auto" if mtp_mode == "auto" else mtp_mode == "on", backend=engine_backend, pin_half=sys.platform == "win32")
-=======
-        adv = ling32_fit.advise(vram_gb, float(ram_gb or 0.0), unified=unified, disk_free_gb=disk_free_gb, tier=s.tier or "auto", vram_budget_gib=s.vram_budget or 0.0,
-                                ram_budget_gib=s.ram_budget or 0.0, turbo_ssd=bool(s.turbo_ssd), ctx=s.context, vision=s.vision not in ("off", "no"),
-                                vision_device=s.vision if s.vision in ("gpu", "cpu") else "auto", mtp="auto" if mtp_mode == "auto" else mtp_mode == "on")
->>>>>>> Stashed changes
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     v = str(vendor or "").lower()

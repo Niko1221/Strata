@@ -291,7 +291,6 @@ def test_engine_chunk_rule_and_the_launchers_use_of_it():
 
 def test_the_launcher_chunk_by_card_size():
     # L32-CUDA, RTX 5090 tier B: --chunk 256 made a 4062-token prefill 33 % slower and a 32K one 115 % slower than the engine's default; the small chunk stays where memory is the limit
-<<<<<<< Updated upstream
     assert [F.chunk_for(g) for g in (8, 11.4, 11.5, 11.6, 12, 13.9, 14, 15.0, 15.5, 15.9, 16, 19.9, 20, 22.4, 23.3, 24, 26.9, 27, 29.9, 30, 31.4, 32, 39.5, 43.9, 44, 47.5, 47.9, 48, 96)] == [
         2048, 256, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 1024, 1024, 1024, 1024, 1024]
     # the nominal classes: a 16 GB card reports 15.9 GiB (an RTX 5070 Ti), a 24 GB card 23.x, a 32 GB card 31.4, a 48 GB card 47.5; the free memory after the desktop is a little less still
@@ -332,11 +331,6 @@ def test_the_launcher_chunk_by_card_size():
     assert F.plan(15.9, 64, card_gib=15.9)["chunk"] == 2048 and F.plan(15.9, 64, card_gib=15.9)["mode"] == "C"        # the 16 GB class keeps 2048 in tier C (L32-SMALL's A4000 gate)
     assert F.plan(11.95, 64, card_gib=11.95, chunk=2048)["chunk"] == 2048                                              # an explicit chunk is never changed
     assert F.small_card_class(7.6, 8.0) and F.small_card_class(7.0, 8.0) and not F.small_card_class(11.95) and not F.small_card_class(15.9) and not F.small_card_class(5.9) and not F.small_card_class(10.8) and not F.small_card_class(7.6, None, "hip")
-=======
-    assert [F.chunk_for(g) for g in (8, 12, 15.9, 16, 23.3, 24, 29.9, 30, 31.4, 32, 47.9, 48, 96)] == [256, 256, 256, 1024, 1024, 1024, 1024, 2048, 2048, 2048, 2048, 1024, 1024]
-    assert F.chunk_for(None) == 1024 and F.chunk_for(0) == 1024 and F.chunk_for(96, unified=True) == 1024
-    assert p(32, 128)["chunk"] == 2048 and p(24, 128)["chunk"] == 1024 and p(12, 128)["chunk"] == 256
->>>>>>> Stashed changes
     # the bigger chunk costs pool slots (its activation buffers), a few percent on a 24 GB card
     small, big = F.plan(24, 128, chunk=256, ctx=32768), F.plan(24, 128, chunk=1024, ctx=32768)
     assert 0 < small["dyn_slots"] - big["dyn_slots"] < 0.1 * small["dyn_slots"]
@@ -418,11 +412,7 @@ def test_the_family_default_is_on():
 # ---- `--mtp auto` (the default; L32-CUDA's --mtp-auto): the engine decides at start; the plan counts the sidecar where it surely loads
 
 def test_the_mtp_word_is_auto_unless_said_or_a_small_card():
-<<<<<<< Updated upstream
     assert ling32_family.MTP_MODES == ("auto", "on", "off") and ling32_family.DEFAULT_MTP_MODE == "auto" and ling32_family.MTP_AUTO_MIN_LINK_GBPS == 32.0 and ling32_family.MTP_AUTO_MIN_LINK_WITH_POOL_GBPS == 16.0 and ling32_family.MTP_AUTO_MIN_CARD_EXPERTS == 4500
-=======
-    assert ling32_family.MTP_MODES == ("auto", "on", "off") and ling32_family.DEFAULT_MTP_MODE == "auto" and ling32_family.MTP_AUTO_MIN_LINK_GBPS == 32.0
->>>>>>> Stashed changes
     kw = dict(default_on=ling32_family.DEFAULT_MTP)
     assert F.mtp_mode(None, vram_gib=24, **kw) == "auto" and F.mtp_mode("auto", vram_gib=24, **kw) == "auto" and F.mtp_mode(None, unified=True, **kw) == "auto"
     assert F.mtp_mode("on", vram_gib=24, **kw) == "on" and F.mtp_mode("off", vram_gib=24, **kw) == "off"
@@ -448,11 +438,7 @@ def test_the_plan_with_auto_counts_the_sidecar_only_where_the_engine_surely_load
 
 def test_the_status_line_is_built_from_measured_keys():
     assert F.mtp_status_line("mtp", 46.0) == "MTP: on (auto: link 46 GB/s)"
-<<<<<<< Updated upstream
     assert F.mtp_status_line("off", 24.4) == "MTP: off (auto: it does not pay on this card, link 24 GB/s)"
-=======
-    assert F.mtp_status_line("off", 24.4) == "MTP: off (auto: 24 GB/s link: no gain)"
->>>>>>> Stashed changes
     assert F.mtp_status_line("off", 0.0) == "MTP: off (auto)" and F.mtp_status_line("mtp", None) == "MTP: on (auto)"
     assert F.mtp_status_line("mtp", 24.4, "on") == "MTP: on (forced)" and F.mtp_status_line("off", None, "on") == "MTP: off"
 
