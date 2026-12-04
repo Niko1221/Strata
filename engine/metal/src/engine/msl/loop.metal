@@ -113,6 +113,43 @@ kernel void loop_mix_comb(device const float* x [[buffer(0)]], device const floa
     R[idx] = xv + dk[j] * xv + g[j] * d;
 }
 
+// ---- strata_dual_coda_loop_v1 (the owner's Qwen4-35B-A3B-Loop.safetensors; trainer 03_train_dual_coda_loop.py) ----
+// the mixer's input: dn[t, j] = (m[t, j] - x[t, j]) * rsqrt(mean_j (m - x)^2 + eps) * w1[j]   (ONE RMS over hc_dim, w1 = 1 + norm)
+//                                                                 grid (1, n_tok)
+kernel void loop_dual_norm(device const float* x [[buffer(0)]], device const float* m [[buffer(1)]], device const float* w1 [[buffer(2)]],
+                           device float* dn [[buffer(3)]], constant HcArgs& p [[buffer(4)]],
+                           uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sm[8];
+    const uint t = tg.y;
+    const size_t base = (size_t) t * p.hc_dim;
+    float s = 0.0f;
+    for (uint k = tid; k < p.hc_dim; k += LTG) { const float d = m[base + k] - x[base + k]; s += d * d; }
+    s = tg_sum(s, sm, tid);
+    const float inv = rsqrt(s / (float) p.hc_dim + p.eps);
+    for (uint k = tid; k < p.hc_dim; k += LTG) dn[base + k] = (m[base + k] - x[base + k]) * inv * w1[k];
+}
+
+// v[i] = silu(v[i])                                                grid (ceil(n / 256))
+kernel void loop_silu(device float* v [[buffer(0)]], constant uint& n [[buffer(1)]],
+                      uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint i = tg * LTG + tid;
+    if (i < n) { const float a = v[i]; v[i] = a / (1.0f + exp(-a)); }
+}
+
+// y[t, o] += s_t * sum_r tmp[t, r] * B_eff[o, r], s_t = (flag[t] > 0.5 ? cd : 1)  (the coda LoRA after </think>)
+//                                                                 grid (ceil(out / 256), n_tok)
+kernel void loop_lora_b_gated(device const float* tmp [[buffer(0)]], device const float* b [[buffer(1)]], device float* y [[buffer(2)]],
+                              constant LoraArgs& p [[buffer(3)]], device const float* flag [[buffer(4)]], constant float& cd [[buffer(5)]],
+                              uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint o = tg.x * LTG + tid, t = tg.y;
+    if (o >= p.out_dim) return;
+    device const float* tr = tmp + t * p.rank;
+    device const float* br = b + (size_t) o * p.rank;
+    float acc = 0.0f;
+    for (uint r = 0; r < p.rank; ++r) acc += tr[r] * br[r];
+    y[(size_t) t * p.y_stride + o] += acc * (flag[t] > 0.5f ? cd : 1.0f);
+}
+
 // dst[i] = src[i]                                                  grid (ceil(n / 256))
 kernel void loop_copy(device const float* src [[buffer(0)]], device float* dst [[buffer(1)]], constant uint& n [[buffer(2)]],
                       uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {

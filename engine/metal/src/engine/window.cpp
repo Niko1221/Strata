@@ -246,8 +246,9 @@ const int32_t* g_mrope_host = nullptr;
 const int32_t* g_mrope_dev = nullptr;
 
 // the looped core's LoRA targets (loop.inc): the projections a pass's LoRA adds to
-enum LoopT { kGdnQkv, kGdnZ, kGdnA, kGdnB, kGdnOut, kQsaQ, kQsaK, kQsaV, kQsaO, kMoeGate, kShGate, kShUp, kShDown, kLoopT };
+enum LoopT { kGdnQkv, kGdnZ, kGdnA, kGdnB, kGdnOut, kQsaQ, kQsaK, kQsaV, kQsaO, kMoeGate, kShGate, kShUp, kShDown, kAttn, kMlp, kLoopT };   // kAttn / kMlp: strata_dual_coda_loop_v1
 bool loop_adapter_wanted();   // loop.inc: --loop-adapter given
+void loop_coda_set(const char* sel);   // loop.inc: --loop-coda universal|compact
 
 class Window {
 public:
@@ -427,6 +428,7 @@ private:
     int loop_extra_qsa() const;   // the looped core's extra QSA slots (0 when stock)
     bool loop_tap_here(int l) const;   // DFlash2 taps: a core layer's on its last pass, the others' on pass 0
     bool loop_has(int l, int t) const;
+    void loop_flags(const int32_t* tokens, int Tn, int64_t pos0);   // the dual-coda file: the rows' after-</think> flags
     void loop_lora(std::vector<mtl::Dispatch>& ds, int l, int t, const mtl::Buffer& x, uint32_t xs, const mtl::Buffer& y,
                    size_t y_off, uint32_t ys, int ntok);
     void loop_materialize(std::vector<mtl::Dispatch>& ds, int l, int ntok);
@@ -1328,6 +1330,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         if (!fuse_) xprep(ds, yg_, XY_, G_ZV);
         gemv(ds, T(b + "ssm_out.weight"), XY_, bo_, N, ntok);
         loop_lora(ds, l, kGdnOut, XY_.b, G_ZV, bo_, 0, N, ntok);
+        loop_lora(ds, l, kAttn, XA_.b, N, bo_, 0, N, ntok);   // (strata_dual_coda_loop_v1: the block input to the block output)
         }
     } else {
         const int qi = loop_qi(l);
@@ -1418,6 +1421,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         if (rec_) rec_->push_back({(int) ds.size() - 1, 1});
         gemv(ds, T(b + "attn_output.weight"), XQ_, bo_, N, ntok);
         loop_lora(ds, l, kQsaO, XQ_.b, G_QOUT, bo_, 0, N, ntok);
+        loop_lora(ds, l, kAttn, XA_.b, N, bo_, 0, N, ntok);
     }
     // ---- the MoE
     gr_read(ds, b + "hc_ffn", true, XF_, false, ntok);
@@ -1619,6 +1623,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         d.tg[0] = 256;
         push(ds, d);
     }
+    loop_lora(ds, l, kMlp, XF_.b, N, bo_, 0, N, ntok);   // (strata_dual_coda_loop_v1: the MoE input to the MoE output)
     if (taps_on_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_dispatch(ds, l, R_, bo_, inj_[cur_inj_], tap_dec_, ntok);   // DFlash2: the layers completed output (dflash2.inc)
 }
 
@@ -1688,6 +1693,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     mtp_src_ = nullptr;
     if (Tn < 1 || Tn > MAXT || (head && Tn > max_t_)) { err = "metal window: window size out of range"; return false; }
     if (pos0 + Tn + 1 >= max_cells_) { err = "metal window: the window runs past the context"; return false; }
+    loop_flags(tokens, Tn, pos0);   // (the dual-coda loop: the rows' after-</think> flags; nothing otherwise)
     const double t0 = now_ms();
     // ---- the embeddings (CPU dequant of the token rows straight into the shared buffer), broadcast to the streams
     const gguf::Tensor& te = T("token_embd.weight");

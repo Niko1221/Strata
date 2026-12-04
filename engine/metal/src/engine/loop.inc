@@ -26,7 +26,8 @@ const char* const kLoopSuffix[kLoopT] = {"linear_attn.in_proj_qkv", "linear_attn
                                          "linear_attn.in_proj_b", "linear_attn.out_proj", "self_attn.q_proj",
                                          "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate",
                                          "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj",
-                                         "mlp.shared_expert.down_proj"};
+                                         "mlp.shared_expert.down_proj", "(dual attn)", "(dual mlp)"};
+std::string g_loop_coda = "universal";   // --loop-coda (strata_dual_coda_loop_v1 only): universal | compact
 
 // a number after "key": in the JSON text (the checkpoint's flat loop_config); false when absent or not a number
 bool loop_json_num(const std::string& s, const char* key, double& v) {
@@ -57,8 +58,16 @@ void loop_adapter_set(const char* path, int passes) {
     g_loop_passes = passes;
 }
 bool loop_adapter_wanted() { return !g_loop_path.empty(); }
+void loop_coda_set(const char* sel) { g_loop_coda = sel ? sel : "universal"; }
 
 struct Window::LoopA {
+    // strata_dual_coda_loop_v1 (Qwen4-35B-A3B-Loop.safetensors, trainer 03_train_dual_coda_loop.py): attn / mlp LoRAs (scale 0.25) on the
+    // block outputs, mixer R = x + sigmoid(gate) * up(silu(down(rms(m_prev - x) * (1 + norm)))), the entry of an extra pass is the anchor,
+    // the coda LoRA delta is scaled by cd_omega[layer] from the first </think> on
+    bool dual = false;
+    std::vector<float> cd;                 // meta.cd_omega, one per coda layer
+    mtl::Buffer flag;                      // [MAXT] the window rows' after-</think> flags (1 / 0)
+    int64_t close_pos = INT64_MAX;         // the position of the first </think> token of the sequence in the KV (INT64_MAX: none yet)
     int T = 1, core_start = 0, core_end = 0, coda = 0, t_max = kLoopDefTMax;
     float alpha = kLoopDefAlpha;
     bool per_pass = true;
@@ -113,6 +122,12 @@ bool Window::loop_open(std::string& err) {
             if (!loop_json_str_is(js, "mode", "gated_workspace")) { err = "loop adapter: only mode gated_workspace is implemented"; return false; }
         }
     }
+    L.dual = sf.tensors.count("meta.cd_omega") != 0;
+    if (L.dual) {   // the owner's file: core L12..27, coda L28..39 (its metadata says the same), at most T = 3 (core_lora.pass_1 / pass_2)
+        L.core_start = 12; L.core_end = 28; L.coda = 12;
+        if (L.T > 3) { err = "loop adapter: the dual-coda file supports --loop-passes 2 or 3"; return false; }
+        if (g_loop_coda != "universal" && g_loop_coda != "compact") { err = "loop adapter: --loop-coda is universal or compact"; return false; }
+    }
     if (L.core_start < 1 || L.core_end <= L.core_start || L.core_end > G_NL) { err = "loop adapter: core range outside the model"; return false; }
     L.coda = std::max(0, std::min(L.coda, G_NL - L.core_end));
     for (int l = L.core_start; l < L.core_end; ++l) (l % G_QI == G_QI - 1 ? L.nqc : L.ngc)++;
@@ -155,6 +170,58 @@ bool Window::loop_open(std::string& err) {
         const size_t w = v.size(), pi = (size_t) clamp_slot(p_idx, ns), ri = (size_t) clamp_slot(rem_idx, ns);
         for (size_t j = 0; j < w; ++j) v[j] += P[pi * w + j] + R[ri * w + j];
     };
+    if (L.dual) {
+        const int core_len = L.core_end - L.core_start;
+        std::vector<float> zeros((size_t) HD, 0.0f);
+        const size_t zero_off = put(zeros);
+        for (int i = 0; i < core_len; ++i) {
+            const std::string pf = "mixers." + std::to_string(L.core_start + i) + ".";
+            std::vector<float> w1, ma, mb, gt;
+            std::vector<int64_t> sa;
+            if (!need(pf + "norm.weight", w1, HD)) return false;
+            if (!get(pf + "mix_a.weight", ma, &sa) || sa.size() != 2 || sa[1] != HD || sa[0] > kLoopMaxRank) {
+                err = "loop adapter: " + pf + "mix_a.weight missing or of the wrong shape"; return false;
+            }
+            L.mixer_rank = (int) sa[0];
+            if (!need(pf + "mix_b.weight", mb, HD * L.mixer_rank) || !need(pf + "gate.weight", gt, HD)) return false;
+            for (float& v : w1) v += 1.0f;                          // rms_norm_f32(delta, 1 + norm)
+            for (float& v : gt) v = 1.0f / (1.0f + std::exp(-v));   // g = sigmoid(gate)
+            LoopA::Mix m;
+            m.norm = put(w1); m.a = put(ma); m.b = put(mb);
+            const size_t go = put(gt);
+            for (int p = 1; p < L.T; ++p) { m.g.push_back(go); m.dk.push_back(zero_off); }
+            L.mix.push_back(std::move(m));
+        }
+        auto pair = [&](const std::string& an, const std::string& bn, int pass, int l, int t) -> bool {
+            std::vector<float> A, B;
+            std::vector<int64_t> sa, sb;
+            if (!get(an, A, &sa) || !get(bn, B, &sb) || sa.size() != 2 || sb.size() != 2 || sa[0] != sb[1] || sa[0] > kLoopMaxRank) {
+                if (err.empty()) err = "loop adapter: missing or bad LoRA pair " + an;
+                return false;
+            }
+            for (float& v : B) v *= 0.25f;                          // the trainer's apply_lora scale
+            LoopA::Lora x;
+            x.a = put(A); x.b = put(B);
+            x.in = (uint32_t) sa[1]; x.out = (uint32_t) sb[0]; x.rank = (uint32_t) sa[0];
+            L.lora[LoopA::key(pass, l, t)] = x;
+            ++L.hooks;
+            return true;
+        };
+        const char* kinds[2] = {"attn", "mlp"};
+        for (int p = 1; p < L.T; ++p)
+            for (int i = 0; i < core_len; ++i)
+                for (int k = 0; k < 2; ++k) {
+                    const std::string b = "core_lora.pass_" + std::to_string(p) + "." + std::to_string(L.core_start + i) + "." + kinds[k];
+                    if (!pair(b + "_a.weight", b + "_b.weight", p, L.core_start + i, kAttn + k)) return false;
+                }
+        for (int j = 0; j < L.coda; ++j)
+            for (int k = 0; k < 2; ++k) {
+                const std::string b = "coda_lora." + g_loop_coda + "." + std::to_string(L.core_end + j) + "." + kinds[k];
+                if (!pair(b + "_a.weight", b + "_b.weight", 0, L.core_end + j, kAttn + k)) return false;
+            }
+        if (!need("meta.cd_omega", L.cd, L.coda)) return false;
+        for (float& v : L.cd) v = std::min(1.0f, std::max(0.0f, v));
+    } else {
     // 1. the workspace entry
     {
         std::vector<float> nsw, naw, ea, eb, gsb, gmb;
@@ -233,13 +300,14 @@ bool Window::loop_open(std::string& err) {
     for (int j = 0; j < L.coda; ++j)
         for (int t = 0; t < kLoopT; ++t)
             if (!add_lora("coda." + std::to_string(j) + "." + kLoopSuffix[t], 0, L.core_end + j, t, -1, -1)) return false;
+    }   // (not the dual-coda file)
     // the LoRA shapes against this model's projections (a different model's adapter stops here, not in a kernel)
     const uint32_t want_out[kLoopT] = {(uint32_t) G_CONV, (uint32_t) G_ZV, (uint32_t) G_HV, (uint32_t) G_HV, (uint32_t) N,
                                        (uint32_t) G_QFULL, (uint32_t) G_KV, (uint32_t) G_KV, (uint32_t) N, (uint32_t) nexp_,
-                                       (uint32_t) NFF, (uint32_t) NFF, (uint32_t) N};
+                                       (uint32_t) NFF, (uint32_t) NFF, (uint32_t) N, (uint32_t) N, (uint32_t) N};
     const uint32_t want_in[kLoopT] = {(uint32_t) N, (uint32_t) N, (uint32_t) N, (uint32_t) N, (uint32_t) G_ZV, (uint32_t) N,
                                       (uint32_t) N, (uint32_t) N, (uint32_t) G_QOUT, (uint32_t) N, (uint32_t) N, (uint32_t) N,
-                                      (uint32_t) NFF};
+                                      (uint32_t) NFF, (uint32_t) N, (uint32_t) N};
     for (const auto& [k, x] : L.lora) {
         const int t = (int) (k % kLoopT);
         if (x.in != want_in[t] || x.out != want_out[t]) {
@@ -253,6 +321,8 @@ bool Window::loop_open(std::string& err) {
     const size_t rows = (size_t) MAXT * HD * 4;
     L.anchor = cx_->alloc(rows); L.mprev = cx_->alloc(rows); L.ns = cx_->alloc(rows); L.na = cx_->alloc(rows);
     L.rms = cx_->alloc((size_t) 4 * MAXT * HC); L.tmp = cx_->alloc((size_t) 4 * MAXT * kLoopMaxRank);
+    L.flag = cx_->alloc((size_t) 4 * MAXT);
+    std::memset(L.flag.ptr, 0, (size_t) 4 * MAXT);
     L.lib = cx_->compile(strata_metal::lib_loop(engine_msl_dir()).files, strata_metal::lib_loop(engine_msl_dir()).prelude);
     if (L.lib < 0) { err = "loop adapter: loop.metal did not compile"; return false; }
     std::fprintf(stderr, "strata metal: loop adapter %s: T=%d core=[%d,%d) coda=%d hooks=%d entry rank %d mixer rank %d (%.1f MB)\n",
@@ -306,10 +376,29 @@ void Window::loop_lora(std::vector<mtl::Dispatch>& ds, int l, int t, const mtl::
     d1.grid[0] = q->rank; d1.grid[1] = (uint32_t) ntok; d1.tg[0] = 256;
     nb_ = false;   // after the projection that wrote y (and whatever wrote x)
     push(ds, d1);
-    d2.p = P(lp_->lib, "loop_lora_b", {}, "loop_lora_b");
-    d2.args = {mtl::Arg::B(lp_->tmp), mtl::Arg::B(lp_->W, q->b), mtl::Arg::B(y, y_off), mtl::Arg::V(a)};
+    if (lp_->dual && l >= lp_->core_end && (size_t) (l - lp_->core_end) < lp_->cd.size()) {   // the coda: the delta times cd_omega after </think>
+        const float cd = lp_->cd[(size_t) (l - lp_->core_end)];
+        d2.p = P(lp_->lib, "loop_lora_b_gated", {}, "loop_lora_b_gated");
+        d2.args = {mtl::Arg::B(lp_->tmp), mtl::Arg::B(lp_->W, q->b), mtl::Arg::B(y, y_off), mtl::Arg::V(a), mtl::Arg::B(lp_->flag), mtl::Arg::V(cd)};
+    } else {
+        d2.p = P(lp_->lib, "loop_lora_b", {}, "loop_lora_b");
+        d2.args = {mtl::Arg::B(lp_->tmp), mtl::Arg::B(lp_->W, q->b), mtl::Arg::B(y, y_off), mtl::Arg::V(a)};
+    }
     d2.grid[0] = (q->out + 255) / 256; d2.grid[1] = (uint32_t) ntok; d2.tg[0] = 256;
     push(ds, d2);
+}
+// the window rows' after-</think> flags (strata_dual_coda_loop_v1): row t is 1 from the first </think> token of the sequence on.  The sequence's
+// first </think> position is kept across windows; a window starting at or before it (a rewind, a new prompt) forgets it first.
+void Window::loop_flags(const int32_t* tokens, int Tn, int64_t pos0) {
+    if (!lp_ || !lp_->dual) return;
+    LoopA& L = *lp_;
+    constexpr int32_t kThinkEnd = 248069;
+    if (pos0 == 0 || pos0 <= L.close_pos) L.close_pos = INT64_MAX;
+    float* f = L.flag.as<float>();
+    for (int t = 0; t < Tn; ++t) {
+        if (L.close_pos == INT64_MAX && tokens[t] == kThinkEnd) L.close_pos = pos0 + t;
+        f[t] = pos0 + t >= L.close_pos ? 1.0f : 0.0f;
+    }
 }
 bool Window::loop_has(int l, int t) const { return lp_ && lp_->find(pass_, l, t) != nullptr; }
 
@@ -347,6 +436,10 @@ void Window::loop_gnorm(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, si
 // R_ = WorkspaceEntry(anchor, m_prev) for extra pass p (1..T-1)
 void Window::loop_entry(std::vector<mtl::Dispatch>& ds, int p, int ntok) {
     LoopA& L = *lp_;
+    if (L.dual) {   // every extra pass restarts from the core's input state (the trainer's R_entries[12])
+        loop_copy(ds, L.anchor, R_, ntok);
+        return;
+    }
     struct { uint32_t n_embd, hc, hc_dim, rank; float eps; } a{N, HC, (uint32_t) (HC * N), (uint32_t) L.entry_rank, eps_};
     nb_ = false;
     loop_gnorm(ds, L.mprev, L.we_ns, L.ns, false, ntok);
@@ -368,6 +461,32 @@ void Window::loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int nto
     LoopA& L = *lp_;
     const LoopA::Mix& m = L.mix[(size_t) step];
     struct { uint32_t n_embd, hc, hc_dim, rank; float eps; } a{N, HC, (uint32_t) (HC * N), (uint32_t) L.mixer_rank, eps_};
+    if (L.dual) {   // R = x + sigmoid(gate) * up(silu(down(rms(m_prev - x) * (1 + norm)))), eps 1e-6
+        struct { uint32_t n_embd, hc, hc_dim, rank; float eps; } da{N, HC, (uint32_t) (HC * N), (uint32_t) L.mixer_rank, 1e-6f};
+        nb_ = false;
+        mtl::Dispatch n1;
+        n1.p = P(L.lib, "loop_dual_norm", {}, "loop_dual_norm");
+        n1.args = {mtl::Arg::B(R_), mtl::Arg::B(L.mprev), mtl::Arg::B(L.W, m.norm), mtl::Arg::B(L.ns), mtl::Arg::V(da)};
+        n1.grid[0] = 1; n1.grid[1] = (uint32_t) ntok; n1.tg[0] = 256;
+        push(ds, n1);
+        mtl::Dispatch d1, ds1, d2;
+        struct { uint32_t in_dim, out_dim, rank, x_stride, y_stride; } la{(uint32_t) (HC * N), 0, (uint32_t) L.mixer_rank, (uint32_t) (HC * N), 0};
+        d1.p = P(L.lib, "loop_lora_a", {}, "loop_lora_a");
+        d1.args = {mtl::Arg::B(L.ns), mtl::Arg::B(L.W, m.a), mtl::Arg::B(L.tmp), mtl::Arg::V(la)};
+        d1.grid[0] = (uint32_t) L.mixer_rank; d1.grid[1] = (uint32_t) ntok; d1.tg[0] = 256;
+        push(ds, d1);
+        const uint32_t nsil = (uint32_t) (ntok * L.mixer_rank);
+        ds1.p = P(L.lib, "loop_silu", {}, "loop_silu");
+        ds1.args = {mtl::Arg::B(L.tmp), mtl::Arg::V(nsil)};
+        ds1.grid[0] = (nsil + 255) / 256; ds1.tg[0] = 256;
+        push(ds, ds1);
+        d2.p = P(L.lib, "loop_mix_comb", {}, "loop_mix_comb");
+        d2.args = {mtl::Arg::B(R_), mtl::Arg::B(L.tmp), mtl::Arg::B(L.W, m.b), mtl::Arg::B(L.W, m.g[(size_t) p - 1]),
+                   mtl::Arg::B(L.W, m.dk[(size_t) p - 1]), mtl::Arg::B(R_), mtl::Arg::V(a)};
+        d2.grid[0] = (uint32_t) (HC * N + 255) / 256; d2.grid[1] = (uint32_t) ntok; d2.tg[0] = 256;
+        push(ds, d2);
+        return;
+    }
     nb_ = false;
     loop_gnorm(ds, L.mprev, m.norm, L.ns, false, ntok);
     mtl::Dispatch d1, d2;

@@ -205,6 +205,7 @@ namespace strata::metal_engine {
 void set_model_shard(const char* shard1);   // metal/src/engine/window.cpp
 void set_batch_slots(int n);   // metal/src/engine/window.cpp: how many --batch slots the window keeps state for
 void loop_adapter_set(const char* path, int passes);   // metal/src/engine/loop.inc: --loop-adapter
+void loop_coda_set(const char* sel);                  // metal/src/engine/loop.inc: --loop-coda universal|compact
 // batch slot b <-> the main sequence: the running state (unless kv_only) and the first `upto` cells of K/V
 bool window_slot_copy_main(bool into_slot, int slot, int64_t upto, bool kv_only, std::string& err);
 std::string draft_vocab_default();   // metal/src/engine/window.cpp: the packaged default draft subset (data/draft_vocab.bin)
@@ -1092,6 +1093,7 @@ struct Options {
     /// prompt again, the v0.1.2 behaviour).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and
     /// the PLE history (~118 MB of host RAM); the KV cache itself is positional and stays where it is.
     int prompt_cache = 6;
+    std::string loop_coda = "universal";   ///< --loop-coda universal|compact (the dual-coda file)
     std::string loop_adapter;   ///< --loop-adapter FILE: Looped Qwen3.8-Flash-Next recurrent-core adapter (.safetensors + sibling .json), Metal
     int loop_passes = 0;        ///< --loop-passes T (0: the window's default, 2)
     int64_t conversation_cache_mib = -1; // host RAM for independent conversations; -1: not given, --serve sizes it from the free RAM (#3493), 0: off
@@ -4199,6 +4201,7 @@ int main(int argc, char** argv) {
         else if (a == "--session-save-reclaim") o.session_save_reclaim = true;
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
         else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
+        else if (a == "--loop-coda") o.loop_coda = next("--loop-coda");
         else if (a == "--loop-passes") o.loop_passes = std::atoi(next("--loop-passes"));
         else if (a == "--conversation-cache-swap-block-mib") {
             const std::string value = next(a.c_str());
@@ -5480,6 +5483,7 @@ int main(int argc, char** argv) {
         // the looped core's extra K/V and GDN slots live only in the window: a parked conversation would come back without them
         if (o.conversation_cache_mib != 0) std::fprintf(stderr, "strata generate: --loop-adapter: conversation cache off\n");
         o.conversation_cache_mib = 0;
+        strata::metal_engine::loop_coda_set(o.loop_coda.c_str());
         strata::metal_engine::loop_adapter_set(o.loop_adapter.c_str(), o.loop_passes);
     }
     o.mmap_experts = true;   // ... experts included: no resident copy of them (the GGUF shards in place)
