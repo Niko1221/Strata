@@ -363,7 +363,7 @@ def load_shared_settings(path, warn=print, *, hy4: bool = False) -> dict:
     return out
 
 
-def clean_shared_defaults(d, hy4: bool = False) -> dict:
+def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False) -> dict:
     """The Chat settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
     if d is None:
         return {}
@@ -379,8 +379,9 @@ def clean_shared_defaults(d, hy4: bool = False) -> dict:
                 value = "max"
             elif hy4 and value == "no_think":
                 value = "none"
-            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 else ()):    # Hy4's template also has max
+            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 else ()) + (("xhigh",) if qwen4 else ()):    # Hy4's template also has max, Qwen4-35B-A3B's thinking effort has xhigh
                 raise ValueError("reasoning_effort: none, low, medium, high or max" if hy4
+                                 else "reasoning_effort: none, low, medium, high or xhigh" if qwen4
                                  else "reasoning_effort: none, low, medium or high")
         elif key == "temperature":
             if not number or not 0 <= value <= 2:

@@ -25,7 +25,15 @@ PLE_BYTES = {"Q4": 11_520_226_288, "Q8": 21_760_423_792}
 MTP_BYTES = 375_226_368
 VISION_BYTES = 893_190_144
 LOOP_BYTES = 147_355_424
-ORDER = ("Compact", "Balanced", "Ultra")          # smallest first
+ORDER = ("Compact", "Balanced", "Ultra")          # smallest first: the builds the rule recommends from
+#: the fourth build, Unsloth's UD-Q4_K_XL GGUF (owner, 2026-12-04): NEVER recommended by the rule, offered next to the three; ESTIMATE until Q4-GGUF sends the real sizes.  Its trunk is read
+#: from the card like a build; shard 2 holds the PLE table (11.5 GB IQ4_NL), which the engine reads with --ple-gguf, so no separate PLE file is downloaded for it.
+GGUF_BUILD = "UD-Q4_K_XL"
+GGUF_TRUNK_BYTES = 19_500_000_000          # ESTIMATE: shard 1 and the dense part of shard 2 (the model without the PLE table)
+GGUF_PLE_BYTES = 11_500_000_000            # the per_layer_token_embd of shard 2 (the owner's figure, 11.5 GB IQ4_NL)
+GGUF_MMPROJ_BYTES = 900_000_000            # ESTIMATE: mmproj-BF16.gguf
+GGUF_MTP_BYTES = 450_000_000               # ESTIMATE: mtp-Qwen4-35B-A3B-Q8_0.gguf
+GGUF_VRAM_MIN_GIB = 22.0                   # ESTIMATE: same floor as Balanced (a 24 GB card holds the trunk)
 
 # ---- THE table of the build rule: the video memory a card needs for each build (GiB, as the driver reports it: a 24 GB card shows about 23.99, a 32 GB card about 31.8) ----
 #: ESTIMATE until a lane measures: Balanced (22.64 GB = 21.1 GiB) and Ultra (28.08 GB = 26.2 GiB) plus the engine's working memory and the K/V cache of the default context.
@@ -66,22 +74,22 @@ def kv_gib(ctx: int | None = None, parallel: int = 1) -> float:
     return (c * KV_BYTES_PER_TOKEN + GDN_STATE_BYTES) * max(1, int(parallel)) / GIB
 
 
-def weights_gib(build: str, vision: bool = False, mtp: bool = False) -> float:
-    """What the build's own memory holds on the card (GiB): the `.strata` file, the Loop file, the MTP sidecar and the Vision encoder when wanted."""
-    n = BUILD_BYTES[build] + LOOP_BYTES + (MTP_BYTES if mtp else 0)
+def weights_gib(build: str, vision: bool = False, mtp: bool = False, loop: bool = False) -> float:
+    """What the build's own memory holds on the card (GiB): the `.strata` file, the MTP sidecar, the Loop file and the Vision encoder when wanted (Loop is off by default)."""
+    n = BUILD_BYTES[build] + (LOOP_BYTES if loop else 0) + (MTP_BYTES if mtp else 0)
     return n / GIB + (VISION_GPU_GIB if vision else 0.0)
 
 
-def vram_need_gib(build: str, ctx: int | None = None, vision: bool = False, mtp: bool = False) -> float:
+def vram_need_gib(build: str, ctx: int | None = None, vision: bool = False, mtp: bool = False, loop: bool = False) -> float:
     """The video memory to keep the whole build on the card."""
-    return weights_gib(build, vision, mtp) + kv_gib(ctx) + WORK_GIB
+    return weights_gib(build, vision, mtp, loop) + kv_gib(ctx) + WORK_GIB
 
 
 def ple_gib(ple: str) -> float:
     return PLE_BYTES[ple] / GIB
 
 
-def disk_gb(build: str, ple: str = "Q4", vision: bool = True, mtp: bool = True, loop: bool = True) -> float:
+def disk_gb(build: str, ple: str = "Q4", vision: bool = True, mtp: bool = True, loop: bool = False) -> float:
     """The download of one choice (GB, as the file sizes say)."""
     return gb(BUILD_BYTES[build] + PLE_BYTES[ple] + (VISION_BYTES if vision else 0) + (MTP_BYTES if mtp else 0) + (LOOP_BYTES if loop else 0))
 
@@ -120,9 +128,9 @@ def ple_for(build: str, ram_gib: float | None, vram_gib: float | None = None, *,
     return "Q8" if ram >= ple_gib("Q8") + spill + OS_RESERVE_GIB + PLE_Q8_RAM_EXTRA_GIB else "Q4"
 
 
-def mode_of(build: str, vram_gib: float | None, ram_gib: float, ple: str = "Q4", *, unified: bool = False, ctx: int | None = None, vision: bool = False, mtp: bool = False) -> str:
+def mode_of(build: str, vram_gib: float | None, ram_gib: float, ple: str = "Q4", *, unified: bool = False, ctx: int | None = None, vision: bool = False, mtp: bool = False, loop: bool = False) -> str:
     """"resident" / "hybrid" / "unified" / "short": where the build lives on this PC."""
-    need = vram_need_gib(build, ctx, vision, mtp)
+    need = vram_need_gib(build, ctx, vision, mtp, loop)
     if unified:
         return "unified" if need + ple_gib(ple) <= float(vram_gib or ram_gib or 0.0) - UMA_RESERVE_GIB else "short"
     spill = max(0.0, need - float(vram_gib or 0.0))
@@ -142,14 +150,14 @@ def recommend(vram_gib: float | None, ram_gib: float, *, unified: bool = False, 
 
 
 def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: int | None = None, disk_free_gb: float | None = None, build: str | None = None,
-           ple: str | None = None, vision: bool = True, mtp: bool = True, backend: str | None = None) -> dict:
+           ple: str | None = None, vision: bool = True, mtp: bool = True, loop: bool = False, backend: str | None = None) -> dict:
     """The whole answer for one PC: the chosen build and PLE table (the person's word wins over the rule), where it lives (`mode`), the files and the download, and the warnings.
     {"build", "ple", "mode", "mode_words", "vram_need_gib", "ram_need_gib", "download_gb", "files", "warnings", "recommended": {"build", "ple"}}."""
     rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx)
     b = build if build in BUILD_BYTES else rec["build"]
     p = ple if ple in PLE_BYTES else (rec["ple"] if not build or b == rec["build"] else ple_for(b, ram_gib, vram_gib, unified=unified, pool_gib=vram_gib if unified else None, ctx=ctx))
-    mode = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx, vision=False, mtp=mtp)
-    need = vram_need_gib(b, ctx, False, mtp)
+    mode = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx, vision=False, mtp=mtp, loop=loop)
+    need = vram_need_gib(b, ctx, False, mtp, loop)
     warnings: list[str] = []
     if unified:
         ram_need = need + ple_gib(p) + UMA_RESERVE_GIB
@@ -164,8 +172,8 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx
         warnings.append(f"{build} is bigger than this PC's memory suits (the rule recommends {rec['build']}).")
     if p == "Q8" and ple not in PLE_BYTES and mode == "short":
         p = "Q4"
-    files = [model_file_of(b), ple_file_of(p), "Qwen4-35B-A3B-Loop.safetensors"] + (["Qwen4-35B-A3B-Vision.strata"] if vision else []) + (["Qwen4-35B-A3B-MTP.strata"] if mtp else [])
-    dl = disk_gb(b, p, vision, mtp)
+    files = [model_file_of(b), ple_file_of(p)] + (["Qwen4-35B-A3B-Vision.strata"] if vision else []) + (["Qwen4-35B-A3B-MTP.strata"] if mtp else []) + (["Qwen4-35B-A3B-Loop.safetensors"] if loop else [])
+    dl = disk_gb(b, p, vision, mtp, loop)
     if disk_free_gb is not None and disk_free_gb < dl + DISK_MARGIN_GB:
         warnings.append(f"The download is {dl:.1f} GB and the disk has {disk_free_gb:.1f} GB free; free some space first.")
     return {"build": b, "ple": p, "mode": mode, "mode_words": MODE_WORDS[mode], "vram_need_gib": round(need, 2), "ram_need_gib": round(ram_need, 2), "download_gb": round(dl, 2),

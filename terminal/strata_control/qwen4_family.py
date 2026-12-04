@@ -41,6 +41,15 @@ PLE_FILES = {"Q4": "Qwen4-35B-A3B-PLE-Q4.gguf", "Q8": "Qwen4-35B-A3B-PLE-Q8_0.gg
 MTP_FILE = "Qwen4-35B-A3B-MTP.strata"
 VISION_FILE = "Qwen4-35B-A3B-Vision.strata"
 LOOP_FILE = "Qwen4-35B-A3B-Loop.safetensors"
+#: Loop (2 steps): the model's recurrent-depth adapter (147 MB).  When it is on, the engine runs a 2-step recurrent-depth pass (thinks each word twice: slower, a bit more accurate).  OFF by
+#: default; optional and small: the file is fetched and handed to the engine ONLY when Loop is on.  Shown only for Qwen4 with Strata's own quant.  CLI: `--loop on|off`, run config key `qwen4_loop`.
+DEFAULT_LOOP = False
+LOOP_STEPS = 2
+LOOP_CONFIG_KEY = "qwen4_loop"          # the run config's path of the Loop file when Loop is on (absent = off)
+LOOP_WORDS = "Loop (2 steps): thinks each word twice. Slower, a bit more accurate."
+#: the Loop file's format is strata_dual_coda_loop_v1 with bypass_effort_off = true: when Effort is Off the engine bypasses the loop, so the option has no effect there (Q4-LOOP sends the flags)
+LOOP_BYPASS_EFFORT_OFF = True
+LOOP_HELP = LOOP_WORDS + " It has no effect while Effort is Off."
 #: Q4-INTAKE vendors these (the tiktoken tokenizer and the chat template of the HF repo); the names are provisional until it reports
 TOKENIZER_FILE = "tokenizer.hf.json"
 CHAT_TEMPLATE_FILE = "chat_template.jinja"
@@ -50,6 +59,24 @@ MAX_CONTEXT = qwen4_fit.MAX_CONTEXT
 #: Thinking on / off follows the template's think tags (Q4-INTAKE reports them): `--thinking on|off` sets the default of the start, a request can still ask the other way.  Off until INTAKE says.
 THINKING = ("off", "on")
 DEFAULT_THINKING = "off"
+#: Qwen4's thinking has EFFORT LEVELS (owner's golden probes, bf16_evals): off / low / high / xhigh.  The setting is an Effort picker, not a plain on/off: the CLI word is `--effort off|low|high|xhigh`
+#: (and the run config key `effort`), the app menu says Off / Low / High / X-High.  The chat template decides how each level is passed (Q4-INTAKE reports it); EFFORT_TEMPLATE_VALUE is the one table
+#: of what a level becomes in the template's variables (None = INTAKE has not said yet, serve then passes the level word itself).  `thinking on` means High, `thinking off` means Off.
+EFFORTS = ("off", "low", "high", "xhigh")
+DEFAULT_EFFORT = "off"
+EFFORT_WORDS = {"off": "Off", "low": "Low", "high": "High", "xhigh": "X-High"}
+EFFORT_CONFIG_KEY = "effort"
+EFFORT_TEMPLATE_VALUE: dict = {"off": None, "low": None, "high": None, "xhigh": None}
+EFFORT_FROM_THINKING = {"off": "off", "on": "high"}
+
+
+def effort_of(word) -> str | None:
+    """A person's word (case, "x-high", "extra high", thinking on / off, true / false) as one of EFFORTS, None for anything else."""
+    w = str(word if word is not None else "").strip().lower().replace("_", "-").replace(" ", "-")
+    w = {"x-high": "xhigh", "extra-high": "xhigh", "extrahigh": "xhigh", "none": "off", "false": "off", "true": "on", "medium": None}.get(w, w)
+    if w in EFFORTS:
+        return w
+    return EFFORT_FROM_THINKING.get(w)
 #: MTP (the model's own multi-token-prediction layer, the sidecar file): Auto (the engine decides at start), On (forced), Off.  Like Ling's.
 DEFAULT_MTP = True
 MTP_MODES = ("auto", "on", "off")
@@ -61,6 +88,8 @@ BACKENDS = ("cuda", "hip", "metal")   # NVIDIA, AMD discrete (Windows and Linux 
 #: How each companion file is handed to the engine: {role: flag}.  PROVISIONAL, one table (CORE-API.md decides): the model is the engine's `--native` file like the other .strata families, the
 #: PLE table is `--ple-gguf` (the flag the Flash-Next engine already has), the sidecar `--mtp`, the picture shard `--vision`, the loop file `--loop`.
 ENGINE_FILE_FLAGS = {"model": "--native", "ple": "--ple-gguf", "mtp": "--mtp", "vision": "--vision", "loop": "--loop"}
+#: the engine's switch for the number of Loop steps, next to the file (PROVISIONAL like the table above)
+ENGINE_LOOP_STEPS_FLAG = "--loop-steps"
 ENGINE_FLAGS_VERIFIED = False         # flips to True when the flags above are the ones CORE-API.md names
 LICENSE_NOTE = "Qwen's base model terms (the model card of Qwen/Qwen4-35B-A3B, Hugging Face revision 849378c8db0d4537b7c6731738147378729d8920)"
 HF_REVISION = "849378c8db0d4537b7c6731738147378729d8920"
@@ -77,10 +106,60 @@ FILES = {
     "Qwen4-35B-A3B-PLE-Q4.gguf": (11_520_226_288, "2d98fe1c307fa80497dfc5e10ac47afddee0154a210f420431fe51831cda2c60"),
 }
 BUILD_ABOUT = {
+    "UD-Q4_K_XL": "Unsloth's UD-Q4_K_XL GGUF of the model (community-supported); prepared for the engine at install",
     "Compact": "the smallest build: for a 12 to 16 GB graphics card, or a Mac or PC with limited memory",
     "Balanced": "the middle build: for a 24 GB graphics card",
     "Ultra": "the best quality: for a card of 32 GB or more",
 }
+
+# ---- the fourth build: Unsloth's UD-Q4_K_XL GGUF (owner, 2026-12-04), run by the SAME strata-q4-lite engine through community PR #7774's path ----
+#: ALL VALUES HERE ARE PROVISIONAL until lane Q4-GGUF sends the exact repo, revision, sizes and sha256 (a size or sha of None = not pinned yet: any size is taken, nothing is verified by hash).
+#: ONE table.  The files: the model in two shards (shard 2 holds the PLE table, per_layer_token_embd 11.5 GB IQ4_NL, which the engine reads with --ple-gguf), the MTP sidecar
+#: MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf (setup builds the engine's rt file from it with tools/mtp_qwen4_rt.py) and mmproj-BF16.gguf for pictures.  Install runs tools/qwen4_split_gguf.py (it writes a
+#: 40-block trunk view, trunk40.gguf) and then iq_pack.  Engine argv: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4.
+GGUF_BUILDS = ("UD-Q4_K_XL",)
+GGUF_BUILD = "UD-Q4_K_XL"
+GGUF_TITLE = "UD-Q4_K_XL (Unsloth GGUF)"
+ALL_BUILDS = BUILDS + GGUF_BUILDS
+GGUF_REPO = "unsloth/Qwen4-35B-A3B-GGUF"                   # PROVISIONAL
+GGUF_REVISION = None                                         # PROVISIONAL: pinned when Q4-GGUF reports
+GGUF_FILES = {                                               # role -> (file name, bytes or None, sha256 or None); names PROVISIONAL
+    "shard1": ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", None, None),
+    "shard2": ("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", None, None),     # holds the PLE table
+    "mtp": ("MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", None, None),
+    "mmproj": ("mmproj-BF16.gguf", None, None),
+}
+GGUF_TRUNK_VIEW = "trunk40.gguf"                             # written by tools/qwen4_split_gguf.py beside the shards
+GGUF_MTP_RT = "mtp-rt"                                       # written by tools/mtp_qwen4_rt.py
+GGUF_SPLIT_TOOL = "tools/qwen4_split_gguf.py"
+GGUF_MTP_TOOL = "tools/mtp_qwen4_rt.py"
+GGUF_SPEC_ARGS = ["--spec", "4"]                             # PROVISIONAL: with --mtp <rt>
+GGUF_ABOUT = "Unsloth's UD-Q4_K_XL GGUF of the model, community-supported (the same engine reads it); setup prepares it for the engine, which takes a few minutes"
+
+
+def is_gguf_build(build) -> bool:
+    return build in GGUF_BUILDS
+
+
+def gguf_files_of(vision: bool = DEFAULT_VISION, mtp: bool = DEFAULT_MTP) -> list[str]:
+    """The file names of the GGUF build, in download order: shard 1, shard 2 (the PLE table), then the picture reader and the MTP sidecar when wanted."""
+    order = ["shard1", "shard2"] + (["mmproj"] if vision else []) + (["mtp"] if mtp else [])
+    return [GGUF_FILES[r][0] for r in order]
+
+
+def gguf_engine_args(trunk, ple_shard, *, mtp_rt=None, vision=None, loop=None, ctx=None) -> list[str]:
+    """The engine's arguments of the GGUF build: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4 when the sidecar is on."""
+    out = ["--native", str(trunk), "--native-dense-gguf", str(trunk), "--ple-gguf", str(ple_shard)]
+    if loop:
+        out += [ENGINE_FILE_FLAGS["loop"], str(loop), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS)]
+    if vision:
+        out += [ENGINE_FILE_FLAGS["vision"], str(vision)]
+    if mtp_rt:
+        out += [ENGINE_FILE_FLAGS["mtp"], str(mtp_rt)] + GGUF_SPEC_ARGS
+    if ctx:
+        out += ["--ctx", str(int(ctx))]
+    return out
+
 #: every file the family knows (any build, the PLE tables, the sidecar, the Vision shard, the Loop file)
 ALL_FILES = tuple(FILES)
 
@@ -99,11 +178,11 @@ def ple_file(ple: str = DEFAULT_PLE) -> str:
         raise KeyError(ple) from None
 
 
-def files_of(build: str | None = None, vision: bool = DEFAULT_VISION, mtp: bool = DEFAULT_MTP, ple: str | None = None, loop: bool = True) -> list[str]:
-    """The files one choice needs, in download order: the model, the PLE table, the Loop file, then the Vision shard and the MTP sidecar when wanted.  `build` None is the default build."""
+def files_of(build: str | None = None, vision: bool = DEFAULT_VISION, mtp: bool = DEFAULT_MTP, ple: str | None = None, loop: bool = DEFAULT_LOOP) -> list[str]:
+    """The files one choice needs, in download order: the model, the PLE table, then the Vision shard, the MTP sidecar and the Loop file when wanted (Loop only when on).  `build` None is the default build."""
     build = build or DEFAULT_BUILD
     ple = ple or DEFAULT_PLE
-    return [build_file(build), ple_file(ple)] + ([LOOP_FILE] if loop else []) + ([VISION_FILE] if vision else []) + ([MTP_FILE] if mtp else [])
+    return [build_file(build), ple_file(ple)] + ([VISION_FILE] if vision else []) + ([MTP_FILE] if mtp else []) + ([LOOP_FILE] if loop else [])
 
 
 def size_of(name: str) -> int | None:
@@ -122,7 +201,7 @@ def total_bytes(names) -> int:
 
 def model_key(build: str = DEFAULT_BUILD) -> str:
     """"Compact" -> the lower-case model id in a config's model_name: qwen4-35b-a3b-compact."""
-    if build not in MODEL_FILES:
+    if build not in ALL_BUILDS:
         raise KeyError(build)
     return TAG + build.lower()
 
@@ -132,8 +211,8 @@ def build_of_model_name(model_name: str | None) -> str | None:
     low = str(model_name or "").lower()
     if low == FAMILY:
         return DEFAULT_BUILD
-    for b in BUILDS:
-        if low == model_key(b):
+    for b in ALL_BUILDS:
+        if low == TAG + b.lower():
             return b
     return None
 
@@ -162,7 +241,7 @@ def engine_args(model: str | os.PathLike, *, ple: str | os.PathLike | None = Non
     if ple:
         out += [flags["ple"], str(ple)]
     if loop:
-        out += [flags["loop"], str(loop)]
+        out += [flags["loop"], str(loop), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS)]
     if vision:
         out += [flags["vision"], str(vision)]
     if mtp:
