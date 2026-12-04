@@ -16,12 +16,17 @@ export const QWEN4_FAMILY = 'qwen4-35b-a3b';
 export const QWEN4_COMPONENT = 'strata-q4-lite';
 /** The builds (terminal/strata_control/qwen4_family.py BUILDS). */
 export const QWEN4_MODELS = ['Compact', 'Balanced', 'Ultra'];
-/** The fourth build (owner, 2026-12-04): Unsloth's UD-Q4_K_XL GGUF, run by the same engine (qwen4_family.GGUF_BUILD). Never the recommended build, no PLE file of its own (shard 2 holds the table), its picture reader is
- *  mmproj-BF16.gguf; the host reads `--vision` and `--loop` from the args exactly as for the other builds. The model's name in a run config is qwen4-35b-a3b-ud-q4_k_xl. */
-export const QWEN4_GGUF_BUILD = 'UD-Q4_K_XL';
-export const QWEN4_GGUF_TITLE = 'UD-Q4_K_XL (Unsloth GGUF)';
-export const QWEN4_ALL_BUILDS = [...QWEN4_MODELS, QWEN4_GGUF_BUILD];
-export const isQwen4GgufBuild = model => String(model ?? '').toLowerCase().replace(/^qwen4-35b-a3b-/, '') === QWEN4_GGUF_BUILD.toLowerCase();
+/** Unsloth's GGUF builds (owner, 2026-12-04: "all quants able to be picked"; qwen4_family.GGUF_BUILDS, the first is the default pick GGUF_BUILD), run by the same engine with the same flow for every quant. Never the recommended
+ *  build, no PLE file of their own (shard 2 holds the table), the picture reader is mmproj-BF16.gguf; the host reads `--vision` and `--loop` from the args exactly as for the other builds. The model's name in a run config is
+ *  qwen4-35b-a3b-ud-q4_k_xl / -ud-iq4_xs / -ud-iq3_xxs. */
+export const QWEN4_GGUF_BUILDS = Object.freeze(['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS']);
+export const QWEN4_GGUF_BUILD = QWEN4_GGUF_BUILDS[0];
+export const QWEN4_GGUF_TITLES = Object.freeze({ 'UD-Q4_K_XL': 'UD-Q4_K_XL (Unsloth GGUF)', 'UD-IQ4_XS': 'UD-IQ4_XS (Unsloth GGUF)', 'UD-IQ3_XXS': 'UD-IQ3_XXS (Unsloth GGUF)' });
+export const QWEN4_GGUF_TITLE = QWEN4_GGUF_TITLES[QWEN4_GGUF_BUILD];
+export const QWEN4_ALL_BUILDS = [...QWEN4_MODELS, ...QWEN4_GGUF_BUILDS];
+/** The canonical GGUF build a model name means ("qwen4-35b-a3b-ud-iq4_xs" or "UD-IQ4_XS" -> "UD-IQ4_XS"), else null. */
+export const qwen4GgufBuildOf = model => { const w = String(model ?? '').toLowerCase().replace(/^qwen4-35b-a3b-/, ''); return QWEN4_GGUF_BUILDS.find(b => b.toLowerCase() === w) ?? null; };
+export const isQwen4GgufBuild = model => qwen4GgufBuildOf(model) !== null;
 /** The run config's key for the MTP sidecar (qwen4_family.MTP_CONFIG_KEY) and its mode word (MTP_MODE_KEY): "auto" (also when absent) or "on"; no path = off. */
 export const QWEN4_MTP_KEY = 'qwen4_mtp';
 export const QWEN4_MTP_MODE_KEY = 'qwen4_mtp_mode';
@@ -56,8 +61,8 @@ export const QWEN4_STRATA_READY = Object.freeze({ mtp: true, vision: false, loop
 export const QWEN4_STRATA_METAL_READY = Object.freeze({ mtp: true, vision: true, loop: true });
 /** The draft layer / pictures for a build on a backend: the GGUF build yes everywhere; a .strata tier by the standalone host's table (QWEN4_STRATA_READY), or on Metal by QWEN4_STRATA_METAL_READY. */
 const qwen4StrataTable = (backend, table, metalTable) => String(backend ?? '').toLowerCase() === 'metal' ? metalTable : table;
-export const qwen4MtpReady = (build, table = QWEN4_STRATA_READY, backend = undefined, metalTable = QWEN4_STRATA_METAL_READY) => String(build ?? '').toLowerCase() === 'ud-q4_k_xl' ? true : ['compact', 'balanced', 'ultra'].includes(String(build ?? '').toLowerCase()) && qwen4StrataTable(backend, table, metalTable).mtp === true;
-export const qwen4VisionReady = (build, table = QWEN4_STRATA_READY, backend = undefined, metalTable = QWEN4_STRATA_METAL_READY) => String(build ?? '').toLowerCase() === 'ud-q4_k_xl' ? true : ['compact', 'balanced', 'ultra'].includes(String(build ?? '').toLowerCase()) && qwen4StrataTable(backend, table, metalTable).vision === true;
+export const qwen4MtpReady = (build, table = QWEN4_STRATA_READY, backend = undefined, metalTable = QWEN4_STRATA_METAL_READY) => isQwen4GgufBuild(build) ? true : ['compact', 'balanced', 'ultra'].includes(String(build ?? '').toLowerCase()) && qwen4StrataTable(backend, table, metalTable).mtp === true;
+export const qwen4VisionReady = (build, table = QWEN4_STRATA_READY, backend = undefined, metalTable = QWEN4_STRATA_METAL_READY) => isQwen4GgufBuild(build) ? true : ['compact', 'balanced', 'ultra'].includes(String(build ?? '').toLowerCase()) && qwen4StrataTable(backend, table, metalTable).vision === true;
 export const QWEN4_STRATA_COMING_LABEL = 'Draft layer (MTP) - coming with the engine';
 export const QWEN4_STRATA_COMING_NOTE = 'Coming with the engine: the draft layer (MTP) and picture reading are not in the engine for this build yet. They stay off for now.';
 /** The K/V cache format (mirrors qwen4_family.py KV_CHOICES / KV_DEFAULT / KV_READY / KV_BACKENDS and src/lib/qwen4.ts; the host test pins the three): which formats a build takes and which it starts with. */
@@ -69,23 +74,24 @@ export const QWEN4_KV_BACKENDS = Object.freeze({ fp8: Object.freeze(['cuda']) })
 /** A backend whose engine has only some formats, for both sources: the Metal window stores K/V as int8 and nothing else, and --kv is ignored there (qwen4_family.py KV_BACKEND_CHOICES). */
 export const QWEN4_KV_BACKEND_CHOICES = Object.freeze({ metal: Object.freeze(['int8']) });
 export const QWEN4_KV_MAC_NOTE = 'On a Mac the context memory is int8 (the only format the Mac engine has).';
-const kvSource = build => String(build ?? '').toLowerCase() === 'ud-q4_k_xl' ? 'gguf' : 'strata';
+const kvSource = build => isQwen4GgufBuild(build) ? 'gguf' : 'strata';
 const kvReady = (src, k) => QWEN4_KV_READY[`${src}/${k}`] === true;
 export const qwen4KvChoices = (build, backend) => { const src = kvSource(build), be = String(backend || 'cuda').toLowerCase(); if (QWEN4_KV_BACKEND_CHOICES[be]) return [...QWEN4_KV_BACKEND_CHOICES[be]]; return QWEN4_KV_CHOICES[src].filter(k => kvReady(src, k) && (QWEN4_KV_BACKENDS[k] ?? [be]).includes(be)); };
 /** int8 where the engine takes it, else fp16 (what the engine allocates without a flag): qwen4_family.kv_default. */
 export const qwen4KvDefault = build => { const src = kvSource(build), word = QWEN4_KV_DEFAULT[src]; return kvReady(src, word) ? word : 'fp16'; };
 export const qwen4KvPick = (build, backend, kv, auto) => { const list = qwen4KvChoices(build, backend); if (QWEN4_KV_BACKEND_CHOICES[String(backend || '').toLowerCase()]) return list[0]; return kv && list.includes(kv) ? kv : auto && list.includes(auto) ? auto : qwen4KvDefault(build); };
-/** The Loop table's source of a build name: gguf for UD-Q4_K_XL, strata for the others. */
-export const qwen4LoopSource = build => String(build ?? '').toLowerCase() === 'ud-q4_k_xl' ? 'gguf' : 'strata';
+/** The Loop table's source of a build name: gguf for the three Unsloth quants, strata for the others. */
+export const qwen4LoopSource = build => isQwen4GgufBuild(build) ? 'gguf' : 'strata';
 /** Does the engine support Loop for this build on this backend (no backend means cuda; an unknown build or backend is false)? */
-export const qwen4LoopReady = (build, backend, table = QWEN4_LOOP_READY) => ['compact', 'balanced', 'ultra', 'ud-q4_k_xl'].includes(String(build ?? '').toLowerCase()) && table[`${qwen4LoopSource(build)}/${String(backend || 'cuda').toLowerCase()}`] === true;
+export const qwen4LoopReady = (build, backend, table = QWEN4_LOOP_READY) => (['compact', 'balanced', 'ultra'].includes(String(build ?? '').toLowerCase()) || isQwen4GgufBuild(build)) && table[`${qwen4LoopSource(build)}/${String(backend || 'cuda').toLowerCase()}`] === true;
 /** The build name of a saved run config: from its model name (qwen4-35b-a3b-<build>), else from the model file it names (Qwen4-35B-A3B-<Build>.strata, or a .gguf trunk = UD-Q4_K_XL), else null. */
 export function qwen4BuildOfConfig(config) {
-  const named = /^qwen4-35b-a3b-(compact|balanced|ultra|ud-q4_k_xl)$/i.exec(String(config?.model_name ?? ''));
-  if (named) return { compact: 'Compact', balanced: 'Balanced', ultra: 'Ultra', 'ud-q4_k_xl': 'UD-Q4_K_XL' }[named[1].toLowerCase()];
+  const named = /^qwen4-35b-a3b-(compact|balanced|ultra|ud-q4_k_xl|ud-iq4_xs|ud-iq3_xxs)$/i.exec(String(config?.model_name ?? ''));
+  if (named) return { compact: 'Compact', balanced: 'Balanced', ultra: 'Ultra' }[named[1].toLowerCase()] ?? qwen4GgufBuildOf(named[1]);
   const file = String(qwen4ModelArg(config) ?? ''), strata = /Qwen4-35B-A3B-(Compact|Balanced|Ultra)\.strata$/i.exec(file);
   if (strata) return strata[1][0].toUpperCase() + strata[1].slice(1).toLowerCase();
-  return /\.gguf$/i.test(file) ? 'UD-Q4_K_XL' : null;
+  const trunk = /trunk40-(UD-IQ4_XS|UD-IQ3_XXS)\.gguf$/i.exec(file);       // the trunk view of a quant other than the default (qwen4_family.gguf_trunk_view)
+  return /\.gguf$/i.test(file) ? (trunk ? qwen4GgufBuildOf(trunk[1]) : QWEN4_GGUF_BUILD) : null;
 }
 /** Loop is supported for the build and backend this run config names. */
 export const qwen4LoopReadyFor = (config, table = QWEN4_LOOP_READY) => qwen4LoopReady(qwen4BuildOfConfig(config), config?.backend, table);

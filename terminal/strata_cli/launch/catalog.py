@@ -500,8 +500,8 @@ class Catalog:
             from strata_control import ling32_family
             return list(ling32_family.CONTEXTS)
         if family == "qwen4-35b-a3b":
-            from strata_control import qwen4_family
-            return list(qwen4_family.CONTEXTS)
+            from strata_control import qwen4_fit
+            return qwen4_fit.contexts_for(model)                 # 1M for the UD GGUF builds, 512K for the .strata builds (one maximum per source)
         return self.contexts()
 
     def recommendation(self, hw: dict | None = None) -> dict:
@@ -609,7 +609,7 @@ class Catalog:
                                   if f.name in ling32_family.FILES) / 1e9
                     elif r.family == "qwen4-35b-a3b":
                         from strata_control import qwen4_family
-                        gguf_names = {v[0] for v in qwen4_family.GGUF_FILES.values()}
+                        gguf_names = {v[0] for v in qwen4_family.gguf_files(r.model).values()}      # this quant's shard 1 and the shared files
                         got = sum(f.stat().st_size for f in folder.iterdir()
                                   if f.name in qwen4_family.FILES or f.name in gguf_names) / 1e9
                     else:
