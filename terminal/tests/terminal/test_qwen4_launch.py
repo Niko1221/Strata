@@ -493,12 +493,13 @@ class LoopComing(unittest.TestCase):
 
     GGUF_CUDA = {("gguf", "cuda"): True}
 
-    def test_the_table_is_all_coming_in_this_release(self):
+    def test_only_the_gguf_cuda_combination_is_ready_in_this_release(self):
         self.assertEqual(set(F.LOOP_READY), {(s, b) for s in ("strata", "gguf") for b in ("cuda", "hip", "metal")})
-        self.assertFalse(any(F.LOOP_READY.values()))
+        self.assertEqual({k for k, v in F.LOOP_READY.items() if v}, {("gguf", "cuda")})
         for build in F.ALL_BUILDS:
             for be in (None, "cuda", "hip", "metal"):
-                self.assertFalse(F.loop_ready(build, be), (build, be))
+                want = F.loop_source(build) == "gguf" and be in (None, "cuda")             # no backend means cuda
+                self.assertEqual(F.loop_ready(build, be), want, (build, be))
         self.assertEqual((F.loop_source("UD-Q4_K_XL"), F.loop_source("Compact"), F.loop_source("Ultra")), ("gguf", "strata", "strata"))
         self.assertFalse(F.loop_ready("Nope", "cuda"))
         self.assertFalse(F.loop_ready("Compact", "sycl"))
@@ -526,10 +527,12 @@ class LoopComing(unittest.TestCase):
         s, notes = C.settings_from_args(a)
         self.assertEqual(s.loop, "on")                                       # whether it counts is decided per build and backend (check_qwen4, derive_config)
         cards = [{"vendor": "nvidia", "arch": 89, "vram_gb": 24}]
-        for model in ("Compact", "UD-Q4_K_XL"):
-            out = S.check_qwen4(S.LaunchSettings(family=FAM, model=model, loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
-            self.assertTrue(any(n.text == F.loop_coming_note(model, "cuda") for n in out), model)
-            self.assertFalse(any(n.text == F.LOOP_HELP for n in out))
+        out = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact", loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
+        self.assertTrue(any(n.text == F.loop_coming_note("Compact", "cuda") for n in out), "Compact")      # the .strata builds: no Loop on the standalone host yet
+        self.assertFalse(any(n.text == F.LOOP_HELP for n in out))
+        ready = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL", loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
+        self.assertTrue(any(n.text == F.LOOP_HELP for n in ready), "UD-Q4_K_XL on CUDA is ready in this release")
+        self.assertFalse(any(n.text == F.loop_coming_note("UD-Q4_K_XL", "cuda") for n in ready))
         with mock.patch.dict(F.LOOP_READY, self.GGUF_CUDA):
             gguf = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL", loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
             self.assertTrue(any(n.text == F.LOOP_HELP for n in gguf))        # ready here: the help line, not "coming"

@@ -45,7 +45,7 @@ export const QWEN4_LOOP_CHOICES = ['off', 'on'];
 /** THE Loop table (mirrors terminal/strata_control/qwen4_family.py LOOP_READY; src/lib/qwen4.ts mirrors it once more; tests/qwen4-family.test.mjs parses the Python dict and pins the three together): is Loop supported for a
  *  SOURCE of the model ("strata" = the Compact / Balanced / Ultra .strata builds, "gguf" = UD-Q4_K_XL) on a BACKEND of the engine? Keyed 'source/backend'. False = shown as "coming soon" and disabled, a request for `on` is written
  *  as off (no key, no flags, no download) and a saved key is stripped at the next Load. Loop runs only on the qwen4exp engine: 'gguf/cuda' flips to true when Q4-LOOP merges. */
-export const QWEN4_LOOP_READY = Object.freeze({ 'strata/cuda': false, 'strata/hip': false, 'strata/metal': false, 'gguf/cuda': false, 'gguf/hip': false, 'gguf/metal': false });
+export const QWEN4_LOOP_READY = Object.freeze({ 'strata/cuda': false, 'strata/hip': false, 'strata/metal': false, 'gguf/cuda': true, 'gguf/hip': false, 'gguf/metal': false });
 /** The Loop table's source of a build name: gguf for UD-Q4_K_XL, strata for the others. */
 export const qwen4LoopSource = build => String(build ?? '').toLowerCase() === 'ud-q4_k_xl' ? 'gguf' : 'strata';
 /** Does the engine support Loop for this build on this backend (no backend means cuda; an unknown build or backend is false)? */
