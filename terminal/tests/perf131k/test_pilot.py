@@ -9,7 +9,7 @@ import unittest
 import uuid
 import time
 
-MODULE = Path(os.environ.get("P01_PILOT_UNDER_TEST", Path(__file__).resolve().parents[2] /
+MODULE = Path(os.environ.get("P01_PILOT_UNDER_TEST", Path(__file__).resolve().parents[3] /
                              "tools/perf131k/pilot.py"))
 spec = importlib.util.spec_from_file_location("pilot_under_test", MODULE)
 pilot = importlib.util.module_from_spec(spec)

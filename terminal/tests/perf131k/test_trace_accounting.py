@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 SPEC = importlib.util.spec_from_file_location(
     "capture_trace", os.environ.get("P01_ANALYZER_UNDER_TEST", ROOT / "tools/perf131k/capture_trace.py")
 )

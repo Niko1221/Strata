@@ -19,7 +19,7 @@ def main() -> None:
     memory.length = ctypes.sizeof(memory)
     if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(memory)):
         raise OSError("child resource telemetry unavailable")
-    free = shutil.disk_usage(Path(__file__).resolve().parents[2]).free
+    free = shutil.disk_usage(Path(__file__).resolve().parents[3]).free
     if memory.avail_phys < 768 * 1024**2 or memory.avail_page < 1024**3 or free < 5 * 1024**3:
         raise RuntimeError("child fixture gate blocked")
     sys.stdout.write(

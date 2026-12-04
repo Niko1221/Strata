@@ -20,7 +20,7 @@ def main():
     label, *targets = sys.argv[1:]
     if not label.replace("-", "").isalnum() or not targets:
         raise ValueError("unique label and explicit unittest targets required")
-    root = Path(__file__).resolve().parents[2]
+    root = Path(__file__).resolve().parents[3]
     dest = Path("H:/Strata/evidence/p01-b3-diagnostics-20261026/tests") / label
     dest.mkdir(parents=True, exist_ok=False)
     paths = [root / p for p in (

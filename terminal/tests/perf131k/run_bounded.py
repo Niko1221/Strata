@@ -60,7 +60,7 @@ def main() -> int:
     args = parser.parse_args()
     if not 0 < args.timeout <= 60 or not args.command:
         raise ValueError("command and timeout in (0,60] required")
-    root = Path(__file__).resolve().parents[2]
+    root = Path(__file__).resolve().parents[3]
     if root.drive.upper() != "H:" or not args.label.replace("-", "").isalnum():
         raise ValueError("H-side checkout and simple evidence label required")
     destination = root / "_docs/perf131k/tests"

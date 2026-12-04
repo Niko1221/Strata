@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import unittest
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 SPEC = importlib.util.spec_from_file_location("capture_trace", ROOT / "tools/perf131k/capture_trace.py")
 TRACE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(TRACE)

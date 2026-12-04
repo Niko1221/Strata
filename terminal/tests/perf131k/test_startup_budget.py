@@ -1,9 +1,14 @@
 """CPU-only checks of phase overlap; no model, Job or large allocations."""
 
+import sys
 import unittest
 from pathlib import Path
 
-from tools.perf131k.startup_budget import (
+# the repo root's tools/ package (tools/perf131k/startup_budget.py), which is not on the path when pytest
+# runs from terminal/: the same insertion tools/test_*.py already makes.
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+from tools.perf131k.startup_budget import (  # noqa: E402
     DIAGNOSTIC_JOB_LIMIT, PHASES, direct_scratch_bound, evaluate, stage_payload_bound,
 )
 
@@ -17,7 +22,7 @@ def proposed(events=None, reserve=1024, limit=DIAGNOSTIC_JOB_LIMIT):
 
 class StartupBudgetTests(unittest.TestCase):
     def test_scratch_formula_is_bound_to_current_native_constants(self):
-        source = (Path(__file__).resolve().parents[2] / "src/core/expert_source.cpp").read_text(encoding="utf-8")
+        source = (Path(__file__).resolve().parents[3] / "src/core/expert_source.cpp").read_text(encoding="utf-8")
         direct = source.split("bool FileExpertSource::read_direct(", 1)[1].split("#elif defined(__linux__)", 1)[0]
         self.assertIn("kSector = 4096, kGap = 1ull << 20, kMerge = 32ull << 20", direct)
         self.assertIn("x.a0 <= end + kGap", direct)

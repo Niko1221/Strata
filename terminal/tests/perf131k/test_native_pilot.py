@@ -14,7 +14,7 @@ if os.environ.get("P01_NATIVE_UNDER_TEST"):
     native = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = native
     spec.loader.exec_module(native)
-    native.ROOT = Path(__file__).resolve().parents[2]  # Keep mutant input location equivalent to the real checkout.
+    native.ROOT = Path(__file__).resolve().parents[3]  # Keep mutant input location equivalent to the real checkout.
 
 
 class NativePilotTests(TestCase):

@@ -13,7 +13,7 @@ import uuid
 from tools.perf131k import windows_job as job
 from tools.perf131k import native_pilot as native
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 
 
 def load_override(name, module, key):

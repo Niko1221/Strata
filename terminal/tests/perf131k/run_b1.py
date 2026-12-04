@@ -21,7 +21,7 @@ def main():
     label = sys.argv[1]
     if not label.replace("-", "").isalnum():
         raise ValueError("simple unique label required")
-    root = Path(__file__).resolve().parents[2]
+    root = Path(__file__).resolve().parents[3]
     destination = Path("H:/Strata/evidence/p01-b1-20261026/tests") / label
     destination.mkdir(parents=True, exist_ok=False)
     paths = [root / p for p in ("serve/server.py", "serve/perf131k_e2e.py",

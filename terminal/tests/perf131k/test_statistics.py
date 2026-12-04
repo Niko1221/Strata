@@ -7,7 +7,11 @@ import sys
 import tempfile
 import unittest
 
-from tools.perf131k import statistics as stats
+# the repo root's tools/ package (tools/perf131k/statistics.py), which is not on the path when pytest runs
+# from terminal/: the same insertion tools/test_*.py already makes.
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+from tools.perf131k import statistics as stats  # noqa: E402
 
 
 def fixture(stage="full"):
@@ -163,7 +167,7 @@ class StatisticsTests(unittest.TestCase):
 
     def test_cli_valid_synthetic_uses_canonical_digest_not_raw_file(self):
         manifest, rows, frozen = fixture()
-        with tempfile.TemporaryDirectory(prefix="statistics-test-", dir=Path(__file__).resolve().parents[2]) as directory:
+        with tempfile.TemporaryDirectory(prefix="statistics-test-", dir=Path(__file__).resolve().parents[3]) as directory:
             root = Path(directory)
             (root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
             (root / "runs.json").write_text(json.dumps(rows), encoding="utf-8")
@@ -181,7 +185,7 @@ class StatisticsTests(unittest.TestCase):
             self.assertNotIn("endpoints", json.loads(result.stdout))
 
     def test_protocol_keeps_real_execution_not_run(self):
-        protocol = json.loads((Path(__file__).resolve().parents[2] /
+        protocol = json.loads((Path(__file__).resolve().parents[3] /
                                "docs/perf131k-statistical-protocol.json").read_text())
         self.assertEqual(protocol["status"], "DESIGN_NOT_RUN")
         gate = protocol["full_qualification_gate"]
