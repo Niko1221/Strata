@@ -933,7 +933,7 @@ class Strata:
             S = self.setup_module()
             return {"about": d["models"][model]["about"], "download_gb": round(S.qwen4_gguf_download_gb(qwen4_family.DEFAULT_VISION, qwen4_family.DEFAULT_MTP, build=model), 1), "ram_gb": d["models"][model]["ram_gb"],
                     "arena_gb": round(qwen4_fit.gguf_trunk_bytes(model) / 1e9, 1), "vision": qwen4_family.DEFAULT_VISION, "engine": None, "families": (family,), "context_fit": None, "qwen4": True,
-                    "footprint_gb": round((qwen4_fit.gguf_trunk_bytes(model) + qwen4_fit.GGUF_PLE_BYTES) / 1e9, 1), "format": "gguf", "label": qwen4_family.gguf_title(model)}
+                    "footprint_gb": round((qwen4_fit.gguf_trunk_bytes(model) + qwen4_fit.gguf_ple_bytes(model)) / 1e9, 1), "format": "gguf", "label": qwen4_family.gguf_title(model)}
         vis4, mtp4 = qwen4_family.DEFAULT_VISION and qwen4_family.vision_ready(model), qwen4_family.DEFAULT_MTP and qwen4_family.mtp_ready(model)      # a .strata build: no Vision shard or MTP sidecar until the engine takes them
         names = qwen4_family.files_of(model, vision=vis4, mtp=mtp4, ple=qwen4_family.DEFAULT_PLE)
         foot = round(qwen4_fit.vram_need_gib(model) * qwen4_fit.GIB_TO_GB + qwen4_fit.PLE_BYTES["Q4"] / 1e9, 1)

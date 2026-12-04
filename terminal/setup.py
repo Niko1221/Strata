@@ -11170,7 +11170,7 @@ QWEN4_FAMILIES = {
         "license": qwen4_family.LICENSE_NOTE,
         "models": {**{b: {"about": qwen4_family.BUILD_ABOUT[b], "ram_gb": int(-(-qwen4_fit.disk_gb(b, "Q4", False, False, False) // 1))} for b in qwen4_family.BUILDS},
                    # Unsloth's GGUF quants (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS): never recommended by the rule; the second file holds the PLE table
-                   **{b: {"about": qwen4_family.BUILD_ABOUT[b], "ram_gb": int(-(-(qwen4_fit.gguf_trunk_bytes(b) + qwen4_fit.GGUF_PLE_BYTES) // 10 ** 9))} for b in qwen4_family.GGUF_BUILDS}},
+                   **{b: {"about": qwen4_family.BUILD_ABOUT[b], "ram_gb": int(-(-(qwen4_fit.gguf_trunk_bytes(b) + qwen4_fit.gguf_ple_bytes(b)) // 10 ** 9))} for b in qwen4_family.GGUF_BUILDS}},
     }
 }
 
@@ -11301,7 +11301,7 @@ def qwen4_gguf_bytes(role: str, build: str | None = None) -> int:
     pinned = qwen4_family.gguf_files(build)[role][1]
     if pinned:
         return int(pinned)
-    return {"shard1": qwen4_fit.gguf_trunk_bytes(build), "shard2": qwen4_fit.GGUF_PLE_BYTES, "mmproj": qwen4_fit.GGUF_MMPROJ_BYTES, "mtp": qwen4_fit.GGUF_MTP_BYTES}[role]
+    return {"shard1": qwen4_fit.gguf_trunk_bytes(build), "shard2": qwen4_fit.gguf_ple_bytes(build), "mmproj": qwen4_fit.GGUF_MMPROJ_BYTES, "mtp": qwen4_fit.GGUF_MTP_BYTES}[role]
 
 
 def qwen4_gguf_download_gb(vision: bool = True, mtp: bool = True, loop: bool = False, build: str | None = None) -> float:
@@ -11317,7 +11317,7 @@ def qwen4_gguf_advise(vram_gib, ram_gib, *, unified: bool = False, ctx=None, vis
     need, ram_need, mode = F.gguf_plan(vram_gib, ram_gib, unified=unified, ctx=ctx, mtp=mtp, loop=loop, kv=kv or qwen4_family.kv_default(build), build=build)       # the one rule (qwen4_fit.gguf_plan)
     warnings = []
     if mode == "drive":
-        warnings.append(f"{build} needs about {ram_need:.0f} GiB of memory in all (video memory and RAM together); this PC has less, so it may not load or may be very slow. A smaller build is better here.")
+        warnings.append(f"{build} needs about {ram_need:.0f} GiB of memory in all (video memory and RAM together); this PC has less, so the experts that do not fit are read from the drive as they are needed: it runs, but slower. A smaller build is faster here.")
     elif not unified and vram_gib and vram_gib < F.gguf_vram_min_gib(build):
         slots = F.gguf_expert_slots(vram_gib)
         warnings.append(f"A card of {vram_gib:.0f} GB holds only part of {build}" + (f" (about {slots} of the {F.GGUF_EXPERT_SLOTS_TOTAL} expert slots)" if slots else "") + "; the rest of the model is read from RAM, which is slower.")
@@ -11892,7 +11892,8 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
                 say(f"  {i}) {r['build']:9s} {qwen4_family.BUILD_ABOUT[r['build']]}; download {r['download_gb']:.0f} GB   <- {qwen4_fit.MODE_WORDS[r['mode']]}"
                     + ("   (recommended)" if r["recommended"] else ""))
             for i, g in enumerate(qwen4_family.GGUF_BUILDS, len(qwen4_family.BUILDS) + 1):          # Unsloth's quants are offered, never recommended
-                say(f"  {i}) {g:9s} {qwen4_family.BUILD_ABOUT[g]}; download about {qwen4_gguf_download_gb(build=g):.0f} GB")
+                _mode = qwen4_fit.gguf_plan(None if unified else vram_gib, ram_gib, unified=unified, ctx=None, mtp=True, build=g)[2]       # the fit hint: where this PC would hold the quant (never a block)
+                say(f"  {i}) {g:9s} {qwen4_family.BUILD_ABOUT[g]}; download about {qwen4_gguf_download_gb(build=g):.0f} GB   <- {qwen4_fit.MODE_WORDS[_mode]}")
             model = qwen4_family.ALL_BUILDS[int(ask("Which build?", [str(i) for i in range(1, len(qwen4_family.ALL_BUILDS) + 1)], str(qwen4_family.BUILDS.index(rec["build"]) + 1), a.yes)) - 1]
     ok(f"size: {model}")
     loop_on = qwen4_loop_wanted(a, model, backend)       # Loop counts only where the engine supports it for this build and backend (qwen4_family.LOOP_READY)
