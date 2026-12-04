@@ -219,8 +219,16 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
         // the GGUF-native MTP block: eh_proj over concat(enorm(embedding), hnorm(hidden))
         add("nextn.eh_proj.weight", {2 * N, N});
         add("nextn.enorm.weight", {N});
-        add("nextn.hnorm.weight", {N});
-        add("nextn.shared_head_norm.weight", {N});
+        if (g.hc > 0) {
+            const int64_t H = g.hc * N;
+            add("nextn.hnorm.weight", {H});
+            add("nextn.hc_head_norm.weight", {H});
+            add("nextn.hc_head_down.weight", {H, g.hc_lr});
+            add("nextn.hc_head_up.weight", {g.hc_lr, H});
+        } else {
+            add("nextn.hnorm.weight", {N});
+            add("nextn.shared_head_norm.weight", {N});
+        }
     }
     return t;
 }
