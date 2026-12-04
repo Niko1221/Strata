@@ -59,7 +59,8 @@ public:
     bool init(GpuModel& model, const EngineOptions& opt, strata::kernels::PleTable* ple, std::string& err);
     void destroy();
 
-    void set_graphs(bool on);            // Q4-ELASTIC: off while the SSD tier is attached (it synchronises the stream at every MoE layer: nothing may be captured)
+    void set_graphs(bool on);
+    bool window_graphs() const;          // the verify windows run as graphs (STRATA_Q4_SPEC_WIN=graph, or the decode graphs are on)            // Q4-ELASTIC: off while the SSD tier is attached (it synchronises the stream at every MoE layer: nothing may be captured)
     void reset();                        // empty context: position 0, zero recurrent state / histories / caches
     // the owner's Loop (opt.loop_passes >= 2): true = the next forward() calls run the stock single pass (--serve: a request with loop_passes=1).  Change it only on an empty context (reset()).
     void set_loop_bypass(bool b);

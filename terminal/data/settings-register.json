@@ -57202,6 +57202,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_SPEC_WIN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 210,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_mtp.cu",
+     "line": 702,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "a9eb8f2ac7",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "a9eb8f2ac7",
+   "last_date": "2026-12-04",
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "strata-q4-lite: eager runs the MTP verify windows without graphs (HIP turns the decode graphs off, so --mtp never drafted in --serve there); graph captures only the windows. Unset: windows only with the decode graphs.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_TC_MIN_N",
    "backends": [
     "cuda-hip",

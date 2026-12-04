@@ -116,6 +116,7 @@ struct Q4Engine::Impl {
     size_t embrow_bytes = 0;
     MoeScratch moe;
     unsigned int* rctr = nullptr;   // the fused router's ticket counter
+    bool win_any = true, win_graphs = true;   // speculative windows allowed / run as graphs (STRATA_Q4_SPEC_WIN; default: both follow `graphs`)
     bool graphs = true, graph_ready = false, gdn_pos_dirty = false, has_ple = false;
     std::vector<cudaGraphExec_t> gexec;   // decode graphs: one per segment between two eager points
     std::vector<float> ple_host;
@@ -205,6 +206,12 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
 #else
     I.graphs = std::getenv("STRATA_Q4_GRAPH") == nullptr || std::getenv("STRATA_Q4_GRAPH")[0] != '0';
 #endif
+    {   // STRATA_Q4_SPEC_WIN=eager: MTP verify windows without graphs (eagerly); =graph: windows as graphs, plain decode as STRATA_Q4_GRAPH says.  Unset: windows only with the decode graphs (as before)
+        const char* sw = std::getenv("STRATA_Q4_SPEC_WIN");
+        const bool eager = sw && std::strcmp(sw, "eager") == 0, wg = sw && std::strcmp(sw, "graph") == 0;
+        I.win_any = I.graphs || eager || wg;
+        I.win_graphs = I.graphs || wg;
+    }
     if (has_ple) {
         const size_t pe = static_cast<size_t>(c.ple_dim);
         ok = dalloc(&I.ple_emb, M * pe, "ple_emb", err) && dalloc(&I.ple_embr, M * pe, "ple_embr", err) && dalloc(&I.ple_key, M * HD, "ple_key", err) && dalloc(&I.ple_kn, M * HD, "ple_kn", err) && dalloc(&I.ple_qn, M * HD, "ple_qn", err) &&
@@ -236,6 +243,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         opt.loop_core_end = I.loop->core_end();
         if (!dalloc(&I.loop_anchor, M * HD, "loop anchor", err) || !dalloc(&I.loop_mprev, M * HD, "loop mprev", err)) return false;
         I.graphs = false;   // the decode graphs know nothing of the extra passes
+        I.win_any = I.win_graphs = false;
         std::fprintf(stderr, "q4lite: %s\n", I.loop->summary().c_str());
     }
     I.mix = make_mixers();
@@ -290,7 +298,8 @@ void Q4Engine::destroy() {
 void Q4Engine::set_loop_bypass(bool b) { p_->loop_bypass = b; }
 bool Q4Engine::loop_loaded() const { return p_->loop != nullptr; }
 
-void Q4Engine::set_graphs(bool on) { if (p_) p_->graphs = on && p_->graphs; }
+void Q4Engine::set_graphs(bool on) { if (p_) { p_->graphs = on && p_->graphs; p_->win_any = on && p_->win_any; p_->win_graphs = on && p_->win_graphs; } }
+bool Q4Engine::window_graphs() const { return p_ && p_->win_graphs; }
 
 void Q4Engine::reset() {
     Impl& I = *p_;
@@ -509,9 +518,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         };
         bool ok = true;
         if (I.win_sample) {
-            if (I.win_stateS[N] == 0 || !I.graphs) {
+            if (I.win_stateS[N] == 0 || !I.win_graphs) {
                 ok = body_verify(s);
-                if (ok && I.graphs) I.win_stateS[N] = 1;
+                if (ok && I.win_graphs) I.win_stateS[N] = 1;
             } else {
                 if (I.win_stateS[N] == 1) {
                     ok = capture_graph(I.gwinS[N], body_verify);
@@ -519,9 +528,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 }
                 ok = ok && cu_ok(cudaGraphLaunch(I.gwinS[N], s), "window graph launch", err);
             }
-        } else if (I.win_state[N] == 0 || !I.graphs) {
+        } else if (I.win_state[N] == 0 || !I.win_graphs) {
             ok = body_verify(s) && body_commit(s);
-            if (ok && I.graphs) I.win_state[N] = 1;
+            if (ok && I.win_graphs) I.win_state[N] = 1;
         } else {
             if (I.win_state[N] == 1) {
                 ok = capture_graph(I.gwin[N], body_verify) && capture_graph(I.gcom[N], body_commit);
@@ -737,7 +746,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     return true;
 }
 
-bool Q4Engine::window_ok(int N) const { return m_ && p_->mix && p_->graphs && N >= 2 && N <= 16 && N <= opt.max_tokens && N <= opt.logits_rows && p_->mix->window_graph_ok(N); }
+bool Q4Engine::window_ok(int N) const { return m_ && p_->mix && p_->win_any && N >= 2 && N <= 16 && N <= opt.max_tokens && N <= opt.logits_rows && p_->mix->window_graph_ok(N); }
 
 bool Q4Engine::spec_launch(const int* ids, int N, std::string& err, bool sample) {
     Impl& I = *p_;
@@ -773,9 +782,9 @@ bool Q4Engine::spec_commit_keep(int keep, int next_tok, std::string& err) {
         if (I.ple && I.has_ple) gpu::ple_hist_commit(I.ple_gvn, I.ple_hist, I.ple_tmp, I.d_keep, c.hcD(), c.ple_conv_k, c.ngram, st);
         return true;
     };
-    if (I.win_stateCS[N] == 0 || !I.graphs) {
+    if (I.win_stateCS[N] == 0 || !I.win_graphs) {
         const bool ok = body(s);
-        if (ok && I.graphs) I.win_stateCS[N] = 1;
+        if (ok && I.win_graphs) I.win_stateCS[N] = 1;
         return ok;
     }
     if (I.win_stateCS[N] == 1) {

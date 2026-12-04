@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -697,7 +698,9 @@ void make_dist(const float* lg_in, int V, const SpecSampling& q, const std::vect
 
 
 // ------------------------------------------------------------------------------------------------ the decoder (CLI and serve)
-SpecDecoder::SpecDecoder(Q4Engine& e, Q4Mtp& m, int K) : eng_(e), mtp_(m), K_(K) {}
+SpecDecoder::SpecDecoder(Q4Engine& e, Q4Mtp& m, int K) : eng_(e), mtp_(m), K_(K) {
+    if (std::getenv("STRATA_Q4_SPEC_WIN")) mtp_.set_graphs(eng_.window_graphs());   // the drafter's graphs follow the windows' only when the switch is set (unset: as before)
+}
 
 void SpecDecoder::reset() {
     mtp_.reset();
