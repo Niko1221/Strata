@@ -57403,6 +57403,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_ELASTIC_KEEP",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_kv_elastic.cu",
+     "line": 135,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-04",
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "strata-q4-lite on HIP: ON by default. The KV chunks grown past the start size stay mapped after a request instead of going back to the expert range (the remap faults on the ROCm 7.10 to 7.13 runtimes, #7884); 0 restores the hand-back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_FUSED",
    "backends": [
     "cuda-hip"
