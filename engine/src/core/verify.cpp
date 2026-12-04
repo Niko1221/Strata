@@ -412,6 +412,7 @@ bool batch_attn_rows_on() { static const bool v = env_nonzero("STRATA_BATCH_ATTN
 bool batch_gdn_groups_on() { static const bool v = env_nonzero("STRATA_BATCH_GDN_GROUPS"); return v; }
 #define g_batch_attn_rows (batch_attn_rows_on())
 #define g_batch_gdn_groups (batch_gdn_groups_on())
+bool batch_gdn_deferred_on() { static const bool v = env_on("STRATA_GDN_DEFERRED"); return v; }
 
 // every row of a batch window is another slot's (no slot has proposal rows)
 bool one_row_per_slot(const int* rows, int S) {
@@ -2441,6 +2442,41 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         gg.keep[gg.n] = keep_rows ? one_ : nullptr;   // STRATA_BATCH_SELF_COMMIT: the window keeps its one-row groups itself
                         ++gg.n;
                     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                    bool deferred = batch_gdn_deferred_on() && keep_rows;
+                    for (int t = tb; deferred && t < te;) {
+                        const int first = t;
+                        while (t < te && brow_[t] == brow_[first]) ++t;
+                        SessionState& sx = slot_ss(first);
+                        deferred = t - first == 1 && sx.gdn_defer != nullptr;
+                    }
+                    if (deferred) {
+                        strata::kernels::GdnDeferredGroups dg;
+                        for (int t = tb; t < te; ++t) {
+                            SessionState& sx = slot_ss(t);
+                            const size_t index = (size_t)(gi - sx.gdn_ord0);
+                            dg.state[dg.n] = gg.state[dg.n];
+                            dg.deferred[dg.n] = static_cast<strata::kernels::GdnDeferredHead*>(sx.gdn_defer) + index * HV;
+                            dg.first[dg.n] = t;
+                            dg.ntok[dg.n++] = 1;
+                        }
+                        strata::kernels::gdn_step_norm_groups_deferred(dg, hb, (int) C, gate, beta, z_,
+                            (const float*) wnm->data, EPS, y_, (int) HK, (int) HV, cs);
+                    } else {
+                        for (int t = tb; t < te;) {
+                            const int first = t;
+                            while (t < te && brow_[t] == brow_[first]) ++t;
+                            slot_ss(first).flush_gdn_deferred_layer(gi, cs);
+                        }
+                        if (g_qfuse() && !keep_rows && tb == 0) {
+                            strata::kernels::gdn_step_norm_groups_q8(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
+                                                                     y_, (int) HK, (int) HV, false, cs, false, (void*) xq_);
+                            gdn_q_done = true;
+                        } else
+                            strata::kernels::gdn_step_norm_groups(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
+                                                                  y_, (int) HK, (int) HV, keep_rows, cs);
+                    }
+#else
 #if !defined(STRATA_GPU_METAL)
                     if (g_qfuse() && !keep_rows && tb == 0) {
                         strata::kernels::gdn_step_norm_groups_q8(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
@@ -2450,12 +2486,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                     strata::kernels::gdn_step_norm_groups(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
                                                           y_, (int) HK, (int) HV, keep_rows, cs);
+#endif
                 } else
                 if (batch_rec_) {   // each slot's recurrence over its own proposed-token group
                     for (int t = tb; t < te;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         SessionState& sx = slot_ss(first);
+                        sx.flush_gdn_deferred_layer(gi, cs);
                         float* stx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats;
                         gdn_step_norm_multi(stx, hb + (size_t) first * C, (int) C, gate + (size_t) first * HV,
                                             beta + (size_t) first * HV, z_ + (size_t) first * ZV,
@@ -2465,14 +2503,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 } else
 #if !defined(STRATA_GPU_METAL)
                 if (tree_rec_ && !tree_seq_gdn_) {
+                    ss.flush_gdn_deferred_layer(gi, cs);
                     gdn_tree_wy_norm(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_,
                                      (int) HK, (int) HV, te, d_tree_parent_, d_tree_anc_, cs,
                                      g_qfuse() ? (void*) xq_ : nullptr,
                                      d_tree_parent_ + strata::spec::TreePlan::kMaxT);
                 } else
 #endif
-                gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
-                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
+                {
+                    ss.flush_gdn_deferred_layer(gi, cs);
+                    gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
+                                        (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
+                }
                 stamp(l, 6, grp);
                 // STRATA_QFUSE: done above by gdn_step_norm_multi (solo) or gdn_step_norm_groups_q8 (batch, tb==0);
                 // fallback batch paths pass no q8_1 destination (#1139) and quantize here as without QFUSE.
@@ -4331,6 +4373,7 @@ bool Verifier::capture_commit(std::string& err) {
     }
     bool ok = true;
     try {
+        ss.flush_gdn_deferred(cs_);
         copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cs_);
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
@@ -5946,6 +5989,23 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     std::fprintf(stderr, "strata verify: batch windows of up to %d sequences, run slot by slot in the Metal window\n", (int) slots.size());
     return true;
 #endif
+#if !defined(STRATA_USE_HIP)
+    if (batch_gdn_deferred_on()) {
+        for (size_t i = 0; i < slots.size(); ++i) {
+            for (size_t j = 0; j < i; ++j)
+                if (slots[i] == slots[j] || (slots[i]->gdn_alloc > 0 && slots[i]->gdn_state == slots[j]->gdn_state)) {
+                    err = "verify: deferred GDN requires independent batch slot states"; return false;
+                }
+        }
+        for (SessionState* x : slots) {
+            if (x == ss_) { err = "verify: deferred GDN requires separate batch slot sessions"; return false; }
+            if (!x->init_gdn_deferred(*g_, device_, err)) return false;
+        }
+        if (!g_batch_gdn_groups || !g_batch_self_commit)
+            std::fprintf(stderr, "strata verify: deferred GDN needs STRATA_BATCH_GDN_GROUPS=1 and "
+                                 "STRATA_BATCH_SELF_COMMIT=1 for the one-row fast path\n");
+    }
+#endif
     const strata::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t S = (int64_t) slots.size(), CB = 2 + max_t_;
     const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim, nQ = g_->n_qsa_layers();
@@ -6058,6 +6118,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                     while (t < S && rows[t] == rows[first]) ++t;
                     SessionState& sx = *slots_[(size_t) rows[first]];
                     const int32_t* keep = commitb_ + (size_t) rows[first] * CB;
+                    sx.flush_gdn_deferred_layer(gdn_index, cs_);
                     float* state = sx.gdn_state + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats;
                     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                     gdn_conv_commit(conv, qkv_L_ + (size_t) gdn_index * MT * C + (size_t) first * C,
@@ -6251,6 +6312,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                         while (t < S && rows[t] == rows[first]) ++t;
                         SessionState& sx = *slots_[(size_t) rows[first]];
                         const int32_t* keep = commitd_ + (size_t) rows[first] * CB;
+                        sx.flush_gdn_deferred_layer(gdn_index, cs_);
                         float* state = sx.gdn_state + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats;
                         float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                         const int64_t row = gdn_index * R + hbase + first;
