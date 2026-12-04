@@ -541,11 +541,6 @@ __global__ void __launch_bounds__(128) k_debug_dot(int code, const uint8_t* __re
 std::mutex g_mu;
 const uint32_t* g_e8p_dev[64] = {};
 
-void check(cudaError_t e, const char* what) {
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "q4lite: %s failed: %s\n", what, cudaGetErrorString(e));
-        std::abort();
-    }
 }
 
 const uint32_t* e8p_dev() {
