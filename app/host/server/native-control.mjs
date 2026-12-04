@@ -1083,23 +1083,46 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    try{
     if(typeof args.pauseAgentsOnce==='function')await args.pauseAgentsOnce();
     if(instances.size){unloaded=true;for(const id of [...instances.keys()])await unload(id,true);}
-    const done=await control.update({engine:false,control:true,onEvent,signal:job.abort.signal});
+    /* The app update is already downloaded and verified here (appUpdater.download above). The Control step and the forced engine step come BEFORE the installer, and until now
+       a failure in either (the update lock, a Control archive that does not unpack, an engine whose test start fails) ended the whole job: the downloaded app update was dropped,
+       the card offered it again, and the same failure came back on every press ("it starts loading, stops, and does it again", 0.2.26 -> 0.2.27 reports). With an app update
+       waiting, those two steps are best effort: a failure is written to the update log and said in the summary, and the installer still runs. Without an app update the
+       Control or engine update is all that was asked for, and its failure is the job's error as before. */
+    const appWaiting=verdict.available&&!!appUpdater;
+    const sideFailures=[];
+    const bestEffort=async(label,run)=>{
+     try{return await run();}
+     catch(error){
+      if(!appWaiting||job.abort.signal.aborted||job.state!=='running')throw error;
+      const text=String(error?.message??error).slice(0,300);
+      sideFailures.push(`${label}: ${text}`);
+      updateLog(`${label} failed (${text}); the app update goes on`);
+      return null;
+     }
+    };
+    const done=(await bestEffort('Control step',()=>withUpdateLock(job,()=>control.update({engine:false,control:true,onEvent,signal:job.abort.signal}))))??{results:[]};
     updateLog(`Control step finished (seamless): ${updateSummary(done)}`);
     const controlChanged=(done.results??[]).some(x=>x.status==='updated');
     if(controlChanged||!notes.length)notes.unshift(updateSummary(done));
     if(engineWaiting){
-     const engDone=await control.update({engine:true,control:false,force:true,onEvent,signal:job.abort.signal});
-     done.results=[...(done.results??[]),...(engDone.results??[])];
+     const engDone=await bestEffort('Engine step',()=>withUpdateLock(job,()=>control.update({engine:true,control:false,force:true,onEvent,signal:job.abort.signal})));
+     if(engDone)done.results=[...(done.results??[]),...(engDone.results??[])];
     }
     switchControl();
     if(verdict.available&&appUpdater){
      job.appUpdateFrom=thisAppVersion();job.appUpdateTo=verdict.version??null;emit();
      updateLog(`app update to ${verdict.version??'?'} applying; the installer will restart Strata`);
      const applyFn=typeof appUpdater.apply==='function'?appUpdater.apply:appUpdater.install;
-     await applyFn({signal:job.abort.signal,onProgress:p=>{if(p.total){const pct=Math.round(100*p.downloaded/p.total);job.summary=`Applying update: ${pct}%`;emit();}}});
+     try{await applyFn({signal:job.abort.signal,onProgress:p=>{if(p.total){const pct=Math.round(100*p.downloaded/p.total);job.summary=`Applying update: ${pct}%`;emit();}}});}
+     catch(error){
+      /* Say what else went wrong in this job: the person sees one error, and the Control or engine step that was skipped belongs to it. */
+      if(sideFailures.length&&error instanceof Error)error.message=`${error.message} (Before that: ${sideFailures.join('; ')})`;
+      throw error;
+     }
      appInstalledFor.add(job.id);
      if(notes[0]===CONTROL_UPDATED)notes[0]='Strata is updated.';
      notes.push('The app update is installed. Strata will restart.');
+     if(sideFailures.length)notes.push(`Not everything was updated (${sideFailures.join('; ')}). Press Update again after the restart.`);
      return {summary:notes.filter(Boolean).join(' '),result:done};
     }
     try{rmSync(resumePath,{force:true});}catch{}
