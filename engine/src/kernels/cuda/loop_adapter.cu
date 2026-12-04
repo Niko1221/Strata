@@ -143,7 +143,8 @@ bool parse_json(const std::string& text, JsonVal& root) {
     return jp.parse_val(root);
 }
 
-bool load_safetensors_cpu(const std::string& path, std::map<std::string, HostTensor>& out, std::string& err) {
+bool load_safetensors_cpu(const std::string& path, std::map<std::string, HostTensor>& out, std::string& err,
+                          std::map<std::string, std::string>* meta = nullptr) {
     std::ifstream f(path, std::ios::binary);
     if (!f) { err = "loop_adapter: cannot open " + path; return false; }
     uint64_t hdr_len = 0;
@@ -163,7 +164,12 @@ bool load_safetensors_cpu(const std::string& path, std::map<std::string, HostTen
     const uint64_t data_base = 8ull + hdr_len;
     std::vector<uint8_t> raw;
     for (const auto& [name, val] : root.obj) {
-        if (name == "__metadata__") continue;
+        if (name == "__metadata__") {
+            if (meta != nullptr && val.type == JsonVal::kObj)
+                for (const auto& [mk, mv] : val.obj)
+                    if (mv.type == JsonVal::kStr) (*meta)[mk] = mv.str;
+            continue;
+        }
         if (val.type != JsonVal::kObj) continue;
         auto it_dt = val.obj.find("dtype");
         auto it_sh = val.obj.find("shape");
@@ -255,6 +261,7 @@ struct LoopAdapterStore {
     float* d_ws_ns = nullptr;        // [kChunkTok, hc_dim]
     float* d_ws_na = nullptr;        // [kChunkTok, hc_dim]
     float* d_ws_rms = nullptr;       // [kChunkTok, hc]
+    float* d_zero = nullptr;         // [hc_dim] zeros (the dual-coda mixer has no delta_kappa term)
 
     void* alloc_dev(size_t bytes, std::string& err) {
         void* p = nullptr;
@@ -303,6 +310,7 @@ struct LoopAdapterStore {
         d_ws_ns = nullptr;
         d_ws_na = nullptr;
         d_ws_rms = nullptr;
+        d_zero = nullptr;
         ready = false;
         device = -1;
     }
@@ -651,6 +659,50 @@ __global__ void loop_cd_hidden_per_tok_kernel(const float* __restrict__ m_cur, c
     }
 }
 
+// strata_dual_coda_loop_v1 mixer, step 1: dn[t, j] = (m[t, j] - x[t, j]) * rsqrt(mean_j (m - x)^2 + eps) * w1[j]
+// (one RMS over the whole hc_dim vector, w1 = 1 + mix_norm).  Launch: grid(n_tok), block(256)
+__global__ void dual_mix_norm_kernel(const float* __restrict__ x, const float* __restrict__ m,
+                                     const float* __restrict__ w1, float* __restrict__ dn, int hc_dim, float eps) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const size_t base = (size_t) t * (size_t) hc_dim;
+    float sum = 0.0f;
+    for (int k = tid; k < hc_dim; k += blockDim.x) {
+        const float d = m[base + k] - x[base + k];
+        sum += d * d;
+    }
+    __shared__ float smem[8];
+    const int lane = tid & 31, warp = tid >> 5;
+    sum = warp_sum_f(sum);
+    if (lane == 0) smem[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (tid < (int) (blockDim.x >> 5)) ? smem[tid] : 0.0f;
+        tot = warp_sum_f(tot);
+        if (tid == 0) smem[0] = rsqrtf(tot / (float) hc_dim + eps);
+    }
+    __syncthreads();
+    const float inv = smem[0];
+    for (int k = tid; k < hc_dim; k += blockDim.x) dn[base + k] = (m[base + k] - x[base + k]) * inv * w1[k];
+}
+
+__global__ void silu_inplace_kernel(float* __restrict__ v, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float a = v[i];
+    v[i] = a / (1.0f + expf(-a));
+}
+
+// tmp[t, :] *= cd where flag[t] > 0.5 (the coda LoRA's after-</think> attenuation; the LoRA is linear in tmp)
+__global__ void scale_rows_flag_kernel(float* __restrict__ tmp, int rank, int rows, const float* __restrict__ flag,
+                                       float cd) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * rank) return;
+    if (flag[idx / rank] > 0.5f) tmp[idx] *= cd;
+}
+
+std::string g_coda_sel = "universal";
+
 const char* target_suffix(LoopTarget t) {
     switch (t) {
         case LoopTarget::kGdnQkv: return "linear_attn.in_proj_qkv";
@@ -722,10 +774,124 @@ bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTe
     return true;
 }
 
+// Fixed scratch buffers + cuBLAS handle (shared by both adapter formats).
+bool finish_store(LoopAdapterStore& st, LoopAdapter& cfg, int total_hooks, int max_in_dim, std::string& err) {
+    st.max_f16_in_dim = max_in_dim;
+    st.d_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
+    st.d_sh_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
+    st.d_f16_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) max_in_dim * sizeof(float), err));
+    st.d_ws_ns = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc_dim * sizeof(float), err));
+    st.d_ws_na = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc_dim * sizeof(float), err));
+    st.d_ws_rms = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc * sizeof(float), err));
+    if (!st.d_lora_tmp || !st.d_sh_lora_tmp || !st.d_f16_tmp || !st.d_ws_ns || !st.d_ws_na || !st.d_ws_rms) {
+        st.reset();
+        return false;
+    }
+    if (cublasCreate(&st.blas) != CUBLAS_STATUS_SUCCESS) {
+        st.blas = nullptr;  // graceful fallback to custom kernels
+    }
+    cfg.total_lora_hooks = total_hooks;
+    st.ready = true;
+    return true;
+}
+
+// strata_dual_coda_loop_v1 (03_train_dual_coda_loop.py): mixers.{il}.{norm,mix_a,mix_b,gate}, core_lora.pass_{1,2}.{il}.
+// {attn,mlp}_{a,b}, coda_lora.{sel}.{il}.{attn,mlp}_{a,b}, meta.cd_omega. Every LoRA delta is scaled by 0.25.
+bool upload_dual_parts(LoopAdapterStore& st, const std::map<std::string, HostTensor>& T, LoopAdapter& cfg,
+                       int& total_hooks, int& max_in_dim, std::string& err) {
+    constexpr float kLoraScale = 0.25f;
+    const int hc_dim = (int) cfg.hc_dim;
+    const int core_len = cfg.core_end - cfg.core_start;
+    const int extra_p = cfg.num_passes - 1;
+    if (extra_p > 2) { err = "loop_adapter: the dual-coda file holds core_lora.pass_1 and pass_2 only (--loop-passes <= 3)"; return false; }
+    auto get = [&](const std::string& n) -> const HostTensor* {
+        auto it = T.find(n);
+        if (it == T.end()) { err = "loop_adapter: missing tensor '" + n + "'"; return nullptr; }
+        return &it->second;
+    };
+    {
+        std::vector<float> zeros((size_t) hc_dim, 0.0f);
+        st.d_zero = st.upload_f32(zeros, err);
+        if (!st.d_zero) return false;
+    }
+    st.mixers.resize((size_t) core_len);
+    for (int i = 0; i < core_len; ++i) {
+        const std::string p = "mixers." + std::to_string(cfg.core_start + i) + ".";
+        const HostTensor *nw = get(p + "norm.weight"), *ma = get(p + "mix_a.weight"), *mb = get(p + "mix_b.weight"),
+                         *gt = get(p + "gate.weight");
+        if (!nw || !ma || !mb || !gt) return false;
+        if ((int) nw->data.size() != hc_dim || ma->shape.size() != 2 || ma->shape[1] != hc_dim || mb->shape.size() != 2 ||
+            mb->shape[0] != hc_dim || mb->shape[1] != ma->shape[0] || (int) gt->data.size() != hc_dim) {
+            err = "loop_adapter: dual-coda mixer shape mismatch at layer " + std::to_string(cfg.core_start + i);
+            return false;
+        }
+        cfg.mixer_rank = (int) ma->shape[0];
+        std::vector<float> w1(nw->data), gs(gt->data);
+        for (float& v : w1) v += 1.0f;                       // rms_norm_f32(delta, 1 + mix_norm)
+        for (float& v : gs) v = 1.0f / (1.0f + std::exp(-v));  // g = sigmoid(mix_gate)
+        auto& mx = st.mixers[(size_t) i];
+        mx.norm_w = st.upload_f32(w1, err);
+        mx.mix_a = st.upload_f32(ma->data, err);
+        mx.mix_b = st.upload_f32(mb->data, err);
+        float* g = st.upload_f32(gs, err);
+        if (!mx.norm_w || !mx.mix_a || !mx.mix_b || !g) return false;
+        mx.g_eff.assign((size_t) extra_p, g);
+        mx.dk_eff.assign((size_t) extra_p, st.d_zero);
+    }
+    auto pair = [&](const std::string& an, const std::string& bn, LoopLoraPair& dst) -> bool {
+        const HostTensor *ta = get(an), *tb = get(bn);
+        if (!ta || !tb) return false;
+        if (ta->shape.size() != 2 || tb->shape.size() != 2 || ta->shape[0] != tb->shape[1] || ta->shape[0] > kMaxRank) {
+            err = "loop_adapter: invalid LoRA shapes for " + an;
+            return false;
+        }
+        std::vector<float> b_eff(tb->data);
+        for (float& v : b_eff) v *= kLoraScale;
+        dst.a = st.upload_f32(ta->data, err);
+        dst.b_eff = st.upload_f32(b_eff, err);
+        if (!dst.a || !dst.b_eff) return false;
+        dst.rank = (int) ta->shape[0];
+        dst.in_dim = (int) ta->shape[1];
+        dst.out_dim = (int) tb->shape[0];
+        ++total_hooks;
+        max_in_dim = std::max(max_in_dim, dst.in_dim);
+        return true;
+    };
+    const size_t n_tgt = (size_t) LoopTarget::kCount;
+    const char* kinds[2] = {"attn", "mlp"};
+    const LoopTarget tg[2] = {LoopTarget::kAttn, LoopTarget::kMlp};
+    st.core_loras.resize((size_t) extra_p * (size_t) core_len * n_tgt);
+    for (int p = 0; p < extra_p; ++p)
+        for (int i = 0; i < core_len; ++i)
+            for (int k = 0; k < 2; ++k) {
+                const std::string b = "core_lora.pass_" + std::to_string(p + 1) + "." + std::to_string(cfg.core_start + i) + "." + kinds[k];
+                if (!pair(b + "_a.weight", b + "_b.weight",
+                          st.core_loras[((size_t) p * (size_t) core_len + (size_t) i) * n_tgt + (size_t) tg[k]]))
+                    return false;
+            }
+    st.coda_loras.resize((size_t) cfg.coda_lora_layers * n_tgt);
+    for (int j = 0; j < cfg.coda_lora_layers; ++j)
+        for (int k = 0; k < 2; ++k) {
+            const std::string b = "coda_lora." + cfg.coda_sel + "." + std::to_string(cfg.core_end + j) + "." + kinds[k];
+            if (!pair(b + "_a.weight", b + "_b.weight", st.coda_loras[(size_t) j * n_tgt + (size_t) tg[k]])) return false;
+        }
+    const HostTensor* cd = get("meta.cd_omega");
+    if (!cd) return false;
+    cfg.coda_cd = cd->data;
+    for (float& v : cfg.coda_cd) v = std::min(1.0f, std::max(0.0f, v));   // .clamp(0, 1)
+    if ((int) cfg.coda_cd.size() < cfg.coda_lora_layers) { err = "loop_adapter: meta.cd_omega is shorter than the coda"; return false; }
+    return true;
+}
+
 bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, HostTensor>& tensors, LoopAdapter& cfg,
                      bool per_pass_cond, std::string& err) {
     st.reset();
     st.device = dev;
+    if (cfg.dual_coda) {
+        int total_hooks = 0, max_in_dim = (int) cfg.n_embd;
+        if (!upload_dual_parts(st, tensors, cfg, total_hooks, max_in_dim, err)) { st.reset(); return false; }
+        return finish_store(st, cfg, total_hooks, max_in_dim, err);
+    }
 
     auto req = [&](const std::string& name) -> const HostTensor* {
         auto it = tensors.find(name);
@@ -899,24 +1065,7 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
     }
 
     // 5. Fixed scratch buffers + cuBLAS handle for fast batched prefill
-    st.max_f16_in_dim = max_in_dim;
-    st.d_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
-    st.d_sh_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
-    st.d_f16_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) max_in_dim * sizeof(float), err));
-    st.d_ws_ns = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc_dim * sizeof(float), err));
-    st.d_ws_na = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc_dim * sizeof(float), err));
-    st.d_ws_rms = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc * sizeof(float), err));
-    if (!st.d_lora_tmp || !st.d_sh_lora_tmp || !st.d_f16_tmp || !st.d_ws_ns || !st.d_ws_na || !st.d_ws_rms) {
-        st.reset();
-        return false;
-    }
-    if (cublasCreate(&st.blas) != CUBLAS_STATUS_SUCCESS) {
-        st.blas = nullptr;  // graceful fallback to custom kernels
-    }
-
-    cfg.total_lora_hooks = total_hooks;
-    st.ready = true;
-    return true;
+    return finish_store(st, cfg, total_hooks, max_in_dim, err);
 }
 
 }  // namespace
@@ -1020,18 +1169,57 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
         }
     }
 
+    std::map<std::string, HostTensor> tensors;
+    std::map<std::string, std::string> meta;
+    if (!load_safetensors_cpu(safetensors_path, tensors, err, &meta)) return false;
+
+    // The owner's Qwen4-35B-A3B-Loop.safetensors: metadata format = strata_dual_coda_loop_v1.
+    if (meta.count("format") != 0 && meta["format"] == "strata_dual_coda_loop_v1") {
+        auto range = [&](const char* key, int& lo, int& hi_excl) {
+            const auto it = meta.find(key);   // "12..27" (inclusive)
+            int a = 0, b = 0;
+            if (it == meta.end() || std::sscanf(it->second.c_str(), "%d..%d", &a, &b) != 2) return false;
+            lo = a;
+            hi_excl = b + 1;
+            return true;
+        };
+        int cs = 0, ce = 0, ds = 0, de = 0;
+        if (!range("core_layers", cs, ce) || !range("coda_layers", ds, de) || ds != ce) {
+            err = "loop_adapter: dual-coda metadata core_layers / coda_layers missing or not adjacent";
+            return false;
+        }
+        if (g_coda_sel != "universal" && g_coda_sel != "compact") {
+            err = "loop_adapter: coda selection must be 'universal' or 'compact' (got '" + g_coda_sel + "')";
+            return false;
+        }
+        if (num_passes > 3) {
+            err = "loop_adapter: the dual-coda file supports --loop-passes 2 or 3";
+            return false;
+        }
+        cfg.dual_coda = true;
+        cfg.core_start = cs;
+        cfg.core_end = ce;
+        cfg.coda_lora_layers = de - ds;
+        cfg.coda_sel = g_coda_sel;
+        cfg.mode = "dual_coda";
+        cfg.t_max = 3;
+        // LoopCD-Hidden is not part of this format; the per-token flag is "seen </think>" (sticky), see loop_adapter.hpp.
+        // (cd_omega stays non-zero so the callers' "LoopCD on" test uploads the per-token flag vector; the cd-hidden kernels are no-ops here)
+        cfg.cd_omega = 1.0f;
+        cfg.cd_thinking = true;
+        cfg.think_start_id = kLoopStickyClose;
+        cfg.think_end_id = 248069;
+    }
+
     if (cfg.core_start < 0 || cfg.core_end <= cfg.core_start || cfg.core_end > n_layers) {
         err = "loop_adapter: invalid core range [" + std::to_string(cfg.core_start) + ", " +
               std::to_string(cfg.core_end) + ") for n_layers=" + std::to_string(n_layers);
         return false;
     }
-    if (cfg.mode != "gated_workspace") {
+    if (cfg.mode != "gated_workspace" && !cfg.dual_coda) {
         err = "loop_adapter: only mode='gated_workspace' is currently implemented (got '" + cfg.mode + "')";
         return false;
     }
-
-    std::map<std::string, HostTensor> tensors;
-    if (!load_safetensors_cpu(safetensors_path, tensors, err)) return false;
 
     const int dev = current_dev();
     if (!upload_to_store(g_stores[dev], dev, tensors, cfg, per_pass_cond, err)) return false;
@@ -1060,7 +1248,7 @@ bool loop_adapter_replicate(std::string& err) {
     if (g_stores[dev].ready) return true;
     std::map<std::string, HostTensor> tensors;
     if (!load_safetensors_cpu(g_pub.ckpt_path, tensors, err)) return false;
-    LoopAdapter cfg_copy = g_pub;
+    LoopAdapter cfg_copy = g_pub;   // (dual_coda, coda_sel, core range and cd table travel in the copy)
     return upload_to_store(g_stores[dev], dev, tensors, cfg_copy, g_per_pass_cond, err);
 }
 
@@ -1287,6 +1475,11 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
     LoopAdapterStore& st = current_store();
     if (!st.ready) return;
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    if (la.dual_coda) {   // the trainer restarts every extra pass from the core's entry state (R_entries[12])
+        if (R_out != anchor)
+            cudaMemcpyAsync(R_out, anchor, (size_t) n_tok * (size_t) la.hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+        return;
+    }
     const int hc_dim = (int) la.hc_dim;
     const int n_embd = (int) la.n_embd;
     const int hc = (int) la.hc;
@@ -1342,6 +1535,34 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
     const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr);
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
+
+    if (la.dual_coda) {
+        // R_out = x + sigmoid(gate) * mix_b(silu(mix_a(rms(m_prev - x) * (1 + norm))))   (trainer: apply_mixer)
+        for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
+            const int nt = std::min(kChunkTok, n_tok - t0);
+            const float* x_ptr = x + (size_t) t0 * (size_t) hc_dim;
+            const float* mp_ptr = m_prev + (size_t) t0 * (size_t) hc_dim;
+            float* o_ptr = R_out + (size_t) t0 * (size_t) hc_dim;
+            dual_mix_norm_kernel<<<(unsigned) nt, 256, 0, cs>>>(x_ptr, mp_ptr, mx.norm_w, st.d_ws_ns, hc_dim, kRmsEps);
+            if (use_blas) {
+                cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one, mx.mix_a, hc_dim, st.d_ws_ns,
+                            hc_dim, &zero, st.d_lora_tmp, rank);
+                silu_inplace_kernel<<<(unsigned) ((nt * rank + 255) / 256), 256, 0, cs>>>(st.d_lora_tmp, nt * rank);
+                cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, nt, rank, &one, mx.mix_b, rank, st.d_lora_tmp,
+                            rank, &zero, st.d_ws_na, hc_dim);
+                mixer_combine_delta_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                    x_ptr, st.d_ws_na, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr, hc_dim);
+            } else {
+                lora_proj_a_f32_kernel<<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(
+                    st.d_ws_ns, hc_dim, mx.mix_a, st.d_lora_tmp, hc_dim, rank);
+                silu_inplace_kernel<<<(unsigned) ((nt * rank + 255) / 256), 256, 0, cs>>>(st.d_lora_tmp, nt * rank);
+                mixer_combine_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                    x_ptr, st.d_lora_tmp, mx.mix_b, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr,
+                    hc_dim, rank);
+            }
+        }
+        return;
+    }
 
     for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
         const int nt = std::min(kChunkTok, n_tok - t0);
@@ -1435,6 +1656,47 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
     }
 }
 
+void loop_adapter_set_coda(const std::string& sel) { g_coda_sel = sel; }
+
+void loop_lora_add_gated(const float* x, int x_ld, float* y, int y_ld, int pass, int64_t layer, LoopTarget target,
+                         int n_tok, void* stream, const float* flag) {
+    const LoopLoraPair* lp = g_pub.lora(pass, layer, target);
+    if (!lp || n_tok <= 0) return;
+    const bool coda = layer >= g_pub.core_end;
+    float cd = 1.0f;
+    if (coda && flag != nullptr) {
+        const size_t j = (size_t) (layer - g_pub.core_end);
+        if (j < g_pub.coda_cd.size()) cd = g_pub.coda_cd[j];
+    }
+    const bool gate = coda && flag != nullptr && cd != 1.0f;
+    LoopAdapterStore& st = current_store();
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    float* tmp = st.d_lora_tmp;
+    const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr);
+    const float one = 1.0f, zero = 0.0f;
+    if (use_blas) cublasSetStream(st.blas, cs);
+    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
+        const int nt = std::min(kChunkTok, n_tok - t0);
+        const float* xp = x + (size_t) t0 * (size_t) x_ld;
+        float* yp = y + (size_t) t0 * (size_t) y_ld;
+        if (use_blas)
+            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->rank, nt, lp->in_dim, &one, lp->a, lp->in_dim, xp, x_ld,
+                        &zero, tmp, lp->rank);
+        else
+            lora_proj_a_f32_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
+                                                                                             lp->in_dim, lp->rank);
+        if (gate)
+            scale_rows_flag_kernel<<<(unsigned) ((nt * lp->rank + 255) / 256), 256, 0, cs>>>(tmp, lp->rank, nt,
+                                                                                             flag + t0, cd);
+        if (use_blas)
+            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->rank, tmp,
+                        lp->rank, &one, yp, y_ld);
+        else
+            lora_proj_b_add_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
+    }
+}
+
 void loop_gdn_ab_epilogue(const float* alpha, const float* beta, const float* dt, const float* ssm_a,
                           float* gate_out, float* beta_out, int hv, int n_tok, void* stream) {
     if (n_tok <= 0 || hv <= 0) return;
@@ -1445,7 +1707,7 @@ void loop_gdn_ab_epilogue(const float* alpha, const float* beta, const float* dt
 
 void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float omega, int n_tok, void* stream) {
     const LoopAdapter& la = g_pub;
-    if (!la.loaded() || omega == 0.0f || n_tok <= 0) return;
+    if (!la.loaded() || la.dual_coda || omega == 0.0f || n_tok <= 0) return;
     loop_cd_hidden_kernel<<<dim3((unsigned) la.hc, (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         m_cur, m_ref, R_out, omega, (int) la.n_embd, (int) la.hc);
 }
@@ -1453,7 +1715,7 @@ void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float 
 void loop_cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out, const float* omega_per_tok,
                             int n_tok, void* stream) {
     const LoopAdapter& la = g_pub;
-    if (!la.loaded() || omega_per_tok == nullptr || n_tok <= 0) return;
+    if (!la.loaded() || la.dual_coda || omega_per_tok == nullptr || n_tok <= 0) return;   // (dual-coda: the flag gates the coda LoRA instead)
     loop_cd_hidden_per_tok_kernel<<<dim3((unsigned) la.hc, (unsigned) n_tok), 256, 0,
                                     static_cast<cudaStream_t>(stream)>>>(m_cur, m_ref, R_out, omega_per_tok,
                                                                          (int) la.n_embd, (int) la.hc);

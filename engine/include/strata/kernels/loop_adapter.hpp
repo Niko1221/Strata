@@ -30,8 +30,14 @@ enum class LoopTarget : int {
     kShGate = 10,
     kShUp = 11,
     kShDown = 12,
-    kCount = 13,
+    kAttn = 13,   ///< strata_dual_coda_loop_v1: hidden -> r -> hidden delta on the token-mixer block's output (input: the HC-mixed block input)
+    kMlp = 14,    ///< same, on the MoE block's output (input: the HC-mixed MoE input)
+    kCount = 15,
 };
+
+/// think_start_id value that selects the "sticky close" gate of the dual-coda format: the per-token flag is 1 from the
+/// first `</think>` token (inclusive) to the end of the sequence (the trainer's `cumsum(ids == 248069) > 0`).
+constexpr int32_t kLoopStickyClose = -2;
 
 struct LoopLoraPair {
     const float* a = nullptr;      ///< device [rank, in_dim] FP32 row-major
@@ -78,6 +84,11 @@ struct LoopAdapter {
     int total_lora_hooks = 0;
     std::string mode = "gated_workspace";
     std::string ckpt_path;
+    // strata_dual_coda_loop_v1 (the owner's Qwen4-35B-A3B-Loop.safetensors), trainer 03_train_dual_coda_loop.py:
+    bool dual_coda = false;        ///< true: mixer = anchor + sigmoid(gate) * up(silu(down(rms(exit - x)))), entry = the anchor,
+                                   ///< LoRAs on the block outputs (scale 0.25), coda LoRA delta * (after </think> ? cd_omega[l] : 1)
+    std::string coda_sel = "universal";  ///< "universal" | "compact" (coda_lora.<sel>.*)
+    std::vector<float> coda_cd;    ///< meta.cd_omega, one per coda layer (host copy)
 
     bool loaded() const { return is_loaded && num_passes >= 2; }
     int core_len() const { return core_end - core_start; }
@@ -112,6 +123,15 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
                        int64_t n_embd, int64_t hc, std::string& summary, std::string& err, bool cd_thinking = false,
                        int32_t think_start_id = 248068, int32_t think_end_id = 248069);
 
+/// strata_dual_coda_loop_v1 files only: which coda LoRA set to use ("universal" for Ultra / Balanced / GGUF quants,
+/// "compact" for the Compact tier). Call before loop_adapter_load. Default "universal".
+void loop_adapter_set_coda(const std::string& sel);
+
+/// loop_lora_add for the dual-coda hooks (kAttn / kMlp): on a coda layer the LoRA delta of row t is scaled by
+/// `flag[t] > 0.5 ? cd_omega[layer - core_end] : 1` (flag = the after-</think> per-token vector, device, [n_tok]).
+void loop_lora_add_gated(const float* x, int x_ld, float* y, int y_ld, int pass, int64_t layer, LoopTarget target,
+                         int n_tok, void* stream, const float* flag);
+
 /// Replicate the loaded loop adapter onto the current CUDA device (for `--layer-split` multi-GPU stages).
 /// No-op if unloaded or already present on the current device.
 bool loop_adapter_replicate(std::string& err);
@@ -123,6 +143,7 @@ void loop_adapter_free();
 /// `default_thinking=False, include_end_token=False`): entering `<think>` turns gating on (inclusive of `<think>`),
 /// seeing `</think>` turns gating off immediately (exclusive of `</think>`).
 inline bool loop_think_step(bool in_thinking, int64_t token, int32_t think_start_id, int32_t think_end_id) {
+    if (think_start_id == kLoopStickyClose) return in_thinking || token == (int64_t) think_end_id;   // dual-coda: seen </think>
     if (token == (int64_t) think_start_id) return true;
     if (token == (int64_t) think_end_id) return false;
     return in_thinking;
@@ -132,7 +153,8 @@ inline bool loop_think_step(bool in_thinking, int64_t token, int32_t think_start
 template <class Token>
 inline bool loop_think_state_after(const Token* tokens, int64_t n, int32_t think_start_id, int32_t think_end_id,
                                    bool in_thinking = false) {
-    if (tokens == nullptr || n <= 0 || think_start_id < 0 || think_end_id < 0 || think_start_id == think_end_id)
+    if (tokens == nullptr || n <= 0 || (think_start_id < 0 && think_start_id != kLoopStickyClose) || think_end_id < 0 ||
+        think_start_id == think_end_id)
         return in_thinking;
     bool s = in_thinking;
     for (int64_t i = 0; i < n; ++i) s = loop_think_step(s, (int64_t) tokens[i], think_start_id, think_end_id);
@@ -148,6 +170,13 @@ inline bool loop_cd_fill_omega(const Token* tokens, int64_t n, float omega, bool
                                int32_t think_end_id, bool in_thinking, float* omega_out) {
     if (n <= 0 || omega_out == nullptr) return in_thinking;
     bool s = in_thinking;
+    if (think_start_id == kLoopStickyClose && think_end_id >= 0) {   // dual-coda: flag = 1 from </think> on (omega unused)
+        for (int64_t i = 0; i < n; ++i) {
+            s = loop_think_step(s, (int64_t) tokens[i], think_start_id, think_end_id);
+            omega_out[i] = s ? 1.0f : 0.0f;
+        }
+        return s;
+    }
     if (!cd_thinking || think_start_id < 0 || think_end_id < 0 || think_start_id == think_end_id) {
         for (int64_t i = 0; i < n; ++i) omega_out[i] = omega;
         return s;

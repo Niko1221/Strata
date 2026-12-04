@@ -7766,6 +7766,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     }
                 }
+                if (loop_on && strata::kernels::loop_adapter().dual_coda)   // strata_dual_coda_loop_v1: the block's LoRA on its HC-mixed input, added to its output
+                    strata::kernels::loop_lora_add_gated(m.mixed, (int) N, m.bo, (int) N, pass, l,
+                                                         half == 0 ? strata::kernels::LoopTarget::kAttn : strata::kernels::LoopTarget::kMlp,
+                                                         (int) T, m.cs, m.cd_omega);
                 pt.mark(kPfHcWrite, cs);   // the write-back (and the next half's norm) on its own line; it used to be charged to the phase before
                 // ---- the hyper-connection write of this half; F-2: fused with the next half's norm when nothing else
                 // touches R in between (not the stage's last half, not before the PLE block of layer 1, not under a

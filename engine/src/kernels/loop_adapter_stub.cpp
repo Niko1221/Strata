@@ -59,6 +59,12 @@ void loop_lora_add(const float*, int, float*, int, int, int64_t, LoopTarget, int
     throw std::runtime_error("loop_lora_add: --loop-adapter is only supported on CUDA/HIP builds");
 }
 
+void loop_adapter_set_coda(const std::string&) {}
+
+void loop_lora_add_gated(const float*, int, float*, int, int, int64_t, LoopTarget, int, void*, const float*) {
+    throw std::runtime_error("loop_lora_add_gated: --loop-adapter is only supported on CUDA/HIP builds");
+}
+
 void loop_lora_add_f16(const uint16_t*, int, float*, int, int, int64_t, LoopTarget, int, void*) {
     throw std::runtime_error("loop_lora_add_f16: --loop-adapter is only supported on CUDA/HIP builds");
 }
