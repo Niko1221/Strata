@@ -468,7 +468,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         else L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
         L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
         gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
-        const bool fused_router = !std::getenv("STRATA_Q4_NOFUSE") && gpu::router_fused_ok(c.n_exp, D, c.top_k, I.batch ? 1 : N);
+        const bool fused_router = !std::getenv("STRATA_Q4_NOFUSE") && gpu::router_fused_ok(c.n_exp, D, c.top_k, (I.batch && !std::getenv("DBG_NOROUTER")) ? 1 : N);
         if (!fused_router) L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s2);   // BF16 tensors are plain (unrotated x)
         if (two) cudaEventRecord(I.ev_join, s2);
         if (fused_router) {
@@ -854,7 +854,7 @@ bool Q4Engine::forward_batch(const int* slots, const int* ids, int B, std::vecto
     const int tc_saved = I.moe.tc_min_n;
     if (!tc_env && B >= 8) I.moe.tc_min_n = std::min(tc_saved, 8);
     I.batch = true;
-    gpu::g_batch_exact = true;
+    gpu::g_batch_exact = std::getenv("DBG_NOEXACT") == nullptr;
     const bool ok = forward(ids, B, B, logits, err, argmax_out);
     gpu::g_batch_exact = false;
     I.batch = false;
