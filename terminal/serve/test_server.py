@@ -7151,7 +7151,7 @@ class VisionShutdown(unittest.TestCase):
             d.mkdir()
             (d / "k.sve").write_bytes(b"x")
             v = server.Vision.__new__(server.Vision)
-            v.dir = d
+            v.dir, v.cache = d, PictureCache()
 
             class Proc:
                 stdin = io.StringIO()

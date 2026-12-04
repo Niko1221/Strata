@@ -3361,7 +3361,9 @@ class Vision:
         self.proc = None
         self.stopped = True
         self.lock = threading.RLock()
-        self.cache = vision_cache.PictureCache()
+        cache_mib = int(cfg.get("cache_mib") or 0)
+        self.cache = vision_cache.PictureCache(vision_cache.default_dir(cfg["mmproj"]) if cache_mib > 0 else None, cache_mib << 20)
+        self.fingerprint = None
         # opt-in (the vision section's "elastic": true, with the config's "vram_elastic"): the encoder starts with the
         # first picture and stops after elastic_idle_s without one; while it runs, the engine's expert cache keeps
         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
@@ -3422,8 +3424,9 @@ class Vision:
         the files of the new one and has to be started again."""
         if not self.dir.is_dir():
             self.dir.mkdir(parents=True, exist_ok=True)
-            for key in list(self.cache.entries):
-                self.cache.discard(key)
+            if self.cache.dir is None:
+                for key in list(self.cache.entries):
+                    self.cache.discard(key)
             return True
         return False
 
@@ -3502,6 +3505,7 @@ class Vision:
     def _start_reader(self):
         args, log, env = self.spawn
         self._ensure_dir()
+        self.fingerprint = None                           # a rebuilt reader or a replaced mmproj: looked at again
         # cwd is the encoder's directory: the ENC lines name the files relative to it (#480: no space in the line)
         since = vision_log_size(log)                      # this start's own lines of a log that earlier starts wrote to as well
         self.proc = popen("the image encoder", args, role="vision", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -3656,12 +3660,23 @@ class Vision:
     def _key_of(self, data: bytes) -> tuple[str, str]:
         """(the cache key of the bytes the reader is given, their file digest).  A file the cache or this request has seen
         is not decoded again.  The caller holds self.lock."""
-        digest = vision_cache.file_key(data, b"")
+        fingerprint = self._fingerprint()
+        digest = vision_cache.file_key(data, fingerprint)
         state = getattr(self.cache.local, "request", None)
         seen = state.key_of_file if state is not None else {}
-        key = self.cache.key_of_file.get(digest) or seen.get(digest) or vision_cache.picture_key(data, b"")
+        key = self.cache.key_of_file.get(digest) or seen.get(digest) or vision_cache.picture_key(data, fingerprint)
         seen[digest] = key
         return key, digest
+
+    def _fingerprint(self) -> bytes:
+        """What else decides a picture's embeddings, for a cache on disk: its pictures outlive the reader that made them.  A
+        server's own cache shares its pictures between its GPU and CPU reader, as before."""
+        if self.cache.dir is None:
+            return b""
+        args, _log, env = self.spawn
+        if self.fingerprint is None or self.fingerprint[0] is not self.spawn:
+            self.fingerprint = (self.spawn, vision_cache.reader_fingerprint(args, os.environ if env is None else env))
+        return self.fingerprint[1]
 
     def restart(self):
         """Start the encoder again after an unload (or if it died); the cache of encoded images is kept."""
@@ -3870,6 +3885,7 @@ class Vision:
         """#914: close() for good: the server ends, so the encoder's directory (one ~10 MB .sve per image, on a tmpfs
         /tmp that is RAM) goes with it instead of piling up with every start.  unload() keeps it for the restart."""
         self.close()
+        self.cache.close()
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
