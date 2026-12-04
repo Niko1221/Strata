@@ -562,19 +562,26 @@ void ram_decode_batch_matches_mmap(const std::string& dir) {
     mio.mode = k::PleIo::Mmap;
     rio.mode = k::PleIo::Mmap;
     rio.lock = true;
-    CHECK(mapped.open(path, err, mio), "mapped open: %s", err.c_str());
-    CHECK(ram.open(path, err, rio), "ram open: %s", err.c_str());
-    const size_t tok = (size_t) k::PLE_N_HEADS * k::PLE_HEAD_DIM;
-    std::mt19937 rng(42);
-    for (size_t nt : {(size_t) 1, (size_t) 5, (size_t) 16}) {
-        std::vector<uint32_t> req(nt * k::PLE_N_HEADS);
-        for (size_t i = 0; i < req.size(); ++i)
-            req[i] = (i % 11 == 0) ? (rows + (uint32_t) (i % 5)) : (uint32_t) (rng() % rows);
-        std::vector<float> a(nt * tok, -1.0f), b(nt * tok, -2.0f);
-        CHECK(mapped.gather_batch(req.data(), nt, a.data(), err), "mapped gather_batch(%zu): %s", nt, err.c_str());
-        CHECK(ram.gather_batch(req.data(), nt, b.data(), err), "ram gather_batch(%zu): %s", nt, err.c_str());
-        CHECK(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0,
-              "ram gather_batch(%zu) differs from mmap", nt);
+    const bool ok_m = mapped.open(path, err, mio);
+    CHECK(ok_m, "mapped open: %s", err.c_str());
+    const bool ok_r = ram.open(path, err, rio);
+    CHECK(ok_r, "ram open: %s", err.c_str());
+    if (ok_m && ok_r) {
+        const size_t tok = (size_t) k::PLE_N_HEADS * k::PLE_HEAD_DIM;
+        std::mt19937 rng(42);
+        for (size_t nt : {(size_t) 0, (size_t) 1, (size_t) 5, (size_t) 16}) {
+            std::vector<uint32_t> req(nt * k::PLE_N_HEADS);
+            for (size_t i = 0; i < req.size(); ++i)
+                req[i] = (i % 11 == 0) ? (rows + (uint32_t) (i % 5)) : (uint32_t) (rng() % rows);
+            std::vector<float> a(nt * tok, -1.0f), b(nt * tok, -2.0f);
+            CHECK(mapped.gather_batch(req.data(), nt, a.data(), err), "mapped gather_batch(%zu): %s", nt, err.c_str());
+            CHECK(ram.gather_batch(req.data(), nt, b.data(), err), "ram gather_batch(%zu): %s", nt, err.c_str());
+            CHECK(a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0,
+                  "ram gather_batch(%zu) differs from mmap", nt);
+            CHECK(ram.bytes_read() == mapped.bytes_read(),
+                  "ram bytes_read (%llu) != mapped (%llu) at nt=%zu",
+                  (unsigned long long) ram.bytes_read(), (unsigned long long) mapped.bytes_read(), nt);
+        }
     }
     ram.close();
     mapped.close();
