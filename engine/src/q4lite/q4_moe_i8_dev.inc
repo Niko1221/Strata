@@ -389,12 +389,13 @@ __device__ __forceinline__ void tc8_body(uint8_t* smem, const uint8_t* wbase, in
 #pragma unroll 1
         for (int g = 0; g < 4; ++g) {
             const int gi = sb * 4 + g;
-            if (gi + 1 < sb1 * 4) fetch_x(gi + 1);
+            if (!(Q4I8_SKIP & 8) && gi + 1 < sb1 * 4) fetch_x(gi + 1);
             uint2* wd = reinterpret_cast<uint2*>(Ws + wr * kI8Ld + (tid & 1) * 32);
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
                 uint32_t w0, w1;
-                unpack8<C>(blk, g * 8 + (tid & 1) * 4 + c, s_tab, w0, w1);
+                if (Q4I8_SKIP & 2) { w0 = 0x01010101u * (g + c); w1 = w0; }   // development: no decode
+                else unpack8<C>(blk, g * 8 + (tid & 1) * 4 + c, s_tab, w0, w1);
                 wd[c] = i8_decode8<C>(w0, w1);
             }
             __syncthreads();   // the weight tile of the group and the activation tiles are complete
@@ -413,22 +414,28 @@ __device__ __forceinline__ void tc8_body(uint8_t* smem, const uint8_t* wbase, in
                     const iu8frag_t a = iu8_load(Ws + (warp * 16 + (lane & 15)) * kI8Ld + k16 * 16, lane);
 #pragma unroll
                     for (int q = 0; q < NQ; ++q) {
-                        if (q * 16 < nt)   // block-uniform: 16-token groups beyond the tile's tokens are skipped
-                            cg[q] = wmma_iu8(a, iu8_load(Xs + (q * 16 + (lane & 15)) * kI8Ld + k16 * 16, lane), cg[q]);
+                        if (q * 16 < nt) {   // block-uniform: 16-token groups beyond the tile's tokens are skipped
+                            const iu8frag_t bq = iu8_load(Xs + (q * 16 + (lane & 15)) * kI8Ld + k16 * 16, lane);
+                            if (Q4I8_SKIP & 1) cg[q][0] += a[0] ^ bq[0];   // development: no wmma (the LDS reads still feed the accumulator)
+                            else cg[q] = wmma_iu8(a, bq, cg[q]);
+                        }
                     }
                 }
             }
             float eff[8];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) eff[i] = aok[i] ? Dh[i] * div255(abase[i][static_cast<size_t>(sb) * SBB + 2 + g]) * kHalfScale : 0.0f;
+            for (int i = 0; i < 8; ++i) eff[i] = (Q4I8_SKIP & 16) ? 1.0f : aok[i] ? Dh[i] * div255(abase[i][static_cast<size_t>(sb) * SBB + 2 + g]) * kHalfScale : 0.0f;   // 16: development, no scale loads
 #pragma unroll
             for (int q = 0; q < NQ; ++q) {
                 const float c0 = Sx[q * 16 + (lane & 15)];
 #pragma unroll
-                for (int i = 0; i < 8; ++i) tot[q][i] += (eff[i] * c0) * static_cast<float>(cg[q][i]);
+                for (int i = 0; i < 8; ++i) {
+                    if (Q4I8_SKIP & 4) tot[q][i] += static_cast<float>(cg[q][i]);   // development: no scale step
+                    else tot[q][i] += (eff[i] * c0) * static_cast<float>(cg[q][i]);
+                }
             }
             __syncthreads();   // the weight and activation tiles are free again
-            if (gi + 1 < sb1 * 4) store_x();
+            if (!(Q4I8_SKIP & 8) && gi + 1 < sb1 * 4) store_x();
         }
     }
 #pragma unroll
