@@ -81,6 +81,9 @@ from strata_control.discovery import in_trash
 from strata_control import user_args
 
 ROOT = Path(__file__).resolve().parent
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
+import download_source          # noqa: E402  tools/download_source.py: the Download source setting and the Automatic choice (an install tool: it names the model hosts, so not strata_control)
 
 
 def engine_src() -> Path:
@@ -215,11 +218,18 @@ def model_source() -> str:
     """"modelscope" or "huggingface".  ModelScope only when --source modelscope / STRATA_SOURCE=modelscope asks for it;
     everything else (auto, a HF_ENDPOINT mirror chosen on purpose, #495) is Hugging Face.  Setup does not switch hosts
     by itself (#908): ModelScope serves a repository's current files, not our pinned revision."""
-    want = (os.environ.get("STRATA_SOURCE") or "auto").strip().lower()
-    key = (want, os.environ.get("HF_ENDPOINT") or "", ms_endpoint())
+    choice, _why = source_setting()
+    key = (choice, os.environ.get("HF_ENDPOINT") or "", ms_endpoint())
     if key not in _sources:
-        _sources[key] = "modelscope" if want in ("ms", "modelscope") else "huggingface"
+        _sources[key] = "modelscope" if choice == "modelscope" else "huggingface"
     return _sources[key]
+
+
+def source_setting() -> tuple[str, str]:
+    """("auto" | "huggingface" | "modelscope", where it came from): this run's --source / STRATA_SOURCE, else the saved "Download source" setting
+    (tools/download_source.py), else auto.  Auto is Hugging Face for every file except those both hosts hold pinned identical (the
+    Qwen4 GGUFs and draft layer), where the two are measured and the faster one is used (qwen4_pick_source)."""
+    return download_source.effective(os.environ.get("STRATA_SOURCE"), home())
 
 
 def source_hint(url: str) -> str:
@@ -3272,18 +3282,45 @@ def _save_pieces(part: Path, total: int, done: set) -> bool:
         return False
 
 
-def _claim_part(part: Path, url: str, etag: str | None = None):
+class SourceTooSlow(Exception):
+    """A download that may switch source (download(switch_below=...)) crawls while the other source is known to be faster: ended at a piece edge,
+    what is finished is kept (resumable from the other source: `mirrors`)."""
+
+    def __init__(self, pace: float):
+        super().__init__(f"{pace / 1e6:.2f} MB/s")
+        self.pace = pace
+
+
+SWITCH_AFTER_S = 45.0           # a download is judged for a source switch only after this long ...
+SWITCH_WINDOW_S = 30.0          # ... over its last this-many seconds
+SWITCH_MIN_LEFT = 256 << 20     # ... and only while this much is still to come (a switch costs a new connection set)
+
+
+def _claim_part(part: Path, url: str, etag: str | None = None, mirrors: tuple = ()):
     """Record where a .part's bytes come from (<name>.part.src: the address asked, and the file's ETag when the server
     names one).  A .part written from another address (the other mirror, another revision) or from another version of
     the file is dropped with its piece list: two sources are not mixed inside one file, even when they should hold the
-    same bytes.  A .part from an older setup has no record and is kept as before."""
+    same bytes.  A .part from an older setup has no record and is kept as before.
+    `mirrors`: addresses the caller knows to hold the SAME bytes (the Qwen4 files on Hugging Face and on ModelScope: identical by their pinned
+    SHA-256, which is checked on the finished file whichever way it came): a .part from one of them is continued from another (a download that
+    switched source keeps what it had), and the record is rewritten for the new address."""
     src = part.with_name(part.name + ".src")
     try:
         old = json.loads(src.read_text(encoding="utf-8")) if src.is_file() else None
     except (OSError, ValueError):
         old = {}
     if old is not None:
-        same = isinstance(old, dict) and old.get("url") == url and not (old.get("etag") and etag and old.get("etag") != etag)
+        old_url = old.get("url") if isinstance(old, dict) else None
+        if old_url == url:
+            same = not (old.get("etag") and etag and old.get("etag") != etag)
+        else:
+            same = bool(old_url) and old_url in mirrors and url in mirrors      # another address of the same pinned file: its own ETag means nothing here
+            if same:
+                old = dict(old, url=url, etag=None)
+                try:
+                    src.write_text(json.dumps({"url": url, "etag": etag}), encoding="utf-8")
+                except OSError:
+                    pass
         if not same:
             part.unlink(missing_ok=True)
             part.with_name(part.name + ".chunks").unlink(missing_ok=True)
@@ -3546,14 +3583,16 @@ def _probe_ranges(src: "_Source", waits=DL_PROBE_WAITS, sleep=time.sleep) -> boo
     return False
 
 
-def parallel_download(url: str, part: Path, total: int, label: str, conns: int, name: str) -> bool:
+def parallel_download(url: str, part: Path, total: int, label: str, conns: int, name: str, mirrors: tuple = (), switch_below: float | None = None) -> bool:
     """Fill `part` (total bytes) over `conns` ranged connections.  True when every byte is there; False when the server
-    does not do ranges (the caller reads the file in one stream)."""
+    does not do ranges (the caller reads the file in one stream).  `mirrors`: see _claim_part.  `switch_below` (bytes/s): when the pace over the
+    last SWITCH_WINDOW_S seconds stays under it (after SWITCH_AFTER_S, with SWITCH_MIN_LEFT still to come), SourceTooSlow is raised at a piece edge:
+    the caller knows another source that is faster than this."""
     src = _Source(url, total)
     if not _probe_ranges(src):
         return False                                    # the one-stream path has its own retries and messages
     part.parent.mkdir(parents=True, exist_ok=True)
-    _claim_part(part, url, src.etag)                    # a .part from another address or version is dropped here
+    _claim_part(part, url, src.etag, mirrors)           # a .part from another address or version is dropped here
     done = _load_pieces(part, total)
     st = _Pieces(total, done, conns)
     if not part.exists():
@@ -3600,10 +3639,29 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
                        for _ in range(min(conns, len(todo)))]
             for t in threads:
                 t.start()
+            t_round, track, slow_pace = time.monotonic(), [], None
             while any(t.is_alive() for t in threads):
                 for t in threads:
                     t.join(0.25)
                 report()
+                if switch_below:                        # the other source is known to be faster: is this one crawling?
+                    now, have = time.monotonic(), st.have()
+                    track.append((now, have))
+                    while len(track) > 2 and now - track[1][0] >= SWITCH_WINDOW_S:
+                        track.pop(0)
+                    if now - t_round >= SWITCH_AFTER_S and now - track[0][0] >= SWITCH_WINDOW_S * 0.9 and total - have > SWITCH_MIN_LEFT:
+                        pace = (have - track[0][1]) / (now - track[0][0])
+                        if pace < switch_below:
+                            slow_pace = pace
+                            st.stop.set()
+                            break
+            if slow_pace is not None:
+                for t in threads:
+                    t.join(0.5)                         # (a connection waiting on a slow read goes on in the background and stops at its next read)
+                report(force=True)
+                print()
+                _save_pieces(part, total, st.snapshot())
+                raise SourceTooSlow(slow_pace)
             if st.fatal is not None:
                 break
             if st.errors:
@@ -3831,9 +3889,12 @@ def range_total(url: str) -> int:
         return 0
 
 
-def download(url, dst: Path, what=None):
+def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | None = None, switch_below: float | None = None):
     """Resumable HTTP(S) download with a progress line; `file://` and plain paths are copied (tests, mirrors).
-    A finished file gets a <name>.done mark, so a later run skips it without asking the server."""
+    A finished file gets a <name>.done mark, so a later run skips it without asking the server.
+    `mirrors`: other addresses of the same bytes (a .part is continued from one of them, see _claim_part).  `expect` (size, SHA-256): the pin of a file whose
+    address is not in REPO_PINS (the Qwen4 GGUFs): the size is checked before the download and the SHA-256 after it, whichever source served it.
+    `switch_below` (bytes/s): see parallel_download (SourceTooSlow)."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists() and done(dst):
         ok(f"{what or dst.name} already downloaded")
@@ -3875,6 +3936,8 @@ def download(url, dst: Path, what=None):
     total = 0
     # the file's pinned size and SHA-256, when it has them (ModelScope's copy is checked against the same pin)
     pin = REPO_PINS.get(ms[0], {}).get(ms[1].rsplit("/", 1)[-1]) if ms is not None else file_pin(url)
+    if pin is None and expect:                         # a file with its own pin (the Qwen4 GGUFs: Hugging Face or ModelScope, the same bytes)
+        pin = (int(expect[0]), str(expect[1])) if expect[0] and expect[1] else None
     for _unpinned in range(2):                         # the size: one request under the network rule (no more 5 x 60 s in silence)
         try:
             req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "strata-setup"})
@@ -3929,8 +3992,8 @@ def download(url, dst: Path, what=None):
             mark(dst)
         ok(f"{what or dst.name} already downloaded")
         return
-    if not (total >= DL_MIN_PARALLEL and conns > 1 and parallel_download(url, part, total, label, conns, dst.name)):
-        _claim_part(part, url)
+    if not (total >= DL_MIN_PARALLEL and conns > 1 and parallel_download(url, part, total, label, conns, dst.name, mirrors, switch_below)):
+        _claim_part(part, url, None, mirrors)
         download_single(url, part, total, label)
     if total and part.stat().st_size != total:
         fail(f"could not finish downloading {dst.name}: {part.stat().st_size:,} bytes on disk, the server says {total:,}",
@@ -11540,6 +11603,50 @@ def qwen4_gguf_urls(role: str, build: str | None = None) -> list:
     return out
 
 
+_SOURCE_PICK: dict = {}                              # this run's Automatic choice for the Qwen4 files: {"choice", "hf", "ms", "why"}
+
+
+def qwen4_pick_source(hf_url: str, ms_url_: str, size: int | None) -> dict:
+    """The Automatic download source of this run, measured once (a few seconds: four 4 MiB ranges of each host, side by side) and said in one line, never
+    silent.  {"choice": "huggingface" | "modelscope", "hf": bytes/s | None, "ms": bytes/s | None, "why": sentence}.  The two hosts hold the same bytes (the
+    files are pinned by SHA-256, checked on the finished file whichever host served it), so the faster one wins; the other is the fallback and what a
+    download that crawls or breaks switches to."""
+    if _SOURCE_PICK:
+        return _SOURCE_PICK
+    say("  Download source: measuring Hugging Face and ModelScope for a few seconds ...")
+    hf_rate = download_source.measure(hf_url, size, _urlopen)
+    ms_rate = download_source.measure(ms_url_, size, _urlopen)
+    choice, why = download_source.choose(hf_rate, ms_rate)
+    _SOURCE_PICK.update(choice=choice, hf=hf_rate, ms=ms_rate, why=why)
+    name = "ModelScope" if choice == "modelscope" else "Hugging Face"
+    ok(f"download source: {name} ({why}); Automatic measured it just now. Change it with --source huggingface|modelscope or the Download source setting.")
+    return _SOURCE_PICK
+
+
+def qwen4_ms_url(role: str, build: str | None = None) -> str:
+    name = qwen4_family.gguf_files(build)[role][0]
+    return ms_url(qwen4_family.GGUF_REPO, qwen4_family.gguf_remote(build).get(role, name))
+
+
+def qwen4_auto_plan(urls: list, role: str, build: str | None, size: int | None) -> tuple[list, tuple, float | None]:
+    """(urls in the order to try, the addresses that hold the same bytes, the pace under which a download switches to the next one or None) for a
+    Qwen4 GGUF file.  Only under Automatic with no HF_ENDPOINT mirror chosen on purpose (#495); any other setting is what qwen4_gguf_urls already says."""
+    choice, _where = source_setting()
+    hf = urls[-1]
+    if choice != "auto" or (os.environ.get("HF_ENDPOINT") or "").strip() or not hf.startswith("https://huggingface.co/"):
+        return urls, (), None
+    ms = qwen4_ms_url(role, build)
+    pick = qwen4_pick_source(hf, ms, size)
+    head = urls[:-1]
+    if pick["choice"] == "modelscope":
+        order, alt = head + [ms, hf], pick["hf"]
+    else:
+        order, alt = head + [hf, ms], pick["ms"]
+    first = pick["ms"] if pick["choice"] == "modelscope" else pick["hf"]
+    switch = max(1 << 20, 0.5 * alt) if alt and first and alt > first else None      # only toward a source that was measured faster
+    return order, (hf, ms), switch
+
+
 def qwen4_gguf_have(a, dst: Path, size) -> bool:
     if not dst.is_file() or dst.with_name(dst.name + ".part").exists():
         return False
@@ -11558,16 +11665,27 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
         if own:
             fail(f"{dst} is missing", f"put {base} in {folder}, or drop --gguf-dir to download it")
         urls = qwen4_gguf_urls(role, build)
+        urls, mirrors, switch = qwen4_auto_plan(urls, role, build, size)
+        if not mirrors and any("modelscope" in u for u in urls):
+            mirrors = (urls[-1], next(u for u in urls if "modelscope" in u))          # an explicit ModelScope choice: a download that fell back to Hugging Face keeps what came
+        elif not mirrors and source_setting()[0] == "huggingface":
+            say(f"  Download source: Hugging Face (your {'--source' if os.environ.get('STRATA_SOURCE') else 'Download source setting'}).")
         last = None
         for i, url in enumerate(urls):
             try:
-                download(url, dst, base)
+                download(url, dst, base, mirrors=mirrors, expect=(size, sha) if size and sha else None, switch_below=switch if i == 0 else None)
                 last = None
                 break
+            except SourceTooSlow as e:                 # the other source was measured faster: the same file continues there, what came is kept
+                nxt = urls[i + 1]
+                warn(f"{base}: {url.split('/')[2]} gives only {e.pace / 1e6:.1f} MB/s now; continuing from {nxt.split('/')[2]} "
+                     f"(the same file, checked against the same SHA-256)")
+                last = None
+                continue
             except SystemExit as e:                    # fail() ended this source: the next one gets its turn
                 last = e
                 if i + 1 < len(urls):
-                    warn(f"{base}: that source did not work; trying the next one")
+                    warn(f"{base}: that source did not work; trying the next one ({urls[i + 1].split('/')[2]})")
         if last is not None:
             raise last
     if size is not None and sha:
@@ -11603,9 +11721,26 @@ def qwen4_mtp_repo() -> str:
     """Where the Qwen4 draft layer's tensors are read from, like every other download: --source modelscope reads ModelScope's copy of the repository
     (its current files, every tensor still checked against the pinned SHA-256 in tools/mtp_fetch.py), HF_ENDPOINT a Hugging Face mirror, else
     huggingface.co at the pinned revision (#7909: it named huggingface.co whatever the person chose)."""
-    if model_source() == "modelscope":
-        return f"{ms_endpoint()}/models/{qwen4_family.MTP_REPO}/resolve/master/"
-    return f"{hf_endpoint()}/{qwen4_family.MTP_REPO}/resolve/{qwen4_family.HF_REVISION}/"
+    return qwen4_mtp_repos(probe=False)[0]
+
+
+MTP_PROBE_SHARD = ("model-00031-of-00033.safetensors", 3_840_087_952)       # one of the three shards that hold the Qwen4 `mtp.*` tensors (the speed test reads inside it)
+
+
+def qwen4_mtp_repos(probe: bool = True) -> list:
+    """The sources of the Qwen4 draft layer's tensors in the order to try.  --source modelscope / the setting: ModelScope, then Hugging Face; huggingface (or
+    an HF_ENDPOINT mirror chosen on purpose): that one only; Automatic: the faster of the two by a short measurement (qwen4_pick_source, the one the GGUF
+    files already made in this run), the other after it.  Every tensor is checked against the pinned SHA-256 whichever one served it (tools/mtp_fetch.py)."""
+    hf = f"{hf_endpoint()}/{qwen4_family.MTP_REPO}/resolve/{qwen4_family.HF_REVISION}/"
+    ms = f"{ms_endpoint()}/models/{qwen4_family.MTP_REPO}/resolve/master/"
+    choice, _where = source_setting()
+    if choice == "modelscope":
+        return [ms, hf]
+    if choice == "huggingface" or (os.environ.get("HF_ENDPOINT") or "").strip() or not probe:
+        return [hf]
+    name, size = MTP_PROBE_SHARD
+    pick = qwen4_pick_source(hf + name, ms + name, size)
+    return [ms, hf] if pick["choice"] == "modelscope" else [hf, ms]
 
 
 def qwen4_gguf_mtp_rt(folder: Path) -> Path | None:
@@ -11622,24 +11757,35 @@ def qwen4_gguf_mtp_rt(folder: Path) -> Path | None:
         return None
     work = folder / qwen4_family.GGUF_MTP_WORKDIR
     packed = work / qwen4_family.GGUF_MTP_PACKED
-    repo = qwen4_mtp_repo()
-    steps = (("fetching the draft layer's tensors", [sys.executable, "-I", "-B", str(fetch), "fetch", "--out", str(work), "--repo", repo]),
+    repos = qwen4_mtp_repos()
+    steps = (("fetching the draft layer's tensors", [sys.executable, "-I", "-B", str(fetch), "fetch", "--out", str(work), "--repo", repos[0]]),
              ("packing the draft layer", [sys.executable, "-I", "-B", str(pack), "--src", str(work), "--experts", "q8_0", "--out", str(packed)]),
              ("making the draft layer's runtime", [sys.executable, "-I", "-B", str(make), "--gguf", str(packed), "--out", str(rt)]))
     try:
         work.mkdir(parents=True, exist_ok=True)
         for what, cmd in steps:
-            say(f"  {what} from {repo.split('/')[2]} ..." if cmd[4] == "fetch" else f"  {what} ...")
-            if cmd[4] == "fetch":                                                 # the one network step: its own exit codes (tools/mtp_fetch.py SLOW / OFFLINE / NO_ANSWER)
-                r = run(cmd, check=False)
-                code = 0 if r is None else r.returncode
-                if code in (5, 6):                                                # offline, or too slow / stalled for good: it said why (and kept what came)
-                    warn("MTP is off for this build" + (" (no connection)" if code == 5 else ": its tensors were too slow to download; run setup again later to get them"))
-                    return None
-                if code != 0:
-                    fail(f"command failed (exit {code}): mtp_fetch.py")
+            if cmd[4] != "fetch":
+                say(f"  {what} ...")
+                run(cmd)
                 continue
-            run(cmd)
+            # the one network step: its own exit codes (tools/mtp_fetch.py SLOW / OFFLINE / NO_ANSWER).  A source that is too slow or fails hands over to the
+            # next one (the tensors are checked against the same pinned SHA-256 either way); offline ends it.
+            for j, repo in enumerate(repos):
+                say(f"  {what} from {repo.split('/')[2]} ...")
+                r = run([*cmd[:-1], repo], check=False)
+                code = 0 if r is None else r.returncode
+                if code == 0:
+                    break
+                if code == 5:                                                     # offline: it said so
+                    warn("MTP is off for this build (no connection)")
+                    return None
+                if j + 1 < len(repos):
+                    warn(f"{repo.split('/')[2]} did not deliver the draft layer's tensors (exit {code}); trying {repos[j + 1].split('/')[2]}")
+                    continue
+                if code == 6:                                                     # too slow / stalled for good: it said why (and kept what came)
+                    warn("MTP is off for this build: its tensors were too slow to download; run setup again later to get them")
+                    return None
+                fail(f"command failed (exit {code}): mtp_fetch.py")
     except (SystemExit, subprocess.SubprocessError, OSError) as e:
         warn(f"the draft layer could not be prepared ({e}): MTP is off for this build")
         return None
@@ -13836,9 +13982,11 @@ def main() -> int:
                     help="put back the engine an update replaced (kept in engine/.previous), and keep the current one there")
     ap.add_argument("--build", action="store_true", help="compile the engine instead of using the ready-made one")
     ap.add_argument("--source", choices=SOURCES, default=None,
-                    help="where the model files come from: auto (default: Hugging Face), huggingface or modelscope "
-                         "(mainland China: the same files, checked against ModelScope's published SHA-256; "
-                         "STRATA_SOURCE)")
+                    help="where the model files come from, for this run (the Download source setting is the default): auto (Hugging Face; for the Qwen4 "
+                         "files that ModelScope holds too, the faster of the two, measured at the start), huggingface, or modelscope (the same files, "
+                         "checked against the same pinned SHA-256; Hugging Face stays its fallback after an error); STRATA_SOURCE")
+    ap.add_argument("--set-source", choices=SOURCES, default=None, metavar="SOURCE",
+                    help="save the Download source setting (auto, huggingface or modelscope) for every later run, and stop")
     ap.add_argument("--prepare-pack", metavar="PACK_DIR",
                     help="only build the pack of the GGUF files in --gguf-dir into PACK_DIR (what `strata launch` runs for an Intel Arc card): "
                          "fetches llama.cpp's gguf-py by itself, runs tools/iq_pack.py, changes nothing else")
@@ -13956,9 +14104,13 @@ def main() -> int:
     if a.model and a.model not in MODELS and a.family not in PREVIEW_FAMILIES and a.family not in HY4_FAMILIES and a.family not in INKLING_FAMILIES and a.family not in LING32_FAMILIES and a.family not in QWEN4_FAMILIES:
         ap.error(f"--model {a.model} is a size of " + ", ".join(f"--family {f}" for f, d in {**PREVIEW_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES}.items()
                                                               if a.model in sizes_of_family(d)))
+    if a.set_source:                                   # the Download source setting: kept in the data home (tools/download_source.py); nothing is downloaded
+        path = download_source.save(home(), a.set_source)
+        say(f"Download source saved: {a.set_source} ({path})")
+        return 0
     if a.source:
         os.environ["STRATA_SOURCE"] = a.source
-    if a.prepare_pack:                                 # an Intel Arc card: the model's pack, nothing else (no engine, no download of the model)
+    if a.prepare_pack:                               # an Intel Arc card: the model's pack, nothing else (no engine, no download of the model)
         return prepare_pack_only(a)
     if a.inspect:                                      # headers only: nothing is installed
         sys.exit(subprocess.run([sys.executable, str(ROOT / "tools" / "strata_inspect.py"), *a.inspect[:2]]).returncode)

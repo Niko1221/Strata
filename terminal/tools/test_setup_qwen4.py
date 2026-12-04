@@ -487,7 +487,7 @@ class GgufBuild(unittest.TestCase):
             eng.mkdir()
             (eng / setup.VEXE).write_bytes(b"vision")           # the picture reader program of the engine package
 
-            def fake_download(url, dst, what=None):
+            def fake_download(url, dst, what=None, **k):
                 downloaded.append(url)
                 Path(dst).parent.mkdir(parents=True, exist_ok=True)
                 Path(dst).write_bytes(BLOB)
@@ -520,7 +520,7 @@ class GgufBuild(unittest.TestCase):
                            hy4_pc=lambda g, r: (g.get("vram_gb"), float(r), False), explicit_args=lambda a: [])
             unpinned = pins or {r: (v[0], None, None) for r, v in qwen4_family.gguf_files(model).items()}      # the fixtures are a few bytes: the real pins would refuse them
             quant_row = {"shard1": unpinned["shard1"]}                                                          # another quant's shard 1 lives in the per-quant table
-            with mock.patch.multiple(setup, **patches), mock.patch.dict(os.environ, {}), mock.patch.dict(qwen4_family.GGUF_FILES, unpinned if model == qwen4_family.GGUF_BUILD else {k: v for k, v in unpinned.items() if k != "shard1"}), \
+            with mock.patch.multiple(setup, **patches), mock.patch.dict(os.environ, {"STRATA_SOURCE": "huggingface"}), mock.patch.dict(qwen4_family.GGUF_FILES, unpinned if model == qwen4_family.GGUF_BUILD else {k: v for k, v in unpinned.items() if k != "shard1"}), \
                     mock.patch.dict(qwen4_family.GGUF_QUANTS[model], quant_row), qwen4_switch(False):
                 if source:
                     os.environ[qwen4_family.SOURCE_ENV] = "https://example.invalid/x"
