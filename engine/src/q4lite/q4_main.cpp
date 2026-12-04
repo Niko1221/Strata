@@ -237,8 +237,7 @@ int main(int argc, char** argv) {
         if (o.loop_file.empty()) { std::fprintf(stderr, "--loop %d needs --loop-file Qwen4-35B-A3B-Loop.safetensors\n", o.loop_passes); return 2; }
         std::string tier = man.tier;
         for (char& ch : tier) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        if (!o.mtp.empty()) { std::fprintf(stderr, "q4lite: --loop: the MTP drafter is off while the Loop runs
-"); o.mtp.clear(); }
+        if (!o.mtp.empty()) { std::fprintf(stderr, "q4lite: --loop: the MTP drafter is off while the Loop runs\n"); o.mtp.clear(); }
         eo.loop_passes = o.loop_passes;
         eo.loop_file = o.loop_file;
         eo.loop_coda = o.loop_coda == "auto" ? (tier.find("compact") != std::string::npos ? "compact" : "universal") : o.loop_coda;
