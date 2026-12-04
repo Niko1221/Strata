@@ -347,7 +347,10 @@ bool attn_decode_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
         K::qsa_decode_attn_batch(sc.q, pools_of(st), sc.sel_ids, d.steps, sc.cap, q, sc.attn_scratch, sc.attn, 1, stream);
         K::native_qsa_gate_apply(sc.attn, q_proj, out, s.nh, s.hd, stream);
     } catch (const std::exception& e) {
-        err = std::string("attn_decode_dev: ") + e.what();
+        char dbg[512];
+        std::snprintf(dbg, sizeof dbg, " [q=%p qg=%p out=%p pos=%p stream=%p nh=%d nkv=%d hd=%d ixd=%d rot=%d scaling.type=%d base=%g]", (const void*) q_proj, (const void*) w.q_g,
+                      (const void*) sc.q, (const void*) d.pos, (void*) stream, s.nh, s.nkv, s.hd, s.ixd, s.n_rot, (int) K::rope_scaling().type, K::rope_scaling().freq_base);
+        err = std::string("attn_decode_dev: ") + e.what() + dbg;
         return false;
     }
     return launch_ok(err, "attn_decode_dev");
