@@ -67,7 +67,8 @@ struct Opts {
     bool spec_host = false, spec_eager = false, info = false, version = false, capture = false, nan_check = true, profile = false;
     // --serve (q4_serve.hpp) and the flags of features that are not built yet (accepted, ignored, noted on stderr)
     bool serve = false;
-    std::string eos_csv;
+    std::string eos_csv, bench_win;
+    int reps = 20;
     std::vector<std::string> ignored;   // "--flag [value]" words that were accepted and ignored
     // the 12 GB fit (q4_tier.hpp)
     double vram_budget_gb = -1.0;       // --vram-budget GB: VRAM for the routed experts (default: what is left on the card minus the reserve)
@@ -156,6 +157,8 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--ids") o.ids_csv = next();
         else if (a == "--ids-file") o.ids_file = next();
         else if (a == "--gen") o.gen = std::atoi(next());
+        else if (a == "--bench-window") o.bench_win = next();
+        else if (a == "--reps") o.reps = std::atoi(next());
         else if (a == "--mtp") o.mtp = next();
         else if (a == "--spec") o.spec = std::atoi(next());
         else if (a == "--spec-eager") o.spec_eager = true;
@@ -305,6 +308,10 @@ int main(int argc, char** argv) {
     strata::kernels::PleTable ple;
     if (!o.ple.empty()) {
         strata::kernels::PleIoOptions io;
+        if (const char* pm = std::getenv("STRATA_Q4_PLE_IO")) {   // test hook: ram = memory-mapped and locked in RAM, mmap = memory-mapped; default = direct SSD reads
+            if (std::string(pm) == "ram") { io.mode = strata::kernels::PleIo::Mmap; io.lock = true; }
+            else if (std::string(pm) == "mmap") io.mode = strata::kernels::PleIo::Mmap;
+        }
         if (!ple.open(o.ple, err, io)) { std::fprintf(stderr, "PLE open: %s\n", err.c_str()); return 1; }
         std::printf("PLE table %s: %llu rows\n", ple.format(), static_cast<unsigned long long>(ple.rows()));
     }
@@ -314,7 +321,7 @@ int main(int argc, char** argv) {
     eo.kv_format = o.kv_format;
     eo.device = o.device;
     eo.capture = o.capture;
-    if (o.serve) eo.logits_rows = 16;   // the serve loop asks for the last row only
+    if (o.serve || (o.jobs.empty() && !o.capture)) eo.logits_rows = 16;   // the serve loop and the generation modes ask for 1 row (a window: <= 16); the teacher-forced jobs keep max_tokens rows (a 256-row logits buffer is 254 MiB of VRAM)
     // --parallel N: batch slots (one per concurrent sequence); the Loop runs with one slot.  The logits buffer holds one row per slot for a batched decode step.
     int slots_asked = std::max(1, std::min(o.parallel, o.max_tokens));
     if (!o.loop_file.empty() || o.loop_passes >= 2) { if (slots_asked > 1) std::fprintf(stderr, "q4lite: --parallel %d: the Loop runs with one slot\n", slots_asked); slots_asked = 1; }
@@ -432,6 +439,65 @@ int main(int argc, char** argv) {
         mtp.set_head_rows(o.mtp_vocab);
         if (o.mtp_screen && !mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }
         std::printf("%s\n", mtp.report().c_str());
+    }
+    if (!o.bench_win.empty()) {   // --bench-window N1,N2,..  [--reps R]: the cost of a graph verify window of N tokens (the greedy continuation of the first prompt, all accepted), in ms per window
+        std::vector<int> ids = parse_ids(o.ids_csv);
+        if (ids.empty() && !o.prompts.empty()) { std::ifstream pf(o.prompts); std::string line; if (std::getline(pf, line)) ids = parse_ids(line); }
+        if (ids.empty()) { std::fprintf(stderr, "--bench-window needs --ids or --prompts\n"); return 2; }
+        std::vector<int> ns = parse_ids(o.bench_win);
+        const int reps = std::max(1, o.reps);
+        int maxn = 2;
+        for (int n : ns) maxn = std::max(maxn, n);
+        const int G = (reps + 3) * maxn + 8;
+        auto prefill = [&](int& cur) -> bool {
+            eng.reset();
+            size_t done = 0;
+            while (done < ids.size()) {
+                const int n = static_cast<int>(std::min<size_t>(o.max_tokens, ids.size() - done));
+                const bool last = done + n == ids.size();
+                if (!eng.forward(ids.data() + done, n, last ? 1 : 0, nullptr, err, last ? &cur : nullptr)) return false;
+                done += n;
+            }
+            return true;
+        };
+        int cur = -1;
+        if (!prefill(cur)) { std::fprintf(stderr, "bench prefill: %s\n", err.c_str()); return 1; }
+        std::vector<int> g;
+        g.push_back(cur);
+        for (int i = 1; i < G; ++i) {
+            int nxt = -1;
+            if (!eng.forward(&cur, 1, 1, nullptr, err, &nxt)) { std::fprintf(stderr, "bench forward: %s\n", err.c_str()); return 1; }
+            cur = nxt;
+            g.push_back(cur);
+        }
+        {   // plain decode time of the same tokens, for the ratio
+            if (!prefill(cur)) return 1;
+            const auto t0 = std::chrono::steady_clock::now();
+            int nxt = -1;
+            for (int i = 0; i < 64; ++i) { if (!eng.forward(&cur, 1, 1, nullptr, err, &nxt)) return 1; cur = nxt; }
+            std::printf("bench: plain decode step %.3f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 64.0);
+        }
+        for (int n : ns) {
+            if (n < 2 || n > 16 || !eng.window_ok(n)) { std::printf("bench: window N=%d not available\n", n); continue; }
+            if (!prefill(cur)) return 1;
+            size_t at = 0;   // g[at] is the token the next window starts with
+            double tot = 0;
+            int timed = 0, full = 0;
+            for (int r = 0; r < reps + 2; ++r) {
+                if (at + n >= g.size()) break;
+                const auto t0 = std::chrono::steady_clock::now();
+                if (!eng.spec_launch(g.data() + at, n, err)) { std::fprintf(stderr, "bench window: %s\n", err.c_str()); return 1; }
+                cudaStreamSynchronize(eng.stream());
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                int keep = 0;
+                cudaMemcpy(&keep, eng.spec_dev().keep, sizeof(int), cudaMemcpyDeviceToHost);
+                eng.spec_finish(keep);
+                at += static_cast<size_t>(std::max(1, keep));
+                if (r >= 2) { tot += ms; ++timed; full += keep == n; }
+            }
+            std::printf("bench: window N=%d: %.3f ms per window over %d windows (%d fully accepted)\n", n, timed ? tot / timed : 0.0, timed, full);
+        }
+        return 0;
     }
     if (o.serve) {
         ServeCfg sc;

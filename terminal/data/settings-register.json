@@ -16085,7 +16085,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_main.cpp",
-     "line": 350,
+     "line": 357,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57002,7 +57002,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 678,
+     "line": 709,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57063,6 +57063,309 @@
    "status": "research",
    "owner": "q4lite",
    "note": "strata-q4-lite: force the tokens per tile of the dense tensor-core GEMM (16 / 32 / 64); default by blocks available (measurement switch).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_D_ARGMAX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_glue.cu",
+     "line": 284,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "strata-q4-lite decode: multi-block argmax with a ticket merge (default on; 0 = Ling's single-block kernel). Same tie rule, greedy ids identical.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_D_GRP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 265,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "q4lite",
+   "note": "strata-q4-lite: first token count for the scalar grouped expert kernels outside verify windows (default 16, STRATA_Q4_MOE_TC_MIN_N for the tensor-core ones).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_D_HC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_hc.cu",
+     "line": 515,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "strata-q4-lite decode, one token: the hyper-connection read in two launches (norm + rotation + down + inject, then up + mix) with explicit non-contracted products so the result is bit-identical to the three-kernel path (default on; 0 = off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_D_MI",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 750,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "strata-q4-lite decode graph, one token: moe_merge and hc_inject in one launch (default on; 0 = off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_D_PDL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 189,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "strata-q4-lite, sm_90+: programmatic dependent launch for the hc up/mix kernel and Ling's single-token GEMVs (default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_D_PLE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 595,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "strata-q4-lite decode graph, one token: the PLE rows are issued at the top of forward and collected just before the PLE layer so the GPU runs embed + layer 0 meanwhile (default on; 0 = gather first).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_D_ROUTER",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_router.cu",
+     "line": 136,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_router.cu",
+     "line": 141,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "strata-q4-lite decode: the router and the GDN a/b dot rows issue all float4 loads before the first use (same arithmetic, default on; 0 = off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_D_S8F",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_model.hpp",
+     "line": 74,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "strata-q4-lite decode: GEMV straight over the file form of S8_K (262-byte superblocks), bit-identical to the packed kernel, used for the S8_K matrices that have no packed copy (default on; 0 = Ling's generic gemv_sk).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_D_WIN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_model.hpp",
+     "line": 77,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "strata-q4-lite: windows of 5..16 rows (verify windows) run on the packed / file-form GEMV with NT = N (default on inside a window; 0 = Ling's generic GEMV, 1 = also outside windows).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -57141,25 +57444,25 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 230,
+     "line": 242,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 230,
+     "line": 242,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 232,
+     "line": 244,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 232,
+     "line": 244,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57225,7 +57528,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_main.cpp",
-     "line": 220,
+     "line": 223,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57259,13 +57562,13 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 162,
+     "line": 166,
      "backend": "hip",
      "fn": "env_int"
     },
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 164,
+     "line": 168,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -57298,13 +57601,13 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 253,
+     "line": 266,
      "backend": "cuda-hip",
      "fn": "env_int"
     },
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 903,
+     "line": 946,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57337,7 +57640,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 254,
+     "line": 267,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -57370,13 +57673,13 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 457,
+     "line": 471,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 494,
+     "line": 511,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57442,13 +57745,13 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_main.cpp",
-     "line": 378,
+     "line": 385,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/q4lite/q4_main.cpp",
-     "line": 392,
+     "line": 399,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57474,6 +57777,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_NO_PACKED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_model.cu",
+     "line": 273,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "q4lite",
+   "note": "strata-q4-lite test switch: skip the packed S8_K copies (runs the file-form kernels).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_ONE_STREAM",
    "backends": [
     "cuda-hip"
@@ -57481,7 +57817,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 480,
+     "line": 497,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57587,7 +57923,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 177,
+     "line": 181,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -57620,7 +57956,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 179,
+     "line": 183,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -57653,7 +57989,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 178,
+     "line": 182,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -57679,6 +58015,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_PLE_IO",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_main.cpp",
+     "line": 311,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "q4lite",
+   "note": "strata-q4-lite CLI test hook: ram = PLE table memory-mapped and locked in RAM, mmap = memory-mapped, default direct SSD reads.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_PROFILE",
    "backends": [
     "cuda-hip"
@@ -57686,7 +58055,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_main.cpp",
-     "line": 323,
+     "line": 330,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57720,13 +58089,13 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 159,
+     "line": 163,
      "backend": "cuda-hip",
      "fn": "env_int"
     },
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 188,
+     "line": 200,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -57759,7 +58128,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 160,
+     "line": 164,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -57820,6 +58189,39 @@
    "status": "research",
    "owner": "q4lite",
    "note": "strata-q4-lite: force the pairs-per-tile of the tensor-core grouped experts (16 / 32 / 64); default by pairs per expert of the batch (measurement switch).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_TIMING",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 335,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "q4lite",
+   "note": "strata-q4-lite: prints the host time of the PLE gather per single-token forward when the engine is destroyed.",
    "retire_after": "",
    "retired_in": ""
   },
