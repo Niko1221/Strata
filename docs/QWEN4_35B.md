@@ -162,3 +162,31 @@ tok/s).  Not a cache problem: every expert is resident.  Measured and rejected: 
 The fix is engine-level continuous batching: split a prefill piece into sub-pieces and run a decode window
 between them *inside the pipeline*, with a token budget per step (the SGLang/vLLM chunked-prefill model), not a
 timer outside it.  No engine change for this is shipped here; the measurements above are the baseline for it.
+
+## 9. MTP draft layer (the published sidecar)
+
+The published `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` is a full `blk.40` + `nextn.*` block, not Flash-Next's `fc_*`
+layout.  `tools/mtp_qwen4_rt.py` converts it into a drafter runtime without engine changes:
+
+- `nextn.eh_proj` `[2N, N]` is split into `fc_embedding` (columns 0..N-1, applied to `enorm(e)`) and `fc_hidden`
+  (columns N..2N-1, per hc stream): `eh_proj·[e;h] = E·e + H·h`, which is what the runtime already computes.
+- `hc_attn_*` / `hc_ffn_*` become `attn_hyper_connection.*` / `mlp_hyper_connection.*`; the sidecar's fused
+  `down_inject` `[hc_dim, hc_lr+hc]` is split into the down matrix and the 4-row inject.
+- `nextn.hc_head_*` becomes `hyper_connection_mixer.*`; `ffn_*_shexp` becomes `mlp.shared_expert.*`; the 256 Q8_0
+  gate/up/down experts are sliced into the native `[gate | up | down]` blob (0.86 GB).
+
+Run: `python terminal/tools/mtp_qwen4_rt.py --gguf MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --out mtp/rt`, then
+`--mtp mtp/rt --spec 4`.  The drafter is 1.96 GB of VRAM; with `STRATA_MTP_STAGE0=1` it sits on the first card.
+
+Measured (standard suite, c=1, 256K ctx, int8; MTP vs no MTP):
+
+| Cards | chat decode | agent decode | 4K prompt | 16K prompt |
+| --- | ---: | ---: | ---: | ---: |
+| 2x V100 | 116.8 vs 101.7 tok/s (+15%) | 122.6 vs 96.7 (+27%) | 2,443 vs 2,548 | 3,794 vs 4,083 |
+| 1x V100 | 82.7 vs 77.8 (+6%) | 102.5 vs 81.0 (+27%) | 2,406 vs 2,498 | 2,527 vs 2,606 |
+
+Draft acceptance is 40.3% at `--spec 4` (129 drafts, 52 accepted in the smoke request).  Decode-heavy work wins;
+long prompts pay a few percent for the verify windows.
+
+Raw reports: [2x MTP](bench-results/2026-12-03-qwen4-35b-a3b-2x-v100-mtp/README.md),
+[1x MTP](bench-results/2026-12-03-qwen4-35b-a3b-1x-v100-mtp/README.md).
