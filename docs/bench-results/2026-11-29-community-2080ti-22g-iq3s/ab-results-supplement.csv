@@ -1,0 +1,5 @@
+variant,ready_s,note,decode_med,chat_ttft,code_ttft,tool_ttft,prefill4k,prefill4k_ttft,mt_ttft1,mt_ttft2,mt_ttft3,mt_ttft4,mt_mid2,mt_tps3,total_s,free_after
+F1-ref,30.1,"tail7 live config; conversation-cache-min-tokens default 1024; temp 0",58.65,0.09,0.69,0.87,49.60,7.51,3.26,0.39,0.38,0.47,0.33,64.85,94.7,56.53
+F2-min192,30.1,"+ --conversation-cache-min-tokens 192 (ADOPTED)",56.74,0.10,0.71,0.82,55.24,7.48,3.25,0.41,0.38,0.58,0.15,67.97,89.4,56.39
+F3-sampled,30.1,"temp 0.8 sampled baseline (same config as F1)",52.22,0.08,0.66,0.84,57.52,7.44,3.24,0.41,0.38,0.46,0.33,63.22,92.8,56.45
+F4-coupled,30.6,"temp 0.8 + STRATA_SPEC_COUPLED=1 (--coupled-draft); NOT adopted (single sample)",54.44,0.08,0.74,0.80,49.97,7.35,3.20,0.41,0.37,0.44,0.33,53.28,93.6,56.34
