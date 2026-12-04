@@ -277,7 +277,8 @@ class Sources(unittest.TestCase):
                 return R()
 
             warned = []
-            with mock.patch.object(setup, "run", fake_run), mock.patch.object(setup, "warn", warned.append), mock.patch.object(setup, "say", lambda *a: None):
+            with mock.patch.object(setup, "run", fake_run), mock.patch.object(setup, "warn", warned.append), mock.patch.object(setup, "say", lambda *a: None), \
+                    mock.patch.object(setup, "qwen4_mtp_repos", lambda probe=True: [HF4]):
                 self.assertIsNone(setup.qwen4_gguf_mtp_rt(folder))
             self.assertEqual(calls, ["mtp_fetch.py"])                                 # nothing after it (pack, runtime): MTP is off for this build
             self.assertTrue(any("too slow" in w for w in warned), warned)
