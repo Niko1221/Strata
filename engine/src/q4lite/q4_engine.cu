@@ -164,9 +164,6 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         const int all = env_int("STRATA_Q4_PF_I8", pf_default);
         gpu::g_pf_i8_moe = slices(env_int("STRATA_Q4_PF_I8_MOE", all));
         gpu::g_pf_i8_dense = slices(env_int("STRATA_Q4_PF_I8_DENSE", all));
-#if defined(STRATA_USE_HIP)
-        if (gpu::g_pf_i8_dense > 0 && gpu::g_dense_tc_min_n == 0) gpu::g_dense_tc_min_n = 32;   // HIP: the int8 WMMA dense GEMM serves prompt batches of 32+ tokens (the fp16 one does not exist there)
-#endif
     }
     const Q4Cfg& c = model.cfg;
     if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;
@@ -418,7 +415,12 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const bool two = !opt.profile && I.s2 && !std::getenv("STRATA_Q4_ONE_STREAM");
         cudaStream_t s2 = two ? I.s2 : st;
         if (two) { cudaEventRecord(I.ev_fork, st); cudaStreamWaitEvent(s2, I.ev_fork, 0); }
-        const bool sh_tc = N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2) &&
+#if defined(STRATA_USE_HIP)
+        const bool sh_min = gpu::g_pf_i8_dense > 0 && N >= 32;   // HIP: only the shared expert uses the int8 WMMA GEMM (the trunk projections stay on Ling's fp16 WMMA GEMM, which is faster there: R9700)
+#else
+        const bool sh_min = gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
+#endif
+        const bool sh_tc = N > 1 && sh_min && gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2) &&
                            gpu::dense_gemm(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2);
         if (sh_tc) gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);   // prefill batches: two tensor-core GEMMs + the SwiGLU
         else L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
