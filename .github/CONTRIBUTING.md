@@ -86,7 +86,7 @@ passed, failed, skipped and not run. Run the **whole** step set, or at least eve
   nobody looks at is worse than none: when a push goes red, fix the cause or the wrong test in the next change.
 - A test that is wrong for one platform is fixed for that platform (a fixture that describes the Linux PC pins it, a Windows
   checkout reads its files with CRLF line ends). Never delete or skip a test to get green, and say in the commit why a test changed.
-- Windows: use a checkout with `core.autocrlf=true` (GitHub's runner has it) and the MSVC compiler; `python tools/check --only py-tests --shard 1/3`
+- Windows: use a checkout with `core.autocrlf=true` (GitHub's runner has it) and the MSVC compiler; `python tools/check --only py-tests --shard 1/4`
   runs a third of the test files for a machine that only allows short jobs. macOS: `py-tools` and the host steps (Chrome or Edge installed).
 - Report what you ran: the command, the platform and the table it printed.
 

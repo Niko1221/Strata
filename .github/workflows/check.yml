@@ -117,10 +117,11 @@ jobs:
       matrix:
         include:
           - { name: cpu CMake preset (MSVC), only: cmake-cpu }
-          # the whole of terminal/tests takes more than an hour on this runner (it hit the 3600 s limit at 90 %): three jobs, each a third of the test files
-          - { name: Python tests/ (1 of 3), only: py-tests, shard: "1/3" }
-          - { name: Python tests/ (2 of 3), only: py-tests, shard: "2/3" }
-          - { name: Python tests/ (3 of 3), only: py-tests, shard: "3/3" }
+          # the whole of terminal/tests takes more than an hour on this runner (it hit the 3600 s limit at 90 %): four jobs, each a quarter of the test files
+          - { name: Python tests/ (1 of 4), only: py-tests, shard: "1/4" }
+          - { name: Python tests/ (2 of 4), only: py-tests, shard: "2/4" }
+          - { name: Python tests/ (3 of 4), only: py-tests, shard: "3/4" }
+          - { name: Python tests/ (4 of 4), only: py-tests, shard: "4/4" }
           - { name: Python terminal/serve/, only: py-serve }
           - { name: Python terminal/tools/, only: py-tools }
           - { name: host typecheck + test + build, only: "host-typecheck,host-test,host-build" }
