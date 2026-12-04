@@ -851,15 +851,8 @@ int cmd_run(const RunOpts& o_in) {
             int min_card = kMtpAutoMinCardExperts;
             if (const char* ev = std::getenv("STRATA_L32_MTP_AUTO_MIN_CARD")) if (ev[0]) min_card = std::atoi(ev);   // test hook: the pool-size cut by hand (0: off; ling32_mtp_auto_regress)
             bool pays = mtp_auto_pays(tiered ? plan.mode : TierMode::A, integrated, h2d_gbps, &why, tiered ? plan.dyn_slots + plan.vram_ranks * 40 : -1, min_card);   // 40 routed layers
-            bool hip_uma_safety = false;
-#if defined(STRATA_USE_HIP)
-            // 0.2.25 SAFETY (HIP builds only): on a HIP unified-memory device (Strix Halo, gfx1151) some engine starts decoded a different greedy text with the MTP sidecar than without it (the warm-up "Say hello."
-            // ran 32 tokens instead of 12 in two of three app starts, with 2 of 912 drafts accepted); --mtp-auto therefore does not load the sidecar there until that is understood.  --mtp FILE still forces it.
-            if (pays && integrated) { pays = false; hip_uma_safety = true; }
-#endif
             if (tiered) std::printf("tier store: host-to-device link moved %.1f GB/s (pinned 256 MiB copies, median of 3)\n", h2d_gbps);
-            if (hip_uma_safety) std::printf("MTP sidecar (--mtp-auto): not loaded: unified-memory HIP (0.2.25 safety)\n");
-            else std::printf("MTP sidecar (--mtp-auto): %s: %s\n", pays ? "loaded" : "not loaded (--mtp FILE forces it)", why.c_str());
+            std::printf("MTP sidecar (--mtp-auto): %s: %s\n", pays ? "loaded" : "not loaded (--mtp FILE forces it)", why.c_str());
             if (!pays) {
                 o.mtp_file.clear();
                 o.spec_mtp = false;
