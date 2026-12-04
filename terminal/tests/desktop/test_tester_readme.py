@@ -11,7 +11,7 @@ BASH = shutil.which("bash")   # the full path: on Windows a bare "bash" is found
 SCRIPT = ROOT.parent / "app" / "desktop" / "scripts" / "make-tester-readme.sh"
 TEMPLATES = ROOT.parent / "app" / "desktop" / "tester"
 # the README names the app version, which make-tester-readme.sh reads from Cargo.toml
-APP_VERSION = next(line.split('"')[1] for line in (ROOT.parent / "app" / "desktop" / "src-tauri" / "Cargo.toml").read_text().splitlines() if line.startswith("version = "))
+APP_VERSION = next(line.split('"')[1] for line in (ROOT.parent / "app" / "desktop" / "src-tauri" / "Cargo.toml").read_text(encoding="utf-8").splitlines() if line.startswith("version = "))
 NOTICE = "Strata opened in your browser because the app window couldn't start on this computer."
 
 

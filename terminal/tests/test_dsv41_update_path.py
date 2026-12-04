@@ -21,7 +21,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from strata_control import dsv41_paths, engine_component as ec, runtime, signing, updater  # noqa: E402
-from tests.terminal import test_dsv41_upgrade as _up  # noqa: E402
+from tests import test_dsv41_upgrade as _up  # noqa: E402
 
 EXE = dsv41_paths.exe_name()
 

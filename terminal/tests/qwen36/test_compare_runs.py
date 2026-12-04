@@ -1,3 +1,6 @@
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2].parent))
 """Synthetic receipts only: these do not qualify native input integrity or A/A."""
 
 from copy import deepcopy

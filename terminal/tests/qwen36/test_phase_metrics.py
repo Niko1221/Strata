@@ -1,3 +1,6 @@
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2].parent))
 """Synthetic PR00 receipts only; no model, GPU probe or speed/quality claim."""
 
 from copy import deepcopy

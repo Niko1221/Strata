@@ -13,6 +13,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT.parent))
 from tools.qwen35 import q36_bounded_run as runner
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows Job integration")

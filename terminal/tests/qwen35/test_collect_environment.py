@@ -7,7 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-SCRIPT = Path(__file__).resolve().parents[2] / "tools/qwen35/q36_collect_environment.py"
+# parents[2] from terminal/tests/qwen35/ is terminal/; the repo-root tools/ is one level up.
+SCRIPT = Path(__file__).resolve().parents[2].parent / "tools/qwen35/q36_collect_environment.py"
 SPEC = importlib.util.spec_from_file_location("collector", SCRIPT)
 collector = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(collector)
