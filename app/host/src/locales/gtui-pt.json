@@ -114,13 +114,15 @@
  "q411": "Auto: a camada de rascunho só é usada onde acelera as respostas neste PC; o motor verifica ao iniciar. O arquivo tem 0,4 GB.",
  "q412": "A camada de rascunho adivinha várias palavras à frente para responder mais rápido. É um arquivo de 0,4 GB.",
  "q413": "Loop (2 passos)",
- "q414": "Loop (2 passos): pensa em cada palavra duas vezes. Mais lento, um pouco mais preciso. Não tem efeito enquanto o esforço estiver desligado.",
- "q415": "Loop (2 passos): pensa em cada palavra duas vezes. Mais lento, um pouco mais preciso. O arquivo de 147 MB é baixado uma vez e depois o modelo carrega com ele. Não tem efeito enquanto o esforço estiver desligado.",
- "q416": "Loop (2 passos): pensa em cada palavra duas vezes. Mais lento, um pouco mais preciso. Desligado por padrão. Precisa de um arquivo de 147 MB que a etapa de download busca quando o Loop está ligado. Não tem efeito enquanto o esforço estiver desligado.",
+ "q414": "Loop (2 passos): pensa em cada palavra duas vezes. Mais lento (cerca de 40 % menos palavras por segundo ao escrever, e a leitura do prompt é cerca de metade da velocidade), um pouco mais próximo do modelo original. Não tem efeito enquanto o esforço estiver desligado.",
+ "q415": "Loop (2 passos): pensa em cada palavra duas vezes. Mais lento (cerca de 40 % menos palavras por segundo ao escrever, e a leitura do prompt é cerca de metade da velocidade), um pouco mais próximo do modelo original. O arquivo de 147 MB é baixado uma vez e depois o modelo carrega com ele. Não tem efeito enquanto o esforço estiver desligado.",
+ "q416": "Loop (2 passos): pensa em cada palavra duas vezes. Mais lento (cerca de 40 % menos palavras por segundo ao escrever, e a leitura do prompt é cerca de metade da velocidade), um pouco mais próximo do modelo original. Desligado por padrão. Precisa de um arquivo de 147 MB que a etapa de download busca quando o Loop está ligado. Não tem efeito enquanto o esforço estiver desligado.",
  "q417": "Esforço padrão",
  "q418": "Quanto o Qwen4-35B-A3B pensa quando uma solicitação não diz nada (o menu de raciocínio de uma conversa diz). Desligado responde logo; Baixo, Alto e Muito alto pensam antes, cada vez mais: mais lento, melhor em perguntas difíceis.",
  "q419": "Muito alto",
  "q420": "Auto: o motor carrega a camada de rascunho MTP só onde ela acelera as respostas neste PC (ele verifica ao iniciar). Ligado a força, Desligado nunca a carrega. O arquivo tem 0,4 GB.",
  "q421": "Ultra",
- "q422": "A versão GGUF da Unsloth, com suporte da comunidade. A configuração a prepara para o motor, o que leva alguns minutos."
+ "q422": "A versão GGUF da Unsloth, com suporte da comunidade. A configuração a prepara para o motor, o que leva alguns minutos.",
+ "q423": "Loop (2 passos) - em breve",
+ "q424": "Em breve: o Loop (2 passos) precisa de suporte do motor que ainda não está nesta versão. Por enquanto fica desligado."
 }

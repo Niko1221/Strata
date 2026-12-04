@@ -7,6 +7,7 @@
 #include "q4_attn.hpp"
 #include "q4_gdn.hpp"
 #include "q4_mixers.hpp"
+#include "q4_router.hpp"
 
 #include "ling32_kernels.hpp"
 
@@ -103,8 +104,14 @@ public:
                 cudaMemset(pj_q_, 0, (size_t) 2 * c.q_dim() * 4); cudaMemset(pj_k_, 0, (size_t) c.kv_dim() * 4); cudaMemset(pj_v_, 0, (size_t) c.kv_dim() * 4);
                 cudaMemset(pj_ix_, 0, (size_t) as_.ix_width() * 4);
                 attn_decode_set_pos(as_, dec_, 0, own_);
-                if (!attn_decode_dev(as_, attn_[first].w, attn_[first].st, asc_, dec_, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, own_, err)) return false;
-                MX_CK(cudaDeviceSynchronize(), err);
+                if (!attn_decode_dev(as_, attn_[first].w, attn_[first].st, asc_, dec_, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, own_, err)) {
+                    std::fprintf(stderr, "q4lite: graph-capturable attention decode unavailable (%s): attention layers stay eager\n", err.c_str());
+                    err.clear();
+                    cudaGetLastError();
+                    dec_ok_ = false;
+                } else {
+                    MX_CK(cudaDeviceSynchronize(), err);
+                }
             }
         }
         reset();
@@ -112,6 +119,7 @@ public:
         return true;
     }
 
+    bool dec_ok_ = true;   // the device-position decode attention passed its warm-up
     void destroy() override {
         if (arena_) { cudaDeviceSynchronize(); cudaFree(arena_); arena_ = nullptr; }
         if (own_) { cudaStreamDestroy(own_); own_ = nullptr; }
@@ -144,8 +152,11 @@ public:
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
         gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
-        L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
-        L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s);
+        if (N == 1) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, pj_a_, pj_b_, s);
+        else {
+            L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
+            L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s);
+        }
         if (verify_mode_ && N <= kGdnVerifyMax) {
             if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, N, pj_y_, s, err)) return false;
             g.pending = true;
@@ -182,7 +193,7 @@ public:
         return true;
     }
 
-    bool decode_graph_ok() const override { return m_ != nullptr && !verify_mode_; }
+    bool decode_graph_ok() const override { return m_ != nullptr && !verify_mode_ && dec_ok_; }
 
     // the position of the next decode token goes to the device (one 1-thread kernel); the host trackers move to the position after it
     bool set_decode_pos(int pos, cudaStream_t s, std::string& err) override {

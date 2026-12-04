@@ -881,7 +881,7 @@ class Strata:
                 "placement": {"vram_gb": adv["vram_need_gib"], "ram_gb": adv["ram_need_gib"]}, "download_gb": adv["download_gb"], "files": adv["files"],
                 "backend": backend, "engine_exists": bool(pick.get("supported")), "engine": {"key": pick.get("key"), "level": pick.get("level"), "cuda": pick.get("cuda"), "words": pick.get("words")},
                 # the app's panel (app/host/src/lib/native.ts NativeSize.qwen4): the same facts in its own words
-                "recommended_ple": adv["recommended"]["ple"], "vram_need_gib": adv["vram_need_gib"], "ram_need_gib": adv["ram_need_gib"], "loop_available": True,
+                "recommended_ple": adv["recommended"]["ple"], "vram_need_gib": adv["vram_need_gib"], "ram_need_gib": adv["ram_need_gib"], "loop_available": bool(qwen4_family.LOOP_ENGINE_READY),
                 "notes": self._qwen4_notes(cards, backend, pick)}
 
     @staticmethod
@@ -2785,7 +2785,7 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
              "ple": {"type": "string", "enum": ["q4", "q8"],
                      "description": "Qwen4-35B-A3B only: the PLE table to download and use (q4 = 11.5 GB, the default; q8 = 21.8 GB, when the RAM holds it); omitted = what this computer holds"},
              "loop": {"type": "string", "enum": ["on", "off"],
-                      "description": "Qwen4-35B-A3B only: Loop (2 steps) thinks each word twice; slower, a bit more accurate; off by default (its small file is downloaded only when on)"},
+                      "description": "Qwen4-35B-A3B only: Loop (2 steps) thinks each word twice; slower (about 40% fewer words per second while writing), a little closer to the original model; off by default (its small file is downloaded only when on)"},
              "effort": {"type": "string", "enum": ["off", "low", "high", "xhigh"],
                         "description": "Qwen4-35B-A3B only: how much it thinks before it answers (default: off)"},
              "custom_label": {"type": "string", "maxLength": 80,
@@ -3177,6 +3177,7 @@ class Tools:
                 md = {**md, "download_gb": round(sum(ling32_family.size_of(n) / 1e9 for n in ling32_family.files_of(vision=vision != "no") if n not in have_files), 1)}
         elif md.get("qwen4"):                                   # Qwen4-35B-A3B: the files in <models>/qwen4-35b-a3b (build, PLE table, Loop, Vision, MTP); the disk need is what is not there yet
             from strata_control import qwen4_family
+            loop = "off" if loop == "on" and not qwen4_family.LOOP_ENGINE_READY else loop       # Loop is coming: on counts as off (no download, no flag)
             qwen4_fit_loop_gb = qwen4_family.size_of(qwen4_family.LOOP_FILE) / 1e9
             if gguf_dir:
                 md = {**md, "download_gb": 0.0}

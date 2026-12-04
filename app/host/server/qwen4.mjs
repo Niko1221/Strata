@@ -32,32 +32,42 @@ export const qwen4MtpChoice = config => config?.mtp === false ? 'off' : (config?
 /** What to write into a run config for a choice: off = the app's switch false, on = switch true and mode on, auto = neither (the engine decides). */
 export const qwen4MtpPatch = choice => choice === 'off' ? { mtp: false } : choice === 'on' ? { mtp: true, [QWEN4_MTP_MODE_KEY]: 'on' } : { mtp: null, [QWEN4_MTP_MODE_KEY]: null };
 /** Loop (2 steps), OFF by default (owner): the model's recurrent-depth adapter, a 147 MB file (terminal/strata_control/qwen4_family.py LOOP_FILE, LOOP_CONFIG_KEY, ENGINE_FILE_FLAGS["loop"],
- *  ENGINE_LOOP_STEPS_FLAG, LOOP_STEPS). Shown only for Qwen4-35B-A3B with Strata's own quantization. ON = the run config's `qwen4_loop` holds the file's path and the engine's arguments carry
- *  the two flags below; OFF = neither. The flag names are PROVISIONAL (phaseA-tests/qwen4/CORE-API.md decides): they are in this ONE table. */
+ *  ENGINE_LOOP_STEPS_FLAG, ENGINE_LOOP_CODA_FLAG, ENGINE_LOOP_DIRECT_FLAG, LOOP_STEPS). Shown only for Qwen4-35B-A3B with Strata's own quantization. ON = the run config's `qwen4_loop` holds the file's path and
+ *  the engine's arguments carry `--loop-adapter FILE --loop-passes 2 --loop-coda universal|compact --loop-direct-t1` (Q4-LOOP's real flags; the coda is compact ONLY for the Compact build); OFF = none of them.
+ *  The flag names are in this ONE table (and tests/qwen4-family.test.mjs pins them to qwen4_family.py). */
 export const QWEN4_LOOP_FILE = 'Qwen4-35B-A3B-Loop.safetensors';
 export const QWEN4_LOOP_KEY = 'qwen4_loop';
 export const QWEN4_LOOP_STEPS = 2;
-export const QWEN4_LOOP_FLAGS = Object.freeze({ file: '--loop', steps: '--loop-steps' });
+export const QWEN4_LOOP_FLAGS = Object.freeze({ file: '--loop-adapter', steps: '--loop-passes', coda: '--loop-coda', direct: '--loop-direct-t1' });
+/** The `--loop-coda` of the model a run config names: compact ONLY for the Compact .strata build; universal for Balanced, Ultra and the GGUF build (qwen4_family.loop_coda). */
+export const qwen4LoopCoda = model => /(^|[\\/])Qwen4-35B-A3B-Compact\.strata$/i.test(String(model ?? '')) ? 'compact' : 'universal';
 export const QWEN4_LOOP_CHOICES = ['off', 'on'];
+/** THE Loop switch (mirrors terminal/strata_control/qwen4_family.py LOOP_ENGINE_READY and src/lib/qwen4.ts; tests/qwen4-family.test.mjs pins the three together). False: Loop is shown as "coming soon" and disabled,
+ *  a request for `on` is written as off (no key, no flags, no download) and a saved key is stripped at the next Load. Flip to true when Q4-LOOP's engine flags land. */
+export const QWEN4_LOOP_ENGINE_READY = false;
+export const QWEN4_LOOP_COMING_LABEL = 'Loop (2 steps) - coming soon';
+export const QWEN4_LOOP_COMING_NOTE = 'Coming soon: Loop (2 steps) needs engine support that is not in this release yet. It stays off for now.';
 /** The Loop choice of a saved run config as the menu says it: on when the key names a file, else off. */
 export const qwen4LoopChoice = config => typeof config?.[QWEN4_LOOP_KEY] === 'string' && config[QWEN4_LOOP_KEY] ? 'on' : 'off';
-/** `args` without the Loop file and its step count. */
+/** `args` without any Loop flag: --loop-adapter FILE, --loop-passes N, --loop-coda C and the bare --loop-direct-t1. */
 export function withoutQwen4Loop(args) {
   const list = (Array.isArray(args) ? args : []).map(String), out = [];
   for (let i = 0; i < list.length; i++) {
-    if (list[i] === QWEN4_LOOP_FLAGS.file || list[i] === QWEN4_LOOP_FLAGS.steps) { if (i + 1 < list.length && !list[i + 1].startsWith('--')) i++; continue; }
+    if (list[i] === QWEN4_LOOP_FLAGS.direct) continue;
+    if (list[i] === QWEN4_LOOP_FLAGS.file || list[i] === QWEN4_LOOP_FLAGS.steps || list[i] === QWEN4_LOOP_FLAGS.coda) { if (i + 1 < list.length && !list[i + 1].startsWith('--')) i++; continue; }
     out.push(list[i]);
   }
   return out;
 }
-/** The args with Loop on (the two flags last) or off (none of them). */
-export const qwen4LoopArgs = (args, path) => path ? [...withoutQwen4Loop(args), QWEN4_LOOP_FLAGS.file, String(path), QWEN4_LOOP_FLAGS.steps, String(QWEN4_LOOP_STEPS)] : withoutQwen4Loop(args);
-/** A run config with the Loop choice written: on = the key and the two flags in "args" and "user_args" (so a later setup run or Load keeps them), off = none of them. */
-export function qwen4WithLoop(config, choice, path) {
-  const on = choice === 'on' && !!path;
+/** The args with Loop on (the four flags last, the coda by the model `model`) or off (none of them). */
+export const qwen4LoopArgs = (args, path, model) => path ? [...withoutQwen4Loop(args), QWEN4_LOOP_FLAGS.file, String(path), QWEN4_LOOP_FLAGS.steps, String(QWEN4_LOOP_STEPS), QWEN4_LOOP_FLAGS.coda, qwen4LoopCoda(model), QWEN4_LOOP_FLAGS.direct] : withoutQwen4Loop(args);
+/** A run config with the Loop choice written: on = the key and the loop flags in "args" (the three with a value also in "user_args", so a later setup run or Load keeps them; the bare --loop-direct-t1 only in "args"), off = none of them. */
+export function qwen4WithLoop(config, choice, path, ready = QWEN4_LOOP_ENGINE_READY) {
+  const on = choice === 'on' && ready && !!path;
   let user = setUserFlag(captureUserArgs(config), QWEN4_LOOP_FLAGS.file, on ? path : null);
   user = setUserFlag(user, QWEN4_LOOP_FLAGS.steps, on ? QWEN4_LOOP_STEPS : null);
-  const next = { ...config, args: withoutQwen4Loop(config.args) };
+  user = setUserFlag(user, QWEN4_LOOP_FLAGS.coda, on ? qwen4LoopCoda(qwen4ModelArg(config)) : null);
+  const next = { ...config, args: [...withoutQwen4Loop(config.args), ...(on ? [QWEN4_LOOP_FLAGS.direct] : [])] };
   if (on) next[QWEN4_LOOP_KEY] = String(path); else delete next[QWEN4_LOOP_KEY];
   return stampedUserArgs(next, user);
 }
