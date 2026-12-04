@@ -277,6 +277,7 @@ int Window::loop_qi(int l) const {
     for (int k = lp_->core_start; k < l; ++k) r += k % G_QI == G_QI - 1;
     return G_NL / G_QI + (pass_ - 1) * lp_->nqc + r;
 }
+bool Window::loop_tap_here(int l) const { return !lp_ || (lp_->core(l) ? pass_ == lp_->T - 1 : pass_ == 0); }
 int Window::loop_extra_qsa() const { return lp_ ? (lp_->T - 1) * lp_->nqc : 0; }
 // every GDN state slot with the physical layer whose weights it runs (fold, the slot lists)
 std::vector<std::pair<int, int>> Window::gdn_slots() const {

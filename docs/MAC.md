@@ -178,8 +178,8 @@ the checkpoint groups them). `engine/metal/tests/loop_parity.cpp` checks the ker
 the head map against the converter's permutation. Without `--loop-adapter` nothing of it is loaded or encoded.
 
 Each token reads 64 layers' experts instead of 48, so decode is slower. Limits: the prompt is read in decode windows (no prompt
-chain or prompt GEMMs, so long prompts are slow), `--batch` is refused, the conversation cache is off, and DFlash2 drafting has
-not been tried with it (a tapped core layer's tap is written on every pass, the last one stays).
+chain or prompt GEMMs, so long prompts are slow), `--batch` is refused, the conversation cache is off. DFlash2 drafting works with it
+(a tapped core layer is tapped on its last pass): greedy output is the same with and without the drafter.
 
 ## Measured (M5 Max, 128 GB)
 

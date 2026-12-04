@@ -424,6 +424,7 @@ private:
     int loop_qi(int l) const;
     std::vector<std::pair<int, int>> gdn_slots() const;
     int loop_extra_qsa() const;   // the looped core's extra QSA slots (0 when stock)
+    bool loop_tap_here(int l) const;   // DFlash2 taps: a core layer's on its last pass, the others' on pass 0
     bool loop_has(int l, int t) const;
     void loop_lora(std::vector<mtl::Dispatch>& ds, int l, int t, const mtl::Buffer& x, uint32_t xs, const mtl::Buffer& y,
                    size_t y_off, uint32_t ys, int ntok);
@@ -1485,7 +1486,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         d.tg[0] = 256;
         push(ds, d);
     }
-    if (taps_on_ && tap_slot_[l] >= 0) tap_dispatch(ds, l, R_, bo_, inj_[cur_inj_], tap_dec_, ntok);   // DFlash2: the layers completed output (dflash2.inc)
+    if (taps_on_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_dispatch(ds, l, R_, bo_, inj_[cur_inj_], tap_dec_, ntok);   // DFlash2: the layers completed output (dflash2.inc)
 }
 
 namespace {
