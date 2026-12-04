@@ -10884,7 +10884,8 @@ int main(int argc, char** argv) {
         const char* st_env = std::getenv("STRATA_POOL_STATIC");
         size_t fb_pf = 0, tb_pf = 0;
         if (cudaMemGetInfo(&fb_pf, &tb_pf) != cudaSuccess) { (void) cudaGetLastError(); tb_pf = 0; }
-        const bool want_pf = strata::core::l3_pf_auto_default(pf_env, (uint64_t) tb_pf, xcache.slots(), g.n_layers * g.n_expert, pool.workers());
+        const bool want_pf = strata::core::l3_pf_auto_default(pf_env, (uint64_t) tb_pf, xcache.slots(),
+                                                              g.n_layers * g.n_expert, pool.workers(), st_env);
         const bool want_static = want_pf || (st_env != nullptr && std::atoi(st_env) != 0);
         if (want_static && !o.no_pool && strata::kernels::cpu::expert_layout().native) {
             pool.set_static_slices(true);
