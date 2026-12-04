@@ -68,7 +68,7 @@ struct Layer {
 
 // out[t][r] = W_row(r) . x_t for an S_K matrix.  N == 1 reads the packed copy of an S8_K matrix when the model built one (Ling's gemv_s8p1: aligned wide loads, bit-identical to gemv_sk).
 inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
-    if ((N <= 4 || (gpu::g_batch_exact && N <= 64)) && m.qp && m.ep) gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s);
+    if (N <= 4 && m.qp && m.ep) gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s);
     else if (N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, s)) return;   // prefill batches: tensor cores (q4_prefill.hpp)
     else ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, x, false, N, out, out_stride, false, s);
 }

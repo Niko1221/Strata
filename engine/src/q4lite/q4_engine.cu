@@ -4,7 +4,6 @@
 #include "q4_glue.hpp"
 #include "q4_mixers.hpp"
 #include "q4_loop.hpp"
-#include "q4_gemv.hpp"
 #include "q4_hc.hpp"
 #include "q4_moe.hpp"
 #include "q4_router.hpp"
@@ -231,8 +230,8 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     if (!gpu::moe_init(opt.device)) { err = "moe_init failed"; return false; }
     if (!dalloc(&I.moe.ctr, 32, "moe ctr", err)) return false;
     cudaMemset(I.moe.ctr, 0, 32 * sizeof(int));
-    if (!dalloc(&I.rctr, std::max<size_t>(8, M), "router ctr", err)) return false;   // one ticket per token row
-    cudaMemset(I.rctr, 0, std::max<size_t>(8, M) * sizeof(unsigned int));
+    if (!dalloc(&I.rctr, 8, "router ctr", err)) return false;
+    cudaMemset(I.rctr, 0, 8 * sizeof(unsigned int));
     if (!gpu::grouped_alloc(I.moe.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed"; return false; }
     if (opt.moe_tc_min_tokens < 0) opt.moe_tc_min_tokens = env_int("STRATA_Q4_MOE_TC_MIN_N", 64);
     if (opt.moe_tc_mode < 0) opt.moe_tc_mode = env_int("STRATA_Q4_MOE_TC_MODE", 0);
@@ -468,7 +467,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         else L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
         L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
         gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
-        const bool fused_router = !std::getenv("STRATA_Q4_NOFUSE") && gpu::router_fused_ok(c.n_exp, D, c.top_k, I.batch ? 1 : N);
+        const bool fused_router = !std::getenv("STRATA_Q4_NOFUSE") && gpu::router_fused_ok(c.n_exp, D, c.top_k, N);
         if (!fused_router) L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s2);   // BF16 tensors are plain (unrotated x)
         if (two) cudaEventRecord(I.ev_join, s2);
         if (fused_router) {
@@ -854,9 +853,7 @@ bool Q4Engine::forward_batch(const int* slots, const int* ids, int B, std::vecto
     const int tc_saved = I.moe.tc_min_n;
     if (!tc_env && B >= 8) I.moe.tc_min_n = std::min(tc_saved, 8);
     I.batch = true;
-    gpu::g_batch_exact = true;
     const bool ok = forward(ids, B, B, logits, err, argmax_out);
-    gpu::g_batch_exact = false;
     I.batch = false;
     I.moe.tc_min_n = tc_saved;
     return ok;

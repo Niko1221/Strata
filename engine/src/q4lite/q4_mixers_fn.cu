@@ -290,7 +290,8 @@ public:
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.qkv, xr, B, pj_qkv_, c.conv_dim(), s);
         gemv_dense(W.z, xr, B, pj_z_, c.val_dim(), s);
-        gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, B, pj_a_, pj_b_, s);   // any B: one row per token, the lone request's arithmetic
+        if (B <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, B, pj_a_, pj_b_, s);
+        else { L::gemv_f32(W.a, gs_.hv, D_, x, B, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, B, pj_b_, s); }
         if (!for_rows(B, s, err, [&](int r, int k, cudaStream_t st, std::string& e) {
                 const int sl = il + slots_of[r] * nl_ * T_;
                 G& g = gdn_[sl];
