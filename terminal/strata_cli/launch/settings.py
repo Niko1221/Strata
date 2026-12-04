@@ -562,7 +562,7 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
             pass
         else:
             if not (qwen4_family.mtp_ready(adv["build"], backend) and qwen4_family.vision_ready(adv["build"])):
-                out.append(Notice("warn", qwen4_family.STRATA_COMING_NOTE, ""))
+                out.append(Notice("warn", qwen4_family.coming_note(adv["build"], backend), ""))
             if qwen4_family.uses_standalone_host(adv["build"], backend) and not qwen4_family.strata_serve_ready():
                 out.append(Notice("warn", qwen4_family.STRATA_SERVE_NOTE, ""))
     if s.loop == "on":

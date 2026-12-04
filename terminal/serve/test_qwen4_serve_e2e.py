@@ -190,7 +190,9 @@ class Serve(unittest.TestCase):
         self.assertEqual(len(h.gens()), 1)
         argv = h.record_path.with_name(h.record_path.name + ".argv").read_text(encoding="utf-8").split()
         self.assertEqual(argv[argv.index("--kv") + 1], "int8")           # the engine takes --kv (Q4-KV, crash fixed): passed, never dropped; its own default is fp16
-        for flag in ("--mtp", "--vision", "--pool-workers", "--spec"):
+        self.assertEqual(argv[argv.index("--mtp") + 1], "/nowhere/m.strata")        # the draft layer is taken by the engine now (Q4-CORE #53): passed as written
+        self.assertEqual(argv[argv.index("--spec") + 1], "3")
+        for flag in ("--vision", "--pool-workers"):
             self.assertNotIn(flag, argv)
 
     def test_a_kv_word_the_engine_does_not_take_is_the_default(self):

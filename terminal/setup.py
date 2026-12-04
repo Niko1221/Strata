@@ -11896,7 +11896,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
             vision = False
         if not qwen4_family.mtp_ready(model, backend):
             mtp_mode = "off"
-        say("  " + qwen4_family.STRATA_COMING_NOTE)
+        say("  " + qwen4_family.coming_note(model, backend))
     ctx = a.context or qwen4_family.DEFAULT_CONTEXT
     if not a.context and not a.yes:
         ctxs = qwen4_family.CONTEXTS

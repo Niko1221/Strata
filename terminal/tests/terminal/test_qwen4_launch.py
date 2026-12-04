@@ -208,11 +208,12 @@ class Adopt(unittest.TestCase):
         return adopt.plan(family=FAM, model="Balanced", model_dir=self.folder, data_dir=self.td, src=self.td, context=65536, kv=None, model_name="qwen4-35b-a3b-balanced",
                           family_def={}, log=self.td / "x.log", backend="cuda", pack_name="qwen4-35b-a3b-balanced", **kw)
 
-    def test_adopt_writes_no_sidecar_key_for_a_strata_build(self):
+    def test_adopt_writes_the_sidecar_key_for_a_strata_build(self):
         (self.folder / F.MTP_FILE).write_bytes(b"m")
         cfg, problems = self.plan()
         self.assertEqual(problems, [])
-        self.assertNotIn(F.MTP_CONFIG_KEY, cfg)
+        self.assertEqual(cfg[F.MTP_CONFIG_KEY], str(self.folder / F.MTP_FILE))            # the engine takes the draft layer since Q4-CORE's MTP work: the key, never a flag in "args"
+        self.assertNotIn("--mtp", cfg["args"])
         self.assertEqual(value(cfg["args"], "--model"), str(self.folder / "Qwen4-35B-A3B-Balanced.strata"))
         self.assertNotIn("--vision", cfg["args"])
 
@@ -593,9 +594,12 @@ class StrataFlagsComing(unittest.TestCase):
     def test_no_sidecar_key_and_no_vision_flag(self):
         with_keys = {**self.base, F.MTP_CONFIG_KEY: "C:/m/M.strata", F.MTP_MODE_KEY: "auto", "args": [*self.base["args"], "--vision", "C:/m/V.strata", "--mtp", "C:/m/M.strata"]}
         cfg = R.derive_config(with_keys, S.LaunchSettings(family=FAM, mtp="on", vision="on"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+        self.assertEqual(cfg[F.MTP_CONFIG_KEY], "C:/m/M.strata")                  # the draft layer is ready on the standalone host: the key stays
+        self.assertNotIn("--vision", cfg["args"])                                 # pictures are not
+        with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"mtp": False}):
+            old = R.derive_config(with_keys, S.LaunchSettings(family=FAM, mtp="on", vision="on"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
         for key in (F.MTP_CONFIG_KEY, F.MTP_MODE_KEY):
-            self.assertNotIn(key, cfg)
-        self.assertNotIn("--vision", cfg["args"])
+            self.assertNotIn(key, old)                                            # an engine without it: no key
         with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY):
             kept = R.derive_config({**with_keys, F.MTP_CONFIG_KEY: "C:/m/M.strata"}, S.LaunchSettings(family=FAM, mtp="on", vision="on"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
         self.assertEqual(kept[F.MTP_CONFIG_KEY], "C:/m/M.strata")
@@ -604,12 +608,15 @@ class StrataFlagsComing(unittest.TestCase):
     def test_the_notices_say_it_is_coming(self):
         cards = [{"vendor": "nvidia", "arch": 89, "vram_gb": 24}]
         out = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
-        self.assertTrue(any(n.text == F.STRATA_COMING_NOTE for n in out))
+        note = F.coming_note("Compact", "cuda")
+        self.assertIn("picture reading", note)
+        self.assertNotIn("draft layer", note)                                               # the draft layer is ready: only pictures are coming
+        self.assertTrue(any(n.text == note for n in out))
         gguf = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
-        self.assertFalse(any(n.text == F.STRATA_COMING_NOTE for n in gguf))                 # the GGUF build is unchanged
+        self.assertFalse(any(n.text in (note, F.STRATA_COMING_NOTE) for n in gguf))        # the GGUF build is unchanged
         with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY):
             ready = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
-        self.assertFalse(any(n.text == F.STRATA_COMING_NOTE for n in ready))
+        self.assertFalse(any(n.text in (note, F.STRATA_COMING_NOTE) for n in ready))
 
 
 if __name__ == "__main__":

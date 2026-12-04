@@ -448,7 +448,7 @@ test('Loop (2 steps) is "coming" per model source and backend: one table, the Py
   assert.equal(qwen4Screen.nativeFieldShown('q4_loop', { isLing: false, isQwen4: true, ownQuant4: true }), true, 'visible, not hidden');
 });
 
-test('a .strata build: the engine takes no MTP, pictures or Loop yet: one table in the Python, the server and the screens, nothing written and the options say "coming with the engine"', async () => {
+test('a .strata build: the engine takes the draft layer and the Loop, not pictures yet: one table in the Python, the server and the screens, pictures say "coming with the engine"', async () => {
   const family = py('qwen4_family.py');
   const python = /STRATA_BUILD_FLAG_READY = \{([^}]*)\}/.exec(family)[1];
   const table = Object.fromEntries([...python.matchAll(/"(\w+)":\s*(True|False)/g)].map(m => [m[1], m[2] === 'True']));
@@ -456,11 +456,16 @@ test('a .strata build: the engine takes no MTP, pictures or Loop yet: one table 
   assert.deepEqual({ ...QWEN4_STRATA_READY }, optional, 'server/qwen4.mjs mirrors the Python table');
   const screen = await bundle('./src/lib/qwen4');
   assert.deepEqual({ ...screen.QWEN4_STRATA_READY }, optional, 'src/lib/qwen4.ts mirrors it');
-  assert.deepEqual(optional, { mtp: false, vision: false, loop: true }, 'only the Loop today (INT #48): the MTP worker and pictures are not in the engine yet');
+  assert.deepEqual(optional, { mtp: true, vision: false, loop: true }, 'the Loop (INT #48) and the draft layer (Q4-CORE #53/#56, `--mtp <MTP.strata> --spec 2`); pictures are not in the engine yet');
   assert.equal(QWEN4_STRATA_COMING_NOTE, /STRATA_COMING_NOTE = "([^"]+)"/.exec(family)[1]);
-  for (const ready of [qwen4MtpReady, qwen4VisionReady, screen.qwen4MtpReady, screen.qwen4VisionReady]) {
+  for (const ready of [qwen4MtpReady, screen.qwen4MtpReady]) {
+    for (const b of ['Compact', 'Balanced', 'Ultra']) assert.equal(ready(b), true, b);
+    assert.equal(ready('UD-Q4_K_XL'), true, 'the GGUF build has it');
+    assert.equal(ready('Nope'), false);
+  }
+  for (const ready of [qwen4VisionReady, screen.qwen4VisionReady]) {
     for (const b of ['Compact', 'Balanced', 'Ultra']) assert.equal(ready(b), false, b);
-    assert.equal(ready('UD-Q4_K_XL'), true, 'the GGUF build has them');
+    assert.equal(ready('UD-Q4_K_XL'), true, 'the GGUF build reads pictures');
     assert.equal(ready('Nope'), false);
   }
   // a .strata tier on a Mac runs on `strata` (converted at install): the draft layer and pictures work, Loop is coming: one more table, pinned to the Python
@@ -470,22 +475,23 @@ test('a .strata build: the engine takes no MTP, pictures or Loop yet: one table 
   assert.deepEqual({ ...screen.QWEN4_STRATA_METAL_READY }, metalTable, 'src/lib/qwen4.ts mirrors it');
   assert.deepEqual(metalTable, { mtp: true, vision: true, loop: true });
   for (const ready of [qwen4MtpReady, qwen4VisionReady, screen.qwen4MtpReady, screen.qwen4VisionReady]) {
+    const mtp = ready === qwen4MtpReady || ready === screen.qwen4MtpReady;          // the draft layer is ready on every backend; pictures only on a Mac for the .strata tiers
     for (const b of ['Compact', 'Balanced', 'Ultra']) {
       assert.equal(ready(b, undefined, 'metal'), true, `${b} on a Mac`);
       assert.equal(ready(b, undefined, 'Metal'), true, 'the backend word is not case sensitive');
-      assert.equal(ready(b, undefined, 'cuda'), false, `${b} on NVIDIA stays coming`);
-      assert.equal(ready(b, undefined, 'hip'), false);
-      assert.equal(ready(b, undefined, undefined), false);
+      assert.equal(ready(b, undefined, 'cuda'), mtp, `${b} on NVIDIA`);
+      assert.equal(ready(b, undefined, 'hip'), mtp);
+      assert.equal(ready(b, undefined, undefined), mtp);
     }
     assert.equal(ready('UD-Q4_K_XL', undefined, 'metal'), true);
   }
   assert.equal(qwen4MtpReadyFor({ model_name: 'qwen4-35b-a3b-compact', backend: 'metal' }), true);
-  assert.equal(qwen4MtpReadyFor({ model_name: 'qwen4-35b-a3b-compact', backend: 'cuda' }), false);
+  assert.equal(qwen4MtpReadyFor({ model_name: 'qwen4-35b-a3b-compact', backend: 'cuda' }), true);
   assert.equal(qwen4VisionReadyFor({ args: ['--native', '/m/Compact.gguf', '--vision'], model_name: 'qwen4-35b-a3b-balanced', backend: 'metal' }), true);
   const all = { mtp: true, vision: true, loop: true };
   assert.equal(qwen4MtpReady('Compact', all), true);
   assert.equal(screen.qwen4VisionReady('Ultra', all), true);
-  assert.equal(qwen4MtpReadyFor({ model_name: 'qwen4-35b-a3b-compact' }), false);
+  assert.equal(qwen4MtpReadyFor({ model_name: 'qwen4-35b-a3b-compact' }), true);
   assert.equal(qwen4MtpReadyFor({ model_name: 'qwen4-35b-a3b-ud-q4_k_xl' }), true);
   assert.equal(qwen4VisionReadyFor({ args: ['--model', '/m/Qwen4-35B-A3B-Ultra.strata'] }), false);
   // the strata Loop spelling is `--loop 2 --loop-file PATH`: the server strips it with the other Loop flags

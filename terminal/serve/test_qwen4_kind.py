@@ -230,7 +230,7 @@ class StrataFlagsComing(unittest.TestCase):
     """A .strata build while the engine takes no --mtp, --vision or --loop: serve never passes them (the engine exits 2 on an unknown flag), with one line each."""
 
     def test_the_sidecar_key_and_the_vision_flag_are_ignored(self):
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"mtp": False}):      # (an engine package from before the draft layer: the older behaviour)
             mtp = Path(d) / F.MTP_FILE
             mtp.write_bytes(b"m")
             cfg = dict(CFG, **{F.MTP_CONFIG_KEY: str(mtp), F.MTP_MODE_KEY: "auto"})
@@ -247,7 +247,7 @@ class StrataFlagsComing(unittest.TestCase):
             with with_info({"arch": "x", "images": "1", "mtp": "1"}):
                 args = K.extra_args(cfg, cfg["args"], EXE, announce=False)
         self.assertEqual(args[args.index("--mtp") + 1], str(mtp))
-        self.assertEqual(args[args.index("--spec") + 1], "4")
+        self.assertEqual(args[args.index("--spec") + 1], "2")             # a .strata build: K = 2
 
     def test_the_serve_probe(self):
         self.assertTrue(F.strata_serve_ready())
@@ -291,18 +291,39 @@ class StrataServe(unittest.TestCase):
         cfg = {**self.CFG, "args": [*self.CFG["args"], "--mtp", "C:/m/M.strata", "--vision", "C:/m/V.strata", "--loop-adapter", "C:/m/L", "--loop-passes", "2", "--loop-coda", "compact", "--loop-direct-t1", "--spec", "3", "--pool-workers", "4", "--device", "1", "--foo", "x"]}
         with mock.patch("builtins.print") as pr:
             args = server.engine_args(cfg, "C:/e/strata-q4-lite.exe", announce=True)
-        self.assertEqual(args, ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "C:/m/Qwen4-35B-A3B-PLE-Q4.gguf", "--max-ctx", "32768", "--loop-adapter", "C:/m/L", "--loop-passes", "2",
-                                "--loop-coda", "compact", "--device", "1"])           # the Loop (INT #48) goes through; --loop-direct-t1 is the server's own option and stays out
+        self.assertEqual(args, ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "C:/m/Qwen4-35B-A3B-PLE-Q4.gguf", "--max-ctx", "32768", "--mtp", "C:/m/M.strata", "--loop-adapter", "C:/m/L", "--loop-passes", "2",
+                                "--loop-coda", "compact", "--spec", "3", "--device", "1"])           # the draft layer (Q4-CORE #53) and the Loop (INT #48) go through; --loop-direct-t1 is the server's own option and stays out
         said = " ".join(str(c) for c in pr.call_args_list)
         self.assertIn("--foo", said)                                   # an unknown flag is said once
         self.assertIn("--pool-workers", said)
-        self.assertNotIn("--mtp", said)                                # a flag the engine accepts and ignores is left out quietly
-        for flag in ("--mtp", "--vision", "--loop-direct-t1", "--spec", "--native", "--ctx"):
+        self.assertNotIn("--vision", said)                             # a flag the engine accepts and ignores is left out quietly
+        for flag in ("--vision", "--loop-direct-t1", "--native", "--ctx"):
             self.assertNotIn(flag, args)
         with mock.patch.dict(F.LOOP_READY, {("strata", "cuda"): False}):
             off = K.strata_engine_args(cfg, None, announce=False)                      # Loop "coming" for this build and card: no Loop flag reaches the engine
         for flag in F.ALL_LOOP_FLAGS:
             self.assertNotIn(flag, off)
+
+    def test_the_sidecar_key_becomes_mtp_and_spec_two(self):
+        with tempfile.TemporaryDirectory() as d:
+            mtp = Path(d) / F.MTP_FILE
+            mtp.write_bytes(b"m")
+            cfg = {**self.CFG, F.MTP_CONFIG_KEY: str(mtp), F.MTP_MODE_KEY: "auto"}
+            args = K.strata_engine_args(cfg, None, announce=False)
+            self.assertEqual(args[args.index("--mtp") + 1], str(mtp))
+            self.assertEqual(args[args.index("--spec") + 1], "2")
+            self.assertEqual(args.count("--mtp"), 1)
+            self.assertNotIn("--embed-host", args)                                         # no workaround: Q4-CORE #56 makes the draft layer work with the default host embedding
+            off = K.strata_engine_args({**cfg, F.MTP_MODE_KEY: "off"}, None, announce=False)
+            self.assertNotIn("--mtp", off)
+            none = K.strata_engine_args({k: v for k, v in cfg.items() if k != F.MTP_CONFIG_KEY}, None, announce=False)
+            self.assertNotIn("--mtp", none)
+            with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"mtp": False}):
+                old = K.strata_engine_args(cfg, None, announce=False)                      # an engine package without it: never passed (exit 2)
+            self.assertNotIn("--mtp", old)
+            self.assertNotIn("--spec", old)
+            gone = K.strata_engine_args({**cfg, F.MTP_CONFIG_KEY: str(Path(d) / "nowhere.strata")}, None, announce=False)
+            self.assertNotIn("--mtp", gone)                                                # a missing file: the model starts without it
 
     def test_the_loop_key_becomes_the_two_flags_once_and_the_server_sends_loop_passes_one_for_thinking_off(self):
         with tempfile.TemporaryDirectory() as d:

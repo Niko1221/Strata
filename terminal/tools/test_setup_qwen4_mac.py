@@ -72,10 +72,10 @@ class Programs(unittest.TestCase):
         self.assertFalse(F.uses_metal_converter(F.GGUF_BUILD, "metal"))
         self.assertFalse(F.uses_standalone_host("Ultra", "metal"))
 
-    def test_the_draft_layer_is_ready_on_a_mac_only(self):
+    def test_the_draft_layer_is_ready_on_every_backend(self):
         self.assertTrue(F.mtp_ready("Compact", "metal"))
-        self.assertFalse(F.mtp_ready("Compact", "cuda"))
-        self.assertFalse(F.mtp_ready("Compact"))
+        self.assertTrue(F.mtp_ready("Compact", "cuda"))                                   # the standalone host takes `--mtp <MTP.strata> --spec 2` too (Q4-CORE #53/#56)
+        self.assertTrue(F.mtp_ready("Compact"))
         self.assertTrue(F.mtp_ready(F.GGUF_BUILD, "cuda"))
         self.assertFalse(F.vision_ready("Compact"))                                       # the standalone host reads no pictures yet
         self.assertTrue(F.vision_ready("Compact", "metal"))                               # a Mac tier: Vision.strata converted to the mmproj
