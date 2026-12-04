@@ -53,7 +53,7 @@ public:
         size_t per_attn = al(attn_state_bytes(as_, max_ctx_)) + al((size_t) (2 * as_.hd + 2 * as_.ixd) * 4) + al(attn_verify_bytes(as_));
         int n_g = 0, n_a = 0;
         for (int il = 0; il < nl; ++il) (c.is_full[il] ? n_a : n_g)++;
-        total = proj + gsc + asc + al(attn_decode_dev_bytes()) + per_gdn * n_g + per_attn * n_a;
+        total = proj + gsc + asc + al(attn_decode_dev_bytes()) + al(attn_win_dev_bytes(as_)) + per_gdn * n_g + per_attn * n_a;
         MX_CK(cudaMalloc(&arena_, total), err);
         arena_bytes_ = total;
         uint8_t* p = (uint8_t*) arena_;
@@ -72,6 +72,7 @@ public:
         gdn_assign_scratch(take(gsc));
         if (!attn_scratch_assign(as_, maxn_, max_ctx_, take(asc), asc_)) { err = "attn scratch"; return false; }
         if (!attn_decode_dev_assign(take(attn_decode_dev_bytes()), dec_)) { err = "attn decode buffers"; return false; }
+        if (!attn_win_dev_assign(as_, take(attn_win_dev_bytes(as_)), win_)) { err = "attn window buffers"; return false; }
         for (int il = 0; il < nl; ++il) {
             if (!c.is_full[il]) {
                 G& g = gdn_[il];
@@ -112,6 +113,29 @@ public:
                 } else {
                     MX_CK(cudaDeviceSynchronize(), err);
                 }
+                // the window kernels (n = 2..4), eagerly once: verify + commit of one GDN and one attention layer
+                int gfirst = -1;
+                for (int il = 0; il < nl && gfirst < 0; ++il) if (!c.is_full[il]) gfirst = il;
+                const int32_t one = 1;
+                cudaMemcpy(gsc_.keep, &one, 4, cudaMemcpyHostToDevice);
+                cudaMemset(pj_qkv_, 0, (size_t) 4 * c.conv_dim() * 4); cudaMemset(pj_z_, 0, (size_t) 4 * c.val_dim() * 4);
+                cudaMemset(pj_a_, 0, (size_t) 4 * gs_.hv * 4); cudaMemset(pj_b_, 0, (size_t) 4 * gs_.hv * 4);
+                for (int n = 2; n <= 4 && win_ok_; ++n) {
+                    std::string e2;
+                    attn_win_set_pos(as_, win_, 8, n, own_);
+                    bool ok = attn_window_dev(as_, attn_[first].w, attn_[first].st, asc_, win_, attn_[first].vb, n, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, own_, e2);
+                    if (ok && gfirst >= 0) {
+                        G& g = gdn_[gfirst];
+                        ok = gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, n, pj_y_, own_, e2) &&
+                             gdn_commit_dev(gs_, g.w, g.st, gsc_, g.vb, n, gsc_.keep, own_, e2);
+                    }
+                    if (ok) ok = attn_window_commit_dev(as_, attn_[first].w, attn_[first].st, win_, attn_[first].vb, n, gsc_.keep, own_, e2);
+                    cudaDeviceSynchronize();
+                    if (!ok || cudaGetLastError() != cudaSuccess) {
+                        std::fprintf(stderr, "q4lite: graph-capturable verify windows unavailable (%s)\n", e2.c_str());
+                        win_ok_ = false;
+                    }
+                }
             }
         }
         reset();
@@ -120,6 +144,7 @@ public:
     }
 
     bool dec_ok_ = true;   // the device-position decode attention passed its warm-up
+    bool win_ok_ = true;   // the window kernels (n = 2..4) passed their warm-up
     void destroy() override {
         if (arena_) { cudaDeviceSynchronize(); cudaFree(arena_); arena_ = nullptr; }
         if (own_) { cudaStreamDestroy(own_); own_ = nullptr; }
@@ -221,6 +246,60 @@ public:
         return true;
     }
 
+    // ---- graph-capturable speculative windows (see q4_mixers.hpp)
+    bool window_graph_ok(int n) const override { return m_ != nullptr && win_ok_ && n >= 1 && n <= kGdnVerifyMax; }
+
+    bool set_window_pos(int pos, int n, cudaStream_t s, std::string& err) override {
+        if (!m_ || n < 1 || n > kGdnVerifyMax || pos < 0 || pos + n > max_ctx_) { err = "set_window_pos: out of range"; return false; }
+        attn_win_set_pos(as_, win_, pos, n, s);
+        return true;
+    }
+
+    bool gdn_window(int il, const float* x, const float* xr, int n, float* y, cudaStream_t s, std::string& err) override {
+        namespace L = strata::ling32::gpu;
+        G& g = gdn_[il];
+        if (!g.st.S) { err = "gdn_window: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
+        const GdnLayer& W = m_->layers[il].gdn;
+        const Q4Cfg& c = m_->cfg;
+        gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
+        gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
+        L::gemv_f32(W.a, gs_.hv, D_, x, n, pj_a_, s);
+        L::gemv_f32(W.b, gs_.hv, D_, x, n, pj_b_, s);
+        if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, n, pj_y_, s, err)) return false;
+        L::fwht128(pj_y_, pj_r_, n, c.val_dim(), s);
+        gemv_dense(W.out, pj_r_, n, y, D_, s);
+        return true;
+    }
+
+    bool attn_window(int il, const float* x, const float* xr, int n, float* y, cudaStream_t s, std::string& err) override {
+        namespace L = strata::ling32::gpu;
+        A& a = attn_[il];
+        if (!a.st.k_pool) { err = "attn_window: layer " + std::to_string(il) + " is not an attention layer"; return false; }
+        const AttnLayer& W = m_->layers[il].attn;
+        const Q4Cfg& c = m_->cfg;
+        (void) x;
+        gemv_dense(W.q, xr, n, pj_q_, 2 * c.q_dim(), s);
+        gemv_dense(W.k, xr, n, pj_k_, c.kv_dim(), s);
+        gemv_dense(W.v, xr, n, pj_v_, c.kv_dim(), s);
+        gemv_dense(W.ix_qk, xr, n, pj_ix_, as_.ix_width(), s);
+        if (!attn_window_dev(as_, a.w, a.st, asc_, win_, a.vb, n, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, s, err)) return false;
+        L::fwht128(pj_o_, pj_r_, n, c.q_dim(), s);
+        gemv_dense(W.o, pj_r_, n, y, D_, s);
+        return true;
+    }
+
+    bool commit_window(int n, const int32_t* keep_dev, cudaStream_t s, std::string& err) override {
+        for (size_t il = 0; il < gdn_.size(); ++il) {
+            if (gdn_[il].st.S) { if (!gdn_commit_dev(gs_, gdn_[il].w, gdn_[il].st, gsc_, gdn_[il].vb, n, keep_dev, s, err)) return false; }
+            else if (attn_[il].st.k_pool) { if (!attn_window_commit_dev(as_, attn_[il].w, attn_[il].st, win_, attn_[il].vb, n, keep_dev, s, err)) return false; }
+        }
+        return true;
+    }
+
+    void window_committed(int pos0, int n_keep) override {
+        for (size_t il = 0; il < pos_.size(); ++il) { pos_[il] = pos0 + n_keep; gdn_[il].pending = false; attn_[il].pending = false; }
+    }
+
     void sync_gdn_pos(int pos) override {
         for (size_t il = 0; il < gdn_.size(); ++il)
             if (gdn_[il].st.S) { pos_[il] = pos; gdn_[il].pending = false; }
@@ -266,6 +345,7 @@ private:
     GdnScratch gsc_;
     AttnScratch asc_;
     AttnDecodeDev dec_;
+    AttnWinDev win_;
     std::vector<G> gdn_;
     std::vector<A> attn_;
     std::vector<int> pos_;
