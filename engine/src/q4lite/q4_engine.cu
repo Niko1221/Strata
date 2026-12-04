@@ -481,6 +481,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 f_inject(st);
                 f_hc_read(Ly.hc_mlp, false, st);
                 f_moe(il, st);
+                if (!stage_err.empty()) { err = stage_err; return false; }
                 f_inject(st);
             }
             f_final(st);
