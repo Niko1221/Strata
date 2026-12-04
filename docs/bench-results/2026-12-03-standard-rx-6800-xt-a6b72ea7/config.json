@@ -1,0 +1,35 @@
+{
+  "engine_options": {
+    "--pack": "unsloth-ud-iq3_xxs",
+    "--native": "Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf",
+    "--expert-profile": "expert-profile.bin",
+    "--expert-cache": "auto",
+    "--prefill": "auto:16384",
+    "--spec": "4",
+    "--spec-min-p": "0.5",
+    "--mtp": "rt",
+    "--max-context": "262144",
+    "--kv": "int8",
+    "--kv-resident": "32768",
+    "--vision": true,
+    "--vram-reserve-mib": "250",
+    "--conversation-cache-mib": "3072",
+    "--conversation-cache-slots": "2",
+    "--conversation-cache-min-tokens": "<redacted>"
+  },
+  "other_engine_options": {
+    "--pack": "unsloth-ud-iq3_xxs",
+    "--native": "Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf",
+    "--max-context": "262144",
+    "--vision": true,
+    "--conversation-cache-mib": "3072",
+    "--conversation-cache-slots": "2",
+    "--conversation-cache-min-tokens": "<redacted>"
+  },
+  "server_defaults": {
+    "n_predict": -1
+  },
+  "total_slots": 1,
+  "context": 262144,
+  "source": "effective engine arguments of the profile"
+}
