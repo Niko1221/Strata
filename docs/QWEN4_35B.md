@@ -329,3 +329,65 @@ top-k per verify row, where vLLM's `index_share_for_mtp_iteration` reuses the an
 (a speed/accuracy trade-off to measure, not a correctness fix).  Per-slot DFlash2 drafts on a layer split still
 need serial windows (`--batch-groups 1`), where a draft-carrying window holds 8 rows: at 16 slots every row is a
 slot's token, so nothing is left to draft with - the reason `--batch-mtp` reads the same there.
+
+## 13. A community requant, measured
+
+The recipe above assumes Unsloth's publish.  A community requant of the same architecture differs in three places;
+every number below is from one 8 GB laptop card (RTX 4060 Laptop, 32 GB RAM, engine 0.1.74, Windows 11).
+
+### 40 trunk blocks, no in-file MTP
+
+A requant that already dropped the MTP tail has `qwen4exp.block_count = 40` and no `nextn_predict_layers`.
+`qwen4_split_gguf.py` prints
+
+    the file has no in-file MTP block (block_count 40); nothing to cut
+
+and then continues, which is right: it still splits the fused `attn_qkv_gate` / `ssm_beta_alpha` /
+`hc_*_down_inject` tensors, and that split is what the engine needs.  The message reads like a refusal, and the
+tool is easy to give up on at that line; "trunk is the whole file, splitting the fused tensors only" would say what
+happens.
+
+### Mixed expert encodings pack fine
+
+The file used here mixes encodings: 168 `IQ3_S`, 205 `Q4_K`, 323 BF16 and 324 F32 tensors (882 tensors, 27.7 GB).
+`iq_pack.py --compat-bf16` accepted it as it is:
+
+    tokenizer/: vocab 248320, merges 247587, pre qwen4
+    index.txt: 901 tensors, 252 served natively, arena 0.75 GiB
+    conversions.json: 83 tensors converted (80 exact, 3 rounded; max |err| 0.00194)
+    compat-bf16: 3 tensors, 0.04 GiB; expert and PLE table bytes unchanged
+
+The "byte-exact slices (Q8_0/Q5_K/Q4_K/IQ4_XS)" note in section 2 and `NATIVE_PLE_KEY` in the packer read as a
+whitelist of accepted files; the packer is in fact indifferent to the mix, and only the geometry has to hold.
+
+### The vision tower: GPU, CPU, or Q8_0 on the GPU
+
+Section 10 runs the reader on the CPU (916 MB RSS, no VRAM).  Two more arrangements, one 256x256 picture, 64 cells:
+
+| tower | file | VRAM | per picture | embedding cosine vs BF16 |
+| --- | ---: | ---: | ---: | ---: |
+| `mmproj-BF16.gguf`, GPU | 902 MB | 1156 MiB | 28 ms | - |
+| `mmproj-BF16.gguf`, CPU (section 10) | 902 MB | 0 | 882 ms | identical |
+| `mmproj-Q8_0.gguf`, GPU | 602 MB | 921 MiB | 28 ms | 0.99994 (rel. err 1.22%) |
+
+No Q8 mmproj is published (the Heretic, Unsloth and bartowski repos ship BF16/F16/F32 only), and `llama-quantize`
+fails on this file with `llama_model_quantize: failed to quantize: ios_base::failbit set: iostream stream error`
+and no output, with an absolute or a relative path.  Encoding the blocks directly works, and the loader already
+decodes Q8_0 (`image/te/te_dequant.cu`, `TE_Q8_0`): quantize only the 2-D tensors whose `ne0` is a multiple of 32
+(84 of them here), and copy every other tensor **unchanged, type included**.  Converting the copied ones to F16
+makes the loader report
+
+    tensor v.patch_embd.weight has shape [1152 x 3 x 16 x 16], not what this tower's geometry needs
+
+although the shape is exactly the source's; the type change is what it rejects, so the message is worth a
+`(type changed: BF16 -> F16)` hint.
+
+On an 8 GB card the trade is VRAM against time per picture: the CPU reader costs no VRAM but 30x the time, the GPU
+reader costs 0.9-1.1 GiB, and on this card that comes straight out of the expert cache.
+
+### What a picture prompt costs the engine
+
+An 83-token prompt holding one picture (64 `image_pad` cells at 248056) reads at 85-122 tok/s and decodes at
+35-40 tok/s, against 46 tok/s for text alone at 128K with `--kv q4_0`.  The spread over 48-token answers is about
++-3 tok/s, so single runs of the three tower variants above do not separate them; the table's VRAM and per-picture
+columns are the ones that are directly measured.
