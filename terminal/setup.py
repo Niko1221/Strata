@@ -74,6 +74,7 @@ from strata_control import netpolicy
 
 tls.install()      # #3722: HTTPS checks the server against the operating system's certificates (what Chrome and curl.exe do)
 from strata_control import atomic
+from strata_control import prepared_files
 from strata_control import draft_layer
 from strata_control import engine_component
 from strata_control import sysinfo
@@ -11425,15 +11426,34 @@ def qwen4_gguf_tool(rel: str, what: str, build: str | None = None) -> Path:
     return p
 
 
+def prepared_again(path: Path, tool: str) -> bool:
+    """True, after one line and with the old output removed, when a file setup prepared was made by an older output of its tool than this Strata accepts
+    (strata_control/prepared_files.py REQUIRED): the caller makes it again.  Never touches weights; a file that cannot be removed is kept, with a warning."""
+    why = prepared_files.stale(path, tool)
+    if not why:
+        return False
+    say(f"  {why}: making it again (one time) ...")
+    try:
+        shutil.rmtree(path) if Path(path).is_dir() else (Path(path).unlink(), prepared_files.stamp_path(path).unlink(missing_ok=True))
+    except OSError as e:
+        warn(f"could not remove the old {Path(path).name} ({e.strerror or e}): it is used as it is")
+        return False
+    return True
+
+
 def qwen4_gguf_prepare(folder: Path, shard1: Path, pack: Path, build: str | None = None) -> Path:
     """Step 6 of a GGUF build: the 40-block trunk view (tools/qwen4_split_gguf.py writes it beside the shards; its own name per quant, qwen4_family.gguf_trunk_view), then the pack (tools/iq_pack.py: the experts
     as the GGUF stores them, and the tokenizer).  Each is skipped when it is already there.  Returns the trunk file."""
     trunk = folder / qwen4_family.gguf_trunk_view(build)
+    prepared_again(trunk, "qwen4_split_gguf")             # made by an older output of the tool than this Strata accepts (strata_control/prepared_files.py): made again
     if not (trunk.is_file() and trunk.stat().st_size > 0 and trunk.stat().st_mtime >= shard1.stat().st_mtime):
         say("  Preparing the trunk view of the model for the engine (a few minutes, one time) ...")
         run([sys.executable, str(qwen4_gguf_tool(qwen4_family.GGUF_SPLIT_TOOL, "prepares the " + (build or qwen4_family.GGUF_BUILD) + " file for the engine", build)), "--gguf", str(shard1), "--out", str(trunk)])
+        prepared_files.stamp(trunk, "qwen4_split_gguf")
+    prepared_again(pack, "iq_pack")
     if not (pack / "native_experts.txt").exists() or not (pack / "tokenizer" / "vocab.json").exists():
         run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(trunk), "--out", str(pack), "--compat-bf16"])
+        prepared_files.stamp(pack, "iq_pack")
     return trunk
 
 
@@ -11442,6 +11462,7 @@ def qwen4_gguf_mtp_rt(folder: Path) -> Path | None:
     tools/mtp_pack.py packs them with q8_0 experts, tools/mtp_rt.py makes the runtime folder <folder>/mtp-rt (923 MiB).  An existing runtime is reused.  Any step that fails or whose tool this Strata does not have
     gives one warning and None: MTP is off for this build, the install goes on (MTP is optional and never stops it)."""
     rt = folder / qwen4_family.GGUF_MTP_RT
+    prepared_again(rt, "mtp_rt")
     if (rt / "dense.bin").is_file():
         return rt
     fetch, pack, make = (ROOT / t for t in qwen4_family.GGUF_MTP_CHAIN)
@@ -11467,6 +11488,7 @@ def qwen4_gguf_mtp_rt(folder: Path) -> Path | None:
         warn("the draft layer's runtime was not written: MTP is off for this build")
         return None
     shutil.rmtree(work, ignore_errors=True)                                   # the fetched tensors and the packed GGUF are not needed again
+    prepared_files.stamp(rt, "mtp_rt")
     return rt
 
 
@@ -14638,11 +14660,16 @@ def main() -> int:
         if not (pack / "tokenizer" / "vocab.json").exists():
             run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(shards[0]),
                  "--out", str(pack)], env=env)   # writes <pack>/tokenizer/
+    else:
+        prepared_again(pack, "iq_pack")                # a pack an older output of iq_pack made: made again (strata_control/prepared_files.py)
+    if ready or (model == "Q2_0" and avx512 and family == "qwen"):
+        pass
     elif not (pack / "native_experts.txt").exists() or not (pack / "tokenizer" / "vocab.json").exists():
         # every tensor as the GGUF stores it; the experts are read from the GGUF at start (seconds to build)
         # (UD-Q4_K_XL: --compat-bf16 - its Q8_0 hyper-connection projections become BF16, the form the engine reads)
         run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(shards[0]), "--out", str(pack),
              *fam.get("pack_args", [])], env=env)
+        prepared_files.stamp(pack, "iq_pack")
     if low_ram and not ready and not (pack / "experts.bin").exists():
         say(f"  Writing the experts into one file for the low-RAM mode (one time, {MODELS[model]['arena_gb']:.0f} GB) ...")
         run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(shards[0]), "--out", str(pack),
