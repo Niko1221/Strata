@@ -64,6 +64,10 @@ class ControlModeTests(unittest.TestCase):
             [sys.executable, str(self.home / "evil.py")],                 # a script outside the bundled tools
             [sys.executable, str(ROOT / "setup.py"), "--build"],
             [sys.executable],
+            [sys.executable, "-I"],                                       # flags, but no script after them
+            [sys.executable, "-c", "print(1)"],                           # -c runs code the bundle does not name
+            [sys.executable, "-I", "-m", "pip", "install", "x"],          # -m is refused behind the flags too
+            [sys.executable, "-I", str(self.home / "evil.py")],           # a script outside the bundled tools, behind the flags
         ):
             with self.subTest(refused=refused), mock.patch.object(S.subprocess, "run", side_effect=AssertionError("ran")):
                 with self.assertRaises(S.acquisition.AcquisitionRefused):
@@ -72,6 +76,23 @@ class ControlModeTests(unittest.TestCase):
         with mock.patch.object(S.subprocess, "run", return_value=done) as runner:
             S.run([sys.executable, str(tool), "--help"], check=False)
         runner.assert_called_once()
+        # the interpreter's own flags are not the script (#7870: qwen4_gguf_mtp_rt runs `python -I -B tools/mtp_fetch.py`)
+        for flags in (["-I"], ["-B"], ["-I", "-B"], ["-B", "-I"]):
+            with self.subTest(allowed=flags), mock.patch.object(S.subprocess, "run", return_value=done) as runner:
+                S.run([sys.executable, *flags, str(tool), "--help"], check=False)
+                runner.assert_called_once()
+
+    def test_a_refused_step_turns_the_optional_part_off_instead_of_stopping_the_install(self):
+        # #7870: the draft layer and the Mac picture reader are optional.  A refusal from the installer's own guard used to be a
+        # RuntimeError outside their `except`, so a step that may be missing stopped the whole install instead of switching it off.
+        S = self.S
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            with mock.patch.object(S, "run", side_effect=S.acquisition.AcquisitionRefused("a preparation step")):
+                self.assertIsNone(S.qwen4_gguf_mtp_rt(folder), "the draft layer is optional: MTP off, the install goes on")
+                vision = {"mmproj": folder / "mmproj.gguf", "vision_dir": folder / "vision"}
+                self.assertFalse(S.qwen4_metal_vision(vision, vision_strata=folder / "model.strata"),
+                                 "the picture reader is optional: pictures off, the install goes on")
 
     def test_the_mac_preparation_tools_in_metal_tools_may_run_and_nothing_else_beside_them(self):
         # mac_repack() and mac_stream run metal/tools/metal_repack.py and stream_experts.py (mac_tools_dir() = ROOT/metal/tools): the bundled Mac tools, like tools/*.py
