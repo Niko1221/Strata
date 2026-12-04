@@ -12,7 +12,7 @@ namespace {
 constexpr size_t kAlign = 256;
 constexpr size_t kStage = 64ull << 20;
 inline size_t align_up(size_t n, size_t a = kAlign) { return (n + a - 1) / a * a; }
-std::string cuda_err(cudaError_t e, const char* what) { return std::string(what) + ": " + cudaGetErrorString(e); }
+std::string cuda_err(cudaError_t e, const std::string& what) { return what + ": " + cudaGetErrorString(e); }
 }  // namespace
 
 struct LoaderImpl {
