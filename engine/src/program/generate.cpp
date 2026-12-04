@@ -6774,7 +6774,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (o.draft == "dflash2" && !o.draft_auto && o.draft_fallback != "mtp") {   // (unset or none)
-        if ((o.mtp.empty() && o.mtp_draft_vocab.empty()) || o.spec < 2 || o.draft_model.empty()) {   // --mtp-draft-vocab FILE alone is enough: no MTP folder is needed
+        const bool native_head = strata::core::Dflash2Drafter::head_native();
+        if ((!native_head && (o.mtp.empty() && o.mtp_draft_vocab.empty())) || o.spec < 2 || o.draft_model.empty()) {   // --mtp-draft-vocab FILE (or STRATA_DF2_HEAD=native) needs no MTP folder
             std::fprintf(stderr, "strata generate: --draft dflash2 drafts without the MTP layer (--draft-fallback mtp loads it too) and needs --draft-model PACK, --spec 2 or more and --mtp-draft-vocab FILE (or --mtp DIR, for DIR/draft_vocab.bin)\n");
             return 2;
         }
@@ -8628,7 +8629,20 @@ int main(int argc, char** argv) {
                               : o.pipeline_windows > 0 ? "it does not run beside --pipeline-windows (the MTP's speculative next window has no DFlash2 counterpart); --pipeline-windows 0"
                               : o.draft_model.empty() ? "it needs --draft-model PACK (tools/dflash2_pack.py)" : nullptr;
             if (why == nullptr) {
-                if (df2.load(o.draft_model, multi_gpu && last_st != nullptr && !df2_first ? last_st->dev : 0, err)) {
+                auto df2_matches_target = [&](std::string& mismatch) -> bool {
+                    if (df2.n_embd() != (int) g.n_embd) {
+                        mismatch = "dflash2: pack hidden=" + std::to_string(df2.n_embd()) + " does not match target n_embd=" + std::to_string(g.n_embd);
+                        return false;
+                    }
+                    for (int tl : df2.tap_layers()) {
+                        if (tl < 0 || tl > (int) g.n_layers - 2) {
+                            mismatch = "dflash2: tap layer " + std::to_string(tl) + " out of range for target trunk layers " + std::to_string(g.n_layers);
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+                if (df2.load(o.draft_model, multi_gpu && last_st != nullptr && !df2_first ? last_st->dev : 0, err) && df2_matches_target(err)) {
                     use_df2 = true;
                     // --draft-tap block-input reads the NEXT layer's input, so every pack tap needs a layer after it; the drafter allocated a landing row
                     // for each tap and the verifier must keep exactly those (core/tap_plan.hpp).  A pack whose last target layer is the model's last-but-one
