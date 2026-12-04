@@ -1073,6 +1073,9 @@ def local_files(folder: str | os.PathLike) -> dict[str, Path]:
 RAM_RESERVE_FLAG = {"strata": "--ram-reserve-mib", "gguf": None}
 RAM_RESERVE_SYSTEM_MIB = 2048                      # "Full performance": the system keeps 2 GiB
 RAM_RESERVE_WORK_FRACTION = 0.20                   # "Leave room for my work": 20 % of the physical RAM
+#: The VIDEO memory the system keeps (0.2.28, the other half of the Computer use choice): "Leave room for my work" keeps this many MiB free for the person's other programs (strata-q4-lite `--vram-reserve MB`, the
+#: qwen4exp `strata`'s `--vram-reserve-mib`); "Full performance" passes nothing (the engine's own default).  server/qwen4.mjs QWEN4_VRAM_RESERVE_WORK_MIB mirrors it (the host test pins the two).
+VRAM_RESERVE_WORK_MIB = 2048
 RAM_RESERVE_PROFILES = ("work", "performance")
 RAM_RESERVE_DEFAULT_PROFILE = "work"               # the app's own default of the Computer use choice
 #: Does the engine take the flag yet?  False until INT merges ELASTIC's commit: while False NOTHING is added to any engine argv (the engines end an unknown flag with exit 2).

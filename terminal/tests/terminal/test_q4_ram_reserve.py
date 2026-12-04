@@ -35,6 +35,10 @@ class Numbers(unittest.TestCase):
         self.assertEqual(F.qwen4_ram_reserve_mib("work", None), 0)              # RAM unknown: nothing to compute
         self.assertEqual(F.qwen4_ram_reserve_mib("work", 64, "x"), 13107)
 
+    def test_the_video_memory_reserve_of_the_work_profile(self):
+        self.assertEqual(F.VRAM_RESERVE_WORK_MIB, 2048)                        # server/qwen4.mjs QWEN4_VRAM_RESERVE_WORK_MIB mirrors it (the host test pins both)
+        self.assertIn("--vram-reserve", F.STRATA_SERVE_FLAGS)                  # strata-q4-lite takes it (serve keeps it: a start that names one is never changed)
+
     def test_the_words(self):
         self.assertEqual(F.ram_reserve_hint("work"), "Keeps 20% of memory free for other programs.")
         self.assertEqual(F.ram_reserve_hint("performance"), "Keeps 2 GB of memory free for the system.")
