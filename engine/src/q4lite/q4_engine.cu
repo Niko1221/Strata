@@ -152,6 +152,12 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
 #endif
     gpu::g_dense_tc_min_n = opt.tc_min_n;   // process-wide switch of the dense projections (q4_model.hpp gemv_dense): batches with N >= tc_min_n go to the tensor-core GEMM
     gpu::g_dense_tc_mode = opt.tc_mode;
+    {   // STRATA_Q4_PF_I8 (0.2.27): prompt batches on the int8 tensor cores (CUDA sm_80+; the experts and the dense projections have their own overrides).  0 = off, 1 = two int8 activation slices, 2 = one.
+        const auto slices = [](int v) { return v == 1 ? 2 : v == 2 ? 1 : 0; };
+        const int all = env_int("STRATA_Q4_PF_I8", 0);   // default off until the gates are done; the kill switch of a later default-on is STRATA_Q4_PF_I8=0
+        gpu::g_pf_i8_moe = slices(env_int("STRATA_Q4_PF_I8_MOE", all));
+        gpu::g_pf_i8_dense = slices(env_int("STRATA_Q4_PF_I8_DENSE", all));
+    }
     const Q4Cfg& c = model.cfg;
     if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;
 #if defined(STRATA_USE_HIP)

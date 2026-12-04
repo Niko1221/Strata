@@ -1,0 +1,240 @@
+// src/q4lite/q4_moe_i8_dev.inc - int8 tensor-core tile body of the prefill kernels (lane Q4-PREFILL, 0.2.27).  Included by q4_moe.cu inside its anonymous namespace, right after k_tc_dense.
+//
+// The same tile as tc_body (64 weight rows x TN tokens, one 64-weight group per step, scale per group in fp32), with the arithmetic on the INTEGER tensor cores:
+//   weights    decoded to int8 in shared memory.  Codes 1, 7, 8 are signed bytes already (unpack8); the unsigned-bit codes 3..6 become the doubled odd integers 2q - (2^b - 1) (|.| <= 63), the group scale
+//              carries the 1/2 (kHalfScale), exactly like decode8_int did for fp16.  So the weights are exact in int8 and the codec is not approximated at all.
+//   activations the float activation of a 64-group is cut into NS int8 slices (k_split_act_i8): u = x * 127 / amax, q1 = rint(u), q2 = rint((u - q1) * 254);  x ~ amax * (q1 * 254 + q2) / (127 * 254)
+//              (NS = 2, about 15 bits of the group maximum; NS = 1 keeps q1 only: 7 bits).
+//   mma.sync.m16n8k32 s8 x s8 -> s32 (sm_80+): the int32 group sum of slice 1 is multiplied by 254 in the accumulator and slice 2 is added, so one I2F + the two scale multiplies per output and group.
+//   |dot| <= 64 * 127 * 128 * 254 < 2^31 for every code, so the int32 combination cannot overflow.
+// Not on HIP (the WMMA path there stays) and not below sm_80.
+#if !defined(STRATA_USE_HIP)
+constexpr int kI8Ld = 80;   // bytes per row of the int8 weight / activation tiles (64 values + 16 pad: ldmatrix rows 80 B apart are bank-conflict free)
+
+__device__ __forceinline__ void mma16832_s8(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
+}
+
+// 8 weights of unpack8 (bytes: signed ints for codes 1, 7, 8; unsigned bit patterns q for 3..6) -> 8 int8 weights: q for the signed codes, 2q - (2^b - 1) for 3..6 (borrow-free: 2q + 128 - M stays below 256)
+template <int C>
+__device__ __forceinline__ uint2 i8_decode8(uint32_t w0, uint32_t w1) {
+    if constexpr (code_signed(C)) {
+        return make_uint2(w0, w1);
+    } else {
+        constexpr uint32_t M = C == 2 ? 3u : C == 3 ? 7u : C == 4 ? 15u : C == 5 ? 31u : 63u;
+        constexpr uint32_t Kc = (0x80u - M) * 0x01010101u;
+        return make_uint2(((w0 << 1) + Kc) ^ 0x80808080u, ((w1 << 1) + Kc) ^ 0x80808080u);
+    }
+}
+
+constexpr int tc8_ns(int mode) { return mode == 1 ? 1 : 2; }   // mode (g_pf_i8_*): 1 = one int8 slice, 2 = two slices (the default of the flag)
+template <int C>
+constexpr size_t tc8_smem_bytes(int ns, int tn) {
+    return 2 * TcStage<C>::kBytes + kTcM * kI8Ld + static_cast<size_t>(ns) * tn * kI8Ld + ((C == 1 || C == 7) ? 2048 : 0) + tn * 4;
+}
+
+// x [n_groups * 64] floats -> NS int8 slices q1 / q2 [n_groups * 64] and sc [n_groups] (x ~ sc * (q1 * 254 + q2), or sc * q1).  One warp per 64-group.
+template <int NS>
+__global__ void __launch_bounds__(256) k_split_act_i8(const float* __restrict__ x, size_t n_groups, int8_t* __restrict__ q1, int8_t* __restrict__ q2, float* __restrict__ sc_out) {
+    const size_t gi = static_cast<size_t>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (gi >= n_groups) return;
+    const int lane = threadIdx.x & 31;
+    const float2 v = *reinterpret_cast<const float2*>(x + gi * 64 + lane * 2);
+    float am = fmaxf(fabsf(v.x), fabsf(v.y));
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) am = fmaxf(am, __shfl_xor_sync(kFull, am, off));
+    const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+    const float u0 = v.x * inv, u1 = v.y * inv;
+    const float r0 = rintf(u0), r1 = rintf(u1);
+    const uint32_t h = (static_cast<uint32_t>(static_cast<int>(r0)) & 0xFFu) | ((static_cast<uint32_t>(static_cast<int>(r1)) & 0xFFu) << 8);
+    *reinterpret_cast<uint16_t*>(q1 + gi * 64 + lane * 2) = static_cast<uint16_t>(h);
+    if constexpr (NS >= 2) {
+        const float d0 = rintf((u0 - r0) * 254.0f), d1 = rintf((u1 - r1) * 254.0f);
+        const uint32_t l = (static_cast<uint32_t>(static_cast<int>(d0)) & 0xFFu) | ((static_cast<uint32_t>(static_cast<int>(d1)) & 0xFFu) << 8);
+        *reinterpret_cast<uint16_t*>(q2 + gi * 64 + lane * 2) = static_cast<uint16_t>(l);
+    }
+    if (lane == 0) sc_out[gi] = NS >= 2 ? am / (127.0f * 254.0f) : am / 127.0f;
+}
+
+// grid (row blocks of 64, tiles), block 128 = 4 warps x 16 weight rows; same contract as tc_body (pairs null: dense tokens tok0 ..; K range = superblocks [sb0, sb1); out[row * out_stride + r])
+template <int C, bool DN, int NS, int TN>
+__device__ __forceinline__ void tc8_body(uint8_t* smem, const uint8_t* wbase, int rows, int K, int sb0, int sb1, const int* pairs, int tok0, int nt, int top_k, const int8_t* __restrict__ x1,
+                                         const int8_t* __restrict__ x2, const float* __restrict__ xs, float* __restrict__ out, int out_stride, const uint32_t* __restrict__ e8p) {
+    constexpr int SB = TcStage<C>::kBytes, NQ = TN / 16;
+    auto pair_of = [&](int tk) { return pairs ? pairs[tk] : tok0 + tk; };
+    uint8_t* stg[2] = {smem, smem + SB};
+    uint8_t* Ws = smem + 2 * SB;
+    uint8_t* X1 = Ws + kTcM * kI8Ld;
+    uint8_t* X2 = X1 + TN * kI8Ld;
+    uint32_t* s_tab = reinterpret_cast<uint32_t*>(X1 + NS * TN * kI8Ld);
+    float* Sx = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(s_tab) + ((C == 1 || C == 7) ? 2048 : 0));
+    float* Cb = reinterpret_cast<float*>(smem);   // the staging area and the weight tile again, after the last group
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int row0 = blockIdx.x * kTcM;
+    const int nsb = K >> 8, ngr = K >> 6;
+    const int wr = tid >> 1;
+    const bool row_ok = row0 + wr < rows;
+    const int grow = row_ok ? row0 + wr : row0;
+    const int gq = lane >> 2, tq = lane & 3;
+    const int rA = warp * 16 + gq, rB = rA + 8;
+    const bool okA = row0 + rA < rows, okB = row0 + rB < rows;
+    const int xc8 = (tid & 7) * 8, xr0 = tid >> 3;   // activation tile: thread = (row phase, 8-byte chunk of the 64-byte group row)
+    int xrow[NQ];
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) {
+        const int tk = xr0 + 16 * q;
+        xrow[q] = tk < nt ? (DN ? pair_of(tk) : pair_of(tk) / top_k) : -1;
+    }
+    const int sxrow = tid < nt ? (DN ? pair_of(tid) : pair_of(tid) / top_k) : -1;
+    fill_tab<C>(s_tab, e8p, tid, 128);   // block-uniform: contains a __syncthreads
+    float tot[TN / 8][4];
+#pragma unroll
+    for (int jj = 0; jj < TN / 8; ++jj) tot[jj][0] = tot[jj][1] = tot[jj][2] = tot[jj][3] = 0.0f;
+    uint2 r1[NQ], r2[NQ];
+    float rs = 1.0f;
+    auto fetch_x = [&](int gi) {
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+            if (xrow[q] >= 0) {
+                const size_t o = static_cast<size_t>(xrow[q]) * K + static_cast<size_t>(gi) * 64 + xc8;
+                r1[q] = *reinterpret_cast<const uint2*>(x1 + o);
+                if (NS >= 2) r2[q] = *reinterpret_cast<const uint2*>(x2 + o);
+            }
+        }
+        if (tid < TN) rs = sxrow >= 0 ? xs[static_cast<size_t>(sxrow) * ngr + gi] : 1.0f;
+    };
+    auto store_x = [&]() {
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+            if (xrow[q] >= 0) {
+                const int tk = xr0 + 16 * q;
+                *reinterpret_cast<uint2*>(X1 + tk * kI8Ld + xc8) = r1[q];
+                if (NS >= 2) *reinterpret_cast<uint2*>(X2 + tk * kI8Ld + xc8) = r2[q];
+            }
+        }
+        if (tid < TN) Sx[tid] = rs;
+    };
+    tc_stage_issue<C>(stg[0], wbase, row0, rows, nsb, sb0, tid);
+    dk::cp_async_commit();
+    fetch_x(sb0 * 4);
+    store_x();
+    for (int sb = sb0; sb < sb1; ++sb) {
+        if (sb + 1 < sb1) {
+            tc_stage_issue<C>(stg[(sb - sb0 + 1) & 1], wbase, row0, rows, nsb, sb + 1, tid);
+            dk::cp_async_commit();
+            dk::cp_async_wait<1>();
+        } else {
+            dk::cp_async_wait<0>();
+        }
+        __syncthreads();   // the staged superblock (and the first activation tile) is visible
+        const uint8_t* cur = stg[(sb - sb0) & 1];
+        const uint8_t* blk = tc_stage_row<C>(cur, wbase, grow, wr, nsb, sb);
+        const uint8_t* blkA = tc_stage_row<C>(cur, wbase, row0 + rA < rows ? row0 + rA : row0, rA, nsb, sb);
+        const uint8_t* blkB = tc_stage_row<C>(cur, wbase, row0 + rB < rows ? row0 + rB : row0, rB, nsb, sb);
+        const float DhA = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blkA)))), DhB = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blkB))));
+        constexpr float kHalfScale = code_signed(C) ? 1.0f : 0.5f;
+#pragma unroll 1
+        for (int g = 0; g < 4; ++g) {
+            const int gi = sb * 4 + g;
+            if (gi + 1 < sb1 * 4) fetch_x(gi + 1);
+            uint2* wd = reinterpret_cast<uint2*>(Ws + wr * kI8Ld + (tid & 1) * 32);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                uint32_t w0, w1;
+                unpack8<C>(blk, g * 8 + (tid & 1) * 4 + c, s_tab, w0, w1);
+                wd[c] = i8_decode8<C>(w0, w1);
+            }
+            __syncthreads();   // the weight tile of the group is complete
+            uint32_t a[2][4];
+#pragma unroll
+            for (int ks = 0; ks < 2; ++ks) dk::ldsm_x4(a[ks], Ws + (warp * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * kI8Ld + ks * 32 + (lane >> 4) * 16);
+            int cg[TN / 8][4];
+#pragma unroll
+            for (int jj = 0; jj < TN / 8; ++jj) cg[jj][0] = cg[jj][1] = cg[jj][2] = cg[jj][3] = 0;
+#pragma unroll
+            for (int sl = 0; sl < NS; ++sl) {
+                if (sl == 1) {
+#pragma unroll
+                    for (int jj = 0; jj < TN / 8; ++jj) {
+                        cg[jj][0] *= 254; cg[jj][1] *= 254; cg[jj][2] *= 254; cg[jj][3] *= 254;
+                    }
+                }
+                const uint8_t* Xs = sl == 0 ? X1 : X2;
+#pragma unroll
+                for (int ks = 0; ks < 2; ++ks) {
+#pragma unroll
+                    for (int q = 0; q < NQ; ++q) {
+                        if (q * 16 < nt) {   // block-uniform: 16-token groups beyond the tile's tokens are skipped
+                            uint32_t b[4];
+                            dk::ldsm_x4(b, Xs + (q * 16 + ((lane >> 4) & 1) * 8 + (lane & 7)) * kI8Ld + ks * 32 + ((lane >> 3) & 1) * 16);
+                            mma16832_s8(cg[2 * q], a[ks], b[0], b[1]);
+                            mma16832_s8(cg[2 * q + 1], a[ks], b[2], b[3]);
+                        }
+                    }
+                }
+            }
+            const float effA = okA ? DhA * (static_cast<float>(blkA[2 + g]) / 255.0f) * kHalfScale : 0.0f, effB = okB ? DhB * (static_cast<float>(blkB[2 + g]) / 255.0f) * kHalfScale : 0.0f;
+#pragma unroll
+            for (int jj = 0; jj < TN / 8; ++jj) {
+                const float c0 = Sx[jj * 8 + 2 * tq], c1 = Sx[jj * 8 + 2 * tq + 1];
+                tot[jj][0] += (effA * c0) * __int2float_rn(cg[jj][0]);
+                tot[jj][1] += (effA * c1) * __int2float_rn(cg[jj][1]);
+                tot[jj][2] += (effB * c0) * __int2float_rn(cg[jj][2]);
+                tot[jj][3] += (effB * c1) * __int2float_rn(cg[jj][3]);
+            }
+            __syncthreads();   // the weight and activation tiles are free again
+            if (gi + 1 < sb1 * 4) store_x();
+        }
+    }
+#pragma unroll
+    for (int jj = 0; jj < TN / 8; ++jj) {
+        Cb[(jj * 8 + 2 * tq) * kTcCl + rA] = tot[jj][0];
+        Cb[(jj * 8 + 2 * tq + 1) * kTcCl + rA] = tot[jj][1];
+        Cb[(jj * 8 + 2 * tq) * kTcCl + rB] = tot[jj][2];
+        Cb[(jj * 8 + 2 * tq + 1) * kTcCl + rB] = tot[jj][3];
+    }
+    __syncthreads();
+    for (int i = tid; i < TN * kTcM; i += 128) {
+        const int c = i / kTcM, r = i % kTcM;
+        if (c < nt && row0 + r < rows) out[static_cast<size_t>(pair_of(c)) * out_stride + row0 + r] = Cb[c * kTcCl + r];
+    }
+}
+
+template <int C, bool DN, int NS, int TN>
+__global__ void __launch_bounds__(128) k_tc8(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs, const int* __restrict__ perm,
+                                             const int* __restrict__ tile_e, const int* __restrict__ tile_j, const int* __restrict__ exp_start, const int* __restrict__ exp_cnt,
+                                             const int* __restrict__ ntiles, int top_k, int rows, int K, int I, const int8_t* __restrict__ x1, const int8_t* __restrict__ x2,
+                                             const float* __restrict__ xs, float* __restrict__ out, const uint32_t* __restrict__ e8p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    return;   // the host launches this on sm_80+ only
+#else
+    extern __shared__ __align__(128) uint8_t smem[];
+    const int tile = blockIdx.y;
+    if (tile >= ntiles[0]) return;
+    const int e = tile_e[tile], j = tile_j[tile];
+    const ExpertDesc d = desc[layer_base + e];
+    if ((DN ? d.dn_code : d.gu_code) != C) return;
+    const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + e] : sec4 + d.off;
+    if (!slab) return;
+    const int first = exp_start[e] + j * TN, nt = min(TN, exp_cnt[e] - j * TN);
+    tc8_body<C, DN, NS, TN>(smem, slab + (DN ? d.dn_off : 2 * I), rows, K, 0, K >> 8, perm + first, 0, nt, top_k, x1, x2, xs, out, rows, e8p);
+#endif
+}
+
+template <int C, int NS, int TN>
+__global__ void __launch_bounds__(128) k_tc8_dense(const uint8_t* __restrict__ W, int rows, int K, int N, const int8_t* __restrict__ x1, const int8_t* __restrict__ x2, const float* __restrict__ xs,
+                                                   float* __restrict__ out, int out_stride, size_t zstride, const uint32_t* __restrict__ e8p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    return;
+#else
+    extern __shared__ __align__(128) uint8_t smem[];
+    const int nsb = K >> 8, per = nsb / gridDim.z;
+    const int tok0 = blockIdx.y * TN;
+    tc8_body<C, true, NS, TN>(smem, W, rows, K, blockIdx.z * per, (blockIdx.z + 1) * per, nullptr, tok0, min(TN, N - tok0), 1, x1, x2, xs, out + blockIdx.z * zstride, out_stride, e8p);
+#endif
+}
+#endif   // !STRATA_USE_HIP

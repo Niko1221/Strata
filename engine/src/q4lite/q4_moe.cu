@@ -878,6 +878,7 @@ __global__ void __launch_bounds__(128) k_tc_dense(const uint8_t* __restrict__ W,
     tc_body<C, true, MODE, TN>(smem, W, rows, K, blockIdx.z * per, (blockIdx.z + 1) * per, nullptr, tok0, min(TN, N - tok0), 1, xh, xl, xm, xs, out + blockIdx.z * zstride, out_stride, e8p);
 #endif
 }
+#include "q4_moe_i8_dev.inc"   // the int8 tensor-core tile (STRATA_Q4_PF_I8)
 // ---------------------------------------------------------------------------------------------------------------------------------------------- utilities
 template <bool FWHT>
 __global__ void k_quant_q8(const float* __restrict__ x, Q8Blk* __restrict__ out, int n128) {
@@ -1178,11 +1179,16 @@ bool tc_split(GroupWork& w, const float* x, size_t n_rows, int K, int mode, cuda
     return true;
 }
 
+#include "q4_moe_i8_host.inc"   // tc8_go: the int8 tensor-core grouped experts
+
 bool tc_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* out, int mode,
            unsigned mask, cudaStream_t s) {
     if (w.tn == 0) return false;
     int dev = 0;
     cudaGetDevice(&dev);
+#if !defined(STRATA_USE_HIP)
+    if (g_pf_i8_moe > 0 && tc8_available(dev)) return tc8_go(dn, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, x, out, tc8_ns(g_pf_i8_moe), mask, s);
+#endif
     if (tc_is_volta(dev)) mode &= ~4;   // the WMMA group step uses both terms
     const int K = dn ? I : D;
     if (!tc_split(w, x, dn ? static_cast<size_t>(P) : static_cast<size_t>(P / top_k), K, mode, s)) return false;
@@ -1216,6 +1222,8 @@ void swiglu_mul(const float* g, const float* u, float* out, size_t n, cudaStream
 
 int g_dense_tc_min_n = 0;
 int g_dense_tc_mode = 0;
+int g_pf_i8_moe = 0;
+int g_pf_i8_dense = 0;
 
 #if !defined(STRATA_USE_HIP)
 namespace {
@@ -1263,6 +1271,7 @@ __global__ void k_sum_z(const float* __restrict__ part, int nz, size_t zstride, 
     for (int z = 1; z < nz; ++z) a += part[z * zstride + i];
     out[t * out_stride + r] = a;
 }
+#include "q4_moe_i8_dense.inc"   // dense8_ns: the int8 tensor-core dense GEMM launchers
 
 // R <= 8 rows of a packed S8_K matrix, one warp per token, fp32 arithmetic on the float activations
 template <int R>
@@ -1328,7 +1337,8 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
         std::lock_guard<std::mutex> lk(g_dw_mu);
         ws = &dense_map()[s];
     }
-    if (!tc_split(ws->g, x, static_cast<size_t>(N), K, mode, s)) return false;
+    const int i8 = (g_pf_i8_dense > 0 && tc8_available(dev)) ? tc8_ns(g_pf_i8_dense) : 0;   // STRATA_Q4_PF_I8: int8 tensor cores (sm_80+)
+    if (i8 ? !tc8_split(ws->g, x, static_cast<size_t>(N), K, i8, s) : !tc_split(ws->g, x, static_cast<size_t>(N), K, mode, s)) return false;
     const int rb = (rows + kTcM - 1) / kTcM, nsb = K >> 8;
     int tn = 16;
     for (int cand : {64, 32}) {
@@ -1355,7 +1365,14 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
         stride = rows;
         zstride = static_cast<size_t>(N) * rows;
     }
-    switch (code) {
+    if (i8) {
+        switch (code) {
+        case 4: dense8_ns<4>(i8, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
+        case 5: dense8_ns<5>(i8, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
+        case 6: dense8_ns<6>(i8, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
+        default: dense8_ns<8>(i8, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
+        }
+    } else switch (code) {
     case 4: dense_mode<4>(mode, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
     case 5: dense_mode<5>(mode, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
     case 6: dense_mode<6>(mode, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
