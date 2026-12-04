@@ -16027,6 +16027,65 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HOME",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_main.cpp",
+     "line": 312,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [
+    "app/host/server/sandbox-layout.mjs",
+    "app/host/server/store.mjs"
+   ],
+   "launch_sets": [
+    {
+     "file": "app/host/server/sandbox-layout.mjs",
+     "line": 70,
+     "value": "p.join(base, 'host'"
+    },
+    {
+     "file": "app/host/server/sandbox-layout.mjs",
+     "line": 81,
+     "value": "p.join(userHome, '.strata')"
+    }
+   ],
+   "launch_reads": [
+    {
+     "file": "app/host/server/store.mjs",
+     "line": 16
+    }
+   ],
+   "doc_mentions": [
+    "docs/INSTALL.md:134",
+    "docs/history/apps/host/docs/design-improvements-2026-10-05.md:553",
+    "docs/history/apps/host/docs/design-improvements-2026-10-05.md:922",
+    "docs/history/apps/host/docs/README-historical.md:96",
+    "docs/history/apps/host/docs/README-historical.md:102",
+    "docs/history/apps/host/docs/plans/02-models.md:219"
+   ],
+   "first_commit": "6c13fc831d",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "6c13fc831d",
+   "last_date": "2026-12-04",
+   "status": "default",
+   "owner": "q4lite",
+   "note": "The Strata home folder (default ~/.strata, USERPROFILE/.strata on Windows). strata-q4-lite reads it only to place the per-user expert usage profile (<home>/q4lite-usage/<model>.*) when --usage-profile is auto; the app host, Control and the launcher also use it as their data root (app/host/server/store.mjs, sandbox-layout.mjs, terminal/strata_control/private_files.py), where the sandboxed QA runs set it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HOST_CORE",
    "backends": [
     "cuda-hip",
