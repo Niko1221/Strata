@@ -9,8 +9,8 @@ public:
     bool init(const GpuModel&, const EngineOptions&, std::string&) override { return true; }
     void destroy() override {}
     void reset() override {}
-    bool gdn(int, const float*, int, int, float*, cudaStream_t, std::string& err) override { err = "GDN mixer not built (q4_mixers_fn.cu missing)"; return false; }
-    bool attn(int, const float*, int, int, float*, cudaStream_t, std::string& err) override { err = "attention mixer not built (q4_mixers_fn.cu missing)"; return false; }
+    bool gdn(int, const float*, const float*, int, int, float*, cudaStream_t, std::string& err) override { err = "GDN mixer not built (q4_mixers_fn.cu missing)"; return false; }
+    bool attn(int, const float*, const float*, int, int, float*, cudaStream_t, std::string& err) override { err = "attention mixer not built (q4_mixers_fn.cu missing)"; return false; }
 };
 }  // namespace
 std::unique_ptr<Mixers> make_mixers() { return std::make_unique<StubMixers>(); }

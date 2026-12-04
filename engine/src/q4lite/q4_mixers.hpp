@@ -6,6 +6,9 @@
 //           attention over the selected tokens, sigmoid gate, o_proj
 // The projections are run with strata::ling32::gpu::gemv_sk (S_K) / gemv_f32 on the weights of the GpuModel; the implementation of this class may use any
 // kernels (the Flash-Next kernels compiled at the q4_lite geometry, or new ones).  All state (recurrent S, conv history, KV, compressed keys) belongs to it.
+// FWHT-128 DOMAIN: every dense S_K weight of Qwen4 (all projections, embed, lm_head, hc, shared expert, PLE, indexer) is stored in the FWHT-128 domain on its K axis
+// (the packer quantises W @ H128).  So the input of every S_K projection must be rotated first: xr = fwht128(x) per 128-block (strata::ling32::gpu::fwht128), and the
+// input of o_proj / out_proj (the attention / GDN output) too.  The engine passes both x (true domain, for the BF16 in_proj_a/b) and xr (rotated, for the S_K ones).
 // N tokens at positions pos0 .. pos0 + N - 1 (text: the three mrope streams all equal the position).
 #pragma once
 
@@ -20,8 +23,8 @@ public:
     virtual bool init(const GpuModel& m, const EngineOptions& opt, std::string& err) = 0;
     virtual void destroy() = 0;
     virtual void reset() = 0;                                        // position 0: zero recurrent state / histories / KV
-    virtual bool gdn(int il, const float* x, int N, int pos0, float* y, cudaStream_t s, std::string& err) = 0;
-    virtual bool attn(int il, const float* x, int N, int pos0, float* y, cudaStream_t s, std::string& err) = 0;
+    virtual bool gdn(int il, const float* x, const float* xr, int N, int pos0, float* y, cudaStream_t s, std::string& err) = 0;
+    virtual bool attn(int il, const float* x, const float* xr, int N, int pos0, float* y, cudaStream_t s, std::string& err) = 0;
     // speculative verify support (MTP): state after the first n_keep of the last forward()'s N tokens (positions pos0 .. pos0 + n_keep - 1)
     virtual void checkpoint() {}                                    // snapshot of the state before a verify batch
     virtual bool rollback(int pos0, int n_keep, std::string&) { (void)pos0; (void)n_keep; return false; }
