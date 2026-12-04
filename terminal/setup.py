@@ -11357,12 +11357,13 @@ def qwen4_gguf_advise(vram_gib, ram_gib, *, unified: bool = False, ctx=None, vis
 def qwen4_gguf_urls(role: str) -> list:
     """Where one file of the UD-Q4_K_XL build comes from: a source the person or the feed lists it under (qwen4_family.sources files map), then Unsloth's Hugging Face repo."""
     name = qwen4_family.GGUF_FILES[role][0]
+    remote = qwen4_family.GGUF_REMOTE.get(role, name)
     out: list = []
     for src in qwen4_family.sources():
         listed = (src.get("files") or {}).get(name)
         if listed:
             out += [listed] if isinstance(listed, str) else list(listed)
-    out.append(f"https://huggingface.co/{qwen4_family.GGUF_REPO}/resolve/{qwen4_family.GGUF_REVISION or 'main'}/{name}")
+    out.append(f"https://huggingface.co/{qwen4_family.GGUF_REPO}/resolve/{qwen4_family.GGUF_REVISION or 'main'}/{remote}")
     return out
 
 
@@ -11465,6 +11466,9 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         if not qwen4_gguf_have(a, p, qwen4_family.GGUF_FILES[r][1]):
             part = p.with_name(p.name + ".part")
             left += (qwen4_gguf_bytes(r) - (part.stat().st_size if part.is_file() else 0)) / 1e9
+    if not (folder / qwen4_family.GGUF_TRUNK_VIEW).is_file():
+        left += qwen4_family.GGUF_INSTALL_EXTRA_GB                   # the trunk view (24.1 GB), the pack and the MTP runtime are written at install
+        say(f"  The install also writes about {qwen4_family.GGUF_INSTALL_EXTRA_GB:.0f} GB of prepared files beside the download.")
     free = free_gb(folder) if folder.exists() or folder.parent.exists() else None
     if left and free is not None and free < left:
         fail(f"not enough free disk space in {folder}: need ~{left:.0f} GB, {free:.0f} GB free", ("use --data-dir on a bigger drive (strata launch --data-dir)" if CONTROL else "use --models-dir on a bigger drive"))
@@ -11513,7 +11517,14 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     mtp_rt = qwen4_gguf_mtp_rt(folder, mtp_gguf) if mtp_gguf is not None else None
     ok(f"MTP: {'on' if mtp_mode == 'on' else 'auto (the engine decides at start whether it pays here)'} ({mtp_rt.name})" if mtp_rt is not None else "MTP: off")
     ok("pictures: " + (f"on ({mmproj.name})" if mmproj is not None else "off"))
-    args = qwen4_family.gguf_engine_args(trunk, shard2, vision=mmproj, loop=loop_path, ctx=ctx)         # the MTP runtime is a config key, turned into --mtp <rt> --spec 4 at the start
+    profile = folder / qwen4_family.GGUF_PROFILE_FILE                   # the uniform expert profile the engine wants beside the pack (81,944 B)
+    if not profile.is_file():
+        qwen4_family.write_uniform_profile(profile)
+    reader = Path(eng) / VEXE
+    if mmproj is not None and not reader.is_file():
+        warn(f"the picture reader program ({VEXE}) is not in the engine package yet: pictures are off for now")
+        mmproj = None
+    args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack, profile=profile, vision=mmproj, loop=loop_path, ctx=ctx)         # the MTP runtime is a config key, turned into --mtp <rt> --spec 4 --spec-min-p 0.5 (in place of --spec 2) at the start
     cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir), "model_name": qwen4_family.model_key(model), "arch": fam["arch"],
            "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off",
            qwen4_family.EFFORT_CONFIG_KEY: effort, "thinking": "off" if effort == "off" else "on"}
@@ -11521,6 +11532,9 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         cfg["backend"] = backend
     if loop_path is not None:
         cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
+    if mmproj is not None:                                              # pictures: strata-vision reads the mmproj on the CPU, the server adds --vision (docs/QWEN4_35B.md section 10)
+        cfg["vision"] = {"exe": str(reader), "mmproj": str(mmproj), "model": str(trunk), "gpu": False, "max_tokens": vision_tokens(getattr(a, "vision_tokens", None), "cpu", None),
+                         "threads": vision_threads()}
     if mtp_rt is not None:
         cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_rt)
         cfg[qwen4_family.MTP_MODE_KEY] = "on" if mtp_mode == "on" else "auto"

@@ -113,7 +113,10 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             if announce:
                 print(f"[strata] {NO_MTP_NOTE}", flush=True)
         else:
-            args += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto")
+            gguf = qwen4_family.is_gguf_build(qwen4_family.build_of_model_name(cfg.get("model_name")))
+            if gguf:                                                    # the plain start has --spec 2 (a native pack needs >= 2); with the drafter it is --spec 4 --spec-min-p 0.5
+                args = _without(args, ("--spec", "--spec-min-p"))
+            args += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto", gguf=gguf)
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     flag = qwen4_family.ENGINE_FILE_FLAGS["loop"]
     if loop and flag not in args and Path(str(loop)).is_file():          # (setup also writes the flags into the arguments: then they are there already, once)

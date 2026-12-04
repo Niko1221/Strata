@@ -75,6 +75,20 @@ class Sidecars(unittest.TestCase):
             args = server.engine_args(self.cfg(**{F.MTP_CONFIG_KEY: str(self.mtp), F.MTP_MODE_KEY: "off"}), EXE, announce=False)
         self.assertNotIn(F.ENGINE_FILE_FLAGS["mtp"], args)
 
+    def test_the_gguf_build_swaps_its_plain_spec_for_the_drafters(self):
+        cfg = self.cfg(**{F.MTP_CONFIG_KEY: str(self.mtp), F.MTP_MODE_KEY: "auto", "model_name": "qwen4-35b-a3b-ud-q4_k_xl"})
+        cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "2", "--max-context", "32768"]
+        with with_info({"arch": "x", "images": "1", "mtp": "1"}):
+            args = server.engine_args(cfg, EXE, announce=False)
+        self.assertEqual(args[args.index("--spec") + 1], "4")
+        self.assertEqual(args[args.index("--spec-min-p") + 1], "0.5")
+        self.assertEqual(args.count("--spec"), 1)
+        self.assertEqual(args[args.index("--mtp") + 1], str(self.mtp))
+        cfg[F.MTP_MODE_KEY] = "off"
+        with with_info({"arch": "x", "images": "1"}):
+            args = server.engine_args(cfg, EXE, announce=False)
+        self.assertEqual(args[args.index("--spec") + 1], "2")                   # a native pack needs --spec >= 2 even without the drafter
+
     def test_an_engine_that_says_mtp_0_starts_without_it_with_one_line(self):
         with with_info({"arch": "x", "images": "1", "mtp": "0"}), mock.patch("builtins.print") as pr:
             args = server.engine_args(self.cfg(**{F.MTP_CONFIG_KEY: str(self.mtp)}), EXE, announce=True)

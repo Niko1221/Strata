@@ -132,19 +132,30 @@ GGUF_BUILDS = ("UD-Q4_K_XL",)
 GGUF_BUILD = "UD-Q4_K_XL"
 GGUF_TITLE = "UD-Q4_K_XL (Unsloth GGUF)"
 ALL_BUILDS = BUILDS + GGUF_BUILDS
-GGUF_REPO = "unsloth/Qwen4-35B-A3B-GGUF"                   # PROVISIONAL
-GGUF_REVISION = None                                         # PROVISIONAL: pinned when Q4-GGUF reports
-GGUF_FILES = {                                               # role -> (file name, bytes or None, sha256 or None); names PROVISIONAL
-    "shard1": ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", None, None),
-    "shard2": ("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", None, None),     # holds the PLE table
-    "mtp": ("MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", None, None),
-    "mmproj": ("mmproj-BF16.gguf", None, None),
+GGUF_REPO = "unsloth/Qwen4-35B-A3B-GGUF"                   # public Hugging Face, never re-hosted
+GGUF_REVISION = "85a51187d937d87d799be9a10fa30732ee31432c"   # pinned by Q4-GGUF (2026-12-04); URLs https://huggingface.co/<repo>/resolve/<revision>/<path>
+#: role -> (local file name, bytes, sha256 = the HF LFS oid, checked after the download); verified on the real model by Q4-GGUF (36-probe golden top-1 0.97691, KL 0.015312 vs BF16)
+GGUF_FILES = {
+    "shard1": ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 24_719_106_144, "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"),
+    "shard2": ("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", 11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),     # the PLE / n-gram table (IQ4_NL)
+    "mtp": ("mtp-Qwen4-35B-A3B-Q8_0.gguf", 2_006_805_984, "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89"),
+    "mmproj": ("mmproj-BF16.gguf", 902_822_144, "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"),
 }
+#: where a file is in the repo (the local name is the last part: every file lands beside the others)
+GGUF_REMOTE = {"shard1": "UD-Q4_K_XL/" + GGUF_FILES["shard1"][0], "shard2": "UD-Q4_K_XL/" + GGUF_FILES["shard2"][0], "mtp": "MTP/" + GGUF_FILES["mtp"][0], "mmproj": GGUF_FILES["mmproj"][0]}
+#: extra disk the install needs beyond the download (Q4-GGUF): the trunk view 24.1 GB, the pack 0.78 GB and the MTP runtime 1.9 GB
+GGUF_INSTALL_EXTRA_GB = 27.0
 GGUF_TRUNK_VIEW = "trunk40.gguf"                             # written by tools/qwen4_split_gguf.py beside the shards
 GGUF_MTP_RT = "mtp-rt"                                       # written by tools/mtp_qwen4_rt.py
 GGUF_SPLIT_TOOL = "tools/qwen4_split_gguf.py"
 GGUF_MTP_TOOL = "tools/mtp_qwen4_rt.py"
-GGUF_SPEC_ARGS = ["--spec", "4"]                             # PROVISIONAL: with --mtp <rt>
+GGUF_PACK_NAME = "pack-UD-Q4_K_XL"                           # the iq_pack output folder (data/packs/<tag>), the engine's --pack
+GGUF_PROFILE_FILE = "expert-profile-40x256.bin"              # a uniform 40-layer x 256-expert STRP profile (write_uniform_profile): tools/make_profile.py is hard-wired to 48 layers
+#: the engine's start flags that Q4-GGUF ran the real model with (strata --serve --pack P --native T --native-dense-gguf T --ple-gguf SHARD2 --expert-profile F --expert-cache auto --prefill 4096
+#: --max-context N --kv fp16 --vram-reserve-mib 512 --spec 2).  A native pack needs --spec >= 2 even for plain decode.  With MTP: --mtp <rt> --spec 4 --spec-min-p 0.5 in place of --spec 2.
+GGUF_RUN_ARGS = ["--expert-cache", "auto", "--prefill", "4096", "--kv", "fp16", "--vram-reserve-mib", "512"]
+GGUF_PLAIN_SPEC = ["--spec", "2"]
+GGUF_SPEC_ARGS = ["--spec", "4", "--spec-min-p", "0.5"]       # with --mtp <rt>
 GGUF_ABOUT = "Unsloth's UD-Q4_K_XL GGUF of the model, community-supported (the same engine reads it); setup prepares it for the engine, which takes a few minutes"
 
 
@@ -158,17 +169,34 @@ def gguf_files_of(vision: bool = DEFAULT_VISION, mtp: bool = DEFAULT_MTP) -> lis
     return [GGUF_FILES[r][0] for r in order]
 
 
-def gguf_engine_args(trunk, ple_shard, *, mtp_rt=None, vision=None, loop=None, ctx=None) -> list[str]:
+def write_uniform_profile(path, n_layer: int = 40, n_expert: int = 256) -> None:
+    """A uniform expert-cache profile (STRP v1): pairs interleaved across layers, expert-major (every layer's expert 0, then expert 1, ...).  The same bytes as Q4-GGUF's q4g_profile.py (81,944 B at 40 x 256)."""
+    import struct
+    ranked = [(l, e) for e in range(n_expert) for l in range(n_layer)]
+    table = [[-1] * n_expert for _ in range(n_layer)]
+    for slot, (l, e) in enumerate(ranked):
+        table[l][e] = slot
+    with open(path, "wb") as f:
+        f.write(b"STRP" + struct.pack("<5I", 1, n_layer, n_expert, len(ranked), len(ranked)))
+        for l, e in ranked:
+            f.write(struct.pack("<HH", l, e))
+        for l in range(n_layer):
+            f.write(struct.pack("<%di" % n_expert, *table[l]))
+
+
+def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, vision=None, loop=None, ctx=None) -> list[str]:
     """The engine's arguments of the GGUF build: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4 when the sidecar is on."""
-    out = ["--native", str(trunk), "--native-dense-gguf", str(trunk), "--ple-gguf", str(ple_shard)]
+    out = (["--pack", str(pack)] if pack else []) + ["--native", str(trunk), "--native-dense-gguf", str(trunk), "--ple-gguf", str(ple_shard)]
+    if profile:
+        out += ["--expert-profile", str(profile)]
+    out += GGUF_RUN_ARGS
     if loop:
         out += [ENGINE_FILE_FLAGS["loop"], str(loop), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS)]
     if vision:
-        out += [ENGINE_FILE_FLAGS["vision"], str(vision)]
-    if mtp_rt:
-        out += [ENGINE_FILE_FLAGS["mtp"], str(mtp_rt)] + GGUF_SPEC_ARGS
+        out += ["--vision"]                      # a bare flag: the picture reader is the run config's "vision" section (strata-vision with the mmproj), as for Flash-Next
+    out += (([ENGINE_FILE_FLAGS["mtp"], str(mtp_rt)] + GGUF_SPEC_ARGS) if mtp_rt else GGUF_PLAIN_SPEC)
     if ctx:
-        out += ["--ctx", str(int(ctx))]
+        out += ["--max-context", str(int(ctx))]
     return out
 
 #: every file the family knows (any build, the PLE tables, the sidecar, the Vision shard, the Loop file)
@@ -262,11 +290,11 @@ def engine_args(model: str | os.PathLike, *, ple: str | os.PathLike | None = Non
     return out
 
 
-def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto") -> list[str]:
+def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gguf: bool = False) -> list[str]:
     """The sidecar's flags for a start: nothing for off or no file; `--mtp FILE` for auto and on (the engine's own rule decides in auto, as for the other speculative sidecars).  PROVISIONAL (see ENGINE_FILE_FLAGS)."""
     if not mtp or str(mode or "auto").lower() == "off":
         return []
-    return [ENGINE_FILE_FLAGS["mtp"], str(mtp)]
+    return [ENGINE_FILE_FLAGS["mtp"], str(mtp)] + (GGUF_SPEC_ARGS if gguf else [])
 
 
 # ---- download sources (the shipped list is the private Hugging Face repo until `released` is true) ----
