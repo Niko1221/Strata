@@ -1,0 +1,375 @@
+"""The Qwen4-35B-A3B family: its files (exact sizes and SHA-256), its engine component, its defaults and its sources.  Pure data and small helpers; the fit rule is qwen4_fit.py.
+
+Qwen's Qwen4-35B-A3B (model_type qwen4_moe: 40 layers, a full-attention layer every 4th and three GDN layers between, 256 experts top-8, PLE n-gram embeddings, one MTP layer, a 27-layer
+vision tower) as Strata's own `.strata` v1.2 quantization in three builds (Compact, Balanced, Ultra), plus the files that go with it: the PLE n-gram table as a GGUF (Q4 or Q8_0), the
+MTP sidecar, the Vision shard and the Loop file.  The engine is the shape engine of the `q4_lite` geometry: component `strata-q4-lite` (strata_control/shape_engine.py), a compile of
+the Strata engine program, so its command line is the Strata engine's.  Sizes and hashes are the owner's SHA256SUMS.txt of 2026-12-04 (the files at the model folder, checked with sha256).
+
+THE ENGINE'S COMMAND LINE IS NOT FINAL.  Q4-CORE publishes the real flags in phaseA-tests/qwen4/CORE-API.md; until then `ENGINE_FILE_FLAGS` below is the single place that names how each
+file is handed to the engine (every consumer builds its arguments through `engine_args()`), so the real flags change one table.
+
+Download sources: the shipped list is the Hugging Face repo strata-engine/Qwen4-35B-A3B-Strata (private until the publish step; Q4-INTAKE uploads it) and the switch `released` in
+data/qwen4-sources.json is false: with it false the family is offered only for files on the disk, a source set by hand (config key "qwen4_source", environment STRATA_QWEN4_SOURCE) or
+STRATA_QWEN4_SHOW=1.  Never the owner's R2 bucket: that one is internal.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+from strata_control import qwen4_fit
+
+FAMILY = "qwen4-35b-a3b"
+TAG = "qwen4-35b-a3b-"                # run config file: strata-qwen4-35b-a3b-compact.json (the usual strata-<tag><model>.json)
+#: the run config's "arch"; the feed family of the shape is `qwen4exp_q4_lite` (shape_engine.family_of), and the arch is the same word so serve and Control tell the model by it
+ARCH = "qwen4exp_q4_lite"
+SHAPE = "q4_lite"                     # the engine component is the shape q4_lite: component:strata-q4-lite (strata_control/shape_engine.py)
+COMPONENT = "strata-q4-lite"
+EXE = "strata.exe" if os.name == "nt" else "strata"          # the shape engine is a compile of the Strata engine program (shape_engine.exe_name)
+TITLE = "Qwen Qwen4-35B-A3B"
+BY = "Strata's own quantization of Qwen's model"
+BUILDS = ("Compact", "Balanced", "Ultra")
+DEFAULT_BUILD = "Compact"
+#: the PLE n-gram table: a GGUF the engine reads beside the model.  Q4 is the default, Q8_0 when the RAM allows (qwen4_fit.ple_for)
+PLE_KINDS = ("Q4", "Q8")
+DEFAULT_PLE = "Q4"
+FILE_PREFIX = "Qwen4-35B-A3B-"
+MODEL_FILES = {"Compact": "Qwen4-35B-A3B-Compact.strata", "Balanced": "Qwen4-35B-A3B-Balanced.strata", "Ultra": "Qwen4-35B-A3B-Ultra.strata"}
+PLE_FILES = {"Q4": "Qwen4-35B-A3B-PLE-Q4.gguf", "Q8": "Qwen4-35B-A3B-PLE-Q8_0.gguf"}
+MTP_FILE = "Qwen4-35B-A3B-MTP.strata"
+VISION_FILE = "Qwen4-35B-A3B-Vision.strata"
+LOOP_FILE = "Qwen4-35B-A3B-Loop.safetensors"
+#: Loop (2 steps): the model's recurrent-depth adapter (147 MB).  When it is on, the engine runs a 2-step recurrent-depth pass (thinks each word twice: slower, a bit more accurate).  OFF by
+#: default; optional and small: the file is fetched and handed to the engine ONLY when Loop is on.  Shown only for Qwen4 with Strata's own quant.  CLI: `--loop on|off`, run config key `qwen4_loop`.
+DEFAULT_LOOP = False
+LOOP_STEPS = 2
+LOOP_CONFIG_KEY = "qwen4_loop"          # the run config's path of the Loop file when Loop is on (absent = off)
+LOOP_WORDS = "Loop (2 steps): thinks each word twice. Slower, a bit more accurate."
+#: the Loop file's format is strata_dual_coda_loop_v1 with bypass_effort_off = true: when Effort is Off the engine bypasses the loop, so the option has no effect there (Q4-LOOP sends the flags)
+LOOP_BYPASS_EFFORT_OFF = True
+LOOP_HELP = LOOP_WORDS + " It has no effect while Effort is Off."
+#: Q4-INTAKE vendors these (the tiktoken tokenizer and the chat template of the HF repo); the names are provisional until it reports
+TOKENIZER_FILE = "tokenizer.json"
+CHAT_TEMPLATE_FILE = "chat_template.jinja"
+#: the tokenizer files, in the folder tokenizer/ of the Hugging Face repo (copied unchanged from Qwen/Qwen4-35B-A3B rev 849378c8 tokenizer-compat/, Q4-INTAKE 2026-12-04), pinned (bytes, sha256).
+#: Strata reads tokenizer.json (Tokenizer.from_hf, pre="qwen35"), tokenizer_config.json, chat_template.jinja and generation_config.json (the stop ids 248046 / 248044); tiktoken.model is reference only.
+TOKENIZER_DIR = "tokenizer"
+TOKENIZER_FILES = {
+    "tokenizer.json": (13_305_274, "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"),
+    "tokenizer_config.json": (8_645, "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9"),
+    "chat_template.jinja": (11_897, "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"),
+    "generation_config.json": (201, "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"),
+}
+TOKENIZER_PRE = "qwen35"
+TOKENIZER_FIT_NAMES = tuple(TOKENIZER_FILES)
+DEFAULT_CONTEXT = qwen4_fit.DEFAULT_CONTEXT
+CONTEXTS = qwen4_fit.CONTEXTS
+MAX_CONTEXT = qwen4_fit.MAX_CONTEXT
+#: Thinking on / off follows the template's think tags (Q4-INTAKE reports them): `--thinking on|off` sets the default of the start, a request can still ask the other way.  Off until INTAKE says.
+THINKING = ("off", "on")
+DEFAULT_THINKING = "off"
+#: Qwen4's thinking has EFFORT LEVELS (owner's golden probes, bf16_evals): off / low / high / xhigh.  The setting is an Effort picker, not a plain on/off: the CLI word is `--effort off|low|high|xhigh`
+#: (and the run config key `effort`), the app menu says Off / Low / High / X-High.  The chat template decides how each level is passed (Q4-INTAKE reports it); EFFORT_TEMPLATE_VALUE is the one table
+#: of what a level becomes in the template's variables (None = INTAKE has not said yet, serve then passes the level word itself).  `thinking on` means High, `thinking off` means Off.
+EFFORTS = ("off", "low", "high", "xhigh")
+DEFAULT_EFFORT = "high"                      # the model's own default (the template defaults to high; every one of the owner's BF16 evals ran high; Q4-INTAKE 2026-12-04).  Off and Low stay in the menu.
+EFFORT_WORDS = {"off": "Off", "low": "Low", "high": "High", "xhigh": "X-High"}
+EFFORT_CONFIG_KEY = "effort"
+EFFORT_TEMPLATE_VALUE: dict = {"off": "off", "low": "low", "high": "high", "xhigh": "xhigh"}   # the template writes `Reasoning effort is set to <word>.`; off also means enable_thinking=false (serve/qwen4_dialect.py)
+EFFORT_FROM_THINKING = {"off": "off", "on": "high"}
+
+
+def effort_of(word) -> str | None:
+    """A person's word (case, "x-high", "extra high", thinking on / off, true / false) as one of EFFORTS, None for anything else."""
+    w = str(word if word is not None else "").strip().lower().replace("_", "-").replace(" ", "-")
+    w = {"x-high": "xhigh", "extra-high": "xhigh", "extrahigh": "xhigh", "none": "off", "false": "off", "true": "on", "medium": None}.get(w, w)
+    if w in EFFORTS:
+        return w
+    return EFFORT_FROM_THINKING.get(w)
+#: MTP (the model's own multi-token-prediction layer, the sidecar file): Auto (the engine decides at start), On (forced), Off.  Like Ling's.
+DEFAULT_MTP = True
+MTP_MODES = ("auto", "on", "off")
+DEFAULT_MTP_MODE = "auto"
+MTP_MODE_KEY = "qwen4_mtp_mode"       # the run config's word next to the path: "auto" (also when absent) or "on"; no path = off
+MTP_CONFIG_KEY = "qwen4_mtp"          # the run config's path of the sidecar (serve turns it into the engine's flags; like Ling's `ling32_mtp`)
+DEFAULT_VISION = True                 # pictures are in the default download set (the Vision shard)
+BACKENDS = ("cuda", "hip", "metal")   # NVIDIA, AMD discrete (Windows and Linux HIP) and Apple.  Intel (B70 / Arc) and Strix Halo are the owner's own work, not offered here
+#: How each companion file is handed to the engine: {role: flag}.  PROVISIONAL, one table (CORE-API.md decides): the model is the engine's `--native` file like the other .strata families, the
+#: PLE table is `--ple-gguf` (the flag the Flash-Next engine already has), the sidecar `--mtp`, the picture shard `--vision`, the loop file `--loop`.
+ENGINE_FILE_FLAGS = {"model": "--native", "ple": "--ple-gguf", "mtp": "--mtp", "vision": "--vision", "loop": "--loop"}
+#: the engine's switch for the number of Loop steps, next to the file (PROVISIONAL like the table above)
+ENGINE_LOOP_STEPS_FLAG = "--loop-steps"
+ENGINE_FLAGS_VERIFIED = False         # flips to True when the flags above are the ones CORE-API.md names
+LICENSE_NOTE = "Qwen's base model terms (the model card of Qwen/Qwen4-35B-A3B, Hugging Face revision 849378c8db0d4537b7c6731738147378729d8920)"
+HF_REVISION = "849378c8db0d4537b7c6731738147378729d8920"
+
+#: file name -> (bytes, sha256)
+FILES = {
+    "Qwen4-35B-A3B-Compact.strata": (11_489_329_152, "57bd0ebba1813cbbc0677803fe63ea35a09bb6131273da765a8a2dde979a4829"),
+    "Qwen4-35B-A3B-Balanced.strata": (22_636_199_936, "8f2ee55fe78b42653909e2d21caa8a120e7e9cf055b4af30506b2beca1340be7"),
+    "Qwen4-35B-A3B-Ultra.strata": (28_078_309_376, "63c6473c4e561457590e9b209ad6b0366011a60fdec12f6d74781e2bb2205438"),
+    "Qwen4-35B-A3B-MTP.strata": (375_226_368, "a88c15d27b271bb379ff03755c49bea761d5c17ec55ddb0b3ef36e1a3eebcbc2"),
+    "Qwen4-35B-A3B-Vision.strata": (893_190_144, "950cf1924f70cc7022d77a8608e2530441c877c4668095571392ded39f2005b0"),
+    "Qwen4-35B-A3B-Loop.safetensors": (147_355_424, "072faae7c344eaa807fa19c0e6c2a1d87bec7503452f5403be75d05e2210b7f2"),
+    "Qwen4-35B-A3B-PLE-Q8_0.gguf": (21_760_423_792, "d40e5a44c5859d1a9c215c219feb1108d212898f8f3b74565703e3147d7bbf56"),
+    "Qwen4-35B-A3B-PLE-Q4.gguf": (11_520_226_288, "2d98fe1c307fa80497dfc5e10ac47afddee0154a210f420431fe51831cda2c60"),
+}
+BUILD_ABOUT = {
+    "UD-Q4_K_XL": "Unsloth's UD-Q4_K_XL GGUF of the model (community-supported); prepared for the engine at install",
+    "Compact": "the smallest build: for a 12 to 16 GB graphics card, or a Mac or PC with limited memory",
+    "Balanced": "the middle build: for a 24 GB graphics card",
+    "Ultra": "the best quality: for a card of 32 GB or more",
+}
+
+# ---- the fourth build: Unsloth's UD-Q4_K_XL GGUF (owner, 2026-12-04), run by the SAME strata-q4-lite engine through community PR #7774's path ----
+#: ALL VALUES HERE ARE PROVISIONAL until lane Q4-GGUF sends the exact repo, revision, sizes and sha256 (a size or sha of None = not pinned yet: any size is taken, nothing is verified by hash).
+#: ONE table.  The files: the model in two shards (shard 2 holds the PLE table, per_layer_token_embd 11.5 GB IQ4_NL, which the engine reads with --ple-gguf), the MTP sidecar
+#: MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf (setup builds the engine's rt file from it with tools/mtp_qwen4_rt.py) and mmproj-BF16.gguf for pictures.  Install runs tools/qwen4_split_gguf.py (it writes a
+#: 40-block trunk view, trunk40.gguf) and then iq_pack.  Engine argv: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4.
+GGUF_BUILDS = ("UD-Q4_K_XL",)
+GGUF_BUILD = "UD-Q4_K_XL"
+GGUF_TITLE = "UD-Q4_K_XL (Unsloth GGUF)"
+ALL_BUILDS = BUILDS + GGUF_BUILDS
+GGUF_REPO = "unsloth/Qwen4-35B-A3B-GGUF"                   # PROVISIONAL
+GGUF_REVISION = None                                         # PROVISIONAL: pinned when Q4-GGUF reports
+GGUF_FILES = {                                               # role -> (file name, bytes or None, sha256 or None); names PROVISIONAL
+    "shard1": ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", None, None),
+    "shard2": ("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", None, None),     # holds the PLE table
+    "mtp": ("MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", None, None),
+    "mmproj": ("mmproj-BF16.gguf", None, None),
+}
+GGUF_TRUNK_VIEW = "trunk40.gguf"                             # written by tools/qwen4_split_gguf.py beside the shards
+GGUF_MTP_RT = "mtp-rt"                                       # written by tools/mtp_qwen4_rt.py
+GGUF_SPLIT_TOOL = "tools/qwen4_split_gguf.py"
+GGUF_MTP_TOOL = "tools/mtp_qwen4_rt.py"
+GGUF_SPEC_ARGS = ["--spec", "4"]                             # PROVISIONAL: with --mtp <rt>
+GGUF_ABOUT = "Unsloth's UD-Q4_K_XL GGUF of the model, community-supported (the same engine reads it); setup prepares it for the engine, which takes a few minutes"
+
+
+def is_gguf_build(build) -> bool:
+    return build in GGUF_BUILDS
+
+
+def gguf_files_of(vision: bool = DEFAULT_VISION, mtp: bool = DEFAULT_MTP) -> list[str]:
+    """The file names of the GGUF build, in download order: shard 1, shard 2 (the PLE table), then the picture reader and the MTP sidecar when wanted."""
+    order = ["shard1", "shard2"] + (["mmproj"] if vision else []) + (["mtp"] if mtp else [])
+    return [GGUF_FILES[r][0] for r in order]
+
+
+def gguf_engine_args(trunk, ple_shard, *, mtp_rt=None, vision=None, loop=None, ctx=None) -> list[str]:
+    """The engine's arguments of the GGUF build: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4 when the sidecar is on."""
+    out = ["--native", str(trunk), "--native-dense-gguf", str(trunk), "--ple-gguf", str(ple_shard)]
+    if loop:
+        out += [ENGINE_FILE_FLAGS["loop"], str(loop), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS)]
+    if vision:
+        out += [ENGINE_FILE_FLAGS["vision"], str(vision)]
+    if mtp_rt:
+        out += [ENGINE_FILE_FLAGS["mtp"], str(mtp_rt)] + GGUF_SPEC_ARGS
+    if ctx:
+        out += ["--ctx", str(int(ctx))]
+    return out
+
+#: every file the family knows (any build, the PLE tables, the sidecar, the Vision shard, the Loop file)
+ALL_FILES = tuple(FILES)
+
+
+def build_file(build: str = DEFAULT_BUILD) -> str:
+    try:
+        return MODEL_FILES[build]
+    except KeyError:
+        raise KeyError(build) from None
+
+
+def ple_file(ple: str = DEFAULT_PLE) -> str:
+    try:
+        return PLE_FILES[ple]
+    except KeyError:
+        raise KeyError(ple) from None
+
+
+def files_of(build: str | None = None, vision: bool = DEFAULT_VISION, mtp: bool = DEFAULT_MTP, ple: str | None = None, loop: bool = DEFAULT_LOOP) -> list[str]:
+    """The files one choice needs, in download order: the model, the PLE table, then the Vision shard, the MTP sidecar and the Loop file when wanted (Loop only when on).  `build` None is the default build."""
+    build = build or DEFAULT_BUILD
+    ple = ple or DEFAULT_PLE
+    return [build_file(build), ple_file(ple)] + ([VISION_FILE] if vision else []) + ([MTP_FILE] if mtp else []) + ([LOOP_FILE] if loop else [])
+
+
+def size_of(name: str) -> int | None:
+    got = FILES.get(name)
+    return got[0] if got else None
+
+
+def sha256_of(name: str) -> str | None:
+    got = FILES.get(name)
+    return got[1] if got else None
+
+
+def total_bytes(names) -> int:
+    return sum(FILES[n][0] for n in names)
+
+
+def model_key(build: str = DEFAULT_BUILD) -> str:
+    """"Compact" -> the lower-case model id in a config's model_name: qwen4-35b-a3b-compact."""
+    if build not in ALL_BUILDS:
+        raise KeyError(build)
+    return TAG + build.lower()
+
+
+def build_of_model_name(model_name: str | None) -> str | None:
+    """"qwen4-35b-a3b-ultra" -> "Ultra", None for any other model (the bare family id names the default build)."""
+    low = str(model_name or "").lower()
+    if low == FAMILY:
+        return DEFAULT_BUILD
+    for b in ALL_BUILDS:
+        if low == TAG + b.lower():
+            return b
+    return None
+
+
+def build_of_file(path) -> str | None:
+    """"Qwen4-35B-A3B-Balanced.strata" -> "Balanced", None for anything else."""
+    name = str(path or "").replace("\\", "/").rsplit("/", 1)[-1]
+    for b, f in MODEL_FILES.items():
+        if name == f:
+            return b
+    return None
+
+
+def is_qwen4_model_path(path) -> bool:
+    """True when a path names a Qwen4-35B-A3B file of the family (a build, the sidecar, the Vision shard, a PLE table or the Loop file)."""
+    name = str(path or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return name.startswith(FILE_PREFIX.lower()) and name.endswith((".strata", ".gguf", ".safetensors"))
+
+
+def engine_args(model: str | os.PathLike, *, ple: str | os.PathLike | None = None, mtp: str | os.PathLike | None = None, vision: str | os.PathLike | None = None,
+                loop: str | os.PathLike | None = None, ctx: int | None = None) -> list[str]:
+    """The engine's arguments for the files chosen: the ONE place that names the flags (ENGINE_FILE_FLAGS).  The MTP sidecar is NOT put here by the launcher: like Ling's, it is kept in
+    the run config's `qwen4_mtp` and turned into the engine's flags at the start (so Auto / On / Off can decide), see mtp_engine_args."""
+    flags = ENGINE_FILE_FLAGS
+    out = [flags["model"], str(model)]
+    if ple:
+        out += [flags["ple"], str(ple)]
+    if loop:
+        out += [flags["loop"], str(loop), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS)]
+    if vision:
+        out += [flags["vision"], str(vision)]
+    if mtp:
+        out += [flags["mtp"], str(mtp)]
+    if ctx:
+        out += ["--ctx", str(int(ctx))]
+    return out
+
+
+def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto") -> list[str]:
+    """The sidecar's flags for a start: nothing for off or no file; `--mtp FILE` for auto and on (the engine's own rule decides in auto, as for the other speculative sidecars).  PROVISIONAL (see ENGINE_FILE_FLAGS)."""
+    if not mtp or str(mode or "auto").lower() == "off":
+        return []
+    return [ENGINE_FILE_FLAGS["mtp"], str(mtp)]
+
+
+# ---- download sources (the shipped list is the private Hugging Face repo until `released` is true) ----
+
+SOURCES_FILE = Path(__file__).resolve().parents[1] / "data" / "qwen4-sources.json"
+SOURCE_ENV = "STRATA_QWEN4_SOURCE"
+SHOW_ENV = "STRATA_QWEN4_SHOW"
+HF_REPO = "strata-engine/Qwen4-35B-A3B-Strata"
+
+
+def sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | None = None) -> list[dict]:
+    """The download sources in the order they are tried: the config's "qwen4_source", the environment's STRATA_QWEN4_SOURCE (a base URL), then the shipped list, which counts only when
+    `released` is true.  Each is {"kind": "http", "base": url, "files": {name: [urls]}?}.  A file nobody lists falls back to base + "/" + name.  Never raises on a bad file."""
+    env = os.environ if env is None else env
+    out: list[dict] = []
+    out += _normalise((cfg or {}).get("qwen4_source"))
+    if env.get(SOURCE_ENV):
+        out += _normalise(env[SOURCE_ENV])
+    try:
+        data = json.loads((shipped or SOURCES_FILE).read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("released") is True:        # THE release switch: the shipped sources count only when this one word is true
+            out += _normalise(data.get("sources"))
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def released(shipped: Path | None = None) -> bool:
+    """Is Qwen4-35B-A3B released: the one switch in data/qwen4-sources.json (`"released": true`).  Released: the model is in every model list and its shipped sources are used.  Not released:
+    it is listed only when a source is configured by hand, its files are on the disk, or STRATA_QWEN4_SHOW=1 (the tests and the owner)."""
+    try:
+        data = json.loads((shipped or SOURCES_FILE).read_text(encoding="utf-8"))
+        return isinstance(data, dict) and data.get("released") is True
+    except (OSError, ValueError):
+        return False
+
+
+def shown(env: dict | None = None) -> bool:
+    """STRATA_QWEN4_SHOW=1: list the family without a source or a file."""
+    return (os.environ if env is None else env).get(SHOW_ENV) == "1"
+
+
+def _normalise(item) -> list[dict]:
+    if isinstance(item, str):
+        return [{"kind": "http", "base": item.rstrip("/"), "files": {}}] if item.startswith(("http://", "https://")) else []
+    if isinstance(item, dict):
+        base = str(item.get("base") or "").rstrip("/")
+        files = item.get("files") if isinstance(item.get("files"), dict) else {}
+        if base.startswith(("http://", "https://")) or files:
+            return [{"kind": "http", "base": base, "files": files}]
+        return []
+    if isinstance(item, list):
+        return [x for sub in item for x in _normalise(sub)]
+    return []
+
+
+def urls_for(name: str, source: dict) -> list[str]:
+    """The URL of one file at one source (one entry: the biggest file, 28 GB, is below Hugging Face's per-file limit, so nothing is split)."""
+    listed = (source.get("files") or {}).get(name)
+    if listed:
+        return [listed] if isinstance(listed, str) else list(listed)
+    base = source.get("base") or ""
+    return [f"{base}/{name}"] if base else []
+
+
+def offered(folder: str | os.PathLike | None = None, env: dict | None = None, cfg: dict | None = None) -> bool:
+    """Is the family in the menus: released, a source set by hand, STRATA_QWEN4_SHOW=1, or at least one model file already in `folder`."""
+    if released() or sources(env, cfg) or shown(env):
+        return True
+    return bool(folder is not None and any(n in local_files(folder) for n in MODEL_FILES.values()))
+
+
+def find_file(name: str, model: str | os.PathLike | None, extra_dirs=()) -> Path | None:
+    """A file of the family next to the model (or in one of `extra_dirs`), taken only at its pinned size."""
+    dirs = ([Path(model).parent] if model else []) + [Path(d) for d in extra_dirs]
+    pin = size_of(name)
+    for d in dirs:
+        p = d / name
+        try:
+            if p.is_file() and (pin is None or p.stat().st_size == pin):
+                return p
+        except OSError:
+            continue
+    return None
+
+
+def find_mtp(model: str | os.PathLike | None, extra_dirs=()) -> Path | None:
+    return find_file(MTP_FILE, model, extra_dirs)
+
+
+def find_vision(model: str | os.PathLike | None, extra_dirs=()) -> Path | None:
+    return find_file(VISION_FILE, model, extra_dirs)
+
+
+def local_files(folder: str | os.PathLike) -> dict[str, Path]:
+    """The family's files that are already in `folder` (by name; a size that is not the pinned one is left out): the family is offered for these even with no source."""
+    found: dict[str, Path] = {}
+    base = Path(folder)
+    for name, (size, _sha) in FILES.items():
+        p = base / name
+        try:
+            if p.is_file() and p.stat().st_size == size:
+                found[name] = p
+        except OSError:
+            continue
+    return found

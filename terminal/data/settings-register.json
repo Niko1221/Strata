@@ -70444,6 +70444,228 @@
    "where": {
     "terminal/strata_control/ling32_family.py": "\"metal\": [\"--spec\", \"mtp\", \"--spec-adaptive\"]"
    }
+  },
+  {
+   "name": "--effort off|low|high|xhigh",
+   "kind": "launcher-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "default",
+   "default": "high",
+   "note": "how hard Qwen4-35B-A3B thinks before it answers (reasoning_content): high is the model's own default; low and xhigh think less and more, off answers at once. Goes to the run config key `effort` and, through qwen4_family.EFFORT_TEMPLATE_VALUE, to the config's reasoning_effort (the level of requests that name none; a request's own level wins). Not an engine flag",
+   "where": {
+    "terminal/strata_cli/launch/cmd.py": "\"--effort\"",
+    "terminal/serve/qwen4_kind.py": "def effort_default"
+   }
+  },
+  {
+   "name": "--thinking on|off",
+   "kind": "launcher-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "default",
+   "default": "high (on)",
+   "note": "for Qwen4-35B-A3B the older on / off word for --effort: on is high, off is off (strata_control/qwen4_family.py effort_of)",
+   "where": {
+    "terminal/strata_cli/launch/cmd.py": "\"--thinking\"",
+    "terminal/strata_control/qwen4_family.py": "EFFORT_FROM_THINKING"
+   }
+  },
+  {
+   "name": "--loop on|off",
+   "kind": "launcher-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "opt-in",
+   "default": "off",
+   "note": "Qwen4-35B-A3B Loop adapter (2 steps): thinks each word twice. Slower, a bit more accurate. It has no effect while Effort is Off (the Loop file is strata_dual_coda_loop_v1 with bypass_effort_off). Strata's own builds only. On downloads the Loop file (Qwen4-35B-A3B-Loop.safetensors, 147 MB) and counts it in the memory plan; off leaves it out of the download and the plan",
+   "where": {
+    "terminal/strata_cli/launch/cmd.py": "It has no effect while --effort is off",
+    "terminal/strata_control/qwen4_family.py": "LOOP_HELP"
+   }
+  },
+  {
+   "name": "--ple q4|q8",
+   "kind": "launcher-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "default",
+   "default": "q4, q8 when the RAM holds it",
+   "note": "the PLE n-gram table of Qwen4-35B-A3B: Q4 (Qwen4-35B-A3B-PLE-Q4.gguf, 11.5 GB) or Q8_0 (21.8 GB, more exact). Nothing said: the fit rule of strata_control/qwen4_fit.py (Q8_0 only when the RAM also holds it)",
+   "where": {
+    "terminal/strata_cli/launch/cmd.py": "\"--ple\"",
+    "terminal/strata_control/qwen4_family.py": "DEFAULT_PLE = \"Q4\""
+   }
+  },
+  {
+   "name": "--model Compact|Balanced|Ultra|UD-Q4_K_XL",
+   "kind": "launcher-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "default",
+   "default": "by video memory",
+   "note": "the build of Qwen4-35B-A3B: Compact for a 12 to 16 GB card, Balanced for 24 GB, Ultra for 32 GB or more (qwen4_fit.VRAM_BUILDS, one table; a Mac or Spark pool takes the biggest that fits); the fourth build UD-Q4_K_XL is Unsloth's GGUF (community-supported, the same engine, shard 2 holds the PLE table so --ple is not used), listed next to the three and never recommended by the rule",
+   "where": {
+    "terminal/strata_control/qwen4_family.py": "GGUF_BUILDS",
+    "terminal/strata_control/qwen4_fit.py": "VRAM_BUILDS"
+   }
+  },
+  {
+   "name": "--mtp auto/on/off",
+   "kind": "launcher-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "default",
+   "default": "auto",
+   "note": "the MTP sidecar of Qwen4-35B-A3B (Qwen4-35B-A3B-MTP.strata, 375 MB, in the default download set): the model's own multi-token-prediction layer drafts several tokens per step and the model checks them in one pass, so the answers are the same. auto (the default) lets the engine decide at start, on forces it, off leaves it out",
+   "where": {
+    "terminal/strata_cli/launch/cmd.py": "its MTP sidecar",
+    "terminal/strata_control/qwen4_family.py": "DEFAULT_MTP = True"
+   }
+  },
+  {
+   "name": "--vision on/off/gpu/cpu",
+   "kind": "launcher-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "default",
+   "default": "on",
+   "note": "pictures for Qwen4-35B-A3B: on by default (the Vision shard Qwen4-35B-A3B-Vision.strata, 893 MB, is in the download set); off leaves the shard out. Only on an engine that says images=1 (serve starts without the reader and says so otherwise)",
+   "where": {
+    "terminal/strata_cli/launch/cmd.py": "\"--vision\"",
+    "terminal/strata_cli/launch/runner.py": "qwen4-35b-a3b"
+   }
+  },
+  {
+   "name": "--vision FILE",
+   "kind": "engine-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "default",
+   "default": "on",
+   "note": "the Vision shard of Qwen4-35B-A3B the engine reads pictures with (flag name in qwen4_family.ENGINE_FILE_FLAGS, provisional until Q4-CORE's CORE-API.md); serve takes it out when the engine does not say images=1",
+   "where": {
+    "terminal/strata_control/qwen4_family.py": "ENGINE_FILE_FLAGS",
+    "terminal/serve/qwen4_kind.py": "NO_IMAGES_NOTE"
+   }
+  },
+  {
+   "name": "--native FILE --ple-gguf FILE (engine)",
+   "kind": "engine-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "default",
+   "default": "written by setup",
+   "note": "how the engine is handed the Qwen4-35B-A3B model (.strata) and its PLE table (.gguf): one table, qwen4_family.ENGINE_FILE_FLAGS, provisional until Q4-CORE's CORE-API.md",
+   "where": {
+    "terminal/strata_control/qwen4_family.py": "ENGINE_FILE_FLAGS",
+    "terminal/strata_cli/launch/adopt.py": "qwen4_family.engine_args"
+   }
+  },
+  {
+   "name": "--loop FILE --loop-steps 2 (engine)",
+   "kind": "engine-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "opt-in",
+   "default": "off",
+   "note": "the Loop file and its step count, made from the run config key `qwen4_loop` at the start (only when Loop is on); provisional until CORE-API.md",
+   "where": {
+    "terminal/strata_control/qwen4_family.py": "ENGINE_LOOP_STEPS_FLAG",
+    "terminal/serve/qwen4_kind.py": "ENGINE_LOOP_STEPS_FLAG"
+   }
+  },
+  {
+   "name": "STRATA_QWEN4_SOURCE",
+   "kind": "env",
+   "family": "qwen4-35b-a3b",
+   "status": "opt-in",
+   "default": "",
+   "note": "a base URL that holds the Qwen4-35B-A3B files (the model is not published; the shipped list is the private Hugging Face repo and counts only when `released` is true in data/qwen4-sources.json)",
+   "where": {
+    "terminal/strata_control/qwen4_family.py": "SOURCE_ENV = \"STRATA_QWEN4_SOURCE\""
+   }
+  },
+  {
+   "name": "STRATA_QWEN4_SHOW",
+   "kind": "env",
+   "family": "qwen4-35b-a3b",
+   "status": "research",
+   "default": "",
+   "note": "1 lists Qwen4-35B-A3B in the model list without a source or a file (the tests and the owner use it); the release itself is the one word released in data/qwen4-sources.json",
+   "where": {
+    "terminal/strata_control/qwen4_family.py": "SHOW_ENV = \"STRATA_QWEN4_SHOW\""
+   }
+  },
+  {
+   "name": "qwen4_mtp (run config key)",
+   "kind": "launcher-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "default",
+   "default": "the sidecar's path when MTP is auto or on",
+   "note": "the sidecar's path in the run config; serve makes the engine's MTP flags from it at the start (qwen4_family.mtp_engine_args). Not kept in the arguments, because Control reads `--mtp <folder>` as Flash-Next's draft layer",
+   "where": {
+    "terminal/strata_control/qwen4_family.py": "MTP_CONFIG_KEY = \"qwen4_mtp\"",
+    "terminal/serve/qwen4_kind.py": "def extra_args"
+   }
+  },
+  {
+   "name": "qwen4_mtp_mode (run config key)",
+   "kind": "launcher-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "default",
+   "default": "auto",
+   "note": "the word next to the sidecar's path: auto (also when absent) or on (forced); no path = off",
+   "where": {
+    "terminal/strata_control/qwen4_family.py": "MTP_MODE_KEY = \"qwen4_mtp_mode\""
+   }
+  },
+  {
+   "name": "qwen4_loop (run config key)",
+   "kind": "launcher-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "opt-in",
+   "default": "absent (Loop off)",
+   "note": "the Loop file's path in the run config, present only when Loop is on; serve makes `--loop FILE --loop-steps 2` from it at the start",
+   "where": {
+    "terminal/strata_control/qwen4_family.py": "LOOP_CONFIG_KEY = \"qwen4_loop\"",
+    "terminal/serve/qwen4_kind.py": "qwen4_family.LOOP_CONFIG_KEY"
+   }
+  },
+  {
+   "name": "effort (run config key)",
+   "kind": "launcher-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "default",
+   "default": "high",
+   "note": "the thinking effort of Qwen4-35B-A3B (off | low | high | xhigh) the launcher writes next to the plain `thinking` switch; serve turns it into the config's reasoning_effort",
+   "where": {
+    "terminal/strata_control/qwen4_family.py": "EFFORT_CONFIG_KEY = \"effort\"",
+    "terminal/serve/qwen4_kind.py": "EFFORT_CONFIG_KEY"
+   }
+  },
+  {
+   "name": "--effort off|low|high|xhigh (setup)",
+   "kind": "setup-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "default",
+   "default": "high",
+   "note": "setup's thinking effort of Qwen4-35B-A3B: written to the run config key `effort` (and the plain `thinking` switch beside it); the launcher's --effort is the same setting",
+   "where": {
+    "terminal/setup.py": "ap.add_argument(\"--effort\""
+   }
+  },
+  {
+   "name": "--loop on|off (setup)",
+   "kind": "setup-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "opt-in",
+   "default": "off",
+   "note": "setup's Loop choice for Qwen4-35B-A3B: on fetches Qwen4-35B-A3B-Loop.safetensors (147 MB) and writes the run config key `qwen4_loop` and the engine's loop flags; off (the default) fetches and writes nothing",
+   "where": {
+    "terminal/setup.py": "ap.add_argument(\"--loop\""
+   }
+  },
+  {
+   "name": "--ple q4|q8 (setup)",
+   "kind": "setup-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "default",
+   "default": "q4, q8 when the RAM holds it",
+   "note": "setup's PLE table choice for Qwen4-35B-A3B (the same setting as the launcher's --ple)",
+   "where": {
+    "terminal/setup.py": "ap.add_argument(\"--ple\""
+   }
   }
  ]
 }

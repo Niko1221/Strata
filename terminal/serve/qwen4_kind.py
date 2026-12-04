@@ -1,0 +1,138 @@
+"""Qwen Qwen4-35B-A3B in serve: the shape engine `strata-q4-lite` is a compile of the Strata engine program, so its start, its protocol and its chat template go the Flash-Next way
+(server.py's own path).  What is the family's own, and lives here:
+
+* the sidecar keys of the run config become engine flags at the start, NOT kept in "args" (Control reads `--mtp <folder>` as Flash-Next's draft layer, and the Loop file is optional):
+  `qwen4_mtp` (+ `qwen4_mtp_mode` auto | on) and `qwen4_loop` (the Loop file's path, present only when Loop is on) -> qwen4_family.engine_args / mtp_engine_args;
+* pictures: `--vision FILE` stays in the arguments only when the engine says it reads them (`--info FILE --kv`: images=1); an engine that does not starts without, with one log line;
+* the thinking effort (off | low | high | xhigh, the run config's `effort`, `strata launch --effort`) becomes the config's `reasoning_effort` for requests that name none.  A request's
+  own level wins; what each level is in the template's words is qwen4_family.EFFORT_TEMPLATE_VALUE (Q4-INTAKE's answer).
+
+The engine's flags are PROVISIONAL until Q4-CORE's CORE-API.md: they are read from qwen4_family.ENGINE_FILE_FLAGS, one table.  Nothing here changes a config of any other model.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+ARCH = "qwen4exp_q4_lite"
+REFERENCE = "component:strata-q4-lite"
+#: run config keys this module turns into flags: removed from the config the generic start sees
+CONFIG_KEYS = ("qwen4_mtp", "qwen4_mtp_mode", "qwen4_loop")
+SPLIT_MARK = "_qwen4_split"           # set on the copy the generic path gets, so it is not unpacked twice
+_PROBES: dict = {}
+
+NO_IMAGES_NOTE = ("Qwen4-35B-A3B: this engine does not read images yet (no images=1 in its --info --kv line), so it starts without the picture reader; "
+                  "update Strata to get pictures")
+NO_MTP_NOTE = "Qwen4-35B-A3B: this engine does not take the MTP sidecar (mtp=0 in its --info --kv line), so it starts without it"
+
+
+def is_qwen4(cfg) -> bool:
+    """The run config is Qwen4-35B-A3B's: its arch, or its engine reference."""
+    if not isinstance(cfg, dict):
+        return False
+    exe = str(cfg.get("exe") or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return cfg.get("arch") == ARCH or cfg.get("exe") == REFERENCE or exe.startswith("strata-q4-lite")
+
+
+def parse_info(text: str) -> dict:
+    """The key=value facts of an engine's `--info FILE --kv` line; {} when there is none."""
+    for line in str(text or "").splitlines():
+        if line.startswith("arch="):
+            return dict(p.split("=", 1) for p in line.split() if "=" in p)
+    return {}
+
+
+def _model_of(args: list) -> str | None:
+    from strata_control import qwen4_family
+    flag = qwen4_family.ENGINE_FILE_FLAGS["model"]
+    return next((str(args[i + 1]) for i, a in enumerate(args) if a in (flag, "--native", "--model") and i + 1 < len(args)), None)
+
+
+def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float = 30.0) -> dict | None:
+    """What the engine says it can do: `exe --info <model file> --kv` (reads the file's header, no card, no load).  None when it cannot be asked: an older program, a failure.  Asked once
+    per program file and model."""
+    import subprocess
+    model = _model_of(args)
+    if not exe or not model or not Path(str(exe)).is_file():
+        return None
+    try:
+        st = Path(str(exe)).stat()
+        key = (str(exe), st.st_mtime_ns, st.st_size, str(model))
+    except OSError:
+        return None
+    if key in _PROBES:
+        return _PROBES[key]
+    from strata_control.childenv import quiet_crash_env
+    env = quiet_crash_env(dict(os.environ))
+    dirs = [d for d in ((cfg or {}).get("lib_dirs") or []) if Path(d).is_dir()]
+    if dirs:
+        var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
+        env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+    try:
+        done = subprocess.run([str(exe), "--info", str(model), "--kv"], capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=str(Path(str(exe)).parent))
+        info = parse_info(done.stdout) if done.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        info = None
+    _PROBES[key] = info or None
+    return _PROBES[key]
+
+
+def _without(args: list, flags: tuple) -> list:
+    out, i = [], 0
+    while i < len(args):
+        if args[i] in flags:
+            i += 2 if i + 1 < len(args) and not str(args[i + 1]).startswith("--") else 1
+            continue
+        out.append(args[i])
+        i += 1
+    return out
+
+
+def split_config(cfg: dict) -> dict:
+    """The config the generic (Flash-Next) engine_args sees: without this module's keys, marked so it is not unpacked again."""
+    inner = {k: v for k, v in cfg.items() if k not in CONFIG_KEYS}
+    inner[SPLIT_MARK] = True
+    return inner
+
+
+def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: bool = True) -> list:
+    """The flags to add to the generic start's arguments, and the arguments `base_args` without a picture reader the engine cannot use: returns the full list.  The sidecar (Auto and On
+    pass it; Off or no key: nothing) and the Loop file (only when its key is there) go in as qwen4_family says; pictures stay only on an engine that reads them."""
+    from strata_control import qwen4_family
+    args = list(base_args)
+    info = probe(exe, args, cfg) if exe and ("--vision" in args or cfg.get(qwen4_family.MTP_CONFIG_KEY)) else None
+    if "--vision" in args and (info or {}).get("images") != "1":
+        args = _without(args, ("--vision", "--vision-device", "--vision-max-pixels"))
+        if announce:
+            print(f"[strata] {NO_IMAGES_NOTE}", flush=True)
+    mtp = cfg.get(qwen4_family.MTP_CONFIG_KEY)
+    if mtp and str(cfg.get(qwen4_family.MTP_MODE_KEY) or "auto").lower() != "off":
+        if info is not None and str(info.get("mtp", "1")) == "0":
+            if announce:
+                print(f"[strata] {NO_MTP_NOTE}", flush=True)
+        else:
+            args += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto")
+    loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
+    flag = qwen4_family.ENGINE_FILE_FLAGS["loop"]
+    if loop and flag not in args and Path(str(loop)).is_file():          # (setup also writes the flags into the arguments: then they are there already, once)
+        args += [flag, str(loop), qwen4_family.ENGINE_LOOP_STEPS_FLAG, str(qwen4_family.LOOP_STEPS)]
+        if announce:
+            print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_WORDS}", flush=True)
+    return args
+
+
+def effort_default(cfg: dict) -> str | None:
+    """The thinking level of requests that name none, as the config's `reasoning_effort` words: the config's own `reasoning_effort` when it has one (it wins), else the `effort` key through
+    qwen4_family.EFFORT_TEMPLATE_VALUE (None there = the level word itself; off is "none"), else the plain `thinking` switch (on = high, off = none).  None when nothing is set."""
+    from strata_control import qwen4_family
+    if cfg.get("reasoning_effort") not in (None, ""):
+        return None
+    level = qwen4_family.effort_of(cfg.get(qwen4_family.EFFORT_CONFIG_KEY)) or qwen4_family.effort_of(cfg.get("thinking"))
+    if level is None:
+        return None
+    if level == "off":
+        return "none"                                          # the config's reasoning_effort words (http_api.clean_shared_defaults) say none; qwen4_dialect.EFFORT turns it into enable_thinking=False
+    mapped = qwen4_family.EFFORT_TEMPLATE_VALUE.get(level)
+    return str(mapped) if mapped else level
