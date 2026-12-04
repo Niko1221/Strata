@@ -519,7 +519,8 @@ test('the K/V format: one table in the Python, the server and the screens; only 
   // the screens: a select with only the offered formats, next to the draft layer; Auto says what it comes to here
   const models = src('src/components/NativeModels.tsx');
   assert.match(models, /q4Kv = isQ4Selected \? qwen4KvPick\(selectedSize\?\.model, q4\?\.backend, kv, q4\?\.kv_choices\) : kv/);
-  assert.match(models, /kv: q4Kv, low_ram/);
+  assert.match(models, /\.\.\.\(q4Own \? \{ kv: q4Kv \} : \{\}\)/, 'a Qwen4 build sends its own format; the plain `kv,` stays for the Qwen3.8 page (kv-choice-family.test.mjs)');
+  assert.equal(models.split('ariaLabel={tr("Native KV format")}').length, 2, 'the Qwen3.8 select is the only one named Native KV format');
   assert.match(models, /options=\{kvList\.map\(v => \(\{ value: v, label: QWEN4_KV_LABELS\[v\] \?\? v \}\)\)\}/);
   assert.match(models, /q4\.mtp_default === false \? "Auto keeps the draft layer off on this card: it is under 6 GB or it measured slower here\." : "Auto turns the draft layer on for graphics cards of 6 GB or more\."/);
   assert.match(src('src/lib/native.ts'), /kv_choices\?:string\[\];kv_default\?:string;mtp_default\?:boolean;mtp_available\?:boolean;/);

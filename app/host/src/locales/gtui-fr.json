@@ -132,5 +132,6 @@
  "q429": "fp16 : la référence, la plus gourmande en mémoire.",
  "q430": "fp8 : comme int8, nouveau, d’abord pour NVIDIA.",
  "q431": "Auto active la couche de brouillon sur les cartes graphiques de 6 Go ou plus.",
- "q432": "Auto laisse la couche de brouillon désactivée sur cette carte : elle a moins de 6 Go ou y était plus lente."
+ "q432": "Auto laisse la couche de brouillon désactivée sur cette carte : elle a moins de 6 Go ou y était plus lente.",
+ "q433": "Auto active la couche de brouillon sur les cartes graphiques de 6 Go ou plus. Activé la force, Désactivé ne la charge jamais. Le fichier fait 0,4 Go."
 }
