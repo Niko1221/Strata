@@ -11439,8 +11439,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "4058aa782b",
-   "last_date": "2026-11-17",
+   "last_commit": "cc169b5ea6",
+   "last_date": "2026-12-04",
    "status": "research",
    "owner": "prefill",
    "note": "[auto] not documented for users; code default not readable from the call",
@@ -11469,11 +11469,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "cc169b5ea6",
+   "first_date": "2026-12-04",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "cc169b5ea6",
+   "last_date": "2026-12-04",
    "status": "opt-in",
    "owner": "q4lite",
    "note": "The automatic value tiling of the tensor-core GDN scan takes four tiles a head (4 x HV blocks of 2 warps) on a card with 4 x HV SMs or more (128 for the 32 value heads of the q4_lite shape). Off by default: on an RTX 5090 it was no faster than two tiles (scan 19.9 ms against 18.8 ms at 4,096 tokens). STRATA_GDN_TC_TILES=4 asks for four tiles directly. Same bits as one or two tiles' scan.",
@@ -11693,19 +11693,19 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3100,
+     "line": 3108,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3191,
+     "line": 3199,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3225,
+     "line": 3233,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -11857,13 +11857,13 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3161,
+     "line": 3169,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3187,
+     "line": 3195,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -20718,7 +20718,7 @@
    ],
    "first_commit": "b569fd723b",
    "first_date": "2026-12-04",
-   "since": null,
+   "since": "v0.2.26",
    "last_commit": "b569fd723b",
    "last_date": "2026-12-04",
    "status": "opt-in",
@@ -30687,7 +30687,7 @@
    ],
    "first_commit": "87a7e7ec7d",
    "first_date": "2026-12-04",
-   "since": null,
+   "since": "v0.2.26",
    "last_commit": "87a7e7ec7d",
    "last_date": "2026-12-04",
    "status": "rollback",
@@ -47126,7 +47126,7 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3702,
+     "line": 3715,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -47328,19 +47328,19 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3454,
+     "line": 3462,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3470,
+     "line": 3478,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3488,
+     "line": 3496,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -47481,7 +47481,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2827,
+     "line": 2829,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47517,7 +47517,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3453,
+     "line": 3461,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47552,7 +47552,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3469,
+     "line": 3477,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -47592,19 +47592,19 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2975,
+     "line": 2977,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3018,
+     "line": 3020,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3094,
+     "line": 3102,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47666,7 +47666,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3030,
+     "line": 3027,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47680,14 +47680,14 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "cc169b5ea6",
+   "first_date": "2026-12-04",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "b1808a0f48",
+   "last_date": "2026-12-04",
    "status": "rollback",
    "owner": "q4lite",
-   "note": "In a q4_lite CUDA build (Qwen4-35B-A3B on the `strata` GGUF engine) the prompt experts of UD-Q4_K_XL (a Q4_K / Q5_K gate/up with a Q5_K / Q6_K down) and of UD-Q6_K_XL / UD-Q6_K / UD-Q5_K_XL (Q6_K gate/up with a Q6_K down) run on the fused tensor-core kernels of moe_fused_iq.cu instead of the int8 dp4a kernels: on by default on compute capability 12.0 (RTX 5090 / RTX PRO 6000 / RTX 5070), 8.9 (RTX 4090) and 8.6 (RTX 3090), off elsewhere (8.0 / A100 not measured); 1 turns it on for any sm_80+ card that sets up the K-quant kernels, 0 turns it off (the dp4a kernels again). The output differs from the dp4a kernels' at rounding level (golden KL 0.0149 against 0.0164). Not compiled into any other shape.",
+   "note": "In a q4_lite CUDA build (Qwen4-35B-A3B on the `strata` GGUF engine) the prompt experts of UD-Q4_K_XL (a Q4_K / Q5_K gate/up with a Q5_K / Q6_K down) of UD-Q6_K_XL / UD-Q6_K / UD-Q5_K_XL (Q6_K gate/up with a Q6_K down) and of UD-IQ4_XS (IQ4_XS gate/up with a Q4_K down) run on the fused tensor-core kernels of moe_fused_iq.cu instead of the int8 dp4a kernels: on by default on compute capability 12.0 (RTX 5090 / RTX PRO 6000 / RTX 5070), 8.9 (RTX 4090) and 8.6 (RTX 3090), off elsewhere (8.0 / A100 not measured); 1 turns it on for any sm_80+ card that sets up the K-quant kernels, 0 turns it off (the dp4a kernels again). The output differs from the dp4a kernels' at rounding level (golden KL 0.0149 against 0.0164). Not compiled into any other shape.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47699,7 +47699,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3479,
+     "line": 3487,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47735,7 +47735,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2831,
+     "line": 2833,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47771,7 +47771,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3003,
+     "line": 3005,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47810,13 +47810,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2765,
+     "line": 2767,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3183,
+     "line": 3191,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -47850,13 +47850,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2783,
+     "line": 2785,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3262,
+     "line": 3270,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -47890,13 +47890,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2771,
+     "line": 2773,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3207,
+     "line": 3215,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -47930,13 +47930,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2777,
+     "line": 2779,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3255,
+     "line": 3263,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -47976,13 +47976,13 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3019,
+     "line": 3021,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3597,
+     "line": 3610,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -47993,7 +47993,7 @@
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "string",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -48027,7 +48027,7 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2955,
+     "line": 2957,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48062,7 +48062,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2962,
+     "line": 2964,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48095,7 +48095,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2973,
+     "line": 2975,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48128,7 +48128,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2941,
+     "line": 2943,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48161,7 +48161,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3392,
+     "line": 3400,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48199,7 +48199,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3214,
+     "line": 3222,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -48238,7 +48238,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2835,
+     "line": 2837,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48575,7 +48575,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3844,
+     "line": 3857,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -48746,7 +48746,7 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2868,
+     "line": 2870,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -48779,7 +48779,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2881,
+     "line": 2883,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -48885,7 +48885,7 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3683,
+     "line": 3696,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -48965,7 +48965,7 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3693,
+     "line": 3706,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -49500,7 +49500,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3164,
+     "line": 3172,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -49533,7 +49533,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2947,
+     "line": 2949,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -49547,11 +49547,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "cc169b5ea6",
+   "first_date": "2026-12-04",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "cc169b5ea6",
+   "last_date": "2026-12-04",
    "status": "rollback",
    "owner": "q4lite",
    "note": "RTX 5090 / RTX PRO 6000 (170 / 188 SMs) take the 128-row fused tile from 112 routed rows an expert, as the 100-149 SM cards do, for the wide K-quant pairs only (Qwen4's UD-Q4_K_XL in the q4_lite build; the 4K-token prompt of 128 rows an expert ran the 64-row tile before). Same output bits at either tile. On by default in the q4_lite build, off in every other shape; 0 turns it off, 1 turns it on.",
@@ -49860,7 +49860,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3407,
+     "line": 3415,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -49893,7 +49893,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3236,
+     "line": 3244,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -49926,7 +49926,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3221,
+     "line": 3229,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -53810,13 +53810,13 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3538,
+     "line": 3547,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3625,
+     "line": 3638,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -56848,7 +56848,7 @@
    "doc_mentions": [],
    "first_commit": "3e8361992f",
    "first_date": "2026-12-04",
-   "since": null,
+   "since": "v0.2.26",
    "last_commit": "3e8361992f",
    "last_date": "2026-12-04",
    "status": "rollback",
@@ -56887,7 +56887,7 @@
    "doc_mentions": [],
    "first_commit": "c42156a88e",
    "first_date": "2026-12-04",
-   "since": null,
+   "since": "v0.2.26",
    "last_commit": "c42156a88e",
    "last_date": "2026-12-04",
    "status": "research",
@@ -56920,7 +56920,7 @@
    "doc_mentions": [],
    "first_commit": "08c92d18d5",
    "first_date": "2026-12-04",
-   "since": null,
+   "since": "v0.2.26",
    "last_commit": "08c92d18d5",
    "last_date": "2026-12-04",
    "status": "research",
@@ -56972,7 +56972,7 @@
    "doc_mentions": [],
    "first_commit": "7c67d64799",
    "first_date": "2026-12-04",
-   "since": null,
+   "since": "v0.2.26",
    "last_commit": "252100fd2c",
    "last_date": "2026-12-04",
    "status": "rollback",
@@ -57005,7 +57005,7 @@
    "doc_mentions": [],
    "first_commit": "252100fd2c",
    "first_date": "2026-12-04",
-   "since": null,
+   "since": "v0.2.26",
    "last_commit": "252100fd2c",
    "last_date": "2026-12-04",
    "status": "rollback",
@@ -57045,7 +57045,7 @@
    "doc_mentions": [],
    "first_commit": "58ffc3a8ff",
    "first_date": "2026-12-04",
-   "since": null,
+   "since": "v0.2.26",
    "last_commit": "2452819c61",
    "last_date": "2026-12-04",
    "status": "default",
@@ -57078,7 +57078,7 @@
    "doc_mentions": [],
    "first_commit": "58ffc3a8ff",
    "first_date": "2026-12-04",
-   "since": null,
+   "since": "v0.2.26",
    "last_commit": "58ffc3a8ff",
    "last_date": "2026-12-04",
    "status": "default",
@@ -57111,7 +57111,7 @@
    "doc_mentions": [],
    "first_commit": "58ffc3a8ff",
    "first_date": "2026-12-04",
-   "since": null,
+   "since": "v0.2.26",
    "last_commit": "58ffc3a8ff",
    "last_date": "2026-12-04",
    "status": "default",
@@ -57150,7 +57150,7 @@
    "doc_mentions": [],
    "first_commit": "db1c9fc905",
    "first_date": "2026-12-04",
-   "since": null,
+   "since": "v0.2.26",
    "last_commit": "94dd9f37dd",
    "last_date": "2026-12-04",
    "status": "rollback",
@@ -57183,7 +57183,7 @@
    "doc_mentions": [],
    "first_commit": "b54d27f8f6",
    "first_date": "2026-12-04",
-   "since": null,
+   "since": "v0.2.26",
    "last_commit": "b54d27f8f6",
    "last_date": "2026-12-04",
    "status": "rollback",
@@ -57222,7 +57222,7 @@
    "doc_mentions": [],
    "first_commit": "08c92d18d5",
    "first_date": "2026-12-04",
-   "since": null,
+   "since": "v0.2.26",
    "last_commit": "ae77c60d24",
    "last_date": "2026-12-04",
    "status": "rollback",
@@ -57255,7 +57255,7 @@
    "doc_mentions": [],
    "first_commit": "c80dc5c8c3",
    "first_date": "2026-12-04",
-   "since": null,
+   "since": "v0.2.26",
    "last_commit": "c80dc5c8c3",
    "last_date": "2026-12-04",
    "status": "rollback",
@@ -57288,7 +57288,7 @@
    "doc_mentions": [],
    "first_commit": "1a47ed2c80",
    "first_date": "2026-12-04",
-   "since": null,
+   "since": "v0.2.26",
    "last_commit": "565e9937ec",
    "last_date": "2026-12-04",
    "status": "rollback",
@@ -57321,7 +57321,7 @@
    "doc_mentions": [],
    "first_commit": "f9776404de",
    "first_date": "2026-12-04",
-   "since": null,
+   "since": "v0.2.26",
    "last_commit": "57ecdac000",
    "last_date": "2026-12-04",
    "status": "research",
@@ -57361,7 +57361,7 @@
    "doc_mentions": [],
    "first_commit": "38cebb6cc2",
    "first_date": "2026-12-04",
-   "since": null,
+   "since": "v0.2.26",
    "last_commit": "8981f2dc2a",
    "last_date": "2026-12-04",
    "status": "rollback",
@@ -57394,7 +57394,7 @@
    "doc_mentions": [],
    "first_commit": "58ffc3a8ff",
    "first_date": "2026-12-04",
-   "since": null,
+   "since": "v0.2.26",
    "last_commit": "58ffc3a8ff",
    "last_date": "2026-12-04",
    "status": "default",
@@ -57433,7 +57433,7 @@
    "doc_mentions": [],
    "first_commit": "58ffc3a8ff",
    "first_date": "2026-12-04",
-   "since": null,
+   "since": "v0.2.26",
    "last_commit": "58ffc3a8ff",
    "last_date": "2026-12-04",
    "status": "research",
