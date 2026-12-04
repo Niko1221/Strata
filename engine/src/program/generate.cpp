@@ -14782,7 +14782,7 @@ int main(int argc, char** argv) {
                 // (never spilled, and a spilled one is deleted with its index file)
                 if (spill.enabled()) {
 #ifdef STRATA_WITH_LOOP
-                    const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec, src.checks, src.loop_key);
+                    const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec, src.loop_key, src.checks);
 #else
                     const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec, src.checks);
 #endif
