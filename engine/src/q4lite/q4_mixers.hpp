@@ -1,15 +1,4 @@
 // src/q4lite/q4_mixers.hpp - the token mixers of Qwen4: GatedDeltaNet (30 layers) and QSA attention with indexer (10 layers).
-//
-// The engine hands a mixer the hyper-connection-mixed input x [N, D] (float32, device) of layer il and gets y [N, D] back (the output projection included):
-//   GDN   : in_proj_qkv / in_proj_z (S6_K) and in_proj_a / in_proj_b (fp32) projections -> causal conv + silu -> L2-normed q/k, delta rule -> gated RMSNorm -> out_proj (S8_K)
-//   attn  : q_proj (query | gate per head) / k_proj / v_proj, q/k RMSNorm (1 + w), partial RoPE, KV append, indexer (index_qk_proj -> compressed keys -> top groups),
-//           attention over the selected tokens, sigmoid gate, o_proj
-// The projections are run with strata::ling32::gpu::gemv_sk (S_K) / gemv_f32 on the weights of the GpuModel; the implementation of this class may use any
-// kernels (the Flash-Next kernels compiled at the q4_lite geometry, or new ones).  All state (recurrent S, conv history, KV, compressed keys) belongs to it.
-// FWHT-128 DOMAIN: every dense S_K weight of Qwen4 (all projections, embed, lm_head, hc, shared expert, PLE, indexer) is stored in the FWHT-128 domain on its K axis
-// (the packer quantises W @ H128).  So the input of every S_K projection must be rotated first: xr = fwht128(x) per 128-block (strata::ling32::gpu::fwht128), and the
-// input of o_proj / out_proj (the attention / GDN output) too.  The engine passes both x (true domain, for the BF16 in_proj_a/b) and xr (rotated, for the S_K ones).
-// N tokens at positions pos0 .. pos0 + N - 1 (text: the three mrope streams all equal the position).
 #pragma once
 
 #include "q4_engine.hpp"
@@ -19,19 +8,16 @@ namespace strata::q4lite {
 class Mixers {
 public:
     virtual ~Mixers() = default;
-    // allocate state for `opt.max_ctx` positions and scratch for `opt.max_tokens` tokens; may use the model's weights
     virtual bool init(const GpuModel& m, const EngineOptions& opt, std::string& err) = 0;
     virtual void destroy() = 0;
-    virtual void reset() = 0;                                        // position 0: zero recurrent state / histories / KV
-    virtual bool gdn(int il, const float* x, const float* xr, int N, int pos0, float* y, cudaStream_t s, std::string& err) = 0;
-    virtual bool attn(int il, const float* x, const float* xr, int N, int pos0, float* y, cudaStream_t s, std::string& err) = 0;
-    // speculative verify support (MTP): state after the first n_keep of the last forward()'s N tokens (positions pos0 .. pos0 + n_keep - 1)
-    virtual void checkpoint() {}                                    // snapshot of the state before a verify batch
+    virtual void reset() = 0;
+    virtual bool gdn(int il, const float* x, const void* act_rot, bool act_q8, int N, int pos0, float* y, cudaStream_t s, std::string& err, int pass = 0) = 0;
+    virtual bool attn(int il, const float* x, const void* act_rot, bool act_q8, int N, int pos0, float* y, cudaStream_t s, std::string& err, int pass = 0) = 0;
+    virtual void checkpoint() {}
     virtual bool rollback(int pos0, int n_keep, std::string&) { (void)pos0; (void)n_keep; return false; }
     virtual size_t state_bytes() const { return 0; }
 };
 
-// Defined by the implementation (q4_mixers_fn.cu): a new instance of the production mixers
 std::unique_ptr<Mixers> make_mixers();
 
 }  // namespace strata::q4lite

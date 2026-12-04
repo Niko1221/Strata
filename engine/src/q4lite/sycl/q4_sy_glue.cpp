@@ -213,4 +213,153 @@ void ple_conv_add(float* h, const float* gv, const float* gvn, const float* w, f
     cudaMemcpyAsync(hist, scratch, static_cast<size_t>(total_h) * sizeof(float), cudaMemcpyDeviceToDevice, s);
 }
 
+void ple_hist_advance(const float* gvn, float* hist, float* scratch, int N, int ch, int K, int dil, cudaStream_t s) {
+    if (N <= 0) return;
+    const int H = (K - 1) * dil;
+    const int total_h = ch * H;
+    sy::launch(s, (total_h + 255) / 256, 256, 0, [=](sy::Blk b, char*) {
+        const int i = b.bid() * b.bdim() + b.tid();
+        if (i >= total_h) return;
+        const int c = i / H, k = i % H;
+        const int p = N + k - H;
+        scratch[i] = p >= 0 ? gvn[static_cast<size_t>(p) * ch + c] : hist[static_cast<size_t>(c) * H + (H + p)];
+    });
+    cudaMemcpyAsync(hist, scratch, static_cast<size_t>(total_h) * sizeof(float), cudaMemcpyDeviceToDevice, s);
+}
+
+void rmsnorm_1pw(const float* x, const float* w_raw, int N, int D, float eps, float* y, cudaStream_t s) {
+    if (N <= 0) return;
+    sy::launch(s, N, 256, 32 * sizeof(float), [=](sy::Blk b, char* smem) {
+        float* sh = reinterpret_cast<float*>(smem);
+        const size_t base = static_cast<size_t>(b.bid()) * D;
+        float ss = 0.0f;
+        for (int d = b.tid(); d < D; d += b.bdim()) {
+            const float v = x[base + d];
+            ss += v * v;
+        }
+        ss = block_sum(b, ss, sh);
+        const float r = sycl::rsqrt(ss / static_cast<float>(D) + eps);
+        for (int d = b.tid(); d < D; d += b.bdim()) y[base + d] = x[base + d] * r * (1.0f + w_raw[d]);
+    });
+}
+
+void mtp_add_emb(float* r_m, const float* e2, int N, int hc, int D, cudaStream_t s) {
+    const int total = N * hc * D;
+    if (total <= 0) return;
+    sy::launch(s, (total + 255) / 256, 256, 0, [=](sy::Blk b, char*) {
+        const int i = b.bid() * b.bdim() + b.tid();
+        if (i >= total) return;
+        const int t = i / (hc * D), d = i % D;
+        r_m[i] += e2[static_cast<size_t>(t) * D + d];
+    });
+}
+
+void swiglu_f32(const float* g, const float* u, int total, float* out, cudaStream_t s) {
+    if (total <= 0) return;
+    sy::launch(s, (total + 255) / 256, 256, 0, [=](sy::Blk b, char*) {
+        const int i = b.bid() * b.bdim() + b.tid();
+        if (i < total) out[i] = siluf_(g[i]) * u[i];
+    });
+}
+
+void argmax_rows(const float* logits, int N, int V, int* out_ids, cudaStream_t s) {
+    if (N <= 0) return;
+    sy::launch(s, N, 256, 64 * sizeof(float), [=](sy::Blk b, char* smem) {
+        float* sv = reinterpret_cast<float*>(smem);
+        int* si = reinterpret_cast<int*>(sv + 32);
+        const float* row = logits + static_cast<size_t>(b.bid()) * V;
+        constexpr float kNegInf = -std::numeric_limits<float>::infinity();
+        float mv = kNegInf;
+        int mi = 0x7fffffff;
+        for (int i = b.tid(); i < V; i += b.bdim()) {
+            const float v = row[i];
+            if (v > mv || (v == mv && i < mi)) { mv = v; mi = i; }
+        }
+        for (int off = 16; off >= 1; off >>= 1) {
+            const float ov = b.shfl_xor(mv, off);
+            const int oi = b.shfl_xor(mi, off);
+            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+        }
+        if ((b.tid() & 31) == 0) { sv[b.tid() >> 5] = mv; si[b.tid() >> 5] = mi; }
+        b.sync();
+        if (b.tid() == 0) {
+            const int nw = b.bdim() >> 5;
+            mv = kNegInf; mi = 0x7fffffff;
+            for (int w = 0; w < nw; ++w) {
+                if (sv[w] > mv || (sv[w] == mv && si[w] < mi)) { mv = sv[w]; mi = si[w]; }
+            }
+            out_ids[b.bid()] = mi;
+        }
+    });
+}
+
+void loop_delta_rmsnorm(const float* r_exit, const float* r_entry, const float* w_raw, int N, int HD, float eps, float* dn, cudaStream_t s) {
+    if (N <= 0) return;
+    sy::launch(s, N, 256, 32 * sizeof(float), [=](sy::Blk b, char* smem) {
+        float* sh = reinterpret_cast<float*>(smem);
+        const size_t base = static_cast<size_t>(b.bid()) * HD;
+        float ss = 0.0f;
+        for (int d = b.tid(); d < HD; d += b.bdim()) {
+            const float diff = r_exit[base + d] - r_entry[base + d];
+            ss += diff * diff;
+        }
+        ss = block_sum(b, ss, sh);
+        const float r = sycl::rsqrt(ss / static_cast<float>(HD) + eps);
+        for (int d = b.tid(); d < HD; d += b.bdim()) {
+            dn[base + d] = (r_exit[base + d] - r_entry[base + d]) * r * (1.0f + w_raw[d]);
+        }
+    });
+}
+
+void loop_silu(float* x, int total, cudaStream_t s) {
+    if (total <= 0) return;
+    sy::launch(s, (total + 255) / 256, 256, 0, [=](sy::Blk b, char*) {
+        const int i = b.bid() * b.bdim() + b.tid();
+        if (i < total) x[i] = siluf_(x[i]);
+    });
+}
+
+void loop_gate_add(const float* r_entry, const float* upd, const float* gate_w, int N, int HD, float* r_mixed, cudaStream_t s) {
+    const size_t total = static_cast<size_t>(N) * HD;
+    if (!total) return;
+    sy::launch(s, static_cast<int>((total + 255) / 256), 256, 0, [=](sy::Blk b, char*) {
+        const size_t i = static_cast<size_t>(b.bid()) * b.bdim() + b.tid();
+        if (i >= total) return;
+        const int d = static_cast<int>(i % HD);
+        r_mixed[i] = r_entry[i] + sigmoidf_(gate_w[d]) * upd[i];
+    });
+}
+
+void loop_scale_add(float* y, const float* dy, const float* d_omega, float fixed_scale, int N, int D, cudaStream_t s) {
+    const size_t total = static_cast<size_t>(N) * D;
+    if (!total) return;
+    sy::launch(s, static_cast<int>((total + 255) / 256), 256, 0, [=](sy::Blk b, char*) {
+        const size_t i = static_cast<size_t>(b.bid()) * b.bdim() + b.tid();
+        if (i >= total) return;
+        const size_t t = i / D;
+        const float om = d_omega ? d_omega[t] : 1.0f;
+        y[i] += dy[i] * (fixed_scale * om);
+    });
+}
+
+void bias_gelu_erf(float* x, const float* b, int N, int D, cudaStream_t s) {
+    const size_t total = static_cast<size_t>(N) * D;
+    if (!total) return;
+    sy::launch(s, static_cast<int>((total + 255) / 256), 256, 0, [=](sy::Blk bk, char*) {
+        const size_t i = static_cast<size_t>(bk.bid()) * bk.bdim() + bk.tid();
+        if (i >= total) return;
+        const float v = x[i] + b[i % D];
+        x[i] = 0.5f * v * (1.0f + sycl::erf(v * 0.7071067811865476f));
+    });
+}
+
+void bias_add(float* x, const float* b, int N, int D, cudaStream_t s) {
+    const size_t total = static_cast<size_t>(N) * D;
+    if (!total) return;
+    sy::launch(s, static_cast<int>((total + 255) / 256), 256, 0, [=](sy::Blk bk, char*) {
+        const size_t i = static_cast<size_t>(bk.bid()) * bk.bdim() + bk.tid();
+        if (i < total) x[i] += b[i % D];
+    });
+}
+
 }  // namespace strata::q4lite::gpu

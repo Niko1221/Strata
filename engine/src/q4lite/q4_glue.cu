@@ -190,4 +190,95 @@ void moe_merge(const float* ye, const float* w, const float* sh, const float* sg
     moe_merge_kernel<<<dim3((D + 255) / 256, N), 256, 0, s>>>(ye, w, sh, sg, top_k, D, y);
 }
 
+void ple_hist_advance(const float* gvn, float* hist, float* scratch, int N, int ch, int K, int dil, cudaStream_t s) {
+    if (N <= 0) return;
+    const int H = (K - 1) * dil;
+    ple_hist_kernel<<<(ch * H + 255) / 256, 256, 0, s>>>(gvn, hist, scratch, N, ch, H);
+    cudaMemcpyAsync(hist, scratch, static_cast<size_t>(ch) * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
+}
+
+namespace {
+__global__ void rmsnorm_1pw_k(const float* x, const float* w_raw, int D, float eps, float* y) {
+    __shared__ float sh[32];
+    const size_t base = static_cast<size_t>(blockIdx.x) * D;
+    float ss = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) { float v = x[base + d]; ss += v * v; }
+    ss = block_sum(ss, sh);
+    const float r = rsqrtf(ss / static_cast<float>(D) + eps);
+    for (int d = threadIdx.x; d < D; d += blockDim.x) y[base + d] = x[base + d] * r * (1.0f + w_raw[d]);
+}
+__global__ void mtp_add_emb_k(float* r_m, const float* e2, int total, int hc, int D) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) r_m[i] += e2[static_cast<size_t>(i / (hc * D)) * D + (i % D)];
+}
+__global__ void swiglu_f32_k(const float* g, const float* u, int total, float* out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) out[i] = siluf(g[i]) * u[i];
+}
+__global__ void argmax_rows_k(const float* logits, int V, int* out_ids) {
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    const float* row = logits + static_cast<size_t>(blockIdx.x) * V;
+    float mv = -1e38f;
+    int mi = 0x7fffffff;
+    for (int i = threadIdx.x; i < V; i += blockDim.x) {
+        float v = row[i];
+        if (v > mv || (v == mv && i < mi)) { mv = v; mi = i; }
+    }
+    for (int off = 16; off >= 1; off >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, mv, off);
+        int oi = __shfl_xor_sync(0xffffffffu, mi, off);
+        if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+    }
+    if ((threadIdx.x & 31) == 0) { sv[threadIdx.x >> 5] = mv; si[threadIdx.x >> 5] = mi; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        mv = -1e38f; mi = 0x7fffffff;
+        for (int w = 0; w < (int)(blockDim.x >> 5); ++w)
+            if (sv[w] > mv || (sv[w] == mv && si[w] < mi)) { mv = sv[w]; mi = si[w]; }
+        out_ids[blockIdx.x] = mi;
+    }
+}
+__global__ void loop_delta_rmsnorm_k(const float* r_exit, const float* r_entry, const float* w_raw, int HD, float eps, float* dn) {
+    __shared__ float sh[32];
+    const size_t base = static_cast<size_t>(blockIdx.x) * HD;
+    float ss = 0.0f;
+    for (int d = threadIdx.x; d < HD; d += blockDim.x) { float df = r_exit[base + d] - r_entry[base + d]; ss += df * df; }
+    ss = block_sum(ss, sh);
+    const float r = rsqrtf(ss / static_cast<float>(HD) + eps);
+    for (int d = threadIdx.x; d < HD; d += blockDim.x) dn[base + d] = (r_exit[base + d] - r_entry[base + d]) * r * (1.0f + w_raw[d]);
+}
+__global__ void loop_silu_k(float* x, int total) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) x[i] = siluf(x[i]);
+}
+__global__ void loop_gate_add_k(const float* r_entry, const float* upd, const float* gate_w, size_t total, int HD, float* r_mixed) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < total) r_mixed[i] = r_entry[i] + sigmoidf(gate_w[i % HD]) * upd[i];
+}
+__global__ void loop_scale_add_k(float* y, const float* dy, const float* d_omega, float fixed_scale, size_t total, int D) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < total) y[i] += dy[i] * (fixed_scale * (d_omega ? d_omega[i / D] : 1.0f));
+}
+__global__ void bias_gelu_erf_k(float* x, const float* b, size_t total, int D) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < total) { float v = x[i] + b[i % D]; x[i] = 0.5f * v * (1.0f + erff(v * 0.7071067811865476f)); }
+}
+__global__ void bias_add_k(float* x, const float* b, size_t total, int D) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < total) x[i] += b[i % D];
+}
+}  // namespace
+
+void rmsnorm_1pw(const float* x, const float* w_raw, int N, int D, float eps, float* y, cudaStream_t s) { if (N > 0) rmsnorm_1pw_k<<<N, 256, 0, s>>>(x, w_raw, D, eps, y); }
+void mtp_add_emb(float* r_m, const float* e2, int N, int hc, int D, cudaStream_t s) { int tot = N * hc * D; if (tot > 0) mtp_add_emb_k<<<(tot + 255) / 256, 256, 0, s>>>(r_m, e2, tot, hc, D); }
+void swiglu_f32(const float* g, const float* u, int total, float* out, cudaStream_t s) { if (total > 0) swiglu_f32_k<<<(total + 255) / 256, 256, 0, s>>>(g, u, total, out); }
+void argmax_rows(const float* logits, int N, int V, int* out_ids, cudaStream_t s) { if (N > 0) argmax_rows_k<<<N, 256, 0, s>>>(logits, V, out_ids); }
+void loop_delta_rmsnorm(const float* r_exit, const float* r_entry, const float* w_raw, int N, int HD, float eps, float* dn, cudaStream_t s) { if (N > 0) loop_delta_rmsnorm_k<<<N, 256, 0, s>>>(r_exit, r_entry, w_raw, HD, eps, dn); }
+void loop_silu(float* x, int total, cudaStream_t s) { if (total > 0) loop_silu_k<<<(total + 255) / 256, 256, 0, s>>>(x, total); }
+void loop_gate_add(const float* r_entry, const float* upd, const float* gate_w, int N, int HD, float* r_mixed, cudaStream_t s) { size_t tot = (size_t)N * HD; if (tot) loop_gate_add_k<<<(unsigned)((tot + 255) / 256), 256, 0, s>>>(r_entry, upd, gate_w, tot, HD, r_mixed); }
+void loop_scale_add(float* y, const float* dy, const float* d_omega, float fixed_scale, int N, int D, cudaStream_t s) { size_t tot = (size_t)N * D; if (tot) loop_scale_add_k<<<(unsigned)((tot + 255) / 256), 256, 0, s>>>(y, dy, d_omega, fixed_scale, tot, D); }
+void bias_gelu_erf(float* x, const float* b, int N, int D, cudaStream_t s) { size_t tot = (size_t)N * D; if (tot) bias_gelu_erf_k<<<(unsigned)((tot + 255) / 256), 256, 0, s>>>(x, b, tot, D); }
+void bias_add(float* x, const float* b, int N, int D, cudaStream_t s) { size_t tot = (size_t)N * D; if (tot) bias_add_k<<<(unsigned)((tot + 255) / 256), 256, 0, s>>>(x, b, tot, D); }
+
 }  // namespace strata::q4lite::gpu

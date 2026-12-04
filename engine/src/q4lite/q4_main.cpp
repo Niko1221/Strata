@@ -1,22 +1,14 @@
-// src/q4lite/q4_main.cpp - strata-q4-lite: the Qwen4-35B-A3B .strata engine.
-//
-//   strata-q4-lite --model Qwen4-35B-A3B-Compact.strata --ple-gguf Qwen4-35B-A3B-PLE-Q4.gguf [options] MODE
-//
-// MODE:
-//   --selfcheck                         Gate G1: verify Section 5 (S5) codec vectors on CPU + GPU (< 1e-6)
-//   --ple-check [PLE2.gguf]             Gate G2: verify PLE-Q4 / PLE-Q8_0 16-row n-gram gather parity
-//   --ids 1,2,3 [--gen N]               greedy continuation of the token ids (prints ids)
-//   --jobs jobs.jsonl --out DIR         teacher-forced golden run (Gate G4)
-//   --bench-ctx 4096,32768,65536,131072 [--bench-gen 128]   prefill & decode speed benchmark
-//   --info                              print the file's tiers / codes and exit
-// Options: --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
+// src/q4lite/q4_main.cpp - strata-q4-lite: the Qwen4-35B-A3B .strata engine (Gates G1, G2, G4, G5, G7, G8 + 4K..128K bench).
 #include "strata/ling32/ling32_json.hpp"
 #include "strata/ling32/ling32_sk.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
 #include "q4_engine.hpp"
+#include "q4_loop.hpp"
 #include "q4_moe.hpp"
 #include "q4_moe_cpu.hpp"
+#include "q4_mtp.hpp"
+#include "q4_vision.hpp"
 #include "strata/kernels/ngram.hpp"
 
 #include <cuda_runtime.h>
@@ -40,10 +32,15 @@
 using namespace strata::q4lite;
 
 namespace {
+
 struct Opts {
     std::string model, ple, ple2, ids_csv, jobs, out, capture_dir, bench_ctx_csv;
+    std::string mtp_path, loop_path, loop_coda = "auto", vision_path;
+    std::vector<std::string> image_paths;
     int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, bench_gen = 64;
-    bool info = false, version = false, capture = false, nan_check = true, selfcheck = false, ple_check = false;
+    int mtp_steps = 2, loop_passes = 0;
+    bool info = false, version = false, capture = false, selfcheck = false, ple_check = false;
+    bool act_q8 = false, mtp_check = false;
 };
 
 std::vector<int> parse_ids(const std::string& s) {
@@ -75,11 +72,24 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--max-ctx") o.max_ctx = std::atoi(next());
         else if (a == "--device") o.device = std::atoi(next());
         else if (a == "--top") o.top = std::atoi(next());
+        else if (a == "--act-q8") {
+            if (i + 1 < argc && (std::strcmp(argv[i + 1], "0") == 0 || std::strcmp(argv[i + 1], "1") == 0)) o.act_q8 = std::atoi(next()) != 0;
+            else o.act_q8 = true;
+        }
+        else if (a == "--mtp") o.mtp_path = next();
+        else if (a == "--mtp-steps" || a == "--spec") o.mtp_steps = std::atoi(next());
+        else if (a == "--mtp-check") o.mtp_check = true;
+        else if (a == "--loop-adapter" || a == "--loop-file") o.loop_path = next();
+        else if (a == "--loop-passes" || a == "--loop") o.loop_passes = std::atoi(next());
+        else if (a == "--loop-coda") o.loop_coda = next();
+        else if (a == "--vision") o.vision_path = next();
+        else if (a == "--image") o.image_paths.push_back(next());
         else if (a == "--capture-dir") { o.capture_dir = next(); o.capture = true; }
         else if (a == "--info") o.info = true;
         else if (a == "--version") o.version = true;
         else { std::fprintf(stderr, "strata-q4-lite: unknown option %s\n", a.c_str()); return false; }
     }
+    if (!o.loop_path.empty() && o.loop_passes == 0) o.loop_passes = 2;
     return true;
 }
 
@@ -100,35 +110,31 @@ void topk_row(const float* lg, int V, int K, int* ids, float* vals, float& lse) 
 }
 
 // Gate G1: Section 5 (S5) codec & FWHT-128 selfcheck across CPU and GPU (codes 1..8 incl. S1.5 & S2_E8P)
-int run_selfcheck(const Q4File& f, int device) {
+int run_selfcheck_reader(const strata::artifact::StrataFileReader& rd, const uint8_t* e8p_override, int device, const char* label) {
     std::string err;
     std::vector<uint8_t> s5;
-    if (!f.reader().read_section(5, s5, err)) {
-        std::fprintf(stderr, "selfcheck: cannot read Section 5: %s\n", err.c_str());
+    if (!rd.read_section(5, s5, err)) {
+        std::fprintf(stderr, "selfcheck(%s): cannot read Section 5: %s\n", label, err.c_str());
         return 1;
     }
-    if (s5.size() < 4) { std::fprintf(stderr, "selfcheck: Section 5 is empty\n"); return 1; }
+    if (s5.size() < 4) { std::fprintf(stderr, "selfcheck(%s): Section 5 is empty\n", label); return 1; }
     if (cudaSetDevice(device) != cudaSuccess || !gpu::moe_init(device)) {
-        std::fprintf(stderr, "selfcheck: GPU init failed on device %d\n", device);
+        std::fprintf(stderr, "selfcheck(%s): GPU init failed on device %d\n", label, device);
         return 1;
     }
-    if (const TensorInfo* te8 = f.man().find("sq.e8p_tables")) {
-        if (te8->bytes == 2048) {
-            std::vector<uint8_t> raw_e8;
-            if (f.read_tensor(*te8, 1, raw_e8, err)) gpu::moe_set_e8p_table(raw_e8.data());
-        }
-    }
+    if (e8p_override) gpu::moe_set_e8p_table(e8p_override);
+
     uint32_t jl = 0;
     std::memcpy(&jl, s5.data(), 4);
-    if (4ull + jl > s5.size()) { std::fprintf(stderr, "selfcheck: Section 5 header truncated\n"); return 1; }
+    if (4ull + jl > s5.size()) { std::fprintf(stderr, "selfcheck(%s): Section 5 header truncated\n", label); return 1; }
     const strata::ling32::json::JVal hdr = strata::ling32::json::json_parse(std::string(reinterpret_cast<const char*>(s5.data()) + 4, jl));
     const uint8_t* blob = s5.data() + 4 + jl;
     const size_t blob_len = s5.size() - 4 - jl;
     const size_t x_off = static_cast<size_t>(hdr.at("x_offset").i());
     const auto& recs = hdr.at("records").a;
-    if (recs.empty()) { std::fprintf(stderr, "selfcheck: Section 5 has no records\n"); return 1; }
+    if (recs.empty()) { std::fprintf(stderr, "selfcheck(%s): Section 5 has no records\n", label); return 1; }
     const size_t n0 = static_cast<size_t>(recs[0].at("n_elems").i());
-    if (x_off + n0 * 4 > blob_len) { std::fprintf(stderr, "selfcheck: x vector out of bounds\n"); return 1; }
+    if (x_off + n0 * 4 > blob_len) { std::fprintf(stderr, "selfcheck(%s): x vector out of bounds\n", label); return 1; }
 
     std::vector<float> x(n0), xh_cpu(n0), xh_gpu(n0);
     std::memcpy(x.data(), blob + x_off, n0 * 4);
@@ -171,7 +177,6 @@ int run_selfcheck(const Q4File& f, int device) {
         cpu::decode_row(code, blob + eo, static_cast<int>(n), w_cpu.data());
         cudaMemcpy(d_enc, blob + eo, eb, cudaMemcpyHostToDevice);
         gpu::debug::decode_sb(code, d_enc, static_cast<int>(n / 256), d_w, nullptr);
-        float dot_gpu_f = 0, dot_gpu_h = 0, dot_gpu_q8 = 0, dot_gpu_hq8 = 0;
         gpu::debug::dot_rows(code, d_enc, 1, static_cast<int>(n), d_x, nullptr, d_dot, nullptr);
         gpu::debug::dot_rows(code, d_enc, 1, static_cast<int>(n), d_xh, nullptr, d_dot + 1, nullptr);
         gpu::debug::dot_rows(code, d_enc, 1, static_cast<int>(n), nullptr, d_xq, d_dot + 2, nullptr);
@@ -180,14 +185,16 @@ int run_selfcheck(const Q4File& f, int device) {
         cudaMemcpy(w_gpu.data(), d_w, n * sizeof(float), cudaMemcpyDeviceToHost);
         float hd[4] = {};
         cudaMemcpy(hd, d_dot, sizeof hd, cudaMemcpyDeviceToHost);
-        dot_gpu_f = hd[0]; dot_gpu_h = hd[1]; dot_gpu_q8 = hd[2]; dot_gpu_hq8 = hd[3];
+        const float dot_gpu_f = hd[0], dot_gpu_h = hd[1], dot_gpu_q8 = hd[2];
 
         int ulp_bad = 0;
         double max_dec_gpu_cpu = 0.0, mag = 0.0, mag_h = 0.0;
         for (size_t i = 0; i < n; ++i) {
             uint16_t fh;
             std::memcpy(&fh, blob + dof + 2 * i, 2);
-            const int d = std::abs(static_cast<int>(strata::ling32::f32_to_f16_bits(w_gpu[i])) - static_cast<int>(fh));
+            const uint16_t gh = strata::ling32::f32_to_f16_bits(w_gpu[i]);
+            const bool both_zero = ((gh & 0x7FFFu) == 0) && ((fh & 0x7FFFu) == 0);
+            const int d = both_zero ? 0 : std::abs(static_cast<int>(gh) - static_cast<int>(fh));
             if (d > 1) ++ulp_bad;
             max_dec_gpu_cpu = std::max(max_dec_gpu_cpu, static_cast<double>(std::fabs(w_gpu[i] - w_cpu[i])));
             mag += std::fabs(static_cast<double>(w_gpu[i]) * x[i]);
@@ -198,7 +205,7 @@ int run_selfcheck(const Q4File& f, int device) {
         const double rel_f = std::fabs(static_cast<double>(dot_gpu_f) - ref_dot) / (mag + 1e-30);
         const double rel_h = std::fabs(static_cast<double>(dot_gpu_h) - ref_h) / (mag_h + 1e-30);
         const float cpu_q8 = [&]() {
-            std::vector<cpu::Q8Block> cq(n / 64), chq(n / 64);
+            std::vector<cpu::Q8Block> cq(n / 64);
             cpu::quant_q8(x.data(), cq.data(), static_cast<int>(n));
             return cpu::dot_row_q8(code, blob + eo, static_cast<int>(n), cq.data());
         }();
@@ -207,12 +214,28 @@ int run_selfcheck(const Q4File& f, int device) {
         worst_rel = std::max(worst_rel, err_max);
         const bool ok = (ulp_bad == 0) && (rel_f < 1e-6) && (rel_h < 1e-6) && (max_dec_gpu_cpu == 0.0) && (rel_q8_vs_cpu < 1e-6);
         all_ok = all_ok && ok;
-        std::printf("  S5 code %d (n=%zu): gpu_vs_cpu_dec=%.2e ulp>1=%d rel_dot=%.2e rel_fwht=%.2e q8_vs_cpu=%.2e [%s]\n",
-                    code, n, max_dec_gpu_cpu, ulp_bad, rel_f, rel_h, rel_q8_vs_cpu, ok ? "PASS" : "FAIL");
+        std::printf("  [%s] S5 code %d (n=%zu): gpu_vs_cpu_dec=%.2e ulp>1=%d rel_dot=%.2e rel_fwht=%.2e q8_vs_cpu=%.2e [%s]\n",
+                    label, code, n, max_dec_gpu_cpu, ulp_bad, rel_f, rel_h, rel_q8_vs_cpu, ok ? "PASS" : "FAIL");
     }
     cudaFree(d_x); cudaFree(d_xh); cudaFree(d_w); cudaFree(d_dot); cudaFree(d_xq); cudaFree(d_xhq); cudaFree(d_enc);
-    std::printf("SELFCHECK %s: fwht_diff=%.2e worst_err=%.2e\n", all_ok ? "PASS" : "FAIL", max_fwht_diff, worst_rel);
+    std::printf("SELFCHECK(%s) %s: fwht_diff=%.2e worst_err=%.2e\n", label, all_ok ? "PASS" : "FAIL", max_fwht_diff, worst_rel);
     return all_ok ? 0 : 1;
+}
+
+int run_selfcheck(const Q4File& f, const std::string& mtp_path, int device) {
+    std::string err;
+    std::vector<uint8_t> raw_e8;
+    const uint8_t* e8p_ptr = nullptr;
+    if (const TensorInfo* te8 = f.man().find("sq.e8p_tables")) {
+        if (te8->bytes == 2048 && f.read_tensor(*te8, 1, raw_e8, err)) e8p_ptr = raw_e8.data();
+    }
+    int rc = run_selfcheck_reader(f.reader(), e8p_ptr, device, f.man().tier.c_str());
+    if (rc == 0 && !mtp_path.empty()) {
+        strata::artifact::StrataFileReader mrd;
+        if (!mrd.open(mtp_path, err)) { std::fprintf(stderr, "MTP open: %s\n", err.c_str()); return 1; }
+        rc = run_selfcheck_reader(mrd, e8p_ptr, device, "MTP");
+    }
+    return rc;
 }
 
 // Gate G2: PLE-Q4 / PLE-Q8_0 16-row gather parity & DirectFile sanity check
@@ -232,7 +255,7 @@ int run_ple_check(const Q4Cfg& c, const std::string& p1_path, const std::string&
     hash.init(c.ngram, c.ngram_heads, c.ngram_vocab_base, c.V, c.ngram_seed, 0, c.eos_id);
     const int ids[8] = {151644, 872, 198, 3838, 374, 279, 6722, 315};
     int32_t ctx[2] = {c.eos_id, c.eos_id};
-    const int nh = c.ngram_heads * (c.ngram - 1);   // 16 rows/token
+    const int nh = c.ngram_heads * (c.ngram - 1);
     std::vector<uint32_t> rows(8 * nh);
     hash.rows(ids, 8, ctx, rows.data());
     for (uint32_t r : rows) {
@@ -240,7 +263,6 @@ int run_ple_check(const Q4Cfg& c, const std::string& p1_path, const std::string&
     }
     std::vector<float> e1(8 * c.ple_dim), e1_rep(8 * c.ple_dim);
     if (!t1.gather_batch(rows.data(), 8, e1.data(), err)) { std::fprintf(stderr, "PLE1 gather: %s\n", err.c_str()); return 1; }
-    // Verify single-token 16-row gather matches batch gather bit-for-bit
     for (int t = 0; t < 8; ++t) {
         if (!t1.gather_batch(rows.data() + t * nh, 1, e1_rep.data() + t * c.ple_dim, err)) { std::fprintf(stderr, "PLE1 single gather: %s\n", err.c_str()); return 1; }
     }
@@ -272,6 +294,56 @@ int run_ple_check(const Q4Cfg& c, const std::string& p1_path, const std::string&
     return ok ? 0 : 1;
 }
 
+// Prefill a prompt in chunks while optionally populating MTP's KV cache from main R_39 streams
+bool prefill_prompt_with_mtp(Q4Engine& eng, MtpEngine* mtp, const int* ids, int P, int chunk_max,
+                             const Q4VisionSpan* spans, size_t n_spans, int& first_gen_tok, std::vector<float>& d_last_r39_save,
+                             int hcD, std::string& err) {
+    int done = 0;
+    std::vector<int> top1;
+    // Buffer for last R39 row of previous chunk so MTP gets (R39[chunk_end - 1], ids[chunk_end]) across chunk boundaries
+    float* d_prev_tail = nullptr;
+    if (mtp) {
+        if (cudaMalloc(reinterpret_cast<void**>(&d_prev_tail), static_cast<size_t>(hcD) * sizeof(float)) != cudaSuccess) {
+            err = "cudaMalloc d_prev_tail failed";
+            return false;
+        }
+    }
+    bool ok = true;
+    while (done < P) {
+        const int n = std::min(chunk_max, P - done);
+        const bool last = (done + n == P);
+        if (spans && n_spans > 0) {
+            std::vector<float> lg;
+            if (!eng.forward_multimodal(ids + done, n, spans, n_spans, done, last ? 1 : 0, last ? &lg : nullptr, err)) { ok = false; break; }
+            if (last) first_gen_tok = static_cast<int>(std::max_element(lg.begin(), lg.end()) - lg.begin());
+        } else if (last) {
+            std::vector<int> t1;
+            if (!eng.forward_top1(ids + done, n, t1, err)) { ok = false; break; }
+            first_gen_tok = t1.back();
+        } else {
+            if (!eng.forward(ids + done, n, 0, nullptr, err)) { ok = false; break; }
+        }
+
+        if (mtp) {
+            if (done > 0) {
+                const int boundary_tok = ids[done];
+                if (!mtp->prefill_kv(d_prev_tail, &boundary_tok, 1, err)) { ok = false; break; }
+            }
+            if (n > 1) {
+                if (!mtp->prefill_kv(eng.device_last_streams(), ids + done + 1, n - 1, err)) { ok = false; break; }
+            }
+            cudaMemcpy(d_prev_tail, eng.device_last_streams() + static_cast<size_t>(n - 1) * hcD, static_cast<size_t>(hcD) * sizeof(float), cudaMemcpyDeviceToDevice);
+        }
+        if (last) {
+            d_last_r39_save.resize(static_cast<size_t>(hcD));
+            cudaMemcpy(d_last_r39_save.data(), eng.device_last_streams() + static_cast<size_t>(n - 1) * hcD, static_cast<size_t>(hcD) * sizeof(float), cudaMemcpyDeviceToHost);
+        }
+        done += n;
+    }
+    if (d_prev_tail) cudaFree(d_prev_tail);
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -279,21 +351,23 @@ int main(int argc, char** argv) {
     if (!parse_args(argc, argv, o)) return 2;
     if (o.version) { std::printf("strata-q4-lite %s\n", Q4LITE_VERSION); return 0; }
     if (o.model.empty()) {
-        std::fprintf(stderr, "usage: strata-q4-lite --model FILE.strata [--ple-gguf PLE.gguf] (--selfcheck | --ple-check [PLE2] | --ids ... | --jobs ... --out DIR | --bench-ctx ... | --info)\n");
+        std::fprintf(stderr, "usage: strata-q4-lite --model FILE.strata [--ple-gguf PLE.gguf] [--mtp MTP.strata] [--loop-adapter Loop.safetensors --loop-passes 2] [--vision Vision.strata --image IMG.png] MODE\n");
         return 2;
     }
+
     std::string err;
     Q4File f;
     if (!f.open(o.model, err)) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
     const Manifest& man = f.man();
-    std::printf("model %s tier %s format %s geometry %s, %zu trunk tensors\n", man.model_name.c_str(), man.tier.c_str(), man.format.c_str(), man.geometry.c_str(), man.trunk.size());
+    std::printf("model %s tier %s format %s geometry %s, %zu trunk tensors\n",
+                man.model_name.c_str(), man.tier.c_str(), man.format.c_str(), man.geometry.c_str(), man.trunk.size());
     if (o.info) {
         std::string derr;
         const bool dok = f.validate_directory(derr);
         std::printf("expert directory: %s%s\n", dok ? "ok" : "BAD: ", dok ? "" : derr.c_str());
         return dok ? 0 : 1;
     }
-    if (o.selfcheck) return run_selfcheck(f, o.device);
+    if (o.selfcheck) return run_selfcheck(f, o.mtp_path, o.device);
     if (o.ple_check) {
         if (o.ple.empty()) { std::fprintf(stderr, "--ple-check requires --ple-gguf PATH\n"); return 2; }
         return run_ple_check(f.cfg(), o.ple, o.ple2);
@@ -304,7 +378,11 @@ int main(int argc, char** argv) {
     lo.device = o.device;
     lo.reserve_bytes = 1536ull << 20;
     if (!model.load(f, lo, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
-    std::printf("%s\n", model.report().c_str());
+    if (!std::getenv("STRATA_Q4_NO_PACK") && !model.build_packed_s8(2ull << 30, err)) {
+        std::fprintf(stderr, "pack: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf("%s, packed S8 %.2f GiB\n", model.report().c_str(), model.packed_bytes / 1073741824.0);
 
     strata::kernels::PleTable ple;
     if (!o.ple.empty()) {
@@ -313,102 +391,276 @@ int main(int argc, char** argv) {
         std::printf("PLE table %s: %llu rows\n", ple.format(), static_cast<unsigned long long>(ple.rows()));
     }
 
+    LoopAdapter loop_mod;
+    if (!o.loop_path.empty() && o.loop_passes >= 2) {
+        if (!loop_mod.load(o.loop_path, man.tier, o.loop_coda, o.device, err)) {
+            std::fprintf(stderr, "Loop load: %s\n", err.c_str());
+            return 1;
+        }
+        std::printf("Loop adapter loaded: coda=%s passes=%d (%.1f MiB VRAM)\n",
+                    loop_mod.active_coda().c_str(), o.loop_passes, loop_mod.bytes() / 1048576.0);
+    }
+
+    MtpModel mtp_mod;
+    if (!o.mtp_path.empty()) {
+        if (!mtp_mod.load(o.mtp_path, o.device, err)) {
+            std::fprintf(stderr, "MTP load: %s\n", err.c_str());
+            return 1;
+        }
+        std::printf("MTP drafter loaded: trunk=%.1f MiB experts=%.1f MiB (steps=%d)\n",
+                    mtp_mod.trunk_bytes_ / 1048576.0, mtp_mod.sec4_bytes_ / 1048576.0, o.mtp_steps);
+    }
+
+    Q4Vision vis_mod;
+    if (!o.vision_path.empty()) {
+        if (!vis_mod.load(o.vision_path, o.device, err)) {
+            std::fprintf(stderr, "Vision load: %s\n", err.c_str());
+            return 1;
+        }
+        std::printf("Vision shard loaded: %dL ViT hidden=%d out=%d (%.1f MiB)\n",
+                    vis_mod.cfg().depth, vis_mod.cfg().hidden, vis_mod.cfg().out_dim, vis_mod.bytes() / 1048576.0);
+    }
+
+    // ---- Benchmark Mode (4K .. 128K prefill + plain & MTP decode) ----
     if (!o.bench_ctx_csv.empty()) {
         std::vector<int> ctxs = parse_ids(o.bench_ctx_csv);
         const int max_c = *std::max_element(ctxs.begin(), ctxs.end());
         EngineOptions eo;
         eo.max_tokens = o.max_tokens;
         eo.max_ctx = std::max(o.max_ctx, max_c + o.bench_gen + 64);
-        eo.logits_rows = 16;
+        eo.logits_rows = std::max(16, o.mtp_steps + 2);
+        eo.act_q8 = o.act_q8;
         eo.device = o.device;
+        eo.loop_passes = o.loop_passes;
+
         Q4Engine eng;
-        if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
+        if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err, loop_mod.loaded() ? &loop_mod : nullptr)) {
+            std::fprintf(stderr, "engine: %s\n", err.c_str());
+            return 1;
+        }
+        std::unique_ptr<MtpEngine> mtp_eng;
+        if (mtp_mod.loaded()) {
+            mtp_eng.reset(new MtpEngine);
+            if (!mtp_eng->init(model, mtp_mod, o.max_tokens, eo.max_ctx, o.device, err)) {
+                std::fprintf(stderr, "mtp engine: %s\n", err.c_str());
+                return 1;
+            }
+        }
+
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
-        std::printf("VRAM ready: %.2f / %.2f GiB used (max_ctx=%d, chunk=%d)\n",
-                    (total_b - free_b) / 1073741824.0, total_b / 1073741824.0, eo.max_ctx, eo.max_tokens);
+        std::printf("VRAM ready: %.2f / %.2f GiB used (max_ctx=%d, chunk=%d, act_q8=%d)\n",
+                    (total_b - free_b) / 1073741824.0, total_b / 1073741824.0, eo.max_ctx, eo.max_tokens, eo.act_q8 ? 1 : 0);
 
-        const int V = model.cfg.V;
-        // Warmup 1 chunk + 4 decode steps
+        // Warmup
         {
-            std::vector<int> warm(std::min(256, o.max_tokens), 151644);
-            std::vector<float> lg;
+            std::vector<int> warm(std::min(256, o.max_tokens), 872);
+            std::vector<int> t1;
             eng.reset();
-            eng.forward(warm.data(), static_cast<int>(warm.size()), 1, &lg, err);
-            int tok = 198;
-            for (int i = 0; i < 4; ++i) eng.forward(&tok, 1, 1, &lg, err);
+            eng.forward_top1(warm.data(), static_cast<int>(warm.size()), t1, err);
+            int tok = t1.back();
+            for (int i = 0; i < 4; ++i) { eng.forward_top1(&tok, 1, t1, err); tok = t1[0]; }
         }
+
+        float* d_r39_save = nullptr;
+        cudaMalloc(reinterpret_cast<void**>(&d_r39_save), static_cast<size_t>(model.cfg.hcD()) * sizeof(float));
+
         for (int p_len : ctxs) {
-            std::vector<int> prompt(p_len);
-            for (int i = 0; i < p_len; ++i) prompt[i] = 100 + (i * 131) % 30000;
-            std::vector<float> lg;
+            std::vector<int> prompt(static_cast<size_t>(p_len));
+            for (int i = 0; i < p_len; ++i) prompt[static_cast<size_t>(i)] = 100 + (i * 131) % 30000;
+
+            // 1. Plain prefill + plain decode
             eng.reset();
+            std::vector<int> t1;
             const auto t0 = std::chrono::steady_clock::now();
             int done = 0;
             while (done < p_len) {
                 const int n = std::min(o.max_tokens, p_len - done);
                 const bool last = (done + n == p_len);
-                if (!eng.forward(prompt.data() + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) {
-                    std::fprintf(stderr, "bench prefill(%d): %s\n", p_len, err.c_str());
-                    return 1;
+                if (last) {
+                    if (!eng.forward_top1(prompt.data() + done, n, t1, err)) { std::fprintf(stderr, "bench prefill: %s\n", err.c_str()); return 1; }
+                } else {
+                    if (!eng.forward(prompt.data() + done, n, 0, nullptr, err)) { std::fprintf(stderr, "bench prefill: %s\n", err.c_str()); return 1; }
                 }
                 done += n;
             }
             const double pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            int tok = static_cast<int>(std::max_element(lg.begin(), lg.begin() + V) - lg.begin());
-            // 2 unmeasured decode steps to settle caches, then o.bench_gen measured steps
-            for (int w = 0; w < 2; ++w) {
-                if (!eng.forward(&tok, 1, 1, &lg, err)) { std::fprintf(stderr, "bench warm: %s\n", err.c_str()); return 1; }
-                tok = static_cast<int>(std::max_element(lg.begin(), lg.begin() + V) - lg.begin());
+            int tok = t1.back();
+            std::vector<int> plain_toks;
+            plain_toks.push_back(tok);
+            const auto t1_start = std::chrono::steady_clock::now();
+            for (int g = 1; g < o.bench_gen; ++g) {
+                if (!eng.forward_top1(&tok, 1, t1, err)) { std::fprintf(stderr, "bench decode: %s\n", err.c_str()); return 1; }
+                tok = t1[0];
+                plain_toks.push_back(tok);
             }
-            const auto t1 = std::chrono::steady_clock::now();
-            for (int g = 0; g < o.bench_gen; ++g) {
-                if (!eng.forward(&tok, 1, 1, &lg, err)) { std::fprintf(stderr, "bench decode: %s\n", err.c_str()); return 1; }
-                tok = static_cast<int>(std::max_element(lg.begin(), lg.begin() + V) - lg.begin());
+            const double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1_start).count();
+            const double plain_tps = std::max(1, o.bench_gen - 1) / std::max(1e-9, dec_s);
+
+            if (!mtp_eng) {
+                cudaMemGetInfo(&free_b, &total_b);
+                std::printf("BENCH ctx=%d prefill_s=%.3f ppts=%.1f decode_n=%d decode_s=%.3f tps=%.2f vram_gib=%.2f\n",
+                            p_len, pf_s, p_len / std::max(1e-9, pf_s), o.bench_gen - 1, dec_s, plain_tps, (total_b - free_b) / 1073741824.0);
+                std::fflush(stdout);
+                continue;
             }
-            const double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+
+            // 2. MTP speculative decode (including exact greedy parity check against plain_toks!)
+            eng.reset();
+            mtp_eng->reset();
+            int first_tok = 0;
+            std::vector<float> h_last_r39;
+            const auto mp0 = std::chrono::steady_clock::now();
+            if (!prefill_prompt_with_mtp(eng, mtp_eng.get(), prompt.data(), p_len, o.max_tokens, nullptr, 0, first_tok, h_last_r39, model.cfg.hcD(), err)) {
+                std::fprintf(stderr, "bench mtp prefill: %s\n", err.c_str());
+                return 1;
+            }
+            const double mpf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - mp0).count();
+            cudaMemcpy(d_r39_save, h_last_r39.data(), h_last_r39.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+            std::vector<int> mtp_toks;
+            MtpStats ms{};
+            const auto md0 = std::chrono::steady_clock::now();
+            if (!mtp_eng->generate_greedy(eng, first_tok, d_r39_save, o.bench_gen, o.mtp_steps, mtp_toks, ms, err)) {
+                std::fprintf(stderr, "bench mtp decode: %s\n", err.c_str());
+                return 1;
+            }
+            const double mdec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - md0).count();
+            const double mtp_tps = std::max(1, o.bench_gen - 1) / std::max(1e-9, mdec_s);
+            const bool exact_match = (mtp_toks == plain_toks);
+            const double acc1 = ms.step_proposed[0] ? static_cast<double>(ms.step_accepted[0]) / ms.step_proposed[0] : 0.0;
+            const double acc2 = ms.step_proposed[1] ? static_cast<double>(ms.step_accepted[1]) / ms.step_proposed[1] : 0.0;
+            const double tok_per_cyc = ms.verify_cycles ? static_cast<double>(o.bench_gen - 1) / ms.verify_cycles : 0.0;
             cudaMemGetInfo(&free_b, &total_b);
-            std::printf("BENCH ctx=%d prefill_s=%.3f ppts=%.1f decode_n=%d decode_s=%.3f tps=%.2f vram_gib=%.2f\n",
-                        p_len, pf_s, p_len / std::max(1e-9, pf_s), o.bench_gen, dec_s, o.bench_gen / std::max(1e-9, dec_s),
-                        (total_b - free_b) / 1073741824.0);
+            std::printf("BENCH ctx=%d prefill_ppts=%.1f mtp_prefill_ppts=%.1f plain_tps=%.2f mtp_tps=%.2f speedup=%.2fx acc1=%.3f acc2=%.3f tok_per_verify=%.2f lossless=%s vram_gib=%.2f\n",
+                        p_len, p_len / std::max(1e-9, pf_s), p_len / std::max(1e-9, mpf_s), plain_tps, mtp_tps, mtp_tps / std::max(1e-9, plain_tps),
+                        acc1, acc2, tok_per_cyc, exact_match ? "PASS" : "MISMATCH", (total_b - free_b) / 1073741824.0);
             std::fflush(stdout);
         }
+        cudaFree(d_r39_save);
         return 0;
     }
 
+    // ---- Interactive / Golden Modes (--ids, --mtp-check, --jobs) ----
     EngineOptions eo;
     eo.max_tokens = o.max_tokens;
     eo.max_ctx = o.max_ctx;
+    eo.act_q8 = o.act_q8;
     eo.device = o.device;
     eo.capture = o.capture;
+    eo.loop_passes = o.loop_passes;
+
     Q4Engine eng;
-    if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
+    if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err, loop_mod.loaded() ? &loop_mod : nullptr)) {
+        std::fprintf(stderr, "engine: %s\n", err.c_str());
+        return 1;
+    }
+    std::unique_ptr<MtpEngine> mtp_eng;
+    if (mtp_mod.loaded()) {
+        mtp_eng.reset(new MtpEngine);
+        if (!mtp_eng->init(model, mtp_mod, o.max_tokens, eo.max_ctx, o.device, err)) {
+            std::fprintf(stderr, "mtp engine: %s\n", err.c_str());
+            return 1;
+        }
+    }
 
     const int V = model.cfg.V;
-    if (!o.ids_csv.empty()) {
-        std::vector<int> ids = parse_ids(o.ids_csv), out;
-        std::vector<float> lg;
+    if (!o.ids_csv.empty() || !o.image_paths.empty()) {
+        std::vector<int> raw_ids = parse_ids(o.ids_csv);
+        std::vector<int> ids = raw_ids;
+        std::vector<Q4VisionSpan> spans;
+        std::vector<int32_t> mrope_tab;
+        int pos_delta = 0;
+        double vis_ms = 0.0;
+        if (!o.image_paths.empty()) {
+            if (!vis_mod.loaded()) { std::fprintf(stderr, "--image requires --vision PATH\n"); return 2; }
+            if (!vis_mod.prepare_prompt(raw_ids, o.image_paths, eo.max_ctx, ids, spans, mrope_tab, pos_delta, vis_ms, err)) {
+                std::fprintf(stderr, "vision prepare: %s\n", err.c_str());
+                return 1;
+            }
+            if (!eng.set_mrope_table(mrope_tab.data(), static_cast<int>(mrope_tab.size() / 3), err)) {
+                std::fprintf(stderr, "mrope table: %s\n", err.c_str());
+                return 1;
+            }
+            std::printf("vision encoded %zu image(s) -> %zu prompt tokens (delta=%d) in %.1f ms\n",
+                        o.image_paths.size(), ids.size(), pos_delta, vis_ms);
+        }
+
         const auto t0 = std::chrono::steady_clock::now();
-        size_t done = 0;
-        while (done < ids.size()) {
-            const int n = static_cast<int>(std::min<size_t>(o.max_tokens, ids.size() - done));
-            const bool last = done + n == ids.size();
-            if (!eng.forward(ids.data() + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
-            done += n;
+        int first_tok = 0;
+        std::vector<float> h_last_r39;
+        if (!prefill_prompt_with_mtp(eng, mtp_eng.get(), ids.data(), static_cast<int>(ids.size()), o.max_tokens,
+                                     spans.empty() ? nullptr : spans.data(), spans.size(), first_tok, h_last_r39, model.cfg.hcD(), err)) {
+            std::fprintf(stderr, "prefill: %s\n", err.c_str());
+            return 1;
         }
         const double pf = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        std::printf("prefill %zu tokens: %.2f s (%.1f tok/s)\n", ids.size(), pf, ids.size() / std::max(1e-9, pf));
+        std::printf("prefill %zu tokens: %.3f s (%.1f tok/s)\n", ids.size(), pf, ids.size() / std::max(1e-9, pf));
+
+        std::vector<int> out;
+        MtpStats ms{};
         const auto t1 = std::chrono::steady_clock::now();
-        for (int g = 0; g < o.gen; ++g) {
-            const int tok = static_cast<int>(std::max_element(lg.begin(), lg.begin() + V) - lg.begin());
-            out.push_back(tok);
-            if (!eng.forward(&tok, 1, 1, &lg, err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+        if (o.gen > 0) {
+            if (mtp_eng) {
+                float* d_r39 = nullptr;
+                cudaMalloc(reinterpret_cast<void**>(&d_r39), h_last_r39.size() * sizeof(float));
+                cudaMemcpy(d_r39, h_last_r39.data(), h_last_r39.size() * sizeof(float), cudaMemcpyHostToDevice);
+                const bool ok = mtp_eng->generate_greedy(eng, first_tok, d_r39, o.gen, o.mtp_steps, out, ms, err);
+                cudaFree(d_r39);
+                if (!ok) { std::fprintf(stderr, "mtp generate: %s\n", err.c_str()); return 1; }
+            } else {
+                int tok = first_tok;
+                out.push_back(tok);
+                std::vector<int> top1;
+                for (int g = 1; g < o.gen; ++g) {
+                    if (!eng.forward_top1(&tok, 1, top1, err)) { std::fprintf(stderr, "decode: %s\n", err.c_str()); return 1; }
+                    tok = top1[0];
+                    out.push_back(tok);
+                }
+            }
         }
         const double dg = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
         std::printf("ids:");
         for (int t : out) std::printf(" %d", t);
         std::printf("\n");
-        if (o.gen) std::printf("decode %d tokens: %.2f s (%.2f tok/s)\n", o.gen, dg, o.gen / std::max(1e-9, dg));
+        if (o.gen > 1) {
+            std::printf("decode %d tokens: %.3f s (%.2f tok/s)", o.gen - 1, dg, (o.gen - 1) / std::max(1e-9, dg));
+            if (mtp_eng && ms.verify_cycles > 0) {
+                std::printf(" [MTP cycles=%d acc=%d/%d (%.1f%%) tok/verify=%.2f]",
+                            ms.verify_cycles, ms.draft_accepted, ms.draft_proposed,
+                            100.0 * ms.draft_accepted / std::max(1, ms.draft_proposed),
+                            static_cast<double>(o.gen - 1) / ms.verify_cycles);
+            }
+            std::printf("\n");
+        }
+
+        // Optional Gate G5 self-verification: re-run plain greedy decode on the exact same prompt and assert 100% token identity
+        if (o.mtp_check && mtp_eng && o.gen > 0) {
+            eng.reset();
+            int p_first = 0;
+            std::vector<float> dummy_r39;
+            if (!prefill_prompt_with_mtp(eng, nullptr, ids.data(), static_cast<int>(ids.size()), o.max_tokens,
+                                         spans.empty() ? nullptr : spans.data(), spans.size(), p_first, dummy_r39, model.cfg.hcD(), err)) {
+                std::fprintf(stderr, "mtp-check plain prefill: %s\n", err.c_str());
+                return 1;
+            }
+            std::vector<int> plain_out = {p_first};
+            int tok = p_first;
+            std::vector<int> top1;
+            for (int g = 1; g < o.gen; ++g) {
+                if (!eng.forward_top1(&tok, 1, top1, err)) { std::fprintf(stderr, "mtp-check plain decode: %s\n", err.c_str()); return 1; }
+                tok = top1[0];
+                plain_out.push_back(tok);
+            }
+            const bool same = (out == plain_out);
+            std::printf("MTP-CHECK %s: %zu/%zu greedy tokens identical (acc1=%.3f acc2=%.3f)\n",
+                        same ? "PASS" : "FAIL",
+                        [&]() { size_t m = 0; while (m < out.size() && m < plain_out.size() && out[m] == plain_out[m]) ++m; return m; }(),
+                        out.size(),
+                        ms.step_proposed[0] ? static_cast<double>(ms.step_accepted[0]) / ms.step_proposed[0] : 0.0,
+                        ms.step_proposed[1] ? static_cast<double>(ms.step_accepted[1]) / ms.step_proposed[1] : 0.0);
+            if (!same) return 1;
+        }
         return 0;
     }
 
@@ -436,7 +688,6 @@ int main(int argc, char** argv) {
             bool nan = false;
             int a = 0;
             while (a < P - 1) {
-                // Ensure chunk boundary `co` isn't split across a forward call that needs logits only for [co, b)
                 int n = std::min(o.max_tokens, P - 1 - a);
                 if (a < co && a + n > co) n = co - a;
                 if (a >= co && a < co + rows && a + n > co + rows) n = (co + rows) - a;
@@ -469,7 +720,7 @@ int main(int argc, char** argv) {
                 g << "{\"nan\": " << (nan ? "true" : "false") << "}\n";
             }
             const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            std::printf("job %s: %d tokens, %.1f s%s\n", id.c_str(), P, s, nan ? " NAN" : "");
+            std::printf("job %s: %d tokens, %.2f s%s\n", id.c_str(), P, s, nan ? " NAN" : "");
             std::fflush(stdout);
             ++n_jobs;
         }

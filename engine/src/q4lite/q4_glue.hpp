@@ -29,5 +29,20 @@ void ple_gate(const float* key_n, const float* q_n, const float* value, int N, i
 // h[t][ch] += gv[t][ch] + silu( sum_j w[ch][j] * x[t - (K-1-j)*dil][ch] ), x = gvn (the group-normed gv) with the history before the call hist [hc*D][(K-1)*dil]
 // (oldest first; zeros at the start of a sequence); hist is advanced to the last (K-1)*dil inputs.  scratch: hc*D*(K-1)*dil floats.
 void ple_conv_add(float* h, const float* gv, const float* gvn, const float* w, float* hist, float* scratch, int N, int ch, int K, int dil, cudaStream_t s);
+void ple_hist_advance(const float* gvn, float* hist, float* scratch, int N, int ch, int K, int dil, cudaStream_t s);
+
+// ---- MTP / Loop / Vision / Argmax helpers ----
+void rmsnorm_1pw(const float* x, const float* w_raw, int N, int D, float eps, float* y, cudaStream_t s);
+void mtp_add_emb(float* r_m, const float* e2, int N, int hc, int D, cudaStream_t s);
+void swiglu_f32(const float* g, const float* u, int total, float* out, cudaStream_t s);
+void argmax_rows(const float* logits, int N, int V, int* out_ids, cudaStream_t s);
+
+void loop_delta_rmsnorm(const float* r_exit, const float* r_entry, const float* w_raw, int N, int HD, float eps, float* dn, cudaStream_t s);
+void loop_silu(float* x, int total, cudaStream_t s);
+void loop_gate_add(const float* r_entry, const float* upd, const float* gate_w, int N, int HD, float* r_mixed, cudaStream_t s);
+void loop_scale_add(float* y, const float* dy, const float* d_omega, float fixed_scale, int N, int D, cudaStream_t s);
+
+void bias_gelu_erf(float* x, const float* b, int N, int D, cudaStream_t s);
+void bias_add(float* x, const float* b, int N, int D, cudaStream_t s);
 
 }  // namespace strata::q4lite::gpu

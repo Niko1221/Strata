@@ -334,7 +334,66 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     return true;
 }
 
+bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
+    std::vector<DevMat*> mats;
+    auto add = [&](DevMat& m) { if (m.p && m.code == 8 && m.cols % 64 == 0) mats.push_back(&m); };
+    add(head);
+    add(mixer.down); add(mixer.up);
+    for (Layer& L : layers) {
+        add(L.hc_attn.down); add(L.hc_attn.up); add(L.hc_attn.inject);
+        add(L.hc_mlp.down); add(L.hc_mlp.up); add(L.hc_mlp.inject);
+        add(L.gdn.out);
+        add(L.attn.q); add(L.attn.k); add(L.attn.v); add(L.attn.o); add(L.attn.ix_qk);
+        add(L.moe.sh_down);
+        add(L.ple.key); add(L.ple.value);
+    }
+    auto al256 = [](size_t x) { return (x + 255) & ~size_t(255); };
+    uint64_t need = 0;
+    for (DevMat* m : mats) need += al256(static_cast<size_t>(m->rows) * m->cols) + al256(static_cast<size_t>(m->rows) * (m->cols / 64) * 4);
+    size_t freeb = 0, totalb = 0;
+    cudaMemGetInfo(&freeb, &totalb);
+    if (need + keep_free > freeb) return true;   // not enough room: keep plain S8_K GEMV
+#if defined(STRATA_USE_SYCL)
+    // Stay below 20 GiB total device usage on Level Zero unless explicitly forced (avoids >20 GiB 2 MiB page-alias driver quirk)
+    if (!std::getenv("STRATA_Q4_PACK_FORCE") && (trunk_bytes + expert_bytes + need > (19ull << 30))) return true;
+#endif
+    constexpr size_t kSlabCap = 1ull << 30;
+    size_t i0 = 0;
+    while (i0 < mats.size()) {
+        size_t slab_sz = 0, i1 = i0;
+        while (i1 < mats.size()) {
+            const size_t item = al256(static_cast<size_t>(mats[i1]->rows) * mats[i1]->cols) +
+                                al256(static_cast<size_t>(mats[i1]->rows) * (mats[i1]->cols / 64) * 4);
+            if (slab_sz + item > kSlabCap && i1 > i0) break;
+            slab_sz += item;
+            ++i1;
+        }
+        uint8_t* slab = nullptr;
+        cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&slab), slab_sz);
+        if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (packed S8_K slab)"); return false; }
+        packed_bufs_.push_back(slab);
+        size_t cur = 0;
+        for (size_t j = i0; j < i1; ++j) {
+            DevMat* m = mats[j];
+            const size_t qb = al256(static_cast<size_t>(m->rows) * m->cols);
+            const size_t eb = al256(static_cast<size_t>(m->rows) * (m->cols / 64) * 4);
+            int8_t* q = reinterpret_cast<int8_t*>(slab + cur); cur += qb;
+            float* ep = reinterpret_cast<float*>(slab + cur);  cur += eb;
+            ling32::gpu::repack_s8(m->p, m->rows, m->cols, q, ep, nullptr);
+            m->qp = q;
+            m->ep = ep;
+        }
+        packed_bytes += slab_sz;
+        i0 = i1;
+    }
+    cudaDeviceSynchronize();
+    return true;
+}
+
 void GpuModel::release() {
+    for (void* p : packed_bufs_) if (p) cudaFree(p);
+    packed_bufs_.clear();
+    packed_bytes = 0;
     if (arena_) cudaFree(arena_);
     if (sec4_) cudaFree(sec4_);
     for (uint8_t* p : sec4_chunks_) if (p) cudaFree(p);
