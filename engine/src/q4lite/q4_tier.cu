@@ -1,5 +1,6 @@
 // src/q4lite/q4_tier.cu - GpuModel::load_experts: the routed experts split between a VRAM pool and pinned host memory (see q4_tier.hpp)
 #include "q4_model.hpp"
+#include "q4_tier.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -13,6 +14,33 @@ namespace {
 constexpr size_t kStage = 64ull << 20;
 std::string cuda_err(cudaError_t e, const std::string& what) { return what + ": " + cudaGetErrorString(e); }
 }  // namespace
+
+uint64_t q4_free_device_bytes(int device, uint64_t* total_bytes, bool* integrated) {
+    cudaSetDevice(device);
+    size_t fr = 0, tot = 0;
+    cudaMemGetInfo(&fr, &tot);
+    int integ = 0;
+    cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, device);
+    if (total_bytes) *total_bytes = tot;
+    if (integrated) *integrated = integ != 0;
+#ifdef __linux__
+    if (integ) {   // unified memory: the page cache of the model file is reclaimable but cudaMemGetInfo counts it as used
+        if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+            char line[256];
+            unsigned long long kb = 0;
+            while (std::fgets(line, sizeof line, f))
+                if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) break;
+            std::fclose(f);
+            if (kb) {
+                const uint64_t avail = kb * 1024ull, os = 6ull << 30;
+                if (total_bytes) *total_bytes = std::max<uint64_t>(*total_bytes, avail);
+                return avail > os ? avail - os : 0;
+            }
+        }
+    }
+#endif
+    return fr;
+}
 
 bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string& err) {
     if (cudaSetDevice(device_) != cudaSuccess) { err = "cudaSetDevice failed"; return false; }
@@ -147,3 +175,10 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
 }
 
 }  // namespace strata::q4lite
+
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+// the HIP shim routes cudaMemGetInfo through the main engine's WDDM-budget helper (src/core/device.cu); this standalone engine uses the runtime's own numbers (as src/ling32 does)
+namespace strata::hip_compat {
+hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes) { return hipMemGetInfo(free_bytes, total_bytes); }
+}  // namespace strata::hip_compat
+#endif

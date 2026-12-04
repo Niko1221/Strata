@@ -27,7 +27,59 @@ TAG = "qwen4-35b-a3b-"                # run config file: strata-qwen4-35b-a3b-co
 ARCH = "qwen4exp_q4_lite"
 SHAPE = "q4_lite"                     # the engine component is the shape q4_lite: component:strata-q4-lite (strata_control/shape_engine.py)
 COMPONENT = "strata-q4-lite"
-EXE = "strata.exe" if os.name == "nt" else "strata"          # the shape engine is a compile of the Strata engine program (shape_engine.exe_name)
+#: ONE component, two programs in its folder (packaging decision 2026-12-04): `strata` is the qwen4exp engine at the q4_lite geometry (the Unsloth GGUF build) and `strata-q4-lite` is SHIP's
+#: standalone host (the owner's .strata builds Compact / Balanced / Ultra; `strata-q4-lite --version` prints `strata-q4-lite <version>`). The run config's exe names the one its source needs.
+GGUF_PROGRAM = "strata"
+STRATA_PROGRAM = "strata-q4-lite"
+#: The first component version that holds STRATA_PROGRAM: 0.2.26 stamps ONE engine version, 0.1.74, on every engine and on Control (the coordinator's decision, as 0.2.25 stamped 0.1.73), the shape
+#: component strata-q4-lite included.  An older installed component says "needs a newer engine" for the .strata builds even when the file is there (engine_has_program).
+QWEN4_STRATA_ENGINE_MIN = "0.1.74"
+
+
+def program_file(program: str) -> str:
+    """The program's file name on this platform: "strata" -> "strata.exe" on Windows."""
+    return program + (".exe" if os.name == "nt" else "")
+
+
+EXE = program_file(GGUF_PROGRAM)                             # the GGUF build's program (shape_engine.exe_name("q4_lite"))
+STRATA_EXE = program_file(STRATA_PROGRAM)
+
+
+def exe_reference(build=None) -> str:
+    """The run config's `exe` of a build: "component:strata-q4-lite" for the GGUF build (the component's own program, `strata`: byte-identical to what setup wrote before),
+    "component:strata-q4-lite/strata-q4-lite" for the .strata builds (the same folder, the standalone host)."""
+    from strata_control import engine_component as ec
+    return ec.program_reference(COMPONENT, "" if is_gguf_build(build) or build not in BUILDS else STRATA_PROGRAM)
+
+
+def program_of(exe) -> str:
+    """Which program a run config's exe asks for: "strata-q4-lite" (a .strata build), "strata" (the plain reference or a path to it), "" for something else."""
+    from strata_control import engine_component as ec
+    text = str(exe or "")
+    if ec.is_reference(text):
+        name, program = ec.split_reference(text)
+        return (program or GGUF_PROGRAM) if name == COMPONENT else ""
+    base = text.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    base = base[:-4] if base.endswith(".exe") else base
+    return base if base in (GGUF_PROGRAM, STRATA_PROGRAM) else ""
+
+
+def engine_has_program(components=None, program: str = STRATA_PROGRAM) -> bool | None:
+    """Does the installed q4_lite component hold `program` (and, once QWEN4_STRATA_ENGINE_MIN is set, is it that version or newer)?  None when no component is installed here (nothing to
+    judge: the install fetches it), False when the newest installed one lacks it: the Models panel then says "needs a newer engine" for a .strata build.  Reads the manifests only, never raises."""
+    try:
+        from strata_control import engine_component as ec, shape_engine
+        have = shape_engine.installed(SHAPE, components)
+        if not have:
+            return None
+        newest = have[-1]
+        if not ec.program_path(newest.exe, program).is_file():
+            return False
+        if QWEN4_STRATA_ENGINE_MIN and ec._version_key(newest.version) < ec._version_key(QWEN4_STRATA_ENGINE_MIN):
+            return False
+        return True
+    except Exception:                                        # noqa: BLE001 - a missing or damaged folder: not judged
+        return None
 TITLE = "Qwen Qwen4-35B-A3B"
 BY = "Strata's own quantization of Qwen's model"
 BUILDS = ("Compact", "Balanced", "Ultra")
@@ -163,6 +215,15 @@ STRATA_SPEC_ARGS = ["--spec", "4"]            # with --mtp PATH on a strata buil
 STRATA_LOOP_PASSES = "2"                      # `--loop 2`
 STRATA_LOOP_FLAGS = (STRATA_BUILD_FLAGS["loop"], STRATA_BUILD_FLAGS["loop_file"])
 ALL_LOOP_FLAGS = ENGINE_LOOP_FLAGS + STRATA_LOOP_FLAGS         # every Loop flag of either source: stripped together when Loop is off or not ready
+#: THE flags of `strata-q4-lite --serve` (SHIP, GATE-Q4-SERVE; any other flag exits 2): {flag: values taken}.  Aliases the engine accepts: --native = --model, --max-context = --max-ctx, --gpu = --device.
+STRATA_SERVE_FLAGS = {"--model": 1, "--native": 1, "--ple-gguf": 1, "--max-ctx": 1, "--max-context": 1, "--device": 1, "--gpu": 1, "--chunk": 1, "--max-tokens": 1, "--eos": 1,
+                      "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1}
+#: flags the engine ACCEPTS AND IGNORES (it prints a stderr note): the launcher's and the GGUF build's spellings of options this engine does not have yet.  Serve leaves them out of the start, quietly.
+STRATA_SERVE_IGNORED = frozenset({"--mtp", "--vision", "--loop", "--loop-file", "--loop-adapter", "--loop-passes", "--loop-coda", "--loop-direct-t1", "--spec", "--spec-min-p", "--conversation-cache-mib",
+                                  "--ple-io", "--threads", "--batch", "--logits-rows", "--kv-init", "--tail-role-token", "--session-save-reclaim", "--no-mmap", "--ple-ram"})
+#: the GEN keys the engine takes (a request sends nothing else; hold=, logprobs=, image= and the loop keys are answered ERR): serve/server.py StrataEngine.sampling_keys(q4s=True)
+STRATA_GEN_KEYS = ("temperature", "top_p", "top_k", "min_p", "seed", "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "pen_from", "thinking")
+STRATA_TOP_K_CAP = 64
 STRATA_COMING_NOTE = "Coming with the engine: the draft layer (MTP) and picture reading are not in the engine for this build yet. They stay off for now."
 STRATA_SERVE_NOTE = "The engine's server mode is not in this build yet: this build starts when the engine for it is updated."
 

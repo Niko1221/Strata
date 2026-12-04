@@ -20,16 +20,23 @@ export function engineTooOld(installed, minimum, source = null) {
   return false;
 }
 
+/** A size that names the program it runs on (Qwen4's .strata builds: `strata-q4-lite` inside the q4_lite engine folder, `engine_has_program` from the catalog) needs a newer engine
+ *  when the installed folder lacks it. Only an explicit false counts: a catalog without the field, or null (no engine installed yet), never marks a size. */
+export function lacksProgram(size) {
+  return size?.engine_has_program === false;
+}
+
 /** The catalog with `needsNewerEngine` on every size the installed engine cannot read. */
 export function markEngine(catalog, engine) {
   if (!catalog || !Array.isArray(catalog.families)) return catalog;
   const version = engine?.version ?? null, source = engine?.source ?? null;
-  return { ...catalog, families: catalog.families.map(f => ({ ...f, sizes: (f.sizes ?? []).map(s => ({ ...s, needsNewerEngine: engineTooOld(version, s.engine_min, source) })) })) };
+  return { ...catalog, families: catalog.families.map(f => ({ ...f, sizes: (f.sizes ?? []).map(s => ({ ...s, needsNewerEngine: lacksProgram(s) || engineTooOld(version, s.engine_min, source) })) })) };
 }
 
 /** The plain sentence for a refused install or load, or null when the engine is new enough. */
 export function engineRefusal(catalog, modelId, engine) {
   const size = catalog?.families?.flatMap(f => f.sizes ?? []).find(s => s.id === modelId);
   if (!size?.needsNewerEngine) return null;
+  if (lacksProgram(size)) return `This model needs a newer engine: ${size.model} runs on a program the installed engine does not have yet. Update the engine in Settings, then try again.`;
   return `This model needs a newer engine: ${size.model} needs engine ${size.engine_min} or newer, and this one is ${engine?.version}. Update the engine in Settings, then try again.`;
 }

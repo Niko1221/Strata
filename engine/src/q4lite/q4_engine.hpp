@@ -33,7 +33,13 @@ struct EngineOptions {
     std::string loop_file;       // Qwen4-35B-A3B-Loop.safetensors
     std::string loop_coda = "universal";   // coda LoRA set: "compact" for the Compact tier, "universal" for Balanced / Ultra
     int loop_core_start = 12, loop_core_end = 28;   // set from the file when it is loaded (the mixers' extra state slots follow it)
-    int moe_tc_min_n = 16;       // routed experts of batches with at least this many tokens: grouped tensor-core kernels (0 = per-pair)
+    int kv_format = 0;           // --kv: 0 fp16 (default), 1 int8, 2 fp8 (E4M3), 3 k8v4, 4 q4_0 - the attention layers' K/V pools (q4_attn.hpp AttnKvFormat)
+    int moe_tc_min_n = 16;       // routed experts of batches with at least this many tokens: grouped kernels (0 = per-pair)
+    int tc_min_n = -1;           // dense S_K projections of batches with at least this many tokens: Ling's tensor-core GEMM (0 = the scalar GEMV; -1 = STRATA_Q4_TC_MIN_N, else the default)
+    int tc_mode = -1;            // precision of the tensor-core paths (ling32 g_tc_mode: bit 0 three-term activation split, bit 1 fresh accumulator per MMA; -1 = STRATA_Q4_TC_MODE, else 0)
+    int moe_tc = -1;             // routed experts of prefill batches on the tensor-core grouped kernels (0 = scalar grouped kernels; -1 = STRATA_Q4_MOE_TC, else the default)
+    int moe_tc_min_tokens = -1;  // ... from this many tokens per batch (-1 = STRATA_Q4_MOE_TC_MIN_N, else 64)
+    int moe_tc_mode = -1;        // activation split of the expert tensor-core kernels: 0 = hi + lo fp16 (22 bits), 1 = three terms, 4 = fp16 activations (-1 = STRATA_Q4_MOE_TC_MODE, else 0)
 };
 
 class Mixers;   // q4_mixers.hpp
@@ -52,9 +58,23 @@ public:
     void reset();                        // empty context: position 0, zero recurrent state / histories / caches
     int pos() const { return pos_; }
     // Runs ids[0..N) at positions pos .. pos+N-1.  Logits of the LAST n_logits of them go to `logits` [n_logits][V].
-    bool forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err);
+    // argmax_out (optional, n_logits ints): the greedy token of each returned logits row, computed on the device (logits may then be null: no logits D2H)
+    bool forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out = nullptr);
     // the residual streams [N][hc*D] after the last layer for the last forward() (for the R39 comparison)
     bool last_streams(std::vector<float>& out, int rows, std::string& err);
+    // the ids of the NEXT forward() call (a prefill chunk): the engine gathers their PLE rows on the host while the GPU runs the current chunk.  Optional; one use (cleared by forward and reset).
+    void hint_next(const int* ids, int n);
+
+    // ---- speculative decoding (MTP): a verify window.  forward_spec runs ids[0..N) (N >= 2, <= 16; the last committed token's successor + the drafts) as ONE window at the
+    // next positions with the mixers' checkpoint armed, and returns the greedy token of EVERY row in argmax_out[0..N).  The state is then provisional: spec_commit(n_keep) keeps
+    // the first n_keep tokens (1 <= n_keep <= N): the GDN / attention mixers are rolled back to that prefix (Mixers::rollback), the PLE conv history and the PLE context
+    // (the last two tokens) are restored from the snapshot taken before the window and replayed for the kept tokens, pos() = start + n_keep.  A window not followed by
+    // spec_commit must not be followed by anything else.
+    bool forward_spec(const int* ids, int N, int* argmax_out, std::string& err);
+    bool spec_commit(int n_keep, std::string& err);
+    // device [rows][hc*D]: the residual streams after layer 39 of the last forward() / forward_spec() (the MTP drafter's input); valid until the next forward
+    const float* streams_dev() const;
+    cudaStream_t stream() const;
 
     // test hook: named intermediates "L<il>.<tag>" of the last forward() when opt.capture: [N][width] floats
     const std::map<std::string, std::vector<float>>& captures() const { return cap_; }

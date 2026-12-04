@@ -446,7 +446,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                 sxp_ye_ = cx_->alloc(4 * (size_t) b.C * TOPK * N);
                 sxp_g_ = cx_->alloc(4 * (776 + (size_t) b.C * TOPK));
             }
-            struct SxArgs { int32_t layer_base, topk, n_embd, n_ff, n_tok; } sa{l * nexp_, TOPK, N, NFF, nT};
+            struct SxArgs { int32_t layer_base, topk, n_embd, n_ff, n_tok, sxd; } sa{l * nexp_, TOPK, N, NFF, nT, 1};
             const uint32_t npair = (uint32_t) nT * TOPK;
             const int nn = N;
             D(P_(lsx_, "q4m_fwht128"), {mtl::Arg::B(b.mixed), mtl::Arg::B(sxp_xr_), mtl::Arg::V(nn)}, (uint32_t) ((N / 128 + 3) / 4), (uint32_t) nT, 128);

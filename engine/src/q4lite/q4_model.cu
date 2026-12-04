@@ -1,5 +1,6 @@
 // src/q4lite/q4_model.cu - see q4_model.hpp
 #include "q4_model.hpp"
+#include "q4_tier.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -211,7 +212,7 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     trunk_bytes = 0;
     layers.clear();
     size_t freeb = 0, totalb = 0;
-    cudaMemGetInfo(&freeb, &totalb);
+    freeb = static_cast<size_t>(q4_free_device_bytes(device_, nullptr)); (void)totalb;
     const uint64_t need = arena_size_ + (opt.load_experts ? f.section_bytes(4) : 0) + opt.reserve_bytes;
     if (need > freeb) {
         err = "not enough device memory: need " + std::to_string(need >> 20) + " MiB (trunk " + std::to_string(arena_size_ >> 20) + " + experts " +
@@ -280,7 +281,7 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
     uint64_t need = 0;
     for (DevMat* m : mats) need += static_cast<uint64_t>(m->rows) * m->cols + static_cast<uint64_t>(m->rows) * (m->cols / 64) * 4;
     size_t freeb = 0, totalb = 0;
-    cudaMemGetInfo(&freeb, &totalb);
+    freeb = static_cast<size_t>(q4_free_device_bytes(device_, nullptr)); (void)totalb;
     if (need + keep_free > freeb) return true;   // not enough room: the plain S8_K GEMV stays
     for (DevMat* m : mats) {
         const size_t qb = static_cast<size_t>(m->rows) * m->cols, eb = static_cast<size_t>(m->rows) * (m->cols / 64) * 4;

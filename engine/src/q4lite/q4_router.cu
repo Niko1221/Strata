@@ -5,6 +5,10 @@
 
 #include <cstdint>
 
+#if defined(STRATA_USE_HIP)
+__device__ __forceinline__ float __ldcg(const float* p) { return __builtin_nontemporal_load(p); }   // HIP has no __ldcg: a cache-global load
+#endif
+
 namespace strata::q4lite::gpu {
 
 namespace {

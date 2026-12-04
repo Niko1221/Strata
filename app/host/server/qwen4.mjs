@@ -128,7 +128,7 @@ export const qwen4ModelArg = config => {
 export const QWEN4_READY_S = 900;
 /** How long the engine may take to end when it is stopped (seconds, the run's --shutdown-timeout): the PLE table is released with it. */
 export const QWEN4_DRAIN_S = 45;
-export const isQwen4 = config => config?.arch === QWEN4_ARCH || config?.exe === `component:${QWEN4_COMPONENT}` || /(^|[\\/:])strata-q4-lite(\.exe)?$/i.test(String(config?.exe ?? ''));
+export const isQwen4 = config => config?.arch === QWEN4_ARCH || String(config?.exe ?? '').split('/')[0] === `component:${QWEN4_COMPONENT}` || /(^|[\\/:])strata-q4-lite(\.exe)?$/i.test(String(config?.exe ?? ''));
 export const isQwen4Family = family => family === QWEN4_FAMILY;
 /** A loaded instance (or a model id / API model id): Qwen4-35B-A3B. */
 export const isQwen4Instance = instance => instance?.arch === QWEN4_ARCH || /^qwen4-35b-a3b/i.test(String(instance?.model ?? instance?.apiModelId ?? ''));
