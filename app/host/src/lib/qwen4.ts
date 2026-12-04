@@ -3,6 +3,8 @@
  * terminal/strata_control/qwen4_fit.py, and tests/qwen4-family.test.mjs reads that file and pins the numbers below to it).
  */
 export const QWEN4_FAMILY = 'qwen4-35b-a3b';
+/** THE Loop switch (qwen4_family.py LOOP_ENGINE_READY; server/qwen4.mjs mirrors it; tests/qwen4-family.test.mjs pins them together): false = "Loop (2 steps) - coming soon", disabled. */
+export const QWEN4_LOOP_ENGINE_READY = false;
 export const QWEN4_BUILDS = ['Compact', 'Balanced', 'Ultra'] as const;
 export type Qwen4Build = typeof QWEN4_BUILDS[number];
 /** The fourth build, Unsloth's UD-Q4_K_XL GGUF (qwen4_family.GGUF_BUILD): listed after the three, never recommended, no PLE choice of its own. */

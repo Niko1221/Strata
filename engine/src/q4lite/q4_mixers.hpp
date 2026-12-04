@@ -31,6 +31,13 @@ public:
     virtual size_t state_bytes() const { return 0; }
     // after a run of CUDA-graph decode steps (the GDN layers were not called on the host): bring the GDN layers' host position counters to `pos`
     virtual void sync_gdn_pos(int pos) { (void)pos; }
+    // CUDA-graph decode (N = 1): decode_graph_ok() says the attention layers can be captured.  Before EVERY graph launch (also the first) call set_decode_pos(pos, s) on the
+    // launch stream (one tiny kernel: the position and step record live in device memory); attn_decode() is attn() for N = 1 at that device position: it launches only kernels
+    // with constant arguments and grids, so it may be inside a stream capture and replayed for every token (the host position argument is gone).  Do the first call eagerly
+    // (warm-up) before capturing; Mixers::init already warms the kernels up once.
+    virtual bool decode_graph_ok() const { return false; }
+    virtual bool set_decode_pos(int pos, cudaStream_t s, std::string& err) { (void)pos; (void)s; err = "decode graphs are not supported by these mixers"; return false; }
+    virtual bool attn_decode(int il, const float* x, const float* xr, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)y; (void)s; err = "attn_decode: not supported"; return false; }
 };
 
 // Defined by the implementation (q4_mixers_fn.cu): a new instance of the production mixers

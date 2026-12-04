@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 #include <vector>
 
 namespace strata::q4lite {
@@ -299,6 +300,57 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
         return false;
     }
     return launch_ok(err, "attn_run");
+}
+
+// ---- graph-capturable decode
+namespace {
+__global__ void decode_pos_kernel(int32_t* pos, int32_t* steps, int p, int budget, int ixb) {
+    const int i = threadIdx.x;
+    if (i < 16) pos[i] = p;
+    if (i == 0) {
+        const int n_kv = p + 1;
+        steps[K::kStepPos] = p;
+        steps[K::kStepNKv] = n_kv;
+        steps[K::kStepNBid] = n_kv / ixb;
+        steps[K::kStepWidth] = min(n_kv, budget + n_kv % ixb);
+    }
+}
+}  // namespace
+
+size_t attn_decode_dev_bytes() { return 128; }
+bool attn_decode_dev_assign(void* base, AttnDecodeDev& o) {
+    if (!base) return false;
+    o.pos = (int32_t*) base;
+    o.steps = (int32_t*) ((uint8_t*) base + 64);
+    return true;
+}
+void attn_decode_set_pos(const AttnShape& s, const AttnDecodeDev& d, int pos, cudaStream_t stream) {
+    decode_pos_kernel<<<1, 32, 0, stream>>>(d.pos, d.steps, pos, s.ix_budget, s.ixb);
+}
+
+bool attn_decode_dev(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const AttnDecodeDev& d, const float* q_proj, const float* k_proj,
+                     const float* v_proj, const float* idx_qk, float* out, cudaStream_t stream, std::string& err) {
+    if (!shape_ok(s, err)) return false;
+    if (s.nh > 16 || s.nkv > 16 || s.ixh > 16) { err = "attn_decode_dev: more than 16 rows per token"; return false; }
+    const K::QsaShapes q = qshapes(s);
+    const int qw = s.ixh * s.ixd;
+    try {
+        K::native_qsa_rms_norm_rope(q_proj, 2 * s.hd, w.q_g, sc.q, s.nh, s.hd, s.n_rot, kEps, K::rope_scaling(), d.pos, stream);
+        K::native_qsa_rms_norm_rope(k_proj, s.hd, w.k_g, sc.k, s.nkv, s.hd, s.n_rot, kEps, K::rope_scaling(), d.pos, stream);
+        split_idx_kernel<<<(unsigned) ((qw + s.ixd + 255) / 256), 256, 0, stream>>>(idx_qk, sc.qi, sc.raw, 1, qw, s.ixd);
+        K::native_qsa_rms_norm_rope(sc.qi, s.ixd, w.ixq_g, sc.qi, s.ixh, s.ixd, s.n_rot, kEps, K::rope_scaling(), d.pos, stream);
+        K::kv_append_step(st.k_pool, st.v_pool, st.page_table, d.steps, sc.k, v_proj, q, stream);
+        const K::QsaIndexerBuffers ib{st.ix_tail, st.ix_dead, st.ix_pooled, st.ix_block_pos};
+        K::native_qsa_indexer_append(sc.raw, d.steps + K::kStepPos, 0, w.ixk_g, kEps, ib, q, st.max_ctx, K::rope_scaling(), stream);
+        K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.qi, d.steps, 1, sc.max_blocks, q, sc.sel_scores, stream);          // capacity grid (active = -1)
+        K::qsa_block_topk(sc.sel_scores, d.steps, 1, sc.max_blocks, sc.cap, q, sc.sel_ids, stream);
+        K::qsa_decode_attn_batch(sc.q, pools_of(st), sc.sel_ids, d.steps, sc.cap, q, sc.attn_scratch, sc.attn, 1, stream);
+        K::native_qsa_gate_apply(sc.attn, q_proj, out, s.nh, s.hd, stream);
+    } catch (const std::exception& e) {
+        err = std::string("attn_decode_dev: ") + e.what();
+        return false;
+    }
+    return launch_ok(err, "attn_decode_dev");
 }
 
 bool attn_rollback(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, AttnVerifyBuf& vb, int n_keep, cudaStream_t stream, std::string& err,

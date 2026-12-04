@@ -185,7 +185,11 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
     conv_hist_kernel<<<(C + 127) / 128, 128, 0, stream>>>(st.hist, qkv, N, C);
     if (!launch_ok(err, "gdn_run(conv)")) return false;
     // the 64-token chunks (FP32 chunk-parallel scan, prefill/gdn_chunk.cu) then the remainder through the window kernels in groups of <= 16
+#if defined(STRATA_USE_HIP)
+    const int T64 = 0;   // HIP: the 64-token chunk scan (prefill/gdn_chunk.cu) is CUDA only; the window kernels below take every token
+#else
     const int T64 = N / 64 * 64;
+#endif
     if (T64 > 0) {
         strata::prefill::gdn_chunk_recurrence(st.S, sc.h, sc.gate, sc.beta, sc.oc, T64, stream);
         out_norm_kernel<<<T64 * s.hv, S, 0, stream>>>(sc.oc, z, w.norm, y, kEps);

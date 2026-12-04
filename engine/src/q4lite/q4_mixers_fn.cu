@@ -51,7 +51,7 @@ public:
         size_t per_attn = al(attn_state_bytes(as_, max_ctx_)) + al((size_t) (2 * as_.hd + 2 * as_.ixd) * 4) + al(attn_verify_bytes(as_));
         int n_g = 0, n_a = 0;
         for (int il = 0; il < nl; ++il) (c.is_full[il] ? n_a : n_g)++;
-        total = proj + gsc + asc + per_gdn * n_g + per_attn * n_a;
+        total = proj + gsc + asc + al(attn_decode_dev_bytes()) + per_gdn * n_g + per_attn * n_a;
         MX_CK(cudaMalloc(&arena_, total), err);
         arena_bytes_ = total;
         uint8_t* p = (uint8_t*) arena_;
@@ -69,6 +69,7 @@ public:
         pj_r_ = (float*) take((size_t) maxn_ * c.val_dim() * 4);
         gdn_assign_scratch(take(gsc));
         if (!attn_scratch_assign(as_, maxn_, max_ctx_, take(asc), asc_)) { err = "attn scratch"; return false; }
+        if (!attn_decode_dev_assign(take(attn_decode_dev_bytes()), dec_)) { err = "attn decode buffers"; return false; }
         for (int il = 0; il < nl; ++il) {
             if (!c.is_full[il]) {
                 G& g = gdn_[il];
@@ -93,11 +94,30 @@ public:
             }
         }
         MX_CK(cudaDeviceSynchronize(), err);
+        // warm-up of the graph-capturable decode kernels (lazy attributes / statics must not first run inside a stream capture)
+        {
+            int first = -1;
+            for (int il = 0; il < nl && first < 0; ++il) if (c.is_full[il]) first = il;
+            if (first >= 0) {
+                cudaMemset(pj_q_, 0, (size_t) 2 * c.q_dim() * 4); cudaMemset(pj_k_, 0, (size_t) c.kv_dim() * 4); cudaMemset(pj_v_, 0, (size_t) c.kv_dim() * 4);
+                cudaMemset(pj_ix_, 0, (size_t) as_.ix_width() * 4);
+                attn_decode_set_pos(as_, dec_, 0, 0);
+                if (!attn_decode_dev(as_, attn_[first].w, attn_[first].st, asc_, dec_, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, 0, err)) {
+                    std::fprintf(stderr, "q4lite: graph-capturable attention decode unavailable (%s): attention layers stay eager\n", err.c_str());
+                    err.clear();
+                    cudaGetLastError();
+                    dec_ok_ = false;
+                } else {
+                    MX_CK(cudaDeviceSynchronize(), err);
+                }
+            }
+        }
         reset();
         MX_CK(cudaDeviceSynchronize(), err);
         return true;
     }
 
+    bool dec_ok_ = true;   // the device-position decode attention passed its warm-up
     void destroy() override {
         if (arena_) { cudaDeviceSynchronize(); cudaFree(arena_); arena_ = nullptr; }
         if (global_) { attn_global_release(); global_ = false; }
@@ -123,7 +143,7 @@ public:
             pos_[il] += pending_n_[il];
             g.pending = false;
         }
-        if (pos0 != pos_[il]) { err = "gdn: position " + std::to_string(pos0) + " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[il]); return false; }
+        // (no position check for GDN layers: graph decode replays them without the host)
         if (N < 1 || N > maxn_) { err = "gdn: N out of range"; return false; }
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
@@ -150,7 +170,7 @@ public:
         A& a = attn_[il];
         if (!a.st.k_pool) { err = "attn: layer " + std::to_string(il) + " is not an attention layer"; return false; }
         if (a.pending) { a.pending = false; pos_[il] += pending_n_[il]; }   // previous window accepted in full
-        if (pos0 != pos_[il]) { err = "attn: position " + std::to_string(pos0) + " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[il]); return false; }
+        if (pos0 != pos_[il]) { err = "attn: position " + std::to_string(pos0) + " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[il]) + " (after graph decode steps call set_decode_pos for each token)"; return false; }
         if (N < 1 || N > maxn_) { err = "attn: N out of range"; return false; }
         const AttnLayer& W = m_->layers[il].attn;
         const Q4Cfg& c = m_->cfg;
@@ -164,6 +184,34 @@ public:
         if (vm) { a.pending = true; pending_n_[il] = N; } else pos_[il] = pos0 + N;
         L::fwht128(pj_o_, pj_r_, N, c.q_dim(), s);
         gemv_dense(W.o, pj_r_, N, y, D_, s);
+        return true;
+    }
+
+    bool decode_graph_ok() const override { return m_ != nullptr && !verify_mode_ && dec_ok_; }
+
+    // the position of the next decode token goes to the device (one 1-thread kernel); the host trackers move to the position after it
+    bool set_decode_pos(int pos, cudaStream_t s, std::string& err) override {
+        if (!m_ || pos < 0 || pos >= max_ctx_) { err = "set_decode_pos: position out of range (max_ctx " + std::to_string(max_ctx_) + ")"; return false; }
+        attn_decode_set_pos(as_, dec_, pos, s);
+        for (size_t il = 0; il < pos_.size(); ++il) pos_[il] = pos + 1;
+        return true;
+    }
+
+    // attn() for N = 1 at the device position: capturable (see q4_attn.hpp), the host position argument is gone
+    bool attn_decode(int il, const float* x, const float* xr, float* y, cudaStream_t s, std::string& err) override {
+        namespace L = strata::ling32::gpu;
+        A& a = attn_[il];
+        if (!a.st.k_pool) { err = "attn_decode: layer " + std::to_string(il) + " is not an attention layer"; return false; }
+        const AttnLayer& W = m_->layers[il].attn;
+        const Q4Cfg& c = m_->cfg;
+        (void) x;
+        gemv_dense(W.q, xr, 1, pj_q_, 2 * c.q_dim(), s);
+        gemv_dense(W.k, xr, 1, pj_k_, c.kv_dim(), s);
+        gemv_dense(W.v, xr, 1, pj_v_, c.kv_dim(), s);
+        gemv_dense(W.ix_qk, xr, 1, pj_ix_, as_.ix_width(), s);
+        if (!attn_decode_dev(as_, a.w, a.st, asc_, dec_, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, s, err)) return false;
+        L::fwht128(pj_o_, pj_r_, 1, c.q_dim(), s);
+        gemv_dense(W.o, pj_r_, 1, y, D_, s);
         return true;
     }
 
@@ -211,6 +259,7 @@ private:
     AttnOptions opt_;
     GdnScratch gsc_;
     AttnScratch asc_;
+    AttnDecodeDev dec_;
     std::vector<G> gdn_;
     std::vector<A> attn_;
     std::vector<int> pos_;
