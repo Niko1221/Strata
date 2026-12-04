@@ -280,6 +280,32 @@ class StrataFlagTable(unittest.TestCase):
         self.assertIn("oming with the engine", F.STRATA_COMING_NOTE)
 
 
+class MillionContext(unittest.TestCase):
+    """The model is natively 1,048,576 tokens (Q4-1M proved needles at 256K, 512K and 1M on UD-Q4_K_XL): the menu offers 512K and 1M, the default stays 128K, nothing is blocked, no rope scaling."""
+
+    def test_the_menu_and_the_limit(self):
+        self.assertEqual(QF.CONTEXTS, [8192, 32768, 65536, 131072, 262144, 524288, 1048576])
+        self.assertEqual(QF.MAX_CONTEXT, 1048576)
+        self.assertEqual(QF.DEFAULT_CONTEXT, 131072)
+        from strata_control import qwen4_family as F
+        self.assertEqual((F.CONTEXTS, F.MAX_CONTEXT), (QF.CONTEXTS, QF.MAX_CONTEXT))
+        self.assertFalse([n for n in dir(F) if "yarn" in n.lower() or "rope" in n.lower()], "Qwen4 never gets YaRN or rope scaling")
+
+    def test_the_kv_numbers_at_one_million_tokens(self):
+        n = 1048576
+        gdn = QF.GDN_STATE_BYTES / QF.GIB
+        self.assertAlmostEqual(QF.kv_gib(n, kv="int8") - gdn, 10.3 + 1.25, places=1)         # 10.3 GiB of K/V + the 1.25 GiB indexer (Q4-1M)
+        self.assertAlmostEqual(QF.kv_gib(n, kv="fp16") - gdn, 20.0 + 1.25, places=1)
+        self.assertLess(QF.kv_gib(n, kv="q4_0"), QF.kv_gib(n, kv="k8v4"))
+        self.assertLess(QF.kv_gib(n, kv="k8v4"), QF.kv_gib(n, kv="int8"))
+
+    def test_a_million_tokens_on_a_small_card_warns_and_steps_down_but_never_blocks(self):
+        a = QF.advise(12.0, 32.0, ctx=1048576, build="Compact", kv_auto=True)
+        self.assertTrue(a["files"] and a["mode"] in ("resident", "hybrid", "drive", "unified"))
+        self.assertNotEqual(a["mode"], "short")
+        self.assertIn(a["kv"], ("int8", "k8v4", "q4_0"))
+
+
 class MtpAuto(unittest.TestCase):
     """`--mtp auto` (the default): on for a discrete card of 6 GB or more and for a unified pool, off below; the per-card fallback table; an explicit word always wins."""
 
@@ -359,13 +385,13 @@ class KvChoice(unittest.TestCase):
         self.assertEqual(QF.KV_BYTES_PER_TOKEN, {"fp16": 20_480, "int8": 10_560, "fp8": 10_560, "k8v4": 8_160, "q4_0": 5_760})
         gdn = QF.GDN_STATE_BYTES
         for kv, n in QF.KV_BYTES_PER_TOKEN.items():
-            self.assertAlmostEqual(QF.kv_gib(32768, kv=kv), (32768 * n + gdn) / QF.GIB, places=9)
+            self.assertAlmostEqual(QF.kv_gib(32768, kv=kv), (32768 * (n + QF.INDEXER_BYTES_PER_TOKEN) + gdn) / QF.GIB, places=9)      # + the indexer's cache (1,280 B a token, every format)
         self.assertEqual(QF.kv_gib(32768), QF.kv_gib(32768, kv="fp16"))                      # nothing named: fp16, as before
         self.assertLess(QF.kv_gib(262144, kv="q4_0"), QF.kv_gib(262144, kv="k8v4"))
         self.assertLess(QF.kv_gib(262144, kv="k8v4"), QF.kv_gib(262144, kv="int8"))
         self.assertLess(QF.kv_gib(262144, kv="int8"), QF.kv_gib(262144))
-        self.assertAlmostEqual((QF.kv_gib(32768, kv="int8") - gdn / QF.GIB), 0.35, places=1)     # Q4-KV: 0.35 GB at 32K
-        self.assertAlmostEqual(QF.kv_gib(262144, kv="fp16") - gdn / QF.GIB, 5.0, places=0)
+        self.assertAlmostEqual((QF.kv_gib(32768, kv="int8") - gdn / QF.GIB - 32768 * QF.INDEXER_BYTES_PER_TOKEN / QF.GIB), 0.35, places=1)     # Q4-KV: 0.35 GB at 32K (the K/V alone)
+        self.assertAlmostEqual(QF.kv_gib(262144, kv="fp16") - gdn / QF.GIB - 262144 * QF.INDEXER_BYTES_PER_TOKEN / QF.GIB, 5.0, places=0)
         a16, a8 = QF.advise(24.0, 64.0, ctx=262144, build="Balanced", kv="fp16"), QF.advise(24.0, 64.0, ctx=262144, build="Balanced", kv="q4_0")
         self.assertGreater(a16["vram_need_gib"], a8["vram_need_gib"])
 
