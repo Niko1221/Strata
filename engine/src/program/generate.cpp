@@ -6586,13 +6586,10 @@ int main(int argc, char** argv) {
 #endif
             const uint64_t need = ple_table.table_bytes();
             const auto available = strata::core::available_host_bytes();
-            uint64_t experts_ram = 0;   // every routed expert's blob, the arena the engine copies into RAM at start
-            {
-                const auto& elay = strata::kernels::cpu::expert_layout();
-                for (int64_t l = 0; l < elay.n_layers; ++l)
-                    experts_ram += elay.blob_bytes(l) * (uint64_t) elay.n_expert;
-            }
-            if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30)) {
+            const auto& elay = strata::kernels::cpu::expert_layout();
+            const uint64_t experts_ram = elay.total;   // the same layout size the arena loader uses
+            const uint64_t spare = o.ram_keep > 0 ? elay.max_blob : 0;
+            if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30, o.ram_keep, spare)) {
                 ple_table.close();
                 pio.mode = strata::kernels::PleIo::Mmap;
                 pio.lock = true;

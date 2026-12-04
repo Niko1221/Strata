@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
@@ -22,11 +23,14 @@ namespace strata::core {
 /// reads of 0.2.6 stay).
 ///
 /// `experts_ram_bytes`: the native expert layout's total (every layer's blob x experts), 0 when it is not known.
+/// Leave at least the RAM the user asked the arena to keep free, plus its spare blob.
 inline bool ple_resident_admit(std::optional<uint64_t> available, uint64_t table_bytes, uint64_t experts_ram_bytes,
-                               uint64_t headroom_bytes) {
+                               uint64_t headroom_bytes, uint64_t ram_keep_bytes = 0, uint64_t arena_spare_bytes = 0) {
     if (!available || table_bytes == 0 || experts_ram_bytes == 0) return false;
     if (table_bytes > UINT64_MAX - experts_ram_bytes) return false;
-    return conversation_memory_admit(available, table_bytes + experts_ram_bytes, headroom_bytes);
+    if (ram_keep_bytes > UINT64_MAX - arena_spare_bytes) return false;
+    const uint64_t headroom = std::max(headroom_bytes, ram_keep_bytes + arena_spare_bytes);
+    return conversation_memory_admit(available, table_bytes + experts_ram_bytes, headroom);
 }
 
 /// May the residency policy run at all?  STRATA_PLE_AUTO_RAM when it is set (0 off, anything else on: an explicit value wins), otherwise on
