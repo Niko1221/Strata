@@ -21,6 +21,9 @@
 #include "stream.h"
 #include "geo.h"
 #include "msl_libs.h"
+#include "loop_vhead.h"
+#include "../../../src/image/vae/safetensors_lite.hpp"   // --loop-adapter (loop.inc)
+#include <fstream>
 #include "../../tests/coop_probe.h"
 
 #include "strata/artifact/gguf_reader.hpp"
@@ -242,6 +245,11 @@ const float* const* g_embd_rows = nullptr;
 const int32_t* g_mrope_host = nullptr;
 const int32_t* g_mrope_dev = nullptr;
 
+// the looped core's LoRA targets (loop.inc): the projections a pass's LoRA adds to
+enum LoopT { kGdnQkv, kGdnZ, kGdnA, kGdnB, kGdnOut, kQsaQ, kQsaK, kQsaV, kQsaO, kMoeGate, kShGate, kShUp, kShDown, kAttn, kMlp, kLoopT };   // kAttn / kMlp: strata_dual_coda_loop_v1
+bool loop_adapter_wanted();   // loop.inc: --loop-adapter given
+void loop_coda_set(const char* sel);   // loop.inc: --loop-coda universal|compact
+
 class Window {
 public:
     bool init(const strata::core::ModelGeometry& g, strata::core::SessionState& ss, const std::string& shard1, int max_t,
@@ -406,6 +414,32 @@ private:
     uint64_t samp_windows_ = 0;
     std::map<std::string, mtl::Pipeline> pcache_;
     bool nb_ = false;
+    // ---- the looped recurrent core (loop.inc, --loop-adapter)
+    struct LoopA;
+    LoopA* lp_ = nullptr;
+    int pass_ = 0;          // the core pass of the layer being encoded (0: the stock pass)
+    bool r_live_ = false;   // R_ already holds the last sublayer's write: the next read applies nothing
+    std::vector<int>* cut_l_ = nullptr;             // encoding: the physical layer of each streaming cut
+    const std::vector<int>* run_cut_l_ = nullptr;   // running: the same, read by at_cut
+    bool loop_open(std::string& err);
+    int loop_gi(int l) const;
+    int loop_qi(int l) const;
+    std::vector<std::pair<int, int>> gdn_slots() const;
+    int loop_extra_qsa() const;   // the looped core's extra QSA slots (0 when stock)
+    bool loop_tap_here(int l) const;   // DFlash2 taps: a core layer's on its last pass, the others' on pass 0
+    bool loop_has(int l, int t) const;
+    void loop_flags(const int32_t* tokens, int Tn, int64_t pos0);   // the dual-coda file: the rows' after-</think> flags
+    void loop_lora(std::vector<mtl::Dispatch>& ds, int l, int t, const mtl::Buffer& x, uint32_t xs, const mtl::Buffer& y,
+                   size_t y_off, uint32_t ys, int ntok);
+    void loop_materialize(std::vector<mtl::Dispatch>& ds, int l, int ntok);
+    void loop_copy(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& src, const mtl::Buffer& dst, int ntok);
+    void loop_gnorm(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, size_t w_off, const mtl::Buffer& out, bool rms, int ntok);
+    void loop_entry(std::vector<mtl::Dispatch>& ds, int p, int ntok);
+    void loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int ntok);
+    void loop_layers(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0);
+public:
+    bool looped() const { return lp_ != nullptr; }
+private:
     // ---- DFlash2 (dflash2.inc)
     struct Df2;
     Df2* df2_ = nullptr;
@@ -528,6 +562,7 @@ private:
     struct Cached {
         std::vector<mtl::Dispatch> ds;
         std::vector<int> cuts;                  // SSD streaming: the segment ends (one per layer, before its experts)
+        std::vector<int> cut_l;                 // the physical layer of each cut (a looped core visits its layers again)
         std::vector<std::pair<int, int>> qsa;   // (dispatch, kind): 0 QsaArgs n_tok = T, 1 the merge (MAXT), 2 the scores
     };
     std::map<int, Cached> wcache_;
@@ -565,6 +600,7 @@ public:
     int win_n_[MAXT + 1] = {};
     double win_ms_[MAXT + 1] = {}, win_gpu_[MAXT + 1] = {};
     void at_cut(int s) {
+        if (run_cut_l_ && (size_t) s < run_cut_l_->size()) s = (*run_cut_l_)[(size_t) s];   // (looped: the cut's physical layer)
         st_->at_layer(s, seg_T_, TOPK, cut_ids_ ? cut_ids_ : ids_.as<int32_t>(), st_pred_ && !cut_ids_ ? predL_.as<float>() + (size_t) s * MAXT * 512 : nullptr,
                       predL2_.ptr && !cut_ids_ ? predL2_.as<float>() + (size_t) s * MAXT * 512 : nullptr);
     }
@@ -868,6 +904,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         lple_ = cc(lib_ple(engine_msl_dir()));
         if (sx_on_) lsx_ = cx_->compile({"sk_codes.metal", "q4m_moe.metal"}, "");
     }
+    if (loop_adapter_wanted() && !loop_open(err)) return false;
 
     const int MAXC = (int) std::max<int64_t>(4096, (max_cells + 64) / 4 * 4 + 64), MB = MAXC / 4 + 2;
     max_cells_ = MAXC;
@@ -884,8 +921,9 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     api_ = A(4 * MAXT * 120); tokout_ = A(4 * MAXT); emb_ = A(4 * MAXT * N); pkey_ = A(4 * MAXT * G_HCD);
     pval_ = A(4 * MAXT * N);
     // the GDN layers' window inputs, kept per layer so commit() can fold the accepted prefix into the state
-    qkvL_ = A(4 * (size_t) G_NGDN * MAXT * G_CONV); alL_ = A(4 * (size_t) G_NGDN * MAXT * G_HV); beL_ = A(4 * (size_t) G_NGDN * MAXT * G_HV);
-    zL_ = A(4 * (size_t) G_NGDN * MAXT * G_ZV); ydump_ = A(4 * MAXT * G_ZV);
+    const size_t NGS = gdn_slots().size();   // G_NGDN, plus the looped core's extra passes
+    qkvL_ = A(4 * NGS * MAXT * G_CONV); alL_ = A(4 * NGS * MAXT * G_HV); beL_ = A(4 * NGS * MAXT * G_HV);
+    zL_ = A(4 * NGS * MAXT * G_ZV); ydump_ = A(4 * MAXT * G_ZV);
     keyn_ = A(4 * MAXT * G_HCD); qn_ = A(4 * MAXT * G_HCD); gated_ = A(4 * MAXT * G_HCD); normW_ = A(4 * MAXT * G_HCD);
     mrope_ = A(12 * (size_t) (MAXC + 16));
     if (sx_on_) { sxr_ = A(4 * (size_t) MAXT * N); sgu_ = A(4 * (size_t) MAXT * TOPK * 2 * NFF); sxg_ = A(4 * (776 + (size_t) MAXT * TOPK)); }
@@ -991,6 +1029,20 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
             dead_.push_back(SV(deadBig_, DEAD_B, st_dead_));
             pooled_.push_back(SV(pooledBig_, 4 * (size_t) MB * G_ID, st_pooled_));
         }
+    }
+    for (size_t k = (size_t) G_NGDN; k < NGS; ++k) {   // the looped core's extra passes: GDN slots, then QSA slots
+        gst_.push_back(SV(gstBig_, GST_B, st_gst_));
+        ghist_[0].push_back(SV(hbBig_, HIST_B, st_hist_, 2, 0));
+        ghist_[1].push_back(SV(hbBig_, HIST_B, st_hist_, 2, 1));
+    }
+    for (int k = 0; k < loop_extra_qsa(); ++k) {
+        kq_.push_back(SV(kqBig_, (size_t) MAXC * G_QKV * G_QD, st_kq_));
+        vq_.push_back(SV(vqBig_, (size_t) MAXC * G_QKV * G_QD, st_kq_));
+        ksc_.push_back(SV(kscBig_, 2 * (size_t) MAXC * G_QKV * 4, st_sc_));
+        vsc_.push_back(SV(vscBig_, 2 * (size_t) MAXC * G_QKV * 4, st_sc_));
+        tail_.push_back(SV(tailBig_, TAIL_B, st_tail_));
+        dead_.push_back(SV(deadBig_, DEAD_B, st_dead_));
+        pooled_.push_back(SV(pooledBig_, 4 * (size_t) MB * G_ID, st_pooled_));
     }
     bind_session(ss);
     // ---- the HC read in Q8_0 (the owner's default on Metal, as STRATA_HC_Q8 on gfx12): the BF16 down / up / inject
@@ -1226,9 +1278,10 @@ void Window::had_rows_ind(std::vector<mtl::Dispatch>& ds, int lib, const std::st
 void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0) {
     const std::string b = "blk." + std::to_string(l) + ".";
     // ---- the mixer: layer 1's read after the PLE is not applied again (its pending write was applied before it)
-    gr_read(ds, b + "hc_attn", l > 0 && !(l == 1 && ple_on_), XA_, false, ntok);
+    gr_read(ds, b + "hc_attn", l > 0 && !(l == 1 && ple_on_) && !r_live_, XA_, false, ntok);
+    r_live_ = false;
     if (l % G_QI != G_QI - 1) {
-        const int gi = l - l / G_QI;
+        const int gi = loop_gi(l);
         // a one-token window commits in the step; a longer one leaves the state and commit() folds the kept prefix
         // from the inputs kept per layer (qkvL_ ...)
         const bool self_commit = ntok == 1;
@@ -1241,6 +1294,10 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         gemv(ds, T(b + "ssm_alpha.weight"), XA_, alL_, G_HV, ntok, o_ab);
         nb_ = true;
         gemv(ds, T(b + "ssm_beta.weight"), XA_, beL_, G_HV, ntok, o_ab);
+        loop_lora(ds, l, kGdnQkv, XA_.b, N, qkvL_, o_qkv, G_CONV, ntok);   // (the looped core's LoRAs: none when stock)
+        loop_lora(ds, l, kGdnZ, XA_.b, N, zL_, o_z, G_ZV, ntok);
+        loop_lora(ds, l, kGdnA, XA_.b, N, alL_, o_ab, G_HV, ntok);
+        loop_lora(ds, l, kGdnB, XA_.b, N, beL_, o_ab, G_HV, ntok);
         GdnArgs a{G_HK, G_HV, G_CONV, cm, eps_, fuse_ ? (uint32_t) (MAXT * G_ZV) : 0u};
         mtl::Dispatch d;
         d.p = P(lgdn_, "gdn_step", x16c(mtl::Constants().i(2, ntok)), x16k("gdn_step#" + std::to_string(ntok)));
@@ -1273,9 +1330,11 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         (void) self_commit;   // the history ping-pong turns after the window (run) or at commit
         if (!fuse_) xprep(ds, yg_, XY_, G_ZV);
         gemv(ds, T(b + "ssm_out.weight"), XY_, bo_, N, ntok);
+        loop_lora(ds, l, kGdnOut, XY_.b, G_ZV, bo_, 0, N, ntok);
+        loop_lora(ds, l, kAttn, XA_.b, N, bo_, 0, N, ntok);   // (strata_dual_coda_loop_v1: the block input to the block output)
         }
     } else {
-        const int qi = l / G_QI;
+        const int qi = loop_qi(l);
         gemv(ds, T(b + "attn_q.weight"), XA_, qfull_, G_QFULL, ntok);
         nb_ = true;
         gemv(ds, T(b + "attn_k.weight"), XA_, kcur_, G_KV, ntok);
@@ -1285,6 +1344,9 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         gemv(ds, T(b + "indexer.q_proj.weight"), XA_, iqr_, G_IQR, ntok);
         nb_ = true;
         gemv(ds, T(b + "indexer.k_proj.weight"), XA_, ikr_, G_ID, ntok);
+        loop_lora(ds, l, kQsaQ, XA_.b, N, qfull_, 0, G_QFULL, ntok);
+        loop_lora(ds, l, kQsaK, XA_.b, N, kcur_, 0, G_KV, ntok);
+        loop_lora(ds, l, kQsaV, XA_.b, N, vcur_, 0, G_KV, ntok);
         QsaArgs a{(uint32_t) pos0, 0, (uint32_t) max_cells_, (uint32_t) ntok, eps_};
         mtl::Dispatch d;
         const bool rw = rows_;   // (batch slots: pos0 is the highest row's cell, the rows have their own in rinfo_)
@@ -1359,12 +1421,15 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         push(ds, m);
         if (rec_) rec_->push_back({(int) ds.size() - 1, 1});
         gemv(ds, T(b + "attn_output.weight"), XQ_, bo_, N, ntok);
+        loop_lora(ds, l, kQsaO, XQ_.b, G_QOUT, bo_, 0, N, ntok);
+        loop_lora(ds, l, kAttn, XA_.b, N, bo_, 0, N, ntok);
     }
     // ---- the MoE
     gr_read(ds, b + "hc_ffn", true, XF_, false, ntok);
     const gguf::Tensor& trt = T(b + "ffn_gate_inp.weight");
     gemv(ds, trt, XF_, logits_, 512, ntok);
     nb_ = true;
+    if (loop_has(l, kMoeGate)) loop_lora(ds, l, kMoeGate, XF_.b, N, logits_, 0, 512, ntok);   // before the top-k reads the logits
     if (stream_ && st_pred_ && l + 1 < G_NL) {   // the next layer's routing guessed from this layer's FFN input
         nb_ = true;   // beside the router GEMV
         gemv(ds, T("blk." + std::to_string(l + 1) + ".ffn_gate_inp.weight"), XF_, predL_, 512, ntok,
@@ -1381,6 +1446,8 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
     gemv(ds, T(b + "ffn_up_shexp.weight"), XF_, ush_, NFF, ntok);
     nb_ = true;
     gemv(ds, T(b + "ffn_gate_inp_shexp.weight"), XF_, sg_, 1, ntok);
+    loop_lora(ds, l, kShGate, XF_.b, N, gsh_, 0, NFF, ntok);
+    loop_lora(ds, l, kShUp, XF_.b, N, ush_, 0, NFF, ntok);
     if (sx_on_) {
         // Qwen4 .strata routed experts: the router (moe_route: ids_ / wts_), the shared expert as in the GGUF path, then q4m_moe.metal
         MoeArgs a{};
@@ -1557,9 +1624,11 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         g.indirect = &plan_;
         g.ind_off = P_IGU * 4;
         if (cuts_) cuts_->push_back((int) ds.size());   // the host's turn: this layer's experts put in place
+        if (cut_l_) cut_l_->push_back(l);
         push(ds, g);
         nb_ = true;
         gemv(ds, T(b + "ffn_down_shexp.weight"), XH_, ysh_, N, ntok);
+        loop_lora(ds, l, kShDown, XH_.b, NFF, ysh_, 0, N, ntok);
         if (hd) had_rows(ds, lib_, "d:", h_, 0, h_, 0, ntok * TOPK, NFF, hsh_.handle ? &hsh_ : nullptr, false);   // H h, in place
         mtl::Dispatch dd;
         dd.p = m16 ? P(lib_, dnn, {}, dnn) : P(lib_, dnn, ac, dnn + ak);
@@ -1582,7 +1651,8 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         d.tg[0] = 256;
         push(ds, d);
     }
-    if (taps_on_ && tap_slot_[l] >= 0) tap_dispatch(ds, l, R_, bo_, inj_[cur_inj_], tap_dec_, ntok);   // DFlash2: the layers completed output (dflash2.inc)
+    loop_lora(ds, l, kMlp, XF_.b, N, bo_, 0, N, ntok);   // (strata_dual_coda_loop_v1: the MoE input to the MoE output)
+    if (taps_on_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_dispatch(ds, l, R_, bo_, inj_[cur_inj_], tap_dec_, ntok);   // DFlash2: the layers completed output (dflash2.inc)
 }
 
 namespace {
@@ -1651,6 +1721,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     mtp_src_ = nullptr;
     if (Tn < 1 || Tn > MAXT || (head && Tn > max_t_)) { err = "metal window: window size out of range"; return false; }
     if (pos0 + Tn + 1 >= max_cells_) { err = "metal window: the window runs past the context"; return false; }
+    loop_flags(tokens, Tn, pos0);   // (the dual-coda loop: the rows' after-</think> flags; nothing otherwise)
     const double t0 = now_ms();
     // ---- the embeddings (CPU dequant of the token rows straight into the shared buffer), broadcast to the streams
     const gguf::Tensor& te = T("token_embd.weight");
@@ -1724,6 +1795,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     f16_enc_ = metal_f16() && head && !stream_ && !rows_;   // decode windows of one resident sequence: not the prompt's,
                                                             // not streaming, not batch slots
     cuts_ = stream_ ? &cw.cuts : nullptr;
+    cut_l_ = stream_ && lp_ ? &cw.cut_l : nullptr;
     std::vector<mtl::Dispatch>& ds = cw.ds;
     nb_ = false;
     if (fold_n > 0) fold(ds, fold_n, 1 - hp_);   // the last window's commit (hp_ already turned)
@@ -1772,7 +1844,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         g4.grid[0] = HC * N / 256; g4.grid[1] = Tn; g4.tg[0] = 256;
         push(ds, g4);
     }
-    for (int l = 1; l < G_NL; ++l) layer(ds, l, Tn, pos0);
+    loop_layers(ds, Tn, pos0);   // layers 1..NL-1 (the looped core visited T times when --loop-adapter)
     // ---- the final mixer and the head
     gr_read(ds, "output_hc", true, XA_, true, Tn);
     if (head) gemv(ds, T("output.weight"), XA_, lm_, (size_t) n_vocab_, Tn);
@@ -1794,6 +1866,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     rec_ = nullptr;
     f16_enc_ = false;
     cuts_ = nullptr;
+    cut_l_ = nullptr;
     seg_T_ = Tn;
     const double r0 = now_ms();
     last_gpu_ms_ = 1000.0 * run_ds(cw);
@@ -1855,7 +1928,10 @@ bool Window::finish_rows(int Tn, const int32_t* tokens, int32_t* out, double t0)
 
 double Window::run_ds(Cached& c) {
     if (!stream_) return cx_->run_graph(c.ds);
-    return cx_->run_graph_seg(c.ds, c.cuts, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this);
+    run_cut_l_ = c.cut_l.empty() ? nullptr : &c.cut_l;
+    const double r = cx_->run_graph_seg(c.ds, c.cuts, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this);
+    run_cut_l_ = nullptr;
+    return r;
 }
 
 namespace {
@@ -2286,9 +2362,7 @@ bool Window::finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int3
 
 void Window::fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp) {
     const size_t off = 0;
-    for (int l = 0; l < G_NL; ++l) {
-        if (l % G_QI == G_QI - 1) continue;
-        const int gi = l - l / G_QI;
+    for (const auto& [gi, l] : gdn_slots()) {   // (the looped core's extra-pass slots run their layer's weights)
         const std::string b = "blk." + std::to_string(l) + ".";
         const size_t o_qkv = ((size_t) gi * MAXT + off) * G_CONV * 4, o_ab = ((size_t) gi * MAXT + off) * G_HV * 4,
                      o_z = ((size_t) gi * MAXT + off) * G_ZV * 4;
@@ -2376,6 +2450,7 @@ void Window::alloc_set(SeqSet& o, bool real, int idx) {
 bool Window::slots_init(const std::vector<strata::core::SessionState*>& slots, std::string& err) {
     if (!sets_.empty()) return true;   // (asked once)
     if (cx_ == nullptr) { err = "metal window: slots before the window is up"; return false; }
+    if (lp_) { err = "metal window: --loop-adapter does not run batch slots (--batch) yet"; return false; }
     if (mrope_on() && bigs_ok_) mropeBig_ = cx_->alloc(st_mrope_ * (1 + (size_t) std::max(0, g_slot_cap)));
     std::vector<std::unique_ptr<SeqSet>> v;
     v.push_back(std::make_unique<SeqSet>());
@@ -2500,7 +2575,7 @@ static void bind_qsa(strata::core::QsaState& st, const mtl::Buffer& kq, const mt
 void Window::bind_session(strata::core::SessionState& ss) {
     if (!ss.qsa_states) return;
     const int64_t n = ss.qsa_alloc, o = ss.qsa_ord0;
-    if (n != (int64_t) kq_.size() || o != 0) return;   // a carved session: not this window's whole model
+    if (n != (int64_t) (G_NL / G_QI) || o != 0) return;   // a carved session: not this window's whole model (the looped core's extra slots stay the window's own)
     for (int64_t j = 0; j < n; ++j)
         bind_qsa(ss.qsa_states[(size_t) (o + j)], kq_[(size_t) j], vq_[(size_t) j], ksc_[(size_t) j], vsc_[(size_t) j],
                  &pooled_[(size_t) j], &tail_[(size_t) j], &dead_[(size_t) j], max_cells_);
@@ -3904,7 +3979,10 @@ bool prompt_run(const int64_t* tokens, int64_t n, int64_t pos0, const float* con
 bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
                      const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err) {
     if (g_window == nullptr) { err = "metal prompt: the decode window is not up yet"; return false; }
-    static const bool windows = std::getenv("STRATA_METAL_PROMPT") && std::string(std::getenv("STRATA_METAL_PROMPT")) == "window";
+    static const bool windows_env = std::getenv("STRATA_METAL_PROMPT") && std::string(std::getenv("STRATA_METAL_PROMPT")) == "window";
+    // shortcut: a looped core (--loop-adapter) reads its prompt in decode windows (MAXT rows each, slower); the prompt
+    // chain and the prompt GEMMs have no extra passes yet - port prompt_chain.inc when long prompts matter
+    const bool windows = windows_env || g_window->looped();
     static const int64_t min_rows = std::getenv("STRATA_METAL_PROMPT_MIN") ? std::atoll(std::getenv("STRATA_METAL_PROMPT_MIN")) : 32;
     if (!windows && !g_window->streaming() && n >= min_rows) return g_window->prompt(tokens, n, pos0, on_chunk, err);
     if (!windows && g_window->streaming()) {
@@ -3950,6 +4028,7 @@ bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, in
 }
 
 #include "prompt_chain.inc"
+#include "loop.inc"
 #include "dflash2.inc"
 
 }  // namespace strata::metal_engine

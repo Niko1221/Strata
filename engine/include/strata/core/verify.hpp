@@ -27,7 +27,9 @@
 #include "strata/core/flag_order.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
+#ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
+#endif
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -234,6 +236,7 @@ public:
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
+#ifdef STRATA_WITH_LOOP
     /// floats per token in a cyclic split's hand-off: the residual hand-off, then a relayed m_prev (hc x n_embd)
     static int64_t cyclic_handoff_floats(const ModelGeometry& g) { return handoff_floats(g) + (int64_t) g.hc * g.n_embd; }
 
@@ -267,6 +270,7 @@ public:
 
     /// Update the committed `<think>`-span tracking state on this stage and any successors without changing `passes`.
     void set_loop_cd_in_thinking(bool in_thinking);
+#endif
 
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.
     bool commit(int n_keep, std::string& err);
@@ -675,6 +679,7 @@ private:
     bool chain_overlap() const;          ///< this stage hands off through a flag to a next stage that waits on it
     Verifier* next_ = nullptr;
     void* next_user_ = nullptr;
+#ifdef STRATA_WITH_LOOP
     // set_cyclic: this stage's visits, their hand-offs, the shared itinerary, the visit being recorded / run, and
     // the window graphs of the visits not loaded into exec_ / exec_nr_ (cyc_select swaps them in)
     struct CycGraphs {
@@ -706,6 +711,7 @@ private:
     bool loop_cd_in_thinking_ = false;
     float* h_cd_omega_ = nullptr;
     float* m_cd_omega_ = nullptr;
+#endif
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
     void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
     bool staged_ = false;
@@ -829,7 +835,11 @@ private:
     bool commit_pending_ = false;
     cudaStream_t copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)
     using FlagSet = strata::core::FlagRaise;
+#ifdef STRATA_WITH_LOOP
     FlagSet flag_sets_[2 * 160 * 2] = {};                         // host-function arguments, one per (step, group)
+#else
+    FlagSet flag_sets_[2 * 64 * 2] = {};                          // host-function arguments, one per (layer, group)
+#endif
     static void fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes);
     static void raise_flag(uint32_t* flag, uint32_t value);
     /// Flag B for `want`, behind every copy queued on copy_ (an empty plan must not overtake an earlier layer's DMA).
@@ -853,9 +863,11 @@ private:
     void* arena_ = nullptr;
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
+#ifdef STRATA_WITH_LOOP
     float *R_anchor_ = nullptr, *R_mprev_ = nullptr, *R_m0_ = nullptr;   // Looped adapter residual checkpoints
     float *ab_alpha_ = nullptr, *ab_beta_ = nullptr;                     // Looped adapter GDN a/b LoRA scratch
     float *cd_omega_ = nullptr;                                          // Looped adapter per-token LoopCD omega [T]
+#endif
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     uint8_t* xil_ = nullptr;                                  // fork F4: the interleaved copy of xq_'s 2-4 columns
