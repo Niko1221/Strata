@@ -1424,6 +1424,96 @@ int main(int argc, char** argv) {
         bad += flag_bad;
     }
 
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+    // Distinct per-slot seeds, counters, filters, histories, bias and scatter destinations. Compare the
+    // real single-row sampler, not a CPU approximation; the 4096 boundary also tests multiple split lists.
+    {
+        using namespace strata::kernels;
+        // A max-width staged history must have the same per-slot tail as staging each smaller width.
+        {
+            const int slots[] = {0, 1, 0, 2, 1, 0};
+            const int32_t tokens[] = {4, 5, 6, 7, 8, 9};
+            const int32_t a[] = {21, 22, 23, 24, 25}, b[] = {31, 32}, c[] = {41, 42, 43};
+            const int32_t* tails[] = {a, b, c}; const int64_t sizes[] = {5, 2, 3};
+            int32_t full[6 * 8], short_rows[6 * 8];
+            slot_penalty_rows(slots, tokens, 6, tails, sizes, 8, full);
+            bool same = true;
+            for (int h = 1; h <= 8; ++h) {
+                slot_penalty_rows(slots, tokens, 6, tails, sizes, h, short_rows);
+                for (int t = 0; t < 6; ++t)
+                    same = same && std::memcmp(full + t * 8 + 8 - h, short_rows + t * h, h * sizeof(int32_t)) == 0;
+            }
+            std::printf("  mixed penalty widths: %s\n", same ? "bitwise" : "*** WRONG ***");
+            if (!same) ++bad;
+        }
+        constexpr int NV = 8193, H = 37, MAX = 64;
+        std::mt19937 rng(8123); std::normal_distribution<float> dist(0.0f, 1.0f);
+        std::vector<float> logits((size_t) MAX * NV), bias(NV);
+        std::vector<int> hist((size_t) MAX * H);
+        for (float& x : logits) x = dist(rng);
+        for (float& x : bias) x = dist(rng) * 0.1f;
+        for (int& x : hist) x = int(rng() % NV);
+        for (int t = 0; t < MAX; ++t) {
+            logits[(size_t) t * NV + 10] = 7.f; logits[(size_t) t * NV + 11] = 7.f; // tied leaders
+            hist[(size_t) t * H] = -1; hist[(size_t) t * H + 1] = NV + 1;
+            hist[(size_t) t * H + H - 1] = 10; hist[(size_t) t * H + H - 2] = 10;
+        }
+        float *dl = nullptr, *db = nullptr; int *dh = nullptr, *actual = nullptr, *reference = nullptr;
+        check(cudaMalloc(&dl, logits.size() * sizeof(float)), "slots logits");
+        check(cudaMalloc(&db, bias.size() * sizeof(float)), "slots bias");
+        check(cudaMalloc(&dh, hist.size() * sizeof(int)), "slots history");
+        check(cudaMalloc(&actual, MAX * sizeof(int)), "slots out");
+        check(cudaMalloc(&reference, MAX * sizeof(int)), "slots ref");
+        check(cudaMemcpy(dl, logits.data(), logits.size() * sizeof(float), cudaMemcpyHostToDevice), "slots logits copy");
+        check(cudaMemcpy(db, bias.data(), bias.size() * sizeof(float), cudaMemcpyHostToDevice), "slots bias copy");
+        check(cudaMemcpy(dh, hist.data(), hist.size() * sizeof(int), cudaMemcpyHostToDevice), "slots hist copy");
+        cudaStream_t stream = nullptr; check(cudaStreamCreate(&stream), "slots stream");
+        {
+            SamplerSlotRow invalid{}; invalid.params.greedy = true;
+            check(cudaMemsetAsync(actual, 0xff, MAX * sizeof(int), stream), "slots fallback reset");
+            if (sample_tokens_slots(dl, NV, &invalid, 1, actual, stream)) { std::printf("  slots greedy should fall back\n"); ++bad; }
+            check(cudaStreamSynchronize(stream), "slots fallback sync");
+            std::vector<int> untouched(MAX);
+            check(cudaMemcpy(untouched.data(), actual, MAX * sizeof(int), cudaMemcpyDeviceToHost), "slots fallback read");
+            if (std::any_of(untouched.begin(), untouched.end(), [](int x) { return x != -1; })) ++bad;
+        }
+        for (int n : {1, 8, 16, 32, 64}) {
+            std::vector<SamplerSlotRow> rows((size_t) n);
+            for (int i = 0; i < n; ++i) {
+                auto& r = rows[i]; r.logits_row = n - 1 - i; r.out_idx = (i * 13) % n;
+                auto& p = r.params; p.seed = 1000 + i * 97; p.counter = 900 + 17 * i;
+                p.temperature = 0.3f + 0.17f * (i % 9); p.top_p = (i % 3 == 0) ? 1.f : 0.7f + 0.04f * (i % 6);
+                const int ks[] = {0, 1, 20, 64, 99, -1}; p.top_k = ks[i % 6];
+                p.min_p = (i % 4 == 0) ? 0.12f : 0.f; p.min_keep = 1 + i % 3; p.gumbel = (i % 7 == 0);
+                if (i % 2) { p.penalty_last_n = 1 + (i * 7) % H; p.penalty_repeat = 1.2f; p.penalty_freq = 0.08f;
+                    p.penalty_present = 0.03f; r.history = dh + (size_t) r.logits_row * H; r.history_len = H; }
+                if (i % 3 == 0) p.logit_bias = db;
+            }
+            check(cudaMemsetAsync(actual, 0xff, MAX * sizeof(int), stream), "slots out reset");
+            check(cudaMemsetAsync(reference, 0xff, MAX * sizeof(int), stream), "slots ref reset");
+            const bool used = sample_tokens_slots(dl, NV, rows.data(), n, actual, stream);
+            if (!used) {
+                const char* old = std::getenv("STRATA_OLD_SAMPLER"), *one = std::getenv("STRATA_SAMPLER_ONE_BLOCK");
+                const bool requested_fallback = (old && *old && std::strcmp(old, "0") != 0) || (one && *one && std::strcmp(one, "0") != 0);
+                std::printf("  slots n=%d: split path unavailable%s\n", n, requested_fallback ? " (requested fallback)" : "");
+                if (!requested_fallback) ++bad;
+                break;
+            }
+            for (const auto& r : rows) sample_tokens(dl + (size_t) r.logits_row * NV, 1, NV, r.history, r.history_len,
+                                                      r.params, reference + r.out_idx, stream);
+            check(cudaStreamSynchronize(stream), "slots sync");
+            std::vector<int> a(MAX), b(MAX);
+            check(cudaMemcpy(a.data(), actual, MAX * sizeof(int), cudaMemcpyDeviceToHost), "slots out read");
+            check(cudaMemcpy(b.data(), reference, MAX * sizeof(int), cudaMemcpyDeviceToHost), "slots ref read");
+            const bool same = a == b;
+            std::printf("  slots n=%d: %s\n", n, same ? "bitwise" : "*** WRONG ***");
+            if (!same) ++bad;
+        }
+        check(cudaStreamDestroy(stream), "slots stream destroy");
+        cudaFree(dl); cudaFree(db); cudaFree(dh); cudaFree(actual); cudaFree(reference);
+    }
+#endif
+
     std::printf("\nsampler: %d failures\n", bad);
     if (bad) return 1;
     if (selftest) std::printf("sampler_parity OK\n");
