@@ -70,7 +70,7 @@ fi
 # .strata files (engine/src/q4lite: its own CMake project, with Q4LITE_HIP=ON for AMD); as build_cuda_linux.sh does on NVIDIA.  Without SHAPE nothing changes.
 q4lite_bin=""
 if [ -z "${VISION_ONLY:-}" ] && [ "${SHAPE:-}" = q4_lite ] && [ -f engine/src/q4lite/CMakeLists.txt ]; then
-  cmake -G Ninja -S engine/src/q4lite -B "$OUT/bq" -DCMAKE_BUILD_TYPE=Release -DQ4LITE_HIP=ON "-DQ4LITE_HIP_ARCH=$ARCHS" -DQ4LITE_VENDORED_ZSTD=ON "${HIPDEFS[@]}" \
+  cmake -G Ninja -S engine/src/q4lite -B "$OUT/bq" -DCMAKE_BUILD_TYPE=Release -DQ4LITE_HIP=ON "-DQ4LITE_HIP_ARCH=$ARCHS" -DQ4LITE_VENDORED_ZSTD=ON -DCMAKE_CXX_FLAGS=-DSTRATA_GGUF_MAIN_DISABLED=1 "${HIPDEFS[@]}" \
     "-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath,'\$ORIGIN' -Wl,--enable-new-dtags -Wl,--build-id=sha1" $sym_cmake > "$OUT/cfg-q4lite.log" 2>&1
   chk $? "strata-q4-lite configured"
   nice -n 10 cmake --build "$OUT/bq" --target strata-q4-lite -j "$JOBS" > "$OUT/build-q4lite.log" 2>&1
@@ -136,7 +136,7 @@ for f in "$STAGE"/*.so "$STAGE"/*.so.*; do [ -f "$f" ] && [ ! -L "$f" ] && patch
 for f in "$STAGE/strata" "$STAGE/strata-vision" "$STAGE/strata-vision-hip" $( [ -n "$q4lite_bin" ] && echo "$STAGE/strata-q4-lite" ); do
   st "RUNPATH $(basename "$f"): $(readelf -d "$f" | grep -E 'RPATH|RUNPATH' | cut -d'[' -f2 | tr -d ']' | paste -sd' ')"
 done
-symbols_keep elf "$SRC" "$(if [ -n "${SHAPE:-}" ]; then echo "strata-$(echo "$SHAPE" | tr _ -)"; else echo strata-engine; fi)-$PKGVER-linux-x86_64-hip-$V" "$STAGE/strata" "$STAGE/strata-vision" "$STAGE/strata-vision-hip" $( [ -n "$q4lite_bin" ] && echo "$STAGE/strata-q4-lite" ) >> "$S" 2>&1; chk $? "symbols kept"   # (owner decision 2026-11-25: outside the package)
+symbols_keep elf "$SRC" "$(if [ -n "${SHAPE:-}" ]; then echo "strata-$(echo "$SHAPE" | tr _ -)"; else echo strata-engine; fi)-$PKGVER-linux-x86_64-hip-$V" "$STAGE/strata" "$STAGE/strata-vision" "$STAGE/strata-vision-hip" >> "$S" 2>&1; chk $? "symbols kept"   # (owner decision 2026-11-25: outside the package)
 if [ -n "${SHAPE:-}" ]; then shape_check "$STAGE/strata" >> "$S" 2>&1; chk $? "shape $SHAPE"; fi
 if [ -n "$q4lite_bin" ]; then   # the second program answers with the one engine version of this build
   said=$(env LD_LIBRARY_PATH="$STAGE" "$STAGE/strata-q4-lite" --version | head -n 1)
