@@ -69,6 +69,8 @@ std::string engine_msl_dir() { return strata_metal::resource("STRATA_METAL_ENGIN
 
 namespace strata::metal_engine {
 
+std::string g_pack_dir;   // set_pack_dir (the shared host): the pack index's split views for Qwen4's fused tensors
+
 // The prompt GDN scan kernel, chosen by chip and prompt length (gdn_prompt.metal, gdn_scan_r<IB, TB>; every choice is
 // bit-identical to gdn_scanr_4: the token order and the arithmetic are the same, only the staged block size TB changes, which
 // changes the threadgroup memory a core can hold at once).  Measured by metal/tests/gdn_chunk_bench:
@@ -320,9 +322,83 @@ public:
 
 private:
     const gguf::Tensor& T(const std::string& name) const {
-        const gguf::Tensor* t = f_.find(name);
-        if (!t) { std::fprintf(stderr, "strata metal: the model has no tensor %s\n", name.c_str()); std::exit(2); }
-        return *t;
+        if (const gguf::Tensor* t = f_.find(name)) return *t;
+        if (const gguf::Tensor* t = pack_view(name)) return *t;
+        std::fprintf(stderr, "strata metal: the model has no tensor %s\n", name.c_str()); std::exit(2);
+    }
+    // Qwen4's GGUF fuses tensors the kernels read apart: attn_qkv_gate, ssm_beta_alpha, hc_*_down_inject.  iq_pack's
+    // index.txt names the split views and their shapes (kind 0 rows carry no offsets: the engine resolves them from
+    // the GGUF); each view is a contiguous range of the fused tensor's outer rows, so offset/bytes come from its rows.
+    const gguf::Tensor* pack_view(const std::string& name) const {
+        std::string fused;
+        if (ends_with(name, ".attn_qkv.weight") || ends_with(name, ".attn_gate.weight")) {
+            fused = ".attn_qkv_gate.weight";
+        } else if (ends_with(name, ".ssm_beta.weight") || ends_with(name, ".ssm_alpha.weight")) {
+            fused = ".ssm_beta_alpha.weight";
+        } else if (ends_with(name, ".hc_attn_down.weight") || ends_with(name, ".hc_attn_inject.weight")) {
+            fused = ".hc_attn_down_inject.weight";
+        } else if (ends_with(name, ".hc_ffn_down.weight") || ends_with(name, ".hc_ffn_inject.weight")) {
+            fused = ".hc_ffn_down_inject.weight";
+        } else {
+            return nullptr;
+        }
+        const std::string fname = full_name(name, fused);
+        const gguf::Tensor* ft = f_.find(fname);
+        if (!ft || ft->shape.size() < 2 || ft->shape[1] == 0 || ft->bytes == 0) return nullptr;
+        load_pack_views();
+        auto g = pack_views_.find(name);
+        if (g == pack_views_.end()) return nullptr;
+        const PackView& v = g->second;
+        const uint64_t outer = ft->shape[1];
+        gguf::Tensor t;
+        t.name = name;
+        t.type = ft->type;
+        t.shape = {v.ne0, v.ne1};
+        t.bytes = ft->bytes * v.ne1 / outer;
+        t.offset = ft->offset + ft->bytes * v.row_start / outer;
+        auto ins = packed_.emplace(name, std::move(t));
+        return &ins.first->second;
+    }
+    static bool ends_with(const std::string& s, const char* suffix) {
+        const size_t n = std::strlen(suffix);
+        return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+    }
+    // "blk.3.hc_attn_down.weight" + ".hc_attn_down_inject.weight" -> "blk.3" + the fused suffix
+    static std::string full_name(const std::string& split, const std::string& fused_suffix) {
+        const size_t dot = split.rfind('.');
+        const size_t dot2 = split.rfind('.', dot - 1);
+        return split.substr(0, dot2) + fused_suffix;
+    }
+    struct PackView { uint64_t row_start = 0, ne0 = 0, ne1 = 0; };
+    mutable bool views_loaded_ = false;
+    mutable std::map<std::string, PackView> pack_views_;
+    mutable std::map<std::string, gguf::Tensor> packed_;
+    void load_pack_views() const {
+        if (views_loaded_) return;
+        views_loaded_ = true;
+        if (g_pack_dir.empty()) return;
+        std::FILE* f = std::fopen((g_pack_dir + "/index.txt").c_str(), "rb");
+        if (f == nullptr) return;
+        std::map<std::string, uint64_t> next_row;   // fused name -> the outer row its next split starts at
+        char line[1024];
+        while (std::fgets(line, sizeof line, f)) {
+            if (line[0] == '#') continue;
+            char nm[256];
+            int ne0 = 0, ne1 = 0;
+            if (std::sscanf(line, "%255s %*d %*d %*d %*d %*d %*d %d %d", nm, &ne0, &ne1) != 3 || ne1 <= 0) continue;
+            const std::string n(nm);
+            std::string fused;
+            if (ends_with(n, ".attn_qkv.weight") || ends_with(n, ".attn_gate.weight")) fused = ".attn_qkv_gate.weight";
+            else if (ends_with(n, ".ssm_beta.weight") || ends_with(n, ".ssm_alpha.weight")) fused = ".ssm_beta_alpha.weight";
+            else if (ends_with(n, ".hc_attn_down.weight") || ends_with(n, ".hc_attn_inject.weight")) fused = ".hc_attn_down_inject.weight";
+            else if (ends_with(n, ".hc_ffn_down.weight") || ends_with(n, ".hc_ffn_inject.weight")) fused = ".hc_ffn_down_inject.weight";
+            else continue;
+            const std::string key = full_name(n, fused);
+            uint64_t& row = next_row[key];
+            pack_views_[n] = PackView{row, (uint64_t) ne0, (uint64_t) ne1};
+            row += (uint64_t) ne1;
+        }
+        std::fclose(f);
     }
     const mtl::Pipeline* P(int lib, const std::string& fn, const mtl::Constants& c, const std::string& key) {
         auto it = pcache_.find(key);
@@ -739,8 +815,12 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     g_f16_auto = f16_auto_for(f_.path, stream_);   // STRATA_METAL_F16 unset: a resident IQ3_S / Q2_0 pack takes the fp16 decode windows
     if (stream_) {
         // the model does not fit: the dense weights are read into memory below, the experts stream from the SSD
+        // the trunk's blocks come from the compiled geometry: Flash-Next's 48 is not every shape's (Qwen4 has 40, and
+        // blk.40 there is the in-file MTP block, whose experts are the drafter's, not a trunk layer's)
         st_ = std::make_unique<ExpertStream>();
-        if (!st_->open(f_, err)) return false;
+        std::vector<std::string> blocks((size_t) G_NL);
+        for (int l = 0; l < G_NL; ++l) blocks[(size_t) l] = "blk." + std::to_string(l) + ".";
+        if (!st_->open(f_, blocks, err)) return false;
     } else {
         // a Gyro file holds the PLE table (54 GB of the 92) in the same GGUF: the host code reads it with direct I/O,
         // no kernel touches it, so it is neither wrapped nor read ahead (it would take its 54 GB of file pages and
@@ -3588,6 +3668,7 @@ std::string g_shard1;
 void window_register(void* w);
 bool mtp_load_pending(Window* w, std::string& err);
 void set_model_shard(const char* shard1) { g_shard1 = shard1 ? shard1 : ""; }
+void set_pack_dir(const char* dir) { g_pack_dir = dir ? dir : ""; }
 void set_batch_slots(int n) { g_slot_cap = n > 0 ? std::min(n, 8) : 0; }
 
 // The draft vocabulary the build ships (data/draft_vocab.bin beside the build, else the compiled-in data folder): what a DFlash2-alone start without <mtp>/draft_vocab.bin
