@@ -144,19 +144,35 @@ def build_for_vram(vram_gib: float | None) -> str:
     return best
 
 
-def build_for_pool(pool_gib: float | None, ctx: int | None = None) -> str:
-    """The build of a unified-memory pool (Mac, DGX Spark): the largest whose model plus its PLE table (Q4) plus the work and K/V memory fit what the pool keeps after UMA_RESERVE_GIB."""
+#: ---- a .strata tier on a Mac (Q4-METAL): the tier's dense half is converted to a GGUF (Q8_0: 3.6 GB for Compact and Balanced, BF16: 5.7 GB for Ultra), the routed experts are read from the .strata
+#: itself (about 8 GB for Compact: the file less its trunk, mapped) and the PLE table is read from the disk, so it does not count in the pool.  ESTIMATE for Balanced and Ultra (Q4-METAL gave Compact).
+STRATA_TRUNK_BYTES = int(2.6 * GIB)                  # the dense trunk inside a .strata (CORE-API.md: 2.6 GiB), replaced on a Mac by the converted dense GGUF
+METAL_DENSE_BYTES = {"Compact": 3_600_000_000, "Balanced": 3_600_000_000, "Ultra": 5_700_000_000}
+METAL_STRATA_DISK_EXTRA_GB = {"Compact": 3.6, "Balanced": 3.6, "Ultra": 5.7}      # the converted dense GGUF written beside the download (plus the small MTP GGUF and the pack: under 1 GB)
+
+
+def metal_pool_gib(build: str, ctx: int | None = None, mtp: bool = False, kv: str | None = None) -> float:
+    """What a .strata tier keeps in the Mac's one memory pool (GiB): the experts of the .strata (its file less its trunk), the converted dense GGUF, the MTP sidecar when on, the K/V memory of `ctx` and the work memory."""
+    n = BUILD_BYTES[build] - STRATA_TRUNK_BYTES + METAL_DENSE_BYTES[build] + (MTP_BYTES if mtp else 0)
+    return n / GIB + kv_gib(ctx, kv=kv) + WORK_GIB
+
+
+def build_for_pool(pool_gib: float | None, ctx: int | None = None, metal: bool = False) -> str:
+    """The build of a unified-memory pool (Mac, DGX Spark): the largest whose model plus its PLE table (Q4) plus the work and K/V memory fit what the pool keeps after UMA_RESERVE_GIB.  `metal`: the Mac's
+    .strata tiers (metal_pool_gib: the PLE table is read from the disk)."""
     free = float(pool_gib or 0.0) - UMA_RESERVE_GIB
     best = "Compact"
     for b in ORDER:
-        if weights_gib(b) + ple_gib("Q4") + WORK_GIB + kv_gib(ctx) <= free:
+        if (metal_pool_gib(b, ctx) if metal else weights_gib(b) + ple_gib("Q4") + WORK_GIB + kv_gib(ctx)) <= free:
             best = b
     return best
 
 
-def ple_for(build: str, ram_gib: float | None, vram_gib: float | None = None, *, unified: bool = False, pool_gib: float | None = None, ctx: int | None = None) -> str:
+def ple_for(build: str, ram_gib: float | None, vram_gib: float | None = None, *, unified: bool = False, pool_gib: float | None = None, ctx: int | None = None, metal: bool = False) -> str:
     """The PLE table: Q4 unless the memory also holds Q8_0.  A discrete card: the RAM must hold the Q8_0 table, the experts that spill (none when the build fits the card) and the system, with
-    PLE_Q8_RAM_EXTRA_GIB over.  A unified pool: the pool must hold the model, Q8_0, the work and K/V memory, and UMA_RESERVE_GIB."""
+    PLE_Q8_RAM_EXTRA_GIB over.  A unified pool: the pool must hold the model, Q8_0, the work and K/V memory, and UMA_RESERVE_GIB.  A .strata tier on a Mac reads the table from the disk: Q4 (the smaller download)."""
+    if metal:
+        return "Q4"
     if unified:
         free = float(pool_gib or ram_gib or 0.0) - UMA_RESERVE_GIB
         return "Q8" if weights_gib(build) + ple_gib("Q8") + WORK_GIB + kv_gib(ctx) <= free else "Q4"
@@ -165,8 +181,11 @@ def ple_for(build: str, ram_gib: float | None, vram_gib: float | None = None, *,
     return "Q8" if ram >= ple_gib("Q8") + spill + OS_RESERVE_GIB + PLE_Q8_RAM_EXTRA_GIB else "Q4"
 
 
-def mode_of(build: str, vram_gib: float | None, ram_gib: float, ple: str = "Q4", *, unified: bool = False, ctx: int | None = None, vision: bool = False, mtp: bool = False, loop: bool = False, kv: str | None = None) -> str:
+def mode_of(build: str, vram_gib: float | None, ram_gib: float, ple: str = "Q4", *, unified: bool = False, ctx: int | None = None, vision: bool = False, mtp: bool = False, loop: bool = False, kv: str | None = None,
+            metal: bool = False) -> str:
     """"resident" / "hybrid" / "unified" / "short": where the build lives on this PC."""
+    if metal:                                                 # a .strata tier on a Mac: one pool, the PLE table read from the disk (metal_pool_gib)
+        return "unified" if metal_pool_gib(build, ctx, mtp, kv) <= float(vram_gib or ram_gib or 0.0) - UMA_RESERVE_GIB else "short"
     if strata_below_floor(build, vram_gib, unified):          # the standalone engine holds the whole build on the card today
         return "short"
     need = vram_need_gib(build, ctx, vision, mtp, loop, kv)
@@ -178,12 +197,13 @@ def mode_of(build: str, vram_gib: float | None, ram_gib: float, ple: str = "Q4",
     return "hybrid" if float(ram_gib or 0.0) - OS_RESERVE_GIB >= ple_gib(ple) + spill else "short"
 
 
-def recommend(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: int | None = None) -> dict:
-    """{"build", "ple"}: what this PC gets by default (the rule above)."""
+def recommend(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: int | None = None, backend: str | None = None) -> dict:
+    """{"build", "ple"}: what this PC gets by default (the rule above).  `backend` "metal": the Mac's .strata tiers (metal_pool_gib)."""
     if unified:
         pool = float(vram_gib or ram_gib or 0.0)
-        build = build_for_pool(pool, ctx)
-        return {"build": build, "ple": ple_for(build, ram_gib, vram_gib, unified=True, pool_gib=pool, ctx=ctx)}
+        metal = backend == "metal"
+        build = build_for_pool(pool, ctx, metal)
+        return {"build": build, "ple": ple_for(build, ram_gib, vram_gib, unified=True, pool_gib=pool, ctx=ctx, metal=metal)}
     build = build_for_vram(vram_gib)
     return {"build": build, "ple": ple_for(build, ram_gib, vram_gib, ctx=ctx)}
 
@@ -192,13 +212,16 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx
            ple: str | None = None, vision: bool = True, mtp: bool = True, loop: bool = False, backend: str | None = None, kv: str | None = None) -> dict:
     """The whole answer for one PC: the chosen build and PLE table (the person's word wins over the rule), where it lives (`mode`), the files and the download, and the warnings.
     {"build", "ple", "mode", "mode_words", "vram_need_gib", "ram_need_gib", "download_gb", "files", "warnings", "recommended": {"build", "ple"}}."""
-    rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx)
+    metal = backend == "metal" and unified                    # a .strata tier on a Mac: converted at install, one pool, the PLE table read from the disk
+    rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx, backend=backend)
     b = build if build in BUILD_BYTES else rec["build"]
-    p = ple if ple in PLE_BYTES else (rec["ple"] if not build or b == rec["build"] else ple_for(b, ram_gib, vram_gib, unified=unified, pool_gib=vram_gib if unified else None, ctx=ctx))
-    mode = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx, vision=False, mtp=mtp, loop=loop, kv=kv)
-    need = vram_need_gib(b, ctx, False, mtp, loop, kv)
+    p = ple if ple in PLE_BYTES else (rec["ple"] if not build or b == rec["build"] else ple_for(b, ram_gib, vram_gib, unified=unified, pool_gib=vram_gib if unified else None, ctx=ctx, metal=metal))
+    mode = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx, vision=False, mtp=mtp, loop=loop, kv=kv, metal=metal)
+    need = metal_pool_gib(b, ctx, mtp, kv) if metal else vram_need_gib(b, ctx, False, mtp, loop, kv)
     warnings: list[str] = []
-    if unified:
+    if metal:
+        ram_need = need + UMA_RESERVE_GIB
+    elif unified:
         ram_need = need + ple_gib(p) + UMA_RESERVE_GIB
     else:
         spill = max(0.0, need - float(vram_gib or 0.0)) if vram_gib else need
@@ -214,7 +237,7 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx
     if p == "Q8" and ple not in PLE_BYTES and mode == "short":
         p = "Q4"
     files = [model_file_of(b), ple_file_of(p)] + (["Qwen4-35B-A3B-Vision.strata"] if vision else []) + (["Qwen4-35B-A3B-MTP.strata"] if mtp else []) + (["Qwen4-35B-A3B-Loop.safetensors"] if loop else [])
-    dl = disk_gb(b, p, vision, mtp, loop)
+    dl = disk_gb(b, p, vision, mtp, loop) + (METAL_STRATA_DISK_EXTRA_GB[b] if metal else 0.0)       # (a Mac also writes the converted dense GGUF)
     if disk_free_gb is not None and disk_free_gb < dl + DISK_MARGIN_GB:
         warnings.append(f"The download is {dl:.1f} GB and the disk has {disk_free_gb:.1f} GB free; free some space first.")
     return {"build": b, "ple": p, "mode": mode, "mode_words": MODE_WORDS[mode], "vram_need_gib": round(need, 2), "ram_need_gib": round(ram_need, 2), "download_gb": round(dl, 2),
@@ -229,14 +252,16 @@ def ple_file_of(ple: str) -> str:
     return {"Q4": "Qwen4-35B-A3B-PLE-Q4.gguf", "Q8": "Qwen4-35B-A3B-PLE-Q8_0.gguf"}[ple]
 
 
-def rows(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: int | None = None) -> list[dict]:
-    """One row per build for the menus: {"build", "ple", "mode", "fits", "recommended"}, smallest first."""
-    rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx)
+def rows(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: int | None = None, backend: str | None = None) -> list[dict]:
+    """One row per build for the menus: {"build", "ple", "mode", "fits", "recommended"}, smallest first.  `backend` "metal": the Mac's .strata tiers (one pool, the PLE table read from the disk)."""
+    metal = backend == "metal" and unified
+    rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx, backend=backend)
     out = []
     for b in ORDER:
-        p = rec["ple"] if b == rec["build"] else ple_for(b, ram_gib, vram_gib, unified=unified, pool_gib=vram_gib if unified else None, ctx=ctx)
-        m = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx)
-        out.append({"build": b, "ple": p, "mode": m, "fits": m != "short", "recommended": b == rec["build"], "download_gb": round(disk_gb(b, p), 2)})
+        p = rec["ple"] if b == rec["build"] else ple_for(b, ram_gib, vram_gib, unified=unified, pool_gib=vram_gib if unified else None, ctx=ctx, metal=metal)
+        m = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx, metal=metal)
+        out.append({"build": b, "ple": p, "mode": m, "fits": m != "short", "recommended": b == rec["build"],
+                    "download_gb": round(disk_gb(b, p) + (METAL_STRATA_DISK_EXTRA_GB[b] if metal else 0.0), 2)})
     return out
 
 
@@ -368,13 +393,18 @@ MTP_SPEC_BY_CARD: dict = {}
 MTP_SPEC_MIN_P = 0.5
 
 
-def mtp_spec_k(card_name: str | None = None) -> int:
-    """The K of `--spec K` for this card: a per-card override first, else MTP_SPEC_DEFAULT (3)."""
+#: K by (source, backend) where it is not MTP_SPEC_DEFAULT: a .strata tier on a Mac keeps `--spec 2` with the drafter (Q4-METAL's measurements: Compact 81-86 tok/s without MTP, 124-137 with)
+MTP_SPEC_BY_SOURCE_BACKEND = {("strata", "metal"): 2}
+
+
+def mtp_spec_k(card_name: str | None = None, build: str | None = None, backend: str | None = None) -> int:
+    """The K of `--spec K` for this card: a per-card override first, then the (source, backend) table (a .strata tier on a Mac: 2), else MTP_SPEC_DEFAULT (3)."""
     low = str(card_name or "").lower()
     for word, k in MTP_SPEC_BY_CARD.items():
         if str(word).lower() in low:
             return int(k)
-    return MTP_SPEC_DEFAULT
+    src = "strata" if build in BUILD_BYTES else "gguf"
+    return int(MTP_SPEC_BY_SOURCE_BACKEND.get((src, str(backend or "cuda").lower()), MTP_SPEC_DEFAULT))
 
 
 # ---- the engine's "needs a newer engine" words (Inkling's and Ling's pattern): an engine that is installed but too old for this family ----

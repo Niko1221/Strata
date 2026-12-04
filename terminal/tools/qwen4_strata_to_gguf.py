@@ -11,6 +11,12 @@ the Hugging Face repo's tokenizer-compat files and the PLE GGUF: no Unsloth file
         [--layers N] [--alignment 16384] [--manifest manifest.json]   (the manifest is read from the file with zstandard, or from this JSON)
 HFDIR holds tokenizer-compat/{tokenizer.json, tokenizer_config.json, chat_template.jinja} and generation_config.json of Qwen/Qwen4-35B-A3B.
 """
+import sys
+if sys.platform == "win32":
+    # CPython 3.12's WMI helper (_wmi, behind platform.system() / uname()) takes an access violation in a worker thread when WMI refuses the
+    # account (0x80041003) and the caller has already gone (DIAG-WINHOST-0216). Without _wmi, platform uses the registry and the environment.
+    sys.modules["_wmi"] = None
+
 import argparse, os, sys, time
 import numpy as np
 

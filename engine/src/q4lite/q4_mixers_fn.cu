@@ -313,8 +313,8 @@ public:
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
         gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
-        L::gemv_f32(W.a, gs_.hv, D_, x, n, pj_a_, s);
-        L::gemv_f32(W.b, gs_.hv, D_, x, n, pj_b_, s);
+        if (n <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, n, pj_a_, pj_b_, s);
+        else { L::gemv_f32(W.a, gs_.hv, D_, x, n, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, n, pj_b_, s); }
         if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, n, pj_y_, s, err)) return false;
         L::fwht128(pj_y_, pj_r_, n, c.val_dim(), s);
         gemv_dense(W.out, pj_r_, n, y, D_, s);
@@ -324,7 +324,7 @@ public:
     bool attn_window(int il, const float* x, const float* xr, int n, float* y, cudaStream_t s, std::string& err) override {
         namespace L = strata::ling32::gpu;
         A& a = attn_[il];
-        if (!a.st.k_pool) { err = "attn_window: layer " + std::to_string(il) + " is not an attention layer"; return false; }
+        if (!attn_state_present(a.st)) { err = "attn_window: layer " + std::to_string(il) + " is not an attention layer"; return false; }
         const AttnLayer& W = m_->layers[il].attn;
         const Q4Cfg& c = m_->cfg;
         (void) x;
@@ -341,7 +341,7 @@ public:
     bool commit_window(int n, const int32_t* keep_dev, cudaStream_t s, std::string& err) override {
         for (size_t il = 0; il < gdn_.size(); ++il) {
             if (gdn_[il].st.S) { if (!gdn_commit_dev(gs_, gdn_[il].w, gdn_[il].st, gsc_, gdn_[il].vb, n, keep_dev, s, err)) return false; }
-            else if (attn_[il].st.k_pool) { if (!attn_window_commit_dev(as_, attn_[il].w, attn_[il].st, win_, attn_[il].vb, n, keep_dev, s, err)) return false; }
+            else if (attn_state_present(attn_[il].st)) { if (!attn_window_commit_dev(as_, attn_[il].w, attn_[il].st, win_, attn_[il].vb, n, keep_dev, s, err)) return false; }
         }
         return true;
     }

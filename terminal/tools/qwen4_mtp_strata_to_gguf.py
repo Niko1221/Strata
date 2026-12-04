@@ -7,6 +7,12 @@ file) become F32 as the loader expects.  The routed experts (S2_E8P gate/up, S3_
 usage: qwen4_mtp_strata_to_gguf.py --strata Qwen4-35B-A3B-MTP.strata --out mtp-q2_0.gguf [--manifest manifest.json] [--gguf-py DIR]
 (the engine reads the file as <dir>/mtp-q2_0.gguf next to the rt folder given to --mtp)
 """
+import sys
+if sys.platform == "win32":
+    # CPython 3.12's WMI helper (_wmi, behind platform.system() / uname()) takes an access violation in a worker thread when WMI refuses the
+    # account (0x80041003) and the caller has already gone (DIAG-WINHOST-0216). Without _wmi, platform uses the registry and the environment.
+    sys.modules["_wmi"] = None
+
 import argparse, os, sys
 import numpy as np
 

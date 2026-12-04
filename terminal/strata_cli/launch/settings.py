@@ -555,10 +555,13 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
     if (s.mtp in (None, "auto")) and not qwen4_fit.mtp_auto_on(vram_gb, bool(unified), adv.get("build"), ((cards or [{}])[0] or {}).get("name")):          # MTP Auto resolves to off here
         out.append(Notice("warn", qwen4_fit.mtp_auto_note(vram_gb, ((cards or [{}])[0] or {}).get("name")), ""))
     if adv.get("build") in qwen4_family.BUILDS:               # a .strata build: the engine has no MTP, pictures or server mode yet (qwen4_family.STRATA_BUILD_FLAG_READY)
-        if not (qwen4_family.mtp_ready(adv["build"]) and qwen4_family.vision_ready(adv["build"])):
-            out.append(Notice("warn", qwen4_family.STRATA_COMING_NOTE, ""))
-        if not qwen4_family.strata_serve_ready():
-            out.append(Notice("warn", qwen4_family.STRATA_SERVE_NOTE, ""))
+        if qwen4_family.uses_metal_converter(adv["build"], backend):          # a Mac: the draft layer and pictures work (the conversions run at install)
+            pass
+        else:
+            if not (qwen4_family.mtp_ready(adv["build"], backend) and qwen4_family.vision_ready(adv["build"])):
+                out.append(Notice("warn", qwen4_family.STRATA_COMING_NOTE, ""))
+            if qwen4_family.uses_standalone_host(adv["build"], backend) and not qwen4_family.strata_serve_ready():
+                out.append(Notice("warn", qwen4_family.STRATA_SERVE_NOTE, ""))
     if s.loop == "on":
         from strata_control import qwen4_family
         if s.custom_id or s.model_path and qwen4_family.build_of_file(s.model_path) is None:

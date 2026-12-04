@@ -88,6 +88,14 @@ struct ExpertPlan {
     std::vector<uint32_t> order;       // (layer * n_exp + expert), hottest first; empty = expert id order
 };
 
+// An expert tier that has experts which are in neither the card nor pinned RAM (the SSD tier): before the routed experts of layer il run, the engine calls stage() with the
+// routing of the layer (d_ridx, n_pairs = N * top_k, on the device); the tier makes every selected expert addressable through the slab table (reads it from the drive into a pinned
+// ring), then returns.  It synchronises the stream, so the decode graphs are not used while a stager is set.
+struct ExpertStager {
+    virtual ~ExpertStager() = default;
+    virtual bool stage(int il, int n_pairs, const int* d_ridx, cudaStream_t s, std::string& err) = 0;
+};
+
 class GpuModel {
 public:
     GpuModel() = default;
@@ -100,6 +108,7 @@ public:
     bool load_experts(const Q4File& f, const ExpertPlan& plan, std::string& err);
     uint64_t expert_vram_bytes = 0, expert_host_bytes = 0;
     int experts_vram = 0, experts_host = 0;
+    ExpertStager* stager = nullptr;        // set by the elastic tier when some experts live on the drive
     std::vector<uint8_t> expert_in_vram;   // [il * n_exp + eid]
     // packed copies (int8 codes + fp32 group scales) of every S8_K trunk matrix for the single-token GEMV (gemv_dense); skipped (returns true, nothing built)
     // when less than keep_free bytes of device memory would remain

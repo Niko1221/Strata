@@ -138,7 +138,7 @@ export function NativeSettings({ model }: {
     const isQwen4 = family === QWEN4_FAMILY || /^qwen4-35b-a3b/i.test(model);
     const ownQuant4 = isQwen4 && !(native?.catalog?.families ?? []).some(f => f.sizes.some(s => s.id === model && s.custom));        // Loop (2 steps) is for Strata's own Qwen4 quantization only
     const q4Size = (native?.catalog?.families ?? []).flatMap(f => f.sizes).find(s => s.id === model);
-    const q4MtpReady = !isQwen4 || qwen4MtpReady(q4Size?.model);        // a .strata build: the engine takes no MTP yet (qwen4_family.STRATA_BUILD_FLAG_READY)
+    const q4MtpReady = !isQwen4 || qwen4MtpReady(q4Size?.model, undefined, q4Size?.qwen4?.backend);        // a .strata build: the engine takes no MTP yet (qwen4_family.STRATA_BUILD_FLAG_READY)
     const q4LoopReady = ownQuant4 && qwen4LoopReady(q4Size?.model, q4Size?.qwen4?.backend);        // Loop (2 steps) per build and backend (qwen4_family.LOOP_READY)
     // Fields that belong to one family only: Ling's (thinking default, draft layer, expert skip) and Qwen4's (effort, draft layer, loop)
     const ownField = (id: string) => nativeFieldShown(id, { isLing, isQwen4, ownQuant4 });

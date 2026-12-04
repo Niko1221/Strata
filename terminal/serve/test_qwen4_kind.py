@@ -254,6 +254,18 @@ class StrataFlagsComing(unittest.TestCase):
             self.assertIsNone(K.serve_blocked({"model_name": "something-else"}))
 
 
+class EffortStaysAtTheTop(unittest.TestCase):
+    """The app writes "effort_position": "end" for every Load; Qwen4's template writes the level as its FIRST system turn and the prompt must be exactly the template's, so serve never moves it."""
+
+    def test_a_qwen4_config_never_gets_the_tail_role_token(self):
+        for cfg in ({"arch": "qwen4exp_q4_lite", "exe": "component:strata-q4-lite", "effort_position": "end"},
+                    {"exe": "component:strata-q4-lite/strata-q4-lite", "effort_position": "end"}):
+            self.assertIsNone(server.effort_end_args(cfg, "C:/x/strata", None))
+        # another model keeps its own behaviour: the Hy4 line (it returns None too) is not the point, an unknown value still raises
+        with self.assertRaises(ValueError):
+            server.effort_end_args({"arch": "qwen4exp_q4_lite", "effort_position": "sideways"}, "C:/x/strata", None)
+
+
 class StrataServe(unittest.TestCase):
     """The standalone strata-q4-lite (the .strata builds): only the flags it takes, its own GEN keys, no logprobs; the GGUF build and every other family are untouched."""
 

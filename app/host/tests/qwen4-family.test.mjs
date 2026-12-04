@@ -10,7 +10,7 @@ import { build } from 'esbuild';
 import {
   QWEN4_ARCH, QWEN4_FAMILY, QWEN4_COMPONENT, QWEN4_MODELS, QWEN4_EFFORTS, QWEN4_DEFAULT_EFFORT, QWEN4_EFFORT_MENU, QWEN4_LOOP_FLAGS, QWEN4_LOOP_KEY, QWEN4_LOOP_FILE, QWEN4_LOOP_STEPS, QWEN4_READY_S,
   isQwen4, isQwen4Family, isQwen4Instance, qwen4VisionShard, withoutQwen4Vision, qwen4EffortWord, qwen4EffortChoice, qwen4MtpChoice, qwen4MtpPatch, qwen4LoopChoice, qwen4LoopArgs,
-  withoutQwen4Loop, qwen4WithLoop, qwen4LoopCoda, QWEN4_KV_CHOICES, QWEN4_KV_DEFAULT, QWEN4_KV_READY, QWEN4_KV_BACKENDS, qwen4KvChoices, qwen4KvDefault, qwen4KvPick, QWEN4_STRATA_READY, qwen4MtpReady, qwen4VisionReady, qwen4MtpReadyFor, qwen4VisionReadyFor, QWEN4_STRATA_LOOP_FLAGS, QWEN4_STRATA_COMING_LABEL, QWEN4_STRATA_COMING_NOTE, QWEN4_LOOP_READY, qwen4LoopReady, qwen4LoopSource, qwen4BuildOfConfig, qwen4LoopReadyFor, QWEN4_LOOP_COMING_LABEL, qwen4ModelArg, QWEN4_GGUF_BUILD, QWEN4_GGUF_TITLE, QWEN4_ALL_BUILDS, isQwen4GgufBuild,
+  withoutQwen4Loop, qwen4WithLoop, qwen4LoopCoda, QWEN4_KV_CHOICES, QWEN4_KV_DEFAULT, QWEN4_KV_READY, QWEN4_KV_BACKENDS, qwen4KvChoices, qwen4KvDefault, qwen4KvPick, QWEN4_STRATA_READY, QWEN4_STRATA_METAL_READY, qwen4MtpReady, qwen4VisionReady, qwen4MtpReadyFor, qwen4VisionReadyFor, QWEN4_STRATA_LOOP_FLAGS, QWEN4_STRATA_COMING_LABEL, QWEN4_STRATA_COMING_NOTE, QWEN4_LOOP_READY, qwen4LoopReady, qwen4LoopSource, qwen4BuildOfConfig, qwen4LoopReadyFor, QWEN4_LOOP_COMING_LABEL, qwen4ModelArg, QWEN4_GGUF_BUILD, QWEN4_GGUF_TITLE, QWEN4_ALL_BUILDS, isQwen4GgufBuild,
 } from '../server/qwen4.mjs';
 import { isLing32, ling32EffortWord } from '../server/ling32.mjs';
 import { isNativeStrata, isNativeStrataFamily, nativeStrataVisionShard, withoutNativeStrataVision } from '../server/native-strata.mjs';
@@ -456,6 +456,25 @@ test('a .strata build: the engine takes no MTP, pictures or Loop yet: one table 
     assert.equal(ready('UD-Q4_K_XL'), true, 'the GGUF build has them');
     assert.equal(ready('Nope'), false);
   }
+  // a .strata tier on a Mac runs on `strata` (converted at install): the draft layer and pictures work, Loop is coming: one more table, pinned to the Python
+  const metalPython = /STRATA_METAL_READY = \{([^}]*)\}/.exec(family)[1];
+  const metalTable = Object.fromEntries([...metalPython.matchAll(/"(\w+)":\s*(True|False)/g)].map(m => [m[1], m[2] === 'True']));
+  assert.deepEqual({ ...QWEN4_STRATA_METAL_READY }, metalTable, 'server/qwen4.mjs mirrors the Python Mac table');
+  assert.deepEqual({ ...screen.QWEN4_STRATA_METAL_READY }, metalTable, 'src/lib/qwen4.ts mirrors it');
+  assert.deepEqual(metalTable, { mtp: true, vision: true, loop: false });
+  for (const ready of [qwen4MtpReady, qwen4VisionReady, screen.qwen4MtpReady, screen.qwen4VisionReady]) {
+    for (const b of ['Compact', 'Balanced', 'Ultra']) {
+      assert.equal(ready(b, undefined, 'metal'), true, `${b} on a Mac`);
+      assert.equal(ready(b, undefined, 'Metal'), true, 'the backend word is not case sensitive');
+      assert.equal(ready(b, undefined, 'cuda'), false, `${b} on NVIDIA stays coming`);
+      assert.equal(ready(b, undefined, 'hip'), false);
+      assert.equal(ready(b, undefined, undefined), false);
+    }
+    assert.equal(ready('UD-Q4_K_XL', undefined, 'metal'), true);
+  }
+  assert.equal(qwen4MtpReadyFor({ model_name: 'qwen4-35b-a3b-compact', backend: 'metal' }), true);
+  assert.equal(qwen4MtpReadyFor({ model_name: 'qwen4-35b-a3b-compact', backend: 'cuda' }), false);
+  assert.equal(qwen4VisionReadyFor({ args: ['--native', '/m/Compact.gguf', '--vision'], model_name: 'qwen4-35b-a3b-balanced', backend: 'metal' }), true);
   const all = { mtp: true, vision: true, loop: true };
   assert.equal(qwen4MtpReady('Compact', all), true);
   assert.equal(screen.qwen4VisionReady('Ultra', all), true);
@@ -470,12 +489,12 @@ test('a .strata build: the engine takes no MTP, pictures or Loop yet: one table 
   assert.match(control, /isQwen4\(cfg\)&&!qwen4MtpReadyFor\(cfg\)\)\{delete cfg\.q4_mtp;delete cfg\[QWEN4_MTP_KEY\];delete cfg\[QWEN4_MTP_MODE_KEY\];\}/);
   assert.match(control, /isQwen4\(cfg\)&&!qwen4VisionReadyFor\(cfg\)&&Array\.isArray\(cfg\.args\)\)cfg\.args=withoutQwen4Vision\(cfg\.args\)/);
   const models = src('src/components/NativeModels.tsx');
-  assert.match(models, /mtpReady = qwen4MtpReady\(selectedModel\)/);
+  assert.match(models, /mtpReady = qwen4MtpReady\(selectedModel, undefined, q4\.backend\)/);
   assert.match(models, /disabled=\{disabled \|\| !mtpReady\}/);
   assert.match(models, /tr\(mtpReady \? "Draft layer \(MTP\)" : "Draft layer \(MTP\) - coming with the engine"\)/);
-  assert.match(models, /\(isQ4Selected && qwen4MtpReady\(selectedSize\?\.model\)\)\) && lingMtp !== 'auto'/);
+  assert.match(models, /\(isQ4Selected && qwen4MtpReady\(selectedSize\?\.model, undefined, selectedSize\?\.qwen4\?\.backend\)\)\) && lingMtp !== 'auto'/);
   const settings = src('src/components/NativeSettings.tsx');
-  assert.match(settings, /q4MtpReady = !isQwen4 \|\| qwen4MtpReady\(q4Size\?\.model\)/);
+  assert.match(settings, /q4MtpReady = !isQwen4 \|\| qwen4MtpReady\(q4Size\?\.model, undefined, q4Size\?\.qwen4\?\.backend\)/);
   assert.match(settings, /mtpReady=\{q4MtpReady\}/);
   assert.match(models, new RegExp(QWEN4_STRATA_COMING_NOTE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   // the label and the sentence, in every language
