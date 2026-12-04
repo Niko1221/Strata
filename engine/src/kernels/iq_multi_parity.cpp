@@ -301,6 +301,32 @@ void check_grouped(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::m
     }
 }
 
+void check_grouped_mode8(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& rng) {
+    Grouped G(gu, dt, H, FF, {1, 3, 4, 5, 0, 8, 2, 11, 1}, 8, rng);
+    const int saved_ed = k::native_expert_expdec();
+    k::native_expert_set_expdec(0);
+    k::native_expert_set_mode(0, 0);
+    const auto a = G.result(true, s);
+    k::native_expert_set_mode(8, 0);
+    const auto b = G.result(false, s);
+    k::native_expert_set_mode(-1, 0);
+    k::native_expert_set_expdec(saved_ed);
+    size_t diff = 0;
+    bool finite = true;
+    for (size_t i = 0; i < a.size(); ++i) {
+        diff += std::memcmp(&a[i], &b[i], 4) != 0;
+        if (i < (size_t) G.n_ent * H) finite = finite && std::isfinite(b[i]);
+    }
+    const bool ok = diff == 0 && finite;
+    std::printf("%-8s/%-7s %5lld x %4lld  mode 8 LDS down vs mode 0, %d groups, %d entries: %s\n", name_of(gu),
+                name_of(dt), (long long) H, (long long) FF, G.n_groups, G.n_ent,
+                ok ? "bitwise equal" : "FAIL");
+    if (!ok) {
+        std::printf("  %zu of %zu floats differ%s\n", diff, a.size(), finite ? "" : ", non-finite outputs");
+        ++g_fail;
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ --bench
 float time_ms(cudaStream_t s, int it, const auto& fn) {
     cudaEvent_t e0, e1;
@@ -454,9 +480,17 @@ int main(int argc, char** argv) {
     for (int gu : {12, 13})
         for (int dt : {7, 8}) check_grouped(gu, dt, 2560, 640, s, rng);
     for (int gu : {12, 13}) check_grouped(gu, 13, 2048, 512, s, rng);   // Qwen3.6-35B-A3B's geometry
-    for (int dt : {10, 11}) check_grouped(12, dt, 2048, 512, s, rng);   // Q2_K / Q3_K Mode-8 LDS down
+    for (int dt : {10, 11}) {
+        check_grouped(12, dt, 2048, 512, s, rng);
+        check_grouped_mode8(12, dt, 2048, 512, s, rng);
+        check_grouped_mode8(12, dt, 2048, 1024, s, rng);
+    }
     for (int dt : {16, 17, 22}) {
-        if (k::native_expert_supported(dt, dt, 2048, 512)) check_grouped(dt, dt, 2048, 512, s, rng);
+        if (k::native_expert_supported(dt, dt, 2048, 512)) {
+            check_grouped(dt, dt, 2048, 512, s, rng);
+            check_grouped_mode8(dt, dt, 2048, 512, s, rng);
+        }
+        if (k::native_expert_supported(dt, dt, 2048, 1024)) check_grouped_mode8(dt, dt, 2048, 1024, s, rng);
     }
     // Q8_0 gate/up (UD-Q6_K_XL's layer 2, the rt-q8 drafter's experts): 320 calls a row at 2560, the full-warp rows - with
     // STRATA_KQ_SPLIT=1 a 16-row grid left the up rows unwritten (native_expert_grouped's gu_sub16_rows)
