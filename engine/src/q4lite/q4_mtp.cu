@@ -14,6 +14,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <random>
 
 namespace strata::q4lite {
 
@@ -49,6 +50,9 @@ __global__ void add_bcast_kernel(const float* __restrict__ h2, const float* __re
     if (i >= hc * D) return;
     const size_t at = static_cast<size_t>(t) * hc * D + i;
     R[at] = h2[at] + e2[static_cast<size_t>(t) * D + (i % D)];
+}
+__global__ void clamp_ids_kernel(const int* __restrict__ ids, int limit, int n, int* __restrict__ out) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = ids[i] < limit ? ids[i] : 0;
 }
 __global__ void gather_token_kernel(const int* __restrict__ ids, const int* __restrict__ idx, int* __restrict__ out) {
     if (threadIdx.x == 0) *out = ids[*idx];
@@ -106,6 +110,10 @@ struct Q4Mtp::Impl {
     int K = 2;
     bool use_graphs = true;
     int head_rows = 0;              // 0: the full vocabulary
+    // embed_tokens on the host (12 GB cards): the drafter keeps its own device copy of the first emb_rows rows (S8_K); other ids embed as id 0 (only the draft quality suffers)
+    uint8_t* emb_dev = nullptr;
+    int emb_rows = 0;
+    int* d_embids = nullptr;
     DevMat screen;                  // the owner's 64K screen head (S4_K [65536, 2048], Section 2 of the target file) + its token ids
     int* d_screen_ids = nullptr;
     void* screen_buf = nullptr;
@@ -278,7 +286,7 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     Impl& I = *p_;
     const Q4Cfg& c = I.c;
     if (!I.warena) { err = "Q4Mtp::init before load"; return false; }
-    if (!target.embed.p) { err = "MTP: the target's embed_tokens is not on the device"; return false; }
+    if (!target.embed.p && !target.h_embed) { err = "MTP: the target has no embed_tokens"; return false; }
     if (!cu_ok(cudaSetDevice(eo.device), "cudaSetDevice", err)) return false;
     I.tgt = &target;
     I.s = stream;
@@ -316,6 +324,15 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
         I.d_dr = ip; I.d_pn = ip + 8; I.d_pos = ip + 16; I.d_report = ip + 24;
     }
     if (!I.h_report && !cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_report), 16 * sizeof(int)), "MTP pinned report", err)) return false;
+    if (!target.embed.p) {
+        const int rows = std::min(c.V, 65536);
+        const size_t rb = static_cast<size_t>(c.D / 256) * 262;
+        if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.emb_dev), static_cast<size_t>(rows) * rb), "MTP embedding rows", err) ||
+            !cu_ok(cudaMemcpy(I.emb_dev, target.h_embed, static_cast<size_t>(rows) * rb, cudaMemcpyHostToDevice), "MTP embedding rows H2D", err) ||
+            !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_embids), static_cast<size_t>(I.M) * sizeof(int)), "MTP ids", err))
+            return false;
+        I.emb_rows = rows;
+    }
     if (!gpu::moe_init(eo.device)) { err = "moe_init failed (MTP)"; return false; }
     if (!gpu::grouped_alloc(I.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed (MTP)"; return false; }
     I.have_gw = true;
@@ -334,6 +351,9 @@ void Q4Mtp::destroy() {
     for (int& v : I.gstate_ref) v = 0;
     if (I.h_report) { cudaFreeHost(I.h_report); I.h_report = nullptr; }
     if (I.screen_buf) { cudaFree(I.screen_buf); I.screen_buf = nullptr; }
+    if (I.emb_dev) { cudaFree(I.emb_dev); I.emb_dev = nullptr; }
+    if (I.d_embids) { cudaFree(I.d_embids); I.d_embids = nullptr; }
+    I.emb_rows = 0;
     if (I.d_screen_ids) { cudaFree(I.d_screen_ids); I.d_screen_ids = nullptr; }
     if (I.d_screen_idx) { cudaFree(I.d_screen_idx); I.d_screen_idx = nullptr; }
     I.use_screen = false;
@@ -393,7 +413,12 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
     cudaStream_t s = this->s;
     const int D = c.D, HD = c.hcD();
     // e2 = fc_embedding @ rmsnorm(embed[t])   (the embedding rows are stored in the FWHT-128 domain: rotate back)
-    L::embed_s8k(tgt->embed.p, D, ids_dev, n, E, s);
+    if (emb_dev) {
+        clamp_ids_kernel<<<1, 256, 0, s>>>(ids_dev, emb_rows, n, d_embids);
+        L::embed_s8k(emb_dev, D, d_embids, n, E, s);
+    } else {
+        L::embed_s8k(tgt->embed.p, D, ids_dev, n, E, s);
+    }
     L::fwht128(E, Ex, n, D, s);
     rms_rows_kernel<<<n, 256, 0, s>>>(Ex, emb_n1, D, c.eps, en);
     L::gemv_f32(fc_emb, D, D, en, n, e2, s);
@@ -689,6 +714,173 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
         const auto t3 = clk::now();
         st.mtp_ms += ms(t0, t1) + ms(t2, t3);
         st.verify_ms += ms(t1, t2);
+    }
+    st.emitted = static_cast<long>(out.size());
+    st.total_ms = ms(t_start, clk::now());
+    return true;
+}
+
+
+// ------------------------------------------------------------------------------------------------ speculative SAMPLING
+namespace {
+struct Dist {
+    int n = 0;
+    int idx[64];
+    double pr[64];   // normalised after the cuts
+    double prob_of(int t) const { for (int i = 0; i < n; ++i) if (idx[i] == t) return pr[i]; return 0.0; }
+    int draw(std::mt19937_64& rng, int skip = -1) const {   // sample, optionally with token `skip` removed (the residual after a rejected draft)
+        double z = 0;
+        for (int i = 0; i < n; ++i) if (idx[i] != skip) z += pr[i];
+        if (z <= 0) return idx[0];
+        double r = std::uniform_real_distribution<double>(0, z)(rng);
+        int last = idx[0];
+        for (int i = 0; i < n; ++i) {
+            if (idx[i] == skip) continue;
+            last = idx[i];
+            r -= pr[i];
+            if (r <= 0) return idx[i];
+        }
+        return last;
+    }
+};
+
+void apply_pen(float* lg, int V, const SpecSampling& q, const std::vector<int>& seq, std::vector<int>& scratch) {
+    if (q.pen_last_n == 0 || (q.pen_repeat == 1.0f && q.pen_freq == 0.0f && q.pen_present == 0.0f)) return;
+    const int n = static_cast<int>(seq.size());
+    int lo = q.pen_last_n < 0 ? 0 : std::max(0, n - q.pen_last_n);
+    if (q.pen_from >= 0) lo = std::max(lo, std::min(q.pen_from, n));
+    scratch.clear();
+    for (int i = lo; i < n; ++i) if (seq[i] >= 0 && seq[i] < V) scratch.push_back(seq[i]);
+    std::sort(scratch.begin(), scratch.end());
+    for (size_t a = 0; a < scratch.size();) {
+        size_t b = a;
+        while (b < scratch.size() && scratch[b] == scratch[a]) ++b;
+        float& x = lg[scratch[a]];
+        if (q.pen_repeat != 1.0f) x = x > 0 ? x / q.pen_repeat : x * q.pen_repeat;
+        x -= q.pen_freq * static_cast<float>(b - a) + q.pen_present;
+        a = b;
+    }
+}
+
+// the candidate distribution the serve's pick() draws from (same tie rules, same cuts); greedy: a point mass on the first maximum.  lg_in is not modified (penalties work on a copy).
+void make_dist(const float* lg_in, int V, const SpecSampling& q, const std::vector<int>& seq, std::vector<float>& copy, std::vector<int>& scratch, Dist& d) {
+    const float* lg = lg_in;
+    if (q.has_penalty() && q.pen_last_n != 0) {
+        copy.assign(lg_in, lg_in + V);
+        apply_pen(copy.data(), V, q, seq, scratch);
+        lg = copy.data();
+    }
+    if (q.temperature <= 0.0f) {
+        int best = 0;
+        for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
+        d.n = 1; d.idx[0] = best; d.pr[0] = 1.0;
+        return;
+    }
+    const int K = std::min(std::max(1, q.top_k), 64);
+    float val[64];
+    int n = 0;
+    for (int i = 0; i < V; ++i) {
+        const float x = lg[i];
+        if (n == K && !(x > val[n - 1])) continue;
+        int p = n < K ? n++ : n - 1;
+        while (p > 0 && val[p - 1] < x) { val[p] = val[p - 1]; d.idx[p] = d.idx[p - 1]; --p; }
+        val[p] = x;
+        d.idx[p] = i;
+    }
+    double z = 0;
+    for (int i = 0; i < n; ++i) { d.pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / q.temperature); z += d.pr[i]; }
+    int cut = n;
+    if (q.min_p > 0.0f) {
+        int c2 = 1;
+        while (c2 < n && d.pr[c2] >= q.min_p) ++c2;
+        cut = std::min(cut, c2);
+    }
+    double acc = 0;
+    if (q.top_p < 1.0f) for (int i = 0; i < cut; ++i) { acc += d.pr[i] / z; if (acc >= q.top_p) { cut = i + 1; break; } }
+    double zc = 0;
+    for (int i = 0; i < cut; ++i) zc += d.pr[i];
+    for (int i = 0; i < cut; ++i) d.pr[i] /= zc;
+    d.n = cut;
+}
+}  // namespace
+
+bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err) {
+    using clk = std::chrono::steady_clock;
+    auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    if (P < 1 || K < 1 || K > 3) { err = "spec: P >= 1 and 1 <= K <= 3"; return false; }
+    if (!eng.window_ok(K + 1)) { err = "spec sampling needs the window graphs"; return false; }
+    st = SpecStats();
+    st.K = K;
+    out.clear();
+    eng.reset();
+    mtp.reset();
+    const int V = eng.vocab();
+    std::mt19937_64 rng(sp.seed ? sp.seed : std::random_device{}());
+    std::vector<int> seq(prompt, prompt + P), scratch;
+    std::vector<float> lg, copy, win_lg(static_cast<size_t>(K + 1) * V);
+    const int maxt = eng.opt.max_tokens;
+    int cur = -1, d1 = 0;
+    Dist dist;
+    for (int done = 0; done < P;) {
+        const int n = std::min(maxt, P - done);
+        const bool last = done + n == P;
+        if (!eng.forward(prompt + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) return false;
+        std::vector<int> nt(n);
+        for (int i = 0; i + 1 < n; ++i) nt[i] = prompt[done + i + 1];
+        if (last) {
+            make_dist(lg.data(), V, sp, seq, copy, scratch, dist);
+            cur = dist.draw(rng);
+            nt[n - 1] = cur;
+        } else {
+            nt[n - 1] = prompt[done + n];
+        }
+        if (!mtp.step(eng.streams_dev(), nt.data(), n, done, last ? &d1 : nullptr, err)) return false;
+        done += n;
+    }
+    const auto t_start = clk::now();
+    if (!mtp.spec_init(K, err)) return false;
+    int dr[4] = {0, 0, 0, 0}, rep[16], win[16];
+    if (!mtp.spec_prime(eng.pos(), d1, dr, err)) return false;
+    while (static_cast<int>(out.size()) < gen) {
+        out.push_back(cur);
+        seq.push_back(cur);
+        if (static_cast<int>(out.size()) >= gen) break;
+        if (eng.pos() + K + 1 > eng.opt.max_ctx) { err = "spec: context full"; return false; }
+        const auto t0 = clk::now();
+        win[0] = cur;
+        for (int j = 0; j < K; ++j) win[1 + j] = dr[j];
+        if (!eng.spec_launch(win, K + 1, err, true)) return false;
+        if (!eng.spec_logits(win_lg.data(), K + 1, err)) return false;
+        // lossless acceptance of the greedy drafts (point-mass proposals): draft d at row j is kept with probability p_j(d); a rejection samples from p_j without d; all kept: a bonus from row K
+        int keep = 1, next_tok = -1;
+        std::vector<int> hist = seq;   // penalties see the tokens up to the row's input
+        for (int j = 0; j < K; ++j) {
+            make_dist(win_lg.data() + static_cast<size_t>(j) * V, V, sp, hist, copy, scratch, dist);
+            const int d = win[1 + j];
+            st.tried[j]++;
+            const double u = std::uniform_real_distribution<double>(0, 1)(rng);
+            if (u < dist.prob_of(d)) {
+                st.accepted[j]++;
+                ++keep;
+                hist.push_back(d);
+                continue;
+            }
+            next_tok = dist.draw(rng, d);
+            break;
+        }
+        if (next_tok < 0) {
+            make_dist(win_lg.data() + static_cast<size_t>(K) * V, V, sp, hist, copy, scratch, dist);
+            next_tok = dist.draw(rng);
+        }
+        if (!eng.spec_commit_keep(keep, next_tok, err)) return false;
+        if (!mtp.spec_enqueue_wait(eng.spec_dev(), K + 1, rep, err)) return false;
+        const auto t1 = clk::now();
+        st.verify_ms += ms(t0, t1);
+        eng.spec_finish(keep);
+        for (int j = 0; j < keep - 1 && static_cast<int>(out.size()) < gen; ++j) { out.push_back(win[1 + j]); seq.push_back(win[1 + j]); }
+        cur = next_tok;
+        for (int j = 0; j < K; ++j) dr[j] = rep[5 + j];
+        ++st.rounds;
     }
     st.emitted = static_cast<long>(out.size());
     st.total_ms = ms(t_start, clk::now());

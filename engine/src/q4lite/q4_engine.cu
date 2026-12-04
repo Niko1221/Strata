@@ -100,6 +100,11 @@ struct Q4Engine::Impl {
     int win_state[17] = {0};           // per n: 0 fresh, 1 warmed up (one eager window), 2 graphs captured
     cudaGraphExec_t gwin[17] = {nullptr}, gcom[17] = {nullptr};
     int win_start_ctx[2] = {0, 0};
+    // sampling windows (host accept): the verify graph without the accept kernel, the commit launched later with the host's keep
+    bool win_sample = false;
+    int win_n = 0;
+    int win_stateS[17] = {0}, win_stateCS[17] = {0};
+    cudaGraphExec_t gwinS[17] = {nullptr}, gcomS[17] = {nullptr};
     float *rot = nullptr, *trot = nullptr, *shr = nullptr, *ple_embr = nullptr;   // FWHT-128 domain copies (all dense S_K weights live in that domain)
     // embed_tokens on the host (12 GB cards): the S8_K rows of the N tokens are copied to d_embrows, embed_s8k then reads them with the ids 0..N-1 (d_iota)
     uint8_t *d_embrows = nullptr, *h_embstage = nullptr;
@@ -237,7 +242,9 @@ void Q4Engine::destroy() {
     for (int n = 0; n < 17; ++n) {
         if (I.gwin[n]) { cudaGraphExecDestroy(I.gwin[n]); I.gwin[n] = nullptr; }
         if (I.gcom[n]) { cudaGraphExecDestroy(I.gcom[n]); I.gcom[n] = nullptr; }
-        I.win_state[n] = 0;
+        if (I.gwinS[n]) { cudaGraphExecDestroy(I.gwinS[n]); I.gwinS[n] = nullptr; }
+        if (I.gcomS[n]) { cudaGraphExecDestroy(I.gcomS[n]); I.gcomS[n] = nullptr; }
+        I.win_state[n] = I.win_stateS[n] = I.win_stateCS[n] = 0;
     }
     if (I.d_keep) { cudaFree(I.d_keep); I.d_keep = nullptr; }
     if (I.d_p0) { cudaFree(I.d_p0); I.d_p0 = nullptr; }
@@ -454,8 +461,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 f_inject(st);
             }
             f_final(st);
-            L::argmax_rows(I.lg, N, c.V, I.d_argmax, st);
-            gpu::spec_accept(I.d_argmax, I.d_ids, N, I.d_keep, st);
+            if (!I.win_sample) {   // greedy window: the argmax of every row and the accepted count on the device; a sampling window leaves the logits to the host
+                L::argmax_rows(I.lg, N, c.V, I.d_argmax, st);
+                gpu::spec_accept(I.d_argmax, I.d_ids, N, I.d_keep, st);
+            }
             return true;
         };
         auto body_commit = [&](cudaStream_t st) -> bool {
@@ -475,7 +484,18 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             return true;
         };
         bool ok = true;
-        if (I.win_state[N] == 0 || !I.graphs) {
+        if (I.win_sample) {
+            if (I.win_stateS[N] == 0 || !I.graphs) {
+                ok = body_verify(s);
+                if (ok && I.graphs) I.win_stateS[N] = 1;
+            } else {
+                if (I.win_stateS[N] == 1) {
+                    ok = capture_graph(I.gwinS[N], body_verify);
+                    if (ok) I.win_stateS[N] = 2;
+                }
+                ok = ok && cu_ok(cudaGraphLaunch(I.gwinS[N], s), "window graph launch", err);
+            }
+        } else if (I.win_state[N] == 0 || !I.graphs) {
             ok = body_verify(s) && body_commit(s);
             if (ok && I.graphs) I.win_state[N] = 1;
         } else {
@@ -661,14 +681,57 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 
 bool Q4Engine::window_ok(int N) const { return m_ && p_->mix && p_->graphs && N >= 2 && N <= 16 && N <= opt.max_tokens && N <= opt.logits_rows && p_->mix->window_graph_ok(N); }
 
-bool Q4Engine::spec_launch(const int* ids, int N, std::string& err) {
+bool Q4Engine::spec_launch(const int* ids, int N, std::string& err, bool sample) {
     Impl& I = *p_;
     if (!window_ok(N)) { err = "spec_launch: no window graphs for N = " + std::to_string(N); return false; }
     if (I.spec_open) { err = "spec_launch: the eager window was not committed"; return false; }
     I.spec_pos0 = pos_;
     I.spec_ids.assign(ids, ids + N);
     I.win_req = true;
-    return forward(ids, N, N, nullptr, err, nullptr);
+    I.win_sample = sample;
+    const bool ok = forward(ids, N, N, nullptr, err, nullptr);
+    I.win_sample = false;
+    I.win_n = N;
+    return ok;
+}
+
+bool Q4Engine::spec_logits(float* host, int N, std::string& err) {
+    Impl& I = *p_;
+    return cu_ok(cudaMemcpyAsync(host, I.lg, static_cast<size_t>(N) * m_->cfg.V * sizeof(float), cudaMemcpyDeviceToHost, I.s), "window logits D2H", err) && cu_ok(cudaStreamSynchronize(I.s), "window logits", err);
+}
+
+// the commit of a sampling window with the host's accepted count: d_keep and the token that follows the kept rows (the drafter's refresh reads it from the argmax slots) go in
+bool Q4Engine::spec_commit_keep(int keep, int next_tok, std::string& err) {
+    Impl& I = *p_;
+    const int N = I.win_n;
+    const Q4Cfg& c = m_->cfg;
+    if (keep < 1 || keep > N) { err = "spec_commit_keep: keep out of range"; return false; }
+    cudaStream_t s = I.s;
+    if (!cu_ok(cudaMemcpyAsync(I.d_keep, &keep, sizeof(int), cudaMemcpyHostToDevice, s), "keep H2D", err) ||
+        !cu_ok(cudaMemcpyAsync(I.d_argmax + (keep - 1), &next_tok, sizeof(int), cudaMemcpyHostToDevice, s), "next token H2D", err))
+        return false;
+    auto body = [&](cudaStream_t st) -> bool {
+        if (!I.mix->commit_window(N, I.d_keep, st, err)) return false;
+        if (I.ple && I.has_ple) gpu::ple_hist_commit(I.ple_gvn, I.ple_hist, I.ple_tmp, I.d_keep, c.hcD(), c.ple_conv_k, c.ngram, st);
+        return true;
+    };
+    if (I.win_stateCS[N] == 0 || !I.graphs) {
+        const bool ok = body(s);
+        if (ok && I.graphs) I.win_stateCS[N] = 1;
+        return ok;
+    }
+    if (I.win_stateCS[N] == 1) {
+        if (!cu_ok(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "commit graph begin", err)) return false;
+        const bool bok = body(s);
+        cudaGraph_t g = nullptr;
+        cudaError_t e = cudaStreamEndCapture(s, &g);
+        if (!bok || e != cudaSuccess) { if (g) cudaGraphDestroy(g); if (e != cudaSuccess) err = std::string("commit graph end: ") + cudaGetErrorString(e); return false; }
+        e = cudaGraphInstantiate(&I.gcomS[N], g, 0);
+        cudaGraphDestroy(g);
+        if (e != cudaSuccess) { err = std::string("commit graph instantiate: ") + cudaGetErrorString(e); return false; }
+        I.win_stateCS[N] = 2;
+    }
+    return cu_ok(cudaGraphLaunch(I.gcomS[N], s), "commit graph launch", err);
 }
 
 void Q4Engine::spec_finish(int keep) {
