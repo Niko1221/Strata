@@ -47,7 +47,7 @@ using namespace strata::q4lite;
 namespace {
 struct Opts {
     std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts;
-    int mtp_vocab = 0, gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, spec = 2;
+    bool mtp_screen = false; int mtp_vocab = 0, gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, spec = 2;
     bool spec_eager = false, info = false, version = false, capture = false, nan_check = true, profile = false;
     // --serve (q4_serve.hpp) and the flags of features that are not built yet (accepted, ignored, noted on stderr)
     bool serve = false;
@@ -110,6 +110,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--spec") o.spec = std::atoi(next());
         else if (a == "--spec-eager") o.spec_eager = true;
         else if (a == "--mtp-vocab") o.mtp_vocab = std::atoi(next());
+        else if (a == "--mtp-screen") o.mtp_screen = true;
         else if (a == "--prompts") o.prompts = next();
         else if (a == "--jobs") o.jobs = next();
         else if (a == "--out") o.out = next();
@@ -270,6 +271,7 @@ int main(int argc, char** argv) {
         if (!mtp.init(model, eo, eng.stream(), err)) { std::fprintf(stderr, "MTP init: %s\n", err.c_str()); return 1; }
         mtp.profile = eo.profile;
         mtp.set_head_rows(o.mtp_vocab);
+        if (o.mtp_screen && !mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }
         std::printf("%s\n", mtp.report().c_str());
     }
     if (!o.ids_csv.empty() || !o.prompts.empty()) {

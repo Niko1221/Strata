@@ -50,6 +50,9 @@ __global__ void add_bcast_kernel(const float* __restrict__ h2, const float* __re
     const size_t at = static_cast<size_t>(t) * hc * D + i;
     R[at] = h2[at] + e2[static_cast<size_t>(t) * D + (i % D)];
 }
+__global__ void gather_token_kernel(const int* __restrict__ ids, const int* __restrict__ idx, int* __restrict__ out) {
+    if (threadIdx.x == 0) *out = ids[*idx];
+}
 __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restrict__ u, int n, float* __restrict__ out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) { const float a = g[i]; out[i] = a / (1.0f + expf(-a)) * u[i]; }
@@ -103,6 +106,12 @@ struct Q4Mtp::Impl {
     int K = 2;
     bool use_graphs = true;
     int head_rows = 0;              // 0: the full vocabulary
+    DevMat screen;                  // the owner's 64K screen head (S4_K [65536, 2048], Section 2 of the target file) + its token ids
+    int* d_screen_ids = nullptr;
+    void* screen_buf = nullptr;
+    int* d_screen_idx = nullptr;
+    int screen_rows = 0;
+    bool use_screen = false;
     float* Rsel = nullptr;          // [hc*D] the drafter's residual streams of the selected row (input of the next draft step)
     int *d_dr = nullptr, *d_pn = nullptr, *d_pos = nullptr, *d_report = nullptr;
     int* h_report = nullptr;        // pinned
@@ -324,6 +333,11 @@ void Q4Mtp::destroy() {
     for (int& v : I.gstate_step) v = 0;
     for (int& v : I.gstate_ref) v = 0;
     if (I.h_report) { cudaFreeHost(I.h_report); I.h_report = nullptr; }
+    if (I.screen_buf) { cudaFree(I.screen_buf); I.screen_buf = nullptr; }
+    if (I.d_screen_ids) { cudaFree(I.d_screen_ids); I.d_screen_ids = nullptr; }
+    if (I.d_screen_idx) { cudaFree(I.d_screen_idx); I.d_screen_idx = nullptr; }
+    I.use_screen = false;
+    I.screen_rows = 0;
     if (I.arena) { cudaFree(I.arena); I.arena = nullptr; }
     if (I.warena) { cudaFree(I.warena); I.warena = nullptr; }
     if (I.sec4) { cudaFree(I.sec4); I.sec4 = nullptr; }
@@ -429,7 +443,11 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
         // final hyper-connection mixer + the target's lm_head on the selected row
         hc_read(fhc, Rsel, 1, false, x);
         L::fwht128(x, xlast, 1, D, s);
-        if (head_rows > 0 && head_rows < c.V && tgt->head.qp && tgt->head.ep) {
+        if (use_screen && screen_rows > 0) {
+            gemv_dense(screen, xlast, 1, lg, screen_rows, s);
+            L::argmax_rows(lg, 1, screen_rows, d_screen_idx, s);
+            gather_token_kernel<<<1, 32, 0, s>>>(d_screen_ids, d_screen_idx, d_tok_out);
+        } else if (head_rows > 0 && head_rows < c.V && tgt->head.qp && tgt->head.ep) {
             // draft head over the first head_rows token ids only (the packed S8_K rows are contiguous): the lm_head read is the biggest part of a drafter pass
             gpu::gemv_s8_split(tgt->head.qp, tgt->head.ep, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
             L::argmax_rows(lg, 1, head_rows, d_tok_out, s);
@@ -468,6 +486,29 @@ bool Q4Mtp::step(const float* d_R, const int* toks, int n, int pos0, int* next_t
 // ------------------------------------------------------------------------------------------------ graph-based speculative cycle
 void Q4Mtp::set_graphs(bool on) { p_->use_graphs = on; }
 void Q4Mtp::set_head_rows(int n) { p_->head_rows = n; }
+
+bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
+    Impl& I = *p_;
+    const TensorInfo* ti = f.man().find2("top64k_screen_ids_i32");
+    const TensorInfo* th = f.man().find2("dfly_screen_head_s4k");
+    if (!ti || !th) { err = "the target file has no Section 2 screen head (top64k_screen_ids_i32 / dfly_screen_head_s4k)"; return false; }
+    const int rows = static_cast<int>(ti->bytes / 4);
+    if (static_cast<uint64_t>(rows) * (I.c.D / 256) * sk_bytes(4) != th->bytes) { err = "screen head: byte count does not match [rows, D] S4_K"; return false; }
+    std::vector<uint8_t> raw;
+    if (!f.read_tensor(*ti, 2, raw, err)) return false;
+    if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_ids), raw.size()), "screen ids", err) || !cu_ok(cudaMemcpy(I.d_screen_ids, raw.data(), raw.size(), cudaMemcpyHostToDevice), "screen ids H2D", err) ||
+        !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_idx), 8), "screen idx", err))
+        return false;
+    if (!f.read_tensor(*th, 2, raw, err)) return false;
+    if (!cu_ok(cudaMalloc(&I.screen_buf, raw.size()), "screen head", err) || !cu_ok(cudaMemcpy(I.screen_buf, raw.data(), raw.size(), cudaMemcpyHostToDevice), "screen head H2D", err)) return false;
+    I.screen.p = static_cast<const uint8_t*>(I.screen_buf);
+    I.screen.code = 4;
+    I.screen.rows = rows;
+    I.screen.cols = I.c.D;
+    I.screen_rows = rows;
+    I.use_screen = true;
+    return true;
+}
 
 bool Q4Mtp::spec_init(int K, std::string& err) {
     Impl& I = *p_;
