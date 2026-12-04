@@ -82,9 +82,6 @@ FORM = {
     "output_hc_down.weight": "BF16", "output_hc_up.weight": "BF16",
     "indexer.k_proj.weight": "BF16", "indexer.q_proj.weight": "BF16",
     "ssm_alpha.weight": "BF16", "ssm_beta.weight": "BF16",
-    # Qwen4-35B-A3B: the official GGUF fuses qkv+gate into one Q8_0/Q5_K tensor; the pack splits it and stores
-    # the halves as BF16, the form the dense kernels read (as with the other small projections).
-    "attn_qkv.weight": "BF16", "attn_gate.weight": "BF16",
     "ple_key.weight": "BF16", "ple_value.weight": "BF16", "ple_conv1d.weight": "F16",
     "attn_q_norm.weight": "F32", "attn_k_norm.weight": "F32", "hc_attn_norm.weight": "F32",
     "hc_ffn_norm.weight": "F32", "output_hc_norm.weight": "F32", "indexer.q_norm.weight": "F32",

@@ -135,7 +135,8 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
         {"hyper_connection.low_rank", g.hc_lr, c.hc_lr},
         {"expert_feed_forward_length", g.n_ff, c.n_ff},
         {"expert_shared_feed_forward_length", g.n_ff_shexp, c.n_ff_shexp},
-        {"the in-file MTP layers", g.n_mtp_layers, c.n_mtp_layers},
+        // n_mtp_layers is file layout, not a kernel shape: a trunk view (no in-file MTP block) and the published
+        // file (blk.40) are the same 40-layer model and both run on a q4_lite build.
     };
     for (const F& f : fields)
         if (f.got != f.want) {
