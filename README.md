@@ -1,28 +1,42 @@
-# Hakua / Strata 0.11.1
+# Hakua / Strata 0.11.2
 
 Hakua is a Windows-focused fork of [Strata](https://github.com/Niko1221/Strata). Use supported local models for chat, file analysis and agent tasks. The desktop app and Terminal share the model library, and you control when an agent reads your memory documents.
 
-[Windows x64 installer](https://github.com/zapabob/Strata/releases/download/v0.11.1/Strata-0.11.1-windows-x64-setup.exe) — [Release files](https://github.com/zapabob/Strata/releases/tag/v0.11.1) — [日本語](README.ja.md) — [中文](README.zh-CN.md) — [Deutsch](README.de.md) — [Francais](README.fr.md) — [Espanol](README.es.md) — [Portugues](README.pt-BR.md) — [Polski](README.pl.md)
+[Windows x64 installer](https://github.com/zapabob/Strata/releases/download/v0.11.2/Strata-0.11.2-windows-x64-setup.exe) — [Release files](https://github.com/zapabob/Strata/releases/tag/v0.11.2) — [日本語](README.ja.md) — [中文](README.zh-CN.md) — [Deutsch](README.de.md) — [Francais](README.fr.md) — [Espanol](README.es.md) — [Portugues](README.pt-BR.md) — [Polski](README.pl.md)
 
 ## What changed
 
-This release makes **Qwen4-35B-A3B (Uncensored)** runnable. It is a `qwen4exp` model whose geometry is not Flash-Next's, so Strata runs it on its own `q4_lite` engine shape instead of overloading the shipped Flash-Next engine.
+This release folds in **official Strata 0.2.26** and keeps every Hakua feature. The fork's own behaviour is unchanged; what is new is what upstream shipped and what the fork now builds on top of it.
 
-| Area | What is in place |
+**Taken in from upstream 0.2.26** (upstream `main` at `067c61cde`, 438 commits past the previous merge base):
+
+- **Engine 0.1.73 → 0.1.74**, and with it upstream's Qwen4-35B-A3B release work: the context menu to 1M, every Qwen4 quant pickable (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS), the MTP draft layer ready for the Qwen4 `.strata` builds on CUDA/HIP/Metal from 6 GB, the `strata-q4-lite` shape packages, and the `Q4_OPT` speed-ups behind `STRATA_Q4_OPT`.
+- **`zstandard`** in the runtime requirements, which the Mac install of the Qwen4 tiers needs to read a `.strata` file's zstd manifest.
+- The hardware work that came with the release: Intel B70 (Xe2) XMX/DPAS MoE and native MTP, AMD Strix Halo UMA cache and gfx1151 tuning, DGX Spark's aarch64 `strata-q4-lite` package, and `sm_60/61` Q4-OPT stand-in kernels.
+- The security and correctness fixes in the delta, including the Pillow OpenJPEG heap-overflow pin and `__builtin_memcpy` under clang HIP.
+
+**The engine was rebuilt and installed in place.** `strata.exe` is 49,343,488 bytes at `eb6bb78b507ffbf0…`, replaced in the **nine** installed engine component folders (`0.6.9` … `0.11.1`), each manifest re-hashed from disk and each leaving a `.bak` of the previous binary. Only the engine binary changed: the CUDA and MSVC runtime libraries are byte-identical to what 0.11.1 already placed (same CUDA 13.5.37 toolchain, same MSVC 14.44.35207), so they were not re-copied. The app, Control and profiles are untouched. It answers `--version` → `strata 0.1.74`, `--geometry` → `flash_next`, `--families` → `qwen4exp qwen35moe`.
+
+**Hakua's own features are all still here.** BasinKV, the Ergo engine, Ling-3.2-Air, Hakua Memory 0.4.0, direct local-GGUF loading, the `qwen4exp`/`q4_lite` shape work and its tokenizer rule, and the looped-transformer entropy guard.
+
+## What was fixed on the way
+
+Three defects this fork carried, each found by running the merge rather than trusting it:
+
+| Problem | Evidence |
 | --- | --- |
-| **Qwen4-35B-A3B (Uncensored) runnable** | The `qwen4exp` reader splits the file's 41 blocks into a 40-layer trunk plus its in-file MTP block — the exact reason the geometry guard refused it before. Seven quants (Q3_K_M, Q4_K_M, IQ4_XS, Q5_K_M, Q6_K, Q8_0, BF16) are listed in `strata launch --plan` and in the app's Models page. Text only: this repository has no vision projector. |
-| **CUDA engine rebuilt** | The engine is compiled for the RTX 3080 (`sm_86`) with CUDA 13.5, one architecture at a time. A Blackwell (`sm_120`) build is still blocked by reproducible `ptxas`/`cl.exe` access violations on the three heaviest kernel files, so the RTX 5060 Ti path is not covered here. |
-| **Engine component swapped in place** | The freshly built `strata.exe` replaces the binary in the installed engine component folders; the existing 0.11.0 app, Control and profiles are untouched. |
+| The merge's first pass **deleted 185 tracked paths**, 142 of them fork-only `research/` work | restored from a pre-merge backup; every path tracked before is on disk now |
+| **197 files the fork tracked as empty** that upstream carries with content | restored byte-exact; a test importing from a 0-byte module fails `cannot import name`, which was 33 of the collection errors |
+| The build-foundation files took upstream wholesale and **dropped four things the fork needs** | the qwen35 expert sources, `bcrypt`/`crypt32`, the Ergo subdirectory and three fork test targets — all back |
 
-**Not done yet:** a full chat turn on the model. The repository carries no signed `strata-q4-lite` component and no SHA-256 pins are measured, so neither has been claimed. End-to-end generation remains unqualified (`releaseQualified=false`). See [docs/QWEN4_35B.md](docs/QWEN4_35B.md).
+`tools/check`'s `py-tests`: **55 collection errors and 7,749 tests before → 0 errors and 10,044 tests now.** `tools/release_manifest.py --check`: **103 problems → 0.**
 
-Hakua keeps direct loading of supported local GGUF files, chat-specific model selection, explicit GPU roles, and per-turn permission to read Agent memory. Qwen3.6 accepts more GGUFs with per-layer attention metadata. Inkling keeps adaptive placement and SSD expert storage. [Ergo](docs/ERGO_12GB_VRAM.md) remains an opt-in source build.
+## Not done, and not claimed
 
-The desktop and Terminal include Hakua Memory 0.4.0. Existing profiles keep their memory stores. Reading notes and saving a generated summary each require their own permission for the current turn on supported backends.
-
-BasinKV is available as an experimental option for compatible Qwen3.6-class local GGUFs on Windows CUDA SM120a. It keeps a bounded full-attention cache on the GPU and uses system RAM for longer history. [Install and select BasinKV](docs/BASINKV.md).
-
-LuiKui (Ling-3.2-Air) model support and the Ling-3.2-Air model catalog and serving API from 0.11.0 remain: image input, thinking and the optional MTP draft layer, each needing its own Ling engine, model and, for image input, vision files.
+- **51 of 73 both-sides-changed files still hold the fork's bytes**, so upstream 0.2.26's edits to those are not integrated. The engine's `prefill.cpp` (53 conflict hunks) and `generate.cpp` (12) are open by decision: a real 3-way was attempted twice on each and both results failed to build — `prefill.cpp` because taking upstream dropped 131 fork-only lines and wrapping the fork's code in upstream's guards broke with an unmatched brace, `generate.cpp` because the fork deleted `Options::conversation_cache_swap_block_mib` and the merge reintroduced its use. The full list is in `_docs/2026-12-05_upstream-026-3way-merge_OpenCode.md` §9.
+- **No chat turn on real weights.** Nothing has been run against a model since the intake.
+- `py-tools` is red, identically before and after (138 collection errors, from this fork's own tool modules). No app-level gates were run.
+- `releaseQualified=false`.
 
 ## Install or update on Windows
 
@@ -31,7 +45,7 @@ LuiKui (Ling-3.2-Air) model support and the Ling-3.2-Air model catalog and servi
 3. Run the setup with your usual Windows account. Reopen Strata and check Settings → About. The installer updates the per-user app in place and uses the existing profile and model directories.
 4. Use the separate engine component for your model and GPU if needed. The [installation guide](docs/HAKUA_INSTALL.md) covers offline setup and engine files. Obtain model weights separately from their publishers.
 
-App and Terminal 0.11.1 — Control 0.8.0 — CUDA engine 0.10.0. The [release record](docs/HAKUA_RELEASE.md) describes the packages and what was tested. See the [Terminal guide](docs/TERMINAL.md) for command-line use.
+App and Terminal 0.11.2 — Control 0.8.0 — CUDA engine 0.1.74. The [release record](docs/HAKUA_RELEASE.md) describes the packages and what was tested. See the [Terminal guide](docs/TERMINAL.md) for command-line use.
 
 ## Trying Qwen4-35B-A3B (Uncensored) on the command line
 
