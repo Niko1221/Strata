@@ -104,7 +104,7 @@ test('the picture reader of a Qwen4 start is --vision FILE', () => {
   assert.equal(nativeStrataVisionShard(q4Cfg), '/m/Qwen4-35B-A3B-Vision.strata');
   assert.deepEqual(withoutNativeStrataVision(q4Cfg, q4Cfg.args), withoutQwen4Vision(q4Cfg.args), 'pictures off drops the shard');
   assert.equal(runtimeVision(q4Cfg, 'yes'), undefined);
-  assert.throws(() => runtimeVision({ ...q4Cfg, args: ['--native', 'm'] }, 'yes'), /Prepare this model/);
+  assert.equal(runtimeVision({ ...q4Cfg, args: ['--native', 'm'] }, 'yes'), undefined, 'pictures asked for without a picture file never refuse a Qwen4 load (the Load fetches the file, Control drops the flag where the engine reads none)');
   assert.equal(runtimeVision({ ...q4Cfg, args: ['--native', 'm'] }, 'no'), undefined);
 });
 
