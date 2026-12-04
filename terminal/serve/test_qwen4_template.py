@@ -20,6 +20,9 @@ from serve.frontend import (  # noqa: E402
     anthropic_to_messages,
     openai_to_messages,
     parser_for_template,
+    _qwen4_prepare_messages,
+    _qwen4_template_kwargs,
+    _qwen4_thinking_enabled,
     thinking_enabled,
 )
 from serve import responses as responses_mod  # noqa: E402
@@ -92,7 +95,6 @@ class Qwen4TemplateTests(unittest.TestCase):
             {"enable_thinking": False},
             {"reasoning_effort": "off"},
             {"reasoning_effort": "none"},
-            {"enable_thinking": True, "reasoning_effort": "off"},
             {"enable_thinking": False, "reasoning_effort": "high"},
             {"enable_thinking": False, "reasoning_effort": "xhigh"},
             {"enable_thinking": False, "reasoning_effort": "low"},
@@ -102,13 +104,39 @@ class Qwen4TemplateTests(unittest.TestCase):
                 self.assertIn("Reasoning effort is set to off.", p)
                 self.assertTrue(p.endswith("<|im_start|>assistant\n<think></think>"))
 
-        # thinking_enabled matches all off variants
-        self.assertFalse(thinking_enabled({"enable_thinking": False}))
-        self.assertFalse(thinking_enabled({"reasoning_effort": "off"}))
-        self.assertFalse(thinking_enabled({"reasoning_effort": "none"}))
-        self.assertFalse(thinking_enabled({"thinking_mode": "off"}))
-        self.assertTrue(thinking_enabled({"reasoning_effort": "high"}))
-        self.assertTrue(thinking_enabled({}))
+        # Explicit conflict (enable_thinking=True + reasoning_effort="off") is preserved, not silently flipped
+        with self.assertRaises(TemplateRequestError):
+            self.ct.render(msgs, enable_thinking=True, reasoning_effort="off")
+        self.assertIs(_qwen4_template_kwargs({"enable_thinking": True, "reasoning_effort": "off"}).get("enable_thinking"), True)
+
+        # _qwen4_thinking_enabled stays aligned with rendered <think> vs <think></think>
+        self.assertFalse(_qwen4_thinking_enabled({"enable_thinking": False}))
+        self.assertFalse(_qwen4_thinking_enabled({"reasoning_effort": "off"}))
+        self.assertFalse(_qwen4_thinking_enabled({"reasoning_effort": "none"}))
+        self.assertFalse(_qwen4_thinking_enabled({"reasoning_effort": "minimal"}))
+        self.assertFalse(_qwen4_thinking_enabled({"thinking_mode": "off"}))
+        self.assertTrue(_qwen4_thinking_enabled({"reasoning_effort": "high", "thinking_mode": "off"}))
+        self.assertTrue(_qwen4_thinking_enabled({"reasoning_effort": "high"}))
+        self.assertTrue(_qwen4_thinking_enabled({}))
+
+        # Global thinking_enabled stays unchanged for Inkling / Hy4 / Ling32 / Flash-Next
+        self.assertTrue(thinking_enabled({"reasoning_effort": "minimal"}))
+        self.assertTrue(thinking_enabled({"thinking_mode": "off"}))
+        self.assertTrue(thinking_enabled({"enable_thinking": True, "reasoning_effort": "off"}))
+
+        # _qwen4_prepare_messages coerces non-dict arguments safely without mutating caller objects
+        coerced = _qwen4_prepare_messages([
+            {"role": "assistant", "tool_calls": [
+                {"function": {"name": "a", "arguments": "[1, 2]"}},
+                {"function": {"name": "b", "arguments": [1, 2]}},
+                {"name": "c", "arguments": 123},
+            ]},
+            {"role": "assistant", "tool_calls": "not-a-list"},
+        ])
+        self.assertEqual(coerced[0]["tool_calls"][0]["function"]["arguments"], {"arguments": "[1, 2]"})
+        self.assertEqual(coerced[0]["tool_calls"][1]["function"]["arguments"], {"arguments": "[1, 2]"})
+        self.assertEqual(coerced[0]["tool_calls"][2]["arguments"], {"arguments": "123"})
+        self.assertEqual(coerced[1]["tool_calls"], "not-a-list")
 
     def test_frontend_conversions_map_efforts_cleanly(self):
         for given, want_effort, want_tail in (
@@ -284,7 +312,6 @@ class Qwen4ServiceTests(unittest.TestCase):
     def test_qwen4_effort_end_prefix_and_tail_normalization(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
-            (d / "chat_template.jinja").write_text(QWEN4_TEMPLATE, encoding="utf-8")
             tok = ByteTokenizer()
             eng = _ScriptedEngine(tok, ["ok"])
             svc = Service(eng, tok, _make_template(td))

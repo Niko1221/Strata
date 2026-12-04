@@ -324,7 +324,7 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             Hy4OutputParser, InklingOutputParser, JsonOutputParser, OutputParser,
                             parser_for_template, anthropic_to_messages, anthropic_tools,
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
-                            tool_choice_of, unmark_think_literals, thinking_enabled, _qwen4_template_kwargs)
+                            tool_choice_of, unmark_think_literals, thinking_enabled, _qwen4_template_kwargs, _qwen4_thinking_enabled)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
 from serve.hy4_flash_pictures import Hy4FlashPictures
@@ -5799,6 +5799,11 @@ class Service:
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
 
+    def _thinking_enabled(self, kwargs: dict) -> bool:
+        if getattr(self.template, "_is_qwen4", False):
+            return _qwen4_thinking_enabled(kwargs, strict_effort=getattr(self.template, "_qwen4_strict_effort", True))
+        return thinking_enabled(kwargs)
+
     def render_prompt(self, messages, tools, kwargs) -> str:
         """The template rendered.  #458: with `effort_end`, a request with a non-default effort (low, medium or no
         thinking) is rendered as a default one up to the answer - the same prompt start, so the conversation cache
@@ -5821,7 +5826,7 @@ class Service:
             rendered = self.template.render(inkling_dialect.prepare_messages(messages, has_tools=bool(tools), thinking=on), tools=tools, **tk)
             return inkling_dialect.finish_prompt(rendered + tail, has_tools=bool(tools), thinking=on)
         effort = kwargs.get("reasoning_effort")
-        off = not thinking_enabled(kwargs)
+        off = not self._thinking_enabled(kwargs)
         is_qwen4 = getattr(self.template, "_is_qwen4", False)
         if is_qwen4:
             qkw = _qwen4_template_kwargs(kwargs, strict_effort=getattr(self.template, "_qwen4_strict_effort", True))
@@ -5949,7 +5954,7 @@ class Service:
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
-        if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
+        if force and (not self._thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
         self.embeddings.keys = None
@@ -6144,7 +6149,7 @@ class Service:
             if isinstance(req, dict):
                 req["strata_effort"] = word      # (the default budget of this level: reasoning_budget)
             return ids, level > 0.0 and not force, max_new
-        return ids, thinking_enabled(kwargs), max_new
+        return ids, self._thinking_enabled(kwargs), max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
 
@@ -6182,7 +6187,7 @@ class Service:
             """The ids the rendered `msgs` start with (a message's trailing marker cut at PREFIX_END when it is there)."""
             marked, marked_tools, changed = mark_think_literals(msgs, tools, self.literals)
             effort = kwargs.get("reasoning_effort")
-            off = not thinking_enabled(kwargs)                # render_prompt's rule for #458's effort_end
+            off = not self._thinking_enabled(kwargs)                # render_prompt's rule for #458's effort_end
             is_qwen4 = getattr(self.template, "_is_qwen4", False)
             if is_qwen4:
                 q_effort = _qwen4_template_kwargs(kwargs, strict_effort=getattr(self.template, "_qwen4_strict_effort", True)).get("reasoning_effort")
