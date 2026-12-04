@@ -444,7 +444,7 @@ class TokenizerFiles(unittest.TestCase):
 class GgufBuild(unittest.TestCase):
     """The fourth build, Unsloth's UD-Q4_K_XL GGUF: downloads with no pins yet, the two preparation tools (faked), the engine arguments of qwen4_family.gguf_engine_args."""
 
-    def run_install(self, *, tools=("split", "mtp"), source=False, **kw):
+    def run_install(self, *, tools=("split", "mtp"), source=False, pins=None, **kw):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             fake_root = root / "src"
@@ -461,6 +461,7 @@ class GgufBuild(unittest.TestCase):
                    backend=None, gpu=None, host=None, api_key=None, browser=None, no_start=True, **kw)
             eng = root / "engine"
             eng.mkdir()
+            (eng / setup.VEXE).write_bytes(b"vision")           # the picture reader program of the engine package
 
             def fake_download(url, dst, what=None):
                 downloaded.append(url)
@@ -486,7 +487,8 @@ class GgufBuild(unittest.TestCase):
                            write_setup_config=lambda path, cfg, *x, **y: written.update(path=path, cfg=cfg), write_run_script=lambda *x, **y: Path("run.bat"),
                            engine_exe=lambda e: "component:strata-q4-lite", run_tag=lambda a, family, fam, model: fam["tag"] + model.lower(),
                            hy4_pc=lambda g, r: (g.get("vram_gb"), float(r), False), explicit_args=lambda a: [])
-            with mock.patch.multiple(setup, **patches), mock.patch.dict(os.environ, {}), qwen4_switch(False):
+            unpinned = pins or {r: (v[0], None, None) for r, v in qwen4_family.GGUF_FILES.items()}      # the fixtures are a few bytes: the real pins would refuse them
+            with mock.patch.multiple(setup, **patches), mock.patch.dict(os.environ, {}), mock.patch.dict(qwen4_family.GGUF_FILES, unpinned), qwen4_switch(False):
                 if source:
                     os.environ[qwen4_family.SOURCE_ENV] = "https://example.invalid/x"
                 rc = setup.install_qwen4(a, "qwen4-35b-a3b", gpu, False, [], None, False, 8080, ram, None)
@@ -506,11 +508,14 @@ class GgufBuild(unittest.TestCase):
         trunk = folder / qwen4_family.GGUF_TRUNK_VIEW
         shard2 = folder / qwen4_family.GGUF_FILES["shard2"][0]
         mmproj = folder / qwen4_family.GGUF_FILES["mmproj"][0]
-        self.assertEqual(cfg["args"], qwen4_family.gguf_engine_args(trunk, shard2, vision=mmproj, ctx=65536))
+        pack = root / "data" / "packs" / "qwen4-35b-a3b-ud-q4_k_xl"
+        self.assertEqual(cfg["args"], qwen4_family.gguf_engine_args(trunk, shard2, pack=pack, profile=folder / qwen4_family.GGUF_PROFILE_FILE, vision=mmproj, ctx=65536))
+        self.assertEqual(cfg["vision"]["mmproj"], str(mmproj))
+        self.assertEqual(cfg["vision"]["model"], str(trunk))
         self.assertEqual(cfg["model_name"], "qwen4-35b-a3b-ud-q4_k_xl")
         self.assertEqual(w["path"].name, "strata-qwen4-35b-a3b-ud-q4_k_xl.json")
         self.assertEqual(cfg[qwen4_family.MTP_CONFIG_KEY], str(folder / qwen4_family.GGUF_MTP_RT))      # the runtime: serve turns it into --mtp <rt> --spec 4
-        self.assertNotIn("--spec", cfg["args"])
+        self.assertEqual(cfg["args"][cfg["args"].index("--spec") + 1], "2")          # a native pack needs --spec >= 2; with MTP serve swaps it for --spec 4 --spec-min-p 0.5
         self.assertEqual(cfg[qwen4_family.MTP_MODE_KEY], "auto")
         self.assertEqual(cfg["tokenizer"], str(root / "data" / "packs" / "qwen4-35b-a3b-ud-q4_k_xl" / "tokenizer"))
         tools = [Path(c[1]).name for c in ran]
@@ -548,14 +553,31 @@ class GgufBuild(unittest.TestCase):
 
     def test_a_pinned_size_is_checked_and_a_wrong_one_is_refused(self):
         pins = {**qwen4_family.GGUF_FILES, "shard1": (qwen4_family.GGUF_FILES["shard1"][0], len(BLOB) + 1, None)}
-        with mock.patch.object(qwen4_family, "GGUF_FILES", pins), mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
+        with mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
             with self.assertRaises(SystemExit):
-                self.run_install()
+                self.run_install(pins=pins)
         self.assertIn("should be", fail.call_args[0][0])
+
+    def test_the_uniform_expert_profile_is_the_engines_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / qwen4_family.GGUF_PROFILE_FILE
+            qwen4_family.write_uniform_profile(p)
+            raw = p.read_bytes()
+        self.assertEqual(len(raw), 81944)                       # 40 x 256 pairs, Q4-GGUF's q4g_profile.py
+        self.assertEqual(raw[:4], b"STRP")
+
+    def test_the_urls_follow_the_pinned_revision_and_the_repo_paths(self):
+        urls = setup.qwen4_gguf_urls("shard2") + setup.qwen4_gguf_urls("mtp") + setup.qwen4_gguf_urls("mmproj")
+        rev = qwen4_family.GGUF_REVISION
+        self.assertEqual(rev, "85a51187d937d87d799be9a10fa30732ee31432c")
+        self.assertIn(f"https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/{rev}/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", urls)
+        self.assertIn(f"https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/{rev}/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", urls)
+        self.assertIn(f"https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/{rev}/mmproj-BF16.gguf", urls)
+        self.assertTrue(all(v[1] and len(v[2]) == 64 for v in qwen4_family.GGUF_FILES.values()))
 
     def test_the_advice_and_the_catalog_rows(self):
         adv = setup.qwen4_gguf_advise(24.0, 64.0, ctx=65536)
-        self.assertEqual((adv["build"], adv["ple"], adv["mode"]), ("UD-Q4_K_XL", None, "resident"))
+        self.assertEqual((adv["build"], adv["ple"], adv["mode"]), ("UD-Q4_K_XL", None, "hybrid"))        # the trunk is 23 GiB: a 24 GB card keeps part of it in RAM
         self.assertEqual(setup.qwen4_gguf_advise(8.0, 16.0)["mode"], "short")
         self.assertEqual(setup.qwen4_gguf_advise(None, 64.0, unified=True)["mode"], "unified")
         with qwen4_switch(False), mock.patch.dict(os.environ, {qwen4_family.SHOW_ENV: "1"}):
@@ -566,7 +588,7 @@ class GgufBuild(unittest.TestCase):
             self.assertEqual(s.sizes_of(setup.MODELS, "qwen4-35b-a3b")[-1], "UD-Q4_K_XL")
             row = s.qwen4_fit_row("UD-Q4_K_XL", 64.0, [{"vendor": "nvidia", "vram_gb": 24.0, "arch": "86", "usable": True}])
             self.assertFalse(row["recommended"])
-            self.assertEqual(row["mode"], "resident")
+            self.assertEqual(row["mode"], "hybrid")
         with tempfile.TemporaryDirectory() as d:
             files = M.expected_files(setup, "qwen4-35b-a3b", "UD-Q4_K_XL", Path(d), True)
             self.assertEqual([(Path(f["path"]).name, f["role"]) for f in files],

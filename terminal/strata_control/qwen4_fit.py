@@ -29,10 +29,10 @@ ORDER = ("Compact", "Balanced", "Ultra")          # smallest first: the builds t
 #: the fourth build, Unsloth's UD-Q4_K_XL GGUF (owner, 2026-12-04): NEVER recommended by the rule, offered next to the three; ESTIMATE until Q4-GGUF sends the real sizes.  Its trunk is read
 #: from the card like a build; shard 2 holds the PLE table (11.5 GB IQ4_NL), which the engine reads with --ple-gguf, so no separate PLE file is downloaded for it.
 GGUF_BUILD = "UD-Q4_K_XL"
-GGUF_TRUNK_BYTES = 19_500_000_000          # ESTIMATE: shard 1 and the dense part of shard 2 (the model without the PLE table)
-GGUF_PLE_BYTES = 11_500_000_000            # the per_layer_token_embd of shard 2 (the owner's figure, 11.5 GB IQ4_NL)
-GGUF_MMPROJ_BYTES = 900_000_000            # ESTIMATE: mmproj-BF16.gguf
-GGUF_MTP_BYTES = 450_000_000               # ESTIMATE: mtp-Qwen4-35B-A3B-Q8_0.gguf
+GGUF_TRUNK_BYTES = 24_719_106_144          # shard 1 (the model without the PLE table), the real size
+GGUF_PLE_BYTES = 11_520_258_240            # shard 2: the per_layer_token_embd (IQ4_NL), the real size
+GGUF_MMPROJ_BYTES = 902_822_144            # mmproj-BF16.gguf, the real size
+GGUF_MTP_BYTES = 2_006_805_984             # mtp-Qwen4-35B-A3B-Q8_0.gguf (the runtime made from it is 1.9 GB and sits on the card: 1.99 GB of VRAM)
 GGUF_VRAM_MIN_GIB = 22.0                   # ESTIMATE: same floor as Balanced (a 24 GB card holds the trunk)
 
 # ---- THE table of the build rule: the video memory a card needs for each build (GiB, as the driver reports it: a 24 GB card shows about 23.99, a 32 GB card about 31.8) ----

@@ -344,7 +344,9 @@ class GgufBuild(unittest.TestCase):
             self.assertEqual(value(cfg["args"], "--native"), str(folder / F.GGUF_TRUNK_VIEW))
             self.assertEqual(value(cfg["args"], "--native-dense-gguf"), str(folder / F.GGUF_TRUNK_VIEW))
             self.assertEqual(value(cfg["args"], "--ple-gguf"), str(folder / self.G["shard2"][0]))
-            self.assertEqual(value(cfg["args"], "--vision"), str(folder / self.G["mmproj"][0]))
+            self.assertNotIn("--vision", cfg["args"])            # pictures need the engine package's strata-vision: only setup writes the "vision" section
+            self.assertEqual(value(cfg["args"], "--expert-profile"), str(folder / F.GGUF_PROFILE_FILE))
+            self.assertEqual(value(cfg["args"], "--spec"), "2")
             self.assertEqual(cfg[F.MTP_CONFIG_KEY], str(folder / F.GGUF_MTP_RT))
             self.assertNotIn("--mtp", cfg["args"])
             (folder / F.GGUF_TRUNK_VIEW).unlink()

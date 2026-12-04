@@ -295,7 +295,15 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         places = [folder, Path(data_dir) / "models" / qwen4_family.FAMILY]
         mmproj = next((p for p in (d / qwen4_family.GGUF_FILES["mmproj"][0] for d in places) if p.is_file()), None)
         mtp_rt = next((p for p in (d / qwen4_family.GGUF_MTP_RT for d in places) if p.exists()), None)
-        args = qwen4_family.gguf_engine_args(trunk, shard2, mtp_rt=None, vision=mmproj, ctx=context)
+        pack = Path(data_dir) / 'packs' / tag
+        profile = folder / qwen4_family.GGUF_PROFILE_FILE
+        if not profile.is_file():
+            try:
+                qwen4_family.write_uniform_profile(profile)
+            except OSError:
+                profile = None
+        # pictures need the strata-vision program of the engine package, which only setup places in the config (its "vision" section): a re-adopted config starts without them
+        args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack if pack.is_dir() else None, profile=profile, mtp_rt=None, vision=None, ctx=context)
         cfg = {"exe": f"component:{qwen4_family.COMPONENT}", "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
                "model_name": model_name, "arch": qwen4_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
                "drafting": "off", qwen4_family.EFFORT_CONFIG_KEY: qwen4_family.DEFAULT_EFFORT, "thinking": "off" if qwen4_family.DEFAULT_EFFORT == "off" else "on"}
