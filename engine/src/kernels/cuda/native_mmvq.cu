@@ -1550,6 +1550,115 @@ __global__ void b6_mmvq_rows_kernel(const typename F::Block* __restrict__ w, con
 
 // the B6 launch for a format that has a B6X: true when it ran.  g_b6_rows: 1 = 2 rows per block (the fastest on both
 // cards in b6_mmvq_bench), else 2 / 4 / 8 rows.
+#if !defined(__HIPCC__)
+// Bitwise-exact hoisted multi-row Q8_0 kernel (sm_80+, NCOLS = 3..8):
+// Loads each column's Q8_1 activation pair (xu0, xu1, xd) once per k-block and hoists all ROWS weight loads together
+// before the dp4a loop, hiding DRAM latency and eliminating redundant L1 activation loads across rows while preserving
+// the exact per-(row, col) arithmetic, cross-warp partial order, and warp_sum butterfly of native_mmvq_multi_kernel.
+// STRATA_Q8_HOIST=0 turns it off for A/B.
+template<int NCOLS, int ROWS>
+__launch_bounds__(WARPS * WARP)
+__global__ void q8_0_hoisted_rows_kernel(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                         float* __restrict__ y, int n_in, int n_out) {
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int row0 = ROWS * int(blockIdx.x);
+    const int bpr = n_in / 32;
+    const int kqs = 2 * (tid % 4);
+    float tmp[NCOLS][ROWS] = {};
+    for (int kbx = tid / 4; kbx < bpr; kbx += 32) {
+        int xu0[NCOLS], xu1[NCOLS];
+        float xd[NCOLS];
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const Q81Block* xb = x + std::size_t(j) * bpr + kbx;
+            const int* qp = reinterpret_cast<const int*>(xb->qs) + kqs;
+            xu0[j] = qp[0];
+            xu1[j] = qp[1];
+            xd[j] = __low2float(xb->ds);
+        }
+        int wv0[ROWS], wv1[ROWS];
+        float wd[ROWS];
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+            if (row0 + i < n_out) {
+                const Q80Block* wb = w + std::size_t(row0 + i) * bpr + kbx;
+                wv0[i] = load_int_b2(wb->qs, kqs);
+                wv1[i] = load_int_b2(wb->qs, kqs + 1);
+                wd[i] = __half2float(wb->d);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+            if (row0 + i < n_out) {
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) {
+                    int s = STRATA_DP4A(wv0[i], xu0[j], 0);
+                    s = STRATA_DP4A(wv1[i], xu1[j], s);
+                    tmp[j][i] += wd[i] * xd[j] * float(s);
+                }
+            }
+        }
+    }
+    __shared__ float partial[WARPS - 1][NCOLS][ROWS][WARP];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][j][i][threadIdx.x] = tmp[j][i];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+            for (int l = 0; l < WARPS - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
+            tmp[j][i] = warp_sum(tmp[j][i]);
+            if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
+        }
+    }
+}
+
+bool q8_hoist_ok() {
+    static const bool env_on = [] { const char* v = std::getenv("STRATA_Q8_HOIST"); return v == nullptr || v[0] != '0'; }();
+    if (!env_on) return false;
+    static int ok[16] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
+    if (ok[dev] == 0) {
+        int maj = 0;
+        ok[dev] = (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && maj >= 8) ? 1 : -1;
+        (void) cudaGetLastError();
+    }
+    return ok[dev] > 0;
+}
+
+template<typename F, int NCOLS>
+bool q8_hoist_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s) {
+    if constexpr (!std::is_same_v<F, SmallTraits<Q80Block, 8>> || NCOLS < 3) {
+        (void) w; (void) x; (void) y; (void) n_in; (void) n_out; (void) s;
+        return false;
+    } else {
+        if (!g_multi_exact || !q8_hoist_ok() || n_in < 32 || (n_in & 31) != 0) return false;
+        const dim3 threads(WARP, WARPS);
+        if (n_out >= 8192) {
+            if constexpr (NCOLS >= 5) {
+                q8_0_hoisted_rows_kernel<NCOLS, 4><<<unsigned((std::size_t(n_out) + 3) / 4), threads, 0, s>>>(w, x, y, n_in, n_out);
+            } else {
+                q8_0_hoisted_rows_kernel<NCOLS, 2><<<unsigned((std::size_t(n_out) + 1) / 2), threads, 0, s>>>(w, x, y, n_in, n_out);
+            }
+            return true;
+        }
+        if (n_out < 2048 || n_in < 1024) {
+            q8_0_hoisted_rows_kernel<NCOLS, 2><<<unsigned((std::size_t(n_out) + 1) / 2), threads, 0, s>>>(w, x, y, n_in, n_out);
+            return true;
+        }
+        return false;
+    }
+}
+#endif
+
 template<typename F, int NCOLS>
 bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s) {
     if constexpr (!B6X<F>::ok) {
@@ -1679,6 +1788,9 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     if (b6_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_B6_MMVQ_ROWS
+#if !defined(__HIPCC__)
+    if (q8_hoist_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_Q8_HOIST
+#endif
 #if !defined(__HIPCC__)
     if (q8_v70_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_Q8_V70 (Volta)
 #endif
@@ -3915,6 +4027,15 @@ constexpr IlRows kIlRows_86[] = {
     {14, {{0, 0, 1, 1, 0}, {0, 0, 1, 1, 2}, {0, 0, 1, 1, 1}}},   // Q6_K
     {11, {{1, 2, 2, 2, 2}, {1, 1, 1, 2, 2}, {1, 1, 1, 1, 1}}},   // Q3_K (two runs; 2560x10240 at 4 columns 120 -> 70 us)
 };
+// RTX 3090 / RTX A6000 class (sm_86 with 80+ SMs, il_cc key 861): read off mmvq_il_parity --bench --emit-table on an
+// RTX 3090 (82 SMs), the same 3% rule; bitwise equal to native_mmvq.  STRATA_MMVQ_IL_861=0 falls back to kIlRows_86.
+constexpr IlRows kIlRows_861[] = {
+    {23, {{0, 4, 2, 4, 4}, {0, 4, 4, 4, 4}, {0, 4, 2, 2, 2}}},   // IQ4_XS
+    {12, {{0, 2, 2, 4, 4}, {1, 2, 2, 4, 4}, {0, 2, 2, 2, 2}}},   // Q4_K
+    {13, {{0, 0, 0, 4, 4}, {0, 2, 4, 4, 4}, {0, 2, 2, 2, 2}}},   // Q5_K
+    {14, {{0, 0, 0, 2, 2}, {0, 0, 1, 4, 4}, {0, 4, 4, 4, 4}}},   // Q6_K
+    {11, {{0, 2, 2, 2, 2}, {0, 4, 2, 4, 2}, {0, 4, 1, 2, 2}}},   // Q3_K
+};
 // RTX PRO 5000 Blackwell (sm_120), 147-verify: read off mmvq_il_parity --bench --emit-table with the engine's shapes, the
 // same 3% rule; it takes the interleaved kernels in more cells than the shared table (e.g. the Q5_K head at 2 columns
 // 507 -> 367 us, IQ4_XS 2560x10240 at 3 columns 20.7 -> 14.9 us).  Bitwise equal to native_mmvq.
@@ -4007,9 +4128,17 @@ constexpr IlRows58 kIlRows58_70[] = {   // V100-SXM2-16GB (200W/1020MHz, two run
     {11, {{0, 1, 2, 1, 1}, {1, 2, 2, 2, 2}, {1, 2, 2, 2, 2}, {1, 2, 1, 1, 1}}},   // Q3_K
 };
 struct Il58Arch { int cc; const IlRows58* t; size_t n; };
+constexpr IlRows58 kIlRows58_861[] = {   // RTX 3090 (sm_86, 82 SMs); rows 4 runs as 2 at 5+ cols
+    {23, {{0, 4, 4, 2, 4}, {0, 4, 4, 4, 2}, {0, 2, 4, 4, 2}, {1, 4, 2, 4, 1}}},   // IQ4_XS
+    {12, {{0, 4, 2, 4, 4}, {0, 0, 2, 4, 4}, {0, 4, 4, 4, 4}, {0, 2, 4, 4, 4}}},   // Q4_K
+    {13, {{0, 2, 2, 2, 2}, {0, 4, 4, 2, 2}, {0, 4, 4, 2, 2}, {1, 2, 2, 2, 2}}},   // Q5_K
+    {14, {{0, 4, 4, 2, 2}, {0, 2, 2, 4, 4}, {0, 2, 2, 2, 2}, {0, 2, 4, 2, 2}}},   // Q6_K
+    {11, {{0, 2, 2, 2, 2}, {0, 4, 4, 2, 4}, {0, 4, 4, 4, 1}, {1, 2, 2, 2, 2}}},   // Q3_K
+};
 constexpr Il58Arch kIl58Arch[] = {
     {70, kIlRows58_70, sizeof(kIlRows58_70) / sizeof(IlRows58)},
     {80, kIlRows58_80, sizeof(kIlRows58_80) / sizeof(IlRows58)},
+    {861, kIlRows58_861, sizeof(kIlRows58_861) / sizeof(IlRows58)},     // an 8.6 card with 80+ SMs (il_cc)
     {120, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},
     {1201, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},   // a 12.0 card with 80+ SMs (il_cc)
 };
@@ -4046,6 +4175,7 @@ constexpr Il1Arch kIl1Arch[] = {
     {80, kIl1Rows_80, sizeof(kIl1Rows_80) / sizeof(Il1Rows)},
     {61, kIl1Rows_61, sizeof(kIl1Rows_61) / sizeof(Il1Rows)},
     {86, kIl1Rows_86, sizeof(kIl1Rows_86) / sizeof(Il1Rows)},
+    {861, kIl1Rows_86, sizeof(kIl1Rows_86) / sizeof(Il1Rows)},
     {89, kIl1Rows_89, sizeof(kIl1Rows_89) / sizeof(Il1Rows)},   // Ada: the RTX 4070 and 4080 agree
 };
 bool il_env_on(const char* name) {
@@ -4070,6 +4200,7 @@ constexpr IlArch kIlArch[] = {
     {70, kIlRows_70, sizeof(kIlRows_70) / sizeof(IlRows)},   // Volta: PR 1401, measured on a V100-SXM2
     {80, kIlRows_80, sizeof(kIlRows_80) / sizeof(IlRows)},   // sm_80: measured on a CMP 170HX
     {86, kIlRows_86, sizeof(kIlRows_86) / sizeof(IlRows)},   // 143-dense: RTX A4000 with the real shapes (Q3_K added)
+    {861, kIlRows_861, sizeof(kIlRows_861) / sizeof(IlRows)},   // RTX 3090 / A6000 class (sm_86, 80+ SMs)
     {89, kIlRows_89, sizeof(kIlRows_89) / sizeof(IlRows)},   // Ada: the cells where an RTX 4070 and an RTX 4080 agree
     // 147-verify: RTX PRO 5000 Blackwell (110 SMs).  Only 12.0 cards with 80+ SMs (il_cc's 1201) take it: the shared table
     // was measured on an RTX 5070 (48 SMs) and stays that card's
@@ -4157,6 +4288,9 @@ int il_cc() {
         int sms = 0;
         if (cc[dev] == 120 && cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms >= 80)
             cc[dev] = 1201;
+        if (cc[dev] == 86 && il_env_on("STRATA_MMVQ_IL_861") &&
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms >= 80)
+            cc[dev] = 861;
         // STRATA_MMVQ_IL_SM80=0: an sm_80 card takes the shared table as before kIlRows_80 (A/B)
         if (cc[dev] == 80 && !strata::sm80_default_on(std::getenv("STRATA_MMVQ_IL_SM80"), strata::qwen_defaults_026())) cc[dev] = 81;   // =0 or STRATA_DEFAULTS=026
         if (cc[dev] == 72) cc[dev] = 70;   // Jetson Xavier (sm_72) uses the Volta (sm_70) interleaved tables
