@@ -12229,6 +12229,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GGUF_512_OPT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7331,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "-1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "default",
+   "owner": "kernels/cuda",
+   "note": "Mode-8 n_ff=512 GGUF decode fast paths (down RB=32 sub-warp / 32-lane R2 and 512-thread gate/up for kN>=128); bit-exact; on by default on sm_120 (off via STRATA_SM120_PERF=0, STRATA_DEFAULTS=026, or =0), opt-in (=1) on other CUDA cards.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GGUF_PLAN_READ",
    "backends": [
     "sycl"

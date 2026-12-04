@@ -867,6 +867,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # the prompt path's DeltaNet recurrence: gdn_rec_kh_kernel against gdn_rec_cols_pipe_kernel, bitwise (GPU,
   # synthetic, no model; --bench adds timings).  NVIDIA only: cp.async and the CUDA occupancy API (not on gfx906)
   if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+    # Mode 8 fused gate/up + LDS down with the n_ff == 512 sub-warp / 512-thread paths enabled explicitly (so non-sm_120 CI GPUs cover them too)
+    add_test(NAME iq_multi_parity_exp8 COMMAND iq_multi_parity)
+    set_tests_properties(iq_multi_parity_exp8 PROPERTIES ENVIRONMENT "STRATA_KQ_SPLIT=1;STRATA_EXP_MODE=8;STRATA_GGUF_512_OPT=1")
     # Independent pinned expert uploads: byte parity and stream/event ordering.
     add_executable(dma_batch_parity tests/core/dma_batch_parity.cu)
     target_include_directories(dma_batch_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

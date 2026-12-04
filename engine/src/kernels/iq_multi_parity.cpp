@@ -64,6 +64,7 @@ const char* name_of(int t) {
         case 42: return "Q2_0";
         case 12: return "Q4_K";
         case 13: return "Q5_K";
+        case 14: return "Q6_K";
         case 7: return "Q5_1";
         case 8: return "Q8_0";
         default: return "?";
@@ -83,6 +84,10 @@ std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& r
             // sign and the exponent's top bits: 0x1 / 0x2 (or 0x9 / 0xA) keeps it in 2^-11 .. 2^-3
             const uint8_t nib = (uint8_t) ((sgn(rng) == 0 ? 0x8 : 0x0) | (1 + (byte(rng) & 1)));
             w[o + 55] = (uint8_t) ((w[o + 55] & 0x0F) | (nib << 4));
+        } else if (t == 14) {
+            const int e = 1 + ex(rng) % 4;
+            const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | (e << 10) | man(rng));   // Q6_K: d at block end
+            std::memcpy(&w[o + 208], &h, 2);
         } else {
             const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));   // 2^-13 .. 2^-6
             std::memcpy(&w[o], &h, 2);
@@ -444,6 +449,16 @@ int main(int argc, char** argv) {
     for (int gu : {12, 13})
         for (int dt : {7, 8}) check_grouped(gu, dt, 2560, 640, s, rng);
     for (int gu : {12, 13}) check_grouped(gu, 13, 2048, 512, s, rng);   // Qwen3.6-35B-A3B's geometry
+    check_grouped(12, 12, 2048, 512, s, rng);
+#ifdef STRATA_Q6K_EXPERTS
+    for (int gu : {12, 13, 14}) check_grouped(gu, 14, 2048, 512, s, rng);
+#endif
+    check_grouped(8, 8, 2048, 512, s, rng);
+    check_grouped(18, 21, 2048, 512, s, rng);
+    check_grouped(21, 23, 2048, 512, s, rng);
+    check_grouped(23, 12, 2048, 512, s, rng);
+    check_grouped(20, 20, 2048, 512, s, rng);
+    check_grouped(42, 42, 2048, 512, s, rng);
     // Q8_0 gate/up (UD-Q6_K_XL's layer 2, the rt-q8 drafter's experts): 320 calls a row at 2560, the full-warp rows - with
     // STRATA_KQ_SPLIT=1 a 16-row grid left the up rows unwritten (native_expert_grouped's gu_sub16_rows)
     check_grouped(8, 8, 2560, 640, s, rng);
