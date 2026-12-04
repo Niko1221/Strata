@@ -4,7 +4,9 @@ template <int C, int NS, int TN>
 void dense8_run(const uint8_t* W, int rows, int K, int N, const GroupWork& g, float* out, int out_stride, size_t zstride, int nz, cudaStream_t s) {
     const size_t smem = tc8_smem_bytes<C>(NS, TN);
     auto kern = k_tc8_dense<C, NS, TN>;
+#if !defined(STRATA_USE_HIP)
     cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+#endif
     const dim3 grid((rows + kTcM - 1) / kTcM, (N + TN - 1) / TN, nz);
     kern<<<grid, 128, smem, s>>>(W, rows, K, N, reinterpret_cast<const int8_t*>(g.xh), reinterpret_cast<const int8_t*>(g.xl), g.xs, out, out_stride, zstride, e8p_dev());
 }

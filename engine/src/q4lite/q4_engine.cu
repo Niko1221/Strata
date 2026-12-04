@@ -154,9 +154,19 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     gpu::g_dense_tc_mode = opt.tc_mode;
     {   // STRATA_Q4_PF_I8 (0.2.27): prompt batches on the int8 tensor cores (CUDA sm_80+; the experts and the dense projections have their own overrides).  0 = off, 1 = two int8 activation slices, 2 = one.
         const auto slices = [](int v) { return v == 1 ? 2 : v == 2 ? 1 : 0; };
-        const int all = env_int("STRATA_Q4_PF_I8", 0);   // default off until the gates are done; the kill switch of a later default-on is STRATA_Q4_PF_I8=0
+        int pf_default = 0;   // default ON for CUDA sm_80+ (0.2.27: faster on every card measured, golden in band); sm_70 / sm_75 / Pascal and HIP stay as they were.  Kill switch: STRATA_Q4_PF_I8=0
+#if !defined(STRATA_USE_HIP)
+        {
+            int maj = 0;
+            if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, opt.device) == cudaSuccess && maj >= 8) pf_default = 1;
+        }
+#endif
+        const int all = env_int("STRATA_Q4_PF_I8", pf_default);
         gpu::g_pf_i8_moe = slices(env_int("STRATA_Q4_PF_I8_MOE", all));
         gpu::g_pf_i8_dense = slices(env_int("STRATA_Q4_PF_I8_DENSE", all));
+#if defined(STRATA_USE_HIP)
+        if (gpu::g_pf_i8_dense > 0 && gpu::g_dense_tc_min_n == 0) gpu::g_dense_tc_min_n = 32;   // HIP: the int8 WMMA dense GEMM serves prompt batches of 32+ tokens (the fp16 one does not exist there)
+#endif
     }
     const Q4Cfg& c = model.cfg;
     if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;

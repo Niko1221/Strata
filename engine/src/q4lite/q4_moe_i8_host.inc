@@ -1,10 +1,13 @@
 // src/q4lite/q4_moe_i8_host.inc - host side of the int8 tensor-core grouped experts (see q4_moe_i8_dev.inc).  Included by q4_moe.cu inside the anonymous namespace of the tensor-core host code,
 // after tc_split and before tc_go.  CUDA only.
-#if !defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP)
+bool tc8_available(int dev) { return grouped_tc_available(dev); }   // wave32 WMMA: gfx11 / gfx12
+#else
 bool tc8_available(int dev) {
     int maj = 0;
     return cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && maj >= 8;
 }
+#endif
 
 // x [n_rows][K] floats -> the int8 slices (w.xh, w.xl reused as int8 buffers: the fp16 allocation has twice the room) and the scale of every 64-group (w.xs)
 bool tc8_split(GroupWork& w, const float* x, size_t n_rows, int K, int ns, cudaStream_t s) {
@@ -30,7 +33,9 @@ template <bool DN, int NS, int TN, int C>
 void tc8_run(const TcArgs& a) {
     const size_t smem = tc8_smem_bytes<C>(NS, TN);
     auto kern = k_tc8<C, DN, NS, TN>;
+#if !defined(STRATA_USE_HIP)
     cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+#endif
     const GroupWork& w = *a.w;
     const int max_tiles = std::min(w.max_tiles, a.P / TN + w.n_exp + 1);
     const dim3 grid((a.rows + kTcM - 1) / kTcM, max_tiles);
@@ -76,4 +81,3 @@ bool tc8_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, 
     }
     return true;
 }
-#endif   // !STRATA_USE_HIP

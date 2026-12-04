@@ -1186,9 +1186,7 @@ bool tc_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, i
     if (w.tn == 0) return false;
     int dev = 0;
     cudaGetDevice(&dev);
-#if !defined(STRATA_USE_HIP)
     if (g_pf_i8_moe > 0 && tc8_available(dev)) return tc8_go(dn, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, x, out, tc8_ns(g_pf_i8_moe), mask, s);
-#endif
     if (tc_is_volta(dev)) mode &= ~4;   // the WMMA group step uses both terms
     const int K = dn ? I : D;
     if (!tc_split(w, x, dn ? static_cast<size_t>(P) : static_cast<size_t>(P / top_k), K, mode, s)) return false;
@@ -1418,8 +1416,94 @@ void dense_release() {
     dense_map().clear();
 }
 #else
-bool dense_gemm(const uint8_t*, int, int, int, const int8_t*, const float*, const float*, int, float*, int, cudaStream_t) { return false; }
-void dense_release() {}
+// HIP (gfx11 / gfx12): the dense projections stay on Ling's WMMA GEMM (gemv_sk) unless STRATA_Q4_PF_I8 is on; then they run on the int8 WMMA tile (q4_moe_i8_dev.inc), the same split-K logic as the CUDA path.
+namespace {
+struct DenseWsH {
+    GroupWork g;   // only the pre-split activation buffers are used
+    float* part = nullptr;
+    size_t part_cap = 0;
+};
+std::mutex g_dw_mu;
+std::map<cudaStream_t, DenseWsH>& dense_map() {
+    static std::map<cudaStream_t, DenseWsH> m;
+    return m;
+}
+__global__ void k_sum_z(const float* __restrict__ part, int nz, size_t zstride, int N, int rows, float* __restrict__ out, int out_stride) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<size_t>(N) * rows) return;
+    const size_t t = i / rows, r = i - t * rows;
+    float a = part[i];
+    for (int z = 1; z < nz; ++z) a += part[z * zstride + i];
+    out[t * out_stride + r] = a;
+}
+#include "q4_moe_i8_dense.inc"   // dense8_ns: the int8 WMMA dense GEMM launchers
+}  // namespace
+
+bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t*, const float*, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    if (g_pf_i8_dense <= 0 || !W || (K & 255) || N < 1 || rows < 9) return false;   // rows <= 8 (the hyper-connection inject): Ling's path
+    if (code != 4 && code != 5 && code != 6 && code != 8) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (!tc8_available(dev)) return false;
+    const int i8 = tc8_ns(g_pf_i8_dense);
+    DenseWsH* ws;
+    {
+        std::lock_guard<std::mutex> lk(g_dw_mu);
+        ws = &dense_map()[s];
+    }
+    if (!tc8_split(ws->g, x, static_cast<size_t>(N), K, i8, s)) return false;
+    const int rb = (rows + kTcM - 1) / kTcM, nsb = K >> 8;
+    int tn = 16;
+    for (int cand : {64, 32}) {
+        if (rb * ((N + cand - 1) / cand) >= 160) { tn = cand; break; }
+    }
+    int tt = (N + tn - 1) / tn;
+    int nz = 1;
+    while (rb * tt * nz < 256 && nz < 8 && nsb % (nz * 2) == 0 && nsb / (nz * 2) >= 4) nz *= 2;
+    if (tn < 64) {
+        const int tt64 = (N + 63) / 64;
+        for (int z = 1; z <= 8; z *= 2) {
+            if (nsb % z == 0 && nsb / z >= 4 && rb * tt64 * z >= 192) {
+                tn = 64;
+                tt = tt64;
+                nz = z;
+                break;
+            }
+        }
+    }
+    float* dst = out;
+    int stride = out_stride;
+    size_t zstride = 0;
+    if (nz > 1) {
+        const size_t need = static_cast<size_t>(nz) * N * rows;
+        if (need > ws->part_cap) {
+            cudaFree(ws->part);
+            ws->part = nullptr;
+            ws->part_cap = 0;
+            if (cudaMalloc(reinterpret_cast<void**>(&ws->part), need * 4) != cudaSuccess) { ws->part = nullptr; return false; }
+            ws->part_cap = need;
+        }
+        dst = ws->part;
+        stride = rows;
+        zstride = static_cast<size_t>(N) * rows;
+    }
+    switch (code) {
+    case 4: dense8_ns<4>(i8, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
+    case 5: dense8_ns<5>(i8, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
+    case 6: dense8_ns<6>(i8, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
+    default: dense8_ns<8>(i8, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
+    }
+    if (nz > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(ws->part, nz, zstride, N, rows, out, out_stride);
+    return true;
+}
+void dense_release() {
+    std::lock_guard<std::mutex> lk(g_dw_mu);
+    for (auto& kv : dense_map()) {
+        grouped_free(kv.second.g);
+        cudaFree(kv.second.part);
+    }
+    dense_map().clear();
+}
 #endif
 
 void grouped_tc_route(GroupWork& w, const int* idx, int P, cudaStream_t s) {
