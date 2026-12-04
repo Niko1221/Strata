@@ -100,6 +100,7 @@ public:
 
     void destroy() override {
         if (arena_) { cudaDeviceSynchronize(); cudaFree(arena_); arena_ = nullptr; }
+        if (rb_stream_) { cudaStreamDestroy(rb_stream_); rb_stream_ = nullptr; }
         if (global_) { attn_global_release(); global_ = false; }
     }
 
@@ -180,14 +181,14 @@ public:
             G& g = gdn_[il];
             if (g.pending) {
                 if (n_keep > g.vb.n) { err = "rollback: n_keep exceeds the window"; return false; }
-                if (!gdn_commit(gs_, g.w, g.st, gsc_, g.vb, n_keep, 0, err)) return false;
+                if (!gdn_commit(gs_, g.w, g.st, gsc_, g.vb, n_keep, rb_stream(), err)) return false;
                 g.pending = false;
                 pos_[il] = pos0 + n_keep;
             }
             A& a = attn_[il];
             if (a.pending) {
                 if (n_keep > a.vb.n) { err = "rollback: n_keep exceeds the window"; return false; }
-                if (!attn_rollback(as_, a.w, a.st, asc_, a.vb, n_keep, 0, err, opt_)) return false;
+                if (!attn_rollback(as_, a.w, a.st, asc_, a.vb, n_keep, rb_stream(), err, opt_)) return false;
                 a.pending = false;
                 pos_[il] = pos0 + n_keep;
             }
@@ -202,6 +203,13 @@ public:
 private:
     struct G { GdnWeights w; GdnState st; GdnVerifyBuf vb; bool pending = false; };
     struct A { AttnWeights w; AttnState st; AttnVerifyBuf vb; bool pending = false; };
+
+    // a non-null stream for the commit / rollback kernels (the native indexer refuses the default stream); synchronised by rollback() itself
+    cudaStream_t rb_stream() {
+        if (!rb_stream_) cudaStreamCreateWithFlags(&rb_stream_, cudaStreamNonBlocking);
+        return rb_stream_;
+    }
+    cudaStream_t rb_stream_ = nullptr;
 
     void gdn_assign_scratch(void* base) { gdn_scratch_assign(gs_, maxn_, base, gsc_); }
 
