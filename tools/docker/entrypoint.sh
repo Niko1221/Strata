@@ -15,7 +15,7 @@
 #   PARALLEL      requests answered at the same time, 1 to 8 (empty: fit to the card)
 #   VISION        off | on | gpu | cpu  (pictures; the picture reader file is downloaded with the model)
 #   KV            int8 | q4_0 | k8v4 | fp16  (conversation memory format)
-#   DRAFTING      auto | mtp | dflash2 | off  (which drafter guesses ahead)
+#   DRAFTING      auto | mtp | dflash2 | off  (which drafter guesses ahead; auto uses one that is already in /data and never downloads at a start, mtp / dflash2 name it and fetch it once)
 #   LOOP          on | off  (Loop (2 steps), Qwen4-35B-A3B only; off unless asked; another family: ignored with one line)
 #   DRAFT_VOCAB   cjk | en | cyrillic | fr | latin  (which tokens the drafter may guess; every one but cjk keeps English and code)
 #   GPU / GPUS    card numbers, e.g. 0 or 0,1 (empty or "all": the engine's choice)

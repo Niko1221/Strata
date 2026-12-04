@@ -96,5 +96,9 @@
  "q437": "O Loop (2 passos) atende um pedido por vez.",
  "q438": "Mantém 20% da memória livre para outros programas.",
  "q439": "Mantém 2 GB de memória livres para o sistema.",
- "q440": "Um transformer em loop percorre cada palavra duas vezes. O desempenho será mais lento, mas a qualidade da resposta será maior, com muito menos raciocínio."
+ "q440": "Um transformer em loop percorre cada palavra duas vezes. O desempenho será mais lento, mas a qualidade da resposta será maior, com muito menos raciocínio.",
+ "q441": "Baixar a camada de rascunho ({0} GB) para respostas mais rápidas",
+ "q442": "Baixar",
+ "q443": "Agora não",
+ "q444": "{0} (baixar {1} GB)"
 }

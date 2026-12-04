@@ -2480,6 +2480,10 @@ class Runner:
             if want["data_dir"] is None or not (drafting.needs_pack(**want, **sig) or drafting.needs_tuned(**want, **sig)):
                 return
             tuned = drafting.tuned_applies(want["backend"], want["model_name"], want["archs"], **sig)
+            if not self.drafter_fetch_allowed():             # #7918: a start never downloads a drafter nobody named: it starts without and offers it
+                if drafting.normalize(want["mode"]) != "off":
+                    self.offer_drafter("dflash2", gb=drafting.tuned_pack(drafting.tuned_variant(want["backend"], want["model_name"])).gb if tuned else drafting.DOWNLOAD_GB)
+                return
             if drafting.needs_pack(**want, **sig):
                 self.emit("model", f"Downloading the DFlash2 drafter ({drafting.tuned_pack(drafting.tuned_variant(want['backend'], want['model_name'])).gb if tuned else drafting.DOWNLOAD_GB:g} GB, once)…", 0)
             else:                                            # S4: the drafter is on this computer (only the tuned file may still come, quietly): no size, no "downloading"
@@ -3555,8 +3559,32 @@ class Runner:
         except Exception:                                    # noqa: BLE001 - an unreadable table is only the generic plan line
             return False
 
+    MTP_LAYER_GB = 5.2                                       # the draft layer of a Flash-Next model (setup's own figure)
+
+    def drafter_fetch_allowed(self) -> bool:
+        """#7918: starting a model never downloads a drafter.  Only a drafter the person NAMED in this launch is fetched (--drafting mtp | dflash2, --mtp on: Docker's DRAFTING=mtp, the Terminal's explicit
+        choice); Auto, a saved choice and a plain start only use what is on the disk, and offer the rest (offer_drafter)."""
+        s = self.s
+        return str(s.drafting or "").lower() in ("mtp", "dflash2") or s.mtp == "on"
+
+    def offer_drafter(self, kind: str, *, gb: float | None = None) -> None:
+        """One line, once per launch, with the exact command: the model starts without the drafter and says how to get it (never blocks the start)."""
+        if getattr(self, "_drafter_offered", False):
+            return
+        self._drafter_offered = True
+        s = self.s
+        flags = (f" --family {s.family}" if s.family else "") + (f" --model {s.model}" if s.model else "")
+        if kind == "dflash2":
+            size = gb if gb is not None else 1.2
+            line = f"Faster replies are available: the DFlash2 drafter (about {size:g} GB) is not downloaded, so the model starts without it. To get it: strata drafting fetch{flags}"
+        else:
+            size = gb if gb is not None else self.MTP_LAYER_GB
+            line = f"Faster replies are available: the draft layer (about {size:g} GB) is not downloaded, so the model starts without it. To get it: strata setup{flags} --mtp on"
+        self.notices.append(line)
+        self.emit("model", line, None, level="warn")
+
     def fetch_missing_drafter(self, base_path: Path) -> Path:
-        """The start's safety net: a model never starts without a drafter unless the person chose Off. When the start's decision (drafting.decide on the installed
+        """The start's safety net (#7918: no longer a download unless the drafter was named, see drafter_fetch_allowed; otherwise one offer line): a model never starts without a drafter unless the person chose Off. When the start's decision (drafting.decide on the installed
         config) is no drafter although Off was not chosen, the drafter it falls back to is the MTP layer and that is not here (DFlash2 blocked by several requests;
         a card near a class line where setup and the start read the context differently): setup runs again and fetches the layer with its own download
         lines, then the start decides again. Offline (setup goes on without the layer) or a server that does not answer: the start goes on without, with
@@ -3571,6 +3599,9 @@ class Runner:
                     or self.s.family not in modelstate.HELPER_FAMILIES or drafting.decide(**want, **self.drafting_signals(cfg, want)).drafter != "off":
                 return base_path
         except Exception:                                    # noqa: BLE001 - a question asked early is never a reason to stop a launch
+            return base_path
+        if not self.drafter_fetch_allowed():                 # #7918: the model starts now, without it; the offer says how to get it
+            self.offer_drafter("mtp")
             return base_path
         self._layer_fetch = True
         try:

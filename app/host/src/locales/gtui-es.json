@@ -96,5 +96,9 @@
  "q437": "Loop (2 pasos) atiende una solicitud a la vez.",
  "q438": "Mantiene libre el 20 % de la memoria para otros programas.",
  "q439": "Mantiene libres 2 GB de memoria para el sistema.",
- "q440": "Un transformador en bucle recorre cada palabra dos veces. El rendimiento será más lento, pero la calidad de la respuesta será mayor con mucho menos razonamiento."
+ "q440": "Un transformador en bucle recorre cada palabra dos veces. El rendimiento será más lento, pero la calidad de la respuesta será mayor con mucho menos razonamiento.",
+ "q441": "Descargar la capa de borrador ({0} GB) para respuestas más rápidas",
+ "q442": "Descargar",
+ "q443": "Ahora no",
+ "q444": "{0} (descargar {1} GB)"
 }

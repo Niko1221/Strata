@@ -96,5 +96,9 @@
  "q437": "Loop (2 Schritte) bearbeitet eine Anfrage nach der anderen.",
  "q438": "Hält 20 % des Arbeitsspeichers für andere Programme frei.",
  "q439": "Hält 2 GB Arbeitsspeicher für das System frei.",
- "q440": "Ein Looped Transformer durchläuft jedes Wort zweimal. Die Leistung ist langsamer, aber die Qualität der Antwort ist höher, bei deutlich weniger Denken."
+ "q440": "Ein Looped Transformer durchläuft jedes Wort zweimal. Die Leistung ist langsamer, aber die Qualität der Antwort ist höher, bei deutlich weniger Denken.",
+ "q441": "Entwurfsschicht ({0} GB) für schnellere Antworten herunterladen",
+ "q442": "Herunterladen",
+ "q443": "Jetzt nicht",
+ "q444": "{0} (Download {1} GB)"
 }
