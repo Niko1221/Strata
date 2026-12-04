@@ -577,6 +577,15 @@ test('the K/V format: one table in the Python, the server and the screens; only 
     assert.ok(typeof c.q434 === 'string' && c.q434.includes('int8') && c.q434.includes('Mac'), `${lang} q434`);
     if (lang !== 'en') assert.notEqual(c.q434, macNote, `${lang} q433 is translated`);
   }
+  // ELASTIC's drive-tier line (q435): shown for a .strata build when the memory is short, translated in all ten languages
+  const driveLine = "If the computer's memory is too small for the whole model, the least-used parts are read from the drive: replies get slower, never wrong.";
+  assert.ok(src('src/components/NativeModels.tsx').includes(driveLine), 'the panel says it for a .strata build');
+  assert.match(src('src/components/NativeModels.tsx'), /!isQwen4GgufBuild\(selectedModel\) && \(q4\.mode === 'hybrid' \|\| q4\.mode === 'short'\)/);
+  for (const lang of ['en', 'de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he']) {
+    const c = JSON.parse(readFileSync(join(root, 'src', 'locales', `gtui-${lang}.json`), 'utf8'));
+    assert.ok(typeof c.q435 === 'string' && c.q435.length > 20, `${lang} q435`);
+    if (lang === 'en') assert.equal(c.q435, driveLine); else assert.notEqual(c.q435, driveLine, `${lang} q435 is translated`);
+  }
   // the table turned off the way an engine package from before the fix needs it: the three mirrors agree, the .strata default is fp16 again, a Mac is untouched
   const off = text => text.replace(/'strata\/(int8|k8v4|q4_0|fp8)': true/g, "'strata/$1': false");
   for (const [file, loader] of [['server/qwen4.mjs', 'js'], ['src/lib/qwen4.ts', 'ts']]) {
