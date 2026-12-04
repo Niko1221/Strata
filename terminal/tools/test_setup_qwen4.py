@@ -755,21 +755,34 @@ class StrataFlagsComing(unittest.TestCase):
         rc, w, says, fetched, _ = Install.run_install(Install())
         cfg = w["cfg"]
         for flag in ("--native", "--ctx", "--vision", "--mtp", "--spec", "--loop", "--loop-file"):
-            self.assertNotIn(flag, cfg["args"], flag)
+            self.assertNotIn(flag, cfg["args"], flag)                           # the sidecar is a config key, never a flag in "args"
         self.assertEqual(cfg["args"][0], "--model")
         self.assertIn("--max-ctx", cfg["args"])
-        for key in (qwen4_family.MTP_CONFIG_KEY, qwen4_family.MTP_MODE_KEY, qwen4_family.LOOP_CONFIG_KEY):
-            self.assertNotIn(key, cfg)
-        self.assertNotIn(qwen4_family.MTP_FILE, fetched)                       # nothing is downloaded for what is not used
+        self.assertIn(qwen4_family.MTP_CONFIG_KEY, cfg)                         # the draft layer is ready on the standalone host (6 GB cards and up): its file is downloaded and the key written
+        self.assertIn(qwen4_family.MTP_FILE, fetched)
+        self.assertNotIn(qwen4_family.LOOP_CONFIG_KEY, cfg)
         self.assertNotIn(qwen4_family.VISION_FILE, fetched)
-        self.assertTrue(any(qwen4_family.STRATA_COMING_NOTE in s for s in says), says)
+        self.assertTrue(any(qwen4_family.coming_note("Compact", "cuda") in s for s in says), says)       # pictures only
+
+    def test_the_draft_layer_follows_the_card_and_the_word(self):
+        """MTP Auto is on for a card of 6 GB or more (the owner's rule), off below; `--mtp off` always wins; no --embed-host anywhere (Q4-CORE #56)."""
+        _, w, _, fetched, _ = Install.run_install(Install(), vram_gb=8.0)
+        self.assertIn(qwen4_family.MTP_FILE, fetched)
+        self.assertEqual(w["cfg"][qwen4_family.MTP_MODE_KEY], "auto")
+        self.assertNotIn("--embed-host", w["cfg"]["args"])
+        _, w, says, fetched, _ = Install.run_install(Install(), vram_gb=4.0)                 # under 6 GB: Auto is off
+        self.assertNotIn(qwen4_family.MTP_FILE, fetched)
+        self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
+        _, w, _, fetched, _ = Install.run_install(Install(), mtp="off")
+        self.assertNotIn(qwen4_family.MTP_FILE, fetched)
+        self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
 
     def test_the_catalog_and_the_plan_leave_them_out_too(self):
         s = M.Strata(HERE.parent)
         with mock.patch.dict(os.environ, {qwen4_family.SHOW_ENV: "1"}):
             size = s.qwen4_size("qwen4-35b-a3b", "Compact")
         self.assertFalse(size["vision"])                                          # no picture option for a .strata build yet
-        names = qwen4_family.files_of("Compact", vision=False, mtp=False, ple="Q4")
+        names = qwen4_family.files_of("Compact", vision=False, mtp=True, ple="Q4")          # the draft layer (0.35 GB) is in the default set
         self.assertEqual(size["download_gb"], round(sum(qwen4_family.size_of(n) for n in names) / 1e9, 1))
         with tempfile.TemporaryDirectory() as d:
             files = M.expected_files(setup, "qwen4-35b-a3b", "Compact", Path(d), True)
