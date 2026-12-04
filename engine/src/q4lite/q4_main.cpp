@@ -154,6 +154,7 @@ int main(int argc, char** argv) {
         for (int t : out) std::printf(" %d", t);
         std::printf("\n");
         if (o.gen) std::printf("decode %d tokens: %.2f s (%.2f tok/s)\n", o.gen, dg, o.gen / std::max(1e-9, dg));
+        if (eo.profile) std::printf("decode profile:\n%s", eng.profile_report(true).c_str());
         return 0;
     }
 

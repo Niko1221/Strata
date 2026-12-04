@@ -151,12 +151,10 @@ std::string Q4Engine::profile_report(bool reset) {
     for (auto& kv : prof_ms_) tot += kv.second;
     char b[160];
     for (auto& kv : prof_ms_) {
-        std::snprintf(b, sizeof b, "  %-18s %8.3f ms/call  %5.1f %%
-", kv.first.c_str(), kv.second / std::max(1, prof_calls_), tot > 0 ? 100.0 * kv.second / tot : 0.0);
+        std::snprintf(b, sizeof b, "  %-18s %8.3f ms/call  %5.1f %%\n", kv.first.c_str(), kv.second / std::max(1, prof_calls_), tot > 0 ? 100.0 * kv.second / tot : 0.0);
         r += b;
     }
-    std::snprintf(b, sizeof b, "  total %.3f ms/call over %d calls
-", tot / std::max(1, prof_calls_), prof_calls_);
+    std::snprintf(b, sizeof b, "  total %.3f ms/call over %d calls\n", tot / std::max(1, prof_calls_), prof_calls_);
     r += b;
     if (reset) { prof_ms_.clear(); prof_calls_ = 0; }
     return r;
