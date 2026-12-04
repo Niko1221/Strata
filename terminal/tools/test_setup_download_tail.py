@@ -151,7 +151,7 @@ class EndGame(unittest.TestCase):
         def faults(path, start, end, nth):
             if end - start < 1:
                 return None
-            return ("slow", 0.25) if (start == crawler_at and nth == 1) else ("slow", 0.05)       # 16 KiB per 0.25 s against 16 KiB per 0.05 s
+            return ("slow", 0.4) if (start == crawler_at and nth == 1) else ("slow", 0.05)        # 16 KiB per 0.4 s against 16 KiB per 0.05 s (a wide gap: Windows waits in 15.6 ms steps)
 
         t = time.monotonic()
         with base.Server(delay=0.0, faults=faults) as srv, \
@@ -161,24 +161,32 @@ class EndGame(unittest.TestCase):
             self.assertEqual((Path(d) / base.NAME).read_bytes(), base.DATA)
             took = time.monotonic() - t
             starts = [s for s, e in srv.gets if e - s > 1]
-        # alone it needs 8 pieces x 64 KiB at 64 KiB/s = 8 s; dropped after its first window and asked again it is as fast as the rest
-        self.assertLess(took, 5.5, f"{took:.1f}s")
+        # alone it needs 8 pieces x 64 KiB at 40 KiB/s = 13 s; dropped after its first window and asked again it is as fast as the rest
+        self.assertLess(took, 8.0, f"{took:.1f}s")
         self.assertGreaterEqual(starts.count(crawler_at), 1)
         self.assertTrue(any(s > crawler_at and s < crawler_at + 8 * CHUNK for s in starts), starts)        # asked again from where it had got to, not from the start
 
     def test_nobody_is_cut_when_every_connection_is_equally_slow(self):
         st = setup._Pieces(CHUNK * 8, set(), 4)
         rds = [st.attach([i]) for i in range(4)]
-        for rd in rds:
-            rd.rate, rd.win_t = 5000.0, st.clock()                                        # a throttled host: all alike, slow
+        for n, rd in enumerate(rds):
+            rd.worker = n                                                                 # (four connections; attach ran on this one thread)
+            rd.rate = 5000.0
+            st.rates[n] = (5000.0, st.clock())                                            # a throttled host: all alike, slow
         with mock.patch.object(setup, "CRAWL_MIN_MEDIAN_BPS", 256 << 10):
             self.assertFalse(st.crawling(rds[0]))
-        for rd in rds[1:]:
-            rd.rate = 5_000_000.0                                                         # the others fast, this one crawls
+        for n in (1, 2, 3):
+            st.rates[n] = (5_000_000.0, st.clock())                                       # the others fast, this one crawls
         rds[0].rate = 20_000.0
+        st.rates[0] = (20_000.0, st.clock())
         with mock.patch.object(setup, "CRAWL_MIN_MEDIAN_BPS", 256 << 10):
             self.assertTrue(st.crawling(rds[0]))
+            rds[1].rate = 5_000_000.0
             self.assertFalse(st.crawling(rds[1]))
+        # a connection between two runs (its request ended, the next one has not passed a window) still counts as a yardstick
+        rds[2].rate = 0.0
+        with mock.patch.object(setup, "CRAWL_MIN_MEDIAN_BPS", 256 << 10):
+            self.assertTrue(st.crawling(rds[0]))
 
     def test_a_healthy_tail_is_not_read_twice(self):
         with base.Server(delay=0.0) as srv:

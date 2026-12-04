@@ -3114,6 +3114,7 @@ class _Pieces:
         self.speeds = []                                 # bytes/s of the last requests that ended whole (the healthy pace)
         self.raced = {}                                  # piece -> connections that read it in addition to the first
         self.tail = False                                # nothing is left to hand out: connections read in small steps (to see a piece finished by another)
+        self.rates = {}                                  # connection (thread) -> (bytes/s over its last window, when): what a crawling one is compared with
 
     def size(self, i: int) -> int:
         return min((i + 1) * DL_CHUNK, self.total) - i * DL_CHUNK
@@ -3206,7 +3207,9 @@ class _Pieces:
         have one and they are not slow themselves (a thin line or a throttled host slows every connection alike: then nobody is cut)."""
         now = self.clock()
         with self.lock:
-            others = sorted(r.rate for r in self.readers if r is not rd and r.rate > 0 and now - r.win_t < 3 * CRAWL_WINDOW_S)
+            # the pace each other CONNECTION last showed (kept beyond one request: a connection that has just begun its next run has no window yet, and near
+            # the end of a file the runs are short and begin all the time)
+            others = sorted(rate for worker, (rate, t) in self.rates.items() if worker != rd.worker and rate > 0 and now - t < 3 * CRAWL_WINDOW_S)
         if len(others) < 3:
             return False
         median = others[len(others) // 2]
@@ -3381,6 +3384,7 @@ class _Reader:
     def __init__(self, pieces: list, t0: float, hedge: bool = False):
         self.pieces, self.t0, self.hedge, self.got, self.complete = pieces, t0, hedge, 0, False
         self.win_t, self.win_got, self.rate = t0, 0, 0.0      # the pace over the last CRAWL_WINDOW_S seconds (bytes/s), 0.0 until one window has passed
+        self.worker = threading.get_ident()                   # the connection this request runs on: its pace is kept beyond one request (_Pieces.rates)
 
     def speed(self, now: float) -> float:
         return self.got / max(now - self.t0, 0.05)
@@ -3461,8 +3465,12 @@ def _fetch_run_body(src: _Source, st: _Pieces, f, run: list, hedge: bool, rd: _R
                     now = st.clock()
                     if now - rd.win_t >= CRAWL_WINDOW_S:                          # a window has passed: this connection's pace, and is it crawling?
                         rd.rate, rd.win_t, rd.win_got = (rd.got - rd.win_got) / (now - rd.win_t), now, rd.got
+                        with st.lock:
+                            st.rates[rd.worker] = (rd.rate, now)
                         if pos <= req_end and st.crawling(rd):
                             rd.rate = 0.0                                          # the new connection is judged on its own window
+                            with st.lock:
+                                st.rates.pop(rd.worker, None)                      # (and its slow pace is no yardstick for the others)
                             raise _Resume()                                        # drop it and ask again from this byte (another route, often a faster one)
             rd.complete = pos > end
             if pos > end:
@@ -3658,8 +3666,10 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
                             st.stop.set()
                             break
             if slow_pace is not None:
+                st.tail = True                          # the connections read what has arrived (read1) and see the stop at once; on Windows a thread that still
+                end_wait = time.monotonic() + 5.0       # holds the .part open would stop the rename of the finished file, so they are waited for (5 s at most)
                 for t in threads:
-                    t.join(0.5)                         # (a connection waiting on a slow read goes on in the background and stops at its next read)
+                    t.join(max(0.0, end_wait - time.monotonic()))
                 report(force=True)
                 print()
                 _save_pieces(part, total, st.snapshot())
