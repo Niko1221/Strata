@@ -89,7 +89,7 @@ class Table(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("argument --model: invalid choice", r.stderr)
         self.assertIn("--loop", subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--family", "qwen4-35b-a3b", "--help"], capture_output=True, text=True, timeout=120).stdout)
-        self.assertIn("no effect while Effort is Off", " ".join(subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--family", "qwen4-35b-a3b", "--help"], capture_output=True, text=True, timeout=120).stdout.split()))
+        self.assertIn("Looped transformer loops over each word twice", " ".join(subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--family", "qwen4-35b-a3b", "--help"], capture_output=True, text=True, timeout=120).stdout.split()))
 
 
 class Offered(unittest.TestCase):
@@ -1065,6 +1065,24 @@ class GgufRamAndSlots(unittest.TestCase):
         self.assertTrue(any("about 3800 of the 10240 expert slots" in w for w in setup.qwen4_gguf_advise(12.0, 64.0)["warnings"]))
         row = M.Strata(HERE.parent).qwen4_fit_row("UD-Q4_K_XL", 64.0, [{"vendor": "nvidia", "vram_gb": 12.0, "arch": "86", "usable": True}])
         self.assertEqual((row["expert_slots"], row["expert_slots_total"]), (3800, 10240))
+
+
+class OwnFiles(unittest.TestCase):
+    """The person's own .strata (a fine-tune) goes through the same flow as the other families: `--gguf-dir FILE` with `--custom-label`, used where it is, never hash-checked."""
+
+    def test_an_own_strata_is_used_as_it_is(self):
+        with tempfile.TemporaryDirectory() as d:
+            mine = Path(d) / "my-finetune.strata"
+            mine.write_bytes(BLOB)
+            rc, w, says, fetched, _root = Install.run_install(Install(), model="Compact", gguf_dir=str(mine), custom_label="My finetune")
+            self.assertEqual(rc, 0)
+            cfg = w["cfg"]
+            self.assertEqual(Path(cfg["args"][cfg["args"].index("--model") + 1]), mine)                  # the engine reads the person's file, where it is
+            self.assertNotIn("Qwen4-35B-A3B-Compact.strata", fetched)                                     # the published build is not downloaded in its place
+
+    def test_the_custom_flow_knows_the_family(self):
+        from strata_control import custom_models
+        self.assertIn("qwen4-35b-a3b", custom_models.SUPPORTED_FAMILIES)
 
 
 class VisionNeverBlocks(unittest.TestCase):
