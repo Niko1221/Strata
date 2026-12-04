@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -506,7 +507,9 @@ class StrataFloors(unittest.TestCase):
         self.assertEqual(QF.mode_of("Compact", 6.0, 64.0), "hybrid")
         a = QF.advise(12.0, 16.0, build="Balanced")
         self.assertEqual(a["mode"], "drive")
-        self.assertTrue(any("read from the drive" in w and "never wrong" in w for w in a["warnings"]), a["warnings"])
+        self.assertTrue(any(re.fullmatch(r"Balanced needs about \d+ GB; this PC has \d+ GB\.", w) for w in a["warnings"]), a["warnings"])        # one short factual line
+        self.assertFalse(any("never wrong" in w or "least-used" in w for w in a["warnings"]), a["warnings"])
+        self.assertNotIn("never wrong", QF.MODE_WORDS["drive"])
         self.assertIn("drive", QF.MODE_WORDS)
 
     def test_a_small_card_is_a_hint_not_a_block(self):

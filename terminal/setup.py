@@ -11088,12 +11088,9 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
     say()
     p = adv["plan"]
     if backend == "metal":                                    # a Mac keeps the whole model in one memory pool, no tiers: no hard minimum, a clear warning below the recommendation
-        say(f"  Memory plan for this Mac: the whole model stays in memory (about 84 GiB, about 91 GiB at the default 128K context), no tiers")
         if ling32_family.metal_ram_below_advice(ram_gib):
             warn(f"this Mac has {float(ram_gib):.0f} GB of memory. {ling32_family.metal_ram_advice()}")
     else:
-        say(f"  Memory plan for this PC: tier {adv['tier']} ({ling32_fit.TIER_WORDS[adv['tier']]}), {adv['speed']}" if adv["tier"] else f"  Memory plan for this PC: {adv['speed']}")
-        say(f"    video memory {p['vram_gb']:.1f} GB (experts + pool), RAM {p['ram_gb']:.1f} GB, SSD {p['ssd_gb']:.1f} GB of experts")
         if vision:
             v = p["vision"]
             say(f"    pictures on: the picture reader runs on the {'graphics card (' + str(v['vram_mib']) + ' MiB of its memory, freed when idle)' if v['device'] == 'gpu' else 'processor (about ' + str(v['host_mib']) + ' MiB of RAM; a card of 24 GB or more reads on the card)'}")
@@ -11521,8 +11518,6 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     adv = qwen4_gguf_advise(vram_gib if not unified else None, ram_gib, unified=unified, ctx=ctx, vision=vision, mtp=mtp_mode != "off", loop=loop_on, kv=kv, build=model)
     say()
     say(f"  {qwen4_family.gguf_about(model)}.")
-    say(f"  Memory plan for this PC: {adv['mode_words']}")
-    say(f"    about {adv['vram_need_gib']:.1f} GiB of video memory for the trunk, {adv['ram_need_gib']:.1f} GiB of RAM (the PLE table in the second file and what does not fit the card)")
     for w in adv["warnings"]:
         warn(w)
     left = 0.0
@@ -11837,8 +11832,6 @@ def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, 
     adv = qwen4_fit.advise(None, ram_gib, unified=True, ctx=ctx, build=model, ple=ple_asked, vision=False, mtp=mtp_mode != "off", loop=loop_on, backend="metal", kv=kv)
     ple = ple_asked or adv["ple"]
     say()
-    say(f"  Memory plan for this Mac: {adv['mode_words']}; the PLE table is {ple} (read from the disk)")
-    say(f"    about {adv['vram_need_gib']:.1f} GiB of the Mac's memory for the model and its cache, {adv['ram_need_gib']:.1f} GiB with what the system keeps")
     for w in adv["warnings"]:
         warn(w)
     local_native = None
@@ -12018,12 +12011,8 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     kv = adv["kv"]
     ple = ple_asked or adv["ple"]
     say()
-    say(f"  Memory plan for this PC: {adv['mode_words']}; the PLE table is {ple}" + (" (Q8_0: the RAM holds it)" if ple == "Q8" and not ple_asked else ""))
-    say(f"    about {adv['vram_need_gib']:.1f} GiB of video memory for the whole build, {adv['ram_need_gib']:.1f} GiB of RAM (the PLE table and what does not fit the card)")
     for w in adv["warnings"]:
         warn(w)
-    if backend == "metal":
-        say("  Mac engine: the model and the PLE table share the one memory pool.")
     files = qwen4_family.files_of(model, vision=False, mtp=False, ple=ple, loop=False)       # model and PLE table: required; the Vision shard, the MTP sidecar and the Loop file are fetched on their own below
     if local_native is not None:
         files = [n for n in files if n != qwen4_family.build_file(model)]
