@@ -59,26 +59,28 @@ __device__ __forceinline__ float exp2_ftz(float x) {
     return y;
 }
 
+__host__ __device__ inline int tiles(int n) { return (n + kQueries - 1) / kQueries; }
+
 // q comes scaled by 1 / sqrt(HD), as in the GEMM path
 template <int HD>
 __global__ void __launch_bounds__(kThreads, 2) attention(const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
-                                                       const uint16_t* __restrict__ v, float* __restrict__ out, int n, int q0, int qc, int width) {
+                                                       const uint16_t* __restrict__ v, float* __restrict__ out, int n, int b0, int width) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     // rows an odd multiple of 16 bytes apart: the eight rows of an ldmatrix fall on different banks
     constexpr int ROW = (HD + 15) / 16 * 16 + 8;
     constexpr float kLog2e = 1.4426950409f;
     __shared__ __align__(16) uint16_t keys[kKeys][ROW];
     __shared__ __align__(16) uint16_t values[kKeys][ROW];
-    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, row = lane / 4, col = 2 * (lane % 4);
-    const int qw = q0 + blockIdx.x * kQueries + warp * 16;
-    const size_t hoff = (size_t) blockIdx.y * HD;
+    const int b = b0 + blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32, row = lane / 4, col = 2 * (lane % 4);
+    const int qw = b % tiles(n) * kQueries + warp * 16;
+    const size_t hoff = (size_t) (b / tiles(n)) * HD;
     uint32_t qa[HD / 16 + 1][4] = {};
 #pragma unroll
     for (int d = 0; d < (HD + 15) / 16; ++d) {
 #pragma unroll
         for (int a = 0; a < 4; ++a) {
             const int qi = qw + row + (a % 2) * 8, dim = d * 16 + col + (a / 2) * 8;
-            if (qi < q0 + qc && dim < HD) qa[d][a] = pair(q + (size_t) qi * width + hoff + dim);
+            if (qi < n && dim < HD) qa[d][a] = pair(q + (size_t) qi * width + hoff + dim);
         }
     }
     float o[HD / 8][4] = {};
@@ -175,7 +177,7 @@ __global__ void __launch_bounds__(kThreads, 2) attention(const uint16_t* __restr
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
         const int qi = qw + row + r * 8;
-        if (qi >= q0 + qc) continue;
+        if (qi >= n) continue;
         float* dst = out + (size_t) qi * width + hoff + col;
 #pragma unroll
         for (int d = 0; d < HD / 8; ++d) *(float2*) (dst + d * 8) = make_float2(o[d][2*r] / sum[r], o[d][2*r+1] / sum[r]);
@@ -183,7 +185,7 @@ __global__ void __launch_bounds__(kThreads, 2) attention(const uint16_t* __restr
 #endif
 }
 
-using Kernel = void (*)(const uint16_t*, const uint16_t*, const uint16_t*, float*, int, int, int, int);
+using Kernel = void (*)(const uint16_t*, const uint16_t*, const uint16_t*, float*, int, int, int);
 
 inline Kernel kernel_for(int hd) {
     switch (hd) {
@@ -212,8 +214,9 @@ inline bool available(int hd) {
     return false;
 }
 
-inline void launch(const uint16_t* q, const uint16_t* k, const uint16_t* v, float* out, int n, int q0, int qc, int width, int hd) {
-    kernel_for(hd)<<<dim3((qc + kQueries - 1) / kQueries, width / hd), kThreads>>>(q, k, v, out, n, q0, qc, width);
+// blocks b0 .. b0 + blocks - 1 of the tiles(n) * heads blocks of one attention, head by head
+inline void launch(const uint16_t* q, const uint16_t* k, const uint16_t* v, float* out, int n, int b0, int blocks, int width, int hd) {
+    kernel_for(hd)<<<blocks, kThreads>>>(q, k, v, out, n, b0, width);
 }
 
 }  // namespace cuda_attn

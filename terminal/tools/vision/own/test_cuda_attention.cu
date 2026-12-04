@@ -13,8 +13,8 @@ static float f16(uint16_t x) { return __half2float(__ushort_as_half(x)); }
 static uint16_t to_f16(double x) { return __half_as_ushort(__float2half_rn((float) x)); }
 
 int main() {
-    // the Qwen towers' head size; 200 keys end in a partial key tile, and the second launch in a partial query tile
-    const int n = 200, heads = 2, hd = 72, width = heads * hd, split = 128;
+    // the Qwen towers' head size; 200 keys end in a partial key tile and a partial query tile, and the two launches split a head's blocks
+    const int n = 200, heads = 2, hd = 72, width = heads * hd, split = 3;
     if (!cuda_attn::available(hd)) {
         std::printf("SKIP: needs an sm80+ card and a build with sm80+ code\n");
         return 77;
@@ -62,7 +62,7 @@ int main() {
         return 1;
     }
     cuda_attn::launch(dq, dk, dv, dout, n, 0, split, width, hd);
-    cuda_attn::launch(dq, dk, dv, dout, n, split, n - split, width, hd);
+    cuda_attn::launch(dq, dk, dv, dout, n, split, cuda_attn::tiles(n) * heads - split, width, hd);
     cudaMemcpy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
