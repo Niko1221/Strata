@@ -812,5 +812,11 @@ On top of `GEN` / `GENI`:
 | `YIELDED <slot> <tokens>` | out | before the `DONE cancel` of a read that gave way: the request is sent again later and goes on from there |
 | `INFO ... batch_slots=N` | out | the slots the engine runs (only with `--batch`) |
 
+The `<file>` of `GENI` / `BGENI` holds the pictures' SVE1 records one after the other, or, for an engine whose `READY` line says
+`svem`, a manifest that names the picture cache's records: `SVEM 1`, then `<n> <nx> <ny> <record path>` per picture in prompt
+order, with `img_keys=` naming each one.  The engine then reads only the records of pictures that end past the cell it starts
+reading at, so a turn that continues a conversation full of screenshots reads none of them
+(`engine/include/strata/program/picture_records.hpp`).
+
 `terminal/tools/batch_test.py` drives the engine directly: the same prompts alone, then together, compared token by token,
 and the aggregate rate.
