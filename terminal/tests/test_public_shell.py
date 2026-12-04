@@ -6,8 +6,9 @@ import sys
 import pytest
 
 ROOT=Path(__file__).resolve().parents[2]
-sys.path.insert(0,str(ROOT/'packaging'))
-spec=importlib.util.spec_from_file_location('public_shell',ROOT/'packaging/public_shell.py')
+# 0.2.16 moved packaging/ under tools/.
+sys.path.insert(0,str(ROOT/'tools/packaging'))
+spec=importlib.util.spec_from_file_location('public_shell',ROOT/'tools/packaging/public_shell.py')
 shell=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(shell)
 

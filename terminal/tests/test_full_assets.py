@@ -8,13 +8,14 @@ import zlib
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location('full_assets', ROOT/'packaging/full_assets.py')
+# 0.2.16 moved packaging/ under tools/ and apps/ under app/.
+spec = importlib.util.spec_from_file_location('full_assets', ROOT/'tools/packaging/full_assets.py')
 assets = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(assets)
 
 
 def test_sprite_covers_every_ui_icon_without_reusing_supplied_artwork():
-    ui = (ROOT/'apps/host/src/components/ui.tsx').read_text(encoding='utf-8')
+    ui = (ROOT/'app/host/src/components/ui.tsx').read_text(encoding='utf-8')
     definition = ui.split('export type IconName =', 1)[1].split(';', 1)[0]
     expected = set(re.findall(r"'([a-z0-9-]+)'", definition))
     assert set(assets.ICONS) == expected

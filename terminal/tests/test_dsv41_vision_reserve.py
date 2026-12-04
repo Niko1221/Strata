@@ -8,7 +8,8 @@ from pathlib import Path
 from strata_control import dsv41_fit
 
 ROOT = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location("setup_vr", ROOT / "setup.py")
+# The Terminal's own setup.py and strata_control/ live under terminal/, not at the repo root (as of 0.2.16).
+spec = importlib.util.spec_from_file_location("setup_vr", ROOT / "terminal" / "setup.py")
 setup = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(setup)
 
@@ -35,7 +36,7 @@ class VisionReserve(unittest.TestCase):
         self.assertEqual(setup.dsv41_vision_reserve_args("on", False, strix), [])
 
     def test_setup_puts_the_flag_after_the_plans_own_arguments(self):
-        src = (ROOT / "setup.py").read_text(encoding="utf-8") + (ROOT / "strata_control" / "setup_config.py").read_text(encoding="utf-8")   # (the run config's construction is in the setup seam)
+        src = (ROOT / "terminal" / "setup.py").read_text(encoding="utf-8") + (ROOT / "terminal" / "strata_control" / "setup_config.py").read_text(encoding="utf-8")   # (the run config's construction is in the setup seam)
         self.assertIn('*plan["args"], *dsv41_vision_reserve_args(ds_vision, mac, plan)]', src)
 
 
