@@ -32,12 +32,34 @@ wire the catalog entry, and close the geometry-guard gap.
   `n_layers` so the 40-layer trunk is what the kernels see.
 - The model is text only (this repository has no vision projector).
 
+## The browser E2E regression, run against the real host
+
+The user asked for the app-side regression in parallel with the download. The
+real host (`app/host/server/index.mjs --dist dist`, started on a temporary home)
+was driven over HTTP (as `app/host/scripts/qa2-flows.mjs` drives it, with
+Chrome) and its `/api/native?refresh=1` catalog read. With `terminal/setup.py`'s
+tables, it returns 12 families, the last being the new one:
+
+```
+available=true total=12
+FOUND qwen4exp_q4_lite | Qwen4-35B-A3B (Uncensored) | sizes=Q8_0,Q3_K_M,Q4_K_M,IQ4_XS,Q5_K_M,Q6_K,BF16
+```
+
+Two fixes were needed to get there. First, `tools/strata_mcp.py:_feed_rows` only
+marked a family `feed: true` when it was in `setup.FEED_MODELS`, so a built-in
+family of the feed layout lost the flag and the app's `nativeCatalogModels`
+grouping would have dropped it; `setup.py` now keeps a `FEED_FAMILY_TABLE` the
+model table reads. Second, the host only finds the terminal through a `Strata`
+link beside the checkout; without one it reported
+`ENOENT ... <checkout>/Strata`, and the catalog came back empty.
+
 ## Changed files
 
 - `terminal/strata_control/qwen4_35b.py` (new): pins, quant table, family/model
   entry builders for the q4_lite shape.
 - `terminal/setup.py`: imports the module; registers HF_REVISIONS, REPO_PINS,
-  FAMILIES and MODELS for the new family.
+  FAMILIES, MODELS and FEED_FAMILY_TABLE for the new family.
+- `tools/strata_mcp.py`: `_feed_rows` also marks a family of `FEED_FAMILY_TABLE`.
 - `engine/include/strata/artifact/gguf_reader.hpp`: qwen4exp reads
   `nextn_predict_layers`, splits block_count into trunk + MTP, checks
   compress_ratios over all blocks, and pins n_mtp_layers in the guard.
@@ -128,6 +150,28 @@ Not deleted (too risky for this session's scope): the NVIDIA driver payload
 (`C:\ProgramData\NVIDIA Corporation`, 8.19 GB), the Python 3.12 site-packages
 (20.63 GB) and an unrelated project's venv (2.47 GB).
 
+## The C: drive, tidied in the idle time
+
+C: had ~3.9 GB free. Removed: this session's engine test build caches
+(`engine/build/q4lite-check`, `engine/build/flash-check`, 0.12 GB) and expired
+`%TEMP%` scratch trees from Dec 3-4 Tauri/installer builds (`yciioipn`,
+`Strata-hakua090-tauri`, `Strata-hakua0110-native`, `Strata-hakua0110-basinkv`,
+`Strata-hakua0101-native`, `ck1jz0i1`, `sh-SNQiI6`, `Hakua-v0110-verified-installer`,
+`nsg748F.tmp`, `Memory45-v5-final`, `DockerDesktopUpdates`), then the remaining
+`hermes-freeze-build-20261203`, `Memory45-winapi601`, `Memory45-v5-archive`,
+`DiagOutputDir` trees, stale nvcc `tmpxft_*` scratch older than today, the
+`cicc.exe-*.dmp` crash dump from the failed first CUDA attempt, and old
+`.dmp/.log/.tmp` files in `%TEMP%`. C: free peaked at 17.9 GB; after the model
+download and the engine builds it settled around 10 GB. The 36 GB `​.bad` model
+file was deleted after the install failed (H: back to 195 GB free).
+
+Not deleted (too risky for this session's scope): the NVIDIA driver payload
+(`C:\ProgramData\NVIDIA Corporation`, 8.19 GB), the Python 3.12 site-packages
+(20.63 GB) and an unrelated project's venv (2.47 GB).
+
+Two stale `strata-inkling` engine processes from earlier sessions were also
+stopped (with the user's approval) so the CUDA build could finish.
+
 ## Skipped checks and why
 
 - Global `pytest` plugin autoload is broken in this environment (torch/cufft
@@ -140,6 +184,34 @@ Not deleted (too risky for this session's scope): the NVIDIA driver payload
   these are pre-existing and not caused by these edits.
 - A full CUDA engine build for `sm_120` (the RTX 5060 Ti) fails in this CUDA
   toolkit on `iq_kernels.cu`; only the `sm_86` package was built.
+
+## The live install, and why it stopped
+
+`strata launch --family qwen4exp_q4_lite --model Q4_K_M --data-dir H:\Strata
+--context 32768 --vision off --yes --no-tui` downloaded the full 36,078,192,608
+bytes, then failed Strata's own check:
+
+```
+Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf does not match the pinned SHA-256
+(it is 3cba31e3..., Strata expects b8ef2b39...); the file was kept as ...gguf.bad
+```
+
+**The pin was mine and it was wrong.** I had taken the SHA-256 from the Hugging
+Face tree API's `lfs.oid`, which is the LFS/xet pointer oid, not the content
+hash. `terminal/strata_control/qwen4_35b.py` now carries the exact byte sizes
+and the pinned revision, with each SHA-256 left `None` until it has been
+measured on a downloaded copy. Only the Q4_K_M byte size is measured; no
+SHA-256 is asserted for any file.
+
+The second, independent problem is the disk: hashing the same file four times
+with the same tool returned four different digests (`8a8d6a19`, `499e14c4`,
+`b0f5b477`, plus PowerShell's own `d0947c03` / Strata's `3cba31e3`) while no
+process was writing it. `H:` is NTFS-compressed, and `compact /u` would not
+clear that file's compression. Hashing an unstably-readable 36 GB file cannot
+produce a trustworthy pin, so no hash was recorded.
+
+With the user's decision ("skip the download; leave the code work") the model
+folder was deleted and H: was left at 195 GB free.
 
 ## Residual risks
 
