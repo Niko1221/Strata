@@ -73,6 +73,12 @@ and their limits. Report what you actually measured and label estimates separate
   IQ2_XS with adaptive cache E4/S24: 48.23 accepted-decode tok/s (median of 5) on a modified, locally built engine (not an official release; source commit and hashes in provenance.json, steps in REPRODUCE.md).
 - [2026-10-12: Radeon 780M (gfx1103), Ryzen 7 8745HS, 60 GB RAM, GTT 50 GiB](bench-results/2026-10-12-community-gfx1103/README.md):
   the gfx1103 port (native dot4, the gfx11 WMMA kernels, the exact speed switches and a calibrated hipBLASLt table), hand-built on ROCm 10.1, Q2_0 + MTP at 32K: prompts 90 tok/s plain, 186 with the table, 277 with the WMMA opt-ins (4K), decode 13.1 -> 14.3 tok/s; zero GPU resets.
+- [2026-12-04: RX 6700 XT 12 GB (gfx1031), i9-10900, 62.6 GiB RAM](bench-results/2026-12-04-community-navi-22-rx-6700-6700-xt-6800m-qwen4-35b-a3b-q4lite/README.md):
+  first `q4_lite` build on RDNA2: qwen4exp branch `ac85058`, engine 0.1.73 source build with TheRock gfx103X wheels on Ubuntu 22.04
+  (two 22.04-only compiler fixes documented in the report); Qwen4-35B-A3B Q4_K_M trunk40 pack `--compat-bf16`, 32,768-token context,
+  `--spec 2` lookup drafting (MTP not yet on this path), `tools/strata_bench.py` 2 runs: decode 2.4 t/s median, prompt 49.8 @4K /
+  260.9 @16K, agent cache hit 70.6%; same-box llama.cpp comparison (decode 23.4 t/s, 371 t/s prefill) and a desktop-friendliness
+  profile; conclusion: RDNA2 stays a llama.cpp card for this model family until the MTP/native-kernel pieces land.
 
 ## Run the standard benchmark
 
