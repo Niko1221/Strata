@@ -315,6 +315,27 @@ int main(int argc, char** argv) {
                 if (it->name == "blk.3.indexer.k_proj.weight") { ts.erase(it); break; }
         });
         check(e == "missing blk.3.indexer.k_proj.weight", "Flash-Next: a missing indexer tensor is refused (" + e + ")");
+        // Qwen4-35B-A3B fused projections: replacing split pairs with fused tensors passes check_gguf_layout
+        e = layout_error(d.path, "qwen4exp", kTinyFlash, 16, [](std::vector<Tensor>& ts) {
+            auto drop = [&](const std::string& n) {
+                for (auto it = ts.begin(); it != ts.end(); ++it)
+                    if (it->name == n) { ts.erase(it); return; }
+            };
+            drop("blk.0.hc_attn_down.weight");
+            drop("blk.0.hc_attn_inject.weight");
+            ts.push_back({"blk.0.hc_attn_down_inject.weight", {128, 10}, F32, 71});
+            drop("blk.0.hc_ffn_down.weight");
+            drop("blk.0.hc_ffn_inject.weight");
+            ts.push_back({"blk.0.hc_ffn_down_inject.weight", {128, 10}, F32, 72});
+            drop("blk.0.attn_qkv.weight");
+            drop("blk.0.attn_gate.weight");
+            ts.push_back({"blk.0.attn_qkv_gate.weight", {64, 96}, F32, 73});
+            drop("blk.0.ssm_beta.weight");
+            drop("blk.0.ssm_alpha.weight");
+            ts.push_back({"blk.0.ssm_beta_alpha.weight", {64, 8}, F32, 74});
+        });
+        check(e.empty(), "qwen4exp with Qwen4 fused projections passes check_gguf_layout" +
+                             (e.empty() ? std::string() : ": " + e));
     }
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;

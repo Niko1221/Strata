@@ -228,6 +228,85 @@ def is_expert(name: str) -> bool:
     return name.startswith("blk.") and name.endswith(("_exps.weight",))
 
 
+def block_index(name: str) -> int | None:
+    """Block number of `blk.<N>.*`, or None for non-block tensors."""
+    if not name.startswith("blk."):
+        return None
+    dot = name.find(".", 4)
+    if dot <= 4:
+        return None
+    s = name[4:dot]
+    return int(s) if s.isdigit() else None
+
+
+def trunk_layer_limit(model: Model) -> int | None:
+    """Number of trunk blocks when the GGUF carries trailing in-file MTP blocks (`<arch>.nextn_predict_layers > 0`),
+    else None.  Blocks with index >= this limit are MTP layers and are skipped from the trunk pack."""
+    files = getattr(model, "files", None)
+    if not files:
+        return None
+    meta = files[0].metadata
+    arch = meta.get("general.architecture")
+    if not arch:
+        return None
+    n_mtp = int(meta.get(f"{arch}.nextn_predict_layers", 0) or 0)
+    if n_mtp <= 0:
+        return None
+    block_count = meta.get(f"{arch}.block_count")
+    if block_count is None:
+        return None
+    n_trunk = int(block_count) - n_mtp
+    return n_trunk if n_trunk > 0 else None
+
+
+def is_mtp_block(name: str, trunk_limit: int | None) -> bool:
+    if trunk_limit is None:
+        return False
+    idx = block_index(name)
+    return idx is not None and idx >= trunk_limit
+
+
+def fused_split_spec(name: str, shape: tuple[int, ...], meta: dict):
+    """If `name` is one of Qwen4's fused 2-D dense tensors, return ((name_a, ne1_a), (name_b, ne1_b)), else None.
+    Raises ValueError if a fused tensor's outer dimension disagrees with the GGUF metadata."""
+    m = re.match(r"^(blk\.\d+\.)(.+)$", name)
+    if not m or len(shape) != 2:
+        return None
+    pfx, suffix = m.group(1), m.group(2)
+    ne0, ne1 = int(shape[0]), int(shape[1])
+    arch = meta.get("general.architecture") or "qwen4exp"
+    p = f"{arch}."
+    if suffix in ("hc_attn_down_inject.weight", "hc_ffn_down_inject.weight"):
+        hc = int(meta.get(p + "hyper_connection.count", 4))
+        hc_lr = int(meta.get(p + "hyper_connection.low_rank", 320))
+        if hc <= 0 or hc_lr <= 0 or ne1 != hc_lr + hc:
+            raise ValueError(f"{name}: shape [{ne0}, {ne1}] does not match hyper_connection.low_rank ({hc_lr}) + "
+                             f"hyper_connection.count ({hc})")
+        stem = suffix[:-len("_down_inject.weight")]
+        return ((f"{pfx}{stem}_down.weight", hc_lr), (f"{pfx}{stem}_inject.weight", hc))
+    if suffix == "ssm_beta_alpha.weight":
+        v_heads = meta.get(p + "ssm.time_step_rank")
+        if v_heads is not None:
+            n_v = int(v_heads)
+            if n_v <= 0 or ne1 != 2 * n_v:
+                raise ValueError(f"{name}: shape [{ne0}, {ne1}] does not match 2 * ssm.time_step_rank ({2 * n_v})")
+        else:
+            if ne1 <= 0 or ne1 % 2 != 0:
+                raise ValueError(f"{name}: shape [{ne0}, {ne1}] has odd outer dimension")
+            n_v = ne1 // 2
+        return ((f"{pfx}ssm_beta.weight", n_v), (f"{pfx}ssm_alpha.weight", n_v))
+    if suffix == "attn_qkv_gate.weight":
+        state_size = int(meta.get(p + "ssm.state_size", 128))
+        k_heads = int(meta.get(p + "ssm.group_count", 16))
+        v_heads = int(meta.get(p + "ssm.time_step_rank", 48))
+        val_dim = int(meta.get(p + "ssm.inner_size", state_size * v_heads))
+        qkv_dim = 2 * state_size * k_heads + val_dim
+        if qkv_dim <= 0 or val_dim <= 0 or ne1 != qkv_dim + val_dim:
+            raise ValueError(f"{name}: shape [{ne0}, {ne1}] does not match ssm qkv ({qkv_dim}) + gate ({val_dim})")
+        return ((f"{pfx}attn_qkv.weight", qkv_dim), (f"{pfx}attn_gate.weight", val_dim))
+    return None
+
+
 def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
     """The pack form of one tensor the engine reads from dense.bin: (kind, stored bytes, destination bytes,
     record or None), or an error string.  `record` describes a conversion for conversions.json."""
@@ -279,13 +358,43 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
 def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
     reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
-    todo, problems = [], []
+    files = getattr(model, "files", None)
+    meta = files[0].metadata if files else {}
+    trunk_limit = trunk_layer_limit(model)
+    todo, problems, seen_names = [], [], set()
     for name, (g, t, mm, p) in model.where.items():
-        if is_expert(t.name) or t.name in NOT_IN_PACK:
+        if is_expert(t.name) or t.name in NOT_IN_PACK or is_mtp_block(t.name, trunk_limit):
             continue
         if len(t.shape) > 3:
             print("tensor %s has %d dimensions; the index holds three" % (t.name, len(t.shape)))
             return 1
+        try:
+            split = fused_split_spec(name, t.shape, meta)
+        except ValueError as e:
+            problems.append(str(e))
+            continue
+        if split is not None:
+            ne0, ne1_total = int(t.shape[0]), int(t.shape[1])
+            parts = []
+            row_off = 0
+            for dst_name, part_ne1 in split:
+                if dst_name in seen_names:
+                    problems.append(f"duplicate tensor {dst_name} (from fused {name})")
+                    continue
+                seen_names.add(dst_name)
+                form = form_of(dst_name)
+                native = t.type_name not in FLOAT and form is None
+                if t.type_name not in FLOAT and not native and not compat_bf16:
+                    problems.append(f"{dst_name} (from {name}) is {t.type_name}, but the engine requires {form}; "
+                                    "use --compat-bf16")
+                parts.append((dst_name, ne0, part_ne1, 0, native, row_off, ne1_total))
+                row_off += part_ne1
+            todo.append((name, g, t, mm, p, parts))
+            continue
+        if name in seen_names:
+            problems.append(f"duplicate tensor {name}")
+            continue
+        seen_names.add(name)
         # quantized: served from the GGUF unless the engine reads it from the pack (FORM), which takes
         # --compat-bf16 to dequantize - except the native PLE key encodings
         form = form_of(name)
@@ -293,7 +402,11 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
             name == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
         if t.type_name not in FLOAT and not native and not compat_bf16:
             problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
-        todo.append((name, g, t, mm, p, native))
+        ne0 = int(t.shape[0])
+        ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
+        # Use zero for an absent third dimension, as for absent ne1.
+        ne2 = int(t.shape[2]) if len(t.shape) > 2 else 0
+        todo.append((name, g, t, mm, p, [(name, ne0, ne1, ne2, native, 0, 0)]))
     # refused before anything is written: the previous pack stays as it was
     if problems:
         for m in problems[:8]:
@@ -305,39 +418,48 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     served = 0
     converted, records = [], []
     with open(out / "dense.bin.tmp", "wb") as fo:
-        for name, g, t, mm, p, native in todo:
-            ne0 = int(t.shape[0])
-            ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
-            # Use zero for an absent third dimension, as for absent ne1.
-            ne2 = int(t.shape[2]) if len(t.shape) > 2 else 0
-            if native:
-                served += 1
-                rows.append([t.name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), str(ne2), "8", "0", "32"]
-                            + ["0"] * 7)
-                continue
-            raw = tensor_bytes(mm, g, t)
-            try:
-                got = convert(name, t.type_name, raw, compat_bf16)
-            except ValueError as e:
-                got = str(e)
-            if isinstance(got, str):
-                print(got)
-                fo.close()
-                (out / "dense.bin.tmp").unlink(missing_ok=True)
-                return 1
-            kind, data, dst_bytes, rec = got
-            if rec is not None:
-                rec = {"name": name, "shard": p.name, **rec,
-                       "source_sha256": hashlib.sha256(raw.tobytes()).hexdigest()}
-                records.append(rec)
-                if "--compat-bf16" in rec["method"]:          # the rounding the flag allowed
-                    converted.append({"name": name, "source_type": t.type_name, "bytes": len(data)})
-            rows.append([t.name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
-                         str(ne2), "0", "0", "1"] + ["0"] * 7)
-            fo.write(data)
-            pad = (-len(data)) % ALIGN
-            fo.write(b"\0" * pad)
-            at += len(data) + pad
+        for name, g, t, mm, p, parts in todo:
+            raw_full = None
+            for dst_name, ne0, ne1, ne2, native, row_off, ne1_total in parts:
+                if native:
+                    served += 1
+                    rows.append([dst_name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), str(ne2), "8", "0", "32"]
+                                + ["0"] * 7)
+                    continue
+                if raw_full is None:
+                    raw_full = tensor_bytes(mm, g, t)
+                if ne1_total > 0:
+                    if raw_full.nbytes % ne1_total != 0:
+                        print(f"{name}: byte size {raw_full.nbytes} is not divisible by outer dimension {ne1_total}")
+                        fo.close()
+                        (out / "dense.bin.tmp").unlink(missing_ok=True)
+                        return 1
+                    row_bytes = raw_full.nbytes // ne1_total
+                    raw = raw_full[row_off * row_bytes:(row_off + ne1) * row_bytes]
+                else:
+                    raw = raw_full
+                try:
+                    got = convert(dst_name, t.type_name, raw, compat_bf16)
+                except ValueError as e:
+                    got = str(e)
+                if isinstance(got, str):
+                    print(got)
+                    fo.close()
+                    (out / "dense.bin.tmp").unlink(missing_ok=True)
+                    return 1
+                kind, data, dst_bytes, rec = got
+                if rec is not None:
+                    rec = {"name": dst_name, "shard": p.name, **rec,
+                           "source_sha256": hashlib.sha256(raw.tobytes()).hexdigest()}
+                    records.append(rec)
+                    if "--compat-bf16" in rec["method"]:          # the rounding the flag allowed
+                        converted.append({"name": dst_name, "source_type": t.type_name, "bytes": len(data)})
+                rows.append([dst_name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
+                             str(ne2), "0", "0", "1"] + ["0"] * 7)
+                fo.write(data)
+                pad = (-len(data)) % ALIGN
+                fo.write(b"\0" * pad)
+                at += len(data) + pad
     write_index(out, rows, src, served, 0, publish=False)
     conv = out / "conversions.json.tmp"
     conv.write_text(json.dumps({
@@ -446,7 +568,8 @@ def expert_layout(model: Model, src: pathlib.Path):
     Each role is resolved by name in whichever shard holds it, and its offset is absolute in THAT shard: two
     shards do not start their data section at the same byte, so one role's data_start must not be used for
     another's (per-role data_start as in #255, gopinath87607)."""
-    T = {n: w[1] for n, w in model.where.items()}
+    trunk_limit = trunk_layer_limit(model)
+    T = {n: w[1] for n, w in model.where.items() if not is_mtp_block(n, trunk_limit)}
     exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight")]
     if not exps:
         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"

@@ -800,5 +800,119 @@ class NativeExpertsV5Tests(unittest.TestCase):
             self.assertFalse((out / "hadamard.txt").exists())
 
 
+class Qwen4FusedAndMtpTests(unittest.TestCase):
+    """Qwen4-35B-A3B packing: skip trailing in-file MTP blocks and unfuse the four fused 2-D dense projections."""
+    setUpClass = require_gguf_py(unittest.TestCase)
+
+    def _write_qwen4_gguf(self, path, tensors, meta):
+        writer = GGUFWriter(path, "qwen4exp")
+        for k, v in meta.items():
+            writer.add_uint32(k, v)
+        for name, values, kind in tensors:
+            writer.add_tensor(name, quants.quantize(values, kind), raw_dtype=kind)
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file()
+        writer.close()
+
+    def test_skips_in_file_mtp_and_unfuses_dense_tensors(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            src = root / "qwen4.gguf"
+            out = root / "pack"
+            (out / "tokenizer").mkdir(parents=True)
+            for name in ("vocab.json", "chat_template.jinja"):
+                (out / "tokenizer" / name).touch()
+
+            # Tiny Qwen4 geometry: 2 trunk layers + 1 in-file MTP layer (blk.2)
+            # hc=2, hc_lr=4, hc_dim=64; n_embd=32; ssm state=8, k_heads=2, v_heads=4 -> val_dim=32, qkv_dim=64
+            meta = {
+                "qwen4exp.block_count": 3,
+                "qwen4exp.nextn_predict_layers": 1,
+                "qwen4exp.hyper_connection.count": 2,
+                "qwen4exp.hyper_connection.low_rank": 4,
+                "qwen4exp.ssm.state_size": 8,
+                "qwen4exp.ssm.group_count": 2,
+                "qwen4exp.ssm.time_step_rank": 4,
+                "qwen4exp.ssm.inner_size": 32,
+            }
+            hc_attn = np.arange(6 * 64, dtype=np.float32).reshape(6, 64) / 64.0
+            hc_ffn = -np.arange(6 * 64, dtype=np.float32).reshape(6, 64) / 64.0
+            beta_alpha = np.arange(8 * 32, dtype=np.float32).reshape(8, 32) / 32.0
+            qkv_gate = np.linspace(-1, 1, 96 * 32, dtype=np.float32).reshape(96, 32)
+            router = np.ones((4, 32), dtype=np.float32)
+            exp = np.ones((4, 2, 32), dtype=np.float32)
+
+            tensors = [
+                ("blk.0.hc_attn_down_inject.weight", hc_attn, Q.Q8_0),
+                ("blk.0.hc_ffn_down_inject.weight", hc_ffn, Q.BF16),
+                ("blk.0.ssm_beta_alpha.weight", beta_alpha, Q.BF16),
+                ("blk.0.attn_qkv_gate.weight", qkv_gate, Q.Q8_0),
+                ("blk.0.ffn_gate_inp.weight", router, Q.BF16),
+                ("blk.1.ffn_gate_inp.weight", router, Q.BF16),
+                # Trailing MTP block blk.2 must be omitted from both index.txt and native_experts.txt
+                ("blk.2.hc_attn_down_inject.weight", hc_attn, Q.BF16),
+                ("blk.2.ffn_gate_inp.weight", router, Q.BF16),
+                ("blk.2.nextn.eh_proj.weight", np.ones((32, 64), dtype=np.float32), Q.Q8_0),
+            ]
+            for l in (0, 1, 2):
+                for r in ("gate", "up", "down"):
+                    tensors.append((f"blk.{l}.ffn_{r}_exps.weight", exp, Q.Q8_0))
+
+            self._write_qwen4_gguf(src, tensors, meta)
+
+            # Without --compat-bf16, Q8_0 hc_attn_down_inject is refused before writing
+            with patch.object(sys, "argv", ["iq_pack.py", "--gguf", str(src), "--out", str(out)]):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self.assertEqual(iq_pack.main(), 1)
+                self.assertIn("--compat-bf16", buf.getvalue())
+
+            # With --compat-bf16, packing succeeds
+            with patch.object(sys, "argv", ["iq_pack.py", "--gguf", str(src), "--out", str(out), "--compat-bf16"]):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(iq_pack.main(), 0)
+
+            _, rows = iq_pack.read_index(out / "index.txt")
+            dense = (out / "dense.bin").read_bytes()
+
+            # MTP block blk.2 is excluded from index.txt and native_experts.txt
+            self.assertFalse(any(k.startswith("blk.2.") for k in rows))
+            exp_lines = [ln for ln in (out / "native_experts.txt").read_text(encoding="utf-8").splitlines()
+                         if not ln.startswith("#")]
+            self.assertEqual(len(exp_lines), 2)
+            self.assertEqual([int(ln.split()[0]) for ln in exp_lines], [0, 1])
+
+            # Fused names are replaced by split names
+            for fused in ("blk.0.hc_attn_down_inject.weight", "blk.0.hc_ffn_down_inject.weight",
+                          "blk.0.ssm_beta_alpha.weight", "blk.0.attn_qkv_gate.weight"):
+                self.assertNotIn(fused, rows)
+
+            # attn_qkv and attn_gate are served natively with split shapes [32, 64] and [32, 32]
+            self.assertEqual((rows["blk.0.attn_qkv.weight"][2], rows["blk.0.attn_qkv.weight"][7],
+                              rows["blk.0.attn_qkv.weight"][8]), ("0", "32", "64"))
+            self.assertEqual((rows["blk.0.attn_gate.weight"][2], rows["blk.0.attn_gate.weight"][7],
+                              rows["blk.0.attn_gate.weight"][8]), ("0", "32", "32"))
+
+            # BF16 split slices match the exact top/bottom rows of the original fused tensors
+            def read_bf16(name):
+                r = rows[name]
+                self.assertEqual(r[2], "4")
+                off, sz = int(r[3]), int(r[4])
+                return np.frombuffer(dense[off:off + sz], dtype=np.uint16)
+
+            ffn_q = quants.quantize(hc_ffn, Q.BF16).view(np.uint16)
+            np.testing.assert_array_equal(read_bf16("blk.0.hc_ffn_down.weight"), ffn_q[:4].ravel())
+            np.testing.assert_array_equal(read_bf16("blk.0.hc_ffn_inject.weight"), ffn_q[4:].ravel())
+
+            ba_q = quants.quantize(beta_alpha, Q.BF16).view(np.uint16)
+            np.testing.assert_array_equal(read_bf16("blk.0.ssm_beta.weight"), ba_q[:4].ravel())
+            np.testing.assert_array_equal(read_bf16("blk.0.ssm_alpha.weight"), ba_q[4:].ravel())
+
+            # Q8_0 hc_attn_down_inject was split and converted to BF16 with shapes [64, 4] and [64, 2]
+            self.assertEqual((rows["blk.0.hc_attn_down.weight"][7], rows["blk.0.hc_attn_down.weight"][8]), ("64", "4"))
+            self.assertEqual((rows["blk.0.hc_attn_inject.weight"][7], rows["blk.0.hc_attn_inject.weight"][8]), ("64", "2"))
+
+
 if __name__ == "__main__":
     unittest.main()

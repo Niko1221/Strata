@@ -908,6 +908,18 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;
 
+    // Optional in-file MTP blocks after the trunk (e.g. Qwen4-35B-A3B has block_count=41, nextn_predict_layers=1 -> 40 trunk layers).
+    if (const MetaValue* mtp = f.get(p + "nextn_predict_layers")) {
+        if (!mtp->is_num() || mtp->type == MetaType::F32 || mtp->type == MetaType::F64 || mtp->type == MetaType::BOOL)
+            return p + "nextn_predict_layers is not an integer";
+        const int64_t n_mtp = (int64_t) mtp->u;
+        if (n_mtp < 0 || n_mtp >= g.n_layers)
+            return p + "nextn_predict_layers = " + std::to_string(n_mtp) + " must be in 0.." +
+                   std::to_string(g.n_layers - 1);
+        g.n_mtp_layers = n_mtp;
+        g.n_layers -= n_mtp;
+    }
+
     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
     if (!read_int("attention.value_length", value_length, false) ||
         !read_int("expert_shared_feed_forward_length", ff_shexp, false))
@@ -945,7 +957,9 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
     // block) exactly on the full-attention layers.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
+        const uint64_t want_trunk = (uint64_t) g.n_layers;
+        const uint64_t want_with_mtp = (uint64_t) (g.n_layers + g.n_mtp_layers);
+        if (v->type != MetaType::ARRAY || (v->count != want_trunk && v->count != want_with_mtp) || v->items.size() != v->count)
             return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
                    " layers";
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's

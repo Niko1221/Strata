@@ -278,6 +278,23 @@ int main(int argc, char** argv) {
         const Result none = run(d.path, with(dense, "general.architecture", nullptr));
         check(none.read_err == "missing general.architecture", "a file without general.architecture says so");
     }
+    {
+        // Qwen4-35B-A3B: qwen4exp with an in-file MTP block (block_count=41, nextn_predict_layers=1 -> 40 trunk layers)
+        // and compress_ratios carrying 41 entries (40 trunk + 1 MTP).
+        std::vector<uint64_t> cr41 = ratios(40, 4, 4);
+        cr41.push_back(4);
+        auto q4 = full_keys();
+        const fixture::Kv bc41 = fixture::u32(p + "block_count", 41);
+        const fixture::Kv mtp1 = fixture::u32(p + "nextn_predict_layers", 1);
+        const fixture::Kv cr = fixture::u32s(p + "attention.compress_ratios", cr41);
+        q4 = with(with(with(q4, bc41.key, &bc41), mtp1.key, &mtp1), cr.key, &cr);
+        const Result r = run(d.path, q4);
+        check(r.read_err.empty() && r.g.n_layers == 40 && r.g.n_mtp_layers == 1 && r.g.n_qsa_layers() == 10,
+              "qwen4exp with nextn_predict_layers=1: 40 trunk layers + 1 MTP, 41-entry compress_ratios");
+        const fixture::Kv bad_mtp = fixture::u32(p + "nextn_predict_layers", 41);
+        check(has(run(d.path, with(q4, bad_mtp.key, &bad_mtp)).read_err, "nextn_predict_layers = 41"),
+              "nextn_predict_layers >= block_count is refused");
+    }
     std::printf(g_fail ? "gguf_geometry_test: %d FAILED\n" : "gguf_geometry_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

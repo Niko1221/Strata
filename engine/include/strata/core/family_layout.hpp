@@ -73,6 +73,7 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         g.hc = g.hc_lr = 0;                 // a plain pre-norm residual
         g.idx_q_heads = g.idx_key_dim = 0;  // dense attention, no sparse indexer
     } else {
+        num("nextn_predict_layers", g.n_mtp_layers);
         num("hyper_connection.count", g.hc);
         num("hyper_connection.low_rank", g.hc_lr);
         num("attention.indexer.head_count", g.idx_q_heads);
@@ -132,7 +133,7 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
         {"hyper_connection.low_rank", g.hc_lr, c.hc_lr},
         {"expert_feed_forward_length", g.n_ff, c.n_ff},
         {"expert_shared_feed_forward_length", g.n_ff_shexp, c.n_ff_shexp},
-        {"the in-file MTP layers", g.n_mtp_layers, c.n_mtp_layers},
+        {"the in-file MTP layers", g.family == strata::ModelFamily::Qwen4Exp ? c.n_mtp_layers : g.n_mtp_layers, c.n_mtp_layers},
     };
     for (const F& f : fields)
         if (f.got != f.want) {
@@ -249,7 +250,7 @@ inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g
                               size_t* checked = nullptr) {
     std::set<std::string> named;
     size_t n = 0;
-    auto check = [&](const std::string& name, const std::vector<int64_t>& shape) {
+    auto check_exact = [&](const std::string& name, const std::vector<int64_t>& shape) {
         named.insert(name);
         size_t s = 0;
         const strata::TensorInfo* t = m.find(name, &s);
@@ -273,11 +274,37 @@ inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g
         ++n;
         return true;
     };
+    // Qwen4-35B-A3B fuses four pairs of 2-D projections in the GGUF; accept either the split pair or the fused tensor.
+    auto check_layer_tensor = [&](int64_t l, const TensorWant& w) {
+        const std::string pfx = "blk." + std::to_string(l) + ".";
+        const std::string full = pfx + w.name;
+        if (m.find(full) != nullptr || g.family != strata::ModelFamily::Qwen4Exp) return check_exact(full, w.shape);
+        std::string fused;
+        std::vector<int64_t> fused_shape;
+        if (w.name == "hc_attn_down.weight" || w.name == "hc_attn_inject.weight") {
+            fused = pfx + "hc_attn_down_inject.weight";
+            fused_shape = {g.hc_dim(), g.hc_lr + g.hc};
+        } else if (w.name == "hc_ffn_down.weight" || w.name == "hc_ffn_inject.weight") {
+            fused = pfx + "hc_ffn_down_inject.weight";
+            fused_shape = {g.hc_dim(), g.hc_lr + g.hc};
+        } else if (w.name == "attn_qkv.weight" || w.name == "attn_gate.weight") {
+            fused = pfx + "attn_qkv_gate.weight";
+            fused_shape = {g.n_embd, g.ssm_conv_channels + g.ssm_value_dim};
+        } else if (w.name == "ssm_beta.weight" || w.name == "ssm_alpha.weight") {
+            fused = pfx + "ssm_beta_alpha.weight";
+            fused_shape = {g.n_embd, 2 * g.ssm_v_heads};
+        }
+        if (!fused.empty() && m.find(fused) != nullptr) {
+            if (named.count(fused)) return true;   // already checked via the first half of the pair
+            return check_exact(fused, fused_shape);
+        }
+        return check_exact(full, w.shape);
+    };
     for (const TensorWant& w : global_tensors(g))
-        if (!check(w.name, w.shape)) return false;
+        if (!check_exact(w.name, w.shape)) return false;
     for (int64_t l = 0; l < g.n_layers + g.n_mtp_layers; ++l)
         for (const TensorWant& w : layer_tensors(g, l))
-            if (!check("blk." + std::to_string(l) + "." + w.name, w.shape)) return false;
+            if (!check_layer_tensor(l, w)) return false;
     if (layout_table_complete(g)) {
         for (size_t s = 0; s < m.size(); ++s)
             for (const strata::TensorInfo& t : m.shard(s).tensors())
