@@ -541,8 +541,6 @@ __global__ void __launch_bounds__(128) k_debug_dot(int code, const uint8_t* __re
 std::mutex g_mu;
 const uint32_t* g_e8p_dev[64] = {};
 
-}
-
 const uint32_t* e8p_dev() {
     int dev = 0;
     cudaGetDevice(&dev);
