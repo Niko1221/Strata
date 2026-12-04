@@ -206,7 +206,7 @@ test('all nine languages carry the dialog\'s words with the same slots', () => {
   const langs = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
   const catalogs = Object.fromEntries(langs.map(l => [l, JSON.parse(src(`src/locales/upd-${l}.json`))]));
   const keys = Object.keys(catalogs.en);
-  assert.equal(keys.length, 17);
+  assert.equal(keys.length, 19);
   for (const l of langs) {
     assert.deepEqual(Object.keys(catalogs[l]), keys, l);
     for (const k of keys) {
