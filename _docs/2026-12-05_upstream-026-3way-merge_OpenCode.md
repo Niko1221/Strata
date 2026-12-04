@@ -227,14 +227,78 @@ verifiable: `terminal/tests/desktop/test_nsis_layout.py`,
 `terminal/apps/...`; the real files live at `app/...`. Upstream 0.2.26 spells the same fix as
 `ROOT.parent / "app" / ...`, and that is what was applied.
 
-## 7. Not verified
+## 7. What was resolved after the first pass
+
+Nine of the 78 conflicts are resolved, and each of those four commits is the reason the engine
+links again. All were resolved the same way: upstream's structure kept, the fork's content and
+API kept.
+
+1. `docs/data/release.json` - see section 6. Upstream 0.2.26 flattened the file; the nested block
+   now carries v0.2.26 / 2026-12-04 / 0.1.74 and the 81-asset list, and the fork's own block is
+   corrected to what its sources actually say (product 0.11.1, Terminal 0.11.0, Control 0.8.0,
+   engine_source_version 0.1.74). The fork's `historical_releases` stopped at 0.8.15, so the
+   0.10.x / 0.11.0 installers the pages name were undeclared, and the 0.2.25 upstream names the
+   pages still carried. `python tools/release_manifest.py --check`: 103 problems before the
+   intake, 104 after the bare apply, **0 now**.
+2. `terminal/requirements.txt` and the four `tools/packaging/locks/runtime-*.txt`. Upstream added
+   `zstandard==0.25.0` (the Mac Qwen4 tiers read the zstd manifest) and in the same hunk dropped
+   `hakua-memory==0.4.0`. The fork keeps hakua-memory: `terminal/serve/memory_harness.py`,
+   `app/host/src/components/HakuaLlamaChat.tsx`, the `/api/hakua/access` route in
+   `app/host/server/index.mjs`, `hakuaChatbotEnabled()` in `native-control.mjs` and the fork's own
+   tests all still run that flow. Both pins are kept and the comment records why. The locks are
+   generated from requirements by `tools/packaging/lock_wheels.py`, so they were regenerated and
+   each passes `--check`.
+3. `engine/cmake/strata_gpu_engine.cmake` (twice) and `engine/CMakeLists.txt` - the merge's
+   `FOUNDATION_TARGETS` policy force-adopted upstream, which silently dropped four things this
+   fork's sources still need. Regained, each with the reason recorded at the code:
+   - `src/qwen35/expert_store.cpp` in the `strata_qwen35` target, and `bcrypt`/`crypt32` on
+     Windows, because the fork's `q36_engine.cu` calls that file's `q36_require_host_headroom`,
+     `ExpertPinPool::mark_h2d/release` and `ExpertCpuStaging::run` (LNK2019 on 31 symbols).
+   - `STRATA_BUILD_ERGO` and `add_subdirectory(src/ergo)`, the Amazon-FMR/Ergo 12 GB streaming
+     engine, which would otherwise have left the build graph entirely.
+   - the three fork test targets `ink_stage_policy_test`, `ink_loop_entropy_guard_test` and
+     `q4_lite_gguf_test`.
+   - an `else()` branch for `STRATA_WITH_LOOP_BUILD` compiling `src/kernels/loop_adapter_stub.cpp`.
+     Upstream introduced that flag (q4_lite only) and left the branch empty, so every other CUDA or
+     HIP shape linked 13 unresolved `loop_*` symbols; the stub is upstream's own answer for
+     backends that do not compile the real `.cu`.
+4. `engine/include/strata/kernels/loop_adapter.hpp`, `engine/src/kernels/cuda/loop_adapter.cu` and
+   `engine/src/kernels/loop_adapter_stub.cpp` - the stub arrived as a clean 3-way merge of the
+   fork's file with upstream's newer signatures, so it declared ten parameters for
+   `loop_adapter_load` and a `bypass` flag for `build_loop_schedule` while the fork's header and
+   its real `.cu` declared eight and four. With the fork's instruction "fork features follow the
+   official API", upstream's declarations are adopted **with their default arguments**, which is
+   source-compatible because every caller in the tree passes the original arguments. That was the
+   last 2 unresolved symbols. The stub's dead `build_loop_itinerary` line (it named a `LoopVisit`
+   that is only forward-declared and is defined nowhere, and nothing calls it) was removed.
+
+### Engine build: green
+
+```
+cmake -S engine -B D:/Strata/builds/merge-0226-cuda -G Ninja -DSTRATA_ENABLE_CUDA=ON
+  -DSTRATA_BUILD_TESTS=OFF -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=OFF
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86-real   (serial, CUDA 13.5)
+```
+
+`exit=0`, `[10/10] Linking CXX executable strata.exe`, 49,348,608 bytes. The binary answers
+`--version` -> `strata 0.1.74`, `--geometry` -> `flash_next`, `--families` ->
+`qwen4exp qwen35moe`.
+
+Two transient toolchain notes, both consistent with what the repo's own records say about this
+PC: several builds aborted on `cicc.exe` crashes with no diagnostic while the same file compiled
+clean in isolation (`qsa_decode_attn.cu` was verified that way, `NVCC_EXIT=0`), and a
+`--parallel 5` run died the same way. The serial build with the retry loop
+(`D:\Strata\builds\build-merge-0226-retry.bat`) completed.
+
+## 8. Not verified
 
 - No engine run on real weights.
 - No app-level release gates (host typecheck/tests/build, NSIS bundle, Electron/WebView2).
-- The 54 pre-existing `py-tests` collection errors are unmeasured beyond "collection".
+- The remaining `py-tests` collection errors are pre-existing (see section 5) and are being
+  repaired separately.
 - `releaseQualified=false`.
 
-## 8. Next actions
+## 9. Next actions
 
 1. Resolve the 78 conflicts (per-file 3-way, `git merge-file` with the base blob from
    `781d7d55`), then re-run `python tools/settings_register.py --check`, which must report 0
