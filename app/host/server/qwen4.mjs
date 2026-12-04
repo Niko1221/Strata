@@ -98,6 +98,9 @@ export const qwen4LoopReadyFor = (config, table = QWEN4_LOOP_READY) => qwen4Loop
 /** The sidecar and the picture reader are supported for the build this run config names. */
 export const qwen4MtpReadyFor = (config, table = QWEN4_STRATA_READY) => qwen4MtpReady(qwen4BuildOfConfig(config), table, config?.backend);
 export const qwen4VisionReadyFor = (config, table = QWEN4_STRATA_READY) => qwen4VisionReady(qwen4BuildOfConfig(config), table, config?.backend);
+/** The engine of this run config takes a bare `--vision` and reads pictures with the config's "vision" section (strata-vision with the mmproj), as for Flash-Next: the GGUF builds
+ *  (qwen4_family.gguf_engine_args, the `strata` program's `--vision` is a switch) and a .strata tier on a Mac (metal_engine_args). Only the standalone strata-q4-lite takes `--vision FILE`. */
+export const qwen4VisionInSection = config => isQwen4(config) && (isQwen4GgufBuild(qwen4BuildOfConfig(config)) || String(config?.backend ?? '').toLowerCase() === 'metal');
 export const QWEN4_LOOP_COMING_LABEL = 'Loop (2 steps) - coming soon';
 export const QWEN4_LOOP_COMING_NOTE = 'Coming soon: Loop (2 steps) needs engine support that is not in this release yet. It stays off for now.';
 /** The Loop choice of a saved run config as the menu says it: on when the key names a file, else off. */
