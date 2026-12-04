@@ -56661,7 +56661,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 409,
+     "line": 415,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56687,6 +56687,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_DENSE_TN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_moe.cu",
+     "line": 1172,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_moe.cu",
+     "line": 1172,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "q4lite",
+   "note": "strata-q4-lite: force the tokens per tile of the dense tensor-core GEMM (16 / 32 / 64); default by blocks available (measurement switch).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_FUSED",
    "backends": [
     "cuda-hip"
@@ -56694,7 +56728,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 45,
+     "line": 52,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56727,13 +56761,13 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 155,
+     "line": 162,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 155,
+     "line": 162,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56766,7 +56800,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 123,
+     "line": 130,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -56794,7 +56828,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 175,
+     "line": 182,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -56822,7 +56856,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 176,
+     "line": 183,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -56850,13 +56884,13 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 301,
+     "line": 307,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 332,
+     "line": 338,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56922,7 +56956,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 323,
+     "line": 329,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56988,7 +57022,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 121,
+     "line": 128,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -57016,7 +57050,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 122,
+     "line": 129,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -57044,13 +57078,13 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_moe.cu",
-     "line": 1215,
+     "line": 1217,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/q4lite/q4_moe.cu",
-     "line": 1215,
+     "line": 1217,
      "backend": "cuda-hip",
      "fn": "getenv"
     }

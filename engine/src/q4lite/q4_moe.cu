@@ -1169,6 +1169,8 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     for (int cand : {64, 32}) {
         if (rb * ((N + cand - 1) / cand) >= 160) { tn = cand; break; }
     }
+    static const int force_tn = std::getenv("STRATA_Q4_DENSE_TN") ? std::atoi(std::getenv("STRATA_Q4_DENSE_TN")) : 0;
+    if (force_tn == 16 || force_tn == 32 || force_tn == 64) tn = force_tn;
     const int tt = (N + tn - 1) / tn;
     int nz = 1;
     while (rb * tt * nz < 256 && nz < 8 && nsb % (nz * 2) == 0 && nsb / (nz * 2) >= 4) nz *= 2;
