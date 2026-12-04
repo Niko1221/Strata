@@ -211,6 +211,15 @@ bool attn_global_init(const AttnShape& s, int max_pos, std::string& err) {
 #else
     setenv("STRATA_ROPE_TABLE", "1", 1);
 #endif
+    // the decode attention variant with the lower latency at this geometry (attn_chunk_kernel_pre75 + merge v2, qsa_decode_attn.cu): 83 -> 55 us per layer at 4K on an A6000,
+    // same results (tests); a user setting of STRATA_ATTN_DAILY (0 / 1) wins.  Read once at the first attention call.
+    if (std::getenv("STRATA_ATTN_DAILY") == nullptr) {
+#if defined(_WIN32)
+        _putenv_s("STRATA_ATTN_DAILY", "1");
+#else
+        setenv("STRATA_ATTN_DAILY", "1", 1);
+#endif
+    }
     if (g_cos) attn_global_release();
     const int pairs = s.n_rot / 2;
     std::vector<float> hc((size_t) max_pos * pairs), hs((size_t) max_pos * pairs);
@@ -347,7 +356,10 @@ bool attn_decode_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
         K::qsa_decode_attn_batch(sc.q, pools_of(st), sc.sel_ids, d.steps, sc.cap, q, sc.attn_scratch, sc.attn, 1, stream);
         K::native_qsa_gate_apply(sc.attn, q_proj, out, s.nh, s.hd, stream);
     } catch (const std::exception& e) {
-        err = std::string("attn_decode_dev: ") + e.what();
+        char dbg[512];
+        std::snprintf(dbg, sizeof dbg, " [q=%p qg=%p out=%p pos=%p stream=%p nh=%d nkv=%d hd=%d ixd=%d rot=%d scaling.type=%d base=%g]", (const void*) q_proj, (const void*) w.q_g,
+                      (const void*) sc.q, (const void*) d.pos, (void*) stream, s.nh, s.nkv, s.hd, s.ixd, s.n_rot, (int) K::rope_scaling().type, K::rope_scaling().freq_base);
+        err = std::string("attn_decode_dev: ") + e.what() + dbg;
         return false;
     }
     return launch_ok(err, "attn_decode_dev");

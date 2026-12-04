@@ -1202,6 +1202,14 @@ bool grouped_tc_available(int device) {
 bool grouped_tc_code_ok(int code) { return code == 1 || (code >= 3 && code <= 8); }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- dense GEMM on the tensor cores (q4_prefill.hpp)
+namespace {
+__global__ void k_swiglu_mul(const float* __restrict__ g, const float* __restrict__ u, float* __restrict__ out, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = q4_swiglu(g[i], u[i], 0.0f, 0);
+}
+}  // namespace
+void swiglu_mul(const float* g, const float* u, float* out, size_t n, cudaStream_t s) { k_swiglu_mul<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(g, u, out, n); }
+
 int g_dense_tc_min_n = 0;
 int g_dense_tc_mode = 0;
 
@@ -1289,6 +1297,11 @@ __global__ void __launch_bounds__(128) k_s8_rows_tok(const int8_t* __restrict__ 
 
 bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
     if (!W || (K & 255) || N < 1 || rows < 1) return false;
+    {
+        int dv = 0;
+        cudaGetDevice(&dv);
+        if (!grouped_tc_available(dv)) return false;   // Pascal and older: no tensor cores, the scalar GEMV stays
+    }
     if (rows <= 8 && code == 8 && qp && ep) {
         const unsigned blocks = static_cast<unsigned>((N + 3) / 4);
         switch (rows) {
@@ -1317,6 +1330,8 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     for (int cand : {64, 32}) {
         if (rb * ((N + cand - 1) / cand) >= 160) { tn = cand; break; }
     }
+    static const int force_tn = std::getenv("STRATA_Q4_DENSE_TN") ? std::atoi(std::getenv("STRATA_Q4_DENSE_TN")) : 0;
+    if (force_tn == 16 || force_tn == 32 || force_tn == 64) tn = force_tn;
     const int tt = (N + tn - 1) / tn;
     int nz = 1;
     while (rb * tt * nz < 256 && nz < 8 && nsb % (nz * 2) == 0 && nsb / (nz * 2) >= 4) nz *= 2;

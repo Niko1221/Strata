@@ -313,6 +313,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         while (done < T0) {
             const int n = std::min(cfg.chunk, T0 - done);
             const bool last = done + n >= T0;
+            if (!last) E.hint_next(q.ids.data() + done + n, std::min(cfg.chunk, T0 - done - n));   // the engine gathers the next chunk's PLE rows while the GPU runs this one
             if (!E.forward(q.ids.data() + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) {
                 proto("ERR forward: %s", err.c_str());
                 return 1;
