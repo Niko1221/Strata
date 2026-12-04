@@ -1,4 +1,4 @@
-# strata-q4-lite: the Qwen4-35B-A3B (.strata v1.1, Compact / Balanced / Ultra) CUDA engine.  Standalone like src/ling32:
+# strata-q4-lite: the Qwen4-35B-A3B (.strata v1.1, Compact / Balanced / Ultra) CUDA / SYCL engine.  Standalone like src/ling32:
 #
 #   cmake -S engine/src/q4lite -B build-q4lite -DQ4LITE_CUDA_ARCH="86" [-G Ninja]
 #   cmake --build build-q4lite -j
@@ -79,7 +79,12 @@ add_library(q4lite_gpu STATIC
   # Qwen4
   q4_model.cu q4_glue.cu q4_moe.cu q4_engine.cu)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/q4_mixers_fn.cu")
-  target_sources(q4lite_gpu PRIVATE q4_mixers_fn.cu)
+  # the token mixers: Flash-Next kernels at the q4_lite geometry + q4_gdn / q4_attn (q4_mixer_sources.cmake)
+  include(${CMAKE_CURRENT_SOURCE_DIR}/q4_mixer_sources.cmake)
+  target_sources(q4lite_gpu PRIVATE q4_mixers_fn.cu ${Q4_MIXER_KERNELS})
+  target_compile_definitions(q4lite_gpu PUBLIC ${Q4_MIXER_DEFS})
+  set_source_files_properties(${Q4_MIXER_FASTMATH} PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+  target_include_directories(q4lite_gpu PRIVATE ${engine_root}/third_party/ggml)
 else()
   target_sources(q4lite_gpu PRIVATE q4_mixers_stub.cpp)
 endif()
