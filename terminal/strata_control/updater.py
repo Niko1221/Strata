@@ -1594,10 +1594,10 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
         with _patched_environ(env):
             os.environ.pop("STRATA_API_KEY", None)
             profiles.create(name, str(config_path))
-            started = None
             try:
+                # The isolated owner also stops its server if the updater exits before it can finish cleanup.
                 started = runtime.start(name, wait=min(ctx.test_timeout, 600), shutdown_timeout=20,
-                                        on_status=_test_progress(ctx, component))
+                                        die_with_pid=os.getpid(), on_status=_test_progress(ctx, component))
                 if started.get("ok") and started.get("state") == "ready" and started.get("generation_ready") is not True:
                     # a server that loads its model on the first request is "ready" without having generated anything:
                     # force the load and the one-token probe, because that is what the new engine has to be able to do
@@ -1605,11 +1605,7 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
                     started = {**started, **runtime.verify(name, timeout=min(ctx.test_timeout, 600), load=True)}
                 if not started.get("ok") or started.get("state") != "ready" or started.get("generation_ready") is not True:
                     _keep_log(sandbox, component, ctx)
-                    _keep_records(sandbox, component, ctx)
                     raise _test_start_failure(component, started, ctx, _log_tail(sandbox, component))
-                _keep_log(sandbox, component, ctx)
-                return {"mode": "full", "model": cfg.get("model_name") or source.stem, "state": started["state"],
-                        "generation_ready": True, "detail": "started, answered a one-token probe, stopped"}
             except TestStartFailed:
                 _keep_log(sandbox, component, ctx)
                 _keep_records(sandbox, component, ctx)
@@ -1620,9 +1616,20 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
                 raise TestStartFailed(component.version, f"{type(exc).__name__}: {exc}") from None
             finally:
                 try:
-                    runtime.stop(name, timeout=60)
-                except Exception:                       # noqa: BLE001 - stopping a sandbox is best effort
-                    pass
+                    stopped = runtime.stop(name, timeout=60)
+                    stop_error = (None if stopped.get("ok") and stopped.get("state") == "stopped"
+                                  else stopped.get("error") or stopped.get("state") or "no stop confirmation")
+                except Exception as exc:               # noqa: BLE001 - keep the original error if the probe already failed
+                    stop_error = f"{type(exc).__name__}: {exc}"
+            _keep_log(sandbox, component, ctx)
+            if stop_error is not None:
+                _keep_records(sandbox, component, ctx)
+                logs = updates_dir(ctx.components) / "logs" / f"test-start-{component.version}-failed"
+                raise UpdateError(f"The updater could not confirm that the test server stopped ({stop_error}). "
+                                  "Your current engine is unchanged. Run `strata update` again. "
+                                  f"If it fails again, report it with the logs in {logs}.")
+            return {"mode": "full", "model": cfg.get("model_name") or source.stem, "state": started["state"],
+                    "generation_ready": True, "detail": "started, answered a one-token probe, stopped"}
     finally:
         shutil.rmtree(longpath.long_path(sandbox), ignore_errors=True)
 
