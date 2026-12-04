@@ -325,3 +325,31 @@ top-k per verify row, where vLLM's `index_share_for_mtp_iteration` reuses the an
 (a speed/accuracy trade-off to measure, not a correctness fix).  Per-slot DFlash2 drafts on a layer split still
 need serial windows (`--batch-groups 1`), where a draft-carrying window holds 8 rows: at 16 slots every row is a
 slot's token, so nothing is left to draft with - the reason `--batch-mtp` reads the same there.
+
+## 14. Single-card 24 GB (RTX 3090) and 32 GB (V100) tuning
+
+Measured on Unsloth `UD-IQ4_XS` (19.92 GB trunk) + `Q5_1` RAM Engram (`--ple-io ram`) + `Q8_0` MTP sidecar,
+single-stream 1M context (`--max-context 1048576 --kv int8 --kv-resident 20480 --conversation-spill-mib 0`),
+CUDA 12.8. Control arms were re-run between changes on cold unique prompts.
+
+| Card (power cap) | Experts resident | Setting | c=1 decode | 21.5K prefill | Notes |
+| --- | --- | --- | ---: | ---: | --- |
+| 1x RTX 3090 24 GB (300 W) | 9,867 / 10,240 (96.4%) | `--prefill 4096` (default) | 185-190 tok/s | 3,905-3,928 tok/s | warm prose/code 200-204 tok/s |
+| 1x RTX 3090 24 GB (300 W) | 9,867 / 10,240 (96.4%) | `--prefill 8192` | 188-190 tok/s | **4,461-4,472 tok/s (+14.1%)** | clean build +12.6% (3,972 -> 4,471); 172K needle 3/3 at 4,043 tok/s prefill / 172.5 tok/s decode |
+| 1x V100-PCIE-32GB (250 W) | 10,240 / 10,240 (100%) | `--prefill 4096` (default) | 133.9 tok/s | 1,960 tok/s | 8.7 GB VRAM free |
+| 1x V100-PCIE-32GB (250 W) | 10,240 / 10,240 (100%) | `--prefill 8192` | 133.9 tok/s | **2,475 tok/s (+26.2%)** | `--spec 4` lifts decode to 137.7 tok/s (+1.9%) with prefill unchanged |
+
+**Why `--prefill 8192` pays on single-stream runs:** doubling the chunk doubles rows per expert per layer (16 -> 32),
+giving the grouped GEMM a fuller tile. Unlike the 8-16 slot multi-GPU profiles above (where `--prefill 2048` wins to
+keep concurrent writers responsive), single-stream 1M runs gain 12-14% on RTX 3090 and 26% on V100-32GB with zero
+decode penalty.
+
+**Negative results on 1x RTX 3090 (96.4% residency):**
+- **Pruned MTP draft head** (13,391 ids, 27.8 MB vs 515.3 MB): c=1 decode moved 185.2 -> 182.6 tok/s (-1.4%, inside
+  noise). Taking ~19% of per-token read bytes out changed nothing, confirming decode at ~187-190 tok/s (~76% of
+  3090 bandwidth) is per-layer kernel/launch-bound rather than draft-head bandwidth-bound.
+- **`--slots 2 --batch 2` at 1M context:** each 1M slot pins ~10.3 GB RAM and shrinks the 3090 expert cache from
+  96.4% to 74.0% (7,581 pairs), dropping c=1 to 178.7 tok/s and c=2 aggregate to 181.8 tok/s (below single-stream).
+  Multi-stream on a 24 GB card wants a smaller `--max-context` (e.g. 262,144) or smaller `--kv-resident`.
+- **`--prefill 16384`:** adds another +3.8% at 21.5K (4,634-4,651 tok/s) and +6.7% at 86K (4,665-4,700 tok/s), but
+  host RAM climbs to 71.9 GB; worthwhile only on hosts with ample RAM headroom.
