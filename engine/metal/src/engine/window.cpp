@@ -21,6 +21,7 @@
 #include "stream.h"
 #include "geo.h"
 #include "msl_libs.h"
+#include "loop_vhead.h"
 #include "../../../src/image/vae/safetensors_lite.hpp"   // --loop-adapter (loop.inc)
 #include <fstream>
 #include "../../tests/coop_probe.h"

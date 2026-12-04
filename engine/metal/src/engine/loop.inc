@@ -17,7 +17,7 @@ constexpr int kLoopMaxPasses = 8;           // the checkpoint's pass_delta / rem
 constexpr int kLoopDefCoreStart = 16;       // the CUDA loader's defaults (loop_adapter.hpp LoopAdapter)
 constexpr int kLoopDefCoreEnd = 32;
 constexpr int kLoopDefCodaLayers = 8;
-constexpr int kLoopDefTMax = 3;             // clamps the per-pass slot index (max_slot = t_max - 2), as the CUDA loader
+constexpr int kLoopDefTMax = 0;             // t_max absent or null: no per-pass slot clamp (the vLLM plugin's rule); t_max >= 2 clamps at t_max - 2
 constexpr float kLoopDefAlpha = 32.0f;      // LoRA alpha (scale alpha / rank)
 constexpr int kLoopMaxRank = 128;           // the largest rank the scratch rows hold (entry / mixer rank)
 
@@ -211,6 +211,14 @@ bool Window::loop_open(std::string& err) {
         const float scale = L.alpha > 0.0f ? L.alpha / (float) rank : 1.0f;
         for (int64_t o = 0; o < sb[0]; ++o)
             for (int r = 0; r < rank; ++r) B[(size_t) o * rank + r] *= gate[(size_t) r] * scale;
+        // GDN value heads: HF's grouped order into the GGUF's tiled one (loop_vhead.h): the rows of qkv's V block, of z, a
+        // and b, and the input columns of out
+        if (t == kGdnQkv || t == kGdnZ || t == kGdnA || t == kGdnB || t == kGdnOut) {
+            const int64_t dv = t == kGdnA || t == kGdnB ? 1 : G_ZV / G_HV;
+            const bool ok = t == kGdnOut ? loop_vhead_tile(A, sa[0], sa[1], false, 0, G_HK, G_HV, dv)
+                                         : loop_vhead_tile(B, sb[0], sb[1], true, t == kGdnQkv ? G_CONV - G_ZV : 0, G_HK, G_HV, dv);
+            if (!ok) { err = "loop adapter: " + pfx + " does not match the model's GDN value heads"; return false; }
+        }
         LoopA::Lora x;
         x.a = put(A); x.b = put(B);
         x.in = (uint32_t) sa[1]; x.out = (uint32_t) sb[0]; x.rank = (uint32_t) rank;
