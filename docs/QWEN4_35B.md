@@ -114,6 +114,10 @@ cache: the engine flipped the file tier to unbuffered (`the file tier reads unbu
 decode fell from 9.3 to 3.5 tok/s. 4 GiB measured as no change (18.7 against 18.1). The option is for a
 PC whose RAM holds the experts beside the file cache.
 
+`STRATA_ROUTE_PRIOR` does not reach this model: the biased top-10 in `core/verify.cpp` runs only when the
+model has 512 experts and routes 10, and Qwen4-35B-A3B has 256 and routes 8. Setting it to 1.5 measured no
+change (39.6 tok/s against 40.3), which matches the guard.
+
 ## 5. Not yet
 
 - **MTP drafting.** The published `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` sidecar is a 41-block `qwen4exp` file whose
