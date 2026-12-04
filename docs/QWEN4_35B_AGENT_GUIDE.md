@@ -361,6 +361,13 @@ Rules that are easy to get wrong:
 - `--ple-io ram` pins ~10.7 GiB in RAM. If the engine cannot lock it, the log shows
   `resident PLE table failed` or `PLE table lock given back`; the one fallback is `"--ple-io", "mmap"` in the same
   position. Never invent another value.
+- `--spec` is the MTP draft window (it surfaces as `mtp_max` in `/metrics`). The config above keeps `4` so the
+  community bench numbers reproduce, but a controlled A/B on the reference RTX 3090 (2026-12-04, median of 3 rounds
+  per setting, engine restarted between configs) measured `--spec 4` vs `--spec 2` at **parity for solo decode**
+  (169.3 vs 170.5 tok/s — inside noise) while draft acceptance jumped from **49.8% to 73.2%**: with the wider
+  window, roughly half the drafted tokens were rejected and their compute wasted. For contention-heavy use —
+  parallel agents, long sessions — `2` is the better default: same speed, far fewer wasted drafts. If you change it,
+  say so when quoting bench numbers, since the published suite ran at `4`.
 
 ### 6.3 Starting the server
 
