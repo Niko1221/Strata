@@ -1589,7 +1589,11 @@ class Runner:
         if self.is_inkling() and s.parallel and int(s.parallel) > 1:
             args += ["--parallel", str(int(s.parallel))]     # setup plans the experts in graphics memory with room for these slots
 <<<<<<< Updated upstream
+<<<<<<< Updated upstream
         if self.is_native_strata_family() and not self.is_qwen4() and (not WINDOWS or self.intel_route_here()) and sys.platform != "darwin":      # (Windows: the families with a Windows Intel engine, intel_app.route_here)
+=======
+        if self.is_native_strata_family() and (not WINDOWS or self.is_ling32()) and sys.platform != "darwin":      # (Windows: Ling-3.2-Air only; the Inkling / Hy4 Intel engines are Linux packages)
+>>>>>>> Stashed changes
 =======
         if self.is_native_strata_family() and (not WINDOWS or self.is_ling32()) and sys.platform != "darwin":      # (Windows: Ling-3.2-Air only; the Inkling / Hy4 Intel engines are Linux packages)
 >>>>>>> Stashed changes

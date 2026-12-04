@@ -492,6 +492,7 @@ class Install(unittest.TestCase):
             self.assertNotIn(flag, cfg["args"])                                   # the SYCL engine ignores them: they stay out of the arguments
         self.assertEqual(cfg["args"][cfg["args"].index("--ctx") + 1], "65536")
 <<<<<<< Updated upstream
+<<<<<<< Updated upstream
         self.assertNotIn("--vision-device", cfg["args"])                           # the engine chooses where it reads pictures (its vision= word); the plan counts the processor
         with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", True), mock.patch.object(ling32_family, "SYCL_VISION_DEVICE", "cpu"):      # the one-word fallback
             _, w2, _, _ = self.run_install(backend="sycl", gpu_name="Intel Arc Pro B70", vram_gb=32.0, vision_beside=True)
@@ -527,11 +528,16 @@ class Install(unittest.TestCase):
         self.assertEqual(ling32_family.with_pixel_cap(["--ctx", "1"], "sycl"), ["--ctx", "1"])                  # no pictures, no cap
 
 =======
+=======
+>>>>>>> Stashed changes
         self.assertEqual(cfg["args"][cfg["args"].index("--vision-device") + 1], "cpu")      # no GPU picture encoder on Intel yet
         self.assertNotIn(ling32_family.MTP_CONFIG_KEY, cfg)                       # MTP is not verified on Intel: off unless asked
         self.assertFalse(any(s.startswith("warn Intel Arc") for s in says))        # the B70 is the tested card
         self.assertTrue(any("Memory plan for this PC: tier" in s for s in says))
 
+<<<<<<< Updated upstream
+>>>>>>> Stashed changes
+=======
 >>>>>>> Stashed changes
     def test_an_intel_arc_install_with_mtp_on_asks_for_it_and_an_untested_card_gets_one_line(self):
         with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", True):
@@ -543,8 +549,12 @@ class Install(unittest.TestCase):
 
     def test_an_intel_arc_install_without_the_engine_says_so_and_still_writes_the_config(self):
 <<<<<<< Updated upstream
+<<<<<<< Updated upstream
         with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", False):
             rc, w, says, _ = self.run_install(backend="sycl", gpu_name="Intel Arc Pro B70", vram_gb=32.0)
+=======
+        rc, w, says, _ = self.run_install(backend="sycl", gpu_name="Intel Arc Pro B70", vram_gb=32.0)
+>>>>>>> Stashed changes
 =======
         rc, w, says, _ = self.run_install(backend="sycl", gpu_name="Intel Arc Pro B70", vram_gb=32.0)
 >>>>>>> Stashed changes

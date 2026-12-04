@@ -124,7 +124,11 @@ class Recipe(unittest.TestCase):
                 package_engine.build(Path(t), "sycl", "0.1.47", LINUX, Path(t) / "out")
         self.assertIn(LINUX, ec.BACKEND_MATRIX["sycl"])
 <<<<<<< Updated upstream
+<<<<<<< Updated upstream
         self.assertIn(WIN, ec.BACKEND_MATRIX["sycl"])                       # the Ling Intel engine ships (ling32_family.SYCL_ENGINE_SHIPPED): Windows joins the sycl family
+=======
+        self.assertNotIn(WIN, ec.BACKEND_MATRIX["sycl"])                    # until the Ling Intel engine ships (ling32_family.SYCL_ENGINE_SHIPPED)
+>>>>>>> Stashed changes
 =======
         self.assertNotIn(WIN, ec.BACKEND_MATRIX["sycl"])                    # until the Ling Intel engine ships (ling32_family.SYCL_ENGINE_SHIPPED)
 >>>>>>> Stashed changes
@@ -135,15 +139,21 @@ class Recipe(unittest.TestCase):
         self.assertEqual(targets.sycl_platforms(False), ("linux-x86_64",))
         self.assertEqual(targets.sycl_platforms(True), ("linux-x86_64", "windows-x86_64"))
 <<<<<<< Updated upstream
+<<<<<<< Updated upstream
         self.assertEqual(targets.sycl_platforms(), ("linux-x86_64", "windows-x86_64"))        # the switch is on in the repository
         with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", False):
             self.assertEqual(targets.sycl_platforms(), ("linux-x86_64",))                      # one word flips the Windows combination
         self.assertEqual(targets.BACKEND_MATRIX["sycl"], ("linux-x86_64", "windows-x86_64"))
 =======
+=======
+>>>>>>> Stashed changes
         self.assertEqual(targets.sycl_platforms(), ("linux-x86_64",))                         # the switch is off in the repository
         with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", True):
             self.assertEqual(targets.sycl_platforms(), ("linux-x86_64", "windows-x86_64"))      # one word flips the Windows combination
         self.assertEqual(targets.BACKEND_MATRIX["sycl"], ("linux-x86_64",))
+<<<<<<< Updated upstream
+>>>>>>> Stashed changes
+=======
 >>>>>>> Stashed changes
 
 

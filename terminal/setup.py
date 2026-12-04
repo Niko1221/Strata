@@ -2141,10 +2141,16 @@ def maxwell_note(found) -> str:
 
 LING_OLD_GPUS = "Ling-3.2-Air runs on them through its CUDA 12 package"
 <<<<<<< Updated upstream
+<<<<<<< Updated upstream
 QWEN4_OLD_GPUS = "Qwen4-35B-A3B runs on them through its CUDA 12 engine"
 
 
 def old_gpus_opt_in(found, named=(), cuda=None, other=False, ling=False, qwen4=False):
+=======
+
+
+def old_gpus_opt_in(found, named=(), cuda=None, other=False, ling=False):
+>>>>>>> Stashed changes
 =======
 
 
@@ -2161,8 +2167,11 @@ def old_gpus_opt_in(found, named=(), cuda=None, other=False, ling=False):
     if ling:
         return LING_OLD_GPUS
 <<<<<<< Updated upstream
+<<<<<<< Updated upstream
     if qwen4:                                          # Qwen4-35B-A3B: the engine-pick table (strata_control/qwen4_fit.py) lists GTX 10 / P100 and V100 on the CUDA 12 engine, no opt-in
         return QWEN4_OLD_GPUS
+=======
+>>>>>>> Stashed changes
 =======
 >>>>>>> Stashed changes
     if os.environ.get("STRATA_EXPERIMENTAL_SM60", "").strip() == "1":
@@ -2217,7 +2226,11 @@ def cuda12_min_driver(feed: bool = False) -> tuple[int, str, str]:
 
 
 <<<<<<< Updated upstream
+<<<<<<< Updated upstream
 def cuda_choice(archs, cuda=None, driver=None, ling=False, qwen4=False):
+=======
+def cuda_choice(archs, cuda=None, driver=None, ling=False):
+>>>>>>> Stashed changes
 =======
 def cuda_choice(archs, cuda=None, driver=None, ling=False):
 >>>>>>> Stashed changes
@@ -2245,6 +2258,9 @@ def cuda_choice(archs, cuda=None, driver=None, ling=False):
     if old and ling:
         return 12, (f"sm_{old[0]} is older than CUDA 13 supports (it dropped Pascal and Volta): Ling-3.2-Air runs its CUDA 12 package on it, "
                     "with plain kernels (no tensor cores), slower than on an RTX 20 series or newer")
+<<<<<<< Updated upstream
+>>>>>>> Stashed changes
+=======
 >>>>>>> Stashed changes
     if old:
         return 12, (f"sm_{old[0]} is older than CUDA 13 supports (it dropped Pascal and Volta): this model runs the "
@@ -8915,7 +8931,11 @@ def _start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open
         OLD_GPUS = OLD_GPUS or old_gpus_opt_in(found, gpu if isinstance(gpu, list) else [gpu] if gpu is not None else
                                                cfg.get("gpu") if isinstance(cfg.get("gpu"), list) else [cfg.get("gpu")],
 <<<<<<< Updated upstream
+<<<<<<< Updated upstream
                                                12 if config_toolkit(cfg) == 12 else None, ling=cfg.get("arch") == "ling32", qwen4=cfg.get("arch") == qwen4_family.ARCH)
+=======
+                                               12 if config_toolkit(cfg) == 12 else None, ling=cfg.get("arch") == "ling32")
+>>>>>>> Stashed changes
 =======
                                                12 if config_toolkit(cfg) == 12 else None, ling=cfg.get("arch") == "ling32")
 >>>>>>> Stashed changes
@@ -11014,6 +11034,44 @@ def ling32_intel_setup(a, cards: list[dict]) -> int:
     return install_ling32_air(a, a.family, main_gpu, False, [], None, sel if len(sel) > 1 else [], a.port or 8080, ram_gb(), None)
 
 
+def ling32_intel_cards(platform: str | None = None) -> list[dict]:
+    """The Intel Arc cards (discrete, with their own memory) of this PC for the Ling engine: Linux from the kernel's device list (intel_app.arc_cards), Windows from the display adapters'
+    registry entries (vendor 8086, "Arc" in the name, 4 GB of memory or more: an integrated Arc Graphics shares the system memory and is left out). Never raises: a failed probe lists nothing."""
+    from strata_control import intel_app
+    platform = platform or sys.platform
+    try:
+        if platform.startswith("linux"):
+            return [dict(c) for c in intel_app.arc_cards()]
+        if platform.startswith("win"):
+            from strata_control import engine_component as ec
+            cards = []
+            for ad in ec.windows_display_adapters():
+                if ad.get("vendor") == "8086" and "arc" in str(ad.get("name", "")).lower() and float(ad.get("vram_gb") or 0) >= 4.0:
+                    cards.append({"vendor": "intel", "name": str(ad["name"]), "vram_gb": float(ad["vram_gb"]), "usable": True, "index": len(cards)})
+            return cards
+    except Exception:                                          # noqa: BLE001 - a probe that fails lists nothing
+        pass
+    return []
+
+
+def ling32_intel_setup(a, cards: list[dict]) -> int:
+    """Ling-3.2-Air on an Intel Arc card (the SYCL engine strata-ling32, Level Zero): the same steps as the NVIDIA and AMD installs (install_ling32_air), the memory plan from the card's
+    video memory and the PC's RAM (strata_control/ling32_fit.py: a discrete card gets the pool rules), `backend` "sycl". The engine package exists only once ling32_family.SYCL_ENGINE_SHIPPED
+    is on (install_ling32_air says so when it is not)."""
+    say(f"Strata: Ling-3.2-Air on an Intel Arc card ({'the SYCL engine' if ling32_family.sycl_available() else 'no engine yet'})")
+    step(1, "checking this computer")
+    if not cards:
+        fail("no Intel Arc card Strata can use was found in this computer", "an Arc card with its own memory (A-series or B-series, 8 GB or more is best) and its graphics driver")
+    sel = _select_sycl_cards(a, cards)
+    main_gpu = {**sel[-1], "count": len(cards)}
+    ok("Intel Arc: " + ", ".join(f"{c['name']} ({float(c['vram_gb']):.0f} GB)" for c in sel))
+    a.backend = "sycl"
+    data, _elsewhere = data_folder_for(a)
+    if getattr(a, "models_dir", None) is None:
+        a.models_dir = str(data / "models")
+    return install_ling32_air(a, a.family, main_gpu, False, [], None, sel if len(sel) > 1 else [], a.port or 8080, ram_gb(), None)
+
+
 def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     """Steps 2-7 for inclusionAI Ling-3.2-Air (LING32_FAMILIES): the one build, the context, the memory tier the PC gets (strata_control/ling32_fit.py: shown with its warnings, any
     tier can be chosen with --tier), the engine program strata-ling32 (its own component, fetched through the signed feed like a model shape's), the model file (pinned size and
@@ -11038,9 +11096,13 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
             warn(words)
         if vision_device == "auto":
 <<<<<<< Updated upstream
+<<<<<<< Updated upstream
             if ling32_family.SYCL_VISION_DEVICE == "cpu":
                 vision_device = "cpu"                         # written into the config: the engine reads pictures on the processor whatever it could do
             plan_vision_device = "cpu"                        # the plan counts the picture reader on the processor (the Intel GPU encoder is not advertised yet); the config keeps the engine's own choice (auto): `vision=gpu` then lifts the cap and uses the GPU
+=======
+            vision_device = "cpu"                             # the Intel engine reads pictures on the processor (no GPU encoder yet)
+>>>>>>> Stashed changes
 =======
             vision_device = "cpu"                             # the Intel engine reads pictures on the processor (no GPU encoder yet)
 >>>>>>> Stashed changes
@@ -11100,7 +11162,11 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         if not ling32_have(a, pv):
             left += (ling32_family.FILES[ling32_family.VISION_FILE][0] - (pv.with_name(pv.name + ".part").stat().st_size if pv.with_name(pv.name + ".part").is_file() else 0)) / 1e9
 <<<<<<< Updated upstream
+<<<<<<< Updated upstream
     args_fit, adv = ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision, plan_vision_device, mtp=mtp_plan, backend=backend, card_gib=(gpu or {}).get("vram_gb"))
+=======
+    args_fit, adv = ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision, vision_device, mtp=mtp_plan, backend=backend)
+>>>>>>> Stashed changes
 =======
     args_fit, adv = ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision, vision_device, mtp=mtp_plan, backend=backend)
 >>>>>>> Stashed changes
@@ -11144,7 +11210,11 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
             cap = ling32_fit.probe_cap(engine_program)
             if cap:
 <<<<<<< Updated upstream
+<<<<<<< Updated upstream
                 args_fit, adv = ling32_engine_args(a, None, ram_gib, True, ctx, vision, plan_vision_device, gpu_cap_gib=cap, mtp=mtp_plan, backend=backend)
+=======
+                args_fit, adv = ling32_engine_args(a, None, ram_gib, True, ctx, vision, vision_device, gpu_cap_gib=cap, mtp=mtp_plan, backend=backend)
+>>>>>>> Stashed changes
 =======
                 args_fit, adv = ling32_engine_args(a, None, ram_gib, True, ctx, vision, vision_device, gpu_cap_gib=cap, mtp=mtp_plan, backend=backend)
 >>>>>>> Stashed changes
@@ -13837,8 +13907,11 @@ def main() -> int:
         if a.backend == "sycl" or (intel and not any(gpu_problem(g) is None for g in gpus()) and not any(amd_problem(g) is None for g in amd_gpus())):
             return ling32_intel_setup(a, intel)
 <<<<<<< Updated upstream
+<<<<<<< Updated upstream
     if a.family in QWEN4_FAMILIES and a.backend == "sycl":
         fail("Qwen4-35B-A3B is not offered on Intel Arc cards in this release", "choose another model, or use a PC with an NVIDIA or AMD card (or a Mac)")
+=======
+>>>>>>> Stashed changes
 =======
 >>>>>>> Stashed changes
     if a.backend == "sycl":                            # Intel Arc: the app / Terminal's installer mode prepares the files and writes the config; a checkout builds from source
@@ -13995,6 +14068,7 @@ def main() -> int:
     # older NVIDIA GPUs (Pascal / Volta): the experimental CUDA 12 engine, when chosen (docs/OLDER_GPUS.md)
     is_ling = a.family in LING32_FAMILIES
 <<<<<<< Updated upstream
+<<<<<<< Updated upstream
     is_qwen4 = a.family in QWEN4_FAMILIES
     OLD_GPUS = OLD_GPUS or old_gpus_opt_in(found, named_gpus(a.gpu, a.gpus), a.cuda,
                                            other=bool(amd_ok) or a.backend == "hip", ling=is_ling, qwen4=is_qwen4)
@@ -14006,10 +14080,16 @@ def main() -> int:
              "and the speed depends mostly on how much of the model fits the card's memory")
 =======
     OLD_GPUS = OLD_GPUS or old_gpus_opt_in(found, named_gpus(a.gpu, a.gpus), a.cuda,
+=======
+    OLD_GPUS = OLD_GPUS or old_gpus_opt_in(found, named_gpus(a.gpu, a.gpus), a.cuda,
+>>>>>>> Stashed changes
                                            other=bool(amd_ok) or a.backend == "hip", ling=is_ling)
     if OLD_GPUS == LING_OLD_GPUS and a.backend != "hip":
         warn("older NVIDIA GPUs (Pascal / Volta) can run Ling-3.2-Air through its CUDA 12 package, with plain kernels (no tensor cores): slower than an RTX 20 series or newer, "
              "and the speed depends mostly on how much of the model fits the card's memory")
+<<<<<<< Updated upstream
+>>>>>>> Stashed changes
+=======
 >>>>>>> Stashed changes
     elif OLD_GPUS and a.backend != "hip":
         warn(f"older NVIDIA GPUs (Pascal / Volta) can be used ({OLD_GPUS}): experimental, through a second engine "
@@ -14117,7 +14197,11 @@ def main() -> int:
         ok(f"GPU: {gpu['name']}, " + (f"unified memory ({gpu['vram_gb']:.0f} GB usable by the GPU)" if gpu.get("uma") else f"{gpu['vram_gb']:.1f} GB VRAM")
            + f", compute capability {cc(gpu)}, driver {gpu['driver']}")
 <<<<<<< Updated upstream
+<<<<<<< Updated upstream
         cuda_tk, why = cuda_choice(gpu["archs"], a.cuda, driver_major(gpu), ling=a.family in LING32_FAMILIES, qwen4=a.family in QWEN4_FAMILIES)   # one engine per model: its oldest card decides
+=======
+        cuda_tk, why = cuda_choice(gpu["archs"], a.cuda, driver_major(gpu), ling=a.family in LING32_FAMILIES)   # one engine per model: its oldest card decides
+>>>>>>> Stashed changes
 =======
         cuda_tk, why = cuda_choice(gpu["archs"], a.cuda, driver_major(gpu), ling=a.family in LING32_FAMILIES)   # one engine per model: its oldest card decides
 >>>>>>> Stashed changes

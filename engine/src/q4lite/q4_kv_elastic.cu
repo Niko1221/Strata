@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <unordered_set>
 
 namespace strata::q4lite {
 
@@ -23,6 +24,7 @@ struct KvElastic::Impl {
     };
     std::vector<std::unique_ptr<P>> pools;
     uint64_t gran = 0;
+    std::unordered_set<unsigned long long> drv;   // handles that came from the driver (not from the expert tier): freed, not given back
 };
 
 KvElastic::KvElastic() : p_(new Impl) {}
@@ -76,7 +78,23 @@ bool KvElastic::ensure(int64_t cells, std::string& err) {
     if (total_delta == 0) return true;
     std::vector<unsigned long long> h;
     h.reserve(static_cast<size_t>(total_delta));
-    if (src_) {
+    bool from_driver = false;
+    if (src_ && drv_floor_ > 0) {   // driver first: free card memory beyond the floor
+        size_t fb = 0, tb = 0;
+        cudaMemGetInfo(&fb, &tb);
+        if (static_cast<uint64_t>(fb) > drv_floor_ + static_cast<uint64_t>(total_delta) * I.gran) {
+            for (int64_t i = 0; i < total_delta; ++i) {
+                const unsigned long long c = core::vmm_chunk_new();
+                if (!c) break;
+                h.push_back(c);
+            }
+            if (static_cast<int64_t>(h.size()) == total_delta) { from_driver = true; for (auto x : h) I.drv.insert(x); }
+            else { for (auto x : h) core::vmm_chunk_free(x); h.clear(); }
+        }
+    }
+    if (from_driver) {
+        // nothing to take from the experts
+    } else if (src_) {
         if (!src_->take(total_delta, h)) { err = "the KV cannot grow to " + std::to_string(cells) + " cells: no expert chunk left to give (the card is too small for this context)"; return false; }
     } else {
         for (int64_t i = 0; i < total_delta; ++i) {
@@ -114,8 +132,12 @@ void KvElastic::shrink_to_initial() {
         }
         q->mapped = std::min(q->mapped, q->init_chunks);
     }
-    if (src_) src_->give(back);
-    else for (auto h : back) core::vmm_chunk_free(h);
+    std::vector<unsigned long long> to_tier;
+    for (auto h : back) {
+        if (!src_ || I.drv.erase(h)) core::vmm_chunk_free(h);   // from the driver: freed; from the tier: given back
+        else to_tier.push_back(h);
+    }
+    if (src_ && !to_tier.empty()) src_->give(to_tier);
 }
 
 std::string KvElastic::report() const {
