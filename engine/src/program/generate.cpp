@@ -16907,6 +16907,7 @@ int main(int argc, char** argv) {
             int64_t reply0 = 0;            ///< the index in `ids` where its penalty window starts (the last prompt token; 0 with STRATA_PENALTY_PROMPT=1)
             int pen_n = 0;                 ///< its request's penalty window (penalty_last_n) when it has a repeat / frequency / presence penalty, else 0
             bool cached = false;           ///< idle, and its sessions still hold `ids`
+            bool pad_ready = false;         ///< idle slot's sampler has been reset to plain greedy, with no bias
             bool cvec = true;              ///< the control vector setting `ids` were read with
             bool img = false;              ///< the conversation has pictures (never reused from the slot)
             // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's
@@ -16991,6 +16992,16 @@ int main(int argc, char** argv) {
         struct CoReq { int slot = -1; std::vector<int64_t> ids; };
         std::vector<CoReq> co_pending, co_set;
         auto batch_on = [&] { for (const BSlot& b : bs) if (b.active) return true; return false; };
+        // Fixed graph padding is opt-in and only applies to self-committing, one-row-per-slot windows.
+        const int fixed_graph_min = [] {
+            const char* v = std::getenv("STRATA_BATCH_FIXED_GRAPH");
+            if (!v || !*v) return 0;
+            char* end = nullptr;
+            const long n = std::strtol(v, &end, 10);
+            return end != v && *end == '\0' && n > 0 ? (int) std::min<long>(n, std::numeric_limits<int>::max()) : 0;
+        }();
+        const char* self_commit_env = std::getenv("STRATA_BATCH_SELF_COMMIT");
+        const bool fixed_graph = fixed_graph_min > 0 && self_commit_env && *self_commit_env && *self_commit_env != '0';
         auto try_next_line = [&](std::string& out) -> bool {
             std::lock_guard<std::mutex> lk(in_mu);
             if (in_lines.empty()) return false;
@@ -17244,6 +17255,16 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking slot %d\n", b);
             }
         };
+        // Only call while no pipeline work is in flight: clearing a previous bias may synchronize the device.
+        auto prepare_pad = [&](int b) -> bool {
+            strata::kernels::SamplerParams greedy{};
+            greedy.temperature = 0.0f;
+            ver.set_slot_sampling(b, greedy);
+            if (!ver.set_slot_logit_bias(b, {}, err)) return false;
+            bs[(size_t) b].pen_n = 0;
+            bs[(size_t) b].pad_ready = true;
+            return true;
+        };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
         auto batch_step = [&]() -> bool {
@@ -17335,6 +17356,41 @@ int main(int argc, char** argv) {
             }
             if (batch_mtp && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
             if (S == 0) return true;
+            bool fixed = fixed_graph && !batch_mtp && !in_prompt_read && A >= fixed_graph_min &&
+                         bs.size() <= (size_t) strata::kernels::kVerifyMaxT;
+            if (fixed) {
+                for (size_t b = 0; b < bs.size(); ++b) {
+                    const BSlot& sl = bs[b];
+                    if (!sl.active && sl.partial) {
+                        fixed = false;
+                        break;
+                    }
+                }
+            }
+            // An idle cache is deliberately evicted just as on admission; park is best-effort there too.
+            if (fixed) {
+                for (size_t b = 0; b < bs.size(); ++b) if (!bs[b].active) {
+                    if (bs[b].cached) { park_slot((int) b); bs[b].cached = false; }
+                    if (!bs[b].pad_ready && !prepare_pad((int) b)) return false;
+                }
+                S = (int) bs.size();
+                for (int b = 0; b < S; ++b) {
+                    rows[b] = b;
+                    tok[b] = bs[(size_t) b].active ? bs[(size_t) b].x : 0;
+                    pos[b] = bs[(size_t) b].active ? bs[(size_t) b].p : 0;
+                }
+                for (int a = 0; a < A; ++a) first[a] = active[a];
+            }
+            // The verifier's commit updates the host PLE hash for every row. Keep the idle slots' hash unchanged.
+            std::vector<std::array<int32_t, 2>> idle_prev;
+            if (fixed) {
+                idle_prev.resize(bslot_ss.size() * bs.size());
+                for (size_t k = 0; k < bslot_ss.size(); ++k)
+                    for (size_t b = 0; b < bs.size(); ++b) if (!bs[b].active) {
+                        const auto& p = bslot_ss[k][b]->ple_prev;
+                        idle_prev[k * bs.size() + b] = {p[0], p[1]};
+                    }
+            }
             const bool was_busy = strata::core::progress().busy.load();
             strata::core::progress().busy.store(true);
             drive.d.layers = 0;
@@ -17412,6 +17468,12 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 return false;
             }
+            if (fixed) for (size_t k = 0; k < bslot_ss.size(); ++k)
+                for (size_t b = 0; b < bs.size(); ++b) if (!bs[b].active) {
+                    auto& p = bslot_ss[k][b]->ple_prev;
+                    p[0] = idle_prev[k * bs.size() + b][0];
+                    p[1] = idle_prev[k * bs.size() + b][1];
+                }
             const Clock::time_point w2 = Clock::now();
             auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
             bt_run += msd(w0, w1);
@@ -17728,6 +17790,7 @@ int main(int argc, char** argv) {
             int64_t since = 0;              ///< tick it started waiting (fairness)
             int S = 0;                      ///< slots in its window: up to its last active one (idle ones cost rows)
             int active = 0;                  ///< live slots at launch; S can also include idle padding rows
+            bool fixed = false;             ///< padded fixed-layout window
             Clock::time_point started;       ///< the group window's first stage launch
             // STRATA_PIPED_MTP (pmtp): S counts ROWS - each of the group's slots' token, then that slot's proposals - at
             // hand-off rows [hbase, hbase + S).  forced: prompt rows only (STRATA_SLOT_READ_AHEAD), committed by every
@@ -18168,6 +18231,14 @@ int main(int argc, char** argv) {
         // one turn: serve every running stage, hand finished groups on, start what can start
         auto pump = [&](bool may_start) -> bool {
             ++pipe_tick;
+            // Bias cleanup can synchronize, so never do it while the pipeline or a concurrent prompt is running.
+            if (fixed_graph && !batch_mtp && !pipe_inflight() && !in_prompt_read && !conc_serving) {
+                for (size_t b = 0; b < bs.size(); ++b) {
+                    const BSlot& sl = bs[b];
+                    if (!sl.active && !sl.cached && !sl.partial && !sl.pad_ready)
+                        if (!prepare_pad((int) b)) return false;
+                }
+            }
             const strata::program::PipeProbe::PumpScope p4_scope(p4);
             if (p4.timing()) {
                 int nb = 0, nf = 0;
@@ -18315,6 +18386,7 @@ int main(int argc, char** argv) {
                     if (ahead_b < 0) rr = pick + 1;
                     PGroup& G = pg[(size_t) pick];
                     G.S = 0;
+                    G.fixed = false;
                     if (pmtp) {   // the group's slots: each its token, then its own proposals - as many as could be emitted
                         G.hbase = pmtp_group_cap * pick;
                         G.S = 0;
@@ -18391,6 +18463,15 @@ int main(int argc, char** argv) {
                             G.S = t + 1;
                             ++G.active;
                         }
+                        if (fixed_graph && !batch_mtp && G.active >= fixed_graph_min) {
+                            bool safe = true;
+                            for (int t = 0; t < GS; ++t) {
+                                const int b = pick * GS + t;
+                                const BSlot& sl = bs[(size_t) b];
+                                if (!sl.active && (sl.cached || sl.partial || !sl.pad_ready)) safe = false;
+                            }
+                            if (safe) { G.S = GS; G.fixed = true; }
+                        }
                         for (int t = 0; t < G.S; ++t) {
                             BSlot& sl = bs[(size_t) (pick * GS + t)];
                             G.tok[t] = sl.active ? sl.x : 0;
@@ -18426,10 +18507,26 @@ int main(int argc, char** argv) {
                     }
                 }
                 const auto p4_l0 = p4.now();
+                std::array<std::array<int32_t, 2>, strata::kernels::kVerifyMaxT> idle_prev{};
+                if (G.fixed) for (int t = 0; t < G.S; ++t) {
+                    const int b = pick * GS + t;
+                    if (!bs[(size_t) b].active) {
+                        const auto& p = bslot_ss[(size_t) k][(size_t) b]->ple_prev;
+                        idle_prev[(size_t) t] = {p[0], p[1]};
+                    }
+                }
                 if (!(pmtp ? stage_verifier(k).batch_launch_rows(G.rows, G.S, G.hbase, G.tok, G.pos, err)
                            : stage_verifier(k).batch_launch(pick * GS, G.S, G.tok, G.pos, err))) {
                     std::printf("ERR %s\n", err.c_str());
                     return false;
+                }
+                if (G.fixed) for (int t = 0; t < G.S; ++t) {
+                    const int b = pick * GS + t;
+                    if (!bs[(size_t) b].active) {
+                        auto& p = bslot_ss[(size_t) k][(size_t) b]->ple_prev;
+                        p[0] = idle_prev[(size_t) t][0];
+                        p[1] = idle_prev[(size_t) t][1];
+                    }
                 }
                 if (pmtp && G.forced) {   // STRATA_SLOT_READ_AHEAD: prompt rows, all kept - this stage's commit follows its window
                     std::fill(pm_all_kept.begin(), pm_all_kept.end(), 0);
@@ -19564,6 +19661,7 @@ int main(int argc, char** argv) {
                         slot_mtp[(size_t) b]->set_prompt_len(n);
                     }
                     const strata::kernels::SamplerParams rd_sp = request_sampling();
+                    bs[(size_t) b].pad_ready = false;
                     ver.set_slot_sampling(b, rd_sp);   // the request's own sampling, row by row
                     if (!ver.set_slot_logit_bias(b, req_bias, err)) {   // and its own logit bias
                         std::printf("ERR %s\n", err.c_str());
@@ -23732,6 +23830,7 @@ int main(int argc, char** argv) {
                 }
                 const auto tc1 = Clock::now();
                 if (cont) {
+                    bs[(size_t) admit_slot].pad_ready = false;
                     ver.set_slot_sampling(admit_slot, req_sp);   // the request's own sampling, row by row
                     if (!ver.set_slot_logit_bias(admit_slot, req_bias, err)) {   // and its own logit bias
                         std::printf("ERR %s\n", err.c_str());

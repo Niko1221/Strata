@@ -2483,6 +2483,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BATCH_FIXED_GRAPH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 16997,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Minimum active slots for guarded fixed-layout batch graphs; requires STRATA_BATCH_SELF_COMMIT. Idle slot safety checks can fall back to the normal layout.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BATCH_GDN_GROUPS",
    "backends": [
     "cuda-hip",
