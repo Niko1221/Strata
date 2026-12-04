@@ -851,7 +851,13 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     if (stream_) {
         // the model does not fit: the dense weights are read into memory below, the experts stream from the SSD
         st_ = std::make_unique<ExpertStream>();
-        if (!st_->open(f_, err)) return false;
+        // open()'s no-argument overload is built for Qwen3.8-Flash-Next's 48 expert blocks.  Another shape's trunk can
+        // have fewer, and its own MTP block may sit inside the file (q4_lite: 40 trunk blocks of 41, and blk.40 is the
+        // drafter's, not a trunk layer's): pass the compiled geometry's prefixes, as the hy4-flash window does.  For
+        // Flash-Next (G_NL 48) this is the same list open() builds.
+        std::vector<std::string> prefix((size_t) G_NL);
+        for (int l = 0; l < G_NL; ++l) prefix[(size_t) l] = "blk." + std::to_string(l) + ".";
+        if (!st_->open(f_, prefix, err)) return false;
     } else {
         // a Gyro file holds the PLE table (54 GB of the 92) in the same GGUF: the host code reads it with direct I/O,
         // no kernel touches it, so it is neither wrapped nor read ahead (it would take its 54 GB of file pages and
