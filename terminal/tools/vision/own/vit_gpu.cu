@@ -656,7 +656,7 @@ struct VitGpuImpl {
     bool fa = false;
     long long fa_units = 1LL << 29;
     double fa_longest_ms = 0.0;
-    int fa_min_blocks = 0;      // CUDA: a launch takes the larger of the fa_units cap and four waves of the card, since the cap alone left most SMs idle on large pictures
+    int fa_wave = 0;      // CUDA: the blocks the card runs at once.  A launch takes whole waves, the larger of the fa_units cap and four waves: the cap alone left most SMs idle on large pictures
 
     // C = alpha * op(A) * op(B), batched, column-major as the BLAS wants it
     bool bgemm(bool ta, bool tb, int m, int n, int k, const void* A, cudaDataType_t at, int lda, long long sa, const void* B, cudaDataType_t bt, int ldb,
@@ -992,7 +992,7 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
         (void) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
         (void) cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, cuda_attn::kernel_for(g.head_dim), cuda_attn::kThreads, 0);
         (void) cudaGetLastError();
-        m.fa_min_blocks = 4 * sms * per_sm;
+        m.fa_wave = std::max(1, sms * per_sm);
     }
 #endif
     // the patch embedding: the two temporal taps summed, kept in float32 (a small matrix)
@@ -1146,11 +1146,10 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
         } else
 #else
         if (m.fa) {
-            const long long Q = cuda_attn::kQueries;
-            long long qf = std::max(Q, m.fa_units / ((long long) N * H) / Q * Q);
-            qf = std::max<long long>(qf, (m.fa_min_blocks + H - 1) / H * Q);
-            for (int q0 = 0; q0 < N; q0 += (int) qf)
-                cuda_attn::launch(m.d_q16, m.d_k16, m.d_v16, m.d_ctx, N, q0, (int) std::min<long long>(qf, N - q0), D, HD);
+            const long long blocks = (long long) cuda_attn::tiles(N) * H;
+            const long long per = std::max<long long>(m.fa_units / ((long long) cuda_attn::kQueries * N), 4LL * m.fa_wave) / m.fa_wave * m.fa_wave;
+            for (long long b0 = 0; b0 < blocks; b0 += per)
+                cuda_attn::launch(m.d_q16, m.d_k16, m.d_v16, m.d_ctx, N, (int) b0, (int) std::min(per, blocks - b0), D, HD);
             if (!sync_err("the fused attention")) return false;
         } else
 #endif
