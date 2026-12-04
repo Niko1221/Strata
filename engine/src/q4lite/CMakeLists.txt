@@ -105,6 +105,9 @@ add_library(q4lite_gpu STATIC
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/q4_mixers_fn.cu")
   # the token mixers: Flash-Next kernels at the q4_lite geometry + q4_gdn / q4_attn (q4_mixer_sources.cmake)
   include(${CMAKE_CURRENT_SOURCE_DIR}/q4_mixer_sources.cmake)
+  if(Q4LITE_HIP)
+    set_source_files_properties(${Q4_MIXER_KERNELS} PROPERTIES LANGUAGE HIP)   # the same files, compiled as HIP through the hip_compat shim
+  endif()
   target_sources(q4lite_gpu PRIVATE q4_mixers_fn.cu ${Q4_MIXER_KERNELS})
   target_compile_definitions(q4lite_gpu PUBLIC ${Q4_MIXER_DEFS})
   set_source_files_properties(${Q4_MIXER_FASTMATH} PROPERTIES COMPILE_OPTIONS "--use_fast_math")
