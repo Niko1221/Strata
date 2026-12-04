@@ -23,7 +23,9 @@ inline constexpr ModelGeometry kCompiledGeometry = [] {
     g.n_expert_used = 8;
     g.n_ff = 512;
     g.n_ff_shexp = 512;
-    g.n_mtp_layers = 1;         // Qwen4-35B-A3B's in-file draft block (blk.40); not used as a drafter
+    // Qwen4-35B-A3B ships its single MTP layer inside the model file as blk.40 (nextn_predict_layers=1).
+    // The trunk is 40 layers; the MTP block is loaded separately.
+    g.n_mtp_layers = 1;
     return g;
 }();
 

@@ -147,12 +147,18 @@ int main() {
               "a 40-block file with no draft block is refused by the compiled shape" + r.guard);
     }
     {
-        // The pooling list covers every block, including the MTP one.
+        // The pooling list may cover the trunk only, or every block including the MTP one: upstream's reader
+        // accepts either, because the tail entry is not a trunk layer's and is not checked against it.
         auto kv = qwen4_35b_keys();
         kv = with(kv, "qwen4exp.attention.compress_ratios",
                   fixture::u32s("qwen4exp.attention.compress_ratios", std::vector<uint64_t>(40, 0)));
         const Result r = run(d.path, kv);
-        check(has(r.read_err, "one entry for each of the 41 blocks"), "a compress_ratios list of 40 is refused" + r.read_err);
+        check(r.read_err.empty(), "a compress_ratios list of exactly the trunk's 40 entries is accepted" + r.read_err);
+        // a list that is neither the trunk count nor the full block count is still refused, naming both
+        kv = with(kv, "qwen4exp.attention.compress_ratios",
+                  fixture::u32s("qwen4exp.attention.compress_ratios", std::vector<uint64_t>(39, 0)));
+        const Result r2 = run(d.path, kv);
+        check(has(r2.read_err, "one entry for each of the 40"), "a compress_ratios list of 39 is refused" + r2.read_err);
     }
     {
         // The entry at the draft block's row is its own, not a trunk layer's: it is skipped either way.  Here the
