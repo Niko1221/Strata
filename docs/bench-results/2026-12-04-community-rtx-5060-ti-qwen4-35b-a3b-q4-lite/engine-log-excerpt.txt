@@ -1,0 +1,16 @@
+# Qwen4-35B-A3B 16 GB: selected engine log lines (sanitized; paths are the local install)
+# Lines come from several starts of the same configuration family; the 1M line is the final
+# HC_Q8=1 / reserve=1400 / prefill=auto run.
+
+[strata] 2026-12-04 13:23:04 engine started: /data/components/shapes/q4_lite/engine/0.1.73-linux-x86_64-cuda-cuda13/strata --serve --pack /data/packs/qwen4-35b-a3b --native /models/llm/qwen4-35b-a3b/UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf --ple-gguf /models/llm/qwen4-35b-a3b/UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf --max-context 1048576 --kv q4_0 --kv-grow --vram-reserve-mib 1400 --expert-cache auto --prefill auto --spec 3 --expert-profile /data/packs/qwen4-35b-a3b/expert-profile.bin --mtp /data/packs/qwen4-35b-a3b-mtp-bf16-plus1 --mtp-draft-vocab /data/packs/qwen4-35b-a3b-mtp-bf16-plus1/draft_vocab.bin --expert-profile-save /data/packs/qwen4-35b-a3b/expert-profile-learned.bin --expert-profile-save-every 10 --conversation-cache-mib 11776
+strata serve: window warm-up: ms per width 1:36 2:22 3:23 4:22 5:22 12:42, total 763 ms
+strata: STRATA_HC_Q8=1: 0.34 GiB of Q8_0 hyper-connection projections for the verify read
+strata mtp: draft layer loaded (native Q8_0/Q8_0), 1023 MiB of VRAM (experts 816, dense 66), files read in 0.63 s (1395 MiB/s)
+strata generate: expert cache 5211 slots, 7.65 GiB of VRAM; policy is
+strata generate: pre-filled 5211 of 5211 slots from the profile in 0.6 s (13385 MB/s); slot 0 verified
+strata serve: window warm-up: ms per width 1:21 2:22 3:21 4:22 5:22 12:42, total 765 ms
+
+strata serve: prompt 1014918 tokens = 103168 reused + 911750 read in 542661 ms (1680.1 tok/s), 40 generated in 477 ms (83.9 tok/s), drafts accepted 26 of 31, 6 checkpoints
+strata serve: prompt 119039 tokens = 0 reused + 119039 read in 39158 ms (3040.0 tok/s), 40 generated in 399 ms (100.3 tok/s), drafts accepted 24 of 33, 6 checkpoints
+strata serve: prompt 5910 tokens = 0 reused + 5910 read in 2013 ms (2935.9 tok/s), 40 generated in 298 ms (134.3 tok/s), drafts accepted 25 of 31, 1 checkpoints
+strata serve: prompt 32049 tokens = 0 reused + 32049 read in 9867 ms (3248.1 tok/s), 24 generated in 225 ms (106.6 tok/s), drafts accepted 10 of 26, 2 checkpoints

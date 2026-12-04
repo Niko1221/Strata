@@ -1,0 +1,69 @@
+{
+ "engine": "Strata 0.1.73 (q4_lite shape, local Qwen4 port on 781d7d55; equivalent to #7774/#7807)",
+ "build": "SHAPE=q4_lite VARIANT=cuda13 ARCHS=120 BUILD_VISION=0, CUDA 13",
+ "gpu": "NVIDIA GeForce RTX 5060 Ti 16,311 MiB, driver 595.99.02, PCIe gen4 x8, 180 W",
+ "cpu": "AMD Ryzen 7 5800X (8C/16T)",
+ "ram_gib": 60.7,
+ "os": "Linux 7.0.0-38-generic (Ubuntu)",
+ "model": {
+  "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+  "quant": "UD-Q3_K_XL",
+  "shard1_sha256": "3ecae346a732f093669d01389afa4f2c3a2cf5cc0642a4fc58e4cc2733050967",
+  "shard2_sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+ },
+ "pack": {
+  "path": "/data/packs/qwen4-35b-a3b",
+  "size_gib": 2.2,
+  "index_rows": 901,
+  "trunk_layers": 40,
+  "mtp_layer_excluded": "blk.40"
+ },
+ "mtp": {
+  "source": "Qwen/Qwen4-35B-A3B BF16 mtp.*, revision 849378c8db0d4537b7c6731738147378729d8920",
+  "route": "#7779 BF16 tensors/layout (local direct packer with the same rt files)",
+  "runtime": "/data/packs/qwen4-35b-a3b-mtp-bf16-plus1",
+  "disk_mib": 883,
+  "vram_mib": 1023,
+  "experts_mib": 816,
+  "dense_mib": 66,
+  "draft_vocab_tokens": 106299,
+  "norms": "checkpoint Gemma +1 applied by mtp_rt.py; pre_fc_norm_hidden pooled"
+ },
+ "args": [
+  "--pack",
+  "/data/packs/qwen4-35b-a3b",
+  "--native",
+  "/models/llm/qwen4-35b-a3b/UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
+  "--ple-gguf",
+  "/models/llm/qwen4-35b-a3b/UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf",
+  "--max-context",
+  "1048576",
+  "--kv",
+  "q4_0",
+  "--kv-grow",
+  "--vram-reserve-mib",
+  "1400",
+  "--expert-cache",
+  "auto",
+  "--prefill",
+  "auto",
+  "--spec",
+  "3",
+  "--expert-profile",
+  "/data/packs/qwen4-35b-a3b/expert-profile.bin",
+  "--mtp",
+  "/data/packs/qwen4-35b-a3b-mtp-bf16-plus1",
+  "--mtp-draft-vocab",
+  "/data/packs/qwen4-35b-a3b-mtp-bf16-plus1/draft_vocab.bin",
+  "--expert-profile-save",
+  "/data/packs/qwen4-35b-a3b/expert-profile-learned.bin",
+  "--expert-profile-save-every",
+  "10"
+ ],
+ "env": {
+  "STRATA_HC_Q8": "1"
+ },
+ "tokenizer": "/data/packs/qwen4-35b-a3b/tokenizer",
+ "expert_profile": "uniform (synthetic) 40x256; --expert-profile-save enabled for real traffic",
+ "note": "api_key and server port removed; paths are the local install"
+}

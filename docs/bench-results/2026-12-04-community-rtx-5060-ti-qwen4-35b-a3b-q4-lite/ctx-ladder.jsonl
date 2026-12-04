@@ -1,0 +1,6 @@
+{"decode_tps": 106.9, "drafts": "24/32", "kv": "q4_0", "mtp": true, "prefill_tps": 2918.7, "prompt_tokens": 5910}
+{"decode_tps": [106.6, 126.3], "drafts": "10-12/22-26", "kv": "q4_0", "mtp": true, "note": "community suite, 24 new tokens", "prefill_tps": 3248.1, "prompt_tokens": 32049}
+{"decode_tps": 126.6, "drafts": "26/30", "kv": "q4_0", "mtp": true, "prefill_tps": 3030.1, "prompt_tokens": 119039}
+{"decode_tps": 83.9, "drafts": "26/31", "kv": "q4_0", "mtp": true, "prefill_tps": 1680.1, "prompt_tokens": 1014918, "reused_tokens": 103168}
+{"decode_tps": [53.4, 70.9], "drafts": "12/14 lookup", "kv": "q4_0", "mtp": false, "prefill_tps": [1531, 1771], "prompt_tokens": 1014918}
+{"decode_tps": 51.1, "drafts": "lookup", "kv": "int8", "mtp": false, "note": "int8 ceiling", "prefill_tps": 1773, "prompt_tokens": 785418}
