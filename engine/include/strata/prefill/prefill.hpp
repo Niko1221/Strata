@@ -26,7 +26,9 @@
 
 namespace strata::core { class PeerExperts; }
 namespace strata::kernels::cpu { class ExpertPool; }
+#ifdef STRATA_WITH_LOOP
 namespace strata::kernels { struct LoopVisit; }
+#endif
 
 namespace strata::prefill {
 
@@ -290,6 +292,7 @@ public:
         stage_lb_ = layer_begin; stage_le_ = layer_end; next_ = next;
     }
 
+#ifdef STRATA_WITH_LOOP
     /// CYCLIC LAYER SPLIT (a looped adapter with a stage boundary inside its recurrent core): `paths[s]` is stage s's
     /// prompt path (0 = the first) and `stage_begin[s]` its first layer.  A prompt's chunks then run the itinerary of
     /// kernels::build_loop_itinerary: each stage reads its visits of a chunk in order, on a thread of its own, once the
@@ -304,6 +307,7 @@ public:
     /// `in_thinking` at `pos0`). No-op when `--loop-adapter` is not loaded.
     void set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking);
 
+#endif
     /// LAYER SPLIT: `helper` is another stage's prompt path (another GPU).  A prompt of one chunk runs the stages one
     /// after the other, so while this stage reads it the helper's GPU idles: it then streams a share of this stage's
     /// non-resident experts over its own PCIe link into its own (lent) prompt buffers, computes their rows, and sends
@@ -415,6 +419,7 @@ private:
     std::future<bool> next_run_;
     int hand_buf_ = 0;
 
+#ifdef STRATA_WITH_LOOP
     struct Cyc;                                       ///< set_cyclic: the itinerary and a run's progress (every stage's)
     std::shared_ptr<Cyc> cyc_;
     int cyc_stage_ = 0;
@@ -430,6 +435,7 @@ private:
     bool loop_cd_in_thinking_ = false;                ///< thinking-span state at pos0 of this run/chunk
     bool run_cyclic(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
 
+#endif
     bool carve(std::size_t T, void* alloc);   // the device buffers of a chunk (prefill.cpp's Alloc)
     void release();                          // the destructor's cleanup (also `reset`'s)
     struct Impl;

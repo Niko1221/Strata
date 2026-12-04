@@ -35,7 +35,17 @@ bool dalloc(T** p, size_t n, const char* what, std::string& err) {
 struct MoeScratch {
     gpu::GroupWork gw;
     int* ctr = nullptr;
+    bool tc = false;          // tensor-core grouped kernels for batches of >= tc_min_n tokens
+    int tc_min_n = 64, tc_mode = 0;
+    unsigned tc_mask = 0;     // the expert codes of the model
 };
+// the codes of the loaded experts: the tensor-core kernels have codes 1 and 3..8 (code 2, or no experts loaded yet: the scalar grouped kernels)
+bool tc_codes_ok(const GpuModel& m, MoeScratch& ms) {
+    unsigned mask = 0;
+    for (int code = 0; code < 16; ++code) if (m.has_code[code]) mask |= 1u << code;
+    ms.tc_mask = mask;
+    return mask != 0 && (mask & ~((1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8))) == 0;
+}
 void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, int N, const int* d_idx, const float* d_xr, float* d_gu, float* d_act, float* d_ye, cudaStream_t s) {
     const Q4Cfg& c = m.cfg;
     const int lb = il * c.n_exp;
@@ -43,6 +53,11 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
     static const bool use_fused = std::getenv("STRATA_Q4_FUSED") != nullptr;   // the three-kernel chain is faster at N = 1 (KEXP: 33-43 us vs 52-58 us)
     if (use_fused && N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
         gpu::moe_experts_fused(m.d_sec4, m.d_experts, lb, d_idx, c.top_k, c.D, c.I_moe, d_xr, 0.0f, false, d_gu, d_ye, ms.ctr, m.d_slab_ptrs, s);
+    } else if (ms.tc && N >= ms.tc_min_n && ms.gw.perm && tc_codes_ok(m, ms)) {
+        gpu::grouped_tc_route(ms.gw, d_idx, P, s);
+        gpu::grouped_tc_gu(ms.gw, m.d_sec4, m.d_experts, lb, m.d_slab_ptrs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, ms.tc_mode, ms.tc_mask, s);
+        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, m.d_slab_ptrs);
+        gpu::grouped_tc_dn(ms.gw, m.d_sec4, m.d_experts, lb, m.d_slab_ptrs, P, c.top_k, c.D, c.I_moe, d_act, d_ye, ms.tc_mode, ms.tc_mask, s);
     } else if (grouped_min_n > 0 && N >= grouped_min_n && ms.gw.perm) {
         gpu::grouped_route(ms.gw, d_idx, P, s);
         gpu::grouped_gu(ms.gw, m.d_sec4, m.d_experts, lb, m.d_slab_ptrs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, s);
@@ -101,6 +116,12 @@ struct Q4Engine::Impl {
     std::vector<cudaGraphExec_t> gexec;   // decode graphs: one per segment between two eager points
     std::vector<float> ple_host;
     std::vector<uint32_t> ple_rows;
+    // the PLE rows of the NEXT prefill chunk, gathered on the host while the GPU runs this one (hint_next): valid for exactly these ids and this context
+    std::vector<int32_t> hint, pre_ids;
+    std::vector<float> pre_host;
+    std::vector<uint32_t> pre_rows;
+    int32_t pre_ctx[2] = {0, 0};
+    bool pre_valid = false;
     int V = 0;
 };
 
@@ -112,8 +133,41 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     m_ = &model;
     opt = o;
     if (opt.logits_rows <= 0) opt.logits_rows = opt.max_tokens;
+    auto env_int = [](const char* name, int dflt) { const char* e = std::getenv(name); return e && e[0] ? std::atoi(e) : dflt; };
+#if defined(STRATA_USE_HIP)
+    constexpr int kTcDefault = 0;   // the HIP tensor-core paths are Ling's (gemv_sk g_tc_min_n), not these kernels
+#else
+    constexpr int kTcDefault = 1;   // CUDA sm_70+: tensor-core prefill is the default (STRATA_Q4_TC_MIN_N=0 / STRATA_Q4_MOE_TC=0 turn it off)
+#endif
+    if (opt.tc_min_n < 0) opt.tc_min_n = kTcDefault ? env_int("STRATA_Q4_TC_MIN_N", 32) : 0;
+    if (opt.tc_mode < 0) opt.tc_mode = env_int("STRATA_Q4_TC_MODE", 0);
+#if defined(STRATA_USE_HIP)
+    if (opt.moe_tc < 0) opt.moe_tc = env_int("STRATA_Q4_MOE_TC", 1);   // HIP: the WMMA grouped experts are on by default (gfx11 / gfx12, golden unchanged); STRATA_Q4_MOE_TC=0 turns them off
+#else
+    if (opt.moe_tc < 0) opt.moe_tc = env_int("STRATA_Q4_MOE_TC", kTcDefault);
+#endif
+    gpu::g_dense_tc_min_n = opt.tc_min_n;   // process-wide switch of the dense projections (q4_model.hpp gemv_dense): batches with N >= tc_min_n go to the tensor-core GEMM
+    gpu::g_dense_tc_mode = opt.tc_mode;
     const Q4Cfg& c = model.cfg;
     if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;
+#if defined(STRATA_USE_HIP)
+    {   // AMD wave32 WMMA (gfx11 / gfx12): the trunk projections of prompt batches go through Ling's WMMA GEMM (exact integer weights, group-scaled hi/lo activations, tc mode 2), as the Ling engine's defaults do;
+        // other AMD targets (RDNA2) keep the dp4a / float GEMV.  STRATA_Q4_TC_MIN_N=0 turns it off, n > 0 sets the batch size from which it is used.
+        cudaDeviceProp dp{};
+        if (cudaGetDeviceProperties(&dp, opt.device) == cudaSuccess && (std::strncmp(dp.gcnArchName, "gfx11", 5) == 0 || std::strncmp(dp.gcnArchName, "gfx12", 5) == 0)) {
+            const char* e = std::getenv("STRATA_Q4_TC_MIN_N");
+            ling32::gpu::g_tc_min_n = e ? std::atoi(e) : 16;
+            ling32::gpu::g_tc_mode = 2;
+            if (std::strncmp(dp.gcnArchName, "gfx12", 5) == 0) {
+                if (ling32::gpu::g_w2_nt == 0) ling32::gpu::g_w2_nt = 4;
+                if (ling32::gpu::g_w2_etn == 0) ling32::gpu::g_w2_etn = 2;
+                if (ling32::gpu::g_w2_pack < 0) ling32::gpu::g_w2_pack = 1;
+            } else {
+                ling32::gpu::g_w2_pack = 0;
+            }
+        }
+    }
+#endif
     Impl& I = *p_;
     I.V = c.V;
     I.ple = ple;
@@ -141,7 +195,12 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     bool has_ple = false;
     for (const Layer& l : model.layers) has_ple = has_ple || l.ple.present;
     I.has_ple = has_ple;
+#if defined(STRATA_USE_HIP)
+    // HIP graphs cost more than they save on RDNA (R9700, Compact: 46 tok/s with, 68 without): off unless STRATA_Q4_GRAPH=1
+    I.graphs = std::getenv("STRATA_Q4_GRAPH") != nullptr && std::getenv("STRATA_Q4_GRAPH")[0] == '1';
+#else
     I.graphs = std::getenv("STRATA_Q4_GRAPH") == nullptr || std::getenv("STRATA_Q4_GRAPH")[0] != '0';
+#endif
     if (has_ple) {
         const size_t pe = static_cast<size_t>(c.ple_dim);
         ok = dalloc(&I.ple_emb, M * pe, "ple_emb", err) && dalloc(&I.ple_embr, M * pe, "ple_embr", err) && dalloc(&I.ple_key, M * HD, "ple_key", err) && dalloc(&I.ple_kn, M * HD, "ple_kn", err) && dalloc(&I.ple_qn, M * HD, "ple_qn", err) &&
@@ -151,6 +210,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         if (!ok) return false;
         I.ple_host.resize(M * pe);
         I.ple_rows.resize(M * c.ngram_heads * (c.ngram - 1));
+        I.pre_rows.resize(I.ple_rows.size());
         I.hash.init(c.ngram, c.ngram_heads, c.ngram_vocab_base, c.V, c.ngram_seed, 0, c.eos_id);
     }
     if (!dalloc(&I.d_argmax, static_cast<size_t>(opt.logits_rows), "argmax", err) || !dalloc(&I.d_keep, 8, "keep", err) || !dalloc(&I.d_p0, 8, "p0", err)) return false;
@@ -160,6 +220,11 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     if (!dalloc(&I.rctr, 8, "router ctr", err)) return false;
     cudaMemset(I.rctr, 0, 8 * sizeof(unsigned int));
     if (!gpu::grouped_alloc(I.moe.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed"; return false; }
+    if (opt.moe_tc_min_tokens < 0) opt.moe_tc_min_tokens = env_int("STRATA_Q4_MOE_TC_MIN_N", 64);
+    if (opt.moe_tc_mode < 0) opt.moe_tc_mode = env_int("STRATA_Q4_MOE_TC_MODE", 0);
+    I.moe.tc_min_n = opt.moe_tc_min_tokens;
+    I.moe.tc_mode = opt.moe_tc_mode;
+    I.moe.tc = opt.moe_tc > 0 && gpu::grouped_tc_available(opt.device);   // the expert codes are read per call (the experts may be loaded after init)
     I.mix = make_mixers();
     if (!I.mix || !I.mix->init(model, opt, err)) {
         if (err.empty()) err = "the token mixers failed to initialise";
@@ -186,6 +251,7 @@ void Q4Engine::destroy() {
     I.graph_ready = false;
     if (I.mix) { I.mix->destroy(); I.mix.reset(); }
     gpu::grouped_free(I.moe.gw);
+    gpu::dense_release();
     if (I.moe.ctr) { cudaFree(I.moe.ctr); I.moe.ctr = nullptr; }
     if (I.rctr) { cudaFree(I.rctr); I.rctr = nullptr; }
     float** fp[] = {&I.h, &I.hn, &I.u, &I.x, &I.y, &I.t, &I.raw, &I.xr, &I.rlog, &I.rw, &I.sh_a, &I.sh_y, &I.sg, &I.gu, &I.act, &I.ye, &I.ple_emb, &I.ple_key, &I.ple_kn, &I.ple_qn, &I.ple_val,
@@ -210,9 +276,17 @@ void Q4Engine::reset() {
     pos_ = 0;
     I.ids_hist.clear();
     I.ple_ctx[0] = I.ple_ctx[1] = m_ ? m_->cfg.eos_id : 248044;
+    I.pre_valid = false;
+    I.hint.clear();
     if (I.ple_hist) cudaMemsetAsync(I.ple_hist, 0, sizeof(float) * m_->cfg.hcD() * (m_->cfg.ple_conv_k - 1) * m_->cfg.ngram, I.s);
     if (I.mix) I.mix->reset();
     cudaStreamSynchronize(I.s);
+}
+
+void Q4Engine::hint_next(const int* ids, int n) {
+    if (!p_) return;
+    if (ids && n > 0) p_->hint.assign(ids, ids + n);
+    else p_->hint.clear();
 }
 
 std::string Q4Engine::profile_report(bool reset) {
@@ -241,6 +315,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     const Q4Cfg& c = m_->cfg;
     if (N < 1 || N > opt.max_tokens) { err = "forward: N must be 1.." + std::to_string(opt.max_tokens); return false; }
     if (pos_ + N > opt.max_ctx) { err = "forward: context full (" + std::to_string(opt.max_ctx) + ")"; return false; }
+    if (opt.kv_elastic && !I.mix->ensure_ctx(pos_ + N, err)) return false;   // Q4-ELASTIC: map the KV chunks this call needs (the expert tier gives them up)
     if (n_logits > N || n_logits > opt.logits_rows) { err = "forward: n_logits too large"; return false; }
     const auto t0 = std::chrono::steady_clock::now();
     const int D = c.D, HD = c.hcD();
@@ -305,7 +380,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const bool two = !opt.profile && I.s2 && !std::getenv("STRATA_Q4_ONE_STREAM");
         cudaStream_t s2 = two ? I.s2 : st;
         if (two) { cudaEventRecord(I.ev_fork, st); cudaStreamWaitEvent(s2, I.ev_fork, 0); }
-        L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
+        const bool sh_tc = N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2) &&
+                           gpu::dense_gemm(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2);
+        if (sh_tc) gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);   // prefill batches: two tensor-core GEMMs + the SwiGLU
+        else L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
         L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
         gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
         const bool fused_router = !std::getenv("STRATA_Q4_NOFUSE") && gpu::router_fused_ok(c.n_exp, D, c.top_k, N);
@@ -333,8 +411,13 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     };
     // PLE: host hash + SSD gather + upload (eager), then kernels
     auto e_ple_gather = [&](bool& ok) {
-        I.hash.rows(ids, N, I.ple_ctx, I.ple_rows.data());
-        if (!I.ple->gather_batch(I.ple_rows.data(), static_cast<size_t>(N), I.ple_host.data(), err)) { err = "PLE gather: " + err; ok = false; return; }
+        if (I.pre_valid && static_cast<int>(I.pre_ids.size()) == N && std::equal(I.pre_ids.begin(), I.pre_ids.end(), ids) && I.pre_ctx[0] == I.ple_ctx[0] && I.pre_ctx[1] == I.ple_ctx[1]) {
+            I.ple_host.swap(I.pre_host);   // gathered during the previous chunk
+        } else {
+            I.hash.rows(ids, N, I.ple_ctx, I.ple_rows.data());
+            if (!I.ple->gather_batch(I.ple_rows.data(), static_cast<size_t>(N), I.ple_host.data(), err)) { err = "PLE gather: " + err; ok = false; return; }
+        }
+        I.pre_valid = false;
         if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host.data(), static_cast<size_t>(N) * c.ple_dim * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) { ok = false; return; }
     };
     auto f_ple = [&](int il, cudaStream_t st) {
@@ -562,6 +645,21 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         capture(il, "h_out", I.h, HD);
     }
     f_final(s);
+    if (I.ple && I.has_ple && !I.hint.empty() && !opt.profile) {
+        // the whole chunk is queued: gather the PLE rows of the next chunk (host hash + table reads) while the GPU works
+        const int n2 = static_cast<int>(I.hint.size());
+        if (n2 <= opt.max_tokens) {
+            int32_t ctx[2] = {N >= 2 ? ids[N - 2] : I.ple_ctx[1], ids[N - 1]};
+            I.pre_host.resize(I.ple_host.size());
+            I.hash.rows(I.hint.data(), n2, ctx, I.pre_rows.data());
+            std::string gerr;
+            I.pre_valid = I.ple->gather_batch(I.pre_rows.data(), static_cast<size_t>(n2), I.pre_host.data(), gerr);
+            I.pre_ids = I.hint;
+            I.pre_ctx[0] = ctx[0];
+            I.pre_ctx[1] = ctx[1];
+        }
+        I.hint.clear();
+    }
     capture(c.n_layers, "mixer_out", I.x, D);
     sec("hc_final");
     if (n_logits > 0 && logits) {

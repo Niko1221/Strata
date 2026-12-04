@@ -10,7 +10,7 @@
 //   --info                              print the file's tiers / codes and exit
 //   --mtp MTP.strata [--spec K] [--mtp-vocab N (draft head over the first N token ids, default 65536, 0 = all)] [--spec-eager]         speculative decoding (K drafts per round, 1..3, default 2) for --ids ... --gen N (greedy: the ids are the plain greedy ones)
 //   --prompts FILE --gen N [--mtp ...]  one comma-separated id list per line: plain greedy, then (with --mtp) speculative, compared, with tok/s and the acceptance per step
-// Options: --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
+// Options: --kv fp16|int8|fp8|k8v4|q4_0 (fp16) --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
 #include "strata/ling32/ling32_json.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
@@ -18,6 +18,9 @@
 #include "q4_serve.hpp"
 #include "q4_tier.hpp"
 #include "q4_mtp.hpp"
+#include "q4_elastic.hpp"
+#include "strata/core/vmm.hpp"
+#include "q4_kv_elastic.hpp"
 #include "strata/kernels/ngram.hpp"
 
 #ifdef _WIN32
@@ -47,7 +50,13 @@ using namespace strata::q4lite;
 namespace {
 struct Opts {
     std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts;
-    bool mtp_screen = false; int mtp_vocab = 65536, gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, spec = 2;
+    bool mtp_screen = false;
+    int mtp_vocab = 65536;
+#if defined(STRATA_USE_HIP)
+    int gen = 0, max_tokens = 1024, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;   // HIP: 1024-token prompt chunks (R9700 Compact: 4K prefill 4.7 s at 256, 3.6 s at 1024)
+#else
+    int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;
+#endif
     bool spec_eager = false, info = false, version = false, capture = false, nan_check = true, profile = false;
     // --serve (q4_serve.hpp) and the flags of features that are not built yet (accepted, ignored, noted on stderr)
     bool serve = false;
@@ -59,6 +68,10 @@ struct Opts {
     uint64_t vram_reserve_mb = 640;     // --vram-reserve MB
     int embed_host = -1;                // --embed-host on|off|auto
     std::string expert_order = "strp";  // --expert-order strp|id
+    // Q4-ELASTIC (q4_elastic.hpp): experts in a virtual range (the card holds a prefix, the rest is pinned RAM) and KV pools that grow from the coldest experts' chunks
+    int elastic = -1;                   // --elastic on|kv|off|auto (default auto: on when the driver has virtual memory; kv: only the KV pools are elastic, chunks from the driver)
+    int vram_cap_mib = 0;               // --vram-cap-mib N: tests: an emulated card of N MiB (a ballast holds the rest)
+    int kv_init_cells = 8192;           // --kv-init-cells N: KV cells mapped at start with --elastic
 };
 
 // flags the app / Control pass that this build does not use yet: value = how many arguments follow (Q4-APP's table ENGINE_FILE_FLAGS and the generic server flags)
@@ -103,6 +116,9 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--vram-reserve") o.vram_reserve_mb = static_cast<uint64_t>(std::atoll(next()));
         else if (a == "--embed-host") { const std::string v = next(); o.embed_host = v == "on" ? 1 : v == "off" ? 0 : -1; }
         else if (a == "--expert-order") o.expert_order = next();
+        else if (a == "--elastic") { const std::string v = next(); o.elastic = (v == "on" || v == "1") ? 1 : (v == "kv" ? 2 : (v == "off" || v == "0") ? 0 : -1); }
+        else if (a == "--vram-cap-mib") o.vram_cap_mib = std::atoi(next());
+        else if (a == "--kv-init-cells") o.kv_init_cells = std::atoi(next());
         else if (a == "--ids") o.ids_csv = next();
         else if (a == "--ids-file") o.ids_file = next();
         else if (a == "--gen") o.gen = std::atoi(next());
@@ -117,6 +133,11 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--max-tokens") o.max_tokens = std::atoi(next());
         else if (a == "--max-ctx") o.max_ctx = std::atoi(next());
         else if (a == "--device") o.device = std::atoi(next());
+        else if (a == "--kv") {   // fp16 | int8 | fp8 | k8v4
+            const std::string v = next();
+            if (v == "fp16") o.kv_format = 0; else if (v == "int8") o.kv_format = 1; else if (v == "fp8") o.kv_format = 2; else if (v == "k8v4") o.kv_format = 3; else if (v == "q4_0" || v == "q4") o.kv_format = 4;
+            else { std::fprintf(stderr, "--kv must be fp16, int8, fp8, k8v4 or q4_0\n"); return false; }
+        }
         else if (a == "--top") o.top = std::atoi(next());
         else if (a == "--capture-dir") { o.capture_dir = next(); o.capture = true; }
         else if (a == "--info") o.info = true;
@@ -203,6 +224,14 @@ int main(int argc, char** argv) {
     cudaSetDevice(o.device);
     bool integrated = false;
     free0 = q4_free_device_bytes(o.device, &total0, &integrated);
+    const int el_mode = o.elastic >= 0 ? o.elastic : ((!integrated && strata::core::vmm_available()) ? 1 : 0);   // auto: the elastic tier wherever the driver can map virtual memory
+    void* ballast = nullptr;   // --vram-cap-mib: the card looks like N MiB (everything below sees the real free memory)
+    if (o.vram_cap_mib > 0 && free0 > (static_cast<uint64_t>(o.vram_cap_mib) << 20)) {
+        const uint64_t hold = free0 - (static_cast<uint64_t>(o.vram_cap_mib) << 20);
+        if (cudaMalloc(&ballast, static_cast<size_t>(hold)) != cudaSuccess) { std::fprintf(stderr, "vram cap: cannot hold %llu MiB back\n", static_cast<unsigned long long>(hold >> 20)); return 1; }
+        total0 = static_cast<uint64_t>(o.vram_cap_mib) << 20;
+        std::printf("vram cap: the card is held to %d MiB (ballast %llu MiB)\n", o.vram_cap_mib, static_cast<unsigned long long>(hold >> 20));
+    }
     lo.embed_on_host = o.embed_host == 1 || (o.embed_host < 0 && total0 < (20ull << 30));   // 12 GB cards: the 520 MB embedding table stays in pinned host memory (one row copy per token)
     if (!model.load(f, lo, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
 
@@ -215,13 +244,31 @@ int main(int argc, char** argv) {
     EngineOptions eo;
     eo.max_tokens = o.max_tokens;
     eo.max_ctx = o.max_ctx;
+    eo.kv_format = o.kv_format;
     eo.device = o.device;
     eo.capture = o.capture;
     if (o.serve) eo.logits_rows = 16;   // the serve loop asks for the last row only
     eo.profile = o.profile || std::getenv("STRATA_Q4_PROFILE") != nullptr;
+    KvElastic kv_el;
+    if (el_mode) { eo.kv_elastic = &kv_el; eo.kv_init_cells = o.kv_init_cells; }
     Q4Engine eng;
     if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
-    {
+    ElasticExperts el_experts;
+    if (el_mode == 1) {
+        const uint64_t freeb = q4_free_device_bytes(o.device);
+        ElasticOptions eopt;
+        eopt.floor_bytes = o.vram_reserve_mb * (1ull << 20);
+        if (o.vram_budget_gb >= 0.0) eopt.vram_cap_bytes = static_cast<uint64_t>(o.vram_budget_gb * 1073741824.0);
+        std::string how = "expert id order";
+        if (o.expert_order != "id" && !expert_hot_order(f, eopt.order, how)) { std::fprintf(stderr, "expert order: %s\n", how.c_str()); return 1; }
+        if (!el_experts.init(f, model, eopt, err)) { std::fprintf(stderr, "elastic experts: %s\n", err.c_str()); return 1; }
+        kv_el.set_source(&el_experts);
+        std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB (elastic)\n", model.experts_vram, model.expert_vram_bytes / 1073741824.0,
+                    model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
+        std::printf("%s\n%s\n", kv_el.report().c_str(), el_experts.report().c_str());
+        if (!std::getenv("STRATA_Q4_NO_PACK") && model.experts_host == 0 && !model.build_packed_s8(eopt.floor_bytes, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
+        std::printf("%s, packed S8 copies %.2f GiB%s\n", model.report().c_str(), model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
+    } else {
         const uint64_t freeb = q4_free_device_bytes(o.device);
         const uint64_t reserve = o.vram_reserve_mb * (1ull << 20);   // CUDA graphs, driver workspace, fragmentation (and the desktop on a display card)
         ExpertPlan plan;
@@ -302,6 +349,7 @@ int main(int argc, char** argv) {
             while (done < ids.size()) {
                 const int n = static_cast<int>(std::min<size_t>(o.max_tokens, ids.size() - done));
                 const bool last = done + n == ids.size();
+                if (!last) eng.hint_next(ids.data() + done + n, static_cast<int>(std::min<size_t>(o.max_tokens, ids.size() - done - n)));
                 if (!eng.forward(ids.data() + done, n, last ? 1 : 0, nullptr, err, last ? &cur : nullptr)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
                 done += n;
             }
@@ -382,6 +430,7 @@ int main(int argc, char** argv) {
             const int P = static_cast<int>(ids.size());
             if (co + rows > P - 1 || rows > eo.max_tokens) { std::fprintf(stderr, "job %s: bad cont_offset / rows\n", id.c_str()); return 1; }
             const auto t0 = std::chrono::steady_clock::now();
+            double fwd_ms = 0;   // engine time of the prefill chunks (without the host top-k of the logits)
             eng.reset();
             const int K = std::min(o.top, V);
             std::vector<int32_t> top_ids(static_cast<size_t>(rows) * K);
@@ -396,7 +445,9 @@ int main(int argc, char** argv) {
                 const int lo_p = std::max(a, co), hi_p = std::min(b, co + rows);
                 const int nl = hi_p > lo_p ? hi_p - lo_p : 0;
                 if (nl && hi_p != b) { std::fprintf(stderr, "job %s: internal chunking error\n", id.c_str()); return 1; }
+                if (b < P - 1) eng.hint_next(ids.data() + b, std::min(o.max_tokens, P - 1 - b));
                 if (!eng.forward(ids.data() + a, n, nl, nl ? &lg : nullptr, err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+                fwd_ms += eng.last_forward_ms;
                 for (int r = 0; r < nl; ++r) {
                     const int row = lo_p - co + r;
                     const float* l = lg.data() + static_cast<size_t>(r) * V;
@@ -422,7 +473,8 @@ int main(int argc, char** argv) {
                 g << "{\"nan\": " << (nan ? "true" : "false") << "}\n";
             }
             const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            std::printf("job %s: %d tokens, %.1f s%s\n", id.c_str(), P, s, nan ? " NAN" : "");
+            std::printf("job %s: %d tokens, %.1f s (%.0f tok/s), engine %.2f s (%.0f tok/s)%s\n", id.c_str(), P, s, P / std::max(1e-9, s), fwd_ms * 1e-3, P / std::max(1e-9, fwd_ms * 1e-3), nan ? " NAN" : "");
+            if (eo.profile) std::printf("profile (ms per forward call, %d-token chunks):\n%s", eo.max_tokens, eng.profile_report(true).c_str());
             std::fflush(stdout);
             ++n_jobs;
         }

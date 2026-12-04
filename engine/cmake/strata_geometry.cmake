@@ -33,6 +33,15 @@ elseif(NOT STRATA_GEOMETRY STREQUAL "flash_next")
   set(_strata_geo_label "${STRATA_GEOMETRY}")
 endif()
 
+# The looped-core adapter (--loop-adapter, the owner's Qwen4-35B-A3B-Loop.safetensors, community #7673) is compiled into the q4_lite shape only:
+# every other build (Flash-Next, Qwen3.6, Ling, Hy4, Inkling, SYCL ...) compiles the text it had before the adapter (STRATA_WITH_LOOP undefined).
+set(STRATA_WITH_LOOP_BUILD OFF)
+if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+  set(STRATA_WITH_LOOP_BUILD ON)
+  add_compile_definitions(STRATA_WITH_LOOP=1)
+  message(STATUS "strata: looped-core adapter compiled in (STRATA_WITH_LOOP)")
+endif()
+
 if(_strata_geo_header)
   set(_strata_geo_out "${CMAKE_BINARY_DIR}/strata_geometry")
   file(MAKE_DIRECTORY "${_strata_geo_out}/strata/core")
@@ -40,6 +49,8 @@ if(_strata_geo_header)
        "// written by cmake/strata_geometry.cmake: the shape this build is compiled for\n#pragma once\n#include \"${_strata_geo_header}\"\n")
   configure_file("${_strata_geo_out}/strata/core/geometry_selected.hpp.tmp" "${_strata_geo_out}/strata/core/geometry_selected.hpp" COPYONLY)
   include_directories(BEFORE "${_strata_geo_out}")
+  # --kv fp8 (include/strata/kernels/kv_fp8.hpp) is compiled into the non-default geometries only: the Flash-Next kernels stay the text they were
+  add_compile_definitions(STRATA_KV_FP8=1)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_strata_geo_header}")
   message(STATUS "strata: compiled geometry ${_strata_geo_label} (${_strata_geo_header})")
 else()

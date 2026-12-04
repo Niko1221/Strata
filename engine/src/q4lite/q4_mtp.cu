@@ -603,6 +603,7 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
     for (int done = 0; done < P;) {
         const int n = std::min(maxt, P - done);
         const bool last = done + n == P;
+        if (!last) eng.hint_next(prompt + done + n, std::min(maxt, P - done - n));
         if (!eng.forward(prompt + done, n, last ? 1 : 0, nullptr, err, last ? am : nullptr)) return false;
         std::vector<int> nt(n);
         for (int i = 0; i + 1 < n; ++i) nt[i] = prompt[done + i + 1];

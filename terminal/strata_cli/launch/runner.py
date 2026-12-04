@@ -326,7 +326,17 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
             args.extend([flag, value])
 
     if s.family in ("ling-3.2-air", "qwen4-35b-a3b") or str(cfg.get("arch") or "").lower() in ("ling32", "qwen4exp_q4_lite"):     # Ling-3.2-Air and Qwen4-35B-A3B: `--ctx`, and the Vision shard (`--vision FILE`, the encoder's `--vision-device`)
-        if s.context:
+        if str(cfg.get("arch") or "").lower() == "qwen4exp_q4_lite" or s.family == "qwen4-35b-a3b":        # Qwen4: the .strata builds take --max-ctx and no --kv, the GGUF build --max-context and --kv (qwen4_family.KV_CHOICES)
+            from strata_control import qwen4_family as _q4
+            q4b = _q4.build_of_model_name(cfg.get("model_name")) or _q4.build_of_file(_q4.model_arg(args))
+            if s.context:
+                put("--max-context" if _q4.is_gguf_build(q4b) else "--max-ctx", str(int(s.context)))
+            while "--kv" in args:
+                at = args.index("--kv")
+                del args[at:at + 2]
+            if _q4.is_gguf_build(q4b):
+                put("--kv", _q4.kv_word(s.kv, q4b, cfg.get("backend"))[0])
+        elif s.context:
             put("--ctx", str(int(s.context)))
         if s.vision in ("off", "no"):
             for flag in ("--vision", "--vision-device", "--vision-max-pixels"):
@@ -804,7 +814,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
               or exe_low.startswith("strata-hy4") or (s.family == "hy4-flash" and not S.is_hy4_gguf(s) and cfg.get("arch") != "hy4-flash"))
     is_ling32 = (cfg.get("arch") == "ling32" or cfg.get("exe") == "component:strata-ling32"
                  or exe_low.startswith("strata-ling32") or s.family == "ling-3.2-air")
-    is_qwen4 = (cfg.get("arch") == "qwen4exp_q4_lite" or cfg.get("exe") == "component:strata-q4-lite" or s.family == "qwen4-35b-a3b")
+    is_qwen4 = (cfg.get("arch") == "qwen4exp_q4_lite" or str(cfg.get("exe") or "").split("/")[0] == "component:strata-q4-lite" or s.family == "qwen4-35b-a3b")
     is_native_strata = is_inkling or is_hy4 or is_ling32 or is_qwen4
     drafting_off = _drafting.normalize(chosen if chosen is not None else cfg.get("drafting")) == "off"
     if is_inkling and isinstance(cfg.get("args"), list):
@@ -907,34 +917,31 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             cfg[qwen4_family.EFFORT_CONFIG_KEY] = effort
             cfg["thinking"] = "off" if effort == "off" else "on"          # the plain switch beside it (an older serve reads only this one)
         cfg.pop("mtp", None)
-        if s.mtp == "off":
+        q4_build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
+        mtp_word = s.mtp if qwen4_family.mtp_ready(q4_build) else "off"       # a .strata build: the engine takes no MTP yet, so no key (STRATA_BUILD_FLAG_READY)
+        if mtp_word == "off":
             cfg.pop(qwen4_family.MTP_CONFIG_KEY, None)
             cfg.pop(qwen4_family.MTP_MODE_KEY, None)
-        elif s.mtp in ("on", "auto") and not cfg.get(qwen4_family.MTP_CONFIG_KEY):
-            cargs0 = [str(a) for a in cfg.get("args") or []]
-            flag0 = qwen4_family.ENGINE_FILE_FLAGS["model"]
-            model0 = cargs0[cargs0.index(flag0) + 1] if flag0 in cargs0[:-1] else None
-            found = qwen4_family.find_mtp(model0)
+        elif mtp_word in ("on", "auto") and not cfg.get(qwen4_family.MTP_CONFIG_KEY):
+            found = qwen4_family.find_mtp(qwen4_family.model_arg(cfg.get("args")))
             if found is not None:
                 cfg[qwen4_family.MTP_CONFIG_KEY] = str(found)
-        if s.mtp in ("on", "auto") and cfg.get(qwen4_family.MTP_CONFIG_KEY):
-            cfg[qwen4_family.MTP_MODE_KEY] = "on" if s.mtp == "on" else "auto"
-        if s.loop == "off" or not qwen4_family.LOOP_ENGINE_READY:      # (coming: an old config's key and flags go too) the Loop adapter (off by default): the key holds the file's path only when it is on; serve makes the engine flags from it
+        if mtp_word in ("on", "auto") and cfg.get(qwen4_family.MTP_CONFIG_KEY):
+            cfg[qwen4_family.MTP_MODE_KEY] = "on" if mtp_word == "on" else "auto"
+        if s.loop == "off" or not qwen4_family.loop_ready(qwen4_family.build_of_model_name(cfg.get("model_name")), cfg.get("backend")):      # (coming for this build on this backend: an old config's key and flags go too) the Loop adapter (off by default): the key holds the file's path only when it is on; serve makes the engine flags from it
             cfg.pop(qwen4_family.LOOP_CONFIG_KEY, None)
             if isinstance(cfg.get("args"), list):            # (setup also writes `--loop-adapter FILE --loop-passes N --loop-coda C --loop-direct-t1` into the arguments: off takes them all out)
                 cargs2 = [str(a) for a in cfg["args"]]
-                for lflag in qwen4_family.ENGINE_LOOP_FLAGS:
+                for lflag in qwen4_family.ALL_LOOP_FLAGS:
                     while lflag in cargs2:
                         at = cargs2.index(lflag)
                         del cargs2[at:at + (2 if at + 1 < len(cargs2) and not cargs2[at + 1].startswith("--") else 1)]
                 cfg["args"] = cargs2
         elif s.loop == "on" and not cfg.get(qwen4_family.LOOP_CONFIG_KEY):
-            cargs1 = [str(a) for a in cfg.get("args") or []]
-            flag1 = qwen4_family.ENGINE_FILE_FLAGS["model"]
-            found_loop = qwen4_family.find_file(qwen4_family.LOOP_FILE, cargs1[cargs1.index(flag1) + 1] if flag1 in cargs1[:-1] else None)
+            found_loop = qwen4_family.find_file(qwen4_family.LOOP_FILE, qwen4_family.model_arg(cfg.get("args")))
             if found_loop is not None:
                 cfg[qwen4_family.LOOP_CONFIG_KEY] = str(found_loop)
-        if isinstance(cfg.get("args"), list) and s.vision in ("off", "no"):         # pictures: off takes the Vision shard out of this start
+        if isinstance(cfg.get("args"), list) and (s.vision in ("off", "no") or not qwen4_family.vision_ready(q4_build)):         # pictures: off (or a .strata build, whose engine reads none yet) takes the Vision flag out of this start
             cargs = [str(a) for a in cfg["args"]]
             vflag = qwen4_family.ENGINE_FILE_FLAGS["vision"]
             while vflag in cargs:
@@ -1417,6 +1424,10 @@ class Runner:
             return
         found = shape_engine.find(shape, root, full=False, title=title)
         self.emit("engine", shape_engine.WORDS["ready"].format(model=name, version=found.version, backend=found.backend), 100)
+        from strata_control import qwen4_family
+        if self.is_qwen4() and getattr(self.s, "model", None) in qwen4_family.BUILDS:       # a .strata build needs the second program of the component: an older package has only `strata`
+            if qwen4_family.engine_has_program(root) is False:
+                self.emit("engine", shape_engine.needs_newer_words(shape, title), 100, level="warn")
 
     def needed_engine(self) -> tuple[int, ...] | None:
         """The oldest engine this model runs on, from setup.py's own tables (MIN_ENGINE for everything, GYRO_ENGINE for Gyro), or None."""
@@ -1549,7 +1560,7 @@ class Runner:
         if ctx:
             args += ["--context", str(ctx)]
         args += ["--vision", self.vision_word()]             # (Hy4-Flash: images are on by default; setup takes any word but no / none as "on")
-        if s.kv and not self.is_native_strata_family():      # Qwen/Gyro KV formats
+        if s.kv and (not self.is_native_strata_family() or self.is_qwen4()):      # Qwen/Gyro KV formats, and Qwen4's (setup validates it per build: qwen4_family.KV_CHOICES)
             args += ["--kv", s.kv]
         elif s.kv and self.is_inkling():
             be = None
@@ -1774,7 +1785,15 @@ class Runner:
                 # the plan counts what setup fetches there, not the other copy (lane NET 4a)
                 path, desc, installed = None, None, False
         return modelstate.assess(self.catalog, s.family, s.model, vision=s.vision, model_path=s.model_path, data_dir=s.data_dir,
-                                 config=path, desc=desc, mtp=s.mtp, drafting=self.resolved_drafting(s.family), use_installed=installed, custom_id=s.custom_id, loop=s.loop, ple=s.ple)
+                                 config=path, desc=desc, mtp=s.mtp, drafting=self.resolved_drafting(s.family), use_installed=installed, custom_id=s.custom_id, loop=s.loop, ple=s.ple,
+                                 backend=self.loop_backend() if s.loop == "on" and self.is_qwen4() else None)
+
+    def loop_backend(self) -> str | None:
+        """The engine backend of this computer ("cuda" / "hip" / "metal"), for the Loop table (qwen4_family.LOOP_READY); None when it cannot be told (that counts as cuda)."""
+        try:
+            return engine_component.detect_backend()[0]
+        except Exception:                                    # noqa: BLE001 - no tool to ask: the default
+            return None
 
     def other_copy(self) -> Path | None:
         """The data folder of an installed copy of this model that this launch does not use, else None: another --data-dir was given, and the

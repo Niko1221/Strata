@@ -303,14 +303,14 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
             except OSError:
                 profile = None
         # pictures need the strata-vision program of the engine package, which only setup places in the config (its "vision" section): a re-adopted config starts without them
-        args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack if pack.is_dir() else None, profile=profile, mtp_rt=None, vision=None, ctx=context)
-        cfg = {"exe": f"component:{qwen4_family.COMPONENT}", "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
+        args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack if pack.is_dir() else None, profile=profile, mtp_rt=None, vision=None, ctx=context, vram_gb=vram_gb or None, ram_gb=ram_gb or None)
+        cfg = {"exe": qwen4_family.exe_reference(qwen4_family.GGUF_BUILD), "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
                "model_name": model_name, "arch": qwen4_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
                "drafting": "off", qwen4_family.EFFORT_CONFIG_KEY: qwen4_family.DEFAULT_EFFORT, "thinking": "off" if qwen4_family.DEFAULT_EFFORT == "off" else "on"}
         if mtp_rt is not None:                               # the sidecar's rt folder is a config key like the other builds' (serve adds `--mtp <rt> --spec 4` at the start)
             cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_rt)
             cfg[qwen4_family.MTP_MODE_KEY] = qwen4_family.DEFAULT_MTP_MODE
-        loop_path = qwen4_family.find_file(qwen4_family.LOOP_FILE, trunk, places) if qwen4_family.loop_word(loop) == "on" else None
+        loop_path = qwen4_family.find_file(qwen4_family.LOOP_FILE, trunk, places) if loop == "on" and qwen4_family.loop_ready(model, backend) else None
         if loop_path is not None:
             cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
         if backend:
@@ -340,14 +340,14 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         if problems:
             return None, problems
         vision_path = qwen4_family.find_file(qwen4_family.VISION_FILE, native, places)
-        loop_path = qwen4_family.find_file(qwen4_family.LOOP_FILE, native, places) if qwen4_family.loop_word(loop) == "on" else None          # Loop is off unless asked: its file is only looked for when it is on
-        if qwen4_family.loop_word(loop) == "on" and loop_path is None and notes is not None:
+        loop_path = qwen4_family.find_file(qwen4_family.LOOP_FILE, native, places) if loop == "on" and qwen4_family.loop_ready(build, backend) else None          # Loop is off unless asked: its file is only looked for when it is on
+        if loop == "on" and qwen4_family.loop_ready(build, backend) and loop_path is None and notes is not None:
             notes.append(f"No {qwen4_family.LOOP_FILE} beside the model: it starts without Loop. `strata launch --loop on` downloads it for a model Strata installed.")
         args = qwen4_family.engine_args(native, ple=ple_path, vision=vision_path, ctx=context)               # the sidecar and the Loop file are config keys (serve makes their flags at the start)
-        cfg = {"exe": f"component:{qwen4_family.COMPONENT}", "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
+        cfg = {"exe": qwen4_family.exe_reference(build), "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
                "model_name": model_name, "arch": qwen4_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
                "drafting": "off", qwen4_family.EFFORT_CONFIG_KEY: qwen4_family.DEFAULT_EFFORT, "thinking": "off" if qwen4_family.DEFAULT_EFFORT == "off" else "on"}
-        mtp_path = qwen4_family.find_mtp(native, places)
+        mtp_path = qwen4_family.find_mtp(native, places) if qwen4_family.mtp_ready(build) else None      # (a .strata build: the engine takes no MTP yet, so no key)
         if mtp_path is not None:                             # the sidecar is a config key (serve makes the engine flags from it at the start, so Auto / On / Off decide)
             cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_path)
             cfg[qwen4_family.MTP_MODE_KEY] = qwen4_family.DEFAULT_MTP_MODE
