@@ -21,6 +21,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -33,6 +34,19 @@ struct SessionState {
 
     GdnBuffers gdn;                 ///< the 36 GDN layers share one set of scratch; their STATE is per layer
     float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)
+    // Optional, batch-slot-only. The owner keeps the allocation alive across session copies and frees it on its device.
+    void* gdn_defer = nullptr;
+    std::shared_ptr<void> gdn_defer_owner;
+    int gdn_defer_heads = 0;
+    int gdn_defer_device = -1;
+    int64_t gdn_defer_layers = 0;
+    uint64_t gdn_defer_state_stride = 0;
+    // Caller selects the owning device; subsequent state consumers must be ordered on the supplied stream.
+    // Nonblocking cross-stream copies must synchronize before and after flush/reset.
+    bool init_gdn_deferred(const ModelGeometry& g, int device, std::string& error);
+    void flush_gdn_deferred(void* stream) const;
+    void flush_gdn_deferred_layer(int64_t ordinal, void* stream) const;
+    bool reset_gdn_deferred(void* stream) const;
 
     QsaState* qsa_states = nullptr;      ///< one per QSA layer
     void* qsa_state_arena = nullptr;
