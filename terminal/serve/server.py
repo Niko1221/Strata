@@ -4571,6 +4571,34 @@ INKLING_REWRAP_BUDGET = 512
 INKLING_ANSWER_OPENER = "<|message_model|><|content_text|>"     # what opens the model's text turn (finish_prompt's, the empty-reply retry's)
 
 
+_RATE_LOCK = threading.Lock()
+_RATE_HITS: dict = {}                 # client IP -> arrival times inside the last minute
+_RATE_ALL = collections.deque()       # every counted arrival inside the last minute
+
+
+def rate_retry_after(ip: str, rpm: int, global_rpm: int) -> float:
+    """Seconds to wait before this request may run, or 0 when it may run now.
+
+    The config's "rate_limit_rpm" caps one client IP and "rate_limit_global_rpm" the whole server, both in requests
+    per rolling minute; 0 turns either off.  A client over its limit gets the 429 the queue's own wait returns."""
+    now = time.monotonic()
+    with _RATE_LOCK:
+        if rpm > 0:
+            q = _RATE_HITS.setdefault(ip, collections.deque())
+            while q and now - q[0] >= 60.0:
+                q.popleft()
+            if len(q) >= rpm:
+                return max(0.5, 60.0 - (now - q[0]))
+            q.append(now)
+        if global_rpm > 0:
+            while _RATE_ALL and now - _RATE_ALL[0] >= 60.0:
+                _RATE_ALL.popleft()
+            if len(_RATE_ALL) >= global_rpm:
+                return max(0.5, 60.0 - (now - _RATE_ALL[0]))
+            _RATE_ALL.append(now)
+    return 0.0
+
+
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
@@ -4606,6 +4634,9 @@ class Service:
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
+        self.rate_limit_rpm = 0                        # the config's "rate_limit_rpm": requests one client IP may make a minute
+        self.rate_limit_global_rpm = 0                 # the config's "rate_limit_global_rpm": the whole server's requests a minute
+        self.max_output_tokens = 0                     # the config's "max_output_tokens": the cap for one answer (0 = off)
         self.key_limits = None                         # #5004 (the config's "api_keys"): KeyLimits when some keys
                                                        # carry their own limits; None = one shared pool, nothing counted
         # #458 (opt-in, the config's "effort_position": "end"): a non-default reasoning effort goes in a short system
@@ -6032,6 +6063,9 @@ class Service:
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
         prompt; with thinking, Service.run writes it once the thinking is over."""
+        # the config's "max_output_tokens": a public endpoint's answer cap, also for a request that names none
+        if self.max_output_tokens and (not max_new or max_new > self.max_output_tokens):
+            max_new = self.max_output_tokens
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
@@ -8343,6 +8377,19 @@ def make_handler(svc: Service):
         def _post(self):
             if not self._authorized():
                 return
+            rpm = getattr(svc, "rate_limit_rpm", 0) or 0
+            grpm = getattr(svc, "rate_limit_global_rpm", 0) or 0
+            if rpm or grpm:
+                peer = self.client_address[0] if self.client_address else "?"
+                forwarded = self.headers.get("X-Forwarded-For", "") or ""
+                # a Funnel or a reverse proxy on this machine speaks for the client; a direct caller cannot spoof it
+                ip = forwarded.split(",")[0].strip() if peer in ("127.0.0.1", "::1") and forwarded else peer
+                retry = rate_retry_after(ip, int(rpm), int(grpm))
+                if retry > 0:
+                    self._json(429, {"error": {"type": "rate_limit_error", "code": "rate_limited",
+                                               "message": "too many requests per minute; retry later"}},
+                               retry_after=max(1, int(retry + 0.999)))
+                    return
             path = self.path.split("?")[0].rstrip("/")   # issue #55: Claude Code posts /v1/messages?beta=true
             path = V1_V1_ALIASES.get(path, path)         # an Anthropic client given ".../v1" as its base posts /v1/v1/messages
             if (path.startswith("/v1/") or path == "/completion") and self._foreign_page():
@@ -10232,6 +10279,14 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.offline = a.offline
     svc.max_queue = max_queue
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
+    def _cfg_int(name):
+        try:
+            return max(0, int(cfg.get(name) or 0))
+        except (TypeError, ValueError):
+            return 0
+    svc.rate_limit_rpm = _cfg_int("rate_limit_rpm")
+    svc.rate_limit_global_rpm = _cfg_int("rate_limit_global_rpm")
+    svc.max_output_tokens = _cfg_int("max_output_tokens")
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
         svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "hy4-flash" if svc.model_arch == "hy4-flash"
