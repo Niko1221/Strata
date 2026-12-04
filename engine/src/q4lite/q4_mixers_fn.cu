@@ -28,6 +28,7 @@ public:
         m_ = &m;
         const Q4Cfg& c = m.cfg;
         MX_CK(cudaSetDevice(opt.device), err);
+        MX_CK(cudaStreamCreate(&own_), err);
         gs_.hk = c.gdn_kheads; gs_.hv = c.gdn_vheads; gs_.S = c.gdn_kdim; gs_.conv_k = c.conv_k;
         as_.nh = c.n_head; as_.nkv = c.n_kv; as_.hd = c.head_dim; as_.n_rot = c.rope_dim;
         as_.ixh = c.ix_heads; as_.ixd = c.ix_dim; as_.ixb = c.ix_group; as_.ix_budget = c.ix_budget;
@@ -101,8 +102,8 @@ public:
             if (first >= 0) {
                 cudaMemset(pj_q_, 0, (size_t) 2 * c.q_dim() * 4); cudaMemset(pj_k_, 0, (size_t) c.kv_dim() * 4); cudaMemset(pj_v_, 0, (size_t) c.kv_dim() * 4);
                 cudaMemset(pj_ix_, 0, (size_t) as_.ix_width() * 4);
-                attn_decode_set_pos(as_, dec_, 0, 0);
-                if (!attn_decode_dev(as_, attn_[first].w, attn_[first].st, asc_, dec_, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, 0, err)) return false;
+                attn_decode_set_pos(as_, dec_, 0, own_);
+                if (!attn_decode_dev(as_, attn_[first].w, attn_[first].st, asc_, dec_, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, own_, err)) return false;
                 MX_CK(cudaDeviceSynchronize(), err);
             }
         }
@@ -113,6 +114,7 @@ public:
 
     void destroy() override {
         if (arena_) { cudaDeviceSynchronize(); cudaFree(arena_); arena_ = nullptr; }
+        if (own_) { cudaStreamDestroy(own_); own_ = nullptr; }
         if (global_) { attn_global_release(); global_ = false; }
     }
 
@@ -221,14 +223,14 @@ public:
             G& g = gdn_[il];
             if (g.pending) {
                 if (n_keep > g.vb.n) { err = "rollback: n_keep exceeds the window"; return false; }
-                if (!gdn_commit(gs_, g.w, g.st, gsc_, g.vb, n_keep, 0, err)) return false;
+                if (!gdn_commit(gs_, g.w, g.st, gsc_, g.vb, n_keep, own_, err)) return false;
                 g.pending = false;
                 pos_[il] = pos0 + n_keep;
             }
             A& a = attn_[il];
             if (a.pending) {
                 if (n_keep > a.vb.n) { err = "rollback: n_keep exceeds the window"; return false; }
-                if (!attn_rollback(as_, a.w, a.st, asc_, a.vb, n_keep, 0, err, opt_)) return false;
+                if (!attn_rollback(as_, a.w, a.st, asc_, a.vb, n_keep, own_, err, opt_)) return false;
                 a.pending = false;
                 pos_[il] = pos0 + n_keep;
             }
@@ -259,6 +261,7 @@ private:
     int pending_n_[64] = {};
     int maxn_ = 0, max_ctx_ = 0, D_ = 0;
     bool verify_mode_ = false, global_ = false;
+    cudaStream_t own_ = nullptr;   // the native Flash-Next kernels refuse the legacy default stream: warm-up and rollback use this one
     void* arena_ = nullptr;
     size_t arena_bytes_ = 0;
     float *pj_qkv_ = nullptr, *pj_z_ = nullptr, *pj_a_ = nullptr, *pj_b_ = nullptr, *pj_y_ = nullptr, *pj_q_ = nullptr, *pj_k_ = nullptr, *pj_v_ = nullptr, *pj_ix_ = nullptr,
