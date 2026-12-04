@@ -11261,35 +11261,9 @@ def qwen4_tokenizer_dir(model: Path, out: Path, engine: Path | None, folder: Pat
     if (out / "vocab.json").is_file() and (out / qwen4_family.CHAT_TEMPLATE_FILE).is_file():
         return out
     raw = out.parent / (qwen4_family.TOKENIZER_DIR + "-hf")             # the four files as published: the conversion writes tokenizer/ beside it (its tokenizer.json is another file)
-    near = [d for d in (raw, Path(model).parent / qwen4_family.TOKENIZER_DIR if model else None, Path(model).parent if model else None,
-                        Path(folder) / qwen4_family.TOKENIZER_DIR if folder else None, Path(data) / "models" / qwen4_family.FAMILY / qwen4_family.TOKENIZER_DIR if data else None) if d is not None]
-    shipped = ROOT / "tests" / "data" / "qwen4"
-    got: dict = {}
-    for name in qwen4_family.TOKENIZER_FILES:
-        p = qwen4_tokenizer_find(name, near)
-        if p is None and not own:
-            for src in qwen4_family.sources():
-                listed = (src.get("files") or {}).get(name)
-                urls = ([listed] if isinstance(listed, str) else list(listed)) if listed else ([f"{src['base']}/{qwen4_family.TOKENIZER_DIR}/{name}"] if src.get("base") else [])
-                for url in urls:
-                    try:
-                        raw.mkdir(parents=True, exist_ok=True)
-                        download(url, raw / name, name)
-                        size, sha = qwen4_family.TOKENIZER_FILES[name]
-                        verify_sha256(raw / name, size, sha)
-                        p = raw / name
-                        break
-                    except SystemExit:
-                        warn(f"{name}: that source did not work")
-                if p is not None:
-                    break
-        if p is None and name != qwen4_family.TOKENIZER_FILE:
-            p = (shipped / name) if (shipped / name).is_file() else None      # the three small files ship with Strata (its own vendored copies, not checked against the pins)
-            if p is not None:
-                say(f"  {name}: using the copy that ships with Strata")
-        if p is None:
-            return None
-        got[name] = p
+    got = qwen4_tokenizer_raw(model, out, folder, data, own)
+    if got is None:
+        return None
     raw.mkdir(parents=True, exist_ok=True)
     for name, p in got.items():
         if p.parent != raw:
@@ -11654,6 +11628,232 @@ def qwen4_pick_engine(a, gpu, hip, backend: str) -> None:
         warn(pick["words"])
 
 
+def qwen4_tokenizer_raw(model: Path | None, out: Path, folder: Path | None = None, data: Path | None = None, own: bool = False) -> dict | None:
+    """The four Hugging Face tokenizer files (qwen4_family.TOKENIZER_FILES) as {name: path}, each taken only at its pinned size and SHA-256: 1) beside the model, in the model folder's tokenizer/ folder, in
+    <packs>/tokenizer-hf or in the data folder's family folder, 2) downloaded from a configured source (<base>/tokenizer/<name>; never for the person's own files), 3) for the three small ones, the copies
+    Strata ships (tests/data/qwen4).  None when one is nowhere (tokenizer.json has no copy of its own).  Shared by the tokenizer step of every Qwen4 install and the Mac install's converter."""
+    out = Path(out)
+    raw = out.parent / (qwen4_family.TOKENIZER_DIR + "-hf")             # the four files as published: the conversion writes tokenizer/ beside it (its tokenizer.json is another file)
+    near = [d for d in (raw, Path(model).parent / qwen4_family.TOKENIZER_DIR if model else None, Path(model).parent if model else None,
+                        Path(folder) / qwen4_family.TOKENIZER_DIR if folder else None, Path(data) / "models" / qwen4_family.FAMILY / qwen4_family.TOKENIZER_DIR if data else None) if d is not None]
+    shipped = ROOT / "tests" / "data" / "qwen4"
+    got: dict = {}
+    for name in qwen4_family.TOKENIZER_FILES:
+        p = qwen4_tokenizer_find(name, near)
+        if p is None and not own:
+            for src in qwen4_family.sources():
+                listed = (src.get("files") or {}).get(name)
+                urls = ([listed] if isinstance(listed, str) else list(listed)) if listed else ([f"{src['base']}/{qwen4_family.TOKENIZER_DIR}/{name}"] if src.get("base") else [])
+                for url in urls:
+                    try:
+                        raw.mkdir(parents=True, exist_ok=True)
+                        download(url, raw / name, name)
+                        size, sha = qwen4_family.TOKENIZER_FILES[name]
+                        verify_sha256(raw / name, size, sha)
+                        p = raw / name
+                        break
+                    except SystemExit:
+                        warn(f"{name}: that source did not work")
+                if p is not None:
+                    break
+        if p is None and name != qwen4_family.TOKENIZER_FILE:
+            p = (shipped / name) if (shipped / name).is_file() else None      # the three small files ship with Strata (its own vendored copies, not checked against the pins)
+            if p is not None:
+                say(f"  {name}: using the copy that ships with Strata")
+        if p is None:
+            return None
+        got[name] = p
+    return got
+
+
+def qwen4_ensure_zstd() -> None:
+    """The Mac converter reads the .strata's manifest (zstd): `zstandard` is installed into setup's Python when it is not there (the Mac setup Python has none)."""
+    try:
+        import zstandard  # noqa: F401
+    except ImportError:
+        pip_install(["zstandard"], "zstandard (reads the manifest of the .strata file)")
+
+
+def qwen4_metal_tool(key: str, what: str) -> Path:
+    """One of the Mac conversion tools (qwen4_family.METAL_TOOLS): its path, or one plain sentence and a stop when this Strata does not have it."""
+    rel = qwen4_family.METAL_TOOLS[key]
+    p = ROOT / rel
+    if not p.is_file():
+        fail(f"the tool that {what} ({rel}) is not in this Strata, so the Mac install of the Qwen4-35B-A3B builds cannot go on", "update Strata and run this again")
+    return p
+
+
+def qwen4_fresh(out: Path, *inputs) -> bool:
+    """Is `out` there, not empty and not older than every input (an input that is missing counts as old)?"""
+    try:
+        if not out.is_file() or out.stat().st_size == 0:
+            return False
+        t = out.stat().st_mtime
+        return all(Path(i).stat().st_mtime <= t for i in inputs if i is not None and Path(i).exists())
+    except OSError:
+        return False
+
+
+def qwen4_metal_vision(paths: dict, vision_strata: Path | None) -> bool:
+    """The picture reader of a .strata tier on a Mac: qwen4_vision_strata_to_gguf.py writes the mmproj GGUF from Vision.strata (about 1 s, 0.9 GB; tensor-identical to Unsloth's mmproj-BF16.gguf, so the existing
+    picture reader takes it).  Optional: a missing tool or any failure is one warning and False (pictures off), never a failed install."""
+    if vision_strata is None:
+        return False
+    tool = ROOT / qwen4_family.METAL_TOOLS["vision_to_gguf"]
+    if not tool.is_file():
+        warn(qwen4_family.METAL_COMING_NOTE)
+        return False
+    try:
+        if not qwen4_fresh(paths["mmproj"], vision_strata):
+            paths["vision_dir"].mkdir(parents=True, exist_ok=True)
+            say("  Converting the picture reader ...")
+            run([sys.executable, str(tool), "--strata", str(vision_strata), "--out", str(paths["mmproj"])])
+    except (SystemExit, subprocess.SubprocessError, OSError) as e:
+        warn(f"the picture reader could not be prepared ({e}): pictures are off for this build")
+        return False
+    return paths["mmproj"].is_file()
+
+
+def qwen4_metal_prepare(paths: dict, strata: Path, ple: Path, tok: dict, mtp_strata: Path | None) -> bool:
+    """Step 6 of a .strata tier on a Mac (Q4-METAL's chain, once per model, each step skipped when its output is newer than its inputs):
+    1) the HF directory the converter reads (tokenizer-compat/ and generation_config.json from the flat tokenizer files),
+    2) qwen4_strata_to_gguf.py: the dense half as a qwen4exp GGUF (the experts stay in the .strata: its path is in the GGUF),
+    3) iq_pack.py --compat-bf16 and qwen4_strata_pack_fix.py: the engine pack, then the layout fix for the placeholder expert tensors,
+    4) the neutral expert profile,
+    5) the draft layer: qwen4_mtp_strata_to_gguf.py and the empty rt folder (optional: any failure is one warning and False, MTP off).
+    A failing required step stops with one plain sentence.  Returns whether the draft layer is ready."""
+    d = paths["dir"]
+    d.mkdir(parents=True, exist_ok=True)
+    qwen4_ensure_zstd()
+    qwen4_family.build_hf_dir(tok, paths["hf"])
+    gguf = paths["gguf"]
+    if not qwen4_fresh(gguf, strata, ple):
+        say("  Converting the model for the Mac engine (about 30 seconds, one time) ...")
+        run([sys.executable, str(qwen4_metal_tool("to_gguf", "converts the model")), "--strata", str(strata), "--hf-dir", str(paths["hf"]), "--ple-gguf", str(ple), "--out", str(gguf)])
+    pack, mark = paths["pack"], paths["pack"] / ".strata-pack-fixed"
+    if not (qwen4_fresh(mark, gguf) and (pack / "native_experts.txt").is_file() and (pack / "tokenizer" / "vocab.json").is_file()):
+        say("  Making the engine pack ...")
+        run([sys.executable, str(qwen4_metal_tool("iq_pack", "makes the engine pack")), "--gguf", str(gguf), "--out", str(pack), "--compat-bf16"])
+        run([sys.executable, str(qwen4_metal_tool("pack_fix", "fixes the engine pack")), str(pack)])
+        mark.write_text("fixed after the conversion of " + gguf.name + "\n", encoding="utf-8")
+    if not paths["profile"].is_file():
+        qwen4_family.write_uniform_profile(paths["profile"])                  # the neutral 40 x 256 profile: the same bytes as qwen4_neutral_profile.py
+    if mtp_strata is None:
+        return False
+    try:
+        if not qwen4_fresh(paths["mtp_gguf"], mtp_strata):
+            paths["mtp_dir"].mkdir(parents=True, exist_ok=True)
+            say("  Converting the draft layer ...")
+            run([sys.executable, str(qwen4_metal_tool("mtp_to_gguf", "converts the draft layer")), "--strata", str(mtp_strata), "--out", str(paths["mtp_gguf"])])
+        paths["mtp_rt"].mkdir(parents=True, exist_ok=True)
+    except (SystemExit, subprocess.SubprocessError, OSError) as e:
+        warn(f"the draft layer could not be prepared ({e}): MTP is off for this build")
+        return False
+    return paths["mtp_gguf"].is_file()
+
+
+def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, folder, own, vram_gib, ram_gib, unified, mtp_mode, effort, ple_asked, kv, vision=False):
+    """Steps 2-7 for a .strata tier (Compact / Balanced / Ultra) on a Mac (Metal): the files from the configured source or the folder, the tier's dense half converted to a qwen4exp GGUF beside the
+    .strata (strata_control/qwen4_family.py METAL_*, Q4-METAL's chain), and the run config for the Metal engine `strata` of the component strata-q4-lite (the .strata experts are read in place, so the file
+    stays where it is).  The draft layer (MTP) is on by default (`--spec 2 --mtp <rt>`); pictures are on by default too (Vision.strata converted to the mmproj, the "vision" section of the config);
+    Loop is coming."""
+    adv = qwen4_fit.advise(None, ram_gib, unified=True, ctx=ctx, build=model, ple=ple_asked, vision=False, mtp=mtp_mode != "off", loop=False, backend="metal", kv=kv)
+    ple = ple_asked or adv["ple"]
+    say()
+    say(f"  Memory plan for this Mac: {adv['mode_words']}; the PLE table is {ple} (read from the disk)")
+    say(f"    about {adv['vram_need_gib']:.1f} GiB of the Mac's memory for the model and its cache, {adv['ram_need_gib']:.1f} GiB with what the system keeps")
+    for w in adv["warnings"]:
+        warn(w)
+    local_native = None
+    if own and Path(a.gguf_dir).is_file() and Path(a.gguf_dir).suffix.lower() == ".strata" and Path(a.gguf_dir).name not in qwen4_family.FILES:
+        local_native = Path(a.gguf_dir)                # the person's own .strata (a fine-tune or another build): used as it is, never hash-checked
+        own_strata_check(local_native)
+    model_name = qwen4_family.build_file(model)
+    files = [n for n in (model_name, qwen4_family.ple_file(ple)) if not (local_native is not None and n == model_name)]
+    want = list(files) + ([qwen4_family.MTP_FILE] if mtp_mode != "off" and not own else []) + ([qwen4_family.VISION_FILE] if vision and not own else [])
+    left = 0.0
+    for n in want:
+        p = folder / n
+        if not qwen4_have(a, p) and not (n in (qwen4_family.MTP_FILE, qwen4_family.VISION_FILE) and qwen4_family.find_file(n, None, [folder])):
+            part = p.with_name(p.name + ".part")
+            left += (qwen4_family.FILES[n][0] - (part.stat().st_size if part.is_file() else 0)) / 1e9
+    left += sum(qwen4_family.TOKENIZER_FILES[n][0] for n in qwen4_family.TOKENIZER_FILES) / 1e9 + qwen4_fit.METAL_STRATA_DISK_EXTRA_GB[model] + 1.0      # the tokenizer files, the converted dense GGUF, the pack and the draft layer
+    free = free_gb(folder) if folder.exists() or folder.parent.exists() else None
+    if left and free is not None and free < left:
+        fail(f"not enough free disk space in {folder}: need ~{left:.0f} GB, {free:.0f} GB free", ("use --data-dir on a bigger drive (strata launch --data-dir)" if CONTROL else "use --models-dir on a bigger drive"))
+    if left and free is not None and free < left + 1:
+        warn(f"little free disk space in {folder}: {free:.1f} GB free for about {left:.1f} GB. Setup goes on and should fit")
+
+    step(3, "Python packages")
+    pip_install(runtime_packages(), "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil, textual (the screens)")
+    qwen4_ensure_zstd()
+
+    step(4, "the Qwen4-35B-A3B engine")
+    SHAPE_ENGINE.clear()
+    SHAPE_ENGINE["shape"], SHAPE_ENGINE["title"] = qwen4_family.SHAPE, fam["title"]         # the Mac runs the .strata tiers on `strata` (no program suffix: qwen4_family.program_for)
+    llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, False, False, None, "none")
+    if meta.get("component") != "missing":
+        ok(f"engine: {Path(eng) / qwen4_family.EXE}")
+
+    step(5, f"downloading {fam['title']} {model}")
+    paths_dl = {n: qwen4_fetch(a, n, folder, own) for n in files}
+    strata = local_native if local_native is not None else paths_dl[model_name]
+    ple_path = paths_dl[qwen4_family.ple_file(ple)]
+    ok(f"model file: {strata}")
+    data, _ = data_folder_for(a)
+    mtp_strata = qwen4_optional(a, qwen4_family.MTP_FILE, folder, own, strata, [data / "models" / qwen4_family.FAMILY], "MTP") if mtp_mode != "off" else None
+    vision_strata = qwen4_optional(a, qwen4_family.VISION_FILE, folder, own, strata, [data / "models" / qwen4_family.FAMILY], "pictures") if vision else None
+
+    step(6, "preparing the model for the Mac engine")
+    mp = qwen4_family.metal_paths(folder, model)
+    tok = qwen4_tokenizer_raw(strata, data / "packs" / tag.lower() / "tokenizer", folder, data, own)
+    if tok is None:
+        fail("the tokenizer files (tokenizer.json and three small ones) were not found beside the model and no source could give them", f"put them in {folder / qwen4_family.TOKENIZER_DIR} (or set {qwen4_family.SOURCE_ENV} to a base URL that holds them) and run this again")
+    mtp_ok = qwen4_metal_prepare(mp, strata, ple_path, tok, mtp_strata)
+    vision_ok = qwen4_metal_vision(mp, vision_strata)
+    reader = Path(eng) / VEXE
+    if vision_ok and not reader.is_file():
+        warn(f"the picture reader program ({VEXE}) is not in the engine package yet: pictures are off for now")
+        vision_ok = False
+    ok(f"model prepared: {mp['gguf']}")
+    ok(f"tokenizer: {mp['pack'] / 'tokenizer'}")
+
+    step(7, "writing the start script")
+    ok(f"MTP: {'on' if mtp_mode == 'on' else 'auto (the engine decides at start whether it pays here)'}" if mtp_ok else "MTP: off")
+    ok("pictures: " + (f"on ({mp['mmproj'].name})" if vision_ok else "off"))
+    ok(f"Loop: off. {qwen4_family.LOOP_WORDS} (Coming soon.)")
+    if getattr(a, "kv", None):
+        warn("--kv is not used on a Mac: its engine keeps the K/V cache in int8 whatever is asked")
+    cfg = {"exe": engine_exe(eng), "args": qwen4_family.metal_engine_args(mp, ple_path, ctx, vision_ok), "cwd": str(ROOT), "tokenizer": str(mp["pack"] / "tokenizer"), "model_name": qwen4_family.model_key(model),
+           "arch": fam["arch"], "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off", "backend": "metal", "env": dict(qwen4_family.METAL_ENV),
+           qwen4_family.EFFORT_CONFIG_KEY: effort, "thinking": "off" if effort == "off" else "on"}
+    if mtp_ok:
+        cfg[qwen4_family.MTP_CONFIG_KEY] = str(mp["mtp_rt"])
+        cfg[qwen4_family.MTP_MODE_KEY] = "on" if mtp_mode == "on" else "auto"
+        cfg[qwen4_family.MTP_SPEC_CONFIG_KEY] = qwen4_fit.mtp_spec_k((gpu or {}).get("name"), model, "metal")
+    if vision_ok:                                                       # pictures: strata-vision reads the converted mmproj with the Metal tower (the server adds --vision handling)
+        cfg["vision"] = qwen4_family.metal_vision_section(reader, mp, vision_tokens(getattr(a, "vision_tokens", None), "gpu", None))
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    if a.browser is not None:
+        cfg["open_browser"] = a.browser
+    cfg_path = home() / f"strata-{tag.lower()}.json"
+    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
+    script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
+    ok(f"start script: {script.name}")
+    say()
+    say("All set.")
+    say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: {qwen4_family.FAMILY})")
+    say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
+    say(f"  Effort:           {qwen4_family.EFFORT_WORDS[effort]} by default (how much it thinks; a request can ask the other way); change it with --effort off|low|high|xhigh")
+    say(f"  Next time:        just run ./setup.sh (or {script.name}) - it starts right away")
+    if a.no_start:
+        return 0
+    return start(cfg_path, port)
+
+
 def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     """Steps 2-7 for Qwen Qwen4-35B-A3B (QWEN4_FAMILIES): the build (recommended by strata_control/qwen4_fit.py for this PC's video memory and RAM, any build can be chosen), the PLE table
     (Q4, or Q8_0 when the RAM allows; --ple), the context, the engine of the shape q4_lite (component strata-q4-lite, fetched through the signed feed like a model shape's), the files
@@ -11670,7 +11870,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     mtp_mode = qwen4_mtp_mode(a)
     effort = qwen4_effort(a)
     ple_asked = qwen4_ple_choice(a)
-    rec = qwen4_fit.recommend(vram_gib, ram_gib, unified=unified)
+    rec = qwen4_fit.recommend(vram_gib, ram_gib, unified=unified, backend=backend)
     model = a.model
     if model and model not in qwen4_family.ALL_BUILDS:
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(qwen4_family.ALL_BUILDS))
@@ -11680,7 +11880,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
         else:
             say()
             say("  Builds (the PLE table and the other small files come with every one):")
-            for i, r in enumerate(qwen4_fit.rows(vram_gib, ram_gib, unified=unified), 1):
+            for i, r in enumerate(qwen4_fit.rows(vram_gib, ram_gib, unified=unified, backend=backend), 1):
                 say(f"  {i}) {r['build']:9s} {qwen4_family.BUILD_ABOUT[r['build']]}; download {r['download_gb']:.0f} GB   <- {qwen4_fit.MODE_WORDS[r['mode']]}"
                     + ("   (recommended)" if r["recommended"] else ""))
             for i, g in enumerate(qwen4_family.GGUF_BUILDS, len(qwen4_family.BUILDS) + 1):          # the fourth build is offered, never recommended
@@ -11694,10 +11894,10 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     if mtp_mode == "auto" and not qwen4_fit.mtp_auto_on(vram_gib, unified, model, (gpu or {}).get("name")):       # MTP Auto: on for a card of 6 GB or more and a unified pool, off below (qwen4_fit.MTP_AUTO_*)
         mtp_mode = "off"
         say("  " + qwen4_fit.mtp_auto_note(vram_gib, (gpu or {}).get("name")))
-    if model in qwen4_family.BUILDS and (vision or mtp_mode != "off") and not (qwen4_family.vision_ready(model) and qwen4_family.mtp_ready(model)):
-        if not qwen4_family.vision_ready(model):         # a .strata build: the engine takes neither --vision nor --mtp yet (it would exit 2): no flag, no key, no file
+    if model in qwen4_family.BUILDS and (vision or mtp_mode != "off") and not (qwen4_family.vision_ready(model, backend) and qwen4_family.mtp_ready(model, backend)):
+        if not qwen4_family.vision_ready(model, backend):         # a .strata build on the standalone host: the engine takes neither --vision nor --mtp yet (it would exit 2): no flag, no key, no file
             vision = False
-        if not qwen4_family.mtp_ready(model):
+        if not qwen4_family.mtp_ready(model, backend):
             mtp_mode = "off"
         say("  " + qwen4_family.STRATA_COMING_NOTE)
     ctx = a.context or qwen4_family.DEFAULT_CONTEXT
@@ -11717,6 +11917,9 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     if qwen4_family.is_gguf_build(model):              # the fourth build: Unsloth's GGUF, prepared at install (its own steps 2-7 below)
         return install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, model=model, ctx=ctx, tag=tag, folder=folder, own=own, backend=backend, vram_gib=vram_gib, ram_gib=ram_gib,
                                   unified=unified, vision=vision, mtp_mode=mtp_mode, effort=effort, loop_on=loop_on, ple_asked=ple_asked, kv=kv)
+    if qwen4_family.uses_metal_converter(model, backend):         # a .strata tier on a Mac: converted at install, runs on `strata` (Q4-METAL's flow: install_qwen4_metal)
+        return install_qwen4_metal(a, family, fam, gpu, port, adopted, model=model, ctx=ctx, tag=tag, folder=folder, own=own, vram_gib=vram_gib, ram_gib=ram_gib, unified=unified, mtp_mode=mtp_mode,
+                                   effort=effort, ple_asked=ple_asked, kv=kv, vision=vision)
     local_native = None
     if own and Path(a.gguf_dir).is_file() and Path(a.gguf_dir).suffix.lower() == ".strata" and Path(a.gguf_dir).name not in qwen4_family.FILES:
         local_native = Path(a.gguf_dir)                # the person's own .strata (a fine-tune or another build): used as it is, never hash-checked

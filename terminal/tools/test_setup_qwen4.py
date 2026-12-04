@@ -355,9 +355,7 @@ class Install(unittest.TestCase):
         _, w, says, _, _ = self.run_install(backend="hip", arch="gfx1100", vram_gb=24.0)
         self.assertEqual(w["cfg"]["backend"], "hip")
         self.assertTrue(any(s.startswith("warn") and "RDNA 3" in s for s in says), says)
-        _, w, says, _, _ = self.run_install(backend="metal", arch="apple-gpu", ram=64, vram_gb=0.0)
-        self.assertEqual(w["cfg"]["backend"], "metal")
-        self.assertTrue(any("one memory pool" in s for s in says), says)
+        # (a Mac: the .strata tiers are converted at install and run on `strata`: tools/test_setup_qwen4_mac.py)
         self.assertNotIn("backend", self.run_install()[1]["cfg"])               # NVIDIA: nothing extra
 
     def test_a_pc_that_cannot_hold_the_build_is_told_not_refused(self):
