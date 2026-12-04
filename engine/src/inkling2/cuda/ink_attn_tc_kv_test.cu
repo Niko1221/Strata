@@ -12,7 +12,8 @@
 //   default     STRATA_INK_TC_ATTN_KV8 unset: launch() refuses K8V8 / K8V4 (the old kernel keeps them), takes FP16 / FP8
 //   kv8         STRATA_INK_TC_ATTN_KV8=1: launch() takes K8V8 / K8V4 too
 //   minctx      STRATA_INK_TC_ATTN_MIN_CTX=100000 (above the test's capacity): launch() refuses every format
-// Usage: ink_attn_tc_kv_test [--ctx 32768,131072,262144] [--reps N] [--quick] [--short] [--gate default|kv8|minctx]
+//   rule        the 0.2.26 default rule (by_rule = true, capacity 65536): takes FP8 only, one-token step only, nothing below 65536 positions
+// Usage: ink_attn_tc_kv_test [--ctx 32768,131072,262144] [--reps N] [--quick] [--short] [--gate default|kv8|minctx|rule]
 // Exit code 0 = pass, 77 = no usable GPU (sm_80+ needed), anything else = failure.
 #include "ink_attn.cuh"
 #include "ink_attn_tc.cuh"
@@ -229,7 +230,7 @@ static const char* fmt_name(int f) { return f == 0 ? "fp16" : f == 1 ? "fp8 " : 
 // the gates: what launch() takes with the environment of this process (force_ref stays -1 = the part switch decides)
 static int run_gate(const std::string& mode) {
     Bufs b;
-    const int cap = 4096;
+    const int cap = (mode == "rule") ? 65536 : 4096;   // the default rule needs a K/V capacity of tcattn::kRuleMinCtx positions
     int fails = 0;
     float *q, *rel, *sk, *pm, *pl, *po;
     int32_t* pos;
@@ -243,14 +244,30 @@ static int run_gate(const std::string& mode) {
         if (!alloc_kv(b, fmt, cap)) return 2;
         if (b.kv.k_f8) { cudaMemset(b.kv.k_f8, 0, (size_t)cap * kInkKVHeads * kInkHeadDim); cudaMemset(b.kv.v_f8, 0, (size_t)cap * kInkKVHeads * kInkHeadDim / (fmt == 3 ? 2 : 1));
                          cudaMemset(b.kv.k_sc, 0, (size_t)cap * kInkKVHeads * 4); cudaMemset(b.kv.v_sc, 0, (size_t)cap * kInkKVHeads * 4); }
-        const bool took = strata::ink::tcattn::launch(0, q, rel, sk, b.kv, nullptr, 0, pos, nullptr, nullptr, nullptr, nullptr, 0, pm, pl, po, 1);
+        const bool by_rule = (mode == "rule");
+        const bool took = strata::ink::tcattn::launch(0, q, rel, sk, b.kv, nullptr, 0, pos, nullptr, nullptr, nullptr, nullptr, 0, pm, pl, po, 1, 0, 0,
+                                                      strata::ink::tcattn::nbuf_cfg(), strata::ink::tcattn::depth_cfg(), by_rule);
         cudaDeviceSynchronize();
         bool want;
         if (mode == "minctx") want = false;
+        else if (mode == "rule") want = (fmt == 1);   // the default rule: FP8 only (FP16 is the card set's business, K8V8 / K8V4 stay opt-in)
         else if (mode == "kv8") want = true;
         else want = (fmt <= 1);
         std::printf("gate %-7s %s: launch() %s (expected %s) %s\n", mode.c_str(), fmt_name(fmt), took ? "takes" : "refuses", want ? "takes" : "refuses", took == want ? "ok" : "FAIL");
         fails += (took != want);
+        if (by_rule && fmt == 1) {   // the rule is the one-token step only, and needs the capacity
+            const bool took2 = strata::ink::tcattn::launch(0, q, rel, sk, b.kv, nullptr, 0, pos, nullptr, nullptr, nullptr, nullptr, 0, pm, pl, po, 2, 0, 0,
+                                                           strata::ink::tcattn::nbuf_cfg(), strata::ink::tcattn::depth_cfg(), true);
+            cudaDeviceSynchronize();
+            std::printf("gate rule   fp8  M=2: launch() %s (expected refuses) %s\n", took2 ? "takes" : "refuses", took2 ? "FAIL" : "ok");
+            fails += took2 ? 1 : 0;
+            InkKvVisitDesc low = b.kv; low.cap_pos = strata::ink::tcattn::kRuleMinCtx - 1;
+            const bool took3 = strata::ink::tcattn::launch(0, q, rel, sk, low, nullptr, 0, pos, nullptr, nullptr, nullptr, nullptr, 0, pm, pl, po, 1, 0, 0,
+                                                           strata::ink::tcattn::nbuf_cfg(), strata::ink::tcattn::depth_cfg(), true);
+            cudaDeviceSynchronize();
+            std::printf("gate rule   fp8  cap %d: launch() %s (expected refuses) %s\n", low.cap_pos, took3 ? "takes" : "refuses", took3 ? "FAIL" : "ok");
+            fails += took3 ? 1 : 0;
+        }
         free_kv(b);
     }
     cudaFree(q); cudaFree(rel); cudaFree(sk); cudaFree(pm); cudaFree(pl); cudaFree(po); cudaFree(pos);

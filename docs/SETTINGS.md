@@ -240,7 +240,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_INK_STRIXHALO_ZEN5` | text | AMD | - |
 | `STRATA_INK_TAIL_SKIP` | on / off | NVIDIA and AMD, Intel Arc | [INKLING_TURBO.md](INKLING_TURBO.md), [INTEL_ARC.md](INTEL_ARC.md) |
 | `STRATA_INK_TC_ATTN_DEPTH` | on / off | NVIDIA and AMD | [INKLING_SM120.md](INKLING_SM120.md) |
-| `STRATA_INK_TC_ATTN_KV8` | on / off | NVIDIA and AMD | - |
+| `STRATA_INK_TC_ATTN_KV8` | on / off | NVIDIA and AMD | [INKLING_SM120.md](INKLING_SM120.md) |
 | `STRATA_INK_TC_ATTN_NBUF` | on / off | NVIDIA and AMD | [INKLING_SM120.md](INKLING_SM120.md) |
 | `STRATA_INK_TC_ATTN_SPLITS` | number | NVIDIA and AMD | - |
 | `STRATA_INK_TOPUP_MAXB` | number | AMD | - |
@@ -489,7 +489,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (187)
+## Switches that go back to earlier behaviour (188)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -503,8 +503,8 @@ version made it the default.
 | `STRATA_BATCH_MTP_SERIAL` | on / off | NVIDIA and AMD | v0.2.16 | [BATCHING.md](BATCHING.md) |
 | `STRATA_CONVERT_THREADS` | number | NVIDIA and AMD | v0.2.17 | - |
 | `STRATA_DEFAULTS` | on / off | NVIDIA and AMD | v0.2.16 | [AMD_HIP.md](AMD_HIP.md), [BATCHING.md](BATCHING.md), [DETAILS.md](DETAILS.md) |
-| `STRATA_DENSE_GEMM_ESIMD` | on / off | Intel Arc | - | - |
-| `STRATA_DENSE_GEMM_PK` | on / off | Intel Arc | - | - |
+| `STRATA_DENSE_GEMM_ESIMD` | on / off | Intel Arc | v0.2.25 | - |
+| `STRATA_DENSE_GEMM_PK` | on / off | Intel Arc | v0.2.25 | - |
 | `STRATA_DEQUANT_WIDE` | number | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md), [OLDER_GPUS.md](OLDER_GPUS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
 | `STRATA_DF2_ATTN_TC` | on / off | NVIDIA and AMD | v0.2.19 | - |
 | `STRATA_DF2_CTX_BATCH` | on / off | NVIDIA and AMD | v0.2.19 | - |
@@ -532,43 +532,43 @@ version made it the default.
 | `STRATA_IL_PAD` | number | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_INK_5090_DRAFTPOL` | text | NVIDIA | v0.2.24 | - |
 | `STRATA_INK_5090_PF_ATOMIC` | on / off | NVIDIA and AMD | v0.2.24 | - |
-| `STRATA_INK_B70_OFF` | text | Intel Arc | - | - |
+| `STRATA_INK_B70_OFF` | text | Intel Arc | v0.2.25 | - |
 | `STRATA_INK_CHUNK_AUTO` | number | NVIDIA and AMD | v0.2.21 | - |
-| `STRATA_INK_DF2_NO_Q4_SCREEN` | on / off | Intel Arc | - | - |
-| `STRATA_INK_ELASTIC_COMPACT` | text | NVIDIA and AMD | - | - |
-| `STRATA_INK_ELASTIC_EXPERTS` | on / off | NVIDIA and AMD | - | [INKLING_KV.md](INKLING_KV.md) |
-| `STRATA_INK_ELASTIC_MACRO_HOST` | on / off | NVIDIA and AMD | - | - |
-| `STRATA_INK_ELASTIC_MULTI` | on / off | AMD | - | - |
-| `STRATA_INK_ELASTIC_STAGE` | on / off | AMD | - | - |
+| `STRATA_INK_DF2_NO_Q4_SCREEN` | on / off | Intel Arc | v0.2.25 | - |
+| `STRATA_INK_ELASTIC_COMPACT` | text | NVIDIA and AMD | v0.2.25 | - |
+| `STRATA_INK_ELASTIC_EXPERTS` | on / off | NVIDIA and AMD | v0.2.25 | [INKLING_KV.md](INKLING_KV.md) |
+| `STRATA_INK_ELASTIC_MACRO_HOST` | on / off | NVIDIA and AMD | v0.2.25 | - |
+| `STRATA_INK_ELASTIC_MULTI` | on / off | AMD | v0.2.25 | - |
+| `STRATA_INK_ELASTIC_STAGE` | on / off | AMD | v0.2.25 | - |
 | `STRATA_INK_EXACT_GRAPH` | on / off | NVIDIA and AMD | v0.2.21 | - |
 | `STRATA_INK_EXACT_ROWS` | on / off | AMD | v0.2.21 | - |
 | `STRATA_INK_GGUF_CHUNK256` | on / off | NVIDIA and AMD | v0.2.23 | - |
 | `STRATA_INK_GGUF_COMPACT` | on / off | NVIDIA and AMD | v0.2.23 | - |
 | `STRATA_INK_GGUF_SPEC` | on / off | NVIDIA and AMD | v0.2.23 | - |
-| `STRATA_INK_INTELARC_NO_Q8_UNEMBED` | on / off | Intel Arc | - | - |
+| `STRATA_INK_INTELARC_NO_Q8_UNEMBED` | on / off | Intel Arc | v0.2.25 | - |
 | `STRATA_INK_IQ4NL_TC` | on / off | NVIDIA and AMD | v0.2.23 | - |
 | `STRATA_INK_IQ_TC` | on / off | NVIDIA and AMD | v0.2.23 | - |
 | `STRATA_INK_IQ_TC_MASK` | number | NVIDIA and AMD | v0.2.23 | - |
 | `STRATA_INK_KEEP_MAPPED_PAGES` | on / off | NVIDIA and AMD | v0.2.21 | - |
 | `STRATA_INK_KV_VMM` | on / off | NVIDIA and AMD | v0.2.24 | [INKLING_KV.md](INKLING_KV.md) |
-| `STRATA_INK_LANE_PROBE_OLD` | on / off | NVIDIA and AMD | - | [INKLING_KV.md](INKLING_KV.md) |
+| `STRATA_INK_LANE_PROBE_OLD` | on / off | NVIDIA and AMD | v0.2.25 | [INKLING_KV.md](INKLING_KV.md) |
 | `STRATA_INK_MOE_V1` | on / off | NVIDIA and AMD | v0.2.21 | - |
-| `STRATA_INK_NO_B70_DEFAULTS` | on / off | Intel Arc | - | - |
-| `STRATA_INK_NO_B70_KERNELS` | on / off | Intel Arc | - | - |
+| `STRATA_INK_NO_B70_DEFAULTS` | on / off | Intel Arc | v0.2.25 | - |
+| `STRATA_INK_NO_B70_KERNELS` | on / off | Intel Arc | v0.2.25 | - |
 | `STRATA_INK_NO_CAND` | on / off | NVIDIA and AMD | v0.2.21 | - |
-| `STRATA_INK_NO_DF2_XMX_SCR` | text | Intel Arc | - | - |
-| `STRATA_INK_NO_EXACT_XMX` | on / off | Intel Arc | - | - |
-| `STRATA_INK_NO_EXACT_XMX_ATTN` | on / off | Intel Arc | - | - |
-| `STRATA_INK_NO_GGUF_DP4A` | on / off | Intel Arc | - | - |
-| `STRATA_INK_NO_GRAPH_WARMUP` | on / off | Intel Arc | - | - |
-| `STRATA_INK_NO_PLD` | text | Intel Arc | - | - |
-| `STRATA_INK_NO_Q8_XMX` | text | Intel Arc | - | - |
-| `STRATA_INK_NO_QUEST` | text | Intel Arc | - | - |
-| `STRATA_INK_NO_SG32_MOE` | text | Intel Arc | - | - |
-| `STRATA_INK_NO_SPEC_TREE` | on / off | Intel Arc | - | - |
-| `STRATA_INK_NO_TURBO_CODA_SF4` | on / off | Intel Arc | - | - |
-| `STRATA_INK_NO_XMX_ATTN` | text | Intel Arc | - | - |
-| `STRATA_INK_NO_XMX_SPLITK` | text | Intel Arc | - | - |
+| `STRATA_INK_NO_DF2_XMX_SCR` | text | Intel Arc | v0.2.25 | - |
+| `STRATA_INK_NO_EXACT_XMX` | on / off | Intel Arc | v0.2.25 | - |
+| `STRATA_INK_NO_EXACT_XMX_ATTN` | on / off | Intel Arc | v0.2.25 | - |
+| `STRATA_INK_NO_GGUF_DP4A` | on / off | Intel Arc | v0.2.25 | - |
+| `STRATA_INK_NO_GRAPH_WARMUP` | on / off | Intel Arc | v0.2.25 | - |
+| `STRATA_INK_NO_PLD` | text | Intel Arc | v0.2.25 | - |
+| `STRATA_INK_NO_Q8_XMX` | text | Intel Arc | v0.2.25 | - |
+| `STRATA_INK_NO_QUEST` | text | Intel Arc | v0.2.25 | - |
+| `STRATA_INK_NO_SG32_MOE` | text | Intel Arc | v0.2.25 | - |
+| `STRATA_INK_NO_SPEC_TREE` | on / off | Intel Arc | v0.2.25 | - |
+| `STRATA_INK_NO_TURBO_CODA_SF4` | on / off | Intel Arc | v0.2.25 | - |
+| `STRATA_INK_NO_XMX_ATTN` | text | Intel Arc | v0.2.25 | - |
+| `STRATA_INK_NO_XMX_SPLITK` | text | Intel Arc | v0.2.25 | - |
 | `STRATA_INK_OOM_RETRY` | number | NVIDIA and AMD | v0.2.21 | - |
 | `STRATA_INK_PF_TILE` | on / off | NVIDIA and AMD | v0.2.21 | - |
 | `STRATA_INK_PIN_GB` | on / off | NVIDIA and AMD | v0.2.21 | - |
@@ -583,34 +583,35 @@ version made it the default.
 | `STRATA_INK_SM120_PF` | number | NVIDIA | v0.2.21 | - |
 | `STRATA_INK_SM120_PFQ` | on / off | NVIDIA | v0.2.23 | - |
 | `STRATA_INK_SPLIT` | on / off | NVIDIA and AMD | v0.2.21 | - |
+| `STRATA_INK_TC_ATTN_DEFAULT` | on / off | NVIDIA and AMD | - | [INKLING_SM120.md](INKLING_SM120.md) |
 | `STRATA_INK_TIER` | on / off | NVIDIA and AMD | v0.2.21 | - |
-| `STRATA_INK_VRAM_GUARD` | on / off | NVIDIA and AMD | - | [INKLING_KV.md](INKLING_KV.md) |
+| `STRATA_INK_VRAM_GUARD` | on / off | NVIDIA and AMD | v0.2.25 | [INKLING_KV.md](INKLING_KV.md) |
 | `STRATA_IQ_MT_MIN` | on / off | NVIDIA and AMD, CPU | v0.2.16 | [BATCHING.md](BATCHING.md), [DETAILS.md](DETAILS.md), [OLDER_GPUS.md](OLDER_GPUS.md) |
 | `STRATA_KEEP_MAPPING` | on / off | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_KV_HOST_DMA` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |
-| `STRATA_L32_BIGSLOTS` | on / off | NVIDIA and AMD | - | - |
-| `STRATA_L32_BUFFERED` | on / off | NVIDIA and AMD | - | - |
-| `STRATA_L32_GATE_ROWS` | on / off | NVIDIA and AMD | - | - |
-| `STRATA_L32_LAZY_KV` | on / off | NVIDIA and AMD | - | - |
-| `STRATA_L32_MLA_EXPANDED` | on / off | NVIDIA and AMD | - | - |
-| `STRATA_L32_MLA_EXP_MODE` | number | Intel Arc | - | - |
-| `STRATA_L32_MLA_FD_ORIG` | on / off | Intel Arc | - | - |
-| `STRATA_L32_MTP_FLOOR` | on / off | NVIDIA and AMD | - | - |
-| `STRATA_L32_MTP_GROUPED` | on / off | NVIDIA and AMD | - | - |
-| `STRATA_L32_MTP_PLAIN` | on / off | NVIDIA and AMD | - | - |
-| `STRATA_L32_MTP_POOL` | on / off | NVIDIA and AMD | - | - |
-| `STRATA_L32_PF_VERIFY` | number | NVIDIA and AMD | - | - |
-| `STRATA_L32_PRELOAD` | on / off | NVIDIA and AMD | - | - |
-| `STRATA_L32_SPAN_HINT` | number | NVIDIA and AMD | - | - |
-| `STRATA_L32_SPEC_SPAN` | on / off | NVIDIA and AMD | - | - |
-| `STRATA_L32_TIER_GROUPED_OFF` | on / off | NVIDIA and AMD | - | - |
-| `STRATA_L32_W2_PACK` | number | NVIDIA and AMD | - | - |
+| `STRATA_L32_BIGSLOTS` | on / off | NVIDIA and AMD | v0.2.25 | - |
+| `STRATA_L32_BUFFERED` | on / off | NVIDIA and AMD | v0.2.25 | - |
+| `STRATA_L32_GATE_ROWS` | on / off | NVIDIA and AMD | v0.2.25 | - |
+| `STRATA_L32_LAZY_KV` | on / off | NVIDIA and AMD | v0.2.25 | - |
+| `STRATA_L32_MLA_EXPANDED` | on / off | NVIDIA and AMD | v0.2.25 | - |
+| `STRATA_L32_MLA_EXP_MODE` | number | Intel Arc | v0.2.25 | - |
+| `STRATA_L32_MLA_FD_ORIG` | on / off | Intel Arc | v0.2.25 | - |
+| `STRATA_L32_MTP_FLOOR` | on / off | NVIDIA and AMD | v0.2.25 | - |
+| `STRATA_L32_MTP_GROUPED` | on / off | NVIDIA and AMD | v0.2.25 | - |
+| `STRATA_L32_MTP_PLAIN` | on / off | NVIDIA and AMD | v0.2.25 | - |
+| `STRATA_L32_MTP_POOL` | on / off | NVIDIA and AMD | v0.2.25 | - |
+| `STRATA_L32_PF_VERIFY` | number | NVIDIA and AMD | v0.2.25 | - |
+| `STRATA_L32_PRELOAD` | on / off | NVIDIA and AMD | v0.2.25 | - |
+| `STRATA_L32_SPAN_HINT` | number | NVIDIA and AMD | v0.2.25 | - |
+| `STRATA_L32_SPEC_SPAN` | on / off | NVIDIA and AMD | v0.2.25 | - |
+| `STRATA_L32_TIER_GROUPED_OFF` | on / off | NVIDIA and AMD | v0.2.25 | - |
+| `STRATA_L32_W2_PACK` | number | NVIDIA and AMD | v0.2.25 | - |
 | `STRATA_MEM_CREDIT_INACTIVE` | text | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_METAL_LDB` | on / off | Mac | v0.2.16 | - |
 | `STRATA_METAL_MTP_OVERLAP` | on / off | Mac | v0.2.16 | - |
 | `STRATA_METAL_MTP_Q8` | on / off | Mac | v0.2.16 | [MAC.md](MAC.md) |
 | `STRATA_METAL_WRAP_PLE` | on / off | Mac | v0.2.16 | - |
-| `STRATA_MLA_MMA` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_MLA_MMA` | on / off | NVIDIA and AMD | v0.2.25 | - |
 | `STRATA_MMVQ_A2` | number | Intel Arc | v0.2.16 | [INTEL.md](INTEL.md) |
 | `STRATA_MMVQ_IL` | on / off | NVIDIA and AMD | v0.2.16 | [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md), [OLDER_GPUS.md](OLDER_GPUS.md), [README.md](bench-results/2026-10-07-v100-decode-kernels/README.md) |
 | `STRATA_MMVQ_IL_SM80` | text | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md), [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
