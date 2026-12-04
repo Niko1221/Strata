@@ -153,7 +153,7 @@ inline bool parse_manifest(const std::string& text, Manifest& m, std::string& er
         m.geometry = detail::gets(man, "geometry");
         m.format = detail::gets(man, "format");
         m.shard_role = detail::gets(man, "shard_role");
-        m.n_moe = m.cfg.n_layers;
+        m.n_moe = m.shard_role.rfind("mtp", 0) == 0 ? 1 : m.cfg.n_layers;   // the MTP sidecar holds the experts of its one layer
         m.n_experts_per_layer = detail::geti(man, "num_experts", m.cfg.n_exp);
         if (const json::JVal* h = man.get("hot_expert_ids")) for (const auto& v : h->a) m.hot_expert_ids.push_back((int)v.i());
         detail::load_table(man.get("trunk_tensors"), m.trunk);
