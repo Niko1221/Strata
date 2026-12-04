@@ -102,8 +102,14 @@ public:
                 cudaMemset(pj_q_, 0, (size_t) 2 * c.q_dim() * 4); cudaMemset(pj_k_, 0, (size_t) c.kv_dim() * 4); cudaMemset(pj_v_, 0, (size_t) c.kv_dim() * 4);
                 cudaMemset(pj_ix_, 0, (size_t) as_.ix_width() * 4);
                 attn_decode_set_pos(as_, dec_, 0, 0);
-                if (!attn_decode_dev(as_, attn_[first].w, attn_[first].st, asc_, dec_, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, 0, err)) return false;
-                MX_CK(cudaDeviceSynchronize(), err);
+                if (!attn_decode_dev(as_, attn_[first].w, attn_[first].st, asc_, dec_, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, 0, err)) {
+                    std::fprintf(stderr, "q4lite: graph-capturable attention decode unavailable (%s): attention layers stay eager\n", err.c_str());
+                    err.clear();
+                    cudaGetLastError();
+                    dec_ok_ = false;
+                } else {
+                    MX_CK(cudaDeviceSynchronize(), err);
+                }
             }
         }
         reset();
@@ -111,6 +117,7 @@ public:
         return true;
     }
 
+    bool dec_ok_ = true;   // the device-position decode attention passed its warm-up
     void destroy() override {
         if (arena_) { cudaDeviceSynchronize(); cudaFree(arena_); arena_ = nullptr; }
         if (global_) { attn_global_release(); global_ = false; }
@@ -180,7 +187,7 @@ public:
         return true;
     }
 
-    bool decode_graph_ok() const override { return m_ != nullptr && !verify_mode_; }
+    bool decode_graph_ok() const override { return m_ != nullptr && !verify_mode_ && dec_ok_; }
 
     // the position of the next decode token goes to the device (one 1-thread kernel); the host trackers move to the position after it
     bool set_decode_pos(int pos, cudaStream_t s, std::string& err) override {
