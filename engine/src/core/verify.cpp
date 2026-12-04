@@ -3020,14 +3020,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         bool sg_ready = false;
 #ifdef STRATA_Q4_OPT
         bool plan_fused = false;
-        // Preserve the upstream opt-in Qwen4 native router and its plan fusion.
+        // the batched native router: Flash-Next's 512 x 10 for 2+ rows; on the q4_lite shape (qwen4-opt) the 256 x 8 for 1+ rows
         const bool route_native_multi = dec_batch && w_router != nullptr && native_router_enabled() &&
                                         ((n > 1 && NE == 512 && K == 10) || (n >= 1 && strata::core::q4_router_fast(NE, K)));
 #endif
 #if !defined(STRATA_USE_HIP)
         // Keep the generic FP64 router for Qwen when the upstream native or LoRA path is not selected.
         const char* qwen_route_win = std::getenv("STRATA_ROUTE_WIN");
-        const bool qwen_batched_router = dec_batch && w_router != nullptr && NE == 256 && K == 8 &&
+        const bool qwen_batched_router = dec_batch && w_router != nullptr &&
+            w_router->kind == WeightKind::Bf16InF32 && w_router->data != nullptr && NE == 256 && K == 8 &&
             layer_native_bf16_enabled() && (!qwen_route_win || qwen_route_win[0] != '0') &&
             !std::getenv("STRATA_CUDA_ROUTER_OLD") && !std::getenv("STRATA_ROUTE_PER_TOKEN") &&
             !std::getenv("STRATA_ROUTE_PROJ_PER_TOKEN")
@@ -3040,7 +3041,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             ;
         if (qwen_batched_router) {
             try {
-                if (w_sgi != nullptr)
+                if (w_sgi != nullptr && w_sgi->kind == WeightKind::Bf16InF32 && w_sgi->data != nullptr)
                     sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
                                                              logits_ + tb * NE, NE, N, NE, n,
                                                              (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
