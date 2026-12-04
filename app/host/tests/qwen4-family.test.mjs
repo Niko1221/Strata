@@ -3,14 +3,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import {
   QWEN4_ARCH, QWEN4_FAMILY, QWEN4_COMPONENT, QWEN4_MODELS, QWEN4_EFFORTS, QWEN4_DEFAULT_EFFORT, QWEN4_EFFORT_MENU, QWEN4_LOOP_FLAGS, QWEN4_LOOP_KEY, QWEN4_LOOP_FILE, QWEN4_LOOP_STEPS, QWEN4_READY_S,
   isQwen4, isQwen4Family, isQwen4Instance, qwen4VisionShard, withoutQwen4Vision, qwen4EffortWord, qwen4EffortChoice, qwen4MtpChoice, qwen4MtpPatch, qwen4LoopChoice, qwen4LoopArgs,
-  withoutQwen4Loop, qwen4WithLoop, qwen4LoopCoda, QWEN4_KV_CHOICES, QWEN4_KV_DEFAULT, QWEN4_KV_READY, QWEN4_KV_BACKENDS, qwen4KvChoices, qwen4KvDefault, qwen4KvPick, QWEN4_STRATA_READY, QWEN4_STRATA_METAL_READY, qwen4MtpReady, qwen4VisionReady, qwen4MtpReadyFor, qwen4VisionReadyFor, QWEN4_STRATA_LOOP_FLAGS, QWEN4_STRATA_COMING_LABEL, QWEN4_STRATA_COMING_NOTE, QWEN4_LOOP_READY, qwen4LoopReady, qwen4LoopSource, qwen4BuildOfConfig, qwen4LoopReadyFor, QWEN4_LOOP_COMING_LABEL, qwen4ModelArg, QWEN4_GGUF_BUILD, QWEN4_GGUF_TITLE, QWEN4_ALL_BUILDS, isQwen4GgufBuild,
+  withoutQwen4Loop, qwen4WithLoop, qwen4LoopCoda, QWEN4_KV_CHOICES, QWEN4_KV_DEFAULT, QWEN4_KV_READY, QWEN4_KV_BACKENDS, QWEN4_KV_BACKEND_CHOICES, QWEN4_KV_MAC_NOTE, qwen4KvChoices, qwen4KvDefault, qwen4KvPick, QWEN4_STRATA_READY, QWEN4_STRATA_METAL_READY, qwen4MtpReady, qwen4VisionReady, qwen4MtpReadyFor, qwen4VisionReadyFor, QWEN4_STRATA_LOOP_FLAGS, QWEN4_STRATA_COMING_LABEL, QWEN4_STRATA_COMING_NOTE, QWEN4_LOOP_READY, qwen4LoopReady, qwen4LoopSource, qwen4BuildOfConfig, qwen4LoopReadyFor, QWEN4_LOOP_COMING_LABEL, qwen4ModelArg, QWEN4_GGUF_BUILD, QWEN4_GGUF_TITLE, QWEN4_ALL_BUILDS, isQwen4GgufBuild,
 } from '../server/qwen4.mjs';
 import { isLing32, ling32EffortWord } from '../server/ling32.mjs';
 import { isNativeStrata, isNativeStrataFamily, nativeStrataVisionShard, withoutNativeStrataVision } from '../server/native-strata.mjs';
@@ -230,14 +230,17 @@ test('Loop (2 steps) is off by default and is the key plus the two flags, or nei
   const on = qwen4WithLoop(q4Cfg, 'on', '/m/Qwen4-35B-A3B-Loop.safetensors', true);       // the engine supports Loop: the switch's on behaviour
   assert.equal(on[QWEN4_LOOP_KEY], '/m/Qwen4-35B-A3B-Loop.safetensors');
   assert.equal(qwen4LoopChoice(on), 'on');
-  assert.deepEqual(on.args.slice(-6), ['--loop-adapter', '/m/Qwen4-35B-A3B-Loop.safetensors', '--loop-passes', '2', '--loop-coda', 'compact'], 'Q4-LOOP\'s flags, the Compact build: the compact coda');
-  assert.ok(on.args.includes('--loop-direct-t1'), 'the server\'s direct flag is there with Loop on');
-  assert.equal(on.args.filter(a => a === '--loop-direct-t1').length, 1);
-  assert.deepEqual(on.user_args, ['--loop-adapter', '/m/Qwen4-35B-A3B-Loop.safetensors', '--loop-passes', '2', '--loop-coda', 'compact'], 'a later setup run keeps it (the bare flag is only in args)');
-  assert.deepEqual(qwen4LoopArgs(['--ctx', '1'], '/x', '/m/Qwen4-35B-A3B-Compact.strata'), ['--ctx', '1', '--loop-adapter', '/x', '--loop-passes', '2', '--loop-coda', 'compact', '--loop-direct-t1']);
-  assert.deepEqual(qwen4LoopArgs(['--ctx', '1', '--loop-adapter', '/old', '--loop-passes', '4', '--loop-coda', 'compact', '--loop-direct-t1'], '/x', '/m/Qwen4-35B-A3B-Ultra.strata'), ['--ctx', '1', '--loop-adapter', '/x', '--loop-passes', '2', '--loop-coda', 'universal', '--loop-direct-t1'], 'never twice; universal for every build but Compact');
+  assert.deepEqual(on.args.slice(-4), ['--loop-adapter', '/m/Qwen4-35B-A3B-Loop.safetensors', '--loop-passes', '2'], 'Q4-LOOP\'s flags for the standalone strata-q4-lite (Compact): the two flags only, the engine picks the coda');
+  assert.ok(!on.args.includes('--loop-direct-t1') && !on.args.includes('--loop-coda'), 'neither the coda nor the direct flag go to strata-q4-lite (the server itself sends loop_passes=1 for thinking off)');
+  assert.deepEqual(on.user_args, ['--loop-adapter', '/m/Qwen4-35B-A3B-Loop.safetensors', '--loop-passes', '2'], 'a later setup run keeps it');
+  assert.deepEqual(qwen4LoopArgs(['--ctx', '1'], '/x', '/m/Qwen4-35B-A3B-Compact.strata'), ['--ctx', '1', '--loop-adapter', '/x', '--loop-passes', '2']);
+  assert.deepEqual(qwen4LoopArgs(['--ctx', '1'], '/x', '/m/trunk40.gguf'), ['--ctx', '1', '--loop-adapter', '/x', '--loop-passes', '2', '--loop-coda', 'universal', '--loop-direct-t1'], 'the GGUF build keeps the coda and the direct flag');
+  assert.deepEqual(qwen4LoopArgs(['--ctx', '1', '--loop-adapter', '/old', '--loop-passes', '4', '--loop-coda', 'compact', '--loop-direct-t1'], '/x', '/m/Qwen4-35B-A3B-Ultra.strata'), ['--ctx', '1', '--loop-adapter', '/x', '--loop-passes', '2']);
   for (const m of ['/m/Qwen4-35B-A3B-Balanced.strata', '/m/Qwen4-35B-A3B-Ultra.strata', '/m/trunk40.gguf', null]) assert.equal(qwen4LoopCoda(m), 'universal', String(m));
   assert.equal(qwen4LoopCoda('C:\\m\\Qwen4-35B-A3B-Compact.strata'), 'compact');
+  assert.deepEqual(qwen4LoopArgs(['--ctx', '1'], '/x', '/m/Qwen4-35B-A3B-Compact.strata', 'metal'), ['--ctx', '1', '--loop-adapter', '/x', '--loop-passes', '2', '--loop-coda', 'compact', '--loop-direct-t1'], 'a Mac tier: the qwen4exp `strata` spelling with the tier coda');
+  assert.deepEqual(qwen4LoopArgs(['--ctx', '1'], '/x', '/m/Qwen4-35B-A3B-Ultra.strata', 'metal'), ['--ctx', '1', '--loop-adapter', '/x', '--loop-passes', '2', '--loop-coda', 'universal', '--loop-direct-t1']);
+  assert.deepEqual(qwen4LoopArgs(['--ctx', '1'], '/x', '/m/Qwen4-35B-A3B-Compact.strata', 'hip'), ['--ctx', '1', '--loop-adapter', '/x', '--loop-passes', '2'], 'the standalone host on AMD: the two flags');
   assert.deepEqual(qwen4LoopArgs(['--ctx', '1'], null), ['--ctx', '1'], 'off passes nothing');
   const off = qwen4WithLoop(on, 'off', null);
   assert.equal(QWEN4_LOOP_KEY in off, false);
@@ -384,10 +387,10 @@ test('Loop (2 steps) is "coming" per model source and backend: one table, the Py
   assert.deepEqual({ ...QWEN4_LOOP_READY }, table, 'server/qwen4.mjs mirrors the Python table');
   const qwen4Screen = await bundle('./src/lib/qwen4');
   assert.deepEqual({ ...qwen4Screen.QWEN4_LOOP_READY }, table, 'src/lib/qwen4.ts mirrors it');
-  assert.deepEqual(Object.entries(table).filter(([, v]) => v).map(([k]) => k), ['gguf/cuda', 'gguf/metal'], 'only the Unsloth GGUF build on CUDA and on Metal is ready in this release; every other combination is "coming"');
+  assert.deepEqual(Object.entries(table).filter(([, v]) => v).map(([k]) => k).sort(), ['gguf/cuda', 'gguf/metal', 'strata/cuda', 'strata/hip', 'strata/metal'], 'the GGUF build on CUDA and on Metal and the .strata builds on CUDA, HIP and Metal are ready in this release; every other combination is "coming"');
   assert.equal(QWEN4_LOOP_COMING_LABEL, /LOOP_COMING_LABEL = "([^"]+)"/.exec(family)[1]);
   // the rule, both mirrors: no backend means cuda, an unknown build or backend is false, UD-Q4_K_XL is the gguf source
-  const only = { ...table, 'gguf/cuda': true, 'gguf/metal': false };
+  const only = { ...table, 'gguf/cuda': true, 'gguf/metal': false, 'strata/cuda': false, 'strata/hip': false, 'strata/metal': false };       // the table as it was before the .strata Loop: only gguf / cuda
   for (const ready of [(b, be) => qwen4LoopReady(b, be, only), (b, be) => qwen4Screen.qwen4LoopReady(b, be, only)]) {
     assert.equal(ready('UD-Q4_K_XL'), true);
     assert.equal(ready('UD-Q4_K_XL', 'cuda'), true);
@@ -398,6 +401,10 @@ test('Loop (2 steps) is "coming" per model source and backend: one table, the Py
   }
   assert.deepEqual(['UD-Q4_K_XL', 'Compact', 'Ultra'].map(qwen4LoopSource), ['gguf', 'strata', 'strata']);
   assert.equal(qwen4LoopReady('UD-Q4_K_XL', 'cuda'), true, 'the shipped table: gguf / cuda is ready');
+  assert.equal(qwen4LoopReady('Compact', 'cuda'), true, 'and the .strata builds on cuda (the standalone host takes the Loop)');
+  assert.equal(qwen4LoopReady('Compact', 'hip'), true, 'the standalone host on AMD (runtime evidence: the R9700 only; RDNA2 / RDNA3 / gfx1151 compile-checked)');
+  assert.equal(qwen4LoopReady('Compact', 'metal'), true, 'a .strata tier on a Mac runs `strata` with the Loop');
+  assert.equal(qwen4LoopReady('UD-Q4_K_XL', 'hip'), false);
   // the build and backend of a saved run config
   assert.equal(qwen4BuildOfConfig({ model_name: 'qwen4-35b-a3b-ud-q4_k_xl' }), 'UD-Q4_K_XL');
   assert.equal(qwen4BuildOfConfig({ model_name: 'qwen4-35b-a3b-ultra' }), 'Ultra');
@@ -409,7 +416,7 @@ test('Loop (2 steps) is "coming" per model source and backend: one table, the Py
   assert.equal(qwen4LoopReadyFor(q4Cfg, only), false, 'a .strata build on cuda');
   // where it is not ready: on is written as off (no key, no flags), off changes nothing
   const path = '/m/Qwen4-35B-A3B-Loop.safetensors';
-  const coming = qwen4WithLoop(q4Cfg, 'on', path);
+  const coming = qwen4WithLoop(q4Cfg, 'on', path, qwen4LoopReadyFor(q4Cfg, only));
   assert.equal(coming[QWEN4_LOOP_KEY], undefined);
   assert.deepEqual(coming.args, q4Cfg.args);
   assert.equal(qwen4LoopChoice(coming), 'off');
@@ -449,7 +456,7 @@ test('a .strata build: the engine takes no MTP, pictures or Loop yet: one table 
   assert.deepEqual({ ...QWEN4_STRATA_READY }, optional, 'server/qwen4.mjs mirrors the Python table');
   const screen = await bundle('./src/lib/qwen4');
   assert.deepEqual({ ...screen.QWEN4_STRATA_READY }, optional, 'src/lib/qwen4.ts mirrors it');
-  assert.deepEqual(optional, { mtp: false, vision: false, loop: false }, 'none of them today');
+  assert.deepEqual(optional, { mtp: false, vision: false, loop: true }, 'only the Loop today (INT #48): the MTP worker and pictures are not in the engine yet');
   assert.equal(QWEN4_STRATA_COMING_NOTE, /STRATA_COMING_NOTE = "([^"]+)"/.exec(family)[1]);
   for (const ready of [qwen4MtpReady, qwen4VisionReady, screen.qwen4MtpReady, screen.qwen4VisionReady]) {
     for (const b of ['Compact', 'Balanced', 'Ultra']) assert.equal(ready(b), false, b);
@@ -461,7 +468,7 @@ test('a .strata build: the engine takes no MTP, pictures or Loop yet: one table 
   const metalTable = Object.fromEntries([...metalPython.matchAll(/"(\w+)":\s*(True|False)/g)].map(m => [m[1], m[2] === 'True']));
   assert.deepEqual({ ...QWEN4_STRATA_METAL_READY }, metalTable, 'server/qwen4.mjs mirrors the Python Mac table');
   assert.deepEqual({ ...screen.QWEN4_STRATA_METAL_READY }, metalTable, 'src/lib/qwen4.ts mirrors it');
-  assert.deepEqual(metalTable, { mtp: true, vision: true, loop: false });
+  assert.deepEqual(metalTable, { mtp: true, vision: true, loop: true });
   for (const ready of [qwen4MtpReady, qwen4VisionReady, screen.qwen4MtpReady, screen.qwen4VisionReady]) {
     for (const b of ['Compact', 'Balanced', 'Ultra']) {
       assert.equal(ready(b, undefined, 'metal'), true, `${b} on a Mac`);
@@ -509,7 +516,7 @@ test('a .strata build: the engine takes no MTP, pictures or Loop yet: one table 
   }
 });
 
-test('the K/V format: one table in the Python, the server and the screens; only what the engine takes is offered; int8 for the GGUF build, fp16 for the .strata builds', async () => {
+test('the K/V format: one table in the Python, the server and the screens; only what the engine takes is offered; int8 is the default of both, fp8 is NVIDIA first, a Mac is int8 only', async () => {
   const family = py('qwen4_family.py');
   const choices = /KV_CHOICES = \{"gguf": \[([^\]]*)\], "strata": \[([^\]]*)\]\}/.exec(family);
   const words = x => [...x.matchAll(/"([\w]+)"/g)].map(m => m[1]);
@@ -517,27 +524,80 @@ test('the K/V format: one table in the Python, the server and the screens; only 
   assert.deepEqual({ gguf: [...QWEN4_KV_CHOICES.gguf], strata: [...QWEN4_KV_CHOICES.strata] }, python, 'server/qwen4.mjs mirrors the Python list');
   const defaults = /KV_DEFAULT = \{"gguf": "(\w+)", "strata": "(\w+)"\}/.exec(family);
   assert.deepEqual({ ...QWEN4_KV_DEFAULT }, { gguf: defaults[1], strata: defaults[2] });
-  assert.deepEqual({ ...QWEN4_KV_DEFAULT }, { gguf: 'int8', strata: 'fp16' });
-  assert.deepEqual({ ...QWEN4_KV_READY }, { 'gguf/fp8': /KV_READY = \{\("gguf", "fp8"\): (True|False)\}/.exec(family)[1] === 'True' });
+  assert.deepEqual({ ...QWEN4_KV_DEFAULT }, { gguf: 'int8', strata: 'int8' }, 'int8 is the default of both sources (the .strata one only once it is ready)');
+  const block = /KV_READY = \{([^}]*)\}/.exec(family)[1];
+  const pyReady = Object.fromEntries([...block.matchAll(/\("(\w+)", "(\w+)"\): (True|False)/g)].map(m => [`${m[1]}/${m[2]}`, m[3] === 'True']));
+  assert.equal(Object.keys(pyReady).length, 10, 'every (source, format) has its own entry in the Python table');
+  assert.deepEqual({ ...QWEN4_KV_READY }, pyReady, 'server/qwen4.mjs mirrors the readiness table');
   assert.deepEqual({ ...QWEN4_KV_BACKENDS }, { fp8: ['cuda'] });
   const screen = await bundle('./src/lib/qwen4');
   assert.deepEqual({ gguf: [...screen.QWEN4_KV_CHOICES.gguf], strata: [...screen.QWEN4_KV_CHOICES.strata] }, python, 'src/lib/qwen4.ts mirrors it');
-  assert.deepEqual({ ...screen.QWEN4_KV_DEFAULT }, { gguf: 'int8', strata: 'fp16' });
+  assert.deepEqual({ ...screen.QWEN4_KV_DEFAULT }, { gguf: 'int8', strata: 'int8' });
   assert.deepEqual({ ...screen.QWEN4_KV_READY }, { ...QWEN4_KV_READY });
+  assert.deepEqual(pyReady, { 'gguf/fp16': true, 'gguf/int8': true, 'gguf/k8v4': true, 'gguf/q4_0': true, 'gguf/fp8': true, 'strata/fp16': true, 'strata/int8': true, 'strata/k8v4': true, 'strata/q4_0': true, 'strata/fp8': true },
+    'every format is ready on both engines (the standalone host\'s crash is fixed: f-0226-q4-kvfix); a package from before the fix is turned off in the one table');
   for (const choicesOf of [qwen4KvChoices, screen.qwen4KvChoices]) {
-    assert.deepEqual(choicesOf('UD-Q4_K_XL'), ['int8', 'fp16', 'k8v4', 'q4_0'], 'fp8 is not ready: not offered');
-    assert.ok(!choicesOf('UD-Q4_K_XL').includes('k8v8'));
-    for (const b of ['Compact', 'Balanced', 'Ultra']) assert.deepEqual(choicesOf(b), ['fp16'], b);
+    for (const b of ['UD-Q4_K_XL', 'Compact', 'Balanced', 'Ultra']) {
+      for (const be of [undefined, 'cuda']) assert.deepEqual(choicesOf(b, be), ['int8', 'fp16', 'k8v4', 'fp8', 'q4_0'], `${b}/${be}: all five on an NVIDIA card`);
+      assert.deepEqual(choicesOf(b, 'hip'), ['int8', 'fp16', 'k8v4', 'q4_0'], `${b}: fp8 is NVIDIA first`);
+      assert.ok(!choicesOf(b).includes('k8v8'));
+    }
   }
-  assert.equal(qwen4KvDefault('UD-Q4_K_XL'), 'int8');
-  assert.equal(qwen4KvDefault('Compact'), 'fp16');
+  for (const defaultOf of [qwen4KvDefault, screen.qwen4KvDefault]) for (const b of ['UD-Q4_K_XL', 'Compact', 'Balanced', 'Ultra']) assert.equal(defaultOf(b), 'int8', `${b}: int8 on both engines`);
   assert.equal(qwen4KvPick('UD-Q4_K_XL', 'cuda', 'q4_0'), 'q4_0');
-  assert.equal(qwen4KvPick('UD-Q4_K_XL', 'cuda', 'fp8'), 'int8', 'a format that is not offered falls back to the default');
-  assert.equal(qwen4KvPick('Compact', 'cuda', 'int8'), 'fp16', 'a .strata build keeps fp16');
+  assert.equal(qwen4KvPick('UD-Q4_K_XL', 'cuda', 'fp8'), 'fp8');
+  assert.equal(qwen4KvPick('UD-Q4_K_XL', 'hip', 'fp8'), 'int8', 'a format this card does not take falls back to the default');
+  assert.equal(qwen4KvPick('Compact', 'cuda', 'k8v4'), 'k8v4', 'a .strata build takes the same formats');
+  assert.equal(qwen4KvPick('UD-Q4_K_XL', 'cuda', '', 'k8v4'), 'k8v4', 'nobody chose: the catalog row\'s own (stepped down) format');
+  assert.equal(qwen4KvPick('UD-Q4_K_XL', 'cuda', 'q4_0', 'k8v4'), 'q4_0', 'the person\'s word wins over the row');
+  assert.equal(qwen4KvPick('Compact', 'cuda', '', null), 'int8');
   assert.equal(screen.qwen4KvPick('UD-Q4_K_XL', 'cuda', 'k8v4', ['int8', 'fp16']), 'int8', 'the catalog row decides when it names the list');
+  assert.equal(screen.qwen4KvPick('UD-Q4_K_XL', 'cuda', '', ['int8', 'k8v4'], 'k8v4'), 'k8v4');
+  // a Mac: the Metal window stores K/V as int8 only and ignores --kv (qwen4_family.py KV_BACKEND_CHOICES): one table in three places, the select shows the single value, one line says why
+  const mac = /KV_BACKEND_CHOICES = \{"metal": \[([^\]]*)\]\}/.exec(family);
+  assert.deepEqual({ metal: words(mac[1]) }, { metal: ['int8'] });
+  assert.deepEqual({ metal: [...QWEN4_KV_BACKEND_CHOICES.metal] }, { metal: words(mac[1]) }, 'server/qwen4.mjs mirrors the Mac list');
+  assert.deepEqual({ metal: [...screen.QWEN4_KV_BACKEND_CHOICES.metal] }, { metal: words(mac[1]) }, 'src/lib/qwen4.ts mirrors it');
+  const macNote = /KV_BACKEND_NOTES = \{"metal": "([^"]*)"\}/.exec(family)[1];
+  assert.equal(macNote, 'On a Mac the context memory is int8 (the only format the Mac engine has).');
+  assert.equal(QWEN4_KV_MAC_NOTE, macNote);
+  assert.equal(screen.QWEN4_KV_MAC_NOTE, macNote);
+  for (const choicesOf of [qwen4KvChoices, screen.qwen4KvChoices]) for (const b of ['UD-Q4_K_XL', 'Compact', 'Balanced', 'Ultra']) {
+    assert.deepEqual(choicesOf(b, 'metal'), ['int8'], `${b}: int8 is the only format on a Mac`);
+    assert.deepEqual(choicesOf(b, 'cuda'), ['int8', 'fp16', 'k8v4', 'fp8', 'q4_0'], `${b}: cuda is what it was`);
+    assert.deepEqual(choicesOf(b, 'hip'), ['int8', 'fp16', 'k8v4', 'q4_0'], `${b}: hip is what it was`);
+  }
+  assert.equal(qwen4KvPick('Compact', 'metal', 'q4_0'), 'int8', 'a word a Mac does not have is int8');
+  assert.equal(screen.qwen4KvPick('UD-Q4_K_XL', 'metal', 'fp8'), 'int8');
+  assert.equal(qwen4KvPick('Compact', 'metal', ''), 'int8', 'the .strata builds on a Mac: int8 too, although the host default elsewhere is fp16');
+  assert.match(src('src/components/NativeModels.tsx'), /q4\.backend === 'metal' \? <small className="muted native-kv-hint">\{tr\("On a Mac the context memory is int8 \(the only format the Mac engine has\)\."\)\}<\/small> : null/);
+  assert.match(src('src/components/NativeModels.tsx'), /disabled=\{disabled \|\| kvList\.length < 2\}/, 'one choice: the select shows the value and is disabled');
+  for (const lang of ['en', 'de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he']) {
+    const c = JSON.parse(readFileSync(join(root, 'src', 'locales', `gtui-${lang}.json`), 'utf8'));
+    assert.ok(typeof c.q434 === 'string' && c.q434.includes('int8') && c.q434.includes('Mac'), `${lang} q434`);
+    if (lang !== 'en') assert.notEqual(c.q434, macNote, `${lang} q433 is translated`);
+  }
+  // the table turned off the way an engine package from before the fix needs it: the three mirrors agree, the .strata default is fp16 again, a Mac is untouched
+  const off = text => text.replace(/'strata\/(int8|k8v4|q4_0|fp8)': true/g, "'strata/$1': false");
+  for (const [file, loader] of [['server/qwen4.mjs', 'js'], ['src/lib/qwen4.ts', 'ts']]) {
+    const out = await build({ stdin: { contents: off(src(file)), resolveDir: join(root, dirname(file)), loader }, bundle: true, write: false, format: 'esm', platform: 'node' });
+    const tmp = mkdtempSync(join(tmpdir(), 'strata-qwen4-kv-'));
+    try {
+      writeFileSync(join(tmp, 'mod.mjs'), out.outputFiles[0].text);
+      const lacking = await import(pathToFileURL(join(tmp, 'mod.mjs')).href);
+      for (const b of ['Compact', 'Balanced', 'Ultra']) {
+        assert.deepEqual(lacking.qwen4KvChoices(b, 'cuda'), ['fp16'], `${file} ${b}`);
+        assert.equal(lacking.qwen4KvDefault(b), 'fp16', `${file} ${b}`);
+        assert.deepEqual(lacking.qwen4KvChoices(b, 'metal'), ['int8'], `${file} ${b}: a Mac is int8 only, whatever the table says`);
+        assert.equal(lacking.qwen4KvPick(b, 'metal', 'q4_0'), 'int8', `${file} ${b}`);
+      }
+      assert.deepEqual(lacking.qwen4KvChoices('UD-Q4_K_XL', 'cuda'), ['int8', 'fp16', 'k8v4', 'fp8', 'q4_0'], `${file}: the GGUF source is its own entries`);
+      assert.equal(lacking.qwen4KvDefault('UD-Q4_K_XL'), 'int8', file);
+    } finally { rmSync(tmp, { recursive: true, force: true }); }
+  }
   // the screens: a select with only the offered formats, next to the draft layer; Auto says what it comes to here
   const models = src('src/components/NativeModels.tsx');
-  assert.match(models, /q4Kv = isQ4Selected \? qwen4KvPick\(selectedSize\?\.model, q4\?\.backend, kv, q4\?\.kv_choices\) : kv/);
+  assert.match(models, /q4Kv = isQ4Selected \? qwen4KvPick\(selectedSize\?\.model, q4\?\.backend, kv, q4\?\.kv_choices, q4\?\.kv\) : kv/);
   assert.match(models, /\.\.\.\(q4Own \? \{ kv: q4Kv \} : \{\}\)/, 'a Qwen4 build sends its own format; the plain `kv,` stays for the Qwen3.8 page (kv-choice-family.test.mjs)');
   assert.equal(models.split('ariaLabel={tr("Native KV format")}').length, 2, 'the Qwen3.8 select is the only one named Native KV format');
   assert.match(models, /options=\{kvList\.map\(v => \(\{ value: v, label: QWEN4_KV_LABELS\[v\] \?\? v \}\)\)\}/);
@@ -547,6 +607,7 @@ test('the K/V format: one table in the Python, the server and the screens; only 
   // the lines, in every language
   const dir = join(root, 'src', 'locales');
   const en = JSON.parse(readFileSync(join(dir, 'gtui-en.json'), 'utf8'));
+  assert.equal(en.q430, 'fp8: like int8, slightly less exact; NVIDIA first.');
   assert.equal(en.q427, 'int8: same quality as fp16, faster prompt reading.');
   assert.equal(en.q428, 'k8v4 and q4_0: less memory for long context.');
   assert.equal(en.q431, 'Auto turns the draft layer on for graphics cards of 6 GB or more.');

@@ -20,13 +20,14 @@ import time
 
 #: flag -> number of values (the engine's list: SHIP's GATE-Q4-SERVE).  Anything else exits 2.
 KNOWN = {"--serve": 0, "--model": 1, "--native": 1, "--ple-gguf": 1, "--max-ctx": 1, "--max-context": 1, "--device": 1, "--gpu": 1, "--chunk": 1, "--max-tokens": 1, "--eos": 1,
-         "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1,
+         "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1, "--loop-adapter": 1, "--loop-passes": 1, "--loop": 1, "--loop-file": 1, "--kv": 1,       # --kv fp16|int8|fp8|k8v4|q4_0 (Q4-KV, merged into int-0226)
          "--script": 1, "--record": 1, "--delay": 1}
 #: accepted and ignored by the real engine (a stderr note)
-IGNORED_FLAGS = {"--mtp": 1, "--vision": 1, "--loop": 1, "--loop-file": 1, "--loop-adapter": 1, "--loop-passes": 1, "--loop-coda": 1, "--loop-direct-t1": 0, "--spec": 1, "--spec-min-p": 1,
+IGNORED_FLAGS = {"--mtp": 1, "--vision": 1, "--loop-coda": 1, "--loop-direct-t1": 0, "--spec": 1, "--spec-min-p": 1,
                  "--conversation-cache-mib": 1, "--ple-io": 1, "--threads": 1, "--batch": 1, "--logits-rows": 1, "--kv-init": 1, "--tail-role-token": 1, "--session-save-reclaim": 0,
                  "--no-mmap": 0, "--ple-ram": 1}
 GEN_KEYS = {"temperature", "top_p", "top_k", "min_p", "seed", "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "pen_from", "thinking"}
+LOOP_GEN_KEYS = {"loop_passes", "loop_cd_omega", "loop_cd_thinking"}                  # the engine since 2eea8b18f1 (INT #48), and only with a Loop loaded
 END_IDS = tuple(int(x) for x in (os.environ.get("Q4S_MOCK_END_IDS") or "248046,248044").split(","))
 
 
@@ -70,7 +71,13 @@ def main(argv=None) -> int:
     for flag, env in (("--script", "Q4S_MOCK_SCRIPT"), ("--record", "Q4S_MOCK_RECORD"), ("--delay", "Q4S_MOCK_DELAY")):      # serve passes the engine only the flags the real one takes: the mock's own are in the environment
         if flag not in opts and os.environ.get(env):
             opts[flag] = os.environ[env]
-    err_id = os.environ.get("Q4S_MOCK_ERR_ID")                                                                                            # a prompt with this id is answered ERR (the engine stays up)
+    if opts.get("--kv", "fp16") not in ("fp16", "int8", "fp8", "k8v4", "q4_0", "q4"):                                                       # the real engine: "--kv must be fp16, int8, fp8, k8v4 or q4_0"
+        say("ERR --kv must be fp16, int8, fp8, k8v4 or q4_0")
+        return 2
+    if "--record" in opts:                                                                                                                    # the start line, for the tests: <record file>.argv
+        with open(opts["--record"] + ".argv", "w", encoding="utf-8") as f:
+            f.write(" ".join(args))
+    err_id = os.environ.get("Q4S_MOCK_ERR_ID")                                                                                          # a prompt with this id is answered ERR (the engine stays up)
     ctx = int(opts.get("--max-ctx", opts.get("--max-context", 8192)))
     chunk = int(opts.get("--chunk", opts.get("--max-tokens", 256)))
     delay = float(opts.get("--delay", 0))
@@ -80,8 +87,10 @@ def main(argv=None) -> int:
         scripts = data if data and isinstance(data[0], list) else [data]
     record = open(opts["--record"], "a", encoding="utf-8") if "--record" in opts else None
     base = os.path.basename(str(opts.get("--model") or opts.get("--native") or "mock.strata"))
+    loop_file = opts.get("--loop-adapter") or opts.get("--loop-file")                      # Q4S_MOCK_OLD=1: an engine from before the Loop (it rejects the flag's keys)
+    loop_passes = int(opts.get("--loop-passes") or opts.get("--loop") or 2) if loop_file and not os.environ.get("Q4S_MOCK_OLD") else 0
     say(f"INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model={base} layers=40 vocab=248320 chunk={chunk} session_reuse=1 tier=A vram_ranks=256 host_ranks=0 "
-        "spec=off images=0 loop=0 vram_experts=10240 host_experts=0 embed_host=0")
+        f"spec=off images=0 loop={1 if loop_passes else 0}" + (f" loop_passes={loop_passes}" if loop_passes else "") + " vram_experts=10240 host_experts=0 embed_host=0")
     say(f"READY {ctx} stop")
     stop = threading.Event()
     lines: list[str] = []
@@ -129,7 +138,10 @@ def main(argv=None) -> int:
         if err_id and int(err_id) in ids:
             say("ERR mock refused this prompt")
             continue
-        bad = [k for k in keys if k not in GEN_KEYS]
+        if loop_passes and "loop_passes" in keys and keys["loop_passes"] not in ("1", str(loop_passes)):
+            say(f"ERR loop_passes: 1 or {loop_passes} (the loaded --loop), got {keys['loop_passes']}")
+            continue
+        bad = [k for k in keys if k not in GEN_KEYS and not (loop_passes and k in LOOP_GEN_KEYS)]
         if bad:
             say(f"ERR GEN: unsupported key {bad[0]}")
             continue

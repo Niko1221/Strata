@@ -140,12 +140,17 @@ class Pictures(unittest.TestCase):
     def test_the_reader_stays_only_on_an_engine_that_says_images_1(self):
         with with_info({"arch": "x", "images": "1", "vision": "gpu"}):
             self.assertIn("--vision", server.engine_args(dict(GGUF), EXE, announce=False))
-        for info in ({"arch": "x", "images": "0"}, {"arch": "x"}, None):
+        for info in ({"arch": "x", "images": "0"}, {"arch": "x"}):
             with with_info(info), mock.patch("builtins.print") as pr:
                 args = server.engine_args(dict(GGUF), EXE, announce=True)
             self.assertNotIn("--vision", args)
             self.assertEqual(args[args.index("--ple-gguf") + 1], "C:/m/shard2.gguf")        # the rest stays
             self.assertTrue(any("does not read images yet" in str(c) for c in pr.call_args_list))
+
+    def test_an_engine_that_cannot_be_asked_keeps_the_reader(self):
+        # the Metal `strata` has no --info (m1002 run): the probe gives None, which is "unknown", not "no pictures"
+        with with_info(None):
+            self.assertIn("--vision", server.engine_args(dict(GGUF), EXE, announce=False))
 
     def test_info_lines_are_parsed(self):
         self.assertEqual(K.parse_info("junk\narch=qwen4 layers=40 images=1 mtp=1\n"), {"arch": "qwen4", "layers": "40", "images": "1", "mtp": "1"})
@@ -197,10 +202,11 @@ class LoopComing(unittest.TestCase):
             loop.write_bytes(b"x")
             cfg = dict(CFG, **{F.LOOP_CONFIG_KEY: str(loop)})
             cfg["args"] = [*cfg["args"], "--loop-adapter", str(loop), "--loop-passes", "2", "--loop-coda", "universal", "--loop-direct-t1"]
-            args = K.extra_args(cfg, cfg["args"], None, announce=False)
+            with mock.patch.dict(F.LOOP_READY, {("strata", "cuda"): False}):              # (the .strata builds' Loop is ready on CUDA since INT #48: "coming" is patched back for this case)
+                args = K.extra_args(cfg, cfg["args"], None, announce=False)
         for flag in F.ENGINE_LOOP_FLAGS:
             self.assertNotIn(flag, args)
-        with mock.patch("builtins.print") as pr:
+        with mock.patch("builtins.print") as pr, mock.patch.dict(F.LOOP_READY, {("strata", "cuda"): False}):
             K.extra_args(cfg, cfg["args"], None, announce=True)
         self.assertEqual(sum(F.loop_coming_note("Compact", "cuda") in str(c) for c in pr.call_args_list), 1)
 
@@ -210,7 +216,7 @@ class LoopComing(unittest.TestCase):
             loop.write_bytes(b"x")
             gguf = dict(CFG, **{F.LOOP_CONFIG_KEY: str(loop), "model_name": "qwen4-35b-a3b-ud-q4_k_xl"})
             compact = dict(CFG, **{F.LOOP_CONFIG_KEY: str(loop)})
-            with mock.patch.dict(F.LOOP_READY, {("gguf", "cuda"): True}):
+            with mock.patch.dict(F.LOOP_READY, {("gguf", "cuda"): True, ("strata", "cuda"): False}):
                 on = K.extra_args(gguf, gguf["args"], None, announce=False)
                 self.assertEqual(on[on.index("--loop-coda") + 1], "universal")
                 self.assertIn("--loop-direct-t1", on)
@@ -282,16 +288,37 @@ class StrataServe(unittest.TestCase):
         self.assertFalse(K.is_strata_build({"arch": "ling32", "model_name": "ling-3.2-air-sq-96"}))
 
     def test_only_the_flags_the_engine_takes_go_to_it(self):
-        cfg = {**self.CFG, "args": [*self.CFG["args"], "--mtp", "C:/m/M.strata", "--vision", "C:/m/V.strata", "--loop", "2", "--loop-file", "C:/m/L", "--spec", "3", "--pool-workers", "4", "--device", "1", "--foo", "x"]}
+        cfg = {**self.CFG, "args": [*self.CFG["args"], "--mtp", "C:/m/M.strata", "--vision", "C:/m/V.strata", "--loop-adapter", "C:/m/L", "--loop-passes", "2", "--loop-coda", "compact", "--loop-direct-t1", "--spec", "3", "--pool-workers", "4", "--device", "1", "--foo", "x"]}
         with mock.patch("builtins.print") as pr:
             args = server.engine_args(cfg, "C:/e/strata-q4-lite.exe", announce=True)
-        self.assertEqual(args, ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "C:/m/Qwen4-35B-A3B-PLE-Q4.gguf", "--max-ctx", "32768", "--device", "1"])
+        self.assertEqual(args, ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "C:/m/Qwen4-35B-A3B-PLE-Q4.gguf", "--max-ctx", "32768", "--loop-adapter", "C:/m/L", "--loop-passes", "2",
+                                "--loop-coda", "compact", "--device", "1"])           # the Loop (INT #48) goes through; --loop-direct-t1 is the server's own option and stays out
         said = " ".join(str(c) for c in pr.call_args_list)
         self.assertIn("--foo", said)                                   # an unknown flag is said once
         self.assertIn("--pool-workers", said)
         self.assertNotIn("--mtp", said)                                # a flag the engine accepts and ignores is left out quietly
-        for flag in ("--mtp", "--vision", "--loop", "--loop-file", "--spec", "--native", "--ctx"):
+        for flag in ("--mtp", "--vision", "--loop-direct-t1", "--spec", "--native", "--ctx"):
             self.assertNotIn(flag, args)
+        with mock.patch.dict(F.LOOP_READY, {("strata", "cuda"): False}):
+            off = K.strata_engine_args(cfg, None, announce=False)                      # Loop "coming" for this build and card: no Loop flag reaches the engine
+        for flag in F.ALL_LOOP_FLAGS:
+            self.assertNotIn(flag, off)
+
+    def test_the_loop_key_becomes_the_two_flags_once_and_the_server_sends_loop_passes_one_for_thinking_off(self):
+        with tempfile.TemporaryDirectory() as d:
+            loop = Path(d) / F.LOOP_FILE
+            loop.write_bytes(b"x")
+            cfg = {**self.CFG, F.LOOP_CONFIG_KEY: str(loop)}
+            args = K.strata_engine_args(cfg, None, announce=False)
+            self.assertEqual(args[-4:], ["--loop-adapter", str(loop), "--loop-passes", "2"])      # no coda (the engine picks compact for the Compact tier), no --loop-direct-t1
+            self.assertEqual(args.count("--loop-adapter"), 1)
+            cfg2 = {**self.CFG, "args": [*self.CFG["args"], "--loop-adapter", str(loop), "--loop-passes", "2"], F.LOOP_CONFIG_KEY: str(loop)}
+            self.assertEqual(K.strata_engine_args(cfg2, None, announce=False).count("--loop-adapter"), 1)      # flags already in the arguments: not doubled
+            self.assertTrue(K.loop_direct_default(cfg))
+            self.assertFalse(K.loop_direct_default(self.CFG))                           # no Loop key: nothing to bypass
+            self.assertFalse(K.loop_direct_default({**cfg, "model_name": "qwen4-35b-a3b-ud-q4_k_xl"}))      # the GGUF build has its own --loop-direct-t1 engine flag
+            with mock.patch.dict(F.LOOP_READY, {("strata", "cuda"): False}):
+                self.assertFalse(K.loop_direct_default(cfg))
 
     def test_the_users_own_options_are_kept_when_the_engine_takes_them(self):
         cfg = {**self.CFG, "user_args": ["--chunk", "512"]}
@@ -313,12 +340,14 @@ class StrataServe(unittest.TestCase):
         self.assertEqual(server.StrataEngine.sampling_keys({"temperature": 0, "top_p": 1.0, "repetition_penalty": 1.0, "presence_penalty": 0.0}, q4s=True), "")
         keys = server.StrataEngine.sampling_keys({"repetition_penalty": 1.1, "frequency_penalty": 0.2, "penalty_last_n": 128}, q4s=True)
         self.assertEqual(keys, " penalty_repeat=1.1 penalty_freq=0.2 penalty_last_n=128")
-        noisy = {"temperature": 1.0, "logprobs": 3, "logit_bias": {"1": 2}, "strata_hy4_images": ["/x.png"], "strata_checkpoint": False, "loop_passes": 2, "strata_prefix": {"tokens": 4},
+        noisy = {"temperature": 1.0, "logprobs": 3, "logit_bias": {"1": 2}, "strata_hy4_images": ["/x.png"], "strata_checkpoint": False, "strata_prefix": {"tokens": 4},
                  "experimental_speed_projection": True, "strata_img_keys": ["ab"]}
         keys = server.StrataEngine.sampling_keys(noisy, q4s=True)
         for banned in ("hold", "logprobs", "image", "loop", "pin=", "ckpt", "img_keys", "cvec", "bias"):
             self.assertNotIn(banned, keys, banned)
         self.assertEqual(keys, " temperature=1.0")
+        self.assertEqual(server.StrataEngine.sampling_keys({"loop_passes": 1}, q4s=True), " loop_passes=1")             # the Loop's keys (INT #48; _run sends them only to an engine whose INFO says loop_passes)
+        self.assertEqual(server.StrataEngine.sampling_keys({"loop_passes": 2, "loop_cd_omega": 0.5, "loop_cd_thinking": True}, q4s=True), " loop_passes=2 loop_cd_omega=0.5 loop_cd_thinking=1")
         old = server.StrataEngine.sampling_keys({"temperature": 0.7, "min_p": 0.1, "presence_penalty": 1.5})                  # the generic branch is unchanged
         self.assertIn("min_p=0.1", old)
         self.assertEqual(server.StrataEngine.sampling_keys({"temperature": 0.7, "top_p": 0.5, "min_p": 0.1}, ling32=True), " temperature=0.7 top_p=0.5")

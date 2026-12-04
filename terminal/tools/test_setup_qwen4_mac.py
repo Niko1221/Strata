@@ -80,7 +80,7 @@ class Programs(unittest.TestCase):
         self.assertFalse(F.vision_ready("Compact"))                                       # the standalone host reads no pictures yet
         self.assertTrue(F.vision_ready("Compact", "metal"))                               # a Mac tier: Vision.strata converted to the mmproj
         self.assertTrue(F.vision_ready(F.GGUF_BUILD))
-        self.assertFalse(F.loop_ready("Compact", "metal"))
+        self.assertTrue(F.loop_ready("Compact", "metal"))                                 # Loop on a Mac tier: `strata` with --loop-adapter / --loop-passes / --loop-coda (INT #54); MTP stays on
 
     def test_the_hf_directory_layout_and_the_args(self):
         with tempfile.TemporaryDirectory() as d:
@@ -247,6 +247,28 @@ class Install(unittest.TestCase):
         self.assertEqual([Path(c[1]).name for c in ran], ["qwen4_strata_to_gguf.py", "iq_pack.py", "qwen4_strata_pack_fix.py", "qwen4_mtp_strata_to_gguf.py", "qwen4_vision_strata_to_gguf.py"])
         self.assertEqual(ran[-1][2:], ["--strata", str(folder / F.VISION_FILE), "--out", str(paths["mmproj"])])
         self.assertTrue(any("Memory plan for this Mac" in s for s in says), says)
+
+    def test_loop_on_fetches_the_file_and_writes_the_qwen4exp_flags_with_mtp_still_on(self):
+        rc, w, says, fetched, ran, root = self.run_install(model="Compact", loop="on")
+        self.assertEqual(rc, 0)
+        cfg = w["cfg"]
+        loop = root / "models" / "qwen4-35b-a3b" / F.LOOP_FILE
+        self.assertIn(F.LOOP_FILE, fetched)
+        self.assertEqual(cfg[F.LOOP_CONFIG_KEY], str(loop))
+        a = cfg["args"]
+        self.assertEqual(a[a.index("--loop-adapter") + 1], str(loop))
+        self.assertEqual(a[a.index("--loop-passes") + 1], "2")
+        self.assertEqual(a[a.index("--loop-coda") + 1], "compact")                       # the Metal engine takes universal | compact (never auto): compact for the Compact tier
+        self.assertIn("--loop-direct-t1", a)
+        self.assertNotIn("--kv", a)
+        self.assertNotIn("--loop", a)                                                    # the standalone host's spelling is not here
+        self.assertIn(F.MTP_CONFIG_KEY, cfg)                                             # MTP stays on with the Loop on a Mac
+        rc, w, says, fetched, ran, root = self.run_install(model="Ultra", loop="on")
+        a = w["cfg"]["args"]
+        self.assertEqual(a[a.index("--loop-coda") + 1], "universal")
+        rc, w, says, fetched, ran, root = self.run_install(model="Compact")
+        self.assertNotIn(F.LOOP_CONFIG_KEY, w["cfg"])                                    # Loop off: nothing, as before
+        self.assertNotIn(F.LOOP_FILE, fetched)
 
     def test_mtp_off_leaves_the_drafter_out(self):
         rc, w, says, fetched, ran, root = self.run_install(model="Balanced", mtp="off")

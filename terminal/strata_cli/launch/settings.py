@@ -524,7 +524,8 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
         build = s.model if s.model in qwen4_fit.BUILD_BYTES else None
         ple = str(s.ple).upper() if s.ple else None
         adv = qwen4_fit.advise(vram_gb, float(ram_gb or 0.0), unified=bool(unified), disk_free_gb=disk_free_gb, ctx=s.context, build=build,
-                               ple=ple if ple in qwen4_fit.PLE_BYTES else None, vision=s.vision not in ("off", "no"), mtp=s.mtp != "off", loop=s.loop == "on" and qwen4_family.loop_ready(build or qwen4_fit.recommend(vram_gb, float(ram_gb or 0.0), unified=bool(unified))["build"], be))
+                               ple=ple if ple in qwen4_fit.PLE_BYTES else None, vision=s.vision not in ("off", "no"), mtp=s.mtp != "off", loop=s.loop == "on" and qwen4_family.loop_ready(build or qwen4_fit.recommend(vram_gb, float(ram_gb or 0.0), unified=bool(unified))["build"], be),
+                               kv=qwen4_family.kv_word(s.kv, build or qwen4_fit.recommend(vram_gb, float(ram_gb or 0.0), unified=bool(unified))["build"], be)[0], kv_auto=not s.kv, backend=be)
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     v = str(vendor or "").lower()
@@ -552,6 +553,8 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
         _, kv_note = qwen4_family.kv_word(s.kv, adv.get("build"), backend)
         if kv_note:
             out.append(Notice("warn", kv_note, ""))
+    elif adv.get("kv_stepped"):                               # nobody named a format: the default was stepped down so the context fits (qwen4_fit.kv_step_down)
+        out.append(Notice("warn", qwen4_fit.kv_step_note(adv["build"], qwen4_family.kv_default(adv["build"]), adv["kv"], s.context), "Take --context down, or name --kv, to choose it yourself."))
     if (s.mtp in (None, "auto")) and not qwen4_fit.mtp_auto_on(vram_gb, bool(unified), adv.get("build"), ((cards or [{}])[0] or {}).get("name")):          # MTP Auto resolves to off here
         out.append(Notice("warn", qwen4_fit.mtp_auto_note(vram_gb, ((cards or [{}])[0] or {}).get("name")), ""))
     if adv.get("build") in qwen4_family.BUILDS:               # a .strata build: the engine has no MTP, pictures or server mode yet (qwen4_family.STRATA_BUILD_FLAG_READY)
@@ -579,19 +582,19 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
     out: list[Notice] = []
     try:
         from strata_control import qwen4_family, qwen4_fit
-        gib = qwen4_fit.GIB
-        need_vram = (qwen4_fit.GGUF_TRUNK_BYTES + (qwen4_fit.GGUF_MTP_BYTES if s.mtp != "off" else 0)) / gib + qwen4_fit.kv_gib(s.context) + qwen4_fit.WORK_GIB
-        ple_gib = qwen4_fit.GGUF_PLE_BYTES / gib
-        if unified:
-            total = need_vram + ple_gib + qwen4_fit.UMA_RESERVE_GIB
-            short = float(vram_gb or ram_gb or 0.0) < total
-        else:
-            spill = max(0.0, need_vram - float(vram_gb or 0.0))
-            total = ple_gib + spill + qwen4_fit.OS_RESERVE_GIB
-            short = float(ram_gb or 0.0) < total
+        gbe = "metal" if str(vendor or "").lower() == "apple" else ("hip" if str(vendor or "").lower() == "amd" else "cuda")
+        kv = qwen4_family.kv_word(s.kv, qwen4_family.GGUF_BUILD, gbe)[0]
+        if not s.kv:                                          # nobody named a K/V format: int8, stepped down while the context does not fit (qwen4_fit.kv_step_down); a Mac has int8 only
+            kv, _ = qwen4_fit.kv_step_down(qwen4_family.GGUF_BUILD, s.context, vram_gb, ram_gb, kv=kv, unified=bool(unified), mtp=s.mtp != "off", ready=qwen4_family.kv_choices(qwen4_family.GGUF_BUILD, gbe))
+        _need, total, mode = qwen4_fit.gguf_plan(vram_gb, ram_gb, unified=bool(unified), ctx=s.context, mtp=s.mtp != "off", kv=kv)       # the one rule (qwen4_fit.gguf_plan)
+        short = mode == "short"
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     v = str(vendor or "").lower()
+    if s.kv:                                                  # the K/V word: one plain line when this build / card does not take it (on a Mac: int8 is the only format)
+        _, kv_note = qwen4_family.kv_word(s.kv, qwen4_family.GGUF_BUILD, gbe)
+        if kv_note:
+            out.append(Notice("warn", kv_note, ""))
     if v == "intel":
         out.append(Notice("warn", "Qwen4-35B-A3B has no Intel engine in this release (it runs on NVIDIA, AMD Radeon RDNA 2, 3 and 4 and Apple Silicon).", "It will not start on this computer."))
     elif v in ("nvidia", "cuda", "amd", ""):

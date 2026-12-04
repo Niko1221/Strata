@@ -189,14 +189,14 @@ class Choices(unittest.TestCase):
     def test_the_engine_arguments_come_from_the_one_flag_table(self):
         args = setup.qwen4_engine_args("/m/a.strata", "/m/ple.gguf", None, "/m/v.strata", 65536)
         f = qwen4_family.STRATA_BUILD_FLAGS                               # the standalone strata-q4-lite engine's own spelling (CORE-API.md section 0)
-        self.assertEqual(args, [f["model"], "/m/a.strata", f["ple"], "/m/ple.gguf", f["ctx"], "65536", f["vision"], "/m/v.strata"])
+        self.assertEqual(args, [f["model"], "/m/a.strata", f["ple"], "/m/ple.gguf", f["ctx"], "65536", "--kv", "int8", f["vision"], "/m/v.strata"])
         self.assertNotIn(f["loop"], args)
         self.assertNotIn(f["mtp"], args)                                   # the sidecar is a config key (Control reads --mtp <folder> as Flash-Next's draft layer)
         with_loop = setup.qwen4_engine_args("/m/a.strata", "/m/ple.gguf", "/m/loop.safetensors", None, 8192)
-        self.assertEqual(with_loop[with_loop.index(f["loop"]) + 1], "2")                       # `--loop 2 --loop-file PATH`
-        self.assertEqual(with_loop[with_loop.index(f["loop_file"]) + 1], "/m/loop.safetensors")
-        self.assertNotIn("--loop-coda", with_loop)                                              # that is the qwen4exp (GGUF) spelling
-        self.assertNotIn("--loop-direct-t1", with_loop)
+        self.assertEqual(with_loop[with_loop.index(f["loop"]) + 1], "/m/loop.safetensors")     # `--loop-adapter FILE --loop-passes 2`: the names of the GGUF engine (INT #48)
+        self.assertEqual(with_loop[with_loop.index(f["loop_passes"]) + 1], "2")
+        self.assertNotIn("--loop-coda", with_loop)                                              # the engine picks the coda of the tier (compact for Compact) itself
+        self.assertNotIn("--loop-direct-t1", with_loop)                                         # the Python server's own option, never the engine's
 
     @mock.patch.dict(qwen4_family.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
     def test_the_words_of_the_person(self):
@@ -336,8 +336,9 @@ class Install(unittest.TestCase):
         cfg = w["cfg"]
         self.assertIn(qwen4_family.LOOP_FILE, fetched)
         self.assertTrue(cfg[qwen4_family.LOOP_CONFIG_KEY].endswith("Loop.safetensors"))
-        self.assertEqual(cfg["args"][cfg["args"].index("--loop") + 1], "2")                       # a .strata build: `--loop 2 --loop-file PATH`
-        self.assertEqual(cfg["args"][cfg["args"].index("--loop-file") + 1], cfg[qwen4_family.LOOP_CONFIG_KEY])
+        self.assertEqual(cfg["args"][cfg["args"].index("--loop-adapter") + 1], cfg[qwen4_family.LOOP_CONFIG_KEY])      # a .strata build: `--loop-adapter FILE --loop-passes 2` (INT #48)
+        self.assertEqual(cfg["args"][cfg["args"].index("--loop-passes") + 1], "2")
+        self.assertNotIn("--loop-coda", cfg["args"])
         self.assertNotIn("--loop-direct-t1", cfg["args"])
 
     @mock.patch.dict(qwen4_family.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
@@ -701,14 +702,17 @@ class LoopComing(unittest.TestCase):
     def test_loop_on_warns_once_and_is_off(self):
         said = []
         with mock.patch.object(setup, "warn", side_effect=lambda t="", *x: said.append(t)):
-            self.assertFalse(setup.qwen4_loop_wanted(ns(loop="on"), "Compact", "cuda"))
-            self.assertFalse(setup.qwen4_loop_wanted(ns(loop="off"), "Compact", "cuda"))
-            self.assertFalse(setup.qwen4_loop_wanted(ns(), "Compact", "cuda"))
-        self.assertEqual(said, [qwen4_family.loop_coming_note("Compact", "cuda")])
-        self.assertIn("Compact on an NVIDIA card", said[0])
+            self.assertFalse(setup.qwen4_loop_wanted(ns(loop="on"), "UD-Q4_K_XL", "hip"))          # (the GGUF build on an AMD card: the qwen4exp engine's Loop is CUDA and Metal only so far)
+            self.assertFalse(setup.qwen4_loop_wanted(ns(loop="off"), "UD-Q4_K_XL", "hip"))
+            self.assertFalse(setup.qwen4_loop_wanted(ns(), "UD-Q4_K_XL", "hip"))
+        self.assertEqual(said, [qwen4_family.loop_coming_note("UD-Q4_K_XL", "hip")])
+        self.assertIn("UD-Q4_K_XL on an AMD card", said[0])
+        with mock.patch.object(setup, "warn", side_effect=lambda t="", *x: said.append(t)):
+            self.assertTrue(setup.qwen4_loop_wanted(ns(loop="on"), "Compact", "cuda"))          # on CUDA it counts since INT #48
 
     def test_the_install_writes_no_loop_and_fetches_no_loop_file(self):
-        rc, w, says, fetched, _ = Install.run_install(Install(), loop="on")
+        with mock.patch.dict(qwen4_family.LOOP_READY, {("strata", "cuda"): False}):          # (the table as before INT #48: a build whose Loop is still coming)
+            rc, w, says, fetched, _ = Install.run_install(Install(), loop="on")
         cfg = w["cfg"]
         self.assertNotIn(qwen4_family.LOOP_FILE, fetched)
         self.assertNotIn(qwen4_family.LOOP_CONFIG_KEY, cfg)
@@ -717,7 +721,7 @@ class LoopComing(unittest.TestCase):
         self.assertTrue(any("is coming" in s for s in says), says)
 
     def test_only_the_gguf_build_on_cuda_gets_loop_when_only_that_is_ready(self):
-        with mock.patch.dict(qwen4_family.LOOP_READY, {("gguf", "cuda"): True}):
+        with mock.patch.dict(qwen4_family.LOOP_READY, {("gguf", "cuda"): True, ("strata", "cuda"): False}):
             rc, w, says, fetched, _ = Install.run_install(Install(), loop="on")             # a .strata build (Compact): still nothing
             self.assertNotIn(qwen4_family.LOOP_FILE, fetched)
             self.assertNotIn(qwen4_family.LOOP_CONFIG_KEY, w["cfg"])
@@ -726,9 +730,12 @@ class LoopComing(unittest.TestCase):
     def test_the_catalog_row_says_which_combination_has_loop(self):
         s = M.Strata(HERE.parent)
         cards = [{"vendor": "nvidia", "vram_gb": 24.0, "arch": "86", "usable": True}]
-        self.assertFalse(s.qwen4_fit_row("Compact", 64.0, cards, loop=True)["loop_available"], "Compact: no Loop on the standalone host yet")
+        self.assertTrue(s.qwen4_fit_row("Compact", 64.0, cards, loop=True)["loop_available"], "Compact on CUDA: the standalone host takes the Loop (INT #48)")
         self.assertTrue(s.qwen4_fit_row("UD-Q4_K_XL", 64.0, cards, loop=True)["loop_available"], "UD-Q4_K_XL on CUDA is ready in this release")
-        with mock.patch.dict(qwen4_family.LOOP_READY, {("gguf", "cuda"): True}):
+        amd_cards = [{"vendor": "amd", "vram_gb": 24.0, "arch": "gfx1100", "usable": True}]
+        self.assertTrue(s.qwen4_fit_row("Compact", 64.0, amd_cards, loop=True)["loop_available"], "Compact on AMD: the standalone host takes the Loop (INT #55)")
+        self.assertFalse(s.qwen4_fit_row("UD-Q4_K_XL", 64.0, amd_cards, loop=True)["loop_available"], "UD-Q4_K_XL on AMD: the qwen4exp engine's Loop is CUDA and Metal only")
+        with mock.patch.dict(qwen4_family.LOOP_READY, {("gguf", "cuda"): True, ("strata", "cuda"): False}):
             self.assertTrue(s.qwen4_fit_row("UD-Q4_K_XL", 64.0, cards, loop=True)["loop_available"])
             self.assertFalse(s.qwen4_fit_row("Compact", 64.0, cards, loop=True)["loop_available"])
             amd = [{"vendor": "amd", "vram_gb": 24.0, "arch": "gfx1100", "usable": True}]
@@ -797,15 +804,20 @@ class BlackwellCudaChoice(unittest.TestCase):
 
 
 class KvInstall(unittest.TestCase):
-    """setup --kv for Qwen4: validated against qwen4_family.KV_CHOICES; the GGUF build writes `--kv X` (int8 by default), a .strata build writes none and says so."""
+    """setup --kv for Qwen4: validated against qwen4_family.KV_CHOICES; both sources write `--kv X` (int8 by default: the engine's own default is fp16), a word that is not offered becomes the default with one note."""
 
-    def test_a_strata_build_writes_no_kv_and_a_word_gets_one_note(self):
-        rc, w, says, _, _ = Install.run_install(Install(), kv="int8")
-        self.assertNotIn("--kv", w["cfg"]["args"])
-        self.assertTrue(any(s.startswith("warn") and "keep the K/V cache in fp16" in s for s in says), says)
+    def test_a_strata_build_writes_int8_by_default_and_takes_the_listed_words(self):
         rc, w, says, _, _ = Install.run_install(Install())
-        self.assertNotIn("--kv", w["cfg"]["args"])
-        self.assertFalse(any("K/V cache" in s for s in says), says)
+        a = w["cfg"]["args"]
+        self.assertEqual(a[a.index("--kv") + 1], "int8")
+        for kv in ("q4_0", "k8v4", "fp16", "fp8"):
+            rc, w, says, _, _ = Install.run_install(Install(), kv=kv)
+            a = w["cfg"]["args"]
+            self.assertEqual(a[a.index("--kv") + 1], kv)
+        rc, w, says, _, _ = Install.run_install(Install(), kv="k8v8")
+        a = w["cfg"]["args"]
+        self.assertEqual(a[a.index("--kv") + 1], "int8")
+        self.assertTrue(any(s.startswith("warn") and "k8v8" in s for s in says), says)
 
     def test_the_gguf_build_defaults_to_int8_and_takes_the_listed_words(self):
         rc, w, says, _, _, _ = GgufBuild.run_install(GgufBuild())
@@ -824,9 +836,9 @@ class KvInstall(unittest.TestCase):
         s = M.Strata(HERE.parent)
         cards = [{"vendor": "nvidia", "vram_gb": 24.0, "arch": "86", "usable": True}]
         g = s.qwen4_fit_row("UD-Q4_K_XL", 64.0, cards)
-        self.assertEqual((g["kv"], g["kv_default"], g["kv_choices"]), ("int8", "int8", ["int8", "fp16", "k8v4", "q4_0"]))
+        self.assertEqual((g["kv"], g["kv_default"], g["kv_choices"]), ("int8", "int8", ["int8", "fp16", "k8v4", "fp8", "q4_0"]))
         c = s.qwen4_fit_row("Compact", 64.0, cards)
-        self.assertEqual((c["kv"], c["kv_default"], c["kv_choices"]), ("fp16", "fp16", ["fp16"]))
+        self.assertEqual((c["kv"], c["kv_default"], c["kv_choices"]), ("int8", "int8", ["int8", "fp16", "k8v4", "fp8", "q4_0"]))     # the .strata builds take every format since the kvfix (#50)
         self.assertEqual(s.qwen4_fit_row("UD-Q4_K_XL", 64.0, cards, kv="q4_0")["kv"], "q4_0")
         self.assertLess(s.qwen4_fit_row("UD-Q4_K_XL", 64.0, cards, ctx=262144, kv="q4_0")["placement"]["vram_gb"], s.qwen4_fit_row("UD-Q4_K_XL", 64.0, cards, ctx=262144, kv="fp16")["placement"]["vram_gb"])
 
