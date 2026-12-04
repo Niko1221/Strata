@@ -5533,7 +5533,7 @@
    "doc_mentions": [],
    "first_commit": "486402e1b2",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "1109ad7b3e",
    "last_date": "2026-12-03",
    "status": "rollback",
@@ -5566,7 +5566,7 @@
    "doc_mentions": [],
    "first_commit": "486402e1b2",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "486402e1b2",
    "last_date": "2026-12-03",
    "status": "rollback",
@@ -5599,7 +5599,7 @@
    "doc_mentions": [],
    "first_commit": "7363785241",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "7363785241",
    "last_date": "2026-12-02",
    "status": "research",
@@ -5783,7 +5783,7 @@
    "doc_mentions": [],
    "first_commit": "7363785241",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "7363785241",
    "last_date": "2026-12-02",
    "status": "opt-in",
@@ -15275,7 +15275,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INKLING_KV.md:93"
+    "docs/INKLING_KV.md:100"
    ],
    "first_commit": "51a605564a",
    "first_date": "2026-11-26",
@@ -21173,7 +21173,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 6327,
+     "line": 6343,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21212,7 +21212,7 @@
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 1899,
+     "line": 1900,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21261,7 +21261,7 @@
    "doc_mentions": [],
    "first_commit": "c10238703b",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "c10238703b",
    "last_date": "2026-12-02",
    "status": "research",
@@ -21509,7 +21509,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
-     "line": 4308,
+     "line": 4311,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -21525,7 +21525,7 @@
    "doc_mentions": [],
    "first_commit": "f978285f0e",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "f978285f0e",
    "last_date": "2026-12-01",
    "status": "research",
@@ -21558,7 +21558,7 @@
    "doc_mentions": [],
    "first_commit": "d70c5cd823",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "d70c5cd823",
    "last_date": "2026-12-01",
    "status": "opt-in",
@@ -21591,7 +21591,7 @@
    "doc_mentions": [],
    "first_commit": "9ce73c51f0",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "9ce73c51f0",
    "last_date": "2026-12-01",
    "status": "rollback",
@@ -21608,7 +21608,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
-     "line": 2750,
+     "line": 2753,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -21624,7 +21624,7 @@
    "doc_mentions": [],
    "first_commit": "d70c5cd823",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "d70c5cd823",
    "last_date": "2026-12-01",
    "status": "research",
@@ -21641,7 +21641,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
-     "line": 4320,
+     "line": 4323,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -21657,7 +21657,7 @@
    "doc_mentions": [],
    "first_commit": "f978285f0e",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "f978285f0e",
    "last_date": "2026-12-01",
    "status": "research",
@@ -21697,7 +21697,7 @@
    "doc_mentions": [],
    "first_commit": "f978285f0e",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "5fa5661793",
    "last_date": "2026-12-02",
    "status": "opt-in",
@@ -21730,7 +21730,7 @@
    "doc_mentions": [],
    "first_commit": "846de16396",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "846de16396",
    "last_date": "2026-12-02",
    "status": "research",
@@ -21769,7 +21769,7 @@
    "doc_mentions": [],
    "first_commit": "c10238703b",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "c10238703b",
    "last_date": "2026-12-02",
    "status": "research",
@@ -21819,13 +21819,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 1626,
+     "line": 1652,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2147,
+     "line": 2182,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21858,7 +21858,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2145,
+     "line": 2180,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21907,7 +21907,7 @@
    "doc_mentions": [],
    "first_commit": "846de16396",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "846de16396",
    "last_date": "2026-12-02",
    "status": "rollback",
@@ -21940,7 +21940,7 @@
    "doc_mentions": [],
    "first_commit": "5c9cbf644a",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "5c9cbf644a",
    "last_date": "2026-12-02",
    "status": "opt-in",
@@ -23023,7 +23023,7 @@
    "doc_mentions": [],
    "first_commit": "2ba90fd98e",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "2ba90fd98e",
    "last_date": "2026-12-03",
    "status": "rollback",
@@ -23056,7 +23056,7 @@
    "doc_mentions": [],
    "first_commit": "2ba90fd98e",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "2ba90fd98e",
    "last_date": "2026-12-03",
    "status": "opt-in",
@@ -23073,7 +23073,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 1955,
+     "line": 1956,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23089,7 +23089,7 @@
    "doc_mentions": [],
    "first_commit": "2ba90fd98e",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "2ba90fd98e",
    "last_date": "2026-12-03",
    "status": "opt-in",
@@ -23131,7 +23131,7 @@
    ],
    "first_commit": "52954a6a09",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "6c7455df52",
    "last_date": "2026-12-03",
    "status": "rollback",
@@ -23164,7 +23164,7 @@
    "doc_mentions": [],
    "first_commit": "993666eef9",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "24a663ca74",
    "last_date": "2026-12-02",
    "status": "opt-in",
@@ -23197,7 +23197,7 @@
    "doc_mentions": [],
    "first_commit": "dd3ff7d98a",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "dd3ff7d98a",
    "last_date": "2026-12-03",
    "status": "opt-in",
@@ -23214,7 +23214,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 6677,
+     "line": 6693,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23230,7 +23230,7 @@
    "doc_mentions": [],
    "first_commit": "2ba90fd98e",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "2ba90fd98e",
    "last_date": "2026-12-03",
    "status": "rollback",
@@ -23265,7 +23265,7 @@
    ],
    "first_commit": "52954a6a09",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "52954a6a09",
    "last_date": "2026-12-02",
    "status": "default",
@@ -23298,7 +23298,7 @@
    "doc_mentions": [],
    "first_commit": "71860308c7",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "71860308c7",
    "last_date": "2026-12-03",
    "status": "rollback",
@@ -23331,7 +23331,7 @@
    "doc_mentions": [],
    "first_commit": "71860308c7",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "71860308c7",
    "last_date": "2026-12-03",
    "status": "rollback",
@@ -23364,7 +23364,7 @@
    "doc_mentions": [],
    "first_commit": "71860308c7",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "71860308c7",
    "last_date": "2026-12-03",
    "status": "research",
@@ -23381,7 +23381,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2148,
+     "line": 2183,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23417,13 +23417,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 1513,
+     "line": 1539,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 1537,
+     "line": 1563,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23659,7 +23659,7 @@
    "doc_mentions": [],
    "first_commit": "c1a5a663b6",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "37098d39db",
    "last_date": "2026-12-02",
    "status": "opt-in",
@@ -23764,7 +23764,7 @@
    "doc_mentions": [],
    "first_commit": "f773a83ec0",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "f773a83ec0",
    "last_date": "2026-12-02",
    "status": "default",
@@ -23797,7 +23797,7 @@
    "doc_mentions": [],
    "first_commit": "71860308c7",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "71860308c7",
    "last_date": "2026-12-03",
    "status": "research",
@@ -23815,7 +23815,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 3374,
+     "line": 3388,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -23854,7 +23854,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 3377,
+     "line": 3391,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23920,7 +23920,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 1574,
+     "line": 1575,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -24004,7 +24004,7 @@
    "doc_mentions": [],
    "first_commit": "f978285f0e",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "f978285f0e",
    "last_date": "2026-12-01",
    "status": "opt-in",
@@ -24037,7 +24037,7 @@
    "doc_mentions": [],
    "first_commit": "f978285f0e",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "f978285f0e",
    "last_date": "2026-12-01",
    "status": "opt-in",
@@ -24103,7 +24103,7 @@
    "doc_mentions": [],
    "first_commit": "f978285f0e",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "846de16396",
    "last_date": "2026-12-02",
    "status": "opt-in",
@@ -24241,7 +24241,7 @@
    "doc_mentions": [],
    "first_commit": "f978285f0e",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "f978285f0e",
    "last_date": "2026-12-01",
    "status": "rollback",
@@ -24478,7 +24478,7 @@
    "doc_mentions": [],
    "first_commit": "dd3ff7d98a",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "dd3ff7d98a",
    "last_date": "2026-12-03",
    "status": "opt-in",
@@ -24528,25 +24528,25 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 901,
+     "line": 902,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 901,
+     "line": 902,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 906,
+     "line": 907,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 906,
+     "line": 907,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -24699,7 +24699,7 @@
     },
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 3572,
+     "line": 3586,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -24746,7 +24746,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 7463,
+     "line": 7479,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -24764,7 +24764,7 @@
    ],
    "first_commit": "580852d82f",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "580852d82f",
    "last_date": "2026-12-02",
    "status": "rollback",
@@ -25139,7 +25139,7 @@
    "doc_mentions": [],
    "first_commit": "c10238703b",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "c10238703b",
    "last_date": "2026-12-02",
    "status": "research",
@@ -25205,7 +25205,7 @@
    "doc_mentions": [],
    "first_commit": "9ce73c51f0",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "9ce73c51f0",
    "last_date": "2026-12-01",
    "status": "rollback",
@@ -25238,7 +25238,7 @@
    "doc_mentions": [],
    "first_commit": "d70c5cd823",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "d70c5cd823",
    "last_date": "2026-12-01",
    "status": "rollback",
@@ -25310,7 +25310,7 @@
    "doc_mentions": [],
    "first_commit": "c10238703b",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "c10238703b",
    "last_date": "2026-12-02",
    "status": "rollback",
@@ -25379,7 +25379,7 @@
    "doc_mentions": [],
    "first_commit": "846de16396",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "c10238703b",
    "last_date": "2026-12-02",
    "status": "rollback",
@@ -25396,7 +25396,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
-     "line": 5072,
+     "line": 5075,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -25412,7 +25412,7 @@
    "doc_mentions": [],
    "first_commit": "c10238703b",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "c10238703b",
    "last_date": "2026-12-02",
    "status": "rollback",
@@ -25445,7 +25445,7 @@
    "doc_mentions": [],
    "first_commit": "37098d39db",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "37098d39db",
    "last_date": "2026-12-02",
    "status": "rollback",
@@ -25511,7 +25511,7 @@
    "doc_mentions": [],
    "first_commit": "c10238703b",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "c10238703b",
    "last_date": "2026-12-02",
    "status": "rollback",
@@ -25544,7 +25544,7 @@
    "doc_mentions": [],
    "first_commit": "846de16396",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "846de16396",
    "last_date": "2026-12-02",
    "status": "rollback",
@@ -25561,7 +25561,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
-     "line": 34,
+     "line": 37,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -25577,9 +25577,9 @@
    "doc_mentions": [],
    "first_commit": "c10238703b",
    "first_date": "2026-12-02",
-   "since": null,
-   "last_commit": "1df20c491f",
-   "last_date": "2026-12-02",
+   "since": "v0.2.25",
+   "last_commit": "121e5428b1",
+   "last_date": "2026-12-03",
    "status": "rollback",
    "owner": "owner-intelarc",
    "note": "Intel Arc Battlemage: 1 turns the Q8_ROW XMX matmul for 4 to 16 tokens off and uses the one-token kernel for every row count (A/B and bug hunting).",
@@ -25594,7 +25594,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
-     "line": 4852,
+     "line": 4855,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -25610,7 +25610,7 @@
    "doc_mentions": [],
    "first_commit": "c10238703b",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "c10238703b",
    "last_date": "2026-12-02",
    "status": "rollback",
@@ -25627,7 +25627,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
-     "line": 2749,
+     "line": 2752,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -25643,7 +25643,7 @@
    "doc_mentions": [],
    "first_commit": "d70c5cd823",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "d70c5cd823",
    "last_date": "2026-12-01",
    "status": "rollback",
@@ -25682,7 +25682,7 @@
    "doc_mentions": [],
    "first_commit": "c10238703b",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "c10238703b",
    "last_date": "2026-12-02",
    "status": "rollback",
@@ -25721,7 +25721,7 @@
    "doc_mentions": [],
    "first_commit": "846de16396",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "37098d39db",
    "last_date": "2026-12-02",
    "status": "rollback",
@@ -25738,7 +25738,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
-     "line": 5055,
+     "line": 5058,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -25754,7 +25754,7 @@
    "doc_mentions": [],
    "first_commit": "846de16396",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "846de16396",
    "last_date": "2026-12-02",
    "status": "rollback",
@@ -25771,7 +25771,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
-     "line": 6457,
+     "line": 6460,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -25787,7 +25787,7 @@
    "doc_mentions": [],
    "first_commit": "c10238703b",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "c10238703b",
    "last_date": "2026-12-02",
    "status": "rollback",
@@ -25804,7 +25804,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 1700,
+     "line": 1726,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -26150,7 +26150,7 @@
    "doc_mentions": [],
    "first_commit": "948cfa5372",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "948cfa5372",
    "last_date": "2026-12-02",
    "status": "default",
@@ -26183,7 +26183,7 @@
    "doc_mentions": [],
    "first_commit": "948cfa5372",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "f69ffe7cf3",
    "last_date": "2026-12-02",
    "status": "default",
@@ -26200,7 +26200,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 1745,
+     "line": 1771,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -26437,7 +26437,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
-     "line": 4870,
+     "line": 4873,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -26453,7 +26453,7 @@
    "doc_mentions": [],
    "first_commit": "c10238703b",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "c10238703b",
    "last_date": "2026-12-02",
    "status": "research",
@@ -26470,7 +26470,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_b70_megakernels.h",
-     "line": 4858,
+     "line": 4861,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -26486,7 +26486,7 @@
    "doc_mentions": [],
    "first_commit": "c10238703b",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "c10238703b",
    "last_date": "2026-12-02",
    "status": "research",
@@ -28425,7 +28425,7 @@
    "doc_mentions": [],
    "first_commit": "21699a4c08",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "21699a4c08",
    "last_date": "2026-12-02",
    "status": "opt-in",
@@ -28514,7 +28514,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2621,
+     "line": 2622,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -28580,7 +28580,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2748,
+     "line": 2749,
      "backend": "cuda-hip",
      "fn": "env2"
     }
@@ -28613,13 +28613,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2005,
+     "line": 2006,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2369,
+     "line": 2370,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -28652,7 +28652,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2373,
+     "line": 2374,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -29097,13 +29097,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2001,
+     "line": 2002,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2217,
+     "line": 2218,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -29349,7 +29349,7 @@
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2407,
+     "line": 2408,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -29394,7 +29394,7 @@
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2409,
+     "line": 2410,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -29472,7 +29472,7 @@
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2410,
+     "line": 2411,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -29505,7 +29505,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2143,
+     "line": 2178,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -29538,7 +29538,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 1431,
+     "line": 1432,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -30554,6 +30554,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_TC_ATTN_DEFAULT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_attn_tc.cuh",
+     "line": 708,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INKLING_SM120.md:40"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling CUDA (0.2.26): the tensor-core split-K attention runs by default for the one-token decode step of an FP8 K/V of 65536 positions or more, on a card whose set does not carry TC_ATTN, not COMPACT, one slot, sm_80+, no drafter loaded (+7 to +9 % decode at 128K to 255K, same tokens). 0 takes the rule out.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_TC_ATTN_DEPTH",
    "backends": [
     "cuda-hip"
@@ -30609,10 +30644,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INKLING_SM120.md:40"
+   ],
    "first_commit": "2ea6cff44f",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "2ea6cff44f",
    "last_date": "2026-12-02",
    "status": "opt-in",
@@ -30645,7 +30682,7 @@
    "doc_mentions": [],
    "first_commit": "2ea6cff44f",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "2ea6cff44f",
    "last_date": "2026-12-02",
    "status": "default",
@@ -30763,12 +30800,18 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2142,
+     "line": 2169,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
+     "line": 2177,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
-   "parse": "int",
+   "parse": "flag",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -30776,7 +30819,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INKLING_KV.md:94"
+   ],
    "first_commit": "afe925f971",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -30796,7 +30841,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2551,
+     "line": 2586,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -30829,7 +30874,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2667,
+     "line": 2702,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -30862,7 +30907,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2665,
+     "line": 2700,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -30895,7 +30940,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2666,
+     "line": 2701,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -30994,7 +31039,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 1582,
+     "line": 1608,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -31210,7 +31255,7 @@
    ],
    "first_commit": "cdbe2c27e7",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "cdbe2c27e7",
    "last_date": "2026-12-02",
    "status": "rollback",
@@ -31243,7 +31288,7 @@
    "doc_mentions": [],
    "first_commit": "cdbe2c27e7",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "cdbe2c27e7",
    "last_date": "2026-12-02",
    "status": "default",
@@ -31278,7 +31323,7 @@
    ],
    "first_commit": "cdbe2c27e7",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "cdbe2c27e7",
    "last_date": "2026-12-02",
    "status": "default",
@@ -34169,7 +34214,7 @@
    "doc_mentions": [],
    "first_commit": "55e42b3818",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "dc10bc0a03",
    "last_date": "2026-12-01",
    "status": "default",
@@ -34202,7 +34247,7 @@
    "doc_mentions": [],
    "first_commit": "55e42b3818",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "55e42b3818",
    "last_date": "2026-12-01",
    "status": "research",
@@ -34235,7 +34280,7 @@
    "doc_mentions": [],
    "first_commit": "55e42b3818",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "55e42b3818",
    "last_date": "2026-12-01",
    "status": "research",
@@ -34268,7 +34313,7 @@
    "doc_mentions": [],
    "first_commit": "55e42b3818",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "55e42b3818",
    "last_date": "2026-12-01",
    "status": "research",
@@ -34301,7 +34346,7 @@
    "doc_mentions": [],
    "first_commit": "dc10bc0a03",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "dc10bc0a03",
    "last_date": "2026-12-01",
    "status": "research",
@@ -34334,7 +34379,7 @@
    "doc_mentions": [],
    "first_commit": "dc10bc0a03",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "dc10bc0a03",
    "last_date": "2026-12-01",
    "status": "research",
@@ -34367,7 +34412,7 @@
    "doc_mentions": [],
    "first_commit": "dc10bc0a03",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "dc10bc0a03",
    "last_date": "2026-12-01",
    "status": "research",
@@ -34400,7 +34445,7 @@
    "doc_mentions": [],
    "first_commit": "81de29956d",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "81de29956d",
    "last_date": "2026-12-02",
    "status": "research",
@@ -34431,11 +34476,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "first_commit": "d7b86c64b5",
+   "first_date": "2026-12-03",
+   "since": "v0.2.25",
+   "last_commit": "c966eccc17",
+   "last_date": "2026-12-03",
    "status": "research",
    "owner": "L32",
    "note": "MiB of the card the lazy KV / scratch regrow keeps free before a big allocation (the store releases pool chunks when free memory is below the size plus this margin); default 0 = off (the old behaviour: the failure retry is the only release); 256 cost 1-3 % of prefill and decode on a Linux 5070 and never fired on Windows, where STRATA_L32_WDDM_HEADROOM_MB is the fix (L32-SMALL, L32-CUDA)",
@@ -34466,7 +34511,7 @@
    "doc_mentions": [],
    "first_commit": "967ac817e3",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "967ac817e3",
    "last_date": "2026-12-01",
    "status": "rollback",
@@ -34499,7 +34544,7 @@
    "doc_mentions": [],
    "first_commit": "affcba0e32",
    "first_date": "2026-11-30",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "affcba0e32",
    "last_date": "2026-11-30",
    "status": "rollback",
@@ -34532,7 +34577,7 @@
    "doc_mentions": [],
    "first_commit": "f6bb2eb723",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "f6bb2eb723",
    "last_date": "2026-12-01",
    "status": "research",
@@ -34549,7 +34594,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1258,
+     "line": 1277,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34565,7 +34610,7 @@
    "doc_mentions": [],
    "first_commit": "b17847cd0b",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "b17847cd0b",
    "last_date": "2026-12-01",
    "status": "research",
@@ -34598,7 +34643,7 @@
    "doc_mentions": [],
    "first_commit": "dd8323ad95",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "dd8323ad95",
    "last_date": "2026-12-02",
    "status": "rollback",
@@ -34631,7 +34676,7 @@
    "doc_mentions": [],
    "first_commit": "4e0156928a",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "4e0156928a",
    "last_date": "2026-12-03",
    "status": "research",
@@ -34664,7 +34709,7 @@
    "doc_mentions": [],
    "first_commit": "fe96b81b73",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "fe96b81b73",
    "last_date": "2026-12-02",
    "status": "research",
@@ -34703,7 +34748,7 @@
    "doc_mentions": [],
    "first_commit": "e8b28c7588",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "fe5c6b02f0",
    "last_date": "2026-12-03",
    "status": "opt-in",
@@ -34736,7 +34781,7 @@
    "doc_mentions": [],
    "first_commit": "293c0f40cb",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "293c0f40cb",
    "last_date": "2026-12-01",
    "status": "default",
@@ -34775,7 +34820,7 @@
    "doc_mentions": [],
    "first_commit": "1ad43851dd",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "418f142af4",
    "last_date": "2026-12-02",
    "status": "research",
@@ -34808,7 +34853,7 @@
    "doc_mentions": [],
    "first_commit": "1ad43851dd",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "1ad43851dd",
    "last_date": "2026-12-02",
    "status": "rollback",
@@ -34841,7 +34886,7 @@
    "doc_mentions": [],
    "first_commit": "1915f2e002",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "1915f2e002",
    "last_date": "2026-12-02",
    "status": "research",
@@ -34874,7 +34919,7 @@
    "doc_mentions": [],
    "first_commit": "ff4b0431b0",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "ff4b0431b0",
    "last_date": "2026-12-01",
    "status": "research",
@@ -34907,7 +34952,7 @@
    "doc_mentions": [],
    "first_commit": "55e42b3818",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "55e42b3818",
    "last_date": "2026-12-01",
    "status": "research",
@@ -34924,7 +34969,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 863,
+     "line": 882,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34940,7 +34985,7 @@
    "doc_mentions": [],
    "first_commit": "e1b809c30e",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "e1b809c30e",
    "last_date": "2026-12-03",
    "status": "research",
@@ -34973,7 +35018,7 @@
    "doc_mentions": [],
    "first_commit": "ff4b0431b0",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "ff4b0431b0",
    "last_date": "2026-12-01",
    "status": "research",
@@ -34990,13 +35035,13 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1812,
+     "line": 1831,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1817,
+     "line": 1836,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35012,7 +35057,7 @@
    "doc_mentions": [],
    "first_commit": "ae56704e44",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "efff44d494",
    "last_date": "2026-12-03",
    "status": "rollback",
@@ -35045,7 +35090,7 @@
    "doc_mentions": [],
    "first_commit": "e8b28c7588",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "e8b28c7588",
    "last_date": "2026-12-03",
    "status": "rollback",
@@ -35084,7 +35129,7 @@
    "doc_mentions": [],
    "first_commit": "e8b28c7588",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "e8b28c7588",
    "last_date": "2026-12-03",
    "status": "research",
@@ -35117,7 +35162,7 @@
    "doc_mentions": [],
    "first_commit": "e8b28c7588",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "e8b28c7588",
    "last_date": "2026-12-03",
    "status": "rollback",
@@ -35156,7 +35201,7 @@
    "doc_mentions": [],
    "first_commit": "e8b28c7588",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "e8b28c7588",
    "last_date": "2026-12-03",
    "status": "research",
@@ -35195,7 +35240,7 @@
    "doc_mentions": [],
    "first_commit": "e8b28c7588",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "e8b28c7588",
    "last_date": "2026-12-03",
    "status": "research",
@@ -35234,7 +35279,7 @@
    "doc_mentions": [],
    "first_commit": "fef74fa626",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "7d6af5fb83",
    "last_date": "2026-12-02",
    "status": "research",
@@ -35285,7 +35330,7 @@
    "doc_mentions": [],
    "first_commit": "7d6af5fb83",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "1e3bee96b1",
    "last_date": "2026-12-02",
    "status": "research",
@@ -35324,7 +35369,7 @@
    "doc_mentions": [],
    "first_commit": "ec5bdcc141",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "ec5bdcc141",
    "last_date": "2026-12-02",
    "status": "research",
@@ -35375,7 +35420,7 @@
    "doc_mentions": [],
    "first_commit": "7d6af5fb83",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "1e3bee96b1",
    "last_date": "2026-12-02",
    "status": "research",
@@ -35414,7 +35459,7 @@
    "doc_mentions": [],
    "first_commit": "d5e8829749",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "1e3bee96b1",
    "last_date": "2026-12-02",
    "status": "research",
@@ -35453,7 +35498,7 @@
    "doc_mentions": [],
    "first_commit": "ec5bdcc141",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "ec5bdcc141",
    "last_date": "2026-12-02",
    "status": "research",
@@ -35470,7 +35515,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 839,
+     "line": 842,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35486,7 +35531,7 @@
    "doc_mentions": [],
    "first_commit": "875d0ec86a",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "875d0ec86a",
    "last_date": "2026-12-02",
    "status": "research",
@@ -35519,7 +35564,7 @@
    "doc_mentions": [],
    "first_commit": "da6bbe2614",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "da6bbe2614",
    "last_date": "2026-12-02",
    "status": "rollback",
@@ -35552,7 +35597,7 @@
    "doc_mentions": [],
    "first_commit": "a3af2b86f0",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "3c4bd233ee",
    "last_date": "2026-12-02",
    "status": "rollback",
@@ -35585,7 +35630,7 @@
    "doc_mentions": [],
    "first_commit": "c6368c0e16",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "7ba65b411c",
    "last_date": "2026-12-02",
    "status": "opt-in",
@@ -35618,7 +35663,7 @@
    "doc_mentions": [],
    "first_commit": "816d5e65f6",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "e2192bb5f8",
    "last_date": "2026-12-01",
    "status": "rollback",
@@ -35641,7 +35686,7 @@
     },
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 881,
+     "line": 900,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35657,7 +35702,7 @@
    "doc_mentions": [],
    "first_commit": "3005bbf0ef",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "3005bbf0ef",
    "last_date": "2026-12-01",
    "status": "rollback",
@@ -35690,7 +35735,7 @@
    "doc_mentions": [],
    "first_commit": "8b616985ad",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "8b616985ad",
    "last_date": "2026-12-01",
    "status": "research",
@@ -35723,7 +35768,7 @@
    "doc_mentions": [],
    "first_commit": "40e78c5df3",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "40e78c5df3",
    "last_date": "2026-12-02",
    "status": "research",
@@ -35756,7 +35801,7 @@
    "doc_mentions": [],
    "first_commit": "28f1763841",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "28f1763841",
    "last_date": "2026-12-02",
    "status": "research",
@@ -35789,7 +35834,7 @@
    "doc_mentions": [],
    "first_commit": "55e42b3818",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "55e42b3818",
    "last_date": "2026-12-01",
    "status": "research",
@@ -35822,7 +35867,7 @@
    "doc_mentions": [],
    "first_commit": "f0586e6c71",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "e1b809c30e",
    "last_date": "2026-12-03",
    "status": "research",
@@ -35855,7 +35900,7 @@
    "doc_mentions": [],
    "first_commit": "4c1985f5c1",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "4c1985f5c1",
    "last_date": "2026-12-01",
    "status": "research",
@@ -35888,7 +35933,7 @@
    "doc_mentions": [],
    "first_commit": "4c1985f5c1",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "4c1985f5c1",
    "last_date": "2026-12-01",
    "status": "research",
@@ -35921,7 +35966,7 @@
    "doc_mentions": [],
    "first_commit": "4c1985f5c1",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "4c1985f5c1",
    "last_date": "2026-12-01",
    "status": "research",
@@ -35954,7 +35999,7 @@
    "doc_mentions": [],
    "first_commit": "4c1985f5c1",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "4c1985f5c1",
    "last_date": "2026-12-01",
    "status": "research",
@@ -35987,7 +36032,7 @@
    "doc_mentions": [],
    "first_commit": "2211376e72",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "2211376e72",
    "last_date": "2026-12-01",
    "status": "research",
@@ -36020,7 +36065,7 @@
    "doc_mentions": [],
    "first_commit": "4c1985f5c1",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "4c1985f5c1",
    "last_date": "2026-12-01",
    "status": "research",
@@ -36053,7 +36098,7 @@
    "doc_mentions": [],
    "first_commit": "4c1985f5c1",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "4c1985f5c1",
    "last_date": "2026-12-01",
    "status": "research",
@@ -36086,7 +36131,7 @@
    "doc_mentions": [],
    "first_commit": "ff4b0431b0",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "bddbcd00fb",
    "last_date": "2026-12-02",
    "status": "rollback",
@@ -36125,7 +36170,7 @@
    "doc_mentions": [],
    "first_commit": "01cc64f36b",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "7f3db446e7",
    "last_date": "2026-12-02",
    "status": "research",
@@ -36158,7 +36203,7 @@
    "doc_mentions": [],
    "first_commit": "01cc64f36b",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "01cc64f36b",
    "last_date": "2026-12-02",
    "status": "research",
@@ -36191,7 +36236,7 @@
    "doc_mentions": [],
    "first_commit": "f6bb2eb723",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "f6bb2eb723",
    "last_date": "2026-12-01",
    "status": "rollback",
@@ -36224,7 +36269,7 @@
    "doc_mentions": [],
    "first_commit": "56b0ab1279",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "56b0ab1279",
    "last_date": "2026-12-03",
    "status": "research",
@@ -36257,7 +36302,7 @@
    "doc_mentions": [],
    "first_commit": "418f142af4",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "418f142af4",
    "last_date": "2026-12-02",
    "status": "research",
@@ -36290,7 +36335,7 @@
    "doc_mentions": [],
    "first_commit": "418f142af4",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "418f142af4",
    "last_date": "2026-12-02",
    "status": "research",
@@ -36321,11 +36366,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "first_commit": "defc0ba4c8",
+   "first_date": "2026-12-03",
+   "since": "v0.2.25",
+   "last_commit": "c966eccc17",
+   "last_date": "2026-12-03",
    "status": "research",
    "owner": "L32",
    "note": "make_room prints every check of an allocation of 8 MiB or more (card free, total, margin, released or not) instead of only the first four; diagnostic (L32-SMALL)",
@@ -36356,7 +36401,7 @@
    "doc_mentions": [],
    "first_commit": "13a3ccd4e0",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "13a3ccd4e0",
    "last_date": "2026-12-03",
    "status": "research",
@@ -36389,7 +36434,7 @@
    "doc_mentions": [],
    "first_commit": "f6bb2eb723",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "f6bb2eb723",
    "last_date": "2026-12-01",
    "status": "research",
@@ -36422,7 +36467,7 @@
    "doc_mentions": [],
    "first_commit": "d77a496e0b",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "d77a496e0b",
    "last_date": "2026-12-01",
    "status": "opt-in",
@@ -36461,7 +36506,7 @@
    "doc_mentions": [],
    "first_commit": "d77a496e0b",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "d77a496e0b",
    "last_date": "2026-12-01",
    "status": "research",
@@ -36478,7 +36523,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 916,
+     "line": 935,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36494,7 +36539,7 @@
    "doc_mentions": [],
    "first_commit": "e1b809c30e",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "e1b809c30e",
    "last_date": "2026-12-03",
    "status": "opt-in",
@@ -36527,7 +36572,7 @@
    "doc_mentions": [],
    "first_commit": "176aff27da",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "176aff27da",
    "last_date": "2026-12-01",
    "status": "rollback",
@@ -36560,7 +36605,7 @@
    "doc_mentions": [],
    "first_commit": "62d3d48c04",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "0ade52b996",
    "last_date": "2026-12-03",
    "status": "rollback",
@@ -36593,7 +36638,7 @@
    "doc_mentions": [],
    "first_commit": "2211376e72",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "2211376e72",
    "last_date": "2026-12-01",
    "status": "research",
@@ -36610,7 +36655,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 953,
+     "line": 972,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36626,7 +36671,7 @@
    "doc_mentions": [],
    "first_commit": "175d8a7ecf",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "175d8a7ecf",
    "last_date": "2026-12-02",
    "status": "research",
@@ -36659,7 +36704,7 @@
    "doc_mentions": [],
    "first_commit": "889cfb3998",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "889cfb3998",
    "last_date": "2026-12-02",
    "status": "research",
@@ -36692,7 +36737,7 @@
    "doc_mentions": [],
    "first_commit": "909a360ba7",
    "first_date": "2026-11-30",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "7f3db446e7",
    "last_date": "2026-12-02",
    "status": "research",
@@ -36725,7 +36770,7 @@
    "doc_mentions": [],
    "first_commit": "2cf2383d7c",
    "first_date": "2026-11-30",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "3005bbf0ef",
    "last_date": "2026-12-01",
    "status": "research",
@@ -36742,7 +36787,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 944,
+     "line": 963,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36758,7 +36803,7 @@
    "doc_mentions": [],
    "first_commit": "d0f600ed16",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "d0f600ed16",
    "last_date": "2026-12-02",
    "status": "rollback",
@@ -36791,7 +36836,7 @@
    "doc_mentions": [],
    "first_commit": "4902593d65",
    "first_date": "2026-11-30",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "4902593d65",
    "last_date": "2026-11-30",
    "status": "research",
@@ -36824,7 +36869,7 @@
    "doc_mentions": [],
    "first_commit": "6f0121af24",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "418f142af4",
    "last_date": "2026-12-02",
    "status": "research",
@@ -36863,7 +36908,7 @@
    "doc_mentions": [],
    "first_commit": "1e3bee96b1",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "d93eadd7dc",
    "last_date": "2026-12-02",
    "status": "research",
@@ -36902,7 +36947,7 @@
    "doc_mentions": [],
    "first_commit": "1e3bee96b1",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "1e3bee96b1",
    "last_date": "2026-12-02",
    "status": "research",
@@ -36941,7 +36986,7 @@
    "doc_mentions": [],
    "first_commit": "1e3bee96b1",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "1e3bee96b1",
    "last_date": "2026-12-02",
    "status": "research",
@@ -36974,7 +37019,7 @@
    "doc_mentions": [],
    "first_commit": "213e6c89fc",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "78542b31c3",
    "last_date": "2026-12-02",
    "status": "research",
@@ -37007,7 +37052,7 @@
    "doc_mentions": [],
    "first_commit": "213e6c89fc",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "78542b31c3",
    "last_date": "2026-12-02",
    "status": "research",
@@ -37040,7 +37085,7 @@
    "doc_mentions": [],
    "first_commit": "2754fa02c8",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "2754fa02c8",
    "last_date": "2026-12-03",
    "status": "rollback",
@@ -37071,11 +37116,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "first_commit": "defc0ba4c8",
+   "first_date": "2026-12-03",
+   "since": "v0.2.25",
+   "last_commit": "defc0ba4c8",
+   "last_date": "2026-12-03",
    "status": "research",
    "owner": "L32",
    "note": "MiB of the free card memory the planner leaves unplanned on Windows (WDDM) with a discrete card (default 1536; 0 = off): WDDM pages allocations beyond dedicated memory into shared memory instead of failing them (L32-SMALL)",
@@ -37096,7 +37141,7 @@
     },
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2144,
+     "line": 2179,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -40622,7 +40667,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 12421,
+     "line": 12428,
      "value": "\"1\" if stream else \"0\""
     }
    ],
@@ -41013,7 +41058,7 @@
    "doc_mentions": [],
    "first_commit": "30c4f533fd",
    "first_date": "2026-11-30",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "092272e43c",
    "last_date": "2026-11-30",
    "status": "research",
@@ -41046,7 +41091,7 @@
    "doc_mentions": [],
    "first_commit": "52c2330f01",
    "first_date": "2026-11-30",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "b9447e7cab",
    "last_date": "2026-11-30",
    "status": "rollback",
@@ -41079,7 +41124,7 @@
    "doc_mentions": [],
    "first_commit": "0b66b2b000",
    "first_date": "2026-12-01",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "3c15c6047f",
    "last_date": "2026-12-01",
    "status": "research",
@@ -65926,7 +65971,7 @@
    "doc_mentions": [],
    "first_commit": "7f3db446e7",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "7f3db446e7",
    "last_date": "2026-12-02",
    "status": "research",
@@ -65959,7 +66004,7 @@
    "doc_mentions": [],
    "first_commit": "af9ed8bac3",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "af9ed8bac3",
    "last_date": "2026-12-02",
    "status": "research",
@@ -65992,7 +66037,7 @@
    "doc_mentions": [],
    "first_commit": "af9ed8bac3",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "af9ed8bac3",
    "last_date": "2026-12-02",
    "status": "research",
@@ -66025,7 +66070,7 @@
    "doc_mentions": [],
    "first_commit": "e1f23a0194",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "af9ed8bac3",
    "last_date": "2026-12-02",
    "status": "research",
@@ -66058,7 +66103,7 @@
    "doc_mentions": [],
    "first_commit": "a521ae94e0",
    "first_date": "2026-12-03",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "a521ae94e0",
    "last_date": "2026-12-03",
    "status": "research",
@@ -66091,7 +66136,7 @@
    "doc_mentions": [],
    "first_commit": "7f3db446e7",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "7f3db446e7",
    "last_date": "2026-12-02",
    "status": "research",
@@ -66124,7 +66169,7 @@
    "doc_mentions": [],
    "first_commit": "32e1a628b6",
    "first_date": "2026-12-02",
-   "since": null,
+   "since": "v0.2.25",
    "last_commit": "32e1a628b6",
    "last_date": "2026-12-02",
    "status": "research",
