@@ -124,6 +124,53 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
     if (t == 0) y[blockIdx.x] = acc;
 }
 
+// STRATA_MMVF_WAVE=1 (opt-in): the 256-thread BF16 GEMV (bf16_f32_mmvf_kernel<256> / bf16_f32_mmvf_multi_kernel<256, ..>) as ONE
+// wave32 per row.  With 2048 inputs (Qwen4-35B-A3B: the router 2048 -> 256, the attention indexer's projections) each of the 256
+// threads walks 4 pairs in a run-time loop and the block joins 8 warps through LDS: 1 MB in ~19 us on a gfx1201 (54 GB/s), a
+// latency chain.  Here lane l does the work of the 8 threads 32 w + l (w = 0..7) of that block: their pairs t + 256 q (q < NIT,
+// a template constant, all loads issued first), the same two ordered FMAs per pair, each virtual warp's own xor butterfly, then
+// the 8 warp sums in lanes 0..7 (zeros above) through one more butterfly: what the LDS partials did.  Every output is BITWISE the
+// block kernel's (mmvf_wave_parity).  n_in = 512 NIT (2048, 2560, 4096); 1..8 columns.
+template <int NIT, int NT, bool EXACT_T>
+__global__ void __launch_bounds__(128) bf16_mmvf_wave_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
+                                                            float* __restrict__ y, int64_t ldy, int n_in, int n_out, int n_tok) {
+    constexpr int B = 256;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (row >= n_out) return;
+    const uint32_t* w2 = reinterpret_cast<const uint32_t*>(w + (size_t) row * n_in);
+    uint32_t wv[8][NIT];
+#pragma unroll
+    for (int vw = 0; vw < 8; ++vw)
+#pragma unroll
+        for (int q = 0; q < NIT; ++q) wv[vw][q] = __ldg(w2 + 32 * vw + lane + q * B);
+    float res[NT];
+#pragma unroll
+    for (int k = 0; k < NT; ++k) {
+        res[k] = 0.0f;
+        if (!EXACT_T && k >= n_tok) continue;
+        const float2* xk = reinterpret_cast<const float2*>(x + (size_t) k * ldx);
+        float v = 0.0f;
+#pragma unroll
+        for (int vw = 0; vw < 8; ++vw) {
+            float a = 0.0f;
+#pragma unroll
+            for (int q = 0; q < NIT; ++q) {
+                const float2 in = __ldg(xk + 32 * vw + lane + q * B);
+                a = __fmaf_rn(f32_from_bf16((uint16_t) wv[vw][q]), in.x, a);
+                a = __fmaf_rn(f32_from_bf16((uint16_t) (wv[vw][q] >> 16)), in.y, a);
+            }
+            a = mmvf_warp_sum(a);
+            v = lane == vw ? a : v;
+        }
+        res[k] = mmvf_warp_sum(v);
+    }
+    if (lane == 0)
+#pragma unroll
+        for (int k = 0; k < NT; ++k)
+            if (EXACT_T || k < n_tok) y[(size_t) k * ldy + row] = res[k];
+}
+
 // the same kernel for up to 8 activation rows - the weight row is read ONCE and every
 // token keeps its own accumulator with exactly the single-row kernel's order (pairs, two ordered FMAs, the same warp
 // and block reductions), so each output is bit-identical to a bf16_f32_mmvf_kernel launch of its own.
@@ -420,6 +467,48 @@ int mmvf_block_size(int64_t n_in) {
     return best;
 }
 
+bool mmvf_wave_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MMVF_WAVE");
+        const bool yes = v != nullptr && v[0] == '1';
+        if (yes) std::fprintf(stderr, "strata mmvf wave: BF16 GEMVs of 2048 / 2560 / 4096 inputs as one wave32 per row (STRATA_MMVF_WAVE=1, bitwise)\n");
+        return yes;
+    }();
+    return on;
+}
+template <int NIT>
+void wave_launch_nit(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int n_in, int n_out, int n_tok, cudaStream_t st) {
+    const unsigned blocks = (unsigned) ((n_out + 3) / 4);
+    switch (n_tok) {
+        case 1: bf16_mmvf_wave_kernel<NIT, 1, true><<<blocks, 128, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok); break;
+        case 2: bf16_mmvf_wave_kernel<NIT, 2, true><<<blocks, 128, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok); break;
+        case 3: bf16_mmvf_wave_kernel<NIT, 3, true><<<blocks, 128, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok); break;
+        case 4: bf16_mmvf_wave_kernel<NIT, 4, true><<<blocks, 128, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok); break;
+        default: bf16_mmvf_wave_kernel<NIT, 8, false><<<blocks, 128, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok); break;
+    }
+}
+}  // namespace
+
+// STRATA_MMVF_WAVE's kernel without the switch (mmvf_wave_parity); false (nothing launched) for a shape it does not take.
+bool bf16_gemv_fp32_mmvf_wave(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_in, int64_t n_out,
+                              int n_tok, void* stream) {
+    if (n_tok < 1 || n_tok > 8 || n_out <= 0 || n_out > std::numeric_limits<int>::max() || x == nullptr || w == nullptr ||
+        y == nullptr || (ldx & 1) != 0 || (reinterpret_cast<uintptr_t>(x) & 7u) != 0 || (reinterpret_cast<uintptr_t>(w) & 3u) != 0 ||
+        mmvf_block_size(n_in) != 256)
+        return false;
+    const cudaStream_t st = (cudaStream_t) stream;
+    switch (n_in) {
+        case 2048: wave_launch_nit<4>(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, st); break;
+        case 2560: wave_launch_nit<5>(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, st); break;
+        case 4096: wave_launch_nit<8>(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, st); break;
+        default: return false;
+    }
+    const cudaError_t result = cudaGetLastError();
+    if (result != cudaSuccess) throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_wave launch: ") + cudaGetErrorString(result));
+    return true;
+}
+namespace {
+
 }  // namespace
 
 #ifdef STRATA_Q4_OPT
@@ -603,6 +692,7 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
+    if (mmvf_wave_on() && bf16_gemv_fp32_mmvf_wave(x, ldx, w, y, ldy, n_in, n_out, n_tok, stream)) return;   // STRATA_MMVF_WAVE=1
     if (n_tok < 1 || n_tok > STRATA_VERIFY_MAX_T || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 ||
         x == nullptr || w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows (16 in a wide build), even n_in/ldx, aligned pointers");
@@ -675,6 +765,7 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
         (reinterpret_cast<uintptr_t>(w) & 3u) != 0 ||
         (reinterpret_cast<uintptr_t>(y) & 3u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
+    if (mmvf_wave_on() && bf16_gemv_fp32_mmvf_wave(x, n_in, w, y, n_out, n_in, n_out, 1, stream)) return;   // STRATA_MMVF_WAVE=1
     const cudaStream_t st = (cudaStream_t) stream;
 #define STRATA_MMVF_CASE(N) case N: \
     bf16_f32_mmvf_kernel<N><<<(unsigned) n_out, N, 0, st>>>(x, w, y, (int) n_in, mmvf_fast()); break

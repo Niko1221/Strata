@@ -1285,6 +1285,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(cvec_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME cvec_parity COMMAND cvec_parity)
 
+  # STRATA_MMVF_WAVE: the one-wave-per-row BF16 GEMV against the default kernels (bitwise) and a double reference.
+  add_executable(mmvf_wave_parity src/kernels/mmvf_wave_parity.cpp)
+  target_include_directories(mmvf_wave_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(mmvf_wave_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME mmvf_wave_parity COMMAND mmvf_wave_parity)
+
   # The rewritten per-hit and grouped expert kernels vs the previous ones, bitwise (GPU, synthetic, no model).
   # `--bench` adds previous/new timings on engine-like shapes.
   add_executable(s2_expert_grouped_parity src/kernels/s2_expert_grouped_parity.cpp)
