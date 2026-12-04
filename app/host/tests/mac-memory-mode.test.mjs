@@ -42,3 +42,11 @@ test('the safe plan carries its own target and floor', () => {
   assert.equal(out.ui_mac_memory.mode, 'safe');
   assert.equal(out.ui_mac_memory.target_resident_gb, 10);
 });
+
+test('a tuned plan also right-sizes context and vision beside the arena', () => {
+  const tuned = { ...plan, context_tokens: 32768, vision: false };
+  const out = applyMacMemory({ args: ['--native', 'm.gguf'], env: {} }, tuned, { at: 'now' });
+  assert.deepEqual(out.args, ['--native', 'm.gguf', '--max-context', '32768', '--vision', 'off']);
+  const mine = applyMacMemory({ args: ['--max-context', '131072', '--vision', 'on'], env: {} }, tuned, { at: 'now' });
+  assert.deepEqual(mine.args, ['--max-context', '131072', '--vision', 'on']);
+});

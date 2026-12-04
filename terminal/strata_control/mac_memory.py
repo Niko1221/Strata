@@ -22,6 +22,10 @@ class MemoryPlan:
     arena_gb: float | None
     system_floor_gb: float
     estimated: bool
+    # What competes with the expert arena for the same cap (see apply()).
+    context_tokens: int | None = None
+    vision: bool | None = None
+    notes: tuple[str, ...] = ()
 
 
 def _darwin_arm64(system: str | None, machine: str | None) -> bool:
@@ -32,6 +36,32 @@ def _darwin_arm64(system: str | None, machine: str | None) -> bool:
 
 def _arena_cap(ram_gb: float, keep_free_gb: float) -> float:
     return min(0.75 * float(ram_gb), float(ram_gb) - float(keep_free_gb))
+
+
+def _model_family_skips_tuning(model: str) -> bool:
+    name = (model or "").lower()
+    return "inkling" in name or "hy4" in name
+
+
+def _tune_stream(ram_gb: float, model: str) -> tuple[int | None, bool | None, tuple[str, ...]]:
+    """Right-size what competes with the expert arena, on Macs where RAM is the limit.
+
+    The arena cap is ``ram - keep_free`` minus everything the process already
+    holds.  On a 16 GB Mac a 131072-token context (about 2.3 GiB of KV at the
+    Q2_0 geometry) and the vision projector (about 1.2 GiB) together take more
+    than the arena would have; the same run then holds a sub-gigabyte arena and
+    decodes near 6 tok/s.  32768 tokens of context and no vision leave that RAM
+    to the arena.  The person can still ask for more context with a flag.
+    """
+    if _model_family_skips_tuning(model):
+        return None, None, ()
+    ram = float(ram_gb)
+    if ram > 24.0:
+        return None, None, ()
+    return 32768, False, (
+        "32768-token context leaves the KV cache's spare GiB to the expert arena",
+        "vision off: the projector's ~1.2 GiB competes with the expert arena",
+    )
 
 
 def plan(
@@ -93,6 +123,42 @@ def plan(
     )
 
 
+def tuned_plan(
+    ram_gb: float,
+    model: str,
+    mode: str = "max",
+    capability: dict | None = None,
+    *,
+    system: str | None = None,
+    machine: str | None = None,
+    arena_gb: float | None = None,
+) -> MemoryPlan | None:
+    """``plan`` plus the launch flags that keep the arena's share of the cap.
+
+    Kept separate so the budget planner's numbers stay exactly what they were:
+    a caller opts in to the tuning by asking for it.
+    """
+    base = plan(
+        ram_gb, model, mode, capability,
+        system=system, machine=machine, arena_gb=arena_gb,
+    )
+    if base is None:
+        return None
+    context_tokens, vision, notes = _tune_stream(float(ram_gb), model)
+    base.context_tokens = context_tokens
+    base.vision = vision
+    base.notes = notes
+    return base
+
+
+def _flag_indices(args: list[Any], names: tuple[str, ...]) -> int:
+    """Index of the first of ``names`` in ``args``, or -1."""
+    for i, value in enumerate(args):
+        if isinstance(value, str) and value in names:
+            return i
+    return -1
+
+
 def apply(plan_obj: MemoryPlan, cfg: dict) -> dict:
     """Return a launch-copy with memory env merged. Never mutates cfg."""
     out = dict(cfg)
@@ -106,6 +172,17 @@ def apply(plan_obj: MemoryPlan, cfg: dict) -> dict:
         out_env["STRATA_METAL_ARENA_GB"] = _fmt_gb(plan_obj.arena_gb)
     else:
         out_env.pop("STRATA_METAL_ARENA_GB", None)
+
+    # A bigger arena only helps if the things beside it stop eating the cap.
+    # An explicit flag from the person always wins.
+    args = out.get("args")
+    if args is not None:
+        if plan_obj.context_tokens is not None and _flag_indices(
+            args, ("--max-context", "--ctx-size", "-c")
+        ) < 0:
+            args.extend(["--max-context", str(int(plan_obj.context_tokens))])
+        if plan_obj.vision is False and _flag_indices(args, ("--vision",)) < 0:
+            args.extend(["--vision", "off"])
     return out
 
 

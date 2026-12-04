@@ -21,6 +21,15 @@ export function formatPlanEnv(plan) {
 export function applyMacMemory(cfg, plan, { at = new Date().toISOString() } = {}) {
   const out = { ...cfg, env: { ...(cfg.env ?? {}), ...formatPlanEnv(plan) } };
   if (plan.arena_gb === null || plan.arena_gb === undefined) delete out.env.STRATA_METAL_ARENA_GB;
+  // A bigger arena only helps if what sits beside it stops eating the cap.
+  // The same rule lives in `strata_control/mac_memory.py` (apply()).
+  const args = [...(cfg.args ?? [])];
+  const has = name => args.includes(name);
+  if (plan.context_tokens && !has('--max-context') && !has('--ctx-size') && !has('-c')) {
+    args.push('--max-context', String(plan.context_tokens));
+  }
+  if (plan.vision === false && !has('--vision')) args.push('--vision', 'off');
+  out.args = args;
   out.ui_mac_memory = {
     mode: plan.mode,
     target_resident_gb: plan.target_resident_gb,

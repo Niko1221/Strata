@@ -228,5 +228,49 @@ class TimeoutExpired(Exception):
     pass
 
 
+class TunedPlanTest(unittest.TestCase):
+    def test_plan_stays_budget_only(self):
+        # The budget planner keeps the numbers its tests pinned; tuning is opt-in.
+        plan = mac_memory.plan(16.0, "Q2_0", mode="max", system="Darwin", machine="arm64")
+        self.assertIsNone(plan.context_tokens)
+        self.assertIsNone(plan.vision)
+
+    def test_tuned_plan_on_16gb_frees_the_arena(self):
+        plan = mac_memory.tuned_plan(16.0, "Q2_0", mode="max", system="Darwin", machine="arm64")
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan.context_tokens, 32768)
+        self.assertIs(plan.vision, False)
+        self.assertTrue(plan.notes)
+        # The budget itself is unchanged.
+        self.assertEqual(plan.keep_free_gb, 5.0)
+        self.assertEqual(plan.target_resident_gb, 12.0)
+
+    def test_tuned_plan_leaves_a_big_mac_alone(self):
+        plan = mac_memory.tuned_plan(32.0, "Q2_0", mode="max", system="Darwin", machine="arm64")
+        self.assertIsNotNone(plan)
+        self.assertIsNone(plan.context_tokens)
+        self.assertIsNone(plan.vision)
+
+    def test_tuned_plan_skips_inkling_and_hy4(self):
+        for model in ("inkling-2-mini", "hy4-flash"):
+            plan = mac_memory.tuned_plan(16.0, model, mode="max", system="Darwin", machine="arm64")
+            self.assertIsNotNone(plan)
+            self.assertIsNone(plan.context_tokens, model)
+
+    def test_apply_adds_the_flags_and_keeps_the_person_s_own(self):
+        plan = mac_memory.tuned_plan(16.0, "Q2_0", mode="max", system="Darwin", machine="arm64")
+        out = mac_memory.apply(plan, {"args": ["--pack", "/m.gguf"]})
+        self.assertEqual(out["args"][-4:], ["--max-context", "32768", "--vision", "off"])
+
+        mine = mac_memory.apply(plan, {"args": ["--max-context", "131072", "--vision", "on"]})
+        self.assertEqual(mine["args"], ["--max-context", "131072", "--vision", "on"])
+
+    def test_apply_twice_is_idempotent(self):
+        plan = mac_memory.tuned_plan(16.0, "Q2_0", mode="max", system="Darwin", machine="arm64")
+        once = mac_memory.apply(plan, {"args": []})
+        twice = mac_memory.apply(plan, once)
+        self.assertEqual(once["args"], twice["args"])
+
+
 if __name__ == "__main__":
     unittest.main()
