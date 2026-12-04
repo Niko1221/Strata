@@ -494,7 +494,11 @@ private:
     int sxp_rows_ = 0;
     void* sx_map_ = nullptr;
     size_t sx_len_ = 0;
-    bool sx_open(const std::string& path, std::string& err);
+    bool sx_open(const std::string& path, int layers, mtl::Buffer& b4, mtl::Buffer& bd, void*& map, size_t& len, std::string& err);
+    bool mtp_sx_ = false;   // the draft layer's routed experts from MTP.strata
+    mtl::Buffer sxm4_, sxmd_;
+    void* sxm_map_ = nullptr;
+    size_t sxm_len_ = 0;
     size_t st_gst_ = 0, st_hist_ = 0, st_kq_ = 0, st_sc_ = 0, st_tail_ = 0, st_dead_ = 0, st_pooled_ = 0, st_ple_ = 0;   // bytes between sets
     // --vision: the slots' own M-RoPE tables side by side (set idx at idx * st_mrope_), so a batch row rotates by its own
     // slot's table (rinfo_ row word 3: its offset in ints); allocated with the slots, only when the table is set
@@ -760,7 +764,7 @@ long repack_pid_running(const std::string& model_file) {
 static constexpr int NEXP_SX = 256;   // routed experts per layer of Qwen4-35B-A3B
 // The routed experts of a Qwen4 .strata file: the header's section table (no zstd: the manifest is not needed), the expert directory
 // (Section 3, 32-byte entries, [layer * n_expert + expert]) as the descriptor table of q4m_moe.metal, Section 4 mapped and wrapped.
-bool Window::sx_open(const std::string& path, std::string& err) {
+bool Window::sx_open(const std::string& path, int layers, mtl::Buffer& b4, mtl::Buffer& bd, void*& map, size_t& len, std::string& err) {
     struct SxDescH { uint64_t off; int32_t gu, dn, dn_off, body; };
     std::FILE* fp = std::fopen(path.c_str(), "rb");
     if (!fp) { err = "metal window: cannot open the .strata experts file " + path; return false; }
@@ -778,13 +782,13 @@ bool Window::sx_open(const std::string& path, std::string& err) {
         std::memcpy(&fo[i], hdr + toff + 64 * i, 8);
         std::memcpy(&bl[i], hdr + toff + 64 * i + 8, 8);
     }
-    const size_t n_ent = (size_t) (bl[3] / 32), want = (size_t) G_NL * (size_t) NEXP_SX;
-    if (n_ent != want) { std::fclose(fp); err = "metal window: the expert directory has " + std::to_string(n_ent) + " entries, expected " + std::to_string(want); return false; }
+    const size_t n_ent = (size_t) (bl[3] / 32), want = (size_t) layers * (size_t) NEXP_SX;
+    if (n_ent < want) { std::fclose(fp); err = "metal window: the expert directory has " + std::to_string(n_ent) + " entries, expected " + std::to_string(want); return false; }
     std::vector<uint8_t> dir((size_t) bl[3]);
     if (std::fseek(fp, (long) fo[3], SEEK_SET) != 0 || std::fread(dir.data(), 1, dir.size(), fp) != dir.size()) { std::fclose(fp); err = "metal window: cannot read the expert directory"; return false; }
     std::fclose(fp);
-    std::vector<SxDescH> d(n_ent);
-    for (size_t i = 0; i < n_ent; ++i) {
+    std::vector<SxDescH> d(want);   // (MTP.strata pads its directory to 512 entries: the empty second half is not read)
+    for (size_t i = 0; i < want; ++i) {
         const uint8_t* e = dir.data() + 32 * i;
         uint64_t off; uint32_t bb, dno;
         std::memcpy(&off, e + 8, 8);
@@ -797,20 +801,20 @@ bool Window::sx_open(const std::string& path, std::string& err) {
     if (fo[4] % 16384 || bl[4] % 16384) { err = "metal window: Section 4 of " + path + " is not 16 KiB aligned"; return false; }
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) { err = "metal window: cannot open " + path; return false; }
-    sx_map_ = ::mmap(nullptr, (size_t) bl[4], PROT_READ, MAP_PRIVATE, fd, (off_t) fo[4]);
+    map = ::mmap(nullptr, (size_t) bl[4], PROT_READ, MAP_PRIVATE, fd, (off_t) fo[4]);
     ::close(fd);
-    if (sx_map_ == MAP_FAILED) { sx_map_ = nullptr; err = "metal window: mmap of the experts of " + path + " failed"; return false; }
-    sx_len_ = (size_t) bl[4];
+    if (map == MAP_FAILED) { map = nullptr; err = "metal window: mmap of the experts of " + path + " failed"; return false; }
+    len = (size_t) bl[4];
     {   // read every page once so that no first token waits for the disk
         volatile uint8_t sink = 0;
-        for (size_t o = 0; o < sx_len_; o += 16384) sink = sink + ((const uint8_t*) sx_map_)[o];
+        for (size_t o = 0; o < len; o += 16384) sink = sink + ((const uint8_t*) map)[o];
         (void) sink;
     }
-    sx4_ = cx_->wrap(sx_map_, sx_len_, (size_t) 8 << 20);
-    if (sx4_.handle == nullptr) { err = "metal window: cannot wrap the experts of " + path + " as a Metal buffer"; return false; }
-    sxd_ = cx_->alloc(n_ent * sizeof(SxDescH));
-    std::memcpy(sxd_.ptr, d.data(), n_ent * sizeof(SxDescH));
-    std::fprintf(stderr, "strata metal: Qwen4 .strata experts from %s (%.2f GiB, %zu experts)\n", path.c_str(), sx_len_ / 1073741824.0, n_ent);
+    b4 = cx_->wrap(map, len, (size_t) 8 << 20);
+    if (b4.handle == nullptr) { err = "metal window: cannot wrap the experts of " + path + " as a Metal buffer"; return false; }
+    bd = cx_->alloc(want * sizeof(SxDescH));
+    std::memcpy(bd.ptr, d.data(), want * sizeof(SxDescH));
+    std::fprintf(stderr, "strata metal: Qwen4 .strata experts from %s (%.2f GiB, %zu experts)\n", path.c_str(), len / 1073741824.0, want);
     return true;
 }
 
@@ -840,7 +844,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     cx_ = std::make_unique<mtl::Context>();
     if (const auto it = f_.meta_str.find("qwen4exp.strata_experts"); it != f_.meta_str.end()) {
         sx_on_ = true;
-        if (!sx_open(it->second, err)) return false;
+        if (!sx_open(it->second, G_NL, sx4_, sxd_, sx_map_, sx_len_, err)) return false;
     }
     stream_ = ExpertStream::wanted(f_, *cx_);
     g_f16_auto = f16_auto_for(f_.path, stream_);   // STRATA_METAL_F16 unset: a resident IQ3_S / Q2_0 pack takes the fp16 decode windows
@@ -1472,7 +1476,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             push(ds, d);
         }
         gemv(ds, T(b + "ffn_down_shexp.weight"), XH_, ysh_, N, ntok);
-        struct SxArgs { int32_t layer_base, topk, n_embd, n_ff, n_tok; } sa{l * nexp_, TOPK, N, NFF, ntok};
+        struct SxArgs { int32_t layer_base, topk, n_embd, n_ff, n_tok, sxd; } sa{l * nexp_, TOPK, N, NFF, ntok, 1};
         const int P_ = ntok * TOPK;
         mtl::Dispatch fw;
         const int nn = N;
@@ -2734,6 +2738,12 @@ bool Window::commit(int n_keep, std::string& err) {
 bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err) {
     (void) max_t;
     if (!fm_.open(gguf_path, err)) return false;
+    if (const auto it = fm_.meta_str.find("qwen4exp.strata_experts"); it != fm_.meta_str.end()) {   // MTP.strata: its experts are read from the .strata
+        if (lsx_ < 0) lsx_ = cx_->compile({"sk_codes.metal", "q4m_moe.metal"}, "");
+        if (!sxr_.handle) { sxr_ = cx_->alloc(4 * (size_t) MAXT * N); sgu_ = cx_->alloc(4 * (size_t) MAXT * TOPK * 2 * NFF); }
+        if (!sx_open(it->second, 1, sxm4_, sxmd_, sxm_map_, sxm_len_, err)) return false;
+        mtp_sx_ = true;
+    }
     madvise(fm_.map, fm_.map_bytes, MADV_WILLNEED);
     Wm_ = cx_->wrap(fm_.map, fm_.map_bytes);
     if (Wm_.handle == nullptr) { err = "metal mtp: cannot wrap " + gguf_path; return false; }
@@ -3032,7 +3042,40 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
     gm(L + "mlp.shared_expert.up_proj.weight", XF_, ush_, NFF, 1);
     nb_ = true;
     gm(L + "mlp.shared_expert_gate.weight", XF_, sg_, 1, 1);
-    {
+    if (mtp_sx_) {
+        // MTP.strata: the draft layer's routed experts through q4m_moe.metal on the sidecar's own Section 4 (layer 0), the rest as the GGUF path
+        MoeArgs a{};
+        a.n_embd = N; a.n_ff = NFF; a.n_tok = 1; a.topk = TOPK; a.n_expert = NEXP_SX;
+        mtl::Dispatch r;
+        r.p = P(lib_, "moe_route", {}, "moe_route");
+        r.args = {mtl::Arg::B(logits_), mtl::Arg::B(ids_), mtl::Arg::B(wts_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
+        r.tg[0] = 512;
+        push(ds, r);
+        {
+            GlueArgs ga{NFF, MAXT, N, TOPK};
+            mtl::Dispatch d;
+            d.p = P(lib_, "swiglu_prep", {}, "swiglu_prep");
+            d.args = {mtl::Arg::B(gsh_), mtl::Arg::B(ush_), mtl::Arg::B(XH_.b), mtl::Arg::V(ga)};
+            d.grid[0] = NFF / 16; d.grid[1] = 1; d.tg[0] = 16;
+            push(ds, d);
+        }
+        gm(L + "mlp.shared_expert.down_proj.weight", XH_, ysh_, N, 1);
+        struct SxArgs { int32_t layer_base, topk, n_embd, n_ff, n_tok, sxd; } sa{0, TOPK, N, NFF, 1, 0};   // MTP.strata expert bodies carry no S_xd
+        auto one = [&](const char* name, std::initializer_list<mtl::Arg> args, uint32_t gx, uint32_t gy, uint32_t tg) {
+            mtl::Dispatch d;
+            d.p = P(lsx_, name, {}, name);
+            d.args = args;
+            d.grid[0] = gx; d.grid[1] = gy; d.tg[0] = tg;
+            push(ds, d);
+        };
+        const int nn = N;
+        one("q4m_fwht128", {mtl::Arg::B(XF_.b), mtl::Arg::B(sxr_), mtl::Arg::V(nn)}, (N / 128 + 3) / 4, 1, 128);
+        one("q4m_moe_gu", {mtl::Arg::B(sxm4_), mtl::Arg::B(sxmd_), mtl::Arg::B(ids_), mtl::Arg::B(sxr_), mtl::Arg::B(sgu_), mtl::Arg::V(sa)}, (2 * NFF + 3) / 4, TOPK, 128);
+        one("q4m_moe_act", {mtl::Arg::B(sxm4_), mtl::Arg::B(sxmd_), mtl::Arg::B(ids_), mtl::Arg::B(sgu_), mtl::Arg::B(h_), mtl::Arg::V(sa)}, TOPK, 1, 32 * (NFF / 128));
+        one("q4m_moe_dn", {mtl::Arg::B(sxm4_), mtl::Arg::B(sxmd_), mtl::Arg::B(ids_), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::V(sa)}, (N + 3) / 4, TOPK, 128);
+        one("q4m_combine", {mtl::Arg::B(ye_), mtl::Arg::B(wts_), mtl::Arg::B(ysh_), mtl::Arg::B(sg_), mtl::Arg::B(mbo_), mtl::Arg::V(sa)}, (N + 255) / 256, 1, 256);
+    }
+    if (!mtp_sx_) {
         MoeArgs a{};
         const gguf::Tensor &tgu = TM(L + "mlp.experts.gate_up_proj"), &td = TM(L + "mlp.experts.down_proj");
         a.gu_row = (uint32_t) ref::row_bytes(tgu.type, N);
