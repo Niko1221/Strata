@@ -89,7 +89,7 @@ class Table(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("argument --model: invalid choice", r.stderr)
         self.assertIn("--loop", subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--family", "qwen4-35b-a3b", "--help"], capture_output=True, text=True, timeout=120).stdout)
-        self.assertIn("no effect while Effort is Off", " ".join(subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--family", "qwen4-35b-a3b", "--help"], capture_output=True, text=True, timeout=120).stdout.split()))
+        self.assertIn("Looped transformer loops over each word twice", " ".join(subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--family", "qwen4-35b-a3b", "--help"], capture_output=True, text=True, timeout=120).stdout.split()))
 
 
 class Offered(unittest.TestCase):
@@ -921,7 +921,7 @@ class StrataFlagsComing(unittest.TestCase):
         self.assertIn(qwen4_family.MTP_FILE, fetched)
         self.assertNotIn(qwen4_family.LOOP_CONFIG_KEY, cfg)
         self.assertNotIn(qwen4_family.VISION_FILE, fetched)
-        self.assertTrue(any(qwen4_family.coming_note("Compact", "cuda") in s for s in says), says)       # pictures only
+        self.assertFalse(any("images are not available" in s or qwen4_family.coming_note("Compact", "cuda") in s for s in says), says)       # pictures are off and nothing is said (owner rule: never block, no extra text)
 
     def test_the_draft_layer_follows_the_card_and_the_word(self):
         """MTP Auto is on for a card of 6 GB or more (the owner's rule), off below; `--mtp off` always wins; no --embed-host anywhere (Q4-CORE #56)."""
@@ -1065,6 +1065,65 @@ class GgufRamAndSlots(unittest.TestCase):
         self.assertTrue(any("about 3800 of the 10240 expert slots" in w for w in setup.qwen4_gguf_advise(12.0, 64.0)["warnings"]))
         row = M.Strata(HERE.parent).qwen4_fit_row("UD-Q4_K_XL", 64.0, [{"vendor": "nvidia", "vram_gb": 12.0, "arch": "86", "usable": True}])
         self.assertEqual((row["expert_slots"], row["expert_slots_total"]), (3800, 10240))
+
+
+class OwnFiles(unittest.TestCase):
+    """The person's own .strata (a fine-tune) goes through the same flow as the other families: `--gguf-dir FILE` with `--custom-label`, used where it is, never hash-checked."""
+
+    def test_an_own_strata_is_used_as_it_is(self):
+        with tempfile.TemporaryDirectory() as d:
+            mine = Path(d) / "my-finetune.strata"
+            mine.write_bytes(BLOB)
+            rc, w, says, fetched, _root = Install.run_install(Install(), model="Compact", gguf_dir=str(mine), custom_label="My finetune")
+            self.assertEqual(rc, 0)
+            cfg = w["cfg"]
+            self.assertEqual(Path(cfg["args"][cfg["args"].index("--model") + 1]), mine)                  # the engine reads the person's file, where it is
+            self.assertNotIn("Qwen4-35B-A3B-Compact.strata", fetched)                                     # the published build is not downloaded in its place
+
+    def test_the_custom_flow_knows_the_family(self):
+        from strata_control import custom_models
+        self.assertIn("qwen4-35b-a3b", custom_models.SUPPORTED_FAMILIES)
+
+
+class VisionNeverBlocks(unittest.TestCase):
+    """0.2.26 user bug: the app sends vision=yes (a saved or default setting) and a .strata tier whose engine reads no pictures here ended the install with "images are not available ... use vision=no".
+    Owner rule: never block.  A request for pictures installs with pictures off, no error and no text, for every tier and every source."""
+
+    def plan(self, model, vision, *, mac=False):
+        import strata_mcp as M
+        import io
+        with tempfile.TemporaryDirectory() as d:
+            s = M.Strata(Path(d), HERE.parent)
+            t = M.Tools(s)
+            hw = {"ram_gb": 64.0, "gpus": [{"index": 0, "name": "RTX 4090", "vram_gb": 24.0, "usable": True, "vendor": "nvidia"}]}
+            with mock.patch.object(s, "hardware", return_value=hw), mock.patch.object(s, "disk_free", return_value=500.0), mock.patch.object(M.sys, "platform", "darwin" if mac else M.sys.platform), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                return t.install_plan("qwen4-35b-a3b", model, None, vision, None, None, None, None, None, None, None)
+
+    def test_every_tier_and_source_installs_when_pictures_are_asked(self):
+        from strata_control import qwen4_family
+        for model in (*qwen4_family.BUILDS, *qwen4_family.GGUF_BUILDS):
+            for vision in ("yes", "gpu", "cpu", "no", None):
+                with self.subTest(model=model, vision=vision):
+                    plan, args = self.plan(model, vision)
+                    self.assertEqual(args[args.index("--model") + 1] if "--model" in args else model, model)
+                    if model in qwen4_family.BUILDS and vision in ("yes", "gpu", "cpu"):
+                        i = args.index("--vision") if "--vision" in args else -1
+                        self.assertTrue(i < 0 or args[i + 1] in ("no", "none"), (model, vision, args))      # off on the standalone host (the engine reads no pictures yet), nothing said
+
+    def test_the_old_error_is_gone(self):
+        src = (HERE / "strata_mcp.py").read_text(encoding="utf-8")
+        self.assertNotIn("use vision=no", src)
+        self.assertNotIn("images are not available with", (HERE.parent / "setup.py").read_text(encoding="utf-8"))
+
+    def test_a_mac_reads_pictures_on_every_tier(self):
+        from strata_control import qwen4_family
+        import strata_mcp as M
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(M.sys, "platform", "darwin"):
+            s = M.Strata(Path(d), HERE.parent)
+            for model in qwen4_family.BUILDS:
+                row = s.qwen4_size("qwen4-35b-a3b", model)
+                self.assertTrue(row["vision"], model)                                                       # the Mac engine reads pictures on all three tiers (tested): the install keeps them on
 
 
 if __name__ == "__main__":

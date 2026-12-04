@@ -10308,14 +10308,20 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
             # another size of this model has it already (the same file, kept beside each size): linked here, not fetched again
             if share_sibling_file(mmproj, Path(a.models_dir), mmproj.name, fam["sha256"][mmproj.name][0]):
                 say(f"  {mmproj.name}: the copy of another {fam['title']} size is used (no download)")
-        if have(mmproj):
-            ok(f"{mmproj.name} already downloaded")
+        if a.gguf_dir and not have(mmproj):            # the person's own folder has no picture reader: pictures are optional, the model installs without them
+            warn(f"{mmproj.name} is not in {folder}: pictures are off (put it there and run this again to read pictures)")
+            vision = "none"
         else:
-            if a.gguf_dir:
-                fail(f"{mmproj} is missing", f"put {mmproj.name} in {folder}, or drop --gguf-dir to download it")
-            download(fam["mmproj_hf"] + mmproj.name, mmproj, "vision encoder")
-        verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=mmproj_own)
-        ok(f"vision encoder: {mmproj}")
+            try:
+                if have(mmproj):
+                    ok(f"{mmproj.name} already downloaded")
+                else:
+                    download(fam["mmproj_hf"] + mmproj.name, mmproj, "vision encoder")
+                verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=mmproj_own)
+                ok(f"vision encoder: {mmproj}")
+            except SystemExit:                          # a picture reader that cannot be fetched or checked never stops the model's install
+                warn(f"the picture reader ({mmproj.name}) could not be fetched or checked: pictures are off (run this again when it can, or put the file in {folder})")
+                vision = "none"
 
     step(6, "preparing the model for Strata")
     data, _ = data_folder_for(a)
@@ -11349,12 +11355,32 @@ def qwen4_gguf_have(a, dst: Path, size) -> bool:
     return bool(done(dst) or getattr(a, "gguf_dir", None) or size is None or dst.stat().st_size == size)
 
 
+def qwen4_gguf_own_file(role: str, folder: Path, build: str | None = None) -> Path | None:
+    """A file of a GGUF build in the person's own folder under another name than the one Strata downloads (#7881): Unsloth's UD-IQ4_XS folder holds shard 2 as ...-UD-IQ4_XS-00002-of-00002.gguf, the same
+    PLE table that Strata keeps under the Q4_K_XL name; the picture reader may be mmproj-F16.gguf or mmproj-F32.gguf.  The build's own name wins, then another quant's.  None when there is none."""
+    try:
+        if role == "shard2":
+            found = sorted(p for p in Path(folder).glob("Qwen4-35B-A3B-UD-*-00002-of-00002.gguf") if p.is_file())
+            own_first = [p for p in found if f"-{build}-" in p.name]
+            return (own_first or found or [None])[0]
+        if role == "mmproj":
+            found = sorted(p for p in Path(folder).glob("mmproj-*.gguf") if p.is_file())
+            return (found or [None])[0]
+    except OSError:
+        pass
+    return None
+
+
 def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = None) -> Path:
     """One file of a GGUF build in `folder` (its folder-less name: the MTP file lives under MTP/ in the repo, beside the shards here; shard 2 and the picture reader are the same file for every quant, so a
     second quant finds them already there).  A pinned size and hash are checked; a file with no pin yet is taken at any size, with one plain notice (nothing is verified by hash)."""
     name, size, sha = qwen4_family.gguf_files(build)[role]
     base = name.rsplit("/", 1)[-1]
     dst = folder / base
+    if own and not qwen4_gguf_have(a, dst, size):
+        alt = qwen4_gguf_own_file(role, folder, build)         # the person's own Unsloth folder keeps shard 2 under its own quant's name (#7881)
+        if alt is not None:
+            dst, base = alt, alt.name
     if qwen4_gguf_have(a, dst, size):
         ok(f"{base} already downloaded")
     else:
@@ -11417,15 +11443,15 @@ def qwen4_gguf_mtp_rt(folder: Path) -> Path | None:
     work = folder / qwen4_family.GGUF_MTP_WORKDIR
     packed = work / qwen4_family.GGUF_MTP_PACKED
     repo = f"https://huggingface.co/{qwen4_family.MTP_REPO}/resolve/{qwen4_family.HF_REVISION}/"        # the public Qwen repo at the PINNED revision (the one place that names the host)
-    steps = (("fetching the draft layer's tensors", [sys.executable, "-I", "-B", str(fetch), "fetch", "--out", str(work), "--repo", repo]),
-             ("packing the draft layer", [sys.executable, "-I", "-B", str(pack), "--src", str(work), "--experts", "q8_0", "--out", str(packed)]),
-             ("making the draft layer's runtime", [sys.executable, "-I", "-B", str(make), "--gguf", str(packed), "--out", str(rt)]))
+    steps = (("fetching the draft layer's tensors", [sys.executable, str(fetch), "fetch", "--out", str(work), "--repo", repo]),
+             ("packing the draft layer", [sys.executable, str(pack), "--src", str(work), "--experts", "q8_0", "--out", str(packed)]),
+             ("making the draft layer's runtime", [sys.executable, str(make), "--gguf", str(packed), "--out", str(rt)]))
     try:
         work.mkdir(parents=True, exist_ok=True)
         for what, cmd in steps:
             say(f"  {what} ...")
             run(cmd)
-    except (SystemExit, subprocess.SubprocessError, OSError) as e:
+    except (SystemExit, subprocess.SubprocessError, OSError, acquisition.AcquisitionRefused) as e:      # the optional drafter never stops an install (the app only runs its bundled tools: a refusal is MTP off too)
         warn(f"the draft layer could not be prepared ({e}): MTP is off for this build")
         return None
     if not (rt / "dense.bin").is_file():
@@ -11460,6 +11486,8 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     for r in roles:
         base = files[r][0].rsplit("/", 1)[-1]
         p = folder / base
+        if own and not qwen4_gguf_have(a, p, files[r][1]):
+            p = qwen4_gguf_own_file(r, folder, model) or p        # the person's own folder: shard 2 under its quant's name (#7881)
         if not qwen4_gguf_have(a, p, files[r][1]):
             part = p.with_name(p.name + ".part")
             left += (qwen4_gguf_bytes(r, model) - (part.stat().st_size if part.is_file() else 0)) / 1e9
@@ -11906,8 +11934,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
         if not qwen4_family.vision_ready(model, backend):         # a .strata build on the standalone host: the engine takes neither --vision nor --mtp yet (it would exit 2): no flag, no key, no file
             vision = False
         if not qwen4_family.mtp_ready(model, backend):
-            mtp_mode = "off"
-        say("  " + qwen4_family.coming_note(model, backend))
+            mtp_mode = "off"                                    # off, nothing said (owner rule: never block, no extra text)
     ctx = a.context or qwen4_family.DEFAULT_CONTEXT
     if not a.context and not a.yes:
         ctxs = qwen4_fit.contexts_for(model)                  # one maximum per source: 1M for the UD GGUF builds, 512K for the .strata builds
@@ -12166,11 +12193,19 @@ def install_hy4_flash(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         ok(f"engine: {engine_program}")
 
     step(5, f"downloading {fam['title']} {model}")
-    if local_native is not None:
-        data0, _ = data_folder_for(a)
-        paths = {local_native.name: local_native, **{n: hy4_companion(a, n, folder, data0) for n in files[1:]}}
-    else:
-        paths = {n: hy4_fetch(a, n, folder, own) for n in files}
+    paths = {}
+    data0, _ = data_folder_for(a)
+    for n in files:
+        try:
+            if local_native is not None:
+                paths[n] = local_native if n == local_native.name else hy4_companion(a, n, folder, data0)
+            else:
+                paths[n] = hy4_fetch(a, n, folder, own)
+        except SystemExit:
+            if n != hy4_family.VISION_FILE:
+                raise
+            warn(f"the picture reader ({n}) is not here and could not be fetched: pictures are off (put it in {folder} or run this again when it can be downloaded)")
+            vision = False                              # optional: the model installs without it
     ok(f"model file: {paths[files[0]]}")
     engram = paths[hy4_family.ENGRAM_FILE] if hy4_family.ENGRAM_FILE in paths else folder / hy4_family.ENGRAM_FILE
     ok(f"Engram file: {engram}")
@@ -12881,7 +12916,16 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     else:
         step(5, f"downloading {fam['title']} {model}")
         files = inkling_family.files_of(model, vision)
-        paths = {n: inkling_fetch(a, n, folder, own) for n in files}
+        paths = {}
+        for n in files:
+            try:
+                paths[n] = inkling_fetch(a, n, folder, own)
+            except SystemExit:
+                if n != inkling_family.VISION_FILE:
+                    raise
+                warn(f"images will not work: {n} is not here and could not be fetched. The model starts without a picture reader. "
+                     f"To add it later: put {n} in {folder} and run this again")
+                vision = False                          # optional: the model installs without it
         model_file = paths[files[0]]
         vision_path = paths.get(inkling_family.VISION_FILE) if vision else None
         if want_drafter:
@@ -13033,9 +13077,7 @@ def mac_vision(asked, model: str, ram: float) -> str:
     if asked is None and not images_default(model, "qwen", ram):
         return "none"
     if MODELS.get(model, {}).get("vision") is False:
-        if asked is not None:
-            warn(f"images are not available with {model} yet: off")
-        return "none"
+        return "none"                                       # a model without a picture reader here: pictures off, nothing said (owner rule: never block, no extra text)
     mode = VR.wanted(asked, None, unified=True)
     if mode == "cpu":
         warn(VR.MAC_CPU_NOTE)
@@ -13670,7 +13712,7 @@ def main() -> int:
     ap.add_argument("--thinking", choices=list(ling32_family.THINKING), metavar="on|off",
                     help="Ling-3.2-Air and Qwen4-35B-A3B only: whether it thinks before it answers (default: off; a request can ask the other way). For Qwen4-35B-A3B on = --effort high, off = --effort off")
     ap.add_argument("--loop", choices=("on", "off"), metavar="on|off",
-                    help="Qwen4-35B-A3B only: " + qwen4_family.LOOP_HELP.replace("%", "%%") + " Coming soon: the engine support is not in this release yet, so on stays off for now (then: its 0.15 GB file is downloaded only when it is on)")
+                    help="Qwen4-35B-A3B only: Loop (2 steps). " + qwen4_family.LOOP_WORDS.replace("%", "%%"))
     ap.add_argument("--effort", choices=list(qwen4_family.EFFORTS), metavar="off|low|high|xhigh",
                     help="Qwen4-35B-A3B only: how much it thinks before it answers (default: " + qwen4_family.DEFAULT_EFFORT + ", the model's own; a request can ask the other way)")
     ap.add_argument("--ple", type=str.lower, choices=[k.lower() for k in qwen4_family.PLE_KINDS], metavar="q4|q8",
@@ -14350,9 +14392,7 @@ def main() -> int:
     if ctx > 8192:
         ok(f"KV cache: {KV_WORDS.get(kv, kv)}")
     if MODELS[model].get("vision", fam.get("vision")) is False:     # UD-IQ4_XS: images, unlike UD-Q4_K_XL
-        vision = "none"
-        if a.vision not in (None, "no", "none"):
-            warn(f"images are not available with {model} yet: off")
+        vision = "none"                                     # no picture reader for this build: pictures off, nothing said
     elif hip:
         # Unsloth's files on AMD: pictures on by default, the reader by the 24 GB rule (hip_vision; docs/QUANTS.md)
         vision = hip_vision(a.vision if a.vision is not None or not images_default(model, family, ram, gpu)

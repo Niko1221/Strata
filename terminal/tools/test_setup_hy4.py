@@ -370,8 +370,8 @@ class Defaults0218(unittest.TestCase):
         self.assertEqual(hy4_family.files_of("SQ-64"), ["Hy4-Flash-SQ-64.strata", hy4_family.ENGRAM_FILE, hy4_family.VISION_FILE])
         self.assertEqual(hy4_family.files_of("SQ-64", vision=False), ["Hy4-Flash-SQ-64.strata", hy4_family.ENGRAM_FILE])
 
-    def install(self, vram=12.0, **over):
-        """install_hy4_flash with the heavy steps stubbed, small stand-in files in the model folder: returns (the config setup wrote, the lines it said)."""
+    def install(self, vram=12.0, skip=(), **over):
+        """install_hy4_flash with the heavy steps stubbed, small stand-in files in the model folder (`skip`: names left out of it): returns (the config setup wrote, the lines it said)."""
         import argparse
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -381,6 +381,8 @@ class Defaults0218(unittest.TestCase):
         folder = root / "models" / "hy4-flash"
         folder.mkdir(parents=True)
         for n in names:
+            if n in skip:
+                continue
             (folder / n).write_bytes(data[n])
             setup.mark(folder / n)
         a = argparse.Namespace(model="SQ-64", context=None, vision=None, rope_scaling=None, rope_scale=None, kv=None, resident_budget_gib=None, low_ram=None, gguf_dir=None,
@@ -410,6 +412,14 @@ class Defaults0218(unittest.TestCase):
         self.assertEqual(args[args.index("--vram-experts-gb") + 1], "5.22")               # 12 GiB at 128K with elastic 16K initial KV + adaptive vcache slabs leaves 5.22 GB for VRAM experts
         self.assertEqual(args[args.index("--ram-experts-gb") + 1], "50.82")
         self.assertTrue(any(l.startswith("images: on") for l in lines), lines)
+
+    def test_a_picture_reader_that_is_not_there_and_cannot_be_fetched_is_pictures_off_not_a_stop(self):
+        # the Vision shard is in the default download set (images on); with no file and no source the install stopped ("no download source ... is configured")
+        with mock.patch.object(setup, "download", side_effect=SystemExit(1)):                # download() ends with fail(): no network in a test
+            cfg, lines, _ = self.install(skip=(hy4_family.VISION_FILE,))
+        self.assertNotIn("--vision", cfg["args"])
+        self.assertEqual(cfg["arch"], "hy4flash")
+        self.assertTrue(any(l.startswith("WARN") and "pictures are off" in l for l in lines), lines)
 
     def test_vision_no_leaves_the_shard_and_the_option_out(self):
         cfg, lines, _ = self.install(vision="no")

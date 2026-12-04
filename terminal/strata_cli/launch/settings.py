@@ -472,25 +472,10 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
             out.append(Notice("warn", f"Ling-3.2-Air on Intel Arc: {words}.", "The first start compiles the kernels for this card (a few minutes); later starts are quick."))
         if not ling32_family.SYCL_MTP_VERIFIED and s.mtp in (None, "auto"):
             out.append(Notice("warn", "Ling-3.2-Air on Intel Arc starts without MTP (the faster-writing helper is not verified on Intel yet).", "--mtp on asks for it."))
-    elif v == "amd":
-        out.append(Notice("warn", "Ling-3.2-Air on AMD: tested on Radeon RX 9070 and Strix Halo class cards (RDNA 4, gfx1201 and gfx1151); other cards run unverified, older ones use slow fallback kernels.",
-                          "Windows and Linux; the engine picks its kernels by the card."))
-    elif v == "apple":
-        low = ling32_family.metal_ram_below_advice(ram_gb)
-        out.append(Notice("warn", "Ling-3.2-Air on a Mac keeps the whole model in memory (about 84 GiB, no tiers; pictures are read on the Mac's GPU). " + ling32_family.metal_ram_advice(),
-                          (f"This Mac has {float(ram_gb):.0f} GB of memory: it is started anyway." if low else "")))
-    elif v and v not in ("nvidia", "cuda"):
+    elif v and v not in ("nvidia", "cuda", "amd", "apple"):
         out.append(Notice("warn", "Ling-3.2-Air runs on NVIDIA, AMD and Apple Silicon computers; this one is none of them.", "It will not start on this computer."))
-    if v in ("nvidia", "cuda", "") and (old := old_nvidia_cards(cards)):                     # the owner (2026-12-02): V100 and GTX 10 are supported, with their honest speed
-        out.append(Notice("warn", f"{', '.join(str(c.get('name') or 'This card') for c in old)}: no tensor cores for this engine, so Ling-3.2-Air runs on it with plain kernels (its CUDA 12 package), slower than on an RTX 20 series or newer.",
-                          "It starts without any switch; the memory plan says how much of the model sits on the card."))
     if not adv["plan"]["ok"] and v != "apple":
         out.append(Notice("warn", adv["plan"]["error"], "The engine would stop at the start with this choice. Take --tier away to let Strata choose."))
-    elif adv["tier"] not in (None, "A") and v != "apple":              # a Mac has no tiers (its own notice above)
-        out.append(Notice("warn", f"Memory tier {adv['tier']} ({ling32_fit.TIER_WORDS[adv['tier']]}) on this computer: {adv['speed']}.",
-                          "A card with more video memory, or more RAM, moves it up a tier." if adv["tier"] == "B" else "More RAM or video memory shortens the SSD reads; an NVMe drive matters most."))
-    if mtp_mode == "auto" and adv["tier"] == "B":           # the engine measures the card's link at start and loads the sidecar only over a fast one: said once, with the way to force or drop it
-        out.append(Notice("warn", ling32_fit.MTP_AUTO_NOTE, "--mtp on forces it, --mtp off leaves it out."))
     if s.mtp == "on":                                       # asked for by hand: what it is, and the licence (on by default it is part of the plan and says nothing more)
         out.append(Notice("warn", ling32_fit.MTP_NOTE if adv["tier"] in ("A", None) else ling32_fit.MTP_NOTE_TIERED, "Take --mtp on away (or --mtp off) to start without it."))
         if ling32_fit.mtp_small_card(vram_gb, bool(unified)):
@@ -537,13 +522,7 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
             row = qwen4_fit.engine_pick(backend or "cuda", c.get("arch") or c.get("gfx") or c.get("cc"))
             if not row.get("supported"):
                 out.append(Notice("warn", f"{row['words']}.", "It may not start on this card."))
-            elif row.get("level") in ("experimental", "unverified"):                 # a card with an engine build but slower kernels or no run yet: said; "compiled" and "tested" say nothing
-                out.append(Notice("warn", f"{row['words']}.", "It starts without any switch; the memory plan says how much of the model sits on the card."))
-    if s.ple and str(s.ple).upper() == "Q8" and adv["mode"] == "drive":
-        out.append(Notice("warn", "The Q8_0 PLE table needs about 10 GB more memory than Q4 and this computer is short already.", "Take --ple away to let Strata choose."))
-    out += [Notice("warn", w, "") for w in adv["warnings"]]
-    if adv["mode"] == "hybrid":
-        out.append(Notice("warn", f"{adv['build']} will not sit wholly in video memory here: part of it is read from RAM ({adv['mode_words']}).", "A card with more video memory, or a smaller build, is faster."))
+    out += [Notice("warn", w, "") for w in adv["warnings"] if w.startswith("The download is")]      # only the disk-space line: no memory plan or fit notes
     if s.mtp == "on":
         out.append(Notice("warn", "MTP drafts several tokens per step: the model's own multi-token-prediction layer proposes them and the model checks them in one pass, so the answers are the same.",
                           "Take --mtp on away (or --mtp off) to start without it."))
@@ -551,18 +530,6 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
         _, kv_note = qwen4_family.kv_word(s.kv, adv.get("build"), backend)
         if kv_note:
             out.append(Notice("warn", kv_note, ""))
-    elif adv.get("kv_stepped"):                               # nobody named a format: the default was stepped down so the context fits (qwen4_fit.kv_step_down)
-        out.append(Notice("warn", qwen4_fit.kv_step_note(adv["build"], qwen4_family.kv_default(adv["build"]), adv["kv"], s.context), "Take --context down, or name --kv, to choose it yourself."))
-    if (s.mtp in (None, "auto")) and not qwen4_fit.mtp_auto_on(vram_gb, bool(unified), adv.get("build"), ((cards or [{}])[0] or {}).get("name")):          # MTP Auto resolves to off here
-        out.append(Notice("warn", qwen4_fit.mtp_auto_note(vram_gb, ((cards or [{}])[0] or {}).get("name")), ""))
-    if adv.get("build") in qwen4_family.BUILDS:               # a .strata build: the engine has no MTP, pictures or server mode yet (qwen4_family.STRATA_BUILD_FLAG_READY)
-        if qwen4_family.uses_metal_converter(adv["build"], backend):          # a Mac: the draft layer and pictures work (the conversions run at install)
-            pass
-        else:
-            if not (qwen4_family.mtp_ready(adv["build"], backend) and qwen4_family.vision_ready(adv["build"])):
-                out.append(Notice("warn", qwen4_family.coming_note(adv["build"], backend), ""))
-            if qwen4_family.uses_standalone_host(adv["build"], backend) and not qwen4_family.strata_serve_ready():
-                out.append(Notice("warn", qwen4_family.STRATA_SERVE_NOTE, ""))
     if s.loop == "on":
         from strata_control import qwen4_family
         if s.custom_id or s.model_path and qwen4_family.build_of_file(s.model_path) is None and qwen4_family.build_of_gguf_file(s.model_path) is None:
@@ -600,14 +567,6 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
             row = qwen4_fit.engine_pick("hip" if v == "amd" else "sycl" if v == "intel" else "cuda", c.get("arch") or c.get("gfx") or c.get("cc"))
             if not row.get("supported"):
                 out.append(Notice("warn", f"{row['words']}.", "It may not start on this card."))
-            elif row.get("level") in ("experimental", "unverified"):
-                out.append(Notice("warn", f"{row['words']}.", "It starts without any switch; the memory plan says how much of the model sits on the card."))
-    out.append(Notice("warn", f"{title} is community-supported: the engine reads Unsloth's file as it is, and setup prepares it for the engine first, which takes a few minutes.", ""))
-    if short:
-        out.append(Notice("warn", f"{title} needs about {total:.0f} GiB of memory in all (video memory and RAM together, an estimate); this computer has less, so it may not load or may be very slow.",
-                          "Compact, Balanced or Ultra fit a smaller computer."))
-    if (s.mtp in (None, "auto")) and not qwen4_fit.mtp_auto_on(vram_gb, bool(unified), build, ((cards or [{}])[0] or {}).get("name")):          # MTP Auto resolves to off here
-        out.append(Notice("warn", qwen4_fit.mtp_auto_note(vram_gb, ((cards or [{}])[0] or {}).get("name")), ""))
     if s.ple:
         out.append(Notice("warn", f"--ple is not used with {title}: its PLE table is in the second file.", ""))
     if s.loop == "on":

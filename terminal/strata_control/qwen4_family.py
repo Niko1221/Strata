@@ -121,10 +121,10 @@ LOOP_FILE = "Qwen4-35B-A3B-Loop.safetensors"
 DEFAULT_LOOP = False
 LOOP_STEPS = 2
 LOOP_CONFIG_KEY = "qwen4_loop"          # the run config's path of the Loop file when Loop is on (absent = off)
-LOOP_WORDS = "Loop (2 steps): thinks each word twice. Slower (about 40% fewer words per second while writing, prompt reading about half as fast), a little closer to the original model."
+LOOP_WORDS = "Looped transformer loops over each word twice. Performance will be slower but the quality of response will be higher with much less thinking."      # the one sentence of the Loop info popover in the app
 #: the Loop file's format is strata_dual_coda_loop_v1 with bypass_effort_off = true: when Effort is Off the engine bypasses the loop, so the option has no effect there (Q4-LOOP sends the flags)
 LOOP_BYPASS_EFFORT_OFF = True
-LOOP_HELP = LOOP_WORDS + " It has no effect while Effort is Off."
+LOOP_HELP = LOOP_WORDS
 #: THE Loop table: is Loop (2 steps) supported for a SOURCE of the model on a BACKEND of the engine?  ONE table, every use reads it (loop_ready): setup, `strata launch`, the catalog row, serve, the app
 #: (which mirrors it once in app/host/server/qwen4.mjs and once in app/host/src/lib/qwen4.ts; the host test parses this dict and pins the three together).  False = "coming": Loop is shown disabled
 #: ("Loop (2 steps) - coming soon"), `--loop on` warns once and behaves as off (no qwen4_loop key, no --loop-adapter / --loop-passes / --loop-coda / --loop-direct-t1 arguments, no Loop file download).
@@ -523,6 +523,41 @@ def strata_kv_args(kv, build=None, backend=None) -> list[str]:
         return []
     word = str(kv or "").strip().lower()
     return [STRATA_KV_FLAG, word if kv_ready(build or DEFAULT_BUILD, word) else kv_default(build or DEFAULT_BUILD)]
+
+
+#: The video memory (MB) strata-q4-lite keeps free on a Windows card that drives a display (WDDM).  The engine's own default is 640 MB: with another app using about 1.4 GB of video memory the
+#: display driver pages (ELASTIC's RTX 5070 run: prompt reading 3.5 s -> 29-44 s, decode halved once); 1536 was stable in every run and costs about 7% of decode on a clean card.  The engine's
+#: existing flag `--vram-reserve` (MB, q4_main.cpp), not the newer `-mib` spelling.  Linux, Mac, a TCC / headless card and an explicit `--vram-reserve` of the person keep the engine's default.
+WDDM_VRAM_RESERVE_MB = 1536
+VRAM_RESERVE_FLAG = "--vram-reserve"
+
+
+def wddm_card(device=None, *, windows: bool | None = None, models=None) -> bool:
+    """Is the NVIDIA card this start uses a Windows display card (nvidia-smi's driver model WDDM, as against TCC / MCDM headless)?  Only on Windows; False when nvidia-smi cannot say.  `device`: the engine's
+    --device index (None: the first card; with one card the answer is that card's).  `models`: the driver-model lines per card (default: asked once per 30 s through engine_component)."""
+    if not (os.name == "nt" if windows is None else windows):
+        return False
+    if models is None:
+        try:
+            from strata_control import engine_component
+            models = engine_component._smi_query("driver_model.current")
+        except Exception:                                     # noqa: BLE001 - not judged: the engine's default
+            return False
+    kinds = [str(m).strip().upper() for m in models or []]
+    if not kinds:
+        return False
+    try:
+        index = int(device) if device is not None else 0
+    except (TypeError, ValueError):
+        index = 0
+    return (kinds[index] if 0 <= index < len(kinds) else kinds[0]) == "WDDM"
+
+
+def vram_reserve_args(backend=None, device=None, *, windows: bool | None = None, models=None) -> list[str]:
+    """`["--vram-reserve", "1536"]` for a .strata build on a Windows display card (NVIDIA), else [] (the engine's default of 640 MB).  A Mac, Linux, a TCC / headless card and an AMD card are left alone."""
+    if str(backend or "cuda").strip().lower() != "cuda" or not wddm_card(device, windows=windows, models=models):
+        return []
+    return [VRAM_RESERVE_FLAG, str(WDDM_VRAM_RESERVE_MB)]
 
 
 def kv_word(word, build, backend=None) -> tuple[str, str | None]:
