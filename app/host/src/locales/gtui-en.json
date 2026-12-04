@@ -134,5 +134,6 @@
  "q431": "Auto turns the draft layer on for graphics cards of 6 GB or more.",
  "q432": "Auto keeps the draft layer off on this card: it is under 6 GB or it measured slower here.",
  "q433": "Auto turns the draft layer on for graphics cards of 6 GB or more. On forces it, Off never loads it. The file is 0.4 GB.",
- "q434": "On a Mac the context memory is int8 (the only format the Mac engine has)."
+ "q434": "On a Mac the context memory is int8 (the only format the Mac engine has).",
+ "q435": "If the computer's memory is too small for the whole model, the least-used parts are read from the drive: replies get slower, never wrong."
 }

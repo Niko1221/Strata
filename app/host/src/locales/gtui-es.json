@@ -134,5 +134,6 @@
  "q431": "Auto activa la capa de borrador en tarjetas gráficas de 6 GB o más.",
  "q432": "Auto deja la capa de borrador desactivada en esta tarjeta: tiene menos de 6 GB o aquí resultó más lenta.",
  "q433": "Auto activa la capa de borrador en tarjetas gráficas de 6 GB o más. Activado la fuerza, Desactivado nunca la carga. El archivo ocupa 0,4 GB.",
- "q434": "En un Mac, la memoria de contexto es int8 (el único formato que tiene el motor de Mac)."
+ "q434": "En un Mac, la memoria de contexto es int8 (el único formato que tiene el motor de Mac).",
+ "q435": "Si la memoria del equipo es demasiado pequeña para todo el modelo, las partes menos usadas se leen del disco: las respuestas son más lentas, nunca incorrectas."
 }
