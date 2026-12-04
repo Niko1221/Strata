@@ -14247,6 +14247,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HC_Q8_FAST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 3964,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "default",
+   "owner": "kernels/cuda",
+   "note": "Q8 HC fast-down rows per warp: 1, 2 or 4. Unset or 0 follows STRATA_GR_DOWN_RPW (default 1 at T=1, 4 otherwise); unsupported values use 4.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HC_Q8_INJECT",
    "backends": [
     "cuda-hip",
