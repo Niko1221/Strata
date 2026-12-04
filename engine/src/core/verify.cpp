@@ -2406,7 +2406,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     return false;
                 }
                 }
-                // the recurrence from the untouched state over tokens [0, te); parallel across up to 8 slot runs!
+                // the recurrence from the untouched state over tokens [0, te); parallel across up to kVerifyMaxT slot runs!
                 int n_gdn_grp = 0;
                 if (batch_rec_ && g_batch_gdn_groups) {
                     for (int t = tb; t < te;) {
@@ -2416,7 +2416,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 }
                 bool gdn_q_done = false;
-                if (batch_rec_ && g_batch_gdn_groups && n_gdn_grp > 0 && n_gdn_grp <= 8) {
+                if (batch_rec_ && g_batch_gdn_groups && n_gdn_grp > 0 && n_gdn_grp <= strata::kernels::kVerifyMaxT) {
                     strata::kernels::GdnGroups gg;
                     for (int t = tb; t < te;) {
                         const int first = t;
@@ -5960,14 +5960,14 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
             if (!is_qsa_layer(g, l)) {
                 const WeightRef* wnm = need(v, "ssm_norm.weight", err);
                 if (!wnm) { ok = false; break; }
-                // STRATA_BATCH_GDN_GROUPS=1: commit all slot runs (up to 8 groups, any multi-token width!) in ONE launch!
+                // STRATA_BATCH_GDN_GROUPS=1: commit all slot runs (up to kVerifyMaxT groups, any multi-token width!) in ONE launch!
                 int n_gdn_grp = 0;
                 for (int t = 0; t < S;) {
                     const int first = t;
                     while (t < S && rows[t] == rows[first]) ++t;
                     ++n_gdn_grp;
                 }
-                const bool grp_commit = g_batch_gdn_groups && n_gdn_grp > 0 && n_gdn_grp <= 8;
+                const bool grp_commit = g_batch_gdn_groups && n_gdn_grp > 0 && n_gdn_grp <= strata::kernels::kVerifyMaxT;
                 strata::kernels::GdnGroups gg;
                 for (int t = 0; t < S;) {
                     const int first = t;
