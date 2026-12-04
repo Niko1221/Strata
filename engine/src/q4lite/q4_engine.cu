@@ -145,6 +145,23 @@ void Q4Engine::reset() {
     cudaStreamSynchronize(I.s);
 }
 
+std::string Q4Engine::profile_report(bool reset) {
+    std::string r;
+    double tot = 0;
+    for (auto& kv : prof_ms_) tot += kv.second;
+    char b[160];
+    for (auto& kv : prof_ms_) {
+        std::snprintf(b, sizeof b, "  %-18s %8.3f ms/call  %5.1f %%
+", kv.first.c_str(), kv.second / std::max(1, prof_calls_), tot > 0 ? 100.0 * kv.second / tot : 0.0);
+        r += b;
+    }
+    std::snprintf(b, sizeof b, "  total %.3f ms/call over %d calls
+", tot / std::max(1, prof_calls_), prof_calls_);
+    r += b;
+    if (reset) { prof_ms_.clear(); prof_calls_ = 0; }
+    return r;
+}
+
 bool Q4Engine::last_streams(std::vector<float>& out, int rows, std::string& err) {
     const size_t HD = m_->cfg.hcD();
     out.resize(static_cast<size_t>(rows) * HD);
@@ -168,6 +185,15 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         cudaMemcpy(v.data(), d, v.size() * sizeof(float), cudaMemcpyDeviceToHost);
         cap_["L" + std::to_string(il) + "." + tag] = std::move(v);
     };
+    auto tprev = std::chrono::steady_clock::now();
+    auto sec = [&](const char* name) {
+        if (!opt.profile) return;
+        cudaStreamSynchronize(s);
+        const auto t = std::chrono::steady_clock::now();
+        prof_ms_[name] += std::chrono::duration<double, std::milli>(t - tprev).count();
+        tprev = std::chrono::steady_clock::now();
+    };
+    ++prof_calls_;
     if (!cu_ok(cudaMemcpyAsync(I.d_ids, ids, N * sizeof(int), cudaMemcpyHostToDevice, s), "ids H2D", err)) return false;
     // embedding -> the 4 branches
     if (!m_->embed.p) { err = "embed_tokens is not on the device (embed_on_host is not wired yet)"; return false; }
@@ -175,6 +201,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     L::fwht128(I.x, I.xr, N, D, s);   // the embedding rows are stored in the FWHT-128 domain
     gpu::hc_repeat(I.xr, N, c.hc, D, I.h, s);
     capture(-1, "embed", I.x, D);
+    sec("embed");
 
     for (int il = 0; il < c.n_layers; ++il) {
         const Layer& Ly = m_->layers[il];
@@ -197,6 +224,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             gpu::ple_conv_add(I.h, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.ple_hist, I.ple_tmp, N, HD, c.ple_conv_k, c.ngram, s);
             capture(il, "after_ple", I.h, HD);
         }
+        sec("ple");
         // ---- token mixer behind hc_attn
         for (int sub = 0; sub < 2; ++sub) {
             const HcWeights& hw = sub == 0 ? Ly.hc_attn : Ly.hc_mlp;
@@ -208,12 +236,14 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             L::gemv_sk(hw.up.p, hw.up.code, hw.up.rows, hw.up.cols, I.trot, false, N, I.u, HD, false, s);
             gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, s);
             L::gemv_sk(hw.inject.p, hw.inject.code, hw.inject.rows, hw.inject.cols, I.rot, false, N, I.raw, c.hc, false, s);
+            sec("hc_pre");
             capture(il, sub == 0 ? "attn_x" : "mlp_x", I.x, D);
             if (sub == 0) {
                 L::fwht128(I.x, I.xr, N, D, s);
                 const bool okm = Ly.is_full ? I.mix->attn(il, I.x, I.xr, N, pos_, I.y, s, err) : I.mix->gdn(il, I.x, I.xr, N, pos_, I.y, s, err);
                 if (!okm) return false;
                 capture(il, "mixer_y", I.y, D);
+                sec(Ly.is_full ? "attn" : "gdn");
             } else {
                 const MoeLayer& e = Ly.moe;
                 L::gemv_f32(e.gate, c.n_exp, D, I.x, N, I.rlog, s);
@@ -225,6 +255,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 L::gemv_sk(e.sh_down.p, e.sh_down.code, e.sh_down.rows, e.sh_down.cols, I.shr, false, N, I.sh_y, D, false, s);
                 L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s);   // BF16 tensors are plain (unrotated x)
                 moe_routed(*m_, I.moe, opt.moe_tc_min_n, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, s);
+                sec("moe_route_shared");
                 gpu::moe_merge(I.ye, I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, s);
                 if (opt.capture) {
                     capture(il, "moe_y", I.y, D);
@@ -238,6 +269,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     cap_["L" + std::to_string(il) + ".route_w"] = std::move(rwv);
                 }
             }
+            if (sub == 1) sec("moe_experts");
             gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, s);
             capture(il, sub == 0 ? "h_attn" : "h_out", I.h, HD);
         }
@@ -254,6 +286,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, s);
         capture(c.n_layers, "mixer_out", I.x, D);
     }
+    sec("hc_final");
     if (n_logits > 0) {
         const float* xl = I.x + static_cast<size_t>(N - n_logits) * D;
         L::fwht128(xl, I.xlast, n_logits, D, s);
@@ -264,6 +297,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
     }
     if (!cu_ok(cudaStreamSynchronize(s), "forward", err)) return false;
+    sec("head_sync");
     // PLE context: the last ngram - 1 tokens of the sequence
     for (int i = 0; i < N; ++i) { I.ple_ctx[0] = I.ple_ctx[1]; I.ple_ctx[1] = ids[i]; }
     pos_ += N;

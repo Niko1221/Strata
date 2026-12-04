@@ -37,7 +37,7 @@ namespace {
 struct Opts {
     std::string model, ple, ids_csv, jobs, out, capture_dir;
     int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256;
-    bool info = false, version = false, capture = false, nan_check = true;
+    bool info = false, version = false, capture = false, nan_check = true, profile = false;
 };
 
 std::vector<int> parse_ids(const std::string& s) {
@@ -64,6 +64,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--top") o.top = std::atoi(next());
         else if (a == "--capture-dir") { o.capture_dir = next(); o.capture = true; }
         else if (a == "--info") o.info = true;
+        else if (a == "--profile") o.profile = true;
         else if (a == "--version") o.version = true;
         else { std::fprintf(stderr, "strata-q4-lite: unknown option %s\n", a.c_str()); return false; }
     }
@@ -123,6 +124,7 @@ int main(int argc, char** argv) {
     eo.max_ctx = o.max_ctx;
     eo.device = o.device;
     eo.capture = o.capture;
+    eo.profile = o.profile || std::getenv("STRATA_Q4_PROFILE") != nullptr;
     Q4Engine eng;
     if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
 
@@ -140,6 +142,7 @@ int main(int argc, char** argv) {
         }
         const double pf = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::printf("prefill %zu tokens: %.2f s\n", ids.size(), pf);
+        if (eo.profile) eng.profile_report(true);
         const auto t1 = std::chrono::steady_clock::now();
         for (int g = 0; g < o.gen; ++g) {
             const int tok = static_cast<int>(std::max_element(lg.begin(), lg.begin() + V) - lg.begin());
