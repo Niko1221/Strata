@@ -189,7 +189,8 @@ constexpr int PS4 = 9;    // stride of the transposed probabilities P[key][query
 }
 
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos, int ring_slots,
-                   int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch_ptr) {
+                   int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch_ptr, bool causal) {
+    if (causal) throw std::invalid_argument("df2_attention: causal attention is not supported on SYCL");
     sycl::queue* qu = strata::q_of(stream);
     static const int env_v = [] { const char* e = std::getenv("STRATA_DF2_ATTN"); return e ? std::atoi(e) : 0; }();
     const int av = g_attn_variant != 0 ? g_attn_variant : env_v != 0 ? env_v : DF2_ATTN_AUTO;
