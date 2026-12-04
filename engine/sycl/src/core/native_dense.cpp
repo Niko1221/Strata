@@ -88,9 +88,23 @@ bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
         return include_ple_key && (tensor.type == 42 || tensor.type == 18 || tensor.type == 23 || tensor.type == 8);
     static const char* suffixes[] = {".attn_qkv.weight", ".attn_gate.weight", ".ssm_out.weight",
         ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight",
-        ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight"};
+        ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight",
+        ".attn_qkv_gate.weight"};   // Qwen4-35B-A3B merged [qkv|gate]: served as its two parts (qkv_gate_part_names)
     for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
     return false;
+}
+// Qwen4-35B-A3B merges attn_qkv and attn_gate into one [qkv|gate] weight (llama.cpp qwen4exp create_merged). The
+// pack index carries the two separate names (tools/iq_pack.py splits them by the geometry); the engine serves each
+// as a contiguous row range of the merged GGUF tensor. Only attn_qkv_gate is native-eligible: the other merged
+// weights (ssm_beta_alpha, hc_*_down_inject) are pack BF16, split by iq_pack alone. The part widths are the index
+// rows' ne1, and the rows are block-aligned (ne0 a multiple of 256), so each part is a whole number of quant blocks.
+bool qkv_gate_part_names(const std::string& name, std::string& qkv, std::string& gate) {
+    const std::string suf = ".attn_qkv_gate.weight";
+    if (!name.ends_with(suf)) return false;
+    const std::string pre = name.substr(0, name.size() - suf.size() + 1);   // "blk.N."
+    qkv = pre + "attn_qkv.weight";
+    gate = pre + "attn_gate.weight";
+    return true;
 }
 // The native dense matrices (one allocation each, ~300 of them) are carved out of a few big blocks. On an Arc A-series card
 // (i915) every kernel launch costs the host time proportional to the number of live device allocations (12 us with none,
@@ -190,8 +204,15 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
             strata::GgufFile gguf(path);
             for (const auto& tensor : gguf.tensors())
                 if (eligible(tensor, include_ple_key) && strata::kernels::native_mmvq_supported(tensor.type) &&
-                    tensor.shape.size() == 2)
-                    out.insert(tensor.name);
+                    tensor.shape.size() == 2) {
+                    std::string qkv, gate;
+                    if (qkv_gate_part_names(tensor.name, qkv, gate)) {   // merged weight: the index holds its parts
+                        out.insert(qkv);
+                        out.insert(gate);
+                    } else {
+                        out.insert(tensor.name);
+                    }
+                }
         }
         return true;
     } catch (const std::exception& error) {
@@ -223,9 +244,18 @@ bool NativeDense::load(const std::vector<std::string> &shards,
                        WeightTable &table, std::string &err,
                        bool include_ple_key, int64_t layer_lo,
                        int64_t layer_hi) try {
-    auto outside = [&](const std::string& name) {   // a blk.<l>. tensor of another stage's layers
-        if (layer_hi < 0 || name.rfind("blk.", 0) != 0) return false;
+    // The trunk layer count from the canonical table: the in-file nextn (MTP) block (Qwen4-35B-A3B's blk.40) is
+    // not in the trunk pack - it is the drafter's, served separately - so its GGUF tensors are skipped here.
+    // Flash-Next's GGUF has no nextn block, so this skips nothing for it (the table covers every GGUF layer).
+    int64_t trunk_layers = 0;
+    for (const auto& kv : table.table_)
+        if (kv.first.rfind("blk.", 0) == 0)
+            trunk_layers = (std::max)(trunk_layers, (int64_t) std::strtoll(kv.first.c_str() + 4, nullptr, 10) + 1);
+    auto outside = [&](const std::string& name) {   // a blk.<l>. tensor of another stage's layers, or of the nextn block
+        if (name.rfind("blk.", 0) != 0) return false;
         const long l = std::strtol(name.c_str() + 4, nullptr, 10);
+        if (l >= trunk_layers) return true;
+        if (layer_hi < 0) return false;
         return l < layer_lo || l >= layer_hi;
     };
     if (scratch_ || !weights_.empty()) { err = "native dense: already loaded"; return false; }
@@ -304,6 +334,48 @@ bool NativeDense::load(const std::vector<std::string> &shards,
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
                 if (!seen.insert(tensor.name).second) {
                     err = "native dense: duplicate tensor " + tensor.name; return false;
+                }
+                std::string qkv_name, gate_name;
+                if (qkv_gate_part_names(tensor.name, qkv_name, gate_name)) {   // merged [qkv|gate]: upload its two row ranges
+                    auto fq = table.table_.find(qkv_name), fg = table.table_.find(gate_name);
+                    if (fq == table.table_.end() || fg == table.table_.end()) {
+                        err = "native dense: merged " + tensor.name + " without its split index rows"; return false;
+                    }
+                    WeightRef& q = fq->second; WeightRef& g = fg->second;
+                    if (tensor.shape.size() != 2 || q.ne0 != (int64_t) tensor.shape[0] || g.ne0 != (int64_t) tensor.shape[0] ||
+                        q.ne1 + g.ne1 != (int64_t) tensor.shape[1] || q.ne1 <= 0 || g.ne1 <= 0 ||
+                        q.ne0 > INT_MAX || q.ne1 > INT_MAX || g.ne1 > INT_MAX || !q.quantized() || !g.quantized()) {
+                        err = "native dense: incompatible merged matrix " + tensor.name; return false;
+                    }
+                    if (q.native_data || g.native_data) { err = "native dense: override already attached"; return false; }
+                    if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
+                    // each output row is a whole number of quant blocks (ne0 a multiple of 256), so a part is a
+                    // contiguous byte range: row_bytes per row, row_start rows in. The packed Q8_0 decode copy is
+                    // skipped for the parts (the plain GGUF copy serves the decode MMVQ too); a follow-up can add it.
+                    const uint64_t row_bytes = strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) q.ne0, 1);
+                    const char* base = (const char*) gguf.tensor_data(tensor);
+                    struct Part { WeightRef* ref; uint64_t row_start; int64_t ne1; };
+                    const Part parts[] = {{&q, 0, q.ne1}, {&g, (uint64_t) q.ne1, g.ne1}};
+                    for (const Part& part : parts) {
+                        const uint64_t bytes = strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) part.ref->ne0, (int) part.ne1);
+                        void* allocation = nullptr;
+                        auto status = DPCT_CHECK_ERROR(allocation = dense_alloc(bytes));
+                        DevicePtr data(allocation);
+                        if (status == 0)
+                            status = DPCT_CHECK_ERROR(
+                                dpct::get_in_order_queue()
+                                    .memcpy(data.get(), base + part.row_start * row_bytes, bytes)
+                                    .wait());
+                        if (status != 0) {
+                            err = "native dense upload " + tensor.name + " part: " +
+                                  dpct::get_error_string_dummy(status);
+                            return false;
+                        }
+                        max_in = (std::max)(max_in, (int) part.ref->ne0);
+                        total += bytes;
+                        pending.push_back(Pending{part.ref, (int) tensor.type, bytes, std::move(data), DevicePtr()});
+                    }
+                    continue;
                 }
                 auto found = table.table_.find(tensor.name);
                 if (found == table.table_.end()) {
