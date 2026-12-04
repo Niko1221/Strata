@@ -614,6 +614,7 @@ template <int CODE, int NT>
 inline void sk_row_dot(device const uchar* rowp, int nsb, device const float* x, int K, int N, int t0, uint lane, thread float* acc) {
     const int g = lane >> 3, in_g = (lane & 7) * 8, idx0 = g * 64 + in_g;
     constexpr int SBB = sk_sb_bytes(CODE);
+#pragma clang loop unroll_count(2)
     for (int sb = 0; sb < nsb; ++sb) {
         device const uchar* blk = rowp + sb * SBB;
         const float eff = sk_eff(blk, g);
