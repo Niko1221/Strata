@@ -18,6 +18,7 @@
 #include "q4_serve.hpp"
 #include "q4_tier.hpp"
 #include "q4_mtp.hpp"
+#include "q4_batch.hpp"
 #include "q4_elastic.hpp"
 #include "strata/core/vmm.hpp"
 #include "q4_kv_elastic.hpp"
@@ -70,6 +71,8 @@ struct Opts {
     double vram_budget_gb = -1.0;       // --vram-budget GB: VRAM for the routed experts (default: what is left on the card minus the reserve)
     double expert_frac = -1.0;          // --expert-frac F: measurement, F of the expert bytes in VRAM
     uint64_t vram_reserve_mb = 640;     // --vram-reserve MB
+    int parallel = 1;                   // --parallel N (--batch / --slots): batch slots
+    bool par_test = false;
     int embed_host = -1;                // --embed-host on|off|auto
     std::string expert_order = "strp";  // --expert-order strp|id
     // Q4-ELASTIC (q4_elastic.hpp): experts in a virtual range (the card holds a prefix, the rest is pinned RAM) and KV pools that grow from the coldest experts' chunks
@@ -84,7 +87,7 @@ struct Opts {
 int ignored_flag_arity(const std::string& a) {
     static const struct { const char* f; int n; } tab[] = {
         {"--vision", 1}, {"--loop", 1}, {"--loop-file", 1}, {"--loop-adapter", 1}, {"--loop-passes", 1}, {"--loop-coda", 1}, {"--loop-direct-t1", 0},
-        {"--spec-min-p", 1}, {"--conversation-cache-mib", 1}, {"--ple-io", 1}, {"--threads", 1}, {"--batch", 1},
+        {"--spec-min-p", 1}, {"--conversation-cache-mib", 1}, {"--ple-io", 1}, {"--threads", 1},
         {"--logits-rows", 1}, {"--kv-init", 1}, {"--tail-role-token", 1}, {"--session-save-reclaim", 0}, {"--no-mmap", 0}, {"--ple-ram", 0}};
     for (const auto& t : tab) if (a == t.f) return t.n;
     return -1;
@@ -127,6 +130,8 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--kv-init-cells") o.kv_init_cells = std::atoi(next());
         else if (a == "--ram-budget-mib") o.ram_budget_mib = std::atoll(next());
         else if (a == "--ring-slots") o.ring_slots = std::atoi(next());
+        else if (a == "--parallel" || a == "--batch" || a == "--slots") o.parallel = std::atoi(next());   // batch slots (continuous batching); 1 = one request at a time
+        else if (a == "--par-test") o.par_test = true;   // --prompts FILE --gen N --parallel P: the prompts alone, then in batch slots together: per-slot ids compared, aggregate tok/s
         else if (a == "--ids") o.ids_csv = next();
         else if (a == "--ids-file") o.ids_file = next();
         else if (a == "--gen") o.gen = std::atoi(next());
@@ -267,9 +272,16 @@ int main(int argc, char** argv) {
     eo.device = o.device;
     eo.capture = o.capture;
     if (o.serve) eo.logits_rows = 16;   // the serve loop asks for the last row only
+    // --parallel N: batch slots (one per concurrent sequence); the Loop runs with one slot.  The logits buffer holds one row per slot for a batched decode step.
+    int slots_asked = std::max(1, std::min(o.parallel, o.max_tokens));
+    if (!o.loop_file.empty() || o.loop_passes >= 2) { if (slots_asked > 1) std::fprintf(stderr, "q4lite: --parallel %d: the Loop runs with one slot\n", slots_asked); slots_asked = 1; }
+    eo.slots = slots_asked;
+    if (slots_asked > 1 && eo.logits_rows < slots_asked) eo.logits_rows = std::max(16, slots_asked);
     eo.profile = o.profile || std::getenv("STRATA_Q4_PROFILE") != nullptr;
     KvElastic kv_el;
     if (el_mode) { eo.kv_elastic = &kv_el; eo.kv_init_cells = o.kv_init_cells; }
+    std::vector<std::unique_ptr<KvElastic>> kv_els;   // --parallel with elastic KV: one KvElastic per extra slot (its own virtual pools)
+    if (el_mode && slots_asked > 1) for (int k = 1; k < slots_asked; ++k) { kv_els.emplace_back(new KvElastic); eo.kv_elastic_more.push_back(kv_els.back().get()); }
     if (!o.loop_file.empty() && o.loop_passes == 0) o.loop_passes = 2;   // --loop-adapter FILE alone: the default 2 steps
     if (o.loop_passes >= 2) {   // the owner's Loop; CUDA graphs and MTP are off while it runs
         if (o.loop_file.empty()) { std::fprintf(stderr, "--loop %d needs --loop-file Qwen4-35B-A3B-Loop.safetensors\n", o.loop_passes); return 2; }
@@ -300,6 +312,7 @@ int main(int argc, char** argv) {
         if (o.expert_order != "id" && !expert_hot_order(f, eopt.order, how)) { std::fprintf(stderr, "expert order: %s\n", how.c_str()); return 1; }
         if (!el_experts.init(f, model, eopt, err)) { std::fprintf(stderr, "elastic experts: %s\n", err.c_str()); return 1; }
         kv_el.set_source(&el_experts);
+        for (auto& k : kv_els) k->set_source(&el_experts);
         if (model.stager) eng.set_graphs(false);   // the SSD tier syncs the stream at every MoE layer
         std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB (elastic)\n", model.experts_vram, model.expert_vram_bytes / 1073741824.0,
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
@@ -360,6 +373,13 @@ int main(int argc, char** argv) {
         for (char& ch : sc.model_base) if (ch == ' ') ch = '_';
         if (use_mtp) { sc.mtp = &mtp; sc.spec_k = std::min(3, std::max(1, o.spec)); }
         return q4_serve(eng, sc);
+    }
+    if (o.par_test && !o.prompts.empty()) {   // --parallel P --par-test --prompts FILE --gen N: lone runs against the batch slots
+        std::vector<std::vector<int>> pl;
+        std::ifstream pf(o.prompts);
+        std::string ln;
+        while (std::getline(pf, ln)) { std::vector<int> v = parse_ids(ln); if (!v.empty()) pl.push_back(std::move(v)); }
+        return par_selftest(eng, pl, o.gen, o.max_tokens);
     }
     if (!o.ids_csv.empty() || !o.prompts.empty()) {
         std::vector<std::vector<int>> plist;

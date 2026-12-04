@@ -30,6 +30,18 @@ public:
     virtual void checkpoint() {}                                    // snapshot of the state before a verify batch
     virtual bool rollback(int pos0, int n_keep, std::string&) { (void)pos0; (void)n_keep; return false; }
     virtual size_t state_bytes() const { return 0; }
+    // ---- batch slots (--parallel N, EngineOptions::slots): independent sequences, each with its own GDN / conv / KV state.  set_slot(k) picks the slot every later call (gdn, attn, graph /
+    // window calls, ensure_ctx) works on; reset_slot(k) empties one slot (reset() empties all).  gdn_batch / attn_batch run ONE decode token of each of B rows from different slots:
+    // row r of x / xr / y is slot slots[r] at position pos[r]; the projections run once over the rows, the recurrences per slot.  Speculative windows (MTP) exist for slot 0 only.
+    virtual int slots() const { return 1; }
+    virtual void set_slot(int k) { (void)k; }
+    virtual void reset_slot(int k) { (void)k; reset(); }
+    virtual bool gdn_batch(int il, const float* x, const float* xr, int B, const int* slots, const int* pos, float* y, cudaStream_t s, std::string& err) {
+        (void)il; (void)x; (void)xr; (void)B; (void)slots; (void)pos; (void)y; (void)s; err = "gdn_batch: not supported"; return false;
+    }
+    virtual bool attn_batch(int il, const float* x, const float* xr, int B, const int* slots, const int* pos, float* y, cudaStream_t s, std::string& err) {
+        (void)il; (void)x; (void)xr; (void)B; (void)slots; (void)pos; (void)y; (void)s; err = "attn_batch: not supported"; return false;
+    }
     // Q4-ELASTIC: the KV pools hold at least cells positions (elastic pools map more chunks, taken from the expert tier); call between forward() calls, nothing in flight
     virtual bool ensure_ctx(int cells, std::string& err) { (void)cells; (void)err; return true; }
     // after a run of CUDA-graph decode steps (the GDN layers were not called on the host): bring the GDN layers' host position counters to `pos`

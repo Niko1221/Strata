@@ -45,9 +45,18 @@ public:
         T_ = std::max(1, opt.loop_passes);
         nl_ = nl;
         pass_ = 0;
-        gdn_.assign(nl * T_, {});
-        attn_.assign(nl * T_, {});
-        pos_.assign(nl * T_, 0);
+        // --parallel: S_ batch slots, each with its own GDN / conv / KV state (state index = il + pass * nl + slot * nl * T_); the Loop runs with one slot
+        S_ = T_ > 1 ? 1 : std::max(1, std::min(opt.slots, maxn_));
+        slot_ = 0;
+        base_ = 0;
+        gdn_.assign(nl * T_ * S_, {});
+        attn_.assign(nl * T_ * S_, {});
+        pos_.assign(nl * T_ * S_, 0);
+        pending_n_.assign(nl * T_ * S_, 0);
+        kes_.clear();
+        kes_.push_back(opt.kv_elastic);
+        for (KvElastic* k : opt.kv_elastic_more) kes_.push_back(k);
+        if (S_ > 1 && opt.kv_elastic && static_cast<int>(kes_.size()) < S_) { err = "--parallel with elastic KV needs one KvElastic per slot"; return false; }
         // arena
         size_t total = 0;
         auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
@@ -63,7 +72,10 @@ public:
         int x_g = 0, x_a = 0;   // the Loop's extra slots
         for (int p = 1; p < T_; ++p)
             for (int il = opt.loop_core_start; il < opt.loop_core_end; ++il) (c.is_full[il] ? x_a : x_g)++;
-        total = proj + gsc + asc + al(attn_decode_dev_bytes()) + al(attn_win_dev_bytes(as_)) + per_gdn * (n_g + x_g) + per_attn * (n_a + x_a);
+        // slots 1.. need no verify buffers (MTP runs in slot 0 only)
+        const size_t per_gdn_nv = per_gdn - al(gdn_verify_bytes(gs_)), per_attn_nv = per_attn - al(attn_verify_bytes(as_));
+        total = proj + gsc + asc + al(attn_decode_dev_bytes()) + al(attn_win_dev_bytes(as_)) + per_gdn * (n_g + x_g) + per_attn * (n_a + x_a) +
+                static_cast<size_t>(S_ - 1) * (per_gdn_nv * n_g + per_attn_nv * n_a);
         MX_CK(cudaMalloc(&arena_, total), err);
         arena_bytes_ = total;
         uint8_t* p = (uint8_t*) arena_;
@@ -91,6 +103,12 @@ public:
             for (int a = 0; a < n_a + x_a; ++a)   // the Loop's extra attention slots are elastic too
                 for (int j = 0; j < np; ++j) pools.push_back({sp[j].per_cell, sp[j].full});
             if (!ke_->init(pools, std::min(opt.kv_init_cells, max_ctx_), err)) return false;
+            for (int k = 1; k < S_; ++k) {   // one KvElastic per extra slot: its own virtual pools, grown with that slot's context only
+                std::vector<KvElastic::Pool> pk;
+                for (int a = 0; a < n_a; ++a)
+                    for (int j = 0; j < np; ++j) pk.push_back({sp[j].per_cell, sp[j].full});
+                if (!kes_[k]->init(pk, std::min(opt.kv_init_cells, max_ctx_), err)) return false;
+            }
         }
         for (int il = 0; il < nl; ++il) {
             if (!c.is_full[il]) {
@@ -141,6 +159,27 @@ public:
                     if (!attn_verify_assign(as_, take(attn_verify_bytes(as_)), a.vb)) { err = "attn verify"; return false; }
                 }
             }
+        for (int k = 1; k < S_; ++k) {   // the batch slots 1..S-1: the same layers again, no verify buffers (T_ == 1 here: no Loop)
+            int n_seen = 0;
+            for (int il = 0; il < nl; ++il) {
+                const int sl = il + k * nl;
+                if (!c.is_full[il]) {
+                    G& g = gdn_[sl];
+                    g.st.S = (float*) take(gdn_state_bytes(gs_));
+                    g.st.hist = (float*) take(gdn_hist_bytes(gs_));
+                    g.w = gdn_[il].w;
+                } else {
+                    A& a = attn_[sl];
+                    if (ke_) {
+                        uint8_t* pl[4];
+                        for (int j = 0; j < np; ++j) pl[j] = kes_[k]->pool(n_seen * np + j);
+                        if (!attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st)) { err = "attn state (slot)"; return false; }
+                        ++n_seen;
+                    } else if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state (slot)"; return false; }
+                    a.w = attn_[il].w;
+                }
+            }
+        }
         MX_CK(cudaDeviceSynchronize(), err);
         // warm-up of the graph-capturable decode kernels (lazy attributes / statics must not first run inside a stream capture)
         {
@@ -205,12 +244,74 @@ public:
         }
         cudaDeviceSynchronize();
         verify_mode_ = false;
-        if (ke_) ke_->shrink_to_initial();   // a new context: the KV chunks above the first cells go back to the experts
+        for (KvElastic* k : kes_) if (k) k->shrink_to_initial();   // a new context: the KV chunks above the first cells go back to the experts
+    }
+
+    // ---- batch slots (--parallel): every slot has its own recurrent state, conv history, KV and indexer state
+    int slots() const override { return S_; }
+    void set_slot(int k) override { slot_ = std::max(0, std::min(k, S_ - 1)); base_ = slot_ * nl_ * T_; }
+    void reset_slot(int k) override {
+        if (!m_ || k < 0 || k >= S_) return;
+        const int lo = k * nl_ * T_, hi = lo + nl_ * T_;
+        for (int i = lo; i < hi; ++i) {
+            if (gdn_[i].st.S) { gdn_state_reset(gs_, gdn_[i].st, 0); gdn_[i].pending = false; gdn_[i].vb.n = 0; }
+            if (attn_state_present(attn_[i].st)) { attn_state_reset(as_, attn_[i].st, 0); attn_[i].vb.n = 0; }
+            pos_[i] = 0;
+        }
+        cudaDeviceSynchronize();
+        if (k == 0) verify_mode_ = false;
+        if (k < static_cast<int>(kes_.size()) && kes_[k]) kes_[k]->shrink_to_initial();
+    }
+    // one decode token per row r of x [B][D]: row r belongs to slot slots[r] at position pos[r].  The projections run once over the B rows (the weights are read once);
+    // only the recurrences / attention run per slot, on that slot's state (the kernels of the single-slot path, N = 1: the same arithmetic as a lone request)
+    bool gdn_batch(int il, const float* x, const float* xr, int B, const int* slots_of, const int* pos_of, float* y, cudaStream_t s, std::string& err) override {
+        namespace L = strata::ling32::gpu;
+        if (B < 1 || B > maxn_) { err = "gdn_batch: B out of range"; return false; }
+        const GdnLayer& W = m_->layers[il].gdn;
+        const Q4Cfg& c = m_->cfg;
+        gemv_dense(W.qkv, xr, B, pj_qkv_, c.conv_dim(), s);
+        gemv_dense(W.z, xr, B, pj_z_, c.val_dim(), s);
+        if (B <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, B, pj_a_, pj_b_, s);
+        else { L::gemv_f32(W.a, gs_.hv, D_, x, B, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, B, pj_b_, s); }
+        for (int r = 0; r < B; ++r) {
+            const int sl = il + slots_of[r] * nl_ * T_;
+            G& g = gdn_[sl];
+            if (!g.st.S) { err = "gdn_batch: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
+            if (!gdn_run(gs_, g.w, g.st, gsc_, pj_qkv_ + static_cast<size_t>(r) * c.conv_dim(), pj_z_ + static_cast<size_t>(r) * c.val_dim(), pj_a_ + static_cast<size_t>(r) * gs_.hv,
+                         pj_b_ + static_cast<size_t>(r) * gs_.hv, 1, pj_y_ + static_cast<size_t>(r) * c.val_dim(), s, err)) return false;
+            pos_[sl] = pos_of[r] + 1;
+        }
+        L::fwht128(pj_y_, pj_r_, B, c.val_dim(), s);
+        gemv_dense(W.out, pj_r_, B, y, D_, s);
+        return true;
+    }
+    bool attn_batch(int il, const float* x, const float* xr, int B, const int* slots_of, const int* pos_of, float* y, cudaStream_t s, std::string& err) override {
+        namespace L = strata::ling32::gpu;
+        (void) x;
+        if (B < 1 || B > maxn_) { err = "attn_batch: B out of range"; return false; }
+        const AttnLayer& W = m_->layers[il].attn;
+        const Q4Cfg& c = m_->cfg;
+        gemv_dense(W.q, xr, B, pj_q_, 2 * c.q_dim(), s);
+        gemv_dense(W.k, xr, B, pj_k_, c.kv_dim(), s);
+        gemv_dense(W.v, xr, B, pj_v_, c.kv_dim(), s);
+        gemv_dense(W.ix_qk, xr, B, pj_ix_, as_.ix_width(), s);
+        for (int r = 0; r < B; ++r) {
+            const int sl = il + slots_of[r] * nl_ * T_;
+            A& a = attn_[sl];
+            if (!attn_state_present(a.st)) { err = "attn_batch: layer " + std::to_string(il) + " is not an attention layer"; return false; }
+            if (pos_of[r] != pos_[sl]) { err = "attn_batch: slot " + std::to_string(slots_of[r]) + " position " + std::to_string(pos_of[r]) + " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[sl]); return false; }
+            if (!attn_run(as_, a.w, a.st, asc_, pj_q_ + static_cast<size_t>(r) * 2 * c.q_dim(), pj_k_ + static_cast<size_t>(r) * c.kv_dim(), pj_v_ + static_cast<size_t>(r) * c.kv_dim(),
+                          pj_ix_ + static_cast<size_t>(r) * as_.ix_width(), 1, pos_of[r], pj_o_ + static_cast<size_t>(r) * c.q_dim(), s, err, opt_, nullptr)) return false;
+            pos_[sl] = pos_of[r] + 1;
+        }
+        L::fwht128(pj_o_, pj_r_, B, c.q_dim(), s);
+        gemv_dense(W.o, pj_r_, B, y, D_, s);
+        return true;
     }
 
     bool gdn(int il, const float* x, const float* xr, int N, int pos0, float* y, cudaStream_t s, std::string& err) override {
         namespace L = strata::ling32::gpu;
-        il += pass_ * nl_;   // the state slot of the current Loop pass (pass 0: the layer itself)
+        il += pass_ * nl_ + base_;   // the state slot of the current Loop pass (pass 0: the layer itself) and of the current batch slot
         G& g = gdn_[il];
         if (!g.st.S) { err = "gdn: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
         if (g.pending) {   // an earlier window that was not rolled back: all of it was accepted
@@ -245,7 +346,7 @@ public:
 
     bool attn(int il, const float* x, const float* xr, int N, int pos0, float* y, cudaStream_t s, std::string& err) override {
         namespace L = strata::ling32::gpu;
-        il += pass_ * nl_;
+        il += pass_ * nl_ + base_;
         A& a = attn_[il];
         if (!attn_state_present(a.st)) { err = "attn: layer " + std::to_string(il) + " is not an attention layer"; return false; }
         if (a.pending) { a.pending = false; pos_[il] += pending_n_[il]; }   // previous window accepted in full
@@ -272,14 +373,14 @@ public:
     bool set_decode_pos(int pos, cudaStream_t s, std::string& err) override {
         if (!m_ || pos < 0 || pos >= max_ctx_) { err = "set_decode_pos: position out of range (max_ctx " + std::to_string(max_ctx_) + ")"; return false; }
         attn_decode_set_pos(as_, dec_, pos, s);
-        for (size_t il = 0; il < pos_.size(); ++il) pos_[il] = pos + 1;
+        for (int il = base_; il < base_ + nl_ * T_; ++il) pos_[il] = pos + 1;
         return true;
     }
 
     // attn() for N = 1 at the device position: capturable (see q4_attn.hpp), the host position argument is gone
     bool attn_decode(int il, const float* x, const float* xr, float* y, cudaStream_t s, std::string& err) override {
         namespace L = strata::ling32::gpu;
-        A& a = attn_[il];
+        A& a = attn_[il + base_];
         if (!attn_state_present(a.st)) { err = "attn_decode: layer " + std::to_string(il) + " is not an attention layer"; return false; }
         const AttnLayer& W = m_->layers[il % nl_].attn;
         const Q4Cfg& c = m_->cfg;
@@ -338,8 +439,8 @@ public:
         return true;
     }
 
-    bool commit_window(int n, const int32_t* keep_dev, cudaStream_t s, std::string& err) override {
-        for (size_t il = 0; il < gdn_.size(); ++il) {
+    bool commit_window(int n, const int32_t* keep_dev, cudaStream_t s, std::string& err) override {   // slot 0 (and its Loop passes) only: the other slots have no verify buffers
+        for (int il = 0; il < nl_ * T_; ++il) {
             if (gdn_[il].st.S) { if (!gdn_commit_dev(gs_, gdn_[il].w, gdn_[il].st, gsc_, gdn_[il].vb, n, keep_dev, s, err)) return false; }
             else if (attn_state_present(attn_[il].st)) { if (!attn_window_commit_dev(as_, attn_[il].w, attn_[il].st, win_, attn_[il].vb, n, keep_dev, s, err)) return false; }
         }
@@ -347,11 +448,11 @@ public:
     }
 
     void window_committed(int pos0, int n_keep) override {
-        for (size_t il = 0; il < pos_.size(); ++il) { pos_[il] = pos0 + n_keep; gdn_[il].pending = false; attn_[il].pending = false; }
+        for (int il = 0; il < nl_ * T_; ++il) { pos_[il] = pos0 + n_keep; gdn_[il].pending = false; attn_[il].pending = false; }
     }
 
     void sync_gdn_pos(int pos) override {
-        for (size_t il = 0; il < gdn_.size(); ++il)
+        for (int il = base_; il < base_ + nl_ * T_; ++il)
             if (gdn_[il].st.S) { pos_[il] = pos; gdn_[il].pending = false; }
     }
 
@@ -359,7 +460,7 @@ public:
 
     bool rollback(int pos0, int n_keep, std::string& err) override {
         cudaDeviceSynchronize();   // the engine's stream is not ours: order the commit after its work (rollback has no stream argument)
-        for (size_t il = 0; il < gdn_.size(); ++il) {
+        for (int il = 0; il < nl_ * T_; ++il) {   // slot 0 only (MTP)
             G& g = gdn_[il];
             if (g.pending) {
                 if (n_keep > g.vb.n) { err = "rollback: n_keep exceeds the window"; return false; }
@@ -381,7 +482,7 @@ public:
     }
 
     size_t state_bytes() const override { return arena_bytes_; }
-    bool ensure_ctx(int cells, std::string& err) override { return !ke_ || ke_->ensure(cells, err); }
+    bool ensure_ctx(int cells, std::string& err) override { KvElastic* k = slot_ < static_cast<int>(kes_.size()) ? kes_[slot_] : nullptr; return !k || k->ensure(cells, err); }   // the current slot's pools
 
 private:
     struct G { GdnWeights w; GdnState st; GdnVerifyBuf vb; bool pending = false; };
@@ -407,8 +508,10 @@ private:
     std::vector<G> gdn_;
     std::vector<A> attn_;
     std::vector<int> pos_;
-    int pending_n_[160] = {};
+    std::vector<int> pending_n_;
+    std::vector<KvElastic*> kes_;   // one per batch slot (slot 0: opt.kv_elastic)
     int pass_ = 0, T_ = 1, nl_ = 40;
+    int S_ = 1, slot_ = 0, base_ = 0;   // batch slots, the current slot, its first state index
     int maxn_ = 0, max_ctx_ = 0, D_ = 0;
     bool verify_mode_ = false, global_ = false;
     cudaStream_t own_ = nullptr;   // the native Flash-Next kernels refuse the legacy default stream: warm-up and rollback use this one
