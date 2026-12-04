@@ -117,3 +117,13 @@ kernel void q4m_combine(device const float* ye [[buffer(0)]], device const float
     const float gs = 1.0f / (1.0f + exp(-sg[t]));
     bo[gid] = fma(gs, ysh[gid], s);
 }
+
+// y[t][d] = sum_k w[t][k] * ye[t * topk + k][d] (the routed experts' weighted sum of a prompt chunk; the shared expert is added by the caller); one thread per element
+kernel void q4m_wsum(device const float* ye [[buffer(0)]], device const float* w [[buffer(1)]], device float* y [[buffer(2)]], constant SxArgs& a [[buffer(3)]],
+                     uint gid [[thread_position_in_grid]]) {
+    const uint t = gid / a.n_embd, d = gid % a.n_embd;
+    if (int(t) >= a.n_tok) return;
+    float s = 0.0f;
+    for (int k = 0; k < a.topk; ++k) s += w[t * a.topk + k] * ye[((ulong)t * a.topk + k) * a.n_embd + d];
+    y[gid] = s;
+}

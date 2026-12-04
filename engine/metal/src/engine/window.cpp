@@ -490,7 +490,8 @@ private:
     // from the owner's file by q4m_moe.metal (per-expert S_K codes 1..8, FWHT-128 convention); sx_on_ replaces the window's expert dispatches
     bool sx_on_ = false;
     int lsx_ = -1;
-    mtl::Buffer sx4_, sxd_, sxr_, sgu_;
+    mtl::Buffer sx4_, sxd_, sxr_, sgu_, sxp_xr_, sxp_gu_, sxp_act_, sxp_ye_;   // sxp_*: the prompt chunk's scratch
+    int sxp_rows_ = 0;
     void* sx_map_ = nullptr;
     size_t sx_len_ = 0;
     bool sx_open(const std::string& path, std::string& err);

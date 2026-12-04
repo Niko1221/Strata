@@ -10,6 +10,7 @@
 // registers - the chunk-serial scan of the reference's fwd kernel).  The per-chunk 64x64 matrices A and P are
 // computed once per (chunk, head) by the kkt kernel and read by the four column slices.
 #include "strata/prefill/gdn_chunk.hpp"
+#include "strata/kernels/gdn_pairing.hpp"
 
 #include <cuda_runtime.h>
 #if !defined(__HIPCC__)
@@ -81,7 +82,7 @@ __global__ void __launch_bounds__(128) gdn_chunk_kkt_kernel(float* __restrict__ 
     extern __shared__ float sh[];
     float* ks = sh;
     float* qs = sh + CH * SP;
-    const int hh = blockIdx.y, ch = blockIdx.x, qh = hh % HK;
+    const int hh = blockIdx.y, ch = blockIdx.x, qh = STRATA_GDN_QH(hh, HK, HV);
     const int64_t base = (size_t) ch * CH;
     const float* kh = h + base * C + (size_t) HK * S + (size_t) qh * S;
     const float* qh_ = h + base * C + (size_t) qh * S;
@@ -128,7 +129,7 @@ __global__ void __launch_bounds__(128) gdn_chunk_fwd_kernel(float* __restrict__ 
                                                             const float* __restrict__ gcum,
                                                             const float* __restrict__ A,
                                                             const float* __restrict__ P, int nchunks) {
-    const int hh = blockIdx.y, sl = blockIdx.x, j0 = sl * NS, qh = hh % HK;
+    const int hh = blockIdx.y, sl = blockIdx.x, j0 = sl * NS, qh = STRATA_GDN_QH(hh, HK, HV);
     const int w = threadIdx.x >> 5, c = threadIdx.x & 31, col = j0 + c;
     // red is double-buffered by token parity: the w==0 lane reads token t's partials while the other warps
     // may already be staging token t+1's into the other slot (one barrier per token, no reader/writer race)
@@ -245,7 +246,7 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
     float* dlt = (float*) (Ps + CH * CH);                          // [CH][NS]
     __half* dlt16 = (__half*) (dlt + CH * NS);                     // [CH][NS]
 
-    const int hh = blockIdx.y, sl = blockIdx.x, j0 = sl * NS, qh = hh % HK;
+    const int hh = blockIdx.y, sl = blockIdx.x, j0 = sl * NS, qh = STRATA_GDN_QH(hh, HK, HV);
     const int w = threadIdx.x >> 5, c = threadIdx.x & 31, col = j0 + c;
     // the state slice in through smem (load_matrix_sync of an accumulator tile is a shared-memory op on
     // sm_70): Ug first as the f32 staging, then W's f32 image in the fragments and its f16 image in W16
