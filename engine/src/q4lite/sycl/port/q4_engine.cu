@@ -13,13 +13,55 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace strata::q4lite {
 
 namespace L = strata::ling32::gpu;
 
 namespace {
+
+// STRATA_Q4_STAGE_PROF=1 (measurement only, off by default): after every stage of a prompt batch (N >= 64) the stream is synchronised and the host time since the last mark is added to the stage;
+// the per-stage totals are printed at exit ("STAGEPROF").  The syncs cost some speed: read the shares, not the absolute rates.
+struct StageProf {
+    bool on = false;
+    std::map<std::string, double> ms;
+    long forwards = 0, tokens = 0;
+    std::chrono::steady_clock::time_point last;
+    StageProf() { const char* e = std::getenv("STRATA_Q4_STAGE_PROF"); on = e && e[0] && e[0] != '0'; }
+    ~StageProf() {
+        if (!on || ms.empty()) return;
+        double tot = 0;
+        for (auto& kv : ms) tot += kv.second;
+        std::printf("STAGEPROF %ld prompt batches, %ld tokens, %.1f ms in stages\n", forwards, tokens, tot);
+        std::vector<std::pair<std::string, double>> v(ms.begin(), ms.end());
+        std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second > b.second; });
+        for (auto& kv : v) std::printf("STAGEPROF %9.1f ms %5.1f %%  %s\n", kv.second, 100.0 * kv.second / (tot > 0 ? tot : 1), kv.first.c_str());
+        std::fflush(stdout);
+    }
+};
+StageProf& sprof() { static StageProf p; return p; }
+inline void sp_mark(int N, cudaStream_t s, const char* name) {
+    StageProf& p = sprof();
+    if (!p.on || N < 64) return;
+    cudaStreamSynchronize(s);
+    const auto now = std::chrono::steady_clock::now();
+    p.ms[name] += std::chrono::duration<double, std::milli>(now - p.last).count();
+    p.last = now;
+}
+inline void sp_begin(int N, cudaStream_t s) {
+    StageProf& p = sprof();
+    if (!p.on || N < 64) return;
+    cudaStreamSynchronize(s);
+    p.last = std::chrono::steady_clock::now();
+    ++p.forwards;
+    p.tokens += N;
+}
 
 bool cu_ok(cudaError_t e, const char* what, std::string& err) {
     if (e == cudaSuccess) return true;
@@ -359,6 +401,7 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
 
     if (!cu_ok(cudaMemcpyAsync(I.d_ids, ids, static_cast<size_t>(N) * sizeof(int), cudaMemcpyHostToDevice, s), "ids H2D", err)) return false;
     if (!m_->embed.p) { err = "embed_tokens is not on the device"; return false; }
+    sp_begin(N, s);
     L::embed_s8k(m_->embed.p, D, I.d_ids, N, I.x, s);
     L::fwht128(I.x, I.xr, N, D, s);   // un-rotate embedding rows to plain domain
 
@@ -378,6 +421,7 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
     }
 
     gpu::hc_repeat(I.xr, N, c.hc, D, I.h, s);
+    sp_mark(N, s, "embed");
     capture(-1, "embed", I.x, D);
 
     // Helper running one layer `il` (optionally on loop pass `pass` with LoRA pair `lora` and per-token attenuation `d_omega`)
@@ -402,6 +446,7 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
             gpu::hc_norm(I.ple_gv, Ly.ple.norm_conv, N, c.hc, D, c.eps, I.ple_gvn, s);
             gpu::ple_conv_add(I.h, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.ple_hist, I.ple_tmp, N, HD, c.ple_conv_k, c.ngram, s);
             if (opt.capture) capture(il, "after_ple", I.h, HD);
+            sp_mark(N, s, "ple");
         }
 
         for (int sub = 0; sub < 2; ++sub) {
@@ -436,6 +481,7 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
                 gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, s);
             }
             if (pass == 0 && opt.capture) capture(il, sub == 0 ? "attn_x" : "mlp_x", I.x, D);
+            sp_mark(N, s, "hc_mix");
 
             if (sub == 0) {
                 const void* act_rot = nullptr;
@@ -451,21 +497,26 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
                 const bool okm = Ly.is_full ? I.mix->attn(il, I.x, act_rot, use_q8, N, pos_, I.y, s, err, pass)
                                             : I.mix->gdn(il, I.x, act_rot, use_q8, N, pos_, I.y, s, err, pass);
                 if (!okm) return false;
+                sp_mark(N, s, Ly.is_full ? "mixer_qsa" : "mixer_gdn");
                 if (lora) I.loop->apply_lora_attn(*lora, I.x, d_omega, N, I.y, I.loop_rlora, I.loop_dy, s);
                 if (pass == 0 && opt.capture) capture(il, "mixer_y", I.y, D);
             } else {
                 const MoeLayer& e = Ly.moe;
                 gpu::gemv2_f32(e.gate, c.n_exp, I.rlog, e.sh_gate_w, 1, I.sg, D, I.x, N, s);
                 gpu::route_topk(I.rlog, N, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, s);
+                sp_mark(N, s, "moe_router");
 
                 if (use_q8) {
                     if (!fuse_rot) L::quant_q8(I.x, I.q8_hd, N, D, true, s);
                     gemv_dense(e.sh_gate, I.q8_hd, true, N, I.sh_g, c.I_shared, s);
                     gemv_dense(e.sh_up, I.q8_hd, true, N, I.sh_u, c.I_shared, s);
                     gpu::swiglu_f32(I.sh_g, I.sh_u, N * c.I_shared, I.sh_a, s);
+                    sp_mark(N, s, "moe_shared_gu");
                     moe_routed(*m_, I.moe, opt.moe_tc_min_n, il, N, I.ridx, I.q8_hd, true, I.gu, I.q8_moe, I.ye, s);
+                    sp_mark(N, s, "moe_experts");
                     L::quant_q8(I.sh_a, I.q8_hd, N, c.I_shared, true, s);
                     gemv_dense(e.sh_down, I.q8_hd, true, N, I.sh_y, D, s);
+                    sp_mark(N, s, "moe_shared_down");
                 } else {
                     if (!fuse_rot) L::fwht128(I.x, I.xr, N, D, s);
                     if (opt.moe_tc_min_n > 0 && N >= opt.moe_tc_min_n) {
@@ -477,9 +528,12 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
                     }
                     L::fwht128(I.sh_a, I.shr, N, c.I_shared, s);
                     gemv_dense(e.sh_down, I.shr, false, N, I.sh_y, D, s);
+                    sp_mark(N, s, "moe_shared");
                     moe_routed(*m_, I.moe, opt.moe_tc_min_n, il, N, I.ridx, I.xr, false, I.gu, I.act, I.ye, s);
+                    sp_mark(N, s, "moe_experts");
                 }
                 gpu::moe_merge(I.ye, I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, s);
+                sp_mark(N, s, "moe_merge");
                 if (lora) I.loop->apply_lora_mlp(*lora, I.x, d_omega, N, I.y, I.loop_rlora, I.loop_dy, s);
                 if (pass == 0 && opt.capture) {
                     capture(il, "moe_y", I.y, D);
@@ -494,6 +548,7 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
                 }
             }
             gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, s);
+            sp_mark(N, s, "hc_inject");
             if (pass == 0 && opt.capture) capture(il, sub == 0 ? "h_attn" : "h_out", I.h, HD);
         }
         return true;
@@ -566,6 +621,7 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
         gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, s);
         capture(c.n_layers, "mixer_out", I.x, D);
     }
+    sp_mark(N, s, "final_mixer");
 
     if (n_logits > 0) {
         const float* xl = I.x + static_cast<size_t>(N - n_logits) * D;
@@ -590,6 +646,7 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
     }
 
     if (!cu_ok(cudaStreamSynchronize(s), "forward", err)) return false;
+    sp_mark(N, s, "head_and_top1");
 
     for (int i = 0; i < N; ++i) {
         I.ple_ctx[0] = I.ple_ctx[1];
