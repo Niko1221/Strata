@@ -486,6 +486,80 @@ int main(int argc, char** argv) {
     if (!o.jobs.empty()) {
         std::ifstream jf(o.jobs);
         if (!jf) { std::fprintf(stderr, "cannot read %s\n", o.jobs.c_str()); return 1; }
+        if (eng.slots() > 1) {   // --jobs with --parallel N: the same teacher-forced golden through the batch slots (N probes at a time: each probe's continuation is fed one token per batched decode step)
+            struct JobB { std::string id; std::vector<int> ids; int co = 0, rows = 160; };
+            std::vector<JobB> all;
+            std::string ln;
+            while (std::getline(jf, ln)) {
+                if (ln.find_first_not_of(" \t\r\n") == std::string::npos) continue;
+                strata::ling32::json::JVal j = strata::ling32::json::json_parse(ln);
+                JobB jb;
+                jb.id = j.at("id").str();
+                for (const auto& v : j.at("full_ids").a) jb.ids.push_back(static_cast<int>(v.i()));
+                jb.co = static_cast<int>(j.at("cont_offset").i());
+                jb.rows = j.get("rows") ? static_cast<int>(j.at("rows").i()) : 160;
+                if (jb.co + jb.rows > static_cast<int>(jb.ids.size()) - 1) { std::fprintf(stderr, "job %s: bad cont_offset / rows\n", jb.id.c_str()); return 1; }
+                all.push_back(std::move(jb));
+            }
+            const int K = std::min(o.top, V), S = eng.slots();
+            int n_jobs = 0;
+            for (size_t g0 = 0; g0 < all.size(); g0 += S) {
+                const size_t g1 = std::min(all.size(), g0 + static_cast<size_t>(S));
+                const int G = static_cast<int>(g1 - g0);
+                std::vector<std::vector<int32_t>> tid(G);
+                std::vector<std::vector<float>> tlg(G), tlse(G);
+                std::vector<char> nan(G, 0);
+                int maxrows = 0;
+                for (int i = 0; i < G; ++i) {
+                    const JobB& jb = all[g0 + i];
+                    tid[i].resize(static_cast<size_t>(jb.rows) * K);
+                    tlg[i].resize(static_cast<size_t>(jb.rows) * K);
+                    tlse[i].resize(jb.rows);
+                    maxrows = std::max(maxrows, jb.rows);
+                    eng.select_slot(i);
+                    eng.reset();
+                    for (int a = 0; a < jb.co;) {   // the prompt: ordinary prefill chunks
+                        const int n = std::min(o.max_tokens, jb.co - a);
+                        if (!eng.forward(jb.ids.data() + a, n, 0, nullptr, err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+                        a += n;
+                    }
+                }
+                eng.select_slot(0);
+                std::vector<int> slots_v, toks_v;
+                std::vector<float> lgb;
+                for (int r = 0; r < maxrows; ++r) {
+                    slots_v.clear();
+                    toks_v.clear();
+                    for (int i = 0; i < G; ++i) if (r < all[g0 + i].rows) { slots_v.push_back(i); toks_v.push_back(all[g0 + i].ids[all[g0 + i].co + r]); }
+                    if (!eng.forward_batch(slots_v.data(), toks_v.data(), static_cast<int>(slots_v.size()), &lgb, err)) { std::fprintf(stderr, "forward_batch: %s\n", err.c_str()); return 1; }
+                    for (size_t q = 0; q < slots_v.size(); ++q) {
+                        const int i = slots_v[q];
+                        const float* l = lgb.data() + q * static_cast<size_t>(V);
+                        for (int x = 0; x < V && !nan[i]; ++x) if (!std::isfinite(l[x])) nan[i] = 1;
+                        topk_row(l, V, K, tid[i].data() + static_cast<size_t>(r) * K, tlg[i].data() + static_cast<size_t>(r) * K, tlse[i][r]);
+                    }
+                }
+                for (int i = 0; i < G; ++i) {
+                    const JobB& jb = all[g0 + i];
+                    if (!o.out.empty()) {
+                        const std::string base = o.out + "/" + jb.id;
+                        std::ofstream b(base + ".tf.bin", std::ios::binary);
+                        const int32_t hdr[2] = {jb.rows, K};
+                        b.write(reinterpret_cast<const char*>(hdr), sizeof hdr);
+                        b.write(reinterpret_cast<const char*>(tid[i].data()), tid[i].size() * 4);
+                        b.write(reinterpret_cast<const char*>(tlg[i].data()), tlg[i].size() * 4);
+                        b.write(reinterpret_cast<const char*>(tlse[i].data()), tlse[i].size() * 4);
+                        std::ofstream gj(base + ".gen.json");
+                        gj << "{\"nan\": " << (nan[i] ? "true" : "false") << "}\n";
+                    }
+                    ++n_jobs;
+                }
+                std::printf("jobs %zu..%zu done through %d batch slots\n", g0, g1 - 1, S);
+                std::fflush(stdout);
+            }
+            std::printf("%d jobs done (batched)\n", n_jobs);
+            return 0;
+        }
         std::string line;
         int n_jobs = 0;
         while (std::getline(jf, line)) {
