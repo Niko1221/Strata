@@ -42,9 +42,12 @@ std::vector<fixture::Kv> qwen4_35b_keys() {
     const std::string p = "qwen4exp.";
     std::vector<std::string> tokens(1000);
     for (size_t i = 0; i < tokens.size(); ++i) tokens[i] = "t" + std::to_string(i);
-    // 40 trunk layers: full attention at 3, 7, ... 39; block 40 is the in-file MTP block (no pooling entry)
+    // 40 trunk layers: full attention at 3, 7, ... 39.  The list covers all 41 blocks, and the entry at 40 is the
+    // in-file MTP block's own: in the real MouseWurX file it pools 4 like the trunk's full-attention layers, so the
+    // reader skips it rather than reading it against the trunk's split (it once refused exactly that).
     std::vector<uint64_t> ratios(41, 0);
     for (int64_t l = 3; l < 40; l += 4) ratios[(size_t) l] = 4;
+    ratios[(size_t) 40] = 4;
     return {str("general.architecture", "qwen4exp"),
             u32(p + "block_count", 41),
             u32(p + "nextn_predict_layers", 1),
@@ -150,6 +153,29 @@ int main() {
                   fixture::u32s("qwen4exp.attention.compress_ratios", std::vector<uint64_t>(40, 0)));
         const Result r = run(d.path, kv);
         check(has(r.read_err, "one entry for each of the 41 blocks"), "a compress_ratios list of 40 is refused" + r.read_err);
+    }
+    {
+        // The entry at the draft block's row is its own, not a trunk layer's: it is skipped either way.  Here the
+        // trunk keeps its split (full attention at 3, 7, ... 39) and only row 40 is zeroed.
+        std::vector<uint64_t> only_zero_at_draft(41, 0);
+        for (int64_t l = 3; l < 40; l += 4) only_zero_at_draft[(size_t) l] = 4;
+        auto kv = with(qwen4_35b_keys(), "qwen4exp.attention.compress_ratios",
+                       fixture::u32s("qwen4exp.attention.compress_ratios", only_zero_at_draft));
+        const Result r = run(d.path, kv);
+        check(r.read_err.empty(), "a zero entry at the draft block's row is accepted too" + r.read_err);
+    }
+    {
+        // Skipping the draft block's entry must not weaken the trunk's check: a linear-attention layer that pools
+        // is still refused, with the layer named.
+        std::vector<uint64_t> bad(41, 0);
+        for (int64_t l = 3; l < 40; l += 4) bad[(size_t) l] = 4;
+        bad[(size_t) 40] = 4;
+        bad[(size_t) 4] = 4;   // layer 4 is linear attention (only l % 4 == 3 is full attention)
+        auto kv = with(qwen4_35b_keys(), "qwen4exp.attention.compress_ratios",
+                       fixture::u32s("qwen4exp.attention.compress_ratios", bad));
+        const Result r = run(d.path, kv);
+        check(has(r.read_err, "compress_ratios[4] = 4") && has(r.read_err, "linear attention"),
+              "a linear-attention trunk layer that pools is still refused" + r.read_err);
     }
     std::printf("q4_lite_gguf_test: %d FAILED\n", g_fail);
     return g_fail == 0 ? 0 : 1;

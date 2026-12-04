@@ -131,3 +131,36 @@ repository rule violations)`. Release tags are immutable on this fork, which is
 the right default. The local tag object was moved (the rule only stops the push),
 so `git rev-list -n1 v0.11.1` reads `2dd1fc0cb` locally while GitHub's ref stays
 at `57cdef247`. The release itself targets the branch, so it is not affected.
+## 9. Inference attempt on the real weights (2026-12-05) — NOT running, evidence
+
+A real model file is on this PC: `H:\Strata\models\Qwen4-35B-A3B-Uncensored-v2-AD-Q4_K_M.gguf`
+(38,576,714,016 bytes). Its header was read directly (305 lines of GGUF metadata):
+
+- `general.architecture = qwen4exp`, `block_count = 41`, `nextn_predict_layers = 1`
+- `embedding_length 2048`, heads 16/2, key/value 256, `full_attention_interval 4`
+- `expert_count 256` / `expert_used_count 8`, ffn 512 / shared 512
+- `hyper_connection 4` / low_rank 256, `ssm conv 4 / state 128 / group 16 / rank 32 / inner 4096`
+- `indexer 4 heads x 128`, top_k 2048, `compress_ratios` x41
+- 912 tensors; `tokenizer.ggml.tokens` = 248,320 entries
+
+That is exactly the qwen4_lite shape, so the geometry work is right.
+
+**A real runtime bug was found and fixed.** `strata generate` and `--families`
+crash on this PC with exit -1073741523 (0xC0000409 fail-fast) before any output.
+Cause: the Windows `main()` at src/program/generate.cpp:25332 runs the engine on
+a fresh thread after `reserve_low_address_space(1ull << 40)`; on this PC that
+wedge fails. `STRATA_STACK_ISOLATE=0` bypasses it, and the engine then parses
+its arguments normally. `--geometry` returns `q4_lite` and `--families`
+returns `qwen4exp qwen35moe`.
+
+**Three blockers stop a chat turn on this PC:**
+
+1. No AVX-512 CPU. `--pack` defaults to a folder with no `native_experts.txt`,
+   so the engine demands the AVX-512 canonical-Q2_0 CPU expert kernel. This CPU is
+   an AMD Ryzen 5 4500 (Zen 2, no AVX-512).
+2. The AVX2 path needs a native pack. `tools/iq_pack.py --gguf <file> --out ...`
+   fails with `OSError [WinError 1450] no system resources` on `np.memmap`;
+   only 12 GB of 47.9 GB RAM is free.
+3. Model 35.93 GiB vs 26.5 GB combined VRAM (16.3 GB RTX 5060 Ti + 10.2 GB
+   RTX 3080). Tensor grouping: routed experts ~19.9 GiB, head/embedding 14.1 GiB
+   (the PLE n-gram table, which can live in host RAM), other weights ~1.3 GiB.

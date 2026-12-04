@@ -142,8 +142,63 @@ def f16_values(values: np.ndarray, name: str) -> np.ndarray:
     return h
 
 
+class ShardBytes:
+    """A read-only uint8 view over a GGUF shard that reads on demand.
+
+    np.memmap of a 30-140 GB shard fails on a low-RAM PC with
+    OSError [WinError 1450] no system resources exist to complete the requested
+    service, which blocks packing exactly the large models these AVX2 expert
+    kernels were built for (a 32 GB PC with a 24 GB card runs them).  This holds
+    the file open and reads only the slice a caller asks for, so resident memory
+    is bounded by the largest tensor rather than the whole shard and the failure
+    mode is gone.  It is a drop-in for the memmap slices this module makes:
+    `.size`, len() and mm[a:b] with step 1.
+
+    It is deliberately NOT numpy-compatible.  `np.memmap` dependencies appear
+    only as slicing (tensor_bytes) and a length check (the truncated-tensor
+    guard); `index_from_base` hands one of these to the same two helpers.
+    Keeping the surface to those three uses keeps a read-only numpy array the
+    only thing callers can get.  `Model.bytes()` results already have to be
+    plain arrays for reshape/concat, so nothing downstream changes.
+    """
+
+    def __init__(self, path: pathlib.Path):
+        self.path = pathlib.Path(path)
+        self.size = self.path.stat().st_size
+        self._file = open(self.path, "rb")
+
+    def __len__(self) -> int:
+        return self.size
+
+    def __getitem__(self, item):
+        if not isinstance(item, slice):
+            raise TypeError("a GGUF shard view is only sliced, as tensor_bytes does")
+        start, stop, step = item.indices(self.size)
+        if step != 1:
+            raise ValueError("a GGUF shard view serves only contiguous slices")
+        start = max(start, 0)
+        stop = min(stop, self.size)
+        if start >= stop:
+            return np.empty(0, dtype=np.uint8)
+        self._file.seek(start)
+        return np.frombuffer(self._file.read(stop - start), dtype=np.uint8)
+
+    def close(self) -> None:
+        try:
+            self._file.close()
+        except OSError:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
 class Model:
-    """All shards of one model: name -> (GGUFFile, TensorInfo, memmap, shard path)."""
+    """All shards of one model: name -> (GGUFFile, TensorInfo, shard bytes view, shard path)."""
 
     def __init__(self, first: pathlib.Path):
         import re
@@ -162,7 +217,7 @@ class Model:
         check_split(self.files)
         self.where = {}
         for p, g in zip(paths, self.files):
-            mm = np.memmap(p, dtype=np.uint8, mode="r")
+            mm = ShardBytes(p)
             for t in g.tensors:
                 size = t.expected_bytes()
                 if size is None or g.data_start + t.offset + size > mm.size:
@@ -398,7 +453,7 @@ def index_from_base(a, src, base, out, g, T, mm) -> int:
         return 1
     bg = G.GGUFFile(base_src)
     BT = {t.name: t for t in bg.tensors}
-    bmm = np.memmap(base_src, dtype=np.uint8, mode="r")
+    bmm = ShardBytes(base_src)
     header, rows = read_index(base / "index.txt")
     new_rows, extra = [], []
     served = 0
@@ -452,6 +507,23 @@ def expert_layout(model: Model, src: pathlib.Path):
         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"
     # Enumerate routing blocks after the dense prefix.
     blocks = sorted({int(n.split(".")[1]) for n in exps})
+    # A file whose block_count is trunk + nextn_predict_layers carries its own draft block at the end, and that block
+    # routes experts too (Qwen4-35B-A3B: 41 blocks, block 40 is the MTP).  The engine's expert arena is sized to the
+    # TRUNK it declared (expert_layout_load takes the geometry's n_layers, which the reader has already had the in-file
+    # MTP subtracted), so a row for the draft block is not a row this loader can take: it reads the layer column
+    # contiguously from 0 to n_layers-1 and refuses anything else ("a malformed line").  The draft block's own weights
+    # stay in the pack's index and its draft head comes from --mtp, so its experts need no arena row at all.
+    meta = getattr(model.files[0], "metadata", None) or {}
+    arch = meta.get("general.architecture")
+    nextn = meta.get("%s.nextn_predict_layers" % arch) if arch else None
+    if isinstance(nextn, int) and nextn > 0:
+        trunk = int(meta.get("%s.block_count" % arch, blocks[-1] + 1)) - nextn
+        dropped = [b for b in blocks if b >= trunk]
+        if dropped:
+            blocks = [b for b in blocks if b < trunk]
+            print("native_experts.txt: %d in-file MTP block(s) %s of %s route experts but are outside the trunk the "
+                  "engine's expert arena holds; no arena row is written for them (the MTP head comes from --mtp)"
+                  % (len(dropped), ",".join(str(b) for b in dropped[-4:]), arch or "the model"))
     block_base = blocks[0]
     # "layer" as ever, where every block routes experts (every model packed before hy4-flash); "block" where the dense prefix makes the two differ
     noun = "layer" if block_base == 0 else "block"
@@ -662,7 +734,7 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
 
     g = G.GGUFFile(src)
-    mm = np.memmap(src, dtype=np.uint8, mode="r")
+    mm = ShardBytes(src)
     model = Model(src)
     if len(model.paths) > 1:
         print("model shards: " + ", ".join(p.name for p in model.paths))

@@ -1019,13 +1019,12 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         }
         int64_t block = 0;
         for (int64_t l = 0; l < blocks; ++l) {
+            if (l >= g.n_layers) continue;   // the in-file MTP block's own entry, not a trunk layer's split
             const int64_t r = (int64_t) v->items[(size_t) l].u;
-            // an in-file MTP block is neither full nor linear attention: its pooling entry must be zero
-            const bool full = l < g.n_layers && core::is_qsa_layer(g, l);
-            if ((r != 0) != full || r < 0 || (block && r && r != block))
+            if (r != 0 != core::is_qsa_layer(g, l) || r < 0 || (block && r && r != block))
                 return p + "attention.compress_ratios[" + std::to_string(l) + "] = " + std::to_string(r) +
                        ", but full_attention_interval = " + std::to_string(g.qsa_interval) + " makes layer " +
-                       std::to_string(l) + (l >= g.n_layers ? " the MTP block" : full ? " full attention" : " linear attention") +
+                       std::to_string(l) + (core::is_qsa_layer(g, l) ? " full attention" : " linear attention") +
                        (block && r ? " (and the other full-attention layers pool " + std::to_string(block) + ")" : "");
             if (r) block = r;
         }
