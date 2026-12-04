@@ -64,6 +64,8 @@ from pathlib import Path
 from typing import Iterator, Protocol
 from urllib.parse import parse_qs, urlsplit, unquote
 
+from jinja2 import TemplateSyntaxError
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
@@ -10079,6 +10081,18 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         cfg["arch"] = arch_from_tokenizer(None, tcfg.get("pre"))
         print(f"[strata] inferred model family {cfg['arch']} from the tokenizer; "
               f"add \"arch\": \"{cfg['arch']}\" to the config to say it outright", flush=True)
+    # Compile the model's exported template (or the bundled one) before loading the model or vision encoder.
+    template_path = tpath / "chat_template.jinja"
+    has_pack_template = template_path.exists()
+    template_source = template_path if has_pack_template else ROOT / "serve/chat_template.jinja"
+    try:
+        chat_template = ChatTemplate(template_source)
+    except TemplateSyntaxError as exc:
+        label = "the model's tokenizer/chat_template.jinja" if has_pack_template else "Strata's built-in chat template"
+        print(f"[strata] model chat template could not be compiled ({type(exc).__name__}, line {exc.lineno}). "
+              f"Check {label}.",
+              file=sys.stderr, flush=True)
+        return 2
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     if a.offline and (hub is not None or cfg.get("before_load") or a.before_load):
         ap.error("--offline requires MCP servers and before_load commands to be disabled in this profile")
@@ -10208,9 +10222,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             "Thinking about it.</think>\n\nHello from the mock engine."],
             cycle=getattr(a, "script_cycle", False),
             delay_s=getattr(a, "script_delay", 0.0) or 0.0), None, {}
-    # the model's own chat template (exported with its tokenizer), else the original model's
-    tpl = tpath / "chat_template.jinja"
-    svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
+    svc = Service(engine, tok, chat_template,
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
