@@ -119,8 +119,9 @@ def main() -> int:
             if rows <= 0:
                 print("%s: no output rows" % t.name)
                 return 1
-            row_bytes = int(t.data.shape[-1])
-            flat = data.reshape(-1)
+            # row_bytes counts BYTES: a quantized tensor's view is already uint8, an F32/BF16 one is not.
+            row_bytes = data.nbytes // rows
+            flat = data.reshape(-1).view(np.uint8)
             for name, r0, r1 in splits[t.name]:
                 part = np.ascontiguousarray(flat[r0 * row_bytes:r1 * row_bytes]).reshape(r1 - r0, row_bytes)
                 w.add_tensor(name, part, raw_dtype=t.tensor_type)
