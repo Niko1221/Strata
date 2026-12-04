@@ -2227,8 +2227,10 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
     } else {
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
         if (n_entries <= 32 && route_and_plan_256x8_supported()) {   // qwen4-opt: one warp, no shared memory, no barriers (sm_70+, q4_lite)
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
             resident_plan_warp_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
                 ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, skip, ring, plan_err);
+#endif
         } else
 #endif
         if (n_entries > kResidentPlanNarrow) {
@@ -2262,8 +2264,10 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
         route_and_plan_256x8_t1_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
             logits, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, plan_err);
     } else if (n_tok <= 4) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
         route_and_plan_256x8_m4_kernel<<<1, dim3(32, n_tok), 0, (cudaStream_t) stream>>>(
             logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, plan_err);
+#endif
     } else {
         route_and_plan_256x8_m8_kernel<<<1, dim3(32, n_tok), 0, (cudaStream_t) stream>>>(
             logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, plan_err);
