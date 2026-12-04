@@ -185,8 +185,10 @@ Measured on an M4 Max 64 GB, streamed IQ3_S (abliterated GSQ-RCO), greedy, think
 cap: stock 15/15 correct, collapse 13/15 (two still reasoning at the cap), T=2 13/15 (two wrong answers), T=2 with
 `--loop-cd-omega 0.15` 13/15 (two wrong, 38.5K tokens / 822 s on the 12). `--loop-collapse --loop-lora-scale 0.5` (the LoRA deltas at half
 strength): 13/15 (two wrong), 36.4K tokens / 627 s on the 12, faster than stock there. `--loop-collapse --loop-lora-scale 0.25`: 15/15 correct, 42.9K tokens and about 741 s of
-decode on the 15 against stock's 50.7K and about 826 s (-15% tokens, -10% time, same answers). That is the setting to try; a
-larger evaluation than 15 problems is still owed before it is called better than stock. On the 12 not-first-3 problems:
+decode on the 15 against stock's 50.7K and about 826 s (-15% tokens, -10% time, same answers). On all 30 AIME 2025 problems
+(12000-token cap): stock 22/30, collapse + 0.25 24/30. It solved two that stock missed (I-10, I-13) and missed none that stock
+solved; 165K tokens against 177K (-7%), decode time about the same (-2%). Two wins and no losses is suggestive, not significant
+(sign test p = 0.25, one greedy run each). On the 12 not-first-3 problems:
 stock 42.3K tokens in 698 s of decode, collapse 46.2K in 773 s, T=2 37.1K in 793 s. Fewer tokens on most problems did not pay for the
 lost answers or, for T=2, the slower decode. On a streamed Mac the prompt runs on the prompt GEMMs with the
 extra passes (2712 tokens: 172.6 tok/s, stock 207.8, decode windows 53.0); a resident Mac's prompt chain has no extra passes, so
