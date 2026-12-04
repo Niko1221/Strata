@@ -3,6 +3,7 @@
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/gdn_pairing.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/emulate.hpp"
@@ -269,7 +270,7 @@ __device__ __forceinline__ void gdn_step_commit_body(float* __restrict__ state, 
     const int col = blockIdx.y * 32 + col_local;
     const int rg = threadIdx.y;
     const int tid = rg * 32 + col_local;    // 0 .. 127
-    const int qh = head % h_k;
+    const int qh = STRATA_GDN_QH(head, h_k, h_v);
     const int qk = S * h_k;
     float s[RPG];
     float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
@@ -344,7 +345,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
     const int head = blockIdx.x;
     const int col = threadIdx.x;
     const int rg = threadIdx.y;
-    const int qh = head % h_k;
+    const int qh = STRATA_GDN_QH(head, h_k, h_v);
     const int qk = S * h_k;             // q at [0, qk), k at [qk, 2qk), v at [2qk, ...)
     const int value_dim = S * h_v;
     const int n = ALL_OUT ? T : (n_keep ? *n_keep : T);
@@ -441,7 +442,7 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_step_split_kernel(float* __r
     const int col = c0 + lc;
     const int rg = threadIdx.y;
     const int tid = rg * GS_COLS + lc;
-    const int qh = head % h_k;
+    const int qh = STRATA_GDN_QH(head, h_k, h_v);
     const int qk = S * h_k;
     const int value_dim = S * h_v;
     const int n = n_keep ? *n_keep : T;
@@ -502,7 +503,7 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_state_replay_kernel(float* _
     const int col = c0 + lc;
     const int rg = threadIdx.y;
     const int tid = rg * GS_COLS + lc;
-    const int qh = head % h_k;
+    const int qh = STRATA_GDN_QH(head, h_k, h_v);
     const int qk = S * h_k;
     const int n = n_keep ? *n_keep : T;
     float gv[MAXT], bv[MAXT], vv[MAXT];
