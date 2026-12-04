@@ -10,6 +10,7 @@ canonical pair with the source rows, byte for byte - the parts are slices, never
 from __future__ import annotations
 
 import contextlib
+import gc
 import io
 import sys
 import tempfile
@@ -71,7 +72,8 @@ def write_fixture(path: Path) -> dict[str, np.ndarray]:
 
 class TrunkView(unittest.TestCase):
     def test_trunk_metadata_and_splits(self):
-        with tempfile.TemporaryDirectory() as td:
+        # ignore_cleanup_errors: Windows cannot delete a file while a memory map of it is open (WinError 32); the maps are dropped below, this is the safety net
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             src, out = Path(td) / "model-00001-of-00002.gguf", Path(td) / "trunk.gguf"
             vals = write_fixture(src)
             argv = sys.argv
@@ -113,6 +115,9 @@ class TrunkView(unittest.TestCase):
             hc = vals["blk.0.hc_attn_down_inject.weight"]
             np.testing.assert_array_equal(np.asarray(t["blk.0.hc_attn_down.weight"].data), hc[:LR])
             np.testing.assert_array_equal(np.asarray(t["blk.0.hc_attn_inject.weight"].data), hc[LR:])
+            # drop every reader and view of the files before the temp folder is removed (Windows keeps a mapped file open)
+            del t, r
+            gc.collect()
 
 
 if __name__ == "__main__":

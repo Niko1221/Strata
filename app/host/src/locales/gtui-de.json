@@ -132,5 +132,6 @@
  "q429": "fp16: die Referenz, am meisten Speicher.",
  "q430": "fp8: wie int8, neu, zuerst für NVIDIA.",
  "q431": "Auto schaltet die Entwurfsschicht für Grafikkarten ab 6 GB ein.",
- "q432": "Auto lässt die Entwurfsschicht auf dieser Karte aus: sie hat unter 6 GB oder war hier langsamer."
+ "q432": "Auto lässt die Entwurfsschicht auf dieser Karte aus: sie hat unter 6 GB oder war hier langsamer.",
+ "q433": "Auto schaltet die Entwurfsschicht für Grafikkarten ab 6 GB ein. Ein erzwingt sie, Aus lädt sie nie. Die Datei ist 0,4 GB groß."
 }
