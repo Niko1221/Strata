@@ -178,6 +178,24 @@ int main() {
         const double e = rel(R.as<float>(), ref);
         check(e < TOL, "cross-pass mixer (in place): rel err " + sci(e));
     }
+    // ---- LoopCD-Hidden, in place: b = c + w (c - ref), out = b * rms(c) / rms(b) per (row, stream)
+    {
+        const float omega = 0.15f;
+        std::vector<double> ref((size_t) NT * HD);
+        for (uint32_t t = 0; t < NT; ++t)
+            for (uint32_t c = 0; c < HC; ++c) {
+                const size_t b0 = ((size_t) t * HC + c) * N;
+                double sc = 0, sb = 0;
+                for (uint32_t i = 0; i < N; ++i) { const double v = x[b0 + i], bv = v + omega * (v - a[b0 + i]); sc += v * v; sb += bv * bv; }
+                const double k = std::sqrt(sc / N + EPS) / std::sqrt(sb / N + EPS);
+                for (uint32_t i = 0; i < N; ++i) ref[b0 + i] = (x[b0 + i] + omega * (x[b0 + i] - a[b0 + i])) * k;
+            }
+        mtl::Buffer R = up(x), br = up(a);
+        HcArgs ha{N, HC, HD, 0, EPS};
+        run("loop_cd", {mtl::Arg::B(R), mtl::Arg::B(br), mtl::Arg::B(R), mtl::Arg::V(ha), mtl::Arg::V(omega)}, HC, NT);
+        const double e = rel(R.as<float>(), ref);
+        check(e < TOL, "LoopCD-Hidden (in place): rel err " + sci(e));
+    }
     std::printf("%s\n", failures ? "loop_parity: FAILED" : "loop_parity: all passed");
     return failures ? 1 : 0;
 }

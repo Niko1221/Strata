@@ -434,6 +434,7 @@ private:
     void loop_entry(std::vector<mtl::Dispatch>& ds, int p, int ntok);
     void loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int ntok);
     void loop_layers(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0);
+    void loop_cd(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& ref, int ntok);
 public:
     bool looped() const { return lp_ != nullptr; }
 private:

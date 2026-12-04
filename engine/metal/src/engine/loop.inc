@@ -11,6 +11,7 @@
 namespace {
 std::string g_loop_path;   // --loop-adapter
 int g_loop_passes = 0;     // --loop-passes (0: kLoopDefaultPasses)
+float g_loop_omega = 0.0f; // --loop-cd-omega (0: off)
 
 constexpr int kLoopDefaultPasses = 2;       // T when --loop-passes is not given (the checkpoint's evaluated setting)
 constexpr int kLoopMaxPasses = 8;           // the checkpoint's pass_delta / rem_delta rows (7 extra passes)
@@ -52,9 +53,10 @@ bool loop_json_str_is(const std::string& s, const char* key, const char* want) {
 }
 }  // namespace
 
-void loop_adapter_set(const char* path, int passes) {
+void loop_adapter_set(const char* path, int passes, float cd_omega) {
     g_loop_path = path ? path : "";
     g_loop_passes = passes;
+    g_loop_omega = cd_omega;
 }
 bool loop_adapter_wanted() { return !g_loop_path.empty(); }
 
@@ -75,6 +77,7 @@ struct Window::LoopA {
     std::vector<Mix> mix;                  // per core step
     // scratch: the anchor (core input on pass 0), m_prev (core output of the last pass), the entry's normed rows
     mtl::Buffer anchor, mprev, ns, na, rms, tmp;
+    mtl::Buffer m0;                        // LoopCD's reference: pass 0's core output (T > 2 only; at T = 2 it is mprev)
     const Lora* find(int pass, int l, int t) const {
         auto it = lora.find(key(pass, l, t));
         return it == lora.end() ? nullptr : &it->second;
@@ -251,6 +254,7 @@ bool Window::loop_open(std::string& err) {
     L.W = cx_->alloc(blob.size() * 4);
     std::memcpy(L.W.ptr, blob.data(), blob.size() * 4);
     const size_t rows = (size_t) MAXT * HD * 4;
+    if (g_loop_omega != 0.0f && L.T > 2) L.m0 = cx_->alloc(rows);
     L.anchor = cx_->alloc(rows); L.mprev = cx_->alloc(rows); L.ns = cx_->alloc(rows); L.na = cx_->alloc(rows);
     L.rms = cx_->alloc((size_t) 4 * MAXT * HC); L.tmp = cx_->alloc((size_t) 4 * MAXT * kLoopMaxRank);
     L.lib = cx_->compile(strata_metal::lib_loop(engine_msl_dir()).files, strata_metal::lib_loop(engine_msl_dir()).prelude);
@@ -390,13 +394,17 @@ void Window::loop_layers(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0) {
         return;
     }
     LoopA& L = *lp_;
+    // STRATA_LOOP_COLLAPSE=1 (experiment): pass 0's core is skipped and the last pass reads the core's input as m_prev.  The
+    // entry and mixer gates are ~1% (|gs| 0.010, |gm| 0.007, |g| 0.0075 in alesha-pro's checkpoint), so pass 0's output
+    // reaches the last pass only at that level; this runs 48 layers instead of 16 T + 32.
+    static const bool collapse = std::getenv("STRATA_LOOP_COLLAPSE") && std::string(std::getenv("STRATA_LOOP_COLLAPSE")) == "1";
     pass_ = 0;
-    for (int l = 1; l < L.core_end; ++l) {
+    for (int l = 1; l < (collapse ? L.core_start : L.core_end); ++l) {
         layer(ds, l, Tn, pos0);
         if (l == L.core_start - 1) { loop_materialize(ds, l, Tn); loop_copy(ds, R_, L.anchor, Tn); }
     }
-    loop_materialize(ds, L.core_end - 1, Tn);
-    for (int p = 1; p < L.T; ++p) {
+    if (!collapse) loop_materialize(ds, L.core_end - 1, Tn);
+    for (int p = collapse ? L.T - 1 : 1; p < L.T; ++p) {
         loop_copy(ds, R_, L.mprev, Tn);
         pass_ = p;
         for (int l = L.core_start; l < L.core_end; ++l) {
@@ -406,8 +414,21 @@ void Window::loop_layers(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0) {
             layer(ds, l, Tn, pos0);
             loop_materialize(ds, l, Tn);
         }
+        if (p == 1 && L.m0.ptr) loop_copy(ds, L.mprev, L.m0, Tn);   // (pass 0's output, kept for LoopCD at T > 2)
+        if (p == L.T - 1 && g_loop_omega != 0.0f) loop_cd(ds, L.m0.ptr ? L.m0 : L.mprev, Tn);
     }
     pass_ = 0;
     for (int l = L.core_end; l < G_NL; ++l) layer(ds, l, Tn, pos0);
 }
 
+
+// LoopCD-Hidden on the core's last output (R_, materialized): R = rms-matched R + omega (R - ref)
+void Window::loop_cd(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& ref, int ntok) {
+    struct { uint32_t n_embd, hc, hc_dim, rank; float eps; } a{N, HC, (uint32_t) (HC * N), 0, eps_};
+    mtl::Dispatch d;
+    d.p = P(lp_->lib, "loop_cd", {}, "loop_cd");
+    d.args = {mtl::Arg::B(R_), mtl::Arg::B(ref), mtl::Arg::B(R_), mtl::Arg::V(a), mtl::Arg::V(g_loop_omega)};
+    d.grid[0] = HC; d.grid[1] = (uint32_t) ntok; d.tg[0] = 256;
+    nb_ = false;
+    push(ds, d);
+}

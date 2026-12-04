@@ -119,3 +119,24 @@ kernel void loop_copy(device const float* src [[buffer(0)]], device float* dst [
     const uint i = tg * LTG + tid;
     if (i < n) dst[i] = src[i];
 }
+
+// LoopCD-Hidden (loop_adapter.cu loop_cd_hidden_kernel): per (row, stream) b = c + omega (c - ref), out = b * rms(c) / rms(b)
+// (rms with eps 1e-6); out may be c.                              grid (hc, n_tok)
+kernel void loop_cd(device const float* cur [[buffer(0)]], device const float* ref [[buffer(1)]], device float* out [[buffer(2)]],
+                    constant HcArgs& p [[buffer(3)]], constant float& omega [[buffer(4)]],
+                    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sm[8];
+    const size_t base = ((size_t) tg.y * p.hc + tg.x) * p.n_embd;
+    float sc = 0.0f, sb = 0.0f;
+    for (uint i = tid; i < p.n_embd; i += LTG) {
+        const float c = cur[base + i], b = c + omega * (c - ref[base + i]);
+        sc += c * c; sb += b * b;
+    }
+    sc = tg_sum(sc, sm, tid);
+    sb = tg_sum(sb, sm, tid);
+    const float scale = sqrt(sc / (float) p.n_embd + p.eps) / sqrt(sb / (float) p.n_embd + p.eps);
+    for (uint i = tid; i < p.n_embd; i += LTG) {
+        const float c = cur[base + i];
+        out[base + i] = (c + omega * (c - ref[base + i])) * scale;
+    }
+}
