@@ -371,13 +371,13 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         // the pinned copy behind the prefix (the drive's experts are left in the file), and the ring of the SSD tier
         bool ok = true;
         const char* what = "";
-        e = cudaMallocHost(reinterpret_cast<void**>(&I.arena), static_cast<size_t>(R - I.arena_lo));
+        e = opt.test_pin_limit_bytes && R - I.arena_lo > opt.test_pin_limit_bytes ? cudaErrorMemoryAllocation : cudaMallocHost(reinterpret_cast<void**>(&I.arena), static_cast<size_t>(R - I.arena_lo));
         if (e != cudaSuccess) { I.arena = nullptr; (void) cudaGetLastError(); ok = false; what = "the RAM tier"; }
         if (ok && I.n_ssd) {
             I.align = 4096;
             I.stride = static_cast<size_t>(slab_align);
             I.slots = std::max<int>(cfg.n_exp, opt.ring_slots > 0 ? opt.ring_slots : 1024);   // a layer selects at most n_exp distinct experts; more slots keep the experts of earlier tokens
-            if (cudaMallocHost(reinterpret_cast<void**>(&I.ring), I.stride * static_cast<size_t>(I.slots)) != cudaSuccess) { I.ring = nullptr; (void) cudaGetLastError(); ok = false; what = "the ring of the SSD tier"; }
+            if ((opt.test_pin_limit_bytes && I.stride * static_cast<size_t>(I.slots) > opt.test_pin_limit_bytes) || cudaMallocHost(reinterpret_cast<void**>(&I.ring), I.stride * static_cast<size_t>(I.slots)) != cudaSuccess) { I.ring = nullptr; (void) cudaGetLastError(); ok = false; what = "the ring of the SSD tier"; }
         }
         if (ok) break;
         if (I.arena) { cudaFreeHost(I.arena); I.arena = nullptr; }

@@ -46,6 +46,7 @@ struct ElasticOptions {
     std::string path;                         // the model file (for the SSD reads)
     // runtime usage tracking and swaps (ExpertTracker): swaps_per_round 0 = off; usage_path: the per-user profile (read at start so the placement starts warm, written at the end), empty = none
     int swaps_per_round = 64;
+    uint64_t test_pin_limit_bytes = 0;        // test hook (--test-pin-limit-mib): a pinned request above this size fails as if the driver could not pin it (0 = off)
     std::string usage_path;
     bool quiet = false;
 };
