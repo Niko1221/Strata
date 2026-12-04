@@ -521,7 +521,7 @@ struct Stager {
             meaningful in the migrated code and was removed or replaced with 0.
             You may need to check the migrated code.
             */
-            pinned[i] = !force_pageable() &&
+            pinned[i] = !force_pageable() && g_nonres_share > 0.0 &&
                         DPCT_CHECK_ERROR(
                             buf[i] = (unsigned char *)sycl::malloc_host(
                                 blob_bytes, dpct::get_in_order_queue())) == 0;
@@ -1513,8 +1513,10 @@ bool Prefill::init(const core::WeightTable &wt, const core::ModelGeometry &g,
         bool files = false;
         for (int64_t l = 0; src != nullptr && !files && l < g.n_layers; ++l)
             for (int64_t e = 0; !files && e < g.n_expert; ++e) files = src->transient(l, e);
-        const int threads = stv ? std::clamp(std::atoi(stv), 1, 32) : files ? 32 : std::max(2, std::min(4, hw / 4));
-        if (files && std::getenv("STRATA_STAGER_RING") == nullptr) m.stager->kRing = 4 * threads;
+        const bool all_res = (g_nonres_share == 0.0);
+        const int threads = stv ? std::clamp(std::atoi(stv), 1, 32) : all_res ? 1 : files ? 32 : std::max(2, std::min(4, hw / 4));
+        if (all_res && std::getenv("STRATA_STAGER_RING") == nullptr) m.stager->kRing = 2;
+        else if (files && std::getenv("STRATA_STAGER_RING") == nullptr) m.stager->kRing = 4 * threads;
         if (!m.stager->init((size_t) MAXBLOB(), threads)) ok = false;
     }
     m.steps_host.resize(T * strata::kernels::kStepCount);
@@ -1567,7 +1569,7 @@ bool Prefill::init(const core::WeightTable &wt, const core::ModelGeometry &g,
             meaningful in the migrated code and was removed or replaced with 0.
             You may need to check the migrated code.
             */
-            (force_pageable() ||
+            (force_pageable() || g_nonres_share == 0.0 ||
              DPCT_CHECK_ERROR(
                  m.ple_emb_host[b] = (float *)sycl::malloc_host(
                      (size_t)T * N * 4, dpct::get_in_order_queue())) != 0)) {

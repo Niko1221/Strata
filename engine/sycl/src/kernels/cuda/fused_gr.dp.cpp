@@ -1201,39 +1201,50 @@ void launch_gr_up_more(dpct::queue_ptr st, const GrMulti& m) {
 // latency-bound on Xe2 (B70: 23.7 us for 6.55 MB of BF16, 46% of the bandwidth). STRATA_GR_UP_COLS=8 / 4 run 320 /
 // 640 blocks with 4 / 2 rows per warp; every row's dot and butterfly and every column's stream sum are the same.
 inline int gr_up_cols() {
-    static const int v = [] { const char* e = std::getenv("STRATA_GR_UP_COLS"); const int c = e ? std::atoi(e) : UPM_COLS;
-                              return c == 4 || c == 8 || c == 32 || c == 64 ? c : UPM_COLS; }();
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_GR_UP_COLS");
+        if (!e && strata::core::kCompiledGeometry.n_embd != 2560) return 8;
+        const int c = e ? std::atoi(e) : UPM_COLS;
+        return c == 4 || c == 8 || c == 32 || c == 64 ? c : UPM_COLS;
+    }();
     return v;
 }
 inline bool gr_up_ilp() {
-    static const bool v = [] { const char* e = std::getenv("STRATA_GR_UP_ILP"); return e && e[0] == '1'; }();
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_GR_UP_ILP");
+        if (!e) return strata::core::kCompiledGeometry.n_embd != 2560;
+        return e[0] == '1';
+    }();
     return v;
 }
 template <int C>
 void launch_gr_up_cols(dpct::queue_ptr st, const GrMulti& m, bool grf) {
-    auto exp_props = sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync};
     const sycl::nd_range<3> r(sycl::range(1, 1, N / C) * sycl::range(1, 1, THREADS), sycl::range(1, 1, THREADS));
-    if constexpr (C == UPM_COLS) {
-        if (m.cached_norm || m.cached_lo) {
-            st->parallel_for<dpct_kernel_name<class gr_up_multi_reuse>>(r, exp_props,
+    if (m.cached_norm || m.cached_lo) {
+        if (gr_up_ilp()) {
+            strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_reuse_ilp, dpct_kernel_scalar<C>>>(r,
+                [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+                    gr_up_multi_kernel<C, true, false, true>(m);
+                });
+        } else {
+            strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_reuse_cols, dpct_kernel_scalar<C>>>(r,
                 [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
                     gr_up_multi_kernel<C, false, false, true>(m);
                 });
-            return;
         }
+        return;
     }
     if (grf) {   // Arc A-series: large-GRF mode (256 regs/thread); at 128 this kernel spills ~3.4 KB/thread on the A770
         strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_cols_grf256, dpct_kernel_scalar<C>>>(r,
-            sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync,
-                                                        sycl::ext::intel::experimental::grf_size<256>},
+            sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
             [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { gr_up_multi_kernel<C>(m); });
         return;
     }
     if (gr_up_ilp())
-        strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_cols_ilp, dpct_kernel_scalar<C>>>(r, exp_props,
+        strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_cols_ilp, dpct_kernel_scalar<C>>>(r,
             [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { gr_up_multi_kernel<C, true>(m); });
     else
-        strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_cols, dpct_kernel_scalar<C>>>(r, exp_props,
+        strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_cols, dpct_kernel_scalar<C>>>(r,
             [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { gr_up_multi_kernel<C>(m); });
 }
 inline void launch_gr_up_multi(dpct::queue_ptr st, const GrMulti& m, bool grf = false) {
@@ -3298,10 +3309,12 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     const bool cached_norm=!gf_enabled(st,m)&&g_gr_cached_norm_mode>0&&g_gr_norm_direct_bounds&&gr_norm_split()&&
         gr_down_sliced()&&gr_cached_norm_safe(a,n_tok,xn_scratch);
     m.part = down_partials(st);
-    static const bool reuse_norm = strata::bm_default_on("STRATA_GR_CACHED_NORM", st->get_device(), false);
+    static const bool reuse_norm = strata::bm_default_on("STRATA_GR_CACHED_NORM", st->get_device(),
+                                                         strata::core::kCompiledGeometry.n_embd != 2560);
     static const bool reuse_lo = strata::bm_default_on("STRATA_GR_LO_REUSE", st->get_device());
     if ((reuse_norm || reuse_lo) && !cached_norm && !gf_enabled(st, m) && gr_norm_split() && gr_down_sliced() &&
-        !gr_more_groups(st) && !gr_large_grf(st) && !gr_up_ilp() && gr_up_cols() == UPM_COLS &&
+        !gr_more_groups(st) && !gr_large_grf(st) &&
+        (strata::core::kCompiledGeometry.n_embd != 2560 || (!gr_up_ilp() && gr_up_cols() == UPM_COLS)) &&
         strata::intel_gpu_gen(st->get_device()) == strata::IntelGpuGen::Battlemage &&
         gr_reuse_safe(a, n_tok, xn_scratch)) {
         m.cached_norm = reuse_norm;
@@ -3314,9 +3327,6 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         (void) note;
     }
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
-
         if(cached_norm)
             strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_norm_cached_write>>(
                 sycl::nd_range<3>(sycl::range(1,1,n_tok*HC)*sycl::range(1,1,THREADS),sycl::range(1,1,THREADS)),
@@ -3334,7 +3344,6 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             sycl::nd_range<3>(sycl::range(1, 1, n_tok) *
                                   sycl::range(1, 1, THREADS),
                               sycl::range(1, 1, THREADS)),
-            exp_props,
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
                 gr_norm_multi_kernel(m);
             });

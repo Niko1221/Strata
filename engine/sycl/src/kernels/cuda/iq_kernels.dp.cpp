@@ -5910,9 +5910,8 @@ void launch_gu_port(unsigned groups, dpct::queue_ptr s, const unsigned long long
 #endif
     constexpr int ROWS = 256 / LN;
     const unsigned gx = (unsigned) ((2 * L.n_ff + ROWS - 1) / ROWS);
-    auto exp_props = sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync};
     strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_gu_port, dpct_kernel_scalar<TG>, dpct_kernel_scalar<LN>, dpct_kernel_scalar<KM>>>(
-        sycl::nd_range<3>(sycl::range<3>(1, groups, (size_t) gx * 256), sycl::range<3>(1, 1, 256)), exp_props,
+        sycl::nd_range<3>(sycl::range<3>(1, groups, (size_t) gx * 256), sycl::range<3>(1, 1, 256)),
         [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
             native_gu_kernel<TG, LN, false, false, KM>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
         });
@@ -5954,9 +5953,8 @@ void launch_down_port(unsigned groups, dpct::queue_ptr s, const unsigned long lo
                       const NativeExpertLayout &L, float *out) {
     constexpr int ROWS = 256 / LN;
     const unsigned gx = (unsigned) ((L.n_embd + ROWS - 1) / ROWS);
-    auto exp_props = sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync};
     strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_down_port, dpct_kernel_scalar<TD>, dpct_kernel_scalar<LN>, dpct_kernel_scalar<KM>>>(
-        sycl::nd_range<3>(sycl::range<3>(1, groups, (size_t) gx * 256), sycl::range<3>(1, 1, 256)), exp_props,
+        sycl::nd_range<3>(sycl::range<3>(1, groups, (size_t) gx * 256), sycl::range<3>(1, 1, 256)),
         [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
             native_down_kernel<TD, LN, KM>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         });
@@ -6215,16 +6213,12 @@ void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y,
     const long long n = (long long) n_rows * n_cols;
     if (n <= 0) return;
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
-
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<dpct_kernel_name<class quantize_q8_1_kernel_422964>>(
                 sycl::nd_range<3>(
                     sycl::range(1, 1, (unsigned)((n + 255) / 256)) *
                         sycl::range(1, 1, 256),
                     sycl::range(1, 1, 256)),
-                exp_props,
                 [=](sycl::nd_item<3> item_ct1)
                     [[sycl::reqd_sub_group_size(32)]] {
                         quantize_q8_1_kernel(x, (block_q8_1 *)y, n);
@@ -7723,13 +7717,12 @@ void launch_gu_fused_sycl(unsigned gy, dpct::queue_ptr s,
     const unsigned gx = (unsigned) (L.n_ff / 32);
     const int xb = (int) (L.n_embd / 32);
     const size_t sx_words = (xb <= kSyclFusedMaxXb) ? (size_t) kSyclFusedNt * (size_t) xb * 9 : 4;
-    auto exp_props = sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync};
     strata::kprof::kp(s, __FILE__, __func__, __LINE__)->submit([&](sycl::handler &cgh) {
         sycl::local_accessor<uint32_t, 1> s_x_acc(sycl::range<1>(sx_words), cgh);
         sycl::local_accessor<float, 1> res_acc(sycl::range<1>(kSyclFusedNt * 64), cgh);
         cgh.parallel_for<dpct_kernel_name<class native_gu_fused_sycl, dpct_kernel_scalar<TG>>>(
             sycl::nd_range<3>(sycl::range<3>(1, gy, (size_t) gx * 256), sycl::range<3>(1, 1, 256)),
-            exp_props, [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+            [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
                 uint32_t* sxp = s_x_acc.template get_multi_ptr<sycl::access::decorated::no>().get();
                 auto* rp = reinterpret_cast<float (*)[64]>(res_acc.template get_multi_ptr<sycl::access::decorated::no>().get());
                 native_gu_fused_sycl_kernel<TG>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sxp, rp);
@@ -7893,24 +7886,19 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     // APR: Hadamard-folded down weights take the rotated h, so h exists as floats first (the separate passes)
     if (sw_v1 || L.had_block > 0) {
             {
-                auto exp_props = sycl::ext::oneapi::experimental::properties{
-                    sycl::ext::oneapi::experimental::use_root_sync};
-
                 strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<
                     dpct_kernel_name<class swiglu_entries_kernel_a4959c>>(
                     sycl::nd_range<3>(
                         sycl::range(1, 1, (unsigned)((nh + 255) / 256)) *
                             sycl::range(1, 1, 256),
                         sycl::range(1, 1, 256)),
-                    exp_props, [=](sycl::nd_item<3> item_ct1) {
+                    [=](sycl::nd_item<3> item_ct1) {
                         swiglu_entries_kernel(gate, up, h, nh);
                     });
             }
             if (L.had_block > 0)   // APR: the down weights are Hadamard-folded, so is their input (in place, every entry row)
                 hadamard_rows(h, h, cap_entries, L.n_ff, L.had_block, L.d_signs, stream);
             {
-                auto exp_props = sycl::ext::oneapi::experimental::properties{
-                    sycl::ext::oneapi::experimental::use_root_sync};
                 dpct::has_capability_or_fail(s->get_device(),
                                              {sycl::aspect::fp16});
 
@@ -7920,23 +7908,18 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                         sycl::range(1, 1, (unsigned)((nh + 255) / 256)) *
                             sycl::range(1, 1, 256),
                         sycl::range(1, 1, 256)),
-                    exp_props,
                     [=](sycl::nd_item<3> item_ct1)
                         [[sycl::reqd_sub_group_size(32)]] {
                             quantize_q8_1_kernel(h, hq, nh);
                         });
             }
     } else {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
-
             strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<
                 dpct_kernel_name<class swiglu_q8_1_entries_kernel_115291>>(
                 sycl::nd_range<3>(
                     sycl::range(1, 1, (unsigned)((nh + 255) / 256)) *
                         sycl::range(1, 1, 256),
                     sycl::range(1, 1, 256)),
-                exp_props,
                 [=](sycl::nd_item<3> item_ct1)
                     [[sycl::reqd_sub_group_size(32)]] {
                         swiglu_q8_1_entries_kernel(gate, up, grp_start,

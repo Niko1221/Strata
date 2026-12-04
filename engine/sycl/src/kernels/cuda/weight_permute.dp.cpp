@@ -207,8 +207,11 @@ const void* b60_cached_mtp_q8_weight(const void* raw,int rows,int cols,int token
 }
 void b60_make_mtp_q8_cache(const void* raw,int rows,int cols,unsigned mask,int device,void* stream){
  const bool shape=(cols==2560&&(rows==2560||rows==12288||rows==512||rows==640))||
-                  (rows==2560&&(cols==6144||cols==640));
- if(!raw||!stream||!shape||!mask||(mask&~((1u<<1)|(1u<<4)|(1u<<8))))throw std::invalid_argument("B60 MTP Q8 cache shape/mask");
+                  (rows==2560&&(cols==6144||cols==640))||
+                  (cols==2048&&(rows==2048||rows==8192||rows==512))||
+                  (rows==2048&&(cols==4096||cols==512));
+ const unsigned allowed_mask=(strata::core::kCompiledGeometry.n_embd==2560)?((1u<<1)|(1u<<4)|(1u<<8)):0x1FEu;
+ if(!raw||!stream||!shape||!mask||(mask&~allowed_mask))throw std::invalid_argument("B60 MTP Q8 cache shape/mask");
  auto& q=*static_cast<sycl::queue*>(stream);
  if(!q.is_in_order()||device<0||
     sycl::get_pointer_type(raw,q.get_context())!=sycl::usm::alloc::device||sycl::get_pointer_device(raw,q.get_context())!=q.get_device())

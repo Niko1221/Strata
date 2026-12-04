@@ -521,26 +521,34 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
                               "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight"};
     for (const char* n : required) if (!q8(n)) { err = std::string("mtp: ") + n + " is missing (q8_0)"; return false; }
 
-    if(owns_weights_&&!q4_&&strata::kernels::b60_mtp_q8_cache_requested()){
+    if(owns_weights_&&!q4_&&strata::kernels::b60_mtp_q8_cache_requested()&&
+       (strata::core::kCompiledGeometry.n_embd==2560||
+        strata::intel_gpu_gen(dpct::get_in_order_queue().get_device())==strata::IntelGpuGen::Battlemage)){
       size_t cache_bytes=0;int cache_count=0;
+      const int ne=(int)g.n_embd,nff=(int)g.n_ff;
+      const int q_rows=(int)(2*g.n_head*g.head_dim);
+      const int kv_rows=(int)(g.n_head_kv*g.head_dim);
+      const int o_cols=(int)(g.n_head*g.head_dim);
+      const unsigned multi_mask=(ne==2560)?18u:0x1FEu;
+      const unsigned hid_mask=(ne==2560)?272u:0x1FEu;
       for(const auto&t:tensors_){
         unsigned mask=0;int rows=0,cols=0;
-        if(t.name=="fc_embedding.weight"){mask=18u;rows=2560;cols=2560;}
-        if(t.name=="fc_hidden.weight"){mask=272u;rows=2560;cols=2560;}
-        if(t.name=="mlp.shared_expert.down_proj.weight"){mask=2u;rows=2560;cols=640;}
-        if(t.name=="mlp.shared_expert.gate_proj.weight"){mask=2u;rows=640;cols=2560;}
-        if(t.name=="mlp.shared_expert.up_proj.weight"){mask=2u;rows=640;cols=2560;}
-        if(t.name=="self_attn.k_proj.weight"){mask=18u;rows=512;cols=2560;}
-        if(t.name=="self_attn.o_proj.weight"){mask=2u;rows=2560;cols=6144;}
-        if(t.name=="self_attn.q_proj.weight"){mask=2u;rows=12288;cols=2560;}
-        if(t.name=="self_attn.v_proj.weight"){mask=18u;rows=512;cols=2560;}
+        if(t.name=="fc_embedding.weight"){mask=multi_mask;rows=ne;cols=ne;}
+        if(t.name=="fc_hidden.weight"){mask=hid_mask;rows=ne;cols=ne;}
+        if(t.name=="mlp.shared_expert.down_proj.weight"){mask=2u;rows=ne;cols=nff;}
+        if(t.name=="mlp.shared_expert.gate_proj.weight"){mask=2u;rows=nff;cols=ne;}
+        if(t.name=="mlp.shared_expert.up_proj.weight"){mask=2u;rows=nff;cols=ne;}
+        if(t.name=="self_attn.k_proj.weight"){mask=multi_mask;rows=kv_rows;cols=ne;}
+        if(t.name=="self_attn.o_proj.weight"){mask=2u;rows=ne;cols=o_cols;}
+        if(t.name=="self_attn.q_proj.weight"){mask=2u;rows=q_rows;cols=ne;}
+        if(t.name=="self_attn.v_proj.weight"){mask=multi_mask;rows=kv_rows;cols=ne;}
         if(!mask)continue;
         if(t.kind!="q8_0"||t.rows!=rows||t.cols!=cols||t.bytes!=uint64_t(rows)*(cols/32)*34)
           throw std::runtime_error("B60 MTP Q8 RT tensor mismatch");
         strata::kernels::b60_make_mtp_q8_cache(dense_+t.off,rows,cols,mask,device_,&dpct::get_in_order_queue());
         cache_bytes+=t.bytes+256;++cache_count;
       }
-      if(cache_count!=9||cache_bytes!=72071424)throw std::runtime_error("B60 MTP Q8 RT cache count/bytes");
+      if(cache_count!=9||(ne==2560&&cache_bytes!=72071424))throw std::runtime_error("B60 MTP Q8 RT cache count/bytes");
       vram_+=cache_bytes;
       std::fprintf(stderr,"B60_MTP_Q8_CACHE device=%d matrices=%d allocation_bytes=%zu\n",device_,cache_count,cache_bytes);
     }

@@ -8,6 +8,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
+#include "strata/core/geometry.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -106,6 +107,9 @@ DenseSlab& dense_slab() { static DenseSlab s; return s; }
 size_t dense_slab_bytes() {
     static const size_t v = [] {
         if (const char* e = std::getenv("STRATA_DENSE_SLAB_MIB")) return (size_t) (std::atol(e) > 0 ? std::atol(e) : 0) << 20;
+        if (strata::core::kCompiledGeometry.n_embd != 2560 &&
+            strata::intel_gpu_gen(dpct::get_in_order_queue().get_device()) == strata::IntelGpuGen::Battlemage)
+            return (size_t) 256 << 20;
         // on by default where it is measured: an Arc A-series card under the i915 driver (A750: 4K-token prompt 112.6 ->
         // 185.6 tok/s, output bit-identical); other drivers and cards keep one allocation per matrix
         return strata::intel_gpu_driver() == "i915" ? ((size_t) 256 << 20) : (size_t) 0;
