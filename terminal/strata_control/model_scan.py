@@ -37,7 +37,7 @@ KNOWN_ARCHS = {"qwen4exp", "qwen35moe", "hy_v4_flash", "inkling2", "inkling2_loo
 PLE_TENSOR = re.compile(r"per_layer_token_embd|ple_embd|ngram", re.I)
 MTP_TENSOR = re.compile(r"(^|\.)mtp\.|nextn|eh_proj", re.I)
 
-ROLE_WORDS = {"model": "model", "shard1": "model, part 1", "shard2": "n-gram table (PLE), part 2", "ple": "n-gram table (PLE)", "mtp": "draft layer (MTP)",
+ROLE_WORDS = {"model": "model", "shard1": "model, part 1", "shard2": "per-layer embeddings (PLE), part 2", "ple": "per-layer embeddings (PLE)", "mtp": "draft layer (MTP)",
               "mmproj": "picture reader", "vision": "picture reader", "loop": "Loop adapter", "other": "other file"}
 
 
@@ -130,7 +130,7 @@ def identity(path: Path) -> dict:
 
 def role_from_content(ident: dict, name: str) -> str:
     """The role of a file by what is in it (the name only breaks a tie): a picture reader has the clip architecture, a PLE table is a file of one
-    n-gram tensor, a draft layer has MTP tensors, a model has a model architecture."""
+    per-layer-embedding tensor, a draft layer has MTP tensors, a model has a model architecture."""
     low = name.lower()
     fmt = ident.get("format")
     if ident.get("error"):
@@ -537,7 +537,7 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
         if models_here:
             result["problems"].append("Strata does not know this model, or its files are a different build than any Strata publishes. Check the file's source.")
         else:
-            result["problems"].append("These are companion files (n-gram table, draft layer or picture reader), not a model. Add the model file to the folder.")
+            result["problems"].append("These are companion files (per-layer embeddings (PLE), draft layer or picture reader), not a model. Add the model file to the folder.")
     for b in builds:
         for f in b["files"]:
             if f["verified"] == "mismatch":

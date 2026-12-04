@@ -73,7 +73,7 @@ items.push(item({}));
 await page.locator('.native-model-actions button:has(svg use[href*="i-download"])').first().click();
 await page.waitForTimeout(2500);
 await shot('3-downloading');
-items[0] = item({ state: 'verifying', phase: 'verifying', percent: 99, verify_percent: 41, speed_bps: 0, eta_s: null, files: [{ name: 'mmproj-BF16.gguf', to: `${FOLDER}\\mmproj-BF16.gguf`, state: 'verifying', done_bytes: 0.9 * GB, total_bytes: 0.9 * GB, verify_done: 0.37 * GB }] });
+items[0] = item({ state: 'verifying', phase: 'verifying', percent: 99, done_bytes: 0.9 * GB, verify_percent: 41, speed_bps: 0, eta_s: null, files: [{ name: 'mmproj-BF16.gguf', to: `${FOLDER}\\mmproj-BF16.gguf`, state: 'verifying', done_bytes: 0.9 * GB, total_bytes: 0.9 * GB, verify_done: 0.37 * GB }] });
 items.push(item({ id: 'd2', title: 'Ling-3.2-Air', state: 'queued', percent: 0, done_bytes: 0, total_bytes: 86.8 * GB, speed_bps: 0, eta_s: null, current: null, files: [] }));
 items.push(item({ id: 'd3', title: 'Qwen4-35B-A3B Balanced', state: 'paused', percent: 28, done_bytes: 6.3 * GB, total_bytes: 22.6 * GB, speed_bps: 0, eta_s: null, current: 'Qwen4-35B-A3B-PLE-Q4.gguf', error: null }));
 await page.goto(`http://127.0.0.1:${webPort}/#/chat`, { waitUntil: 'load' });

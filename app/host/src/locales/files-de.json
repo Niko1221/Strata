@@ -3,8 +3,8 @@
  "fl02": "Ordner oder Datei",
  "fl03": "Vollständiger Pfad",
  "fl04": "Modell, Teil 1",
- "fl05": "N-Gramm-Tabelle, Teil 2",
- "fl06": "N-Gramm-Tabelle",
+ "fl05": "Per-Layer-Embeddings (PLE), Teil 2",
+ "fl06": "Per-Layer-Embeddings (PLE)",
  "fl07": "Entwurfsschicht",
  "fl08": "Andere Datei",
  "fl09": "Geprüft",
@@ -28,5 +28,7 @@
  "fl27": "Keine Downloads.",
  "fl28": "Fertige entfernen",
  "fl29": "{0} werden heruntergeladen",
- "fl30": "Downloads"
+ "fl30": "Downloads",
+ "fl31": "{0} heruntergeladen · Prüfung {1} %",
+ "fl32": "In Warteschlange · {0}"
 }

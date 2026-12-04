@@ -37,7 +37,7 @@ export const isActive = (i: DownloadItem) => i.state === 'running' || i.state ==
 
 /** The role of a file in the words of the screen (the key is Control's role word). */
 export const ROLE_LABEL: Record<string, string> = {
-  model: 'Model', shard1: 'Model, part 1', shard2: 'N-gram table, part 2', ple: 'N-gram table', mtp: 'Draft layer', mmproj: 'Picture reader', vision: 'Picture reader', loop: 'Loop', other: 'Other file',
+  model: 'Model', shard1: 'Model, part 1', shard2: 'Per-layer embeddings (PLE), part 2', ple: 'Per-layer embeddings (PLE)', mtp: 'Draft layer', mmproj: 'Picture reader', vision: 'Picture reader', loop: 'Loop', other: 'Other file',
 };
 export const VERIFIED_LABEL: Record<Verified, string> = { yes: 'Verified', size: 'Size matches', not_pinned: 'Not checked', mismatch: 'Differs from the published file' };
 

@@ -12,8 +12,12 @@ export function DownloadRow({ item, eta, onAction, busy }: { item: DownloadItem;
     const verifying = item.phase === 'verifying' && item.state !== 'paused';
     const moving = item.state === 'running' || item.state === 'verifying';
     const left = eta ?? (moving && !verifying ? etaLabel(etaMinutes(item.eta_s)) : '');
-    const numbers = [`${item.percent}%`, item.total_bytes ? `${bytesLabel(item.done_bytes) || '0 MB'} / ${bytesLabel(item.total_bytes)}` : '', moving && !verifying ? speedLabel(item.speed_bps) : '', left].filter(Boolean).join(' · ');
-    const file = verifying ? tr('Verifying {0} {1}%', [item.current ?? '', item.verify_percent ?? 0]) : item.current ?? '';
+    const size = bytesLabel(item.total_bytes);
+    /* One consistent line: while a file is being checked its bytes are all in ("0.9 GB downloaded") and only the check has a percent; a queued download has a size and no percent. */
+    const numbers = verifying ? tr('{0} downloaded · verifying {1}%', [bytesLabel(item.done_bytes) || size, item.verify_percent ?? 0])
+        : item.state === 'queued' ? (size ? tr('Queued · {0}', [size]) : tr('Queued'))
+            : [`${item.percent}%`, item.total_bytes ? `${bytesLabel(item.done_bytes) || '0 MB'} / ${size}` : '', moving ? speedLabel(item.speed_bps) : '', left].filter(Boolean).join(' · ');
+    const file = item.current ?? '';
     return <li className="dl-row" data-state={item.state}>
         <div className="dl-row__head"><strong>{item.title}</strong><span className="small muted">{tr(STATE_WORDS[item.state])}</span></div>
         {file ? <p className="small muted dl-row__file" title={file}>{file}</p> : null}

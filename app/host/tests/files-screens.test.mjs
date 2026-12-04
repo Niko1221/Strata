@@ -53,11 +53,26 @@ test('a running download shows the file, a bar, the percent, size, speed and tim
   assert.doesNotMatch(html, /Resume/);
 });
 
-test('the checksum is its own phase: "Verifying <file> N%", the bar follows it and there is no speed', () => {
-  const html = row({ state: 'verifying', phase: 'verifying', verify_percent: 41, speed_bps: 0 });
-  assert.match(html, /Verifying Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002\.gguf 41%/);
+test('the checksum is its own phase and the line agrees with itself: all bytes in, only the check has a percent', () => {
+  const html = row({ state: 'verifying', phase: 'verifying', verify_percent: 41, speed_bps: 0, percent: 99, done_bytes: 0.9e9, total_bytes: 0.9e9, current: 'mmproj-BF16.gguf' });
+  assert.match(html, /0\.9 GB downloaded · verifying 41%/);
   assert.match(html, /aria-valuenow="41"/);
+  assert.doesNotMatch(html, /99%/);                                 // never "99% · 0.6 GB / 0.9 GB" next to a check that is at 41%
   assert.doesNotMatch(html, /MB\/s/);
+});
+
+test('a download that is still coming never shows 100% before it is whole', () => {
+  const html = row({ percent: 99, done_bytes: 24.6e9, total_bytes: 24.7e9 });
+  assert.match(html, /99% · 25 GB \/ 25 GB/);
+  assert.doesNotMatch(html, /100%/);
+});
+
+test('a queued download says Queued and its size, with no percent and no empty number', () => {
+  const html = row({ state: 'queued', title: 'Ling-3.2-Air', percent: 0, done_bytes: 0, total_bytes: 86.8e9, speed_bps: 0, eta_s: null, current: null });
+  assert.match(html, /Queued · 87 GB/);
+  assert.doesNotMatch(html, /0%/);
+  assert.doesNotMatch(html, /· \//);
+  assert.match(row({ state: 'queued', total_bytes: 0, done_bytes: 0, percent: 0, current: null }), /dl-row__numbers">Queued</);
 });
 
 test('a paused download can be resumed or cancelled, a finished one has no buttons, a failed one says why', () => {
@@ -91,7 +106,10 @@ test('sizes, speeds and times in the words of the Models page', () => {
 test('every role and every verification word a scan can give has a label', () => {
   for (const role of ['model', 'shard1', 'shard2', 'ple', 'mtp', 'mmproj', 'vision', 'loop', 'other']) assert.ok(ROLE_LABEL[role], role);
   for (const word of ['yes', 'size', 'not_pinned', 'mismatch']) assert.ok(VERIFIED_LABEL[word], word);
-  assert.equal(ROLE_LABEL.ple, 'N-gram table');
+  assert.equal(ROLE_LABEL.ple, 'Per-layer embeddings (PLE)');
+  // the second file of a UD GGUF and a PLE-*.gguf are per-layer embeddings, never an "n-gram" table
+  for (const role of ['shard2', 'ple']) assert.doesNotMatch(ROLE_LABEL[role], /n-?gram/i);
+  assert.match(ROLE_LABEL.shard2, /PLE/);
 });
 
 test('the picker starts plain: a path field, Choose folder, Check, Back and no explanation', () => {
@@ -111,11 +129,13 @@ test('the strings of the new screens are in the English catalog with a translati
   for (const text of ['Use model files I have', 'Your files are not changed.', 'Download the missing {0}', 'Verifying {0} {1}%', 'Write prepared files next to my files', 'Prepared files go to: {0}', 'Download goes to: {0}', 'Downloads', 'Pause']) {
     assert.ok(Object.values(en).includes(text), text);
   }
+  assert.deepEqual(Object.values(en).filter(v => /n-?gram/i.test(v)), []);
   for (const lang of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he']) {
     const tr = JSON.parse(readFileSync(resolve(dir, `files-${lang}.json`), 'utf8'));
     assert.deepEqual(Object.keys(tr), Object.keys(en), lang);
     for (const [id, text] of Object.entries(tr)) {
       assert.ok(String(text).trim(), `${lang} ${id}`);
+      assert.doesNotMatch(String(text), /n-?gram/i, `${lang} ${id} says PLE, not n-gram`);
       assert.deepEqual((String(text).match(/\{\d+\}/g) || []).sort(), (en[id].match(/\{\d+\}/g) || []).sort(), `${lang} ${id} keeps its slots`);
     }
   }

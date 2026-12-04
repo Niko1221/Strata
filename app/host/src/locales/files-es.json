@@ -3,8 +3,8 @@
  "fl02": "Carpeta o archivo",
  "fl03": "Ruta completa",
  "fl04": "Modelo, parte 1",
- "fl05": "Tabla de n-gramas, parte 2",
- "fl06": "Tabla de n-gramas",
+ "fl05": "Embeddings por capa (PLE), parte 2",
+ "fl06": "Embeddings por capa (PLE)",
  "fl07": "Capa de borrador",
  "fl08": "Otro archivo",
  "fl09": "Verificado",
@@ -28,5 +28,7 @@
  "fl27": "No hay descargas.",
  "fl28": "Quitar los terminados",
  "fl29": "{0} descargando",
- "fl30": "Descargas"
+ "fl30": "Descargas",
+ "fl31": "{0} descargados · verificando {1} %",
+ "fl32": "En cola · {0}"
 }

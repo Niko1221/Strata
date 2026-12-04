@@ -2875,7 +2875,7 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
          "annotations": ro},
         {"name": "strata_scan", "title": "Scan my model files",
          "description": "Say what the model files in a folder (or one .gguf / .strata file) the user already has are: the model build(s), the role of each file "
-                        "(model, n-gram table, draft layer, picture reader), whether each is the published file (verified by size, optionally SHA-256), what is "
+                        "(model, per-layer embeddings (PLE), draft layer, picture reader), whether each is the published file (verified by size, optionally SHA-256), what is "
                         "missing with its size and source, and the folder a download of the missing files would go to. Found by content, not by name. "
                         "Read-only: nothing is moved, renamed, written or repaired. Use the result's `use` as gguf_dir of strata_install to run the files where they are.",
          "inputSchema": {"type": "object", "additionalProperties": False, "required": ["path"], "properties": {

@@ -203,6 +203,23 @@ class RenamedAndMissing(Base):
         self.assertEqual(len(list(self.folder.iterdir())), 1)
 
 
+class RoleNames(Base):
+    def test_the_second_file_of_a_ud_gguf_and_a_ple_gguf_are_per_layer_embeddings_never_an_n_gram_table(self):
+        for role in ("shard2", "ple"):
+            self.assertIn("PLE", model_scan.ROLE_WORDS[role])
+        self.assertFalse([w for w in model_scan.ROLE_WORDS.values() if "gram" in w.lower()])
+        contents = {q4.gguf_files("UD-Q4_K_XL")["shard2"][0]: gguf_bytes(tensors=(("per_layer_token_embd.weight", 0),), split=(2, 2)),
+                    q4.PLE_FILES["Q8"]: gguf_bytes(tensors=(("per_layer_token_embd.weight", 0),))}
+        for name, data in contents.items():
+            self.put(name, data)
+        r = model_scan.scan(self.folder, registry=scaled_registry(contents))
+        roles = {f["name"]: f["role"] for f in r["files"]}
+        self.assertEqual(roles[q4.PLE_FILES["Q8"]], "ple")
+        self.assertIn(roles[q4.gguf_files("UD-Q4_K_XL")["shard2"][0]], ("shard2", "ple"))
+        self.assertFalse(any("gram" in (f.get("note") or "").lower() for f in r["files"]))
+        self.assertFalse(any("gram" in p.lower() for p in r["problems"]))
+
+
 class Verification(Base):
     def setUp(self):
         super().setUp()
@@ -292,7 +309,7 @@ class OldCheckerSeesTheSameFolder(Base):
         self.assertNotIn("unsupported_or_missing_architecture", plan["issues"])
         with self.assertRaises(Exception) as caught:
             models.plan_import(str(self.folder / q4.PLE_FILES["Q8"]))
-        self.assertIn("n-gram", str(caught.exception))
+        self.assertIn("per-layer embeddings", str(caught.exception))
 
 
 class Cli(Base):

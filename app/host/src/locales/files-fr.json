@@ -3,8 +3,8 @@
  "fl02": "Dossier ou fichier",
  "fl03": "Chemin complet",
  "fl04": "Modèle, partie 1",
- "fl05": "Table de n-grammes, partie 2",
- "fl06": "Table de n-grammes",
+ "fl05": "Embeddings par couche (PLE), partie 2",
+ "fl06": "Embeddings par couche (PLE)",
  "fl07": "Couche de brouillon",
  "fl08": "Autre fichier",
  "fl09": "Vérifié",
@@ -28,5 +28,7 @@
  "fl27": "Aucun téléchargement.",
  "fl28": "Effacer les terminés",
  "fl29": "{0} en cours de téléchargement",
- "fl30": "Téléchargements"
+ "fl30": "Téléchargements",
+ "fl31": "{0} téléchargés · vérification {1} %",
+ "fl32": "En file d’attente · {0}"
 }

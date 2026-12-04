@@ -3,8 +3,8 @@
  "fl02": "Folder or file",
  "fl03": "Full path",
  "fl04": "Model, part 1",
- "fl05": "N-gram table, part 2",
- "fl06": "N-gram table",
+ "fl05": "Per-layer embeddings (PLE), part 2",
+ "fl06": "Per-layer embeddings (PLE)",
  "fl07": "Draft layer",
  "fl08": "Other file",
  "fl09": "Verified",
@@ -28,5 +28,7 @@
  "fl27": "No downloads.",
  "fl28": "Clear finished",
  "fl29": "{0} downloading",
- "fl30": "Downloads"
+ "fl30": "Downloads",
+ "fl31": "{0} downloaded · verifying {1}%",
+ "fl32": "Queued · {0}"
 }
