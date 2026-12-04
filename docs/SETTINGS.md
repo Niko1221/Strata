@@ -731,7 +731,7 @@ The engine flags named here are provisional until the engine's own list is final
 
 | Option | What it does | Kind | Status |
 |---|---|---|---|
-| `--effort off/low/high/xhigh` | how hard Qwen4-35B-A3B thinks before it answers (reasoning_content): off answers at once, low / high / xhigh think first, more with each level. Goes to the run config key `effort` and, through qwen4_family.EFFORT_TEMPLATE_VALUE, to the config's reasoning_effort (the level of requests that name none; a request's own level wins). Not an engine flag | launcher-flag | opt-in |
+| `--effort off/low/high/xhigh` | how hard Qwen4-35B-A3B thinks before it answers (reasoning_content): high is the model's own default; low and xhigh think less and more, off answers at once. Goes to the run config key `effort` and, through qwen4_family.EFFORT_TEMPLATE_VALUE, to the config's reasoning_effort (the level of requests that name none; a request's own level wins). Not an engine flag | launcher-flag | default |
 | `--thinking on/off` | for Qwen4-35B-A3B the older on / off word for --effort: on is high, off is off (strata_control/qwen4_family.py effort_of) | launcher-flag | default |
 | `--loop on/off` | Qwen4-35B-A3B Loop adapter (2 steps): thinks each word twice. Slower, a bit more accurate. It has no effect while Effort is Off (the Loop file is strata_dual_coda_loop_v1 with bypass_effort_off). Strata's own builds only. On downloads the Loop file (Qwen4-35B-A3B-Loop.safetensors, 147 MB) and counts it in the memory plan; off leaves it out of the download and the plan | launcher-flag | opt-in |
 | `--ple q4/q8` | the PLE n-gram table of Qwen4-35B-A3B: Q4 (Qwen4-35B-A3B-PLE-Q4.gguf, 11.5 GB) or Q8_0 (21.8 GB, more exact). Nothing said: the fit rule of strata_control/qwen4_fit.py (Q8_0 only when the RAM also holds it) | launcher-flag | default |
@@ -746,8 +746,8 @@ The engine flags named here are provisional until the engine's own list is final
 | `qwen4_mtp (run config key)` | the sidecar's path in the run config; serve makes the engine's MTP flags from it at the start (qwen4_family.mtp_engine_args). Not kept in the arguments, because Control reads `--mtp <folder>` as Flash-Next's draft layer | launcher-flag | default |
 | `qwen4_mtp_mode (run config key)` | the word next to the sidecar's path: auto (also when absent) or on (forced); no path = off | launcher-flag | default |
 | `qwen4_loop (run config key)` | the Loop file's path in the run config, present only when Loop is on; serve makes `--loop FILE --loop-steps 2` from it at the start | launcher-flag | opt-in |
-| `effort (run config key)` | the thinking effort of Qwen4-35B-A3B (off / low / high / xhigh) the launcher writes next to the plain `thinking` switch; serve turns it into the config's reasoning_effort | launcher-flag | opt-in |
-| `--effort off/low/high/xhigh (setup)` | setup's thinking effort of Qwen4-35B-A3B: written to the run config key `effort` (and the plain `thinking` switch beside it); the launcher's --effort is the same setting | setup-flag | opt-in |
+| `effort (run config key)` | the thinking effort of Qwen4-35B-A3B (off / low / high / xhigh) the launcher writes next to the plain `thinking` switch; serve turns it into the config's reasoning_effort | launcher-flag | default |
+| `--effort off/low/high/xhigh (setup)` | setup's thinking effort of Qwen4-35B-A3B: written to the run config key `effort` (and the plain `thinking` switch beside it); the launcher's --effort is the same setting | setup-flag | default |
 | `--loop on/off (setup)` | setup's Loop choice for Qwen4-35B-A3B: on fetches Qwen4-35B-A3B-Loop.safetensors (147 MB) and writes the run config key `qwen4_loop` and the engine's loop flags; off (the default) fetches and writes nothing | setup-flag | opt-in |
 | `--ple q4/q8 (setup)` | setup's PLE table choice for Qwen4-35B-A3B (the same setting as the launcher's --ple) | setup-flag | default |
 

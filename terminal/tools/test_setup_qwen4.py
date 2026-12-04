@@ -194,7 +194,7 @@ class Choices(unittest.TestCase):
         self.assertEqual(with_loop[with_loop.index("--loop-steps") + 1], "2")
 
     def test_the_words_of_the_person(self):
-        self.assertEqual(setup.qwen4_effort(ns()), "off")
+        self.assertEqual(setup.qwen4_effort(ns()), qwen4_family.DEFAULT_EFFORT)       # the model's own default (high)
         self.assertEqual(setup.qwen4_effort(ns(effort="xhigh")), "xhigh")
         self.assertEqual(setup.qwen4_effort(ns(thinking="on")), "high")           # --thinking is the alias
         self.assertEqual(setup.qwen4_effort(ns(thinking="off")), "off")
@@ -286,7 +286,9 @@ class Install(unittest.TestCase):
         self.assertEqual(cfg["args"][0], qwen4_family.ENGINE_FILE_FLAGS["model"])
         self.assertTrue(cfg["args"][1].endswith("Qwen4-35B-A3B-Balanced.strata"))
         self.assertEqual(cfg["args"][cfg["args"].index("--ctx") + 1], "65536")
-        self.assertEqual(cfg[qwen4_family.EFFORT_CONFIG_KEY], "off")
+        self.assertEqual(cfg[qwen4_family.EFFORT_CONFIG_KEY], qwen4_family.DEFAULT_EFFORT)
+        self.assertEqual(cfg["thinking"], "off" if qwen4_family.DEFAULT_EFFORT == "off" else "on")
+        self.assertTrue(any("Effort:" in s and qwen4_family.EFFORT_WORDS[qwen4_family.DEFAULT_EFFORT] in s for s in says), says)
         self.assertEqual(w["path"].name, "strata-qwen4-35b-a3b-balanced.json")
         self.assertIn(qwen4_family.MTP_CONFIG_KEY, cfg)                       # MTP is on by default: Auto
         self.assertEqual(cfg[qwen4_family.MTP_MODE_KEY], "auto")
@@ -355,6 +357,88 @@ class Install(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.run_install(model="SQ-96")
         self.assertIn("has no SQ-96 model file", fail.call_args[0][0])
+
+
+class TokenizerFiles(unittest.TestCase):
+    """qwen4_tokenizer_dir: the four Hugging Face tokenizer files, pinned by size and SHA-256, converted by strata_tokenizer.extract_hf (pre qwen35) into <packs>/<tag>/tokenizer."""
+    CONTENT = {n: (n + " of the test").encode() * 3 for n in qwen4_family.TOKENIZER_FILES}
+    PINS = {n: (len(b), hashlib.sha256(b).hexdigest()) for n, b in CONTENT.items()}
+
+    def fake_convert(self, calls):
+        def convert(raw, out_dir, pre="gpt-4o", special_ids=None):
+            calls.append((Path(raw), Path(out_dir), pre))
+            tok = Path(out_dir) / "tokenizer"
+            tok.mkdir(parents=True, exist_ok=True)
+            (tok / "vocab.json").write_text("{}", encoding="utf-8")
+            (tok / "chat_template.jinja").write_text("t", encoding="utf-8")
+            return {}
+        return convert
+
+    def run_tok(self, d: Path, *, beside=True, source=None, own=False, only=None):
+        model = d / "models" / "m.strata"
+        model.parent.mkdir(parents=True, exist_ok=True)
+        model.write_bytes(BLOB)
+        for n, b in self.CONTENT.items():
+            if beside and (only is None or n in only):
+                (model.parent / n).write_bytes(b)
+        calls, downloaded = [], []
+
+        def fake_download(url, dst, what=None):
+            downloaded.append(url)
+            Path(dst).parent.mkdir(parents=True, exist_ok=True)
+            Path(dst).write_bytes(self.CONTENT[Path(dst).name])
+        import strata_tokenizer
+        env = {qwen4_family.SOURCE_ENV: source} if source else {}
+        with mock.patch.object(qwen4_family, "TOKENIZER_FILES", self.PINS), mock.patch.object(strata_tokenizer, "extract_hf", self.fake_convert(calls)), \
+                mock.patch.object(setup, "download", fake_download), mock.patch.object(setup, "warn"), mock.patch.object(setup, "say"), qwen4_switch(False), mock.patch.dict(os.environ, env):
+            if source:
+                os.environ[qwen4_family.SOURCE_ENV] = source
+            got = setup.qwen4_tokenizer_dir(model, d / "data" / "packs" / "t" / "tokenizer", None, None, d / "data", own)
+        return got, calls, downloaded
+
+    def test_files_beside_the_model_are_converted_with_the_qwen35_rule(self):
+        with tempfile.TemporaryDirectory() as d:
+            got, calls, downloaded = self.run_tok(Path(d))
+            self.assertEqual(got, Path(d) / "data" / "packs" / "t" / "tokenizer")
+            self.assertEqual(downloaded, [])
+            raw, out_dir, pre = calls[0]
+            self.assertEqual((pre, raw.name, out_dir), (qwen4_family.TOKENIZER_PRE, "tokenizer-hf", Path(d) / "data" / "packs" / "t"))
+            self.assertEqual(sorted(p.name for p in raw.iterdir()), sorted(self.CONTENT))
+
+    def test_the_files_are_downloaded_from_a_configured_source_and_checked(self):
+        with tempfile.TemporaryDirectory() as d:
+            got, calls, downloaded = self.run_tok(Path(d), beside=False, source="https://example.invalid/q4")
+            self.assertIsNotNone(got)
+            self.assertEqual(sorted(downloaded), sorted(f"https://example.invalid/q4/tokenizer/{n}" for n in self.CONTENT))
+
+    def test_no_source_and_no_tokenizer_json_is_a_missing_tokenizer_not_a_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            got, calls, downloaded = self.run_tok(Path(d), beside=False)
+            self.assertIsNone(got)
+            self.assertEqual((calls, downloaded), ([], []))
+            got, calls, downloaded = self.run_tok(Path(d), beside=True, only=("tokenizer_config.json", "chat_template.jinja", "generation_config.json"))
+            self.assertIsNone(got)                                  # the three small ones are not enough: tokenizer.json has no copy of its own
+
+    def test_the_persons_own_files_download_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            got, calls, downloaded = self.run_tok(Path(d), beside=False, source="https://example.invalid/q4", own=True)
+            self.assertIsNone(got)
+            self.assertEqual(downloaded, [])
+
+    def test_a_small_file_missing_everywhere_falls_back_to_the_copy_that_ships(self):
+        with tempfile.TemporaryDirectory() as d:
+            got, calls, downloaded = self.run_tok(Path(d), only=(qwen4_family.TOKENIZER_FILE,))
+            self.assertIsNotNone(got)
+            raw = calls[0][0]
+            self.assertEqual((raw / "chat_template.jinja").read_bytes(), (HERE.parent / "tests" / "data" / "qwen4" / "chat_template.jinja").read_bytes())
+
+    def test_a_converted_folder_is_reused(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "tok"
+            out.mkdir()
+            (out / "vocab.json").write_text("{}", encoding="utf-8")
+            (out / "chat_template.jinja").write_text("t", encoding="utf-8")
+            self.assertEqual(setup.qwen4_tokenizer_dir(Path(d) / "m.strata", out, None), out)
 
 
 class GgufBuild(unittest.TestCase):

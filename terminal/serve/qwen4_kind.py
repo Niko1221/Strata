@@ -132,7 +132,7 @@ def effort_default(cfg: dict) -> str | None:
     level = qwen4_family.effort_of(cfg.get(qwen4_family.EFFORT_CONFIG_KEY)) or qwen4_family.effort_of(cfg.get("thinking"))
     if level is None:
         return None
+    if level == "off":
+        return "none"                                          # the config's reasoning_effort words (http_api.clean_shared_defaults) say none; qwen4_dialect.EFFORT turns it into enable_thinking=False
     mapped = qwen4_family.EFFORT_TEMPLATE_VALUE.get(level)
-    if mapped:
-        return str(mapped)
-    return "none" if level == "off" else level
+    return str(mapped) if mapped else level

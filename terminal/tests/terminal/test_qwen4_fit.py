@@ -109,7 +109,7 @@ class Sources(unittest.TestCase):
 class Efforts(unittest.TestCase):
     def test_the_words(self):
         self.assertEqual(F.EFFORTS, ("off", "low", "high", "xhigh"))
-        self.assertEqual(F.DEFAULT_EFFORT, "off")
+        self.assertEqual(F.DEFAULT_EFFORT, "high")
         self.assertEqual([F.effort_of(w) for w in ("Off", "LOW", "x-high", "extra high", "on", "off", "none")], ["off", "low", "xhigh", "xhigh", "high", "off", "off"])
         self.assertIsNone(F.effort_of("medium"))
         self.assertIsNone(F.effort_of(None))

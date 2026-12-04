@@ -70449,9 +70449,9 @@
    "name": "--effort off|low|high|xhigh",
    "kind": "launcher-flag",
    "family": "qwen4-35b-a3b",
-   "status": "opt-in",
-   "default": "off",
-   "note": "how hard Qwen4-35B-A3B thinks before it answers (reasoning_content): off answers at once, low / high / xhigh think first, more with each level. Goes to the run config key `effort` and, through qwen4_family.EFFORT_TEMPLATE_VALUE, to the config's reasoning_effort (the level of requests that name none; a request's own level wins). Not an engine flag",
+   "status": "default",
+   "default": "high",
+   "note": "how hard Qwen4-35B-A3B thinks before it answers (reasoning_content): high is the model's own default; low and xhigh think less and more, off answers at once. Goes to the run config key `effort` and, through qwen4_family.EFFORT_TEMPLATE_VALUE, to the config's reasoning_effort (the level of requests that name none; a request's own level wins). Not an engine flag",
    "where": {
     "terminal/strata_cli/launch/cmd.py": "\"--effort\"",
     "terminal/serve/qwen4_kind.py": "def effort_default"
@@ -70462,7 +70462,7 @@
    "kind": "launcher-flag",
    "family": "qwen4-35b-a3b",
    "status": "default",
-   "default": "off",
+   "default": "high (on)",
    "note": "for Qwen4-35B-A3B the older on / off word for --effort: on is high, off is off (strata_control/qwen4_family.py effort_of)",
    "where": {
     "terminal/strata_cli/launch/cmd.py": "\"--thinking\"",
@@ -70626,8 +70626,8 @@
    "name": "effort (run config key)",
    "kind": "launcher-flag",
    "family": "qwen4-35b-a3b",
-   "status": "opt-in",
-   "default": "off",
+   "status": "default",
+   "default": "high",
    "note": "the thinking effort of Qwen4-35B-A3B (off | low | high | xhigh) the launcher writes next to the plain `thinking` switch; serve turns it into the config's reasoning_effort",
    "where": {
     "terminal/strata_control/qwen4_family.py": "EFFORT_CONFIG_KEY = \"effort\"",
@@ -70638,8 +70638,8 @@
    "name": "--effort off|low|high|xhigh (setup)",
    "kind": "setup-flag",
    "family": "qwen4-35b-a3b",
-   "status": "opt-in",
-   "default": "off",
+   "status": "default",
+   "default": "high",
    "note": "setup's thinking effort of Qwen4-35B-A3B: written to the run config key `effort` (and the plain `thinking` switch beside it); the launcher's --effort is the same setting",
    "where": {
     "terminal/setup.py": "ap.add_argument(\"--effort\""

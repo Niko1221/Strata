@@ -51,8 +51,19 @@ LOOP_WORDS = "Loop (2 steps): thinks each word twice. Slower, a bit more accurat
 LOOP_BYPASS_EFFORT_OFF = True
 LOOP_HELP = LOOP_WORDS + " It has no effect while Effort is Off."
 #: Q4-INTAKE vendors these (the tiktoken tokenizer and the chat template of the HF repo); the names are provisional until it reports
-TOKENIZER_FILE = "tokenizer.hf.json"
+TOKENIZER_FILE = "tokenizer.json"
 CHAT_TEMPLATE_FILE = "chat_template.jinja"
+#: the tokenizer files, in the folder tokenizer/ of the Hugging Face repo (copied unchanged from Qwen/Qwen4-35B-A3B rev 849378c8 tokenizer-compat/, Q4-INTAKE 2026-12-04), pinned (bytes, sha256).
+#: Strata reads tokenizer.json (Tokenizer.from_hf, pre="qwen35"), tokenizer_config.json, chat_template.jinja and generation_config.json (the stop ids 248046 / 248044); tiktoken.model is reference only.
+TOKENIZER_DIR = "tokenizer"
+TOKENIZER_FILES = {
+    "tokenizer.json": (13_305_274, "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"),
+    "tokenizer_config.json": (8_645, "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9"),
+    "chat_template.jinja": (11_897, "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"),
+    "generation_config.json": (201, "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"),
+}
+TOKENIZER_PRE = "qwen35"
+TOKENIZER_FIT_NAMES = tuple(TOKENIZER_FILES)
 DEFAULT_CONTEXT = qwen4_fit.DEFAULT_CONTEXT
 CONTEXTS = qwen4_fit.CONTEXTS
 MAX_CONTEXT = qwen4_fit.MAX_CONTEXT
@@ -63,10 +74,10 @@ DEFAULT_THINKING = "off"
 #: (and the run config key `effort`), the app menu says Off / Low / High / X-High.  The chat template decides how each level is passed (Q4-INTAKE reports it); EFFORT_TEMPLATE_VALUE is the one table
 #: of what a level becomes in the template's variables (None = INTAKE has not said yet, serve then passes the level word itself).  `thinking on` means High, `thinking off` means Off.
 EFFORTS = ("off", "low", "high", "xhigh")
-DEFAULT_EFFORT = "off"
+DEFAULT_EFFORT = "high"                      # the model's own default (the template defaults to high; every one of the owner's BF16 evals ran high; Q4-INTAKE 2026-12-04).  Off and Low stay in the menu.
 EFFORT_WORDS = {"off": "Off", "low": "Low", "high": "High", "xhigh": "X-High"}
 EFFORT_CONFIG_KEY = "effort"
-EFFORT_TEMPLATE_VALUE: dict = {"off": None, "low": None, "high": None, "xhigh": None}
+EFFORT_TEMPLATE_VALUE: dict = {"off": "off", "low": "low", "high": "high", "xhigh": "xhigh"}   # the template writes `Reasoning effort is set to <word>.`; off also means enable_thinking=false (serve/qwen4_dialect.py)
 EFFORT_FROM_THINKING = {"off": "off", "on": "high"}
 
 

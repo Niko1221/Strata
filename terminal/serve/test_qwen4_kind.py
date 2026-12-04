@@ -138,7 +138,7 @@ class Effort(unittest.TestCase):
     def test_the_template_table_decides_the_words_when_it_is_filled_in(self):
         with mock.patch.dict(F.EFFORT_TEMPLATE_VALUE, {"high": "high_template", "off": "no_think"}):
             self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "high"}), "high_template")
-            self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "off"}), "no_think")
+            self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "off"}), "none")                 # off is always the config vocabulary's none
             self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "low"}), "low")
 
     def test_the_shared_defaults_accept_xhigh_only_for_qwen4(self):

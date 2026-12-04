@@ -204,7 +204,8 @@ class Adopt(unittest.TestCase):
     def test_the_config_names_the_files_the_engine_and_the_defaults(self):
         cfg, problems = self.plan()
         self.assertEqual(problems, [])
-        self.assertEqual((cfg["exe"], cfg["arch"], cfg["thinking"], cfg["backend"]), ("component:strata-q4-lite", "qwen4exp_q4_lite", "off", "cuda"))
+        self.assertEqual((cfg["exe"], cfg["arch"], cfg["backend"]), ("component:strata-q4-lite", "qwen4exp_q4_lite", "cuda"))
+        self.assertEqual((cfg[F.EFFORT_CONFIG_KEY], cfg["thinking"]), (F.DEFAULT_EFFORT, "on"))                  # the model's own default: high
         self.assertEqual(value(cfg["args"], F.ENGINE_FILE_FLAGS["model"]), str(self.folder / "Qwen4-35B-A3B-Balanced.strata"))
         self.assertEqual(value(cfg["args"], F.ENGINE_FILE_FLAGS["ple"]), str(self.folder / F.PLE_FILES["Q4"]))
         self.assertEqual(value(cfg["args"], F.ENGINE_FILE_FLAGS["vision"]), str(self.folder / F.VISION_FILE))

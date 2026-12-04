@@ -11232,16 +11232,67 @@ def qwen4_fetch(a, name: str, folder: Path, own: bool) -> Path:
     fail(f"no source lists {name}")
 
 
-def qwen4_tokenizer_dir(model: Path, out: Path, engine: Path | None, folder: Path | None = None) -> Path | None:
-    """The tokenizer directory serve reads, for Qwen4-35B-A3B.  PROVISIONAL, the ONE place to wire Q4-INTAKE's vendored tokenizer (tiktoken.model + the chat template): a ready tokenizer
-    folder (vocab.json) already at `out`, else a `tokenizer` folder with a vocab.json beside the model.  None when there is none yet (setup then says the tokenizer is not ready)."""
-    out = Path(out)
-    if (out / "vocab.json").is_file():
-        return out
-    for base in (folder, Path(model).parent if model else None):
-        if base is not None and (Path(base) / "tokenizer" / "vocab.json").is_file():
-            return Path(base) / "tokenizer"
+def qwen4_tokenizer_find(name: str, dirs) -> Path | None:
+    """One of the four tokenizer files (qwen4_family.TOKENIZER_FILES) in one of `dirs`, taken only at its pinned size and SHA-256."""
+    size, sha = qwen4_family.TOKENIZER_FILES[name]
+    for d in dirs:
+        p = Path(d) / name
+        try:
+            if p.is_file() and p.stat().st_size == size and _hash_file(p, size) == sha:
+                return p
+        except OSError:
+            continue
     return None
+
+
+def qwen4_tokenizer_dir(model: Path, out: Path, engine: Path | None, folder: Path | None = None, data: Path | None = None, own: bool = False) -> Path | None:
+    """The tokenizer directory serve reads, for Qwen4-35B-A3B: `out` (<data>/packs/<tag>/tokenizer: vocab.json, merges.txt, the converted tokenizer.json and chat_template.jinja), made from
+    the model's four Hugging Face tokenizer files (qwen4_family.TOKENIZER_FILES: tokenizer.json, tokenizer_config.json, chat_template.jinja, generation_config.json, pinned by size and SHA-256) by
+    strata_tokenizer.extract_hf (pre "qwen35").  The four files are, in this order, 1) already converted at `out`, 2) found beside the model, in the model folder's tokenizer/ folder or in
+    <packs>/tokenizer-hf, 3) downloaded from a configured source (<base>/tokenizer/<name>; never for the person's own files), 4) for the three small ones, the copies Strata ships
+    (tests/data/qwen4).  tokenizer.json is the one with no copy of its own: without it this returns None and setup says the tokenizer is missing."""
+    out = Path(out)
+    if (out / "vocab.json").is_file() and (out / qwen4_family.CHAT_TEMPLATE_FILE).is_file():
+        return out
+    raw = out.parent / (qwen4_family.TOKENIZER_DIR + "-hf")             # the four files as published: the conversion writes tokenizer/ beside it (its tokenizer.json is another file)
+    near = [d for d in (raw, Path(model).parent / qwen4_family.TOKENIZER_DIR if model else None, Path(model).parent if model else None,
+                        Path(folder) / qwen4_family.TOKENIZER_DIR if folder else None, Path(data) / "models" / qwen4_family.FAMILY / qwen4_family.TOKENIZER_DIR if data else None) if d is not None]
+    shipped = ROOT / "tests" / "data" / "qwen4"
+    got: dict = {}
+    for name in qwen4_family.TOKENIZER_FILES:
+        p = qwen4_tokenizer_find(name, near)
+        if p is None and not own:
+            for src in qwen4_family.sources():
+                listed = (src.get("files") or {}).get(name)
+                urls = ([listed] if isinstance(listed, str) else list(listed)) if listed else ([f"{src['base']}/{qwen4_family.TOKENIZER_DIR}/{name}"] if src.get("base") else [])
+                for url in urls:
+                    try:
+                        raw.mkdir(parents=True, exist_ok=True)
+                        download(url, raw / name, name)
+                        size, sha = qwen4_family.TOKENIZER_FILES[name]
+                        verify_sha256(raw / name, size, sha)
+                        p = raw / name
+                        break
+                    except SystemExit:
+                        warn(f"{name}: that source did not work")
+                if p is not None:
+                    break
+        if p is None and name != qwen4_family.TOKENIZER_FILE:
+            p = (shipped / name) if (shipped / name).is_file() else None      # the three small files ship with Strata (its own vendored copies, not checked against the pins)
+            if p is not None:
+                say(f"  {name}: using the copy that ships with Strata")
+        if p is None:
+            return None
+        got[name] = p
+    raw.mkdir(parents=True, exist_ok=True)
+    for name, p in got.items():
+        if p.parent != raw:
+            shutil.copyfile(p, raw / name)
+    if str(ROOT / "tools") not in sys.path:                            # the Control that runs setup (packaged app) has no tools folder on its path
+        sys.path.insert(0, str(ROOT / "tools"))
+    import strata_tokenizer
+    strata_tokenizer.extract_hf(raw, out.parent, pre=qwen4_family.TOKENIZER_PRE)         # writes <out.parent>/tokenizer/
+    return out if (out / "vocab.json").is_file() else None
 
 
 def qwen4_vision_wanted(a) -> bool:
@@ -11663,9 +11714,9 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
 
     step(6, "preparing the model for Strata")
     data, _ = data_folder_for(a)
-    tokdir = qwen4_tokenizer_dir(model_path, data / "packs" / tag.lower() / "tokenizer", engine_program, folder)
+    tokdir = qwen4_tokenizer_dir(model_path, data / "packs" / tag.lower() / "tokenizer", engine_program, folder, data, own)
     if tokdir is None:
-        warn("the tokenizer is not ready yet (it comes with the model's tokenizer files): run this again once it is (nothing is downloaded twice)")
+        warn("the tokenizer is missing: its files (tokenizer.json and three small ones) were not found beside the model and no source could give them. Run this again once they can be fetched (nothing is downloaded twice)")
         tokdir = data / "packs" / tag.lower() / "tokenizer"
     else:
         ok(f"tokenizer: {tokdir}")
@@ -13338,11 +13389,11 @@ def main() -> int:
                          "routing weight. Off unless you ask")
     ap.add_argument("--cpu-coexec", type=int, metavar="N", help="Ling-3.2-Air only: N CPU threads work on experts that are not on the card (bit-identical answers; off unless you ask)")
     ap.add_argument("--thinking", choices=list(ling32_family.THINKING), metavar="on|off",
-                    help="Ling-3.2-Air and Qwen4-35B-A3B only: whether it thinks before it answers (default: off; a request can ask the other way). For Qwen4-35B-A3B on = --effort high")
+                    help="Ling-3.2-Air and Qwen4-35B-A3B only: whether it thinks before it answers (default: off; a request can ask the other way). For Qwen4-35B-A3B on = --effort high, off = --effort off")
     ap.add_argument("--loop", choices=("on", "off"), metavar="on|off",
                     help="Qwen4-35B-A3B only: " + qwen4_family.LOOP_HELP + " Off unless you ask; its 0.15 GB file is downloaded only when it is on")
     ap.add_argument("--effort", choices=list(qwen4_family.EFFORTS), metavar="off|low|high|xhigh",
-                    help="Qwen4-35B-A3B only: how much it thinks before it answers (default: off; a request can ask the other way)")
+                    help="Qwen4-35B-A3B only: how much it thinks before it answers (default: " + qwen4_family.DEFAULT_EFFORT + ", the model's own; a request can ask the other way)")
     ap.add_argument("--ple", type=str.lower, choices=[k.lower() for k in qwen4_family.PLE_KINDS], metavar="q4|q8",
                     help="Qwen4-35B-A3B only: the PLE table to download and use. Default: q4, or q8 (Q8_0, 21.8 GB) when the RAM holds it")
     ap.add_argument("--vram-reserve-mib", type=int, metavar="N",
