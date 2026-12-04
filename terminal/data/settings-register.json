@@ -10378,7 +10378,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gdn_chunk.cu",
-     "line": 548,
+     "line": 556,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -10543,7 +10543,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gdn_chunk.cu",
-     "line": 587,
+     "line": 599,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40672,7 +40672,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 13095,
+     "line": 13096,
      "value": "\"1\" if stream else \"0\""
     }
    ],
@@ -56707,18 +56707,31 @@
   {
    "name": "STRATA_Q4_GRAPH",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "hip"
    ],
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 110,
+     "line": 130,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 130,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 132,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 110,
+     "line": 132,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56735,11 +56748,44 @@
    "first_commit": "7c67d64799",
    "first_date": "2026-12-04",
    "since": null,
-   "last_commit": "7c67d64799",
+   "last_commit": "252100fd2c",
    "last_date": "2026-12-04",
    "status": "rollback",
    "owner": "q4lite",
    "note": "strata-q4-lite: 0 turns the CUDA-graph decode segments off (on by default); for finding a graph-capture problem.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_HIP_NO_CHUNK",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_gdn.cu",
+     "line": 190,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "252100fd2c",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "252100fd2c",
+   "last_date": "2026-12-04",
+   "status": "",
+   "owner": "",
+   "note": "",
    "retire_after": "",
    "retired_in": ""
   },
@@ -56751,7 +56797,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 222,
+     "line": 245,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56817,7 +56863,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 244,
+     "line": 267,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56872,6 +56918,39 @@
    "status": "research",
    "owner": "q4lite",
    "note": "strata-q4-lite: set (or --profile) prints the GPU time of each section; it syncs between sections, so the numbers are relative only.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_TC_MIN_N",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 96,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "16",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
    "retire_after": "",
    "retired_in": ""
   },
