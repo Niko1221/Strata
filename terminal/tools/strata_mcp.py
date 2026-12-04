@@ -1196,7 +1196,10 @@ class Strata:
         tag = path.stem[len("strata-"):]
         missing = [p for p in [cfg.get("exe"), *[x for x in a if isinstance(x, str) and x.lower().endswith((".gguf", ".strata"))]]
                    if not p or not (self.engine_here(p, cfg) if str(p).startswith("component:") else Path(p).exists())]
-        gaps = shard_gaps([x for x in a if isinstance(x, str) and x.endswith(".gguf")])   # a model in parts is whole only with every part
+        # a model in parts is whole only with every part.  Not the file of --ple-gguf: Qwen4-35B-A3B's UD-IQ4_XS and UD-IQ3_XXS installs name Unsloth's shared PLE table
+        # (...-UD-Q4_K_XL-00002-of-00002.gguf) there, and its "part 1" belongs to the Q4_K_XL quant that may never be installed
+        ple_files = {a[i + 1] for i, x in enumerate(a[:-1]) if x == "--ple-gguf"}
+        gaps = shard_gaps([x for x in a if isinstance(x, str) and x.endswith(".gguf") and x not in ple_files])
         missing += gaps
         script = self.root / f"run-{tag}.{'bat' if WIN else 'sh'}"
         vis = cfg.get("vision")
