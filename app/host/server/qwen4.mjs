@@ -51,8 +51,12 @@ export const QWEN4_LOOP_READY = Object.freeze({ 'strata/cuda': false, 'strata/hi
 /** What the standalone strata-q4-lite engine (the .strata builds) takes today: mirrors terminal/strata_control/qwen4_family.py STRATA_BUILD_FLAG_READY (mtp, vision, loop); the GGUF build (UD-Q4_K_XL, the qwen4exp engine) has them all.
  *  False = "coming with the engine": the app writes no key, no flag, downloads no file for it. tests/qwen4-family.test.mjs parses the Python dict and pins this and src/lib/qwen4.ts to it. */
 export const QWEN4_STRATA_READY = Object.freeze({ mtp: false, vision: false, loop: false });
-export const qwen4MtpReady = (build, table = QWEN4_STRATA_READY) => String(build ?? '').toLowerCase() === 'ud-q4_k_xl' ? true : ['compact', 'balanced', 'ultra'].includes(String(build ?? '').toLowerCase()) && table.mtp === true;
-export const qwen4VisionReady = (build, table = QWEN4_STRATA_READY) => String(build ?? '').toLowerCase() === 'ud-q4_k_xl' ? true : ['compact', 'balanced', 'ultra'].includes(String(build ?? '').toLowerCase()) && table.vision === true;
+/** What a .strata tier takes on a Mac (Metal): converted at install and run on `strata`, so the draft layer and pictures work; Loop is coming. Mirrors qwen4_family.py STRATA_METAL_READY (the host test pins the Python, this and src/lib/qwen4.ts). */
+export const QWEN4_STRATA_METAL_READY = Object.freeze({ mtp: true, vision: true, loop: false });
+/** The draft layer / pictures for a build on a backend: the GGUF build yes everywhere; a .strata tier by the standalone host's table (QWEN4_STRATA_READY), or on Metal by QWEN4_STRATA_METAL_READY. */
+const qwen4StrataTable = (backend, table, metalTable) => String(backend ?? '').toLowerCase() === 'metal' ? metalTable : table;
+export const qwen4MtpReady = (build, table = QWEN4_STRATA_READY, backend = undefined, metalTable = QWEN4_STRATA_METAL_READY) => String(build ?? '').toLowerCase() === 'ud-q4_k_xl' ? true : ['compact', 'balanced', 'ultra'].includes(String(build ?? '').toLowerCase()) && qwen4StrataTable(backend, table, metalTable).mtp === true;
+export const qwen4VisionReady = (build, table = QWEN4_STRATA_READY, backend = undefined, metalTable = QWEN4_STRATA_METAL_READY) => String(build ?? '').toLowerCase() === 'ud-q4_k_xl' ? true : ['compact', 'balanced', 'ultra'].includes(String(build ?? '').toLowerCase()) && qwen4StrataTable(backend, table, metalTable).vision === true;
 export const QWEN4_STRATA_COMING_LABEL = 'Draft layer (MTP) - coming with the engine';
 export const QWEN4_STRATA_COMING_NOTE = 'Coming with the engine: the draft layer (MTP) and picture reading are not in the engine for this build yet. They stay off for now.';
 /** The K/V cache format (mirrors qwen4_family.py KV_CHOICES / KV_DEFAULT / KV_READY / KV_BACKENDS and src/lib/qwen4.ts; the host test pins the three): which formats a build takes and which it starts with. */
@@ -79,8 +83,8 @@ export function qwen4BuildOfConfig(config) {
 /** Loop is supported for the build and backend this run config names. */
 export const qwen4LoopReadyFor = (config, table = QWEN4_LOOP_READY) => qwen4LoopReady(qwen4BuildOfConfig(config), config?.backend, table);
 /** The sidecar and the picture reader are supported for the build this run config names. */
-export const qwen4MtpReadyFor = (config, table = QWEN4_STRATA_READY) => qwen4MtpReady(qwen4BuildOfConfig(config), table);
-export const qwen4VisionReadyFor = (config, table = QWEN4_STRATA_READY) => qwen4VisionReady(qwen4BuildOfConfig(config), table);
+export const qwen4MtpReadyFor = (config, table = QWEN4_STRATA_READY) => qwen4MtpReady(qwen4BuildOfConfig(config), table, config?.backend);
+export const qwen4VisionReadyFor = (config, table = QWEN4_STRATA_READY) => qwen4VisionReady(qwen4BuildOfConfig(config), table, config?.backend);
 export const QWEN4_LOOP_COMING_LABEL = 'Loop (2 steps) - coming soon';
 export const QWEN4_LOOP_COMING_NOTE = 'Coming soon: Loop (2 steps) needs engine support that is not in this release yet. It stays off for now.';
 /** The Loop choice of a saved run config as the menu says it: on when the key names a file, else off. */

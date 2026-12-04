@@ -18,6 +18,9 @@
 #include "q4_serve.hpp"
 #include "q4_tier.hpp"
 #include "q4_mtp.hpp"
+#include "q4_elastic.hpp"
+#include "strata/core/vmm.hpp"
+#include "q4_kv_elastic.hpp"
 #include "strata/kernels/ngram.hpp"
 
 #ifdef _WIN32
@@ -28,6 +31,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -47,6 +51,8 @@ using namespace strata::q4lite;
 namespace {
 struct Opts {
     std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts;
+    std::string loop_file, loop_coda = "auto";   // the owner's Loop (--loop N --loop-file PATH [--loop-coda auto|universal|compact]); auto: compact on the Compact tier, universal otherwise
+    int loop_passes = 0;
 #if defined(STRATA_USE_HIP)
     int gen = 0, max_tokens = 1024, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;   // HIP: 1024-token prompt chunks (R9700 Compact: 4K prefill 4.7 s at 256, 3.6 s at 1024)
 #else
@@ -63,6 +69,10 @@ struct Opts {
     uint64_t vram_reserve_mb = 640;     // --vram-reserve MB
     int embed_host = -1;                // --embed-host on|off|auto
     std::string expert_order = "strp";  // --expert-order strp|id
+    // Q4-ELASTIC (q4_elastic.hpp): experts in a virtual range (the card holds a prefix, the rest is pinned RAM) and KV pools that grow from the coldest experts' chunks
+    int elastic = -1;                   // --elastic on|kv|off|auto (default auto: on when the driver has virtual memory; kv: only the KV pools are elastic, chunks from the driver)
+    int vram_cap_mib = 0;               // --vram-cap-mib N: tests: an emulated card of N MiB (a ballast holds the rest)
+    int kv_init_cells = 8192;           // --kv-init-cells N: KV cells mapped at start with --elastic
 };
 
 // flags the app / Control pass that this build does not use yet: value = how many arguments follow (Q4-APP's table ENGINE_FILE_FLAGS and the generic server flags)
@@ -107,6 +117,9 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--vram-reserve") o.vram_reserve_mb = static_cast<uint64_t>(std::atoll(next()));
         else if (a == "--embed-host") { const std::string v = next(); o.embed_host = v == "on" ? 1 : v == "off" ? 0 : -1; }
         else if (a == "--expert-order") o.expert_order = next();
+        else if (a == "--elastic") { const std::string v = next(); o.elastic = (v == "on" || v == "1") ? 1 : (v == "kv" ? 2 : (v == "off" || v == "0") ? 0 : -1); }
+        else if (a == "--vram-cap-mib") o.vram_cap_mib = std::atoi(next());
+        else if (a == "--kv-init-cells") o.kv_init_cells = std::atoi(next());
         else if (a == "--ids") o.ids_csv = next();
         else if (a == "--ids-file") o.ids_file = next();
         else if (a == "--gen") o.gen = std::atoi(next());
@@ -128,6 +141,9 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--info") o.info = true;
         else if (a == "--profile") o.profile = true;
         else if (a == "--version") o.version = true;
+        else if (a == "--loop" || a == "--loop-passes") o.loop_passes = std::atoi(next());   // (--loop-passes / --loop-adapter: the names the other engines and the app use)
+        else if (a == "--loop-file" || a == "--loop-adapter") o.loop_file = next();
+        else if (a == "--loop-coda") o.loop_coda = next();
         else if (const int ar = ignored_flag_arity(a); ar >= 0) {
             std::string w = a;
             if (ar > 0) { w += " "; w += next(); }
@@ -209,6 +225,14 @@ int main(int argc, char** argv) {
     cudaSetDevice(o.device);
     bool integrated = false;
     free0 = q4_free_device_bytes(o.device, &total0, &integrated);
+    const int el_mode = o.elastic >= 0 ? o.elastic : ((!integrated && strata::core::vmm_available()) ? 1 : 0);   // auto: the elastic tier wherever the driver can map virtual memory
+    void* ballast = nullptr;   // --vram-cap-mib: the card looks like N MiB (everything below sees the real free memory)
+    if (o.vram_cap_mib > 0 && free0 > (static_cast<uint64_t>(o.vram_cap_mib) << 20)) {
+        const uint64_t hold = free0 - (static_cast<uint64_t>(o.vram_cap_mib) << 20);
+        if (cudaMalloc(&ballast, static_cast<size_t>(hold)) != cudaSuccess) { std::fprintf(stderr, "vram cap: cannot hold %llu MiB back\n", static_cast<unsigned long long>(hold >> 20)); return 1; }
+        total0 = static_cast<uint64_t>(o.vram_cap_mib) << 20;
+        std::printf("vram cap: the card is held to %d MiB (ballast %llu MiB)\n", o.vram_cap_mib, static_cast<unsigned long long>(hold >> 20));
+    }
     lo.embed_on_host = o.embed_host == 1 || (o.embed_host < 0 && total0 < (20ull << 30));   // 12 GB cards: the 520 MB embedding table stays in pinned host memory (one row copy per token)
     if (!model.load(f, lo, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
 
@@ -226,9 +250,36 @@ int main(int argc, char** argv) {
     eo.capture = o.capture;
     if (o.serve) eo.logits_rows = 16;   // the serve loop asks for the last row only
     eo.profile = o.profile || std::getenv("STRATA_Q4_PROFILE") != nullptr;
+    KvElastic kv_el;
+    if (el_mode) { eo.kv_elastic = &kv_el; eo.kv_init_cells = o.kv_init_cells; }
+    if (!o.loop_file.empty() && o.loop_passes == 0) o.loop_passes = 2;   // --loop-adapter FILE alone: the default 2 steps
+    if (o.loop_passes >= 2) {   // the owner's Loop; CUDA graphs and MTP are off while it runs
+        if (o.loop_file.empty()) { std::fprintf(stderr, "--loop %d needs --loop-file Qwen4-35B-A3B-Loop.safetensors\n", o.loop_passes); return 2; }
+        std::string tier = man.tier;
+        for (char& ch : tier) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (!o.mtp.empty()) { std::fprintf(stderr, "q4lite: --loop: the MTP drafter is off while the Loop runs\n"); o.mtp.clear(); }
+        eo.loop_passes = o.loop_passes;
+        eo.loop_file = o.loop_file;
+        eo.loop_coda = o.loop_coda == "auto" ? (tier.find("compact") != std::string::npos ? "compact" : "universal") : o.loop_coda;
+    }
     Q4Engine eng;
     if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
-    {
+    ElasticExperts el_experts;
+    if (el_mode == 1) {
+        const uint64_t freeb = q4_free_device_bytes(o.device);
+        ElasticOptions eopt;
+        eopt.floor_bytes = o.vram_reserve_mb * (1ull << 20);
+        if (o.vram_budget_gb >= 0.0) eopt.vram_cap_bytes = static_cast<uint64_t>(o.vram_budget_gb * 1073741824.0);
+        std::string how = "expert id order";
+        if (o.expert_order != "id" && !expert_hot_order(f, eopt.order, how)) { std::fprintf(stderr, "expert order: %s\n", how.c_str()); return 1; }
+        if (!el_experts.init(f, model, eopt, err)) { std::fprintf(stderr, "elastic experts: %s\n", err.c_str()); return 1; }
+        kv_el.set_source(&el_experts);
+        std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB (elastic)\n", model.experts_vram, model.expert_vram_bytes / 1073741824.0,
+                    model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
+        std::printf("%s\n%s\n", kv_el.report().c_str(), el_experts.report().c_str());
+        if (!std::getenv("STRATA_Q4_NO_PACK") && model.experts_host == 0 && !model.build_packed_s8(eopt.floor_bytes, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
+        std::printf("%s, packed S8 copies %.2f GiB%s\n", model.report().c_str(), model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
+    } else {
         const uint64_t freeb = q4_free_device_bytes(o.device);
         const uint64_t reserve = o.vram_reserve_mb * (1ull << 20);   // CUDA graphs, driver workspace, fragmentation (and the desktop on a display card)
         ExpertPlan plan;
@@ -248,6 +299,7 @@ int main(int argc, char** argv) {
     if (o.serve) {
         ServeCfg sc;
         sc.max_ctx = o.max_ctx;
+        sc.loop_passes = eo.loop_passes;
         sc.chunk = o.max_tokens;
         sc.layers = model.cfg.n_layers;
         sc.vocab = V;

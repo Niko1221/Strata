@@ -132,5 +132,6 @@
  "q429": "fp16: a referência, a que mais usa memória.",
  "q430": "fp8: como o int8, novo, primeiro para NVIDIA.",
  "q431": "Auto liga a camada de rascunho em placas de vídeo de 6 GB ou mais.",
- "q432": "Auto mantém a camada de rascunho desligada nesta placa: ela tem menos de 6 GB ou aqui foi mais lenta."
+ "q432": "Auto mantém a camada de rascunho desligada nesta placa: ela tem menos de 6 GB ou aqui foi mais lenta.",
+ "q433": "Auto liga a camada de rascunho em placas de vídeo de 6 GB ou mais. Ligado a força, Desligado nunca a carrega. O arquivo tem 0,4 GB."
 }
