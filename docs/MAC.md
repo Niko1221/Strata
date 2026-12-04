@@ -185,8 +185,9 @@ Measured on an M4 Max 64 GB, streamed IQ3_S (abliterated GSQ-RCO), greedy, think
 cap: stock 15/15 correct, collapse 13/15 (two still reasoning at the cap), T=2 13/15 (two wrong answers), T=2 with
 `--loop-cd-omega 0.15` 13/15 (two wrong, 38.5K tokens / 822 s on the 12). On the 12 not-first-3 problems:
 stock 42.3K tokens in 698 s of decode, collapse 46.2K in 773 s, T=2 37.1K in 793 s. Fewer tokens on most problems did not pay for the
-lost answers or, for T=2, the slower decode. Limits: the prompt is read in decode windows (no prompt
-chain or prompt GEMMs, so long prompts are slow), `--batch` is refused, the conversation cache is off. DFlash2 drafting works with it
+lost answers or, for T=2, the slower decode. On a streamed Mac the prompt runs on the prompt GEMMs with the
+extra passes (2712 tokens: 172.6 tok/s, stock 207.8, decode windows 53.0); a resident Mac's prompt chain has no extra passes, so
+there it is read in decode windows. Limits: `--batch` is refused, the conversation cache is off. DFlash2 drafting works with it
 (a tapped core layer is tapped on its last pass): greedy output is the same with and without the drafter.
 
 ## Measured (M5 Max, 128 GB)

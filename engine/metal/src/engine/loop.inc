@@ -79,6 +79,7 @@ struct Window::LoopA {
     std::vector<Mix> mix;                  // per core step
     // scratch: the anchor (core input on pass 0), m_prev (core output of the last pass), the entry's normed rows
     mtl::Buffer anchor, mprev, ns, na, rms, tmp;
+    int rows = MAXT;                       // the rows the scratch below holds (loop_rows)
     mtl::Buffer m0;                        // LoopCD's reference: pass 0's core output (T > 2 only; at T = 2 it is mprev)
     const Lora* find(int pass, int l, int t) const {
         auto it = lora.find(key(pass, l, t));
@@ -301,13 +302,13 @@ std::vector<std::pair<int, int>> Window::gdn_slots() const {
 
 // y[t] += B_eff (A x[t]) for the (pass_, l, target) LoRA, when there is one.  x / y: FP32 rows (x_stride, y_stride floats).
 void Window::loop_lora(std::vector<mtl::Dispatch>& ds, int l, int t, const mtl::Buffer& x, uint32_t xs, const mtl::Buffer& y,
-                       size_t y_off, uint32_t ys, int ntok) {
+                       size_t y_off, uint32_t ys, int ntok, bool xh) {
     if (!lp_) return;
     const LoopA::Lora* q = lp_->find(pass_, l, t);
     if (!q) return;
     struct { uint32_t in_dim, out_dim, rank, x_stride, y_stride; } a{q->in, q->out, q->rank, xs, ys};
     mtl::Dispatch d1, d2;
-    d1.p = P(lp_->lib, "loop_lora_a", {}, "loop_lora_a");
+    d1.p = xh ? P(lp_->lib, "loop_lora_a_h", {}, "loop_lora_a_h") : P(lp_->lib, "loop_lora_a", {}, "loop_lora_a");
     d1.args = {mtl::Arg::B(x), mtl::Arg::B(lp_->W, q->a), mtl::Arg::B(lp_->tmp), mtl::Arg::V(a)};
     d1.grid[0] = q->rank; d1.grid[1] = (uint32_t) ntok; d1.tg[0] = 256;
     nb_ = false;   // after the projection that wrote y (and whatever wrote x)
@@ -365,7 +366,7 @@ void Window::loop_entry(std::vector<mtl::Dispatch>& ds, int p, int ntok) {
     push(ds, d1);
     d2.p = P(L.lib, "loop_ws_comb", {}, "loop_ws_comb");
     d2.args = {mtl::Arg::B(L.anchor), mtl::Arg::B(L.ns), mtl::Arg::B(L.rms), mtl::Arg::B(L.tmp), mtl::Arg::B(L.W, L.we_b),
-               mtl::Arg::B(L.W, L.we_gs[(size_t) p - 1]), mtl::Arg::B(L.W, L.we_gm[(size_t) p - 1]), mtl::Arg::B(R_), mtl::Arg::V(a)};
+               mtl::Arg::B(L.W, L.we_gs[(size_t) p - 1]), mtl::Arg::B(L.W, L.we_gm[(size_t) p - 1]), mtl::Arg::B(loop_R()), mtl::Arg::V(a)};
     d2.grid[0] = (uint32_t) (HC * N + 255) / 256; d2.grid[1] = (uint32_t) ntok; d2.tg[0] = 256;
     push(ds, d2);
 }
@@ -383,8 +384,8 @@ void Window::loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int nto
     d1.grid[0] = (uint32_t) L.mixer_rank; d1.grid[1] = (uint32_t) ntok; d1.tg[0] = 256;
     push(ds, d1);
     d2.p = P(L.lib, "loop_mix_comb", {}, "loop_mix_comb");
-    d2.args = {mtl::Arg::B(R_), mtl::Arg::B(L.tmp), mtl::Arg::B(L.W, m.b), mtl::Arg::B(L.W, m.g[(size_t) p - 1]),
-               mtl::Arg::B(L.W, m.dk[(size_t) p - 1]), mtl::Arg::B(R_), mtl::Arg::V(a)};
+    d2.args = {mtl::Arg::B(loop_R()), mtl::Arg::B(L.tmp), mtl::Arg::B(L.W, m.b), mtl::Arg::B(L.W, m.g[(size_t) p - 1]),
+               mtl::Arg::B(L.W, m.dk[(size_t) p - 1]), mtl::Arg::B(loop_R()), mtl::Arg::V(a)};
     d2.grid[0] = (uint32_t) (HC * N + 255) / 256; d2.grid[1] = (uint32_t) ntok; d2.tg[0] = 256;
     push(ds, d2);
 }
@@ -430,8 +431,53 @@ void Window::loop_cd(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& ref, int
     struct { uint32_t n_embd, hc, hc_dim, rank; float eps; } a{N, HC, (uint32_t) (HC * N), 0, eps_};
     mtl::Dispatch d;
     d.p = P(lp_->lib, "loop_cd", {}, "loop_cd");
-    d.args = {mtl::Arg::B(R_), mtl::Arg::B(ref), mtl::Arg::B(R_), mtl::Arg::V(a), mtl::Arg::V(g_loop_omega)};
+    d.args = {mtl::Arg::B(loop_R()), mtl::Arg::B(ref), mtl::Arg::B(loop_R()), mtl::Arg::V(a), mtl::Arg::V(g_loop_omega)};
     d.grid[0] = HC; d.grid[1] = (uint32_t) ntok; d.tg[0] = 256;
     nb_ = false;
     push(ds, d);
+}
+
+// the residual the loop's entry / mixer / LoopCD work on: the decode window's R_, or the prompt chunk's (lR_)
+const mtl::Buffer& Window::loop_R() const { return lR_ ? *lR_ : R_; }
+
+// the scratch rows (anchor, m_prev, the entry's norms, rms, LoRA tmp) for chunks of `rows` rows (the prompt chain's MT)
+void Window::loop_rows(int rows) {
+    LoopA& L = *lp_;
+    if (rows <= L.rows) return;
+    const size_t b = (size_t) rows * HC * N * 4;
+    L.anchor = cx_->alloc(b); L.mprev = cx_->alloc(b); L.ns = cx_->alloc(b); L.na = cx_->alloc(b);
+    L.rms = cx_->alloc((size_t) 4 * rows * HC); L.tmp = cx_->alloc((size_t) 4 * rows * kLoopMaxRank);
+    if (L.m0.ptr) L.m0 = cx_->alloc(b);
+    L.rows = rows;
+}
+
+// the prompt chunk's layers, looped (prompt_chunk): body(l) encodes layer l on pass_, mat(l) applies the pending write to R
+void Window::loop_prompt(std::vector<mtl::Dispatch>& ds, const std::function<void(int)>& body, const std::function<void(int)>& mat,
+                         const mtl::Buffer& R, int T) {
+    LoopA& L = *lp_;
+    loop_rows(T);
+    lR_ = &R;
+    const bool collapse = g_loop_collapse;
+    pass_ = 0;
+    for (int l = 0; l < (collapse ? L.core_start : L.core_end); ++l) {
+        body(l);
+        if (l == L.core_start - 1) { mat(l); loop_copy(ds, R, L.anchor, T); }
+    }
+    if (!collapse) mat(L.core_end - 1);
+    for (int p = collapse ? L.T - 1 : 1; p < L.T; ++p) {
+        loop_copy(ds, R, L.mprev, T);
+        pass_ = p;
+        for (int l = L.core_start; l < L.core_end; ++l) {
+            if (l == L.core_start) loop_entry(ds, p, T);
+            loop_mixer(ds, p, l - L.core_start, T);
+            r_live_ = true;
+            body(l);
+            mat(l);
+        }
+        if (p == 1 && L.m0.ptr) loop_copy(ds, L.mprev, L.m0, T);
+        if (p == L.T - 1 && g_loop_omega != 0.0f) loop_cd(ds, L.m0.ptr ? L.m0 : L.mprev, T);
+    }
+    pass_ = 0;
+    for (int l = L.core_end; l < G_NL; ++l) body(l);
+    lR_ = nullptr;
 }

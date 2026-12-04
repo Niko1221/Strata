@@ -33,6 +33,19 @@ kernel void loop_lora_a(device const float* x [[buffer(0)]], device const float*
     if (tid == 0) tmp[t * p.rank + r] = s;
 }
 
+// the same, x as half rows (the prompt chain's half activations)                grid (rank, n_tok)
+kernel void loop_lora_a_h(device const half* x [[buffer(0)]], device const float* a [[buffer(1)]], device float* tmp [[buffer(2)]],
+                          constant LoraArgs& p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sm[8];
+    const uint r = tg.x, t = tg.y;
+    device const half* xr = x + (size_t) t * p.x_stride;
+    device const float* ar = a + (size_t) r * p.in_dim;
+    float s = 0.0f;
+    for (uint k = tid; k < p.in_dim; k += LTG) s += float(xr[k]) * ar[k];
+    s = tg_sum(s, sm, tid);
+    if (tid == 0) tmp[t * p.rank + r] = s;
+}
+
 // y[t, o] += sum_r tmp[t, r] * B_eff[o, r]                    grid (ceil(out / 256), n_tok)
 kernel void loop_lora_b(device const float* tmp [[buffer(0)]], device const float* b [[buffer(1)]], device float* y [[buffer(2)]],
                         constant LoraArgs& p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
