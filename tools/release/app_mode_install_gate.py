@@ -65,7 +65,12 @@ INSTALL_TESTS = ("tools/test_setup_qwen4.py", "tools/test_setup_qwen4_mac.py", "
                  "tests/terminal/test_inkling_gguf_import.py", "tests/terminal/test_inkling_unsloth_4gb.py", "tests/terminal/test_inkling_vision_optional.py",
                  "tests/terminal/test_intel_prepare.py", "tests/terminal/test_custom_models_0223.py")
 #: a ToolError the plan may raise for what a machine cannot do (never for a setting): matched against the message
-LEGIT_PLAN_REFUSALS = (r"does not fit this Mac", r"no Intel Arc", r"Intel Arc", r"not enough free disk space")
+LEGIT_PLAN_REFUSALS = {
+    "mac-64gb": (r"does not fit this Mac",),
+    "intel-arc-16gb": (r"Intel Arc", r"Arc card"),
+}
+#: families an Intel Arc plan must succeed for (the Arc engines of this release: strata_control/intel_app.py); a plan for each of them has to exist on the Arc profile
+INTEL_ARC_FAMILIES = ("ling-3.2-air", "inkling-2-mini")
 
 #: machines: what strata_mcp's hardware probe answers (an RTX 4090 box, a small NVIDIA box, an RX 7800 XT box, a 64 GB Mac)
 PROFILES = {
@@ -73,6 +78,8 @@ PROFILES = {
     "nvidia-8gb": {"ram_gb": 32.0, "gpus": [{"index": 0, "name": "RTX 3060 Ti", "vram_gb": 8.0, "usable": True, "vendor": "nvidia", "arch": "86"}], "cpu": {"avx2": True}},
     "amd-16gb": {"ram_gb": 64.0, "gpus": [{"index": 0, "name": "RX 7800 XT", "vram_gb": 16.0, "usable": True, "vendor": "amd", "arch": "gfx1101"}], "cpu": {"avx2": True}},
     "mac-64gb": {"ram_gb": 64.0, "mac": True, "gpus": [], "cpu": {}},
+    # an Intel Arc card (the SYCL engine: Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next IQ1_M / IQ2_XS / IQ3_S sizes; where the route is not offered the plan says so in plain words, see LEGIT_PLAN_REFUSALS)
+    "intel-arc-16gb": {"ram_gb": 64.0, "gpus": [{"index": 0, "name": "Intel(R) Arc(TM) A770 Graphics", "vram_gb": 16.0, "usable": True, "vendor": "intel", "arch": "alchemist"}], "cpu": {"avx2": True}},
 }
 
 FINDINGS: list = []          # (stage, ok, message)
@@ -308,6 +315,7 @@ def stage_plans(S, root: Path) -> None:
     import strata_mcp as M
     from strata_control import qwen4_family
     refusals_seen: dict = {}
+    planned: set = set()
     failed: dict = {}
     plans = parsed = 0
     for pname, hw in PROFILES.items():
@@ -338,8 +346,9 @@ def stage_plans(S, root: Path) -> None:
                                                             call.get("low_ram"), None, None, None, call.get("drafter"), call.get("mtp"), None, call.get("tier"), call.get("ple"), call.get("effort"),
                                                             call.get("loop"))
                                 plans += 1
+                                planned.add((pname, family))
                             except M.ToolError as e:
-                                if any(re.search(p, str(e)) for p in LEGIT_PLAN_REFUSALS):
+                                if any(re.search(p, str(e)) for p in LEGIT_PLAN_REFUSALS.get(pname, ())):
                                     refusals_seen[str(e)[:70]] = refusals_seen.get(str(e)[:70], 0) + 1
                                     continue
                                 failed.setdefault((family, model, f"ToolError: {str(e)[:150]}"), []).append(f"{pname} / {label}")
@@ -351,6 +360,9 @@ def stage_plans(S, root: Path) -> None:
                             parsed += 1
                             if problem:
                                 failed.setdefault((family, model, f"setup does not take the plan's arguments: {problem}"), []).append(f"{pname} / {label}: {' '.join(argv[:14])}")
+    for family in INTEL_ARC_FAMILIES:
+        if ("intel-arc-16gb", family) not in planned:
+            line("plans", False, f"intel-arc-16gb / {family}: no size could be planned on an Intel Arc card (the app's Arc route is gone or refuses everything)")
     grouped: dict = {}
     for (family, model, text), cases in sorted(failed.items()):
         grouped.setdefault((family, text), []).append((model, cases))
