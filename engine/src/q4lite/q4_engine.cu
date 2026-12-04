@@ -3,6 +3,7 @@
 
 #include "q4_glue.hpp"
 #include "q4_mixers.hpp"
+#include "q4_hc.hpp"
 #include "q4_moe.hpp"
 #include "ling32_kernels.hpp"
 #include "strata/kernels/ngram.hpp"
@@ -211,15 +212,21 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         gpu::hc_repeat(I.xr, N, c.hc, D, I.h, st);
     };
     // hyper-connection read: h -> x (the mixed input of the sub-layer) and raw (the inject weights); optionally xr = fwht128(x)
+    static const bool no_fuse = std::getenv("STRATA_Q4_NOFUSE") != nullptr;
     auto f_hc_read = [&](const HcWeights& hw, bool want_xr, cudaStream_t st) {
-        gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, st);
-        L::fwht128(I.hn, I.rot, N, HD, st);
-        gemv_dense(hw.down, I.rot, N, I.t, c.hc_rank, st);
-        gpu::hc_down_act(I.t, N, c.hc_rank, c.hc, st);
-        L::fwht128(I.t, I.trot, N, c.hc_rank, st);
-        gemv_dense(hw.up, I.trot, N, I.u, HD, st);
-        gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, st);
-        if (hw.inject.p) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
+        if (!no_fuse && N == 1 && hw.down.qp && hw.up.qp && (!hw.inject.p || hw.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD)) {
+            gpu::hc_read_fused(I.h, hw.norm, hw.down.qp, hw.down.ep, hw.up.qp, hw.up.ep, hw.inject.p ? hw.inject.qp : nullptr, hw.inject.p ? hw.inject.ep : nullptr, c.hc, D, c.hc_rank, c.eps, I.hn,
+                               I.rot, I.t, I.raw, I.x, st);
+        } else {
+            gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, st);
+            L::fwht128(I.hn, I.rot, N, HD, st);
+            gemv_dense(hw.down, I.rot, N, I.t, c.hc_rank, st);
+            gpu::hc_down_act(I.t, N, c.hc_rank, c.hc, st);
+            L::fwht128(I.t, I.trot, N, c.hc_rank, st);
+            gemv_dense(hw.up, I.trot, N, I.u, HD, st);
+            gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, st);
+            if (hw.inject.p) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
+        }
         if (want_xr) L::fwht128(I.x, I.xr, N, D, st);
     };
     auto f_inject = [&](cudaStream_t st) { gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, st); };
