@@ -88,6 +88,24 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     if (opt.logits_rows <= 0) opt.logits_rows = opt.max_tokens;
     const Q4Cfg& c = model.cfg;
     if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;
+#if defined(STRATA_USE_HIP)
+    {   // AMD wave32 WMMA (gfx11 / gfx12): the trunk projections of prompt batches go through Ling's WMMA GEMM (exact integer weights, group-scaled hi/lo activations, tc mode 2), as the Ling engine's defaults do;
+        // other AMD targets (RDNA2) keep the dp4a / float GEMV.  STRATA_Q4_TC_MIN_N=0 turns it off, n > 0 sets the batch size from which it is used.
+        cudaDeviceProp dp{};
+        if (cudaGetDeviceProperties(&dp, opt.device) == cudaSuccess && (std::strncmp(dp.gcnArchName, "gfx11", 5) == 0 || std::strncmp(dp.gcnArchName, "gfx12", 5) == 0)) {
+            const char* e = std::getenv("STRATA_Q4_TC_MIN_N");
+            ling32::gpu::g_tc_min_n = e ? std::atoi(e) : 16;
+            ling32::gpu::g_tc_mode = 2;
+            if (std::strncmp(dp.gcnArchName, "gfx12", 5) == 0) {
+                if (ling32::gpu::g_w2_nt == 0) ling32::gpu::g_w2_nt = 4;
+                if (ling32::gpu::g_w2_etn == 0) ling32::gpu::g_w2_etn = 2;
+                if (ling32::gpu::g_w2_pack < 0) ling32::gpu::g_w2_pack = 1;
+            } else {
+                ling32::gpu::g_w2_pack = 0;
+            }
+        }
+    }
+#endif
     Impl& I = *p_;
     I.V = c.V;
     I.ple = ple;

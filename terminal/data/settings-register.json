@@ -56680,25 +56680,25 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 112,
+     "line": 130,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 112,
+     "line": 130,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 114,
+     "line": 132,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 114,
+     "line": 132,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56715,7 +56715,7 @@
    "first_commit": "7c67d64799",
    "first_date": "2026-12-04",
    "since": null,
-   "last_commit": "7c67d64799",
+   "last_commit": "252100fd2c",
    "last_date": "2026-12-04",
    "status": "rollback",
    "owner": "q4lite",
@@ -56745,11 +56745,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "252100fd2c",
+   "first_date": "2026-12-04",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "252100fd2c",
+   "last_date": "2026-12-04",
    "status": "",
    "owner": "",
    "note": "",
@@ -56764,7 +56764,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 227,
+     "line": 245,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56830,7 +56830,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 249,
+     "line": 267,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56885,6 +56885,39 @@
    "status": "research",
    "owner": "q4lite",
    "note": "strata-q4-lite: set (or --profile) prints the GPU time of each section; it syncs between sections, so the numbers are relative only.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_TC_MIN_N",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 96,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "16",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
    "retire_after": "",
    "retired_in": ""
   },
