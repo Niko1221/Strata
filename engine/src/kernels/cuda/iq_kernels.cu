@@ -1858,7 +1858,7 @@ __device__ __forceinline__ void row_dot_40_sub8(const uint8_t* row, const block_
 // 8-lane sub-warp row dot for K = nb * ipb == 20 (TD == 40, NVFP4 with n_ff == 640): 4 rows per warp (32 rows per
 // 256-thread block).  Bitwise row_dot_multi's tree: warp_sum adds lane i + 16 (terms k and k + 16; lanes 20-31 hold
 // +0) then i + 8, then 4, 2, 1 - so lane t here takes k = t (+ k = t + 16 for t < 4, else + 0) and k = t + 8 (+ 0).
-template<int TY, int NC, bool EXACT_N = false>
+template<int TY, int NC, bool EXACT_N = false, int NITEMS = 20>
 __device__ __forceinline__ void row_dot_20_sub8(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n,
                                                 int t, float (&s)[NC]) {
     using F = Fmt<TY>;
@@ -1875,12 +1875,14 @@ __device__ __forceinline__ void row_dot_20_sub8(const uint8_t* row, const block_
     float s16[NC];
 #pragma unroll
     for (int c = 0; c < NC; ++c) s16[c] = 0.0f;
-    if (t < 4) {
-        const int k = t + 16, kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W w = S::load(row, kbx, iqs);
+    if constexpr (NITEMS > 16) {
+        if (t < 4) {
+            const int k = t + 16, kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+            const typename S::W w = S::load(row, kbx, iqs);
 #pragma unroll
-        for (int c = 0; c < NC; ++c)
-            if (EXACT_N || c < n) s16[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
+            for (int c = 0; c < NC; ++c)
+                if (EXACT_N || c < n) s16[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
+        }
     }
     float s8[NC];
 #pragma unroll
@@ -2013,7 +2015,7 @@ __device__ __forceinline__ void row_dot_160_sub8(const uint8_t* row, const block
 
 // 147-verify: row_dot_80_sub16 for two rows (a gate row and its up row) at once, both rows' weight loads of a step issued
 // before either is applied; each row's sums are row_dot_80_sub16's, in its order (the same bits).
-template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false>
+template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false, int NITEMS = 80>
 __device__ __forceinline__ void row_dot2_80_sub16(const uint8_t* ra, const uint8_t* rb, const block_q8_1* x, const int (&off)[NC],
                                                   int n, int t, float (&sa)[NC], float (&sb)[NC],
                                                   const uint32_t* __restrict__ s_grid = nullptr) {
@@ -2021,7 +2023,7 @@ __device__ __forceinline__ void row_dot2_80_sub16(const uint8_t* ra, const uint8
     using S = Split<TY>;
 #pragma unroll
     for (int c = 0; c < NC; ++c) { sa[c] = 0.0f; sb[c] = 0.0f; }
-    for (int k = t; k < 80; k += 32) {
+    for (int k = t; k < NITEMS; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
         const typename S::W wa = S::template load<STAGE_GRID>(ra, kbx, iqs, s_grid);
         const typename S::W wb = S::template load<STAGE_GRID>(rb, kbx, iqs, s_grid);
@@ -6581,7 +6583,7 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
 
 // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
 // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
-template<int TD, int NT = 256, bool SKIP_HOT = false>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 down only): the same rows over 16 warps, bit-identical
+template<int TD, int NT = 256, bool SKIP_HOT = false, bool NV16_SUB8 = false>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 down only): the same rows over 16 warps, bit-identical
 __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long long* grp_ptr_,
                                                               const int32_t* grp_start_,
                                                               const int32_t* n_groups_,
@@ -6632,7 +6634,8 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     constexpr bool kDownSplit = kSplit<TD> || (TD == 7);
     constexpr bool kCanSub8 = kDownSplit && (TD != 8);
     constexpr bool kCanSub16 = kSplit<TD> && (TD != 40 && TD != 42 && TD != 20);
-    const bool use_sub8 = NT == 256 && kCanSub8 && (n_items == 40 || n_items == 20 || n_items == 24);
+    const bool use_sub8 = NT == 256 && kCanSub8 && (n_items == 40 || n_items == 20 || n_items == 24 ||
+                                     (NV16_SUB8 && TD == 40 && n_items == 16));
     const bool use_sub16 = NT == 256 && kCanSub16 && !use_sub8 && (n_items == 80 || n_items == 16 || n_items == 48);
     for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
         const int cn = min(LDS_NT, e1 - c0);
@@ -6668,11 +6671,16 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                         }
                     }
                     if constexpr (kSplit<TD> && (TD == 40 || TD == 42)) {
-                        if (n_items == 20) {
+                        if (n_items == 20 || (NV16_SUB8 && TD == 40 && n_items == 16)) {
                             int off[NTC];
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) off[j] = j * hb;
-                            row_dot_20_sub8<TD, NTC, true>(w, sh, off, NTC, slane, s);
+                            if constexpr (NV16_SUB8 && TD == 40) {
+                                if (n_items == 16) row_dot_20_sub8<TD, NTC, true, 16>(w, sh, off, NTC, slane, s);
+                                else row_dot_20_sub8<TD, NTC, true>(w, sh, off, NTC, slane, s);
+                            } else {
+                                row_dot_20_sub8<TD, NTC, true>(w, sh, off, NTC, slane, s);
+                            }
                             if (slane == 0) {
 #pragma unroll
                                 for (int j = 0; j < NTC; ++j) {
@@ -6858,7 +6866,7 @@ bool gu_nt512() {
     return per_dev[dev] == 2;
 }
 
-template<int TG, int NT = 256, bool SKIP_HOT = false>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 gate-up only): the same rows over 16 warps, bit-identical
+template<int TG, int NT = 256, bool SKIP_HOT = false, bool NV64_SUB16 = false>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 gate-up only): the same rows over 16 warps, bit-identical
 __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long long* grp_ptr_,
                                                               const int32_t* grp_start_,
                                                               const int32_t* n_groups_,
@@ -6920,7 +6928,7 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
             for (int i = tid; i < xb * 9; i += NT) sx_raw[j * xb * 9 + i] = src[i];
         }
         __syncthreads();
-        if (NT == 256 && kSplit<TG> && (nb * F::ipb == 80)) {
+        if (NT == 256 && kSplit<TG> && (nb * F::ipb == 80 || (NV64_SUB16 && TG == 40 && nb * F::ipb == 64))) {
             // 16-lane sub-warp dual-row (gate+up pair): 16 pairs/pass x 2 passes = 64 rows, 100% active lanes (0 idle
             // lanes on k=64..79), halves shared activation reads, bitwise identical addition tree to warp_sum!
             const int sub = tid >> 4;
@@ -6937,8 +6945,12 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) off[j] = j * xb;
                         float s0[NTC], s1[NTC];
-                        row_dot2_80_sub16<TG, NTC, true, kStageSplit>(w0, w1, sx, off, NTC, t16, s0, s1,
-                                                                      (const uint32_t*) sgrid);
+                        if constexpr (NV64_SUB16 && TG == 40)
+                            row_dot2_80_sub16<TG, NTC, true, kStageSplit, 64>(w0, w1, sx, off, NTC, t16, s0, s1,
+                                                                             (const uint32_t*) sgrid);
+                        else
+                            row_dot2_80_sub16<TG, NTC, true, kStageSplit>(w0, w1, sx, off, NTC, t16, s0, s1,
+                                                                          (const uint32_t*) sgrid);
                         if (t16 == 0) {
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) { res[j][i0] = s0[j]; res[j][i1] = s1[j]; }
@@ -7711,7 +7723,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 21: STRATA_GU_FUSED_PDL(21); break;
             case 23: STRATA_GU_FUSED_PDL(23); break;
             case 29: STRATA_GU_FUSED_PDL(29); break;
-            case 40: STRATA_GU_FUSED_PDL(40); break;
+            case 40: {
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+                static const bool sub16 = [] { const char* v = std::getenv("STRATA_NVFP4_GU_SUB16"); return !v || v[0] != '0'; }();
+                if (sub16 && L.n_embd == 2048 && L.n_ff == 512)
+                    launch_pdl(native_gu_fused_kernel<40, 256, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                else
+#endif
+                    STRATA_GU_FUSED_PDL(40);
+                break;
+            }
             case 42: STRATA_GU_FUSED_PDL(42); break;
             default: STRATA_GU_FUSED_PDL(22); break;
         }
@@ -7897,7 +7918,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 21: STRATA_DOWN_LDS_PDL(21); break;
             case 22: STRATA_DOWN_LDS_PDL(22); break;
             case 23: STRATA_DOWN_LDS_PDL(23); break;
-            case 40: STRATA_DOWN_LDS_PDL(40); break;
+            case 40: {
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+                static const bool sub8 = [] { const char* v = std::getenv("STRATA_NVFP4_DOWN_SUB8"); return !v || v[0] != '0'; }();
+                if (sub8 && L.n_ff == 512)
+                    launch_pdl(native_down_lds_kernel<40, 256, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                else
+#endif
+                    STRATA_DOWN_LDS_PDL(40);
+                break;
+            }
             default: STRATA_DOWN_LDS_PDL(42); break;
         }
 #undef STRATA_DOWN_LDS_PDL_512
