@@ -32,7 +32,7 @@ void check(bool ok, const char* what) {
     if (!ok) ++g_fail;
 }
 
-constexpr int kTap = 12800;   // 5 taps x 2560
+// Dynamic pack geometry (Flash-Next 2560/8 or Qwen4 2048/2)
 
 float tap_value(uint32_t lineage, int64_t pos, int i) {
     uint32_t x = (uint32_t) pos * 2654435761u ^ (uint32_t) i * 40503u ^ lineage * 97531u;
@@ -44,7 +44,8 @@ float tap_value(uint32_t lineage, int64_t pos, int i) {
 int32_t token_of(uint32_t lineage, int64_t pos) { return (int32_t) (1000 + ((uint32_t) pos * 7919u + lineage * 104729u) % 50000u); }
 
 bool feed(Dflash2Drafter& d, float* dev, uint32_t lineage, int64_t from, int64_t to, std::string& err) {
-    std::vector<float> h((size_t) 256 * kTap);
+    const int kTap = d.n_taps() * d.n_embd();
+    std::vector<float> h((size_t) 256 * (size_t) kTap);
     for (int64_t p0 = from; p0 < to; p0 += 256) {
         const int64_t n = std::min<int64_t>(256, to - p0);
         for (int64_t r = 0; r < n; ++r)
@@ -65,11 +66,11 @@ std::vector<int32_t> ids_of(uint32_t lineage, int64_t n) {
 }
 
 // bytes of slot s of layer l: K and V, 8 heads x 128 floats
-bool slot_equal(const std::vector<float>& a, const std::vector<float>& b, int slot) {
-    const size_t per = (size_t) Dflash2Drafter::kRing * 8 * 128;
-    for (int l = 0; l < 5; ++l)
+bool slot_equal(const std::vector<float>& a, const std::vector<float>& b, int slot, int n_layers, int n_kv) {
+    const size_t per = (size_t) Dflash2Drafter::kRing * (size_t) n_kv * 128;
+    for (int l = 0; l < n_layers; ++l)
         for (int kv = 0; kv < 2; ++kv)
-            for (int h = 0; h < 8; ++h) {
+            for (int h = 0; h < n_kv; ++h) {
                 const size_t off = ((size_t) l * 2 + (size_t) kv) * per + ((size_t) h * Dflash2Drafter::kRing + (size_t) slot) * 128;
                 if (std::memcmp(&a[off], &b[off], 128 * 4) != 0) return false;
             }
@@ -87,7 +88,7 @@ int count_bad(Dflash2Drafter& d, const std::vector<float>& ref, int64_t lo, int6
     for (int64_t p = lo; p < hi; ++p) {
         const int slot = (int) (p % Dflash2Drafter::kRing);
         if ((tags[(size_t) slot] & 0xFFFFFFFFll) != p || tags[(size_t) slot] < 0) { ++*wrong_tag; ++bad; continue; }
-        if (!slot_equal(now, ref, slot)) ++bad;
+        if (!slot_equal(now, ref, slot, d.n_layers(), d.n_kv_heads())) ++bad;
     }
     return bad;
 }
@@ -101,7 +102,7 @@ int main(int argc, char** argv) {
     std::string err;
     const int64_t P = 4227, N = 4232;   // the resumed prefix and the prompt (the agent prompt's numbers)
     float* dev = nullptr;
-    cudaMalloc((void**) &dev, (size_t) 256 * kTap * 4);
+    cudaMalloc((void**) &dev, (size_t) 256 * 16384 * 4);
     std::printf("dflash2_ring_test%s\n", log_off_run ? " (STRATA_DF2_RING_LOG=0)" : "");
 
     auto fresh = [&](Dflash2Drafter& d) -> bool {
