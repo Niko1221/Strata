@@ -39,6 +39,9 @@ class CapabilityTable(unittest.TestCase):
         self.assertNotIn("mac", pk)
         self.assertNotIn("intel_linux", pk)
         self.assertIn("nvidia_win", pk)
+        self.assertEqual(fam["cells"]["intel_linux"]["supported"], "source-only")
+        self.assertIn("A source build is available for Intel Arc on Linux.", ct.summary(self.cap, fam))
+        self.assertIn("B580 12 GB (Tested)", ct.cell_text(self.cap, fam, "intel_linux"))
 
     def test_the_version_line_names_carried_packages(self):
         rel = {"product_version": "0.2.14", "control_version": "0.1.60", "engine_version": "0.1.60",
