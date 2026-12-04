@@ -1217,12 +1217,21 @@ class Strata:
                 "low_ram": "--resident-experts" in a or "--mmap-experts" in a,
                 "start_script": script.name if script.exists() else None,
                 "ready": not missing and bool(cfg), "missing_files": missing[:3], "parts_missing": len(gaps),
+                "settings_epoch": self.settings_epoch(cfg),      # planned by an older Strata? `refresh`: preparing again re-plans it without touching what the person set
                 "disk_gb": own_usage["gb"], "disk_bytes": own_usage["bytes"],
                 "shared_bytes": own_usage["shared_bytes"],
                 # what Delete would remove (files in Strata's own folders that no other model uses); the person's own GGUF folders stay
                 "removable_gb": plan["gb"], "kept_files": len(plan["keep"]),
                 "last_used": time.strftime("%Y-%m-%d %H:%M", time.localtime(path.stat().st_mtime)),
                 **self.custom_fields(cfg)}
+
+    @staticmethod
+    def settings_epoch(cfg: dict) -> dict:
+        try:
+            from strata_control import state_epoch
+            return state_epoch.status(cfg)
+        except Exception:                               # noqa: BLE001 - an older strata_control without the module: nothing to say
+            return {"stale": False, "refresh": False, "why": None}
 
     @staticmethod
     def custom_fields(cfg: dict) -> dict:
