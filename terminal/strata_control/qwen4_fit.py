@@ -44,8 +44,9 @@ COMPACT_COMFORT_GIB = 11.5
 
 # ---- memory terms (ESTIMATE; engine lanes refine) ----
 DEFAULT_CONTEXT = 131072
-CONTEXTS = [8192, 32768, 65536, 131072, 262144]
-MAX_CONTEXT = 262144
+#: The model is natively 1,048,576 tokens (Q4-1M proved it on UD-Q4_K_XL: needles at 256K, 512K and 1M, no crash, no cap): NO YaRN and no rope flags are ever added.  The default stays 128K.
+CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
+MAX_CONTEXT = 1048576
 #: K/V of the 10 full-attention layers: 2 KV heads x head_dim 256 x (K + V) x 2 bytes, a token; the 30 GDN layers keep a fixed state (about 63 MB a sequence)
 #: the K/V cache bytes per token by format (Q4-KV's real numbers, 10 quasi-sparse-attention layers x 2 KV heads x 256; NOT the 13-layer tables of setup.py / vram_fit.py): fp16 20,480, int8 and fp8 10,560,
 #: k8v4 8,160, q4_0 5,760 (at 32K: 0.67 / 0.35 / 0.27 / 0.19 GB).  ONE table; the 30 GDN layers keep a fixed state (GDN_STATE_BYTES) whatever the format.
@@ -57,6 +58,7 @@ def kv_bytes_per_token(kv: str | None = None) -> int:
     """The K/V bytes per token of a format; an unknown or missing word counts as fp16."""
     return KV_BYTES_PER_TOKEN.get(str(kv or DEFAULT_KV).lower(), KV_BYTES_PER_TOKEN[DEFAULT_KV])
 GDN_STATE_BYTES = 30 * 32 * 128 * 128 * 4
+INDEXER_BYTES_PER_TOKEN = 1280      # the sparse-attention indexer's cache: 1.25 GiB at 1M tokens (Q4-1M), whatever the K/V format; warn-only like every fit number
 WORK_GIB = 1.5                    # CUDA / HIP / Metal context, activations and the engine's buffers beside the weights
 VISION_GPU_GIB = 1.2              # the picture encoder's weights (0.83 GB) and its activations while it runs
 OS_RESERVE_GIB = 6.0              # the system's RAM on a discrete-card PC
@@ -80,7 +82,7 @@ def gib(nbytes: float) -> float:
 def kv_gib(ctx: int | None = None, parallel: int = 1, kv: str | None = None) -> float:
     """The K/V and state memory of `ctx` tokens (GiB); `parallel` sequences keep their own."""
     c = int(ctx or DEFAULT_CONTEXT)
-    return (c * kv_bytes_per_token(kv) + GDN_STATE_BYTES) * max(1, int(parallel)) / GIB
+    return (c * (kv_bytes_per_token(kv) + INDEXER_BYTES_PER_TOKEN) + GDN_STATE_BYTES) * max(1, int(parallel)) / GIB
 
 
 def weights_gib(build: str, vision: bool = False, mtp: bool = False, loop: bool = False) -> float:
