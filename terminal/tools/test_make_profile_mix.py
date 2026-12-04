@@ -48,6 +48,16 @@ class MixProfile(unittest.TestCase):
             run([f"{a}:3", f"{b}:1", "--out", str(out), "--n-expert", str(NE)])
             self.assertEqual(MP.read_profile(out, NE)[:2], [(1, 0), (1, 2)])
 
+    def test_custom_n_layer(self):
+        with tempfile.TemporaryDirectory() as d:
+            t, out = Path(d, "t"), Path(d, "p.bin")
+            write_trace(t, [(39, [2]), (40, [1])])
+            run([str(t), "--out", str(out), "--n-layer", "40", "--n-expert", str(NE)])
+            ranked = MP.read_profile(out, NE, n_layer=40)
+            self.assertEqual(ranked[0], (39, 2))
+            self.assertEqual(len(ranked), 40 * NE)
+            self.assertEqual(len(set(ranked)), 40 * NE)
+
 
 if __name__ == "__main__":
     unittest.main()

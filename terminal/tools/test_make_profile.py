@@ -99,6 +99,32 @@ class Main(unittest.TestCase):
             self.run_main([str(trace), "--base", str(base), "--n-expert", str(NE), "--out", str(out)])
             self.assertEqual(MP.read_profile(str(out), NE), full_base())
 
+    def test_custom_n_layer_q4_lite_shape_and_trace_filter(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "q4_lite.bin"
+            trace = Path(d) / "t.bin"
+            # Layer 40 is outside a 40-layer trunk (0..39) and must be ignored.
+            write_trace(str(trace), [(39, [7]), (40, [1]), (5, [2, 2])])
+            self.run_main([str(trace), "--no-base", "--n-layer", "40", "--n-expert", "256", "--out", str(out)])
+            nl_hdr, ne_hdr, slots, n = struct.unpack_from("<4I", out.read_bytes(), 8)
+            self.assertEqual((nl_hdr, ne_hdr, slots, n), (40, 256, 10240, 10240))
+            ranked = MP.read_profile(str(out), n_expert=256, n_layer=40)
+            self.assertEqual(ranked[:2], [(5, 2), (39, 7)])
+            self.assertNotIn((40, 1), ranked)
+            self.assertEqual(len(ranked), 40 * 256)
+            self.assertEqual(len(set(ranked)), 40 * 256)
+
+    def test_monkey_patched_N_LAYER_still_works_when_omitted(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "patched.bin"
+            old = MP.N_LAYER
+            MP.N_LAYER = 12
+            try:
+                MP.write_profile(str(out), [(0, 0), (11, 3)], n_expert=4)
+                self.assertEqual(MP.read_profile(str(out), n_expert=4), [(0, 0), (11, 3)])
+            finally:
+                MP.N_LAYER = old
+
 
 if __name__ == "__main__":
     unittest.main()
