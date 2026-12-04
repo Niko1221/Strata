@@ -11443,15 +11443,15 @@ def qwen4_gguf_mtp_rt(folder: Path) -> Path | None:
     work = folder / qwen4_family.GGUF_MTP_WORKDIR
     packed = work / qwen4_family.GGUF_MTP_PACKED
     repo = f"https://huggingface.co/{qwen4_family.MTP_REPO}/resolve/{qwen4_family.HF_REVISION}/"        # the public Qwen repo at the PINNED revision (the one place that names the host)
-    steps = (("fetching the draft layer's tensors", [sys.executable, "-I", "-B", str(fetch), "fetch", "--out", str(work), "--repo", repo]),
-             ("packing the draft layer", [sys.executable, "-I", "-B", str(pack), "--src", str(work), "--experts", "q8_0", "--out", str(packed)]),
-             ("making the draft layer's runtime", [sys.executable, "-I", "-B", str(make), "--gguf", str(packed), "--out", str(rt)]))
+    steps = (("fetching the draft layer's tensors", [sys.executable, str(fetch), "fetch", "--out", str(work), "--repo", repo]),
+             ("packing the draft layer", [sys.executable, str(pack), "--src", str(work), "--experts", "q8_0", "--out", str(packed)]),
+             ("making the draft layer's runtime", [sys.executable, str(make), "--gguf", str(packed), "--out", str(rt)]))
     try:
         work.mkdir(parents=True, exist_ok=True)
         for what, cmd in steps:
             say(f"  {what} ...")
             run(cmd)
-    except (SystemExit, subprocess.SubprocessError, OSError) as e:
+    except (SystemExit, subprocess.SubprocessError, OSError, acquisition.AcquisitionRefused) as e:      # the optional drafter never stops an install (the app only runs its bundled tools: a refusal is MTP off too)
         warn(f"the draft layer could not be prepared ({e}): MTP is off for this build")
         return None
     if not (rt / "dense.bin").is_file():
