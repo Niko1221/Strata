@@ -357,8 +357,8 @@ def install_locked(py: Path, lock: Path, root: Path, wheelhouse: Path | None = N
     source = ["--no-index", "--find-links", str(wheelhouse)] if wheelhouse else []
     # Select the reviewed repository wheel explicitly: PyPI may have another
     # build of the same version. --find-links alone does not prefer local bytes.
-    vendor = PKG / "vendor/hakua-memory/hakua_memory-0.3.5-py3-none-any.whl"
-    resolved = re.sub(r"^hakua-memory==0[.]3[.]5(?=\s)",
+    vendor = PKG / "vendor/hakua-memory/hakua_memory-0.4.0-py3-none-any.whl"
+    resolved = re.sub(r"^hakua-memory==0[.]4[.]0(?=\s)",
                       lambda _match: f"hakua-memory @ {vendor.resolve().as_uri()}",
                       lock.read_text(encoding="utf-8"), flags=re.M)
     with tempfile.TemporaryDirectory(prefix="strata-runtime-lock-") as work:

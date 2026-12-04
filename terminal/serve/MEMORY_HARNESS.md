@@ -1,6 +1,6 @@
 # Hakua local memory
 
-The Hakua Windows fork bundles the reviewed Hakua-memory 0.3.5 base wheel. Loading a native Strata model prepares one local memory profile. A request reads or saves memory only when the person explicitly consents to that action. This is a single-user desktop feature.
+The Hakua Windows fork bundles the pinned Hakua Memory 0.4.0 base wheel. Loading a supported model uses the existing local memory profile. A request reads notes or saves a summary only with separate consent for each action. This is a single-user desktop feature.
 
 Real native-engine verification on 2026-10-30 saved a fictional preference, stopped the server and engine, started a fresh process and recalled that preference. Read-only consent left the memory records unchanged, and both servers exited normally. This verifies that scenario; multiuser isolation, general summary quality and the final installer still require their own checks. See [the release qualification record](../../docs/HAKUA_RELEASE.md).
 

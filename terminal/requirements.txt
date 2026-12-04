@@ -16,8 +16,8 @@ pillow==13.0.0; python_version >= "3.11"
 pillow==12.3.0; python_version < "3.11"
 psutil==7.2.2
 # Hakua consented memory / Hermes stack (Ebbinghaus writer). Base pin only here;
-# RAG/Obsidian extras are optional for operator envs: pip install "hakua-memory[obsidian,rag]==0.3.5"
-hakua-memory==0.3.5
+# RAG/Obsidian extras are optional for operator envs: pip install "hakua-memory[obsidian,rag]==0.4.0"
+hakua-memory==0.4.0
 
 # their dependencies
 markupsafe==3.0.3

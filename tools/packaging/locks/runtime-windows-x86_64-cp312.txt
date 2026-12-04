@@ -52,5 +52,5 @@ urllib3==2.8.0 \
     --hash=sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3
 
 # Vendored universal Hakua base wheel; PyYAML is locked above.
-hakua-memory==0.3.5 \
-    --hash=sha256:ff583d7f867cac1d9bca8e11b43cbd82705f7f6b06852722eae3f4e2f7de0cfa
+hakua-memory==0.4.0 \
+    --hash=sha256:1346910301f5a309f3ad6fb9075ab860da808eeea471b0a447f769399e3d1b9e

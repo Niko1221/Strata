@@ -194,7 +194,7 @@ class Harness:
             return []
         try:
             with closing(_read_db(path)) as conn:
-                # Audited against hakua-memory 2908c6b9. Fail closed on older or
+                # Audited against hakua-memory 0.4.0 (386f35df). Fail closed on older or
                 # changed schemas; inaccessible, superseded or archived records
                 # must never appear. Bound both SQL work and returned content.
                 rows = conn.execute(

@@ -445,7 +445,7 @@ class Requirements(unittest.TestCase):
         # Existing packages stay as they are; missing fork memory and OS trust
         # support must be added to this legacy installation.
         self.assertEqual(self.pip(legacy, lines, installed=deps)[0],
-                         ['hakua-memory==0.3.5', 'truststore==0.10.5; python_version >= "3.10"'])
+                         ['hakua-memory==0.4.0', 'truststore==0.10.5; python_version >= "3.10"'])
         deps.update({"truststore", "hakua-memory"})
         self.assertEqual(self.pip(legacy, lines, installed=deps)[0], [])
         missing = [p for p in legacy if p != "psutil"]                         # an older list without psutil
