@@ -3616,18 +3616,21 @@ __global__ void __launch_bounds__(THREADS) persist_kernel(PArgs f) {
         A v[T];
 #pragma unroll
         for (int k = 0; k < T; ++k) v[k] = 0;
-        if constexpr (Q8) {   // the thread's 160 int8 codes = five 32-value groups, one fp16 scale each
-            const uint4* q4 = reinterpret_cast<const uint4*>(f.qu + (size_t) ui * LR + uh * 160);
-            uint4 w[10];
+        if constexpr (Q8) {   // the thread's HH int8 codes (half the hc_lr row) = QG 32-value groups, one fp16 scale each
+            // Flash-Next (hc_lr 320): 160 codes, ten uint4 loads, five groups, as before; other hc_lr (q4_lite 256: 128, 8, 4)
+            constexpr int HH = LR / 2, Q4N = HH / 16, QG = HH / 32;
+            static_assert(HH % 32 == 0, "persistent hc read (int8): half the hc_lr row must be whole 32-value groups");
+            const uint4* q4 = reinterpret_cast<const uint4*>(f.qu + (size_t) ui * LR + uh * HH);
+            uint4 w[Q4N];
 #pragma unroll
-            for (int q = 0; q < 10; ++q) w[q] = __ldg(q4 + q);
-            const uint16_t* sh = f.suh + (size_t) ui * (LR / 32) + uh * 5;
+            for (int q = 0; q < Q4N; ++q) w[q] = __ldg(q4 + q);
+            const uint16_t* sh = f.suh + (size_t) ui * (LR / 32) + uh * QG;
 #pragma unroll
-            for (int gq = 0; gq < 5; ++gq) {
+            for (int gq = 0; gq < QG; ++gq) {
                 const float sc = h2f_bits(__ldg(sh + gq));
 #pragma unroll
                 for (int k = 0; k < T; ++k) {
-                    const float* lk = &lo[k][uh * 160] + gq * 32;
+                    const float* lk = &lo[k][uh * HH] + gq * 32;
                     const float s = (dot8q(w[2 * gq].x, w[2 * gq].y, lk) + dot8q(w[2 * gq].z, w[2 * gq].w, lk + 8)) +
                                     (dot8q(w[2 * gq + 1].x, w[2 * gq + 1].y, lk + 16) + dot8q(w[2 * gq + 1].z, w[2 * gq + 1].w, lk + 24));
                     v[k] = fmaf(s, sc, v[k]);
