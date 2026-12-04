@@ -80,10 +80,16 @@ constexpr bool all_sound() {
     return true;
 }
 }  // namespace split_check
+#if FNX_Q4_35B
+static_assert(split_check::all_sound(), "the split rule breaks for a supported count");
+static_assert(ncard_ok(2) && !ncard_ok(3) && ncard_ok(4) && !ncard_ok(5) && !ncard_ok(6) && !ncard_ok(7) && ncard_ok(8) && !ncard_ok(9),
+              "Qwen4-35B-A3B supported card counts are 2, 4 and 8");
+#else
 static_assert(split_check::matches(split_check::K3, split_check::V3, split_check::F3), "the split rule moves three cards' split");
 static_assert(split_check::matches(split_check::K2, split_check::V2, split_check::F2), "the split rule moves two cards' split");
 static_assert(split_check::all_sound(), "the split rule breaks for a supported count");
 static_assert(ncard_ok(2) && ncard_ok(3) && ncard_ok(4) && ncard_ok(6) && ncard_ok(8) && !ncard_ok(5) && !ncard_ok(7) && !ncard_ok(9),
               "the supported counts are 2, 3, 4, 6 and 8 (the Makefile's list)");
+#endif
 
 }  // namespace fnx

@@ -1231,7 +1231,7 @@ def mtp_ready(args: list[Any]) -> bool | None:
     if "--mtp" not in items:
         return None
     value = _flag_value(args, "--mtp")
-    if value is None or value.isdigit():
+    if value is None or value.isdigit() or value == "nextn":
         return None
     folder = _sycl_host_path(value)
     try:

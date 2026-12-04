@@ -855,6 +855,14 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
                 const uint8_t* src = pt.data + r * prb;
                 for (int b = 0; b < PLE_DIM / 32; ++b) {
                     float* dst = &ple[(size_t) t * N + h * PLE_DIM + b * 32];
+                    if (pt.type == T_BF16) {
+                        const uint16_t* bp = reinterpret_cast<const uint16_t*>(src) + b * 32;
+                        for (int j = 0; j < 32; ++j) {
+                            const uint32_t u = (uint32_t) bp[j] << 16;
+                            std::memcpy(&dst[j], &u, 4);
+                        }
+                        continue;
+                    }
                     uint16_t dh;
                     if (pt.type == T_Q8_0) {
                         std::memcpy(&dh, src + b * 34, 2);
