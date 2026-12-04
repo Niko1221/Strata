@@ -1,0 +1,33 @@
+{
+  "strata_cfg": "terminal/strata-inkling-2-mini-gsq-rco-iq3_s.json",
+  "gguf": "/home/x/Strata-data/models/inkling-2-mini/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf",
+  "python": "terminal/.venv/bin/python",
+  "llama_server": {
+    "cpu": "nix run .#llama-cpu --",
+    "vulkan": "nix run .#llama-vulkan --"
+  },
+  "llama_base_args": ["-np", "1", "--no-webui", "--jinja", "-fa", "auto", "--special"],
+  "llama_args": {
+    "cpu": ["-ngl", "0"],
+    "vulkan": []
+  },
+  "context": 32768,
+  "threads": 12,
+  "api_key": "",
+  "notes": [
+    "The paths are relative to the repository; the harness reads them from there.",
+    "The model file is not named here: the harness takes the file the Strata run config reads (--native) and gives that same file to every arm. A \"gguf\" key here would be a second name for the same file; when it names another one, the run is refused.",
+    "The two llama.cpp servers are the pinned builds of the flake: 'nix run .#llama-cpu --' and 'nix run .#llama-vulkan --'.",
+    "The Vulkan arm takes no -ngl: llama.cpp's --fit (on by default) then puts as many layers on the card as fit and keeps the context at 32768. On this card it fit none: a separate load with llama.cpp's verbose output (run/llama-vulkan-fit.log) says 0 of 49 layers offloaded, the model mapped into system memory (10,884.55 MiB), the KV caches on the CPU (1,024.00 MiB for the 32,768 cells and 240.00 MiB for the 1,536 short-window cells), and the card holding the compute buffers (5,780.50 MiB reserved). Lower llama.cpp's margin with --fit-target 256 if the card should hold more; that is a different run, not a correction of this one.",
+    "The CPU arm takes -ngl 0: every layer on the CPU.",
+    "The KV cache is each engine's own choice: Strata's Inkling engine keeps its default FP16 KV cache for this file (its own log: post-load free=2060 MiB, so it did not have to switch to FP8_E4M3 as it did for the SQ-10 pack on the same card), llama.cpp's default is f16 too. The two engines still keep different amounts of state, and in different places: Strata's engine keeps a 1,536-position short-window ring plus the global pages on the card, llama.cpp keeps its caches in system memory (32,768 cells for 8 layers, 1,536 cells for the 40 short-window layers). The report says so.",
+    "Threads: 12 (the Ryzen 5 3600's threads). Strata's engine uses all the machine's threads by itself; llama.cpp is told 12 with -t.",
+    "--special makes llama.cpp render the model's control tokens in the answer, so the end of the turn (<|end_message|>) can stop the generation. Without it the arm would run to the token cap and the answer would carry on past the turn.",
+    "The Strata arm reads the run config the setup wrote: the setup exactly as it is. On this card the setup's own measured drafting probe (two short runs, 128 tokens, the launcher does it at the first start) found no gain from DFlash 2 (0.99x: 6.95 and 6.87 tok/s plain, 6.79 and 6.90 tok/s drafted), so the setup's answer is drafting off. The reason is the card: the engine's own log says \"DFlash 2: needs a wave32 GPU (RDNA): no drafter\", and the RX 570 is wave64 (the HIP probe reads warpSize=64). There is no drafter row in this comparison: the drafter cannot run on this card at all."
+  ],
+  "arms": [
+    {"name": "strata", "kind": "strata"},
+    {"name": "llama-cpu", "kind": "llama", "variant": "cpu"},
+    {"name": "llama-vulkan", "kind": "llama", "variant": "vulkan"}
+  ]
+}

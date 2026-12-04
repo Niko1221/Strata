@@ -570,7 +570,7 @@ On Windows, setup's ready-made engine runs an RX 6800 beside a 780M iGPU (HIP nu
 
 ## gfx803 (RX 570 / 580 / 590): built from source by setup
 
-Polaris (gfx803) is wave32 and has no WMMA, no dot4 and no DPP cross-lane instructions, so the engine uses its
+Polaris (gfx803) has no WMMA, no dot4 and no DPP cross-lane instructions, so the engine uses its
 portable paths there (wave shuffles and llama.cpp's byte-select sequence). AMD dropped the card's libraries in
 ROCm 6.0 and its current TheRock wheels (ROCm 7) hold no code for it, so there is no ready-made engine for it.
 **Setup compiles one from source** against ROCm 5.7, the last ROCm with gfx803 kernels:
@@ -599,6 +599,17 @@ report how it runs on your card.
 The Inkling-2-Mini engine (`strata-inkling`, a program of its own) is compiled for that card the same way: the update
 feed has no `strata-inkling` for gfx803, so setup compiles it from source against the same ROCm 5.7 and puts it in
 `terminal/engine-inkling2/`. The Hy4-Flash engine (`strata-hy4`) is compiled the same way.
+
+**No drafter on this card.** Polaris runs a 64-lane wave (the HIP runtime reads `warpSize=64` on an RX 570), and the
+DFlash 2 drafter's HIP kernels need a wave32 GPU (RDNA2 and later). The engine says so at the start and runs without
+one:
+
+```
+[ink-hip] DFlash 2: needs a wave32 GPU (RDNA): no drafter
+```
+
+Setup's measured drafting probe on such a card therefore finds no gain (both runs are the same run) and leaves
+drafting off. Measured on an RX 570: 6.95 and 6.87 tok/s plain, 6.79 and 6.90 tok/s drafted, 0.99x.
 
 ## gfx906 (Instinct MI50 / MI60, Radeon VII): wave64, built from source
 
