@@ -42,4 +42,11 @@ void native_ple_postops_batch(float* key, float* hidden, const float* value, flo
 void native_ple_postops_batch_snap(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
                                    float* query_norm, float* gated, float* gate, int T, float* snap, void* stream);
 
+/// Batch rows by history pointer; repeated pointers advance serially in row order. Distinct histories must not
+/// overlap. `histories` is a host array of T device-accessible pointers (T <= kWindowMaxT), copied into launch arguments;
+/// `snap` may be null when no snapshots are needed.
+void native_ple_postops_slot_batch(float* key, float* hidden, const float* value, float* const* histories,
+                                   const PleWeights& w, float* query_norm, float* gated, float* gate, int T,
+                                   float* snap, void* stream);
+
 } // namespace strata::kernels

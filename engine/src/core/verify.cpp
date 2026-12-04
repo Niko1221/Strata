@@ -1772,7 +1772,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const char* e = std::getenv("STRATA_DF_PLE");
                 return e != nullptr && std::atoi(e) != 0;
             }();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            const bool ple_post = ple_batch_kv && ple_post_env;
+#else
             const bool ple_post = ple_batch_kv && ple_post_env && !batch_rec_;
+#endif
             // #783 PR-g (stuchapin909): the window's residual writes in one launch (STRATA_NO_MULTI_GR=1: per token)
             const bool multi_write = !ple_post && dec_batch && !g_no_multi_gr && n > 1;
             if (multi_write) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
@@ -1786,8 +1790,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                              N, HC, cs);
                     else
                         for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
-                    native_ple_postops_batch_snap(xn_ + (size_t) tb * HC * N, Rt(tb), z_ + (size_t) tb * N, ss.ple.hist,
-                                                  ss.ple.w, qn, gated, pgate, n, hist_snap_ + (size_t) tb * HS, cs);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (batch_rec_) {
+                        float* histories[kVerifyMaxT];
+                        for (int t = tb; t < te; ++t) histories[t - tb] = slot_ss(t).ple_hist;
+                        native_ple_postops_slot_batch(xn_ + (size_t) tb * HC * N, Rt(tb), z_ + (size_t) tb * N,
+                                                      histories, ss.ple.w, qn, gated, pgate, n,
+                                                      keep_rows ? nullptr : hist_snap_ + (size_t) tb * HS, cs);
+                    } else
+#endif
+                        native_ple_postops_batch_snap(xn_ + (size_t) tb * HC * N, Rt(tb), z_ + (size_t) tb * N, ss.ple.hist,
+                                                      ss.ple.w, qn, gated, pgate, n, hist_snap_ + (size_t) tb * HS, cs);
                 } catch (const std::exception& e) {
                     err = std::string("verify PLE (window): ") + e.what();
                     return false;
