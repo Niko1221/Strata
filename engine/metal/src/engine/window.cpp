@@ -368,6 +368,7 @@ private:
     void gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const Act& x, const mtl::Buffer& y, size_t y_stride,
               int ntok, size_t y_off = 0, const mtl::Buffer* wb = nullptr);
     void xprep(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, const Act& out, int n);
+    void act_rot(std::vector<mtl::Dispatch>& ds, const Act& a, int n, int ntok);
     void gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, bool apply, const Act& out, bool final_, int ntok);
     void layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0);
     void ple_cpu(int T);
@@ -491,6 +492,7 @@ private:
     // Qwen4-35B-A3B .strata (GGUF key qwen4exp.strata_experts): the dense half is in the GGUF (tools: strata_to_gguf.py), the routed experts are read
     // from the owner's file by q4m_moe.metal (per-expert S_K codes 1..8, FWHT-128 convention); sx_on_ replaces the window's expert dispatches
     bool sx_on_ = false;
+    bool rot_ = false;   // qwen4exp.dense_rot: the dense weights are in the .strata's rotated domain (W H128 on K); every prepared activation they read is FWHT-128 rotated (q4m_act_rot)
     int lsx_ = -1;
     int lmm_ = -1;   // q4m_mm.metal (the prompt chunk's .strata expert GEMMs), compiled with sk_codes.metal and q4m_moe.metal
     mtl::Buffer sx4_, sxd_, sxr_, sgu_, sxp_xr_, sxp_gu_, sxp_act_, sxp_ye_, sxp_g_, sxg_;   // sxp_*: the prompt chunk's scratch
@@ -848,6 +850,10 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     if (const auto it = f_.meta_str.find("qwen4exp.strata_experts"); it != f_.meta_str.end()) {
         sx_on_ = true;
         if (!sx_open(it->second, G_NL, sx4_, sxd_, sx_map_, sx_len_, err)) return false;
+        if (const auto dr = f_.meta_str.find("qwen4exp.dense_rot"); dr != f_.meta_str.end() && dr->second == "1") {
+            if (loop_adapter_wanted()) { err = "metal window: this GGUF keeps the dense weights in the .strata's rotated domain (qwen4exp.dense_rot); the Loop adapter reads the raw activations: convert with Q4S_ROT=0 for the Loop"; return false; }
+            rot_ = true;
+        }
     }
     stream_ = ExpertStream::wanted(f_, *cx_);
     g_f16_auto = f16_auto_for(f_.path, stream_);   // STRATA_METAL_F16 unset: a resident IQ3_S / Q2_0 pack takes the fp16 decode windows
@@ -1207,6 +1213,19 @@ void Window::xprep(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, const A
     push(ds, d);
 }
 
+// the prepared activation of a dense GEMM group in the rotated domain (rot_): its raw plane FWHT-128 rotated in place, the other planes re-derived
+void Window::act_rot(std::vector<mtl::Dispatch>& ds, const Act& a, int n, int ntok) {
+    if (!rot_) return;
+    mtl::Dispatch d;
+    d.p = P(lsx_, "q4m_act_rot", {}, "q4m_act_rot");
+    const uint32_t nn = n, nt = MAXT;
+    d.args = {mtl::Arg::B(a.b), mtl::Arg::V(nn), mtl::Arg::V(nt)};
+    d.grid[0] = (n / 128 + 3) / 4;
+    d.grid[1] = ntok;
+    d.tg[0] = 128;
+    push(ds, d);
+}
+
 // the hyper-connection read (gr.metal, 3 dispatches): the previous sublayer's write folded in when `apply`
 void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, bool apply, const Act& out, bool final_,
                      int ntok) {
@@ -1290,6 +1309,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
     const std::string b = "blk." + std::to_string(l) + ".";
     // ---- the mixer: layer 1's read after the PLE is not applied again (its pending write was applied before it)
     gr_read(ds, b + "hc_attn", l > 0 && !(l == 1 && ple_on_) && !r_live_, XA_, false, ntok);
+    act_rot(ds, XA_, N, ntok);
     r_live_ = false;
     if (l % G_QI != G_QI - 1) {
         const int gi = loop_gi(l);
@@ -1327,6 +1347,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             d.tg[0] = 512;
             push(ds, d);
             if (!fuse_) xprep(ds, yg_, XY_, G_ZV);
+            act_rot(ds, XY_, G_ZV, ntok);
             gemv(ds, T(b + "ssm_out.weight"), XY_, bo_, N, ntok);
         } else {
         d.args = {mtl::Arg::B(gst_[(size_t) gi]), mtl::Arg::B(ghist_[hp][(size_t) gi]), mtl::Arg::B(qkvL_, o_qkv),
@@ -1340,6 +1361,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         push(ds, d);
         (void) self_commit;   // the history ping-pong turns after the window (run) or at commit
         if (!fuse_) xprep(ds, yg_, XY_, G_ZV);
+        act_rot(ds, XY_, G_ZV, ntok);
         gemv(ds, T(b + "ssm_out.weight"), XY_, bo_, N, ntok);
         loop_lora(ds, l, kGdnOut, XY_.b, G_ZV, bo_, 0, N, ntok);
         loop_lora(ds, l, kAttn, XA_.b, N, bo_, 0, N, ntok);   // (strata_dual_coda_loop_v1: the block input to the block output)
@@ -1431,12 +1453,14 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         m.tg[0] = 256;
         push(ds, m);
         if (rec_) rec_->push_back({(int) ds.size() - 1, 1});
+        act_rot(ds, XQ_, G_QOUT, ntok);
         gemv(ds, T(b + "attn_output.weight"), XQ_, bo_, N, ntok);
         loop_lora(ds, l, kQsaO, XQ_.b, G_QOUT, bo_, 0, N, ntok);
         loop_lora(ds, l, kAttn, XA_.b, N, bo_, 0, N, ntok);
     }
     // ---- the MoE
     gr_read(ds, b + "hc_ffn", true, XF_, false, ntok);
+    act_rot(ds, XF_, N, ntok);
     const gguf::Tensor& trt = T(b + "ffn_gate_inp.weight");
     gemv(ds, trt, XF_, logits_, 512, ntok);
     nb_ = true;
@@ -1475,11 +1499,20 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         {
             GlueArgs ga{NFF, MAXT, N, TOPK};
             mtl::Dispatch d;
-            d.p = P(lib_, "swiglu_prep", x16c(), x16k("swiglu_prep"));
-            d.args = {mtl::Arg::B(gsh_), mtl::Arg::B(ush_), mtl::Arg::B(XH_.b), mtl::Arg::V(ga)};
-            d.grid[0] = NFF / 16;
-            d.grid[1] = ntok;
-            d.tg[0] = 16;
+            if (rot_) {   // swiglu_prep and the rotation in one dispatch (q4m_moe.metal)
+                const uint32_t nn = NFF, nt = MAXT;
+                d.p = P(lsx_, "q4m_swiglu_rot", {}, "q4m_swiglu_rot");
+                d.args = {mtl::Arg::B(gsh_), mtl::Arg::B(ush_), mtl::Arg::B(XH_.b), mtl::Arg::V(nn), mtl::Arg::V(nt)};
+                d.grid[0] = (NFF / 128 + 3) / 4;
+                d.grid[1] = ntok;
+                d.tg[0] = 128;
+            } else {
+                d.p = P(lib_, "swiglu_prep", x16c(), x16k("swiglu_prep"));
+                d.args = {mtl::Arg::B(gsh_), mtl::Arg::B(ush_), mtl::Arg::B(XH_.b), mtl::Arg::V(ga)};
+                d.grid[0] = NFF / 16;
+                d.grid[1] = ntok;
+                d.tg[0] = 16;
+            }
             push(ds, d);
         }
         gemv(ds, T(b + "ffn_down_shexp.weight"), XH_, ysh_, N, ntok);
@@ -1492,7 +1525,8 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         fw.grid[0] = (N / 128 + 3) / 4;
         fw.grid[1] = ntok;
         fw.tg[0] = 128;
-        push(ds, fw);
+        if (!rot_) push(ds, fw);   // (rot_: plane 0 of XF_ is already FWHT128(x), the experts' input)
+        const mtl::Buffer& xrb = rot_ ? XF_.b : sxr_;
         static const bool sx_tiled = std::getenv("Q4M_DECODE_TILED") != nullptr;   // experts grouped by expert for decode windows too (dev switch)
         if (sx_tiled) {
             auto one = [&](const char* name, std::initializer_list<mtl::Arg> args, uint32_t gx, uint32_t gy, uint32_t tg) {
@@ -1506,11 +1540,11 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             one("q4m_g_hist", {mtl::Arg::B(ids_), mtl::Arg::B(sxg_), mtl::Arg::V(sa)}, (P_ + 255) / 256, 1, 256);
             one("q4m_g_scan", {mtl::Arg::B(sxg_)}, 1, 1, 256);
             one("q4m_g_scatter", {mtl::Arg::B(ids_), mtl::Arg::B(sxg_), mtl::Arg::V(sa)}, (P_ + 255) / 256, 1, 256);
-            one("q4m_moe_gu_t", {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(sxg_), mtl::Arg::B(sxr_), mtl::Arg::B(sgu_), mtl::Arg::V(sa)}, (2 * NFF + 3) / 4, (uint32_t) nexp_, 128);
+            one("q4m_moe_gu_t", {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(sxg_), mtl::Arg::B(xrb), mtl::Arg::B(sgu_), mtl::Arg::V(sa)}, (2 * NFF + 3) / 4, (uint32_t) nexp_, 128);
         } else {
         mtl::Dispatch gu;
         gu.p = P(lsx_, "q4m_moe_gu", {}, "q4m_moe_gu");
-        gu.args = {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(ids_), mtl::Arg::B(sxr_), mtl::Arg::B(sgu_), mtl::Arg::V(sa)};
+        gu.args = {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(ids_), mtl::Arg::B(xrb), mtl::Arg::B(sgu_), mtl::Arg::V(sa)};
         gu.grid[0] = (2 * NFF + 3) / 4;
         gu.grid[1] = P_;
         gu.tg[0] = 128;
@@ -1975,6 +2009,9 @@ bool Window::stream_arena(std::string& err) {
     uint64_t phys = 0;
     size_t len = sizeof phys;
     sysctlbyname("hw.memsize", &phys, &len, nullptr, 0);
+    // STRATA_METAL_PHYS_GB=N (measuring a small Mac on a big one): the arena plan sees N GB of RAM (x1.0737, as a 32 GB Mac reports 34.4) and 0.78 of it as the GPU working set
+    double phys_f = (double) phys, ws_cap = 1e30;
+    if (const char* e = std::getenv("STRATA_METAL_PHYS_GB")) { phys_f = std::atof(e) * 1.0737418e9; ws_cap = 0.78 * phys_f; phys = (uint64_t) phys_f; }
     const double gb = 1e9;
     if (!(std::getenv("STRATA_METAL_KEEP_HOST_WEIGHTS") && std::string(std::getenv("STRATA_METAL_KEEP_HOST_WEIGHTS")) == "1")) {
         const uint64_t g = strata::gpu::purge_device_allocations(32u << 20);
@@ -1996,7 +2033,7 @@ bool Window::stream_arena(std::string& err) {
     };
     ArenaMem am;   // arena_budget.h: the rule, testable
     am.phys = (double) phys;
-    am.working_set = (double) cx_->recommended_working_set();
+    am.working_set = std::min((double) cx_->recommended_working_set(), ws_cap);
     am.allocated = used;
     const ProcMem pm0 = proc_mem();   // everything the process holds, not only the Metal buffers (the old 67% rule missed it)
     am.proc_footprint = pm0.footprint;

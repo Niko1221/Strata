@@ -107,6 +107,72 @@ kernel void q4m_fwht128(device const float* x [[buffer(0)]], device float* y [[b
     *(device float4*)(y + at) = float4(v[0], v[1], v[2], v[3]);
 }
 
+// Dense weights stored in the .strata's own rotated domain (W' = W H128 on K: qwen4exp.dense_rot): y = W x = W' FWHT128(x).
+// q4m_act_rot: FWHT-128 of every 128-block of the raw plane of a prepared activation IN PLACE, then the other planes and the per-16 sums re-derived from it
+// exactly as units.metal's xprep writes them (XP = [4 kinds][n_tok][n], then S16 [n_tok][n / 16]; n_tok = the plane stride MAXT).  grid (n / 128 / 4, rows), 128 threads
+// the planes of a prepared activation for the 4 values a lane holds after the FWHT (xprep's arithmetic)
+inline void q4m_put_planes(device float* xp, thread const float* v, uint t, uint blk, uint lane, uint n, uint n_tok) {
+    const uint plane = n_tok * n;
+    const uint at = t * n + blk * 128 + lane * 4;
+    const float q2s[8] = {1.0f, 0.25f, 0.0625f, 0.015625f, 0.00390625f, 0.0009765625f, 0.000244140625f, 0.00006103515625f};
+    const float p4s[4] = {1.0f, 0.00390625f, 1.52587890625e-05f, 5.9604644775390625e-08f};
+    float s = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint j = (lane * 4 + uint(i)) & 15;
+        xp[at + i] = v[i];
+        xp[plane + at + i] = v[i] * q2s[j & 7];
+        xp[2 * plane + at + i] = v[i] * p4s[j & 3];
+        xp[3 * plane + at + i] = (j & 1) ? v[i] * 0.00390625f : v[i];
+        s += v[i];
+    }
+    s += simd_shuffle_xor(s, ushort(1));
+    s += simd_shuffle_xor(s, ushort(2));
+    if ((lane & 3) == 0) xp[4 * plane + t * (n / 16) + ((blk * 128 + lane * 4) >> 4)] = s;
+}
+
+kernel void q4m_act_rot(device float* xp [[buffer(0)]], constant uint& n [[buffer(1)]], constant uint& n_tok [[buffer(2)]],
+                        uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint blk = gid.x * 4 + (tid >> 5);
+    if (blk * 128 >= n) return;
+    const uint lane = tid & 31, t = gid.y;
+    const float4 f = *(device const float4*)(xp + t * n + blk * 128 + lane * 4);
+    float v[4] = {f.x, f.y, f.z, f.w};
+    q4m_fwht128_simd(v, lane);
+    q4m_put_planes(xp, v, t, blk, lane, n, n_tok);
+}
+
+// swiglu_prep (glue.metal: h = silu(g) * u of the shared expert) and q4m_act_rot in one: the prepared activation of the shared expert's down GEMM in the rotated domain.
+// grid (n / 128 / 4, rows), 128 threads
+kernel void q4m_swiglu_rot(device const float* g [[buffer(0)]], device const float* u [[buffer(1)]], device float* xp [[buffer(2)]], constant uint& n [[buffer(3)]],
+                           constant uint& n_tok [[buffer(4)]], uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint blk = gid.x * 4 + (tid >> 5);
+    if (blk * 128 >= n) return;
+    const uint lane = tid & 31, t = gid.y;
+    const uint at = t * n + blk * 128 + lane * 4;
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float gv = g[at + i];
+        v[i] = gv / (1.0f + exp(-gv)) * u[at + i];
+    }
+    q4m_fwht128_simd(v, lane);
+    q4m_put_planes(xp, v, t, blk, lane, n, n_tok);
+}
+
+// Wh[row] = FWHT128(Wh[row]) per 128-block, in place, fp16 rows of `n` (the prompt chain's de-rotation of the dense weights dq_f16 has dequantized: W = W' H128);
+// grid (n / 128 / 4, rows), 128 threads
+kernel void q4m_unrot_f16(device half* Wh [[buffer(0)]], constant uint& n [[buffer(1)]], uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint blk = gid.x * 4 + (tid >> 5);
+    if (blk * 128 >= n) return;
+    const uint lane = tid & 31;
+    const ulong at = (ulong)gid.y * n + (ulong)blk * 128 + lane * 4;
+    const half4 h = *(device const half4*)(Wh + at);
+    float v[4] = {float(h.x), float(h.y), float(h.z), float(h.w)};
+    q4m_fwht128_simd(v, lane);
+    *(device half4*)(Wh + at) = half4(half(v[0]), half(v[1]), half(v[2]), half(v[3]));
+}
+
 // gu[p][r] = W_gu(row r) . xr[token]; grid (2 n_ff / 4, P), 128 threads (a simdgroup per row)
 kernel void q4m_moe_gu(device const uchar* sec4 [[buffer(0)]], device const SxDesc* desc [[buffer(1)]], device const int* ids [[buffer(2)]],
                        device const float* xr [[buffer(3)]], device float* gu [[buffer(4)]], constant SxArgs& a [[buffer(5)]],
