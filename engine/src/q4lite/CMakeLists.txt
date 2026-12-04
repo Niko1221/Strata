@@ -103,7 +103,7 @@ add_library(q4lite_gpu STATIC
   ${_ling}/ling32_kernels.cu ${_ling}/ling32_layers.cu ${_ling}/ling32_moe_tc.cu ${_ling}/ling32_mla_exp.cu ${_ling}/ling32_mla_exp_hip.cu
   ${engine_root}/src/kernels/cuda/mla_latent_attn.cu
   # Qwen4
-  q4_model.cu q4_glue.cu q4_gemv.cu q4_hc.cu q4_moe.cu q4_engine.cu q4_tier.cu)
+  q4_model.cu q4_glue.cu q4_gemv.cu q4_hc.cu q4_router.cu q4_moe.cu q4_engine.cu q4_mtp.cu q4_tier.cu)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/q4_mixers_fn.cu")
   # the token mixers: Flash-Next kernels at the q4_lite geometry + q4_gdn / q4_attn (q4_mixer_sources.cmake)
   include(${CMAKE_CURRENT_SOURCE_DIR}/q4_mixer_sources.cmake)
