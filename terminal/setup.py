@@ -11665,6 +11665,8 @@ def qwen4_ensure_zstd() -> None:
     try:
         import zstandard  # noqa: F401
     except ImportError:
+        if CONTROL:                                    # the app's install mode never runs pip (its packages are hash-locked): it either has the module or it does not
+            fail("this copy of Strata lacks the zstandard package, which reads the manifest of the Qwen4-35B-A3B .strata file", "reinstall the Strata app")
         pip_install(["zstandard"], "zstandard (reads the manifest of the .strata file)")
 
 

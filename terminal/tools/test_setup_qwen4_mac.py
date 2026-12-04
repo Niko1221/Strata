@@ -448,5 +448,36 @@ class Catalog(unittest.TestCase):
             self.assertEqual(M.Strata.qwen4_program_row("Compact", "metal"), {})
 
 
+class ZstandardForTheConverters(unittest.TestCase):
+    """The Mac converters read the .strata manifest (zstd).  The app's install mode never runs pip, so the package has to be IN the hash-locked bundle, and setup must say so plainly when it is not."""
+
+    def test_every_runtime_lock_names_zstandard_with_a_hash(self):
+        import re
+        locks = HERE.parents[1] / "tools" / "packaging" / "locks"
+        found = sorted(locks.glob("runtime-*-cp312.txt"))
+        self.assertGreaterEqual(len(found), 4)
+        for lock in found:
+            text = lock.read_text(encoding="utf-8")
+            self.assertRegex(text, r"(?m)^zstandard==\d+\.\d+\.\d+ \\\n    --hash=sha256:[0-9a-f]{64}", lock.name)
+        self.assertIn("zstandard==", (HERE.parent / "requirements.txt").read_text(encoding="utf-8"))
+
+    def test_the_app_install_mode_with_and_without_the_module(self):
+        with mock.patch.object(setup, "CONTROL", True), mock.patch.dict(sys.modules, {"zstandard": object()}), \
+                mock.patch.object(setup, "pip_install", side_effect=AssertionError("the app never runs pip")), mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
+            setup.qwen4_ensure_zstd()                          # present: nothing to do
+            fail.assert_not_called()
+        with mock.patch.object(setup, "CONTROL", True), mock.patch.dict(sys.modules, {"zstandard": None}), \
+                mock.patch.object(setup, "pip_install", side_effect=AssertionError("the app never runs pip")), mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
+            with self.assertRaises(SystemExit):
+                setup.qwen4_ensure_zstd()
+            self.assertIn("lacks the zstandard package", fail.call_args[0][0])
+            self.assertIn("reinstall", fail.call_args[0][1])
+
+    def test_a_source_checkout_still_installs_it(self):
+        with mock.patch.object(setup, "CONTROL", False), mock.patch.dict(sys.modules, {"zstandard": None}), mock.patch.object(setup, "pip_install") as pip:
+            setup.qwen4_ensure_zstd()
+        self.assertEqual(pip.call_args[0][0], ["zstandard"])
+
+
 if __name__ == "__main__":
     unittest.main()
