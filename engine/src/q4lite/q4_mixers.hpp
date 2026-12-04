@@ -42,6 +42,14 @@ public:
     virtual bool attn_batch(int il, const float* x, const float* xr, int B, const int* slots, const int* pos, float* y, cudaStream_t s, std::string& err) {
         (void)il; (void)x; (void)xr; (void)B; (void)slots; (void)pos; (void)y; (void)s; err = "attn_batch: not supported"; return false;
     }
+    // the joint read of several prompts (BCO): rows [row0[j], row0[j] + n[j]) of x / xr / y are n[j] consecutive prompt tokens of slot slots[j], starting at position pos[j].  The projections run once
+    // over all N rows; each segment's recurrence / attention runs on its own slot's state with the single-slot prefill kernels (N = n[j]).
+    virtual bool gdn_seg(int il, const float* x, const float* xr, int N, int nseg, const int* slots, const int* row0, const int* n, const int* pos, float* y, cudaStream_t s, std::string& err) {
+        (void)il; (void)x; (void)xr; (void)N; (void)nseg; (void)slots; (void)row0; (void)n; (void)pos; (void)y; (void)s; err = "gdn_seg: not supported"; return false;
+    }
+    virtual bool attn_seg(int il, const float* x, const float* xr, int N, int nseg, const int* slots, const int* row0, const int* n, const int* pos, float* y, cudaStream_t s, std::string& err) {
+        (void)il; (void)x; (void)xr; (void)N; (void)nseg; (void)slots; (void)row0; (void)n; (void)pos; (void)y; (void)s; err = "attn_seg: not supported"; return false;
+    }
     // Q4-ELASTIC: the KV pools hold at least cells positions (elastic pools map more chunks, taken from the expert tier); call between forward() calls, nothing in flight
     virtual bool ensure_ctx(int cells, std::string& err) { (void)cells; (void)err; return true; }
     // after a run of CUDA-graph decode steps (the GDN layers were not called on the host): bring the GDN layers' host position counters to `pos`

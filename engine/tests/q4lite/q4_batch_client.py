@@ -71,6 +71,7 @@ def main():
     ap.add_argument("--prompts", required=True)
     ap.add_argument("--n", type=int, default=8)
     ap.add_argument("--gen", type=int, default=64)
+    ap.add_argument("--co", action="store_true", help="send BCO lines for the prompts of slots 1.. before the first BGEN (the server's STRATA_COALESCE_PREFILL): the engine reads all prompts in one pass")
     ap.add_argument("cmd", nargs=argparse.REMAINDER)
     a = ap.parse_args()
     cmd = [c for c in a.cmd if c != "--"]
@@ -103,6 +104,10 @@ def main():
         elif l.startswith("T ") and admitting is not None:
             toks[admitting].append(int(l.split()[1]))
 
+    cok = [0]
+    if a.co:
+        for k in range(1, n):
+            e.send("BCO %d %s" % (k, ",".join(map(str, prompts[k]))))
     for k in range(n):
         e.send("BGEN %d %d %s" % (k, a.gen, ",".join(map(str, prompts[k]))))
         while True:
@@ -111,6 +116,9 @@ def main():
                 raise SystemExit("engine died during the admission of slot %d" % k)
             if l.startswith("ERR"):
                 raise SystemExit(l)
+            if l.startswith("BCOK "):
+                cok[0] += 1
+                continue
             take(l, k)
             if l.startswith("BADM %d" % k):
                 if l.split()[2] == "0":
@@ -128,7 +136,12 @@ def main():
         l = e.line(timeout=900)
         if l is None:
             raise SystemExit("engine died while decoding")
+        if l.startswith("BCOK "):
+            cok[0] += 1
+            continue
         take(l)
+    if a.co:
+        print("GATE-Q4-BATCH co", "PASS" if cok[0] == n - 1 else "FAIL", "%d BCOK lines for %d BCO prompts" % (cok[0], n - 1))
     wall = time.time() - t0
     total = sum(len(t) for t in toks)
     ok = 0

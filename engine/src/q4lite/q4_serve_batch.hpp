@@ -4,18 +4,22 @@
 //   INFO ... batch_slots=K           the slots the engine runs
 //   BGEN <slot> <max_new> [keys] <ids>    read the prompt in <slot> (PP lines, [RESUME n]; the first token comes from the prompt's logits: T <id>, STAT, DONE), then BADM <slot> 1|0
 //                                    (1 = the slot goes on decoding).  A free slot only (ERR BGEN: no such free slot).  The slot keeps its conversation: a later BGEN whose prompt extends it reads only the new tokens.
+//   BCO <slot> <ids>                 read a prompt into a free slot ahead of its BGEN (the server's STRATA_COALESCE_PREFILL): all the BCO / BGEN prompts that arrived together are read in ONE pass over their rows;
+//                                    BCOK <slot> <tokens> when the slot holds it (the logits of its last token are kept: the BGEN with the same prompt reads nothing: RESUME <tokens-1>)
 //   BT <slot> <id>                   a token of a decoding slot, one per batched step
 //   BDONE <slot> <generated> <stop|length|cancel|nonfinite> <ms>     (generated counts the admission's token)
 //   BSTOP <slot>                     end that slot at its next step (BDONE ... cancel)
 //   GEN ...                          the single request (slot 0; MTP when loaded) - only while no slot decodes (ERR GEN: batch slots busy)
 //   STOP                             ends the request being read / the solo request at its next chunk / token
-// One loop: new requests join between steps; each pass reads at most one prompt chunk of the oldest admission, then runs ONE decode step for every decoding slot (dense, hyper-connection,
+// One loop: new requests join between steps; each pass reads one prompt chunk (of the oldest admission, or of all the waiting ones together: one chunk of rows in all), then runs ONE decode step for every decoding slot (dense, hyper-connection,
 // router and expert work batched over the slots' tokens; the recurrences per slot).  Greedy rows take the device argmax; sampled rows / penalties use the logits on the host.
 // MTP (when loaded) runs for the single request only (the drafter holds one sequence); with the Loop on the engine has one slot and this loop is not used.
 #pragma once
 
 #include "q4_batch.hpp"
 #include "q4_serve.hpp"
+
+#include <functional>
 
 namespace strata::q4lite {
 
@@ -32,11 +36,15 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         GenReq q;
         std::vector<int> tok;       // the slot's conversation: the prompt and what it generated (the last token is pending: not fed yet while decoding)
         int fed = 0;                // positions of tok that are resident (== E.slot_pos(k) when valid)
-        int T0 = 0, start = 0, done = 0, made = 0, limit = 0, pending = -1;
+        int T0 = 0, start = 0, done = 0, made = 0, limit = 0, pending = -1, goal = 0;   // goal: where the read of the prompt ends (T0)
         std::mt19937_64 rng;
         double t_prompt0 = 0, t_dec0 = 0, prompt_ms = 0;
         std::vector<float> lg;      // the logits of the prompt's last token (the first token)
         bool stop_req = false;
+        bool co = false;            // BCO: the prompt is being read for a BGEN that comes later (no request yet)
+        std::vector<float> colg;    // the logits of a BCO prompt's last token, kept for that BGEN (valid while the slot holds exactly that prompt: colg_ok)
+        bool colg_ok = false;
+        std::string held;           // a BGEN that arrived while the slot was still reading its BCO prompt
     };
     std::vector<Sl> sl(S);
     std::deque<int> adm;            // slots being read, oldest first
@@ -149,22 +157,31 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     };
 
     // ---- BGEN: take a free slot, set the request up (prefix reuse), queue it for its prompt chunks
-    auto admit = [&](const std::string& bline) {
+    std::function<bool(int, bool)> finish_admission;   // (declared first: a BGEN whose prompt a BCO already read finishes at once)
+    auto admit = [&](const std::string& bline, bool co) {
         const size_t p1 = bline.find(' ');
         const size_t p2 = p1 == std::string::npos ? p1 : bline.find(' ', p1 + 1);
-        if (p2 == std::string::npos) { proto("ERR expected: BGEN <slot> <max_new> [key=value ...] <ids>"); return; }
+        if (p2 == std::string::npos) { proto(co ? "ERR expected: BCO <slot> <ids>" : "ERR expected: BGEN <slot> <max_new> [key=value ...] <ids>"); return; }
         const int k = std::atoi(bline.substr(p1 + 1, p2 - p1 - 1).c_str());
         GenReq q;
         std::string perr;
-        if (!parse_gen("GEN" + bline.substr(p2), q, perr)) { proto("ERR %s", perr.c_str()); return; }
-        if (k < 0 || k >= S || sl[k].st != St::Idle) { proto("ERR BGEN: no such free slot"); return; }
+        if (!parse_gen((co ? "GEN 1" : "GEN") + bline.substr(p2), q, perr)) { proto("ERR %s", perr.c_str()); return; }
+        if (k < 0 || k >= S || sl[k].st != St::Idle) { proto(co ? "ERR BCO: no such free slot" : "ERR BGEN: no such free slot"); return; }
         if (q.has_image) { proto("ERR image: this engine has no picture reader yet (--vision is not built)"); return; }
         const int T0 = static_cast<int>(q.ids.size());
         if (T0 == 0) { proto("ERR empty prompt"); return; }
         if (T0 >= max_ctx) { proto("ERR prompt exceeds context (%d of %d)", T0, max_ctx); return; }
         for (int t : q.ids) if (t < 0 || t >= V) { proto("ERR token id out of range (vocab %d)", V); return; }
-        in.stop.store(false);   // a STOP that ended the single request just before this BGEN (the server stops the solo request and re-sends it as a slot) must not cancel this admission
+        if (!co) in.stop.store(false);   // a STOP that ended the single request just before this BGEN (the server stops the solo request and re-sends it as a slot) must not cancel this admission
         Sl& s = sl[k];
+        int common = 0;
+        {
+            const int m = std::min<int>(static_cast<int>(s.tok.size()), T0);
+            while (common < m && s.tok[common] == q.ids[common]) ++common;
+        }
+        // the slot already holds exactly this prompt (a BCO read it, the logits of its last token are kept)
+        const bool same = s.colg_ok && s.fed == T0 && static_cast<int>(s.tok.size()) == T0 && common == T0 && E.slot_pos(k) == T0 && s.colg.size() >= static_cast<size_t>(V);
+        if (co && same) { proto("BCOK %d %d", k, T0); return; }
         s.q = q;
         s.rng.seed(q.seed ? q.seed : std::random_device{}());
         s.T0 = T0;
@@ -172,11 +189,24 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         s.made = 0;
         s.stop_req = false;
         s.t_prompt0 = now_s();
-        int common = 0;
-        {
-            const int m = std::min<int>(static_cast<int>(s.tok.size()), T0);
-            while (common < m && s.tok[common] == q.ids[common]) ++common;
+        s.co = co;
+        s.goal = T0;
+        if (same) {   // nothing to read: the first token comes from the kept logits
+            s.start = T0 - 1;
+            s.done = T0;
+            s.lg = std::move(s.colg);
+            s.colg_ok = false;
+            s.st = St::Prefill;
+            adm.push_back(k);
+            s.prompt_ms = (now_s() - s.t_prompt0) * 1000.0;
+            proto("RESUME %d", s.start);
+            proto("PP %d %d %.0f %.1f", T0, T0, s.prompt_ms, 0.0);
+            finish_admission(k, false);
+            return;
         }
+        s.colg_ok = false;
+        s.colg.clear();
+        s.colg.shrink_to_fit();
         int start = 0;
         if (s.fed > 0 && E.slot_pos(k) == s.fed && common >= s.fed && s.fed < T0) start = s.fed;
         E.select_slot(k);
@@ -187,14 +217,14 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         s.done = start;
         s.lg.clear();
         s.st = St::Prefill;
-        if (start > 0) proto("RESUME %d", start);
+        if (start > 0 && !co) proto("RESUME %d", start);
         adm.push_back(k);
     };
 
     // the end of an admission: the first token from the prompt's logits, then DONE and BADM
-    auto finish_admission = [&](int k, bool cancelled) -> bool {
+    finish_admission = [&](int k, bool cancelled) -> bool {
         Sl& s = sl[k];
-        adm.pop_front();
+        adm.erase(std::find(adm.begin(), adm.end(), k));
         const char* finish = "length";
         int made = 0;
         if (cancelled) {
@@ -241,7 +271,13 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     auto handle = [&](const std::string& l) -> int {   // 0 go on, 1 quit, 2 fatal
         if (l == "QUIT") return 1;
         if (l.empty()) return 0;
-        if (l.rfind("BGEN ", 0) == 0) { admit(l); return 0; }
+        if (l.rfind("BGEN ", 0) == 0) {
+            const int k = std::atoi(l.c_str() + 5);
+            if (k >= 0 && k < S && sl[k].st == St::Prefill && sl[k].co) { sl[k].held = l; return 0; }   // the slot is still reading its BCO prompt: the BGEN follows it
+            admit(l, false);
+            return 0;
+        }
+        if (l.rfind("BCO ", 0) == 0) { admit(l, true); return 0; }
         if (l.rfind("BSTOP ", 0) == 0) {
             const int k = std::atoi(l.c_str() + 6);
             if (k >= 0 && k < S) sl[k].stop_req = true;
@@ -256,8 +292,8 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         return 0;
     };
 
-    std::vector<int> rows, ids, am;
-    std::vector<float> lgall;
+    std::vector<int> rows, ids, am, jk, jn, jw, jids;
+    std::vector<float> lgall, jl;
     for (;;) {
         // ---- lines: block when there is nothing to run, otherwise take what has arrived
         if (!any_busy()) {
@@ -276,7 +312,54 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         if (quit || (in.at_eof() && !any_busy())) break;
 
         // ---- one prompt chunk of the oldest admission
-        if (!adm.empty()) {
+        if (adm.size() > 1 || (adm.size() == 1 && sl[adm.front()].co)) {
+            // several prompts at once (BGEN / BCO lines that arrived together): ONE pass over the rows of all of them, so every routed expert and dense weight is read once for all the prompts.
+            // The pass holds at most one chunk of rows; the shortest remainders are served in full, the longer ones share what is left.
+            std::vector<int> order(adm.begin(), adm.end());
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return sl[a].goal - sl[a].done < sl[b].goal - sl[b].done; });
+            int left = cfg.chunk, cnt = static_cast<int>(order.size());
+            jk.clear(); jn.clear(); jw.clear(); jids.clear();
+            for (int k : order) {
+                const Sl& s = sl[k];
+                const int share = std::max(1, left / cnt--);
+                const int take = std::min(std::min(s.goal - s.done, share), left);
+                if (take < 1) continue;
+                left -= take;
+                jk.push_back(k);
+                jn.push_back(take);
+                jw.push_back(s.done + take >= s.goal ? 1 : 0);
+                jids.insert(jids.end(), s.q.ids.begin() + s.done, s.q.ids.begin() + s.done + take);
+            }
+            jl.clear();
+            if (!E.forward_segments(jk.data(), jn.data(), jw.data(), static_cast<int>(jk.size()), jids.data(), &jl, err)) { proto("ERR forward: %s", err.c_str()); return 1; }
+            int lr = 0;
+            const double tnow = now_s();
+            bool stopped = false;
+            for (size_t j = 0; j < jk.size(); ++j) {
+                const int k = jk[j];
+                Sl& s = sl[k];
+                s.done += jn[j];
+                s.fed = s.done;
+                const float* row = jw[j] ? jl.data() + static_cast<size_t>(lr++) * V : nullptr;
+                if (s.co) {
+                    if (!jw[j]) continue;
+                    s.colg.assign(row, row + V);
+                    s.colg_ok = true;
+                    s.co = false;
+                    s.st = St::Idle;
+                    adm.erase(std::find(adm.begin(), adm.end(), k));
+                    proto("BCOK %d %d", k, s.T0);
+                    if (!s.held.empty()) { std::string h = std::move(s.held); s.held.clear(); admit(h, false); }
+                    continue;
+                }
+                s.prompt_ms = (tnow - s.t_prompt0) * 1000.0;
+                proto("PP %d %d %.0f %.1f", s.done, s.T0, s.prompt_ms, (s.done - s.start) / std::max(1e-9, s.prompt_ms / 1000.0));
+                if (jw[j]) { s.lg.assign(row, row + V); finish_admission(k, false); }
+                else if (s.stop_req) finish_admission(k, true);
+                else if (in.stop.load() && !stopped) { stopped = true; finish_admission(k, true); }   // STOP ends the oldest prompt still being read
+            }
+            if (stopped) in.stop.store(false);
+        } else if (!adm.empty()) {
             const int k = adm.front();
             Sl& s = sl[k];
             E.select_slot(k);

@@ -340,6 +340,53 @@ public:
         return true;
     }
 
+    bool gdn_seg(int il, const float* x, const float* xr, int N, int nseg, const int* slots_of, const int* row0, const int* nn, const int* pos_of, float* y, cudaStream_t s, std::string& err) override {
+        namespace L = strata::ling32::gpu;
+        if (N < 1 || N > maxn_) { err = "gdn_seg: N out of range"; return false; }
+        const GdnLayer& W = m_->layers[il].gdn;
+        const Q4Cfg& c = m_->cfg;
+        gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
+        gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
+        if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
+        else { L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s); }
+        for (int j = 0; j < nseg; ++j) {
+            const int sl = il + slots_of[j] * nl_ * T_;
+            G& g = gdn_[sl];
+            if (!g.st.S) { err = "gdn_seg: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
+            if (g.pending) { err = "gdn_seg: a speculative window is open in slot " + std::to_string(slots_of[j]); return false; }
+            const size_t r = static_cast<size_t>(row0[j]);
+            if (!gdn_run(gs_, g.w, g.st, gsc_, pj_qkv_ + r * c.conv_dim(), pj_z_ + r * c.val_dim(), pj_a_ + r * gs_.hv, pj_b_ + r * gs_.hv, nn[j], pj_y_ + r * c.val_dim(), s, err)) return false;
+            pos_[sl] = pos_of[j] + nn[j];
+        }
+        L::fwht128(pj_y_, pj_r_, N, c.val_dim(), s);
+        gemv_dense(W.out, pj_r_, N, y, D_, s);
+        return true;
+    }
+    bool attn_seg(int il, const float* x, const float* xr, int N, int nseg, const int* slots_of, const int* row0, const int* nn, const int* pos_of, float* y, cudaStream_t s, std::string& err) override {
+        namespace L = strata::ling32::gpu;
+        (void) x;
+        if (N < 1 || N > maxn_) { err = "attn_seg: N out of range"; return false; }
+        const AttnLayer& W = m_->layers[il].attn;
+        const Q4Cfg& c = m_->cfg;
+        gemv_dense(W.q, xr, N, pj_q_, 2 * c.q_dim(), s);
+        gemv_dense(W.k, xr, N, pj_k_, c.kv_dim(), s);
+        gemv_dense(W.v, xr, N, pj_v_, c.kv_dim(), s);
+        gemv_dense(W.ix_qk, xr, N, pj_ix_, as_.ix_width(), s);
+        for (int j = 0; j < nseg; ++j) {
+            const int sl = il + slots_of[j] * nl_ * T_;
+            A& a = attn_[sl];
+            if (!attn_state_present(a.st)) { err = "attn_seg: layer " + std::to_string(il) + " is not an attention layer"; return false; }
+            if (a.pending) { err = "attn_seg: a speculative window is open in slot " + std::to_string(slots_of[j]); return false; }
+            if (pos_of[j] != pos_[sl]) { err = "attn_seg: slot " + std::to_string(slots_of[j]) + " position " + std::to_string(pos_of[j]) + " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[sl]); return false; }
+            const size_t r = static_cast<size_t>(row0[j]);
+            if (!attn_run(as_, a.w, a.st, asc_, pj_q_ + r * 2 * c.q_dim(), pj_k_ + r * c.kv_dim(), pj_v_ + r * c.kv_dim(), pj_ix_ + r * as_.ix_width(), nn[j], pos_of[j], pj_o_ + r * c.q_dim(), s, err, opt_, nullptr)) return false;
+            pos_[sl] = pos_of[j] + nn[j];
+        }
+        L::fwht128(pj_o_, pj_r_, N, c.q_dim(), s);
+        gemv_dense(W.o, pj_r_, N, y, D_, s);
+        return true;
+    }
+
     bool gdn(int il, const float* x, const float* xr, int N, int pos0, float* y, cudaStream_t s, std::string& err) override {
         namespace L = strata::ling32::gpu;
         il += pass_ * nl_ + base_;   // the state slot of the current Loop pass (pass 0: the layer itself) and of the current batch slot

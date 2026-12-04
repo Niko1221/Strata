@@ -127,6 +127,9 @@ struct Q4Engine::Impl {
     bool batch = false;
     std::vector<int> bslot, bpos;
     int* d_bslot_unused = nullptr;
+    // forward_segments: the joint read of several prompts; segment j = n[j] consecutive tokens of slot sg_slot[j] from position sg_pos[j], starting at row sg_row0[j].  sg_lrow = the rows whose logits are wanted
+    bool seg = false;
+    std::vector<int> sg_slot, sg_row0, sg_n, sg_pos, sg_lrow;
     std::vector<float> ple_host;
     std::vector<uint32_t> ple_rows;
     // the PLE rows of the NEXT prefill chunk, gathered on the host while the GPU runs this one (hint_next): valid for exactly these ids and this context
@@ -438,7 +441,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     // hyper-connection read: h -> x (the mixed input of the sub-layer) and raw (the inject weights); optionally xr = fwht128(x)
     static const bool no_fuse = std::getenv("STRATA_Q4_NOFUSE") != nullptr;
     auto f_hc_read = [&](const HcWeights& hw, bool want_xr, cudaStream_t st) {
-        if (!no_fuse && hw.down.qp && hw.up.qp && (!hw.inject.p || hw.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || (I.batch && opt.max_tokens >= 16))) {   // 5..16 rows only in a batched step (prompt chunks keep today's unfused path)
+        if (!no_fuse && hw.down.qp && hw.up.qp && (!hw.inject.p || hw.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || (I.batch && !I.seg && opt.max_tokens >= 16))) {   // 5..16 rows only in a batched step (prompt chunks keep today's unfused path)
             gpu::hc_read_fused(I.h, hw.norm, hw.down.qp, hw.down.ep, hw.up.qp, hw.up.ep, hw.inject.p ? hw.inject.qp : nullptr, hw.inject.p ? hw.inject.ep : nullptr, c.hc, D, c.hc_rank, c.eps, N, I.hn,
                                I.rot, I.t, I.raw, I.x, st);
         } else {
@@ -486,7 +489,11 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     };
     auto f_final = [&](cudaStream_t st) {
         f_hc_read(m_->mixer, false, st);
-        if (n_logits > 0) {
+        if (n_logits > 0 && I.seg) {   // the last row of each segment that wants logits
+            for (int j = 0; j < n_logits; ++j) cudaMemcpyAsync(I.xr + static_cast<size_t>(j) * D, I.x + static_cast<size_t>(I.sg_lrow[j]) * D, static_cast<size_t>(D) * sizeof(float), cudaMemcpyDeviceToDevice, st);
+            L::fwht128(I.xr, I.xlast, n_logits, D, st);
+            gemv_dense(m_->head, I.xlast, n_logits, I.lg, c.V, st);
+        } else if (n_logits > 0) {
             const float* xl = I.x + static_cast<size_t>(N - n_logits) * D;
             L::fwht128(xl, I.xlast, n_logits, D, st);
             gemv_dense(m_->head, I.xlast, n_logits, I.lg, c.V, st);
@@ -497,7 +504,14 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (I.pre_valid && static_cast<int>(I.pre_ids.size()) == N && std::equal(I.pre_ids.begin(), I.pre_ids.end(), ids) && I.pre_ctx[0] == I.ple_ctx[0] && I.pre_ctx[1] == I.ple_ctx[1]) {
             I.ple_host.swap(I.pre_host);   // gathered during the previous chunk
         } else {
-            if (I.batch) {   // one token of each of N sequences: every row has the context of its own slot
+            if (I.seg) {   // consecutive tokens of several sequences: each segment hashes with the context of its slot
+                const size_t stride = static_cast<size_t>(c.ngram_heads) * (c.ngram - 1);
+                for (size_t j = 0; j < I.sg_slot.size(); ++j) {
+                    const int k = I.sg_slot[j];
+                    const int32_t* cx = k == I.cur ? I.ple_ctx : I.slots[k].ctx;
+                    I.hash.rows(ids + I.sg_row0[j], I.sg_n[j], cx, I.ple_rows.data() + static_cast<size_t>(I.sg_row0[j]) * stride);
+                }
+            } else if (I.batch) {   // one token of each of N sequences: every row has the context of its own slot
                 const size_t stride = static_cast<size_t>(c.ngram_heads) * (c.ngram - 1);
                 for (int i = 0; i < N; ++i) {
                     const int k = I.bslot[i];
@@ -521,7 +535,13 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         gpu::hc_norm(I.h, Ly.ple.norm_query, N, c.hc, D, c.eps, I.ple_qn, st);
         gpu::ple_gate(I.ple_kn, I.ple_qn, I.ple_val, N, c.hc, D, I.ple_gv, st);
         gpu::hc_norm(I.ple_gv, Ly.ple.norm_conv, N, c.hc, D, c.eps, I.ple_gvn, st);
-        if (I.batch) {   // the conv history is per sequence: one call per row on its slot's history
+        if (I.seg) {   // the conv history is per sequence: one call per segment on its slot's history
+            for (size_t j = 0; j < I.sg_slot.size(); ++j) {
+                const int k = I.sg_slot[j];
+                const size_t r0 = static_cast<size_t>(I.sg_row0[j]) * HD;
+                gpu::ple_conv_add(I.h + r0, I.ple_gv + r0, I.ple_gvn + r0, Ly.ple.conv, k == I.cur ? I.ple_hist : I.slots[k].hist, I.ple_tmp, I.sg_n[j], HD, c.ple_conv_k, c.ngram, st);
+            }
+        } else if (I.batch) {   // the conv history is per sequence: one call per row on its slot's history
             for (int i = 0; i < N; ++i) {
                 const int k = I.bslot[i];
                 gpu::ple_conv_add(I.h + static_cast<size_t>(i) * HD, I.ple_gv + static_cast<size_t>(i) * HD, I.ple_gvn + static_cast<size_t>(i) * HD, Ly.ple.conv,
@@ -722,7 +742,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         f_hc_read(Ly.hc_attn, true, s);
         sec("hc_pre");
         capture(il, "attn_x", I.x, D);
-        const bool okm = I.batch ? (Ly.is_full ? I.mix->attn_batch(il, I.x, I.xr, N, I.bslot.data(), I.bpos.data(), I.y, s, err) : I.mix->gdn_batch(il, I.x, I.xr, N, I.bslot.data(), I.bpos.data(), I.y, s, err))
+        const bool okm = I.seg ? (Ly.is_full ? I.mix->attn_seg(il, I.x, I.xr, N, static_cast<int>(I.sg_slot.size()), I.sg_slot.data(), I.sg_row0.data(), I.sg_n.data(), I.sg_pos.data(), I.y, s, err)
+                                              : I.mix->gdn_seg(il, I.x, I.xr, N, static_cast<int>(I.sg_slot.size()), I.sg_slot.data(), I.sg_row0.data(), I.sg_n.data(), I.sg_pos.data(), I.y, s, err))
+                         : I.batch ? (Ly.is_full ? I.mix->attn_batch(il, I.x, I.xr, N, I.bslot.data(), I.bpos.data(), I.y, s, err) : I.mix->gdn_batch(il, I.x, I.xr, N, I.bslot.data(), I.bpos.data(), I.y, s, err))
                                  : (Ly.is_full ? I.mix->attn(il, I.x, I.xr, N, pos_, I.y, s, err) : I.mix->gdn(il, I.x, I.xr, N, pos_, I.y, s, err));
         if (!okm) return false;
         if (loop_run) I.loop->lora_add(0, loop_pass, il, I.x, I.y, N, s);   // the owner's Loop: attn LoRA on the token mixer's output
@@ -808,7 +830,14 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     if (!cu_ok(cudaStreamSynchronize(s), "forward", err)) return false;
     sec("head_sync");
     // PLE context: the last ngram - 1 tokens of the sequence
-    if (I.batch) {   // one token of each slot: that slot's context and position advance
+    if (I.seg) {   // n consecutive tokens of each segment's slot
+        for (size_t j = 0; j < I.sg_slot.size(); ++j) {
+            const int k = I.sg_slot[j];
+            int32_t* cx = k == I.cur ? I.ple_ctx : I.slots[k].ctx;
+            for (int i = 0; i < I.sg_n[j]; ++i) { cx[0] = cx[1]; cx[1] = ids[I.sg_row0[j] + i]; }
+            if (k == I.cur) pos_ += I.sg_n[j]; else I.slots[k].pos += I.sg_n[j];
+        }
+    } else if (I.batch) {   // one token of each slot: that slot's context and position advance
         for (int i = 0; i < N; ++i) {
             const int k = I.bslot[i];
             int32_t* cx = k == I.cur ? I.ple_ctx : I.slots[k].ctx;
@@ -857,6 +886,53 @@ bool Q4Engine::forward_batch(const int* slots, const int* ids, int B, std::vecto
     const bool ok = forward(ids, B, B, logits, err, argmax_out);
     I.batch = false;
     I.moe.tc_min_n = tc_saved;
+    return ok;
+}
+
+// ---- --parallel: the joint read of several prompts (BCO).  Segment j = lens[j] consecutive tokens of slot slots[j] (distinct) from that slot's position; ids holds the segments one after the other.
+// The dense, hyper-connection, router and expert work is one pass over all the rows (each routed expert is read once for every prompt); the recurrences / attention run per segment on the slot's state.
+// logits [n][V] = the logits of the last token of each segment with want[j] != 0, in segment order.
+bool Q4Engine::forward_segments(const int* slots, const int* lens, const int* want, int nseg, const int* ids, std::vector<float>* logits, std::string& err) {
+    Impl& I = *p_;
+    if (I.nslots < 2) { err = "forward_segments: the engine has one slot (--parallel N)"; return false; }
+    if (I.loop && !I.loop_bypass) { err = "forward_segments: not with the Loop"; return false; }
+    if (I.spec_open) { err = "forward_segments: a speculative window is open"; return false; }
+    if (nseg < 1) { err = "forward_segments: no segment"; return false; }
+    int N = 0, nl = 0;
+    I.sg_slot.assign(slots, slots + nseg);
+    I.sg_n.assign(lens, lens + nseg);
+    I.sg_row0.resize(nseg);
+    I.sg_pos.resize(nseg);
+    I.sg_lrow.clear();
+    for (int j = 0; j < nseg; ++j) {
+        const int k = slots[j];
+        if (k < 0 || k >= I.nslots) { err = "forward_segments: slot out of range"; return false; }
+        for (int i = 0; i < j; ++i) if (slots[i] == k) { err = "forward_segments: a slot twice"; return false; }
+        if (lens[j] < 1) { err = "forward_segments: an empty segment"; return false; }
+        I.sg_row0[j] = N;
+        I.sg_pos[j] = slot_pos(k);
+        N += lens[j];
+        if (I.sg_pos[j] + lens[j] > opt.max_ctx) { err = "forward_segments: context full in slot " + std::to_string(k); return false; }
+        if (want[j]) I.sg_lrow.push_back(N - 1);
+    }
+    nl = static_cast<int>(I.sg_lrow.size());
+    if (N > opt.max_tokens) { err = "forward_segments: " + std::to_string(N) + " tokens in one pass (at most " + std::to_string(opt.max_tokens) + ")"; return false; }
+    if (nl > opt.logits_rows) { err = "forward_segments: too many logits rows"; return false; }
+    if (opt.kv_elastic) {   // the KV chunks of each slot's pools
+        for (int j = 0; j < nseg; ++j) {
+            I.mix->set_slot(slots[j]);
+            const bool ok = I.mix->ensure_ctx(I.sg_pos[j] + lens[j], err);
+            I.mix->set_slot(I.cur);
+            if (!ok) return false;
+        }
+    }
+    I.pre_valid = false;
+    I.hint.clear();
+    I.batch = true;
+    I.seg = true;
+    const bool ok = forward(ids, N, nl, nl > 0 ? logits : nullptr, err, nullptr);
+    I.seg = false;
+    I.batch = false;
     return ok;
 }
 
