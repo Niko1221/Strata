@@ -85,8 +85,8 @@ int main(int argc, char** argv) {
             strata::GgufFile mp(ple_path);
             const std::string pfx = std::string(strata::model_family_arch(strata::core::kCompiledGeometry.family)) + ".";
             auto arr = [&](const char* k, std::vector<uint64_t>& out) {
-                const strata::MetaValue* v = mg.get(pfx + k);
-                if (v == nullptr) v = mp.get(pfx + k);
+                const strata::MetaValue* v = mp.get(pfx + k);   // the PLE table's own file first
+                if (v == nullptr) v = mg.get(pfx + k);
                 if (v == nullptr || v->type != strata::MetaType::ARRAY) return false;
                 for (const strata::MetaValue& e : v->items) out.push_back(e.u);
                 return true;
@@ -130,7 +130,14 @@ int main(int argc, char** argv) {
         const auto t1 = std::chrono::steady_clock::now();
         strata::metal_engine::window_reset(&ss);
         ss.ple_prev[0] = ss.ple_prev[1] = -1;
-        if (j.off > 0 && !strata::metal_engine::prompt_run(ids.data(), j.off, 0, nullptr, nullptr, err)) { std::printf("%s: prompt failed: %s\n", j.id.c_str(), err.c_str()); return 6; }
+        if (std::getenv("Q4_TF_WINDOW_PREFILL")) {   // the prompt through decode windows of 8 (a .strata expert source has no prompt-chain MoE yet)
+            for (int64_t r0 = 0; r0 < j.off; r0 += 8) {
+                const int T = (int) std::min<int64_t>(8, j.off - r0);
+                int32_t win[8], out[8] = {};
+                for (int t = 0; t < T; ++t) win[t] = (int32_t) ids[(size_t) (r0 + t)];
+                if (!strata::metal_engine::window_run(w, T, win, r0, false, out, err) || !strata::metal_engine::window_commit(w, T, err)) { std::printf("%s: prefill window at %lld failed: %s\n", j.id.c_str(), (long long) r0, err.c_str()); return 6; }
+            }
+        } else if (j.off > 0 && !strata::metal_engine::prompt_run(ids.data(), j.off, 0, nullptr, nullptr, err)) { std::printf("%s: prompt failed: %s\n", j.id.c_str(), err.c_str()); return 6; }
         const double t_pre = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
         std::vector<int32_t> oid((size_t) j.rows * K);
         std::vector<float> olg((size_t) j.rows * K), lse((size_t) j.rows);

@@ -1,0 +1,119 @@
+// q4m_moe.metal - the routed experts of a Qwen4-35B-A3B .strata file (per-expert S_K codes 1..8, FWHT-128 convention of Ling's expert body) for the
+// decode window.  Compiled after sk_codes.metal in the same library (it uses sk_row_dot / sk_sb_bytes).
+//
+//   expert body (Section 4 of the file, at ExpertDesc.off): fp16 S_xd[n_ff] | W_gu [2 n_ff, n_embd] in gu_code (gate rows, then up rows) | W_dn [n_embd, n_ff] at dn_off in dn_code
+//   x_h = FWHT128(x);  gu = W_gu x_h;  a = silu(gate) * up / S_xd;  a_h = FWHT128(a);  y = W_dn a_h
+// One pair p = token * topk + slot per row of the grids; ids come from moe_route (the window's router), weights are applied by q4m_combine.
+
+struct SxDesc { ulong off; int gu_code; int dn_code; int dn_off; int body_bytes; };
+struct SxArgs { int layer_base; int topk; int n_embd; int n_ff; int n_tok; };
+
+inline int sk_sb_rt(int code) { return code == 1 ? 58 : (code == 2 || code == 7) ? 70 : code == 3 ? 102 : code == 4 ? 134 : code == 5 ? 166 : code == 6 ? 198 : 262; }
+
+inline float sk_dot_code(int code, device const uchar* rowp, int nsb, device const float* x, uint lane) {
+    float acc[1] = {0.0f};
+    switch (code) {
+        case 1: sk_row_dot<1, 1>(rowp, nsb, x, nsb * 256, 1, 0, lane, acc); break;
+        case 2: sk_row_dot<2, 1>(rowp, nsb, x, nsb * 256, 1, 0, lane, acc); break;
+        case 3: sk_row_dot<3, 1>(rowp, nsb, x, nsb * 256, 1, 0, lane, acc); break;
+        case 4: sk_row_dot<4, 1>(rowp, nsb, x, nsb * 256, 1, 0, lane, acc); break;
+        case 5: sk_row_dot<5, 1>(rowp, nsb, x, nsb * 256, 1, 0, lane, acc); break;
+        case 6: sk_row_dot<6, 1>(rowp, nsb, x, nsb * 256, 1, 0, lane, acc); break;
+        case 7: sk_row_dot<7, 1>(rowp, nsb, x, nsb * 256, 1, 0, lane, acc); break;
+        default: sk_row_dot<8, 1>(rowp, nsb, x, nsb * 256, 1, 0, lane, acc); break;
+    }
+    return acc[0];
+}
+
+// FWHT-128 of a 128-block held 4 values per lane of a simdgroup (lane l: elements 4l..4l+3), normalised by 1/sqrt(128): Ling's fwht128_simd
+inline void q4m_fwht128_simd(thread float* v, uint lane) {
+    const float a0 = v[0] + v[1], a1 = v[0] - v[1], a2 = v[2] + v[3], a3 = v[2] - v[3];
+    v[0] = a0 + a2; v[1] = a1 + a3; v[2] = a0 - a2; v[3] = a1 - a3;
+#pragma unroll
+    for (uint mask = 1; mask <= 16; mask <<= 1) {
+        const bool upper = (lane & mask) != 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float p = simd_shuffle_xor(v[i], ushort(mask));
+            v[i] = upper ? (p - v[i]) : (v[i] + p);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] *= 0.08838834764831845f;
+}
+
+// y[row] = FWHT128(x[row]) per 128-block, rows of `n` floats; grid (n / 128 / 4, rows), 128 threads
+kernel void q4m_fwht128(device const float* x [[buffer(0)]], device float* y [[buffer(1)]], constant int& n [[buffer(2)]],
+                        uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const int blk = int(gid.x) * 4 + int(tid >> 5);
+    if (blk * 128 >= n) return;
+    const uint lane = tid & 31;
+    const ulong at = (ulong)gid.y * n + (ulong)blk * 128 + lane * 4;
+    const float4 f = *(device const float4*)(x + at);
+    float v[4] = {f.x, f.y, f.z, f.w};
+    q4m_fwht128_simd(v, lane);
+    *(device float4*)(y + at) = float4(v[0], v[1], v[2], v[3]);
+}
+
+// gu[p][r] = W_gu(row r) . xr[token]; grid (2 n_ff / 4, P), 128 threads (a simdgroup per row)
+kernel void q4m_moe_gu(device const uchar* sec4 [[buffer(0)]], device const SxDesc* desc [[buffer(1)]], device const int* ids [[buffer(2)]],
+                       device const float* xr [[buffer(3)]], device float* gu [[buffer(4)]], constant SxArgs& a [[buffer(5)]],
+                       uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const int rows = 2 * a.n_ff;
+    const int row = int(gid.x) * 4 + int(tid >> 5);
+    if (row >= rows) return;
+    const int p = int(gid.y), token = p / a.topk;
+    const uint lane = tid & 31;
+    const SxDesc d = desc[a.layer_base + ids[p]];
+    const int nsb = a.n_embd >> 8;
+    device const uchar* rowp = sec4 + d.off + (ulong)(2 * a.n_ff) + (ulong)row * nsb * sk_sb_rt(d.gu_code);
+    float acc = sk_dot_code(d.gu_code, rowp, nsb, xr + (ulong)token * a.n_embd, lane);
+    acc = simd_sum(acc);
+    if (lane == 0) gu[(ulong)p * rows + row] = acc;
+}
+
+// act[p] = FWHT128(silu(gate) * up / S_xd); grid P, n_ff / 128 simdgroups
+kernel void q4m_moe_act(device const uchar* sec4 [[buffer(0)]], device const SxDesc* desc [[buffer(1)]], device const int* ids [[buffer(2)]],
+                        device const float* gu [[buffer(3)]], device float* act [[buffer(4)]], constant SxArgs& a [[buffer(5)]],
+                        uint p [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint lane = tid & 31, b = tid >> 5;
+    device const half* sxd = (device const half*)(sec4 + desc[a.layer_base + ids[p]].off);
+    device const float* g = gu + (ulong)p * 2 * a.n_ff;
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int e = int(b) * 128 + int(lane) * 4 + i;
+        const float gv = g[e];
+        v[i] = (gv / (1.0f + exp(-gv))) * g[a.n_ff + e] / float(sxd[e]);
+    }
+    q4m_fwht128_simd(v, lane);
+    *(device float4*)(act + (ulong)p * a.n_ff + b * 128 + lane * 4) = float4(v[0], v[1], v[2], v[3]);
+}
+
+// ye[p][r] = W_dn(row r) . act[p]; grid (n_embd / 4, P), 128 threads
+kernel void q4m_moe_dn(device const uchar* sec4 [[buffer(0)]], device const SxDesc* desc [[buffer(1)]], device const int* ids [[buffer(2)]],
+                       device const float* act [[buffer(3)]], device float* ye [[buffer(4)]], constant SxArgs& a [[buffer(5)]],
+                       uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const int row = int(gid.x) * 4 + int(tid >> 5);
+    if (row >= a.n_embd) return;
+    const int p = int(gid.y);
+    const uint lane = tid & 31;
+    const SxDesc d = desc[a.layer_base + ids[p]];
+    const int nsb = a.n_ff >> 8;
+    device const uchar* rowp = sec4 + d.off + (ulong)d.dn_off + (ulong)row * nsb * sk_sb_rt(d.dn_code);
+    float acc = sk_dot_code(d.dn_code, rowp, nsb, act + (ulong)p * a.n_ff, lane);
+    acc = simd_sum(acc);
+    if (lane == 0) ye[(ulong)p * a.n_embd + row] = acc;
+}
+
+// bo[t][d] = sum_k w[t][k] * ye[t * topk + k][d] + sigmoid(sg[t]) * ysh[t][d];  one thread per element
+kernel void q4m_combine(device const float* ye [[buffer(0)]], device const float* w [[buffer(1)]], device const float* ysh [[buffer(2)]],
+                        device const float* sg [[buffer(3)]], device float* bo [[buffer(4)]], constant SxArgs& a [[buffer(5)]],
+                        uint gid [[thread_position_in_grid]]) {
+    const uint t = gid / a.n_embd, d = gid % a.n_embd;
+    if (int(t) >= a.n_tok) return;
+    float s = 0.0f;
+    for (int k = 0; k < a.topk; ++k) s += w[t * a.topk + k] * ye[((ulong)t * a.topk + k) * a.n_embd + d];
+    const float gs = 1.0f / (1.0f + exp(-sg[t]));
+    bo[gid] = fma(gs, ysh[gid], s);
+}
