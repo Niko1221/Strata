@@ -1108,7 +1108,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
      const engDone=await bestEffort('Engine step',()=>withUpdateLock(job,()=>control.update({engine:true,control:false,force:true,onEvent,signal:job.abort.signal})));
      if(engDone)done.results=[...(done.results??[]),...(engDone.results??[])];
     }
-    switchControl();
+    const controlSwitched=switchControl();
     if(verdict.available&&appUpdater){
      job.appUpdateFrom=thisAppVersion();job.appUpdateTo=verdict.version??null;emit();
      updateLog(`app update to ${verdict.version??'?'} applying; the installer will restart Strata`);
@@ -1131,7 +1131,9 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     if(!controlChanged&&!engineWaiting&&!verdict.available){
      return {summary:notes.filter(Boolean).join(' '),result:done};
     }
-    return {summary:updateSummary(done)==='Everything is already up to date.'?notes.filter(Boolean).join(' '):updateSummary(done),result:{...done,reloadWindow:true}};
+    /* Control was changed and the host already moved to it (switchControl above): there is nothing to restart, so the line that asks for a restart is not said (APP-QA 0.2.27). */
+    const said=updateSummary(done)==='Everything is already up to date.'?notes.filter(Boolean).join(' '):(controlSwitched?updateSummary(done).replace(CONTROL_UPDATED,'Strata is updated.'):updateSummary(done));
+    return {summary:said,result:{...done,reloadWindow:true}};
    }catch(error){
     if(!appInstalledFor.has(job.id)){
      try{rmSync(resumePath,{force:true});}catch{}
@@ -1142,7 +1144,11 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   }
   const done=await control.update({engine:false,control:true,onEvent,signal:job.abort.signal});
   updateLog(`Control step finished: ${updateSummary(done)}`);
-  const notes=[updateSummary(done)];
+  /* The plain job (Terminal-style callers, older pages) used to leave the running host on the Control it started with: active.json named the new one, the page said
+     "Strata is updated", and the old Control served every call until the app was restarted (APP-QA, 0.2.27: Settings > Update installed Control 0.1.74.4 while the host
+     kept using 0.1.74.2). switchControl moves to the new one at once whenever nothing is running (it refuses itself while a model, a request or another job is). */
+  const controlSwitched=(done.results??[]).some(x=>x.status==='updated')&&switchControl();
+  const notes=[controlSwitched?'Strata is updated.':updateSummary(done)];
   if(appUpdater){
    job.summary='Looking for a new version of the app…';emit();
    let verdict;
