@@ -139,3 +139,26 @@ The reader runs at ~5,900 tok/s (7.5 s for 44.6K tokens) and the writers fall to
 measured, none fixed it: `--batch-groups 2` (worse solo), `--prefill 8192` (same prompt speed, worse solo),
 `STRATA_BATCH_DECODE_SHARE=2.0` + `--no-prefill-borrow` (no gain here).  Interleaving decode inside a prefill
 chunk is the next engine change, not a flag.
+
+## 8. Production profile for 8 concurrent users
+
+`strata-qwen4-35b-a3b-2m-8s.json`: 8 slots x 262,144 (2M total), `--kv int8 --kv-resident 65536`,
+`--prefill 2048`, `--no-prefill-borrow`, `STRATA_BATCH_DECODE_SHARE=2.0`, `--vram-reserve-mib 256`, GPUs 1-3.
+All 10,240 expert pairs resident; cards at 11.8 / 13.1 / 15.1 GiB of 16.
+
+| Workload (512-token decodes) | Aggregate | Per stream |
+| ---: | ---: | ---: |
+| 4 streams | 136-176 tok/s | 51-81 tok/s |
+| 8 streams | 232-266 tok/s | 38-54 tok/s |
+
+### The known limit: one reader beside writers
+
+A 45K-token prompt read beside 3 decoding streams still slows the writers to 9-33 tok/s (reader ~5,900-6,000
+tok/s).  Not a cache problem: every expert is resident.  Measured and rejected: `--batch-groups 2` (solo decode
+-25%), `--batch-groups 1` (reader 2,061 tok/s, writers 4.5), `--prefill 512`/8192, decode-share 4.0,
+`STRATA_BATCH_YIELD_CHUNKS=1`, and a server-side decode-aware BYIELD (the pipelined read, which is what
+`--batch-groups > 1` uses, never yields by design; the non-pipelined path is ~3x slower end to end).
+
+The fix is engine-level continuous batching: split a prefill piece into sub-pieces and run a decode window
+between them *inside the pipeline*, with a token budget per step (the SGLang/vLLM chunked-prefill model), not a
+timer outside it.  No engine change for this is shipped here; the measurements above are the baseline for it.
