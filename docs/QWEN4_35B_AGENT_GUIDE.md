@@ -342,7 +342,7 @@ prints anything else, stop; a guessed arch is refused by the engine.
            "--expert-profile", "expert-profile.bin", "--expert-cache", "auto",
            "--ple-io", "ram", "--prefill", "2048",
            "--max-context", "262144", "--kv", "int8", "--kv-resident", "4096",
-           "--mtp", "mtp/rt", "--spec", "4", "--vram-reserve-mib", "1024"],
+           "--mtp", "mtp/rt", "--spec", "2", "--vram-reserve-mib", "1024"],
   "env": { "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "STRATA_NO_ARENA_THP": "1" },
   "vision": { "exe": "<INSTALL_PREFIX>/strata-vision",
               "mmproj": "<MODEL_DIR>/mmproj-BF16.gguf",
@@ -361,13 +361,14 @@ Rules that are easy to get wrong:
 - `--ple-io ram` pins ~10.7 GiB in RAM. If the engine cannot lock it, the log shows
   `resident PLE table failed` or `PLE table lock given back`; the one fallback is `"--ple-io", "mmap"` in the same
   position. Never invent another value.
-- `--spec` is the MTP draft window (it surfaces as `mtp_max` in `/metrics`). The config above keeps `4` so the
-  community bench numbers reproduce, but a controlled A/B on the reference RTX 3090 (2026-12-04, median of 3 rounds
-  per setting, engine restarted between configs) measured `--spec 4` vs `--spec 2` at **parity for solo decode**
-  (169.3 vs 170.5 tok/s — inside noise) while draft acceptance jumped from **49.8% to 73.2%**: with the wider
-  window, roughly half the drafted tokens were rejected and their compute wasted. For contention-heavy use —
-  parallel agents, long sessions — `2` is the better default: same speed, far fewer wasted drafts. If you change it,
-  say so when quoting bench numbers, since the published suite ran at `4`.
+- `--spec` is the MTP draft window (it surfaces as `mtp_max` in `/metrics`). **`2` is the recommended default.**
+  A controlled A/B on the reference RTX 3090 (2026-12-04, median of 3 rounds per setting, engine restarted between
+  configs) measured `--spec 4` vs `--spec 2` at **parity for solo decode** (169.3 vs 170.5 tok/s — inside noise)
+  while draft acceptance jumped from **49.8% to 73.2%**: with the wider window, roughly half the drafted tokens were
+  rejected and their compute wasted. Other RTX 3090/2080 Ti runs report real decode gains at `2` (#7780, #7789), and
+  the efficiency case is strongest under contention — parallel agents, long sessions — where wasted draft compute
+  steals slots. One caveat: the community bench under `docs/bench-results/` ran at `--spec 4`; if you quote those
+  numbers after switching to `2`, say so.
 
 ### 6.3 Starting the server
 
