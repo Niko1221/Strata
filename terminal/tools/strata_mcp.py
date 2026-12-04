@@ -1265,12 +1265,21 @@ class Strata:
                 "low_ram": "--resident-experts" in a or "--mmap-experts" in a,
                 "start_script": script.name if script.exists() else None,
                 "ready": not missing and bool(cfg), "missing_files": missing[:3], "parts_missing": len(gaps),
+                "settings_epoch": self.settings_epoch(cfg),      # planned by an older Strata? `refresh`: preparing again re-plans it without touching what the person set
                 "disk_gb": own_usage["gb"], "disk_bytes": own_usage["bytes"],
                 "shared_bytes": own_usage["shared_bytes"],
                 # what Delete would remove (files in Strata's own folders that no other model uses); the person's own GGUF folders stay
                 "removable_gb": plan["gb"], "kept_files": len(plan["keep"]),
                 "last_used": time.strftime("%Y-%m-%d %H:%M", time.localtime(path.stat().st_mtime)),
                 **self.custom_fields(cfg)}
+
+    @staticmethod
+    def settings_epoch(cfg: dict) -> dict:
+        try:
+            from strata_control import state_epoch
+            return state_epoch.status(cfg)
+        except Exception:                               # noqa: BLE001 - an older strata_control without the module: nothing to say
+            return {"stale": False, "refresh": False, "why": None}
 
     @staticmethod
     def custom_fields(cfg: dict) -> dict:
@@ -2829,6 +2838,14 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
          "inputSchema": {"type": "object", "additionalProperties": False, "required": ["model"],
                          "properties": {"model": installed_model, "confirm": {"type": "boolean"}}},
          "annotations": {"readOnlyHint": False, "destructiveHint": True}},
+        {"name": "strata_reset_model", "title": "Reset an installed model's settings",
+         "description": "Put one installed model back to Strata's current defaults: its run config (with every option an older version or the person added: engine options, "
+                        "environment entries, Expert settings, captured app numbers), its tuning presets and its saved tuning go; model files, prepared packs, draft layers, "
+                        "picture readers and engines stay. A copy of the old run config is kept beside it. Without confirm=true it only returns what would go. "
+                        "Afterwards prepare the model again (strata_install): it reuses the files on disk. Stop the model first.",
+         "inputSchema": {"type": "object", "additionalProperties": False, "required": ["model"],
+                         "properties": {"model": installed_model, "confirm": {"type": "boolean"}}},
+         "annotations": {"readOnlyHint": False, "destructiveHint": True}},
         {"name": "strata_install", "title": "Install Strata",
          "description": "Install a Strata model on this PC by running Strata's setup non-interactively in the "
                         "background (Python packages, the engine, a 58-111 GB model download, preparation, start "
@@ -3030,6 +3047,31 @@ class Tools:
                                      for g in hw.get("gpus", [])],
                             **({"engine_vendor": hw["engine_vendor"]} if hw.get("engine_vendor") else {}),
                             **({"gpu_note": hw["gpu_note"]} if hw.get("gpu_note") else {})}}
+
+    # ---- strata_reset_model
+    def strata_reset_model(self, model=None, confirm=False) -> dict:
+        """The model back to Strata's current defaults (strata_control/model_reset.py): the run config and what an older version or the person added to it go, the files stay."""
+        from strata_control import model_reset, presets, profiles
+        s = self.s
+        config = s.find_config(model)
+        setup_module = s.setup_module()
+        if setup_module is None:
+            raise ToolError("Strata's setup module is not available here: reset the model from the Terminal (strata models reset)")
+        if not confirm:
+            result = model_reset.plan(config, setup_module=setup_module, presets_module=presets, profiles_module=profiles)
+            return {"summary": model_reset.words(result, False).replace("Run it again with --yes to do it.", "Nothing was done yet: ask the user, then call again with confirm=true."), "plan": result}
+        with s.lock:
+            job = s.install_job()
+            if job and job["running"]:
+                raise ToolError("an install is running: wait for it to finish or stop it first")
+            tracked = s.tracked_server()
+            if tracked and not tracked.get("ended") and tracked.get("model") == config.stem[len("strata-"):]:
+                raise ToolError("this model is running: stop it first")
+            try:
+                result = model_reset.apply(config, setup_module=setup_module, presets_module=presets, profiles_module=profiles)
+            except OSError as e:
+                raise ToolError(str(e)) from None
+        return {"summary": model_reset.words(result, True), "result": result}
 
     # ---- strata_remove
     def strata_remove(self, model=None, confirm=False) -> dict:
