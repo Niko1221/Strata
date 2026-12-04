@@ -13,7 +13,14 @@
 #include "strata/q4lite/q4_file.hpp"
 
 #include "q4_engine.hpp"
+#include "q4_serve.hpp"
 #include "strata/kernels/ngram.hpp"
+
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -38,7 +45,21 @@ struct Opts {
     std::string model, ple, ids_csv, jobs, out, capture_dir;
     int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256;
     bool info = false, version = false, capture = false, nan_check = true, profile = false;
+    // --serve (q4_serve.hpp) and the flags of features that are not built yet (accepted, ignored, noted on stderr)
+    bool serve = false;
+    std::string eos_csv;
+    std::vector<std::string> ignored;   // "--flag [value]" words that were accepted and ignored
 };
+
+// flags the app / Control pass that this build does not use yet: value = how many arguments follow (Q4-APP's table ENGINE_FILE_FLAGS and the generic server flags)
+int ignored_flag_arity(const std::string& a) {
+    static const struct { const char* f; int n; } tab[] = {
+        {"--mtp", 1}, {"--vision", 1}, {"--loop", 1}, {"--loop-file", 1}, {"--loop-adapter", 1}, {"--loop-passes", 1}, {"--loop-coda", 1}, {"--loop-direct-t1", 0},
+        {"--spec", 1}, {"--spec-min-p", 1}, {"--conversation-cache-mib", 1}, {"--vram-budget", 1}, {"--ple-io", 1}, {"--threads", 1}, {"--batch", 1},
+        {"--logits-rows", 1}, {"--kv-init", 1}, {"--tail-role-token", 1}, {"--session-save-reclaim", 0}, {"--no-mmap", 0}, {"--ple-ram", 0}};
+    for (const auto& t : tab) if (a == t.f) return t.n;
+    return -1;
+}
 
 std::vector<int> parse_ids(const std::string& s) {
     std::vector<int> v;
@@ -52,8 +73,13 @@ bool parse_args(int argc, char** argv, Opts& o) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
-        if (a == "--model") o.model = next();
+        if (a == "--model" || a == "--native") o.model = next();
         else if (a == "--ple-gguf") o.ple = next();
+        else if (a == "--serve") o.serve = true;
+        else if (a == "--chunk") o.max_tokens = std::atoi(next());
+        else if (a == "--max-context") o.max_ctx = std::atoi(next());
+        else if (a == "--gpu") o.device = std::atoi(next());
+        else if (a == "--eos") o.eos_csv = next();
         else if (a == "--ids") o.ids_csv = next();
         else if (a == "--gen") o.gen = std::atoi(next());
         else if (a == "--jobs") o.jobs = next();
@@ -66,6 +92,11 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--info") o.info = true;
         else if (a == "--profile") o.profile = true;
         else if (a == "--version") o.version = true;
+        else if (const int ar = ignored_flag_arity(a); ar >= 0) {
+            std::string w = a;
+            if (ar > 0) { w += " "; w += next(); }
+            o.ignored.push_back(w);
+        }
         else { std::fprintf(stderr, "strata-q4-lite: unknown option %s\n", a.c_str()); return false; }
     }
     return true;
@@ -94,6 +125,18 @@ int main(int argc, char** argv) {
     if (!parse_args(argc, argv, o)) return 2;
     if (o.version) { std::printf("strata-q4-lite %s\n", Q4LITE_VERSION); return 0; }
     if (o.model.empty()) { std::fprintf(stderr, "usage: strata-q4-lite --model FILE.strata [--ple-gguf PLE.gguf] (--ids ... | --jobs ... --out DIR | --info)\n"); return 2; }
+    if (o.serve) {   // only protocol lines on stdout: keep a dup of it for them, point the process's own stdout (reports) at stderr
+        std::fflush(stdout);
+#ifdef _WIN32
+        serve_detail::g_out = _fdopen(_dup(1), "w");
+        _dup2(2, 1);
+#else
+        serve_detail::g_out = fdopen(dup(1), "w");
+        dup2(2, 1);
+#endif
+    }
+    for (const std::string& w : o.ignored)
+        std::fprintf(stderr, "strata-q4-lite: note: %s is accepted and ignored (that feature is not built into this engine yet)\n", w.c_str());
     std::string err;
     Q4File f;
     if (!f.open(o.model, err)) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
@@ -125,11 +168,26 @@ int main(int argc, char** argv) {
     eo.max_ctx = o.max_ctx;
     eo.device = o.device;
     eo.capture = o.capture;
+    if (o.serve) eo.logits_rows = 16;   // the serve loop asks for the last row only
     eo.profile = o.profile || std::getenv("STRATA_Q4_PROFILE") != nullptr;
     Q4Engine eng;
     if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
 
     const int V = model.cfg.V;
+    if (o.serve) {
+        ServeCfg sc;
+        sc.max_ctx = o.max_ctx;
+        sc.chunk = o.max_tokens;
+        sc.layers = model.cfg.n_layers;
+        sc.vocab = V;
+        sc.vram_ranks = model.cfg.n_exp;   // Mode A: every routed expert is on the card
+        if (!o.eos_csv.empty()) sc.eos = parse_ids(o.eos_csv);
+        sc.model_base = o.model;
+        const size_t sl = sc.model_base.find_last_of("/\\");
+        if (sl != std::string::npos) sc.model_base = sc.model_base.substr(sl + 1);
+        for (char& ch : sc.model_base) if (ch == ' ') ch = '_';
+        return q4_serve(eng, sc);
+    }
     if (!o.ids_csv.empty()) {
         std::vector<int> ids = parse_ids(o.ids_csv), out;
         std::vector<float> lg;
