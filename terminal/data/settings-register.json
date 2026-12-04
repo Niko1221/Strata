@@ -56801,6 +56801,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_GDN_TC_TILES",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_gdn_tc.cu",
+     "line": 77,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "9e98049775",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "9e98049775",
+   "last_date": "2026-12-04",
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "strata-q4-lite CUDA: value tiles a head of the tensor-core GDN scan (1, 2 or 4); default 2 when the card has at least 2 x value-heads SMs, else 1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_GRAPH",
    "backends": [
     "cuda-hip",
@@ -56882,6 +56915,39 @@
    "status": "rollback",
    "owner": "q4lite",
    "note": "strata-q4-lite on HIP: set sends every prompt token through the window kernels instead of the FP32 chunk scan of prefill/gdn_chunk.cu (A/B and bug hunting).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_LAZY_MODULES",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_main.cpp",
+     "line": 195,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f974690b07",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "f974690b07",
+   "last_date": "2026-12-04",
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "strata-q4-lite CUDA: set to keep CUDA's lazy kernel-module loading; by default main() sets CUDA_MODULE_LOADING=EAGER (unless the user set it), which removes ~80 ms of first-use loading from the first prompt batches.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -57165,6 +57231,145 @@
    "status": "rollback",
    "owner": "q4lite",
    "note": "In a q4_lite CUDA build (Qwen4-35B-A3B, the qwen4exp engine) the qwen4-opt speed-ups of alesha-pro/Strata (fused 256x8 router, lfuse and the one-token self-commit, 2048-wide BF16 reads, Q4_K as the i8 expert down type) are on by default; 0 turns them off at run time. Not compiled into any other build (and not into HIP).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_PF_GDN_TC",
+   "backends": [
+    "cuda-hip",
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_gdn.cu",
+     "line": 209,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_gdn.cu",
+     "line": 218,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "9e98049775",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "076db091d7",
+   "last_date": "2026-12-04",
+   "status": "default",
+   "owner": "q4lite",
+   "note": "strata-q4-lite: the prompt GDN scan on the matrix cores (CUDA sm_80+ f16x3 tensor-core scan, default ON, kill switch 0; HIP gfx11 / gfx12 WMMA scan with the norm fused, opt-in 1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_PF_I8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 164,
+     "backend": "cuda-hip",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "pf_default",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "9c6271dfcb",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "9eb101b630",
+   "last_date": "2026-12-04",
+   "status": "default",
+   "owner": "q4lite",
+   "note": "strata-q4-lite prompt batches on the int8 tensor cores (routed experts + dense projections, two int8 activation slices). Default ON on CUDA sm_80+ (kill switch: 0); OFF on sm_70/75, Pascal and HIP (opt-in 1 = two slices, 2 = one slice; HIP gfx11 / gfx12 WMMA iu8).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_PF_I8_DENSE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 166,
+     "backend": "cuda-hip",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "a",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "9c6271dfcb",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "9c6271dfcb",
+   "last_date": "2026-12-04",
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "strata-q4-lite: overrides STRATA_Q4_PF_I8 for the dense projections only (on HIP only the shared expert uses it; the trunk projections stay on Ling's fp16 WMMA GEMM).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_PF_I8_MOE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 165,
+     "backend": "cuda-hip",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "a",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "9c6271dfcb",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "9c6271dfcb",
+   "last_date": "2026-12-04",
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "strata-q4-lite: overrides STRATA_Q4_PF_I8 for the routed experts only (0 off, 1 two int8 slices, 2 one).",
    "retire_after": "",
    "retired_in": ""
   },
