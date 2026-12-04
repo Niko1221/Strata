@@ -722,9 +722,10 @@ class QsaMergeTwoStageFinal;
 void launch_qsa_merge_two_stage_original(const float* part_acc,
     const float* part_m, const float* part_l, int n_chunks, float* out,
     sycl::queue* queue) {
+    constexpr int NH = strata::core::kCompiledGeometry.n_head;
     auto props = sycl::ext::oneapi::experimental::properties{};
     queue->parallel_for<QsaMergeTwoStageOriginal>(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(24) * THREADS),
+        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(NH) * THREADS),
                           sycl::range<3>(1, 1, THREADS)), props,
         [=](sycl::nd_item<3>) {
             attn_merge_kernel(part_acc, part_m, part_l, n_chunks, out, 0);
@@ -735,10 +736,11 @@ void launch_qsa_merge_two_stage_partial(const float* part_acc,
     const float* part_m, const float* part_l, int n_chunks,
     float* group_acc, float* group_m, float* group_l, int n_groups,
     float* out, sycl::queue* queue) {
-    static_assert(HD == 256 && G == 12 && THREADS == 256);
+    constexpr int NH = strata::core::kCompiledGeometry.n_head;
+    static_assert(HD == 256 && G % 4 == 0 && G <= 16 && THREADS == 256);
     auto props = sycl::ext::oneapi::experimental::properties{};
     queue->parallel_for<QsaMergeTwoStagePartial>(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(24) * n_groups * THREADS),
+        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(NH) * n_groups * THREADS),
                           sycl::range<3>(1, 1, THREADS)), props,
         [=](sycl::nd_item<3> item) {
             const size_t index = item.get_group(2);
@@ -757,7 +759,7 @@ void launch_qsa_merge_two_stage_partial(const float* part_acc,
     // The caller's in-order queue/capture supplies the inter-kernel dependency.
     // No new wait/event/node API, SLM or global barrier is introduced here.
     queue->parallel_for<QsaMergeTwoStageFinal>(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(24) * THREADS),
+        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(NH) * THREADS),
                           sycl::range<3>(1, 1, THREADS)), props,
         [=](sycl::nd_item<3>) {
             attn_merge_kernel(group_acc, group_m, group_l, n_groups, out, 0);
@@ -970,29 +972,31 @@ bool qsa_chunk_down_supported(int64_t cap, int64_t n_q, const QsaShapes& s, void
 }
 // BEGIN PRIVATE QSA TWO STAGE ENTRY
 uint64_t qsa_merge_two_stage_scratch_floats(int n_chunks) {
-    if (n_chunks <= 0 || n_chunks > INT_MAX / 24)
+    constexpr int NH = strata::core::kCompiledGeometry.n_head;
+    if (n_chunks <= 0 || n_chunks > INT_MAX / NH)
         throw std::invalid_argument("QSA two-stage scratch arguments");
     const uint64_t n_groups = (uint64_t(n_chunks) + 31) / 32;
-    return n_groups * 24 * (HD + 2) + 64;
+    return n_groups * NH * (HD + 2) + 64;
 }
 
 void qsa_merge_two_stage_probe(int mode, const float* scratch, int n_chunks,
                                float* group_scratch, float* out, void* stream) {
+    constexpr int NH = strata::core::kCompiledGeometry.n_head;
     if (mode < 0 || mode > 1 || !scratch || !out || !stream || n_chunks <= 0 ||
-        n_chunks > INT_MAX / 24 || (mode == 1 && !group_scratch))
+        n_chunks > INT_MAX / NH || (mode == 1 && !group_scratch))
         throw std::invalid_argument("QSA two-stage diagnostic arguments");
     auto* queue = strata::q_of(stream);
     if (!queue->is_in_order())
         throw std::invalid_argument("QSA two-stage probe requires an in-order queue");
-    const float* part_m = scratch + size_t(n_chunks) * 24 * HD;
-    const float* part_l = part_m + size_t(n_chunks) * 24;
+    const float* part_m = scratch + size_t(n_chunks) * NH * HD;
+    const float* part_l = part_m + size_t(n_chunks) * NH;
     if (mode == 0) {
         launch_qsa_merge_two_stage_original(scratch, part_m, part_l, n_chunks, out, queue);
         return;
     }
     const int n_groups = (n_chunks + 31) / 32;
-    float* group_m = group_scratch + size_t(n_groups) * 24 * HD;
-    float* group_l = group_m + size_t(n_groups) * 24;
+    float* group_m = group_scratch + size_t(n_groups) * NH * HD;
+    float* group_l = group_m + size_t(n_groups) * NH;
     launch_qsa_merge_two_stage_partial(scratch, part_m, part_l, n_chunks,
                                       group_scratch, group_m, group_l, n_groups, out, queue);
 }
