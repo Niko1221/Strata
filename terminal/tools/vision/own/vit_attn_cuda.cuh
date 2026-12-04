@@ -36,6 +36,7 @@ __global__ void __launch_bounds__(kThreads) attention(const uint16_t* __restrict
                                                     int n, int q0, int qc, int width, int hd) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     // + 8: rows stay aligned to 16 bytes, and the eight rows of a fragment read fall on different banks
+    constexpr float kLog2e = 1.4426950409f;
     __shared__ __align__(16) uint16_t keys[kKeys][DP + 8];
     __shared__ __align__(16) uint16_t values[kKeys][DP + 8];
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, row = lane / 4, col = 2 * (lane % 4);
@@ -51,7 +52,7 @@ __global__ void __launch_bounds__(kThreads) attention(const uint16_t* __restrict
         }
     }
     float o[DP / 8][4] = {};
-    float mx[2] = {-INFINITY, -INFINITY}, sum[2] = {0, 0};
+    float mx[2] = {-INFINITY, -INFINITY}, sum[2] = {0, 0}, correction[2];
     for (int k0 = 0; k0 < n; k0 += kKeys) {
         __syncthreads();
         for (int i = threadIdx.x; i < kKeys * (DP / 8); i += kThreads) {
@@ -72,10 +73,9 @@ __global__ void __launch_bounds__(kThreads) attention(const uint16_t* __restrict
 #pragma unroll
             for (int d = 0; d < DP / 16; ++d)
                 mma(s[j], qa[d], pair(&keys[j * 8 + row][d * 16 + col]), pair(&keys[j * 8 + row][d * 16 + col + 8]));
-            // F16 scores, as the GEMM path's score product writes them
 #pragma unroll
             for (int e = 0; e < 4; ++e)
-                s[j][e] = k0 + j * 8 + col + e % 2 < n ? __half2float(__float2half_rn(s[j][e])) : -INFINITY;
+                if (k0 + j * 8 + col + e % 2 >= n) s[j][e] = -INFINITY;
         }
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
@@ -84,38 +84,49 @@ __global__ void __launch_bounds__(kThreads) attention(const uint16_t* __restrict
             for (int j = 0; j < kKeys / 8; ++j) tile_max = fmaxf(tile_max, fmaxf(s[j][2*r], s[j][2*r+1]));
             tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffffu, tile_max, 1, 4));
             tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffffu, tile_max, 2, 4));
-            const float next = fmaxf(mx[r], tile_max), correction = expf(mx[r] - next);
+            const float next = fmaxf(mx[r], tile_max), base = next * kLog2e;
+            correction[r] = exp2f(mx[r] * kLog2e - base);
             float tile_sum = 0;
 #pragma unroll
             for (int j = 0; j < kKeys / 8; ++j) {
 #pragma unroll
                 for (int e = 0; e < 2; ++e) {
-                    s[j][2*r+e] = expf(s[j][2*r+e] - next);
+                    s[j][2*r+e] = exp2f(fmaf(s[j][2*r+e], kLog2e, -base));
                     tile_sum += s[j][2*r+e];
                 }
             }
             tile_sum += __shfl_xor_sync(0xffffffffu, tile_sum, 1, 4);
             tile_sum += __shfl_xor_sync(0xffffffffu, tile_sum, 2, 4);
-            sum[r] = sum[r] * correction + tile_sum;
+            sum[r] = sum[r] * correction[r] + tile_sum;
             mx[r] = next;
-#pragma unroll
-            for (int d = 0; d < DP / 8; ++d) { o[d][2*r] *= correction; o[d][2*r+1] *= correction; }
         }
         // the C fragments of two score blocks of 8 keys are the A fragment of 16 keys of P, so P stays in registers
+        uint32_t pa[kKeys / 16][4];
 #pragma unroll
         for (int t = 0; t < kKeys / 16; ++t) {
-            const uint32_t pa[4] = {pack_half2(s[2*t][0], s[2*t][1]), pack_half2(s[2*t][2], s[2*t][3]),
-                                    pack_half2(s[2*t+1][0], s[2*t+1][1]), pack_half2(s[2*t+1][2], s[2*t+1][3])};
-            // ldmatrix .trans reads V, stored by key, as the B fragments of P*V: no transposed copy of V
-            const uint16_t* vrow = &values[t * 16 + (lane & 15)][(lane >> 4) * 8];
+            pa[t][0] = pack_half2(s[2*t][0], s[2*t][1]);
+            pa[t][1] = pack_half2(s[2*t][2], s[2*t][3]);
+            pa[t][2] = pack_half2(s[2*t+1][0], s[2*t+1][1]);
+            pa[t][3] = pack_half2(s[2*t+1][2], s[2*t+1][3]);
+        }
+        // P*V of the tile in fresh accumulators, added to o in float32: the MMA accumulator truncates, so a sum over all keys in it shrinks.
+        // ldmatrix .trans reads V, stored by key, as the B fragments of P*V: no transposed copy of V
 #pragma unroll
-            for (int d = 0; d < DP / 8; d += 2) {
+        for (int d = 0; d < DP / 8; d += 2) {
+            float acc[2][4] = {};
+#pragma unroll
+            for (int t = 0; t < kKeys / 16; ++t) {
                 uint32_t vb[4];
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
                              : "=r"(vb[0]), "=r"(vb[1]), "=r"(vb[2]), "=r"(vb[3])
-                             : "r"((uint32_t) __cvta_generic_to_shared(vrow + d * 8)));
-                mma(o[d], pa, vb[0], vb[1]);
-                mma(o[d + 1], pa, vb[2], vb[3]);
+                             : "r"((uint32_t) __cvta_generic_to_shared(&values[t * 16 + (lane & 15)][(lane >> 4) * 8 + d * 8])));
+                mma(acc[0], pa[t], vb[0], vb[1]);
+                mma(acc[1], pa[t], vb[2], vb[3]);
+            }
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                o[d][e] = fmaf(o[d][e], correction[e / 2], acc[0][e]);
+                o[d + 1][e] = fmaf(o[d + 1][e], correction[e / 2], acc[1][e]);
             }
         }
     }

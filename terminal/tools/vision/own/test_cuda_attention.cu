@@ -37,13 +37,13 @@ int main() {
             for (int ki = 0; ki < n; ++ki) {
                 double dot = 0;
                 for (int d = 0; d < hd; ++d) dot += (double) f16(q[(size_t) qi * width + h * hd + d]) * f16(k[(size_t) ki * width + h * hd + d]);
-                p[ki] = f16(to_f16(dot));
+                p[ki] = dot;
                 mx = std::max(mx, p[ki]);
             }
             for (int ki = 0; ki < n; ++ki) { p[ki] = std::exp(p[ki] - mx); sum += p[ki]; }
             for (int d = 0; d < hd; ++d) {
                 double dot = 0;
-                for (int ki = 0; ki < n; ++ki) dot += f16(to_f16(p[ki] / sum)) * (double) f16(v[(size_t) ki * width + h * hd + d]);
+                for (int ki = 0; ki < n; ++ki) dot += p[ki] / sum * f16(v[(size_t) ki * width + h * hd + d]);
                 ref[(size_t) qi * width + h * hd + d] = (float) dot;
             }
         }
