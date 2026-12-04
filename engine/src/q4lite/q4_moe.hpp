@@ -21,6 +21,7 @@
 // Call moe_init() once per device (after cudaSetDevice, before any CUDA graph capture): it uploads the E8P codebook.  The launchers call it lazily when not capturing.
 #pragma once
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -64,6 +65,11 @@ void moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_ba
 struct GroupWork {
     int *perm = nullptr, *tile_e = nullptr, *tile_j = nullptr, *exp_start = nullptr, *exp_cnt = nullptr, *ntiles = nullptr;
     int max_tiles = 0, n_exp = 0, max_pairs = 0;
+    int tn = 0;   // pairs per tile of the last grouped_tc_route
+    // pre-split activations of the tensor-core kernels (grown on demand by grouped_tc_gu / grouped_tc_dn): fp16 hi / lo / mid terms and the inverse scale of every 64-group
+    __half *xh = nullptr, *xl = nullptr, *xm = nullptr;
+    float* xs = nullptr;
+    size_t x_cap = 0;   // elements per term
 };
 bool grouped_alloc(GroupWork& w, int max_pairs, int n_exp);
 void grouped_free(GroupWork& w);
@@ -72,6 +78,17 @@ void grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
                 cudaStream_t s);
 void grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye,
                 cudaStream_t s);
+
+// ---- grouped by expert on the tensor cores (prefill batches of >= 32 tokens or so; CUDA sm_70+, not HIP): weights decoded to exact fp16 integers, float activations split into fp16 terms
+// (mode 0: hi + lo = 22 bits, 1: three terms = the float, 4: hi only = fp16 activations), fp32 accumulation, eff scale per 64-group in fp32.  Same grouping, same output layout as grouped_gu / grouped_dn.
+// Codes 1, 3..8 (code 2 has no kernel: use the scalar grouped path when it occurs).  code_mask: bit c set = some expert of the layer has gate/up (down) code c.
+bool grouped_tc_available(int device);   // the device has tensor cores the kernels use and the build has the CUDA path
+bool grouped_tc_code_ok(int code);
+void grouped_tc_route(GroupWork& w, const int* idx, int P, cudaStream_t s);   // like grouped_route, tile width by the batch (stores w.tn)
+bool grouped_tc_gu(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu, int mode,
+                   unsigned code_mask, cudaStream_t s);
+bool grouped_tc_dn(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, int mode,
+                   unsigned code_mask, cudaStream_t s);
 
 // ---- test hooks
 namespace debug {
