@@ -293,9 +293,8 @@ class OnDemandReader(unittest.TestCase):
         v = self.vision(d)
         png = bytes([0x89]) + b"PNG" + bytes([13, 10, 26, 10]) + b"rest"
         v.dir = d
-        v.cache["k"] = (d / "x.sve", 3)
-        import hashlib
-        v.cache[hashlib.sha256(png).hexdigest()[:32]] = (d / "x.sve", 3)
+        (d / "x.sve").write_bytes(b"sve")
+        v.cache.put(v._key_of(png)[0], d / "x.sve", 3, "digest")
         self.assertTrue(v.all_cached([png]))
         self.assertFalse(v.all_cached([png + b"x"]))
         self.assertFalse(v.all_cached(["/no/such/file.png"]))   # an error is encode()'s to report

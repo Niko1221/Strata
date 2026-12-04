@@ -341,6 +341,7 @@ from serve import ling32_kind  # noqa: E402
 from serve import ling32_dialect  # noqa: E402
 from serve import qwen4_kind  # noqa: E402
 from serve import qwen4_dialect  # noqa: E402
+from serve import vision_cache  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
 from strata_control import tls  # noqa: E402
@@ -3317,8 +3318,8 @@ def card_free_mib(index: int | None, amd: bool = False) -> int | None:
 
 class Vision:
     """The resident image encoder: `strata-vision` (llama.cpp mtmd + the mmproj file) reads `ENC <image> <out>`
-    lines and writes each image's embeddings; results are cached by the image's hash, so a conversation that
-    sends the same picture again (every turn, with most clients) encodes it once."""
+    lines and writes each image's embeddings; results are cached by the image's pixels (serve/vision_cache.py), so a
+    conversation that sends the same picture again (every turn, with most clients) encodes it once."""
 
     cache_batches = 0   # requests inside batch(): their encoded files stay until they copied them
 
@@ -3360,7 +3361,7 @@ class Vision:
         self.proc = None
         self.stopped = True
         self.lock = threading.RLock()
-        self.cache: dict[str, tuple[Path, int]] = {}
+        self.cache = vision_cache.PictureCache()
         # opt-in (the vision section's "elastic": true, with the config's "vram_elastic"): the encoder starts with the
         # first picture and stops after elastic_idle_s without one; while it runs, the engine's expert cache keeps
         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
@@ -3421,7 +3422,8 @@ class Vision:
         the files of the new one and has to be started again."""
         if not self.dir.is_dir():
             self.dir.mkdir(parents=True, exist_ok=True)
-            self.cache.clear()
+            for key in list(self.cache.entries):
+                self.cache.discard(key)
             return True
         return False
 
@@ -3628,10 +3630,38 @@ class Vision:
         try:
             with self.lock:
                 self._ensure_dir()
-                return all(hashlib.sha256(self.normalize(src if isinstance(src, bytes) else self.load(src))).hexdigest()[:32] in self.cache
-                           for src in sources)
+                return all(self.cache.get(self._key_of(self.normalize(src if isinstance(src, bytes) else self.load(src)))[0])
+                           is not None for src in sources)
         except (ValueError, OSError):
             return False                                # encode() says what is wrong with it
+
+    @contextlib.contextmanager
+    def request(self):
+        """One request's pictures, from the tool pictures' check (Service._note_unreadable_tool_images) until it has copied
+        them into its embeddings file: every record it finds or makes stays in the cache until then (the tool check's
+        pictures were evicted by the prompt's own encodes and encoded a second time), and a picture it sends twice is
+        decoded and counted once.  Yields the request's vision timings (Service.run adds them to its `timings`).  It takes
+        no lock on the way in: the service FIFO comes before self.lock (batch())."""
+        state = self.cache.local.request = vision_cache.RequestPictures()
+        try:
+            yield state.timings
+        finally:
+            self.cache.local.request = None
+            if state.pins:
+                with self.lock:
+                    self.cache.release(state.pins)
+                    if not self.cache_batches:
+                        self.cache.trim()
+
+    def _key_of(self, data: bytes) -> tuple[str, str]:
+        """(the cache key of the bytes the reader is given, their file digest).  A file the cache or this request has seen
+        is not decoded again.  The caller holds self.lock."""
+        digest = vision_cache.file_key(data, b"")
+        state = getattr(self.cache.local, "request", None)
+        seen = state.key_of_file if state is not None else {}
+        key = self.cache.key_of_file.get(digest) or seen.get(digest) or vision_cache.picture_key(data, b"")
+        seen[digest] = key
+        return key, digest
 
     def restart(self):
         """Start the encoder again after an unload (or if it died); the cache of encoded images is kept."""
@@ -3730,9 +3760,7 @@ class Vision:
 
     def _trim_cache(self):
         """The caller holds self.lock; keep at most 64 images once no batch still needs their paths."""
-        while len(self.cache) > 64:
-            old = next(iter(self.cache))
-            self.cache.pop(old)[0].unlink(missing_ok=True)
+        self.cache.trim()
 
 
     @contextlib.contextmanager
@@ -3763,14 +3791,16 @@ class Vision:
         """-> (embeddings file, number of image tokens).  `source`: what load() reads, or the image's bytes.
         `keep`: files the caller still needs (never evicted by this call)."""
         data = self.normalize(source if isinstance(source, bytes) else self.load(source))
-        key = hashlib.sha256(data).hexdigest()[:32]
         with self.lock:
             if self._ensure_dir() and self.alive():
                 self.restart()              # #5755: that reader's cwd is the removed folder, so the file written below is
                                             # invisible to it and every picture would fail until the server is restarted
-            if key in self.cache:
-                self.cache[key] = self.cache.pop(key)                  # most recently used last
-                return self.cache[key]
+            key, digest = self._key_of(data)
+            hit = self.cache.get(key)
+            if hit is not None:
+                self.cache.remember(key, digest)
+                self.cache.hold(key)
+                return hit
             if self.proc is None or self.proc.stdin is None:           # an elastic encoder not started yet, or one that was unloaded
                 raise ValueError("the picture reader is not running")
             img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
@@ -3795,16 +3825,14 @@ class Vision:
             if not line.startswith("OK"):
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
-            self.cache[key] = (out, int(line.split()[1]))
-            self.warn_if_over_limit(self.cache[key][1])
+            words = line.split()
+            record = self.cache.put(key, out, int(words[1]), digest)
+            self.warn_if_over_limit(record[1])
+            reader_ms = float(words[4]) if len(words) > 4 else 0.0
+            self.cache.hold(key, reader_ms)
             if not self.cache_batches:
-                held = {str(p) for p in keep} | {str(out)}
-                for old in list(self.cache):                           # oldest first, but never one still in use
-                    if len(self.cache) <= 64:
-                        break
-                    if str(self.cache[old][0]) not in held:
-                        self.cache.pop(old)[0].unlink(missing_ok=True)
-            return self.cache[key]
+                self.cache.trim([*keep, out])
+            return record
 
     def warn_if_over_limit(self, tokens: int) -> None:
         """I7: one picture that became more than 4 times the limit is logged with the numbers, so the next report has them (the reader's own
@@ -6004,7 +6032,8 @@ class Service:
                             src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
                         if self.vision is not None:
                             with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
-                                self._vision_up()         # an elastic encoder is not running until a picture needs it
+                                if not (hasattr(self.vision, "all_cached") and self.vision.all_cached([src])):
+                                    self._vision_up()     # an elastic encoder is not running until a picture needs it
                                 self.vision.encode(src)
                         else:
                             # Hy4-Flash in-process vision: validate readability without invoking a sidecar encoder
@@ -6022,6 +6051,14 @@ class Service:
 
 
     def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
+        """_prepare() as one request of the image encoder (Vision.request): the pictures it finds or encodes stay in the
+        cache until it has copied them, and run() reports them in its `timings`."""
+        request = getattr(self.vision, "request", None)
+        with (request() if request is not None else contextlib.nullcontext()) as timings:
+            self.embeddings.vision_timings = timings
+            return self._prepare(messages, tools, kwargs, max_new, force, req, cancel)
+
+    def _prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
         prompt; with thinking, Service.run writes it once the thinking is over."""
@@ -6206,7 +6243,7 @@ class Service:
                 # one more for every retry of a 503.  run() deletes it; drop_embeddings() if run() never starts.
                 combined = combined_embeddings_path(self.vision.dir, sum(Path(p).stat().st_size for p, _ in encoded))
                 self.embeddings.path = combined             # first, so a half-written one is found as well
-                # #2228: each picture's key is its normalized bytes' hash (the encoder's file name), so the engine's
+                # #2228: each picture's key is its cache key (vision_cache.picture_key, the encoder's file name), so the engine's
                 # conversation cache matches a picture by what it is, not by its embedding floats: a picture encoded again
                 # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
                 self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
@@ -6542,6 +6579,7 @@ class Service:
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
+        pictures, self.embeddings.vision_timings = getattr(self.embeddings, "vision_timings", None), None
         if emb and img_keys:
             sampling = {**(sampling or {}), "strata_img_keys": img_keys}   # #2228: sent beside the embeddings file
         hy4_images = getattr(self.embeddings, "hy4", None)                 # Hy4-Flash: the picture files of this request (kept until drop_embeddings)
@@ -7083,6 +7121,8 @@ class Service:
                                 fresh = getattr(self.engine, "last", None)
                                 if fresh is not None and fresh is not before:      # the engine's clock for THIS request
                                     timings = request_timings(seen, n, last)
+                                    if timings is not None and pictures and (pictures["vision_encoded"] or pictures["vision_cached"]):
+                                        timings.update(pictures)
                                     self.last_timings = dict(timings, at=int(time.time())) if timings else None
                             self.last_request_at = time.time()
                             now = time.time()

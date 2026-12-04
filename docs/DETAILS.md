@@ -1164,8 +1164,14 @@ Switch pictures off with `--vision no` (or "No" in the app and `strata launch`),
 the engine. Where no reader exists, pictures stay off and the screen says so (the Intel Arc engine has none yet). On AMD the
 card's reader is `strata-vision-hip`; if it cannot start, the server starts the CPU reader and prints one line ([AMD_HIP.md](AMD_HIP.md)).
 
-A picture becomes up to 1,024 tokens of the context (a 640x480 photo: 300). The same picture sent again, as chat apps do on
-every turn, is encoded once.
+A picture becomes up to 1,024 tokens of the context (a 640x480 photo: 300). The same picture sent again, as chat apps and
+agents do on every turn, is encoded once. A PNG is known by its pixels, so the same screenshot saved at another compression
+level or with other metadata is not encoded again; other formats are known by their bytes. The encoder is sent the same file
+as before. Reading the pixels of a PNG the server has not seen yet costs 27 ms for 1920x1080 and 83 ms for 3840x2160
+(synthetic screenshots of 3.4 and 4.7 MB, Ryzen 9 5950X); a file sent before is found by its bytes. A request keeps its
+pictures in the cache until it has read them, also when it sends more than the 64 the cache holds. The `timings` of an
+answer to a request with pictures add `vision_ms` (the encoder's own time for the pictures it encoded), `vision_encoded`
+(how many it encoded) and `vision_cached` (how many were found in the cache).
 
 ### Vision settings (the `"vision"` section of `strata-<model>.json`)
 
