@@ -1346,9 +1346,21 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     }
     static const int force_tn = std::getenv("STRATA_Q4_DENSE_TN") ? std::atoi(std::getenv("STRATA_Q4_DENSE_TN")) : 0;
     if (force_tn == 16 || force_tn == 32 || force_tn == 64) tn = force_tn;
-    const int tt = (N + tn - 1) / tn;
+    int tt = (N + tn - 1) / tn;
     int nz = 1;
     while (rb * tt * nz < 256 && nz < 8 && nsb % (nz * 2) == 0 && nsb / (nz * 2) >= 4) nz *= 2;
+    if (i8 && tn < 64 && !(force_tn == 16 || force_tn == 32)) {
+        // int8 path, few rows and long K (the hyper-connection down projection: 256 rows, K = 8192): the 64-token tile with the K axis split beats 16-token tiles that each walk all of K
+        const int tt64 = (N + 63) / 64;
+        for (int z = 1; z <= 8; z *= 2) {
+            if (nsb % z == 0 && nsb / z >= 4 && rb * tt64 * z >= 192) {
+                tn = 64;
+                tt = tt64;
+                nz = z;
+                break;
+            }
+        }
+    }
     float* dst = out;
     int stride = out_stride;
     size_t zstride = 0;
