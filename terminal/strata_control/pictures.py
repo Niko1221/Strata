@@ -452,18 +452,9 @@ def _fetch_qwen4(config: Path, cfg: dict, foot: "discovery.Footprint", *, data_d
     """Qwen4-35B-A3B's picture reader (Qwen4-35B-A3B-Vision.strata, beside the model; the run config names the model with the engine's model flag)."""
     from strata_control import qwen4_family
     build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
-    backend = cfg.get("backend")
-    nothing = {"vision": None, "fetched": False, "note": "", "data_dir": str(data_dir) if data_dir else "", "family": "qwen4-35b-a3b"}
-    if qwen4_family.uses_standalone_host(build, backend) and not qwen4_family.vision_ready(build, backend):
+    if build in qwen4_family.BUILDS and not qwen4_family.vision_ready(build, cfg.get("backend")):
         # a .strata tier on a backend whose engine reads no pictures (cuda / hip today): the plan has pictures off, so the 0.9 GB reader is not fetched; nothing is written, nothing is said
-        # (the app writes the answer's "mmproj" after `--vision`; an empty string is dropped again at start, never a null in the arguments)
-        return {"mmproj": "", **nothing}
-    if not qwen4_family.uses_standalone_host(build, backend):
-        # the program `strata` (the GGUF builds, every build on a Mac): `--vision` is a bare switch and the reader is the run config's "vision" section, whose picture file came with the install;
-        # Vision.strata is not used there, so it is not downloaded.  Answer with the picture file the section names (the app writes it after the switch, and the start drops it again).
-        section = cfg.get("vision") if isinstance(cfg.get("vision"), dict) else {}
-        mmproj = str(section.get("mmproj") or "")
-        return {"mmproj": mmproj if mmproj and Path(mmproj).is_file() else "", **nothing}
+        return {"mmproj": None, "vision": None, "fetched": False, "note": "", "data_dir": str(data_dir) if data_dir else "", "family": "qwen4-35b-a3b"}
     return _fetch_strata_vision(qwen4_family, config, cfg, foot, data_dir=data_dir, progress=progress, cancel=cancel, endpoint=endpoint, online=online,
                                 model_flag=qwen4_family.STRATA_BUILD_FLAGS["model"])
 
