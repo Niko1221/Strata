@@ -69,11 +69,12 @@ SPEC3_MIN_P = "0.5"
 # 0.009 / 0.016; the 61-task suite passed the same tasks.  STRATA_METAL_F16=0 in the config's env turns it off.  Setup writes nothing for it.
 
 
-def spec_args(model: str, stream: bool, mtp: bool) -> list[str]:
+def spec_args(model: str, stream: bool, mtp: bool, infile_mtp: bool = False) -> list[str]:
     """The window flags for a Mac config: --spec 3 --spec-min-p 0.5 for a resident IQ3_S or Q2_0 pack, STREAM_SPEC when the model
-    streams from the SSD with the draft layer, else --spec 2."""
+    streams from the SSD with the draft layer, else --spec 2.  An in-file MTP (Qwen4-35B-A3B) keeps 2: measured on a 32 GB
+    M1 Max, UD-Q4_K_XL, 2 drafts accepted 0.94 of theirs and ran 41.3 tok/s where 3 accepted 0.60 and ran 30.4."""
     if stream and mtp:
-        return ["--spec", str(STREAM_SPEC)]
+        return ["--spec", "2"] if infile_mtp else ["--spec", str(STREAM_SPEC)]
     if mtp and not stream and (model or "").upper() in SPEC3_MODELS:
         return ["--spec", "3", "--spec-min-p", SPEC3_MIN_P]
     return ["--spec", "2"]
@@ -302,19 +303,22 @@ def stream_mtp(stream: bool, ram_gb: float) -> bool:
 
 
 def engine_args(pack: Path, shards: list, rt: Path, ctx: int, stream: bool = False, ram_gb: float = 0.0,
-                profile: Path | str = "data/expert-profile.bin", model: str = "", family: str = "") -> list[str]:
+                profile: Path | str = "data/expert-profile.bin", model: str = "", family: str = "",
+                infile_mtp: bool = False) -> list[str]:
     """The Metal defaults: --spec 2 with the MTP draft layer (measured best on the M5 Max, docs/MAC.md) and the Q8_0
     hyper-connection read (the engine's default on Metal; STRATA_HC_Q8=0 in the config's env gives the exact BF16
     read).  Streaming from the SSD: one token per step, no draft layer (measured faster on the 32 GB M4); a streaming
     Mac with STREAM_MTP_FROM_GB or more keeps the draft layer and uses --spec STREAM_SPEC."""
-    mtp = stream_mtp(stream, ram_gb) and not MAC_MODELS.get(model, {}).get("no_mtp")       # a feed model whose entry says "drafter: none" has no draft layer
+    # an in-file MTP model (Qwen4-35B-A3B) keeps the draft layer while streaming: its nextn block needs no download and,
+    # with the expert arena sized to the model, it is 41.3 tok/s against 25.5 without on a 32 GB M1 Max (UD-Q4_K_XL)
+    mtp = (stream_mtp(stream, ram_gb) or infile_mtp) and not MAC_MODELS.get(model, {}).get("no_mtp")   # a feed model whose entry says "drafter: none" has no draft layer
     ple = shards[0] if (family == "swift" or len(shards) <= 1) else shards[1]
     args = ["--pack", str(pack), "--native", str(shards[0]), "--ple-gguf", str(ple)]       # Swift and single-file models hold the PLE table in shard 1
     if shards[0].name.endswith("-metal.gguf"):         # the repacked file: it is its own dense GGUF
         args += ["--native-dense-gguf", str(shards[0])]
     args += [
             "--expert-profile", str(profile), "--expert-cache", "64",
-            "--prefill", "auto", *spec_args(model, stream, mtp)]
+            "--prefill", "auto", *spec_args(model, stream, mtp, infile_mtp)]
     args += ["--suffix-draft", "0"] if stream else []
     args += ["--mtp", str(rt)] if mtp else []
     return args + ["--max-context", str(ctx),
