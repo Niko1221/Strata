@@ -29,7 +29,12 @@ struct EngineOptions {
     bool capture = false;        // keep named intermediates on the host (tests): captures()
     int device = 0;
     bool profile = false;        // STRATA_Q4_PROFILE=1 or --profile: per-section GPU time (syncs between sections: relative numbers only)
-    int moe_tc_min_n = 16;       // routed experts of batches with at least this many tokens: grouped tensor-core kernels (0 = per-pair)
+    int moe_tc_min_n = 16;       // routed experts of batches with at least this many tokens: grouped kernels (0 = per-pair)
+    int tc_min_n = -1;           // dense S_K projections of batches with at least this many tokens: Ling's tensor-core GEMM (0 = the scalar GEMV; -1 = STRATA_Q4_TC_MIN_N, else the default)
+    int tc_mode = -1;            // precision of the tensor-core paths (ling32 g_tc_mode: bit 0 three-term activation split, bit 1 fresh accumulator per MMA; -1 = STRATA_Q4_TC_MODE, else 0)
+    int moe_tc = -1;             // routed experts of prefill batches on the tensor-core grouped kernels (0 = scalar grouped kernels; -1 = STRATA_Q4_MOE_TC, else the default)
+    int moe_tc_min_tokens = -1;  // ... from this many tokens per batch (-1 = STRATA_Q4_MOE_TC_MIN_N, else 64)
+    int moe_tc_mode = -1;        // activation split of the expert tensor-core kernels: 0 = hi + lo fp16 (22 bits), 1 = three terms, 4 = fp16 activations (-1 = STRATA_Q4_MOE_TC_MODE, else 0)
 };
 
 class Mixers;   // q4_mixers.hpp

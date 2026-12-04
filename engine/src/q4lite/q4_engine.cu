@@ -5,6 +5,7 @@
 #include "q4_mixers.hpp"
 #include "q4_hc.hpp"
 #include "q4_moe.hpp"
+#include "q4_router.hpp"
 #include "ling32_kernels.hpp"
 #include "strata/kernels/ngram.hpp"
 
@@ -33,6 +34,9 @@ bool dalloc(T** p, size_t n, const char* what, std::string& err) {
 struct MoeScratch {
     gpu::GroupWork gw;
     int* ctr = nullptr;
+    bool tc = false;          // tensor-core grouped kernels for batches of >= tc_min_n tokens
+    int tc_min_n = 64, tc_mode = 0;
+    unsigned tc_mask = 0;     // the expert codes of the model
 };
 void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, int N, const int* d_idx, const float* d_xr, float* d_gu, float* d_act, float* d_ye, cudaStream_t s) {
     const Q4Cfg& c = m.cfg;
@@ -41,6 +45,11 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
     static const bool use_fused = std::getenv("STRATA_Q4_FUSED") != nullptr;   // the three-kernel chain is faster at N = 1 (KEXP: 33-43 us vs 52-58 us)
     if (use_fused && N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
         gpu::moe_experts_fused(m.d_sec4, m.d_experts, lb, d_idx, c.top_k, c.D, c.I_moe, d_xr, 0.0f, false, d_gu, d_ye, ms.ctr, m.d_slab_ptrs, s);
+    } else if (ms.tc && N >= ms.tc_min_n && ms.gw.perm) {
+        gpu::grouped_tc_route(ms.gw, d_idx, P, s);
+        gpu::grouped_tc_gu(ms.gw, m.d_sec4, m.d_experts, lb, m.d_slab_ptrs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, ms.tc_mode, ms.tc_mask, s);
+        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, m.d_slab_ptrs);
+        gpu::grouped_tc_dn(ms.gw, m.d_sec4, m.d_experts, lb, m.d_slab_ptrs, P, c.top_k, c.D, c.I_moe, d_act, d_ye, ms.tc_mode, ms.tc_mask, s);
     } else if (grouped_min_n > 0 && N >= grouped_min_n && ms.gw.perm) {
         gpu::grouped_route(ms.gw, d_idx, P, s);
         gpu::grouped_gu(ms.gw, m.d_sec4, m.d_experts, lb, m.d_slab_ptrs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, s);
@@ -75,6 +84,7 @@ struct Q4Engine::Impl {
     int* d_iota = nullptr;
     size_t embrow_bytes = 0;
     MoeScratch moe;
+    unsigned int* rctr = nullptr;   // the fused router's ticket counter
     bool graphs = true, graph_ready = false, gdn_pos_dirty = false, has_ple = false;
     std::vector<cudaGraphExec_t> gexec;   // decode graphs: one per segment between two eager points
     std::vector<float> ple_host;
@@ -90,6 +100,12 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     m_ = &model;
     opt = o;
     if (opt.logits_rows <= 0) opt.logits_rows = opt.max_tokens;
+    auto env_int = [](const char* name, int dflt) { const char* e = std::getenv(name); return e && e[0] ? std::atoi(e) : dflt; };
+    if (opt.tc_min_n < 0) opt.tc_min_n = env_int("STRATA_Q4_TC_MIN_N", 0);
+    if (opt.tc_mode < 0) opt.tc_mode = env_int("STRATA_Q4_TC_MODE", 0);
+    if (opt.moe_tc < 0) opt.moe_tc = env_int("STRATA_Q4_MOE_TC", 0);
+    gpu::g_dense_tc_min_n = opt.tc_min_n;   // process-wide switch of the dense projections (q4_model.hpp gemv_dense): batches with N >= tc_min_n go to the tensor-core GEMM
+    gpu::g_dense_tc_mode = opt.tc_mode;
     const Q4Cfg& c = model.cfg;
     if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;
 #if defined(STRATA_USE_HIP)
@@ -156,7 +172,15 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     if (!gpu::moe_init(opt.device)) { err = "moe_init failed"; return false; }
     if (!dalloc(&I.moe.ctr, 32, "moe ctr", err)) return false;
     cudaMemset(I.moe.ctr, 0, 32 * sizeof(int));
+    if (!dalloc(&I.rctr, 4, "router ctr", err)) return false;
+    cudaMemset(I.rctr, 0, 4 * sizeof(unsigned int));
     if (!gpu::grouped_alloc(I.moe.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed"; return false; }
+    if (opt.moe_tc_min_tokens < 0) opt.moe_tc_min_tokens = env_int("STRATA_Q4_MOE_TC_MIN_N", 64);
+    if (opt.moe_tc_mode < 0) opt.moe_tc_mode = env_int("STRATA_Q4_MOE_TC_MODE", 0);
+    I.moe.tc_min_n = opt.moe_tc_min_tokens;
+    I.moe.tc_mode = opt.moe_tc_mode;
+    for (int code = 0; code < 16; ++code) if (model.has_code[code]) I.moe.tc_mask |= 1u << code;
+    I.moe.tc = opt.moe_tc > 0 && gpu::grouped_tc_available(opt.device) && (I.moe.tc_mask & ~((1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8))) == 0;   // code 2 (and unknown ones): scalar kernels
     I.mix = make_mixers();
     if (!I.mix || !I.mix->init(model, opt, err)) {
         if (err.empty()) err = "the token mixers failed to initialise";
@@ -174,7 +198,9 @@ void Q4Engine::destroy() {
     I.graph_ready = false;
     if (I.mix) { I.mix->destroy(); I.mix.reset(); }
     gpu::grouped_free(I.moe.gw);
+    gpu::dense_release();
     if (I.moe.ctr) { cudaFree(I.moe.ctr); I.moe.ctr = nullptr; }
+    if (I.rctr) { cudaFree(I.rctr); I.rctr = nullptr; }
     float** fp[] = {&I.h, &I.hn, &I.u, &I.x, &I.y, &I.t, &I.raw, &I.xr, &I.rlog, &I.rw, &I.sh_a, &I.sh_y, &I.sg, &I.gu, &I.act, &I.ye, &I.ple_emb, &I.ple_key, &I.ple_kn, &I.ple_qn, &I.ple_val,
                     &I.ple_gv, &I.ple_gvn, &I.ple_hist, &I.ple_tmp, &I.lg, &I.xlast, &I.rot, &I.trot, &I.shr, &I.ple_embr};
     for (float** p : fp) if (*p) { cudaFree(*p); *p = nullptr; }
@@ -293,10 +319,15 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
         L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
         gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
-        L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s2);   // BF16 tensors are plain (unrotated x)
+        const bool fused_router = N == 1 && !std::getenv("STRATA_Q4_NOFUSE") && gpu::router_fused_ok(c.n_exp, D, c.top_k);
+        if (!fused_router) L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s2);   // BF16 tensors are plain (unrotated x)
         if (two) cudaEventRecord(I.ev_join, s2);
-        L::gemv_f32(e.gate, c.n_exp, D, I.x, N, I.rlog, st);
-        gpu::route_topk(I.rlog, N, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, st);
+        if (fused_router) {
+            gpu::router_fused(e.gate, I.x, e.sh_gate_w, c.n_exp, D, c.top_k, c.norm_topk, I.rlog, I.sg, I.ridx, I.rw, I.rctr, st);   // router + shared-expert gate dot + softmax/top-k in one launch
+        } else {
+            L::gemv_f32(e.gate, c.n_exp, D, I.x, N, I.rlog, st);
+            gpu::route_topk(I.rlog, N, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, st);
+        }
         if (opt.profile) sec("router_shared");
         moe_routed(*m_, I.moe, opt.moe_tc_min_n, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st);
         if (opt.profile) sec("moe_routed");

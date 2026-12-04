@@ -276,6 +276,7 @@ int main(int argc, char** argv) {
             const int P = static_cast<int>(ids.size());
             if (co + rows > P - 1 || rows > eo.max_tokens) { std::fprintf(stderr, "job %s: bad cont_offset / rows\n", id.c_str()); return 1; }
             const auto t0 = std::chrono::steady_clock::now();
+            double fwd_ms = 0;   // engine time of the prefill chunks (without the host top-k of the logits)
             eng.reset();
             const int K = std::min(o.top, V);
             std::vector<int32_t> top_ids(static_cast<size_t>(rows) * K);
@@ -291,6 +292,7 @@ int main(int argc, char** argv) {
                 const int nl = hi_p > lo_p ? hi_p - lo_p : 0;
                 if (nl && hi_p != b) { std::fprintf(stderr, "job %s: internal chunking error\n", id.c_str()); return 1; }
                 if (!eng.forward(ids.data() + a, n, nl, nl ? &lg : nullptr, err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+                fwd_ms += eng.last_forward_ms;
                 for (int r = 0; r < nl; ++r) {
                     const int row = lo_p - co + r;
                     const float* l = lg.data() + static_cast<size_t>(r) * V;
@@ -316,7 +318,8 @@ int main(int argc, char** argv) {
                 g << "{\"nan\": " << (nan ? "true" : "false") << "}\n";
             }
             const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            std::printf("job %s: %d tokens, %.1f s%s\n", id.c_str(), P, s, nan ? " NAN" : "");
+            std::printf("job %s: %d tokens, %.1f s (%.0f tok/s)%s\n", id.c_str(), P, s, P / std::max(1e-9, s), nan ? " NAN" : "");
+            if (eo.profile) std::printf("profile (ms per forward call, %d-token chunks):\n%s", eo.max_tokens, eng.profile_report(true).c_str());
             std::fflush(stdout);
             ++n_jobs;
         }
