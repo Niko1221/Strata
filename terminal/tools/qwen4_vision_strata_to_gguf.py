@@ -8,7 +8,13 @@ backend, Metal included.  No Unsloth file is needed.
 
 The Vision.strata has the tensors un-rotated (no FWHT domain) in the file's section 3, offsets in the manifest relative to it.
 """
-import argparse, json, mmap, os, struct, sys
+import sys
+if sys.platform == "win32":
+    # CPython 3.12's WMI helper (_wmi, behind platform.system() / uname()) takes an access violation in a worker thread when WMI refuses the
+    # account (0x80041003) and the caller has already gone (DIAG-WINHOST-0216). Without _wmi, platform uses the registry and the environment.
+    sys.modules["_wmi"] = None
+
+import argparse, json, mmap, os, struct
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
