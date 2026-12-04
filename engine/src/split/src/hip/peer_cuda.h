@@ -106,6 +106,9 @@ inline bool peer_enable_and_probe(const std::vector<int>& devs, std::string& why
                     cudaMalloc((void**) &bad_b, 4) != cudaSuccess || cudaMemset(bad_b, 0, 4) != cudaSuccess ||
                     cudaMalloc((void**) &fb, 256) != cudaSuccess || cudaMemset(fb, 0, 256) != cudaSuccess ||
                     cudaMalloc((void**) &okb, 4) != cudaSuccess || cudaMemset(okb, 0, 4) != cudaSuccess) { cudaGetLastError(); fail("allocation on the receiving card"); break; }
+                // cudaMemset returns before the clearing is done, and the sender's stores are not ordered after it: wait here, or a late clearing wipes the
+                // first words to land and the pair fails (3 x RTX 3090: 11 of 60 starts fell back to the host exchange, 0 of 33 once the clearing was waited for)
+                if (cudaDeviceSynchronize() != cudaSuccess) { cudaGetLastError(); fail("clearing the receiving card's buffers"); break; }
                 if (cudaSetDevice(a) != cudaSuccess) { fail("set device"); break; }
                 if (cudaMalloc((void**) &bad_a, 4) != cudaSuccess || cudaMemset(bad_a, 0, 4) != cudaSuccess ||
                     cudaMalloc((void**) &fa, 256) != cudaSuccess || cudaMemset(fa, 0, 256) != cudaSuccess ||
