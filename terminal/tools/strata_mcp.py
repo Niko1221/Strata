@@ -2277,9 +2277,31 @@ def shard_gaps(ggufs) -> list:
     return gaps
 
 
-def expected_files(S, family: str, model: str, models_dir: Path, vision: bool) -> list:
+def qwen4_ple_in(folder: Path, ple: str | None = None) -> str:
+    """The Qwen4 PLE table ("Q4" / "Q8") an install fetches: the one asked for (`--ple`, or the line setup prints with its fit rule's pick), else
+    the one already in the folder, whole or as a .part (a Q8_0 table being downloaded is still a .part), else the family default."""
+    from strata_control import qwen4_family
+    word = str(ple or "").upper()
+    if word in qwen4_family.PLE_FILES:
+        return word
+    for suffix in ("", ".part"):
+        found = [k for k, name in qwen4_family.PLE_FILES.items() if (Path(folder) / (name + suffix)).is_file()]
+        if found:
+            return found[0] if len(found) == 1 else qwen4_family.DEFAULT_PLE
+    return qwen4_family.DEFAULT_PLE
+
+
+#: setup's memory-plan line for Qwen4 (`Memory plan for this PC: ...; the PLE table is Q8`): the PLE table its fit rule picked
+QWEN4_PLE_LINE_RE = re.compile(r"Memory plan for this (?:PC|Mac): .*; the PLE table is (Q4|Q8)\b")
+
+#: the parts of a download, in the order the screen lists them: role -> the name shown
+PART_NAMES = (("model", "Model files"), ("ple", "PLE table"), ("vision", "Picture reader"), ("drafter", "Draft model"))
+
+
+def expected_files(S, family: str, model: str, models_dir: Path, vision: bool, ple: str | None = None) -> list:
     """The files setup fetches for one install, with the sizes it can know before the download starts:
-    [{path, bytes|None, role}] where role is "model" (the shards or the pack's files) or "vision" (the picture reader).
+    [{path, bytes|None, role}] where role is "model" (the shards or the pack's files), "vision" (the picture reader), "ple" (Qwen4's PLE
+    table; `ple` names it when known) or "drafter" (Inkling's DFlash file).
     Empty when the setup module cannot say (the caller then falls back to the folder scan)."""
     out = []
     try:
@@ -2307,7 +2329,7 @@ def expected_files(S, family: str, model: str, models_dir: Path, vision: bool) -
                     fname, size, _sha = qwen4_family.gguf_files(model)[role]
                     out.append({"path": str(folder / fname.rsplit("/", 1)[-1]), "bytes": size, "role": "vision" if role == "mmproj" else "model"})
                 return out
-            ple = "Q8" if (folder / qwen4_family.PLE_FILES["Q8"]).is_file() and not (folder / qwen4_family.PLE_FILES["Q4"]).is_file() else qwen4_family.DEFAULT_PLE
+            ple = qwen4_ple_in(folder, ple)
             for name in qwen4_family.files_of(model, vision=bool(vision) and qwen4_family.vision_ready(model, "metal" if sys.platform == "darwin" else None), mtp=False, ple=ple):      # the MTP sidecar is optional (`--mtp off` leaves it out): not checked here
                 role = "vision" if name == qwen4_family.VISION_FILE else ("ple" if name == qwen4_family.PLE_FILES[ple] else "model")
                 out.append({"path": str(folder / name), "bytes": qwen4_family.size_of(name), "role": role})
@@ -2409,7 +2431,11 @@ def files_progress(prog: dict, job: dict, files: list) -> dict:
         rows.append({"role": f.get("role", "model"), "state": state, "have": have, "total": max(total, have)})
     plan_total = float(job.get("total_gb") or 0) * 1e9
     parts = []
-    for role, name in (("model", "Model files"), ("vision", "Picture reader")):
+    known_roles = {role for role, _name in PART_NAMES}
+    for r in rows:                                      # a role without a name of its own is counted with the model, never dropped
+        if r["role"] not in known_roles:
+            r["role"] = "model"
+    for role, name in PART_NAMES:                       # every file is counted: the model whole with its PLE table still coming is not 100% (Qwen4)
         mine = [r for r in rows if r["role"] == role]
         if not mine:
             continue
