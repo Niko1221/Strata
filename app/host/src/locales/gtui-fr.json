@@ -122,5 +122,7 @@
  "q419": "Très élevé",
  "q420": "Auto : le moteur charge la couche brouillon MTP seulement là où elle accélère les réponses sur ce PC (il le vérifie au démarrage). Activé la force, Désactivé ne la charge jamais. Le fichier fait 0,4 Go.",
  "q421": "Ultra",
- "q422": "La version GGUF d’Unsloth, prise en charge par la communauté. L’installation la prépare pour le moteur, ce qui prend quelques minutes."
+ "q422": "La version GGUF d’Unsloth, prise en charge par la communauté. L’installation la prépare pour le moteur, ce qui prend quelques minutes.",
+ "q423": "Loop (2 étapes) - bientôt disponible",
+ "q424": "Bientôt disponible : Loop (2 étapes) a besoin d’une prise en charge du moteur qui n’est pas encore dans cette version. Il reste désactivé pour l’instant."
 }

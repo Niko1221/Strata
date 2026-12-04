@@ -122,5 +122,7 @@
  "q419": "Muito alto",
  "q420": "Auto: o motor carrega a camada de rascunho MTP só onde ela acelera as respostas neste PC (ele verifica ao iniciar). Ligado a força, Desligado nunca a carrega. O arquivo tem 0,4 GB.",
  "q421": "Ultra",
- "q422": "A versão GGUF da Unsloth, com suporte da comunidade. A configuração a prepara para o motor, o que leva alguns minutos."
+ "q422": "A versão GGUF da Unsloth, com suporte da comunidade. A configuração a prepara para o motor, o que leva alguns minutos.",
+ "q423": "Loop (2 passos) - em breve",
+ "q424": "Em breve: o Loop (2 passos) precisa de suporte do motor que ainda não está nesta versão. Por enquanto fica desligado."
 }

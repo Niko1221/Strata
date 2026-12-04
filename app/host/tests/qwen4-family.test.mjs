@@ -10,7 +10,7 @@ import { build } from 'esbuild';
 import {
   QWEN4_ARCH, QWEN4_FAMILY, QWEN4_COMPONENT, QWEN4_MODELS, QWEN4_EFFORTS, QWEN4_DEFAULT_EFFORT, QWEN4_EFFORT_MENU, QWEN4_LOOP_FLAGS, QWEN4_LOOP_KEY, QWEN4_LOOP_FILE, QWEN4_LOOP_STEPS, QWEN4_READY_S,
   isQwen4, isQwen4Family, isQwen4Instance, qwen4VisionShard, withoutQwen4Vision, qwen4EffortWord, qwen4EffortChoice, qwen4MtpChoice, qwen4MtpPatch, qwen4LoopChoice, qwen4LoopArgs,
-  withoutQwen4Loop, qwen4WithLoop, qwen4ModelArg, QWEN4_GGUF_BUILD, QWEN4_GGUF_TITLE, QWEN4_ALL_BUILDS, isQwen4GgufBuild,
+  withoutQwen4Loop, qwen4WithLoop, QWEN4_LOOP_ENGINE_READY, QWEN4_LOOP_COMING_LABEL, qwen4ModelArg, QWEN4_GGUF_BUILD, QWEN4_GGUF_TITLE, QWEN4_ALL_BUILDS, isQwen4GgufBuild,
 } from '../server/qwen4.mjs';
 import { isLing32, ling32EffortWord } from '../server/ling32.mjs';
 import { isNativeStrata, isNativeStrataFamily, nativeStrataVisionShard, withoutNativeStrataVision } from '../server/native-strata.mjs';
@@ -224,7 +224,7 @@ test('the Draft layer choice (MTP): off is the switch false, on forces the sidec
 test('Loop (2 steps) is off by default and is the key plus the two flags, or neither', () => {
   assert.equal(qwen4LoopChoice(q4Cfg), 'off');
   assert.equal(qwen4LoopChoice({}), 'off');
-  const on = qwen4WithLoop(q4Cfg, 'on', '/m/Qwen4-35B-A3B-Loop.safetensors');
+  const on = qwen4WithLoop(q4Cfg, 'on', '/m/Qwen4-35B-A3B-Loop.safetensors', true);       // the engine supports Loop: the switch's on behaviour
   assert.equal(on[QWEN4_LOOP_KEY], '/m/Qwen4-35B-A3B-Loop.safetensors');
   assert.equal(qwen4LoopChoice(on), 'on');
   assert.deepEqual(on.args.slice(-4), ['--loop', '/m/Qwen4-35B-A3B-Loop.safetensors', '--loop-steps', '2'], 'the flag names are the one table');
@@ -237,7 +237,7 @@ test('Loop (2 steps) is off by default and is the key plus the two flags, or nei
   assert.deepEqual(off.args, q4Cfg.args, 'off is the start as it was');
   assert.deepEqual(withoutQwen4Loop(on.args), q4Cfg.args);
   assert.deepEqual(qwen4WithLoop(q4Cfg, 'off', null).args, q4Cfg.args, 'off on a config that never had it changes nothing');
-  assert.equal(qwen4WithLoop(q4Cfg, 'on', null)[QWEN4_LOOP_KEY], undefined, 'on without a file is not written');
+  assert.equal(qwen4WithLoop(q4Cfg, 'on', null, true)[QWEN4_LOOP_KEY], undefined, 'on without a file is not written');
   assert.equal(qwen4ModelArg(q4Cfg), '/m/Qwen4-35B-A3B-Compact.strata');
   assert.equal(qwen4ModelArg({ args: ['--model', 'm.strata'] }), 'm.strata');
   assert.equal(QWEN4_LOOP_FILE, 'Qwen4-35B-A3B-Loop.safetensors');
@@ -248,7 +248,7 @@ test('Loop (2 steps) is off by default and is the key plus the two flags, or nei
   const control = src('server/native-control.mjs');
   assert.match(control, /if\(isQwen4Family\(args\.family\)&&args\.loop==='on'&&!custom\)allowed\.push\('loop'\)/);
   assert.match(control, /QWEN4_LOOP_MISSING/);
-  assert.match(src('src/components/NativeModels.tsx'), /\.\.\.\(q4Own && q4Loop === 'on' \? \{ loop: 'on' \} : \{\}\)/);
+  assert.match(src('src/components/NativeModels.tsx'), /\.\.\.\(q4Own && QWEN4_LOOP_ENGINE_READY && q4Loop === 'on' \? \{ loop: 'on' \} : \{\}\)/);
 });
 
 test('Loop and the Qwen4 rows are hidden for every other family and for a custom build', async () => {
@@ -273,7 +273,7 @@ test('Loop and the Qwen4 rows are hidden for every other family and for a custom
   assert.match(models, /loopOffered && q4\.engine_exists !== false/);
   const natives = src('server/native-settings.mjs');
   assert.match(natives, /id:'effort',label:'Effort by default',group:'Responses',type:'enum',choices:\['off','low','high','xhigh'\]/);
-  assert.match(natives, /id:'q4_loop',label:'Loop \(2 steps\)',group:'Serving',type:'enum',choices:\['off','on'\]/);
+  assert.match(natives, /id:'q4_loop',label:'Loop \(2 steps\) - coming soon',group:'Serving',type:'enum',choices:\['off','on'\]/);
   assert.match(natives, /APP_OWNED_FIELDS=\[[^\]]*'q4_mtp','q4_loop'\]/);
   assert.ok(!/tok\/s/.test(models.slice(models.indexOf('function Qwen4Plan'), models.indexOf('function LingPlan'))), 'the app prints no speed figure');
 });
@@ -290,13 +290,13 @@ test('the strings of the Qwen4 panel are in all ten languages with the same plac
   const dir = join(root, 'src', 'locales');
   const langs = ['en', 'de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he'];
   const catalogs = Object.fromEntries(langs.map(l => [l, JSON.parse(readFileSync(join(dir, `gtui-${l}.json`), 'utf8'))]));
-  const keys = Array.from({ length: 22 }, (_, i) => `q4${String(i + 1).padStart(2, '0')}`);
+  const keys = Array.from({ length: 24 }, (_, i) => `q4${String(i + 1).padStart(2, '0')}`);
   for (const l of langs) for (const k of keys) assert.ok(typeof catalogs[l][k] === 'string' && catalogs[l][k].length > 0, `${l} ${k}`);
   const slots = s => (s.match(/\{\d+\}/g) ?? []).sort().join();
   for (const l of langs) for (const k of keys) assert.equal(slots(catalogs[l][k]), slots(catalogs.en[k]), `${l} ${k} placeholders`);
   for (const k of keys) assert.ok(!/tok\/s|tokens? per second/i.test(catalogs.en[k]), `${k} has no speed figure`);
   const used = src('src/components/NativeModels.tsx') + src('server/native-settings.mjs') + src('src/lib/qwen4.ts');
-  for (const k of keys.filter(k => k !== 'q421')) {      // q421 is the build's own name, Ultra, shown through the catalog label
+  for (const k of keys.filter(k => k !== 'q421' && k !== 'q416')) {      // q421 is the build's own name, Ultra, shown through the catalog label; q416 is the settings hint of Loop for when its engine support lands (QWEN4_LOOP_ENGINE_READY), unused while it is coming
     const en = catalogs.en[k];
     assert.ok(used.includes(en) || used.includes(en.replaceAll('\u2019', '\\u2019')) || used.includes(en.split('{0}')[0]), `${k} is used`);
   }
@@ -329,7 +329,7 @@ test('the fourth build, Unsloth UD-Q4_K_XL, sits after the three, is never the r
   assert.equal(qwen4VisionShard(gguf), '/m/mmproj-BF16.gguf', 'its picture reader is the mmproj, not Vision.strata');
   assert.deepEqual(withoutQwen4Vision(gguf.args), ['--native', '/m/trunk40.gguf', '--native-dense-gguf', '/m/trunk40.gguf', '--ple-gguf', '/m/shard2.gguf', '--mtp', '/m/mtp-rt', '--spec', '4']);
   assert.equal(qwen4ModelArg(gguf), '/m/trunk40.gguf');
-  const on = qwen4WithLoop(gguf, 'on', '/m/Qwen4-35B-A3B-Loop.safetensors');
+  const on = qwen4WithLoop(gguf, 'on', '/m/Qwen4-35B-A3B-Loop.safetensors', true);
   assert.deepEqual(on.args.slice(-4), ['--loop', '/m/Qwen4-35B-A3B-Loop.safetensors', '--loop-steps', '2'], 'Loop works like the other builds');
   assert.deepEqual(qwen4WithLoop(on, 'off', null).args, gguf.args);
   assert.equal(qwen4EffortChoice({ ...gguf, effort: 'low' }), 'low', 'Effort works like the other builds');
@@ -351,5 +351,41 @@ test('the fourth build, Unsloth UD-Q4_K_XL, sits after the three, is never the r
   }
   const en = JSON.parse(readFileSync(join(dir, 'gtui-en.json'), 'utf8'));
   for (const k of ['q414', 'q415', 'q416']) assert.ok(en[k].endsWith('It has no effect while Effort is Off.'), k);
-  assert.match(src('server/native-settings.mjs'), /when Loop is on\. It has no effect while Effort is Off\.'/, 'the settings hint says it too');
+  assert.match(src('server/native-settings.mjs'), /Coming soon: Loop \(2 steps\) needs engine support that is not in this release yet\. It stays off for now\.'/, 'the settings hint says it is coming');
+  for (const l of ['en', 'de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he']) {       // the coming-soon label and sentence, in every language
+    const c = JSON.parse(readFileSync(join(dir, `gtui-${l}.json`), 'utf8'));
+    assert.ok(typeof c.q423 === 'string' && c.q423.length > 8 && c.q423 !== c.q413, `${l} q423`);
+    assert.ok(typeof c.q424 === 'string' && c.q424.length > 30, `${l} q424`);
+  }
+  assert.equal(en.q423, 'Loop (2 steps) - coming soon');
+});
+
+test('Loop (2 steps) is "coming": one switch, the Python, the server and the screens agree, and on writes nothing', async () => {
+  const family = py('qwen4_family.py');
+  assert.match(family, /^LOOP_ENGINE_READY = False$/m, 'qwen4_family.LOOP_ENGINE_READY');
+  assert.equal(QWEN4_LOOP_ENGINE_READY, false, 'server/qwen4.mjs mirrors it');
+  const qwen4Screen = await bundle('./src/lib/qwen4');
+  const screen = qwen4Screen.QWEN4_LOOP_ENGINE_READY;
+  assert.equal(screen, QWEN4_LOOP_ENGINE_READY, 'src/lib/qwen4.ts mirrors it');
+  assert.equal(QWEN4_LOOP_COMING_LABEL, /LOOP_COMING_LABEL = "([^"]+)"/.exec(family)[1]);
+  // while it is false: on is written as off (no key, no flags), off changes nothing
+  const path = '/m/Qwen4-35B-A3B-Loop.safetensors';
+  const coming = qwen4WithLoop(q4Cfg, 'on', path);
+  assert.equal(coming[QWEN4_LOOP_KEY], undefined);
+  assert.deepEqual(coming.args, q4Cfg.args);
+  assert.equal(qwen4LoopChoice(coming), 'off');
+  // a key an earlier version saved is taken out when the choice is written as off
+  const saved = qwen4WithLoop(q4Cfg, 'on', path, true);
+  assert.equal(qwen4LoopChoice(saved), 'on');
+  const stripped = qwen4WithLoop(saved, 'off', null);
+  assert.equal(stripped[QWEN4_LOOP_KEY], undefined);
+  assert.deepEqual(stripped.args, q4Cfg.args);
+  // the screens: disabled select with the coming label, nothing sent to Download or Load while it is false
+  const models = src('src/components/NativeModels.tsx');
+  assert.match(models, /disabled=\{disabled \|\| !QWEN4_LOOP_ENGINE_READY\}/);
+  assert.match(models, /tr\(QWEN4_LOOP_ENGINE_READY \? "Loop \(2 steps\)" : "Loop \(2 steps\) - coming soon"\)/);
+  assert.match(models, /q4Own && QWEN4_LOOP_ENGINE_READY && q4Loop !== \(installed\?\.q4Loop \?\? 'off'\)/);
+  assert.match(src('src/components/NativeSettings.tsx'), /disabled=\{field\.supported === false \|\| !QWEN4_LOOP_ENGINE_READY\}/);
+  assert.match(src('server/native-control.mjs'), /QWEN4_LOOP_ENGINE_READY\?args\.values\?\.q4_loop:/);
+  assert.equal(qwen4Screen.nativeFieldShown('q4_loop', { isLing: false, isQwen4: true, ownQuant4: true }), true, 'visible, not hidden');
 });

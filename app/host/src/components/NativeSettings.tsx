@@ -10,7 +10,7 @@ import { draftingChoices } from '../lib/drafting';
 import { NativeMcpEditor } from './NativeMcpEditor';
 import { choiceOptions, choiceValue, isNumberChoice, withChoice } from '../lib/speed-choice';
 import { HY4_FAMILY, INKLING_FAMILY, LING_FAMILY } from '../lib/native-catalog';
-import { QWEN4_FAMILY, QWEN4_EFFORT_CHOICES, nativeFieldShown } from '../lib/qwen4';
+import { QWEN4_FAMILY, QWEN4_EFFORT_CHOICES, QWEN4_LOOP_ENGINE_READY, nativeFieldShown } from '../lib/qwen4';
 /** Native engine fields that apply only to the Qwen Flash-Next engine (strata-hy4 ignores them). */
 const HY4_HIDDEN_FIELDS = new Set(['mtp', 'batchMtp', 'layer_split', 'gpu_order', 'split_skip_if_fits', 'vram_elastic', 'vram_reserve_mib', 'prompt_cache_spread', 'vision_tokens', 'vision_min_tokens', 'parallel', 'effort_position', 'anthropic_thinking']);
 /** Native engine fields that Inkling-2-Mini (strata-inkling) ignores — no thinking mode, and `parallel` (1..64) IS shown! */
@@ -165,8 +165,8 @@ function NativeFieldInput({ field, value, onChange }: {
         return <Select disabled={field.supported === false} ariaLabel={tr(field.label)} value={value ?? 'off'} options={[{ value: 'off', label: tr("Off") }, { value: 'medium', label: tr("Medium") }, ...(value === 'custom' ? [{ value: 'custom', label: tr("Custom (set in the run config)") }] : [])]} onChange={v => onChange(String(v))}/>;
     if (field.id === 'effort')    // Qwen4-35B-A3B's four thinking levels, in words (High is the default)
         return <Select disabled={field.supported === false} ariaLabel={tr(field.label)} value={value ?? 'high'} options={QWEN4_EFFORT_CHOICES.map(c => ({ value: c.value, label: tr(c.label) }))} onChange={v => onChange(String(v))}/>;
-    if (field.id === 'q4_loop')    // Loop (2 steps): Off (the default) or On
-        return <Select disabled={field.supported === false} ariaLabel={tr(field.label)} value={value ?? 'off'} options={[{ value: 'off', label: tr("Off") }, { value: 'on', label: tr("On") }]} onChange={v => onChange(String(v))}/>;
+    if (field.id === 'q4_loop')    // Loop (2 steps): Off (the default) or On; disabled ("coming soon") until the engine supports it
+        return <Select disabled={field.supported === false || !QWEN4_LOOP_ENGINE_READY} ariaLabel={tr(field.label)} value={QWEN4_LOOP_ENGINE_READY ? value ?? 'off' : 'off'} options={[{ value: 'off', label: tr("Off") }, { value: 'on', label: tr("On") }]} onChange={v => onChange(String(v))}/>;
     if (field.type === 'enum')
         return <Select disabled={field.supported === false} ariaLabel={tr(field.label)} value={value ?? ''} options={[{ value: '', label: 'Default' }, ...(field.choices ?? []).map(v => ({ value: v, label: v }))]} onChange={v => onChange(v || null)}/>;
     if (field.type === 'number')

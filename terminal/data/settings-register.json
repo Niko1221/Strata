@@ -70475,7 +70475,7 @@
    "family": "qwen4-35b-a3b",
    "status": "opt-in",
    "default": "off",
-   "note": "Qwen4-35B-A3B Loop adapter (2 steps): thinks each word twice. Slower, a bit more accurate. It has no effect while Effort is Off (the Loop file is strata_dual_coda_loop_v1 with bypass_effort_off). Strata's own builds only. On downloads the Loop file (Qwen4-35B-A3B-Loop.safetensors, 147 MB) and counts it in the memory plan; off leaves it out of the download and the plan",
+   "note": "COMING SOON (not in this release: Loop stays off until the engine support lands, qwen4_family.LOOP_ENGINE_READY). Qwen4-35B-A3B Loop adapter (2 steps): thinks each word twice. Slower, a bit more accurate. It has no effect while Effort is Off (the Loop file is strata_dual_coda_loop_v1 with bypass_effort_off). Strata's own builds only. On downloads the Loop file (Qwen4-35B-A3B-Loop.safetensors, 147 MB) and counts it in the memory plan; off leaves it out of the download and the plan",
    "where": {
     "terminal/strata_cli/launch/cmd.py": "It has no effect while --effort is off",
     "terminal/strata_control/qwen4_family.py": "LOOP_HELP"
@@ -70559,7 +70559,7 @@
    "family": "qwen4-35b-a3b",
    "status": "opt-in",
    "default": "off",
-   "note": "the Loop file and its step count, made from the run config key `qwen4_loop` at the start (only when Loop is on); provisional until CORE-API.md",
+   "note": "COMING SOON (not in this release: Loop stays off until the engine support lands, qwen4_family.LOOP_ENGINE_READY). the Loop file and its step count, made from the run config key `qwen4_loop` at the start (only when Loop is on); provisional until CORE-API.md",
    "where": {
     "terminal/strata_control/qwen4_family.py": "ENGINE_LOOP_STEPS_FLAG",
     "terminal/serve/qwen4_kind.py": "ENGINE_LOOP_STEPS_FLAG"
@@ -70616,7 +70616,7 @@
    "family": "qwen4-35b-a3b",
    "status": "opt-in",
    "default": "absent (Loop off)",
-   "note": "the Loop file's path in the run config, present only when Loop is on; serve makes `--loop FILE --loop-steps 2` from it at the start",
+   "note": "COMING SOON (not in this release: Loop stays off until the engine support lands, qwen4_family.LOOP_ENGINE_READY). the Loop file's path in the run config, present only when Loop is on; serve makes `--loop FILE --loop-steps 2` from it at the start",
    "where": {
     "terminal/strata_control/qwen4_family.py": "LOOP_CONFIG_KEY = \"qwen4_loop\"",
     "terminal/serve/qwen4_kind.py": "qwen4_family.LOOP_CONFIG_KEY"
@@ -70651,7 +70651,7 @@
    "family": "qwen4-35b-a3b",
    "status": "opt-in",
    "default": "off",
-   "note": "setup's Loop choice for Qwen4-35B-A3B: on fetches Qwen4-35B-A3B-Loop.safetensors (147 MB) and writes the run config key `qwen4_loop` and the engine's loop flags; off (the default) fetches and writes nothing",
+   "note": "COMING SOON (not in this release: Loop stays off until the engine support lands, qwen4_family.LOOP_ENGINE_READY). setup's Loop choice for Qwen4-35B-A3B: on fetches Qwen4-35B-A3B-Loop.safetensors (147 MB) and writes the run config key `qwen4_loop` and the engine's loop flags; off (the default) fetches and writes nothing",
    "where": {
     "terminal/setup.py": "ap.add_argument(\"--loop\""
    }

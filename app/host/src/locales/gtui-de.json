@@ -122,5 +122,7 @@
  "q419": "Sehr hoch",
  "q420": "Auto: Die Engine lädt die MTP-Entwurfsebene nur dort, wo sie auf diesem PC Antworten beschleunigt (sie prüft das beim Start). Ein erzwingt sie, Aus lädt sie nie. Die Datei ist 0,4 GB groß.",
  "q421": "Ultra",
- "q422": "Unsloths GGUF-Variante, von der Community unterstützt. Das Setup bereitet sie für die Engine vor, das dauert einige Minuten."
+ "q422": "Unsloths GGUF-Variante, von der Community unterstützt. Das Setup bereitet sie für die Engine vor, das dauert einige Minuten.",
+ "q423": "Loop (2 Schritte) - bald verfügbar",
+ "q424": "Bald verfügbar: Loop (2 Schritte) braucht Engine-Unterstützung, die in dieser Version noch nicht enthalten ist. Es bleibt vorerst aus."
 }

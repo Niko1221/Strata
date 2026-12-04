@@ -50,6 +50,17 @@ LOOP_WORDS = "Loop (2 steps): thinks each word twice. Slower, a bit more accurat
 #: the Loop file's format is strata_dual_coda_loop_v1 with bypass_effort_off = true: when Effort is Off the engine bypasses the loop, so the option has no effect there (Q4-LOOP sends the flags)
 LOOP_BYPASS_EFFORT_OFF = True
 LOOP_HELP = LOOP_WORDS + " It has no effect while Effort is Off."
+#: THE Loop switch.  False = Loop is shown as "coming" and disabled everywhere (setup, `strata launch`, the catalog row, serve, the app): `--loop on` warns once and behaves as off (no qwen4_loop key,
+#: no --loop / --loop-steps arguments, no Loop file download).  Flip to True when Q4-LOOP's engine flags are in ENGINE_FILE_FLAGS["loop"] / ENGINE_LOOP_STEPS_FLAG (the app mirrors this word in
+#: app/host/server/qwen4.mjs and src/lib/qwen4.ts; the host test pins them to each other).
+LOOP_ENGINE_READY = False
+LOOP_COMING_NOTE = "Loop (2 steps) is coming: its engine support is not in this release yet, so it stays off."
+LOOP_COMING_LABEL = "Loop (2 steps) - coming soon"
+
+
+def loop_word(word) -> str:
+    """The Loop choice that counts: "on" only when asked for AND the engine supports it (LOOP_ENGINE_READY); anything else is "off"."""
+    return "on" if str(word or "").lower() == "on" and LOOP_ENGINE_READY else "off"
 #: Q4-INTAKE vendors these (the tiktoken tokenizer and the chat template of the HF repo); the names are provisional until it reports
 TOKENIZER_FILE = "tokenizer.json"
 CHAT_TEMPLATE_FILE = "chat_template.jinja"

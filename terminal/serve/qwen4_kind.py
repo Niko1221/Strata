@@ -119,6 +119,12 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             args += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto", gguf=gguf)
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     flag = qwen4_family.ENGINE_FILE_FLAGS["loop"]
+    if not qwen4_family.LOOP_ENGINE_READY:                               # Loop is coming: an old config's key and flags are ignored
+        if loop or flag in args:
+            args = _without(args, (flag, qwen4_family.ENGINE_LOOP_STEPS_FLAG))
+            if announce:
+                print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_COMING_NOTE}", flush=True)
+        loop = None
     if loop and flag not in args and Path(str(loop)).is_file():          # (setup also writes the flags into the arguments: then they are there already, once)
         args += [flag, str(loop), qwen4_family.ENGINE_LOOP_STEPS_FLAG, str(qwen4_family.LOOP_STEPS)]
         if announce:

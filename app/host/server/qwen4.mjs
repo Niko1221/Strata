@@ -39,6 +39,11 @@ export const QWEN4_LOOP_KEY = 'qwen4_loop';
 export const QWEN4_LOOP_STEPS = 2;
 export const QWEN4_LOOP_FLAGS = Object.freeze({ file: '--loop', steps: '--loop-steps' });
 export const QWEN4_LOOP_CHOICES = ['off', 'on'];
+/** THE Loop switch (mirrors terminal/strata_control/qwen4_family.py LOOP_ENGINE_READY and src/lib/qwen4.ts; tests/qwen4-family.test.mjs pins the three together). False: Loop is shown as "coming soon" and disabled,
+ *  a request for `on` is written as off (no key, no flags, no download) and a saved key is stripped at the next Load. Flip to true when Q4-LOOP's engine flags land. */
+export const QWEN4_LOOP_ENGINE_READY = false;
+export const QWEN4_LOOP_COMING_LABEL = 'Loop (2 steps) - coming soon';
+export const QWEN4_LOOP_COMING_NOTE = 'Coming soon: Loop (2 steps) needs engine support that is not in this release yet. It stays off for now.';
 /** The Loop choice of a saved run config as the menu says it: on when the key names a file, else off. */
 export const qwen4LoopChoice = config => typeof config?.[QWEN4_LOOP_KEY] === 'string' && config[QWEN4_LOOP_KEY] ? 'on' : 'off';
 /** `args` without the Loop file and its step count. */
@@ -53,8 +58,8 @@ export function withoutQwen4Loop(args) {
 /** The args with Loop on (the two flags last) or off (none of them). */
 export const qwen4LoopArgs = (args, path) => path ? [...withoutQwen4Loop(args), QWEN4_LOOP_FLAGS.file, String(path), QWEN4_LOOP_FLAGS.steps, String(QWEN4_LOOP_STEPS)] : withoutQwen4Loop(args);
 /** A run config with the Loop choice written: on = the key and the two flags in "args" and "user_args" (so a later setup run or Load keeps them), off = none of them. */
-export function qwen4WithLoop(config, choice, path) {
-  const on = choice === 'on' && !!path;
+export function qwen4WithLoop(config, choice, path, ready = QWEN4_LOOP_ENGINE_READY) {
+  const on = choice === 'on' && ready && !!path;
   let user = setUserFlag(captureUserArgs(config), QWEN4_LOOP_FLAGS.file, on ? path : null);
   user = setUserFlag(user, QWEN4_LOOP_FLAGS.steps, on ? QWEN4_LOOP_STEPS : null);
   const next = { ...config, args: withoutQwen4Loop(config.args) };
