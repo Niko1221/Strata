@@ -5065,21 +5065,25 @@ __global__ void __launch_bounds__(THREADS) persist_kernel(PArgs f) {
     {
         const int d0 = b * UPC;
         const int ur = tid >> 1, uh = tid & 1, uc = ur / UPC, udd = ur - uc * UPC, ui = uc * N + d0 + udd;
-        const uint4* w4u = reinterpret_cast<const uint4*>(a0.w_up + (size_t) ui * LR) + uh * 20;
+        // A thread pair splits the hc_lr row in halves of UPH chunks of 8: Flash-Next (hc_lr 320) 20 chunks read five a
+        // batch, as before; q4_lite (hc_lr 256) 16 chunks, four a batch (it read 20 chunks a half before: past the row).
+        constexpr int UPH = LR / 16, UPB = UPH % 5 == 0 ? 5 : 4;
+        static_assert(LR % 16 == 0 && UPH % UPB == 0, "persistent hc read: hc_lr must split into halves of whole batches");
+        const uint4* w4u = reinterpret_cast<const uint4*>(a0.w_up + (size_t) ui * LR) + uh * UPH;
         A v[T];
 #pragma unroll
         for (int k = 0; k < T; ++k) v[k] = 0;
 #pragma unroll 1
-        for (int j0 = 0; j0 < 20; j0 += 5) {   // five chunks a batch (all twenty at once costs registers)
-            uint4 w[5];
+        for (int j0 = 0; j0 < UPH; j0 += UPB) {   // UPB chunks a batch (all of them at once costs registers)
+            uint4 w[UPB];
 #pragma unroll
-            for (int q = 0; q < 5; ++q) w[q] = __ldg(w4u + j0 + q);
+            for (int q = 0; q < UPB; ++q) w[q] = __ldg(w4u + j0 + q);
 #pragma unroll
-            for (int q = 0; q < 5; ++q)
+            for (int q = 0; q < UPB; ++q)
 #pragma unroll
                 for (int k = 0; k < T; ++k) {
-                    if constexpr (DP) v[k] += dot8d(w[q], &lo[k][uh * 160] + (j0 + q) * 8);
-                    else v[k] += dot8(w[q], &lo[k][uh * 160] + (j0 + q) * 8);
+                    if constexpr (DP) v[k] += dot8d(w[q], &lo[k][uh * (LR / 2)] + (j0 + q) * 8);
+                    else v[k] += dot8(w[q], &lo[k][uh * (LR / 2)] + (j0 + q) * 8);
                 }
         }
         float acc[T];
@@ -5290,8 +5294,8 @@ void fused_gr_persist_init() {
         return;
     }
     if (max_t == 0) {
-        std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST=1 is off here: 80 blocks are not resident at once on %d "
-                             "multiprocessors (the check timed out)\n", dev, mp);
+        std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST=1 is off here: %d blocks are not resident at once on %d "
+                             "multiprocessors (the check timed out)\n", dev, hcp::NB, mp);
         return;
     }
     st.max_t = max_t;
