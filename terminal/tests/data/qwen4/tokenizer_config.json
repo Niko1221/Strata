@@ -1,4 +1,5 @@
 {
+  "add_bos_token": false,
   "add_prefix_space": false,
   "added_tokens_decoder": {
     "248044": {
@@ -291,13 +292,6 @@
   "clean_up_tokenization_spaces": false,
   "eos_token": "<|im_end|>",
   "errors": "replace",
-  "model_max_length": 1048576,
-  "pad_token": "<|endoftext|>",
-  "split_special_tokens": false,
-  "tokenizer_class": "Qwen4Tokenizer",
-  "unk_token": null,
-  "add_bos_token": false,
-  "pretokenize_regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
   "extra_special_tokens": {
     "audio_bos_token": "<|audio_start|>",
     "audio_eos_token": "<|audio_end|>",
@@ -307,10 +301,53 @@
     "vision_bos_token": "<|vision_start|>",
     "vision_eos_token": "<|vision_end|>"
   },
-  "auto_map": {
-    "AutoTokenizer": [
-      "tokenization_qwen4.Qwen4Tokenizer",
-      null
-    ]
-  }
+  "model_input_names": [
+    "input_ids",
+    "attention_mask"
+  ],
+  "model_max_length": 1048576,
+  "pad_token": "<|endoftext|>",
+  "pretokenize_regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+  "response_template": {
+    "defaults": {
+      "role": "assistant"
+    },
+    "start_anchor": "<|im_start|>assistant\n",
+    "fields": {
+      "reasoning_content": {
+        "open": "<think>",
+        "close": "</think>",
+        "content": "text"
+      },
+      "tool_calls": {
+        "open_pattern": "<tool_call>\\r?\\n<function=(?P<name>.*?)>",
+        "close": "</tool_call>",
+        "repeats": true,
+        "content": "xml-inline",
+        "content_args": {
+          "tag_pattern": "<parameter=(?P<key>.*?)>\\r?\\n(?P<value>.*?)\\r?\\n</parameter>",
+          "value_parser": {
+            "name": "text",
+            "args": {
+              "strip": false
+            }
+          }
+        },
+        "transform": {
+          "type": "function",
+          "function": {
+            "name": "{name}",
+            "arguments": "{content}"
+          }
+        }
+      },
+      "content": {
+        "close_pattern": "<\\|im_end\\|>\\s*",
+        "content": "text"
+      }
+    }
+  },
+  "split_special_tokens": false,
+  "tokenizer_class": "TokenizersBackend",
+  "unk_token": null
 }
