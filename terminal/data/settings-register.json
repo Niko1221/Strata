@@ -58115,6 +58115,84 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_PF_I8_DIR",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_moe.cu",
+     "line": 1461,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_moe.cu",
+     "line": 1461,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f2fb0fef81",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "f2fb0fef81",
+   "last_date": "2026-12-04",
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "strata-q4-lite on HIP gfx11 / gfx12: 0 runs the dense int8 GEMM on the shared-memory tile instead of the register-direct kernel (q4_moe_i8_direct.inc); default 1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_PF_I8_DIRX",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_moe_i8_host.inc",
+     "line": 35,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_moe_i8_host.inc",
+     "line": 35,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "9fd631cf99",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "9fd631cf99",
+   "last_date": "2026-12-04",
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "strata-q4-lite on HIP gfx11 / gfx12: 0 runs the routed experts of prompt batches on the shared-memory int8 tile instead of the register-direct kernel; default 1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_PF_I8_MOE",
    "backends": [
     "cuda-hip"
@@ -58144,6 +58222,39 @@
    "status": "opt-in",
    "owner": "q4lite",
    "note": "strata-q4-lite: overrides STRATA_Q4_PF_I8 for the routed experts only (0 off, 1 two int8 slices, 2 one).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_PF_I8_TRUNK",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 187,
+     "backend": "hip",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f2fb0fef81",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "f2fb0fef81",
+   "last_date": "2026-12-04",
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "strata-q4-lite on HIP gfx11 / gfx12 with STRATA_Q4_PF_I8 on: 0 keeps the trunk projections of prompt batches (GDN in / out, attention, hyper-connection, PLE) on Ling's fp16 WMMA GEMM instead of the register-direct int8 kernel (default 1: the int8 kernel).",
    "retire_after": "",
    "retired_in": ""
   },
