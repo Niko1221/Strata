@@ -107,8 +107,8 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--info") o.info = true;
         else if (a == "--profile") o.profile = true;
         else if (a == "--version") o.version = true;
-        else if (a == "--loop") o.loop_passes = std::atoi(next());
-        else if (a == "--loop-file") o.loop_file = next();
+        else if (a == "--loop" || a == "--loop-passes") o.loop_passes = std::atoi(next());   // (--loop-passes / --loop-adapter: the names the other engines and the app use)
+        else if (a == "--loop-file" || a == "--loop-adapter") o.loop_file = next();
         else if (a == "--loop-coda") o.loop_coda = next();
         else if (const int ar = ignored_flag_arity(a); ar >= 0) {
             std::string w = a;
@@ -193,6 +193,7 @@ int main(int argc, char** argv) {
     eo.capture = o.capture;
     if (o.serve) eo.logits_rows = 16;   // the serve loop asks for the last row only
     eo.profile = o.profile || std::getenv("STRATA_Q4_PROFILE") != nullptr;
+    if (!o.loop_file.empty() && o.loop_passes == 0) o.loop_passes = 2;   // --loop-adapter FILE alone: the default 2 steps
     if (o.loop_passes >= 2) {   // the owner's Loop; CUDA graphs and MTP are off while it runs
         if (o.loop_file.empty()) { std::fprintf(stderr, "--loop %d needs --loop-file Qwen4-35B-A3B-Loop.safetensors\n", o.loop_passes); return 2; }
         std::string tier = man.tier;
