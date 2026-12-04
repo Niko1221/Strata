@@ -41,7 +41,7 @@ struct ElasticOptions {
     // the SSD tier: pinned RAM the tier may hold for experts (0: no limit, every expert not on the card is in RAM).  The coldest experts beyond it stay in the model file and are
     // read into a pinned ring when a layer selects them (ExpertStager).  kv_reserve_bytes: what the KV pools can still take from the card prefix (their home in RAM).
     uint64_t ram_budget_bytes = 0;
-    int ring_slots = 0;                       // slots of the pinned ring of the SSD tier (0: n_exp = 256; each slot is one expert slab, up to 1.7 MB)
+    int ring_slots = 0;                       // slots of the pinned ring of the SSD tier (0: 1024; each slot is one expert slab, up to 1.7 MB)
     uint64_t kv_reserve_bytes = 0;
     std::string path;                         // the model file (for the SSD reads)
     bool quiet = false;

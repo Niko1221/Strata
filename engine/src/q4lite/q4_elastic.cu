@@ -195,7 +195,13 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         I.arena_lo = I.slab_floor(lo_raw);
         const uint64_t home = P - I.arena_lo;
         const uint64_t room = opt.ram_budget_bytes > home ? opt.ram_budget_bytes - home : 0;
-        const uint64_t want_R = std::min<uint64_t>(I.total, P + room);
+        uint64_t want_R = std::min<uint64_t>(I.total, P + room);
+        if (want_R < I.total) {   // some experts stay on the drive: the pinned ring (default 1024 slots, measured: 256 slots read 2.4 GiB and decoded 40.5 tok/s, 2048 read 0.9 GiB and decoded 48.1) comes out of the same budget
+            uint64_t max_body0 = 0;
+            for (size_t z = 0; z < n; ++z) max_body0 = std::max<uint64_t>(max_body0, model.experts[z].body_bytes);
+            const uint64_t ring_bytes = static_cast<uint64_t>(std::max<int>(cfg.n_exp, opt.ring_slots > 0 ? opt.ring_slots : 1024)) * ((max_body0 + 4095) / 4096 * 4096);
+            want_R = std::min<uint64_t>(I.total, P + (room > ring_bytes ? room - ring_bytes : 0));
+        }
         if (want_R < I.total) {   // the last whole slab that ends within the budget
             R = P;
             for (size_t z = 0; z < n; ++z) if (I.end[z] <= want_R && I.end[z] > R) R = I.end[z];
@@ -221,7 +227,7 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         uint64_t max_body = 0;
         for (size_t z = 0; z < n; ++z) max_body = std::max<uint64_t>(max_body, model.experts[z].body_bytes);
         I.stride = static_cast<size_t>((max_body + I.align - 1) / I.align * I.align);
-        I.slots = std::max<int>(cfg.n_exp, opt.ring_slots);   // a layer selects at most n_exp distinct experts; more slots keep the experts of earlier tokens
+        I.slots = std::max<int>(cfg.n_exp, opt.ring_slots > 0 ? opt.ring_slots : 1024);   // a layer selects at most n_exp distinct experts; more slots keep the experts of earlier tokens
         I.slot_owner.assign(static_cast<size_t>(I.slots), -1);
         I.slot_stamp.assign(static_cast<size_t>(I.slots), 0);
         if (cudaMallocHost(reinterpret_cast<void**>(&I.ring), I.stride * static_cast<size_t>(I.slots)) != cudaSuccess) { I.ring = nullptr; (void) cudaGetLastError(); err = "pinned ring for the SSD tier"; return false; }

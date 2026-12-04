@@ -76,7 +76,7 @@ struct Opts {
     int elastic = -1;                   // --elastic on|kv|off|auto (default auto: on when the driver has virtual memory; kv: only the KV pools are elastic, chunks from the driver)
     int vram_cap_mib = 0;               // --vram-cap-mib N: tests: an emulated card of N MiB (a ballast holds the rest)
     int kv_init_cells = 8192;           // --kv-init-cells N: KV cells mapped at start with --elastic
-    int ring_slots = 0;                 // --ring-slots N: slots of the SSD tier's pinned ring (default 256)
+    int ring_slots = 0;                 // --ring-slots N: slots of the SSD tier's pinned ring (default 1024)
     long long ram_budget_mib = -1;      // --ram-budget-mib N: pinned RAM the expert tier may hold; the coldest experts beyond it are read from the model file (the SSD tier). -1 auto: physical RAM less 10 GiB; 0: no limit
 };
 
