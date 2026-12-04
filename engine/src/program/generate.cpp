@@ -6592,6 +6592,21 @@ int main(int argc, char** argv) {
                 for (int64_t l = 0; l < elay.n_layers; ++l)
                     experts_ram += elay.blob_bytes(l) * (uint64_t) elay.n_expert;
             }
+#if defined(STRATA_WITH_LOOP) && !defined(_WIN32) && !defined(__APPLE__) && !defined(STRATA_GPU_METAL)   // STRATA_WITH_LOOP is defined by the q4_lite geometry only: every other build compiles the text it had
+            {   // the owner's rule (12-04): RAM before the drive.  The RAM copy of the experts is only the complement of what the card's cache holds (pin_cache_complement), so the experts the
+                // card will hold do not count against the table.  The cache is sized later: estimate it from the free VRAM now, less the reserve and 6 GiB for the trunk, the K/V, the drafter and
+                // the graphs, and take 60 % of that; never below a quarter of the experts.  A wrong guess only shrinks the RAM copy (the soft mode reads the rest from the files), it never fails
+                // a load.  Not on Windows (error 1453 on a locked table that took the lockable memory, 2026-10-26).
+                size_t fb_p = 0, tb_p = 0;
+                if (experts_ram > 0 && cudaMemGetInfo(&fb_p, &tb_p) == cudaSuccess) {
+                    const uint64_t keep = (uint64_t) (std::max(o.vram_reserve_mib, 0) + 6144) << 20;
+                    const uint64_t card_est = fb_p > keep ? (uint64_t) ((double) (fb_p - keep) * 0.6) : 0;
+                    experts_ram = std::max<uint64_t>(experts_ram > card_est ? experts_ram - card_est : 0, experts_ram / 4);
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+#endif
             if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30)) {
                 ple_table.close();
                 pio.mode = strata::kernels::PleIo::Mmap;
