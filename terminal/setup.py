@@ -11913,7 +11913,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
             say(f"  {i}) {c // 1024}K tokens" + ("   (recommended)" if c == qwen4_family.DEFAULT_CONTEXT else ""))
         ctx = ctxs[int(ask("Context?", [str(i) for i in range(1, len(ctxs) + 1)], str(ctxs.index(qwen4_family.DEFAULT_CONTEXT) + 1), a.yes)) - 1]
     if ctx > qwen4_family.MAX_CONTEXT:
-        warn(f"{ctx} tokens is beyond the {qwen4_family.MAX_CONTEXT} the model was trained for")
+        warn(f"{ctx} tokens is beyond the {qwen4_family.MAX_CONTEXT} tokens the model is built for")
     ok(f"context: {ctx} tokens")
     tag = run_tag(a, family, fam, model)
     folder = qwen4_folder(a)
