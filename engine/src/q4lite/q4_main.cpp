@@ -186,8 +186,7 @@ int main(int argc, char** argv) {
         const bool dok = f.validate_directory(derr);
         std::printf("expert directory: %s%s\n", dok ? "ok" : "BAD: ", dok ? "" : derr.c_str());
         std::printf("%s", describe_profile(f).c_str());
-        std::printf("prefill chunk limit: %d tokens (--max-tokens above it is clamped; attention kernel limit)
-", kMaxChunk);
+        std::printf("prefill chunk limit: %d tokens (--max-tokens above it is clamped; attention kernel limit)\n", kMaxChunk);
         return dok ? 0 : 1;
     }
 
