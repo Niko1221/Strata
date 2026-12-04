@@ -773,6 +773,17 @@ class Helpers(unittest.TestCase):
         schema = next(t for t in M.tool_defs(models, families, contexts) if t["name"] == "strata_install")["inputSchema"]["properties"]
         self.assertEqual(schema["mtp"]["enum"], ["on", "off"])
 
+    def test_every_context_memory_format_the_app_offers_for_qwen4_reaches_setup(self):
+        # the app's Context memory list for Qwen4-35B-A3B is qwen4_family.KV_CHOICES (int8, fp16, k8v4, fp8, q4_0); the tool's schema listed three of them,
+        # so "FP16" or "FP8" ended in `kv must be one of: int8, q4_0, k8v4` before setup ran
+        from strata_control import qwen4_family
+        s = M.Strata(HERE.parent)
+        models, families, contexts, _src = s.tables()
+        schema = next(t for t in M.tool_defs(models, families, contexts) if t["name"] == "strata_install")["inputSchema"]
+        for source, words in qwen4_family.KV_CHOICES.items():
+            for word in words:
+                M.check_schema(schema, {"kv": word})          # raises ToolError for a word the schema refuses
+
     def test_recommendation_follows_ram(self):
         s = M.Strata(HERE.parent)
         gpu = [{"index": 0, "name": "x", "vram_gb": 24.0, "usable": True, "vendor": "nvidia"}]
