@@ -10378,7 +10378,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gdn_chunk.cu",
-     "line": 548,
+     "line": 556,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -10543,7 +10543,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gdn_chunk.cu",
-     "line": 587,
+     "line": 599,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20621,6 +20621,41 @@
    "status": "research",
    "owner": "kernels",
    "note": "The 8-entry slices of the tile-2..4 int8 expert kernel (STRATA_EXPERT_I8's prompt path; two weight rows and one entry of each 8-entry slice per thread; output bit-identical). Not set: on for tile 2 (up to about 1,950 tokens at Flash-Next's shape), off for tiles 3 and above. 1: tiles 2 to 4. 0: off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_I8_PASCAL_GRID",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 6873,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1225"
+   ],
+   "first_commit": "b569fd723b",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "b569fd723b",
+   "last_date": "2026-12-04",
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "1: the sm_61 (Pascal GP102/GP104) int8 expert kernel may take a larger tile with a global grid lookup when the shared table does not fit (PR 7775, Codex). Not set: off, the stock tile pick is used.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -40672,7 +40707,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 13095,
+     "line": 13096,
      "value": "\"1\" if stream else \"0\""
     }
    ],
@@ -56707,18 +56742,31 @@
   {
    "name": "STRATA_Q4_GRAPH",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "hip"
    ],
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 110,
+     "line": 130,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 130,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 132,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 110,
+     "line": 132,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56735,11 +56783,44 @@
    "first_commit": "7c67d64799",
    "first_date": "2026-12-04",
    "since": null,
-   "last_commit": "7c67d64799",
+   "last_commit": "252100fd2c",
    "last_date": "2026-12-04",
    "status": "rollback",
    "owner": "q4lite",
    "note": "strata-q4-lite: 0 turns the CUDA-graph decode segments off (on by default); for finding a graph-capture problem.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_HIP_NO_CHUNK",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_gdn.cu",
+     "line": 190,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "252100fd2c",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "252100fd2c",
+   "last_date": "2026-12-04",
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "strata-q4-lite on HIP: set sends every prompt token through the window kernels instead of the FP32 chunk scan of prefill/gdn_chunk.cu (A/B and bug hunting).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -56751,7 +56832,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 222,
+     "line": 245,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56817,7 +56898,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_engine.cu",
-     "line": 244,
+     "line": 267,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56872,6 +56953,39 @@
    "status": "research",
    "owner": "q4lite",
    "note": "strata-q4-lite: set (or --profile) prints the GPU time of each section; it syncs between sections, so the numbers are relative only.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_TC_MIN_N",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 96,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "16",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "strata-q4-lite on HIP gfx11 / gfx12: the batch size from which prompt batches use Ling's WMMA trunk GEMM (default 16); 0 turns it off (the dp4a / float GEMV runs).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -70742,7 +70856,7 @@
    "family": "qwen4-35b-a3b",
    "status": "opt-in",
    "default": "off",
-   "note": "COMING SOON (not in this release: Loop stays off until the engine support lands, qwen4_family.LOOP_ENGINE_READY). Qwen4-35B-A3B Loop adapter (2 steps): thinks each word twice. Slower (about 40% fewer words per second while writing, prompt reading about half as fast), a little closer to the original model. It has no effect while Effort is Off (the Loop file is strata_dual_coda_loop_v1 with bypass_effort_off). Strata's own builds only. On downloads the Loop file (Qwen4-35B-A3B-Loop.safetensors, 147 MB) and counts it in the memory plan; off leaves it out of the download and the plan",
+   "note": "COMING SOON (not in this release: Loop stays off per model source and graphics-card make until the engine support lands, qwen4_family.LOOP_READY). Qwen4-35B-A3B Loop adapter (2 steps): thinks each word twice. Slower (about 40% fewer words per second while writing, prompt reading about half as fast), a little closer to the original model. It has no effect while Effort is Off (the Loop file is strata_dual_coda_loop_v1 with bypass_effort_off). Strata's own builds only. On downloads the Loop file (Qwen4-35B-A3B-Loop.safetensors, 147 MB) and counts it in the memory plan; off leaves it out of the download and the plan",
    "where": {
     "terminal/strata_cli/launch/cmd.py": "It has no effect while --effort is off",
     "terminal/strata_control/qwen4_family.py": "LOOP_HELP"
@@ -70826,10 +70940,10 @@
    "family": "qwen4-35b-a3b",
    "status": "opt-in",
    "default": "off",
-   "note": "COMING SOON (not in this release: Loop stays off until Q4-LOOP's engine support is merged, qwen4_family.LOOP_ENGINE_READY). The Loop file, 2 passes, the coda (compact only for the Compact build, universal for Balanced, Ultra and UD-Q4_K_XL) and the server's --loop-direct-t1, made from the run config key `qwen4_loop` at the start (only when Loop is on; off passes nothing)",
+   "note": "COMING SOON (not in this release: Loop stays off per model source and graphics-card make until Q4-LOOP's engine support is merged, qwen4_family.LOOP_READY). The Loop file, 2 passes, the coda (compact only for the Compact build, universal for Balanced, Ultra and UD-Q4_K_XL) and the server's --loop-direct-t1, made from the run config key `qwen4_loop` at the start (only when Loop is on; off passes nothing)",
    "where": {
     "terminal/strata_control/qwen4_family.py": "ENGINE_LOOP_DIRECT_FLAG",
-    "terminal/serve/qwen4_kind.py": "ENGINE_LOOP_FLAGS"
+    "terminal/serve/qwen4_kind.py": "ALL_LOOP_FLAGS"
    }
   },
   {
@@ -70883,7 +70997,7 @@
    "family": "qwen4-35b-a3b",
    "status": "opt-in",
    "default": "absent (Loop off)",
-   "note": "COMING SOON (not in this release: Loop stays off until the engine support lands, qwen4_family.LOOP_ENGINE_READY). the Loop file's path in the run config, present only when Loop is on; serve makes `--loop-adapter FILE --loop-passes 2 --loop-coda C --loop-direct-t1` from it at the start",
+   "note": "COMING SOON (not in this release: Loop stays off per model source and graphics-card make until the engine support lands, qwen4_family.LOOP_READY). the Loop file's path in the run config, present only when Loop is on; serve makes `--loop-adapter FILE --loop-passes 2 --loop-coda C --loop-direct-t1` from it at the start",
    "where": {
     "terminal/strata_control/qwen4_family.py": "LOOP_CONFIG_KEY = \"qwen4_loop\"",
     "terminal/serve/qwen4_kind.py": "qwen4_family.LOOP_CONFIG_KEY"
@@ -70918,7 +71032,7 @@
    "family": "qwen4-35b-a3b",
    "status": "opt-in",
    "default": "off",
-   "note": "COMING SOON (not in this release: Loop stays off until the engine support lands, qwen4_family.LOOP_ENGINE_READY). setup's Loop choice for Qwen4-35B-A3B: on fetches Qwen4-35B-A3B-Loop.safetensors (147 MB) and writes the run config key `qwen4_loop` and the engine's loop flags (--loop-adapter, --loop-passes, --loop-coda, --loop-direct-t1); off (the default) fetches and writes nothing",
+   "note": "COMING SOON (not in this release: Loop stays off per model source and graphics-card make until the engine support lands, qwen4_family.LOOP_READY). setup's Loop choice for Qwen4-35B-A3B: on fetches Qwen4-35B-A3B-Loop.safetensors (147 MB) and writes the run config key `qwen4_loop` and the engine's loop flags (--loop-adapter, --loop-passes, --loop-coda, --loop-direct-t1); off (the default) fetches and writes nothing",
    "where": {
     "terminal/setup.py": "ap.add_argument(\"--loop\""
    }

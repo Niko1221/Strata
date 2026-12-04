@@ -202,6 +202,7 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     const auto t0 = std::chrono::steady_clock::now();
     cfg = f.cfg();
     if (cudaSetDevice(opt.device) != cudaSuccess) { err = "cudaSetDevice failed"; return false; }
+    device_ = opt.device;
     LoaderImpl L(*this, f, opt, err);
     // pass 1: size
     L.dry = true;
@@ -307,6 +308,11 @@ void GpuModel::release() {
     if (d_experts) cudaFree(d_experts);
     if (slab_tab_) cudaFree(const_cast<uint8_t**>(slab_tab_));
     if (h_embed_buf_) cudaFreeHost(h_embed_buf_);
+    if (h_sec4_) cudaFreeHost(h_sec4_);
+    h_sec4_ = nullptr;
+    expert_vram_bytes = expert_host_bytes = 0;
+    experts_vram = experts_host = 0;
+    expert_in_vram.clear();
     arena_ = sec4_ = nullptr;
     d_experts = nullptr;
     slab_tab_ = nullptr;

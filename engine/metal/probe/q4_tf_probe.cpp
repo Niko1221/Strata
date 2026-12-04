@@ -39,13 +39,19 @@ bool prompt_run(const int64_t* tokens, int64_t n, int64_t pos0, const float* con
                 const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err);
 }  // namespace strata::metal_engine
 
+namespace strata::metal_engine {
+void loop_adapter_set(const char* path, int passes);   // loop.inc
+void loop_coda_set(const char* sel);                  // loop.inc
+}  // namespace strata::metal_engine
+
 namespace {
 struct Job { std::string id; int64_t off = 0; int rows = 0; std::string path; };
 }
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: q4_tf_probe <model-metal.gguf> --ple F --cells N --out DIR --job ID:OFF:ROWS:IDS.txt ...\n"); return 2; }
-    std::string ple_path, outdir = ".";
+    std::string ple_path, outdir = ".", loop_path, loop_coda = "universal";
+    int loop_passes = 2;
     int64_t cells = 8192;
     int K = 256, bench_n = 0;
     std::vector<Job> jobs;
@@ -56,6 +62,9 @@ int main(int argc, char** argv) {
         else if (a == "--out") outdir = argv[i + 1];
         else if (a == "--topk") K = std::atoi(argv[i + 1]);
         else if (a == "--bench") bench_n = std::atoi(argv[i + 1]);
+        else if (a == "--loop-adapter") loop_path = argv[i + 1];
+        else if (a == "--loop-passes") loop_passes = std::atoi(argv[i + 1]);
+        else if (a == "--loop-coda") loop_coda = argv[i + 1];
         else if (a == "--job") {
             Job j;
             std::string s = argv[i + 1];
@@ -70,6 +79,10 @@ int main(int argc, char** argv) {
     }
     setenv("STRATA_METAL_STREAM", "0", 1);
     strata::metal_engine::set_model_shard(argv[1]);
+    if (!loop_path.empty()) {   // the looped core (Qwen4-35B-A3B-Loop.safetensors)
+        strata::metal_engine::loop_coda_set(loop_coda.c_str());
+        strata::metal_engine::loop_adapter_set(loop_path.c_str(), loop_passes);
+    }
     strata::core::SessionState ss;
     std::string err;
     strata::kernels::PleTable table;

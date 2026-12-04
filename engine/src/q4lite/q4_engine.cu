@@ -74,6 +74,10 @@ struct Q4Engine::Impl {
     float *ple_emb = nullptr, *ple_key = nullptr, *ple_kn = nullptr, *ple_qn = nullptr, *ple_val = nullptr, *ple_gv = nullptr, *ple_gvn = nullptr, *ple_hist = nullptr, *ple_tmp = nullptr;
     float *lg = nullptr, *xlast = nullptr;
     float *rot = nullptr, *trot = nullptr, *shr = nullptr, *ple_embr = nullptr;   // FWHT-128 domain copies (all dense S_K weights live in that domain)
+    // embed_tokens on the host (12 GB cards): the S8_K rows of the N tokens are copied to d_embrows, embed_s8k then reads them with the ids 0..N-1 (d_iota)
+    uint8_t *d_embrows = nullptr, *h_embstage = nullptr;
+    int* d_iota = nullptr;
+    size_t embrow_bytes = 0;
     MoeScratch moe;
     unsigned int* rctr = nullptr;   // the fused router's ticket counter
     bool graphs = true, graph_ready = false, gdn_pos_dirty = false, has_ple = false;
@@ -93,6 +97,24 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     if (opt.logits_rows <= 0) opt.logits_rows = opt.max_tokens;
     const Q4Cfg& c = model.cfg;
     if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;
+#if defined(STRATA_USE_HIP)
+    {   // AMD wave32 WMMA (gfx11 / gfx12): the trunk projections of prompt batches go through Ling's WMMA GEMM (exact integer weights, group-scaled hi/lo activations, tc mode 2), as the Ling engine's defaults do;
+        // other AMD targets (RDNA2) keep the dp4a / float GEMV.  STRATA_Q4_TC_MIN_N=0 turns it off, n > 0 sets the batch size from which it is used.
+        cudaDeviceProp dp{};
+        if (cudaGetDeviceProperties(&dp, opt.device) == cudaSuccess && (std::strncmp(dp.gcnArchName, "gfx11", 5) == 0 || std::strncmp(dp.gcnArchName, "gfx12", 5) == 0)) {
+            const char* e = std::getenv("STRATA_Q4_TC_MIN_N");
+            ling32::gpu::g_tc_min_n = e ? std::atoi(e) : 16;
+            ling32::gpu::g_tc_mode = 2;
+            if (std::strncmp(dp.gcnArchName, "gfx12", 5) == 0) {
+                if (ling32::gpu::g_w2_nt == 0) ling32::gpu::g_w2_nt = 4;
+                if (ling32::gpu::g_w2_etn == 0) ling32::gpu::g_w2_etn = 2;
+                if (ling32::gpu::g_w2_pack < 0) ling32::gpu::g_w2_pack = 1;
+            } else {
+                ling32::gpu::g_w2_pack = 0;
+            }
+        }
+    }
+#endif
     Impl& I = *p_;
     I.V = c.V;
     I.ple = ple;
@@ -109,10 +131,23 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
               dalloc(&I.lg, static_cast<size_t>(opt.logits_rows) * c.V, "logits", err) && dalloc(&I.xlast, static_cast<size_t>(opt.logits_rows) * D, "xlast", err) &&
               dalloc(&I.rot, M * HD, "rot", err) && dalloc(&I.trot, M * c.hc_rank, "trot", err) && dalloc(&I.shr, M * c.I_shared, "shr", err);
     if (!ok) return false;
+    if (model.h_embed) {
+        I.embrow_bytes = static_cast<size_t>(D / 256) * 262;
+        std::vector<int> iota(M);
+        for (size_t i = 0; i < M; ++i) iota[i] = static_cast<int>(i);
+        ok = cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_embrows), M * I.embrow_bytes), "embed rows", err) && cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_embstage), M * I.embrow_bytes), "embed stage", err) &&
+             dalloc(&I.d_iota, M, "iota", err) && cu_ok(cudaMemcpy(I.d_iota, iota.data(), M * sizeof(int), cudaMemcpyHostToDevice), "iota H2D", err);
+        if (!ok) return false;
+    }
     bool has_ple = false;
     for (const Layer& l : model.layers) has_ple = has_ple || l.ple.present;
     I.has_ple = has_ple;
+#if defined(STRATA_USE_HIP)
+    // HIP graphs cost more than they save on RDNA (R9700, Compact: 46 tok/s with, 68 without): off unless STRATA_Q4_GRAPH=1
+    I.graphs = std::getenv("STRATA_Q4_GRAPH") != nullptr && std::getenv("STRATA_Q4_GRAPH")[0] == '1';
+#else
     I.graphs = std::getenv("STRATA_Q4_GRAPH") == nullptr || std::getenv("STRATA_Q4_GRAPH")[0] != '0';
+#endif
     if (has_ple) {
         const size_t pe = static_cast<size_t>(c.ple_dim);
         ok = dalloc(&I.ple_emb, M * pe, "ple_emb", err) && dalloc(&I.ple_embr, M * pe, "ple_embr", err) && dalloc(&I.ple_key, M * HD, "ple_key", err) && dalloc(&I.ple_kn, M * HD, "ple_kn", err) && dalloc(&I.ple_qn, M * HD, "ple_qn", err) &&
@@ -164,6 +199,9 @@ void Q4Engine::destroy() {
                     &I.ple_gv, &I.ple_gvn, &I.ple_hist, &I.ple_tmp, &I.lg, &I.xlast, &I.rot, &I.trot, &I.shr, &I.ple_embr};
     for (float** p : fp) if (*p) { cudaFree(*p); *p = nullptr; }
     if (I.d_ids) { cudaFree(I.d_ids); I.d_ids = nullptr; }
+    if (I.d_embrows) { cudaFree(I.d_embrows); I.d_embrows = nullptr; }
+    if (I.d_iota) { cudaFree(I.d_iota); I.d_iota = nullptr; }
+    if (I.h_embstage) { cudaFreeHost(I.h_embstage); I.h_embstage = nullptr; }
     if (I.ridx) { cudaFree(I.ridx); I.ridx = nullptr; }
     if (I.s) { cudaStreamDestroy(I.s); I.s = nullptr; }
     if (I.s2) { cudaStreamDestroy(I.s2); I.s2 = nullptr; }
@@ -229,12 +267,20 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         tprev = std::chrono::steady_clock::now();
     };
     ++prof_calls_;
-    if (!m_->embed.p) { err = "embed_tokens is not on the device (embed_on_host is not wired yet)"; return false; }
+    if (!m_->embed.p && !m_->h_embed) { err = "embed_tokens is neither on the device nor on the host"; return false; }
     if (!cu_ok(cudaMemcpyAsync(I.d_ids, ids, N * sizeof(int), cudaMemcpyHostToDevice, s), "ids H2D", err)) return false;
+    if (!m_->embed.p) {   // host-resident embedding table: gather the rows of the N tokens
+        for (int i = 0; i < N; ++i) {
+            if (ids[i] < 0 || ids[i] >= c.V) { err = "forward: token id out of range"; return false; }
+            std::memcpy(I.h_embstage + static_cast<size_t>(i) * I.embrow_bytes, m_->h_embed + static_cast<size_t>(ids[i]) * I.embrow_bytes, I.embrow_bytes);
+        }
+        if (!cu_ok(cudaMemcpyAsync(I.d_embrows, I.h_embstage, static_cast<size_t>(N) * I.embrow_bytes, cudaMemcpyHostToDevice, s), "embed rows H2D", err)) return false;
+    }
 
     // ---- the pieces of a forward pass: every one is plain kernel launches (no host work, no sync), so a run of them can be captured into a CUDA graph
     auto f_embed = [&](cudaStream_t st) {
-        L::embed_s8k(m_->embed.p, D, I.d_ids, N, I.x, st);
+        if (m_->embed.p) L::embed_s8k(m_->embed.p, D, I.d_ids, N, I.x, st);
+        else L::embed_s8k(I.d_embrows, D, I.d_iota, N, I.x, st);
         L::fwht128(I.x, I.xr, N, D, st);   // the embedding rows are stored in the FWHT-128 domain
         gpu::hc_repeat(I.xr, N, c.hc, D, I.h, st);
     };

@@ -1413,7 +1413,7 @@ bool cur_dev_volta() {
         int major = 0, minor = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        per_dev[dev] = major == 7 && minor == 0 ? 2 : 1;
+        per_dev[dev] = major == 7 && minor < 5 ? 2 : 1;
     }
     return per_dev[dev] == 2;
 #endif

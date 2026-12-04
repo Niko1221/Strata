@@ -117,3 +117,146 @@ kernel void q4m_combine(device const float* ye [[buffer(0)]], device const float
     const float gs = 1.0f / (1.0f + exp(-sg[t]));
     bo[gid] = fma(gs, ysh[gid], s);
 }
+
+// y[t][d] = sum_k w[t][k] * ye[t * topk + k][d] (the routed experts' weighted sum of a prompt chunk; the shared expert is added by the caller); one thread per element
+kernel void q4m_wsum(device const float* ye [[buffer(0)]], device const float* w [[buffer(1)]], device float* y [[buffer(2)]], constant SxArgs& a [[buffer(3)]],
+                     uint gid [[thread_position_in_grid]]) {
+    const uint t = gid / a.n_embd, d = gid % a.n_embd;
+    if (int(t) >= a.n_tok) return;
+    float s = 0.0f;
+    for (int k = 0; k < a.topk; ++k) s += w[t * a.topk + k] * ye[((ulong)t * a.topk + k) * a.n_embd + d];
+    y[gid] = s;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Pairs grouped by expert (prompt chunks, and decode windows of several tokens): the weights of an expert are decoded once per superblock and
+// dotted with up to 8 of the expert's pairs at a time.
+//   sxg buffer (ints): [0, 256) counts, [256, 513) offsets (exclusive scan, 257 entries), [520, 776) cursors, [776, ...) order (pair indices by expert)
+constant int SXG_CNT = 0, SXG_OFF = 256, SXG_CUR = 520, SXG_ORD = 776;
+
+kernel void q4m_g_clear(device int* g [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    if (i < 776) g[i] = 0;
+}
+// ids[p] are experts of this layer (0 .. 255); one thread per pair
+kernel void q4m_g_hist(device const int* ids [[buffer(0)]], device atomic_int* g [[buffer(1)]], constant SxArgs& a [[buffer(2)]], uint p [[thread_position_in_grid]]) {
+    if (int(p) >= a.n_tok * a.topk) return;
+    atomic_fetch_add_explicit(&g[SXG_CNT + ids[p]], 1, memory_order_relaxed);
+}
+// exclusive scan of the 256 counts by one 256-thread group
+kernel void q4m_g_scan(device int* g [[buffer(0)]], uint tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup int part[8];
+    const int c = g[SXG_CNT + tid];
+    const int inc = simd_prefix_inclusive_sum(c);
+    if (lane == 31) part[sg] = inc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int base = 0;
+    for (int i = 0; i < int(sg); ++i) base += part[i];
+    g[SXG_OFF + tid] = base + inc - c;
+    if (tid == 255) g[SXG_OFF + 256] = base + inc;
+}
+kernel void q4m_g_scatter(device const int* ids [[buffer(0)]], device atomic_int* g [[buffer(1)]], constant SxArgs& a [[buffer(2)]], uint p [[thread_position_in_grid]]) {
+    if (int(p) >= a.n_tok * a.topk) return;
+    const int e = ids[p];
+    const int pos = atomic_fetch_add_explicit(&g[SXG_CUR + e], 1, memory_order_relaxed);
+    const int base = atomic_load_explicit(&g[SXG_OFF + e], memory_order_relaxed);
+    atomic_store_explicit(&g[SXG_ORD + base + pos], int(p), memory_order_relaxed);
+}
+
+// 8 pairs of one expert against one weight row: acc[i] += row . x_i, x_i = x + xi[i] * K
+template <int CODE>
+inline void sk_row_dot_g(device const uchar* rowp, int nsb, device const float* x, int K, thread const int* xi, uint lane, thread float* acc) {
+    const int g = lane >> 3, in_g = (lane & 7) * 8, idx0 = g * 64 + in_g;
+    constexpr int SBB = sk_sb_bytes(CODE);
+    for (int sb = 0; sb < nsb; ++sb) {
+        device const uchar* blk = rowp + sb * SBB;
+        const float eff = sk_eff(blk, g);
+        float q[8];
+        sk_load8<CODE>(blk + 6, idx0, q);
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            device const float4* xp = (device const float4*)(x + (ulong)xi[t] * K + sb * 256 + idx0);
+            const float4 xa = xp[0], xb = xp[1];
+            float s = q[0] * xa.x;
+            s += q[1] * xa.y; s += q[2] * xa.z; s += q[3] * xa.w;
+            s += q[4] * xb.x; s += q[5] * xb.y; s += q[6] * xb.z; s += q[7] * xb.w;
+            acc[t] += eff * s;
+        }
+    }
+}
+inline void sk_dot_g_code(int code, device const uchar* rowp, int nsb, device const float* x, int K, thread const int* xi, uint lane, thread float* acc) {
+    switch (code) {
+        case 1: sk_row_dot_g<1>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 2: sk_row_dot_g<2>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 3: sk_row_dot_g<3>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 4: sk_row_dot_g<4>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 5: sk_row_dot_g<5>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 6: sk_row_dot_g<6>(rowp, nsb, x, K, xi, lane, acc); break;
+        case 7: sk_row_dot_g<7>(rowp, nsb, x, K, xi, lane, acc); break;
+        default: sk_row_dot_g<8>(rowp, nsb, x, K, xi, lane, acc); break;
+    }
+}
+
+// gu[p][r] for the pairs of expert gid.y; grid (2 n_ff / 4, 256), 128 threads.  Experts without pairs return at once.
+kernel void q4m_moe_gu_t(device const uchar* sec4 [[buffer(0)]], device const SxDesc* desc [[buffer(1)]], device const int* g [[buffer(2)]],
+                         device const float* xr [[buffer(3)]], device float* gu [[buffer(4)]], constant SxArgs& a [[buffer(5)]],
+                         uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const int e = int(gid.y);
+    const int n = g[SXG_OFF + e + 1] - g[SXG_OFF + e];
+    if (n == 0) return;
+    const int rows = 2 * a.n_ff;
+    const int row = int(gid.x) * 4 + int(tid >> 5);
+    if (row >= rows) return;
+    const uint lane = tid & 31;
+    const SxDesc d = desc[a.layer_base + e];
+    const int nsb = a.n_embd >> 8;
+    device const uchar* rowp = sec4 + d.off + (ulong)(2 * a.n_ff) + (ulong)row * nsb * sk_sb_rt(d.gu_code);
+    for (int j0 = 0; j0 < n; j0 += 8) {
+        int pr[8], xi[8];
+        float acc[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            pr[i] = j0 + i < n ? g[SXG_ORD + g[SXG_OFF + e] + j0 + i] : -1;
+            xi[i] = pr[i] >= 0 ? pr[i] / a.topk : 0;
+            acc[i] = 0.0f;
+        }
+        sk_dot_g_code(d.gu_code, rowp, nsb, xr, a.n_embd, xi, lane, acc);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float v = simd_sum(acc[i]);
+            if (lane == 0 && pr[i] >= 0) gu[(ulong)pr[i] * rows + row] = v;
+        }
+    }
+}
+
+// ye[p][r] for the pairs of expert gid.y; grid (n_embd / 4, 256), 128 threads
+kernel void q4m_moe_dn_t(device const uchar* sec4 [[buffer(0)]], device const SxDesc* desc [[buffer(1)]], device const int* g [[buffer(2)]],
+                         device const float* act [[buffer(3)]], device float* ye [[buffer(4)]], constant SxArgs& a [[buffer(5)]],
+                         uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const int e = int(gid.y);
+    const int n = g[SXG_OFF + e + 1] - g[SXG_OFF + e];
+    if (n == 0) return;
+    const int row = int(gid.x) * 4 + int(tid >> 5);
+    if (row >= a.n_embd) return;
+    const uint lane = tid & 31;
+    const SxDesc d = desc[a.layer_base + e];
+    const int nsb = a.n_ff >> 8;
+    device const uchar* rowp = sec4 + d.off + (ulong)d.dn_off + (ulong)row * nsb * sk_sb_rt(d.dn_code);
+    for (int j0 = 0; j0 < n; j0 += 8) {
+        int pr[8];
+        float acc[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            pr[i] = j0 + i < n ? g[SXG_ORD + g[SXG_OFF + e] + j0 + i] : -1;
+            acc[i] = 0.0f;
+        }
+        int xi[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) xi[i] = pr[i] >= 0 ? pr[i] : 0;
+        sk_dot_g_code(d.dn_code, rowp, nsb, act, a.n_ff, xi, lane, acc);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float v = simd_sum(acc[i]);
+            if (lane == 0 && pr[i] >= 0) ye[(ulong)pr[i] * a.n_embd + row] = v;
+        }
+    }
+}

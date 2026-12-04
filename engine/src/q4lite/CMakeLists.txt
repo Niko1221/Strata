@@ -64,7 +64,8 @@ add_library(q4lite_core STATIC
   ${engine_root}/src/ngram/ple_reader.cpp
   q4_file.cpp
   q4_ple.cpp
-  q4_moe_cpu.cpp)
+  q4_moe_cpu.cpp
+  q4_tier.cpp)
 target_include_directories(q4lite_core PUBLIC ${engine_root}/include ${_zstd_inc})
 target_link_libraries(q4lite_core PUBLIC ${_zstd_link} Threads::Threads)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
@@ -102,7 +103,7 @@ add_library(q4lite_gpu STATIC
   ${_ling}/ling32_kernels.cu ${_ling}/ling32_layers.cu ${_ling}/ling32_moe_tc.cu ${_ling}/ling32_mla_exp.cu ${_ling}/ling32_mla_exp_hip.cu
   ${engine_root}/src/kernels/cuda/mla_latent_attn.cu
   # Qwen4
-  q4_model.cu q4_glue.cu q4_gemv.cu q4_hc.cu q4_router.cu q4_moe.cu q4_loop.cu q4_engine.cu)
+  q4_model.cu q4_glue.cu q4_gemv.cu q4_hc.cu q4_moe.cu q4_loop.cu q4_engine.cu q4_tier.cu)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/q4_mixers_fn.cu")
   # the token mixers: Flash-Next kernels at the q4_lite geometry + q4_gdn / q4_attn (q4_mixer_sources.cmake)
   include(${CMAKE_CURRENT_SOURCE_DIR}/q4_mixer_sources.cmake)

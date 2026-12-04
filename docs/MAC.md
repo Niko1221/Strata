@@ -165,6 +165,22 @@ Gyro-M runs on the same kernels (checked tensor by tensor) but no Mac tested her
 checks the decoder against the format definition and the expert kernels against a double-precision reference.
 `STRATA_METAL_GYRO_TILES=0` turns off the dense-weight tiles.
 
+### Looped Flash-Next (`--loop-adapter`, opt-in)
+
+`--loop-adapter ckpt_final.safetensors [--loop-passes T]` runs a recurrent-depth adapter such as
+[alesha-pro/Looped-Qwen3.8-Flash-Next](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) (268 MB, FP32, no
+change to the model file). The core layers 16..31 run T times (default 2, up to 8) on the same weights and experts. Each extra
+pass keeps its own GDN state and K/V, starts with the adapter's workspace entry, mixes in the previous pass before every layer,
+and adds per-pass LoRAs to the core's projections. The next 8 layers carry their own LoRAs. The sibling `ckpt_final.json`
+supplies the core range, the LoRA alpha and `t_max`. Absent or `null` fields take the defaults (16, 32, 32, no slot clamp). The
+math is the CUDA fork's (`loop_adapter.cu`), with the GDN LoRAs put in the GGUF's value-head order (llama.cpp tiles the heads;
+the checkpoint groups them). `engine/metal/tests/loop_parity.cpp` checks the kernels against a double-precision reference and
+the head map against the converter's permutation. Without `--loop-adapter` nothing of it is loaded or encoded.
+
+Each token reads 64 layers' experts instead of 48, so decode is slower. Limits: the prompt is read in decode windows (no prompt
+chain or prompt GEMMs, so long prompts are slow), `--batch` is refused, the conversation cache is off. DFlash2 drafting works with it
+(a tapped core layer is tapped on its last pass): greedy output is the same with and without the drafter.
+
 ## Measured (M5 Max, 128 GB)
 
 **Measured on:** Apple M5 Max, 128 GB, macOS 27.2, Qwen3.8-Flash-Next packs, greedy, 200 generated tokens, Strata engine version
