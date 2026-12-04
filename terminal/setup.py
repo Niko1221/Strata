@@ -1189,10 +1189,13 @@ def run(cmd, cwd=None, env=None, check=True, quiet=False):
     if CONTROL:                                        # the app: only this Python running a bundled tool (or strata-hy4/strata-inkling/strata-ling32 --export-tokenizer)
         argv = [str(c) for c in cmd]
         hy4_tok = len(argv) >= 2 and Path(argv[0]).name.lower() in ("strata-hy4", "strata-hy4.exe", "strata-inkling", "strata-inkling.exe", "strata-ling32", "strata-ling32.exe") and argv[1] == "--export-tokenizer"
-        if not hy4_tok and (len(argv) < 2 or os.path.normcase(argv[0]) != os.path.normcase(sys.executable) or argv[1] == "-m" or
-                Path(argv[1]).resolve().parent not in ((ROOT / "tools").resolve(), (engine_src() / "metal" / "tools").resolve())):
+        # the interpreter's own flags come before the script (qwen4_gguf_mtp_rt runs `python -I -B tools/mtp_fetch.py`): the script is the first argument that is not one of them.
+        # Only -I and -B: -m and -c stay refused (they run code the bundle does not name), and everything else is read as the script path and judged below.
+        script = next((i for i, a in enumerate(argv[1:], 1) if a not in ("-I", "-B")), None)
+        if not hy4_tok and (script is None or os.path.normcase(argv[0]) != os.path.normcase(sys.executable) or argv[script] == "-m" or
+                Path(argv[script]).resolve().parent not in ((ROOT / "tools").resolve(), (engine_src() / "metal" / "tools").resolve())):
             raise acquisition.AcquisitionRefused("the desktop app's installer only runs its bundled preparation tools; "
-                                                 + " ".join(argv[:2]))
+                                                 + " ".join(argv[i] for i in (0, script) if i is not None))
     say("  > " + " ".join(str(c) for c in cmd))
     env = dict(os.environ if env is None else env)
     inherited = (env.get("STRATA_EXIT_WITH_PARENT") or "").strip()
@@ -11425,7 +11428,7 @@ def qwen4_gguf_mtp_rt(folder: Path) -> Path | None:
         for what, cmd in steps:
             say(f"  {what} ...")
             run(cmd)
-    except (SystemExit, subprocess.SubprocessError, OSError) as e:
+    except (SystemExit, subprocess.SubprocessError, OSError, acquisition.AcquisitionRefused) as e:
         warn(f"the draft layer could not be prepared ({e}): MTP is off for this build")
         return None
     if not (rt / "dense.bin").is_file():
@@ -11712,7 +11715,7 @@ def qwen4_metal_vision(paths: dict, vision_strata: Path | None) -> bool:
             paths["vision_dir"].mkdir(parents=True, exist_ok=True)
             say("  Converting the picture reader ...")
             run([sys.executable, str(tool), "--strata", str(vision_strata), "--out", str(paths["mmproj"])])
-    except (SystemExit, subprocess.SubprocessError, OSError) as e:
+    except (SystemExit, subprocess.SubprocessError, OSError, acquisition.AcquisitionRefused) as e:
         warn(f"the picture reader could not be prepared ({e}): pictures are off for this build")
         return False
     return paths["mmproj"].is_file()
