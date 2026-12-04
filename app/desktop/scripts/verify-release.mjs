@@ -118,7 +118,7 @@ if(process.platform==='win32') {
   // The staging recipe may link this one package root; payload members remain strict and digest-bound below.
   const folder=realpathSync(resolve(engineManifestPath(),'..'));
  const manifest=verifyEngine(folder,engine);
- const nativeSource=verifyNativeBuild(folder,root,manifest,{
+ const nativeSource=verifyNativeBuild(folder,join(root,'engine'),manifest,{
   sourceRoot:process.env.STRATA_NATIVE_SOURCE_ROOT,
   sourceCommit:process.env.STRATA_NATIVE_SOURCE_COMMIT,
   manifestSHA256:process.env.STRATA_NATIVE_MANIFEST_SHA256,
