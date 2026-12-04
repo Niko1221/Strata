@@ -69,15 +69,49 @@ static std::vector<Op> parse_ops(const std::string& man, std::string& scenario) 
     return ops;
 }
 
+// --graph: single-token runs go through ONE captured graph of attn_decode_dev, replayed for every token with only set_pos + input copies outside it
+static cudaGraphExec_t g_exec = nullptr;
+static AttnDecodeDev g_dev;
+static float *g_q = nullptr, *g_k = nullptr, *g_v = nullptr, *g_ix = nullptr;
+static bool graph_step(const AttnShape& s, const AttnWeights& w, const AttnState& state, AttnScratch& sc, const float* q, const float* k, const float* v,
+                       const float* ix, int pos, float* out, cudaStream_t st, std::string& err) {
+    const size_t nq = (size_t) s.nh * 2 * s.hd, nk = (size_t) s.nkv * s.hd, nix = (size_t) s.ix_width();
+    if (!g_exec) {
+        CK(cudaMalloc(&g_q, nq * 4)); CK(cudaMalloc(&g_k, nk * 4)); CK(cudaMalloc(&g_v, nk * 4)); CK(cudaMalloc(&g_ix, nix * 4));
+        void* dm = nullptr;
+        CK(cudaMalloc(&dm, attn_decode_dev_bytes()));
+        attn_decode_dev_assign(dm, g_dev);
+        CK(cudaMemcpyAsync(g_q, q, nq * 4, cudaMemcpyDeviceToDevice, st)); CK(cudaMemcpyAsync(g_k, k, nk * 4, cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(g_v, v, nk * 4, cudaMemcpyDeviceToDevice, st)); CK(cudaMemcpyAsync(g_ix, ix, nix * 4, cudaMemcpyDeviceToDevice, st));
+        attn_decode_set_pos(s, g_dev, pos, st);
+        if (!attn_decode_dev(s, w, state, sc, g_dev, g_q, g_k, g_v, g_ix, out, st, err)) return false;   // warm-up, eager
+        CK(cudaStreamSynchronize(st));
+        CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        const bool ok = attn_decode_dev(s, w, state, sc, g_dev, g_q, g_k, g_v, g_ix, out, st, err);
+        cudaGraph_t g = nullptr;
+        CK(cudaStreamEndCapture(st, &g));
+        if (!ok) return false;
+        CK(cudaGraphInstantiate(&g_exec, g, 0));
+        cudaGraphDestroy(g);
+        std::printf("graph captured\n");
+    }
+    CK(cudaMemcpyAsync(g_q, q, nq * 4, cudaMemcpyDeviceToDevice, st)); CK(cudaMemcpyAsync(g_k, k, nk * 4, cudaMemcpyDeviceToDevice, st));
+    CK(cudaMemcpyAsync(g_v, v, nk * 4, cudaMemcpyDeviceToDevice, st)); CK(cudaMemcpyAsync(g_ix, ix, nix * 4, cudaMemcpyDeviceToDevice, st));
+    attn_decode_set_pos(s, g_dev, pos, st);
+    CK(cudaGraphLaunch(g_exec, st));
+    return true;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: q4_attn_test DIR [--no-tc] [--fp32-indexer] [--time]\n"); return 2; }
     DIR = argv[1];
-    bool no_tc = false, fp32_ix = false, do_time = false;
+    bool no_tc = false, fp32_ix = false, do_time = false, use_graph = false;
     int bench_ctx = 0;
     for (int i = 2; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--no-tc")) no_tc = true;
         else if (!std::strcmp(argv[i], "--fp32-indexer")) fp32_ix = true;
         else if (!std::strcmp(argv[i], "--time")) do_time = true;
+        else if (!std::strcmp(argv[i], "--graph")) use_graph = true;
         else if (!std::strcmp(argv[i], "--bench") && i + 1 < argc) bench_ctx = std::atoi(argv[++i]);
     }
     MKDIR((DIR + "/gpu").c_str());
@@ -184,7 +218,8 @@ int main(int argc, char** argv) {
             std::string p = "op" + std::to_string(i);
             float* q = upload(p + ".q.f32"); float* k = upload(p + ".k.f32"); float* v = upload(p + ".v.f32"); float* ix = upload(p + ".idx.f32");
             bool ok;
-            if (o.kind == "run") ok = attn_run(s, w, state, sc, q, k, v, ix, o.n, pos, out, st, err, opt);
+            if (o.kind == "run" && o.n == 1 && use_graph) ok = graph_step(s, w, state, sc, q, k, v, ix, pos, out, st, err);
+            else if (o.kind == "run") ok = attn_run(s, w, state, sc, q, k, v, ix, o.n, pos, out, st, err, opt);
             else {
                 ok = attn_run(s, w, state, sc, q, k, v, ix, o.n, pos, out, st, err, opt, &vb);
                 if (ok) ok = attn_rollback(s, w, state, sc, vb, o.keep, st, err, opt);
@@ -229,11 +264,12 @@ int main(int argc, char** argv) {
                 ++p;
             }
             CK(cudaStreamSynchronize(st));
+            if (g_exec) { cudaGraphExecDestroy(g_exec); g_exec = nullptr; }
             if (!bad) {
                 cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
-                for (int rep = 0; rep < 10; ++rep) attn_run(s, w, st2, sc2, q, k, v, ix, 1, bench_ctx - 1, out, st, err, opt);
+                for (int rep = 0; rep < 10; ++rep) (use_graph ? graph_step(s, w, st2, sc2, q, k, v, ix, bench_ctx - 1, out, st, err) : attn_run(s, w, st2, sc2, q, k, v, ix, 1, bench_ctx - 1, out, st, err, opt));
                 cudaEventRecord(e0, st);
-                for (int rep = 0; rep < 100; ++rep) attn_run(s, w, st2, sc2, q, k, v, ix, 1, bench_ctx - 1, out, st, err, opt);
+                for (int rep = 0; rep < 100; ++rep) (use_graph ? graph_step(s, w, st2, sc2, q, k, v, ix, bench_ctx - 1, out, st, err) : attn_run(s, w, st2, sc2, q, k, v, ix, 1, bench_ctx - 1, out, st, err, opt));
                 cudaEventRecord(e1, st); cudaEventSynchronize(e1);
                 float ms; cudaEventElapsedTime(&ms, e0, e1);
                 std::printf("TIME attention decode step at ctx %d: %.1f us (1 layer; norm+rope, kv append, indexer append, scores, top-k, attention, gate)\n", bench_ctx, ms * 1000.0f / 100);
