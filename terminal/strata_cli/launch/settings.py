@@ -605,8 +605,8 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
                 out.append(Notice("warn", f"{row['words']}.", "It starts without any switch; the memory plan says how much of the model sits on the card."))
     out.append(Notice("warn", f"{title} is community-supported: the engine reads Unsloth's file as it is, and setup prepares it for the engine first, which takes a few minutes.", ""))
     if short:
-        out.append(Notice("warn", f"{title} needs about {total:.0f} GiB of memory in all (video memory and RAM together, an estimate); this computer has less, so the experts that do not fit are read from the drive as they are needed: it runs, but slower.",
-                          "A smaller build is faster here."))
+        out.append(Notice("warn", f"{title} needs about {total:.0f} GiB of memory in all (video memory and RAM together, an estimate); this computer has less, so it may not load or may be very slow.",
+                          "Compact, Balanced or Ultra fit a smaller computer."))
     if (s.mtp in (None, "auto")) and not qwen4_fit.mtp_auto_on(vram_gb, bool(unified), build, ((cards or [{}])[0] or {}).get("name")):          # MTP Auto resolves to off here
         out.append(Notice("warn", qwen4_fit.mtp_auto_note(vram_gb, ((cards or [{}])[0] or {}).get("name")), ""))
     if s.ple:

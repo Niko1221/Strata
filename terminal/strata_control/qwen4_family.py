@@ -329,9 +329,9 @@ BUILD_ABOUT = {
     "UD-Q4_K_XL": "Unsloth's UD-Q4_K_XL GGUF of the model (community-supported); prepared for the engine at install",
     "UD-IQ4_XS": "Unsloth's UD-IQ4_XS GGUF of the model (community-supported): faster, fits fully on a 24 GB card; prepared for the engine at install",
     "UD-IQ3_XXS": "Unsloth's UD-IQ3_XXS GGUF of the model (community-supported): the smallest, for 12 to 16 GB cards; prepared for the engine at install",
-    "UD-Q5_K_XL": "Unsloth's UD-Q5_K_XL GGUF of the model (community-supported): higher quality, bigger; the experts that do not fit the card stream from RAM; prepared for the engine at install",
-    "UD-Q6_K_XL": "Unsloth's UD-Q6_K_XL GGUF of the model (community-supported): near the original model's quality; most of its experts stream from RAM; prepared for the engine at install",
-    "UD-Q8_K_XL": "Unsloth's UD-Q8_K_XL GGUF of the model (community-supported): the highest quality Unsloth publishes, 8-bit experts and 16-bit attention; the experts stream from RAM and the drive; prepared for the engine at install",
+    "UD-Q5_K_XL": "Unsloth's UD-Q5_K_XL GGUF of the model (community-supported); prepared for the engine at install",
+    "UD-Q6_K_XL": "Unsloth's UD-Q6_K_XL GGUF of the model (community-supported); prepared for the engine at install",
+    "UD-Q8_K_XL": "Unsloth's UD-Q8_K_XL GGUF of the model (community-supported); prepared for the engine at install",
     "Compact": "the smallest build: for a 12 to 16 GB graphics card, or a Mac or PC with limited memory",
     "Balanced": "the middle build: for a 24 GB graphics card",
     "Ultra": "the best quality: for a card of 32 GB or more",
@@ -360,11 +360,11 @@ GGUF_QUANTS = {
                    "shard1": ("Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", 17_214_963_808, "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb")},
     # 0.2.27 (Q4-UD): the Q5 / Q6 / Q8 quants.  trunk_view and pack are the sizes the install wrote (5090 box, 2026-12-04); extra_gb = trunk view + pack + about 2 GB for the drafter runtime.  top1 / kl (None = not run yet), vram_min_gib: see the notes.  An MoE: the trunk that does not fit
     # the card streams from RAM / SSD, so vram_min_gib is only the "everything on the card" floor (a hint, never a block).  `ple` names the PLE table shard of the quant (GGUF_PLE_SHARDS: it is NOT the same file in every quant).
-    "UD-Q5_K_XL": {"title": "UD-Q5_K_XL (Unsloth GGUF)", "hint": "a step up in quality; experts stream from RAM on a 24 GB card", "top1": 0.9792, "kl": 0.0128, "vram_min_gib": 31.0, "extra_gb": 30.0, "trunk_view": 27_130_969_216, "pack": 819_744_320, "ple": "Q5_1",
+    "UD-Q5_K_XL": {"title": "UD-Q5_K_XL (Unsloth GGUF)", "hint": "higher quality", "top1": 0.9792, "kl": 0.0128, "vram_min_gib": 31.0, "extra_gb": 30.0, "trunk_view": 27_130_969_216, "pack": 819_744_320, "ple": "Q5_1",
                    "shard1": ("Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf", 27_838_636_640, "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a")},
-    "UD-Q6_K_XL": {"title": "UD-Q6_K_XL (Unsloth GGUF)", "hint": "near-lossless; experts stream from RAM on most cards", "top1": 0.9783, "kl": 0.0122, "vram_min_gib": 48.0, "extra_gb": 32.5, "trunk_view": 29_535_837_312, "pack": 819_744_331, "ple": "Q8_0",
+    "UD-Q6_K_XL": {"title": "UD-Q6_K_XL (Unsloth GGUF)", "hint": "near-lossless", "top1": 0.9783, "kl": 0.0122, "vram_min_gib": 48.0, "extra_gb": 32.5, "trunk_view": 29_535_837_312, "pack": 819_744_331, "ple": "Q8_0",
                    "shard1": ("Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf", 30_450_999_392, "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d")},
-    "UD-Q8_K_XL": {"title": "UD-Q8_K_XL (Unsloth GGUF)", "hint": "the highest quality Unsloth publishes (8-bit experts, BF16 attention); experts stream from RAM", "top1": 0.9797, "kl": 0.0120, "vram_min_gib": 60.0, "extra_gb": 44.5, "trunk_view": 38_811_802_752, "pack": 3_629_897_138, "ple": "Q8_0",
+    "UD-Q8_K_XL": {"title": "UD-Q8_K_XL (Unsloth GGUF)", "hint": "the highest quality Unsloth publishes", "top1": 0.9797, "kl": 0.0120, "vram_min_gib": 60.0, "extra_gb": 44.5, "trunk_view": 38_811_802_752, "pack": 3_629_897_138, "ple": "Q8_0",
                    "shard1": ("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", 40_530_169_952, "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7")},
 }
 #: THE PLE table shards (shard 2 of the Unsloth GGUFs), by the table's type: key -> (local name, bytes, sha256 = the HF LFS oid, the repo path).  IQ4_NL is the old shard 2 of the Q2-Q4 quants (the name it always had, so an
