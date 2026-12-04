@@ -332,6 +332,13 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
     }
     if (mapped_ >= total_chunks_ && !I.arena) err.clear();
     I.kv_reserve = opt.kv_reserve_bytes;
+    if (!opt.quiet) {   // the slab size classes: the swaps pair slabs of the same size, so a class with nothing on the card cannot swap
+        std::map<uint32_t, std::pair<int, int>> cls;
+        for (size_t z = 0; z < n; ++z) { auto& c = cls[static_cast<uint32_t>(model.experts[z].body_bytes)]; ++c.first; if (I.end[z] <= P) ++c.second; }
+        std::printf("q4lite tier: slab size classes (bytes: on the card / all):");
+        for (const auto& c : cls) std::printf(" %u: %d / %d;", c.first, c.second.second, c.second.first);
+        std::printf("\n");
+    }
     if (I.n_ssd) {
         if (!I.df.open(opt.path, err)) { err = "the SSD tier cannot open " + opt.path + ": " + err; return false; }
         I.align = std::max<uint32_t>(4096, I.df.sector_alignment());

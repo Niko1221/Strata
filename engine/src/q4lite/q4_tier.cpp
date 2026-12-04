@@ -57,7 +57,7 @@ std::string describe_profile(const Q4File& f) {
 }
 
 namespace {
-// `sq.expert_profile_strp`: "STRP", u32 count, then count records of 16 bytes: u16 layer, u16 expert, f32 score (importance, larger = hotter), f32 aux, u32 slab bytes.
+// `sq.expert_profile_strp`: "STRP", u32 count, then count records of 16 bytes: u16 layer, u16 expert, f32 p_hit, f32 p_hit_per_byte (= p_hit / slab bytes, the sort key), u32 slab bytes.
 bool order_from_strp(const Q4File& f, std::vector<uint32_t>& order) {
     const TensorInfo* t = f.man().find("sq.expert_profile_strp");
     if (!t) return false;
@@ -79,7 +79,7 @@ bool order_from_strp(const Q4File& f, std::vector<uint32_t>& order) {
         uint32_t bytes;
         std::memcpy(&il, p, 2);
         std::memcpy(&eid, p + 2, 2);
-        std::memcpy(&sc, p + 4, 4);
+        std::memcpy(&sc, p + 8, 4);   // the hit rate per byte of the slab (p_hit / bytes), the owner's "STRP marginal hit per byte": a card of fixed size holds the most hits that way (the p_hit order, field 3, captures 0.4 to 0.9 points less of the hit mass at 20 to 30 percent of the bytes: --info)
         std::memcpy(&bytes, p + 12, 4);
         if (il >= L || eid >= E) return false;
         const uint32_t k = static_cast<uint32_t>(il) * E + eid;
