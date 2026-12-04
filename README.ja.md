@@ -1,10 +1,10 @@
-# Hakua / Strata 0.11.0
+# Hakua / Strata 0.11.2
 
 Hakua は Windows 向けの [Strata](https://github.com/Niko1221/Strata) フォークです。対応するローカルモデルでチャット、ファイル分析、エージェント作業ができます。デスクトップアプリと Terminal はモデルライブラリを共有し、メモリ文書をエージェントが読むタイミングは利用者が選べます。
 
-[Windows x64 インストーラー](https://github.com/zapabob/Strata/releases/download/v0.11.0/Strata-0.11.0-windows-x64-setup.exe) · [配布ファイル](https://github.com/zapabob/Strata/releases/tag/v0.11.0) · [English](README.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
+[配布ファイル](https://github.com/zapabob/Strata/releases/tag/v0.11.2) · [English](README.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
 
-## 0.11.0 の変更点
+## 0.11.2 の変更点
 
 公式 Strata 0.2.25 に追従し、Ling-3.2-Air のモデル選択とサービング API を取り込みました。画像入力、思考のオン・オフ、任意の MTP ドラフトを選べます。Ling には専用エンジンとモデルが必要で、画像入力には対応するビジョンファイルも必要です。GUI には稼働中のエンジンが報告する実効コンテキスト上限が表示されます。
 
@@ -21,6 +21,6 @@ BasinKV を Windows CUDA SM120a 向けの実験機能として選べます。対
 3. 普段の Windows アカウントでセットアップを実行します。既存のユーザー単位のアプリが更新され、同じプロファイルとモデルの保存先を使います。再起動後は「設定」→「このアプリについて」でバージョンを確認できます。
 4. 必要に応じて、モデルと GPU に合うエンジンコンポーネントを追加します。[導入ガイド](docs/HAKUA_INSTALL.md) にオフライン導入とエンジンの選び方があります。モデルの重みは各配布元から取得してください。
 
-アプリと Terminal 0.11.0 · Control 0.8.0 · CUDA エンジン 0.10.0。配布内容と検証範囲は [リリース記録](docs/HAKUA_RELEASE.md)、コマンド操作は [Terminal ガイド](docs/TERMINAL.md) をご覧ください。
+アプリと Terminal 0.11.2 · Control 0.8.0 · CUDA エンジン 0.1.74。配布内容と検証範囲は [リリース記録](docs/HAKUA_RELEASE.md)、コマンド操作は [Terminal ガイド](docs/TERMINAL.md) をご覧ください。
 
 Strata、DeepSeek Harness、[RustXNG](https://github.com/RustXNG/RustXNG) の開発者に感謝します。ソースは [MIT ライセンス](LICENSE) です。各モデルと付属コンポーネントにはそれぞれの条件が適用されます。
