@@ -24,6 +24,10 @@ EXPERT_KEYS = ("parallel", "drafting", "mtp", "ling_mtp", "ling_skip", "q4_mtp",
                "prompt_cache_spread", "effort", "thinking", "reasoning_budget_tokens", "fit_max_tokens", "vision_tokens", "vision_min_tokens", "sampling", "vram_reserve_mib")
 
 
+#: keys setup writes itself that are not in setup.SETUP_KEYS (they are not carried over, they are made again): not "extra" in the plan
+SETUP_ALSO = frozenset({"arch", "open_browser", "cuda", "images", "state_epoch"})
+
+
 def sidecars(config_path: Path) -> list[Path]:
     """The files that belong to one run config and go with it: its log, start scripts, the earlier-copy `.bak` and the Chat settings."""
     stem = config_path.stem
@@ -54,7 +58,7 @@ def what_was_there(cfg: dict, setup_keys: frozenset, setup_env: frozenset) -> di
     expert = sorted(k for k in cfg if k in EXPERT_KEYS)
     if expert:
         out["expert_settings"] = {k: cfg[k] for k in expert}
-    other = sorted(k for k in cfg if k not in setup_keys and k not in EXPERT_KEYS and k != "user_args" and not str(k).startswith("ui_"))
+    other = sorted(k for k in cfg if k not in setup_keys and k not in EXPERT_KEYS and k not in SETUP_ALSO and k != "user_args" and not str(k).startswith("ui_"))
     if other:
         out["other_keys"] = other
     exe = cfg.get("exe")
