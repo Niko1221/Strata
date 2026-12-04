@@ -1,0 +1,5 @@
+{"ctx": 131072, "prompt_tokens": 130559, "prompt_tps": 3997.38, "prompt_s": 32.7, "gen_tps": 170.31, "accept": 0.869, "slots": 8589, "wall_s": 46, "rc": 0, "error": null}
+{"ctx": 262144, "prompt_tokens": 261631, "prompt_tps": 3608.08, "prompt_s": 72.5, "gen_tps": 162.62, "accept": 0.899, "slots": 7750, "wall_s": 86, "rc": 0, "error": null}
+{"ctx": 524288, "prompt_tokens": 523775, "prompt_tps": 3022.42, "prompt_s": 173.3, "gen_tps": 128.45, "accept": 0.893, "slots": 6075, "wall_s": 187, "rc": 0, "error": null}
+{"ctx": 786432, "prompt_tokens": 785919, "prompt_tps": 2607.71, "prompt_s": 301.4, "gen_tps": 113.52, "accept": 0.793, "slots": 4401, "wall_s": 316, "rc": 0, "error": null}
+{"ctx": 1048576, "prompt_tokens": 1048063, "prompt_tps": 2295.13, "prompt_s": 456.6, "gen_tps": 94.8, "accept": 0.865, "slots": 2719, "wall_s": 472, "rc": 0, "error": null}

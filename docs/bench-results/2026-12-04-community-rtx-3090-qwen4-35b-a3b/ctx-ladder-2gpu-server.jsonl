@@ -1,0 +1,5 @@
+{"ctx": 16384, "cards": "3090+5060Ti", "load_s": 20, "prompt_tokens": 15381, "prompt_tps": 4326.2, "gen_tokens": 256, "gen_tps": 144.4, "wall_s": 5, "rc": 0, "error": null}
+{"ctx": 131072, "cards": "3090+5060Ti", "load_s": 20, "prompt_tokens": 130054, "prompt_tps": 5704.3, "gen_tokens": 256, "gen_tps": 131.2, "wall_s": 25, "rc": 0, "error": null}
+{"ctx": 524288, "cards": "3090+5060Ti", "load_s": 20, "prompt_tokens": 523177, "prompt_tps": 3455.2, "gen_tokens": 256, "gen_tps": 104.9, "wall_s": 155, "rc": 0, "error": null}
+{"ctx": 786432, "cards": "3090+5060Ti", "load_s": 20, "prompt_tokens": 785235, "prompt_tps": 3398.7, "gen_tokens": 256, "gen_tps": 89.7, "wall_s": 235, "rc": 0, "error": null}
+{"ctx": 1048576, "cards": "3090+5060Ti", "load_s": 20, "prompt_tokens": 1047292, "prompt_tps": 3480.8, "gen_tokens": 256, "gen_tps": 78.3, "wall_s": 305, "rc": 0, "error": null}
