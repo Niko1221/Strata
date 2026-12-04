@@ -73,7 +73,7 @@ __global__ void __launch_bounds__(128) k_s8_split(const int8_t* __restrict__ q, 
     }
 }
 
-// Wide windows (NT = 8, 12, 16 tokens, nv valid): RB rows per warp share every activation load (one float4 pair per token and superblock for RB rows instead of one per row).  The arithmetic of each
+// Wide windows (NT = 5..16 tokens, called with nv == NT): RB rows per warp share every activation load (one float4 pair per token and superblock for RB rows instead of one per row).  The arithmetic of each
 // (row, token) is exactly that of k_s8_split: the same parity split of the superblocks over the WPR warps of a row, the same sequence per lane, the same butterfly and combine order.
 template <int WPR, int NT, int RB, bool FILE>
 __global__ void __launch_bounds__(128) k_s8_nt(const void* __restrict__ qv, const float* __restrict__ ep, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride, int nv) {
@@ -117,7 +117,6 @@ __global__ void __launch_bounds__(128) k_s8_nt(const void* __restrict__ qv, cons
             }
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
-                if (t >= nv) break;
                 const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + sb * 256 + idx0);
                 const float4 xa = xp[0], xb = xp[1];
                 const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
@@ -144,7 +143,7 @@ __global__ void __launch_bounds__(128) k_s8_nt(const void* __restrict__ qv, cons
             for (int r = 0; r < RB; ++r)
                 if (row0 + r < rows)
 #pragma unroll
-                    for (int t = 0; t < NT; ++t) if (t < nv) out[static_cast<size_t>(t) * out_stride + row0 + r] = acc[r][t];
+                    for (int t = 0; t < NT; ++t) out[static_cast<size_t>(t) * out_stride + row0 + r] = acc[r][t];
     } else {
         __shared__ float part_sum[4][RB][NT];
 #pragma unroll
@@ -159,8 +158,7 @@ __global__ void __launch_bounds__(128) k_s8_nt(const void* __restrict__ qv, cons
                 if (row0 + r < rows)
 #pragma unroll
                     for (int t = 0; t < NT; ++t) {
-                        if (t >= nv) break;
-                        float v = part_sum[warp][r][t];
+                                float v = part_sum[warp][r][t];
 #pragma unroll
                         for (int p = 1; p < WPR; ++p) v += part_sum[warp + p][r][t];   // fixed order
                         out[static_cast<size_t>(t) * out_stride + row0 + r] = v;
