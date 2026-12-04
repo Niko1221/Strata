@@ -323,6 +323,18 @@ int main(int argc, char** argv) {
     }
 
     const int V = model.cfg.V;
+    Q4Mtp mtp;
+    const bool use_mtp = !o.mtp.empty();
+    if (use_mtp) {
+        Q4File mf;
+        if (!mf.open(o.mtp, err)) { std::fprintf(stderr, "MTP open: %s\n", err.c_str()); return 1; }
+        if (!mtp.load(mf, o.device, err)) { std::fprintf(stderr, "MTP load: %s\n", err.c_str()); return 1; }
+        if (!mtp.init(model, eo, eng.stream(), err)) { std::fprintf(stderr, "MTP init: %s\n", err.c_str()); return 1; }
+        mtp.profile = eo.profile;
+        mtp.set_head_rows(o.mtp_vocab);
+        if (o.mtp_screen && !mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }
+        std::printf("%s\n", mtp.report().c_str());
+    }
     if (o.serve) {
         ServeCfg sc;
         sc.max_ctx = o.max_ctx;
@@ -346,19 +358,8 @@ int main(int argc, char** argv) {
         const size_t sl = sc.model_base.find_last_of("/\\");
         if (sl != std::string::npos) sc.model_base = sc.model_base.substr(sl + 1);
         for (char& ch : sc.model_base) if (ch == ' ') ch = '_';
+        if (use_mtp) { sc.mtp = &mtp; sc.spec_k = std::min(3, std::max(1, o.spec)); }
         return q4_serve(eng, sc);
-    }
-    Q4Mtp mtp;
-    const bool use_mtp = !o.mtp.empty() && !o.serve;   // serve mode: the speculative cycle is not wired into the protocol yet (spec=off in INFO)
-    if (use_mtp) {
-        Q4File mf;
-        if (!mf.open(o.mtp, err)) { std::fprintf(stderr, "MTP open: %s\n", err.c_str()); return 1; }
-        if (!mtp.load(mf, o.device, err)) { std::fprintf(stderr, "MTP load: %s\n", err.c_str()); return 1; }
-        if (!mtp.init(model, eo, eng.stream(), err)) { std::fprintf(stderr, "MTP init: %s\n", err.c_str()); return 1; }
-        mtp.profile = eo.profile;
-        mtp.set_head_rows(o.mtp_vocab);
-        if (o.mtp_screen && !mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }
-        std::printf("%s\n", mtp.report().c_str());
     }
     if (!o.ids_csv.empty() || !o.prompts.empty()) {
         std::vector<std::vector<int>> plist;
