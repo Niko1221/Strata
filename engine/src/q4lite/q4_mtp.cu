@@ -612,116 +612,7 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
     return true;
 }
 
-// ------------------------------------------------------------------------------------------------ greedy speculative loop
-bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, std::vector<int>& out, SpecStats& st, std::string& err, bool graphs) {
-    using clk = std::chrono::steady_clock;
-    auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    if (P < 1 || K < 1 || K > 3) { err = "spec: P >= 1 and 1 <= K <= 3"; return false; }
-    st = SpecStats();
-    st.K = K;
-    out.clear();
-    eng.reset();
-    mtp.reset();
-    const int maxt = eng.opt.max_tokens;
-    int cur = -1, d[4] = {0, 0, 0, 0}, am[16];
-    // prefill, chunk by chunk; the MTP KV of a chunk's rows needs the NEXT token of each row (the next chunk's first / the first generated one)
-    for (int done = 0; done < P;) {
-        const int n = std::min(maxt, P - done);
-        const bool last = done + n == P;
-        if (!last) eng.hint_next(prompt + done + n, std::min(maxt, P - done - n));
-        if (!eng.forward(prompt + done, n, last ? 1 : 0, nullptr, err, last ? am : nullptr)) return false;
-        std::vector<int> nt(n);
-        for (int i = 0; i + 1 < n; ++i) nt[i] = prompt[done + i + 1];
-        nt[n - 1] = last ? am[0] : prompt[done + n];
-        if (last) cur = am[0];
-        if (!mtp.step(eng.streams_dev(), nt.data(), n, done, last ? &d[0] : nullptr, err)) return false;
-        done += n;
-    }
-    const auto t_start = clk::now();
-    int win[16];
-    if (graphs && eng.window_ok(K + 1)) {
-        // graph-based cycle: per round one verify graph + commit graph + the drafter's graphs, one host sync (PLE rows, ids and positions go in, keep / tokens come out)
-        if (!mtp.spec_init(K, err)) return false;
-        int dr[4] = {0, 0, 0, 0}, rep[16];
-        cudaEvent_t ev[3];
-        for (cudaEvent_t& e : ev) cudaEventCreate(&e);
-        if (!mtp.spec_prime(eng.pos(), d[0], dr, err)) return false;
-        while (static_cast<int>(out.size()) < gen) {
-            out.push_back(cur);
-            if (static_cast<int>(out.size()) >= gen) break;
-            if (eng.pos() + K + 1 > eng.opt.max_ctx) { err = "spec: context full"; return false; }
-            const auto t0 = clk::now();
-            win[0] = cur;
-            for (int j = 0; j < K; ++j) win[1 + j] = dr[j];
-            cudaEventRecord(ev[0], eng.stream());
-            if (!eng.spec_launch(win, K + 1, err)) return false;
-            cudaEventRecord(ev[1], eng.stream());
-            st.launch_ms += ms(t0, clk::now());
-            if (!mtp.spec_enqueue_wait(eng.spec_dev(), K + 1, rep, err)) return false;
-            const auto t1 = clk::now();
-            {   // graph mode: verify_ms / mtp_ms are GPU times (events): the window + commit graphs, the drafter graphs
-                float a_ms = 0, b_ms = 0;
-                cudaEventRecord(ev[2], eng.stream());
-                cudaEventSynchronize(ev[2]);
-                cudaEventElapsedTime(&a_ms, ev[0], ev[1]);
-                cudaEventElapsedTime(&b_ms, ev[1], ev[2]);
-                st.verify_ms += a_ms;
-                st.mtp_ms += b_ms;
-            }
-            const int keep = rep[0], a = keep - 1;
-            if (keep < 1 || keep > K + 1) { err = "spec: bad accepted count " + std::to_string(keep); return false; }
-            for (int j = 0; j <= std::min(a, K - 1); ++j) st.tried[j]++;
-            for (int j = 0; j < a; ++j) st.accepted[j]++;
-            eng.spec_finish(keep);
-            for (int j = 0; j < a && static_cast<int>(out.size()) < gen; ++j) out.push_back(win[1 + j]);
-            cur = rep[1 + a];
-            for (int j = 0; j < K; ++j) dr[j] = rep[5 + j];
-            ++st.rounds;
-        }
-        for (cudaEvent_t& e : ev) cudaEventDestroy(e);
-        st.emitted = static_cast<long>(out.size());
-        st.total_ms = ms(t_start, clk::now());
-        return true;
-    }
-    while (static_cast<int>(out.size()) < gen) {
-        out.push_back(cur);
-        if (static_cast<int>(out.size()) >= gen) break;
-        const int q = eng.pos() - 1;   // the last fed position; d[0] was drafted from (R_q, cur)
-        if (eng.pos() + K + 1 > eng.opt.max_ctx) { err = "spec: context full"; return false; }
-        const auto t0 = clk::now();
-        for (int j = 1; j < K; ++j)
-            if (!mtp.step(mtp.last_stream(), &d[j - 1], 1, q + j, &d[j], err)) return false;
-        const auto t1 = clk::now();
-        win[0] = cur;
-        for (int j = 0; j < K; ++j) win[1 + j] = d[j];
-        if (!eng.forward_spec(win, K + 1, am, err)) return false;
-        const auto t2 = clk::now();
-        int a = 0;
-        while (a < K && am[a] == d[a]) ++a;
-        for (int j = 0; j <= std::min(a, K - 1); ++j) st.tried[j]++;
-        for (int j = 0; j < a; ++j) st.accepted[j]++;
-        const int n_keep = a + 1;
-        if (!eng.spec_commit(n_keep, err)) return false;
-        for (int j = 0; j < a && static_cast<int>(out.size()) < gen; ++j) out.push_back(d[j]);
-        cur = am[a];
-        ++st.rounds;
-        if (static_cast<int>(out.size()) >= gen) { st.verify_ms += ms(t1, t2); st.mtp_ms += ms(t0, t1); break; }
-        // refresh the drafter's KV with the TRUE residuals of the kept rows and draft step 1 of the next round from the last of them
-        int nt[16];
-        for (int i = 0; i + 1 < n_keep; ++i) nt[i] = win[i + 1];
-        nt[n_keep - 1] = cur;
-        if (!mtp.step(eng.streams_dev(), nt, n_keep, q + 1, &d[0], err)) return false;
-        const auto t3 = clk::now();
-        st.mtp_ms += ms(t0, t1) + ms(t2, t3);
-        st.verify_ms += ms(t1, t2);
-    }
-    st.emitted = static_cast<long>(out.size());
-    st.total_ms = ms(t_start, clk::now());
-    return true;
-}
-
-
-// ------------------------------------------------------------------------------------------------ speculative SAMPLING
+// ------------------------------------------------------------------------------------------------ speculative SAMPLING helpers
 namespace {
 struct Dist {
     int n = 0;
@@ -804,6 +695,213 @@ void make_dist(const float* lg_in, int V, const SpecSampling& q, const std::vect
 }
 }  // namespace
 
+
+// ------------------------------------------------------------------------------------------------ the decoder (CLI and serve)
+SpecDecoder::SpecDecoder(Q4Engine& e, Q4Mtp& m, int K) : eng_(e), mtp_(m), K_(K) {}
+
+void SpecDecoder::reset() {
+    mtp_.reset();
+    mtp_pos_ = 0;
+}
+
+void SpecDecoder::resume_at(int start) {
+    // the drafter's KV pool keeps the old rows of positions < start (dense attention reads them); a gap (a few plain-decoded tokens) only costs draft quality, so nothing is cleared
+    if (start == 0) reset();
+    else mtp_pos_ = start;
+}
+
+bool SpecDecoder::chunk(const int* ids, int n, int done, int next_tok, std::string& err) {
+    std::vector<int> nt(n);
+    for (int i = 0; i + 1 < n; ++i) nt[i] = ids[i + 1];
+    nt[n - 1] = next_tok;
+    if (!mtp_.step(eng_.streams_dev(), nt.data(), n, done, nullptr, err)) return false;
+    mtp_pos_ = done + n;
+    return true;
+}
+
+bool SpecDecoder::start(const int* ids, int n, int done, int first_tok, std::string& err) {
+    std::vector<int> nt(n);
+    for (int i = 0; i + 1 < n; ++i) nt[i] = ids[i + 1];
+    nt[n - 1] = first_tok;
+    int d1 = 0;
+    if (!mtp_.step(eng_.streams_dev(), nt.data(), n, done, &d1, err)) return false;
+    mtp_pos_ = done + n;
+    if (!mtp_.spec_init(K_, err)) return false;
+    return mtp_.spec_prime(eng_.pos(), d1, dr_, err);
+}
+
+bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const SpecSampling& sp, std::mt19937_64& rng, const std::function<bool(int)>& emit,
+                         const std::function<bool()>& cancelled, SpecStats* st, DecodeEnd& end, std::string& err) {
+    using clk = std::chrono::steady_clock;
+    const int K = K_, V = eng_.vocab();
+    const bool sampled = force_host || sp.temperature > 0.0f || sp.has_penalty();
+    end = DecodeEnd::Done;
+    if (!eng_.window_ok(K + 1)) { end = DecodeEnd::NeedPlain; return true; }
+    int win[16], rep[16];
+    std::vector<float> win_lg, copy;
+    std::vector<int> scratch, hist;
+    if (sampled) win_lg.resize(static_cast<size_t>(K + 1) * V);
+    Dist dist;
+    while (made < limit) {
+        if (cancelled && cancelled()) { end = DecodeEnd::Cancel; return true; }
+        if (eng_.pos() + K + 1 > eng_.opt.max_ctx || limit - made < K + 1) { end = DecodeEnd::NeedPlain; return true; }   // no room, or a window could produce tokens beyond the limit (they would be fed for nothing)
+        const auto t0 = clk::now();
+        win[0] = seq.back();   // the pending token: emitted and counted, not yet fed
+        for (int j = 0; j < K; ++j) win[1 + j] = dr_[j];
+        int keep = 1, next_tok = -1;
+        if (!sampled) {
+            if (!eng_.spec_launch(win, K + 1, err)) return false;
+            if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), K + 1, rep, err)) return false;
+            keep = rep[0];
+            if (keep < 1 || keep > K + 1) { err = "spec: bad accepted count " + std::to_string(keep); return false; }
+            next_tok = rep[keep];   // the target's token of window row keep - 1
+            if (st) {
+                for (int j = 0; j <= std::min(keep - 1, K - 1); ++j) st->tried[j]++;
+                for (int j = 0; j < keep - 1; ++j) st->accepted[j]++;
+            }
+        } else {
+            if (!eng_.spec_launch(win, K + 1, err, true)) return false;
+            if (!eng_.spec_logits(win_lg.data(), K + 1, err)) return false;
+            // lossless acceptance of the greedy drafts (point-mass proposals): draft d at row j is kept with probability p_j(d); a rejection draws from p_j without d; all kept: a bonus from row K
+            hist = seq;   // penalties see the tokens up to the row's input
+            for (int j = 0; j < K; ++j) {
+                make_dist(win_lg.data() + static_cast<size_t>(j) * V, V, sp, hist, copy, scratch, dist);
+                const int d = win[1 + j];
+                if (st) st->tried[j]++;
+                const double u = std::uniform_real_distribution<double>(0, 1)(rng);
+                if (u < dist.prob_of(d)) {
+                    if (st) st->accepted[j]++;
+                    ++keep;
+                    hist.push_back(d);
+                    continue;
+                }
+                next_tok = dist.draw(rng, d);
+                break;
+            }
+            if (next_tok < 0) {
+                make_dist(win_lg.data() + static_cast<size_t>(K) * V, V, sp, hist, copy, scratch, dist);
+                next_tok = dist.draw(rng);
+            }
+            if (!eng_.spec_commit_keep(keep, next_tok, err)) return false;
+            if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), K + 1, rep, err)) return false;
+        }
+        eng_.spec_finish(keep);
+        mtp_pos_ = eng_.pos();
+        for (int j = 0; j < K; ++j) dr_[j] = rep[5 + j];
+        if (st) { ++st->rounds; st->verify_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count(); }
+        // the tokens of this round: the kept drafts, then the new pending one.  All of them are fed / pending in the engine (so they go to seq), emission stops at the limit or when emit says so.
+        int produced[8], np = 0;
+        for (int j = 0; j < keep - 1; ++j) produced[np++] = win[1 + j];
+        produced[np++] = next_tok;
+        for (int i = 0; i < np; ++i) seq.push_back(produced[i]);
+        bool stop = false;
+        for (int i = 0; i < np; ++i)
+            if (!stop && made < limit) {
+                ++made;
+                if (!emit(produced[i])) stop = true;
+            }
+        if (stop) { end = DecodeEnd::Stopped; return true; }
+    }
+    return true;
+}
+
+// ------------------------------------------------------------------------------------------------ CLI loops
+bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, std::vector<int>& out, SpecStats& st, std::string& err, bool graphs) {
+    using clk = std::chrono::steady_clock;
+    auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    if (P < 1 || K < 1 || K > 3) { err = "spec: P >= 1 and 1 <= K <= 3"; return false; }
+    st = SpecStats();
+    st.K = K;
+    out.clear();
+    eng.reset();
+    mtp.reset();
+    const int maxt = eng.opt.max_tokens;
+    int cur = -1, d[4] = {0, 0, 0, 0}, am[16];
+    if (graphs && eng.window_ok(K + 1)) {
+        SpecDecoder dec(eng, mtp, K);
+        for (int done = 0; done < P;) {
+            const int n = std::min(maxt, P - done);
+            const bool last = done + n == P;
+            if (!eng.forward(prompt + done, n, last ? 1 : 0, nullptr, err, last ? am : nullptr)) return false;
+            if (last) {
+                cur = am[0];
+                if (!dec.start(prompt + done, n, done, cur, err)) return false;
+            } else if (!dec.chunk(prompt + done, n, done, prompt[done + n], err)) {
+                return false;
+            }
+            done += n;
+        }
+        const auto t_start = clk::now();
+        std::vector<int> seq(prompt, prompt + P);
+        seq.push_back(cur);
+        out.push_back(cur);
+        int made = 1;
+        std::mt19937_64 rng(1);
+        SpecDecoder::DecodeEnd end;
+        if (!dec.decode(seq, made, gen, SpecSampling(), rng, [&](int t) { out.push_back(t); return true; }, nullptr, &st, end, err)) return false;
+        while (end == SpecDecoder::DecodeEnd::NeedPlain && made < gen) {   // the last tokens one at a time
+            int nxt = -1;
+            if (eng.pos() + 1 > eng.opt.max_ctx) { err = "spec: context full"; return false; }
+            if (!eng.forward(&seq.back(), 1, 1, nullptr, err, &nxt)) return false;
+            seq.push_back(nxt);
+            out.push_back(nxt);
+            ++made;
+        }
+        st.emitted = static_cast<long>(out.size());
+        st.total_ms = ms(t_start, clk::now());
+        return true;
+    }
+    // eager cycle (forward_spec / spec_commit, the drafter steps on the host): the reference for the graph one
+    for (int done = 0; done < P;) {
+        const int n = std::min(maxt, P - done);
+        const bool last = done + n == P;
+        if (!eng.forward(prompt + done, n, last ? 1 : 0, nullptr, err, last ? am : nullptr)) return false;
+        std::vector<int> nt(n);
+        for (int i = 0; i + 1 < n; ++i) nt[i] = prompt[done + i + 1];
+        nt[n - 1] = last ? am[0] : prompt[done + n];
+        if (last) cur = am[0];
+        if (!mtp.step(eng.streams_dev(), nt.data(), n, done, last ? &d[0] : nullptr, err)) return false;
+        done += n;
+    }
+    const auto t_start = clk::now();
+    int win[16];
+    while (static_cast<int>(out.size()) < gen) {
+        out.push_back(cur);
+        if (static_cast<int>(out.size()) >= gen) break;
+        const int q = eng.pos() - 1;   // the last fed position; d[0] was drafted from (R_q, cur)
+        if (eng.pos() + K + 1 > eng.opt.max_ctx) { err = "spec: context full"; return false; }
+        const auto t0 = clk::now();
+        for (int j = 1; j < K; ++j)
+            if (!mtp.step(mtp.last_stream(), &d[j - 1], 1, q + j, &d[j], err)) return false;
+        const auto t1 = clk::now();
+        win[0] = cur;
+        for (int j = 0; j < K; ++j) win[1 + j] = d[j];
+        if (!eng.forward_spec(win, K + 1, am, err)) return false;
+        const auto t2 = clk::now();
+        int a = 0;
+        while (a < K && am[a] == d[a]) ++a;
+        for (int j = 0; j <= std::min(a, K - 1); ++j) st.tried[j]++;
+        for (int j = 0; j < a; ++j) st.accepted[j]++;
+        const int n_keep = a + 1;
+        if (!eng.spec_commit(n_keep, err)) return false;
+        for (int j = 0; j < a && static_cast<int>(out.size()) < gen; ++j) out.push_back(d[j]);
+        cur = am[a];
+        ++st.rounds;
+        if (static_cast<int>(out.size()) >= gen) { st.verify_ms += ms(t1, t2); st.mtp_ms += ms(t0, t1); break; }
+        // refresh the drafter's KV with the TRUE residuals of the kept rows and draft step 1 of the next round from the last of them
+        int nt[16];
+        for (int i = 0; i + 1 < n_keep; ++i) nt[i] = win[i + 1];
+        nt[n_keep - 1] = cur;
+        if (!mtp.step(eng.streams_dev(), nt, n_keep, q + 1, &d[0], err)) return false;
+        const auto t3 = clk::now();
+        st.mtp_ms += ms(t0, t1) + ms(t2, t3);
+        st.verify_ms += ms(t1, t2);
+    }
+    st.emitted = static_cast<long>(out.size());
+    st.total_ms = ms(t_start, clk::now());
+    return true;
+}
+
 bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err) {
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
@@ -817,70 +915,39 @@ bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, 
     const int V = eng.vocab();
     std::mt19937_64 rng(sp.seed ? sp.seed : std::random_device{}());
     std::vector<int> seq(prompt, prompt + P), scratch;
-    std::vector<float> lg, copy, win_lg(static_cast<size_t>(K + 1) * V);
+    std::vector<float> lg, copy;
     const int maxt = eng.opt.max_tokens;
-    int cur = -1, d1 = 0;
+    SpecDecoder dec(eng, mtp, K);
+    dec.force_host = true;
+    int cur = -1;
     Dist dist;
     for (int done = 0; done < P;) {
         const int n = std::min(maxt, P - done);
         const bool last = done + n == P;
         if (!eng.forward(prompt + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) return false;
-        std::vector<int> nt(n);
-        for (int i = 0; i + 1 < n; ++i) nt[i] = prompt[done + i + 1];
         if (last) {
             make_dist(lg.data(), V, sp, seq, copy, scratch, dist);
             cur = dist.draw(rng);
-            nt[n - 1] = cur;
-        } else {
-            nt[n - 1] = prompt[done + n];
+            if (!dec.start(prompt + done, n, done, cur, err)) return false;
+        } else if (!dec.chunk(prompt + done, n, done, prompt[done + n], err)) {
+            return false;
         }
-        if (!mtp.step(eng.streams_dev(), nt.data(), n, done, last ? &d1 : nullptr, err)) return false;
         done += n;
     }
     const auto t_start = clk::now();
-    if (!mtp.spec_init(K, err)) return false;
-    int dr[4] = {0, 0, 0, 0}, rep[16], win[16];
-    if (!mtp.spec_prime(eng.pos(), d1, dr, err)) return false;
-    while (static_cast<int>(out.size()) < gen) {
-        out.push_back(cur);
-        seq.push_back(cur);
-        if (static_cast<int>(out.size()) >= gen) break;
-        if (eng.pos() + K + 1 > eng.opt.max_ctx) { err = "spec: context full"; return false; }
-        const auto t0 = clk::now();
-        win[0] = cur;
-        for (int j = 0; j < K; ++j) win[1 + j] = dr[j];
-        if (!eng.spec_launch(win, K + 1, err, true)) return false;
-        if (!eng.spec_logits(win_lg.data(), K + 1, err)) return false;
-        // lossless acceptance of the greedy drafts (point-mass proposals): draft d at row j is kept with probability p_j(d); a rejection samples from p_j without d; all kept: a bonus from row K
-        int keep = 1, next_tok = -1;
-        std::vector<int> hist = seq;   // penalties see the tokens up to the row's input
-        for (int j = 0; j < K; ++j) {
-            make_dist(win_lg.data() + static_cast<size_t>(j) * V, V, sp, hist, copy, scratch, dist);
-            const int d = win[1 + j];
-            st.tried[j]++;
-            const double u = std::uniform_real_distribution<double>(0, 1)(rng);
-            if (u < dist.prob_of(d)) {
-                st.accepted[j]++;
-                ++keep;
-                hist.push_back(d);
-                continue;
-            }
-            next_tok = dist.draw(rng, d);
-            break;
-        }
-        if (next_tok < 0) {
-            make_dist(win_lg.data() + static_cast<size_t>(K) * V, V, sp, hist, copy, scratch, dist);
-            next_tok = dist.draw(rng);
-        }
-        if (!eng.spec_commit_keep(keep, next_tok, err)) return false;
-        if (!mtp.spec_enqueue_wait(eng.spec_dev(), K + 1, rep, err)) return false;
-        const auto t1 = clk::now();
-        st.verify_ms += ms(t0, t1);
-        eng.spec_finish(keep);
-        for (int j = 0; j < keep - 1 && static_cast<int>(out.size()) < gen; ++j) { out.push_back(win[1 + j]); seq.push_back(win[1 + j]); }
-        cur = next_tok;
-        for (int j = 0; j < K; ++j) dr[j] = rep[5 + j];
-        ++st.rounds;
+    seq.push_back(cur);
+    out.push_back(cur);
+    int made = 1;
+    SpecDecoder::DecodeEnd end;
+    if (!dec.decode(seq, made, gen, sp, rng, [&](int t) { out.push_back(t); return true; }, nullptr, &st, end, err)) return false;
+    while (end == SpecDecoder::DecodeEnd::NeedPlain && made < gen) {   // the last tokens one at a time
+        if (eng.pos() + 1 > eng.opt.max_ctx) { err = "spec: context full"; return false; }
+        if (!eng.forward(&seq.back(), 1, 1, &lg, err)) return false;
+        make_dist(lg.data(), V, sp, seq, copy, scratch, dist);
+        const int nxt = dist.draw(rng);
+        seq.push_back(nxt);
+        out.push_back(nxt);
+        ++made;
     }
     st.emitted = static_cast<long>(out.size());
     st.total_ms = ms(t_start, clk::now());
