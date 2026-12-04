@@ -20,6 +20,12 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-04: AMD Radeon VII 16 GB (gfx906), Xeon E5-2690 v3, 126 GiB RAM](bench-results/2026-12-04-community-radeon-vii-qwen4/README.md):
+  Qwen4-35B-A3B UD-IQ3_XXS through a native-experts pack, 32,768-token context; decode 49.9 tok/s and first token
+  0.55 s on short chat, 478.9 tok/s at a 4K prompt, 515.1 tok/s at 16K; 70.7% conversation-cache hits over an agent session.
+- [2026-12-04: same card, Qwen3.8-Flash-Next IQ3_XXS as the baseline](bench-results/2026-12-04-community-radeon-vii-flash-next/README.md):
+  engine 0.1.62 (Strata 0.2.16), 8,192-token context; decode 24.7 tok/s and first token 1.61 s, 162.5 tok/s at a 4K prompt;
+  16K and 32K skipped at that context.
 - [2026-09-30: RTX 5090, Core Ultra 9 285K, 64 GB RAM](bench-results/2026-09-30-community-rtx-5090/README.md):
   Strata 0.1.29, original Flash-Next IQ2_XS, 131,072-token context; three runs
   each at 4,096, 32,768, and 128,000 prompt tokens, plus six recall checks.
