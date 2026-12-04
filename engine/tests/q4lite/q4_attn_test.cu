@@ -139,6 +139,7 @@ int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: q4_attn_test DIR [--no-tc] [--fp32-indexer] [--time]\n"); return 2; }
     DIR = argv[1];
     bool no_tc = false, fp32_ix = false, do_time = false, use_graph = false, use_gw = false;
+    int arg_maxn = 0, arg_maxctx = 0, bigrun = 0;
     int bench_ctx = 0;
     for (int i = 2; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--no-tc")) no_tc = true;
@@ -146,6 +147,9 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--time")) do_time = true;
         else if (!std::strcmp(argv[i], "--graph")) use_graph = true;
         else if (!std::strcmp(argv[i], "--graphwin")) use_gw = true;
+        else if (!std::strcmp(argv[i], "--maxn") && i + 1 < argc) arg_maxn = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--bigrun") && i + 1 < argc) bigrun = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--maxctx") && i + 1 < argc) arg_maxctx = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--bench") && i + 1 < argc) bench_ctx = std::atoi(argv[++i]);
     }
     MKDIR((DIR + "/gpu").c_str());
@@ -234,7 +238,7 @@ int main(int argc, char** argv) {
         }
     } else {
         AttnShape s;
-        const int max_n = 1024, max_ctx = 8192;
+        const int max_n = arg_maxn ? arg_maxn : 1024, max_ctx = arg_maxctx ? arg_maxctx : 8192;
         std::string e2;
         if (!attn_global_init(s, max_ctx, e2)) { std::fprintf(stderr, "%s\n", e2.c_str()); return 2; }
         float *qw = upload("w.q_norm.f32"), *kw = upload("w.k_norm.f32"), *iqw = upload("w.ix_q_ln.f32"), *ikw = upload("w.ix_k_ln.f32");
@@ -316,6 +320,42 @@ int main(int argc, char** argv) {
             cudaEventRecord(e1, st); cudaEventSynchronize(e1);
             float ms; cudaEventElapsedTime(&ms, e0, e1);
             std::printf("TIME attention decode step at ctx %d (norm+rope, kv, indexer, select, attn, gate; 1 layer): %.1f us\n", ctx, ms * 1000.0f / 100);
+        }
+        if (bigrun > 0 && !bad) {   // one attn_run of `bigrun` tokens (op0's inputs tiled): the long-chunk limits; checks only that it runs and the output is finite
+            const int mc = (bigrun + 64 + 3) / 4 * 4;
+            attn_global_init(s, mc, e2);
+            void* stm2 = nullptr; void* scm2 = nullptr;
+            CK(cudaMalloc(&stm2, attn_state_bytes(s, mc)));
+            CK(cudaMalloc(&scm2, attn_scratch_bytes(s, bigrun, mc)));
+            AttnState st2; AttnScratch sc2;
+            attn_state_assign(s, mc, stm2, st2);
+            attn_state_reset(s, st2, st);
+            attn_scratch_assign(s, bigrun, mc, scm2, sc2);
+            const int n0 = ops[0].n;
+            size_t c0 = 0;
+            float* q0 = upload("op0.q.f32", &c0); float* k0 = upload("op0.k.f32"); float* v0 = upload("op0.v.f32"); float* ix0 = upload("op0.idx.f32");
+            float *q = nullptr, *k = nullptr, *v = nullptr, *ix = nullptr, *o2 = nullptr;
+            const size_t wq = (size_t) s.nh * 2 * s.hd, wk = (size_t) s.kv_width(), wi = (size_t) s.ix_width();
+            CK(cudaMalloc(&q, (size_t) bigrun * wq * 4)); CK(cudaMalloc(&k, (size_t) bigrun * wk * 4)); CK(cudaMalloc(&v, (size_t) bigrun * wk * 4));
+            CK(cudaMalloc(&ix, (size_t) bigrun * wi * 4)); CK(cudaMalloc(&o2, (size_t) bigrun * s.q_width() * 4));
+            for (int t = 0; t < bigrun; ++t) {
+                const int r = t % n0;
+                CK(cudaMemcpyAsync(q + (size_t) t * wq, q0 + (size_t) r * wq, wq * 4, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(k + (size_t) t * wk, k0 + (size_t) r * wk, wk * 4, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(v + (size_t) t * wk, v0 + (size_t) r * wk, wk * 4, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(ix + (size_t) t * wi, ix0 + (size_t) r * wi, wi * 4, cudaMemcpyDeviceToDevice, st));
+            }
+            CK(cudaStreamSynchronize(st));
+            auto t0 = std::chrono::steady_clock::now();
+            const bool ok = attn_run(s, w, st2, sc2, q, k, v, ix, bigrun, 0, o2, st, err, opt);
+            CK(cudaStreamSynchronize(st));
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::vector<float> h((size_t) bigrun * s.q_width());
+            CK(cudaMemcpy(h.data(), o2, h.size() * 4, cudaMemcpyDeviceToHost));
+            size_t nonfinite = 0;
+            for (float f : h) if (!(f == f) || f > 1e30f || f < -1e30f) ++nonfinite;
+            std::printf("BIGRUN N=%d: %s %s, %.1f ms (%.0f tokens/s per layer), %zu non-finite outputs\n", bigrun, ok ? "ok" : "FAILED", ok ? "" : err.c_str(), ms, bigrun / (ms / 1000.0), nonfinite);
+            if (!ok || nonfinite) bad = 1;
         }
         if (bench_ctx > 0 && !bad) {   // timing only: fill a long context with the first op's inputs repeated (random data), then time decode steps at its end
             const int mc = (bench_ctx + 64 + 3) / 4 * 4;
