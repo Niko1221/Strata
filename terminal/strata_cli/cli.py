@@ -161,6 +161,8 @@ def parser() -> argparse.ArgumentParser:
     update_parsers = update_cmd.add_parsers(sp, components_sp)
     from strata_cli import scan_cmd
     scan_cmd.add_parsers(sp)
+    from strata_cli import downloads_cmd
+    downloads_cmd.add_parsers(sp)
     models = sp.add_parser("models", help="inspect setup-written local model run configs")
     models_sp = models.add_subparsers(dest="models_command", required=True)
     models_list = models_sp.add_parser("list", help="list local installed-model config candidates")
@@ -2304,6 +2306,9 @@ def _run(a: argparse.Namespace) -> int:
         if a.command == "scan":
             from strata_cli import scan_cmd
             return scan_cmd.run(a)
+        if a.command == "downloads":
+            from strata_cli import downloads_cmd
+            return downloads_cmd.run(a)
         if a.command == "engine":
             return _calibration(a)
         if a.command == "drafting":

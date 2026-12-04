@@ -509,7 +509,7 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
             pin = slot["pins"][0]
             if slot.get("built"):
                 continue                                   # the draft layer of a GGUF build is built at install, not a file to download
-            entry = {"name": pin["name"], "bytes": pin["size"], "role": slot["role"], "source": pin["source"],
+            entry = {"name": pin["name"], "bytes": pin["size"], "sha256": pin["sha"], "role": slot["role"], "source": pin["source"],
                      "to": str(write_to / pin["name"]), "key": f"{pin['family']}|{s['model']}|{slot['role']}|{pin['name']}"}
             if slot["optional"] and not wants.get({"vision": "vision", "mmproj": "vision", "mtp": "mtp", "loop": "loop"}.get(slot["role"], ""), False):
                 optional_missing.append({**entry, "optional": True})
