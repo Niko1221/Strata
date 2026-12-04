@@ -89,6 +89,11 @@ and their limits. Report what you actually measured and label estimates separate
   Strata 0.1.73 source build, Unsloth UD-Q4_K_M Qwen4-35B-A3B (two-shard split, MTP drafter, 262,144-token context);
   decode 143.65 tok/s, first token 0.23 s, prefill 4,078.55/4,414.50 tok/s at 4K/16K, agent-session cache hit 70.67%.
   Speed only — no correctness checks were run.
+- [2026-12-04: RTX 5060 Ti 16 GB (sm_120, PCIe gen4 x8), Core i5-12400F, 63.8 GiB RAM, Windows 11](bench-results/2026-12-04-community-rtx-5060-ti-qwen4-35b-a3b/README.md):
+  Windows source build of PR #7774 (`ac85058ca`, q4_lite, CUDA 13.0), Unsloth UD-Q4_K_M Qwen4-35B-A3B with the PLE shard and the
+  MTP drafter; 4,388 of 10,240 expert pairs fit in VRAM. At 131,072 tokens: decode 96.6 tok/s, first token 0.32 s, prefill
+  2,291.4/2,785.8/2,816.9 tok/s at 4K/16K/32K, agent decode 115.2 tok/s with a 70.7% cache hit; a second run at 262,144 tokens
+  is close (93.5 tok/s decode, 2,803.5 tok/s at 32K). Speed only — no correctness checks were run.
 
 ## Run the standard benchmark
 
