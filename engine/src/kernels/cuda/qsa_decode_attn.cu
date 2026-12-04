@@ -1168,6 +1168,28 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         std::fprintf(stderr, "qsa_decode_attn_slots: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
+    // The descriptor can hold 24 slots, but keep the historical eight-slot launch grouping by default.
+    static const bool wide_slots = [] {
+        const char* v = std::getenv("STRATA_QSA_ATTN_BATCH24"); return v && v[0] == '1' && v[1] == '\0';
+    }();
+    if (!wide_slots && n_q > 8) {
+        const size_t stride = (size_t) qsa_decode_attn_scratch_floats(cap, s);
+        for (int64_t base = 0; base < n_q; base += 8) {
+            const int count = (int) std::min<int64_t>(8, n_q - base);
+            QsaAttnSlotPools sub{};
+            for (int i = 0; i < count; ++i) sub.p[i] = pools.p[base + i];
+            if (!qsa_decode_attn_slots(q + (size_t)base * s.n_head * HD, sub, ids + (size_t)base * cap,
+                    steps + (size_t)base * kStepCount, cap, s, scratch + (size_t)base * stride,
+                    attn + (size_t)base * s.n_head * HD, count, stream)) {
+                for (int i = 0; i < count; ++i) {
+                    const size_t row = (size_t)base + i;
+                    qsa_decode_attn_batch(q + row * s.n_head * HD, pools.p[row], ids + row * cap,
+                        steps + row * kStepCount, cap, s, scratch + row * stride, attn + row * s.n_head * HD, 1, stream);
+                }
+            }
+        }
+        return true;
+    }
     const int kv_mode = attn_kv_mode(pools.p[0]);
     for (int64_t z = 0; z < n_q; ++z) {
         if (!pools.p[z].page_table) {

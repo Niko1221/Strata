@@ -57,7 +57,7 @@ struct Slot {
     k::QsaAttnPools pools;
 };
 
-Slot make_slot(int fmt, const k::QsaShapes& s, int64_t max_blocks, std::mt19937& r) {
+Slot make_slot(int fmt, const k::QsaShapes& s, int64_t max_blocks, int64_t context, std::mt19937& r) {
     Slot sl;
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<float> pooled((size_t) (max_blocks * s.idx_dim)), dead((size_t) s.idx_dim);
@@ -65,7 +65,8 @@ Slot make_slot(int fmt, const k::QsaShapes& s, int64_t max_blocks, std::mt19937&
     for (auto& v : dead) v = nd(r);
     sl.pooled = up(pooled);
     sl.dead = up(dead);
-    const int64_t pages = kMaxCells / s.page_size;
+    // One extra page covers the captured scorer's next-token replay without allocating a full 32K pool per short slot.
+    const int64_t pages = std::min(kMaxCells / s.page_size, (context + s.page_size) / s.page_size);
     std::vector<int32_t> pt((size_t) pages);
     std::iota(pt.begin(), pt.end(), 0);
     std::shuffle(pt.begin(), pt.end(), r);
@@ -111,7 +112,7 @@ void free_slot(Slot& sl) {
 enum Result { kPass, kFail, kSkip };
 
 // one case: `m` rows of different slots, KV format `fmt`, contexts `ctx[i]`
-Result check(int fmt, int m, const int64_t* ctx, uint32_t seed) {
+Result check(int fmt, int m, const int64_t* ctx, uint32_t seed, bool bench = false) {
     const k::QsaShapes s = k::qsa_real_shapes();
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
     const int64_t max_blocks = kMaxCells / s.idx_block + 2;
@@ -120,7 +121,7 @@ Result check(int fmt, int m, const int64_t* ctx, uint32_t seed) {
     std::mt19937 r(seed);
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<Slot> slots;
-    for (int i = 0; i < m; ++i) slots.push_back(make_slot(fmt, s, max_blocks, r));
+    for (int i = 0; i < m; ++i) slots.push_back(make_slot(fmt, s, max_blocks, ctx[i], r));
     std::vector<float> qidx((size_t) (m * QI)), qcur((size_t) (m * NH * HD));
     for (auto& v : qidx) v = nd(r);
     for (auto& v : qcur) v = nd(r);
@@ -186,6 +187,33 @@ Result check(int fmt, int m, const int64_t* ctx, uint32_t seed) {
             ok = false;
         }
     }
+    if (ok && bench) {
+        cudaStream_t stream; cudaEvent_t start, end;
+        ck(cudaStreamCreate(&stream)); ck(cudaEventCreate(&start)); ck(cudaEventCreate(&end));
+        for (int mode = 0; mode < 2; ++mode) {
+            cudaGraph_t graph; cudaGraphExec_t exec;
+            ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+            for (int base = 0; base < m;) {
+                const int count = std::min(m - base, mode ? k::kQsaAttnMaxSlots : 8);
+                k::QsaAttnSlotPools sub{};
+                for (int i = 0; i < count; ++i) sub.p[i] = slots[base + i].pools;
+                if (!k::qsa_decode_attn_slots(d_qcur + base * NH * HD, sub, sel[0] + base * cap,
+                                               d_steps + base * k::kStepCount, cap, s, scratch[0] + base * sf,
+                                               attn[0] + base * NH * HD, count, stream)) {
+                    std::fprintf(stderr, "benchmark attention declined\n"); std::exit(2);
+                }
+                base += count;
+            }
+            ck(cudaStreamEndCapture(stream, &graph)); ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+            for (int i = 0; i < 5; ++i) ck(cudaGraphLaunch(exec, stream));
+            ck(cudaEventRecord(start, stream)); for (int i = 0; i < 100; ++i) ck(cudaGraphLaunch(exec, stream));
+            ck(cudaEventRecord(end, stream)); ck(cudaEventSynchronize(end));
+            float ms = 0; ck(cudaEventElapsedTime(&ms, start, end));
+            std::printf("attention %s rows=%d: %.4f ms/step (100 graph replays)\n", mode ? "24-wide" : "8-wide", m, ms / 100.0f);
+            cudaGraphExecDestroy(exec); cudaGraphDestroy(graph);
+        }
+        cudaEventDestroy(start); cudaEventDestroy(end); cudaStreamDestroy(stream);
+    }
     double mag = 0;   // the attention output is not trivially zero
     for (float v : a0) mag += std::fabs(v);
     if (ok && !(mag > 0)) { std::fprintf(stderr, "FAIL fmt=%d rows=%d: attention output is zero\n", fmt, m); ok = false; }
@@ -198,7 +226,25 @@ Result check(int fmt, int m, const int64_t* ctx, uint32_t seed) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool wide_default = argc == 2 && std::strcmp(argv[1], "--wide-default") == 0;
+    const bool wide = wide_default || (argc == 2 && std::strcmp(argv[1], "--wide") == 0);
+    const bool bench = argc == 2 && std::strcmp(argv[1], "--bench") == 0;
+    if (argc > 1 && !wide && !bench) { std::fprintf(stderr, "usage: qsa_slots_parity [--wide|--wide-default|--bench]\n"); return 2; }
+    if ((wide && !wide_default) || bench) {
+#ifdef _WIN32
+        _putenv_s("STRATA_QSA_ATTN_BATCH24", "1");
+#else
+        setenv("STRATA_QSA_ATTN_BATCH24", "1", 1);
+#endif
+    }
+    if (wide_default) {
+#ifdef _WIN32
+        _putenv_s("STRATA_QSA_ATTN_BATCH24", "0");
+#else
+        setenv("STRATA_QSA_ATTN_BATCH24", "0", 1);
+#endif
+    }
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::puts("SKIP: no CUDA device");
@@ -208,6 +254,18 @@ int main() {
         std::puts("SKIP: STRATA_SCORES_MULTI=0 (the slots launch is off; the engine keeps the per-row calls)");
         return 77;
     }
+    if (wide || bench) {
+        std::vector<int64_t> contexts((size_t) k::kQsaAttnMaxSlots);
+        const int64_t lengths[] = {320, 1500, 2049, 2052, 4096, 20001, 32768, 37};
+        for (size_t i = 0; i < contexts.size(); ++i) contexts[i] = bench ? 288 + (int64_t)(i % 5) * 16 : lengths[i % 8];
+        const Result result = check(1, k::kQsaAttnMaxSlots, contexts.data(), 4242u, bench);
+        if (result == kFail) return 1;
+        if (result == kSkip) return 77;
+        std::printf("PASS: 24 int8 slots: scores, ids and attention match per-row results%s\n",
+                    wide_default ? "; default 8-slot path" : "; 24-slot path");
+        return 0;
+    }
+
     // contexts per row: under and over the selection width (2048 cells), partial and complete indexer blocks
     const int64_t ctx[8] = {1500, 37, 9000, 2049, 32768, 300, 20001, 4096};
     int cases = 0, skipped = 0;   // the gfx906 query swizzle declines only the int8 K/V format

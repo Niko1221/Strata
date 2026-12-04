@@ -66,8 +66,10 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
 
-/// Up to this many queries of different slots in one qsa_decode_attn_slots call.
-constexpr int kQsaAttnMaxSlots = 8;
+/// Up to 24 distinct slots per launch: 24 pool descriptors remain within the sm_86 kernel argument budget.
+/// The same per-row kernels and arithmetic are used; this only reduces the number of grouped launches.
+
+constexpr int kQsaAttnMaxSlots = 24;
 
 /// One KV pool set per query of a qsa_decode_attn_slots call (passed by value as a kernel argument).
 struct QsaAttnSlotPools {
@@ -76,9 +78,9 @@ struct QsaAttnSlotPools {
 static_assert(sizeof(QsaAttnSlotPools) <= 2048, "sm_86 4KB kernel param limit");
 
 /// qsa_decode_attn_batch for `n_q` queries that each attend over their OWN pools (`pools.p[i]`, one KV cache per batch
-/// slot): one launch instead of one call per query, every block computing exactly what the per-query call computes.
-/// The pools must all have one KV format. False (nothing launched) where the per-query call would run another kernel
-/// (n_q > kQsaAttnMaxSlots, mixed formats, the pre-sm_75 / gfx103x or gfx906 variants): the caller loops instead.
+/// slot): the same per-query arithmetic (bit-identical outputs). With STRATA_QSA_ATTN_BATCH24=1, use one grouped
+/// launch for homogeneous formats; otherwise calls with more than 8 rows split into groups, falling back per row.
+/// Returns false without launching for unsupported wide combinations, so the caller can fall back.
 bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
 /// For src/kernels/qsa_merge_daily_parity.cpp only: qsa_decode_attn_batch's two passes apart, whatever the environment

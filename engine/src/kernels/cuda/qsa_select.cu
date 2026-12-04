@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_two_pass.hpp"
 #include "strata/kernels/qsa_two_pass_status.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -1044,8 +1045,8 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_kernel(co
 // Queries of different slots, each with its own indexer keys: blockIdx.y is the query, and its CTAs run exactly the
 // single-query call of block_scores_multi_kernel (qsa_block_scores_slots).
 struct ScoreSlotKeys {
-    const float* pooled[MQ];
-    const float* dead[MQ];
+    const float* pooled[kQsaAttnMaxSlots];
+    const float* dead[kQsaAttnMaxSlots];
 };
 __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slots_kernel(ScoreSlotKeys keys,
                                                                               const float* __restrict__ q_idx,
@@ -1057,7 +1058,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slots_kernel(Sc
     const float* pooled = keys.pooled[0];
     const float* dead = keys.dead[0];
 #pragma unroll
-    for (unsigned i = 1; i < MQ; ++i)
+    for (unsigned i = 1; i < kQsaAttnMaxSlots; ++i)
         if (z == i) { pooled = keys.pooled[i]; dead = keys.dead[i]; }
     block_scores_multi_body(pooled, dead, q_idx + (size_t) z * IDX_HEADS * IDX_DIM,
                             steps + (size_t) z * kStepCount, 1, max_blocks, out + (size_t) z * max_blocks, early_exit,
@@ -2002,7 +2003,18 @@ bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead
         std::fprintf(stderr, "qsa_block_scores_slots: unsupported indexer geometry\n");
         std::exit(1);
     }
-    if (nq > MQ || !scores_multi_on()) return false;   // the single-query call would not run the multi kernel
+    if (nq > kQsaAttnMaxSlots || !scores_multi_on()) return false;   // the single-query call would not run the multi kernel
+    static const bool wide_slots = [] {
+        const char* v = std::getenv("STRATA_QSA_ATTN_BATCH24"); return v && v[0] == '1' && v[1] == '\0';
+    }();
+    if (!wide_slots && nq > 8) {
+        for (int64_t base = 0; base < nq; base += 8) {
+            const int count = (int) std::min<int64_t>(8, nq - base);
+            (void) qsa_block_scores_slots(pooled + base, dead + base, q_idx + base * IDX_HEADS * IDX_DIM,
+                steps + base * kStepCount, count, max_blocks, s, scores + base * max_blocks, stream);
+        }
+        return true;
+    }
     ScoreSlotKeys keys{};
     for (int64_t z = 0; z < nq; ++z) {
         keys.pooled[z] = pooled[z];
