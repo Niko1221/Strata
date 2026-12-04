@@ -49,6 +49,51 @@ def parse_info(text: str) -> dict:
     return {}
 
 
+NO_IMAGES_REPLY = ("this Qwen4-35B-A3B engine does not read images; send the text of the picture, or update Strata (an engine that reads images says images=1 at its start)")
+_FEATURES: dict = {}
+
+
+def parse_features(text: str) -> dict:
+    """The `key=value` words of the engine's `--features` line (`features vision=1 mtp=1 ...`); {} when there is none."""
+    for line in str(text or "").splitlines():
+        if line.startswith("features "):
+            return dict(p.split("=", 1) for p in line.split()[1:] if "=" in p)
+    return {}
+
+
+def features(exe: str | None, cfg: dict | None = None, timeout: float = 15.0) -> dict | None:
+    """What the standalone engine says it can do: `exe --features` (no model, no card).  None when it cannot be asked: an engine older than the question exits 2 (unknown option) and a failure
+    of any kind is the same answer, so the caller starts without the feature and never refuses a load.  Asked once per program file."""
+    import subprocess
+    if not exe or not Path(str(exe)).is_file():
+        return None
+    try:
+        st = Path(str(exe)).stat()
+        key = (str(exe), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+    if key in _FEATURES:
+        return _FEATURES[key]
+    from strata_control.childenv import quiet_crash_env
+    env = quiet_crash_env(dict(os.environ))
+    dirs = [d for d in ((cfg or {}).get("lib_dirs") or []) if Path(d).is_dir()]
+    if dirs:
+        var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
+        env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+    try:
+        done = subprocess.run([str(exe), "--features"], capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=str(Path(str(exe)).parent))
+        found = parse_features(done.stdout) if done.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        found = None
+    _FEATURES[key] = found or None
+    return _FEATURES[key]
+
+
+def engine_reads_pictures(exe: str | None, cfg: dict | None = None) -> bool:
+    """The standalone engine says it reads pictures (`--features`: vision=1).  An older engine (no such flag) and an engine that cannot be asked: False."""
+    return str((features(exe, cfg) or {}).get("vision")) == "1"
+
+
 def _model_of(args: list) -> str | None:
     from strata_control import qwen4_family
     return qwen4_family.model_arg(args)                  # --model (a .strata build) or --native (the GGUF build's trunk view)
@@ -242,11 +287,16 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
             print(f"[strata] Qwen4-35B-A3B: {MISSING_REQUIRED_NOTE.format(Path(path).name)}", flush=True)
     out, dropped, i = [], [], 0
     build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(args)) or qwen4_family.DEFAULT_BUILD
+    wants_pictures = "--vision" in args
+    pictures_ok = bool(wants_pictures and qwen4_family.vision_ready(build, cfg.get("backend")) and engine_reads_pictures(exe, cfg))
+    if wants_pictures and not pictures_ok and announce:
+        print(f"[strata] {NO_IMAGES_NOTE}", flush=True)                 # the model loads and answers text: one line, never a refused start
     known = {k: v for k, v in qwen4_family.STRATA_SERVE_FLAGS.items()
              if k not in qwen4_family.STRATA_SERVE_GATED
              or (k in qwen4_family.PARALLEL_FLAGS and qwen4_family.parallel_offered(build, cfg.get("backend")))
              or (k == "--ram-reserve-mib" and qwen4_family.ram_reserve_flag_ready())
-             or (k == qwen4_family.STRATA_KV_FLAG and qwen4_family.strata_kv_flag_ready() and qwen4_family.kv_flag_wanted(cfg.get("backend")))}      # --kv only when the host takes it and this is not a Mac (Metal ignores it)
+             or (k == qwen4_family.STRATA_KV_FLAG and qwen4_family.strata_kv_flag_ready() and qwen4_family.kv_flag_wanted(cfg.get("backend")))      # --kv only when the host takes it and this is not a Mac (Metal ignores it)
+             or (k in qwen4_family.STRATA_VISION_FLAGS and pictures_ok)}      # --vision FILE only when the table says so AND the engine says vision=1 to `--features` (an older engine exits 2: no pictures, never a failed start)
     while i < len(args):
         a = args[i]
         if a in known:

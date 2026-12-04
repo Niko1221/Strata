@@ -66,6 +66,7 @@ add_library(q4lite_core STATIC
   ${engine_root}/src/platform/memory.cpp
   ${engine_root}/src/kernels/ngram.cpp
   ${engine_root}/src/ngram/ple_reader.cpp
+  ${engine_root}/src/ling32/ling32_vision.cpp
   q4_file.cpp
   q4_ple.cpp
   q4_moe_cpu.cpp
@@ -105,7 +106,7 @@ else()
 endif()
 add_library(q4lite_gpu STATIC
   # Ling's generic kernels (S_K GEMV / GEMM, FWHT, Q8_1, routed experts, grouped experts), compiled unchanged
-  ${_ling}/ling32_kernels.cu ${_ling}/ling32_layers.cu ${_ling}/ling32_moe_tc.cu ${_ling}/ling32_mla_exp.cu ${_ling}/ling32_mla_exp_hip.cu
+  ${_ling}/ling32_kernels.cu ${_ling}/ling32_layers.cu ${_ling}/ling32_moe_tc.cu ${_ling}/ling32_mla_exp.cu ${_ling}/ling32_mla_exp_hip.cu ${_ling}/ling32_vision_gpu.cu
   ${engine_root}/src/kernels/cuda/mla_latent_attn.cu
   # Qwen4
   q4_model.cu q4_glue.cu q4_gemv.cu q4_hc.cu q4_router.cu q4_moe.cu q4_loop.cu q4_engine.cu q4_mtp.cu q4_spec.cu q4_tier.cu
@@ -146,3 +147,9 @@ target_link_libraries(strata-q4-lite PRIVATE q4lite_gpu)
 if(NOT Q4LITE_HIP)
   set_target_properties(strata-q4-lite PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
 endif()
+
+# the prompt side of pictures (placeholder expansion, M-RoPE layout): no GPU, no weights
+enable_testing()
+add_executable(q4_vision_prompt_test ${engine_root}/tests/q4lite/q4_vision_prompt_test.cpp)
+target_link_libraries(q4_vision_prompt_test PRIVATE q4lite_core)
+add_test(NAME q4_vision_prompt_test COMMAND q4_vision_prompt_test)

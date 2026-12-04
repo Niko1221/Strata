@@ -282,7 +282,7 @@ class StrataFlagTable(unittest.TestCase):
 
     def test_the_readiness_helpers(self):
         self.assertEqual([F.mtp_ready(b) for b in ("Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "Nope")], [True, True, True, True, False])
-        self.assertEqual([F.vision_ready(b) for b in ("Compact", "Ultra", "UD-Q4_K_XL")], [False, False, True])
+        self.assertEqual([F.vision_ready(b) for b in ("Compact", "Ultra", "UD-Q4_K_XL")], [True, True, True])
         with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"mtp": False, "vision": True}):
             self.assertTrue(F.vision_ready("Ultra") and not F.mtp_ready("Compact"))
             self.assertIn("draft layer", F.coming_note("Compact", "cuda"))
