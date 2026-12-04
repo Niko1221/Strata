@@ -7944,6 +7944,25 @@ __global__ void __launch_bounds__(W2_NT, 2) gemm_iq_f16_w2_kernel(const uint8_t*
 #endif
 }
 
+#include "iq_hmma_grouped.cuh"
+// STRATA_PF_HMMA=1 (opt-in): the producer/consumer HMMA tiles (iq_hmma_grouped.cuh) for IQ3_XXS / IQ3_S / IQ4_XS products on a compute capability 7.0 card
+// (the 96 KB shared-memory opt-in is Volta's; Turing has 64 KB); any other product, or a card that is not a V100, keeps the tiles below.
+bool hmma_on() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_PF_HMMA"); return e && e[0] == '1'; }();
+    return v;
+}
+bool hmma_device_ok() {
+    static signed char ok[64];   // 0 unknown, 1 yes, -1 no
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (ok[dev] == 0) {
+        int major = 0, minor = 0;
+        const bool good = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                          cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && major == 7 && minor == 0;
+        ok[dev] = good ? 1 : -1;
+    }
+    return ok[dev] > 0;
+}
 bool w2_on() {
     static const bool v = [] { const char* e = std::getenv("STRATA_PF_WMMA2"); return e && e[0] == '1'; }();
     return v;
@@ -7958,6 +7977,12 @@ bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, 
         if (cudaGetDevice(&cur) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, cur) != cudaSuccess ||
             major < 7)
             return false;
+    }
+    if (hmma_on() && hmma_device_ok()) {
+        bool launched = false;
+        const bool ok = hmma::run(ty, W, expert_bytes, iq_row_bytes(ty, K), n_out, K, X, ldx, bounds, n_experts, max_rows, Y, ldy,
+                                  (cudaStream_t) stream, &launched);
+        if (launched) return ok;
     }
     // STRATA_PF_WMMA2=1 (opt-in): IQ2_S gate/up and IQ4_NL down through gemm_iq_f16_w2_kernel (above)
     if (w2_on() && n_out % W2_RB == 0 && ldx % 8 == 0 && ldy % 8 == 0 && (uintptr_t) X % 16 == 0 && (uintptr_t) Y % 32 == 0 &&
