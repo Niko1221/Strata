@@ -56,6 +56,10 @@ struct Opts {
     std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts;
     float temp = 0.0f, top_p = 1.0f; int top_k = 64; uint64_t seed = 0; bool mtp_screen = false;
     int mtp_vocab = 65536;
+    int lookup_cons = 0;                // --lookup-cons N: consensus lookup (needs --lookup), a single occurrence needs an N-token match
+    float mtp_conf = 0.0f;              // --mtp-conf TAU: windows keep the MTP drafts while the product of the head's top-1 probabilities is >= TAU
+    int mtp_tail = 0;                   // --mtp-tail T: drafter refresh of the last T kept rows only
+    int lookup = 0, lookup_max_t = 16, num_digit0 = -1;   // --lookup N (suffix lookup min match, 0 = off), --lookup-max-t T, --num-draft DIGIT0 (numeric progression drafter)
     std::string loop_file, loop_coda = "auto";   // the owner's Loop (--loop N --loop-file PATH [--loop-coda auto|universal|compact]); auto: compact on the Compact tier, universal otherwise
     int loop_passes = 0;
 #if defined(STRATA_USE_HIP)
@@ -164,6 +168,12 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--spec-eager") o.spec_eager = true;
         else if (a == "--spec-host") o.spec_host = true;   // the host-accept (sampling) cycle even for temperature 0: the test of the sampling path
         else if (a == "--mtp-vocab") o.mtp_vocab = std::atoi(next());
+        else if (a == "--mtp-tail") o.mtp_tail = std::atoi(next());
+        else if (a == "--mtp-conf") o.mtp_conf = static_cast<float>(std::atof(next()));
+        else if (a == "--lookup-cons") o.lookup_cons = std::atoi(next());
+        else if (a == "--lookup") o.lookup = std::atoi(next());
+        else if (a == "--lookup-max-t") o.lookup_max_t = std::atoi(next());
+        else if (a == "--num-draft") o.num_digit0 = std::atoi(next());
         else if (a == "--mtp-screen") o.mtp_screen = true;
         else if (a == "--temp") o.temp = static_cast<float>(std::atof(next()));
         else if (a == "--top-p") o.top_p = static_cast<float>(std::atof(next()));
@@ -451,6 +461,7 @@ int main(int argc, char** argv) {
         if (!mtp.init(model, eo, eng.stream(), err)) { std::fprintf(stderr, "MTP init: %s\n", err.c_str()); return 1; }
         mtp.profile = eo.profile;
         mtp.set_head_rows(o.mtp_vocab);
+        if (o.mtp_tail > 0 && !mtp.set_tail(o.mtp_tail, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
         if (o.mtp_screen && !mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }
         std::printf("%s\n", mtp.report().c_str());
     }
@@ -536,7 +547,7 @@ int main(int argc, char** argv) {
         const size_t sl = sc.model_base.find_last_of("/\\");
         if (sl != std::string::npos) sc.model_base = sc.model_base.substr(sl + 1);
         for (char& ch : sc.model_base) if (ch == ' ') ch = '_';
-        if (use_mtp) { sc.mtp = &mtp; sc.spec_k = std::min(3, std::max(1, o.spec)); }
+        if (use_mtp) { sc.mtp = &mtp; sc.spec_k = std::min(8, std::max(1, o.spec)); sc.lookup.min_match = o.lookup; sc.lookup.max_t = o.lookup_max_t; sc.lookup.digit0 = o.num_digit0; sc.lookup.cons_single = o.lookup_cons; sc.lookup.mtp_tau = o.mtp_conf; if (o.mtp_conf > 0.0f) sc.lookup.max_t = std::max(sc.lookup.max_t, sc.spec_k + 1); }
         sc.slots = eng.slots();
         if (sc.slots > 1) return q4_serve_batch(eng, sc);   // --parallel N: continuous batching (q4_serve_batch.hpp)
         return q4_serve(eng, sc);

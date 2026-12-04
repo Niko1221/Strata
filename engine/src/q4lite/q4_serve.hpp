@@ -54,6 +54,7 @@ struct ServeCfg {
     Q4Mtp* mtp = nullptr;                             // the MTP drafter (--mtp): speculative decoding, `spec=mtp` in INFO
     int spec_k = 2;                                   // drafts per round
     int slots = 1;                                    // --parallel N: batch slots (q4_serve_batch.hpp); 1 = the single-request loop below
+    LookupCfg lookup;                                 // host draft sources (--lookup / --num-draft); off by default
 };
 
 namespace serve_detail {
@@ -290,6 +291,12 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     std::vector<int> cnt;
     std::unique_ptr<SpecDecoder> spec;
     if (cfg.mtp) spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
+    if (spec && cfg.lookup.enabled()) {
+        spec->set_lookup(cfg.lookup, static_cast<size_t>(max_ctx) + 4096);
+        std::string werr;
+        if (cfg.lookup.warm && !spec->warm(werr)) { proto("ERR lookup warm-up: %s", werr.c_str()); return 1; }
+        std::fprintf(stderr, "q4-lite: host drafts on (lookup min match %d, max window %d, numeric digit0 %d)\n", cfg.lookup.min_match, cfg.lookup.max_t, cfg.lookup.digit0);
+    }
     auto is_eos = [&](int t) { return std::find(cfg.eos.begin(), cfg.eos.end(), t) != cfg.eos.end(); };
     while (in.next(line)) {
         if (line == "QUIT") break;
@@ -373,6 +380,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         // ---- decode
         int made = 0;
         long spec_offered = 0, spec_accepted = 0;
+        SpecStats sstats;   // this request's rounds: DONE reports offered / accepted drafts, SPEC the window statistics
+        bool have_stats = false;
         const char* finish = "length";
         const double t1 = now_s();
         while (made < limit) {
@@ -391,7 +400,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 sp.temperature = q.temperature; sp.top_p = q.top_p; sp.min_p = q.min_p; sp.top_k = q.top_k; sp.seed = q.seed;
                 sp.pen_repeat = q.pen_repeat; sp.pen_freq = q.pen_freq; sp.pen_present = q.pen_present; sp.pen_last_n = q.pen_last_n; sp.pen_from = q.pen_from;
                 SpecDecoder::DecodeEnd end = SpecDecoder::DecodeEnd::Done;
-                SpecStats sst;   // this request's rounds: DONE reports offered / accepted drafts (they were always 0 0 before: Control showed draft_n 0 whether or not the engine speculated)
+                have_stats = true;
                 if (!spec->start(q.ids.data() + last_off, last_n, last_off, next, err) ||
                     !spec->decode(tok, made, limit, sp, rng,
                                   [&](int t) {
@@ -400,11 +409,12 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                                       if (in.stop.load()) { finish = "cancel"; return false; }
                                       return true;
                                   },
-                                  [&]() { if (in.stop.load()) { finish = "cancel"; return true; } return false; }, &sst, end, err)) {
+                                  [&]() { if (in.stop.load()) { finish = "cancel"; return true; } return false; }, &sstats, end, err)) {
                     proto("ERR mtp: %s", err.c_str());
                     return 1;
                 }
-                for (int j = 0; j < 4; ++j) { spec_offered += sst.tried[j]; spec_accepted += sst.accepted[j]; }
+                for (int j = 0; j < 8; ++j) { spec_offered += sstats.tried[j]; spec_accepted += sstats.accepted[j]; }   // MTP windows (the default path: unchanged) ...
+                spec_offered += sstats.ext_drafted; spec_accepted += sstats.ext_accepted;                                // ... plus the drafts of host windows (--lookup / --num-draft)
                 fed = E.pos();
                 if (end != SpecDecoder::DecodeEnd::NeedPlain) break;
                 // no room for another window: feed the pending token and finish one token at a time
@@ -423,6 +433,15 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         }
         const double decode_ms = (now_s() - t1) * 1000.0;
         if (std::string(finish) == "nonfinite") { tok.clear(); fed = 0; E.reset(); if (spec) spec->reset(); }   // drop the cached state: the next request reads its prompt from the start
+        if (have_stats && sstats.rounds > 0)   // spec rounds of this request: tokens kept, window widths, tokens that came from host drafts ("forced"), per source rounds / drafted / accepted
+            proto("SPEC rounds=%ld tokens=%ld width=%ld forced=%ld ext_rounds=%ld ext_drafted=%ld mtp_rounds=%ld mtp_drafted=%ld mtp_accepted=%ld lk_rounds=%ld lk_drafted=%ld lk_accepted=%ld num_rounds=%ld num_drafted=%ld num_accepted=%ld verify_ms=%.1f",
+                  sstats.rounds, sstats.tokens, sstats.width_sum, sstats.ext_accepted, sstats.ext_rounds, sstats.ext_drafted, sstats.src_rounds[0], sstats.src_drafted[0], sstats.src_accepted[0],
+                  sstats.src_rounds[1], sstats.src_drafted[1], sstats.src_accepted[1], sstats.src_rounds[2], sstats.src_drafted[2], sstats.src_accepted[2], sstats.verify_ms);
+        if (have_stats && sstats.rounds > 0 && sstats.src_rounds[0] > 0) {   // MTP chain: acceptance per depth (accepted/tried over the MTP rounds, comma separated)
+            std::string d;
+            for (int j = 0; j < 8 && sstats.tried[j] > 0; ++j) d += (j ? "," : "") + std::to_string(sstats.accepted[j]) + "/" + std::to_string(sstats.tried[j]);
+            proto("SPEC2 depth=%s", d.c_str());
+        }
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f", cfg.h2d_mb_per_tok, made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
               T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0);
         proto("DONE %d %d %.1f %.1f %s %ld %ld %d 0 0", made, T0, prompt_ms, decode_ms, finish, spec_accepted, spec_offered, start);

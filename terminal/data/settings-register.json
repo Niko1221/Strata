@@ -66815,6 +66815,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SUFFIX_CONS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/spec/suffix_drafter.cpp",
+     "line": 190,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "032fe60b27",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "032fe60b27",
+   "last_date": "2026-12-05",
+   "status": "opt-in",
+   "owner": "spec",
+   "note": "Consensus lookup of the suffix drafter (Q4-C1): with 2 or more earlier occurrences of the current suffix only the continuation they agree on is proposed (the keys, braces and separators of a repeated JSON record, not its values); a single occurrence is taken only with a context match of N+ tokens. N = the single-occurrence match length (12 is the tested value). Only the proposals change, the target still verifies every token, so greedy output is unchanged. Unset or 0 = the plain longest-match lookup, as before.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SUFFIX_DIGIT0",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/spec/suffix_drafter.cpp",
+     "line": 191,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "032fe60b27",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "032fe60b27",
+   "last_date": "2026-12-05",
+   "status": "opt-in",
+   "owner": "spec",
+   "note": "Numeric progression drafter of the suffix drafter (Q4-C1): the token id of '0' ('0'..'9' consecutive ids, 15 for the Qwen4 tokenizer). Counting, ids and table columns that are polynomials of the row are proposed up to the window width; it wins over the lookup when it proposes at least as many tokens. Only the proposals change, greedy output is unchanged. Unset = off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SWITCH_POINT",
    "backends": [
     "cuda-hip"
