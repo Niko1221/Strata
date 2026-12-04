@@ -2056,8 +2056,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const char* e = std::getenv("STRATA_DF_PLE");
                 return e != nullptr && std::atoi(e) != 0;
             }();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            const bool ple_post = (ple_batch_kv || (batched && (ple_native_postops_enabled() || tree_rec_))) &&
+                                  (ple_post_env || tree_rec_);
+#else
             const bool ple_post = (ple_batch_kv || (batched && (ple_native_postops_enabled() || tree_rec_))) &&
                                   (ple_post_env || tree_rec_) && (!batch_rec_ || (slot_runs && !keep_rows));
+#endif
             if (tree_rec_ && !ple_post) {
                 err = "verify: tree PLE requires BF16 or native key and BF16 value projections";
                 return false;
@@ -2087,6 +2092,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     } else
 #endif
                     if (batch_rec_) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        float* histories[kVerifyMaxT];
+                        for (int t = tb; t < te; ++t) histories[t - tb] = slot_ss(t).ple_hist;
+                        native_ple_postops_slot_batch(pk_buf + (size_t) tb * HC * N, Rt(tb), pv_buf + (size_t) tb * N,
+                                                      histories, ss.ple.w, qn, gated, pgate, n,
+                                                      keep_rows ? nullptr : hist_snap_ + (size_t) tb * HS, cs);
+#else
                         for (int t = tb; t < te;) {
                             const int first = t;
                             t = run_end(first, te, true);
@@ -2095,6 +2107,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                           slot_ss(first).ple_hist, ss.ple.w, qn, gated, pgate, m,
                                                           hist_snap_ + (size_t) first * HS, cs);
                         }
+#endif
                     } else {
                         native_ple_postops_batch_snap(pk_buf + (size_t) tb * HC * N, Rt(tb), pv_buf + (size_t) tb * N, ss.ple.hist,
                                                       ss.ple.w, qn, gated, pgate, n, hist_snap_ + (size_t) tb * HS, cs);
