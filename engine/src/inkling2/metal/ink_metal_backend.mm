@@ -916,6 +916,11 @@ public:
             err = "metal selfcheck: M5MaxCfg failed to refuse non-matching Apple M3 Pro";
             return false;
         }
+        const auto ultra_chk = ink_metal::M5MaxCfg::probe("Apple M5 Ultra", true, true, 64, 96ull << 30, true, false, true);
+        if (ultra_chk.refused || !ultra_chk.active) {
+            err = "metal selfcheck: M5MaxCfg refused Apple M5 Ultra";
+            return false;
+        }
 
         // 2. Verify F32 linear parity
         constexpr int N = 32, K = 64, M = 2;
