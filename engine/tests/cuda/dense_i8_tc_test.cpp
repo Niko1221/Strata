@@ -162,12 +162,13 @@ void test_decode_type(int ggml_type, const char* name, int n_in, int n_out, bool
     ck(cudaMalloc(&d_w, h_w.size()), "malloc w");
     ck(cudaMalloc(&d_x, h_x.size() * sizeof(float)), "malloc x");
     ck(cudaMalloc(&d_xq, 2u * strata::kernels::native_q8_1_bytes(n_in, 8)), "malloc xq");
+    ck(cudaMemset(d_xq, 0, 2u * strata::kernels::native_q8_1_bytes(n_in, 8)), "zero xq");
     ck(cudaMalloc(&d_ref, (size_t) 16 * (size_t) n_out * sizeof(float)), "malloc ref");
     ck(cudaMalloc(&d_got, (size_t) 16 * (size_t) n_out * sizeof(float)), "malloc got");
     ck(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice), "H2D w");
     ck(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D x");
 
-    for (int T : {1, 4, 8, 16}) {
+    for (int T : {1, 4, 8, 9, 10, 11, 12, 13, 14, 15, 16}) {
         for (int t0 = 0; t0 < T; t0 += 8) {
             const int nt = std::min(8, T - t0);
             strata::kernels::native_quantize_q8_1(
@@ -203,6 +204,28 @@ void test_decode_type(int ggml_type, const char* name, int n_in, int n_out, bool
         if (!std::isfinite(rel_rms) || rel_rms > tol) {
             std::fprintf(stderr, "FAIL decode %s %dx%d T=%d: rel_rms=%.6e (tol %.1e)\n", name, n_out, n_in, T, rel_rms, tol);
             std::exit(1);
+        }
+        const char* async = std::getenv("STRATA_DENSE_I8_TC_CPASYNC");
+        if (async && std::atoi(async) != 0 && (ggml_type == 8 || ggml_type == 20) && T > 8) {
+            // Four-byte aligned but not 16-byte aligned, forcing the ordinary path.
+            uint8_t *bad_x = nullptr, *bad_w = nullptr;
+            const size_t xbytes = 2u * strata::kernels::native_q8_1_bytes(n_in, 8);
+            ck(cudaMalloc(&bad_x, xbytes + 4), "malloc unaligned xq");
+            ck(cudaMalloc(&bad_w, h_w.size() + 4), "malloc unaligned w");
+            ck(cudaMemcpyAsync(bad_x + 4, d_xq, xbytes, cudaMemcpyDeviceToDevice, s), "copy unaligned xq");
+            ck(cudaMemcpyAsync(bad_w + 4, d_w, h_w.size(), cudaMemcpyDeviceToDevice, s), "copy unaligned w");
+            for (int which = 0; which < 2; ++which) {
+                const void* ww = which ? bad_w + 4 : d_w;
+                const void* xx = which ? d_xq : bad_x + 4;
+                if (!strata::kernels::dense_i8_tc_mmvq(ggml_type, ww, xx, d_ref, n_in, n_out, T, s)) std::exit(1);
+                ck(cudaStreamSynchronize(s), "unaligned sync");
+                ck(cudaMemcpy(h_ref.data(), d_ref, h_ref.size() * sizeof(float), cudaMemcpyDeviceToHost), "unaligned D2H");
+                if (std::memcmp(h_ref.data(), h_got.data(), h_ref.size() * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "FAIL cp.async %s %dx%d T=%d fallback=%d\n", name, n_out, n_in, T, which);
+                    std::exit(1);
+                }
+            }
+            ck(cudaFree(bad_x), "free unaligned xq"); ck(cudaFree(bad_w), "free unaligned w");
         }
 
         if (bench && (T == 4 || T == 8 || T == 16)) {
@@ -345,6 +368,11 @@ int main(int argc, char** argv) {
     };
     for (auto [ty, nm] : types) {
         test_decode_type(ty, nm, 2560, 8192, bench, s);
+    }
+    for (auto [ty, nm] : types) if (ty == 8 || ty == 20) {
+        test_decode_type(ty, nm, 2048, 33, false, s);
+        test_decode_type(ty, nm, 4096, 512, false, s);
+        test_decode_type(ty, nm, 2592, 33, false, s);
     }
     for (auto [ty, nm] : types) {
         test_prefill_type(ty, nm, 2560, 8192, bench ? 2048 : 131, bench, s);
