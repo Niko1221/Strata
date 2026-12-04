@@ -182,7 +182,8 @@ Each token reads 64 layers' experts instead of 48, so decode is slower. `--loop-
 mixer gates are about 1%, so pass 0's output reaches the last pass only at that level. This is not the trained computation.
 
 Measured on an M4 Max 64 GB, streamed IQ3_S (abliterated GSQ-RCO), greedy, thinking mode, DFlash2, 15 AIME 2025 problems, 12000-token
-cap: stock 15/15 correct, collapse 13/15 (two still reasoning at the cap), T=2 13/15 (two wrong answers). On the 12 not-first-3 problems:
+cap: stock 15/15 correct, collapse 13/15 (two still reasoning at the cap), T=2 13/15 (two wrong answers), T=2 with
+`--loop-cd-omega 0.15` 13/15 (two wrong, 38.5K tokens / 822 s on the 12). On the 12 not-first-3 problems:
 stock 42.3K tokens in 698 s of decode, collapse 46.2K in 773 s, T=2 37.1K in 793 s. Fewer tokens on most problems did not pay for the
 lost answers or, for T=2, the slower decode. Limits: the prompt is read in decode windows (no prompt
 chain or prompt GEMMs, so long prompts are slow), `--batch` is refused, the conversation cache is off. DFlash2 drafting works with it
