@@ -188,6 +188,17 @@ void topk_row(const float* lg, int V, int K, int* ids, float* vals, float& lse) 
 }  // namespace
 
 int main(int argc, char** argv) {
+#if !defined(STRATA_USE_HIP)
+    // CUDA 12 loads a kernel's module on its first launch (lazy loading): the first prompt batches pay ~80 ms for it (4K prompt on a 4090: 0.69 s lazy, 0.61 s eager).  Eager loading moves that to the start.
+    // The user's CUDA_MODULE_LOADING wins; STRATA_Q4_LAZY_MODULES=1 keeps CUDA's default.
+    if (!std::getenv("CUDA_MODULE_LOADING") && !std::getenv("STRATA_Q4_LAZY_MODULES")) {
+#ifdef _WIN32
+        _putenv_s("CUDA_MODULE_LOADING", "EAGER");
+#else
+        setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+#endif
+    }
+#endif
     Opts o;
     if (!parse_args(argc, argv, o)) return 2;
     // the MTP drafter (203 MiB weights, 254 MiB experts, 147 MiB scratch + KV) and the graphs of its verify window are allocated AFTER the experts took the card: they come out of the reserve.
