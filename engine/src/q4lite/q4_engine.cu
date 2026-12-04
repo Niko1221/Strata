@@ -68,6 +68,10 @@ struct Q4Engine::Impl {
     float *ple_emb = nullptr, *ple_key = nullptr, *ple_kn = nullptr, *ple_qn = nullptr, *ple_val = nullptr, *ple_gv = nullptr, *ple_gvn = nullptr, *ple_hist = nullptr, *ple_tmp = nullptr;
     float *lg = nullptr, *xlast = nullptr;
     float *rot = nullptr, *trot = nullptr, *shr = nullptr, *ple_embr = nullptr;   // FWHT-128 domain copies (all dense S_K weights live in that domain)
+    // embed_tokens on the host (12 GB cards): the S8_K rows of the N tokens are copied to d_embrows, embed_s8k then reads them with the ids 0..N-1 (d_iota)
+    uint8_t *d_embrows = nullptr, *h_embstage = nullptr;
+    int* d_iota = nullptr;
+    size_t embrow_bytes = 0;
     MoeScratch moe;
     bool graphs = true, graph_ready = false, gdn_pos_dirty = false, has_ple = false;
     std::vector<cudaGraphExec_t> gexec;   // decode graphs: one per segment between two eager points
@@ -99,6 +103,14 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
               dalloc(&I.lg, static_cast<size_t>(opt.logits_rows) * c.V, "logits", err) && dalloc(&I.xlast, static_cast<size_t>(opt.logits_rows) * D, "xlast", err) &&
               dalloc(&I.rot, M * HD, "rot", err) && dalloc(&I.trot, M * c.hc_rank, "trot", err) && dalloc(&I.shr, M * c.I_shared, "shr", err);
     if (!ok) return false;
+    if (model.h_embed) {
+        I.embrow_bytes = static_cast<size_t>(D / 256) * 262;
+        std::vector<int> iota(M);
+        for (size_t i = 0; i < M; ++i) iota[i] = static_cast<int>(i);
+        ok = cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_embrows), M * I.embrow_bytes), "embed rows", err) && cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_embstage), M * I.embrow_bytes), "embed stage", err) &&
+             dalloc(&I.d_iota, M, "iota", err) && cu_ok(cudaMemcpy(I.d_iota, iota.data(), M * sizeof(int), cudaMemcpyHostToDevice), "iota H2D", err);
+        if (!ok) return false;
+    }
     bool has_ple = false;
     for (const Layer& l : model.layers) has_ple = has_ple || l.ple.present;
     I.has_ple = has_ple;
@@ -139,6 +151,9 @@ void Q4Engine::destroy() {
                     &I.ple_gv, &I.ple_gvn, &I.ple_hist, &I.ple_tmp, &I.lg, &I.xlast, &I.rot, &I.trot, &I.shr, &I.ple_embr};
     for (float** p : fp) if (*p) { cudaFree(*p); *p = nullptr; }
     if (I.d_ids) { cudaFree(I.d_ids); I.d_ids = nullptr; }
+    if (I.d_embrows) { cudaFree(I.d_embrows); I.d_embrows = nullptr; }
+    if (I.d_iota) { cudaFree(I.d_iota); I.d_iota = nullptr; }
+    if (I.h_embstage) { cudaFreeHost(I.h_embstage); I.h_embstage = nullptr; }
     if (I.ridx) { cudaFree(I.ridx); I.ridx = nullptr; }
     if (I.s) { cudaStreamDestroy(I.s); I.s = nullptr; }
     m_ = nullptr;
@@ -201,12 +216,20 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         tprev = std::chrono::steady_clock::now();
     };
     ++prof_calls_;
-    if (!m_->embed.p) { err = "embed_tokens is not on the device (embed_on_host is not wired yet)"; return false; }
+    if (!m_->embed.p && !m_->h_embed) { err = "embed_tokens is neither on the device nor on the host"; return false; }
     if (!cu_ok(cudaMemcpyAsync(I.d_ids, ids, N * sizeof(int), cudaMemcpyHostToDevice, s), "ids H2D", err)) return false;
+    if (!m_->embed.p) {   // host-resident embedding table: gather the rows of the N tokens
+        for (int i = 0; i < N; ++i) {
+            if (ids[i] < 0 || ids[i] >= c.V) { err = "forward: token id out of range"; return false; }
+            std::memcpy(I.h_embstage + static_cast<size_t>(i) * I.embrow_bytes, m_->h_embed + static_cast<size_t>(ids[i]) * I.embrow_bytes, I.embrow_bytes);
+        }
+        if (!cu_ok(cudaMemcpyAsync(I.d_embrows, I.h_embstage, static_cast<size_t>(N) * I.embrow_bytes, cudaMemcpyHostToDevice, s), "embed rows H2D", err)) return false;
+    }
 
     // ---- the pieces of a forward pass: every one is plain kernel launches (no host work, no sync), so a run of them can be captured into a CUDA graph
     auto f_embed = [&](cudaStream_t st) {
-        L::embed_s8k(m_->embed.p, D, I.d_ids, N, I.x, st);
+        if (m_->embed.p) L::embed_s8k(m_->embed.p, D, I.d_ids, N, I.x, st);
+        else L::embed_s8k(I.d_embrows, D, I.d_iota, N, I.x, st);
         L::fwht128(I.x, I.xr, N, D, st);   // the embedding rows are stored in the FWHT-128 domain
         gpu::hc_repeat(I.xr, N, c.hc, D, I.h, st);
     };

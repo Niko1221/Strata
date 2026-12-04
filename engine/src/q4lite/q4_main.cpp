@@ -14,6 +14,7 @@
 
 #include "q4_engine.hpp"
 #include "q4_serve.hpp"
+#include "q4_tier.hpp"
 #include "strata/kernels/ngram.hpp"
 
 #ifdef _WIN32
@@ -49,13 +50,19 @@ struct Opts {
     bool serve = false;
     std::string eos_csv;
     std::vector<std::string> ignored;   // "--flag [value]" words that were accepted and ignored
+    // the 12 GB fit (q4_tier.hpp)
+    double vram_budget_gb = -1.0;       // --vram-budget GB: VRAM for the routed experts (default: what is left on the card minus the reserve)
+    double expert_frac = -1.0;          // --expert-frac F: measurement, F of the expert bytes in VRAM
+    uint64_t vram_reserve_mb = 640;     // --vram-reserve MB
+    int embed_host = -1;                // --embed-host on|off|auto
+    std::string expert_order = "strp";  // --expert-order strp|id
 };
 
 // flags the app / Control pass that this build does not use yet: value = how many arguments follow (Q4-APP's table ENGINE_FILE_FLAGS and the generic server flags)
 int ignored_flag_arity(const std::string& a) {
     static const struct { const char* f; int n; } tab[] = {
         {"--mtp", 1}, {"--vision", 1}, {"--loop", 1}, {"--loop-file", 1}, {"--loop-adapter", 1}, {"--loop-passes", 1}, {"--loop-coda", 1}, {"--loop-direct-t1", 0},
-        {"--spec", 1}, {"--spec-min-p", 1}, {"--conversation-cache-mib", 1}, {"--vram-budget", 1}, {"--ple-io", 1}, {"--threads", 1}, {"--batch", 1},
+        {"--spec", 1}, {"--spec-min-p", 1}, {"--conversation-cache-mib", 1}, {"--ple-io", 1}, {"--threads", 1}, {"--batch", 1},
         {"--logits-rows", 1}, {"--kv-init", 1}, {"--tail-role-token", 1}, {"--session-save-reclaim", 0}, {"--no-mmap", 0}, {"--ple-ram", 0}};
     for (const auto& t : tab) if (a == t.f) return t.n;
     return -1;
@@ -80,6 +87,11 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--max-context") o.max_ctx = std::atoi(next());
         else if (a == "--gpu") o.device = std::atoi(next());
         else if (a == "--eos") o.eos_csv = next();
+        else if (a == "--vram-budget") o.vram_budget_gb = std::atof(next());
+        else if (a == "--expert-frac") o.expert_frac = std::atof(next());
+        else if (a == "--vram-reserve") o.vram_reserve_mb = static_cast<uint64_t>(std::atoll(next()));
+        else if (a == "--embed-host") { const std::string v = next(); o.embed_host = v == "on" ? 1 : v == "off" ? 0 : -1; }
+        else if (a == "--expert-order") o.expert_order = next();
         else if (a == "--ids") o.ids_csv = next();
         else if (a == "--gen") o.gen = std::atoi(next());
         else if (a == "--jobs") o.jobs = next();
@@ -146,16 +158,21 @@ int main(int argc, char** argv) {
         std::string derr;
         const bool dok = f.validate_directory(derr);
         std::printf("expert directory: %s%s\n", dok ? "ok" : "BAD: ", dok ? "" : derr.c_str());
+        std::printf("%s", describe_profile(f).c_str());
         return dok ? 0 : 1;
     }
 
+    // ---- staged load: the trunk, then the engine's own buffers (KV, state, scratch), then the experts into what is left of the card (the hottest ones in a VRAM pool,
+    // the rest in pinned host memory read in place by the kernels), then the packed S8 copies if everything still fits (q4_tier.hpp)
     GpuModel model;
     LoadOptions lo;
     lo.device = o.device;
-    lo.reserve_bytes = 2ull << 30;
+    lo.load_experts = false;
+    size_t free0 = 0, total0 = 0;
+    cudaSetDevice(o.device);
+    cudaMemGetInfo(&free0, &total0);
+    lo.embed_on_host = o.embed_host == 1 || (o.embed_host < 0 && total0 < (20ull << 30));   // 12 GB cards: the 520 MB embedding table stays in pinned host memory (one row copy per token)
     if (!model.load(f, lo, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
-    if (!std::getenv("STRATA_Q4_NO_PACK") && !model.build_packed_s8(1ull << 30, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
-    std::printf("%s, packed S8 copies %.2f GiB\n", model.report().c_str(), model.packed_bytes / 1073741824.0);
 
     strata::kernels::PleTable ple;
     if (!o.ple.empty()) {
@@ -172,6 +189,22 @@ int main(int argc, char** argv) {
     eo.profile = o.profile || std::getenv("STRATA_Q4_PROFILE") != nullptr;
     Q4Engine eng;
     if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
+    {
+        size_t freeb = 0, totb = 0;
+        cudaMemGetInfo(&freeb, &totb);
+        const uint64_t reserve = o.vram_reserve_mb * (1ull << 20);   // CUDA graphs, driver workspace, fragmentation (and the desktop on a display card)
+        ExpertPlan plan;
+        plan.vram_budget = freeb > reserve ? freeb - reserve : 0;
+        if (o.vram_budget_gb >= 0.0) plan.vram_budget = static_cast<uint64_t>(o.vram_budget_gb * 1073741824.0);
+        plan.vram_frac = o.expert_frac;
+        std::string how = "expert id order";
+        if (o.expert_order != "id" && !expert_hot_order(f, plan.order, how)) { std::fprintf(stderr, "expert order: %s\n", how.c_str()); return 1; }
+        if (!model.load_experts(f, plan, err)) { std::fprintf(stderr, "load experts: %s\n", err.c_str()); return 1; }
+        std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB\n", model.experts_vram, model.expert_vram_bytes / 1073741824.0,
+                    model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
+        if (!std::getenv("STRATA_Q4_NO_PACK") && model.experts_host == 0 && !model.build_packed_s8(reserve, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
+        std::printf("%s, packed S8 copies %.2f GiB%s\n", model.report().c_str(), model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
+    }
 
     const int V = model.cfg.V;
     if (o.serve) {
@@ -180,7 +213,17 @@ int main(int argc, char** argv) {
         sc.chunk = o.max_tokens;
         sc.layers = model.cfg.n_layers;
         sc.vocab = V;
-        sc.vram_ranks = model.cfg.n_exp;   // Mode A: every routed expert is on the card
+        sc.vram_ranks = model.experts_vram / std::max(1, model.cfg.n_layers);   // per layer on average (Mode A: all 256)
+        sc.host_ranks = model.experts_host / std::max(1, model.cfg.n_layers);
+        sc.tier = model.experts_host ? "B" : "A";
+        {   // expected expert bytes the kernels read from pinned host memory per decoded token: top_k experts x layers x (host share) x mean slab
+            const double share = model.expert_bytes ? static_cast<double>(model.expert_host_bytes) / static_cast<double>(model.expert_bytes) : 0.0;
+            const double mean_slab = model.expert_bytes ? static_cast<double>(model.expert_bytes) / (static_cast<double>(model.cfg.n_layers) * model.cfg.n_exp) : 0.0;
+            sc.h2d_mb_per_tok = share * model.cfg.top_k * model.cfg.n_layers * mean_slab / 1048576.0;
+            char xb[160];
+            std::snprintf(xb, sizeof xb, " vram_experts=%d host_experts=%d embed_host=%d", model.experts_vram, model.experts_host, model.h_embed ? 1 : 0);
+            sc.extra_info = xb;
+        }
         if (!o.eos_csv.empty()) sc.eos = parse_ids(o.eos_csv);
         sc.model_base = o.model;
         const size_t sl = sc.model_base.find_last_of("/\\");
