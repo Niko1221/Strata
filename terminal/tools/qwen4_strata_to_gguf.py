@@ -98,8 +98,7 @@ if DENSE == "auto":
 
 # Q4S_Q8=gdn,qsa,shared,hc: those classes of dense matrices as Q8_0 even where DENSE is bf16 (a per-class trade of bytes against KL, for Ultra)
 Q8CLS = set(c for c in os.environ.get("Q4S_Q8", "").split(",") if c)
-if "Q4S_Q8" not in os.environ and DENSE == "bf16" and S.manifest.get("tier", "") == "ultra":
-    Q8CLS = {"gdn", "qsa", "shared"}   # Ultra: the big dense classes as Q8_0 (decode 79 -> 96 tok/s, golden KL +3.3 % -> +8.1 %, band +-10 %); the hyper-connection matrices stay BF16 (Q4S_Q8=- for all BF16)
+# (no class is Q8_0 by default for Ultra until the exact route lands: Q4S_Q8=gdn,qsa,shared gives decode 79 -> 96 tok/s at golden KL +3.3 % -> +8.1 %)
 
 
 def cls_of(name):
