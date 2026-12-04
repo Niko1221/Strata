@@ -133,7 +133,7 @@ constexpr bool kKqDownGeo = D_ROWS_K % 256 == 0;
 #else
 constexpr bool kKqDownGeo = false;
 #endif
-constexpr bool kKqDownDefault = false;   // STRATA_PF_FUSED_KQD unset, any card: off; the compute capability 12.0 cards (RTX 5090 / RTX PRO 6000, measured, phaseA-tests/notes-q4-bw.md) take it on top of this (dev_info)
+constexpr bool kKqDownDefault = false;   // STRATA_PF_FUSED_KQD unset, any card: off; compute capability 12.0, 8.9 and 8.6 (measured, phaseA-tests/notes-q4-bw.md) take it on top of this (dev_info)
 // the weight rows of a product: gate/up 2 n_ff (1280), down n_embd (2560)
 constexpr int GU_ROWS_N = kMoeGuRows, D_ROWS_N = kMoeEmbd;
 constexpr int H_ROW_BYTES = D_ROWS_K / 64 * AB;   // bytes of a row of H in the int8 activation layout (800 for Flash-Next)
@@ -3028,7 +3028,7 @@ const DevInfo& dev_info() {
         // STRATA_PF_FUSED_KQD=0 leaves them off (those layers stay on the int8 dp4a kernels), =1 sets them up, unset = kKqDownDefault.
         if constexpr (kKqDownGeo) {
             const char* kqd_v = std::getenv("STRATA_PF_FUSED_KQD");
-            const bool kqd_on = kqd_v == nullptr || kqd_v[0] == '\0' ? (kKqDownDefault || d.s120) : kqd_v[0] != '0';   // unset: on for the compute capability 12.0 cards (measured), else off
+            const bool kqd_on = kqd_v == nullptr || kqd_v[0] == '\0' ? (kKqDownDefault || d.s120 || (major == 8 && (minor == 6 || minor == 9))) : kqd_v[0] != '0';   // unset: on for compute capability 12.0 (RTX 5090 / PRO 6000 / 5070), 8.9 (RTX 4090) and 8.6 (RTX 3090), measured; else off (8.0 / A100: not measured)
             if (int o5 = 1 << 20, o6 = 1 << 20; kqd_on && setup_one<T_Q5_K, false>(o5) && setup_one<T_Q6_K, false>(o6)) { d.kqd = true; d.occ_kqd5 = o5; d.occ_kqd6 = o6; }
         }
     }

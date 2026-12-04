@@ -47687,7 +47687,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "q4lite",
-   "note": "In a q4_lite CUDA build (Qwen4-35B-A3B on the `strata` GGUF engine) the prompt experts of UD-Q4_K_XL (a Q4_K / Q5_K gate/up with a Q5_K / Q6_K down) run on the fused tensor-core kernels of moe_fused_iq.cu instead of the int8 dp4a kernels: on by default on a compute capability 12.0 card (RTX 5090 / RTX PRO 6000), off elsewhere; 1 turns it on for any sm_80+ card that sets up the K-quant kernels, 0 turns it off (the dp4a kernels again). The output differs from the dp4a kernels' at rounding level (golden KL 0.0149 against 0.0164). Not compiled into any other shape.",
+   "note": "In a q4_lite CUDA build (Qwen4-35B-A3B on the `strata` GGUF engine) the prompt experts of UD-Q4_K_XL (a Q4_K / Q5_K gate/up with a Q5_K / Q6_K down) run on the fused tensor-core kernels of moe_fused_iq.cu instead of the int8 dp4a kernels: on by default on compute capability 12.0 (RTX 5090 / RTX PRO 6000 / RTX 5070), 8.9 (RTX 4090) and 8.6 (RTX 3090), off elsewhere (8.0 / A100 not measured); 1 turns it on for any sm_80+ card that sets up the K-quant kernels, 0 turns it off (the dp4a kernels again). The output differs from the dp4a kernels' at rounding level (golden KL 0.0149 against 0.0164). Not compiled into any other shape.",
    "retire_after": "",
    "retired_in": ""
   },
