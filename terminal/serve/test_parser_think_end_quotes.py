@@ -1,6 +1,7 @@
 """#5605 / #6218: whether a `</think>` right after a quote ends the thinking or is the model quoting its own tag.
 - #5605: a quote that CLOSES a sentence (`said "Reply with the number only."</think>2`) does not open a quotation the tag is in: the thinking ends there
-  (the answer was kept as reasoning, so it came back empty).
+  (the answer was kept as reasoning, so it came back empty).  The same holds when the answer opens with that quote: Qwen4 ended
+  `KEY = "x"` and answered `"x"`, and closed a code fence right before the tag and opened one after it.
 - #6218: a tag on its own line inside a backtick span the model opened and closes after it (`the marker `, line break, tag, line break, backtick) is quoted.
 - the pinned cases stay: `returns "</think>\\n\\n2"`, `` `</think>` ``, `'</think>'`, `("</think>...` are quotes; `plan</think>answer` and a tag followed by a line break end it.
 
@@ -31,6 +32,16 @@ class ThinkEndQuotes(unittest.TestCase):
         self.check('The user said "Reply with the number only."' + END + "2", 'The user said "Reply with the number only."', "2")
         self.check("It is `x`" + END + "answer", "It is `x`", "answer")
         self.check("she said 'go.'" + END + "ok", "she said 'go.'", "ok")
+
+    def test_an_answer_that_opens_with_the_quote_the_reasoning_closed(self):
+        self.check('KEY = "_strata_keep_ckpt"' + END + '"_strata_keep_ckpt"', 'KEY = "_strata_keep_ckpt"', '"_strata_keep_ckpt"')
+        self.check("It is `x`" + END + "`x`", "It is `x`", "`x`")
+        code = "```python\ndef f():\n    return 1\n```"
+        self.check(code + END + "```python\ndef f(): pass\n```", code, "```python\ndef f(): pass\n```")
+        self.check("use ``" + END + "`` here\n" + END + "\n\nok", "use ``" + END + "`` here\n", "ok")
+        # the value ends in `:` or `=`, which before a quote would mean an opening one: the line's second quote closes
+        self.check('HEADER = "x-billing-header:"' + END + "`x-billing-header:`", 'HEADER = "x-billing-header:"', "`x-billing-header:`")
+        self.check('START = "<parameter="' + END + '"<parameter="', 'START = "<parameter="', '"<parameter="')
 
     def test_the_end_after_a_quote_and_a_line_break_still_ends(self):
         self.check('she said "yes"' + END + "\n\nanswer", 'she said "yes"', "answer")
