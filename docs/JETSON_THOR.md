@@ -66,17 +66,24 @@ This page was written on one Jetson AGX Thor Developer Kit:
   question, not an engine one); the locked-clock pair; NVFP4 (correct, slower).
 - **Not run on this part yet:** picture reading, Qwen3.6 UD-Q6_K_XL / Q8_0 (the same install path as UD-Q4_K_XL, each a further
   33/38 GB download), the 128K context, the other DeepSeek sets (239-274 GB), more than one module, a long soak.
-- **Qwen4-35B-A3B (the `q4_lite` shape, family `qwen4exp_q4_lite`): not run here, and it does not run on a Thor today.**
-  Its engine is the shape component `strata-q4-lite`, and the aarch64 feed's rows are Spark-only: reading
-  `https://github.com/Niko1221/Strata/releases/latest/download/strata-feed-linux-aarch64.json`, `shape_engines` lists
-  `q4_lite` 0.1.74, `hy4` 0.1.67 and `inkling2` 0.1.73 for `linux-aarch64` / `cuda13` with
-  `archs ["sm_121", "compute_121"]` and `min_driver nvidia 580.65` — no `sm_110` machine code, PTX that cannot JIT
-  down to `sm_110`, and a driver floor above what L4T R38 reports. So this is the same three-part problem #4559 is
-  about, one row per shape: the fix extends to them, because the shape route goes through the same script —
-  `SHAPE=q4_lite COMMIT=<40 hex> tools/packaging/build_cuda_linux_aarch64.sh` with the branch's default
-  `ARCHS="121;110"` — but no shape package was built for `sm_110` in this pass, so no Qwen4 speed is claimed here.
-  (While reading that feed: the `ling32` aarch64 row names `sm_75, sm_80, sm_86, sm_89, sm_120, compute_120`, which is
-  not the arm64 card list either — worth a look by whoever publishes it.)
+  For Qwen4-35B-A3B only the **Compact** `.strata` tier was served here; `Balanced` (22.6 GB) and `Ultra` (28.1 GB),
+  the GGUF builds (UD-Q4_K_XL and friends, which run on the same component's `strata`), the Vision shard and the
+  `Loop` adapter were not exercised.
+- **Qwen4-35B-A3B (the `q4_lite` shape, family `qwen4exp_q4_lite`): measured on the Thor, with this branch's engine.**
+  It does **not** run with the published aarch64 shape package: `strata-q4-lite-0.1.74-linux-aarch64-cuda-cuda13.tar.gz`
+  (v0.2.26) has `archs ["sm_121","compute_121"]`, `min_driver nvidia 580.65` and 32 `sm_121` cubins with no `sm_110`,
+  and the Terminal on this machine says of it *“not for this computer — it does not include support for this
+  computer's graphics card”*. Built by this branch (`SHAPE=q4_lite ARCHS="121;110" engine/spark/build_engine.sh`,
+  engine 0.1.75.0) the same component reads `in use, newest`, and the Compact `.strata` tier serves at 32768 with four
+  slots: **decode 43.3 / 41.5 / 42.2 tok/s** (short / 4K / 16K), **prompt 903 / 853 tok/s**, sanity 9 of 12 —
+  [the December report](bench-results/2026-12-05-community-jetson-thor-sm110-0227/README.md), folder
+  `qwen4-compact-32k-standard/` (the run is marked nonconforming by the suite because a `.strata` pack gives it no
+  model file to hash). Two traps, both learned here: a shape package needs `--include 'strata-q4-lite'` or the
+  Terminal answers *“needs a newer engine than the one installed”* for a package that only lacks a program; and the
+  shape's arch list must be `121-real;110-real;110-virtual`, like the hy4 one. The published aarch64 rows of
+  `q4_lite`, `hy4` and `inkling2` all still carry the Spark-only archs and the 580.65 floor; whether they are
+  re-published for `sm_110` is a release decision. (While reading that feed: the `ling32` aarch64 row names
+  `sm_75, sm_80, sm_86, sm_89, sm_120, compute_120`, which is not the arm64 card list either.)
 - **Not built for ARM64 at all:** the desktop app, the HIP, SYCL and CPU-only engines, and the Q2_0 and Gyro packs, whose CPU kernels are
   x86-only.
 

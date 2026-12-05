@@ -102,6 +102,70 @@ shard on −17 % serial; `--max-context 131072` costs nothing (+0.7 %, 1 of 2 ro
 The full `ctest` suite on this branch (419 / 423, four named failures) was recorded in the PR description; it was
 not re-baselined against unmodified `main` in this pass.
 
+## Qwen4-35B-A3B (the `q4_lite` shape, `.strata` Compact tier) on the Thor
+
+**It does not run on a Thor with the published packages, and it does run with this branch's build.** Both halves were
+taken on this machine.
+
+The official aarch64 shape package, taken from the release it was published in
+(`v0.2.26` asset `strata-q4-lite-0.1.74-linux-aarch64-cuda-cuda13.tar.gz`, 605 MB): its manifest says
+`archs ["sm_121","compute_121"]`, `min_driver nvidia 580.65`; `cuobjdump --list-elf` on its `strata-q4-lite` lists
+**32 `sm_121` cubins and no `sm_110`**. The Terminal's own inventory of that component on this machine:
+
+```
+q4_lite
+  0.1.74         808 MB  cuda-cuda13   not for this computer
+      It does not include support for this computer's graphics card.
+```
+
+The same geometry built by this branch (`SHAPE=q4_lite ARCHS="121;110" engine/spark/build_engine.sh`, engine
+0.1.75.0, the current head): `strata --geometry` prints `q4_lite`; `strata` 57 `sm_110` + 57 `sm_121` cubins and 57
+`compute_110` PTX, `strata-q4-lite` 33 + 33 cubins with PTX for both; packaged as `id strata-q4-lite`, `shape
+q4_lite`, `archs sm_121, sm_110, compute_110`, floor 580.00, `package_engine.py --verify` ok. The inventory on the
+same machine, same command:
+
+```
+q4_lite
+  0.1.75.0       891 MB  cuda-cuda13   in use, newest
+```
+
+One packaging trap worth knowing: `package_engine.py` does not carry the shape's second program unless you ask
+(`--include 'strata-q4-lite'`). Without it the package holds only `strata`, and the `.strata` tier's run config asks
+for `component:strata-q4-lite/strata-q4-lite` - which the Terminal reports as *"needs a newer engine than the one
+installed"*, a confusing message for a package that is simply missing a program. The published package holds both,
+plus `strata-vision`.
+
+Served through the Terminal with the model files the Terminal itself downloaded and hash-checked
+(`models/qwen4-35b-a3b/`: `Qwen4-35B-A3B-Compact.strata` 11,489,329,152 B, `-PLE-Q8_0.gguf` 21,760,423,792 B,
+`-MTP.strata` 375,226,368 B, `-Vision.strata` 893,190,144 B), 32768 context, 4 slots:
+
+```
+strata launch --family qwen4-35b-a3b --model compact --context 32k --parallel 4 --no-api-key --no-tui --tune skip --yes
+```
+
+| cell (median of 3) | prompt tok/s | decode tok/s | TTFT s |
+| --- | ---: | ---: | ---: |
+| short | 118.2 | **43.3** | 0.41 |
+| prompt-4k | **903.0** | 41.5 | 4.51 |
+| prompt-16k | **853.2** | 42.2 | 19.20 |
+
+Sanity cells **9 of 12** passed (tool_call 4/4, retrieval 3/4, instruction 2/4). The run's own status is
+**nonconforming**, for a bookkeeping reason rather than a serving one: the protocol wants a model file to hash and a
+`.strata` pack gives it none ("no model file could be hashed"). Data: `qwen4-compact-32k-standard/` (the tool's own
+`README.md`, `results.json`, `outputs.jsonl`, `provenance/`), run `20261205T161712Z-99eaff41`.
+
+Engine's own lines, so the placement is on record: `experts: 10240 in VRAM (8.00 GiB), 0 in pinned host memory
+(0.00 GiB) … card free before 75.98 GiB`; `q4lite: trunk 2.59 GiB, experts 8.00 GiB, 40 layers, load 3.2 s, packed
+S8 copies 1.44 GiB`; `MTP: weights 203 MiB (fp32), experts 254 MiB, scratch + KV 506 MiB, load 0.2 s`. Load took
+seconds, not minutes: the pack is 11.5 GB, not 60.
+
+Compared with the Qwen3.6 row above this is **a different model and a different pack** (Qwen4-35B-A3B Compact
+`.strata` with the PLE-Q8_0 table and the MTP drafter, against Qwen3.6-35B-A3B UD-Q4_K_XL GGUF), so the two columns
+are not a like-for-like: what is comparable is the protocol (the same `standard-v1` cells, medians of 3) and the
+machine. Qwen4 decodes steadier with context (43 / 42 / 42 tok/s where Qwen3.6 falls 49.7 → 20.8) and prefills
+slower (853-903 against 1354-1508 tok/s). The suite's profile is `qwen3.8-flash-next-thinking` for both runs - the
+suite has no Qwen4 profile in 0.2.28.
+
 ## The spill guard on this build, measured
 
 `tools/check_cuda_spills.py` over the release libraries of this branch's fat ARM build - the same set the
