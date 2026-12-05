@@ -72,6 +72,8 @@ constant bool QSA_MROPE [[function_constant(24)]];
 constant bool qsa_mrope = is_function_constant_defined(QSA_MROPE) && QSA_MROPE;
 constant bool QSA_ROWS_C [[function_constant(30)]];
 constant bool qsa_rows = is_function_constant_defined(QSA_ROWS_C) && QSA_ROWS_C;
+constant uint QSA_RING_MASK [[function_constant(31)]];
+constant uint qsa_ring_mask = is_function_constant_defined(QSA_RING_MASK) ? QSA_RING_MASK : 0u;
 // QSA_ROWS (function constant 30): the rows of the window are DIFFERENT sequences (batch slots), one token each, each at its own
 // cell and in its own slot of the caches.  A buffer rinfo (uint) carries the strides between the slots' caches, in elements:
 // [0] kq / vq (chars), [1] ksc / vsc (halves), [2] tail, [3] dead, [4] pooled (floats), [5] GDN state (floats), [6] conv history
@@ -133,7 +135,7 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
                      device float* qcur [[buffer(10)]], device float* qidx [[buffer(11)]],
                      device char* kq [[buffer(12)]], device char* vq [[buffer(13)]], device half* ksc [[buffer(14)]],
                      device half* vsc [[buffer(15)]], device float* tail [[buffer(16)]], device float* dead [[buffer(17)]],
-                     device float* pooled [[buffer(18)]], constant QsaArgs& a [[buffer(19)]],
+                     device half* pooled [[buffer(18)]], constant QsaArgs& a [[buffer(19)]],
                      device const int* mtab [[buffer(20)]],
                      device const uint* rinfo [[buffer(21), function_constant(qsa_rows)]],
                      uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
@@ -147,7 +149,7 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
         if (tg.y != 0) return;
         for (int t = 0; t < int(a.n_tok); ++t) {
             uint cell = a.pos0 + uint(t);
-            device float* tail_t = tail; device float* dead_t = dead; device float* pooled_t = pooled;
+            device float* tail_t = tail; device float* dead_t = dead; device half* pooled_t = pooled;
             device const int* mt = mtab;
             if (qsa_rows) {
                 const ulong sl = rinfo[8 + 4 * t];
@@ -167,7 +169,7 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
                 if (tid < ID) m = (((tail_t[tid] + tail_t[ID + tid]) + tail_t[2 * ID + tid]) + tail_t[3 * ID + tid]) * 0.25f;
                 const uint b = cell >> 2;
                 const float o = norm_rope(m, 0.0f, ikn, row, part, tid, sg, lane, ID, a.eps, cs, a.pos_base + 4 * b, true, mt);
-                if (tid < ID) pooled_t[b * ID + tid] = o;
+                if (tid < ID) pooled_t[b * ID + tid] = half(o);
             }
             threadgroup_barrier(mem_flags::mem_device);
         }
@@ -201,7 +203,8 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
         const float sf = float(sh);
         int q = 0;
         if (sf > 0.0f) q = clamp(int(rint(x / sf)), -127, 127);
-        const uint rowi = cell * QKV + uint(h);
+        const uint rcell = qsa_ring_mask ? (cell & qsa_ring_mask) : cell;
+        const uint rowi = rcell * QKV + uint(h);
         (isv ? vqr : kqr)[rowi * QD + tid] = char(q);
         if ((tid & 63) == 0) (isv ? vscr : kscr)[rowi * 4 + g] = sh;
     } else {
@@ -213,7 +216,7 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
 }
 
 // scores [n_tok][max_blocks]; grid (ceil(max_blocks / 8), n_tok), 256 threads: a simdgroup per block.
-kernel void qsa_score(device const float* qidx [[buffer(0)]], device const float* pooled [[buffer(1)]],
+kernel void qsa_score(device const float* qidx [[buffer(0)]], device const half* pooled [[buffer(1)]],
                       device const float* dead [[buffer(2)]], device float* scores [[buffer(3)]],
                       constant QsaArgs& a [[buffer(4)]],
                       device const uint* rinfo [[buffer(5), function_constant(qsa_rows)]],
@@ -223,11 +226,15 @@ kernel void qsa_score(device const float* qidx [[buffer(0)]], device const float
     const uint n_kv = (qsa_rows ? rinfo[8 + 4 * t + 1] : a.pos0 + uint(t)) + 1, n_bid = n_kv >> 2;
     const uint b = tg.x * 8 + sg;
     if (b > n_bid) return;
-    device const float* pooled_s = pooled; device const float* dead_s = dead;
+    device const half* pooled_s = pooled; device const float* dead_s = dead;
     if (qsa_rows) { const ulong sl = rinfo[8 + 4 * t]; pooled_s = pooled + sl * rinfo[4]; dead_s = dead + sl * rinfo[3]; }
-    device const float* key = b == n_bid ? dead_s : pooled_s + b * ID;
     float k[4];
-    for (int i = 0; i < 4; ++i) k[i] = key[lane + 32 * i];
+    if (b == n_bid) {
+        for (int i = 0; i < 4; ++i) k[i] = dead_s[lane + 32 * i];
+    } else {
+        device const half* key = pooled_s + b * ID;
+        for (int i = 0; i < 4; ++i) k[i] = float(key[lane + 32 * i]);
+    }
     float s = 0.0f;
     for (int h = 0; h < IH; ++h) {
         float d = 0.0f;

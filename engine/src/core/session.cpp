@@ -52,6 +52,12 @@ static uint64_t ple_hist_bytes() {
 }
 
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi) {
+#if defined(STRATA_GPU_METAL)
+    // The Metal window owns its KV, GDN, residual, and prompt scratch.  The common session buffer is
+    // metadata-only there; allocate one small aligned placeholder for callers that still cudaMalloc it.
+    (void) g; (void) max_cells; (void) k; (void) layer_lo; (void) layer_hi;
+    return SESSION_STATE_ALIGN;
+#else
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     // QSA layers are `l % interval == interval-1`, so exactly `bound / interval` of them live below `bound`
@@ -77,10 +83,51 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     n += block_buffers_bytes(g);
     n += ple_hist_bytes();                       // the PLE's NG_HIST normalized history rows
     return align_up(n, SESSION_STATE_ALIGN) + 4096;
+#endif
 }
 
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
                       int64_t layer_lo, int64_t layer_hi) {
+#if defined(STRATA_GPU_METAL)
+    if (base == nullptr) return 0;
+    if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
+    if (layer_lo < 0) layer_lo = 0;
+    s.max_cells = max_cells;
+    s.k = k;
+    s.layer_lo = layer_lo;
+    s.layer_hi = layer_hi;
+    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+    s.qsa_ord0 = layer_lo / I;
+    const int64_t q_n_range = layer_hi / I - s.qsa_ord0;
+#ifdef STRATA_WITH_LOOP
+    const int64_t extra_q = strata::kernels::loop_extra_qsa_slots(layer_lo, layer_hi, I);
+    const int64_t extra_g = strata::kernels::loop_extra_gdn_slots(layer_lo, layer_hi, I);
+    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0) + extra_q;
+    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0) + extra_g;
+#else
+    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);
+    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
+#endif
+    s.gdn_ord0 = layer_lo - layer_lo / I;
+    const int64_t qsa_count = std::max<int64_t>(g.n_qsa_layers(), s.qsa_ord0 + s.qsa_alloc);
+    s.qsa_states = qsa_count > 0 ? new QsaState[(size_t) qsa_count]() : nullptr;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        QsaState& q = s.qsa_states[s.qsa_ord0 + j];
+        q.max_cells = max_cells;
+        q.kv_int8 = true;
+        // Window::bind_session supplies the pooled/tail/dead buffers, but deliberately leaves this
+        // one scalar target alone. The Metal snapshot validator requires a non-null pointer; its
+        // checkpoint path reads/writes block_pos in Window, not through this placeholder.
+        q.idx_block_pos = static_cast<int32_t*>(base);
+    }
+    // The placeholder keeps SessionState's running-state presence contract for the conversation
+    // snapshot planner. Metal checkpoint save/restore copies the actual GDN and PLE state in Window;
+    // neither pointer is dereferenced by the Metal path.
+    s.gdn_state = (float*) base;
+    s.ple_hist = (float*) base;
+    s.R = nullptr;  // The Metal window owns the residual and all per-layer state.
+    return 1;
+#else
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     uint8_t* p = (uint8_t*) base;
@@ -150,6 +197,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.ple_hist = (float*) take(ple_hist_bytes());
     s.R = s.block.R;
     return used;
+#endif
 }
 
 void session_release(SessionState& s) {

@@ -6022,6 +6022,12 @@ int main(int argc, char** argv) {
                              rope_cfg.type == RST::YaRN ? "YaRN" : "--yarn-attn-factor", rope_cfg.mscale());
         }
     }
+#if defined(STRATA_GPU_METAL)
+    const char* const keep_metal_host_weights = std::getenv("STRATA_METAL_KEEP_HOST_WEIGHTS");
+    const bool metal_window_slim = !(keep_metal_host_weights != nullptr && std::string(keep_metal_host_weights) == "1");
+#else
+    constexpr bool metal_window_slim = false;
+#endif
     strata::core::NativeEmbed native_embed;
     if (native_pack) {
         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
@@ -6030,20 +6036,30 @@ int main(int argc, char** argv) {
                                  "and --prefill CHUNK\n", o.pack.c_str());
             return 2;
         }
-        const auto embed_t0 = std::chrono::steady_clock::now();
-        if (!native_embed.load(o.embd_gguf.empty() ? o.native_shards : std::vector<std::string>{o.embd_gguf}, g.n_embd,
-                               g.n_vocab, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-            return 1;
+#if defined(STRATA_GPU_METAL)
+        if (metal_window_slim) {
+            // The Metal prompt and decode windows gather token_embd.weight from their GGUF mapping.
+            // The CUDA-shaped embed_row/MTP readers are not used, so avoid a second host copy.
+            strata::core::set_native_embed(nullptr);
+            std::fprintf(stderr, "strata generate: native pack: Metal reads the token embedding from the GGUF window\n");
+        } else
+#endif
+        {
+            const auto embed_t0 = std::chrono::steady_clock::now();
+            if (!native_embed.load(o.embd_gguf.empty() ? o.native_shards : std::vector<std::string>{o.embd_gguf}, g.n_embd,
+                                   g.n_vocab, err)) {
+                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                return 1;
+            }
+            strata::core::set_native_embed(&native_embed);
+            std::fprintf(stderr, "strata generate: native pack: %s experts (largest blob %.2f MB), token embedding "
+                                 "%s %s (%.0f MiB, %.1f s)\n",
+                         o.pack.c_str(), (double) strata::kernels::cpu::expert_layout().max_blob / 1e6,
+                         strata::gguf_type_name((uint32_t) native_embed.type()),
+                         native_embed.in_vram() ? "in VRAM" : "in mapped host memory",
+                         (double) native_embed.bytes() / 1048576.0,
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - embed_t0).count());
         }
-        strata::core::set_native_embed(&native_embed);
-        std::fprintf(stderr, "strata generate: native pack: %s experts (largest blob %.2f MB), token embedding "
-                             "%s %s (%.0f MiB, %.1f s)\n",
-                     o.pack.c_str(), (double) strata::kernels::cpu::expert_layout().max_blob / 1e6,
-                     strata::gguf_type_name((uint32_t) native_embed.type()),
-                     native_embed.in_vram() ? "in VRAM" : "in mapped host memory",
-                     (double) native_embed.bytes() / 1048576.0,
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - embed_t0).count());
     }
     // Plan v0.3 P1: tensors served in native form are not also loaded in canonical form (~2.7 GB of VRAM back
     // to the expert cache with --native).  `--keep-canonical` loads both, as before.
@@ -6255,87 +6271,101 @@ int main(int argc, char** argv) {
     // STRATA_HC_REQ8=1 (opt-in, changes the output): the hyper-connection projections are not loaded as BF16;
     // load_hc_q8 below requantizes them to int8 + an fp32 scale per 32 values (~0.56x the bytes), and the freed VRAM
     // goes to the expert cache like any other.  (Upstream's STRATA_HC_Q8 is a different thing: the GGUF's Q8_0 bytes.)
+#if defined(STRATA_GPU_METAL)
+    const bool hc_req8_env = !metal_window_slim && std::getenv("STRATA_HC_REQ8") != nullptr &&
+                             std::atoi(std::getenv("STRATA_HC_REQ8")) != 0;
+#else
     const bool hc_req8_env = std::getenv("STRATA_HC_REQ8") != nullptr && std::atoi(std::getenv("STRATA_HC_REQ8")) != 0;
+#endif
     if (hc_req8_env && multi_gpu)
         std::fprintf(stderr, "strata generate: WARNING: STRATA_HC_REQ8 does not support a layer split yet - the BF16 "
                              "projections are used\n");
     const bool hc_q8 = hc_req8_env && !multi_gpu;
     if (hc_q8) strata::core::WeightTable::hc_q8_names(g.n_layers, skip);
     uint64_t pool_bytes = 0;
-    if (!strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
-        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-        return 1;
-    }
     void* arena = nullptr;
-    if (const cudaError_t ce = cudaMalloc(&arena, pool_bytes); ce != cudaSuccess) {
-        // #486: the arena is the first large allocation and its size does not depend on the context, so what is
-        // missing is held by something else: say how much was free
-        cudaGetLastError();
-#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
-        // HIP sees no device at all and /dev/kfd exists but this user cannot open it: the missing render / video group,
-        // not another program holding the memory (0 MiB of 0 MiB would blame the wrong thing)
-        {
-            int n_hip = 0;
-            if ((cudaGetDeviceCount(&n_hip) != cudaSuccess || n_hip < 1) && ::access("/dev/kfd", F_OK) == 0 &&
-                ::access("/dev/kfd", R_OK | W_OK) != 0) {
-                cudaGetLastError();
-                std::fprintf(stderr, "strata generate: no GPU is visible (%s) and this user cannot open /dev/kfd "
-                                     "(permission denied): it is not another program holding the GPU. Add your user to "
-                                     "the render and video groups - sudo usermod -aG render,video $USER - then log out "
-                                     "and in again\n", cudaGetErrorString(ce));
-                return 1;
-            }
-        }
-#endif
-        size_t free_b = 0, total_b = 0;
-        cudaMemGetInfo(&free_b, &total_b);
-        std::fprintf(stderr, "strata generate: cudaMalloc(%llu) for the weight arena failed (%s): %llu MiB of %llu "
-                             "MiB VRAM free on this GPU. The arena is allocated first, before the KV and expert "
-                             "caches: another program (or an engine that is still exiting) holds the rest - "
-                             "nvidia-smi / rocm-smi lists them\n",
-                     (unsigned long long) pool_bytes, cudaGetErrorString(ce), (unsigned long long) (free_b >> 20),
-                     (unsigned long long) (total_b >> 20));
-        {   // #3797: every card of the run, and who else is on it
-            std::vector<int> report_devs;
-            int cur = 0;
-            if (cudaGetDevice(&cur) == cudaSuccess) report_devs.push_back(cur); else (void) cudaGetLastError();
-            for (const int d : split_devs) report_devs.push_back(d);
-            print_startup_gpu_report(report_devs);
-        }
-        return 1;
-    }
-    mem_mark("the CUDA context and the weight arena");
+    strata::core::WeightTable wt;
     auto load_t0 = std::chrono::steady_clock::now();
     auto load_s = [&] {
         const auto t = std::chrono::steady_clock::now();
-        const double s = std::chrono::duration<double>(t - load_t0).count();
+        const double seconds = std::chrono::duration<double>(t - load_t0).count();
         load_t0 = t;
-        return s;
+        return seconds;
     };
-    strata::core::WeightTable wt;
-    if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
-        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-        return 1;
+    if (!metal_window_slim) {
+        if (!strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        if (const cudaError_t ce = cudaMalloc(&arena, pool_bytes); ce != cudaSuccess) {
+            // #486: the arena is the first large allocation and its size does not depend on the context, so what is
+            // missing is held by something else: say how much was free
+            cudaGetLastError();
+#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
+            // HIP sees no GPU at all and /dev/kfd exists but this user cannot open it: the missing render / video group,
+            // not another program holding the memory (0 MiB of 0 MiB would blame the wrong thing)
+            {
+                int n_hip = 0;
+                if ((cudaGetDeviceCount(&n_hip) != cudaSuccess || n_hip < 1) && ::access("/dev/kfd", F_OK) == 0 &&
+                    ::access("/dev/kfd", R_OK | W_OK) != 0) {
+                    cudaGetLastError();
+                    std::fprintf(stderr, "strata generate: no GPU is visible (%s) and this user cannot open /dev/kfd "
+                                         "(permission denied): it is not another program holding the GPU. Add your user to "
+                                         "the render and video groups - sudo usermod -aG render,video $USER - then log out "
+                                         "and in again\n", cudaGetErrorString(ce));
+                    return 1;
+                }
+            }
+#endif
+            size_t free_b = 0, total_b = 0;
+            cudaMemGetInfo(&free_b, &total_b);
+            std::fprintf(stderr, "strata generate: cudaMalloc(%llu) for the weight arena failed (%s): %llu MiB of %llu "
+                                 "MiB VRAM free on this GPU. The arena is allocated first, before the KV and expert "
+                                 "caches: another program (or an engine that is still exiting) holds the rest - "
+                                 "nvidia-smi / rocm-smi lists them\n",
+                         (unsigned long long) pool_bytes, cudaGetErrorString(ce), (unsigned long long) (free_b >> 20),
+                         (unsigned long long) (total_b >> 20));
+            {   // #3797: every card of the run, and who else is on it
+                std::vector<int> report_devs;
+                int cur = 0;
+                if (cudaGetDevice(&cur) == cudaSuccess) report_devs.push_back(cur); else (void) cudaGetLastError();
+                for (const int d : split_devs) report_devs.push_back(d);
+                print_startup_gpu_report(report_devs);
+            }
+            return 1;
+        }
+        mem_mark("the CUDA context and the weight arena");
+        load_t0 = std::chrono::steady_clock::now();
+        if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        if (hc_q8) {
+            uint64_t qb = 0;
+            if (!wt.load_hc_q8(o.pack, qb, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+            std::fprintf(stderr, "strata generate: STRATA_HC_REQ8: hyper-connection projections as int8 + fp32/32 scales, "
+                                 "%llu MiB\n", (unsigned long long) (qb >> 20));
+        }
+        std::fprintf(stderr, "strata generate: %llu MiB of weights loaded from %s in %.1f s (%zu canonical tensors "
+                             "skipped: served natively)\n",
+                     (unsigned long long) (pool_bytes >> 20), o.pack.c_str(), load_s(), skip.size());
+        mem_mark("the pack weights");
+    } else {
+        // The Metal window reads every model tensor from the GGUF.  The CUDA-shaped packed pool and its pinned
+        // upload staging are never consumed by Metal prompt, decode, or MTP.
+        std::fprintf(stderr, "strata generate: Metal window owns model weights; skipping the shared CUDA-shaped weight arena\n");
     }
-    if (hc_q8) {
-        uint64_t qb = 0;
-        if (!wt.load_hc_q8(o.pack, qb, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
-        std::fprintf(stderr, "strata generate: STRATA_HC_REQ8: hyper-connection projections as int8 + fp32/32 scales, "
-                             "%llu MiB\n", (unsigned long long) (qb >> 20));
-    }
-    std::fprintf(stderr, "strata generate: %llu MiB of weights loaded from %s in %.1f s (%zu canonical tensors "
-                         "skipped: served natively)\n",
-                 (unsigned long long) (pool_bytes >> 20), o.pack.c_str(), load_s(), skip.size());
-    mem_mark("the pack weights");
 
     strata::core::NativeDense native_dense;
-    if (!o.native_dense_gguf.empty()) {
+    if (!metal_window_slim && !o.native_dense_gguf.empty()) {
         if (!native_dense.load(o.native_dense_gguf, wt, err, o.native_ple_key)) {
             std::fprintf(stderr, "strata generate: native dense projections: %s\n", err.c_str());
             return 1;
         }
         std::fprintf(stderr, "strata generate: %zu native projection matrices, %.2f MiB of weights, in %.1f s\n",
                      native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());
+    } else if (metal_window_slim && !o.native_dense_gguf.empty()) {
+        std::fprintf(stderr, "strata generate: Metal window reads native projections from the GGUF; skipping CUDA-shaped projection copies\n");
     }
     // ---- THE LAYER SPLIT'S SPILL WALK, STEP 1: THE TRIM.  CUDA0 holds the whole dense set now; every later card is about to load a copy of it (3.5 GiB for IQ3_S), which on a
     // card that is short (two 8 GB cards: 6 of 6 starts failed in 0.2.10) is what leaves its expert cache and its prompt path no room.  A card that cannot afford the copy
@@ -6480,6 +6510,7 @@ int main(int argc, char** argv) {
     // is a mapping of the ORIGINAL second GGUF shard, the six weights are already loaded in the arena, and the
     // three buffers are the only allocation.
     // the six layer-1 weights the PLE reads, from CUDA0's table (again after a trimmed split reloads it)
+    alignas(16) static uint8_t metal_ple_marker[16] = {};
     auto wire_ple = [&](const strata::core::WeightTable& t) -> bool {
         const strata::core::WeightRef* wk = t.find("blk.1.ple_key.weight");
         const strata::core::WeightRef* wv = t.find("blk.1.ple_value.weight");
@@ -6693,6 +6724,35 @@ int main(int argc, char** argv) {
                                  "(STRATA_SSD_KEEPALIVE=0 turns it off)\n", pio.keepalive_ms, pio.keepalive_window_s);
         else if (pio.mode == strata::kernels::PleIo::Direct)
             std::fprintf(stderr, "strata generate: SSD keep-alive off: the SSD may fall asleep between reads\n");
+#if defined(STRATA_GPU_METAL)
+        if (metal_window_slim) {
+            // The Metal window reads these six weights from the model GGUF itself.  Keep the
+            // shared PLE readiness contract, but never hand its CUDA-shaped path fake weights.
+            try {
+                const strata::GgufModel model(o.native_shards);
+                for (const char* name : {"blk.1.ple_key.weight", "blk.1.ple_value.weight", "blk.1.ple_norm_key.weight",
+                                         "blk.1.ple_norm_query.weight", "blk.1.ple_norm_conv.weight", "blk.1.ple_conv1d.weight"}) {
+                    size_t shard = 0;
+                    if (model.find(name, &shard) == nullptr || shard != 0) {
+                        err = std::string("Metal PLE requires ") + name + " in the first --native GGUF shard";
+                        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                        return 1;
+                    }
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "strata generate: reading Metal PLE tensors: %s\n", e.what());
+                return 1;
+            }
+            const uint16_t* u16 = reinterpret_cast<const uint16_t*>(metal_ple_marker);
+            const float* f32 = reinterpret_cast<const float*>(metal_ple_marker);
+            ss.ple.w.key_bf16 = u16;
+            ss.ple.w.value_bf16 = u16;
+            ss.ple.w.norm_key = f32;
+            ss.ple.w.norm_query = f32;
+            ss.ple.w.norm_conv = f32;
+            ss.ple.w.conv1d_f16 = u16;
+        } else
+#endif
         if (!wire_ple(wt)) return 1;
         ss.ple.consts = ple_consts_run;
         for (int h = 0; h < strata::kernels::PLE_N_HEADS; ++h) {   // the hash may only reach rows the table has
@@ -6709,13 +6769,23 @@ int main(int argc, char** argv) {
         // `ss.ple.hist` and the ready() check wait for `session_init`, which carves the history - the session is
         // now allocated after the layer-split search (see the carve), and the wiring lands there
         ss.ple.emb_host = ple_emb_host.data();
-        if (cudaMalloc((void**) &ple_emb_dev, (size_t) strata::kernels::NG_N_EMBD * 4) != cudaSuccess ||
-            cudaMalloc((void**) &ple_scratch, strata::core::ple_run_scratch_bytes()) != cudaSuccess) {
-            std::fprintf(stderr, "strata generate: the PLE buffers failed\n");
-            return 1;
+#if defined(STRATA_GPU_METAL)
+        if (metal_window_slim) {
+            // PleRun::ready is also the Metal window's PLE enable switch; its row and scratch
+            // buffers are in Window, so retain only non-dereferenced readiness markers here.
+            ss.ple.emb_dev = reinterpret_cast<float*>(metal_ple_marker);
+            ss.ple.scratch = reinterpret_cast<float*>(metal_ple_marker);
+        } else
+#endif
+        {
+            if (cudaMalloc((void**) &ple_emb_dev, (size_t) strata::kernels::NG_N_EMBD * 4) != cudaSuccess ||
+                cudaMalloc((void**) &ple_scratch, strata::core::ple_run_scratch_bytes()) != cudaSuccess) {
+                std::fprintf(stderr, "strata generate: the PLE buffers failed\n");
+                return 1;
+            }
+            ss.ple.emb_dev = ple_emb_dev;
+            ss.ple.scratch = ple_scratch;
         }
-        ss.ple.emb_dev = ple_emb_dev;
-        ss.ple.scratch = ple_scratch;
     } else {
         std::fprintf(stderr,
                      "strata generate: PLE OFF by explicit --no-ple diagnostic request.\n"
@@ -8767,10 +8837,17 @@ int main(int argc, char** argv) {
     // arena registers tens of GiB of host pages, like the drafter above - WDDM then refused the head's cudaMalloc on
     // a 16 GB card with the desktop on the iGPU ("native head upload: out of memory" with GiBs free).
     const strata::core::WeightRef* wo = wt.find("output.weight");
+#if defined(STRATA_GPU_METAL)
+    // The Metal window owns the output projection and vocabulary geometry; loading the CUDA-shaped Q6_K
+    // head here creates a second 417 MiB copy that no Metal path reads.
+    const int64_t n_vocab = g.n_vocab;
+    if (n_vocab <= 0) { std::fprintf(stderr, "strata generate: model vocabulary size is invalid\n"); return 1; }
+#else
     if (wo == nullptr) { std::fprintf(stderr, "strata generate: output.weight is missing\n"); return 1; }
     const int64_t n_vocab = wo->ne1;
+#endif
     strata::core::NativeHead native_head;
-    if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
+    if (!metal_window_slim && !o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
         if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device)) {
             std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str());
@@ -8779,6 +8856,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: experimental native %s head, %llu bytes, in %.1f s\n",   // (output.weight's GGUF type; it said Q5_K for every head, #6030)
                      strata::gguf_type_name((uint32_t) native_head.type()), (unsigned long long) native_head.weight_bytes(),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - head_t0).count());
+    } else if (metal_window_slim && !o.native_head_gguf.empty()) {
+        std::fprintf(stderr, "strata generate: Metal window reads output.weight from the GGUF; skipping the CUDA-shaped native head\n");
     }
     std::vector<float> logits((size_t) n_vocab);
     mem_mark("the native head");
@@ -9451,6 +9530,15 @@ int main(int argc, char** argv) {
     // sees the memory this process actually has left rather than the card's idle figure - and refuses with both
     // numbers if the slots do not fit, instead of handing back a cache smaller than it was asked for.
     mem_mark("the weights, the session and the drafter");
+#if defined(STRATA_GPU_METAL)
+    // The Metal decode window owns the expert arena.  The shared ExpertCache is only for CUDA-shaped
+    // kernels; leave it empty unless the host-weight A/B explicitly restores the old allocations.
+    if (metal_window_slim) {
+        if (o.expert_cache != 0)
+            std::fprintf(stderr, "strata generate: shared --expert-cache is unused by the Metal window; no duplicate expert slots are allocated\n");
+        o.expert_cache = 0;
+    }
+#endif
     strata::core::ExpertCache xcache;
     // THE HEAD BEFORE THE CACHE: the native head and the logits are allocated above, before the expert arena (#620)
     const bool auto_cache = o.expert_cache < 0;
@@ -24234,8 +24322,9 @@ int main(int argc, char** argv) {
                     const strata::core::QsaState& st = ss.qsa_states[ss.qsa_ord0 + j];
                     h_tail = hash_dev(st.idx_tail, z.tail, h_tail);
                     h_dead = hash_dev(st.idx_dead, z.dead, h_dead);
-                    h_pool = hash_dev(st.idx_pooled, (size_t) (L / qs.idx_block) * qs.idx_dim * 4, h_pool);
-                    h_pool_full = hash_dev(st.idx_pooled, (size_t) (L > 0 ? L / qs.idx_block + 1 : 0) * qs.idx_dim * 4,
+                    const size_t pe = st.idx_pooled_f16 ? 2 : 4;
+                    h_pool = hash_dev(st.idx_pooled, (size_t) (L / qs.idx_block) * qs.idx_dim * pe, h_pool);
+                    h_pool_full = hash_dev(st.idx_pooled, (size_t) (L > 0 ? L / qs.idx_block + 1 : 0) * qs.idx_dim * pe,
                                            h_pool_full);
                     // KV streaming: the host copy is the identity layout and holds every cell
                     for (const auto& [pool, w] : kv_arrays(st)) {

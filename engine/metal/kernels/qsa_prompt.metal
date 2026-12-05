@@ -184,7 +184,7 @@ kernel void qsa_merge_h(device const float* part [[buffer(0)]], device const flo
 // the heads.  The tail block n_bid (the `dead` key, + 1e9 when it has cells) and blocks past it are left to the
 // scalar path: the tail is scored here by one simdgroup a token; blocks > n_bid are not written (qsa_topk reads
 // b <= n_bid).  grid (ceil(max blocks / 64), ceil(T / 16)), 128 threads.
-kernel void qsa_score_mm(device const float* qidx [[buffer(0)]], device const float* pooled [[buffer(1)]],
+kernel void qsa_score_mm(device const float* qidx [[buffer(0)]], device const half* pooled [[buffer(1)]],
                          device const float* dead [[buffer(2)]], device float* scores [[buffer(3)]],
                          constant QsaArgs& a [[buffer(4)]],
                          uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
@@ -193,7 +193,7 @@ kernel void qsa_score_mm(device const float* qidx [[buffer(0)]], device const fl
     const int b0 = int(tg.x) * 64, t0 = int(tg.y) * 16;
     const uint nb_all = (a.pos0 + a.n_tok) / 4 + 1;   // blocks any token of the chunk can score
     tensor<device float, dextents<int32_t, 2>, tensor_inline> tQ((device float*)qidx, dextents<int32_t, 2>(ID, int(a.n_tok) * IH));
-    tensor<device float, dextents<int32_t, 2>, tensor_inline> tK((device float*)pooled, dextents<int32_t, 2>(ID, int(nb_all)));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tK((device half*)pooled, dextents<int32_t, 2>(ID, int(nb_all)));
     tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tO(ot, dextents<int32_t, 2>(64, 64));
     constexpr auto desc = matmul2d_descriptor(64, 64, dynamic_length_v<int>, false, true, false);
     matmul2d<desc, execution_simdgroups<4>> op;
