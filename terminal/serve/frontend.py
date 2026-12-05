@@ -1840,9 +1840,13 @@ class OutputParser:
     until it is complete, so clients never see `<tool_` or `</thi`."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False, *,
+                 think_end: str = THINK_END):
         self.state = "reasoning" if thinking else "content"
         self.buf = ""
+        # Keep accepting the plain closer alongside Hy4's native spelling.
+        self._think_ends = (THINK_END,) if think_end == THINK_END else (think_end, THINK_END)
+        self._think_end = re.compile("|".join(map(re.escape, self._think_ends)))
         self.lead = False
         self.schemas = {t.get("name"): t for t in tools or []}
         # #4663: the request defers tools (Anthropic's tool search, see anthropic_tools): the client holds back more tools
@@ -1934,6 +1938,11 @@ class OutputParser:
         """Nothing is held back: a clean point to stop the thinking at (a parser that rewrites the model's text also counts
         what it holds; #4686: so does a call body moved out of the buffer while it streams)."""
         return not self.buf and not self._held and not self._scan_parts
+
+    @property
+    def has_held_think_end(self) -> bool:
+        """A complete closer is waiting for the character after it."""
+        return self._think_end.fullmatch(self.buf) is not None
 
     def _ok_at(self, p: int) -> bool:
         """self.buf[p] would open a call: at the start of a line, outside a code fence and inline code."""
@@ -2174,16 +2183,25 @@ class OutputParser:
         """The text so far leaves the next character inside a code fence, inline code or an indented code block."""
         return bool(self.fence) or (self.ticks + self.line.count("`")) % 2 == 1 or self._in_indented_block()
 
-    def _quoted_think_end(self, i: int) -> bool | None:
+    def _quoted_think_end(self, i: int, end: int) -> bool | None:
         """#537: the `</think>` at self.buf[i] is the model quoting the tag while it thinks, not the end of the
         thinking: written right after an OPENING quote or backtick and followed by anything but a line break, as in
         `</think>` or "</think>...", or closed by the same quote right after it.  A quote that closes a sentence
         (`...number only."</think>2`) is no quoting of the tag: GLM ends short reasoning that way and answers on the
         same line, which the old test kept as reasoning, leaving the answer empty.  None while the character after the
-        tag has not arrived."""
-        head = self.line + self.buf[:i]
-        before = self.buf[i - 1] if i else self.line[-1:]
-        after = self.buf[i + len(THINK_END):]
+        tag has not arrived. A tag inside a Markdown fence is also literal."""
+        prefix = self.buf[:i]
+        fenced = self.fence
+        if "\n" in prefix:
+            snap = self._snap()
+            self._track(prefix)
+            fenced = self.fence
+            self._restore(snap)
+        if fenced:
+            return True
+        head = self.line + prefix
+        before = head[-1:]
+        after = self.buf[end:]
         if before not in ('"', "'", "`"):
             # #6218: a backtick span the model opened (an odd count in the paragraph so far) that the tag sits inside, written on its own line:
             # "the marker `" + line break + tag + line break + "`" - the backtick after the tag closes the span the tag is quoted in
@@ -2205,17 +2223,15 @@ class OutputParser:
             return False
         return after[0] not in "\r\n"
 
-    def _stray_think_at(self) -> int:
-        """#4077: where self.buf has a `</think>` at the start of a line, in the answer of a turn whose reasoning
-        already ended at one; -1 for none.  A fence or backtick is no reason to keep it: the reasoning may have left
+    def _stray_think_at(self) -> re.Match | None:
+        """#4077: a closing think tag at the start of a line, in the answer of a turn whose reasoning
+        already ended at one. A fence or backtick is no reason to keep it: the reasoning may have left
         one open, and the answer's own tracking of code is wrong from there on."""
-        k = self.buf.find(THINK_END)
-        while k >= 0:
-            before = self.buf[:k]
+        for marker in self._think_end.finditer(self.buf):
+            before = self.buf[:marker.start()]
             if not (before.rsplit("\n", 1)[1] if "\n" in before else self.line + before).strip():
-                return k
-            k = self.buf.find(THINK_END, k + 1)
-        return -1
+                return marker
+        return None
 
     def _release(self, deliver: bool) -> list[Event]:
         """Settle the calls waiting in self.pending: events for real calls, or all of it back as reasoning text."""
@@ -2611,6 +2627,21 @@ class OutputParser:
             self._held = self._prefixed(len(delta))
         return self._feed()
 
+    def _start_answer(self) -> None:
+        self.state, self.lead, self.after_think = "content", True, True
+        self._reset_track()
+
+    def close_reasoning_from_server(self) -> list[Event]:
+        """Close reasoning at a delimiter supplied by the server, even inside a fence."""
+        out = self._release(self.state == "reasoning")
+        held = self.buf + self._held
+        if held:
+            out.append(Event("reasoning", held))
+        self.buf = self._held = ""
+        self.rbare = False
+        self._start_answer()
+        return out
+
     def _feed(self) -> list[Event]:
         out: list[Event] = []
         while True:
@@ -2672,15 +2703,16 @@ class OutputParser:
                         if not bare[1]:
                             return out
                         self.state, self.rbare = "rcall", True
-                    elif self.buf.startswith(THINK_END):
+                    elif self._think_end.match(self.buf):
                         out += self._release(True)
-                    elif CALL_START.startswith(self.buf) or THINK_END.startswith(self.buf) \
+                    elif CALL_START.startswith(self.buf) or any(t.startswith(self.buf) for t in self._think_ends) \
                             or (bare is None and self.recover and self.schemas and FUNC_START.startswith(self.buf)):
                         return out
                     else:
                         out += self._release(False)
                     continue
-                i = self.buf.find(THINK_END)
+                marker = self._think_end.search(self.buf)
+                i = marker.start() if marker else -1
                 tool = self.buf.find(CALL_START) if self.schemas else -1
                 bare = self._bare_in_reasoning() if self.recover and self.schemas else None
                 if bare is not None and (i < 0 or bare[0] < i) and (tool < 0 or bare[0] < tool):
@@ -2703,27 +2735,29 @@ class OutputParser:
                         self.buf = self.buf[tool + len(CALL_START):]
                     continue
                 if i < 0:
-                    keep = self._hold(self.buf, ((THINK_END, CALL_START, FUNC_START) if self.recover else (THINK_END, CALL_START))
-                                      if self.schemas else (THINK_END,))
+                    tags = self._think_ends
+                    if self.schemas:
+                        tags += (CALL_START, FUNC_START) if self.recover else (CALL_START,)
+                    keep = self._hold(self.buf, tags)
                     if len(self.buf) > keep:
                         out.append(Event("reasoning", self._track(self.buf[:len(self.buf) - keep])))
                         self.buf = self.buf[len(self.buf) - keep:]
                     return out
-                quoted = self._quoted_think_end(i)
+                end = marker.end()
+                quoted = self._quoted_think_end(i, end)
                 if quoted is None:                   # held like a partial tag until the character after it is here
                     if i:
                         out.append(Event("reasoning", self._track(self.buf[:i])))
                         self.buf = self.buf[i:]
                     return out
                 if quoted:                           # #537: a quoted `</think>` is reasoning text
-                    out.append(Event("reasoning", self._track(self.buf[:i + len(THINK_END)])))
-                    self.buf = self.buf[i + len(THINK_END):]
+                    out.append(Event("reasoning", self._track(self.buf[:end])))
+                    self.buf = self.buf[end:]
                     continue
                 if i:
                     out.append(Event("reasoning", self._track(self.buf[:i])))
-                self.buf = self.buf[i + len(THINK_END):]
-                self.state, self.lead, self.after_think = "content", True, True
-                self._reset_track()                               # the answer's own text starts here
+                self.buf = self.buf[end:]
+                self._start_answer()
             elif self.state == "content":
                 if self.lead:                                   # newlines right after </think> or a call
                     stripped = self.buf.lstrip("\n")
@@ -2732,7 +2766,8 @@ class OutputParser:
                         return out
                     self.buf, self.lead = stripped, False
                 i = self.buf.find(CALL_START)
-                stray = self._stray_think_at() if self.after_think else -1
+                marker = self._stray_think_at() if self.after_think else None
+                stray = marker.start() if marker else -1
                 if stray >= 0 and (i < 0 or stray < i):
                     # #4077: the reasoning ended at a `</think>` the model wrote while thinking (quoting the format on a
                     # line of its own), and this is the one that ends it.  What came between was reasoning, already sent
@@ -2740,7 +2775,7 @@ class OutputParser:
                     # not taken for a quote by the code fence or backtick the reasoning left open.
                     if stray:
                         out.append(Event("content", self._track(self.buf[:stray])))
-                    self.buf = self.buf[stray + len(THINK_END):]
+                    self.buf = self.buf[marker.end():]
                     self._reset_track()
                     self.lead = True
                     self.stray_think += 1
@@ -2784,7 +2819,7 @@ class OutputParser:
                 if i < 0:
                     # Hold a partial tag AND the newlines before it: if a tool call follows, they are dropped,
                     # so emitting them early would make streamed and whole outputs differ.
-                    tags = (CALL_START, THINK_END) if self.after_think else (CALL_START,)
+                    tags = (CALL_START,) + self._think_ends if self.after_think else (CALL_START,)
                     if self.recover and self.schemas:
                         tags += (FUNCTION_CALLS_START, "<invoke ")
                     j = len(self.buf) - self._hold(self.buf, tags)
@@ -3073,7 +3108,7 @@ class OutputParser:
             self.buf = ""
             self._reset_scan()
             return out
-        if self.state == "reasoning" and self.buf == THINK_END:   # the output ends on a held `</think>`: its end
+        if self.state == "reasoning" and self.has_held_think_end:   # the output ends on a held closer
             self.buf, self.state = "", "content"
         if self.buf:
             # an unfinished call inside the reasoning (#804) is reasoning text, never a call
@@ -3127,10 +3162,10 @@ class Hy4OutputParser(OutputParser):
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False):
-        super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=recover,
-                         declared_only=declared_only, deferred=deferred)
         from serve import hy4_dialect
-        self._dialect = hy4_dialect.Hy4Dialect()
+        super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=recover,
+                         declared_only=declared_only, deferred=deferred, think_end=hy4_dialect.THINK_END)
+        self._dialect = hy4_dialect.Hy4Dialect(preserve_think_end=True)
 
     def feed(self, delta: str) -> list[Event]:
         return super().feed(self._dialect.feed(delta))
