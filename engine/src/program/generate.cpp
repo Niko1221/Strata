@@ -5283,6 +5283,21 @@ int main(int argc, char** argv) {
         return 2;
     }
     strata::core::qsa_set_kv_resident(o.kv_resident);
+    // --draft dflash2 on the measured card (every card sm_86, STRATA_SM86_PERF not 0; the q4_lite build, STRATA_Q4_OPT not 0): --spec 4 drafts up to 7
+    // tokens, as --spec 7 would, unless --draft-cap is given (orchestrator #668).  Home 3090 at 350 W, rebase 43ad8861e, UD-IQ4_XS, greedy, 3 rotated
+    // rounds, --spec 4 -> 7: code 355.4 -> 380.2 (+7.0%), prose 252.7 -> 255.2 (+1.0%), rename 726.8 -> 723.5 (-0.5%), refactor 491.4 -> 503.3 (+2.4%).
+    // Draft policy only (the target's greedy output is still its own argmax); STRATA_DF2_SPEC7=0 keeps --spec 4.  Placed before the lookup widening
+    // below, which keeps the drafter's window in mtp_max_t, so the run is exactly the --spec 7 one.
+#ifdef STRATA_Q4_OPT
+    if (o.draft == "dflash2" && o.draft_cap == 0 && o.spec == 4 && cards_sm86 && strata::core::q4_opt_enabled()) {
+        const char* v = std::getenv("STRATA_DF2_SPEC7");
+        if (v == nullptr || v[0] != '0') {
+            std::fprintf(stderr, "strata generate: --draft dflash2: drafts up to 7 tokens on this card (--spec 4 measured slower here; "
+                                 "STRATA_DF2_SPEC7=0 or --draft-cap N keeps 4)\n");
+            o.spec = 7;
+        }
+    }
+#endif
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.

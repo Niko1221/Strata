@@ -7211,6 +7211,39 @@
    "retire_after": "",
    "retired_in": ""
   },
+ {
+  "name": "STRATA_DF2_SPEC7",
+  "backends": [
+   "cuda-hip"
+  ],
+  "reads": [
+   {
+    "file": "engine/src/program/generate.cpp",
+    "line": 5293,
+    "backend": "cuda-hip",
+    "fn": "getenv"
+   }
+  ],
+  "parse": "flag",
+  "default_state": null,
+  "code_default": "on: --draft dflash2 --spec 4 drafts up to 7 tokens on sm_86 (every card 8.6, STRATA_SM86_PERF not 0) in the q4_lite build with STRATA_Q4_OPT on, unless --draft-cap is given; 0 keeps --spec 4",
+  "engine_sets": [],
+  "engine_defaults": [],
+  "launch_files": [],
+  "launch_sets": [],
+  "launch_reads": [],
+  "doc_mentions": [],
+  "first_commit": "",
+  "first_date": "2026-12-06",
+  "since": "v0.2.28",
+  "last_commit": "",
+  "last_date": "2026-12-06",
+  "status": "research",
+  "owner": "spec",
+  "note": "off switch only (orchestrator #668)",
+  "retire_after": "",
+  "retired_in": ""
+ },
   {
    "name": "STRATA_DF2_STAGE",
    "backends": [
