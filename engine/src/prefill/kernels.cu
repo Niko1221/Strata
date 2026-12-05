@@ -1448,13 +1448,14 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
                     ok = cudaEventCreateWithFlags(&o.prep[i], cudaEventDisableTiming) == cudaSuccess &&
                          cudaEventCreateWithFlags(&o.scan[i], cudaEventDisableTiming) == cudaSuccess;
                 o.ok = ok;
+                if (!ok) cudaGetLastError();   // (review G8: clears only what this setup raised, never an earlier error)
             }
             if (o.ok) {
                 sc2 = gdn_tc_scratch(1);
                 if (sc2.ti != nullptr) ov = &o;
+                else cudaGetLastError();   // (the second scratch set could not be made: the one-stream loop)
             }
         }
-        cudaGetLastError();
     }
     const cudaStream_t ss = ov ? ov->hs : s;   // the scans' stream
     if (ov) {
@@ -3089,28 +3090,31 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
     if (ok_dev[dev] != 1) return false;
     // The measured configuration of the two switches below: sm_86, the q4_lite build with STRATA_Q4_OPT on.  Elsewhere each keeps
     // today's behaviour; each environment variable overrides it.
-    static const bool uc_measured = [] {
-        int d = 0, mj = 0, mn = 0;
-        const bool sm86 = cudaGetDevice(&d) == cudaSuccess && cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
-                          cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess && mj == 8 && mn == 6;
-        cudaGetLastError();
-        return sm86 && strata::core::q4_opt_enabled();
-    }();
+    // (per card, review G6: a layer split over an sm_86 and another card asks this from both; a process-wide answer made by the first
+    // card would give the other one its defaults)
+    static strata::core::PerDeviceFlag<> uc_dev;
+    const bool uc_measured = uc_dev.get(dev, [](int d) {
+        int mj = 0, mn = 0;
+        const bool read = cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                          cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess;
+        if (!read) cudaGetLastError();   // (clears only an error this probe raised)
+        return read && mj == 8 && mn == 6 && strata::core::q4_opt_enabled();
+    });
     // STRATA_UC_SWZ: the block order (0 = column tile fastest, as before; G = column tiles in groups of G).  Default 8 in the measured
     // configuration: the standalone bench at T 8,192 (prefill_gr_upmix_bench) 1.188 -> 1.092 ms, the three outputs' checksums equal at
     // G = 2..32 (only which tile a block computes changes).
-    static const int swz = [] {
+    static const int swz_env = [] {
         const char* v = std::getenv("STRATA_UC_SWZ");
-        if (v != nullptr && v[0] != '\0') return std::max(0, std::atoi(v));
-        return uc_measured ? 8 : 0;
+        return v != nullptr && v[0] != '\0' ? std::max(0, std::atoi(v)) : -1;
     }();
+    const int swz = swz_env >= 0 ? swz_env : uc_measured ? 8 : 0;
     // STRATA_UC_PF: the L2 prefetch of the epilogue's R rows (1 on, 0 off).  Default off in the measured configuration: the bench
     // 1.095 -> 0.995 ms with G 8, the three checksums equal (ncu with it: 570 MB read for ~276 MB of distinct data).
-    static const bool pf = [] {
+    static const int pf_env = [] {
         const char* v = std::getenv("STRATA_UC_PF");
-        if (v != nullptr && v[0] != '\0') return v[0] != '0';
-        return !uc_measured;
+        return v != nullptr && v[0] != '\0' ? (v[0] != '0' ? 1 : 0) : -1;
     }();
+    const bool pf = pf_env >= 0 ? pf_env == 1 : !uc_measured;
     gr_upmix_cuda_kernel<<<dim3(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
         lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, swz, pf);
     check("gr_upmix");

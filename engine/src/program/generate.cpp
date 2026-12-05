@@ -25257,7 +25257,9 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata generate: STRATA_KV_LEND_FAULT=1: the K/V tail's second mapping reports failure\n");
                 // the free-VRAM check first (it needs only the size): a tail too short for the buffers is not mapped at all
                 const char* lf = std::getenv("STRATA_PREFILL_LEND_FREE");
-                const uint64_t keep = (uint64_t) (lf != nullptr && lf[0] != '\0' ? std::max<long long>(0, std::atoll(lf)) : 512) << 20;
+                // (review G8: a negative value reads as not given, here and at the switch above: the 512 MiB default)
+                const long long lf_mib = lf != nullptr && lf[0] != '\0' ? std::atoll(lf) : -1;
+                const uint64_t keep = (uint64_t) (lf_mib >= 0 ? lf_mib : 512) << 20;
                 const uint64_t tail_bytes = (uint64_t) kvl_chunks.size() * G;
                 size_t fb = 0, tb = 0;
                 const bool fits = !kvl_chunks.empty() && cudaMemGetInfo(&fb, &tb) == cudaSuccess && (uint64_t) fb > keep &&

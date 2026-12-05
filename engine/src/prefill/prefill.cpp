@@ -41,6 +41,7 @@
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/q4_opt.hpp"
+#include "strata/core/per_device_flag.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/stream_watch.hpp"
 #include "strata/platform/aux_cpus.hpp"
@@ -837,6 +838,20 @@ inline bool emb_reuse_account() {
 // the layer's tokens as q8_1 rows for the int8 / few-row experts: T rows of N / 32 blocks of 36 bytes (carve takes it in bo's room)
 inline size_t fr_xq_bytes(size_t T) { return T * (size_t) (N / 32) * 36; }
 static_assert((N / 32) * 36 <= 4 * N, "fr_xq and the int8 record fit the T x N floats bytes_needed counts for bo");
+// carve takes fr_xq and the int8 record only in the measured configuration (review G4): the current card an sm_86 and the q4_lite build
+// with STRATA_Q4_OPT on.  Everywhere else the plan's layout is the previous one, byte for byte, and both stay lazy allocations.
+inline bool carve_xq_measured() {
+    static strata::core::PerDeviceFlag<> f;
+    int d = 0;
+    if (cudaGetDevice(&d) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return f.get(d, [](int dev) {
+        int mj = 0, mn = 0;
+        const bool read = cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                          cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        if (!read) (void) cudaGetLastError();
+        return read && mj == 8 && mn == 6 && strata::core::q4_opt_enabled();
+    });
+}
 inline bool ring_bytes_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_RING_BYTES"); return v == nullptr || v[0] != '0'; }();
     return on;
@@ -2917,7 +2932,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     // reserve could not always serve ('no memory for the activations' on a long prompt).  bytes_needed counts them in bo's place
     // (bo aliases emb, carve never takes it; with STRATA_EMB_REUSE_ACCOUNT=1 it counts them on their own), so the plan's size and
     // every chunk and loan stay as they were.  The bytes the kernels read are the same; only where they live changed.
-    {
+    if (carve_xq_measured()) {
         void* xq = o.take<uint8_t>(fr_xq_bytes(T), ok);
         uint8_t* rec = o.take<uint8_t>(strata::prefill::i8grp::kRecBytes, ok);
         if (xq != nullptr && rec != nullptr) {
@@ -3907,7 +3922,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
     if (!emb_reuse_account()) f(T * N);   // bo: aliases emb in carve; still counted unless STRATA_EMB_REUSE_ACCOUNT=1 - carve's fr_xq and
                                           // i8_rec (1.125 x T x N bytes and a record) are taken in this room
-    else { o.take<uint8_t>(fr_xq_bytes(T), ok); o.take<uint8_t>(strata::prefill::i8grp::kRecBytes, ok); }
+    else if (carve_xq_measured()) { o.take<uint8_t>(fr_xq_bytes(T), ok); o.take<uint8_t>(strata::prefill::i8grp::kRecBytes, ok); }
     const bool f16_io = prompt_f16();   // the current device's mode (the stage's), as Prefill::init will decide it
     if (!hcr && bf16x2_hc(f16_io)) { o.take<uint16_t>(T * D, ok); o.take<uint16_t>(T * LR, ok); }
     if (bf16x2(f16_io)) o.take<uint16_t>(T * N, ok);
