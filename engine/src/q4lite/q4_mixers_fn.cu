@@ -6,7 +6,9 @@
 // then commits the first n_keep tokens (n_keep = N accepts the whole window).  A window that is not followed by rollback() is committed in full by the next forward.
 #include "q4_attn.hpp"
 #include "q4_gdn.hpp"
+#include "q4_halo.hpp"
 #include "q4_mixers.hpp"
+#include "q4_radix_arena.hpp"
 #include "q4_router.hpp"
 #include "q4_kv_elastic.hpp"
 
@@ -41,9 +43,6 @@ public:
         maxn_ = std::max(opt.max_tokens, kGdnVerifyMax);
         max_ctx_ = (opt.max_ctx + 3) / 4 * 4;
         D_ = c.D;
-        if (!attn_set_kv_format(opt.kv_format)) { err = "unknown --kv format"; return false; }
-        if (!attn_global_init(as_, max_ctx_, err)) return false;
-        global_ = true;
         const int nl = c.n_layers;
         // the owner's Loop (opt.loop_passes >= 2): the core layers get T - 1 extra state slots, slot = il + pass * n_layers (set_pass picks the pass)
         T_ = std::max(1, opt.loop_passes);
@@ -53,6 +52,19 @@ public:
         S_ = T_ > 1 ? 1 : std::max(1, std::min(opt.slots, maxn_));
         slot_ = 0;
         base_ = 0;
+        use_halo_ = halo_q4_on(opt.device);
+        use_batched_ = use_halo_ && halo_q4_sub("BATCH_MIXERS", true);
+        use_gdn_bf16_ = gdn_bf16_enabled();
+        use_radix_ = use_halo_ && halo_q4_sub("PAGED_KV", true) && S_ >= 2 && opt.kv_elastic == nullptr;
+        int n_g = 0, n_a = 0;
+        for (int il = 0; il < nl; ++il) (c.is_full[il] ? n_a : n_g)++;
+        int kv_fmt = opt.kv_format;
+        if (halo_q4_fast(opt.device) && S_ >= 2 && opt.kv_elastic == nullptr) {
+            kv_fmt = StrixRadixPagedArena::pick_kv_format_for_budget(as_, n_a, S_, max_ctx_, kv_fmt, opt.device);
+        }
+        if (!attn_set_kv_format(kv_fmt)) { err = "unknown --kv format"; return false; }
+        if (!attn_global_init(as_, max_ctx_, err)) return false;
+        global_ = true;
         gdn_.assign(nl * T_ * S_, {});
         attn_.assign(nl * T_ * S_, {});
         pos_.assign(nl * T_ * S_, 0);
@@ -70,20 +82,23 @@ public:
         const size_t gsc = al(gdn_scratch_bytes(gs_, maxn_)), asc = al(attn_scratch_bytes(as_, maxn_, max_ctx_));
         size_t per_gdn = al(gdn_state_bytes(gs_)) + al(gdn_hist_bytes(gs_)) + al((size_t) gs_.hv * 4) + al(gdn_verify_bytes(gs_));
         ke_ = opt.kv_elastic;
-        size_t per_attn = al(ke_ ? attn_state_bytes_ext(as_, max_ctx_) : attn_state_bytes(as_, max_ctx_)) + al((size_t) (2 * as_.hd + 2 * as_.ixd) * 4) + al(attn_verify_bytes(as_));
-        int n_g = 0, n_a = 0;
-        for (int il = 0; il < nl; ++il) (c.is_full[il] ? n_a : n_g)++;
+        const size_t attn_st_b = use_radix_ ? attn_state_bytes_paged_meta(as_, max_ctx_)
+                                            : (ke_ ? attn_state_bytes_ext(as_, max_ctx_) : attn_state_bytes(as_, max_ctx_));
+        size_t per_attn = al(attn_st_b) + al((size_t) (2 * as_.hd + 2 * as_.ixd) * 4) + al(attn_verify_bytes(as_));
         int x_g = 0, x_a = 0;   // the Loop's extra slots
         for (int p = 1; p < T_; ++p)
             for (int il = opt.loop_core_start; il < opt.loop_core_end; ++il) (c.is_full[il] ? x_a : x_g)++;
         // slots 1.. need no verify buffers (MTP runs in slot 0 only)
         const size_t per_gdn_nv = per_gdn - al(gdn_verify_bytes(gs_)), per_attn_nv = per_attn - al(attn_verify_bytes(as_));
-        KW_ = S_ > 1 ? std::min(8, S_) : 0;   // worker streams of the batched recurrences, each with its own N = 1 scratch
+        KW_ = (S_ > 1 && !use_batched_) ? std::min(8, S_) : 0;   // worker streams of the batched recurrences (0 when STRATA_HALO_Q4 single-stream batched path is active)
         const size_t wscr = static_cast<size_t>(KW_) * (al(gdn_scratch_bytes(gs_, 1)) + al(attn_scratch_bytes(as_, 1, max_ctx_)) + al(attn_decode_dev_bytes()));
         total = proj + gsc + asc + al(attn_decode_dev_bytes()) + al(attn_win_dev_bytes(as_)) + per_gdn * (n_g + x_g) + per_attn * (n_a + x_a) +
                 static_cast<size_t>(S_ - 1) * (per_gdn_nv * n_g + per_attn_nv * n_a) + wscr;
         MX_CK(cudaMalloc(&arena_, total), err);
         arena_bytes_ = total;
+        if (use_radix_) {
+            if (!radix_arena_.init(as_, n_a, S_, max_ctx_, kv_fmt, 0, err)) return false;
+        }
         uint8_t* p = (uint8_t*) arena_;
         auto take = [&](size_t b) { uint8_t* r = p; p += al(b); return (void*) r; };
         pj_qkv_ = (float*) take((size_t) maxn_ * c.conv_dim() * 4);
@@ -125,10 +140,15 @@ public:
                 if (!kes_[k]->init(pk, std::min(opt.kv_init_cells, max_ctx_), err)) return false;
             }
         }
+        auto assign_gdn_s = [&](GdnState& st) {
+            if (use_gdn_bf16_) { st.S = nullptr; st.S_bf16 = (uint16_t*) take(gdn_state_bytes(gs_)); }
+            else { st.S = (float*) take(gdn_state_bytes(gs_)); st.S_bf16 = nullptr; }
+        };
+        int n_attn_radix0 = 0;
         for (int il = 0; il < nl; ++il) {
             if (!c.is_full[il]) {
                 G& g = gdn_[il];
-                g.st.S = (float*) take(gdn_state_bytes(gs_));
+                assign_gdn_s(g.st);
                 g.st.hist = (float*) take(gdn_hist_bytes(gs_));
                 float* ssm_a = (float*) take((size_t) gs_.hv * 4);
                 const GdnLayer& L = m.layers[il].gdn;
@@ -137,7 +157,12 @@ public:
                 if (!gdn_verify_assign(gs_, take(gdn_verify_bytes(gs_)), g.vb)) { err = "gdn verify"; return false; }
             } else {
                 A& a = attn_[il];
-                if (ke_) {
+                if (radix_arena_.active()) {
+                    if (!attn_state_assign_paged(as_, max_ctx_, take(attn_state_bytes_paged_meta(as_, max_ctx_)),
+                                                 radix_arena_.layer_pools(n_attn_radix0), radix_arena_.n_pools_per_layer(),
+                                                 radix_arena_.slot_page_table(0), a.st)) { err = "attn state (paged)"; return false; }
+                    ++n_attn_radix0;
+                } else if (ke_) {
                     uint8_t* pl[4];
                     for (int j = 0; j < np; ++j) pl[j] = ke_->pool(n_attn_seen * np + j);
                     if (!attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st)) { err = "attn state"; return false; }
@@ -158,7 +183,7 @@ public:
                 const int sl = il + p * nl;
                 if (!c.is_full[il]) {
                     G& g = gdn_[sl];
-                    g.st.S = (float*) take(gdn_state_bytes(gs_));
+                    assign_gdn_s(g.st);
                     g.st.hist = (float*) take(gdn_hist_bytes(gs_));
                     g.w = gdn_[il].w;
                     if (!gdn_verify_assign(gs_, take(gdn_verify_bytes(gs_)), g.vb)) { err = "gdn verify"; return false; }
@@ -180,12 +205,17 @@ public:
                 const int sl = il + k * nl;
                 if (!c.is_full[il]) {
                     G& g = gdn_[sl];
-                    g.st.S = (float*) take(gdn_state_bytes(gs_));
+                    assign_gdn_s(g.st);
                     g.st.hist = (float*) take(gdn_hist_bytes(gs_));
                     g.w = gdn_[il].w;
                 } else {
                     A& a = attn_[sl];
-                    if (ke_) {
+                    if (radix_arena_.active()) {
+                        if (!attn_state_assign_paged(as_, max_ctx_, take(attn_state_bytes_paged_meta(as_, max_ctx_)),
+                                                     radix_arena_.layer_pools(n_seen), radix_arena_.n_pools_per_layer(),
+                                                     radix_arena_.slot_page_table(k), a.st)) { err = "attn state (slot paged)"; return false; }
+                        ++n_seen;
+                    } else if (ke_) {
                         uint8_t* pl[4];
                         for (int j = 0; j < np; ++j) pl[j] = kes_[k]->pool(n_seen * np + j);
                         if (!attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st)) { err = "attn state (slot)"; return false; }
@@ -196,6 +226,10 @@ public:
             }
         }
         MX_CK(cudaDeviceSynchronize(), err);
+        if (radix_arena_.active()) {
+            if (!radix_arena_.ensure_slot_cells(0, 64, own_, err)) return false;
+            MX_CK(cudaStreamSynchronize(own_), err);
+        }
         // warm-up of the graph-capturable decode kernels (lazy attributes / statics must not first run inside a stream capture)
         {
             int first = -1;
@@ -245,6 +279,7 @@ public:
     bool dec_ok_ = true;   // the device-position decode attention passed its warm-up
     bool win_ok_ = true;   // the window kernels (n = 2..4) passed their warm-up
     void destroy() override {
+        radix_arena_.destroy();
         if (arena_) { cudaDeviceSynchronize(); cudaFree(arena_); arena_ = nullptr; }
         pool_stop();
         if (own_) { cudaStreamDestroy(own_); own_ = nullptr; }
@@ -257,9 +292,12 @@ public:
     void reset() override {
         if (!m_) return;
         for (size_t il = 0; il < gdn_.size(); ++il) {
-            if (gdn_[il].st.S) { gdn_state_reset(gs_, gdn_[il].st, 0); gdn_[il].pending = false; gdn_[il].vb.n = 0; }
+            if (gdn_state_present(gdn_[il].st)) { gdn_state_reset(gs_, gdn_[il].st, 0); gdn_[il].pending = false; gdn_[il].vb.n = 0; }
             if (attn_state_present(attn_[il].st)) { attn_state_reset(as_, attn_[il].st, 0); attn_[il].vb.n = 0; }
             pos_[il] = 0;
+        }
+        if (radix_arena_.active()) {
+            for (int k = 0; k < S_; ++k) radix_arena_.release_slot(k, own_);
         }
         cudaDeviceSynchronize();
         verify_mode_ = false;
@@ -273,10 +311,11 @@ public:
         if (!m_ || k < 0 || k >= S_) return;
         const int lo = k * nl_ * T_, hi = lo + nl_ * T_;
         for (int i = lo; i < hi; ++i) {
-            if (gdn_[i].st.S) { gdn_state_reset(gs_, gdn_[i].st, 0); gdn_[i].pending = false; gdn_[i].vb.n = 0; }
+            if (gdn_state_present(gdn_[i].st)) { gdn_state_reset(gs_, gdn_[i].st, 0); gdn_[i].pending = false; gdn_[i].vb.n = 0; }
             if (attn_state_present(attn_[i].st)) { attn_state_reset(as_, attn_[i].st, 0); attn_[i].vb.n = 0; }
             pos_[i] = 0;
         }
+        if (radix_arena_.active()) radix_arena_.release_slot(k, own_);
         cudaDeviceSynchronize();
         if (k == 0) verify_mode_ = false;
         if (k < static_cast<int>(kes_.size()) && kes_[k]) kes_[k]->shrink_to_initial();
@@ -292,10 +331,20 @@ public:
         gemv_dense(W.z, xr, B, pj_z_, c.val_dim(), s);
         if (B <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, B, pj_a_, pj_b_, s);
         else { L::gemv_f32(W.a, gs_.hv, D_, x, B, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, B, pj_b_, s); }
-        if (!for_rows(B, s, err, [&](int r, int k, cudaStream_t st, std::string& e) {
+        if (use_batched_ && B > 1) {
+            std::vector<const GdnState*> sts(static_cast<size_t>(B));
+            for (int r = 0; r < B; ++r) {
                 const int sl = il + slots_of[r] * nl_ * T_;
                 G& g = gdn_[sl];
-                if (!g.st.S) { e = "gdn_batch: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
+                if (!gdn_state_present(g.st)) { err = "gdn_batch: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
+                sts[static_cast<size_t>(r)] = &g.st;
+            }
+            if (!gdn_run_batch(gs_, gdn_[il].w, sts.data(), B, gsc_, pj_qkv_, pj_z_, pj_a_, pj_b_, pj_y_, s, err)) return false;
+            for (int r = 0; r < B; ++r) pos_[il + slots_of[r] * nl_ * T_] = pos_of[r] + 1;
+        } else if (!for_rows(B, s, err, [&](int r, int k, cudaStream_t st, std::string& e) {
+                const int sl = il + slots_of[r] * nl_ * T_;
+                G& g = gdn_[sl];
+                if (!gdn_state_present(g.st)) { e = "gdn_batch: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
                 if (!gdn_run(gs_, g.w, g.st, k >= 0 ? wg_[k] : gsc_, pj_qkv_ + static_cast<size_t>(r) * c.conv_dim(), pj_z_ + static_cast<size_t>(r) * c.val_dim(), pj_a_ + static_cast<size_t>(r) * gs_.hv,
                              pj_b_ + static_cast<size_t>(r) * gs_.hv, 1, pj_y_ + static_cast<size_t>(r) * c.val_dim(), st, e)) return false;
                 pos_[sl] = pos_of[r] + 1;
@@ -309,13 +358,29 @@ public:
         namespace L = strata::ling32::gpu;
         (void) x;
         if (B < 1 || B > maxn_) { err = "attn_batch: B out of range"; return false; }
+        if (radix_arena_.active()) {
+            for (int r = 0; r < B; ++r) {
+                if (!radix_arena_.ensure_slot_cells(slots_of[r], pos_of[r] + 1, s, err)) return false;
+            }
+        }
         const AttnLayer& W = m_->layers[il].attn;
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.q, xr, B, pj_q_, 2 * c.q_dim(), s);
         gemv_dense(W.k, xr, B, pj_k_, c.kv_dim(), s);
         gemv_dense(W.v, xr, B, pj_v_, c.kv_dim(), s);
         gemv_dense(W.ix_qk, xr, B, pj_ix_, as_.ix_width(), s);
-        if (!for_rows(B, s, err, [&](int r, int k, cudaStream_t st, std::string& e) {
+        if (use_batched_ && B > 1) {
+            std::vector<const AttnState*> sts(static_cast<size_t>(B));
+            for (int r = 0; r < B; ++r) {
+                const int sl = il + slots_of[r] * nl_ * T_;
+                A& a = attn_[sl];
+                if (!attn_state_present(a.st)) { err = "attn_batch: layer " + std::to_string(il) + " is not an attention layer"; return false; }
+                if (pos_of[r] != pos_[sl]) { err = "attn_batch: slot " + std::to_string(slots_of[r]) + " position " + std::to_string(pos_of[r]) + " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[sl]); return false; }
+                sts[static_cast<size_t>(r)] = &a.st;
+            }
+            if (!attn_decode_batch_slots(as_, attn_[il].w, sts.data(), asc_, pj_q_, pj_k_, pj_v_, pj_ix_, B, pos_of, pj_o_, s, err)) return false;
+            for (int r = 0; r < B; ++r) pos_[il + slots_of[r] * nl_ * T_] = pos_of[r] + 1;
+        } else if (!for_rows(B, s, err, [&](int r, int k, cudaStream_t st, std::string& e) {
                 const int sl = il + slots_of[r] * nl_ * T_;
                 A& a = attn_[sl];
                 if (!attn_state_present(a.st)) { e = "attn_batch: layer " + std::to_string(il) + " is not an attention layer"; return false; }
@@ -352,7 +417,7 @@ public:
         for (int j = 0; j < nseg; ++j) {
             const int sl = il + slots_of[j] * nl_ * T_;
             G& g = gdn_[sl];
-            if (!g.st.S) { err = "gdn_seg: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
+            if (!gdn_state_present(g.st)) { err = "gdn_seg: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
             if (g.pending) { err = "gdn_seg: a speculative window is open in slot " + std::to_string(slots_of[j]); return false; }
             const size_t r = static_cast<size_t>(row0[j]);
             if (!gdn_run(gs_, g.w, g.st, gsc_, pj_qkv_ + r * c.conv_dim(), pj_z_ + r * c.val_dim(), pj_a_ + r * gs_.hv, pj_b_ + r * gs_.hv, nn[j], pj_y_ + r * c.val_dim(), s, err)) return false;
@@ -366,6 +431,11 @@ public:
         namespace L = strata::ling32::gpu;
         (void) x;
         if (N < 1 || N > maxn_) { err = "attn_seg: N out of range"; return false; }
+        if (radix_arena_.active()) {
+            for (int j = 0; j < nseg; ++j) {
+                if (!radix_arena_.ensure_slot_cells(slots_of[j], pos_of[j] + nn[j], s, err)) return false;
+            }
+        }
         const AttnLayer& W = m_->layers[il].attn;
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.q, xr, N, pj_q_, 2 * c.q_dim(), s);
@@ -391,7 +461,7 @@ public:
         namespace L = strata::ling32::gpu;
         il += pass_ * nl_ + base_;   // the state slot of the current Loop pass (pass 0: the layer itself) and of the current batch slot
         G& g = gdn_[il];
-        if (!g.st.S) { err = "gdn: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
+        if (!gdn_state_present(g.st)) { err = "gdn: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
         if (g.pending) {   // an earlier window that was not rolled back: all of it was accepted
             if (!gdn_commit(gs_, g.w, g.st, gsc_, g.vb, g.vb.n, s, err)) return false;
             pos_[il] += pending_n_[il];
@@ -430,6 +500,9 @@ public:
         if (a.pending) { a.pending = false; pos_[il] += pending_n_[il]; }   // previous window accepted in full
         if (pos0 != pos_[il]) { err = "attn: position " + std::to_string(pos0) + " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[il]) + " (after graph decode steps call set_decode_pos for each token)"; return false; }
         if (N < 1 || N > maxn_) { err = "attn: N out of range"; return false; }
+        if (radix_arena_.active()) {
+            if (!radix_arena_.ensure_slot_cells(slot_, pos0 + N, s, err)) return false;
+        }
         const AttnLayer& W = m_->layers[il % nl_].attn;
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.q, xr, N, pj_q_, 2 * c.q_dim(), s);
@@ -450,6 +523,9 @@ public:
     // the position of the next decode token goes to the device (one 1-thread kernel); the host trackers move to the position after it
     bool set_decode_pos(int pos, cudaStream_t s, std::string& err) override {
         if (!m_ || pos < 0 || pos >= max_ctx_) { err = "set_decode_pos: position out of range (max_ctx " + std::to_string(max_ctx_) + ")"; return false; }
+        if (radix_arena_.active()) {
+            if (!radix_arena_.ensure_slot_cells(slot_, pos + 1, s, err)) return false;
+        }
         attn_decode_set_pos(as_, dec_, pos, s);
         for (int il = base_; il < base_ + nl_ * T_; ++il) pos_[il] = pos + 1;
         return true;
@@ -480,6 +556,9 @@ public:
 
     bool set_window_pos(int pos, int n, cudaStream_t s, std::string& err) override {
         if (!m_ || n < 1 || n > kGdnVerifyMax || pos < 0 || pos + n > max_ctx_) { err = "set_window_pos: out of range"; return false; }
+        if (radix_arena_.active()) {
+            if (!radix_arena_.ensure_slot_cells(slot_, pos + n, s, err)) return false;
+        }
         attn_win_set_pos(as_, win_, pos, n, s);
         return true;
     }
@@ -487,7 +566,7 @@ public:
     bool gdn_window(int il, const float* x, const float* xr, int n, float* y, cudaStream_t s, std::string& err) override {
         namespace L = strata::ling32::gpu;
         G& g = gdn_[il];
-        if (!g.st.S) { err = "gdn_window: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
+        if (!gdn_state_present(g.st)) { err = "gdn_window: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
@@ -519,7 +598,7 @@ public:
 
     bool commit_window(int n, const int32_t* keep_dev, cudaStream_t s, std::string& err) override {   // slot 0 (and its Loop passes) only: the other slots have no verify buffers
         for (int il = 0; il < nl_ * T_; ++il) {
-            if (gdn_[il].st.S) { if (!gdn_commit_dev(gs_, gdn_[il].w, gdn_[il].st, gsc_, gdn_[il].vb, n, keep_dev, s, err)) return false; }
+            if (gdn_state_present(gdn_[il].st)) { if (!gdn_commit_dev(gs_, gdn_[il].w, gdn_[il].st, gsc_, gdn_[il].vb, n, keep_dev, s, err)) return false; }
             else if (attn_state_present(attn_[il].st)) { if (!attn_window_commit_dev(as_, attn_[il].w, attn_[il].st, win_, attn_[il].vb, n, keep_dev, s, err)) return false; }
         }
         return true;
@@ -531,7 +610,7 @@ public:
 
     void sync_gdn_pos(int pos) override {
         for (int il = base_; il < base_ + nl_ * T_; ++il)
-            if (gdn_[il].st.S) { pos_[il] = pos; gdn_[il].pending = false; }
+            if (gdn_state_present(gdn_[il].st)) { pos_[il] = pos; gdn_[il].pending = false; }
     }
 
     void checkpoint() override { verify_mode_ = true; }
@@ -559,8 +638,14 @@ public:
         return true;
     }
 
-    size_t state_bytes() const override { return arena_bytes_; }
-    bool ensure_ctx(int cells, std::string& err) override { KvElastic* k = slot_ < static_cast<int>(kes_.size()) ? kes_[slot_] : nullptr; return !k || k->ensure(cells, err); }   // the current slot's pools
+    size_t state_bytes() const override { return arena_bytes_ + static_cast<size_t>(radix_arena_.pool_bytes()); }
+    bool ensure_ctx(int cells, std::string& err) override {
+        if (radix_arena_.active()) {
+            if (!radix_arena_.ensure_slot_cells(slot_, cells, own_, err)) return false;
+        }
+        KvElastic* k = slot_ < static_cast<int>(kes_.size()) ? kes_[slot_] : nullptr;
+        return !k || k->ensure(cells, err);
+    }   // the current slot's pools
 
 private:
     struct G { GdnWeights w; GdnState st; GdnVerifyBuf vb; bool pending = false; };
@@ -680,6 +765,8 @@ private:
     }
     int maxn_ = 0, max_ctx_ = 0, D_ = 0;
     bool verify_mode_ = false, global_ = false;
+    bool use_halo_ = false, use_batched_ = false, use_gdn_bf16_ = false, use_radix_ = false;
+    StrixRadixPagedArena radix_arena_;
     cudaStream_t own_ = nullptr;   // the native Flash-Next kernels refuse the legacy default stream: warm-up and rollback use this one
     KvElastic* ke_ = nullptr;
     void* arena_ = nullptr;

@@ -1,5 +1,6 @@
 // src/q4lite/q4_kv_elastic.cu - see q4_kv_elastic.hpp.
 #include "q4_kv_elastic.hpp"
+#include "q4_halo.hpp"
 
 #include "strata/core/vmm.hpp"
 
@@ -129,6 +130,8 @@ bool KvElastic::ensure(int64_t cells, std::string& err) {
 void KvElastic::shrink_to_initial() {
     Impl& I = *p_;
 #if defined(STRATA_USE_HIP)
+    // STRATA_HALO_Q4: never call hipMemUnmap on Strix Halo (#7884 WDDM remap fault), regardless of src_.
+    if (halo_q4_on()) return;
     // HIP, #7884: when a context ends the grown KV chunks used to go back to the expert range (src_->give: hipMemMap of the chunk under the experts again).  On the ROCm 7.13 runtime of the hip-rx6000 and hip-rx9070 packages
     // (also 7.10 and 7.12 on gfx103x) the first device operation after that remap faults (illegal memory access, the next request dies).  The chunks now STAY mapped as KV: nothing is handed back and nothing is
     // remapped under the experts, the next growth reuses them, and the experts the KV took stay in pinned RAM (bounded by the largest context used, not by the number of requests).

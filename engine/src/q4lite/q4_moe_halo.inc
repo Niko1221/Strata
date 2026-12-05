@@ -211,17 +211,20 @@ void halo_dir_wire_code(int code, int nq, const uint8_t* W, int rows, int K, int
     }
 }
 
-// Low-VGPR register-direct routed experts for gfx1151 (same exact math and bit order as k_i8_dirx)
+// Low-VGPR register-direct routed experts for gfx1151 (same exact math and bit order as k_i8_dirx).
+// min_nt > 0 (fast-mode hybrid bucketed C64): skips tiles with nt < min_nt (handled by k_halo_bucketed_moe_vdot4).
 template <int C, bool DN, int NS, int NQ>
 __global__ void __launch_bounds__(128) k_i8_dirx_halo(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs,
                                                       const int* __restrict__ perm, const int* __restrict__ tile_e, const int* __restrict__ tile_j, const int* __restrict__ exp_start,
                                                       const int* __restrict__ exp_cnt, const int* __restrict__ ntiles, int top_k, int rows, int K, int I, const int8_t* __restrict__ x1,
-                                                      const int8_t* __restrict__ x2, const float* __restrict__ xs, float* __restrict__ out, const uint32_t* __restrict__ e8p) {
+                                                      const int8_t* __restrict__ x2, const float* __restrict__ xs, float* __restrict__ out, const uint32_t* __restrict__ e8p, int min_nt = 0) {
 #if defined(__GFX11__)
     __shared__ __align__(16) uint32_t s_tab[(C == 1 || C == 7) ? 512 : 1];
     const int tile = blockIdx.y;
     if (tile >= ntiles[0]) return;
     const int e = tile_e[tile], jt = tile_j[tile];
+    const int first = exp_start[e] + jt * (NQ * 16), nt = min(NQ * 16, exp_cnt[e] - jt * (NQ * 16));
+    if (nt < min_nt) return;
     const ExpertDesc d = desc[layer_base + e];
     if ((DN ? d.dn_code : d.gu_code) != C) return;
     const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + e] : sec4 + d.off;
@@ -231,7 +234,6 @@ __global__ void __launch_bounds__(128) k_i8_dirx_halo(const uint8_t* __restrict_
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = (static_cast<int>(blockIdx.x) * 4 + warp) * 32;
     if (row0 >= rows) return;
-    const int first = exp_start[e] + jt * (NQ * 16), nt = min(NQ * 16, exp_cnt[e] - jt * (NQ * 16));
     const int ntv = (nt + 15) >> 4;
     const int nsb = K >> 8, ngr = K >> 6;
     const int l16 = lane & 15;
@@ -332,4 +334,143 @@ __global__ void __launch_bounds__(128) k_i8_dirx_halo(const uint8_t* __restrict_
         }
     }
 #endif
+}
+
+// STRATA_HALO_Q4 (fast form): Bucketed Wave32 v_dot4_i32_iu8 (__dp4a) grouped MoE for sparse tiles.
+// ONLY_LT8 = true  : hybrid C64 mode (processes ONLY tiles with cnt in 1..7, leaving cnt >= 8 to k_i8_dirx_halo WMMA; 0 padding waste!).
+// ONLY_LT8 = false : grouped_gu/dn mode (processes ALL cnt in 1..16 in chunks of 8 via v_dot4 instead of FP32 scalar k_grouped).
+template <bool DN, bool ONLY_LT8>
+__global__ void __launch_bounds__(128) k_halo_bucketed_moe_vdot4(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base,
+                                                                 const uint8_t* const* __restrict__ slab_ptrs, const int* __restrict__ perm,
+                                                                 const int* __restrict__ tile_e, const int* __restrict__ tile_j,
+                                                                 const int* __restrict__ exp_start, const int* __restrict__ exp_cnt,
+                                                                 const int* __restrict__ ntiles, int tile_stride, int top_k, int rows, int K, int I,
+                                                                 const Q8Blk* __restrict__ act_q8, float* __restrict__ out, const uint32_t* __restrict__ e8p) {
+    __shared__ __align__(16) uint32_t s_tab[512];
+    const int tile = blockIdx.y;
+    if (tile >= ntiles[0]) return;
+    const int e = tile_e[tile], jt = tile_j[tile];
+    const int start = exp_start[e] + jt * tile_stride;
+    const int cnt = min(tile_stride, exp_cnt[e] - jt * tile_stride);
+    if constexpr (ONLY_LT8) {
+        if (cnt >= 8) return;
+    }
+    const int e_glob = layer_base + e;
+    const ExpertDesc d = desc[e_glob];
+    const uint8_t* slab = slab_ptrs ? slab_ptrs[e_glob] : sec4 + d.off;
+    if (!slab) return;
+    const int code = DN ? d.dn_code : d.gu_code;
+    const uint8_t* wbase = slab + (DN ? d.dn_off : 2 * I);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int row0 = (blockIdx.x * 4 + warp) * kGRB;
+    const int nsb = K >> 8, ngr = K >> 6;
+    constexpr int kChunk = ONLY_LT8 ? 7 : 8;
+
+    dispatch_code(code, [&](auto cc) {
+        constexpr int C = decltype(cc)::value;
+        fill_tab<C>(s_tab, e8p, threadIdx.x, blockDim.x);
+        const uint8_t* rp[kGRB];
+#pragma unroll
+        for (int r = 0; r < kGRB; ++r) rp[r] = wbase + static_cast<size_t>(min(row0 + r, rows - 1)) * nsb * sb_bytes(C);
+        for (int t0 = 0; t0 < cnt; t0 += kChunk) {
+            const int n_here = min(kChunk, cnt - t0);
+            const void* ap[kChunk];
+            int pp[kChunk];
+#pragma unroll
+            for (int t = 0; t < kChunk; ++t) {
+                pp[t] = t < n_here ? perm[start + t0 + t] : perm[start + t0];
+                ap[t] = act_q8 + static_cast<size_t>(DN ? pp[t] : pp[t] / top_k) * ngr;
+            }
+            float acc[kGRB][kChunk];
+            row_dot<C, true, kGRB, kChunk>(rp, nsb, ap, n_here, lane, s_tab, acc);
+            if (lane == 0) {
+#pragma unroll
+                for (int r = 0; r < kGRB; ++r)
+                    if (row0 + r < rows)
+#pragma unroll
+                        for (int t = 0; t < kChunk; ++t)
+                            if (t < n_here) out[static_cast<size_t>(pp[t]) * rows + row0 + r] = acc[r][t];
+            }
+            if constexpr (ONLY_LT8) break;
+        }
+    });
+}
+
+struct HaloQ8Ws {
+    Q8Blk* buf = nullptr;
+    size_t cap = 0;
+};
+std::mutex g_hq8_mu;
+std::map<cudaStream_t, HaloQ8Ws>& halo_q8_map() {
+    static std::map<cudaStream_t, HaloQ8Ws> m;
+    return m;
+}
+inline Q8Blk* halo_q8_quant(const float* x, size_t n_rows, int K, cudaStream_t s) {
+    const size_t need = n_rows * static_cast<size_t>(K >> 6);
+    HaloQ8Ws* ws;
+    {
+        std::lock_guard<std::mutex> lk(g_hq8_mu);
+        ws = &halo_q8_map()[s];
+    }
+    if (need > ws->cap) {
+        cudaFree(ws->buf);
+        ws->buf = nullptr;
+        ws->cap = 0;
+        if (cudaMalloc(reinterpret_cast<void**>(&ws->buf), need * sizeof(Q8Blk)) != cudaSuccess) {
+            ws->buf = nullptr;
+            return nullptr;
+        }
+        ws->cap = need;
+    }
+    strata::q4lite::gpu::quant_q8(x, ws->buf, static_cast<int>(n_rows), K, false, s);
+    return ws->buf;
+}
+inline void halo_q8_release() {
+    std::lock_guard<std::mutex> lk(g_hq8_mu);
+    for (auto& kv : halo_q8_map()) cudaFree(kv.second.buf);
+    halo_q8_map().clear();
+}
+
+// STRATA_HALO_Q4 (exact & fast): wire-direct S8_K small-row GEMM (rows <= 8, e.g. hc_pre inject [4 x 8192]).
+// One warp per token, reads x [N][K] ONCE coalesced across all R rows, reads wire S8_K directly (works when qp == nullptr!),
+// eliminates 16x-padded FP16 WMMA fallback (launch_w2) on hc_pre inject (80x per chunk). Exact FP32 arithmetic.
+template <int R>
+__global__ void __launch_bounds__(128) k_halo_s8_rows_tok(const uint8_t* __restrict__ W, int rows, int K, int N,
+                                                          const float* __restrict__ x, float* __restrict__ out, int out_stride) {
+    const int t = static_cast<int>(blockIdx.x) * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (t >= N) return;
+    const int nsb = K >> 8, g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    constexpr int SBB = sb_bytes(8);
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    const float* xr = x + static_cast<size_t>(t) * K;
+#pragma unroll 4
+    for (int sb = 0; sb < nsb; ++sb) {
+        const float4 xa = *reinterpret_cast<const float4*>(xr + sb * 256 + idx0);
+        const float4 xb = *reinterpret_cast<const float4*>(xr + sb * 256 + idx0 + 4);
+        const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int rr = r < rows ? r : rows - 1;
+            const uint8_t* blk = W + (static_cast<size_t>(rr) * nsb + sb) * SBB;
+            const float Dh = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blk))));
+            const float eff = Dh * div255(blk[2 + g]);
+            const uint32_t ww[2] = {halo_ld32_a2(blk + 6 + idx0), halo_ld32_a2(blk + 6 + idx0 + 4)};
+            float s = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                s = fmaf(static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)), xs[j], s);
+            acc[r] = fmaf(eff, s, acc[r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (r < rows) {
+            float v = acc[r];
+#pragma unroll
+            for (int o = 16; o >= 1; o >>= 1) v += __shfl_xor_sync(kFull, v, o);
+            if (lane == 0) out[static_cast<size_t>(t) * out_stride + r] = v;
+        }
+    }
 }

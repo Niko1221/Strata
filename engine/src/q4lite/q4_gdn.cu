@@ -3,6 +3,8 @@
 // a prefill-form conv + silu + l2 kernel, the gated norm of the chunk path).  Plain CUDA: no tensor cores, no PTX, warp size 32 only in the reductions.
 #include "q4_gdn.hpp"
 #include "q4_gdn_tc.hpp"
+#include "q4_halo.hpp"
+#include "q4_gdn_halo.cuh"
 
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/fused_gdn.hpp"
@@ -130,11 +132,19 @@ void set_keep(GdnScratch& sc, int n, cudaStream_t st) { set_keep_kernel<<<1, 1, 
 
 }  // namespace
 
-size_t gdn_state_bytes(const GdnShape& s) { return (size_t) s.hv * s.S * s.S * sizeof(float); }
+bool gdn_bf16_enabled() {
+    static const bool sub = halo_q4_sub("GDN_BF16", true);
+    return sub && halo_q4_fast();
+}
+
+size_t gdn_state_bytes(const GdnShape& s) {
+    return (size_t) s.hv * s.S * s.S * (gdn_bf16_enabled() ? sizeof(uint16_t) : sizeof(float));
+}
 size_t gdn_hist_bytes(const GdnShape& s) { return (size_t) s.conv_dim() * (s.conv_k - 1) * sizeof(float); }
 
 size_t gdn_scratch_bytes(const GdnShape& s, int max_n) {
-    return al16((size_t) max_n * s.conv_dim() * 4) + 2 * al16((size_t) max_n * s.hv * 4) + al16((size_t) max_n * s.val_dim() * 4) + 16;
+    const size_t stmp = (max_n >= 2 && gdn_bf16_enabled()) ? al16((size_t) s.hv * s.S * s.S * sizeof(float)) : 0;
+    return al16((size_t) max_n * s.conv_dim() * 4) + 2 * al16((size_t) max_n * s.hv * 4) + al16((size_t) max_n * s.val_dim() * 4) + stmp + 16;
 }
 bool gdn_scratch_assign(const GdnShape& s, int max_n, void* base, GdnScratch& o) {
     if (!base) return false;
@@ -144,6 +154,11 @@ bool gdn_scratch_assign(const GdnShape& s, int max_n, void* base, GdnScratch& o)
     o.gate = (float*) p; p += al16((size_t) max_n * s.hv * 4);
     o.beta = (float*) p; p += al16((size_t) max_n * s.hv * 4);
     o.oc = (float*) p;   p += al16((size_t) max_n * s.val_dim() * 4);
+    if (max_n >= 2 && gdn_bf16_enabled()) {
+        o.S_tmp = (float*) p; p += al16((size_t) s.hv * s.S * s.S * sizeof(float));
+    } else {
+        o.S_tmp = nullptr;
+    }
     o.keep = (int32_t*) p;
     return true;
 }
@@ -167,20 +182,67 @@ bool gdn_verify_assign(const GdnShape& s, void* base, GdnVerifyBuf& o) {
 void gdn_ssm_a_from_alog(const float* A_log, float* ssm_a, int hv, cudaStream_t st) { ssm_a_kernel<<<(hv + 127) / 128, 128, 0, st>>>(A_log, ssm_a, hv); }
 
 void gdn_state_reset(const GdnShape& s, const GdnState& st, cudaStream_t stream) {
-    cudaMemsetAsync(st.S, 0, gdn_state_bytes(s), stream);
+    if (st.S_bf16) cudaMemsetAsync(st.S_bf16, 0, (size_t) s.hv * s.S * s.S * sizeof(uint16_t), stream);
+    else if (st.S) cudaMemsetAsync(st.S, 0, (size_t) s.hv * s.S * s.S * sizeof(float), stream);
     cudaMemsetAsync(st.hist, 0, gdn_hist_bytes(s), stream);
+}
+
+bool gdn_run_batch(const GdnShape& s, const GdnWeights& w, const GdnState* const* sts, int B, GdnScratch& sc, const float* qkv, const float* z, const float* a,
+                   const float* b, float* y, cudaStream_t stream, std::string& err) {
+    if (!shape_ok(s, err)) return false;
+    if (B < 1 || B > sc.max_n) return fail(err, "gdn_run_batch: B out of range of the scratch");
+    const int C = s.conv_dim(), qk_heads = 2 * s.hk;
+    const bool bf16 = sts[0]->S_bf16 != nullptr;
+    for (int off = 0; off < B; off += halo_gdn::kMaxBatch) {
+        const int nb = std::min(halo_gdn::kMaxBatch, B - off);
+        halo_gdn::BatchPtrs ptrs{};
+        for (int i = 0; i < nb; ++i) {
+            const GdnState* st = sts[off + i];
+            ptrs.state[i] = bf16 ? static_cast<void*>(st->S_bf16) : static_cast<void*>(st->S);
+            ptrs.hist[i] = st->hist;
+        }
+        const float* qkv_p = qkv + (size_t) off * C;
+        const float* z_p = z + (size_t) off * s.val_dim();
+        const float* a_p = a + (size_t) off * s.hv;
+        const float* b_p = b + (size_t) off * s.hv;
+        float* h_p = sc.h + (size_t) off * C;
+        float* g_p = sc.gate + (size_t) off * s.hv;
+        float* bt_p = sc.beta + (size_t) off * s.hv;
+        float* y_p = y + (size_t) off * s.val_dim();
+        halo_gdn::k_halo_gdn_gates_conv_batch<<<dim3(static_cast<unsigned>(C / S), static_cast<unsigned>(nb)), S, 0, stream>>>(
+            ptrs, qkv_p, w.conv, a_p, b_p, w.dt_bias, w.ssm_a, h_p, g_p, bt_p, C, qk_heads, s.hv, kEps);
+        if (bf16) {
+            halo_gdn::k_halo_gdn_step_norm_batch<true><<<dim3(static_cast<unsigned>(s.hv), static_cast<unsigned>(nb)), dim3(S, halo_gdn::kRG), 0, stream>>>(
+                ptrs, h_p, g_p, bt_p, z_p, w.norm, kEps, y_p, C, s.hk, s.hv);
+        } else {
+            halo_gdn::k_halo_gdn_step_norm_batch<false><<<dim3(static_cast<unsigned>(s.hv), static_cast<unsigned>(nb)), dim3(S, halo_gdn::kRG), 0, stream>>>(
+                ptrs, h_p, g_p, bt_p, z_p, w.norm, kEps, y_p, C, s.hk, s.hv);
+        }
+    }
+    return launch_ok(err, "gdn_run_batch");
 }
 
 bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, const float* qkv, const float* z, const float* a, const float* b,
              int N, float* y, cudaStream_t stream, std::string& err) {
     if (!shape_ok(s, err)) return false;
     if (N < 1 || N > sc.max_n) return fail(err, "gdn_run: N out of range of the scratch");
+    if (st.S_bf16 && N == 1) {
+        const GdnState* stp = &st;
+        return gdn_run_batch(s, w, &stp, 1, sc, qkv, z, a, b, y, stream, err);
+    }
+    float* state_f32 = st.S;
+    const size_t n_state = (size_t) s.hv * s.S * s.S;
+    if (st.S_bf16) {
+        if (!sc.S_tmp) return fail(err, "gdn_run: BF16 state requires S_tmp scratch");
+        halo_gdn::k_halo_gdn_bf16_to_f32<<<static_cast<unsigned>((n_state / 4 + 255) / 256), 256, 0, stream>>>(st.S_bf16, sc.S_tmp, n_state);
+        state_f32 = sc.S_tmp;
+    }
     const int C = s.conv_dim(), qk_heads = 2 * s.hk;
     namespace K = strata::kernels;
     gates(s, w, a, b, sc.gate, sc.beta, N, stream);
     if (N == 1) {   // decode: the fused Flash-Next kernels
         K::fused_gdn_conv_l2(st.hist, qkv, w.conv, sc.h, C, qk_heads, kEps, stream);
-        K::fused_gdn_step_norm(st.S, sc.h, sc.h + (size_t) s.hk * S, sc.h + (size_t) 2 * s.hk * S, sc.gate, sc.beta, z, w.norm, kEps, y, s.hk, s.hv, stream);
+        K::fused_gdn_step_norm(state_f32, sc.h, sc.h + (size_t) s.hk * S, sc.h + (size_t) 2 * s.hk * S, sc.gate, sc.beta, z, w.norm, kEps, y, s.hk, s.hv, stream);
         return launch_ok(err, "gdn_run(decode)");
     }
     conv_l2_kernel<<<dim3(N, C / S), S, 0, stream>>>(st.hist, qkv, w.conv, sc.h, C, qk_heads, kEps);
@@ -207,17 +269,17 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
 #if defined(STRATA_USE_HIP)
         // HIP (gfx11 / gfx12): the WMMA chunk scan with the norm fused (q4_gdn_wmma.cu), default ON (gdn_wmma_scan itself declines on other targets); STRATA_Q4_PF_GDN_TC=0 is the kill switch
         static const bool tc_scan = [] { const char* v = std::getenv("STRATA_Q4_PF_GDN_TC"); return v == nullptr || std::atoi(v) != 0; }();
-        if (tc_scan && gdn_wmma_scan(st.S, sc.h, sc.gate, sc.beta, z, w.norm, kEps, sc.oc, T64, y, stream)) {
+        if (tc_scan && gdn_wmma_scan(state_f32, sc.h, sc.gate, sc.beta, z, w.norm, kEps, sc.oc, T64, y, stream)) {
             if (!launch_ok(err, "gdn_run(wmma chunk)")) return false;
         } else {
-            strata::prefill::gdn_chunk_recurrence(st.S, sc.h, sc.gate, sc.beta, sc.oc, T64, stream);
+            strata::prefill::gdn_chunk_recurrence(state_f32, sc.h, sc.gate, sc.beta, sc.oc, T64, stream);
             out_norm_kernel<<<T64 * s.hv, S, 0, stream>>>(sc.oc, z, w.norm, y, kEps);
             if (!launch_ok(err, "gdn_run(chunk)")) return false;
         }
 #else
         static const bool tc_scan = [] { const char* v = std::getenv("STRATA_Q4_PF_GDN_TC"); return v == nullptr || std::atoi(v) != 0; }();   // default ON (gdn_tc_scan itself declines below sm_80); STRATA_Q4_PF_GDN_TC=0 is the kill switch
-        if (!(tc_scan && gdn_tc_scan(st.S, sc.h, sc.gate, sc.beta, sc.oc, T64, stream)))
-            strata::prefill::gdn_chunk_recurrence(st.S, sc.h, sc.gate, sc.beta, sc.oc, T64, stream);
+        if (!(tc_scan && gdn_tc_scan(state_f32, sc.h, sc.gate, sc.beta, sc.oc, T64, stream)))
+            strata::prefill::gdn_chunk_recurrence(state_f32, sc.h, sc.gate, sc.beta, sc.oc, T64, stream);
         out_norm_kernel<<<T64 * s.hv, S, 0, stream>>>(sc.oc, z, w.norm, y, kEps);
         if (!launch_ok(err, "gdn_run(chunk)")) return false;
 #endif
@@ -225,10 +287,13 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
     for (int t0 = T64; t0 < N; t0 += kGdnVerifyMax) {
         const int n = std::min(kGdnVerifyMax, N - t0);
         set_keep(sc, n, stream);
-        K::gdn_step_norm_multi(st.S, sc.h + (size_t) t0 * C, C, sc.gate + (size_t) t0 * s.hv, sc.beta + (size_t) t0 * s.hv, z + (size_t) t0 * s.val_dim(), w.norm,
+        K::gdn_step_norm_multi(state_f32, sc.h + (size_t) t0 * C, C, sc.gate + (size_t) t0 * s.hv, sc.beta + (size_t) t0 * s.hv, z + (size_t) t0 * s.val_dim(), w.norm,
                                kEps, y + (size_t) t0 * s.val_dim(), s.hk, s.hv, n, nullptr, stream);       // outputs, state untouched
-        K::gdn_step_norm_multi(st.S, sc.h + (size_t) t0 * C, C, sc.gate + (size_t) t0 * s.hv, sc.beta + (size_t) t0 * s.hv, z + (size_t) t0 * s.val_dim(), w.norm,
+        K::gdn_step_norm_multi(state_f32, sc.h + (size_t) t0 * C, C, sc.gate + (size_t) t0 * s.hv, sc.beta + (size_t) t0 * s.hv, z + (size_t) t0 * s.val_dim(), w.norm,
                                kEps, y + (size_t) t0 * s.val_dim(), s.hk, s.hv, n, sc.keep, stream);       // commit: state advances n tokens
+    }
+    if (st.S_bf16) {
+        halo_gdn::k_halo_gdn_f32_to_bf16<<<static_cast<unsigned>((n_state / 4 + 255) / 256), 256, 0, stream>>>(state_f32, st.S_bf16, n_state);
     }
     return launch_ok(err, "gdn_run(tail)");
 }
@@ -239,13 +304,19 @@ bool gdn_verify(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
     if (N < 1 || N > kGdnVerifyMax) return fail(err, "gdn_verify: N out of range");
     const int C = s.conv_dim(), qk_heads = 2 * s.hk;
     namespace K = strata::kernels;
+    float* state_f32 = st.S;
+    if (st.S_bf16) {
+        if (!sc.S_tmp) return fail(err, "gdn_verify: BF16 state requires S_tmp scratch");
+        const size_t n_state = (size_t) s.hv * s.S * s.S;
+        halo_gdn::k_halo_gdn_bf16_to_f32<<<static_cast<unsigned>((n_state / 4 + 255) / 256), 256, 0, stream>>>(st.S_bf16, sc.S_tmp, n_state);
+        state_f32 = sc.S_tmp;
+    }
     gates(s, w, a, b, vb.gate, vb.beta, N, stream);
     cudaMemcpyAsync(vb.qkv, qkv, (size_t) N * C * sizeof(float), cudaMemcpyDeviceToDevice, stream);
     cudaMemcpyAsync(vb.z, z, (size_t) N * s.val_dim() * sizeof(float), cudaMemcpyDeviceToDevice, stream);
     K::gdn_conv_l2_multi(st.hist, qkv, w.conv, vb.h, C, qk_heads, kEps, N, stream);     // history NOT written
-    K::gdn_step_norm_multi(st.S, vb.h, C, vb.gate, vb.beta, z, w.norm, kEps, y, s.hk, s.hv, N, nullptr, stream);   // state NOT written
+    K::gdn_step_norm_multi(state_f32, vb.h, C, vb.gate, vb.beta, z, w.norm, kEps, y, s.hk, s.hv, N, nullptr, stream);   // state NOT written
     vb.n = N;
-    (void) sc;
     return launch_ok(err, "gdn_verify");
 }
 
@@ -256,8 +327,18 @@ bool gdn_commit_dev(const GdnShape& s, const GdnWeights& w, const GdnState& st, 
     if (n < 1 || n > kGdnVerifyMax) return fail(err, "gdn_commit_dev: n out of range");
     namespace K = strata::kernels;
     const int C = s.conv_dim();
+    float* state_f32 = st.S;
+    const size_t n_state = (size_t) s.hv * s.S * s.S;
+    if (st.S_bf16) {
+        if (!sc.S_tmp) return fail(err, "gdn_commit_dev: BF16 state requires S_tmp scratch");
+        halo_gdn::k_halo_gdn_bf16_to_f32<<<static_cast<unsigned>((n_state / 4 + 255) / 256), 256, 0, stream>>>(st.S_bf16, sc.S_tmp, n_state);
+        state_f32 = sc.S_tmp;
+    }
     K::gdn_conv_commit(st.hist, vb.qkv, C, keep_dev, stream);
-    K::gdn_step_norm_multi(st.S, vb.h, C, vb.gate, vb.beta, vb.z, w.norm, kEps, sc.oc, s.hk, s.hv, n, keep_dev, stream);
+    K::gdn_step_norm_multi(state_f32, vb.h, C, vb.gate, vb.beta, vb.z, w.norm, kEps, sc.oc, s.hk, s.hv, n, keep_dev, stream);
+    if (st.S_bf16) {
+        halo_gdn::k_halo_gdn_f32_to_bf16<<<static_cast<unsigned>((n_state / 4 + 255) / 256), 256, 0, stream>>>(state_f32, st.S_bf16, n_state);
+    }
     return launch_ok(err, "gdn_commit_dev");
 }
 
@@ -267,9 +348,19 @@ bool gdn_commit(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
     if (n_keep == 0) { vb.n = 0; return true; }
     namespace K = strata::kernels;
     const int C = s.conv_dim();
+    float* state_f32 = st.S;
+    const size_t n_state = (size_t) s.hv * s.S * s.S;
+    if (st.S_bf16) {
+        if (!sc.S_tmp) return fail(err, "gdn_commit: BF16 state requires S_tmp scratch");
+        halo_gdn::k_halo_gdn_bf16_to_f32<<<static_cast<unsigned>((n_state / 4 + 255) / 256), 256, 0, stream>>>(st.S_bf16, sc.S_tmp, n_state);
+        state_f32 = sc.S_tmp;
+    }
     set_keep(sc, n_keep, stream);
     K::gdn_conv_commit(st.hist, vb.qkv, C, sc.keep, stream);
-    K::gdn_step_norm_multi(st.S, vb.h, C, vb.gate, vb.beta, vb.z, w.norm, kEps, sc.oc, s.hk, s.hv, vb.n, sc.keep, stream);
+    K::gdn_step_norm_multi(state_f32, vb.h, C, vb.gate, vb.beta, vb.z, w.norm, kEps, sc.oc, s.hk, s.hv, vb.n, sc.keep, stream);
+    if (st.S_bf16) {
+        halo_gdn::k_halo_gdn_f32_to_bf16<<<static_cast<unsigned>((n_state / 4 + 255) / 256), 256, 0, stream>>>(state_f32, st.S_bf16, n_state);
+    }
     vb.n = 0;
     return launch_ok(err, "gdn_commit");
 }

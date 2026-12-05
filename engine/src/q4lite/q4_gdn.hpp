@@ -33,8 +33,9 @@ struct GdnShape {
 inline constexpr int kGdnVerifyMax = 16;   // tokens of a verify window (kernels/window_limits.hpp: kWindowMaxT on CUDA)
 
 // bytes of the carried state of one layer
-size_t gdn_state_bytes(const GdnShape& s);   // recurrent S: hv * S * S * 4
+size_t gdn_state_bytes(const GdnShape& s);   // recurrent S: hv * S * S * (2 if BF16 else 4)
 size_t gdn_hist_bytes(const GdnShape& s);    // conv history: conv_dim * (conv_k - 1) * 4
+bool gdn_bf16_enabled();                     // STRATA_HALO_Q4 (fast form only): 30 MiB/slot BF16 recurrent state
 
 struct GdnWeights {                          // device pointers, all fp32
     const float* conv = nullptr;             // [conv_dim][conv_k]   (HF conv1d.weight [conv_dim, 1, k])
@@ -44,9 +45,11 @@ struct GdnWeights {                          // device pointers, all fp32
 };
 
 struct GdnState {
-    float* S = nullptr;                      // gdn_state_bytes
+    float* S = nullptr;                      // FP32 recurrent state (gdn_state_bytes)
+    uint16_t* S_bf16 = nullptr;              // STRATA_HALO_Q4 fast form: BF16 recurrent state (S is null then)
     float* hist = nullptr;                   // gdn_hist_bytes
 };
+inline bool gdn_state_present(const GdnState& st) { return st.S != nullptr || st.S_bf16 != nullptr; }
 
 // scratch of one gdn_run call / one verify window (device); one set can be shared by all layers of a stream for gdn_run
 struct GdnScratch {
@@ -54,6 +57,7 @@ struct GdnScratch {
     float* gate = nullptr;                   // [max_n][hv]
     float* beta = nullptr;                   // [max_n][hv]
     float* oc = nullptr;                     // [max_n][val_dim]   un-normed chunk-scan output
+    float* S_tmp = nullptr;                  // STRATA_HALO_Q4 fast form: 2 MiB FP32 scratch for BF16 prefill/verify interop
     int32_t* keep = nullptr;                 // [4] device ints
     int max_n = 0;
 };
@@ -80,6 +84,10 @@ void gdn_state_reset(const GdnShape& s, const GdnState& st, cudaStream_t stream)
 // N tokens, state advanced.  N <= sc.max_n.  y may not alias the inputs.
 bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, const float* qkv, const float* z, const float* a, const float* b,
              int N, float* y, cudaStream_t stream, std::string& err);
+
+// STRATA_HALO_Q4: single-stream batched 1-token decode across B active slots (supports both FP32 exact and BF16 fast states)
+bool gdn_run_batch(const GdnShape& s, const GdnWeights& w, const GdnState* const* sts, int B, GdnScratch& sc, const float* qkv, const float* z, const float* a,
+                   const float* b, float* y, cudaStream_t stream, std::string& err);
 
 // speculative window (2 <= N <= kGdnVerifyMax; N = 1 allowed): outputs only, the state and the history are NOT written; the inputs are kept in vb.
 bool gdn_verify(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, GdnVerifyBuf& vb, const float* qkv, const float* z, const float* a,

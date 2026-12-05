@@ -1075,6 +1075,15 @@ void grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
                 cudaStream_t s) {
     const int max_tiles = std::min(w.max_tiles, P / kGNT + w.n_exp + 1);
     const dim3 grid((2 * I + 4 * kGRB - 1) / (4 * kGRB), max_tiles);
+#if defined(STRATA_USE_HIP)
+    static const bool bucket_moe = halo_q4_sub("BUCKET_MOE", true);
+    if (bucket_moe && halo_q4_fast()) {
+        if (Q8Blk* q8 = halo_q8_quant(x, static_cast<size_t>(P / top_k), D, s)) {
+            k_halo_bucketed_moe_vdot4<false, false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, kGNT, top_k, 2 * I, D, I, q8, gu, e8p_dev());
+            return;
+        }
+    }
+#endif
     k_grouped<false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev());
 }
 
@@ -1082,6 +1091,15 @@ void grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
                 cudaStream_t s) {
     const int max_tiles = std::min(w.max_tiles, P / kGNT + w.n_exp + 1);
     const dim3 grid((D + 4 * kGRB - 1) / (4 * kGRB), max_tiles);
+#if defined(STRATA_USE_HIP)
+    static const bool bucket_moe = halo_q4_sub("BUCKET_MOE", true);
+    if (bucket_moe && halo_q4_fast()) {
+        if (Q8Blk* q8 = halo_q8_quant(act, static_cast<size_t>(P), I, s)) {
+            k_halo_bucketed_moe_vdot4<true, false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, kGNT, top_k, D, I, I, q8, ye, e8p_dev());
+            return;
+        }
+    }
+#endif
     k_grouped<true><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev());
 }
 
@@ -1448,12 +1466,26 @@ __global__ void k_sum_z(const float* __restrict__ part, int nz, size_t zstride, 
 }  // namespace
 
 bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
-    if (g_pf_i8_dense <= 0 || !W || (K & 255) || N < 1 || rows < 9) return false;   // rows <= 8 (the hyper-connection inject): Ling's path
-    if (code != 4 && code != 5 && code != 6 && code != 8) return false;
+    if (g_pf_i8_dense <= 0 || !W || (K & 255) || N < 1 || rows < 1) return false;
     int dev = 0;
     cudaGetDevice(&dev);
-    if (!tc8_available(dev)) return false;
     const int halo_m = halo_q4_mode(dev);
+    if (rows <= 8) {
+        if (halo_m != 0 && code == 8 && N >= 16) {
+            const unsigned blocks = static_cast<unsigned>((N + 3) / 4);
+            switch (rows) {
+            case 1: k_halo_s8_rows_tok<1><<<blocks, 128, 0, s>>>(W, rows, K, N, x, out, out_stride); break;
+            case 2: k_halo_s8_rows_tok<2><<<blocks, 128, 0, s>>>(W, rows, K, N, x, out, out_stride); break;
+            case 3: k_halo_s8_rows_tok<3><<<blocks, 128, 0, s>>>(W, rows, K, N, x, out, out_stride); break;
+            case 4: k_halo_s8_rows_tok<4><<<blocks, 128, 0, s>>>(W, rows, K, N, x, out, out_stride); break;
+            default: k_halo_s8_rows_tok<8><<<blocks, 128, 0, s>>>(W, rows, K, N, x, out, out_stride); break;
+            }
+            return true;
+        }
+        return false;   // stock: rows <= 8 (the hyper-connection inject): Ling's path
+    }
+    if (code != 4 && code != 5 && code != 6 && code != 8) return false;
+    if (!tc8_available(dev)) return false;
     static const int halo_ns = halo_q4_sub_int("PF_I8_NS", 0);   // fast-mode optional override (1 = 1-slice, 2 = 2-slice)
     const int i8 = (halo_m == 2 && (halo_ns == 1 || halo_ns == 2)) ? halo_ns : tc8_ns(g_pf_i8_dense);
     DenseWsH* ws;
@@ -1569,6 +1601,7 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     return true;
 }
 void dense_release() {
+    halo_q8_release();
     std::lock_guard<std::mutex> lk(g_dw_mu);
     for (auto& kv : dense_map()) {
         grouped_free(kv.second.g);

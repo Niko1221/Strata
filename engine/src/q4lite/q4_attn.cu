@@ -21,6 +21,8 @@
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/rope_scaling.hpp"
 
+#include <cuda_fp16.h>
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -114,6 +116,24 @@ __global__ void kv_append_batch_kernel(uint16_t* __restrict__ kp, uint16_t* __re
     const int h = r / hd, d = r % hd;
     const size_t cell = (size_t) pos0 + t;
     const size_t row = ((cell / 4) * nkv + h) * 4 + (cell % 4);
+    kp[row * hd + d] = K::f16_from_f32(k[i]);
+    vp[row * hd + d] = K::f16_from_f32(v[i]);
+}
+
+// STRATA_HALO_Q4: paged fp16 KV append reading physical page index from page_table[cell / 4]
+__global__ void kv_append_batch_paged_kernel(uint16_t* __restrict__ kp, uint16_t* __restrict__ vp,
+                                             const int32_t* __restrict__ page_table, const float* __restrict__ k,
+                                             const float* __restrict__ v, int N, int pos0, int nkv, int hd) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = (size_t) N * nkv * hd;
+    if (i >= total) return;
+    const size_t t = i / ((size_t) nkv * hd);
+    const int r = (int) (i % ((size_t) nkv * hd));
+    const int h = r / hd, d = r % hd;
+    const size_t cell = (size_t) pos0 + t;
+    const int32_t page = page_table[cell / 4];
+    if (page < 0) return;
+    const size_t row = ((size_t) page * nkv + h) * 4 + (cell % 4);
     kp[row * hd + d] = K::f16_from_f32(k[i]);
     vp[row * hd + d] = K::f16_from_f32(v[i]);
 }
@@ -346,6 +366,43 @@ bool attn_state_assign_ext(const AttnShape& s, int max_ctx, void* base, uint8_t*
     return cudaMemcpy(o.page_table, tab.data(), pg * 4, cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
+size_t attn_state_bytes_paged_meta(const AttnShape& s, int max_ctx) {
+    const size_t pages = (size_t) max_ctx / 4;
+    return al16((size_t) kTail * s.ixd * 4) + al16((size_t) s.ixd * 4) + al16((pages + 1) * s.ixd * 4) + 16 + halo_ix_extra_bytes(pages);
+}
+
+bool attn_state_assign_paged(const AttnShape& s, int max_ctx, void* meta_base, uint8_t* const* pools, int n_pools,
+                             int32_t* ext_page_table, AttnState& o) {
+    KvPoolSpec sp[4];
+    if (!meta_base || !pools || !ext_page_table || max_ctx % 4 != 0 || max_ctx < 8 || n_pools != attn_kv_pool_specs(s, max_ctx, sp)) return false;
+    const size_t pg = (size_t) max_ctx / 4;
+    uint8_t* p = (uint8_t*) meta_base;
+    o = AttnState{};
+    o.max_ctx = max_ctx;
+    o.kv_fmt = g_kv_fmt;
+    o.paged = true;
+    if (g_kv_fmt == kKvFp16) {
+        o.k_pool = (uint16_t*) pools[0]; o.v_pool = (uint16_t*) pools[1];
+    } else if (g_kv_fmt == kKvInt8 || g_kv_fmt == kKvFp8) {
+        o.k_q = (int8_t*) pools[0]; o.v_q = (int8_t*) pools[1]; o.k_scale = (uint16_t*) pools[2]; o.v_scale = (uint16_t*) pools[3];
+    } else if (g_kv_fmt == kKvQ4) {
+        o.k_q4 = pools[0]; o.v_q4 = pools[1];
+    } else {
+        o.k_q = (int8_t*) pools[0]; o.k_scale = (uint16_t*) pools[1]; o.v_q4 = pools[2];
+    }
+    o.page_table = ext_page_table;
+    o.ix_tail = (float*) p;   p += al16((size_t) kTail * s.ixd * 4);
+    o.ix_dead = (float*) p;   p += al16((size_t) s.ixd * 4);
+    o.ix_pooled = (float*) p; p += al16((pg + 1) * s.ixd * 4);
+    o.ix_block_pos = (int32_t*) p; p += 16;
+    if (halo_two_pass_on()) {
+        const size_t n_sb = (pg + halo_qsa::kSbBlocks) / halo_qsa::kSbBlocks + 1;
+        o.ix_i8 = p; p += al16((pg + 1) * sizeof(halo_qsa::HaloIxBlockI8));
+        o.ix_env = p; p += al16(n_sb * sizeof(halo_qsa::HaloIxSuperEnvI8));
+    }
+    return true;
+}
+
 void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stream) {
     const size_t pages = (size_t) st.max_ctx / 4;
     cudaMemsetAsync(st.ix_tail, 0, (size_t) kTail * s.ixd * 4, stream);
@@ -463,7 +520,11 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
         norm_rope_rows(sc.qi, s.ixd, w.ixq_g, sc.qi, N * s.ixh, s.ixd, s.n_rot, kEps, K::rope_scaling(), sc.pos, stream);
         // 2. KV append
         if (st.kv_fmt == kKvFp16) {
-            kv_append_batch_kernel<<<(unsigned) (((size_t) N * s.kv_width() + 255) / 256), 256, 0, stream>>>(st.k_pool, st.v_pool, sc.k, v_proj, N, pos0, s.nkv, s.hd);
+            const unsigned grid = (unsigned) (((size_t) N * s.kv_width() + 255) / 256);
+            if (st.paged)
+                kv_append_batch_paged_kernel<<<grid, 256, 0, stream>>>(st.k_pool, st.v_pool, st.page_table, sc.k, v_proj, N, pos0, s.nkv, s.hd);
+            else
+                kv_append_batch_kernel<<<grid, 256, 0, stream>>>(st.k_pool, st.v_pool, sc.k, v_proj, N, pos0, s.nkv, s.hd);
         } else {
             upload_steps(s, sc, N, pos0, stream);
             kv_append_fmt(s, st, sc, sc.k, v_proj, N, sc.steps, stream);
@@ -616,6 +677,22 @@ __global__ void kv_append_win_kernel(uint16_t* __restrict__ kp, uint16_t* __rest
     kp[row * hd + dd] = K::f16_from_f32(k[i]);
     vp[row * hd + dd] = K::f16_from_f32(v[i]);
 }
+__global__ void kv_append_win_paged_kernel(uint16_t* __restrict__ kp, uint16_t* __restrict__ vp, const int32_t* __restrict__ page_table,
+                                           const float* __restrict__ k, const float* __restrict__ v, int n, int nkv, int hd,
+                                           const int32_t* __restrict__ steps) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = (size_t) n * nkv * hd;
+    if (i >= total) return;
+    const size_t t = i / ((size_t) nkv * hd);
+    const int r = (int) (i % ((size_t) nkv * hd));
+    const int h = r / hd, dd = r % hd;
+    const size_t cell = (size_t) steps[t * K::kStepCount + K::kStepPos];
+    const int32_t page = page_table[cell / 4];
+    if (page < 0) return;
+    const size_t row = ((size_t) page * nkv + h) * 4 + (cell % 4);
+    kp[row * hd + dd] = K::f16_from_f32(k[i]);
+    vp[row * hd + dd] = K::f16_from_f32(v[i]);
+}
 // positions of the commit's re-append: the first *keep tokens keep their position, the others become -1 (the append skips out-of-range positions)
 __global__ void commit_pos_kernel(int32_t* posc, const int32_t* steps, const int32_t* keep, int n) {
     const int t = threadIdx.x;
@@ -670,8 +747,13 @@ bool attn_window_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
         K::native_qsa_rms_norm_rope(k_proj, s.hd, w.k_g, sc.k, n * s.nkv, s.hd, s.n_rot, kEps, K::rope_scaling(), d.pos_k, stream);
         split_idx_kernel<<<(unsigned) (((size_t) n * (qw + s.ixd) + 255) / 256), 256, 0, stream>>>(idx_qk, sc.qi, sc.raw, n, qw, s.ixd);
         K::native_qsa_rms_norm_rope(sc.qi, s.ixd, w.ixq_g, sc.qi, n * s.ixh, s.ixd, s.n_rot, kEps, K::rope_scaling(), d.pos_i, stream);
-        if (st.kv_fmt == kKvFp16) kv_append_win_kernel<<<(unsigned) (((size_t) n * s.kv_width() + 255) / 256), 256, 0, stream>>>(st.k_pool, st.v_pool, sc.k, v_proj, n, s.nkv, s.hd, d.steps);
-        else kv_append_fmt(s, st, sc, sc.k, v_proj, n, d.steps, stream);   // --kv int8 | fp8 | k8v4 | q4_0: the window's cells go through the format's own append (device step records)
+        if (st.kv_fmt == kKvFp16) {
+            const unsigned grid = (unsigned) (((size_t) n * s.kv_width() + 255) / 256);
+            if (st.paged)
+                kv_append_win_paged_kernel<<<grid, 256, 0, stream>>>(st.k_pool, st.v_pool, st.page_table, sc.k, v_proj, n, s.nkv, s.hd, d.steps);
+            else
+                kv_append_win_kernel<<<grid, 256, 0, stream>>>(st.k_pool, st.v_pool, sc.k, v_proj, n, s.nkv, s.hd, d.steps);
+        } else kv_append_fmt(s, st, sc, sc.k, v_proj, n, d.steps, stream);   // --kv int8 | fp8 | k8v4 | q4_0: the window's cells go through the format's own append (device step records)
         if (st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) n * s.nh, stream);   // <Hq, Hk> = <q, k>
         cudaMemcpyAsync(vb.tail_save, st.ix_tail, (size_t) kTail * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
         cudaMemcpyAsync(vb.raw, sc.raw, (size_t) n * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
@@ -722,6 +804,356 @@ bool attn_rollback(const AttnShape& s, const AttnWeights& w, const AttnState& st
     }
     vb.n = 0;
     return launch_ok(err, "attn_rollback");
+}
+
+// ---- STRATA_HALO_Q4: Single-Stream Batched QSA Decode across B independent slots ----
+namespace {
+
+constexpr int kHaloBatchChunk = 16;
+
+struct HaloBatchPosChunk {
+    int32_t pos[64];
+};
+
+__global__ void __launch_bounds__(256) k_halo_batch_pos_steps(HaloBatchPosChunk bp, int n, int r0, int budget, int ixb,
+                                                              int nh, int32_t* __restrict__ steps, int32_t* __restrict__ pos_q) {
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid < n) {
+        const int p = bp.pos[tid];
+        const int n_kv = p + 1;
+        int32_t* r = steps + (size_t) (r0 + tid) * K::kStepCount;
+        r[K::kStepPos] = p;
+        r[K::kStepNKv] = n_kv;
+        r[K::kStepNBid] = n_kv / ixb;
+        r[K::kStepWidth] = min(n_kv, budget + n_kv % ixb);
+    }
+    const int total = n * nh;
+    for (int i = tid; i < total; i += blockDim.x * gridDim.x) {
+        pos_q[(size_t) r0 * nh + i] = bp.pos[i / nh];
+    }
+}
+
+__global__ void __launch_bounds__(256) k_halo_batch_pos_expand(const int32_t* __restrict__ steps, int B, int per,
+                                                               int32_t* __restrict__ out_pos) {
+    const int total = B * per;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += blockDim.x * gridDim.x) {
+        out_pos[i] = steps[(size_t) (i / per) * K::kStepCount + K::kStepPos];
+    }
+}
+
+struct HaloKvFp16Slots {
+    uint16_t* kp[kHaloBatchChunk];
+    uint16_t* vp[kHaloBatchChunk];
+    const int32_t* pt[kHaloBatchChunk];
+    int32_t pos[kHaloBatchChunk];
+};
+
+__global__ void __launch_bounds__(256) k_halo_kv_append_fp16_slots(HaloKvFp16Slots a, const float* __restrict__ k,
+                                                                   const float* __restrict__ v, int nkv, int hd) {
+    const int r = blockIdx.y;
+    const int h = blockIdx.x;
+    const int d = threadIdx.x;
+    if (d >= hd) return;
+    const int cell = a.pos[r];
+    const int32_t page = a.pt[r][cell >> 2];
+    if (page < 0) return;
+    const size_t row = ((size_t) page * nkv + h) * 4 + (cell & 3);
+    const size_t src = ((size_t) r * nkv + h) * hd + d;
+    a.kp[r][row * hd + d] = K::f16_from_f32(k[src]);
+    a.vp[r][row * hd + d] = K::f16_from_f32(v[src]);
+}
+
+struct HaloKvI8Slots {
+    int8_t* kq[kHaloBatchChunk];
+    int8_t* vq[kHaloBatchChunk];
+    uint16_t* ks[kHaloBatchChunk];
+    uint16_t* vs[kHaloBatchChunk];
+    const int32_t* pt[kHaloBatchChunk];
+    int32_t pos[kHaloBatchChunk];
+};
+
+// Exact same arithmetic as strata::kernels::kv_append_q8_kernel (non-FP8 int8) for up to 16 slots in 1 launch.
+__global__ void __launch_bounds__(64) k_halo_kv_append_i8_slots(HaloKvI8Slots a, const float* __restrict__ kcur,
+                                                                const float* __restrict__ vcur, int nkv, int hd) {
+    const int r = blockIdx.z >> 1;
+    const bool is_v = (blockIdx.z & 1) == 1;
+    const int h = blockIdx.x;
+    const int g = blockIdx.y;
+    const int t = threadIdx.x;   // 0..63
+    const int groups = hd >> 6;
+    const size_t src = ((size_t) r * nkv + h) * hd + g * 64 + t;
+    const float x = (is_v ? vcur : kcur)[src];
+    float am = fabsf(x);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    __shared__ float wmax[2];
+    if ((t & 31) == 0) wmax[t >> 5] = am;
+    __syncthreads();
+    const float amax = fmaxf(wmax[0], wmax[1]);
+    const uint16_t sbits = K::f16_from_f32(amax / 127.0f);
+    const float sf = K::f32_from_f16(sbits);
+    int q = 0;
+    if (sf > 0.0f) {
+        q = __float2int_rn(x / sf);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    }
+    const int cell = a.pos[r];
+    const int32_t page = a.pt[r][cell >> 2];
+    if (page >= 0) {
+        const size_t row = ((size_t) page * nkv + h) * 4 + (cell & 3);
+        (is_v ? a.vq[r] : a.kq[r])[row * hd + g * 64 + t] = (int8_t) q;
+        if (t == 0) (is_v ? a.vs[r] : a.ks[r])[row * groups + g] = sbits;
+    }
+}
+
+struct HaloIxAppendSlots {
+    float* tail[kHaloBatchChunk];
+    float* dead[kHaloBatchChunk];
+    float* pooled[kHaloBatchChunk];
+    int32_t* block_pos[kHaloBatchChunk];
+    halo_qsa::HaloIxBlockI8* ix_i8[kHaloBatchChunk];
+    halo_qsa::HaloIxSuperEnvI8* ix_env[kHaloBatchChunk];
+    int32_t pos[kHaloBatchChunk];
+};
+
+// Bit-identical batched form of native_qsa_indexer_append (with g_cos/g_sin table) + inline two-pass INT8 sync.
+__global__ void __launch_bounds__(256) k_halo_batch_ix_append(HaloIxAppendSlots a, const float* __restrict__ raw,
+                                                              const float* __restrict__ gamma, const float* __restrict__ cos_tab,
+                                                              const float* __restrict__ sin_tab, int max_cells) {
+    constexpr int D = 128, R = 4, ROT = 64;
+    __shared__ float values[D];
+    __shared__ float partials[8];
+    const int r = blockIdx.x;
+    const int d = threadIdx.x;
+    const int pos = a.pos[r];
+    if (pos < 0 || pos >= max_cells) return;
+    const float* raw_step = raw + (size_t) r * D;
+    float* tail = a.tail[r];
+    float* dead = a.dead[r];
+    float* pooled = a.pooled[r];
+    const int slot = pos & 3;
+    float incoming = 0.0f;
+    if (d < D) {
+        incoming = __half2float(__float2half_rn(raw_step[d]));
+        if (slot < R - 1) tail[slot * D + d] = incoming;
+    }
+    if (pos == 0 || slot == R - 1) {
+        float mean = 0.0f;
+        if (d < D) {
+            float sum = (pos == 0) ? incoming : tail[d];
+#pragma unroll
+            for (int j = 1; j < R; ++j)
+                sum = __fadd_rn(sum, (pos == 0 || j == R - 1) ? incoming : tail[j * D + d]);
+            mean = __fmaf_rn(0.25f, sum, 0.0f);
+        }
+        float sq = (d < D) ? mean * mean : 0.0f;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+        const int lane = d & 31;
+        if (lane == 0) partials[d >> 5] = sq;
+        __syncthreads();
+        sq = (lane < 8) ? partials[lane] : 0.0f;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+        const float scale = rsqrtf(sq / (float) D + kEps);
+        if (d < D) values[d] = scale * mean * gamma[d];
+        __syncthreads();
+        const int b = pos >> 2;
+        const int rope_pos = (pos == 0) ? 0 : (R * b);
+        float y = 0.0f;
+        if (d < D) {
+            y = values[d];
+            if (d < ROT) {
+                const int pair = d & 31;
+                const float c = cos_tab[(size_t) rope_pos * (ROT / 2) + pair];
+                const float s = sin_tab[(size_t) rope_pos * (ROT / 2) + pair];
+                const float av = values[pair], zv = values[pair + ROT / 2];
+                y = (d < ROT / 2) ? (av * c - zv * s) : (av * s + zv * c);
+            }
+            pooled[(size_t) b * D + d] = y;
+            if (pos == 0) dead[d] = y;
+            else pooled[(size_t) (b + 1) * D + d] = dead[d];
+            if (d == 0 && pos != 0) *a.block_pos[r] = rope_pos;
+        }
+        // Keep fast-mode Two-Pass INT8 indexer blocks & envelopes synchronized
+        if (pos != 0 && a.ix_i8[r] && a.ix_env[r]) {
+            __syncthreads();
+            if (d < D) {
+                float am = fabsf(y);
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                if (lane == 0) partials[d >> 5] = am;
+            }
+            __syncthreads();
+            if (d < D) {
+                const float am = fmaxf(fmaxf(partials[0], partials[1]), fmaxf(partials[2], partials[3]));
+                const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+                int q = (int) rintf(y * inv);
+                q = q < -127 ? -127 : (q > 127 ? 127 : q);
+                a.ix_i8[r][b].k[d] = (int8_t) q;
+                if (d == 0) a.ix_i8[r][b].scale = am / 127.0f;
+            }
+            const int n_valid = b + 1;
+            const int sb = b >> 4;
+            const int b_lo = sb * halo_qsa::kSbBlocks;
+            const int b_hi = min(b_lo + halo_qsa::kSbBlocks, n_valid);
+            float lo = 1e30f, hi = -1e30f;
+            if (d < D) {
+                for (int bi = b_lo; bi < b_hi; ++bi) {
+                    const float v = pooled[(size_t) bi * D + d];
+                    lo = fminf(lo, v);
+                    hi = fmaxf(hi, v);
+                }
+                float am = fmaxf(fabsf(lo), fabsf(hi));
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                if (lane == 0) partials[d >> 5] = am;
+            }
+            __syncthreads();
+            if (d < D) {
+                const float am = fmaxf(fmaxf(partials[0], partials[1]), fmaxf(partials[2], partials[3]));
+                const float sc_e = am > 0.0f ? am / 127.0f : 0.0f;
+                const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+                int qhi = am > 0.0f ? (int) ceilf(hi * inv) : 0;
+                int qlo = am > 0.0f ? (int) floorf(lo * inv) : 0;
+                qhi = qhi < -127 ? -127 : (qhi > 127 ? 127 : qhi);
+                qlo = qlo < -127 ? -127 : (qlo > 127 ? 127 : qlo);
+                a.ix_env[r][sb].k_max[d] = (int8_t) qhi;
+                a.ix_env[r][sb].k_min[d] = (int8_t) qlo;
+                if (d == 0) a.ix_env[r][sb].scale = sc_e;
+            }
+        }
+    }
+}
+
+}  // namespace
+
+bool attn_decode_batch_slots(const AttnShape& s, const AttnWeights& w, const AttnState* const* sts, AttnScratch& sc,
+                             const float* q_proj, const float* k_proj, const float* v_proj, const float* idx_qk,
+                             int B, const int* pos_of, float* out, cudaStream_t stream, std::string& err) {
+    if (!shape_ok(s, err)) return false;
+    if (B < 1 || B > sc.max_n || B > sc.sel_batch) { err = "attn_decode_batch_slots: B out of range"; return false; }
+    const K::QsaShapes q = qshapes(s);
+    const int qw = s.ixh * s.ixd;
+    const int kv_fmt = sts[0]->kv_fmt;
+    int max_active = 1;
+    for (int r = 0; r < B; ++r) {
+        if (pos_of[r] < 0 || pos_of[r] >= sts[r]->max_ctx) { err = "attn_decode_batch_slots: position out of range"; return false; }
+        const int act = (pos_of[r] + 1) / s.ixb + 1;
+        if (act > max_active) max_active = act;
+    }
+    try {
+        // 1. Build steps [B][4] and pos_q [B*nh] on GPU without host sync
+        for (int r0 = 0; r0 < B; r0 += 64) {
+            const int nb = std::min(64, B - r0);
+            HaloBatchPosChunk bp{};
+            for (int i = 0; i < nb; ++i) bp.pos[i] = pos_of[r0 + i];
+            k_halo_batch_pos_steps<<<1, 256, 0, stream>>>(bp, nb, r0, s.ix_budget, s.ixb, s.nh, sc.steps, sc.pos);
+        }
+        // 2. Q / K / index_qk norm + RoPE (1 launch each across all B slots)
+        norm_rope_rows(q_proj, 2 * s.hd, w.q_g, sc.q, B * s.nh, s.hd, s.n_rot, kEps, K::rope_scaling(), sc.pos, stream);
+        k_halo_batch_pos_expand<<<(B * s.nkv + 255) / 256, 256, 0, stream>>>(sc.steps, B, s.nkv, sc.pos);
+        norm_rope_rows(k_proj, s.hd, w.k_g, sc.k, B * s.nkv, s.hd, s.n_rot, kEps, K::rope_scaling(), sc.pos, stream);
+        split_idx_kernel<<<(unsigned) (((size_t) B * (qw + s.ixd) + 255) / 256), 256, 0, stream>>>(idx_qk, sc.qi, sc.raw, B, qw, s.ixd);
+        k_halo_batch_pos_expand<<<(B * s.ixh + 255) / 256, 256, 0, stream>>>(sc.steps, B, s.ixh, sc.pos);
+        norm_rope_rows(sc.qi, s.ixd, w.ixq_g, sc.qi, B * s.ixh, s.ixd, s.n_rot, kEps, K::rope_scaling(), sc.pos, stream);
+
+        // 3. Batched KV append across B slots
+        if (kv_fmt == kKvFp16) {
+            for (int r0 = 0; r0 < B; r0 += kHaloBatchChunk) {
+                const int nb = std::min(kHaloBatchChunk, B - r0);
+                HaloKvFp16Slots a{};
+                for (int i = 0; i < nb; ++i) {
+                    a.kp[i] = sts[r0 + i]->k_pool;
+                    a.vp[i] = sts[r0 + i]->v_pool;
+                    a.pt[i] = sts[r0 + i]->page_table;
+                    a.pos[i] = pos_of[r0 + i];
+                }
+                k_halo_kv_append_fp16_slots<<<dim3((unsigned) s.nkv, (unsigned) nb), (unsigned) s.hd, 0, stream>>>(
+                    a, sc.k + (size_t) r0 * s.kv_width(), v_proj + (size_t) r0 * s.kv_width(), s.nkv, s.hd);
+            }
+        } else if (kv_fmt == kKvInt8) {
+            for (int r0 = 0; r0 < B; r0 += kHaloBatchChunk) {
+                const int nb = std::min(kHaloBatchChunk, B - r0);
+                HaloKvI8Slots a{};
+                for (int i = 0; i < nb; ++i) {
+                    a.kq[i] = sts[r0 + i]->k_q;
+                    a.vq[i] = sts[r0 + i]->v_q;
+                    a.ks[i] = sts[r0 + i]->k_scale;
+                    a.vs[i] = sts[r0 + i]->v_scale;
+                    a.pt[i] = sts[r0 + i]->page_table;
+                    a.pos[i] = pos_of[r0 + i];
+                }
+                k_halo_kv_append_i8_slots<<<dim3((unsigned) s.nkv, (unsigned) (s.hd / 64), (unsigned) (2 * nb)), 64, 0, stream>>>(
+                    a, sc.k + (size_t) r0 * s.kv_width(), v_proj + (size_t) r0 * s.kv_width(), s.nkv, s.hd);
+            }
+        } else {
+            // fp8 / q4_0 / k8v4: reuse existing format-specific append per slot (still single-stream, 0 OS threads)
+            for (int r = 0; r < B; ++r) {
+                kv_append_fmt(s, *sts[r], sc, sc.k + (size_t) r * s.kv_width(), v_proj + (size_t) r * s.kv_width(),
+                              1, sc.steps + (size_t) r * K::kStepCount, stream);
+            }
+        }
+
+        // 4. Batched indexer append across B slots (1..4 launches instead of B)
+        if (g_cos && g_sin) {
+            for (int r0 = 0; r0 < B; r0 += kHaloBatchChunk) {
+                const int nb = std::min(kHaloBatchChunk, B - r0);
+                HaloIxAppendSlots a{};
+                for (int i = 0; i < nb; ++i) {
+                    a.tail[i] = sts[r0 + i]->ix_tail;
+                    a.dead[i] = sts[r0 + i]->ix_dead;
+                    a.pooled[i] = sts[r0 + i]->ix_pooled;
+                    a.block_pos[i] = sts[r0 + i]->ix_block_pos;
+                    a.ix_i8[i] = static_cast<halo_qsa::HaloIxBlockI8*>(sts[r0 + i]->ix_i8);
+                    a.ix_env[i] = static_cast<halo_qsa::HaloIxSuperEnvI8*>(sts[r0 + i]->ix_env);
+                    a.pos[i] = pos_of[r0 + i];
+                }
+                k_halo_batch_ix_append<<<(unsigned) nb, 256, 0, stream>>>(
+                    a, sc.raw + (size_t) r0 * s.ixd, w.ixk_g, g_cos, g_sin, sts[0]->max_ctx);
+            }
+        } else {
+            for (int r = 0; r < B; ++r) {
+                const K::QsaIndexerBuffers ib{sts[r]->ix_tail, sts[r]->ix_dead, sts[r]->ix_pooled, sts[r]->ix_block_pos};
+                K::native_qsa_indexer_append(sc.raw + (size_t) r * s.ixd, sc.steps + (size_t) r * K::kStepCount + K::kStepPos,
+                                             0, w.ixk_g, kEps, ib, q, sts[r]->max_ctx, K::rope_scaling(), stream);
+            }
+        }
+
+        // 5. Batched QSA block scores (chunks of 8 slots per launch) + single-launch top-k across all B slots
+        for (int r0 = 0; r0 < B; r0 += 8) {
+            const int nb = std::min(8, B - r0);
+            K::QsaScoreRows sr{};
+            sr.n = nb;
+            for (int i = 0; i < nb; ++i) {
+                sr.pooled[i] = sts[r0 + i]->ix_pooled;
+                sr.dead[i] = sts[r0 + i]->ix_dead;
+            }
+            K::qsa_block_scores_rows(sr, sc.qi + (size_t) r0 * qw, sc.steps + (size_t) r0 * K::kStepCount,
+                                     nb, sc.max_blocks, q, sc.sel_scores + (size_t) r0 * sc.max_blocks, stream);
+        }
+        K::qsa_block_topk(sc.sel_scores, sc.steps, B, sc.max_blocks, sc.cap, q, sc.sel_ids, stream, max_active);
+
+        // 6. Batched QSA decode attention (chunks of 8 slots per launch; sc.attn_batch >= 32 >= 8)
+        if (kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) B * s.nh, stream);
+        for (int r0 = 0; r0 < B; r0 += K::kAttnRowsMax) {
+            const int nb = std::min(K::kAttnRowsMax, B - r0);
+            K::QsaAttnPoolsRows rows{};
+            rows.n = nb;
+            for (int i = 0; i < nb; ++i) rows.p[i] = pools_of(*sts[r0 + i]);
+            K::qsa_decode_attn_batch_rows(sc.q + (size_t) r0 * s.q_width(), rows, sc.sel_ids + (size_t) r0 * sc.cap,
+                                          sc.steps + (size_t) r0 * K::kStepCount, sc.cap, q, sc.attn_scratch,
+                                          sc.attn + (size_t) r0 * s.q_width(), nb, stream);
+        }
+        if (kv_fmt == kKvK8V4 || kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.attn, (int64_t) B * s.nh, stream);
+
+        // 7. Sigmoid output gate across all B slots in 1 launch
+        K::native_qsa_gate_apply(sc.attn, q_proj, out, B * s.nh, s.hd, stream);
+    } catch (const std::exception& e) {
+        err = std::string("attn_decode_batch_slots: ") + e.what();
+        return false;
+    }
+    return launch_ok(err, "attn_decode_batch_slots");
 }
 
 }  // namespace strata::q4lite
