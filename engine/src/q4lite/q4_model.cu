@@ -278,19 +278,25 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
         add(L.moe.sh_down);
         add(L.ple.key); add(L.ple.value);
     }
+    // One allocation for every copy. cudaMalloc rounds each call up to the driver's block size, so a call per matrix (365 of them on
+    // Qwen4-35B-A3B) took 1908 MiB of the card for 1470 MiB of copies (RTX 5090, driver 580.196): the card was left with less than
+    // keep_free, and the MTP drafter, allocated after this, ran out of memory.
+    auto al = [](uint64_t x) { return (x + 255) & ~uint64_t(255); };
     uint64_t need = 0;
-    for (DevMat* m : mats) need += static_cast<uint64_t>(m->rows) * m->cols + static_cast<uint64_t>(m->rows) * (m->cols / 64) * 4;
+    for (DevMat* m : mats) need += al(static_cast<uint64_t>(m->rows) * m->cols) + al(static_cast<uint64_t>(m->rows) * (m->cols / 64) * 4);
     size_t freeb = 0, totalb = 0;
     freeb = static_cast<size_t>(q4_free_device_bytes(device_, nullptr)); (void)totalb;
-    if (need + keep_free > freeb) return true;   // not enough room: the plain S8_K GEMV stays
+    if (mats.empty() || need + keep_free > freeb) return true;   // not enough room: the plain S8_K GEMV stays
+    void* buf = nullptr;
+    cudaError_t e = cudaMalloc(&buf, need);
+    if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (packed S8_K)"); return false; }
+    packed_bufs_.push_back(buf);
+    uint8_t* cur = static_cast<uint8_t*>(buf);
     for (DevMat* m : mats) {
         const size_t qb = static_cast<size_t>(m->rows) * m->cols, eb = static_cast<size_t>(m->rows) * (m->cols / 64) * 4;
-        void* buf = nullptr;
-        cudaError_t e = cudaMalloc(&buf, qb + eb);
-        if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (packed S8_K)"); return false; }
-        packed_bufs_.push_back(buf);
-        int8_t* q = static_cast<int8_t*>(buf);
-        float* ep = reinterpret_cast<float*>(static_cast<uint8_t*>(buf) + qb);
+        int8_t* q = reinterpret_cast<int8_t*>(cur);
+        float* ep = reinterpret_cast<float*>(cur + al(qb));
+        cur += al(qb) + al(eb);
         ling32::gpu::repack_s8(m->p, m->rows, m->cols, q, ep, 0);
         m->qp = q;
         m->ep = ep;
