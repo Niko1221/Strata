@@ -1638,9 +1638,9 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
 
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
 // ---- qwen4-opt (alesha-pro/Strata 0d42d69f1a): the 256 x 8 router fused with the all-resident expert plan.  q4_lite only; CUDA only (the match-any kernels need sm_70+).
-__device__ __forceinline__ int32_t topk_256x8_warp(const float* __restrict__ logits,
-                                                    int32_t* __restrict__ ids,
-                                                    float* __restrict__ weights) {
+__device__ __forceinline__ int32_t topk_256x8_warp(const float* STRATA_PDL_RESTRICT logits,
+                                                    int32_t* STRATA_PDL_RESTRICT ids,
+                                                    float* STRATA_PDL_RESTRICT weights) {
     const int lane = threadIdx.x;
     float values[8];
 #pragma unroll
@@ -1687,10 +1687,17 @@ __device__ __forceinline__ int32_t topk_256x8_warp(const float* __restrict__ log
 }
 
 __global__ void __launch_bounds__(32) route_and_plan_256x8_t1_kernel(
-    const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
-    const int32_t* __restrict__ res, const uint8_t* cache_base,
+    const float* logits_, int32_t* ids_, float* weights_,
+    const int32_t* res_, const uint8_t* cache_base,
     const unsigned long long* slot_off, long long blob,
-    int32_t* __restrict__ pl, long long capx, volatile uint32_t* plan_err) {
+    int32_t* pl_, long long capx, volatile uint32_t* plan_err) {
+    pdl_trigger();
+    pdl_wait();
+    const float* STRATA_PDL_RESTRICT logits = logits_;
+    int32_t* STRATA_PDL_RESTRICT ids = ids_;
+    float* STRATA_PDL_RESTRICT weights = weights_;
+    const int32_t* STRATA_PDL_RESTRICT res = res_;
+    int32_t* STRATA_PDL_RESTRICT pl = pl_;
     const int lane = threadIdx.x;
     const int32_t eid = topk_256x8_warp(logits, ids, weights);
     const int32_t slot = (lane < 8 && eid >= 0 && eid < 256) ? res[eid] : -1;
@@ -1725,10 +1732,17 @@ __global__ void __launch_bounds__(32) route_and_plan_256x8_t1_kernel(
 
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700   // __match_any_sync
 __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
-    const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights, int n_tok,
-    const int32_t* __restrict__ res, const uint8_t* cache_base,
+    const float* logits_, int32_t* ids_, float* weights_, int n_tok,
+    const int32_t* res_, const uint8_t* cache_base,
     const unsigned long long* slot_off, long long blob,
-    int32_t* __restrict__ pl, long long capx, volatile uint32_t* plan_err) {
+    int32_t* pl_, long long capx, volatile uint32_t* plan_err) {
+    pdl_trigger();
+    pdl_wait();
+    const float* STRATA_PDL_RESTRICT logits = logits_;
+    int32_t* STRATA_PDL_RESTRICT ids = ids_;
+    float* STRATA_PDL_RESTRICT weights = weights_;
+    const int32_t* STRATA_PDL_RESTRICT res = res_;
+    int32_t* STRATA_PDL_RESTRICT pl = pl_;
     __shared__ int32_t s_ids[32];
     const int lane = threadIdx.x;
     const int tk = threadIdx.y;
@@ -1793,16 +1807,23 @@ __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
 
 #else   // sm_60 / sm_61: no __match_any_sync; never launched there (route_and_plan_256x8_supported() is false), but every pass must see the kernel
 __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
-    const float* __restrict__, int32_t* __restrict__, float* __restrict__, int,
-    const int32_t* __restrict__, const uint8_t*,
+    const float*, int32_t*, float*, int,
+    const int32_t*, const uint8_t*,
     const unsigned long long*, long long,
-    int32_t* __restrict__, long long, volatile uint32_t*) {}
+    int32_t*, long long, volatile uint32_t*) {}
 #endif
 __global__ void __launch_bounds__(256) route_and_plan_256x8_m8_kernel(
-    const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights, int n_tok,
-    const int32_t* __restrict__ res, const uint8_t* cache_base,
+    const float* logits_, int32_t* ids_, float* weights_, int n_tok,
+    const int32_t* res_, const uint8_t* cache_base,
     const unsigned long long* slot_off, long long blob,
-    int32_t* __restrict__ pl, long long capx, volatile uint32_t* plan_err) {
+    int32_t* pl_, long long capx, volatile uint32_t* plan_err) {
+    pdl_trigger();
+    pdl_wait();
+    const float* STRATA_PDL_RESTRICT logits = logits_;
+    int32_t* STRATA_PDL_RESTRICT ids = ids_;
+    float* STRATA_PDL_RESTRICT weights = weights_;
+    const int32_t* STRATA_PDL_RESTRICT res = res_;
+    int32_t* STRATA_PDL_RESTRICT pl = pl_;
     __shared__ int32_t s_ids[64];
     __shared__ int32_t s_first[256];
     __shared__ int32_t s_cnt[64];
@@ -2580,15 +2601,16 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
                           const int32_t* res_layer, const uint8_t* cache_base,
                           const unsigned long long* slot_off, long long blob, int32_t* plan,
                           long long capx, void* stream, uint32_t* plan_err) {
+    cudaStream_t st = (cudaStream_t) stream;
     if (n_tok == 1) {
-        route_and_plan_256x8_t1_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
-            logits, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, plan_err);
+        launch_pdl(route_and_plan_256x8_t1_kernel, dim3(1), dim3(32), 0, st,
+                   logits, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
     } else if (n_tok <= 4) {
-        route_and_plan_256x8_m4_kernel<<<1, dim3(32, n_tok), 0, (cudaStream_t) stream>>>(
-            logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, plan_err);
+        launch_pdl(route_and_plan_256x8_m4_kernel, dim3(1), dim3(32, n_tok), 0, st,
+                   logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
     } else {
-        route_and_plan_256x8_m8_kernel<<<1, dim3(32, n_tok), 0, (cudaStream_t) stream>>>(
-            logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, plan_err);
+        launch_pdl(route_and_plan_256x8_m8_kernel, dim3(1), dim3(32, n_tok), 0, st,
+                   logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
     }
     check("route_and_plan_256x8");
 }
