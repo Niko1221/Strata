@@ -18,14 +18,15 @@ fi
 if [ ! -f "$OUT/pics/made" ]; then
   "$PY" "$W/terminal/tools/vision/own/make_test_images.py" "$OUT/pics" > "$OUT/pics/made" || { echo "GATE-VISION make images failed"; exit 2; }
 fi
-REFFLAG=""; [ "$DEV" = "gpu" ] && REFFLAG="--gpu"
+REFFLAG=""; [ "$DEV" = "gpu" ] && [ -z "${REF_CPU:-}" ] && REFFLAG="--gpu"   # REF_CPU=1: the reference reader runs on the CPU (a box whose card has no strata-vision build)
 fail=0; n=0
 for img in "$OUT"/pics/*.png "$OUT"/pics/*.jpg "$OUT"/pics/*.bmp; do
   [ -f "$img" ] || continue
   stem="$(basename "$img")"; ext="${img##*.}"; stem="${stem%.*}_$ext"
-  rm -f "$OUT/ref_$stem.sve" "$OUT/q4_$stem.sve"
+  rm -f "$OUT/q4_$stem.sve"; [ -n "${REF_ONLY:-}" ] && rm -f "$OUT/ref_$stem.sve"
   # reference: the resident reader, one picture (the protocol: ENC <image> <output>); max tokens 1024 like the server's GPU default
-  printf 'ENC %s %s\nQUIT\n' "$img" "$OUT/ref_$stem.sve" | "$VIS" --mmproj "$OUT/mmproj.gguf" $REFFLAG --max-tokens 1024 > "$OUT/ref_$stem.log" 2>&1
+  [ -f "$OUT/ref_$stem.sve" ] || printf 'ENC %s %s\nQUIT\n' "$img" "$OUT/ref_$stem.sve" | "$VIS" --mmproj "$OUT/mmproj.gguf" $REFFLAG --max-tokens 1024 > "$OUT/ref_$stem.log" 2>&1
+  [ -n "${REF_ONLY:-}" ] && continue   # phase A (no card): the reference records only
   "$ENG" --vision "$V" --vision-device "$DEV" --encode-image "$img" --out "$OUT/q4_$stem.sve" > "$OUT/q4_$stem.log" 2>&1
   n=$((n+1))
   if [ ! -f "$OUT/ref_$stem.sve" ] || [ ! -f "$OUT/q4_$stem.sve" ]; then

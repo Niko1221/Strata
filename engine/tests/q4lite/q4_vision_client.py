@@ -72,7 +72,15 @@ def vram():
         out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=20).stdout.split()
         return int(out[0])
     except Exception:
-        return None
+        pass
+    try:   # AMD: rocm-smi prints "VRAM Total Used Memory (B): N"
+        txt = subprocess.run(["rocm-smi", "--showmeminfo", "vram"], capture_output=True, text=True, timeout=30).stdout
+        for ln in txt.splitlines():
+            if "Used Memory" in ln:
+                return int(ln.split(":")[-1].strip()) // (1024 * 1024)
+    except Exception:
+        pass
+    return None
 
 
 def main():
@@ -81,7 +89,9 @@ def main():
         sys.exit(__doc__)
     i = argv.index("--")
     ap = argparse.ArgumentParser()
-    ap.add_argument("--tok", required=True)
+    ap.add_argument("--tok", help="tokenizer.json (needs the tokenizers package)")
+    ap.add_argument("--ids-json", help="prepared prompt ids instead of a tokenizer: {\"<prompt text>\": [ids]} for the prompts this client sends (see --dump-prompts); outputs stay ids")
+    ap.add_argument("--dump-prompts", help="with --tok: write the ids of the prompts this client sends to this JSON file and exit (no engine)")
     ap.add_argument("--image", action="append", default=[])
     ap.add_argument("--ask", default="Describe the picture in one sentence.")
     ap.add_argument("--n", type=int, default=48)
@@ -90,12 +100,26 @@ def main():
     ap.add_argument("--tokens-out")
     ap.add_argument("--log", default="vision_serve_stderr.log")
     a = ap.parse_args(argv[:i])
-    from tokenizers import Tokenizer
-    tk = Tokenizer.from_file(a.tok)
-    enc = lambda s: tk.encode(s, add_special_tokens=False).ids
+    if a.ids_json:
+        prepared = json.load(open(a.ids_json))
+        enc = lambda s: prepared[s]
+        dec = lambda ids: "ids " + ",".join(map(str, ids[:40]))
+    else:
+        from tokenizers import Tokenizer
+        tk = Tokenizer.from_file(a.tok)
+        enc = lambda s: tk.encode(s, add_special_tokens=False).ids
+        dec = lambda ids: tk.decode(ids)
     pic = "<|vision_start|><|image_pad|><|vision_end|>"
     def prompt(text, n_img):
         return "<|im_start|>user\n" + pic * n_img + text + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    if a.dump_prompts:
+        d = {}
+        for t, n in (("What is the capital of France? Answer in one word.", 0), (a.ask, len(a.image))):
+            s = prompt(t, n)
+            d[s] = enc(s)
+        json.dump(d, open(a.dump_prompts, "w"))
+        print("wrote", a.dump_prompts)
+        return
     eng = Eng(argv[i + 1:], a.log)
     info = eng.start()
     v0 = vram()
@@ -109,7 +133,7 @@ def main():
         gate("INFO images=0", " images=0" in info, info[:160])
         text_ids = enc(prompt("What is the capital of France? Answer in one word.", 0))
         t1, i1 = eng.gen(text_ids, 16)
-        gate("text still works", len(t1) > 0 and "err" not in i1, repr(tk.decode(t1)))
+        gate("text still works", len(t1) > 0 and "err" not in i1, repr(dec(t1)))
         e, ie = eng.gen(enc(prompt(a.ask, len(a.image))), 4, " ".join("image=" + p for p in a.image))
         gate("picture request answers ERR image", "err" in ie and ie["err"].startswith("ERR image"), ie.get("err", ""))
         eng.send("QUIT")
@@ -119,14 +143,14 @@ def main():
     out = []
     text_ids = enc(prompt("What is the capital of France? Answer in one word.", 0))
     t1, i1 = eng.gen(text_ids, 16)
-    print("text:", repr(tk.decode(t1)), i1.get("done"))
+    print("text:", repr(dec(t1)), i1.get("done"))
     out.append({"kind": "text1", "ids": t1})
     pic_ids = enc(prompt(a.ask, len(a.image)))
     keys = " ".join("image=" + p.replace("%", "%25").replace(" ", "%20") for p in a.image)
     p1, ip1 = eng.gen(pic_ids, a.n, keys)
     v1 = vram()
     print("VRAM after the first picture: %s MiB (added %s)" % (v1, (v1 - v0) if v0 is not None and v1 is not None else "?"))
-    print("picture:", repr(tk.decode(p1)), ip1.get("done"), "img tokens", ip1["img"], "ttft %.2f s" % (ip1.get("ttft_s") or -1))
+    print("picture:", repr(dec(p1)), ip1.get("done"), "img tokens", ip1["img"], "ttft %.2f s" % (ip1.get("ttft_s") or -1))
     out.append({"kind": "picture1", "ids": p1, "prompt_tokens": int(ip1["done"][1]) if "done" in ip1 else None})
     gate("picture answers", "err" not in ip1 and len(p1) > 0, ip1.get("err", ""))
     p2, ip2 = eng.gen(pic_ids, a.n, keys)
@@ -138,7 +162,7 @@ def main():
         same = 0
         while same < min(len(sv), len(p1)) and sv[same] == p1[same]:
             same += 1
-        print("reference rows:", repr(tk.decode(sv)), "greedy tokens equal for the first %d of %d" % (same, len(p1)))
+        print("reference rows:", repr(dec(sv)), "greedy tokens equal for the first %d of %d" % (same, len(p1)))
         out.append({"kind": "reference_rows", "ids": sv})
         gate("reference rows give the same tokens", sv == p1 or same >= 0.9 * len(p1), "first %d of %d equal" % (same, len(p1)))
     t2, i2 = eng.gen(text_ids, 16)
