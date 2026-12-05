@@ -482,6 +482,15 @@ static int batch_gdn_groups_max(int dev) {
     return strata::core::q4_opt_enabled() && batch_dev_sm86(dev) ? strata::kernels::kGdnGroupsMax : 8;
 }
 
+// cuda (batch c4/c8): a batch window's GDN conv calls of every slot run in one launch (gdn_conv_l2_groups, bitwise the
+// per-run calls: batch_rows_parity).  Default on the measured configuration (the Qwen4 build on an sm_86 card, per card);
+// STRATA_BATCH_CONV_GROUPS=0 off, =1 on elsewhere too.
+static bool batch_conv_groups_on(int dev) {
+    static const int env = [] { const char* v = std::getenv("STRATA_BATCH_CONV_GROUPS"); return v == nullptr ? -1 : (v[0] == '0' ? 0 : 1); }();
+    if (env >= 0) return env == 1;
+    return strata::core::q4_opt_enabled() && batch_dev_sm86(dev);
+}
+
 // every row of a batch window is another slot's (no slot has proposal rows)
 bool one_row_per_slot(const int* rows, int S) {
     for (int i = 0; i < S; ++i)
@@ -2329,7 +2338,28 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 stamp(l, 2, grp);
                 if (batch_rec_) {   // contiguous rows may be proposals for the same slot
-                    for (int t = tb; t < te;) {
+                    // cuda (batch c4/c8): every slot run's conv in one launch (gdn_conv_l2_groups: the same body per row,
+                    // bitwise; STRATA_BATCH_CONV_GROUPS=0 keeps a launch per run); else, or when it declines, per run
+                    bool grouped = false;
+                    if (batch_conv_groups_on(device_)) {
+                        strata::kernels::GdnConvGroups cg;
+                        bool fits = true;
+                        for (int t = tb; t < te && fits;) {
+                            const int first = t;
+                            while (t < te && brow_[t] == brow_[first]) ++t;
+                            if (cg.n == strata::kernels::kGdnGroupsMax) { fits = false; break; }
+                            SessionState& sx = slot_ss(first);
+                            cg.hist[cg.n] = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats +
+                                            (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                            cg.first[cg.n] = first - tb;
+                            cg.ntok[cg.n] = t - first;
+                            ++cg.n;
+                        }
+                        grouped = fits && strata::kernels::gdn_conv_l2_groups(cg, qkv + (size_t) tb * C, (const float*) wc->data,
+                                                                               hb + (size_t) tb * C, (int) C, (int) (2 * HK), EPS,
+                                                                               keep_rows, cs);
+                    }
+                    for (int t = tb; t < te && !grouped;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         SessionState& sx = slot_ss(first);

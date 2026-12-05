@@ -5,7 +5,8 @@
 //   2. qsa_decode_attn_batch_rows == qsa_decode_attn_batch, one call per row, each row over its OWN K/V pools
 //      (int8 codes + scales, and fp16);
 //   3. gdn_step_norm_groups    == gdn_step_norm_multi, one call per slot group, in the window (all outputs, the state
-//      untouched) and in the 1-row commit (the state written after `keep` tokens), 1..16 groups (kGdnGroupsMax).
+//      untouched) and in the 1-row commit (the state written after `keep` tokens), 1..16 groups (kGdnGroupsMax);
+//   4. gdn_conv_l2_groups      == gdn_conv_l2_multi, one call per slot run (window and 1-row commit), 1..16 groups.
 // Every case compares with memcmp, not a tolerance. Usage: batch_rows_parity
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
@@ -252,6 +253,58 @@ void gdn_case(const std::vector<int>& ntok, bool commit) {
     std::snprintf(name, sizeof name, "gdn_step_norm_groups %s, groups of %s rows", commit ? "commit" : "window", rows);
     report(name, same);
 }
+// ---- 4. the GDN conv (cuda, batch c4/c8) ----
+void conv_case(const std::vector<int>& ntok, bool commit) {
+    const int S = 128, h_k = 16, h_v = 32;   // Qwen4-35B-A3B: 2 * 16 q/k heads + 32 v heads of 128
+    const int C = (2 * h_k + h_v) * S;
+    const float eps = 1e-6f;
+    int T = 0;
+    for (int n : ntok) T += n;
+    const int G = (int) ntok.size();
+    std::mt19937 rng(57 + T * 5 + G + commit);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> qkv((size_t) T * C), w((size_t) C * 4);
+    for (auto& v : qkv) v = nd(rng);
+    for (auto& v : w) v = 0.3f * nd(rng);
+    const float* d_qkv = up(qkv);
+    const float* d_w = up(w);
+    std::vector<std::vector<float>> h0(G);
+    std::vector<float*> hg(G), hr(G);
+    k::GdnConvGroups cg;
+    cg.n = G;
+    int first = 0;
+    for (int i = 0; i < G; ++i) {
+        h0[i].resize((size_t) C * 3);
+        for (auto& v : h0[i]) v = nd(rng);
+        hg[i] = up(h0[i]);
+        hr[i] = up(h0[i]);
+        cg.hist[i] = hg[i];
+        cg.first[i] = first;
+        cg.ntok[i] = ntok[i];
+        first += ntok[i];
+    }
+    float *d_y = nullptr, *d_yr = nullptr;
+    ck(cudaMalloc(&d_y, (size_t) T * C * 4), "malloc");
+    ck(cudaMalloc(&d_yr, (size_t) T * C * 4), "malloc");
+    ck(cudaMemset(d_y, 0, (size_t) T * C * 4), "memset");
+    ck(cudaMemset(d_yr, 0, (size_t) T * C * 4), "memset");
+    const bool took = k::gdn_conv_l2_groups(cg, d_qkv, d_w, d_y, C, 2 * h_k, eps, commit, nullptr);
+    for (int i = 0; i < G; ++i)   // the engine's per-run calls
+        k::gdn_conv_l2_multi(hr[i], d_qkv + (size_t) cg.first[i] * C, d_w, d_yr + (size_t) cg.first[i] * C, C, 2 * h_k, eps,
+                             ntok[i], nullptr, 0, commit);
+    ck(cudaDeviceSynchronize(), "sync");
+    bool same = took;
+    for (int i = 0; i < G; ++i) {
+        const std::vector<float> a = down(hg[i], (size_t) C * 3), b = down(hr[i], (size_t) C * 3);
+        same = same && std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
+    }
+    const std::vector<float> a = down(d_y, (size_t) T * C), b = down(d_yr, (size_t) T * C);
+    same = same && std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
+    char name[96], rows[64] = "";
+    for (int i = 0; i < G && i < 8; ++i) std::snprintf(rows + std::strlen(rows), sizeof rows - std::strlen(rows), "%s%d", i ? "," : "", ntok[i]);
+    std::snprintf(name, sizeof name, "gdn_conv_l2_groups %s, groups of %s rows", commit ? "commit" : "window", rows);
+    report(name, same);
+}
 }  // namespace
 
 int main() {
@@ -274,6 +327,25 @@ int main() {
     gdn_case({1, 1, 1, 1, 1, 1, 1, 1}, true);
     gdn_case({1, 1, 1, 1, 1, 1, 1, 1, 1}, true);
     gdn_case({1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, true);
+    conv_case({1}, false);
+    conv_case({1, 1, 1, 1}, false);
+    conv_case({2, 2, 2, 2}, false);
+    conv_case({1, 3, 2, 1, 1}, false);
+    conv_case({1, 1, 1, 1, 1, 1, 1, 1}, false);
+    conv_case({4, 4}, false);
+    conv_case({2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1}, false);
+    conv_case({1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, false);
+    conv_case({1, 1, 1, 1}, true);
+    conv_case({1, 1, 1, 1, 1, 1, 1, 1}, true);
+    conv_case({1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, true);
+    {   // a commit with two groups on one history is refused (the caller keeps its per-run calls)
+        k::GdnConvGroups cg;
+        float* any = nullptr;
+        ck(cudaMalloc(&any, 64 * 128 * 3 * 4), "malloc");
+        cg.n = 2; cg.hist[0] = cg.hist[1] = any; cg.first[1] = 1; cg.ntok[0] = cg.ntok[1] = 1;
+        report("gdn_conv_l2_groups refuses a commit with a shared history",
+               !k::gdn_conv_l2_groups(cg, any, any, any, 64 * 128, 32, 1e-6f, true, nullptr));
+    }
     std::printf("%s\n", bad ? "batch_rows_parity: FAILED" : "batch_rows_parity: ok");
     return bad ? 1 : 0;
 }
