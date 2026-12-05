@@ -1,0 +1,4 @@
+a context of 65536 tokens does not fit on this graphics card: its conversation memory needs 2.93 GiB and only 2.16 GiB is free after the model. Start it again with a shorter context (47104 tokens fit here).
+a context of 131072 tokens does not fit on this graphics card: its conversation memory needs 5.81 GiB and only 2.16 GiB is free after the model. Start it again with a shorter context (47104 tokens fit here).
+a context of 32768 tokens does not fit on this graphics card: its conversation memory needs 1.50 GiB and only 0.41 GiB is free after the model. Start it again with a shorter context (7168 tokens fit here).
+q36_context_fit_test: ok

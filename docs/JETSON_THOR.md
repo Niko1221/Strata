@@ -228,7 +228,13 @@ Three things it takes on ARM64 that are not obvious:
 
 The pool is the whole machine, so the expert split is the setting that matters: `--vram-experts-gb` / `--ram-experts-gb`
 both address the same 122.8 GiB, and the arm below (`40` / `48`) at context 32768 left room for the KV and the
-workspace. Speed, Engram and drafting arms: [the December report](bench-results/2026-12-05-community-jetson-thor-sm110-0227/hy4-sq64/README.md).
+workspace. What the arms measured ([the December report](bench-results/2026-12-05-community-jetson-thor-sm110-0227/hy4-sq64/README.md),
+serving-smoke, interleaved, twice each, warm cache): **keep the drafter** (`--draft dfly2` 17.2 tok/s against 13.9
+with `--draft off`); **give the resident expert budget all the room the pool can spare** (40 GiB → 24 GiB costs a
+quarter of the throughput, 12.5 against 17.2); **leave the Engram shard off** unless its recall is wanted - reading
+it on demand costs 10-17 %; **take the long context** - `--max-context 131072` measured the same as 32768 (17.3
+against 17.2), which is what `hy4_fit.py`'s one-pool rule predicts. A cold 62 GB pack takes ~15 min to a healthy
+server, 15-45 s once the page cache holds it.
 
 ## Limits
 

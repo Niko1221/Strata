@@ -1,0 +1,3 @@
+uma_mem_test: driver 3.0 GiB of 122 GiB, MemAvailable 97 GiB -> 97.0 GiB (credited 1)
+uma_mem_test: this machine reports 72276 MiB available
+uma_mem_test: OK
