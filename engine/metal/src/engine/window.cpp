@@ -139,7 +139,7 @@ constexpr size_t HIST_B = (size_t) 4 * G_CONV * 3;                              
 constexpr size_t PLEH_B = (size_t) 4 * strata::kernels::NG_HIST * G_HCD;        // PLE history
 constexpr size_t TAIL_B = (size_t) 4 * 4 * G_ID;                                // indexer raw tail (4 cells)
 constexpr size_t DEAD_B = (size_t) 4 * G_ID;                                    // indexer tail-block key
-constexpr int P_MAXE = 128, P_GEXP = 16, P_GSTART = P_GEXP + P_MAXE, P_ETOK = P_GSTART + P_MAXE + 4,
+constexpr int P_NG = 0, P_MAXE = 128, P_GEXP = 16, P_GSTART = P_GEXP + P_MAXE, P_ETOK = P_GSTART + P_MAXE + 4,
               P_EW = P_ETOK + P_MAXE, P_TOKENT = P_EW + P_MAXE, P_INTS = P_TOKENT + P_MAXE, P_IGU = 4, P_IDN = 8;
 struct GemvArgs { uint32_t n_in, n_out, n_tok, row_bytes, x_stride, y_stride; };
 struct GrArgs { uint32_t n_embd, hc, hc_lr, n_tok, apply; float eps; };
@@ -476,7 +476,7 @@ private:
     int64_t n_vocab_ = 0;
     float eps_ = 1e-6f;
     // buffers
-    mtl::Buffer R_, bo_, inj_[2], xn_, lo_, qkv_, z_, al_, be_, yg_, logits_, ids_, wts_, plan_, h_, ye_, gsh_, ush_,
+    mtl::Buffer R_, bo_, inj_[2], xn_, lo_, qkv_, z_, al_, be_, yg_, logits_, ids_, wts_, plan_, plan_miss_, smap_miss_, h_, ye_, gsh_, ush_,
         ysh_, sg_, qfull_, kcur_, vcur_, iqr_, ikr_, qcur_, qidx_, scores_, qids_, part_, cs_, lm_, apv_, api_, tokout_,
         emb_, pkey_, pval_, qkvL_, alL_, beL_, zL_, ydump_, keyn_, qn_, gated_, normW_, pleHist_;
     Act XA_, XF_, XY_, XQ_, XH_, XE_;
@@ -573,8 +573,12 @@ private:
     // the encoded window per (T, head, hp_): built once, then only the positions are patched (the host's encode cost)
     struct Cached {
         std::vector<mtl::Dispatch> ds;
-        std::vector<int> cuts;                  // SSD streaming: the segment ends (one per layer, before its experts)
-        std::vector<int> cut_l;                 // the physical layer of each cut (a looped core visits its layers again)
+        std::vector<int> cuts;                  // SSD streaming: the segment ends (one per layer, or 2 per layer when split_moe)
+        std::vector<int> waits;                 // split_moe: delayed GPU wait points overlapping shared/hit experts with host+SSD
+        std::vector<int> cut_l;                 // physical layer (or l*2 / l*2+1 when split_moe)
+        std::vector<int> cut_gx_gu;             // split_moe: per-layer indirect grid x for moe_gu
+        std::vector<int> cut_gx_dn;             // split_moe: per-layer indirect grid x for moe_down
+        bool split_moe = false;
         std::vector<std::pair<int, int>> qsa;   // (dispatch, kind): 0 QsaArgs n_tok = T, 1 the merge (MAXT), 2 the scores
     };
     std::map<int, Cached> wcache_;
@@ -584,6 +588,14 @@ private:
     std::unique_ptr<ExpertStream> st_;
     bool stream_ = false, st_pred_ = false;
     std::vector<int>* cuts_ = nullptr;
+    std::vector<int>* waits_ = nullptr;
+    std::vector<int>* cut_gx_gu_ = nullptr;
+    std::vector<int>* cut_gx_dn_ = nullptr;
+    bool build_split_moe_ = false;
+    const std::vector<int>* run_cut_gx_gu_ = nullptr;
+    const std::vector<int>* run_cut_gx_dn_ = nullptr;
+    bool run_split_moe_ = false;
+    uint64_t split_hit_layers_ = 0, split_miss_layers_ = 0;
     mtl::Buffer predL_, predL2_;     // 48 x MAXT x 512: layer l + 1's (l + 2's) router logits from layer l's FFN input
     int seg_T_ = 0;
     bool stream_arena(std::string& err);
@@ -608,10 +620,106 @@ public:
             if (win_n_[t])
                 std::fprintf(f, "stream windows T=%d     %d (%s): %.2f ms each (GPU incl. the host's turns %.2f ms)\n", t, win_n_[t],
                              t == 8 ? "prompt rows" : "decode", win_ms_[t] / win_n_[t], win_gpu_[t] / win_n_[t]);
+        if (split_hit_layers_ || split_miss_layers_)
+            std::fprintf(f, "stream split layers     %llu hit / %llu miss\n",
+                         (unsigned long long) split_hit_layers_, (unsigned long long) split_miss_layers_);
     }
+    void stream_save_profile(bool force_again = false) {
+        if (!st_ || profile_save_path_.empty()) return;
+        if (profile_saved_ && !force_again) return;
+        if (st_->save_profile(profile_save_path_, profile_save_replace_)) profile_saved_ = true;
+    }
+    std::string profile_save_path_;
+    bool profile_save_replace_ = false;
+    bool profile_saved_ = false;
     int win_n_[MAXT + 1] = {};
     double win_ms_[MAXT + 1] = {}, win_gpu_[MAXT + 1] = {};
     void at_cut(int s) {
+        if (run_split_moe_ && run_cut_l_ && !cut_ids_) {
+            const int code = (*run_cut_l_)[(size_t) s];
+            const int l = code >> 1;
+            if (code & 1) {
+                st_->finish_layer();
+                return;
+            }
+            const int32_t* ids = ids_.as<int32_t>();
+            const float* pred = st_pred_ ? predL_.as<float>() + (size_t) l * MAXT * 512 : nullptr;
+            const float* pred2 = predL2_.ptr ? predL2_.as<float>() + (size_t) l * MAXT * 512 : nullptr;
+            st_->begin_layer(l, seg_T_, TOPK, ids, pred, pred2);
+            const int ne = seg_T_ * TOPK;
+            const int gx_gu = (*run_cut_gx_gu_)[(size_t) l];
+            const int gx_dn = (*run_cut_gx_dn_)[(size_t) l];
+            bool any_pend = false;
+            for (int i = 0; i < ne; ++i) {
+                if (st_->pending(l, ids[i])) { any_pend = true; break; }
+            }
+            int32_t* pm = plan_miss_.as<int32_t>();
+            if (!any_pend) {
+                ++split_hit_layers_;
+                pm[P_NG] = 0;
+                pm[P_IGU] = gx_gu; pm[P_IGU + 1] = 0; pm[P_IGU + 2] = 1;
+                pm[P_IDN] = gx_dn; pm[P_IDN + 1] = 0; pm[P_IDN + 2] = 1;
+                return;
+            }
+            ++split_miss_layers_;
+            int32_t lid[MAXT * TOPK], lw[MAXT * TOPK];
+            std::memcpy(lid, ids, (size_t) ne * sizeof(int32_t));
+            std::memcpy(lw, wts_.ptr, (size_t) ne * sizeof(int32_t));
+            int32_t uniq[MAXT * TOPK];
+            int nu = 0;
+            for (int i = 0; i < ne; ++i) {
+                const int32_t e = lid[i];
+                bool seen = false;
+                for (int u = 0; u < nu; ++u) if (uniq[u] == e) { seen = true; break; }
+                if (!seen) uniq[nu++] = e;
+            }
+            std::sort(uniq, uniq + nu);
+            int32_t hit_e[MAXT * TOPK], miss_e[MAXT * TOPK];
+            int nh = 0, nm = 0;
+            for (int u = 0; u < nu; ++u) {
+                if (st_->pending(l, uniq[u])) miss_e[nm++] = uniq[u];
+                else hit_e[nh++] = uniq[u];
+            }
+            int32_t* ph = plan_.as<int32_t>();
+            int oe = 0;
+            for (int gi = 0; gi < nh; ++gi) {
+                const int32_t e = hit_e[gi];
+                ph[P_GEXP + gi] = e;
+                ph[P_GSTART + gi] = oe;
+                for (int i = 0; i < ne; ++i) {
+                    if (lid[i] == e) {
+                        ph[P_ETOK + oe] = i / TOPK;
+                        ph[P_EW + oe] = lw[i];
+                        ph[P_TOKENT + i] = oe;
+                        ++oe;
+                    }
+                }
+            }
+            ph[P_GSTART + nh] = oe;
+            ph[P_NG] = nh;
+            ph[P_IGU] = gx_gu; ph[P_IGU + 1] = nh; ph[P_IGU + 2] = 1;
+            ph[P_IDN] = gx_dn; ph[P_IDN + 1] = nh; ph[P_IDN + 2] = 1;
+            uint32_t* smm = smap_miss_.as<uint32_t>();
+            for (int gi = 0; gi < nm; ++gi) {
+                const int32_t e = miss_e[gi];
+                smm[e] = st_->slot_code_of(l, e);
+                pm[P_GEXP + gi] = e;
+                pm[P_GSTART + gi] = oe;
+                for (int i = 0; i < ne; ++i) {
+                    if (lid[i] == e) {
+                        pm[P_ETOK + oe] = i / TOPK;
+                        pm[P_EW + oe] = lw[i];
+                        ph[P_TOKENT + i] = oe;
+                        ++oe;
+                    }
+                }
+            }
+            pm[P_GSTART + nm] = oe;
+            pm[P_NG] = nm;
+            pm[P_IGU] = gx_gu; pm[P_IGU + 1] = nm; pm[P_IGU + 2] = 1;
+            pm[P_IDN] = gx_dn; pm[P_IDN + 1] = nm; pm[P_IDN + 2] = 1;
+            return;
+        }
         if (run_cut_l_ && (size_t) s < run_cut_l_->size()) s = (*run_cut_l_)[(size_t) s];   // (looped: the cut's physical layer)
         st_->at_layer(s, seg_T_, TOPK, cut_ids_ ? cut_ids_ : ids_.as<int32_t>(), st_pred_ && !cut_ids_ ? predL_.as<float>() + (size_t) s * MAXT * 512 : nullptr,
                       predL2_.ptr && !cut_ids_ ? predL2_.as<float>() + (size_t) s * MAXT * 512 : nullptr);
@@ -932,7 +1040,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     R_ = A(4 * MAXT * HC * N); bo_ = A(4 * MAXT * N); inj_[0] = A(4 * MAXT * HC); inj_[1] = A(4 * MAXT * HC);
     xn_ = A(4 * MAXT * HC * N); lo_ = A(4 * MAXT * LR); qkv_ = A(4 * MAXT * G_CONV); z_ = A(4 * MAXT * G_ZV);
     al_ = A(4 * MAXT * G_HV); be_ = A(4 * MAXT * G_HV); yg_ = A(4 * MAXT * G_ZV); logits_ = A(4 * MAXT * 512);
-    ids_ = A(4 * MAXT * TOPK); wts_ = A(4 * MAXT * TOPK); plan_ = A(4 * P_INTS); h_ = A(4 * MAXT * TOPK * NFF);
+    ids_ = A(4 * MAXT * TOPK); wts_ = A(4 * MAXT * TOPK); plan_ = A(4 * P_INTS); plan_miss_ = A(4 * P_INTS); smap_miss_ = A(4 * 512); h_ = A(4 * MAXT * TOPK * NFF);
     ye_ = A(4 * MAXT * TOPK * N); gsh_ = A(4 * MAXT * NFF); ush_ = A(4 * MAXT * NFF); ysh_ = A(4 * MAXT * N);
     sg_ = A(4 * MAXT * 4); qfull_ = A(4 * MAXT * G_QFULL); kcur_ = A(4 * MAXT * G_KV); vcur_ = A(4 * MAXT * G_KV);
     iqr_ = A(4 * MAXT * G_IQR); ikr_ = A(4 * MAXT * G_ID); qcur_ = A(4 * MAXT * G_QOUT); qidx_ = A(4 * MAXT * G_IH * G_ID);
@@ -1634,6 +1742,69 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         r.p = P(lib_, "moe_route", {}, "moe_route");
         r.args = {mtl::Arg::B(logits_), mtl::Arg::B(ids_), mtl::Arg::B(wts_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
         r.tg[0] = 512;
+        if (build_split_moe_ && cuts_ && waits_ && cut_l_ && cut_gx_gu_ && cut_gx_dn_) {
+            if ((int) cut_gx_gu_->size() <= l) cut_gx_gu_->resize((size_t) l + 1, 0);
+            if ((int) cut_gx_dn_->size() <= l) cut_gx_dn_->resize((size_t) l + 1, 0);
+            (*cut_gx_gu_)[(size_t) l] = (int) a.gx_gu;
+            (*cut_gx_dn_)[(size_t) l] = (int) a.gx_dn;
+            push(ds, r);
+            cuts_->push_back((int) ds.size());
+            cut_l_->push_back(l * 2);
+            {
+                GlueArgs ga{NFF, MAXT, N, TOPK};
+                mtl::Dispatch d;
+                d.p = P(lib_, "swiglu_prep", x16c(), x16k("swiglu_prep"));
+                d.args = {mtl::Arg::B(gsh_), mtl::Arg::B(ush_), mtl::Arg::B(XH_.b), mtl::Arg::V(ga)};
+                d.grid[0] = NFF / 16;
+                d.grid[1] = ntok;
+                d.tg[0] = 16;
+                nb_ = true;
+                push(ds, d);
+            }
+            gemv(ds, T(b + "ffn_down_shexp.weight"), XH_, ysh_, N, ntok);
+            loop_lora(ds, l, kShDown, XH_.b, NFF, ysh_, 0, N, ntok);
+            waits_->push_back((int) ds.size());
+            cuts_->push_back((int) ds.size());
+            cut_l_->push_back(l * 2 + 1);
+            const std::string gun = std::string("moe_gu_") + std::to_string(tg_.type) + "_" + std::to_string(gl) +
+                                    "_" + std::to_string(gr) + "_" + std::to_string(gs);
+            const std::string dnn = std::string("moe_down_") + std::to_string(dq2 ? 142 : td.type) + "_" +
+                                    std::to_string(dl) + "_" + std::to_string(dr) + "_" + std::to_string(ds_);
+            const mtl::Buffer& EW = st_->chunk(0);
+            const bool ct = metal_ctab();
+            mtl::Constants ac = mtl::Constants().b(20, true).b(23, ct);
+            const std::string ak = std::string("#arena") + (ct ? "#ct" : "");
+            auto make_gu = [&](const mtl::Buffer& pbuf, bool is_miss) {
+                mtl::Dispatch g;
+                g.p = P(lib_, gun, ac, gun + ak);
+                g.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(tg_.type)), mtl::Arg::B(h_),
+                          mtl::Arg::B(pbuf), mtl::Arg::V(a), mtl::Arg::B(XF_.b, XF_.plane_bytes() * 4)};
+                for (int c = -1; c < 3; ++c)
+                    g.args.push_back(c < 0 ? (is_miss ? mtl::Arg::B(smap_miss_, 0) : mtl::Arg::B(st_->smap(), (size_t) l * 512 * 4))
+                                           : mtl::Arg::B(st_->chunk(c + 1)));
+                g.tg[0] = 32 * gs;
+                g.indirect = &pbuf;
+                g.ind_off = P_IGU * 4;
+                return g;
+            };
+            auto make_dn = [&](const mtl::Buffer& pbuf, bool is_miss) {
+                mtl::Dispatch dd;
+                dd.p = P(lib_, dnn, ac, dnn + ak);
+                dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(pbuf), mtl::Arg::V(a), mtl::Arg::B(h_)};
+                for (int c = -1; c < 3; ++c)
+                    dd.args.push_back(c < 0 ? (is_miss ? mtl::Arg::B(smap_miss_, 0) : mtl::Arg::B(st_->smap(), (size_t) l * 512 * 4))
+                                           : mtl::Arg::B(st_->chunk(c + 1)));
+                dd.tg[0] = 32 * ds_;
+                dd.indirect = &pbuf;
+                dd.ind_off = P_IDN * 4;
+                return dd;
+            };
+            push(ds, make_gu(plan_, false));
+            push(ds, make_dn(plan_, false));
+            waits_->push_back((int) ds.size());
+            push(ds, make_gu(plan_miss_, true));
+            push(ds, make_dn(plan_miss_, true));
+        } else {
         push(ds, r);
         {
             GlueArgs ga{NFF, MAXT, N, TOPK};
@@ -1652,17 +1823,16 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
                                 std::to_string(dl) + "_" + std::to_string(dr) + "_" + std::to_string(ds_);
         mtl::Dispatch g;
         const mtl::Buffer& EW = stream_ ? st_->chunk(0) : W_;
-        // function constant 23 (QUANT_CTAB): the i-quant grids from constant memory, no threadgroup copy (same values)
         const bool ct = metal_ctab();
         mtl::Constants ac = stream_ ? mtl::Constants().b(20, true) : mtl::Constants();
         ac.b(23, ct);
         const std::string ak = std::string(stream_ ? "#arena" : "") + (ct ? "#ct" : "");
         g.p = m16 ? P(lib_, gun, {}, gun) : P(lib_, gun, ac, gun + ak);
         const bool hg = had_gu(l), hd = had_dn(l);
-        if (hg) had_rows(ds, lib_, "d:", XF_.b, 0, XR_, 0, ntok, N, hsx_.handle ? &hsx_ : nullptr, false);   // before the host's turn
+        if (hg) had_rows(ds, lib_, "d:", XF_.b, 0, XR_, 0, ntok, N, hsx_.handle ? &hsx_ : nullptr, false);
         g.args = {mtl::Arg::B(EW, ebase), hg ? mtl::Arg::B(XR_) : mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(tg_.type)), mtl::Arg::B(h_),
                   mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(XF_.b, XF_.plane_bytes() * 4)};
-        if (m16) {   // x from the half plane x * 4^-(i % 4), h also as half
+        if (m16) {
             g.args[1] = mtl::Arg::B(XF_.b, XF_.x16_bytes() + (size_t) 2 * MAXT * N);
             g.args.push_back(mtl::Arg::B(h16_));
         }
@@ -1672,13 +1842,13 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         g.tg[0] = 32 * gs;
         g.indirect = &plan_;
         g.ind_off = P_IGU * 4;
-        if (cuts_) cuts_->push_back((int) ds.size());   // the host's turn: this layer's experts put in place
+        if (cuts_) cuts_->push_back((int) ds.size());
         if (cut_l_) cut_l_->push_back(l);
         push(ds, g);
         nb_ = true;
         gemv(ds, T(b + "ffn_down_shexp.weight"), XH_, ysh_, N, ntok);
         loop_lora(ds, l, kShDown, XH_.b, NFF, ysh_, 0, N, ntok);
-        if (hd) had_rows(ds, lib_, "d:", h_, 0, h_, 0, ntok * TOPK, NFF, hsh_.handle ? &hsh_ : nullptr, false);   // H h, in place
+        if (hd) had_rows(ds, lib_, "d:", h_, 0, h_, 0, ntok * TOPK, NFF, hsh_.handle ? &hsh_ : nullptr, false);
         mtl::Dispatch dd;
         dd.p = m16 ? P(lib_, dnn, {}, dnn) : P(lib_, dnn, ac, dnn + ak);
         dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(h_)};
@@ -1690,6 +1860,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         dd.indirect = &plan_;
         dd.ind_off = P_IDN * 4;
         push(ds, dd);
+        }
     }
     if (!sx_on_) {
         GlueArgs a{N, (uint32_t) ntok, N, TOPK};
@@ -1848,8 +2019,18 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     rec_ = &cw.qsa;
     f16_enc_ = metal_f16() && head && !stream_ && !rows_;   // decode windows of one resident sequence: not the prompt's,
                                                             // not streaming, not batch slots
+    static const bool split_env = [] {
+        const char* e = std::getenv("STRATA_METAL_MOE_SPLIT");
+        return !(e && std::string(e) == "0");
+    }();
+    const bool use_split = stream_ && split_env && !sx_on_ && !lp_ && !had_on_;
+    cw.split_moe = use_split;
+    build_split_moe_ = use_split;
     cuts_ = stream_ ? &cw.cuts : nullptr;
-    cut_l_ = stream_ && lp_ ? &cw.cut_l : nullptr;
+    waits_ = use_split ? &cw.waits : nullptr;
+    cut_l_ = stream_ && (lp_ || use_split) ? &cw.cut_l : nullptr;
+    cut_gx_gu_ = use_split ? &cw.cut_gx_gu : nullptr;
+    cut_gx_dn_ = use_split ? &cw.cut_gx_dn : nullptr;
     std::vector<mtl::Dispatch>& ds = cw.ds;
     nb_ = false;
     if (fold_n > 0) fold(ds, fold_n, 1 - hp_);   // the last window's commit (hp_ already turned)
@@ -1920,7 +2101,11 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     rec_ = nullptr;
     f16_enc_ = false;
     cuts_ = nullptr;
+    waits_ = nullptr;
     cut_l_ = nullptr;
+    cut_gx_gu_ = nullptr;
+    cut_gx_dn_ = nullptr;
+    build_split_moe_ = false;
     seg_T_ = Tn;
     const double r0 = now_ms();
     last_gpu_ms_ = 1000.0 * run_ds(cw);
@@ -1983,13 +2168,23 @@ bool Window::finish_rows(int Tn, const int32_t* tokens, int32_t* out, double t0)
 double Window::run_ds(Cached& c) {
     if (!stream_) return cx_->run_graph(c.ds);
     run_cut_l_ = c.cut_l.empty() ? nullptr : &c.cut_l;
-    const double r = cx_->run_graph_seg(c.ds, c.cuts, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this);
+    run_split_moe_ = c.split_moe;
+    run_cut_gx_gu_ = c.split_moe ? &c.cut_gx_gu : nullptr;
+    run_cut_gx_dn_ = c.split_moe ? &c.cut_gx_dn : nullptr;
+    const double r = c.split_moe
+        ? cx_->run_graph_seg(c.ds, c.cuts, c.waits, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this)
+        : cx_->run_graph_seg(c.ds, c.cuts, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this);
     run_cut_l_ = nullptr;
+    run_split_moe_ = false;
+    run_cut_gx_gu_ = nullptr;
+    run_cut_gx_dn_ = nullptr;
     return r;
 }
 
 namespace {
 Window* g_stream_window = nullptr;
+std::string g_expert_profile;
+std::string g_expert_profile_save;
 // What the process holds now, all of it (task_info TASK_VM_INFO): phys_footprint is its anonymous + wired + compressed memory
 // (not the clean file pages it only maps), resident_size is the RSS (those pages too).  Bytes; 0 when the call fails.
 struct ProcMem {
@@ -2006,7 +2201,10 @@ ProcMem proc_mem() {
     return r;
 }
 void stream_atexit() {
-    if (g_stream_window) g_stream_window->stream_report(stderr);
+    if (g_stream_window) {
+        g_stream_window->stream_save_profile();
+        g_stream_window->stream_report(stderr);
+    }
 }
 }  // namespace
 
@@ -2069,8 +2267,12 @@ bool Window::stream_arena(std::string& err) {
         budget = std::max(budget, 1.0 * gb);
     }
     std::string prof;
-    if (const char* e = std::getenv("STRATA_METAL_EXPERT_PROFILE")) prof = e;
+    if (const char* e = std::getenv("STRATA_METAL_EXPERT_PROFILE"); e && *e) prof = e;
+    else if (!g_expert_profile.empty()) prof = g_expert_profile;
     else prof = strata_metal::resource(nullptr, "data", STRATA_METAL_DATA_DEFAULT) + "/expert-profile.bin";
+    if (const char* e = std::getenv("STRATA_METAL_PROFILE_SAVE"); e && *e) profile_save_path_ = e;
+    else if (!g_expert_profile_save.empty()) profile_save_path_ = g_expert_profile_save;
+    if (const char* e = std::getenv("STRATA_METAL_PROFILE_REPLACE"); e && std::atoi(e) != 0) profile_save_replace_ = true;
     std::fprintf(stderr, "strata metal stream: %.2f GB allocated before the arena (the process holds %.2f GB, %.2f GB resident); "
                          "RAM %.1f GB (%.1f GB available, %.1f GB kept for macOS), GPU working set %.1f GB\n", used / gb,
                  pm0.footprint / gb, pm0.rss / gb, phys / gb, avail / gb, keep / gb, cx_->recommended_working_set() / gb);
@@ -3931,6 +4133,10 @@ std::string g_shard1;
 void window_register(void* w);
 bool mtp_load_pending(Window* w, std::string& err);
 void set_model_shard(const char* shard1) { g_shard1 = shard1 ? shard1 : ""; }
+void set_expert_profile(const char* path) { g_expert_profile = path ? path : ""; }
+void set_expert_profile_save(const char* path) { g_expert_profile_save = path ? path : ""; }
+void save_expert_profile();
+void flush_stream_exit();
 void set_batch_slots(int n) { g_slot_cap = n > 0 ? std::min(n, 8) : 0; }
 
 // The draft vocabulary the build ships (data/draft_vocab.bin beside the build, else the compiled-in data folder): what a DFlash2-alone start without <mtp>/draft_vocab.bin
@@ -3956,9 +4162,23 @@ void* window_create() {
     }
     return g_the_window;
 }
+void save_expert_profile() {
+    if (g_the_window) g_the_window->stream_save_profile(true);
+}
+void flush_stream_exit() {
+    if (g_the_window) {
+        g_the_window->stream_save_profile(false);
+        if (g_stream_window == g_the_window) {
+            g_the_window->stream_report(stderr);
+            g_stream_window = nullptr;
+        }
+        if (std::getenv("STRATA_METAL_PROFILE")) g_the_window->print_prof();
+    }
+}
 void window_destroy(void* w) {
     if (w != nullptr && w == g_the_window) {
         if (g_stream_window == g_the_window) {
+            g_the_window->stream_save_profile();
             g_the_window->stream_report(stderr);
             g_stream_window = nullptr;
         }
