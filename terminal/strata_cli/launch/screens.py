@@ -1059,6 +1059,7 @@ class ContextScreen(Base):
 
     def build(self) -> None:
         s, cat = self.ctx.settings, self.ctx.catalog
+        qwen4 = s.family == S.QWEN4_FAMILY
         items = []
         sel = 0
         sizes = cat.contexts_for(s.family, s.model)
@@ -1067,9 +1068,9 @@ class ContextScreen(Base):
             note, style = "", ""
             if c == self.rec:
                 note = "recommended"
-            elif c > max(self.rec * 2, 131072) and c <= 262144:
+            elif c > max(self.rec * 2, 131072) and (qwen4 or c <= 262144):
                 note, style = "tight on this computer", WARN
-            elif c > 262144:
+            elif c > 262144 and not qwen4:
                 note, style = "experimental: rope scaling", WARN
             items.append(Item([S.context_label(c), S.words_for(c), f"+{kvgb:.1f} GB", Cell(note, style)], key=c))
             if c == s.context:

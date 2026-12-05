@@ -9,6 +9,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from strata_cli.launch import adopt
@@ -754,6 +755,53 @@ class StrataFlagsComing(unittest.TestCase):
         with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY):
             ready = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
         self.assertFalse(any(n.text in (note, F.STRATA_COMING_NOTE) for n in ready))
+
+
+class ContextSizes(unittest.TestCase):
+    """Context wording for native Qwen4 sizes and Flash Next extensions (#8131)."""
+
+    SIZES = [32768, 131072, 262144, 524288, 1048576]
+
+    def _notes(self, family: str) -> dict:
+        from strata_cli.launch import screens as Screens
+        menu = mock.Mock()
+        catalog = SimpleNamespace(contexts_for=lambda *_: self.SIZES)
+        settings = S.LaunchSettings(family=family, model="x", context=131072)
+        screen = SimpleNamespace(ctx=SimpleNamespace(settings=settings, catalog=catalog), rec=131072,
+                                 _kv_gb=lambda _: 1.0, query_one=lambda _: menu)
+        Screens.ContextScreen.build(screen)
+        items = menu.set_items.call_args.args[0]
+        return {item.key: item.cells[-1].text for item in items if isinstance(item.key, int)}
+
+    def test_qwen4_past_256k_is_tight_not_rope(self):
+        notes = self._notes(FAM)
+        self.assertEqual(notes[131072], "recommended")
+        self.assertEqual(notes[524288], "tight on this computer")
+        self.assertEqual(notes[1048576], "tight on this computer")
+        self.assertFalse(any("rope" in t for t in notes.values()))
+
+    def test_flash_next_keeps_the_rope_marker(self):
+        notes = self._notes("qwen")
+        self.assertEqual(notes[131072], "recommended")
+        self.assertEqual(notes[262144], "")
+        self.assertEqual(notes[524288], "experimental: rope scaling")
+        self.assertEqual(notes[1048576], "experimental: rope scaling")
+
+    def test_check_context_qwen4_is_memory_only(self):
+        for size in (524288, 1048576):
+            with self.subTest(size=size):
+                settings = S.LaunchSettings(family=FAM, context=size)
+                self.assertEqual(S.check_context(settings), [])
+                out = S.check_context(settings, max_fit_tokens=131072)
+                self.assertEqual(len(out), 1)
+                self.assertEqual(out[0].level, "warn")
+                self.assertIn("bigger than this computer", out[0].text)
+
+    def test_check_context_flash_next_says_rope(self):
+        out = S.check_context(S.LaunchSettings(family="qwen", context=524288))
+        self.assertEqual(len(out), 1)
+        self.assertIn("256K", out[0].text)
+        self.assertIn("rope scaling", out[0].next)
 
 
 if __name__ == "__main__":

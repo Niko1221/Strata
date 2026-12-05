@@ -1393,5 +1393,23 @@ class LocalFilesOnDiskTest(unittest.TestCase):
                 self.assertEqual(sq20_full.get("remaining_download_gb"), 0.0)
 
 
+class ModelsContextNote(unittest.TestCase):
+    """The catalog distinguishes Flash Next extensions from Qwen4 native context (#8131)."""
+
+    def test_the_note_qualifies_flash_next_and_qwen4(self):
+        s = mock.Mock()
+        s.hardware.return_value = {}
+        s.tables.return_value = ({}, {}, [262144], "fixture")
+        s.recommend.return_value = {"why": "fixture"}
+        s.model_table.return_value = []
+        out = M.Tools(s).strata_models()
+        note = out["context_note"]
+        self.assertIsInstance(note, str)
+        self.assertIn("Qwen4 uses its native context without rope scaling.", note)
+        self.assertIn("For Flash Next, setup adds experimental rope scaling past 262144 tokens.", note)
+        self.assertIn("longer contexts need more vram", note.lower())
+        self.assertIn("Available sizes depend on the build.", note)
+
+
 if __name__ == "__main__":
     unittest.main()

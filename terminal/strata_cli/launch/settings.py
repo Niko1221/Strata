@@ -613,7 +613,7 @@ def check_context(s: LaunchSettings, *, max_fit_tokens: int | None = None) -> li
         if s.context and s.context > 131072:
             out.append(Notice("warn", f"{context_label(s.context)} is more than Hy4-Flash is set up for (128K).", ""))
         return out
-    if s.context is not None and s.context > 262144:
+    if s.context is not None and s.context > 262144 and s.family != QWEN4_FAMILY:
         out.append(Notice("warn", f"{context_label(s.context)} is more than the model was trained on (256K).",
                           "Setup adds rope scaling for it (experimental); answers may get less reliable."))
     if max_fit_tokens and s.context and s.context > max_fit_tokens:

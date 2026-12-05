@@ -3128,8 +3128,9 @@ class Tools:
                     f"; recommended for this PC: {rec['title']}, {rec['context'] // 1024}K context"
                     if rec.get("model") else f"; no model fits this PC: {rec['why']}"),
                 "families": s.model_table(hw), "contexts": contexts,
-                "context_note": "longer contexts need more VRAM (fewer experts fit on the GPU); past 262144 setup adds "
-                                "rope scaling (experimental)",
+                "context_note": ("Longer contexts need more VRAM (fewer experts fit on the GPU). "
+                                 "For Flash Next, setup adds experimental rope scaling past 262144 tokens. "
+                                 "Qwen4 uses its native context without rope scaling. Available sizes depend on the build."),
                 "recommendation": rec, "source": src,
                 "this_pc": {"ram_gb": hw.get("ram_gb"),
                             "gpus": [{k: g.get(k) for k in ("index", "name", "vram_gb", "usable", "vendor")}
