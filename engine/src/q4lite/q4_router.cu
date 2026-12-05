@@ -4,6 +4,7 @@
 #include "q4_router.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 
 #if defined(STRATA_USE_HIP)
 __device__ __forceinline__ float __ldcg(const float* p) { return __builtin_nontemporal_load(p); }   // HIP has no __ldcg: a cache-global load
@@ -20,8 +21,16 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 // dot of an fp32 row (D % 128 == 0) with x: lane l reads float4 chunks l, l + 32, ...
-__device__ __forceinline__ float row_dot_f32(const float* __restrict__ w, const float* __restrict__ x, int D, int lane) {
+__device__ __forceinline__ float row_dot_f32(const float* __restrict__ w, const float* __restrict__ x, int D, int lane, bool fast) {
     float acc = 0.0f;
+    if (fast && D == 2048) {   // STRATA_Q4_D_ROUTER (default on, =0 off): all 16 weight and 16 activation float4 loads in flight before the first use; the same arithmetic in the same order
+        float4 a[16], b[16];
+#pragma unroll
+        for (int k = 0; k < 16; ++k) { a[k] = reinterpret_cast<const float4*>(w)[lane + 32 * k]; b[k] = reinterpret_cast<const float4*>(x)[lane + 32 * k]; }
+#pragma unroll
+        for (int k = 0; k < 16; ++k) acc += a[k].x * b[k].x + a[k].y * b[k].y + a[k].z * b[k].z + a[k].w * b[k].w;
+        return warp_sum(acc);
+    }
     for (int i = lane; i < D / 4; i += 32) {
         const float4 a = reinterpret_cast<const float4*>(w)[i], b = reinterpret_cast<const float4*>(x)[i];
         acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
@@ -31,7 +40,7 @@ __device__ __forceinline__ float row_dot_f32(const float* __restrict__ w, const 
 
 // grid E / 8 + 1 blocks of 256 threads (8 warps): warp (b, w) computes row b * 8 + w; the extra last block computes the shared-expert gate dot in its warp 0.
 __global__ void __launch_bounds__(256) k_router(const float* __restrict__ gate, const float* __restrict__ x, const float* __restrict__ sgw, int E, int D, int top_k, int norm_topk,
-                                                float* __restrict__ logits, float* __restrict__ sg, int* __restrict__ out_idx, float* __restrict__ out_w, unsigned int* __restrict__ ctr) {
+                                                float* __restrict__ logits, float* __restrict__ sg, int* __restrict__ out_idx, float* __restrict__ out_w, unsigned int* __restrict__ ctr, bool fast) {
     __shared__ int is_last;
     const int tok = blockIdx.y;
     x += static_cast<size_t>(tok) * D;
@@ -43,10 +52,10 @@ __global__ void __launch_bounds__(256) k_router(const float* __restrict__ gate, 
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (blockIdx.x < E / 8) {
         const int row = blockIdx.x * 8 + warp;
-        const float v = row_dot_f32(gate + static_cast<size_t>(row) * D, x, D, lane);
+        const float v = row_dot_f32(gate + static_cast<size_t>(row) * D, x, D, lane, fast);
         if (lane == 0) logits[row] = v;
     } else if (warp == 0) {
-        const float v = row_dot_f32(sgw, x, D, lane);
+        const float v = row_dot_f32(sgw, x, D, lane, fast);
         if (lane == 0) *sg = v;
     }
     __syncthreads();
@@ -108,27 +117,29 @@ __global__ void __launch_bounds__(256) k_router(const float* __restrict__ gate, 
 }
 
 // rows_each rows of A then rows_each rows of B (both [rows_each, D] fp32) against the same x; out_a / out_b [rows_each].  grid (2 * rows_each + 7) / 8, 256 threads.
-__global__ void __launch_bounds__(256) k_gemv_pair(const float* __restrict__ A, const float* __restrict__ B, int rows_each, int D, const float* __restrict__ x, float* __restrict__ out_a, float* __restrict__ out_b) {
+__global__ void __launch_bounds__(256) k_gemv_pair(const float* __restrict__ A, const float* __restrict__ B, int rows_each, int D, const float* __restrict__ x, float* __restrict__ out_a, float* __restrict__ out_b, bool fast) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r = blockIdx.x * 8 + warp;
     if (r >= 2 * rows_each) return;
     const int tok = blockIdx.y;
     const bool isb = r >= rows_each;
     const int row = isb ? r - rows_each : r;
-    const float v = row_dot_f32((isb ? B : A) + static_cast<size_t>(row) * D, x + static_cast<size_t>(tok) * D, D, lane);
+    const float v = row_dot_f32((isb ? B : A) + static_cast<size_t>(row) * D, x + static_cast<size_t>(tok) * D, D, lane, fast);
     if (lane == 0) (isb ? out_b : out_a)[static_cast<size_t>(tok) * rows_each + row] = v;
 }
 
 }  // namespace
 
-bool router_fused_ok(int E, int D, int top_k, int N) { return E % 8 == 0 && E <= 256 && D % 128 == 0 && top_k <= 16 && N >= 1 && N <= 4; }
+bool router_fused_ok(int E, int D, int top_k, int N) { return E % 8 == 0 && E <= 256 && D % 128 == 0 && top_k <= 16 && N >= 1 && N <= 16; }   // one ticket per token row (ctr[tok]): the engine allocates 32
 
 void router_fused(const float* gate, const float* x, const float* sgw, int E, int D, int top_k, bool norm_topk, int N, float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s) {
-    k_router<<<dim3(E / 8 + 1, N), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, logits, sg, idx, w, ctr);
+    static const bool fast = [] { const char* e = std::getenv("STRATA_Q4_D_ROUTER"); return !(e && e[0] == '0'); }();
+    k_router<<<dim3(E / 8 + 1, N), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, logits, sg, idx, w, ctr, fast);
 }
 
 void gemv_f32_pair(const float* A, const float* B, int rows_each, int D, const float* x, int N, float* out_a, float* out_b, cudaStream_t s) {
-    k_gemv_pair<<<dim3((2 * rows_each + 7) / 8, N), 256, 0, s>>>(A, B, rows_each, D, x, out_a, out_b);
+    static const bool fast = [] { const char* e = std::getenv("STRATA_Q4_D_ROUTER"); return !(e && e[0] == '0'); }();
+    k_gemv_pair<<<dim3((2 * rows_each + 7) / 8, N), 256, 0, s>>>(A, B, rows_each, D, x, out_a, out_b, fast);
 }
 
 }  // namespace strata::q4lite::gpu

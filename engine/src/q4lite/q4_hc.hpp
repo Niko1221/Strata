@@ -15,4 +15,8 @@ bool hc_fused_ok(int hc, int D, int rank, int K, int N);
 void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, const float* e_down, const int8_t* q_up, const float* e_up, const int8_t* q_inj, const float* e_inj, int hc, int D, int rank,
                    float eps, int N, float* hn, float* rot, float* t, float* raw, float* x, cudaStream_t s);
 
+// one token, the same read over the FILE form of the three S8_K matrices (262-byte superblocks): cards without packed copies (STRATA_Q4_D_S8F=1); w_inj may be null (the final mixer)
+void hc_read_fused_f(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, float* hn, float* rot, float* t, float* raw,
+                     float* x, cudaStream_t s);
+
 }  // namespace strata::q4lite::gpu

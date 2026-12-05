@@ -1346,12 +1346,13 @@ cudaError_t gdn_rec_chunked(float* state, const float* h, const float* gate, con
 // STRATA_GDN_TC=1: gdn_rec_chunked with the scan on the tensor cores (gdn_tc_scan_kernel, gdn_tc.cuh) and the prep
 // that also writes its f16 images (gdn_tc_prep_kernel, scratch gdn_tc_scratch), 48 blocks of 256 threads in one wave.  An error return means nothing was launched: the card is below
 // sm_80, has fewer than 48 SMs, or less than 122 KB of shared memory a block.
-// value tiles a head for the split tensor-core scan: STRATA_GDN_TC_TILES=1|2 (or the probe's tc_tiles) asks; 1 otherwise
+// value tiles a head for the split tensor-core scan: STRATA_GDN_TC_TILES=1|2|4 (or the probe's tc_tiles) asks; automatic otherwise
+constexpr bool kGdnTcTiles4Default = false;   // the automatic rule's four tiles when STRATA_GDN_TC_TILES4 is unset (measured: see the lane notes before it goes true)
 int gdn_tc_tiles() {
     const GdnProbe* pr = gdn_probe_get();
-    if (pr != nullptr && pr->tc_tiles > 0) return pr->tc_tiles >= 2 ? 2 : 1;
+    if (pr != nullptr && pr->tc_tiles > 0) return pr->tc_tiles >= 4 ? 4 : pr->tc_tiles >= 2 ? 2 : 1;
     static const int e = [] { const char* v = std::getenv("STRATA_GDN_TC_TILES"); return v ? std::atoi(v) : 0; }();
-    if (e > 0) return e >= 2 ? 2 : 1;
+    if (e > 0) return e >= 4 ? 4 : e >= 2 ? 2 : 1;
     // automatic: two tiles when all 2 x 48 blocks fit the card in one wave (measured: PRO 5000 / 110 SMs rec 1.47x; A6000 / 84 SMs
     // is 1.25x SLOWER with two tiles, its 96 blocks need a second wave)
     static int sms_of[64] = {};
@@ -1362,7 +1363,10 @@ int gdn_tc_tiles() {
         if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) { cudaGetLastError(); n = 1; }
         sms_of[dev] = n;
     }
-    return sms_of[dev] >= 2 * HV ? 2 : 1;
+    // four tiles (4 x HV blocks of 2 warps, 32 state columns each: the same bits, every warp's columns are its own) when all of them fit the card in one wave: the 128 blocks of a
+    // 32-value-head shape (Qwen4-35B-A3B at STRATA_GEOMETRY=q4_lite) on a 170 / 188-SM RTX 5090 / RTX PRO 6000; STRATA_GDN_TC_TILES4=0 keeps two (the automatic rule as it was)
+    static const bool tiles4 = [] { const char* v = std::getenv("STRATA_GDN_TC_TILES4"); return v == nullptr || v[0] == '\0' ? kGdnTcTiles4Default : v[0] != '0'; }();
+    return tiles4 && sms_of[dev] >= 4 * HV ? 4 : sms_of[dev] >= 2 * HV ? 2 : 1;
 }
 // the output norm's operands, when the split scan fuses it (see gdn_tc_scan_kernel NORM)
 struct GdnTcNorm {
@@ -1399,6 +1403,7 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
         cudaGetDevice(&dev);
         if (dev >= 0 && dev < 64 && !attrs[ai][dev]) {
             if (split) cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
+            if (split) cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
             if (ai == 2) {
                 cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
                 cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
@@ -1415,7 +1420,9 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
     for (int64_t t0 = 0; t0 < T; t0 += GSB) {
         const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
         gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
-        if (tiles == 2 && split && !nm && np == 3) {
+        if (tiles == 4 && split && !nm && np == 3) {   // 4 x HV blocks of GTC_CW / 4 = 2 warps (64 threads): 32 state columns a block
+            gdn_tc_scan_kernel<false, true, 3, 4><<<HV * 4, GTC_CW * 8, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+        } else if (tiles == 2 && split && !nm && np == 3) {
             gdn_tc_scan_kernel<false, true, 3, 2><<<HV * 2, GTC_CW * 16, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         } else if (nm && split) {
 #define STRATA_TCN(NPV) gdn_tc_scan_kernel<true, true, NPV><<<HV, GTC_CW * 32, kTcScanSmemSplitNorm, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16)

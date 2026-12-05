@@ -6,6 +6,11 @@ stay in the .strata (read by the window through the path in the key qwen4exp.str
 tensor lookups happy.  The GGUF header (model facts, tokenizer, PLE hash tables) is written by qwen4_gguf_meta.py from the .strata's own config,
 the Hugging Face repo's tokenizer-compat files and the PLE GGUF: no Unsloth file is needed.
 
+Q4S_ROT=1 keeps the dense matrices of the activation GEMMs (GDN qkv / z / out, attention q / k / v / o, the indexer, the shared expert, the router and the
+small gates) in the file's own rotated domain, W H128 on K, as EXACT Q8_0 blocks (the file's integer codes and group scales; the scale rounded to fp16) and
+writes the GGUF key qwen4exp.dense_rot = 1: the Metal window then FWHT-128 rotates every prepared activation they read (q4m_act_rot), the prompt chain
+de-rotates the fp16 weights per chunk (q4m_unrot_f16).  Ultra: Q8_0 bytes instead of BF16 at the file's own numbers.  Not with the Loop adapter.
+
     python qwen4_strata_to_gguf.py --strata Qwen4-35B-A3B-Compact.strata --hf-dir HFDIR --ple-gguf Qwen4-35B-A3B-PLE-Q4.gguf --out Compact.gguf
         [--check-template UNSLOTH_TRUNK.gguf]   compare the header key by key with another qwen4exp GGUF and stop when anything differs
         [--layers N] [--alignment 16384] [--manifest manifest.json]   (the manifest is read from the file with zstandard, or from this JSON)
@@ -76,6 +81,11 @@ w.data_alignment = int(A.alignment)
 meta.write(w, ents)
 w.add_key_value("qwen4exp.strata_experts", os.path.abspath(A.strata), gguf.GGUFValueType.STRING)
 w.add_key_value("qwen4exp.strata_tier", S.manifest.get("tier", ""), gguf.GGUFValueType.STRING)
+# Q4S_ROT=1: the dense matrices the activations of a prepared-activation GEMM group read stay in the file's own rotated domain (W H128 on K: exact, Q8_0 blocks of the
+# file's integer codes and group scales) instead of being un-rotated and widened; the engine then FWHT-128 rotates those activations (window.cpp act_rot).
+ROT = os.environ.get("Q4S_ROT", "0") == "1"
+if ROT:
+    w.add_key_value("qwen4exp.dense_rot", "1", gguf.GGUFValueType.STRING)
 
 keep = []     # arrays must outlive write_tensors_to_file
 n_t = 0
@@ -96,10 +106,25 @@ if DENSE == "auto":
     DENSE = "bf16" if S.manifest.get("tier", "") == "ultra" else "q8_0"
 
 
+# Q4S_Q8=gdn,qsa,shared,hc: those classes of dense matrices as Q8_0 even where DENSE is bf16 (a per-class trade of bytes against KL, for Ultra)
+Q8CLS = set(c for c in os.environ.get("Q4S_Q8", "").split(",") if c)
+# (no class is Q8_0 by default for Ultra until the exact route lands: Q4S_Q8=gdn,qsa,shared gives decode 79 -> 96 tok/s at golden KL +3.3 % -> +8.1 %)
+
+
+def cls_of(name):
+    if "hc_" in name:
+        return "hc"
+    if "shexp" in name:
+        return "shared"
+    if "attn_qkv" in name or "attn_gate" in name or "ssm_" in name:
+        return "gdn"
+    return "qsa"
+
+
 def put_mat(name, a, q8=False):   # q8: this tensor as Q8_0 whatever the dense format (the engine's native head wants a Q8_0 / K-quant output.weight)
     global n_t
     a = np.ascontiguousarray(a, dtype=np.float32)
-    if (DENSE == "q8_0" or q8) and a.shape[-1] % 32 == 0:
+    if (DENSE == "q8_0" or q8 or cls_of(name) in Q8CLS) and a.shape[-1] % 32 == 0:
         q = np.ascontiguousarray(quantize(a, gguf.GGMLQuantizationType.Q8_0))
         keep.append(q)
         w.add_tensor(name, q, raw_dtype=gguf.GGMLQuantizationType.Q8_0)
@@ -128,6 +153,45 @@ def dense(name):
     return unrot(S.get(LM + name))
 
 
+def sk_rt(name):   # a trunk tensor in the file's own (rotated) domain: ("q", qi int8 [R, K], dd [R, K / 64]) for an S_K tensor (weight = qi * dd), else ("f", float array)
+    t = S.tensors[LM + name]
+    if t["format"] in q4s.SB_BYTES and t["format"] != "S2_E8P":
+        qi, dd = q4s.decode_sk_parts(S.raw(LM + name), t["format"])
+        R, K = t["shape"]
+        return ("q", qi.reshape(R, K), dd.reshape(R, K // 64))
+    return ("f", S.get(LM + name))
+
+
+def put_rt(name, x):   # exact Q8_0: blocks of 32 codes, each with its 64-group's scale rounded to fp16
+    global n_t
+    if x[0] != "q":
+        put_mat(name, x[1])
+        return
+    qi, dd = x[1], x[2]
+    R, K = qi.shape
+    d16 = np.repeat(dd, 2, axis=1).astype(np.float16).view(np.uint8).reshape(R, K // 32, 2)
+    blk = np.concatenate([d16, qi.reshape(R, K // 32, 32).view(np.uint8)], axis=2).reshape(R, K // 32 * 34)
+    blk = np.ascontiguousarray(blk)
+    keep.append(blk)
+    w.add_tensor(name, blk, raw_dtype=gguf.GGMLQuantizationType.Q8_0)
+    n_t += 1
+
+
+def mat(gname, fname, f=None):   # one dense matrix: rotated domain (ROT) or un-rotated
+    if ROT:
+        x = sk_rt(fname)
+        if f is not None:
+            x = ("q", f(x[1]), f(x[2])) if x[0] == "q" else ("f", f(x[1]))
+        put_rt(gname, x)
+    else:
+        a = dense(fname)
+        put_mat(gname, f(a) if f is not None else a)
+
+
+def rotk(a):   # a plain (not rotated in the file) tensor read by a rotated activation: W H128 on K
+    return q4s.fwht128_cols(a) if ROT else a
+
+
 t0 = time.time()
 for L in range(NL):
     p = "layers.%d." % L
@@ -137,20 +201,19 @@ for L in range(NL):
         put_mat(b + gg + "_down.weight", dense(p + hf + ".input_mix_weight_down.weight"))
         put_mat(b + gg + "_up.weight", dense(p + hf + ".input_mix_weight_up.weight"))
         put_mat(b + gg + "_inject.weight", dense(p + hf + ".block_inject_weight.weight"))
-    put_f32(b + "ffn_gate_inp.weight", S.get(LM + p + "mlp.gate.weight"))
-    put_f32(b + "ffn_gate_inp_shexp.weight", S.get(LM + p + "mlp.shared_expert_gate.weight").reshape(-1))
-    put_mat(b + "ffn_gate_shexp.weight", dense(p + "mlp.shared_expert.gate_proj.weight"))
-    put_mat(b + "ffn_up_shexp.weight", dense(p + "mlp.shared_expert.up_proj.weight"))
-    put_mat(b + "ffn_down_shexp.weight", dense(p + "mlp.shared_expert.down_proj.weight"))
+    put_f32(b + "ffn_gate_inp.weight", rotk(S.get(LM + p + "mlp.gate.weight")))
+    put_f32(b + "ffn_gate_inp_shexp.weight", rotk(S.get(LM + p + "mlp.shared_expert_gate.weight").reshape(-1)))
+    mat(b + "ffn_gate_shexp.weight", p + "mlp.shared_expert.gate_proj.weight")
+    mat(b + "ffn_up_shexp.weight", p + "mlp.shared_expert.up_proj.weight")
+    mat(b + "ffn_down_shexp.weight", p + "mlp.shared_expert.down_proj.weight")
     if (L + 1) % 4 != 0:   # GDN
         q = p + "linear_attn."
-        qkv = dense(q + "in_proj_qkv.weight")
-        qkv = np.concatenate([qkv[:4096], qkv[4096:].reshape(32, 128, -1)[JP].reshape(4096, -1)], axis=0)
-        put_mat(b + "attn_qkv.weight", qkv)
-        put_mat(b + "attn_gate.weight", dense(q + "in_proj_z.weight").reshape(32, 128, -1)[JP].reshape(4096, -1))
-        put_mat(b + "ssm_out.weight", dense(q + "out_proj.weight").reshape(2048, 32, 128)[:, JP, :].reshape(2048, 4096))
-        put_mat(b + "ssm_alpha.weight", S.get(LM + q + "in_proj_a.weight")[JP])
-        put_mat(b + "ssm_beta.weight", S.get(LM + q + "in_proj_b.weight")[JP])
+        mat(b + "attn_qkv.weight", q + "in_proj_qkv.weight",
+            lambda a: np.concatenate([a[:4096], a[4096:].reshape(32, 128, -1)[JP].reshape(4096, -1)], axis=0))
+        mat(b + "attn_gate.weight", q + "in_proj_z.weight", lambda a: a.reshape(32, 128, -1)[JP].reshape(4096, -1))
+        mat(b + "ssm_out.weight", q + "out_proj.weight", lambda a: a.reshape(2048, 32, -1)[:, JP, :].reshape(2048, -1))   # (the 128-blocks of K by head)
+        put_mat(b + "ssm_alpha.weight", rotk(S.get(LM + q + "in_proj_a.weight")[JP]))
+        put_mat(b + "ssm_beta.weight", rotk(S.get(LM + q + "in_proj_b.weight")[JP]))
         put_f32(b + "ssm_a", (-np.exp(S.get(LM + q + "A_log")))[JP])
         put_f32(b + "ssm_dt.bias", S.get(LM + q + "dt_bias")[JP])
         cv = S.get(LM + q + "conv1d.weight").reshape(8192, 4)
@@ -159,15 +222,14 @@ for L in range(NL):
         put_f32(b + "ssm_norm.weight", S.get(LM + q + "norm.weight"))
     else:
         a = p + "self_attn."
-        put_mat(b + "attn_q.weight", dense(a + "q_proj.weight"))
-        put_mat(b + "attn_k.weight", dense(a + "k_proj.weight"))
-        put_mat(b + "attn_v.weight", dense(a + "v_proj.weight"))
-        put_mat(b + "attn_output.weight", dense(a + "o_proj.weight"))
+        mat(b + "attn_q.weight", a + "q_proj.weight")
+        mat(b + "attn_k.weight", a + "k_proj.weight")
+        mat(b + "attn_v.weight", a + "v_proj.weight")
+        mat(b + "attn_output.weight", a + "o_proj.weight")
         put_f32(b + "attn_q_norm.weight", 1.0 + S.get(LM + a + "q_norm.weight"))
         put_f32(b + "attn_k_norm.weight", 1.0 + S.get(LM + a + "k_norm.weight"))
-        ix = dense(a + "indexer.index_qk_proj.weight")
-        put_mat(b + "indexer.q_proj.weight", ix[:512])
-        put_mat(b + "indexer.k_proj.weight", ix[512:])
+        mat(b + "indexer.q_proj.weight", a + "indexer.index_qk_proj.weight", lambda x: x[:512])
+        mat(b + "indexer.k_proj.weight", a + "indexer.index_qk_proj.weight", lambda x: x[512:])
         put_f32(b + "indexer.q_norm.weight", 1.0 + S.get(LM + a + "indexer.q_layernorm.weight"))
         put_f32(b + "indexer.k_norm.weight", 1.0 + S.get(LM + a + "indexer.k_layernorm.weight"))
     if L == 1:

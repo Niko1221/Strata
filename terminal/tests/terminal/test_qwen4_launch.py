@@ -434,7 +434,7 @@ class Quants(unittest.TestCase):
                 menu = cat.contexts_for(FAM, b)
                 self.assertIn(524288, menu, b)                                              # 512K
                 self.assertEqual(menu, qwen4_fit.contexts_for(b), b)                              # one maximum per source: 1M for the GGUF builds, 512K for the .strata builds
-                self.assertEqual(1048576 in menu, b in F.GGUF_BUILDS, b)
+                self.assertEqual(1048576 in menu, b in F.GGUF_BUILDS, b)                    # 1M for the GGUF builds; the .strata tiers stop at 512K with the released engines (qwen4_family.ENGINE_FEATURE_MIN)
                 self.assertEqual(cat.model_name_of(FAM, b), "qwen4-35b-a3b-" + b.lower())
                 self.assertEqual(cat.model_folder(Path(d), FAM, b), Path(d) / "models" / FAM)   # one folder for every build: the shared shard 2 and picture reader are found
             self.assertEqual(S.context_label(524288), "512K")
@@ -461,9 +461,9 @@ class Quants(unittest.TestCase):
             with self.subTest(build=b), tempfile.TemporaryDirectory() as td:
                 td = Path(td)
                 trunk = td / F.gguf_trunk_view(b)
-                for name in (trunk.name, F.LOOP_FILE, F.GGUF_FILES["shard2"][0]):
+                for name in (trunk.name, F.LOOP_FILE, F.gguf_files(b)["shard2"][0]):
                     (td / name).write_bytes(b"x")
-                base = {**BASE, "model_name": F.model_key(b), "args": ["--native", str(trunk), "--native-dense-gguf", str(trunk), "--ple-gguf", str(td / F.GGUF_FILES["shard2"][0]), "--kv", "int8",
+                base = {**BASE, "model_name": F.model_key(b), "args": ["--native", str(trunk), "--native-dense-gguf", str(trunk), "--ple-gguf", str(td / F.gguf_files(b)["shard2"][0]), "--kv", "int8",
                                                                       "--max-context", "131072", "--spec", "2"]}
                 for ctx in (524288, 1048576):
                     chosen = S.LaunchSettings(family=FAM, model=b, port=8123, context=ctx, loop="on")
@@ -486,9 +486,9 @@ class Quants(unittest.TestCase):
                 for name in (model.name, F.LOOP_FILE):
                     (td / name).write_bytes(b"x")
                 base = {**BASE, "model_name": F.model_key(b), "args": ["--native", str(model), "--ctx", "32768"]}
-                for ctx in (524288, 1048576):                   # one maximum per source: a 1M ask is written as 512K for a .strata build
+                for ctx in (524288, 1048576):                   # one maximum per source: the .strata tiers stop at 512K with the released engines (qwen4_fit.max_context_for)
                     chosen = S.LaunchSettings(family=FAM, model=b, port=8123, context=ctx, loop="on")
-                    self.assertEqual(value(R.apply_choices(base, chosen)["args"], "--max-ctx"), "524288", b)
+                    self.assertEqual(value(R.apply_choices(base, chosen)["args"], "--max-ctx"), str(min(ctx, qwen4_fit.max_context_for(b))), b)
                     cfg = R.derive_config(base, chosen, bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
                     self.assertEqual(cfg[F.LOOP_CONFIG_KEY], str(td / F.LOOP_FILE), b)
 
@@ -498,7 +498,7 @@ class Quants(unittest.TestCase):
                 td = Path(td)
                 folder = td / "models" / FAM
                 folder.mkdir(parents=True)
-                for name in (F.gguf_trunk_view(b), F.GGUF_FILES["shard2"][0], F.GGUF_FILES["mmproj"][0]):
+                for name in (F.gguf_trunk_view(b), F.gguf_files(b)["shard2"][0], F.GGUF_FILES["mmproj"][0]):
                     (folder / name).write_bytes(b"x")
                 (folder / F.GGUF_MTP_RT).mkdir()
                 tag = F.model_key(b)
@@ -509,7 +509,7 @@ class Quants(unittest.TestCase):
                                            pack_name=tag)
                 self.assertEqual(problems, [], b)
                 self.assertEqual(value(cfg["args"], "--native"), str(folder / F.gguf_trunk_view(b)))
-                self.assertEqual(value(cfg["args"], "--ple-gguf"), str(folder / F.GGUF_FILES["shard2"][0]))
+                self.assertEqual(value(cfg["args"], "--ple-gguf"), str(folder / F.gguf_files(b)["shard2"][0]))
                 self.assertEqual(value(cfg["args"], "--max-context"), "1048576")
                 self.assertEqual(cfg["model_name"], tag)
                 self.assertEqual(cfg["exe"], "component:strata-q4-lite")
@@ -544,7 +544,7 @@ class Quants(unittest.TestCase):
                 cat.installed_config.return_value = None
                 st = modelstate.assess(cat, FAM, b, vision="on", data_dir=td, rows=[], mtp="auto", use_installed=False)
                 self.assertEqual([p.kind for p in st.parts], ["weights", "mtp", "mmproj"], b)
-                (folder / F.GGUF_FILES["shard2"][0]).write_bytes(b"x")                              # the shared shard 2 alone does not complete this quant
+                (folder / F.gguf_files(b)["shard2"][0]).write_bytes(b"x")                              # a shard 2 alone does not complete this quant
                 (folder / F.GGUF_FILES["mmproj"][0]).write_bytes(b"x")
                 self.assertIn("weights", [p.kind for p in modelstate.assess(cat, FAM, b, vision="on", data_dir=td, rows=[], mtp="off", use_installed=False).parts], b)
                 (folder / F.gguf_files(b)["shard1"][0]).write_bytes(b"x")

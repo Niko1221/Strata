@@ -18,6 +18,8 @@
 #include "q4_serve.hpp"
 #include "q4_tier.hpp"
 #include "q4_mtp.hpp"
+#include "q4_batch.hpp"
+#include "q4_serve_batch.hpp"
 #include "q4_elastic.hpp"
 #include "strata/core/vmm.hpp"
 #include "q4_kv_elastic.hpp"
@@ -61,30 +63,39 @@ struct Opts {
 #else
     int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;
 #endif
+    bool chunk_set = false;   // --chunk / --max-tokens given: the card-size default below does not apply
     bool spec_host = false, spec_eager = false, info = false, version = false, capture = false, nan_check = true, profile = false;
     // --serve (q4_serve.hpp) and the flags of features that are not built yet (accepted, ignored, noted on stderr)
     bool serve = false;
-    std::string eos_csv;
+    std::string eos_csv, bench_win;
+    int reps = 20;
     std::vector<std::string> ignored;   // "--flag [value]" words that were accepted and ignored
     // the 12 GB fit (q4_tier.hpp)
     double vram_budget_gb = -1.0;       // --vram-budget GB: VRAM for the routed experts (default: what is left on the card minus the reserve)
     double expert_frac = -1.0;          // --expert-frac F: measurement, F of the expert bytes in VRAM
     uint64_t vram_reserve_mb = 640;     // --vram-reserve MB
+    int parallel = 1;                   // --parallel N (--batch / --slots): batch slots
+    bool par_test = false;
     int embed_host = -1;                // --embed-host on|off|auto
     std::string expert_order = "strp";  // --expert-order strp|id
     // Q4-ELASTIC (q4_elastic.hpp): experts in a virtual range (the card holds a prefix, the rest is pinned RAM) and KV pools that grow from the coldest experts' chunks
     int elastic = -1;                   // --elastic on|kv|off|auto (default auto: on when the driver has virtual memory; kv: only the KV pools are elastic, chunks from the driver)
     int vram_cap_mib = 0;               // --vram-cap-mib N: tests: an emulated card of N MiB (a ballast holds the rest)
+    bool kv_init_set = false;
     int kv_init_cells = 8192;           // --kv-init-cells N: KV cells mapped at start with --elastic
     int ring_slots = 0;                 // --ring-slots N: slots of the SSD tier's pinned ring (default 1024)
-    long long ram_budget_mib = -1;      // --ram-budget-mib N: pinned RAM the expert tier may hold; the coldest experts beyond it are read from the model file (the SSD tier). -1 auto: physical RAM less 10 GiB; 0: no limit
+    std::string ple_io = "auto";         // --ple-io auto|direct|ram|mmap: the PLE (engram) table. auto: locked in RAM when it fits the RAM left after the experts, else read from the drive; direct: always the drive; ram: always RAM
+    long long test_pin_limit_mib = 0;   // --test-pin-limit-mib N: test hook, a pinned request above N MiB fails (the fail-soft shrink of the RAM tier)
+    int usage_swaps = 64;               // --usage-swaps N: swaps per round of the runtime expert usage tracking (0 = off)
+    std::string usage_profile = "auto"; // --usage-profile PATH|auto|off: the per-user profile of the experts the runs really used (auto: STRATA_HOME/q4lite-usage/<model file>.bin)
+    long long ram_budget_mib = -1;      // --ram-budget-mib N: pinned RAM the expert tier may hold; the coldest experts beyond it are read from the model file (the SSD tier). -1 auto: physical RAM less --ram-reserve-mib (2 GiB); 0: no limit
 };
 
 // flags the app / Control pass that this build does not use yet: value = how many arguments follow (Q4-APP's table ENGINE_FILE_FLAGS and the generic server flags)
 int ignored_flag_arity(const std::string& a) {
     static const struct { const char* f; int n; } tab[] = {
         {"--vision", 1}, {"--loop", 1}, {"--loop-file", 1}, {"--loop-adapter", 1}, {"--loop-passes", 1}, {"--loop-coda", 1}, {"--loop-direct-t1", 0},
-        {"--spec-min-p", 1}, {"--conversation-cache-mib", 1}, {"--ple-io", 1}, {"--threads", 1}, {"--batch", 1},
+        {"--spec-min-p", 1}, {"--conversation-cache-mib", 1}, {"--threads", 1},   // (--ple-io is a real flag since strp; --batch is --parallel's alias)
         {"--logits-rows", 1}, {"--kv-init", 1}, {"--tail-role-token", 1}, {"--session-save-reclaim", 0}, {"--no-mmap", 0}, {"--ple-ram", 0}};
     for (const auto& t : tab) if (a == t.f) return t.n;
     return -1;
@@ -106,6 +117,15 @@ std::vector<int> parse_ids(const std::string& s) {
     return v;
 }
 
+// The RAM the engine may pin for experts and the PLE table: the physical RAM less what the system keeps.  The owner's rule (12-04) is RAM before the drive: the reserve is 2 GiB, or what the app asks for
+// with --ram-reserve-mib (20 % of the RAM when the user picks "leave room for my work"); 0 (no limit) only when the RAM is unknown.
+uint64_t g_ram_reserve_mib = 2048;
+uint64_t auto_ram_budget(uint64_t phys) {
+    if (phys == 0) return 0;
+    const uint64_t reserve = g_ram_reserve_mib << 20;
+    return phys > reserve + (1ull << 30) ? phys - reserve : (1ull << 30);
+}
+
 bool parse_args(int argc, char** argv, Opts& o) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -113,23 +133,32 @@ bool parse_args(int argc, char** argv, Opts& o) {
         if (a == "--model" || a == "--native") o.model = next();
         else if (a == "--ple-gguf") o.ple = next();
         else if (a == "--serve") o.serve = true;
-        else if (a == "--chunk") o.max_tokens = std::atoi(next());
+        else if (a == "--chunk") { o.max_tokens = std::atoi(next()); o.chunk_set = true; }
         else if (a == "--max-context") o.max_ctx = std::atoi(next());
         else if (a == "--gpu") o.device = std::atoi(next());
         else if (a == "--eos") o.eos_csv = next();
         else if (a == "--vram-budget") o.vram_budget_gb = std::atof(next());
         else if (a == "--expert-frac") o.expert_frac = std::atof(next());
-        else if (a == "--vram-reserve") o.vram_reserve_mb = static_cast<uint64_t>(std::atoll(next()));
+        else if (a == "--vram-reserve" || a == "--vram-reserve-mib") o.vram_reserve_mb = static_cast<uint64_t>(std::atoll(next()));
         else if (a == "--embed-host") { const std::string v = next(); o.embed_host = v == "on" ? 1 : v == "off" ? 0 : -1; }
         else if (a == "--expert-order") o.expert_order = next();
         else if (a == "--elastic") { const std::string v = next(); o.elastic = (v == "on" || v == "1") ? 1 : (v == "kv" ? 2 : (v == "off" || v == "0") ? 0 : -1); }
         else if (a == "--vram-cap-mib") o.vram_cap_mib = std::atoi(next());
-        else if (a == "--kv-init-cells") o.kv_init_cells = std::atoi(next());
+        else if (a == "--kv-init-cells") { o.kv_init_cells = std::atoi(next()); o.kv_init_set = true; }
         else if (a == "--ram-budget-mib") o.ram_budget_mib = std::atoll(next());
+        else if (a == "--ple-io") o.ple_io = next();
+        else if (a == "--usage-swaps") o.usage_swaps = std::atoi(next());
+        else if (a == "--test-pin-limit-mib") o.test_pin_limit_mib = std::atoll(next());
+        else if (a == "--usage-profile") o.usage_profile = next();
+        else if (a == "--ram-reserve-mib") g_ram_reserve_mib = static_cast<uint64_t>(std::max<long long>(0, std::atoll(next())));
         else if (a == "--ring-slots") o.ring_slots = std::atoi(next());
+        else if (a == "--parallel" || a == "--batch" || a == "--slots") o.parallel = std::atoi(next());   // batch slots (continuous batching); 1 = one request at a time
+        else if (a == "--par-test") o.par_test = true;   // --prompts FILE --gen N --parallel P: the prompts alone, then in batch slots together: per-slot ids compared, aggregate tok/s
         else if (a == "--ids") o.ids_csv = next();
         else if (a == "--ids-file") o.ids_file = next();
         else if (a == "--gen") o.gen = std::atoi(next());
+        else if (a == "--bench-window") o.bench_win = next();
+        else if (a == "--reps") o.reps = std::atoi(next());
         else if (a == "--mtp") o.mtp = next();
         else if (a == "--spec") o.spec = std::atoi(next());
         else if (a == "--spec-eager") o.spec_eager = true;
@@ -143,7 +172,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--prompts") o.prompts = next();
         else if (a == "--jobs") o.jobs = next();
         else if (a == "--out") o.out = next();
-        else if (a == "--max-tokens") o.max_tokens = std::atoi(next());
+        else if (a == "--max-tokens") { o.max_tokens = std::atoi(next()); o.chunk_set = true; }
         else if (a == "--max-ctx") o.max_ctx = std::atoi(next());
         else if (a == "--device") o.device = std::atoi(next());
         else if (a == "--kv") {   // fp16 | int8 | fp8 | k8v4
@@ -188,11 +217,36 @@ void topk_row(const float* lg, int V, int K, int* ids, float* vals, float& lse) 
 }  // namespace
 
 int main(int argc, char** argv) {
+#if !defined(STRATA_USE_HIP)
+    // CUDA 12 loads a kernel's module on its first launch (lazy loading): the first prompt batches pay ~80 ms for it (4K prompt on a 4090: 0.69 s lazy, 0.61 s eager).  Eager loading moves that to the start.
+    // The user's CUDA_MODULE_LOADING wins; STRATA_Q4_LAZY_MODULES=1 keeps CUDA's default.
+    if (!std::getenv("CUDA_MODULE_LOADING") && !std::getenv("STRATA_Q4_LAZY_MODULES")) {
+#ifdef _WIN32
+        _putenv_s("CUDA_MODULE_LOADING", "EAGER");
+#else
+        setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+#endif
+    }
+#endif
     Opts o;
     if (!parse_args(argc, argv, o)) return 2;
     // the MTP drafter (203 MiB weights, 254 MiB experts, 147 MiB scratch + KV) and the graphs of its verify window are allocated AFTER the experts took the card: they come out of the reserve.
     // Measured on a 12 GB RTX 3060: 640 MiB ends with "spec: window graph instantiate: out of memory", 900 MiB runs.
     if (!o.mtp.empty() && o.vram_reserve_mb < 1000) o.vram_reserve_mb = 1000;
+#if defined(STRATA_USE_HIP)
+    // HIP: the serve loop's speculative rounds (SpecDecoder) run on the verify-window GRAPHS, which are off by default on HIP (plain decode is faster without them while the shared expert forks a
+    // second stream).  Without them window_ok() is false and every request decodes plain although the drafter is loaded (#7882: spec=mtp in INFO, no speed-up, no drafts).  With the drafter on, run
+    // the graphs on one stream (the two-stream fork/join breaks hipGraph, 46 vs 129 tok/s greedy MTP on the R9700; one stream + graphs = plain decode speed).  An explicit setting wins.
+    if (o.serve && !o.mtp.empty() && o.spec > 0) {
+#ifdef _WIN32
+        if (!std::getenv("STRATA_Q4_GRAPH")) _putenv_s("STRATA_Q4_GRAPH", "1");
+        if (!std::getenv("STRATA_Q4_ONE_STREAM")) _putenv_s("STRATA_Q4_ONE_STREAM", "1");
+#else
+        setenv("STRATA_Q4_GRAPH", "1", 0);
+        setenv("STRATA_Q4_ONE_STREAM", "1", 0);
+#endif
+    }
+#endif
     if (o.version) { std::printf("strata-q4-lite %s\n", Q4LITE_VERSION); return 0; }
     if (o.model.empty()) { std::fprintf(stderr, "usage: strata-q4-lite --model FILE.strata [--ple-gguf PLE.gguf] (--ids ... | --jobs ... --out DIR | --info)\n"); return 2; }
     if (o.serve) {   // only protocol lines on stdout: keep a dup of it for them, point the process's own stdout (reports) at stderr
@@ -212,6 +266,17 @@ int main(int argc, char** argv) {
         buf << idf.rdbuf();
         o.ids_csv = buf.str();
     }
+#if !defined(STRATA_USE_HIP)
+    if (!o.chunk_set) {
+        // CUDA prefill chunk by card size (0.2.27): a bigger chunk is much faster (16K prompt, int8 path: 256 -> 1024 tokens = 4830 -> 6995 tok/s on a 4090, 925 -> 1223 on a 3060) but its buffers come out of the
+        // experts' VRAM: on a 12 GB RTX 3060 chunk 1024 keeps 82 % of the experts resident (decode 62.4 -> 53.4 tok/s), 512 keeps 95 %.  So: >= 20 GiB cards 1024, 14..20 GiB 512, smaller cards 256.
+        size_t fr = 0, tot = 0;
+        if (cudaSetDevice(o.device) == cudaSuccess && cudaMemGetInfo(&fr, &tot) == cudaSuccess) {
+            const double gib = static_cast<double>(tot) / (1024.0 * 1024.0 * 1024.0);
+            o.max_tokens = gib >= 20.0 ? 1024 : gib >= 14.0 ? 512 : 256;
+        }
+    }
+#endif
     constexpr int kMaxChunk = 4096;   // native_qsa_rms_norm_rope fails above this (found on GB10 with --max-tokens 33000): prefill goes in chunks of at most 4096 tokens until ATTN fixes it
     if (o.max_tokens > kMaxChunk) {
         std::fprintf(stderr, "strata-q4-lite: note: the prefill chunk (--max-tokens / --chunk %d) is clamped to %d tokens (attention kernel limit); longer prompts are fed in several chunks\n", o.max_tokens, kMaxChunk);
@@ -257,6 +322,10 @@ int main(int argc, char** argv) {
     strata::kernels::PleTable ple;
     if (!o.ple.empty()) {
         strata::kernels::PleIoOptions io;
+        if (const char* pm = std::getenv("STRATA_Q4_PLE_IO")) {   // test hook: ram = memory-mapped and locked in RAM, mmap = memory-mapped; default = direct SSD reads
+            if (std::string(pm) == "ram") { io.mode = strata::kernels::PleIo::Mmap; io.lock = true; }
+            else if (std::string(pm) == "mmap") io.mode = strata::kernels::PleIo::Mmap;
+        }
         if (!ple.open(o.ple, err, io)) { std::fprintf(stderr, "PLE open: %s\n", err.c_str()); return 1; }
         std::printf("PLE table %s: %llu rows\n", ple.format(), static_cast<unsigned long long>(ple.rows()));
     }
@@ -266,10 +335,17 @@ int main(int argc, char** argv) {
     eo.kv_format = o.kv_format;
     eo.device = o.device;
     eo.capture = o.capture;
-    if (o.serve) eo.logits_rows = 16;   // the serve loop asks for the last row only
+    if (o.serve || (o.jobs.empty() && !o.capture)) eo.logits_rows = 16;   // the serve loop and the generation modes ask for 1 row (a window: <= 16); the teacher-forced jobs keep max_tokens rows (a 256-row logits buffer is 254 MiB of VRAM)
+    // --parallel N: batch slots (one per concurrent sequence); the Loop runs with one slot.  The logits buffer holds one row per slot for a batched decode step.
+    int slots_asked = std::max(1, std::min(o.parallel, o.max_tokens));
+    if (!o.loop_file.empty() || o.loop_passes >= 2) { if (slots_asked > 1) std::fprintf(stderr, "q4lite: --parallel %d: the Loop runs with one slot\n", slots_asked); slots_asked = 1; }
+    eo.slots = slots_asked;
+    if (slots_asked > 1 && eo.logits_rows < slots_asked) eo.logits_rows = std::max(16, slots_asked);
     eo.profile = o.profile || std::getenv("STRATA_Q4_PROFILE") != nullptr;
     KvElastic kv_el;
-    if (el_mode) { eo.kv_elastic = &kv_el; eo.kv_init_cells = o.kv_init_cells; }
+    if (el_mode) { eo.kv_elastic = &kv_el; eo.kv_init_cells = (slots_asked > 1 && !o.kv_init_set) ? std::min(o.kv_init_cells, 1024) : o.kv_init_cells; }   // --parallel: 1024 cells per slot at start, the pools grow with each slot's context
+    std::vector<std::unique_ptr<KvElastic>> kv_els;   // --parallel with elastic KV: one KvElastic per extra slot (its own virtual pools)
+    if (el_mode && slots_asked > 1) for (int k = 1; k < slots_asked; ++k) { kv_els.emplace_back(new KvElastic); eo.kv_elastic_more.push_back(kv_els.back().get()); }
     if (!o.loop_file.empty() && o.loop_passes == 0) o.loop_passes = 2;   // --loop-adapter FILE alone: the default 2 steps
     if (o.loop_passes >= 2) {   // the owner's Loop; CUDA graphs and MTP are off while it runs
         if (o.loop_file.empty()) { std::fprintf(stderr, "--loop %d needs --loop-file Qwen4-35B-A3B-Loop.safetensors\n", o.loop_passes); return 2; }
@@ -282,24 +358,40 @@ int main(int argc, char** argv) {
     }
     Q4Engine eng;
     if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
+    std::printf("q4lite: mixers state arena %.1f MiB for %d slot(s)\n", eng.state_bytes() / 1048576.0, eng.slots());
     ElasticExperts el_experts;
     if (el_mode == 1) {
         const uint64_t freeb = q4_free_device_bytes(o.device);
         ElasticOptions eopt;
         eopt.floor_bytes = o.vram_reserve_mb * (1ull << 20);
         eopt.path = o.model;
+        eopt.swaps_per_round = std::max(0, o.usage_swaps);
+        eopt.test_pin_limit_bytes = o.test_pin_limit_mib > 0 ? static_cast<uint64_t>(o.test_pin_limit_mib) << 20 : 0;
+        if (o.usage_profile == "auto") {
+            const char* sh = std::getenv("STRATA_HOME");
+            const char* hm = std::getenv("HOME");
+            if (!hm) hm = std::getenv("USERPROFILE");
+            std::string dir = sh && *sh ? std::string(sh) : (hm && *hm ? std::string(hm) + "/.strata" : std::string());
+            std::string base = o.model;
+            const size_t sl = base.find_last_of("/\\");
+            if (sl != std::string::npos) base = base.substr(sl + 1);
+            if (!dir.empty()) eopt.usage_path = dir + "/q4lite-usage/" + base + ".bin";
+        } else if (o.usage_profile != "off") {
+            eopt.usage_path = o.usage_profile;
+        }
         eopt.ring_slots = o.ring_slots;
         eopt.kv_reserve_bytes = kv_el.full_bytes_total() > kv_el.mapped_bytes() ? kv_el.full_bytes_total() - kv_el.mapped_bytes() : 0;
+        for (auto& k : kv_els) eopt.kv_reserve_bytes += k->full_bytes_total() > k->mapped_bytes() ? k->full_bytes_total() - k->mapped_bytes() : 0;   // every slot can grow to the full context
         if (o.ram_budget_mib >= 0) eopt.ram_budget_bytes = static_cast<uint64_t>(o.ram_budget_mib) << 20;
         else {   // auto: leave 10 GiB of the physical RAM to the system, the PLE table's reads and the rest; fewer than that and nothing is held back
-            const uint64_t phys = strata::platform::total_physical_memory();
-            eopt.ram_budget_bytes = phys > (14ull << 30) ? phys - (10ull << 30) : 0;
+            eopt.ram_budget_bytes = auto_ram_budget(strata::platform::total_physical_memory());
         }
         if (o.vram_budget_gb >= 0.0) eopt.vram_cap_bytes = static_cast<uint64_t>(o.vram_budget_gb * 1073741824.0);
         std::string how = "expert id order";
         if (o.expert_order != "id" && !expert_hot_order(f, eopt.order, how)) { std::fprintf(stderr, "expert order: %s\n", how.c_str()); return 1; }
         if (!el_experts.init(f, model, eopt, err)) { std::fprintf(stderr, "elastic experts: %s\n", err.c_str()); return 1; }
         kv_el.set_source(&el_experts);
+        for (auto& k : kv_els) k->set_source(&el_experts);
         if (model.stager) eng.set_graphs(false);   // the SSD tier syncs the stream at every MoE layer
         std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB (elastic)\n", model.experts_vram, model.expert_vram_bytes / 1073741824.0,
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
@@ -322,6 +414,33 @@ int main(int argc, char** argv) {
         std::printf("%s, packed S8 copies %.2f GiB%s\n", model.report().c_str(), model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
     }
 
+    // ---- the PLE (engram) table: RAM before the drive.  The experts took their share of the RAM budget first (they are read hundreds of times a token, the table 16 rows); when the table fits what is
+    // left it is locked in RAM, otherwise its rows are read from the drive (4 KiB direct reads with a row cache).
+    if (!o.ple.empty() && o.ple_io != "direct") {
+        const uint64_t phys = strata::platform::total_physical_memory();
+        const uint64_t cap = o.ram_budget_mib > 0 ? static_cast<uint64_t>(o.ram_budget_mib) << 20 : auto_ram_budget(phys);
+        const uint64_t pinned = el_mode == 1 ? el_experts.pinned_bytes() : model.expert_host_bytes;
+        const uint64_t room = cap > pinned ? cap - pinned : 0;
+        const uint64_t need = ple.table_bytes();
+        if (o.ple_io == "ram" || o.ple_io == "mmap" || (cap > 0 && need + (1ull << 30) <= room)) {
+            strata::kernels::PleIoOptions rio;
+            rio.mode = strata::kernels::PleIo::Mmap;
+            rio.lock = o.ple_io != "mmap";   // mmap: mapped, not locked (the OS file cache holds the pages as far as the RAM allows)
+            ple.close();
+            std::string perr;
+            if (ple.open(o.ple, perr, rio) && (ple.locked() || o.ple_io == "mmap")) {
+                std::printf("PLE table: %s in RAM (%.1f GiB; RAM budget %.1f GiB, experts pinned %.1f GiB)\n", ple.locked() ? "locked" : "mapped", need / 1073741824.0, cap / 1073741824.0, pinned / 1073741824.0);
+            } else {
+                std::fprintf(stderr, "PLE table: the lock in RAM failed (%s): reading rows from the drive\n", perr.c_str());
+                ple.close();
+                strata::kernels::PleIoOptions dio;
+                if (!ple.open(o.ple, err, dio)) { std::fprintf(stderr, "PLE open: %s\n", err.c_str()); return 1; }
+            }
+        } else {
+            std::printf("PLE table: stays on the drive (%.1f GiB needs more than the %.1f GiB of the RAM budget left after the experts)\n", need / 1073741824.0, room / 1073741824.0);
+        }
+    }
+
     const int V = model.cfg.V;
     Q4Mtp mtp;
     const bool use_mtp = !o.mtp.empty();
@@ -334,6 +453,65 @@ int main(int argc, char** argv) {
         mtp.set_head_rows(o.mtp_vocab);
         if (o.mtp_screen && !mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }
         std::printf("%s\n", mtp.report().c_str());
+    }
+    if (!o.bench_win.empty()) {   // --bench-window N1,N2,..  [--reps R]: the cost of a graph verify window of N tokens (the greedy continuation of the first prompt, all accepted), in ms per window
+        std::vector<int> ids = parse_ids(o.ids_csv);
+        if (ids.empty() && !o.prompts.empty()) { std::ifstream pf(o.prompts); std::string line; if (std::getline(pf, line)) ids = parse_ids(line); }
+        if (ids.empty()) { std::fprintf(stderr, "--bench-window needs --ids or --prompts\n"); return 2; }
+        std::vector<int> ns = parse_ids(o.bench_win);
+        const int reps = std::max(1, o.reps);
+        int maxn = 2;
+        for (int n : ns) maxn = std::max(maxn, n);
+        const int G = (reps + 3) * maxn + 8;
+        auto prefill = [&](int& cur) -> bool {
+            eng.reset();
+            size_t done = 0;
+            while (done < ids.size()) {
+                const int n = static_cast<int>(std::min<size_t>(o.max_tokens, ids.size() - done));
+                const bool last = done + n == ids.size();
+                if (!eng.forward(ids.data() + done, n, last ? 1 : 0, nullptr, err, last ? &cur : nullptr)) return false;
+                done += n;
+            }
+            return true;
+        };
+        int cur = -1;
+        if (!prefill(cur)) { std::fprintf(stderr, "bench prefill: %s\n", err.c_str()); return 1; }
+        std::vector<int> g;
+        g.push_back(cur);
+        for (int i = 1; i < G; ++i) {
+            int nxt = -1;
+            if (!eng.forward(&cur, 1, 1, nullptr, err, &nxt)) { std::fprintf(stderr, "bench forward: %s\n", err.c_str()); return 1; }
+            cur = nxt;
+            g.push_back(cur);
+        }
+        {   // plain decode time of the same tokens, for the ratio
+            if (!prefill(cur)) return 1;
+            const auto t0 = std::chrono::steady_clock::now();
+            int nxt = -1;
+            for (int i = 0; i < 64; ++i) { if (!eng.forward(&cur, 1, 1, nullptr, err, &nxt)) return 1; cur = nxt; }
+            std::printf("bench: plain decode step %.3f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 64.0);
+        }
+        for (int n : ns) {
+            if (n < 2 || n > 16 || !eng.window_ok(n)) { std::printf("bench: window N=%d not available\n", n); continue; }
+            if (!prefill(cur)) return 1;
+            size_t at = 0;   // g[at] is the token the next window starts with
+            double tot = 0;
+            int timed = 0, full = 0;
+            for (int r = 0; r < reps + 2; ++r) {
+                if (at + n >= g.size()) break;
+                const auto t0 = std::chrono::steady_clock::now();
+                if (!eng.spec_launch(g.data() + at, n, err)) { std::fprintf(stderr, "bench window: %s\n", err.c_str()); return 1; }
+                cudaStreamSynchronize(eng.stream());
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                int keep = 0;
+                cudaMemcpy(&keep, eng.spec_dev().keep, sizeof(int), cudaMemcpyDeviceToHost);
+                eng.spec_finish(keep);
+                at += static_cast<size_t>(std::max(1, keep));
+                if (r >= 2) { tot += ms; ++timed; full += keep == n; }
+            }
+            std::printf("bench: window N=%d: %.3f ms per window over %d windows (%d fully accepted)\n", n, timed ? tot / timed : 0.0, timed, full);
+        }
+        return 0;
     }
     if (o.serve) {
         ServeCfg sc;
@@ -359,7 +537,16 @@ int main(int argc, char** argv) {
         if (sl != std::string::npos) sc.model_base = sc.model_base.substr(sl + 1);
         for (char& ch : sc.model_base) if (ch == ' ') ch = '_';
         if (use_mtp) { sc.mtp = &mtp; sc.spec_k = std::min(3, std::max(1, o.spec)); }
+        sc.slots = eng.slots();
+        if (sc.slots > 1) return q4_serve_batch(eng, sc);   // --parallel N: continuous batching (q4_serve_batch.hpp)
         return q4_serve(eng, sc);
+    }
+    if (o.par_test && !o.prompts.empty()) {   // --parallel P --par-test --prompts FILE --gen N: lone runs against the batch slots
+        std::vector<std::vector<int>> pl;
+        std::ifstream pf(o.prompts);
+        std::string ln;
+        while (std::getline(pf, ln)) { std::vector<int> v = parse_ids(ln); if (!v.empty()) pl.push_back(std::move(v)); }
+        return par_selftest(eng, pl, o.gen, o.max_tokens);
     }
     if (!o.ids_csv.empty() || !o.prompts.empty()) {
         std::vector<std::vector<int>> plist;
@@ -462,6 +649,80 @@ int main(int argc, char** argv) {
     if (!o.jobs.empty()) {
         std::ifstream jf(o.jobs);
         if (!jf) { std::fprintf(stderr, "cannot read %s\n", o.jobs.c_str()); return 1; }
+        if (eng.slots() > 1) {   // --jobs with --parallel N: the same teacher-forced golden through the batch slots (N probes at a time: each probe's continuation is fed one token per batched decode step)
+            struct JobB { std::string id; std::vector<int> ids; int co = 0, rows = 160; };
+            std::vector<JobB> all;
+            std::string ln;
+            while (std::getline(jf, ln)) {
+                if (ln.find_first_not_of(" \t\r\n") == std::string::npos) continue;
+                strata::ling32::json::JVal j = strata::ling32::json::json_parse(ln);
+                JobB jb;
+                jb.id = j.at("id").str();
+                for (const auto& v : j.at("full_ids").a) jb.ids.push_back(static_cast<int>(v.i()));
+                jb.co = static_cast<int>(j.at("cont_offset").i());
+                jb.rows = j.get("rows") ? static_cast<int>(j.at("rows").i()) : 160;
+                if (jb.co + jb.rows > static_cast<int>(jb.ids.size()) - 1) { std::fprintf(stderr, "job %s: bad cont_offset / rows\n", jb.id.c_str()); return 1; }
+                all.push_back(std::move(jb));
+            }
+            const int K = std::min(o.top, V), S = eng.slots();
+            int n_jobs = 0;
+            for (size_t g0 = 0; g0 < all.size(); g0 += S) {
+                const size_t g1 = std::min(all.size(), g0 + static_cast<size_t>(S));
+                const int G = static_cast<int>(g1 - g0);
+                std::vector<std::vector<int32_t>> tid(G);
+                std::vector<std::vector<float>> tlg(G), tlse(G);
+                std::vector<char> nan(G, 0);
+                int maxrows = 0;
+                for (int i = 0; i < G; ++i) {
+                    const JobB& jb = all[g0 + i];
+                    tid[i].resize(static_cast<size_t>(jb.rows) * K);
+                    tlg[i].resize(static_cast<size_t>(jb.rows) * K);
+                    tlse[i].resize(jb.rows);
+                    maxrows = std::max(maxrows, jb.rows);
+                    eng.select_slot(i);
+                    eng.reset();
+                    for (int a = 0; a < jb.co;) {   // the prompt: ordinary prefill chunks
+                        const int n = std::min(o.max_tokens, jb.co - a);
+                        if (!eng.forward(jb.ids.data() + a, n, 0, nullptr, err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+                        a += n;
+                    }
+                }
+                eng.select_slot(0);
+                std::vector<int> slots_v, toks_v;
+                std::vector<float> lgb;
+                for (int r = 0; r < maxrows; ++r) {
+                    slots_v.clear();
+                    toks_v.clear();
+                    for (int i = 0; i < G; ++i) if (r < all[g0 + i].rows) { slots_v.push_back(i); toks_v.push_back(all[g0 + i].ids[all[g0 + i].co + r]); }
+                    if (!eng.forward_batch(slots_v.data(), toks_v.data(), static_cast<int>(slots_v.size()), &lgb, err)) { std::fprintf(stderr, "forward_batch: %s\n", err.c_str()); return 1; }
+                    for (size_t q = 0; q < slots_v.size(); ++q) {
+                        const int i = slots_v[q];
+                        const float* l = lgb.data() + q * static_cast<size_t>(V);
+                        for (int x = 0; x < V && !nan[i]; ++x) if (!std::isfinite(l[x])) nan[i] = 1;
+                        topk_row(l, V, K, tid[i].data() + static_cast<size_t>(r) * K, tlg[i].data() + static_cast<size_t>(r) * K, tlse[i][r]);
+                    }
+                }
+                for (int i = 0; i < G; ++i) {
+                    const JobB& jb = all[g0 + i];
+                    if (!o.out.empty()) {
+                        const std::string base = o.out + "/" + jb.id;
+                        std::ofstream b(base + ".tf.bin", std::ios::binary);
+                        const int32_t hdr[2] = {jb.rows, K};
+                        b.write(reinterpret_cast<const char*>(hdr), sizeof hdr);
+                        b.write(reinterpret_cast<const char*>(tid[i].data()), tid[i].size() * 4);
+                        b.write(reinterpret_cast<const char*>(tlg[i].data()), tlg[i].size() * 4);
+                        b.write(reinterpret_cast<const char*>(tlse[i].data()), tlse[i].size() * 4);
+                        std::ofstream gj(base + ".gen.json");
+                        gj << "{\"nan\": " << (nan[i] ? "true" : "false") << "}\n";
+                    }
+                    ++n_jobs;
+                }
+                std::printf("jobs %zu..%zu done through %d batch slots\n", g0, g1 - 1, S);
+                std::fflush(stdout);
+            }
+            std::printf("%d jobs done (batched)\n", n_jobs);
+            return 0;
+        }
         std::string line;
         int n_jobs = 0;
         while (std::getline(jf, line)) {

@@ -159,6 +159,10 @@ def parser() -> argparse.ArgumentParser:
     components_engine.add_argument("--output", choices=("human", "json"), default="human")
     from strata_cli import update_cmd
     update_parsers = update_cmd.add_parsers(sp, components_sp)
+    from strata_cli import scan_cmd
+    scan_cmd.add_parsers(sp)
+    from strata_cli import downloads_cmd
+    downloads_cmd.add_parsers(sp)
     models = sp.add_parser("models", help="inspect setup-written local model run configs")
     models_sp = models.add_subparsers(dest="models_command", required=True)
     models_list = models_sp.add_parser("list", help="list local installed-model config candidates")
@@ -190,6 +194,12 @@ def parser() -> argparse.ArgumentParser:
     models_remove.add_argument("--install-dir", help="absolute path to a Strata installation")
     models_remove.add_argument("--yes", action="store_true", help="do it; without it nothing is removed and the command only says what would be")
     models_remove.add_argument("--output", choices=("human", "json"), default="human")
+    models_reset = models_sp.add_parser("reset", help="put one model back to Strata's current defaults without uninstalling anything: its run config (with the options an older "
+                                                      "version or you added), tuning presets and saved tuning go; model files, packs and engines stay")
+    models_reset.add_argument("model_id", help="the model's id, as `strata models list` shows it")
+    models_reset.add_argument("--install-dir", help="absolute path to a Strata installation")
+    models_reset.add_argument("--yes", action="store_true", help="do it; without it nothing is removed and the command only says what would be")
+    models_reset.add_argument("--output", choices=("human", "json"), default="human")
     models_move = models_sp.add_parser("move", help="move the model files (models, packs, mtp) to another folder: copied, checked, then the old copies removed")
     models_move.add_argument("to", metavar="NEW_FOLDER", nargs="?", help="not needed with --resume, --leave or --status")
     models_move.add_argument("--resume", action="store_true", help="finish a move that was interrupted")
@@ -608,6 +618,8 @@ def _models(a: argparse.Namespace) -> int:
         return _models_move(a)
     if a.models_command == "remove":
         return _models_remove(a)
+    if a.models_command == "reset":
+        return _models_reset(a)
     if a.models_command == "list":
         if a.served:
             if a.install_dir:
@@ -787,6 +799,28 @@ def _models_remove(a: argparse.Namespace) -> int:
         return _error(f"Could not remove {path.name}: {exc}", 5, machine)
     return _success({"removed": removed, "kept_files": True}, machine=machine,
                     human=f"Removed '{entry['display_name']}' from Strata's list ({', '.join(removed)}). {custom.KEPT_WORDS}")
+
+
+def _models_reset(a: argparse.Namespace) -> int:
+    """`strata models reset ID`: the model goes back to Strata's current defaults (strata_control/model_reset.py).  Only its run settings go; the model files stay."""
+    from strata_cli import ram_budget_move
+    from strata_control import model_reset, models, presets, profiles
+    from strata_control.profiles import ProfileError
+    machine = a.output == "json"
+    try:
+        found = models.inspect(a.model_id, a.install_dir)["model"]
+    except ProfileError as exc:
+        return _error(str(exc), 5, machine)
+    path = Path(found["source_config"])
+    try:
+        setup_module = ram_budget_move._load_setup()
+        if not a.yes:
+            result = model_reset.plan(path, setup_module=setup_module, presets_module=presets, profiles_module=profiles)
+            return _success({"applied": False, "plan": result}, machine=machine, human=model_reset.words(result, False))
+        result = model_reset.apply(path, setup_module=setup_module, presets_module=presets, profiles_module=profiles)
+    except OSError as exc:
+        return _error(str(exc), 5, machine)
+    return _success({"applied": True, "result": result}, machine=machine, human=model_reset.words(result, True))
 
 
 def _import_words(plan: dict) -> str:
@@ -2269,6 +2303,12 @@ def _run(a: argparse.Namespace) -> int:
             return _doctor(a)
         if a.command == "models":
             return _models(a)
+        if a.command == "scan":
+            from strata_cli import scan_cmd
+            return scan_cmd.run(a)
+        if a.command == "downloads":
+            from strata_cli import downloads_cmd
+            return downloads_cmd.run(a)
         if a.command == "engine":
             return _calibration(a)
         if a.command == "drafting":

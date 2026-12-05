@@ -8,6 +8,58 @@
 struct SxDesc { ulong off; int gu_code; int dn_code; int dn_off; int body_bytes; };
 struct SxArgs { int layer_base; int topk; int n_embd; int n_ff; int n_tok; int sxd; };   // sxd: 1 = the expert body starts with fp16 S_xd[n_ff] (the trunk tiers), 0 = it does not (MTP.strata: W_gu at 0, no scaling)
 
+// threadgroup table: [0, 512) the E8P magnitudes (8 bytes an entry, as two uints), [512, 768) the five trits of a byte as 2-bit fields (digit 0 lowest)
+constant int QM_TAB = 768;
+static inline void qm_load_tab(threadgroup uint* tab, uint tid, uint nthr) {
+    for (uint i = tid; i < 512; i += nthr)
+        tab[i] = uint(E8P_TAB[4 * i]) | (uint(E8P_TAB[4 * i + 1]) << 8) | (uint(E8P_TAB[4 * i + 2]) << 16) | (uint(E8P_TAB[4 * i + 3]) << 24);
+    for (uint v = tid; v < 256; v += nthr) {
+        uint x = 0, t = v;
+        for (int d = 0; d < 5; ++d) { x |= (t % 3u) << (2 * d); t /= 3u; }
+        tab[512 + v] = v < 243 ? x : 0x155u;
+    }
+}
+
+// weights j .. j+3 (j % 4 == 0) of a superblock payload (the code's centre removed), as in sk_load8
+template <int CODE>
+static inline float4 qm_q4(device const uchar* pl, int j, threadgroup const uint* tab) {
+    if (CODE == 8) {
+        device const ushort* p = (device const ushort*)(pl + j);
+        const char2 c0 = as_type<char2>(p[0]), c1 = as_type<char2>(p[1]);
+        return float4(float(c0.x), float(c0.y), float(c1.x), float(c1.y));
+    }
+    if (CODE == 7) {
+        const uint pr = *(device const ushort*)(pl + 2 * (j >> 3));
+        const uint idx = pr & 255u, sg = (pr >> 8) >> (j & 4);
+        const float4 m = float4(as_type<uchar4>(tab[2 * idx + ((j >> 2) & 1)]));
+        return float4((sg & 1u) ? -m.x : m.x, (sg & 2u) ? -m.y : m.y, (sg & 4u) ? -m.z : m.z, (sg & 8u) ? -m.w : m.w);
+    }
+    if (CODE == 1) {
+        const int b0 = j / 5, r0 = j - b0 * 5;
+        const uint x = (tab[512 + pl[b0]] | (tab[512 + pl[b0 + 1]] << 10)) >> (2 * r0);
+        return float4(float(x & 3u), float((x >> 2) & 3u), float((x >> 4) & 3u), float((x >> 6) & 3u)) - 1.0f;
+    }
+    if (CODE == 2 || CODE == 3) {
+        const uint c = pl[j >> 2];
+        float4 q = float4(float(c & 3u), float((c >> 2) & 3u), float((c >> 4) & 3u), float((c >> 6) & 3u));
+        if (CODE == 3) {
+            const uint hb = uint(pl[64 + (j >> 3)]) >> (j & 4);
+            q += float4(float((hb & 1u) << 2), float((hb & 2u) << 1), float(hb & 4u), float((hb & 8u) >> 1));
+        }
+        return q - (CODE == 2 ? 1.5f : 3.5f);
+    }
+    const uint u = *(device const ushort*)(pl + (j >> 1));
+    float4 q = float4(float(u & 15u), float((u >> 4) & 15u), float((u >> 8) & 15u), float((u >> 12) & 15u));
+    if (CODE == 5) {
+        const uint hb = uint(pl[128 + (j >> 3)]) >> (j & 4);
+        q += float4(float((hb & 1u) << 4), float((hb & 2u) << 3), float((hb & 4u) << 2), float((hb & 8u) << 1));
+    } else if (CODE == 6) {
+        const uint h = pl[128 + (j >> 2)];
+        q += float4(float((h & 3u) << 4), float(((h >> 2) & 3u) << 4), float(((h >> 4) & 3u) << 4), float(((h >> 6) & 3u) << 4));
+    }
+    return q - (CODE == 4 ? 7.5f : CODE == 5 ? 15.5f : 31.5f);
+}
+
 inline int sk_sb_rt(int code) { return code == 1 ? 58 : (code == 2 || code == 7) ? 70 : code == 3 ? 102 : code == 4 ? 134 : code == 5 ? 166 : code == 6 ? 198 : 262; }
 
 inline float sk_dot_code(int code, device const uchar* rowp, int nsb, device const float* x, uint lane) {
@@ -53,6 +105,72 @@ kernel void q4m_fwht128(device const float* x [[buffer(0)]], device float* y [[b
     float v[4] = {f.x, f.y, f.z, f.w};
     q4m_fwht128_simd(v, lane);
     *(device float4*)(y + at) = float4(v[0], v[1], v[2], v[3]);
+}
+
+// Dense weights stored in the .strata's own rotated domain (W' = W H128 on K: qwen4exp.dense_rot): y = W x = W' FWHT128(x).
+// q4m_act_rot: FWHT-128 of every 128-block of the raw plane of a prepared activation IN PLACE, then the other planes and the per-16 sums re-derived from it
+// exactly as units.metal's xprep writes them (XP = [4 kinds][n_tok][n], then S16 [n_tok][n / 16]; n_tok = the plane stride MAXT).  grid (n / 128 / 4, rows), 128 threads
+// the planes of a prepared activation for the 4 values a lane holds after the FWHT (xprep's arithmetic)
+inline void q4m_put_planes(device float* xp, thread const float* v, uint t, uint blk, uint lane, uint n, uint n_tok) {
+    const uint plane = n_tok * n;
+    const uint at = t * n + blk * 128 + lane * 4;
+    const float q2s[8] = {1.0f, 0.25f, 0.0625f, 0.015625f, 0.00390625f, 0.0009765625f, 0.000244140625f, 0.00006103515625f};
+    const float p4s[4] = {1.0f, 0.00390625f, 1.52587890625e-05f, 5.9604644775390625e-08f};
+    float s = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint j = (lane * 4 + uint(i)) & 15;
+        xp[at + i] = v[i];
+        xp[plane + at + i] = v[i] * q2s[j & 7];
+        xp[2 * plane + at + i] = v[i] * p4s[j & 3];
+        xp[3 * plane + at + i] = (j & 1) ? v[i] * 0.00390625f : v[i];
+        s += v[i];
+    }
+    s += simd_shuffle_xor(s, ushort(1));
+    s += simd_shuffle_xor(s, ushort(2));
+    if ((lane & 3) == 0) xp[4 * plane + t * (n / 16) + ((blk * 128 + lane * 4) >> 4)] = s;
+}
+
+kernel void q4m_act_rot(device float* xp [[buffer(0)]], constant uint& n [[buffer(1)]], constant uint& n_tok [[buffer(2)]],
+                        uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint blk = gid.x * 4 + (tid >> 5);
+    if (blk * 128 >= n) return;
+    const uint lane = tid & 31, t = gid.y;
+    const float4 f = *(device const float4*)(xp + t * n + blk * 128 + lane * 4);
+    float v[4] = {f.x, f.y, f.z, f.w};
+    q4m_fwht128_simd(v, lane);
+    q4m_put_planes(xp, v, t, blk, lane, n, n_tok);
+}
+
+// swiglu_prep (glue.metal: h = silu(g) * u of the shared expert) and q4m_act_rot in one: the prepared activation of the shared expert's down GEMM in the rotated domain.
+// grid (n / 128 / 4, rows), 128 threads
+kernel void q4m_swiglu_rot(device const float* g [[buffer(0)]], device const float* u [[buffer(1)]], device float* xp [[buffer(2)]], constant uint& n [[buffer(3)]],
+                           constant uint& n_tok [[buffer(4)]], uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint blk = gid.x * 4 + (tid >> 5);
+    if (blk * 128 >= n) return;
+    const uint lane = tid & 31, t = gid.y;
+    const uint at = t * n + blk * 128 + lane * 4;
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float gv = g[at + i];
+        v[i] = gv / (1.0f + exp(-gv)) * u[at + i];
+    }
+    q4m_fwht128_simd(v, lane);
+    q4m_put_planes(xp, v, t, blk, lane, n, n_tok);
+}
+
+// Wh[row] = FWHT128(Wh[row]) per 128-block, in place, fp16 rows of `n` (the prompt chain's de-rotation of the dense weights dq_f16 has dequantized: W = W' H128);
+// grid (n / 128 / 4, rows), 128 threads
+kernel void q4m_unrot_f16(device half* Wh [[buffer(0)]], constant uint& n [[buffer(1)]], uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint blk = gid.x * 4 + (tid >> 5);
+    if (blk * 128 >= n) return;
+    const uint lane = tid & 31;
+    const ulong at = (ulong)gid.y * n + (ulong)blk * 128 + lane * 4;
+    const half4 h = *(device const half4*)(Wh + at);
+    float v[4] = {float(h.x), float(h.y), float(h.z), float(h.w)};
+    q4m_fwht128_simd(v, lane);
+    *(device half4*)(Wh + at) = half4(half(v[0]), half(v[1]), half(v[2]), half(v[3]));
 }
 
 // gu[p][r] = W_gu(row r) . xr[token]; grid (2 n_ff / 4, P), 128 threads (a simdgroup per row)
