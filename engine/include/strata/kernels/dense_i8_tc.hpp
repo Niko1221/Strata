@@ -39,6 +39,8 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
 void dense_i8_tc_set_decode_variant(int pf, int w4);
 /// dec2 tests: the cp.async ring form at 9..16 columns (0 = off, 2..4 stages; -1 = STRATA_I8TC_RING).
 void dense_i8_tc_set_decode_ring(int stages);
+/// dec2 (a 32 / 64-row build): the 17..64-column ring (tests): -1 the default, 0 off, RT * 10 + STG a variant.
+void dense_i8_tc_set_decode_ringw(int v);
 
 /// Required scratch bytes for `dense_i8_tc_prefill` (holds quantized `block_q8_1` rows for `T` tokens of width `K`).
 size_t dense_i8_tc_prefill_scratch_bytes(int64_t T, int64_t K);

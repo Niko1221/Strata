@@ -3,7 +3,8 @@
 // The reference for a window wider than 16 is the window cut into columns of 16 (the 9..16-column calls): every output
 // (row, token) of dense_i8_tc_decode_ksplit_kernel is its own chain, so the wide call must give every column those bits,
 // and the bits of that column alone.  Qwen4-35B-A3B UD-IQ4_XS dense shapes and others, with and without the prefetch.
-// I8TC_TIME=1: us a call, one call vs columns of 16, at T 16 / 32 / 48 / 64.  Exit 77 below sm_80 or in a <= 16-row build.
+// I8TC_TIME=1: us a call, one call vs columns of 16, at T 16 / 32 / 48 / 64.  dec2: every variant of the 17..64-column
+// ring (dense_i8_tc_set_decode_ringw: 0 = the ksplit kernel, RT * 10 + STG) against the same references, and timed.  Exit 77 below sm_80 or in a <= 16-row build.
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -21,6 +22,7 @@
 #include <vector>
 
 namespace K = strata::kernels;
+constexpr int kRingw[] = {0, 12, 13, 22, 23, 42};   // dec2: 0 = the ksplit kernel; RT * 10 + STG
 
 namespace {
 
@@ -97,10 +99,14 @@ int main() {
             for (int i = 0; i < 8; ++i) { ck(cudaMalloc(&cp[i], w.size()), "cp"); ck(cudaMemcpy(cp[i], w.data(), w.size(), cudaMemcpyHostToDevice), "cp"); }
             cudaEvent_t e0, e1;
             ck(cudaEventCreate(&e0), "ev"); ck(cudaEventCreate(&e1), "ev");
-            std::printf("type %2d %4d -> %5d:", c.type, c.in, c.out);
+          for (int rw : kRingw) {
+            if (rw != 0 && c.type != 8 && c.type != 13) continue;
+            K::dense_i8_tc_set_decode_ringw(rw);
+            std::printf("type %2d %4d -> %5d rw %2d:", c.type, c.in, c.out, rw);
             for (int T : {16, 32, 48, 64}) {
                 if (T > TMAX) continue;
                 for (int form = 0; form < 2; ++form) {
+                    if (form == 1 && rw != 0) continue;
                     auto call = [&](int i) {
                         if (form == 0) { K::dense_i8_tc_mmvq(c.type, cp[i & 7], xq, y, c.in, c.out, T, s); return; }
                         for (int t0 = 0; t0 < T; t0 += 16)
@@ -116,11 +122,16 @@ int main() {
                 }
             }
             std::printf("  (us)\n");
+          }
+            K::dense_i8_tc_set_decode_ringw(-1);
             for (int i = 0; i < 8; ++i) cudaFree(cp[i]);
             cudaFree(dw); cudaFree(xf); cudaFree(xq); cudaFree(y);
             continue;
         }
+        for (int rw : kRingw)
         for (int pf = 0; pf < 2; ++pf) {
+            if (rw != 0 && (pf == 0 || (c.type != 8 && c.type != 13))) continue;   // the ring: Q8_0 / Q5_K, PF's configuration
+            K::dense_i8_tc_set_decode_ringw(rw);
             K::dense_i8_tc_set_decode_variant(pf, -1);
             for (int T : Ts) {
                 if (T > TMAX) continue;
@@ -142,8 +153,8 @@ int main() {
                 for (size_t i = 0; i < n; ++i) { d16 += std::memcmp(&wide[i], &ref16[i], 4) != 0; d1 += std::memcmp(&wide[i], &ref1[i], 4) != 0; }
                 runs += 2;
                 if (d16 || d1) {
-                    std::fprintf(stderr, "FAIL type %d %d->%d T%d pf %d: %zu (vs columns of 16) / %zu (vs one column) of %zu differ\n",
-                                 c.type, c.in, c.out, T, pf, d16, d1, n);
+                    std::fprintf(stderr, "FAIL type %d %d->%d T%d pf %d rw %d: %zu (vs columns of 16) / %zu (vs one column) of %zu differ\n",
+                                 c.type, c.in, c.out, T, pf, rw, d16, d1, n);
                     bad += (d16 != 0) + (d1 != 0);
                 }
             }
@@ -151,6 +162,7 @@ int main() {
         cudaFree(dw); cudaFree(xf); cudaFree(xq); cudaFree(y);
     }
     K::dense_i8_tc_set_decode_variant(-1, -1);
+    K::dense_i8_tc_set_decode_ringw(-1);
     std::printf("dense_i8_tc_wide_parity: %d comparisons (T 17..%d vs columns of 16 and of 1), %d differ\n", runs, TMAX, bad);
     return bad ? 1 : 0;
 }
