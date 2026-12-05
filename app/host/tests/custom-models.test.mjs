@@ -143,6 +143,28 @@ test('a custom build\'s memory figures follow its real file size, not the offici
   assert.equal(+(custom.experts_gb - base.experts_gb).toFixed(3), 4);
 });
 
+test('custom Qwen4 builds stay with Qwen4, not Qwen3.6', async () => {
+  const { withCustomBuilds, customGroupOf, CUSTOM_FILE_TYPES } = await bundle('./src/lib/custom-models');
+  const family = 'qwen4-35b-a3b';
+  const id = `${family}-custom-a`;
+  const q36 = { family: 'qwen3.6', title: 'Qwen3.6-35B-A3B', sizes: [size('qwen36-ud-iq4_xs', 'UD-IQ4_XS', 20, { sourceFamily: 'qwen36' })] };
+  const q4 = { family, title: 'Qwen4-35B-A3B', sizes: [size(`${family}-balanced`, 'Balanced', 22, { sourceFamily: family })] };
+  const rows = [row(id, family, 'Balanced')];
+  const groups = withCustomBuilds([q36, q4], rows);
+  assert.deepEqual(groups[0].sizes, q36.sizes);
+  assert.deepEqual(groups[1].sizes.map(s => s.id), [`${family}-balanced`, id]);
+  assert.equal(groups[1].sizes[1].sourceFamily, family);
+  assert.equal(groups[1].sizes[1].custom, true);
+  assert.equal(groups[1].sizes[1].ram_needed_gb, 14);
+  assert.equal(q4.sizes.length, 1, 'the input catalog stays unchanged');
+  const missing = withCustomBuilds([q36], rows);
+  assert.equal(missing[1].family, family);
+  assert.equal(missing[1].title, 'Qwen4-35B-A3B');
+  assert.equal(missing[1].sizes[0].id, id);
+  assert.equal(customGroupOf('QWEN4-35B-A3B'), family);
+  assert.deepEqual(CUSTOM_FILE_TYPES[family], ['strata', 'gguf']);
+});
+
 test('the official list is unchanged when nothing custom is installed, and an unknown family is never listed', async () => {
   const { nativeCatalogModels } = await bundle('./src/lib/native-catalog');
   const plain = nativeCatalogModels(families());
