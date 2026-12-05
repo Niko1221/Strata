@@ -337,6 +337,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         if (start > 0) proto("RESUME %d", start);
 
         // ---- prefill, in chunks
+        static const int mtp_tail = [] { const char* e = std::getenv("STRATA_Q4_MTP_TAIL"); return e ? std::atoi(e) : 0; }();
         const double t0 = now_s();
         int done = start;
         bool cancelled = false;
@@ -352,6 +353,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             }
             if (spec) {
                 if (last) { last_off = done; last_n = n; }
+                else if (mtp_tail > 0 && done + n < T0 - mtp_tail) { /* opt-in STRATA_Q4_MTP_TAIL: the drafter reads only the prompt's tail (a gap costs draft quality, never output) */ }
                 else if (!spec->chunk(q.ids.data() + done, n, done, q.ids[done + n], err)) {
                     proto("ERR mtp: %s", err.c_str());
                     return 1;
