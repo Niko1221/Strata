@@ -1764,7 +1764,8 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
 #if STRATA_VERIFY_MAX_T > 16 && !defined(__HIPCC__)
 // cuda (wide64): `groups` launches of launch_multi_n<F, 8> as ONE launch (blockIdx.y the group of 8 columns), the same
 // kernel choice: every column of a multi-column pass is the single-column result, so any grouping is bitwise.  Only
-// where launch_multi_n<F, 8> launches native_mmvq_multi_kernel (STRATA_B6_MMVQ_ROWS off; q8_v70 takes <= 4 columns).
+// where launch_multi_n<F, 8> launches native_mmvq_multi_kernel (not a B6 format under STRATA_B6_MMVQ_ROWS - the
+// sm_86 default sets it, and b6_launch declines Q8_0 / Q4_0 / Q5_0; q8_v70 takes <= 4 columns).
 template<typename F>
 void launch_multi_cg8(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int groups, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
@@ -1801,7 +1802,7 @@ void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, i
     const auto s = static_cast<cudaStream_t>(stream);
 #if STRATA_VERIFY_MAX_T > 16 && !defined(__HIPCC__)
     // 17..64 columns (small_mmvq_wide): the whole groups of 8 in one launch, then the rest as the chunks below (2..9 columns)
-    if (ncols > 16 && b6_rows_mode() <= 0) {
+    if (ncols > 16 && !(B6X<F>::ok && b6_rows_mode() > 0)) {   // (b6_launch takes only its B6 formats)
         const int full = ncols % 8 == 1 ? ncols - 9 : ncols - ncols % 8;
         launch_multi_cg8<F>(weights, x_q8_1, y, n_in, n_out, full / 8, s);
         if (ncols > full) {
@@ -2693,7 +2694,7 @@ void wave_launch(const void* weights, const void* x_q8_1, float* y, int n_in, in
 // whole groups of 8 in one launch).  false: not taken (STRATA_B6_MMVQ_ROWS), the caller keeps its pieces of 16.
 template<typename Weight, int Qi>
 bool small_mmvq_wide(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
-    if (ncols <= 16 || ncols > STRATA_VERIFY_MAX_T || b6_rows_mode() > 0) return false;
+    if (ncols <= 16 || ncols > STRATA_VERIFY_MAX_T || (B6X<SmallTraits<Weight, Qi>>::ok && b6_rows_mode() > 0)) return false;
     if (n_in <= 0 || n_in % 32 != 0 || n_out <= 0) return false;
     validate_pointer(weights);
     validate_pointer(x_q8_1);
