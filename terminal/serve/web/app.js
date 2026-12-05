@@ -169,6 +169,9 @@ const METRICS = [
   {key: "power", label: "Power", icon: "bolt", unit: "W", series: "gpu_power"},
   {key: "pcie", label: "PCIe", icon: "link", unit: "", series: "gpu_pcie_rx_mb", tone: "info"},
   {key: "cpu", label: "CPU", icon: "cpu", unit: "%", series: "cpu", max: 100},
+  // the whole PC's memory, not Strata's own: the same figure the System RAM bar under the context gauge already shows
+  {key: "ram", label: "RAM", icon: "memory", unit: "GB", series: "ram_used",
+   hint: "What this PC has in use, Strata and every other program together, and what is left over for new work. The bar under the Context fill gauge shows the same figure."},
   {key: "disk", label: "Disk read", icon: "disk", unit: "MB/s", series: "disk_read_mb", tone: "info"},
 ];
 $("metrics").innerHTML = METRICS.map((m) => `
@@ -703,6 +706,14 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   spark("sp-pcie", h.gpu_pcie_rx_mb);
   setMetric("cpu", hw.cpu == null ? null : fmt(hw.cpu), "%", st.threads ? `${st.cores ? `${st.cores} cores · ` : ""}${st.threads} threads` : "");
   spark("sp-cpu", h.cpu, 100);
+  // the whole PC's memory: the server's ram_used is total minus what stays available, so the second number is the room
+  // a model still has - what makes it worth watching here is that a model that does not fit starts swapping. The
+  // System RAM bar under the context gauge reads the same figures. No note when there is no reading: like the other
+  // cards, nothing is invented, and RAM is one of the few the server can read without psutil.
+  const ramFree = hw.ram_total != null && hw.ram_used != null ? hw.ram_total - hw.ram_used : null;
+  setMetric("ram", hw.ram_used == null ? null : gb(hw.ram_used), hw.ram_total ? `/ ${gb(hw.ram_total, 0)} GB` : "GB",
+            ramFree == null ? "" : `${fmt((100 * hw.ram_used) / hw.ram_total)}% in use · ${gb(ramFree)} GB free`);
+  spark("sp-ram", h.ram_used, hw.ram_total);
   if (hw.disk_read_mb == null) {
     setMetric("disk", null, "", st.psutil ? "" : "needs psutil (setup installs it)");
   } else {
