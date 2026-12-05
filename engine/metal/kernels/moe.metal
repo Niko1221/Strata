@@ -296,8 +296,10 @@ kernel void moe_down(device const uchar* W [[buffer(0)]], device const float* h 
                      ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int RG = 32 / LPR;
     threadgroup uint tab[fmt<F>::TAB];
-    load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (fmt<F>::TAB > 1) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const int g = int(tg.y);
     if (g >= plan[P_NG]) return;
     const int li = lane % LPR;
@@ -401,8 +403,10 @@ kernel void moe_down_k(device const uchar* W [[buffer(0)]], device const float* 
                        ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int RG = 32 / LPR;
     threadgroup uint tab[fmt<F>::TAB];
-    load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (fmt<F>::TAB > 1) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const int g = int(tg.y);
     if (g >= plan[P_NG]) return;
     const int li = lane % LPR;
@@ -520,8 +524,10 @@ kernel void moe_gu16(device const uchar* W [[buffer(0)]], device const half* x [
                      ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int RG = 32 / LPR;
     threadgroup uint tab[fmt<F>::TAB];
-    load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (fmt<F>::TAB > 1) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const int g = int(tg.y);
     if (g >= plan[P_NG]) return;
     const int li = lane % LPR;
@@ -575,8 +581,10 @@ kernel void moe_down16(device const uchar* W [[buffer(0)]], device const half* h
                        ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int RG = 32 / LPR;
     threadgroup uint tab[fmt<F>::TAB];
-    load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (fmt<F>::TAB > 1) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const int g = int(tg.y);
     if (g >= plan[P_NG]) return;
     const int li = lane % LPR;

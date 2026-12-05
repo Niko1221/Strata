@@ -209,6 +209,10 @@
 #if defined(STRATA_GPU_METAL)
 namespace strata::metal_engine {
 void set_model_shard(const char* shard1);   // metal/src/engine/window.cpp
+void set_expert_profile(const char* path);  // metal/src/engine/window.cpp: --expert-profile
+void set_expert_profile_save(const char* path);  // metal/src/engine/window.cpp: --expert-profile-save
+void save_expert_profile();                      // metal/src/engine/window.cpp: periodic/exit save
+void flush_stream_exit();                        // metal/src/engine/window.cpp: flush before _Exit(0)
 void set_batch_slots(int n);   // metal/src/engine/window.cpp: how many --batch slots the window keeps state for
 #if defined(STRATA_GPU_METAL)  // loop-metal
 void loop_adapter_set(const char* path, int passes);   // metal/src/engine/loop.inc: --loop-adapter
@@ -5568,6 +5572,8 @@ int main(int argc, char** argv) {
 #endif
 #if defined(STRATA_GPU_METAL)   // Apple Silicon: every expert is on the GPU; ggml-cpu (NEON) is the only CPU expert code
     strata::metal_engine::set_model_shard(o.native_preset.c_str());   // the decode window reads the model GGUF itself
+    if (!o.expert_profile.empty()) strata::metal_engine::set_expert_profile(o.expert_profile.c_str());
+    if (!o.expert_profile_save.empty()) strata::metal_engine::set_expert_profile_save(o.expert_profile_save.c_str());
     // the Metal window stores the QSA K/V as int8 (int8 codes + an fp16 scale per 64 values) and has no other format: say so, and report what runs
     if (o.kv_given && o.kv != "int8")
         std::fprintf(stderr, "strata generate: --kv %s: the Metal engine stores the KV cache as int8 only (10,560 B per Qwen4 token); running int8\n", o.kv.c_str());
@@ -16493,6 +16499,12 @@ int main(int argc, char** argv) {
         // #477: write the learned profile (between requests and at QUIT: a prompt's lent slots are back by then).
         // A swap still in flight counts as done - its expert is resident once the copy lands.  `why`: for the log.
         auto save_profile = [&](const char* why) {
+#if defined(STRATA_GPU_METAL)
+            (void) why;
+            strata::metal_engine::save_expert_profile();
+            profile_saved_at = Clock::now();
+            return;
+#endif
             if (heat.empty()) return;
             std::vector<uint8_t> resident(host_res.size(), 0);
             for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
@@ -24684,6 +24696,7 @@ int main(int argc, char** argv) {
         kfdq_exit::g_stop.store(nullptr);   // the flag goes with this scope
 #endif
 #if defined(STRATA_GPU_METAL)
+        strata::metal_engine::flush_stream_exit();
         // the stdin reader (detached above) may still take in_mu when the server closes the pipe after QUIT; on macOS
         // locking that mutex once this scope has destroyed it throws (the engine ended with an abort): end here
         std::fflush(stdout);
