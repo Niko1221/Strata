@@ -7,12 +7,15 @@ older engine packages); the starts are real `runtime.start` calls with a fake en
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shutil
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from strata_control import cfg_paths, doctor, engine_component as ec, profiles, runtime, updater  # noqa: E402
@@ -253,7 +256,57 @@ class StaleConfigPaths(UpdaterCase):
         self.assertIn("is a DeepSeek model. This version of Strata no longer runs DeepSeek models, so it was not started.", str(caught.exception))
         self.assertEqual(Path(path).read_bytes(), before)
 
+    def test_serve_by_itself_repoints_the_config_it_starts(self):
+        """`strata serve --profile` (what llama-swap runs) starts the server with the run config as it is on disk, so the paths must be
+        current before it starts, the way a Terminal or app start does it."""
+        from serve import server as serve_server
+        from strata_cli import cli
+        path = self.qwen_config("serve")
+        self.two_updates()
+        seen = {}
+
+        def fake_server(args, interrupt_exit_code=None):
+            seen["cwd"] = self.cfg_of(path)["cwd"]
+            return 0
+
+        with mock.patch.object(serve_server, "main", side_effect=fake_server):
+            self.assertEqual(cli.main(["serve", "--profile", "serve"]), 0)
+        self.assertEqual(seen["cwd"], str(self.control / "0.1.46"))
+
+    def test_serve_of_a_healthy_profile_leaves_another_stale_profile_and_its_output_alone(self):
+        from serve import server as serve_server
+        from strata_cli import cli
+        other = self.qwen_config("other")
+        self.two_updates()
+        served = self.root / "run" / "serve.json"
+        current, _, _ = cfg_paths.resolve_config(self.cfg_of(other))   # the same config with the folders of the current version
+        served.write_text(json.dumps(current, indent=2), encoding="utf-8")
+        profiles.create("serve", str(served))
+        served_before, other_before = served.read_bytes(), other.read_bytes()
+        err = io.StringIO()
+        with mock.patch.object(serve_server, "main", return_value=0), contextlib.redirect_stderr(err):
+            self.assertEqual(cli.main(["serve", "--profile", "serve"]), 0)
+        self.assertEqual(served.read_bytes(), served_before)
+        self.assertEqual(other.read_bytes(), other_before, "serve repairs the profile it serves, not the other saved ones")
+        self.assertEqual(err.getvalue(), "")
+
     # ------------------------------------------------------------------ a file that is nowhere
+
+    def test_serve_refuses_with_exit_6_and_names_the_file_when_the_new_version_lacks_it(self):
+        from serve import server as serve_server
+        from strata_cli import cli
+        path = self.qwen_config("lost-serve")
+        self.two_updates()
+        (self.control / "0.1.46" / "data" / "expert-profile.bin").unlink()
+        (self.control / "0.1.45" / "data" / "expert-profile.bin").unlink()
+        err = io.StringIO()
+        with mock.patch.object(serve_server, "main", return_value=0) as server, contextlib.redirect_stderr(err):
+            self.assertEqual(cli.main(["serve", "--profile", "lost-serve"]), 6)
+        server.assert_not_called()
+        self.assertIn(path.name + ": ", err.getvalue())
+        self.assertIn("expert-profile.bin", err.getvalue())
+        self.assertIn("removed by an update", err.getvalue())
+        self.assertIn("0.1.44", path.read_text(encoding="utf-8"), "nothing is guessed: the file is left as it was")
 
     def test_a_file_the_new_version_no_longer_has_stops_the_start_with_its_name(self):
         path = self.qwen_config("lost")
