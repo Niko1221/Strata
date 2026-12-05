@@ -1608,7 +1608,7 @@ template <int NT, bool AllowPartial = false>
 __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
                                      int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
                                      long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
-                                     uint32_t ring, volatile uint32_t* plan_err) {
+                                     uint32_t ring, volatile uint32_t* plan_err, int gcap = 0) {
     constexpr int NW = NT / 32;
     __shared__ int32_t s_ids[NT];
     __shared__ int32_t s_excl[NT];
@@ -1643,7 +1643,41 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
     int first_j = tid;
     int rank_in_group = 0;
     int count_same = 0;
-    if (tid < n) {
+    bool scanned = false;
+#if !defined(__HIPCC__)
+    if constexpr (NT > 256) {   // dec2 (a 32 / 64-row build's 320 / 640 threads): the same three numbers in O(warps), not O(n)
+        // per warp: the lanes of each expert (match_any); the lowest lane writes (count << 8 | lowest lane) for its warp -
+        // one writer a (warp, expert), no atomics; then a thread sums its expert's earlier warps (rank, first) and all
+        // (count).  Ids outside 0..255 (another model): the scan below.
+        __shared__ int32_t s_wc[NW][256];
+        if (n_expert <= 256) {
+            scanned = true;
+            for (int i = tid; i < NW * 256; i += NT) (&s_wc[0][0])[i] = 0;
+            __syncthreads();
+            const int lane = tid & 31, warp = tid >> 5;
+            const int key = (tid < n && eid >= 0 && eid < 256) ? eid : -1 - (tid < n ? 0 : 1);   // -1 bad id, -2 past n
+            const unsigned m = __match_any_sync(0xffffffffu, key);
+            const int lead = __ffs(m) - 1;
+            if (key >= 0 && lane == lead) s_wc[warp][key] = (__popc(m) << 8) | lead;
+            __syncthreads();
+            if (key >= 0) {
+                int before = 0, all = 0, fw = -1;
+                for (int w = 0; w < NW; ++w) {
+                    const int v = s_wc[w][key];
+                    if (v != 0 && fw < 0) fw = w * 32 + (v & 255);
+                    if (w < warp) before += v >> 8;
+                    all += v >> 8;
+                }
+                first_j = fw;
+                rank_in_group = before + __popc(m & ((1u << lane) - 1u));
+                count_same = all;
+            } else if (tid < n) {
+                scanned = false;   // a bad id: its entries are never planned (slot < 0); the scan below keeps the old values
+            }
+        }
+    }
+#endif
+    if (tid < n && !scanned) {
         for (int j = 0; j < n; ++j) {
             if (s_ids[j] == eid) {
                 if (j < first_j) first_j = j;
@@ -1654,7 +1688,11 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
     }
     const bool is_first = (tid < n && first_j == tid && slot >= 0);
     const int my_cnt = is_first ? count_same : 0;
-    const int my_pack = (my_cnt << 16) | (is_first ? 1 : 0);
+    // dec2 (gcap > 0, a window of 17+ rows): an expert's entries in groups of at most gcap - the same entries in the same
+    // places, the same pointer, so the expert kernels (per-entry sums) give every entry its bits; a popular expert's
+    // entries no longer run one block row long
+    const int my_ng = is_first ? (gcap > 0 ? (count_same + gcap - 1) / gcap : 1) : 0;
+    const int my_pack = (my_cnt << 16) | my_ng;
     const int lane = tid & 31;
     const int warp = tid >> 5;
     int pref = my_pack;
@@ -1685,8 +1723,11 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
         }
         const int grp_idx = tot & 0xffff;
         const int ent_start = tot >> 16;
-        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
-        start[grp_idx] = ent_start;
+        const unsigned long long gp = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        for (int i = 0; i < my_ng; ++i) {
+            ptr[grp_idx + i] = gp;
+            start[grp_idx + i] = ent_start + i * gcap;   // (my_ng 1: ent_start)
+        }
     }
     if (tid < n && (!AllowPartial || slot >= 0)) {
         const int fj_warp = first_j >> 5;
@@ -2619,6 +2660,18 @@ __global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile flo
 }
 }  // namespace
 
+// dec2: the group cap of a wide window's plan (more than 16 rows): STRATA_PLAN_GCAP (unset 4, 0 = one group an expert; rent3090b T64 round, codeedit oracle: 0 64.8, 16 63.9, 8 63.7, 4 63.25 ms).
+// 8 / 16-row builds and windows of up to 16 rows: 0 (unchanged).
+static int plan_gcap(int n_entries, int k) {
+#if STRATA_VERIFY_MAX_T > 16
+    static const int env = [] { const char* v = std::getenv("STRATA_PLAN_GCAP"); return v ? std::max(0, std::atoi(v)) : 4; }();
+    return n_entries > 16 * k ? env : 0;
+#else
+    (void) n_entries; (void) k;
+    return 0;
+#endif
+}
+
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err,
@@ -2627,7 +2680,7 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
         if (n_entries > kResidentPlanNarrow) {
             if (kResidentPlanMax > kResidentPlanNarrow && n_entries <= kResidentPlanMax)
                 resident_plan_kernel<kResidentPlanMax, true><<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
-                                                                  blob, plan, capx, skip, ring, plan_err);
+                                                                  blob, plan, capx, skip, ring, plan_err, plan_gcap(n_entries, k));
             else {
                 std::fprintf(stderr, "resident_plan: %d entries, at most %d\n", n_entries, kResidentPlanMax);
                 std::exit(1);
@@ -2646,7 +2699,7 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
         if (n_entries > kResidentPlanNarrow) {
             if (kResidentPlanMax > kResidentPlanNarrow && n_entries <= kResidentPlanMax)
                 resident_plan_kernel<kResidentPlanMax, false><<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
-                                                                  blob, plan, capx, skip, ring, plan_err);
+                                                                  blob, plan, capx, skip, ring, plan_err, plan_gcap(n_entries, k));
             else {
                 std::fprintf(stderr, "resident_plan: %d entries, at most %d\n", n_entries, kResidentPlanMax);
                 std::exit(1);
