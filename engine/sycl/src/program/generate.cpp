@@ -1160,14 +1160,27 @@ void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t 
 /// Layer split: every verify stage shares one Drive (its counters, usage and failure flags); the GPU plan, the expert
 /// cache and the PCIe share the pool uses for a layer are those of the stage that runs it.
 struct SplitDrive {
-    static constexpr int kMax = 8;
     Drive* base = nullptr;
     int n = 0;                                    ///< stages
-    int64_t end[kMax] = {};                       ///< stage i runs the layers from end[i - 1] (0) below end[i]
-    strata::core::GpuPlanSink* plan[kMax] = {};
-    const uint8_t* cache_base[kMax] = {};
-    const uint64_t* cache_slot_off[kMax] = {};
-    int pcie_num[kMax] = {};
+    std::vector<int64_t> end;                     ///< stage i runs the layers from end[i - 1] (0) below end[i]
+    std::vector<strata::core::GpuPlanSink*> plan;
+    std::vector<const uint8_t*> cache_base;
+    std::vector<const uint64_t*> cache_slot_off;
+    std::vector<int> pcie_num;
+
+    // One slot even without a split: PcieAuto writes pcie_num[0] on a single card (fix_pcie_share, pcie_auto_step).
+    SplitDrive() { resize(1); }
+
+    /// Size every per-stage array at once.  There is no fixed cap: the only bound is the number of visible GPUs
+    /// (each stage must own a distinct device), so a split can use every card the runtime reports.
+    void resize(int stages) {
+        n = stages;
+        end.assign((size_t) stages, 0);
+        plan.assign((size_t) stages, nullptr);
+        cache_base.assign((size_t) stages, nullptr);
+        cache_slot_off.assign((size_t) stages, nullptr);
+        pcie_num.assign((size_t) stages, 0);
+    }
 };
 void drive_pool_split(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
                       int64_t layer) {
@@ -2362,7 +2375,8 @@ int main(int argc, char **argv) try {
             o.layer_split.clear();
             split_auto = false;
         } else if (ok) {
-            ok = (split_auto || split_at.size() == split_devs.size()) && split_devs.size() < (size_t) SplitDrive::kMax;
+            // No fixed stage cap: every visible GPU may be a stage; only the device range and distinctness are checked below.
+            ok = split_auto || split_at.size() == split_devs.size();
             for (size_t i = 0; ok && i < split_at.size(); ++i) ok = split_at[i] >= 2 && (i == 0 || split_at[i] > split_at[i - 1]);
             for (size_t i = 0; ok && !split_same && i < split_devs.size(); ++i) {
                 ok = split_devs[i] > 0 && split_devs[i] < n_dev && stage_dev(split_devs[i]);
@@ -7834,7 +7848,7 @@ int main(int argc, char **argv) try {
                 std::memset(hh, 0, hb);
             }
             split_drive.base = &drive;
-            split_drive.n = n_stages;
+            split_drive.resize(n_stages);
             for (int st = 0; st < n_stages; ++st) {
                 stage_ver(st).set_stage(st == 0 ? 0 : split_at[(size_t) st - 1], st + 1 < n_stages ? split_at[(size_t) st] : -1,
                                         st == 0 ? nullptr : hand[(size_t) st - 1], st + 1 < n_stages ? hand[(size_t) st] : nullptr);
