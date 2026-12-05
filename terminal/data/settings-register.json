@@ -58717,6 +58717,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_TRUNK_TILE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_wmma2.inc",
+     "line": 492,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "strata-q4-lite HIP (gfx11 / gfx12 prompt batches): 1 runs the S_K trunk GEMM as an LDS-tiled FP16 WMMA GEMM (weights decoded into the tile, 128 rows x 256 tokens) instead of w2_core. Radeon 780M: trunk 12 s -> 3 s of a 4K prompt. Changes bits (FP16 activations).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q50_512_MIN",
    "backends": [
     "cpu"

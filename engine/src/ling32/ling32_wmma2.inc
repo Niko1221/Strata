@@ -484,8 +484,151 @@ static const __half* w2_split_impl(const float* x, size_t rows_n, int K, cudaStr
     return xh;
 }
 
+#if defined(Q4LITE_TRUNK_TILE)
+// ---- q4-lite HIP builds (opt-in at run time, STRATA_Q4_TRUNK_TILE=1): a prompt batch's S_K GEMM as an LDS-tiled FP16 WMMA GEMM.  Each 16-byte piece of the weight tile is decoded
+// from the S_K bytes (w2_dec8, group_scale: the integer code times the group scale, rounded once to FP16) straight into the tile; the activations are rounded to FP16 once per call
+// (no group scaling).  128 weight rows x 256 tokens per block (each weight read N / 256 times, as S_K bytes), 8 waves of 64 x 64, BK = 32, the next k tile read into registers while
+// the current one is multiplied.  Changes bits against w2_core (the activations lose the lo term).
+int g_q4_trunk_tile = [] { const char* e = std::getenv("STRATA_Q4_TRUNK_TILE"); return e && e[0] == '1'; }();
+
+__global__ void __launch_bounds__(256) w2_f16_kernel(const float* __restrict__ x, __half* __restrict__ y, size_t n4) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (i >= n4) return;
+    const float4 f = reinterpret_cast<const float4*>(x)[i];
+    const w2h2_t a = {static_cast<_Float16>(f.x), static_cast<_Float16>(f.y)}, b = {static_cast<_Float16>(f.z), static_cast<_Float16>(f.w)};
+    reinterpret_cast<uint2*>(y)[i] = make_uint2(__builtin_bit_cast(uint32_t, a), __builtin_bit_cast(uint32_t, b));
+}
+
+template <int BM, int BN, int WR, int WT, int BK, int CODE>   // W: the raw S_K matrix (decoded into the tile)
+__global__ void __launch_bounds__(WR * WT * 32) w2_tile_gemm(const uint8_t* __restrict__ W, const __half* __restrict__ Xf, int rows, int N, int K, float* __restrict__ out, int out_stride, int accumulate) {
+    constexpr int NTH = WR * WT * 32, LD = BK + 8, MI = BM / WR / 16, NI = BN / WT / 16, CPR = BK / 8;   // CPR: 16-byte chunks per tile row
+    constexpr int LW = BM * CPR / NTH, LX = BN * CPR / NTH;
+    static_assert(LW * NTH == BM * CPR && LX * NTH == BN * CPR, "tile loads divide evenly");
+    __shared__ alignas(16) __half sW[2][BM * LD];
+    __shared__ alignas(16) __half sX[2][BN * LD];
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, l16 = lane & 15;
+    const int wr = wave % WR, wt = wave / WR;
+    const int r_blk = blockIdx.x * BM, t_blk = blockIdx.y * BN;
+    uint4 rw[LW], rx[LX];
+    auto gload = [&](int k0) {
+#pragma unroll
+        for (int j = 0; j < LW; ++j) {
+            const int idx = tid + j * NTH, r = idx / CPR, c = (idx % CPR) * 8, gr = r_blk + r;
+            if (gr < rows) {
+                constexpr int KB = Sk<CODE>::kBytes;
+                const int k = k0 + c, kk = k & 255;
+                const uint8_t* blk = W + (static_cast<size_t>(gr) * (K >> 8) + (k >> 8)) * KB;
+                const float Dh = __half2float(__ushort_as_half(static_cast<unsigned short>(blk[0] | (blk[1] << 8))));
+                const float eff = group_scale<CODE>(blk, Dh, kk >> 6);
+                const uint4 d = w2_dec8<CODE>(blk + 6, kk);
+                const uint32_t wv[4] = {d.x, d.y, d.z, d.w};
+                uint32_t o[4];
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const w2h2_t v = __builtin_bit_cast(w2h2_t, wv[q]);
+                    const w2h2_t r2 = {static_cast<_Float16>(static_cast<float>(v.x) * eff), static_cast<_Float16>(static_cast<float>(v.y) * eff)};
+                    o[q] = __builtin_bit_cast(uint32_t, r2);
+                }
+                rw[j] = make_uint4(o[0], o[1], o[2], o[3]);
+            } else {
+                rw[j] = make_uint4(0, 0, 0, 0);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < LX; ++j) {
+            const int idx = tid + j * NTH, r = idx / CPR, c = (idx % CPR) * 8, gt = t_blk + r;
+            rx[j] = gt < N ? *reinterpret_cast<const uint4*>(Xf + static_cast<size_t>(gt) * K + k0 + c) : make_uint4(0, 0, 0, 0);
+        }
+    };
+    auto sstore = [&](int b) {
+#pragma unroll
+        for (int j = 0; j < LW; ++j) {
+            const int idx = tid + j * NTH, r = idx / CPR, c = (idx % CPR) * 8;
+            *reinterpret_cast<uint4*>(&sW[b][r * LD + c]) = rw[j];
+        }
+#pragma unroll
+        for (int j = 0; j < LX; ++j) {
+            const int idx = tid + j * NTH, r = idx / CPR, c = (idx % CPR) * 8;
+            *reinterpret_cast<uint4*>(&sX[b][r * LD + c]) = rx[j];
+        }
+    };
+    wacc_t acc[MI][NI];
+#pragma unroll
+    for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni) acc[mi][ni] = wacc_t{0, 0, 0, 0, 0, 0, 0, 0};
+    gload(0);
+    sstore(0);
+    __syncthreads();
+    int buf = 0;
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        const bool more = k0 + BK < K;
+        if (more) gload(k0 + BK);
+#pragma unroll
+        for (int kk = 0; kk < BK / 16; ++kk) {
+            wfrag_t a[MI], b[NI];
+#pragma unroll
+            for (int mi = 0; mi < MI; ++mi) a[mi] = wmma_load(&sW[buf][(wr * (BM / WR) + mi * 16 + l16) * LD + kk * 16], lane);
+#pragma unroll
+            for (int ni = 0; ni < NI; ++ni) b[ni] = wmma_load(&sX[buf][(wt * (BN / WT) + ni * 16 + l16) * LD + kk * 16], lane);
+#pragma unroll
+            for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+                for (int ni = 0; ni < NI; ++ni) acc[mi][ni] = wmma_f16(a[mi], b[ni], acc[mi][ni]);
+        }
+        if (more) sstore(buf ^ 1);
+        __syncthreads();
+        buf ^= 1;
+    }
+#pragma unroll
+    for (int ni = 0; ni < NI; ++ni) {
+        const int t = t_blk + wt * (BN / WT) + ni * 16 + l16;
+        if (t >= N) continue;
+#pragma unroll
+        for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int r = r_blk + wr * (BM / WR) + mi * 16 + wmma_row_of(i, lane);
+                if (r < rows) {
+                    float* o = out + static_cast<size_t>(t) * out_stride + r;
+                    *o = accumulate ? *o + acc[mi][ni][i] : acc[mi][ni][i];
+                }
+            }
+    }
+}
+
+struct W2Tile { __half* x = nullptr; size_t xcap = 0; };
+static std::mutex& w2t_mu() { static std::mutex m; return m; }
+static std::map<cudaStream_t, W2Tile>& w2t_map() { static std::map<cudaStream_t, W2Tile> m; return m; }   // one activation scratch per stream (the shared expert runs on a second one)
+
+template <int CODE>
+static bool w2_tile_gemm_run(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) {
+    if ((K & 255) != 0 || N < 8 || rows < 16) return false;
+    W2Tile* t;
+    {
+        std::lock_guard<std::mutex> lk(w2t_mu());
+        t = &w2t_map()[s];
+        const size_t need = static_cast<size_t>(N) * K;
+        if (!t->x || need > t->xcap) {
+            if (t->x) cudaFree(t->x);
+            t->x = nullptr;
+            t->xcap = need;
+            if (cudaMalloc(reinterpret_cast<void**>(&t->x), need * sizeof(__half)) != cudaSuccess) { t->x = nullptr; t->xcap = 0; return false; }
+        }
+    }
+    const size_t n4 = static_cast<size_t>(N) * K / 4;
+    w2_f16_kernel<<<static_cast<unsigned>((n4 + 255) / 256), 256, 0, s>>>(x, t->x, n4);
+    const dim3 grid((rows + 127) / 128, (N + 255) / 256);
+    w2_tile_gemm<128, 256, 2, 4, 32, CODE><<<grid, 256, 0, s>>>(W, t->x, rows, N, K, out, out_stride, accumulate ? 1 : 0);
+    return true;
+}
+#endif
+
 template <int CODE, int MODE>
 static void launch_w2(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) {
+#if defined(Q4LITE_TRUNK_TILE)
+    if (g_q4_trunk_tile && w2_tile_gemm_run<CODE>(W, rows, K, x, N, out, out_stride, accumulate, s)) return;
+#endif
     size_t dl, dm;
     const __half* xh = w2_split_impl<MODE>(x, static_cast<size_t>(N), K, s, &dl, &dm);
     if constexpr (CODE == 8) {
