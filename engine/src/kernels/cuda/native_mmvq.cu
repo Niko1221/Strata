@@ -4247,9 +4247,25 @@ constexpr IlPf kIlPf_86_q4[] = {
     {13, {{0, 0, 0x41, 0x41, 0}, {0, 0, 0, 0, 0}, {0, 0, 0x61, 0x61, 0}}},   // Q5_K
     {14, {{0, 0, 0, 0, 0x32}, {0, 0, 0, 0, 0x32}, {0, 0, 0, 0, 0x32}}},      // Q6_K (the head)
 };
+// 5..8 columns (MTP windows of 5+, lookup windows, and the batch server's windows of 5..8 slots; without these cells
+// native_mmvq_il declines past 4 columns unless STRATA_MMVQ_IL_WIDE, and the call runs b6_mmvq_rows): today's kernel
+// (variant 0) at 2 rows a warp (launch_il_rows maps 4 to 2 past 4 columns; the bench rows 2 / 4 / 8 tie).  Home RTX 3090 at 350 W, lowt_bench (cold weights), median of 3, b6 rows -> il:
+//   Q5_K 2048 -> 4096  T5 14.9 -> 13.6 us, T6 18.2 -> 16.3, T7 19.8 -> 17.1, T8 24.0 -> 18.8
+//   Q5_K 2048 -> 8192  T5 27.1 -> 23.3,    T6 32.9 -> 28.1, T7 35.9 -> 29.5, T8 44.6 -> 31.8
+//   Q6_K head 248320   T5 987 -> 789,      T6 1145 -> 842,  T7 1240 -> 913,  T8 1475 -> 1021
+// (every hash equal: the interleaved kernels are bitwise native_mmvq, b6 bitwise its default layout)
+constexpr IlPf58 kIlPf58_86_q4[] = {
+    {13, {{0, 0, 0x02, 0x02, 0}, {0, 0, 0x02, 0x02, 0}, {0, 0, 0x02, 0x02, 0}, {0, 0, 0x02, 0x02, 0}}},   // Q5_K
+    {14, {{0, 0, 0, 0, 0x02}, {0, 0, 0, 0, 0x02}, {0, 0, 0, 0, 0x02}, {0, 0, 0, 0, 0x02}}},              // Q6_K (the head)
+};
 int il_pf_86_q4(int type, int ncols, int n_out) {
-    if (ncols < 2 || ncols > 4 || !strata::core::q4_opt_enabled() || il_cc() != 86) return 0;
+    if (ncols < 2 || ncols > 8 || !strata::core::q4_opt_enabled() || il_cc() != 86) return 0;
     const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
+    if (ncols > 4) {
+        for (const IlPf58& t : kIlPf58_86_q4)
+            if (t.type == type) return t.v[ncols - 5][cls];
+        return 0;
+    }
     for (const IlPf& t : kIlPf_86_q4)
         if (t.type == type) return t.v[ncols - 2][cls];
     return 0;
