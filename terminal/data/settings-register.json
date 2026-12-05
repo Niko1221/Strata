@@ -7337,10 +7337,17 @@
     }
    ],
    "parse": "int",
-   "default_state": null,
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
-   "engine_defaults": [],
+   "engine_defaults": [
+    {
+     "file": "engine/src/core/nv_defaults.cpp",
+     "line": 166,
+     "value": "1",
+     "arch": "sm_120 (CUDA 13.0+)"
+    }
+   ],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
@@ -7350,9 +7357,9 @@
    "since": "v0.2.16",
    "last_commit": "4058aa782b",
    "last_date": "2026-11-17",
-   "status": "research",
+   "status": "default",
    "owner": "core",
-   "note": "[auto] not documented for users; code default not readable from the call",
+   "note": "[reviewed] On by default on sm_120 with CUDA 13.0+ (bit-exact windowed PLE post-ops + history snapshot); set =0 to roll back. [engine/src/core/nv_defaults.cpp:166]",
    "retire_after": "",
    "retired_in": ""
   },
@@ -12345,7 +12352,7 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/nv_defaults.cpp",
-     "line": 148,
+     "line": 160,
      "value": "1",
      "arch": "sm_120 (q4_lite)"
     }
@@ -37862,7 +37869,7 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/nv_defaults.cpp",
-     "line": 149,
+     "line": 161,
      "value": "0",
      "arch": "sm_120 (q4_lite)"
     }
