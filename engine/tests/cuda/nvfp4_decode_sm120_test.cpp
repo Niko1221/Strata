@@ -27,11 +27,9 @@ void ck(cudaError_t e, const char* what) {
     }
 }
 
-void run_case(int n_groups, int entries_per_group, bool bench) {
+void run_case(int n_groups, int entries_per_group, bool bench, int kN = 2560, int kFF = 640) {
     using namespace strata::kernels;
-    constexpr int kN = 2560;
-    constexpr int kFF = 640;
-    constexpr int kTypeNVFP4 = 40;
+    const int kTypeNVFP4 = 40;
     const NativeExpertLayout L = native_expert_layout(kTypeNVFP4, kTypeNVFP4, kN, kFF);
     const int total_entries = n_groups * entries_per_group;
     const int n_tok = std::max(1, entries_per_group);
@@ -168,36 +166,44 @@ void run_case(int n_groups, int entries_per_group, bool bench) {
         ck(cudaEventCreate(&a), "ev a");
         ck(cudaEventCreate(&b), "ev b");
         const int iters = 40;
-        nvfp4_decode_sm120_set_override(0);
-        for (int i = 0; i < 5; ++i)
-            native_expert_grouped(L, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
-                                  n_groups, total_entries, d_xq, d_scratch, d_out_ref, st);
-        ck(cudaEventRecord(a, st), "rec a");
-        for (int i = 0; i < iters; ++i)
-            native_expert_grouped(L, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
-                                  n_groups, total_entries, d_xq, d_scratch, d_out_ref, st);
-        ck(cudaEventRecord(b, st), "rec b");
-        ck(cudaEventSynchronize(b), "sync b");
-        float ms_ref = 0.0f;
-        ck(cudaEventElapsedTime(&ms_ref, a, b), "elap ref");
-        ms_ref /= iters;
+        auto time_normal = [&](int mode) {
+            nvfp4_decode_sm120_set_override(0);
+            native_expert_set_mode(mode, 0);
+            for (int i = 0; i < 5; ++i)
+                native_expert_grouped(L, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
+                                      n_groups, total_entries, d_xq, d_scratch, d_out_ref, st);
+            ck(cudaEventRecord(a, st), "rec normal a");
+            for (int i = 0; i < iters; ++i)
+                native_expert_grouped(L, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
+                                      n_groups, total_entries, d_xq, d_scratch, d_out_ref, st);
+            ck(cudaEventRecord(b, st), "rec normal b");
+            ck(cudaEventSynchronize(b), "sync normal b");
+            float ms = 0.0f;
+            ck(cudaEventElapsedTime(&ms, a, b), "elapsed normal");
+            return ms / iters;
+        };
+        const float ms_mode0 = time_normal(0);
+        const float ms_mode8 = time_normal(8);
 
         nvfp4_decode_sm120_set_override(1);
-
         for (int i = 0; i < 5; ++i)
             nvfp4_decode_sm120_grouped(L, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
                                        n_groups, total_entries, d_xq, hq_ptr, d_out_new, st);
-        ck(cudaEventRecord(a, st), "rec a2");
+        ck(cudaEventRecord(a, st), "rec hardware a");
         for (int i = 0; i < iters; ++i)
             nvfp4_decode_sm120_grouped(L, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
                                        n_groups, total_entries, d_xq, hq_ptr, d_out_new, st);
-        ck(cudaEventRecord(b, st), "rec b2");
-        ck(cudaEventSynchronize(b), "sync b2");
+        ck(cudaEventRecord(b, st), "rec hardware b");
+        ck(cudaEventSynchronize(b), "sync hardware b");
         float ms_new = 0.0f;
-        ck(cudaEventElapsedTime(&ms_new, a, b), "elap new");
+        ck(cudaEventElapsedTime(&ms_new, a, b), "elapsed hardware");
         ms_new /= iters;
-        std::printf("  BENCH NVFP4 G=%2d E/G=%2d: ref=%.3f ms  sm120_hw=%.3f ms  speedup=%.2fx\n",
-                    n_groups, entries_per_group, ms_ref, ms_new, ms_ref / ms_new);
+        const int padded_entries = n_groups * ((entries_per_group + 7) / 8) * 8;
+        std::printf("  BENCH NVFP4 N=%d FF=%d G=%2d E/G=%2d: mode0=%.3f ms mode8=%.3f ms sm120_hw=%.3f ms  "
+                    "hw_vs_m0=%.2fx hw_vs_m8=%.2fx useful_cols=%.1f%%\n",
+                    kN, kFF, n_groups, entries_per_group, ms_mode0, ms_mode8, ms_new,
+                    ms_mode0 / ms_new, ms_mode8 / ms_new, 100.0 * total_entries / padded_entries);
+        native_expert_set_mode(-1, 0);
         cudaEventDestroy(a);
         cudaEventDestroy(b);
     }
@@ -446,6 +452,9 @@ int main(int argc, char** argv) {
     run_case(24, 3, bench);
     run_case(32, 4, bench);
     run_case(32, 8, bench);
+    // Qwen4 production geometry: compare the optional hardware path with both
+    // mode 0 and the actual mode-8/#7816 baseline at small and dense groups.
+    for (int epg : {1, 2, 3, 4, 5, 8, 9, 16}) run_case(32, epg, bench, 2048, 512);
 
     // NVFP4 Mission 1 edge cases: s=0.003f, mixed gu/d with unaligned tail (2B shift), Hadamard-folded NVFP4
     run_grouped_pair_case("NVFP4 s=0.003", 40, 40, 2560, 640, 16, 2, 0, 0, 0.003f, 0.003f, 0.003f, false);
