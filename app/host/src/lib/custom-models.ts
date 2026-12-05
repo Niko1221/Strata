@@ -23,32 +23,16 @@ export interface CustomRow {
 /** The display groups the Models screen shows (native-catalog.ts), by the id of the group. */
 export type CustomGroup = 'qwen3.8' | 'qwen3.6' | 'ornith' | 'hy4-flash' | 'inkling-2-mini' | 'qwen4-35b-a3b';
 
-const CUSTOM_GROUP_BY_FAMILY = new Map<string, CustomGroup>([
-  ['qwen', 'qwen3.8'],
-  ['swift', 'qwen3.8'],
-  ['coder', 'qwen3.8'],
-  ['unsloth', 'qwen3.8'],
-  ['gyro', 'qwen3.8'],
-  ['nvfp4', 'qwen3.8'],
-  ['qwen3.8', 'qwen3.8'],
-  ['qwen36', 'qwen3.6'],
-  ['qwen3.6', 'qwen3.6'],
-  ['qwen3_6', 'qwen3.6'],
-  ['qwen3-6', 'qwen3.6'],
-  ['ornith', 'qwen3.6'],
-  ['qwen4-35b-a3b', 'qwen4-35b-a3b'],
-  ['hy4-flash', 'hy4-flash'],
-  ['inkling-2-mini', 'inkling-2-mini'],
-]);
-
 /** Which display group a setup family belongs to; undefined for a family Strata does not run as a custom build. */
 export function customGroupOf(baseFamily: string | undefined | null): CustomGroup | undefined {
-  const family = String(baseFamily ?? '').toLowerCase();
-  const group = CUSTOM_GROUP_BY_FAMILY.get(family);
-  if (group) return group;
-
-  // Preserve fuzzy matching for older Qwen3.6 family IDs.
-  return /ornith|qwen3[._-]?6|35b[-_]?a3b/.test(family) ? 'qwen3.6' : undefined;
+  const f = String(baseFamily ?? '').toLowerCase();
+  if (!f) return undefined;
+  if (f === 'hy4-flash') return 'hy4-flash';
+  if (f === 'inkling-2-mini') return 'inkling-2-mini';
+  if (f === 'qwen4-35b-a3b') return 'qwen4-35b-a3b';
+  if (/ornith|qwen3[._-]?6|35b[-_]?a3b/.test(f)) return 'qwen3.6';
+  if (['qwen', 'swift', 'coder', 'unsloth', 'gyro', 'nvfp4', 'qwen3.8'].includes(f)) return 'qwen3.8';
+  return undefined;
 }
 
 /** The file types each display group's engine reads as a custom build. HY-4 Flash has no GGUF loader. */
