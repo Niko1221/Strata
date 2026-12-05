@@ -139,7 +139,9 @@ int main() {
             std::printf("existing multi read T %d: %s the one-token reads (shown, not a gate)\n", T, o1 == om ? "bitwise equal to" : "differs from");
         }
     }
-    for (int T = 9; T <= TM; ++T) {
+    const char* t0e = std::getenv("HCW_T0");   // the first T of the wide section (profiling one width: HCW_T0=64)
+    const int T0 = t0e != nullptr && std::atoi(t0e) >= 9 ? std::atoi(t0e) : 9;
+    for (int T = T0; T <= TM; ++T) {
         std::vector<uint8_t> one, wide, sl;
         reset();
         for (int t = 0; t < T; ++t) k::fused_gr_read_multi(&a[t], 1, dxn, s);
