@@ -21,7 +21,7 @@ function fixture(options = {}) {
   const f = nativeFixture({ packaged: true, refusalCapabilityProbe: exe => { probes.push(exe); return typeof capability === 'function' ? capability(exe) : capability; }, ...options });
   const data = join(f.repo, 'data', 'experimental-speed-projection');
   mkdirSync(join(f.repo, 'data'), { recursive: true });
-  cpSync(join(root, 'data', 'experimental-speed-projection'), data, { recursive: true });
+  cpSync(join(root, 'terminal', 'data', 'experimental-speed-projection'), data, { recursive: true });
   return { ...f, data, probes, setCapability: value => { capability = value; } };
 }
 const read = (f, model = 'iq2_xs') => JSON.parse(readFileSync(join(f.repo, `strata-${model}.json`), 'utf8'));

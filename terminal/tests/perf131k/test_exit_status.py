@@ -9,7 +9,12 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import uuid
-from tools.perf131k import windows_job as job
+
+# the repo root's tools/ package (tools/perf131k), which is not on the path when pytest
+# runs from terminal/: the same insertion tools/test_*.py already makes.
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+from tools.perf131k import windows_job as job  # noqa: E402
 
 if os.environ.get("P01_JOB_UNDER_TEST"):
     spec = importlib.util.spec_from_file_location("exit_job_under_test", os.environ["P01_JOB_UNDER_TEST"])

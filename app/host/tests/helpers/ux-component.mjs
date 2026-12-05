@@ -10,7 +10,7 @@ export async function component(file,api={}){
     jsx:`export const Fragment='Fragment';export const jsx=(type,props)=>({type,props});export const jsxs=jsx;`,
     ui:`export const Btn='Btn',Dialog='Dialog',ErrorNotice='ErrorNotice',Field='Field',Icon='Icon',Select='Select';`,
     client:`export const api=globalThis[${JSON.stringify(key)}].api;`,
-    store:`const c=globalThis[${JSON.stringify(key)}];export const pushToast=(...args)=>c.toasts.push(args);export const useStore=fn=>fn(c.store);export const setSkills=async skills=>{c.store.skills=skills;};export const loadSkills=async()=>{c.loads++;};export const setSettingsSection=()=>{};`,
+    store:`const c=globalThis[${JSON.stringify(key)}];export const pushToast=(...args)=>c.toasts.push(args);export const useStore=fn=>fn(c.store);export const setSkills=async skills=>{c.store.skills=skills;};export const loadSkills=async()=>{c.loads++;};export const setSettingsSection=()=>{};export const archivedChatRetentionEnabled=()=>Boolean(c.archivedChatRetentionEnabled);export const setArchivedChatRetentionEnabled=(v)=>{c.archivedChatRetentionEnabled=Boolean(v);};`,
     router:`export const navigate=()=>{};`,
     i18n:`export const tr=(s,values)=>values?values.reduce((v,x,i)=>v.replace('{'+i+'}',String(x)),s):s;`,
   };

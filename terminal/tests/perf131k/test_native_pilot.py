@@ -8,7 +8,12 @@ import shutil
 import os
 import importlib.util
 import sys
-from tools.perf131k import native_pilot as native
+
+# the repo root's tools/ package (tools/perf131k), which is not on the path when pytest
+# runs from terminal/: the same insertion tools/test_*.py already makes.
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+from tools.perf131k import native_pilot as native  # noqa: E402
 if os.environ.get("P01_NATIVE_UNDER_TEST"):
     spec = importlib.util.spec_from_file_location("native_under_test", os.environ["P01_NATIVE_UNDER_TEST"])
     native = importlib.util.module_from_spec(spec)

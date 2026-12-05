@@ -311,7 +311,7 @@ def step_pytest(name, targets, extra=(), need_node=False, cwd=None):
                 else:
                     files.append(pth)
             skip_dirs = [os.path.normpath(x[len("--ignore="):]) for x in extra if x.startswith("--ignore=")]
-            files = sorted({f for f in files if not any(os.path.normpath(f).startswith(d + os.sep) for d in skip_dirs)})
+            files = sorted({f for f in files if not any(os.path.normpath(f) == d or os.path.normpath(f).startswith(d + os.sep) for d in skip_dirs)})
             paths = files[i - 1::n]
             r.reason = "shard %d/%d: %d of %d test files" % (i, n, len(paths), len(files))
             if not paths:
@@ -425,9 +425,19 @@ def step_docs(ctx):
     return r
 
 
+# terminal/tests/perf131k/conftest.py excludes these machine-bound evidence tests from ordinary collection
+# (opt-in via STRATA_LOCAL_PERF131K_TESTS=1); an explicit file list bypasses collect_ignore, so repeat it here.
+_PERF131K_LOCAL_ONLY = [
+    "test_collector_output.py", "test_e2e_consumer.py", "test_job_evidence.py",
+    "test_native_pilot.py", "test_pilot.py", "test_service_pilot.py",
+    "test_blob_failure.py", "test_diagnostics.py", "test_exit_status.py",
+]
+_PYTEST_IGNORES = ["--ignore=" + os.path.join(ROOT, "terminal", "tests", "snapshot")]
+_PYTEST_IGNORES += ["--ignore=" + os.path.join(ROOT, "terminal", "tests", "perf131k", name) for name in _PERF131K_LOCAL_ONLY]
+
 STEP_FUNCS = {
     "cmake-cpu": step_cmake,
-    "py-tests": step_pytest("py-tests", ["terminal/tests", "tests"], ["--ignore=" + os.path.join(ROOT, "terminal", "tests", "snapshot")], need_node=True, cwd=TERMINAL),
+    "py-tests": step_pytest("py-tests", ["terminal/tests", "tests"], _PYTEST_IGNORES, need_node=True, cwd=TERMINAL),
     "py-serve": step_pytest("py-serve", ["terminal/serve"], need_node=True, cwd=TERMINAL),
     "py-tools": step_pytest("py-tools", ["terminal/tools/test_*.py", "tools/test_*.py"], cwd=TERMINAL),
     "py-optional": step_optional,

@@ -9,6 +9,10 @@ import unittest
 import uuid
 import time
 
+# the repo root's tools/ package (tools/perf131k), which is not on the path when pytest
+# runs from terminal/: the same insertion tools/test_*.py already makes.
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
 MODULE = Path(os.environ.get("P01_PILOT_UNDER_TEST", Path(__file__).resolve().parents[3] /
                              "tools/perf131k/pilot.py"))
 spec = importlib.util.spec_from_file_location("pilot_under_test", MODULE)

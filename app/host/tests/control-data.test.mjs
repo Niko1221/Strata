@@ -5,12 +5,13 @@ import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {verifyControlData} from '../scripts/release-integrity.mjs';
 
-const repo=resolve(import.meta.dirname,'../../..'),data='data/experimental-speed-projection';
+// The tracked, license-pinned fixture lives under terminal/data (shipped by the release pipeline); the root data/ copy is the untracked staging layout.
+const fixtureDir=resolve(import.meta.dirname,'../../..','terminal','data','experimental-speed-projection'),data='data/experimental-speed-projection';
 function fixture(t) {
  const root=mkdtempSync(join(tmpdir(),'control-data-'));
  t.after(()=>rmSync(root,{recursive:true,force:true}));
  const source=join(root,'source'),staged=join(root,'staged');
- for(const out of [source,staged])cpSync(join(repo,data),join(out,data),{recursive:true});
+ for(const out of [source,staged])cpSync(fixtureDir,join(out,data),{recursive:true});
  return {source,staged};
 }
 test('base runtime includes only the unchanged, licensed default-off control vector',t=>{
