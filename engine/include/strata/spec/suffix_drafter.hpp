@@ -4,10 +4,8 @@
 // output quotes its input (edits, refactors, repeated code) the continuation is usually exact, and a verify pass
 // accepts many tokens at once. It needs no model and costs microseconds.
 //
-// Index: every trigram of the history (prompt + accepted output) maps to its WAYS most recent end positions in a
-// fixed-size open-addressing table, so memory is bounded (~20 bytes per history token) and appends are O(1).
-// A proposal checks those candidates, extends each match backwards up to `max_match`, and takes the longest
-// (most recent on ties). Matches shorter than `min_match` propose nothing.
+// Index: 3-gram + 6-gram open-addressing hash tables (WAYS=8 each) + O(1) sequential cursor hint so common
+// code trigrams (indentation, braces, semicolons) never evict the true match in long files.
 //
 // Two opt-in extensions (lane Q4-C1, 0.2.27; both off unless asked for, so the default proposals are unchanged):
 //   set_consensus(N)  structured output: with two or more earlier occurrences of the suffix only the continuation they
@@ -29,7 +27,7 @@ int numeric_progression_draft(const std::vector<int32_t>& hist, int digit0, int 
 
 class SuffixDrafter {
 public:
-    static constexpr int WAYS = 4;
+    static constexpr int WAYS = 8;
 
     explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19);
 
@@ -48,8 +46,7 @@ public:
     int propose(int max_k, int32_t* out);
 
     /// --lookup-chain: as propose(), for the history followed by `extra` (the draft head's proposal for the next
-    /// tokens), so the lookup continues where those drafts end. The history itself is unchanged; the extra tokens are
-    /// only part of the suffix being matched and may be read back as part of a periodic continuation.
+    /// tokens), so the lookup continues where those drafts end.
     int propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out);
 
     /// Length of the match behind the last proposal (0 if none); a numeric proposal reports max_match.
@@ -61,12 +58,13 @@ public:
 
 private:
     struct Slot {
-        uint64_t key = 0;             // trigram hash + 1 (0 = empty)
+        uint64_t key = 0;             // n-gram hash + 1 (0 = empty)
         uint32_t pos[WAYS] = {};      // end positions, most recent first
         uint8_t n = 0;
     };
-    Slot* find_slot(uint64_t key, bool insert);
-    uint64_t key_at(size_t end) const;
+    Slot* find_slot(std::vector<Slot>& tab, uint64_t key, bool insert);
+    uint64_t key3_at(size_t end) const;
+    uint64_t key6_at(size_t end) const;
     int propose_plain(int max_k, int32_t* out);
     int propose_consensus(int max_k, int32_t* out);
 
@@ -74,10 +72,14 @@ private:
     int cons_single_ = 0;
     int digit0_ = -1;
     std::vector<int32_t> hist_;
-    std::vector<Slot> table_;
+    std::vector<Slot> table_;         // 3-gram index
+    std::vector<Slot> table6_;        // 6-gram index (unique matches in long code files!)
     size_t mask_ = 0;
     int last_match_ = 0;
     int last_source_ = 0;
+    size_t last_hit_end_ = 0;
+    size_t last_hit_cur_ = 0;
+    bool has_cursor_ = false;
 };
 
 }  // namespace strata::spec
