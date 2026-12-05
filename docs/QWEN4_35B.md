@@ -77,6 +77,47 @@ context is 3.09 GiB.
 
 Raw report: [2026-12-03-qwen4-35b-a3b-3x-v100](bench-results/2026-12-03-qwen4-35b-a3b-3x-v100/README.md).
 
+### One 12 GB card (RTX 3060)
+
+The model also runs on a single 12 GB card, at Q4_K_M. Measured on an RTX 3060 12 GB (6 physical cores,
+12 logical, 32 GB of RAM), engine 0.1.73, CUDA build, `q4_lite` geometry: 18 questions of 10 to 123 tokens
+asked in ordinary use, 128 new tokens each, temperature 0. The Q4 pack is 19.5 GB of experts at 1.95 MiB a
+blob (Q4_K gate and up, Q6_K down); the Q8 pack is 34.2 GB at 3.34 MiB a blob.
+
+| Setting | Expert cache | Decode median | Prefill median |
+| --- | ---: | ---: | ---: |
+| Q8, 256K context, K/V streamed (`--kv-resident 20480`), adaptive swaps on | 1711 slots | 9.3 tok/s | 5.9 tok/s |
+| Q8, 128K, the whole K/V in VRAM (`--kv-resident 0`), adaptive swaps on | about 1,600 slots | 12.1 | 21.3 |
+| Q8, the same, swaps off (`--adapt-every 100000 --adapt-swaps 0`) | 1625 slots | 18.1 | 21.8 |
+| Q4_K_M, the same | 3303 slots | 37.6 | 81.8 |
+| Q4_K_M, the same, `STRATA_HC_REQ8=1` | 3458 slots | 40.3 | 92.1 |
+
+Three settings did the work:
+
+- **The whole K/V in VRAM, with a context the card holds.** int8 K/V is 12,672 B a token, so 128K costs
+  1.55 GiB of VRAM and 256K costs 3.09 GiB. At 256K the K/V takes the slots the expert cache needs, and
+  the streamed cells keep 2.58 GiB of pinned RAM busy; 128K measured faster on every run.
+- **`--adapt-every 100000 --adapt-swaps 0`.** At 15% coverage the adaptive tier's 192 swaps every 2 rounds
+  move about 0.6 GiB over PCIe and save less than they cost: the same config measured 12.1 tok/s with the
+  swaps on and 18.1 with them off.
+- **Q4_K_M.** The blob falls from 3.34 to 1.95 MiB, so the same VRAM holds twice the slots and every miss
+  reads half the bytes. This is the doubling.
+
+`STRATA_HC_REQ8=1` requantizes the hyper-connection projections to int8 (360 MiB of VRAM) and hands the
+cache 155 more slots, for +7%; it is lossy in the last bits, as the option documents. Decode is limited by
+the CPU pool reading the experts the GPU does not hold: about 160 misses a token at 146 us each is 23 ms of
+the 25 ms a token takes. More pool threads do not help (`--pool-workers 10` measured 29.9 tok/s against 40.3
+for the default 5), so the limit is the bytes the pool reads, not the number of threads.
+
+**`--resident-budget-gib` on a PC this size is not free.** 10 GiB on the Q8, 256K config took the file
+cache: the engine flipped the file tier to unbuffered (`the file tier reads unbuffered (changed)`) and
+decode fell from 9.3 to 3.5 tok/s. 4 GiB measured as no change (18.7 against 18.1). The option is for a
+PC whose RAM holds the experts beside the file cache.
+
+`STRATA_ROUTE_PRIOR` does not reach this model: the biased top-10 in `core/verify.cpp` runs only when the
+model has 512 experts and routes 10, and Qwen4-35B-A3B has 256 and routes 8. Setting it to 1.5 measured no
+change (39.6 tok/s against 40.3), which matches the guard.
+
 ## 5. Not yet
 
 - **MTP drafting.** The published `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` sidecar is a 41-block `qwen4exp` file whose
