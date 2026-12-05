@@ -213,6 +213,35 @@ class Effort(unittest.TestCase):
         self.assertEqual(K.effort_default({"thinking": "off"}), "none")
         self.assertIsNone(K.effort_default({}))
 
+    def test_thinking_off_beats_a_leftover_effort(self):
+        # the 0.2.28 check "run D": effort "high" (the install's) + thinking "off" (the person's edit) thought on every request that named nothing.
+        self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "high", "thinking": "off"}), "none")
+        self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "xhigh", "thinking": "off"}), "none")
+        self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "low", "thinking": False}), "none")      # a JSON false is off too
+        self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "high", "thinking": "false"}), "none")
+        # ... but only Off is stronger: `thinking: on` (the install's word beside any level) never overrides an effort
+        self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "off", "thinking": "on"}), "none")
+        self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "xhigh", "thinking": "on"}), "xhigh")
+        self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "high", "thinking": True}), "high")
+        self.assertIsNone(K.effort_default({F.EFFORT_CONFIG_KEY: "high", "thinking": "off", "reasoning_effort": "low"}))      # reasoning_effort still wins over both
+
+    def test_the_source_of_the_level_is_named(self):
+        self.assertEqual(K.effort_source({F.EFFORT_CONFIG_KEY: "high", "thinking": "off"}), 'thinking "off" in the config, which wins over effort "high"')
+        self.assertEqual(K.effort_source({F.EFFORT_CONFIG_KEY: "off", "thinking": "off"}), 'effort "off" in the config')
+        self.assertEqual(K.effort_source({F.EFFORT_CONFIG_KEY: "xhigh", "thinking": "on"}), 'effort "xhigh" in the config')
+        self.assertEqual(K.effort_source({"thinking": "off"}), 'thinking "off" in the config')
+        self.assertEqual(K.effort_source({"thinking": "on"}), 'thinking "on" in the config')
+        self.assertEqual(K.effort_source({"reasoning_effort": "none", F.EFFORT_CONFIG_KEY: "high"}), "reasoning_effort in the config")
+        self.assertIsNone(K.effort_source({}))
+
+    def test_the_start_line_names_the_level_and_where_it_came_from(self):
+        from serve.server import thinking_level_line
+        cfg = {F.EFFORT_CONFIG_KEY: "high", "thinking": "off"}
+        line = thinking_level_line(K.effort_default(cfg), False, K.effort_source(cfg))
+        self.assertIn("thinking level: none", line)
+        self.assertIn('thinking "off" in the config, which wins over effort "high"', line)
+        self.assertIn("reasoning_effort in the config", thinking_level_line("none", False))        # no source given: the old wording
+
     def test_the_configs_own_reasoning_effort_wins(self):
         self.assertIsNone(K.effort_default({"reasoning_effort": "low", F.EFFORT_CONFIG_KEY: "high"}))
 

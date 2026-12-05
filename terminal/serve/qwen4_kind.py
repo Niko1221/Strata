@@ -12,6 +12,7 @@ The engine's flags are PROVISIONAL until Q4-CORE's CORE-API.md: they are read fr
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -445,13 +446,40 @@ def serve_blocked(cfg: dict, exe: str | None = None) -> str | None:
     return None if engine_serves(cfg, exe) else qwen4_family.STRATA_SERVE_NOTE
 
 
+def _config_level(cfg: dict) -> str | None:
+    """The level the config's `effort` and `thinking` keys say, as one of qwen4_family.EFFORTS: `thinking` off (or false) wins over any `effort` (a leftover `effort: "high"` from the install
+    must not keep a model that was switched off thinking: Off is the one explicit word), otherwise `effort`, else `thinking` on = high.  None when neither is set."""
+    from strata_control import qwen4_family
+    effort = qwen4_family.effort_of(cfg.get(qwen4_family.EFFORT_CONFIG_KEY))
+    switch = qwen4_family.effort_of(cfg.get("thinking"))
+    if switch == "off":
+        return "off"
+    return effort or switch
+
+
+def effort_source(cfg: dict) -> str | None:
+    """Where the thinking level of requests that name none comes from, in words for the start line (None when nothing in the config sets it)."""
+    from strata_control import qwen4_family
+    if cfg.get("reasoning_effort") not in (None, ""):
+        return "reasoning_effort in the config"
+    effort_raw, thinking_raw = cfg.get(qwen4_family.EFFORT_CONFIG_KEY), cfg.get("thinking")
+    effort, switch = qwen4_family.effort_of(effort_raw), qwen4_family.effort_of(thinking_raw)
+    if switch == "off":
+        if effort not in (None, "off"):
+            return f'thinking {json.dumps(thinking_raw)} in the config, which wins over effort {json.dumps(effort_raw)}'
+        return f'thinking {json.dumps(thinking_raw)} in the config' if effort is None else 'effort "off" in the config'
+    if effort:
+        return f'effort {json.dumps(effort_raw)} in the config'
+    return f'thinking {json.dumps(thinking_raw)} in the config' if switch else None
+
+
 def effort_default(cfg: dict) -> str | None:
-    """The thinking level of requests that name none, as the config's `reasoning_effort` words: the config's own `reasoning_effort` when it has one (it wins), else the `effort` key through
-    qwen4_family.EFFORT_TEMPLATE_VALUE (None there = the level word itself; off is "none"), else the plain `thinking` switch (on = high, off = none).  None when nothing is set."""
+    """The thinking level of requests that name none, as the config's `reasoning_effort` words: the config's own `reasoning_effort` when it has one (it wins), else the config's level (`_config_level`: `thinking`
+    off wins, else the `effort` key, else `thinking` on = high) through qwen4_family.EFFORT_TEMPLATE_VALUE (None there = the level word itself; off is "none").  None when nothing is set."""
     from strata_control import qwen4_family
     if cfg.get("reasoning_effort") not in (None, ""):
         return None
-    level = qwen4_family.effort_of(cfg.get(qwen4_family.EFFORT_CONFIG_KEY)) or qwen4_family.effort_of(cfg.get("thinking"))
+    level = _config_level(cfg)
     if level is None:
         return None
     if level == "off":
