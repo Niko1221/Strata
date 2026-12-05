@@ -11418,9 +11418,10 @@ def qwen4_gguf_tool(rel: str, what: str, build: str | None = None) -> Path:
 
 def qwen4_gguf_prepare(folder: Path, shard1: Path, pack: Path, build: str | None = None) -> Path:
     """Step 6 of a GGUF build: the 40-block trunk view (tools/qwen4_split_gguf.py writes it beside the shards; its own name per quant, qwen4_family.gguf_trunk_view), then the pack (tools/iq_pack.py: the experts
-    as the GGUF stores them, and the tokenizer).  Each is skipped when it is already there.  Returns the trunk file."""
+    as the GGUF stores them, and the tokenizer).  Each is skipped when it is already there; the trunk view only when it reads as a whole file (a split stopped part way, before the tool wrote
+    under .part, left a short one that iq_pack refuses on every later run).  Returns the trunk file."""
     trunk = folder / qwen4_family.gguf_trunk_view(build)
-    if not (trunk.is_file() and trunk.stat().st_size > 0 and trunk.stat().st_mtime >= shard1.stat().st_mtime):
+    if not (trunk.is_file() and trunk.stat().st_size > 0 and trunk.stat().st_mtime >= shard1.stat().st_mtime and own_gguf_is_whole(trunk)):
         say("  Preparing the trunk view of the model for the engine (a few minutes, one time) ...")
         run([sys.executable, str(qwen4_gguf_tool(qwen4_family.GGUF_SPLIT_TOOL, "prepares the " + (build or qwen4_family.GGUF_BUILD) + " file for the engine", build)), "--gguf", str(shard1), "--out", str(trunk)])
     if not (pack / "native_experts.txt").exists() or not (pack / "tokenizer" / "vocab.json").exists():

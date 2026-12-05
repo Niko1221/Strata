@@ -14,6 +14,7 @@ import http.server
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -685,6 +686,32 @@ class GgufBuild(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
         self.assertTrue(any(s.startswith("warn") and "MTP is off" in s for s in says), says)
+
+    def prepare_over(self, cut: int) -> list[str]:
+        """qwen4_gguf_prepare with the pack there and a trunk view newer than shard 1, whole (cut 0) or `cut` bytes short: the tools it runs."""
+        def s(x):
+            b = x.encode()
+            return struct.pack("<Q", len(b)) + b
+        head = b"GGUF" + struct.pack("<IQQ", 3, 1, 1) + s("general.name") + struct.pack("<I", 8) + s("t") + s("w") + struct.pack("<IQIQ", 1, 8, 0, 0)      # one F32 tensor of 8 values
+        body = head + b"\0" * (-len(head) % 32) + b"\0" * 32
+        with tempfile.TemporaryDirectory() as d:
+            folder, pack = Path(d) / "m", Path(d) / "pack"
+            folder.mkdir()
+            shard1 = folder / qwen4_family.GGUF_FILES["shard1"][0]
+            shard1.write_bytes(b"x")
+            os.utime(shard1, (1_000_000_000, 1_000_000_000))
+            (folder / qwen4_family.GGUF_TRUNK_VIEW).write_bytes(body[:len(body) - cut])
+            (pack / "tokenizer").mkdir(parents=True)
+            (pack / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
+            (pack / "native_experts.txt").write_text("x", encoding="utf-8")
+            ran = []
+            with mock.patch.object(setup, "say"), mock.patch.object(setup, "run", side_effect=lambda cmd, *x, **y: ran.append(Path(str(cmd[1])).name)):
+                setup.qwen4_gguf_prepare(folder, shard1, pack, qwen4_family.GGUF_BUILD)
+            return ran
+
+    def test_a_trunk_view_is_reused_only_when_whole(self):
+        self.assertEqual(self.prepare_over(cut=0), [])                                    # whole: nothing runs again
+        self.assertEqual(self.prepare_over(cut=16), ["qwen4_split_gguf.py"])              # a split stopped part way left it short: prepared again, not handed to iq_pack
 
     @mock.patch.dict(qwen4_family.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
     def test_pictures_mtp_ple_and_loop_options(self):

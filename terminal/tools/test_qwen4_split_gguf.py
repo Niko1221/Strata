@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -117,6 +118,34 @@ class TrunkView(unittest.TestCase):
             np.testing.assert_array_equal(np.asarray(t["blk.0.hc_attn_inject.weight"].data), hc[LR:])
             # drop every reader and view of the files before the temp folder is removed (Windows keeps a mapped file open)
             del t, r
+            gc.collect()
+
+    def test_a_stopped_run_leaves_nothing_under_the_out_name(self):
+        # setup reuses a trunk view found under --out, so a run stopped part way keeps its bytes under <out>.part
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            src, out = Path(td) / "model-00001-of-00002.gguf", Path(td) / "trunk.gguf"
+            staged = Path(str(out) + ".part")
+            write_fixture(src)
+            argv = sys.argv
+            sys.argv = ["qwen4_split_gguf.py", "--gguf", str(src), "--out", str(out)]
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    def stop(writer, *a, **k):                      # the process ends mid-write: its file is closed, not renamed
+                        writer.close()
+                        raise OSError("stopped")
+                    with mock.patch.object(gguf.GGUFWriter, "write_tensors_to_file", autospec=True, side_effect=stop):
+                        with self.assertRaises(OSError):
+                            SPLIT.main()
+                    self.assertFalse(out.exists())
+                    self.assertTrue(staged.is_file())
+                    out.write_bytes(b"short")                       # a cut-short view from a run before the tool wrote under .part
+                    self.assertEqual(SPLIT.main(), 0)
+            finally:
+                sys.argv = argv
+            self.assertFalse(staged.exists())
+            r = gguf.GGUFReader(str(out))
+            self.assertEqual(r.fields["qwen4exp.block_count"].contents(), 2)
+            del r
             gc.collect()
 
 

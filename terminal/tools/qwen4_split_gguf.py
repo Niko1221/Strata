@@ -17,7 +17,9 @@ alone, with those tensors apart.  This tool writes one GGUF that is exactly that
     python tools/qwen4_split_gguf.py --gguf model-00001-of-00002.gguf --out model-trunk40.gguf
 
 The output is a normal single-shard GGUF.  Use it as `--native` (and `--native-dense-gguf` where that is wanted);
-`--ple-gguf` keeps pointing at the original shard 1 so the PLE table is still found in shard 2.
+`--ple-gguf` keeps pointing at the original shard 1 so the PLE table is still found in shard 2.  It is written as
+`<out>.part` and renamed to `<out>` once whole, so a run stopped part way never leaves a short file under the name
+setup reuses.
 """
 from __future__ import annotations
 import sys
@@ -27,6 +29,7 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -96,7 +99,8 @@ def main() -> int:
     splits = merged_splits(meta)
     drop_prefix = "blk.%d." % trunk
 
-    w = gguf.GGUFWriter(a.out, arch="qwen4exp")
+    staged = a.out + ".part"
+    w = gguf.GGUFWriter(staged, arch="qwen4exp")
     w.data_alignment = r.alignment
     written = 0
     for key, f in r.fields.items():
@@ -141,6 +145,7 @@ def main() -> int:
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
     w.close()
+    os.replace(staged, a.out)
     print("wrote %s: %d tensors, trunk %d (+%d MTP left out), %d splits"
           % (a.out, written, trunk, n_mtp, sum(len(v) for v in splits.values())))
     return 0
