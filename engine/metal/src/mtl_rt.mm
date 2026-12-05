@@ -57,6 +57,7 @@ struct Context::Impl {
     std::atomic<double> last_commit{0.0};
     std::atomic<bool> ka_stop{false};
     std::thread ka;
+    std::mutex ka_mu;    // held across in-flight keepalive command buffer (acquired before all_mu)
     std::mutex all_mu;
     NSMutableArray<id<MTLBuffer>>* all = [NSMutableArray new];
     id residency_set = nil;   // id<MTLResidencySet> when enable_residency_set() is opted in (macOS 15+)
@@ -125,6 +126,8 @@ struct Context::Impl {
                 const double idle = up_s() - last_commit.load(std::memory_order_relaxed);
                 if (idle * 1000.0 < ms || idle > win || under_pressure()) continue;
                 @autoreleasepool {
+                    std::lock_guard<std::mutex> lk_ka(ka_mu);
+                    if (ka_stop.load()) break;
                     // a retained command buffer: a buffer freed while it is in flight stays alive until it completes
                     id<MTLCommandBuffer> cb = [qq commandBuffer];
                     id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
@@ -530,13 +533,16 @@ Buffer Context::wrap(void* p, size_t bytes) {
 void Context::free(Buffer& b) {
     if (b.chunks) {
         for (void* h : *b.chunks) { id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)h; impl_->untrack(x); x = nil; }
+        std::lock_guard<std::mutex> lk_ka(impl_->ka_mu);   // wait out any in-flight keepalive CB before caller munmaps backing
         b = Buffer{};
         return;
     }
     if (b.handle) {
+        const bool tracked = !b.bias;
         id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)b.handle;
-        if (!b.bias) impl_->untrack(x);   // (a view onto part of an allocation is not the allocation's own entry)
+        if (tracked) impl_->untrack(x);   // (a view onto part of an allocation is not the allocation's own entry)
         x = nil;
+        if (tracked) std::lock_guard<std::mutex> lk_ka(impl_->ka_mu);
     }
     b = Buffer{};
 }

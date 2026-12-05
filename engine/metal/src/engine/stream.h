@@ -245,13 +245,13 @@ private:
     std::vector<int> pend_wait_;
     int ne_ = 512;   // routed experts per layer of this model (512; 256 for the expert-pruned Coder), read from the GGUF at open(); stream.cpp's NE is the largest (array sizes, the 512-wide key / smap stride)
     // stats
-    uint64_t stamp_ = 1;   // the handshake count: slots pinned with the current one are in use on the GPU
+    std::atomic<uint64_t> stamp_{1};   // the handshake count: slots pinned with the current one are in use on the GPU
     uint64_t p_lookups_ = 0, p_hits_ = 0, p_pre_ = 0, p_misses_ = 0, p_streamed_ = 0, p_chunks_ = 0;
     double p_wait_ms_ = 0, p_host_ms_ = 0;
     uint64_t lookups_ = 0, hits_ = 0, pre_hits_ = 0, late_ = 0, misses_ = 0, pre_issued_ = 0, pre_cancel_ = 0, windows_ = 0;
     uint64_t d_bytes_ = 0, m_bytes_ = 0;   // decode: the bytes looked up and the bytes the demand path missed
     uint64_t dr_bytes_ = 0;                // decode: the bytes the SSD actually delivered (demand + read-ahead)
-    int mode_ = 0;                         // Slot::mode for the reads submitted now
+    std::atomic<int> mode_{0};             // Slot::mode for the reads submitted now
     std::atomic<uint64_t> bytes_read_{0}, reads_{0};
     double wait_ms_ = 0, host_ms_ = 0, fill_s_ = 0;
     double miss_wait_ms_ = 0, late_wait_ms_ = 0;
