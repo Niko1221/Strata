@@ -341,6 +341,7 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
                      uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     constexpr int HPG = QH / QKV;   // 12 query heads per kv head
+    static_assert(QH % QKV == 0 && QH / QKV <= 16, "heads per kv head: at most 16 (tile rows / simdgroup lanes)");
     threadgroup float qs[HPG][QD];
     threadgroup float s[HPG][QCH];
     threadgroup int cid[QCH];
