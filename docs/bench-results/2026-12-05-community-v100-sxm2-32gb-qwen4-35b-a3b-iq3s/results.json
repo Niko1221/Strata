@@ -1,0 +1,452 @@
+[
+ {
+  "name": "S0_baseline",
+  "patch": {
+   "parallel": 4
+  },
+  "vram_after_mib": {
+   "used_mib": 24463,
+   "free_mib": 8164
+  },
+  "solo_20k_cold": {
+   "in": 20566,
+   "cache": 0,
+   "out": 256,
+   "wall_s": 12.117,
+   "ttft_s": 9.948,
+   "prompt_tps": 2071.5,
+   "decode_tps": 117.5,
+   "draft_pct": 73.5
+  },
+  "solo_20k_warm": {
+   "in": 20566,
+   "cache": 20488,
+   "out": 256,
+   "wall_s": 2.654,
+   "ttft_s": 0.418,
+   "prompt_tps": 197.1,
+   "decode_tps": 114.0,
+   "draft_pct": 71.7
+  },
+  "solo_36k_long": {
+   "in": 36218,
+   "cache": 0,
+   "out": 128,
+   "wall_s": 19.442,
+   "ttft_s": 18.349,
+   "prompt_tps": 1978.1,
+   "decode_tps": 116.0,
+   "draft_pct": 80.0
+  },
+  "four_way_20k_warm": {
+   "wall_s": 8.68,
+   "avg_reply_s": 8.589,
+   "avg_ttft_s": 1.442,
+   "avg_decode_tps": 36.9,
+   "agg_decode_tps": 125.3
+  }
+ },
+ {
+  "name": "S1_fullkv_parstack",
+  "patch": {
+   "parallel": 4,
+   "drop_val_flags": [
+    "--kv-resident"
+   ],
+   "env": {
+    "STRATA_CKPT_POOL": "1",
+    "STRATA_CKPT_POOL_READY": "4",
+    "STRATA_SLOT_CKPT_MOVE": "1",
+    "STRATA_SLOT_COPY_DIRECT": "1",
+    "STRATA_SLOT_COPY_BATCHSYNC": "1",
+    "STRATA_BATCH_GDN_GROUPS": "1",
+    "STRATA_BATCH_ATTN_ROWS": "1",
+    "STRATA_BATCH_SELF_COMMIT": "1",
+    "STRATA_QSA_SLOTS": "1"
+   }
+  },
+  "vram_after_mib": {
+   "used_mib": 25938,
+   "free_mib": 6689
+  },
+  "solo_20k_cold": {
+   "in": 20566,
+   "cache": 0,
+   "out": 256,
+   "wall_s": 12.247,
+   "ttft_s": 10.016,
+   "prompt_tps": 2057.2,
+   "decode_tps": 114.3,
+   "draft_pct": 71.5
+  },
+  "solo_20k_warm": {
+   "in": 20566,
+   "cache": 20488,
+   "out": 256,
+   "wall_s": 2.689,
+   "ttft_s": 0.402,
+   "prompt_tps": 205.3,
+   "decode_tps": 111.5,
+   "draft_pct": 76.2
+  },
+  "solo_36k_long": {
+   "in": 36218,
+   "cache": 0,
+   "out": 128,
+   "wall_s": 19.682,
+   "ttft_s": 18.659,
+   "prompt_tps": 1943.5,
+   "decode_tps": 123.9,
+   "draft_pct": 77.1
+  },
+  "four_way_20k_warm": {
+   "wall_s": 6.959,
+   "avg_reply_s": 6.838,
+   "avg_ttft_s": 0.835,
+   "avg_decode_tps": 43.0,
+   "agg_decode_tps": 149.8
+  }
+ },
+ {
+  "name": "S2_plus_pf_wmma_16k",
+  "patch": {
+   "parallel": 4,
+   "drop_val_flags": [
+    "--kv-resident"
+   ],
+   "env": {
+    "STRATA_CKPT_POOL": "1",
+    "STRATA_CKPT_POOL_READY": "4",
+    "STRATA_SLOT_CKPT_MOVE": "1",
+    "STRATA_SLOT_COPY_DIRECT": "1",
+    "STRATA_SLOT_COPY_BATCHSYNC": "1",
+    "STRATA_BATCH_GDN_GROUPS": "1",
+    "STRATA_BATCH_ATTN_ROWS": "1",
+    "STRATA_BATCH_SELF_COMMIT": "1",
+    "STRATA_QSA_SLOTS": "1",
+    "STRATA_PF_WMMA": "1",
+    "STRATA_PF_WMMA2": "1",
+    "STRATA_GDN_CONVL2": "2",
+    "STRATA_GDN_REC_WARP": "2",
+    "STRATA_QSA_FUSE_GATE": "1"
+   },
+   "set_args": {
+    "--prefill": "auto:16384"
+   }
+  },
+  "vram_after_mib": {
+   "used_mib": 25938,
+   "free_mib": 6689
+  },
+  "solo_20k_cold": {
+   "in": 20566,
+   "cache": 0,
+   "out": 256,
+   "wall_s": 12.004,
+   "ttft_s": 9.851,
+   "prompt_tps": 2091.9,
+   "decode_tps": 118.4,
+   "draft_pct": 72.9
+  },
+  "solo_20k_warm": {
+   "in": 20566,
+   "cache": 20488,
+   "out": 256,
+   "wall_s": 2.829,
+   "ttft_s": 0.398,
+   "prompt_tps": 207.2,
+   "decode_tps": 104.9,
+   "draft_pct": 71.1
+  },
+  "solo_36k_long": {
+   "in": 36218,
+   "cache": 0,
+   "out": 128,
+   "wall_s": 19.527,
+   "ttft_s": 18.4,
+   "prompt_tps": 1971.0,
+   "decode_tps": 112.5,
+   "draft_pct": 76.4
+  },
+  "four_way_20k_warm": {
+   "wall_s": 7.059,
+   "avg_reply_s": 6.95,
+   "avg_ttft_s": 0.799,
+   "avg_decode_tps": 41.9,
+   "agg_decode_tps": 147.8
+  }
+ },
+ {
+  "name": "S3_plus_q8inplace_fuse",
+  "patch": {
+   "parallel": 4,
+   "drop_val_flags": [
+    "--kv-resident"
+   ],
+   "env": {
+    "STRATA_CKPT_POOL": "1",
+    "STRATA_CKPT_POOL_READY": "4",
+    "STRATA_SLOT_CKPT_MOVE": "1",
+    "STRATA_SLOT_COPY_DIRECT": "1",
+    "STRATA_SLOT_COPY_BATCHSYNC": "1",
+    "STRATA_BATCH_GDN_GROUPS": "1",
+    "STRATA_BATCH_ATTN_ROWS": "1",
+    "STRATA_BATCH_SELF_COMMIT": "1",
+    "STRATA_QSA_SLOTS": "1",
+    "STRATA_PF_WMMA": "1",
+    "STRATA_PF_WMMA2": "1",
+    "STRATA_GDN_CONVL2": "2",
+    "STRATA_GDN_REC_WARP": "2",
+    "STRATA_QSA_FUSE_GATE": "1",
+    "STRATA_Q8_INPLACE": "1",
+    "STRATA_FUSE_DECODE": "1",
+    "STRATA_GR_V70": "1"
+   },
+   "set_args": {
+    "--prefill": "auto:16384"
+   }
+  },
+  "vram_after_mib": {
+   "used_mib": 25940,
+   "free_mib": 6687
+  },
+  "solo_20k_cold": {
+   "in": 20566,
+   "cache": 0,
+   "out": 256,
+   "wall_s": 12.01,
+   "ttft_s": 9.912,
+   "prompt_tps": 2078.9,
+   "decode_tps": 121.5,
+   "draft_pct": 73.5
+  },
+  "solo_20k_warm": {
+   "in": 20566,
+   "cache": 20488,
+   "out": 256,
+   "wall_s": 2.738,
+   "ttft_s": 0.403,
+   "prompt_tps": 204.1,
+   "decode_tps": 109.2,
+   "draft_pct": 74.0
+  },
+  "solo_36k_long": {
+   "in": 36218,
+   "cache": 0,
+   "out": 128,
+   "wall_s": 19.62,
+   "ttft_s": 18.511,
+   "prompt_tps": 1959.0,
+   "decode_tps": 114.4,
+   "draft_pct": 78.1
+  },
+  "four_way_20k_warm": {
+   "wall_s": 7.273,
+   "avg_reply_s": 7.177,
+   "avg_ttft_s": 1.196,
+   "avg_decode_tps": 43.2,
+   "agg_decode_tps": 151.1
+  }
+ },
+ {
+  "name": "S4_plus_q8sm60_mtp",
+  "patch": {
+   "parallel": 4,
+   "drop_val_flags": [
+    "--kv-resident"
+   ],
+   "env": {
+    "STRATA_CKPT_POOL": "1",
+    "STRATA_CKPT_POOL_READY": "4",
+    "STRATA_SLOT_CKPT_MOVE": "1",
+    "STRATA_SLOT_COPY_DIRECT": "1",
+    "STRATA_SLOT_COPY_BATCHSYNC": "1",
+    "STRATA_BATCH_GDN_GROUPS": "1",
+    "STRATA_BATCH_ATTN_ROWS": "1",
+    "STRATA_BATCH_SELF_COMMIT": "1",
+    "STRATA_QSA_SLOTS": "1",
+    "STRATA_PF_WMMA": "1",
+    "STRATA_PF_WMMA2": "1",
+    "STRATA_GDN_CONVL2": "2",
+    "STRATA_GDN_REC_WARP": "2",
+    "STRATA_QSA_FUSE_GATE": "1",
+    "STRATA_Q8_SM60": "1",
+    "STRATA_MTP_Q8_SM60": "1",
+    "STRATA_FUSE_DECODE": "1",
+    "STRATA_GR_V70": "1"
+   },
+   "set_args": {
+    "--prefill": "auto:16384"
+   }
+  },
+  "vram_after_mib": {
+   "used_mib": 26008,
+   "free_mib": 6619
+  },
+  "solo_20k_cold": {
+   "in": 20566,
+   "cache": 0,
+   "out": 256,
+   "wall_s": 12.285,
+   "ttft_s": 9.953,
+   "prompt_tps": 2070.3,
+   "decode_tps": 109.3,
+   "draft_pct": 68.7
+  },
+  "solo_20k_warm": {
+   "in": 20566,
+   "cache": 20488,
+   "out": 256,
+   "wall_s": 2.876,
+   "ttft_s": 0.402,
+   "prompt_tps": 206.5,
+   "decode_tps": 103.1,
+   "draft_pct": 61.0
+  },
+  "solo_36k_long": {
+   "in": 36218,
+   "cache": 0,
+   "out": 128,
+   "wall_s": 19.373,
+   "ttft_s": 18.322,
+   "prompt_tps": 1979.1,
+   "decode_tps": 120.7,
+   "draft_pct": 75.0
+  },
+  "four_way_20k_warm": {
+   "wall_s": 6.986,
+   "avg_reply_s": 6.894,
+   "avg_ttft_s": 0.822,
+   "avg_decode_tps": 42.5,
+   "agg_decode_tps": 149.1
+  }
+ },
+ {
+  "name": "S5_best_plus_k8v4",
+  "patch": {
+   "parallel": 4,
+   "drop_val_flags": [
+    "--kv-resident"
+   ],
+   "env": {
+    "STRATA_CKPT_POOL": "1",
+    "STRATA_CKPT_POOL_READY": "4",
+    "STRATA_SLOT_CKPT_MOVE": "1",
+    "STRATA_SLOT_COPY_DIRECT": "1",
+    "STRATA_SLOT_COPY_BATCHSYNC": "1",
+    "STRATA_BATCH_GDN_GROUPS": "1",
+    "STRATA_BATCH_ATTN_ROWS": "1",
+    "STRATA_BATCH_SELF_COMMIT": "1",
+    "STRATA_QSA_SLOTS": "1"
+   },
+   "set_args": {
+    "--kv": "k8v4"
+   }
+  },
+  "vram_after_mib": {
+   "used_mib": 25396,
+   "free_mib": 7231
+  },
+  "solo_20k_cold": {
+   "in": 20566,
+   "cache": 0,
+   "out": 256,
+   "wall_s": 13.468,
+   "ttft_s": 11.205,
+   "prompt_tps": 1838.6,
+   "decode_tps": 112.7,
+   "draft_pct": 64.3
+  },
+  "solo_20k_warm": {
+   "in": 20566,
+   "cache": 20488,
+   "out": 256,
+   "wall_s": 2.796,
+   "ttft_s": 0.401,
+   "prompt_tps": 205.7,
+   "decode_tps": 106.5,
+   "draft_pct": 68.8
+  },
+  "solo_36k_long": {
+   "in": 36218,
+   "cache": 0,
+   "out": 128,
+   "wall_s": 21.51,
+   "ttft_s": 20.334,
+   "prompt_tps": 1783.1,
+   "decode_tps": 108.0,
+   "draft_pct": 67.8
+  },
+  "four_way_20k_warm": {
+   "wall_s": 7.472,
+   "avg_reply_s": 7.362,
+   "avg_ttft_s": 1.23,
+   "avg_decode_tps": 42.0,
+   "agg_decode_tps": 147.1
+  }
+ },
+ {
+  "name": "S6_best_64k_fullvram",
+  "patch": {
+   "parallel": 4,
+   "drop_val_flags": [
+    "--kv-resident"
+   ],
+   "env": {
+    "STRATA_CKPT_POOL": "1",
+    "STRATA_CKPT_POOL_READY": "4",
+    "STRATA_SLOT_CKPT_MOVE": "1",
+    "STRATA_SLOT_COPY_DIRECT": "1",
+    "STRATA_SLOT_COPY_BATCHSYNC": "1",
+    "STRATA_BATCH_GDN_GROUPS": "1",
+    "STRATA_BATCH_ATTN_ROWS": "1",
+    "STRATA_BATCH_SELF_COMMIT": "1",
+    "STRATA_QSA_SLOTS": "1"
+   },
+   "set_args": {
+    "--max-context": "65536"
+   }
+  },
+  "vram_after_mib": {
+   "used_mib": 27008,
+   "free_mib": 5619
+  },
+  "solo_20k_cold": {
+   "in": 20566,
+   "cache": 0,
+   "out": 256,
+   "wall_s": 12.152,
+   "ttft_s": 9.987,
+   "prompt_tps": 2063.2,
+   "decode_tps": 117.7,
+   "draft_pct": 74.0
+  },
+  "solo_20k_warm": {
+   "in": 20566,
+   "cache": 20488,
+   "out": 256,
+   "wall_s": 2.752,
+   "ttft_s": 0.408,
+   "prompt_tps": 203.1,
+   "decode_tps": 108.8,
+   "draft_pct": 69.9
+  },
+  "solo_36k_long": {
+   "in": 36218,
+   "cache": 0,
+   "out": 128,
+   "wall_s": 19.774,
+   "ttft_s": 18.643,
+   "prompt_tps": 1947.7,
+   "decode_tps": 112.2,
+   "draft_pct": 73.7
+  },
+  "four_way_20k_warm": {
+   "wall_s": 7.011,
+   "avg_reply_s": 6.948,
+   "avg_ttft_s": 0.821,
+   "avg_decode_tps": 42.1,
+   "agg_decode_tps": 148.6
+  }
+ }
+]

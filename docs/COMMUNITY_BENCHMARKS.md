@@ -20,6 +20,9 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-05: Tesla V100-SXM2 32 GB (sm_70), i5-14600K, 32 GB RAM, Windows 10](bench-results/2026-12-05-community-v100-sxm2-32gb-qwen4-35b-a3b-iq3s/README.md):
+  #7774 engine (0.1.73, q4_lite/sm_70), Qwen4-35B-A3B UD-IQ3_S with the PLE shard and the converted MTP sidecar, 4 slots x 49,152 tokens, int8 KV all in VRAM;
+  four clients on a warm 20K prompt: mean reply 8.59 -> 6.84 s and aggregate decode 125.3 -> 149.8 tok/s with the nine parallel switches and no `--kv-resident`; single stream decode 109-122 tok/s.
 - [2026-12-04: 2x Tesla PG500-216 + 1x Tesla V100-PCIE-32GB (sm_70), dual Xeon E5-2696 v3, 128 GiB RAM](bench-results/2026-12-04-community-3x-tesla-32gb-qwen4-35b-a3b/README.md):
   engine built from the qwen4 bring-up (PR #7774, 0.1.73, q4_lite/sm_70), Qwen4-35B-A3B Unsloth
   UD-Q8_K_XL with the PLE shard and the converted MTP sidecar, 262,144-token context; standard
