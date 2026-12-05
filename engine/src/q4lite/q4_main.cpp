@@ -483,7 +483,12 @@ int main(int argc, char** argv) {
                 set_stats();
             };
         }
-        return q4_serve(eng, sc);
+        // q4dev: exit at once.  A normal exit flushes every stdio stream, and stdin's lock is held by the reader thread blocked in getline: after a request
+        // error the process hung there with the GPU memory already freed, and the server waited for it forever.
+        const int rc = q4_serve(eng, sc);
+        std::fflush(stdout);
+        std::fflush(stderr);
+        std::_Exit(rc);
     }
     if (!o.ids_csv.empty() || !o.prompts.empty()) {
         std::vector<std::vector<int>> plist;

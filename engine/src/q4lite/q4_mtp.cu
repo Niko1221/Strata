@@ -379,7 +379,8 @@ bool Q4Mtp::kv_io(int pos, uint8_t* host, bool save, std::string& err) {
     Impl& I = *p_;
     if (!I.arena) return true;
     cudaStreamSynchronize(I.s);
-    if (!attn_blob_io(I.as, I.ast, pos, true, host, save, I.s)) { err = "drafter kv copy"; return false; }
+    std::string why;
+    if (!attn_blob_io(I.as, I.ast, pos, true, host, save, I.s, &why)) { err = "drafter kv copy: " + why; return false; }
     if (cudaStreamSynchronize(I.s) != cudaSuccess) { err = "drafter kv copy (sync)"; return false; }
     if (!save) I.last_n = 0;
     return true;

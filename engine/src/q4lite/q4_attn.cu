@@ -334,15 +334,19 @@ size_t attn_blob_bytes(const AttnShape& s, const AttnState& st, int pos, bool fu
     return b;
 }
 
-bool attn_blob_io(const AttnShape& s, const AttnState& st, int pos, bool full, uint8_t* host, bool save, cudaStream_t stream) {
+bool attn_blob_io(const AttnShape& s, const AttnState& st, int pos, bool full, uint8_t* host, bool save, cudaStream_t stream, std::string* why) {
     BlobSeg sg[8];
     const int n = attn_blob_segs(s, st, pos, full, sg);
     size_t off = 0;
     for (int i = 0; i < n; ++i) {
-        if (!sg[i].dev) return false;
+        if (!sg[i].dev) { if (why) *why = "segment " + std::to_string(i) + " has no device buffer"; return false; }
         const cudaError_t e = save ? cudaMemcpyAsync(host + off, sg[i].dev, sg[i].bytes, cudaMemcpyDeviceToHost, stream)
                                    : cudaMemcpyAsync(sg[i].dev, host + off, sg[i].bytes, cudaMemcpyHostToDevice, stream);
-        if (e != cudaSuccess) return false;
+        if (e != cudaSuccess) {
+            (void) cudaGetLastError();   // q4dev: a failed copy must not stay as this thread's last error (the next launch check would report it)
+            if (why) *why = "segment " + std::to_string(i) + " (" + std::to_string(sg[i].bytes) + " bytes at pos " + std::to_string(pos) + (full ? ", full" : "") + "): " + cudaGetErrorString(e);
+            return false;
+        }
         off += (sg[i].bytes + 15) / 16 * 16;
     }
     return true;

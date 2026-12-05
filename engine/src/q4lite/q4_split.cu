@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -245,7 +246,8 @@ bool Q4Engine::loop_loaded() const { return st_.back()->loop_loaded(); }
 int Q4Engine::pos() const {
     if (!wk_.empty()) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (!idle_locked()) return lpos_;
+        const Worker& lw = *wk_.back();
+        if (lw.fwd_posted != lw.fwd_done) return lpos_;
     }
     return st_.back()->pos();
 }
@@ -266,7 +268,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             std::unique_lock<std::mutex> lk(mu_);
             cv_.wait(lk, [&] { return failed_ || wk_.back()->fwd_posted - wk_.back()->fwd_done < 2; });
             if (failed_) { err = werr_; return false; }
-            lpos_ = (idle_locked() ? st_.back()->pos() : lpos_) + N;
+            // the position after every queued chunk: only forward jobs move it (a queued snapshot or drafter step does not), so the base is the last stage's own
+            // position when none of them is pending there (a snapshot queued at a request's start left the stale lpos_ of the previous request in use)
+            const Worker& lw = *wk_.back();
+            lpos_ = (lw.fwd_posted == lw.fwd_done ? st_.back()->pos() : lpos_) + N;
         }
         for (int h = 0; h + 1 < n; ++h) seqs[static_cast<size_t>(h)] = hops_[static_cast<size_t>(h)].seq++;
         auto ids_c = std::make_shared<std::vector<int>>(ids, ids + N);
@@ -425,10 +430,18 @@ bool Q4Engine::snap_save(uint8_t* host, std::string& err) {
             std::lock_guard<std::mutex> lk(mu_);
             if (failed_) { err = werr_; return false; }
         }
+        const int expect = pos();   // the position the caller records this snapshot under
         for (size_t i = 0; i < st_.size(); ++i) {
             Q4Stage* s = st_[i];
             uint8_t* p = host + off;
-            post(static_cast<int>(i), [s, p](std::string& e) { return s->snap_save(p, e); }, false);
+            post(static_cast<int>(i), [s, p, i, expect](std::string& e) {
+                if (s->pos() != expect) {   // never a snapshot under a wrong position: a bad header makes snap_load refuse it (the prompt is read again)
+                    std::fprintf(stderr, "q4dev cache: stage %zu is at %d, not %d: snapshot dropped\n", i, s->pos(), expect);
+                    std::memset(p, 0, 16);
+                    return true;
+                }
+                return s->snap_save(p, e);
+            }, false);
             off += s->snap_bytes();
         }
         return true;

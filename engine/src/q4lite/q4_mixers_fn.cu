@@ -419,10 +419,11 @@ public:
                 const size_t a = gdn_state_bytes(gs_), h = gdn_hist_bytes(gs_);
                 cudaError_t e1 = save ? cudaMemcpyAsync(host + off, gdn_[il].st.S, a, cudaMemcpyDeviceToHost, s) : cudaMemcpyAsync(gdn_[il].st.S, host + off, a, cudaMemcpyHostToDevice, s);
                 cudaError_t e2 = save ? cudaMemcpyAsync(host + off + a, gdn_[il].st.hist, h, cudaMemcpyDeviceToHost, s) : cudaMemcpyAsync(gdn_[il].st.hist, host + off + a, h, cudaMemcpyHostToDevice, s);
-                if (e1 != cudaSuccess || e2 != cudaSuccess) { err = std::string("snapshot copy (gdn): ") + cudaGetErrorString(e1 != cudaSuccess ? e1 : e2); return false; }
+                if (e1 != cudaSuccess || e2 != cudaSuccess) { (void) cudaGetLastError(); err = std::string("snapshot copy (gdn): ") + cudaGetErrorString(e1 != cudaSuccess ? e1 : e2); return false; }
                 off += a + h;
             } else if (attn_state_present(attn_[il].st)) {
-                if (!attn_blob_io(as_, attn_[il].st, pos, full, host + off, save, s)) { err = "snapshot copy (attention)"; return false; }
+                std::string why;
+                if (!attn_blob_io(as_, attn_[il].st, pos, full, host + off, save, s, &why)) { err = "snapshot copy (attention, layer " + std::to_string(il) + "): " + why; return false; }
                 off += attn_blob_bytes(as_, attn_[il].st, pos, full);
             }
         }

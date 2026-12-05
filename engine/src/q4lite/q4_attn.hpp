@@ -74,7 +74,7 @@ void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stre
 // and the pooled entry of the open block (enough to go back to pos while the KV pages of [0, pos) are still in place); full: also the KV pages of [0, pos) and every
 // pooled entry up to the open block (a parked conversation).  attn_blob_io enqueues async copies on `stream` (host must be pinned for speed); the caller synchronises.
 size_t attn_blob_bytes(const AttnShape& s, const AttnState& st, int pos, bool full);
-bool attn_blob_io(const AttnShape& s, const AttnState& st, int pos, bool full, uint8_t* host, bool save, cudaStream_t stream);
+bool attn_blob_io(const AttnShape& s, const AttnState& st, int pos, bool full, uint8_t* host, bool save, cudaStream_t stream, std::string* why = nullptr);
 
 // per-call scratch for up to max_n tokens
 struct AttnScratch {
