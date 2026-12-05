@@ -137,7 +137,7 @@ constexpr int G_NL = geo::NL, G_QI = geo::QI, G_NGDN = geo::NGDN, G_SS = geo::SS
 constexpr size_t GST_B = (size_t) 4 * G_SS * G_HV * G_SS;                       // GDN recurrence
 constexpr size_t HIST_B = (size_t) 4 * G_CONV * 3;                              // GDN conv history
 constexpr size_t PLEH_B = (size_t) 4 * strata::kernels::NG_HIST * G_HCD;        // PLE history
-constexpr size_t TAIL_B = (size_t) 4 * 4 * G_ID;                                // indexer raw tail (4 cells)
+constexpr size_t TAIL_B = (size_t) 16 * 4 * G_ID;                               // indexer raw tail (16-cell ring; safe for speculative T <= 8)
 constexpr size_t DEAD_B = (size_t) 4 * G_ID;                                    // indexer tail-block key
 constexpr int P_MAXE = 128, P_GEXP = 16, P_GSTART = P_GEXP + P_MAXE, P_ETOK = P_GSTART + P_MAXE + 4,
               P_EW = P_ETOK + P_MAXE, P_TOKENT = P_EW + P_MAXE, P_INTS = P_TOKENT + P_MAXE, P_IGU = 4, P_IDN = 8;
@@ -2688,8 +2688,9 @@ bool Window::checkpoint_save(strata::core::ConversationCheckpoint& c, std::strin
     c.ple.assign((const uint8_t*) pleHist_.ptr, (const uint8_t*) pleHist_.ptr + PLEH_B);
     c.tails.resize(tail_.size() * ts);
     c.dead.resize(dead_.size() * dsz);
+    const size_t b0 = c.ids.size() & 12u;   // active 4-cell block base inside the 16-row ring
     for (size_t j = 0; j < tail_.size(); ++j) {
-        std::memcpy(c.tails.data() + j * ts, tail_[j].ptr, ts);   // rows 0..2 of the 4-row ring
+        std::memcpy(c.tails.data() + j * ts, (const uint8_t*) tail_[j].ptr + b0 * 4 * G_ID, ts);   // rows b0..b0+2
         std::memcpy(c.dead.data() + j * dsz, dead_[j].ptr, dsz);
     }
     c.block_pos.assign(tail_.size() * sizeof(int32_t), 0);   // scratch on every backend: written before it is read
@@ -2717,9 +2718,9 @@ void Window::reset() {
 }
 
 bool Window::checkpoint_restore(const strata::core::ConversationCheckpoint& c, std::string& err) {
-    const size_t gs = GST_B, hs = HIST_B, ts = 3 * 4 * G_ID, tsw = TAIL_B, dsz = DEAD_B;
+    const size_t gs = GST_B, hs = HIST_B, ts = 3 * 4 * G_ID, ts4 = 4 * 4 * G_ID, tsw = TAIL_B, dsz = DEAD_B;
     if (c.gdn.size() != gst_.size() * (gs + hs) || c.ple.size() != (size_t) PLEH_B ||
-        (c.tails.size() != tail_.size() * ts && c.tails.size() != tail_.size() * tsw) || c.dead.size() != dead_.size() * dsz) {
+        (c.tails.size() != tail_.size() * ts && c.tails.size() != tail_.size() * ts4) || c.dead.size() != dead_.size() * dsz) {
         err = "metal window: the checkpoint is not this engine's (sizes differ)";
         return false;
     }
@@ -2751,10 +2752,11 @@ bool Window::checkpoint_restore(const strata::core::ConversationCheckpoint& c, s
         std::fprintf(stderr, "strata metal: #879 restore, %zu tokens: cleared %zu non-finite words from the state and "
                              "conv history of %zu layer(s) - the checkpoint was already poisoned\n", c.ids.size(), bad, badl);
     std::memcpy(pleHist_.ptr, c.ple.data(), c.ple.size());
+    const size_t b0 = c.ids.size() & 12u;   // active 4-cell block base inside the 16-row ring
     const size_t cts = c.tails.size() / std::max<size_t>(tail_.size(), 1);   // 3 rows (the shared contract) or 4 (an older image)
     for (size_t j = 0; j < tail_.size(); ++j) {
         std::memset(tail_[j].ptr, 0, tsw);
-        std::memcpy(tail_[j].ptr, c.tails.data() + j * cts, cts);
+        std::memcpy((uint8_t*) tail_[j].ptr + b0 * 4 * G_ID, c.tails.data() + j * cts, cts);
         std::memcpy(dead_[j].ptr, c.dead.data() + j * dsz, dsz);
     }
     return true;

@@ -295,7 +295,7 @@ int ExpertStream::victim(int ci) {
     // Not evictable: a slot with a read queued or running (state != 0, its bytes are being written), and a slot the
     // GPU was handed within the last fence_lag_ + 1 handshakes (stream.h: set_fence_lag).
     for (int s = k.tail; s >= 0; s = slots_[(size_t) s].prev)
-        if (slots_[(size_t) s].state.load() == 0 && slots_[(size_t) s].pin + (uint64_t) fence_lag_ < stamp_) {
+        if (slots_[(size_t) s].state.load() == 0 && slots_[(size_t) s].pin + (uint64_t) fence_lag_ < stamp_.load(std::memory_order_relaxed)) {
             Slot& x = slots_[(size_t) s];
             if (x.layer >= 0) {
                 const int key = x.layer * NE + x.e;
@@ -381,7 +381,7 @@ void ExpertStream::submit(int s, int l, int e, bool urgent) {
     x.e = (int16_t) e;
     x.state = 1;
     x.pre = !urgent;
-    x.mode = (uint8_t) mode_;
+    x.mode = (uint8_t) mode_.load(std::memory_order_relaxed);
     const int parts = cfd_ >= 0 ? split_ : 3 * split_;
     x.left = parts;
     ++outstanding_;
@@ -521,7 +521,7 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
         k.head = k.n ? k.base : -1;
         k.tail = k.n ? k.base + k.n - 1 : -1;
     }
-    mode_ = 0;   // the initial fill: its bytes belong to neither decode nor a prompt (arena_byte_hit_rate)
+    mode_.store(0, std::memory_order_relaxed);   // the initial fill: its bytes belong to neither decode nor a prompt (arena_byte_hit_rate)
     for (int i = 0; i < nio_; ++i) io_.emplace_back([this] { io_main(); });
     // the fill: the ranked pairs in steps (best first; each step in file order) on the I/O threads; before each step
     // grow() asks whether macOS still has the memory for it (arena_grow); the best-ranked ends at the LRU front
@@ -694,7 +694,7 @@ void ExpertStream::ahead(int ln, int T, const float* pred, int K) {
             const int s = victim(lay_[(size_t) ln].cls);
             if (s < 0) break;
             submit(s, ln, pw[j].second, false);
-            slots_[(size_t) s].pin = stamp_;
+            slots_[(size_t) s].pin = stamp_.load(std::memory_order_relaxed);
             if (pre_mru_) lru_front(s);
             else lru_back(s);
             ++pre_issued_;
@@ -725,9 +725,9 @@ bool ExpertStream::pending(int l, int e) const {
 void ExpertStream::begin_layer(int l, int T, int topk, const int32_t* ids, const float* pred, const float* pred2) {
     const double t0 = now_ms();
     const bool prompt = T > 8;   // a prompt chunk (the GEMM path): nearly every expert of the layer is used
-    mode_ = prompt ? 2 : 1;
+    mode_.store(prompt ? 2 : 1, std::memory_order_relaxed);
     if (l == 0) { if (prompt) ++p_chunks_; else ++windows_; }
-    ++stamp_;                    // the slots this layer uses are pinned until the next handshake
+    stamp_.fetch_add(1, std::memory_order_relaxed);   // the slots this layer uses are pinned until the next handshake
     bool used[NE] = {};
     int want[NE];
     int nw = 0;
@@ -766,7 +766,7 @@ void ExpertStream::begin_layer(int l, int T, int topk, const int32_t* ids, const
             for (int s : drop) cancel_slot(s);
         }
         for (int j = 0; j < nw; ++j)   // pass 1: pin what is resident (or on its way), so no miss below evicts it
-            if (where_[(size_t) (l * NE + want[j])] >= 0) slots_[(size_t) where_[(size_t) (l * NE + want[j])]].pin = stamp_;
+            if (where_[(size_t) (l * NE + want[j])] >= 0) slots_[(size_t) where_[(size_t) (l * NE + want[j])]].pin = stamp_.load(std::memory_order_relaxed);
         for (int j = 0; j < nw; ++j) {
             const int e = want[j], key = l * NE + e;
             uint64_t& lk = prompt ? p_lookups_ : lookups_;
@@ -777,7 +777,7 @@ void ExpertStream::begin_layer(int l, int T, int topk, const int32_t* ids, const
             int s = where_[(size_t) key];
             if (s >= 0) {
                 Slot& x = slots_[(size_t) s];
-                x.pin = stamp_;
+                x.pin = stamp_.load(std::memory_order_relaxed);
                 const int st = x.state.load();
                 if (st == 0) { if (x.pre) ++(prompt ? p_pre_ : pre_hits_); else ++(prompt ? p_hits_ : hits_); }
                 else {
@@ -795,7 +795,7 @@ void ExpertStream::begin_layer(int l, int T, int topk, const int32_t* ids, const
             s = victim(lay_[(size_t) l].cls);
             if (s < 0) { std::fprintf(stderr, "strata metal stream: no free slot (layer %d)\n", l); std::exit(6); }
             submit(s, l, e, true);
-            slots_[(size_t) s].pin = stamp_;
+            slots_[(size_t) s].pin = stamp_.load(std::memory_order_relaxed);
             if (!prompt) lru_front(s);
             wait.push_back(s);
             any_miss = true;
@@ -849,7 +849,7 @@ void ExpertStream::finish_layer() {
                 const int s = victim(lay_[(size_t) ln].cls);
                 if (s < 0) break;
                 submit(s, ln, e, false);
-                slots_[(size_t) s].pin = stamp_;
+                slots_[(size_t) s].pin = stamp_.load(std::memory_order_relaxed);
                 ++p_streamed_;
                 any = true;
             }
