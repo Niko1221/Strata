@@ -61147,6 +61147,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SELECT_TP1_FP16",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_select.cu",
+     "line": 4059,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "CUDA sm_80+: use FP16 m16n8k16 Tensor Cores for two-pass QSA block scoring Pass-1 (same 10-bit mantissa as TF32, half A-fragment registers and key SMEM, exact 3xTF32 fallback on |v| > 32768 or non-finite).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SELECT_TWO_PASS",
    "backends": [
     "cuda-hip",
