@@ -20886,6 +20886,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_I8TC_RING",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
+     "line": 2065,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": 1,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "kernels/cuda",
+   "note": "dec2: 0 = the dense int8 tensor-core matvec at 9..16 columns of Q8_0 / Q5_K back on the ksplit kernel (default 1: dense_i8_tc_ring_kernel, a persistent kernel with a cp.async ring; q4_lite, CUDA sm_86; 2..4 force the stages); bitwise either way (dense_i8_tc_variant_parity)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_I8_BISECT",
    "backends": [
     "cuda-hip"
