@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useApp } from '../../core/store';
 import { DEMO_MODELS } from '../../core/demo';
 import { fmt, modelDisplayName, tok } from '../../core/format';
-import { hostHealth, listModels, loadNativeModel, nativeState, qwen4Status, stopQwen4, unloadNativeInstance, type HostModels, type HostNativeState, type Qwen4Status } from '../../core/host';
+import { hostHealth, launchQwen4, listModels, loadNativeModel, nativeState, qwen4Status, stopQwen4, unloadNativeInstance, type HostModels, type HostNativeState, type Qwen4Status } from '../../core/host';
 import type { ModelInfo } from '../../core/types';
 import { Badge } from '../../ui/Badge';
 import { Button } from '../../ui/Button';
@@ -95,6 +95,7 @@ export function ModelsScreen() {
   const [unloading, setUnloading] = useState<string | null>(null);
   const [qwen4, setQwen4] = useState<Qwen4Status | null>(null);
   const [stoppingQwen4, setStoppingQwen4] = useState(false);
+  const [launchingQwen4, setLaunchingQwen4] = useState(false);
   const { guard, setGuard } = useMachineGuardState();
   const [context, setContext] = useState('32768');
 
@@ -125,13 +126,16 @@ export function ModelsScreen() {
 
   // Qwen4 runs outside Strata Control (custom q4_lite engine), so its
   // card comes from the host's filesystem/process probe, refreshed too.
-  useEffect(() => {
-    let cancelled = false;
-    const probe = () => { void qwen4Status().then((s) => { if (!cancelled && s) setQwen4(s); }); };
-    probe();
-    const timer = window.setInterval(probe, 10_000);
-    return () => { cancelled = true; window.clearInterval(timer); };
+  const refreshQwen4 = useCallback(async () => {
+    const s = await qwen4Status();
+    if (s) setQwen4(s);
   }, []);
+
+  useEffect(() => {
+    void refreshQwen4();
+    const timer = window.setInterval(() => { void refreshQwen4(); }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [refreshQwen4]);
 
   const copyQwen4Command = async () => {
     if (!qwen4?.command) return;
@@ -140,6 +144,25 @@ export function ModelsScreen() {
       toast('Qwen4 run command copied. Paste it in Terminal.', 'success');
     } catch {
       toast('Clipboard unavailable here — the command is in the host log path on the card.', 'warn');
+    }
+  };
+
+  const launchQwen4Engine = async () => {
+    if (qwen4?.running || launchingQwen4) return;
+    setLaunchingQwen4(true);
+    try {
+      const launched = await launchQwen4();
+      toast(
+        launched.alreadyRunning
+          ? 'Qwen4 is already running.'
+          : 'Qwen4 launching — the engine is loading the model (about a minute).',
+        'success',
+      );
+      window.setTimeout(() => { void refreshQwen4(); }, 1500);
+    } catch (error) {
+      toast(error instanceof Error ? error.message : 'Qwen4 could not be launched.', 'danger');
+    } finally {
+      setLaunchingQwen4(false);
     }
   };
 
@@ -243,15 +266,19 @@ export function ModelsScreen() {
                 </div>
                 {qwen4.running ? <Badge tone="accent" dot>running</Badge> : <Badge tone="neutral">not running</Badge>}
               </div>
-              <p className="model-card__note">Not a Strata Control model — it runs through the standalone Metal engine against the local pack, streaming experts from SSD. Measured about 16 tok/s at 32k context on this Mac. This card tracks the engine process while it runs.</p>
+              <p className="model-card__note">Not a Strata Control model — it runs through the standalone Metal engine against the local pack, streaming experts from SSD. Measured about 16 tok/s at 32k context on this Mac. Launch starts it from here and Stop ends it; chatting with Qwen4 inside The Strats is not wired yet.</p>
               <div className="model-card__stats">
                 <div><span>Context</span><strong>{qwen4.running?.contextMax ? tok(qwen4.running.contextMax) : '32k run'}</strong></div>
                 <div><span>Decode</span><strong>{qwen4.running ? `${fmt(telemetry.decodeTps, 1)} tok/s` : 'not running'}</strong></div>
                 <div><span>Engine</span><strong>{qwen4.engine ? 'q4_lite found' : 'engine missing'}</strong></div>
               </div>
               <div className="model-card__actions">
-                <Button variant="secondary" size="sm" icon="copy" onClick={() => void copyQwen4Command()}>Copy run command</Button>
-                {qwen4.running ? <Button variant="ghost" size="sm" icon="stop" loading={stoppingQwen4} onClick={() => void stopQwen4Engine()}>Stop engine</Button> : null}
+                {qwen4.running ? (
+                  <Button variant="ghost" size="sm" icon="stop" loading={stoppingQwen4} onClick={() => void stopQwen4Engine()}>Stop engine</Button>
+                ) : (
+                  <Button variant="primary" size="sm" icon="play" loading={launchingQwen4} onClick={() => void launchQwen4Engine()}>Launch Qwen4</Button>
+                )}
+                <Button variant="ghost" size="sm" icon="copy" onClick={() => void copyQwen4Command()}>Copy run command</Button>
               </div>
             </Card>
           ) : null}

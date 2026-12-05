@@ -32,3 +32,13 @@ export async function qwen4Status(): Promise<Qwen4Status | null> {
 export async function stopQwen4(pid: number): Promise<unknown> {
   return send('POST', '/api/qwen4/stop', { pid }, 10_000);
 }
+
+export interface Qwen4Launch {
+  pid: number;
+  alreadyRunning: boolean;
+}
+
+/** Launch the custom engine from the GUI (host spawns it in serve mode with fixed args). */
+export async function launchQwen4(): Promise<Qwen4Launch> {
+  return send<Qwen4Launch>('POST', '/api/qwen4/launch', {}, 15_000);
+}

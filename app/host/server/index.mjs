@@ -79,7 +79,7 @@ import { createImageModels } from './image-models.mjs';
 import { createRuntimeModels } from './runtime-models.mjs';
 import { createNativeControl } from './native-control.mjs';
 import { createMachineGuard } from './machine-guard.mjs';
-import { qwen4Status, stopQwen4Process } from './qwen4-status.mjs';
+import { launchQwen4, qwen4Status, stopQwen4Process } from './qwen4-status.mjs';
 import { linkOpenCode, opencodeStatus, unlinkOpenCode } from './opencode-link.mjs';
 import { nativeUnloadPlan } from './storage-check.mjs';
 import { installBundledEngine, cleanupAfterInstall } from './bundled-engine.mjs';
@@ -1497,6 +1497,10 @@ async function api(req, res, path, method, url) {
   if (path === '/api/qwen4/stop' && method === 'POST') {
     const body = await readBody(req);
     try { return json(res, 200, await stopQwen4Process(body?.pid)); }
+    catch (err) { return error(res, 400, err.message); }
+  }
+  if (path === '/api/qwen4/launch' && method === 'POST') {
+    try { return json(res, 200, await launchQwen4()); }
     catch (err) { return error(res, 400, err.message); }
   }
   if (path === '/api/opencode/status' && method === 'GET') return json(res, 200, opencodeStatus());
