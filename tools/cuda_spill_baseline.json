@@ -866,13 +866,13 @@
         "reason": "inherited, not yet fixed"
       },
       {
-        "name": "strata::kernels::{anonymous}::native_gu_swiglu_kernel<21, false>",
+        "name": "strata::kernels::{anonymous}::native_gu_swiglu_kernel<21, false, 80>",
         "stack": 16,
         "local": 0,
         "reason": "inherited, not yet fixed"
       },
       {
-        "name": "strata::kernels::{anonymous}::native_gu_swiglu_kernel<21, true>",
+        "name": "strata::kernels::{anonymous}::native_gu_swiglu_kernel<21, true, 80>",
         "stack": 8,
         "local": 0,
         "reason": "inherited, not yet fixed"
