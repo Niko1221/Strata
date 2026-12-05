@@ -2502,8 +2502,20 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
     // the mapping (its three tensors' rows), not assembled into a stage buffer first.  Decided here, before the lock.
     zc_keys_.clear();
     std::vector<char> zc_ok;
-    if (zc && !role_ptr_.empty() && !unmapped_ && direct_.empty() && strata::kernels::cpu::expert_layout().native &&
+    if (zc && layer >= 0 && layer < n_layers_ && n_expert_ > 0 && !role_ptr_.empty() && !unmapped_ && direct_.empty() &&
+        (size_t) (3 * layer + 2) < role_ptr_.size() && role_ptr_.size() == role_bytes_.size() &&
+        strata::kernels::cpu::expert_layout().native &&
         strata::kernels::cpu::expert_layout().fmt[(size_t) layer].tail_off == 0) {
+#if defined(_WIN32)
+        bool roles_valid = true;
+        for (int r = 0; r < 3; ++r) {
+            const size_t idx = (size_t) (3 * layer + r);
+            if (role_ptr_[idx] == nullptr || role_bytes_[idx] == 0) {
+                roles_valid = false;
+                break;
+            }
+        }
+#endif
         zc_ok.assign((size_t) n, 0);
         for (int64_t i = 0; i < n; ++i) {
             const int64_t e = experts[i];
@@ -2511,9 +2523,14 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
             const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) e;
             if (complement_ready_ && resident_blob(index) != nullptr) continue;   // in the RAM copy: no residency query
             if (!override_.empty() && override_[index] != nullptr) continue;
+#if defined(_WIN32)
+            // Windows has no mincore(): MapViewOfFile shards serve zero-copy directly, warmed via PrefetchVirtualMemory below.
+            zc_ok[(size_t) i] = roles_valid ? 1 : 0;
+#else
             uint64_t total = 0;
             const uint64_t c = cached_bytes(layer, e, total, true);
             zc_ok[(size_t) i] = total > 0 && c >= total ? 1 : 0;   // no residency query (not Linux): never
+#endif
         }
     }
     // experts.bin with io prefetch: a blob whose pages are cached is handed out as the mapping (io_blob); only the
@@ -2540,7 +2557,10 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
             if (!override_.empty() && override_[index] != nullptr) continue;
             if (only_uncached && !cold[(size_t) i] && stage_of_.find(layer * n_expert_ + e) == stage_of_.end()) continue;
             if (!zc_ok.empty() && zc_ok[(size_t) i] && stage_of_.find(layer * n_expert_ + e) == stage_of_.end()) {
-                zc_keys_.push_back(layer * n_expert_ + e);   // read from the mapping by the kernels themselves
+                const int64_t key = layer * n_expert_ + e;
+                if (std::find(zc_keys_.begin(), zc_keys_.end(), key) == zc_keys_.end()) {
+                    zc_keys_.push_back(key);   // read from the mapping by the kernels themselves
+                }
                 continue;
             }
             size_t v = 0;
@@ -2559,6 +2579,35 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
             }
         }
     }
+#if defined(_WIN32)
+    if (!zc_keys_.empty() && layer >= 0 && layer < n_layers_ && n_expert_ > 0 &&
+        (size_t) (3 * layer + 2) < role_ptr_.size() && role_ptr_.size() == role_bytes_.size()) {
+        using Pvm = BOOL(WINAPI*)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+        static const Pvm pvm = [] {
+            const char* v = std::getenv("STRATA_FETCH_PVM");
+            if (v != nullptr && std::atoi(v) == 0) return (Pvm) nullptr;
+            HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+            return k32 != nullptr ? (Pvm) (void*) GetProcAddress(k32, "PrefetchVirtualMemory") : nullptr;
+        }();
+        if (pvm != nullptr) {
+            std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+            ranges.reserve(zc_keys_.size() * 3);
+            for (const int64_t key : zc_keys_) {
+                const int64_t e = key % n_expert_;
+                if (e < 0 || e >= n_expert_) continue;
+                for (int r = 0; r < 3; ++r) {
+                    const size_t idx = (size_t) (3 * layer + r);
+                    if (role_ptr_[idx] == nullptr || role_bytes_[idx] == 0) continue;
+                    ranges.push_back({(PVOID) (role_ptr_[idx] + (size_t) ((uint64_t) e * role_bytes_[idx])),
+                                      (SIZE_T) role_bytes_[idx]});
+                }
+            }
+            if (!ranges.empty()) {
+                (void) pvm(GetCurrentProcess(), (ULONG_PTR) ranges.size(), ranges.data(), 0);
+            }
+        }
+    }
+#endif
 }
 
 // 149-cold STRATA_COLD_OVERLAP=1: the claimed blobs are read on background threads (the decode thread computes the
@@ -2573,11 +2622,11 @@ int64_t FileExpertSource::prefetch_begin(int64_t layer, const int64_t* experts, 
     prefetch_end();
     async_todo_.clear();
     async_fill_us_ = 0;
-    static const int mode_env = [] {   // as the dispatch reads it (0.2.0: unset = 4 for the GGUF read in place on Linux)
+    static const int mode_env = [] {   // as the dispatch reads it (unset = 4 for mapped GGUF-in-place sources)
         const char* v = std::getenv("STRATA_COLD_OVERLAP");
         return v == nullptr || v[0] == '\0' ? -1 : std::atoi(v);
     }();
-    const int mode = mode_env >= 0 ? mode_env : (linux_file_defaults() ? 4 : 0);
+    const int mode = mode_env >= 0 ? mode_env : (zc_file_defaults() ? 4 : 0);
     claim_todo(layer, experts, n, async_todo_, pending, mode >= 3);
     if (mode == 4) {   // zero-copy only: the blobs that must be read are read here, as `prefetch` reads them
         const auto t0 = std::chrono::steady_clock::now();
@@ -2649,10 +2698,14 @@ int64_t FileExpertSource::wait_landed(int64_t layer, const int64_t* experts, int
 }
 
 bool FileExpertSource::zc_roles(int64_t layer, int64_t expert, const uint8_t** p) {
+    if (unmapped_ || !direct_.empty() || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_ ||
+        (size_t) (3 * layer + 2) >= role_ptr_.size() || role_ptr_.size() != role_bytes_.size())
+        return false;
     const int64_t key = layer * n_expert_ + expert;
     if (std::find(zc_keys_.begin(), zc_keys_.end(), key) == zc_keys_.end()) return false;
     for (int r = 0; r < 3; ++r) {
         const size_t i = (size_t) (3 * layer + r);
+        if (role_ptr_[i] == nullptr) return false;
         p[r] = role_ptr_[i] + (size_t) ((uint64_t) expert * role_bytes_[i]);
     }
     file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
@@ -5532,12 +5585,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     const auto c0 = std::chrono::steady_clock::now();
     const FileExpertSource::DecodeScope decode_scope;   // 149 STRATA_IO_PF_GATE: this thread reads for the decode
     // 149-cold STRATA_COLD_OVERLAP: 0 off, 1 overlap, 2 measure only, 3 overlap + zero-copy, 4 zero-copy only.
-    // 0.2.0: unset, 4 for the GGUF read in place on Linux (zero-copy needs the page cache's residency query), else 0
+    // Unset = 4 for mapped GGUF-in-place sources (`zc_file_defaults`), else 0.
     static const int cold_env = [] {
         const char* v = std::getenv("STRATA_COLD_OVERLAP");
         return v == nullptr || v[0] == '\0' ? -1 : std::clamp(std::atoi(v), 0, 4);
     }();
-    d.cold_mode = cold_env >= 0 ? cold_env : (d.src != nullptr && d.src->linux_file_defaults() ? 4 : 0);
+    d.cold_mode = cold_env >= 0 ? cold_env : (d.src != nullptr && d.src->zc_file_defaults() ? 4 : 0);
     pt("begin");
     d.src->begin_layer(d.layers, ids, n_tok * k);
     pt("begun");

@@ -160,6 +160,7 @@ void test_canonical_layout() {
     FileExpertSource source;
     bool opened = source.open(dir.path.string(), layers, experts, err);
     require(opened, "could not map canonical pack: " + err);
+    require(!source.zc_file_defaults(), "canonical experts.bin pack enabled GGUF-in-place zero-copy defaults");
     require(source.blobs() == layers * experts, "canonical blob count is wrong");
     const uint8_t* first = source.blob(0, 0);
     const uint8_t* second = source.blob(0, 1);
@@ -226,6 +227,7 @@ void test_native_variable_layout() {
     FileExpertSource source;
     bool opened = source.open(dir.path.string(), layers, experts, err);
     require(opened, "could not map native pack: " + err);
+    require(!source.zc_file_defaults(), "native experts.bin pack enabled GGUF-in-place zero-copy defaults");
     require(source.blobs() == layers * experts, "native blob count is wrong");
     const uint8_t* first = source.blob(0, 0);
     const uint8_t* second = source.blob(0, 1);
