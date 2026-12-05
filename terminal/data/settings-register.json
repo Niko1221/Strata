@@ -14342,7 +14342,9 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/OLDER_GPUS.md:141",
-    "docs/OLDER_GPUS.md:261"
+    "docs/OLDER_GPUS.md:261",
+    "docs/OLDER_GPUS.md:281",
+    "docs/OLDER_GPUS.md:286"
    ],
    "first_commit": "90a675847e",
    "first_date": "2026-12-05",

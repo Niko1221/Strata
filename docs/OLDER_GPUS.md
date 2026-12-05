@@ -278,6 +278,35 @@ Two things to know when measuring on such a card:
 
 Profiling switches: `STRATA_PREFILL_TIMING=1`, `STRATA_DECODE_TIMING=1`, `STRATA_VERIFY_PROFILE=1`.
 
+### GTX 1080 Ti (sm_61): `STRATA_HC_Q8_WIDE`
+
+A Qwen4 (`q4_lite`) build, CUDA 12.9.1, driver 582.78, Windows 11. `fused_gr_bench 300 1 5 24`: the Q8_0 hyper-connection read with
+cold weights (24 sets in turn), two runs each way, the same in both runs within 1 us. Times in microseconds.
+
+| Tokens | Down, default | Down, `STRATA_HC_Q8_WIDE=1` | Up, default | Up, with the switch | Whole read, default | Whole read, with the switch |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 22.5 | 15.4 | 16.4 | 17.4 | 33.8 | 27.8 |
+| 2 | 24.6 | 17.4 - 18.4 | 19.5 | 20.5 | 38.7 | 33.4 |
+| 3 | 28.7 | 20.5 | 23.6 | 24.6 | 47.3 | 40.5 |
+| 4 | 35.8 | 22.5 | 25.6 | 27.6 | 56.6 | 45.4 |
+| 5 | 49.2 | 25.6 | 31.7 | 33.8 | 75.1 | 54.6 |
+
+The up kernel is the same code both ways; its stamps read 1 to 2 us higher with the switch. `hc_q8_wide_parity` (64 cases) checks
+that every output is the same bytes as the default read.
+
+End to end, the same binary with the switch off and on: Qwen4-35B-A3B, Unsloth UD-Q3_K_XL and UD-Q4_K_XL, `--spec 3` MTP
+drafting, `--kv int8`, `--pcie-frac 0`, 262K context, a Ryzen 5 9600X with DDR5-5600. Eight greedy requests (a story, a code
+answer, summaries of a 3.7K-token and a 16K-token document, each twice), two runs each way, in the order off, on, on, off:
+
+| File | Decode, default | Decode, with the switch | Prompt reading |
+| --- | ---: | ---: | --- |
+| UD-Q3_K_XL | 94.3 / 94.7 tok/s | 99.5 / 99.9 tok/s | about 1,010 tok/s both ways |
+| UD-Q4_K_XL | 86.5 / 89.6 tok/s | 93.0 / 93.1 tok/s | about 950 tok/s both ways |
+
+With the reproducible settings above (`--prompt-cache 0 --adapt-swaps 0 --pcie-frac 0`, `STRATA_IQ_MT_MIN=1`,
+`STRATA_PREFILL_CPU_SHARE=0`, plus `--adapt-every 100000` and a fixed `--expert-cache`), four runs off, on, off, on gave the same
+eight answers, byte for byte, for both files.
+
 ## Quadro RTX 8000 and other Turing cards
 
 Turing (sm_75) has FP16 tensor cores but no native BF16 or TF32 tensor cores. Two existing, opt-in switches are worth comparing
