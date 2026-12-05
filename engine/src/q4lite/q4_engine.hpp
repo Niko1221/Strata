@@ -33,6 +33,8 @@ struct EngineOptions {
     bool profile = false;        // STRATA_Q4_PROFILE=1 or --profile: per-section GPU time (syncs between sections: relative numbers only)
     KvElastic* kv_elastic = nullptr;   // Q4-ELASTIC: the K / V pools are virtual ranges mapped as the context grows (owned by the caller, must outlive the engine)
     int kv_init_cells = 8192;          // cells mapped at start with kv_elastic
+    int slots = 1;                     // --parallel N: batch slots (independent sequences with their own state); 1 = the single-request engine as it was
+    std::vector<KvElastic*> kv_elastic_more;   // elastic KV: the KvElastic of slots 1..N-1 (kv_elastic is slot 0's), owned by the caller
     int loop_passes = 0;         // the owner's Loop (q4_loop.hpp): 0 = off (today's code path), 2 / 3 = recurrent core passes; CUDA graphs are off with it
     std::string loop_file;       // Qwen4-35B-A3B-Loop.safetensors
     std::string loop_coda = "universal";   // coda LoRA set: "compact" for the Compact tier, "universal" for Balanced / Ultra
@@ -65,6 +67,18 @@ public:
     void set_loop_bypass(bool b);
     bool loop_loaded() const;
     int pos() const { return pos_; }
+    // ---- batch slots (--parallel N = opt.slots): every slot is an independent sequence with its own position, GDN / KV state, PLE context and decode graphs.  Everything above (forward, reset,
+    // pos, the speculative windows ...) works on the CURRENT slot (select_slot); with one slot nothing changes.  MTP speculation is for slot 0 only.  reset() empties the current slot.
+    int slots() const;
+    size_t state_bytes() const;          // the mixers' state arena (all slots): GDN / conv / KV (static pools) / indexer state + scratch
+    int slot() const;
+    bool select_slot(int k);
+    int slot_pos(int k) const;
+    // one decode step of B sequences: row r = ids[r] in slot slots[r] (distinct) at that slot's next position; logits [B][V] and / or the greedy token of each row
+    bool forward_batch(const int* slots, const int* ids, int B, std::vector<float>* logits, std::string& err, int* argmax_out = nullptr);
+    // the joint read of several prompts: segment j = lens[j] consecutive tokens of slot slots[j] (distinct) from that slot's position (ids = the segments one after the other, at most max_tokens in all);
+    // the logits of the last token of each segment with want[j] != 0 come back in `logits` [n][V]
+    bool forward_segments(const int* slots, const int* lens, const int* want, int nseg, const int* ids, std::vector<float>* logits, std::string& err);
     int vocab() const { return m_ ? m_->cfg.V : 0; }
     // Runs ids[0..N) at positions pos .. pos+N-1.  Logits of the LAST n_logits of them go to `logits` [n_logits][V].
     // argmax_out (optional, n_logits ints): the greedy token of each returned logits row, computed on the device (logits may then be null: no logits D2H)

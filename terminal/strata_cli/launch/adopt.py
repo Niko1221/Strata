@@ -321,7 +321,7 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         from strata_control import qwen4_family
         folder = Path(model_dir)
         trunk = folder / qwen4_family.gguf_trunk_view(model)
-        shard2 = folder / qwen4_family.GGUF_FILES["shard2"][0]
+        shard2 = folder / qwen4_family.gguf_files(model)["shard2"][0]
         tag = (pack_name or (qwen4_family.TAG + model)).lower()
         tokenizer = Path(data_dir) / "packs" / tag / "tokenizer"
         if not trunk.is_file():

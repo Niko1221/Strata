@@ -93,5 +93,13 @@
  "q425": "Camada de rascunho (MTP) - chega com o motor",
  "q426": "Chega com o motor: a camada de rascunho (MTP) e a leitura de imagens ainda não estão no motor para esta versão. Por enquanto ficam desligadas.",
  "q433": "Auto liga a camada de rascunho em placas de vídeo de 6 GB ou mais. Ligado a força, Desligado nunca a carrega. O arquivo tem 0,4 GB.",
- "q440": "Um transformer em loop percorre cada palavra duas vezes. O desempenho será mais lento, mas a qualidade da resposta será maior, com muito menos raciocínio."
+ "q437": "O Loop (2 passos) atende um pedido por vez.",
+ "q438": "Mantém 20% da memória livre para outros programas.",
+ "q439": "Mantém 2 GB de memória livres para o sistema.",
+ "q440": "Um transformer em loop percorre cada palavra duas vezes. O desempenho será mais lento, mas a qualidade da resposta será maior, com muito menos raciocínio.",
+ "q441": "Baixar a camada de rascunho ({0} GB) para respostas mais rápidas",
+ "q442": "Baixar",
+ "q443": "Agora não",
+ "q444": "{0} (baixar {1} GB)",
+ "q445": "A leitura de imagens para esta versão chega mais tarde."
 }

@@ -6,6 +6,8 @@
 // reads (speculative verify windows).  The result differs from gemv_s8p1 only by the float summation order (rounding level, deterministic).
 #include "q4_gemv.hpp"
 
+#include <cuda_fp16.h>
+
 #include <cstdint>
 
 namespace strata::q4lite::gpu {
@@ -13,7 +15,7 @@ namespace strata::q4lite::gpu {
 namespace {
 
 template <int WPR, int UNR, int NT>
-__global__ void __launch_bounds__(128) k_s8_split(const int8_t* __restrict__ q, const float* __restrict__ ep, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride) {
+__global__ void __launch_bounds__(128) k_s8_split(const int8_t* __restrict__ q, const float* __restrict__ ep, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride, int nv) {
     constexpr int RPB = 4 / WPR;                       // rows per block (4 warps per block)
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row_in_block = warp / WPR, part = warp % WPR;
@@ -33,6 +35,7 @@ __global__ void __launch_bounds__(128) k_s8_split(const int8_t* __restrict__ q, 
             const uint32_t ww[2] = {w.x, w.y};
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
+                if (NT > 4 && t >= nv) break;   // window of nv < NT tokens (NT = 8, 12, 16 pad up)
                 const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + sb * 256 + idx0);
                 const float4 xa = xp[0], xb = xp[1];
                 const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
@@ -50,7 +53,7 @@ __global__ void __launch_bounds__(128) k_s8_split(const int8_t* __restrict__ q, 
     if (WPR == 1) {
         if (lane == 0 && row < rows)
 #pragma unroll
-            for (int t = 0; t < NT; ++t) out[static_cast<size_t>(t) * out_stride + row] = acc[t];
+            for (int t = 0; t < NT; ++t) if (NT <= 4 || t < nv) out[static_cast<size_t>(t) * out_stride + row] = acc[t];
     } else {
         __shared__ float part_sum[4][NT];
 #pragma unroll
@@ -60,31 +63,259 @@ __global__ void __launch_bounds__(128) k_s8_split(const int8_t* __restrict__ q, 
         if (lane == 0 && part == 0 && row < rows) {
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
+                if (NT > 4 && t >= nv) break;   // window of nv < NT tokens (NT = 8, 12, 16 pad up)
                 float r = part_sum[warp][t];
 #pragma unroll
                 for (int p = 1; p < WPR; ++p) r += part_sum[warp + p][t];   // fixed order
-                out[static_cast<size_t>(t) * out_stride + row] = r;
+                if (NT <= 4 || t < nv) out[static_cast<size_t>(t) * out_stride + row] = r;
+            }
+        }
+    }
+}
+
+// Wide windows (NT = 5..16 tokens, called with nv == NT): RB rows per warp share every activation load (one float4 pair per token and superblock for RB rows instead of one per row).  The arithmetic of each
+// (row, token) is exactly that of k_s8_split: the same parity split of the superblocks over the WPR warps of a row, the same sequence per lane, the same butterfly and combine order.
+template <int WPR, int NT, int RB, bool FILE>
+__global__ void __launch_bounds__(128) k_s8_nt(const void* __restrict__ qv, const float* __restrict__ ep, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride, int nv) {
+    constexpr int RPB = 4 / WPR;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row_in_block = warp / WPR, part = warp % WPR;
+    const int row0 = (blockIdx.x * RPB + row_in_block) * RB;
+    const int nsb = K >> 8;
+    const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    float acc[RB][NT];
+#pragma unroll
+    for (int r = 0; r < RB; ++r)
+#pragma unroll
+        for (int t = 0; t < NT; ++t) acc[r][t] = 0.0f;
+    if (row0 < rows) {
+#pragma unroll 2
+        for (int sb = part; sb < nsb; sb += WPR) {
+            uint2 w[RB];
+            float eff[RB];
+#pragma unroll
+            for (int r = 0; r < RB; ++r) {
+                const int rr = min(row0 + r, rows - 1);
+                if (FILE) {   // the file form: superblocks of 262 bytes, row = nsb of them
+                    const uint8_t* sbp = static_cast<const uint8_t*>(qv) + (static_cast<size_t>(rr) * nsb + sb) * 262;
+                    const float Dh = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sbp)));
+                    eff[r] = Dh * (static_cast<float>(sbp[2 + g]) / 255.0f);
+                    const uintptr_t a = reinterpret_cast<uintptr_t>(sbp + 6 + idx0);
+                    const uint32_t* wp = reinterpret_cast<const uint32_t*>(a & ~static_cast<uintptr_t>(3));
+                    if (a & 2) {
+                        const uint32_t w0 = wp[0], w1 = wp[1], w2 = wp[2];
+                        w[r].x = __funnelshift_r(w0, w1, 16);
+                        w[r].y = __funnelshift_r(w1, w2, 16);
+                    } else {
+                        w[r].x = wp[0];
+                        w[r].y = wp[1];
+                    }
+                } else {
+                    eff[r] = ep[static_cast<size_t>(rr) * (K >> 6) + sb * 4 + g];
+                    w[r] = *reinterpret_cast<const uint2*>(static_cast<const int8_t*>(qv) + static_cast<size_t>(rr) * K + sb * 256 + idx0);
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + sb * 256 + idx0);
+                const float4 xa = xp[0], xb = xp[1];
+                const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+                for (int r = 0; r < RB; ++r) {
+                    const uint32_t ww[2] = {w[r].x, w[r].y};
+                    float s = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * xs[j];
+                    acc[r][t] += eff[r] * s;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RB; ++r)
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+#pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) acc[r][t] += __shfl_xor_sync(0xFFFFFFFFu, acc[r][t], off);
+    if (WPR == 1) {
+        if (lane == 0)
+#pragma unroll
+            for (int r = 0; r < RB; ++r)
+                if (row0 + r < rows)
+#pragma unroll
+                    for (int t = 0; t < NT; ++t) out[static_cast<size_t>(t) * out_stride + row0 + r] = acc[r][t];
+    } else {
+        __shared__ float part_sum[4][RB][NT];
+#pragma unroll
+        for (int r = 0; r < RB; ++r)
+#pragma unroll
+            for (int t = 0; t < NT; ++t)
+                if (lane == 0) part_sum[warp][r][t] = acc[r][t];
+        __syncthreads();
+        if (lane == 0 && part == 0 && row0 < rows) {
+#pragma unroll
+            for (int r = 0; r < RB; ++r)
+                if (row0 + r < rows)
+#pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                                float v = part_sum[warp][r][t];
+#pragma unroll
+                        for (int p = 1; p < WPR; ++p) v += part_sum[warp + p][r][t];   // fixed order
+                        out[static_cast<size_t>(t) * out_stride + row0 + r] = v;
+                    }
+        }
+    }
+}
+
+// The same GEMV straight over the FILE form of an S8_K matrix (262-byte superblocks: fp16 D, 4 group bytes u, 256 int8 codes; rows are nsb * 262 bytes, so a superblock starts 2 mod 4 bytes
+// apart): the 8 codes of a lane are read as aligned 32-bit words (two words, or three and a funnel shift when the superblock phase is 2 mod 4: warp-uniform) and the group scale is
+// computed with the expression of ling32's repack_s8 (Dh * (u / 255.0f)), so every result is bit-identical to k_s8_split over the packed copy.  No packed copy needed (cards that are short of VRAM).
+template <int WPR, int UNR, int NT>
+__global__ void __launch_bounds__(128) k_s8f_split(const uint8_t* __restrict__ W, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride, int nv) {
+    constexpr int RPB = 4 / WPR;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row_in_block = warp / WPR, part = warp % WPR;
+    const int row = blockIdx.x * RPB + row_in_block;
+    const int nsb = K >> 8;
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    if (row < rows) {
+        const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+        const uint8_t* wr = W + static_cast<size_t>(row) * nsb * 262;
+#pragma unroll UNR
+        for (int sb = part; sb < nsb; sb += WPR) {
+            const uint8_t* sbp = wr + static_cast<size_t>(sb) * 262;
+            const float Dh = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sbp)));
+            const float eff = Dh * (static_cast<float>(sbp[2 + g]) / 255.0f);
+            const uintptr_t a = reinterpret_cast<uintptr_t>(sbp + 6 + idx0);
+            const uint32_t* wp = reinterpret_cast<const uint32_t*>(a & ~static_cast<uintptr_t>(3));
+            uint32_t ww[2];
+            if (a & 2) {
+                const uint32_t w0 = wp[0], w1 = wp[1], w2 = wp[2];
+                ww[0] = __funnelshift_r(w0, w1, 16);
+                ww[1] = __funnelshift_r(w1, w2, 16);
+            } else {
+                ww[0] = wp[0];
+                ww[1] = wp[1];
+            }
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (NT > 4 && t >= nv) break;   // window of nv < NT tokens (NT = 8, 12, 16 pad up)
+                const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + sb * 256 + idx0);
+                const float4 xa = xp[0], xb = xp[1];
+                const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+                float s = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * xs[j];
+                acc[t] += eff * s;
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], off);
+    if (WPR == 1) {
+        if (lane == 0 && row < rows)
+#pragma unroll
+            for (int t = 0; t < NT; ++t) if (NT <= 4 || t < nv) out[static_cast<size_t>(t) * out_stride + row] = acc[t];
+    } else {
+        __shared__ float part_sum[4][NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+            if (lane == 0) part_sum[warp][t] = acc[t];
+        __syncthreads();
+        if (lane == 0 && part == 0 && row < rows) {
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (NT > 4 && t >= nv) break;   // window of nv < NT tokens (NT = 8, 12, 16 pad up)
+                float r = part_sum[warp][t];
+#pragma unroll
+                for (int p = 1; p < WPR; ++p) r += part_sum[warp + p][t];   // fixed order
+                if (NT <= 4 || t < nv) out[static_cast<size_t>(t) * out_stride + row] = r;
             }
         }
     }
 }
 
 template <int NT>
-void launch(const int8_t* q, const float* ep, int rows, int K, const float* x, float* out, int out_stride, cudaStream_t s) {
+void launch_f(const uint8_t* W, int rows, int K, const float* x, float* out, int out_stride, int nv, cudaStream_t s) {
     const int nsb = K >> 8;
-    if (nsb >= 16) k_s8_split<4, 8, NT><<<rows, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride);
-    else if (nsb >= 4) k_s8_split<2, 8, NT><<<(rows + 1) / 2, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride);
-    else k_s8_split<1, 4, NT><<<(rows + 3) / 4, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride);
+    constexpr int kRB = NT >= 9 ? 4 : 2;   // rows per warp of the wide-window kernel
+    if constexpr (NT > 4) {   // wide windows over the file form: the same row-blocked kernel (the one-row kernels below are only instantiated for NT <= 4)
+        if (nsb >= 16) k_s8_nt<4, NT, kRB, true><<<(rows + kRB - 1) / kRB, 128, 0, s>>>(W, nullptr, rows, K, x, out, out_stride, nv);
+        else if (nsb >= 4) k_s8_nt<2, NT, kRB, true><<<(rows + 2 * kRB - 1) / (2 * kRB), 128, 0, s>>>(W, nullptr, rows, K, x, out, out_stride, nv);
+        else k_s8_nt<1, NT, kRB, true><<<(rows + 4 * kRB - 1) / (4 * kRB), 128, 0, s>>>(W, nullptr, rows, K, x, out, out_stride, nv);
+        return;
+    }
+    if constexpr (NT <= 4) {
+    if (nsb >= 16) k_s8f_split<4, 8, NT><<<rows, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
+    else if (nsb >= 4) k_s8f_split<2, 8, NT><<<(rows + 1) / 2, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
+    else k_s8f_split<1, 4, NT><<<(rows + 3) / 4, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
+    }
+}
+
+template <int NT>
+void launch(const int8_t* q, const float* ep, int rows, int K, const float* x, float* out, int out_stride, int nv, cudaStream_t s) {
+    const int nsb = K >> 8;
+    constexpr int kRB = NT >= 9 ? 4 : 2;   // rows per warp of the wide-window kernel
+    if constexpr (NT > 4) {   // wide windows: two rows per warp share the activation loads (k_s8_nt, same arithmetic per row and token)
+        if (nsb >= 16) k_s8_nt<4, NT, kRB, false><<<(rows + kRB - 1) / kRB, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+        else if (nsb >= 4) k_s8_nt<2, NT, kRB, false><<<(rows + 2 * kRB - 1) / (2 * kRB), 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+        else k_s8_nt<1, NT, kRB, false><<<(rows + 4 * kRB - 1) / (4 * kRB), 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+        return;
+    }
+    if constexpr (NT <= 4) {
+    if (nsb >= 16) k_s8_split<4, 8, NT><<<rows, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+    else if (nsb >= 4) k_s8_split<2, 8, NT><<<(rows + 1) / 2, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+    else k_s8_split<1, 4, NT><<<(rows + 3) / 4, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+    }
 }
 
 }  // namespace
 
+void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    switch (N) {
+        case 1: launch_f<1>(W, rows, K, x, out, out_stride, N, s); break;
+        case 2: launch_f<2>(W, rows, K, x, out, out_stride, N, s); break;
+        case 3: launch_f<3>(W, rows, K, x, out, out_stride, N, s); break;
+        case 4: launch_f<4>(W, rows, K, x, out, out_stride, N, s); break;
+        case 5: launch_f<5>(W, rows, K, x, out, out_stride, N, s); break;
+        case 6: launch_f<6>(W, rows, K, x, out, out_stride, N, s); break;
+        case 7: launch_f<7>(W, rows, K, x, out, out_stride, N, s); break;
+        case 8: launch_f<8>(W, rows, K, x, out, out_stride, N, s); break;
+        case 9: launch_f<9>(W, rows, K, x, out, out_stride, N, s); break;
+        case 10: launch_f<10>(W, rows, K, x, out, out_stride, N, s); break;
+        case 11: launch_f<11>(W, rows, K, x, out, out_stride, N, s); break;
+        case 12: launch_f<12>(W, rows, K, x, out, out_stride, N, s); break;
+        case 13: launch_f<13>(W, rows, K, x, out, out_stride, N, s); break;
+        case 14: launch_f<14>(W, rows, K, x, out, out_stride, N, s); break;
+        case 15: launch_f<15>(W, rows, K, x, out, out_stride, N, s); break;
+        case 16: launch_f<16>(W, rows, K, x, out, out_stride, N, s); break;
+        default: launch_f<16>(W, rows, K, x, out, out_stride, N, s); break;
+    }
+}
+
 void gemv_s8_split(const int8_t* q, const float* ep, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
     switch (N) {
-        case 1: launch<1>(q, ep, rows, K, x, out, out_stride, s); break;
-        case 2: launch<2>(q, ep, rows, K, x, out, out_stride, s); break;
-        case 3: launch<3>(q, ep, rows, K, x, out, out_stride, s); break;
-        default: launch<4>(q, ep, rows, K, x, out, out_stride, s); break;
+        case 1: launch<1>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 2: launch<2>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 3: launch<3>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 4: launch<4>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 5: launch<5>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 6: launch<6>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 7: launch<7>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 8: launch<8>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 9: launch<9>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 10: launch<10>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 11: launch<11>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 12: launch<12>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 13: launch<13>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 14: launch<14>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 15: launch<15>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        case 16: launch<16>(q, ep, rows, K, x, out, out_stride, N, s); break;
+        default: launch<16>(q, ep, rows, K, x, out, out_stride, N, s); break;
     }
 }
 

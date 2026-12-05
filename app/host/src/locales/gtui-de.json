@@ -93,5 +93,13 @@
  "q425": "Entwurfsschicht (MTP) - kommt mit der Engine",
  "q426": "Kommt mit der Engine: Die Entwurfsschicht (MTP) und das Lesen von Bildern sind in der Engine für diese Variante noch nicht enthalten. Sie bleiben vorerst aus.",
  "q433": "Auto schaltet die Entwurfsschicht für Grafikkarten ab 6 GB ein. Ein erzwingt sie, Aus lädt sie nie. Die Datei ist 0,4 GB groß.",
- "q440": "Ein Looped Transformer durchläuft jedes Wort zweimal. Die Leistung ist langsamer, aber die Qualität der Antwort ist höher, bei deutlich weniger Denken."
+ "q437": "Loop (2 Schritte) bearbeitet eine Anfrage nach der anderen.",
+ "q438": "Hält 20 % des Arbeitsspeichers für andere Programme frei.",
+ "q439": "Hält 2 GB Arbeitsspeicher für das System frei.",
+ "q440": "Ein Looped Transformer durchläuft jedes Wort zweimal. Die Leistung ist langsamer, aber die Qualität der Antwort ist höher, bei deutlich weniger Denken.",
+ "q441": "Entwurfsschicht ({0} GB) für schnellere Antworten herunterladen",
+ "q442": "Herunterladen",
+ "q443": "Jetzt nicht",
+ "q444": "{0} (Download {1} GB)",
+ "q445": "Das Lesen von Bildern kommt für diese Version später."
 }

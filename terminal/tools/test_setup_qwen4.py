@@ -56,7 +56,7 @@ def qwen4_switch(released: bool):
 class Table(unittest.TestCase):
     def test_the_family_matches_the_data(self):
         fam = setup.QWEN4_FAMILIES["qwen4-35b-a3b"]
-        self.assertEqual(list(fam["models"]), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS"])
+        self.assertEqual(list(fam["models"]), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL"])
         self.assertEqual((fam["arch"], fam["tag"], fam["name"], fam["title"]), (qwen4_family.ARCH, "qwen4-35b-a3b-", "qwen4-35b-a3b", "Qwen Qwen4-35B-A3B"))
         self.assertTrue(fam["qwen4"])
         for name, (size, sha) in qwen4_family.FILES.items():
@@ -259,6 +259,7 @@ class Install(unittest.TestCase):
             arch = kw.pop("arch", "86")
             ram = kw.pop("ram", 64)
             vram = kw.pop("vram_gb", 24.0)
+            seed = kw.pop("seed", ())                                  # files of the model already on the disk (a Load / Prepare of an existing model, not a fresh download)
             unified = backend == "metal"
             written, says, fetched = {}, [], []
             gpu = {"index": 0, "name": "Test card", "vram_gb": vram, "count": 1, "arch": arch}
@@ -268,6 +269,8 @@ class Install(unittest.TestCase):
             eng.mkdir()
             tok = root / "data" / "packs" / "tok"
             (root / "models" / "qwen4-35b-a3b").mkdir(parents=True)
+            for name in seed:
+                (root / "models" / "qwen4-35b-a3b" / name).write_bytes(BLOB)
 
             def fake_fetch(a_, name, folder, own):
                 fetched.append(name)
@@ -285,6 +288,23 @@ class Install(unittest.TestCase):
             with mock.patch.multiple(setup, **patches):
                 rc = setup.install_qwen4(a, "qwen4-35b-a3b", gpu, backend == "hip", [], None, False, 8080, ram, None)
             return rc, written, says, fetched, root
+
+    @mock.patch.dict(qwen4_family.STRATA_BUILD_FLAG_READY, STRATA_READY)
+    def test_a_tier_that_is_on_the_disk_never_fetches_the_draft_layer_with_drafting_auto(self):
+        seed = (qwen4_family.build_file("Balanced"), qwen4_family.ple_file("Q4"))
+        rc, w, says, fetched, root = self.run_install(model="Balanced", ple="q4", seed=seed)
+        self.assertEqual(rc, 0)
+        self.assertNotIn(qwen4_family.MTP_FILE, fetched)
+        self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
+        self.assertTrue(any("Draft layer not downloaded; turn Drafting to MTP to download it" in s for s in says), says)
+        rc, w, says, fetched, root = self.run_install(model="Balanced", ple="q4", seed=seed, mtp="on")          # named: fetched
+        self.assertIn(qwen4_family.MTP_FILE, fetched)
+        self.assertIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
+        rc, w, says, fetched, root = self.run_install(model="Balanced", ple="q4", seed=seed + (qwen4_family.MTP_FILE,))   # already here: used, not fetched
+        self.assertNotIn(qwen4_family.MTP_FILE, fetched)
+        self.assertIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
+        rc, w, says, fetched, root = self.run_install(model="Balanced", ple="q4")                                  # a fresh download: fetched
+        self.assertIn(qwen4_family.MTP_FILE, fetched)
 
     @mock.patch.dict(qwen4_family.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_the_config_is_what_serve_and_the_launcher_read(self):
@@ -349,7 +369,7 @@ class Install(unittest.TestCase):
         cfg = w["cfg"]
         self.assertNotIn(qwen4_family.ENGINE_FILE_FLAGS["vision"], cfg["args"])
         self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, cfg)
-        self.assertNotIn(qwen4_family.VISION_FILE, fetched)
+        self.assertIn(qwen4_family.VISION_FILE, fetched, "0.2.28 (owner): the picture file comes with the model; the box only decides USE (no flag above)")
         self.assertNotIn(qwen4_family.MTP_FILE, fetched)
         _, w, _, _, _ = self.run_install(mtp="on")
         self.assertEqual(w["cfg"][qwen4_family.MTP_MODE_KEY], "on")
@@ -364,7 +384,8 @@ class Install(unittest.TestCase):
     def test_a_pc_that_cannot_hold_the_build_is_told_not_refused(self):
         rc, w, says, _, _ = self.run_install(model="Ultra", vram_gb=12.0, ram=16)
         self.assertEqual(rc, 0)
-        self.assertTrue(any(s.startswith("warn") and "read from the drive" in s and "never wrong" in s for s in says), says)       # owner ruling: it runs, slower, never blocked
+        self.assertTrue(any(s.startswith("warn") and re.fullmatch(r"warn Ultra needs about \d+ GB; this PC has \d+ GB\.", s) for s in says), says)       # owner ruling: it runs, never blocked; ONE short factual line, no explanation
+        self.assertFalse(any("Memory plan" in s or "never wrong" in s or "least-used" in s or "read from the drive" in s for s in says), says)
         rc, w, says, _, _ = self.run_install(model="Compact", vram_gb=12.0, ram=64)                      # a 12 GB card: Compact runs (elastic memory on NVIDIA): no warning that says it is too big
         self.assertEqual(rc, 0)
         self.assertFalse(any("needs 13 GB of video memory" in s or "memory tiering lands" in s for s in says), says)
@@ -479,6 +500,10 @@ class GgufBuild(unittest.TestCase):
             vram = kw.pop("vram_gb", 24.0)
             ram = kw.pop("ram", 64)
             model = kw.pop("model", "UD-Q4_K_XL")
+            seed = kw.pop("seed", ())                                  # "shards": the model's two shards are already on the disk; "rt": and the draft layer's runtime too
+            backend_name = kw.pop("backend_name", None)                # "metal": the install runs as on a Mac
+            mtp_here = kw.pop("mtp_here", False)                       # (Mac) MTP.strata is already on the disk
+            optional_fails = kw.pop("optional_fails", False)           # (Mac) MTP.strata cannot be fetched
             written, says, ran, downloaded = {}, [], [], []
             gpu = {"index": 0, "name": "Test card", "vram_gb": vram, "count": 1, "arch": "86"}
             a = ns(model=model, context=65536, models_dir=str(root / "models"), rope_scaling=None, rope_scale=None, kv=kw.pop("kv", None), resident_budget_gib=None, low_ram=None,
@@ -486,8 +511,17 @@ class GgufBuild(unittest.TestCase):
             eng = root / "engine"
             eng.mkdir()
             (eng / setup.VEXE).write_bytes(b"vision")           # the picture reader program of the engine package
+            if seed:
+                folder0 = root / "models" / "qwen4-35b-a3b"
+                folder0.mkdir(parents=True, exist_ok=True)
+                files0 = qwen4_family.gguf_files(model)
+                for r in ("shard1", "shard2"):
+                    (folder0 / files0[r][0].rsplit("/", 1)[-1]).write_bytes(BLOB)
+                if "rt" in seed:
+                    (folder0 / qwen4_family.GGUF_MTP_RT).mkdir(parents=True, exist_ok=True)
+                    (folder0 / qwen4_family.GGUF_MTP_RT / "dense.bin").write_bytes(b"rt")
 
-            def fake_download(url, dst, what=None):
+            def fake_download(url, dst, what=None, **k):
                 downloaded.append(url)
                 Path(dst).parent.mkdir(parents=True, exist_ok=True)
                 Path(dst).write_bytes(BLOB)
@@ -504,6 +538,9 @@ class GgufBuild(unittest.TestCase):
                     (out / "tokenizer").mkdir(parents=True, exist_ok=True)
                     (out / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
                     (out / "native_experts.txt").write_text("x", encoding="utf-8")
+                elif tool == "qwen4_mtp_strata_to_gguf.py":
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.write_bytes(b"mtp-gguf")
                 elif tool == "mtp_fetch.py":
                     out.mkdir(parents=True, exist_ok=True)
                     (out / "mtp-manifest.json").write_text("{}", encoding="utf-8")
@@ -514,21 +551,141 @@ class GgufBuild(unittest.TestCase):
                     (out / "dense.bin").write_bytes(b"rt")
             patches = dict(say=lambda *x, **y: says.append(" ".join(map(str, x))), ok=lambda t="": says.append("ok " + t), warn=lambda t="", *x: says.append("warn " + t), step=lambda *x: None,
                            pip_install=lambda *x, **y: None, runtime_packages=lambda: [], engine_step=lambda *x, **y: (None, eng, {"version": "9"}, [], gpu, "none"),
-                           data_folder_for=lambda a: (root / "data", False), home=lambda: root, ROOT=fake_root, run=fake_run, download=fake_download,
+                           data_folder_for=lambda a: (root / "data", False), free_gb=lambda p: 1000.0, home=lambda: root, ROOT=fake_root, run=fake_run, download=fake_download,
                            write_setup_config=lambda path, cfg, *x, **y: written.update(path=path, cfg=cfg), write_run_script=lambda *x, **y: Path("run.bat"),
                            engine_exe=lambda e: "component:strata-q4-lite", run_tag=lambda a, family, fam, model: fam["tag"] + model.lower(),
                            hy4_pc=lambda g, r: (g.get("vram_gb"), float(r), False), explicit_args=lambda a: [])
+            if backend_name:
+                patches["qwen4_backend"] = lambda *x, **y: backend_name
+                if backend_name == "metal":
+                    patches["hy4_pc"] = lambda g, r: (None, float(r), True)
+                    mtp_file = root / "models" / "qwen4-35b-a3b" / qwen4_family.MTP_FILE
+
+                    def fake_optional(a_, name, folder, own, model, extra=(), what=""):
+                        downloaded.append("optional:" + name)
+                        if optional_fails:
+                            return None
+                        p = Path(folder) / name
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        p.write_bytes(BLOB)
+                        return p
+                    patches["qwen4_optional"] = fake_optional
+                    patches["qwen4_ensure_zstd"] = lambda: None
+                    patches["qwen4_metal_tool"] = lambda key, what: fake_root / "tools" / (qwen4_family.METAL_TOOLS[key].rsplit("/", 1)[-1])
+                    if mtp_here:
+                        mtp_file.parent.mkdir(parents=True, exist_ok=True)
+                        with open(mtp_file, "wb") as fh:
+                            fh.truncate(qwen4_family.size_of(qwen4_family.MTP_FILE))          # sparse: the pinned size, no data
             unpinned = pins or {r: (v[0], None, None) for r, v in qwen4_family.gguf_files(model).items()}      # the fixtures are a few bytes: the real pins would refuse them
+            _kind = qwen4_family.gguf_ple_kind(model)                                                          # the PLE shard of the quant: pinned in GGUF_PLE_SHARDS, so the fixture unpins it there too
+            ple_row = {_kind: qwen4_family.GGUF_PLE_SHARDS[_kind][:1] + (None, None) + qwen4_family.GGUF_PLE_SHARDS[_kind][3:]}
             quant_row = {"shard1": unpinned["shard1"]}                                                          # another quant's shard 1 lives in the per-quant table
-            with mock.patch.multiple(setup, **patches), mock.patch.dict(os.environ, {}), mock.patch.dict(qwen4_family.GGUF_FILES, unpinned if model == qwen4_family.GGUF_BUILD else {k: v for k, v in unpinned.items() if k != "shard1"}), \
-                    mock.patch.dict(qwen4_family.GGUF_QUANTS[model], quant_row), qwen4_switch(False):
+            with mock.patch.multiple(setup, **patches), mock.patch.dict(os.environ, {"STRATA_SOURCE": "huggingface"}), mock.patch.dict(qwen4_family.GGUF_FILES, unpinned if model == qwen4_family.GGUF_BUILD else {k: v for k, v in unpinned.items() if k != "shard1"}), \
+                    mock.patch.dict(qwen4_family.GGUF_QUANTS[model], quant_row), mock.patch.dict(qwen4_family.GGUF_PLE_SHARDS, ple_row), qwen4_switch(False):
                 if source:
                     os.environ[qwen4_family.SOURCE_ENV] = "https://example.invalid/x"
                 rc = setup.install_qwen4(a, "qwen4-35b-a3b", gpu, False, [], None, False, 8080, ram, None)
             return rc, written, says, ran, downloaded, root
 
+    def test_an_existing_model_with_drafting_auto_never_fetches_the_draft_layer(self):
+        """Owner rule (0.2.28): a Load / Prepare / Use-my-files Start of a model whose main files are on the disk with Drafting Auto starts without drafting and says how to get it; the app's
+        Load had silently downloaded and rebuilt the draft layer (16-17 connections, no offer)."""
+        rc, w, says, ran, downloaded, root = self.run_install(seed=("shards",))
+        self.assertEqual(rc, 0)
+        tools = [Path(next(x for x in c if x.endswith(".py"))).name for c in ran]
+        self.assertFalse([t for t in tools if t.startswith("mtp_")], tools)                    # no fetch, no pack, no runtime
+        self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
+        self.assertTrue(any("Draft layer not downloaded; turn Drafting to MTP to download it" in s for s in says), says)
+        self.assertEqual(w["cfg"]["args"].count("--mtp"), 0)
+
+    def test_naming_the_draft_layer_fetches_it_for_an_existing_model(self):
+        for kw in ({"mtp": "on"}, {"drafting": "mtp"}):
+            with self.subTest(kw=kw):
+                rc, w, says, ran, downloaded, root = self.run_install(seed=("shards",), **kw)
+                tools = [Path(next(x for x in c if x.endswith(".py"))).name for c in ran]
+                self.assertEqual([t for t in tools if t.startswith("mtp_")], ["mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])
+                self.assertIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
+                self.assertFalse(any("Draft layer not downloaded" in s for s in says))
+
+    def test_a_fresh_download_still_fetches_the_draft_layer(self):
+        rc, w, says, ran, downloaded, root = self.run_install()
+        tools = [Path(next(x for x in c if x.endswith(".py"))).name for c in ran]
+        self.assertEqual([t for t in tools if t.startswith("mtp_")], ["mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])
+        self.assertIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
+        self.assertFalse(any("Draft layer not downloaded" in s for s in says))
+
+    def test_an_existing_model_with_the_draft_layer_already_built_uses_it(self):
+        rc, w, says, ran, downloaded, root = self.run_install(seed=("shards", "rt"))
+        tools = [Path(next(x for x in c if x.endswith(".py"))).name for c in ran]
+        self.assertFalse([t for t in tools if t.startswith("mtp_")], tools)
+        self.assertEqual(w["cfg"][qwen4_family.MTP_CONFIG_KEY], str(root / "models" / "qwen4-35b-a3b" / qwen4_family.GGUF_MTP_RT))
+        self.assertFalse(any("Draft layer not downloaded" in s for s in says))
+
+    def test_drafting_off_stays_off_for_an_existing_model(self):
+        rc, w, says, ran, downloaded, root = self.run_install(seed=("shards",), mtp="off")
+        tools = [Path(next(x for x in c if x.endswith(".py"))).name for c in ran]
+        self.assertFalse([t for t in tools if t.startswith("mtp_")], tools)
+        self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
+        self.assertFalse(any("Draft layer not downloaded" in s for s in says))                  # off is off: nothing to offer
+
+    def test_a_ud_build_on_a_mac_gets_the_metal_draft_layer_of_the_tiers(self):
+        """Q4-METAL2 (M5 Max, released engine 0.1.74): MTP.strata -> qwen4_mtp_strata_to_gguf.py -> <prepared>/mtp/mtp-q2_0.gguf + <prepared>/mtp/rt, run with --mtp <rt> --spec 3; never the CUDA-style
+        mtp-rt (mtp_fetch / mtp_pack / mtp_rt) that the Metal engine cannot read.  Fresh download and a named layer fetch MTP.strata; an installed model with Auto fetches nothing; Off makes none."""
+        def tools_of(ran):
+            return [Path(next(x for x in c if x.endswith(".py"))).name for c in ran]
+        for seed, kw in (((), {}), (("shards",), {"mtp": "on"}), ((("shards",)), {"drafting": "mtp"})):
+            with self.subTest(seed=seed, kw=kw):
+                rc, w, says, ran, downloaded, root = self.run_install(seed=seed, backend_name="metal", **kw)
+                self.assertEqual(rc, 0)
+                self.assertEqual(tools_of(ran).count("qwen4_mtp_strata_to_gguf.py"), 1, tools_of(ran))
+                self.assertFalse([t for t in tools_of(ran) if t.startswith("mtp_")], tools_of(ran))              # none of the CUDA-style chain
+                self.assertIn("optional:" + qwen4_family.MTP_FILE, downloaded)
+                rt = Path(w["cfg"][qwen4_family.MTP_CONFIG_KEY])
+                self.assertEqual(rt.name, "rt")
+                conv = next(c for c in ran if c[1].endswith("qwen4_mtp_strata_to_gguf.py"))
+                self.assertEqual(conv[conv.index("--out") + 1], str(rt.parent / qwen4_family.METAL_MTP_GGUF))                  # the GGUF beside the rt folder
+                self.assertEqual(conv[conv.index("--strata") + 1], str(root / "models" / "qwen4-35b-a3b" / qwen4_family.MTP_FILE))   # made from the .strata that stays where it is
+                self.assertEqual(w["cfg"][qwen4_family.MTP_SPEC_CONFIG_KEY], 3)
+                self.assertFalse(any("Draft layer not downloaded" in s for s in says))
+
+    def test_an_installed_ud_build_on_a_mac_with_auto_fetches_no_draft_layer(self):
+        rc, w, says, ran, downloaded, root = self.run_install(seed=("shards",), backend_name="metal")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("optional:" + qwen4_family.MTP_FILE, downloaded)
+        self.assertFalse([Path(next(x for x in c if x.endswith(".py"))).name for c in ran if Path(next(x for x in c if x.endswith(".py"))).name.startswith(("mtp_", "qwen4_mtp"))])
+        self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
+        self.assertTrue(any("Draft layer not downloaded; turn Drafting to MTP to download it" in s for s in says), says)
+
+    def test_an_installed_ud_build_on_a_mac_uses_the_sidecar_that_is_already_there(self):
+        rc, w, says, ran, downloaded, root = self.run_install(seed=("shards",), backend_name="metal", mtp_here=True)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("optional:" + qwen4_family.MTP_FILE, downloaded)                           # nothing fetched
+        self.assertTrue(Path(w["cfg"][qwen4_family.MTP_CONFIG_KEY]).name == "rt")                  # but the layer is made from the file that is here
+        self.assertFalse(any("Draft layer not downloaded" in s for s in says))
+
+    def test_drafting_off_on_a_mac_makes_no_draft_layer(self):
+        rc, w, says, ran, downloaded, root = self.run_install(seed=(), backend_name="metal", mtp="off")
+        self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
+        self.assertNotIn("optional:" + qwen4_family.MTP_FILE, downloaded)
+        self.assertFalse([c for c in ran if any("qwen4_mtp" in x or "mtp_" in Path(x).name for x in c)])
+
+    def test_a_draft_layer_that_cannot_be_fetched_leaves_the_model_without_drafting(self):
+        rc, w, says, ran, downloaded, root = self.run_install(seed=(), backend_name="metal", optional_fails=True)
+        self.assertEqual(rc, 0)
+        self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
+
+    def test_the_helpers_decide_by_the_word_and_the_files(self):
+        a = ns(mtp=None, drafting=None)
+        self.assertTrue(setup.qwen4_defer_drafter(a, "auto", True))
+        self.assertFalse(setup.qwen4_defer_drafter(a, "auto", False))                           # a fresh download
+        self.assertFalse(setup.qwen4_defer_drafter(a, "on", True))
+        self.assertFalse(setup.qwen4_defer_drafter(a, "off", True))
+        self.assertFalse(setup.qwen4_defer_drafter(ns(mtp=None, drafting="mtp"), "auto", True))
+        self.assertFalse(setup.qwen4_defer_drafter(ns(mtp=None, drafting="on"), "auto", True))
+        self.assertTrue(setup.qwen4_defer_drafter(ns(mtp=None, drafting="auto"), "auto", True))
+
     def test_the_family_lists_six_builds_and_the_rule_never_recommends_an_unsloth_quant(self):
-        self.assertEqual(list(setup.QWEN4_FAMILIES["qwen4-35b-a3b"]["models"]), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS"])
+        self.assertEqual(list(setup.QWEN4_FAMILIES["qwen4-35b-a3b"]["models"]), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL"])
         for vram, ram in ((8.0, 16), (16.0, 32), (24.0, 64), (32.0, 128), (96.0, 256)):
             self.assertNotIn(qwen4_fit.recommend(vram, ram)["build"], qwen4_family.GGUF_BUILDS)
         self.assertEqual(qwen4_family.model_key("UD-Q4_K_XL"), "qwen4-35b-a3b-ud-q4_k_xl")
@@ -565,7 +722,7 @@ class GgufBuild(unittest.TestCase):
         self.assertTrue(any("no pinned size or SHA-256" in s for s in says), says)     # nothing is verified by hash yet: said plainly
 
     def test_each_quant_installs_with_the_same_flow_and_its_own_files(self):
-        for quant in ("UD-IQ4_XS", "UD-IQ3_XXS"):
+        for quant in ("UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL"):
             with self.subTest(quant=quant):
                 rc, w, says, ran, downloaded, root = self.run_install(model=quant)
                 self.assertEqual(rc, 0)
@@ -573,7 +730,7 @@ class GgufBuild(unittest.TestCase):
                 folder = root / "models" / "qwen4-35b-a3b"
                 trunk = folder / qwen4_family.gguf_trunk_view(quant)
                 self.assertEqual(trunk.name, f"trunk40-{quant}.gguf")                               # its own trunk view: two quants share one folder
-                shard2 = folder / qwen4_family.GGUF_FILES["shard2"][0]                              # the ONE shard 2 of every quant
+                shard2 = folder / qwen4_family.gguf_files(quant)["shard2"][0]                       # the PLE shard of this quant (IQ4_NL / Q5_1 / Q8_0: qwen4_family.GGUF_PLE_SHARDS)
                 mmproj = folder / qwen4_family.GGUF_FILES["mmproj"][0]
                 pack = root / "data" / "packs" / f"qwen4-35b-a3b-{low}"
                 self.assertEqual(cfg["args"], qwen4_family.gguf_engine_args(trunk, shard2, pack=pack, profile=folder / qwen4_family.GGUF_PROFILE_FILE, vision=mmproj, ctx=65536, vram_gb=24.0, ram_gb=64))
@@ -591,7 +748,7 @@ class GgufBuild(unittest.TestCase):
                 self.assertEqual(ran[1][ran[1].index("--gguf") + 1], str(trunk))
                 self.assertEqual(len(downloaded), 3)                                                          # shard 1 of this quant, the shared shard 2, the picture reader
                 self.assertTrue(any(u.endswith(f"/{quant}/Qwen4-35B-A3B-{quant}-00001-of-00002.gguf") for u in downloaded), downloaded)
-                self.assertTrue(any(u.endswith("/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf") for u in downloaded), downloaded)      # shard 2: one file, fetched once
+                self.assertTrue(any(u.endswith("/" + qwen4_family.gguf_remote(quant)["shard2"]) for u in downloaded), downloaded)      # shard 2: one file, fetched once
                 self.assertTrue(all(f"/resolve/{qwen4_family.GGUF_REVISION}/" in u for u in downloaded), downloaded)                              # every file at the one pinned revision
                 self.assertTrue(any(f"{quant} (Unsloth GGUF)" in s or f"Unsloth's {quant} GGUF" in s for s in says), says)
 
@@ -604,7 +761,7 @@ class GgufBuild(unittest.TestCase):
             self.assertEqual(setup.qwen4_gguf_urls("shard1", quant)[-1], f"https://huggingface.co/{qwen4_family.GGUF_REPO}/resolve/{qwen4_family.GGUF_REVISION}/{quant}/Qwen4-35B-A3B-{quant}-00001-of-00002.gguf")
 
     def test_the_quant_table_has_every_pin_filled(self):
-        self.assertEqual(qwen4_family.GGUF_BUILDS, ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS"))
+        self.assertEqual(qwen4_family.GGUF_BUILDS, ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL"))
         self.assertEqual(set(qwen4_family.GGUF_QUANTS), set(qwen4_family.GGUF_BUILDS))
         self.assertEqual(qwen4_family.GGUF_BUILD, qwen4_family.GGUF_BUILDS[0])                      # the default pick keeps the old name
         self.assertEqual(qwen4_family.GGUF_FILES["shard1"], qwen4_family.GGUF_QUANTS["UD-Q4_K_XL"]["shard1"])
@@ -621,18 +778,35 @@ class GgufBuild(unittest.TestCase):
             self.assertEqual(qwen4_family.build_of_model_name("qwen4-35b-a3b-" + b.lower()), b)
             self.assertTrue(qwen4_family.is_gguf_build(b) and qwen4_family.is_qwen4_model_path(name))
             self.assertEqual(qwen4_family.gguf_files_of(True, build=b)[0], name)
-        self.assertEqual(len({qwen4_family.gguf_trunk_view(b) for b in qwen4_family.GGUF_BUILDS}), 3)
+        self.assertEqual(len({qwen4_family.gguf_trunk_view(b) for b in qwen4_family.GGUF_BUILDS}), 6)
         self.assertEqual(qwen4_family.gguf_trunk_view("UD-Q4_K_XL"), qwen4_family.GGUF_TRUNK_VIEW)          # an earlier install is still found
         self.assertEqual(qwen4_fit.GGUF_QUANT_NAMES, qwen4_family.GGUF_BUILDS)
         for b in qwen4_family.GGUF_BUILDS:                                                                  # the same engine argv for every quant: only the trunk's name differs
             a = qwen4_family.gguf_engine_args(f"/f/{b}.gguf", "/f/s2.gguf", pack="/p", profile="/f/prof", ctx=65536)
             self.assertEqual([x for x in a if x != f"/f/{b}.gguf"], [x for x in qwen4_family.gguf_engine_args("/f/x.gguf", "/f/s2.gguf", pack="/p", profile="/f/prof", ctx=65536) if x != "/f/x.gguf"])
 
+    def test_the_ple_shard_is_per_quant(self):
+        """Unsloth's shard 2 is NOT one file: IQ4_NL (Q2-Q4), Q5_1 (Q5_K_*), Q8_0 (Q6_K*, Q8*): name, size and sha256 pinned per quant, the fit counts the bigger table."""
+        want = {"UD-Q4_K_XL": "IQ4_NL", "UD-IQ4_XS": "IQ4_NL", "UD-IQ3_XXS": "IQ4_NL", "UD-Q5_K_XL": "Q5_1", "UD-Q6_K_XL": "Q8_0", "UD-Q8_K_XL": "Q8_0"}
+        for b, kind in want.items():
+            self.assertEqual(qwen4_family.gguf_ple_kind(b), kind, b)
+            name, size, sha = qwen4_family.gguf_files(b)["shard2"]
+            self.assertEqual((name, size, sha), qwen4_family.GGUF_PLE_SHARDS[kind][:3])
+            self.assertTrue(re.fullmatch(r"[0-9a-f]{64}", sha), b)
+            self.assertEqual(qwen4_fit.gguf_ple_bytes(b), size)
+            self.assertTrue(qwen4_family.gguf_remote(b)["shard2"].endswith("/" + name), b)
+        self.assertEqual(qwen4_family.gguf_files("UD-Q4_K_XL")["shard2"], qwen4_family.GGUF_FILES["shard2"])        # the old name: an earlier install is complete
+        self.assertEqual(len({qwen4_family.gguf_files(b)["shard2"] for b in want}), 3)
+        self.assertGreater(qwen4_fit.gguf_plan(24.0, 64.0, ctx=65536, build="UD-Q6_K_XL")[1], qwen4_fit.gguf_plan(24.0, 64.0, ctx=65536, build="UD-IQ3_XXS")[1] + 10)
+
     def test_the_fit_is_per_quant_and_never_blocks(self):
         needs = {b: setup.qwen4_gguf_advise(24.0, 64.0, ctx=65536, build=b) for b in qwen4_family.GGUF_BUILDS}
         self.assertEqual([needs[b]["build"] for b in qwen4_family.GGUF_BUILDS], list(qwen4_family.GGUF_BUILDS))
         self.assertGreater(needs["UD-Q4_K_XL"]["vram_need_gib"], needs["UD-IQ4_XS"]["vram_need_gib"])
         self.assertGreater(needs["UD-IQ4_XS"]["vram_need_gib"], needs["UD-IQ3_XXS"]["vram_need_gib"])
+        self.assertGreater(needs["UD-Q8_K_XL"]["download_gb"], needs["UD-Q6_K_XL"]["download_gb"])
+        self.assertGreater(needs["UD-Q6_K_XL"]["download_gb"], needs["UD-Q5_K_XL"]["download_gb"])
+        self.assertGreater(needs["UD-Q5_K_XL"]["download_gb"], needs["UD-Q4_K_XL"]["download_gb"])
         self.assertGreater(needs["UD-Q4_K_XL"]["download_gb"], needs["UD-IQ4_XS"]["download_gb"])
         self.assertGreater(needs["UD-IQ4_XS"]["download_gb"], needs["UD-IQ3_XXS"]["download_gb"])
         self.assertEqual(needs["UD-IQ3_XXS"]["mode"], "resident")                                           # the smallest sits wholly on a 24 GB card at 64K
@@ -641,7 +815,7 @@ class GgufBuild(unittest.TestCase):
             small = setup.qwen4_gguf_advise(8.0, 16.0, build=b)
             self.assertEqual(small["mode"], "drive")
             self.assertTrue(small["warnings"] and small["warnings"][0].startswith(b), b)
-            self.assertEqual(setup.qwen4_gguf_advise(None, 64.0, unified=True, build=b)["mode"], "unified")
+            self.assertEqual(setup.qwen4_gguf_advise(None, 192.0, unified=True, build=b)["mode"], "unified")
         self.assertEqual(qwen4_fit.gguf_plan(12.0, 64.0, ctx=131072, build="UD-IQ3_XXS")[2], "hybrid")      # a 12 GB card: the experts that do not fit stream from RAM (4947 of 10240 slots measured)
         for b in qwen4_family.GGUF_BUILDS:                                                                  # the K/V step-down and 1M context go through the same fit for every quant
             kv, stepped = qwen4_fit.kv_step_down(b, 1048576, 24.0, 64.0, kv="int8", ready=["int8", "k8v4", "q4_0"])
@@ -653,7 +827,7 @@ class GgufBuild(unittest.TestCase):
             s = M.Strata(HERE.parent)
             sizes = {b: s.own_size("qwen4-35b-a3b", b) for b in qwen4_family.GGUF_BUILDS}
             self.assertEqual([sizes[b]["label"] for b in qwen4_family.GGUF_BUILDS], [f"{b} (Unsloth GGUF)" for b in qwen4_family.GGUF_BUILDS])
-            self.assertEqual([sizes[b]["arena_gb"] for b in qwen4_family.GGUF_BUILDS], [24.7, 20.5, 17.2])
+            self.assertEqual([sizes[b]["arena_gb"] for b in qwen4_family.GGUF_BUILDS], [round(qwen4_fit.gguf_trunk_bytes(b) / 1e9, 1) for b in qwen4_family.GGUF_BUILDS])
             self.assertGreater(sizes["UD-Q4_K_XL"]["download_gb"], sizes["UD-IQ4_XS"]["download_gb"])
             self.assertGreater(sizes["UD-IQ4_XS"]["download_gb"], sizes["UD-IQ3_XXS"]["download_gb"])
             for b in qwen4_family.GGUF_BUILDS:
@@ -665,13 +839,13 @@ class GgufBuild(unittest.TestCase):
                 self.assertEqual(row["contexts"], qwen4_fit.CONTEXTS)
                 self.assertEqual(row["quant_hint"], qwen4_family.GGUF_QUANTS[b]["hint"])
             row = s.qwen4_fit_row("Compact", 64.0, [{"vendor": "nvidia", "vram_gb": 24.0, "arch": "86", "usable": True}])
-            self.assertEqual(row["contexts"], qwen4_fit.CONTEXTS_STRATA)                                    # the .strata builds: up to 512K (one maximum per source)
+            self.assertEqual(row["contexts"], qwen4_fit.CONTEXTS_STRATA)                                    # the .strata builds: one maximum per source, 512K with the released engines (1M with 0.1.75+)
             self.assertEqual(row["contexts"][-1], 524288)
             self.assertTrue(row["loop_available"])
         with tempfile.TemporaryDirectory() as d:
-            for b in ("UD-IQ4_XS", "UD-IQ3_XXS"):
+            for b in qwen4_family.GGUF_BUILDS[1:]:
                 files = M.expected_files(setup, "qwen4-35b-a3b", b, Path(d), True)
-                self.assertEqual([Path(f["path"]).name for f in files], [qwen4_family.GGUF_QUANTS[b]["shard1"][0], qwen4_family.GGUF_FILES["shard2"][0], qwen4_family.GGUF_FILES["mmproj"][0]])
+                self.assertEqual([Path(f["path"]).name for f in files], [qwen4_family.GGUF_QUANTS[b]["shard1"][0], qwen4_family.gguf_files(b)["shard2"][0], qwen4_family.GGUF_FILES["mmproj"][0]])
 
     def test_without_the_split_tool_it_stops_in_one_sentence_before_any_download(self):
         with mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
@@ -689,8 +863,9 @@ class GgufBuild(unittest.TestCase):
     @mock.patch.dict(qwen4_family.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
     def test_pictures_mtp_ple_and_loop_options(self):
         _, w, _, ran, downloaded, _ = self.run_install(vision="no", mtp="off")
-        self.assertEqual(len(downloaded), 2)
+        self.assertEqual(len(downloaded), 3, "the two shards and the picture file (0.2.28: it comes with the model whatever the box says)")
         self.assertNotIn("--vision", w["cfg"]["args"])
+        self.assertNotIn("vision", w["cfg"], "downloaded, not used: no reader section")
         self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
         self.assertFalse([c for c in ran if "mtp_" in c[1] or any("mtp_" in x for x in c)])               # MTP off: no step of the chain runs
         _, _, says, _, _, _ = self.run_install(ple="q8")
@@ -777,7 +952,7 @@ class GgufBuild(unittest.TestCase):
             size = s.own_size("qwen4-35b-a3b", "UD-Q4_K_XL")
             self.assertTrue(size["qwen4"])
             self.assertEqual(size["format"], "gguf")
-            self.assertEqual(s.sizes_of(setup.MODELS, "qwen4-35b-a3b")[-3:], ["UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS"])
+            self.assertEqual(s.sizes_of(setup.MODELS, "qwen4-35b-a3b")[-6:], ["UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL"])
             row = s.qwen4_fit_row("UD-Q4_K_XL", 64.0, [{"vendor": "nvidia", "vram_gb": 24.0, "arch": "86", "usable": True}])
             self.assertFalse(row["recommended"])
             self.assertEqual(row["mode"], "hybrid")
@@ -816,7 +991,7 @@ class ConfigAndCatalog(unittest.TestCase):
             size = s.own_size("qwen4-35b-a3b", "Compact")
             self.assertEqual(size["download_gb"], round((11_489_329_152 + 11_520_226_288 + 893_190_144 + 375_226_368) / 1e9, 1))     # model + PLE-Q4 + Vision + MTP
             self.assertTrue(size["qwen4"])
-            self.assertEqual(s.sizes_of(setup.MODELS, "qwen4-35b-a3b"), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS"])
+            self.assertEqual(s.sizes_of(setup.MODELS, "qwen4-35b-a3b"), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL"])
         with qwen4_switch(False), mock.patch.object(M.Strata, "data_dir", return_value=Path(tempfile.gettempdir()) / "no-such-strata-dir"):
             fams = M.Strata(HERE.parent).own_families()
             self.assertNotIn("qwen4-35b-a3b", fams)
@@ -920,7 +1095,8 @@ class StrataFlagsComing(unittest.TestCase):
         self.assertIn(qwen4_family.MTP_CONFIG_KEY, cfg)                         # the draft layer is ready on the standalone host (6 GB cards and up): its file is downloaded and the key written
         self.assertIn(qwen4_family.MTP_FILE, fetched)
         self.assertNotIn(qwen4_family.LOOP_CONFIG_KEY, cfg)
-        self.assertNotIn(qwen4_family.VISION_FILE, fetched)
+        self.assertIn(qwen4_family.VISION_FILE, fetched, "the picture file is downloaded with the model; no flag is written while the engine reads none")
+        self.assertNotIn(qwen4_family.ENGINE_FILE_FLAGS["vision"], cfg["args"])
         self.assertFalse(any("images are not available" in s or qwen4_family.coming_note("Compact", "cuda") in s for s in says), says)       # pictures are off and nothing is said (owner rule: never block, no extra text)
 
     def test_the_draft_layer_follows_the_card_and_the_word(self):
@@ -1044,7 +1220,9 @@ class MtpChain(unittest.TestCase):
         self.assertNotIn(qwen4_family.GGUF_FILES["mtp"][0], setup.qwen4_gguf_advise(24.0, 64.0)["files"])
         self.assertIn(qwen4_family.GGUF_FILES["mtp"][0], qwen4_family.gguf_files_of(True, mtp=True))      # the optional role is still defined
         with_mtp, without = setup.qwen4_gguf_download_gb(True, True), setup.qwen4_gguf_download_gb(True, False)
-        self.assertAlmostEqual(with_mtp - without, qwen4_fit.GGUF_MTP_BYTES / 1e9, places=3)               # +0.97 GB, not +2.0 GB
+        self.assertAlmostEqual(with_mtp - without, qwen4_fit.GGUF_MTP_DOWNLOAD_BYTES / 1e9, places=3)      # the download is what the install FETCHES (the 1.717 GB of BF16 tensors REL measured), not the 0.92 GB runtime built from them and not the 1.95 GB Unsloth sidecar
+        self.assertEqual(qwen4_fit.GGUF_MTP_DOWNLOAD_BYTES, 1_717_000_000)
+        self.assertEqual(qwen4_fit.GGUF_MTP_FETCH_BYTES, qwen4_fit.GGUF_MTP_DOWNLOAD_BYTES)
 
 
 class GgufRamAndSlots(unittest.TestCase):

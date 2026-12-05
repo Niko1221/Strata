@@ -1,7 +1,7 @@
 {
   "name": "strata-desktop",
   "productName": "Strata",
-  "version": "0.2.27",
+  "version": "0.2.28",
   "private": true,
   "description": "Strata Desktop - local AI, tuned to one model.",
   "scripts": {

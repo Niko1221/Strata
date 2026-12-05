@@ -11,6 +11,8 @@ import { EngineUpdateDialog } from './EngineUpdateDialog';
 import { currentUpdateFailure, jobErrorText, updateFinishedAfter } from '../lib/native-job-diagnostics';
 import { appVersionLabel, releaseVersionBadge } from '../lib/app-version';
 import { fetchUpdateCheck, publishUpdateCheck, useInstalledVersions, useLastUpdateCheck } from '../lib/update-check';
+import { startSeamlessUpdate } from '../lib/start-update';
+import { plainFailureText } from '../lib/plain-errors';
 import { shownEngineVersion } from '../lib/engine-version';
 /** A check from an earlier day shows its date too, because the result is kept between visits. */
 function checkedLabel(at: string) {
@@ -21,6 +23,9 @@ function checkedLabel(at: string) {
 export function SettingsUpdates() {
     const native = useNative();
     const [confirm, setConfirm] = useState('');
+    // A refusal of the Update press is said inside the dialog: the page error line is behind the modal, and the dialog used to stay open with nothing said.
+    const [confirmError, setConfirmError] = useState('');
+    const [starting, setStarting] = useState(false);
     const appVersion = releaseVersionBadge(appVersionLabel(useStore(s => s.setup?.app.version), native?.version));
     const engineVersion = useStore(s => s.engine?.engine.version);
     const [checking, setChecking] = useState(false);
@@ -38,14 +43,22 @@ export function SettingsUpdates() {
     useEffect(() => { if (finished && !checking && rechecked.current !== finished) { rechecked.current = finished; void check(); } }, [finished, checking]);
     // Update engine with a model loaded: its own dialog (warns naming the model, stops it with the person's yes, offers to start it again).
     const withModel = (native?.instances.length ?? 0) > 0 && !!native?.capabilities.componentUpdates;
+    function closeConfirm() { setConfirm(''); setConfirmError(''); }
     async function operate(kind: string) {
         setError('');
+        setConfirmError('');
+        setStarting(true);
         try {
-            await nativeAction('operations', { kind });
-            setConfirm('');
+            // Strata (the app) goes through the same one-click job as the sidebar button: it stops a loaded model itself and starts it again after the restart.
+            if (kind === 'update-strata') await startSeamlessUpdate();
+            else await nativeAction('operations', { kind });
+            closeConfirm();
         }
         catch (e) {
-            setError(e instanceof Error ? e.message : String(e));
+            setConfirmError(plainFailureText(e instanceof Error ? e.message : String(e)).message);
+        }
+        finally {
+            setStarting(false);
         }
     }
     async function check() {
@@ -76,7 +89,7 @@ export function SettingsUpdates() {
         return <div className="settings-version" data-update={update?.status}>
       <Icon name={name === 'Strata' ? 'layers' : 'engine'} size={20}/>
       <span><strong>{tr(name)}</strong><small>{tr(version ?? 'Version unavailable')}</small>{tr(!checking && update ? <small className="settings-version__message">{tr(update.message)}</small> : null)}{tr(!checking && name === 'Strata' && update?.installPathWarning ? <small className="settings-version__message" role="status">{update.installPathWarning}</small> : null)}{tr(!checking && name === 'Strata' && update?.details ? <details className="native-settings-diagnostic"><summary className="small">{tr("Details")}</summary><p className="small muted">{update.details}</p></details> : null)}</span>
-      {tr(!checking && update?.status === 'available' ? (native?.available ? <Btn size="sm" variant="primary" disabled={!!active || (name === 'Engine' && !native.installed?.models.length && !native.capabilities.componentUpdates)} onClick={() => setConfirm(name === 'Strata' ? 'update-strata' : 'update-engine')}>{tr("Update available")}</Btn> : update.releaseUrl ? <a className="st-btn st-btn--secondary st-btn--sm" href={update.releaseUrl} target="_blank" rel="noreferrer" title={tr("Open the release page to update this installation")}>{tr("Update available")}<Icon name="download" size={15}/></a> : <span className="settings-version__label">{tr(labels[update.status])}</span>) : <span className="settings-version__label">{tr(checking ? 'Checking…' : update ? labels[update.status] : version === 'Not installed' ? 'Not installed' : 'Installed')}</span>)}
+      {tr(!checking && update?.status === 'available' ? (native?.available ? <Btn size="sm" variant="primary" disabled={!!active || (name === 'Engine' && !native.installed?.models.length && !native.capabilities.componentUpdates)} onClick={() => { setConfirmError(''); setConfirm(name === 'Strata' ? 'update-strata' : 'update-engine'); }}>{tr("Update available")}</Btn> : update.releaseUrl ? <a className="st-btn st-btn--secondary st-btn--sm" href={update.releaseUrl} target="_blank" rel="noreferrer" title={tr("Open the release page to update this installation")}>{tr("Update available")}<Icon name="download" size={15}/></a> : <span className="settings-version__label">{tr(labels[update.status])}</span>) : <span className="settings-version__label">{tr(checking ? 'Checking…' : update ? labels[update.status] : version === 'Not installed' ? 'Not installed' : 'Installed')}</span>)}
     </div>;
     }
     const failure = currentUpdateFailure(native?.jobs ?? []);
@@ -93,12 +106,12 @@ export function SettingsUpdates() {
       {tr(failure ? <div role="alert" key={failure.id} className="settings-update-notice"><Icon name="info" size={14}/><span>{tr(failureText)}</span></div> : null)}
     </div>
     {tr(active ? <NativeProgress job={active}/> : null)}
-    <EngineUpdateDialog open={confirm === 'update-engine' && withModel} onClose={() => setConfirm('')}/>
-    <Dialog open={!!confirm && !(confirm === 'update-engine' && withModel)} compact title={tr(confirm === 'update-strata' ? 'Update Strata?' : 'Update engine?')} onClose={() => setConfirm('')} actions={<><Btn onClick={() => setConfirm('')}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={!!active || (native?.instances.length ?? 0) > 0} onClick={() => void operate(confirm)}>{tr("Update")}</Btn></>}><p>{tr("The native installer updates the installation. Model files and settings are kept. Unload native models before updating.")}</p>{tr(confirm === 'update-strata' && result?.strata?.installPathWarning ? <p className="small muted" role="status">{result.strata.installPathWarning}</p> : null)}{tr((native?.instances.length ?? 0) > 0 ? <p className="small muted">{tr("Open Models and unload the running native models first.")}</p> : null)}</Dialog>
+    <EngineUpdateDialog open={confirm === 'update-engine' && withModel} onClose={closeConfirm}/>
+    <Dialog open={!!confirm && !(confirm === 'update-engine' && withModel)} compact title={tr(confirm === 'update-strata' ? 'Update Strata?' : 'Update engine?')} onClose={closeConfirm} actions={<><Btn onClick={closeConfirm}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={!!active || starting || (confirm !== 'update-strata' && (native?.instances.length ?? 0) > 0)} onClick={() => void operate(confirm)}>{tr(starting ? 'Starting…' : 'Update')}</Btn></>}>{confirm === 'update-strata' ? <p>{tr("Strata downloads the update, stops the loaded model if there is one, installs the update and restarts. Your models, chats and settings are kept, and the model is loaded again afterwards.")}</p> : <p>{tr("The native installer updates the installation. Model files and settings are kept. Unload native models before updating.")}</p>}{tr(active ? <p className="small muted" role="status">{tr("Another update is still running. Wait for it to finish.")}</p> : null)}{tr(confirmError ? <p className="inline-error" role="alert">{confirmError}</p> : null)}{tr(confirm === 'update-strata' && result?.strata?.installPathWarning ? <p className="small muted" role="status">{result.strata.installPathWarning}</p> : null)}{tr(confirm !== 'update-strata' && (native?.instances.length ?? 0) > 0 ? <p className="small muted">{tr("Open Models and unload the running native models first.")}</p> : null)}</Dialog>
   </>;
 }
 
-/** "Strata 0.2.27 · Engine 0.1.74 · Harness 0.2.1": the app's own version first, the engine and harness beside it (About). */
+/** "Strata 0.2.28 · Engine 0.1.74 · Harness 0.2.1": the app's own version first, the engine and harness beside it (About). */
 export function AboutVersions() {
     const native = useNative();
     const app = releaseVersionBadge(appVersionLabel(useStore(s => s.setup?.app.version), native?.version));

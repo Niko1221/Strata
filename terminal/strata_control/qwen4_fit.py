@@ -29,12 +29,16 @@ ORDER = ("Compact", "Balanced", "Ultra")          # smallest first: the builds t
 #: the fourth build, Unsloth's UD-Q4_K_XL GGUF (owner, 2026-12-04): NEVER recommended by the rule, offered next to the three; ESTIMATE until Q4-GGUF sends the real sizes.  Its trunk is read
 #: from the card like a build; shard 2 holds the PLE table (11.5 GB IQ4_NL), which the engine reads with --ple-gguf, so no separate PLE file is downloaded for it.
 GGUF_BUILD = "UD-Q4_K_XL"
-GGUF_QUANT_NAMES = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS")      # the same three as qwen4_family.GGUF_BUILDS (a test pins it); the per-quant numbers are qwen4_family.GGUF_QUANTS
+GGUF_QUANT_NAMES = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL")      # the same as qwen4_family.GGUF_BUILDS (a test pins it); the per-quant numbers are qwen4_family.GGUF_QUANTS
 GGUF_TRUNK_BYTES = 24_719_106_144          # shard 1 of the DEFAULT build (the model without the PLE table), the real size; gguf_trunk_bytes(build) for each quant
 GGUF_PLE_BYTES = 11_520_258_240            # shard 2: the per_layer_token_embd (IQ4_NL), the real size
+GGUF_PLE_BYTES_BY_KIND = {"IQ4_NL": GGUF_PLE_BYTES, "Q5_1": 15_360_344_256, "Q8_0": 21_760_487_616}      # the PLE table of each type (qwen4_family.GGUF_PLE_SHARDS pins the same numbers)
 GGUF_MMPROJ_BYTES = 902_822_144            # mmproj-BF16.gguf, the real size
 GGUF_MTP_BYTES = 923 * 2 ** 20            # the BF16-route drafter runtime (#7779, built at install): 923 MiB on the card (the Unsloth Q8_0 sidecar's 1.95 GB is no longer used)
-GGUF_MTP_FETCH_BYTES = 5_200_000_000       # ESTIMATE: the BF16 `mtp.*` tensors of the Qwen repo that the install reads by range requests (the fused experts dominate); temporary, deleted once the runtime is built
+#: MEASURED (REL's real app-mode draft-layer build of 2026-12-04, C:\r0226rel2\sandbox\real-patched.log: "MTP draft layer: 1.72 / 1.72 GB", the tensor table "31 tensors, 1.717 GB, in 3 shards"): the BF16 `mtp.*` tensors the
+#: install reads by range requests from the public Qwen repo at the pinned revision.  They are temporary; the runtime built from them is GGUF_MTP_BYTES (experts.bin 855,638,016 + dense.bin 69,106,688 = 924,744,704 B, the "882 MiB" of the scratch folder).
+GGUF_MTP_DOWNLOAD_BYTES = 1_717_000_000      # what the install FETCHES for the draft layer of a UD GGUF build: the figure of the label and the plan
+GGUF_MTP_FETCH_BYTES = GGUF_MTP_DOWNLOAD_BYTES
 GGUF_VRAM_MIN_GIB = 22.0                   # ESTIMATE: same floor as Balanced (a 24 GB card holds the trunk)
 
 # ---- THE table of the build rule: the video memory a card needs for each build (GiB, as the driver reports it: a 24 GB card shows about 23.99, a 32 GB card about 31.8) ----
@@ -48,15 +52,20 @@ DEFAULT_CONTEXT = 131072
 #: The model is natively 1,048,576 tokens (Q4-1M proved it on UD-Q4_K_XL: needles at 256K, 512K and 1M, no crash, no cap): NO YaRN and no rope flags are ever added.  The default stays 128K.
 CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
 MAX_CONTEXT = 1048576
-#: ONE per-source maximum (0.2.26): the three UD GGUF builds go up to 1M; the .strata builds (Compact, Balanced, Ultra on strata-q4-lite) go up to 512K until the engine's elastic K/V can grow
-#: past it (0.2.27).  Setup, `strata launch`, the catalog row, the MCP row and the app's menu all read these; app/host/src/lib/qwen4.ts mirrors them once and the host test pins it.
-CONTEXTS_STRATA = [c for c in CONTEXTS if c <= 524288]
+#: ONE per-source maximum, in one place (0.2.27): the three UD GGUF builds and the .strata builds both go up to 1M now (kvgrow, the engine's elastic K/V, ran Compact and Ultra at 1M 3/3 on strata-q4-lite; in 0.2.26
+#: the .strata builds stopped at 512K).  Setup, `strata launch`, the catalog row, the MCP row and the app's menu read these; app/host/src/lib/qwen4.ts mirrors them once and the host test pins it.
+CONTEXTS_STRATA = list(CONTEXTS[:-1])        # the released engines take up to 512K on a .strata tier; 1M comes with the engines that have ENGINE_FEATURE_MIN["context_1m"] (contexts_for / max_context_for ask the installed one)
 MAX_CONTEXT_STRATA = CONTEXTS_STRATA[-1]
 
 
+def _strata_contexts() -> list:
+    from strata_control import qwen4_family
+    return list(CONTEXTS) if qwen4_family.engine_has("context_1m") else list(CONTEXTS_STRATA)
+
+
 def contexts_for(build: str | None) -> list[int]:
-    """The context menu of this build: 8K to 1M for an Unsloth GGUF build, 8K to 512K for a .strata build (an unknown build gets the smaller one)."""
-    return list(CONTEXTS) if build in GGUF_QUANT_NAMES else list(CONTEXTS_STRATA)
+    """The context menu of this build (8K to 1M for every build today; a source with a smaller maximum only has to say so in CONTEXTS_STRATA)."""
+    return list(CONTEXTS) if build in GGUF_QUANT_NAMES else _strata_contexts()
 
 
 def max_context_for(build: str | None) -> int:
@@ -66,6 +75,8 @@ def max_context_for(build: str | None) -> int:
 def clamp_context(build: str | None, ctx: int | None) -> int | None:
     """`ctx` as the build takes it: kept up to the build's maximum, the maximum above it (None stays None)."""
     return ctx if ctx is None else min(int(ctx), max_context_for(build))
+
+
 #: K/V of the 10 full-attention layers: 2 KV heads x head_dim 256 x (K + V) x 2 bytes, a token; the 30 GDN layers keep a fixed state (about 63 MB a sequence)
 #: the K/V cache bytes per token by format (Q4-KV's real numbers, 10 quasi-sparse-attention layers x 2 KV heads x 256; NOT the 13-layer tables of setup.py / vram_fit.py): fp16 20,480, int8 and fp8 10,560,
 #: k8v4 8,160, q4_0 5,760 (at 32K: 0.67 / 0.35 / 0.27 / 0.19 GB).  ONE table; the 30 GDN layers keep a fixed state (GDN_STATE_BYTES) whatever the format.
@@ -87,7 +98,7 @@ DISK_MARGIN_GB = 5.0
 
 #: how the memory is used, in words (no speed figure: nothing is measured yet)
 MODE_WORDS = {"resident": "the whole model in video memory", "hybrid": "video memory + RAM (part of the experts in RAM)", "unified": "one memory pool",
-              "drive": "video memory, RAM and the drive: the least-used parts are read from the drive (replies are slower, never wrong)", "short": "too little memory for this build"}
+              "drive": "video memory, RAM and the drive", "short": "too little memory for this build"}
 
 
 def gb(nbytes: float) -> float:
@@ -113,6 +124,39 @@ def weights_gib(build: str, vision: bool = False, mtp: bool = False, loop: bool 
 def vram_need_gib(build: str, ctx: int | None = None, vision: bool = False, mtp: bool = False, loop: bool = False, kv: str | None = None) -> float:
     """The video memory to keep the whole build on the card."""
     return weights_gib(build, vision, mtp, loop) + kv_gib(ctx, kv=kv) + WORK_GIB
+
+
+# ---- parallel requests (the .strata builds on strata-q4-lite --parallel N): what one more slot costs, ESTIMATES until Q4-CORE sends the measured slots at 32K per tier ----
+#: A slot keeps its own recurrent state (the 30 GDN layers: GDN_STATE_BYTES, about 60 MiB, to be confirmed) and its own K/V (kv_bytes_per_token, elastic pages that grow with that slot's context).
+PARALLEL_SLOT_GDN_BYTES = GDN_STATE_BYTES
+_MODE_RANK = {"resident": 0, "unified": 0, "hybrid": 1, "drive": 2}
+
+
+def parallel_slot_gib(ctx: int | None = None, kv: str | None = None) -> float:
+    """The memory one extra request slot takes at `ctx` tokens (GiB)."""
+    return kv_gib(ctx, 1, kv)
+
+
+def parallel_fits(build: str, vram_gib: float | None, ram_gib: float, ctx: int | None = None, n: int = 1, *, kv: str | None = None, unified: bool = False, backend: str | None = None, **kw) -> bool:
+    """Do `n` slots keep the build where one slot keeps it?  The extra slots' memory comes out of the card (the elastic engine takes it from the coldest experts): true while the plan does not fall to a slower
+    place than with one slot (resident < hybrid < drive).  Warn-only: nothing is refused for a no (the engine runs fewer slots, `batch_slots=K` in its INFO line, and says so)."""
+    n = max(1, int(n))
+    base = mode_of(build, vram_gib, ram_gib, unified=unified, ctx=ctx, kv=kv, backend=backend, **kw)
+    if n == 1:
+        return True
+    extra = (n - 1) * parallel_slot_gib(ctx, kv)
+    less = max(0.0, float(vram_gib or ram_gib or 0.0) - extra)
+    more = mode_of(build, less, ram_gib, unified=unified, ctx=ctx, kv=kv, backend=backend, **kw)
+    return _MODE_RANK.get(more, 2) <= _MODE_RANK.get(base, 2)
+
+
+def max_parallel(build: str, vram_gib: float | None, ram_gib: float, ctx: int | None = None, *, choices=(1, 2, 4, 8), kv: str | None = None, unified: bool = False, backend: str | None = None, **kw) -> int:
+    """The largest of `choices` that parallel_fits (at least 1)."""
+    best = 1
+    for n in sorted(int(c) for c in choices):
+        if parallel_fits(build, vram_gib, ram_gib, ctx, n, kv=kv, unified=unified, backend=backend, **kw):
+            best = max(best, n)
+    return best
 
 
 def ple_gib(ple: str) -> float:
@@ -263,6 +307,13 @@ def gguf_trunk_bytes(build: str | None = None) -> int:
     return int(q["shard1"][1]) if q["shard1"][1] else GGUF_TRUNK_BYTES
 
 
+def gguf_ple_bytes(build: str | None = None) -> int:
+    """Shard 2 of a quant (the PLE table, which the engine holds in RAM): IQ4_NL 11.5 GB, Q5_1 15.4 GB (UD-Q5_K_XL) or Q8_0 21.8 GB (UD-Q6_K_XL, UD-Q8_K_XL); GGUF_PLE_BYTES is the IQ4_NL one."""
+    from strata_control import qwen4_family
+    kind = qwen4_family.gguf_ple_kind(build)
+    return int(qwen4_family.GGUF_PLE_SHARDS[kind][1] or GGUF_PLE_BYTES_BY_KIND[kind])        # an unpinned size (a test fixture) takes the real one
+
+
 def gguf_vram_min_gib(build: str | None = None) -> float:
     """The card that holds the trunk of a quant (a hint: below it the rest streams from RAM)."""
     return float(gguf_quant(build)["vram_min_gib"])
@@ -272,7 +323,7 @@ def gguf_plan(vram_gib: float | None, ram_gib: float | None, *, unified: bool = 
     """(video memory need GiB, RAM need GiB, mode) of the UD-Q4_K_XL build: the trunk (+ drafter, Loop file) + the K/V memory of `ctx` + the working memory on the card; the PLE table (shard 2) and what does
     not fit the card in RAM (or in the one pool).  setup.qwen4_gguf_advise and kv_fits use this one rule."""
     need = (gguf_trunk_bytes(build) + (GGUF_MTP_BYTES if mtp else 0) + (LOOP_BYTES if loop else 0)) / GIB + kv_gib(ctx, kv=kv) + WORK_GIB
-    ple = GGUF_PLE_BYTES / GIB
+    ple = gguf_ple_bytes(build) / GIB
     if unified:
         pool = float(vram_gib or ram_gib or 0.0)
         return need, need + ple + UMA_RESERVE_GIB, "unified" if need + ple <= pool - UMA_RESERVE_GIB else "drive"
@@ -362,7 +413,8 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx
         spill = max(0.0, need - float(vram_gib or 0.0)) if vram_gib else need
         ram_need = ple_gib(p) + spill + OS_RESERVE_GIB
     if mode == "drive":
-        warnings.append(f"{b} with the {p} PLE table needs about {ram_need:.0f} GiB of memory in all (video memory and RAM together); this PC has less, so the least-used parts of the model are read from the drive. It runs, replies are slower, never wrong.")
+        have = float(ram_gib or 0.0) if (unified or metal) else float(vram_gib or 0.0) + float(ram_gib or 0.0)
+        warnings.append(f"{b} needs about {ram_need:.0f} GB; this PC has {have:.0f} GB.")
     elif strata_below_floor(b, vram_gib, unified, backend):
         warnings.append(f"A card of {vram_gib:.0f} GB holds only a small part of {b}: the rest of the model is read from RAM, which is slower.")
     elif not unified and vram_gib and vram_gib < COMPACT_COMFORT_GIB and b == "Compact":
@@ -500,6 +552,25 @@ def mtp_auto_off_card(card_name) -> str | None:
         if str(word).lower() in low:
             return str(why)
     return None
+
+
+def strata_install_names(build: str, *, backend: str | None = None, vram_gib: float | None = None, ram_gib: float = 0.0, unified: bool = False, ctx: int | None = None, ple: str | None = None,
+                         vision: bool = True, mtp_mode: str = "auto", loop: bool = False, card_name: str | None = None) -> list[str]:
+    """The files setup.install_qwen4 fetches for a .strata build on this PC, in download order: the build, the PLE table the rule picks (Q8 where the RAM holds it, the person's own --ple over the rule), then the Vision shard,
+    the MTP sidecar and the Loop file only where the engine takes them and the choice wants them.  The ONE list the plan, the catalog label and the download figure read; tools/test_qwen4_download_label.py runs
+    the real install over every tier to prove it is what setup fetches."""
+    from strata_control import qwen4_family as F
+    mtp = str(mtp_mode or "auto").lower() != "off"
+    if str(mtp_mode or "auto").lower() == "auto" and not mtp_auto_on(None if unified else vram_gib, unified, build, card_name):       # MTP Auto: off on a small card (setup does the same)
+        mtp = False
+    if build in F.BUILDS and (vision or mtp) and not (F.vision_ready(build, backend) and F.mtp_ready(build, backend)):
+        if not F.vision_ready(build, backend):
+            vision = False
+        if not F.mtp_ready(build, backend):
+            mtp = False
+    loop = bool(loop) and F.loop_ready(build, backend)
+    chosen = (str(ple).upper() if ple else None) or advise(None if unified else vram_gib, float(ram_gib or 0.0), unified=unified, ctx=ctx, build=build, ple=None, vision=vision, mtp=mtp, loop=loop, backend=backend)["ple"]
+    return F.files_of(build, vision=True, mtp=mtp, ple=chosen, loop=loop)          # the Vision file always comes with the model (owner, 0.2.28): the box decides use, not the download
 
 
 def mtp_auto_on(vram_gib: float | None, unified: bool = False, build: str | None = None, card_name: str | None = None) -> bool:

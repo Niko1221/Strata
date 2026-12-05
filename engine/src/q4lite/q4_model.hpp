@@ -14,7 +14,9 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace strata::q4lite {
@@ -67,8 +69,15 @@ struct Layer {
 };
 
 // out[t][r] = W_row(r) . x_t for an S_K matrix.  N == 1 reads the packed copy of an S8_K matrix when the model built one (Ling's gemv_s8p1: aligned wide loads, bit-identical to gemv_sk).
+std::unordered_set<const uint8_t*>& s8f_skip();   // q4_model.cu
+// STRATA_Q4_D_S8F (default on, 0 = off): the decode GEMVs read the file form of the S8_K matrices (no packed copy needed; q4_gemv.cu gemv_s8f)
+inline bool d_s8f_on() { static const bool on = [] { const char* e = std::getenv("STRATA_Q4_D_S8F"); return !(e && e[0] == '0'); }(); return on; }   // default ON (STRATA_Q4_D_S8F=0 off): only matrices without a packed copy use it
+// STRATA_Q4_D_WIN=1: windows of 5..16 tokens (a speculative verify of K up to 15 drafts) run on the same GEMV as 1..4 (the per-token arithmetic is identical for every N) instead of Ling's generic gemv_sk
+inline bool g_win_gemv = false;   // set by the engine while it builds / runs a verify window (STRATA_Q4_D_WIN=0 keeps Ling's generic GEMV for windows of 5..16)
+inline int d_gemv_nmax() { static const int on = [] { const char* e = std::getenv("STRATA_Q4_D_WIN"); return e && e[0] == '0' ? 0 : (e && e[0] == '1' ? 2 : 1); }(); return (on == 2 || (on == 1 && g_win_gemv)) ? 16 : 4; }
 inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
-    if (N <= 4 && m.qp && m.ep) gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s);
+    if (N <= d_gemv_nmax() && m.qp && m.ep) gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s);
+    else if (d_s8f_on() && N <= d_gemv_nmax() && m.code == 8 && m.p && (m.cols & 255) == 0 && !(N <= 4 && s8f_skip().count(m.p))) gpu::gemv_s8f(m.p, m.rows, m.cols, x, N, out, out_stride, s);
     else if (N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, s)) return;   // prefill batches: tensor cores (q4_prefill.hpp)
     else ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, x, false, N, out, out_stride, false, s);
 }
@@ -96,6 +105,14 @@ struct ExpertStager {
     virtual bool stage(int il, int n_pairs, const int* d_ridx, cudaStream_t s, std::string& err) = 0;
 };
 
+// Runtime expert usage tracking (the elastic tier, q4_elastic.hpp): the engine counts the experts every MoE layer routed into d_usage (device, [layer * n_exp + expert], one atomic add per pick, inside
+// the captured graphs too) and calls tick() at the start of every forward().  Once in a while tick() synchronises the stream, reads and clears the counts and swaps a hot expert of the RAM tier with a
+// cold one of the card between two forward() calls.  Placement only: the arithmetic never depends on where a slab is.
+struct ExpertTracker {
+    virtual ~ExpertTracker() = default;
+    virtual bool tick(int n_tokens, cudaStream_t s, std::string& err) = 0;
+};
+
 class GpuModel {
 public:
     GpuModel() = default;
@@ -108,6 +125,8 @@ public:
     bool load_experts(const Q4File& f, const ExpertPlan& plan, std::string& err);
     uint64_t expert_vram_bytes = 0, expert_host_bytes = 0;
     int experts_vram = 0, experts_host = 0;
+    ExpertTracker* tracker = nullptr;      // set by the elastic tier when the usage tracking is on
+    float* d_usage = nullptr;              // the routed-expert counts since the last tick
     ExpertStager* stager = nullptr;        // set by the elastic tier when some experts live on the drive
     std::vector<uint8_t> expert_in_vram;   // [il * n_exp + eid]
     // packed copies (int8 codes + fp32 group scales) of every S8_K trunk matrix for the single-token GEMV (gemv_dense); skipped (returns true, nothing built)
