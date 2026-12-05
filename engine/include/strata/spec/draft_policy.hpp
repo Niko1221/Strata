@@ -346,6 +346,15 @@ private:
     double rounds_ = 0;                                    // rounds observed so far
     bool robust_ = false;
     int long_match_ = 0;                                   // --lookup-long-match (0 = off)
+    // dec2 (a 32 / 64-row build): the wide-window back-off.  A lookup window past 16 rows that commits no more than a 16-row
+    // window could (accepted + 1 <= 16) is a miss; two misses in a row keep the lookup at 16 rows for wide_cool_ rounds
+    // (32, doubling on each repeat up to 512; a wide window that pays resets both).  Counted in tokens, not time, so a run
+    // repeats.  It never fires in an 8 / 16-row build (no size past 16); STRATA_WIDE_BACKOFF=0 turns it off.
+    void note_wide(int t, int accepted);
+    int wide_cap() const;
+    int wide_miss_ = 0;
+    double wide_until_ = 0;
+    double wide_cool_ = 32;
     double long_q_ = kLongMatchMinRate;                  // lookup acceptance rate a long match needs
     bool fixed_ = false;                                   // set_fixed_costs: no round time changes a cost
     bool learning_ = false;                                // set_learning: round times also go to learner_

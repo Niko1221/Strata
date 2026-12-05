@@ -952,6 +952,32 @@ int main() {
         std::error_code ec;
         fs::remove_all(dir, ec);
     }
+    if (DraftPolicy::kMaxT >= 32) {   // dec2: the wide-window back-off (a 32 / 64-row build)
+        DraftPolicy p(32);
+        strata::spec::SizeMask m = strata::spec::SizeMask::none();
+        m.set(2); m.set(4); m.set(16); m.set(32);
+        p.set_sizes(m);
+        double flat[32];
+        for (double& v : flat) v = 10.0;
+        p.set_fixed_costs(flat, 32, 0);
+        for (int i = 0; i < 40; ++i) p.observe(true, 32, 31, 30, 10.0);   // long matches, all accepted at 32 rows
+        for (int i = 0; i < 10; ++i) p.observe(false, 2, 1, 0, 10.0);
+        check(p.choose(2, 31, 30).t == 32, "back-off: a paying wide window keeps 32 rows");
+        p.observe(true, 32, 3, 30, 10.0);
+        check(p.choose(2, 31, 30).t == 32, "back-off: one miss does not cap");
+        p.observe(true, 32, 5, 30, 10.0);
+        check(p.choose(2, 31, 30).t <= 16, "back-off: two misses in a row cap the lookup at 16 rows");
+        for (int i = 0; i < 31; ++i) p.observe(false, 2, 1, 0, 10.0);
+        check(p.choose(2, 31, 30).t <= 16, "back-off: held for 32 rounds");
+        p.observe(false, 2, 1, 0, 10.0);
+        check(p.choose(2, 31, 30).t == 32, "back-off: released after 32 rounds");
+        p.observe(true, 32, 2, 30, 10.0);
+        p.observe(true, 32, 2, 30, 10.0);
+        for (int i = 0; i < 40; ++i) p.observe(false, 2, 1, 0, 10.0);
+        check(p.choose(2, 31, 30).t <= 16, "back-off: a repeat doubles the hold (64 rounds)");
+        for (int i = 0; i < 30; ++i) p.observe(false, 2, 1, 0, 10.0);
+        check(p.choose(2, 31, 30).t == 32, "back-off: released after the doubled hold");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

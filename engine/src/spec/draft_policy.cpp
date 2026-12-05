@@ -582,10 +582,37 @@ double DraftPolicy::mtp_tokens(int t) const {
     return 1.0 + 0.7 * (t - 1);       // before any MTP window of this size: a typical acceptance
 }
 
+namespace {
+bool wide_backoff_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_WIDE_BACKOFF"); return !(e != nullptr && e[0] == '0'); }();
+    return on;
+}
+}  // namespace
+
+int DraftPolicy::wide_cap() const {
+    return max_t_ > 16 && rounds_ < wide_until_ ? 16 : max_t_;
+}
+
+void DraftPolicy::note_wide(int t, int accepted) {
+    if (t <= 16 || !wide_backoff_on()) return;
+    if (accepted + 1 <= 16) {
+        if (++wide_miss_ >= 2) {
+            wide_until_ = rounds_ + wide_cool_;
+            wide_cool_ = std::min(wide_cool_ * 2.0, 512.0);
+            wide_miss_ = 0;
+        }
+    } else {
+        wide_miss_ = 0;
+        wide_cool_ = 32;
+    }
+}
+
 DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int pad_cap) const {
     Pick p;
     p.t = std::clamp(t_mtp, 1, max_t_);
     if (lookup_k <= 0) return p;
+    // the wide-window back-off (note_wide): while it holds, the lookup's proposal is read as at most 15 tokens
+    lookup_k = std::min(lookup_k, wide_cap() - 1);
     // --lookup-long-match: a long, reliable match takes the widest window its proposal fills (set_long_match)
     if (long_match_ > 0 && match >= long_match_ && lookup_rate(match) >= long_q_) {
         const int t = fit(std::min(lookup_k, max_t_ - 1) + 1);
@@ -695,6 +722,7 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
     }
     rounds_ += 1.0;
     if (lookup) {
+        note_wide(t, accepted);
         const int b = bucket(match);
         ok_[b] = kDecay * ok_[b] + accepted;
         bad_[b] = kDecay * bad_[b] + (accepted < t - 1 ? 1.0 : 0.0);
@@ -931,6 +959,7 @@ void DraftPolicy::observe_committed(bool lookup, int t, int accepted, int match)
     if (lookup) {
         tried_[bk_][t] += 1.0;
         last_[bk_][t] = rounds_;   // tried now: not stale within this generation
+        note_wide(t, accepted);
         const int b = bucket(match);
         ok_[b] = kDecay * ok_[b] + accepted;
         bad_[b] = kDecay * bad_[b] + (accepted < t - 1 ? 1.0 : 0.0);

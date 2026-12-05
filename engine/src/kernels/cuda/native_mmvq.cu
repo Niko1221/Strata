@@ -2536,6 +2536,11 @@ void validate_shape(int n_in, int ncols, int block_elems = Q8K) {
     }
     if (ncols < 1 || ncols > MAX_NCOLS) throw std::invalid_argument("native MMVQ requires 1 <= ncols <= MAX_NCOLS");
 }
+// the quantizers work per 32-element block: any column count is exact; a 32 / 64-row build's window quantizes in one call
+// (8 / 16-row builds: the MAX_NCOLS bound, as before)
+void validate_shape_quant(int n_in, int ncols) {
+    validate_shape(n_in, ncols < MAX_NCOLS ? ncols : (ncols <= STRATA_VERIFY_MAX_T ? MAX_NCOLS : ncols));
+}
 void validate_pointer(const void* p) {
     if (!p || reinterpret_cast<std::uintptr_t>(p) % 4 != 0) {
         throw std::invalid_argument("native MMVQ requires non-null 4-byte aligned device pointers");
@@ -3336,7 +3341,7 @@ std::size_t native_q8_1_bytes(int n_in, int ncols) {
 }
 
 void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, void* stream) {
-    validate_shape(n_in, ncols);
+    validate_shape_quant(n_in, ncols);
     validate_pointer(x);
     validate_pointer(x_q8_1);
     validate_stream(stream);
@@ -3351,7 +3356,7 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
 
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream) {
-    validate_shape(n_in, ncols);
+    validate_shape_quant(n_in, ncols);
     validate_pointer(gate);
     validate_pointer(up);
     validate_pointer(x_q8_1);
