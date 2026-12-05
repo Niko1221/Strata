@@ -28,10 +28,47 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace strata::spec {
+
+namespace detail {
+/// Value-semantics heap container keeping wide-window (kMaxT=64) lookup tables off thread stacks
+/// (Windows MSVC defaults to a 1 MiB stack, where inline 64-row tables overflowed engine_main and tests).
+template <typename T>
+struct HeapBox {
+    std::unique_ptr<T> p;
+    HeapBox() : p(std::make_unique<T>()) {}
+    HeapBox(const HeapBox& o) : p(o.p ? std::make_unique<T>(*o.p) : std::make_unique<T>()) {}
+    HeapBox(HeapBox&&) noexcept = default;
+    HeapBox& operator=(const HeapBox& o) {
+        if (this != &o) {
+            if (!o.p) clear();
+            else if (!p) p = std::make_unique<T>(*o.p);
+            else *p = *o.p;
+        }
+        return *this;
+    }
+    HeapBox& operator=(HeapBox&&) noexcept = default;
+    void clear() {
+        if (!p) p = std::make_unique<T>();
+        else *p = T{};
+    }
+    T& operator*() { return *p; }
+    const T& operator*() const { return *p; }
+    T* operator->() { return p.get(); }
+    const T* operator->() const { return p.get(); }
+    operator const T&() const { return *p; }
+    auto& operator[](size_t i) { return (*p)[i]; }
+    const auto& operator[](size_t i) const { return (*p)[i]; }
+    auto begin() { return p->begin(); }
+    auto end() { return p->end(); }
+    auto begin() const { return p->begin(); }
+    auto end() const { return p->end(); }
+};
+}  // namespace detail
 
 /// The round times of a learning stretch, by context bucket and window size, for a fixed cost table.  Keeps up to kKeep
 /// samples per (bucket, size) in arrival order.
@@ -99,8 +136,8 @@ public:
 private:
     /// The samples of every size of `bucket` that the table uses: the fresh ones, or fresh + late.
     std::array<std::vector<float>, kMaxT + 1> sets(int bucket, bool pooled) const;
-    std::array<std::array<std::vector<float>, kMaxT + 1>, kCtxBuckets> s_{};       // fresh
-    std::array<std::array<std::vector<float>, kMaxT + 1>, kCtxBuckets> late_s_{};  // late
+    detail::HeapBox<std::array<std::array<std::vector<float>, kMaxT + 1>, kCtxBuckets>> s_{};       // fresh
+    detail::HeapBox<std::array<std::array<std::vector<float>, kMaxT + 1>, kCtxBuckets>> late_s_{};  // late
     int64_t rounds_ = 0;
     int64_t late_ = 0;
 };
@@ -134,7 +171,7 @@ struct CostFile {
     bool fresh = false;   ///< a file with no table yet: the real rounds of the sizes are being collected while live costs decide (DraftPolicy::start_passive); no "bucket" lines
     bool state_effect = false;   ///< the learning stretch showed a load-time effect: only fresh real rounds are counted
     std::array<uint64_t, CostLearner::kCtxBuckets> real{};   ///< bit t-1: the cost of size t is a median of real rounds, no longer the learned one
-    std::array<std::array<CalAcc, CostLearner::kMaxT + 1>, CostLearner::kCtxBuckets> cal{};   ///< real rounds collected so far for the sizes not yet replaced
+    detail::HeapBox<std::array<std::array<CalAcc, CostLearner::kMaxT + 1>, CostLearner::kCtxBuckets>> cal{};   ///< real rounds collected so far for the sizes not yet replaced
     std::array<std::array<double, CostLearner::kMaxT + 1>, CostLearner::kCtxBuckets> real_cost{};   ///< the cost of a size marked real (the table lines keep the learned costs)
 };
 /// false (with `why` for the log) when the file is missing, unreadable, malformed or truncated, or was learned under another key: the caller
@@ -316,7 +353,7 @@ private:
     double margin_;
     uint64_t sizes_ = ~0ull;
     uint64_t sizes_hi_ = ~0ull;                               // allowed window sizes (bit t)
-    std::array<std::array<double, kMaxT + 1>, kCtxBuckets> cost_{}, cost_n_{};   // round ms by context bucket and window size
+    detail::HeapBox<std::array<std::array<double, kMaxT + 1>, kCtxBuckets>> cost_{}, cost_n_{};   // round ms by context bucket and window size
     int bk_ = 0;                                           // the current context bucket
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
@@ -329,14 +366,14 @@ private:
     bool calib_on_ = false, calib_dirty_ = false, calib_fresh_only_ = false;
     std::array<int, kCtxBuckets> fixed_n_{};               // the length of each bucket's fixed table
     std::array<uint64_t, kCtxBuckets> real_{};
-    std::array<std::array<CalAcc, kMaxT + 1>, kCtxBuckets> cal_{};
-    std::array<std::array<double, kMaxT + 1>, kCtxBuckets> learned_{}, real_cost_{};   // the table as fixed (learned); the cost of each real size
+    detail::HeapBox<std::array<std::array<CalAcc, kMaxT + 1>, kCtxBuckets>> cal_{};
+    detail::HeapBox<std::array<std::array<double, kMaxT + 1>, kCtxBuckets>> learned_{}, real_cost_{};   // the table as fixed (learned); the cost of each real size
     int reqs_ = 0;                                         // requests that ran while the table was held back (the file keeps it)
     bool passive_ = false;                                 // start_passive: no learned table until the take-over (learned_ is zero before it)
     void take_over_passive();   // the learned cost of every size not real: the live cost now (a real one keeps its own); then use_table()
     bool held_table_ = false;                              // a table is loaded but not used yet: live costs decide (see table_held())
     bool live_saved_ = false;
-    std::array<std::array<double, kMaxT + 1>, kCtxBuckets> live_cost_{}, live_n_{};   // the live costs as they were when the table was set
+    detail::HeapBox<std::array<std::array<double, kMaxT + 1>, kCtxBuckets>> live_cost_{}, live_n_{};   // the live costs as they were when the table was set
     void calib_add(int bucket, int t, double ms, double age);
     void apply_table();
     void hold_table();       // back to the live costs (fixed_ off) for the buckets that have a table
@@ -350,10 +387,10 @@ private:
     double clamp_sample(int t, double ms) const;
     static constexpr int kPBuckets = 8;
     std::array<double, kPBuckets> pa_ok_{}, pa_n_{};       // MTP drafts reached / accepted by probability bucket (decayed)
-    std::array<std::array<double, kMaxT + 1>, kCtxBuckets> last_{};   // the round at which each size was last measured
+    detail::HeapBox<std::array<std::array<double, kMaxT + 1>, kCtxBuckets>> last_{};   // the round at which each size was last measured
     // Gated proposals (observe_committed / defer_cost / apply_costs); all zero or empty on any other path.
-    std::array<std::array<double, kMaxT + 1>, kCtxBuckets> tried_{};      // lookup windows of that size run with no time yet
-    std::array<std::array<double, kMaxT + 1>, kCtxBuckets> delayed_n_{};  // of cost_n_: times applied by apply_costs (not new probes)
+    detail::HeapBox<std::array<std::array<double, kMaxT + 1>, kCtxBuckets>> tried_{};      // lookup windows of that size run with no time yet
+    detail::HeapBox<std::array<std::array<double, kMaxT + 1>, kCtxBuckets>> delayed_n_{};  // of cost_n_: times applied by apply_costs (not new probes)
     struct HeldCost { int64_t end; int bucket; int t; double ms; double age; };
     std::vector<HeldCost> held_;                                          // defer_cost, oldest first
 };

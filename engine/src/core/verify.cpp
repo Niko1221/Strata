@@ -3772,17 +3772,17 @@ std::string Verifier::profile_by_t_report() {
                                           "router"};
     std::string out;
     char b[96];
-    for (int T = 1; T <= 16; ++T) {
-        if (prof_t_win_[T] == 0) continue;
+    for (int T = 1; T <= strata::kernels::kVerifyLongT; ++T) {
+        if (prof_t_win_[T] == 0 || (size_t) T >= prof_t_sum_.size()) continue;
         double total = 0;
         std::snprintf(b, sizeof b, "T%d (n=%lld):", T, (long long) prof_t_win_[T]);
         out += b;
         for (int k = 0; k < 2; ++k) {
             out += k == 0 ? " GDN[" : " | QSA[";
             for (int i = 0; i < kProfPer; ++i) {
-                if (prof_t_sum_[T][k][i] <= 0) continue;
-                total += prof_t_sum_[T][k][i];
-                std::snprintf(b, sizeof b, " %s %.3f", names[i], prof_t_sum_[T][k][i] / 1e6 / (double) prof_t_win_[T]);
+                if (prof_t_sum_[(size_t) T][k][i] <= 0) continue;
+                total += prof_t_sum_[(size_t) T][k][i];
+                std::snprintf(b, sizeof b, " %s %.3f", names[i], prof_t_sum_[(size_t) T][k][i] / 1e6 / (double) prof_t_win_[T]);
                 out += b;
             }
             out += " ]";
@@ -3790,7 +3790,7 @@ std::string Verifier::profile_by_t_report() {
         std::snprintf(b, sizeof b, " | total %.2f ms\n", total / 1e6 / (double) prof_t_win_[T]);
         out += b;
     }
-    std::memset(prof_t_sum_, 0, sizeof prof_t_sum_);
+    prof_t_sum_.clear();
     std::memset(prof_t_win_, 0, sizeof prof_t_win_);
     return out;
 }
@@ -4281,9 +4281,10 @@ void Verifier::accumulate_profile(const unsigned long long* stamps) {
     double before[2][kProfPer];
     std::memcpy(before, prof_sum_, sizeof before);
     accumulate_profile_inner(stamps);
-    if (last_t_ >= 1 && last_t_ <= 16) {
+    if (last_t_ >= 1 && last_t_ <= strata::kernels::kVerifyLongT) {
+        if (prof_t_sum_.empty()) prof_t_sum_.assign((size_t) strata::kernels::kVerifyLongT + 1, {});
         for (int k = 0; k < 2; ++k)
-            for (int i = 0; i < kProfPer; ++i) prof_t_sum_[last_t_][k][i] += prof_sum_[k][i] - before[k][i];
+            for (int i = 0; i < kProfPer; ++i) prof_t_sum_[(size_t) last_t_][k][i] += prof_sum_[k][i] - before[k][i];
         ++prof_t_win_[last_t_];
     }
 }
