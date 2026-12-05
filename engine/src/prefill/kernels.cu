@@ -271,6 +271,114 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
         if (xn16_lo) xn16_lo[xo + d] = bf_lo(x, h);
     }
 }
+#if !defined(__HIPCC__)
+// Opt-in single-pass 4-stream gr_write_norm_rs (STRATA_PF_GRW4C=1) with optional fused next-half hc_inject
+// (STRATA_PF_HC_FUSE_INJ=1). Processes all 4 HC streams in one block per token so bo[t] is read once instead of 4x;
+// rolled c=0..3 (#pragma unroll 1) keeps local stack spills at 0 B; separate sh_inj[32] avoids aliasing block_sum's
+// sh[32]. Aliasing inj == inj_out is race-free: each block loads its own token's inj[t, 0..3] into registers before
+// any thread writes inj_out[t, 0..3] after the final __syncthreads().
+template <bool FUSE_INJ>
+__global__ void __launch_bounds__(256) gr_write_norm_rs_4c_kernel(
+    float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ inj, int64_t inj_ld,
+    const float* __restrict__ w, float eps, float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
+    uint16_t* __restrict__ xn16_lo, int64_t ldx, int f16img,
+    const uint16_t* __restrict__ wi_next, float* __restrict__ inj_out) {
+    __shared__ float sh[32];
+    __shared__ float sh_inj[32];
+    __shared__ __align__(16) float xs[N];
+    const int tid = threadIdx.x;
+    const int64_t t = blockIdx.x;
+    const float sc0 = 2.0f * sigm(inj[t * inj_ld + 0] / (float) HC);
+    const float sc1 = 2.0f * sigm(inj[t * inj_ld + 1] / (float) HC);
+    const float sc2 = 2.0f * sigm(inj[t * inj_ld + 2] / (float) HC);
+    const float sc3 = 2.0f * sigm(inj[t * inj_ld + 3] / (float) HC);
+    const float4* bo4 = reinterpret_cast<const float4*>(bo + t * N);
+    const float4 bv0 = bo4[tid];
+    const float4 bv1 = bo4[tid + 256];
+    float ia0 = 0.0f, ia1 = 0.0f, ia2 = 0.0f, ia3 = 0.0f;
+#pragma unroll 1
+    for (int c = 0; c < 4; ++c) {
+        const float sc = (c == 0) ? sc0 : (c == 1) ? sc1 : (c == 2) ? sc2 : sc3;
+        const int64_t row = t * HC + c;
+        float4* r4 = reinterpret_cast<float4*>(R + row * N);
+        const float4 rv0 = r4[tid];
+        const float4 rv1 = r4[tid + 256];
+        const float4 xv0 = make_float4(fmaf(bv0.x, sc, rv0.x), fmaf(bv0.y, sc, rv0.y),
+                                       fmaf(bv0.z, sc, rv0.z), fmaf(bv0.w, sc, rv0.w));
+        const float4 xv1 = make_float4(fmaf(bv1.x, sc, rv1.x), fmaf(bv1.y, sc, rv1.y),
+                                       fmaf(bv1.z, sc, rv1.z), fmaf(bv1.w, sc, rv1.w));
+        r4[tid] = xv0;
+        r4[tid + 256] = xv1;
+        reinterpret_cast<float4*>(xs)[tid] = xv0;
+        reinterpret_cast<float4*>(xs)[tid + 256] = xv1;
+        __syncthreads();
+        float ss = 0.0f;
+#pragma unroll
+        for (int d = tid; d < N; d += 256) ss += xs[d] * xs[d];
+        const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
+        if (tid == 0) rs_out[row] = rs;
+        const float4* w4 = reinterpret_cast<const float4*>(w + (int64_t) c * N);
+        const int64_t xo = t * ldx + (int64_t) c * N;
+        uint2* x4 = reinterpret_cast<uint2*>(xn16 + xo);
+        uint2* xlo4 = xn16_lo ? reinterpret_cast<uint2*>(xn16_lo + xo) : nullptr;
+        auto emit = [&](int d4, const float4& xv) {
+            const float4 wv = w4[d4];
+            const float y0 = xv.x * rs * wv.x, y1 = xv.y * rs * wv.y;
+            const float y2 = xv.z * rs * wv.z, y3 = xv.w * rs * wv.w;
+            const uint16_t h0 = act16(y0), h1 = act16(y1), h2 = act16(y2), h3 = act16(y3);
+            if constexpr (FUSE_INJ) {
+                x4[d4] = make_uint2((uint32_t) h0 | ((uint32_t) h1 << 16), (uint32_t) h2 | ((uint32_t) h3 << 16));
+                const float x0 = __uint_as_float((uint32_t) h0 << 16);
+                const float x1 = __uint_as_float((uint32_t) h1 << 16);
+                const float x2 = __uint_as_float((uint32_t) h2 << 16);
+                const float x3 = __uint_as_float((uint32_t) h3 << 16);
+                const size_t col = (size_t) c * N + (size_t) d4 * 4;
+                auto acc_h = [&](int h, float& acc) {
+                    const uint2 ww = *reinterpret_cast<const uint2*>(wi_next + (size_t) h * D + col);
+                    acc = fmaf(x0, __uint_as_float((ww.x & 0xffffu) << 16), acc);
+                    acc = fmaf(x1, __uint_as_float(ww.x & 0xffff0000u), acc);
+                    acc = fmaf(x2, __uint_as_float((ww.y & 0xffffu) << 16), acc);
+                    acc = fmaf(x3, __uint_as_float(ww.y & 0xffff0000u), acc);
+                };
+                acc_h(0, ia0); acc_h(1, ia1); acc_h(2, ia2); acc_h(3, ia3);
+            } else {
+                const uint16_t o0 = f16img ? bf_to_hf_conv(h0) : h0;
+                const uint16_t o1 = f16img ? bf_to_hf_conv(h1) : h1;
+                const uint16_t o2 = f16img ? bf_to_hf_conv(h2) : h2;
+                const uint16_t o3 = f16img ? bf_to_hf_conv(h3) : h3;
+                x4[d4] = make_uint2((uint32_t) o0 | ((uint32_t) o1 << 16), (uint32_t) o2 | ((uint32_t) o3 << 16));
+                if (xlo4) {
+                    const uint16_t l0 = bf_lo(y0, h0), l1 = bf_lo(y1, h1), l2 = bf_lo(y2, h2), l3 = bf_lo(y3, h3);
+                    xlo4[d4] = make_uint2((uint32_t) l0 | ((uint32_t) l1 << 16), (uint32_t) l2 | ((uint32_t) l3 << 16));
+                }
+            }
+        };
+        emit(tid, xv0);
+        emit(tid + 256, xv1);
+    }
+    if constexpr (FUSE_INJ) {
+        ia0 = warp_sum(ia0);
+        ia1 = warp_sum(ia1);
+        ia2 = warp_sum(ia2);
+        ia3 = warp_sum(ia3);
+        const int lane = tid & 31, warp = tid >> 5;
+        if (lane == 0) {
+            sh_inj[0 * 8 + warp] = ia0;
+            sh_inj[1 * 8 + warp] = ia1;
+            sh_inj[2 * 8 + warp] = ia2;
+            sh_inj[3 * 8 + warp] = ia3;
+        }
+        __syncthreads();
+        if (tid < 4) {
+            float s = 0.0f;
+#pragma unroll
+            for (int w_i = 0; w_i < 8; ++w_i) s += sh_inj[tid * 8 + w_i];
+            inj_out[t * HC + tid] = s;
+        }
+    }
+}
+#endif
+
 // S23 (opt-in STRATA_CVEC_FUSE=1): a steered layer's FFN write, its control vector and the next half's norm in one
 // pass over R (was gr_write + cvec_apply + gr_norm_rs: three).  The write is gr_write_kernel's, the vector
 // cvec_kernel's (the same per-thread dot order over d = tid + 256 k, the same two-level xor reduction), the norm
@@ -3025,6 +3133,37 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
                                                                                       rs, xn16, xn16_lo,
                                                                                       ldx > 0 ? ldx : D, f16img ? 1 : 0);
     check("gr_write_norm_rs");
+}
+bool gr_write_norm_rs_4c(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
+                         float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img,
+                         const uint16_t* wi_next, float* inj_out) {
+#if !defined(__HIPCC__)
+    static const bool use_4c = [] { const char* e = std::getenv("STRATA_PF_GRW4C"); return e != nullptr && e[0] == '1'; }();
+    if constexpr (N == 2048 && HC == 4) {
+        const int64_t ldx_eff = ldx > 0 ? ldx : D;
+        const bool aligned4 = ((((uintptr_t) R | (uintptr_t) bo | (uintptr_t) w_norm_next) & 15u) == 0) &&
+                              ((((uintptr_t) xn16) & 7u) == 0) && ((ldx_eff & 3) == 0) &&
+                              (xn16_lo == nullptr || (((uintptr_t) xn16_lo) & 7u) == 0);
+        if (use_4c && aligned4 && T > 0) {
+            if (wi_next != nullptr && inj_out != nullptr && !f16img && xn16_lo == nullptr && ((((uintptr_t) wi_next) & 7u) == 0)) {
+                gr_write_norm_rs_4c_kernel<true><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+                    R, bo, inj, inj_ld, w_norm_next, eps, rs, xn16, nullptr, ldx_eff, 0, wi_next, inj_out);
+                check("gr_write_norm_rs_4c");
+                return true;
+            }
+            if (wi_next == nullptr && inj_out == nullptr) {
+                gr_write_norm_rs_4c_kernel<false><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+                    R, bo, inj, inj_ld, w_norm_next, eps, rs, xn16, xn16_lo, ldx_eff, f16img ? 1 : 0, nullptr, nullptr);
+                check("gr_write_norm_rs_4c");
+                return true;
+            }
+        }
+    }
+#else
+    (void) R; (void) bo; (void) inj; (void) inj_ld; (void) w_norm_next; (void) eps; (void) rs; (void) xn16;
+    (void) T; (void) stream; (void) xn16_lo; (void) ldx; (void) f16img; (void) wi_next; (void) inj_out;
+#endif
+    return false;
 }
 void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* v_l,
                            const float* s_l, const int* on, int mode, const float* w_norm_next, float eps, float* rs,
