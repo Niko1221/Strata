@@ -6094,15 +6094,16 @@ class Service:
         if self.prompts is not None:
             self.prompts.forget(ids)
 
-    def _q4s_resume_ids(self, ids, kwargs, note=True):
+    def _q4s_resume_ids(self, ids, kwargs, note=True, tools=None):
         """Qwen4 on strata-q4-lite: the prompt with the engine's own reply turns put back where the client sent them without their reasoning
         (qwen4_dialect.splice_resident), so it extends what the engine holds and the conversation is not read again from its first token.  Every
         other model, engine, a client that asks for preserve_thinking false, or a prompt that does not continue the engine's: `ids` unchanged.
-        `note` False (a token count): no log line, nothing printed."""
+        `note` False (a token count): no log line, nothing printed.  `tools`: the request's (as its reply is read), so that a turn whose text differs but
+        whose tool calls are the same is put back too (qwen4_dialect.calls_differ); None: by its text only."""
         eng = self.engine
         if getattr(self, "family", None) != "qwen4" or getattr(eng, "q4s_engine", False) is not True:
             return ids
-        out, why = self._q4s_splice(ids, kwargs, eng)
+        out, why = self._q4s_splice(ids, kwargs, eng, tools)
         if not note:
             return out
         eng.q4s_why = (len(out), why)    # StrataEngine.generate writes it with the engine's own RESUME count: the log line (_q4s_log)
@@ -6112,7 +6113,7 @@ class Service:
                   f"({len(ids)} -> {len(out)} prompt tokens)", flush=True)
         return out
 
-    def _q4s_splice(self, ids, kwargs, eng):
+    def _q4s_splice(self, ids, kwargs, eng, tools=None):
         """-> (ids, why) for _q4s_resume_ids.  (Replicas are not looked at: a prompt put together for one engine and sent to another is only read in full there.)"""
         held = getattr(eng, "q4s_resident", None)
         if not held or held[0] is None or held[0] is not getattr(eng, "proc", None):
@@ -6126,8 +6127,12 @@ class Service:
             marks = self._q4s_marks = (ims[0], ime[0], te[0], one("assistant\n"), one("user\n")) if len(ims) == len(ime) == len(te) == 1 else ()
         if not marks:
             return ids, "the tokenizer has no single-token turn marks"
+        calls = None
+        if tools:                    # the same reading of a reply as Service._run's parser: the template's parser class, the request's tools, the recovery setting
+            cls, recover = getattr(self, "parser_cls", None) or OutputParser, getattr(self, "tool_call_recovery", True)
+            calls = lambda text: qwen4_dialect.read_calls(text, cls, tools, recover)   # noqa: E731
         out, why = qwen4_dialect.splice_resident_why(list(ids), list(held[1]), im_start=marks[0], im_end=marks[1], think_end=marks[2], assistant=marks[3],
-                                                     user=marks[4], decode=self.tok.decode)   # (a copy: a request still running appends to it)
+                                                     user=marks[4], decode=self.tok.decode, calls=calls)   # (a copy: a request still running appends to it)
         if out == list(ids):
             return ids, why
         ctx = int(getattr(eng, "max_context", 0) or 0)
@@ -6164,7 +6169,7 @@ class Service:
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if getattr(self, "family", None) == "qwen4" and not images_of(messages):
-            ids = self._q4s_resume_ids(ids, kwargs)
+            ids = self._q4s_resume_ids(ids, kwargs, tools=with_history_tools(tools, req))
         if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
@@ -9314,7 +9319,7 @@ def make_handler(svc: Service):
             check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
             ids = svc.encode_prompt(messages, tools, kw, store=False)
             if getattr(svc, "family", None) == "qwen4" and not images_of(messages):     # the prompt the request itself would send (prepare): its prompt_tokens
-                ids = svc._q4s_resume_ids(ids, kw, note=False)
+                ids = svc._q4s_resume_ids(ids, kw, note=False, tools=with_history_tools(tools, req))
             self._json(200, {"input_tokens": len(ids)})
 
         def _anthropic(self, req):

@@ -211,7 +211,153 @@ class MovedUserTurn(unittest.TestCase):
         self.assertIs(splice_u(prompt, moved_tool), prompt)                       # only a user turn moves
 
 
+class SameCalls(unittest.TestCase):
+    """A reply turn whose text the client sends back changed while its tool calls are the same (qwen4_dialect.calls_differ, read_calls): today's log had 8 refusals
+    "in a reply the client sent back changed", 7 of them a zero-argument call the model closed twice (`</function></function>`) or a Python `False` that DevMind's
+    JSON arguments send back as `false`.  The client's copy here is made the way the client gets it: serve's own parser reads the engine's answer into tool calls
+    (the request's tools, recovery on, as Service._run), their arguments go through JSON, and the REAL Qwen4 template renders them."""
+    TOOLS = [{"name": "run_build", "description": "build", "parameters": {"type": "object", "properties": {}}},
+             {"name": "list_files", "description": "list", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "recursive": {"type": ["boolean", "null"]}}}},
+             {"name": "read_file", "description": "read", "parameters": {"type": "object", "properties": {"filename": {"type": "string"},
+                                                                                               "end_line": {"type": ["integer", "null"]}, "label": {"type": "string"}}}},
+             {"name": "grep_file", "description": "grep", "parameters": {"type": "object", "properties": {"filename": {"type": "string"}, "pattern": {"type": "string"},
+                                                                                               "end_line": {"type": ["integer", "null"]}}}},
+             {"name": "run_shell", "description": "shell", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}]
+    DOUBLE = "<tool_call>\n<function=run_build>\n</function>\n</function>\n</tool_call>"           # 5 of the 8: a zero-argument call closed twice
+    LIST = "<tool_call>\n<function=list_files>\n<parameter=path>\nC:/src\n</parameter>\n<parameter=recursive>\nFalse\n</parameter>\n</function>\n</tool_call>"
+
+    @classmethod
+    def setUpClass(cls):
+        from serve import frontend as FE
+        cls.FE = FE
+        cls.ct = FE.ChatTemplate(TERMINAL / "tests" / "data" / "qwen4" / "chat_template.jinja")
+
+    def reader(self, text):
+        return D.read_calls(text, self.FE.OutputParser, self.TOOLS, True)
+
+    def client_copy(self, held):
+        """The answer as the client sends it back: serve's tool calls from `held`, their arguments through JSON, rendered by the real template (its `</think>` to `<|im_end|>`)."""
+        import json
+        parser = self.FE.OutputParser(thinking=False, tools=self.TOOLS, recover=True, declared_only=True)
+        events = parser.feed(held) + parser.finish("stop")
+        calls = [{"id": f"c{n}", "type": "function", "function": {"name": e.call.name, "arguments": json.loads(json.dumps(e.call.arguments))}}
+                 for n, e in enumerate(x for x in events if x.kind == "tool_call")]
+        prose = "".join(e.text for e in events if e.kind == "content")
+        self.FE.use_family("qwen4")
+        self.addCleanup(self.FE.use_family, None)
+        text = self.ct.render([{"role": "user", "content": "go"}, {"role": "assistant", "content": prose, "tool_calls": calls}], tools=None, add_generation_prompt=False)
+        turn = text[text.index("<|im_start|>assistant\n"):]
+        return turn[turn.index("</think>") + len("</think>"):turn.index("<|im_end|>")]
+
+    def turns(self, made, sent):
+        resident = HEAD + w("think") + [TE] + w(made) + [E]
+        return HEAD + [TE] + w(sent) + [E] + RESULT, resident
+
+    def splice(self, prompt, resident, calls=True):
+        return D.splice_resident_why(prompt, resident, im_start=S, im_end=E, think_end=TE, assistant=[A], decode=decode, calls=self.reader if calls else None)
+
+    def assert_put_back(self, made, sent, by_calls=1):
+        prompt, resident = self.turns(made, sent)
+        out, reason = self.splice(prompt, resident)
+        self.assertEqual(out, resident + RESULT, reason)
+        self.assertEqual(reason, f"1 reply turn(s) put back ({by_calls} matched by their tool calls)" if by_calls else "1 reply turn(s) put back")
+
+    def assert_read_again(self, made, sent, words):
+        prompt, resident = self.turns(made, sent)
+        out, reason = self.splice(prompt, resident)
+        self.assertIs(out, prompt)
+        self.assertIn("sent back changed", reason)
+        self.assertIn(words, reason)
+
+    def test_a_zero_argument_call_closed_twice_is_the_same_reply(self):
+        sent = self.client_copy(self.DOUBLE)
+        self.assertEqual(sent, "<tool_call>\n<function=run_build>\n</function>\n</tool_call>")        # what the log shows the client sent
+        self.assert_put_back(self.DOUBLE, sent)
+        prompt, resident = self.turns(self.DOUBLE, sent)
+        out, reason = self.splice(prompt, resident, calls=False)                                       # by the text alone (no tools): read again, as before
+        self.assertIs(out, prompt)
+        self.assertIn("'=run_build></function></function></tool_call>'", reason)
+
+    def test_a_python_false_sent_back_as_json_false_is_the_same_reply(self):
+        sent = self.client_copy(self.LIST)
+        self.assertIn("<parameter=recursive>\nfalse\n</parameter>", sent)
+        self.assert_put_back(self.LIST, sent)
+        self.assert_put_back(self.LIST.replace("False", "True"), sent.replace("false", "true"))
+        self.assert_read_again(self.LIST, sent.replace("false", "true"), "the arguments of list_files differ")
+
+    def test_numbers_compare_by_value_and_never_equal_a_string_or_a_boolean(self):
+        # The template writes a JSON number 120 and a JSON string "120" both as `120`, and the parser reads both by the tool's declared type, so 120 against
+        # "120" never shows up as a text difference.  What can: the model's own spelling of a declared integer (120.0, +120), which the client gets as a number.
+        made = "<tool_call>\n<function=read_file>\n<parameter=filename>\nq.hpp\n</parameter>\n<parameter=end_line>\n120.0\n</parameter>\n</function>\n</tool_call>"
+        sent = made.replace("120.0", "120")
+        self.assert_put_back(made, sent)
+        self.assert_put_back(made.replace("120.0", "+120"), sent)
+        self.assert_read_again(made, made.replace("120.0", "121"), "the arguments of read_file differ")
+        label = "<tool_call>\n<function=read_file>\n<parameter=filename>\nq.hpp\n</parameter>\n<parameter=label>\n120.0\n</parameter>\n</function>\n</tool_call>"
+        self.assert_read_again(label, label.replace("120.0", "120"), "the arguments of read_file differ")     # a declared string: exactly
+        self.assertFalse(D._same_value(120, "120"))
+        self.assertFalse(D._same_value(True, 1))
+        self.assertFalse(D._same_value(0, False))
+        self.assertTrue(D._same_value({"a": [1, 2.0, None]}, {"a": [1.0, 2, None]}))
+
+    def test_a_changed_argument_value_is_read_again(self):
+        sent = self.client_copy(self.LIST)
+        self.assert_read_again(self.LIST, sent.replace("C:/src", "C:/other"), "the arguments of list_files differ")
+        self.assert_read_again(self.LIST, sent.replace("C:/src", "C:/src "), "the arguments of list_files differ")     # strings exactly
+        dropped = "<tool_call>\n<function=list_files>\n<parameter=path>\nC:/src\n</parameter>\n</function>\n</tool_call>"
+        self.assert_read_again(self.LIST, dropped, "the arguments of list_files differ")
+
+    def test_a_different_function_is_read_again(self):
+        self.assert_read_again(self.DOUBLE, "<tool_call>\n<function=run_shell>\n</function>\n</tool_call>", "the calls differ (run_build held, run_shell client)")
+
+    def test_a_garbled_held_call_is_read_again(self):
+        made = "<tool_call>\n<function=grep_file>\n</</br></parameter>\n<parameter=filename>\nq.cs\n</parameter>\n<parameter=pattern>\nfoo\n</parameter>\n</function>\n</tool_call>"
+        sent = self.client_copy(made)                                    # serve read the call out of it: the client got the repair, not what the engine holds
+        self.assertNotIn("</br>", sent)
+        self.assert_read_again(made, sent, "a held call is garbled")
+        self.assert_read_again(made, sent.replace("<parameter=pattern>", "<parameter=end_line>\n560\n</parameter>\n<parameter=pattern>"), "a held call is garbled")
+
+    def test_two_calls_in_one_turn(self):
+        made = self.LIST + self.DOUBLE
+        sent = self.client_copy(made)
+        self.assertEqual(sent.count("<tool_call>"), 2)
+        self.assert_put_back(made, sent)
+        self.assert_read_again(made, sent.replace("C:/src", "C:/x"), "the arguments of list_files differ")     # one of the two changed
+        self.assert_read_again(made, self.client_copy(self.LIST), "the calls differ")                         # one of the two left out
+        self.assert_read_again(made, self.client_copy(self.DOUBLE + self.LIST), "the calls differ")            # another order
+
+    def test_a_second_call_written_with_a_parameter_opener_is_the_call_serve_read(self):
+        # the 17:11:18 line: held 'n=run_build></function><parameter=run_shell><par', client 'n=run_build></function></tool_call><tool_call><f'
+        made = "<tool_call>\n<function=run_build>\n</function>\n<parameter=run_shell>\n<parameter=command>\ndotnet test\n</parameter>\n</function>\n</tool_call>"
+        sent = self.client_copy(made)
+        self.assertEqual(sent, "<tool_call>\n<function=run_build>\n</function>\n</tool_call><tool_call>\n<function=run_shell>\n<parameter=command>\ndotnet test\n</parameter>\n</function>\n</tool_call>")
+        self.assert_put_back(made, sent)
+
+    def test_the_prose_around_the_calls_still_counts(self):
+        made = "Building now.\n\n" + self.DOUBLE
+        sent = self.client_copy(made)
+        self.assert_put_back(made, sent)
+        self.assert_read_again(made, sent.replace("Building now.", "Building later."), "the text around its calls differs")
+        self.assert_read_again("Just text.", "Just text!", "no tool call to compare")
+
+    def test_a_turn_equal_as_text_is_not_counted_as_matched_by_calls(self):
+        sent = "<tool_call>\n<function=run_build>\n</function>\n</tool_call>"
+        self.assert_put_back(sent, sent, by_calls=0)
+
+    def test_the_service_reads_the_calls_with_the_requests_tools(self):
+        sent = self.client_copy(self.DOUBLE)
+        prompt, resident = self.turns(self.DOUBLE, sent)
+        svc = object.__new__(server.Service)
+        svc.family, svc.tok, svc.engine = "qwen4", FakeTok(), Engine(resident)
+        self.assertEqual(svc._q4s_resume_ids(prompt, {}, tools=self.TOOLS), resident + RESULT)
+        self.assertIn("(1 matched by their tool calls)", svc.engine.q4s_why[1])
+        svc.engine = Engine(resident)
+        self.assertIs(svc._q4s_resume_ids(prompt, {}), prompt)                                         # no tools: by the text, as before
+        self.assertIs(svc._q4s_resume_ids(prompt, {}, tools=[{"name": "other", "parameters": {}}]), prompt)   # run_build not declared: no call, text
+
+
 class FakeTok:
+
     def encode(self, text, parse_special=True):
         return {"<|im_start|>": [S], "<|im_end|>": [E], "</think>": [TE], "assistant\n": [A], "user\n": [USR]}[text]
 

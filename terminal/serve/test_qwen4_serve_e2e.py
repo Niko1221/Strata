@@ -348,6 +348,26 @@ class Serve(unittest.TestCase):
         self.assertEqual(out["usage"]["prompt_tokens_details"]["cached_tokens"], len(held) - 1)
         self.assertEqual(h.tok.decode(second).count("CURRENT SCRATCHPAD"), 1)                # once: where the engine holds it
 
+    def test_a_call_the_model_closed_twice_sent_back_as_the_client_got_it_still_continues(self):
+        # today's log, 5 times: the engine held '<function=run_build></function></function></tool_call>' and the client sent the call it got back
+        made = "I build.</think><tool_call>\n<function=run_build>\n</function>\n</function>\n</tool_call><|im_end|>"
+        h = self.run_harness(scripts=(made, "Done.</think>built<|im_end|>"))
+        tools = [{"type": "function", "function": {"name": "run_build", "description": "build the project", "parameters": {"type": "object", "properties": {}}}}]
+        body = {"model": "qwen4-35b-a3b", "max_tokens": 64, "reasoning_effort": "high", "tools": tools}
+        messages = [{"role": "user", "content": "build it"}]
+        first = post_json(h.base + "/v1/chat/completions", {**body, "messages": messages})["choices"][0]
+        self.assertEqual(first["finish_reason"], "tool_calls")
+        call = first["message"]["tool_calls"][0]
+        self.assertEqual((call["function"]["name"], json.loads(call["function"]["arguments"] or "{}")), ("run_build", {}))
+        reply = {k: v for k, v in first["message"].items() if k != "reasoning_content"}        # as DevMind sends it back: no reasoning
+        messages += [reply, {"role": "tool", "tool_call_id": call["id"], "content": "Build succeeded."}]
+        out = post_json(h.base + "/v1/chat/completions", {**body, "messages": messages})
+        self.assertEqual(out["choices"][0]["message"]["content"], "built")
+        first_ids, second = h.gen_ids()
+        held = first_ids + h.tok.encode(made, parse_special=True)
+        self.assertEqual(second[:len(held)], held)                       # the engine's own tokens, the second </function> and all
+        self.assertEqual(out["usage"]["prompt_tokens_details"]["cached_tokens"], len(held) - 1)      # RESUMEd, not read again
+
     def test_preserve_thinking_false_from_chat_template_kwargs_is_the_clients_prompt(self):
         h, held, second, usage = self.two_turns(chat_template_kwargs={"preserve_thinking": False})
         self.assertNotEqual(second[:len(held)], held)
