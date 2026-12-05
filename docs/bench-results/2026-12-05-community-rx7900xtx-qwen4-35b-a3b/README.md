@@ -58,6 +58,27 @@ Cache hit over the follow-up turns: 71.3 % (71.3-71.3); earlier-turn tokens read
 
 Per-request data: `results.json`. Engine log lines from the start: `engine-log-excerpt.txt` (when this run started the server).
 
+### Long context (beyond the suite)
+
+Three fresh prompts with a unique first token, so the conversation cache cannot help (client-side timings over HTTP, one request each; the server was configured with `--max-context 131072 --kv int8 --kv-resident 20480`):
+
+| Prompt tokens | First token (s) | Implied prompt tok/s | Decode tok/s (32 new tokens) |
+| ---: | ---: | ---: | ---: |
+| 46,119 | 12.8 | ~3,610 | 115.7 |
+| 98,094 | 26.0 | ~3,770 | 96.2 |
+| 117,265 | 31.7 | ~3,700 | 82.2 |
+
+Prompt ingestion stays near 3.6-3.8k tok/s to the edge of the configured 128K window; decode falls from 116 to 82 tok/s as the context grows.
+
+### Correctness spot check (not the suite)
+
+Run against the same running server, thinking on, the model card's sampling (temperature 1.0, top_p 0.95, top_k 20), with the server's 12,000-token thinking cap:
+
+- GSM8K, 5-shot, 100 questions: **95.0%**
+- GPQA-Diamond, 50 questions: **88.0%** (chemistry 84%, physics 95%, biology 83%)
+
+Small samples; these are a spot check that the Q4_K_M file through the q4_lite path is behaving, not a benchmark claim.
+
 ## Correctness and limitations
 
-Not measured: this is a speed suite. The conversation uses the model's own replies, so token counts differ a little between runs. Machine details come from the server, `nvidia-smi`/`rocm-smi` and the OS; background load is not recorded. Total time of the suite: 56 s.
+The suite itself measures speed only. The conversation uses the model's own replies, so token counts differ a little between runs. Machine details come from the server, `nvidia-smi`/`rocm-smi` and the OS; background load is not recorded. Total time of the suite: 56 s.
