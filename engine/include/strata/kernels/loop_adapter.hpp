@@ -83,6 +83,7 @@ struct LoopAdapter {
     int mixer_rank = 128;
     int total_lora_hooks = 0;
     std::string mode = "gated_workspace";
+    bool delta_rms_match = false;
     std::string ckpt_path;
     // strata_dual_coda_loop_v1 (the owner's Qwen4-35B-A3B-Loop.safetensors), trainer 03_train_dual_coda_loop.py:
     bool dual_coda = false;        ///< true: mixer = anchor + sigmoid(gate) * up(silu(down(rms(exit - x)))), entry = the anchor,
