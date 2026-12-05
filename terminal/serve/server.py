@@ -5044,7 +5044,10 @@ class Service:
         or an in-process Hy4-Flash / Inkling-2-Mini engine that reported `images=1`."""
         if self.vision is not None:
             return True
-        return bool((self.hy4 or self.inkling or getattr(self, "ling32", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
+        info = getattr(self.engine, "info", None) or {}
+        if getattr(self, "q4s", False) and info.get("images") == 1:      # Qwen4 .strata on strata-q4-lite: the engine reads pictures itself
+            return True
+        return bool((self.hy4 or self.inkling or getattr(self, "ling32", False)) and info.get("images") == 1)
 
     def inkling_default_budget(self, effort) -> int:
         """Inkling's default thinking budget at a level: STRATA_INKLING_THINKING_BUDGET (or the config's inkling_thinking_budget) names one number
