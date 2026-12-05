@@ -11,6 +11,7 @@ import contextlib
 import functools
 import hashlib
 import http.server
+import io
 import json
 import os
 import re
@@ -255,6 +256,7 @@ class Install(unittest.TestCase):
     def run_install(self, **kw):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(qwen4_family.FILES, TINY):
             root = Path(d)
+            tokenizer_present = kw.pop("tokenizer_present", True)
             backend = kw.pop("backend", "cuda")
             arch = kw.pop("arch", "86")
             ram = kw.pop("ram", 64)
@@ -262,6 +264,7 @@ class Install(unittest.TestCase):
             seed = kw.pop("seed", ())                                  # files of the model already on the disk (a Load / Prepare of an existing model, not a fresh download)
             unified = backend == "metal"
             written, says, fetched = {}, [], []
+            self.last_written, self.last_says = written, says
             gpu = {"index": 0, "name": "Test card", "vram_gb": vram, "count": 1, "arch": arch}
             a = ns(context=kw.pop("context", 65536), models_dir=str(root / "models"), rope_scaling=None, rope_scale=None, kv=kw.pop("kv", None), resident_budget_gib=None, low_ram=None,
                    backend=None, gpu=None, host=None, api_key=None, browser=None, no_start=True, **kw)
@@ -283,11 +286,21 @@ class Install(unittest.TestCase):
                            engine_step=lambda *x, **y: (None, eng, {"version": "9"}, [], gpu, "none"), data_folder_for=lambda a: (root / "data", False), home=lambda: root,
                            write_setup_config=lambda path, cfg, *x, **y: written.update(path=path, cfg=cfg), write_run_script=lambda *x, **y: Path("run.bat"),
                            engine_exe=lambda e: "component:strata-q4-lite", run_tag=lambda a, family, fam, model: fam["tag"] + model.lower(),
-                           qwen4_tokenizer_dir=lambda *x, **y: tok, qwen4_fetch=fake_fetch, qwen4_backend=lambda *x, **y: backend,
+                           qwen4_tokenizer_dir=lambda *x, **y: tok if tokenizer_present else None, qwen4_fetch=fake_fetch, qwen4_backend=lambda *x, **y: backend,
                            hy4_pc=(lambda g, r: (None, float(r), True)) if unified else (lambda g, r: (g.get("vram_gb"), float(r), False)), explicit_args=lambda a: [])
             with mock.patch.multiple(setup, **patches):
                 rc = setup.install_qwen4(a, "qwen4-35b-a3b", gpu, backend == "hip", [], None, False, 8080, ram, None)
             return rc, written, says, fetched, root
+
+    @mock.patch.dict(qwen4_family.STRATA_BUILD_FLAG_READY, STRATA_READY)
+    def test_a_missing_required_tokenizer_stops_before_writing_a_start_config(self):
+        for backend in ("cuda", "hip"):
+            with self.subTest(backend=backend), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as stopped:
+                    self.run_install(model="Balanced", ple="q4", backend=backend, tokenizer_present=False)
+                self.assertEqual(stopped.exception.code, 1)
+                self.assertEqual(self.last_written, {})
+                self.assertFalse(any("All set." in line for line in self.last_says))
 
     @mock.patch.dict(qwen4_family.STRATA_BUILD_FLAG_READY, STRATA_READY)
     def test_a_tier_that_is_on_the_disk_never_fetches_the_draft_layer_with_drafting_auto(self):

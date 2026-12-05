@@ -12623,8 +12623,8 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     data, _ = data_folder_for(a)
     tokdir = qwen4_tokenizer_dir(model_path, data / "packs" / tag.lower() / "tokenizer", engine_program, folder, data, own)
     if tokdir is None:
-        warn("the tokenizer is missing: its files (tokenizer.json and three small ones) were not found beside the model and no source could give them. Run this again once they can be fetched (nothing is downloaded twice)")
-        tokdir = data / "packs" / tag.lower() / "tokenizer"
+        fail("the tokenizer is missing: its files (tokenizer.json and three small ones) were not found beside the model and no source could give them",
+             "place the tokenizer files beside the model, then run setup again (nothing is downloaded twice)")
     else:
         ok(f"tokenizer: {tokdir}")
 
