@@ -74,6 +74,27 @@ int main() {
     check(!strata::core::write_expert_profile(path, L, E, {{3, 0}}, err), "a pair out of range is refused");
     check(strata::core::read_expert_profile(path, L, E, back, slots, err) && back == r0,
           "a refused save keeps the file");
+    // Knapsack byte-density ranking on heterogeneous layers + dummy identity detection
+    {
+        const std::vector<uint8_t> res_all(12, 0);
+        std::vector<double> kh(12, 0.0);
+        kh[0 * E + 0] = 100.0;   // layer 0: 2.0 MiB -> density 50.0 / MiB
+        kh[1 * E + 2] = 90.0;    // layer 1: 1.0 MiB -> density 90.0 / MiB
+        kh[2 * E + 1] = 80.0;    // layer 2: 1.0 MiB -> density 80.0 / MiB
+        const std::vector<uint64_t> lbytes = {2000000ull, 1000000ull, 1000000ull};
+        const auto rk = strata::core::rank_learned_profile(L, E, res_all, kh, {}, lbytes);
+        check(rk[0] == Pair(1, 2) && rk[1] == Pair(2, 1) && rk[2] == Pair(0, 0),
+              "knapsack byte-density ranks higher heat/byte first on heterogeneous layers");
+        const auto rraw = strata::core::rank_learned_profile(L, E, res_all, kh, {});
+        check(rraw[0] == Pair(0, 0) && rraw[1] == Pair(1, 2) && rraw[2] == Pair(2, 1),
+              "empty layer_bytes preserves raw heat order");
+        std::vector<Pair> ident;
+        for (int32_t l = 0; l < L; ++l)
+            for (int32_t e = 0; e < E; ++e) ident.emplace_back(l, e);
+        check(strata::core::profile_is_dummy_identity(L, E, ident), "identity profile detected as dummy");
+        check(!strata::core::profile_is_dummy_identity(L, E, rk), "knapsack profile is not dummy");
+    }
+
     std::filesystem::remove_all(dir);
     if (fails == 0) std::puts("expert_profile_save_test: OK");
     return fails == 0 ? 0 : 1;

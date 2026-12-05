@@ -16499,9 +16499,12 @@ int main(int argc, char** argv) {
             for (const auto& p : pending) resident[(size_t) p.first] = 1;
             if (astate == AState::SwapIn)   // --adapt-async: the same for a round past its step 2
                 for (const ASwap& w : aswaps) resident[(size_t) w.layer * g.n_expert + w.in] = 1;
+            std::vector<uint64_t> serve_layer_bytes((size_t) g.n_layers, 0ull);
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            for (int64_t l = 0; l < g.n_layers; ++l) serve_layer_bytes[(size_t) l] = lay.blob_bytes(l);
             std::string e;
             const auto ranked = strata::core::rank_learned_profile(g.n_layers, g.n_expert, resident, heat,
-                                                                   profile_loaded);
+                                                                   profile_loaded, serve_layer_bytes);
             if (strata::core::write_expert_profile(o.expert_profile_save, g.n_layers, g.n_expert, ranked, e))
                 std::fprintf(stderr, "strata serve: expert profile saved to %s (%s)\n", o.expert_profile_save.c_str(),
                              why);

@@ -100,5 +100,28 @@ class Main(unittest.TestCase):
             self.assertEqual(MP.read_profile(str(out), NE), full_base())
 
 
+class KnapsackAndAudit(unittest.TestCase):
+    def test_knapsack_density_beats_raw_frequency_on_heterogeneous_layers(self):
+        old_nl = MP.N_LAYER
+        try:
+            MP.N_LAYER = 3
+            freq = defaultdict(int, {(0, 0): 100, (1, 2): 90, (2, 1): 80})
+            lbytes = [2_000_000, 1_000_000, 1_000_000]
+            ranked, _ = MP.rank_profile([], freq, NE, no_base=True, layer_bytes=lbytes)
+            # Densities: (1,2)=90/MB > (2,1)=80/MB > (0,0)=50/MB
+            self.assertEqual(ranked[:3], [(1, 2), (2, 1), (0, 0)])
+            raw, _ = MP.rank_profile([], freq, NE, no_base=True)
+            self.assertEqual(raw[:3], [(0, 0), (1, 2), (2, 1)])
+        finally:
+            MP.N_LAYER = old_nl
+
+    def test_is_identity_profile_detects_uncalibrated_table(self):
+        ident = [(l, e) for l in range(3) for e in range(NE)]
+        self.assertTrue(MP.is_identity_profile(ident, 3, NE))
+        swapped = list(ident)
+        swapped[0], swapped[1] = swapped[1], swapped[0]
+        self.assertFalse(MP.is_identity_profile(swapped, 3, NE))
+
+
 if __name__ == "__main__":
     unittest.main()
