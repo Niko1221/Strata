@@ -157,6 +157,13 @@ bool StrataFileReader::read_at(uint64_t abs_offset, void* dst, size_t bytes, std
         err = "File not open";
         return false;
     }
+    // offset and length come from the file (a manifest, a directory entry): a read past its end is refused before the seek, as
+    // read_section does, and `dst` is left as it was (a short read used to copy the file's tail into it first)
+    if (file_size_ != 0 && (abs_offset > file_size_ || bytes > file_size_ - abs_offset)) {
+        err = "Read of " + std::to_string(bytes) + " bytes at offset " + std::to_string(abs_offset) + " runs past the end of the file (" +
+              std::to_string(file_size_) + " bytes)";
+        return false;
+    }
     if (!seek_abs(fp_, abs_offset)) {
         err = "Seek failed at offset " + std::to_string(abs_offset);
         return false;
