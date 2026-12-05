@@ -692,7 +692,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             } else {
                 I.hash.rows(ids, N, I.ple_ctx, I.ple_rows.data());
             }
-            if (I.halo == 2 && N == 1 && m_->ple_seed_rows > 0 && I.d_ple_seed_idx) {
+            if (I.halo == 2 && N <= 16 && m_->ple_seed_rows > 0 && I.d_ple_seed_idx) {
                 const size_t n_heads = static_cast<size_t>(c.ngram_heads) * static_cast<size_t>(c.ngram - 1);
                 const size_t total_h = static_cast<size_t>(N) * n_heads;
                 const auto& sids = m_->ple_seed_ids;
