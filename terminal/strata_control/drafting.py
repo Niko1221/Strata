@@ -1338,7 +1338,7 @@ def qwen4_plain_note(backend: str | None, model_name: str | None = None, vram_mi
     if not vram_mib:
         return QWEN4_PLAIN_SYCL_UNKNOWN
     return QWEN4_SYCL_NOFIT if qwen4_sycl_nofit(backend, model_name, vram_mib, "mtp") else QWEN4_PLAIN_SYCL
-
+OFF_DROPPED = "drafting is off, so {flags} in the arguments are left out of its start (the draft layer goes in the run config's key)"
 
 FETCH_HINT = "Run strata drafting fetch to get the DFlash2 drafter now."
 DIDNT_START = "DFlash2 didn't start"          # Auto picked DFlash2, the engine ended before it was ready, and the start was repeated once with the MTP (serve/server.py)
@@ -2267,6 +2267,12 @@ def strip_draft_flags(args: list[Any]) -> list[str]:
     return _strip(args, DRAFT_FLAGS)
 
 
+def drafter_flags_in(args: list[Any]) -> list[str]:
+    """The drafter options an argument list carries (both tables', in the list's own order). ``[]`` when it carries none."""
+    items = [str(a) for a in args]
+    return [f for f in items if f in MTP_ONLY_FLAGS or f in DRAFT_FLAGS]
+
+
 def strip_mtp_flags(args: list[Any]) -> list[str]:
     """The arguments without the MTP layer's options (``--mtp``, ``--mtp-q4``, ``--spec-min-p``, ``--batch-mtp``... and their values)."""
     return _strip(args, MTP_ONLY_FLAGS)
@@ -2422,8 +2428,10 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         asked = normalize(cfg.get("drafting"))
         if asked == "off" or cfg.get("mtp") is False:            # no drafter for this model (its draft layer is off, or a feed model whose entry says drafter: none): say so, start none
             # "mtp": false: the server's own draft-layer step takes the layer out (and says so); "drafting": "off" alone: taken out here
+            dropped = drafter_flags_in(args)
             cfg["args"] = strip_draft_flags(args) if cfg.get("mtp") is False else strip_mtp_flags(strip_draft_flags(args))
-            return Decision(asked, "off")
+            note = OFF_DROPPED.format(flags=" ".join(dropped)) if dropped and asked == "off" else ""
+            return Decision(asked, "off", note)
         if asked in ("mtp", "dflash2") and is_qwen4_model(name, family, args=args, cfg=cfg) and qwen4_sycl_nofit(backend, name, vram_mib, asked):
             cfg["mtp"] = False                                    # Intel Arc: the build does not fit the card with the drafter the person named: plain + lookup, never a drafter that changes the answers
             cfg["args"] = strip_mtp_flags(strip_draft_flags(args))
