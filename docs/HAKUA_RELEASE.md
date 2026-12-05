@@ -1,3 +1,54 @@
+## 0.11.3 Windows release
+
+Hakua 0.11.3 takes in official Strata 0.2.27 (`upstream/main` at `f73230dbd`, 17 commits past
+0.2.26) with the Python three-way merge tool and keeps every Hakua feature. The engine's source
+version line moved from `0.1.74` to `0.1.74.2`; no engine source file changed upstream. The
+desktop app, Terminal and re-stamped engine archive are 0.11.3, Control stays 0.8.0, and the
+engine source is upstream's 0.1.74.2.
+
+**The merge.** `tools/oneway_upstream_merge.py` processed 9,086 paths with 0 errors: 33 adopted,
+502 three-way merges, 8,546 fork files retained, 2 wrong delete decisions rejected, and 3 binary
+test fixtures kept with the fork's bytes. The merge apply produced a stray llama.cpp tree that was
+removed, and a fresh worktree was missing 185 tracked `research/` paths that were restored; a
+re-audit found 0 missing. The fork's eleven loop-adapter optimisation kernels were kept while
+upstream's new API functions were added, and the merged engine builds clean
+(`BUILD_OK_AFTER_1_ATTEMPTS`, 0 errors).
+
+**Three engines rebuilt and installed in place.** All were built with
+`CMAKE_CUDA_ARCHITECTURES=86-real;120-real` and re-hashed from disk after installation:
+
+| Engine | Binary | SHA-256 | Cubins | Installed |
+| --- | ---: | --- | --- | --- |
+| Main, `flash_next` | 85,761,536 B | `1bc7b01878b9d5bb5d69e6aae02227b39e9873a41d1aa481aa6ad849714ef472` | 56 `sm_86` + 56 `sm_120` | 9/9 folders |
+| `q4_lite` | 86,620,160 B | `ab59b822b413ee2e0f6b2fdf33ac29c3998cd9de3902c8167d90128765f1490a` | 57 `sm_86` + 57 `sm_120` | 1/1 folder |
+| `strata-inkling` (Inkling-2-Mini) | 14,109,696 B | `1e93f8e39967cf53565af17cc1b9efa2e72bf486fdd91f3395d73ef4700e85ac` | 1 `sm_86` + 1 `sm_120` | 7/7 folders |
+
+The `qwen4exp`/`qwen35moe` families (Qwen3.8 / Qwen3.6) are covered by the main engine in all nine
+folders. Only the engine binaries changed; the CUDA 13.5.37 and MSVC 14.44.35207 runtime libraries
+are byte-identical to what was already installed. The app, Control and profiles were untouched.
+
+**Published.** The tag `v0.11.3` carries
+`strata-engine-0.11.3-windows-x86_64-cuda-cuda13.tar.gz` (467,484,202 bytes, SHA-256
+`b3afde88694d40aac3edf5576b1acc78d18b9308b66975446c86ba78caaf3c8c`) and `SHA256SUMS.txt`. The
+archive holds seven files: the mixed `strata.exe` (85,761,536 bytes,
+`1bc7b01878b9d5bb5d69e6aae02227b39e9873a41d1aa481aa6ad849714ef472`) and the six CUDA 13 / MSVC
+runtime libraries. No desktop installer is published.
+
+**Checks.** `tools/check --only docs` passed 7/7 and `tools/release_manifest.py --check` reported 0
+problems after the version and asset bump. A restored fork research note was added to
+`tools/no_ggml_allowlist.txt`: it describes a runtime in prose and holds no llama.cpp code.
+
+**Not verified.** `py-tests` did not produce a result while the release was prepared: the suite was
+still running after 36 minutes, with its own 3,600-second timeout not yet fired. The bounded
+Playwright E2E was not re-run after the earlier memory-exhausted attempt. No chat turn on real
+weights. The Qwen4 trunk-split tool still drops `nextn_predict_layers`, so a locally split
+`trunk40.gguf` is refused by the engine; the unmodified published GGUFs are unaffected. The 51
+both-sides-changed files from 0.2.26 keep the fork's bytes; `prefill.cpp` and `generate.cpp` remain
+fork-owned by decision. `releaseQualified=false`, and no app-level gates were run.
+
+See the [0.2.27 intake log](../_docs/2026-12-05_upstream-027-intake_OpenCode.md) and the
+[mixed-architecture build log](../_docs/2026-12-05_hakua-v0112-mixed-arch-engine_OpenCode.md).
+
 ## 0.11.2 Windows release
 
 Hakua 0.11.2 takes in official Strata 0.2.26 (`upstream/main` at `067c61cde`, 438 commits past

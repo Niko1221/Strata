@@ -81,6 +81,8 @@ terminal/tools/strata_tokenizer.py
 terminal/tools/test_quant_header_names.py
 terminal/tools/tqp_ref.py
 tools/check_vendored.py
+# fork research note: names the runtime used in a recorded experiment; the file holds no llama.cpp code
+tools/research/inkling-bonsai2/agentic_quality.py
 tools/image/sdcpp_native/qi21-native.cu
 tools/pack_layer.py
 tools/strata_tokenizer.py

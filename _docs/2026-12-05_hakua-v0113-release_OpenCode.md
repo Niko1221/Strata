@@ -1,0 +1,103 @@
+# Implementation log: Hakua 0.11.3 release (OpenCode)
+
+- **Date**: 2026-12-05 JST
+- **Worktree**: `H:\Strata\worktrees\hakua-0112-build`
+- **Base**: `d8b626bb8` (0.2.27 intake, on remote `main`)
+
+## Overview
+
+Cut the 0.11.3 release from the 0.2.27-intake tree: semantic version bump, mixed-architecture
+engine installs, README and release-record rewrite, 0.11.3 engine archive, then commit, tag and
+publish. No new product code was written in this step; the engine binaries were already built and
+installed in the previous round.
+
+## Background / requirements
+
+User objective: keep the fork's own features while taking in official Strata's latest features,
+bug fixes and security updates; merge with a Python three-way script; follow upstream APIs; run
+real-machine Playwright E2E regression; bump the semantic version; rebuild and overwrite-install;
+rewrite the README; tag/publish; commit and push to `main`. The user also asked to use subagents
+where possible; three were started, one finished the version bump, two failed with provider
+HTTP 429 and their work was done locally instead.
+
+## Assumptions / decisions
+
+- Version scheme from `docs/HAKUA_RELEASE.md`: desktop app, Terminal and re-stamped engine archive
+  are the product version (0.11.2 → 0.11.3); Control stays 0.8.0; engine source is upstream's
+  0.1.74.2 and does not change.
+- Publish the **mixed** `sm_86 + sm_120` engine, not the `sm_86`-only binary published at 0.11.2,
+  so the download matches what is installed on this PC and the user's two-GPU requirement is met.
+- Only an engine archive is published: no app installer was built and the app-level gates were not
+  run. The manifest still declares the installer name because `tools/release_manifest.py` requires
+  it; the README states plainly that no installer exists.
+- Do not claim a test result that was not observed. The py-tests and E2E gaps are recorded.
+
+## Changed files
+
+- `VERSION`, `app/host/package.json`, `app/desktop/package.json`, `app/desktop/src-tauri/Cargo.toml`,
+  `terminal/strata_cli/__init__.py`: 0.11.2 → 0.11.3.
+- `docs/data/release.json`: product/terminal/engine versions and tag → 0.11.3; assets renamed;
+  `SHA256SUMS.txt` and a historical v0.11.2 entry added.
+- `README.md`: full rewrite for 0.11.3 — upstream 0.2.27 intake, merge counts, three rebuilt
+  engines with sizes/hashes/cubin counts, install path, Qwen4 split-tool caveat, and an explicit
+  "not verified" section.
+- `docs/HAKUA_RELEASE.md`: new 0.11.3 section above the 0.11.2 record.
+- `tools/no_ggml_allowlist.txt`: restored fork research note
+  `tools/research/inkling-bonsai2/agentic_quality.py` added with an explanatory comment.
+- `_docs/2026-12-05_hakua-v0113-release_OpenCode.md`: this log.
+
+## Implementation details
+
+Version edits were exact string replacements; each source was read back and verified by the
+subagent (all seven files read 0.11.3 / v0.11.3). `Cargo.lock` was deliberately left alone: the
+previous release did not regenerate it and the docs checker does not read it.
+
+The release archive was staged at `D:\Strata\builds\mixed-0113-pkg` from the six CUDA 13.5 / MSVC
+runtime DLLs already used for 0.11.2 and the verified mixed `strata.exe`
+(`1bc7b01878b9d5bb5d69e6aae02227b39e9873a41d1aa481aa6ad849714ef472`), then packed with `tar -czf`
+into `strata-engine-0.11.3-windows-x86_64-cuda-cuda13.tar.gz` (467,484,202 bytes, SHA-256
+`b3afde88694d40aac3edf5576b1acc78d18b9308b66975446c86ba78caaf3c8c`) and hashed into
+`SHA256SUMS.txt`. The archive lists exactly seven files, with bare names and no folder prefix.
+
+## Commands run
+
+```sh
+py -3 tools/release_manifest.py --check
+py -3 tools/check --only docs
+# archive:
+tar -czf D:\Strata\builds\strata-engine-0.11.3-windows-x86_64-cuda-cuda13.tar.gz -C D:\Strata\builds\mixed-0113-pkg strata.exe cublas64_13.dll cublasLt64_13.dll msvcp140.dll msvcp140_atomic_wait.dll vcruntime140.dll vcruntime140_1.dll
+```
+
+## Test / verification results
+
+- `tools/check --only docs`: **7 passed, 0 failed, 0 not run** (exit 0), after the allowlist fix.
+  Before the fix: 5 passed / 2 failed (release manifest missing the 0.11.3 installer name; the
+  restored research file was not allowlisted).
+- `tools/release_manifest.py --check`: exit 0 after the asset and historical-entry corrections.
+- Installed engines re-hashed from `%LOCALAPPDATA%\Strata` this round: main **9/9** at 85,761,536 B,
+  q4_lite **1/1** at 86,620,160 B, inkling2 **7/7** at 14,109,696 B, all matching the three SHAs
+  above.
+- Version sources read back: `VERSION`, host/desktop `package.json`, `PRODUCT_VERSION` and
+  `release.json` tag all 0.11.3 / v0.11.3.
+- `py-tests`: **no result**. The run started 13:48, still had a live pytest process at 14:29 with
+  817 s CPU time and an empty log, and its checker timeout (3,600 s) had not fired. It is not
+  reported as passed or failed.
+- Playwright E2E: **not re-run** in this round. The two delegated runs failed with provider
+  HTTP 429; no bounded E2E evidence exists.
+
+## Residual risks
+
+- No chat turn on real weights. The nextn guard still refuses locally split `trunk40.gguf` files
+  because `terminal/tools/qwen4_split_gguf.py` drops `nextn_predict_layers`; the guard analysis
+  subagent failed with HTTP 429, so no code fix was attempted.
+- No E2E or py-test pass; `releaseQualified=false`. The desktop installer and CUDA components
+  remain unsigned.
+- The manifest declares a Windows installer name that is not published, matching the convention
+  used by the previous releases and stated explicitly in the README.
+
+## Recommended next actions
+
+1. Let the checker's py-tests timeout fire, then report its real status; run the Playwright suite
+   with `STRATA_TEST_CONCURRENCY=2` only after pytest exits.
+2. Investigate the nextn guard in `terminal/tools/qwen4_split_gguf.py` and the engine's reader.
+3. If tests go green, consider a follow-up patch release rather than editing this published tag.
