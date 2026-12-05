@@ -76,9 +76,17 @@ export function parseSkillFile(text) {
   const raw = String(text ?? '').replace(/^﻿/, '').replace(/\r\n/g, '\n');
   const m = /^---\n([\s\S]*?)\n---\n?/.exec(raw);
   if (!m) return { name: null, title: null, description: null, body: raw.trim() };
+  const lines = m[1].split('\n');
   const field = key => {
-    const line = new RegExp(`^${key}:\\s*(.*)$`, 'mi').exec(m[1])?.[1]?.trim();
-    if (line === undefined) return null;
+    const at = lines.findIndex(l => new RegExp(`^${key}:`, 'i').test(l));
+    if (at < 0) return null;
+    const head = lines[at].slice(key.length + 1).trim();
+    // The value runs on under its key while the lines are indented (#7484): a plain or quoted value wrapped over lines, or a `>` / `|` block.
+    const more = [];
+    for (let j = at + 1; j < lines.length && (lines[j] === '' || /^\s/.test(lines[j])); j++) more.push(lines[j].trim());
+    while (more.length && more[more.length - 1] === '') more.pop();
+    if (/^[|>][-+]?$/.test(head)) return head.startsWith('|') ? more.join('\n') : more.filter(Boolean).join(' ');
+    const line = [head, ...more].filter(Boolean).join(' ');
     try { if (/^["']/.test(line)) return typeof JSON.parse(line.replace(/^'(.*)'$/, '"$1"')) === 'string' ? JSON.parse(line.replace(/^'(.*)'$/, '"$1"')) : line; } catch { /* plain scalar */ }
     return line;
   };
