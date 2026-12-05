@@ -8531,7 +8531,10 @@ int main(int argc, char** argv) {
 #endif
     // the draft layer's geometry (the canonical model's MTP head), `static` because MtpDrafter keeps a reference; the batch
     // slots' draft-KV copies use this one too
-    static const strata::core::ModelGeometry draft_geometry = strata::core::kCompiledGeometry;
+    // not const: a model whose MTP head has another number of routed experts than the canonical 512 (a pruned model's
+    // own head, for example one made from its draft GGUF by terminal/tools/mtp_from_gguf.py) takes the count from
+    // experts.bin below
+    static strata::core::ModelGeometry draft_geometry = strata::core::kCompiledGeometry;
     std::vector<std::unique_ptr<strata::core::MtpDrafter>> slot_mtp;
     // KVA (0.2.7: opt-in with STRATA_KVA=1; unset is the exact 0.2.6 path): what only the engine knows.  A layer split and
     // the batch slots read their prompts in pieces and in stages, which the one-device, one-cold-read rule of the
@@ -8633,6 +8636,55 @@ int main(int argc, char** argv) {
         // longer window up in parts)
         const int mtp_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyNarrowT : std::min(o.spec, (int) strata::kernels::kVerifyNarrowT);
         if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
+        // the draft layer is the canonical model's MTP head (512 experts) unless its experts.bin holds
+        // a whole other number of expert blobs, as a pruned model's own head can. A canonical experts.bin
+        // (512 blobs) leaves draft_geometry exactly as before; any other size that is not whole blobs is left to the
+        // loader's own size check. The MTP code takes the count from g.n_expert throughout (its 512-only router fast
+        // paths fall back to the general router_top10, as the trunk's do for a pruned model).
+        //
+        // The blob size is only the S2 Q2_0 one (cpu::BLOB, 1,382,400 B) when the head has no experts.txt (or one
+        // that says "format s2"). A native head (terminal/tools/mtp_rt.py on a Q4_0, IQ4_NL, Q8_0 ... MTP GGUF, the
+        // documented rt-q4 pack) stores raw GGUF blocks with their own blob size and writes experts.txt with
+        // n_expert and blob_bytes. Dividing such an experts.bin by the S2 blob gave a wrong count whenever the native
+        // blob is a whole multiple of it: Q4_0 and IQ4_NL at 2560 x 640 are 2,764,800 B, exactly two S2 blobs, so a
+        // canonical 512-expert rt-q4 head read as 1024 and MtpDrafter::load then refused it ("experts.txt geometry
+        // does not match the model"), and a pruned 256-expert Q4_0 head read as 512 and was refused the same way.
+        // So a native head takes its count from experts.txt (n_expert, else experts.bin / blob_bytes), and only an
+        // S2 head is sized by cpu::BLOB. A 512-expert head of either kind still leaves draft_geometry as before.
+        if (!o.mtp.empty()) {
+            const std::filesystem::path rt(o.mtp);
+            std::error_code xec;
+            const uint64_t xb = (uint64_t) std::filesystem::file_size(rt / "experts.bin", xec);
+            std::string fmt;
+            int64_t txt_ne = 0;
+            uint64_t txt_blob = 0;
+            if (std::ifstream em(rt / "experts.txt"); em) {
+                std::string line;
+                while (std::getline(em, line)) {
+                    if (line.empty() || line[0] == '#') continue;
+                    std::istringstream is(line);
+                    std::string k;
+                    is >> k;
+                    if (k == "format") is >> fmt;
+                    else if (k == "n_expert") is >> txt_ne;
+                    else if (k == "blob_bytes") is >> txt_blob;
+                }
+            }
+            int64_t ne = 0;   // 0: keep the canonical count and leave any mismatch to the loader's own checks
+            if (fmt.empty() || fmt == "s2") {
+                const uint64_t blob = (uint64_t) strata::kernels::cpu::BLOB;
+                if (!xec && xb > 0 && xb % blob == 0) ne = (int64_t) (xb / blob);
+            } else if (txt_ne > 0) {
+                ne = txt_ne;
+            } else if (!xec && xb > 0 && txt_blob > 0 && xb % txt_blob == 0) {
+                ne = (int64_t) (xb / txt_blob);
+            }
+            if (ne > 0 && ne != draft_geometry.n_expert) {
+                std::fprintf(stderr, "strata generate: mtp: the draft head holds %lld routed experts (a pruned MTP head; "
+                             "the canonical one has %lld)\n", (long long) ne, (long long) draft_geometry.n_expert);
+                draft_geometry.n_expert = ne;
+            }
+        }
         if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str()); return 1; }
         if (!o.mtp.empty()) mtp.set_ple_session(&ss);
 #if defined(STRATA_HAVE_DFLASH2)
