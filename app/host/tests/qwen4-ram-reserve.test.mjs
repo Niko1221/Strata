@@ -52,11 +52,11 @@ test('the host mirror is the Python table (qwen4_family.py)', () => {
   assert.ok(screens.includes(`'${QWEN4_RAM_RESERVE_WORK_HINT}'`) && screens.includes(`'${QWEN4_RAM_RESERVE_PERFORMANCE_HINT}'`), 'the screens say the same words');
 });
 
-test('a package without the flag (not ready): nothing is added to any start; the engine takes it since 0.2.27 (its own default is 2 GiB)', () => {
-  assert.equal(QWEN4_RAM_RESERVE_READY.strata, true);
+test('a package without the flag (not ready): nothing is added to any start; OFF for the released engines (0.1.74 exits 2 on the flag); the Control turns it on by the installed engine version', () => {
+  assert.equal(QWEN4_RAM_RESERVE_READY.strata, false);
   for (const cfg of [strata, gguf, mac]) assert.deepEqual(qwen4RamReserveArgs(cfg, 'performance', 64, null, { strata: false }), cfg.args, cfg.model_name);
-  assert.deepEqual(qwen4RamReserveArgs(strata, 'performance', 64, null), [...strata.args, '--ram-reserve-mib', '2048'], 'Full performance: 2 GB');
-  assert.deepEqual(qwen4RamReserveArgs(strata, 'work', 64, null), [...strata.args, '--ram-reserve-mib', '13107'], 'Leave room for my work: 20 % of the RAM');
+  assert.deepEqual(qwen4RamReserveArgs(strata, 'performance', 64, null), strata.args, 'the released engines: nothing added');
+  assert.deepEqual(qwen4RamReserveArgs(strata, 'work', 64, null), strata.args, 'the released engines: nothing added');
 });
 
 test('ready: strata-q4-lite (the .strata builds on cuda / hip) gets --ram-reserve-mib, the qwen4exp strata (GGUF build, a Mac tier) gets nothing', () => {

@@ -25,6 +25,10 @@ _PROBES: dict = {}
 
 NO_IMAGES_NOTE = ("Qwen4-35B-A3B: this engine does not read images yet (no images=1 in its --info --kv line), so it starts without the picture reader; "
                   "update Strata to get pictures")
+MISSING_MTP_NOTE = "the draft layer is not complete on this computer (a file is missing), so the model runs without drafting; turn Drafting to MTP to make it again"
+MAC_NO_DRAFT_NOTE = "Drafting is not available for this build on a Mac yet; the model runs without it."
+MISSING_MMPROJ_NOTE = "the picture reader's file is missing, so the model runs without picture reading; turn Read pictures on to download it again"
+MISSING_REQUIRED_NOTE = "a prepared file ({}) is missing: the model cannot start until it is prepared again (Load the model from the Models page, or run `strata install --model <build>`)"
 NO_MTP_NOTE = "Qwen4-35B-A3B: this engine does not take the MTP sidecar (mtp=0 in its --info --kv line), so it starts without it"
 
 
@@ -107,6 +111,12 @@ def draft_layer_off(cfg: dict) -> bool:
     return draft_layer.is_off(cfg) or str((cfg or {}).get(qwen4_family.MTP_MODE_KEY) or "").lower() == "off"
 
 
+def mmproj_gone(cfg: dict) -> bool:
+    """The run config's picture file (the "vision" section's mmproj) is named but not on the disk."""
+    section = (cfg or {}).get("vision")
+    return isinstance(section, dict) and bool(section.get("mmproj")) and not Path(str(section["mmproj"])).is_file()
+
+
 def has_vision_block(cfg: dict) -> bool:
     """The run config has a usable reader: a "vision" section that names the reader program and the picture file (mmproj)."""
     section = (cfg or {}).get("vision")
@@ -132,16 +142,32 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     on_strata = not qwen4_family.uses_standalone_host(build or qwen4_family.build_of_file(qwen4_family.model_arg(args)), be)        # the program `strata` (the GGUF builds of any quant name, and every build on a Mac): `--vision` is a bare switch there and the reader is the config's "vision" section
     if on_strata and "--vision" in args:
         args = bare_vision(args)                                          # an older Load wrote `--vision <Vision.strata>` (issue 7905): the engine would stop at "unknown argument"
+    if on_strata and has_vision_block(cfg) and mmproj_gone(cfg):        # the picture file is gone (deleted, moved): the model starts without the picture reader
+        if announce:
+            print(f"[strata] Qwen4-35B-A3B: {MISSING_MMPROJ_NOTE}", flush=True)
+        args = _without(args, ("--vision", "--vision-device", "--vision-max-pixels"))
+        cfg = {**cfg, "vision": None}
     block = on_strata and has_vision_block(cfg)                           # a valid reader (exe + mmproj) keeps the switch whatever the quant is called (Q8_0, a custom name); the engine's own answer below still decides
     if "--vision" in args and ((not qwen4_family.vision_ready(build, be) and not block) or (info is not None and info.get("images") != "1")):          # a .strata build: the engine takes no --vision yet (it would exit 2); an engine that cannot be asked (the Metal `strata` has no --info: probe gives None) keeps it
         args = _without(args, ("--vision", "--vision-device", "--vision-max-pixels"))
         if announce:
             print(f"[strata] {NO_IMAGES_NOTE}", flush=True)
+    if announce:
+        for path in qwen4_family.required_files_missing(args):          # what the model cannot start without: said plainly (the engine would only say "cannot open")
+            print(f"[strata] Qwen4-35B-A3B: {MISSING_REQUIRED_NOTE.format(Path(path).name)}", flush=True)
     mtp = cfg.get(qwen4_family.MTP_CONFIG_KEY)
     if draft_layer_off(cfg):                                            # the draft layer is OFF (the app's switch "mtp": false, or the mode word): authoritative over a sidecar key or flags an earlier On left behind
         mtp = None
         if any(f in args for f in ("--mtp", "--spec-min-p", "--batch-mtp")):
             args = _without(args, ("--mtp", "--spec", "--spec-min-p", "--batch-mtp")) + qwen4_family.GGUF_PLAIN_SPEC
+    if mtp and str(cfg.get(qwen4_family.MTP_MODE_KEY) or "auto").lower() != "off":
+        gone = qwen4_family.mtp_files_missing(mtp, gguf=qwen4_family.is_gguf_build(build), metal=metal or be == "metal")       # the Metal engine reads mtp-q2_0.gguf beside the runtime folder, whatever the build is
+        if gone:                                                        # a derived file setup marked done is not there any more (deleted, cleaned, moved): the optional layer is left out, the model starts
+            if announce:
+                print(f"[strata] Qwen4-35B-A3B: {MAC_NO_DRAFT_NOTE if be == 'metal' else MISSING_MTP_NOTE}", flush=True)
+            mtp = None
+            if any(f in args for f in ("--mtp", "--spec-min-p", "--batch-mtp")):
+                args = _without(args, ("--mtp", "--spec", "--spec-min-p", "--batch-mtp")) + qwen4_family.GGUF_PLAIN_SPEC
     if mtp and not qwen4_family.mtp_ready(build, be):                    # a .strata build on the standalone host: the engine takes no --mtp yet (it would exit 2): the key is ignored
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.STRATA_COMING_NOTE}", flush=True)
@@ -162,7 +188,8 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             if gguf:                                                    # the plain start has --spec 2 (a native pack needs >= 2); with the drafter it is --spec K --spec-min-p 0.5
                 args = _without(args, ("--spec", "--spec-min-p"))
             spec_k = cfg.get(qwen4_family.MTP_SPEC_CONFIG_KEY)                      # the K the launcher / setup chose for this card (default 3)
-            args += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto", gguf=gguf, spec_k=spec_k if isinstance(spec_k, int) and not isinstance(spec_k, bool) else None, metal=metal)
+            args += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto", gguf=gguf, spec_k=spec_k if isinstance(spec_k, int) and not isinstance(spec_k, bool) else None, metal=metal,
+                                                 mac_gguf=bool(gguf) and be == "metal")
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     backend = cfg.get("backend") or "cuda"
     if not qwen4_family.loop_ready(build, backend):                      # Loop is coming for this build on this backend: an old config's key and flags are ignored
@@ -210,6 +237,9 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
     mine = user_args.capture(cfg)
     if mine:
         args = [str(a) for a in user_args.merge(args, mine)]
+    if announce:
+        for path in qwen4_family.required_files_missing(args):          # what the model cannot start without: said plainly (the engine would only say "cannot open")
+            print(f"[strata] Qwen4-35B-A3B: {MISSING_REQUIRED_NOTE.format(Path(path).name)}", flush=True)
     out, dropped, i = [], [], 0
     build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(args)) or qwen4_family.DEFAULT_BUILD
     known = {k: v for k, v in qwen4_family.STRATA_SERVE_FLAGS.items()

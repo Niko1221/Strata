@@ -893,6 +893,18 @@ class Strata:
             return fit_label.FITS
         return fit_label.label(footprint_gb, ram, card_room_gb)
 
+    def qwen4_tier_names(self, build, ram, usable, *, vision=True, mtp_mode="auto", loop=False, ple=None) -> list | None:
+        """The files the install of a .strata tier fetches on THIS PC, in download order (qwen4_fit.strata_install_names: the build, the PLE table the RAM picks, the sidecar, the picture reader, Loop); None for a UD
+        GGUF build (its files are the shards and the picture file: expected_files) or when the PC is not known."""
+        if ram is None or not usable:
+            return None
+        from strata_control import qwen4_family, qwen4_fit
+        if qwen4_family.is_gguf_build(build):
+            return None
+        pc = self.qwen4_pc(ram, usable)
+        return qwen4_fit.strata_install_names(build, backend=pc["backend"], vram_gib=pc["vram_gib"], ram_gib=pc["ram_gib"], unified=pc["unified"], ctx=qwen4_family.DEFAULT_CONTEXT, ple=ple,
+                                              vision=vision, mtp_mode=mtp_mode, loop=loop, card_name=pc["card_name"])
+
     def qwen4_download_gb(self, build, ram, usable, default_gb, *, vision=True, mtp_mode="auto", loop=False, ple=None, data_dir=None) -> float:
         """The GB the install of `build` fetches on THIS PC, minus what is already in the models folder: the list is qwen4_fit.strata_install_names for a .strata build (the PLE table the rule picks, the files the engine
         takes) and the shards, the picture reader and the drafter's tensors for a UD GGUF build.  The catalog label, the fit row and the install plan all say this figure.  `default_gb` when the PC is not known."""
@@ -2102,7 +2114,7 @@ class Strata:
         if ram is not None and usable:
             try:
                 from strata_control import qwen4_family
-                q4_offered = qwen4_family.offered_builds(self.qwen4_backend(usable))
+                q4_offered = qwen4_family.offered_builds(self.qwen4_backend(usable), ram_gb=ram)
             except Exception:                            # noqa: BLE001 - the catalog never fails on this
                 q4_offered = None
         out = []
@@ -2393,7 +2405,7 @@ def shard_gaps(ggufs) -> list:
     return gaps
 
 
-def expected_files(S, family: str, model: str, models_dir: Path, vision: bool) -> list:
+def expected_files(S, family: str, model: str, models_dir: Path, vision: bool, names=None) -> list:
     """The files setup fetches for one install, with the sizes it can know before the download starts:
     [{path, bytes|None, role}] where role is "model" (the shards or the pack's files) or "vision" (the picture reader).
     Empty when the setup module cannot say (the caller then falls back to the folder scan)."""
@@ -2419,9 +2431,13 @@ def expected_files(S, family: str, model: str, models_dir: Path, vision: bool) -
             from strata_control import qwen4_family
             folder = Path(models_dir) / qwen4_family.FAMILY
             if qwen4_family.is_gguf_build(model):                                   # the fourth build: the two shards and the picture reader (a size that is not pinned yet is None)
-                for role in ("shard1", "shard2") + (("mmproj",) if vision else ()):
+                for role in ("shard1", "shard2", "mmproj"):                          # the picture file always comes with the model (owner, 0.2.28): the box decides use, not the download
                     fname, size, _sha = qwen4_family.gguf_files(model)[role]
                     out.append({"path": str(folder / fname.rsplit("/", 1)[-1]), "bytes": size, "role": "vision" if role == "mmproj" else "model"})
+                return out
+            if names:                                                               # the plan's own list: the PLE table this PC's RAM picks, the sidecar, the picture reader (the same names the download figure sums)
+                for name in names:
+                    out.append({"path": str(folder / name), "bytes": qwen4_family.size_of(name), "role": "vision" if name == qwen4_family.VISION_FILE else "model"})
                 return out
             ple = "Q8" if (folder / qwen4_family.PLE_FILES["Q8"]).is_file() and not (folder / qwen4_family.PLE_FILES["Q4"]).is_file() else qwen4_family.DEFAULT_PLE
             for name in qwen4_family.files_of(model, vision=bool(vision) and qwen4_family.vision_ready(model, "metal" if sys.platform == "darwin" else None), mtp=False, ple=ple):      # the MTP sidecar is optional (`--mtp off` leaves it out): not checked here
@@ -3397,7 +3413,8 @@ class Tools:
             else:
                 # the figure the label says: the files this PC's install fetches (the PLE table its RAM picks, the files the engine takes), minus what is in the models folder
                 md = {**md, "download_gb": s.qwen4_download_gb(model, hw.get("ram_gb"), s.engine_gpus(hw), md["download_gb"], vision=vision != "no", mtp_mode=mtp or "auto", loop=loop == "on", ple=ple,
-                                                               data_dir=target)}
+                                                               data_dir=target),
+                      "qwen4_names": s.qwen4_tier_names(model, hw.get("ram_gb"), s.engine_gpus(hw), vision=vision != "no", mtp_mode=mtp or "auto", loop=loop == "on", ple=ple)}
         elif md.get("inkling"):
             from strata_control import inkling_family
             if gguf_dir:
@@ -3499,7 +3516,7 @@ class Tools:
             except Exception:                           # noqa: BLE001 - a hint for the page: never break the plan
                 here = None
         plan = {"title": f"{families[family]['title']} {model}", "family": family, "model": model,
-                "context": context, "images": vision or "no", "download_gb": md["download_gb"],
+                "context": context, "images": vision or "no", "download_gb": md["download_gb"], "install_names": md.get("qwen4_names"),
                 "partly_downloaded": partly, "files_complete": here["complete"] if here else None,
                 "download_left_gb": here["left_gb"] if here else None, "ram": fit, "data_folder": str(target), "model_folder": str(have_dir),
                 "disk_free_gb": free,
@@ -3554,7 +3571,7 @@ class Tools:
         files = []
         if s.setup_module() is not None and folder:     # every file of this install, for a progress that counts all the parts
             files = expected_files(s.setup_module(), plan["family"], plan["model"], Path(folder).parent,
-                                   plan.get("images") in ("yes", "gpu", "cpu"))
+                                   plan.get("images") in ("yes", "gpu", "cpu"), names=plan.get("install_names"))
         s.save_state("install", {"job": job_id, "pid": p.pid, "ident": ident, "log": str(log_path),
                                  "model": plan["model"], "family": plan["family"], "folder": folder, "files": files,
                                  "total_gb": plan.get("download_gb"), "run_id": plan.get("run_id"),

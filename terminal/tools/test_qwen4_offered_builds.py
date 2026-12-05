@@ -51,8 +51,13 @@ class OfferedBuilds(unittest.TestCase):
     def test_intel_arc_offers_only_the_gguf_builds_and_opens_on_ud_q4_k_xl(self):
         self.assertEqual(F.offered_builds("sycl"), tuple(F.GGUF_BUILDS))
         self.assertEqual(F.default_build_for("sycl"), "UD-Q4_K_XL")
+        with mock.patch.object(F, "installed_engine_version", lambda components=None: "0.1.74"):          # the released engines
+            for backend in ("cuda", "hip"):
+                self.assertEqual(F.offered_builds(backend), tuple(F.BUILDS) + tuple(F.GGUF_BUILDS), backend)
+            self.assertEqual(F.offered_builds("metal"), tuple(F.BUILDS) + tuple(g for g in F.GGUF_BUILDS if g not in F.METAL_NEW_ENGINE_QUANTS))   # a Mac without the 0.1.74.1 package: no UD-Q5/Q6/Q8_K_XL
+        with mock.patch.object(F, "installed_engine_version", lambda components=None: "0.1.74.1"):
+            self.assertEqual(F.offered_builds("metal"), tuple(F.BUILDS) + tuple(F.GGUF_BUILDS))
         for backend in ("cuda", "hip", "metal"):
-            self.assertEqual(F.offered_builds(backend), tuple(F.BUILDS) + tuple(F.GGUF_BUILDS), backend)
             self.assertEqual(F.default_build_for(backend), "Compact", backend)
 
     def test_the_tiers_appear_by_themselves_once_the_package_or_the_installed_engine_holds_the_program(self):

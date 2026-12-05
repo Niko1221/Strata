@@ -227,11 +227,19 @@ def model_source() -> str:
     return _sources[key]
 
 
+def source_home() -> Path:
+    """The folder of the "Download source" setting (download-source.json): beside the user's settings.json, so it is where the other user settings live
+    and survives an app update or reinstall, which replace the Control folder (home() in the app's mode: not writable on a machine-wide install, and
+    emptied by an update).  The app: next to its own settings file (STRATA_SETTINGS_FILE, in its data folder); the Terminal and Docker: %APPDATA%\\Strata
+    or ~/.config/strata, the same places as settings_path()."""
+    return settings_path().parent
+
+
 def source_setting() -> tuple[str, str]:
     """("auto" | "huggingface" | "modelscope", where it came from): this run's --source / STRATA_SOURCE, else the saved "Download source" setting
     (tools/download_source.py), else auto.  Auto is Hugging Face for every file except those both hosts hold pinned identical (the
     Qwen4 GGUFs and draft layer), where the two are measured and the faster one is used (qwen4_pick_source)."""
-    return download_source.effective(os.environ.get("STRATA_SOURCE"), home())
+    return download_source.effective(os.environ.get("STRATA_SOURCE"), source_home())
 
 
 def source_hint(url: str) -> str:
@@ -3022,6 +3030,25 @@ def _check_ranged(r, pos: int, end: int, total: int, etag: str | None):
         raise OSError("the server answered with another version of the file")
 
 
+class _PartFile:
+    """The .part as a connection's thread writes it: opened for each write and closed again, never held between two.  A thread that sits in a slow read
+    (a crawling connection can take minutes for a megabyte) would otherwise keep the file open, and on Windows an open file cannot be renamed: the
+    finished download waited for it.  Has the seek/write of a raw file, so _write_all takes it."""
+
+    def __init__(self, path: Path):
+        self.path, self.at = path, 0
+
+    def seek(self, pos: int):
+        self.at = pos
+
+    def write(self, view) -> int:
+        with open(self.path, "r+b", buffering=0) as f:
+            f.seek(self.at)
+            n = f.write(view)
+        self.at += n or 0
+        return n
+
+
 def _write_all(f, pos: int, data):
     """Write `data` at `pos`; a raw unbuffered file may take fewer bytes than it was given, so go on until all are down."""
     view = memoryview(data)
@@ -3446,6 +3473,8 @@ def _fetch_run_body(src: _Source, st: _Pieces, f, run: list, hedge: bool, rd: _R
                     b = read(min(1 << 20, cur_end - pos))
                     if not b:
                         raise IOError("the connection closed early")
+                    if st.stop.is_set():                                           # the download ended while this read waited: its bytes are no longer wanted
+                        return
                     try:
                         _write_all(f, pos, b)
                     except OSError as e:
@@ -3509,21 +3538,22 @@ def _fetch_run_body(src: _Source, st: _Pieces, f, run: list, hedge: bool, rd: _R
 
 def _piece_worker(src: _Source, st: _Pieces, todo: list, part: Path):
     try:
-        with open(part, "r+b", buffering=0) as f:
-            while not (st.stop.is_set() or st.abort_round.is_set()):
-                run = _take_run(st, todo)
-                if run:
-                    _fetch_run(src, st, f, run)
-                    continue
-                # nothing left to hand out: the end game.  Help with the piece that would end last, or wait for one to become worth it;
-                # leave when every piece is finished (or none is in flight any more: a failed round ends them).
-                piece = st.hedge_pick()
-                if piece is not None:
-                    _fetch_run(src, st, f, [piece], hedge=True)
-                elif not st.in_flight():
-                    return
-                else:
-                    st.stop.wait(HEDGE_POLL_S)
+        open(part, "r+b", buffering=0).close()           # the .part must be there to be written (a failure here is the disk's, said once)
+        f = _PartFile(part)
+        while not (st.stop.is_set() or st.abort_round.is_set()):
+            run = _take_run(st, todo)
+            if run:
+                _fetch_run(src, st, f, run)
+                continue
+            # nothing left to hand out: the end game.  Help with the piece that would end last, or wait for one to become worth it;
+            # leave when every piece is finished (or none is in flight any more: a failed round ends them).
+            piece = st.hedge_pick()
+            if piece is not None:
+                _fetch_run(src, st, f, [piece], hedge=True)
+            elif not st.in_flight():
+                return
+            else:
+                st.stop.wait(HEDGE_POLL_S)
     except _PieceFailed as e:
         st.errors.append(e)
         st.abort_round.set()
@@ -3654,7 +3684,10 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
                 for t in threads:
                     t.join(0.25)
                 report()
-                if switch_below:                        # the other source is known to be faster: is this one crawling?
+                if len(st.snapshot()) >= st.n:          # every piece is down: a connection still waiting on a slow read (its piece was finished by a raced
+                    st.stop.set()                       # one) is not waited for: it stops at its next byte and writes nothing, and holds no file (_PartFile)
+                    break
+                if switch_below:                      # the other source is known to be faster: is this one crawling?
                     now, have = time.monotonic(), st.have()
                     track.append((now, have))
                     while len(track) > 2 and now - track[1][0] >= SWITCH_WINDOW_S:
@@ -3666,8 +3699,8 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
                             st.stop.set()
                             break
             if slow_pace is not None:
-                st.tail = True                          # the connections read what has arrived (read1) and see the stop at once; on Windows a thread that still
-                end_wait = time.monotonic() + 5.0       # holds the .part open would stop the rename of the finished file, so they are waited for (5 s at most)
+                st.tail = True                          # the connections read what has arrived (read1) and see the stop at once; none holds the .part open
+                end_wait = time.monotonic() + 0.5       # (_PartFile), so the next source's download is not held up by a thread still in a slow read
                 for t in threads:
                     t.join(max(0.0, end_wait - time.monotonic()))
                 report(force=True)
@@ -11632,6 +11665,21 @@ def qwen4_mtp_mode(a) -> str:
     return qwen4_family.DEFAULT_MTP_MODE if qwen4_family.DEFAULT_MTP else "off"
 
 
+def qwen4_explicit_mtp(a, mtp_mode: str) -> bool:
+    """Did the person ask for the draft layer by name (`--mtp on`, `--drafting mtp|on`)?  Auto and no word are not a request to download it."""
+    return mtp_mode == "on" or str(getattr(a, "drafting", None) or "").strip().lower() in ("mtp", "on")
+
+
+def qwen4_defer_drafter(a, mtp_mode: str, main_present: bool) -> bool:
+    """The owner rule (0.2.28): the draft layer is downloaded by a FRESH download of a model, or when the person names it (Drafting MTP); a Load / Prepare / Use-my-files Start of a model whose main files are
+    already on the disk with Drafting Auto never fetches it (the model starts without drafting, the Drafting menu offers it).  True = leave the fetch out."""
+    return mtp_mode == "auto" and bool(main_present) and not qwen4_explicit_mtp(a, mtp_mode)
+
+
+def qwen4_drafter_deferred_line(gb: float) -> None:
+    say(f"  Draft layer not downloaded; turn Drafting to MTP to download it ({gb:.1f} GB).")
+
+
 def qwen4_gguf_bytes(role: str, build: str | None = None) -> int:
     """The size of one file of a GGUF build (default UD-Q4_K_XL): the pinned size when qwen4_family.gguf_files(build) has one, else the estimate of qwen4_fit (a file with no pin yet)."""
     if role == "mtp":                                       # the drafter is the runtime built at install (923 MiB), not Unsloth's 1.95 GB sidecar file
@@ -11941,6 +11989,40 @@ def qwen4_gguf_mtp_rt(folder: Path) -> Path | None:
     return rt
 
 
+def qwen4_gguf_metal_mtp(a, prep: Path, folder: Path, own: bool, trunk, extra_dirs, defer: bool) -> Path | None:
+    """The draft layer of a UD build on a Mac (Q4-METAL2, M5 Max, released engine 0.1.74: greedy-identical to no drafting, 1.45-1.8x faster): the .strata tiers' Metal layout.  MTP.strata (0.38 GB, fetched with
+    a fresh download or when the person names the layer; an installed model with Auto only uses one that is already there) -> qwen4_mtp_strata_to_gguf.py -> <prep>/mtp/mtp-q2_0.gguf, and <prep>/mtp/rt holding the
+    draft vocab; the start passes `--mtp <prep>/mtp/rt --spec 3`.  The GGUF reads the MTP experts from the .strata it was made from, so the path is recorded beside it (mtp-source.txt) and the start
+    checks it.  None (one plain line) when it cannot be made: the model runs without drafting."""
+    if defer:
+        strata = qwen4_family.find_file(qwen4_family.MTP_FILE, trunk, [folder, *extra_dirs])
+        if strata is None:
+            qwen4_drafter_deferred_line(qwen4_family.FILES[qwen4_family.MTP_FILE][0] / 1e9)
+            return None
+    else:
+        strata = qwen4_optional(a, qwen4_family.MTP_FILE, folder, own, trunk, extra_dirs, "MTP")
+        if strata is None:
+            return None
+    mdir = Path(prep) / "mtp"
+    gguf, rt = mdir / qwen4_family.METAL_MTP_GGUF, mdir / "rt"
+    try:
+        source = mdir / qwen4_family.METAL_MTP_SOURCE_FILE
+        if not qwen4_fresh(gguf, strata) or not source.is_file() or source.read_text(encoding="utf-8").strip() != str(strata):
+            qwen4_ensure_zstd()
+            mdir.mkdir(parents=True, exist_ok=True)
+            say("  Converting the draft layer ...")
+            run([sys.executable, str(qwen4_metal_tool("mtp_to_gguf", "converts the draft layer")), "--strata", str(strata), "--out", str(gguf)])
+            source.write_text(str(strata), encoding="utf-8")
+        rt.mkdir(parents=True, exist_ok=True)
+        vocab = ROOT / "data" / "draft_vocab.bin"
+        if vocab.is_file() and not (rt / vocab.name).is_file():
+            shutil.copyfile(vocab, rt / vocab.name)
+    except (SystemExit, subprocess.SubprocessError, OSError) as e:
+        warn(f"the draft layer could not be prepared ({e}): the model runs without drafting")
+        return None
+    return rt if gguf.is_file() else None
+
+
 def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, vision, mtp_mode, effort, loop_on, ple_asked, kv=None):
     """Steps 2-7 for a GGUF build of Qwen4-35B-A3B (`model`: UD-Q4_K_XL, UD-IQ4_XS or UD-IQ3_XXS, Unsloth's quants, community-supported), run by the same engine of the shape q4_lite: the two shards (shard 2 holds
     the PLE table, the same file for every quant: no separate PLE download), the picture reader and the MTP drafter when wanted, the trunk view and the pack prepared at install, the engine arguments from
@@ -11961,6 +12043,14 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     left = 0.0
     roles = ["shard1", "shard2", "mmproj"]                                        # the drafter is built, not downloaded (qwen4_gguf_mtp_rt); the picture file comes with the model whatever the box says
     files = qwen4_family.gguf_files(model)
+    main_here = True                                                                # the model's own two shards are already on the disk: a Load / Prepare of an existing model, not a fresh download
+    for r in ("shard1", "shard2"):
+        p = folder / files[r][0].rsplit("/", 1)[-1]
+        if own and not qwen4_gguf_have(a, p, files[r][1]):
+            p = qwen4_gguf_own_file(r, folder, model) or p
+        main_here = main_here and qwen4_gguf_have(a, p, files[r][1])
+    mac_gguf = str(backend or "").lower() == "metal"                                # the Metal engine reads the draft layer as mtp-q2_0.gguf beside a runtime folder, not the CUDA-style mtp-rt: qwen4_gguf_metal_mtp
+    defer_mtp = mtp_mode != "off" and qwen4_defer_drafter(a, mtp_mode, main_here)
     for r in roles:
         base = files[r][0].rsplit("/", 1)[-1]
         p = folder / base
@@ -11973,7 +12063,9 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     prep = qwen4_prepared_folder(a, folder, own, data0, model)       # the files the install makes: not in the person's own folder unless asked
     rt_home = folder if (folder / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file() else prep
     prep_need = 0.0                                                  # what lands in `prep` (a folder of Strata's own when the person's files stay untouched)
-    if mtp_mode != "off" and not (rt_home / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file():
+    if mtp_mode != "off" and not defer_mtp and mac_gguf:
+        prep_need += 0.2                                             # the Metal draft layer: the converted GGUF (0.1 GB) and the vocab; MTP.strata (0.38 GB) is fetched with the model files
+    elif mtp_mode != "off" and not defer_mtp and not (rt_home / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file():
         prep_need += (qwen4_fit.GGUF_MTP_FETCH_BYTES + qwen4_fit.GGUF_MTP_BYTES) / 1e9      # the draft layer is built at install: the fetched tensors (temporary) and the runtime
     extra_gb = qwen4_fit.gguf_quant(model)["extra_gb"]
     if not (prep / qwen4_family.gguf_trunk_view(model)).is_file():
@@ -12030,7 +12122,14 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     step(7, "writing the start script")
     loop_path = qwen4_optional(a, qwen4_family.LOOP_FILE, folder, own, trunk, [data / "models" / qwen4_family.FAMILY], "Loop") if loop_on else None
     ok(f"Loop: on ({loop_path.name}). {qwen4_family.LOOP_WORDS}" if loop_path is not None else f"Loop: off. {qwen4_family.LOOP_WORDS} (--loop on turns it on)")
-    mtp_rt = qwen4_gguf_mtp_rt(rt_home) if mtp_mode != "off" else None
+    if mac_gguf:
+        mtp_rt = qwen4_gguf_metal_mtp(a, prep, folder, own, trunk, [data / "models" / qwen4_family.FAMILY], defer_mtp) if mtp_mode != "off" else None
+    else:
+        if defer_mtp and (rt_home / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file():
+            defer_mtp = False                                                       # the runtime is already here: nothing to fetch, it is used
+        if defer_mtp:
+            qwen4_drafter_deferred_line((qwen4_fit.GGUF_MTP_FETCH_BYTES + qwen4_fit.GGUF_MTP_BYTES) / 1e9)
+        mtp_rt = qwen4_gguf_mtp_rt(rt_home) if mtp_mode != "off" and not defer_mtp else None
     ok(f"MTP: {'on' if mtp_mode == 'on' else 'auto (the engine decides at start whether it pays here)'} ({mtp_rt.name})" if mtp_rt is not None else "MTP: off")
     if mtp_rt is not None and qwen4_family.loop_drops_mtp(model, backend, loop_path):
         say("  " + qwen4_family.LOOP_MTP_NOTE + " Turn Loop off to get it back.")
@@ -12298,7 +12397,9 @@ def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, 
         own_strata_check(local_native)
     model_name = qwen4_family.build_file(model)
     files = [n for n in (model_name, qwen4_family.ple_file(ple)) if not (local_native is not None and n == model_name)]
-    want = list(files) + ([qwen4_family.MTP_FILE] if mtp_mode != "off" and not own else []) + ([qwen4_family.VISION_FILE] if vision and not own else [])
+    main_here = all(qwen4_have(a, folder / n) for n in files)                        # the tier and its PLE table are already on the disk: a Load / Prepare of an existing model, not a fresh download
+    defer_mtp = mtp_mode != "off" and qwen4_defer_drafter(a, mtp_mode, main_here)
+    want = list(files) + ([qwen4_family.MTP_FILE] if mtp_mode != "off" and not defer_mtp and not own else []) + ([qwen4_family.VISION_FILE] if vision and not own else [])
     left = 0.0
     for n in want:
         p = folder / n
@@ -12329,7 +12430,12 @@ def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, 
     ple_path = paths_dl[qwen4_family.ple_file(ple)]
     ok(f"model file: {strata}")
     data, _ = data_folder_for(a)
-    mtp_strata = qwen4_optional(a, qwen4_family.MTP_FILE, folder, own, strata, [data / "models" / qwen4_family.FAMILY], "MTP") if mtp_mode != "off" else None
+    if defer_mtp:
+        mtp_strata = qwen4_family.find_file(qwen4_family.MTP_FILE, strata, [folder, data / "models" / qwen4_family.FAMILY])      # an existing sidecar is used, none is fetched
+        if mtp_strata is None:
+            qwen4_drafter_deferred_line(qwen4_family.FILES[qwen4_family.MTP_FILE][0] / 1e9)
+    else:
+        mtp_strata = qwen4_optional(a, qwen4_family.MTP_FILE, folder, own, strata, [data / "models" / qwen4_family.FAMILY], "MTP") if mtp_mode != "off" else None
     vision_strata = qwen4_optional(a, qwen4_family.VISION_FILE, folder, own, strata, [data / "models" / qwen4_family.FAMILY], "pictures")        # always downloaded with the model (owner); converted and used only when pictures are on
 
     step(6, "preparing the model for the Mac engine")
@@ -12403,7 +12509,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     effort = qwen4_effort(a)
     ple_asked = qwen4_ple_choice(a)
     rec = qwen4_fit.recommend(vram_gib, ram_gib, unified=unified, backend=backend)
-    offered = qwen4_family.offered_builds(backend)        # the builds this backend's engine package can run: the .strata tiers only where it holds strata-q4-lite (not on Intel Arc until a SYCL one ships)
+    offered = qwen4_family.offered_builds(backend, ram_gb=ram_gib)        # the builds this backend's engine package can run: the .strata tiers only where it holds strata-q4-lite (not on Intel Arc until a SYCL one ships)
     if rec["build"] not in offered:
         rec = {**rec, "build": qwen4_family.default_build_for(backend)}
     model = a.model
@@ -12475,7 +12581,9 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     if local_native is not None:
         files = [n for n in files if n != qwen4_family.build_file(model)]
     left = 0.0
-    want = list(files) + ([qwen4_family.VISION_FILE] if vision and not own else []) + ([qwen4_family.MTP_FILE] if mtp_mode != "off" and not own else []) + ([qwen4_family.LOOP_FILE] if loop_on and not own else [])
+    main_here = all(qwen4_have(a, folder / n) for n in files)                        # the tier and its PLE table are already on the disk: a Load / Prepare of an existing model, not a fresh download
+    defer_mtp = mtp_mode != "off" and qwen4_defer_drafter(a, mtp_mode, main_here)
+    want = list(files) + ([qwen4_family.VISION_FILE] if vision and not own else []) + ([qwen4_family.MTP_FILE] if mtp_mode != "off" and not defer_mtp and not own else []) + ([qwen4_family.LOOP_FILE] if loop_on and not own else [])
     for n in want:
         p = folder / n
         if not qwen4_have(a, p) and not (n in (qwen4_family.VISION_FILE, qwen4_family.MTP_FILE, qwen4_family.LOOP_FILE) and qwen4_family.find_file(n, None, [folder])):
@@ -12525,7 +12633,12 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     vis_file = qwen4_optional(a, qwen4_family.VISION_FILE, folder, own, model_path, extra, "pictures")          # always downloaded with the model (owner): the Read pictures box only decides USE
     vis_path = vis_file if vision else None                                                                      # (and the flag only where the engine reads pictures: `vision` is False for a tier that cannot yet)
     ok("pictures: " + (f"on ({vis_path.name})" if vis_path is not None else "off"))
-    mtp_path = qwen4_optional(a, qwen4_family.MTP_FILE, folder, own, model_path, extra, "MTP") if mtp_mode != "off" else None
+    if defer_mtp:
+        mtp_path = qwen4_family.find_file(qwen4_family.MTP_FILE, model_path, [folder, *extra])                     # an existing sidecar is used, none is fetched
+        if mtp_path is None:
+            qwen4_drafter_deferred_line(qwen4_family.FILES[qwen4_family.MTP_FILE][0] / 1e9)
+    else:
+        mtp_path = qwen4_optional(a, qwen4_family.MTP_FILE, folder, own, model_path, extra, "MTP") if mtp_mode != "off" else None
     ok(f"MTP: {'on' if mtp_mode == 'on' else 'auto (the engine decides at start whether it pays here)'} ({mtp_path.name})" if mtp_path is not None else "MTP: off")
     loop_path = qwen4_optional(a, qwen4_family.LOOP_FILE, folder, own, model_path, extra, "Loop") if loop_on else None
     ok(f"Loop: on ({loop_path.name}). {qwen4_family.LOOP_WORDS}" if loop_path is not None else f"Loop: off. {qwen4_family.LOOP_WORDS} (--loop on turns it on)")
@@ -14291,8 +14404,8 @@ def main() -> int:
     if a.model and a.model not in MODELS and a.family not in PREVIEW_FAMILIES and a.family not in HY4_FAMILIES and a.family not in INKLING_FAMILIES and a.family not in LING32_FAMILIES and a.family not in QWEN4_FAMILIES:
         ap.error(f"--model {a.model} is a size of " + ", ".join(f"--family {f}" for f, d in {**PREVIEW_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES}.items()
                                                               if a.model in sizes_of_family(d)))
-    if a.set_source:                                   # the Download source setting: kept in the data home (tools/download_source.py); nothing is downloaded
-        path = download_source.save(home(), a.set_source)
+    if a.set_source:                                   # the Download source setting: kept beside settings.json (source_home(), tools/download_source.py); nothing is downloaded
+        path = download_source.save(source_home(), a.set_source)
         say(f"Download source saved: {a.set_source} ({path})")
         return 0
     if a.source:

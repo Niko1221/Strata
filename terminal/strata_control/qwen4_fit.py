@@ -54,13 +54,18 @@ CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
 MAX_CONTEXT = 1048576
 #: ONE per-source maximum, in one place (0.2.27): the three UD GGUF builds and the .strata builds both go up to 1M now (kvgrow, the engine's elastic K/V, ran Compact and Ultra at 1M 3/3 on strata-q4-lite; in 0.2.26
 #: the .strata builds stopped at 512K).  Setup, `strata launch`, the catalog row, the MCP row and the app's menu read these; app/host/src/lib/qwen4.ts mirrors them once and the host test pins it.
-CONTEXTS_STRATA = list(CONTEXTS)
+CONTEXTS_STRATA = list(CONTEXTS[:-1])        # the released engines take up to 512K on a .strata tier; 1M comes with the engines that have ENGINE_FEATURE_MIN["context_1m"] (contexts_for / max_context_for ask the installed one)
 MAX_CONTEXT_STRATA = CONTEXTS_STRATA[-1]
+
+
+def _strata_contexts() -> list:
+    from strata_control import qwen4_family
+    return list(CONTEXTS) if qwen4_family.engine_has("context_1m") else list(CONTEXTS_STRATA)
 
 
 def contexts_for(build: str | None) -> list[int]:
     """The context menu of this build (8K to 1M for every build today; a source with a smaller maximum only has to say so in CONTEXTS_STRATA)."""
-    return list(CONTEXTS) if build in GGUF_QUANT_NAMES else list(CONTEXTS_STRATA)
+    return list(CONTEXTS) if build in GGUF_QUANT_NAMES else _strata_contexts()
 
 
 def max_context_for(build: str | None) -> int:

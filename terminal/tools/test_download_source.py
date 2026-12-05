@@ -40,7 +40,7 @@ def clean_env(**extra):
 def fresh_choice(home=None):
     """No cached Automatic choice, no saved setting (a temporary data home), nothing said on the terminal."""
     with tempfile.TemporaryDirectory() as d:
-        with mock.patch.object(setup, "_SOURCE_PICK", {}), mock.patch.object(setup, "home", lambda: Path(home or d)), \
+        with mock.patch.object(setup, "_SOURCE_PICK", {}), mock.patch.object(setup, "source_home", lambda: Path(home or d)), \
                 contextlib.redirect_stdout(io.StringIO()):
             yield Path(home or d)
 
@@ -67,7 +67,7 @@ class Setting(unittest.TestCase):
             self.assertIsNone(DS.saved(d))                                                  # an unreadable file is "nothing saved", never an error
 
     def test_setup_reads_the_setting_and_the_flag_beats_it(self):
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "home", lambda: Path(d)):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "source_home", lambda: Path(d)):
             DS.save(d, "modelscope")
             with clean_env():
                 self.assertEqual(setup.source_setting(), ("modelscope", "the Download source setting"))
@@ -80,14 +80,39 @@ class Setting(unittest.TestCase):
                 self.assertEqual(setup.source_setting()[0], "auto")
                 self.assertEqual(setup.model_source(), "huggingface")                       # auto is Hugging Face for everything that has no second source
 
-    def test_set_source_saves_the_setting_and_stops(self):
+    def run_set_source(self, word, **env_extra):
+        env = {k: v for k, v in os.environ.items() if k not in ("STRATA_SOURCE", "STRATA_SETTINGS_FILE", "XDG_CONFIG_HOME", "APPDATA")}
+        env.update(env_extra)
+        r = subprocess.run([sys.executable, "-B", str(ROOT / "setup.py"), "--set-source", word], env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"Download source saved: {word}", r.stdout)
+        return r
+
+    def test_the_app_keeps_the_setting_beside_its_settings_not_in_the_control_folder(self):
+        # app mode: the Control folder is STRATA_INSTALL_DIR (an app update replaces it; on a machine-wide install it is not writable); the user's
+        # settings live in the app's data folder (STRATA_SETTINGS_FILE)
+        with tempfile.TemporaryDirectory() as control, tempfile.TemporaryDirectory() as data:
+            settings = Path(data) / "settings.json"
+            self.run_set_source("modelscope", STRATA_CONTROL_INSTALL="1", STRATA_INSTALL_DIR=control, STRATA_SETTINGS_FILE=str(settings), HOME=data, USERPROFILE=data)
+            self.assertEqual(DS.saved(Path(data)), "modelscope")                              # beside settings.json
+            self.assertEqual(sorted(p.name for p in Path(control).iterdir()), [])             # nothing in the Control folder (an update would have dropped it)
+            self.assertFalse((ROOT / "download-source.json").exists())                        # nor in the Terminal's own folder
+            with clean_env(STRATA_SETTINGS_FILE=str(settings)):
+                self.assertEqual(setup.source_home(), Path(data))
+                self.assertEqual(setup.source_setting(), ("modelscope", "the Download source setting"))
+                # an update replaces the Control folder: the setting is still there
+                import shutil
+                shutil.rmtree(control)
+                self.assertEqual(setup.source_setting()[0], "modelscope")
+
+    def test_the_terminal_and_docker_keep_it_in_the_users_config_folder(self):
         with tempfile.TemporaryDirectory() as d:
-            env = {k: v for k, v in os.environ.items() if k not in ("STRATA_SOURCE",)}
-            env.update(STRATA_CONTROL_INSTALL="1", STRATA_INSTALL_DIR=d, STRATA_HOME=d, HOME=d, USERPROFILE=d)
-            r = subprocess.run([sys.executable, "-B", str(ROOT / "setup.py"), "--set-source", "modelscope"], env=env, capture_output=True, text=True, timeout=120)
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertIn("Download source saved: modelscope", r.stdout)
-            self.assertEqual(DS.saved(Path(d).resolve()), "modelscope")
+            self.run_set_source("huggingface", APPDATA=d, XDG_CONFIG_HOME=d, HOME=d, USERPROFILE=d)
+            folder = Path(d) / ("Strata" if os.name == "nt" else "strata")                    # the folder of settings.json (setup.settings_path)
+            self.assertEqual(DS.saved(folder), "huggingface")
+            self.assertFalse((ROOT / "download-source.json").exists())
+            self.run_set_source("auto", APPDATA=d, XDG_CONFIG_HOME=d, HOME=d, USERPROFILE=d)
+            self.assertEqual(DS.saved(folder), "auto")
 
 
 class Choose(unittest.TestCase):
