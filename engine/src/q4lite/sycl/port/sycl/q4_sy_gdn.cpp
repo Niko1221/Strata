@@ -396,6 +396,7 @@ void sy_gdn_chunk_recurrence(const GdnShape& gs, float* state, const float* h, c
             }
             if (lt < ntok) gcum[static_cast<size_t>(lt) * HV + hh] = sh[tx];
         });
+        sp_mark(static_cast<int>(T), st, "gdn_cr_cumsum");
 
         // 2. Decayed Gram matrices A and P per (chunk, head)
         constexpr int SP = S + 1;
@@ -470,6 +471,7 @@ void sy_gdn_chunk_recurrence(const GdnShape& gs, float* state, const float* h, c
             });
         }
 
+        sp_mark(static_cast<int>(T), st, "gdn_cr_gram");
         // 3. Chunk-serial forward scan (43.5 KiB SLM, state slice in registers with 256-GRF)
         const size_t fwd_smem = (2 * 2 * 4 * NS + CH * NS + 2 * CH * CH + CH * 2) * sizeof(float);
         launch_grf(st, NSE * HV, 128, fwd_smem, grf, [=](sy::Blk bk, char* smem) {
@@ -553,6 +555,7 @@ void sy_gdn_chunk_recurrence(const GdnShape& gs, float* state, const float* h, c
 #pragma unroll
             for (int r = 0; r < NS; ++r) state[(static_cast<size_t>(w * NS + r) * HV + hh) * S + col] = W[r];
         });
+        sp_mark(static_cast<int>(T), st, "gdn_cr_scan");
     }
 }
 
