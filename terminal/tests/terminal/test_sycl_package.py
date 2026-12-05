@@ -138,6 +138,32 @@ class Recipe(unittest.TestCase):
                         "#7663: symbols_keep (objcopy --strip-debug) must run before patchelf so .dynstr stays mapped in PT_LOAD")
         self.assertNotIn("\r", text, "a shell script with CRLF endings does not run on Linux")
 
+    def test_the_recipe_builds_the_cpu_picture_reader(self):
+        """The SYCL packages had no strata-vision, so Qwen4 pictures were always off on Intel (#8078)."""
+        text = self.SCRIPT.read_text(encoding="utf-8")
+        for needed in ("terminal/tools/vision", "STRATA_VISION_CUDA=OFF", "STRATA_PORTABLE=ON",
+                       'cp "$vision_build/bin/strata-vision" "$stage/"'):
+            self.assertIn(needed, text)
+
+    def test_the_windows_recipe_builds_the_cpu_picture_reader(self):
+        text = (ROOT.parent / "tools" / "packaging" / "build_sycl_windows.py").read_text(encoding="utf-8")
+        for needed in ('"terminal" / "tools" / "vision"', "STRATA_VISION_CUDA=OFF", "STRATA_PORTABLE=ON",
+                       '"strata-vision.exe"'):
+            self.assertIn(needed, text)
+
+    def test_the_port_recipes_build_the_cpu_picture_reader(self):
+        """The package the Arc Pro B70 gets is the port one (`strata-q4-lite-<version>-windows-x86_64-sycl-port`, 0.1.78): it had no strata-vision either (#8078)."""
+        linux = (ROOT.parent / "tools" / "packaging" / "build_sycl_port_linux.sh").read_text(encoding="utf-8")
+        for needed in ("terminal/tools/vision", "STRATA_VISION_CUDA=OFF", "STRATA_PORTABLE=ON",
+                       'cp "$vision_build/bin/strata-vision" "$stage/"', r'\"vision\": \"cpu\"',
+                       'symbols_keep elf "$repo" "$pkg_sym" "$stage/strata" "$stage/strata-q4-lite" "$stage/strata-vision"'):
+            self.assertIn(needed, linux)
+        self.assertNotIn("\r", linux, "a shell script with CRLF endings does not run on Linux")
+        windows = (ROOT.parent / "tools" / "packaging" / "build_sycl_port_windows.py").read_text(encoding="utf-8")
+        for needed in ('"terminal" / "tools" / "vision"', "STRATA_VISION_CUDA=OFF", "STRATA_PORTABLE=ON",
+                       '"strata-vision.exe"', "--vision-build-dir", '"vision": "cpu"'):
+            self.assertIn(needed, windows)
+
     def test_a_sycl_package_needs_an_arch_tag_and_only_linux(self):
         with tempfile.TemporaryDirectory() as t:
             with self.assertRaises(SystemExit):

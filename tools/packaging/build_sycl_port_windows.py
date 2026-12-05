@@ -20,6 +20,10 @@ Without --strata-exe / --port-exe it builds them (icx 2026.x under the Visual St
 -DQ4LITE_SYCL=ON -DQ4LITE_SYCL_TARGETS=intel_gpu_<aot>, at most --jobs compile jobs, default 4: the AOT device code is memory hungry).  The packager then stages both programs, the
 Unified Runtime adapters (ur_*.dll, umf*.dll: loaded by name at run time), lets package_engine.py bundle everything either program imports, and checks the result with
 package_engine.py --verify and binary_deps.py.  `--smoke` runs both programs with PATH=System32 and an empty ONEAPI_ROOT (--version of the port, --help of strata.exe).
+
+It also builds and stages the CPU picture reader (`terminal/tools/vision`, STRATA_VISION_CUDA=OFF and STRATA_PORTABLE=ON: no oneAPI runtime, an AVX2 baseline) beside
+the two programs and writes `"vision": "cpu"` into BUILD.json, as build_sycl_windows.py and the CUDA packages do.  Without it Qwen4 pictures are always off on Intel
+(#8078): this is the engine package the Arc Pro B70 and B65 get.
 """
 
 from __future__ import annotations
@@ -67,12 +71,14 @@ def port_sycl_targets(aot: str) -> str:
     return ",".join(targets) or "intel_gpu_bmg_g31"
 
 
-def env_line(vcvars: str, setvars: str, cmd: list[str]) -> str:
-    line = 'call "{}" >nul && call "{}" --force >nul && '.format(vcvars.replace("/", "\\"), setvars.replace("/", "\\"))
+def env_line(vcvars: str, setvars: str | None, cmd: list[str]) -> str:
+    line = 'call "{}" >nul && '.format(vcvars.replace("/", "\\"))
+    if setvars:                                     # the picture reader is built with the Visual Studio compiler and needs no oneAPI environment
+        line += 'call "{}" --force >nul && '.format(setvars.replace("/", "\\"))
     return line + subprocess.list2cmdline(cmd)
 
 
-def run(cmd: list[str], vcvars: str, setvars: str, cwd: Path | None = None) -> None:
+def run(cmd: list[str], vcvars: str, setvars: str | None, cwd: Path | None = None) -> None:
     line = env_line(vcvars, setvars, cmd)
     print("+", line, flush=True)
     subprocess.run('cmd /d /s /c "' + line + '"', check=True, cwd=cwd)
@@ -127,6 +133,8 @@ def main(argv=None) -> int:
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--variant", default="port", help="the variant tag of the folder name (default port: <version>-windows-x86_64-sycl-port)")
     ap.add_argument("--pdb-dir", type=Path, default=None, help="optional directory containing strata.pdb and strata-q4-lite.pdb when packaging prebuilt binaries (default: beside each exe); STRATA_KEEP_SYMBOLS=0 skips symbol archival")
+    ap.add_argument("--vision-build-dir", type=Path, default=None,
+                    help="the CPU picture reader's build folder (default build-vision-win in the repository root)")
     ap.add_argument("--serves", action="store_true", help='write "features": ["strata_tiers"] into the manifest: only for a port that serves (its --features must name strata_tiers)')
     ap.add_argument("--smoke", action="store_true", help="after packaging, run the minimal-PATH checks of both programs")
     a = ap.parse_args(argv)
@@ -195,12 +203,24 @@ def main(argv=None) -> int:
         subprocess.run(sym_cmd, check=True)
         print("symbols:", sym, flush=True)
 
+    # The picture reader: the own tower's CPU build (terminal/tools/vision; STRATA_PORTABLE=ON so the shipped reader runs on
+    # every AVX2 PC, not just the build machine).  The SYCL packages used to leave it out, so Qwen4 pictures were always off on
+    # Intel (#8078); the CUDA packages carry the same reader (build_vision_windows.bat).  It imports the Visual C++ runtime
+    # (bundled below for the two programs) and no oneAPI library.
+    vision_build = a.vision_build_dir or REPO / "build-vision-win"
+    run(["cmake", "-G", "Ninja", "-S", str(REPO / "terminal" / "tools" / "vision"), "-B", str(vision_build),
+         "-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_VISION_CUDA=OFF", "-DSTRATA_PORTABLE=ON",
+         "-DCMAKE_C_COMPILER=cl", "-DCMAKE_CXX_COMPILER=cl"], a.vcvars, None)
+    run(["cmake", "--build", str(vision_build), "--target", "strata-vision", "--", "-j", str(a.jobs)],
+        a.vcvars, None)
+
     stage = Path(tempfile.mkdtemp(prefix="strata-sycl-port-stage-"))
     try:
         shutil.copy2(strata_exe, stage / "strata.exe")
         shutil.copy2(port_exe, stage / "strata-q4-lite.exe")
+        shutil.copy2(vision_build / "bin" / "strata-vision.exe", stage / "strata-vision.exe")
         (stage / "BUILD.json").write_text(
-            '{"version": "%s", "source": "tools/packaging/build_sycl_port_windows.py", "backend": "sycl", "sycl": "oneAPI DPC++ (AOT %s)", "portable": false, "port": true, "serves": %s}\n'
+            '{"version": "%s", "source": "tools/packaging/build_sycl_port_windows.py", "backend": "sycl", "sycl": "oneAPI DPC++ (AOT %s)", "portable": false, "port": true, "serves": %s, "vision": "cpu"}\n'
             % (ver, a.aot, "true" if a.serves else "false"), encoding="utf-8")
         (stage / "licenses").mkdir()
         lic = REPO / "LICENSE"

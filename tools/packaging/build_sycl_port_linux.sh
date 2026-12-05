@@ -65,6 +65,14 @@ cmake -S engine/src/q4lite/sycl/port -B "$b_port" -G Ninja -DCMAKE_BUILD_TYPE=Re
     "-DCMAKE_EXE_LINKER_FLAGS=-Wl,--build-id=sha1" $sym_cmake
 cmake --build "$b_port" --target strata-q4-lite -j "$jobs"
 
+# The picture reader: terminal/tools/vision, the own tower's CPU build (no llama.cpp/mtmd, no oneAPI runtime at
+# start), the same reader the CUDA packages carry.  The SYCL packages left it out, so Qwen4 pictures were always off
+# on Intel (#8078).  STRATA_PORTABLE=ON: an AVX2 baseline, so the package runs on older x86 CPUs too.
+vision_build=${BUILD_VISION_DIR:-$repo/build-vision-sycl-port}
+cmake -S terminal/tools/vision -B "$vision_build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DSTRATA_VISION_CUDA=OFF -DSTRATA_PORTABLE=ON
+cmake --build "$vision_build" --target strata-vision -j "$jobs"
+
 ver=$(sed -n 's/^[[:space:]]*project([^)]*VERSION[[:space:]]*\([0-9][0-9.]*\).*/\1/p' engine/CMakeLists.txt | head -1)
 commit=${COMMIT:-$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)}
 
@@ -83,10 +91,11 @@ stage=$(mktemp -d "${TMPDIR:-/tmp}/strata-sycl-port-stage.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 cp "$b_strata/strata" "$stage/"
 cp "$b_port/strata-q4-lite" "$stage/"
+cp "$vision_build/bin/strata-vision" "$stage/"
 code=${aot:+AOT $aot}; code=${code:-JIT from SPIR-V}
 serves_json=false
 [ "$serves" = "1" ] && serves_json=true
-echo "{\"version\": \"$ver\", \"source\": \"tools/packaging/build_sycl_port_linux.sh\", \"backend\": \"sycl\", \"sycl\": \"oneAPI DPC++ $iccver ($code)\", \"portable\": false, \"port\": true, \"serves\": $serves_json}" > "$stage/BUILD.json"
+echo "{\"version\": \"$ver\", \"source\": \"tools/packaging/build_sycl_port_linux.sh\", \"backend\": \"sycl\", \"sycl\": \"oneAPI DPC++ $iccver ($code)\", \"portable\": false, \"port\": true, \"serves\": $serves_json, \"vision\": \"cpu\"}" > "$stage/BUILD.json"
 
 "$py" tools/packaging/collect_libs.py --binary "$b_strata/strata" \
     --search "$oneapi/compiler/latest/lib" --search "$oneapi/mkl/latest/lib" --search "$oneapi/tbb/latest/lib" \
@@ -96,7 +105,7 @@ echo "{\"version\": \"$ver\", \"source\": \"tools/packaging/build_sycl_port_linu
     --bundle-system 'libz.so.1' --out "$stage"
 
 pkg_sym="strata-q4-lite-$ver-linux-x86_64-sycl${variant:+-$variant}"
-symbols_keep elf "$repo" "$pkg_sym" "$stage/strata" "$stage/strata-q4-lite"
+symbols_keep elf "$repo" "$pkg_sym" "$stage/strata" "$stage/strata-q4-lite" "$stage/strata-vision"
 
 for f in "$stage/strata" "$stage/strata-q4-lite" "$stage"/*.so "$stage"/*.so.*; do
   [ -f "$f" ] && [ ! -L "$f" ] && patchelf --set-rpath '$ORIGIN' "$f"
