@@ -1,0 +1,42 @@
+*, *::before, *::after { box-sizing: border-box; }
+html, body, #root { height: 100%; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  font-family: var(--st-font);
+  font-size: var(--st-fs-md);
+  line-height: var(--st-lh-body);
+  color: var(--st-ink);
+  background: var(--st-bg);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  overflow: hidden;
+}
+h1, h2, h3, h4, p { margin: 0; }
+h1, h2, h3 { line-height: var(--st-lh-tight); letter-spacing: -0.015em; font-weight: 700; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: not-allowed; }
+a { color: var(--st-accent-text); text-decoration: none; }
+a:hover { text-decoration: underline; }
+img { max-width: 100%; display: block; }
+code, kbd { font-family: var(--st-font-mono); font-size: 0.92em; }
+code { background: var(--st-surface-2); border: 1px solid var(--st-line-soft); padding: 1px 5px; border-radius: 5px; }
+kbd { border: 1px solid var(--st-line); border-bottom-width: 2px; background: var(--st-surface); border-radius: 5px; padding: 1px 5px; font-size: 10px; color: var(--st-ink-muted); }
+::selection { background: var(--st-accent-tint); color: var(--st-ink); }
+:focus-visible { outline: 2px solid var(--st-focus); outline-offset: 2px; border-radius: 6px; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--st-line); border: 3px solid var(--st-bg); border-radius: 999px; }
+::-webkit-scrollbar-thumb:hover { background: var(--st-ink-muted); }
+
+.muted { color: var(--st-ink-muted); }
+.xs { font-size: 11px; }
+.fine { color: var(--st-ink-muted); font-size: 11px; line-height: 1.5; }
+.eyebrow { display: inline-block; font-size: 10px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; color: var(--st-ink-muted); }
+.lede { font-size: 13px; line-height: 1.6; color: var(--st-ink-soft); margin-bottom: 14px; }
+.dotsep { color: var(--st-line); margin: 0 6px; }
+.screen { max-width: 1440px; margin: 0 auto; }
+.screen__fine { margin-top: 18px; text-align: center; }
+.row-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }

@@ -1,0 +1,78 @@
+/* The Strats — tokens. Same family as Strata, trimmed to what this shell uses. */
+@font-face{font-family:"GT Walsheim Pro";src:url("/fonts/GTWalsheimPro-Regular.woff2") format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"GT Walsheim Pro";src:url("/fonts/GTWalsheimPro-Medium.woff2") format("woff2");font-weight:500;font-display:swap}
+@font-face{font-family:"GT Walsheim Pro";src:url("/fonts/GTWalsheimPro-Bold.woff2") format("woff2");font-weight:700;font-display:swap}
+@font-face{font-family:"GT Walsheim Pro";src:url("/fonts/GTWalsheimPro-Black.woff2") format("woff2");font-weight:900;font-display:swap}
+
+:root{
+  --st-font:"GT Walsheim Pro",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  --st-font-mono:ui-monospace,"SF Mono","Cascadia Code",Consolas,"Liberation Mono",monospace;
+  --st-fs-xs:12px; --st-fs-sm:13px; --st-fs-md:14px; --st-fs-base:16px;
+  --st-fs-lg:18px; --st-fs-xl:24px; --st-fs-stat:32px; --st-fs-display:40px;
+  --st-fw-regular:400; --st-fw-medium:500; --st-fw-bold:700; --st-fw-black:900;
+  --st-lh-tight:1.1; --st-lh-body:1.55;
+
+  --st-s-1:4px; --st-s-2:8px; --st-s-3:12px; --st-s-4:16px; --st-s-5:20px;
+  --st-s-6:24px; --st-s-8:32px; --st-s-10:40px; --st-s-12:48px; --st-s-16:64px;
+
+  --st-r-sm:8px; --st-r-md:14px; --st-r-lg:20px; --st-r-xl:24px; --st-r-pill:9999px;
+  --st-ease:cubic-bezier(.2,.7,.2,1); --st-dur:160ms;
+
+  --st-bg:#f6f8fa;
+  --st-surface:#ffffff;
+  --st-surface-2:#f2f5f7;
+  --st-surface-3:#e9eef2;
+  --st-line:#dde5ec;
+  --st-line-soft:#edf1f4;
+  --st-ink:#1c2226;
+  --st-ink-soft:#333c42;
+  --st-ink-muted:#68737b;
+  --st-icon:#334155;
+
+  --st-accent:#10b981;
+  --st-accent-hover:#0c8a60;
+  --st-accent-ink:#ffffff;
+  --st-accent-tint:#e7faf1;
+  --st-accent-text:#087a55;
+  --st-focus:#405de6;
+
+  --st-info:#0f97ff; --st-info-tint:#e8f4ff; --st-info-text:#0668c2;
+  --st-warn:#d9950b; --st-warn-tint:#fff6e0; --st-warn-text:#805200;
+  --st-danger:#df2b42; --st-danger-tint:#fdecee; --st-danger-text:#ab172a;
+
+  --st-code-bg:#1b1f23; --st-code-ink:#e6e9ec;
+  --st-sh-card:0 1px 2px rgba(15,23,42,.04),0 8px 24px rgba(15,23,42,.035);
+  --st-sh-pop:0 18px 60px rgba(15,23,42,.16),0 2px 8px rgba(15,23,42,.08);
+  --st-shadow-inset:inset 0 1px 0 rgba(255,255,255,.6);
+  color-scheme:light;
+}
+
+[data-theme="dark"]{
+  --st-bg:#0b0f11;
+  --st-surface:#13181b;
+  --st-surface-2:#1a2024;
+  --st-surface-3:#222a2f;
+  --st-line:#283138;
+  --st-line-soft:#1e262b;
+  --st-ink:#eef2f4;
+  --st-ink-soft:#c7d0d6;
+  --st-ink-muted:#8d9aa3;
+  --st-icon:#c7d0d6;
+
+  --st-accent:#34d399;
+  --st-accent-hover:#4ade80;
+  --st-accent-ink:#052e20;
+  --st-accent-tint:rgba(52,211,153,.12);
+  --st-accent-text:#4ade80;
+  --st-focus:#7b93ff;
+
+  --st-info:#3aa9ff; --st-info-tint:rgba(58,169,255,.12); --st-info-text:#7cc4ff;
+  --st-warn:#f5b53d; --st-warn-tint:rgba(245,181,61,.12); --st-warn-text:#f8c96a;
+  --st-danger:#ff5a6e; --st-danger-tint:rgba(255,90,110,.12); --st-danger-text:#ff8a98;
+
+  --st-code-bg:#080b0d; --st-code-ink:#e6e9ec;
+  --st-sh-card:0 1px 2px rgba(0,0,0,.4),0 10px 30px rgba(0,0,0,.18);
+  --st-sh-pop:0 22px 70px rgba(0,0,0,.6),0 2px 8px rgba(0,0,0,.4);
+  --st-shadow-inset:inset 0 1px 0 rgba(255,255,255,.04);
+  color-scheme:dark;
+}
