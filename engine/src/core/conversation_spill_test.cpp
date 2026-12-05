@@ -263,9 +263,14 @@ int main() {
         const auto next = join(join(join(root, body), new_tail), std::vector<int32_t>{700, 701});
         const ConversationCheckpoint kroot = [&] { ConversationCheckpoint c; c.ids = root; return c; }();
         const ConversationCheckpoint kmid = [&] { ConversationCheckpoint c; c.ids = mid; return c; }();
+#ifdef STRATA_WITH_LOOP
+#define SPILL_CHAIN(...) 0, __VA_ARGS__
+#else
+#define SPILL_CHAIN(...) __VA_ARGS__
+#endif
         check(sp.drop_superseded(next, {}, true).empty() && sp.size() == 1, "agent: without the chain nothing is known");
-        check(sp.drop_superseded(next, {}, true, {kroot}).empty() && sp.size() == 1, "agent: a chain without the checkpoint keeps it");
-        check(sp.drop_superseded(next, {}, true, {kroot, kmid}) == std::vector<size_t>({older.size()}) && sp.size() == 0,
+        check(sp.drop_superseded(next, {}, true, SPILL_CHAIN({kroot})).empty() && sp.size() == 1, "agent: a chain without the checkpoint keeps it");
+        check(sp.drop_superseded(next, {}, true, SPILL_CHAIN({kroot, kmid})) == std::vector<size_t>({older.size()}) && sp.size() == 0,
               "agent: the chain holds the deepest checkpoint the new prompt extends: deleted");
         std::error_code ec2;
         fs::remove_all(d, ec2);
