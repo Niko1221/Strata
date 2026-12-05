@@ -470,15 +470,15 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
         L::fwht128(x, xlast, 1, D, s);
         if (use_screen && screen_rows > 0) {
             gemv_dense(screen, xlast, 1, lg, screen_rows, s);
-            L::argmax_rows(lg, 1, screen_rows, d_screen_idx, s);
+            gpu::argmax_rows_q4(lg, 1, screen_rows, d_screen_idx, 2048, s);
             gather_token_kernel<<<1, 32, 0, s>>>(d_screen_ids, d_screen_idx, d_tok_out);
         } else if (head_rows > 0 && head_rows < c.V && tgt->head.qp && tgt->head.ep) {
             // draft head over the first head_rows token ids only (the packed S8_K rows are contiguous): the lm_head read is the biggest part of a drafter pass
             gpu::gemv_s8_split(tgt->head.qp, tgt->head.ep, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
-            L::argmax_rows(lg, 1, head_rows, d_tok_out, s);
+            gpu::argmax_rows_q4(lg, 1, head_rows, d_tok_out, 2048, s);
         } else {
             gemv_dense(tgt->head, xlast, 1, lg, c.V, s);
-            L::argmax_rows(lg, 1, c.V, d_tok_out, s);
+            gpu::argmax_rows_q4(lg, 1, c.V, d_tok_out, 2048, s);
         }
     }
     return true;

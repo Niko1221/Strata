@@ -248,7 +248,7 @@ class Protocol(FakeRoot):
         self.assertIn("tools", init["capabilities"])
         self.assertEqual(init["serverInfo"]["name"], "strata")
         names = [t["name"] for t in r[2]["result"]["tools"]]
-        self.assertEqual(names, ["strata_status", "strata_models", "strata_remove", "strata_install", "strata_start", "strata_stop",
+        self.assertEqual(names, ["strata_status", "strata_models", "strata_scan", "strata_remove", "strata_reset_model", "strata_install", "strata_start", "strata_stop",
                                  "strata_logs", "strata_benchmark", "strata_connect_info"])
         for t in r[2]["result"]["tools"]:
             self.assertEqual(t["inputSchema"]["type"], "object")
@@ -287,7 +287,7 @@ class Protocol(FakeRoot):
                            timeout=60, env=dict(os.environ))
         lines = [json.loads(x) for x in p.stdout.splitlines()]
         self.assertEqual(sorted(m["id"] for m in lines), [1, 2, 3])
-        self.assertEqual(len(next(m for m in lines if m["id"] == 2)["result"]["tools"]), 9)
+        self.assertEqual(len(next(m for m in lines if m["id"] == 2)["result"]["tools"]), 11)
         self.assertIn("ready", p.stderr)
 
     def test_not_a_strata_folder(self):
@@ -773,6 +773,17 @@ class Helpers(unittest.TestCase):
         schema = next(t for t in M.tool_defs(models, families, contexts) if t["name"] == "strata_install")["inputSchema"]["properties"]
         self.assertEqual(schema["mtp"]["enum"], ["on", "off"])
 
+    def test_every_context_memory_format_the_app_offers_for_qwen4_reaches_setup(self):
+        # the app's Context memory list for Qwen4-35B-A3B is qwen4_family.KV_CHOICES (int8, fp16, k8v4, fp8, q4_0); the tool's schema listed three of them,
+        # so "FP16" or "FP8" ended in `kv must be one of: int8, q4_0, k8v4` before setup ran
+        from strata_control import qwen4_family
+        s = M.Strata(HERE.parent)
+        models, families, contexts, _src = s.tables()
+        schema = next(t for t in M.tool_defs(models, families, contexts) if t["name"] == "strata_install")["inputSchema"]
+        for source, words in qwen4_family.KV_CHOICES.items():
+            for word in words:
+                M.check_schema(schema, {"kv": word})          # raises ToolError for a word the schema refuses
+
     def test_recommendation_follows_ram(self):
         s = M.Strata(HERE.parent)
         gpu = [{"index": 0, "name": "x", "vram_gb": 24.0, "usable": True, "vendor": "nvidia"}]
@@ -1248,6 +1259,21 @@ class DiskUsageTest(unittest.TestCase):
         self.blob(self.own / "Model-00003-of-00003.gguf", 10)
         desc = s.describe_config(s.configs()[0])
         self.assertEqual([m for m in desc["missing_files"] if m.endswith(".gguf")], [])
+
+    def test_the_shared_ple_shard_of_an_iq_quant_does_not_need_the_other_quants_first_part(self):
+        # Qwen4-35B-A3B UD-IQ4_XS / UD-IQ3_XXS: setup keeps Unsloth's shared PLE table under its Q4_K_XL name (...-UD-Q4_K_XL-00002-of-00002.gguf) and names it
+        # as --ple-gguf; the config's "ready" looked for ...-UD-Q4_K_XL-00001-of-00002.gguf, which only the Q4_K_XL quant has: the app could not load the model
+        trunk = self.blob(self.own / "trunk40-UD-IQ4_XS.gguf", 10)
+        ple = self.blob(self.own / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", 10)
+        self.write_config("qwen4-iq4xs", ["--native", trunk, "--native-dense-gguf", trunk, "--ple-gguf", ple])
+        s = M.Strata(self.root)
+        desc = s.describe_config(s.configs()[0])
+        self.assertEqual(desc["missing_files"], [])
+        self.assertEqual(desc["parts_missing"], 0)
+        self.assertTrue(desc["ready"])
+        os.remove(ple)                                    # a PLE table that is really gone is still missing
+        desc = s.describe_config(s.configs()[0])
+        self.assertFalse(desc["ready"])
 
     def test_the_engine_component_is_missing_only_when_it_is_not_installed(self):
         # every install writes "exe": "component:strata-engine"; it is not a path, so it was always counted missing and the app listed

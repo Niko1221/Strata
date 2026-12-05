@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from strata_cli.launch import settings as S
+from strata_control import qwen4_family
 from strata_cli.launch.catalog import pick_row
 
 EXAMPLES = """\
@@ -167,8 +168,7 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                    help="Qwen4-35B-A3B only: how hard it thinks before it answers. high is the default; low and xhigh think less and more, all show the thinking as reasoning_content; off answers at once. "
                         "--thinking on means high, --thinking off means off. A request can still ask for another level (reasoning_effort)")
     g.add_argument("--loop", type=_choice("a Loop setting", S.LOOP_MODES), metavar="on|off",
-                   help="Qwen4-35B-A3B only, Strata's own builds: Loop (2 steps) thinks each word twice. Slower (about 40%% fewer words per second while writing, prompt reading about half as fast), a little closer to the original model. It has no effect while --effort is off. "
-                        "Coming soon: the engine support is not in this release yet, so on stays off for now (then: off unless you ask; on downloads the Loop file, 0.15 GB)")
+                   help="Qwen4-35B-A3B only, Strata's own builds: Loop (2 steps). " + qwen4_family.LOOP_WORDS.replace("%", "%%"))
     g.add_argument("--ple", type=_choice("a PLE table", S.PLE_MODES), metavar="q4|q8",
                    help="Qwen4-35B-A3B only: the PLE n-gram table the model reads beside its weights. q4 (11.5 GB) is the default; q8 (21.8 GB) is more exact and is chosen by itself "
                         "when the RAM holds it. The build (Compact, Balanced, Ultra) is the model name: --model Balanced")
@@ -838,6 +838,30 @@ def _screens_missing() -> str | None:
     return next((m for m in ("rich", "textual") if importlib.util.find_spec(m) is None), None)
 
 
+def keep_drafter_choices(a) -> bool:
+    """`strata launch --preset NAME --loop off` (or --mtp / --drafting) on a Qwen4 preset: the choice is kept in the preset.  Flags next to --preset change this start only, but the Loop and the draft layer are
+    written into the model's run config (their keys), so a preset that went on saying `loop on` brought an Off back at the next start from it (Docker: `docker exec ... launch --loop off`, then `docker restart`,
+    APP-QA).  Only these three settings, only for a Qwen4 preset, only the ones given.  Returns True when the preset was changed.  Never raises: keeping it is a convenience."""
+    from strata_cli.launch import store
+    given = {k: getattr(a, k) for k in ("loop", "mtp", "drafting") if getattr(a, k, None)}
+    if not given or not getattr(a, "preset", None):
+        return False
+    try:
+        saved = store.load(a.preset, missing_ok=True)
+        if saved is None or saved.family != S.QWEN4_FAMILY:
+            return False
+        changed = False
+        for key, value in given.items():
+            if getattr(saved, key, None) != value:
+                setattr(saved, key, value)
+                changed = True
+        if changed:
+            store.save(saved, saved.name or a.preset)
+        return changed
+    except Exception:                                       # noqa: BLE001
+        return False
+
+
 def final_hint_lines(s, preset_saved: bool) -> list[str]:
     """The last lines of a flag launch: how to connect an app and how to stop.  `--preset "<name>"` is suggested only when a preset by that name exists
     (--preset NAME, or --save-preset NAME); otherwise the plain command, and how to keep the settings."""
@@ -1168,7 +1192,8 @@ def run_launch(a: argparse.Namespace) -> int:
             saved = store.save(s, s.name)
             store.touch_used(saved.name)
         elif a.preset:
-            store.touch_used(a.preset)                      # flags next to --preset change this start only
+            store.touch_used(a.preset)                      # flags next to --preset change this start only ...
+            keep_drafter_choices(a)                         # ... except Qwen4's Loop and draft layer, which are saved in the run config and so stay in the preset too
         if not result.serving:
             if machine:
                 print(json.dumps({"schema_version": 1, "ok": True, "serving": False, "name": s.name, "profile": result.profile,

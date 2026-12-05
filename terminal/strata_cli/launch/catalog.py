@@ -501,7 +501,7 @@ class Catalog:
             return list(ling32_family.CONTEXTS)
         if family == "qwen4-35b-a3b":
             from strata_control import qwen4_fit
-            return qwen4_fit.contexts_for(model)                 # 1M for the UD GGUF builds, 512K for the .strata builds (one maximum per source)
+            return qwen4_fit.contexts_for(model)                 # one maximum per source (qwen4_fit.contexts_for: 1M for every build today)
         return self.contexts()
 
     def recommendation(self, hw: dict | None = None) -> dict:

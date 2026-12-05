@@ -324,6 +324,11 @@ class StrataServe(unittest.TestCase):
     CFG = {"exe": "component:strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-compact",
            "args": ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "C:/m/Qwen4-35B-A3B-PLE-Q4.gguf", "--max-ctx", "32768"]}
 
+    def setUp(self):
+        patcher = mock.patch.object(F, "wddm_card", return_value=False)      # the argument lists below are the engine's default start: whatever card this computer has (WddmReserve has its own tests)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_the_program_and_the_build(self):
         self.assertTrue(K.is_strata_q4_exe("C:/engine/shapes/q4_lite/strata-q4-lite.exe"))
         self.assertTrue(K.is_strata_q4_exe("/opt/strata-q4-lite"))
@@ -334,7 +339,7 @@ class StrataServe(unittest.TestCase):
         self.assertFalse(K.is_strata_build({"arch": "ling32", "model_name": "ling-3.2-air-sq-96"}))
 
     def test_only_the_flags_the_engine_takes_go_to_it(self):
-        cfg = {**self.CFG, "args": [*self.CFG["args"], "--mtp", "C:/m/M.strata", "--vision", "C:/m/V.strata", "--loop-adapter", "C:/m/L", "--loop-passes", "2", "--loop-coda", "compact", "--loop-direct-t1", "--spec", "3", "--pool-workers", "4", "--device", "1", "--foo", "x"]}
+        cfg = {**self.CFG, F.LOOP_CONFIG_KEY: "C:/m/L", "args": [*self.CFG["args"], "--mtp", "C:/m/M.strata", "--vision", "C:/m/V.strata", "--loop-adapter", "C:/m/L", "--loop-passes", "2", "--loop-coda", "compact", "--loop-direct-t1", "--spec", "3", "--pool-workers", "4", "--device", "1", "--foo", "x"]}
         with mock.patch("builtins.print") as pr:
             args = server.engine_args(cfg, "C:/e/strata-q4-lite.exe", announce=True)
         self.assertEqual(args, ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "C:/m/Qwen4-35B-A3B-PLE-Q4.gguf", "--max-ctx", "32768", "--mtp", "C:/m/M.strata", "--loop-adapter", "C:/m/L", "--loop-passes", "2",
@@ -428,6 +433,71 @@ class StrataServe(unittest.TestCase):
         K.refuse(eng, {"min_p": 0.1, "presence_penalty": 1.5})                     # these pass
         other = mock.Mock(q4s_engine=False)
         K.refuse(other, {"logprobs": True, "top_logprobs": 2})                       # not this engine: the others' own rules apply
+
+
+class WddmReserve(unittest.TestCase):
+    """ELASTIC's RTX 5070 run: the engine's default reserve of 640 MB lets the display driver page when another app takes about 1.4 GB (prompt reading 3.5 s -> 29-44 s).  On a Windows display card
+    (WDDM) the .strata builds start with `--vram-reserve 1536` (MB, the engine's existing flag); Linux, a Mac and a TCC / headless card keep the engine's default."""
+
+    CFG = {"exe": "component:strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-compact", "backend": "cuda",
+           "args": ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "C:/m/Qwen4-35B-A3B-PLE-Q4.gguf", "--max-ctx", "32768"]}
+
+    def start(self, cfg=None, *, windows, models):
+        real = F.wddm_card                                                    # the real rule, with this computer's OS and cards stood in
+        with mock.patch.object(F, "wddm_card", side_effect=lambda device=None, **kw: real(device, windows=windows, models=models)):
+            return K.strata_engine_args(cfg or self.CFG, None, announce=False)
+
+    def test_windows_display_card_gets_1536(self):
+        args = self.start(windows=True, models=["WDDM"])
+        self.assertEqual(args[-2:], ["--vram-reserve", "1536"])
+        self.assertEqual(args.count("--vram-reserve"), 1)
+
+    def test_linux_gets_the_engines_default(self):
+        args = self.start(windows=False, models=["N/A"])
+        self.assertNotIn("--vram-reserve", args)
+        self.assertNotIn("--vram-reserve", self.start(windows=False, models=["WDDM"]))      # (a WDDM answer cannot come from Linux, and would still not be used)
+
+    def test_a_tcc_or_headless_card_keeps_the_default(self):
+        for kind in ("TCC", "MCDM", "[N/A]", ""):
+            self.assertNotIn("--vram-reserve", self.start(windows=True, models=[kind]), kind)
+        self.assertNotIn("--vram-reserve", self.start(windows=True, models=[]))             # nvidia-smi cannot say: the default
+
+    def test_a_mac_and_amd_keep_the_default(self):
+        self.assertEqual(F.vram_reserve_args("metal", None, windows=True, models=["WDDM"]), [])
+        self.assertEqual(F.vram_reserve_args("hip", None, windows=True, models=["WDDM"]), [])
+        self.assertEqual(F.vram_reserve_args("cuda", None, windows=True, models=["WDDM"]), ["--vram-reserve", "1536"])
+        self.assertEqual(F.vram_reserve_args("cuda", None, windows=False, models=["WDDM"]), [])
+
+    def test_the_card_the_start_uses_decides(self):
+        self.assertEqual(F.vram_reserve_args("cuda", 1, windows=True, models=["TCC", "WDDM"]), ["--vram-reserve", "1536"])
+        self.assertEqual(F.vram_reserve_args("cuda", 0, windows=True, models=["TCC", "WDDM"]), [])
+        cfg = {**self.CFG, "args": [*self.CFG["args"], "--device", "0"]}
+        self.assertNotIn("--vram-reserve", self.start(cfg, windows=True, models=["TCC", "WDDM"]))
+
+    def test_the_persons_own_reserve_stays(self):
+        cfg = {**self.CFG, "args": [*self.CFG["args"], "--vram-reserve", "2048"]}
+        args = self.start(cfg, windows=True, models=["WDDM"])
+        self.assertEqual(args.count("--vram-reserve"), 1)
+        self.assertEqual(args[args.index("--vram-reserve") + 1], "2048")
+
+    def test_the_engine_takes_the_flag(self):
+        self.assertIn("--vram-reserve", F.STRATA_SERVE_FLAGS)                                 # (the existing flag, MB; not the -mib alias)
+        self.assertNotIn("--vram-reserve-mib", F.STRATA_SERVE_FLAGS)
+
+
+_PATCHES = []
+
+
+def setUpModule():
+    # the fixtures name files that are not on this disk (C:/m/...): the optional parts and the prepared files count as whole here; test_qwen4_missing_files.py covers the missing case
+    for p in (mock.patch.object(F, "mtp_files_missing", return_value=None), mock.patch.object(K, "mmproj_gone", return_value=False), mock.patch.object(F, "required_files_missing", return_value=[])):
+        p.start()
+        _PATCHES.append(p)
+
+
+def tearDownModule():
+    for p in _PATCHES:
+        p.stop()
 
 
 if __name__ == "__main__":

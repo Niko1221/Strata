@@ -310,13 +310,13 @@ class Notices(unittest.TestCase):
 
     def test_a_short_pc_and_a_too_big_build_are_warnings(self):
         out = S.check_qwen4(S.LaunchSettings(family=FAM, model="Ultra"), vram_gb=12, ram_gb=16, vendor="nvidia", cards=[{"vendor": "nvidia", "arch": 86, "vram_gb": 12}])
-        self.assertTrue(out)
-        self.assertTrue(all(n.level == "warn" for n in out))
+        self.assertTrue(all(n.level == "warn" for n in out))                                 # never an error; 0.2.26.1: no memory-plan or fit paragraph for a short PC
+        self.assertFalse(any("memory" in n.text.lower() and "needs" in n.text.lower() for n in out))
 
     @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_the_engine_table_speaks_for_old_and_new_cards(self):
         old = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=16, ram_gb=64, vendor="nvidia", cards=[{"vendor": "nvidia", "arch": 70, "vram_gb": 16}])
-        self.assertTrue(any("plain kernels" in n.text for n in old))
+        self.assertFalse(any("plain kernels" in n.text for n in old))                       # 0.2.26.1: no slower-kernels paragraph
         none = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=16, ram_gb=64, vendor="amd", cards=[{"vendor": "amd", "arch": "gfx1103", "vram_gb": 16}])
         self.assertTrue(any("not offered" in n.text for n in none))
         strix = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=96, ram_gb=32, unified=True, vendor="amd", cards=[{"vendor": "amd", "arch": "gfx1151", "vram_gb": 96}])
@@ -348,11 +348,11 @@ class GgufBuild(unittest.TestCase):
         cards = [{"vendor": "nvidia", "arch": 89, "vram_gb": 24}]
         out = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL", ple="q8", loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
         texts = [n.text for n in out]
-        self.assertTrue(any("community-supported" in t for t in texts))
+        self.assertFalse(any("community-supported" in t for t in texts))                    # 0.2.26.1: no paragraph about the build
         self.assertTrue(any("--ple is not used" in t for t in texts))
         self.assertIn(F.LOOP_HELP, texts)
         short = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL"), vram_gb=12, ram_gb=16, vendor="nvidia", cards=[{"vendor": "nvidia", "arch": 89, "vram_gb": 12}])
-        self.assertTrue(any("needs about" in n.text for n in short))
+        self.assertFalse(any("needs about" in n.text for n in short))                       # no fit paragraph
         self.assertFalse(any("needs about" in n.text for n in out))
 
     def test_adopt_writes_the_gguf_arguments(self):
@@ -434,7 +434,7 @@ class Quants(unittest.TestCase):
                 menu = cat.contexts_for(FAM, b)
                 self.assertIn(524288, menu, b)                                              # 512K
                 self.assertEqual(menu, qwen4_fit.contexts_for(b), b)                              # one maximum per source: 1M for the GGUF builds, 512K for the .strata builds
-                self.assertEqual(1048576 in menu, b in F.GGUF_BUILDS, b)
+                self.assertEqual(1048576 in menu, b in F.GGUF_BUILDS, b)                    # 1M for the GGUF builds; the .strata tiers stop at 512K with the released engines (qwen4_family.ENGINE_FEATURE_MIN)
                 self.assertEqual(cat.model_name_of(FAM, b), "qwen4-35b-a3b-" + b.lower())
                 self.assertEqual(cat.model_folder(Path(d), FAM, b), Path(d) / "models" / FAM)   # one folder for every build: the shared shard 2 and picture reader are found
             self.assertEqual(S.context_label(524288), "512K")
@@ -461,9 +461,9 @@ class Quants(unittest.TestCase):
             with self.subTest(build=b), tempfile.TemporaryDirectory() as td:
                 td = Path(td)
                 trunk = td / F.gguf_trunk_view(b)
-                for name in (trunk.name, F.LOOP_FILE, F.GGUF_FILES["shard2"][0]):
+                for name in (trunk.name, F.LOOP_FILE, F.gguf_files(b)["shard2"][0]):
                     (td / name).write_bytes(b"x")
-                base = {**BASE, "model_name": F.model_key(b), "args": ["--native", str(trunk), "--native-dense-gguf", str(trunk), "--ple-gguf", str(td / F.GGUF_FILES["shard2"][0]), "--kv", "int8",
+                base = {**BASE, "model_name": F.model_key(b), "args": ["--native", str(trunk), "--native-dense-gguf", str(trunk), "--ple-gguf", str(td / F.gguf_files(b)["shard2"][0]), "--kv", "int8",
                                                                       "--max-context", "131072", "--spec", "2"]}
                 for ctx in (524288, 1048576):
                     chosen = S.LaunchSettings(family=FAM, model=b, port=8123, context=ctx, loop="on")
@@ -486,9 +486,9 @@ class Quants(unittest.TestCase):
                 for name in (model.name, F.LOOP_FILE):
                     (td / name).write_bytes(b"x")
                 base = {**BASE, "model_name": F.model_key(b), "args": ["--native", str(model), "--ctx", "32768"]}
-                for ctx in (524288, 1048576):                   # one maximum per source: a 1M ask is written as 512K for a .strata build
+                for ctx in (524288, 1048576):                   # one maximum per source: the .strata tiers stop at 512K with the released engines (qwen4_fit.max_context_for)
                     chosen = S.LaunchSettings(family=FAM, model=b, port=8123, context=ctx, loop="on")
-                    self.assertEqual(value(R.apply_choices(base, chosen)["args"], "--max-ctx"), "524288", b)
+                    self.assertEqual(value(R.apply_choices(base, chosen)["args"], "--max-ctx"), str(min(ctx, qwen4_fit.max_context_for(b))), b)
                     cfg = R.derive_config(base, chosen, bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
                     self.assertEqual(cfg[F.LOOP_CONFIG_KEY], str(td / F.LOOP_FILE), b)
 
@@ -498,7 +498,7 @@ class Quants(unittest.TestCase):
                 td = Path(td)
                 folder = td / "models" / FAM
                 folder.mkdir(parents=True)
-                for name in (F.gguf_trunk_view(b), F.GGUF_FILES["shard2"][0], F.GGUF_FILES["mmproj"][0]):
+                for name in (F.gguf_trunk_view(b), F.gguf_files(b)["shard2"][0], F.GGUF_FILES["mmproj"][0]):
                     (folder / name).write_bytes(b"x")
                 (folder / F.GGUF_MTP_RT).mkdir()
                 tag = F.model_key(b)
@@ -509,7 +509,7 @@ class Quants(unittest.TestCase):
                                            pack_name=tag)
                 self.assertEqual(problems, [], b)
                 self.assertEqual(value(cfg["args"], "--native"), str(folder / F.gguf_trunk_view(b)))
-                self.assertEqual(value(cfg["args"], "--ple-gguf"), str(folder / F.GGUF_FILES["shard2"][0]))
+                self.assertEqual(value(cfg["args"], "--ple-gguf"), str(folder / F.gguf_files(b)["shard2"][0]))
                 self.assertEqual(value(cfg["args"], "--max-context"), "1048576")
                 self.assertEqual(cfg["model_name"], tag)
                 self.assertEqual(cfg["exe"], "component:strata-q4-lite")
@@ -524,10 +524,10 @@ class Quants(unittest.TestCase):
         for b in F.GGUF_BUILDS:
             out = S.check_qwen4(S.LaunchSettings(family=FAM, model=b, ple="q8"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=self.CARD)
             texts = [n.text for n in out]
-            self.assertTrue(any(F.gguf_title(b) in t and "community-supported" in t for t in texts), (b, texts))
+            self.assertFalse(any("community-supported" in t for t in texts), (b, texts))
             self.assertTrue(any("--ple is not used" in t and b in t for t in texts), b)
             short = S.check_qwen4(S.LaunchSettings(family=FAM, model=b), vram_gb=8, ram_gb=16, vendor="nvidia", cards=[{"vendor": "nvidia", "arch": 89, "vram_gb": 8}])
-            self.assertTrue(any("needs about" in n.text and b in n.text for n in short), b)               # a warning, never an error
+            self.assertFalse(any("needs about" in n.text for n in short), b)                              # no fit paragraph; never an error
             self.assertTrue(all(n.level == "warn" for n in short), b)
         small = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-IQ3_XXS", context=131072), vram_gb=12, ram_gb=64, vendor="nvidia", cards=[{"vendor": "nvidia", "arch": 89, "vram_gb": 12}])
         self.assertFalse(any("needs about" in n.text for n in small))                                    # 12 GB with 64 GB of RAM: the smallest quant fits the memory plan
@@ -544,7 +544,7 @@ class Quants(unittest.TestCase):
                 cat.installed_config.return_value = None
                 st = modelstate.assess(cat, FAM, b, vision="on", data_dir=td, rows=[], mtp="auto", use_installed=False)
                 self.assertEqual([p.kind for p in st.parts], ["weights", "mtp", "mmproj"], b)
-                (folder / F.GGUF_FILES["shard2"][0]).write_bytes(b"x")                              # the shared shard 2 alone does not complete this quant
+                (folder / F.gguf_files(b)["shard2"][0]).write_bytes(b"x")                              # a shard 2 alone does not complete this quant
                 (folder / F.GGUF_FILES["mmproj"][0]).write_bytes(b"x")
                 self.assertIn("weights", [p.kind for p in modelstate.assess(cat, FAM, b, vision="on", data_dir=td, rows=[], mtp="off", use_installed=False).parts], b)
                 (folder / F.gguf_files(b)["shard1"][0]).write_bytes(b"x")
@@ -748,7 +748,7 @@ class StrataFlagsComing(unittest.TestCase):
         note = F.coming_note("Compact", "cuda")
         self.assertIn("picture reading", note)
         self.assertNotIn("draft layer", note)                                               # the draft layer is ready: only pictures are coming
-        self.assertTrue(any(n.text == note for n in out))
+        self.assertFalse(any(n.text == note for n in out))                                   # 0.2.26.1: not said in the launcher (the model starts, pictures off)
         gguf = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
         self.assertFalse(any(n.text in (note, F.STRATA_COMING_NOTE) for n in gguf))        # the GGUF build is unchanged
         with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY):
