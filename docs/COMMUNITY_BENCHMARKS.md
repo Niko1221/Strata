@@ -20,6 +20,18 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-05: 2x mixed generation - RTX 4070 Ti 12 GB (sm_89) + RTX 2080 Ti 22 GB (sm_75, PCIe 3.0 x4), i7-13700K, 62.6 GiB RAM](bench-results/2026-12-05-community-2x-4070ti-2080ti-qwen4-35b-a3b-ud-q5-k-xl/README.md):
+  Qwen4-35B-A3B **UD-Q5_K_XL**, 131,072-token context, layer split across both cards (`--layer-split auto`),
+  `--kv int8`, MTP draft layer (`--spec 3`); chat decode **127.4** tok/s and first token 0.28 s,
+  prompt **2 267.2** tok/s at 4K / **2 836.2** at 16K / **2 895.9** at 32K, agent session decode 128.5 tok/s
+  with 71.3 % conversation-cache hits. The two cards hold 10,131 of the 10,240 profiled expert pairs, so almost
+  nothing is read from RAM. Notes that sm_75 is built for this model but not yet run with it by the maintainers,
+  and that `--pipeline-windows 2` measured -14 % decode here.
+- [2026-12-05: same PC, Qwen4-35B-A3B **UD-Q8_K_XL** as the second arm](bench-results/2026-12-05-community-2x-4070ti-2080ti-qwen4-35b-a3b-ud-q8-k-xl/README.md):
+  identical hardware, settings and draft layer; chat decode **106.4** tok/s, prompt **891.8** / **1 076.8** /
+  **1 107.1** tok/s at 4K / 16K / 32K, agent decode 105.7 tok/s. The larger quant keeps only 7,313 of the
+  10,240 expert pairs on the cards and reads the rest from RAM over the 3.3 GB/s link, which costs it most of
+  its prompt throughput; MTP acceptance was 66-85 %.
 - [2026-12-04: 2x Tesla PG500-216 + 1x Tesla V100-PCIE-32GB (sm_70), dual Xeon E5-2696 v3, 128 GiB RAM](bench-results/2026-12-04-community-3x-tesla-32gb-qwen4-35b-a3b/README.md):
   engine built from the qwen4 bring-up (PR #7774, 0.1.73, q4_lite/sm_70), Qwen4-35B-A3B Unsloth
   UD-Q8_K_XL with the PLE shard and the converted MTP sidecar, 262,144-token context; standard

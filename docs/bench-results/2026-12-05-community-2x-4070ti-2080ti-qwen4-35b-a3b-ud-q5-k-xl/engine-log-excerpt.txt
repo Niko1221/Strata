@@ -1,0 +1,40 @@
+[strata] 2026-12-05 21:09:39 engine started: <home>/.local/share/strata/components/shapes/q4_lite/engine/0.1.74-linux-x86_64-cuda-cuda13/strata --serve --pack <data>/Strata-data/packs/qwen4-35b-a3b-ud-q5_k_xl --native <data>/Strata-data/models/qwen4-35b-a3b/trunk40-UD-Q5_K_XL.gguf --native-dense-gguf <data>/Strata-data/models/qwen4-35b-a3b/trunk40-UD-Q5_K_XL.gguf --ple-gguf <data>/Strata-data/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf --expert-profile <data>/Strata-data/models/qwen4-35b-a3b/expert-profile-40x256.bin --expert-cache auto --prefill 4096 --vram-reserve-mib 512 --kv int8 --max-context 131072 --kv-resident 32768 --layer-split auto --conversation-cache-mib 11776 --mtp <data>/Strata-data/models/qwen4-35b-a3b/mtp-rt --spec 3 --spec-min-p 0.5
+strata generate: memory guard: limit 62.6 GiB (source: meminfo), current 2.4 GiB, reclaimable cache credited 0.0 GiB; available 60.2 GiB (MemAvailable 60.2 GiB), floor 2560 MiB
+strata generate: layer split across 2 GPUs: CUDA0, then CUDA1 (split auto)
+strata generate: PCIe probe: 21.4 GB/s host->device (best of 21.4 21.4 21.4 21.4) -> pcie_frac 0.55 (default 0.55)
+strata generate: native pack: <data>/Strata-data/packs/qwen4-35b-a3b-ud-q5_k_xl experts (largest blob 2.58 MB), token embedding Q6_K in mapped host memory (398 MiB, 0.1 s)
+strata generate: --ple-io ram chosen by the residency policy (the table is 14.3 GiB, the expert arena still to fill 22.5 GiB and 59.3 GiB of RAM is available; STRATA_PLE_AUTO_RAM=0 keeps the direct reads, --ple-io direct forces them)
+strata generate: PLE table locked in RAM (--ple-io ram chosen by the residency policy) in 4.4 s
+strata generate: layer split: CUDA1 PCIe probe 3.3 GB/s (best of 3.3 3.3 3.3 3.3) -> pcie_frac 0.09
+strata generate: profile <data>/Strata-data/models/qwen4-35b-a3b/expert-profile-40x256.bin: 10240 ranked pairs, built for 10240 slots
+strata generate: layer split auto: CUDA0 60 SMs at 2.61 GHz -> 0.46 ms per layer, 7.80 GiB free before its session carve
+strata generate: layer split auto: CUDA1 68 SMs at 1.65 GHz -> 0.65 ms per layer, 19.06 GiB free before its session carve
+strata generate: layer split auto: CUDA0 link 21.6 GB/s -> miss cost x1.00
+strata generate: layer split auto: CUDA1 link 3.3 GB/s -> miss cost x6.52
+strata generate: layer split auto: K=17 - predicted 22.9 ms per decode window; the caches hold 9966 of 10240 profiled pairs (~99.9% of the routed mass), best of 38 placements
+strata generate: layer split: CUDA0 keeps only its own layers' dense weights (2.10 GiB in all): CUDA0 0-16 (1233 MiB freed) (the later cards trim in late_weights)
+strata generate: layer split: CUDA1 loads the dense weights of layers 17-39 only
+strata generate: layer split: CUDA1 holds its weights; 19.48 GiB free (its session follows)
+strata generate: KV streaming: 32768 of 131072 cells per QSA layer in VRAM, the K/V in 0.52 GiB of pinned RAM
+strata generate: layer split: CUDA1 holds its weights, session [17, 40) and the head; 18.61 GiB free
+strata mtp: draft layer loaded (native Q8_0/Q8_0), 926 MiB of VRAM (experts 816, dense 66), files read in 0.58 s (1532 MiB/s)
+strata generate: GPU 0: NVIDIA GeForce RTX 4070 Ti, compute capability 8.9
+strata prefill: warmed the BF16 and FP16 GEMM libraries on GPU 0 in 4347 ms (STRATA_PREFILL_WARM=0 skips)
+strata generate: expert arena read through the file cache (buffered (not Windows))
+strata generate: expert arena: cudaHostRegister PORTABLE ok; MAP_HUGETLB unavailable (needed 11514 2 MiB pages, vm.nr_hugepages=0); transparent huge pages are on for every mapping (THP always): MADV_HUGEPAGE not requested
+strata generate: CPU pool tasks/phase: 48 (automatic), participating threads: 16
+strata generate: CPU pool: 15 workers by default (16 physical cores, 24 logical processors; bounded by every physical core but the host's)
+strata generate: expert cache auto: 9.50 GiB free, 512 MiB reserved (+0 MiB for the draft head, +256 MiB for what is allocated after the cache) -> 3983 slots
+strata generate: expert cache 4080 slots, 8.75 GiB of VRAM; policy is
+strata generate: pre-filled 4080 of 4080 slots from the profile in 0.4 s (22067 MB/s); slot 0 verified
+strata generate: layer split, CUDA1: 17.52 GiB free of 21.50, room for experts 16.67 GiB
+strata generate: layer split: CUDA1 runs layers 17-39, expert cache 5888 slots (13.15 GiB), 5888 of its 5888 profiled pairs; slot 0 verified
+strata generate: layer split: CUDA0 runs layers 0-16
+strata generate: layer split auto: L2 probe: the split is startable on the live free figures
+strata serve: layer split of two cards: the CPU prefill share is armed by default, as on one card (STRATA_SPLIT_CPU_SHARE=0 turns it off)
+strata serve: layer split: 97% of the experts resident, the prompt path's streamed ring 96 slots
+strata prefill: warmed the BF16 and FP16 GEMM libraries on GPU 1 in 15 ms (STRATA_PREFILL_WARM=0 skips)
+strata serve: layer split: layers 0-16 (CUDA0), 17-39 (CUDA1), one hand-off per window
+strata serve: adaptive overlap: off: not on a layer split
+strata serve: after the expert cache was written 767 MiB were free; 72 MiB were taken since (priced: 0 MiB of draft head and buffers + 256 MiB for the rest), 72 MiB of it for the rest
+strata serve: decode expert cache hit rate: 95.4% (3634 hits / 3808 lookups)
