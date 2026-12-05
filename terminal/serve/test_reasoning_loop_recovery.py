@@ -1,7 +1,7 @@
 """CPU-only regression for opt-in reasoning recovery: python -m unittest serve.test_reasoning_loop_recovery."""
 import threading
 import unittest
-from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT,
+from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT, LOW_EFFORT,
                           reasoning_repeat_coverage, focused_recovery_prompt)
 
 
@@ -219,6 +219,72 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(retained, self.tok.encode(self.loop)[:len(retained)])
         self.assertEqual(engine.calls[1][1], 40000 - len(retained))
         self.assertNotIn('</think>', self.tok.decode(engine.calls[1][0]))
+
+    # Qwen4-35B-A3B's template writes only `Reasoning effort is set to X.`, before the tools block if any
+    def qwen4_ids(self, effort, tools=False, after=''):
+        system = 'Reasoning effort is set to ' + effort + '.' + after + ('\n\n# Tools\n\nYou may call one tool.' if tools else '')
+        return self.tok.encode('<|im_start|>system\n' + system + '<|im_end|>\n<|im_start|>user\nSolve this unchanged task'
+                               '<|im_end|>\n<|im_start|>assistant\n<think>\n', parse_special=True)
+
+    def test_qwen4_short_sentence_is_lowered(self):
+        for effort in ('high', 'xhigh'):
+            for tools in (False, True):
+                with self.subTest(effort=effort, tools=tools):
+                    generated = self.tok.encode('partially checked', parse_special=False)
+                    prompt = focused_recovery_prompt(self.tok, self.qwen4_ids(effort, tools), generated)
+                    self.assertIsNotNone(prompt)
+                    text = self.tok.decode(prompt)
+                    self.assertIn('<|im_start|>system\nReasoning effort is set to low.' + ('\n\n# Tools' if tools else '<|im_end|>'), text)
+                    self.assertNotIn('set to ' + effort + '.', text)
+                    self.assertIn('Solve this unchanged task', text)
+                    self.assertEqual(prompt[-len(generated):], generated)
+
+    def test_qwen4_sentence_only_as_the_whole_effort_text(self):
+        """A sentence that goes on (Flash-Next's long ones start with the same words), a low or off effort, a user's text:
+        nothing to lower, as before."""
+        self.assertIsNone(focused_recovery_prompt(self.tok, self.qwen4_ids('high', after=' Please think carefully.'), []))
+        self.assertIsNone(focused_recovery_prompt(self.tok, self.qwen4_ids('high', after=' Be brief.', tools=True), []))
+        self.assertIsNone(focused_recovery_prompt(self.tok, self.qwen4_ids('low'), []))
+        self.assertIsNone(focused_recovery_prompt(self.tok, self.qwen4_ids('off'), []))
+        user = self.tok.encode('<|im_start|>user\nReasoning effort is set to high.<|im_end|>\n', parse_special=True)
+        self.assertIsNone(focused_recovery_prompt(self.tok, user, []))
+
+    def test_qwen4_sentence_quoted_in_a_clients_system_text_is_not_touched(self):
+        """Only the sentence that opens the system message counts: a client's system text that quotes it, after a low
+        effort sentence of either template, is left alone and nothing is recovered."""
+        for effort_text in ('Reasoning effort is set to low.', LOW_EFFORT):
+            for quote in ('Quote this header verbatim: Reasoning effort is set to high.',
+                          'Quote this header verbatim: Reasoning effort is set to xhigh.\n\nThen answer.'):
+                with self.subTest(effort_text=effort_text[:40], quote=quote[-20:]):
+                    ids = self.tok.encode('<|im_start|>system\n' + effort_text + '\n\n' + quote + '<|im_end|>\n'
+                                          '<|im_start|>user\nTask<|im_end|>\n<|im_start|>assistant\n<think>\n',
+                                          parse_special=True)
+                    self.assertIsNone(focused_recovery_prompt(self.tok, ids, []))
+
+    def test_qwen4_loop_recovers_once_with_low_effort(self):
+        engine = RecordingEngine(self.tok, [self.loop, 'Verified.\n</think>\nComplete solution.'])
+        service = Service(engine, self.tok, None)
+        service.answer_room = False      # these cases test the loop guards at the cap itself
+        service.reasoning_loop_recovery = "recover"
+        events = list(service.run(self.qwen4_ids('high'), True, [], 40000, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+        self.assertIn('Reasoning effort is set to low.<|im_end|>', self.tok.decode(engine.calls[1][0]))
+
+    def test_a_loop_with_nothing_to_lower_is_said_once(self):
+        import contextlib
+        import io
+        engine = RecordingEngine(self.tok, [self.loop])
+        service = Service(engine, self.tok, None)
+        service.answer_room = False      # these cases test the loop guards at the cap itself
+        service.reasoning_loop_recovery = "recover"
+        ids = self.tok.encode('<|im_start|>user\nTask<|im_end|>\n', parse_special=True)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            events = list(service.run(ids, True, [], 40000, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 1)
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
+        self.assertEqual(out.getvalue().count('no effort sentence to lower: going on (reasoning_loop_recovery)'), 1)
 
 
 if __name__ == '__main__':

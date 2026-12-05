@@ -6538,6 +6538,7 @@ class Service:
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+        recovery_skip_said = False                      # a loop found but no effort sentence to lower: said once
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
@@ -6763,6 +6764,11 @@ class Service:
                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
                                             if recover_prompt is not None:
                                                 break
+                                            if not recovery_skip_said:   # the reply goes on as it is: say why nothing happened, once
+                                                recovery_skip_said = True
+                                                print(f"[strata] repeated reasoning detected at {n} tokens "
+                                                      f"(coverage={repeat_coverage:.3f}), but the system prompt has no effort "
+                                                      "sentence to lower: going on (reasoning_loop_recovery)", flush=True)
                                 if budget and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)):
                                     thought += 1
                                     # at a clean point: no tag held back, no character split across tokens
