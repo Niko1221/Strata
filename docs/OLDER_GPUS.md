@@ -138,6 +138,7 @@ sums round differently.
 | `STRATA_DEQUANT_WIDE=0` | sm_61 | on | Back to the old dequantization. |
 | `STRATA_SM61_TABLE=0` | sm_61 | on | Back to the CUDA expert layout and `native_mmvq`. |
 | `STRATA_DENSE_F32=1` | Pascal | off | Large dense GEMMs as `cublasSgemm`. |
+| `STRATA_HC_Q8_WIDE=1` | sm_61, Qwen4 (`q4_lite`) builds | off | Q8_0 hyper-connection down projection with its weights staged by 16-byte loads (bitwise the same output). |
 | `STRATA_BF16_TC=0\|1` | sm_7x | on below sm_75 | BF16 projections on the FP16 tensor cores. |
 | `STRATA_PROMPT_ATTN_OLD=1` | Volta | off | The decode kernel for prompts instead of the Volta kernel. |
 | `STRATA_ATTN_PRE75=0` | sm_70, gfx103x | on | Turns the #540 attention kernel off. `=1` turns it on for another wave32 AMD card. |
@@ -256,6 +257,13 @@ replaces.
 The GEMM route is opt-in because its equality is a property of the cuBLAS build, not of the code. It was measured with cuBLAS
 12.4.5.8 only. Run `gemm_f32_parity` (a build with `-DSTRATA_BUILD_TESTS=ON`; exit 0 = every size bitwise) with your toolkit's
 library before you set it.
+
+A Qwen4 (`q4_lite`) build has one more opt-in for these cards, `STRATA_HC_Q8_WIDE=1`. The default Q8_0 hyper-connection read
+(`STRATA_HC_Q8`) loads its down weights two bytes at a time, because a Q8_0 block is 34 bytes; a thread issues 96 such loads. With the
+switch a warp first copies its rows into shared memory with 16-byte loads (10 loads a thread) and then does the same arithmetic in
+the same order: `hc_q8_wide_parity` compares every output with the default read bit for bit. It covers windows of up to 5 tokens
+(wider ones keep the default kernel) and only the default down kernel, the one a card below sm_80 runs. Measured on a GTX 1080 Ti
+only (GP102, sm_61); a P40 is the same die but was not run. Numbers: [below](#gtx-1080-ti-sm_61-strata_hc_q8_wide).
 
 `STRATA_GR_FAST=1` is slower on the P40 below 5 tokens, and `STRATA_PREFILL_CPU_SHARE=auto` and `STRATA_ADAPT_OVERLAP=1` gave
 nothing there.
