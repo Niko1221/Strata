@@ -156,7 +156,7 @@ private:
     size_t arena_size_ = 0;
     uint8_t* sec4_ = nullptr;
     uint8_t* h_embed_buf_ = nullptr;
-    uint8_t* h_sec4_ = nullptr;        // pinned host block of the experts that do not fit the card (load_experts)
+    std::vector<uint8_t*> h_sec4_;     // pinned host pieces (at most 1 GiB each) of the experts that do not fit the card (load_experts)
     int device_ = 0;
     std::vector<void*> packed_bufs_;
     const uint8_t** slab_tab_ = nullptr;
