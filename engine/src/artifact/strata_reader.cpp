@@ -18,6 +18,11 @@ bool seek_abs(std::FILE* fp, uint64_t off) noexcept {
 #endif
 }
 
+// Section 0 is the manifest: config, tensor tables, tokenizer, chat template - megabytes (Hy4-Flash's is 14.7 MB, hy4_json.h).
+// terminal/strata_control/strata_manifest.py reads no more than 64 MiB of it (MAX_MANIFEST), and neither does this reader: the
+// size a frame declares is the file's number, so it is checked before anything is allocated for it.
+constexpr uint64_t kMaxManifestBytes = 64ull << 20;
+
 }  // namespace
 
 void StrataFileReader::close() {
@@ -88,6 +93,12 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
             return false;
         }
         if (rsize != ZSTD_CONTENTSIZE_UNKNOWN) {
+            if (rsize > kMaxManifestBytes) {
+                err = "Section 0 manifest declares " + std::to_string(rsize) + " bytes, more than the " + std::to_string(kMaxManifestBytes) +
+                      " a manifest may hold";
+                close();
+                return false;
+            }
             manifest_json_.resize(static_cast<size_t>(rsize));
             size_t const dsize = ZSTD_decompress(manifest_json_.data(), manifest_json_.size(), s0.data(), s0.size());
             if (ZSTD_isError(dsize)) {
@@ -106,6 +117,12 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
                 size_t ret = ZSTD_decompressStream(dctx, &out_b, &in_b);
                 if (ZSTD_isError(ret)) {
                     err = std::string("ZSTD stream decompress failed: ") + ZSTD_getErrorName(ret);
+                    ZSTD_freeDCtx(dctx);
+                    close();
+                    return false;
+                }
+                if (out_b.pos > kMaxManifestBytes - manifest_json_.size()) {   // a frame that does not declare its size: the same limit
+                    err = "Section 0 manifest is larger than " + std::to_string(kMaxManifestBytes) + " bytes";
                     ZSTD_freeDCtx(dctx);
                     close();
                     return false;
