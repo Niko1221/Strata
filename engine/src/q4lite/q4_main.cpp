@@ -26,6 +26,7 @@
 #include "q4_kv_elastic.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/kernels/ngram.hpp"
+#include "q4_mtp_reserve.hpp"
 
 #ifdef _WIN32
 #include <io.h>
@@ -40,6 +41,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <numeric>
 #include <sstream>
@@ -339,6 +341,25 @@ int main(int argc, char** argv) {
     if (!f.open(o.model, err)) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
     const Manifest& man = f.man();
     std::printf("model %s tier %s format %s geometry %s, %zu trunk tensors\n", man.model_name.c_str(), man.tier.c_str(), man.format.c_str(), man.geometry.c_str(), man.trunk.size());
+    if (!o.mtp.empty()) {   // CUDA and HIP
+        // The drafter's scratch + KV, its weights and experts, the verify-window graphs and the engine's prefill workspace are allocated AFTER the experts took the card, so they come out of the VRAM reserve,
+        // and the reserve of 1000 MiB above (measured with chunk 256 and a short context on a 12 GB RTX 3060) does not cover them once the chunk is 512 / 1024 or the context is 128K ("MTP init: cudaMalloc (MTP
+        // scratch + KV): out of memory" on a 24 GB card with Balanced and Ultra, "window graph instantiate: out of memory" on a 12 GB one).
+        // The reserve is computed from the settings chosen (q4_mtp_reserve.hpp); when the card cannot hold even that beside the trunk the ladder lowers the slots, then the chunk, then drops the drafter.
+        uint64_t tot_b = 0;
+        const uint64_t free_b = q4_free_device_bytes(o.device, &tot_b);
+        std::error_code fec;
+        const std::uintmax_t file_b = o.model.empty() ? 0 : std::filesystem::file_size(o.model, fec);
+        std::string tier_lc = man.tier;
+        for (char& ch : tier_lc) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        const Q4MtpPlan plan_m = q4_mtp_plan(free_b >> 20, fec ? 0 : static_cast<uint64_t>(file_b >> 20), o.max_tokens, o.chunk_set, o.max_ctx, std::max(1, o.parallel), o.vram_reserve_mb,
+                                             tier_lc.find("ultra") != std::string::npos);
+        for (const std::string& n : plan_m.notes) std::fprintf(stderr, "strata-q4-lite: note: %s\n", n.c_str());
+        o.max_tokens = plan_m.chunk;
+        if (o.parallel > plan_m.slots) o.parallel = plan_m.slots;
+        if (plan_m.drop_mtp) o.mtp.clear();
+        else o.vram_reserve_mb = plan_m.reserve_mib;
+    }
     // ---- pictures: the file's header only (a missing / foreign / truncated file = one line, pictures off, the model runs text).  The card keeps the reader's weights + one picture free of experts.
     Q4Vision vision;
     bool vision_on = false;

@@ -165,3 +165,8 @@ enable_testing()
 add_executable(q4_vision_prompt_test ${engine_root}/tests/q4lite/q4_vision_prompt_test.cpp)
 target_link_libraries(q4_vision_prompt_test PRIVATE q4lite_core)
 add_test(NAME q4_vision_prompt_test COMMAND q4_vision_prompt_test)
+
+# the CUDA reserve of a start with the MTP drafter follows the chunk and the context (header only, no GPU)
+add_executable(q4_mtp_reserve_test ${engine_root}/tests/q4lite/q4_mtp_reserve_test.cpp)
+target_include_directories(q4_mtp_reserve_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME q4_mtp_reserve_test COMMAND q4_mtp_reserve_test)
