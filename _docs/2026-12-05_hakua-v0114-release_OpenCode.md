@@ -134,6 +134,12 @@ files of the two runs:
   (`drafter-offer-7918`, `files-downloads`, `qwen4-family`, `qwen4-loop-*`, `app-update-stuck`,
   `engine-update-model`, `run-config-check`, `pictures-*`, `df2ux-0213`, …).
 
+Per-file baseline of the first newly failing upstream file, `drafter-offer-7918.test.mjs`
+(`H:\Strata\builds\host-drafter-offer.log`): **12 tests, 1 passed, 11 failed**. Its failures are
+behaviour and source-shape assertions for upstream's drafter-offer flow ("mtp: a Load never runs
+the installer for a drafter", the `autoDrafterFor` regex, the `native-drafter-offer` JSX regex),
+i.e. the fork's drafter implementation differs from upstream's by design, not a stale stub.
+
 Fixes made from the triage: the Composer API rewrite (`ux-chat-handoff` 4 pass / 2 skipped), the
 cleanup-guard repairs (5 files), the `--kv` RAM-mode fixture (10/10), the language catalogs, and
 the `control-runtime.mjs` scan/downloads methods. Representative remaining signatures are stale
