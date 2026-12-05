@@ -199,6 +199,13 @@ macro(strata_cuda_prompt_tests)
       # one prompt layer of experts timed on every path the engine can take (MMQ where it is built, the dequantize + FP16 GEMM path with and without
       # the few-row experts, the grouped kernels, the fused kernels where the card has them), hash and error of each against a CPU reference; runs on
       # any card (77 only without one).  The ctest entry is a small smoke run; the grid is `prefill_expert_paths_bench` itself (see its source's head)
+      # the HC write-back kernel (gr_write_norm_rs) at the prompt path's shapes with an output checksum (tests/hip/prefill_gr_write_bench.cpp: plain
+      # CUDA runtime calls; not a ctest)
+      add_executable(prefill_gr_write_bench tests/hip/prefill_gr_write_bench.cpp)
+      target_link_libraries(prefill_gr_write_bench PRIVATE strata_prefill ${_strata_gpu_runtime_target})
+      # the HC up projection + mix epilogue (gr_upmix) at the prompt path's shapes with an output checksum (not a ctest)
+      add_executable(prefill_gr_upmix_bench tests/cuda/prefill_gr_upmix_bench.cpp)
+      target_link_libraries(prefill_gr_upmix_bench PRIVATE strata_prefill ${_strata_gpu_runtime_target})
       add_executable(prefill_expert_paths_bench tests/cuda/prefill_expert_paths_bench.cpp)
       target_link_libraries(prefill_expert_paths_bench PRIVATE strata_prefill ${_strata_pf_tests_lib} $<TARGET_NAME_IF_EXISTS:strata_quant> ggml-base ${_strata_gpu_runtime_target})
       add_test(NAME prefill_expert_paths_bench COMMAND prefill_expert_paths_bench --quick)

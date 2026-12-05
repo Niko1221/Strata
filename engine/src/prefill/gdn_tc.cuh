@@ -71,18 +71,19 @@ constexpr size_t kTcTiBytes = (size_t) GTC_NB * HV * 2 * GCH * GCH * 2, kTcTeByt
                  kTcPiBytes = (size_t) GTC_NB * HV * 2 * GCH * GCH * 2;
 // the frozen total is Flash-Next's (HK 16, HV 48); any other shape is sized by the formulas above
 static_assert(HV != 48 || HK != 16 || kTcTiBytes + kTcTeBytes + kTcScBytes + kTcKqBytes + kTcPiBytes == 60305408, "gdn_tc.cuh: the scratch plan");
-// allocated on first use and kept, as gdn_chunk_scratch (kernels.cu); ti == nullptr when the card had no room
-GtcScratch gdn_tc_scratch() {
-    static unsigned char* bufs[64] = {};
+// allocated on first use and kept, as gdn_chunk_scratch (kernels.cu); ti == nullptr when the card had no room.  `set` 1: a second
+// set, for the prep of the next super-block while the scan reads this one (gdn_rec_tc's overlap)
+GtcScratch gdn_tc_scratch(int set = 0) {
+    static unsigned char* bufs[2][64] = {};
     GtcScratch r = {nullptr, nullptr, nullptr, nullptr, nullptr};
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return r; }
-    if (bufs[dev] == nullptr && cudaMalloc((void**) &bufs[dev], kTcTiBytes + kTcTeBytes + kTcScBytes + kTcKqBytes + kTcPiBytes) != cudaSuccess) {
+    if (set < 0 || set > 1 || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return r; }
+    if (bufs[set][dev] == nullptr && cudaMalloc((void**) &bufs[set][dev], kTcTiBytes + kTcTeBytes + kTcScBytes + kTcKqBytes + kTcPiBytes) != cudaSuccess) {
         cudaGetLastError();
-        bufs[dev] = nullptr;
+        bufs[set][dev] = nullptr;
         return r;
     }
-    unsigned char* p = bufs[dev];
+    unsigned char* p = bufs[set][dev];
     r.ti = reinterpret_cast<uint16_t*>(p);
     r.te = reinterpret_cast<float*>(p + kTcTiBytes);
     r.sc = reinterpret_cast<float4*>(p + kTcTiBytes + kTcTeBytes);
