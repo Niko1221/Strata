@@ -6,9 +6,12 @@
 """
 from __future__ import annotations
 
+import io
 import sys
+import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 TERMINAL = Path(__file__).resolve().parents[1]
 if str(TERMINAL) not in sys.path:
@@ -38,6 +41,16 @@ def decode(ids):
 
 def splice(prompt, resident):
     return D.splice_resident(prompt, resident, im_start=S, im_end=E, think_end=TE, assistant=[A], decode=decode)
+
+
+def why(prompt, resident, user=None):
+    return D.splice_resident_why(prompt, resident, im_start=S, im_end=E, think_end=TE, assistant=[A], decode=decode, user=user)[1]
+
+
+def splice_u(prompt, resident):
+    return D.splice_resident(prompt, resident, im_start=S, im_end=E, think_end=TE, assistant=[A], decode=decode, user=[USR])
+
+
 
 
 HEAD = [S, SYS] + w("effort xhigh") + [E, NL, S, USR] + w("read it") + [E, NL, S, A, T]       # the first request's prompt ends in <think>
@@ -110,11 +123,97 @@ class Splice(unittest.TestCase):
         prompt = HEAD + SENT
         self.assertIs(splice(prompt, []), prompt)
         self.assertIs(splice(prompt, None), prompt)
+        self.assertEqual(why(prompt, []), "nothing held")
+
+    def test_an_answer_that_quotes_the_closing_tag_is_compared_from_the_first_one(self):
+        resident = HEAD + w("think") + [TE] + w("Write the ") + [TE] + w(" tag.") + [E]          # the answer itself has a literal </think>
+        same = HEAD + [TE] + w("Write the ") + [TE] + w(" tag.") + [E] + RESULT
+        self.assertEqual(splice(same, resident), resident + RESULT)
+        edited = HEAD + [TE] + w("Write a ") + [TE] + w(" tag.") + [E] + RESULT                 # the client changed the text BEFORE the literal tag
+        self.assertIs(splice(edited, resident), edited)
+        self.assertIn("sent back changed", why(edited, resident))
+
+    def test_a_reply_the_client_prefills_is_read_again(self):
+        resident = HEAD + REPLY
+        prompt = HEAD + [TE] + w("<tool_call>")                       # the last assistant turn is the client's prefill: no <|im_end|> after the parting
+        self.assertIs(splice(prompt, resident), prompt)
+        self.assertIn("prefills", why(prompt, resident))
+
+    def test_a_client_copy_without_the_closing_tag_is_read_again(self):
+        resident = HEAD + REPLY
+        prompt = HEAD + w("<tool_call>read</tool_call>") + [E] + RESULT
+        self.assertIs(splice(prompt, resident), prompt)
+        self.assertIn("without </think> (client)", why(prompt, resident))
+
+    def test_the_reason_names_the_turn_they_part_in(self):
+        resident = HEAD + REPLY + RESULT
+        prompt = HEAD + SENT + [NL, S, TOOL] + w("other text") + [E, NL, S, A, T]
+        self.assertIn("in a tool turn", why(prompt, resident))
+        self.assertEqual(why(HEAD + SENT + RESULT, HEAD + REPLY), "1 reply turn(s) put back")
+        self.assertEqual(why(HEAD + REPLY + RESULT, HEAD + REPLY), "extends what is held")
+
+
+
+class MovedUserTurn(unittest.TestCase):
+    """DevMind sends its scratchpad as a user message right before the LAST message of every request, so it moves on every turn (job-22: zero reuse).  A held user turn
+    the client sent again, word for word, once further on, stays where the engine holds it; the client's turns are all there, once each."""
+    BASE = [S, SYS] + w("effort xhigh") + [E, NL, S, USR] + w("the task") + [E, NL]
+    PAD = [S, USR] + w("--- CURRENT SCRATCHPAD ---\nnotes\n---") + [E, NL]
+    GEN = [S, A, T]
+
+    def tool(self, text):
+        return [S, TOOL] + w(text) + [E, NL]
+
+    def made(self, call):
+        return w("reasoning about " + call) + [TE] + w(f"<tool_call>{call}</tool_call>") + [E]
+
+    def sent(self, call):
+        return [S, A, T, TE] + w(f"<tool_call>{call}</tool_call>") + [E, NL]
+
+    def test_the_scratchpad_the_client_moves_on_every_request_stays_where_it_was(self):
+        r1 = self.tool("result one")
+        resident = self.BASE + self.PAD + r1 + self.GEN + self.made("a")             # request 1: the scratchpad before its last message, and the reply
+        r2 = self.tool("result two")
+        prompt = self.BASE + r1 + self.sent("a") + self.PAD + r2 + self.GEN          # request 2: the client moved it before ITS last message
+        out = splice_u(prompt, resident)
+        self.assertEqual(out, resident + [NL] + r2 + self.GEN)
+        self.assertEqual(sorted(out), sorted(prompt + w("reasoning about a")))   # every turn of the client's once (the reply's reasoning added), nothing else
+        self.assertIn("1 user turn(s) the client moved kept where they were", why(prompt, resident, [USR]))
+        resident2 = out + self.made("b")                                            # request 3: moved again, both replies sent back without reasoning
+        r3 = self.tool("result three")
+        prompt3 = self.BASE + r1 + self.sent("a") + r2 + self.sent("b") + self.PAD + r3 + self.GEN
+        self.assertEqual(splice_u(prompt3, resident2), resident2 + [NL] + r3 + self.GEN)
+
+    def test_a_changed_scratchpad_is_read_again(self):
+        resident = self.BASE + self.PAD + self.tool("result one") + self.GEN + self.made("a")
+        pad2 = [S, USR] + w("--- CURRENT SCRATCHPAD ---\nnew notes\n---") + [E, NL]
+        prompt = self.BASE + self.tool("result one") + self.sent("a") + pad2 + self.tool("result two") + self.GEN
+        self.assertIs(splice_u(prompt, resident), prompt)
+        self.assertIn("in a tool turn where the engine holds a user turn", why(prompt, resident, [USR]))
+
+    def test_a_turn_the_client_dropped_is_never_put_back(self):
+        note = [S, USR] + w("one-shot harness note") + [E, NL]
+        resident = self.BASE + note + self.tool("result one") + self.GEN + self.made("a")
+        prompt = self.BASE + self.tool("result one") + self.sent("a") + self.tool("result two") + self.GEN
+        self.assertIs(splice_u(prompt, resident), prompt)
+
+    def test_two_copies_further_on_are_read_again(self):
+        resident = self.BASE + self.PAD + self.tool("result one") + self.GEN + self.made("a")
+        prompt = self.BASE + self.tool("result one") + self.sent("a") + self.PAD + self.tool("result two") + self.PAD + self.GEN
+        self.assertIs(splice_u(prompt, resident), prompt)
+
+    def test_other_roles_and_no_user_mark_are_left_alone(self):
+        resident = self.BASE + self.PAD + self.tool("result one") + self.GEN + self.made("a")
+        prompt = self.BASE + self.tool("result one") + self.sent("a") + self.PAD + self.tool("result two") + self.GEN
+        self.assertIs(splice(prompt, resident), prompt)                            # user=None: as before
+        moved_tool = self.BASE + self.tool("x") + self.tool("result one") + self.GEN + self.made("a")
+        prompt = self.BASE + self.tool("result one") + self.sent("a") + self.tool("x") + self.GEN
+        self.assertIs(splice_u(prompt, moved_tool), prompt)                       # only a user turn moves
 
 
 class FakeTok:
     def encode(self, text, parse_special=True):
-        return {"<|im_start|>": [S], "<|im_end|>": [E], "</think>": [TE], "assistant\n": [A]}[text]
+        return {"<|im_start|>": [S], "<|im_end|>": [E], "</think>": [TE], "assistant\n": [A], "user\n": [USR]}[text]
 
     def decode(self, ids):
         return decode(ids)
@@ -158,6 +257,121 @@ class Service(unittest.TestCase):
         eng.max_context = len(HEAD + REPLY + RESULT) + server.CTX_SLACK
         prompt = HEAD + SENT + RESULT
         self.assertIs(self.svc(engine=eng)._q4s_resume_ids(prompt, {}), prompt)
+        self.assertIn("too little room", eng.q4s_why[1])
+
+    def test_the_room_check_lets_a_prompt_that_fits_through(self):
+        prompt, out = HEAD + SENT + RESULT, HEAD + REPLY + RESULT
+        fits = [ctx for ctx in range(len(out), len(out) + 400) if len(out) <= ctx - server.CTX_SLACK - server.fit_floor(ctx)]
+        ctx = fits[0]                                                # the smallest context the spliced prompt fits: spliced there, read again one below
+        eng = Engine(HEAD + REPLY)
+        eng.max_context = ctx
+        self.assertEqual(self.svc(engine=eng)._q4s_resume_ids(prompt, {}), out)
+        eng = Engine(HEAD + REPLY)
+        eng.max_context = ctx - 1
+        self.assertIs(self.svc(engine=eng)._q4s_resume_ids(prompt, {}), prompt)
+
+    def test_a_tokenizer_without_single_token_marks_leaves_the_prompt(self):
+        class TwoTok(FakeTok):
+            def encode(self, text, parse_special=True):
+                return [S, S] if text == "<|im_start|>" else super().encode(text)
+        svc = self.svc(engine=Engine(HEAD + REPLY))
+        svc.tok = TwoTok()
+        prompt = HEAD + SENT + RESULT
+        self.assertIs(svc._q4s_resume_ids(prompt, {}), prompt)
+        self.assertEqual(svc._q4s_marks, ())                          # worked out once, kept
+        self.assertIn("single-token", svc.engine.q4s_why[1])
+
+
+class Record(unittest.TestCase):
+    """StrataEngine.generate records what strata-q4-lite holds after a request (q4s_resident): the prompt and every token it made, also those made after a STOP;
+    nothing when the request ends in ERR, non-finite logits or the engine's end, and nothing for a picture or prefill-only request."""
+
+    def engine(self, *lines, q4s=True):
+        eng = object.__new__(server.StrataEngine)
+        eng.lines = __import__("queue").Queue()
+        for line in lines:
+            eng.lines.put(line)
+        eng.proc = SimpleNamespace(stdin=io.StringIO())
+        eng.alive = lambda: True
+        eng.silence_s, eng.can_stop, eng.last = 0, True, None
+        eng.q4s_engine = q4s
+        eng.q4s_resident = ("before", [9])
+        eng.exit_code = lambda proc=None: None
+        eng._crash_tail = lambda: ""
+        return eng
+
+    def run_all(self, eng, ids=(1, 2, 3), **kw):
+        return list(eng.generate(list(ids), 10, {}, threading.Event(), **kw))
+
+    def test_the_prompt_and_the_tokens_made(self):
+        eng = self.engine("T 5", "T 6", "DONE 2 3 1.0 2.0 stop 0 0 0 0 0")
+        self.assertEqual(self.run_all(eng), [5, 6])
+        self.assertEqual(eng.q4s_resident, (eng.proc, [1, 2, 3, 5, 6]))
+
+    def test_other_engines_record_nothing(self):
+        eng = self.engine("T 5", "DONE 1 3 1.0 2.0 stop 0 0 0 0 0", q4s=False)
+        self.run_all(eng)
+        self.assertIsNone(eng.q4s_resident)
+
+    def test_an_err_leaves_nothing_known(self):
+        eng = self.engine("T 5", "ERR forward: boom")
+        with self.assertRaises(ValueError):
+            self.run_all(eng)
+        self.assertIsNone(eng.q4s_resident)
+
+    def test_non_finite_logits_leave_nothing_known(self):
+        eng = self.engine("T 5", "DONE 1 3 1.0 2.0 nonfinite 0 0 0 0 0")
+        with self.assertRaises(server.EngineNonFinite):
+            self.run_all(eng)
+        self.assertIsNone(eng.q4s_resident)
+
+    def test_the_engines_end_leaves_nothing_known(self):
+        eng = self.engine("T 5", None)
+        with self.assertRaises(server.EngineDied):
+            self.run_all(eng)
+        self.assertIsNone(eng.q4s_resident)
+
+    def test_the_tokens_made_after_a_stop_are_held_too(self):
+        eng = self.engine("T 5", "T 6", "T 7", "DONE 3 3 1.0 2.0 cancel 0 0 0 0 0")
+        gen = eng.generate([1, 2, 3], 10, {}, threading.Event())
+        self.assertEqual(next(gen), 5)
+        gen.close()                                                   # the consumer stops: STOP, then the engine's 6 and 7 are read to its DONE
+        self.assertIn("STOP", eng.proc.stdin.getvalue())
+        self.assertEqual(eng.q4s_resident, (eng.proc, [1, 2, 3, 5, 6, 7]))
+
+    def test_the_engines_end_after_a_stop_leaves_nothing_known(self):
+        eng = self.engine("T 5", "T 6", None)
+        gen = eng.generate([1, 2, 3], 10, {}, threading.Event())
+        next(gen)
+        gen.close()
+        self.assertIsNone(eng.q4s_resident)
+
+    def test_a_picture_or_prefill_only_request_records_nothing(self):
+        eng = self.engine("T 5", "DONE 1 3 1.0 2.0 stop 0 0 0 0 0")
+        self.run_all(eng, embeddings="pics.bin")
+        self.assertIsNone(eng.q4s_resident)
+        eng = self.engine("DONE 0 3 1.0 0.0 length 0 0 0 0 0")
+        list(eng.generate([1, 2, 3], 0, {}, threading.Event(), prefill_only=True))
+        self.assertIsNone(eng.q4s_resident)
+
+    def test_the_log_line_says_what_was_resumed_and_why(self):
+        eng = self.engine("RESUME 2", "T 5", "DONE 1 3 1.0 2.0 stop 0 0 2 0 0")
+        eng.log = io.StringIO()
+        eng.q4s_why = (3, "1 reply turn(s) put back")
+        self.run_all(eng)
+        line = eng.log.getvalue()
+        self.assertIn("qwen4 reuse: 2 of 3 prompt tokens resumed, 1 read, 1 made; 1 reply turn(s) put back", line)
+        self.assertIsNone(eng.q4s_why)                                # used once
+        eng.lines.put("T 5")
+        eng.lines.put("DONE 1 3 1.0 2.0 stop 0 0 0 0 0")
+        eng.q4s_why = (900, "another request's reason")              # decided for another prompt (a request still being prepared): not this one's
+        self.run_all(eng)
+        self.assertIn("no reuse check", eng.log.getvalue().splitlines()[-1])
+        eng = self.engine("T 5", "DONE 1 3 1.0 2.0 stop 0 0 0 0 0", q4s=False)
+        eng.log = io.StringIO()
+        self.run_all(eng)
+        self.assertEqual(eng.log.getvalue(), "")                       # other engines: no line
+
 
 
 if __name__ == "__main__":
