@@ -106,7 +106,7 @@ static void gemm_tile(const std::string& device, int Nn, int K, int& tm, int& tn
 // STRATA_METAL_GDN_FUSE=0 keeps the separate ones.
 static bool gdn_fused_inputs(const std::string& device) {
     static const bool off = [] { const char* e = std::getenv("STRATA_METAL_GDN_FUSE"); return e && std::string(e) == "0"; }();
-    return !off && device.rfind("Apple M5", 0) == 0;
+    return !off && (device.rfind("Apple M5", 0) == 0 || device.rfind("Apple M4", 0) == 0);
 }
 
 namespace {
@@ -3353,13 +3353,13 @@ int pg_unit(int t) { return t == ref::Q2_0 || t == ref::IQ3_S || t == ref::BF16 
 }  // namespace
 
 struct Window::PromptGemm {
-    int MT = 0, QS = 256, TM = 16, maxrows = 0, nblk_max = 0;
+    int MT = 0, QS = 128, TM = 16, maxrows = 0, nblk_max = 0;
     int lib = -1, lgdn = -1, lqsa = -1;
-    bool k4 = false, gu_v3 = false, dn_v3 = false, flash = false;
-    mtl::Buffer R, bo, inj[2], xnh, V, loh, mixed, mixh, qkv, z, al, be, ygh, gqn, gkn, gvc, ggb, gkq, go, yg, qfull, kcur, vcur,
+    bool k4 = false, gu_v3 = false, dn_v3 = false, flash = false, gdn_fused = false;
+    mtl::Buffer R, bo, inj[2], xnh, V, loh, mixed, mixh, qkv, z, al, be, yf, ygh, gqn, gkn, gvc, ggb, gkq, go, yg, qfull, kcur, vcur,
         iqr, ikr, qcur, qcurh, qidx, scores, qids, part, XQ, xqh, logits, ids, wts, bcnt, boff, eoff, tiles, meta, stok, sw, pos,
         XS, HS, YE, yr, gsh, ush, hh, ys, sgv, emb, embh, pkey, pval, keyn, qn, gated, normW;
-    mtl::Buffer WD, WU, Wqkv, Wz, Wal, Wbe, Wout, Wq, Wk, Wv, Wiq, Wik, Wr, Wsg, Wshg, Wshu, Wshd, Wpk, Wpv;
+    mtl::Buffer WD, WU, Wqkv, Wz, Wal, Wbe, Wcat, Wout, Wq, Wk, Wv, Wiq, Wik, Wr, Wsg, Wshg, Wshu, Wshd, Wpk, Wpv;
     mtl::Buffer mixr;   // Gyro: the rotated gate/up input rows [MT][N]
 };
 
@@ -3393,7 +3393,7 @@ bool Window::prompt_gemm_init(std::string& err) {
     auto pg = std::make_unique<PromptGemm>();
     PromptGemm& p = *pg;
     p.MT = C;
-    p.QS = std::min(C, 256);
+    p.QS = std::min(C, 128);
     {
         using namespace strata_metal;
         auto cc = [&](const MslLib& L) { return cx_->compile(L.files, L.prelude); };
@@ -3402,6 +3402,7 @@ bool Window::prompt_gemm_init(std::string& err) {
         p.lqsa = cc(lib_prompt_qsa());
     }
     p.k4 = ::coop_k4(*cx_);
+    p.gdn_fused = gdn_fused_inputs(cx_->device_name());
     const char* eg = std::getenv("STRATA_METAL_PROMPT_EXPERTS");   // v2 | v3 (default: v3 with the M5's layout)
     p.gu_v3 = p.dn_v3 = eg ? std::string(eg) == "v3" : p.k4;
     if (T("blk.0.ffn_gate_exps.weight").type >= 144) p.gu_v3 = p.dn_v3 = false;   // the trellis experts have the v2 kernels only
@@ -3430,7 +3431,9 @@ bool Window::prompt_gemm_init(std::string& err) {
         const size_t mr = (size_t) p.maxrows;
         p.R = F32(MT * HC * N); p.bo = F32(MT * N); p.inj[0] = F32(MT * HC); p.inj[1] = F32(MT * HC); p.xnh = F16(MT * HC * N);
         p.V = F32(MT * (LR + HC)); p.loh = F16(MT * LR); p.mixed = F32(MT * N); p.mixh = F16(MT * N);
-        p.qkv = F32(MT * G_CONV); p.z = F32(MT * G_ZV); p.al = F32(MT * G_HV); p.be = F32(MT * G_HV); p.yg = F32(MT * G_ZV);
+        if (p.gdn_fused) p.yf = F32(MT * G_GDNF);
+        else { p.qkv = F32(MT * G_CONV); p.z = F32(MT * G_ZV); p.al = F32(MT * G_HV); p.be = F32(MT * G_HV); }
+        p.yg = F32(MT * G_ZV);
         p.ygh = F16(MT * G_ZV); p.gqn = F32(MT * G_HK * G_SS); p.gkn = F32(MT * G_HK * G_SS); p.gvc = F32(MT * G_ZV);
         p.ggb = F32(MT * G_HV * 2); p.gkq = F32(MT * G_HK); p.go = F32(MT * G_ZV);
         p.qfull = F32(MT * G_QFULL); p.kcur = F32(MT * G_KV); p.vcur = F32(MT * G_KV); p.iqr = F32(MT * G_IQR); p.ikr = F32(MT * G_ID);
@@ -3445,8 +3448,10 @@ bool Window::prompt_gemm_init(std::string& err) {
         p.YE = F32(mr * N); p.yr = F32(MT * N); p.gsh = F32(MT * NFF); p.ush = F32(MT * NFF); p.hh = F16(MT * NFF);
         p.ys = F32(MT * N); p.sgv = F32(MT);
         if (had_on_) p.mixr = F32(MT * N);
-        p.WD = F16((size_t) (LR + HC) * HC * N); p.WU = F16((size_t) HC * N * LR); p.Wqkv = F16((size_t) G_CONV * N);
-        p.Wz = F16((size_t) G_ZV * N); p.Wal = F16((size_t) G_HV * N); p.Wbe = F16((size_t) G_HV * N); p.Wout = F16((size_t) N * G_QOUT);
+        p.WD = F16((size_t) (LR + HC) * HC * N); p.WU = F16((size_t) HC * N * LR);
+        if (p.gdn_fused) p.Wcat = F16((size_t) G_GDNF * N);
+        else { p.Wqkv = F16((size_t) G_CONV * N); p.Wz = F16((size_t) G_ZV * N); p.Wal = F16((size_t) G_HV * N); p.Wbe = F16((size_t) G_HV * N); }
+        p.Wout = F16((size_t) N * G_QOUT);
         p.Wq = F16((size_t) G_QFULL * N); p.Wk = F16((size_t) G_KV * N); p.Wv = F16((size_t) G_KV * N); p.Wiq = F16((size_t) G_IQR * N);
         p.Wik = F16((size_t) G_ID * N); p.Wr = F16((size_t) nexp_ * N); p.Wsg = F16((size_t) N); p.Wshg = F16((size_t) NFF * N);
         p.Wshu = F16((size_t) NFF * N); p.Wshd = F16((size_t) N * NFF);
@@ -3580,26 +3585,45 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         hc_read(b + "hc_attn", l > 0 && !(l == 1 && ple_on_));
         if (l % 4 != 3) {
             const int gi = l - l / 4;
-            dq(TN(b + "attn_qkv.weight"), p.Wqkv);
-            dq(TN(b + "attn_gate.weight"), p.Wz);
-            dq(TN(b + "ssm_alpha.weight"), p.Wal);
-            dq(TN(b + "ssm_beta.weight"), p.Wbe);
             dq(TN(b + "ssm_out.weight"), p.Wout);
-            gemm(p.mixh, p.Wqkv, p.qkv, T, G_CONV, N);
-            gemm(p.mixh, p.Wz, p.z, T, G_ZV, N);
-            gemm(p.mixh, p.Wal, p.al, T, G_HV, N);
-            gemm(p.mixh, p.Wbe, p.be, T, G_HV, N);
             PgGdnP ga{(uint32_t) T, G_HK, G_HV, G_CONV, eps_, 0};
-            D(PP(p.lgdn, "gdn_pre"),
-              {mtl::Arg::B(p.qkv), mtl::Arg::B(ghist_[hp_][(size_t) gi]), mtl::Arg::B(W_, TN(b + "ssm_conv1d.weight").offset),
-               mtl::Arg::B(p.al), mtl::Arg::B(p.be), mtl::Arg::B(W_, TN(b + "ssm_dt.bias").offset), mtl::Arg::B(W_, TN(b + "ssm_a").offset),
-               mtl::Arg::B(p.gqn), mtl::Arg::B(p.gkn), mtl::Arg::B(p.gvc), mtl::Arg::B(p.ggb), mtl::Arg::B(p.gkq),
-               mtl::Arg::B(ghist_[1 - hp_][(size_t) gi]), mtl::Arg::V(ga)}, G_HK + G_HV / 2, T, 256);
+            if (p.gdn_fused) {
+                dq(TN(b + "attn_qkv.weight"), p.Wcat, 0);
+                dq(TN(b + "attn_gate.weight"), p.Wcat, (size_t) 2 * G_CONV * N);
+                dq(TN(b + "ssm_alpha.weight"), p.Wcat, (size_t) 2 * (G_CONV + G_ZV) * N);
+                dq(TN(b + "ssm_beta.weight"), p.Wcat, (size_t) 2 * (G_CONV + G_ZV + G_HV) * N);
+                gemm(p.mixh, p.Wcat, p.yf, T, G_GDNF, N);
+                D(PP(p.lgdn, "gdn_pre", mtl::Constants().i(7, G_GDNF), "gdn_pre_f"),
+                  {mtl::Arg::B(p.yf), mtl::Arg::B(ghist_[hp_][(size_t) gi]), mtl::Arg::B(W_, TN(b + "ssm_conv1d.weight").offset),
+                   mtl::Arg::B(p.yf, (size_t) 4 * (G_CONV + G_ZV)), mtl::Arg::B(p.yf, (size_t) 4 * (G_CONV + G_ZV + G_HV)),
+                   mtl::Arg::B(W_, TN(b + "ssm_dt.bias").offset), mtl::Arg::B(W_, TN(b + "ssm_a").offset),
+                   mtl::Arg::B(p.gqn), mtl::Arg::B(p.gkn), mtl::Arg::B(p.gvc), mtl::Arg::B(p.ggb), mtl::Arg::B(p.gkq),
+                   mtl::Arg::B(ghist_[1 - hp_][(size_t) gi]), mtl::Arg::V(ga)}, G_HK + G_HV / 2, T, 256);
+            } else {
+                dq(TN(b + "attn_qkv.weight"), p.Wqkv);
+                dq(TN(b + "attn_gate.weight"), p.Wz);
+                dq(TN(b + "ssm_alpha.weight"), p.Wal);
+                dq(TN(b + "ssm_beta.weight"), p.Wbe);
+                gemm(p.mixh, p.Wqkv, p.qkv, T, G_CONV, N);
+                gemm(p.mixh, p.Wz, p.z, T, G_ZV, N);
+                gemm(p.mixh, p.Wal, p.al, T, G_HV, N);
+                gemm(p.mixh, p.Wbe, p.be, T, G_HV, N);
+                D(PP(p.lgdn, "gdn_pre"),
+                  {mtl::Arg::B(p.qkv), mtl::Arg::B(ghist_[hp_][(size_t) gi]), mtl::Arg::B(W_, TN(b + "ssm_conv1d.weight").offset),
+                   mtl::Arg::B(p.al), mtl::Arg::B(p.be), mtl::Arg::B(W_, TN(b + "ssm_dt.bias").offset), mtl::Arg::B(W_, TN(b + "ssm_a").offset),
+                   mtl::Arg::B(p.gqn), mtl::Arg::B(p.gkn), mtl::Arg::B(p.gvc), mtl::Arg::B(p.ggb), mtl::Arg::B(p.gkq),
+                   mtl::Arg::B(ghist_[1 - hp_][(size_t) gi]), mtl::Arg::V(ga)}, G_HK + G_HV / 2, T, 256);
+            }
             D(PP(p.lgdn, gdn_scan_name(cx_->device_name(), T), mtl::Constants().i(6, 0), gdn_scan_name(cx_->device_name(), T)),
               {mtl::Arg::B(gst_[(size_t) gi]), mtl::Arg::B(p.gqn), mtl::Arg::B(p.gkn), mtl::Arg::B(p.gvc), mtl::Arg::B(p.ggb),
                mtl::Arg::B(p.gkq), mtl::Arg::B(p.go), mtl::Arg::V(ga)}, G_HV * 4, 1, 32 * 4);
-            D(PP(p.lgdn, "gdn_post"), {mtl::Arg::B(p.go), mtl::Arg::B(p.z), mtl::Arg::B(W_, TN(b + "ssm_norm.weight").offset),
-                                       mtl::Arg::B(p.ygh), mtl::Arg::B(p.yg), mtl::Arg::V(ga)}, G_HV, T, 128);
+            if (p.gdn_fused)
+                D(PP(p.lgdn, "gdn_post", mtl::Constants().i(7, G_GDNF), "gdn_post_f"),
+                  {mtl::Arg::B(p.go), mtl::Arg::B(p.yf, (size_t) 4 * G_CONV), mtl::Arg::B(W_, TN(b + "ssm_norm.weight").offset),
+                   mtl::Arg::B(p.ygh), mtl::Arg::B(p.yg), mtl::Arg::V(ga)}, G_HV, T, 128);
+            else
+                D(PP(p.lgdn, "gdn_post"), {mtl::Arg::B(p.go), mtl::Arg::B(p.z), mtl::Arg::B(W_, TN(b + "ssm_norm.weight").offset),
+                                           mtl::Arg::B(p.ygh), mtl::Arg::B(p.yg), mtl::Arg::V(ga)}, G_HV, T, 128);
             gemm(p.ygh, p.Wout, p.bo, T, N, G_ZV);
         } else {
             const int qi = l / 4;

@@ -165,6 +165,7 @@ kernel void gemm_hc_up(device half* A [[buffer(0)]], device half* B [[buffer(1)]
                        device float* mixed [[buffer(3)]], device half* mixh [[buffer(4)]], constant GemmArgs& g [[buffer(5)]],
                        constant EpiArgs& e [[buffer(6)]], uint3 tg [[threadgroup_position_in_grid]],
                        ushort tid [[thread_index_in_threadgroup]]) {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     threadgroup float ot[TM * TN];
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(g.K, g.M));
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tB(B, dextents<int32_t, 2>(g.K, g.N));
@@ -175,6 +176,58 @@ kernel void gemm_hc_up(device half* A [[buffer(0)]], device half* B [[buffer(1)]
     auto mB = tB.slice(0, int(tg.x) * TN);
     op.run(mA, mB, tO);
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup const float* otp = ot;
+#else
+    constexpr int TK = 32, SA = TK + 8;
+    constexpr int NB = TN / 32, NT = (TM / 32) * NB;
+    constexpr bool USE_TG = (TM * SA + TN * SA) * 2 <= TM * TN * 4 && NT == SG;
+    threadgroup union {
+        float ot[TM * TN];
+        half sm[USE_TG ? (TM + TN) * SA : 1];
+    } u;
+    const int m0_blk = int(tg.y) * TM, n0_blk = int(tg.x) * TN;
+    const int mv = min(TM, max(0, g.M - m0_blk)), nv = min(TN, max(0, g.N - n0_blk));
+    const ushort sg = ushort(tid >> 5), lane = ushort(tid & 31);
+    if (USE_TG && mv == TM && nv == TN && (g.K & 31) == 0) {
+        threadgroup half* As = u.sm;
+        threadgroup half* Bs = u.sm + TM * SA;
+        device const half* ap = A + ulong(m0_blk) * g.K;
+        device const half* bp = B + ulong(n0_blk) * g.K;
+        const int m0 = (int(sg) / NB) * 32, n0 = (int(sg) % NB) * 32;
+        simdgroup_float8x8 acc[4][4];
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        constexpr int NTH = SG * 32;
+        constexpr int A_VEC = (TM * TK) / 4, B_VEC = (TN * TK) / 4;
+        for (int k0 = 0; k0 < g.K; k0 += TK) {
+            for (int idx = tid; idx < A_VEC; idx += NTH) {
+                const int r = idx >> 3, c4 = (idx & 7) << 2;
+                *(threadgroup half4*)(As + r * SA + c4) = *(device const half4*)(ap + r * g.K + k0 + c4);
+            }
+            for (int idx = tid; idx < B_VEC; idx += NTH) {
+                const int r = idx >> 3, c4 = (idx & 7) << 2;
+                *(threadgroup half4*)(Bs + r * SA + c4) = *(device const half4*)(bp + r * g.K + k0 + c4);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+            for (int kk = 0; kk < TK; kk += 8) {
+                simdgroup_half8x8 ma[4], mb[4];
+                for (int i = 0; i < 4; ++i) simdgroup_load(ma[i], As + (m0 + 8 * i) * SA + kk, SA);
+                for (int j = 0; j < 4; ++j) simdgroup_load(mb[j], Bs + (n0 + 8 * j) * SA + kk, SA, ulong2(0, 0), true);
+                for (int i = 0; i < 4; ++i)
+                    for (int j = 0; j < 4; ++j) simdgroup_multiply_accumulate(acc[i][j], ma[i], mb[j], acc[i][j]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j)
+                simdgroup_store(acc[i][j], u.ot + (m0 + 8 * i) * TN + n0 + 8 * j, TN);
+    } else {
+        m3_gemm_tile<TM, TN, SG>(A + ulong(m0_blk) * g.K, B + ulong(n0_blk) * g.K, nullptr, u.ot, g.K, g.K, TN, mv, nv, sg, lane);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup const float* otp = u.ot;
+#endif
     const int hc = int(e.hc), n = int(e.n_embd), DPT = TN / hc;
     const int t0 = int(tg.y) * TM, d0 = int(tg.x) * DPT;
     for (int idx = tid; idx < TM * DPT; idx += SG * 32) {
@@ -182,7 +235,7 @@ kernel void gemm_hc_up(device half* A [[buffer(0)]], device half* B [[buffer(1)]
         if (t >= int(e.n_tok)) continue;
         float s = 0.0f;
         for (int c = 0; c < hc; ++c)
-            s = fma(float(xnh[ulong(t) * hc * n + c * n + d0 + dd]), 1.0f / (1.0f + exp(-ot[m * TN + dd * hc + c])), s);
+            s = fma(float(xnh[ulong(t) * hc * n + c * n + d0 + dd]), 1.0f / (1.0f + exp(-otp[m * TN + dd * hc + c])), s);
         s = s / float(hc);
         mixed[ulong(t) * n + d0 + dd] = s;
         mixh[ulong(t) * n + d0 + dd] = half(s);
