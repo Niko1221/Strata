@@ -1,0 +1,44 @@
+# Strata, Qwen4-35B-A3B on the Radeon 780M (gfx1103). For Dockhand or `docker compose up -d`.
+#
+# The image is built once on the host (Dockhand cannot build from a host folder), from the repository root:
+#   docker build -t strata-780m-qwen4:0.2.26 -f tools/docker/gfx1103-qwen4/Dockerfile .
+# Every setting comes from the stack's environment (.env beside this file): see .env.example and start.py.
+name: strata-780m-qwen4
+
+services:
+  strata:
+    image: ${STRATA_IMAGE:-strata-780m-qwen4:0.2.26}
+    container_name: ${CONTAINER_NAME:-strata-780m-qwen4-server}
+    restart: unless-stopped
+    ports:
+      - "${BIND:-127.0.0.1}:${PORT:-8090}:8080"          # host address and port; BIND=0.0.0.0 for other devices (set API_KEY then)
+    environment:
+      MODEL: ${MODEL:-/models/Qwen4-35B-A3B-Compact.strata}
+      PLE: ${PLE:-}                                        # empty: the PLE table beside the model
+      MTP: ${MTP:-auto}                                    # auto | off | path (780M: decode x1.2-1.4 on code / JSON, output identical)
+      SPEC: ${SPEC:-1}                                     # drafts per round (1 measured best on the 780M)
+      CONTEXT: ${CONTEXT:-256k}                            # 32k ... 512k or tokens
+      KV: ${KV:-int8}                                      # int8 | fp16 | fp8 | k8v4 | q4_0
+      EFFORT: ${EFFORT:-high}                              # default thinking level: off | low | high | xhigh
+      MODEL_NAME: ${MODEL_NAME:-Qwen4-35B-A3B}             # the name clients see in /v1/models
+      API_KEY: ${API_KEY:-}                                # empty: no key
+      ENGINE_ARGS: ${ENGINE_ARGS:-}
+      SERVER_ARGS: ${SERVER_ARGS:-}
+      # The image turns on the 780M switches (STRATA_Q4_TRUNK_TILE, STRATA_GDN_FWD2, ...); set one to 0 here to turn it off.
+    volumes:
+      - ${MODELS_DIR:-./models}:/models:ro                # the Qwen4 files and the model repo's tokenizer/ folder
+      - strata-data:/data                                  # config, converted tokenizer, logs
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - "${VIDEO_GID:-39}"
+      - "${RENDER_GID:-105}"
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+    shm_size: 2gb
+    stop_grace_period: 2m
+    oom_score_adj: -500                                    # the kernel OOM killer picks desktop apps before the engine
+
+volumes:
+  strata-data:
