@@ -8420,7 +8420,7 @@ int main(int argc, char** argv) {
     // measured configuration (CUDA, one sm_86 card, the q4_lite build with q4_opt on); STRATA_BATCH_LOOKUP=0 turns it off.
     // STRATA_BATCH_LOOKUP_MIN=N: the shortest match (tokens) that earns draft rows (default 12).
     constexpr int kBlkK = 4;
-    const bool blk_on = [&] {
+    bool blk_on = [&] {   // (not const: an explicit --expert-cache that leaves no room for the draft rows turns it off, below)
 #if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_VULKAN)
         return false;
 #else
@@ -10268,6 +10268,40 @@ int main(int argc, char** argv) {
                          o.vram_reserve_mib, (long long) ((pipe_first + post_cache_extra_b) >> 20));
             xcache.close();
             if (!shrink_to(keep_bytes)) break;
+        }
+        // orchestrator #654: an EXPLICIT --expert-cache is a byte budget nobody checks against what loads after it (auto is checked above).
+        // The batch drafts (the lookup's 16-row windows and their graphs, the MTP slot drafters) need ~150 MiB more of it than plain batch
+        // windows: on a card where the cache leaves too little, the first batch window failed 'verify: batch instantiate: out of memory'
+        // where upstream (no drafts) starts.  So with an explicit size, the drafts start only if the VRAM left once the cache is written,
+        // less what the load still allocates after it, keeps kDraftRoomMiB; else the server starts without them (one line says why), as
+        // with STRATA_BATCH_MTP=0 STRATA_BATCH_LOOKUP=0.  Before the verifier is made, so its window is the plain width.
+        if (!auto_cache && o.expert_cache > 0 && o.serve && o.batch >= 2 && stages.empty() && !batch_df2_wanted && (blk_on || (batch_mtp && bm_pool))) {
+            // (calibrated on the home 3090, IQ4_XS, --batch 8, 32K: the price runs ~110 MiB above what the load really takes after the cache; the
+            // drafts served with 141 MiB left by this count (9834 slots: 253 MiB free once loaded) and failed at -37 and -63 (75 / 49 MiB free), so
+            // 64 keeps them wherever they ran and drops them ~100 MiB before the failures; rent3090b's failing 9834 counts about -107)
+            constexpr int64_t kDraftRoomMiB = 64;
+            cudaMemset(xcache.device_slot(0), 0, (size_t) xcache.bytes());   // (written: the free figure is then what it will be)
+            cudaDeviceSynchronize();
+            const int64_t free_mib = (int64_t) (strata::core::device_free_bytes() >> 20);
+            int64_t mtp_bind = (!o.mtp.empty() && native_head.loaded()) ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
+            for (const auto& d : slot_mtp)
+                if (d) mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
+            const int64_t after_mib = owned_prefill_mib() + (mtp_bind >> 20) + (pipe_first >> 20) + strata::core::kLateAllocMib;
+            const int64_t left_mib = free_mib - after_mib;
+            if (std::getenv("STRATA_DRAFT_ROOM_TRACE") != nullptr)
+                std::fprintf(stderr, "strata generate: draft room: %lld MiB free after the cache, %lld MiB priced after it (mtp bind %lld), %lld left\n",
+                             (long long) free_mib, (long long) after_mib, (long long) (mtp_bind >> 20), (long long) left_mib);
+            if (left_mib < kDraftRoomMiB) {
+                std::fprintf(stderr, "strata generate: --expert-cache %d leaves about %lld MiB once the load is done, short of the ~%lld MiB the batch "
+                                     "drafts need: the slots start without them (no batch lookup or MTP slot drafts; the plain batch windows). "
+                                     "A smaller --expert-cache or --expert-cache auto keeps them\n",
+                             o.expert_cache, (long long) std::max<int64_t>(0, left_mib), (long long) kDraftRoomMiB);
+                blk_on = false;
+                batch_mtp = false;
+                bm_pool = false;
+                slot_mtp.clear();   // (their VRAM back before the verifier and its graphs)
+                cudaDeviceSynchronize();
+            }
         }
         if (failed > 0 && o.expert_cache > 0)
             std::fprintf(stderr, "strata generate: expert cache: %d slots (%.2f GiB) after %d smaller tries - a bigger "
