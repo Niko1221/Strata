@@ -60,7 +60,9 @@ export const QWEN4_STRATA_READY = Object.freeze({ mtp: true, vision: false, loop
 /** What a .strata tier takes on a Mac (Metal): converted at install and run on `strata`, so the draft layer and pictures work; Loop is coming. Mirrors qwen4_family.py STRATA_METAL_READY (the host test pins the Python, this and src/lib/qwen4.ts). */
 export const QWEN4_STRATA_METAL_READY = Object.freeze({ mtp: true, vision: true, loop: true });
 /** The draft layer / pictures for a build on a backend: the GGUF build yes everywhere; a .strata tier by the standalone host's table (QWEN4_STRATA_READY), or on Metal by QWEN4_STRATA_METAL_READY. */
-const qwen4StrataTable = (backend, table, metalTable) => String(backend ?? '').toLowerCase() === 'metal' ? metalTable : table;
+/** A .strata tier on Intel Arc (offered from the SYCL strata-q4-lite 0.1.75 on, UD-Q4_K_XL stays the recommendation): Drafting, Loop and pictures are OFF until the L32-SYCL gates say otherwise. Mirrors qwen4_family.py STRATA_SYCL_READY (the host test pins the Python, this and src/lib/qwen4.ts). */
+export const QWEN4_STRATA_SYCL_READY = Object.freeze({ mtp: false, vision: false, loop: false });
+const qwen4StrataTable = (backend, table, metalTable) => String(backend ?? '').toLowerCase() === 'metal' ? metalTable : String(backend ?? '').toLowerCase() === 'sycl' ? QWEN4_STRATA_SYCL_READY : table;
 export const qwen4MtpReady = (build, table = QWEN4_STRATA_READY, backend = undefined, metalTable = QWEN4_STRATA_METAL_READY) => isQwen4GgufBuild(build) ? true : ['compact', 'balanced', 'ultra'].includes(String(build ?? '').toLowerCase()) && qwen4StrataTable(backend, table, metalTable).mtp === true;
 /** Where a .strata tier READS pictures on the standalone host AND the app turns it on (0.2.29): CUDA only. CUDA was measured (RTX 5070, strata-q4-lite 0.1.76, Compact: pictures answered, decode unchanged until a picture is read; Control passes
  *  --vision-reserve-mib 0 on a card that cannot hold build + reader, qwen4_kind._with_vision_reserve). HIP reads pictures too, but the engine reserves card memory for the reader at START and Control sets no reserve flag there: an RX 7900 XT 20 GB, Ultra,

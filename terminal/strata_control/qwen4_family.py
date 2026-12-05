@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 from strata_control import qwen4_fit
@@ -63,10 +64,17 @@ def program_for(build=None, backend=None) -> str:
 PACKAGE_PROGRAMS = {"cuda": (GGUF_PROGRAM, STRATA_PROGRAM), "hip": (GGUF_PROGRAM, STRATA_PROGRAM), "metal": (GGUF_PROGRAM,), "sycl": (GGUF_PROGRAM,)}
 
 
+def sycl_tiers_platform() -> bool:
+    """The Intel Arc tier offer is WINDOWS-only this round (the Windows SYCL strata-q4-lite is the gated one): Linux Intel keeps today's offer (the UD builds only) until a Linux Intel card has gated it.  Tests patch this."""
+    return sys.platform == "win32"
+
+
 def package_has_program(program: str, backend=None, components=None) -> bool:
-    """Does the engine package of this backend hold `program`?  The installed q4_lite engine says so itself when there is one (engine_has_program); else the PACKAGE_PROGRAMS table of what the packaging builds."""
+    """Does the engine package of this backend hold `program`?  The installed q4_lite engine says so itself when there is one (engine_has_program); else the PACKAGE_PROGRAMS table of what the packaging builds.
+    On Intel Arc (sycl) the .strata tiers' program only counts when the engine declares the capability flag (ENGINE_CAPABILITY_FLAGS["sycl_tiers"]) on Windows."""
     if program != GGUF_PROGRAM and engine_has_program(components, program) is True:       # an installed engine that holds it: offered whatever the table says (a SYCL strata-q4-lite shows its tiers by itself)
-        return True
+        if str(backend or "").lower() != "sycl" or (sycl_tiers_platform() and engine_declares(ENGINE_CAPABILITY_FLAGS["sycl_tiers"], components)):
+            return True
     return program in PACKAGE_PROGRAMS.get(str(backend or "cuda").lower(), (GGUF_PROGRAM,))        # an old engine without it keeps the tiers listed: the Models page says "needs a newer engine" and updates
 
 
@@ -115,12 +123,18 @@ def offered_builds(backend=None, components=None, ram_gb=None) -> tuple:
     ggufs = tuple(g for g in GGUF_BUILDS if not gsq_hidden(g, backend, components))          # the GSQ-RCO builds: only where the engine's kernels take their types
     if str(backend or "").lower() == "metal" and not engine_has("metal_q5_q8", components):
         ggufs = tuple(g for g in ggufs if g not in METAL_NEW_ENGINE_QUANTS and not metal_ud_hidden(g, backend, ram_gb, components))          # the released Metal engine: Q8_K_XL gives NaN, Q5 / Q6 and a quant that streams stop (0.1.74.1 fixes both)
-    return tuple(b for b in BUILDS if package_has_program(program_for(b, backend), backend, components)) + ggufs
+    tiers = tuple(b for b in BUILDS if package_has_program(program_for(b, backend), backend, components))
+    if str(backend or "").lower() == "sycl":
+        return ggufs + tiers                                   # Intel Arc: the UD builds come first (recommended), the tiers follow as options
+    return tiers + ggufs
 
 
 def default_build_for(backend=None, components=None) -> str:
-    """The build a list opens on and a setup without --model takes: Compact where the .strata tiers run, UD-Q4_K_XL where only the GGUF builds do (Intel Arc until a SYCL strata-q4-lite ships)."""
+    """The build a list opens on and a setup without --model takes: Compact where the .strata tiers run, UD-Q4_K_XL where only the GGUF builds do; on Intel Arc UD-Q4_K_XL ALWAYS (the tiers there are an option:
+    recommend, never force)."""
     offered = offered_builds(backend, components)
+    if str(backend or "").lower() == "sycl":
+        return GGUF_BUILD if GGUF_BUILD in offered else offered[0]
     return DEFAULT_BUILD if DEFAULT_BUILD in offered else offered[0]
 
 
@@ -218,6 +232,8 @@ def loop_ready(build, backend=None) -> bool:
     """Does the engine support Loop for this build on this backend (LOOP_READY)?  An unknown build or backend is False; no backend means "cuda"."""
     if build not in ALL_BUILDS:
         return False
+    if sycl_tier(build, backend):
+        return bool(STRATA_SYCL_READY["loop"])
     return bool(LOOP_READY.get((loop_source(build), str(backend or "cuda").lower()), False))
 
 
@@ -276,6 +292,28 @@ ENGINE_FEATURE_MIN = {"parallel": "0.1.75", "ram_reserve": "0.1.75", "context_1m
 #: package's: 0.1.74.1 = the released 0.1.74 Metal engine + the hyper-connection kernel fix (UD-Q8_K_XL is NaN without it) + the 40-block streaming / arena plan fix (a UD quant that streams on a Mac stops
 #: with "metal stream: blk.40. has no routed experts" without it).  The version is the component manifest's (engine-component.json), never the binary's --version text, and compares part by part: 0.1.74.1 > 0.1.74, < 0.1.75.
 #: A Mac with the released engine under METAL_STREAM_FREE_GB of RAM beyond a quant's files is not offered that quant (it would stream): see metal_ud_hidden.
+#:
+#: CAPABILITY FLAGS (not versions): a feature only a specific engine port can serve is declared by the engine itself, in the "features" of its engine-component.json (a list of words, or a {word: 1} object).
+#: sycl_tiers = "strata_tiers": the Intel Arc .strata tiers.  Today's SYCL "strata-q4-lite" packages are the GGUF strata engine at the q4_lite shape (L32-SYCL: the Intel .strata port has no --serve yet), so a
+#: version cannot say; only the serving port will declare the flag.  The tier offer on Intel needs ALL of: the flag in the installed engine, the engine holding the strata-q4-lite program, and Windows this round
+#: (sycl_tiers_platform; Linux Intel keeps the UD-only offer).  The Control cannot see the feed before it installs an engine, so: an existing Intel user gets the tiers after the engine update that declares the flag
+#: has landed, a fresh Intel PC after its first engine install.  With any engine that does not declare it the offer is unchanged (UD builds only).
+ENGINE_CAPABILITY_FLAGS = {"sycl_tiers": "strata_tiers"}
+
+
+def engine_declares(flag: str, components=None) -> bool:
+    """Does the newest installed q4_lite engine declare the capability word `flag` in its engine-component.json ("features": a list of words or a {word: 1} object)?  False when no engine is installed or the manifest has none.  Never raises."""
+    try:
+        from strata_control import shape_engine
+        have = shape_engine.installed(SHAPE, components)
+        if not have:
+            return False
+        features = (getattr(have[-1], "raw", None) or {}).get("features")
+        if isinstance(features, dict):
+            return str(features.get(flag)) not in ("", "0", "None", "False", "false")
+        return flag in [str(x) for x in features or []]
+    except Exception:                                        # noqa: BLE001
+        return False
 
 
 #: APP FEATURES BY APP VERSION: the Strata app (STRATA_APP_VERSION, which the desktop shell passes to the host and through it to Control) that shows a feature right.  0.1.76 ships
@@ -470,7 +508,7 @@ def strata_vision_ready() -> bool:
 
 def parallel_offered(build=None, backend=None, *, env: dict | None = None, archs=None) -> bool:
     """Is the Parallel choice offered for this build on this backend?  A .strata tier on the standalone host, once the engine takes the flag."""
-    return uses_standalone_host(build, backend) and strata_parallel_ready(backend=backend, env=env, archs=archs)
+    return uses_standalone_host(build, backend) and strata_parallel_ready(backend=backend, env=env, archs=archs) and str(backend or "").lower() != "sycl"          # Intel Arc: no slots until a gate says so
 
 
 def parallel_free_gib(vram_gib) -> float:
@@ -763,11 +801,27 @@ STRATA_SERVE_NOTE = "The engine's server mode is not in this build yet: this bui
 METAL_COMING_NOTE = "Picture reading is off for this build on this Mac: the tool that prepares it is not in this Strata, or it did not finish. Everything else works."
 
 
+#: Drafting (MTP), Loop and Read pictures for the .strata tiers on Intel Arc: OFF until the L32-SYCL gates say otherwise (one line to flip each).  The host mirrors it (QWEN4_STRATA_SYCL_READY, the host test pins them).
+STRATA_SYCL_READY = {"mtp": False, "vision": False, "loop": False}
+INTEL_TIER_NOTE = "Slower prompt reading on Intel for now."
+
+
+#: The flags the Intel Arc .strata port does not take (L32-SYCL, B70: no --serve, no --parallel / --kv / --ram-reserve-mib / --vram-reserve; an unknown option ends the start): never passed for a tier on sycl, whoever wrote them.
+INTEL_TIER_WITHHELD_FLAGS = ("--kv", "--vram-reserve", "--parallel", "--batch", "--slots", "--ram-reserve-mib")
+
+
+def sycl_tier(build, backend=None) -> bool:
+    """A .strata tier on an Intel Arc card?"""
+    return build in BUILDS and str(backend or "").lower() == "sycl"
+
+
 def mtp_ready(build, backend=None) -> bool:
     """Does the engine take the MTP sidecar for this build?  The GGUF build: yes (its drafter runtime); a .strata tier on a Mac: yes (the Metal drafter, `--mtp <rt> --spec 2`, Q4-METAL); a .strata
     tier on the standalone host: STRATA_BUILD_FLAG_READY["mtp"] (yes since Q4-CORE's MTP work: `--mtp <MTP.strata> --spec 2`)."""
     if uses_metal_converter(build, backend):
         return bool(STRATA_METAL_READY["mtp"])
+    if sycl_tier(build, backend):
+        return bool(STRATA_SYCL_READY["mtp"])
     return True if build in GGUF_BUILDS else bool(STRATA_BUILD_FLAG_READY["mtp"]) if build in BUILDS else False
 
 
@@ -800,6 +854,8 @@ def vision_ready(build, backend=None) -> bool:
     a .strata tier on the standalone host: only with an engine that has it (strata_vision_ready: the table or the installed engine >= ENGINE_FEATURE_MIN["vision"])."""
     if uses_metal_converter(build, backend):
         return bool(STRATA_METAL_READY["vision"])
+    if sycl_tier(build, backend):
+        return bool(STRATA_SYCL_READY["vision"])
     return True if build in GGUF_BUILDS else strata_vision_ready() if build in BUILDS else False
 
 
@@ -1110,7 +1166,7 @@ def strata_kv_flag_ready() -> bool:
 def strata_kv_args(kv, build=None, backend=None) -> list[str]:
     """`["--kv", X]` for a .strata build's start when the host takes the flag and X is ready for it (an unknown or not-ready word becomes the build's default); [] before then, and on a Mac (the Metal engine
     ignores the flag: kv_flag_wanted)."""
-    if not strata_kv_flag_ready() or not kv_flag_wanted(backend):
+    if not strata_kv_flag_ready() or not kv_flag_wanted(backend) or sycl_tier(build, backend):          # Intel Arc tiers: the SYCL .strata port takes no --kv (L32-SYCL), so none is passed
         return []
     word = str(kv or "").strip().lower()
     return [STRATA_KV_FLAG, word if kv_ready(build or DEFAULT_BUILD, word) else kv_default(build or DEFAULT_BUILD)]
@@ -1750,7 +1806,7 @@ def ram_reserve_args(build=None, backend=None, mib=None) -> list[str]:
     flag is ready."""
     if not ram_reserve_flag_ready() or not mib or int(mib) <= 0:
         return []
-    flag = RAM_RESERVE_FLAG.get("strata") if uses_standalone_host(build, backend) else RAM_RESERVE_FLAG.get("gguf")
+    flag = RAM_RESERVE_FLAG.get("strata") if uses_standalone_host(build, backend) and str(backend or "").lower() != "sycl" else RAM_RESERVE_FLAG.get("gguf")
     return [flag, str(int(mib))] if flag else []
 
 

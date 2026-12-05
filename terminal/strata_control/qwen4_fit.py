@@ -439,7 +439,7 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx
     if disk_free_gb is not None and disk_free_gb < dl + DISK_MARGIN_GB:
         warnings.append(f"The download is {dl:.1f} GB and the disk has {disk_free_gb:.1f} GB free; free some space first.")
     return {"build": b, "ple": p, "mode": mode, "mode_words": MODE_WORDS[mode], "vram_need_gib": round(need, 2), "ram_need_gib": round(ram_need, 2), "download_gb": round(dl, 2),
-            "files": files, "warnings": warnings, "recommended": rec, "backend": backend, "kv": kv, "kv_stepped": kv_stepped}
+            "files": files, "warnings": warnings, "recommended": ({**rec, "build": qwen4_family_gguf_build()} if backend == "sycl" else rec), "backend": backend, "kv": kv, "kv_stepped": kv_stepped}
 
 
 def file_bytes(name: str) -> int:
@@ -455,6 +455,12 @@ def file_bytes(name: str) -> int:
 
 def model_file_of(build: str) -> str:
     return f"Qwen4-35B-A3B-{build}.strata"
+
+
+def qwen4_family_gguf_build() -> str:
+    """The UD build Intel Arc recommends (qwen4_family.GGUF_BUILD)."""
+    from strata_control import qwen4_family
+    return qwen4_family.GGUF_BUILD
 
 
 def ple_file_of(ple: str) -> str:
@@ -475,7 +481,7 @@ def rows(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: 
                                                          gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd)
         kv = kv_step_down(b, ctx, vram_gib, ram_gib, unified=unified, ple=p, ready=qwen4_family.kv_choices(b, backend))[0] if kv_auto else None
         m = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx, kv=kv, metal=metal, backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd)
-        out.append({"build": b, "ple": p, "mode": m, "fits": True, "recommended": b == rec["build"],
+        out.append({"build": b, "ple": p, "mode": m, "fits": True, "recommended": b == rec["build"] and backend != "sycl",         # Intel Arc: the UD build is the recommendation, never a tier
                     "download_gb": round(disk_gb(b, p) + (METAL_STRATA_DISK_EXTRA_GB[b] if metal else 0.0), 2), **({"kv": kv} if kv_auto else {})})
     return out
 

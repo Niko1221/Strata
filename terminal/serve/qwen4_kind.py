@@ -540,6 +540,8 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
              or (k == qwen4_family.STRATA_KV_FLAG and qwen4_family.strata_kv_flag_ready() and qwen4_family.kv_flag_wanted(cfg.get("backend")))      # --kv only when the host takes it and this is not a Mac (Metal ignores it)
              or (k in qwen4_family.STRATA_VISION_FLAGS and pictures_ok)
              or (k in qwen4_family.STRATA_DFLASH2_FLAGS and df2_cap is True)}      # --vision FILE only when the table says so AND the engine says vision=1 to `--features` (an older engine exits 2: no pictures, never a failed start)
+    if str(cfg.get("backend") or "").lower() == "sycl":                  # Intel Arc: the .strata port takes none of the flags it lacks (qwen4_family.INTEL_TIER_WITHHELD_FLAGS)
+        known = {k: v for k, v in known.items() if k not in qwen4_family.INTEL_TIER_WITHHELD_FLAGS}
     while i < len(args):
         a = args[i]
         if a in known:
