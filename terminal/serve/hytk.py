@@ -58,8 +58,9 @@ class Markers:
 class HyTranslator:
     """hy4-flash text -> the Qwen tool-call text, a delta at a time. Text outside a call passes through unchanged."""
 
-    def __init__(self, markers: Markers | None = None):
+    def __init__(self, markers: Markers | None = None, *, preserve_think_end: bool = False):
         self.m = markers or Markers()
+        self.think_end = self.m.think_close if preserve_think_end else "</think>"
         self.buf = ""
         # Parse tool names and arguments incrementally so delimiters may span input chunks.
         self.state = "text"
@@ -171,7 +172,7 @@ class HyTranslator:
             if self.state != "text":
                 return None
             eat()
-            out("</think>")
+            out(self.think_end)
             return True
         if head == m.calls_open:
             if self.state != "text":
@@ -246,8 +247,9 @@ class HyOutputParser(OutputParser):
     markers = Markers()
 
     def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.hy = HyTranslator(type(self).markers)
+        markers = type(self).markers
+        super().__init__(*args, think_end=markers.think_close, **kwargs)
+        self.hy = HyTranslator(markers, preserve_think_end=True)
 
     def feed(self, delta: str):
         return super().feed(self.hy.feed(delta))

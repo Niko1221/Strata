@@ -36,8 +36,9 @@ _MAX_TAG = max(len(t) for ts in _TAGS.values() for t in ts)
 class Hy4Dialect:
     """Stateful: one per reply."""
 
-    def __init__(self):
+    def __init__(self, *, preserve_think_end: bool = False):
         self.state = "text"
+        self.think_end = THINK_END if preserve_think_end else "</think>"
         self.buf = ""
         self.name = ""
         self.acc = ""
@@ -103,7 +104,7 @@ class Hy4Dialect:
             if tag == THINK:
                 out.append("<think>")
             elif tag == THINK_END:
-                out.append("</think>")
+                out.append(self.think_end)
             elif tag == CALL:
                 self.state, self.acc, self.name, self.opened = "name", "", "", False
             # the tool_calls wrapper has no counterpart in the Qwen form
