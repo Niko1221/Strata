@@ -1,9 +1,11 @@
 # Community benchmark on 2x GeForce RTX 5070 Ti (Qwen4-35B-A3B UD-IQ4_XS, layer split)
 
-Measured on 2026-12-04 by a community user. Tested: Qwen4-35B-A3B UD-IQ4_XS (GGUF build, q4_lite `strata.exe`) on two
-16 GB Blackwell cards with a layer split, with and without the MTP drafter, with a hand-picked split, 384K context,
-`--resident-experts`, pipeline windows, K3 vs K4 and the Loop add-on. Main limitation: one run of the standard suite per
-configuration (three repetitions per case inside it), so differences under about 5% are within noise.
+Measured on 2026-12-04 and 2026-12-05 by a community user. Tested: Qwen4-35B-A3B UD-IQ4_XS (GGUF build, q4_lite
+`strata.exe`) on two 16 GB Blackwell cards with a layer split, with and without the MTP drafter, with a hand-picked split,
+384K context, `--resident-experts`, pipeline windows, K3 vs K4, the Loop add-on, and (5 Dec, rows 15-24) the draft-head
+subset `draft_vocab.bin` and pipeline windows with the draft layer on the first card (`STRATA_MTP_STAGE0=1`). Main
+limitation: one run of the standard suite per configuration (three repetitions per case inside it), so differences
+under about 5% are within noise.
 
 ## Hardware and software
 
@@ -24,7 +26,10 @@ configuration (three repetitions per case inside it), so differences under about
   882 MB, 1,189 MiB of VRAM), from Qwen/Qwen4-35B-A3B's own `mtp.*` tensors. Config keys `qwen4_mtp`,
   `qwen4_mtp_mode: on`, `qwen4_mtp_spec` 3 or 4 (serve turns them into `--mtp <rt> --spec K --spec-min-p 0.5`).
 - Sampling: the model card's (temperature 1.0, top_p 0.95, top_k 20); thinking on; the suite's own effort.
-- Final configuration (row 13), engine start line with paths shortened:
+- Draft-head subset (rows 18-24): the shipped `data/draft_vocab_latin.bin` (62,102 tokens, made for Qwen3.8-Flash-Next)
+  copied into the `mtp-rt` folder as `draft_vocab.bin`. Qwen4's vocabulary is the same: all 248,320 token strings
+  match. The engine logs `draft head over 62102 tokens (99.5 MiB)`.
+- Final configuration (row 13, plus the subset file since row 18), engine start line with paths shortened:
 
 ```text
 strata.exe --serve --pack <packs>\qwen4-35b-a3b-ud-iq4_xs --native <models>\trunk40-UD-IQ4_XS.gguf
@@ -63,6 +68,16 @@ Prompt and decode in tokens/s, median (min-max) of 3. Sanity counts a right JSON
 | split 23, 384K, K4 (expert arena) | 4008 (3904-4037) | 6123 (6026-6139) | 266 (248-269) | 251 (244-251) | 242 (236-251) | 0.22 (0.14-0.22) | 12/12 (strict 10) | [12](runs/12-split23-ctx384-k4.json) |
 | **split 23, 384K, K4, `--resident-experts` (final)** | **4680 (4649-4685)** | **6713 (6678-6715)** | **266 (257-270)** | **251 (243-259)** | **243 (237-251)** | 0.20 (0.12-0.20) | 12/12 (strict 10) | [13](runs/13-split23-ctx384-k4-resident.json) |
 | Loop add-on (serve turns MTP off), auto split (23), 256K | 2807 (577-2810) | 3896 (3871-3900) | 113 (113-115) | 112 (111-113) | 111 (111-113) | 0.34 (0.23-0.36) | 12/12 (strict 11) | [14](runs/14-loop.json) |
+| final (row 13) again, next session | 4560 (4556-4574) | 6639 (6632-6675) | 267 (259-270) | 249 (243-259) | 242 (236-251) | 0.23 (0.14-0.23) | 12/12 (strict 10) | [15](runs/15-final-again.json) |
+| final + `--pipeline-windows 2` (split 23) | 4587 (4540-4605) | 6665 (6633-6672) | 254 (248-254) | 231 (231-244) | 219 (218-232) | 0.17 (0.11-0.19) | 12/12 (strict 10) | [16](runs/16-final-pw2.json) |
+| final + `--pipeline-windows 2`, split 24 | 4577 (4501-4596) | 6511 (6504-6513) | 236 (233-254) | 224 (223-226) | 216 (209-236) | 0.17 (0.09-0.22) | 12/12 (strict 11) | [17](runs/17-final-pw2-split24.json) |
+| **final + draft-head subset (latin, 62,102 tokens): new final** | **4609 (4559-4618)** | **6676 (6675-6687)** | **295 (289-306)** | **277 (268-293)** | **268 (261-276)** | 0.20 (0.14-0.23) | 12/12 (strict 10) | [18](runs/18-final-subset.json) |
+| subset + `--pipeline-windows 2` (split 23), draft layer on the last card | 4591 (4565-4647) | 6680 (6677-6716) | 300 (293-312) | 282 (275-299) | 274 (270-279) | 0.19 (0.14-0.20) | 12/12 (strict 10) | [19](runs/19-subset-pw2.json) |
+| subset + `--pipeline-windows 2`, split 22, draft layer on the last card | 4582 (4553-4628) | 6764 (6762-6799) | 300 (297-312) | 281 (276-301) | 273 (270-277) | 0.19 (0.11-0.19) | 12/12 (strict 10) | [20](runs/20-subset-pw2-split22.json) |
+| subset again, next day (same-day base for rows 22-24) | 4640 (4514-4663) | 6673 (6652-6702) | 296 (288-306) | 277 (270-294) | 269 (262-277) | 0.20 (0.14-0.22) | 12/12 (strict 10) | [21](runs/21-subset-again.json) |
+| subset + `STRATA_MTP_STAGE0=1`, split 22, no windows | 4637 (4567-4651) | 6754 (6746-6754) | 296 (291-306) | 276 (269-293) | 268 (262-277) | 0.20 (0.14-0.22) | 12/12 (strict 10) | [22](runs/22-subset-stage0-split22.json) |
+| subset + `STRATA_MTP_STAGE0=1` + `--pipeline-windows 2`, split 22 | 4386 (4354-4411) | 6084 (6066-6088) | 248 (242-252) | 220 (220-222) | 214 (213-223) | 0.19 (0.12-0.20) | 12/12 (strict 10) | [23](runs/23-subset-stage0-pw2-split22.json) |
+| subset + `STRATA_MTP_STAGE0=1` + `--pipeline-windows 2`, split 23 | 4344 (4331-4362) | 5991 (5984-6011) | 250 (235-255) | 222 (215-234) | 218 (214-227) | 0.19 (0.11-0.19) | 12/12 (strict 8) | [24](runs/24-subset-stage0-pw2.json) |
 
 Memory and placement (engine start lines):
 
@@ -75,6 +90,9 @@ Memory and placement (engine start lines):
 | split 24, 384K | 635 / 3,066 MiB | 5,833 of 6,144 (311 short) | not measured |
 | split 23, 384K (expert arena) | 1,061 / 2,078 MiB | all | 29.6 GB |
 | split 23, 384K, `--resident-experts` | 1,045 / 2,078 MiB | all; RAM keeps only the 4.90 GiB the prompt path borrows (3,090 slots) | **17.3 GB** |
+| same + draft-head subset (rows 18, 21) | 1,045 / 2,135 MiB | all | not measured |
+| subset + `STRATA_MTP_STAGE0=1`, split 22, no windows (row 22) | 1,529 / 1,649 MiB | all (the draft layer does not move without windows) | not measured |
+| subset + `STRATA_MTP_STAGE0=1` + windows, split 22 / 23 (rows 23-24) | 737 / 3,041 and 737 / 3,527 MiB | all; draft layer on card 1, 231-235 MiB of card 1 kept for the second verifier | not measured |
 
 ## Findings
 
@@ -91,6 +109,17 @@ Memory and placement (engine start lines):
    split-24 decode gain is gone. Not combinable with 384K on these cards.
 7. **Loop add-on**: decode -55%, prompt -40% (MTP is dropped on the GGUF build), and no quality gain in our agent test.
 8. **384K fits** on split 23 with all experts resident: +128K context cost about 1.75 GB of VRAM across both cards.
+9. **The shipped latin draft-head subset works for Qwen4 as is: decode +10 / +11 / +11%** (row 18 vs row 15, same
+   setup without it; row 21 repeats it the next day within 1%), prompt and sanity the same. It needs no new file:
+   Qwen4 and Qwen3.8-Flash-Next share one vocabulary. Real agent work on it: 285-305 tok/s decode, 69-72% drafts.
+10. **Pipeline windows still lose on two cards with MTP.** Without the subset: decode -5 to -12% (rows 16-17 vs 15). With the
+   subset but the draft layer on the last card: +1 to +2%, within noise (rows 19-20; the engine notes the draft chain
+   shares the last card). With `STRATA_MTP_STAGE0=1` the draft layer moves to card 1 as the engine asks, and decode
+   falls **-15 to -20%**, prompt -5 to -10% (rows 23-24 vs 21). Without windows, `STRATA_MTP_STAGE0=1` changes
+   nothing (row 22). Not adopted.
+11. **Context past the trained length:** at `--max-context 393216` the engine warns that the model's trained context is
+   262,144 and no rope scaling is active (setup writes `--rope-scaling yarn --rope-scale 1.5` above 262,144). We kept
+   384K without yarn as headroom; see agent use below.
 
 Agent use (our own Cline-based coding benchmark, blind-scored; details not published): runs were 17-34 minutes. Seen
 there, and possibly useful to others: the Qwen4 template keeps all past thinking (`preserve_thinking` default true),
@@ -98,6 +127,13 @@ so agent prompts grow to 230-260K and clients compact; some replies end with thi
 which agent clients read as "done" (`reasoning_close_retry` covers a stop inside the thinking, not after `</think>`);
 at temperature 0.6 the thinking fell into degenerate loops ("OK. Emitting. Let me write.") up to the client's thinking
 cap 4x more often than at the card's 1.0.
+
+Update 5 Dec, on the new final (row 18) with temperature 1.0 and `"reasoning_loop_recovery": "recover"`: three agent
+runs on the same task (one on 4 Dec, two on 5 Dec) took 16-23 minutes and scored close together in a blind review
+(code 8 / 9 / 10, review 8 / 8 / 9 of 10; the differences were small details, not misread rules), with no capped or
+looping replies. Agent prompts reached up to 236K. The client (Cline) compacts at 90% of its window; with a 384K window
+it compacted at about 305K real prompt tokens, so 4 of 33 agent tasks ran some requests past the trained 262,144
+(peak 314K). We are watching those for a quality hit; none is confirmed yet.
 
 ## Correctness and limitations
 

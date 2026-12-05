@@ -21,10 +21,12 @@ and their limits. Report what you actually measured and label estimates separate
 ## Community reports
 
 - [2026-12-04: 2x RTX 5070 Ti 16 GB (sm_120, PCIe 5.0 x8 + x8), Ryzen 9 9950X, 64 GB RAM](bench-results/2026-12-04-community-2x-rtx-5070-ti-qwen4/README.md):
-  Strata 0.2.26 / q4_lite 0.1.74, Qwen4-35B-A3B UD-IQ4_XS on a layer split with the MTP drafter; 14 configurations.
-  Final (`--layer-split 23`, 384K context, MTP K4, `--resident-experts`): decode 266 / 251 / 243 tok/s (short / 4K / 16K),
-  prompt 4 680 / 6 713 tok/s at 4K / 16K, all 10,240 experts on the cards, strata.exe RAM 17.3 GB (29.6 without
-  `--resident-experts`). Auto split left card 1 43 experts short; split 23/24 +10% decode; K3 vs K4 a tie; Loop -55%.
+  Strata 0.2.26 / q4_lite 0.1.74, Qwen4-35B-A3B UD-IQ4_XS on a layer split with the MTP drafter; 24 configurations.
+  Final (`--layer-split 23`, 384K context, MTP K4, `--resident-experts`, the shipped latin `draft_vocab.bin` subset):
+  decode 295 / 277 / 268 tok/s (short / 4K / 16K), prompt 4 609 / 6 676 tok/s at 4K / 16K, all 10,240 experts on the
+  cards, strata.exe RAM 17.3 GB (29.6 without `--resident-experts`). Auto split left card 1 43 experts short; split
+  23/24 +10% decode; the subset +10-11% decode; K3 vs K4 a tie; pipeline windows lose (-15 to -20% with
+  `STRATA_MTP_STAGE0=1`); Loop -55%.
 - [2026-12-04: 2x Tesla PG500-216 + 1x Tesla V100-PCIE-32GB (sm_70), dual Xeon E5-2696 v3, 128 GiB RAM](bench-results/2026-12-04-community-3x-tesla-32gb-qwen4-35b-a3b/README.md):
   engine built from the qwen4 bring-up (PR #7774, 0.1.73, q4_lite/sm_70), Qwen4-35B-A3B Unsloth
   UD-Q8_K_XL with the PLE shard and the converted MTP sidecar, 262,144-token context; standard
