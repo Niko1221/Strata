@@ -76,7 +76,26 @@ measurement (850 vs 764 tok/s of prefill at a 6K prompt) was on a much smaller e
 ## Hy4-Flash SQ-64 (`.strata`) on the Thor
 
 See [hy4-sq64/README.md](hy4-sq64/README.md): the shape engine (`strata-hy4`) built for `sm_110` on this machine, and
-the placement / drafting arms.
+the placement / drafting / context arms, run interleaved twice each against a baseline (warm cache). The headline:
+baseline `--chunk 1024 --draft dfly2 --vram-experts-gb 40 --ram-experts-gb 48` at context 32768 serves at
+**17.2 tok/s serial, 16.5 four-up, TTFT 0.62 s**; `--draft off` −19.5 %, `--vram-experts-gb 24` −27 %, the Engram
+shard on −17 % serial; `--max-context 131072` costs nothing (+0.7 %, 1 of 2 rounds up).
+
+## Tests run on this code, raw output kept
+
+`tests/` in this folder holds the transcripts, not a summary:
+
+| file | what |
+| --- | --- |
+| `feed-tests.txt` | `pytest terminal/tests/terminal/test_release_matrix.py terminal/tests/terminal/test_linux_aarch64.py` → 31 passed |
+| `pool_cores_test.txt` | the CPU pool core key, compared with sysfs' sibling lists |
+| `uma_mem_test.txt` | the page-cache credit arithmetic (`core/uma_mem.hpp`) |
+| `nv_defaults_test.txt` | the sm_110 table and its `STRATA_DEFAULTS`/`STRATA_SM110_PERF` switches |
+| `q36_context_fit_test.txt`, `q36_expert_info_test.txt`, `prefill_fused_q36_test.txt` | the q36 engine areas the memory change touches |
+| `spill-guard-census.txt` | the `check_cuda_spills.py` run above, per instance |
+
+The full `ctest` suite on this branch (419 / 423, four named failures) was recorded in the PR description; it was
+not re-baselined against unmodified `main` in this pass.
 
 ## The spill guard on this build, measured
 
