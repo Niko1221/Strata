@@ -25,7 +25,8 @@ strata launch
 `install.sh` unpacks the Terminal into `~/.local/share/strata` (no administrator rights) and checks the release's signed feed. `strata launch`
 fetches the `linux-aarch64` engine package, shows what each model needs, downloads the one you choose and starts it. Pick Qwen3.8-Flash-Next
 IQ3_S (84 GB download) or the NVFP4 pack. The engine package needs glibc 2.39 or newer
-(Ubuntu 24.04, DGX OS 7) and NVIDIA driver 580.65 or newer.
+(Ubuntu 24.04, DGX OS 7) and NVIDIA driver 580.65 or newer on the Spark; the package's own floor is 580.00, which is what
+an L4T R38 Jetson AGX Thor reports for the same r580 branch.
 
 ## Install from a source checkout
 

@@ -191,18 +191,22 @@ Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL
 
 ### Jetson AGX Thor: measured on the machine
 
-The same arm64 CUDA engine package carries machine code for both ARM64 machines: `sm_121` (DGX Spark) and `sm_110`
-(Jetson AGX Thor), with `compute_110` PTX. Measured on one Thor (122 GiB unified, driver 580.00, CUDA 13.0.48,
-engine 0.1.56 built on the machine; standard protocol suite at context 32768, four slots, 120 W DVFS):
+The arm64 CUDA engine package carries machine code for both ARM64 machines: `sm_121` (DGX Spark) and `sm_110`
+(Jetson AGX Thor), with `compute_110` PTX, and its driver floor is the 580.00 that L4T R38 reports. (Upstream `main`
+builds the arm64 package with `sm_121` only and a 580.65 floor, which is what this change replaces.) Measured on one
+Thor (122 GiB unified, driver 580.00, CUDA 13.0.48, engine built on the machine; standard protocol suite at context
+32768, four slots, NV power mode MAXN):
 
 | Pack | Decode tok/s (short / 4K / 16K) | Prompt tok/s (4K / 16K) | Four at once | Sanity |
 | --- | ---: | ---: | ---: | :-: |
+| Qwen3.6-35B-A3B UD-Q4_K_XL (0.2.27-integrated engine, 2026-12-05) | 49.7 / 38.2 / 20.8 | 1508 / 1354 | not swept | 11/12 |
+| Qwen3.6-35B-A3B UD-Q4_K_XL (engine 0.1.56, 2026-11-05) | 50.7 / 37.4 / 20.2 | 1375 / 1221 | ~100.5 tok/s total | 12/12 |
 | Qwen3.8-Flash-Next IQ3_S | 38.3 / 34.0 / 35.6 | 769 / 1000 | 51-54 tok/s total | 12/12 |
-| Qwen3.6-35B-A3B UD-Q4_K_XL | 50.7 / 37.4 / 20.2 | 1375 / 1221 | ~100.5 tok/s total | 12/12 |
 | Qwen3.8-Flash-Next NVFP4 | 27.1 / 28.9 / 27.5 (64K cells, T=0) | ~704-767 | - | - |
-| DeepSeek-V4.1-Flash-1017, Coder set¹ | 8.8-17.2 (8K and 64K context cells: 512→4096→16K→32K prompts, T=0, locked clocks) | 87.6-356.4 | not swept | smoke² |
+| Hy4-Flash SQ-64 (`.strata`, 62 GB, own shape engine) | 9.0 serial, 8.6 four-up (context 32768, `--draft dfly2`) | TTFT 2.3 s serial | 22 s TTFT four-up | served |
+| DeepSeek-V4.1-Flash-1017, Coder set³ | 8.8-17.2 (8K and 64K context cells: 512→4096→16K→32K prompts, T=0, locked clocks) | 87.6-356.4 | not swept | smoke⁴ |
 
-¹ served on its own `strata-dsv41` engine package (same fat archs); experts split across the one 122 GiB pool. ² the twelve-check protocol is qwen-specific; arithmetic and long completions were checked by hand.
+³ served on its own `strata-dsv41` engine package (same fat archs); experts split across the one 122 GiB pool. ⁴ the twelve-check protocol is qwen-specific; arithmetic and long completions were checked by hand.
 
 Against the DGX Spark, same engine family, same benchmark cells (IQ3_S, T=0, Thor at locked clocks):
 

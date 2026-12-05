@@ -208,6 +208,11 @@ shard (67.58 GB, read from the SSD, never loaded whole) and the Vision shard (0.
 SHA-256 the Terminal pins in `terminal/strata_control/hy4_family.py`, all three verified on disk on this machine.
 Three things it takes on ARM64 that are not obvious:
 
+- **which hy4 this is**: Strata has two Hy4-Flash paths. The Terminal's `hy4-flash` family with the SQ-64 / SQ-96 /
+  SQ-128 builds and the Engram + Vision shards (`hy4_family.py`, component `strata-hy4`, `-DSTRATA_BUILD_HY4=ON`) is
+  what runs here. The other one - the GGUF path of [docs/hy4-flash/README.md](hy4-flash/README.md),
+  `-DSTRATA_BUILD_HY4_FLASH=ON` - was **not built or run** on the Thor.
+
 - **the shape engine**: `strata-hy4` built for `sm_110` (check 3 above). The release feed carries an aarch64
   `strata-engine` only, so today hy4-flash on a Thor is a source build - this branch makes the package buildable,
   and whether it is *released* for aarch64 is the maintainers' call.

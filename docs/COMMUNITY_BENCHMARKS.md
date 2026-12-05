@@ -89,6 +89,14 @@ and their limits. Report what you actually measured and label estimates separate
   Strata 0.1.73 source build, Unsloth UD-Q4_K_M Qwen4-35B-A3B (two-shard split, MTP drafter, 262,144-token context);
   decode 143.65 tok/s, first token 0.23 s, prefill 4,078.55/4,414.50 tok/s at 4K/16K, agent-session cache hit 70.67%.
   Speed only — no correctness checks were run.
+- [2026-12-05: NVIDIA Jetson AGX Thor (sm_110), 122.8 GiB unified, L4T R38 / driver 580.00 / CUDA 13.0.48, MAXN](bench-results/2026-12-05-community-jetson-thor-sm110-0227/README.md):
+  the same pack and shape re-measured on 0.2.27-integrated code (engine 0.1.74.2, built and packaged on the machine as
+  `linux-aarch64` `sm_121 + sm_110 + compute_110`, driver floor 580.00): Qwen3.6-35B-A3B UD-Q4_K_XL at 32K/4 slots,
+  standard suite - decode 49.7/38.2/20.8 and prompt 1508/1354 tok/s (short/4K/16K), sanity 11 of 12 (`R4` strict JSON
+  failed). The sm_110 default switch table re-measured on Qwen3.8-Flash-Next IQ3_S: off costs -4.6 % serial / -6.8 %
+  four-up, and interleaved three-round pairs show no single switch worth dropping. Hy4-Flash SQ-64 (`.strata`, 62 GB)
+  served on its own `sm_110` shape engine: 9.0 tok/s serial, TTFT 2.3 s at 32K (`--draft dfly2`, experts 40/48 GiB of
+  the one pool); `parallel-mixed-v1` did not complete 4-way at that speed (7 of 10 phases, 600 s per-request timeout).
 - [2026-11-05: NVIDIA Jetson AGX Thor (sm_110), 122.8 GiB unified memory, L4T R38.2.2 / driver 580.00 / CUDA 13.0.48](bench-results/2026-11-05-community-jetson-thor-sm110/README.md):
   the arm64 fat CUDA engine (`sm_121 + sm_110`, from the #4559 branch) built on the machine; the standard `strata bench run`
   suite on Qwen3.8-Flash-Next IQ3_S and Qwen3.6-35B-A3B UD-Q4_K_XL at 32K/4 slots - sanity 12/12 on both; IQ3_S decode
