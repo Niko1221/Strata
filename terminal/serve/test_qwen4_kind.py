@@ -198,6 +198,24 @@ class Pictures(unittest.TestCase):
         with with_info(None):
             self.assertIn("--vision", server.engine_args(dict(GGUF), EXE, announce=False))
 
+    def test_custom_gguf_quants_keep_vision_only_with_a_sidecar_section(self):
+        sidecar = {"exe": "C:/engine/strata-vision.exe", "mmproj": "C:/m/mmproj-BF16.gguf", "model": "C:/m/trunk40.gguf", "gpu": True, "max_tokens": 1024}
+        for model_name in ("qwen4-35b-a3b-ud-q8_k_xl", "qwen4-35b-a3b-q8_0"):
+            custom = {**GGUF, "model_name": model_name, "vision": sidecar}
+            for info in ({"arch": "x", "images": "1"}, None):
+                with with_info(info):
+                    self.assertIn("--vision", server.engine_args(custom, EXE, announce=False), (model_name, info))
+            with with_info({"arch": "x", "images": "0"}):
+                self.assertNotIn("--vision", server.engine_args(custom, EXE, announce=False), model_name)
+            without_section = {**GGUF, "model_name": model_name}
+            with with_info({"arch": "x", "images": "1"}):
+                self.assertNotIn("--vision", server.engine_args(without_section, EXE, announce=False), model_name)
+            with with_info({"arch": "x", "images": "1"}):
+                self.assertNotIn("--vision", K.extra_args(custom, custom["args"], "C:/engine/shapes/q4_lite/strata-q4-lite.exe", announce=False), model_name)
+        compact_with_section = {**CFG, "vision": sidecar}
+        with with_info({"arch": "x", "images": "1"}):
+            self.assertNotIn("--vision", K.extra_args(compact_with_section, compact_with_section["args"], EXE, announce=False))
+
     def test_info_lines_are_parsed(self):
         self.assertEqual(K.parse_info("junk\narch=qwen4 layers=40 images=1 mtp=1\n"), {"arch": "qwen4", "layers": "40", "images": "1", "mtp": "1"})
         self.assertEqual(K.parse_info("nothing here"), {})
