@@ -540,6 +540,7 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
 #else
     (void) q; (void) kring; (void) vring; (void) kblk; (void) vblk; (void) anchor_pos;
     (void) kv_heads; (void) groups_per_kv; (void) ring_slots; (void) window; (void) part; (void) tag; (void) epoch_ptr;
+    (void) causal;
     __builtin_trap();
 #endif
 }
@@ -808,6 +809,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
 #else
     (void) q; (void) kring; (void) vring; (void) kblk; (void) vblk; (void) anchor_pos;
     (void) kv_heads; (void) groups_per_kv; (void) ring_slots; (void) window; (void) part; (void) variant; (void) tag; (void) epoch_ptr;
+    (void) causal;
 #endif
 }
 __device__ __forceinline__ void quant_block(float v, int blk, int col, int K, int8_t* __restrict__ xq, float* __restrict__ xd);
