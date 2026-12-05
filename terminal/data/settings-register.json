@@ -58467,6 +58467,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QSA_FUSE_GATE_CUDA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 2520,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "CUDA sm_80+: fuse sigmoid output gate and FP16 write into IMMA QSA prompt attention (eliminates FP32 attn round-trip and gate_attn launch).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QSA_FUSE_NR",
    "backends": [
     "cuda-hip"
