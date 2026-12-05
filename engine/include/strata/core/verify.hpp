@@ -449,7 +449,7 @@ public:
     bool pl_finish(int32_t* out, std::string& err);
     /// The commit without a host sync; `ss.ple_prev` advances now (host side).  A second call for the same window
     /// (after its state was restored) replays it with another count.
-    bool pl_commit_async(int n_keep, std::string& err);
+    bool pl_commit_async(int n_keep, std::string& err, bool flush = true);
     /// Fold another verifier's counters and GPU profile into this one's (the two verifiers of one stage report once).
     void absorb_stats(Verifier& o);
     /// The watchdog's line for a pipelined verifier: in flight, layers served, the GPU's ring and flags, its events.
@@ -646,7 +646,8 @@ private:
     unsigned long long* prof_pin_ = nullptr;   ///< pinned host copy of the stamps (pipelined windows)
     float* pl_R_pin_ = nullptr;                ///< pinned host mirror of final_R_all() for non-P2P cross-GPU MTP
     bool pl_R_copy_ = false;
-    bool fl_active_ = false, fl_prof_ = false, fl_ple_ = false, commit_live_ = false, pl_prestaged_ = false;
+    bool fl_active_ = false, fl_prof_ = false, fl_ple_ = false, commit_live_ = false, pl_prestaged_ = false,
+         sentinel_armed_ = false;
     int fl_T_ = 0;
     int64_t fl_k_ = 0, fl_total_ = 0;
     double fl_since_ms_ = 0, fl_flush_ms_ = 0, fl_launch_ms_ = 0;

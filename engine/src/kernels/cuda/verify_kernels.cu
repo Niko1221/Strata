@@ -2162,8 +2162,16 @@ __global__ void wait_handoff_kernel(const volatile uint32_t* flag, uint32_t valu
     if (timeout_ns == 0ull || timeout_ns > kWddmCapNs) timeout_ns = kWddmCapNs;
 #endif
     const unsigned long long t0 = timeout_ns ? strata_now_ns() : 0ull;
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    unsigned sleep_ns = 100u;
+#endif
     while (*flag < value) {
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        __nanosleep(sleep_ns);
+        if (sleep_ns < 1000u) sleep_ns = sleep_ns < 500u ? (sleep_ns << 1) : 1000u;
+#else
         strata_spin_pause();
+#endif
         if (timeout_ns && strata_now_ns() - t0 > timeout_ns) {
             *(volatile uint32_t*) err = 1u;
             __threadfence_system();

@@ -24,9 +24,27 @@ inline bool pl_front_can_launch_a(bool a_ready, int a_fl_next, uint32_t a_fl_mas
 }
 
 inline bool pl_front_can_launch_b(bool b_ready, int b_fl_next, uint32_t b_fl_mask, uint32_t a_done_mask, int pl_nf,
-                                  int spec_depth, bool pl_overlap, bool doomed) noexcept {
-    return b_ready && b_fl_next >= 0 && b_fl_next < pl_nf && b_fl_next < spec_depth && !doomed &&
-           (pl_overlap || b_fl_mask == 0u) && ((a_done_mask & (1u << b_fl_next)) != 0u);
+                                  int spec_depth, bool pl_overlap, bool doomed, bool a_s1_done = false) noexcept {
+    (void) pl_overlap;
+    return b_ready && b_fl_next >= 0 && b_fl_next < pl_nf && b_fl_next < spec_depth && !doomed && !a_s1_done &&
+           b_fl_mask == 0u && ((a_done_mask & (1u << b_fl_next)) != 0u);
+}
+
+inline bool pl_async_l1_enabled(bool pl_overlap, int env_mode, bool is_windows) noexcept {
+    if (!pl_overlap) return false;
+    if (env_mode >= 0) return env_mode != 0;
+    return is_windows;
+}
+
+inline bool pl_high_prio_enabled(bool pl_overlap, int env_mode, bool is_windows) noexcept {
+    if (env_mode >= 0) return env_mode != 0;
+    return pl_overlap && is_windows;
+}
+
+inline bool pl_stage_stream_high_prio(bool high_prio_on, int st, bool is_hip, bool mtp_on_stage0) noexcept {
+    if (!high_prio_on) return false;
+    if (st == 0 && mtp_on_stage0 && !is_hip) return false;
+    return true;
 }
 
 inline bool pl_last_stage_can_launch_a(bool ending, int a_fl_next, bool a_finished, bool a_s1, int pl_nf,
