@@ -180,6 +180,11 @@ std::vector<uint8_t> q8_0_of_bf16(const uint16_t* x, uint64_t n) {
 bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
     const auto& name = tensor.name;
     if (name.rfind("blk.", 0) != 0) return false;
+    // An in-file MTP block (Qwen4-35B-A3B's published file: blk.40 after the 40 trunk layers) is not a trunk layer and
+    // has no row in the canonical table; the drafter reads its own copy (--mtp).  The file keeps it: only this reader
+    // passes it by.  Only a build whose compiled geometry has such a block (q4_lite) has the check.
+    if constexpr (strata::core::kCompiledGeometry.n_mtp_layers > 0)
+        if (std::strtol(name.c_str() + 4, nullptr, 10) >= strata::core::kCompiledGeometry.n_layers) return false;
     // Match the native PLE kernel: Q2_0, IQ3_XXS, IQ4_XS and Q8_0 (UD-Q4_K_XL). Other keys retain the packed BF16
     // fallback.
     if (name == "blk.1.ple_key.weight")

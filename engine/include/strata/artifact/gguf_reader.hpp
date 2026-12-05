@@ -414,6 +414,8 @@ public:
     GgufFile& operator=(const GgufFile&) = delete;
 
     const std::vector<TensorInfo>& tensors() const { return tensors_; }
+    /// The tensor directory's own count, before split_fused_projections (split.tensors.count counts these).
+    size_t file_tensor_count() const { return file_tensor_count_; }
     const std::map<std::string, MetaValue>& metadata() const { return meta_; }
     uint32_t version() const { return version_; }
     uint64_t data_start() const { return data_start_; }
@@ -557,11 +559,60 @@ private:
             if (n_tensors != 0) throw std::runtime_error("GGUF: data section starts past EOF");
             data_start_ = size_;
         }
+        file_tensor_count_ = tensors_.size();
+        if constexpr (core::kCompiledGeometry.n_mtp_layers > 0) split_fused_projections(names);
+    }
+
+    // Qwen4-35B-A3B as published (llama.cpp's qwen4exp layout, src/models/qwen4exp.cpp `create_merged`) stores three
+    // pairs of projections fused along the output dimension (GGUF ne1): attn_qkv_gate = qkv then gate, ssm_beta_alpha
+    // = beta then alpha, hc_{attn,ffn}_down_inject = down then inject.  The engine reads them apart.  A quantized row
+    // is self-contained (every GGUF type blocks along ne0), so each part is a run of whole rows of the fused tensor:
+    // the directory gets two entries that point into it, and nothing is copied (tools/qwen4_split_gguf.py writes
+    // the same parts to a file instead).  The row counts are the compiled shape's; a fused tensor of another height
+    // is refused.  Only a build whose compiled geometry has an in-file MTP block (q4_lite) has this step, like the
+    // nextn_predict_layers read in check_architecture: the other shapes' binaries do not change.
+    void split_fused_projections(std::set<std::string>& names) {
+        const core::ModelGeometry& g = core::kCompiledGeometry;
+        struct Fused { const char* fused; const char* first; const char* second; int64_t rows_first, rows_second; };
+        const Fused table[] = {
+            {".attn_qkv_gate.weight", ".attn_qkv.weight", ".attn_gate.weight", g.ssm_conv_channels, g.ssm_value_dim},
+            {".ssm_beta_alpha.weight", ".ssm_beta.weight", ".ssm_alpha.weight", g.ssm_v_heads, g.ssm_v_heads},
+            {".hc_attn_down_inject.weight", ".hc_attn_down.weight", ".hc_attn_inject.weight", g.hc_lr, g.hc},
+            {".hc_ffn_down_inject.weight", ".hc_ffn_down.weight", ".hc_ffn_inject.weight", g.hc_lr, g.hc},
+        };
+        std::vector<TensorInfo> out;
+        out.reserve(tensors_.size() + 16);
+        for (TensorInfo& t : tensors_) {
+            const Fused* f = nullptr;
+            if (t.name.rfind("blk.", 0) == 0)
+                for (const Fused& c : table)
+                    if (t.name.ends_with(c.fused)) { f = &c; break; }
+            if (f == nullptr) { out.push_back(std::move(t)); continue; }
+            const std::string stem = t.name.substr(0, t.name.size() - std::strlen(f->fused));
+            int be = 0, bb = 0;
+            if (t.shape.size() != 2 || !block_geometry(t.type, be, bb) || t.shape[0] % (uint64_t) be != 0)
+                throw std::runtime_error("GGUF: " + t.name + " is not a matrix of whole blocks; it cannot be split in " + path_);
+            if (t.shape[1] != (uint64_t) (f->rows_first + f->rows_second))
+                throw std::runtime_error("GGUF: " + t.name + " has " + std::to_string(t.shape[1]) + " rows, but this build (" +
+                                         core::kGeometryName + ") splits it as " + std::to_string(f->rows_first) + " + " +
+                                         std::to_string(f->rows_second) + "; it is not this model's tensor (" + path_ + ")");
+            const uint64_t row_bytes = t.shape[0] / (uint64_t) be * (uint64_t) bb;
+            TensorInfo a{stem + f->first, {t.shape[0], (uint64_t) f->rows_first}, t.type, t.offset};
+            TensorInfo b{stem + f->second, {t.shape[0], (uint64_t) f->rows_second}, t.type,
+                         t.offset + row_bytes * (uint64_t) f->rows_first};
+            for (const TensorInfo* p : {&a, &b})
+                if (!names.insert(p->name).second)
+                    throw std::runtime_error("GGUF: " + t.name + " and " + p->name + " are both in " + path_);
+            out.push_back(std::move(a));
+            out.push_back(std::move(b));
+        }
+        tensors_ = std::move(out);
     }
 
     std::string path_;
     const uint8_t* base_ = nullptr;
     uint64_t size_ = 0, data_start_ = 0, alignment_ = 32;
+    size_t file_tensor_count_ = 0;
     uint32_t version_ = 0;
 #ifdef _WIN32
     void* file_ = nullptr;
@@ -668,7 +719,7 @@ private:
                 throw std::runtime_error("GGUF: " + g.path() + " does not declare itself shard " + std::to_string(i + 1) +
                                          " of " + std::to_string(n) + " of this model (split.count / split.no / "
                                          "split.tensors.count)");
-            tensors += g.tensors().size();
+            tensors += g.file_tensor_count();
         }
         if (total && tensors != total->u)
             throw std::runtime_error("GGUF: the " + std::to_string(n) + " shards hold " + std::to_string(tensors) +

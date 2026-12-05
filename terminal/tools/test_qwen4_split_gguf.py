@@ -5,7 +5,8 @@
 A tiny synthetic file carries the three merged tensors, an ordinary one, an in-file MTP block (blk.2 with
 block_count 3 / nextn_predict_layers 1) and a PLE table.  The test checks the output's metadata (trunk
 block_count, no nextn, the per-layer arrays cut to the trunk, no split.*) and that each merged tensor became the
-canonical pair with the source rows, byte for byte - the parts are slices, never a re-quantization.
+canonical pair with the source rows, byte for byte - the parts are slices, never a re-quantization.  InPlace checks that
+tools/iq_pack.py lists the same parts reading the file as it is (no trunk view).
 """
 from __future__ import annotations
 
@@ -40,7 +41,7 @@ META = {
 }
 
 
-def write_fixture(path: Path) -> dict[str, np.ndarray]:
+def write_fixture(path: Path, split: bool = True) -> dict[str, np.ndarray]:
     w = gguf.GGUFWriter(str(path), arch="qwen4exp")
     for key, val in META.items():
         w.add_key_value(key, val, gguf.GGUFValueType.UINT32)
@@ -49,9 +50,10 @@ def write_fixture(path: Path) -> dict[str, np.ndarray]:
                     gguf.GGUFValueType.UINT32)
     w.add_key_value("qwen4exp.attention.recurrent_layers", [1, 0, 1], gguf.GGUFValueType.ARRAY,
                     gguf.GGUFValueType.UINT32)
-    w.add_key_value("split.count", 2, gguf.GGUFValueType.UINT32)
-    w.add_key_value("split.no", 0, gguf.GGUFValueType.UINT32)
-    w.add_key_value("split.tensors.count", 5, gguf.GGUFValueType.UINT32)
+    if split:
+        w.add_key_value("split.count", 2, gguf.GGUFValueType.UINT32)
+        w.add_key_value("split.no", 0, gguf.GGUFValueType.UINT32)
+        w.add_key_value("split.tensors.count", 5, gguf.GGUFValueType.UINT32)
     # numpy rows are the GGUF ne1 (output) rows; dim 0 (ne0) is the contiguous row width
     vals = {
         "blk.0.attn_qkv_gate.weight": np.arange(N * (QKV + GATE), dtype=np.float32).reshape(QKV + GATE, N),
@@ -117,6 +119,34 @@ class TrunkView(unittest.TestCase):
             np.testing.assert_array_equal(np.asarray(t["blk.0.hc_attn_inject.weight"].data), hc[LR:])
             # drop every reader and view of the files before the temp folder is removed (Windows keeps a mapped file open)
             del t, r
+            gc.collect()
+
+
+
+class InPlace(unittest.TestCase):
+    """iq_pack reads the published file as it is (A36): the fused tensors are listed as their parts, pointing into the file, in the
+    file's order - the same rows the trunk view would hold, with no file written."""
+
+    def test_iq_pack_lists_the_parts_in_place(self):
+        import iq_pack as PACK
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            src = Path(td) / "model.gguf"
+            vals = write_fixture(src, split=False)
+            m = PACK.Model(src)
+            names = list(m.where)
+            self.assertNotIn("blk.0.attn_qkv_gate.weight", names)
+            # each pair takes its fused tensor's place
+            i = names.index("blk.0.attn_qkv.weight")
+            self.assertEqual(names[i + 1], "blk.0.attn_gate.weight")
+            qkv, ba, hc = (vals[n] for n in ("blk.0.attn_qkv_gate.weight", "blk.0.ssm_beta_alpha.weight", "blk.0.hc_attn_down_inject.weight"))
+            for name, want in (("blk.0.attn_qkv.weight", qkv[:QKV]), ("blk.0.attn_gate.weight", qkv[QKV:]),
+                               ("blk.0.ssm_beta.weight", ba[:BETA]), ("blk.0.ssm_alpha.weight", ba[BETA:]),
+                               ("blk.0.hc_attn_down.weight", hc[:LR]), ("blk.0.hc_attn_inject.weight", hc[LR:])):
+                t = m.where[name][1]
+                self.assertEqual(list(t.shape), [N, want.shape[0]], name)
+                np.testing.assert_array_equal(m.bytes(name).view(np.float32).reshape(want.shape), want)
+            np.testing.assert_array_equal(m.bytes("blk.0.plain.weight").view(np.float32).reshape(3, N), vals["blk.0.plain.weight"])
+            del m
             gc.collect()
 
 
