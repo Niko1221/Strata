@@ -290,7 +290,7 @@ fn pick_port() -> Result<u16, String> {
 /// theme, text size, language and the chat list belongs to that origin, so a port that changed on every launch lost all
 /// of it. The preferred port is fixed; only when something else holds it does the app fall back to a free one (and that
 /// launch starts with empty storage, as before).
-const PREFERRED_PORT: u16 = 47831;
+const PREFERRED_PORT: u16 = 47837;
 
 /// Set when the port the person (or the app) wanted was busy: "busy:<wanted>:<used>" (or "reserved:<wanted>:<used>" when nothing listens on it:
 /// the system keeps it back, #7244). The host gets it as STRATA_PORT_NOTICE and tells the
@@ -519,7 +519,24 @@ fn ureq_get(url: &str) -> Result<(String, String), String> {
 
 /// The App Host's command, ready to start: the bundled Node runs the host on `port`, serving the built UI, on 127.0.0.1 only.
 /// `shutdown_token` is the secret that lets the shell (and nothing else) ask the host for a clean stop.
-fn host_command(res: &Path, port: u16, shutdown_token: &str) -> Result<Command, String> {
+/// The Strats keeps its OWN settings file and home (never the old Strata app's):
+/// `<data_dir>/app-settings.json` and `<data_dir>/home`. Explicit caller env
+/// (tests, scratch runs) always wins — each variable is set only when absent.
+fn apply_strats_env(cmd: &mut Command, data_dir: Option<&Path>) {
+    if std::env::var_os("STRATA_STRATS").is_none() {
+        cmd.env("STRATA_STRATS", "1");
+    }
+    if let Some(dir) = data_dir {
+        if std::env::var_os("STRATA_SETTINGS_FILE").is_none() {
+            cmd.env("STRATA_SETTINGS_FILE", dir.join("app-settings.json"));
+        }
+        if std::env::var_os("STRATA_HOME").is_none() {
+            cmd.env("STRATA_HOME", dir.join("home"));
+        }
+    }
+}
+
+fn host_command(res: &Path, port: u16, shutdown_token: &str, data_dir: Option<&Path>) -> Result<Command, String> {
     let host_dir = if res.join("host").join("server").join("index.mjs").exists() {
         res.join("host")
     } else {
@@ -557,6 +574,15 @@ fn host_command(res: &Path, port: u16, shutdown_token: &str) -> Result<Command, 
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    apply_strats_env(&mut cmd, data_dir);
+    // Rust machine-guard helper: when the bundled binary exists, the host
+    // drives guard decisions through it (JS package remains the fallback).
+    if std::env::var_os("STRATA_MACHINE_GUARD_BIN").is_none() {
+        let helper = res.join("machine-guardd").join("machine-guardd");
+        if helper.exists() {
+            cmd.env("STRATA_MACHINE_GUARD_BIN", helper);
+        }
+    }
     apply_runtime_policy(&mut cmd, res);
     hide_console(&mut cmd);
     if let Some(notice) = PORT_NOTICE.lock().unwrap().clone() {
@@ -576,7 +602,8 @@ fn start_host(app: &tauri::AppHandle) -> Result<u16, String> {
     let res = resource_dir(app)?;
     let port = pick_stable_port()?;
     let token = random_token();
-    let mut cmd = host_command(&res, port, &token)?;
+    let data_dir = app.path().app_data_dir().ok();
+    let mut cmd = host_command(&res, port, &token, data_dir.as_deref())?;
     // This process shows the page in its own window: the host says so at /api/app/mode, and the page then hands a link in an answer to
     // the host, which opens it in the default browser (#5072, #4721). Without it the mode was null and the click called window.open,
     // which the app window ignores. The Linux shell sets the same variable in supervisor.rs.
@@ -823,6 +850,7 @@ fn run_self_test(report_path: &str) -> i32 {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    apply_strats_env(&mut cmd, None);
     apply_runtime_policy(&mut cmd, &res);
     hide_console(&mut cmd);
     let mut child = match cmd.spawn() {
@@ -1057,7 +1085,7 @@ fn devtools_wanted(value: Option<&str>) -> bool {
 fn open_window(app: &tauri::App, port: u16, shell_token: &str) -> Result<(), Box<dyn std::error::Error>> {
     let origin = format!("http://127.0.0.1:{port}");
     let url = origin.parse().expect("a valid loopback URL");
-    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url)).title("Strata").inner_size(1440.0, 920.0).min_inner_size(900.0, 600.0)
+    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url)).title("The Strats").inner_size(1440.0, 920.0).min_inner_size(900.0, 600.0)
         .devtools(devtools_wanted(std::env::var("STRATA_DEVTOOLS").ok().as_deref()));
     // Dropping pictures on the chat (QA report 1, item 4). Windows: the shell's own file-drop handler is off, because with it on the system hands
     // the dropped file to the shell and the page never sees it; with it off the page gets ordinary drag and drop events (app/host DropZone), as
@@ -1573,20 +1601,27 @@ mod tests {
         std::fs::write(res.join("node").join(NODE_EXE), b"").unwrap();
         // a caller's environment must not widen the bind address: the command sets it itself
         std::env::set_var("STRATA_BIND", "0.0.0.0");
-        let cmd = host_command(&res, 47831, "s3cret").expect("a host command");
+        std::env::remove_var("STRATA_SETTINGS_FILE");
+        std::env::remove_var("STRATA_HOME");
+        std::env::remove_var("STRATA_STRATS");
+        let data_dir = res.join("data");
+        let cmd = host_command(&res, PREFERRED_PORT, "s3cret", Some(&data_dir)).expect("a host command");
         std::env::remove_var("STRATA_BIND");
         let env: std::collections::HashMap<String, String> = cmd
             .get_envs()
             .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
             .collect();
         assert_eq!(env.get("STRATA_BIND").map(String::as_str), Some("127.0.0.1"));
-        assert_eq!(env.get("STRATA_PORT").map(String::as_str), Some("47831"));
+        assert_eq!(env.get("STRATA_PORT").map(String::as_str), Some("47837"));
+        assert_eq!(env.get("STRATA_STRATS").map(String::as_str), Some("1"));
+        assert!(env.get("STRATA_SETTINGS_FILE").unwrap().ends_with("data/app-settings.json"));
+        assert!(env.get("STRATA_HOME").unwrap().ends_with("data/home"));
         assert_eq!(env.get("STRATA_SHUTDOWN_TOKEN").map(String::as_str), Some("s3cret"));
         assert_eq!(env.get("STRATA_PACKAGED").map(String::as_str), Some("1"));
         assert_eq!(env.get("STRATA_NO_ACQUIRE").map(String::as_str), Some("1"));
         assert!(env.get("STRATA_DIST").unwrap().ends_with("dist"));
         // a layout without the built UI or the host is refused in plain words
-        assert!(host_command(&scratch("empty"), 1, "x").unwrap_err().contains("App Host entry is missing"));
+        assert!(host_command(&scratch("empty"), 1, "x", None).unwrap_err().contains("App Host entry is missing"));
         let _ = std::fs::remove_dir_all(&res);
     }
 }

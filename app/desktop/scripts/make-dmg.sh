@@ -14,9 +14,9 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DESKTOP="$(cd "$HERE/.." && pwd)"
 BUNDLE="$DESKTOP/src-tauri/target/release/bundle"
-APP="$BUNDLE/macos/The Stats.app"
+APP="$BUNDLE/macos/The Strats.app"
 VERSION="$(grep -m1 '^version = ' "$DESKTOP/src-tauri/Cargo.toml" | cut -d'"' -f2)"   # the one place the app version is written
-OUT="${1:-$BUNDLE/dmg/Strata_${VERSION}_aarch64.dmg}"
+OUT="${1:-$BUNDLE/dmg/Strats_${VERSION}_aarch64.dmg}"
 
 if [ ! -d "$APP" ]; then
   echo "error: $APP does not exist; run 'cargo tauri build --bundles app' first" >&2
@@ -50,8 +50,8 @@ rm -f "$OUT"
 
 # --skip-jenkins: no Finder AppleScript. Everything else is the same code path Tauri uses.
 "$SCRIPT" \
-  --volname "Strata $VERSION" \
-  --volicon "$BUNDLE/macos/The Stats.app/Contents/Resources/Strata.icns" \
+  --volname "The Strats $VERSION" \
+  --volicon "$APP/Contents/Resources/The Strats.icns" \
   --app-drop-link 400 200 \
   --skip-jenkins \
   --no-internet-enable \

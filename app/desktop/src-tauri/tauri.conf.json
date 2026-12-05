@@ -1,16 +1,16 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "The Stats",
-  "identifier": "ai.strata.desktop",
+  "productName": "The Strats",
+  "identifier": "ai.strats.desktop",
   "build": {
-    "beforeBuildCommand": "node scripts/prepare-harness-bundle.mjs",
+    "beforeBuildCommand": "cargo build --release --manifest-path ../machine-guard/rust/Cargo.toml && node scripts/prepare-harness-bundle.mjs",
     "frontendDist": "../../host/dist"
   },
   "app": {
     "withGlobalTauri": false,
     "windows": [],
     "security": {
-      "csp": null,
+      "csp": "default-src 'self' http://127.0.0.1:* ws://127.0.0.1:*; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:*; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
       "dangerousDisableAssetCspModification": false
     }
   },
@@ -31,6 +31,10 @@
     "shortDescription": "Local AI, tuned to one model.",
     "longDescription": "Strata runs one local model, tuned to your machine. Desktop and Terminal share the same model inventory, profiles, runtime and agent sessions.",
     "resources": {
+      "../../machine-guard/rust/target/release/machine-guardd": "machine-guardd/machine-guardd",
+      "../../machine-guard/core": "machine-guard/core",
+      "../../machine-guard/runtime": "machine-guard/runtime",
+      "../../machine-guard/platform": "machine-guard/platform",
       "../../host/dist": "host/dist",
       "../../host/server": "host/server",
       "../../host/package.json": "host/package.json",
