@@ -42,6 +42,12 @@ int main() {
         CHECK(t >= c && t <= 131072 && t % 8192 == 0);
     }
     for (int64_t c = 1; c <= 100000; c += 991) CHECK(kv_grow_target(c, 8192, 100000) >= c);
+    // kvg_trim move-undo guard: strictly larger tail slot + fitting occupant only (uniform layers & downgrades skipped)
+    CHECK(kv_trim_should_undo_move(1073152, 1253376, 1073152));   // small L00 expert in large L39 tail slot -> undo
+    CHECK(!kv_trim_should_undo_move(1073152, 1073152, 1073152));  // uniform-layer slots -> no D2D copy needed
+    CHECK(!kv_trim_should_undo_move(1253376, 1122304, 1073152));  // multi-cycle downgrade (src > dst) -> keep tail open
+    CHECK(!kv_trim_should_undo_move(1073152, 1253376, 1122304));  // occupant too large for src_room -> refuse
+    CHECK(!kv_trim_should_undo_move(1073152, 1253376, 0));        // zero-byte blob -> refuse
     if (failed) {
         std::fprintf(stderr, "kv_grow_rules_test: %d failed\n", failed);
         return 1;

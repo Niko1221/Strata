@@ -12118,9 +12118,13 @@ int main(int argc, char** argv) {
             if (!all) break;
             ++kvg.lo;
         }
-        // Undo recorded kvg_ensure moves whose original slots just remapped in [lo0, kvg.lo), returning smaller
-        // experts home so larger heterogeneous tail slots (>= kvg.top) reopen for evicted larger-layer experts.
+        // Undo recorded kvg_ensure moves whose original slots just remapped in [lo0, kvg.lo), returning the current
+        // occupant of a strictly larger tail slot (>= kvg.top) back into the reclaimed front slot so heterogeneous
+        // large tail slots reopen even if the adaptive tier swapped a different same-layer expert into m.dst.
         const auto& lay = strata::kernels::cpu::expert_layout();
+        std::vector<int32_t> slot_owner((size_t) xcache.slots(), -1);
+        for (size_t i = 0; i < host_res.size(); ++i)
+            if (host_res[i] >= 0 && (size_t) host_res[i] < slot_owner.size()) slot_owner[(size_t) host_res[i]] = (int32_t) i;
         std::vector<uint8_t> src_taken((size_t) (kvg.lo - lo0), 0);
         std::vector<uint8_t> dst_freed((size_t) xcache.slots(), 0);
         std::vector<KvGrow::KvMove> undone;
@@ -12129,16 +12133,27 @@ int main(int argc, char** argv) {
         for (size_t k = kvg.moves.size(); k-- > 0;) {
             const KvGrow::KvMove& m = kvg.moves[k];
             if (m.src >= lo0 && m.src < kvg.lo) {
-                const int64_t layer = m.oi / g.n_expert;
-                const uint64_t src_room = xcache.slot_offset(m.src + 1) - xcache.slot_offset(m.src);
                 if (!src_taken[(size_t) (m.src - lo0)] && m.dst >= kvg.top && m.dst < xcache.slots() &&
-                    !dst_freed[(size_t) m.dst] && host_res[(size_t) m.oi] == m.dst && lay.blob_bytes(layer) <= src_room) {
-                    nib::guard_raw(layer, "the elastic K/V's move undo (kvg_trim)");
-                    cudaMemcpyAsync(xcache.device_slot(m.src), xcache.device_slot(m.dst),
-                                    (size_t) lay.blob_bytes(layer), cudaMemcpyDeviceToDevice, nullptr);
-                    src_taken[(size_t) (m.src - lo0)] = 1;
-                    dst_freed[(size_t) m.dst] = 1;
-                    undone.push_back(m);
+                    !dst_freed[(size_t) m.dst]) {
+                    const int32_t cur = slot_owner[(size_t) m.dst];
+                    const uint64_t src_room = xcache.slot_offset(m.src + 1) - xcache.slot_offset(m.src);
+                    const uint64_t dst_room = xcache.slot_offset(m.dst + 1) - xcache.slot_offset(m.dst);
+                    if (cur >= 0) {
+                        const int64_t cur_layer = (int64_t) cur / g.n_expert;
+                        const uint64_t cur_bytes = lay.blob_bytes(cur_layer);
+                        if (strata::core::kv_trim_should_undo_move(src_room, dst_room, cur_bytes)) {
+                            nib::guard_raw(cur_layer, "the elastic K/V's move undo (kvg_trim)");
+                            const cudaError_t cerr = cudaMemcpyAsync(xcache.device_slot(m.src), xcache.device_slot(m.dst),
+                                                                     (size_t) cur_bytes, cudaMemcpyDeviceToDevice, nullptr);
+                            if (cerr != cudaSuccess) {
+                                std::fprintf(stderr, "strata: restoring moved experts failed: %s\n", cudaGetErrorString(cerr));
+                                return false;
+                            }
+                            src_taken[(size_t) (m.src - lo0)] = 1;
+                            dst_freed[(size_t) m.dst] = 1;
+                            undone.push_back({cur, m.src, m.dst});
+                        }
+                    }
                 }
             } else {
                 kept_moves.push_back(m);
@@ -12175,8 +12190,12 @@ int main(int argc, char** argv) {
                 const uint8_t* b = srcp->blob_stable(l, e);
                 if (b == nullptr) continue;
                 nib::guard_raw(l, "the elastic K/V's refill (kvg_trim)");
-                cudaMemcpyAsync(xcache.device_slot(s), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice,
-                                nullptr);
+                const cudaError_t cerr = cudaMemcpyAsync(xcache.device_slot(s), b, (size_t) lay.blob_bytes(l),
+                                                         cudaMemcpyHostToDevice, nullptr);
+                if (cerr != cudaSuccess) {
+                    std::fprintf(stderr, "strata: refilling the expert cache failed: %s\n", cudaGetErrorString(cerr));
+                    return false;
+                }
                 queued[i] = 1;
                 filled.emplace_back(i, s);
                 break;
@@ -15932,6 +15951,10 @@ int main(int argc, char** argv) {
         // --pipeline-windows: set while the tier adapts beside windows in flight (see its use in adapt)
         std::function<void()> adapt_fence;
         int64_t adapt_nswaps = 0;   // the blocking tier's swaps chosen, cumulative (the decode timing line's swaps/window)
+        // Cheap check for 100% live residency so elastic K/V / VRAM keeps 0% adaptive overhead at short context.
+        auto all_resident_now = [&]() -> bool {
+            return host_res.empty() || std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
+        };
         // #6560: request thread owns drive.d.usage exclusively (no race with expert_pool_dispatch_multi's += 1.0f
         // under --pipeline-windows 2); snapshot + heat + decay run on the request thread before spawning adapt().
         auto snapshot_usage = [&]() -> std::vector<float> {
@@ -15942,8 +15965,7 @@ int main(int argc, char** argv) {
         };
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
         auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
-            if (!pending.empty()) return true;   // the previous swaps are still in flight
-            if (std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; })) return true;
+            if (!pending.empty() || all_resident_now()) return true;   // in-flight swaps or 100% resident
             if (remote_opt && !remote_opt->adapt(usage_snap, host_res, pending, o.adapt_swaps, *srcp)) return false;
             struct Swap { float gain; int32_t layer, in, out; };
             std::vector<Swap> swaps;
@@ -16393,7 +16415,7 @@ int main(int argc, char** argv) {
                 if (a_err.load()) return false;
                 switch (astate) {
                 case AState::Idle:
-                    if (drain || a_win - a_last < (int64_t) o.adapt_every) return true;
+                    if (drain || a_win - a_last < (int64_t) o.adapt_every || all_resident_now()) return true;
                     a_last = a_win;
                     ++a_rounds;
                     a_t0 = Clock::now();
@@ -16552,6 +16574,9 @@ int main(int argc, char** argv) {
         // A swap still in flight counts as done - its expert is resident once the copy lands.  `why`: for the log.
         auto save_profile = [&](const char* why) {
             if (heat.empty()) return;
+            const bool any_heat = std::any_of(heat.begin(), heat.end(), [](double h) { return h > 0.0; }) ||
+                                  std::any_of(drive.d.usage.begin(), drive.d.usage.end(), [](float u) { return u > 0.0f; });
+            if (all_resident_now() && !any_heat) return;
             std::vector<uint8_t> resident(host_res.size(), 0);
             for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
             for (const auto& p : pending) resident[(size_t) p.first] = 1;
@@ -17875,7 +17900,7 @@ int main(int argc, char** argv) {
                 bool ok = true;
                 ~AdaptRun() { if (th.joinable()) th.join(); }   // an error return below still joins it
             } adapt_run;
-            if (!drive.d.usage.empty() && !ajob && !in_prompt_read && (++ba_window % o.adapt_every) == 0 && pending.empty()) {
+            if (!drive.d.usage.empty() && !ajob && !in_prompt_read && !all_resident_now() && (++ba_window % o.adapt_every) == 0 && pending.empty()) {
                 auto usnap = snapshot_usage();
                 adapt_run.th = std::thread([&, u = std::move(usnap)] { adapt_run.ok = adapt(u); });
             }
@@ -18949,7 +18974,7 @@ int main(int argc, char** argv) {
                 }
                 rd_ck_pending = 0;
             }
-            if (pa_due() && !pipe_inflight()) {   // STRATA_PIPE_ADAPT_EVERY: the pipeline is empty - one round, as batch_step
+            if (pa_due() && !pipe_inflight() && !all_resident_now()) {   // STRATA_PIPE_ADAPT_EVERY: the pipeline is empty - one round, as batch_step
                 if (pmtp && !pmtp_settle()) return false;   // STRATA_PIPED_MTP: the queued commits and draft chains are done first
                 const Clock::time_point ta = Clock::now();
                 pa_last = pa_windows;
@@ -22827,7 +22852,7 @@ int main(int argc, char** argv) {
                     }
                     if (pl_adapt_thr.joinable()) return true;   // still adapting
                     pl_apply();
-                    if (!drive.d.usage.empty() && o.adapt_every > 0 && (rounds % o.adapt_iv(rounds)) == 0 && pending.empty() &&
+                    if (!drive.d.usage.empty() && o.adapt_every > 0 && !all_resident_now() && (rounds % o.adapt_iv(rounds)) == 0 && pending.empty() &&
                         !exch_wait) {
                         auto usnap = snapshot_usage();
                         pl_adapt_done = false;
@@ -23841,7 +23866,7 @@ int main(int argc, char** argv) {
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
-                if (!drive.d.usage.empty() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
+                if (!drive.d.usage.empty() && !ajob && pending.empty() && !all_resident_now() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
                     auto usnap = snapshot_usage();
                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
                 }
@@ -23944,7 +23969,7 @@ int main(int argc, char** argv) {
                 }
                 // the session's choice of the adaptive tier (adapt_async_default.hpp): ~64 windows on the blocking tier, then
                 // ~64 on the asynchronous one if the swaps held the windows up, kept only if the decode got faster
-                if (!asw_skip && (asw.phase() == strata::core::AdaptAsyncSelf::Phase::Measure || asw.trialing())) {
+                if (!asw_skip && !all_resident_now() && (asw.phase() == strata::core::AdaptAsyncSelf::Phase::Measure || asw.trialing())) {
                     const bool was_trial = asw.trialing();
                     const double asw_ms = std::chrono::duration<double, std::milli>(Clock::now() - taw0).count();
                     const auto act = asw.window(asw_ms, asw_wait_ms, a + 1);
