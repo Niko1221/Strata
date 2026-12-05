@@ -35,5 +35,6 @@
  "fl34": "Génération d’une réponse",
  "fl35": "Lecture de votre message",
  "fl36": "Modèle indisponible",
- "fl37": "{0} : {1} messages"
+ "fl37": "{0} : {1} messages",
+ "fl38": "{0} sur {1} Mo"
 }

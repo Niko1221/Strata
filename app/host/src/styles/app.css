@@ -7745,6 +7745,28 @@ button.sent-quote__label { text-decoration: underline; text-underline-offset: 2p
 @media (max-width: 560px) { .askq__opts, .askq__own, .askq__problem, .askq__agent { margin-left: 0; padding-left: 0; } .askq__acts { padding-left: 14px; } .askq__own { width: 100%; } .askq__item { padding-right: 0; } }
 /* #6060: in a right-to-left language the send arrow points the way the text runs */
 [dir="rtl"] .st-icon:has(> use[href$="#i-send"]) { transform: scaleX(-1); }
+/* In a right-to-left language "next" points left and "back" points right. The chevron is drawn pointing down and turned a quarter
+   by each rule below; these turn it the other way. A plain selector list (no :is) keeps each rule's own weight, so the open state of
+   a disclosure (.rz[open] .rz__chev and the like) still wins. The scroll buttons and the picture divider point at fixed sides. */
+[dir="rtl"] .timeskip-card-arrow,
+[dir="rtl"] .model-installed__label .st-icon,
+[dir="rtl"] .fsum__chev,
+[dir="rtl"] .worklog-summary__chev,
+[dir="rtl"] .rz__chev,
+[dir="rtl"] .artifact-card__arrow,
+[dir="rtl"] .nav-update-btn__arrow,
+[dir="rtl"] .wizard-next,
+[dir="rtl"] .run-fit-note button .st-icon,
+[dir="rtl"] .managed-models__use>.st-icon:last-child,
+[dir="rtl"] .onboard-later .st-icon,
+[dir="rtl"] .onboard-footer .st-icon[name=chevron],
+[dir="rtl"] .onboard-storage-error button>.st-icon,
+[dir="rtl"] .onboard-tour-bottom .st-icon,
+[dir="rtl"] .onboard-footer .st-icon:has(use[href$="#i-chevron"]) { transform: rotate(90deg); }
+[dir="rtl"] .nav-update-btn:hover:not(:disabled) .nav-update-btn__arrow { transform: translateX(-1.5px) rotate(90deg); }
+[dir="rtl"] .preview-controls > .st-btn:first-child svg,
+[dir="rtl"] .main__back svg,
+[dir="rtl"] .task-back-btn .st-icon { transform: rotate(-90deg); }
 
 /* A helper's log (View log, #5254): what it did, oldest first, in a list that scrolls inside the dialog. */
 .subagent-log { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; max-height: 46vh; overflow-y: auto; }

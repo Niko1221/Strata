@@ -35,5 +35,6 @@
  "fl34": "Generando una respuesta",
  "fl35": "Leyendo tu mensaje",
  "fl36": "Modelo no disponible",
- "fl37": "{0}: {1} mensajes"
+ "fl37": "{0}: {1} mensajes",
+ "fl38": "{0} de {1} MB"
 }

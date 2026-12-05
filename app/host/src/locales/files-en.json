@@ -35,5 +35,6 @@
  "fl34": "Generating a reply",
  "fl35": "Reading your message",
  "fl36": "Model unavailable",
- "fl37": "{0}: {1} messages"
+ "fl37": "{0}: {1} messages",
+ "fl38": "{0} of {1} MB"
 }
