@@ -89,6 +89,12 @@ and their limits. Report what you actually measured and label estimates separate
   Strata 0.1.73 source build, Unsloth UD-Q4_K_M Qwen4-35B-A3B (two-shard split, MTP drafter, 262,144-token context);
   decode 143.65 tok/s, first token 0.23 s, prefill 4,078.55/4,414.50 tok/s at 4K/16K, agent-session cache hit 70.67%.
   Speed only — no correctness checks were run.
+- [2026-11-05: NVIDIA Jetson AGX Thor (sm_110), 122.8 GiB unified memory, L4T R38.2.2 / driver 580.00 / CUDA 13.0.48](bench-results/2026-11-05-community-jetson-thor-sm110/README.md):
+  the arm64 fat CUDA engine (`sm_121 + sm_110`, from the #4559 branch) built on the machine; the standard `strata bench run`
+  suite on Qwen3.8-Flash-Next IQ3_S and Qwen3.6-35B-A3B UD-Q4_K_XL at 32K/4 slots - sanity 12/12 on both; IQ3_S decode
+  38.3/34.0/35.6 and prompt 769/1000 tok/s (short/4K/16K), four at once 51-54 tok/s in total; Qwen3.6 decode 50.7/37.4/20.2
+  and prompt 1375/1221, four at once ~100.5 tok/s in total; 128K+4 slots refused by the engine with exact numbers on this
+  pool, and the DeepSeek engine package verified and fitted (plan) but not served (a 191-274 GB set at a measured ~1.3 MB/s link).
 
 ## Run the standard benchmark
 
