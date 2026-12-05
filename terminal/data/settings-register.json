@@ -2585,6 +2585,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BATCH_GDN_GROUPS_MAX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 451,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": 16,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "6ae7bcc2e9",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "6ae7bcc2e9",
+   "last_date": "2026-12-05",
+   "status": "rollback",
+   "owner": "core",
+   "note": "1..16 = the most slot groups one gdn_step_norm_groups launch takes in a batch window (default 16 in the Qwen4 build, 8 elsewhere; 8 = the previous launches); bitwise at any count (batch_rows_parity)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_BATCH_GRAPH_UPDATE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 5519,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": 1,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "6ae7bcc2e9",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "6ae7bcc2e9",
+   "last_date": "2026-12-05",
+   "status": "rollback",
+   "owner": "core",
+   "note": "N = at most N captured batch window layouts per class; a new layout of a full class takes over the least recently used one's graph with cudaGraphExecUpdate (default 1 on sm_86 per device in the Qwen4 build, 0 elsewhere; 0 = every layout keeps its own graphs); bitwise",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BATCH_GROUPS_AUTO",
    "backends": [
     "sycl"
