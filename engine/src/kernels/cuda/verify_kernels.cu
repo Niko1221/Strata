@@ -1390,6 +1390,34 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
     check("gdn_step_norm_groups");
 }
 
+#if !defined(__HIPCC__) && defined(STRATA_Q4_OPT)
+// cuda (wide64): the window's outputs through the split step (gdn_step_split_kernel<true> + gdn_out_norm_kernel) by default
+// on sm_86 with q4_lite - only that half of STRATA_GDN_SPLIT: commits keep the batched commit (gdn_commit_layers declines
+// under the full switch) and windows past kVerifyMaxT rows the loop kernel.  Bitwise the loop kernel (gdn_split_dump:
+// T 1..64, outputs / q8_1 / keep + tail, one md5).  rent3090b codeedit: 64-row decode -9.7 ms, 16-row -8.6 ms a 512-token
+// run.  STRATA_GDN_SPLIT_WIN=0: off.
+static bool gdn_split_win_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_GDN_SPLIT_WIN");
+        if (v != nullptr && v[0] == '0') return false;
+        return strata::core::q4_opt_enabled();
+    }();
+    if (!on) return false;
+    static strata::core::PerDeviceFlag<> sm86;   // per card: a layer split can mix architectures
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return sm86.get(dev, [](int d) {
+        int ma = 0, mi = 0;
+        if (cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return ma == 8 && mi == 6;
+    });
+}
+#endif
+
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin, void* xq_out) {
@@ -1404,7 +1432,12 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     }
     // S26: the split runs where it is faster (gfx1151 harness, h_v 48: the commit 8-19% per call; a window of 2+ rows
     // 3-13%; one row: no gain, the old kernel stays) - bitwise equal in every case
-    if (split && (t_out_begin >= n_tok || n_tok - t_out_begin >= 2)) {
+#if !defined(__HIPCC__) && defined(STRATA_Q4_OPT)
+    const bool split_win = !split && n_tok <= kVerifyMaxT && t_out_begin < n_tok && n_tok - t_out_begin >= 2 && gdn_split_win_on();
+#else
+    const bool split_win = false;
+#endif
+    if ((split && (t_out_begin >= n_tok || n_tok - t_out_begin >= 2)) || split_win) {
         const dim3 grid((unsigned) h_v, S / GS_COLS), block(GS_COLS, RG);
         if (t_out_begin >= n_tok) {   // no outputs (the commit): the state only
             if (n_tok > kVerifyNarrowT)
