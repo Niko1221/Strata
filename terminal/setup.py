@@ -12015,7 +12015,8 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         if own and not qwen4_gguf_have(a, p, files[r][1]):
             p = qwen4_gguf_own_file(r, folder, model) or p
         main_here = main_here and qwen4_gguf_have(a, p, files[r][1])
-    defer_mtp = mtp_mode != "off" and qwen4_defer_drafter(a, mtp_mode, main_here)
+    mac_gguf = str(backend or "").lower() == "metal"                                # the Metal engine reads the draft layer as mtp-q2_0.gguf beside the runtime folder, not the CUDA-style mtp-rt this build prepares
+    defer_mtp = mtp_mode != "off" and (mac_gguf or qwen4_defer_drafter(a, mtp_mode, main_here))
     for r in roles:
         base = files[r][0].rsplit("/", 1)[-1]
         p = folder / base
@@ -12085,9 +12086,11 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     step(7, "writing the start script")
     loop_path = qwen4_optional(a, qwen4_family.LOOP_FILE, folder, own, trunk, [data / "models" / qwen4_family.FAMILY], "Loop") if loop_on else None
     ok(f"Loop: on ({loop_path.name}). {qwen4_family.LOOP_WORDS}" if loop_path is not None else f"Loop: off. {qwen4_family.LOOP_WORDS} (--loop on turns it on)")
-    if defer_mtp and (rt_home / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file():
+    if defer_mtp and not mac_gguf and (rt_home / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file():
         defer_mtp = False                                                           # the runtime is already here: nothing to fetch, it is used
-    if defer_mtp:
+    if defer_mtp and mac_gguf:
+        say("  Drafting is not available for this build on a Mac yet; the model runs without it.")
+    elif defer_mtp:
         qwen4_drafter_deferred_line((qwen4_fit.GGUF_MTP_FETCH_BYTES + qwen4_fit.GGUF_MTP_BYTES) / 1e9)
     mtp_rt = qwen4_gguf_mtp_rt(rt_home) if mtp_mode != "off" and not defer_mtp else None
     ok(f"MTP: {'on' if mtp_mode == 'on' else 'auto (the engine decides at start whether it pays here)'} ({mtp_rt.name})" if mtp_rt is not None else "MTP: off")

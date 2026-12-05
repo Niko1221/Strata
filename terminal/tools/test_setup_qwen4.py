@@ -501,6 +501,7 @@ class GgufBuild(unittest.TestCase):
             ram = kw.pop("ram", 64)
             model = kw.pop("model", "UD-Q4_K_XL")
             seed = kw.pop("seed", ())                                  # "shards": the model's two shards are already on the disk; "rt": and the draft layer's runtime too
+            backend_name = kw.pop("backend_name", None)                # "metal": the install runs as on a Mac
             written, says, ran, downloaded = {}, [], [], []
             gpu = {"index": 0, "name": "Test card", "vram_gb": vram, "count": 1, "arch": "86"}
             a = ns(model=model, context=65536, models_dir=str(root / "models"), rope_scaling=None, rope_scale=None, kv=kw.pop("kv", None), resident_budget_gib=None, low_ram=None,
@@ -549,6 +550,10 @@ class GgufBuild(unittest.TestCase):
                            write_setup_config=lambda path, cfg, *x, **y: written.update(path=path, cfg=cfg), write_run_script=lambda *x, **y: Path("run.bat"),
                            engine_exe=lambda e: "component:strata-q4-lite", run_tag=lambda a, family, fam, model: fam["tag"] + model.lower(),
                            hy4_pc=lambda g, r: (g.get("vram_gb"), float(r), False), explicit_args=lambda a: [])
+            if backend_name:
+                patches["qwen4_backend"] = lambda *x, **y: backend_name
+                if backend_name == "metal":
+                    patches["hy4_pc"] = lambda g, r: (None, float(r), True)
             unpinned = pins or {r: (v[0], None, None) for r, v in qwen4_family.gguf_files(model).items()}      # the fixtures are a few bytes: the real pins would refuse them
             _kind = qwen4_family.gguf_ple_kind(model)                                                          # the PLE shard of the quant: pinned in GGUF_PLE_SHARDS, so the fixture unpins it there too
             ple_row = {_kind: qwen4_family.GGUF_PLE_SHARDS[_kind][:1] + (None, None) + qwen4_family.GGUF_PLE_SHARDS[_kind][3:]}
@@ -600,6 +605,18 @@ class GgufBuild(unittest.TestCase):
         self.assertFalse([t for t in tools if t.startswith("mtp_")], tools)
         self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
         self.assertFalse(any("Draft layer not downloaded" in s for s in says))                  # off is off: nothing to offer
+
+    def test_a_ud_build_on_a_mac_prepares_no_cuda_style_draft_layer(self):
+        """Q4-METAL2, clean m1002: the install prepared mtp-rt (dense.bin, experts.bin) and the start passed --mtp <rt>; the Metal engine reads mtp-q2_0.gguf beside it and died with "cannot open".
+        The Mac install of a UD build leaves the CUDA layout out (fresh or existing, Auto or named): the model starts without drafting until the Metal layout is made for it."""
+        for seed, kw in (((), {}), (("shards",), {}), ((), {"mtp": "on"}), (("shards", "rt"), {})):
+            with self.subTest(seed=seed, kw=kw):
+                rc, w, says, ran, downloaded, root = self.run_install(seed=seed, backend_name="metal", **kw)
+                self.assertEqual(rc, 0)
+                tools = [Path(next(x for x in c if x.endswith(".py"))).name for c in ran]
+                self.assertFalse([t for t in tools if t.startswith("mtp_")], tools)
+                self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
+                self.assertTrue(any("Drafting is not available for this build on a Mac yet; the model runs without it." in s for s in says), says)
 
     def test_the_helpers_decide_by_the_word_and_the_files(self):
         a = ns(mtp=None, drafting=None)

@@ -48,13 +48,13 @@ class DraftLayer(unittest.TestCase):
             g = Gguf(Path(d))
             out, said = run(g.cfg, g.args)
             self.assertIn("--mtp", out)
-            self.assertNotIn("the draft layer's file", said)
+            self.assertNotIn("draft layer is not complete", said)
             (g.rt / "dense.bin").unlink()                                   # mtp-rt/ still there, its file gone (the .done mark would still say done)
             out, said = run(g.cfg, g.args)
             self.assertNotIn("--mtp", out)
             self.assertEqual(out[out.index("--spec") + 1], "2")             # the plain start
-            self.assertIn("the draft layer's file", said)
-            self.assertIn("dense.bin", said)
+            self.assertIn("the draft layer is not complete on this computer", said)
+            self.assertNotIn("dense.bin", said)                              # plain words, no file names
             shutil.rmtree(g.rt)                                              # the whole runtime folder gone
             out, said = run(g.cfg, g.args)
             self.assertNotIn("--mtp", out)
@@ -73,8 +73,28 @@ class DraftLayer(unittest.TestCase):
             gguf.unlink()                                                     # REL's real start: "strata serve: cannot open .../mtp-q2_0.gguf"
             out, said = run(cfg, cfg["args"])
             self.assertNotIn("--mtp", out)
-            self.assertIn(F.METAL_MTP_GGUF, said)
+            self.assertIn("Drafting is not available for this build on a Mac yet; the model runs without it.", said)
+            self.assertNotIn(F.METAL_MTP_GGUF, said)
             self.assertEqual(out[out.index("--spec") + 1], "2")
+
+    def test_a_ud_build_on_a_mac_needs_the_metal_layout_not_the_cuda_runtime(self):
+        """Q4-METAL2's clean m1002 start: models/qwen4-35b-a3b/mtp-rt (dense.bin, experts.bin) is there, mtp-q2_0.gguf beside it is not: no --mtp, the model starts without drafting."""
+        with tempfile.TemporaryDirectory() as d:
+            g = Gguf(Path(d))
+            (g.rt / "experts.bin").write_bytes(b"e")
+            g.cfg["backend"] = "metal"
+            out, said = run(g.cfg, g.args)
+            self.assertNotIn("--mtp", out)
+            self.assertEqual(out[out.index("--spec") + 1], "2")
+            self.assertIn("Drafting is not available for this build on a Mac yet; the model runs without it.", said)
+            (Path(d) / F.METAL_MTP_GGUF).write_bytes(b"g")                               # the Metal layout beside the runtime folder
+            out, said = run(g.cfg, g.args)
+            self.assertEqual(out[out.index("--mtp") + 1], str(g.rt))
+            self.assertNotIn("Drafting is not available", said)
+            g.cfg["backend"] = "cuda"                                                      # the same files on CUDA: the CUDA runtime is what counts
+            (Path(d) / F.METAL_MTP_GGUF).unlink()
+            out, said = run(g.cfg, g.args)
+            self.assertIn("--mtp", out)
 
     def test_drafting_off_says_nothing_about_a_missing_layer(self):
         with tempfile.TemporaryDirectory() as d:
@@ -83,7 +103,7 @@ class DraftLayer(unittest.TestCase):
             g.cfg[F.MTP_MODE_KEY] = "off"
             out, said = run(g.cfg, g.args)
             self.assertNotIn("--mtp", out)
-            self.assertNotIn("the draft layer's file", said)
+            self.assertNotIn("draft layer is not complete", said)
 
     def test_the_helper_by_kind(self):
         with tempfile.TemporaryDirectory() as d:
@@ -104,7 +124,7 @@ class PictureReader(unittest.TestCase):
             g.mmproj.unlink()
             out, said = run(g.cfg, g.args)
             self.assertNotIn("--vision", out)
-            self.assertIn("the picture file mmproj.gguf is not there", said)
+            self.assertIn("the picture reader's file is missing", said)
 
 
 class RequiredParts(unittest.TestCase):
@@ -119,7 +139,7 @@ class RequiredParts(unittest.TestCase):
             self.assertEqual(sorted(F.required_files_missing(g.args)), sorted(map(str, (g.trunk, g.shard2, g.profile, g.pack))))
             out, said = run(g.cfg, g.args)
             for p in (g.trunk, g.shard2, g.profile, g.pack):
-                self.assertIn(str(p), said)
+                self.assertIn(p.name, said)
             self.assertIn("cannot start until it is prepared again", said)
 
     def test_relative_values_and_flags_are_not_judged(self):
