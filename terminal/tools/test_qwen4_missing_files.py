@@ -90,7 +90,20 @@ class DraftLayer(unittest.TestCase):
             (Path(d) / F.METAL_MTP_GGUF).write_bytes(b"g")                               # the Metal layout beside the runtime folder
             out, said = run(g.cfg, g.args)
             self.assertEqual(out[out.index("--mtp") + 1], str(g.rt))
+            self.assertEqual(out[out.index("--spec") + 1], str(F.GGUF_SPEC_DEFAULT_K))        # `--mtp <rt> --spec 3` (Q4-METAL2, M5 Max), no --spec-min-p
+            self.assertNotIn("--spec-min-p", out)
+            self.assertEqual(out.count("--spec"), 1)
             self.assertNotIn("Drafting is not available", said)
+            source = Path(d) / F.METAL_MTP_SOURCE_FILE                                            # the GGUF reads its experts from the MTP.strata it was made from
+            source.write_text(str(Path(d) / "gone" / "MTP.strata"), encoding="utf-8")
+            out, said = run(g.cfg, g.args)
+            self.assertNotIn("--mtp", out)                                                         # that file is gone: no --mtp, the plain line
+            self.assertIn("Drafting is not available", said)
+            (Path(d) / "gone").mkdir()
+            (Path(d) / "gone" / "MTP.strata").write_bytes(b"x")
+            out, said = run(g.cfg, g.args)
+            self.assertIn("--mtp", out)
+            source.unlink()
             g.cfg["backend"] = "cuda"                                                      # the same files on CUDA: the CUDA runtime is what counts
             (Path(d) / F.METAL_MTP_GGUF).unlink()
             out, said = run(g.cfg, g.args)

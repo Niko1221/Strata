@@ -1008,7 +1008,15 @@ def mtp_files_missing(mtp, *, gguf: bool = False, metal: bool = False) -> str | 
     if metal:
         if not p.is_dir():
             return p.name
-        return None if (p.parent / METAL_MTP_GGUF).is_file() else METAL_MTP_GGUF
+        if not (p.parent / METAL_MTP_GGUF).is_file():
+            return METAL_MTP_GGUF
+        try:                                                # the GGUF reads the MTP experts from the .strata it was made from: that file must still be there (a UD build records it)
+            src = p.parent / METAL_MTP_SOURCE_FILE
+            if src.is_file() and not Path(src.read_text(encoding="utf-8").strip()).is_file():
+                return METAL_MTP_SOURCE_FILE
+        except OSError:
+            return METAL_MTP_SOURCE_FILE
+        return None
     if gguf:
         return None if (p / "dense.bin").is_file() else str(Path(p.name) / "dense.bin")
     return None if p.is_file() else p.name
@@ -1032,11 +1040,16 @@ def required_files_missing(args) -> list[str]:
     return out
 
 
-def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gguf: bool = False, spec_k=None, metal: bool = False) -> list[str]:
+METAL_MTP_SOURCE_FILE = "mtp-source.txt"                  # beside the converted draft layer: the path of the MTP.strata it was made from (the GGUF reads its experts from there, so that file must stay)
+
+
+def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gguf: bool = False, spec_k=None, metal: bool = False, mac_gguf: bool = False) -> list[str]:
     """The sidecar's flags for a start: nothing for off or no file; `--mtp FILE` for auto and on (the engine's own rule decides in auto, as for the other speculative sidecars).  PROVISIONAL (see ENGINE_FILE_FLAGS).
     On a Mac (`metal`, a .strata tier): `--mtp <rt>` only, the depth stays the `--spec 2` already in the arguments (Q4-METAL's measurements)."""
     if not mtp or str(mode or "auto").lower() == "off":
         return []
+    if mac_gguf:                                           # a UD build on a Mac (Q4-METAL2, M5 Max): `--mtp <rt> --spec 3`, no --spec-min-p
+        return [ENGINE_FILE_FLAGS["mtp"], str(mtp), "--spec", str(int(spec_k) if spec_k else GGUF_SPEC_DEFAULT_K)]
     if metal:
         return [ENGINE_FILE_FLAGS["mtp"], str(mtp)]
     if not gguf:                                           # a .strata build: the engine's own spelling, only when it takes it (STRATA_BUILD_FLAG_READY["mtp"])
