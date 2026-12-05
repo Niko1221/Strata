@@ -1,0 +1,15 @@
+## 30K model tuner
+auto -> 15,29: 2268 tok/s
+model pick 16,31: 2651 tok/s
+  model fit: recurrent 0.085 / attention 0.360 GiB per layer, rms 0.000 GiB
+model pick 16,30: 2556 tok/s
+  model fit: recurrent 0.085 / attention 0.362 GiB per layer, rms 0.002 GiB
+model pick 15,30: 2556 tok/s
+17,32: 2452 tok/s
+16,32: 2353 tok/s
+best 16,31: 2651 tok/s vs auto 2268 (6 splits, 488 s)
+## 100K prefill 2048 vs 4096 (split 16,31)
+start {'--prefill': '2048'}: 2657 tok/s
+--prefill=4096: 3003 tok/s
+best {'--prefill': '4096'}: 3003 tok/s vs start 2657 (243 s)
+## ALL DONE
