@@ -731,9 +731,22 @@ class NoPeerAccess(unittest.TestCase):
             for n, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
                 yield p, n, line, line.split("//", 1)[0]
 
+    # the one CUDA exception: the opt-in peer islands of the prompt path (-DSTRATA_SPLIT_PEER_ISLANDS=ON), probed at start, FNX_PF_ISLANDS=0 keeps the host ring
+    CUDA_PEER_FILE = "src/split/src/pf_islands.cuh"
+
     def test_no_cuda_peer_call_in_the_engine_sources(self):
-        bad = [f"{p.relative_to(ROOT)}:{n}: {line.strip()[:100]}" for p, n, line, code in self._code_lines() if self.FORBIDDEN.search(code)]
+        bad = [f"{p.relative_to(ROOT)}:{n}: {line.strip()[:100]}" for p, n, line, code in self._code_lines()
+               if self.FORBIDDEN.search(code) and p.relative_to(ROOT.parent / "engine").as_posix() != self.CUDA_PEER_FILE]
         self.assertEqual(bad, [], "CUDA peer access in the split engine:\n" + "\n".join(bad))
+
+    def test_the_cuda_peer_file_uses_kernel_stores_only_and_only_in_its_opt_in_build(self):
+        text = (ROOT.parent / "engine" / self.CUDA_PEER_FILE).read_text(encoding="utf-8")
+        code = "\n".join(l.split("//", 1)[0] for l in text.splitlines())
+        self.assertIn("cudaDeviceEnablePeerAccess", code)
+        self.assertNotRegex(code, r"cu(?:da)?Memcpy(?:3D)?Peer")   # kernel stores only, no peer copies
+        self.assertIn("#if FNX_PF_ISLANDS && !FNX_HIP", code)     # nothing of it without the build option
+        cmake = (ROOT.parent / "engine" / "src" / "split" / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn('option(STRATA_SPLIT_PEER_ISLANDS "strata-split (CUDA): chunk sums over NVLink peer islands" OFF)', cmake)
 
     def test_hip_peer_calls_only_in_the_one_probed_file(self):
         bad = [f"{p.relative_to(ROOT.parent / "engine").as_posix()}:{n}: {line.strip()[:100]}" for p, n, line, code in self._code_lines()
