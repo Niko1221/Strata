@@ -1083,6 +1083,7 @@ struct Options {
     /// Plan v0.3 P6: a draft enters the verify window only while every draft before it (and itself) has at least
     /// this probability under the draft layer; 0 = always --spec-1 drafts.
     double spec_min_p = 0.0;
+    bool spec_min_p_set = false;   ///< --spec-min-p given (the Qwen4 sm_86 default below applies only when it is not)
     /// Stop when the model emits an end-of-turn token (<|endoftext|> 248044, <|im_end|> 248046, or --eos-ids).
     bool stop_eos = false;
     std::vector<int64_t> eos_ids = {248044, 248046};
@@ -1190,6 +1191,8 @@ struct Options {
     /// verify window (the window grows to at most 8).  Greedy verification keeps the output; its own counts are kept.
     int lookup_chain = 0;
     int lookup_chain_min = 3;   ///< --lookup-chain-min M: the shortest match (in tokens, drafts included) it extends on
+    int lookup_long_match = -1;  ///< --lookup-long-match M: a lookup match of >= M tokens takes the widest window it fills (0 = off; -1 = not given: 8 on the
+                                 ///< Qwen4 wide build, see below; DraftPolicy::set_long_match)
     /// --lookup-max-t N (-1 = not given: 12 on a build whose windows hold 8 rows, one GPU, no batch / DFlash2 / lookup chain, owner decision
     /// 11-01 for #4040; 0 = off, the --spec + 2 rule): prompt-lookup windows up to N tokens (<= kVerifyLongT) while
     /// the MTP keeps its --spec windows.  A copy-heavy turn (an edit that rewrites a file) accepts nearly every lookup
@@ -1385,16 +1388,21 @@ void usage() {
                  "  --suffix-draft N     prompt lookup: draft from an earlier repeat of the last N+ tokens of context\n"
                  "                       when it pays (default 3; 0 = MTP only)\n"
                  "  --mtp-max-t M        cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)\n"
-                 "  --lookup-max-t N     prompt-lookup windows up to N (<= 16) tokens (default 12 on one GPU in the 8-row CUDA build, not Metal; 0 = off);\n"
+                 "  --lookup-max-t N     prompt-lookup windows up to N (<= 16) tokens (default 12 on one GPU in the 8-row CUDA build, 16 for Qwen4 on sm_86 16-row builds, not Metal; 0 = off);\n"
                  "                       copy-heavy edits gain, each extra window size costs a graph (~20-35 MiB of VRAM)\n"
-                 "  --lookup-sizes A,B   the lookup window sizes past the MTP's (default: MTP+1, MTP+2 and N)\n"
+                 "  --lookup-sizes A,B   the lookup window sizes past the MTP's (default: MTP+1, MTP+2 and N; 8,16 for Qwen4 on sm_86 16-row builds)\n"
                  "  --spec N             the MTP drafter's verify window: how many tokens it proposes per check (setup\n"
                  "                       writes 4; --suffix-draft lets it grow by 2, up to 8, where a repeat is likely)\n"
                  "  --spec-min-p P       how sure the draft layer must be to extend a verify window by another guess\n"
-                 "                       (setup writes 0.5; --calibrate measures it on this PC, see docs/DETAILS.md)\n"
+                 "                       (setup writes 0.5, also the default for Qwen4 on sm_86 cards; --calibrate measures it on this PC,\n"
+                 "                       see docs/DETAILS.md)\n"
                  "  --lookup-chain K     opt-in: after the MTP's drafts, add up to K prompt-lookup drafts that continue\n"
                  "                       them (the window grows to at most 8; default 0 = off)\n"
                  "  --lookup-chain-min M  the shortest context match --lookup-chain extends on (default 3)\n"
+                 "  --lookup-long-match M a lookup match of >= M tokens, while the lookup acceptance rate is >= 0.9, takes the\n"
+                 "                       widest window its proposal fills,\n"
+                 "                       not the cost model's pick (0 = off; default 8 on the Qwen4 16-row build with 16-token lookup windows,\n"
+                 "                       off elsewhere; repeatable windows on edits)\n"
                  "  --mtp-hnorm pooled|stream  the draft layer's hidden-input norm: one RMS over all four streams\n"
                  "                       (default) or one per stream (llama.cpp's MTP graph)\n"
                  "  --mtp-q4 all|proj|head  opt-in: the draft layer's projections and/or draft head as 4-bit copies\n"
@@ -4235,7 +4243,7 @@ int main(int argc, char** argv) {
         else if (a == "--adapt-decay") { o.adapt_decay = strata::program::adapt_decay_checked(std::atof(next("--adapt-decay"))); o.adapt_decay_given = true; }   // #1284: outside 0..1 -> 0.7, said
         else if (a == "--adapt-min-gain") o.adapt_min_gain = (float) std::atof(next("--adapt-min-gain"));
         else if (a == "--adapt-async") { o.adapt_async = std::atoi(next("--adapt-async")) != 0 ? 1 : 0; o.adapt_async_given = o.adapt_async; }
-        else if (a == "--spec-min-p") o.spec_min_p = std::atof(next("--spec-min-p"));
+        else if (a == "--spec-min-p") { o.spec_min_p = std::atof(next("--spec-min-p")); o.spec_min_p_set = true; }
         else if (a == "--stop-eos") o.stop_eos = true;
         else if (a == "--spec-split") o.spec_split = true;
         else if (a == "--layer-split") o.layer_split = next("--layer-split");
@@ -4305,6 +4313,7 @@ int main(int argc, char** argv) {
         else if (a == "--lookup-sizes") o.lookup_sizes = next("--lookup-sizes");
         else if (a == "--lookup-chain") o.lookup_chain = std::clamp(std::atoi(next("--lookup-chain")), 0, 7);
         else if (a == "--lookup-chain-min") o.lookup_chain_min = std::max(3, std::atoi(next("--lookup-chain-min")));
+        else if (a == "--lookup-long-match") o.lookup_long_match = std::max(0, std::atoi(next("--lookup-long-match")));
         else if (a == "--mtp-hnorm") {
             const std::string v = next("--mtp-hnorm");
             if (v != "pooled" && v != "stream") {
@@ -4626,6 +4635,7 @@ int main(int argc, char** argv) {
                              "on Windows HIP (RX 7900 XTX: the commit charge jumped ~70 GB, exit code 0xC0000409, "
                              "#1630); 7500 and below were stable. Kept as asked; a bare --prefill auto stops at %lld\n",
                      o.prefill_cap_warn.c_str(), (long long) strata::platform::host_limits::kWinHipAutoChunkCap);
+    [[maybe_unused]] bool cards_sm86 = false;   // every visible card is compute capability 8.6 and STRATA_SM86_PERF is not 0: the measured card of the Qwen4 draft defaults
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     // the start-up line about K-quant experts: the default is set here (before any engine code reads its switches), the line is printed once the expert layout is
     // loaded and only when the loaded set has K-quant experts (strata::core::nv_kq_line_wanted), so a model without them says nothing untrue
@@ -4655,6 +4665,8 @@ int main(int argc, char** argv) {
                 }
                 strata::core::apply_nv_defaults(m0, n0, main_vram);
                 strata::core::apply_spec_adapt_default(m0, n0);
+                const char* s86 = std::getenv("STRATA_SM86_PERF");
+                cards_sm86 = m0 == 8 && n0 == 6 && !(s86 != nullptr && s86[0] == '0');
             } else if (nd > 1) {
                 // #6423: mixed-arch multi-GPU split (e.g. RTX 5090 sm_120 + RTX 3090 sm_86): apply_nv_defaults was
                 // skipped above (`!same`), and direct strata::sm120_default() gates must also stay off unless the user
@@ -5274,6 +5286,17 @@ int main(int argc, char** argv) {
         ld.metal_build = true;   // (Metal's windows hold 8 rows and it has no 12-row window: "metal window: window size out of range")
 #endif
         o.lookup_max_t = strata::core::default_lookup_max_t(ld);
+#ifdef STRATA_Q4_OPT
+        // Qwen4 on the 16-row build, every card sm_86 (the measured card; STRATA_SM86_PERF=0 keeps them off): lookup windows of 8 or 16
+        // tokens beside the MTP's (with --lookup-long-match's default 8 below).  On a 3090 at 350 W: rename edit 422.7 (upstream) ->
+        // 528.7 tok/s, refactor 346.9 -> 419.8; code and prose have no long matches (window choice unchanged there).  Drafts only: quality
+        // per the speculation rule (quant_quality identical to upstream's drafted configs).  --lookup-max-t 0 turns it off.
+        if (!env_off && cards_sm86 && strata::core::q4_opt_enabled() && strata::kernels::kVerifyMaxT >= 16 && o.suffix_draft > 0 &&
+            o.spec >= 2 && !multi_gpu && o.layer_split.empty() && o.batch <= 1 && o.draft != "dflash2" && o.lookup_chain == 0) {
+            o.lookup_max_t = 16;
+            if (o.lookup_sizes.empty()) o.lookup_sizes = "8,16";
+        }
+#endif
     }
     // #6747: STRATA_GDN_SPLIT=1 (the sm_70 table's) holds kVerifyMaxT rows and has no batched commit, so it cannot run a lookup window past
     // kVerifyMaxT: the 12-token default of the 8-row build ended the engine on the first request.  Drop the table's switch, or (a user's own
@@ -5306,6 +5329,23 @@ int main(int argc, char** argv) {
                      o.lookup_max_t, (int) strata::kernels::kVerifyMaxT);
         o.lookup_max_t = (int) strata::kernels::kVerifyMaxT;
     }
+#endif
+    // --lookup-long-match not given: 8 on the Qwen4 (q4_lite, STRATA_Q4_OPT) build whose windows hold 16 rows, on sm_86 cards (the measured
+    // ones; STRATA_SM86_PERF=0 keeps them off), when lookup windows of 16 are on; off elsewhere (the flag still works there).  The cost model picks between T8 and T16 on edits from live round times, a near tie that flips between runs; a match of
+    // >= 8 tokens at lookup acceptance >= 0.9 takes the widest window instead (rename edit 441 -> 513 tok/s, refactor edit 377 -> 403,
+    // code / prose unchanged: no such matches).  Drafts only: quality per the speculation rule (quant_quality identical to the drafted
+    // default; plain decode untouched).  --lookup-long-match 0 turns it off.
+    if (o.lookup_long_match < 0) {
+        o.lookup_long_match = 0;
+#ifdef STRATA_Q4_OPT
+        if (cards_sm86 && strata::core::q4_opt_enabled() && strata::kernels::kVerifyMaxT >= 16 && o.lookup_max_t >= 16 && o.suffix_draft > 0)
+            o.lookup_long_match = 8;
+#endif
+    }
+    // --spec-min-p not given: 0.50 for the MTP drafter on the Qwen4 build on sm_86 cards (what setup writes; 0.35 measured 3-5% slower on
+    // code and edits on a 3090, prose even, 0.20 slower still).  Drafts only (speculation rule); elsewhere the default stays 0.
+#ifdef STRATA_Q4_OPT
+    if (!o.spec_min_p_set && cards_sm86 && strata::core::q4_opt_enabled() && !o.mtp.empty()) o.spec_min_p = 0.5;
 #endif
     if (o.lookup_max_t > 0 && o.suffix_draft > 0 && o.spec >= 2) {
         if (o.mtp_max_t == 0) o.mtp_max_t = o.spec;
@@ -17008,6 +17048,7 @@ int main(int argc, char** argv) {
                 return k;
             });
         policy.set_sizes(lookup_size_mask(o));
+        if (o.lookup_long_match > 0) policy.set_long_match(o.lookup_long_match);
         // a layer split's hand-off buffers hold kVerifyNarrowT rows: its windows stay at that
         if (n_stages > 1) policy.set_sizes(policy.sizes() & ((2u << strata::kernels::kVerifyNarrowT) - 1u));
         // --draft-costs: this machine's fixed window costs, or learn them in this run (draft_costs_key(), CostLearner)
@@ -25812,6 +25853,7 @@ int main(int argc, char** argv) {
                 return k;
             });
         policy.set_sizes(lookup_size_mask(o));
+        if (o.lookup_long_match > 0) policy.set_long_match(o.lookup_long_match);
         std::vector<int32_t> sbuf((size_t) o.spec, 0);
         int64_t sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
         int64_t chain_windows = 0, chain_drafts = 0, chain_ok = 0;   // --lookup-chain's own counts

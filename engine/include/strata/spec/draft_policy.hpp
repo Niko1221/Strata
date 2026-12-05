@@ -213,6 +213,13 @@ public:
     bool fixed() const { return fixed_; }
     /// Learning a fixed table: every timed round also goes to learner() (raw round time, in its context bucket).  Off by default.
     void set_learning(bool on) { learning_ = on; }
+    /// --lookup-long-match M (0 = off): a lookup proposal whose context match is at least M tokens long, at a lookup acceptance
+    /// rate of at least `q`, takes the largest allowed window it fills, whatever the costs say.  The E/cost comparison is a
+    /// near-tie between 8 and 16 rows on edits (E(15)/c(16) ~ E(7)/c(8)), so live cost noise flipped it between runs; this
+    /// makes the choice a function of the token history alone.
+    /// The lookup acceptance rate (lookup_rate(match), 0..1) a long match must also have for --lookup-long-match.
+    static constexpr double kLongMatchMinRate = 0.9;
+    void set_long_match(int m, double min_rate = kLongMatchMinRate) { long_match_ = m; long_q_ = min_rate; }
     bool learning() const { return learning_; }
     /// Measuring the sizes the policy can pick (learning only): after kExploreAfter timed rounds, a lookup proposal (padded with filler rows up to
     /// pad_cap when the caller allows it, else long enough as it is) takes the window of a size that has fewer than kExploreN samples in the
@@ -318,6 +325,8 @@ private:
     std::array<double, kBuckets> cok_{}, cbad_{};          // chained lookup drafts, the same (reached rounds only)
     double rounds_ = 0;                                    // rounds observed so far
     bool robust_ = false;
+    int long_match_ = 0;                                   // --lookup-long-match (0 = off)
+    double long_q_ = kLongMatchMinRate;                  // lookup acceptance rate a long match needs
     bool fixed_ = false;                                   // set_fixed_costs: no round time changes a cost
     bool learning_ = false;                                // set_learning: round times also go to learner_
     double busy_age_ = -1.0;                               // set_busy_age

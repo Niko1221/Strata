@@ -578,6 +578,15 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int pa
     Pick p;
     p.t = std::clamp(t_mtp, 1, max_t_);
     if (lookup_k <= 0) return p;
+    // --lookup-long-match: a long, reliable match takes the widest window its proposal fills (set_long_match)
+    if (long_match_ > 0 && match >= long_match_ && lookup_rate(match) >= long_q_) {
+        const int t = fit(std::min(lookup_k, max_t_ - 1) + 1);
+        if (t > p.t) {
+            p.lookup = true;
+            p.t = t;
+            return p;
+        }
+    }
     if (learning_ && !fixed_) {   // a learning stretch measures the sizes it has too few rounds of, when a proposal is long enough for one
         const int s = explore_size(lookup_k, pad_cap);
         if (s > 0) {

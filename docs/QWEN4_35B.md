@@ -329,3 +329,43 @@ top-k per verify row, where vLLM's `index_share_for_mtp_iteration` reuses the an
 (a speed/accuracy trade-off to measure, not a correctness fix).  Per-slot DFlash2 drafts on a layer split still
 need serial windows (`--batch-groups 1`), where a draft-carrying window holds 8 rows: at 16 slots every row is a
 slot's token, so nothing is left to draft with - the reason `--batch-mtp` reads the same there.
+
+## 14. Draft defaults on sm_86 (16-row build): lookup windows of 16, long matches, MTP min-p 0.50
+
+On the Qwen4 shape the CUDA build now holds 16-row verify windows by default (`STRATA_WINDOW_MAX_T` auto = 16 for
+`q4_lite`; ~6 MiB of VRAM and +3 MB of binary, all 10,240 expert slots kept on a 24 GB card).  When every visible card is
+compute capability 8.6 (`STRATA_SM86_PERF=0` keeps them off), and a flag is not given:
+
+| Flag | Default | Why |
+| --- | --- | --- |
+| `--lookup-max-t` / `--lookup-sizes` | `16` / `8,16` | prompt-lookup windows of 8 or 16 tokens beside the MTP's (copy-heavy edits) |
+| `--lookup-long-match` | `8` | a lookup match of >= 8 tokens at lookup acceptance >= 0.9 takes the widest window it fills; the cost model's T8-vs-T16 pick is a near tie that flipped between runs |
+| `--spec-min-p` | `0.50` | what setup writes; 0.35 was 3-5% slower on code and edits, 0.20 slower still; `--spec 6` slower everywhere |
+
+Each flag still works by hand on other cards.  One RTX 3090 at 350 W, UD-IQ4_XS trunk pack, MTP rt-q4_0 with the draft
+vocabulary, 512 new tokens, median of 3 interleaved runs, tok/s:
+
+| Row | 8-row build, `--spec 4 --spec-min-p 0.35` | 16-row build, default flags | |
+| --- | ---: | ---: | ---: |
+| Rename edit (one identifier, 3,942-token file) | 396.2 | 527.9 | +33% |
+| Refactor edit (docstrings + type hints on 30 functions, 4,342 tokens) | 346.6 | 420.4 | +21% |
+| Code from scratch | 286.3 | 291.3 | +1.7% |
+| Prose | 243.1 | 242.6 | even |
+| Plain decode (no drafts), code / prose | 182.8 / 182.4 | 182.8 / 182.1 | same tokens |
+
+Quality, by the speculation rule (drafts may change the output, quality must not move; plain decode and the prompt stay
+bitwise): `tools/quant_quality.py` (5 x 1,000 tokens read through the decode windows, top-64 KL against the plain
+`--spec 2` read on the same binary) gives KL 0.04507, p99 0.782, top-1 93.45%, perplexity 6.343 vs 6.373 for these
+defaults, the same file byte for byte as the earlier drafted command lines (8-row `--spec 4 --spec-min-p 0.35` and the
+16-row build's `--lookup-max-t 16 --lookup-sizes 8,16`).  The full draft head (`STRATA_MTP_FULL_HEAD=1`) accepts no more
+tokens per round than the 40.5K-token subset and is 8-15% slower.  Greedy outputs of the four rows: no loops, the share of
+distinct 4-grams within 0.014 of plain.  The rename edit's output equals plain decode; on the refactor and on fresh text
+the drafted output departs from plain a few hundred tokens in (a different, equally valid wording of a docstring),
+as the 8-row build's drafted windows already do.
+The 8-row build's rename runs spread 391-422 tok/s (an hour earlier: 422.7, so +25% against that).  The refactor's
+drafted output was not the same in all three default runs on the home card (three wordings, one equal to plain): the
+MTP windows' sizes (1-4) come from the cost learner's live round times, so a near tie can fall either way between runs,
+as before these defaults.  The kernels are not the cause: on a second 3090 three traced runs gave the same draft
+probabilities and windows round for round.  Drafted output may differ run to run; plain decode is deterministic, and
+`--deterministic` (which sets the fixed cost table, `STRATA_SPEC_FIXED=1`) gives the same drafted output on every run
+(refactor: 2 of 2 and 3 of 3 runs identical, about 2.5% slower there).
