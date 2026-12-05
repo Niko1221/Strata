@@ -1084,6 +1084,15 @@ if((STRATA_BUILD_INKLING AND STRATA_BUILD_INKLING2) AND EXISTS "${CMAKE_CURRENT_
   add_subdirectory(src/inkling2)
 endif()
 
+# ---- strata-q38: the fork's dedicated dense Qwen3.8 engine with the Spin8 KV path ----
+# Fork feature. Upstream has no q38 area; this subdirectory holds the engine entry
+# (strata::qwen38::run), the Spin8 query/attention libraries and their tests. Off by default
+# so the ordinary release build stays byte-identical unless the feature is asked for.
+option(STRATA_ENABLE_Q38 "Build the fork's dedicated Qwen3.8 dense engine with Spin8 KV" OFF)
+if(STRATA_ENABLE_Q38 AND STRATA_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/q38/CMakeLists.txt")
+  add_subdirectory(q38)
+endif()
+
 # ---- strata-ergo: opt-in Amazon-FMR/Ergo (1.1T / 55B active MoE) 12 GB VRAM streaming engine ----
 # Fork feature. Upstream 0.2.26 has no Ergo engine, so this option and its subdirectory do not exist there;
 # the foundation-adopt of this file dropped them, which took `strata-ergo` out of the build graph.

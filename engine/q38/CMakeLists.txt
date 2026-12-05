@@ -77,6 +77,12 @@ add_library(strata_q38 STATIC ${Q38_SRC}/engine.cu)
 target_link_libraries(strata_q38 PUBLIC strata_q38_kv psapi)
 set_target_properties(strata_q38 PROPERTIES CUDA_ARCHITECTURES "${Q38_CUDA_ARCHS}")
 target_compile_definitions(strata_q38 PUBLIC STRATA_ENABLE_Q38=1)
+# Attach to the main engine: its family switch includes qwen38/engine.hpp and calls run()
+# under STRATA_ENABLE_Q38, so the header directory, the definition and the symbol must reach it.
+if(TARGET strata)
+  target_include_directories(strata PRIVATE ${Q38_DIR}/include)
+  target_link_libraries(strata PRIVATE strata_q38)
+endif()
 target_compile_options(strata_q38 PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:-std=c++17>
   $<$<COMPILE_LANGUAGE:CXX>:/std:c++17>)
