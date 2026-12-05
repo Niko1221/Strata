@@ -14320,6 +14320,42 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HC_Q8_WIDE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 2509,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/OLDER_GPUS.md:141",
+    "docs/OLDER_GPUS.md:261"
+   ],
+   "first_commit": "90a675847e",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "90a675847e",
+   "last_date": "2026-12-05",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "opt-in Q8_0 hyper-connection down projection with its weights staged by 16-byte loads (gr_down_q8w_kernel in engine/src/kernels/cuda/fused_gr.cu), bitwise gr_down_q8_kernel; CUDA, q4_lite geometry, windows of 1..5 tokens, only where the default Q8_0 read would run gr_down_q8_kernel (below sm_80, no STRATA_TSUM); hc_q8_wide_parity checks it",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HC_REQ8",
    "backends": [
     "cuda-hip"
