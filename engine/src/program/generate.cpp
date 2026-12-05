@@ -1564,19 +1564,32 @@ void usage() {
 // --lookup-chain: the context's last tokens for the draft sources (at most 64), the MTP's pending drafts last
 // The window sizes the draft policy may give a lookup or chained window: every size up to --spec, unless
 // --lookup-max-t is on - then the MTP's own sizes and --lookup-sizes (default MTP+1, MTP+2 and --spec).
-unsigned lookup_size_mask(const Options& o) {
-    if (o.lookup_max_t <= 0) return ~0u;
+struct LookupMask {
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+    void set(int t) {
+        if (t >= 1 && t < 64) lo |= 1ull << t;
+        else if (t >= 64 && t < 128) hi |= 1ull << (t - 64);
+    }
+    bool has(int t) const {
+        if (t < 1 || t >= 128) return false;
+        return t < 64 ? (((lo >> t) & 1ull) != 0) : (((hi >> (t - 64)) & 1ull) != 0);
+    }
+};
+
+LookupMask lookup_size_mask(const Options& o) {
+    if (o.lookup_max_t <= 0) return {~0ull, ~0ull};
     const int s_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
-    unsigned m = 0;
-    for (int t = 1; t <= s_mtp; ++t) m |= 1u << t;
+    LookupMask m;
+    for (int t = 1; t <= s_mtp && t < 128; ++t) m.set(t);
     if (o.lookup_sizes.empty()) {
         for (int t : {s_mtp + 1, s_mtp + 2, o.spec})
-            if (t <= o.spec) m |= 1u << t;
+            if (t <= o.spec && t < 128) m.set(t);
     } else {
         size_t at = 0;
         while (at < o.lookup_sizes.size()) {
             const int t = std::atoi(o.lookup_sizes.c_str() + at);
-            if (t >= 2 && t <= o.spec) m |= 1u << t;
+            if (t >= 2 && t <= o.spec && t < 128) m.set(t);
             const size_t c = o.lookup_sizes.find(',', at);
             if (c == std::string::npos) break;
             at = c + 1;
@@ -1585,10 +1598,12 @@ unsigned lookup_size_mask(const Options& o) {
     return m;
 }
 
-std::string size_list(unsigned m, int max_t) {
+std::string size_list(uint64_t m, int max_t, uint64_t m_hi = 0) {
     std::string r;
-    for (int t = 1; t <= max_t; ++t)
-        if ((m >> t) & 1u) r += (r.empty() ? "" : ",") + std::to_string(t);
+    for (int t = 1; t <= max_t; ++t) {
+        const bool on = t < 64 ? (((m >> t) & 1ull) != 0) : (((m_hi >> (t - 64)) & 1ull) != 0);
+        if (on) r += (r.empty() ? "" : ",") + std::to_string(t);
+    }
     return r;
 }
 
@@ -8303,8 +8318,10 @@ int main(int argc, char** argv) {
     // per group = at most --spec rows).  A function, not a number: --batch (the slots that fit) and the groups are final
     // only after this point, at the verifiers' init, and the plain value must stay what it was there.
     auto batch_max_t = [&]() -> int {
-        // (--batch-mtp and STRATA_PIPED_MTP draft with the draft layer's kernels, built for the narrow window: their windows
-        // stay at most kVerifyNarrowT rows; only the plain batch windows are wide)
+        // Wide DFlash2+Suffix batch: allow full kVerifyMaxT rows per batch window (16 or 32) on wide builds!
+        const bool wide_df2 = batch_df2_wanted && !piped_mtp && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT &&
+                              ([] { const char* e = std::getenv("STRATA_BATCH_WIDE_DF2"); return !(e != nullptr && e[0] == '0'); }());
+        if (wide_df2) return std::max(o.spec, (int) strata::kernels::kVerifyMaxT);
         if (batch_mtp && !piped_mtp) return (int) strata::kernels::kVerifyNarrowT;
         const int plain = std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT));
         const int group_rows = (piped_mtp && o.batch_groups > 1 && o.batch > 0)
@@ -16936,7 +16953,7 @@ int main(int argc, char** argv) {
                 std::string werr, wlist;
                 bool wok = true;
                 for (int t = 1; t <= o.spec && wok; ++t) {
-                    if (!((lookup_size_mask(o) >> t) & 1u)) continue;
+                    if (!lookup_size_mask(o).has(t)) continue;
                     bool no_vram = false;
                     if (!ver.prepare(t, no_vram, werr)) { if (no_vram) continue; wok = false; break; }   // CUDA / HIP: the graph now (a size that finds no VRAM is left to the runtime rule); Metal: nothing to do
                     const Clock::time_point t0 = Clock::now();
@@ -17002,7 +17019,7 @@ int main(int argc, char** argv) {
                 chain_rows = chain_st.best_rows;
                 return k;
             });
-        policy.set_sizes(lookup_size_mask(o));
+        { const auto lm_ = lookup_size_mask(o); policy.set_sizes(lm_.lo, lm_.hi); }
         // a layer split's hand-off buffers hold kVerifyNarrowT rows: its windows stay at that
         if (n_stages > 1) policy.set_sizes(policy.sizes() & ((2u << strata::kernels::kVerifyNarrowT) - 1u));
         // --draft-costs: this machine's fixed window costs, or learn them in this run (draft_costs_key(), CostLearner)
@@ -17087,7 +17104,7 @@ int main(int argc, char** argv) {
         }
         if (o.lookup_max_t > 0)
             std::fprintf(stderr, "strata serve: --lookup-max-t %d: MTP windows up to %d tokens, window sizes %s\n",
-                         o.lookup_max_t, S_mtp, size_list(policy.sizes(), S).c_str());
+                         o.lookup_max_t, S_mtp, size_list(policy.sizes(), S, policy.sizes_hi()).c_str());
         // --lookup-max-t: a lookup window's graph is captured before its round; a size whose graph finds no VRAM is
         // dropped for good (the policy never picks it again) and the round takes the next smaller allowed size.
         // -1: a capture failed for another reason (err says why).
@@ -17099,7 +17116,7 @@ int main(int argc, char** argv) {
                 policy.disable(t);
                 std::fprintf(stderr, "strata serve: no VRAM for the %d-token window graph: that size is dropped, "
                                      "sizes left %s (a larger --vram-reserve-mib keeps it)\n", t,
-                             size_list(policy.sizes(), S).c_str());
+                             size_list(policy.sizes(), S, policy.sizes_hi()).c_str());
                 t = policy.fit(t - 1);
             }
             return 1;
@@ -17319,9 +17336,9 @@ int main(int argc, char** argv) {
         struct BSlot {
             bool active = false, stop = false;
             int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
-            std::array<int32_t, strata::kernels::kVerifyNarrowT> draft{}; ///< the slot's next MTP proposal
+            std::array<int32_t, strata::kernels::kVerifyMaxT> draft{}; ///< the slot's next MTP / DFlash2 / Suffix proposal
             bool draft_ready = false;
-            std::array<float, strata::kernels::kVerifyNarrowT> dprob{};   ///< DFlash2 slot drafts: the selector's probability of each draft
+            std::array<float, strata::kernels::kVerifyMaxT> dprob{};   ///< DFlash2 slot drafts: the selector's probability of each draft
             int n_drafts = 1;              ///< STRATA_PIPED_MTP: how many of `draft` its next window checks
             // STRATA_PIPED_LOOKUP: the lookup's proposal at position lk_at (asked once a position: lk_n tokens behind a
             // match of lk_m), and the drafts its window in flight carries (w_n of them; w_lk: the lookup's, else the
@@ -17382,6 +17399,56 @@ int main(int argc, char** argv) {
         const double df2_conf = [&] { const char* e = std::getenv("STRATA_BATCH_DF2_CONF"); return e != nullptr && e[0] != '\0' ? std::atof(e) : (o.draft_conf > 0.0 ? o.draft_conf : 0.35); }();
         const int df2_cap = [] { const char* e = std::getenv("STRATA_BATCH_DF2_MAXX"); return e != nullptr && e[0] != '\0' ? std::max(0, std::atoi(e)) : 99; }();
         const bool batch_df2_defer = [] { const char* e = std::getenv("STRATA_BATCH_DF2_DEFER"); return !(e != nullptr && e[0] == '0'); }();
+        const bool batch_wide_df2 = batch_df2 && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT &&
+                                    ([] { const char* e = std::getenv("STRATA_BATCH_WIDE_DF2"); return !(e != nullptr && e[0] == '0'); }());
+        const bool batch_sfx_on = batch_df2 && o.suffix_draft > 0 &&
+                                  ([] { const char* e = std::getenv("STRATA_BATCH_SUFFIX"); return !(e != nullptr && e[0] == '0'); }());
+        const int batch_df2_skip_min = [] {
+            const char* e = std::getenv("STRATA_DF2_LOOKUP_SKIP");
+            return (e != nullptr && e[0] != '\0') ? std::max(0, std::atoi(e)) : 6;
+        }();
+        const bool batch_snap_on = batch_wide_df2 &&
+                                   ([] { const char* e = std::getenv("STRATA_BATCH_SNAP"); return !(e != nullptr && e[0] == '0'); }());
+        std::vector<strata::spec::SuffixDrafter> batch_sfx;
+        if (batch_sfx_on) {
+            batch_sfx.reserve(bs.size());
+            for (size_t b = 0; b < bs.size(); ++b)
+                batch_sfx.emplace_back(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
+            std::fprintf(stderr, "strata batch: WIDE FUSED SPECULATIVE active (win_cap=%d, suffix=on, df2_skip=%d, snap=%d)\n",
+                         (int) (batch_wide_df2 ? strata::kernels::kVerifyMaxT : strata::kernels::kVerifyNarrowT),
+                         batch_df2_skip_min, (int) batch_snap_on);
+        }
+        auto sync_batch_sfx = [&](int b) -> strata::spec::SuffixDrafter& {
+            strata::spec::SuffixDrafter& sx = batch_sfx[(size_t) b];
+            const BSlot& q = bs[(size_t) b];
+            const size_t want_n = q.ids.size() + 1;
+            const auto& h = sx.history();
+            if (h.size() == want_n && !h.empty() && h.back() == q.x &&
+                (q.ids.empty() || (h.size() >= 2 && h[h.size() - 2] == q.ids.back())))
+                return sx;
+            if (h.size() < want_n && h.size() <= q.ids.size() &&
+                (h.empty() || h.back() == q.ids[h.size() - 1]) &&
+                (h.size() < 2 || h[0] == q.ids[0])) {
+                for (size_t i = h.size(); i < q.ids.size(); ++i) sx.append(q.ids[i]);
+                sx.append(q.x);
+                return sx;
+            }
+            sx.reset();
+            for (int32_t tok_id : q.ids) sx.append(tok_id);
+            sx.append(q.x);
+            return sx;
+        };
+        auto snap_slot_extra = [&](int extra, int max_extra) -> int {
+            if (!batch_snap_on || extra <= 0) return extra;
+            const int nrow = 1 + extra;
+            // Tight canonical row ladder keeps captured CUDA graph count tiny (4x4=16 max for 2 sessions -> ZERO capture storm!)
+            static constexpr int kLad[] = {1, 4, 8, 16, 24, 32};
+            int best = 1;
+            for (int v : kLad) {
+                if (v <= nrow && v - 1 <= max_extra) best = v;
+            }
+            return best - 1;
+        };
         // timing of the batch windows since the slots were last all idle (one stderr line then)
         double bt_run = 0, bt_commit = 0, bt_emit = 0;
         double bt_wait0 = 0, bt_pool0 = 0;
@@ -17698,40 +17765,59 @@ int main(int argc, char** argv) {
             static size_t next_slot = 0;
             // Each MTP slot uses two rows; rotate slots when more than four are active.
             int A = 0;
-            // (--batch-mtp: two rows a slot, at most kVerifyNarrowT; the plain windows hold up to kVerifyMaxT)
-            const int win_cap = batch_mtp ? (int) strata::kernels::kVerifyNarrowT : (int) strata::kernels::kVerifyMaxT;
+            // Wide DFlash2+Suffix batch uses the full kVerifyMaxT window (up to 16 or 32 rows across active slots!)
+            const int win_cap = (batch_df2 && batch_wide_df2) ? (int) strata::kernels::kVerifyMaxT
+                              : batch_mtp ? (int) strata::kernels::kVerifyNarrowT : (int) strata::kernels::kVerifyMaxT;
             int nrow[strata::kernels::kVerifyMaxT] = {};   // the rows slot a (the a-th active) holds: its token and its drafts
-            // DFlash2 slots: the rows beyond one a slot are SPARE; they carry the slots' drafts, shared evenly in slot order (so the layout of a window
-            // depends on which slots are active, not on the drafts: the captured batch graphs are reused).  More slots than rows: no drafts, the slots
-            // take turns as in the plain windows.  A draft row a slot has no room for (its last tokens, the context's end) is not asked for.
             int df2_extra[64] = {};
+            bool used_sfx[64] = {};
+            int nact_all = 0;
             if (batch_df2) {
                 int act_ids[64] = {}, nact = 0;
                 for (size_t b = 0; b < bs.size() && nact < (int) (sizeof act_ids / sizeof act_ids[0]); ++b)
                     if (bs[b].active) act_ids[nact++] = (int) b;
+                nact_all = nact;
                 const int spare = std::max(0, win_cap - nact);
                 for (int k = 0; k < nact && nact > 0; ++k) {
-                    const BSlot& q = bs[(size_t) act_ids[k]];
-                    int want = spare / nact + (k < spare % nact ? 1 : 0);
-                    want = std::min(want, (int) strata::core::Dflash2Drafter::kDrafts);
-                    want = std::min<int>(want, (int) std::max<int64_t>(0, strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1));
-                    want = std::min<int>(want, (int) std::max<int64_t>(0, (int64_t) o.max_context - q.p - 2));
-                    want = std::min(want, df2_cap);
-                    if (q.draft_ready && df2_conf > 0.0) {   // a draft row is worth its cost where the chain so far is likely: the product of the selector's probabilities
+                    const int b = act_ids[k];
+                    BSlot& q = bs[(size_t) b];
+                    const int share = spare / nact + (k < spare % nact ? 1 : 0);
+                    const int room_cap = (int) std::min<int64_t>(
+                        std::max<int64_t>(0, strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1),
+                        std::max<int64_t>(0, (int64_t) o.max_context - q.p - 2));
+                    const int max_sfx = std::min({share, room_cap, (int) q.draft.size() - 1});
+
+                    // 1) Try SuffixDrafter (prompt lookup) first - up to full slot share (e.g. 15 drafts EACH for 2 sessions in wide-32!)
+                    int sfx_n = 0, sfx_m = 0;
+                    int32_t sfx_tok[strata::kernels::kVerifyMaxT] = {};
+                    if (batch_sfx_on && max_sfx >= 2) {
+                        auto& sx = sync_batch_sfx(b);
+                        sfx_n = sx.propose(max_sfx, sfx_tok);
+                        sfx_m = sx.last_match();
+                    }
+                    // 2) Compute DFlash2 draft budget for comparison
+                    int df2_want = std::min({share, (int) strata::core::Dflash2Drafter::kDrafts, room_cap, df2_cap});
+                    if (q.draft_ready && df2_conf > 0.0) {
                         double chain = 1.0;
                         int keep_n = 0;
-                        while (keep_n < want && (chain *= (double) q.dprob[(size_t) keep_n]) >= df2_conf) ++keep_n;
-                        want = keep_n;
+                        while (keep_n < df2_want && (chain *= (double) q.dprob[(size_t) keep_n]) >= df2_conf) ++keep_n;
+                        df2_want = keep_n;
                     }
-                    if (act_ids[k] < (int) (sizeof df2_extra / sizeof df2_extra[0])) df2_extra[act_ids[k]] = want;
+                    // Pick Suffix when match >= 3 and it offers more drafts than DFlash2 (or >= 3 drafts when DFlash2 deferred)
+                    if (sfx_m >= 3 && sfx_n >= 2 && (sfx_n > df2_want || (!q.draft_ready && sfx_n >= 3) || (batch_df2_skip_min > 0 && sfx_n >= batch_df2_skip_min))) {
+                        const int snapped = snap_slot_extra(sfx_n, max_sfx);
+                        for (int j = 0; j < snapped; ++j) q.draft[(size_t) j] = sfx_tok[j];
+                        if (b < 64) { df2_extra[b] = snapped; used_sfx[b] = true; }
+                    } else {
+                        const int snapped = q.draft_ready ? snap_slot_extra(df2_want, std::min({share, (int) strata::core::Dflash2Drafter::kDrafts, room_cap, df2_cap})) : df2_want;
+                        if (b < 64) df2_extra[b] = snapped;
+                    }
                 }
 #if defined(STRATA_HAVE_DFLASH2)
-                // A slot that sat out earlier rounds (no spare rows: its drafter did no work, the committed rows' taps wait on the host) gets its ring brought
-                // up to date and its first drafts now, before the window is built.  If that cannot be done it takes no drafts this round.
                 for (int k = 0; k < nact; ++k) {
                     const int b = act_ids[k];
                     BSlot& q = bs[(size_t) b];
-                    if (b >= (int) (sizeof df2_extra / sizeof df2_extra[0]) || df2_extra[b] == 0 || q.draft_ready) continue;
+                    if (b >= 64 || df2_extra[b] == 0 || q.draft_ready || used_sfx[b]) continue;
                     strata::core::Dflash2Drafter& d = *slot_df2[(size_t) b];
                     int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                     float pp[strata::core::Dflash2Drafter::kDrafts];
@@ -17749,11 +17835,19 @@ int main(int argc, char** argv) {
                     d.clear_deferred();
                     for (int j = 0; j < strata::core::Dflash2Drafter::kDrafts && j < (int) q.draft.size(); ++j) { q.draft[(size_t) j] = dd[j]; q.dprob[(size_t) j] = pp[j]; }
                     q.draft_ready = true;
+                    if (df2_conf > 0.0) {
+                        double chain = 1.0;
+                        int keep_n = 0;
+                        while (keep_n < df2_extra[b] && (chain *= (double) q.dprob[(size_t) keep_n]) >= df2_conf) ++keep_n;
+                        df2_extra[b] = snap_slot_extra(keep_n, df2_extra[b]);
+                    }
                 }
 #endif
             }
+            // When all active slots fit in one window, always pack in canonical ascending slot order (0, 1, ...) so CUDA graphs are reused 100%!
+            const size_t start_slot = (batch_df2 && batch_wide_df2 && nact_all > 0 && nact_all <= win_cap) ? 0 : next_slot;
             for (size_t offset = 0; offset < bs.size(); ++offset) {
-                const int b = (int) ((next_slot + offset) % bs.size());
+                const int b = (int) ((start_slot + offset) % bs.size());
                 if (!bs[(size_t) b].active) continue;
                 const int extra = batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0) : batch_mtp ? 1 : 0;
                 if (S + 1 + extra > win_cap) break;
@@ -17929,7 +18023,14 @@ int main(int argc, char** argv) {
                     int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                     float pp[strata::core::Dflash2Drafter::kDrafts];
                     d.note_rows(tok + first[t], kp, pos[first[t]]);
-                    if (nrow[t] > 1 || !batch_df2_defer) {
+                    bool skip_df2_for_sfx = false;
+                    if (batch_sfx_on && batch_df2_skip_min > 0 && batch_df2_defer) {
+                        auto& sx = sync_batch_sfx(b);
+                        int32_t probe_tok[strata::kernels::kVerifyMaxT];
+                        const int pk = sx.propose(std::min<int>(batch_df2_skip_min, (int) strata::kernels::kVerifyMaxT - 1), probe_tok);
+                        if (sx.last_match() >= 3 && pk >= batch_df2_skip_min) skip_df2_for_sfx = true;
+                    }
+                    if (!skip_df2_for_sfx && (nrow[t] > 1 || !batch_df2_defer)) {
                         // this window carried drafts for the slot: its drafter takes the committed rows' taps and drafts again
                         if (d.has_deferred() && !d.catch_up(pos[first[t]], err)) {
                             std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
@@ -17944,11 +18045,21 @@ int main(int argc, char** argv) {
                         df2_launched.push_back(b);   // finished after the loop: the slots' graphs run at the same time
                         (void) dd; (void) pp;
                     } else {
-                        // no spare row for the slot: no draft, no drafter work; the rows' taps wait on the host until spare rows return
-                        float* dst = d.defer_rows(pos[first[t]], kp, err);
-                        if (dst == nullptr || !ver.gather_taps_host(dst, first[t], kp, err)) {
+                        // Wrap-safe defer into DFlash2's 2048-row host ring (when kp > 1 crosses 2048 boundary, split into 2 contiguous copies!)
+                        const int64_t p0 = pos[first[t]];
+                        const int off0 = (int) (p0 % 2048);
+                        const int n1 = std::min(kp, 2048 - off0);
+                        float* dst1 = d.defer_rows(p0, n1, err);
+                        if (dst1 == nullptr || !ver.gather_taps_host(dst1, first[t], n1, err)) {
                             std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
                             return false;
+                        }
+                        if (n1 < kp) {
+                            float* dst2 = d.defer_rows(p0 + n1, kp - n1, err);
+                            if (dst2 == nullptr || !ver.gather_taps_host(dst2, first[t] + n1, kp - n1, err)) {
+                                std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                                return false;
+                            }
                         }
                         sl.draft_ready = false;
                     }
@@ -23367,8 +23478,22 @@ int main(int argc, char** argv) {
                 df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
                 return true;
             };
+            static const bool solo_df2_defer = [] {
+                const char* e = std::getenv("STRATA_SOLO_DF2_DEFER");
+                return !(e != nullptr && e[0] == '0');
+            }();
+            int64_t solo_dfr_cnt = 0;
+            df2.clear_deferred();
+            auto flush_solo_df2 = [&](int64_t upto) -> bool {
+                if (!df2.has_deferred()) return true;
+                if (!df2.catch_up(upto, err)) return false;
+                df2.clear_deferred();
+                solo_dfr_cnt = 0;
+                return true;
+            };
             // the next round's drafts from the committed rows' taps (DFlash2), as the CLI loop does
             auto draft_df2 = [&](int a_) -> bool {
+                if (!flush_solo_df2(p)) return false;
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 const float* tp = df2_win_taps(a_ + 1, err);
@@ -23419,8 +23544,23 @@ int main(int argc, char** argv) {
                     const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
                     if (kd > 0 && pk.lookup) {
                         dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
-                        if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (solo_df2_defer && n_stages == 1) {
+                            if (solo_dfr_cnt + dfr_n > 2000 && !flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            const int off0 = (int) (dfr_pos % 2048);
+                            const int n1 = std::min(dfr_n, 2048 - off0);
+                            float* dst1 = df2.defer_rows(dfr_pos, n1, err);
+                            if (dst1 == nullptr || !ver.gather_taps_host(dst1, 0, n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            if (n1 < dfr_n) {
+                                float* dst2 = df2.defer_rows(dfr_pos + n1, dfr_n - n1, err);
+                                if (dst2 == nullptr || !ver.gather_taps_host(dst2, n1, dfr_n - n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            }
+                            solo_dfr_cnt += dfr_n;
+                        } else {
+                            if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        }
                     } else {
+                        if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                         float pp[strata::core::Dflash2Drafter::kDrafts];
                         if (!df2.draft(ver.tap_dev(), dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
@@ -23874,6 +24014,7 @@ int main(int argc, char** argv) {
                 // leave a hole of a + 1 positions behind it, which a later turn that resumes after this one finds blank (and cannot rebuild). Update them now.
                 static const bool df2_end_update = std::getenv("STRATA_DF2_END_UPDATE") == nullptr || std::getenv("STRATA_DF2_END_UPDATE")[0] != '0';   // =0: the pre-fix behaviour (diagnostics)
                 if (df2_end_update && use_df2 && req_df2 && !merged && (eos || produced_n >= cap_now())) {
+                    if (!flush_solo_df2(p)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                     const float* tp_end = df2_win_taps(a + 1, err);   // (on a layer split: every stage's taps gathered onto the drafter's card)
                     if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                 }
@@ -25654,7 +25795,7 @@ int main(int argc, char** argv) {
                 chain_rows = chain_st.best_rows;
                 return k;
             });
-        policy.set_sizes(lookup_size_mask(o));
+        { const auto lm_ = lookup_size_mask(o); policy.set_sizes(lm_.lo, lm_.hi); }
         std::vector<int32_t> sbuf((size_t) o.spec, 0);
         int64_t sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
         int64_t chain_windows = 0, chain_drafts = 0, chain_ok = 0;   // --lookup-chain's own counts
