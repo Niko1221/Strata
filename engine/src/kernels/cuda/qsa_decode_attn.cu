@@ -6,6 +6,12 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/pdl.hpp"
+
+#if defined(__HIPCC__) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 900))
+#define STRATA_PDL_RESTRICT_SM90 __restrict__
+#else
+#define STRATA_PDL_RESTRICT_SM90
+#endif
 #if defined(STRATA_HIP_GFX906)
 #include "strata/kernels/gfx_arch.hpp"
 #endif
@@ -178,11 +184,11 @@ __device__ __forceinline__ int reduce12_head_of_lane(int lane) {
 // (the body is a device function so the batch window's rows kernel below can run it over each query's own pools without
 // the default kernel's signature, or the function-pointer types the pre-sm_75 / HIP selections build, changing)
 template <int KV_MODE, bool LANE_CELL, bool QUERY_SWIZZLE, bool REDUCE12>
-__device__ __forceinline__ void attn_chunk_body(const float* STRATA_PDL_RESTRICT q, QsaAttnPools p,
-                                                const int32_t* STRATA_PDL_RESTRICT ids, const int32_t* STRATA_PDL_RESTRICT step,
+__device__ __forceinline__ void attn_chunk_body(const float* STRATA_PDL_RESTRICT_SM90 q, QsaAttnPools p,
+                                                const int32_t* STRATA_PDL_RESTRICT_SM90 ids, const int32_t* STRATA_PDL_RESTRICT_SM90 step,
                                                 int n_kv_heads, int page_size, float scale,
-                                                float* STRATA_PDL_RESTRICT part_acc, float* STRATA_PDL_RESTRICT part_m,
-                                                float* STRATA_PDL_RESTRICT part_l, int n_chunks, int cap,
+                                                float* STRATA_PDL_RESTRICT_SM90 part_acc, float* STRATA_PDL_RESTRICT_SM90 part_m,
+                                                float* STRATA_PDL_RESTRICT_SM90 part_l, int n_chunks, int cap,
                                                 long long scratch_stride) {
     pdl_trigger();
     pdl_wait();
@@ -405,12 +411,12 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* 
                                                                    int n_chunks, int cap = 0, long long scratch_stride = 0) {
     pdl_trigger();
     pdl_wait();
-    const float* STRATA_PDL_RESTRICT q = q_;
-    const int32_t* STRATA_PDL_RESTRICT ids = ids_;
-    const int32_t* STRATA_PDL_RESTRICT step = step_;
-    float* STRATA_PDL_RESTRICT part_acc = part_acc_;
-    float* STRATA_PDL_RESTRICT part_m = part_m_;
-    float* STRATA_PDL_RESTRICT part_l = part_l_;
+    const float* STRATA_PDL_RESTRICT_SM90 q = q_;
+    const int32_t* STRATA_PDL_RESTRICT_SM90 ids = ids_;
+    const int32_t* STRATA_PDL_RESTRICT_SM90 step = step_;
+    float* STRATA_PDL_RESTRICT_SM90 part_acc = part_acc_;
+    float* STRATA_PDL_RESTRICT_SM90 part_m = part_m_;
+    float* STRATA_PDL_RESTRICT_SM90 part_l = part_l_;
     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
     ids += (size_t) blockIdx.z * (size_t) cap;
     step += (size_t) blockIdx.z * kStepCount;
@@ -603,14 +609,12 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
 }
 
 template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
-__device__ __forceinline__ void attn_chunk_pre75_body(const float* STRATA_PDL_RESTRICT q, const QsaAttnPools& p,
-                                                      const int32_t* STRATA_PDL_RESTRICT ids,
-                                                      const int32_t* STRATA_PDL_RESTRICT step, int n_kv_heads,
-                                                      int page_size, float scale, float* STRATA_PDL_RESTRICT part_acc,
-                                                      float* STRATA_PDL_RESTRICT part_m, float* STRATA_PDL_RESTRICT part_l,
+__device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ q, const QsaAttnPools& p,
+                                                      const int32_t* __restrict__ ids,
+                                                      const int32_t* __restrict__ step, int n_kv_heads,
+                                                      int page_size, float scale, float* __restrict__ part_acc,
+                                                      float* __restrict__ part_m, float* __restrict__ part_l,
                                                       int n_chunks, int cap, long long scratch_stride) {
-    pdl_trigger();
-    pdl_wait();
     // batched form: query blockIdx.z, with its own q row, selection, step and scratch
     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
     ids += (size_t) blockIdx.z * (size_t) cap;
@@ -626,7 +630,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* STRATA_PDL_RE
     // floats) and the block's shared memory stays what it was before the cell-major layout.
     float (*const spt)[G] = reinterpret_cast<float (*)[G]>(&sq[0][0]);
     static_assert(CHUNK * G <= G * HD, "spt must fit in sq");
-    const int n_ids = step[kStepWidth];
+    const int n_ids = __ldg(step + kStepWidth);
     const int chunk = blockIdx.x, kvh = blockIdx.y;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int c0 = chunk * CHUNK;
@@ -752,13 +756,13 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* STRATA_PDL_RE
 }
 
 template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
-__global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* q, QsaAttnPools p,
-                                                                   const int32_t* ids,
-                                                                   const int32_t* step, int n_kv_heads,
+__global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* __restrict__ q, QsaAttnPools p,
+                                                                   const int32_t* __restrict__ ids,
+                                                                   const int32_t* __restrict__ step, int n_kv_heads,
                                                                    int page_size, float scale,
-                                                                   float* part_acc,
-                                                                   float* part_m,
-                                                                   float* part_l, int n_chunks,
+                                                                   float* __restrict__ part_acc,
+                                                                   float* __restrict__ part_m,
+                                                                   float* __restrict__ part_l, int n_chunks,
                                                                    int cap = 0, long long scratch_stride = 0) {
     attn_chunk_pre75_body<KV_MODE, NC_, DPP_>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
                                               n_chunks, cap, scratch_stride);
@@ -768,9 +772,9 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
 // with the exact pre75 arithmetic and accumulation order (bitwise identical to per-query attn_chunk_kernel_pre75).
 template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
 __global__ void __launch_bounds__(THREADS) attn_chunk_slots_pre75_kernel(
-    const float* q, QsaAttnSlotPools ps, const int32_t* ids,
-    const int32_t* step, int n_kv_heads, int page_size, float scale, float* part_acc,
-    float* part_m, float* part_l, int n_chunks, int cap, long long scratch_stride) {
+    const float* __restrict__ q, QsaAttnSlotPools ps, const int32_t* __restrict__ ids,
+    const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc,
+    float* __restrict__ part_m, float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride) {
     attn_chunk_pre75_body<KV_MODE, NC_, DPP_>(q, ps.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc,
                                               part_m, part_l, n_chunks, cap, scratch_stride);
 }
@@ -778,9 +782,9 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_slots_pre75_kernel(
 // Per-row batched form of attn_chunk_kernel_pre75 (STRATA_BATCH_ATTN_ROWS=1 with STRATA_ATTN_DAILY=1).
 template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
 __global__ void __launch_bounds__(THREADS) attn_chunk_rows_pre75_kernel(
-    const float* q, QsaAttnPoolsRows rows, const int32_t* ids,
-    const int32_t* step, int n_kv_heads, int page_size, float scale, float* part_acc,
-    float* part_m, float* part_l, int n_chunks, int cap, long long scratch_stride) {
+    const float* __restrict__ q, QsaAttnPoolsRows rows, const int32_t* __restrict__ ids,
+    const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc,
+    float* __restrict__ part_m, float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride) {
     attn_chunk_pre75_body<KV_MODE, NC_, DPP_>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc,
                                               part_m, part_l, n_chunks, cap, scratch_stride);
 }
@@ -792,10 +796,10 @@ __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* part_acc_,
                                                         float* attn_, long long scratch_stride = 0) {
     pdl_trigger();
     pdl_wait();
-    const float* STRATA_PDL_RESTRICT part_acc = part_acc_;
-    const float* STRATA_PDL_RESTRICT part_m = part_m_;
-    const float* STRATA_PDL_RESTRICT part_l = part_l_;
-    float* STRATA_PDL_RESTRICT attn = attn_;
+    const float* STRATA_PDL_RESTRICT_SM90 part_acc = part_acc_;
+    const float* STRATA_PDL_RESTRICT_SM90 part_m = part_m_;
+    const float* STRATA_PDL_RESTRICT_SM90 part_l = part_l_;
+    float* STRATA_PDL_RESTRICT_SM90 attn = attn_;
     part_acc += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_m += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_l += (size_t) blockIdx.y * (size_t) scratch_stride;
@@ -834,7 +838,7 @@ __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* part_acc_,
 constexpr int kMergeU = 16;
 
 template <int U, bool TAIL>
-__device__ __forceinline__ void merge_max_block(const float* STRATA_PDL_RESTRICT pm, int c0, int n_act, float& M) {
+__device__ __forceinline__ void merge_max_block(const float* STRATA_PDL_RESTRICT_SM90 pm, int c0, int n_act, float& M) {
     float mm[U];
 #pragma unroll
     for (int u = 0; u < U; ++u) mm[u] = (!TAIL || c0 + u < n_act) ? pm[(size_t) (c0 + u) * G] : -FLT_MAX;
@@ -844,8 +848,8 @@ __device__ __forceinline__ void merge_max_block(const float* STRATA_PDL_RESTRICT
 }
 
 template <int U, bool TAIL>
-__device__ __forceinline__ void merge_sum_block(const float* STRATA_PDL_RESTRICT pm, const float* STRATA_PDL_RESTRICT pl,
-                                                const float* STRATA_PDL_RESTRICT pa, int c0, int n_act, float M, float& L,
+__device__ __forceinline__ void merge_sum_block(const float* STRATA_PDL_RESTRICT_SM90 pm, const float* STRATA_PDL_RESTRICT_SM90 pl,
+                                                const float* STRATA_PDL_RESTRICT_SM90 pa, int c0, int n_act, float M, float& L,
                                                 float& acc) {
     float mm[U], ll[U], aa[U];
 #pragma unroll
@@ -874,11 +878,11 @@ __global__ void __launch_bounds__(HD) attn_merge_v2_kernel(const float* part_acc
                                                            float* attn_, long long scratch_stride = 0) {
     pdl_trigger();
     pdl_wait();
-    const float* STRATA_PDL_RESTRICT part_acc = part_acc_;
-    const float* STRATA_PDL_RESTRICT part_m = part_m_;
-    const float* STRATA_PDL_RESTRICT part_l = part_l_;
-    const int32_t* STRATA_PDL_RESTRICT steps = steps_;
-    float* STRATA_PDL_RESTRICT attn = attn_;
+    const float* STRATA_PDL_RESTRICT_SM90 part_acc = part_acc_;
+    const float* STRATA_PDL_RESTRICT_SM90 part_m = part_m_;
+    const float* STRATA_PDL_RESTRICT_SM90 part_l = part_l_;
+    const int32_t* STRATA_PDL_RESTRICT_SM90 steps = steps_;
+    float* STRATA_PDL_RESTRICT_SM90 attn = attn_;
     part_acc += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_m += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_l += (size_t) blockIdx.y * (size_t) scratch_stride;

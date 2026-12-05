@@ -12,6 +12,7 @@
 //     64-row x 64-token INT8 Tensor Core tiles reading quantized GGUF weight blocks directly (no global FP16 weight
 //     dequantization round-trip).
 #include "strata/kernels/dense_i8_tc.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1692,7 +1693,7 @@ template <int GTYPE, int BM, int NTILES>
 __global__ void __launch_bounds__((BM / 16) * 32) dense_i8_tc_decode_wide_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T) {
-#if STRATA_DENSE_I8_SM80
+#if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
     constexpr int WARPS = BM / 16;
     constexpr int THREADS = WARPS * 32;
     constexpr int BN = NTILES * 8;
@@ -2191,23 +2192,38 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
             const char* e = std::getenv("STRATA_HEAD_WIDE2");
             return e != nullptr && e[0] == '1';
         }();
+#if STRATA_VERIFY_MAX_T > 8
+        static const bool wide_sm80_ok = [] {
+            cudaFuncAttributes fa{};
+            const bool ok = cudaFuncGetAttributes(&fa, dense_i8_tc_decode_wide_kernel<kTypeQ6_K, 64, 2>) == cudaSuccess && fa.binaryVersion >= 80;
+            if (!ok) (void) cudaGetLastError();
+            return ok;
+        }();
         if (T > 32) {
-            if (head_wide2 && n_out >= wide_min_n) {
-                const unsigned gw = (unsigned) ((n_out + 63) / 64);
-                dense_i8_tc_decode_wide_kernel<GT, 64, 4><<<dim3(gw, 2u), 128, 0, s>>>(w, xq, y, n_in, n_out, T);
-            } else if (n_out >= prefill_min_n) {
+            if constexpr (GT != kTypeIQ3_S) {
+                if (head_wide2 && wide_sm80_ok && n_out >= wide_min_n) {
+                    const unsigned gw = (unsigned) ((n_out + 63) / 64);
+                    dense_i8_tc_decode_wide_kernel<GT, 64, 4><<<dim3(gw, 2u), 128, 0, s>>>(w, xq, y, n_in, n_out, T);
+                    return;
+                }
+            }
+            if (n_out >= prefill_min_n) {
                 const unsigned gy = (unsigned) std::min<int64_t>(((int64_t) n_out + 63) / 64, 65535LL);
                 dense_i8_tc_prefill_kernel<GT><<<dim3(1u, gy), 256, 0, s>>>(
                     w, xq, y, (int64_t) T, (int64_t) n_out, (int64_t) n_in, (int64_t) n_out, 0.0f);
             } else {
                 dense_i8_tc_decode_ksplit_kernel<GT, 4><<<dim3(grid, 2u), 256, 0, s>>>(w, xq, y, n_in, n_out, T);
             }
-        } else if (wide_min_t > 0 && T >= wide_min_t && n_out >= wide_min_n) {
-            const unsigned gw = (unsigned) ((n_out + 63) / 64);
-            if (T <= 16) dense_i8_tc_decode_wide_kernel<GT, 64, 2><<<gw, 128, 0, s>>>(w, xq, y, n_in, n_out, T);
-            else if (T <= 24) dense_i8_tc_decode_wide_kernel<GT, 64, 3><<<gw, 128, 0, s>>>(w, xq, y, n_in, n_out, T);
-            else dense_i8_tc_decode_wide_kernel<GT, 64, 4><<<gw, 128, 0, s>>>(w, xq, y, n_in, n_out, T);
-        } else if (T <= 8) {
+        } else if (wide_min_t > 0 && wide_sm80_ok && T >= wide_min_t && n_out >= wide_min_n && GT != kTypeIQ3_S) {
+            if constexpr (GT != kTypeIQ3_S) {
+                const unsigned gw = (unsigned) ((n_out + 63) / 64);
+                if (T <= 16) dense_i8_tc_decode_wide_kernel<GT, 64, 2><<<gw, 128, 0, s>>>(w, xq, y, n_in, n_out, T);
+                else if (T <= 24) dense_i8_tc_decode_wide_kernel<GT, 64, 3><<<gw, 128, 0, s>>>(w, xq, y, n_in, n_out, T);
+                else dense_i8_tc_decode_wide_kernel<GT, 64, 4><<<gw, 128, 0, s>>>(w, xq, y, n_in, n_out, T);
+            }
+        } else
+#endif
+        if (T <= 8) {
             dense_i8_tc_decode_ksplit_kernel<GT, 1><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
         } else if (T <= 16) {
             dense_i8_tc_decode_ksplit_kernel<GT, 2><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
