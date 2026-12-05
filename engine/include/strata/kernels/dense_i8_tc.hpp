@@ -29,7 +29,9 @@ bool dense_i8_tc_decode_enabled();
 bool dense_i8_tc_prefill_enabled();
 
 /// Decode / verify multi-token INT8 TC GEMM: Y[T, n_out] = X_q8_1[T, n_in/32] * W[n_out, n_in]^T.
-/// `T` in [1..16], `n_in` multiple of 32 (Q8_0) or 256 (Q4_K/Q5_K/Q6_K/IQ4_XS).
+/// `T` in [1..32], `n_in` multiple of 32 (Q8_0) or 256 (Q4_K/Q5_K/Q6_K/IQ4_XS).
+/// STRATA_DENSE_I8_TC_SPLITK=1 opts eligible CUDA shapes into split-K and a fixed-order partial reduction;
+/// this changes floating-point reduction order and uses stream-ordered scratch allocation.
 /// Returns true if launched; false if caller should fall back to `native_mmvq`.
 bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int T, void* stream);

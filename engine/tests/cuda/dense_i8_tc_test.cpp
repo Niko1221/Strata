@@ -153,7 +153,7 @@ void test_decode_type(int ggml_type, const char* name, int n_in, int n_out, bool
     std::mt19937 rng(9000u + (unsigned) ggml_type);
     std::vector<uint8_t> h_w;
     fill_weights(ggml_type, n_in, n_out, h_w, rng);
-    std::vector<float> h_x((size_t) 16 * (size_t) n_in);
+    std::vector<float> h_x((size_t) 32 * (size_t) n_in);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     for (float& v : h_x) v = nd(rng);
 
@@ -161,13 +161,13 @@ void test_decode_type(int ggml_type, const char* name, int n_in, int n_out, bool
     float *d_x = nullptr, *d_ref = nullptr, *d_got = nullptr;
     ck(cudaMalloc(&d_w, h_w.size()), "malloc w");
     ck(cudaMalloc(&d_x, h_x.size() * sizeof(float)), "malloc x");
-    ck(cudaMalloc(&d_xq, 2u * strata::kernels::native_q8_1_bytes(n_in, 8)), "malloc xq");
-    ck(cudaMalloc(&d_ref, (size_t) 16 * (size_t) n_out * sizeof(float)), "malloc ref");
-    ck(cudaMalloc(&d_got, (size_t) 16 * (size_t) n_out * sizeof(float)), "malloc got");
+    ck(cudaMalloc(&d_xq, 4u * strata::kernels::native_q8_1_bytes(n_in, 8)), "malloc xq");
+    ck(cudaMalloc(&d_ref, (size_t) 32 * (size_t) n_out * sizeof(float)), "malloc ref");
+    ck(cudaMalloc(&d_got, (size_t) 32 * (size_t) n_out * sizeof(float)), "malloc got");
     ck(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice), "H2D w");
     ck(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D x");
 
-    for (int T : {1, 4, 8, 16}) {
+    for (int T : {1, 4, 8, 9, 16, 24, 32}) {
         for (int t0 = 0; t0 < T; t0 += 8) {
             const int nt = std::min(8, T - t0);
             strata::kernels::native_quantize_q8_1(
@@ -203,6 +203,50 @@ void test_decode_type(int ggml_type, const char* name, int n_in, int n_out, bool
         if (!std::isfinite(rel_rms) || rel_rms > tol) {
             std::fprintf(stderr, "FAIL decode %s %dx%d T=%d: rel_rms=%.6e (tol %.1e)\n", name, n_out, n_in, T, rel_rms, tol);
             std::exit(1);
+        }
+        const char* split_env = std::getenv("STRATA_DENSE_I8_TC_SPLITK");
+        if (split_env && std::atoi(split_env) != 0 && ggml_type == 8 && n_in == 4096 && n_out == 2048 &&
+            (T == 9 || T == 16 || T == 24 || T == 32)) {
+            std::vector<float> repeat(h_got.size());
+            if (!strata::kernels::dense_i8_tc_mmvq(ggml_type, d_w, d_xq, d_got, n_in, n_out, T, s)) std::exit(1);
+            ck(cudaStreamSynchronize(s), "split repeat sync");
+            ck(cudaMemcpy(repeat.data(), d_got, repeat.size() * sizeof(float), cudaMemcpyDeviceToHost), "split repeat");
+            if (std::memcmp(h_got.data(), repeat.data(), repeat.size() * sizeof(float)) != 0) {
+                std::fprintf(stderr, "FAIL split nondeterministic T=%d\n", T);
+                std::exit(1);
+            }
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "split graph begin");
+            if (!strata::kernels::dense_i8_tc_mmvq(ggml_type, d_w, d_xq, d_got, n_in, n_out, T, s)) std::exit(1);
+            ck(cudaStreamEndCapture(s, &graph), "split graph end");
+            ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "split graph instantiate");
+            for (int run = 0; run < 2; ++run) {
+                ck(cudaGraphLaunch(exec, s), "split graph launch");
+                ck(cudaStreamSynchronize(s), "split graph sync");
+                ck(cudaMemcpy(repeat.data(), d_got, repeat.size() * sizeof(float), cudaMemcpyDeviceToHost), "split graph result");
+                if (std::memcmp(h_got.data(), repeat.data(), repeat.size() * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "FAIL split graph T=%d run=%d\n", T, run);
+                    std::exit(1);
+                }
+            }
+            if (T == 32) {
+                cudaStream_t s1 = nullptr, s2 = nullptr;
+                float* d_other = nullptr;
+                ck(cudaStreamCreate(&s1), "split stream1"); ck(cudaStreamCreate(&s2), "split stream2");
+                ck(cudaMalloc(&d_other, repeat.size() * sizeof(float)), "split concurrent output");
+                if (!strata::kernels::dense_i8_tc_mmvq(ggml_type, d_w, d_xq, d_got, n_in, n_out, T, s1) ||
+                    !strata::kernels::dense_i8_tc_mmvq(ggml_type, d_w, d_xq, d_other, n_in, n_out, T, s2)) std::exit(1);
+                ck(cudaStreamSynchronize(s1), "split stream1 sync"); ck(cudaStreamSynchronize(s2), "split stream2 sync");
+                ck(cudaMemcpy(repeat.data(), d_got, repeat.size() * sizeof(float), cudaMemcpyDeviceToHost), "split stream1 result");
+                if (std::memcmp(h_got.data(), repeat.data(), repeat.size() * sizeof(float)) != 0) std::exit(1);
+                ck(cudaMemcpy(repeat.data(), d_other, repeat.size() * sizeof(float), cudaMemcpyDeviceToHost), "split stream2 result");
+                if (std::memcmp(h_got.data(), repeat.data(), repeat.size() * sizeof(float)) != 0) std::exit(1);
+                ck(cudaFree(d_other), "split concurrent free");
+                ck(cudaStreamDestroy(s1), "split stream1 destroy"); ck(cudaStreamDestroy(s2), "split stream2 destroy");
+            }
+            ck(cudaGraphExecDestroy(exec), "split graph exec destroy");
+            ck(cudaGraphDestroy(graph), "split graph destroy");
         }
 
         if (bench && (T == 4 || T == 8 || T == 16)) {
@@ -338,6 +382,14 @@ int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
     cudaStream_t s = nullptr;
     ck(cudaStreamCreate(&s), "stream");
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11020
+    if (const char* v = std::getenv("STRATA_DENSE_I8_TC_SPLITK"); v && std::atoi(v) != 0) {
+        int dev = 0, pools = 0;
+        ck(cudaGetDevice(&dev), "split device");
+        ck(cudaDeviceGetAttribute(&pools, cudaDevAttrMemoryPoolsSupported, dev), "split pool support");
+        if (!pools) std::printf("split-K unavailable: testing unsplit fallback instead\n");
+    }
+#endif
 
     const std::pair<int, const char*> types[] = {
         {8, "Q8_0"}, {10, "Q2_K"}, {11, "Q3_K"}, {12, "Q4_K"}, {13, "Q5_K"},
@@ -346,6 +398,7 @@ int main(int argc, char** argv) {
     for (auto [ty, nm] : types) {
         test_decode_type(ty, nm, 2560, 8192, bench, s);
     }
+    test_decode_type(8, "Q8_0 split", 4096, 2048, false, s);
     for (auto [ty, nm] : types) {
         test_prefill_type(ty, nm, 2560, 8192, bench ? 2048 : 131, bench, s);
     }
