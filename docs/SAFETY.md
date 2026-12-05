@@ -106,8 +106,11 @@ The server also has browser protections (a host check, an origin check, no CORS 
 
 1. The release publishes `strata-feed.json` and `strata-feed.json.sig`, signed with an Ed25519 key. The matching public key is
    inside every installed Strata (`strata_control/update_keys.json`). The private key is kept offline by the owner.
-2. Before it uses the feed, your PC checks the signature, that the feed has not expired and that it is not older than the
-   last feed it accepted (so an old feed cannot be replayed).
+2. Before it uses the feed, your PC checks the signature and that it is not older than the last feed it accepted (so an
+   old feed cannot be replayed). A feed with an end date (`expires_at`) is refused after it; the release feeds have no end
+   date today. So a download source that keeps serving the newest feed your PC already has can keep a newer release from
+   you, and on a new install any older signed feed (with its older engines) is taken. It cannot install a file that a
+   signed feed does not name.
 3. Each engine package is checked against its SHA-256 and its signed manifest, then every file in it against its own hash,
    then it is checked to fit your PC.
 4. The new engine is test-started before Strata switches to it. If anything fails, you keep the engine you had.
