@@ -672,3 +672,40 @@ test('the app\'s table offers 512K and 1M context and Loop (2 steps) for the .st
     assert.equal(qwen4LoopReady(b, 'cuda'), true, `${b} (server)`);
   }
 });
+
+
+test('a Metal tier\'s --native is the converted GGUF, not the folder holding the source .strata', async () => {
+  // 0.2.27: Qwen4-35B-A3B on Metal keeps its source .strata in <data>/models/qwen4-35b-a3b and points
+  // the run config's --native one level deeper at the converted dense GGUF in metal/<tier>/. When the MTP
+  // layer was fetched on load, the host read dirname(--native) as the model's folder, so setup ran in
+  // "own files" mode, failed to find the .strata there and nested metal/<tier> again on every retry.
+  const { nativeSourceFolder } = await bundle('./server/native-control.mjs');
+  const data = '/Users/malion/Models/strata-models';
+  const family = `${data}/models/qwen4-35b-a3b`;
+  // a Metal tier: the three builds, any case on the tier folder (setup.py uses build.lower())
+  for (const [tier, file] of [['compact', 'Compact'], ['balanced', 'Balanced'], ['ultra', 'Ultra']]) {
+    const native = `${family}/metal/${tier}/${file}.gguf`;
+    assert.equal(nativeSourceFolder(native), family, `${tier}: the source folder is two levels above --native`);
+  }
+  // a mixed-case Metal folder (macOS volumes are often case-insensitive) is still recognised
+  assert.equal(nativeSourceFolder(`${family}/metal/Compact/Compact.gguf`), family);
+  // a plain model: --native is the model file in <data>/models/<tag>, its parent is the folder
+  assert.equal(nativeSourceFolder(`${data}/models/qwen3_6/model.gguf`), `${data}/models/qwen3_6`);
+  assert.equal(nativeSourceFolder(`${data}/models/ling-3.2-air/Ling.gguf`), `${data}/models/ling-3.2-air`);
+  // a person's own GGUF folder (no metal/<tier> layout) stays the file's parent
+  assert.equal(nativeSourceFolder('/Users/me/my ggufs/model.gguf'), '/Users/me/my ggufs');
+  // missing / non-string --native is left alone
+  assert.equal(nativeSourceFolder(undefined), undefined);
+  assert.equal(nativeSourceFolder(''), undefined);
+});
+
+test('the MTP fetch and the Models list use the corrected source folder, not dirname(--native)', () => {
+  const control = src('server/native-control.mjs');
+  // the load's MTP install passes the folder through the helper, so a Metal tier is never handed metal/<tier>
+  assert.match(control, /gguf_dir:nativeSourceFolder\(native\)/);
+  assert.doesNotMatch(control, /gguf_dir:dirname\(native\)/);
+  // installedInfo derives both its data folder and its "own files" flag from the same helper: a Qwen4
+  // Metal model is <data>/models/<tag>, not a model the person adopted from their own folder
+  assert.match(control, /const srcFolder=nativeSourceFolder\(nativeFile\)/);
+  assert.match(control, /const ownGgufDir=srcFolder&&basename\(dirname\(srcFolder\)\)!=='models'/);
+});
