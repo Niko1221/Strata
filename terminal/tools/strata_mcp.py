@@ -2982,6 +2982,8 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
              "gguf_files": {"type": "object", "additionalProperties": {"type": "string", "maxLength": 520},
                             "description": "with gguf_dir (Qwen4 GGUF builds): files of the user's under names of their own, by role {shard1, shard2, mmproj, mtp: absolute path}, "
                                            "as strata_scan found them by content; used where they are"},
+             "progress_only": {"type": "boolean",
+                               "description": "only report the install job's progress: with no install job the answer says so (no plan is made); for a program that polls, never for a first call"},
              "prepared_beside": {"type": "boolean",
                                  "description": "with gguf_dir: write the prepared files (the model view for the engine, the expert table, the draft layer's runtime) next to the user's "
                                                 "files; default false: they go to one folder of Strata's own and the user's folder is not written to"},
@@ -3234,7 +3236,7 @@ class Tools:
     def strata_install(self, family=None, model=None, context=None, vision=None, kv=None, gpu=None, gpus=None,
                        backend=None, low_ram=None, port=None, data_dir=None, confirm=False, cancel=False,
                        gguf_dir=None, drafter=None, mtp=None, custom_label=None, tier=None, ple=None, effort=None, loop=None,
-                       gguf_files=None, prepared_beside=None) -> dict:
+                       gguf_files=None, prepared_beside=None, progress_only=False) -> dict:
         s = self.s
         asked = time.monotonic()                         # when this call came in (before it waits for the lock)
         asked_seq = next(_INSTALL_SEQ)
@@ -3274,6 +3276,9 @@ class Tools:
             if confirm and (asked < getattr(s, "install_cancelled_at", 0)
                             or asked_seq < getattr(s, "install_cancelled_seq", 0)):
                 raise ToolError("the install was cancelled before it started")
+            if progress_only and not job and not confirm:      # the app's progress poll with no install job at all: there is NO plan to show (the call used to fall through to the default model's plan and the app waited for ever)
+                return {"summary": "no install is running", "running": False, "not_running": True,
+                        "next": "call strata_install with the family and model to get a plan, then again with confirm=true"}
             given = [x for x in (family, model, context, vision, kv, gpu, gpus, backend, low_ram, port, data_dir)
                      if x is not None]
             if job and not given and not confirm:

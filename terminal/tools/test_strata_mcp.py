@@ -303,6 +303,26 @@ class Validation(FakeRoot):
         self.assertTrue(err, f"{tool} {args} was accepted: {res}")
         self.assertIn(text, res["error"])
 
+    def test_the_progress_poll_with_no_install_job_never_returns_a_plan(self):
+        """QA RC6: the app's install job sat 'running' for 10+ minutes on "Plan: install Qwen3.8-Flash-Next IQ3_S (84 GB download). Nothing was done yet": its progress poll (no arguments) found no install job and the call fell
+        through to the default model's plan, which has no `install` key.  progress_only never makes a plan."""
+        self.assertIsNone(self.strata.install_job())
+        res, err = self.call("strata_install", {"progress_only": True})
+        self.assertFalse(err, res)
+        self.assertEqual(res["summary"], "no install is running")
+        self.assertIs(res["not_running"], True)
+        self.assertNotIn("plan", res)
+        self.assertNotIn("install", res)
+        # the agent's first call (no arguments, no job) keeps its documented answer: the plan of the recommended model
+        res, err = self.call("strata_install", {})
+        self.assertFalse(err, res)
+        self.assertIn("plan", res)
+        # an install job that finished is still reported (not hidden by progress_only)
+        self.strata.save_state("install", {"job": "1", "pid": 0, "ident": None, "log": str(self.root / "setup.log"), "model": "Q2_0", "family": "qwen", "files": [], "started": "x"})
+        res, err = self.call("strata_install", {"progress_only": True})
+        self.assertFalse(err, res)
+        self.assertIn("install", res)
+
     def test_install_arguments(self):
         self.assertRejected("strata_install", {"model": "Q9_X"}, "model must be one of")
         self.assertRejected("strata_install", {"family": "llama"}, "family must be one of")

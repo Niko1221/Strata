@@ -355,6 +355,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   }
   throw new Error(`Strata Control has no ${name}.`);
  }
+ const INSTALL_POLL_MS=Number(process.env.STRATA_INSTALL_POLL_MS)>0?Number(process.env.STRATA_INSTALL_POLL_MS):1500;
  async function tool(name,args={}){if(packaged&&name==='strata_status')return controlTool(name,args);return mcpCall(name,args);}
  async function mcpCall(name,args={}){await connect();if(!definitions.some(d=>d.name===name))throw new Error(`This Strata installation does not support ${name}. Update the installation first.`);const result=await send('tools/call',{name,arguments:args},120000);let value=result.structuredContent;if(!value){const text=result.content?.find(c=>c.type==='text')?.text;try{value=JSON.parse(text);}catch{value={summary:text};}}if(result.isError)throw new Error(value?.error??value?.summary??'Native operation failed.');return value;}
  async function refresh(force=false){
@@ -451,10 +452,14 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   publish(result);
   if(engineStep&&!engineTask)engineTask=engineStep.run();
   try{
+   let noInstall=0;
    for(;;){
     if(job.state!=='running')return;
-    await new Promise(resolve=>setTimeout(resolve,1500));
+    await new Promise(resolve=>setTimeout(resolve,INSTALL_POLL_MS));
     result=await tool('strata_install');
+    /* The Control has no install job (its state was not there, the job never began): the poll used to fall through to a default PLAN (no `install` key) and this loop waited for ever (QA: "Plan: install Qwen3.8-Flash-Next IQ3_S ... Nothing was done yet" for 10+ minutes). Three such answers in a row end the job with a plain error the person can retry. */
+    if(!result?.install){if(++noInstall>=3)throw new Error('The preparation did not start. Press Download & load again.');continue;}
+    noInstall=0;
     publish(result);
     if(result.install&&!result.install.running){
      if(result.install.exit_code!==0)throw new Error(result.install.error??result.summary);
