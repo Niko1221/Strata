@@ -31,8 +31,10 @@ SETUP_ALSO = frozenset({"arch", "open_browser", "cuda", "images", "state_epoch"}
 def sidecars(config_path: Path) -> list[Path]:
     """The files that belong to one run config and go with it: its log, start scripts, the earlier-copy `.bak` and the Chat settings."""
     stem = config_path.stem
+    tag = stem[len("strata-"):] if stem.startswith("strata-") else stem
     return [config_path.with_name(stem + ".log"), config_path.with_name(stem + ".json.bak"), config_path.with_name(stem + ".bat"), config_path.with_name(stem + ".sh"),
-            config_path.with_name(stem + ".cmd"), config_path.with_name(stem + ".shared-settings.json")]
+            config_path.with_name(stem + ".cmd"), config_path.with_name(stem + ".shared-settings.json"),
+            config_path.with_name("run-" + tag.lower() + ".bat"), config_path.with_name("run-" + tag.lower() + ".sh")]       # the start scripts setup.write_run_script makes: run-<model>.bat / .sh
 
 
 def read_config(path: Path) -> dict:

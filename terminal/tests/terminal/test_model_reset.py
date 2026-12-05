@@ -86,6 +86,30 @@ class Plan(unittest.TestCase):
             self.assertTrue(path.is_file(), "a plan removes nothing")
 
 
+class StartScripts(unittest.TestCase):
+
+    def test_the_start_scripts_setup_wrote_go_with_the_config(self):
+        """setup.write_run_script writes run-<model>.bat / .sh next to the config; a reset left them behind, pointing at the removed config (APP-QA's RC rehearsal)."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            tag = "Qwen4-35B-A3B-Compact"
+            path, _cfg = make_install(root, tag)
+            scripts = [root / f"run-{tag.lower()}.bat", root / f"run-{tag.lower()}.sh"]
+            for s in scripts:
+                s.write_text("start", encoding="utf-8")
+            other = root / "run-another-model.bat"
+            other.write_text("start", encoding="utf-8")
+            plan = model_reset.plan(path, setup_module=FakeSetup())
+            for s in scripts:
+                self.assertIn(str(s), plan["remove"])
+            self.assertNotIn(str(other), plan["remove"], "another model's start script stays")
+            result = model_reset.apply(path, setup_module=FakeSetup())
+            self.assertEqual(result["failed"], [])
+            for s in scripts:
+                self.assertFalse(s.exists(), s.name)
+            self.assertTrue(other.exists())
+
+
 class Apply(unittest.TestCase):
 
     def test_a_reset_keeps_a_copy_removes_the_settings_and_leaves_every_model_file(self):
