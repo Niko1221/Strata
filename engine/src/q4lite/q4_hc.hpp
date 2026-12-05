@@ -69,4 +69,6 @@ void gemv_s8f_q8_pre_halo(const uint8_t* W, int rows, int K, const strata::ling3
 void gemv_s8f_q8_halo(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s);
 void gemv2_swiglu_s8_q8_halo(const uint8_t* Wg, const uint8_t* Wu, int rows, int K, const strata::ling32::gpu::Q8Blk* q8x, int N, float* out, int out_stride, cudaStream_t s);
 
+// STRATA_Q4_HC_UPMIX=1: the up projection (packed int8 copy q / scales ep, [hc*D][K]) of a prompt batch on WMMA with hc_mix as the epilogue (x [N][D]); false when not covered (gfx11, hc 4, K 256)
+bool hc_upmix_prefill(const int8_t* q, const float* ep, int hc, int D, int K, const float* trot, const float* hn, int N, float* x, cudaStream_t s);
 }  // namespace strata::q4lite::gpu
