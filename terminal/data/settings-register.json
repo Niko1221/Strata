@@ -55672,6 +55672,49 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PROFILE_KNAPSACK",
+   "backends": [
+    "cuda-hip",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_cache.cpp",
+     "line": 265,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/expert_cache.cpp",
+     "line": 264,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/EXPERT_RESIDENCY.md:18",
+    "docs/EXPERT_RESIDENCY.md:84"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": "v0.2.28",
+   "last_commit": "",
+   "last_date": "",
+   "status": "default",
+   "owner": "core",
+   "note": "On by default for heterogeneous mixed-quantization MoE models: rank_learned_profile scores experts by heat / layer_bytes[layer] (hits per byte) so --expert-profile-save packs maximum decode hits per MiB of VRAM; uniform-layer models are unaffected; STRATA_PROFILE_KNAPSACK=0 restores size-blind raw heat ordering.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PROFILE_PRIOR_ENTRIES",
    "backends": [
     "sycl"
@@ -72870,5 +72913,6 @@
     "terminal/setup.py": "ap.add_argument(\"--ple\""
    }
   }
- ]
+ ],
+ "count": 1827
 }
