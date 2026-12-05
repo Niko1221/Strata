@@ -1259,13 +1259,15 @@ static bool s26_tsum_on() {
 
 // S26 STRATA_LFUSE (PAIR): blocks n_out.. compute the same rows of w2 into y2 (two matrices of one shape on one
 // input in one launch; each output's code is the single matrix's)
-template<typename F, int NCOLS, int NW, int ROWS, bool TS = false, bool PAIR = false>
+// CG (cuda wide64, a build wider than 16 rows): blockIdx.y is a group of NCOLS columns - the launch for that group's
+// columns, its activations and outputs NCOLS columns further on (CG = false: the code of before, the offsets 0)
+template<typename F, int NCOLS, int NW, int ROWS, bool TS = false, bool PAIR = false, bool CG = false>
 __launch_bounds__(NW * WARP, (ROWS <= 2 ? 4 : 1))
 __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w, const Q81Block* x_, float* y_,
                                          int n_in, int n_out,
                                          const typename F::Block* __restrict__ w2 = nullptr, float* __restrict__ y2 = nullptr) {
-    const Q81Block* STRATA_PDL_RESTRICT x = x_;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
-    float* STRATA_PDL_RESTRICT y = y_;
+    const Q81Block* STRATA_PDL_RESTRICT x = x_ + (CG ? std::size_t(blockIdx.y) * NCOLS * std::size_t(n_in / Q8K) : std::size_t(0));
+    float* STRATA_PDL_RESTRICT y = y_ + (CG ? std::size_t(blockIdx.y) * NCOLS * std::size_t(n_out) : std::size_t(0));
     constexpr int BPI = F::BPI * NW / WARPS;           // blocks per iteration scale with the warp count
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     int bxi = int(blockIdx.x);
@@ -1759,10 +1761,57 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, false, false>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
 }
 
+#if STRATA_VERIFY_MAX_T > 16 && !defined(__HIPCC__)
+// cuda (wide64): `groups` launches of launch_multi_n<F, 8> as ONE launch (blockIdx.y the group of 8 columns), the same
+// kernel choice: every column of a multi-column pass is the single-column result, so any grouping is bitwise.  Only
+// where launch_multi_n<F, 8> launches native_mmvq_multi_kernel (STRATA_B6_MMVQ_ROWS off; q8_v70 takes <= 4 columns).
+template<typename F>
+void launch_multi_cg8(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int groups, cudaStream_t s) {
+    const auto* w = static_cast<const typename F::Block*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const typename F::Block* const no_w2 = nullptr;
+    float* const no_y2 = nullptr;
+    const unsigned gy = unsigned(groups);
+    if (!g_multi_exact) {
+        constexpr int NW = 2;   // launch_multi_n: NCOLS <= 4 ? 4 : 2
+        const unsigned blocks = unsigned((std::size_t(n_out) + 1) / 2);
+        launch_pdl(native_mmvq_multi_kernel<F, 8, NW, 2, false, false, true>, dim3(blocks, gy), dim3(WARP, NW), 0, s, w, x, y,
+                   n_in, n_out, no_w2, no_y2);
+        return;
+    }
+    const dim3 threads(WARP, WARPS);
+    static const bool rows1 = [] {   // launch_multi_n's STRATA_NO_MMVQ_ROWS2
+        const char* v = std::getenv("STRATA_NO_MMVQ_ROWS2");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    if ((rows1 || q8_0_rows1<F>(n_in, n_out)) && n_in / F::DIV >= F::BPI) {
+        if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, 8, WARPS, 1, true, false, true>, dim3(unsigned(n_out), gy), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+        else launch_pdl(native_mmvq_multi_kernel<F, 8, WARPS, 1, false, false, true>, dim3(unsigned(n_out), gy), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+        return;
+    }
+    const unsigned blocks = unsigned((std::size_t(n_out) + 1) / 2);
+    if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, 8, WARPS, 2, true, false, true>, dim3(blocks, gy), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+    else launch_pdl(native_mmvq_multi_kernel<F, 8, WARPS, 2, false, false, true>, dim3(blocks, gy), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+}
+#endif
+
 template<typename F>
 void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
                   void* stream) {
     const auto s = static_cast<cudaStream_t>(stream);
+#if STRATA_VERIFY_MAX_T > 16 && !defined(__HIPCC__)
+    // 17..64 columns (small_mmvq_wide): the whole groups of 8 in one launch, then the rest as the chunks below (2..9 columns)
+    if (ncols > 16 && b6_rows_mode() <= 0) {
+        const int full = ncols % 8 == 1 ? ncols - 9 : ncols - ncols % 8;
+        launch_multi_cg8<F>(weights, x_q8_1, y, n_in, n_out, full / 8, s);
+        if (ncols > full) {
+            const std::size_t x_col_bytes = std::size_t(n_in / 32) * sizeof(Q81Block);
+            launch_multi<F>(weights, static_cast<const uint8_t*>(x_q8_1) + std::size_t(full) * x_col_bytes,
+                            y + std::size_t(full) * std::size_t(n_out), n_in, n_out, ncols - full, stream);
+        }
+        return;
+    }
+#endif
     // Avoid instantiating NCOLS=9..16 (which spill registers in b6_mmvq_rows_kernel / native_mmvq_multi_kernel).
     // Supported dense formats (Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS) already run single-pass ncols=9..16 in dense_i8_tc_mmvq;
     // any remaining fallback splits ncols > 8 into <= 8-column chunks (2..8 here, or single-column if rem == 1).
@@ -2637,6 +2686,23 @@ void wave_launch(const void* weights, const void* x_q8_1, float* y, int n_in, in
     if (!g_wave_off) { wave_launch<__VA_ARGS__>(weights, x_q8_1, y, n_in, n_out, ncols, stream); launch_check(); return; }
 #else
 #define STRATA_WAVE_MMVQ(...)
+#endif
+
+#if STRATA_VERIFY_MAX_T > 16 && !defined(__HIPCC__)
+// cuda (wide64): small_mmvq's CUDA path for 17..64 columns (a 16-column piece takes launch_multi; so does this, with the
+// whole groups of 8 in one launch).  false: not taken (STRATA_B6_MMVQ_ROWS), the caller keeps its pieces of 16.
+template<typename Weight, int Qi>
+bool small_mmvq_wide(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    if (ncols <= 16 || ncols > STRATA_VERIFY_MAX_T || b6_rows_mode() > 0) return false;
+    if (n_in <= 0 || n_in % 32 != 0 || n_out <= 0) return false;
+    validate_pointer(weights);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    launch_multi<SmallTraits<Weight, Qi>>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+    launch_check();
+    return true;
+}
 #endif
 
 template<typename Weight, int Qi>
@@ -3860,6 +3926,22 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     // arithmetic.  Column j starts at activation block j * (n_in / Q8K) and writes y + j * n_out.  (Never reached by a
     // window of up to 16 rows in a wide build, nor of up to 8 in a narrow one: a guard for a caller that asks for more.)
     if (ncols > MAX_NCOLS) {
+#if STRATA_VERIFY_MAX_T > 16 && !defined(__HIPCC__)
+        // cuda (wide64): Q8_0 / Q4_0 / Q5_0 (small_mmvq: a piece of 16 is two launches of 8 columns) in one launch for the
+        // whole groups of 8 (small_mmvq_wide); STRATA_MMVQ_CG=0 keeps the pieces.  Not a STRATA_Q8_PACKED tensor.
+        static const bool cg_on = [] { const char* v = std::getenv("STRATA_MMVQ_CG"); return v == nullptr || v[0] != '0'; }();
+        if (cg_on) {
+            bool done = false;
+            if (ggml_type == 8 && q8_packed_registry().count(weights) == 0)
+                done = small_mmvq_wide<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+            else if (ggml_type == 2) done = small_mmvq_wide<Q40Block, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+            else if (ggml_type == 6) done = small_mmvq_wide<Q50Block, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+            if (done) {
+                strata::dispatch::kernel(strata::dispatch::kDense, 31, ggml_type, n_in, n_out, ncols);
+                return;
+            }
+        }
+#endif
         const std::size_t col_blocks = std::size_t(n_in / Q8K);
         for (int j = 0; j < ncols; j += MAX_NCOLS) {
             const int nj = (ncols - j < MAX_NCOLS) ? (ncols - j) : MAX_NCOLS;
