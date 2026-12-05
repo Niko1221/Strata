@@ -32,7 +32,12 @@ class Tables(unittest.TestCase):
         self.assertEqual(F.PARALLEL_CHOICES, (1, 2, 4, 8, 16, 32, 64))
         self.assertEqual(F.PARALLEL_MAX, 64)
         self.assertEqual(F.PARALLEL_DEFAULT_CAP, 16)
-        self.assertIs(F.STRATA_BUILD_FLAG_READY["parallel"], True)                 # the engine takes it (f-0227-q4-batch is merged)
+        self.assertIs(F.STRATA_BUILD_FLAG_READY["parallel"], False)                # OFF for the released engines (strata-q4-lite 0.1.74 exits 2 on --parallel): the Control switches it on by the installed engine's version
+        self.assertEqual(F.ENGINE_FEATURE_MIN["parallel"], "0.1.75")
+        with mock.patch.object(F, "installed_engine_version", lambda components=None: "0.1.74"):
+            self.assertFalse(F.strata_parallel_ready())
+        with mock.patch.object(F, "installed_engine_version", lambda components=None: "0.1.75"):
+            self.assertTrue(F.strata_parallel_ready())
         self.assertIn("--parallel", F.STRATA_SERVE_FLAGS)
         self.assertNotIn("--batch", F.STRATA_SERVE_IGNORED)                         # an alias of --parallel now, no longer ignored
 
@@ -66,6 +71,7 @@ class Tables(unittest.TestCase):
         self.assertGreater(F.parallel_free_gib(96), F.parallel_free_gib(48))
         self.assertEqual(F.parallel_free_gib(0), 0.0)
 
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"parallel": True})                 # an engine that takes the flag (the released ones do not)
     def test_parallel_for_is_the_rule_where_the_engine_runs_slots(self):
         self.assertEqual(F.parallel_for("Compact", 24, 32768, False), 16)
         self.assertEqual(F.parallel_for("Compact", 24, 32768, True), 1)             # Loop on: one request at a time
@@ -221,6 +227,7 @@ class MockEngine(unittest.TestCase):
 
 
 class CatalogRow(unittest.TestCase):
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"parallel": True})                 # an engine that takes the flag (the released ones do not)
     def test_the_row_fields(self):
         sys.path.insert(0, str(TERMINAL / "tools"))
         import strata_mcp as M
