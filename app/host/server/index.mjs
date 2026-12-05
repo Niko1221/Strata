@@ -2168,14 +2168,22 @@ async function api(req, res, path, method, url) {
         await engine.patch({ expert: [{ id: 'runtime.backend', value: 'PrismML' }] });
         loadConfig.expert=engine.params();
       }
+      /* A file one of Strata's own engines runs (Inkling-2-Mini) goes to that engine, from the very file the person
+         picked, whatever llama-server adapter is saved for other GGUF files. The saved adapter is a choice about the
+         Qwen/llama path, not about which engine runs an Inkling-2-Mini; letting it decide sent the file to PrismML,
+         where the machine's own runtime integrity check refused it. This route used to refuse such a file outright
+         ("choose a verified llama-server adapter"), so a model whose weights are outside Strata's own folder could not
+         be started at all. */
+      if(control)try{
+        const ownPath=models.pathFor(candidate),ownPreview=await native.localPreview(ownPath);
+        if(shapeEngineFamily(ownPreview)){
+          const job=native.operation('install',{...localShapeInstall(ownPreview,{path:ownPath,displayName:candidate.name}),loadAfter:true});
+          return json(res,200,{...runtimeModels.libraryState(models.library()),nativeJob:job});
+        }
+      }catch(err){const refusal=loadRefusal(err);return error(res,refusal.status,refusal.message);}
       if (!isLocalBackend(localBackendChoice(loadConfig.expert))) {
         if(control)try{
           const path=models.pathFor(candidate),preview=await native.localPreview(path);
-          /* A file one of Strata's own engines runs (Inkling-2-Mini) is installed and started by that engine, from the very file the person picked. This route used to refuse it, so an Inkling-2-Mini whose weights are outside Strata's own folder could not be started. */
-          if(shapeEngineFamily(preview)){
-            const job=native.operation('install',{...localShapeInstall(preview,{path,displayName:candidate.name}),loadAfter:true});
-            return json(res,200,{...runtimeModels.libraryState(models.library()),nativeJob:job});
-          }
           if(preview.file_set_status==='plausible'&&preview.candidate_selection?.family==='qwen38_dense'){
             const job=native.operation('install',{family:'qwen38_dense',model:'local',gguf_dir:path,loadAfter:true});
             return json(res,200,{...runtimeModels.libraryState(models.library()),nativeJob:job});

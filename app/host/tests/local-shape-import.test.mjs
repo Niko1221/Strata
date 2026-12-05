@@ -74,10 +74,25 @@ test('nothing is handed to an installer for a file that is not one of Strata own
 
 test('the load route asks Control for the preview and routes a shape engine there instead of refusing it', () => {
   const src = readFileSync(fileURLToPath(new URL('../server/index.mjs', import.meta.url)), 'utf8');
-  assert.match(src, /localShapeInstall\(preview/, 'the Inkling family of a local preview starts an install');
-  assert.match(src, /shapeEngineFamily\(preview/, 'the route reads the family from the shared decision');
+  assert.match(src, /localShapeInstall\(ownPreview/, 'the Inkling family of a local preview starts an install');
+  assert.match(src, /shapeEngineFamily\(ownPreview\)/, 'the route reads the family from the shared decision');
   assert.match(src, /native\.operation\('install',\{\.\.\.localShapeInstall/, 'the install is started through native Control with loadAfter');
   assert.match(src, /loadAfter:true/, 'the model is loaded once the install finished');
+});
+
+test('a saved llama-server adapter does not decide which engine runs an Inkling-2-Mini', () => {
+  // The adapter is a choice about the Qwen/llama path. On a PC with PrismML saved, the shape-engine branch sat
+  // inside `if (!isLocalBackend(...))` and never ran: the local Inkling went to PrismML, where that PC's own
+  // runtime integrity check refused it ("Local runtime payload changed: llama-common.dll").
+  const src = readFileSync(fileURLToPath(new URL('../server/index.mjs', import.meta.url)), 'utf8');
+  const shapeAt = src.indexOf('if(shapeEngineFamily(ownPreview)){');
+  const adapterAt = src.indexOf('if (!isLocalBackend(localBackendChoice(loadConfig.expert)))');
+  assert.ok(shapeAt > 0, 'the shape-engine branch exists');
+  assert.ok(adapterAt > 0, 'the adapter branch exists');
+  assert.ok(shapeAt < adapterAt, 'the shape-engine branch is reached first, adapter or no adapter');
+  // The same install must not be inside the adapter guard any more.
+  const guarded = src.slice(adapterAt, adapterAt + 2000);
+  assert.doesNotMatch(guarded, /localShapeInstall/, 'no second copy of the install inside the adapter branch');
 });
 
 test('an Inkling GGUF is no longer pushed onto the llama-server adapters', () => {

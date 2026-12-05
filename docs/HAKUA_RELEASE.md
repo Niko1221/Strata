@@ -1,3 +1,61 @@
+## 0.11.5 Windows release
+
+Hakua 0.11.5 is a bug-fix release on top of 0.11.4. Two defects in the desktop app's host, both
+about starting a model whose files are not inside Strata's own model directory. No engine
+rebuild: the engines, Control (0.8.0) and the engine source version (upstream's `0.1.75.0`)
+are exactly what 0.11.4 shipped.
+
+**Fixed: an Inkling-2-Mini outside the model directory could not be started.** The local-variant
+load route (`POST /api/models/<id>/load`) knew only the Qwen engine and the explicitly chosen
+llama-server adapters, so a `.strata` file was refused with "Strata runs models on its own
+engine. Choose a verified llama-server adapter explicitly for this imported model", and a `.gguf`
+file was switched to the PrismML llama-server instead of `strata-inkling`. The identical file
+started from the folder Strata manages, so the folder alone decided whether the model ran at all.
+`app/host/server/local-shape.mjs` now asks Strata Control's own read-only preview
+(`models import --plan`), and when the files are plausible and their family is one of Strata's own
+engines, installs and starts them on that engine from the very file picked. Nothing is copied and
+the person's folder is never written to; a custom build keeps the name the person gave it. The
+family list is one constant (`SHAPE_ENGINE_FAMILIES`), currently Inkling-2-Mini only.
+
+**Fixed: a refused load answered 500, not 409.** A load this machine cannot take — the RAM
+protection refusing the model's staging allowance — threw out of `models.load()` with no guard, so
+the request handler's own catch-all answered `500 Internal Server Error`. 500 tells every client
+and the page's error handling that the server broke, where the server had read the machine
+correctly and said in plain words what to do. `app/host/server/load-refusal.mjs` now answers
+`409 Conflict` with the engine's own words, the same status as every other refusal of that route
+("Download this model before loading it.", "Strata runs models on its own engine…").
+
+**The memory allowance itself is unchanged.** The 2× mmap staging rule is a deliberate conservative
+choice, pinned by `app/host/tests/workflow-safety.test.mjs` (an 11.6 GB model refused at 13 GiB
+free, admitted without the mmap doubling). This release did not weaken it.
+
+**Verification.** `npm run typecheck` clean. `app/host/tests/local-shape-import.test.mjs` 7/7 and
+`app/host/tests/load-refusal.test.mjs` 3/3 — 10 tests, including the route-wiring assertions that
+fail without the fixes. The host bundle was rebuilt (`npm run build`, 796 sources and 95 assets
+bound in `dist/release-build.json`) and overwrite-installed: `dist/` wholesale plus the three
+changed server files, hash-verified against source, the app restarted and `/api/health` answering
+200. The desktop shell binary itself was **not** rebuilt (no Rust build was needed for these host
+fixes), so the shell still reports its own 0.11.0 build number; the host bundle it serves is this
+release.
+
+**Not verified.** The Playwright end-to-end run (`app/host/tests/browser/inkling-local-import.mjs`)
+reached the engine and proved the route: Control's preview accepted the file, the local variant was
+registered, and `strata-inkling` started with `--native` naming the picked file from outside the model
+directory. The engine then refused the load itself for want of GPU memory on this PC
+(`not enough free GPU memory to load the model … 8451 of 10240 MiB free`), which is the machine's
+limit, not the code's. General model quality, full-window inference and GPU concurrency remain
+unqualified; `releaseQualified=false`. Windows Authenticode signing is absent.
+
+**Incident during installation, and its lesson.** Overwriting the installed host with a host bundle
+rebuilt at 0.11.5 — while the Tauri shell binary stayed at its 0.11.0 build — tripped the app's own
+release guard: *"Strata could not start. The screen (0.11.5) and app service (0.11.0) are from
+different releases."* The host's screen bundle version comes from `app/host/package.json`, and the
+service version the shell passes comes from the shell binary; rebuilding only one of the two makes a
+mismatched pair. The installed `dist/` was restored from its pre-install backup (the 0.11.0-era
+bundle), the app came back healthy (`/api/health` 200, the real UI rendering, no page errors), and the
+three fixed server files stayed in place. **A host-bundle overwrite must be paired with the shell of
+the same version**, or the shell must be rebuilt too; this release did not rebuild the shell.
+
 ## 0.11.4 Windows release
 
 Hakua 0.11.4 takes in official Strata 0.2.28 (tag `v0.2.28` at `ea6895db0`, 221 commits past

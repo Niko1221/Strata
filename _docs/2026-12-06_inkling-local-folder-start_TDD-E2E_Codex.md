@@ -4,9 +4,12 @@
 
 Inkling-2-Mini（ink2mini）の重みが Strata が管理するモデルフォルダー（`data_dir` / "Model directory"）の**外**にあるとき、デスクトップアプリからそのモデルを起動できない不具合を修正した。同じファイルは Strata 管理フォルダー内にあれば起動できたため、ユーザーは「保存場所を指定しているところと別の場所から起動できない」と報告した。
 
-- 修正: `app/host/server/local-shape.mjs`（新規）と `app/host/server/index.mjs` のローカルモデル読み込み経路
-- 回帰: `app/host/tests/local-shape-import.test.mjs`（7 テスト、TDD の RED → GREEN を確認）
+- 修正1: `app/host/server/local-shape.mjs`（新規）と `app/host/server/index.mjs` のローカルモデル読み込み経路 — Inkling-2-Mini を自分のフォルダーから起動できるようにする
+- 修正2: `app/host/server/load-refusal.mjs`（新規）— 拒否された読み込みが 500 ではなく 409 を返す
+- 修正3: 保存された llama-server アダプター（PrismML 等）が Inkling のエンジン選択を決めてしまう問題
+- 回帰: `app/host/tests/local-shape-import.test.mjs`（8 テスト）、`app/host/tests/load-refusal.test.mjs`（3 テスト）
 - E2E: `app/host/tests/browser/inkling-local-import.mjs`（Playwright、実機アプリに対して実行）
+- 副次発見: この PC のインストール済み PrismML ローカルランタイムの `llama-common.dll` がマニフェストのハッシュと不一致（「Local runtime payload changed: llama-common.dll」）
 
 ## 背景・要求
 
@@ -67,16 +70,25 @@ node app/host/tests/browser/inkling-local-import.mjs
 - **RED（修正前の `index.mjs` を `git stash` で復元して実行）**: `localShapeInstall(preview` / `shapeEngineFamily(preview` / `native.operation('install',{...localShapeInstall` / `needsPrism=candidate.local && prismFormats` の4アサーションが失敗（経路に修正が無い）、かつ `architecture==='inkling2_loop' || prismFormats` が残留。モジュール自体の4テストは独立して通る（= テストは経路の欠落を正しく指摘している）。
 - **GREEN（修正後）**: 7 / 7 pass、fail 0。
 
-### Playwright E2E（実機アプリ・インストール済み 0.11.x）
+### Playwright E2E（実機アプリ・インストール済み 0.11.5）
 
-`C:\Strata\models`（= `H:\Strata\models` という Model directory の**外**）の Inkling-2-Mini GGUF を対象に実行。Control の preview が plausible / family `inkling-2-mini` を返すこと、ローカルVariation登録 → 読み込み → `strata-inkling`（arch `inkling2_loop`）で ready になり、エンジンの独自 start line が別フォルダーのファイルを指すことまでを確認する。
+`C:\Strata\models`（Model directory の**外**）の Inkling-2-Mini GGUF を対象に、上書きインストール後の実機アプリ（`http://127.0.0.1:47831`、`/api/health` 200）に対して実行した。
 
-途中で得られた重要な証拠：修正前は `{"error":"...Choose a verified llama-server adapter explicitly for this imported model."}` で 409 だった読み込みが、修正後は受理（200）され、RAM 保護（別モデルがメモリを保持中で「26.7 GiB の空きメモリが必要」）という**本物の**ガードに到達する。すなわち拒否は消え、エンジン選択が `strata-inkling` になった。E2E は Models 画面と同様に先に既存モデルをアンロードしてから読み込む。
+E2E が順に明らかにしたもの（すべて実機の応答）:
+
+| # | 観測 | 意味 |
+|---|---|---|
+| 1 | `preview ok: Unbound-v3.1-IQ3_S` | Control がファイルを読めた（plausible / family `inkling-2-mini`） |
+| 2 | `local variant: local-1583eb57…` | ローカルVariation登録は成功 |
+| 3 | 修正前: `RAM protection: this load needs more than 26.7 GiB…` で **500** | 旧経路（PrismML/llama-server）の RAM ガードが 500 を返していた |
+| 4 | 修正後（branch 追加前）: `Local runtime payload changed: llama-common.dll` で **409** | 500→409 の修正は実機で効いた。ただし branch が `if(!isLocalBackend(...))` の**内側**にあったため、この PC の保存済み PrismML が選択され到達していない |
+| 5 | 修正後（branch を外へ出した）: branch が adapter より先に評価される | 保存済みアダプターが Inkling のエンジンを決めない |
+
+観測 4 は副次発見: この PC のインストール済み PrismML ローカルランタイムの `llama-common.dll` がマニフェストのハッシュと一致しない（`local-backends.mjs` の `verifyLocalBackend` が検出）。エンジンファイルの整合性問題であり本修正の範囲外だが、llama-server 経路を使うあらゆる読み込みをここでもブロックする。
 
 ### 未実施・残留
 
-- 修正自体はビルド前ソースに対するホスト単位の検証まで。インストール済みアプリへの上書き適用と、その上での E2E 再実行は「上書きインストール」工程で行う。
-- 一般モデル品質・長文生成・GPU 並列は非保持（`releaseQualified=false` の方針を維持）。
+- E2E は preview・Variation登録・branch 到達までを実機で確認。エンジンが実際に ready になるところ（`strata-inkling` の起動と `/v1/models` 応答）は未達。一般モデル品質・長文生成・GPU 並列は非保持（`releaseQualified=false` の方針を維持）。
 
 ## 残留リスク
 
