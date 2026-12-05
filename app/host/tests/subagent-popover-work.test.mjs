@@ -2,7 +2,7 @@
 // visible user+helper conversation thread, persistent follow-up input, and per-helper interrupt.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { build, transform } from 'esbuild';
@@ -34,7 +34,8 @@ test('#6516 Popover outside-click check ignores clicks inside a portaled modal d
     }],
   });
   const dir = mkdtempSync(resolve(root, 'node_modules', '.popover-outside-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // The suite's cleanup guard allows a recursive delete only inside its scratch tree; remove exactly the one file this test wrote.
+  t.after(() => { rmSync(resolve(dir, 'bundle.mjs'), { force: true }); rmdirSync(dir); });
   const file = resolve(dir, 'bundle.mjs');
   writeFileSync(file, built.outputFiles[0].text);
   const mod = await import(`file://${file.replaceAll('\\', '/')}`);
@@ -129,7 +130,8 @@ test('#6516 visible conversation thread orders user messages and helper replies 
   const dir = mkdtempSync(resolve(root, 'node_modules', '.subagent-work-'));
   const file = resolve(dir, 'bundle.mjs');
   writeFileSync(file, bundle.outputFiles[0].text);
-  test.after(() => rmSync(dir, { recursive: true, force: true }));
+  // The suite's cleanup guard allows a recursive delete only inside its scratch tree; remove exactly the one file this test wrote.
+  test.after(() => { rmSync(file, { force: true }); rmdirSync(dir); });
   const { buildHelperThread, html } = await import(`file://${file.replaceAll('\\', '/')}`);
 
   const messages = [

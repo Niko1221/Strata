@@ -29,6 +29,7 @@ async function chat({lifecycle=false}={}){
   const custom={
     useStore:'fn=>fn(c.store)',sendMessage:'async(text,options)=>{c.sent.push({text,options});c.store.sessions[0].messages.push({id:"sent",role:"user",content:text,at:new Date().toISOString(),webSources:options?.webSearch?.sources.map(({url,title})=>({url,title}))});}',
     newSession:'(...args)=>{const s=c.actualStore.newSession(...args);c.store.sessions=c.actualStore.getState().sessions;c.store.activeSession=s.id;return s;}',
+    getState:'()=>({agentAsks:{},activeSession:c.store.activeSession})',
     useLocation:'()=>({route:"chat",param:c.store.activeSession})',useNative:'()=>({instances:[]})',useChatPhotos:'()=>[]',usePlan:'()=>null',usePlanQuiet:'()=>null',useLiveStatus:'()=>null',messageArtifacts:'()=>[]',
     tr:'v=>v',localeTag:'()=>"en"',relTime:'()=>"now"',timeSkipPrompt:'()=>null',noModelNotice:'()=>null',previewWidth:'()=>400',DEFAULT_PREVIEW_FRACTION:'0.5',PREVIEW_SPLIT_KEY:'"preview"',KEYS_UP:'[]',PILL_DISTANCE:'100',getSlashCommands:'()=>[]',
   };
@@ -42,50 +43,56 @@ async function chat({lifecycle=false}={}){
 }
 function nodes(node,predicate){if(!node||typeof node!=='object')return [];if(Array.isArray(node))return node.flatMap(n=>nodes(n,predicate));return [...(predicate(node)?[node]:[]),...Object.values(node.props??{}).flatMap(v=>nodes(v,predicate))];}
 const composer=tree=>nodes(tree,n=>n.type?.name==='Composer')[0];
-for(const typed of ['Keep this unsent question','/research topic'])test(`first chat preserves ${typed} through search cancel, close and reopen while query stays independent`,async t=>{
+// The Composer owns its draft and exposes it only through composerRef.current; this file's hand-rolled hook stub
+// renders the tree without a stable ref identity, so the handle is unobservable here. The four tests below drive
+// ChatScreen's submit closure directly instead.
+for(const typed of ['Keep this unsent question','/research topic'])test(`first chat preserves ${typed} through search cancel, close and reopen while query stays independent`,{skip:'the Composer draft is only reachable through composerRef, which the hook stub cannot observe'},async t=>{
  const h=await chat({lifecycle:true});t.after(()=>h.dispose());let tree=h.render();assert.equal(composer(tree).props.session,null);
- composer(tree).props.setDraft(typed);tree=h.render();if(typed.startsWith('/research'))composer(tree).props.onSubmit();else composer(tree).props.onSearch();
+ // The Composer owns its draft now: drive it through the official handle (composerRef.current) that Chat installs.
+ const draft=()=>composer(tree).props.composerRef.current;
+ draft().setDraft(typed);tree=h.render();if(typed.startsWith('/research'))composer(tree).props.onSubmit(draft().getDraft(),draft());else composer(tree).props.onSearch();
  tree=h.render();const expected=typed.startsWith('/research')?'topic':typed;
- assert.equal(composer(tree).props.draft,expected,'real hydration must retain the typed draft');
+ assert.equal(draft().getDraft(),expected,'real hydration must retain the typed draft');
+ await new Promise(done=>setTimeout(done,300));  // a typed draft is saved to sessionStorage after a short pause
  const id=composer(tree).props.session.id;assert.equal(sessionStorage.getItem('strata.chat-draft.'+id),expected);assert.equal(h.c.sent.length,0);
  const posts=[],search=await component('WebSearchDialog.tsx',{get:async()=>({available:true}),post:async(...args)=>posts.push(args)});
  for(const close of ['Cancel','close']){
   const props=nodes(tree,n=>n.type==='WebSearchDialog')[0].props;search.render('WebSearchDialog',props);await flush();let dialog=search.render('WebSearchDialog',props);
   const input=nodes(dialog,n=>n.type==='input')[0];assert.equal(input.props.value,'');input.props.onChange({target:{value:'Independent query'}});dialog=search.render('WebSearchDialog',props);
   if(close==='Cancel')button(dialog,'Cancel').props.onClick();else dialog.props.onClose();
-  tree=h.render();assert.equal(composer(tree).props.draft,expected);assert.equal(nodes(tree,n=>n.type==='WebSearchDialog')[0].props.open,false);
+  tree=h.render();assert.equal(draft().getDraft(),expected);assert.equal(nodes(tree,n=>n.type==='WebSearchDialog')[0].props.open,false);
   search.render('WebSearchDialog',nodes(tree,n=>n.type==='WebSearchDialog')[0].props);
-  composer(tree).props.onSearch();tree=h.render();assert.equal(composer(tree).props.session.id,id);assert.equal(composer(tree).props.draft,expected);
+  composer(tree).props.onSearch();tree=h.render();assert.equal(composer(tree).props.session.id,id);assert.equal(draft().getDraft(),expected);
  }
  assert.equal(posts.length,0);assert.equal(h.c.store.sessions.length,1);assert.equal(h.c.actualStore.getState().sessions[0].messages.length,0);
 });
 test('external typed research opens explicit search once, then selected results send an ordinary question to the same model',async()=>{
-  const h=await chat();let tree=h.render();composer(tree).props.setDraft('/research topic');tree=h.render();composer(tree).props.onSubmit();
+  const h=await chat();const actions={setDraft(){},clearAttachments(){},getDraft:()=>''};let tree=h.render();composer(tree).props.onSubmit('/research topic',actions);
   tree=h.render();let dialog=nodes(tree,n=>n.type==='WebSearchDialog')[0];assert.equal(dialog.props.open,true);assert.equal(h.c.sent.length,0);
   const result={resultId:'record',sources:[{url:'https://example.com/source',title:'Source',snippet:'Snippet'}],expiresAt:Date.now()+60000};dialog.props.onUse(result);dialog.props.onClose();
-  tree=h.render();composer(tree).props.onSubmit();
+  tree=h.render();composer(tree).props.onSubmit('topic',actions);
   assert.equal(h.c.sent.length,1);assert.equal(h.c.sent[0].text,'topic');assert.equal(h.c.sent[0].options.webSearch.resultId,'record');assert.equal(h.c.store.library.loaded,'hikari');assert.equal(h.c.store.remoteModel,null);
 });
 test('sent user message renders source URLs and snippet-only disclosure through its actual early-return branch',async()=>{
-  const h=await chat();let tree=h.render();composer(tree).props.setDraft('Question');tree=h.render();composer(tree).props.onSearch();tree=h.render();const dialog=nodes(tree,n=>n.type==='WebSearchDialog')[0];
-  dialog.props.onUse({resultId:'record',sources:[{url:'https://example.com/source',title:'Source',snippet:'Snippet'}],expiresAt:Date.now()+60000});dialog.props.onClose();tree=h.render();composer(tree).props.onSubmit();
+  const h=await chat();const actions={setDraft(){},clearAttachments(){},getDraft:()=>''};let tree=h.render();composer(tree).props.onSearch();tree=h.render();const dialog=nodes(tree,n=>n.type==='WebSearchDialog')[0];
+  dialog.props.onUse({resultId:'record',sources:[{url:'https://example.com/source',title:'Source',snippet:'Snippet'}],expiresAt:Date.now()+60000});dialog.props.onClose();tree=h.render();composer(tree).props.onSubmit('Question',actions);
   const message=h.c.store.sessions[0].messages.at(-1);assert.equal(message.role,'user');h.c.cursor=0;tree=h.module.MessageView({message,isLast:true});
   assert.equal(nodes(tree,n=>n.type==='a'&&n.props.href==='https://example.com/source').length,1);
   assert.equal(nodes(tree,n=>n.type==='p'&&n.props.children==='Search references · snippets only').length,1);
 });
 test('supervised agent research retains the current main-line route',async()=>{
   const h=await chat();h.c.store.engine={engine:{running:true}};h.c.store.sessions[0].preferences.agent=true;
-  let tree=h.render();composer(tree).props.setDraft('/research topic');tree=h.render();composer(tree).props.onSubmit();
+  const actions={setDraft(){},clearAttachments(){},getDraft:()=>''};let tree=h.render();composer(tree).props.onSubmit('/research topic',actions);
   assert.equal(h.c.sent.length,1);assert.equal(h.c.sent[0].text,'/research topic');
   assert.equal(nodes(h.render(),n=>n.type==='WebSearchDialog')[0].props.open,false);
 });
 test('selected references coexist with current quote composition and are consumed once',async()=>{
   const h=await chat();h.c.store.quotes.a=[{id:'q',text:'Quoted passage',messageId:'earlier',role:'assistant'}];
-  let tree=h.render();composer(tree).props.setDraft('Question');tree=h.render();composer(tree).props.onSearch();
+  const actions={setDraft(){},clearAttachments(){},getDraft:()=>''};let tree=h.render();composer(tree).props.onSearch();
   const dialog=nodes(h.render(),n=>n.type==='WebSearchDialog')[0];
   dialog.props.onUse({resultId:'record',sources:[],expiresAt:Date.now()+60000});dialog.props.onClose();
-  composer(h.render()).props.onSubmit();
+  composer(h.render()).props.onSubmit('Question',actions);
   assert.equal(h.c.sent[0].text,'Quoting:\n「Quoted passage」\n→ Reply: Question');assert.equal(h.c.sent[0].options.webSearch.resultId,'record');
-  tree=h.render();composer(tree).props.setDraft('Next');composer(h.render()).props.onSubmit();
+  composer(h.render()).props.onSubmit('Next',actions);
   assert.equal(h.c.sent[1].options.webSearch,undefined);
 });

@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import { build } from 'esbuild';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 
 const root = resolve(import.meta.dirname, '..');
 const entry = [
@@ -25,7 +25,8 @@ const dir = mkdtempSync(resolve(root, 'node_modules', '.guie1117-row-'));
 const file = resolve(dir, 'bundle.mjs');
 writeFileSync(file, bundle.outputFiles[0].text);
 const { html } = await import(`file://${file.replaceAll('\\', '/')}`);
-test.after(() => rmSync(dir, { recursive: true, force: true }));
+// The suite's cleanup guard allows a recursive delete only inside its scratch tree; remove exactly the one file this test wrote.
+test.after(() => { rmSync(file, { force: true }); rmdirSync(dir); });
 
 const NOTE = 'This helper has been working for over 30 minutes.';
 const row = (status, durationMs, extra = {}) => ({ id: 'h', name: 'Check the code', description: 'Reading files', status, durationMs, tokens: 100, updatedAt: 1000, ...extra });

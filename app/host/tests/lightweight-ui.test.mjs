@@ -280,7 +280,7 @@ test('streaming Markdown segments keep immutable prefixes and render identical H
       },
     }],
   });
-  const { writeFileSync, mkdtempSync, rmSync } = await import('node:fs');
+  const { writeFileSync, mkdtempSync, rmSync, rmdirSync } = await import('node:fs');
   const { resolve } = await import('node:path');
   const tmp = mkdtempSync(resolve(here('..'), 'node_modules', '.lw-md-'));
   const modPath = resolve(tmp, 'md.mjs');
@@ -301,7 +301,8 @@ test('streaming Markdown segments keep immutable prefixes and render identical H
     );
     assert.equal(renderMd('One\n\nTwo\n\n```js\nconst a = 1;\n```'), '<p>One</p><p>Two</p>' + renderMd('```js\nconst a = 1;\n```'));
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    // The suite's cleanup guard allows a recursive delete only inside its scratch tree; remove exactly the one file this test wrote.
+    rmSync(modPath, { force: true }); rmdirSync(tmp);
   }
 
   const boardMod = await bundle('../src/lib/board.ts');

@@ -19,12 +19,13 @@ const bundle = await build({
     b.onLoad({ filter: /.*/, namespace: 'test-stub' }, () => ({ contents: 'export const IconBtn = () => null; export const Btn = () => null; export const Icon = () => null;' }));
   } }],
 });
-const { writeFileSync, mkdtempSync, rmSync } = await import('node:fs');
+const { writeFileSync, mkdtempSync, rmSync, rmdirSync } = await import('node:fs');
 const dir = mkdtempSync(resolve(root, 'node_modules', '.gui1116-autolink-'));
 const file = resolve(dir, 'bundle.mjs');
 writeFileSync(file, bundle.outputFiles[0].text);
 const { splitLinks, html } = await import(`file://${file.replaceAll('\\', '/')}`);
-test.after(() => rmSync(dir, { recursive: true, force: true }));
+// The suite's cleanup guard allows a recursive delete only inside its scratch tree; remove exactly the one file this test wrote.
+test.after(() => { rmSync(file, { force: true }); rmdirSync(dir); });
 
 const links = text => splitLinks(text).filter(p => p.href).map(p => p.href);
 

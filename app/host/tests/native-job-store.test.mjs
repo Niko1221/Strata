@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { createJobStore } from '../server/native-job-store.mjs';
 import { createNativeControl } from '../server/native-control.mjs';
 
-const root = fs.mkdtempSync(join(import.meta.dirname, 'test-data-'));
-test.after(() => { assert.equal(join(root, '..'), import.meta.dirname); fs.rmSync(root, { recursive: true, force: true }); });
+// Under the suite's scratch tree when the runner provides one (its cleanup guard allows a recursive delete only there).
+const root = fs.mkdtempSync(join(process.env.STRATA_TEST_SCRATCH ?? tmpdir(), 'native-job-store-'));
+test.after(() => { fs.rmSync(root, { recursive: true, force: true }); });
 const fault = () => Object.assign(new Error('simulated Windows open failure'), {code:'UNKNOWN',errno:-4094,syscall:'open'});
 function fixture(ioPatch = {}) {
   const directory = fs.mkdtempSync(join(root, 'case-'));
