@@ -1619,6 +1619,13 @@ def _ops(a: argparse.Namespace) -> int:
     return 0 if ok else operation["result"].get("exit_code", 5)
 
 
+def _print_timeskip_attempts(attempts: list[dict]) -> None:
+    for attempt in attempts:
+        print(f"  attempt {attempt['index']}: {attempt.get('decision')} - {attempt.get('reason', '')}")
+        if attempt.get("note"):
+            print(f"    revision note: {attempt['note']}")
+
+
 def _timeskip(a: argparse.Namespace) -> int:
     """Real Time-skip: retain, revise, check, decide.
 
@@ -1666,8 +1673,7 @@ def _timeskip(a: argparse.Namespace) -> int:
         for cp in data.get("checkpoints", []):
             outcomes = ", ".join(f"{c['id']}={c['outcome']}" for c in cp.get("checks", [])) or "no checks"
             print(f"  {cp['id']:<16} {cp['digest'][:12]}  {outcomes}")
-        for att in data.get("attempts", []):
-            print(f"  attempt {att['index']}: {att.get('decision')} - {att.get('reason','')}")
+        _print_timeskip_attempts(data.get("attempts", []))
         dec = data.get("decision") or {}
         if dec:
             print(f"decision  {dec.get('outcome')} ({dec.get('reason')})")
@@ -1743,8 +1749,7 @@ def _timeskip(a: argparse.Namespace) -> int:
             return _error(result.get("error") or result["state"], 6, True)
         return _success({"run": result}, machine=True)
     print(f"run {result['id']} -> {result['state']}")
-    for att in result.get("attempts", []):
-        print(f"  attempt {att['index']}: {att.get('decision')} - {att.get('reason','')}")
+    _print_timeskip_attempts(result.get("attempts", []))
     dec = result.get("decision") or {}
     if dec:
         print(f"  decision: {dec.get('outcome')} ({dec.get('reason')})")
