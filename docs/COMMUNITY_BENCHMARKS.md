@@ -89,6 +89,11 @@ and their limits. Report what you actually measured and label estimates separate
   Strata 0.1.73 source build, Unsloth UD-Q4_K_M Qwen4-35B-A3B (two-shard split, MTP drafter, 262,144-token context);
   decode 143.65 tok/s, first token 0.23 s, prefill 4,078.55/4,414.50 tok/s at 4K/16K, agent-session cache hit 70.67%.
   Speed only — no correctness checks were run.
+- [2026-12-05: AMD Radeon RX 9070 XT 16 GB (gfx1201), Core i5-12600K, 40 GB RAM](bench-results/2026-12-05-community-rx-9070-xt-qwen4/README.md):
+  Strata 0.2.26 / engine 0.1.74 prebuilt Windows HIP, Qwen4-35B-A3B Unsloth UD-IQ4_XS through `--gguf-dir`, 65,536-token context;
+  startup hung or failed in 3 of 4 starts (#7967); standard suite on the start that came up: decode 63.6 tok/s short,
+  1,153 / 1,053 tok/s at 4K / 16K prompts (69.8 / 61.2 decode), sanity 9/12; a matched-length comparison with llama.cpp b12977
+  on the same machine (decode 62 / 52 / 49 vs 24 / 23.5 / 22.6 tok/s at 1.6K / 10K / 30K).
 
 ## Run the standard benchmark
 
