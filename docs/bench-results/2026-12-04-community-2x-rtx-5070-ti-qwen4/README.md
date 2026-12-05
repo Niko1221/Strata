@@ -7,6 +7,28 @@ subset `draft_vocab.bin` and pipeline windows with the draft layer on the first 
 limitation: one run of the standard suite per configuration (three repetitions per case inside it), so differences
 under about 5% are within noise.
 
+## Result at a glance
+
+From a plain setup to our final configuration, one change per line (tokens/s, median of 3; row numbers point to the
+full table below):
+
+| Step | Prompt 4K | Prompt 16K | Decode short | Decode 16K | Card 1 experts | strata.exe RAM | Row |
+| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| auto split (picked 25), 256K, no MTP | 4,842 | 6,810 | 179 | 174 | not logged | - | 1 |
+| + MTP drafter K3 | 4,519 | 6,535 | 249 | 231 | 43 short | - | 2 |
+| + `--layer-split 23`, 384K, K4 | 4,008 | 6,123 | 266 | 242 | all | 29.6 GB | 12 |
+| + `--resident-experts` | 4,680 | 6,713 | 266 | 243 | all | 17.3 GB | 13 |
+| **+ draft-head subset `draft_vocab.bin` (final)** | **4,609** | **6,676** | **295** | **268** | all | - | 18 |
+
+Overall: decode **+65%** short and **+54%** at 16K, prompt -5% / -2%, with 384K context instead of 256K.
+
+Tried and not adopted: `--pipeline-windows 2` (-5 to -20% decode with MTP, rows 16-17 and 23-24), the Loop add-on
+(-55%, row 14), `STRATA_SPLIT_OWN=1` (best prompt, but costs card-1 experts, row 10). K3 vs K4 is a tie.
+
+Independent check: #8156 (RTX 4070 Ti + RTX 2080 Ti, Qwen4 UD-Q5_K_XL, `tools/strata_bench.py --runs 3`) found the
+same two effects on a different pair: pipeline windows about -14%, the draft-head subset +4 to +9% decode, and the
+same cause for the first: the draft layer takes expert-cache room on the first card.
+
 ## Hardware and software
 
 - GPU: 2x NVIDIA GeForce RTX 5070 Ti 16 GB (sm_120), PCIe 5.0 x8 + x8 (engine probe: 28.9 GB/s host to device);
@@ -46,7 +68,8 @@ Run config extras: `"gpu": [1, 0]`, `"layer_split": "23"`, `"reasoning_close_ret
 `strata bench run --url http://127.0.0.1:8090 --track custom` (standard-v1: 1 warm-up, 3 repetitions of the short,
 4K and 16K prompts, 12 sanity checks), one suite per configuration, each after a fresh engine start (Strata restarted
 between arms). Timings are the engine's own; TTFT is the client's. RAM is the `strata.exe` working set from Windows
-after load. All 10,240 profiled experts were resident on the cards in every row except where noted.
+after load. All 10,240 profiled experts were resident on the cards in every row except where noted. The engine's own
+placement and memory lines for the key rows are in [engine-log-excerpt.txt](engine-log-excerpt.txt).
 
 ## Results
 
@@ -79,7 +102,7 @@ Prompt and decode in tokens/s, median (min-max) of 3. Sanity counts a right JSON
 | subset + `STRATA_MTP_STAGE0=1` + `--pipeline-windows 2`, split 22 | 4386 (4354-4411) | 6084 (6066-6088) | 248 (242-252) | 220 (220-222) | 214 (213-223) | 0.19 (0.12-0.20) | 12/12 (strict 10) | [23](runs/23-subset-stage0-pw2-split22.json) |
 | subset + `STRATA_MTP_STAGE0=1` + `--pipeline-windows 2`, split 23 | 4344 (4331-4362) | 5991 (5984-6011) | 250 (235-255) | 222 (215-234) | 218 (214-227) | 0.19 (0.11-0.19) | 12/12 (strict 8) | [24](runs/24-subset-stage0-pw2.json) |
 
-Memory and placement (engine start lines):
+Memory and placement (engine start lines; the lines themselves are in [engine-log-excerpt.txt](engine-log-excerpt.txt)):
 
 | Configuration | VRAM free with everything loaded (card 1 / card 2) | Card 1 expert slots | strata.exe RAM |
 | --- | --- | --- | --- |
@@ -92,7 +115,7 @@ Memory and placement (engine start lines):
 | split 23, 384K, `--resident-experts` | 1,045 / 2,078 MiB | all; RAM keeps only the 4.90 GiB the prompt path borrows (3,090 slots) | **17.3 GB** |
 | same + draft-head subset (rows 18, 21) | 1,045 / 2,135 MiB | all | not measured |
 | subset + `STRATA_MTP_STAGE0=1`, split 22, no windows (row 22) | 1,529 / 1,649 MiB | all (the draft layer does not move without windows) | not measured |
-| subset + `STRATA_MTP_STAGE0=1` + windows, split 22 / 23 (rows 23-24) | 737 / 3,041 and 737 / 3,527 MiB | all; draft layer on card 1, 231-235 MiB of card 1 kept for the second verifier | not measured |
+| subset + `STRATA_MTP_STAGE0=1` + windows, split 22 / 23 (rows 23-24) | 737 / 3,041 and 737 / 3,527 MiB | **5,149 of 5,632 (483 short) / 5,105 of 5,888 (783 short)**: the draft layer moves to card 1 (card 2 gains 1.39 GB free), plus 231-235 MiB for the second verifier | not measured |
 
 ## Findings
 
@@ -115,8 +138,10 @@ Memory and placement (engine start lines):
 10. **Pipeline windows still lose on two cards with MTP.** Without the subset: decode -5 to -12% (rows 16-17 vs 15). With the
    subset but the draft layer on the last card: +1 to +2%, within noise (rows 19-20; the engine notes the draft chain
    shares the last card). With `STRATA_MTP_STAGE0=1` the draft layer moves to card 1 as the engine asks, and decode
-   falls **-15 to -20%**, prompt -5 to -10% (rows 23-24 vs 21). Without windows, `STRATA_MTP_STAGE0=1` changes
-   nothing (row 22). Not adopted.
+   falls **-15 to -20%**, prompt -5 to -10% (rows 23-24 vs 21). The engine's lines show why: the draft layer and the
+   second verifier take card 1's expert room, so 483 (split 22) or 783 (split 23) expert pairs no longer fit on it
+   and are read from RAM. Without windows, `STRATA_MTP_STAGE0=1` changes nothing (row 22). Not adopted. (An earlier
+   version of this report said "all" experts fit in rows 23-24; that was wrong.)
 11. **Context past the trained length:** at `--max-context 393216` the engine warns that the model's trained context is
    262,144 and no rope scaling is active (setup writes `--rope-scaling yarn --rope-scale 1.5` above 262,144). We kept
    384K without yarn as headroom; see agent use below.
@@ -132,17 +157,27 @@ Update 5 Dec, on the new final (row 18) with temperature 1.0 and `"reasoning_loo
 runs on the same task (one on 4 Dec, two on 5 Dec) took 16-23 minutes and scored close together in a blind review
 (code 8 / 9 / 10, review 8 / 8 / 9 of 10; the differences were small details, not misread rules), with no capped or
 looping replies. Agent prompts reached up to 236K. The client (Cline) compacts at 90% of its window; with a 384K window
-it compacted at about 305K real prompt tokens, so 4 of 33 agent tasks ran some requests past the trained 262,144
-(peak 314K). We are watching those for a quality hit; none is confirmed yet.
+it compacts at about 305K real prompt tokens. In real coding work since 4 Dec, 12 agent tasks sent requests past the
+trained 262,144 (peak 317K). Blind reviews of those found no loss from the length alone; the details that were lost
+came from the client's compaction (one long spec-writing task: every fault was in the files written after it), so we
+now cut long tasks instead of shrinking the window.
 
-## Correctness and limitations
+## Validation
 
-- Sanity: the strict checker fails I2 and R4 in most rows only because the model wraps a right JSON answer in ```json fences;
-  the table counts those as passed, so every row is 12/12. No other sanity failures.
-- One suite per configuration; no repeated sessions except rows 2/5 and 4/8 (same settings, two sessions), which agree
-  within about 5%.
-- Not tested: 512K (would need `--kv-resident`), DFlash2 (the engine refuses the Qwen4 pack's geometry,
-  QWEN4_35B.md section 13), vision, batching, Linux.
+- **Passed:** every configuration loaded and answered; sanity 12/12 in every row (see Failed for the strict count);
+  repeated configurations agree within about 5% (rows 2/5, 4/8, 13/15, 18/21, the last two on different days);
+  the engine's placement lines for the key rows are in `engine-log-excerpt.txt`.
+- **Failed:** none outright. The strict checker fails I2 and R4 in most rows only because the model wraps a right JSON
+  answer in ```json fences; the table counts those as passed and shows the strict count in brackets.
+- **Not run:** answer quality beyond the 12 sanity checks (no KL or reference compare; our agent scores are our own and
+  not published), 512K (would need `--kv-resident`), DFlash2 (the engine refuses the Qwen4 pack's geometry,
+  QWEN4_35B.md section 13), vision, concurrent requests, prompts above 16K in the suite, Linux.
+
+## Limits
+
+- One machine, one engine version, one suite (3 repetitions per case) per configuration: differences under about 5%
+  are noise.
+- `strata bench run` standard-v1, not `tools/strata_bench.py --long`: no agent-session row and no 32K prompt case.
 - Possible bug: `tools/mtp_fetch.py verify` checks against the pinned Qwen3.8-Flash-Next hashes even for a Qwen4
   `--repo` (the tensor names are the same), so every Qwen4 tensor fails verify; fetch itself is fine.
 

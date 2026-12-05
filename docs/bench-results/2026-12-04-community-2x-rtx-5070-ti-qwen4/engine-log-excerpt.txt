@@ -1,0 +1,92 @@
+Engine start-up lines (strata.exe q4_lite 0.1.74, Strata 0.2.26), placement and memory only.
+Cut from our sweep logs; start arguments and paths left out (the full start line is in README.md).
+CUDA0 = card 1 (layers 0..K-1), CUDA1 = card 2 (layers K..39; the MTP draft layer sits here unless STRATA_MTP_STAGE0=1 with windows). 256 experts per layer.
+
+=== Row 2: auto split (picked 25), 256K, MTP K3. Card 1 (CUDA0) runs layers 0-24 = 25 x 256 = 6,400 expert pairs, but its cache got 6,357 slots: 43 short, although the auto line says 10240 of 10240.
+strata generate: layer split auto: K=25 - predicted 16.7 ms per decode window; the caches hold 10240 of 10240 profiled pairs (~100.0% of the routed mass), best of 38 placements
+strata generate: expert cache auto: 10.78 GiB free, 512 MiB reserved (+0 MiB for the draft head, +192 MiB for what is allocated after the cache) -> 6357 slots
+strata generate: expert cache 6357 slots, 10.09 GiB of VRAM; policy is
+strata generate: layer split, CUDA1: 10.49 GiB free of 15.89, room for experts 9.64 GiB
+strata generate: layer split: CUDA1 runs layers 25-39, expert cache 3840 slots (6.09 GiB), 3840 of its 3840 profiled pairs; slot 0 verified
+strata serve: the prompt path borrows 1545 CUDA0 cache slots (2.45 GiB)
+strata serve: 637 MiB of VRAM free with everything loaded
+strata serve: CUDA1: 1791 MiB of VRAM free with everything loaded
+
+=== Row 7: --layer-split 23, 256K, K3. Card 1 needs 23 x 256 = 5,888 pairs: all held.
+strata generate: expert cache auto: 11.21 GiB free, 512 MiB reserved (+0 MiB for the draft head, +192 MiB for what is allocated after the cache) -> 5888 slots
+strata generate: expert cache 5888 slots, 9.34 GiB of VRAM; policy is
+strata generate: layer split, CUDA1: 10.06 GiB free of 15.89, room for experts 9.22 GiB
+strata generate: layer split: CUDA1 runs layers 23-39, expert cache 4352 slots (6.91 GiB), 4352 of its 4352 profiled pairs; slot 0 verified
+strata serve: the prompt path borrows 1545 CUDA0 cache slots (2.45 GiB)
+strata serve:   CUDA1 prompt path borrows 1545 of its 4352 slots (2.45 GiB)
+strata serve: 1841 MiB of VRAM free with everything loaded
+strata serve: CUDA1: 3009 MiB of VRAM free with everything loaded
+
+=== Row 12: split 23, 384K, K4, expert arena (no --resident-experts).
+strata generate: expert cache 5888 slots, 9.34 GiB of VRAM; policy is
+strata generate: layer split: CUDA1 runs layers 23-39, expert cache 4352 slots (6.91 GiB), 4352 of its 4352 profiled pairs; slot 0 verified
+strata serve: layer split: 100% of the experts resident, the prompt path's streamed ring 96 slots
+strata serve: the prompt path borrows 1545 CUDA0 cache slots (2.45 GiB)
+strata serve:   CUDA1 prompt path borrows 1545 of its 4352 slots (2.45 GiB)
+strata serve: 1061 MiB of VRAM free with everything loaded
+strata serve: CUDA1: 2078 MiB of VRAM free with everything loaded
+RAM after load: strata working set 29.6 GB, private 47.4 GB; system free 14.7 GB
+
+=== Row 13: split 23, 384K, K4, --resident-experts (final before the subset).
+strata generate: expert cache 5888 slots, 9.34 GiB of VRAM; policy is
+strata generate: layer split: CUDA1 runs layers 23-39, expert cache 4352 slots (6.91 GiB), 4352 of its 4352 profiled pairs; slot 0 verified
+strata serve: layer split: 100% of the experts resident, the prompt path's streamed ring 96 slots
+strata generate: resident RAM mode: 4.90 GiB of experts in RAM (page-locked), 5888 in the GPU cache; adaptive swaps exchange them with the GPU cache (no file reads)
+strata serve: the prompt path borrows 1545 CUDA0 cache slots (2.45 GiB)
+strata serve:   CUDA1 prompt path borrows 1545 of its 4352 slots (2.45 GiB)
+strata serve: lend sizing: the prompt path borrows 3090 slots (ring 96 slots at chunk 8192), 3090 of them keep their experts in RAM too
+strata serve: 1045 MiB of VRAM free with everything loaded
+strata serve: CUDA1: 2078 MiB of VRAM free with everything loaded
+RAM after load: strata working set 17.3 GB, private 37.2 GB; system free 25.5 GB
+
+=== Row 18: final + draft-head subset.
+strata mtp: draft layer loaded (native Q8_0/Q8_0), 1338 MiB of VRAM (experts 816, dense 66), files read in 0.18 s (4947 MiB/s)
+strata generate: expert cache auto: 10.43 GiB free, 512 MiB reserved (+0 MiB for the draft head, +192 MiB for what is allocated after the cache) -> 5888 slots
+strata generate: expert cache 5888 slots, 9.34 GiB of VRAM; policy is
+strata generate: layer split: CUDA1 runs layers 23-39, expert cache 4352 slots (6.91 GiB), 4352 of its 4352 profiled pairs; slot 0 verified
+strata mtp: draft head over 62102 tokens (99.5 MiB)
+strata serve: 1045 MiB of VRAM free with everything loaded
+strata serve: after the expert cache was written 1117 MiB were free; 72 MiB were taken since (priced: 0 MiB of draft head and buffers + 192 MiB for the rest), 72 MiB of it for the rest
+strata serve: CUDA1: 2135 MiB of VRAM free with everything loaded
+
+=== Row 22: subset + STRATA_MTP_STAGE0=1, split 22, no windows: the draft layer stays put.
+strata mtp: draft layer loaded (native Q8_0/Q8_0), 1338 MiB of VRAM (experts 816, dense 66), files read in 0.16 s (5384 MiB/s)
+strata generate: expert cache auto: 10.50 GiB free, 512 MiB reserved (+0 MiB for the draft head, +192 MiB for what is allocated after the cache) -> 5632 slots
+strata generate: expert cache 5632 slots, 8.94 GiB of VRAM; policy is
+strata generate: layer split: CUDA1 runs layers 22-39, expert cache 4608 slots (7.31 GiB), 4608 of its 4608 profiled pairs; slot 0 verified
+strata generate: layer split: CUDA0 runs layers 0-21
+strata mtp: draft head over 62102 tokens (99.5 MiB)
+strata serve: 1529 MiB of VRAM free with everything loaded
+strata serve: after the expert cache was written 1601 MiB were free; 72 MiB were taken since (priced: 0 MiB of draft head and buffers + 192 MiB for the rest), 72 MiB of it for the rest
+strata serve: CUDA1: 1649 MiB of VRAM free with everything loaded
+
+=== Row 23: subset + STRATA_MTP_STAGE0=1 + --pipeline-windows 2, split 22. Card 1 needs 22 x 256 = 5,632 pairs, its cache got 5,149: 483 short. The draft layer moved to card 1 (card 2 has 1.39 GB more free than in row 22), plus 231 MiB for the second verifier.
+strata mtp: draft layer loaded (native Q8_0/Q8_0), 1339 MiB of VRAM (experts 816, dense 66), files read in 0.17 s (5208 MiB/s)
+strata generate: --pipeline-windows 2: 231 MiB of CUDA0 kept out of the expert cache (the second verifier, the GDN snapshots)
+strata generate: expert cache auto: 9.19 GiB free, 512 MiB reserved (+107 MiB for the draft head, +192 MiB for what is allocated after the cache) -> 5149 slots
+strata generate: expert cache 5149 slots, 8.17 GiB of VRAM; policy is
+strata generate: layer split: CUDA1 runs layers 22-39, expert cache 4608 slots (7.31 GiB), 4608 of its 4608 profiled pairs; slot 0 verified
+strata generate: layer split: CUDA0 runs layers 0-21
+strata mtp: draft head over 62102 tokens (99.5 MiB)
+strata serve: --pipeline-windows 2: two verifiers per stage, 2 stages overlap across windows (decode too; the GDN snapshots beside the window)
+strata serve: 737 MiB of VRAM free with everything loaded
+strata serve: after the expert cache was written 1043 MiB were free; 306 MiB were taken since (priced: 338 MiB of draft head and buffers + 192 MiB for the rest), -32 MiB of it for the rest
+strata serve: CUDA1: 3041 MiB of VRAM free with everything loaded
+
+=== Row 24: same, split 23. Card 1 needs 5,888 pairs, its cache got 5,105: 783 short (card 2 has 1.39 GB more free than in row 18).
+strata mtp: draft layer loaded (native Q8_0/Q8_0), 1339 MiB of VRAM (experts 816, dense 66), files read in 0.18 s (4912 MiB/s)
+strata generate: --pipeline-windows 2: 235 MiB of CUDA0 kept out of the expert cache (the second verifier, the GDN snapshots)
+strata generate: expert cache auto: 9.12 GiB free, 512 MiB reserved (+107 MiB for the draft head, +192 MiB for what is allocated after the cache) -> 5105 slots
+strata generate: expert cache 5105 slots, 8.10 GiB of VRAM; policy is
+strata generate: layer split: CUDA1 runs layers 23-39, expert cache 4352 slots (6.91 GiB), 4352 of its 4352 profiled pairs; slot 0 verified
+strata generate: layer split: CUDA0 runs layers 0-22
+strata mtp: draft head over 62102 tokens (99.5 MiB)
+strata serve: --pipeline-windows 2: two verifiers per stage, 2 stages overlap across windows (decode too; the GDN snapshots beside the window)
+strata serve: 737 MiB of VRAM free with everything loaded
+strata serve: after the expert cache was written 1047 MiB were free; 310 MiB were taken since (priced: 342 MiB of draft head and buffers + 192 MiB for the rest), -32 MiB of it for the rest
+strata serve: CUDA1: 3527 MiB of VRAM free with everything loaded
