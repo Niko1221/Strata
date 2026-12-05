@@ -370,6 +370,8 @@ def experts_loading_words(args: list, size: str) -> str:
     copies the hottest N GiB into RAM (--resident-budget-gib), the resident low-RAM mode the ones the GPU does not hold
     (--resident-experts), plain --mmap-experts reads them from the model files through the OS file cache (nothing is
     loaded into RAM up front); otherwise all of them go into RAM."""
+    if "--ssd-experts" in args:
+        return f"reading the experts directly from SSD ({size}, --ssd-experts) to fill the GPU cache."
     if "--resident-budget-gib" in args:
         try:
             n = f"up to {float(args[args.index('--resident-budget-gib') + 1]):g} GiB"

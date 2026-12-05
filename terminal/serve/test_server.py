@@ -3294,6 +3294,7 @@ class StartNarrator(unittest.TestCase):
     def test_the_words_follow_the_flags(self):
         from serve.server import experts_loading_words
         self.assertIn("loading the experts into RAM (about 38 GB)", experts_loading_words([], "about 38 GB"))
+        self.assertIn("reading the experts directly from SSD", experts_loading_words(["--ssd-experts"], "about 18 GB"))
         mapped = experts_loading_words(["--mmap-experts"], "about 47 GB")
         self.assertIn("mapping the experts from the model files (about 47 GB", mapped)
         self.assertIn("not loaded into RAM", mapped)
