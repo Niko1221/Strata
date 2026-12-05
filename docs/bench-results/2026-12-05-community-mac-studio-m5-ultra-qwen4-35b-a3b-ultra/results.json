@@ -1,0 +1,39 @@
+{
+ "date": "2026-12-05",
+ "reporter": "kod88vn",
+ "machine": {"model": "Mac Studio (Mac17,15)", "chip": "Apple M5 Ultra", "cores": 36, "memory_gb": 96, "os": "macOS 27.0.1 (26A434)"},
+ "model": "Qwen4-35B-A3B Ultra (.strata tier), PLE Q4, MTP sidecar",
+ "fields": "prompt_tokens and reused_tokens are counts; prompt_ms is milliseconds; prompt_tok_s and decode_tok_s are tokens per second from the engine's 'strata serve: prompt' line",
+ "private_engine_main_f60fcb314_32k": [
+  {"setting": "Q4M_PF_MM=0", "chunk": 1024, "request": 1, "prompt_tokens": 32768, "reused_tokens": 0, "prompt_ms": 23438, "prompt_tok_s": 1398.1},
+  {"setting": "Q4M_PF_MM=0", "chunk": 1024, "request": 2, "prompt_tokens": 32768, "reused_tokens": 0, "prompt_ms": 23342, "prompt_tok_s": 1403.8},
+  {"setting": "default", "chunk": 1024, "request": 1, "prompt_tokens": 32768, "reused_tokens": 0, "prompt_ms": 23235, "prompt_tok_s": 1410.3, "note": "first prompt of this build on this Mac; prompt kernels ready in 12252 ms"},
+  {"setting": "default", "chunk": 1024, "request": 2, "prompt_tokens": 32768, "reused_tokens": 0, "prompt_ms": 7431, "prompt_tok_s": 4409.4},
+  {"setting": "default", "chunk": 2048, "request": 1, "prompt_tokens": 32768, "reused_tokens": 0, "prompt_ms": 6778, "prompt_tok_s": 4834.8},
+  {"setting": "default", "chunk": 2048, "request": 2, "prompt_tokens": 32768, "reused_tokens": 0, "prompt_ms": 6466, "prompt_tok_s": 5067.6},
+  {"setting": "default", "chunk": 4096, "request": 1, "prompt_tokens": 32768, "reused_tokens": 0, "prompt_ms": 6782, "prompt_tok_s": 4831.9},
+  {"setting": "default", "chunk": 4096, "request": 2, "prompt_tokens": 32768, "reused_tokens": 0, "prompt_ms": 6188, "prompt_tok_s": 5295.5},
+  {"setting": "default, second engine start", "chunk": 4096, "request": 1, "prompt_tokens": 32768, "reused_tokens": 0, "prompt_ms": 6805, "prompt_tok_s": 4815.0},
+  {"setting": "default, second engine start", "chunk": 4096, "request": 2, "prompt_tokens": 32768, "reused_tokens": 0, "prompt_ms": 6300, "prompt_tok_s": 5201.1}
+ ],
+ "private_engine_main_f60fcb314_short": [
+  {"prompt_tokens": 2500, "prompt_ms": 831, "prompt_tok_s": 3008.2, "generated": 64, "decode_tok_s": 123.3, "drafts_accepted": 27, "drafts": 36},
+  {"prompt_tokens": 2500, "prompt_ms": 650, "prompt_tok_s": 3844.7, "generated": 64, "decode_tok_s": 142.2, "drafts_accepted": 28, "drafts": 43},
+  {"prompt_tokens": 2500, "prompt_ms": 610, "prompt_tok_s": 4095.2, "generated": 64, "decode_tok_s": 136.3, "drafts_accepted": 25, "drafts": 40},
+  {"prompt_tokens": 2500, "prompt_ms": 661, "prompt_tok_s": 3782.6, "generated": 64, "decode_tok_s": 148.3, "drafts_accepted": 29, "drafts": 38},
+  {"prompt_tokens": 2500, "prompt_ms": 654, "prompt_tok_s": 3825.0, "generated": 64, "decode_tok_s": 135.6, "drafts_accepted": 25, "drafts": 38},
+  {"prompt_tokens": 2500, "prompt_ms": 640, "prompt_tok_s": 3904.1, "generated": 64, "decode_tok_s": 138.3, "drafts_accepted": 26, "drafts": 43},
+  {"prompt_tokens": 3000, "prompt_ms": 728, "prompt_tok_s": 4121.9, "generated": 64, "decode_tok_s": 143.5, "drafts_accepted": 28, "drafts": 45},
+  {"prompt_tokens": 3000, "prompt_ms": 715, "prompt_tok_s": 4197.6, "generated": 64, "decode_tok_s": 162.6, "drafts_accepted": 33, "drafts": 44}
+ ],
+ "live_server_engine_0_1_74_1": [
+  {"loop": "off", "chunk": 4096, "prompt_tokens": 33, "reused_tokens": 0, "prompt_ms": 166, "prompt_tok_s": 198.3, "generated": 339, "decode_tok_s": 158.4},
+  {"loop": "off", "chunk": 4096, "prompt_tokens": 33, "reused_tokens": 29, "prompt_ms": 15, "prompt_tok_s": 260.0, "generated": 238, "decode_tok_s": 160.5},
+  {"loop": "off", "chunk": 4096, "prompt_tokens": 38332, "reused_tokens": 0, "prompt_ms": 46306, "prompt_tok_s": 827.8, "generated": 13, "decode_tok_s": 142.0, "note": "the log says the prompt kernels were ready in 11240 ms just before this request"},
+  {"loop": "off", "chunk": 4096, "prompt_tokens": 38293, "reused_tokens": 0, "prompt_ms": 34792, "prompt_tok_s": 1100.6, "generated": 15, "decode_tok_s": 145.9},
+  {"loop": "on", "chunk": 1024, "prompt_tokens": 33, "reused_tokens": 0, "prompt_ms": 204, "prompt_tok_s": 161.5, "generated": 276, "decode_tok_s": 103.0},
+  {"loop": "on", "chunk": 1024, "prompt_tokens": 33, "reused_tokens": 29, "prompt_ms": 23, "prompt_tok_s": 173.8, "generated": 237, "decode_tok_s": 109.9},
+  {"loop": "on", "chunk": 1024, "prompt_tokens": 38310, "reused_tokens": 0, "prompt_ms": 139483, "prompt_tok_s": 274.7, "generated": 12, "decode_tok_s": 83.8},
+  {"loop": "on", "chunk": 1024, "prompt_tokens": 38343, "reused_tokens": 0, "prompt_ms": 139090, "prompt_tok_s": 275.7, "generated": 16, "decode_tok_s": 93.1}
+ ]
+}
