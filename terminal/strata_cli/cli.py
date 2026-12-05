@@ -2391,7 +2391,7 @@ def main(argv: list[str] | None = None) -> int:
     if not read_only:
         try:
             from strata_control import shared
-            shared.import_existing()             # one-time merge of the app's old settings; idempotent
+            shared.ensure_startup_link()          # adopt/link/keep-separate decision; legacy import inside, idempotent
         except Exception:                        # a thin bundle ships without strata_control
             pass
     if getattr(a, "json", False) and a.command not in ("status", "monitor", "logs", "connection", "config"):

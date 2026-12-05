@@ -75,7 +75,7 @@ function savedKv(config,model,catalog){
 
 /** The plain words for "no usable engine": the model still downloads, but loading needs the engine (owner decision 2026-10-18). */
 export const ENGINE_NOT_RECOGNISED='Strata didn’t recognise an engine for this computer. The model is downloaded, but it can’t run until the right engine is installed. Open Settings → About.';
-export function createNativeControl({directory,requests=()=>[],changed=()=>{},spawnProcess=spawn,fetcher=fetch,modelsDirectory,nativeDataDirectory=value=>value,beforeUpdate=async()=>{},afterUpdate=async()=>{},beforeLoad=async()=>{},hardwareProbe=()=>[],control=null,ready=null,appUpdater=null,lockWaitMs=60000,lockPollMs=2000,defaultRepo=process.env.STRATA_NATIVE_REPO??resolve(ROOT,'../../Strata')}={}){
+export function createNativeControl({directory,requests=()=>[],changed=()=>{},spawnProcess=spawn,fetcher=fetch,modelsDirectory,nativeDataDirectory=value=>value,beforeUpdate=async()=>{},afterUpdate=async()=>{},beforeLoad=async()=>{},hardwareProbe=()=>[],control=null,ready=null,appUpdater=null,lockWaitMs=60000,lockPollMs=2000,machineGuard=null,defaultRepo=process.env.STRATA_NATIVE_REPO??resolve(ROOT,'../../Strata')}={}){
  mkdirSync(directory,{recursive:true});
  const settingsPath=join(directory,'native-host.json');
  let preferences=readJson(settingsPath,{repo:defaultRepo});
@@ -439,7 +439,14 @@ function macMemoryMeasure(pid){if(!Number.isInteger(Number(pid)))return null;try
   /* The agent asks for long answers (a thinking model can use most of the window): let the engine clamp the output to what is left of the context instead of refusing the request. */
   if(packaged&&cfg.fit_max_tokens===undefined)cfg.fit_max_tokens=true;
   if(parallelChoice){const applied=applyParallel(cfg,parallelChoice);for(const k of Object.keys(cfg))if(!(k in applied.cfg))delete cfg[k];Object.assign(cfg,applied.cfg);parallelNote=applied.note;}
-  const launch=withRamReserve(cfg,ramReserve().gib);
+  let launch=withRamReserve(cfg,ramReserve().gib);
+  /* Machine-guard back-down (Normal mode only, host-side): a swap/power
+     reduction raises the RAM the engine must keep free for the next load.
+     The engine reads STRATA_RAM_KEEP_GIB/--ram-keep-gib (whole GiB), so the
+     0.5 GB steps round up; the exact effective cap is reported by
+     /api/machine-guard/state. Performance/Sport+ always report 0 here. */
+  const guardReducedGb = machineGuard?.reducedGb?.() ?? 0;
+  if (guardReducedGb > 0) launch = withRamReserve(launch, (ramReserve().gib ?? 0) + Math.ceil(guardReducedGb));
   /* Apply the Work budget only to the launch copy, after the user's shared reserve. */
   if(args.resourceProfile&&Array.isArray(launch.args))launch.args=launchBudgetArgs(launch,args.resourceProfile);
   /* Full performance on Apple silicon: the resident plan is a launch copy, and its ui_mac_memory is saved with the model. A config with no choice keeps today's start. */

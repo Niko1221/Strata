@@ -74,6 +74,20 @@ class SharedLaunchTest(unittest.TestCase):
             C.main(["launch", "--plan"])
         imported.assert_not_called()
 
+    def test_plan_does_not_decide_the_startup_link(self):
+        with mock.patch("strata_cli.cli._run", return_value=0), \
+             mock.patch("strata_control.shared.ensure_startup_link") as ensured, \
+             mock.patch("strata_control.shared.import_existing") as imported:
+            C.main(["launch", "--plan"])
+        ensured.assert_not_called()
+        imported.assert_not_called()
+
+    def test_a_writing_command_decides_the_startup_link_once(self):
+        with mock.patch("strata_cli.cli._run", return_value=0), \
+             mock.patch("strata_control.shared.ensure_startup_link") as ensured:
+            C.main(["launch"])
+        ensured.assert_called_once_with()
+
 
 
 
