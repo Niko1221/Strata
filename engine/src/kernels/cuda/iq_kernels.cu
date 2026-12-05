@@ -6374,7 +6374,7 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
     const int32_t* STRATA_PDL_RESTRICT n_groups = n_groups_;
     const int32_t* STRATA_PDL_RESTRICT ent_dst = ent_dst_;
     const block_q8_1* STRATA_PDL_RESTRICT hq = hq_;
-    float* STRATA_PDL_RESTRICT out = out_;
+    float* __restrict__ out = out_;   // write-only after pdl_wait(); keeps TD=20 at STACK:0
     using F = Fmt<TD>;
     constexpr bool kStageSplit = (TD == 18 || TD == 21);
     constexpr int kGridN = (TD == 21) ? 1024 : (TD == 18) ? 512 : 1;
