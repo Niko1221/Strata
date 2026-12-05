@@ -77,3 +77,36 @@ measurement (850 vs 764 tok/s of prefill at a 6K prompt) was on a much smaller e
 
 See [hy4-sq64/README.md](hy4-sq64/README.md): the shape engine (`strata-hy4`) built for `sm_110` on this machine, and
 the placement / drafting arms.
+
+## The spill guard on this build, measured
+
+`tools/check_cuda_spills.py` over the release libraries of this branch's fat ARM build - the same set the
+`cuda_spill_guard` test passes (from `engine/cmake/backends/cuda.cmake`):
+
+```sh
+PATH=/usr/local/cuda/bin:$PATH python3 tools/check_cuda_spills.py \
+  build-thor-fat/libstrata_kernels.a build-thor-fat/libstrata_core.a build-thor-fat/libstrata_engine.a \
+  build-thor-fat/libstrata_prefill.a build-thor-fat/libstrata_qwen35.a build-thor-fat/libstrata_pf_own.a \
+  build-thor-fat/libstrata_pf_fp4.a
+```
+
+| library | kernels per arch | using stack/local | not allowed |
+| --- | ---: | ---: | ---: |
+| `libstrata_kernels.a` | 2793 (`sm_110`, `sm_121`) | 870 | 20 |
+| `libstrata_core.a`, `libstrata_engine.a` | 1, 2 | 0 | 0 |
+| `libstrata_prefill.a` | 76 | 10 | 0 |
+| `libstrata_qwen35.a` | 71 | 8 | 6 |
+| `libstrata_pf_own.a` | 167 | 68 | 50 |
+| `libstrata_pf_fp4.a` | 18 (`sm_121a` only) | 0 | 0 |
+
+76 instances are not allowed - 34 of them `sm_110`, 42 `sm_121` - and the script says why it cannot be more
+precise than that: `no baseline for sm_110: its … violations cannot be told from new ones (baselines: sm_120,
+sm_75, sm_86)`. Upstream's `tools/cuda_spill_baseline.json` carries no arm64 architecture, and this branch's
+code-side `_SM110_ALLOWED` / `_SM121_ALLOWED` tables were measured against the 0.2.15-era engine, before the q36
+fused prefill kernels existed (they are most of the `qwen35` and `pf_own` counts).
+
+Nothing is widened silently here: the numbers are reported so the maintainers can decide whether to add
+`sm_110`/`sm_121` baselines (`--print-baseline` writes them in the file's shape, and that is upstream's documented
+way). In the ordinary test build the guard is skipped rather than failed - `ctest -R spill` on this machine
+reported `check_cuda_spills_unit Passed` and `cuda_spill_guard ***Skipped` ("no release CUDA library … here") - so
+this does not redden the suite on an ARM build; it means the guard is not yet watching the two ARM architectures.
