@@ -1,37 +1,39 @@
-# Hakua / Strata 0.11.3
+# Hakua / Strata 0.11.4
 
 Hakua is the **Windows-native CUDA edition** of [Strata](https://github.com/Niko1221/Strata): upstream's implementation, kept current, running on Windows without WSL or a container, and built for the NVIDIA cards this platform actually uses. One engine binary carries SASS for both GPU generations on this PC — Ampere (`sm_86`, RTX 3080) and Blackwell (`sm_120`, RTX 5060 Ti). On Blackwell it can use the hardware NVFP4/MXFP4 kernels; Ampere runs its own tuned kernels. Use supported local models for chat, file analysis and agent tasks. The desktop app and the Terminal share the model library, and you control when an agent reads your memory documents.
 
-[Release files](https://github.com/zapabob/Strata/releases/tag/v0.11.3a) — [日本語](README.ja.md) — [中文](README.zh-CN.md) — [Deutsch](README.de.md) — [Francais](README.fr.md) — [Espanol](README.es.md) — [Portugues](README.pt-BR.md) — [Polski](README.pl.md)
+[Release files](https://github.com/zapabob/Strata/releases/tag/v0.11.4) — [日本語](README.ja.md) — [中文](README.zh-CN.md) — [Deutsch](README.de.md) — [Francais](README.fr.md) — [Espanol](README.es.md) — [Portugues](README.pt-BR.md) — [Polski](README.pl.md)
 
-## What changed in 0.11.3
+## What changed in 0.11.4
 
-This release takes in **official Strata 0.2.27** on top of 0.2.26, keeps every Hakua feature, and rebuilds all three Hakua engines for both GPUs.
+This release takes in **official Strata 0.2.28**, keeps every Hakua feature, and rebuilds all three Hakua engines for both GPUs.
 
-**Upstream intake.** `upstream/main` was tag `v0.2.27` at `f73230dbd`, 17 commits past the 0.2.26 already taken in. The Python three-way merge tool (`tools/oneway_upstream_merge.py`) processed 9,086 paths with 0 errors: 33 upstream files adopted, 502 three-way merges, 8,546 fork files retained, 2 incorrect delete decisions rejected, and 3 binary test fixtures kept with the fork's bytes. Upstream 0.2.27's engine change is the version line `0.1.74` → `0.1.74.2`; no engine source file changed. Its user-facing fixes are in the install and setup paths: Qwen4 GGUF installs no longer stop when a draft-layer build is present, a personal Qwen4 GGUF directory takes its own shard 2 under its own names, UD-IQ4_XS / UD-IQ3_XXS install without the Q4_K_XL shard, `strata-q4-lite` reserves 1,536 MiB on a Windows display card, a missing image reader no longer blocks a Qwen3.6 / own-path / Hy4 / Inkling install, and the Terminal shows the new Qwen4/Ling names and Models rows.
+**Upstream intake.** The upstream release is tag `v0.2.28` at `ea6895db0`, 221 commits past the 0.2.27 already taken in (345 files, +36,943/−3,733). The Python one-way merge tool (`tools/oneway_upstream_merge.py`, base `781d7d55a`, upstream `v0.2.28`) processed **9,433 paths with 0 errors**: 197 upstream paths adopted, 555 three-way merges, 8,676 fork paths retained, 2 incorrect delete decisions rejected, and 3 binary test fixtures kept with the fork's bytes. The engine source version line moves `0.1.74.2` → `0.1.75.0` and 98 engine paths changed. 0.2.28's main themes are a Downloads panel with a background download service (queue, pause/resume/cancel, verifying), a "Use model files I have" picker, Qwen4 drafting on a Mac's Metal layer, engine-version gating of Qwen4 engine-head features, and HIP one-stream speculative rounds for `q4_lite`.
 
-**Fork features are all still here.** BasinKV, the Ergo engine, Ling-3.2-Air, Hakua Memory 0.4.0, direct local-GGUF loading, Inkling-2-Mini, the `qwen4exp` / `q4_lite` shape work and its tokenizer rule, and the looped-transformer entropy guard. The fork's eleven loop-adapter optimisation kernels were kept when the upstream API changed, with upstream's new functions added alongside them; the merged engine builds clean. The two Qwen3.8/Qwen3.6 families are served by the main engine (`--families qwen4exp qwen35moe` in all nine installed component folders).
+**Fork features are all still here.** BasinKV, the Ergo engine, Ling-3.2-Air, Hakua Memory 0.4.0, direct local-GGUF loading, Inkling-2-Mini, the `qwen4exp` / `q4_lite` shape work and its tokenizer rule, and the looped-transformer entropy guard. The fork's eleven loop-adapter optimisation kernels were kept (`loop_adapter.cu` and `loop_adapter.hpp` are fork-owned and never receive upstream bytes), with upstream's new functions merged into the shared kernel files alongside them. The main engine still serves both model families (`--families qwen4exp qwen35moe`) in all nine installed component folders.
 
 **Three engines rebuilt and installed in place**, every one with `CMAKE_CUDA_ARCHITECTURES=86-real;120-real` so the same binary runs on both cards:
 
-| Engine | `strata.exe` size | SHA-256 (first 12) | Cubins | Installed |
+| Engine | Binary size | SHA-256 (first 12) | Cubins | Installed |
 | --- | ---: | --- | --- | --- |
-| Main (`flash_next`) | 85,761,536 B | `1bc7b01878b9` | 56 `sm_86` + 56 `sm_120` | 9/9 component folders |
-| Qwen4 (`q4_lite`) | 86,620,160 B | `ab59b822b413` | 57 `sm_86` + 57 `sm_120` | 1/1 `q4_lite` folder |
-| Inkling-2-Mini | 14,109,696 B | `1e93f8e39967` | 1 `sm_86` + 1 `sm_120` | 6/6 component folders |
+| Main (`flash_next`) | 78,328,832 B | `6986448006c0` | 56 `sm_86` + 60 `sm_120` | 9/9 component folders |
+| Qwen4 (`q4_lite`) | 79,528,960 B | `8499a0cd575f` | 57 `sm_86` + 61 `sm_120` | 1/1 `q4_lite` folder |
+| Inkling-2-Mini | 14,109,696 B | `6d573a627d2b` | 1 `sm_86` + 3 `sm_120` | 6/6 component folders (install pending if a session holds the binary) |
 
-Each installed binary was re-hashed from disk and its component manifest regenerated; the previous binary was kept as a `.bak`. The app, Control (0.8.0), profiles, models and settings were left alone.
+Each installed binary was re-hashed from disk and its component manifest regenerated; the previous binary was kept as a `.bak`. On the real machine the main engine selects the RTX 5060 Ti as `sm_120 (Blackwell)` with 12 speed switches and the RTX 3080 as `sm_86 (Ampere)` with 17. The app, Control (0.8.0), profiles, models and settings were left alone.
 
-**Documentation checks after the merge:** the settings register, the release manifest and `tools/check --only docs` (7/7) are green. Three broken local links in upstream's research reports were corrected. A stray llama.cpp tree copied by the merge apply was removed; the tracked root copy is intact.
+**What the merge needed by hand.** The merge took upstream's bytes in two places where the fork had added lines, and both were restored before the engine would link: `strata_qwen35` gets `src/qwen35/expert_store.cpp` (the hybrid expert store) and its `bcrypt`/`crypt32` link again, and `strata_kernels` gets the `loop_adapter_stub.cpp` fallback for non-`q4_lite` builds. The fork's Ergo option and three fork test executables were restored in `engine/CMakeLists.txt`. The first link failed with 27 unresolved externals; after the restore the mixed build is `BUILD_OK_AFTER_1_ATTEMPTS`.
+
+**Documentation checks after the merge:** the settings register (13 new `STRATA_*` switches), the release manifest and `tools/check --only docs` (7/7) are green. The host typecheck exits 0.
 
 ## Install or update on Windows
 
-**What this release publishes is an engine archive, not an app installer.** The asset is `strata-engine-0.11.3-windows-x86_64-cuda-cuda13.tar.gz`, holding the mixed 85,761,536-byte `strata.exe` (SHA-256 `1bc7b01878b9d5bb5d69e6aae02227b39e9873a41d1aa481aa6ad849714ef472`) and the six CUDA 13 / MSVC runtime libraries it loads — the same binary installed on this PC, with code for both GPUs. 0.11.3 changes the engine and the Terminal; no `Strata-0.11.3-windows-x64-setup.exe` was built, and the link above deliberately does not offer one. Keep the desktop installer you already ran; your profile, models and settings stay where they are.
+**What this release publishes is an engine archive, not an app installer.** The asset is `strata-engine-0.11.4-windows-x86_64-cuda-cuda13.tar.gz`, holding the mixed `strata.exe` and the six CUDA 13 / MSVC runtime libraries it loads — the same binary installed on this PC, with code for both GPUs. 0.11.4 changes the engine and the Terminal; no `Strata-0.11.4-windows-x64-setup.exe` was built, and the link above deliberately does not offer one. Keep the desktop installer you already ran; your profile, models and settings stay where they are.
 
 1. Finish active requests and quit Strata from the system tray.
 2. Check the archive's SHA-256 against the release's `SHA256SUMS.txt` before unpacking it.
 3. Install the engine component for your model and GPU through the app's own update path, or unpack the archive into an engine component folder by hand. The [installation guide](docs/HAKUA_INSTALL.md) covers offline setup and engine files. Obtain model weights separately from their publishers.
-4. The app and the Terminal report 0.11.3. The engine answers `strata 0.1.74.2`, which is upstream's engine version, not the product number. The [release record](docs/HAKUA_RELEASE.md) keeps the two apart on purpose.
+4. The app and the Terminal report 0.11.4. The engine answers `strata 0.1.75.0`, which is upstream's engine version, not the product number. The [release record](docs/HAKUA_RELEASE.md) keeps the two apart on purpose.
 
 ## Trying Qwen4-35B-A3B (Uncensored) on the command line
 
@@ -47,9 +49,8 @@ The published GGUFs carry `block_count = 41`: 40 trunk layers plus one in-file M
 ## Not verified, and not claimed
 
 - **No chat turn on real weights** in this round. Engine builds, installs, docs and static checks are verified; model generation is not.
-- **`py-tests` failed by timeout**, not by an assertion: the checker stopped the run at its 3,600-second limit with 0 steps passed. It is not reported as passing.
-- **The Playwright E2E runs to completion but is red.** After fixing a leaked test host that hung the suite, the bounded full run (`STRATA_TEST_CONCURRENCY=2`) finished in 1,089 s: **3,300 tests, 2,928 passed, 171 failed, 1 cancelled, 200 skipped**. Representative failures are stale test stubs and fixtures (missing `stub:store` exports, `setDraft` absent from composer stubs, a missing untracked `data/experimental-speed-projection` directory), consistent with the fork files that were kept during the upstream intake. This is a regression finding, not a release-qualifying pass.
-- The 51 both-sides-changed files from the 0.2.26 intake still hold the fork's bytes; upstream 0.2.27 changed no engine sources, so nothing new was lost. `prefill.cpp` and `generate.cpp` remain fork-owned by decision — a three-way was attempted and both results failed to build. The full list is in `_docs/2026-12-05_upstream-026-3way-merge_OpenCode.md` §9.
+- **The Playwright E2E is red.** The last complete bounded run (`STRATA_TEST_CONCURRENCY=2`) finished in 1,089 s: **3,300 tests, 2,928 passed, 171 failed, 1 cancelled, 200 skipped**. Since then six failing host test files and the language catalogs were repaired, but the full suite has not been re-run to completion, so no lower failure count is claimed. The remaining failures are fork test debt (stale stubs and fixtures, untranslated fork strings in the English catalog), not a pass.
+- **`py-tests`**: the shard runs are recorded in `_docs/2026-12-05_hakua-v0114-release_OpenCode.md` with their measured outcome; no green run is claimed here.
 - `releaseQualified=false`. No app-level release gates were run and the installers and CUDA components remain unsigned.
 
 Hakua builds on the work of the Strata, DeepSeek Harness and [RustXNG](https://github.com/RustXNG/RustXNG) contributors. The source is [MIT-licensed](LICENSE). Engine dependencies and model weights have their own terms.

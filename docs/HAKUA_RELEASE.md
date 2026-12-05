@@ -1,3 +1,60 @@
+## 0.11.4 Windows release
+
+Hakua 0.11.4 takes in official Strata 0.2.28 (tag `v0.2.28` at `ea6895db0`, 221 commits past
+0.2.27; 345 files, +36,943/−3,733) with the Python one-way merge tool and keeps every Hakua
+feature. The engine source version line moved from `0.1.74.2` to `0.1.75.0` and 98 engine paths
+changed. The desktop app, Terminal and re-stamped engine archive are 0.11.4, Control stays 0.8.0,
+and the engine source is upstream's 0.1.75.0.
+
+**The merge.** `tools/oneway_upstream_merge.py`, base `781d7d55a`, upstream `v0.2.28`, processed
+9,433 paths with 0 errors: 197 adopted, 555 three-way merges, 8,676 fork files retained, 2 wrong
+delete decisions rejected, and 3 binary test fixtures kept with the fork's bytes. The apply's 42
+"stale" removals were the fork-only `third_party/strata-llama` tree relocated to
+`engine/third_party/strata-llama` (byte-identical 42/42); the tracked root copy was restored and
+the relocated copy removed. The two delete decisions are the known fork-only non-ASCII `_docs`
+paths, still on disk. A tracked-vs-disk audit is 0 missing and `check_no_ggml --sources` reports 0
+problems. `loop_adapter.cu`/`.hpp` kept fork bytes and the shared `fused_gr.cu`/`iq_kernels.cu`
+merged cleanly with the fork's loop lines intact.
+
+**Merge repairs.** The one-way merge took upstream's bytes in two CMake blocks where the fork had
+added lines, and the first link failed with 27 unresolved externals (LNK1120 27). Restored:
+`src/qwen35/expert_store.cpp` and the `bcrypt`/`crypt32` link for `strata_qwen35`, the
+`loop_adapter_stub.cpp` fallback for non-`q4_lite` builds, the fork's Ergo engine option and three
+fork test executables in `engine/CMakeLists.txt`. The mixed engine then built
+`BUILD_OK_AFTER_1_ATTEMPTS`. The product-version bump tool also still pointed at the pre-0.2.16
+`apps/`, `packaging/`, `strata_cli/` and root `CMakeLists.txt` paths; it was repaired and now runs
+`--check` cleanly for 0.11.4.
+
+**Three engines rebuilt and installed in place**, all with
+`CMAKE_CUDA_ARCHITECTURES=86-real;120-real`:
+
+| Engine | Binary | SHA-256 | Cubins | Installed |
+| --- | ---: | --- | --- | --- |
+| Main, `flash_next` | 78,328,832 B | `6986448006c0139fd9b41ef350759f625f78f7a38059aed44f603a7944b64b6f` | 56 `sm_86` + 60 `sm_120` | 9/9 folders |
+| `q4_lite` | 79,528,960 B | `8499a0cd575f8556aa30aa628d31ca8c1adec62858d55f4f538a1f5e93bbeaa8` | 57 `sm_86` + 61 `sm_120` | 1/1 folder |
+| `strata-inkling` (Inkling-2-Mini) | 14,109,696 B | `6d573a627d2bfb6d4188b06b12d515c733afc83e00afb986831c94584c9595a4` | 1 `sm_86` + 3 `sm_120` | 5/6 folders; one held by a running session |
+
+Every installed binary was re-hashed from disk and its manifest regenerated. On the real machine
+the main engine selects `sm_120 (Blackwell)` for `--gpu 0` and `sm_86 (Ampere)` for `--gpu 1`.
+The 0.9.0 Inkling folder is skipped while the owner's `strata-inkling.exe --serve` session holds
+it; the installer reports it and updates it on the next run after that session stops.
+
+**Published.** The commit is tagged `v0.11.4`; the GitHub release carries
+`strata-engine-0.11.4-windows-x86_64-cuda-cuda13.tar.gz` (467,272,471 bytes, SHA-256
+`aa87b16b897d264490ad3525969320299308e5f21082745a14f88d2ef1bc0979`) and `SHA256SUMS.txt`.
+The archive holds seven files with bare names: the mixed `strata.exe` (78,328,832 bytes,
+`6986448006c0139fd9b41ef350759f625f78f7a38059aed44f603a7944b64b6f`, verified by extracting it
+again) and the six CUDA 13 / MSVC runtime libraries. No desktop installer is published.
+
+**Checks.** `tools/check --only docs` passed 7/7 and `tools/release_manifest.py --check` reports
+`ok (0.11.4, engine 0.11.4)`; the host typecheck exits 0. The settings register was regenerated
+for 13 new `STRATA_*` switches from the merged engine sources.
+
+**Not verified.** No chat turn on real weights. The Playwright E2E's last complete bounded run
+was red (3,300 tests, 2,928 passed, 171 failed, 1 cancelled, 200 skipped); six host test files and
+the language catalogs were repaired afterwards, but no full re-run is claimed. `releaseQualified=false`,
+and no app-level gates were run.
+
 ## 0.11.3 Windows release
 
 Hakua 0.11.3 takes in official Strata 0.2.27 (`upstream/main` at `f73230dbd`, 17 commits past

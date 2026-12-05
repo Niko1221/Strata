@@ -128,7 +128,7 @@ Keep existing resource floors and frozen evidence intact. The completed native
 The historical 0.5.5 local build retained sidebar file CRUD and confirmed folder chat-history cleanup.
 Its original app output was `H:/Strata/releases/repair-055-20261110-opencode/app-native055-ui-search`;
 earlier0.5.4/0.5.3 outputs and all failed/passing evidence remain preserved.
-Hakua product version 0.5.5-local.1, engine 0.5.5 (Metal source 0.5.0-metal), Control 0.5.6.
+Hakua product version 0.11.4, engine 0.1.75.0 (Metal source 0.9.0-metal), Control 0.5.6.
 Final native sourceb995af139cc823537489b886bc1e8602cf10301c is frozen under
 H:/Strata/worktrees/native-055-source-20261110. App/Control source is
 35863deadec1bfa0fc7f250c111d219bb3344b57. Five-job builds, unchanged resource

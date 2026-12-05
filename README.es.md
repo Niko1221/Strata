@@ -1,6 +1,6 @@
-# Hakua / Strata 0.11.3
+# Hakua / Strata 0.11.4
 
-> This translation describes an earlier release. See the [English README](README.md) for 0.11.3 changes.
+> This translation describes an earlier release. See the [English README](README.md) for 0.11.4 changes.
 
 Una variante de Strata orientada a Windows para chat local, análisis de archivos y tareas de agente.
 
@@ -10,4 +10,4 @@ Esta versión incorpora Strata 0.2.25 y el catálogo y la API de Ling-3.2-Air. H
 
 Termina las solicitudes activas y sal de Strata desde la bandeja del sistema. Comprueba el SHA-256 y ejecuta el instalador con tu cuenta habitual de Windows. Descarga aparte los modelos y los motores adicionales.
 
-[Archivos de la versión](https://github.com/zapabob/Strata/releases/tag/v0.11.3a) · [Guía de instalación](docs/HAKUA_INSTALL.md) · [English](README.md) · [日本語](README.ja.md)
+[Archivos de la versión](https://github.com/zapabob/Strata/releases/tag/v0.11.4) · [Guía de instalación](docs/HAKUA_INSTALL.md) · [English](README.md) · [日本語](README.ja.md)
