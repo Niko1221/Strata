@@ -2250,6 +2250,69 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
         }
     }
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    // q4_lite (n_embd=2048 -> xb=64) IQ4_XS (TG=23): stage up to 8 group entries in smem (18 KB) to avoid scattered
+    // global q8_1 reads AND halve hot-expert IQ4_XS weight re-reads in Wide-64 windows!
+    if constexpr (!kTqType<TG> && TG == 23) {
+        if (xb == 64) {
+            constexpr int NC8 = 8;
+            __shared__ uint32_t s_xq64[NC8 * 64 * 9];
+            const block_q8_1* xs = reinterpret_cast<const block_q8_1*>(s_xq64);
+            const int row = blockIdx.x * GU_ROWS + warp;
+            const bool valid_row = row < 2 * L.n_ff;
+            const bool is_up = row >= L.n_ff;
+            const int r = is_up ? row - (int) L.n_ff : row;
+            const size_t w_off = (is_up ? L.up_off : 0) + (size_t) (valid_row ? r : 0) * L.gu_row;
+            float* dst = is_up ? up : gate;
+            for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+                const int e0 = grp_start[g], e1 = grp_start[g + 1];
+                if (e0 >= e1) continue;
+                const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
+                for (int e = e0; e < e1; e += NC8) {
+                    const int n = min(NC8, e1 - e);
+                    if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
+                    for (int i = 0; i < n; ++i) {
+                        const uint32_t* src = reinterpret_cast<const uint32_t*>(xq + (size_t) ent_tok[e + i] * 64);
+                        uint32_t* d = s_xq64 + i * (64 * 9);
+                        for (int j = threadIdx.x; j < 64 * 9; j += 256) d[j] = src[j];
+                    }
+                    iq_sync_lds();
+                    if (valid_row) {
+                        if (n == 1) {
+                            const int off1[1] = { 0 };
+                            float s1[1];
+                            row_dot_multi<TG, 1, true, STAGE_GRID>(wr, xs, off1, 1, nb, lane, s1, s_grid);
+                            if (lane == 0) dst[(size_t) e * L.n_ff + r] = s1[0];
+                        } else if (n == 2) {
+                            const int off2[2] = { 0, 64 };
+                            float s2[2];
+                            row_dot_multi<TG, 2, true, STAGE_GRID>(wr, xs, off2, 2, nb, lane, s2, s_grid);
+                            if (lane < 2) dst[(size_t) (e + lane) * L.n_ff + r] = s2[lane];
+                        } else if (n == 3) {
+                            const int off3[3] = { 0, 64, 128 };
+                            float s3[3];
+                            row_dot_multi<TG, 3, true, STAGE_GRID>(wr, xs, off3, 3, nb, lane, s3, s_grid);
+                            if (lane < 3) dst[(size_t) (e + lane) * L.n_ff + r] = s3[lane];
+                        } else if (n == 4) {
+                            const int off4[4] = { 0, 64, 128, 192 };
+                            float s4[4];
+                            row_dot_multi<TG, 4, true, STAGE_GRID>(wr, xs, off4, 4, nb, lane, s4, s_grid);
+                            if (lane < 4) dst[(size_t) (e + lane) * L.n_ff + r] = s4[lane];
+                        } else {
+                            int off8[NC8];
+#pragma unroll
+                            for (int c = 0; c < NC8; ++c) off8[c] = min(c, n - 1) * 64;
+                            float s8[NC8];
+                            row_dot_multi<TG, NC8, false, STAGE_GRID>(wr, xs, off8, n, nb, lane, s8, s_grid);
+#pragma unroll
+                            for (int c = 0; c < NC8; ++c)
+                                if (c < n && lane == c) dst[(size_t) (e + c) * L.n_ff + r] = s8[c];
+                        }
+                    }
+                }
+            }
+            return;
+        }
+    }
     // cc 6.0 trellis experts (staged codebook): a block takes the row chunks blockIdx.x, + gridDim.x, ... so the 4 KB
     // codebook staging above is paid once for several chunks (the launch shrinks the grid to match); every other
     // launch has one chunk per block and this is the single pass it always was
@@ -2434,7 +2497,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
     if (blockIdx.y >= ng) return;
     STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TD, STAGE_TQ>::value);   // the trellis codebook on a cc 6.0 card, else 4 unused words
     const uint32_t* s_grid = stage_iq_grid<TD, STAGE_TQ>(s_grid_buf, threadIdx.x, 256);
-    __shared__ uint32_t s_hq_buf[GRP_NC * 20 * 9];
+    __shared__ uint32_t s_hq_buf[8 * 20 * 9];
     const int nb = (int) (L.n_ff / Fmt<TD>::qk), hb = (int) (L.n_ff / 32);
     if constexpr (SUB_DOWN && kTqType<TD> && STAGE_TQ) {
         // cc 6.0 trellis down rows (K = 40 dots at n_ff 640, the IQ4_NL row shape): 8 lanes a row, 32 rows a chunk, and a
@@ -2620,6 +2683,48 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
 #pragma unroll
                         for (int c = 0; c < GRP_NC; ++c)
                             if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c] * sd;
+                    }
+                }
+            }
+        } else if (hb == 16) {
+            constexpr int NC8 = 8;
+            const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
+            for (int e = e0; e < e1; e += NC8) {
+                const int n = min(NC8, e1 - e);
+                const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 16);
+                const int words = n * (16 * 9);
+                if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
+                for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
+                iq_sync_lds();
+                if (valid_r) {
+                    if (n == 1) {
+                        const int off1[1] = { 0 };
+                        float s1[1];
+                        row_dot_multi<TD, 1, true, STAGE_TQ>(wr, s_hq, off1, 1, nb, lane, s1, s_grid);
+                        if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0] * sd;
+                    } else if (n == 2) {
+                        const int off2[2] = { 0, 16 };
+                        float s2[2];
+                        row_dot_multi<TD, 2, true, STAGE_TQ>(wr, s_hq, off2, 2, nb, lane, s2, s_grid);
+                        if (lane < 2) out[(size_t) ent_dst[e + lane] * L.n_embd + r] = s2[lane] * sd;
+                    } else if (n <= 4) {
+                        int off4[4];
+#pragma unroll
+                        for (int c = 0; c < 4; ++c) off4[c] = min(c, n - 1) * 16;
+                        float s4[4];
+                        row_dot_multi<TD, 4, false, STAGE_TQ>(wr, s_hq, off4, n, nb, lane, s4, s_grid);
+#pragma unroll
+                        for (int c = 0; c < 4; ++c)
+                            if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s4[c] * sd;
+                    } else {
+                        int off8[NC8];
+#pragma unroll
+                        for (int c = 0; c < NC8; ++c) off8[c] = min(c, n - 1) * 16;
+                        float s8[NC8];
+                        row_dot_multi<TD, NC8, false, STAGE_TQ>(wr, s_hq, off8, n, nb, lane, s8, s_grid);
+#pragma unroll
+                        for (int c = 0; c < NC8; ++c)
+                            if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s8[c] * sd;
                     }
                 }
             }

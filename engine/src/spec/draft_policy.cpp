@@ -15,8 +15,15 @@ namespace {
 // measured round times replace it). Between the RTX 5070's measured curves: +10 ms per token with every missed expert
 // on the CPU (bench/results/2026-09-27-spec/window-cost), flatter with the default CPU/DMA split.
 // (sizes 9-16, above the measured curves: +0.4 a token)
-constexpr double kShape[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6,
-                                                   4.0, 4.4, 4.8, 5.2, 5.6, 6.0, 6.4, 6.8};
+constexpr double kShape[DraftPolicy::kMaxT + 1] = {
+    0.00, 1.00, 1.17, 1.33, 1.42, 1.55, 1.70, 1.85, 2.00,
+    2.11, 2.21, 2.32, 2.42, 2.53, 2.64, 2.74, 2.85, 2.94,
+    3.04, 3.13, 3.23, 3.32, 3.41, 3.51, 3.60, 3.69, 3.79,
+    3.88, 3.97, 4.07, 4.16, 4.26, 4.35, 4.46, 4.57, 4.69,
+    4.80, 4.91, 5.03, 5.14, 5.25, 5.36, 5.47, 5.59, 5.70,
+    5.81, 5.93, 6.04, 6.15, 6.24, 6.34, 6.43, 6.53, 6.62,
+    6.71, 6.81, 6.90, 6.99, 7.09, 7.18, 7.28, 7.37, 7.46,
+    7.56, 7.65};
 constexpr double kCostAlpha = 0.1;    // EMA weight of a new round time
 constexpr double kTokAlpha = 0.05;    // EMA weight of a new MTP window outcome
 constexpr double kCalDecay = 0.995;   // the MTP probability -> acceptance table fades slowly
@@ -299,8 +306,8 @@ bool read_cost_file(const std::string& path, const std::string& key, CostFile& o
         }
         if (line.rfind("real ", 0) == 0) {
             int rb = -1;
-            unsigned m = 0;
-            if (std::sscanf(line.c_str(), "real %d %u", &rb, &m) != 2 || rb < 0 || rb >= CostLearner::kCtxBuckets) { why = "a malformed real mark"; return false; }
+            unsigned long long m = 0;
+            if (std::sscanf(line.c_str(), "real %d %llu", &rb, &m) != 2 || rb < 0 || rb >= CostLearner::kCtxBuckets) { why = "a malformed real mark"; return false; }
             out.real[(size_t) rb] = m;
             continue;
         }
@@ -393,15 +400,15 @@ bool write_cost_file(const std::string& path, const CostFile& c, std::string& wh
         if (c.reqs > 0) f << "reqs " << c.reqs << "\n";
         if (c.fresh) f << "fresh 1\n";
         for (int k = 0; k < CostLearner::kCtxBuckets; ++k) {
-            if (c.real[(size_t) k] != 0u) f << "real " << k << " " << c.real[(size_t) k] << "\n";
+            if (c.real[(size_t) k] != 0ull) f << "real " << k << " " << c.real[(size_t) k] << "\n";
             for (int t = 1; t <= CostLearner::kMaxT; ++t)
-                if ((c.real[(size_t) k] >> (t - 1) & 1u) && c.real_cost[(size_t) k][(size_t) t] > 0.0) {
+                if ((c.real[(size_t) k] >> (t - 1) & 1ull) && c.real_cost[(size_t) k][(size_t) t] > 0.0) {
                     std::snprintf(b, sizeof b, "%.4f", c.real_cost[(size_t) k][(size_t) t]);
                     f << "rc " << k << " " << t << " " << b << "\n";
                 }
             for (int t = 1; t <= CostLearner::kMaxT; ++t) {
                 const CalAcc& a = c.cal[(size_t) k][(size_t) t];
-                if (a.n <= 0 || (c.real[(size_t) k] >> (t - 1) & 1u)) continue;
+                if (a.n <= 0 || (c.real[(size_t) k] >> (t - 1) & 1ull)) continue;
                 std::snprintf(b, sizeof b, "%.4f", a.sum);
                 f << "cal " << k << " " << t << " " << a.n << " " << b;
                 if (a.nv == a.n)
@@ -436,7 +443,7 @@ void mark_learned_real(CostFile& cf) {
             const double v = std::round(tab[i] * 1000.0) / 1000.0;
             if (!(v > 0.0)) continue;   // never for a valid table; the size then stays not real (held, as before)
             tab[i] = v;
-            cf.real[(size_t) k] |= 1u << i;
+            cf.real[(size_t) k] |= 1ull << i;
             cf.real_cost[(size_t) k][i + 1] = v;
         }
     }
@@ -471,10 +478,14 @@ void DraftPolicy::set_fixed_costs(const double* ms, int n, int bucket) {
     }
 }
 
-void DraftPolicy::set_sizes(unsigned mask) { sizes_ = mask | 2u; }
+void DraftPolicy::set_sizes(uint64_t mask, uint64_t mask_hi) {
+    sizes_ = mask | 2ull;
+    sizes_hi_ = (mask == ~0ull && mask_hi == 0) ? ~0ull : mask_hi;
+}
 
 void DraftPolicy::disable(int t) {
-    if (t > 1 && t <= kMaxT) sizes_ &= ~(1u << t);
+    if (t > 1 && t < 64) sizes_ &= ~(1ull << t);
+    else if (t >= 64 && t <= kMaxT) sizes_hi_ &= ~(1ull << (t - 64));
 }
 
 int DraftPolicy::fit(int t) const {
@@ -700,13 +711,13 @@ void DraftPolicy::apply_table() {
         double sum = 0.0;
         int cnt = 0;
         for (int t = 2; t <= n; ++t)
-            if ((real_[(size_t) k] >> (t - 1) & 1u) && learned_[(size_t) k][(size_t) t] > 0.0) {
+            if ((real_[(size_t) k] >> (t - 1) & 1ull) && learned_[(size_t) k][(size_t) t] > 0.0) {
                 sum += real_cost_[(size_t) k][(size_t) t] / learned_[(size_t) k][(size_t) t];
                 ++cnt;
             }
         const double r = cnt > 0 ? sum / cnt : 1.0;
         for (int t = 1; t <= n; ++t) {
-            if (real_[(size_t) k] >> (t - 1) & 1u) cost_[(size_t) k][(size_t) t] = real_cost_[(size_t) k][(size_t) t];
+            if (real_[(size_t) k] >> (t - 1) & 1ull) cost_[(size_t) k][(size_t) t] = real_cost_[(size_t) k][(size_t) t];
             else cost_[(size_t) k][(size_t) t] = learned_[(size_t) k][(size_t) t] * (t >= 2 ? r : 1.0);
         }
         // more rows never cost less.  An inversion is repaired from the trusted side: a size that is only guessed (not real), or that sits below another real size, is
@@ -714,7 +725,7 @@ void DraftPolicy::apply_table() {
         // as a forward pass alone does, made one 20 ms 2-row price of the srv118 table the price of every size from 2 to 7 rows and the policy took 12-row windows);
         // a real size above an unreached next size is left, and the forward pass then lifts that guess to it
         for (int t = n - 1; t >= 1; --t) {
-            const bool real_t = real_[(size_t) k] >> (t - 1) & 1u, real_next = real_[(size_t) k] >> t & 1u;
+            const bool real_t = real_[(size_t) k] >> (t - 1) & 1u, real_next = (real_[(size_t) k] >> t) & 1ull;
             if (cost_[(size_t) k][(size_t) t] > cost_[(size_t) k][(size_t) t + 1] && (!real_t || real_next))
                 cost_[(size_t) k][(size_t) t] = cost_[(size_t) k][(size_t) t + 1];
         }
@@ -723,7 +734,7 @@ void DraftPolicy::apply_table() {
     }
 }
 
-void DraftPolicy::start_calibration(bool state_effect, const std::array<unsigned, kCtxBuckets>& real,
+void DraftPolicy::start_calibration(bool state_effect, const std::array<uint64_t, kCtxBuckets>& real,
                                     const std::array<std::array<CalAcc, kMaxT + 1>, kCtxBuckets>& cal,
                                     const std::array<std::array<double, kMaxT + 1>, kCtxBuckets>& real_cost, int reqs) {
     reqs_ = std::max(reqs, 0);
@@ -733,14 +744,14 @@ void DraftPolicy::start_calibration(bool state_effect, const std::array<unsigned
     real_cost_ = real_cost;
     for (int k = 0; k < kCtxBuckets; ++k)   // a mark without a cost (a damaged file) is no mark
         for (int t = 1; t <= kMaxT; ++t)
-            if ((real_[(size_t) k] >> (t - 1) & 1u) && !(real_cost_[(size_t) k][(size_t) t] > 0.0)) real_[(size_t) k] &= ~(1u << (t - 1));
+            if ((real_[(size_t) k] >> (t - 1) & 1ull) && !(real_cost_[(size_t) k][(size_t) t] > 0.0)) real_[(size_t) k] &= ~(1ull << (t - 1));
     apply_table();
     calib_dirty_ = false;
     calib_on_ = false;
     for (int k = 0; k < kCtxBuckets; ++k) {
         const int n = fixed_n_[(size_t) k];
         for (int t = 1; t <= n; ++t)
-            if (!(real_[(size_t) k] >> (t - 1) & 1u)) calib_on_ = true;
+            if (!(real_[(size_t) k] >> (t - 1) & 1ull)) calib_on_ = true;
     }
     // not calibrated: live costs decide, as without a table, until kCalibReqs requests have collected real rounds (a size real requests do not reach
     // would hold the table back for good)
@@ -760,7 +771,7 @@ void DraftPolicy::start_passive(const CostFile& cf, int n) {
     fixed_n_ = {};
     fixed_n_[0] = std::clamp(n, 1, kMaxT);
     for (int t = 1; t <= kMaxT; ++t)   // a mark without a cost (a damaged file) is no mark; a size past the table length is none
-        if ((real_[0] >> (t - 1) & 1u) && (!(real_cost_[0][(size_t) t] > 0.0) || t > fixed_n_[0])) real_[0] &= ~(1u << (t - 1));
+        if ((real_[0] >> (t - 1) & 1ull) && (!(real_cost_[0][(size_t) t] > 0.0) || t > fixed_n_[0])) real_[0] &= ~(1ull << (t - 1));
     reqs_ = std::max(cf.reqs, 0);
     held_table_ = true;
     fixed_ = false;
@@ -774,7 +785,7 @@ void DraftPolicy::take_over_passive() {
         const int n = fixed_n_[(size_t) k];
         for (int t = 1; t <= n; ++t) {
             double v;
-            if (real_[(size_t) k] >> (t - 1) & 1u) v = real_cost_[(size_t) k][(size_t) t];   // a real size: its own cost
+            if (real_[(size_t) k] >> (t - 1) & 1ull) v = real_cost_[(size_t) k][(size_t) t];   // a real size: its own cost
             else if (cost_n_[k][t] > 0 && cost_[k][t] > 0.0) v = cost_[k][t];                  // a size never reached 16 rounds: what the live estimator has now
             else {
                 bk_ = k;
@@ -819,7 +830,7 @@ void DraftPolicy::use_table() {
 void DraftPolicy::calib_add(int bucket, int t, double ms, double age) {
     static_assert(kCalibN <= CalAcc::kVals, "a size's rounds are all kept for the median");
     if (bucket < 0 || bucket >= kCtxBuckets || t < 1 || t > fixed_n_[(size_t) bucket]) return;
-    if (real_[(size_t) bucket] >> (t - 1) & 1u) return;
+    if (real_[(size_t) bucket] >> (t - 1) & 1ull) return;
     if (calib_fresh_only_ && age > CostLearner::kFreshS) return;   // the table is what rounds of the first seconds of a busy run cost
     double base = learned_[(size_t) bucket][(size_t) t];
     if (!(base > 0.0) && passive_) base = cost_n_[bucket][t] > 0 ? cost_[bucket][t] : 0.0;   // no learned table: the live cost of the size is the reference
@@ -842,7 +853,7 @@ bool DraftPolicy::calibrate(CostFile& cf, std::string& report) {
     for (int k = 0; k < kCtxBuckets; ++k) {
         const int n = fixed_n_[(size_t) k];
         for (int t = 1; t <= n; ++t) {
-            if (real_[(size_t) k] >> (t - 1) & 1u) continue;
+            if (real_[(size_t) k] >> (t - 1) & 1ull) continue;
             CalAcc& a = cal_[(size_t) k][(size_t) t];
             if (a.n < kCalibN) continue;
             double v = a.sum / a.n;   // a file from before the kept rounds: the mean
@@ -857,7 +868,7 @@ bool DraftPolicy::calibrate(CostFile& cf, std::string& report) {
                 else std::snprintf(b, sizeof b, "%s%d rows real %.2f", report.empty() ? "" : ", ", t, v);
                 report += b;
                 real_cost_[(size_t) k][(size_t) t] = v;
-                real_[(size_t) k] |= 1u << (t - 1);
+                real_[(size_t) k] |= 1ull << (t - 1);
                 replaced = true;
             }
             a = CalAcc{};   // replaced, or disturbed (rounds dropped, collected again)
@@ -868,7 +879,7 @@ bool DraftPolicy::calibrate(CostFile& cf, std::string& report) {
         apply_table();
         for (int k = 0; k < kCtxBuckets; ++k)
             for (int t = 1; t <= fixed_n_[(size_t) k]; ++t)
-                if (!(real_[(size_t) k] >> (t - 1) & 1u) && std::fabs(cost_[(size_t) k][(size_t) t] - before[(size_t) k][(size_t) t]) > 0.005) {
+                if (!(real_[(size_t) k] >> (t - 1) & 1ull) && std::fabs(cost_[(size_t) k][(size_t) t] - before[(size_t) k][(size_t) t]) > 0.005) {
                     std::snprintf(b, sizeof b, "%s%d rows (not real yet) %.2f -> %.2f", report.empty() ? "" : ", ", t, before[(size_t) k][(size_t) t], cost_[(size_t) k][(size_t) t]);
                     report += b;
                 }
@@ -890,7 +901,7 @@ bool DraftPolicy::calibrate(CostFile& cf, std::string& report) {
     calib_on_ = false;
     for (int k = 0; k < kCtxBuckets; ++k)
         for (int t = 1; t <= fixed_n_[(size_t) k]; ++t)
-            if (!(real_[(size_t) k] >> (t - 1) & 1u)) calib_on_ = true;
+            if (!(real_[(size_t) k] >> (t - 1) & 1ull)) calib_on_ = true;
     // the last size is calibrated, or kCalibReqs requests have not reached the rest: the table decides from the next round on
     if (held_table_ && (!calib_on_ || reqs_ >= kCalibReqs)) {
         if (passive_) {
