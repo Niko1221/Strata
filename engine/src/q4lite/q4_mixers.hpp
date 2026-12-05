@@ -30,6 +30,10 @@ public:
     virtual void checkpoint() {}                                    // snapshot of the state before a verify batch
     virtual bool rollback(int pos0, int n_keep, std::string&) { (void)pos0; (void)n_keep; return false; }
     virtual size_t state_bytes() const { return 0; }
+    // q4dev (conversation cache): the mixers' state at position pos as one host blob (GDN recurrent state + conv history of every GDN layer, the attention layers'
+    // attn_blob light / full) and back.  snap_io enqueues on s; the caller synchronises.  Loading sets every layer's position to pos and drops pending windows.
+    virtual size_t snap_bytes(int pos, bool full) const { (void)pos; (void)full; return 0; }
+    virtual bool snap_io(int pos, bool full, uint8_t* host, bool save, cudaStream_t s, std::string& err) { (void)pos; (void)full; (void)host; (void)save; (void)s; err = "snapshots: not supported"; return false; }
     // Q4-ELASTIC: the KV pools hold at least cells positions (elastic pools map more chunks, taken from the expert tier); call between forward() calls, nothing in flight
     virtual bool ensure_ctx(int cells, std::string& err) { (void)cells; (void)err; return true; }
     // after a run of CUDA-graph decode steps (the GDN layers were not called on the host): bring the GDN layers' host position counters to `pos`

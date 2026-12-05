@@ -47,6 +47,9 @@ public:
     bool init(const GpuModel& target, const EngineOptions& eo, cudaStream_t stream, std::string& err);
     void destroy();
     void reset();                       // empty KV cache (the next call starts at position 0)
+    // q4dev conversation cache: the drafter's KV pages and indexer state of [0, pos) as a host blob and back (a parked conversation keeps its drafts' context)
+    size_t kv_bytes(int pos) const;
+    bool kv_io(int pos, uint8_t* host, bool save, std::string& err);
 
     // n rows of (R, token): d_R [n][hc*D] device (target streams after the last layer, or the previous step's last_stream()); toks[i] = the token at position
     // pos0 + i + 1; row i sits at position pos0 + i.  Writes the KV of those positions.  When next_tok != nullptr the head runs on the LAST row and *next_tok is

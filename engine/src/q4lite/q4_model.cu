@@ -121,8 +121,13 @@ struct LoaderImpl {
         const Q4Cfg& c = m.cfg;
         const int D = c.D;
         const std::string lm = "model.language_model.";
-        if (!mat("lm_head.weight", c.V, D, m.head)) return false;
-        if (opt.embed_on_host) {
+        const int lb = opt.layer_begin, le = opt.layer_end < 0 ? c.n_layers : opt.layer_end;
+        m.layer_begin = lb;
+        m.layer_end = le;
+        if (opt.load_head && !mat("lm_head.weight", c.V, D, m.head)) return false;
+        if (!opt.load_embed) {
+            // a stage without the embedding
+        } else if (opt.embed_on_host) {
             const TensorInfo* t = find(lm + "embed_tokens.weight");
             if (!t) return false;
             if (!dry) {
@@ -137,13 +142,14 @@ struct LoaderImpl {
         } else if (!mat(lm + "embed_tokens.weight", c.V, D, m.embed)) {
             return false;
         }
-        if (m.embed.code != 8) { err = "embed_tokens is not S8_K"; return false; }
-        if (!hc(lm + "hyper_connection_mixer", m.mixer, false)) return false;
+        if (opt.load_embed && m.embed.code != 8) { err = "embed_tokens is not S8_K"; return false; }
+        if (opt.load_head && !hc(lm + "hyper_connection_mixer", m.mixer, false)) return false;
         m.layers.assign(c.n_layers, Layer{});
         for (int il = 0; il < c.n_layers; ++il) {
             Layer& L = m.layers[il];
             const std::string p = lm + "layers." + std::to_string(il);
             L.is_full = c.is_full[il] != 0;
+            if (il < lb || il >= le) continue;   // another stage's layer
             if (!hc(p + ".attn_hyper_connection", L.hc_attn, true) || !hc(p + ".mlp_hyper_connection", L.hc_mlp, true)) return false;
             if (L.is_full) {
                 AttnLayer& a = L.attn;
@@ -263,6 +269,24 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     cudaDeviceSynchronize();
     load_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return true;
+}
+
+uint64_t GpuModel::packed_need() {
+    std::vector<DevMat*> mats;
+    auto add = [&](DevMat& m) { if (m.p && m.code == 8 && m.cols % 64 == 0 && !m.qp) mats.push_back(&m); };
+    add(head);
+    add(mixer.down); add(mixer.up);
+    for (Layer& L : layers) {
+        add(L.hc_attn.down); add(L.hc_attn.up); add(L.hc_attn.inject);
+        add(L.hc_mlp.down); add(L.hc_mlp.up); add(L.hc_mlp.inject);
+        add(L.gdn.out);
+        add(L.attn.q); add(L.attn.k); add(L.attn.v); add(L.attn.o); add(L.attn.ix_qk);
+        add(L.moe.sh_down);
+        add(L.ple.key); add(L.ple.value);
+    }
+    uint64_t need = 0;
+    for (DevMat* m : mats) need += static_cast<uint64_t>(m->rows) * m->cols + static_cast<uint64_t>(m->rows) * (m->cols / 64) * 4;
+    return need;
 }
 
 bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
