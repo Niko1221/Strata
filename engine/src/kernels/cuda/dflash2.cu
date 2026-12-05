@@ -919,7 +919,12 @@ __global__ void __launch_bounds__(WARPS * 32) gemm_rows_kernel(Df2Segs segs, con
     for (int r = 0; r < R; ++r)
 #pragma unroll
         for (int c = 0; c < 8; ++c) acc[r][c] = 0.0f;
-#pragma unroll UNR
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 1200
+    constexpr int kEffUnr = (WARPS == 1 && R == 1 && UNR > 2) ? 2 : UNR;
+#else
+    constexpr int kEffUnr = UNR;
+#endif
+#pragma unroll kEffUnr
     for (int st = 0; st < steps; ++st) {
         int4 w[R];
         float dw[R];
@@ -1687,7 +1692,13 @@ bool df2_dev_is_sm80_plus(int dev) {
             (void) cudaGetLastError();
             return false;
         }
-        return strata::cc_major_of(major) >= 8;
+        if (strata::cc_major_of(major) < 8) return false;
+        cudaFuncAttributes fa{};
+        if (cudaFuncGetAttributes(&fa, attn_part_tc_kernel) != cudaSuccess || fa.binaryVersion < 80) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return true;
     });
 }
 

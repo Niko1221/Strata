@@ -873,15 +873,22 @@ static bool bf16_tc_enabled() {
         return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 1;
     }();
     if (env == 0) return false;
-    static int ok[64] = {};
+    static std::atomic<int> ok[64]{};
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
-    if (ok[dev] == 0) {
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    int st = ok[dev].load(std::memory_order_relaxed);
+    if (st == 0) {
         int ma = 0;
-        ok[dev] = (cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && strata::cc_major_of(ma) >= 8) ? 1 : -1;
-        if (ok[dev] < 0) cudaGetLastError();
+        cudaFuncAttributes fa{};
+        const bool good = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                          strata::cc_major_of(ma) >= 8 &&
+                          cudaFuncGetAttributes(&fa, bf16_gemm_tc_kernel<2>) == cudaSuccess &&
+                          fa.binaryVersion >= 80;
+        if (!good) (void) cudaGetLastError();
+        st = good ? 1 : -1;
+        ok[dev].store(st, std::memory_order_relaxed);
     }
-    return ok[dev] > 0;
+    return st > 0;
 #endif
 }
 

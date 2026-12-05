@@ -916,6 +916,12 @@ constexpr int MAX_NCOLS = STRATA_VERIFY_MAX_T > 16 ? 16 : (STRATA_VERIFY_MAX_T >
 // once per (row, block) and `apply` once per column, so adding columns adds only activation work. `apply` calls
 // the same impl functions, in the same order, with the same values as the ncols = 1 dot, which is what keeps
 // every column bitwise equal to it.
+#if defined(__HIPCC__) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 900))
+#define STRATA_PDL_RESTRICT_SM90 __restrict__
+#else
+#define STRATA_PDL_RESTRICT_SM90
+#endif
+
 struct Q5KTraits {
     using Block = Q5KBlock;
     [[maybe_unused]] static constexpr int TYPE = 13;   // ggml type
@@ -943,7 +949,7 @@ struct Q5KTraits {
         r.dm = bq5->dm;
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT bq8, int iqs) {
+    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT_SM90 bq8, int iqs) {
         int u[4];
         float d8[2];
 #pragma unroll
@@ -982,7 +988,7 @@ struct Q4KTraits {
         r.dm = bq4->dm;
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT bq8, int iqs) {
+    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT_SM90 bq8, int iqs) {
         int u[4];
         float d8[2];
 #pragma unroll
@@ -1016,7 +1022,7 @@ struct Q20Traits {
         }
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT x, int iqs) {
+    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT_SM90 x, int iqs) {
         const Q81Block* chunk = x + iqs;
         const int* q8 = reinterpret_cast<const int*>(chunk->qs);
         int sumi = 0;
@@ -1045,7 +1051,7 @@ struct Q3KTraits {
         r.scales = w->scales;
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT x, int iqs) {
+    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT_SM90 x, int iqs) {
         int u[4];
         float d8[4];
 #pragma unroll
@@ -1074,7 +1080,7 @@ struct Q6KTraits {
         r.d = w->d;
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT x, int iqs) {
+    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT_SM90 x, int iqs) {
         int u[2];
         float d8[2];
 #pragma unroll
@@ -1099,7 +1105,7 @@ struct IQ4XSTraits {
         r.dw = __half2float(w->d);
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT x, int iqs) {
+    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT_SM90 x, int iqs) {
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -1135,7 +1141,7 @@ struct SmallTraits<Q40Block, 4> {
         r.d = w->d;
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT x, int iqs) {
+    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT_SM90 x, int iqs) {
         int sumi = 0;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
@@ -1176,7 +1182,7 @@ struct SmallTraits<Q50Block, 4> {
         r.d = w->d;
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT x, int iqs) {
+    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT_SM90 x, int iqs) {
         int sumi = 0;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
@@ -1201,7 +1207,7 @@ struct SmallTraits<Q80Block, 8> {
         r.d0 = w->d;
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT x, int iqs) {
+    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT_SM90 x, int iqs) {
         int sumi = 0;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
@@ -1226,7 +1232,7 @@ struct SmallTraits<IQ4NLBlock, 4> {
         r.dw = __half2float(w->d);
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT x, int iqs) {
+    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT_SM90 x, int iqs) {
         const int* q8 = reinterpret_cast<const int*>(x->qs) + iqs;
         int sumi = 0;
 #pragma unroll

@@ -3919,18 +3919,20 @@ static bool hc_q8_sm120_q4_opt() {
     if (env == 0) return false;
     if (env > 0) return true;
     if (!strata::sm120_series()) return false;
-    static int ok[64] = {};
+    static std::atomic<int> ok[64]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
-    if (ok[dev] == 0) {
+    int st = ok[dev].load(std::memory_order_relaxed);
+    if (st == 0) {
         int ma = 0, mi = 0;
         const bool good = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                           cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
                           strata::is_sm120(ma, mi);
         if (!good) (void) cudaGetLastError();
-        ok[dev] = good ? 1 : -1;
+        st = good ? 1 : -1;
+        ok[dev].store(st, std::memory_order_relaxed);
     }
-    return ok[dev] > 0;
+    return st > 0;
 #endif
 }
 
@@ -4368,12 +4370,22 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     // High-wave coalesced INT8 TC path (default on sm_80+ CUDA; STRATA_HC_Q8_TC=0 disables, =1 uses fast down + TC up,
     // =2 uses TC down (336 CTAs, uint2 coalesced) + TC up (320 CTAs, uint4 coalesced)).
     const int tc_mode = hc_q8_tc_mode();
-#if defined(STRATA_Q4_OPT) && STRATA_GR_Q8_TC_SM80
+#if defined(STRATA_Q4_OPT)
     if constexpr (N == 2048 && HC == 4 && LR == 256) {
         static_assert(!(N == 2048 && HC == 4 && LR == 256) ||
                       ((LR / 32) <= WARPS && PR % 4 == 0 && (Q8_NKC * PR + Q8_NKC + HC + (LR / 32) + LR / 4) <= D),
                       "q4_lite HC Q8 scratch layout exceeds allocation");
-        if (tc_mode == 1 && (reinterpret_cast<uintptr_t>(ssg) & 15u) == 0 && hc_q8_sm120_q4_opt()) {
+        static const bool q4_sm80_bin = [] {
+#if defined(__HIPCC__)
+            return false;
+#else
+            cudaFuncAttributes fa{};
+            const bool ok = cudaFuncGetAttributes(&fa, gr_up_q8_tc_q4_8_kernel<1, false>) == cudaSuccess && fa.binaryVersion >= 80;
+            if (!ok) (void) cudaGetLastError();
+            return ok;
+#endif
+        }();
+        if (tc_mode == 1 && q4_sm80_bin && (reinterpret_cast<uintptr_t>(ssg) & 15u) == 0 && hc_q8_sm120_q4_opt()) {
             if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
             if constexpr (T <= 2) {
                 gr_down_q8_q4_kernel<T, 1, false><<<dim3(LR / WARPS + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
@@ -5085,6 +5097,9 @@ __global__ void __launch_bounds__(256) gr_wide_down_q8_ksplit_kernel(
     }
 #else
     (void) q8_down; (void) xn_q8; (void) down_part; (void) n_tok;
+#if defined(__CUDA_ARCH__)
+    __trap();
+#endif
 #endif
 }
 
@@ -5283,7 +5298,7 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
     }();
     if (env == 0 || n_tok <= kFusedGrMaxT || n_tok > 64) return false;
     if (a[0].q8_down == nullptr || a[0].q8_up == nullptr || a[0].lo == nullptr ||
-        (D % 32) != 0 || (LR % 32) != 0 || !dense_i8_tc_supported() || !dense_i8_tc_type_ok(8)) return false;
+        (D % 32) != 0 || (LR % 32) != 0 || (N % 256) != 0 || !dense_i8_tc_supported() || !dense_i8_tc_type_ok(8)) return false;
     const bool apply = a[0].apply;
     const bool has_inj = (a[0].q8_inject != nullptr || a[0].w_inject != nullptr) && a[0].inject_out != nullptr;
     const bool want_q8 = a[0].q8_mixed != nullptr;
@@ -5316,8 +5331,14 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
         const char* v = std::getenv("STRATA_HC_WIDE_DOWN_KS");
         return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 1;
     }();
+    static const bool down_ks_sm80_bin = [] {
+        cudaFuncAttributes fa{};
+        const bool ok = cudaFuncGetAttributes(&fa, gr_wide_down_q8_ksplit_kernel<8, 1, 2>) == cudaSuccess && fa.binaryVersion >= 80;
+        if (!ok) (void) cudaGetLastError();
+        return ok;
+    }();
     int dev_cc_maj = 0;
-    const bool use_down_ks = down_ks_env != 0 && scr.down_part != nullptr &&
+    const bool use_down_ks = down_ks_env != 0 && down_ks_sm80_bin && scr.down_part != nullptr &&
                              (((uintptr_t) a[0].q8_down & 15u) == 0) &&
                              ((D / 32) % (kWideDownKS * 8) == 0) &&
                              cudaDeviceGetAttribute(&dev_cc_maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&

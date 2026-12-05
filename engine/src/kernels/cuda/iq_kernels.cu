@@ -5,6 +5,7 @@
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/q4_opt.hpp"
@@ -2281,9 +2282,10 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
         }
     }
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    // q4_lite (n_embd=2048 -> xb=64) IQ4_XS (TG=23): stage up to 4 group entries in smem (9 KB) to avoid scattered
-    // global q8_1 reads in Wide-64 windows without exceeding the baseline register budget (0 new sm_120 spills).
-    if constexpr (!kTqType<TG> && TG == 23) {
+    // q4_lite (n_embd=2048 -> xb=64) IQ4_XS (TG=23) on sm_120+ wide builds: stage up to 4 group entries in smem (9 KB)
+    // to avoid scattered global q8_1 reads in Wide-64 windows without spilling on flash_next or < sm_120.
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200
+    if constexpr (!kTqType<TG> && TG == 23 && strata::core::kCompiledGeometry.n_embd == 2048 && strata::kernels::kWindowMaxT > 8) {
         if (xb == 64) {
             constexpr int NC4 = 4;
             __shared__ uint32_t s_xq64[NC4 * 64 * 9];
@@ -2335,6 +2337,7 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
             return;
         }
     }
+#endif
     // cc 6.0 trellis experts (staged codebook): a block takes the row chunks blockIdx.x, + gridDim.x, ... so the 4 KB
     // codebook staging above is paid once for several chunks (the launch shrinks the grid to match); every other
     // launch has one chunk per block and this is the single pass it always was
@@ -2708,7 +2711,8 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                     }
                 }
             }
-        } else if constexpr (!SUB_DOWN) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+        } else if constexpr (!SUB_DOWN && strata::core::kCompiledGeometry.n_ff == 512) {
             if (hb == 16) {
                 constexpr int NC4 = GRP_NC;
                 const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
@@ -2755,6 +2759,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                         if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c] * sd;
                 }
             }
+#endif
         } else if (valid_r) {
             for (int e = e0; e < e1; e += GRP_NC) {
                 const int n = min(GRP_NC, e1 - e);

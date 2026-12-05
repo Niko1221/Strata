@@ -17461,7 +17461,7 @@ int main(int argc, char** argv) {
             if (!batch_snap_on || extra <= 0) return extra;
             const int nrow = 1 + extra;
             // Tight canonical row ladder keeps captured CUDA graph count tiny (4x4=16 max for 2 sessions -> ZERO capture storm!)
-            static constexpr int kLad[] = {1, 4, 8, 16, 24, 32};
+            static constexpr int kLad[] = {1, 4, 8, 16, 24, 32, 48, 64};
             int best = 1;
             for (int v : kLad) {
                 if (v <= nrow && v - 1 <= max_extra) best = v;
