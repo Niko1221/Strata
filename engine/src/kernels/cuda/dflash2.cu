@@ -5,6 +5,7 @@
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/per_device_flag.hpp"
+#include "strata/core/sm120_series.hpp"
 #include "s26_tsum.cuh"
 
 #if !defined(__HIPCC__)
@@ -1669,6 +1670,42 @@ __global__ void tap_gr_kernel(const float* __restrict__ R, int64_t R_stride, con
     out[(size_t) r * out_stride + i] = (rs + bo[(size_t) r * bo_stride + i] * wsum) / (float) hc;
 }
 
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+bool df2_current_dev(int& dev) {
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+}
+
+bool df2_dev_is_sm80_plus(int dev) {
+    static strata::core::PerDeviceFlag<> sm80_dev;
+    return sm80_dev.get(dev, [](int d) {
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return strata::cc_major_of(major) >= 8;
+    });
+}
+
+bool df2_dev_is_sm120(int dev) {
+    if (strata::qwen_defaults_026() || !strata::sm120_series()) return false;
+    static strata::core::PerDeviceFlag<> sm120_dev;
+    return sm120_dev.get(dev, [](int d) {
+        int maj = 0, mnr = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return strata::is_sm120(maj, mnr);
+    });
+}
+#endif
+
 }  // namespace
 
 void df2_tap_gr(const float* R, int64_t R_stride, const float* bo, int64_t bo_stride, const float* inject, int64_t inj_stride, float* out, int64_t out_stride,
@@ -1719,18 +1756,13 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
         attn_part_wmma_gfx11_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, tag, epoch, causal);
         check("attn_part_wmma_gfx11");
     } else
-#elif !defined(__HIPCC__)
-    static const bool tc_ok = [] {
+#elif !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    static const bool tc_env_ok = [] {
         if (const char* e = std::getenv("STRATA_DF2_ATTN_TC"); e && e[0] == '0') return false;
-        int dev = 0, major = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        return major >= 8;
+        return true;
     }();
-    if (tc_ok) {
+    int dev = 0;
+    if (tc_env_ok && df2_current_dev(dev) && df2_dev_is_sm80_plus(dev)) {
         attn_part_tc_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, g_attn_variant, tag, epoch, causal);
         check("attn_part_tc");
     } else
@@ -1781,8 +1813,9 @@ void df2_iota_pos(int32_t* pos, int32_t pos0, int rows, void* stream) {
 void df2_gemm_variant(int v) { g_gemm_variant = v; }
 void df2_attention_variant(int v) { g_attn_variant = v; }
 
-// The Q4_0 variant by matrix size (rows = all the launch's output rows).  17 (two warps a block, two rows a warp, unroll 2): dflash2_gemm_bench q4 best on l620 (sm_120,
-// 110 SMs) for every matrix, within 0-2 us of the best on a 188-SM RTX PRO 6000.  gfx12 (R9700, gfx1201, p620, 8 columns, cold weights, two bench runs): the same shape with unroll 1
+// The Q4_0 variant by matrix size (rows = all the launch's output rows).  Default 17 (two warps a block, two rows a warp, unroll 2) on non-sm_120 CUDA.
+// On sm_120 (RTX 50 / RTX PRO Blackwell, gated on STRATA_SM120_PERF and not STRATA_DEFAULTS=026, strictly excluding sm_121 GB10): 31 (1w x 1r, unroll 1)
+// <=3072: v31 (1w x 1r), <=6144: v40, >6144: v45 (1w x 8r) (measured bitwise winners across all 16 Qwen4 & Flash-Next shapes on sm_120).  gfx12 (R9700, gfx1201, p620, 8 columns, cold weights, two bench runs): the same shape with unroll 1
 // (26) is 25-45% faster on every matrix of 1000 rows and more (gate+up 56 -> 44.5 us, down 39 -> 23.4, qkv 26.8 -> 21.4, o 23.6 -> 14.9, fc 61.5 -> 35.2, kv 15.2 -> 10.0), and one
 // warp a row with unroll 1 (31) is 2x faster on the 256 and 640 row matrices (akp / mkp 12.1 -> 6.3 us, selector 11.1 -> 5.2); all bitwise the same results.
 static int df2_q4_auto(int rows) {
@@ -1796,6 +1829,13 @@ static int df2_q4_auto(int rows) {
                (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) || strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName));
     });
     if (rdna34) return rows <= 640 ? 31 : 26;
+#elif !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    int dev = 0;
+    if (df2_current_dev(dev) && df2_dev_is_sm120(dev)) {
+        // Measured RTX 5090 (sm_120) bitwise winners across all 16 Qwen4 & Flash-Next shapes:
+        // <=3072: v31 (1w x 1r), <=6144: v40, >6144: v45 (1w x 8r).
+        return rows <= 3072 ? 31 : rows <= 6144 ? 40 : 45;
+    }
 #endif
     (void) rows;
     return 17;
@@ -1803,6 +1843,25 @@ static int df2_q4_auto(int rows) {
 #ifndef DF2_Q4_AUTO
 #define DF2_Q4_AUTO(rows) df2_q4_auto(rows)
 #endif
+
+// The Q8_0 variant by matrix size (rows = all the launch's output rows).  On sm_120 (RTX 50 / RTX PRO Blackwell,
+// gated on STRATA_SM120_PERF and not STRATA_DEFAULTS=026, strictly excluding sm_121 GB10): eliminate the rows >= 15000
+// cliff that dropped Qwen4 gate+up (12288 rows) into legacy gemm8_kernel<4>, and use 1w x 1r (variant 25) for small
+// matrices (rows <= 640) so 256-row matrices emit 256 CTAs instead of 64.  All variants are bitwise identical.
+static int df2_q8_auto(int rows) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    int dev = 0;
+    if (df2_current_dev(dev) && df2_dev_is_sm120(dev)) {
+        // Measured RTX 5090 (sm_120) bitwise winners across all 16 Qwen4 & Flash-Next shapes:
+        // <=3072: v24 (1w x 1r u2, 0 spill), >3072: v26 (1w x 1r u8, 0 spill; eliminates 12288-row cliff).
+        return rows <= 3072 ? 24 : 26;
+    }
+#endif
+    return rows <= 1024  ? 20
+         : rows <= 3072  ? 13
+         : rows >= 15000 ? 10
+                         : (rows % 32 == 0 ? 1 : 2);
+}
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream) {
     if (n < 1 || n > 3 || n_in % 512 != 0 || ncols < 1) throw std::invalid_argument("df2_gemm: unsupported shape");
     Df2Segs segs;
@@ -1818,17 +1877,9 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     const int8_t* xqp = static_cast<const int8_t*>(xq);
     cudaStream_t st = (cudaStream_t) stream;
     if (ncols > 8) {
-#if !defined(__HIPCC__)
-        static const bool batch_tc_ok = [] {
-            int dev = 0, major = 0;
-            if (cudaGetDevice(&dev) != cudaSuccess ||
-                cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
-                (void) cudaGetLastError();
-                return false;
-            }
-            return major >= 8;
-        }();
-        if (batch_tc_ok && (rows & 15) == 0) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+        int dev = 0;
+        if ((rows & 15) == 0 && df2_current_dev(dev) && df2_dev_is_sm80_plus(dev)) {
             const dim3 grid((unsigned) (rows / 16), (unsigned) ((ncols + 63) / 64));
             if (mats[0].q4) {
                 gemm_batch_tc_kernel<true><<<grid, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
@@ -1852,27 +1903,24 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         }
         return;
     }
-#if !defined(__HIPCC__)
-    static const bool tc_gemm_ok = [] {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    static const bool tc_gemm_env = [] {
         const char* e = std::getenv("STRATA_DF2_GEMM_TC");
         if (e == nullptr || e[0] == '\0' || e[0] == '0') return false;
-        int dev = 0, major = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        return major >= 8;
+        return true;
     }();
-    if (tc_gemm_ok && g_gemm_variant == 0 && ncols >= 2 && rows >= 1024 && (rows & 15) == 0) {
-        if (mats[0].q4) {
-            gemm_tc_kernel<true><<<rows / 16, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
-            check("gemm4_tc");
-        } else {
-            gemm_tc_kernel<false><<<rows / 16, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
-            check("gemm8_tc");
+    if (tc_gemm_env && g_gemm_variant == 0 && ncols >= 2 && rows >= 1024 && (rows & 15) == 0) {
+        int dev = 0;
+        if (df2_current_dev(dev) && df2_dev_is_sm80_plus(dev)) {
+            if (mats[0].q4) {
+                gemm_tc_kernel<true><<<rows / 16, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
+                check("gemm4_tc");
+            } else {
+                gemm_tc_kernel<false><<<rows / 16, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
+                check("gemm8_tc");
+            }
+            return;
         }
-        return;
     }
 #endif
     if (mats[0].q4) {   // the Q4_0 pack: 4 warps a block when the rows allow, else 2; the rows-a-warp variants (bitwise the same results) by matrix size
@@ -1924,13 +1972,11 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         check("gemm4");
         return;
     }
-    static const int tune = [] { const char* e = std::getenv("STRATA_DF2_GEMM"); return e ? std::atoi(e) : 1; }();   // 1 (default): rows a warp by matrix size, bitwise the same results; 0: 8 rows a warp as before
-    const int variant = g_gemm_variant != 0 ? g_gemm_variant
-                        : tune == 0         ? (rows % 32 == 0 ? 1 : 2)
-                        : rows <= 1024      ? 20
-                        : rows <= 3072      ? 13
-                        : rows >= 15000     ? 10
-                                            : (rows % 32 == 0 ? 1 : 2);
+    static const int tune = [] { const char* e = std::getenv("STRATA_DF2_GEMM"); return e ? std::atoi(e) : 1; }();   // 1 (default): auto table by matrix size, bitwise the same results; 0: legacy 8 rows a warp (gemm8_kernel); 2..26: force that variant for every matrix
+    const int variant = g_gemm_variant != 0       ? g_gemm_variant
+                        : tune == 0               ? (rows % 32 == 0 ? 1 : 2)
+                        : tune >= 2 && tune <= 26 ? tune
+                                                  : df2_q8_auto(rows);
 #define DF2_ROWS_CASE(V, W, R, U) case V: gemm_rows_kernel<W, R, U><<<(rows / 8) * (8 / R) / W, W * 32, 0, st>>>(segs, xqp, xd, n_in, ncols); break;
     switch (variant) {
         DF2_ROWS_CASE(10, 4, 4, 2)
@@ -1947,6 +1993,9 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         DF2_ROWS_CASE(21, 8, 1, 8)
         DF2_ROWS_CASE(22, 8, 2, 4)
         DF2_ROWS_CASE(23, 2, 1, 4)
+        DF2_ROWS_CASE(24, 1, 1, 2)
+        DF2_ROWS_CASE(25, 1, 1, 4)
+        DF2_ROWS_CASE(26, 1, 1, 8)
         case 3: gemm8_kernel<2, false><<<rows / 16, 64, 0, st>>>(segs, xqp, xd, n_in, ncols); break;
         case 4: gemm8_kernel<1, true, 2><<<rows / 8, 32, 0, st>>>(segs, xqp, xd, n_in, ncols); break;
         case 5: gemm8_kernel<2, true, 1><<<rows / 16, 64, 0, st>>>(segs, xqp, xd, n_in, ncols); break;

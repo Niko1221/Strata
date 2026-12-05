@@ -6360,7 +6360,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dflash2.cu",
-     "line": 1908,
+     "line": 1952,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6381,7 +6381,7 @@
    "last_date": "2026-11-17",
    "status": "default",
    "owner": "kernels/cuda",
-   "note": "[auto] tunable with a built-in default 1 (src/kernels/cuda/dflash2.cu:1080)",
+   "note": "DFlash2 Q8 GEMM variant selector: unset/1 = auto table by row count (sm_120 table gated on STRATA_SM120_PERF and not STRATA_DEFAULTS=026), 0 = legacy 8-rows-per-warp gemm8_kernel, 2..26 = force exact variant (engine/src/kernels/cuda/dflash2.cu:1952).",
    "retire_after": "",
    "retired_in": ""
   },
