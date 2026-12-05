@@ -1836,7 +1836,7 @@ class StrataEngine:
                     self._yielded = (int(f[1]), int(f[2]))
             elif line.startswith("ERR"):
                 self._ctl_erred = True                   # #1059: the engine refused it and is idle: no DONE follows
-                self._raise_if_fatal_gpu(line)
+                self._raise_if_engine_ending_error(line)
                 raise ValueError(line[4:].strip())
             if line.startswith("DONE") and self._ctl_mode == "solo":
                 self._ctl_result = ("done", None)
@@ -1902,11 +1902,22 @@ class StrataEngine:
                         self.last["drafts_offered"] = (self.last.get("drafts_offered") or 0) + int(offered)
                         self.last["drafts_accepted"] = (self.last.get("drafts_accepted") or 0) + int(accepted)
 
-    def _raise_if_fatal_gpu(self, line: str) -> None:
-        """#4350: the engine's ERR line "fatal GPU error: ..." means it is ending (its GPU context is gone).  The request in flight fails
-        as an engine death (a 503 the client can send again), not as a bad request (400), and the engine counts as ended, so the next
-        request starts it again at once instead of finding a closed pipe."""
+    def _raise_if_engine_ending_error(self, line: str) -> None:
+        """An ERR that ends the engine is a 503, not a bad request; the next request can restart it (#4350, #8128)."""
         text = line[4:].strip()
+        if getattr(self, "q4s_engine", False) and text.startswith("forward: "):
+            # q4-lite's serve protocol exits after a failed forward, unlike a
+            # request refusal (ERR unsupported key, etc.), which keeps serving.
+            # These CUDA device faults leave the context unusable and should
+            # also enter the existing fatal-GPU restart circuit breaker.
+            self.ended = True
+            fatal = ("an illegal memory access was encountered", "unspecified launch failure",
+                     "device-side assert", "misaligned address", "an illegal instruction was encountered")
+            if any(reason in text.lower() for reason in fatal):
+                self.last_err = "fatal GPU error: " + text
+                raise EngineDied("the GPU reported a fatal error and the engine ended: " + text[:200])
+            self.last_err = text
+            raise EngineDied("the q4-lite engine ended after " + text[:200])
         if not text.startswith("fatal GPU error"):
             return
         self.last_err = text
@@ -3030,7 +3041,7 @@ class StrataEngine:
                     return
                 elif line.startswith("ERR"):
                     done = True
-                    self._raise_if_fatal_gpu(line)
+                    self._raise_if_engine_ending_error(line)
                     self._swallow_trailing_done(lines_q)  # an engine that ended the request on ERR may still print its DONE
                     raise ValueError(line[4:].strip())
         finally:
