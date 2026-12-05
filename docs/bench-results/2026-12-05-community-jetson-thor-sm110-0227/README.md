@@ -134,3 +134,16 @@ Nothing is widened silently here: the numbers are reported so the maintainers ca
 way). In the ordinary test build the guard is skipped rather than failed - `ctest -R spill` on this machine
 reported `check_cuda_spills_unit Passed` and `cuda_spill_guard ***Skipped` ("no release CUDA library … here") - so
 this does not redden the suite on an ARM build; it means the guard is not yet watching the two ARM architectures.
+
+## What raw data is in this folder
+
+Every table above is built from the bench tool's own JSON. What is kept per arm:
+
+| pass | raw per-request data | the tool's summary JSON |
+| --- | --- | --- |
+| the controlled rounds (`iq3s-switch-ab/paired/`, `hy4-sq64/arms/p1-*`, `p2-*`, `r1-*`, `r2-*`, `fat-base`) | `results.json` kept, one line compacted, with the `telemetry_samples` arrays replaced by a `telemetry_samples_omitted` count (they are per-second device polls, not the numbers the tables use) | yes |
+| the single-round first passes (`iq3s-switch-ab/arms/`, `hy4-sq64/arms/*.json`) | not kept — these rows are labelled single-round / not controlled in the sections above | yes |
+| the standard suite (`qwen36-32k-standard/`) | `outputs.jsonl` kept as written by the tool | yes |
+
+So the pair-of-rounds evidence is complete and the exploratory single runs are summaries; a re-run of the latter is
+reproduced by the commands in the sections above rather than by their raw per-request records.
