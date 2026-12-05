@@ -66,6 +66,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/megakernel.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
+#include "strata/kernels/vhead_q6k16.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/kernels/native_gr_postops.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
@@ -203,6 +204,16 @@ inline bool g_qdedup() { static const bool on = [] { const char* v = std::getenv
 // fork F4 (Eddoursul): 2-4 token dense projections read an interleaved copy of the q8_1 activations (bitwise the same
 // outputs); STRATA_MMVQ_IL=0 keeps native_mmvq's multi-column kernels
 inline bool g_mmvq_il() { static const bool on = [] { const char* v = std::getenv("STRATA_MMVQ_IL"); return v == nullptr || v[0] != '0'; }(); return on; }
+// dec2: the head of a window wider than kFusedGrMaxT (the q4_lite build only; STRATA_HEAD_WIDE=0 keeps the chunks)
+inline bool head_wide_on() {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+    static const bool on = [] { const char* v = std::getenv("STRATA_HEAD_WIDE"); return v == nullptr || v[0] != '0'; }();
+    return on;
+#else
+    return false;
+#endif
+}
+inline bool head_onecall() { static const bool on = [] { const char* v = std::getenv("STRATA_HEAD_ONECALL"); return v != nullptr && v[0] == '1'; }(); return on; }
 // STRATA_SELECT_LONG=1 (opt-in): a window graph past select_long_at() cells takes the long-context QSA select
 // (qsa_block_topk_long's multi-CTA top-k through topk_scratch_, qsa_block_scores_long's shuffle-free decode scorer;
 // both compute capability 6.x by default, the same ids and score bits).  Each costs ~6 more kernels a call, which only
@@ -1304,6 +1315,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, qcols));
         sh_xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, qcols));
         xil_ = b.take<uint8_t>(strata::kernels::native_q8_1_il_bytes(max_in, std::max(4, qcols)));   // 147-verify: 5-8 columns too
+        if (qcols > 8) head_il16_ = b.take<uint8_t>(strata::kernels::vhead_q6k16_il_bytes((int) N) + 64);   // dec2: the one-pass head
         qkv_L_ = b.take<float>(nG * T * C); h_L_ = b.take<float>(nG * T * C);
         gate_L_ = b.take<float>(nG * T * HV); beta_L_ = b.take<float>(nG * T * HV);
         z_ = b.take<float>(T * ZV); y_ = b.take<float>(T * ZV); y_dummy_ = b.take<float>(T * ZV);
@@ -3584,17 +3596,27 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         static const bool logits_dump = std::getenv("STRATA_LOGITS_DUMP") != nullptr;
         const bool use_bitplane = head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
                                   T <= 16 && (head_->type() == 8 || T >= 4) && !logits_dump;
-      for (int h0 = 0; h0 < T; h0 += kFusedGrMaxT) {
-        const int HT = std::min(T - h0, kFusedGrMaxT);   // this chunk's columns: h0 .. h0 + HT
+        // dec2 (q4_lite, a window wider than kFusedGrMaxT): the Q8_0 final mixer reads all T columns in one call (the
+        // one-pass wide read where it applies, else its own slices: the same values) and the head's matvec then runs
+        // in column groups of at most kFusedGrMaxT from the one q8_1 image (STRATA_HEAD_ONECALL=1: one native_mmvq of
+        // T columns); STRATA_HEAD_WIDE=0 keeps the chunks of kFusedGrMaxT for both.  Gated by the build only, not the card:
+        // it calls the kernels the chunks call, on the same columns in groups of at most kFusedGrMaxT (bitwise by
+        // construction); the one-pass kernels it reaches check the card themselves (hc_wide_on, vhead_q6k16_supported)
+        const bool mix_q8_all = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && head_ != nullptr && head_->loaded();
+        const bool head_wide = head_wide_on() && T > kFusedGrMaxT && T <= strata::kernels::kFusedGrWideT && mix_q8_all &&
+                               !use_bitplane && !head_->is_split();
+        const int head_step = head_wide ? T : kFusedGrMaxT;
+      for (int h0 = 0; h0 < T; h0 += head_step) {
+        const int HT = std::min(T - h0, head_step);   // this chunk's columns: h0 .. h0 + HT
         // S25 (STRATA_HC_Q8=1): the final mixer from the GGUF's Q8_0 projections too, through the same multi read
         // (no pending write, no inject)
-        const bool mix_q8 = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && head_ != nullptr && head_->loaded();
+        const bool mix_q8 = mix_q8_all;
         bool q8_head = false;   // the fused read wrote the head's q8_1 activation image (xq_) itself
         strata::dispatch::notef("head: final mixer q8=%ld fuse_head_gr=%ld native_head=%ld", (long) mix_q8, (long) fuse_head_gr, (long) (head_ != nullptr && head_->loaded()));
         if (head_ != nullptr && head_->loaded())   // the head matrix itself is counted by native_mmvq / native_mmvq_il (n_out = the vocabulary)
             strata::dispatch::notef("head: type %ld, T=%ld columns, vocabulary %ld", (long) head_->type(), (long) T, (long) n_vocab_);
         if (mix_q8) {
-            FusedGrArgs fa[kFusedGrMaxT];
+            FusedGrArgs fa[strata::kernels::kFusedGrWideT];
             for (int t = h0; t < h0 + HT; ++t) {
                 FusedGrArgs& a = fa[t - h0];
                 a.R = Rt(t); a.R_out = Rt(t); a.apply = false;
@@ -3670,6 +3692,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
                                                                            nf_dst, strata::kernels::kNonfiniteBlocks)) {
                     head_bitplane_used_ = true;
+                } else if (head_wide && !head_onecall()) {   // the head's column groups from the one q8_1 image
+                    // dec2: a Q6_K head in one pass over the matrix (vhead_q6k16: each column bitwise the group's)
+                    const bool one_pass = head_->type() == 14 && head_il16_ != nullptr &&
+                                          strata::kernels::vhead_q6k16(head_->weights(), xq_, head_il16_, hl, (int) N,
+                                                                       (int) n_vocab_, HT, cs);
+                    for (int c0 = 0; !one_pass && c0 < HT; c0 += kFusedGrMaxT) {
+                        const int CT = std::min(HT - c0, kFusedGrMaxT);
+                        const uint8_t* xc = xq_ + (size_t) c0 * (N / 32) * 36;
+                        float* const hc = hl + (size_t) c0 * (size_t) n_vocab_;
+                        if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), CT, (int) n_vocab_)) {
+                            if (CT >= 2) strata::kernels::native_q8_1_interleave(xc, xil_, (int) N, CT, cs);
+                            strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xc, xil_, hc, (int) N,
+                                                            (int) n_vocab_, CT, cs);
+                        } else {
+                            native_mmvq(head_->type(), head_->weights(), xc, hc, (int) N, (int) n_vocab_, CT, cs);
+                        }
+                    }
                 } else if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
                     if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs);
                     strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,

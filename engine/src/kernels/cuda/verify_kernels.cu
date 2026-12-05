@@ -3,6 +3,7 @@
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/gdn_pairing.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/core/geometry.hpp"
@@ -209,6 +210,35 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restric
                                                           float* __restrict__ beta, int n, int h_v, int T, int fast) {
     gdn_ab_body<MAX_T, EXACT_T>(blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T, fast);
 }
+
+#if !defined(__HIPCC__) && defined(STRATA_Q4_OPT) && STRATA_VERIFY_MAX_T > 8
+// dec2: a window's gates (2..16 tokens) with one token a block row (blockIdx.y): the window's (2 * h_v + 1) / 2 blocks each ran up to 16
+// tokens' dot chains one after the other.  Every token's chain is gdn_ab_body's (explicit fmaf, pass ascending, the same warp
+// sum and epilogue): the same bits (gdn_ab_wide_parity).
+__global__ void __launch_bounds__(64) gdn_ab_tok_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
+                                                        const uint16_t* __restrict__ wb, const float* __restrict__ dt,
+                                                        const float* __restrict__ ssm_a, float* __restrict__ gate,
+                                                        float* __restrict__ beta, int n, int h_v, int fast) {
+    const int t = (int) blockIdx.y;
+    gdn_ab_body<1, true>(blockIdx.x, x + (size_t) t * n, wa, wb, dt, ssm_a, gate + (size_t) t * h_v, beta + (size_t) t * h_v,
+                         n, h_v, 1, fast);
+}
+static bool gdn_ab_wide_on() {   // CUDA sm_86, q4_lite, STRATA_GDN_AB_WIDE != 0
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_GDN_AB_WIDE");
+        if ((v != nullptr && v[0] == '0') || !strata::core::q4_opt_enabled()) return false;
+        int dev = 0, ma = 0, mi = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return ma == 8 && mi == 6;
+    }();
+    return on;
+}
+#endif
 
 // 143-amdk (STRATA_FUSE_CONVAB): the conv + L2 norm and the a/b projections in ONE launch.  They read different inputs (the qkv
 // projection and the layer input) and write different outputs, so they only share a node: blocks [0, conv) run the conv body,
@@ -1308,6 +1338,14 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
     }
     const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
     cudaStream_t st = (cudaStream_t) stream;
+#if !defined(__HIPCC__) && defined(STRATA_Q4_OPT) && STRATA_VERIFY_MAX_T > 8
+    if (n_tok >= 2 && gdn_ab_wide_on()) {
+        gdn_ab_tok_kernel<<<dim3(blocks, (unsigned) n_tok), 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v,
+                                                                        gdn_ab_fast());
+        check("gdn_ab_multi (a token a block row)");
+        return;
+    }
+#endif
     switch (n_tok) {
         case 1: gdn_ab_multi_kernel<1, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
         case 2: gdn_ab_multi_kernel<2, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;

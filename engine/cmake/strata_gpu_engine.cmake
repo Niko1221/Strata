@@ -88,6 +88,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/kv_stream.cu
                           src/kernels/cuda/kv_q4.cu
                           src/kernels/cuda/fused_gr.cu
+                          src/kernels/cuda/vhead_q6k16.cu
                           src/kernels/cuda/cvec.cu
                           src/kernels/cuda/qsa_decode_attn.cu
                           src/kernels/cuda/qsa_prompt_attn.cu
@@ -1158,6 +1159,26 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(gr_multi_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(gr_multi_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME gr_multi_parity COMMAND gr_multi_parity)
+  # the one-pass Q8_0 hyper-connection read of 9..16 tokens against the one-token reads (bitwise), and its time against the slices
+  add_executable(hc_wide_parity src/kernels/hc_wide_parity.cpp)
+  target_include_directories(hc_wide_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(hc_wide_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME hc_wide_parity COMMAND hc_wide_parity)
+  # the verify head's one-pass Q6_K matvec of 9..16 columns against the groups of 8 it replaces (bitwise), and its time
+  add_executable(vhead_q6k16_parity src/kernels/vhead_q6k16_parity.cpp)
+  target_include_directories(vhead_q6k16_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(vhead_q6k16_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME vhead_q6k16_parity COMMAND vhead_q6k16_parity)
+  # a wide window's 9..16 indexer queries: two multi-kernel calls against block_scores_kernel (bitwise), and their time
+  add_executable(qsa_scores_wide_parity src/kernels/qsa_scores_wide_parity.cpp)
+  target_include_directories(qsa_scores_wide_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(qsa_scores_wide_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME qsa_scores_wide_parity COMMAND qsa_scores_wide_parity)
+  # a wide window's GDN gates a token a block row against the kernel they replace (bitwise), and their time
+  add_executable(gdn_ab_wide_parity src/kernels/gdn_ab_wide_parity.cpp)
+  target_include_directories(gdn_ab_wide_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(gdn_ab_wide_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME gdn_ab_wide_parity COMMAND gdn_ab_wide_parity)
   # STRATA_HC_PERSIST=1: the persistent hyper-connection read against the default multi read (bounded, two runs bitwise),
   # and with the variable unset it never runs (a skip where the card cannot hold its 80 blocks, and on CUDA)
   add_executable(hc_persist_parity src/kernels/hc_persist_parity.cpp)

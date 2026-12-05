@@ -12,6 +12,7 @@
 //     64-row x 64-token INT8 Tensor Core tiles reading quantized GGUF weight blocks directly (no global FP16 weight
 //     dequantization round-trip).
 #include "strata/kernels/dense_i8_tc.hpp"
+#include "strata/core/q4_opt.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -985,8 +986,8 @@ __device__ __forceinline__ void eval_kchunk_tc_smem(
 //   - Compute phase: warp w (0..7) owns sub-block b = w (32 elements of the 256-elem superblock), executing just ONE
 //     mma.m16n8k32.s8 (or two m16n8k16 for Q6_K) per 8-token tile!
 //   - Epilogue: single warp-reduction across the 8 warps at the very end of the K loop!
-template <int GTYPE, int NTILES>
-__global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
+template <int GTYPE, int NTILES, bool PF = false, int NW = 8>
+__global__ void __launch_bounds__(NW * 32) dense_i8_tc_decode_ksplit_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T) {
 #if STRATA_DENSE_I8_SM80
@@ -1015,16 +1016,131 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
     __shared__ float s_xs[kNeedXs ? (MAX_T * 8 * kXsMul) : 1];
     __shared__ alignas(16) uint32_t s_w[16][MAX_U32];
     __shared__ alignas(16) uint32_t s_grid[grid_u32_of<GTYPE>()];
-    stage_type_grid<GTYPE>(s_grid, tid, 256);
+    // NW (STRATA_I8TC_W4): 4 warps a block, warp w evaluating sub-blocks w and w + 4 into separate accumulators - each
+    // sub-block's chain and the final sum over b = 0..7 are the 8-warp kernel's, so every output is the same bits
+    static_assert(NW == 8 || NW == 4, "8 or 4 warps");
+    constexpr int RPW = 16 / NW;   // weight rows each warp stages
+    stage_type_grid<GTYPE>(s_grid, tid, NW * 32);
 
-    float acc[NTILES][4];
+    float accs[8 / NW][NTILES][4];
 #pragma unroll
-    for (int nt = 0; nt < NTILES; ++nt) {
-        acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
-    }
+    for (int bb = 0; bb < 8 / NW; ++bb)
+#pragma unroll
+        for (int nt = 0; nt < NTILES; ++nt) {
+            accs[bb][nt][0] = 0.0f; accs[bb][nt][1] = 0.0f; accs[bb][nt][2] = 0.0f; accs[bb][nt][3] = 0.0f;
+        }
 
     const uint8_t* blk0 = reinterpret_cast<const uint8_t*>(s_w[g]);
     const uint8_t* blk1 = reinterpret_cast<const uint8_t*>(s_w[8 + g]);
+
+    // PF (STRATA_I8TC_PF, i8tc_pf_on): the same staging, split in two - pf_load issues chunk k+1's global loads into registers
+    // before chunk k's tensor-core work, pf_store writes them to shared memory at the top of the next iteration.  The
+    // shared-memory contents of each chunk and every arithmetic operation are unchanged: the result is the same bits.
+    constexpr int kWU = (MAX_U32 + 31) / 32;
+    [[maybe_unused]] uint32_t px[9];
+    [[maybe_unused]] uint32_t pw[RPW][kWU];
+    [[maybe_unused]] uint32_t pt[RPW];
+    auto geom = [&](int kb, int& nbh, int& fu32, bool& tail2, size_t& boff) {
+        nbh = min(8, nb32 - kb);
+        const int nby = (GTYPE == kTypeQ8_0) ? (nbh * 34) : (GTYPE == kTypeIQ4_NL) ? (nbh * 18) : (int) kChunkBytes;
+        fu32 = nby >> 2;
+        tail2 = (nby & 2) != 0;
+        boff = (GTYPE == kTypeQ8_0) ? ((size_t) kb * 34u) : (GTYPE == kTypeIQ4_NL) ? ((size_t) kb * 18u) : ((size_t) (kb >> 3) * kChunkBytes);
+    };
+    [[maybe_unused]] auto pf_load = [&](int kb) {
+        int nbh, fu32; bool tail2; size_t boff;
+        geom(kb, nbh, fu32, tail2, boff);
+        if (tid < MAX_T * 8) {
+            const int t = tid >> 3, b = tid & 7;
+            if (t < T && b < nbh) {
+                const Q81Block& blk = xq[(size_t) t * nb32 + kb + b];
+                const uint32_t* src32 = reinterpret_cast<const uint32_t*>(blk.qs);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) px[i] = src32[i];
+                px[8] = *reinterpret_cast<const uint32_t*>(&blk.ds);
+            }
+        }
+#pragma unroll
+        for (int rr = 0; rr < RPW; ++rr) {
+            const int lr = warp * RPW + rr;
+            if (r_base + lr < n_out) {
+                const uint8_t* p = weights + (size_t) (r_base + lr) * rbytes + boff;
+                const bool al4 = (((uintptr_t) p & 3u) == 0u);
+#pragma unroll
+                for (int i = 0; i < kWU; ++i) {
+                    const int u = lane + 32 * i;
+                    if (u < fu32) {
+                        if ((GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K || GTYPE == kTypeQ2_K) || al4) {
+                            pw[rr][i] = __ldg(reinterpret_cast<const uint32_t*>(p) + u);
+                        } else {
+                            const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p + u * 4);
+                            pw[rr][i] = (uint32_t) __ldg(p16) | ((uint32_t) __ldg(p16 + 1) << 16);
+                        }
+                    }
+                }
+                if (!(GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K || GTYPE == kTypeQ2_K) && tail2 && lane == 0)
+                    pt[rr] = (uint32_t) __ldg(reinterpret_cast<const uint16_t*>(p + fu32 * 4));
+            }
+        }
+    };
+    [[maybe_unused]] auto pf_store = [&](int kb) {
+        int nbh, fu32; bool tail2; size_t boff;
+        geom(kb, nbh, fu32, tail2, boff);
+        if (tid < MAX_T * 8) {
+            const int t = tid >> 3, b = tid & 7;
+            if (t < T && b < nbh) {
+                half2 ds;
+                *reinterpret_cast<uint32_t*>(&ds) = px[8];
+                const float dx = __low2float(ds);
+                s_dx[tid] = dx;
+                const uint32_t x0 = px[0], x1 = px[1], x2 = px[2], x3 = px[3];
+                const uint32_t x4 = px[4], x5 = px[5], x6 = px[6], x7 = px[7];
+                if constexpr (kNeedXs) {
+                    int qsum0 = __dp4a(0x01010101, (int) x0, 0);
+                    qsum0 = __dp4a(0x01010101, (int) x1, qsum0);
+                    qsum0 = __dp4a(0x01010101, (int) x2, qsum0);
+                    qsum0 = __dp4a(0x01010101, (int) x3, qsum0);
+                    int qsum1 = __dp4a(0x01010101, (int) x4, 0);
+                    qsum1 = __dp4a(0x01010101, (int) x5, qsum1);
+                    qsum1 = __dp4a(0x01010101, (int) x6, qsum1);
+                    qsum1 = __dp4a(0x01010101, (int) x7, qsum1);
+                    if constexpr (GTYPE == kTypeQ2_K) {
+                        s_xs[tid * 2 + 0] = dx * (float) qsum0;
+                        s_xs[tid * 2 + 1] = dx * (float) qsum1;
+                    } else {
+                        s_xs[tid] = dx * (float) (qsum0 + qsum1);
+                    }
+                }
+                uint4* dst4 = reinterpret_cast<uint4*>(s_xq + tid * 32);
+                dst4[0] = make_uint4(x0, x1, x2, x3);
+                dst4[1] = make_uint4(x4, x5, x6, x7);
+            } else {
+                s_dx[tid] = 0.0f;
+                if constexpr (GTYPE == kTypeQ2_K) {
+                    s_xs[tid * 2 + 0] = 0.0f;
+                    s_xs[tid * 2 + 1] = 0.0f;
+                } else if constexpr (kNeedXs) {
+                    s_xs[tid] = 0.0f;
+                }
+                uint4* dst4 = reinterpret_cast<uint4*>(s_xq + tid * 32);
+                dst4[0] = make_uint4(0u, 0u, 0u, 0u);
+                dst4[1] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+#pragma unroll
+        for (int rr = 0; rr < RPW; ++rr) {
+            const int lr = warp * RPW + rr;
+            if (r_base + lr < n_out) {
+#pragma unroll
+                for (int i = 0; i < kWU; ++i) {
+                    const int u = lane + 32 * i;
+                    if (u < fu32) s_w[lr][u] = pw[rr][i];
+                }
+                if (!(GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K || GTYPE == kTypeQ2_K) && tail2 && lane == 0) s_w[lr][fu32] = pt[rr];
+            }
+        }
+    };
+    if constexpr (PF) pf_load(0);
 
     for (int k_blk0 = 0; k_blk0 < nb32; k_blk0 += 8) {
         const int nb_here = min(8, nb32 - k_blk0);
@@ -1036,6 +1152,10 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
                                (GTYPE == kTypeIQ4_NL) ? ((size_t) k_blk0 * 18u) :
                                ((size_t) (k_blk0 >> 3) * kChunkBytes);
 
+        if constexpr (PF) {
+            pf_store(k_blk0);
+            if (k_blk0 + 8 < nb32) pf_load(k_blk0 + 8);   // the next chunk's global loads fly while this one computes
+        } else {
         // 256 threads load <= 128 activation blocks (at most 1 block per 2 threads -> 1 cycle!).
         if (tid < MAX_T * 8) {
             const int t = tid >> 3;
@@ -1082,8 +1202,8 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
 
         // 8 warps cooperatively load 16 weight rows (ONLY 2 rows per warp, 100% coalesced 128B transactions!).
 #pragma unroll
-        for (int rr = 0; rr < 2; ++rr) {
-            const int lr = warp * 2 + rr;
+        for (int rr = 0; rr < RPW; ++rr) {
+            const int lr = warp * RPW + rr;
             if (r_base + lr < n_out) {
                 const uint8_t* p = weights + (size_t) (r_base + lr) * rbytes + blk_off;
                 if constexpr (GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K || GTYPE == kTypeQ2_K) {
@@ -1105,10 +1225,14 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
                 }
             }
         }
+        }
         __syncthreads();
 
         // Each warp w (0..7) evaluates ONLY sub-block b = warp (32 elements)!
-        const int b = warp;
+#pragma unroll
+        for (int bb = 0; bb < 8 / NW; ++bb) {
+        const int b = warp + bb * NW;
+        float (&acc)[NTILES][4] = accs[bb];
         if (b < nb_here) {
             if constexpr (GTYPE == kTypeQ8_0) {
                 const uint8_t* p0 = blk0 + b * 34;
@@ -1414,6 +1538,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
                 }
             }
         }
+        }
         __syncthreads();
     }
 
@@ -1424,14 +1549,17 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
     for (int nt = 0; nt < NTILES; ++nt) {
         const int t0 = nt * 8 + 2 * tig;
         const int t1 = t0 + 1;
-        s_red[warp][t0][g] = acc[nt][0];
-        s_red[warp][t1][g] = acc[nt][1];
-        s_red[warp][t0][8 + g] = acc[nt][2];
-        s_red[warp][t1][8 + g] = acc[nt][3];
+#pragma unroll
+        for (int bb = 0; bb < 8 / NW; ++bb) {
+            s_red[warp + bb * NW][t0][g] = accs[bb][nt][0];
+            s_red[warp + bb * NW][t1][g] = accs[bb][nt][1];
+            s_red[warp + bb * NW][t0][8 + g] = accs[bb][nt][2];
+            s_red[warp + bb * NW][t1][8 + g] = accs[bb][nt][3];
+        }
     }
     __syncthreads();
 
-    for (int idx = tid; idx < T * 16; idx += 256) {
+    for (int idx = tid; idx < T * 16; idx += NW * 32) {
         const int tk = idx >> 4;
         const int lr = idx & 15;
         const int row = r_base + lr;
@@ -1729,6 +1857,34 @@ bool dense_i8_tc_prefill_enabled() {
     return dense_i8_tc_supported();
 }
 
+// STRATA_I8TC_PF: the decode kernel's next K chunk loaded into registers while the current one runs on the tensor cores
+// (dense_i8_tc_decode_ksplit_kernel<..., PF = true>): the same shared-memory contents and the same operations in the same
+// order, so every output is the bits of the kernel without it (hash-equal at T 9, 12, 16 on the Qwen4 UD-IQ4_XS shapes).
+// On by default where measured: a q4_lite build (STRATA_Q4_OPT) on sm_86 for that model's dense Q8_0 / Q5_K matrices;
+// RTX 3090, T16: qkv Q5_K 2048->8192 53.2 -> 38.9 us, attn_q Q8_0 62.5 -> 53.2 us.  Not the Q6_K head (2048 -> 248320:
+// 1305 -> 1354 us, slower).  STRATA_I8TC_PF=0 turns it off; it never runs outside that configuration.
+static int g_force_pf = -1, g_force_w4 = -1;   // dense_i8_tc_set_decode_variant (tests)
+void dense_i8_tc_set_decode_variant(int pf, int w4) { g_force_pf = pf; g_force_w4 = w4; }
+
+static bool i8tc_pf_on(int ggml_type) {
+    if (g_force_pf >= 0) return g_force_pf == 1;
+    static const bool off = [] { const char* v = std::getenv("STRATA_I8TC_PF"); return v != nullptr && v[0] == '0'; }();
+    return !off && strata::core::q4_opt_enabled() && current_cc() == 86 &&   // per call: a split may mix cards
+           (ggml_type == kTypeQ8_0 || ggml_type == kTypeQ5_K);
+}
+
+// STRATA_I8TC_W4: 9..16 columns in 4-warp blocks (128 threads), warp w evaluating sub-blocks w and w + 4 into separate
+// accumulators: each sub-block's fmaf chain and the final sum over b = 0..7 are the 8-warp kernel's, so every output is
+// the same bits (hash-equal at T 9, 12, 16), and twice the blocks fit on a multiprocessor.  With the prefetch it is the
+// faster form for Q8_0 (RTX 3090, T16: attn_q 2048->8192 53.2 -> 41.0 us, ssm_out 4096->2048 45.1 -> 29.7 us), not for
+// Q5_K (qkv 38.9 -> 45.1 us); without the prefetch it is slower everywhere.  Default: Q8_0 wherever the prefetch is on;
+// STRATA_I8TC_W4=0 turns it off; it never runs outside that configuration.
+static bool i8tc_w4_on(int ggml_type, bool pf) {
+    if (g_force_w4 >= 0) return g_force_w4 == 1;
+    static const bool off = [] { const char* v = std::getenv("STRATA_I8TC_W4"); return v != nullptr && v[0] == '0'; }();
+    return !off && pf && ggml_type == kTypeQ8_0 && strata::core::q4_opt_enabled();
+}
+
 bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int T, void* stream) {
     if (!dense_i8_tc_supported() || !dense_i8_tc_type_ok(ggml_type)) return false;
@@ -1744,10 +1900,18 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
 
     auto launch = [&](auto type_tag) {
         constexpr int GT = decltype(type_tag)::value;
+        const bool pf = i8tc_pf_on(ggml_type);
+        if (T > 8 && i8tc_w4_on(ggml_type, pf)) {
+            if (pf) dense_i8_tc_decode_ksplit_kernel<GT, 2, true, 4><<<grid, 128, 0, s>>>(w, xq, y, n_in, n_out, T);
+            else dense_i8_tc_decode_ksplit_kernel<GT, 2, false, 4><<<grid, 128, 0, s>>>(w, xq, y, n_in, n_out, T);
+            return;
+        }
         if (T <= 8) {
-            dense_i8_tc_decode_ksplit_kernel<GT, 1><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+            if (pf) dense_i8_tc_decode_ksplit_kernel<GT, 1, true><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+            else dense_i8_tc_decode_ksplit_kernel<GT, 1><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
         } else {
-            dense_i8_tc_decode_ksplit_kernel<GT, 2><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+            if (pf) dense_i8_tc_decode_ksplit_kernel<GT, 2, true><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+            else dense_i8_tc_decode_ksplit_kernel<GT, 2><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
         }
     };
 
