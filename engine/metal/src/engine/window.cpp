@@ -277,6 +277,7 @@ public:
     // PLE history, each QSA layer's indexer tail and tail-block key); the KV and pooled keys are positional
     bool checkpoint_save(strata::core::ConversationCheckpoint& c, std::string& err);
     bool checkpoint_restore(const strata::core::ConversationCheckpoint& c, std::string& err);
+    void flush_archives() { if (cx_) cx_->flush_archives(); }
     // Conversation parking reads the K/V from the session's QsaStates.  On Metal the K/V lives only in this window's buffers
     // (the session's own pools are never written), so each owned QsaState is pointed at the window's buffers: the same
     // cell-major layout the generic snapshot copies as byte prefixes (kq/vq cells*512 B, scales cells*16 B, pooled rows*512 B).
@@ -3998,6 +3999,12 @@ bool window_run(void* w, int T, const int32_t* tokens, int64_t pos0, bool head, 
     if (!win->run(T, tokens, pos0, head || logpos, out, err)) return false;
     return !head || win->sample_rows(T, out, err);   // a sampled / penalised / biased request: the head rows' tokens by the sampler chain (nothing to do for greedy)
 }
+void window_flush_archives() {
+    if (g_the_window) g_the_window->flush_archives();
+}
+}  // namespace strata::metal_engine
+void strata_metal_window_flush_archives() { strata::metal_engine::window_flush_archives(); }
+namespace strata::metal_engine {
 void window_reset(const strata::core::SessionState* ss) {
     if (g_the_window == nullptr || !g_the_window->ready()) return;
     g_the_window->activate(g_the_window->set_of(ss));
