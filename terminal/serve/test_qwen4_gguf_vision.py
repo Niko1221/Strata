@@ -98,5 +98,20 @@ class SevenNineOhFive(unittest.TestCase):
         self.assertTrue(K.has_vision_block({"vision": SECTION}))
 
 
+_PATCHES = []
+
+
+def setUpModule():
+    # the fixtures name files that are not on this disk (C:/m/...): the optional parts and the prepared files count as whole here; test_qwen4_missing_files.py covers the missing case
+    for p in (mock.patch.object(F, "mtp_files_missing", return_value=None), mock.patch.object(K, "mmproj_gone", return_value=False), mock.patch.object(F, "required_files_missing", return_value=[])):
+        p.start()
+        _PATCHES.append(p)
+
+
+def tearDownModule():
+    for p in _PATCHES:
+        p.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

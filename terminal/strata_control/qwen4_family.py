@@ -1000,6 +1000,38 @@ def engine_args(model: str | os.PathLike, *, ple: str | os.PathLike | None = Non
     return out
 
 
+def mtp_files_missing(mtp, *, gguf: bool = False, metal: bool = False) -> str | None:
+    """The file of the draft layer the run config names that is NOT on the disk (its name), None when the layer is whole.  setup marks a step done once and the start used to trust the config:
+    a deleted or moved derived file ended the start with "cannot open ...".  The GGUF builds: the runtime folder holds dense.bin (qwen4_gguf_mtp_rt); a Mac tier: the folder (`rt`) AND
+    the converted GGUF beside it (METAL_MTP_GGUF); a .strata tier on the standalone host: the sidecar file itself."""
+    p = Path(str(mtp))
+    if metal:
+        if not p.is_dir():
+            return p.name
+        return None if (p.parent / METAL_MTP_GGUF).is_file() else METAL_MTP_GGUF
+    if gguf:
+        return None if (p / "dense.bin").is_file() else str(Path(p.name) / "dense.bin")
+    return None if p.is_file() else p.name
+
+
+def required_files_missing(args) -> list[str]:
+    """The prepared files a start's own arguments name that are not on the disk: the trunk view (--native, --native-dense-gguf), the PLE shard (--ple-gguf), the pack folder (--pack), the expert profile
+    (--expert-profile) and a .strata build's model (--model).  A relative value is not judged (nothing to check it against).  The model cannot start without them: the start says which one."""
+    flags = {"--native": "file", "--native-dense-gguf": "file", "--ple-gguf": "file", "--expert-profile": "file", "--model": "file", "--pack": "dir"}
+    out, seen = [], set()
+    words = [str(a) for a in args or []]
+    for i, a in enumerate(words[:-1]):
+        kind = flags.get(a)
+        value = words[i + 1]
+        if kind is None or value.startswith("--") or not os.path.isabs(value) or value in seen:
+            continue
+        seen.add(value)
+        ok = Path(value).is_dir() if kind == "dir" else Path(value).is_file()
+        if not ok:
+            out.append(value)
+    return out
+
+
 def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gguf: bool = False, spec_k=None, metal: bool = False) -> list[str]:
     """The sidecar's flags for a start: nothing for off or no file; `--mtp FILE` for auto and on (the engine's own rule decides in auto, as for the other speculative sidecars).  PROVISIONAL (see ENGINE_FILE_FLAGS).
     On a Mac (`metal`, a .strata tier): `--mtp <rt>` only, the depth stays the `--spec 2` already in the arguments (Q4-METAL's measurements)."""

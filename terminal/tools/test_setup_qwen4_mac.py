@@ -397,6 +397,7 @@ class Serve(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             rt = Path(d) / "rt"
             rt.mkdir()
+            (Path(d) / F.METAL_MTP_GGUF).write_bytes(b"g")                           # the converted draft layer beside the runtime folder (a start leaves a missing one out)
             cfg = {**self.CFG, F.MTP_CONFIG_KEY: str(rt), F.MTP_MODE_KEY: "auto", F.MTP_SPEC_CONFIG_KEY: 2}
             args = K.extra_args(cfg, cfg["args"], None, announce=False)
             self.assertEqual(args[args.index("--mtp") + 1], str(rt))

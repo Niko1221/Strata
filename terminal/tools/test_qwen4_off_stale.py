@@ -185,6 +185,11 @@ class SetupOff(unittest.TestCase):
 class ServeOff(unittest.TestCase):
     """The start: whatever is stale in the file, Off is Off."""
 
+    def setUp(self):
+        patch = mock.patch.object(F, "mtp_files_missing", return_value=None)         # the fixtures name files that are not on this disk: the draft layer counts as whole here (test_qwen4_missing_files covers the missing case)
+        patch.start()
+        self.addCleanup(patch.stop)
+
     STRATA = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-balanced", "backend": "cuda", "drafting": "off",
               "args": ["--model", "C:/m/Qwen4-35B-A3B-Balanced.strata", "--ple-gguf", "C:/m/ple.gguf", "--max-ctx", "32768"]}
     GGUF = {"exe": "component:strata-q4-lite", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-ud-q4_k_xl", "backend": "cuda", "drafting": "off",
