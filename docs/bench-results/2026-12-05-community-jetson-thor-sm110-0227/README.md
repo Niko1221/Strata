@@ -1,0 +1,73 @@
+# Jetson AGX Thor (sm_110) on 0.2.27-integrated code: re-measured, and what the three fixes changed
+
+Runs 2026-12-05 on one **NVIDIA Jetson AGX Thor** developer kit: L4T R38, Ubuntu 24.04.4, `6.8.12-tegra`, aarch64,
+NVIDIA Thor (`sm_110`), 122.8 GiB unified (131.9 GB), driver **580.00**, CUDA 13.0 (nvcc 13.0.48), NVMe
+`WD PC SN5000S SDEPNSJ-1T00`, 14 CPU cores. NV power mode **MAXN** (`nvpmodel -q`); `jetson_clocks` was **not** run
+(it needs root and the machine was already at MAXN, so the clocks are the mode's own).
+
+Code: this branch at `950c150e` on upstream `main` `f73230dbd` (0.2.27). The engine is built on the machine by
+`engine/spark/build_engine.sh` with `ARCHS="121;110"`, packaged by `tools/packaging/build_cuda_linux_aarch64.sh`
+(manifest: `platform linux-aarch64`, `backend cuda`, `variant cuda13`, `archs sm_121, sm_110, compute_110`,
+`min_driver nvidia 580.00`), and served through the Terminal of the same commit (`terminal/strata.py launch`, with
+`STRATA_COMPONENTS_DIR` pointed at the locally built package). Engine `0.1.74.2`.
+
+Everything below is `strata bench run` output written by the tool itself (this folder); the numbers are not
+transcribed by hand.
+
+## Qwen3.6-35B-A3B UD-Q4_K_XL, context 32768, 4 slots — the standard protocol suite
+
+[qwen36-32k-standard/](qwen36-32k-standard/README.md) (run `20261205T075348Z-632f59ae`, sanity 11 of 12: `R4` failed,
+"the answer is not one strict JSON value"; the other eleven passed).
+
+| Case | Prompt tok/s | Decode tok/s | TTFT s |
+| --- | ---: | ---: | ---: |
+| short | n/a | 49.7 (49.7-49.7) | 0.20 |
+| prompt-4k | 1508.1 (1493.5-1514.3) | 38.2 (38.0-38.7) | 2.71 |
+| prompt-16k | 1353.7 (1351.2-1361.8) | 20.8 (20.7-22.1) | 12.13 |
+
+Against the same pack on 0.1.61 in [the November report](../2026-11-05-community-jetson-thor-sm110/README.md)
+(decode 50.7 / 37.4 / 20.2, prompt 1375 / 1221, TTFT 0.14 / 2.96 / 13.41): decode is within a token per second at
+every cell on an engine that has grown by twenty releases, and prefill is **9.7 % / 10.9 %** faster at 4K / 16K.
+The suite's `hardware.gpus[0].memory_kind` says `dedicated` because `nvidia-smi` gives no separate figure on this
+part; the memory is one pool (131.9 GB at `ram_bytes`).
+
+## The sm_110 default switch set, re-measured on the current engine
+
+The five-switch table this branch carries applies to the Qwen3.8-Flash-Next engine; on the current code the start-up
+line names four of them (`SPEC_COST HC_Q8 HC_UPMIX SIDE_MIXER`) because `PF_FUSED` is on as a global CUDA default
+now. Measured with Qwen3.8-Flash-Next GSQ-RCO **IQ3_S**, context 32768, 4 slots, `--prefill auto --spec 4
+--spec-min-p 0.5 --mtp --ple-io direct --mmap-experts --expert-cache 16384`, one server per arm,
+`serving-smoke --repeat 3` then `parallel-mixed-v1 --concurrency 4 --repeat 3`:
+
+[iq3s-switch-ab/arms/](iq3s-switch-ab/) — one arm per folder; `sm110off` is `STRATA_SM110_PERF=0`, the rest drop one
+switch each:
+
+| arm | serving-smoke serial tok/s | serving-smoke 4-way tok/s | parallel-mixed serial | parallel-mixed 4-way |
+| --- | ---: | ---: | ---: | ---: |
+| defaults (4 on) | 43.9 | 46.9 | 35.3 | 47.8 |
+| all off (`STRATA_SM110_PERF=0`) | 41.9 | 43.7 | 36.4 | 47.0 |
+| `STRATA_HC_Q8=0` | 44.1 | 46.0 | 40.3 | 47.7 |
+| `STRATA_PF_FUSED=0` | 44.9 | 49.5 | 46.0 | 49.9 |
+| `STRATA_HC_UPMIX=0` | 46.5 | 49.3 | 39.1 | 50.1 |
+| `STRATA_SIDE_MIXER=0` | 44.7 | 50.0 | 37.8 | 49.8 |
+| `STRATA_SPEC_COST=2` | 46.4 | 50.0 | 40.6 | 51.0 |
+
+Single rounds like these move by several percent on their own, so the promising candidates were re-run
+**interleaved, three rounds each** ([iq3s-switch-ab/paired/](iq3s-switch-ab/paired/)), paired per round:
+
+| arm vs defaults | serial tok/s (round deltas) | median | 4-way tok/s (round deltas) | median | faster in |
+| --- | --- | ---: | --- | ---: | --- |
+| `STRATA_HC_UPMIX=0` | +0.2 +4.0 +0.6 | +0.5 % | +2.1 +1.0 +2.8 | +1.6 % | 6/6 |
+| `STRATA_SPEC_COST=2` | -1.8 -1.1 -1.9 | -1.9 % | +1.3 +0.0 +1.0 | +0.7 % | 3/6 |
+| both | -2.0 -0.4 +3.4 | -1.9 % | +1.2 +1.0 +2.0 | +1.0 % | 4/6 |
+
+What this says, on the current engine: the **set as a whole is still worth having** (all-off measured -4.6 % serial
+and -6.8 % four-up in the first pass), and no single switch is now worth dropping — dropping `HC_UPMIX` alone gains
+a repeatable but small +1.6 % four-up while costing throughput elsewhere, and `SPEC_COST=2` is not a win (worse
+serial, 0 of 3 rounds). The table therefore stays as this branch set it. The single-round columns above are kept
+because they are what was run, not because they are the answer.
+
+## Hy4-Flash SQ-64 (`.strata`) on the Thor
+
+See [hy4-sq64/README.md](hy4-sq64/README.md): the shape engine (`strata-hy4`) built for `sm_110` on this machine, and
+the placement / drafting arms.

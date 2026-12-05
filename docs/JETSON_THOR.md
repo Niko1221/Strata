@@ -35,6 +35,31 @@ This page was written on one Jetson AGX Thor Developer Kit:
   decode 50.7/37.4/20.2 and prompt 1375/1221 tok/s, four at once ~100.5 tok/s in total. Qwen3.6 at 128K and
   4 slots is refused by the engine itself with exact numbers on this pool; the Tegra page-cache accounting note
   and the full data are in [the report](bench-results/2026-11-05-community-jetson-thor-sm110/README.md).
+- **Re-measured on 0.2.27-integrated code (2026-12-05):** the same Qwen3.6 pack at the same shape runs the standard
+  suite again on an engine twenty releases newer - decode 49.7/38.2/20.8, prompt 1508/1354 tok/s (9.7 % and 10.9 %
+  faster prefill than November), sanity 11 of 12 (the `R4` strict-JSON check failed). The sm_110 switch table was
+  re-measured against `STRATA_SM110_PERF=0` and switch by switch, interleaved over three rounds: the set is worth
+  -4.6 % serial / -6.8 % four-up when switched off, and no single switch is worth dropping. Hy4-Flash SQ-64
+  (`.strata`, 62 GB) serves on the part with its own shape engine built for `sm_110`. Data and commands:
+  [the December report](bench-results/2026-12-05-community-jetson-thor-sm110-0227/README.md).
+- **Fixed on the way (2026-12-05), three things that stopped a Thor working:**
+  - *A 14-core machine got one CPU-pool worker.* `physical_cores()` keyed the physical core as
+    (`physical_package_id`, `core_id`), and every Thor core reports `core_id` 0 (each in its own `cluster_id`), so
+    14 logical processors collapsed into one core: `physical_cores(false)` answered `{0}`. The core is now what
+    sysfs' sibling list says it is, and the same call answers `{0..13}`.  Same finding as PR #7028 (@2b-rs,
+    reported on DRIVE AGX Thor).
+  - *A warm page cache took the batch slots away.* On one memory for the CPU and the GPU, `cudaMemGetInfo`
+    subtracts the kernel's page cache - which is full of the model files the engine just read. With 101 GiB of
+    cache on a 122.8 GiB pool the driver reported 1.6 GiB free and the q36 engine refused four slots at 32768
+    (exit 1, the server restarting it). The engine now credits `MemAvailable` back, bounded by the tightest cgroup
+    and never above the pool, for a device that says it is integrated: same warm cache, 97.52 GiB seen, four slots
+    served.  Inkling-2 already did this (`ink_cuda_mem_info`); it is now one tested rule (`core/uma_mem.hpp`).
+  - *The first long prompt could ask for memory after the pool was gone.* The int8 experts' q8_1 activations and
+    their group record are now made during the load on an integrated CUDA device, as they already were for
+    integrated gfx11.  Same fix as PR #7029 (@2b-rs); this part did not reproduce the failure itself.
+  - A fourth, for anyone building the tests on ARM64: the `dp4a_rdna1` host emulation's `"+v"` barriers are AMDGPU
+    asm, and gcc on aarch64 cannot compile them (`impossible constraint in 'asm'`), which stopped the whole CUDA
+    test build.
 - **Run since, with data in the report:** DFlash2 drafting (correct, sanity 12/12, but slower than the MTP on this part - so `_TESTED`
   keeps `sm_110` out and the Terminal still says the default pairing was never measured); serving a DeepSeek-V4.1 set
   (ISTA-DAS Coder, 191 GB, at 8K and 64K context - speed cells in the report; whether a given set downloads is a link-speed
@@ -102,6 +127,42 @@ on the Thor yet; `docs/COMMUNITY_BENCHMARKS.md` explains how to add a run.
    print their versions, `cuobjdump` counts the 70 `sm_121` + 70 `sm_110` cubins and 70 `compute_110` PTX modules,
    and a small `sm_121 + sm_110` CUDA program compiled inside the container runs on the Thor (20 SMs, cc 11.0).
 
+## What was checked again on 0.2.27-integrated code (2026-12-05, main @ f73230dbd, engine 0.1.74.2)
+
+1. `ARCHS="121;110" engine/spark/build_engine.sh` on the machine: `strata 0.1.74.2` and `strata-vision` build, and
+   `cuobjdump --list-elf` counts 56 `sm_110` and 56 `sm_121` cubins (plus 4 `sm_121a`) with `compute_110` PTX present.
+   The script now reads the card from `nvidia-smi`'s compute capability when `ARCHS` is not given (a Thor answers
+   11.0, a Spark 12.1).
+2. `tools/packaging/build_cuda_linux_aarch64.sh` end to end: the package's manifest says `platform linux-aarch64`,
+   `variant cuda13`, **`archs: sm_121, sm_110, compute_110`**, **`min_driver.nvidia: 580.00`**, and
+   `package_engine.py --verify` plus the library check pass on the machine. Upstream `main` at this commit builds
+   `sm_121` only and floors the driver at **580.65**, which an L4T R38 Thor does not report (it says `580.00`, same
+   r580 branch as DGX OS), so without this the package is both unrunnable (no `sm_110` code) and uninstallable
+   (driver floor too high).
+3. The Hy4-Flash shape engine on ARM64: `-DSTRATA_BUILD_HY4=ON` builds `strata-hy4` for `sm_110`, and
+   `package_engine.py --shape hy4` packages it as `linux-aarch64` / `id strata-hy4` / `archs sm_121, sm_110,
+   compute_110` / floor 580.00. Two build notes the packaging checks forced, both worth knowing when packaging it
+   elsewhere: the binary must be linked with `-DCMAKE_INSTALL_RPATH='$ORIGIN'` (an RPATH of the build machine is
+   refused), and with `STRATA_HY4_ZSTD_INCLUDE_DIR=`/`STRATA_HY4_ZSTD_LIBRARY=` empty so it uses the bundled
+   `third_party/zstd-dec` instead of `libzstd.so.1`, which is not a driver library and so cannot ship unbundled.
+   Upstream releases build the hy4 shape package for x86 only (`tools/docker/Dockerfile.src`); there is no
+   aarch64 `strata-hy4` in the feed, which is why hy4-flash on a Thor is otherwise a source build.
+4. `ctest` on the Thor with `-DCMAKE_CUDA_ARCHITECTURES` for the machine: **419 of 423**. The four failures are
+   named and reproduced from unmodified `main` on the same machine, i.e. not Thor regressions: `neon_dot_cmp` and
+   `neon_dot_cmp_nonfinite` (the NEON `q8_0` × `q8_0` oracle disagrees with its reference on this CPU - an ARM64
+   kernel finding, worth its own issue), `expert_cache_segmented_test` (`FAIL VRAM not given back`: Tegra returns
+   pages to the shared pool without moving `cudaMemGetInfo`, the cache's own slot and size checks pass), and
+   `ple_parity` (wants a GSQ-RCO Q2_0 GGUF fixture beside the checkout that is not on this machine; unlike its
+   neighbour `ple_iq4nl_dequant_test` it has no `SKIP_RETURN_CODE 77`, so a missing fixture is a failure).
+5. The spill guard (`tools/check_cuda_spills.py`) on this fat `sm_121;sm_110` build: it reports stack/local use on
+   both ARM architectures and neither has a baseline entry (`tools/cuda_spill_baseline.json` covers sm_120, sm_86,
+   sm_75, sm_60). It is not widened by this PR: the counts belong to the current engine, not to the Thor, and the
+   maintainers should say which of those kernels are allowed.  Not run in CI either, since the guard is skipped
+   unless the release libraries are present.
+6. `terminal/setup.py --check` and `strata launch --plan` on the machine: the Thor is found as unified memory
+   (117 GB usable of 123 GB), `sm_110`, driver 580.00; `strata launch` resolves the locally built package (via
+   `STRATA_COMPONENTS_DIR`) and downloads nothing for a pack that is already there.
+
 ## The container build reproduces the host build
 
 The whole chain was built a second time from scratch inside the official `nvcr.io/nvidia/cuda:13.0.0-devel-ubuntu24.04`
@@ -134,9 +195,32 @@ IQ3_S peaks at `--spec 4` with the cost rule on,
 and DFlash2's drafter works (sanity 12/12) but is slower than the model's own MTP layer on this part. One machine behavior
 to know: after an engine has run, Tegra's `cudaMemGetInfo` can report only a few GiB free while the OS has tens free,
 until the machine restarts - the engines' sizing reads that number, so a restart before a measuring run is part of the
-method here. Long context measured too ([longctx](bench-results/2026-11-05-community-jetson-thor-sm110/longctx/README.md)):
+method here.  (The current q36 engine instead credits `MemAvailable` back, so a warm page cache no longer takes the
+batch slots away - see the 2026-12-05 checks above; a restart before a measuring run is still how two sessions are
+kept comparable.) Long context measured too ([longctx](bench-results/2026-11-05-community-jetson-thor-sm110/longctx/README.md)):
 IQ3_S at 128K (2-4 slots) and 256K (1 slot), decode flat 36-38 tok/s through 256K context, and at T=0 long prompts none
 of the switches separates from the defaults - leave them on. All the tables, pairs and caveats: [bench/results/2026-11-05-community-jetson-thor-sm110/README.md](bench-results/2026-11-05-community-jetson-thor-sm110/README.md).
+
+## Hy4-Flash on the Thor (SQ-64, `.strata`)
+
+Hy4-Flash is the second served family measured here: the `.strata` SQ-64 build (62.03 GB) with the shared Engram
+shard (67.58 GB, read from the SSD, never loaded whole) and the Vision shard (0.93 GB) - the file names, sizes and
+SHA-256 the Terminal pins in `terminal/strata_control/hy4_family.py`, all three verified on disk on this machine.
+Three things it takes on ARM64 that are not obvious:
+
+- **the shape engine**: `strata-hy4` built for `sm_110` (check 3 above). The release feed carries an aarch64
+  `strata-engine` only, so today hy4-flash on a Thor is a source build - this branch makes the package buildable,
+  and whether it is *released* for aarch64 is the maintainers' call.
+- **the tokenizer**: Tencent's `tencent/Hy4-flash` `tokenizer.json` + `chat_template.jinja`, which is what
+  `hy4_family.tokenizer_sources()` downloads. A tokenizer borrowed from another model is read as a DeepSeek
+  tokenizer and `strata_control/retired.py` stops the server before the engine starts - the message says so, and
+  the fix is the tokenizer, not the config.
+- **the wait**: loading the 62 GB pack on this NVMe took about 15 minutes to a healthy server. `strata launch` says
+  the first start takes minutes; it is not a hang.
+
+The pool is the whole machine, so the expert split is the setting that matters: `--vram-experts-gb` / `--ram-experts-gb`
+both address the same 122.8 GiB, and the arm below (`40` / `48`) at context 32768 left room for the KV and the
+workspace. Speed, Engram and drafting arms: [the December report](bench-results/2026-12-05-community-jetson-thor-sm110-0227/hy4-sq64/README.md).
 
 ## Limits
 
