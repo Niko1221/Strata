@@ -6,10 +6,13 @@
 #include "q4_glue.hpp"
 #include "q4_moe.hpp"
 #include "q4_spec.hpp"
+#include "q4_halo.hpp"
 #include "ling32_kernels.hpp"
+#include "strata/spec/suffix_drafter.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -62,19 +65,239 @@ __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restri
     if (i < n) { const float a = g[i]; out[i] = a / (1.0f + expf(-a)) * u[i]; }
 }
 
+// ---- STRATA_HALO_Q4 Stage 2: 32 MB MALL-resident Q4_G64 (29.9 MB) / Q8_G64 (56.5 MB) MTP trunk weights & Wave32 GEMV
+// Every 2D MTP trunk matrix has K % 256 == 0.  Q4_G64 packs 8 signed 4-bit nibbles (bias -8, values [-7..+7]) into one uint32_t
+// per lane per 256-elem superblock + 1 fp32 scale per 64-elem group (0.5625 B/param -> 29.9 MB total, 100% inside 32 MB MALL!).
+struct MtpMat {
+    const float* f32 = nullptr;
+    const uint32_t* q4 = nullptr;
+    const int8_t* q8 = nullptr;
+    const float* sc = nullptr;
+    int rows = 0, cols = 0, bits = 32;
+};
+
+void quantize_mtp_q4_host(const float* src, int rows, int K, uint32_t* q4_out, float* sc_out) {
+    const int ngr = K >> 6;
+    for (int r = 0; r < rows; ++r) {
+        const float* sr = src + static_cast<size_t>(r) * K;
+        uint32_t* qr = q4_out + static_cast<size_t>(r) * (K >> 3);
+        float* er = sc_out + static_cast<size_t>(r) * ngr;
+        for (int g = 0; g < ngr; ++g) {
+            const float* xg = sr + g * 64;
+            float am = 0.0f;
+            for (int i = 0; i < 64; ++i) { const float a = std::fabs(xg[i]); if (a > am) am = a; }
+            const float d = am / 7.0f;
+            const float inv = am > 0.0f ? 7.0f / am : 0.0f;
+            er[g] = d;
+            for (int w = 0; w < 8; ++w) {
+                uint32_t pack = 0;
+                for (int j = 0; j < 8; ++j) {
+                    int q = static_cast<int>(std::nearbyintf(xg[w * 8 + j] * inv));
+                    if (q < -7) q = -7;
+                    if (q > 7) q = 7;
+                    pack |= static_cast<uint32_t>(q + 8) << (4 * j);
+                }
+                qr[g * 8 + w] = pack;
+            }
+        }
+    }
+}
+
+void quantize_mtp_q8_host(const float* src, int rows, int K, int8_t* q8_out, float* sc_out) {
+    const int ngr = K >> 6;
+    for (int r = 0; r < rows; ++r) {
+        const float* sr = src + static_cast<size_t>(r) * K;
+        int8_t* qr = q8_out + static_cast<size_t>(r) * K;
+        float* er = sc_out + static_cast<size_t>(r) * ngr;
+        for (int g = 0; g < ngr; ++g) {
+            const float* xg = sr + g * 64;
+            float am = 0.0f;
+            for (int i = 0; i < 64; ++i) { const float a = std::fabs(xg[i]); if (a > am) am = a; }
+            const float d = am / 127.0f;
+            const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+            er[g] = d;
+            for (int i = 0; i < 64; ++i) {
+                int q = static_cast<int>(std::nearbyintf(xg[i] * inv));
+                if (q < -127) q = -127;
+                if (q > 127) q = 127;
+                qr[g * 64 + i] = static_cast<int8_t>(q);
+            }
+        }
+    }
+}
+
+template <int WPR, int NT>
+__global__ void __launch_bounds__(128) k_mtp_q4_gemv(const uint32_t* __restrict__ q4, const float* __restrict__ sc, int rows, int K, const float* __restrict__ x, int N, float* __restrict__ out) {
+    constexpr int RPB = 4 / WPR;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * RPB + (warp / WPR), part = warp % WPR;
+    const int t0 = static_cast<int>(blockIdx.y) * NT;
+    const int nt = (N - t0) < NT ? (N - t0) : NT;
+    const int nsb = K >> 8;
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    if (row < rows) {
+        const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+        const uint32_t* qr = q4 + static_cast<size_t>(row) * (K >> 3);
+        const float* er = sc + static_cast<size_t>(row) * (K >> 6);
+        for (int sb = part; sb < nsb; sb += WPR) {
+            const uint32_t w = qr[sb * 32 + lane];
+            const float eff = er[sb * 4 + g];
+            float wv[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) wv[j] = static_cast<float>(static_cast<int>((w >> (4 * j)) & 0xFu) - 8);
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (NT > 1 && t >= nt) break;
+                const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t0 + t) * K + sb * 256 + idx0);
+                const float4 xa = xp[0], xb = xp[1];
+                const float s = (wv[0] * xa.x + wv[1] * xa.y + wv[2] * xa.z + wv[3] * xa.w) +
+                                (wv[4] * xb.x + wv[5] * xb.y + wv[6] * xb.z + wv[7] * xb.w);
+                acc[t] += eff * s;
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], off);
+    if constexpr (WPR == 1) {
+        if (lane == 0 && row < rows)
+#pragma unroll
+            for (int t = 0; t < NT; ++t) if (NT == 1 || t < nt) out[static_cast<size_t>(t0 + t) * rows + row] = acc[t];
+    } else {
+        __shared__ float part_sum[4][NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) if (lane == 0) part_sum[warp][t] = acc[t];
+        __syncthreads();
+        if (lane == 0 && part == 0 && row < rows) {
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (NT > 1 && t >= nt) break;
+                float r = part_sum[warp][t];
+#pragma unroll
+                for (int p = 1; p < WPR; ++p) r += part_sum[warp + p][t];
+                out[static_cast<size_t>(t0 + t) * rows + row] = r;
+            }
+        }
+    }
+}
+
+template <int WPR, int NT>
+__global__ void __launch_bounds__(128) k_mtp_q8_gemv(const int8_t* __restrict__ q8, const float* __restrict__ sc, int rows, int K, const float* __restrict__ x, int N, float* __restrict__ out) {
+    constexpr int RPB = 4 / WPR;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * RPB + (warp / WPR), part = warp % WPR;
+    const int t0 = static_cast<int>(blockIdx.y) * NT;
+    const int nt = (N - t0) < NT ? (N - t0) : NT;
+    const int nsb = K >> 8;
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    if (row < rows) {
+        const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+        const int8_t* qr = q8 + static_cast<size_t>(row) * K;
+        const float* er = sc + static_cast<size_t>(row) * (K >> 6);
+        for (int sb = part; sb < nsb; sb += WPR) {
+            const uint2 w = *reinterpret_cast<const uint2*>(qr + sb * 256 + idx0);
+            const uint32_t ww[2] = {w.x, w.y};
+            const float eff = er[sb * 4 + g];
+            float wv[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) wv[j] = static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu));
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (NT > 1 && t >= nt) break;
+                const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t0 + t) * K + sb * 256 + idx0);
+                const float4 xa = xp[0], xb = xp[1];
+                const float s = (wv[0] * xa.x + wv[1] * xa.y + wv[2] * xa.z + wv[3] * xa.w) +
+                                (wv[4] * xb.x + wv[5] * xb.y + wv[6] * xb.z + wv[7] * xb.w);
+                acc[t] += eff * s;
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], off);
+    if constexpr (WPR == 1) {
+        if (lane == 0 && row < rows)
+#pragma unroll
+            for (int t = 0; t < NT; ++t) if (NT == 1 || t < nt) out[static_cast<size_t>(t0 + t) * rows + row] = acc[t];
+    } else {
+        __shared__ float part_sum[4][NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) if (lane == 0) part_sum[warp][t] = acc[t];
+        __syncthreads();
+        if (lane == 0 && part == 0 && row < rows) {
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (NT > 1 && t >= nt) break;
+                float r = part_sum[warp][t];
+#pragma unroll
+                for (int p = 1; p < WPR; ++p) r += part_sum[warp + p][t];
+                out[static_cast<size_t>(t0 + t) * rows + row] = r;
+            }
+        }
+    }
+}
+
+template <int NT>
+void launch_mtp_q4(const uint32_t* q4, const float* sc, int rows, int K, const float* x, int N, float* out, cudaStream_t s) {
+    const int nsb = K >> 8;
+    const int gy = (N + NT - 1) / NT;
+    if (nsb >= 8) k_mtp_q4_gemv<4, NT><<<dim3(rows, gy), 128, 0, s>>>(q4, sc, rows, K, x, N, out);
+    else if (nsb >= 2) k_mtp_q4_gemv<2, NT><<<dim3((rows + 1) / 2, gy), 128, 0, s>>>(q4, sc, rows, K, x, N, out);
+    else k_mtp_q4_gemv<1, NT><<<dim3((rows + 3) / 4, gy), 128, 0, s>>>(q4, sc, rows, K, x, N, out);
+}
+
+template <int NT>
+void launch_mtp_q8(const int8_t* q8, const float* sc, int rows, int K, const float* x, int N, float* out, cudaStream_t s) {
+    const int nsb = K >> 8;
+    const int gy = (N + NT - 1) / NT;
+    if (nsb >= 8) k_mtp_q8_gemv<4, NT><<<dim3(rows, gy), 128, 0, s>>>(q8, sc, rows, K, x, N, out);
+    else if (nsb >= 2) k_mtp_q8_gemv<2, NT><<<dim3((rows + 1) / 2, gy), 128, 0, s>>>(q8, sc, rows, K, x, N, out);
+    else k_mtp_q8_gemv<1, NT><<<dim3((rows + 3) / 4, gy), 128, 0, s>>>(q8, sc, rows, K, x, N, out);
+}
+
+void gemv_mtp(const MtpMat& m, int rows, int K, const float* x, int N, float* out, cudaStream_t s) {
+    if (m.bits == 4 && m.q4 && m.sc) {
+        if (N == 1) launch_mtp_q4<1>(m.q4, m.sc, rows, K, x, N, out, s);
+        else if (N <= 4) launch_mtp_q4<4>(m.q4, m.sc, rows, K, x, N, out, s);
+        else if (N <= 8) launch_mtp_q4<8>(m.q4, m.sc, rows, K, x, N, out, s);
+        else launch_mtp_q4<16>(m.q4, m.sc, rows, K, x, N, out, s);
+        return;
+    }
+    if (m.bits == 8 && m.q8 && m.sc) {
+        if (N == 1) launch_mtp_q8<1>(m.q8, m.sc, rows, K, x, N, out, s);
+        else if (N <= 4) launch_mtp_q8<4>(m.q8, m.sc, rows, K, x, N, out, s);
+        else if (N <= 8) launch_mtp_q8<8>(m.q8, m.sc, rows, K, x, N, out, s);
+        else launch_mtp_q8<16>(m.q8, m.sc, rows, K, x, N, out, s);
+        return;
+    }
+    L::gemv_f32(m.f32, rows, K, x, N, out, s);
+}
+
 }  // namespace
 
 struct Q4Mtp::Impl {
-    struct Hc { const float *norm = nullptr, *down = nullptr, *up = nullptr, *inject = nullptr; };
+    struct Hc { const float* norm = nullptr; MtpMat down, up, inject; };
     Q4Cfg c;
     int device = 0;
-    // weights (fp32)
+    int halo = 0;
+    int mtp_bits = 32;          // 32 = stock fp32, 4 = Q4_G64 (~28.5 MiB MALL), 8 = Q8_G64 (~54 MiB)
+    // weights (fp32 + optional STRATA_HALO_Q4 quantized MALL arena)
     float* warena = nullptr;
     size_t warena_bytes = 0;
-    const float *emb_n1 = nullptr, *hid_n1 = nullptr, *fc_emb = nullptr, *fc_hid = nullptr;
+    uint8_t* qarena = nullptr;
+    size_t qarena_bytes = 0;
+    const float *emb_n1 = nullptr, *hid_n1 = nullptr;
+    MtpMat fc_emb, fc_hid;
     Hc ahc, mhc, fhc;
-    const float *wq = nullptr, *wk = nullptr, *wv = nullptr, *wo = nullptr, *w_ix = nullptr;
-    const float *router = nullptr, *sh_g = nullptr, *sh_u = nullptr, *sh_d = nullptr, *sh_gate = nullptr;
+    MtpMat wq, wk, wv, wo, w_ix;
+    MtpMat router, sh_g, sh_u, sh_d;
+    const float* sh_gate = nullptr;
     float* gamma = nullptr;     // q_g | k_g | ixq_g | ixk_g (1 + w)
     AttnWeights aw;
     // experts
@@ -121,10 +344,13 @@ struct Q4Mtp::Impl {
     int screen_rows = 0;
     bool use_screen = false;
     float* Rsel = nullptr;          // [hc*D] the drafter's residual streams of the selected row (input of the next draft step)
-    int *d_dr = nullptr, *d_pn = nullptr, *d_pos = nullptr, *d_report = nullptr;
+    int *d_dr = nullptr, *d_dr2 = nullptr, *d_pn = nullptr, *d_pos = nullptr, *d_report = nullptr;
     float* d_conf = nullptr;        // [8] the draft head's top-1 probability of each draft of the round (--mtp-conf)
-    float* conf_dst = nullptr;       // where the next head pass writes its confidence (nullptr: not computed)
+    float* conf_dst = nullptr;      // where the next head pass writes its confidence (nullptr: not computed)
+    int* tok2_dst = nullptr;        // STRATA_HALO_Q4: runner-up Top-2 token output from screen_top2_minp_gate (nullptr if unused)
     int* h_report = nullptr;        // pinned
+    gpu::Q8Blk *q8x = nullptr, *q8a = nullptr;   // STRATA_HALO_Q4 fast form: Q8_1 routed-expert activations (1..q8_max rows)
+    int q8_max = 0;
     cudaGraphExec_t gstep[9] = {nullptr}, gref[17] = {nullptr}, gref_t[17] = {nullptr};
     int gstate_ref_t[17] = {0};
     int tail = 0;                   // --mtp-tail T: refresh only the last T kept rows of a window (0 = all rows, as before)
@@ -138,11 +364,11 @@ struct Q4Mtp::Impl {
 
     void hc_read(const Hc& w, const float* R, int n, bool inject, float* xout) {
         gpu::hc_norm(R, w.norm, n, c.hc, c.D, c.eps, hn, s);
-        L::gemv_f32(w.down, c.hc_rank, c.hcD(), hn, n, t, s);
+        gemv_mtp(w.down, c.hc_rank, c.hcD(), hn, n, t, s);
         gpu::hc_down_act(t, n, c.hc_rank, c.hc, s);
-        L::gemv_f32(w.up, c.hcD(), c.hc_rank, t, n, u, s);
+        gemv_mtp(w.up, c.hcD(), c.hc_rank, t, n, u, s);
         gpu::hc_mix(u, hn, n, c.hc, c.D, xout, s);
-        if (inject) L::gemv_f32(w.inject, c.hc, c.hcD(), hn, n, raw, s);
+        if (inject) gemv_mtp(w.inject, c.hc, c.hcD(), hn, n, raw, s);
     }
     void moe_routed(int n) {
         const int P = n * c.top_k;
@@ -151,6 +377,11 @@ struct Q4Mtp::Impl {
             gpu::grouped_gu(gw, sec4, d_experts, 0, slab_tab, P, c.top_k, c.D, c.I_moe, xr, gu, s);
             gpu::moe_act(sec4, d_experts, 0, ridx, gu, n, c.top_k, c.I_moe, 0.0f, false, act, false, s, slab_tab);
             gpu::grouped_dn(gw, sec4, d_experts, 0, slab_tab, P, c.top_k, c.D, c.I_moe, act, ye, s);
+        } else if (q8_max > 0 && n <= q8_max) {
+            gpu::quant_q8(xr, q8x, n, c.D, false, s);
+            gpu::moe_gu(sec4, d_experts, 0, ridx, n, c.top_k, c.n_exp, c.D, c.I_moe, q8x, true, gu, s, slab_tab);
+            gpu::moe_act(sec4, d_experts, 0, ridx, gu, n, c.top_k, c.I_moe, 0.0f, false, q8a, true, s, slab_tab);
+            gpu::moe_dn(sec4, d_experts, 0, ridx, n, c.top_k, c.n_exp, c.D, c.I_moe, q8a, true, ye, s, slab_tab);
         } else {
             gpu::moe_gu(sec4, d_experts, 0, ridx, n, c.top_k, c.n_exp, c.D, c.I_moe, xr, false, gu, s, slab_tab);
             gpu::moe_act(sec4, d_experts, 0, ridx, gu, n, c.top_k, c.I_moe, 0.0f, false, act, false, s, slab_tab);
@@ -180,41 +411,119 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
     const auto t0 = std::chrono::steady_clock::now();
     I.c = f.cfg();
     I.device = device;
+    I.halo = halo_q4_mode(device);
+    I.mtp_bits = 32;
+    if (I.halo) {
+        const int req = halo_q4_sub_int("MTP_BITS", 4);
+        I.mtp_bits = (req == 8) ? 8 : (req == 32 ? 32 : 4);
+    }
     const Q4Cfg& c = I.c;
     if (!cu_ok(cudaSetDevice(device), "cudaSetDevice", err)) return false;
     if (f.man().shard_role.rfind("mtp", 0) != 0) { err = "not an MTP sidecar (shard_role '" + f.man().shard_role + "')"; return false; }
-    // ---- trunk: one fp32 arena
-    struct Item { std::string name; int64_t numel; float add; const float** dst; };
+    // ---- trunk: 1D vectors in warena (fp32); 2D matrices in warena (fp32 when switch off) or compact qarena (Q4_G64 ~28.5 MiB MALL / Q8_G64 ~54 MiB when STRATA_HALO_Q4=1)
+    struct VecItem { std::string name; int64_t numel; float add; const float** dst; };
+    struct MatItem { std::string name; int rows; int cols; MtpMat* dst; };
     const std::string a = "mtp.layers.0.attn_hyper_connection.", m = "mtp.layers.0.mlp_hyper_connection.", fh = "mtp.hyper_connection_mixer.", sa = "mtp.layers.0.self_attn.", ml = "mtp.layers.0.mlp.";
-    const int64_t D = c.D, HD = c.hcD(), R = c.hc_rank;
-    std::vector<Item> items = {
-        {"mtp.pre_fc_norm_embedding.weight", D, 1.0f, &I.emb_n1}, {"mtp.pre_fc_norm_hidden.weight", HD, 1.0f, &I.hid_n1},
-        {"mtp.fc_embedding.weight", D * D, 0, &I.fc_emb}, {"mtp.fc_hidden.weight", D * D, 0, &I.fc_hid},
-        {a + "hc_norm.weight", HD, 0, &I.ahc.norm}, {a + "input_mix_weight_down.weight", R * HD, 0, &I.ahc.down}, {a + "input_mix_weight_up.weight", R * HD, 0, &I.ahc.up},
-        {a + "block_inject_weight.weight", c.hc * HD, 0, &I.ahc.inject},
-        {m + "hc_norm.weight", HD, 0, &I.mhc.norm}, {m + "input_mix_weight_down.weight", R * HD, 0, &I.mhc.down}, {m + "input_mix_weight_up.weight", R * HD, 0, &I.mhc.up},
-        {m + "block_inject_weight.weight", c.hc * HD, 0, &I.mhc.inject},
-        {fh + "hc_norm.weight", HD, 0, &I.fhc.norm}, {fh + "input_mix_weight_down.weight", R * HD, 0, &I.fhc.down}, {fh + "input_mix_weight_up.weight", R * HD, 0, &I.fhc.up},
-        {sa + "q_proj.weight", int64_t(c.n_head) * 2 * c.head_dim * D, 0, &I.wq}, {sa + "k_proj.weight", int64_t(c.kv_dim()) * D, 0, &I.wk}, {sa + "v_proj.weight", int64_t(c.kv_dim()) * D, 0, &I.wv},
-        {sa + "o_proj.weight", D * c.q_dim(), 0, &I.wo}, {sa + "indexer.index_qk_proj.weight", int64_t(c.ix_heads + c.ix_kv_heads) * c.ix_dim * D, 0, &I.w_ix},
-        {ml + "gate.weight", int64_t(c.n_exp) * D, 0, &I.router}, {ml + "shared_expert.gate_proj.weight", int64_t(c.I_shared) * D, 0, &I.sh_g},
-        {ml + "shared_expert.up_proj.weight", int64_t(c.I_shared) * D, 0, &I.sh_u}, {ml + "shared_expert.down_proj.weight", D * c.I_shared, 0, &I.sh_d},
-        {ml + "shared_expert_gate.weight", D, 0, &I.sh_gate},
+    const int D = c.D, HD = c.hcD(), R = c.hc_rank;
+    std::vector<VecItem> vitems = {
+        {"mtp.pre_fc_norm_embedding.weight", D, 1.0f, &I.emb_n1},
+        {"mtp.pre_fc_norm_hidden.weight", HD, 1.0f, &I.hid_n1},
+        {a + "hc_norm.weight", HD, 0.0f, &I.ahc.norm},
+        {m + "hc_norm.weight", HD, 0.0f, &I.mhc.norm},
+        {fh + "hc_norm.weight", HD, 0.0f, &I.fhc.norm},
+        {ml + "shared_expert_gate.weight", D, 0.0f, &I.sh_gate},
     };
-    size_t total = 0;
+    std::vector<MatItem> mitems = {
+        {"mtp.fc_embedding.weight", D, D, &I.fc_emb},
+        {"mtp.fc_hidden.weight", D, D, &I.fc_hid},
+        {a + "input_mix_weight_down.weight", R, HD, &I.ahc.down},
+        {a + "input_mix_weight_up.weight", HD, R, &I.ahc.up},
+        {a + "block_inject_weight.weight", c.hc, HD, &I.ahc.inject},
+        {m + "input_mix_weight_down.weight", R, HD, &I.mhc.down},
+        {m + "input_mix_weight_up.weight", HD, R, &I.mhc.up},
+        {m + "block_inject_weight.weight", c.hc, HD, &I.mhc.inject},
+        {fh + "input_mix_weight_down.weight", R, HD, &I.fhc.down},
+        {fh + "input_mix_weight_up.weight", HD, R, &I.fhc.up},
+        {sa + "q_proj.weight", c.n_head * 2 * c.head_dim, D, &I.wq},
+        {sa + "k_proj.weight", c.kv_dim(), D, &I.wk},
+        {sa + "v_proj.weight", c.kv_dim(), D, &I.wv},
+        {sa + "o_proj.weight", D, c.q_dim(), &I.wo},
+        {sa + "indexer.index_qk_proj.weight", (c.ix_heads + c.ix_kv_heads) * c.ix_dim, D, &I.w_ix},
+        {ml + "gate.weight", c.n_exp, D, &I.router},
+        {ml + "shared_expert.gate_proj.weight", c.I_shared, D, &I.sh_g},
+        {ml + "shared_expert.up_proj.weight", c.I_shared, D, &I.sh_u},
+        {ml + "shared_expert.down_proj.weight", D, c.I_shared, &I.sh_d},
+    };
     auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
-    for (const Item& it : items) total += al(static_cast<size_t>(it.numel) * 4);
+    auto mat_bits = [&](const MatItem& it) { return (I.mtp_bits != 32 && (it.cols & 255) == 0) ? I.mtp_bits : 32; };
+    size_t total_f32 = 0, total_q = 0;
+    for (const VecItem& it : vitems) total_f32 += al(static_cast<size_t>(it.numel) * 4);
+    for (const MatItem& it : mitems) {
+        const int b = mat_bits(it);
+        const size_t numel = static_cast<size_t>(it.rows) * static_cast<size_t>(it.cols);
+        if (b == 4) total_q += al((numel >> 3) * 4) + al((numel >> 6) * 4);
+        else if (b == 8) total_q += al(numel) + al((numel >> 6) * 4);
+        else total_f32 += al(numel * 4);
+    }
     const size_t gam_n = 2 * c.head_dim + 2 * c.ix_dim;
-    total += al(gam_n * 4);
-    if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.warena), total), "cudaMalloc (MTP weights)", err)) return false;
-    I.warena_bytes = total;
-    size_t at = 0;
+    total_f32 += al(gam_n * 4);
+    if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.warena), total_f32), "cudaMalloc (MTP weights)", err)) return false;
+    I.warena_bytes = total_f32;
+    if (total_q > 0) {
+        if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.qarena), total_q), "cudaMalloc (MTP MALL quant weights)", err)) return false;
+        I.qarena_bytes = total_q;
+    }
+    size_t at = 0, qat = 0;
     std::vector<float> v;
-    for (const Item& it : items) {
+    for (const VecItem& it : vitems) {
         if (!read_vec(f, it.name, it.numel, it.add, v, err)) return false;
         if (!cu_ok(cudaMemcpy(reinterpret_cast<uint8_t*>(I.warena) + at, v.data(), v.size() * 4, cudaMemcpyHostToDevice), "MTP weights H2D", err)) return false;
         *it.dst = reinterpret_cast<const float*>(reinterpret_cast<uint8_t*>(I.warena) + at);
         at += al(v.size() * 4);
+    }
+    std::vector<uint32_t> hq4;
+    std::vector<int8_t> hq8;
+    std::vector<float> hsc;
+    for (const MatItem& it : mitems) {
+        const int64_t numel = static_cast<int64_t>(it.rows) * it.cols;
+        if (!read_vec(f, it.name, numel, 0.0f, v, err)) return false;
+        const int b = mat_bits(it);
+        MtpMat& dm = *it.dst;
+        dm = MtpMat{};
+        dm.rows = it.rows;
+        dm.cols = it.cols;
+        dm.bits = b;
+        if (b == 4) {
+            const size_t nq = static_cast<size_t>(numel) >> 3, ns = static_cast<size_t>(numel) >> 6;
+            hq4.resize(nq);
+            hsc.resize(ns);
+            quantize_mtp_q4_host(v.data(), it.rows, it.cols, hq4.data(), hsc.data());
+            uint8_t* qp = I.qarena + qat;
+            if (!cu_ok(cudaMemcpy(qp, hq4.data(), nq * 4, cudaMemcpyHostToDevice), "MTP Q4 H2D", err)) return false;
+            qat += al(nq * 4);
+            uint8_t* sp = I.qarena + qat;
+            if (!cu_ok(cudaMemcpy(sp, hsc.data(), ns * 4, cudaMemcpyHostToDevice), "MTP Q4 scale H2D", err)) return false;
+            qat += al(ns * 4);
+            dm.q4 = reinterpret_cast<const uint32_t*>(qp);
+            dm.sc = reinterpret_cast<const float*>(sp);
+        } else if (b == 8) {
+            const size_t nq = static_cast<size_t>(numel), ns = static_cast<size_t>(numel) >> 6;
+            hq8.resize(nq);
+            hsc.resize(ns);
+            quantize_mtp_q8_host(v.data(), it.rows, it.cols, hq8.data(), hsc.data());
+            uint8_t* qp = I.qarena + qat;
+            if (!cu_ok(cudaMemcpy(qp, hq8.data(), nq, cudaMemcpyHostToDevice), "MTP Q8 H2D", err)) return false;
+            qat += al(nq);
+            uint8_t* sp = I.qarena + qat;
+            if (!cu_ok(cudaMemcpy(sp, hsc.data(), ns * 4, cudaMemcpyHostToDevice), "MTP Q8 scale H2D", err)) return false;
+            qat += al(ns * 4);
+            dm.q8 = reinterpret_cast<const int8_t*>(qp);
+            dm.sc = reinterpret_cast<const float*>(sp);
+        } else {
+            if (!cu_ok(cudaMemcpy(reinterpret_cast<uint8_t*>(I.warena) + at, v.data(), v.size() * 4, cudaMemcpyHostToDevice), "MTP weights H2D", err)) return false;
+            dm.f32 = reinterpret_cast<const float*>(reinterpret_cast<uint8_t*>(I.warena) + at);
+            at += al(v.size() * 4);
+        }
     }
     {   // attention gammas: 1 + w  (q_norm / k_norm [head_dim], indexer q / k layernorm [ix_dim])
         std::vector<float> g;
@@ -312,7 +621,7 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     for (size_t n : fl) total += al(n * 4);
     const size_t asc_b = al(attn_scratch_bytes(I.as, I.M, I.max_ctx)), ast_b = al(attn_state_bytes(I.as, I.max_ctx));
     const size_t win_b = al(attn_win_dev_bytes(I.as)), vb_b = al(attn_verify_bytes(I.as));
-    total += asc_b + ast_b + win_b + vb_b + al(HD * 4) + al(96 * 4);
+    total += asc_b + ast_b + win_b + vb_b + al(HD * 4) + al(128 * 4);
     if (!cu_ok(cudaMalloc(&I.arena, total), "cudaMalloc (MTP scratch + KV)", err)) return false;
     I.arena_bytes = total;
     uint8_t* p = static_cast<uint8_t*>(I.arena);
@@ -326,8 +635,15 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     if (!attn_win_dev_assign(I.as, take(win_b), I.win) || !attn_verify_assign(I.as, take(vb_b), I.vb)) { err = "MTP attn window buffers"; return false; }
     I.Rsel = static_cast<float*>(take(HD * 4));
     {
-        int* ip = static_cast<int*>(take(96 * 4));
-        I.d_dr = ip; I.d_pn = ip + 8; I.d_pos = ip + 16; I.d_report = ip + 24; I.d_aux = ip + 64; I.d_conf = reinterpret_cast<float*>(ip + 72);
+        int* ip = static_cast<int*>(take(128 * 4));
+        I.d_dr = ip; I.d_pn = ip + 8; I.d_pos = ip + 16; I.d_report = ip + 24; I.d_aux = ip + 64; I.d_conf = reinterpret_cast<float*>(ip + 72); I.d_dr2 = ip + 88;
+    }
+    if (I.halo == 2 && halo_q4_sub("ACTQ8", true)) {
+        const int qm = std::min<int>(I.M, 16);
+        if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.q8x), static_cast<size_t>(qm) * (D / 64) * sizeof(gpu::Q8Blk)), "MTP q8x", err) ||
+            !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.q8a), static_cast<size_t>(qm) * c.top_k * (c.I_moe / 64) * sizeof(gpu::Q8Blk)), "MTP q8a", err))
+            return false;
+        I.q8_max = qm;
     }
     if (!I.h_report && !cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_report), 40 * sizeof(int)), "MTP pinned report", err)) return false;
     if (!target.embed.p) {
@@ -370,6 +686,10 @@ void Q4Mtp::destroy() {
     I.screen_rows = 0;
     if (I.arena) { cudaFree(I.arena); I.arena = nullptr; }
     if (I.warena) { cudaFree(I.warena); I.warena = nullptr; }
+    if (I.qarena) { cudaFree(I.qarena); I.qarena = nullptr; I.qarena_bytes = 0; }
+    if (I.q8x) { cudaFree(I.q8x); I.q8x = nullptr; }
+    if (I.q8a) { cudaFree(I.q8a); I.q8a = nullptr; }
+    I.q8_max = 0;
     if (I.sec4) { cudaFree(I.sec4); I.sec4 = nullptr; }
     if (I.d_experts) { cudaFree(I.d_experts); I.d_experts = nullptr; }
     if (I.slab_tab) { cudaFree(I.slab_tab); I.slab_tab = nullptr; }
@@ -384,10 +704,12 @@ void Q4Mtp::reset() {
     I.last_n = 0;
 }
 
-uint64_t Q4Mtp::bytes() const { return p_->warena_bytes + p_->expert_bytes + p_->arena_bytes; }
+uint64_t Q4Mtp::bytes() const { return p_->warena_bytes + p_->qarena_bytes + p_->expert_bytes + p_->arena_bytes; }
 std::string Q4Mtp::report() const {
-    char b[200];
-    std::snprintf(b, sizeof b, "MTP: weights %.0f MiB (fp32), experts %.0f MiB, scratch + KV %.0f MiB, load %.1f s", p_->warena_bytes / 1048576.0, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0,
+    char b[240];
+    const double w_mib = (p_->warena_bytes + p_->qarena_bytes) / 1048576.0;
+    const char* fmt = p_->qarena_bytes == 0 ? "fp32" : (p_->mtp_bits == 4 ? "Q4-MALL" : "Q8");
+    std::snprintf(b, sizeof b, "MTP: weights %.1f MiB (%s), experts %.0f MiB, scratch + KV %.0f MiB, load %.1f s", w_mib, fmt, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0,
                   p_->load_seconds);
     return b;
 }
@@ -431,20 +753,20 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
     }
     L::fwht128(E, Ex, n, D, s);
     rms_rows_kernel<<<n, 256, 0, s>>>(Ex, emb_n1, D, c.eps, en);
-    L::gemv_f32(fc_emb, D, D, en, n, e2, s);
+    gemv_mtp(fc_emb, D, D, en, n, e2, s);
     // h2 = fc_hidden @ rmsnorm_flat(R) per stream; Rm = h2 + e2
     sec("embed_fc_emb");
     rms_rows_kernel<<<n, 256, 0, s>>>(d_R, hid_n1, HD, c.eps, HN);
-    L::gemv_f32(fc_hid, D, D, HN, n * c.hc, H2, s);
+    gemv_mtp(fc_hid, D, D, HN, n * c.hc, H2, s);
     add_bcast_kernel<<<dim3((HD + 255) / 256, n), 256, 0, s>>>(H2, e2, c.hc, D, Rm);
     // attention half
     sec("fc_hid");
     hc_read(ahc, Rm, n, true, x);
     sec("hc_attn");
-    L::gemv_f32(wq, 2 * c.q_dim(), D, x, n, pq, s);
-    L::gemv_f32(wk, c.kv_dim(), D, x, n, pk, s);
-    L::gemv_f32(wv, c.kv_dim(), D, x, n, pv, s);
-    L::gemv_f32(w_ix, as.ix_width(), D, x, n, pix, s);
+    gemv_mtp(wq, 2 * c.q_dim(), D, x, n, pq, s);
+    gemv_mtp(wk, c.kv_dim(), D, x, n, pk, s);
+    gemv_mtp(wv, c.kv_dim(), D, x, n, pv, s);
+    gemv_mtp(w_ix, as.ix_width(), D, x, n, pix, s);
     sec("qkv_gemv");
     if (mode == 0) {
         if (!attn_run(as, aw, ast, asc, pq, pk, pv, pix, n, pos0, po, s, err, aopt, nullptr)) return false;
@@ -453,18 +775,18 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
         if (mode == 2 && !attn_window_commit_dev(as, aw, ast, win, vb, n, keep_dev, s, err)) return false;
     }
     sec("attn_run");
-    L::gemv_f32(wo, D, c.q_dim(), po, n, y, s);
+    gemv_mtp(wo, D, c.q_dim(), po, n, y, s);
     gpu::hc_inject(Rm, y, raw, n, c.hc, D, s);
     // MoE half
     sec("o_inject");
     hc_read(mhc, Rm, n, true, x);
     sec("hc_mlp");
-    L::gemv_f32(router, c.n_exp, D, x, n, rlog, s);
+    gemv_mtp(router, c.n_exp, D, x, n, rlog, s);
     gpu::route_topk(rlog, n, c.n_exp, c.top_k, c.norm_topk, ridx, rw, s);
-    L::gemv_f32(sh_g, c.I_shared, D, x, n, shg, s);
-    L::gemv_f32(sh_u, c.I_shared, D, x, n, shu, s);
+    gemv_mtp(sh_g, c.I_shared, D, x, n, shg, s);
+    gemv_mtp(sh_u, c.I_shared, D, x, n, shu, s);
     swiglu_kernel<<<(n * c.I_shared + 255) / 256, 256, 0, s>>>(shg, shu, n * c.I_shared, sha);
-    L::gemv_f32(sh_d, D, c.I_shared, sha, n, shy, s);
+    gemv_mtp(sh_d, D, c.I_shared, sha, n, shy, s);
     L::gemv_f32(sh_gate, 1, D, x, n, sg, s);
     sec("router_shared");
     L::fwht128(x, xr, n, D, s);
@@ -480,12 +802,22 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
         L::fwht128(x, xlast, 1, D, s);
         if (use_screen && screen_rows > 0) {
             gemv_dense(screen, xlast, 1, lg, screen_rows, s);
-            if (conf_dst) gpu::top1_prob(lg, screen_rows, conf_dst, s);
-            gpu::argmax_rows_q4(lg, 1, screen_rows, d_screen_idx, 2048, s);
-            gather_token_kernel<<<1, 32, 0, s>>>(d_screen_ids, d_screen_idx, d_tok_out);
+            if (halo) {
+                // STRATA_HALO_Q4: single-launch Wave32 Top-1 + Top-2 + min_p confidence gate (0 CPU syncs)
+                gpu::screen_top2_minp_gate(lg, d_screen_ids, screen_rows, 0.0f, d_tok_out, tok2_dst, conf_dst, nullptr, s);
+            } else {
+                if (conf_dst) gpu::top1_prob(lg, screen_rows, conf_dst, s);
+                gpu::argmax_rows_q4(lg, 1, screen_rows, d_screen_idx, 2048, s);
+                gather_token_kernel<<<1, 32, 0, s>>>(d_screen_ids, d_screen_idx, d_tok_out);
+            }
         } else if (head_rows > 0 && head_rows < c.V && tgt->head.qp && tgt->head.ep) {
             // draft head over the first head_rows token ids only (the packed S8_K rows are contiguous): the lm_head read is the biggest part of a drafter pass
             gpu::gemv_s8_split(tgt->head.qp, tgt->head.ep, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
+            if (conf_dst) gpu::top1_prob(lg, head_rows, conf_dst, s);
+            gpu::argmax_rows_q4(lg, 1, head_rows, d_tok_out, 2048, s);
+        } else if (halo && head_rows > 0 && head_rows < c.V && tgt->head.p && tgt->head.code == 8 && (tgt->head.cols & 255) == 0) {
+            // STRATA_HALO_Q4 (no packed S8_K copy): sub-row lm_head slicing directly over file-form S8_K without tgt->head.qp
+            gpu::gemv_s8f(tgt->head.p, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
             if (conf_dst) gpu::top1_prob(lg, head_rows, conf_dst, s);
             gpu::argmax_rows_q4(lg, 1, head_rows, d_tok_out, 2048, s);
         } else {
@@ -501,6 +833,7 @@ bool Q4Mtp::step(const float* d_R, const int* toks, int n, int pos0, int* next_t
     Impl& I = *p_;
     if (!I.arena) { err = "Q4Mtp::step before init"; return false; }
     I.conf_dst = nullptr;
+    I.tok2_dst = nullptr;
     if (n < 1 || n > I.M) { err = "MTP step: n out of range"; return false; }
     if (pos0 < 0 || pos0 + n > I.max_ctx) { err = "MTP step: context full"; return false; }
     cudaStream_t s = I.s;
@@ -531,21 +864,31 @@ bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
     const TensorInfo* ti = f.man().find2("top64k_screen_ids_i32");
     const TensorInfo* th = f.man().find2("dfly_screen_head_s4k");
     if (!ti || !th) { err = "the target file has no Section 2 screen head (top64k_screen_ids_i32 / dfly_screen_head_s4k)"; return false; }
-    const int rows = static_cast<int>(ti->bytes / 4);
-    if (static_cast<uint64_t>(rows) * (I.c.D / 256) * sk_bytes(4) != th->bytes) { err = "screen head: byte count does not match [rows, D] S4_K"; return false; }
+    const int full_rows = static_cast<int>(ti->bytes / 4);
+    const size_t row_bytes = static_cast<size_t>(I.c.D / 256) * sk_bytes(4);
+    if (static_cast<uint64_t>(full_rows) * row_bytes != th->bytes) { err = "screen head: byte count does not match [rows, D] S4_K"; return false; }
+    int rows = full_rows;
+    if (I.halo) {
+        // STRATA_HALO_Q4: slice top-K rows (default 16384 = 17.6 MiB inside 32 MB MALL; 0 or 65536 = full 64K)
+        const int cap_rows = halo_q4_sub_int("SCREEN_ROWS", 16384);
+        if (cap_rows > 0 && cap_rows < rows) rows = cap_rows;
+    }
     std::vector<uint8_t> raw;
     if (!f.read_tensor(*ti, 2, raw, err)) return false;
-    if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_ids), raw.size()), "screen ids", err) || !cu_ok(cudaMemcpy(I.d_screen_ids, raw.data(), raw.size(), cudaMemcpyHostToDevice), "screen ids H2D", err) ||
+    const size_t id_bytes = static_cast<size_t>(rows) * 4;
+    if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_ids), id_bytes), "screen ids", err) || !cu_ok(cudaMemcpy(I.d_screen_ids, raw.data(), id_bytes, cudaMemcpyHostToDevice), "screen ids H2D", err) ||
         !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_idx), 8), "screen idx", err))
         return false;
     if (!f.read_tensor(*th, 2, raw, err)) return false;
-    if (!cu_ok(cudaMalloc(&I.screen_buf, raw.size()), "screen head", err) || !cu_ok(cudaMemcpy(I.screen_buf, raw.data(), raw.size(), cudaMemcpyHostToDevice), "screen head H2D", err)) return false;
+    const size_t head_bytes = static_cast<size_t>(rows) * row_bytes;
+    if (!cu_ok(cudaMalloc(&I.screen_buf, head_bytes), "screen head", err) || !cu_ok(cudaMemcpy(I.screen_buf, raw.data(), head_bytes, cudaMemcpyHostToDevice), "screen head H2D", err)) return false;
     I.screen.p = static_cast<const uint8_t*>(I.screen_buf);
     I.screen.code = 4;
     I.screen.rows = rows;
     I.screen.cols = I.c.D;
     I.screen_rows = rows;
     I.use_screen = true;
+    if (I.halo) std::printf("MTP screen head: %d / %d rows S4_K (%.2f MiB)\n", rows, full_rows, head_bytes / 1048576.0);
     return true;
 }
 
@@ -581,6 +924,7 @@ bool Q4Mtp::Impl::draft_step(int j, std::string& err) {
         attn_win_set_pos_dev(as, win, d_pos, 0, 1, st);
         const std::function<void(const char*)> nosec = [](const char*) {};
         conf_dst = d_conf + j;
+        tok2_dst = d_dr2 ? d_dr2 + j : nullptr;
         return body(1, Rsel, d_dr + (j - 1), 1, 0, nullptr, d_dr + j, nosec, err);
     };
     return run_graph(gstep[j], gstate_step[j], launch, err);
@@ -626,6 +970,7 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
         attn_win_set_pos_dev(I.as, I.win, sd.p0, 0, N, st);
         const std::function<void(const char*)> nosec = [](const char*) {};
         I.conf_dst = I.d_conf;
+        I.tok2_dst = I.d_dr2;
         if (!I.body(N, sd.R, I.d_ids, 2, 0, sd.keep, I.d_dr, nosec, err)) return false;
         gpu::scalar_sum(I.d_pn, sd.p0, sd.keep, 0, st);   // the next window starts here
         return true;
@@ -637,6 +982,7 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
         attn_win_set_pos_dev(I.as, I.win, I.d_aux, 0, I.tail, st);
         const std::function<void(const char*)> nosec = [](const char*) {};
         I.conf_dst = I.d_conf;
+        I.tok2_dst = I.d_dr2;
         if (!I.body(I.tail, I.d_Rtail, I.d_ids, 2, 0, I.d_aux + 1, I.d_dr, nosec, err)) return false;
         gpu::scalar_sum(I.d_pn, sd.p0, sd.keep, 0, st);   // the next window starts here
         return true;
@@ -737,7 +1083,13 @@ void make_dist(const float* lg_in, int V, const SpecSampling& q, const std::vect
 
 
 // ------------------------------------------------------------------------------------------------ the decoder (CLI and serve)
-SpecDecoder::SpecDecoder(Q4Engine& e, Q4Mtp& m, int K) : eng_(e), mtp_(m), K_(K) {}
+SpecDecoder::SpecDecoder(Q4Engine& e, Q4Mtp& m, int K) : eng_(e), mtp_(m), K_(K) {
+    if (eng_.halo_mode() != 0 && halo_q4_sub("PLD", true)) {
+        const size_t cap = static_cast<size_t>(std::max<int>(eng_.opt.max_ctx, 8192)) + 4096;
+        halo_pld_.reset(new strata::spec::SuffixDrafter(3, 64, cap));
+    }
+}
+SpecDecoder::~SpecDecoder() = default;
 
 void SpecDecoder::reset() {
     mtp_.reset();
@@ -810,22 +1162,27 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     end = DecodeEnd::Done;
     if (!eng_.window_ok(K + 1)) { end = DecodeEnd::NeedPlain; return true; }
     const bool host_src = hd_ != nullptr;
-    const int maxN = host_src ? std::max(K + 1, lk_.max_t) : K + 1;
+    const bool halo_pld_on = !host_src && halo_pld_ != nullptr;
+    const int maxN = host_src ? std::max<int>(K + 1, lk_.max_t) : (halo_pld_on ? std::max<int>(K + 1, 16) : K + 1);
     int win[16], rep[40];
     std::vector<float> win_lg, copy;
     std::vector<int> scratch, hist;
     if (sampled) win_lg.resize(static_cast<size_t>(maxN) * V);
     Dist dist;
     if (host_src) hd_->rebuild(seq);
+    if (halo_pld_on) {
+        halo_pld_->reset();
+        if (!seq.empty()) halo_pld_->append(reinterpret_cast<const int32_t*>(seq.data()), seq.size());
+    }
     while (made < limit) {
         if (cancelled && cancelled()) { end = DecodeEnd::Cancel; return true; }
         if (eng_.pos() + K + 1 > eng_.opt.max_ctx || limit - made < K + 1) { end = DecodeEnd::NeedPlain; return true; }   // no room, or a window could produce tokens beyond the limit (they would be fed for nothing)
         const auto t0 = clk::now();
         win[0] = seq.back();   // the pending token: emitted and counted, not yet fed
         int N = K + 1, src = kSrcMtp;
+        const int room = std::min<int>(std::min<int>(maxN, limit - made), eng_.opt.max_ctx - eng_.pos());   // the widest window that cannot overrun the token limit or the context
         if (host_src) {
             hd_->sync(seq);
-            const int room = std::min(std::min(maxN, limit - made), eng_.opt.max_ctx - eng_.pos());   // the widest window that cannot overrun the token limit or the context
             int tmp[16], match = 0, s2 = kSrcMtp;
             const int nd = room >= 2 ? hd_->propose(room - 1, tmp, &s2, &match) : 0;
             if (nd >= 1 && (nd >= 2 || !lk_.prefer_mtp_first) && eng_.window_ok(nd + 1)) {
@@ -833,17 +1190,44 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 src = s2;
                 for (int j = 0; j < nd; ++j) win[1 + j] = tmp[j];
             }
+        } else if (halo_pld_on) {
+            const size_t have = halo_pld_->size();
+            if (seq.size() < have) {
+                halo_pld_->reset();
+                if (!seq.empty()) halo_pld_->append(reinterpret_cast<const int32_t*>(seq.data()), seq.size());
+            } else if (seq.size() > have) {
+                halo_pld_->append(reinterpret_cast<const int32_t*>(seq.data()) + have, seq.size() - have);
+            }
+            int32_t ptmp[16];
+            const int nd_pld = room >= 2 ? halo_pld_->propose(std::min<int>(15, room - 1), ptmp) : 0;
+            if (nd_pld >= std::max<int>(3, K) && eng_.window_ok(nd_pld + 1)) {
+                N = nd_pld + 1;
+                src = kSrcLookup;
+                for (int j = 0; j < nd_pld; ++j) win[1 + j] = ptmp[j];
+            }
         }
+        int mtp_used = 0;
         if (src == kSrcMtp) {
             int use = K;
             if (host_src && lk_.mtp_tau > 0.0f) {   // --mtp-conf: only the drafts the draft head is sure enough about (the product of its top-1 probabilities)
                 float cum = 1.0f;
                 use = 0;
                 while (use < K && cum * dconf_[use] >= lk_.mtp_tau) cum *= dconf_[use++];
-                use = std::max(1, use);
+                use = std::max<int>(1, use);
                 N = use + 1;
             }
             for (int j = 0; j < use; ++j) win[1 + j] = dr_[j];
+            mtp_used = use;
+            if (halo_pld_on && room - 1 > use) {
+                // STRATA_HALO_Q4: 4-node PLD suffix graft onto the end of the MTP draft chain (0 ms GPU draft cost, lossless N <= 16 verify)
+                int32_t graft[8];
+                const int max_g = std::min<int>(4, room - 1 - use);
+                const int ng = max_g > 0 ? halo_pld_->propose_after(reinterpret_cast<const int32_t*>(dr_), use, max_g, graft) : 0;
+                if (ng > 0 && eng_.window_ok(use + ng + 1)) {
+                    for (int j = 0; j < ng; ++j) win[1 + use + j] = graft[j];
+                    N = use + ng + 1;
+                }
+            }
         }
         const int nd = N - 1;
         int keep = 1, next_tok = -1;
@@ -854,8 +1238,10 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
             if (keep < 1 || keep > N) { err = "spec: bad accepted count " + std::to_string(keep); return false; }
             next_tok = rep[keep];   // the target's token of window row keep - 1
             if (st && src == kSrcMtp) {
-                for (int j = 0; j <= std::min(keep - 1, nd - 1); ++j) st->tried[j]++;
-                for (int j = 0; j < keep - 1; ++j) st->accepted[j]++;
+                const int lim_t = std::min<int>(std::min<int>(keep - 1, mtp_used - 1), 7);
+                for (int j = 0; j <= lim_t; ++j) st->tried[j]++;
+                const int lim_a = std::min<int>(std::min<int>(keep - 1, mtp_used), 8);
+                for (int j = 0; j < lim_a; ++j) st->accepted[j]++;
             }
         } else {
             if (!eng_.spec_launch(win, N, err, true)) return false;
@@ -865,10 +1251,10 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
             for (int j = 0; j < nd; ++j) {
                 make_dist(win_lg.data() + static_cast<size_t>(j) * V, V, sp, hist, copy, scratch, dist);
                 const int d = win[1 + j];
-                if (st && src == kSrcMtp) st->tried[j]++;
+                if (st && src == kSrcMtp && j < mtp_used && j < 8) st->tried[j]++;
                 const double u = std::uniform_real_distribution<double>(0, 1)(rng);
                 if (u < dist.prob_of(d)) {
-                    if (st && src == kSrcMtp) st->accepted[j]++;
+                    if (st && src == kSrcMtp && j < mtp_used && j < 8) st->accepted[j]++;
                     ++keep;
                     hist.push_back(d);
                     continue;
@@ -916,14 +1302,15 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
 bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, std::vector<int>& out, SpecStats& st, std::string& err, bool graphs) {
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    if (P < 1 || K < 1 || K > 3) { err = "spec: P >= 1 and 1 <= K <= 3"; return false; }
+    const int max_k = eng.halo_mode() != 0 ? 8 : 3;
+    if (P < 1 || K < 1 || K > max_k) { err = "spec: P >= 1 and 1 <= K <= " + std::to_string(max_k); return false; }
     st = SpecStats();
     st.K = K;
     out.clear();
     eng.reset();
     mtp.reset();
     const int maxt = eng.opt.max_tokens;
-    int cur = -1, d[4] = {0, 0, 0, 0}, am[16];
+    int cur = -1, d[8] = {0, 0, 0, 0, 0, 0, 0, 0}, am[16];
     if (graphs && eng.window_ok(K + 1)) {
         SpecDecoder dec(eng, mtp, K);
         for (int done = 0; done < P;) {
@@ -1012,7 +1399,8 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
 bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err) {
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    if (P < 1 || K < 1 || K > 3) { err = "spec: P >= 1 and 1 <= K <= 3"; return false; }
+    const int max_k = eng.halo_mode() != 0 ? 8 : 3;
+    if (P < 1 || K < 1 || K > max_k) { err = "spec: P >= 1 and 1 <= K <= " + std::to_string(max_k); return false; }
     if (!eng.window_ok(K + 1)) { err = "spec sampling needs the window graphs"; return false; }
     st = SpecStats();
     st.K = K;

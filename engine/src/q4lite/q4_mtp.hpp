@@ -24,6 +24,8 @@
 #include <string>
 #include <vector>
 
+namespace strata::spec { class SuffixDrafter; }
+
 namespace strata::q4lite {
 
 struct SpecStats {
@@ -112,6 +114,7 @@ class SpecDecoder {
 public:
     enum class DecodeEnd { Done, Stopped, Cancel, NeedPlain };
     SpecDecoder(Q4Engine& e, Q4Mtp& m, int K);
+    ~SpecDecoder();
     bool force_host = false;               // the host-accept cycle even for greedy requests (tests)
     void reset();                          // the engine was reset: the drafter starts empty
     void resume_at(int start);             // a request resumes at position `start` of the resident state: keeps the drafter when it covers exactly that, else resets it
@@ -134,6 +137,7 @@ private:
     int mtp_pos_ = 0;
     LookupCfg lk_;
     std::unique_ptr<HostDrafter> hd_;
+    std::unique_ptr<strata::spec::SuffixDrafter> halo_pld_;   // STRATA_HALO_Q4: 0-ms Zen 5 PLD suffix graft (N <= 16)
 };
 
 }  // namespace strata::q4lite

@@ -571,7 +571,13 @@ int main(int argc, char** argv) {
         mtp.profile = eo.profile;
         mtp.set_head_rows(o.mtp_vocab);
         if (o.mtp_tail > 0 && !mtp.set_tail(o.mtp_tail, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
-        if (o.mtp_screen && !mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }
+        else if (halo && o.mtp_tail == 0 && halo_q4_sub("MTP_TAIL", true) && !mtp.set_tail(4, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
+        if (o.mtp_screen) {
+            if (!mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }
+        } else if (halo && halo_q4_sub("SCREEN", true)) {
+            std::string serr;
+            if (!mtp.load_screen(f, serr)) std::fprintf(stderr, "MTP screen: %s (using sub-row file-form head)\n", serr.c_str());
+        }
         std::printf("%s\n", mtp.report().c_str());
     }
     if (!o.bench_win.empty()) {   // --bench-window N1,N2,..  [--reps R]: the cost of a graph verify window of N tokens (the greedy continuation of the first prompt, all accepted), in ms per window
@@ -748,7 +754,8 @@ int main(int argc, char** argv) {
                         st.rounds ? st.verify_ms / st.rounds : 0.0, st.rounds ? st.mtp_ms / st.rounds : 0.0, st.rounds ? st.launch_ms / st.rounds : 0.0, sp, same ? "IDENTICAL" : "DIFFERENT");
             if (!same) std::printf(" (first difference at token %zu: plain %d, spec %d)", first_diff, first_diff < out.size() ? out[first_diff] : -1, first_diff < sout.size() ? sout[first_diff] : -1);
             std::printf("\n  acceptance per step:");
-            for (int j = 0; j < o.spec; ++j) std::printf(" step%d %.3f (%ld/%ld)", j + 1, st.tried[j] ? double(st.accepted[j]) / st.tried[j] : 0.0, st.accepted[j], st.tried[j]);
+            const int k_show = std::min<int>(o.spec, 8);
+            for (int j = 0; j < k_show; ++j) std::printf(" step%d %.3f (%ld/%ld)", j + 1, st.tried[j] ? double(st.accepted[j]) / st.tried[j] : 0.0, st.accepted[j], st.tried[j]);
             std::printf("\n");
             if (plist.size() == 1) {
                 std::printf("ids:");
@@ -761,7 +768,7 @@ int main(int argc, char** argv) {
             plain_toks += o.gen - 1;
             sum_spec_ms += st.total_ms;
             spec_toks += st.emitted - 1;
-            for (int j = 0; j < 4; ++j) { tot.accepted[j] += st.accepted[j]; tot.tried[j] += st.tried[j]; }
+            for (int j = 0; j < (halo ? 8 : 4); ++j) { tot.accepted[j] += st.accepted[j]; tot.tried[j] += st.tried[j]; }
             tot.rounds += st.rounds;
             tot.emitted += st.emitted - 1;
             std::fflush(stdout);
@@ -770,7 +777,8 @@ int main(int argc, char** argv) {
             std::printf("SUMMARY: %d / %d prompts identical; plain %.2f tok/s, spec K=%d %.2f tok/s (x%.2f); %.2f tokens/round; acceptance per step:", n_same, n_run, plain_toks / std::max(1e-9, sum_plain_ms / 1000.0),
                         o.spec, spec_toks / std::max(1e-9, sum_spec_ms / 1000.0), (spec_toks / std::max(1e-9, sum_spec_ms)) / (plain_toks / std::max(1e-9, sum_plain_ms)),
                         tot.rounds ? double(tot.emitted) / tot.rounds : 0.0);
-            for (int j = 0; j < o.spec; ++j) std::printf(" step%d %.3f", j + 1, tot.tried[j] ? double(tot.accepted[j]) / tot.tried[j] : 0.0);
+            const int k_show = std::min<int>(o.spec, 8);
+            for (int j = 0; j < k_show; ++j) std::printf(" step%d %.3f", j + 1, tot.tried[j] ? double(tot.accepted[j]) / tot.tried[j] : 0.0);
             std::printf("\n");
         }
         return n_same == n_run ? 0 : 3;
