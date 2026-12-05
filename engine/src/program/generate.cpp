@@ -8437,6 +8437,9 @@ int main(int argc, char** argv) {
     // measured configuration (CUDA, one sm_86 card, the q4_lite build with q4_opt on); STRATA_BATCH_LOOKUP=0 turns it off.
     // STRATA_BATCH_LOOKUP_MIN=N: the shortest match (tokens) that earns draft rows (default 12).
     constexpr int kBlkK = 4;
+    // dec2 (a 32 / 64-row build): batch windows stay at most 16 rows - the wide windows are measured on one request's verify
+    // (CLI and serve, one sm_86 card); the batch path keeps the 16-row build's widths.  kVerifyMaxT in an 8 / 12 / 16-row build.
+    constexpr int kBatchWindowMaxT = strata::kernels::kVerifyMaxT > 16 ? 16 : (int) strata::kernels::kVerifyMaxT;
     bool blk_on = [&] {   // (not const: an explicit --expert-cache that leaves no room for the draft rows turns it off, below)
 #if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_VULKAN)
         return false;
@@ -8449,7 +8452,7 @@ int main(int argc, char** argv) {
         const bool sm86 = cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                           cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && major == 8 && minor == 6;
         (void) cudaGetLastError();
-        return sm86 && strata::core::q4_opt_enabled() && (int) strata::kernels::kVerifyMaxT >= 1 + kBlkK + 1;
+        return sm86 && strata::core::q4_opt_enabled() && kBatchWindowMaxT >= 1 + kBlkK + 1;
 #endif
     }();
     const int blk_min = [] { const char* e = std::getenv("STRATA_BATCH_LOOKUP_MIN"); return e != nullptr && e[0] != '\0' ? std::max(3, std::atoi(e)) : 12; }();
@@ -8457,7 +8460,7 @@ int main(int argc, char** argv) {
         // (--batch-mtp and STRATA_PIPED_MTP draft with the draft layer's kernels, built for the narrow window: their windows
         // stay at most kVerifyNarrowT rows; only the plain batch windows are wide)
         // (the batch lookup: the plain windows at the full width, for its draft rows)
-        const int plain = blk_on ? (int) strata::kernels::kVerifyMaxT : std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT));
+        const int plain = blk_on ? kBatchWindowMaxT : std::max(o.spec, std::min(o.batch, kBatchWindowMaxT));
         // (adaptive slot drafts: the draft windows stay narrow, the plain ones keep the plain width)
         if (batch_mtp && !piped_mtp) return batch_mtp_slots > 0 && !batch_df2_wanted ? std::max<int>(strata::kernels::kVerifyNarrowT, plain)
                                                                                      : (int) strata::kernels::kVerifyNarrowT;
@@ -8470,7 +8473,7 @@ int main(int argc, char** argv) {
     // group for --adapt-async 1), dividing the slots, each at most kVerifyMaxT, all at most one group's worth per
     // stage.  (--batch-mtp: n, as before.)
     auto slots_in_windows = [&](int n) {
-        const int cap = strata::kernels::kVerifyMaxT;
+        const int cap = kBatchWindowMaxT;
         if (batch_mtp || n <= cap) return n;
         const int asked = o.batch;
         for (; n > cap; --n) {
@@ -8484,7 +8487,13 @@ int main(int argc, char** argv) {
     };
     std::vector<std::vector<std::unique_ptr<strata::core::SessionState>>> bslot_ss;
     if (o.batch != 0) {
-        const int cap = strata::kernels::kVerifyMaxT;
+        const int cap = kBatchWindowMaxT;
+        if (strata::kernels::kVerifyMaxT > 16 && (o.spec > 16 || o.lookup_max_t > 16)) {   // a 32 / 64-row build: batch windows stay at 16 rows
+            std::fprintf(stderr, "strata generate: --batch: windows stop at 16 rows in this %d-row build (--spec %d, --lookup-max-t %d -> 16)\n",
+                         (int) strata::kernels::kVerifyMaxT, o.spec, o.lookup_max_t);
+            o.spec = std::min(o.spec, 16);
+            o.lookup_max_t = std::min(o.lookup_max_t, 16);
+        }
         const char* off = !o.serve ? "it needs --serve" : o.batch < 2 ? "it needs 2 or more slots"
                         : split_same ? "it needs each stage of a layer split on its own GPU" : nullptr;
         if (off != nullptr) {
@@ -13927,7 +13936,7 @@ int main(int argc, char** argv) {
             const int hrows = piped_mtp ? std::max<int>(strata::kernels::kVerifyNarrowT, pm_group_rows() * std::max(1, o.batch_groups))
                             : !batch_mtp && o.batch_groups > 1 ? std::max<int>(strata::kernels::kVerifyNarrowT, o.batch)
                             : !batch_mtp ? std::max<int>(strata::kernels::kVerifyNarrowT,
-                                                         std::min<int>(o.batch, strata::kernels::kVerifyMaxT))
+                                                         std::min<int>(o.batch, kBatchWindowMaxT))
                                          : strata::kernels::kVerifyNarrowT;
             const size_t hb = (size_t) hrows * (size_t) strata::core::Verifier::handoff_floats(g) * sizeof(float);
             std::vector<float*> hand((size_t) n_stages - 1, nullptr);
@@ -14070,7 +14079,7 @@ int main(int argc, char** argv) {
             for (int st = 1; st < n_stages; ++st) {
                 bool ok_s = false;
                 if (split_same) {
-                    ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)), err);
+                    ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max(o.spec, std::min(o.batch, kBatchWindowMaxT)), err);
                 } else {
                     GpuStage& gs = *stages[(size_t) st - 1];
                     const strata::core::OnDevice on(gs.dev);
@@ -18038,7 +18047,7 @@ int main(int argc, char** argv) {
             // (--batch-mtp: two rows a slot, at most kVerifyNarrowT; the plain windows hold up to kVerifyMaxT, and the adaptive form's
             // plain windows the verifiers' width)
             const int win_cap = bm_draft ? (int) strata::kernels::kVerifyNarrowT
-                              : batch_mtp ? (int) batch_max_t() : (int) strata::kernels::kVerifyMaxT;
+                              : batch_mtp ? (int) batch_max_t() : kBatchWindowMaxT;
             int nrow[strata::kernels::kVerifyMaxT] = {};   // the rows slot a (the a-th active) holds: its token and its drafts
             // DFlash2 slots: the rows beyond one a slot are SPARE; they carry the slots' drafts, shared evenly in slot order (so the layout of a window
             // depends on which slots are active, not on the drafts: the captured batch graphs are reused).  More slots than rows: no drafts, the slots

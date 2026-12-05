@@ -124,7 +124,12 @@ endif()
 # the expert cache of every card); -DSTRATA_WINDOW_MAX_T=16 builds the wide CUDA engine.  The Qwen4 shape (STRATA_GEOMETRY=q4_lite)
 # is the exception: auto = 16 on CUDA too, for its 16-token lookup windows on code edits (rename edit 451 -> 529 tok/s on a 3090 at
 # 350 W with the sm_86 draft defaults); measured cost there ~6 MiB of VRAM and +3 MB of binary, all 10,240 expert slots kept.
-# 32 / 64 (cuda/wide64-exact, in progress): long lookup windows on sm_86 q4_lite; not every path takes them yet.
+# 32 / 64: a build option for long lookup windows (code edits that quote their input), CUDA only (a HIP build refuses it
+# here).  Each row of a 17..64-row window has exactly the bits it would have in the window cut into pieces of 16 rows
+# (the window-identity gate: tests/cuda/*_wide_parity, --window-hashes with STRATA_WINDOW_HASH_ROWS=1).  The one-pass
+# kernels of 17..64 rows run on sm_86 with q4_lite; other cards and shapes take the pieces of 16.  Measured: strata
+# generate on one sm_86 card (a 3090), MTP or DFlash2 drafts with lookup windows up to 64 rows; serve not yet.
+# Held to fewer rows in such a build: serve --batch's windows (16, as in the 16-row build) and a layer split's (8).
 set(STRATA_WINDOW_MAX_T "auto" CACHE STRING "rows of a verify / batch window: 8, 12, 16, 32, 64 or auto (HIP 16, CUDA 8, CUDA q4_lite 16)")
 set_property(CACHE STRATA_WINDOW_MAX_T PROPERTY STRINGS auto 8 12 16 32 64)
 if(NOT STRATA_WINDOW_MAX_T MATCHES "^(auto|8|12|16|32|64)$")
@@ -139,6 +144,9 @@ if(STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA)
     endif()
   else()
     set(_strata_window_max_t ${STRATA_WINDOW_MAX_T})
+  endif()
+  if(STRATA_ENABLE_HIP AND _strata_window_max_t GREATER 16)
+    message(FATAL_ERROR "STRATA_WINDOW_MAX_T=${_strata_window_max_t}: windows past 16 rows are built for CUDA only; use 16 or auto for HIP")
   endif()
   add_compile_definitions(STRATA_VERIFY_MAX_T=${_strata_window_max_t})
   message(STATUS "Strata: verify / batch windows hold up to ${_strata_window_max_t} rows")
