@@ -20,6 +20,7 @@ from serve import qwen4_kind as K  # noqa: E402
 from serve import server  # noqa: E402
 from serve.server_parts import http_api  # noqa: E402
 from strata_control import qwen4_family as F  # noqa: E402
+REAL_MTP_FILES_MISSING = F.mtp_files_missing         # setUpModule patches this for the C:/ fixtures below; the incomplete-folder tests need the real check
 ALL_READY = {k: True for k in F.LOOP_READY}          # the table with every (source, backend) supported: the behaviour of Loop on
 STRATA_READY = {k: True for k in F.STRATA_BUILD_FLAG_READY}          # the strata-q4-lite flag table with every flag ready
 
@@ -99,6 +100,46 @@ class Sidecars(unittest.TestCase):
         with with_info({"arch": "x", "images": "1"}):
             args = server.engine_args(cfg, EXE, announce=False)
         self.assertEqual(args[args.index("--spec") + 1], "2")                   # a native pack needs --spec >= 2 even without the drafter
+
+    def test_a_custom_gguf_name_keeps_the_sidecar_and_the_drafters_spec(self):
+        # #8092: an unlisted model name runs on the same engine; the runtime folder the config names is that engine's drafter, kept and spelled as the GGUF build's
+        rt = self.td / "mtp-rt"
+        rt.mkdir()
+        (rt / "dense.bin").write_bytes(b"d")
+        cfg = self.cfg(**{F.MTP_CONFIG_KEY: str(rt), F.MTP_MODE_KEY: "on", F.MTP_SPEC_CONFIG_KEY: 3,
+                          "model_name": "qwen4-35b-a3b-community-q4km"})
+        cfg["args"] = ["--native", "C:/m/main.gguf", "--spec", "2", "--max-context", "32768"]
+        with with_info({"arch": "x", "images": "1", "mtp": "1"}), mock.patch("builtins.print") as pr, mock.patch.object(F, "mtp_files_missing", REAL_MTP_FILES_MISSING):
+            args = server.engine_args(cfg, EXE, announce=True)
+        self.assertEqual(args[args.index("--mtp") + 1], str(rt))
+        self.assertEqual(args.count("--spec"), 1)
+        self.assertEqual(args[args.index("--spec") + 1], "3")                    # the K of the config (qwen4_mtp_spec), as for a shipped name
+        self.assertEqual(args[args.index("--spec-min-p") + 1], "0.5")
+        for call in pr.call_args_list:                                            # and no line saying the engine lacks the draft layer
+            self.assertNotIn("Coming with the engine", str(call))
+            self.assertNotIn("not complete", str(call))
+
+    def test_a_custom_gguf_name_with_an_incomplete_runtime_folder_says_so_once(self):
+        rt = self.td / "mtp-rt2"
+        rt.mkdir()                                                                # no dense.bin: the derived file is gone, as for a shipped name
+        cfg = self.cfg(**{F.MTP_CONFIG_KEY: str(rt), F.MTP_MODE_KEY: "on", "model_name": "qwen4-35b-a3b-community-q4km"})
+        cfg["args"] = ["--native", "C:/m/main.gguf", "--spec", "2", "--max-context", "32768"]
+        with with_info({"arch": "x", "images": "1"}), mock.patch("builtins.print") as pr, mock.patch.object(F, "mtp_files_missing", REAL_MTP_FILES_MISSING):
+            args = server.engine_args(cfg, EXE, announce=True)
+        self.assertNotIn("--mtp", args)
+        self.assertEqual(args.count("--spec"), 1)
+        self.assertEqual(args[args.index("--spec") + 1], "2")
+        self.assertTrue(any("not complete" in str(c) for c in pr.call_args_list))
+
+    def test_a_custom_name_on_the_standalone_host_still_starts_without_the_sidecar(self):
+        # the standalone strata-q4-lite is a different program: an unlisted name there keeps the previous behaviour (the key is ignored, one line)
+        standalone = "C:/engine/shapes/q4_lite/strata-q4-lite.exe"
+        cfg = self.cfg(**{F.MTP_CONFIG_KEY: str(self.mtp), "model_name": "qwen4-35b-a3b-community-q4km",
+                          "args": ["--model", "C:/m/Qwen4-35B-A3B-Custom.strata", "--spec", "2"]})
+        with with_info({"arch": "x"}), mock.patch("builtins.print") as pr:
+            args = server.engine_args(cfg, standalone, announce=True)
+        self.assertNotIn("--mtp", args)
+        self.assertTrue(any("Coming with the engine" in str(c) for c in pr.call_args_list))
 
     @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_an_engine_that_says_mtp_0_starts_without_it_with_one_line(self):
