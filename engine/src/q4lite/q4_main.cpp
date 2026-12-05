@@ -630,8 +630,16 @@ int main(int argc, char** argv) {
         sc.slots = eng.slots();
         sc.n_embd = model.cfg.D;
         if (vision_on && eng.mm_enabled()) sc.vision = &vision;
-        if (sc.slots > 1) return q4_serve_batch(eng, sc);   // --parallel N: continuous batching (q4_serve_batch.hpp)
-        return q4_serve(eng, sc);
+        // After an "ERR ..." line the serve loop returns 1, but the reader thread of LineInput is still blocked in getline(std::cin) on the Control's open pipe and holds the stdin lock; the libc exit() that
+        // follows a return from main takes that lock and never returns (glibc: the process sits in futex_wait for ever, GPU idle, no exit code).  Leave at once instead; the OS frees the card.
+        const int serve_rc = sc.slots > 1 ? q4_serve_batch(eng, sc) : q4_serve(eng, sc);   // --parallel N: continuous batching (q4_serve_batch.hpp)
+        if (serve_rc != 0) {
+            std::fflush(stdout);
+            std::fflush(stderr);
+            if (serve_detail::g_out) std::fflush(serve_detail::g_out);
+            std::_Exit(serve_rc);
+        }
+        return serve_rc;
     }
     if (o.par_test && !o.prompts.empty()) {   // --parallel P --par-test --prompts FILE --gen N: lone runs against the batch slots
         std::vector<std::vector<int>> pl;
