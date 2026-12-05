@@ -746,6 +746,14 @@ test('parallel requests on the .strata builds (0.2.27): one table in the Python,
   assert.equal(JSON.parse(readFileSync(join(dir, 'gtui-en.json'), 'utf8')).q437, note);
 });
 
+// setup and `strata launch` write `thinking_written` beside effort and thinking (qwen4_family.effort_keys): the run-config check must know it, not call it an ignored setting.
+test('thinking_written (what setup wrote for the thinking switch) is a known run-config key', async () => {
+  const { KNOWN_KEYS } = await import('../server/run-config-check.mjs');
+  assert.ok(KNOWN_KEYS.has('thinking_written'));
+  const py = readFileSync(join(root, '..', '..', 'terminal', 'strata_control', 'qwen4_family.py'), 'utf8');
+  assert.match(py, /THINKING_WRITTEN_KEY = "thinking_written"/);
+});
+
 // 0.2.28 thinking-off report: saving Effort writes the pair serve reads (serve treats `thinking: "off"` as stronger than any `effort`), so High saved after an Off is High.
 test('qwen4 Effort saved from the settings writes the level and the thinking switch together', () => {
   assert.deepEqual(qwen4EffortPatch('off'), { effort: 'off', thinking: 'off' });

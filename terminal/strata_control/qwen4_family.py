@@ -410,6 +410,15 @@ EFFORT_WORDS = {"off": "Off", "low": "Low", "high": "High", "xhigh": "X-High"}
 EFFORT_CONFIG_KEY = "effort"
 EFFORT_TEMPLATE_VALUE: dict = {"off": "off", "low": "low", "high": "high", "xhigh": "xhigh"}   # the template writes `Reasoning effort is set to <word>.`; off also means enable_thinking=false (serve/qwen4_dialect.py)
 EFFORT_FROM_THINKING = {"off": "off", "on": "high"}
+THINKING_WRITTEN_KEY = "thinking_written"
+
+
+def effort_keys(effort: str) -> dict:
+    """The keys setup and `strata launch` write for a level: `effort`, the plain `thinking` switch beside it, and `thinking_written`, the switch as it was written.  serve reads `thinking: off` as the
+    person's own word (stronger than `effort`) only when it differs from `thinking_written`; a switch that is still the one setup wrote is only the level's shadow (an older app saves `effort` alone,
+    so after Off -> High the written `thinking: off` must not win)."""
+    switch = "off" if effort == "off" else "on"
+    return {EFFORT_CONFIG_KEY: effort, "thinking": switch, THINKING_WRITTEN_KEY: switch}
 
 
 def effort_of(word) -> str | None:

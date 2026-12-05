@@ -447,14 +447,24 @@ def serve_blocked(cfg: dict, exe: str | None = None) -> str | None:
 
 
 def _config_level(cfg: dict) -> str | None:
-    """The level the config's `effort` and `thinking` keys say, as one of qwen4_family.EFFORTS: `thinking` off (or false) wins over any `effort` (a leftover `effort: "high"` from the install
-    must not keep a model that was switched off thinking: Off is the one explicit word), otherwise `effort`, else `thinking` on = high.  None when neither is set."""
+    """The level the config's `effort` and `thinking` keys say, as one of qwen4_family.EFFORTS: `effort`, else `thinking` (on = high, off).  The one exception is the person's own `thinking` off (or false)
+    beside an `effort` that is not off: it wins (a leftover `effort: "high"` must not keep a model that was switched off thinking).  It counts as the person's own only when it is not the switch setup
+    wrote (`thinking_written`, qwen4_family.effort_keys): a `thinking: "off"` that setup wrote with `effort: "off"` and that an app saving `effort` alone (0.2.28) left behind is only the level's shadow,
+    and the effort chosen after it wins; so does a config with no `thinking_written` (an install older than this rule: the pair cannot be told from the person's edit, and `effort` was always read first).
+    None when neither key is set."""
     from strata_control import qwen4_family
     effort = qwen4_family.effort_of(cfg.get(qwen4_family.EFFORT_CONFIG_KEY))
     switch = qwen4_family.effort_of(cfg.get("thinking"))
-    if switch == "off":
+    if switch == "off" and effort not in (None, "off") and _thinking_is_the_persons(cfg):
         return "off"
     return effort or switch
+
+
+def _thinking_is_the_persons(cfg: dict) -> bool:
+    """`thinking` off differs from the switch setup / `strata launch` wrote (thinking_written was on), so someone changed it since."""
+    from strata_control import qwen4_family
+    written = qwen4_family.effort_of(cfg.get(qwen4_family.THINKING_WRITTEN_KEY))
+    return written is not None and written != "off"
 
 
 def effort_source(cfg: dict) -> str | None:
@@ -464,10 +474,8 @@ def effort_source(cfg: dict) -> str | None:
         return "reasoning_effort in the config"
     effort_raw, thinking_raw = cfg.get(qwen4_family.EFFORT_CONFIG_KEY), cfg.get("thinking")
     effort, switch = qwen4_family.effort_of(effort_raw), qwen4_family.effort_of(thinking_raw)
-    if switch == "off":
-        if effort not in (None, "off"):
-            return f'thinking {json.dumps(thinking_raw)} in the config, which wins over effort {json.dumps(effort_raw)}'
-        return f'thinking {json.dumps(thinking_raw)} in the config' if effort is None else 'effort "off" in the config'
+    if switch == "off" and effort not in (None, "off") and _thinking_is_the_persons(cfg):
+        return f'thinking {json.dumps(thinking_raw)} in the config, which wins over effort {json.dumps(effort_raw)}'
     if effort:
         return f'effort {json.dumps(effort_raw)} in the config'
     return f'thinking {json.dumps(thinking_raw)} in the config' if switch else None

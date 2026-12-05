@@ -362,6 +362,23 @@ class RunConfig(unittest.TestCase):
         on = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b", thinking="on"), bool_flags=frozenset(), prev=off)
         self.assertEqual((on["effort"], on["thinking"]), ("high", "on"))
 
+    def test_effort_high_after_a_carried_thinking_off_thinks_in_the_terminal_and_the_app(self):
+        # (c) `strata launch --thinking off` (or --effort off), then `strata launch --effort high`: the level the launch names wins over what was carried.
+        from serve import qwen4_kind
+        off = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b", thinking="off"), bool_flags=frozenset())
+        self.assertEqual((off["effort"], off["thinking"], off["thinking_written"]), ("off", "off", "off"))
+        self.assertEqual(qwen4_kind.effort_default(off), "none")
+        bare = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b"), bool_flags=frozenset(), prev=off)
+        self.assertEqual(qwen4_kind.effort_default(bare), "none")                         # a bare launch keeps Off (the carry-over)
+        for flag in ({"effort": "high"}, {"thinking": "on"}, {"effort": "xhigh"}):
+            high = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b", **flag), bool_flags=frozenset(), prev=off)
+            self.assertEqual(qwen4_kind.effort_default(high), flag.get("effort", "high"), flag)
+        # (b) the app's Load starts from the INSTALLED config (native-control.mjs recordFile), which `strata launch` never writes: the carried Off is not in it.
+        self.assertEqual(qwen4_kind.effort_default(self.Q4_BASE), "high")
+        # a hand-edited switch in the carried launch config still wins over the level setup wrote
+        edited = {**off, "effort": "high", "thinking": "off", "thinking_written": "on"}
+        self.assertEqual(qwen4_kind.effort_default(derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b"), bool_flags=frozenset(), prev=edited)), "none")
+
     def test_a_config_reasoning_effort_of_the_earlier_start_is_kept(self):
         prev = {**self.BASE, "reasoning_effort": "none"}
         cfg = derive_config(self.BASE, S.LaunchSettings(), bool_flags=frozenset(), prev=prev)
