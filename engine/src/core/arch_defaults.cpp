@@ -292,8 +292,9 @@ std::vector<std::string> apply_gdn_chunked_default(bool linux_host, bool all_gfx
 
 std::vector<std::pair<std::string, std::string>> launch_default_env(const char* gcn_arch, bool windows) {
     std::vector<std::pair<std::string, std::string>> t;
-    if (!windows || !strata::kernels::gfx_arch_is_gfx1151(gcn_arch)) return t;
-    const char* off = std::getenv("STRATA_GFX1151_DEFAULTS");
+    const bool g12 = strata::kernels::gfx_arch_is_gfx12(gcn_arch);   // #7915 / #7967: the same first-window stall on a Windows RX 9060 XT / 9070 XT
+    if (!windows || !(g12 || strata::kernels::gfx_arch_is_gfx1151(gcn_arch))) return t;
+    const char* off = g12 ? std::getenv("STRATA_GFX12_DEFAULTS") : std::getenv("STRATA_GFX1151_DEFAULTS");
     if (off != nullptr && off[0] == '0') return t;
     t = {{"STRATA_VERIFY_ASYNC_LAUNCH", "1"}};
     return t;
@@ -448,7 +449,9 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
         lau.push_back(kv.first);
     }
     if (!lau.empty()) {
-        std::fprintf(stderr, "strata: gfx1151 (Strix Halo): the verify window's graph is launched from a helper thread (the main thread serves the doorbells meanwhile; STRATA_GFX1151_DEFAULTS=0 or STRATA_VERIFY_ASYNC_LAUNCH=0 turns it off)\n");
+        const bool g12 = strata::kernels::gfx_arch_is_gfx12(gcn_arch);
+        std::fprintf(stderr, "strata: %s: the verify window's graph is launched from a helper thread (the main thread serves the doorbells meanwhile; %s=0 or STRATA_VERIFY_ASYNC_LAUNCH=0 turns it off)\n",
+                     g12 ? "gfx12 (RDNA4)" : "gfx1151 (Strix Halo)", g12 ? "STRATA_GFX12_DEFAULTS" : "STRATA_GFX1151_DEFAULTS");
         set.insert(set.end(), lau.begin(), lau.end());
     }
 #if defined(__linux__)
