@@ -116,6 +116,22 @@ py -3 tools/check --only docs
   171 failed, 1 cancelled, 200 skipped, 1,089 s). No full re-run after the repairs is claimed.
 - `py-tests`: recorded below when the two shard runs finish.
 
+## Publication and readback
+
+The release commit `1c34541ac` is on `main` and carries the annotated tag `v0.11.4`. The GitHub
+release was created as a draft first (`gh release create --draft --verify-tag --repo
+zapabob/Strata`), both assets uploaded while it was a draft, and only then published
+(`gh release edit --draft=false`); this avoids the immutable-release trap that permanently reserved
+`v0.11.3`'s tag name. The published release reports `isDraft=false`, `isImmutable=true` and both
+assets (`SHA256SUMS-0114.txt`, 122 B; the engine archive, 467,272,471 B).
+
+Anonymous readback (no token) from
+`https://github.com/zapabob/Strata/releases/download/v0.11.4/`:
+`SHA256SUMS-0114.txt` and the archive downloaded (467,272,471 bytes); the downloaded archive's
+SHA-256 is `aa87b16b897d264490ad3525969320299308e5f21082745a14f88d2ef1bc0979`, matching the
+published checksum, and the `strata.exe` extracted from the public archive is 78,328,832 bytes
+with SHA-256 `6986448006c0139fd9b41ef350759f625f78f7a38059aed44f603a7944b64b6f`.
+
 ## Residual risks
 
 - No chat turn on real weights.
