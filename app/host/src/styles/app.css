@@ -7712,9 +7712,15 @@ button.sent-quote__label { text-decoration: underline; text-underline-offset: 2p
 .quote-selection { position: fixed; z-index: var(--layer-popover, 100); padding: 6px 12px; border: 1px solid var(--st-line); border-radius: var(--st-r-pill); background: var(--st-surface); color: var(--st-ink); box-shadow: var(--st-sh-pop); font: 600 var(--st-fs-sm) var(--st-font); cursor: pointer; }
 
 /* ---- the agent's own question: the approval card with options (#4244, #6668) ---- */
-.askq { display: flex; flex-direction: column; gap: 6px; padding-bottom: 10px; max-height: 54vh; }
+.askq { position: relative; display: flex; flex-direction: column; gap: 6px; padding-bottom: 10px; max-height: 54vh; }
+.askq[data-minimized] { padding-bottom: 0; max-height: none; }
+.askq__toggle { position: absolute; top: 8px; right: 10px; z-index: 1; }
+.askq__bar { display: flex; align-items: center; gap: 10px; padding: 8px 12px; min-width: 0; }
+.askq__bar-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 2px 0; border: 0; background: none; color: var(--st-ink); font: 600 var(--st-fs-sm) var(--st-font); text-align: left; cursor: pointer; }
+.askq__bar-title:hover { color: var(--st-accent-text); }
 .approvaldock > .askq { border-color: var(--st-accent); margin: 0; flex: none; }
-.askq__agent { margin: 0; padding: 10px 14px 2px 44px; }
+.askq__agent { margin: 0; padding: 10px 44px 2px 44px; }
+.askq__item:first-child .askcard__top { padding-right: 40px; }
 .askq__list { display: flex; flex-direction: column; gap: 4px; overflow-y: auto; overscroll-behavior: contain; min-height: 0; padding-bottom: 4px; }
 .askq__item { display: flex; flex-direction: column; gap: 8px; padding: 0 14px 8px 0; }
 .askq__item + .askq__item { border-top: 1px solid var(--st-line-soft); padding-top: 10px; }

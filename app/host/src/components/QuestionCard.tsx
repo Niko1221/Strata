@@ -13,6 +13,7 @@ export function QuestionCard({ sessionId, ask }: { sessionId: string; ask: Agent
     const [draft, setDraft] = useState<Draft>({});
     const [busyMode, setBusyMode] = useState<'send' | 'skip' | 'stop' | null>(null);
     const [problem, setProblem] = useState('');
+    const [minimized, setMinimized] = useState(false);
     const busy = busyMode !== null;
     const inputRefs = useRef<Record<string, HTMLInputElement | null>>({});
     const cardRef = useRef<HTMLElement | null>(null);
@@ -101,7 +102,26 @@ export function QuestionCard({ sessionId, ask }: { sessionId: string; ask: Agent
         }
     }
 
-    return <section ref={cardRef} className="askcard askq" role="region" aria-label={tr("The assistant has a question for you")} data-count={ask.questions.length}>
+    return <section ref={cardRef} className="askcard askq" role="region" aria-label={tr("The assistant has a question for you")} data-count={ask.questions.length} data-minimized={minimized || undefined}>
+      {minimized ? <div className="askq__bar">
+        <span className="askcard__icon"><Icon name="chat" size={16}/></span>
+        <button type="button" className="askq__bar-title" onClick={() => setMinimized(false)}>
+          {ask.agentName ? <span className="xs muted">{ask.agentName} · </span> : null}
+          <span>{ask.questions[0]?.question ?? tr("Question waiting for your answer")}</span>
+        </button>
+        {multiQuestion ? <span className="xs muted askq__progress">{doneCount} / {ask.questions.length}</span> : null}
+        <Btn size="sm" variant="ghost" icon="expand" aria-expanded={false} title={tr("Expand question")} onClick={() => setMinimized(false)}>{tr("Show")}</Btn>
+      </div> : <>
+      <button
+        type="button"
+        className="st-btn st-btn--icon askq__toggle"
+        aria-expanded={true}
+        aria-label={tr("Minimize question")}
+        title={tr("Minimize question")}
+        onClick={() => setMinimized(true)}
+      >
+        <Icon name="contract" size={16}/>
+      </button>
       {ask.agentName && <p className="xs muted askq__agent">{ask.agentName}</p>}
       <div className="askq__list">
         {ask.questions.map((q, qi) => {
@@ -152,5 +172,6 @@ export function QuestionCard({ sessionId, ask }: { sessionId: string; ask: Agent
         <Btn size="sm" variant="ghost" disabled={busy} title={tr("Skip this question and let the assistant continue")} onClick={() => void send(true)}>{busyMode === 'skip' ? tr("Skipping…") : tr("Skip")}</Btn>
         <Btn variant="primary" size="sm" disabled={busy || !complete} onClick={() => void send(false)}>{busyMode === 'send' ? tr("Sending…") : tr("Send answer")}</Btn>
       </div>
+      </>}
     </section>;
 }
