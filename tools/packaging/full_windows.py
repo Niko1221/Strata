@@ -52,7 +52,8 @@ CONTROL_METAL_TOOLS = {"metal/tools/metal_repack.py", "metal/tools/stream_expert
 #
 # Product folder name comes from repository-root VERSION (Hakua product SemVer).
 def product_version() -> str:
-    return (Path(__file__).resolve().parents[1] / "VERSION").read_text(encoding="utf-8").strip()
+    # tools/packaging/full_windows.py -> the repository root is two levels up.
+    return (Path(__file__).resolve().parents[2] / "VERSION").read_text(encoding="utf-8").strip()
 
 
 def programs_folder() -> str:

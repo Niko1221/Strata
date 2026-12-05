@@ -161,7 +161,7 @@ def patch_agents(path: Path, version: str, engine: str, metal: str) -> None:
 
 
 def cmake_engine() -> str:
-    text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    text = (ROOT / "engine" / "CMakeLists.txt").read_text(encoding="utf-8")
     m = re.search(r"^project\(strata VERSION ([0-9.]+) ", text, re.M)
     if not m:
         raise SystemExit("CMake project version missing")
@@ -169,7 +169,7 @@ def cmake_engine() -> str:
 
 
 def metal_engine() -> str:
-    text = (ROOT / "metal" / "CMakeLists.txt").read_text(encoding="utf-8")
+    text = (ROOT / "engine" / "metal" / "CMakeLists.txt").read_text(encoding="utf-8")
     m = re.search(r'STRATA_VERSION="([^"]+)"', text)
     if not m:
         raise SystemExit("Metal STRATA_VERSION missing")
@@ -180,20 +180,20 @@ def sync(version: str) -> None:
     previous = read_version()
     write_version(version)
     for rel in (
-        "apps/desktop/package.json",
-        "apps/desktop/package-lock.json",
-        "apps/host/package.json",
-        "apps/host/package-lock.json",
+        "app/desktop/package.json",
+        "app/desktop/package-lock.json",
+        "app/host/package.json",
+        "app/host/package-lock.json",
     ):
         set_json_version(ROOT / rel, version)
     replace_once(
-        ROOT / "apps/desktop/src-tauri/Cargo.toml",
+        ROOT / "app/desktop/src-tauri/Cargo.toml",
         r'^version = "[^"]+"',
         f'version = "{version}"',
         flags=re.M,
     )
-    set_cargo_lock_package(ROOT / "apps/desktop/src-tauri/Cargo.lock", "strata-desktop", version)
-    patch_product_constant(ROOT / "strata_cli" / "__init__.py", version)
+    set_cargo_lock_package(ROOT / "app/desktop/src-tauri/Cargo.lock", "strata-desktop", version)
+    patch_product_constant(ROOT / "terminal" / "strata_cli" / "__init__.py", version)
     for name in sorted(path.name for path in ROOT.glob("README*.md")):
         path = ROOT / name
         text = path.read_text(encoding="utf-8")
@@ -202,7 +202,7 @@ def sync(version: str) -> None:
     patch_agents(ROOT / "AGENTS.md", version, cmake_engine(), metal_engine())
     folder = f"Strata-{version}"
     # NSIS still carries literal defaults (build can override via /D later).
-    nsi = ROOT / "packaging" / "full_installer.nsi"
+    nsi = ROOT / "tools" / "packaging" / "full_installer.nsi"
     nsi_text = nsi.read_text(encoding="utf-8")
     nsi_text = re.sub(
         r'VIAddVersionKey /LANG=1033 "FileVersion" "[^"]+"',
@@ -218,7 +218,7 @@ def sync(version: str) -> None:
     )
     nsi.write_text(nsi_text, encoding="utf-8", newline="\n")
     # Full-package CPU fixture pins the product id in folder / component names.
-    fixture = ROOT / "tests" / "terminal" / "test_full_windows.py"
+    fixture = ROOT / "terminal" / "tests" / "test_full_windows.py"
     fx = fixture.read_text(encoding="utf-8")
     fx = re.sub(r"0\.3\.2-preview\.\d{8}\.\d+", version, fx)
     fixture.write_text(fx, encoding="utf-8", newline="\n")
@@ -229,20 +229,20 @@ def sync(version: str) -> None:
 def collect() -> dict[str, str]:
     cargo = re.search(
         r'^version = "([^"]+)"',
-        (ROOT / "apps/desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8"),
+        (ROOT / "app/desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8"),
         re.M,
     ).group(1)
     lock = re.search(
         r'name = "strata-desktop"\r?\nversion = "([^"]+)"',
-        (ROOT / "apps/desktop/src-tauri/Cargo.lock").read_text(encoding="utf-8"),
+        (ROOT / "app/desktop/src-tauri/Cargo.lock").read_text(encoding="utf-8"),
     ).group(1)
-    desk = json.loads((ROOT / "apps/desktop/package.json").read_text(encoding="utf-8"))["version"]
-    desk_lock = json.loads((ROOT / "apps/desktop/package-lock.json").read_text(encoding="utf-8"))["version"]
-    host = json.loads((ROOT / "apps/host/package.json").read_text(encoding="utf-8"))["version"]
-    host_lock = json.loads((ROOT / "apps/host/package-lock.json").read_text(encoding="utf-8"))["version"]
+    desk = json.loads((ROOT / "app/desktop/package.json").read_text(encoding="utf-8"))["version"]
+    desk_lock = json.loads((ROOT / "app/desktop/package-lock.json").read_text(encoding="utf-8"))["version"]
+    host = json.loads((ROOT / "app/host/package.json").read_text(encoding="utf-8"))["version"]
+    host_lock = json.loads((ROOT / "app/host/package-lock.json").read_text(encoding="utf-8"))["version"]
     product = re.search(
         r'^PRODUCT_VERSION = "([^"]+)"',
-        (ROOT / "strata_cli" / "__init__.py").read_text(encoding="utf-8"),
+        (ROOT / "terminal" / "strata_cli" / "__init__.py").read_text(encoding="utf-8"),
         re.M,
     ).group(1)
     version_file = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
@@ -253,10 +253,10 @@ def collect() -> dict[str, str]:
         r"App version in this preview tree\s*[:|]\s*`([^`]+)`",
         (ROOT / "README.md").read_text(encoding="utf-8"),
     )
-    sys.path.insert(0, str(ROOT / "packaging"))
+    sys.path.insert(0, str(ROOT / "tools" / "packaging"))
     import full_windows as fw  # noqa: WPS433
 
-    nsi = (ROOT / "packaging" / "full_installer.nsi").read_text(encoding="utf-8")
+    nsi = (ROOT / "tools" / "packaging" / "full_installer.nsi").read_text(encoding="utf-8")
     m_nsi = re.search(r'FileVersion" "([^"]+)"', nsi)
     return {
         "VERSION": version_file,
