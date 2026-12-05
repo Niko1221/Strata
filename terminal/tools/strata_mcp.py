@@ -2102,7 +2102,7 @@ class Strata:
         if ram is not None and usable:
             try:
                 from strata_control import qwen4_family
-                q4_offered = qwen4_family.offered_builds(self.qwen4_backend(usable))
+                q4_offered = qwen4_family.offered_builds(self.qwen4_backend(usable), ram_gb=ram)
             except Exception:                            # noqa: BLE001 - the catalog never fails on this
                 q4_offered = None
         out = []

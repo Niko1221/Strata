@@ -56,7 +56,7 @@ export const QWEN4_LOOP_CHOICES = ['off', 'on'];
 export const QWEN4_LOOP_READY = Object.freeze({ 'strata/cuda': true, 'strata/hip': true, 'strata/metal': true, 'gguf/cuda': true, 'gguf/hip': false, 'gguf/metal': true });
 /** What the standalone strata-q4-lite engine (the .strata builds) takes today: mirrors terminal/strata_control/qwen4_family.py STRATA_BUILD_FLAG_READY (mtp, vision, loop); the GGUF build (UD-Q4_K_XL, the qwen4exp engine) has them all.
  *  False = "coming with the engine": the app writes no key, no flag, downloads no file for it. tests/qwen4-family.test.mjs parses the Python dict and pins this and src/lib/qwen4.ts to it. */
-export const QWEN4_STRATA_READY = Object.freeze({ mtp: true, vision: false, loop: true, parallel: true });
+export const QWEN4_STRATA_READY = Object.freeze({ mtp: true, vision: false, loop: true, parallel: false });
 /** What a .strata tier takes on a Mac (Metal): converted at install and run on `strata`, so the draft layer and pictures work; Loop is coming. Mirrors qwen4_family.py STRATA_METAL_READY (the host test pins the Python, this and src/lib/qwen4.ts). */
 export const QWEN4_STRATA_METAL_READY = Object.freeze({ mtp: true, vision: true, loop: true });
 /** The draft layer / pictures for a build on a backend: the GGUF build yes everywhere; a .strata tier by the standalone host's table (QWEN4_STRATA_READY), or on Metal by QWEN4_STRATA_METAL_READY. */
@@ -254,8 +254,8 @@ export function qwen4ParallelFor(config, table = QWEN4_STRATA_READY) {
 export const QWEN4_RAM_RESERVE_FLAG = '--ram-reserve-mib';
 export const QWEN4_RAM_RESERVE_SYSTEM_MIB = 2048;
 export const QWEN4_RAM_RESERVE_WORK_FRACTION = 0.2;
-/** True since 0.2.27 (ELASTIC's strp: `--ram-reserve-mib`; qwen4_family.STRATA_BUILD_FLAG_READY["ram_reserve"]): false would add nothing to any engine start. */
-export const QWEN4_RAM_RESERVE_READY = Object.freeze({ strata: true });
+/** FALSE for the released engines (strata-q4-lite 0.1.74 exits 2 on `--ram-reserve-mib`; it is new in the engine head): nothing is added to any engine start. The Control (qwen4_family.engine_has) turns it on by the installed engine's version; flip this with the engines that take it. */
+export const QWEN4_RAM_RESERVE_READY = Object.freeze({ strata: false });
 export const QWEN4_RAM_RESERVE_WORK_HINT = 'Keeps 20% of memory free for other programs.';
 export const QWEN4_RAM_RESERVE_PERFORMANCE_HINT = 'Keeps 2 GB of memory free for the system.';
 export const qwen4RamReserveHint = profile => String(profile ?? '').toLowerCase() === 'performance' ? QWEN4_RAM_RESERVE_PERFORMANCE_HINT : QWEN4_RAM_RESERVE_WORK_HINT;

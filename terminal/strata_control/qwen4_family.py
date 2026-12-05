@@ -70,9 +70,31 @@ def package_has_program(program: str, backend=None, components=None) -> bool:
     return program in PACKAGE_PROGRAMS.get(str(backend or "cuda").lower(), (GGUF_PROGRAM,))        # an old engine without it keeps the tiers listed: the Models page says "needs a newer engine" and updates
 
 
-def offered_builds(backend=None, components=None) -> tuple:
+#: the UD quants a Mac offers only with an engine that has Q4-METAL2's changes (ENGINE_FEATURE_MIN["metal_q5_q8"]); CUDA / HIP run them on the released engines (Q4-UD's matrix)
+METAL_NEW_ENGINE_QUANTS = ("UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL")
+
+
+METAL_STREAM_FREE_GB = 6.0           # the RAM a Mac keeps for the system and the engine's windows beyond the quant's own files (UD-Q4_K_XL: 22 + 11.5 GB of files, about 40 GB)
+
+
+def metal_ud_hidden(build, backend, ram_gb, components=None) -> bool:
+    """Is this UD quant hidden on this Mac?  Only with the released Metal engine (< ENGINE_FEATURE_MIN["metal_q5_q8"]): its streaming path is broken, so a quant that does not fit the RAM resident is not
+    offered (Q4-METAL2: UD-Q4_K_XL under about 40 GB stops with 'blk.40. has no routed experts').  False for an unknown RAM, for another backend and with the 0.1.74.1 engine."""
+    if str(backend or "").lower() != "metal" or build not in GGUF_BUILDS or not ram_gb or engine_has("metal_q5_q8", components):
+        return False
+    try:
+        files_gb = (qwen4_fit.gguf_trunk_bytes(build) + qwen4_fit.gguf_ple_bytes(build)) / 1e9
+        return float(ram_gb) < files_gb + METAL_STREAM_FREE_GB
+    except Exception:                                        # noqa: BLE001 - not judged: offered
+        return False
+
+
+def offered_builds(backend=None, components=None, ram_gb=None) -> tuple:
     """The builds this backend's engine can run, in the order the lists show them: the .strata tiers whose program the package holds, then the UD GGUF builds (their program, `strata`, is in every package)."""
-    return tuple(b for b in BUILDS if package_has_program(program_for(b, backend), backend, components)) + tuple(GGUF_BUILDS)
+    ggufs = tuple(GGUF_BUILDS)
+    if str(backend or "").lower() == "metal" and not engine_has("metal_q5_q8", components):
+        ggufs = tuple(g for g in ggufs if g not in METAL_NEW_ENGINE_QUANTS and not metal_ud_hidden(g, backend, ram_gb, components))          # the released Metal engine: Q8_K_XL gives NaN, Q5 / Q6 and a quant that streams stop (0.1.74.1 fixes both)
+    return tuple(b for b in BUILDS if package_has_program(program_for(b, backend), backend, components)) + ggufs
 
 
 def default_build_for(backend=None, components=None) -> str:
@@ -224,9 +246,39 @@ PARALLEL_FREE_BY_CARD = ((12.0, 9.0), (24.0, 20.5), (48.0, 43.6))
 PARALLEL_FLAGS = ("--parallel", "--batch", "--slots")      # the engine's spellings (the Python server's arguments scan knows the same three)
 
 
+#: ENGINE FEATURES BY INSTALLED VERSION (0.2.28 ships with the released engines; the flags below are new in the engine head and the released strata-q4-lite "rejects any flag it does not know with exit 2").
+#: A feature is on when the table above says so (a development engine) OR the newest installed q4_lite component is this version or newer; an engine that cannot be read counts as the released one.
+#: When the feed delivers 0.1.75 engines the features switch on by themselves, with no Control update.
+ENGINE_FEATURE_MIN = {"parallel": "0.1.75", "ram_reserve": "0.1.75", "context_1m": "0.1.75", "metal_q5_q8": "0.1.74.1"}
+#: parallel / ram_reserve / context_1m are the CUDA and HIP engines' (strata-q4-lite, 0.1.75 and newer; a 0.1.74.1 HIP engine is the released engine plus one fix and has none of them).  metal_q5_q8 is the Mac
+#: package's: 0.1.74.1 = the released 0.1.74 Metal engine + the hyper-connection kernel fix (UD-Q8_K_XL is NaN without it) + the 40-block streaming / arena plan fix (a UD quant that streams on a Mac stops
+#: with "metal stream: blk.40. has no routed experts" without it).  The version is the component manifest's (engine-component.json), never the binary's --version text, and compares part by part: 0.1.74.1 > 0.1.74, < 0.1.75.
+#: A Mac with the released engine under METAL_STREAM_FREE_GB of RAM beyond a quant's files is not offered that quant (it would stream): see metal_ud_hidden.
+
+
+def installed_engine_version(components=None) -> str | None:
+    """The version of the newest installed q4_lite component (the engine a start uses), None when none is installed or it cannot be read.  Never raises."""
+    try:
+        from strata_control import shape_engine
+        have = shape_engine.installed(SHAPE, components)
+        return str(have[-1].version) if have else None
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
+def engine_has(feature: str, components=None) -> bool:
+    """Is `feature` (a key of ENGINE_FEATURE_MIN) in the installed engine?  False when the version is not known: the released engines are the safe answer (an unknown flag ends a start with exit 2)."""
+    try:
+        from strata_control import engine_component as ec
+        version = installed_engine_version(components)
+        return bool(version) and ec._version_key(version) >= ec._version_key(ENGINE_FEATURE_MIN[feature])
+    except Exception:                                        # noqa: BLE001
+        return False
+
+
 def strata_parallel_ready() -> bool:
     """Does the standalone strata-q4-lite take `--parallel`?  False until Q4-CORE's continuous batching is merged (STRATA_BUILD_FLAG_READY["parallel"])."""
-    return bool(STRATA_BUILD_FLAG_READY.get("parallel"))
+    return bool(STRATA_BUILD_FLAG_READY.get("parallel")) or engine_has("parallel")
 
 
 def parallel_offered(build=None, backend=None) -> bool:
@@ -384,7 +436,7 @@ ENGINE_FLAGS_VERIFIED = True          # ENGINE_FILE_FLAGS is the table of the GG
 STRATA_BUILD_FLAGS = {"model": "--model", "ple": "--ple-gguf", "ctx": "--max-ctx", "device": "--device", "mtp": "--mtp", "spec": "--spec", "vision": "--vision", "loop": ENGINE_FILE_FLAGS["loop"], "loop_passes": ENGINE_LOOP_STEPS_FLAG, "parallel": "--parallel"}
 #: which flags the strata-q4-lite engine takes today (CORE-API.md section 0): flip each to True when CORE-API.md / `strata-q4-lite --version` says it is there.  mtp (+ --spec K): the MTP worker, ETA
 #: 11:30; vision: after text + Loop; loop: Q4-LOOP's strata spelling `--loop 2 --loop-file PATH`; serve: the engine's `--serve` (SHIP worker), without which a strata build cannot be started by Strata.
-STRATA_BUILD_FLAG_READY = {"model": True, "ple": True, "ctx": True, "device": True, "mtp": True, "vision": False, "loop": True, "serve": True, "parallel": True}
+STRATA_BUILD_FLAG_READY = {"model": True, "ple": True, "ctx": True, "device": True, "mtp": True, "vision": False, "loop": True, "serve": True, "parallel": False}
 #: what a .strata tier takes on a Mac (Metal): converted at install and run on `strata` (qwen4exp), so the draft layer (`--mtp <rt> --spec 2`) and pictures (Vision.strata converted to the mmproj, the Metal
 #: tower) work today; Loop is coming (LOOP_READY).  ONE table, mirrored in app/host/server/qwen4.mjs and src/lib/qwen4.ts (the host test parses this dict and pins the three).
 STRATA_METAL_READY = {"mtp": True, "vision": True, "loop": True}
@@ -1079,7 +1131,7 @@ VRAM_RESERVE_WORK_MIB = 2048
 RAM_RESERVE_PROFILES = ("work", "performance")
 RAM_RESERVE_DEFAULT_PROFILE = "work"               # the app's own default of the Computer use choice
 #: Does the engine take the flag yet?  False until INT merges ELASTIC's commit: while False NOTHING is added to any engine argv (the engines end an unknown flag with exit 2).
-STRATA_BUILD_FLAG_READY["ram_reserve"] = True
+STRATA_BUILD_FLAG_READY["ram_reserve"] = False
 STRATA_SERVE_FLAGS["--ram-reserve-mib"] = 1
 STRATA_SERVE_GATED = (*STRATA_SERVE_GATED, "--ram-reserve-mib")
 #: the small text of the two Computer use buttons for a Qwen4 model (every other family keeps its own words)
@@ -1105,7 +1157,7 @@ def qwen4_ram_reserve_mib(profile=None, ram_gib=None, user_gib=None) -> int:
 
 
 def ram_reserve_flag_ready() -> bool:
-    return bool(STRATA_BUILD_FLAG_READY.get("ram_reserve", False))
+    return bool(STRATA_BUILD_FLAG_READY.get("ram_reserve", False)) or engine_has("ram_reserve")
 
 
 def ram_reserve_args(build=None, backend=None, mib=None) -> list[str]:

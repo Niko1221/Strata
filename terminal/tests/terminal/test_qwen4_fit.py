@@ -305,24 +305,33 @@ class MillionContext(unittest.TestCase):
         """One maximum per source, one table (fit, setup, the TUI, the catalog row, the MCP row and the app read it): 0.2.27 lifted the .strata cap (512K in 0.2.26) because the engine's elastic K/V grows to 1M (kvgrow:
         Compact and Ultra 3/3 at 1M), so every build goes up to 1M; a source with a smaller maximum only has to say so in CONTEXTS_STRATA."""
         from strata_control import qwen4_family as F
-        self.assertEqual(QF.CONTEXTS_STRATA, [8192, 32768, 65536, 131072, 262144, 524288, 1048576])
-        self.assertEqual(QF.MAX_CONTEXT_STRATA, 1048576)
-        for b in F.BUILDS:
-            self.assertEqual(QF.contexts_for(b), QF.CONTEXTS_STRATA, b)
-            self.assertEqual(QF.max_context_for(b), 1048576, b)
-            self.assertEqual(QF.clamp_context(b, 1048576), 1048576, b)
-            self.assertEqual(QF.clamp_context(b, 2097152), 1048576, b)
-            self.assertEqual(QF.clamp_context(b, 262144), 262144, b)
+        self.assertEqual(QF.CONTEXTS_STRATA, [8192, 32768, 65536, 131072, 262144, 524288])          # the released strata-q4-lite (0.1.74) stops at 512K; 1M comes with F.ENGINE_FEATURE_MIN["context_1m"]
+        self.assertEqual(QF.MAX_CONTEXT_STRATA, 524288)
+        with mock.patch.object(F, "installed_engine_version", lambda components=None: "0.1.74"):
+            for b in F.BUILDS:
+                self.assertEqual(QF.contexts_for(b), QF.CONTEXTS_STRATA, b)
+                self.assertEqual(QF.max_context_for(b), 524288, b)
+                self.assertEqual(QF.clamp_context(b, 1048576), 524288, b)
+                self.assertEqual(QF.clamp_context(b, 262144), 262144, b)
+            args = F.engine_args("C:/m/Compact.strata", ple="C:/m/ple.gguf", ctx=1048576, backend="cuda")
+            self.assertEqual(args[args.index("--max-ctx") + 1], "524288")
+        with mock.patch.object(F, "installed_engine_version", lambda components=None: F.ENGINE_FEATURE_MIN["context_1m"]):
+            for b in F.BUILDS:
+                self.assertEqual(QF.contexts_for(b), QF.CONTEXTS, b)
+                self.assertEqual(QF.max_context_for(b), 1048576, b)
+                self.assertEqual(QF.clamp_context(b, 1048576), 1048576, b)
+                self.assertEqual(QF.clamp_context(b, 2097152), 1048576, b)
+            args = F.engine_args("C:/m/Compact.strata", ple="C:/m/ple.gguf", ctx=1048576, backend="cuda")
+            self.assertEqual(args[args.index("--max-ctx") + 1], "1048576")
         for b in F.GGUF_BUILDS:
             self.assertEqual(QF.contexts_for(b), QF.CONTEXTS, b)
             self.assertEqual(QF.max_context_for(b), 1048576, b)
             self.assertEqual(QF.clamp_context(b, 1048576), 1048576, b)
         self.assertIsNone(QF.clamp_context("Compact", None))
-        # the engine's flags carry the clamp: 1M reaches strata-q4-lite, more than the maximum does not
-        args = F.engine_args("C:/m/Compact.strata", ple="C:/m/ple.gguf", ctx=1048576, backend="cuda")
-        self.assertEqual(args[args.index("--max-ctx") + 1], "1048576")
-        args = F.engine_args("C:/m/Compact.strata", ple="C:/m/ple.gguf", ctx=4194304, backend="cuda")
-        self.assertEqual(args[args.index("--max-ctx") + 1], "1048576")
+        # the engine's flags carry the clamp: more than the maximum does not reach the engine
+        with mock.patch.object(F, "installed_engine_version", lambda components=None: F.ENGINE_FEATURE_MIN["context_1m"]):
+            args = F.engine_args("C:/m/Compact.strata", ple="C:/m/ple.gguf", ctx=4194304, backend="cuda")
+            self.assertEqual(args[args.index("--max-ctx") + 1], "1048576")
         gguf = F.gguf_engine_args("t.gguf", "s2.gguf", ctx=1048576, kv="int8", backend="cuda")
         self.assertEqual(gguf[gguf.index("--max-context") + 1], "1048576")
 

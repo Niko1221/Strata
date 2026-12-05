@@ -46,8 +46,11 @@ class Numbers(unittest.TestCase):
 
 
 class Argv(unittest.TestCase):
-    def test_the_engine_takes_it_since_0227_and_a_package_without_it_gets_nothing(self):
-        self.assertTrue(F.ram_reserve_flag_ready())                                   # strp is merged (--ram-reserve-mib; the engine's own default is 2 GiB)
+    def test_the_released_engine_does_not_take_it_and_a_package_without_it_gets_nothing(self):
+        with mock.patch.object(F, "installed_engine_version", lambda components=None: "0.1.74"):
+            self.assertFalse(F.ram_reserve_flag_ready())                              # strata-q4-lite 0.1.74 exits 2 on --ram-reserve-mib (new in 0.1.75, F.ENGINE_FEATURE_MIN)
+        with mock.patch.object(F, "installed_engine_version", lambda components=None: F.ENGINE_FEATURE_MIN["ram_reserve"]):
+            self.assertTrue(F.ram_reserve_flag_ready())
         with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"ram_reserve": False}):
             for build, backend in (("Compact", "cuda"), ("Balanced", "hip"), ("Ultra", "metal"), ("UD-Q4_K_XL", "cuda")):
                 self.assertEqual(F.ram_reserve_args(build, backend, 2048), [], (build, backend))

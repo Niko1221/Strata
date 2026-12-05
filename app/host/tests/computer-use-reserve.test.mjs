@@ -51,10 +51,10 @@ test('Qwen4 UD GGUF builds (the qwen4exp strata): Work raises its --vram-reserve
 });
 
 test('Qwen4 Work passes both halves of the reserve: the RAM flag (20 % of the RAM) and the video-memory flag', () => {
-  const both = qwen4VramReserveArgs({ ...strata, args: qwen4RamReserveArgs(strata, 'work', 32) }, 'work');
+  const both = qwen4VramReserveArgs({ ...strata, args: qwen4RamReserveArgs(strata, 'work', 32, null, { strata: true }) }, 'work');
   assert.equal(value(both, '--ram-reserve-mib'), '6554');
   assert.equal(value(both, '--vram-reserve'), '2048');
-  const full = qwen4VramReserveArgs({ ...strata, args: qwen4RamReserveArgs(strata, 'performance', 32) }, 'performance');
+  const full = qwen4VramReserveArgs({ ...strata, args: qwen4RamReserveArgs(strata, 'performance', 32, null, { strata: true }) }, 'performance');
   assert.equal(value(full, '--ram-reserve-mib'), '2048', 'Full performance: the engine\'s own 2 GiB');
   assert.ok(!full.includes('--vram-reserve'));
 });
