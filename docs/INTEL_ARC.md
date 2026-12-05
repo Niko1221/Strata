@@ -166,7 +166,14 @@ Things that matter on an Arc (details in [INTEL.md](INTEL.md)):
 The `.strata` tiers (Compact, Balanced, Ultra) need the `strata-q4-lite` program, which the
 Linux SYCL package does not carry yet ([#7968](https://github.com/Niko1221/Strata/issues/7968)).
 Until a package update ships it, run one of the Unsloth GGUF builds through the `strata` program
-the package does have. Two of the three published builds start: **UD-Q4_K_XL** and
+the package does have. Since Strata 0.2.28, `strata launch` prepares this route itself on an
+Intel card and starts it in one command: put the build's two shards in a folder (shard 2 under
+the name it has in every build, `Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf`), add the MTP
+runtime as `<folder>/mtp-rt` if you want drafting, and run
+`strata launch --model-path <folder> --model <build> --drafting mtp`. It writes its own trunk
+view, pack and tokenizer, names what is missing in plain words when it refuses, and its start
+line says which drafter it loaded. The steps below are what that launch does, kept for the
+`strata serve --profile` path (a service unit, a fixed config, or an engine older than 0.2.28). Two of the three published builds start: **UD-Q4_K_XL** and
 **UD-IQ4_XS**. UD-IQ3_XXS does not
 ([#7971](https://github.com/Niko1221/Strata/issues/7971)): the SYCL build has no GPU kernels
 for its expert types.
