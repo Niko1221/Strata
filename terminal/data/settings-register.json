@@ -54861,7 +54861,7 @@
    "last_date": "2026-11-17",
    "status": "opt-in",
    "owner": "prefill",
-   "note": "[auto] documented for users (docs/DETAILS.md:1144)",
+   "note": "[auto] documented for users (docs/DETAILS.md:1144); unset on sm_86 q4_lite: the copies are issued inline where the prompt plan mixes fused and other layers (UD-IQ3_XXS, Q4_K_M), the issuer thread elsewhere; 1 / 0 picks either way; bitwise",
    "retire_after": "",
    "retired_in": ""
   },

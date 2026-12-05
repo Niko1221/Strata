@@ -4404,6 +4404,49 @@ struct KvaTap {
 };
 }  // namespace
 
+// STRATA_PREFILL_ISSUER unset, sm_86 q4_lite (STRATA_Q4_OPT on, STRATA_SM86_PERF not 0): the prompt's expert copies are issued
+// by the thread that launches the layers, not by the D-5 issuer thread, when the prompt plan MIXES layers on the fused
+// kernels with layers on another path (mmq_plan().fo set on some layers only: UD-IQ3_XXS 8 fused + 32 FP16, Q4_K_M 20 fused
+// + 20 int8).  There the issuer's ring-full hand-off left the GPU idle for 20-230 ms at a time.  The same copies in the same
+// order into the same slots: bitwise.  RTX 3090 at 350 W, 64K prompt, 3 rotated rounds (medians): UD-IQ3_XXS 4,265 ->
+// 5,408 tok/s (+26.8%), Q4_K_M 4,819 -> 5,597 (+16.2%, one run); where every layer is fused the thread is worth 0.3-0.5%
+// (UD-IQ4_XS 5,921 vs 5,893, UD-Q4_K_XL 5,691 vs 5,676), so it stays.  STRATA_PREFILL_ISSUER=1 / =0 picks either way.
+static bool issuer_inline_default(int dev) {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    if (!strata::core::q4_opt_enabled()) return false;
+    static const bool sm86_off = [] { const char* v = std::getenv("STRATA_SM86_PERF"); return v != nullptr && v[0] == '0'; }();
+    if (sm86_off) return false;
+    static const bool mixed = [] {
+        const MmqPlan& p = mmq_plan();
+        if (!p.any || p.fo.empty()) return false;
+        size_t nfo = 0;
+        for (char f : p.fo) nfo += f != 0;
+        return nfo > 0 && nfo < p.fo.size();
+    }();
+    if (!mixed) return false;
+    static strata::core::PerDeviceFlag<> sm86;
+    const bool on = sm86.get(dev, [](int d) {
+        int ma = 0, mi = 0;
+        if (cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return ma == 8 && mi == 6;
+    });
+    if (on) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            std::fprintf(stderr, "prefill: expert copies issued inline (layers mixed between the fused kernels and another path; "
+                                 "STRATA_PREFILL_ISSUER=1 brings the issuer thread back)\n");
+    }
+    return on;
+#else
+    (void) dev;
+    return false;
+#endif
+}
+
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     err.clear();
     // force_chunk is for this run only: taken before any early return can leave it to the next one
@@ -5037,10 +5080,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // behind a host copy of an unpinned blob (that wait left the GPU idle: the 'wait copy' / 'dequant' time of the
         // i-quant prompts).  The same copies in the same order into the same slots, and a slot is refilled only once
         // the compute stream has recorded that it is done with it: the same results.  STRATA_PREFILL_ISSUER=0: inline.
-        static const bool issuer_on = [] {
+        // Unset on sm_86 q4_lite: inline where the prompt plan mixes layers on the fused kernels with layers on another path
+        // (issuer_inline_default).  The variable wins either way.
+        static const int issuer_env = [] {
             const char* v = std::getenv("STRATA_PREFILL_ISSUER");
-            return v == nullptr || std::atoi(v) != 0;
+            return v == nullptr ? -1 : (std::atoi(v) != 0 ? 1 : 0);
         }();
+        const bool issuer_on = issuer_env >= 0 ? issuer_env != 0 : !issuer_inline_default(m.device);
         static const int copy_event_every = [] {
             const char* v = std::getenv("STRATA_PREFILL_COPY_EVENT_EVERY");
             return strata::prefill::copy_event_every_from(v ? std::atoi(v) : 1);
