@@ -56,6 +56,12 @@ test('the coding assistant\'s shell does not inherit the AppImage\'s settings ei
   assert.equal(env.SOME_TOKEN, undefined);
 });
 
+test('the person\'s proxy settings reach the agent and its shell, so outside requests can leave by them', () => {
+  const proxy = { HTTP_PROXY: 'http://127.0.0.1:10808', HTTPS_PROXY: 'http://127.0.0.1:10808', NO_PROXY: 'localhost', NODE_USE_ENV_PROXY: '1' };
+  const env = agentEnvironment({ PATH: '/usr/bin', HOME: '/h', ...proxy }, {});
+  assert.deepEqual(Object.fromEntries(Object.keys(proxy).map(k => [k, env[k]])), proxy);
+});
+
 const failure = (code, stderr = '') => Object.assign(new Error(`exit ${code}`), { code, stderr });
 
 test('Linux folder chooser: a zenity that breaks is reported, not taken for a cancel, and the next chooser is tried', async () => {
