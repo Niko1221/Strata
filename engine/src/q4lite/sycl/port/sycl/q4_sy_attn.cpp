@@ -1,6 +1,7 @@
 // src/q4lite/sycl/q4_sy_attn.cpp - SYCL QSA attention + sparse indexer mixer for Qwen4-35B-A3B,
 // dispatching to engine/sycl QSA kernels (including Xe2 ESIMD & XMX prompt attention on B70).
 #include "../q4_attn.hpp"
+#include "../q4_stageprof.hpp"
 
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -288,7 +289,9 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
             vb->n = N;
             vb->pos0 = pos0;
         }
+        sp_mark(N, stream, "qsa_norm_rope_kv");
         indexer_append(s, w, st, sc, sc.raw, N, pos0, opt, stream);
+        sp_mark(N, stream, "qsa_indexer_append");
 
         upload_steps(s, sc, N, pos0, stream);
         std::vector<int32_t> nbid(N);
@@ -303,6 +306,7 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
             K::qsa_block_topk(sc.sel_scores, steps0, nb, sc.max_blocks, sc.cap, q, sc.sel_ids + static_cast<size_t>(t0) * sc.cap, qs, active);
         }
 
+        sp_mark(N, stream, "qsa_select_scores_topk");
         const K::QsaAttnPools pools = pools_of(st);
         bool done = false;
         if (opt.prompt_tc && N >= 8)
@@ -316,7 +320,9 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
             }
         }
 
+        sp_mark(N, stream, "qsa_attention");
         K::native_qsa_gate_apply(sc.attn, q_proj, out, N * s.nh, s.hd, qs);
+        sp_mark(N, stream, "qsa_gate_apply");
     } catch (const std::exception& e) {
         err = std::string("attn_run: ") + e.what();
         return false;

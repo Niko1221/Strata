@@ -5,6 +5,7 @@
 #endif
 
 #include "../q4_gdn.hpp"
+#include "../q4_stageprof.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/gdn_pairing.hpp"
 #include "sycl/ling32_sy.hpp"
@@ -660,10 +661,12 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
         for (int j = 0; j < 3; ++j) hist_w[static_cast<size_t>(c) * 3 + j] = nh[j];
     });
     if (!launch_ok(err, "gdn_run(conv)")) return false;
+    sp_mark(N, stream, "gdn_gates_conv");
 
     const int T64 = (N / 64) * 64;
     if (T64 > 0) {
         sy_gdn_chunk_recurrence(s, st.S, sc.h, sc.gate, sc.beta, sc.oc, T64, stream);
+        sp_mark(N, stream, "gdn_chunk_recurrence");
         const float *oc_p = sc.oc, *gamma = w.norm;
         sy::launch(stream, T64 * s.hv, S, (S / kWarp) * sizeof(float), [=](sy::Blk bk, char* smem) {
             float* part = reinterpret_cast<float*>(smem);
@@ -681,6 +684,7 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
             y[row * S + tid] = o * sycl::rsqrt(ss / static_cast<float>(S) + kEps) * gamma[tid] * (1.0f / (1.0f + sycl::exp(-zz)));
         });
         if (!launch_ok(err, "gdn_run(chunk)")) return false;
+        sp_mark(N, stream, "gdn_norm_gate");
     }
     for (int t0 = T64; t0 < N; t0 += kGdnVerifyMax) {
         const int n = std::min(kGdnVerifyMax, N - t0);

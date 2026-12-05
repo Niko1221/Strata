@@ -5,6 +5,7 @@
 #include "q4_loop.hpp"
 #include "q4_mixers.hpp"
 #include "q4_moe.hpp"
+#include "q4_stageprof.hpp"
 #include "q4_vision.hpp"
 #include "ling32_kernels.hpp"
 #include "strata/kernels/mrope.hpp"
@@ -25,43 +26,6 @@ namespace strata::q4lite {
 namespace L = strata::ling32::gpu;
 
 namespace {
-
-// STRATA_Q4_STAGE_PROF=1 (measurement only, off by default): after every stage of a prompt batch (N >= 64) the stream is synchronised and the host time since the last mark is added to the stage;
-// the per-stage totals are printed at exit ("STAGEPROF").  The syncs cost some speed: read the shares, not the absolute rates.
-struct StageProf {
-    bool on = false;
-    std::map<std::string, double> ms;
-    long forwards = 0, tokens = 0;
-    std::chrono::steady_clock::time_point last;
-    StageProf() { const char* e = std::getenv("STRATA_Q4_STAGE_PROF"); on = e && e[0] && e[0] != '0'; }
-    ~StageProf() {
-        if (!on || ms.empty()) return;
-        double tot = 0;
-        for (auto& kv : ms) tot += kv.second;
-        std::printf("STAGEPROF %ld prompt batches, %ld tokens, %.1f ms in stages\n", forwards, tokens, tot);
-        std::vector<std::pair<std::string, double>> v(ms.begin(), ms.end());
-        std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second > b.second; });
-        for (auto& kv : v) std::printf("STAGEPROF %9.1f ms %5.1f %%  %s\n", kv.second, 100.0 * kv.second / (tot > 0 ? tot : 1), kv.first.c_str());
-        std::fflush(stdout);
-    }
-};
-StageProf& sprof() { static StageProf p; return p; }
-inline void sp_mark(int N, cudaStream_t s, const char* name) {
-    StageProf& p = sprof();
-    if (!p.on || N < 64) return;
-    cudaStreamSynchronize(s);
-    const auto now = std::chrono::steady_clock::now();
-    p.ms[name] += std::chrono::duration<double, std::milli>(now - p.last).count();
-    p.last = now;
-}
-inline void sp_begin(int N, cudaStream_t s) {
-    StageProf& p = sprof();
-    if (!p.on || N < 64) return;
-    cudaStreamSynchronize(s);
-    p.last = std::chrono::steady_clock::now();
-    ++p.forwards;
-    p.tokens += N;
-}
 
 bool cu_ok(cudaError_t e, const char* what, std::string& err) {
     if (e == cudaSuccess) return true;
@@ -497,7 +461,7 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
                 const bool okm = Ly.is_full ? I.mix->attn(il, I.x, act_rot, use_q8, N, pos_, I.y, s, err, pass)
                                             : I.mix->gdn(il, I.x, act_rot, use_q8, N, pos_, I.y, s, err, pass);
                 if (!okm) return false;
-                sp_mark(N, s, Ly.is_full ? "mixer_qsa" : "mixer_gdn");
+                sp_mark(N, s, Ly.is_full ? "qsa_out_proj" : "gdn_out_proj");
                 if (lora) I.loop->apply_lora_attn(*lora, I.x, d_omega, N, I.y, I.loop_rlora, I.loop_dy, s);
                 if (pass == 0 && opt.capture) capture(il, "mixer_y", I.y, D);
             } else {
