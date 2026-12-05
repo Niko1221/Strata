@@ -2,6 +2,7 @@
 - #5605: a quote that CLOSES a sentence (`said "Reply with the number only."</think>2`) does not open a quotation the tag is in: the thinking ends there
   (the answer was kept as reasoning, so it came back empty).
 - #6218: a tag on its own line inside a backtick span the model opened and closes after it (`the marker `, line break, tag, line break, backtick) is quoted.
+- a quoted string the thinking opened on its line quotes the tag however far the opening quote sits (a quoted test string); a backtick alone is no such sign.
 - the pinned cases stay: `returns "</think>\\n\\n2"`, `` `</think>` ``, `'</think>'`, `("</think>...` are quotes; `plan</think>answer` and a tag followed by a line break end it.
 
     python -m unittest serve.test_parser_think_end_quotes
@@ -50,6 +51,57 @@ class ThinkEndQuotes(unittest.TestCase):
     def test_no_quote_at_all(self):
         self.check("plan" + END + "answer", "plan", "answer")
         self.check("Simple.\n" + END + "\n\n2", "Simple.\n", "2")
+
+    def test_a_tag_far_from_the_quote_that_opened_its_line_is_a_mention(self):
+        # a thinking that works on the parser writes quoted test strings: the tag inside one is the model writing about
+        # it, however far the opening quote sits; the real end is the tag on a line with no quote open
+        quoted = ('Test B2b earlier: "plan\\n<tool_call>\\nand then write the name\\n' + END +
+                  '\\n\\nanswer" -> in Strata, output resumed at the close, so yes, held.\n\n')
+        self.check(quoted + "the real end follows\n" + END + "\n\nanswer",
+                   quoted + "the real end follows\n", "answer")
+
+    def test_a_quote_closed_on_its_line_is_still_a_real_end(self):
+        # the quotes pair up on the line, so the tag is the thinking's own end
+        self.check('he said "yes" then' + END + "\n\nanswer", 'he said "yes" then', "answer")
+
+    def test_a_tag_at_the_end_of_a_line_is_the_real_end(self):
+        # the thinking's own close written at the end of a line: a quote or an apostrophe on that line is no sign that
+        # the tag is inside a string, or every turn whose last thought line holds "what's" would lose its answer
+        for thought in ("Let me check what's there.", 'He said "hello', "It's done, isn't it."):
+            self.check(thought + END + "\n\nanswer", thought, "answer")
+
+    def test_a_backtick_alone_is_no_such_sign(self):
+        # a real close often follows a stray backtick, and a line of only backticks is a fence: only a quote of a
+        # quoted string holds the tag
+        self.check("the flag `\n" + END + "\n\nanswer", "the flag `\n", "answer")
+        self.check("a fence:\n" + "`" * 3 + END + "\n\nanswer", "a fence:\n" + "`" * 3, "answer")
+
+
+class LineScope(unittest.TestCase):
+    """The quote a tag is judged by is the one on its line: nothing carries across a newline."""
+
+    CALL = "<tool_call>\n<function=read>\n<parameter=path>a.txt\n</parameter>\n</function>\n</tool_call>"
+    TOOLS = [{"name": "read", "parameters": {"properties": {"path": {"type": "string"}}}}]
+
+    def calls(self, text):
+        p = OutputParser(thinking=True, tools=self.TOOLS, stream_tools=True)
+        evs = p.feed(text) + p.finish()
+        return [e.call.name for e in evs if e.kind == "tool_call"]
+
+    def test_a_quote_left_open_earlier_neither_hides_a_call_nor_makes_one(self):
+        # a quote left open on an earlier line is no state: the call at the start of a later line is a call
+        self.assertEqual(self.calls('a thought with an open quote: " here\nthe next line is clean\n' + self.CALL),
+                         ["read"])
+
+    def test_a_call_followed_by_prose_in_the_reasoning_is_text(self):
+        # the opener starts a line inside a string written across lines, and prose follows it: the pending rule decides
+        # by what the turn shows, so it stays reasoning text (a line-local quote test would not see it either)
+        self.assertEqual(self.calls('a quoted example: "plan\n' + self.CALL + '\nend of the quote"\n'), [])
+        # the same call with nothing after it but the end of the turn is an act, and is delivered
+        self.assertEqual(self.calls('a quoted example: "plan\n' + self.CALL), ["read"])
+
+    def test_a_call_mid_line_inside_the_string_stays_text(self):
+        self.assertEqual(self.calls('a quoted example: "plan ' + self.CALL + ' end"\n'), [])
 
 
 if __name__ == "__main__":

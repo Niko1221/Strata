@@ -59,6 +59,7 @@ class ReasoningLoopRecovery(unittest.TestCase):
             'I have verified the solution.\n</think>\nComplete solution.'])
         service = Service(engine, self.tok, None)
         service.answer_room = False      # these cases test the loop guards at the cap itself
+        service.reasoning_close_retry = False   # #1053's close-and-answer is tested in test_server
         service.reasoning_loop_recovery = enabled
         events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
         return engine, events
@@ -173,6 +174,7 @@ class ReasoningLoopRecovery(unittest.TestCase):
         engine = RecordingEngine(self.tok, [self.loop])
         service = Service(engine, self.tok, None)
         service.answer_room = False      # these cases test the loop guards at the cap itself
+        service.reasoning_close_retry = False   # #1053's close-and-answer is tested in test_server
         service.reasoning_loop_recovery = True
         ids = self.tok.encode('<|im_start|>user\nTask<|im_end|>\n', parse_special=True)
         events = list(service.run(ids, True, [], 40000, {}, threading.Event()))

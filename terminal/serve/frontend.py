@@ -1835,6 +1835,22 @@ def unwrap_arguments(args: dict, props: dict) -> bool:
 RCALL_MAX = 32768        # the most of a `<tool_call>` inside the reasoning that is held while waiting for its end (#804)
 
 
+def ends_in_a_quote(parser) -> bool:
+    """Whether the answer so far ends just inside a quote the model opened: one quote character whose count on its
+    line is odd, from the parser's `line` (a parser without one never ends in a quote). A turn-end marker coming
+    there is the text the model writes about, not the end of its turn."""
+    line = getattr(parser, "line", "")
+    if not line or line[-1] not in ('"', "'", "`"):
+        return False
+    quote = line[-1]
+    if len(line) - len(line.rstrip(quote)) != 1:
+        return False                                          # ``` or "" is no opening quote
+    if line.count(quote) % 2 != 1:
+        return False
+    # an OPENING quote follows a space or an opener; the quote that closes a word ("it's called 'strata'") does not
+    return len(line) == 1 or line[-2] in " \t([{<:/\u300c\u300e\uff08"
+
+
 class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
@@ -1917,6 +1933,7 @@ class OutputParser:
         self.stray_think = 0         # ... and the strays of that kind dropped from the answer
         self.refused = 0             # declared calls kept as reasoning text (quoted, or the turn was cut)
         self.fence, self.line, self.ticks = "", "", 0
+        self.fence_inherited = False   # the fence is the thinking's, still open where the answer began
         self._prev_blank = self._indented = False   # #4703: the line before was blank / this is inside an indented (4-space) code block
         # recover (on in the server since 0.2.8, off for a bare OutputParser; the config's "tool_call_recovery": false turns it off): a declared tool's call written next to the template's
         # form is the call - `<parameter=NAME>` as the opener, JSON inside <tool_call>, a bare <function=NAME> at the
@@ -2115,12 +2132,16 @@ class OutputParser:
                 was_fenced = bool(self.fence)
                 if self.fence:
                     # #4702: a fence is closed only by a line of at least as many of the same character as opened it (CommonMark), so a
-                    # ``` example inside a ```` file stays inside it
+                    # ``` example inside a ```` file stays inside it; a closing fence carries no info string
                     run = len(s) - len(s.lstrip(self.fence[0]))
-                    if run >= len(self.fence):
-                        self.fence = ""
+                    if run >= len(self.fence) and not s[run:].strip():
+                        self.fence, self.fence_inherited = "", False
+                    elif self.fence_inherited and s[:3] in ("```", "~~~") and s[run:].strip():
+                        # the answer opens a block of its own: the thinking's abandoned fence is replaced by this one,
+                        # which is the model's, so a call inside it is a quoted example again
+                        self.fence, self.fence_inherited = s[0] * run, False
                 elif s[:3] in ("```", "~~~") and (s[0] * 3) not in s[3:]:
-                    self.fence = s[0] * (len(s) - len(s.lstrip(s[0])))
+                    self.fence, self.fence_inherited = s[0] * (len(s) - len(s.lstrip(s[0]))), False
                 elif not s:
                     self.ticks = 0
                 elif self.ticks % 2:
@@ -2161,18 +2182,25 @@ class OutputParser:
         return (self._prev_blank or self._indented) and self.line.startswith(("    ", "\t"))
 
     def _snap(self) -> tuple:
-        return (self.fence, self.line, self.ticks, self._prev_blank, self._indented)
+        return (self.fence, self.line, self.ticks, self._prev_blank, self._indented, self.fence_inherited)
 
     def _restore(self, snap: tuple) -> None:
-        self.fence, self.line, self.ticks, self._prev_blank, self._indented = snap
+        self.fence, self.line, self.ticks, self._prev_blank, self._indented, self.fence_inherited = snap
 
-    def _reset_track(self) -> None:
-        self.fence, self.line, self.ticks = "", "", 0
+    def _reset_track(self, keep_fence: bool = False) -> None:
+        """Forget the current line and the open spans; `keep_fence`: the fence the text is inside still holds, so the
+        answer's fence lines pair up as the model wrote them. Such a fence is the thinking's: it never hides a call."""
+        self.fence = self.fence if keep_fence else ""
+        self.fence_inherited = bool(self.fence)
+        self.line, self.ticks = "", 0
         self._prev_blank = self._indented = False
 
     def _in_code(self) -> bool:
-        """The text so far leaves the next character inside a code fence, inline code or an indented code block."""
-        return bool(self.fence) or (self.ticks + self.line.count("`")) % 2 == 1 or self._in_indented_block()
+        """The text so far leaves the next character inside a code fence, inline code or an indented code block. A fence
+        the thinking left open does not count: that one pairs the answer's fence lines, and a call after it is the
+        model's own."""
+        return (bool(self.fence) and not self.fence_inherited) or (self.ticks + self.line.count("`")) % 2 == 1 \
+            or self._in_indented_block()
 
     def _quoted_think_end(self, i: int) -> bool | None:
         """#537: the `</think>` at self.buf[i] is the model quoting the tag while it thinks, not the end of the
@@ -2180,10 +2208,20 @@ class OutputParser:
         `</think>` or "</think>...", or closed by the same quote right after it.  A quote that closes a sentence
         (`...number only."</think>2`) is no quoting of the tag: GLM ends short reasoning that way and answers on the
         same line, which the old test kept as reasoning, leaving the answer empty.  None while the character after the
-        tag has not arrived."""
+        tag has not arrived.
+        A quote the thinking opened on its line is still open around the tag however far it sits (a quoted test
+        string), and a line of only backticks is a fence, not a quote of the tag."""
         head = self.line + self.buf[:i]
         before = self.buf[i - 1] if i else self.line[-1:]
         after = self.buf[i + len(THINK_END):]
+        # a tag inside a quoted string the thinking opened on its line can sit far from its opening quote; a backtick
+        # is no such sign: a real close often follows a stray one
+        line = head.split("\n")[-1]
+        if line.strip(" \t") and not self.fence and any(line.count(q) % 2 == 1 for q in ('"', "'")):
+            if not after or "\\n".startswith(after):
+                return None                                     # the typed escape, or the character behind it, has not arrived
+            if after.startswith("\\n"):
+                return True                                     # a typed escape inside the string: the model writing about it
         if before not in ('"', "'", "`"):
             # #6218: a backtick span the model opened (an odd count in the paragraph so far) that the tag sits inside, written on its own line:
             # "the marker `" + line break + tag + line break + "`" - the backtick after the tag closes the span the tag is quoted in
@@ -2723,7 +2761,9 @@ class OutputParser:
                     out.append(Event("reasoning", self._track(self.buf[:i])))
                 self.buf = self.buf[i + len(THINK_END):]
                 self.state, self.lead, self.after_think = "content", True, True
-                self._reset_track()                               # the answer's own text starts here
+                # the answer's own line and spans start here; a fence the thinking ended inside still holds it, so the
+                # answer's fence lines pair up as the model wrote them
+                self._reset_track(keep_fence=True)
             elif self.state == "content":
                 if self.lead:                                   # newlines right after </think> or a call
                     stripped = self.buf.lstrip("\n")
