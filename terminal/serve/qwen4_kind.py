@@ -225,7 +225,10 @@ def is_strata_build(cfg: dict | None) -> bool:
     if not is_qwen4(cfg):
         return False
     from strata_control import qwen4_family
-    build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
+    model_file = qwen4_family.model_arg(cfg.get("args"))
+    if str(cfg.get("model_name") or "").lower() == qwen4_family.FAMILY and str(model_file or "").lower().endswith(".gguf"):
+        return False      # the bare family id names the default .strata build, but these arguments start a GGUF (--native ....gguf): the Strata engine program, --pack kept
+    build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(model_file)
     return qwen4_family.uses_standalone_host(build, cfg.get("backend")) if build in qwen4_family.BUILDS else False
 
 

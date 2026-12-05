@@ -336,6 +336,9 @@ class StrataServe(unittest.TestCase):
         self.assertTrue(K.is_strata_build(self.CFG))
         self.assertTrue(K.is_strata_build({**self.CFG, "model_name": "something", "args": ["--native", "C:/m/Qwen4-35B-A3B-Ultra.strata"]}))
         self.assertFalse(K.is_strata_build({**self.CFG, "model_name": "qwen4-35b-a3b-ud-q4_k_xl"}))
+        gguf = {**self.CFG, "model_name": "qwen4-35b-a3b", "args": ["--pack", "/m/pack-trunk40", "--native", "/m/trunk40.gguf", "--ple-gguf", "/m/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"]}
+        self.assertFalse(K.is_strata_build(gguf))                      # the family id over a GGUF start: the arguments name the file, so the Strata engine program
+        self.assertEqual(server.engine_args(gguf, "/e/strata-q4", announce=False)[:4], ["--pack", "/m/pack-trunk40", "--native", "/m/trunk40.gguf"])   # --pack stays
         self.assertFalse(K.is_strata_build({"arch": "ling32", "model_name": "ling-3.2-air-sq-96"}))
 
     def test_only_the_flags_the_engine_takes_go_to_it(self):
