@@ -20,6 +20,12 @@ macro(strata_hip_gfx906_toolchain)
   set(CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
   include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
   add_compile_definitions(STRATA_HIP_GFX906=1)
+  # The compat build reports its cards exactly like the wave32 backend: device_summary's "arch gfx…, N GiB" line and
+  # gpu_arch_problem's "cannot run: …" line.  Both read STRATA_HIP_ARCHS, and the terminal's Automatic card choice and
+  # setup's card detection parse the two lines back out.  Without it a gfx906 build printed only "compute capability
+  # 9.0, 32.0 GiB", which neither reader understands (#7440).
+  string(REPLACE ";" "," _strata_hip_archs_list "${CMAKE_HIP_ARCHITECTURES}")
+  add_compile_definitions(STRATA_HIP_ARCHS="${_strata_hip_archs_list}")
   message(STATUS "Strata: HIP (gfx906 compat) enabled, arch ${CMAKE_HIP_ARCHITECTURES}")
   set(_strata_gpu_runtime_target CUDA::cudart)
   set(_strata_gpu_blas_target CUDA::cublas)

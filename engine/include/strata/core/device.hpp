@@ -26,11 +26,21 @@ struct DeviceInfo {
     uint64_t free_bytes = 0;
     int driver_version = 0, runtime_version = 0;
     int multi_processor_count = 0;
+    int warp_size = 32;            // 32 on NVIDIA and the wave32 HIP backend, 64 on the gfx906 compat layer
     std::string arch;              // HIP: gcnArchName without its feature suffix ("gfx1201"); empty on CUDA
 };
 
+// Both HIP backends answer the same questions about cards: the wave32 one (STRATA_USE_HIP) and the gfx906 wave64 compat
+// build (STRATA_HIP_GFX906).  The compiled arch list, device_summary's "arch gfx…, N GiB" line and gpu_arch_problem's
+// "cannot run: …" line are behind this switch, so the terminal's Automatic card choice and setup's card detection read
+// the same two lines from either build (#7627).
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+#define STRATA_HIP_ARCH_REPORTING 1
+#endif
+
 // HIP builds: whether GPU `ordinal` can run this binary - its architecture must be one the binary was COMPILED
-// for (STRATA_HIP_ARCHS, set by cmake/hip_backend.cmake) and it must run wave32.  "" when it can (or when there
+// for (STRATA_HIP_ARCHS, set by cmake/hip_backend.cmake and cmake/backends/hip.cmake) and it must run the wave size
+// the backend is built for (wave32 for the wave32 kernels, wave64 for the gfx906 compat layer).  "" when it can (or when there
 // is no such device: the caller's own device errors apply), else the reason in a sentence.  A binary carried to
 // another card would otherwise fail later with "invalid device function".  CUDA builds: always "".
 std::string gpu_arch_problem(int ordinal);
