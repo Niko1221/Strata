@@ -8,7 +8,7 @@ Setting (owner 2026-12-04: only files pinned identical by SHA-256 may come from 
   fallback, and a download that crawls or breaks switches to it.  Never silent: the choice and its reason are said.
 * ``huggingface`` / ``modelscope``: that source (ModelScope keeps Hugging Face as its fallback after an error; Hugging Face has none).
 
-Where it is kept: ``download-source.json`` in Strata's data home (``{"download_source": "auto"}``); the app's settings screen and
+Where it is kept: ``download-source.json`` beside the user's settings.json (setup.source_home(): the app's data folder, or %APPDATA%/Strata, ~/.config/strata; never the Control folder, which an update replaces) (``{"download_source": "auto"}``); the app's settings screen and
 ``setup.py --set-source`` write it.  Order of precedence: ``--source`` / ``STRATA_SOURCE`` of this run, then the saved setting, then ``auto``.
 
 Nothing here touches the network by itself except ``measure``, which is given the opener (setup's ``_urlopen``: the acquisition rule applies).

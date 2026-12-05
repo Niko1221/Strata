@@ -111,14 +111,14 @@ class EndGame(unittest.TestCase):
         return time.monotonic() - t
 
     def test_one_throttled_connection_does_not_hold_the_end(self):
-        # the last piece comes at 16 KiB per 0.5 s on its first request: 2 s for the 64 KiB piece, and the short last one 12 KiB
-        with base.Server(delay=0.0, faults=slow_last_piece(0.5)) as srv:
+        # the last piece comes at 16 KiB per 1.0 s on its first request: 4 s for the 64 KiB piece (a wide margin: a loaded Windows PC once stretched the hedge to 1.5 s)
+        with base.Server(delay=0.0, faults=slow_last_piece(1.0)) as srv:
             slow = self._run(srv, hedge=False)
-        with base.Server(delay=0.0, faults=slow_last_piece(0.5)) as srv:
+        with base.Server(delay=0.0, faults=slow_last_piece(1.0)) as srv:
             fast = self._run(srv, hedge=True)
             raced = base.asked(srv)
-        self.assertGreater(slow, 1.2, "the control run (no end game) must show the throttled piece holding the finish")
-        self.assertLess(fast, slow - 0.6, f"the end game took {fast:.2f}s against {slow:.2f}s without it")
+        self.assertGreater(slow, 2.8, "the control run (no end game) must show the throttled piece holding the finish")
+        self.assertLess(fast, slow - 1.2, f"the end game took {fast:.2f}s against {slow:.2f}s without it")
         self.assertTrue(any(raced.count(i) > 1 for i in set(raced)), raced)           # the slow piece was asked for a second time
 
     def test_requests_stay_long_until_the_end_of_a_big_file(self):

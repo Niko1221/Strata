@@ -227,11 +227,19 @@ def model_source() -> str:
     return _sources[key]
 
 
+def source_home() -> Path:
+    """The folder of the "Download source" setting (download-source.json): beside the user's settings.json, so it is where the other user settings live
+    and survives an app update or reinstall, which replace the Control folder (home() in the app's mode: not writable on a machine-wide install, and
+    emptied by an update).  The app: next to its own settings file (STRATA_SETTINGS_FILE, in its data folder); the Terminal and Docker: %APPDATA%\\Strata
+    or ~/.config/strata, the same places as settings_path()."""
+    return settings_path().parent
+
+
 def source_setting() -> tuple[str, str]:
     """("auto" | "huggingface" | "modelscope", where it came from): this run's --source / STRATA_SOURCE, else the saved "Download source" setting
     (tools/download_source.py), else auto.  Auto is Hugging Face for every file except those both hosts hold pinned identical (the
     Qwen4 GGUFs and draft layer), where the two are measured and the faster one is used (qwen4_pick_source)."""
-    return download_source.effective(os.environ.get("STRATA_SOURCE"), home())
+    return download_source.effective(os.environ.get("STRATA_SOURCE"), source_home())
 
 
 def source_hint(url: str) -> str:
@@ -3022,6 +3030,25 @@ def _check_ranged(r, pos: int, end: int, total: int, etag: str | None):
         raise OSError("the server answered with another version of the file")
 
 
+class _PartFile:
+    """The .part as a connection's thread writes it: opened for each write and closed again, never held between two.  A thread that sits in a slow read
+    (a crawling connection can take minutes for a megabyte) would otherwise keep the file open, and on Windows an open file cannot be renamed: the
+    finished download waited for it.  Has the seek/write of a raw file, so _write_all takes it."""
+
+    def __init__(self, path: Path):
+        self.path, self.at = path, 0
+
+    def seek(self, pos: int):
+        self.at = pos
+
+    def write(self, view) -> int:
+        with open(self.path, "r+b", buffering=0) as f:
+            f.seek(self.at)
+            n = f.write(view)
+        self.at += n or 0
+        return n
+
+
 def _write_all(f, pos: int, data):
     """Write `data` at `pos`; a raw unbuffered file may take fewer bytes than it was given, so go on until all are down."""
     view = memoryview(data)
@@ -3446,6 +3473,8 @@ def _fetch_run_body(src: _Source, st: _Pieces, f, run: list, hedge: bool, rd: _R
                     b = read(min(1 << 20, cur_end - pos))
                     if not b:
                         raise IOError("the connection closed early")
+                    if st.stop.is_set():                                           # the download ended while this read waited: its bytes are no longer wanted
+                        return
                     try:
                         _write_all(f, pos, b)
                     except OSError as e:
@@ -3509,21 +3538,22 @@ def _fetch_run_body(src: _Source, st: _Pieces, f, run: list, hedge: bool, rd: _R
 
 def _piece_worker(src: _Source, st: _Pieces, todo: list, part: Path):
     try:
-        with open(part, "r+b", buffering=0) as f:
-            while not (st.stop.is_set() or st.abort_round.is_set()):
-                run = _take_run(st, todo)
-                if run:
-                    _fetch_run(src, st, f, run)
-                    continue
-                # nothing left to hand out: the end game.  Help with the piece that would end last, or wait for one to become worth it;
-                # leave when every piece is finished (or none is in flight any more: a failed round ends them).
-                piece = st.hedge_pick()
-                if piece is not None:
-                    _fetch_run(src, st, f, [piece], hedge=True)
-                elif not st.in_flight():
-                    return
-                else:
-                    st.stop.wait(HEDGE_POLL_S)
+        open(part, "r+b", buffering=0).close()           # the .part must be there to be written (a failure here is the disk's, said once)
+        f = _PartFile(part)
+        while not (st.stop.is_set() or st.abort_round.is_set()):
+            run = _take_run(st, todo)
+            if run:
+                _fetch_run(src, st, f, run)
+                continue
+            # nothing left to hand out: the end game.  Help with the piece that would end last, or wait for one to become worth it;
+            # leave when every piece is finished (or none is in flight any more: a failed round ends them).
+            piece = st.hedge_pick()
+            if piece is not None:
+                _fetch_run(src, st, f, [piece], hedge=True)
+            elif not st.in_flight():
+                return
+            else:
+                st.stop.wait(HEDGE_POLL_S)
     except _PieceFailed as e:
         st.errors.append(e)
         st.abort_round.set()
@@ -3654,7 +3684,10 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
                 for t in threads:
                     t.join(0.25)
                 report()
-                if switch_below:                        # the other source is known to be faster: is this one crawling?
+                if len(st.snapshot()) >= st.n:          # every piece is down: a connection still waiting on a slow read (its piece was finished by a raced
+                    st.stop.set()                       # one) is not waited for: it stops at its next byte and writes nothing, and holds no file (_PartFile)
+                    break
+                if switch_below:                      # the other source is known to be faster: is this one crawling?
                     now, have = time.monotonic(), st.have()
                     track.append((now, have))
                     while len(track) > 2 and now - track[1][0] >= SWITCH_WINDOW_S:
@@ -3666,8 +3699,8 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
                             st.stop.set()
                             break
             if slow_pace is not None:
-                st.tail = True                          # the connections read what has arrived (read1) and see the stop at once; on Windows a thread that still
-                end_wait = time.monotonic() + 5.0       # holds the .part open would stop the rename of the finished file, so they are waited for (5 s at most)
+                st.tail = True                          # the connections read what has arrived (read1) and see the stop at once; none holds the .part open
+                end_wait = time.monotonic() + 0.5       # (_PartFile), so the next source's download is not held up by a thread still in a slow read
                 for t in threads:
                     t.join(max(0.0, end_wait - time.monotonic()))
                 report(force=True)
@@ -14291,8 +14324,8 @@ def main() -> int:
     if a.model and a.model not in MODELS and a.family not in PREVIEW_FAMILIES and a.family not in HY4_FAMILIES and a.family not in INKLING_FAMILIES and a.family not in LING32_FAMILIES and a.family not in QWEN4_FAMILIES:
         ap.error(f"--model {a.model} is a size of " + ", ".join(f"--family {f}" for f, d in {**PREVIEW_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES}.items()
                                                               if a.model in sizes_of_family(d)))
-    if a.set_source:                                   # the Download source setting: kept in the data home (tools/download_source.py); nothing is downloaded
-        path = download_source.save(home(), a.set_source)
+    if a.set_source:                                   # the Download source setting: kept beside settings.json (source_home(), tools/download_source.py); nothing is downloaded
+        path = download_source.save(source_home(), a.set_source)
         say(f"Download source saved: {a.set_source} ({path})")
         return 0
     if a.source:
