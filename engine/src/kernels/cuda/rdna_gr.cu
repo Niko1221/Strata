@@ -78,11 +78,12 @@ __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x
 #define STRATA_GR_DPP(v, ctrl) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), ctrl, 0xf, 0xf, false))
 
 __device__ __forceinline__ float wsum(float v) {
-    v += STRATA_GR_DPP(v, 0xB1);
-    v += STRATA_GR_DPP(v, 0x4E);
-    v += STRATA_GR_DPP(v, 0x141);
-    v += STRATA_GR_DPP(v, 0x140);
-    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+    // The DPP sequence (0xB1/0x4E/0x141/0x140 + permlanex16) moves by 1/2/8/6/16 lanes on a wave32
+    // RDNA3+ part (gfx1100: the stride-4 step is missing and the 6 step doubled), so every 32-lane
+    // sum of real data lost 35-45% and the read failed its self-check (rdna_gr_check) there.  The
+    // xor-shuffle butterfly (same as warp_sum below) is correct on both wave32 and wave64.
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
 }
 

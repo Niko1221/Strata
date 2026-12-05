@@ -4007,10 +4007,23 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
         const char* v = std::getenv("STRATA_GR_Q8_UP_MODE");
         return (v && std::atoi(v) == 2) ? 2 : 1;
     }();
+    // STRATA_GR_Q8_DOWN_RPW: rows a warp in the fast down read (4 = the default geometry: LR / 32 + 1 blocks, 72 CTAs for
+    // hc_lr 256 - under one wave on a 96-CU gfx1100 part). 2 / 1 spread the same rows over 2x / 4x the CTAs; every CTA still
+    // stages the same xs[T][Q8_KC] (R and w_norm), so the R / w_norm traffic grows with the CTA count.  0 = default.
+    static const int down_rpw = [] {
+        const char* v = std::getenv("STRATA_GR_Q8_DOWN_RPW");
+        const int x = v ? std::atoi(v) : 0;
+        return (x == 1 || x == 2 || x == 4) ? x : 4;
+    }();
     const bool ts = (ts_env >= 0) ? (ts_env != 0) : hc_q8_sm80_fast();
     const bool pfs = (pfs_env >= 0) ? (pfs_env != 0) : hc_q8_sm80_fast();
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
-    if (ts && pfs) gr_down_q8_fast_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+    if (ts && pfs) {
+        static_assert(LR % WARPS == 0, "down_rpw: hc_lr must be a multiple of the warp count");
+        if (down_rpw == 1)      gr_down_q8_fast_kernel<T, 1, true><<<dim3(LR / WARPS + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+        else if (down_rpw == 2) gr_down_q8_fast_kernel<T, 2, true><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+        else                    gr_down_q8_fast_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+    }
     else if (ts) {
 #if !defined(__HIPCC__)
         if (down_mode == 2) gr_down_q8_sm70_v2_kernel<T, 4><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);

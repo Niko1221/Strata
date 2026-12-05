@@ -8,6 +8,7 @@
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/q4_opt.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -2659,8 +2660,12 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                                // registers, as the default kernels (bench: equal on the 2080 Ti, 0.87-0.95 on the 3060); 2 = up to 128
 #endif
 constexpr int ED_NC = GRP_NC;   // entries staged at once
-constexpr int ED_XB = 80;       // q8_1 blocks of a gate/up row (n_embd 2560)
-constexpr int ED_HB = 20;       // q8_1 blocks of a down row (n_ff 640)
+// q8_1 blocks of a gate/up row and of a down row: the compiled shape (Flash-Next 2560/640 -> 80/20, q4_lite 2048/512 -> 64/16).
+// Was 80/20 hardcoded, so expdec_gu_ok() rejected q4_lite and the default kernel ran (the "not covered: the default kernel runs" notes).
+constexpr int ED_XB = (int) (strata::core::kCompiledGeometry.n_embd / 32);
+constexpr int ED_HB = (int) (strata::core::kCompiledGeometry.n_ff / 32);
+static_assert(ED_XB == 80 || ED_XB == 64, "expdec gate/up rows are fit to Flash-Next (n_embd 2560) or q4_lite (n_embd 2048)");
+static_assert(ED_HB == 20 || ED_HB == 16, "expdec down rows are fit to Flash-Next (n_ff 640) or q4_lite (n_ff 512)");
 
 // the codebook of a gate/up format in shared memory: words, and the copy (every thread of the block; sync after)
 template<int TG> struct EdGrid;
@@ -2711,22 +2716,26 @@ __device__ __forceinline__ void ed_load_u(const int4* __restrict__ s_u, int c, i
     u[4] = b.x; u[5] = b.y; u[6] = b.z; u[7] = b.w;
 }
 
-// R gate/up rows against the NC staged entries, lane t of a 16-lane sub-warp: row_dot_80_sub16's tree (calls t,
-// t+32, t+64 into s; t+16, t+48 into s16; s = __fadd_rn(s, s16); xor 8-4-2-1), every call's weight part decoded once
-// per row and the entry's block loaded once per NC x R products.
+// R gate/up rows against the NC staged entries, lane t of a 16-lane sub-warp: row_dot_80_sub16's tree (the calls
+// t, t+32, [t+64] into s; t+16, t+48 into s16; s = __fadd_rn(s, s16); xor 8-4-2-1), every call's weight part decoded
+// once per row and the entry's block loaded once per NC x R products.  ED_J1 = ceil(ED_XB / 32) calls per lane at a
+// stride of 32 (3 at n_embd 2560, 2 at 2048): the tree covers exactly ED_XB blocks and reads none past the staged row
+// (with 80 hardcoded, a 64-block row read k = t+64 past s_u / s_ds: NaNs on gfx1100, UD-IQ3_XXS).
 template<int TG, int R, int NC>
 __device__ __forceinline__ void ed_gu_rows(const uint8_t* const* wr, const int4* __restrict__ s_u,
                                            const float* __restrict__ s_ds, const uint32_t* __restrict__ s_grid, int t,
                                            float (&s)[R][NC]) {
     using F = Fmt<TG>;
     using S = Split<TG>;
+    constexpr int ED_J1 = (ED_XB + 31) / 32;
+    static_assert(ED_XB == 16 * (ED_J1 + 2), "the 16-lane tree covers the whole row: ED_J1 calls at stride 32 + 2 at stride 32 offset 16");
     float s16[R][NC];
 #pragma unroll
     for (int r = 0; r < R; ++r)
 #pragma unroll
         for (int c = 0; c < NC; ++c) { s[r][c] = 0.0f; s16[r][c] = 0.0f; }
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
+    for (int j = 0; j < ED_J1; ++j) {
         const int k = t + 32 * j;
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
         typename S::W w[R];
