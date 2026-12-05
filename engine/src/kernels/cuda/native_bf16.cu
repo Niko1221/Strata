@@ -653,6 +653,16 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
+#if STRATA_VERIFY_MAX_T > 16
+    // dec2 (exact wide windows, a 32 / 64-row build): rows 17+ in pieces of 16, the reference path of the contract (each row's
+    // sums are its own: a row gets the bits it gets in a 16-row call); the rows kernels hold at most 16 columns
+    if (n_tok > 16 && n_tok <= STRATA_VERIFY_MAX_T) {
+        for (int t0 = 0; t0 < n_tok; t0 += 16)
+            bf16_gemv_fp32_mmvf_multi(x + (size_t) t0 * (size_t) ldx, ldx, w, y + (size_t) t0 * (size_t) ldy, ldy, n_in, n_out,
+                                      n_tok - t0 < 16 ? n_tok - t0 : 16, stream);
+        return;
+    }
+#endif
     if (n_tok < 1 || n_tok > STRATA_VERIFY_MAX_T || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 ||
         x == nullptr || w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows (16 in a wide build), even n_in/ldx, aligned pointers");

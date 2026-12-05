@@ -2291,6 +2291,16 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
         std::exit(1);
     }
     // a block past a query's n_bid returns at once: the grid need only reach the batch's largest n_bid (C-1)
+#if !defined(__HIPCC__) && defined(STRATA_Q4_OPT) && STRATA_VERIFY_MAX_T > 16
+    // dec2 (exact wide windows, a 32 / 64-row build): 17+ queries in pieces of 16 (every query's scores are its own), so a
+    // piece takes the 9..16-query kernel below instead of block_scores_kernel's grid
+    if (nq > 2 * MQ && nq <= STRATA_VERIFY_MAX_T && active_blocks <= 0) {
+        for (int64_t t0 = 0; t0 < nq; t0 += 2 * MQ)
+            qsa_block_scores(pooled, dead, q_idx + t0 * IDX_HEADS * IDX_DIM, steps + t0 * kStepCount,
+                             nq - t0 < 2 * MQ ? nq - t0 : 2 * MQ, max_blocks, s, scores + t0 * max_blocks, stream, active_blocks);
+        return;
+    }
+#endif
 #if !defined(__HIPCC__) && defined(STRATA_Q4_OPT) && STRATA_VERIFY_MAX_T > 8
     // dec2: a wide window's 9..16 queries as two calls of the multi kernel (8 + the rest) instead of block_scores_kernel's
     // (max_blocks / 8) x nq grid (65536 blocks at a 262144 context: 131K mostly idle CTAs a layer at 16 queries).  Every

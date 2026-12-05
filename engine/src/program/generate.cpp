@@ -1595,19 +1595,19 @@ void usage() {
 // --lookup-chain: the context's last tokens for the draft sources (at most 64), the MTP's pending drafts last
 // The window sizes the draft policy may give a lookup or chained window: every size up to --spec, unless
 // --lookup-max-t is on - then the MTP's own sizes and --lookup-sizes (default MTP+1, MTP+2 and --spec).
-unsigned lookup_size_mask(const Options& o) {
-    if (o.lookup_max_t <= 0) return ~0u;
+strata::spec::SizeMask lookup_size_mask(const Options& o) {
+    if (o.lookup_max_t <= 0) return strata::spec::SizeMask{};
     const int s_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
-    unsigned m = 0;
-    for (int t = 1; t <= s_mtp; ++t) m |= 1u << t;
+    strata::spec::SizeMask m = strata::spec::SizeMask::none();
+    for (int t = 1; t <= s_mtp; ++t) m.set(t);
     if (o.lookup_sizes.empty()) {
         for (int t : {s_mtp + 1, s_mtp + 2, o.spec})
-            if (t <= o.spec) m |= 1u << t;
+            if (t <= o.spec) m.set(t);
     } else {
         size_t at = 0;
         while (at < o.lookup_sizes.size()) {
             const int t = std::atoi(o.lookup_sizes.c_str() + at);
-            if (t >= 2 && t <= o.spec) m |= 1u << t;
+            if (t >= 2 && t <= o.spec) m.set(t);
             const size_t c = o.lookup_sizes.find(',', at);
             if (c == std::string::npos) break;
             at = c + 1;
@@ -1616,10 +1616,10 @@ unsigned lookup_size_mask(const Options& o) {
     return m;
 }
 
-std::string size_list(unsigned m, int max_t) {
+std::string size_list(const strata::spec::SizeMask& m, int max_t) {
     std::string r;
     for (int t = 1; t <= max_t; ++t)
-        if ((m >> t) & 1u) r += (r.empty() ? "" : ",") + std::to_string(t);
+        if (m.test(t)) r += (r.empty() ? "" : ",") + std::to_string(t);
     return r;
 }
 
@@ -17154,7 +17154,7 @@ int main(int argc, char** argv) {
                 std::string werr, wlist;
                 bool wok = true;
                 for (int t = 1; t <= o.spec && wok; ++t) {
-                    if (!((lookup_size_mask(o) >> t) & 1u)) continue;
+                    if (!lookup_size_mask(o).test(t)) continue;
                     bool no_vram = false;
                     if (!ver.prepare(t, no_vram, werr)) { if (no_vram) continue; wok = false; break; }   // CUDA / HIP: the graph now (a size that finds no VRAM is left to the runtime rule); Metal: nothing to do
                     const Clock::time_point t0 = Clock::now();
@@ -17224,7 +17224,7 @@ int main(int argc, char** argv) {
         policy.set_sizes(lookup_size_mask(o));
         if (o.lookup_long_match > 0) policy.set_long_match(o.lookup_long_match);
         // a layer split's hand-off buffers hold kVerifyNarrowT rows: its windows stay at that
-        if (n_stages > 1) policy.set_sizes(policy.sizes() & ((2u << strata::kernels::kVerifyNarrowT) - 1u));
+        if (n_stages > 1) policy.set_sizes(policy.sizes().upto(strata::kernels::kVerifyNarrowT));
         // --draft-costs: this machine's fixed window costs, or learn them in this run (draft_costs_key(), CostLearner)
         constexpr int64_t kDraftCostRounds = 1000;   // a learning stretch: about 3,000 generated tokens (DFlash2: 24 requests of 256 tokens = 1,215 rounds)
         constexpr int kDraftCostMinN = 20;           // a window size needs this many rounds to be measured (fewer: filled in)
@@ -26345,6 +26345,7 @@ int main(int argc, char** argv) {
         std::vector<int32_t> window((size_t) o.spec), outv((size_t) o.spec);
         std::vector<uint8_t> fdiff((size_t) o.spec, 0);
         std::FILE* hashes = o.window_hashes.empty() ? nullptr : std::fopen(o.window_hashes.c_str(), "w");
+        const bool wh_rows = [] { const char* e = std::getenv("STRATA_WINDOW_HASH_ROWS"); return e != nullptr && e[0] == '1'; }();
         if (!o.window_hashes.empty() && hashes == nullptr) {
             std::fprintf(stderr, "strata generate: cannot write %s\n", o.window_hashes.c_str());
             return 1;
@@ -26647,6 +26648,23 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < n_floats * sizeof(float); ++i) h = (h ^ bytes[i]) * 1099511628211ull;
                 std::fprintf(hashes, "%lld %lld %d %016llx", (long long) rounds, (long long) p, T, (unsigned long long) h);
                 for (int i = 0; i < T; ++i) std::fprintf(hashes, " %d", (int) outv[(size_t) i]);
+                std::fprintf(hashes, "\n");
+            }
+            if (hashes != nullptr && wh_rows) {
+                // STRATA_WINDOW_HASH_ROWS=1 (dec2, wide windows): one FNV-1a per row whose window tokens before it are the
+                // followed text (the rows a window of another size verifies the same way), so two runs that cut the same
+                // text into windows of other sizes compare row by row: "rows P T h0 h1 .." (P = the first row's position)
+                const size_t k0 = produced.size();
+                int ok_rows = 1;
+                while (ok_rows < T && k0 + (size_t) ok_rows - 1 < follow.size() && window[(size_t) ok_rows] == (int32_t) follow[k0 + (size_t) ok_rows - 1]) ++ok_rows;
+                const size_t row_floats = (size_t) (g.hc * g.n_embd);
+                std::fprintf(hashes, "rows %lld %d", (long long) p, T);
+                for (int i = 0; i < ok_rows; ++i) {
+                    uint64_t h = 1469598103934665603ull;
+                    const auto* bytes = (const uint8_t*) (hash_rows.data() + (size_t) i * row_floats);
+                    for (size_t j = 0; j < row_floats * sizeof(float); ++j) h = (h ^ bytes[j]) * 1099511628211ull;
+                    std::fprintf(hashes, " %016llx", (unsigned long long) h);
+                }
                 std::fprintf(hashes, "\n");
             }
             if (!follow.empty()) {   // the continuation stands in for the argmax

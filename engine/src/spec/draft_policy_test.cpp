@@ -172,7 +172,7 @@ int main() {
         // --lookup-max-t: only the allowed sizes are taken; a proposal between two sizes takes the smaller; a size
         // disabled (its graph found no VRAM) is never proposed again; sizes past 8 work like the others
         DraftPolicy p(16);
-        p.set_sizes((1u << 1) | (1u << 2) | (1u << 3) | (1u << 5) | (1u << 8) | (1u << 16));
+        { strata::spec::SizeMask m = strata::spec::SizeMask::none(); for (int t : {1, 2, 3, 5, 8, 16}) m.set(t); p.set_sizes(m); }
         for (int i = 0; i < 50; ++i) p.observe(false, 3, 2, 0, cost(3));
         for (int i = 0; i < 40; ++i) p.observe(true, 16, 15, 40, 19.0 + 3.0 * 15);   // long windows: cheap, all accepted
         for (int i = 0; i < 40; ++i) p.observe(true, 8, 7, 40, 19.0 + 3.0 * 7);
@@ -192,7 +192,7 @@ int main() {
         check(d.lookup && d.t == 8, "sizes: a disabled size falls back to the next one");
         check(p.fit(7) == 5 && p.fit(16) == 8 && p.fit(1) == 1, "sizes: fit() finds the largest allowed size");
         DraftPolicy q(16);
-        q.set_sizes((1u << 1) | (1u << 2) | (1u << 3) | (1u << 8));
+        { strata::spec::SizeMask m = strata::spec::SizeMask::none(); for (int t : {1, 2, 3, 8}) m.set(t); q.set_sizes(m); }
         bool cok = true;
         for (int k = 0; k <= 13; ++k) {
             const int n = q.chain(3, 1.0, k, 40);
@@ -551,7 +551,7 @@ int main() {
         using strata::spec::CostLearner;
         using Cal = std::array<std::array<CalAcc, CostLearner::kMaxT + 1>, CostLearner::kCtxBuckets>;
         using Rc = std::array<std::array<double, CostLearner::kMaxT + 1>, CostLearner::kCtxBuckets>;
-        using Real = std::array<unsigned, CostLearner::kCtxBuckets>;
+        using Real = std::array<uint64_t, CostLearner::kCtxBuckets>;
         const double tab[5] = {12.68, 14.30, 16.41, 18.57, 20.90};
         const Cal cal0{};
         const Rc rc0{};
@@ -671,7 +671,7 @@ int main() {
         using strata::spec::write_cost_file;
         using Cal = std::array<std::array<CalAcc, CostLearner::kMaxT + 1>, CostLearner::kCtxBuckets>;
         using Rc = std::array<std::array<double, CostLearner::kMaxT + 1>, CostLearner::kCtxBuckets>;
-        using Real = std::array<unsigned, CostLearner::kCtxBuckets>;
+        using Real = std::array<uint64_t, CostLearner::kCtxBuckets>;
         const double tab[5] = {12.68, 14.30, 16.41, 18.57, 20.90};
         const Cal cal0{};
         const Rc rc0{};
