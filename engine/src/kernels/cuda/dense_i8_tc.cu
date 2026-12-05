@@ -1447,6 +1447,127 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
 #endif
 }
 
+// Raw K-step double buffer: aligned 16-byte copies cover complete rows of
+// eight Q8_0 / IQ4_NL blocks and eight Q8_1 blocks. Invalid rows/columns
+// use cp.async zero-fill; the caller ensures all K steps are complete.
+template<int GTYPE, int NTILES>
+__device__ __forceinline__ void dense_i8_tc_async_body(
+    const uint8_t* __restrict__ weights, const Q81Block* xq_, float* y_,
+    int n_in, int n_out, int T, unsigned local_block) {
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    constexpr int MAX_T = NTILES * 8;
+    constexpr int WB = GTYPE == kTypeQ8_0 ? 272 : 144;
+    constexpr int WSEG = WB / 16;
+    constexpr int XSEG = 18;
+    __shared__ alignas(16) uint8_t sw[2][16][WB];
+    __shared__ alignas(16) uint8_t sx[2][MAX_T][288];
+    __shared__ float red[8][MAX_T][16];
+    const Q81Block* __restrict__ xq = xq_;
+    float* __restrict__ y = y_;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, tig = lane & 3;
+    const int rbase = (int) local_block * 16;
+    const bool v0 = rbase + g < n_out, v1 = rbase + 8 + g < n_out;
+    const int chunks = n_in / 256;
+    const int begin = 0;
+    const int end = chunks;
+    const size_t rbytes = row_bytes_of(GTYPE, n_in);
+    float acc[NTILES][4] = {};
+    auto stage = [&](int chunk, int slot) {
+        constexpr int TOTAL = 16 * WSEG + MAX_T * XSEG;
+        for (int i = tid; i < TOTAL; i += 256) {
+            const uint8_t* src;
+            uint8_t* dst;
+            int valid;
+            if (i < 16 * WSEG) {
+                const int row = i / WSEG, seg = i % WSEG;
+                valid = rbase + row < n_out;
+                src = weights + (size_t) (valid ? rbase + row : 0) * rbytes + (size_t) chunk * WB + seg * 16;
+                dst = &sw[slot][row][seg * 16];
+            } else {
+                const int j = i - 16 * WSEG, tok = j / XSEG, seg = j % XSEG;
+                valid = tok < T;
+                src = reinterpret_cast<const uint8_t*>(xq) + ((size_t) (valid ? tok : 0) * chunks + chunk) * 288 + seg * 16;
+                dst = &sx[slot][tok][seg * 16];
+            }
+            const unsigned smem = (unsigned) __cvta_generic_to_shared(dst);
+            const int bytes = valid ? 16 : 0;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(smem), "l"(src), "r"(bytes));
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    stage(begin, 0);
+    for (int chunk = begin; chunk < end; ++chunk) {
+        const int cur = (chunk - begin) & 1;
+        if (chunk + 1 < end) {
+            stage(chunk + 1, cur ^ 1);
+            asm volatile("cp.async.wait_group 1;" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+        }
+        __syncthreads();
+        const uint8_t* p0 = sw[cur][g] + warp * (GTYPE == kTypeQ8_0 ? 34 : 18);
+        const uint8_t* p1 = sw[cur][8 + g] + warp * (GTYPE == kTypeQ8_0 ? 34 : 18);
+        const float dw0 = v0 ? smem_ld_fp16_b2(p0) : 0.0f;
+        const float dw1 = v1 ? smem_ld_fp16_b2(p1) : 0.0f;
+        uint32_t a0, a1, a2, a3;
+        if constexpr (GTYPE == kTypeQ8_0) {
+            a0 = v0 ? smem_ld32_b2(p0 + 2 + tig * 4) : 0;
+            a2 = v0 ? smem_ld32_b2(p0 + 18 + tig * 4) : 0;
+            a1 = v1 ? smem_ld32_b2(p1 + 2 + tig * 4) : 0;
+            a3 = v1 ? smem_ld32_b2(p1 + 18 + tig * 4) : 0;
+        } else {
+            const uint32_t q0 = v0 ? smem_ld32_b2(p0 + 2 + tig * 4) : 0;
+            const uint32_t q1 = v1 ? smem_ld32_b2(p1 + 2 + tig * 4) : 0;
+            const uint2 w0 = iq4nl_lut8(q0), w1 = iq4nl_lut8(q1);
+            a0 = w0.x; a2 = w0.y; a1 = w1.x; a3 = w1.y;
+        }
+#pragma unroll
+        for (int nt = 0; nt < NTILES; ++nt) {
+            const int tg = nt * 8 + g;
+            const uint8_t* xb = sx[cur][tg] + warp * 36 + 4;
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(xb + tig * 4);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(xb + 16 + tig * 4);
+            int32_t d[4] = {0, 0, 0, 0};
+            mma_s8_m16n8k32(d, a0, a1, a2, a3, b0, b1);
+            const int t0 = nt * 8 + 2 * tig, t1 = t0 + 1;
+            const float dx0 = smem_ld_fp16_b2(sx[cur][t0] + warp * 36);
+            const float dx1 = smem_ld_fp16_b2(sx[cur][t1] + warp * 36);
+            acc[nt][0] = fmaf(dw0 * dx0, (float) d[0], acc[nt][0]);
+            acc[nt][1] = fmaf(dw0 * dx1, (float) d[1], acc[nt][1]);
+            acc[nt][2] = fmaf(dw1 * dx0, (float) d[2], acc[nt][2]);
+            acc[nt][3] = fmaf(dw1 * dx1, (float) d[3], acc[nt][3]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int nt = 0; nt < NTILES; ++nt) {
+        const int t0 = nt * 8 + 2 * tig, t1 = t0 + 1;
+        red[warp][t0][g] = acc[nt][0]; red[warp][t1][g] = acc[nt][1];
+        red[warp][t0][8 + g] = acc[nt][2]; red[warp][t1][8 + g] = acc[nt][3];
+    }
+    __syncthreads();
+    for (int idx = tid; idx < T * 16; idx += 256) {
+        const int t = idx >> 4, r = idx & 15, row = rbase + r;
+        if (row < n_out) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) sum += red[w][t][r];
+            y[(size_t) t * n_out + row] = sum;
+        }
+    }
+#else
+    (void) weights; (void) xq_; (void) y_; (void) n_in; (void) n_out; (void) T; (void) local_block;
+#endif
+}
+
+template<int GT, int NT>
+__global__ void __launch_bounds__(256) dense_i8_tc_async_kernel(
+    const uint8_t* __restrict__ w, const Q81Block* __restrict__ xq, float* __restrict__ y,
+    int ni, int no, int T) {
+    dense_i8_tc_async_body<GT, NT>(w, xq, y, ni, no, T, blockIdx.x);
+}
+
 // ---- Decode / Verify Kernel (legacy multi-warp, unused when ksplit runs) ----
 template <int GTYPE, int NTILES, int WARPS = 2>
 __global__ void __launch_bounds__(WARPS * 32) dense_i8_tc_decode_kernel(
@@ -1729,6 +1850,27 @@ bool dense_i8_tc_prefill_enabled() {
     return dense_i8_tc_supported();
 }
 
+static bool dense_i8_tc_async_ok(int type, const void* w, const void* xq, int n_in, int T) {
+#if !defined(__HIPCC__)
+    static const bool enabled = [] {
+        const char* e = std::getenv("STRATA_DENSE_I8_TC_CPASYNC");
+        return e && std::atoi(e) != 0;
+    }();
+    if (!enabled || (type != kTypeQ8_0 && type != kTypeIQ4_NL) || T <= 8 ||
+        n_in % 256 != 0 || ((uintptr_t) w & 15u) != 0 || ((uintptr_t) xq & 15u) != 0 || current_cc() < 80)
+        return false;
+    // Do not launch an sm_75 PTX body JIT-compiled for a newer device: the
+    // architecture guard makes that body empty.
+    cudaFuncAttributes attr{};
+    const cudaError_t err = cudaFuncGetAttributes(&attr, dense_i8_tc_async_kernel<kTypeQ8_0, 2>);
+    if (err != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return attr.ptxVersion >= 80 && attr.binaryVersion >= 80;
+#else
+    (void) type; (void) w; (void) xq; (void) n_in; (void) T;
+    return false;
+#endif
+}
+
 bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int T, void* stream) {
     if (!dense_i8_tc_supported() || !dense_i8_tc_type_ok(ggml_type)) return false;
@@ -1742,8 +1884,15 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
     const auto* w = reinterpret_cast<const uint8_t*>(weights);
     const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
 
+    const bool use_async = dense_i8_tc_async_ok(ggml_type, weights, x_q8_1, n_in, T);
     auto launch = [&](auto type_tag) {
         constexpr int GT = decltype(type_tag)::value;
+        if constexpr (GT == kTypeQ8_0 || GT == kTypeIQ4_NL) {
+            if (use_async) {
+                dense_i8_tc_async_kernel<GT, 2><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+                return;
+            }
+        }
         if (T <= 8) {
             dense_i8_tc_decode_ksplit_kernel<GT, 1><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
         } else {
