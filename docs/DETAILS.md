@@ -1494,6 +1494,11 @@ every request unless it says otherwise: Chat settings has a switch, and the API 
 (config default: `"sampling": {"experimental_speed_projection": false}`). Switching drops the conversation cache once. Switched
 off, the output is token for token the stock model's.
 
+**Qwen4-35B-A3B.** A second vector, `Qwen4-35B-A3B-experimental-speed-projection.gguf`, is for Qwen4-35B-A3B (layers 8-33).
+Setup does not offer it: add `--control-vector-scaled <Strata>/data/experimental-speed-projection/Qwen4-35B-A3B-experimental-speed-projection.gguf:1.0
+--control-vector-layer-range 8 33 --cvec-mode project` to the run config by hand. Where it comes from and what it changes, measured:
+`data/experimental-speed-projection/README.md`.
+
 ---
 
 ## RTX 30 series (sm_86) and Tesla P100 (sm_60): bitwise decode switches on by default
