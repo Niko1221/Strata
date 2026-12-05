@@ -144,14 +144,27 @@ int main() {
         reset();
         for (int t = 0; t < T; ++t) k::fused_gr_read_multi(&a[t], 1, dxn, s);
         collect(T, one);
+        // the reference: slices of 8 (each a read of <= 8 tokens: the narrow kernels, never a wide path); above 16 tokens
+        // also the window contract's pieces of 16 (each the 9..16 wide read)
+        auto pieces = [&](int P) {
+            for (int c0 = 0; c0 < T; c0 += P) k::fused_gr_read_multi(a + c0, T - c0 < P ? T - c0 : P, dxn + (size_t) c0 * D, s);
+        };
         reset();
-        k::fused_gr_read_multi(a, 8, dxn, s);
-        k::fused_gr_read_multi(a + 8, T - 8, dxn + (size_t) 8 * D, s);
+        pieces(8);
         collect(T, sl);
+        bool same16 = true;
+        if (T > 16) {
+            std::vector<uint8_t> p16;
+            reset();
+            pieces(16);
+            collect(T, p16);
+            same16 = p16 == sl;
+            if (!same16) std::printf("   T %d: pieces of 16 differ from slices of 8\n", T);
+        }
         reset();
         k::fused_gr_read_multi(a, T, dxn, s);
         collect(T, wide);
-        const bool same = sl == wide;
+        const bool same = sl == wide && same16;
         const bool same1 = one == wide;
         if (!same) {   // where: the section, the token, the first value
             const size_t sec[5] = {(size_t) T * N * 4, (size_t) T * D * 4, (size_t) T * HC * 4, (size_t) T * HC * 4, (size_t) T * (N / 32) * 36};
@@ -182,12 +195,12 @@ int main() {
             for (int i = 0; i < iters; ++i) k::fused_gr_read_multi(a, T, dxn, s);
             cudaEventRecord(e1, s); cudaEventSynchronize(e1); cudaEventElapsedTime(&us_w, e0, e1); us_w *= 1000.0f / iters;
             cudaEventRecord(e0, s);
-            for (int i = 0; i < iters; ++i) { k::fused_gr_read_multi(a, 8, dxn, s); k::fused_gr_read_multi(a + 8, T - 8, dxn + (size_t) 8 * D, s); }
+            for (int i = 0; i < iters; ++i) pieces(8);
             cudaEventRecord(e1, s); cudaEventSynchronize(e1); cudaEventElapsedTime(&us_s, e0, e1); us_s *= 1000.0f / iters;
             cudaEventDestroy(e0); cudaEventDestroy(e1);
         }
-        std::printf("T %2d: wide read %s the slices (%s the one-token reads) | wide %6.1f us, slices 8+%d %6.1f us\n", T,
-                    same ? "bitwise equal to" : "DIFFERS from", same1 ? "equal to" : "not", us_w, T - 8, us_s);
+        std::printf("T %2d: wide read %s the slices (%s the one-token reads) | wide %6.1f us, slices of 8 %6.1f us\n", T,
+                    same ? "bitwise equal to" : "DIFFERS from", same1 ? "equal to" : "not", us_w, us_s);
         if (!same) ++failures;
     }
     std::printf("hc_wide_parity: %d differing\n", failures);
