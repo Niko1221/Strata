@@ -31,5 +31,9 @@
  "fl30": "Descargas",
  "fl31": "{0} descargados · verificando {1} %",
  "fl32": "En cola · {0}",
- "fl33": "Calculando…"
+ "fl33": "Calculando…",
+ "fl34": "Generando una respuesta",
+ "fl35": "Leyendo tu mensaje",
+ "fl36": "Modelo no disponible",
+ "fl37": "{0}: {1} mensajes"
 }

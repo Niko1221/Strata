@@ -31,5 +31,9 @@
  "fl30": "Téléchargements",
  "fl31": "{0} téléchargés · vérification {1} %",
  "fl32": "En file d’attente · {0}",
- "fl33": "Estimation…"
+ "fl33": "Estimation…",
+ "fl34": "Génération d’une réponse",
+ "fl35": "Lecture de votre message",
+ "fl36": "Modèle indisponible",
+ "fl37": "{0} : {1} messages"
 }
