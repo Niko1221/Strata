@@ -245,6 +245,18 @@ class QuotedToolCallCloser(unittest.TestCase):
         ids, _ = self.encode("assistant", text)
         self.assertEqual(ids, self.tok.encode(text, parse_special=True))
 
+    def test_an_assistant_thinking_keeps_the_tool_tags_as_text(self):
+        # its answer keeps the tool tags of a call a client replays; its thinking is a field a client reads back as
+        # text, so a tag inside it is marked like any other role's
+        from serve.frontend import mark_think_literals, unmark_think_literals
+        text = "I will use the <tool_call> tag."
+        marked, _, changed = mark_think_literals([{"role": "assistant", "reasoning_content": text}], None, self.tags)
+        self.assertTrue(changed)
+        prompt, plain = unmark_think_literals(marked[0]["reasoning_content"], self.tags)
+        self.assertEqual(self.tok.encode(prompt, parse_special=True, plain=plain), [*text.encode()])
+        ids, _ = self.encode("assistant", text)                              # its answer is left as it was
+        self.assertEqual(ids, self.tok.encode(text, parse_special=True))
+
     def test_user_tool_result_keeps_its_outer_markers(self):
         # the template tells a tool result sent as a user turn from a question by this outer pair (last_query_index)
         inner = "\nthe log says </tool_call> and <tool_response>\n"
