@@ -19,9 +19,10 @@ namespace strata::kernels {
 
 /// The window every 0.2.7 kernel was built for: windows of up to this many rows keep their instantiations.
 inline constexpr int kVerifyNarrowT = 8;
-/// The most rows one window can hold in this build (8 or 16).
+/// The most rows one window can hold in this build (8, 12 or 16; 32 / 64: cuda/wide64-exact, in progress).
 inline constexpr int kWindowMaxT = STRATA_VERIFY_MAX_T;
 
-static_assert(kWindowMaxT == 8 || kWindowMaxT == 12 || kWindowMaxT == 16, "STRATA_VERIFY_MAX_T is 8, 12 or 16");
+static_assert(kWindowMaxT == 8 || kWindowMaxT == 12 || kWindowMaxT == 16 || kWindowMaxT == 32 || kWindowMaxT == 64,
+              "STRATA_VERIFY_MAX_T is 8, 12, 16, 32 or 64");
 
 }  // namespace strata::kernels

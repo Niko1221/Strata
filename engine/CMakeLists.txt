@@ -124,10 +124,11 @@ endif()
 # the expert cache of every card); -DSTRATA_WINDOW_MAX_T=16 builds the wide CUDA engine.  The Qwen4 shape (STRATA_GEOMETRY=q4_lite)
 # is the exception: auto = 16 on CUDA too, for its 16-token lookup windows on code edits (rename edit 451 -> 529 tok/s on a 3090 at
 # 350 W with the sm_86 draft defaults); measured cost there ~6 MiB of VRAM and +3 MB of binary, all 10,240 expert slots kept.
-set(STRATA_WINDOW_MAX_T "auto" CACHE STRING "rows of a verify / batch window: 8, 12, 16 or auto (HIP 16, CUDA 8, CUDA q4_lite 16)")
-set_property(CACHE STRATA_WINDOW_MAX_T PROPERTY STRINGS auto 8 12 16)
-if(NOT STRATA_WINDOW_MAX_T STREQUAL "auto" AND NOT STRATA_WINDOW_MAX_T STREQUAL "8" AND NOT STRATA_WINDOW_MAX_T STREQUAL "12" AND NOT STRATA_WINDOW_MAX_T STREQUAL "16")
-  message(FATAL_ERROR "STRATA_WINDOW_MAX_T must be auto, 8, 12 or 16 (got '${STRATA_WINDOW_MAX_T}')")
+# 32 / 64 (cuda/wide64-exact, in progress): long lookup windows on sm_86 q4_lite; not every path takes them yet.
+set(STRATA_WINDOW_MAX_T "auto" CACHE STRING "rows of a verify / batch window: 8, 12, 16, 32, 64 or auto (HIP 16, CUDA 8, CUDA q4_lite 16)")
+set_property(CACHE STRATA_WINDOW_MAX_T PROPERTY STRINGS auto 8 12 16 32 64)
+if(NOT STRATA_WINDOW_MAX_T MATCHES "^(auto|8|12|16|32|64)$")
+  message(FATAL_ERROR "STRATA_WINDOW_MAX_T must be auto, 8, 12, 16, 32 or 64 (got '${STRATA_WINDOW_MAX_T}')")
 endif()
 if(STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA)
   if(STRATA_WINDOW_MAX_T STREQUAL "auto")

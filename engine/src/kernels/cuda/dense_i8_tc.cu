@@ -21,6 +21,7 @@
 #define GGML_COMMON_IMPL_CUDA
 #include "ggml-common.h"
 
+#include "strata/kernels/window_limits.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -1019,6 +1020,7 @@ __global__ void __launch_bounds__(NW * 32) dense_i8_tc_decode_ksplit_kernel(
     // NW (STRATA_I8TC_W4): 4 warps a block, warp w evaluating sub-blocks w and w + 4 into separate accumulators - each
     // sub-block's chain and the final sum over b = 0..7 are the 8-warp kernel's, so every output is the same bits
     static_assert(NW == 8 || NW == 4, "8 or 4 warps");
+    static_assert(MAX_T * 8 <= NW * 32, "the activation staging is one (token, q8_1 block) a thread");
     constexpr int RPW = 16 / NW;   // weight rows each warp stages
     stage_type_grid<GTYPE>(s_grid, tid, NW * 32);
 
@@ -2113,13 +2115,59 @@ static bool i8tc_w4_on(int ggml_type, bool pf) {
     return !off && pf && ggml_type == kTypeQ8_0 && strata::core::q4_opt_enabled();
 }
 
+// cuda/wide64-exact: windows of 17..kWindowMaxT columns (STRATA_VERIFY_MAX_T 32 / 64).  Every output (row, token) of
+// dense_i8_tc_decode_ksplit_kernel is its own chain: the same mma on the same int8 bytes, the same fmaf chain per
+// (row, token, sub-block) over the K chunks in order and the same sum over b = 0..7, whatever NTILES (the tokens a block
+// holds) and whichever tile the token sits in - so a block of up to 32 tokens (NTILES 3 / 4) gives every token the bits
+// the 16-column call gives it (the reference: the window cut into columns of 16; dense_i8_tc_wide_parity).  One block
+// stages a (token, q8_1 block) a thread, 256 threads: at most 32 tokens a pass, so 33..64 columns take two passes
+// (two reads of the weights; one pass needs the staging as a loop and s_red aliased into s_xq, 55 KB of static shared
+// memory otherwise).  8 warps (not W4, whose 128 threads stage 16 tokens), PF as the 9..16 path decides; not the ring.
+static bool dense_i8_tc_mmvq_wide(int ggml_type, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
+                                  int T, void* stream) {
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const unsigned grid = (unsigned) ((n_out + 15) / 16);
+    const auto* w = reinterpret_cast<const uint8_t*>(weights);
+    const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
+    const int nb32 = n_in / 32;
+    auto launch = [&](auto type_tag) {
+        constexpr int GT = decltype(type_tag)::value;
+        const bool pf = i8tc_pf_on(ggml_type);
+        for (int t0 = 0; t0 < T; t0 += 32) {
+            const int tn = std::min(32, T - t0);
+            const Q81Block* xp = xq + (size_t) t0 * nb32;
+            float* yp = y + (size_t) t0 * n_out;
+            auto go = [&](auto nt_tag) {
+                constexpr int NT = decltype(nt_tag)::value;
+                if (pf) dense_i8_tc_decode_ksplit_kernel<GT, NT, true><<<grid, 256, 0, s>>>(w, xp, yp, n_in, n_out, tn);
+                else dense_i8_tc_decode_ksplit_kernel<GT, NT><<<grid, 256, 0, s>>>(w, xp, yp, n_in, n_out, tn);
+            };
+            switch ((tn + 7) / 8) {
+                case 1: go(std::integral_constant<int, 1>{}); break;
+                case 2: go(std::integral_constant<int, 2>{}); break;
+                case 3: go(std::integral_constant<int, 3>{}); break;
+                default: go(std::integral_constant<int, 4>{}); break;
+            }
+        }
+    };
+    switch (ggml_type) {   // the Qwen4 dense types only: Q8_0, Q5_K (and Q6_K for a head that comes here)
+        case kTypeQ8_0: launch(std::integral_constant<int, kTypeQ8_0>{}); break;
+        case kTypeQ5_K: launch(std::integral_constant<int, kTypeQ5_K>{}); break;
+        case kTypeQ6_K: launch(std::integral_constant<int, kTypeQ6_K>{}); break;
+        case kTypeIQ4_XS: launch(std::integral_constant<int, kTypeIQ4_XS>{}); break;
+        default: return false;
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int T, void* stream) {
     if (!dense_i8_tc_supported() || !dense_i8_tc_type_ok(ggml_type)) return false;
-    if (weights == nullptr || x_q8_1 == nullptr || y == nullptr || T < 1 || T > 16 || n_out <= 0 || n_in <= 0)
+    if (weights == nullptr || x_q8_1 == nullptr || y == nullptr || T < 1 || T > kWindowMaxT || n_out <= 0 || n_in <= 0)
         return false;
     const int align_k = (ggml_type == kTypeQ8_0 || ggml_type == kTypeIQ4_NL) ? 32 : 256;
     if ((n_in % align_k) != 0) return false;
+    if (T > 16) return dense_i8_tc_mmvq_wide(ggml_type, weights, x_q8_1, y, n_in, n_out, T, stream);
 
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     const unsigned grid = (unsigned) ((n_out + 15) / 16);
