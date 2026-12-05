@@ -6,6 +6,8 @@
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import sys
 import tempfile
 import unittest
@@ -483,6 +485,62 @@ class WddmReserve(unittest.TestCase):
     def test_the_engine_takes_the_flag(self):
         self.assertIn("--vram-reserve", F.STRATA_SERVE_FLAGS)                                 # (the existing flag, MB; not the -mib alias)
         self.assertNotIn("--vram-reserve-mib", F.STRATA_SERVE_FLAGS)
+
+
+class Device(unittest.TestCase):
+    """The config's chosen card reaches the standalone engine as --device (#8000): without it the engine runs on device 0,
+    whatever card the config names, and a two-card choice must say it is one card on this engine."""
+
+    CFG = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-ultra", "backend": "cuda",
+           "args": ["--model", "/m/Qwen4-35B-A3B-Ultra.strata", "--ple-gguf", "/m/PLE.gguf", "--max-ctx", "32768"]}
+
+    def setUp(self):
+        patcher = mock.patch.object(F, "wddm_card", return_value=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def args(self, **kw):
+        return K.strata_engine_args({**self.CFG, **kw}, None, announce=False)
+
+    def test_one_card_is_passed_as_the_engines_device(self):
+        args = self.args(gpu=1)
+        self.assertEqual(args[args.index("--device") + 1], "1")
+        self.assertEqual(args.count("--device"), 1)
+
+    def test_two_cards_pick_the_main_card(self):
+        args = self.args(gpu=[0, 1], gpu_roles={"0": "helper", "1": "main"})
+        self.assertEqual(args[args.index("--device") + 1], "1")
+        no_roles = self.args(gpu=[1, 0])
+        self.assertEqual(no_roles[no_roles.index("--device") + 1], "0")            # no roles: the engine's order puts Main last
+
+    def test_a_string_list_is_taken(self):
+        args = self.args(gpu="2,3")
+        self.assertEqual(args[args.index("--device") + 1], "3")
+
+    def test_the_persons_own_device_stays(self):
+        args = self.args(gpu=[0, 1], args=[*self.CFG["args"], "--device", "2"])
+        self.assertEqual(args.count("--device"), 1)
+        self.assertEqual(args[args.index("--device") + 1], "2")
+
+    def test_no_card_named_adds_nothing(self):
+        self.assertNotIn("--device", self.args(gpu=[]))
+        self.assertNotIn("--device", self.args())
+
+    def test_two_cards_say_the_strata_build_runs_on_one(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            args = K.strata_engine_args({**self.CFG, "gpu": [0, 1], "gpu_roles": {"0": "helper", "1": "main"}}, None, announce=True)
+        self.assertEqual(args[args.index("--device") + 1], "1")
+        self.assertIn("one card", out.getvalue())
+        self.assertIn("GPU 1", out.getvalue())
+        self.assertEqual(out.getvalue().count("one card"), 1)
+
+    def test_the_roles_keep_the_note_after_the_launcher_wrote_the_one_card(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            args = K.strata_engine_args({**self.CFG, "gpu": 1, "gpu_roles": {"0": "helper", "1": "main"}}, None, announce=True)
+        self.assertEqual(args[args.index("--device") + 1], "1")
+        self.assertIn("one card", out.getvalue())
 
 
 if __name__ == "__main__":

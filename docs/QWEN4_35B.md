@@ -90,6 +90,8 @@ Raw report: [2026-12-03-qwen4-35b-a3b-3x-v100](bench-results/2026-12-03-qwen4-35
 
 ## 6. Multi-GPU and parallel slots (all measured)
 
+The `.strata` tiers (Compact / Balanced / Ultra) are not this path: they run on the standalone `strata-q4-lite` host, which takes one `--device` and has no layer split. The GGUF builds below are the multi-GPU one.
+
 Every run is `--kv int8`, thinking off, GPUs 1-3 (GPU 0 stays on the production NAMD job), stock `strata_bench.py`
 suite unless marked "concurrency" (8 simultaneous 128-token requests through `/v1/chat/completions`).
 

@@ -169,6 +169,45 @@ def is_strata_build(cfg: dict | None) -> bool:
     return qwen4_family.uses_standalone_host(build, cfg.get("backend")) if build in qwen4_family.BUILDS else False
 
 
+def configured_device(cfg: dict):
+    """The one card a .strata start uses, from the config's "gpu": an int, a list (its Main when "gpu_roles"
+    names one, else the last card: the engine's order puts Main last), or a "0,1" string.  None when nothing is chosen."""
+    gpu = (cfg or {}).get("gpu")
+    if isinstance(gpu, bool) or gpu is None:
+        return None
+    if isinstance(gpu, int):
+        return gpu
+    if isinstance(gpu, str):
+        nums = [int(x) for x in gpu.replace(",", " ").split() if x.isdigit()]
+        return nums[-1] if nums else None
+    if isinstance(gpu, (list, tuple)):
+        if not gpu:
+            return None
+        if len(gpu) == 1:
+            return int(gpu[0])
+        roles = (cfg or {}).get("gpu_roles")
+        if isinstance(roles, dict):
+            mains = [int(k) for k, v in roles.items() if str(v).lower() == "main" and str(k).isdigit()]
+            if len(mains) == 1:
+                return mains[0]
+        return int(gpu[-1])
+    return None
+
+
+def configured_card_count(cfg: dict) -> int:
+    """How many cards the config names: its "gpu_roles" when that names any (the launcher keeps the roles after it writes the one card a
+    .strata build runs on), else its "gpu" (a list, or one).  0: none."""
+    roles = (cfg or {}).get("gpu_roles")
+    if isinstance(roles, dict):
+        on = [i for i, r in roles.items() if str(r).lower() != "off"]
+        if on:
+            return len(on)
+    gpu = (cfg or {}).get("gpu")
+    if isinstance(gpu, (list, tuple)):
+        return len(gpu)
+    return 0 if gpu in (None, "") else 1
+
+
 def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     """The arguments of a `strata-q4-lite --serve` start: the config's (setup wrote --model, --ple-gguf, --max-ctx), the options the person set by hand over them, `--pool-workers` dropped, only the flags the engine
     takes (qwen4_family.STRATA_SERVE_FLAGS), and the ones it accepts and ignores left out.  Any other flag would end the start with exit 2, so it is dropped with one line, never passed."""
@@ -228,6 +267,12 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
                 out += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto")
             elif announce:
                 print(f"[strata] Qwen4-35B-A3B: the draft layer file {mtp} is not there, so the model starts without it", flush=True)
+    if "--device" not in out and "--gpu" not in out:                    # the config's card was never passed: the standalone engine runs on device 0 by default (#8000)
+        device = configured_device(cfg)
+        if device is not None:
+            out += ["--device", str(device)]
+            if announce and configured_card_count(cfg) > 1:
+                print(f"[strata] Qwen4-35B-A3B: a .strata build runs on one card, so it starts on GPU {device}; the UD GGUF build runs both", flush=True)
     if qwen4_family.VRAM_RESERVE_FLAG not in out:                       # a Windows display card (WDDM): 1536 MB kept free, not the engine's 640 (the display driver pages otherwise); a value of the person's stays
         device = out[out.index("--device") + 1] if "--device" in out[:-1] else None
         out += qwen4_family.vram_reserve_args(cfg.get("backend"), device)
