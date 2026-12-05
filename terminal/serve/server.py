@@ -5060,16 +5060,23 @@ class Service:
                 word = None
         return INKLING_BUDGET_BY_EFFORT.get(word or inkling_dialect.normalize_effort(None), INKLING_BUDGET_BY_EFFORT["low"])
 
-    def reasoning_budget(self, req, announce: bool = False) -> int | None:
+    def reasoning_budget(self, req, announce: bool = False, request=None) -> int | None:
         """#123: the most tokens this request may think, or None: the request's `reasoning_budget_tokens` (or, as
         llama.cpp reads it, `thinking_budget_tokens`; or vLLM's `thinking_token_budget`, or Qwen's `thinking_budget`: the
         three names pi's thinkingTokenBudgetField can send), else the config's.  The request's own `reasoning_budget_tokens`
         wins; of the other names the first in that order does.  0 (or less) means no budget, so a request can
-        turn a configured one off.  ValueError (a 400) for anything that is not a whole number."""
+        turn a configured one off.  ValueError (a 400) for anything that is not a whole number.
+
+        A request-supplied alias must outrank a shared canonical value already merged into req."""
         req = req if isinstance(req, dict) else {}
-        value = req.get("reasoning_budget_tokens")
-        for alias in ("thinking_token_budget", "thinking_budget", "thinking_budget_tokens"):
+        names = ("reasoning_budget_tokens", "thinking_token_budget", "thinking_budget", "thinking_budget_tokens")
+        own = request if isinstance(request, dict) else req
+        value = None
+        for alias in names:
             if value is None:                            # a null does not hide the other names
+                value = own.get(alias)
+        for alias in names:
+            if value is None:
                 value = req.get(alias)
         from_client = value is not None
         if value is None:
@@ -6446,8 +6453,8 @@ class Service:
             greedy=asks_greedy(sampling, self.shared, self.sampling_defaults),
         )
         defaults = {**card, **self.sampling_defaults, **self.shared}
+        req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
-            req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
         if self.loop_direct_t1 and not thinking and not req_explicit_loop_passes:
             loaded_passes = int(((getattr(self.engine, "info", None) or {}).get("loop_passes")) or 0)
@@ -6459,7 +6466,7 @@ class Service:
         # #6734: Inkling-2-Mini writes hidden thinking whatever the request asks for (even with its effort at "none"), so its budget
         # (the request's or the answer room's) applies to every request: the parser reports the hidden block (`reasoning_now`)
         think_budget = thinking or self.inkling
-        budget = self.reasoning_budget(sampling, announce=True) if think_budget else None
+        budget = self.reasoning_budget(sampling, announce=True, request=req_values) if think_budget else None
         room_cap = INKLING_ROOM_MIN_CAP if self.inkling else ANSWER_ROOM_MIN_CAP     # Inkling: whatever max_tokens, the answer keeps its share
         if think_budget and not budget and self.answer_room and max_new and max_new >= room_cap:
             # 0.1.45: max_tokens counts the thinking too.  A client that caps the reply at 8192 (the desktop agent's
