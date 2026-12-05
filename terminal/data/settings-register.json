@@ -5383,7 +5383,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2158,
+     "line": 2161,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -59689,7 +59689,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3026,
+     "line": 3029,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -59906,13 +59906,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 1613,
+     "line": 1616,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2302,
+     "line": 2305,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -60029,13 +60029,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2032,
+     "line": 2035,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2204,
+     "line": 2207,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -60233,19 +60233,19 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2517,
+     "line": 2527,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2388,
+     "line": 2391,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3882,
+     "line": 3982,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -62146,7 +62146,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3113,
+     "line": 3116,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -62181,7 +62181,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2180,
+     "line": 2183,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -62238,7 +62238,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 1608,
+     "line": 1611,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -62302,13 +62302,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2165,
+     "line": 2168,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2235,
+     "line": 2238,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -62358,7 +62358,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2242,
+     "line": 2245,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -62413,7 +62413,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2337,
+     "line": 2340,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -62639,13 +62639,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2327,
+     "line": 2330,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2396,
+     "line": 2399,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -62679,6 +62679,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SELECT_TP1_FP16",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_select.cu",
+     "line": 4059,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "CUDA sm_80+: use FP16 m16n8k16 Tensor Cores for two-pass QSA block scoring Pass-1 (same 10-bit mantissa as TF32, half A-fragment registers and key SMEM, exact 3xTF32 fallback on |v| > 32768 or non-finite).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SELECT_TWO_PASS",
    "backends": [
     "cuda-hip",
@@ -62695,13 +62723,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3897,
+     "line": 3997,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4010,
+     "line": 4117,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -62763,7 +62791,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3906,
+     "line": 4006,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -62798,7 +62826,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3913,
+     "line": 4013,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -62871,7 +62899,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2317,
+     "line": 2320,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -63383,7 +63411,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2403,
+     "line": 2406,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -63932,7 +63960,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2157,
+     "line": 2160,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -69312,7 +69340,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3054,
+     "line": 3057,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -69369,7 +69397,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3051,
+     "line": 3054,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -69415,7 +69443,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3179,
+     "line": 3182,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -69463,7 +69491,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3202,
+     "line": 3205,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -69498,13 +69526,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3020,
+     "line": 3023,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3234,
+     "line": 3237,
      "backend": "cuda",
      "fn": "getenv"
     },
@@ -69545,7 +69573,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3064,
+     "line": 3067,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -69587,7 +69615,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3001,
+     "line": 3004,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -69631,7 +69659,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2763,
+     "line": 2766,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -69667,7 +69695,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3088,
+     "line": 3091,
      "backend": "cuda-hip",
      "fn": "getenv"
     },

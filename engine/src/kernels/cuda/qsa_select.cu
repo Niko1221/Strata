@@ -10,6 +10,9 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/amd_community.hpp"
 
+#if !defined(__HIPCC__)
+#include <cuda_fp16.h>
+#endif
 #include <cuda_runtime.h>
 
 #include <atomic>
@@ -3322,6 +3325,103 @@ __global__ void __launch_bounds__(256) tp_keys_kernel(const float* __restrict__ 
 // Warp h is head h and keeps its 16 steps of A fragments in registers; a CTA is one 16-query tile (blockIdx.x, so the
 // CTAs that run together read the same keys) and TP1_ITER tiles of 32 blocks.  Blocks < n_bid only, as today; the
 // tail block is block_scores_tail_kernel's.  Also clears the tile flags the band kernel sets.
+__device__ __forceinline__ void mma_f16_f32(float* c, const uint32_t* a, const uint32_t* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    (void) c; (void) a; (void) b;
+#endif
+}
+
+__device__ __forceinline__ uint32_t pack_f16_pair(float a, float b, int& ovf) {
+    if (!(fabsf(a) <= 32768.0f) || !(fabsf(b) <= 32768.0f)) ovf = 1;
+    const __half2 h = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+// Opt-in Pass-1 (STRATA_SELECT_TP1_FP16=1): FP16 m16n8k16 Tensor Cores (2x peak throughput on sm_89 vs TF32 m16n8k8,
+// same 10-bit mantissa precision, half A-fragment registers a[8][4], half sK shared memory).
+// Any input not satisfying |v| <= 32768 (including Inf/NaN) flags tiles[blockIdx.x] = 1 so tp_full_kernel rescores
+// the tile in exact 3xTF32. Caller zeros `tiles` via cudaMemsetAsync before launch so blockIdx.y CTAs cannot race.
+constexpr int TC_KS_H2 = IDX_DIM / 2 + 2;   // 66 uint32_t (132 halves) per key row (bank-conflict-free)
+__global__ void __launch_bounds__(128) tp_score1_fp16_kernel(const float* __restrict__ pooled,
+                                                             const float* __restrict__ q_idx,
+                                                             const int32_t* __restrict__ steps, int64_t nq,
+                                                             int64_t max_blocks, int64_t reach, float* __restrict__ out,
+                                                             int* __restrict__ tiles) {
+    __shared__ __align__(16) uint32_t sK[TC_NB * TC_KS_H2];
+    __shared__ float red[IDX_HEADS][TC_QT][TC_NB + 1];
+    __shared__ int s_nbid[TC_QT];
+    const int t = threadIdx.x, lane = t & 31, h = t >> 5, gid = lane >> 2, tig = lane & 3;
+    const int64_t q0 = (int64_t) blockIdx.x * TC_QT;
+    if (t < TC_QT) s_nbid[t] = q0 + t < nq ? steps[(q0 + t) * kStepCount + kStepNBid] : 0;
+    int ovf = 0;
+    uint32_t a[8][4];   // rows gid and gid + 8, k = 16*s + 2*tig+{0,1,8,9}
+    {
+        const bool r0 = q0 + gid < nq, r1 = q0 + gid + 8 < nq;
+        const float* qa = q_idx + (r0 ? q0 + gid : 0) * (IDX_HEADS * IDX_DIM) + h * IDX_DIM + 2 * tig;
+        const float* qb = q_idx + (r1 ? q0 + gid + 8 : 0) * (IDX_HEADS * IDX_DIM) + h * IDX_DIM + 2 * tig;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            const int k0 = 16 * s;
+            a[s][0] = r0 ? pack_f16_pair(qa[k0], qa[k0 + 1], ovf) : 0u;
+            a[s][1] = r1 ? pack_f16_pair(qb[k0], qb[k0 + 1], ovf) : 0u;
+            a[s][2] = r0 ? pack_f16_pair(qa[k0 + 8], qa[k0 + 9], ovf) : 0u;
+            a[s][3] = r1 ? pack_f16_pair(qb[k0 + 8], qb[k0 + 9], ovf) : 0u;
+        }
+    }
+    __syncthreads();
+    int hi_nbid = 0;
+    for (int i = 0; i < TC_QT; ++i) hi_nbid = max(hi_nbid, s_nbid[i]);
+    for (int it = 0; it < TP1_ITER; ++it) {
+        const int64_t b0 = ((int64_t) blockIdx.y * TP1_ITER + it) * TC_NB;
+        if (b0 >= reach || b0 >= hi_nbid) break;
+        __syncthreads();
+        for (int i = t; i < TC_NB * IDX_DIM / 4; i += 128) {
+            const int r = i / (IDX_DIM / 4), c = i % (IDX_DIM / 4);
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (b0 + r < hi_nbid) v = reinterpret_cast<const float4*>(pooled + (b0 + r) * IDX_DIM)[c];
+            uint2 p = make_uint2(pack_f16_pair(v.x, v.y, ovf), pack_f16_pair(v.z, v.w, ovf));
+            *reinterpret_cast<uint2*>(sK + r * TC_KS_H2 + c * 2) = p;
+        }
+        __syncthreads();
+        float acc[4][4];
+#pragma unroll
+        for (int n = 0; n < 4; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                const uint32_t* kr = sK + (n * 8 + gid) * TC_KS_H2 + 8 * s + tig;
+                const uint32_t b[2] = {kr[0], kr[4]};
+                mma_f16_f32(acc[n], a[s], b);
+            }
+        }
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            const int c = n * 8 + 2 * tig;
+            red[h][gid][c] = acc[n][0] > 0.0f ? acc[n][0] : 0.0f;
+            red[h][gid][c + 1] = acc[n][1] > 0.0f ? acc[n][1] : 0.0f;
+            red[h][gid + 8][c] = acc[n][2] > 0.0f ? acc[n][2] : 0.0f;
+            red[h][gid + 8][c + 1] = acc[n][3] > 0.0f ? acc[n][3] : 0.0f;
+        }
+        __syncthreads();
+        for (int e = t; e < TC_QT * TC_NB; e += 128) {
+            const int r = e / TC_NB, c = e % TC_NB;
+            const int64_t qi = q0 + r, b = b0 + c;
+            if (qi >= nq || b >= s_nbid[r] || b >= max_blocks) continue;
+            float score = 0.0f;
+#pragma unroll
+            for (int h2 = 0; h2 < IDX_HEADS; ++h2) score += red[h2][r][c];
+            out[qi * max_blocks + b] = score;
+        }
+    }
+    if (ovf) atomicExch(tiles + blockIdx.x, 1);
+}
+
 __global__ void __launch_bounds__(128) tp_score1_kernel(const float* __restrict__ pooled,
                                                         const float* __restrict__ q_idx,
                                                         const int32_t* __restrict__ steps, int64_t nq,
@@ -3956,8 +4056,15 @@ bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const flo
                              "cut-off (the same cells as the 3xTF32 scorer)\n", (long long) qsa_two_pass_min_blocks());
     const unsigned qtiles = (unsigned) ((nq + TC_QT - 1) / TC_QT);
     const int64_t per = (int64_t) TC_NB * TP1_ITER;
-    tp_score1_kernel<<<dim3(qtiles, (unsigned) ((reach + per - 1) / per)), 128, 0, st>>>(pooled, q_idx, steps, nq,
-                                                                                         max_blocks, reach, scores, tiles);
+    static const bool tp1_fp16 = [] { const char* e = std::getenv("STRATA_SELECT_TP1_FP16"); return e != nullptr && e[0] == '1'; }();
+    if (tp1_fp16) {
+        cudaMemsetAsync(tiles, 0, (size_t) qtiles * sizeof(int), st);
+        tp_score1_fp16_kernel<<<dim3(qtiles, (unsigned) ((reach + per - 1) / per)), 128, 0, st>>>(pooled, q_idx, steps, nq,
+                                                                                                  max_blocks, reach, scores, tiles);
+    } else {
+        tp_score1_kernel<<<dim3(qtiles, (unsigned) ((reach + per - 1) / per)), 128, 0, st>>>(pooled, q_idx, steps, nq,
+                                                                                             max_blocks, reach, scores, tiles);
+    }
     block_scores_tail_kernel<<<(unsigned) nq, 32, 0, st>>>(dead, q_idx, steps, max_blocks, scores);
     tp_band_kernel<<<(unsigned) nq, TPB_T, (size_t) two_pass::kCandCap * 8, st>>>(scores, q_idx, steps, max_blocks, kn, qc,
                                                                                  mode, cnt, ids, tiles);
