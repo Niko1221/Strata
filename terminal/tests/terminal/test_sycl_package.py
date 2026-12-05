@@ -118,6 +118,19 @@ class Recipe(unittest.TestCase):
             self.assertIn(needed, text)
         self.assertNotIn("\r", text, "a shell script with CRLF endings does not run on Linux")
 
+    def test_the_recipe_builds_the_cpu_picture_reader(self):
+        """The SYCL packages had no strata-vision, so Qwen4 pictures were always off on Intel (#8078)."""
+        text = self.SCRIPT.read_text(encoding="utf-8")
+        for needed in ("terminal/tools/vision", "STRATA_VISION_CUDA=OFF", "STRATA_PORTABLE=ON",
+                       'cp "$vision_build/bin/strata-vision" "$stage/"'):
+            self.assertIn(needed, text)
+
+    def test_the_windows_recipe_builds_the_cpu_picture_reader(self):
+        text = (ROOT.parent / "tools" / "packaging" / "build_sycl_windows.py").read_text(encoding="utf-8")
+        for needed in ('"terminal" / "tools" / "vision"', "STRATA_VISION_CUDA=OFF", "STRATA_PORTABLE=ON",
+                       '"strata-vision.exe"'):
+            self.assertIn(needed, text)
+
     def test_a_sycl_package_needs_an_arch_tag_and_only_linux(self):
         with tempfile.TemporaryDirectory() as t:
             with self.assertRaises(SystemExit):
