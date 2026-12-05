@@ -989,6 +989,14 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             cfg.pop(key, None)
         else:
             cfg[key] = value
+    if is_inkling and prev and "drafting_probe" in prev:
+        from serve.inkling_kind import needs_drafting_probe
+        from strata_control import inkling_probe
+
+        # Keep a measurement only if the rebuilt launch would use one.
+        probe = prev["drafting_probe"]
+        if needs_drafting_probe(cfg) and not inkling_probe.is_stale({**cfg, "drafting_probe": probe}):
+            inkling_probe.record(cfg, probe)
     return cfg
 
 
