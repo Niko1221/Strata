@@ -277,9 +277,78 @@ def engine_has(feature: str, components=None) -> bool:
         return False
 
 
-def strata_parallel_ready() -> bool:
-    """Does the standalone strata-q4-lite take `--parallel`?  False until Q4-CORE's continuous batching is merged (STRATA_BUILD_FLAG_READY["parallel"])."""
-    return bool(STRATA_BUILD_FLAG_READY.get("parallel")) or engine_has("parallel")
+#: Opt-in Strix Halo (HIP `gfx1151` integrated) switch: OFF by default (unset = byte-identical behavior everywhere).
+HALO_Q4_ENV = "STRATA_HALO_Q4"
+STRIX_HALO_ARCH = "gfx1151"
+CALIBRATED_PROFILE_FILE = Path(__file__).resolve().parents[1] / "data" / "qwen4_strp_ranks.bin"
+HALO_STRATA_SERVE_FLAGS = {"--ple-io": 1, "--mtp-screen": 0}
+
+
+def halo_q4_env_on(env: dict | None = None) -> bool:
+    """Is the opt-in Strix Halo Qwen4 switch (`STRATA_HALO_Q4=1`) enabled in the Control process environment?"""
+    return (os.environ if env is None else env).get(HALO_Q4_ENV) == "1"
+
+
+def _hip_archs_detected(archs=None) -> list[str]:
+    """HIP GPU architectures visible on this PC (normalized to base `gfxNNNN`). Never raises."""
+    if archs is not None:
+        return [str(a).strip().lower().split(":", 1)[0] for a in archs if str(a).strip()]
+    try:
+        from strata_control import engine_component as ec
+        found = ec.hip_archs_present()
+        if not found and os.name != "nt":
+            found = ec.hip_archs_from_pci()
+        return [str(a).strip().lower().split(":", 1)[0] for a in (found or []) if str(a).strip()]
+    except Exception:                                        # noqa: BLE001 - unreadable hardware: never claim Strix Halo
+        return []
+
+
+def is_strix_halo(backend=None, *, env: dict | None = None, archs=None) -> bool:
+    """True only when the target is a HIP AMD Strix Halo (`gfx1151` integrated) with no non-Strix-Halo GPU mixed in."""
+    if backend is not None:
+        if str(backend).strip().lower() != "hip":
+            return False
+    elif archs is None:
+        try:
+            from strata_control import engine_component as ec
+            if ec.detect_backend(env)[0] != "hip":
+                return False
+        except Exception:                                    # noqa: BLE001
+            return False
+    detected = _hip_archs_detected(archs)
+    return bool(detected) and all(a == STRIX_HALO_ARCH for a in detected)
+
+
+def halo_q4_active(backend=None, *, env: dict | None = None, archs=None) -> bool:
+    """True only when `STRATA_HALO_Q4=1` is set AND the target is a HIP Strix Halo (`gfx1151`).
+    Off by default: returns False immediately when the env var is unset (no hardware probe)."""
+    if not halo_q4_env_on(env):
+        return False
+    return is_strix_halo(backend, env=env, archs=archs)
+
+
+def _strix_halo_vram_gib() -> float | None:
+    """Total GPU/UMA memory (GiB) of a Strix Halo (`gfx1151`) device, read-only via `engine_component`; None when unreadable."""
+    try:
+        from strata_control import engine_component as ec
+        if os.name == "nt":
+            vrams = [float(a.get("vram_gb") or 0.0) for a in ec.windows_display_adapters()
+                     if a.get("vendor") == "1002" and (ec.WIN_AMD_UMA_IDS.get(a.get("device")) == STRIX_HALO_ARCH
+                                                       or ec.gfx_from_name(a.get("name", "")) == STRIX_HALO_ARCH)]
+            best = max(vrams, default=0.0)
+            return best if best > 0 else None
+        cards = [c for c in ec.hip_cards_present() if str(c.get("arch") or "").lower().split(":", 1)[0] == STRIX_HALO_ARCH]
+        best = max((float(c.get("vram_gb") or 0.0) for c in cards), default=0.0)
+        return best if best > 0 else None
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
+def strata_parallel_ready(backend=None, *, env: dict | None = None, archs=None) -> bool:
+    """Does the standalone strata-q4-lite take `--parallel`?  False until Q4-CORE's continuous batching is merged (STRATA_BUILD_FLAG_READY["parallel"]), an installed engine >= 0.1.75, or `STRATA_HALO_Q4=1` on HIP Strix Halo."""
+    if bool(STRATA_BUILD_FLAG_READY.get("parallel")) or engine_has("parallel"):
+        return True
+    return halo_q4_active(backend or "cuda", env=env, archs=archs)
 
 
 def strata_vision_ready() -> bool:
@@ -288,9 +357,9 @@ def strata_vision_ready() -> bool:
     return bool(STRATA_BUILD_FLAG_READY.get("vision")) or engine_has("vision")
 
 
-def parallel_offered(build=None, backend=None) -> bool:
+def parallel_offered(build=None, backend=None, *, env: dict | None = None, archs=None) -> bool:
     """Is the Parallel choice offered for this build on this backend?  A .strata tier on the standalone host, once the engine takes the flag."""
-    return uses_standalone_host(build, backend) and strata_parallel_ready()
+    return uses_standalone_host(build, backend) and strata_parallel_ready(backend=backend, env=env, archs=archs)
 
 
 def parallel_free_gib(vram_gib) -> float:
@@ -354,11 +423,16 @@ def parallel_default(build=None, vram_gib=None, ctx=None) -> int:
     return max(1, min(PARALLEL_DEFAULT_CAP, n))
 
 
-def parallel_for(build=None, vram_gib=None, ctx=None, loop_on=False, backend=None) -> int:
+def parallel_for(build=None, vram_gib=None, ctx=None, loop_on=False, backend=None, *, env: dict | None = None, archs=None) -> int:
     """The number of requests a start asks for when nobody chose one: 1 when Loop is on (Loop runs one request at a time), for a build that is not on the standalone host or while the engine has no slots; else the rule's
-    (an AMD card is not measured: 1 there, a person can still ask)."""
-    if loop_on or not parallel_offered(build, backend) or str(backend or "cuda").lower() != "cuda":
+    (an AMD card is not measured: 1 there, a person can still ask; under `STRATA_HALO_Q4=1` on HIP Strix Halo, uses the rule with the device's memory)."""
+    if loop_on or not parallel_offered(build, backend, env=env, archs=archs):
         return 1
+    if str(backend or "cuda").lower() != "cuda":
+        if not halo_q4_active(backend or "cuda", env=env, archs=archs):
+            return 1
+        if vram_gib is None:
+            vram_gib = _strix_halo_vram_gib()
     return parallel_default(build, vram_gib, ctx)
 
 
@@ -377,13 +451,13 @@ def parallel_note(build, n, vram_gib=None, ctx=None) -> str | None:
     return words + "."
 
 
-def parallel_args(n, build=None, backend=None, loop_on=False) -> list[str]:
+def parallel_args(n, build=None, backend=None, loop_on=False, *, env: dict | None = None, archs=None) -> list[str]:
     """`["--parallel", N]` for a .strata build's start when the engine takes it, Loop is off and N > 1 (clamped to PARALLEL_MAX); [] otherwise (one request at a time is the engine's default)."""
     try:
         n = int(n)
     except (TypeError, ValueError):
         return []
-    if loop_on or n <= 1 or not parallel_offered(build, backend):
+    if loop_on or n <= 1 or not parallel_offered(build, backend, env=env, archs=archs):
         return []
     return [STRATA_BUILD_FLAGS["parallel"], str(min(n, PARALLEL_MAX))]
 
@@ -474,16 +548,89 @@ STRATA_METAL_READY = {"mtp": True, "vision": True, "loop": True}
 STRATA_SPEC_ARGS = ["--spec", "2"]            # with --mtp <MTP.strata> on a strata build: K = 2, what the lanes measured (Q4-CORE #53/#56: A6000 Compact 1.35x, R9700 1.59x, 3060 1.08-1.12x); the engine raises the VRAM reserve to 1000 MiB by itself
 STRATA_LOOP_ALIASES = ("--loop", "--loop-file")  # the engine's own short spelling (`--loop 2 --loop-file F`): accepted by it, never written by us, but stripped like the rest
 ALL_LOOP_FLAGS = ENGINE_LOOP_FLAGS + STRATA_LOOP_ALIASES        # every Loop flag of either spelling: stripped together when Loop is off or not ready
+class _HaloFlagDict(dict):
+    """`STRATA_SERVE_FLAGS` view: byte-identical to the base dict unless `STRATA_HALO_Q4=1` is active on HIP Strix Halo,
+    in which case `HALO_STRATA_SERVE_FLAGS` (`--ple-io`, `--mtp-screen`, both parsed by `q4_main.cpp`) are exposed."""
+
+    def _merged(self) -> dict[str, int]:
+        out = {k: dict.__getitem__(self, k) for k in dict.__iter__(self)}
+        if halo_q4_active():
+            out.update(HALO_STRATA_SERVE_FLAGS)
+        return out
+
+    def __contains__(self, key: object) -> bool:
+        if dict.__contains__(self, key):
+            return True
+        return key in HALO_STRATA_SERVE_FLAGS and halo_q4_active()
+
+    def __getitem__(self, key: str) -> int:
+        if dict.__contains__(self, key):
+            return dict.__getitem__(self, key)
+        if key in HALO_STRATA_SERVE_FLAGS and halo_q4_active():
+            return HALO_STRATA_SERVE_FLAGS[key]
+        raise KeyError(key)
+
+    def get(self, key: str, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def items(self):
+        return self._merged().items()
+
+    def keys(self):
+        return self._merged().keys()
+
+    def values(self):
+        return self._merged().values()
+
+    def __iter__(self):
+        return iter(self._merged())
+
+    def __len__(self) -> int:
+        return len(self._merged())
+
+    def __eq__(self, other: object) -> bool:
+        return self._merged() == other
+
+    def copy(self) -> dict[str, int]:
+        return self._merged()
+
+
+class _HaloIgnoredSet(frozenset):
+    """`STRATA_SERVE_IGNORED` view: identical to the base frozenset unless `STRATA_HALO_Q4=1` is active on HIP Strix
+    Halo, in which case flags promoted into `HALO_STRATA_SERVE_FLAGS` (`--ple-io`) are no longer ignored."""
+
+    def _active(self) -> frozenset[str]:
+        base = frozenset(frozenset.__iter__(self))
+        return base - frozenset(HALO_STRATA_SERVE_FLAGS) if halo_q4_active() else base
+
+    def __contains__(self, key: object) -> bool:
+        if not frozenset.__contains__(self, key):
+            return False
+        return not (key in HALO_STRATA_SERVE_FLAGS and halo_q4_active())
+
+    def __iter__(self):
+        return iter(self._active())
+
+    def __len__(self) -> int:
+        return len(self._active())
+
+    def __eq__(self, other: object) -> bool:
+        return self._active() == other
+
+
 #: THE flags of `strata-q4-lite --serve` (SHIP, GATE-Q4-SERVE; any other flag exits 2): {flag: values taken}.  Aliases the engine accepts: --native = --model, --max-context = --max-ctx, --gpu = --device.
-STRATA_SERVE_FLAGS = {"--model": 1, "--native": 1, "--ple-gguf": 1, "--max-ctx": 1, "--max-context": 1, "--device": 1, "--gpu": 1, "--chunk": 1, "--max-tokens": 1, "--eos": 1,
+STRATA_SERVE_FLAGS = _HaloFlagDict({"--model": 1, "--native": 1, "--ple-gguf": 1, "--max-ctx": 1, "--max-context": 1, "--device": 1, "--gpu": 1, "--chunk": 1, "--max-tokens": 1, "--eos": 1,
                       "--vision": 1, "--vision-device": 1, "--vision-max-pixels": 1,
-                      "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1, "--mtp": 1, "--spec": 1, "--loop-adapter": 1, "--loop-passes": 1, "--loop": 1, "--loop-file": 1, "--loop-coda": 1, "--kv": 1, "--parallel": 1, "--batch": 1, "--slots": 1}      # the Loop flags: only with a Loop ready for the build (serve strips them otherwise)
+                      "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1, "--mtp": 1, "--spec": 1, "--loop-adapter": 1, "--loop-passes": 1, "--loop": 1, "--loop-file": 1, "--loop-coda": 1, "--kv": 1, "--parallel": 1, "--batch": 1, "--slots": 1})      # the Loop flags: only with a Loop ready for the build (serve strips them otherwise)
 #: `--kv` is in the table for when the host takes it, but passed ONLY when strata_kv_flag_ready() (KV_READY of the "strata" source); before that serve drops it with the usual one line (exit 2 otherwise)
 STRATA_SERVE_GATED = ("--kv", "--parallel", "--batch", "--slots", "--vision", "--vision-device", "--vision-max-pixels")
 #: the picture flags of the standalone engine (0.2.28): passed only when the table says vision AND `strata-q4-lite --features` says vision=1 (serve/qwen4_kind.engine_reads_pictures)
 STRATA_VISION_FLAGS = ("--vision", "--vision-device", "--vision-max-pixels")
 #: flags the engine ACCEPTS AND IGNORES (it prints a stderr note): the launcher's and the GGUF build's spellings of options this engine does not have yet.  Serve leaves them out of the start, quietly.
-STRATA_SERVE_IGNORED = frozenset({"--vision", "--vision-device", "--vision-max-pixels", "--loop-direct-t1", "--spec-min-p", "--conversation-cache-mib",
+STRATA_SERVE_IGNORED = _HaloIgnoredSet({"--vision", "--vision-device", "--vision-max-pixels", "--loop-direct-t1", "--spec-min-p", "--conversation-cache-mib",
                                   "--ple-io", "--threads", "--logits-rows", "--kv-init", "--tail-role-token", "--session-save-reclaim", "--no-mmap", "--ple-ram"})
 #: the GEN keys the engine takes (a request sends nothing else; hold=, logprobs=, image= and the loop keys are answered ERR): serve/server.py StrataEngine.sampling_keys(q4s=True)
 STRATA_GEN_KEYS = ("temperature", "top_p", "top_k", "min_p", "seed", "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "pen_from", "thinking")
@@ -633,6 +780,14 @@ GGUF_PROFILE_FILE = "expert-profile-40x256.bin"              # a uniform 40-laye
 #: the engine's start flags that Q4-GGUF ran the real model with (strata --serve --pack P --native T --native-dense-gguf T --ple-gguf SHARD2 --expert-profile F --expert-cache auto --prefill 4096
 #: --max-context N --kv fp16 --vram-reserve-mib 512 --spec 2).  A native pack needs --spec >= 2 even for plain decode.  With MTP: --mtp <rt> --spec 4 --spec-min-p 0.5 in place of --spec 2.
 GGUF_RUN_ARGS = ["--expert-cache", "auto", "--prefill", "4096", "--vram-reserve-mib", "512"]
+HALO_GGUF_RUN_ARGS = ["--expert-cache", "auto", "--prefill", "auto", "--vram-reserve-mib", "512"]
+
+
+def gguf_run_args(backend=None, *, env: dict | None = None, archs=None) -> list[str]:
+    """The GGUF build's run flags: `GGUF_RUN_ARGS` everywhere; under `STRATA_HALO_Q4=1` on HIP Strix Halo (`gfx1151`), `--prefill auto` replaces `--prefill 4096`."""
+    if halo_q4_active(backend or "cuda", env=env, archs=archs):
+        return list(HALO_GGUF_RUN_ARGS)
+    return list(GGUF_RUN_ARGS)
 GGUF_PLAIN_SPEC = ["--spec", "2"]
 GGUF_SPEC_MIN_P = "0.5"                                      # `--spec-min-p` with --mtp <rt>; K is qwen4_fit.mtp_spec_k(card) and the config's qwen4_mtp_spec (default 3)
 GGUF_SPEC_DEFAULT_K = 3
@@ -890,9 +1045,34 @@ def gguf_files_of(vision: bool = DEFAULT_VISION, mtp: bool = False, build=None) 
     return [files[r][0] for r in order]
 
 
-def write_uniform_profile(path, n_layer: int = 40, n_expert: int = 256) -> None:
-    """A uniform expert-cache profile (STRP v1): pairs interleaved across layers, expert-major (every layer's expert 0, then expert 1, ...).  The same bytes as Q4-GGUF's q4g_profile.py (81,944 B at 40 x 256)."""
+def load_calibrated_profile(n_layer: int = 40, n_expert: int = 256, *, path: Path | str | None = None) -> bytes | None:
+    """Read and validate the bundled calibrated STRP v1 profile (`terminal/data/qwen4_strp_ranks.bin`). Returns None if absent or invalid."""
     import struct
+    src = Path(path) if path is not None else CALIBRATED_PROFILE_FILE
+    want = n_layer * n_expert
+    expected_len = 24 + want * 8
+    try:
+        raw = src.read_bytes()
+    except OSError:
+        return None
+    if len(raw) != expected_len:
+        return None
+    magic, ver, nl, ne, slots, n_ranked = struct.unpack_from("<4s5I", raw, 0)
+    if magic != b"STRP" or ver != 1 or nl != n_layer or ne != n_expert or slots != want or n_ranked != want:
+        return None
+    return raw
+
+
+def write_uniform_profile(path, n_layer: int = 40, n_expert: int = 256, *, backend=None, env: dict | None = None, archs=None, calibrated_path: Path | str | None = None) -> None:
+    """A uniform expert-cache profile (STRP v1): pairs interleaved across layers, expert-major (every layer's expert 0, then expert 1, ...).  The same bytes as Q4-GGUF's q4g_profile.py (81,944 B at 40 x 256).
+    Under `STRATA_HALO_Q4=1` on HIP Strix Halo (`gfx1151`), writes the calibrated STRP v1 ranking from `terminal/data/qwen4_strp_ranks.bin` (falling back to the uniform profile if the file is absent)."""
+    import struct
+    if n_layer == 40 and n_expert == 256 and halo_q4_active(backend, env=env, archs=archs):
+        calibrated = load_calibrated_profile(n_layer, n_expert, path=calibrated_path)
+        if calibrated is not None:
+            with open(path, "wb") as f:
+                f.write(calibrated)
+            return
     ranked = [(l, e) for e in range(n_expert) for l in range(n_layer)]
     table = [[-1] * n_expert for _ in range(n_layer)]
     for slot, (l, e) in enumerate(ranked):
@@ -926,7 +1106,7 @@ def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, 
     out = (["--pack", str(pack)] if pack else []) + ["--native", str(trunk), "--native-dense-gguf", str(trunk), "--ple-gguf", str(ple_shard)]
     if profile:
         out += ["--expert-profile", str(profile)]
-    out += GGUF_RUN_ARGS
+    out += gguf_run_args(backend)
     if kv_flag_wanted(backend):
         out += ["--kv", kv if kv_ready(GGUF_BUILD, kv) else kv_default(GGUF_BUILD)]          # the K/V format (default int8: same quality as fp16, faster prompt reading); a format not ready (fp8 for now) becomes the default
     out += loop_engine_args(loop, GGUF_BUILD)             # the GGUF build's coda is universal
