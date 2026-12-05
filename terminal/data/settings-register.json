@@ -11476,6 +11476,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GDN_TC_OVERLAP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 1421,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": 1,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "b9faa838fc",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "b9faa838fc",
+   "last_date": "2026-12-05",
+   "status": "rollback",
+   "owner": "prefill",
+   "note": "0 = the GDN tensor-core prep of super-block k+1 no longer overlaps the scan of k on a side stream (default on in its measured configuration: sm_86, q4_lite, q4_opt); bitwise either way",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GDN_TC_TILES",
    "backends": [
     "cuda-hip"
@@ -20886,6 +20919,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_I8TC_PF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
+     "line": 2099,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": 1,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "aae30a6c48",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "aae30a6c48",
+   "last_date": "2026-12-05",
+   "status": "rollback",
+   "owner": "kernels/cuda",
+   "note": "0 = the dense int8-TC decode kernel without the register prefetch of the next K chunk (default on: sm_86, q4_lite); bitwise either way (dense_i8_tc_variant_parity)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_I8TC_RING",
    "backends": [
     "cuda-hip"
@@ -20910,6 +20976,39 @@
    "status": "rollback",
    "owner": "kernels/cuda",
    "note": "dec2: 0 = the dense int8 tensor-core matvec at 9..16 columns of Q8_0 / Q5_K back on the ksplit kernel (default 1: dense_i8_tc_ring_kernel, a persistent kernel with a cp.async ring; q4_lite, CUDA sm_86; 2..4 force the stages); bitwise either way (dense_i8_tc_variant_parity)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_I8TC_W4",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
+     "line": 2112,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": 1,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "aae30a6c48",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "aae30a6c48",
+   "last_date": "2026-12-05",
+   "status": "rollback",
+   "owner": "kernels/cuda",
+   "note": "0 = Q8_0 at 9..16 columns without the 4-warp blocks (default on: sm_86, q4_lite); bitwise either way",
    "retire_after": "",
    "retired_in": ""
   },
@@ -21147,6 +21246,39 @@
    "status": "opt-in",
    "owner": "sycl/prefill",
    "note": "[auto] documented for users (docs/INTEL_INT8_EXPERTS.md:27)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_I8_MMA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 6999,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": 1,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "20ceaf3dfb",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "20ceaf3dfb",
+   "last_date": "2026-12-05",
+   "status": "rollback",
+   "owner": "prefill",
+   "note": "0 = the prompt experts' int8 tensor-core tile (tile 6) off, back on the dp4a tile (default on: sm_86, q4_lite, q4_opt, 2048 x 512, the measured gate/up + down type pairs); bitwise either way",
    "retire_after": "",
    "retired_in": ""
   },
@@ -34439,6 +34571,39 @@
    "status": "opt-in",
    "owner": "core",
    "note": "[reviewed] Documented override of pinning order (WSL2 auto-detected). [phaseA-tests/split145/v1/docs/DETAILS.md:86]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_KV_LEND_FAULT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 24968,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": 0,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e3c62db679",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "e3c62db679",
+   "last_date": "2026-12-05",
+   "status": "research",
+   "owner": "program",
+   "note": "1 = test hook: the KV_LEND mapping fails on purpose, to check the fallback to the slot loan (prints the fallback line)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47999,6 +48164,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_EXP_OVERLAP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 1828,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": 1,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "0ef4a4fdfb",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "0ef4a4fdfb",
+   "last_date": "2026-12-05",
+   "status": "rollback",
+   "owner": "prefill",
+   "note": "0 = the FP16 expert path (experts without an int8 kernel) dequantizes and multiplies serially again (default on: CUDA sm_86, q4_lite, q4_opt: the next expert's dequant overlaps the current expert's GEMMs); bitwise either way",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_F16",
    "backends": [
     "cuda-hip",
@@ -48058,6 +48256,39 @@
    "status": "default",
    "owner": "prefill",
    "note": "[auto] on by default for some GPU architectures only (gfx1151 (Windows) src/core/arch_defaults.cpp:185=1); opt-in elsewhere; the variable overrides it",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_F16ACC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/gemm.cu",
+     "line": 1345,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": 0,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "734d52a17a",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "734d52a17a",
+   "last_date": "2026-12-05",
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "1 = the prompt path's dense FP16-weight GEMMs accumulate in FP16 (CUBLAS_COMPUTE_16F; sm_86, q4_lite, q4_opt only, ignored elsewhere with one line); NOT bitwise: KL mean 0.0192 vs the default on 20 prompts; 8K engine -7.7%",
    "retire_after": "",
    "retired_in": ""
   },
@@ -50748,6 +50979,39 @@
    "status": "research",
    "owner": "inkling2/cuda",
    "note": "Debug: synchronise after every prefill step to find which kernel faults (FIX-ENGINE).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_TAKE_LIST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 1117,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": 0,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e3c62db679",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "e3c62db679",
+   "last_date": "2026-12-05",
+   "status": "research",
+   "owner": "prefill",
+   "note": "1 = list the prompt buffers' takes of 8 MiB or more (diagnostic)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -54291,6 +54555,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PREFILL_KV_LEND",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 8136,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": 1,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e3c62db679",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "e3c62db679",
+   "last_date": "2026-12-05",
+   "status": "rollback",
+   "owner": "program",
+   "note": "0 = the prompt buffers borrow expert-cache slots again instead of the K/V tail the run never reaches (default on: sm_86, q4_lite, q4_opt, one GPU, generate); bitwise either way",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PREFILL_LAYER_MAJOR",
    "backends": [
     "cuda-hip"
@@ -54345,6 +54642,45 @@
    "status": "opt-in",
    "owner": "prefill",
    "note": "[reviewed] PREFILL_LAYER_MAJOR=1 opt-in with gains on small cards. [checklist-143.md:28]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PREFILL_LEND_FREE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 24907,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 24972,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "512",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e3c62db679",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "20ceaf3dfb",
+   "last_date": "2026-12-05",
+   "status": "opt-in",
+   "owner": "program",
+   "note": "<MiB> = lend only the part of the prompt buffers that free VRAM cannot hold (first-fit spilling borrow, exact loan sizing; sm_86, q4_lite, q4_opt); unset = off",
    "retire_after": "",
    "retired_in": ""
   },
@@ -64778,6 +65114,43 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SM86_PERF",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 4668,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": 1,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/release-notes-0.2.0.md:55",
+    "docs/QWEN4_35B.md:372",
+    "docs/DETAILS.md:1507"
+   ],
+   "first_commit": "4058aa782b",
+   "first_date": "2026-11-17",
+   "since": "v0.2.16",
+   "last_commit": "56e2b97d8e",
+   "last_date": "2026-12-05",
+   "status": "rollback",
+   "owner": "program",
+   "note": "0 = the Qwen4 sm_86 draft defaults off (lookup windows 8 / 16, --lookup-long-match 8, MTP min-p 0.50 when not given); explicit flags always win",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SMALL_UNR",
    "backends": [
     "cuda-hip"
@@ -70922,6 +71295,72 @@
    "status": "default",
    "owner": "core",
    "note": "[auto] on by default for some GPU architectures only (gfx12 src/core/arch_defaults.cpp:53=1; gfx1151 src/core/arch_defaults.cpp:83=1); opt-in elsewhere; the variable overrides it",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_UC_PF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 3103,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": 0,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "b9faa838fc",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "b9faa838fc",
+   "last_date": "2026-12-05",
+   "status": "rollback",
+   "owner": "prefill",
+   "note": "1 = gr_upmix prefetches R into L2 again (default off in the measured configuration: sm_86, q4_lite, q4_opt); bitwise either way",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_UC_SWZ",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 3096,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": 8,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "b9faa838fc",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "b9faa838fc",
+   "last_date": "2026-12-05",
+   "status": "rollback",
+   "owner": "prefill",
+   "note": "0 = gr_upmix column tile fastest as before (default 8 in the measured configuration: column tiles in groups of 8); bitwise either way",
    "retire_after": "",
    "retired_in": ""
   },
