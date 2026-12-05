@@ -1065,9 +1065,10 @@ SHOW_ENV = "STRATA_QWEN4_SHOW"
 HF_REPO = "strata-engine/Qwen4-35B-A3B-Strata"
 
 
-def sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | None = None) -> list[dict]:
+def sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | None = None, rehost=None) -> list[dict]:
     """The download sources in the order they are tried: the config's "qwen4_source", the environment's STRATA_QWEN4_SOURCE (a base URL), then the shipped list, which counts only when
-    `released` is true.  Each is {"kind": "http", "base": url, "files": {name: [urls]}?}.  A file nobody lists falls back to base + "/" + name.  Never raises on a bad file."""
+    `released` is true.  Each is {"kind": "http", "base": url, "files": {name: [urls]}?}.  A file nobody lists falls back to base + "/" + name.  Never raises on a bad file.
+    `rehost` (setup.qwen4_sources passes it): a function applied to every URL of the shipped list, so its downloads follow the host the person chose (#8039); a source set by hand is used as written."""
     env = os.environ if env is None else env
     out: list[dict] = []
     out += _normalise((cfg or {}).get("qwen4_source"))
@@ -1076,10 +1077,15 @@ def sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | No
     try:
         data = json.loads((shipped or SOURCES_FILE).read_text(encoding="utf-8"))
         if isinstance(data, dict) and data.get("released") is True:        # THE release switch: the shipped sources count only when this one word is true
-            out += _normalise(data.get("sources"))
+            out += [_rehosted(src, rehost) for src in _normalise(data.get("sources"))] if rehost else _normalise(data.get("sources"))
     except (OSError, ValueError):
         pass
     return out
+
+
+def _rehosted(src: dict, rehost) -> dict:
+    files = {k: ([rehost(u) for u in v] if isinstance(v, list) else rehost(v)) for k, v in (src.get("files") or {}).items()}
+    return {**src, "base": rehost(src["base"]) if src.get("base") else src.get("base", ""), "files": files}
 
 
 def released(shipped: Path | None = None) -> bool:

@@ -144,6 +144,13 @@ def hf(repo: str) -> str:
     return f"{hf_endpoint()}/{repo}/resolve/{HF_REVISIONS[repo]}/"
 
 
+def hf_rehost(url: str) -> str:
+    """A huggingface.co URL on the hf_endpoint() host (#8039, #8041: a mirror in HF_ENDPOINT); any other URL as it is."""
+    if isinstance(url, str) and (url == HF_DEFAULT or url.startswith(HF_DEFAULT + "/")):
+        return hf_endpoint() + url[len(HF_DEFAULT):]
+    return url
+
+
 def hf_unpinned(url: str) -> str:
     """The same file at the repository's current revision (main)."""
     return re.sub(r"^(https?://[^/]+/.+?/resolve/)[0-9a-f]{40}/", r"\1main/", url, count=1)
@@ -11577,6 +11584,12 @@ def qwen4_verify(dst: Path, name: str, own: bool) -> None:
     verify_sha256(dst, size, sha, own=own)
 
 
+def qwen4_sources() -> list:
+    """qwen4_family.sources() with the shipped list on the hf_endpoint() host, like every other download of setup (#8039: the .strata tiers, the PLE tables,
+    -MTP and -Vision named huggingface.co whatever HF_ENDPOINT said).  The pinned sizes and SHA-256 are checked after the download whichever host served it."""
+    return qwen4_family.sources(rehost=hf_rehost)
+
+
 def qwen4_fetch(a, name: str, folder: Path, own: bool) -> Path:
     """One Qwen4-35B-A3B file in `folder`, whole and checked: already there, or downloaded from the configured sources in order (a source that fails is left for the next one).  The
     file is checked against its pinned size and SHA-256 (qwen4_family.FILES)."""
@@ -11587,7 +11600,7 @@ def qwen4_fetch(a, name: str, folder: Path, own: bool) -> Path:
         return dst
     if own:
         fail(f"{dst} is missing", f"put {name} in {folder}, or drop --gguf-dir to download it")
-    srcs = qwen4_family.sources()
+    srcs = qwen4_sources()
     if not srcs:
         fail(f"no download source for {name} is configured", f"put the file in {folder} (or set {qwen4_family.SOURCE_ENV} to a base URL that holds it) and run this again")
     last = None
@@ -11721,7 +11734,7 @@ def qwen4_gguf_urls(role: str, build: str | None = None) -> list:
     name = qwen4_family.gguf_files(build)[role][0]
     remote = qwen4_family.gguf_remote(build).get(role, name)
     out: list = []
-    for src in qwen4_family.sources():
+    for src in qwen4_sources():
         listed = (src.get("files") or {}).get(name)
         if listed:
             out += [listed] if isinstance(listed, str) else list(listed)
@@ -12268,7 +12281,7 @@ def qwen4_tokenizer_raw(model: Path | None, out: Path, folder: Path | None = Non
     for name in qwen4_family.TOKENIZER_FILES:
         p = qwen4_tokenizer_find(name, near)
         if p is None and not own:
-            for src in qwen4_family.sources():
+            for src in qwen4_sources():
                 listed = (src.get("files") or {}).get(name)
                 urls = ([listed] if isinstance(listed, str) else list(listed)) if listed else ([f"{src['base']}/{qwen4_family.TOKENIZER_DIR}/{name}"] if src.get("base") else [])
                 for url in urls:
