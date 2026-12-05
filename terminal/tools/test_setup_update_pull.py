@@ -82,6 +82,8 @@ class UpdatePull(unittest.TestCase):
         self.assertIn("Strata is up to date.", out)
         self.assertNotIn("Already up to date", out)
 
+    # This assertion checks Git wording, which is localized.
+    @mock.patch.dict(os.environ, {"LC_ALL": "C"})
     def test_u1_a_failing_pull_still_shows_gits_own_words(self):
         (self.clone / "setup.py").write_text("# my edit\n", encoding="utf-8")
         (self.origin / "setup.py").write_text("# v2\n", encoding="utf-8")
