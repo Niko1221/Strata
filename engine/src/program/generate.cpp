@@ -11937,7 +11937,9 @@ int main(int argc, char** argv) {
         int64_t floor = 128;              // the cache keeps at least these slots
         int64_t step = 8192;              // the K/V grows in whole steps of cells
         int64_t cells = 0;                // what every K/V pool holds now
+        struct KvMove { int32_t oi; int32_t src; int32_t dst; };
         std::vector<strata::core::VmmChunk> spare;   // out of the cache, not (yet) in the K/V
+        std::vector<KvMove> moves;                   // experts moved out of [lo, top) into tail slots >= top during kvg_ensure
         int64_t grows = 0, trims = 0, fresh = 0, evicted = 0, refilled = 0;
     } kvg;
     // Pools made elastic at session init map only their first cells, so they grow whenever the session is elastic: a
@@ -12026,6 +12028,7 @@ int main(int argc, char** argv) {
                             cold.pop_back();
                             host_res[(size_t) oi] = vs;
                             host_res[(size_t) vi] = strata::core::kNotResident;
+                            kvg.moves.push_back({oi, (int32_t) kvg.lo, vs});
                             ++moved;
                         }
                     }
@@ -12115,23 +12118,67 @@ int main(int argc, char** argv) {
             if (!all) break;
             ++kvg.lo;
         }
-        // the refills on one stream and one sync (a blocking copy each was a driver round trip per expert)
+        // Undo recorded kvg_ensure moves whose original slots just remapped in [lo0, kvg.lo), returning smaller
+        // experts home so larger heterogeneous tail slots (>= kvg.top) reopen for evicted larger-layer experts.
         const auto& lay = strata::kernels::cpu::expert_layout();
+        std::vector<uint8_t> src_taken((size_t) (kvg.lo - lo0), 0);
+        std::vector<uint8_t> dst_freed((size_t) xcache.slots(), 0);
+        std::vector<KvGrow::KvMove> undone;
+        std::vector<KvGrow::KvMove> kept_moves;
+        kept_moves.reserve(kvg.moves.size());
+        for (size_t k = kvg.moves.size(); k-- > 0;) {
+            const KvGrow::KvMove& m = kvg.moves[k];
+            if (m.src >= lo0 && m.src < kvg.lo) {
+                const int64_t layer = m.oi / g.n_expert;
+                const uint64_t src_room = xcache.slot_offset(m.src + 1) - xcache.slot_offset(m.src);
+                if (!src_taken[(size_t) (m.src - lo0)] && m.dst >= kvg.top && m.dst < xcache.slots() &&
+                    !dst_freed[(size_t) m.dst] && host_res[(size_t) m.oi] == m.dst && lay.blob_bytes(layer) <= src_room) {
+                    nib::guard_raw(layer, "the elastic K/V's move undo (kvg_trim)");
+                    cudaMemcpyAsync(xcache.device_slot(m.src), xcache.device_slot(m.dst),
+                                    (size_t) lay.blob_bytes(layer), cudaMemcpyDeviceToDevice, nullptr);
+                    src_taken[(size_t) (m.src - lo0)] = 1;
+                    dst_freed[(size_t) m.dst] = 1;
+                    undone.push_back(m);
+                }
+            } else {
+                kept_moves.push_back(m);
+            }
+        }
+        std::reverse(kept_moves.begin(), kept_moves.end());
+        kvg.moves = std::move(kept_moves);
+        if (!undone.empty()) {
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                std::fprintf(stderr, "strata: restoring moved experts failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+                return false;
+            }
+            for (const KvGrow::KvMove& m : undone) host_res[(size_t) m.oi] = m.src;
+        }
+        std::vector<int32_t> refill_slots;
+        refill_slots.reserve((size_t) (kvg.lo - lo0) + undone.size());
+        for (int64_t s = lo0; s < kvg.lo; ++s)
+            if (!src_taken[(size_t) (s - lo0)]) refill_slots.push_back((int32_t) s);
+        for (const KvGrow::KvMove& m : undone) refill_slots.push_back(m.dst);
+        // Match smaller reclaimed slots first so larger heterogeneous tail slots stay open for larger evicted experts.
+        std::stable_sort(refill_slots.begin(), refill_slots.end(), [&](int32_t a, int32_t b) {
+            return (xcache.slot_offset(a + 1) - xcache.slot_offset(a)) <
+                   (xcache.slot_offset(b + 1) - xcache.slot_offset(b));
+        });
+        // the refills on one stream and one sync (a blocking copy each was a driver round trip per expert)
         std::vector<std::pair<size_t, int32_t>> filled;   // (residency index, slot), resident once the copies landed
-        size_t pi = 0;
-        for (int64_t s = lo0; s < kvg.lo; ++s) {
+        std::vector<uint8_t> queued(host_res.size(), 0);
+        for (const int32_t s : refill_slots) {
             const uint64_t room = xcache.slot_offset(s + 1) - xcache.slot_offset(s);
-            for (; pi < profile.size(); ++pi) {
+            for (size_t pi = 0; pi < profile.size(); ++pi) {
                 const int32_t l = profile[pi].first, e = profile[pi].second;
                 const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
-                if (host_res[i] >= 0 || lay.blob_bytes(l) > room) continue;
+                if (host_res[i] >= 0 || queued[i] || lay.blob_bytes(l) > room) continue;
                 const uint8_t* b = srcp->blob_stable(l, e);
                 if (b == nullptr) continue;
                 nib::guard_raw(l, "the elastic K/V's refill (kvg_trim)");
-                cudaMemcpyAsync(xcache.device_slot((int32_t) s), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice,
+                cudaMemcpyAsync(xcache.device_slot(s), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice,
                                 nullptr);
-                filled.emplace_back(i, (int32_t) s);
-                ++pi;
+                queued[i] = 1;
+                filled.emplace_back(i, s);
                 break;
             }
         }
@@ -12146,8 +12193,10 @@ int main(int argc, char** argv) {
         for (const strata::core::VmmChunk h : kvg.spare) strata::core::vmm_chunk_free(h);   // new ones, if any
         kvg.spare.clear();
         ++kvg.trims;
-        std::fprintf(stderr, "strata: K/V trimmed to %lld cells; %lld slots back to the expert cache, refilled from "
-                             "the profile\n", (long long) kvg.cells, (long long) (kvg.lo - lo0));
+        std::fprintf(stderr, "strata: K/V trimmed to %lld cells; %lld slots back to the expert cache (%lld moves undone, "
+                             "%lld experts refilled from the profile)\n",
+                     (long long) kvg.cells, (long long) (kvg.lo - lo0), (long long) undone.size(),
+                     (long long) filled.size());
         return true;
     };
     // ---- the resident RAM mode (--resident-experts / --resident-cpu-experts): the experts the GPU cache does not
@@ -15469,6 +15518,10 @@ int main(int argc, char** argv) {
         drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
         const bool all_experts_resident = !host_res.empty() &&
             std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
+        // Elastic K/V (--kv-grow) or elastic VRAM (--vram-elastic) may evict experts after a 100%-resident start:
+        // arm usage tracking, STRATA_ADAPT_FETCH, and --expert-profile-save so adaptation activates automatically
+        // if experts spill to RAM while staying zero-overhead during 100%-resident zero-doorbell decode.
+        const bool may_evict_experts = !all_experts_resident || (kvg.on && kvg.from_cache) || xcache.segmented();
         // STRATA_ROUTE_TAIL_SKIP: OFF BY DEFAULT on every backend (owner decision 2026-11-19, engine 0.1.63; 0.1.42 to 0.1.62 set rank 7 here on CUDA and on
         // HIP gfx1200/gfx1201 where it applied, and users reported lower quality).  A missed expert that every token of a verify window routes at the rank or
         // lower is neither copied nor computed; STRATA_ROUTE_TAIL_SKIP=7 turns it on (KL 0.0126 against exact routing, decode x1.24 to x1.29 on UD-Q4_K_XL, RTX
@@ -15536,10 +15589,14 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if (o.adapt_every > 0 && o.adapt_swaps > 0 && !all_experts_resident && live_gpu_slots > 0)
+        if (o.adapt_every > 0 && o.adapt_swaps > 0 && may_evict_experts && live_gpu_slots > 0) {
             drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+            if (all_experts_resident)
+                std::fprintf(stderr, "strata serve: elastic expert eviction armed (kv_grow/vram_elastic): adaptive tier "
+                                     "and STRATA_ADAPT_FETCH will engage automatically if experts spill to RAM\n");
+        }
         PcieAuto pcie_auto;
-        if (o.pcie_frac_auto && !all_experts_resident && o.batch == 0 && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
+        if (o.pcie_frac_auto && may_evict_experts && o.batch == 0 && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
             const auto& pl = strata::kernels::cpu::expert_layout();
             double sum = 0.0;
             for (int64_t l = 0; l < g.n_layers; ++l) sum += (double) pl.blob_bytes(l);
@@ -15629,7 +15686,7 @@ int main(int argc, char** argv) {
         // #477 --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays
         // empty and nothing below runs).  It needs the adaptive tier's counts and the residency table.
         std::vector<double> heat;
-        if (!o.expert_profile_save.empty() && !all_experts_resident) {
+        if (!o.expert_profile_save.empty() && may_evict_experts) {
             if (drive.d.usage.empty() || host_res.empty())
                 std::fprintf(stderr, "strata serve: --expert-profile-save needs the adaptive tier (--adapt-every and "
                                      "--adapt-swaps above 0) and --expert-profile: nothing will be saved\n");
@@ -15886,6 +15943,7 @@ int main(int argc, char** argv) {
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
         auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
+            if (std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; })) return true;
             if (remote_opt && !remote_opt->adapt(usage_snap, host_res, pending, o.adapt_swaps, *srcp)) return false;
             struct Swap { float gain; int32_t layer, in, out; };
             std::vector<Swap> swaps;
