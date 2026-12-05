@@ -1601,6 +1601,8 @@ class StrataEngine:
             else:
                 keys += " penalty_last_n=64"
         seed = sampling.get("seed")
+        if isinstance(seed, int) and seed == -1:        # llama.cpp's convention: -1 asks for a fresh seed
+            seed = time.time_ns() & 0x7fffffffffffffff or 1
         if isinstance(seed, int) and seed > 0:
             keys += f" seed={seed}"
         if hy4 or inkling:
