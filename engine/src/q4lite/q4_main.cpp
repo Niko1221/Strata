@@ -346,8 +346,8 @@ int main(int argc, char** argv) {
         std::string verr;
         VisionOpts vo;
         vo.file = o.vision; vo.backend = o.vision_device; vo.idle_s = o.vision_idle; vo.device = o.device; vo.max_pixels = o.vision_max_pixels;
-        if (!o.serve) std::fprintf(stderr, "[vision] pictures are served by --serve only: --vision is ignored here\n");
-        else if (!vision.init(vo, verr)) std::fprintf(stderr, "[vision] pictures are off: %s\n", verr.c_str());
+        if (!o.serve) std::fprintf(stderr, "[vision] pictures are served by --serve only; outside it --vision only sets the M-RoPE table (the golden and speed runs use it to show that text does not move)\n");
+        if (!vision.init(vo, verr)) std::fprintf(stderr, "[vision] pictures are off: %s\n", verr.c_str());
         else {
             vision_on = true;
             const int toks = o.vision_max_pixels > 0 ? static_cast<int>(std::min<long long>(1024, std::max<long long>(1, o.vision_max_pixels / 1024))) : 1024;

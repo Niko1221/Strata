@@ -63,13 +63,13 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     auto solo = [&](const std::string& gline) -> int {
         GenReq q;
         std::string perr;
+        in.stop.store(false);
         if (!parse_gen(gline, q, perr)) { proto("ERR %s", perr.c_str()); return 0; }
         const double t_pic0 = now_s();
         MmPrompt mp;
         const int pr = pictures_prepare(E, cfg, q, mp);   // pictures: encoded here, the run expanded, the M-RoPE table built (a single request only: the table is the engine's one)
         if (pr < 0) return 0;
         const bool mm_req = pr > 0;
-        if (q.has_image) { proto("ERR image: this engine has no picture reader yet (--vision is not built)"); return 0; }
         const int T0 = static_cast<int>(q.ids.size());
         if (T0 == 0) { proto("ERR empty prompt"); return 0; }
         if (T0 >= max_ctx) { proto("ERR prompt exceeds context (%d of %d)", T0, max_ctx); return 0; }

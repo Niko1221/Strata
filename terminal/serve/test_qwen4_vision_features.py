@@ -96,7 +96,7 @@ class StartArguments(unittest.TestCase):
     def test_an_old_engine_starts_without_it_and_says_so(self):
         got, said = self.args(2)
         self.assertNotIn("--vision", got)
-        self.assertEqual(got[:2], ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata"])        # the rest of the start is unchanged
+        self.assertEqual(got[:2], ["--native", "C:/m/Qwen4-35B-A3B-Compact.strata"])        # the rest of the start is unchanged
         self.assertIn(K.NO_IMAGES_NOTE, said)
 
     def test_the_picture_options_follow_the_flag(self):

@@ -53,6 +53,8 @@ class Eng:
                 if first is None:
                     first = time.time() - t0
                 toks.append(int(w[1]))
+            elif w[0] == "STAT":
+                info["stat"] = dict(p.split("=", 1) for p in w[1:] if "=" in p)
             elif w[0] == "IMG":
                 info["img"].append(int(w[2]))
             elif w[0] == "DONE":
@@ -62,6 +64,15 @@ class Eng:
             elif w[0] == "ERR":
                 info["err"] = l
                 return toks, info
+
+
+def vram():
+    """MiB of the card in use (nvidia-smi; None where there is none)"""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=20).stdout.split()
+        return int(out[0])
+    except Exception:
+        return None
 
 
 def main():
@@ -75,6 +86,7 @@ def main():
     ap.add_argument("--ask", default="Describe the picture in one sentence.")
     ap.add_argument("--n", type=int, default=48)
     ap.add_argument("--sve", action="append", default=[], help="strata-vision records of the same pictures (the reference reader's rows through the same engine path)")
+    ap.add_argument("--expect-off", action="store_true", help="the picture reader must be OFF (a bad Vision file): INFO images=0, text works, a picture request is answered ERR image")
     ap.add_argument("--tokens-out")
     ap.add_argument("--log", default="vision_serve_stderr.log")
     a = ap.parse_args(argv[:i])
@@ -86,11 +98,23 @@ def main():
         return "<|im_start|>user\n" + pic * n_img + text + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
     eng = Eng(argv[i + 1:], a.log)
     info = eng.start()
+    v0 = vram()
+    print("VRAM after READY: %s MiB" % v0)
     ok = True
     def gate(name, good, detail=""):
         nonlocal ok
         ok = ok and good
         print("GATE-Q4-VISION %s: %s %s" % (name, "PASS" if good else "FAIL", detail))
+    if a.expect_off:
+        gate("INFO images=0", " images=0" in info, info[:160])
+        text_ids = enc(prompt("What is the capital of France? Answer in one word.", 0))
+        t1, i1 = eng.gen(text_ids, 16)
+        gate("text still works", len(t1) > 0 and "err" not in i1, repr(tk.decode(t1)))
+        e, ie = eng.gen(enc(prompt(a.ask, len(a.image))), 4, " ".join("image=" + p for p in a.image))
+        gate("picture request answers ERR image", "err" in ie and ie["err"].startswith("ERR image"), ie.get("err", ""))
+        eng.send("QUIT")
+        print("GATE-Q4-VISION %s" % ("ALL PASS" if ok else "FAILED"))
+        sys.exit(0 if ok else 1)
     gate("INFO images=1", " images=1" in info, info[:160])
     out = []
     text_ids = enc(prompt("What is the capital of France? Answer in one word.", 0))
@@ -100,6 +124,8 @@ def main():
     pic_ids = enc(prompt(a.ask, len(a.image)))
     keys = " ".join("image=" + p.replace("%", "%25").replace(" ", "%20") for p in a.image)
     p1, ip1 = eng.gen(pic_ids, a.n, keys)
+    v1 = vram()
+    print("VRAM after the first picture: %s MiB (added %s)" % (v1, (v1 - v0) if v0 is not None and v1 is not None else "?"))
     print("picture:", repr(tk.decode(p1)), ip1.get("done"), "img tokens", ip1["img"], "ttft %.2f s" % (ip1.get("ttft_s") or -1))
     out.append({"kind": "picture1", "ids": p1, "prompt_tokens": int(ip1["done"][1]) if "done" in ip1 else None})
     gate("picture answers", "err" not in ip1 and len(p1) > 0, ip1.get("err", ""))
