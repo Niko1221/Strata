@@ -19,4 +19,6 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
 void hc_read_fused_f(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, float* hn, float* rot, float* t, float* raw,
                      float* x, cudaStream_t s);
 
+// STRATA_Q4_HC_UPMIX=1: the up projection (packed int8 copy q / scales ep, [hc*D][K]) of a prompt batch on WMMA with hc_mix as the epilogue (x [N][D]); false when not covered (gfx11, hc 4, K 256)
+bool hc_upmix_prefill(const int8_t* q, const float* ep, int hc, int D, int K, const float* trot, const float* hn, int N, float* x, cudaStream_t s);
 }  // namespace strata::q4lite::gpu
