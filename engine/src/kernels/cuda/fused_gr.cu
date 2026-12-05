@@ -4393,20 +4393,27 @@ __global__ void __launch_bounds__(THREADS) gr_lo_q8_kernel(GrMultiW m, const flo
 }
 
 // m: this pass's tokens (m.a[0] = the pass's first token, m.T <= kHcLoPassT); ssg / lo_qg / lo_dg at the same first token
+// TP: the most tokens of a pass (kHcLoPassT).  The block sums p_acc share the shared memory of the inputs (lo_q, lo_d,
+// s_w), dead after the MMA loop and one more barrier: 38.9 -> 22.3 KB static at TP 32, more blocks a multiprocessor
+// (T64 read 103.1 -> 98.4 us, rent3090b).  Every token's chain is its own (its MMA column, its acc[tg]): the same bits.
+template <int TP>
 __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_lo_kernel(GrMultiW m, const float* __restrict__ ssg,
                                                                  const int8_t* __restrict__ lo_qg,
                                                                  const float* __restrict__ lo_dg) {
 #if STRATA_GR_Q8_TC_SM80
-    constexpr int TP = kHcLoPassT;
     constexpr int NB_UP = LR / 32;
     constexpr int STREAM_BYTES = UP8_COLS * NB_UP * Q8B;
     constexpr int STREAM_U4 = STREAM_BYTES / 16;
-    __shared__ alignas(16) int8_t lo_q[TP][LR];
-    __shared__ float lo_d[TP][NB_UP];
+    struct In { int8_t lo_q[TP][LR]; float lo_d[TP][NB_UP]; uint4 s_w[HC][STREAM_U4]; };
+    union Sh { In in; float p_acc[4][HC][TP][UP8_COLS]; };
+    static_assert((TP * LR + TP * NB_UP * 4) % 16 == 0, "s_w 16-byte aligned");
+    __shared__ alignas(16) Sh sh;
     __shared__ float rsS[TP][HC];
     __shared__ float g_out[TP][HC][UP8_COLS];
-    __shared__ float p_acc[4][HC][TP][UP8_COLS];
-    __shared__ alignas(16) uint4 s_w[HC][STREAM_U4];
+    auto& lo_q = sh.in.lo_q;
+    auto& lo_d = sh.in.lo_d;
+    auto& s_w = sh.in.s_w;
+    auto& p_acc = sh.p_acc;
 
     const int T = m.T;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -4481,6 +4488,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_lo_kernel(GrMultiW m, con
             }
         }
     }
+    __syncthreads();   // p_acc overlays lo_q / lo_d / s_w: every warp is past the MMA loop
 #pragma unroll
     for (int tg = 0; tg < TP / 8; ++tg) {
         const int k0 = tg * 8 + 2 * tig, k1 = k0 + 1;
@@ -5226,6 +5234,7 @@ static void launch_q8_w64(const GrMultiW& m, float* part, float* ssg, cudaStream
     }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
     gr_lo_q8_kernel<<<(unsigned) T, THREADS, 0, st>>>(m, part, ssg, lo_q, lo_d);
+    // (passes of 64 measured no faster than two of 32 once p_acc overlays the inputs: T64 read 98.2 vs 98.4 us)
     for (int t0 = 0; t0 < T; t0 += kHcLoPassT) {
         const int tn = T - t0 < kHcLoPassT ? T - t0 : kHcLoPassT;
         GrMultiW mp;
@@ -5233,8 +5242,8 @@ static void launch_q8_w64(const GrMultiW& m, float* part, float* ssg, cudaStream
         mp.a[0].q8_cnt = m.a[0].q8_cnt;   // the q8_1 tail's group counters (only token 0 carries them)
         mp.xn = m.xn;
         mp.T = tn;
-        gr_up_q8_tc_lo_kernel<<<UP8_BLOCKS, THREADS, 0, st>>>(mp, ssg + (size_t) t0 * Q8_NKC, lo_q + (size_t) t0 * LR,
-                                                               lo_d + (size_t) t0 * NB_UP);
+        gr_up_q8_tc_lo_kernel<kHcLoPassT><<<UP8_BLOCKS, THREADS, 0, st>>>(mp, ssg + (size_t) t0 * Q8_NKC, lo_q + (size_t) t0 * LR,
+                                                                           lo_d + (size_t) t0 * NB_UP);
     }
 }
 #endif
