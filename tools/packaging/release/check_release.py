@@ -239,9 +239,10 @@ def check(up: Path, plan: dict, pub=None, heads=False, src=None, win_folder=None
         bad.append("SHA256SUMS.txt lists %d, the folder has %d: %s" % (len(listed), len(files) - 1, sorted(listed ^ (files - {"SHA256SUMS.txt"}))[:5]))
     log("SHA256SUMS.txt: %d lines checked; folder %d files" % (len(lines), len(files)))
     want = set(plain) | uploaded
-    if files != want:
-        bad.append("folder has %d files, expected %d: missing %s, unexpected %s" % (len(files), len(want), sorted(want - files)[:6], sorted(files - want)[:6]))
-    log("expected files: %d (plain %d + packages %d)" % (len(want), len(plain), len(uploaded)))
+    retained = set(plan.get("retained_assets") or [])       # old assets of an attach that stay on the release (never deleted, no feed points at them)
+    if not want <= files or files - want - retained:
+        bad.append("folder has %d files, expected %d: missing %s, unexpected %s" % (len(files), len(want), sorted(want - files)[:6], sorted(files - want - retained)[:6]))
+    log("expected files: %d (plain %d + packages %d)%s" % (len(want), len(plain), len(uploaded), (" + %d retained" % len(files & retained)) if files & retained else ""))
     for pkg in rp.required_packages(plan):
         if pkg not in uploaded:
             bad.append("%s: a package the plan requires is missing from the feeds" % pkg)
