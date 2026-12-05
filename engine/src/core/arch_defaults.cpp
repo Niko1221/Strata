@@ -104,6 +104,15 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         t.push_back({"STRATA_SMALL_UNR", "3"});
         t.push_back({"STRATA_GR_Q8_PFS", "1"});
     }
+    if (halo_q4_fast() && !defaults026) {
+        // STRATA_HALO_Q4=1 fast mode: Wave32 DPP + INT8 WMMA read raw Q8_0 / Q6_K directly (saving +1.67 GiB duplicate VRAM)
+        // and cover Q4_K / Q5_K at T=1..3 via STRATA_RDNA_KQ_ALL=1.
+        for (auto it = t.begin(); it != t.end(); ) {
+            if (it->first == "STRATA_Q8_PACKED" || it->first == "STRATA_Q6_PACKED") it = t.erase(it);
+            else ++it;
+        }
+        t.push_back({"STRATA_RDNA_KQ_ALL", "1"});
+    }
     return t;
 }
 
