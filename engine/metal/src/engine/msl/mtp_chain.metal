@@ -1,8 +1,8 @@
 // metal/src/engine/msl/mtp_chain.metal - the two steps that keep a whole MTP draft round on the GPU (one command
 // buffer for every draft step; compiled after mac-kern's quant.metal and units.metal):
 //
-//   mtp_pick     draft j: the pick's token id (through the draft vocabulary) and its probability, the softmax of
-//                the draft head's logits at the pick (the host computed it after every step before)
+//   mtp_pick     draft j: reduce argmax_part values to the pick, then compute its probability (the host used a
+//                separate argmax_final dispatch and probability pass before)
 //   mtp_embed_F  the next step's input: the picked token's embedding row dequantized from the model's token_embd
 //                (format F) - the host dequantized it before
 //
@@ -17,15 +17,39 @@ struct PickArgs {
     uint nv;        // the draft head's rows (the draft vocabulary, or the whole vocabulary)
     uint j;         // the draft step
     uint use_map;   // 1: map the head's row through the draft vocabulary
+    uint parts;     // argmax_part partials (120)
 };
 
 // one threadgroup of 1024
-kernel void mtp_pick(device const float* lg [[buffer(0)]], device const int* pick [[buffer(1)]],
-                     device const int* vmap [[buffer(2)]], device int* dout [[buffer(3)]], device float* dprob [[buffer(4)]],
-                     constant PickArgs& a [[buffer(5)]], ushort tid [[thread_index_in_threadgroup]],
-                     ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+kernel void mtp_pick(device const float* lg [[buffer(0)]], device const float* pv [[buffer(1)]],
+                     device const int* pi [[buffer(2)]], device const int* vmap [[buffer(3)]], device int* dout [[buffer(4)]],
+                     device float* dprob [[buffer(5)]], constant PickArgs& a [[buffer(6)]],
+                     ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
+                     ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float part[32];
-    const int di = pick[0];
+    threadgroup int part_id[32];
+    const uint k = uint(sg) * 4 + uint(lane);
+    float best = -INFINITY;
+    int best_id = 0x7fffffff;
+    if (lane < 4 && k < a.parts) { best = pv[k]; best_id = pi[k]; }
+    for (ushort off = 2; off > 0; off >>= 1) {
+        const float ov = simd_shuffle_xor(best, off);
+        const int oi = simd_shuffle_xor(best_id, off);
+        if (ov > best || (ov == best && oi < best_id)) { best = ov; best_id = oi; }
+    }
+    if (lane == 0) { part[sg] = best; part_id[sg] = best_id; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) {
+        best = -INFINITY;
+        best_id = 0x7fffffff;
+        for (int i = 0; i < 32; ++i) {
+            const float v = part[i];
+            const int id = part_id[i];
+            if (v > best || (v == best && id < best_id)) { best = v; best_id = id; }
+        }
+    }
+    const int di = simd_shuffle(best_id, 0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     const float mx = lg[di];
     float s = 0.0f;
     for (uint i = tid; i < a.nv; i += 1024) s += exp(lg[i] - mx);

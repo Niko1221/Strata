@@ -182,6 +182,60 @@ kernel void moe_route(device const float* logits [[buffer(0)]], device int* ids 
 // ---- gate + up + SwiGLU -------------------------------------------------------------------------------------------
 // One pass over a group's rows for all its NE entries (1..8: an expert appears once per token); NE is uniform per
 // threadgroup, so the kernel switches once into a body specialised for it.
+static inline float moe_iq4xs_scale(device const uchar* row, int u) {
+    device const uchar* b = row + (u >> 3) * 136;
+    const int ui = u & 7;
+    const uint sh = *(device const ushort*)(b + 2);
+    const int ls = int((b[4 + (ui >> 1)] >> (4 * (ui & 1))) & 15) | int(((sh >> (2 * ui)) & 3) << 4);
+    return rdh(b) * float(ls - 32);
+}
+
+// Fused IQ4_XS pair dot for the one-entry, one-row tile: weights are looked up and consumed immediately, so gate/up
+// do not keep two 32-float decoded vectors live. The four accumulator chains and their FMA order match unit_combine.
+static inline void moe_iq4xs_pair_dot(device const uchar* g, device const uchar* urow, int u,
+                                     device const float* xrow, threadgroup const uint* tab,
+                                     thread float& gout, thread float& uout) {
+    const int ui = u & 7;
+    device const uchar* gb = g + (u >> 3) * 136;
+    device const uchar* ub = urow + (u >> 3) * 136;
+    device const ushort* gp = (device const ushort*)(gb + 8 + 16 * ui);
+    device const ushort* up = (device const ushort*)(ub + 8 + 16 * ui);
+    const float gs = moe_iq4xs_scale(g, u), us = moe_iq4xs_scale(urow, u);
+    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+    float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+    for (int j = 0; j < 8; ++j) {
+        const ushort gv = gp[j], uv = up[j];
+        const half2 ga = as_type<half2>(tab[gv & 255]), gc = as_type<half2>(tab[gv >> 8]);
+        const half2 ua = as_type<half2>(tab[uv & 255]), uc = as_type<half2>(tab[uv >> 8]);
+        const float2 xl = *((device const float2*)(xrow + 32 * u + 2 * j));
+        const float2 xh = *((device const float2*)(xrow + 32 * u + 16 + 2 * j));
+        g0 = fma(float(ga.x), xl.x, g0); g1 = fma(float(gc.x), xl.y, g1);
+        g2 = fma(float(ga.y), xh.x, g2); g3 = fma(float(gc.y), xh.y, g3);
+        u0 = fma(float(ua.x), xl.x, u0); u1 = fma(float(uc.x), xl.y, u1);
+        u2 = fma(float(ua.y), xh.x, u2); u3 = fma(float(uc.y), xh.y, u3);
+    }
+    gout = gs * (g0 + g1) + gs * (g2 + g3);
+    uout = us * (u0 + u1) + us * (u2 + u3);
+}
+
+static inline float moe_iq4xs_dot(device const uchar* row, int u, device const float* xrow,
+                                  threadgroup const uint* tab) {
+    device const uchar* b = row + (u >> 3) * 136;
+    const int ui = u & 7;
+    device const ushort* p = (device const ushort*)(b + 8 + 16 * ui);
+    const float scale = moe_iq4xs_scale(row, u);
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int j = 0; j < 8; ++j) {
+        const ushort v = p[j];
+        const half2 a = as_type<half2>(tab[v & 255]), c = as_type<half2>(tab[v >> 8]);
+        const float2 xl = *((device const float2*)(xrow + 32 * u + 2 * j));
+        const float2 xh = *((device const float2*)(xrow + 32 * u + 16 + 2 * j));
+        s0 = fma(float(a.x), xl.x, s0); s1 = fma(float(c.x), xl.y, s1);
+        s2 = fma(float(a.y), xh.x, s2); s3 = fma(float(c.y), xh.y, s3);
+    }
+    return scale * (s0 + s1) + scale * (s2 + s3);
+}
+
 template <int F, int LPR, int NR, int NE>
 static inline void gu_body(device const uchar* g0, device const uchar* u0, device const float* x,
                            device const float* xs16, device float* h, device const int* etok, int c, int row0, int li,
@@ -191,20 +245,47 @@ static inline void gu_body(device const uchar* g0, device const uchar* u0, devic
     for (int r = 0; r < NR; ++r)
         for (int t = 0; t < NE; ++t) ag[r][t] = au[r][t] = 0.0f;
     const int U = int(a.n_embd) / UNIT;
-    for (int u = li; u < U; u += LPR) {
-        float qg[NR][UNIT], qu[NR][UNIT];
-        float4 cg[NR], cu[NR];
-        for (int r = 0; r < NR; ++r) {
-            Dec<F>::run(g0 + r * a.gu_row, u, qg[r], cg[r], tab);
-            Dec<F>::run(u0 + r * a.gu_row, u, qu[r], cu[r], tab);
+    if (F == T_IQ4_XS && NE == 1 && NR == 1) {
+        for (int u = li; u < U; u += LPR) {
+            const int tok = etok[0];
+            float gv, uv;
+            moe_iq4xs_pair_dot(g0, u0, u, x + tok * int(a.n_embd), tab, gv, uv);
+            ag[0][0] += gv;
+            au[0][0] += uv;
         }
-        for (int t = 0; t < NE; ++t) {
-            const int tok = etok[t];
+    } else if (F == T_IQ4_XS && NE == 1) {
+        // The common case is one token entry for this expert. Decode gate, consume it, then reuse the same q/sc
+        // registers for up while keeping that entry's activation slice live. This removes one 32-float weight row
+        // from the paired schedule without adding activation loads or changing either dot's unit order.
+        float q[NR][UNIT];
+        float4 sc[NR];
+        for (int u = li; u < U; u += LPR) {
+            const int tok = etok[0];
             float xs[UNIT], xsum[2];
             X<F>::load(x + tok * int(a.n_embd), xs16 + tok * int(a.n_embd / 16), u, xs, xsum);
             for (int r = 0; r < NR; ++r) {
-                ag[r][t] += unit_combine<UNIT>(qg[r], cg[r], xs, xsum);
-                au[r][t] += unit_combine<UNIT>(qu[r], cu[r], xs, xsum);
+                Dec<F>::run(g0 + r * a.gu_row, u, q[r], sc[r], tab);
+                ag[r][0] += unit_combine<UNIT>(q[r], sc[r], xs, xsum);
+                Dec<F>::run(u0 + r * a.gu_row, u, q[r], sc[r], tab);
+                au[r][0] += unit_combine<UNIT>(q[r], sc[r], xs, xsum);
+            }
+        }
+    } else {
+        for (int u = li; u < U; u += LPR) {
+            float qg[NR][UNIT], qu[NR][UNIT];
+            float4 cg[NR], cu[NR];
+            for (int r = 0; r < NR; ++r) {
+                Dec<F>::run(g0 + r * a.gu_row, u, qg[r], cg[r], tab);
+                Dec<F>::run(u0 + r * a.gu_row, u, qu[r], cu[r], tab);
+            }
+            for (int t = 0; t < NE; ++t) {
+                const int tok = etok[t];
+                float xs[UNIT], xsum[2];
+                X<F>::load(x + tok * int(a.n_embd), xs16 + tok * int(a.n_embd / 16), u, xs, xsum);
+                for (int r = 0; r < NR; ++r) {
+                    ag[r][t] += unit_combine<UNIT>(qg[r], cg[r], xs, xsum);
+                    au[r][t] += unit_combine<UNIT>(qu[r], cu[r], xs, xsum);
+                }
             }
         }
     }
@@ -269,14 +350,19 @@ static inline void dn_body(device const uchar* d0, device const float* h, device
     for (int r = 0; r < NR; ++r)
         for (int t = 0; t < NE; ++t) ac[r][t] = 0.0f;
     const int U = int(a.n_ff) / UNIT;
-    for (int u = li; u < U; u += LPR) {
-        float q[NR][UNIT];
-        float4 sc[NR];
-        for (int r = 0; r < NR; ++r) Dec<F>::run(d0 + r * a.d_row, u, q[r], sc[r], tab);
-        for (int t = 0; t < NE; ++t) {
-            float xs[UNIT], xsum[2];
-            X<F>::load(h + (c + t) * int(a.n_ff), hs16 + (c + t) * int(a.n_ff / 16), u, xs, xsum);
-            for (int r = 0; r < NR; ++r) ac[r][t] += unit_combine<UNIT>(q[r], sc[r], xs, xsum);
+    if (F == T_IQ4_XS && NE == 1 && NR == 1) {
+        device const float* xrow = h + c * int(a.n_ff);
+        for (int u = li; u < U; u += LPR) ac[0][0] += moe_iq4xs_dot(d0, u, xrow, tab);
+    } else {
+        for (int u = li; u < U; u += LPR) {
+            float q[NR][UNIT];
+            float4 sc[NR];
+            for (int r = 0; r < NR; ++r) Dec<F>::run(d0 + r * a.d_row, u, q[r], sc[r], tab);
+            for (int t = 0; t < NE; ++t) {
+                float xs[UNIT], xsum[2];
+                X<F>::load(h + (c + t) * int(a.n_ff), hs16 + (c + t) * int(a.n_ff / 16), u, xs, xsum);
+                for (int r = 0; r < NR; ++r) ac[r][t] += unit_combine<UNIT>(q[r], sc[r], xs, xsum);
+            }
         }
     }
     for (int r = 0; r < NR; ++r)
