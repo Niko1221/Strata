@@ -78,7 +78,7 @@ int main() {
                  "STRATA_ADAPT_FETCH", "STRATA_VERIFY_DEVICE_HITS", "STRATA_L2_PF", "STRATA_HC_UPMIX",
                  "STRATA_Q80_ROWS1", "STRATA_EXP_MODE", "STRATA_SIDE_MIXER", "STRATA_DEQUANT_SIDE",
                  "STRATA_QFUSE", "STRATA_LFUSE", "STRATA_PLE_COMPACT", "STRATA_PLE_COPY_STREAM",
-                 "STRATA_PF_FUSED_KQ", "STRATA_HC_Q8", "STRATA_PREFILL_CPU_SHARE_NT", "STRATA_PREFILL_NVFP4"}) {
+                 "STRATA_PF_FUSED_KQ", "STRATA_HC_Q8", "STRATA_PREFILL_CPU_SHARE_NT", "STRATA_PREFILL_NVFP4", "STRATA_DF_PLE"}) {
             unset(k);
         }
     };
@@ -159,6 +159,20 @@ int main() {
         unset_sm120();
         const auto set = apply_nv_defaults(12, 0);
         CHECK(set.size() == 12 && val("STRATA_ADAPT_FETCH") == nullptr && !adapt_fetch_is_default());
+    }
+    {   // sm_120 CUDA 13.0+ enables STRATA_DF_PLE=1 unless user set it
+        unset_sm120();
+        const auto s128 = apply_nv_defaults(12, 0, 32 * GiB, 12080);
+        CHECK(!in(s128, "STRATA_DF_PLE") && s128.size() == 13 && val("STRATA_DF_PLE") == nullptr);
+        unset_sm120();
+        const auto s130 = apply_nv_defaults(12, 0, 32 * GiB, 13000);
+        CHECK(in(s130, "STRATA_DF_PLE") && s130.size() == 14 && val("STRATA_DF_PLE") != nullptr &&
+              std::string(val("STRATA_DF_PLE")) == "1");
+        unset_sm120();
+        put("STRATA_DF_PLE", "0");
+        const auto s_user = apply_nv_defaults(12, 0, 32 * GiB, 13000);
+        CHECK(!in(s_user, "STRATA_DF_PLE") && s_user.size() == 13 && val("STRATA_DF_PLE") != nullptr &&
+              std::string(val("STRATA_DF_PLE")) == "0");
     }
     unset_sm120();
     if (fails == 0) std::printf("adapt_fetch_default_test: ok\n");

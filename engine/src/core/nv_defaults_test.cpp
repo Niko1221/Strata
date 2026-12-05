@@ -325,6 +325,22 @@ int main() {
     put("STRATA_DEFAULTS", "026");
     CHECK(nv_default_env(12, 1).empty());
     unset("STRATA_DEFAULTS");
+    // sm_120: STRATA_DF_PLE=1 is gated cleanly on CUDA 13.0+ (cudart_version >= 13000)
+    {
+        unset("STRATA_DF_PLE");
+        const auto t0 = nv_default_env(12, 0, false, 32ull << 30, 0);
+        CHECK(t0.size() == 13 && !find(t0, "STRATA_DF_PLE"));
+        const auto t128 = nv_default_env(12, 0, false, 32ull << 30, 12080);
+        CHECK(t128.size() == 13 && !find(t128, "STRATA_DF_PLE"));
+        const auto t130 = nv_default_env(12, 0, false, 32ull << 30, 13000);
+        CHECK(t130.size() == 14 && find(t130, "STRATA_DF_PLE") && *find(t130, "STRATA_DF_PLE") == "1");
+        const auto t121 = nv_default_env(12, 1, false, 128ull << 30, 13000);
+        CHECK(!find(t121, "STRATA_DF_PLE"));
+        put("STRATA_SM120_PERF", "0");
+        CHECK(nv_default_env(12, 0, false, 32ull << 30, 13000).empty());
+        unset("STRATA_SM120_PERF");
+        CHECK(nv_default_env(12, 0, true, 32ull << 30, 13000).empty());
+    }
     if (fails == 0) std::printf("nv_defaults_test: ok\n");
     return fails == 0 ? 0 : 1;
 }
