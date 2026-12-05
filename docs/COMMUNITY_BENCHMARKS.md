@@ -20,6 +20,11 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-05: RTX 5080 16 GB (sm_120), Core Ultra 7 265K, 35.2 GiB RAM, WSL2](bench-results/2026-12-05-community-rtx-5080-qwen4-35b-a3b-compact/README.md):
+  Strata 0.2.27, Qwen4-35B-A3B Compact (11.49 GB) + MTP sidecar, 131,072-token context, `--kv int8`, two PLE tables
+  on the same machine: Q8_0 (default) chat decode 183.5 tok/s, 4K 2,160.4, 16K 2,280.5, 32K 2,140.1, agent 192.5 tok/s;
+  Q4 (IQ4_NL) 187.4 / 2,249.7 / 2,271.0 / 2,234.8 / 209.7 tok/s (+2% chat, +4% prompt, +9% agent). 71.3% cache hits,
+  all 10,240 experts resident in 14.35 GiB VRAM.
 - [2026-12-04: 2x Tesla PG500-216 + 1x Tesla V100-PCIE-32GB (sm_70), dual Xeon E5-2696 v3, 128 GiB RAM](bench-results/2026-12-04-community-3x-tesla-32gb-qwen4-35b-a3b/README.md):
   engine built from the qwen4 bring-up (PR #7774, 0.1.73, q4_lite/sm_70), Qwen4-35B-A3B Unsloth
   UD-Q8_K_XL with the PLE shard and the converted MTP sidecar, 262,144-token context; standard
