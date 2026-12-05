@@ -58,7 +58,12 @@ if(_strata_geo_header)
   configure_file("${_strata_geo_out}/strata/core/geometry_selected.hpp.tmp" "${_strata_geo_out}/strata/core/geometry_selected.hpp" COPYONLY)
   include_directories(BEFORE "${_strata_geo_out}")
   # --kv fp8 (include/strata/kernels/kv_fp8.hpp) is compiled into the non-default geometries only: the Flash-Next kernels stay the text they were
-  add_compile_definitions(STRATA_KV_FP8=1)
+  # STRATA_NO_KV_FP8=ON builds the q4_lite shape without the fp8 K/V code: issue #8089 measures ~25% decode
+  # and ~690 MiB VRAM for it on gfx1100 even with --kv int8 (the fp8 pool path is compiled but not run).
+  option(STRATA_NO_KV_FP8 "compile the non-default geometries without the fp8 K/V path (#8089)" OFF)
+  if(NOT STRATA_NO_KV_FP8)
+    add_compile_definitions(STRATA_KV_FP8=1)
+  endif()
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_strata_geo_header}")
   message(STATUS "strata: compiled geometry ${_strata_geo_label} (${_strata_geo_header})")
 else()
