@@ -364,7 +364,7 @@ def load_shared_settings(path, warn=print, *, hy4: bool = False) -> dict:
     return out
 
 
-def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False) -> dict:
+def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: bool = False) -> dict:
     """The Chat settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
     if d is None:
         return {}
@@ -376,14 +376,18 @@ def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False) -> dict:
             continue
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
         if key == "reasoning_effort":
-            if hy4 and value == "xhigh":
+            if value is False or (isinstance(value, str) and value.strip().lower() in ("off", "false", "disabled")):
+                value = "none"                                  # Off in the words a config or a client writes (the run-config check of the app accepts off): the one word the server keeps is none
+            elif hy4 and value == "xhigh":
                 value = "max"
             elif hy4 and value == "no_think":
                 value = "none"
-            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 else ()) + (("xhigh",) if qwen4 else ()):    # Hy4's template also has max, Qwen4-35B-A3B's thinking effort has xhigh
-                raise ValueError("reasoning_effort: none, low, medium, high or max" if hy4
-                                 else "reasoning_effort: none, low, medium, high or xhigh" if qwen4
-                                 else "reasoning_effort: none, low, medium or high")
+            elif qwen4 and value == "max":
+                value = "xhigh"                                 # (the app's check accepts max for Qwen4; the request side maps it the same way, qwen4_dialect.EFFORT)
+            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 or ling32 else ()) + (("xhigh",) if qwen4 else ()):    # Hy4's template also has max (so does Ling's config check), Qwen4-35B-A3B's thinking effort has xhigh
+                raise ValueError("reasoning_effort: none, off, low, medium, high or max" if hy4 or ling32
+                                 else "reasoning_effort: none, off, low, medium, high or xhigh" if qwen4
+                                 else "reasoning_effort: none, off, low, medium or high")
         elif key == "temperature":
             if not number or not 0 <= value <= 2:
                 raise ValueError("temperature: 0..2")
