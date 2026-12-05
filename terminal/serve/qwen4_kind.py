@@ -2,7 +2,8 @@
 (server.py's own path).  What is the family's own, and lives here:
 
 * the sidecar keys of the run config become engine flags at the start, NOT kept in "args" (Control reads `--mtp <folder>` as Flash-Next's draft layer, and the Loop file is optional):
-  `qwen4_mtp` (+ `qwen4_mtp_mode` auto | on) and `qwen4_loop` (the Loop file's path, present only when Loop is on) -> qwen4_family.engine_args / mtp_engine_args;
+  `qwen4_mtp` (+ `qwen4_mtp_mode` auto | on) and `qwen4_loop` (the Loop file's path, present only when Loop is on) -> qwen4_family.engine_args / mtp_engine_args; an unlisted model name on this engine
+  keeps the sidecar the config names and judges it as the GGUF build's runtime folder (#8092);
 * pictures: `--vision FILE` stays in the arguments only when the engine says it reads them (`--info FILE --kv`: images=1); an engine that does not starts without, with one log line;
 * the thinking effort (off | low | high | xhigh, the run config's `effort`, `strata launch --effort`) becomes the config's `reasoning_effort` for requests that name none.  A request's
   own level wins; what each level is in the template's words is qwen4_family.EFFORT_TEMPLATE_VALUE (Q4-INTAKE's answer).
@@ -140,6 +141,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     be = str(cfg.get("backend") or "cuda").lower()
     metal = qwen4_family.uses_metal_converter(build, be)                   # a .strata tier on a Mac: the converted GGUF on `strata` (--mtp <rt> with the --spec 2 already in the arguments)
     on_strata = not qwen4_family.uses_standalone_host(build or qwen4_family.build_of_file(qwen4_family.model_arg(args)), be)        # the program `strata` (the GGUF builds of any quant name, and every build on a Mac): `--vision` is a bare switch there and the reader is the config's "vision" section
+    custom_gguf = build is None and on_strata and be != "metal" and not is_strata_q4_exe(exe)        # an unlisted model name (a community or split GGUF) on the GGUF builds' engine `strata`: that engine takes the draft layer, so a sidecar the config names is kept and judged as the GGUF build's runtime folder (#8092).  A custom name on the standalone host or on a Mac keeps its previous behaviour
     if on_strata and "--vision" in args:
         args = bare_vision(args)                                          # an older Load wrote `--vision <Vision.strata>` (issue 7905): the engine would stop at "unknown argument"
     if on_strata and has_vision_block(cfg) and mmproj_gone(cfg):        # the picture file is gone (deleted, moved): the model starts without the picture reader
@@ -161,14 +163,14 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         if any(f in args for f in ("--mtp", "--spec-min-p", "--batch-mtp")):
             args = _without(args, ("--mtp", "--spec", "--spec-min-p", "--batch-mtp")) + qwen4_family.GGUF_PLAIN_SPEC
     if mtp and str(cfg.get(qwen4_family.MTP_MODE_KEY) or "auto").lower() != "off":
-        gone = qwen4_family.mtp_files_missing(mtp, gguf=qwen4_family.is_gguf_build(build), metal=metal or be == "metal")       # the Metal engine reads mtp-q2_0.gguf beside the runtime folder, whatever the build is
+        gone = qwen4_family.mtp_files_missing(mtp, gguf=qwen4_family.is_gguf_build(build) or custom_gguf, metal=metal or be == "metal")       # the Metal engine reads mtp-q2_0.gguf beside the runtime folder, whatever the build is
         if gone:                                                        # a derived file setup marked done is not there any more (deleted, cleaned, moved): the optional layer is left out, the model starts
             if announce:
                 print(f"[strata] Qwen4-35B-A3B: {MAC_NO_DRAFT_NOTE if be == 'metal' else MISSING_MTP_NOTE}", flush=True)
             mtp = None
             if any(f in args for f in ("--mtp", "--spec-min-p", "--batch-mtp")):
                 args = _without(args, ("--mtp", "--spec", "--spec-min-p", "--batch-mtp")) + qwen4_family.GGUF_PLAIN_SPEC
-    if mtp and not qwen4_family.mtp_ready(build, be):                    # a .strata build on the standalone host: the engine takes no --mtp yet (it would exit 2): the key is ignored
+    if mtp and not (qwen4_family.mtp_ready(build, be) or custom_gguf):                    # a .strata build on the standalone host: the engine takes no --mtp yet (it would exit 2): the key is ignored
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.STRATA_COMING_NOTE}", flush=True)
         mtp = None
@@ -184,7 +186,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             if announce:
                 print(f"[strata] {NO_MTP_NOTE}", flush=True)
         else:
-            gguf = qwen4_family.is_gguf_build(qwen4_family.build_of_model_name(cfg.get("model_name")))
+            gguf = qwen4_family.is_gguf_build(qwen4_family.build_of_model_name(cfg.get("model_name"))) or custom_gguf
             if gguf:                                                    # the plain start has --spec 2 (a native pack needs >= 2); with the drafter it is --spec K --spec-min-p 0.5
                 args = _without(args, ("--spec", "--spec-min-p"))
             spec_k = cfg.get(qwen4_family.MTP_SPEC_CONFIG_KEY)                      # the K the launcher / setup chose for this card (default 3)
