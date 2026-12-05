@@ -13909,6 +13909,96 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HALO_Q4_PA_FAST",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 2407,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 2771,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "off",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "gpu-strixhalo-q4",
+   "note": "Sub-switch of STRATA_HALO_Q4=1 (fast form): set to 0 to keep hi+lo split WMMA prompt attention on Strix Halo.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HALO_Q4_SCORES_MIN",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_select.cu",
+     "line": 1328,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "off",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "gpu-strixhalo-q4",
+   "note": "Sub-switch of STRATA_HALO_Q4=1: minimum active QSA block count for the exact 4-lanes/query scorer on Strix Halo (default 1024).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HALO_Q4_SELECT_WMMA",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_select.cu",
+     "line": 2361,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": "off",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "gpu-strixhalo-q4",
+   "note": "Sub-switch of STRATA_HALO_Q4=1 (fast form): opt-in (=1) to use the WMMA QSA block scorer on Strix Halo.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HALO_SF4_TRUNK",
    "backends": [
     "hip"
