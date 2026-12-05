@@ -130,10 +130,13 @@ inline int64_t low_vram_pin_slots(int64_t resident_slots, int64_t total_experts,
 }
 
 /// Whether STRATA_L3_PF (next-layer CPU L3 expert prefetch) should run.
-/// Explicit env value always wins; when unset, auto-enables on <= 13 GiB GPUs with > 50% host experts and >= 8 workers.
+/// Explicit prefetch setting wins. Otherwise auto-enables on <= 13 GiB GPUs with > 50% host experts and >= 8 workers.
 inline bool l3_pf_auto_default(const char* env, uint64_t total_vram_bytes, int64_t resident_slots,
-                               int64_t total_experts, int pool_workers) noexcept {
+                               int64_t total_experts, int pool_workers, const char* pool_static_env = nullptr) noexcept {
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
+    // Static slices are required for L3 prefetch. Let an explicit opt-out of those slices disable
+    // only the automatic prefetch arm; an explicit STRATA_L3_PF=1 above still wins.
+    if (pool_static_env != nullptr && pool_static_env[0] == '0' && pool_static_env[1] == '\0') return false;
     if (total_vram_bytes == 0 || total_vram_bytes > kLowVram13GiB) return false;
     if (total_experts <= 0 || resident_slots * 2 >= total_experts) return false;
     return pool_workers >= 8;
