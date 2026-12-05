@@ -42,7 +42,7 @@ strata launch --family qwen4exp_q4_lite --model Q4_K_M --plan
 strata launch --family qwen4exp_q4_lite --model Q4_K_M --data-dir H:\Strata --yes --no-tui
 ```
 
-The published GGUFs carry `block_count = 41`: 40 trunk layers plus one in-file MTP block. The reader subtracts the draft block and the kernels run the trunk. A locally split `trunk40.gguf` must still declare `nextn_predict_layers = 1`; the split tool currently drops that key, so the engine refuses such a file with `nextn_predict_layers = 0, the kernels are compiled for 1`. Use the unmodified GGUF until the tool is fixed.
+The published GGUFs carry `block_count = 41`: 40 trunk layers plus one in-file MTP block. The reader subtracts the draft block and the kernels run the trunk. The Terminal installs the unmodified GGUF through this path; it does not call the local split tool. A hand-made `trunk40.gguf` is refused by the engine: the tool drops `nextn_predict_layers`, and putting it back with `block_count = 40` only changes the refusal to a block-count mismatch (`39` vs `40`). Use the unmodified GGUF; supporting split trunks would need an engine change and a rebuild.
 
 ## Not verified, and not claimed
 

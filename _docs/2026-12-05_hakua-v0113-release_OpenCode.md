@@ -105,13 +105,30 @@ updated to it in a follow-up commit.
 
 ## Residual risks
 
-- No chat turn on real weights. The nextn guard still refuses locally split `trunk40.gguf` files
-  because `terminal/tools/qwen4_split_gguf.py` drops `nextn_predict_layers`; the guard analysis
-  subagent failed with HTTP 429, so no code fix was attempted.
+- No chat turn on real weights. The nextn guard still refuses locally split `trunk40.gguf` files.
+  A read-only analysis (see below) found that the Terminal's own install path passes the original
+  MouseWurX GGUF (`block_count = 41`, `nextn_predict_layers = 1`) and never calls the split tool,
+  so the shipped path is unaffected. No engine change or rebuild was made for split trunks.
 - No E2E or py-test pass; `releaseQualified=false`. The desktop installer and CUDA components
   remain unsigned.
 - The manifest declares a Windows installer name that is not published, matching the convention
   used by the previous releases and stated explicitly in the README.
+
+## Nextn guard analysis (read-only)
+
+- `engine/include/strata/artifact/gguf_reader.hpp:1062-1064` pins `nextn_predict_layers` to
+  `ModelGeometry::n_mtp_layers`; `:1084-1087` formats the refusal. With the key absent,
+  `:960-973` sets `n_mtp_layers = 0` and leaves `n_layers = 40`, so the old guard compares 0 with
+  the compiled 1 from `engine/include/strata/core/geometries/q4_lite.hpp:26-28`.
+- Restoring `nextn_predict_layers = 1` while keeping `block_count = 40` does not work: the reader
+  computes `n_layers = 40 - 1 = 39`, so the first pin mismatch becomes
+  `block_count = 39, the kernels are compiled for 40`; `family_layout.hpp:99-107` would also refuse
+  39 layers (`39 % 4 != 0`).
+- `terminal/setup.py:14391-14584` builds `--native` from the original MouseWurX shards; there is
+  no live call to `terminal/tools/qwen4_split_gguf.py`. Those GGUFs carry `nextn = 1`, so the
+  shipped path passes both readers. A split-trunk feature would require changing the guard in
+  `gguf_reader.hpp` (mirroring the `if constexpr` skip already in `family_layout.hpp:150-160`) and
+  rebuilding the q4_lite engine. Not done: out of scope for this release.
 
 ## Recommended next actions
 
