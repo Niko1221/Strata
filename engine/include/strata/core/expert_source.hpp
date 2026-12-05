@@ -301,6 +301,8 @@ public:
     virtual bool read_ahead_open() const { return true; }
     /// 0.2.0: the source the Linux file-tier defaults apply to (the GGUF read in place); STRATA_COLD_OVERLAP's default
     virtual bool linux_file_defaults() const { return false; }
+    /// Zero-copy GGUF-in-place defaults (true on Linux and Windows for mapped GGUF shards).
+    virtual bool zc_file_defaults() const { return linux_file_defaults(); }
     /// 149-cold STRATA_COLD_OVERLAP=3: the last prefetch_begin left this expert unstaged because the page cache holds
     /// all of it (the GGUF read in place): its gate, up and down rows in the mapping.  False: ask `blob`.
     virtual bool zc_roles(int64_t layer, int64_t expert, const uint8_t** p) { (void) layer; (void) expert; (void) p; return false; }
@@ -1093,6 +1095,9 @@ public:
     bool read_ahead_open() const override { return gate_open(); }
 #if defined(__linux__)
     bool linux_file_defaults() const override { return !role_ptr_.empty(); }   // the GGUF in place only (measured)
+#endif
+#if defined(_WIN32)
+    bool zc_file_defaults() const override { return !role_ptr_.empty() && !unmapped_ && direct_.empty(); }
 #endif
     /// 0.2.1: io prefetch + the decode gate by default also for an experts.bin pack (zero-copy is moot there: its blob is one
     /// contiguous range the kernels already read from the mapping; the COLD_OVERLAP default stays with the GGUF in place).
