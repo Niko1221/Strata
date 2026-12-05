@@ -104,6 +104,21 @@ class Sources(unittest.TestCase):
             self.assertTrue(F.released(p))
             self.assertEqual(F.urls_for("Qwen4-35B-A3B-Compact.strata", got[0]), ["https://example.invalid/m/Qwen4-35B-A3B-Compact.strata"])
 
+    def test_rehost_moves_only_the_shipped_list(self):
+        # #8039: setup passes a function that puts the shipped URLs on the person's chosen host; a source set by hand is used as written
+        mark = lambda u: "X:" + u
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "s.json"
+            p.write_text(json.dumps({"released": True, "sources": [{"kind": "http", "base": "https://example.invalid/m"},
+                                                                   {"kind": "http", "base": "", "files": {"a.strata": "https://example.invalid/a",
+                                                                                                         "b.strata": ["https://example.invalid/b1", "https://example.invalid/b2"]}}]}),
+                         encoding="utf-8")
+            got = F.sources(env={F.SOURCE_ENV: "https://example.invalid/env"}, cfg={"qwen4_source": "https://example.invalid/cfg"}, shipped=p, rehost=mark)
+            self.assertEqual([s["base"] for s in got], ["https://example.invalid/cfg", "https://example.invalid/env", "X:https://example.invalid/m", ""])
+            self.assertEqual(F.urls_for("a.strata", got[3]), ["X:https://example.invalid/a"])
+            self.assertEqual(F.urls_for("b.strata", got[3]), ["X:https://example.invalid/b1", "X:https://example.invalid/b2"])
+            self.assertEqual(F.sources(env={}, cfg={}, shipped=p), F.sources(env={}, cfg={}, shipped=p, rehost=None))      # no function: as before
+
     def test_a_source_set_by_hand_the_show_switch_or_a_file_list_the_family(self):
         self.assertTrue(F.offered(None, env={F.SOURCE_ENV: "https://example.invalid/x"}, cfg={}))
         self.assertTrue(F.offered(None, env={F.SHOW_ENV: "1"}, cfg={}))

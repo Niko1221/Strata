@@ -257,7 +257,7 @@ class Sources(unittest.TestCase):
     def test_the_gguf_files_follow_the_source_too(self):
         env = {k: v for k, v in os.environ.items() if k not in ("STRATA_SOURCE", "HF_ENDPOINT", "MODELSCOPE_ENDPOINT")}
         with mock.patch.dict(os.environ, {**env, "STRATA_SOURCE": "modelscope"}, clear=True), \
-                mock.patch.object(qwen4_family, "sources", lambda: []):
+                mock.patch.object(qwen4_family, "sources", lambda **_: []):
             urls = setup.qwen4_gguf_urls("shard1", "UD-Q4_K_XL")
         self.assertEqual(len(urls), 2)
         self.assertTrue(urls[0].startswith("https://www.modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF/resolve/master/UD-Q4_K_XL/"), urls)

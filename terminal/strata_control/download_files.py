@@ -29,7 +29,7 @@ def urls_for(setup, spec: dict, f: dict) -> list[str]:
             if model in qwen4_family.GGUF_BUILDS and role in ("shard1", "shard2", "mmproj", "mtp"):
                 return list(setup.qwen4_gguf_urls(role, model))
             out: list[str] = []
-            for src in qwen4_family.sources():
+            for src in setup.qwen4_sources():                   # the shipped list on the host setup downloads from
                 out += qwen4_family.urls_for(name, src)
             return out
         own = (getattr(setup, "OWN_PATH_FAMILIES", None) or {}).get(family)
