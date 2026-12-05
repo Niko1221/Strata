@@ -119,6 +119,9 @@ class TrunkView(unittest.TestCase):
             del t, r
             gc.collect()
 
+            # Windows cannot remove the temporary GGUF while this reader's memmap is alive.
+            del r, t
+
 
 if __name__ == "__main__":
     unittest.main()
