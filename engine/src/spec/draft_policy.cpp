@@ -587,6 +587,13 @@ bool wide_backoff_on() {
     static const bool on = [] { const char* e = std::getenv("STRATA_WIDE_BACKOFF"); return !(e != nullptr && e[0] == '0'); }();
     return on;
 }
+// dec2 (STRATA_LOOKUP_REAL=1, opt-in): a lookup width's expected tokens are capped by what its lookups committed (a running
+// mean after kLookupRealN of them); the per-token survival model alone over-promised 16-row lookups on code edits
+bool lookup_real_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_LOOKUP_REAL"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+constexpr double kLookupRealN = 4.0;
 }  // namespace
 
 int DraftPolicy::wide_cap() const {
@@ -643,7 +650,8 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int pa
         qi *= q;
         e += qi;
         if (!allowed(k + 1)) continue;
-        const double r = e / cost_ms(k + 1);
+        const double ek = lookup_real_on() && lk_n_[k + 1] >= kLookupRealN ? std::min(e, lk_tok_[k + 1]) : e;
+        const double r = ek / cost_ms(k + 1);
         if (r > best) { best = r; best_t = k + 1; }
     }
     const int t_full = fit(std::min(lookup_k, max_t_ - 1) + 1);
@@ -727,6 +735,9 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
     rounds_ += 1.0;
     if (lookup) {
         note_wide(t, accepted);
+        const double a_lk = std::max(0.1, 1.0 / (lk_n_[t] + 1.0));
+        lk_tok_[t] = lk_n_[t] > 0 ? (1.0 - a_lk) * lk_tok_[t] + a_lk * (accepted + 1.0) : accepted + 1.0;
+        lk_n_[t] += 1.0;
         const int b = bucket(match);
         ok_[b] = kDecay * ok_[b] + accepted;
         bad_[b] = kDecay * bad_[b] + (accepted < t - 1 ? 1.0 : 0.0);
