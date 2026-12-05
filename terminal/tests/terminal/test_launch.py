@@ -340,6 +340,34 @@ class RunConfig(unittest.TestCase):
                              prev={**self.BASE, "lazy_load": True})
         self.assertNotIn("lazy_load", lazy)                                       # lazy loading is text-only; the page itself refuses it for a picture model
 
+    Q4_BASE = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-compact", "port": 8095, "env": {}, "drafting": "off",
+               "args": ["--model", "Qwen4-35B-A3B-Compact.strata", "--max-ctx", "32768", "--kv", "int8"], "effort": "high", "thinking": "on"}
+
+    def test_thinking_level_survives_a_bare_launch_and_a_restart(self):
+        # `strata launch --effort off` ran with Off; the next `strata launch` (no flag, or a preset without one) rebuilds the config from the installed one
+        # (effort high) and used to think again: the report "the settings in Strata do not stop it from thinking".
+        off = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b", effort="off"), bool_flags=frozenset())
+        self.assertEqual((off["effort"], off["thinking"]), ("off", "off"))
+        bare = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b"), bool_flags=frozenset(), prev=off)
+        self.assertEqual((bare["effort"], bare["thinking"]), ("off", "off"))
+        again = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b"), bool_flags=frozenset(), prev=bare)
+        self.assertEqual((again["effort"], again["thinking"]), ("off", "off"))          # and the next one after that
+        plain = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b"), bool_flags=frozenset())
+        self.assertEqual((plain["effort"], plain["thinking"]), ("high", "on"))          # no earlier start: the installed config's own level
+
+    def test_a_launch_flag_beats_the_level_of_the_earlier_start(self):
+        off = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b", effort="off"), bool_flags=frozenset())
+        low = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b", effort="low"), bool_flags=frozenset(), prev=off)
+        self.assertEqual((low["effort"], low["thinking"]), ("low", "on"))
+        on = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b", thinking="on"), bool_flags=frozenset(), prev=off)
+        self.assertEqual((on["effort"], on["thinking"]), ("high", "on"))
+
+    def test_a_config_reasoning_effort_of_the_earlier_start_is_kept(self):
+        prev = {**self.BASE, "reasoning_effort": "none"}
+        cfg = derive_config(self.BASE, S.LaunchSettings(), bool_flags=frozenset(), prev=prev)
+        self.assertEqual(cfg["reasoning_effort"], "none")
+        self.assertNotIn("reasoning_effort", derive_config(self.BASE, S.LaunchSettings(), bool_flags=frozenset()))
+
     def test_idle_unload_from_a_flag_is_a_server_setting_not_an_engine_option(self):
         # The engine knows no --idle-unload: given one it stops with "unknown argument: --idle-unload" and restarts forever.
         # serve/server.py reads "idle_unload_s" from the run config, so --set and a preset's extra table write it there instead.
