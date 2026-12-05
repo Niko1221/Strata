@@ -54795,7 +54795,7 @@
    "last_date": "2026-12-05",
    "status": "rollback",
    "owner": "program",
-   "note": "0 = the prompt buffers borrow expert-cache slots again instead of the K/V tail the run never reaches (default on: sm_86, q4_lite, q4_opt, one GPU, generate); bitwise either way",
+   "note": "0 = the prompt buffers borrow expert-cache slots again instead of the K/V tail the run never reaches (default on: sm_86, q4_lite, q4_opt, one GPU, generate; serve unless STRATA_SERVE_KV_LEND=0); bitwise either way",
    "retire_after": "",
    "retired_in": ""
   },
@@ -64200,6 +64200,39 @@
    "status": "research",
    "owner": "prefill",
    "note": "[auto] off unless set, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SERVE_KV_LEND",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 8195,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": 1,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-05",
+   "status": "rollback",
+   "owner": "program",
+   "note": "0 = serve's prompt reads borrow expert-cache slots again instead of a mapping of the K/V cells past the request (default on where STRATA_PREFILL_KV_LEND applies, serve without --batch); bitwise either way",
    "retire_after": "",
    "retired_in": ""
   },
