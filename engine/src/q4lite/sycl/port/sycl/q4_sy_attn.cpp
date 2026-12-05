@@ -34,6 +34,10 @@ bool b60_main_actor() { return g_b60_actor; }
 void b60_set_main_actor(bool v) { g_b60_actor = v; }
 }  // namespace strata::kernels
 
+namespace strata::ling32::gpu {
+int moe_is_xe2(cudaStream_t s);
+}
+
 namespace strata::q4lite {
 
 namespace K = strata::kernels;
@@ -308,6 +312,23 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
 
         sp_mark(N, stream, "qsa_select_scores_topk");
         const K::QsaAttnPools pools = pools_of(st);
+        // The port keeps FP16 KV pools, which the int8 ESIMD prompt attention refuses; the XMX kernel takes them. It is off by default in
+        // the shared kernel file (slower than its fallback on other parts), so on Xe2 turn it on here unless the owner set the variable:
+        // STRATA_Q4_PROMPT_XMX=0 restores the old fallback, STRATA_PROMPT_ATTN_XMX=32 picks 32-cell chunks.
+        {
+            static const bool once = [qs] {
+                const char* off = std::getenv("STRATA_Q4_PROMPT_XMX");
+                if (std::getenv("STRATA_PROMPT_ATTN_XMX") == nullptr && !(off && off[0] == '0') && strata::ling32::gpu::moe_is_xe2(qs) != 0) {
+#ifdef _WIN32
+                    _putenv_s("STRATA_PROMPT_ATTN_XMX", "1");
+#else
+                    setenv("STRATA_PROMPT_ATTN_XMX", "1", 0);
+#endif
+                }
+                return true;
+            }();
+            (void) once;
+        }
         bool done = false;
         if (opt.prompt_tc && N >= 8)
             done = K::qsa_prompt_attn_batch(sc.q, pools, sc.sel_ids, sc.steps, sc.cap, q, sc.attn, N, qs);
