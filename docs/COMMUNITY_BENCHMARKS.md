@@ -20,6 +20,12 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-05: RTX 3090 24 GB (sm_86), Xeon E5-2666 v3, 61.6 GiB RAM](bench-results/2026-12-05-community-rtx-3090-qwen4-35b-a3b-ud-iq4-xs/README.md):
+  engine 0.1.74.2 (main f73230dbd) q4_lite source build, Unsloth UD-IQ4_XS with the PLE shard and the converted MTP
+  sidecar, 131,072-token context; chat decode 183.3 tok/s (first token 0.20 s), 4K prompt 2 435.4 tok/s, 16K prompt
+  3 334.8 tok/s, agent session 196.1 tok/s at 71.3 % cache hits, MTP acceptance 44-49 %, expert cache 100 % resident.
+  Includes a 262,144-token follow-up (32K prompt 3 738.4 tok/s, no decode regression). Speed only — no correctness
+  checks were run.
 - [2026-12-04: 2x Tesla PG500-216 + 1x Tesla V100-PCIE-32GB (sm_70), dual Xeon E5-2696 v3, 128 GiB RAM](bench-results/2026-12-04-community-3x-tesla-32gb-qwen4-35b-a3b/README.md):
   engine built from the qwen4 bring-up (PR #7774, 0.1.73, q4_lite/sm_70), Qwen4-35B-A3B Unsloth
   UD-Q8_K_XL with the PLE shard and the converted MTP sidecar, 262,144-token context; standard
