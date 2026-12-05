@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -55,6 +56,41 @@ int main() {
     expect(!layout.empty(), "the system names its logical processors");
     const cpu::CpuTopology topo = cpu::detect_cpu_topology(true);
     expect(!topo.worker_cores.empty() || topo.host_core >= 0, "the topology has cores");
+
+#if defined(__linux__)
+    // 0. the physical-core key: two logical processors share a core exactly when sysfs puts them in one sibling list.
+    // Keying the core by `(physical_package_id, core_id)` instead collapsed the 14 cores of a Jetson AGX Thor into ONE
+    // - every core there reports core_id 0, each in its own cluster_id - and the pool started a single worker on a
+    // 14-core machine (#4559; the same finding as PR #7028, reported on DRIVE AGX Thor).  This compares the engine's
+    // count with what sysfs says, so it catches a collapse on any Linux box and asks nothing of the machine.
+    {
+        std::set<long> sysfs_keys;
+        for (const auto& l : layout) {
+            char path[112];
+            std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/core_cpus_list", l.cpu);
+            std::FILE* f = std::fopen(path, "r");
+            if (!f) {
+                std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", l.cpu);
+                f = std::fopen(path, "r");
+            }
+            long first = -1;
+            if (f) {
+                if (std::fscanf(f, "%ld", &first) != 1) first = -1;
+                std::fclose(f);
+            }
+            if (first >= 0) sysfs_keys.insert(first);
+        }
+        std::set<long> engine_keys;
+        for (const auto& l : layout) engine_keys.insert(l.core);
+        std::printf("pool_cores_test: %zu logical processors, %zu physical cores by sysfs sibling lists, %zu by the pool's key\n",
+                    layout.size(), sysfs_keys.size(), engine_keys.size());
+        if (!sysfs_keys.empty()) {
+            expect(engine_keys.size() == sysfs_keys.size(),
+                   "the pool's physical-core key separates exactly the cores sysfs separates");
+            expect(engine_keys.size() <= layout.size(), "never more physical cores than logical processors");
+        }
+    }
+#endif
 
     // 1. the default: nothing set, the placement is the topology's, one worker per physical core.  On a machine with
     // two NUMA nodes the split runs by itself and puts the workers on the sockets in turn (numa_pool_test and
