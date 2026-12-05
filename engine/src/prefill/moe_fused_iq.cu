@@ -28,6 +28,7 @@
 #include "strata/prefill/fused_tq_hip.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/emulate.hpp"
+#include "strata/core/halo_q4.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/gfx12_platform_defaults.hpp"
 
@@ -2144,6 +2145,334 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
 #endif
 }
 
+// Strix Halo (gfx1151, STRATA_HALO_Q4=1 fast mode): Register-Direct Wave32 INT8 WMMA (`118.8 TOPS`,
+// `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32`) for `Q6_K` (`UD-Q6_K_XL`) and `Q8_0` (`UD-Q8_K_XL`) routed experts.
+// Zero weight LDS, zero K-loop workgroup barriers, 128 threads (4 Wave32 warps) per CTA.
+template <bool GU, bool D16 = false>
+__global__ void __launch_bounds__(128)
+k_gfx1151_regdirect_wmma_q6k_t(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
+                               const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
+#if STRATA_NAT_W11
+    constexpr int NS = (GU ? GU_ROWS_K : D_ROWS_K) / 64;
+    constexpr int NFB = GU ? (GU_ROWS_N / 128) : (D_ROWS_N / 128);
+    constexpr int ACT_LD = NS * AB;
+    __shared__ int srow[kTileRows];
+    __shared__ float hs[GU ? kTileRows : 1][GU ? 65 : 1];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int l16 = lane & 15, hi = lane >> 4;
+    const int t0 = tb.ts[b.e0], nwork = (tb.ts[b.e1] - t0) * NFB;
+    const nw_i8 m_magic = nw_i8{MAGIC, MAGIC, MAGIC, MAGIC, MAGIC, MAGIC, MAGIC, MAGIC};
+    for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
+        const int2 tl = tb.tiles[t0 + w / NFB];
+        const int fb = w % NFB, e = tl.x, row0 = tl.y, nrows = min(kTileRows, tb.off[e + 1] - row0);
+        const uint8_t* blob = b.blob[e - b.e0];
+        if constexpr (GU) __syncthreads();
+        if (tid < kTileRows) {
+            const int r = row0 + min(tid, nrows - 1);
+            srow[tid] = GU ? src[r] : r;
+        }
+        __syncthreads();
+        const uint8_t* brow[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) brow[q] = act + (size_t) srow[16 * q + l16] * ACT_LD;
+        const int nq_act = (nrows + 15) >> 4;
+        const uint8_t* wrow[2];
+        if constexpr (GU) {
+            const int feat = fb * 64 + wave * 16 + l16;
+            wrow[0] = blob + (size_t) feat * geo.gu_row;
+            wrow[1] = blob + geo.up_off + (size_t) feat * geo.gu_row;
+        } else {
+            const int rbase = fb * 128 + wave * 32;
+            wrow[0] = blob + geo.down_off + (size_t) (rbase + l16) * geo.d_row;
+            wrow[1] = blob + geo.down_off + (size_t) (rbase + 16 + l16) * geo.d_row;
+        }
+        float acc[2][4][8];
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+            for (int q = 0; q < 4; ++q)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[mt][q][i] = 0.0f;
+
+        for (int s = 0; s < NS; ++s) {
+            const int sb = s >> 2;
+            float2 bx[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                if (q < nq_act) bx[q] = *reinterpret_cast<const float2*>(brow[q] + s * AB + 64);
+                else bx[q] = make_float2(0.0f, 0.0f);
+            }
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int ib = 2 * (s & 3) + h;
+                const int n_half = ib >> 2, rq = ib & 3;
+                const int sl = 4 * (rq >> 1), sh = 2 * rq;
+                const int ql_off = 64 * n_half + 32 * (rq & 1);
+                const int qh_off = 128 + 32 * n_half;
+                const int sc_off = 192 + 8 * n_half + 2 * rq;
+                nw_ab B0[4], B1[4];
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    if (q < nq_act) {
+                        const uint4* bp_act = reinterpret_cast<const uint4*>(brow[q] + s * AB + 32 * h);
+                        B0[q] = nw_v(bp_act[0]);
+                        B1[q] = nw_v(bp_act[1]);
+                    }
+                }
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    const uint8_t* bp = wrow[mt] + (size_t) sb * 210;
+                    const float d_sb = half_at(ld16(bp + 208));
+                    const float sc0 = d_sb * (float) (int8_t) bp[sc_off];
+                    const float sc1 = d_sb * (float) (int8_t) bp[sc_off + 1];
+                    nw_ab A0, A1;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const uint32_t ql0 = ld32(bp + ql_off + 4 * k);
+                        const uint32_t qh0 = ld32(bp + qh_off + 4 * k);
+                        const uint32_t a0 = ((ql0 >> sl) & 0x0F0F0F0Fu) | (((qh0 >> sh) & 0x03030303u) << 4);
+                        A0[k] = (int) (((a0 | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+                        const uint32_t ql1 = ld32(bp + ql_off + 16 + 4 * k);
+                        const uint32_t qh1 = ld32(bp + qh_off + 16 + 4 * k);
+                        const uint32_t a1 = ((ql1 >> sl) & 0x0F0F0F0Fu) | (((qh1 >> sh) & 0x03030303u) << 4);
+                        A1[k] = (int) (((a1 | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+                    }
+                    float w0[8], w1[8];
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        w0[i] = __shfl_sync(0xffffffffu, sc0, 2 * i + hi);
+                        w1[i] = __shfl_sync(0xffffffffu, sc1, 2 * i + hi);
+                    }
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        if (q < nq_act) {
+                            const float dx = h ? bx[q].y : bx[q].x;
+                            const nw_i8 d0 = nw_wmma(A0, B0[q], m_magic);
+                            const nw_i8 d1 = nw_wmma(A1, B1[q], m_magic);
+#pragma unroll
+                            for (int i = 0; i < 8; ++i)
+                                acc[mt][q][i] = fmaf(dx, fmaf(w1[i], dotf(d1[i]), w0[i] * dotf(d0[i])), acc[mt][q][i]);
+                        }
+                    }
+                }
+            }
+        }
+        if constexpr (GU) {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int r = 16 * q + l16;
+                if (r < nrows) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const float gt = acc[0][q][i], up = acc[1][q][i];
+                        hs[r][16 * wave + 2 * i + hi] = gt / (1.0f + __expf(-gt)) * up;
+                    }
+                }
+            }
+            __syncthreads();
+            const int r = tid >> 1, hh = tid & 1;
+            if (r < nrows) {
+                float am = 0.0f;
+#pragma unroll 8
+                for (int j = 0; j < 32; ++j) am = fmaxf(am, fabsf(hs[r][32 * hh + j]));
+                const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+                uint8_t* o = out + (size_t) (row0 + r) * H_ROW_BYTES + (size_t) fb * AB;
+                uint32_t wd[8] = {};
+                int csum = 0;
+#pragma unroll
+                for (int j = 0; j < 32; ++j) {
+                    const int c = __float2int_rn(hs[r][32 * hh + j] * inv);
+                    csum += c;
+                    wd[j >> 2] |= (uint32_t) (uint8_t) (int8_t) c << (8 * (j & 3));
+                }
+                uint4* o4 = reinterpret_cast<uint4*>(o + 32 * hh);
+                o4[0] = make_uint4(wd[0], wd[1], wd[2], wd[3]);
+                o4[1] = make_uint4(wd[4], wd[5], wd[6], wd[7]);
+                *reinterpret_cast<float*>(o + 64 + 4 * hh) = am / 127.0f;
+                *reinterpret_cast<float*>(o + 72 + 4 * hh) = (float) csum;
+            }
+        } else {
+            const int rbase = fb * 128 + wave * 32;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int r = 16 * q + l16;
+                if (r < nrows) {
+#pragma unroll
+                    for (int mt = 0; mt < 2; ++mt) {
+                        if constexpr (D16) {
+                            _Float16* d16p = reinterpret_cast<_Float16*>(dm) + (size_t) (row0 + r) * kMoeEmbd + rbase + 16 * mt + hi;
+#pragma unroll
+                            for (int i = 0; i < 8; ++i)
+                                d16p[2 * i] = (_Float16) fminf(fmaxf(acc[mt][q][i], -65504.0f), 65504.0f);
+                        } else {
+                            float* dp = dm + (size_t) (row0 + r) * kMoeEmbd + rbase + 16 * mt + hi;
+#pragma unroll
+                            for (int i = 0; i < 8; ++i) dp[2 * i] = acc[mt][q][i];
+                        }
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void) b; (void) geo; (void) tb; (void) act; (void) src; (void) out; (void) dm;
+    __builtin_trap();
+#endif
+}
+
+template <bool GU, bool D16 = false>
+__global__ void __launch_bounds__(128)
+k_gfx1151_regdirect_wmma_q8_0_t(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
+                                const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
+#if STRATA_NAT_W11
+    constexpr int NS = (GU ? GU_ROWS_K : D_ROWS_K) / 64;
+    constexpr int NFB = GU ? (GU_ROWS_N / 128) : (D_ROWS_N / 128);
+    constexpr int ACT_LD = NS * AB;
+    __shared__ int srow[kTileRows];
+    __shared__ float hs[GU ? kTileRows : 1][GU ? 65 : 1];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int l16 = lane & 15, hi = lane >> 4;
+    const int t0 = tb.ts[b.e0], nwork = (tb.ts[b.e1] - t0) * NFB;
+    const nw_i8 m_magic = nw_i8{MAGIC, MAGIC, MAGIC, MAGIC, MAGIC, MAGIC, MAGIC, MAGIC};
+    for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
+        const int2 tl = tb.tiles[t0 + w / NFB];
+        const int fb = w % NFB, e = tl.x, row0 = tl.y, nrows = min(kTileRows, tb.off[e + 1] - row0);
+        const uint8_t* blob = b.blob[e - b.e0];
+        if constexpr (GU) __syncthreads();
+        if (tid < kTileRows) {
+            const int r = row0 + min(tid, nrows - 1);
+            srow[tid] = GU ? src[r] : r;
+        }
+        __syncthreads();
+        const uint8_t* brow[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) brow[q] = act + (size_t) srow[16 * q + l16] * ACT_LD;
+        const int nq_act = (nrows + 15) >> 4;
+        const uint8_t* wrow[2];
+        if constexpr (GU) {
+            const int feat = fb * 64 + wave * 16 + l16;
+            wrow[0] = blob + (size_t) feat * geo.gu_row;
+            wrow[1] = blob + geo.up_off + (size_t) feat * geo.gu_row;
+        } else {
+            const int rbase = fb * 128 + wave * 32;
+            wrow[0] = blob + geo.down_off + (size_t) (rbase + l16) * geo.d_row;
+            wrow[1] = blob + geo.down_off + (size_t) (rbase + 16 + l16) * geo.d_row;
+        }
+        float acc[2][4][8];
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+            for (int q = 0; q < 4; ++q)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[mt][q][i] = 0.0f;
+
+        for (int s = 0; s < NS; ++s) {
+            float2 bx[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                if (q < nq_act) bx[q] = *reinterpret_cast<const float2*>(brow[q] + s * AB + 64);
+                else bx[q] = make_float2(0.0f, 0.0f);
+            }
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int bi = 2 * s + h;
+                nw_ab B0[4], B1[4];
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    if (q < nq_act) {
+                        const uint4* bp_act = reinterpret_cast<const uint4*>(brow[q] + s * AB + 32 * h);
+                        B0[q] = nw_v(bp_act[0]);
+                        B1[q] = nw_v(bp_act[1]);
+                    }
+                }
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    const uint8_t* bp = wrow[mt] + (size_t) bi * 34;
+                    const float sc = half_at(ld16(bp));
+                    nw_ab A0, A1;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        A0[k] = (int) ld32(bp + 2 + 4 * k);
+                        A1[k] = (int) ld32(bp + 18 + 4 * k);
+                    }
+                    float w0[8];
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) w0[i] = __shfl_sync(0xffffffffu, sc, 2 * i + hi);
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        if (q < nq_act) {
+                            const float dx = h ? bx[q].y : bx[q].x;
+                            const nw_i8 d = nw_wmma(A1, B1[q], nw_wmma(A0, B0[q], m_magic));
+#pragma unroll
+                            for (int i = 0; i < 8; ++i) acc[mt][q][i] = fmaf(w0[i] * dx, dotf(d[i]), acc[mt][q][i]);
+                        }
+                    }
+                }
+            }
+        }
+        if constexpr (GU) {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int r = 16 * q + l16;
+                if (r < nrows) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const float gt = acc[0][q][i], up = acc[1][q][i];
+                        hs[r][16 * wave + 2 * i + hi] = gt / (1.0f + __expf(-gt)) * up;
+                    }
+                }
+            }
+            __syncthreads();
+            const int r = tid >> 1, hh = tid & 1;
+            if (r < nrows) {
+                float am = 0.0f;
+#pragma unroll 8
+                for (int j = 0; j < 32; ++j) am = fmaxf(am, fabsf(hs[r][32 * hh + j]));
+                const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+                uint8_t* o = out + (size_t) (row0 + r) * H_ROW_BYTES + (size_t) fb * AB;
+                uint32_t wd[8] = {};
+                int csum = 0;
+#pragma unroll
+                for (int j = 0; j < 32; ++j) {
+                    const int c = __float2int_rn(hs[r][32 * hh + j] * inv);
+                    csum += c;
+                    wd[j >> 2] |= (uint32_t) (uint8_t) (int8_t) c << (8 * (j & 3));
+                }
+                uint4* o4 = reinterpret_cast<uint4*>(o + 32 * hh);
+                o4[0] = make_uint4(wd[0], wd[1], wd[2], wd[3]);
+                o4[1] = make_uint4(wd[4], wd[5], wd[6], wd[7]);
+                *reinterpret_cast<float*>(o + 64 + 4 * hh) = am / 127.0f;
+                *reinterpret_cast<float*>(o + 72 + 4 * hh) = (float) csum;
+            }
+        } else {
+            const int rbase = fb * 128 + wave * 32;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int r = 16 * q + l16;
+                if (r < nrows) {
+#pragma unroll
+                    for (int mt = 0; mt < 2; ++mt) {
+                        if constexpr (D16) {
+                            _Float16* d16p = reinterpret_cast<_Float16*>(dm) + (size_t) (row0 + r) * kMoeEmbd + rbase + 16 * mt + hi;
+#pragma unroll
+                            for (int i = 0; i < 8; ++i)
+                                d16p[2 * i] = (_Float16) fminf(fmaxf(acc[mt][q][i], -65504.0f), 65504.0f);
+                        } else {
+                            float* dp = dm + (size_t) (row0 + r) * kMoeEmbd + rbase + 16 * mt + hi;
+#pragma unroll
+                            for (int i = 0; i < 8; ++i) dp[2 * i] = acc[mt][q][i];
+                        }
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void) b; (void) geo; (void) tb; (void) act; (void) src; (void) out; (void) dm;
+    __builtin_trap();
+#endif
+}
+
 // STRATA_PF_F16=2 (gfx1100..gfx1151): 128-token pair FP16 WMMA kernel (native_h11p_kernel, MIT, ported from Strata-rdna3).
 // Decodes each 64-value K stage once for 128 routed tokens (halving VALU decode/FLOP), stages B[128][72] in LDS, skips empty
 // 16-token columns (STRATA_NH_COLSKIP), uses FP16 IQ codebooks + 128-byte nibble sign-bit masks (STRATA_NH_HGRID -> 3 blocks/WGP),
@@ -3101,17 +3430,24 @@ bool kq_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_PF_FUSED_KQ");
         if (v != nullptr && v[0] != '\0') return v[0] == '1';
-#if defined(__HIPCC__) && defined(_WIN32)
-        // Round 0215 (STRIX-FIT): on a Strix Halo (gfx1151) under Windows the K-quant experts of UD-Q4_K_XL (Q4_K / Q5_K gate/up, Q5_1 / Q8_0 down)
-        // take the fused matrix-core kernels (the F16 ones with STRATA_PF_F16=1, which the gfx1151 prompt set turns on) by default.
+#if defined(__HIPCC__)
+        // Round 0215 (STRIX-FIT): on a Strix Halo (gfx1151) under Windows (and Linux under STRATA_HALO_Q4=1 fast mode),
+        // the K-quant experts take the fused matrix-core kernels by default.
         // STRATA_PF_FUSED_KQ=0 or STRATA_GFX1151_DEFAULTS=0 keeps the earlier route.
-        const char* off = std::getenv("STRATA_GFX1151_DEFAULTS");
-        if (off != nullptr && off[0] == '0') return false;
-        int dev = 0;
-        cudaDeviceProp prop;
-        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess)
-            return strata::kernels::gfx_arch_is_gfx1151(prop.gcnArchName);
-        cudaGetLastError();
+#if defined(_WIN32)
+        const bool halo_os = true;
+#else
+        const bool halo_os = strata::core::halo_q4_fast();
+#endif
+        if (halo_os) {
+            const char* off = std::getenv("STRATA_GFX1151_DEFAULTS");
+            if (off != nullptr && off[0] == '0') return false;
+            int dev = 0;
+            cudaDeviceProp prop;
+            if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess)
+                return strata::kernels::gfx_arch_is_gfx1151(prop.gcnArchName);
+            cudaGetLastError();
+        }
 #endif
         return false;
     }();
@@ -3142,8 +3478,8 @@ bool gu_covered(int t) {
            || (t == T_Q2_0 && dev_info().w12)   // gfx12: the native Q2_0 pack's gate/up on native_w11_kernel (64-value blocks)
            || ((t == T_Q4_K || t == T_Q5_K) && kq_on())   // the gfx11 kernels only
            || ((t == T_TQK6 || t == T_TQ2_T) && tq_hip_device(dev_info()))   // STRATA_PF_FUSED_TQ=1 on gfx12; gfx1151 by fused_tq_hip.hpp
-           || (t == T_Q8_0 && dev_info().w12 && q8gu_hip_requested())   // STRATA_PF_FUSED_Q8GU=1 on gfx12
-           || (t == T_Q6_K && dev_info().w12 && q6k_hip_requested())    // STRATA_PF_FUSED_Q6K=1 on gfx12
+           || (t == T_Q8_0 && ((dev_info().w12 && q8gu_hip_requested()) || (dev_info().g1151 && strata::core::halo_q4_fast())))   // STRATA_PF_FUSED_Q8GU=1 on gfx12; STRATA_HALO_Q4=1 on gfx1151
+           || (t == T_Q6_K && ((dev_info().w12 && q6k_hip_requested()) || (dev_info().g1151 && strata::core::halo_q4_fast())))    // STRATA_PF_FUSED_Q6K=1 on gfx12; STRATA_HALO_Q4=1 on gfx1151
            || (t == T_NVFP4 && dev_info().g11_wmma && !dev_info().w12 && h11p_wanted())   // gfx11 WMMA (STRATA_PF_F16=2): native_h11p_kernel<T_NVFP4>
 #endif
         ;
@@ -3623,15 +3959,17 @@ bool native_supported(int gu_type, int d_type) {
         // gfx1151 (fused_tq_hip.hpp): Gyro-S's pair by STRATA_PF_TQ_G1151 and its default, Gyro-M's only with STRATA_PF_TQ_G1151=1
         return geo_ok && d.ok && tq_hip_pair(d, gu_type == T_TQK6 && d_type == T_TQK7, gu_type == T_TQ2_T && d_type == T_TQ2_T);
     }
-    // A Q8_0 gate/up on gfx12 (opt-in STRATA_PF_FUSED_Q8GU=1; gu_covered checked it above): with a Q8_0 down only.
+    // A Q8_0 gate/up on gfx12 (opt-in STRATA_PF_FUSED_Q8GU=1) or Strix Halo (STRATA_HALO_Q4=1 fast mode): with a Q8_0 down.
     if (gu_type == T_Q8_0) {
         const DevInfo& d = dev_info();
-        return d_type == T_Q8_0 && d.ok && d.w12 && q8gu_hip_requested();
+        return d_type == T_Q8_0 && d.ok && ((d.w12 && q8gu_hip_requested()) || (d.g1151 && strata::core::halo_q4_fast()));
     }
-    // A Q6_K gate/up on gfx12 (opt-in STRATA_PF_FUSED_Q6K=1; gu_covered checked it above): with a Q8_0 down only.
+    // A Q6_K gate/up on gfx12 (Q8_0 down) or Strix Halo (STRATA_HALO_Q4=1 fast mode: Q6_K or Q8_0 down, e.g. UD-Q6_K_XL).
     if (gu_type == T_Q6_K) {
         const DevInfo& d = dev_info();
-        return d_type == T_Q8_0 && d.ok && d.w12 && q6k_hip_requested();
+        const bool halo_q6 = d.g1151 && strata::core::halo_q4_fast() &&
+                             (d_type == T_Q8_0 || (d_type == T_Q6_K && D_ROWS_K % 256 == 0));
+        return d.ok && ((d_type == T_Q8_0 && d.w12 && q6k_hip_requested()) || halo_q6);
     }
     // NVFP4 / NVFP4 pair on gfx11 WMMA (STRATA_PF_F16=2): native_h11p_kernel<T_NVFP4> (applies per-expert s_gate/s_up/s_down tail in FP32 epilogue).
     if (gu_type == T_NVFP4 || d_type == T_NVFP4) {
@@ -3842,6 +4180,33 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             else STRATA_NH_D(T_IQ4_NL);
 #undef STRATA_NH_D
             ck(cudaGetLastError(), "experts_native (h11p)");
+            return;
+        }
+        // Strix Halo (gfx1151, STRATA_HALO_Q4=1 fast mode): Register-Direct Wave32 INT8 WMMA for UD-Q6_K_XL (Q6_K/Q6_K,
+        // Q6_K/Q8_0) and UD-Q8_K_XL (Q8_0/Q8_0) routed experts (zero weight LDS, zero K-loop barriers, 118.8 TOPS INT8 WMMA).
+        if (d.g1151 && !d.w12 && strata::core::halo_q4_fast() && !g_rot_on &&
+            ((g.gu_type == T_Q8_0 && g.d_type == T_Q8_0) ||
+             (g.gu_type == T_Q6_K && (g.d_type == T_Q8_0 || (g.d_type == T_Q6_K && D_ROWS_K % 256 == 0))))) {
+            const uint8_t* xa8 = (const uint8_t*) xa;
+            uint8_t* ha8 = (uint8_t*) ha;
+            const unsigned g_rd_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / 128), (int64_t) d.sms * 8);
+            const unsigned g_rd_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / 128), (int64_t) d.sms * 8);
+            const bool d16_rd = g_dm16_want;
+            g_dm16_used = d16_rd;
+            if (g.gu_type == T_Q6_K)
+                k_gfx1151_regdirect_wmma_q6k_t<true, false><<<g_rd_gu, 128, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr);
+            else
+                k_gfx1151_regdirect_wmma_q8_0_t<true, false><<<g_rd_gu, 128, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr);
+            if (g.d_type == T_Q6_K) {
+                if constexpr (D_ROWS_K % 256 == 0) {
+                    if (d16_rd) k_gfx1151_regdirect_wmma_q6k_t<false, true><<<g_rd_d, 128, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
+                    else k_gfx1151_regdirect_wmma_q6k_t<false, false><<<g_rd_d, 128, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
+                }
+            } else {
+                if (d16_rd) k_gfx1151_regdirect_wmma_q8_0_t<false, true><<<g_rd_d, 128, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
+                else k_gfx1151_regdirect_wmma_q8_0_t<false, false><<<g_rd_d, 128, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
+            }
+            ck(cudaGetLastError(), "experts_native (gfx1151 regdirect wmma)");
             return;
         }
         // W (X1): LDS alias of the H tile + waves_per_eu(8) (192 VGPRs) + 4 blocks per WGP, only for the types whose
