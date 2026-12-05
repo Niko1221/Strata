@@ -51915,6 +51915,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PLE_ANON_RAM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/ngram.cpp",
+     "line": 504,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "POSIX --ple-io ram: copy the PLE table into MAP_ANONYMOUS (+MADV_HUGEPAGE) RAM via parallel pread() and drop the file cache so pages cannot be evicted on swapless hosts under low RLIMIT_MEMLOCK.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PLE_AUTO_MMAP",
    "backends": [
     "cuda-hip",
@@ -52093,7 +52121,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/ngram.cpp",
-     "line": 312,
+     "line": 319,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
