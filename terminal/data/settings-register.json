@@ -1900,6 +1900,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ATTN_PF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
+     "line": 1022,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "kernels/cuda",
+   "note": "dec2: the QSA chunk kernel (STRATA_ATTN_DAILY) with 8 K cells a score step and 16 V loads in flight (1, the default in the q4_lite build on CUDA sm_86), bitwise (qsa_merge_daily_parity); 0 = as before, 2 / 3 other forms. 3090 at 350 W: prose / code MTP +1.1 / +1.5%, plain +0.7%",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ATTN_PRE75",
    "backends": [
     "cuda-hip",
@@ -10391,6 +10419,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GDN_AB_WIDE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 229,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "098bf8cdf4",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "098bf8cdf4",
+   "last_date": "2026-12-04",
+   "status": "rollback",
+   "owner": "kernels/cuda",
+   "note": "dec2: the wide window GDN gates a token block row (wide16 build); 0: the kernels before",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GDN_CHUNK",
    "backends": [
     "cuda",
@@ -14362,6 +14423,105 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HC_SMALL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 4358,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "-1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "56f0e40f12",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "56f0e40f12",
+   "last_date": "2026-12-05",
+   "status": "rollback",
+   "owner": "kernels/cuda",
+   "note": "dec2: the 1..3-token hc read with its reads hoisted (CUDA sm_86, q4_lite); 0: the kernels before",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HC_SMALL_RPW",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 4377,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "56f0e40f12",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "56f0e40f12",
+   "last_date": "2026-12-05",
+   "status": "research",
+   "owner": "kernels/cuda",
+   "note": "dec2: rows a warp in the hc_small down step (1, 2, 4; default 2 up to 2 tokens, else 4); bitwise either way",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HC_SMALL_UPPF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 4402,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "56f0e40f12",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "56f0e40f12",
+   "last_date": "2026-12-05",
+   "status": "rollback",
+   "owner": "kernels/cuda",
+   "note": "dec2: the hc_small up step with every global read issued first; 0: gr_up_q8_tc_kernel",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HC_SPLIT",
    "backends": [
     "cuda-hip",
@@ -14571,6 +14731,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HC_WIDE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 4909,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "-1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f3dd188b53",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "2bc42892db",
+   "last_date": "2026-12-04",
+   "status": "rollback",
+   "owner": "kernels/cuda",
+   "note": "dec2: the 9..16-token hc read up step in one pass (wide16 build); 0: in slices of 8",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HEAD_ALIAS_TEST_MOVE",
    "backends": [
     "cuda-hip"
@@ -14682,6 +14875,133 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HEAD_IL16",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/vhead_q6k16.cu",
+     "line": 208,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "53995a8543",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "53995a8543",
+   "last_date": "2026-12-04",
+   "status": "rollback",
+   "owner": "core",
+   "note": "dec2: the 9..16-row verify head on the il kernel (wide16 build); 0: in slices",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HEAD_IL16_MINB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/vhead_q6k16.cu",
+     "line": 182,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "4",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "258549f0f3",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "258549f0f3",
+   "last_date": "2026-12-04",
+   "status": "research",
+   "owner": "core",
+   "note": "dec2: 1 = no minimum-blocks bound on the 2-rows-a-warp 9..16-column head kernel (default 4 blocks an SM); bitwise either way",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HEAD_IL16_PF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/vhead_q6k16.cu",
+     "line": 265,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "kernels/cuda",
+   "note": "dec2: 0 = the 9..16-column head without the weight loads first (il16_q6k_kernel); 2 = the 2-blocks-an-SM bound; bitwise either way",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HEAD_IL16_ROWS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/vhead_q6k16.cu",
+     "line": 177,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "2",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "53995a8543",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "53995a8543",
+   "last_date": "2026-12-04",
+   "status": "research",
+   "owner": "core",
+   "note": "dec2: the il16 head rows a block",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HEAD_MIX_MULTI",
    "backends": [
     "cuda-hip",
@@ -14779,6 +15099,72 @@
    "status": "research",
    "owner": "core",
    "note": "[reviewed] Part of PR off-switch set measured on AMD; no explicit verdict for this switch. [phaseA-tests/pr-priorities/RESULTS-AMD.md:57]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HEAD_ONECALL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 233,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f3dd188b53",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "f3dd188b53",
+   "last_date": "2026-12-04",
+   "status": "research",
+   "owner": "core",
+   "note": "dec2: the wide verify head as one call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HEAD_WIDE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 211,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f3dd188b53",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "59296a1e69",
+   "last_date": "2026-12-05",
+   "status": "research",
+   "owner": "core",
+   "note": "dec2: the wide verify head path (gated by the build)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -42013,6 +42399,105 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MMVF_ROWS16",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_bf16.cu",
+     "line": 400,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d1ea50d793",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "d1ea50d793",
+   "last_date": "2026-12-05",
+   "status": "rollback",
+   "owner": "kernels/cuda",
+   "note": "dec2: BF16 GEMV of 7..16 activation rows through the rows kernel (CUDA sm_86, q4_lite); 0: the multi kernel",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MMVF_ROWS16_LO",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_bf16.cu",
+     "line": 354,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "7",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "529ec431bf",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "529ec431bf",
+   "last_date": "2026-12-05",
+   "status": "research",
+   "owner": "kernels/cuda",
+   "note": "dec2: the fewest rows that take the BF16 rows kernel (default 7)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MMVF_ROWS16_RPB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_bf16.cu",
+     "line": 379,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d1ea50d793",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "529ec431bf",
+   "last_date": "2026-12-05",
+   "status": "research",
+   "owner": "kernels/cuda",
+   "note": "dec2: the BF16 rows kernel rows a block (1, 2, 4)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MMVQ_A2",
    "backends": [
     "sycl"
@@ -43138,6 +43623,39 @@
    "status": "research",
    "owner": "core",
    "note": "[auto] off unless set, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MTP_HC_Q8",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 335,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "eda6e3b206",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "5806d319a3",
+   "last_date": "2026-12-05",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "dec2: 1 = the MTP draft layer hc reads on Q8_0 copies (changes the drafts and the output; prose +2.7%, refactor -4.8% on a 3090)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -60083,6 +60601,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QSA_SCORES_WIDE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_select.cu",
+     "line": 1679,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/qsa_select.cu",
+     "line": 1684,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d869db11f2",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "c163c1496d",
+   "last_date": "2026-12-04",
+   "status": "rollback",
+   "owner": "kernels/cuda",
+   "note": "dec2: the wide window QSA block scores in one pass (wide16 build); 0: the kernels before",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QSA_SLOTS",
    "backends": [
     "cuda-hip"
@@ -61426,6 +61983,44 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ROUTER_FUSE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 2503,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/kernels/router_fuse_parity.cpp",
+     "line": 35
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "fbb2be1e33",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "9464485985",
+   "last_date": "2026-12-05",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "dec2: 1 = a one-row window router GEMV + top-8 + plan in one launch (bitwise; -1% plain on a 3090, so off)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ROUTE_DUMP",
    "backends": [
     "cuda-hip"
@@ -61497,6 +62092,67 @@
    "status": "opt-in",
    "owner": "core",
    "note": "[auto] documented for users (docs/AMD_HIP.md:586)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ROUTE_PF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 2637,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "dec2: 1 = the 1..4-row router plans with their slot / address lookups prefetched (q4_lite, CUDA sm_86); bitwise (route_pf_parity); the kernel is faster (T1 4.49 -> 3.88 us) but decode 0.3-0.5% slower on a 3090 (the shared expert overlap), so off",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ROUTE_PLAN16",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 2460,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "adc5afde5d",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "adc5afde5d",
+   "last_date": "2026-12-05",
+   "status": "rollback",
+   "owner": "kernels/cuda",
+   "note": "dec2: 9..16 router rows routed and planned in one launch (wide16 build, CUDA sm_86); 0: the two launches",
    "retire_after": "",
    "retired_in": ""
   },

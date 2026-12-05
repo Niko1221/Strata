@@ -46,6 +46,7 @@
 #include "strata/kernels/native_router.hpp"
 #ifdef STRATA_Q4_OPT
 #include "strata/core/q4_opt.hpp"
+#include "strata/kernels/window_limits.hpp"
 #endif
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/router_top10.hpp"
@@ -209,6 +210,26 @@ inline bool head_wide_on() {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
     static const bool on = [] { const char* v = std::getenv("STRATA_HEAD_WIDE"); return v == nullptr || v[0] != '0'; }();
     return on;
+#else
+    return false;
+#endif
+}
+// dec2: the window's PLE post-ops in one pass (STRATA_DF_PLE) by default on CUDA sm_86 in the q4_lite wide build:
+// native_ple_postops_batch_snap is bitwise the per-token loop for 2..16 rows (verify_batch_parity); STRATA_DF_PLE=0/1 decides
+inline bool df_ple_default() {   // per device (a layer split can mix cards)
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && STRATA_VERIFY_MAX_T > 8
+    if (!strata::core::q4_opt_enabled()) return false;
+    static int ok[64] = {};   // 0 unknown, 1 yes, -1 no
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    if (ok[dev] == 0) {
+        int ma = 0, mi = 0;
+        const bool good = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                          cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        if (!good) (void) cudaGetLastError();
+        ok[dev] = good && ma == 8 && mi == 6 ? 1 : -1;
+    }
+    return ok[dev] > 0;
 #else
     return false;
 #endif
@@ -880,6 +901,7 @@ Verifier::~Verifier() {
     if (arena_) cudaFree(arena_);
     if (mk_counters_) cudaFree(mk_counters_);
     if (hcount_d_) cudaFree(hcount_d_);
+    if (rfcnt_d_) cudaFree(rfcnt_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
 #ifdef STRATA_WITH_LOOP
                      h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_cd_omega_};
@@ -1355,6 +1377,15 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return false;
     }
     cudaMemset(arena_, 0, count.used);
+#ifdef STRATA_Q4_OPT
+    if (rfcnt_d_ == nullptr && strata::kernels::router_aux_plan_t1_on()) {   // dec2: the fused one-row router's counter
+        if (cudaMalloc((void**) &rfcnt_d_, 64) != cudaSuccess || cudaMemset(rfcnt_d_, 0, 64) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (rfcnt_d_) cudaFree(rfcnt_d_);
+            rfcnt_d_ = nullptr;
+        }
+    }
+#endif
     if (hflag_out_d_ != nullptr && hcount_d_ == nullptr) {   // the overlapped split's hand-off counter
         if (cudaMalloc((void**) &hcount_d_, 64) != cudaSuccess) { err = "verify: hand-off counter allocation failed"; return false; }
         cudaMemset(hcount_d_, 0, 64);
@@ -2017,14 +2048,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     return false;
                 }
             }
-            // STRATA_DF_PLE (opt-in: STRATA_DF_PLE=1): the window's post-projection steps in one pass, bitwise the per-token loop
+            // STRATA_DF_PLE (opt-in: STRATA_DF_PLE=1; dec2: the default on sm_86 in the q4_lite wide build): the window's post-projection steps in one pass, bitwise the per-token loop
             // below (the norms divide at run time as its norms do; the history advances token by token), which also
             // writes the commit's history snapshots.  Scratch: layer 0's expert rows, combined by now, and the
             // hyper-connection read's `lo_`, which the read below rewrites.
-            static const bool ple_post_env = [] {
+            static const int ple_post_set = [] {   // the variable once; the default per device (df_ple_default)
                 const char* e = std::getenv("STRATA_DF_PLE");
-                return e != nullptr && std::atoi(e) != 0;
+                return e != nullptr ? (std::atoi(e) != 0 ? 1 : 0) : -1;
             }();
+            const bool ple_post_env = ple_post_set >= 0 ? ple_post_set == 1 : df_ple_default();
             const bool ple_post = ple_batch_kv && ple_post_env && !batch_rec_;
             // #783 PR-g (stuchapin909): the window's residual writes in one launch (STRATA_NO_MULTI_GR=1: per token)
             const bool multi_write = !ple_post && dec_batch && !g_no_multi_gr && n > 1;
@@ -3063,6 +3095,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
 #endif
             try {
+#ifdef STRATA_Q4_OPT
+                // dec2: a one-row window's router GEMV + shared gate row + top-8 + plan in one launch (router_aux_plan_t1)
+                if (n == 1 && NE == 256 && K == 8 && w_sgi != nullptr && rfcnt_d_ != nullptr && ar_on() && !rs_on_ &&
+                    hits_.d_res != nullptr && route_and_plan_256x8_supported() &&
+                    router_aux_plan_t1(mixed_ + tb * N, (const uint16_t*) w_router->data, logits_ + tb * NE,
+                                       (const uint16_t*) w_sgi->data, sh_g_ + tb, (int) N, (int) NE, rfcnt_d_,
+                                       ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, hits_.cache_base,
+                                       slot_off_d_, (long long) hits_.blob,
+                                       plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs,
+                                       m_plan_err_)) {
+                    sg_ready = true;
+                    plan_fused = true;
+                } else {
+#endif
                 if (w_sgi != nullptr)
                     sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
                                                              logits_ + tb * NE, NE, N, NE, n,
@@ -3072,7 +3118,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                           NE, n, cs);
 #ifdef STRATA_Q4_OPT
                 if (NE == 256) {   // qwen4-opt: top-8 on the logits; with every expert resident the plan rides in the same launch
-                    if (ar_on() && K == 8 && n <= 8 && !rs_on_ && hits_.d_res != nullptr && route_and_plan_256x8_supported()) {
+                    if (ar_on() && K == 8 && (n <= 8 || (n <= 16 && route_and_plan_256x8_wide_on())) && !rs_on_ &&
+                        hits_.d_res != nullptr && route_and_plan_256x8_supported()) {
                         route_and_plan_256x8(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
                                              hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
                                              (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
@@ -3084,6 +3131,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 } else
 #endif
                 native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+#ifdef STRATA_Q4_OPT
+                }
+#endif
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else if (dec_batch && route_window_on()) {
             // a router the native one does not take (it is 512 x 10 only: the Coder's 256 experts) for the whole

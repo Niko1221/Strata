@@ -29,6 +29,7 @@
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 
+#include <cuda_profiler_api.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -69,6 +70,7 @@ uint16_t f16_scale_q8(uint32_t r) { return (uint16_t) ((9u << 10) | (r & 0x3FFu)
 uint16_t f16_scale_q4(uint32_t r) { return (uint16_t) ((13u << 10) | (r & 0x3FFu)); }
 
 constexpr int kFmtF16 = 0, kFmtInt8 = 1, kFmtQ4 = 2, kFmtK8V4 = 3;
+bool g_sm86 = false;   // the device is sm_86 (STRATA_ATTN_PF's kernels exist for it alone)
 const char* fmt_name(int f) { return f == kFmtF16 ? "fp16" : f == kFmtInt8 ? "int8" : f == kFmtQ4 ? "q4_0" : "k8v4"; }
 
 struct DevicePools {   // every format's pools over the same physical rows; `view` picks what a KV mode reads
@@ -265,21 +267,29 @@ struct Harness {
                 entry_same = false;
             }
         }
-        // The Daily's chunk kernel on the same inputs, into NaN-filled scratch, merged by both mergers.
+        // The Daily's chunk kernel on the same inputs, into NaN-filled scratch, merged by both mergers; on INT8 pools
+        // also its STRATA_ATTN_PF forms (daily_chunk 2..4 = PF 1..3; CUDA sm_86)
         bool daily_same = true;
         const size_t scratch_bytes = (size_t) k::qsa_decode_attn_scratch_floats(c.cap, s) * (size_t) c.n_q * 4;
+#if defined(__HIPCC__)
+        const int last_dc = 1;
+#else
+        const int last_dc = c.fmt == kFmtInt8 && g_sm86 ? 4 : 1;   // the PF kernels are built for sm_86 only
+#endif
+        for (int dc = 1; dc <= last_dc; ++dc) {
         ck(cudaMemset(scratch, 0xFF, scratch_bytes), "scratch NaN refill");
-        k::qsa_decode_attn_chunks_only(q, pools.view(c.fmt, table), ids, steps, c.cap, s, scratch, c.n_q, 1, nullptr);
+        k::qsa_decode_attn_chunks_only(q, pools.view(c.fmt, table), ids, steps, c.cap, s, scratch, c.n_q, dc, nullptr);
         for (int v2 = 0; v2 < 2; ++v2) {
             ck(cudaMemset(attn_new, 0x7F, n * 4), "attn_new refill");
             k::qsa_decode_attn_merge_only(steps, c.cap, s, scratch, attn_new, c.n_q, v2, nullptr);
             ck(cudaDeviceSynchronize(), "daily chunk sync");
             ck(cudaMemcpy(b.data(), attn_new, n * 4, cudaMemcpyDeviceToHost), "daily chunk output");
             if (std::memcmp(a.data(), b.data(), n * 4) != 0) {
-                std::printf("FAIL Daily chunk kernel + %s differs from upstream reference\n",
+                std::printf("FAIL Daily chunk kernel %d + %s differs from upstream reference\n", dc,
                             v2 ? "attn_merge_v2_kernel" : "attn_merge_kernel");
                 daily_same = false;
             }
+        }
         }
         return same && nan == 0 && entry_same && daily_same;
     }
@@ -298,10 +308,18 @@ void bench(Harness& hx, std::mt19937& rng) {
     for (int64_t cap : {(int64_t) 2051, (int64_t) 32768})
     for (int fmt : {kFmtQ4, kFmtInt8, kFmtF16}) {
         for (int n_q : {1, 2, 3, 4}) {
-            for (int width : {64, 2051, 16384, 31000, 32768}) {
+            for (int width : {64, 512, 2051, 16384, 31000, 32768}) {
                 Case c;
                 c.fmt = fmt;
                 if (width > cap) continue;
+                // QSA_BENCH_ONLY=FMT,CAP,NQ,WIDTH (for a profiler): that shape only
+                if (const char* only = std::getenv("QSA_BENCH_ONLY")) {
+                    char want[96], have[96];
+                    std::snprintf(want, sizeof want, "%s", only);
+                    std::snprintf(have, sizeof have, "%s,%lld,%d,%d", fmt_name(fmt), (long long) cap, n_q, width);
+                    if (std::strcmp(want, have) != 0) continue;
+                    ck(cudaProfilerStart(), "profiler start");   // ncu --profile-from-start off: this shape's launches only
+                }
                 c.cap = cap;
                 c.n_q = n_q;
                 c.widths.assign((size_t) n_q, width);
@@ -309,7 +327,9 @@ void bench(Harness& hx, std::mt19937& rng) {
                 ck(cudaDeviceSynchronize(), "bench prepare");
                 double us_ch[3] = {};
                 for (int arm = 0; arm < 3; ++arm) {   // B1 -> A -> B2: Daily, upstream, Daily chunk kernel
-                    const int daily = arm == 1 ? 0 : 1;
+                    // QSA_BENCH_DAILY=N: the B arms' daily_chunk (2..4: the STRATA_ATTN_PF kernels, int8)
+                    static const int bd = std::getenv("QSA_BENCH_DAILY") ? std::atoi(std::getenv("QSA_BENCH_DAILY")) : 1;
+                    const int daily = arm == 1 ? 0 : (fmt == kFmtInt8 ? bd : 1);
                     auto chunks = [&] {
                         k::qsa_decode_attn_chunks_only(hx.q, hx.pools.view(fmt, hx.table), hx.ids, hx.steps, c.cap,
                                                        hx.s, hx.scratch, n_q, daily, nullptr);
@@ -373,6 +393,7 @@ int main(int argc, char** argv) {
     cudaDeviceProp prop{};
     ck(cudaGetDeviceProperties(&prop, device), "cudaGetDeviceProperties");
     std::printf("qsa_merge_daily_parity on device %d (%s, %d.%d)\n", device, prop.name, prop.major, prop.minor);
+    g_sm86 = prop.major == 8 && prop.minor == 6;
 
     std::mt19937 rng(20261004u);
     Harness hx;

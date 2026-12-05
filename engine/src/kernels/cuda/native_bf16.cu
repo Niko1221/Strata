@@ -347,6 +347,14 @@ __global__ void bf16_f32_mmvf_rows_kernel(const float* __restrict__ x, int64_t l
                     if (k < n_tok) y[(size_t) k * ldy + o0 + r] = acc[r][k];
 }
 
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && STRATA_VERIFY_MAX_T > 8
+// dec2: the fewest activation rows that take the rows kernel by default (STRATA_MMVF_ROWS16_LO, default 7: the multi kernel's
+// 7..8-row instance (MAX 8, not exact) is the slow one - rental 3090, 2048 -> 256: 12.4 / 13.2 us vs 8.7 / 8.8; 4..6 rows stay)
+static int mmvf_rows_lo() {
+    static const int lo = [] { const char* v = std::getenv("STRATA_MMVF_ROWS16_LO"); const int x = v ? std::atoi(v) : 7; return x >= 2 && x <= 9 ? x : 7; }();
+    return lo;
+}
+#endif
 template <int B>
 void launch_rows(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int n_in, int n_out, int n_tok,
                  cudaStream_t st, const uint16_t* w_aux = nullptr, float* y_aux = nullptr, int64_t ldy_aux = 0) {
@@ -366,9 +374,42 @@ void launch_rows(const float* x, int64_t ldx, const uint16_t* w, float* y, int64
         else bf16_f32_mmvf_rows_kernel<B, 8, RPB, true><<<nb, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok);
         return;
     }
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && STRATA_VERIFY_MAX_T > 8
+    if (n_tok > 8 || (w_aux == nullptr && n_tok >= mmvf_rows_lo())) {   // dec2 (mmvf_rows16_on); output rows a block: STRATA_MMVF_ROWS16_RPB (1, 2, 4)
+        static const int rpb = [] { const char* v = std::getenv("STRATA_MMVF_ROWS16_RPB"); const int r = v ? std::atoi(v) : 0; return r == 1 || r == 2 || r == 4 ? r : 0; }();
+        const int r = rpb != 0 ? rpb : (n_out <= 1024 ? 2 : 4);
+#define DEC2_ROWS(NTV) \
+        if (r == 1) bf16_f32_mmvf_rows_kernel<B, NTV, 1><<<(unsigned) n_out, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok); \
+        else if (r == 2) bf16_f32_mmvf_rows_kernel<B, NTV, 2><<<(unsigned) ((n_out + 1) / 2), B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok); \
+        else bf16_f32_mmvf_rows_kernel<B, NTV, RPB><<<nb, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok);
+        if (n_tok > 8) { DEC2_ROWS(16) } else { DEC2_ROWS(8) }
+#undef DEC2_ROWS
+        return;
+    }
+#endif
     if (n_tok <= 4) bf16_f32_mmvf_rows_kernel<B, 4, RPB><<<nb, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok);
     else bf16_f32_mmvf_rows_kernel<B, 8, RPB><<<nb, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok);
 }
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && STRATA_VERIFY_MAX_T > 8
+// dec2: 9..16 activation rows through the rows kernel (4 output rows a block, the activations read once for them) instead of
+// bf16_f32_mmvf_multi_kernel<N, T> (one output row a block, every block reading all T rows): per output the same pairs, the
+// same two __fmaf_rn a pair, the same warp and block sums - bitwise (mmvf_rows16_parity).  CUDA sm_86, q4_lite, a wide
+// build; STRATA_MMVF_ROWS16=0: the multi kernel.
+static bool mmvf_rows16_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MMVF_ROWS16");
+        if ((v != nullptr && v[0] == '0') || !strata::core::q4_opt_enabled()) return false;
+        int dev = 0, ma = 0, mi = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return ma == 8 && mi == 6;
+    }();
+    return on;
+}
+#endif
 
 void mmvf_chk_report() {
     unsigned long long h[8] = {};
@@ -537,6 +578,8 @@ __global__ void bf16_f32_mmvf_multi_aux_cta_kernel(const float* __restrict__ x, 
 }
 #endif   // STRATA_Q4_OPT
 
+int bf16_mmvf_fast_mode() { return mmvf_fast(); }
+
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream) {
@@ -625,6 +668,25 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
             throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(result));
         return;
     }
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && STRATA_VERIFY_MAX_T > 8
+    if (n_tok >= mmvf_rows_lo() && n_out >= 64 && mmvf_rows16_on()) {
+        const int ni = (int) n_in, no = (int) n_out;
+        switch (mmvf_block_size(n_in)) {
+            case 32: launch_rows<32>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
+            case 64: launch_rows<64>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
+            case 96: launch_rows<96>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
+            case 128: launch_rows<128>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
+            case 160: launch_rows<160>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
+            case 192: launch_rows<192>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
+            case 224: launch_rows<224>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
+            default: launch_rows<256>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
+        }
+        const cudaError_t result = cudaGetLastError();
+        if (result != cudaSuccess)
+            throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi rows16: ") + cudaGetErrorString(result));
+        return;
+    }
+#endif
     // 9..16 rows (wide builds only): one exact instantiation per row count, each row's dot independent of the others.  7 and 8
     // rows stay with the default case below, the instantiation they always had.
 #if STRATA_VERIFY_MAX_T > 8

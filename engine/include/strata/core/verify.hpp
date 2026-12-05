@@ -670,6 +670,7 @@ private:
     uint32_t* hflag_out_h_ = nullptr;    ///< ... and the outgoing one's
     uint32_t* hflag_out_d_ = nullptr;
     uint32_t* hcount_d_ = nullptr;       ///< handoff_publish's block counter (device memory)
+    unsigned* rfcnt_d_ = nullptr;        ///< dec2 router_aux_plan_t1's block counter (device memory, left zero)
     uint32_t* herr_h_ = nullptr;         ///< the bounded hand-off wait gave up (mapped; the reading stage's)
     uint32_t* herr_d_ = nullptr;
     uint32_t* hdrop_h_ = nullptr;        ///< STRATA_TEST_HANDOFF_DROP: the writing stage withholds its flag (mapped)

@@ -89,6 +89,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/kv_q4.cu
                           src/kernels/cuda/fused_gr.cu
                           src/kernels/cuda/vhead_q6k16.cu
+                          src/kernels/cuda/route_plan16.cu
                           src/kernels/cuda/cvec.cu
                           src/kernels/cuda/qsa_decode_attn.cu
                           src/kernels/cuda/qsa_prompt_attn.cu
@@ -269,6 +270,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       src/kernels/cuda/native_gdn.cu
       src/kernels/cuda/native_gr_postops.cu
       src/kernels/cuda/native_router.cu
+      src/kernels/cuda/route_plan16.cu
       src/kernels/cuda/native_gdn_preprocess.cu
       src/kernels/cuda/native_qsa.cu
       src/kernels/cuda/native_rope.cu
@@ -1179,6 +1181,31 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(gdn_ab_wide_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(gdn_ab_wide_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME gdn_ab_wide_parity COMMAND gdn_ab_wide_parity)
+  # a one-row window's router GEMV + top-8 + plan in one launch against the two launches it replaces (bitwise), and their time
+  add_executable(router_fuse_parity src/kernels/router_fuse_parity.cpp)
+  target_include_directories(router_fuse_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(router_fuse_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME router_fuse_parity COMMAND router_fuse_parity)
+  # 9..16 rows routed (256 x 8) and planned in one launch against the two launches they replace (bitwise), and their time
+  # dec2: the 1..4-row router plans with their lookups prefetched (STRATA_ROUTE_PF) against the kernels without, bitwise
+  add_executable(route_pf_parity src/kernels/route_pf_parity.cpp)
+  target_include_directories(route_pf_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(route_pf_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME route_pf_parity COMMAND route_pf_parity)
+  add_executable(route_plan16_parity src/kernels/route_plan16_parity.cpp)
+  target_include_directories(route_plan16_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(route_plan16_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME route_plan16_parity COMMAND route_plan16_parity)
+  # 9..16-row BF16 GEMVs through the rows kernel against the multi kernel they replace (bitwise), and their time
+  add_executable(mmvf_rows16_parity src/kernels/mmvf_rows16_parity.cpp)
+  target_include_directories(mmvf_rows16_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(mmvf_rows16_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME mmvf_rows16_parity COMMAND mmvf_rows16_parity)
+  # the 1..5-token hyper-connection read (plain decode, MTP windows) against the kernels it replaces (bitwise), and its time
+  add_executable(hc_small_parity src/kernels/hc_small_parity.cpp)
+  target_include_directories(hc_small_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(hc_small_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME hc_small_parity COMMAND hc_small_parity)
   # STRATA_HC_PERSIST=1: the persistent hyper-connection read against the default multi read (bounded, two runs bitwise),
   # and with the variable unset it never runs (a skip where the card cannot hold its 80 blocks, and on CUDA)
   add_executable(hc_persist_parity src/kernels/hc_persist_parity.cpp)

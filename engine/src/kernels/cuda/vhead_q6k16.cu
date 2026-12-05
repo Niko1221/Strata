@@ -173,13 +173,111 @@ __global__ void il16_q6k_kernel(const Q6KBlock* __restrict__ w, const int* __res
     }
 }
 
+// dec2: a row of 2048 inputs is 8 Q6_K blocks; the warp loads all 8 blocks' weights of its 2 rows before the first dot
+// (il16_q6k_kernel has one block's loads in flight at a time: ~230 GB/s), then computes in il16_q6k_kernel's order -
+// acc[v] = block v, then v + 4; sum = acc0 + acc1 + acc2 + acc3; the same butterfly - so every value is the same
+// (vhead_q6k16_parity).  The default for 2048 inputs; STRATA_HEAD_IL16_PF=0 keeps il16_q6k_kernel, =2 / =3 force the
+// bound.  Home 3090 (350 W), 248320 rows, ms a call for 9..16 columns, il16_q6k_kernel -> this at 3 blocks an SM:
+// 1.24 1.27 1.43 1.48 1.64 1.63 1.80 1.85 -> 1.24 1.20 1.26 1.32 1.53 1.57 1.67 1.64 (2 blocks an SM: 1.25 1.25 1.36 1.36
+// 1.59 1.57 1.69 1.67).  15 columns takes 2 (at 3, ptxas used a 24-byte stack).  Built for sm_86 only (the head's card).
+struct W6raw { int vl, vh; int8_t sc0, sc1; half d; };
+template <int NC, int R, int MINB>
+__launch_bounds__(4 * WARP, MINB)
+__global__ void il16_q6k_pf_kernel(const Q6KBlock* __restrict__ w, const int* __restrict__ xq, const float* __restrict__ xd,
+                                   float* __restrict__ y, int n_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 860
+    return;   // launched on sm_86 only (vhead_q6k16_supported)
+#else
+    constexpr int BPR = 8;   // n_in 2048
+    const int lane = int(threadIdx.x) & (WARP - 1);
+    const X16<NC> x{xq, xd};
+    const int kqs = lane;
+    const int bq8_offset = 4 * (kqs / 16) + (kqs % 16) / 8;
+    const int scale_offset = 8 * (kqs / 16) + (kqs % 16) / 4;
+    const int vh_shift = 2 * ((kqs % 16) / 8);
+    const int qh_idx = 8 * (kqs / 16) + kqs % 8;
+    const int grp = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5);
+    const int row0 = grp * R;
+    if (row0 >= n_out) return;
+    W6raw wr[R][BPR];
+#pragma unroll
+    for (int i = 0; i < R; ++i) {
+        const Q6KBlock* wrow = w + std::size_t(min(row0 + i, n_out - 1)) * BPR;
+#pragma unroll
+        for (int b = 0; b < BPR; ++b) {
+            const Q6KBlock* blk = wrow + b;
+            wr[i][b].vl = load_int_b2(blk->ql, kqs);
+            wr[i][b].vh = load_int_b2(blk->qh, qh_idx);
+            wr[i][b].sc0 = blk->scales[scale_offset];
+            wr[i][b].sc1 = blk->scales[scale_offset + 4];
+            wr[i][b].d = blk->d;
+        }
+    }
+    float sum[R][NC];
+#pragma unroll
+    for (int v = 0; v < 4; ++v) {
+        float acc[R][NC];
+#pragma unroll
+        for (int i = 0; i < R; ++i)
+#pragma unroll
+            for (int c = 0; c < NC; ++c) acc[i][c] = 0.0f;
+#pragma unroll
+        for (int m0 = 0; m0 < BPR; m0 += 4) {
+            const int kbx = m0 + v;
+#pragma unroll
+            for (int i = 0; i < R; ++i) {
+                const W6raw& r = wr[i][kbx];
+                const int kby = kbx * 8;
+                int u[2][NC];
+                float d8[2][NC];
+#pragma unroll
+                for (int i2 = 0; i2 < 2; ++i2) {
+                    x.u(kby + bq8_offset + 2 * i2, kqs % 8, u[i2]);
+                    x.scales(kby + bq8_offset + 2 * i2, d8[i2]);
+                }
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    const int uc[2] = {u[0][c], u[1][c]};
+                    const float dc[2] = {d8[0][c], d8[1][c]};
+                    acc[i][c] += q6_q8_dot_sc(r.vl, r.vh >> vh_shift, uc, r.sc0, r.sc1, __half2float(r.d), dc);
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < R; ++i)
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (v == 0) sum[i][c] = acc[i][c];
+                else sum[i][c] += acc[i][c];
+            }
+    }
+#pragma unroll
+    for (int i = 0; i < R; ++i)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float s = warp_sum(sum[i][c]);
+            if (lane == 0 && row0 + i < n_out) y[std::size_t(c) * n_out + row0 + i] = s;
+        }
+#endif
+}
+// STRATA_HEAD_IL16_PF: 0 = il16_q6k_kernel; 2 = il16_q6k_pf_kernel at 2 blocks an SM; unset or 3 = at 3 (2 at 15 columns)
+int il16_pf() {
+    static const int m = [] { const char* v = std::getenv("STRATA_HEAD_IL16_PF"); const int x = v ? std::atoi(v) : 1; return x == 2 || x == 3 ? x : x == 0 ? 0 : 1; }();
+    return m;
+}
+
 int il16_rows() {
     static const int r = [] { const char* v = std::getenv("STRATA_HEAD_IL16_ROWS"); const int x = v ? std::atoi(v) : 2; return x == 1 || x == 3 || x == 4 ? x : 2; }();
     return r;
 }
 
+// STRATA_HEAD_IL16_MINB=1: no minimum-blocks bound for the 2-rows-a-warp kernel; unset: 4 blocks an SM (128 registers).
+// At 15 / 16 columns that spills 48 / 64 bytes (the CUDA spill guard's ALLOWED entry), and is still the faster choice:
+// 3 blocks an SM, spill-free, took a 16-column head 1683 -> 1836 us (rental 3090, nsys node trace, rename prompt with
+// STRATA_SPEC_FIXED, 29 calls each).  The bound only moves registers, so every value is the same.  (MINB 5 was dropped:
+// no faster, and it spilled at 11..16 columns.)
 int il16_minb() {
-    static const int m = [] { const char* v = std::getenv("STRATA_HEAD_IL16_MINB"); const int x = v ? std::atoi(v) : 4; return x == 1 || x == 5 ? x : 4; }();
+    static const int m = [] { const char* v = std::getenv("STRATA_HEAD_IL16_MINB"); return v != nullptr && std::atoi(v) == 1 ? 1 : 4; }();
     return m;
 }
 
@@ -188,9 +286,10 @@ void launch_r(const Q6KBlock* w, const int* xq, const float* xd, float* y, int n
     const unsigned blocks = unsigned(((n_out + R - 1) / R + 3) / 4);
     switch (ncols) {
 #define STRATA_IL16(N) case N: \
-            if (R == 2 && il16_minb() == 4) il16_q6k_kernel<N, R, 4><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); \
-            else if (R == 2 && il16_minb() == 5) il16_q6k_kernel<N, R, 5><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); \
-            else il16_q6k_kernel<N, R><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); \
+            if constexpr (R == 2) { \
+                if (il16_minb() == 4) il16_q6k_kernel<N, R, 4><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); \
+                else il16_q6k_kernel<N, R><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); \
+            } else il16_q6k_kernel<N, R><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); \
             break;
         STRATA_IL16(9) STRATA_IL16(10) STRATA_IL16(11) STRATA_IL16(12)
         STRATA_IL16(13) STRATA_IL16(14) STRATA_IL16(15) STRATA_IL16(16)
@@ -235,6 +334,20 @@ bool vhead_q6k16(const void* w, const void* x_q8_1, void* x_il, float* y, int n_
     const int n_total = nb * 8 * ncols;
     il16_interleave_kernel<<<unsigned((n_total + 255) / 256), 256, 0, s>>>(static_cast<const Q81Block*>(x_q8_1), q, d, nb, n_total);
     const auto* wb = static_cast<const Q6KBlock*>(w);
+    if (il16_pf() != 0 && n_in == 2048 && il16_rows() == 2) {
+        const unsigned blocks = unsigned(((n_out + 1) / 2 + 3) / 4);
+        switch (ncols) {
+#define STRATA_IL16PF(N) case N: \
+            if (il16_pf() == 2) il16_q6k_pf_kernel<N, 2, 2><<<blocks, 4 * WARP, 0, s>>>(wb, q, d, y, n_out); \
+            else il16_q6k_pf_kernel<N, 2, (N == 15 ? 2 : 3)><<<blocks, 4 * WARP, 0, s>>>(wb, q, d, y, n_out); \
+            break;
+            STRATA_IL16PF(9) STRATA_IL16PF(10) STRATA_IL16PF(11) STRATA_IL16PF(12)
+            STRATA_IL16PF(13) STRATA_IL16PF(14) STRATA_IL16PF(15) STRATA_IL16PF(16)
+#undef STRATA_IL16PF
+            default: break;
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
     switch (il16_rows()) {   // rows a warp (STRATA_HEAD_IL16_ROWS, default 2): every choice is the same bits, only speed
         case 1: launch_r<1>(wb, q, d, y, n_in, n_out, ncols, s); break;
         case 3: launch_r<3>(wb, q, d, y, n_in, n_out, ncols, s); break;
