@@ -6740,6 +6740,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
         err = "verify: pipelined window not prepared (capture_all)";
         return false;
     }
+    sentinel_armed_ = false;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     const Clock::time_point t0 = Clock::now();
     last_batch_ = false;
@@ -6794,7 +6795,14 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
             return false;
         }
     }
-    if (hflag_out_h_ != nullptr || herr_h_ != nullptr || hdrop_h_ != nullptr) {
+#ifdef STRATA_WITH_LOOP
+    const bool sentinel_ok = !cyclic();
+#else
+    constexpr bool sentinel_ok = true;
+#endif
+    sentinel_armed_ = sentinel_ok && le_ == g_->n_layers && h_out_ != nullptr && T > 0;
+    if (sentinel_armed_) ((volatile int32_t*) h_out_)[T - 1] = -1;
+    if (hflag_out_h_ != nullptr || herr_h_ != nullptr || hdrop_h_ != nullptr || sentinel_armed_) {
         if (hflag_out_h_ != nullptr) *(volatile uint32_t*) hflag_out_h_ = 0u;
         if (herr_h_ != nullptr) *(volatile uint32_t*) herr_h_ = 0u;
         if (hdrop_h_ != nullptr) *(volatile uint32_t*) hdrop_h_ = (g_test_drop > 0 && windows + 1 == g_test_drop) ? 1u : 0u;
@@ -6803,16 +6811,26 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     }
     const cudaError_t le = cudaGraphLaunch(exec_[sl][T], cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
-    if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+    if (le != cudaSuccess) {
+        sentinel_armed_ = false;
+        if (peer_autonomous_) (void) release_gpu_waits(1000);
+        err = std::string("verify: launch: ") + cudaGetErrorString(le);
+        return false;
+    }
     if (fl_prof_) cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
     if (pl_R_copy_ && pl_R_pin_ != nullptr && le_ == g_->n_layers)
         cudaMemcpyAsync(pl_R_pin_, final_R_all(), (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
                         cudaMemcpyDeviceToHost, cs_);
-    if (cudaEventRecord(ev_done_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
+    if (cudaEventRecord(ev_done_, cs_) != cudaSuccess) {
+        sentinel_armed_ = false;
+        err = "verify: event record failed";
+        return false;
+    }
     (void) cudaStreamQuery(cs_);   // WDDM: submit now
     pl_graph_launched = true;
     if (ar_on() && !ar_flag_raised) {
         if (!raise_ar_ple()) {
+            sentinel_armed_ = false;
             (void) release_gpu_waits(1000);
             return false;
         }
@@ -6945,7 +6963,9 @@ bool Verifier::done(std::string& err) {
     const bool wait_flag_out = hflag_out_h_ != nullptr && *(volatile uint32_t*) hflag_out_h_ == 0u;
     const bool wait_flag_in = hflag_in_h_ != nullptr && *(volatile uint32_t*) hflag_in_h_ == 0u &&
                               (herr_h_ == nullptr || *(volatile uint32_t*) herr_h_ == 0u);
-    if (wait_flag_out || wait_flag_in) {
+    const bool wait_out = sentinel_armed_ && fl_T_ > 0 && h_out_ != nullptr &&
+                          ((volatile int32_t*) h_out_)[fl_T_ - 1] < 0;
+    if (wait_flag_out || wait_flag_in || wait_out) {
         const double now = now_ms();
         if (now - fl_flush_ms_ <= 2.0 && now - fl_since_ms_ <= 20000.0) {
             strata_cpu_pause();
@@ -6975,6 +6995,7 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     fl_active_ = false;
+    sentinel_armed_ = false;
     if (fl_prof_) accumulate_profile(prof_pin_);
     ++windows;
     trace_ev("DONE (pipelined)", -1, -1, (int64_t) (now_ms() - fl_launch_ms_));
@@ -6999,7 +7020,7 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     return true;
 }
 
-bool Verifier::pl_commit_async(int n_keep, std::string& err) {
+bool Verifier::pl_commit_async(int n_keep, std::string& err, bool flush) {
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
     if (commit_exec_ == nullptr || ev_commit_ == nullptr) { err = "verify: pipelined commit not prepared"; return false; }
@@ -7016,7 +7037,7 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
     const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
     if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
     if (cudaEventRecord(ev_commit_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
-    (void) cudaStreamQuery(cs_);
+    if (flush) (void) cudaStreamQuery(cs_);
     commit_live_ = true;
     if (ple_stage())
         for (int t = 0; t < n_keep; ++t) {
