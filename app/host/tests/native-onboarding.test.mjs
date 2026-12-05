@@ -215,3 +215,19 @@ test('picture readiness: Qwen needs strata-vision in the engine folder',()=>{
  assert.deepEqual(withReader.map(f=>f.sizes[0].images),[true,false]);
  assert.equal(markPictures(null,true),null);
 });
+
+test('prepare and load shows loading rather than the finished install while health is pending',async()=>{
+ const f=nativeFixture();try{
+  await f.control.refresh();f.setHealthWait(true);
+  const started=f.control.operation('install',{family:'qwen',model:'IQ2_XS',loadAfter:true});
+  for(let n=0;n<400&&!f.hasPendingHealth();n++)await new Promise(r=>setTimeout(r,10));
+  assert.ok(f.hasPendingHealth(),'the fixture reached the engine health check');
+  const loading=f.control.state().jobs.find(j=>j.id===started.id);
+  assert.equal(loading.state,'running');
+  assert.equal(loading.summary,'Loading the model…');
+  assert.equal(loading.step,'loading-model','the UI needs the load phase, not stale installer progress');
+  f.releaseHealth();
+  const done=await finishJob(f.control,started.id);
+  assert.equal(done.state,'done',done.error);
+ }finally{f.releaseHealth();await f.cleanup();}
+});
