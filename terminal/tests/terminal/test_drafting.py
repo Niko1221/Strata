@@ -758,6 +758,35 @@ class WhatTheEngineSaid(unittest.TestCase):
         self.assertEqual(drafting.engine_info(["--draft", "dfly", "--draft-max", "4"])["drafting"], "dfly")
         self.assertEqual(drafting.engine_info(["--draft", "dfly", "--draft-max", "0"])["drafting"], "off")
 
+    # the engine's own lines when it starts without the MTP layer its arguments named (src/program/generate.cpp)
+    SHORT = ("strata generate: short of GPU memory: CUDA1: 1.80 GiB is free, and the draft layer (0.90 GiB), the head (0.40 GiB) and a working cache "
+             "need about 3.03 GiB: this start runs without the draft layer (decode is slower; STRATA_MTP_KEEP=1 keeps it)\n")
+    NO_SPEC = "strata generate: --mtp is ignored without --spec T (T >= 2)\n"
+
+    def test_the_engine_dropping_the_mtp_layer_wins_over_the_arguments(self):
+        for log in (self.SHORT, self.NO_SPEC):
+            self.assertEqual(drafting.engine_info(["--mtp", "/m", "--spec", "3"], "strata generate: layer split across 2 GPUs\n" + log)["drafting"], "off")
+        self.assertTrue(drafting.engine_dropped_mtp(self.SHORT).startswith("short of GPU memory: CUDA1: 1.80 GiB is free"))
+        self.assertEqual(drafting.engine_dropped_mtp("strata mtp: draft layer loaded (native Q8_0/Q8_0), 926 MiB of VRAM\n"), "")
+        self.assertEqual(drafting.engine_info(["--mtp", "/m"], "strata mtp: draft layer loaded (native Q8_0/Q8_0)\n")["drafting"], "mtp")
+
+    def test_a_start_that_announced_the_mtp_says_when_it_runs_without_it(self):
+        none_in_args = drafting.mtp_missing_line("mtp", ["--pack", "/p", "--spec", "2"])
+        self.assertIn("no --mtp", none_in_args)
+        self.assertIn("without it: short of GPU memory", drafting.mtp_missing_line("mtp", ["--mtp", "/m", "--spec", "3"], self.SHORT))
+        self.assertEqual(drafting.mtp_missing_line("mtp", ["--mtp", "/m", "--spec", "3"], "strata mtp: draft layer loaded\n"), "")   # it loaded: nothing to say
+        self.assertEqual(drafting.mtp_missing_line("mtp", ["--mtp", "/m", "--spec", "3"], ""), "")                                  # no engine log: the arguments are all there is
+        self.assertEqual(drafting.mtp_missing_line("", ["--spec", "2"]), "")                                                        # nothing was announced
+        self.assertEqual(drafting.mtp_missing_line("off", ["--spec", "2"]), "")
+        self.assertEqual(drafting.mtp_missing_line("mtp", ["--draft", "dflash2", "--draft-model", "/p"]), "")                       # DFlash2 has its own lines
+        drafting.remember_drafter("mtp")
+        self.assertEqual((drafting.take_drafter(), drafting.take_drafter()), ("mtp", ""))
+
+    def test_the_engine_sources_carry_the_mtp_drop_words(self):
+        src = (ROOT.parent / "engine" / "src" / "program" / "generate.cpp").read_text(encoding="utf-8")
+        self.assertIn("this start runs without the draft layer", src)
+        self.assertIn("--mtp is ignored without --spec", src)
+
     def test_summary_line(self):
         self.assertEqual(drafting.summary_line(drafting.Decision("auto", "mtp")), "Drafting: MTP")
         self.assertEqual(drafting.summary_line(drafting.Decision("dflash2", "dflash2")), "Drafting: DFlash2")

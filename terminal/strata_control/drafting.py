@@ -2001,6 +2001,32 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
 
 # --------------------------------------------------------------------------------------------------- what the engine said
 
+#: The engine's own lines when it starts without the MTP layer it was given (src/program/generate.cpp): short of graphics memory on the card that would hold it
+#: ("... this start runs without the draft layer ..."), or a draft depth below 2 ("--mtp is ignored without --spec T").
+_MTP_DROPPED = re.compile(r"^.*(?:this start runs without the draft layer|--mtp is ignored without --spec).*$", re.M)
+
+
+def engine_dropped_mtp(log_text: str) -> str:
+    """The engine's own line saying it started without the MTP layer its arguments named (without the ``strata generate: `` prefix), else ``""``."""
+    m = _MTP_DROPPED.search(str(log_text or ""))
+    return m.group(0).strip().removeprefix("strata generate: ") if m else ""
+
+
+def mtp_missing_line(announced: str, args: list[Any], log_text: str = "") -> str:
+    """One line for the start's log when the drafter announced before the start (``announced``, the Decision's drafter) was the MTP and the engine runs
+    without it: the final arguments carry no ``--mtp`` (a model whose layer is not in its arguments: the announcement is the choice, not what loads), or
+    the engine dropped the layer itself (engine_dropped_mtp).  ``""`` otherwise, and for every start that announced another drafter."""
+    if announced != "mtp":
+        return ""
+    items = [str(a) for a in args]
+    if "--draft" in items:                               # DFlash2 / DSpark / dfly: their own lines
+        return ""
+    if "--mtp" not in items:
+        return "draft layer: this start has no --mtp in the engine's arguments, so the MTP draft layer is not loaded (drafting is prompt lookup only)"
+    dropped = engine_dropped_mtp(log_text)
+    return f"draft layer: the engine started without it: {dropped}" if dropped else ""
+
+
 _ON = re.compile(r"DFlash2 drafter on\b|sfnx: DFlash2 on card 0\b")      # (the second line is the all-cards split engine's)
 
 
@@ -2070,6 +2096,21 @@ def take_note() -> str:
     return note
 
 
+_pending_drafter = ""
+
+
+def remember_drafter(drafter: str) -> None:
+    """The server calls this with the drafter it announced before the start ("Drafting: ..."), so the start can say when the engine does not run it (mtp_missing_line)."""
+    global _pending_drafter
+    _pending_drafter = drafter or ""
+
+
+def take_drafter() -> str:
+    global _pending_drafter
+    drafter, _pending_drafter = _pending_drafter, ""
+    return drafter
+
+
 def engine_info(args: list[Any], log_text: str = "", note: str = "") -> dict[str, str]:
     """The facts of one engine start for /metrics and the apps: ``drafting`` (mtp | dflash2 | dspark | off) and ``drafting_note`` (plain words, or ""): the one drafter this
     start loads (``--draft dflash2`` without ``--mtp``, ``--draft dspark``, ``--mtp`` without ``--draft``), and why it is not the one asked for. The engine's own log wins over the choice."""
@@ -2080,7 +2121,7 @@ def engine_info(args: list[Any], log_text: str = "", note: str = "") -> dict[str
     asked_dflash2 = any(items[i] == "--draft" and i + 1 < len(items) and items[i + 1] == "dflash2" for i in range(len(items)))
     asked_dspark = any(items[i] == "--draft" and i + 1 < len(items) and items[i + 1] == "dspark" for i in range(len(items)))
     fell_back = fallback_note(log_text) if asked_dflash2 else ""
-    drafter = "mtp" if "--mtp" in items else "off"
+    drafter = "mtp" if "--mtp" in items and not engine_dropped_mtp(log_text) else "off"      # the engine's own line wins over the arguments (it can start without the layer it was given)
     if asked_dflash2 and not fell_back:
         drafter = "dflash2"
     elif asked_dspark and "Skipping DSpark drafter" not in str(log_text or ""):

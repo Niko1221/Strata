@@ -1081,7 +1081,11 @@ class StrataEngine:
                 if left_out:                            # the engine kept DFlash 2 out to keep the model on the card: say it where the person reads the start (Terminal, app log)
                     print(f"[strata] {left_out}", flush=True)
             else:
-                self.info.update(drafting.engine_info(args, start_log_text(log, log_start), drafting.take_note()))
+                start_text = start_log_text(log, log_start)
+                self.info.update(drafting.engine_info(args, start_text, drafting.take_note()))
+                missing = drafting.mtp_missing_line(drafting.take_drafter(), args, start_text)
+                if missing:                             # announced "Drafting: MTP" before the start, and the engine runs without it: said where the person reads the start
+                    print(f"[strata] {missing}", flush=True)
         except Exception:                               # noqa: BLE001 - a note must never stop a start
             pass
         self.ended = False                              # READY: alive from here (restart() set it True, #344)
@@ -4050,6 +4054,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     args = shaped["args"]
     if announce:
         drafting.remember_note(decision.note)
+        drafting.remember_drafter(decision.drafter if decision.note else "")      # only a start whose "Drafting: ..." line was printed is checked against what the engine runs
         if decision.note:
             print(f"[strata] {drafting.line(decision.drafter, decision.note)}", flush=True)
             hint = drafting.fetch_hint(decision, model_name=cfg.get("model_name"), backend=backend, archs=archs, data_dir=drafting.data_dir_of(args), args=args,
