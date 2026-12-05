@@ -910,7 +910,8 @@ __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
 // compiled only then, so an engine built with STRATA_WINDOW_MAX_T=8 has exactly the kernels it had).  A window has one
 // column per row.  The wide launches read every weight once for all their columns; running 16 columns as two 8-column
 // passes (native_mmvq below does it for more than MAX_NCOLS) reads the dense weights twice and measured slower than 8 rows.
-constexpr int MAX_NCOLS = STRATA_VERIFY_MAX_T > 8 ? STRATA_VERIFY_MAX_T : 8;
+// A 32 / 64-row build (cuda/wide64-exact) keeps 16: wider calls take the MAX_NCOLS split (each column its own bits).
+constexpr int MAX_NCOLS = STRATA_VERIFY_MAX_T > 16 ? 16 : STRATA_VERIFY_MAX_T > 8 ? STRATA_VERIFY_MAX_T : 8;
 
 // Each format splits its dot product into `load` (everything that depends only on the weight block: codes,
 // unpacked scales, block scale) and `apply` (the activation loads and the original *_impl expression). `load` runs
@@ -3840,7 +3841,9 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     // Clean-room MIT coalesced INT8 Tensor Core path (sm_80+: RTX 3090 & RTX 5090):
     // Evaluates T >= min_t (default 3; STRATA_DENSE_I8_TC=0 disables; STRATA_DENSE_I8_TC_MIN_T overrides)
     // up to T=16 in a single coalesced smem-staged weight pass using mma.m16n8k32/k16.
-    if (n_out >= 1024 && ncols >= dense_i8_tc_min_t() && ncols <= 16 &&
+    // 17..kWindowMaxT columns (a 32 / 64-row build, cuda/wide64-exact): the same kernel's wide path, every column the bits
+    // of its 16-column call; the MAX_NCOLS split below would put a remainder of <= 8 columns on the dp4a kernels instead
+    if (n_out >= 1024 && ncols >= dense_i8_tc_min_t() && ncols <= STRATA_VERIFY_MAX_T &&
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
         if (dense_i8_tc_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
             strata::dispatch::kernel(strata::dispatch::kDense, 30, ggml_type, n_in, n_out, ncols);
