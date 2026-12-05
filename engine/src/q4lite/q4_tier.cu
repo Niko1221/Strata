@@ -93,29 +93,39 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     std::vector<uint32_t> by_file(n);
     std::iota(by_file.begin(), by_file.end(), 0u);
     std::sort(by_file.begin(), by_file.end(), [&](uint32_t a, uint32_t b) { return file_off[a] < file_off[b]; });
-    std::vector<uint64_t> pos(n);   // offset inside the pool (VRAM or host) the slab goes to
+    std::vector<uint64_t> pos(n);   // offset inside the pool (VRAM) or inside its pinned piece (host) the slab goes to
+    // The pinned block is allocated in pieces of at most kPinChunk: Windows refuses one cudaHostAlloc of ~10 GB
+    // even with that much RAM free. A slab never straddles two pieces.
+    constexpr uint64_t kPinChunk = 1ull << 30;
+    std::vector<uint64_t> piece_bytes;   // the size of each pinned piece
+    std::vector<uint32_t> piece(n, 0);   // the piece a host slab lives in
     {
         uint64_t pv = 0, ph = 0;
         for (uint32_t k : by_file) {
-            if (expert_in_vram[k]) { pos[k] = pv; pv += experts[k].body_bytes; }
-            else { pos[k] = ph; ph += experts[k].body_bytes; }
+            const uint64_t b = experts[k].body_bytes;
+            if (expert_in_vram[k]) { pos[k] = pv; pv += b; continue; }
+            if (piece_bytes.empty() || ph + b > kPinChunk) { piece_bytes.push_back(0); ph = 0; }
+            piece[k] = static_cast<uint32_t>(piece_bytes.size() - 1);
+            pos[k] = ph;
+            ph += b;
+            piece_bytes.back() = ph;
         }
     }
     cudaError_t e = cudaSuccess;
-    uint8_t* h_dev = nullptr;   // the device-side address of the pinned block
+    std::vector<uint8_t*> h_dev;   // the device-side address of each pinned piece
     if (vram_bytes) {
         e = cudaMalloc(reinterpret_cast<void**>(&sec4_), static_cast<size_t>(vram_bytes));
         if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (expert pool, " + std::to_string(vram_bytes >> 20) + " MiB)"); return false; }
     }
-    if (host_bytes) {
+    for (uint64_t pb : piece_bytes) {
         void* hp = nullptr;
-        e = cudaHostAlloc(&hp, static_cast<size_t>(host_bytes), cudaHostAllocPortable | cudaHostAllocMapped);
-        if (e != cudaSuccess) { err = cuda_err(e, "cudaHostAlloc (pinned experts, " + std::to_string(host_bytes >> 20) + " MiB)"); return false; }
-        h_sec4_ = static_cast<uint8_t*>(hp);
+        e = cudaHostAlloc(&hp, static_cast<size_t>(pb), cudaHostAllocPortable | cudaHostAllocMapped);
+        if (e != cudaSuccess) { err = cuda_err(e, "cudaHostAlloc (pinned experts, piece " + std::to_string(h_sec4_.size() + 1) + " of " + std::to_string(piece_bytes.size()) + ", " + std::to_string(host_bytes >> 20) + " MiB in all)"); return false; }
+        h_sec4_.push_back(static_cast<uint8_t*>(hp));
         void* dp = nullptr;
         e = cudaHostGetDevicePointer(&dp, hp, 0);
         if (e != cudaSuccess) { err = cuda_err(e, "cudaHostGetDevicePointer"); return false; }
-        h_dev = static_cast<uint8_t*>(dp);
+        h_dev.push_back(static_cast<uint8_t*>(dp));
     }
 
     // ---- read Section 4 in file order through a staging buffer (windows of up to 64 MiB), distribute the slabs
@@ -145,7 +155,7 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
                 if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (experts)"); ok = false; break; }
                 a = b;
             } else {
-                std::memcpy(h_sec4_ + pos[k], stage + (file_off[k] - w0), experts[k].body_bytes);
+                std::memcpy(h_sec4_[piece[k]] + pos[k], stage + (file_off[k] - w0), experts[k].body_bytes);
                 ++a;
             }
         }
@@ -156,14 +166,14 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
 
     // ---- tables
     std::vector<const uint8_t*> slabs(n);
-    for (size_t k = 0; k < n; ++k) slabs[k] = expert_in_vram[k] ? sec4_ + pos[k] : h_dev + pos[k];
+    for (size_t k = 0; k < n; ++k) slabs[k] = expert_in_vram[k] ? sec4_ + pos[k] : h_dev[piece[k]] + pos[k];
     e = cudaMalloc(reinterpret_cast<void**>(&d_experts), n * sizeof(ExpertDesc));
     if (e == cudaSuccess) e = cudaMemcpy(d_experts, experts.data(), n * sizeof(ExpertDesc), cudaMemcpyHostToDevice);
     if (e == cudaSuccess) e = cudaMalloc(reinterpret_cast<void**>(&slab_tab_), n * sizeof(void*));
     if (e == cudaSuccess) e = cudaMemcpy(slab_tab_, slabs.data(), n * sizeof(void*), cudaMemcpyHostToDevice);
     if (e != cudaSuccess) { err = cuda_err(e, "expert tables"); return false; }
     d_slab_ptrs = slab_tab_;
-    d_sec4 = sec4_ ? sec4_ : h_dev;   // kernels address slabs through slab_ptrs; this only has to be non-null
+    d_sec4 = sec4_ ? sec4_ : h_dev.front();   // kernels address slabs through slab_ptrs; this only has to be non-null
     expert_bytes = total;
     expert_vram_bytes = vram_bytes;
     expert_host_bytes = host_bytes;
