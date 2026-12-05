@@ -232,7 +232,7 @@ named like the package folder: `strata-engine-0.1.69-windows-x86_64-cuda-cuda13`
 * The build scripts do it: they configure with `-DSTRATA_KEEP_SYMBOLS=ON` (`engine/cmake/strata_symbols.cmake`: host code only, `-g`, or `/Z7` + `/DEBUG /OPT:REF /OPT:ICF` and no build path in the exe on
   Windows; nvcc `-G` and device debug are never used, so the machine code is the code of a build without it) and call `tools/packaging/keep_symbols.py` on the file that is about to be packaged.
   `STRATA_KEEP_SYMBOLS=0` builds without (a test build); a release build whose binary has no debug information stops. `SYMBOLS_DIR` names where the folders are written (default `<repo>/symbols`).
-  * Windows (`build_cuda_windows.py`, and the Windows scripts of a release for HIP and Inkling): `keep_symbols.py pe` copies `<exe>.pdb` after checking its GUID against the exe's CodeView record.
+  * Windows (`build_cuda_windows.py`, `build_sycl_windows.py` (icx: the host pass only, `/clang:-Xarch_host /clang:-g1`, never `/Z7`, which would reach the SYCL device compile), and the Windows scripts of a release for HIP and Inkling): `keep_symbols.py pe` copies `<exe>.pdb` after checking its GUID against the exe's CodeView record.
   * Linux (`build_cuda_linux.sh`, `build_cuda_linux_aarch64.sh`, `build_sycl_linux.sh`, `build_hip_linux.sh`): `keep_symbols.py elf` writes `<binary>.debug` (`objcopy --only-keep-debug`), strips the debug
     information from the stage copy (`--strip-debug`: the function symbols stay, as before) and links the two with `.gnu_debuglink`; it checks that `.text` and `.nv_fatbin` are byte-equal before and after.
   * Mac (`tools/packaging/mac/build_engine.sh`): `keep_symbols.py macho` makes `<binary>.dSYM` with `dsymutil`, then `strip -S` (before the owner signs).
