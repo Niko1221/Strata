@@ -1582,7 +1582,8 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
 // tree are the default's, so every output is bitwise the default kernel's (and so a single-column call's).
 // Taken for 2..4 columns, n_in a multiple of 1024 (2..8 x 1024) and an even n_out, not with STRATA_TSUM (another
 // reduction; STRATA_B6_MMVQ_ROWS has no Q8_0 kernel, b6_launch declines it first).  Device code for sm_70 and sm_86 only
-// (an empty kernel elsewhere, never launched: q8_v70_on asks for compute capability 7.0 or 8.6).
+// (an empty kernel elsewhere, never launched: q8_v70_on asks for compute capability 7.0 or 8.6 and device code compiled
+// from that architecture).
 //
 // sm_86 (RTX 3090) with the Qwen4 path (q4_opt_enabled) takes it by default (STRATA_Q8_V70=0 turns it off): the Qwen4-35B-A3B
 // UD-IQ4_XS Q8_0 projections at 2-4 columns run 0.3-3.2 us a call faster (attn_q 2048 -> 8192 T4 26.3 -> 23.1 us, shexp
@@ -1645,13 +1646,20 @@ __global__ void q8_v70_kernel(const typename F::Block* __restrict__ w_, const Q8
     }
 #endif
 }
+int g_q8v_cap[16];      // q8_v70_on's cards by ordinal: 0 unknown, 1 no kernel, 2 sm_70, 3 sm_86
+// the current card is the sm_86 one with the kernel (after q8_v70_on said yes): the pair form is measured there only
+bool q8_v70_dev_86() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) { cudaGetLastError(); return false; }
+    return g_q8v_cap[dev] == 3;
+}
 int g_q8v_force = -1;   // native_mmvq_set_q8_unroll (tests): 0 / 1 forces the unrolled Q8_0 kernel off / on (its shapes only)
 bool q8_v70_on() {
     // STRATA_Q8_V70 unset: sm_86 with the Qwen4 path; =0: off everywhere; any other value: Volta (sm_70) opt-in (sm_86 keeps
     // its rule: a switch never widens the measured configuration)
     static const int env = [] { const char* v = std::getenv("STRATA_Q8_V70"); return v == nullptr ? -1 : std::atoi(v) != 0 ? 1 : 0; }();
     if (g_q8v_force == 0 || (g_q8v_force < 0 && env == 0)) return false;
-    static int cap[16];   // the cards whose device code has the kernel: 0 unknown, 1 none, 2 sm_70, 3 sm_86
+    int* cap = g_q8v_cap;   // the cards whose device code has the kernel: 0 unknown, 1 none, 2 sm_70, 3 sm_86
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) { cudaGetLastError(); return false; }
     if (!cap[dev]) {
@@ -1660,6 +1668,17 @@ bool q8_v70_on() {
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
         cap[dev] = !ok ? 1 : (maj == 7 && mnr == 0) ? 2 : (maj == 8 && mnr == 6) ? 3 : 1;
+        if (cap[dev] != 1) {   // the body is compiled for sm_70 / sm_86 only: the code this card runs must come from that
+            // architecture (an sm_80 cubin or compute_80 PTX on a 3090 holds the empty body); ptxVersion is the virtual
+            // architecture the card's code was compiled from (binaryVersion would read 86 after a compute_80 JIT)
+            cudaFuncAttributes fa{};
+            if (cudaFuncGetAttributes(&fa, q8_v70_kernel<SmallTraits<Q80Block, 8>, 2, 2>) != cudaSuccess) {
+                cudaGetLastError();
+                cap[dev] = 1;
+            } else if (fa.ptxVersion != maj * 10 + mnr) {
+                cap[dev] = 1;
+            }
+        }
         if (cap[dev] == 2 && env == 1) std::fprintf(stderr, "strata: STRATA_Q8_V70=1: the unrolled Q8_0 GEMV for 2-4 columns on CUDA%d "
                                                             "(bitwise the default kernel)\n", dev);
     }
@@ -1695,7 +1714,8 @@ template<int NCOLS>
 bool q8_v70_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x, float* y1, float* y2, int n_in, int n_out,
                         cudaStream_t s) {
     using F = SmallTraits<Q80Block, 8>;
-    if (s26_tsum_on() || n_out % 2 != 0 || (n_in != 2048 && n_in != 4096) || !q8_v70_on()) return false;
+    // sm_86 only: Volta's STRATA_Q8_V70=1 opt-in keeps the pair call on q8_0_pair_launch, as before the pair form
+    if (s26_tsum_on() || n_out % 2 != 0 || (n_in != 2048 && n_in != 4096) || !q8_v70_on() || !q8_v70_dev_86()) return false;
     const dim3 threads(WARP, WARPS), blocks{unsigned(n_out)};   // n_out / 2 blocks a matrix
     if (n_in == 2048) q8_v70_kernel<F, NCOLS, 2, true><<<blocks, threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
     else q8_v70_kernel<F, NCOLS, 4, true><<<blocks, threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);

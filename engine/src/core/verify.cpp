@@ -445,14 +445,29 @@ bool batch_gdn_groups_on() { static const bool v = env_nonzero("STRATA_BATCH_GDN
 // launch: 8 as before, 16 on the Qwen4 build (q4_opt_enabled: windows of up to 16 rows, so 9..16 one-row slots no longer
 // fall back to a launch per slot); STRATA_BATCH_GDN_GROUPS_MAX=1..16 overrides (8: the previous launches, for an A/B).
 // The kernel and every group's arithmetic are the same at any count (batch_rows_parity), so the outputs are bitwise.
-// Gated on the build (q4_opt) only, not the card: the same kernel and per-group path on every card, bitwise.
-static int batch_gdn_groups_max() {
-    static const int v = [] {
+// The measured configuration only (PR rule): the Qwen4 build on an sm_86 card, decided per card (the verifier's device_).
+// sm_86 by device ordinal (the batch defaults' measured card), once a card
+static bool batch_dev_sm86(int dev) {
+    static strata::core::PerDeviceFlag<> sm86;   // per card: a split can put a stage on another architecture
+    return sm86.get(dev, [](int d) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return major == 8 && minor == 6;
+    });
+}
+static int batch_gdn_groups_max(int dev) {
+    static const int env = [] {
         const char* e = std::getenv("STRATA_BATCH_GDN_GROUPS_MAX");
-        const int n = e != nullptr ? std::atoi(e) : (strata::core::q4_opt_enabled() ? strata::kernels::kGdnGroupsMax : 8);
+        if (e == nullptr) return 0;
+        const int n = std::atoi(e);
         return n < 1 ? 1 : n > strata::kernels::kGdnGroupsMax ? strata::kernels::kGdnGroupsMax : n;
     }();
-    return v;
+    if (env > 0) return env;
+    return strata::core::q4_opt_enabled() && batch_dev_sm86(dev) ? strata::kernels::kGdnGroupsMax : 8;
 }
 
 // every row of a batch window is another slot's (no slot has proposal rows)
@@ -2373,7 +2388,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 }
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
-                if (batch_rec_ && g_batch_gdn_groups && te - tb <= batch_gdn_groups_max()) {
+                if (batch_rec_ && g_batch_gdn_groups && te - tb <= batch_gdn_groups_max(device_)) {
                     strata::kernels::GdnGroups gg;
                     for (int t = tb; t < te;) {
                         const int first = t;
@@ -5518,17 +5533,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
 static int batch_graph_update_keep(int dev) {
     static const int env = [] { const char* e = std::getenv("STRATA_BATCH_GRAPH_UPDATE"); return e ? std::max(0, std::atoi(e)) : -1; }();
     if (env >= 0) return env;
-    if (!strata::core::q4_opt_enabled()) return 0;
-    static strata::core::PerDeviceFlag<> sm86;   // per card: a split can put this stage on another architecture
-    return sm86.get(dev, [](int d) {
-        int major = 0, minor = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        return major == 8 && minor == 6;
-    }) ? 1 : 0;
+    return strata::core::q4_opt_enabled() && batch_dev_sm86(dev) ? 1 : 0;
 }
 // two batch keys ([hbase, rows..., doorbell]) of one class: the same row count, base, doorbell variant and slot-run
 // pattern (which rows continue the previous row's slot), so their windows record the same launches over other slots
@@ -5646,7 +5651,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                 if (!wnm) { ok = false; break; }
                 // STRATA_BATCH_GDN_GROUPS=1: one-row groups (no --batch-mtp proposals) commit their recurrence
                 // in one launch for all slots; the conv commits stay per slot
-                bool one_row = S <= batch_gdn_groups_max();
+                bool one_row = S <= batch_gdn_groups_max(device_);
                 for (int t = 1; one_row && t < S; ++t) one_row = rows[t] != rows[t - 1];
                 strata::kernels::GdnGroups gg;
                 for (int t = 0; t < S;) {
