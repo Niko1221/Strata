@@ -1040,6 +1040,7 @@ NOT_DOWNLOADED = "the DFlash2 drafter isn't downloaded yet"
 NOT_THIS_CARD = "DFlash2 isn't available on this graphics card"
 NO_MTP = "the MTP drafter isn't downloaded yet"
 NONE_HERE = "no drafter is downloaded yet"
+OFF_DROPPED = "drafting is off, so {flags} in the arguments are left out of its start (the draft layer goes in the run config's key)"
 FETCH_HINT = "Run strata drafting fetch to get the DFlash2 drafter now."
 DIDNT_START = "DFlash2 didn't start"          # Auto picked DFlash2, the engine ended before it was ready, and the start was repeated once with the MTP (serve/server.py)
 NOT_SERVED = NOT_HERE
@@ -1863,6 +1864,12 @@ def strip_draft_flags(args: list[Any]) -> list[str]:
     return _strip(args, DRAFT_FLAGS)
 
 
+def drafter_flags_in(args: list[Any]) -> list[str]:
+    """The drafter options an argument list carries (both tables', in the list's own order). ``[]`` when it carries none."""
+    items = [str(a) for a in args]
+    return [f for f in items if f in MTP_ONLY_FLAGS or f in DRAFT_FLAGS]
+
+
 def strip_mtp_flags(args: list[Any]) -> list[str]:
     """The arguments without the MTP layer's options (``--mtp``, ``--mtp-q4``, ``--spec-min-p``, ``--batch-mtp``... and their values)."""
     return _strip(args, MTP_ONLY_FLAGS)
@@ -1933,8 +1940,10 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         asked = normalize(cfg.get("drafting"))
         if asked == "off" or cfg.get("mtp") is False:            # no drafter for this model (its draft layer is off, or a feed model whose entry says drafter: none): say so, start none
             # "mtp": false: the server's own draft-layer step takes the layer out (and says so); "drafting": "off" alone: taken out here
+            dropped = drafter_flags_in(args)
             cfg["args"] = strip_draft_flags(args) if cfg.get("mtp") is False else strip_mtp_flags(strip_draft_flags(args))
-            return Decision(asked, "off")
+            note = OFF_DROPPED.format(flags=" ".join(dropped)) if dropped and asked == "off" else ""
+            return Decision(asked, "off", note)
         if asked == "dflash2":
             cfg["args"] = strip_draft_flags(args)
             return Decision(asked, "mtp", NOT_SUPPORTED)
