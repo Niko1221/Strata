@@ -1295,6 +1295,41 @@ int scores_thread_arch() {
     }
     return arch;
 }
+
+// STRATA_HALO_Q4=1 (the Strix Halo switch, OFF by default; STRATA_HALO_Q4_EXACT=1 its exact form): 0 off, 1 exact, 2 fast
+// for the current device.  Only a real Strix Halo answers non-zero: gcnArchName gfx1151, 40 compute units and
+// hipDeviceAttributeIntegrated == 1 (a gfx1100 / gfx1201 / 32-CU part keeps every default here).  The same rule as
+// q4lite/q4_halo.hpp, kept local so the shared kernels need no q4lite header.
+int qsa_halo_mode() {
+    static const int env = [] {
+        const char* e = std::getenv("STRATA_HALO_Q4");
+        if (e == nullptr || e[0] == '\0' || e[0] == '0') return 0;
+        const char* x = std::getenv("STRATA_HALO_Q4_EXACT");
+        return (x != nullptr && x[0] != '\0' && x[0] != '0') ? 1 : 2;
+    }();
+    if (env == 0) return 0;
+    static int ok[64] = {};   // per device: 0 unknown, 1 Strix Halo, 2 not
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
+    if (ok[dev] == 0) {
+        cudaDeviceProp p{};
+        int integ = 0;
+        const bool got = cudaGetDeviceProperties(&p, dev) == cudaSuccess && cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev) == cudaSuccess;
+        cudaGetLastError();
+        ok[dev] = got && gfx_arch_is_gfx1151(p.gcnArchName) && p.multiProcessorCount == 40 && integ == 1 ? 1 : 2;
+    }
+    return ok[dev] == 1 ? env : 0;
+}
+// STRATA_HALO_Q4: the prompt's exact scorer (block_scores_thread_kernel, the warp kernel's bits) from this many live blocks
+// up on the Strix Halo (default 1024 blocks = 4K tokens; STRATA_HALO_Q4_SCORES_MIN overrides).  The gfx12 default above
+// starts at 16385.
+int64_t qsa_halo_scores_min() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("STRATA_HALO_Q4_SCORES_MIN");
+        return e != nullptr && e[0] != '\0' ? (int64_t) std::atoll(e) : (int64_t) 1024;
+    }();
+    return v;
+}
 #endif
 
 #if !defined(__HIPCC__)
@@ -2236,8 +2271,11 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
         return value == nullptr ? -1 : (std::atoi(value) == 1 ? 1 : 0);
     }();
     // The bound is the ACTUAL live extent. A reserved 256K context never enables this by itself.
-    if (thread_env != 0 && active_blocks >= 16385 && active_blocks <= max_blocks && nq >= 64 &&
-        (scores_thread_arch() == 2 || (thread_env == 1 && scores_thread_arch() == 1))) {
+    // STRATA_HALO_Q4 (exact and fast form): the same kernel on the Strix Halo (gfx1151) from qsa_halo_scores_min() blocks;
+    // with the switch off (or another card) halo is false and the condition is the old one.
+    const bool halo = thread_env != 0 && qsa_halo_mode() != 0;
+    if (thread_env != 0 && active_blocks >= (halo ? qsa_halo_scores_min() : 16385) && active_blocks <= max_blocks && nq >= 64 &&
+        (halo || scores_thread_arch() == 2 || (thread_env == 1 && scores_thread_arch() == 1))) {
         static thread_local bool logged = false;
         if (!logged && (thread_env == -1 || std::getenv("STRATA_SCORES_THREAD_TRACE"))) {
             std::fprintf(stderr, "qsa exact thread: the prompt's block scorer runs as the four-lanes-per-query kernel (nq=%lld active_blocks=%lld "
@@ -2313,10 +2351,17 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
 #if defined(__HIPCC__)
     // AMD: the gfx12 (RDNA4) WMMA scorer, opt-in (STRATA_SELECT_WMMA=1): it selects slightly differently from the warp
     // kernel (254/256 queries the same), so the default keeps the warp kernel; every other target keeps it too (false)
-    static const bool wmma_on = [] {
+    static const bool wmma_env = [] {
         const char* v = std::getenv("STRATA_SELECT_WMMA");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
+    // STRATA_HALO_Q4 fast form + STRATA_HALO_Q4_SELECT_WMMA=1 (opt-in; STRATA_SELECT_WMMA unset): the same WMMA scorer on the
+    // Strix Halo (not bitwise: a few cells flip at the cut-off).  Off by default: the Halo switch keeps the exact scorer.
+    static const bool halo_wmma_sub = [] {
+        const char* s = std::getenv("STRATA_HALO_Q4_SELECT_WMMA");
+        return std::getenv("STRATA_SELECT_WMMA") == nullptr && s != nullptr && s[0] == '1';
+    }();
+    const bool wmma_on = wmma_env || (halo_wmma_sub && qsa_halo_mode() == 2);
     // any HIP card: the FP32 tiled scorer, opt-in as on CUDA (STRATA_SELECT_SIMT=1; another summation order than the
     // warp kernel, so the default keeps the warp kernel).  RX 6900 XT, 256 queries at 128K: 2.71 -> 0.587 ms
     // STRATA_SELECT_SIMT=2 (#2071): block_scores_simt2_kernel, 32 x 128 tiles with the next K chunk in registers (the same
@@ -3059,11 +3104,13 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     const int64_t fit = (int64_t) TK_T * (counted ? TK_PER_MAX : TK_PER);
 #if defined(__HIPCC__)
     // gfx1201: below ~28K cells (7,168 blocks) the 1,024-thread kernel's fixed cost loses to the ref.  STRATA_TOPK_REG_MIN_BLOCKS
-    // moves the line (0: the register kernel always); gfx1151's table sets 4096, the crossover with the cooperative scan
-    static const int64_t kRegMinBlocks = [] {
+    // moves the line (0: the register kernel always); gfx1151's table sets 4096, the crossover with the cooperative scan.
+    // STRATA_HALO_Q4 (exact and fast): use 4096 on the Strix Halo when STRATA_TOPK_REG_MIN_BLOCKS is unset (identical IDs).
+    static const int64_t kRegMinEnv = [] {
         const char* v = std::getenv("STRATA_TOPK_REG_MIN_BLOCKS");
-        return v != nullptr ? (int64_t) std::atoll(v) : (int64_t) 7168;
+        return v != nullptr ? (int64_t) std::atoll(v) : (int64_t) -1;
     }();
+    const int64_t kRegMinBlocks = kRegMinEnv >= 0 ? kRegMinEnv : (qsa_halo_mode() != 0 ? (int64_t) 4096 : (int64_t) 7168);
     const bool too_small = counted && reach < kRegMinBlocks;
     // campaign3: `reach > fit` no longer forces the ref radix - the wide kernel below takes it (same ids).
     if (old || too_small) {
