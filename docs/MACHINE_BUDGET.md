@@ -50,3 +50,19 @@ prompt scratch.  A 7.9 GB ceiling on a 16 GB Mac leaves about 1–4 GB for the
 arena at a 32k context, so it is a safe setting, not a fast one: 128k of context
 plus a 37 GB model does not fit at 7.9 GB at any arena size.  `cap_fits_context`
 is there so a front end can say that before the launch instead of after.
+
+## Measured on the M5 16 GB (Qwen4-35B-A3B)
+
+Qwen4-35B-A3B (UD-Q2_K_XL, 27.7 GB across two shards) runs through the q4_lite
+Metal window with its experts streamed from the GGUF — no 28 GB rewrite — using
+a 7.0 GB arena, `--spec 2` and `STRATA_METAL_PREFETCH=10`:
+
+| context | decode | planned footprint |
+| --- | --- | --- |
+| 32k | 16.2 tok/s | 11.9 GB |
+| 128k | 18.1 tok/s | 13.1 GB (over the 12.0 GB cap) |
+
+The 128k run is fast but does not fit the cap on this machine, so 32k is the
+overnight-safe setting.  The engine needs `--expert-profile` (a 40×256 ranking)
+for `--spec`, and the pack is built with `tools/iq_pack.py --compat-bf16`,
+which skips the four fused Qwen4exp tensors and the in-file MTP block.
