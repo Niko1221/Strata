@@ -45,6 +45,8 @@ std::vector<LoopStep> build_loop_schedule(int64_t, int64_t qsa_interval, int64_t
 
 bool loop_split_cyclic(const std::vector<int64_t>&) { return false; }
 
+std::vector<LoopVisit> build_loop_itinerary(int64_t, int64_t, const std::vector<int64_t>&) { return {}; }
+
 void loop_workspace_entry(const float*, const float*, float*, int, int, void*) {
     throw std::runtime_error("loop_workspace_entry: --loop-adapter is only supported on CUDA/HIP builds");
 }

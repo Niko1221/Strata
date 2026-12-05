@@ -25,6 +25,7 @@ namespace {
 constexpr int kChunkTok = 256;
 constexpr int kMaxRank = 128;
 constexpr int kMaxDevices = 16;
+constexpr int kCublasMinTok = 8;   // upstream 0.2.27: loop_lora_add_gated's cuBLAS threshold
 constexpr float kRmsEps = 1e-6f;
 
 struct HostTensor {
@@ -1723,6 +1724,114 @@ void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float 
 const strata::math::LoopCudaKernelConfig& loop_adapter_cuda_config() { return g_cuda_cfg; }
 void loop_adapter_set_cuda_config(const strata::math::LoopCudaKernelConfig& cfg) {
     g_cuda_cfg = strata::math::LoopCudaKernelConfig::sanitized(cfg);
+}
+
+
+
+std::string g_coda_sel = "universal";
+// --- from upstream 0.2.27: the cyclic-split and gated-coda API the merged verify.cpp calls ---
+__global__ void loop_cd_hidden_per_tok_kernel(const float* __restrict__ m_cur, const float* __restrict__ m_ref,
+                                              float* __restrict__ R_out, const float* __restrict__ omega_per_tok,
+                                              int n_embd, int hc) {
+    const int c = blockIdx.x;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;
+    const float omega = omega_per_tok[t];
+    const size_t base = ((size_t) t * (size_t) hc + (size_t) c) * (size_t) n_embd;
+    const float* cr = m_cur + base;
+    float* yr = R_out + base;
+    if (omega == 0.0f) {
+        if (yr != cr) {
+            for (int i = tid; i < n_embd; i += blockDim.x) yr[i] = cr[i];
+        }
+        return;
+    }
+    const float* rr = m_ref + base;
+
+    float sc = 0.0f, sb = 0.0f;
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        const float cv = cr[i];
+        const float bv = cv + omega * (cv - rr[i]);
+        sc += cv * cv;
+        sb += bv * bv;
+    }
+    __shared__ float s1[8], s2[8];
+    const int lane = tid & 31, warp = tid >> 5;
+    sc = warp_sum_f(sc);
+    sb = warp_sum_f(sb);
+    if (lane == 0) { s1[warp] = sc; s2[warp] = sb; }
+    __syncthreads();
+    if (warp == 0) {
+        float t1 = (tid < (int) (blockDim.x >> 5)) ? s1[tid] : 0.0f;
+        float t2 = (tid < (int) (blockDim.x >> 5)) ? s2[tid] : 0.0f;
+        t1 = warp_sum_f(t1);
+        t2 = warp_sum_f(t2);
+        if (tid == 0) {
+            const float rms_c = sqrtf(t1 / (float) n_embd + 1e-6f);
+            const float rms_b = sqrtf(t2 / (float) n_embd + 1e-6f);
+            s1[0] = rms_c / rms_b;
+        }
+    }
+    __syncthreads();
+    const float scale = s1[0];
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        const float cv = cr[i];
+        const float bv = cv + omega * (cv - rr[i]);
+        yr[i] = bv * scale;
+    }
+}
+__global__ void scale_rows_flag_kernel(float* __restrict__ tmp, int rank, int rows, const float* __restrict__ flag,
+                                       float cd) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * rank) return;
+    if (flag[idx / rank] > 0.5f) tmp[idx] *= cd;
+}
+void loop_adapter_set_coda(const std::string& sel) { g_coda_sel = sel; }
+void loop_lora_add_gated(const float* x, int x_ld, float* y, int y_ld, int pass, int64_t layer, LoopTarget target,
+                         int n_tok, void* stream, const float* flag) {
+    const LoopLoraPair* lp = g_pub.lora(pass, layer, target);
+    if (!lp || n_tok <= 0) return;
+    const bool coda = layer >= g_pub.core_end;
+    float cd = 1.0f;
+    if (coda && flag != nullptr) {
+        const size_t j = (size_t) (layer - g_pub.core_end);
+        if (j < g_pub.coda_cd.size()) cd = g_pub.coda_cd[j];
+    }
+    const bool gate = coda && flag != nullptr && cd != 1.0f;
+    LoopAdapterStore& st = current_store();
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    float* tmp = st.d_lora_tmp;
+    const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr);
+    const float one = 1.0f, zero = 0.0f;
+    if (use_blas) cublasSetStream(st.blas, cs);
+    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
+        const int nt = std::min(kChunkTok, n_tok - t0);
+        const float* xp = x + (size_t) t0 * (size_t) x_ld;
+        float* yp = y + (size_t) t0 * (size_t) y_ld;
+        if (use_blas)
+            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->rank, nt, lp->in_dim, &one, lp->a, lp->in_dim, xp, x_ld,
+                        &zero, tmp, lp->rank);
+        else
+            lora_proj_a_f32_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
+                                                                                             lp->in_dim, lp->rank);
+        if (gate)
+            scale_rows_flag_kernel<<<(unsigned) ((nt * lp->rank + 255) / 256), 256, 0, cs>>>(tmp, lp->rank, nt,
+                                                                                             flag + t0, cd);
+        if (use_blas)
+            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->rank, tmp,
+                        lp->rank, &one, yp, y_ld);
+        else
+            lora_proj_b_add_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
+    }
+}
+void loop_cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out, const float* omega_per_tok,
+                            int n_tok, void* stream) {
+    const LoopAdapter& la = g_pub;
+    if (!la.loaded() || la.dual_coda || omega_per_tok == nullptr || n_tok <= 0) return;   // (dual-coda: the flag gates the coda LoRA instead)
+    loop_cd_hidden_per_tok_kernel<<<dim3((unsigned) la.hc, (unsigned) n_tok), 256, 0,
+                                    static_cast<cudaStream_t>(stream)>>>(m_cur, m_ref, R_out, omega_per_tok,
+                                                                         (int) la.n_embd, (int) la.hc);
 }
 
 }  // namespace strata::kernels

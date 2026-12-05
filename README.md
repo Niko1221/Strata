@@ -1,6 +1,6 @@
 # Hakua / Strata 0.11.2
 
-Hakua is a Windows-focused fork of [Strata](https://github.com/Niko1221/Strata). Use supported local models for chat, file analysis and agent tasks. The desktop app and Terminal share the model library, and you control when an agent reads your memory documents.
+Hakua is the **Windows-native CUDA edition** of [Strata](https://github.com/Niko1221/Strata): upstream's base implementation, kept current, carried on Windows without WSL or a container, and built for the NVIDIA cards this platform actually runs on. The engine carries SASS for both generations this PC spans — Ampere (`sm_86`) and Blackwell (`sm_120`) — so the same binary runs the RTX 3080 and the RTX 5060 Ti, and on Blackwell it uses the hardware NVFP4/MXFP4 prompt and decode kernels that Ampere has no equivalent of. Use supported local models for chat, file analysis and agent tasks. The desktop app and Terminal share the model library, and you control when an agent reads your memory documents.
 
 [Release files](https://github.com/zapabob/Strata/releases/tag/v0.11.2) (engine archive, no app installer — see below) — [日本語](README.ja.md) — [中文](README.zh-CN.md) — [Deutsch](README.de.md) — [Francais](README.fr.md) — [Espanol](README.es.md) — [Portugues](README.pt-BR.md) — [Polski](README.pl.md)
 
