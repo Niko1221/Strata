@@ -6238,7 +6238,9 @@ class SilentEngine(unittest.TestCase):
         fake.RLIMIT_RTTIME = 15
         fake.RLIM_INFINITY = -1
         fake.getrlimit.return_value = (0, 0)
-        with tempfile.TemporaryDirectory() as d, mock.patch.dict(sys.modules, {"resource": fake}):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(sys.modules, {"resource": fake}), \
+                mock.patch.object(sys, "platform", "linux"), \
+                mock.patch.object(os, "name", "posix"):   # the RLIMIT/OOM story is the POSIX death_note branch (engine_crashed gates on os.name); same platform-mock idiom as _on_windows
             engine.log_path = os.path.join(d, "e.log")
             open(engine.log_path, "w").close()
             engine.proc.poll.return_value = -9
@@ -6267,7 +6269,12 @@ class SilentEngine(unittest.TestCase):
             for rc, words in ((0xC0000005, "access violation"), (0xC0000409, "stack buffer overrun"), (0xC000001D, "illegal instruction"),
                               (-11, "SIGSEGV"), (-4, "SIGILL")):
                 engine.proc.poll.return_value = rc
-                note = engine.death_note()
+                if rc < 0:   # a signal ends a process only where the OS kills by signal (engine_crashed gates on os.name, engines.py); NTSTATUS codes stay native
+                    from unittest import mock
+                    with mock.patch.object(os, "name", "posix"), mock.patch.object(sys, "platform", "linux"):
+                        note = engine.death_note()
+                else:
+                    note = engine.death_note()
                 with self.subTest(rc=rc):
                     self.assertIn("The engine crashed", note)
                     self.assertIn(words, note)
@@ -6334,7 +6341,9 @@ class SilentEngine(unittest.TestCase):
                     self.assertIn("running out of RAM", self._on_windows(engine))        # the engine's own log says bad_alloc
             open(engine.log_path, "w").close()
             engine.proc.poll.return_value = -9                                          # the kernel's kill (the OOM killer) stays the RAM story
-            self.assertIn("running out of RAM", engine.death_note())
+            from unittest import mock
+            with mock.patch.object(sys, "platform", "linux"):   # the OOM-killer story is the POSIX branch; the windows subTest above covers win32
+                self.assertIn("running out of RAM", engine.death_note())
 
     def test_prompt_chunks_set_the_wait(self):
         # a PP line every second, at 100 tok/s: far over a 0.3 s silence, but each chunk is on time for its size
