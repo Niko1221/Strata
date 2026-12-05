@@ -5,6 +5,7 @@ the Strata version, hardware and method of its own day, and none is a statement 
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
 This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 166 folders and 3 loose files, 2322 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 166 folders and 3 loose files, 2303 files in all.
 
 
 ## 2026-09
@@ -192,6 +193,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-04-community-rtx-3090-qwen4-35b-a3b-ud-q4-k-xl](2026-12-04-community-rtx-3090-qwen4-35b-a3b-ud-q4-k-xl/) | Community benchmark on NVIDIA GeForce RTX 3090 | 2 |
 | [2026-12-04-community-rtx-4090-qwen4-35b-a3b-iq3-xxs-iq3xxs](2026-12-04-community-rtx-4090-qwen4-35b-a3b-iq3-xxs-iq3xxs/) | Community benchmark on NVIDIA GeForce RTX 4090 | 2 |
 | [2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k](2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/) | Community benchmark: Qwen4-35B-A3B Q6_K, 384K configured, on one RX 6900 XT 16 GB (gfx1030), custom build | 22 |
+| [2026-12-05-community-instinct-mi50-qwen4](2026-12-05-community-instinct-mi50-qwen4/) | Community benchmark on Radeon Instinct MI50 32GB | 3 |
 
 ## Loose files
 
