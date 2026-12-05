@@ -90,8 +90,14 @@ tar -czf D:\Strata\builds\strata-engine-0.11.3-windows-x86_64-cuda-cuda13.tar.gz
 - `py-tests`: **FAILED by timeout**, not by an assertion. The run started 13:48 and the checker
   stopped it at its 3,600-second limit; the log reports `FAILED in py-tests (1): timeout`, with
   0 steps passed. It is not reported as passing.
-- Playwright E2E: **not re-run** in this round. The two delegated runs failed with provider
-  HTTP 429; no bounded E2E evidence exists.
+- Playwright E2E: **attempted twice, no pass**. Two delegated runs failed with provider HTTP 429.
+  A local bounded run (`STRATA_TEST_CONCURRENCY=2`) started 14:49, wrote 528 log lines at
+  `H:\Strata\builds\host-tests-bounded.log`, then stalled with zero CPU over 15 s and a log stale
+  since 15:00; it was stopped at 17:04 (`NPM_TEST_EXIT=-1`). A second run with four file arguments
+  at `H:\Strata\builds\host-tests-playwright-bounded.log` hit its 600-second bound: `scripts/test.mjs`
+  appends `process.argv.slice(2)` to the full 542-file list, so it was another full-suite attempt.
+  Neither produced a `# pass` / `# fail` summary. The two untracked `app/host/tests/test-data-*/`
+  directories are artefacts of these runs and are not part of the release.
 
 ## Publication note
 
@@ -132,7 +138,8 @@ updated to it in a follow-up commit.
 
 ## Recommended next actions
 
-1. Let the checker's py-tests timeout fire, then report its real status; run the Playwright suite
-   with `STRATA_TEST_CONCURRENCY=2` only after pytest exits.
+1. To get a real E2E result, fix the hanging browser test first and add a file-selection option to
+   `app/host/scripts/test.mjs` (it currently appends, not replaces, the file list); then rerun both
+   py-tests and Playwright on a machine not sharing the run with builds.
 2. Investigate the nextn guard in `terminal/tools/qwen4_split_gguf.py` and the engine's reader.
 3. If tests go green, consider a follow-up patch release rather than editing this published tag.

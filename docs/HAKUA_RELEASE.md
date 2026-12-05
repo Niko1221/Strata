@@ -42,8 +42,11 @@ problems after the version and asset bump. A restored fork research note was add
 `tools/no_ggml_allowlist.txt`: it describes a runtime in prose and holds no llama.cpp code.
 
 **Not verified.** `py-tests` failed by timeout at the checker's 3,600-second limit, with no
-assertion failure reported and 0 steps passed. The bounded
-Playwright E2E was not re-run after the earlier memory-exhausted attempt. No chat turn on real
+assertion failure reported and 0 steps passed. The bounded Playwright E2E produced 528 lines of
+test output over 11 minutes and then stalled with zero CPU and a stale log; it was stopped. A
+second attempt to narrow the suite to four files also hit its 600-second bound because
+`app/host/scripts/test.mjs` appends command-line files to the full 542-file list instead of
+replacing it. No E2E summary or pass result exists. No chat turn on real
 weights. The Qwen4 trunk-split tool still drops `nextn_predict_layers`, so a locally split
 `trunk40.gguf` is refused by the engine; the unmodified published GGUFs are unaffected. The 51
 both-sides-changed files from 0.2.26 keep the fork's bytes; `prefill.cpp` and `generate.cpp` remain
