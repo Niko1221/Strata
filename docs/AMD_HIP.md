@@ -600,6 +600,9 @@ The Inkling-2-Mini engine (`strata-inkling`, a program of its own) is compiled f
 feed has no `strata-inkling` for gfx803, so setup compiles it from source against the same ROCm 5.7 and puts it in
 `terminal/engine-inkling2/`. The Hy4-Flash engine (`strata-hy4`) is compiled the same way.
 
+The same engine can be built by Nix, with every input pinned: `nix build .#strata-engine`
+([Nix: the reproducible build](NIX.md)).
+
 **No drafter on this card.** Polaris runs a 64-lane wave (the HIP runtime reads `warpSize=64` on an RX 570), and the
 DFlash 2 drafter's HIP kernels need a wave32 GPU (RDNA2 and later). The engine says so at the start and runs without
 one:

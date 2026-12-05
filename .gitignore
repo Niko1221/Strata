@@ -46,6 +46,10 @@ td.log
 /strata-*.json
 /terminal/strata-*.log
 /strata-*.log
+# the benchmark's own run (the report in docs/bench-results/ is the published part)
+/bench-results/
+# the published evidence of a benchmark run (a log the report links to)
+!/docs/bench-results/**/fit.log
 /terminal/build-strata.bat
 /build-strata.bat
 /terminal/build-strata-cuda12.bat

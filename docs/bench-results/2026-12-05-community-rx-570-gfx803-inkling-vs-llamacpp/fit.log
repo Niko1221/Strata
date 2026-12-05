@@ -1,0 +1,584 @@
+0.00.050.790 I cmn  common_fit_a: fitting params to device memory ...
+0.00.050.790 I cmn  common_fit_a: (for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)
+0.00.050.805 I common_params_fit_impl: getting device memory data for initial parameters:
+0.00.364.271 I load_tensors: offloaded 49/49 layers to GPU
+0.00.364.273 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.00.364.273 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.00.370.040 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.00.370.113 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.00.478.332 I sched_reserve:    Vulkan0 compute buffer size =   256.52 MiB
+0.00.478.334 I sched_reserve: Vulkan_Host compute buffer size =   109.53 MiB
+0.00.479.101 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.00.535.718 I common_params_fit_impl: projected to use 11525 MiB of device memory vs. 3935 MiB of free device memory
+0.00.535.723 I common_params_fit_impl: cannot meet free memory target of 1024 MiB, need to reduce device memory by 8614 MiB
+0.00.535.724 I common_params_fit_impl: context size set by user to 32768 -> no change
+0.00.535.726 I common_params_fit_impl: getting device memory data with all MoE tensors moved to system memory:
+0.00.790.640 I load_tensors: offloaded 49/49 layers to GPU
+0.00.790.641 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.00.790.641 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.00.793.789 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.00.793.850 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.00.889.521 I sched_reserve:    Vulkan0 compute buffer size =  5246.07 MiB
+0.00.889.524 I sched_reserve: Vulkan_Host compute buffer size =   109.53 MiB
+0.00.889.901 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.00.945.954 I common_params_fit_impl: with only dense weights in device memory there is still a total deficit of 4521 MiB
+0.00.945.961 I common_params_fit_impl: id=0, target=2911 MiB
+0.01.189.558 I load_tensors: offloaded 0/49 layers to GPU
+0.01.189.559 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.01.192.524 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.01.192.585 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.01.225.505 I sched_reserve:    Vulkan0 compute buffer size =  5780.50 MiB
+0.01.225.508 I sched_reserve: Vulkan_Host compute buffer size =   109.61 MiB
+0.01.225.905 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.01.283.119 I common_params_fit_impl: memory for test allocation by device:
+0.01.283.126 I common_params_fit_impl: id=0, n_layer= 0, n_part= 0, overflow_type=4, mem=  5780 MiB
+0.01.283.128 I common_params_fit_impl: filling dense-only layers back-to-front:
+0.01.660.971 I load_tensors: offloaded 49/49 layers to GPU
+0.01.660.972 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.01.660.972 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.01.664.179 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.01.664.239 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.01.762.510 I sched_reserve:    Vulkan0 compute buffer size =  5246.07 MiB
+0.01.762.513 I sched_reserve: Vulkan_Host compute buffer size =   109.53 MiB
+0.01.762.921 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free    self   model   context   compute    unaccounted |
+0.01.818.924 I common_params_fit_impl: memory for test allocation by device:
+0.01.818.931 I common_params_fit_impl: id=0, n_layer=49, n_part=48, overflow_type=4, mem=  7650 MiB
+0.01.818.932 I common_params_fit_impl: start filling device 0, delta=49
+0.02.194.915 I load_tensors: offloaded 48/49 layers to GPU
+0.02.194.917 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.02.194.918 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.02.198.037 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.02.198.098 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.02.293.543 I sched_reserve:    Vulkan0 compute buffer size =  5236.21 MiB
+0.02.293.545 I sched_reserve: Vulkan_Host compute buffer size =   109.61 MiB
+0.02.293.938 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free    self   model   context   compute    unaccounted |
+0.02.349.124 I common_params_fit_impl: memory for test allocation by device:
+0.02.349.129 I common_params_fit_impl: id=0, n_layer=48, n_part=47, overflow_type=4, mem=  7614 MiB
+0.02.349.132 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=48
+0.02.719.164 I load_tensors: offloaded 47/49 layers to GPU
+0.02.719.166 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.02.719.166 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.02.722.333 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.02.722.395 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.02.818.142 I sched_reserve:    Vulkan0 compute buffer size =  5236.21 MiB
+0.02.818.145 I sched_reserve: Vulkan_Host compute buffer size =   109.61 MiB
+0.02.818.859 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free    self   model   context   compute    unaccounted |
+0.02.875.559 I common_params_fit_impl: memory for test allocation by device:
+0.02.875.565 I common_params_fit_impl: id=0, n_layer=47, n_part=46, overflow_type=4, mem=  7677 MiB
+0.02.875.567 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=47
+0.03.245.105 I load_tensors: offloaded 46/49 layers to GPU
+0.03.245.108 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.03.245.108 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.03.248.244 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.03.248.308 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.03.340.946 I sched_reserve:    Vulkan0 compute buffer size =  5236.21 MiB
+0.03.340.948 I sched_reserve: Vulkan_Host compute buffer size =   109.61 MiB
+0.03.341.328 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free    self   model   context   compute    unaccounted |
+0.03.396.637 I common_params_fit_impl: memory for test allocation by device:
+0.03.396.644 I common_params_fit_impl: id=0, n_layer=46, n_part=45, overflow_type=4, mem=  7598 MiB
+0.03.396.645 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=46
+0.03.759.194 I load_tensors: offloaded 45/49 layers to GPU
+0.03.759.195 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.03.759.196 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.03.762.348 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.03.762.413 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.03.853.700 I sched_reserve:    Vulkan0 compute buffer size =  5253.98 MiB
+0.03.853.702 I sched_reserve: Vulkan_Host compute buffer size =   109.61 MiB
+0.03.854.096 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free    self   model   context   compute    unaccounted |
+0.03.909.499 I common_params_fit_impl: memory for test allocation by device:
+0.03.909.507 I common_params_fit_impl: id=0, n_layer=45, n_part=44, overflow_type=4, mem=  7683 MiB
+0.03.909.509 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=45
+0.04.275.746 I load_tensors: offloaded 44/49 layers to GPU
+0.04.275.749 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.04.275.750 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.04.278.898 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.04.278.962 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.04.370.018 I sched_reserve:    Vulkan0 compute buffer size =  5253.98 MiB
+0.04.370.021 I sched_reserve: Vulkan_Host compute buffer size =   109.61 MiB
+0.04.370.397 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free    self   model   context   compute    unaccounted |
+0.04.426.174 I common_params_fit_impl: memory for test allocation by device:
+0.04.426.180 I common_params_fit_impl: id=0, n_layer=44, n_part=43, overflow_type=4, mem=  7658 MiB
+0.04.426.182 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=44
+0.04.795.300 I load_tensors: offloaded 43/49 layers to GPU
+0.04.795.301 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.04.795.302 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.04.798.516 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.04.798.582 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.04.891.487 I sched_reserve:    Vulkan0 compute buffer size =  4867.20 MiB
+0.04.891.490 I sched_reserve: Vulkan_Host compute buffer size =   109.61 MiB
+0.04.892.192 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free    self   model   context   compute    unaccounted |
+0.04.950.044 I common_params_fit_impl: memory for test allocation by device:
+0.04.950.050 I common_params_fit_impl: id=0, n_layer=43, n_part=42, overflow_type=4, mem=  7160 MiB
+0.04.950.052 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=43
+0.05.318.354 I load_tensors: offloaded 42/49 layers to GPU
+0.05.318.355 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.05.318.356 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.05.325.319 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.05.325.383 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.05.420.753 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.05.420.756 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.05.421.152 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.05.476.940 I common_params_fit_impl: memory for test allocation by device:
+0.05.476.945 I common_params_fit_impl: id=0, n_layer=42, n_part=41, overflow_type=4, mem= 13307 MiB
+0.05.476.948 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=42
+0.05.837.362 I load_tensors: offloaded 41/49 layers to GPU
+0.05.837.363 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.05.837.364 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.05.840.492 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.05.840.556 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.05.930.853 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.05.930.855 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.05.931.549 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.05.988.801 I common_params_fit_impl: memory for test allocation by device:
+0.05.988.808 I common_params_fit_impl: id=0, n_layer=41, n_part=40, overflow_type=4, mem= 13352 MiB
+0.05.988.810 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=41
+0.06.343.674 I load_tensors: offloaded 40/49 layers to GPU
+0.06.343.676 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.06.343.676 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.06.346.807 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.06.346.869 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.06.432.731 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.06.432.734 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.06.433.403 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.06.490.875 I common_params_fit_impl: memory for test allocation by device:
+0.06.490.886 I common_params_fit_impl: id=0, n_layer=40, n_part=39, overflow_type=4, mem= 13345 MiB
+0.06.490.888 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=40
+0.06.873.302 I load_tensors: offloaded 39/49 layers to GPU
+0.06.873.305 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.06.873.305 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.06.876.994 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.06.877.065 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.06.989.837 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.06.989.845 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.06.990.674 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.07.071.973 I common_params_fit_impl: memory for test allocation by device:
+0.07.071.981 I common_params_fit_impl: id=0, n_layer=39, n_part=38, overflow_type=4, mem= 13307 MiB
+0.07.071.984 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=39
+0.07.425.995 I load_tensors: offloaded 38/49 layers to GPU
+0.07.425.996 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.07.425.997 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.07.429.191 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.07.429.256 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.07.509.439 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.07.509.442 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.07.510.146 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.07.567.767 I common_params_fit_impl: memory for test allocation by device:
+0.07.567.773 I common_params_fit_impl: id=0, n_layer=38, n_part=37, overflow_type=4, mem= 13240 MiB
+0.07.567.776 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=38
+0.07.924.692 I load_tensors: offloaded 37/49 layers to GPU
+0.07.924.694 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.07.924.694 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.07.927.814 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.07.927.876 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.08.001.579 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.08.001.581 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.08.002.291 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.08.063.684 I common_params_fit_impl: memory for test allocation by device:
+0.08.063.690 I common_params_fit_impl: id=0, n_layer=37, n_part=36, overflow_type=4, mem= 13018 MiB
+0.08.063.692 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=37
+0.08.405.402 I load_tensors: offloaded 36/49 layers to GPU
+0.08.405.403 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.08.405.404 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.08.408.517 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.08.408.580 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.08.479.003 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.08.479.006 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.08.479.384 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.08.535.526 I common_params_fit_impl: memory for test allocation by device:
+0.08.535.535 I common_params_fit_impl: id=0, n_layer=36, n_part=35, overflow_type=4, mem= 13043 MiB
+0.08.535.536 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=36
+0.08.870.539 I load_tensors: offloaded 35/49 layers to GPU
+0.08.870.540 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.08.870.540 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.08.873.692 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.08.873.754 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.08.940.192 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.08.940.194 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.08.940.584 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.08.996.363 I common_params_fit_impl: memory for test allocation by device:
+0.08.996.371 I common_params_fit_impl: id=0, n_layer=35, n_part=34, overflow_type=4, mem= 12945 MiB
+0.08.996.373 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=35
+0.09.330.479 I load_tensors: offloaded 34/49 layers to GPU
+0.09.330.481 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.09.330.481 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.09.333.599 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.09.333.670 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.09.395.764 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.09.395.766 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.09.396.143 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.09.452.149 I common_params_fit_impl: memory for test allocation by device:
+0.09.452.156 I common_params_fit_impl: id=0, n_layer=34, n_part=33, overflow_type=4, mem= 12997 MiB
+0.09.452.158 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=34
+0.09.782.080 I load_tensors: offloaded 33/49 layers to GPU
+0.09.782.082 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.09.782.082 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.09.785.310 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.09.785.370 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.09.843.929 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.09.843.932 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.09.844.309 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.09.900.945 I common_params_fit_impl: memory for test allocation by device:
+0.09.900.953 I common_params_fit_impl: id=0, n_layer=33, n_part=32, overflow_type=4, mem= 12890 MiB
+0.09.900.955 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=33
+0.10.229.103 I load_tensors: offloaded 32/49 layers to GPU
+0.10.229.105 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.10.229.106 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.10.232.264 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.10.232.327 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.10.285.947 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.10.285.950 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.10.286.329 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.10.342.405 I common_params_fit_impl: memory for test allocation by device:
+0.10.342.413 I common_params_fit_impl: id=0, n_layer=32, n_part=31, overflow_type=4, mem= 12893 MiB
+0.10.342.415 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=32
+0.10.673.331 I load_tensors: offloaded 31/49 layers to GPU
+0.10.673.332 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.10.673.333 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.10.676.547 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.10.676.612 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.10.724.598 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.10.724.601 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.10.724.982 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.10.783.814 I common_params_fit_impl: memory for test allocation by device:
+0.10.783.824 I common_params_fit_impl: id=0, n_layer=31, n_part=30, overflow_type=4, mem= 12651 MiB
+0.10.783.826 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=31
+0.11.112.978 I load_tensors: offloaded 30/49 layers to GPU
+0.11.112.979 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.11.112.980 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.11.116.116 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.11.116.179 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.11.167.329 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.11.167.331 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.11.167.732 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.11.225.776 I common_params_fit_impl: memory for test allocation by device:
+0.11.225.782 I common_params_fit_impl: id=0, n_layer=30, n_part=29, overflow_type=4, mem= 12627 MiB
+0.11.225.784 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=30
+0.11.554.189 I load_tensors: offloaded 29/49 layers to GPU
+0.11.554.190 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.11.554.190 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.11.557.262 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.11.557.325 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.11.603.178 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.11.603.180 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.11.603.575 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.11.661.809 I common_params_fit_impl: memory for test allocation by device:
+0.11.661.817 I common_params_fit_impl: id=0, n_layer=29, n_part=28, overflow_type=4, mem= 12683 MiB
+0.11.661.820 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=29
+0.11.989.877 I load_tensors: offloaded 28/49 layers to GPU
+0.11.989.878 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.11.989.879 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.11.993.026 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.11.993.089 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.12.038.479 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.12.038.482 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.12.038.864 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.12.097.562 I common_params_fit_impl: memory for test allocation by device:
+0.12.097.570 I common_params_fit_impl: id=0, n_layer=28, n_part=27, overflow_type=4, mem= 12690 MiB
+0.12.097.572 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=28
+0.12.418.263 I load_tensors: offloaded 27/49 layers to GPU
+0.12.418.264 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.12.418.265 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.12.421.358 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.12.421.420 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.12.464.565 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.12.464.568 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.12.464.950 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.12.522.928 I common_params_fit_impl: memory for test allocation by device:
+0.12.522.938 I common_params_fit_impl: id=0, n_layer=27, n_part=26, overflow_type=4, mem= 12636 MiB
+0.12.522.940 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=27
+0.12.838.939 I load_tensors: offloaded 26/49 layers to GPU
+0.12.838.940 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.12.838.941 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.12.842.013 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.12.842.077 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.12.884.189 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.12.884.192 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.12.884.565 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.12.942.751 I common_params_fit_impl: memory for test allocation by device:
+0.12.942.759 I common_params_fit_impl: id=0, n_layer=26, n_part=25, overflow_type=4, mem= 12570 MiB
+0.12.942.762 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=26
+0.13.264.890 I load_tensors: offloaded 25/49 layers to GPU
+0.13.264.893 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.13.264.894 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.13.268.024 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.13.268.087 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.13.309.125 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.13.309.128 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.13.309.530 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.13.368.101 I common_params_fit_impl: memory for test allocation by device:
+0.13.368.106 I common_params_fit_impl: id=0, n_layer=25, n_part=24, overflow_type=4, mem= 12032 MiB
+0.13.368.109 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=25
+0.13.685.934 I load_tensors: offloaded 24/49 layers to GPU
+0.13.685.936 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.13.685.936 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.13.689.174 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.13.689.238 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.13.729.474 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.13.729.476 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.13.729.885 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.13.788.196 I common_params_fit_impl: memory for test allocation by device:
+0.13.788.203 I common_params_fit_impl: id=0, n_layer=24, n_part=23, overflow_type=4, mem= 12026 MiB
+0.13.788.205 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=24
+0.14.099.877 I load_tensors: offloaded 23/49 layers to GPU
+0.14.099.878 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.14.099.879 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.14.103.003 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.14.103.066 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.14.144.482 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.14.144.485 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.14.144.876 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.14.202.851 I common_params_fit_impl: memory for test allocation by device:
+0.14.202.857 I common_params_fit_impl: id=0, n_layer=23, n_part=22, overflow_type=4, mem= 12020 MiB
+0.14.202.859 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=23
+0.14.509.841 I load_tensors: offloaded 22/49 layers to GPU
+0.14.509.843 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.14.509.843 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.14.513.019 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.14.513.081 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.14.553.473 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.14.553.475 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.14.553.877 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.14.612.746 I common_params_fit_impl: memory for test allocation by device:
+0.14.612.752 I common_params_fit_impl: id=0, n_layer=22, n_part=21, overflow_type=4, mem= 12013 MiB
+0.14.612.753 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=22
+0.14.923.850 I load_tensors: offloaded 21/49 layers to GPU
+0.14.923.851 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.14.923.851 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.14.927.006 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.14.927.071 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.14.967.194 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.14.967.197 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.14.967.589 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.15.026.286 I common_params_fit_impl: memory for test allocation by device:
+0.15.026.294 I common_params_fit_impl: id=0, n_layer=21, n_part=20, overflow_type=4, mem= 12007 MiB
+0.15.026.296 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=21
+0.15.332.105 I load_tensors: offloaded 20/49 layers to GPU
+0.15.332.106 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.15.332.107 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.15.335.233 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.15.335.298 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.15.374.336 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.15.374.338 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.15.374.721 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.15.432.726 I common_params_fit_impl: memory for test allocation by device:
+0.15.432.731 I common_params_fit_impl: id=0, n_layer=20, n_part=19, overflow_type=4, mem= 12001 MiB
+0.15.432.733 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=20
+0.15.730.969 I load_tensors: offloaded 19/49 layers to GPU
+0.15.730.972 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.15.730.973 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.15.734.050 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.15.734.113 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.15.773.339 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.15.773.342 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.15.773.730 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.15.832.124 I common_params_fit_impl: memory for test allocation by device:
+0.15.832.129 I common_params_fit_impl: id=0, n_layer=19, n_part=18, overflow_type=4, mem= 11873 MiB
+0.15.832.131 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=19
+0.16.128.125 I load_tensors: offloaded 18/49 layers to GPU
+0.16.128.127 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.16.128.128 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.16.132.119 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.16.132.203 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.16.171.059 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.16.171.061 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.16.171.433 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.16.229.541 I common_params_fit_impl: memory for test allocation by device:
+0.16.229.546 I common_params_fit_impl: id=0, n_layer=18, n_part=17, overflow_type=4, mem= 11867 MiB
+0.16.229.548 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=18
+0.16.521.704 I load_tensors: offloaded 17/49 layers to GPU
+0.16.521.705 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.16.521.706 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.16.524.872 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.16.524.935 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.16.563.412 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.16.563.414 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.16.563.792 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.16.621.550 I common_params_fit_impl: memory for test allocation by device:
+0.16.621.556 I common_params_fit_impl: id=0, n_layer=17, n_part=16, overflow_type=4, mem= 11861 MiB
+0.16.621.558 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=17
+0.16.911.411 I load_tensors: offloaded 16/49 layers to GPU
+0.16.911.412 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.16.911.412 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.16.914.586 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.16.914.656 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.16.952.615 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.16.952.618 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.16.953.026 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.17.010.769 I common_params_fit_impl: memory for test allocation by device:
+0.17.010.776 I common_params_fit_impl: id=0, n_layer=16, n_part=15, overflow_type=4, mem= 11855 MiB
+0.17.010.778 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=16
+0.17.295.857 I load_tensors: offloaded 15/49 layers to GPU
+0.17.295.858 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.17.295.858 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.17.298.970 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.17.299.033 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.17.336.672 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.17.336.674 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.17.337.046 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.17.394.831 I common_params_fit_impl: memory for test allocation by device:
+0.17.394.838 I common_params_fit_impl: id=0, n_layer=15, n_part=14, overflow_type=4, mem= 11849 MiB
+0.17.394.840 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=15
+0.17.676.611 I load_tensors: offloaded 14/49 layers to GPU
+0.17.676.612 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.17.676.613 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.17.679.779 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.17.679.842 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.17.717.641 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.17.717.644 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.17.718.025 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.17.775.516 I common_params_fit_impl: memory for test allocation by device:
+0.17.775.524 I common_params_fit_impl: id=0, n_layer=14, n_part=13, overflow_type=4, mem= 11843 MiB
+0.17.775.526 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=14
+0.18.054.931 I load_tensors: offloaded 13/49 layers to GPU
+0.18.054.932 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.18.054.933 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.18.058.098 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.18.058.161 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.18.095.619 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.18.095.622 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.18.096.003 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.18.155.061 I common_params_fit_impl: memory for test allocation by device:
+0.18.155.069 I common_params_fit_impl: id=0, n_layer=13, n_part=12, overflow_type=4, mem= 11715 MiB
+0.18.155.071 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=13
+0.18.431.757 I load_tensors: offloaded 12/49 layers to GPU
+0.18.431.758 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.18.431.759 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.18.434.944 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.18.435.005 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.18.472.359 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.18.472.362 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.18.472.741 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.18.531.008 I common_params_fit_impl: memory for test allocation by device:
+0.18.531.018 I common_params_fit_impl: id=0, n_layer=12, n_part=11, overflow_type=4, mem= 11709 MiB
+0.18.531.020 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=12
+0.18.808.164 I load_tensors: offloaded 11/49 layers to GPU
+0.18.808.166 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.18.808.166 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.18.811.371 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.18.811.434 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.18.849.332 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.18.849.335 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.18.849.720 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.18.907.862 I common_params_fit_impl: memory for test allocation by device:
+0.18.907.869 I common_params_fit_impl: id=0, n_layer=11, n_part=10, overflow_type=4, mem= 11703 MiB
+0.18.907.871 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=11
+0.19.183.578 I load_tensors: offloaded 10/49 layers to GPU
+0.19.183.579 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.19.183.579 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.19.186.701 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.19.186.765 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.19.224.264 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.19.224.267 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.19.224.645 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.19.283.020 I common_params_fit_impl: memory for test allocation by device:
+0.19.283.028 I common_params_fit_impl: id=0, n_layer=10, n_part= 9, overflow_type=4, mem= 11697 MiB
+0.19.283.030 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=10
+0.19.552.493 I load_tensors: offloaded 9/49 layers to GPU
+0.19.552.494 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.19.552.494 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.19.555.628 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.19.555.698 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.19.592.877 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.19.592.880 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.19.593.263 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.19.651.888 I common_params_fit_impl: memory for test allocation by device:
+0.19.651.895 I common_params_fit_impl: id=0, n_layer= 9, n_part= 8, overflow_type=4, mem= 11690 MiB
+0.19.651.896 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=9
+0.19.921.803 I load_tensors: offloaded 8/49 layers to GPU
+0.19.921.805 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.19.921.805 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.19.925.027 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.19.925.088 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.19.962.233 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.19.962.235 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.19.962.639 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.20.023.525 I common_params_fit_impl: memory for test allocation by device:
+0.20.023.535 I common_params_fit_impl: id=0, n_layer= 8, n_part= 7, overflow_type=4, mem= 11684 MiB
+0.20.023.538 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=8
+0.20.295.272 I load_tensors: offloaded 7/49 layers to GPU
+0.20.295.274 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.20.295.274 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.20.298.467 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.20.298.529 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.20.335.321 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.20.335.324 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.20.335.715 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.20.394.775 I common_params_fit_impl: memory for test allocation by device:
+0.20.394.782 I common_params_fit_impl: id=0, n_layer= 7, n_part= 6, overflow_type=4, mem= 11556 MiB
+0.20.394.784 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=7
+0.20.656.128 I load_tensors: offloaded 6/49 layers to GPU
+0.20.656.130 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.20.656.130 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.20.659.244 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.20.659.308 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.20.695.975 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.20.695.977 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.20.696.350 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.20.754.508 I common_params_fit_impl: memory for test allocation by device:
+0.20.754.515 I common_params_fit_impl: id=0, n_layer= 6, n_part= 5, overflow_type=4, mem= 11550 MiB
+0.20.754.517 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=6
+0.21.011.278 I load_tensors: offloaded 5/49 layers to GPU
+0.21.011.279 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.21.011.280 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.21.014.431 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.21.014.494 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.21.050.385 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.21.050.387 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.21.050.769 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.21.109.086 I common_params_fit_impl: memory for test allocation by device:
+0.21.109.092 I common_params_fit_impl: id=0, n_layer= 5, n_part= 4, overflow_type=4, mem= 11544 MiB
+0.21.109.094 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=5
+0.21.360.931 I load_tensors: offloaded 4/49 layers to GPU
+0.21.360.932 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.21.360.933 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.21.364.098 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.21.364.161 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.21.399.979 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.21.399.981 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.21.400.359 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.21.456.471 I common_params_fit_impl: memory for test allocation by device:
+0.21.456.478 I common_params_fit_impl: id=0, n_layer= 4, n_part= 3, overflow_type=4, mem= 11538 MiB
+0.21.456.480 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=4
+0.21.701.934 I load_tensors: offloaded 3/49 layers to GPU
+0.21.701.935 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.21.701.936 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.21.705.048 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.21.705.110 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.21.740.706 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.21.740.708 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.21.741.087 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.21.797.428 I common_params_fit_impl: memory for test allocation by device:
+0.21.797.436 I common_params_fit_impl: id=0, n_layer= 3, n_part= 2, overflow_type=4, mem= 11532 MiB
+0.21.797.438 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=3
+0.22.039.155 I load_tensors: offloaded 2/49 layers to GPU
+0.22.039.156 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.22.039.156 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.22.042.350 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.22.042.412 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.22.077.639 I sched_reserve:    Vulkan0 compute buffer size = 11094.65 MiB
+0.22.077.642 I sched_reserve: Vulkan_Host compute buffer size =   143.11 MiB
+0.22.078.026 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.22.137.181 I common_params_fit_impl: memory for test allocation by device:
+0.22.137.189 I common_params_fit_impl: id=0, n_layer= 2, n_part= 1, overflow_type=4, mem= 11526 MiB
+0.22.137.191 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=2
+0.22.375.306 I load_tensors: offloaded 1/49 layers to GPU
+0.22.375.308 I load_tensors:      Vulkan0 model buffer size =     0.00 MiB
+0.22.375.308 I load_tensors:  Vulkan_Host model buffer size =     0.00 MiB
+0.22.378.481 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.22.378.540 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.22.410.771 I sched_reserve:    Vulkan0 compute buffer size =  5780.50 MiB
+0.22.410.774 I sched_reserve: Vulkan_Host compute buffer size =   109.61 MiB
+0.22.411.149 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+0.22.467.286 I common_params_fit_impl: memory for test allocation by device:
+0.22.467.295 I common_params_fit_impl: id=0, n_layer= 1, n_part= 0, overflow_type=4, mem=  6084 MiB
+0.22.467.296 I common_params_fit_impl: set ngl_per_device_high[0].n_layer=1
+0.22.467.298 I common_params_fit_impl:   - Vulkan0 (AMD Radeon RX 570 Series (RADV POLARIS10)):  0 layers,   5780 MiB used,  -1845 MiB free
+0.23.576.677 I load_tensors: offloaded 0/49 layers to GPU
+0.23.576.682 I load_tensors:   CPU_Mapped model buffer size = 10884.55 MiB
+0.24.085.202 I llama_kv_cache: size = 1024.00 MiB ( 32768 cells,   8 layers,  1/1 seqs), K (f16):  512.00 MiB, V (f16):  512.00 MiB
+0.24.200.642 I llama_kv_cache: size =  240.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  120.00 MiB, V (f16):  120.00 MiB
+0.24.426.412 I sched_reserve:    Vulkan0 compute buffer size =  5780.50 MiB
+0.24.426.418 I sched_reserve: Vulkan_Host compute buffer size =   109.61 MiB
+1.39.995.075 I common_memory_breakdown_print: | memory breakdown [MiB]                       | total   free     self   model   context   compute    unaccounted |
+1.39.995.181 D ~llama_context:    Vulkan0 compute buffer size is 5780.4981 MiB, matches expectation of 5780.4981 MiB
+1.39.995.187 D ~llama_context: Vulkan_Host compute buffer size is 109.6094 MiB, matches expectation of 109.6094 MiB

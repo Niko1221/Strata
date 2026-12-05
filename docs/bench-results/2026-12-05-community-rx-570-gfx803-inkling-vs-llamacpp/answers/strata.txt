@@ -1,0 +1,19 @@
+The lighthouse keeper, Elias, had spent forty years watching the horizon. Each night, he climbed the spiral stairs to trim the wick and polish the lens, his hands steady despite the chill. The light was not for ships alone; it was a promise to the dark that someone was still awake.
+
+One evening, a storm swallowed the coast. Elias stayed at his post, the wind rattling the glass. When the waves fina
+
+====
+
+Here's a Python function that parses a CSV file into a list of dictionaries, along with tests:
+
+```python
+import csv
+from typing import List, Dict
+
+def parse_csv(filepath: str) -> List[Dict[str, str]]:
+    """
+    Parse a CSV file into a list of dictionaries.
+    Each dictionary maps column headers to their values.
+    """
+    with open(filepath, 'r', newline='', encoding='utf-8') as f:
+        re

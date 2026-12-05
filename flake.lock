@@ -54,6 +54,18 @@
         "type": "github"
       }
     },
+    "model": {
+      "flake": false,
+      "locked": {
+        "narHash": "sha256-0gWXgruOt5en3aRTLacjXMLhbOXSHXCOJEfsE84SCNQ=",
+        "type": "file",
+        "url": "https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/resolve/357051619a8805c032e58a9976cea9bddb0832cd/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf"
+      },
+      "original": {
+        "type": "file",
+        "url": "https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/resolve/357051619a8805c032e58a9976cea9bddb0832cd/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1796087880,
@@ -89,13 +101,13 @@
       "locked": {
         "lastModified": 1751274312,
         "narHash": "sha256-/bVBlRpECLVzjV19t5KMdMFWSwKLtb5RyXdjz3LJT+g=",
-        "owner": "nixos",
+        "owner": "NixOS",
         "repo": "nixpkgs",
         "rev": "50ab793786d9de88ee30ec4e4c24fb4236fc2674",
         "type": "github"
       },
       "original": {
-        "owner": "nixos",
+        "owner": "NixOS",
         "ref": "nixos-24.11",
         "repo": "nixpkgs",
         "type": "github"
@@ -105,7 +117,21 @@
       "inputs": {
         "llamacpp": "llamacpp",
         "llamacppNixpkgs": "llamacppNixpkgs",
-        "nixpkgs": "nixpkgs_2"
+        "model": "model",
+        "nixpkgs": "nixpkgs_2",
+        "vision": "vision"
+      }
+    },
+    "vision": {
+      "flake": false,
+      "locked": {
+        "narHash": "sha256-4e4DkzYKKsNdRK06nQKhIvtEQxbjqlr+2A3qdlq7+b4=",
+        "type": "file",
+        "url": "https://huggingface.co/strata-engine/Inkling-2-Mini-Strata/resolve/5623ceb47d7a01db827460ce1c23e7818a75661b/Inkling-2-Mini-Vision-v2.strata"
+      },
+      "original": {
+        "type": "file",
+        "url": "https://huggingface.co/strata-engine/Inkling-2-Mini-Strata/resolve/5623ceb47d7a01db827460ce1c23e7818a75661b/Inkling-2-Mini-Vision-v2.strata"
       }
     }
   },

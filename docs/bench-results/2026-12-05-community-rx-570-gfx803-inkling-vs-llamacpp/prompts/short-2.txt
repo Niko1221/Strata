@@ -1,0 +1,1 @@
+<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>List ten practical tips for learning a new language as an adult, one sentence each.<|end_message|><|message_model|><|content_text|>

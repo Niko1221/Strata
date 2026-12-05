@@ -1,0 +1,1 @@
+<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Explain in two paragraphs how a refrigerator moves heat from inside to outside.<|end_message|><|message_model|><|content_text|>
