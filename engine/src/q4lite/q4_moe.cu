@@ -2,6 +2,7 @@
 // ling32_dev.cuh row_dot, so the codes shared with Ling give the same bits), accumulates s = fma chain over its 8 products, acc = fma(eff, s, acc) over the superblocks, and the 32
 // lane sums are added by the xor butterfly 16, 8, 4, 2, 1.  RB rows are decoded and dotted together (more loads in flight) and NT tokens share one decode of the weights.
 #include "q4_moe.hpp"
+#include "q4_halo.hpp"
 #include "q4_prefill.hpp"
 
 #include <cuda_fp16.h>
@@ -881,6 +882,7 @@ __global__ void __launch_bounds__(128) k_tc_dense(const uint8_t* __restrict__ W,
 #include "q4_moe_i8_dev.inc"   // the int8 tensor-core tile (STRATA_Q4_PF_I8)
 #if defined(STRATA_USE_HIP)
 #include "q4_moe_i8_direct.inc"   // HIP: the register-direct int8 WMMA kernels (trunk projections and routed experts)
+#include "q4_moe_halo.inc"        // STRATA_HALO_Q4: zero-scratch wire-direct dense + low-VGPR routed WMMA for gfx1151
 #endif
 // ---------------------------------------------------------------------------------------------------------------------------------------------- utilities
 template <bool FWHT>
@@ -1451,7 +1453,9 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     int dev = 0;
     cudaGetDevice(&dev);
     if (!tc8_available(dev)) return false;
-    const int i8 = tc8_ns(g_pf_i8_dense);
+    const int halo_m = halo_q4_mode(dev);
+    static const int halo_ns = halo_q4_sub_int("PF_I8_NS", 0);   // fast-mode optional override (1 = 1-slice, 2 = 2-slice)
+    const int i8 = (halo_m == 2 && (halo_ns == 1 || halo_ns == 2)) ? halo_ns : tc8_ns(g_pf_i8_dense);
     DenseWsH* ws;
     {
         std::lock_guard<std::mutex> lk(g_dw_mu);
@@ -1461,33 +1465,6 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     static const int use_dir = std::getenv("STRATA_Q4_PF_I8_DIR") ? std::atoi(std::getenv("STRATA_Q4_PF_I8_DIR")) : 1;   // 0: the LDS tile (q4_moe_i8_dev.inc) instead of the register-direct kernel
     if (use_dir && N >= 16) {
         const int nsb_d = K >> 8;
-        const int8_t* q = qp;
-        const float* e = ep;
-        if (!q || !e) {   // no packed copy: decode the matrix into a scratch (per call)
-            const size_t nq = static_cast<size_t>(rows) * K, ne = static_cast<size_t>(rows) * (K >> 6);
-            if (nq > ws->dq_cap) {
-                cudaFree(ws->dq);
-                ws->dq = nullptr;
-                ws->dq_cap = 0;
-                if (cudaMalloc(reinterpret_cast<void**>(&ws->dq), nq) != cudaSuccess) { ws->dq = nullptr; return false; }
-                ws->dq_cap = nq;
-            }
-            if (ne > ws->de_cap) {
-                cudaFree(ws->de);
-                ws->de = nullptr;
-                ws->de_cap = 0;
-                if (cudaMalloc(reinterpret_cast<void**>(&ws->de), ne * 4) != cudaSuccess) { ws->de = nullptr; return false; }
-                ws->de_cap = ne;
-            }
-            switch (code) {
-            case 4: dir_decode<4>(W, rows, K, ws->dq, ws->de, s); break;
-            case 5: dir_decode<5>(W, rows, K, ws->dq, ws->de, s); break;
-            case 6: dir_decode<6>(W, rows, K, ws->dq, ws->de, s); break;
-            default: dir_decode<8>(W, rows, K, ws->dq, ws->de, s); break;
-            }
-            q = ws->dq;
-            e = ws->de;
-        }
         const int nq = N >= 64 ? 4 : N >= 32 ? 2 : 1;
         const int blocks = ((rows + 127) / 128) * ((N + nq * 16 - 1) / (nq * 16));
         int z = 1;
@@ -1507,6 +1484,40 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
             dst_d = ws->part;
             stride_d = rows;
             zstride_d = static_cast<size_t>(N) * rows;
+        }
+        static const bool halo_wire = halo_q4_sub("DIR_WIRE", true);
+        if (halo_m != 0 && halo_wire) {
+            if (i8 >= 2) halo_dir_wire_code<2>(code, nq, W, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
+            else halo_dir_wire_code<1>(code, nq, W, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
+            if (z > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(ws->part, z, zstride_d, N, rows, out, out_stride);
+            return true;
+        }
+        const int8_t* q = qp;
+        const float* e = ep;
+        if (!q || !e) {   // no packed copy: decode the matrix into a scratch (per call)
+            const size_t nq_b = static_cast<size_t>(rows) * K, ne = static_cast<size_t>(rows) * (K >> 6);
+            if (nq_b > ws->dq_cap) {
+                cudaFree(ws->dq);
+                ws->dq = nullptr;
+                ws->dq_cap = 0;
+                if (cudaMalloc(reinterpret_cast<void**>(&ws->dq), nq_b) != cudaSuccess) { ws->dq = nullptr; return false; }
+                ws->dq_cap = nq_b;
+            }
+            if (ne > ws->de_cap) {
+                cudaFree(ws->de);
+                ws->de = nullptr;
+                ws->de_cap = 0;
+                if (cudaMalloc(reinterpret_cast<void**>(&ws->de), ne * 4) != cudaSuccess) { ws->de = nullptr; return false; }
+                ws->de_cap = ne;
+            }
+            switch (code) {
+            case 4: dir_decode<4>(W, rows, K, ws->dq, ws->de, s); break;
+            case 5: dir_decode<5>(W, rows, K, ws->dq, ws->de, s); break;
+            case 6: dir_decode<6>(W, rows, K, ws->dq, ws->de, s); break;
+            default: dir_decode<8>(W, rows, K, ws->dq, ws->de, s); break;
+            }
+            q = ws->dq;
+            e = ws->de;
         }
         if (i8 >= 2) dir_nq<2>(nq, q, e, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
         else dir_nq<1>(nq, q, e, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);

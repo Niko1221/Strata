@@ -53,6 +53,9 @@ struct AttnState {
     uint16_t* v_scale = nullptr;
     uint8_t* v_q4 = nullptr;
     uint8_t* k_q4 = nullptr;           // q4_0: K and V both rotated q4_0 (k_q4, v_q4), queries rotated, output rotated back
+    // STRATA_HALO_Q4 (fast form): compact INT8 indexer blocks + 16-block upper-bound envelopes (null when switch off / exact)
+    void* ix_i8 = nullptr;
+    void* ix_env = nullptr;
 };
 inline bool attn_state_present(const AttnState& s) { return s.k_pool != nullptr || s.k_q != nullptr || s.k_q4 != nullptr; }   // a carved attention layer (any KV format)
 enum AttnKvFormat : int { kKvFp16 = 0, kKvInt8 = 1, kKvFp8 = 2, kKvK8V4 = 3, kKvQ4 = 4 };
@@ -84,6 +87,7 @@ struct AttnScratch {
     float* attn = nullptr;             // [max_n][nh*hd]
     float* attn_scratch = nullptr;     // attn_batch x per-query split-K partials
     float* v_rot = nullptr;            // [max_n][nkv*hd] the rotated V of --kv k8v4 / q4_0 (null otherwise)
+    void* tp_buf = nullptr;            // STRATA_HALO_Q4 (fast form): two-pass INT8 QSA scratch (null when switch off / exact / max_n < 16)
     int max_n = 0, max_blocks = 0, cap = 0, sel_batch = 256, attn_batch = 32;
 };
 size_t attn_scratch_bytes(const AttnShape& s, int max_n, int max_ctx);

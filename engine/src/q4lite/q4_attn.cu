@@ -2,6 +2,8 @@
 // geometry; this file wires them to the HF semantics of Qwen4 (gammas 1 + w, selection width 512 groups + tail, projection layouts) and adds the small
 // glue kernels (index_qk split, batched fp16 KV append, rope position fill).  Plain CUDA, no tensor-core or PTX code of its own.
 #include "q4_attn.hpp"
+#include "q4_halo.hpp"
+#include "q4_qsa_two_pass.cuh"
 
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -58,6 +60,30 @@ K::QsaShapes qshapes(const AttnShape& s) {
     q.n_head = s.nh; q.n_head_kv = s.nkv; q.head_dim = s.hd; q.n_rot = s.n_rot;
     q.idx_n_head = s.ixh; q.idx_dim = s.ixd; q.idx_block = s.ixb; q.idx_top_k = s.ix_budget;
     return q;
+}
+
+// The prompt path's decode-kernel attention runs in batches of this many queries (the scratch holds that many queries'
+// partials).  32 as before; STRATA_HALO_Q4 (exact and fast form, Strix Halo only): up to 256 per launch pair - the grid is
+// (chunks, kv heads, queries) and a query's partials and merge do not depend on the batch, so the output bits are the same
+// with fewer launches (STRATA_HALO_Q4_ATTN_BATCH overrides, 32..1024).
+int attn_batch_of(int max_n) {
+    if (!halo_q4_on()) return 32;
+    const int want = std::max(32, std::min(1024, halo_q4_sub_int("ATTN_BATCH", 256)));
+    return std::max(32, std::min(want, max_n));
+}
+
+bool halo_two_pass_on() {
+    static const bool sub = halo_q4_sub("TWO_PASS", true);
+    return sub && halo_q4_fast();
+}
+int halo_two_pass_sb() {
+    static const int sb = halo_q4_sub_int("TWO_PASS_SB", halo_qsa::kCandSbDefault);
+    return sb;
+}
+size_t halo_ix_extra_bytes(size_t pages) {
+    if (!halo_two_pass_on()) return 0;
+    const size_t n_sb = (pages + halo_qsa::kSbBlocks) / halo_qsa::kSbBlocks + 1;
+    return al16((pages + 1) * sizeof(halo_qsa::HaloIxBlockI8)) + al16(n_sb * sizeof(halo_qsa::HaloIxSuperEnvI8));
 }
 
 // positions of the rows of a [N][per] row-major block: pos0 + row / per
@@ -194,6 +220,10 @@ void indexer_append(const AttnShape& s, const AttnWeights& w, const AttnState& s
         for (int t = 0; t < N; ++t)
             K::indexer_key_append(raw + (size_t) t * s.ixd, sc.steps + (size_t) t * K::kStepCount + K::kStepPos, 0, w.ixk_g, kEps, ib, q, g_cos, g_sin, stream);
     }
+    if (st.ix_i8 && st.ix_env) {
+        halo_qsa::halo_ix_update_range(st.ix_pooled, p0, N, static_cast<halo_qsa::HaloIxBlockI8*>(st.ix_i8),
+                                       static_cast<halo_qsa::HaloIxSuperEnvI8*>(st.ix_env), stream);
+    }
 }
 
 }  // namespace
@@ -218,7 +248,8 @@ bool attn_parse_kv_format(const char* name, int& fmt) {
 const char* attn_kv_format_name(int fmt) { return fmt == kKvInt8 ? "int8" : fmt == kKvFp8 ? "fp8" : fmt == kKvK8V4 ? "k8v4" : fmt == kKvQ4 ? "q4_0" : "fp16"; }
 size_t attn_state_bytes(const AttnShape& s, int max_ctx) {
     const size_t pages = (size_t) max_ctx / 4;
-    return kv_pool_bytes(s, pages, g_kv_fmt) + al16(pages * 4) + al16((size_t) kTail * s.ixd * 4) + al16((size_t) s.ixd * 4) + al16((pages + 1) * s.ixd * 4) + 16;
+    return kv_pool_bytes(s, pages, g_kv_fmt) + al16(pages * 4) + al16((size_t) kTail * s.ixd * 4) + al16((size_t) s.ixd * 4) + al16((pages + 1) * s.ixd * 4) + 16 +
+           halo_ix_extra_bytes(pages);
 }
 
 bool attn_state_assign(const AttnShape& s, int max_ctx, void* base, AttnState& o) {
@@ -250,7 +281,15 @@ bool attn_state_assign(const AttnShape& s, int max_ctx, void* base, AttnState& o
     o.ix_tail = (float*) p;   p += al16((size_t) kTail * s.ixd * 4);
     o.ix_dead = (float*) p;   p += al16((size_t) s.ixd * 4);
     o.ix_pooled = (float*) p; p += al16((pages + 1) * s.ixd * 4);
-    o.ix_block_pos = (int32_t*) p;
+    o.ix_block_pos = (int32_t*) p; p += 16;
+    if (halo_two_pass_on()) {
+        const size_t n_sb = (pages + halo_qsa::kSbBlocks) / halo_qsa::kSbBlocks + 1;
+        o.ix_i8 = p; p += al16((pages + 1) * sizeof(halo_qsa::HaloIxBlockI8));
+        o.ix_env = p; p += al16(n_sb * sizeof(halo_qsa::HaloIxSuperEnvI8));
+    } else {
+        o.ix_i8 = nullptr;
+        o.ix_env = nullptr;
+    }
     std::vector<int32_t> tab(pages);
     for (size_t i = 0; i < pages; ++i) tab[i] = (int32_t) i;
     return cudaMemcpy(o.page_table, tab.data(), pages * 4, cudaMemcpyHostToDevice) == cudaSuccess;
@@ -259,7 +298,7 @@ bool attn_state_assign(const AttnShape& s, int max_ctx, void* base, AttnState& o
 // Q4-ELASTIC: the same state with the K and V pools given from outside (virtual ranges mapped as the context grows, q4_kv_elastic.hpp); the rest is carved from base
 size_t attn_state_bytes_ext(const AttnShape& s, int max_ctx) {
     const size_t pages = (size_t) max_ctx / 4;
-    return al16(pages * 4) + al16((size_t) kTail * s.ixd * 4) + al16((size_t) s.ixd * 4) + al16((pages + 1) * s.ixd * 4) + 16;
+    return al16(pages * 4) + al16((size_t) kTail * s.ixd * 4) + al16((size_t) s.ixd * 4) + al16((pages + 1) * s.ixd * 4) + 16 + halo_ix_extra_bytes(pages);
 }
 
 int attn_kv_pool_specs(const AttnShape& s, int max_ctx, KvPoolSpec out[4]) {
@@ -293,7 +332,15 @@ bool attn_state_assign_ext(const AttnShape& s, int max_ctx, void* base, uint8_t*
     o.ix_tail = (float*) p;   p += al16((size_t) kTail * s.ixd * 4);
     o.ix_dead = (float*) p;   p += al16((size_t) s.ixd * 4);
     o.ix_pooled = (float*) p; p += al16((pg + 1) * s.ixd * 4);
-    o.ix_block_pos = (int32_t*) p;
+    o.ix_block_pos = (int32_t*) p; p += 16;
+    if (halo_two_pass_on()) {
+        const size_t n_sb = (pg + halo_qsa::kSbBlocks) / halo_qsa::kSbBlocks + 1;
+        o.ix_i8 = p; p += al16((pg + 1) * sizeof(halo_qsa::HaloIxBlockI8));
+        o.ix_env = p; p += al16(n_sb * sizeof(halo_qsa::HaloIxSuperEnvI8));
+    } else {
+        o.ix_i8 = nullptr;
+        o.ix_env = nullptr;
+    }
     std::vector<int32_t> tab(pg);
     for (size_t i = 0; i < pg; ++i) tab[i] = (int32_t) i;
     return cudaMemcpy(o.page_table, tab.data(), pg * 4, cudaMemcpyHostToDevice) == cudaSuccess;
@@ -305,6 +352,11 @@ void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stre
     cudaMemsetAsync(st.ix_dead, 0, (size_t) s.ixd * 4, stream);
     cudaMemsetAsync(st.ix_pooled, 0, (pages + 1) * s.ixd * 4, stream);
     cudaMemsetAsync(st.ix_block_pos, 0, 4, stream);
+    if (st.ix_i8 && st.ix_env) {
+        const size_t n_sb = (pages + halo_qsa::kSbBlocks) / halo_qsa::kSbBlocks + 1;
+        cudaMemsetAsync(st.ix_i8, 0, (pages + 1) * sizeof(halo_qsa::HaloIxBlockI8), stream);
+        cudaMemsetAsync(st.ix_env, 0, n_sb * sizeof(halo_qsa::HaloIxSuperEnvI8), stream);
+    }
     // the KV pools need no clearing: cells are read only after they are written
 }
 
@@ -312,10 +364,11 @@ size_t attn_scratch_bytes(const AttnShape& s, int max_n, int max_ctx) {
     const K::QsaShapes q = qshapes(s);
     const int cap = (int) K::qsa_selection_width(K::kTopkMaxCells, q);
     const int max_blocks = max_ctx / 4 + 2;
-    const size_t attn_scr = (size_t) 32 * K::qsa_decode_attn_scratch_floats(cap, q) * 4;
+    const size_t attn_scr = (size_t) attn_batch_of(max_n) * K::qsa_decode_attn_scratch_floats(cap, q) * 4;
+    const size_t tp_extra = (max_n >= 16 && halo_two_pass_on()) ? al16(halo_qsa::two_pass_scratch_bytes(256, max_ctx)) : 0;
     return 2 * al16((size_t) max_n * s.q_width() * 4) + al16((size_t) max_n * s.kv_width() * 4) + al16((size_t) max_n * s.ixh * s.ixd * 4) +
            al16((size_t) max_n * s.ixd * 4) + al16((size_t) max_n * s.nh * 4) + al16((size_t) max_n * K::kStepCount * 4) + al16((size_t) 256 * max_blocks * 4) +
-           al16((size_t) max_n * cap * 4) + al16(attn_scr) + ((g_kv_fmt == kKvK8V4 || g_kv_fmt == kKvQ4) ? al16((size_t) max_n * s.kv_width() * 4) : 0) + 64;
+           al16((size_t) max_n * cap * 4) + al16(attn_scr) + ((g_kv_fmt == kKvK8V4 || g_kv_fmt == kKvQ4) ? al16((size_t) max_n * s.kv_width() * 4) : 0) + tp_extra + 64;
 }
 
 bool attn_scratch_assign(const AttnShape& s, int max_n, int max_ctx, void* base, AttnScratch& o) {
@@ -325,7 +378,7 @@ bool attn_scratch_assign(const AttnShape& s, int max_n, int max_ctx, void* base,
     o.cap = (int) K::qsa_selection_width(K::kTopkMaxCells, q);
     o.max_blocks = max_ctx / 4 + 2;
     o.sel_batch = 256;
-    o.attn_batch = 32;
+    o.attn_batch = attn_batch_of(max_n);
     uint8_t* p = (uint8_t*) base;
     o.q = (float*) p;      p += al16((size_t) max_n * s.q_width() * 4);
     o.attn = (float*) p;   p += al16((size_t) max_n * s.q_width() * 4);
@@ -336,8 +389,10 @@ bool attn_scratch_assign(const AttnShape& s, int max_n, int max_ctx, void* base,
     o.steps = (int32_t*) p; p += al16((size_t) max_n * K::kStepCount * 4);
     o.sel_scores = (float*) p; p += al16((size_t) 256 * o.max_blocks * 4);
     o.sel_ids = (int32_t*) p;  p += al16((size_t) max_n * o.cap * 4);
-    o.attn_scratch = (float*) p;
-    if (g_kv_fmt == kKvK8V4 || g_kv_fmt == kKvQ4) o.v_rot = (float*) (p + al16((size_t) 32 * K::qsa_decode_attn_scratch_floats(o.cap, q) * 4));
+    o.attn_scratch = (float*) p; p += al16((size_t) o.attn_batch * K::qsa_decode_attn_scratch_floats(o.cap, q) * 4);
+    if (g_kv_fmt == kKvK8V4 || g_kv_fmt == kKvQ4) { o.v_rot = (float*) p; p += al16((size_t) max_n * s.kv_width() * 4); }
+    else o.v_rot = nullptr;
+    o.tp_buf = (max_n >= 16 && halo_two_pass_on()) ? (void*) p : nullptr;
     return true;
 }
 
@@ -430,9 +485,21 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
             const int32_t* steps0 = sc.steps + (size_t) t0 * K::kStepCount;
             const int64_t active = (int64_t) nbid[t0 + nb - 1] + 1;
             const float* qi0 = sc.qi + (size_t) t0 * qw;
-            if (!(opt.score_tc && K::qsa_block_scores_tc(st.ix_pooled, st.ix_dead, qi0, steps0, nb, sc.max_blocks, q, sc.sel_scores, stream, active)))
-                K::qsa_block_scores(st.ix_pooled, st.ix_dead, qi0, steps0, nb, sc.max_blocks, q, sc.sel_scores, stream, active);
-            K::qsa_block_topk(sc.sel_scores, steps0, nb, sc.max_blocks, sc.cap, q, sc.sel_ids + (size_t) t0 * sc.cap, stream, active);
+            bool tp_done = false;
+            if (st.ix_i8 && st.ix_env && sc.tp_buf && N >= 16) {
+                halo_qsa::TwoPassScratch tp;
+                halo_qsa::two_pass_scratch_assign(sc.sel_batch, st.max_ctx, sc.tp_buf, tp);
+                tp_done = halo_qsa::halo_qsa_two_pass_select(
+                    static_cast<const halo_qsa::HaloIxBlockI8*>(st.ix_i8),
+                    static_cast<const halo_qsa::HaloIxSuperEnvI8*>(st.ix_env),
+                    qi0, steps0, nb, static_cast<int>(active), sc.cap, halo_two_pass_sb(), tp,
+                    sc.sel_ids + (size_t) t0 * sc.cap, stream);
+            }
+            if (!tp_done) {
+                if (!(opt.score_tc && K::qsa_block_scores_tc(st.ix_pooled, st.ix_dead, qi0, steps0, nb, sc.max_blocks, q, sc.sel_scores, stream, active)))
+                    K::qsa_block_scores(st.ix_pooled, st.ix_dead, qi0, steps0, nb, sc.max_blocks, q, sc.sel_scores, stream, active);
+                K::qsa_block_topk(sc.sel_scores, steps0, nb, sc.max_blocks, sc.cap, q, sc.sel_ids + (size_t) t0 * sc.cap, stream, active);
+            }
         }
         // 5. attention over the selected tokens
         if (st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) N * s.nh, stream);   // <Hq, Hk> = <q, k>
@@ -498,6 +565,11 @@ bool attn_decode_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
         else kv_append_fmt(s, st, sc, sc.k, v_proj, 1, d.steps, stream);
         const K::QsaIndexerBuffers ib{st.ix_tail, st.ix_dead, st.ix_pooled, st.ix_block_pos};
         K::native_qsa_indexer_append(sc.raw, d.steps + K::kStepPos, 0, w.ixk_g, kEps, ib, q, st.max_ctx, K::rope_scaling(), stream);
+        if (st.ix_i8 && st.ix_env) {
+            halo_qsa::k_halo_ix_sync_dev_step<<<1, 128, 0, stream>>>(
+                st.ix_pooled, d.steps + K::kStepNKv, static_cast<halo_qsa::HaloIxBlockI8*>(st.ix_i8),
+                static_cast<halo_qsa::HaloIxSuperEnvI8*>(st.ix_env));
+        }
         K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.qi, d.steps, 1, sc.max_blocks, q, sc.sel_scores, stream);          // capacity grid (active = -1)
         K::qsa_block_topk(sc.sel_scores, d.steps, 1, sc.max_blocks, sc.cap, q, sc.sel_ids, stream);
         if (st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) s.nh, stream);
@@ -626,6 +698,11 @@ bool attn_window_commit_dev(const AttnShape& s, const AttnWeights& w, const Attn
         commit_pos_kernel<<<1, 32, 0, stream>>>(d.posc, d.steps, keep_dev, n);
         const K::QsaIndexerBuffers ib{st.ix_tail, st.ix_dead, st.ix_pooled, st.ix_block_pos};
         K::native_qsa_indexer_append_steps(vb.raw, d.posc, 1, n, 0, w.ixk_g, kEps, ib, q, st.max_ctx, K::rope_scaling(), stream);
+        if (st.ix_i8 && st.ix_env) {
+            halo_qsa::k_halo_ix_sync_dev_win<<<1, 128, 0, stream>>>(
+                st.ix_pooled, d.steps + K::kStepPos, keep_dev, static_cast<halo_qsa::HaloIxBlockI8*>(st.ix_i8),
+                static_cast<halo_qsa::HaloIxSuperEnvI8*>(st.ix_env));
+        }
     } catch (const std::exception& e) {
         err = std::string("attn_window_commit_dev: ") + e.what();
         return false;

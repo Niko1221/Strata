@@ -37,8 +37,14 @@ void tc8_run(const TcArgs& a) {
         const GroupWork& wd = *a.w;
         const int max_tiles_d = std::min(wd.max_tiles, a.P / TN + wd.n_exp + 1);
         const dim3 grid_d((a.rows + 127) / 128, max_tiles_d);
-        k_i8_dirx<C, DN, NS, TN / 16><<<grid_d, 128, 0, a.s>>>(a.sec4, a.desc, a.layer_base, a.slab_ptrs, wd.perm, wd.tile_e, wd.tile_j, wd.exp_start, wd.exp_cnt, wd.ntiles, a.top_k, a.rows, a.K, a.I,
-                                                               reinterpret_cast<const int8_t*>(wd.xh), reinterpret_cast<const int8_t*>(wd.xl), wd.xs, a.out, e8p_dev());
+        static const bool halo_dx = halo_q4_sub("DIRX", true);
+        if (halo_dx && halo_q4_on()) {
+            k_i8_dirx_halo<C, DN, NS, TN / 16><<<grid_d, 128, 0, a.s>>>(a.sec4, a.desc, a.layer_base, a.slab_ptrs, wd.perm, wd.tile_e, wd.tile_j, wd.exp_start, wd.exp_cnt, wd.ntiles, a.top_k, a.rows, a.K, a.I,
+                                                                        reinterpret_cast<const int8_t*>(wd.xh), reinterpret_cast<const int8_t*>(wd.xl), wd.xs, a.out, e8p_dev());
+        } else {
+            k_i8_dirx<C, DN, NS, TN / 16><<<grid_d, 128, 0, a.s>>>(a.sec4, a.desc, a.layer_base, a.slab_ptrs, wd.perm, wd.tile_e, wd.tile_j, wd.exp_start, wd.exp_cnt, wd.ntiles, a.top_k, a.rows, a.K, a.I,
+                                                                   reinterpret_cast<const int8_t*>(wd.xh), reinterpret_cast<const int8_t*>(wd.xl), wd.xs, a.out, e8p_dev());
+        }
         return;
     }
 #endif
@@ -80,6 +86,10 @@ void tc8_tn(const TcArgs& a) {
 // ns: 1 or 2 int8 activation slices
 bool tc8_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* out, int ns,
             unsigned mask, cudaStream_t s) {
+#if defined(STRATA_USE_HIP)
+    static const int halo_ns = halo_q4_sub_int("PF_I8_NS", 0);
+    if ((halo_ns == 1 || halo_ns == 2) && halo_q4_fast()) ns = halo_ns;
+#endif
     const int K = dn ? I : D;
     if (!tc8_split(w, x, dn ? static_cast<size_t>(P) : static_cast<size_t>(P / top_k), K, ns, s)) return false;
     TcArgs a{&w, sec4, desc, layer_base, slab_ptrs, P, top_k, dn ? D : 2 * I, K, I, out, mask, s};
