@@ -3,7 +3,10 @@
 // read back by read_expert_profile.  CPU only: no device is touched.
 #include "strata/core/expert_cache.hpp"
 
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <limits>
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -74,7 +77,7 @@ int main() {
     check(!strata::core::write_expert_profile(path, L, E, {{3, 0}}, err), "a pair out of range is refused");
     check(strata::core::read_expert_profile(path, L, E, back, slots, err) && back == r0,
           "a refused save keeps the file");
-    // Knapsack byte-density ranking on heterogeneous layers + dummy identity detection
+    // Knapsack byte-density ranking: hits/byte, equal-density raw-heat tie-break, uniform parity, NaN safety & env toggle.
     {
         const std::vector<uint8_t> res_all(12, 0);
         std::vector<double> kh(12, 0.0);
@@ -82,17 +85,29 @@ int main() {
         kh[1 * E + 2] = 90.0;    // layer 1: 1.0 MiB -> density 90.0 / MiB
         kh[2 * E + 1] = 80.0;    // layer 2: 1.0 MiB -> density 80.0 / MiB
         const std::vector<uint64_t> lbytes = {2000000ull, 1000000ull, 1000000ull};
+        const std::vector<uint64_t> ubytes = {1000000ull, 1000000ull, 1000000ull};
         const auto rk = strata::core::rank_learned_profile(L, E, res_all, kh, {}, lbytes);
         check(rk[0] == Pair(1, 2) && rk[1] == Pair(2, 1) && rk[2] == Pair(0, 0),
               "knapsack byte-density ranks higher heat/byte first on heterogeneous layers");
         const auto rraw = strata::core::rank_learned_profile(L, E, res_all, kh, {});
         check(rraw[0] == Pair(0, 0) && rraw[1] == Pair(1, 2) && rraw[2] == Pair(2, 1),
               "empty layer_bytes preserves raw heat order");
-        std::vector<Pair> ident;
-        for (int32_t l = 0; l < L; ++l)
-            for (int32_t e = 0; e < E; ++e) ident.emplace_back(l, e);
-        check(strata::core::profile_is_dummy_identity(L, E, ident), "identity profile detected as dummy");
-        check(!strata::core::profile_is_dummy_identity(L, E, rk), "knapsack profile is not dummy");
+        const auto runi = strata::core::rank_learned_profile(L, E, res_all, kh, {}, ubytes);
+        check(runi == rraw, "uniform layer_bytes is bit-for-bit identical to raw heat order");
+        // Equal byte density (200/2MB == 100/1MB): higher raw heat (L0/E0 = 200) breaks tie deterministically; NaN -> 0.
+        std::vector<double> ktie(12, 0.0);
+        ktie[0 * E + 0] = 200.0;
+        ktie[1 * E + 2] = 100.0;
+        ktie[2 * E + 1] = std::numeric_limits<double>::quiet_NaN();
+        const auto rtie = strata::core::rank_learned_profile(L, E, res_all, ktie, {}, lbytes);
+        check(rtie[0] == Pair(0, 0) && rtie[1] == Pair(1, 2),
+              "equal byte-density tie breaks by higher raw heat with NaN safety");
+#if !defined(_WIN32)
+        setenv("STRATA_PROFILE_KNAPSACK", "0", 1);
+        const auto roff = strata::core::rank_learned_profile(L, E, res_all, kh, {}, lbytes);
+        unsetenv("STRATA_PROFILE_KNAPSACK");
+        check(roff == rraw, "STRATA_PROFILE_KNAPSACK=0 restores raw heat order");
+#endif
     }
 
     std::filesystem::remove_all(dir);

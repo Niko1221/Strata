@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -122,6 +123,44 @@ class KnapsackAndAudit(unittest.TestCase):
         swapped[0], swapped[1] = swapped[1], swapped[0]
         self.assertFalse(MP.is_identity_profile(swapped, 3, NE))
 
+
+
+    def test_interleaved_neutral_and_gguf_and_cli_validation(self):
+        interleaved = [(l, e) for e in range(4) for l in range(3)]
+        self.assertEqual(MP.identity_profile_kind(interleaved, n_layer=3, n_expert=4), "interleaved")
+        self.assertTrue(MP.is_identity_profile(interleaved, n_layer=3, n_expert=4))
+
+        import numpy as np
+        from gguf_writer import GGUFWriter
+        with tempfile.TemporaryDirectory() as d:
+            dp = Path(d)
+            gp = dp / "sample.gguf"
+            w = GGUFWriter()
+            w.add("qwen.block_count", 2)
+            w.add("qwen.expert_count", 4)
+            # Layer 0: F32 (4 B/elem), Layer 1: Q2_0 (smaller), Layer 2: auxiliary MTP block ignored
+            arr3d = np.zeros((4, 32, 32), dtype=np.float32)
+            arr2d = np.zeros((32 * 4, 32), dtype=np.float32)
+            w.add_f32("blk.0.ffn_gate_exps.weight", arr3d)
+            w.add_q2_0("blk.1.ffn_gate_exps.weight", arr2d, [32, 32, 4])
+            w.add_f32("blk.2.ffn_gate_exps.weight", arr3d)
+            w.write(gp)
+            lbytes, nl, ne = MP.read_gguf_layer_bytes([str(dp)])
+            self.assertEqual((nl, ne), (2, 4))
+            self.assertGreater(lbytes[0], lbytes[1])
+            self.assertGreater(lbytes[1], 0)
+
+            trunc = dp / "trunc.bin"
+            trunc.write_bytes(MP.MAGIC + struct.pack("<5I", MP.VERSION, 2, 4, 8, 8) + b"\x00" * 4)
+            r_aud = subprocess.run([sys.executable, str(Path(MP.__file__)), "--audit", str(trunc)],
+                                   capture_output=True, text=True)
+            self.assertNotEqual(r_aud.returncode, 0)
+            self.assertIn("truncated", r_aud.stderr)
+
+            r_bad = subprocess.run([sys.executable, str(Path(MP.__file__)), "--n-layer", "3",
+                                    "--layer-bytes", "1000,0,2000", "--no-base", "--out", str(dp / "o.bin")],
+                                   capture_output=True, text=True)
+            self.assertNotEqual(r_bad.returncode, 0)
 
 if __name__ == "__main__":
     unittest.main()

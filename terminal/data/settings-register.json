@@ -55674,26 +55674,34 @@
   {
    "name": "STRATA_PROFILE_KNAPSACK",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/core/expert_cache.cpp",
-     "line": 278,
+     "line": 265,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/expert_cache.cpp",
+     "line": 264,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
-   "parse": "bool",
+   "parse": "flag",
    "default_state": "on",
-   "code_default": "1",
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/EXPERT_RESIDENCY.md:1"
+    "docs/EXPERT_RESIDENCY.md:18",
+    "docs/EXPERT_RESIDENCY.md:84"
    ],
    "first_commit": "",
    "first_date": "",
@@ -72905,5 +72913,6 @@
     "terminal/setup.py": "ap.add_argument(\"--ple\""
    }
   }
- ]
+ ],
+ "count": 1827
 }

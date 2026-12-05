@@ -69,11 +69,11 @@ Under a fixed VRAM budget, ranking strictly by `hits / layer_bytes` keeps more d
 
 > **Measured on:** NVIDIA RTX 5060 Ti 16 GiB (`sm_120a`, GDDR7, PCIe Gen 4 x8), AMD Ryzen 9 5900XT, 128 GB DDR4-3200 (WSL2 Linux), Qwen4-35B-A3B `UD-IQ2_S` (`--kv k8v4`, MTP3), Strata `0.2.26` (`0.1.74`), held-out multi-domain decode prompts after 4-domain `--dump-routing` capture (`236,920` records).
 
-| Regime | Sequential identity profile | Calibrated knapsack (`hits / MiB`) | Delta |
+| Regime | Sequential identity baseline | Calibrated knapsack (`hits / MiB`) | Delta |
 | --- | --- | --- | --- |
-| `75%` partial VRAM residency (`7,680 / 10,240` slots) | `113.12 tok/s` (`80.39%` hit) | `160.68 tok/s` (`98.16%` hit) | **`+42.0%`** |
+| `75%` partial VRAM residency (`--vram-reserve-mib 3800`, `7,487 / 10,240` slots) | `113.12 tok/s` (`80.39%` hit, `ADAPT=0`) | `158.41 tok/s` (`98.08%`, `ADAPT=0`) / `160.68 tok/s` (`98.16%`, `ADAPT=2`) | **`+40.0%` / `+42.0%`** |
 | `128K` filled context (`--kv-grow`, `9,326 / 10,240` slots) | `123.85 tok/s` (`91.63%` hit) | `141.79 tok/s` (`99.05%` hit) | **`+14.5%`** |
-| `128K` filled context (`--kv-resident 32768`, `100%` VRAM experts) | `123.85 tok/s` (baseline `--kv-grow`) | `156.89 tok/s` (`92.12%` KV hit) | **`+26.7%`** |
+| `128K` filled context (`--kv-resident 32768`, `100%` VRAM experts; use `20480` for desktop headroom) | `123.85 tok/s` (baseline `--kv-grow`) | `156.89 tok/s` (`92.12%` KV hit) | **`+26.7%`** |
 
 These optimizations are hardware-agnostic: any GPU (8 GiB to 48 GiB+) running a heterogeneous MoE model under partial VRAM residency or elastic KV benefits automatically.
 
@@ -84,4 +84,5 @@ These optimizations are hardware-agnostic: any GPU (8 GiB to 48 GiB+) running a 
 | `STRATA_PROFILE_KNAPSACK` | Engine (`--expert-profile-save`) | `1` (on for heterogeneous layouts) | Ranks learned profiles by `heat / layer_bytes[layer]`. Set `0` for raw frequency. |
 | `--gguf PATH [...]` | `terminal/tools/make_profile.py` | Off | Reads per-layer expert byte sizes and geometry (`n_layer`, `n_expert`) directly from GGUF headers for offline knapsack ranking. |
 | `--layer-bytes B0,B1,...` | `terminal/tools/make_profile.py` | Off | Explicit per-layer expert byte sizes when GGUF files are not present locally. |
-| `--audit PATH` | `terminal/tools/make_profile.py` | Off | Reports profile geometry and whether the file is an uncalibrated sequential identity table. |
+| `--no-knapsack` | `terminal/tools/make_profile.py` | Off | Disables byte-density ranking even when `--gguf` or `--layer-bytes` is supplied. |
+| `--audit PATH` | `terminal/tools/make_profile.py` | Off | Reports profile geometry and whether the file is an uncalibrated neutral (`layer-major` or `interleaved`) table. |

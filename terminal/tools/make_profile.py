@@ -72,18 +72,42 @@ def write_profile(path, ranked, n_expert=N_EXPERT):
             f.write(struct.pack("<%di" % n_expert, *table[layer]))
 
 
-def is_identity_profile(pairs, n_layer=None, n_expert=N_EXPERT):
-    """True when `pairs` is the uncalibrated sequential table `(0,0), (0,1), ..., (n_layer-1, n_expert-1)`."""
+def identity_profile_kind(pairs, n_layer=None, n_expert=N_EXPERT):
+    """Return `'layer-major'` or `'interleaved'` when `pairs` is an uncalibrated neutral table, else `None`."""
     nl = N_LAYER if n_layer is None else n_layer
     if nl <= 0 or n_expert <= 0 or len(pairs) != nl * n_expert:
-        return False
-    return all(pairs[i] == (i // n_expert, i % n_expert) for i in range(nl * n_expert))
+        return None
+    n = nl * n_expert
+    if all(pairs[i] == (i // n_expert, i % n_expert) for i in range(n)):
+        return "layer-major"
+    if all(pairs[i] == (i % nl, i // nl) for i in range(n)):
+        return "interleaved"
+    return None
+
+
+def is_identity_profile(pairs, n_layer=None, n_expert=N_EXPERT):
+    """True when `pairs` is an uncalibrated layer-major or interleaved neutral table."""
+    return identity_profile_kind(pairs, n_layer=n_layer, n_expert=n_expert) is not None
+
+
+_SIDECAR_GGUF_RE = re.compile(r"(?:^|[-_.])(ple|mtp|mmproj|draft)(?:[-_.]|$)", re.IGNORECASE)
+_SHARD_GGUF_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+
+
+def _knapsack_active(layer_bytes, n_layer):
+    return (
+        layer_bytes is not None
+        and len(layer_bytes) >= n_layer
+        and n_layer > 0
+        and min(layer_bytes[:n_layer]) > 0
+        and min(layer_bytes[:n_layer]) != max(layer_bytes[:n_layer])
+    )
 
 
 def read_gguf_layer_bytes(paths, n_layer=None, n_expert=None):
     """Extract per-layer single-expert byte sizes from one or more GGUF shards (header-only via gguf_reader).
 
-    Returns `(layer_bytes, n_layer, n_expert)`. Raises SystemExit if no expert FFN tensors are found.
+    Returns `(layer_bytes, n_layer, n_expert)`. Raises SystemExit on unreadable/unsupported/ambiguous inputs.
     """
     tools_dir = str(Path(__file__).resolve().parent)
     if tools_dir not in sys.path:
@@ -94,7 +118,16 @@ def read_gguf_layer_bytes(paths, n_layer=None, n_expert=None):
     for raw in paths:
         p = Path(raw)
         if p.is_dir():
-            ggufs.extend(sorted(x for x in p.glob("*.gguf") if "ple" not in x.name.lower()))
+            cands = sorted(x for x in p.glob("*.gguf") if not _SIDECAR_GGUF_RE.search(x.stem))
+            shards = [x for x in cands if _SHARD_GGUF_RE.search(x.name)]
+            if shards:
+                ggufs.extend(shards)
+            elif len(cands) > 1:
+                raise SystemExit(
+                    f"read_gguf_layer_bytes: multiple non-sharded .gguf files in {p}; pass explicit shard path(s)"
+                )
+            else:
+                ggufs.extend(cands)
         else:
             ggufs.append(p)
     if not ggufs:
@@ -102,9 +135,13 @@ def read_gguf_layer_bytes(paths, n_layer=None, n_expert=None):
 
     pat = re.compile(r"^blk\.(\d+)\.ffn_(gate|up|down|gate_up)_exps\.weight$")
     per_layer = defaultdict(int)
+    seen_tensors = set()
     meta_nl, meta_ne = n_layer, n_expert
     for gp in ggufs:
-        gf = GGUFFile(gp)
+        try:
+            gf = GGUFFile(gp)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"read_gguf_layer_bytes: cannot read {gp}: {exc}") from exc
         for k, v in gf.metadata.items():
             if isinstance(v, int) and not isinstance(v, bool) and v > 0:
                 if meta_nl is None and k.endswith(".block_count"):
@@ -115,15 +152,27 @@ def read_gguf_layer_bytes(paths, n_layer=None, n_expert=None):
             m = pat.match(t.name)
             if not m:
                 continue
+            if t.name in seen_tensors:
+                raise SystemExit(
+                    f"read_gguf_layer_bytes: duplicate expert tensor {t.name!r} across input GGUFs; "
+                    "pass shards of one model only"
+                )
+            seen_tensors.add(t.name)
             nb = t.expected_bytes()
             if nb is None:
-                continue
+                raise SystemExit(
+                    f"read_gguf_layer_bytes: unsupported GGML tensor type {t.ttype} for {t.name!r} in {gp}"
+                )
             per_layer[int(m.group(1))] += nb
             if meta_ne is None and len(t.shape) >= 3:
                 meta_ne = int(t.shape[-1])
     if not per_layer:
-        raise SystemExit("read_gguf_layer_bytes: no blk.L.ffn_{gate,up,down}_exps.weight tensors found")
-    moe_blocks = sorted(per_layer.keys())
+        raise SystemExit("read_gguf_layer_bytes: no blk.L.ffn_{gate,up,down,gate_up}_exps.weight tensors found")
+    # Exclude auxiliary MTP blocks (e.g. blk.40.* when block_count == 40) when block_count metadata is known.
+    if n_layer is None and meta_nl is not None:
+        moe_blocks = sorted(b for b in per_layer.keys() if b < meta_nl)
+    else:
+        moe_blocks = sorted(per_layer.keys())
     nl = n_layer if n_layer is not None else len(moe_blocks)
     ne = meta_ne if meta_ne is not None else N_EXPERT
     if len(moe_blocks) == nl:
@@ -153,12 +202,7 @@ def rank_profile(base_pairs, trace_freq, n_expert=N_EXPERT, no_base=False, reord
                 ranked.append(p)
                 counts[key] += 1
 
-    use_knapsack = (
-        layer_bytes is not None
-        and len(layer_bytes) >= N_LAYER
-        and min(layer_bytes[:N_LAYER]) > 0
-        and min(layer_bytes[:N_LAYER]) != max(layer_bytes[:N_LAYER])
-    )
+    use_knapsack = _knapsack_active(layer_bytes, N_LAYER)
     if use_knapsack:
         trace_pairs = [
             p for p, _ in sorted(
@@ -204,10 +248,16 @@ def main():
         blob = Path(a.audit).read_bytes()
         if len(blob) < 24 or blob[:4] != MAGIC:
             raise SystemExit(f"{a.audit}: not a Strata profile")
-        _, nl, ne, slots, n = struct.unpack_from("<5I", blob, 4)
+        ver, nl, ne, slots, n = struct.unpack_from("<5I", blob, 4)
+        if ver != VERSION:
+            raise SystemExit(f"{a.audit}: unsupported Strata profile version {ver} (expected {VERSION})")
+        if len(blob) < 24 + 4 * n:
+            raise SystemExit(f"{a.audit}: truncated Strata profile ({len(blob)} bytes, need >= {24 + 4 * n})")
         pairs = [struct.unpack_from("<HH", blob, 24 + 4 * i) for i in range(n)]
-        dummy = is_identity_profile(pairs, nl, ne)
-        print(f"{a.audit}: {nl}x{ne} ({n} ranked, slots={slots}) | identity_dummy={dummy}")
+        kind = identity_profile_kind(pairs, nl, ne)
+        dummy = kind is not None
+        kind_suffix = f" ({kind})" if kind else ""
+        print(f"{a.audit}: {nl}x{ne} ({n} ranked, slots={slots}) | identity_dummy={dummy}{kind_suffix}")
         return
 
     layer_bytes = None
@@ -215,13 +265,20 @@ def main():
     if a.gguf:
         layer_bytes, inferred_nl, inferred_ne = read_gguf_layer_bytes(a.gguf, n_layer=a.n_layer, n_expert=a.n_expert)
     elif a.layer_bytes:
-        layer_bytes = [int(x.strip()) for x in a.layer_bytes.split(",") if x.strip()]
+        try:
+            layer_bytes = [int(x.strip()) for x in a.layer_bytes.split(",") if x.strip()]
+        except ValueError as exc:
+            ap.error(f"--layer-bytes must be comma-separated positive integers: {exc}")
+        if not layer_bytes or any(b <= 0 for b in layer_bytes):
+            ap.error("--layer-bytes must contain positive integers")
         inferred_nl = len(layer_bytes)
 
     nl = a.n_layer if a.n_layer is not None else (inferred_nl if inferred_nl is not None else N_LAYER)
     ne = a.n_expert if a.n_expert is not None else (inferred_ne if inferred_ne is not None else N_EXPERT)
     if nl <= 0 or ne <= 0:
         ap.error("--n-layer and --n-expert must be positive")
+    if layer_bytes is not None and len(layer_bytes) != nl:
+        ap.error(f"--layer-bytes has {len(layer_bytes)} entries but --n-layer is {nl}")
     N_LAYER = nl
 
     if a.no_knapsack:
@@ -232,13 +289,14 @@ def main():
         for p, c in read_trace(t, ne).items():
             freq[p] += c
     base_pairs = [] if a.no_base else read_profile(a.base, ne)
-    if base_pairs and is_identity_profile(base_pairs, nl, ne) and not (a.no_base or a.reorder):
-        print(f"warning: {a.base} is a sequential identity table; pass --reorder or --no-base so traces override it",
-              file=sys.stderr)
+    base_kind = identity_profile_kind(base_pairs, nl, ne) if base_pairs else None
+    if base_kind is not None and not (a.no_base or a.reorder):
+        print(f"warning: {a.base} is an uncalibrated {base_kind} neutral table; "
+              "pass --reorder or --no-base so traces override it", file=sys.stderr)
     ranked, counts = rank_profile(base_pairs, freq, ne, no_base=a.no_base, reorder=a.reorder, layer_bytes=layer_bytes)
     write_profile(a.out, ranked, ne)
     assert read_profile(a.out, ne) == ranked, "the profile did not survive the round trip"
-    mode = "knapsack hits/byte" if (layer_bytes and min(layer_bytes) != max(layer_bytes)) else "raw frequency"
+    mode = "knapsack hits/byte" if _knapsack_active(layer_bytes, nl) else "raw frequency"
     print(f"wrote {a.out}: {len(ranked)} ranked pairs ({counts['base']} from the base, {counts['trace']} from the "
           f"traces, {counts['fill']} filled in; {mode})")
 

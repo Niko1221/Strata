@@ -245,19 +245,6 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
     return true;
 }
 
-bool profile_is_dummy_identity(int64_t n_layers, int64_t n_expert,
-                               const std::vector<std::pair<int32_t, int32_t>>& ranked) {
-    if (n_layers <= 0 || n_expert <= 0) return false;
-    const size_t n = (size_t) (n_layers * n_expert);
-    if (ranked.size() != n) return false;
-    for (size_t i = 0; i < n; ++i) {
-        if (ranked[i].first != (int32_t) (i / (size_t) n_expert) ||
-            ranked[i].second != (int32_t) (i % (size_t) n_expert))
-            return false;
-    }
-    return true;
-}
-
 std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, int64_t n_expert,
                                                               const std::vector<uint8_t>& resident,
                                                               const std::vector<double>& heat,
@@ -276,7 +263,7 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
     bool knapsack = false;
     if (layer_bytes.size() == (size_t) n_layers) {
         const char* env_k = std::getenv("STRATA_PROFILE_KNAPSACK");
-        const bool enabled = !(env_k != nullptr && env_k[0] == '0' && env_k[1] == '\0');
+        const bool enabled = !(env_k && env_k[0] == '0');
         if (enabled) {
             uint64_t lo = std::numeric_limits<uint64_t>::max(), hi = 0;
             for (uint64_t b : layer_bytes) { lo = std::min(lo, b); hi = std::max(hi, b); }
@@ -286,9 +273,12 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
     std::vector<int64_t> order(n);
     for (size_t i = 0; i < n; ++i) order[i] = (int64_t) i;
     auto res = [&](int64_t i) { return (size_t) i < resident.size() && resident[(size_t) i] != 0; };
-    auto score = [&](int64_t i) -> double {
+    auto ht = [&](int64_t i) -> double {
         const double raw = (size_t) i < heat.size() ? heat[(size_t) i] : 0.0;
-        const double h = std::isfinite(raw) ? raw : 0.0;
+        return std::isfinite(raw) ? raw : 0.0;
+    };
+    auto score = [&](int64_t i) -> double {
+        const double h = ht(i);
         if (!knapsack || h <= 0.0) return h;
         const size_t l = (size_t) (i / n_expert);
         return h / (double) layer_bytes[l];
@@ -297,6 +287,8 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
         if (res(a) != res(b)) return res(a);
         const double sa = score(a), sb = score(b);
         if (sa != sb) return sa > sb;
+        const double ha = ht(a), hb = ht(b);
+        if (ha != hb) return ha > hb;
         if (prior_rank[(size_t) a] != prior_rank[(size_t) b]) return prior_rank[(size_t) a] < prior_rank[(size_t) b];
         return a < b;
     });
