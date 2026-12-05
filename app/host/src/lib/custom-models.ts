@@ -5,6 +5,7 @@
  * Pure logic only (no screen code): the cleaning of the name, the choice of group and the size figures.
  */
 import type { NativeSize } from './native';
+import { QWEN4_FAMILY } from './qwen4';
 
 /** The installed-model row fields Control adds for a custom build. */
 export interface CustomRow {
@@ -21,23 +22,39 @@ export interface CustomRow {
 }
 
 /** The display groups the Models screen shows (native-catalog.ts), by the id of the group. */
-export type CustomGroup = 'qwen3.8' | 'qwen3.6' | 'ornith' | 'hy4-flash' | 'inkling-2-mini' | 'qwen4-35b-a3b';
+export type CustomGroup = 'qwen3.8' | 'qwen3.6' | 'ornith' | 'hy4-flash' | 'inkling-2-mini' | typeof QWEN4_FAMILY;
+
+const CUSTOM_GROUP_BY_FAMILY = new Map<string, CustomGroup>([
+  ['qwen', 'qwen3.8'],
+  ['swift', 'qwen3.8'],
+  ['coder', 'qwen3.8'],
+  ['unsloth', 'qwen3.8'],
+  ['gyro', 'qwen3.8'],
+  ['nvfp4', 'qwen3.8'],
+  ['qwen3.8', 'qwen3.8'],
+  ['qwen36', 'qwen3.6'],
+  ['qwen3.6', 'qwen3.6'],
+  ['qwen3_6', 'qwen3.6'],
+  ['qwen3-6', 'qwen3.6'],
+  ['ornith', 'qwen3.6'],
+  [QWEN4_FAMILY, QWEN4_FAMILY],
+  ['hy4-flash', 'hy4-flash'],
+  ['inkling-2-mini', 'inkling-2-mini'],
+]);
 
 /** Which display group a setup family belongs to; undefined for a family Strata does not run as a custom build. */
 export function customGroupOf(baseFamily: string | undefined | null): CustomGroup | undefined {
-  const f = String(baseFamily ?? '').toLowerCase();
-  if (!f) return undefined;
-  if (f === 'hy4-flash') return 'hy4-flash';
-  if (f === 'inkling-2-mini') return 'inkling-2-mini';
-  if (f === 'qwen4-35b-a3b') return 'qwen4-35b-a3b';
-  if (/ornith|qwen3[._-]?6|35b[-_]?a3b/.test(f)) return 'qwen3.6';
-  if (['qwen', 'swift', 'coder', 'unsloth', 'gyro', 'nvfp4', 'qwen3.8'].includes(f)) return 'qwen3.8';
-  return undefined;
+  const family = String(baseFamily ?? '').toLowerCase();
+  const group = CUSTOM_GROUP_BY_FAMILY.get(family);
+  if (group) return group;
+
+  // Preserve fuzzy matching for older Qwen3.6 family IDs.
+  return /ornith|qwen3[._-]?6|35b[-_]?a3b/.test(family) ? 'qwen3.6' : undefined;
 }
 
 /** The file types each display group's engine reads as a custom build. HY-4 Flash has no GGUF loader. */
 export const CUSTOM_FILE_TYPES: Record<CustomGroup, readonly ('gguf' | 'strata')[]> = {
-  'qwen3.8': ['gguf'], 'qwen3.6': ['gguf'], ornith: ['gguf'], 'hy4-flash': ['strata'], 'inkling-2-mini': ['strata', 'gguf'], 'qwen4-35b-a3b': ['strata', 'gguf'],
+  'qwen3.8': ['gguf'], 'qwen3.6': ['gguf'], ornith: ['gguf'], 'hy4-flash': ['strata'], 'inkling-2-mini': ['strata', 'gguf'], [QWEN4_FAMILY]: ['strata', 'gguf'],
 };
 
 /** A name for the person to read: printable characters only, no path separators, one line, at most `max` characters. */
@@ -97,7 +114,7 @@ export function withCustomBuilds<S extends NativeSize & { sourceFamily?: string 
   const custom = (rows ?? []).filter(r => r?.custom === true && typeof r.model === 'string' && r.model);
   if (!custom.length) return groups;
   const out = groups.map(g => ({ ...g, sizes: [...g.sizes] }));
-  const TITLES: Record<CustomGroup, string> = { 'qwen3.8': 'Qwen3.8-Flash-Next', 'qwen3.6': 'Qwen3.6-35B-A3B', ornith: 'Ornith-1.5-35B-A3B', 'hy4-flash': 'HY-4 Flash', 'inkling-2-mini': 'Inkling-2-Mini', 'qwen4-35b-a3b': 'Qwen4-35B-A3B' };
+  const TITLES: Record<CustomGroup, string> = { 'qwen3.8': 'Qwen3.8-Flash-Next', 'qwen3.6': 'Qwen3.6-35B-A3B', ornith: 'Ornith-1.5-35B-A3B', 'hy4-flash': 'HY-4 Flash', 'inkling-2-mini': 'Inkling-2-Mini', [QWEN4_FAMILY]: 'Qwen4-35B-A3B' };
   for (const row of custom) {
     const group = customGroupOf(row.base_family);
     if (!group || out.some(g => g.sizes.some(s => s.id === row.model))) continue;
