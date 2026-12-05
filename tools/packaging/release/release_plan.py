@@ -91,6 +91,10 @@ def load_plan(path, manifest=None) -> dict:
         _need(isinstance(e, dict) and all(e.get(k) for k in ("label", "id", "shape", "key")), "every mac_engines entry needs label, id, shape and key: %r" % (e,))
     plan.setdefault("engine_base", "")
     _need(not plan["engine_base"] or re.match(r"^[0-9a-f]{12}$", plan["engine_base"]), "plan engine_base must be 12 hex (or empty)")
+    # mac_control_commit: the commit the notarised Mac Terminal / Control were built from when it is EARLIER than the release commit (the owner signs the Mac kit once; a later
+    # Control-only commit that cannot matter on a Mac, e.g. 0.1.75.1: ca1be5afc256 for the Mac, the release commit for Windows and Linux). 40 hex; empty = the release commit.
+    plan.setdefault("mac_control_commit", "")
+    _need(not plan["mac_control_commit"] or HEX40.match(str(plan["mac_control_commit"])), "plan mac_control_commit must be 40 lowercase hex (or empty)")
     plan.setdefault("extra_build_ids", [])
     plan.setdefault("carried_expect", None)
     base = path.parent
@@ -104,6 +108,11 @@ def load_plan(path, manifest=None) -> dict:
         missing = [f for f in m.get("planned_families", []) if f not in plan["planned_families"]]
         _need(not missing, "the manifest plans the families %s, the plan does not" % ", ".join(missing))
     return plan
+
+
+def mac_commit(plan: dict) -> str:
+    """The commit the notarised Mac Terminal and the Mac Control must carry in their COMMIT file: the plan's mac_control_commit, else the release commit."""
+    return plan.get("mac_control_commit") or plan["commit"]
 
 
 def fill(template: str, plan: dict) -> str:

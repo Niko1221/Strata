@@ -299,6 +299,19 @@ class Plan(unittest.TestCase):
             self.assertEqual(r.returncode, 1)
             self.assertIn("PLAN REFUSED", r.stdout)
 
+    def test_the_mac_control_commit_defaults_to_the_release_commit_and_must_be_hex(self):
+        with tempfile.TemporaryDirectory() as d:
+            plan = rp.load_plan(write_plan(d, base_plan()))
+            self.assertEqual(plan["mac_control_commit"], "")
+            self.assertEqual(rp.mac_commit(plan), plan["commit"])
+            other = "1" * 40
+            plan = rp.load_plan(write_plan(d, base_plan(mac_control_commit=other)))
+            self.assertEqual(rp.mac_commit(plan), other)
+            self.assertNotEqual(rp.mac_commit(plan), plan["commit"])
+            for bad in ("abc", "G" * 40, "1" * 12):
+                with self.assertRaises(rp.PlanError, msg=bad):
+                    rp.load_plan(write_plan(d, base_plan(mac_control_commit=bad)))
+
     def test_names_follow_from_the_versions(self):
         plan = rp.load_plan(HERE / "release-plan.example.json")
         names = rp.installer_names(plan)
@@ -427,6 +440,39 @@ class MacChecks(unittest.TestCase):
         self.tar(pack, [("strata-inkling", bytes.fromhex("cffaedfe") + b"\0" * 40, 0o755), ("engine-component.json", json.dumps(manifest).encode(), 0o644)])
         bad = mc.check_engine_pack(plan, pack, folder, expect_shape="inkling2", expect_id="strata-inkling", log=quiet)
         self.assertTrue(any("without Developer ID" in b for b in bad) and any("content differs" in b for b in bad), bad)
+
+
+class MacControlCommit(unittest.TestCase):
+    """0.1.75.1: a Control-only commit after the owner signed the Mac kit; the Mac Control keeps the earlier commit, named by the plan's mac_control_commit."""
+
+    def tar(self, path, members, top=""):
+        import io
+        with tarfile.open(path, "w:gz") as t:
+            for name, data in members:
+                ti = tarfile.TarInfo(top + name)
+                ti.size, ti.mode = len(data), 0o644
+                t.addfile(ti, io.BytesIO(data))
+
+    def test_the_control_commit_is_checked_against_the_mac_commit(self):
+        d = Path(tempfile.mkdtemp(prefix="rt-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        mac = "2" * 40
+        plan = rp.load_plan(write_plan(d, base_plan(mac_control_commit=mac)))
+        macho = bytes.fromhex("cffaedfe") + b"Developer ID Application: x" + b"\0" * 20
+
+        def kit(commit):
+            members = [("VERSION", plan["control_version"].encode()), ("COMMIT", commit.encode()), ("bin/strata", macho)]
+            self.tar(d / "term.tar.gz", members, top="strata-terminal/")
+            self.tar(d / "ctl.tar.gz", members)
+            return mc.check_control(plan, d / "ctl.tar.gz", d / "term.tar.gz", log=lambda *_: None)
+
+        self.assertEqual(kit(mac), [])
+        bad = kit(plan["commit"])
+        self.assertTrue(any("COMMIT" in b for b in bad), bad)
+        plain = rp.load_plan(write_plan(d, base_plan()))
+        plan.update(mac_control_commit="")
+        self.assertEqual(rp.mac_commit(plan), plan["commit"])
+        self.assertEqual(kit(plain["commit"]), [])
 
 
 def make_fake_gh(d: Path) -> Path:
