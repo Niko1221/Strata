@@ -740,8 +740,8 @@ void DraftPolicy::start_calibration(bool state_effect, const std::array<uint64_t
     reqs_ = std::max(reqs, 0);
     calib_fresh_only_ = state_effect;
     real_ = real;
-    cal_ = cal;
-    real_cost_ = real_cost;
+    *cal_ = cal;
+    *real_cost_ = real_cost;
     for (int k = 0; k < kCtxBuckets; ++k)   // a mark without a cost (a damaged file) is no mark
         for (int t = 1; t <= kMaxT; ++t)
             if ((real_[(size_t) k] >> (t - 1) & 1ull) && !(real_cost_[(size_t) k][(size_t) t] > 0.0)) real_[(size_t) k] &= ~(1ull << (t - 1));
@@ -763,11 +763,11 @@ void DraftPolicy::start_passive(const CostFile& cf, int n) {
     calib_fresh_only_ = true;   // see the header: only the first seconds of a busy run count, no detection of a load-time effect
     real_ = {};
     real_[0] = cf.real[0];
-    cal_ = {};
+    cal_.clear();
     cal_[0] = cf.cal[0];
-    real_cost_ = {};
+    real_cost_.clear();
     real_cost_[0] = cf.real_cost[0];
-    learned_ = {};
+    learned_.clear();
     fixed_n_ = {};
     fixed_n_[0] = std::clamp(n, 1, kMaxT);
     for (int t = 1; t <= kMaxT; ++t)   // a mark without a cost (a damaged file) is no mark; a size past the table length is none
