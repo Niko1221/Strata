@@ -53,7 +53,23 @@ original shard 2 and is read with `--ple-gguf`.
 ```
 
 `--native-dense-gguf` must name the trunk view: with only `--native` the engine adds the `--ple-gguf` file to the
-dense list as well, and every tensor it holds twice is refused as a duplicate.  `--ple-gguf` is **shard 2** (the
+dense list as well, and every tensor it holds twice is refused as a duplicate.
+
+**Without the trunk view.**  The q4_lite engine also reads the published shard 1 as it is: it splits the three fused
+tensors in its tensor directory (the parts point into the file, nothing is copied) and its dense reader passes the
+in-file MTP block by.  `iq_pack.py` does the same, so pack shard 1 itself and leave `--native-dense-gguf` out (the
+engine then reads the dense projections from the model's own shards):
+
+```sh
+python terminal/tools/iq_pack.py --gguf Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --out pack-q4 --compat-bf16
+strata --pack pack-q4 --native Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+       --ple-gguf Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf ...
+```
+
+The pack is the same as the trunk view's (dense.bin and index.txt byte for byte; native_experts.txt points into the
+shards instead), and 400 greedy tokens with `--deterministic` match the trunk-view run (R9700, HIP).  It saves the
+24 GB file and the page cache it would take beside shard 1, which llama.cpp or another engine may be reading too.
+Setup still writes the trunk view, and an engine given one runs as before.  `--ple-gguf` is **shard 2** (the
 file that holds `per_layer_token_embd.weight`), not shard 1.
 
 The expert profile is a uniform 40 x 256 ranking (the pack's table; `tools/make_profile.py --no-base --n-layer 40 --n-expert 256`).
