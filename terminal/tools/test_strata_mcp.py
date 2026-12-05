@@ -323,6 +323,22 @@ class Validation(FakeRoot):
         self.assertFalse(err, res)
         self.assertIn("install", res)
 
+    def test_a_stopped_install_says_stopped_and_not_ended_unexpectedly(self):
+        """A24: after Stop the job read "the last install ended unexpectedly (no exit code recorded)"; it says "Stopped. What came in is kept."."""
+        log = self.root / "setup.log"
+        log.write_text("=== Step 5: downloading ===\n", encoding="utf-8")
+        self.strata.save_state("install", {"job": "j1", "pid": 0, "ident": None, "log": str(log), "model": "Q2_0", "family": "qwen", "files": [], "started": "x"})
+        self.assertEqual(self.strata.install_job()["result"], "ended unexpectedly (no exit code recorded)")        # a crash is still a crash
+        res, err = self.call("strata_install", {})
+        self.assertIn("ended unexpectedly", res["summary"])
+        self.strata.save_state("install-stopped", {"job": "j1"})                                                  # what the Stop (cancel) leaves
+        self.assertEqual(self.strata.install_job()["result"], "stopped")
+        res, err = self.call("strata_install", {})
+        self.assertFalse(err, res)
+        self.assertEqual(res["summary"], "Stopped. What came in is kept.")
+        self.strata.save_state("install-stopped", {"job": "another job"})                                         # a Stop of an earlier job does not rename this one
+        self.assertEqual(self.strata.install_job()["result"], "ended unexpectedly (no exit code recorded)")
+
     def test_install_arguments(self):
         self.assertRejected("strata_install", {"model": "Q9_X"}, "model must be one of")
         self.assertRejected("strata_install", {"family": "llama"}, "family must be one of")
