@@ -1035,6 +1035,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(gr_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(gr_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME gr_parity COMMAND gr_parity --selftest)
+  # STRATA_HC_Q8_WIDE: the Q8_0 hyper-connection read with its down weights staged by 16-byte loads against the default
+  # Q8_0 read, bitwise, in the compiled geometry (GPU, synthetic, no model; exits 0 where the kernel is not built)
+  add_executable(hc_q8_wide_parity tests/cuda/hc_q8_wide_parity.cpp)
+  target_include_directories(hc_q8_wide_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(hc_q8_wide_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME hc_q8_wide_parity COMMAND hc_q8_wide_parity)
+  set_tests_properties(hc_q8_wide_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
   add_executable(gdn_parity src/kernels/gdn_parity.cpp)
   target_include_directories(gdn_parity PRIVATE ${_strata_gpu_include_directories})

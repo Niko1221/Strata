@@ -2396,6 +2396,125 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_kernel(GrMulti m, const floa
 }
 
 
+// ================================ STRATA_HC_Q8_WIDE=1 (opt-in, CUDA only; written and measured on a GTX 1080 Ti, sm_61) ===
+// gr_down_q8_kernel takes the Q8_0 weights two bytes a load (a Q8_0 block is 34 bytes, so its values are only 2-byte
+// aligned): 96 loads a thread, over 32 separate places of the matrix a warp.  Here a warp first copies the bytes of its
+// rows into shared memory with 16-byte loads, one lane a word (a row's chunk starts on a 16-byte boundary where Q8W_OK
+// holds: 10 loads a thread for 4 rows), and every lane then takes exactly the bytes gr_down_q8_kernel takes, from shared
+// memory, and does its arithmetic in its order: every output is BITWISE gr_down_q8_kernel's (hc_q8_wide_parity checks
+// it), and gr_up_q8_kernel follows unchanged.  Measured with cold weights on the GTX 1080 Ti (fused_gr_bench, q4_lite,
+// 24 sets): the down projection 22.5 / 24.6 / 28.7 / 34.8 / 48.1 us -> 15.4 / 18.4 / 20.5 / 23.6 / 26.6 us at 1..5
+// tokens.  The same staging for `up` (rows of 272 bytes, already one place a row) measured slower there (18.4 -> 29.7 us
+// at 2 tokens) and is not here.  Up to kFusedGrQ8WideMaxT tokens: beyond, the activations and the staged rows leave room
+// for two blocks a multiprocessor on that card (96 KB of shared memory each) and the 72-block grid no longer runs at once.
+// It only stands in for gr_down_q8_kernel where launch_q8_t would run it (the default below sm_80; not with STRATA_TSUM=1,
+// which takes gr_down_q8_fast_kernel): the sm_80+ fast / tensor-core reads and HIP are not touched.
+#if !defined(__HIPCC__)
+constexpr int Q8W_CHUNK_B = (Q8_KC / 32) * Q8B;     // bytes of a down row's chunk (q4_lite: 1088)
+constexpr int Q8W_CHUNK_W = Q8W_CHUNK_B / 16;       // ... in 16-byte words (68)
+constexpr bool Q8W_OK = Q8W_CHUNK_B % 16 == 0 && ((D / 32) * Q8B) % 16 == 0;
+
+template <int T, int RP>   // RP: the rows a warp stages a pass (Q8_RPW / RP passes)
+__global__ void __launch_bounds__(THREADS) gr_down_q8w_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
+    __shared__ __align__(16) float xs[T][Q8_KC];
+    __shared__ float red[WARPS][T];
+    __shared__ __align__(16) uint4 wst[WARPS][RP * Q8W_CHUNK_W];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int rg = blockIdx.x, kc = blockIdx.y, c = kc / Q8_CPS;
+    const bool inj = rg == Q8_RG;
+    const bool inj_bf16 = inj && m.a[0].q8_inject == nullptr;
+    const int nrows = inj ? (((m.a[0].q8_inject != nullptr || m.a[0].w_inject != nullptr) && warp < HC) ? 1 : 0) : Q8_RPW;
+    const int row0 = inj ? warp : (rg * WARPS + warp) * Q8_RPW;
+    const uint8_t* wb = inj ? m.a[0].q8_inject : m.a[0].q8_down;
+    const int sub = lane & 7, bl = lane >> 3;       // lanes 8b..8b+7: one Q8_0 block, 4 values each
+    float ssp[T];
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+        ssp[k] = 0.0f;
+        const FusedGrArgs& a = m.a[k];
+        const float gw = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
+        for (int i = t; i < Q8_KC / 4; i += THREADS) {
+            const int col = kc * Q8_KC + 4 * i;
+            float4 r = *reinterpret_cast<const float4*>(a.R + col);
+            if (a.apply) {
+                const float4 b = *reinterpret_cast<const float4*>(a.bo_prev + (col - c * N));
+                r.x = fmaf(b.x, gw, r.x); r.y = fmaf(b.y, gw, r.y);
+                r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
+            }
+            const float4 g = *reinterpret_cast<const float4*>(a.w_norm + col);
+            ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+            *reinterpret_cast<float4*>(&xs[k][4 * i]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+        const float v = warp_sum(ssp[k]);
+        if (lane == 0) red[warp][k] = v;
+    }
+    __syncthreads();
+    if (rg == 0 && t < T) {
+        float s = 0.0f;
+        for (int w = 0; w < WARPS; ++w) s += red[w][t];
+        ssg[t * Q8_NKC + kc] = s;
+    }
+    if (nrows == 0) return;
+    for (int r0 = 0; r0 < nrows; r0 += RP) {
+        const int np = nrows - r0 < RP ? nrows - r0 : RP;   // the rows of this pass
+        if (!inj_bf16) {
+            for (int w = lane; w < np * Q8W_CHUNK_W; w += 32) {
+                const int rr = w / Q8W_CHUNK_W, ww = w - rr * Q8W_CHUNK_W;
+                const uint8_t* src = wb + (size_t) (row0 + r0 + rr) * (D / 32) * Q8B + (size_t) kc * Q8W_CHUNK_B + (size_t) ww * 16;
+                wst[warp][w] = __ldg(reinterpret_cast<const uint4*>(src));
+            }
+            __syncwarp();
+        }
+        for (int r = r0; r < r0 + np; ++r) {
+            float acc[T];
+#pragma unroll
+            for (int k = 0; k < T; ++k) acc[k] = 0.0f;
+#pragma unroll
+            for (int s = 0; s < Q8_SPB; ++s) {
+                const int v = 32 * (4 * s + bl) + 4 * sub;
+                float4 w;
+                if (inj_bf16) {
+                    const uint2 b = *reinterpret_cast<const uint2*>(m.a[0].w_inject + (size_t) row0 * D + (size_t) kc * Q8_KC + v);
+                    w = make_float4(__uint_as_float(b.x << 16), __uint_as_float(b.x & 0xffff0000u),
+                                    __uint_as_float(b.y << 16), __uint_as_float(b.y & 0xffff0000u));
+                } else {
+                    const uint8_t* blk = reinterpret_cast<const uint8_t*>(wst[warp]) + (size_t) (r - r0) * Q8W_CHUNK_B + (4 * s + bl) * Q8B;
+                    const float dq = q8_half(q8_smem_ld16(blk));
+                    w = q8_four(q8_smem_ld16(blk + 2 + 4 * sub) | q8_smem_ld16(blk + 4 + 4 * sub) << 16, dq);
+                }
+#pragma unroll
+                for (int k = 0; k < T; ++k) {
+                    const float4 x = *reinterpret_cast<const float4*>(&xs[k][v]);
+                    acc[k] = fmaf(w.x, x.x, acc[k]); acc[k] = fmaf(w.y, x.y, acc[k]);
+                    acc[k] = fmaf(w.z, x.z, acc[k]); acc[k] = fmaf(w.w, x.w, acc[k]);
+                }
+            }
+            const int prow = inj ? LR + warp : row0 + r;
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                const float v = warp_sum(acc[k]);
+                if (lane == 0) part[((size_t) k * Q8_NKC + kc) * PR + prow] = v;
+            }
+        }
+        __syncwarp();   // the next pass rewrites wst
+    }
+}
+
+int g_q8_wide = -1;   // fused_gr_set_q8_wide (hc_q8_wide_parity); -1 = STRATA_HC_Q8_WIDE
+long long g_q8_wide_n = 0;   // reads launched on the staged kernel (hc_q8_wide_parity asks: did it run)
+static bool hc_q8_wide_on() {
+    static const bool env = [] { const char* v = std::getenv("STRATA_HC_Q8_WIDE"); return v != nullptr && v[0] == '1' && v[1] == '\0'; }();
+    return Q8W_OK && (g_q8_wide >= 0 ? g_q8_wide != 0 : env);
+}
+#else
+constexpr bool Q8W_OK = false;   // HIP: the kernel is not built
+int g_q8_wide = -1;
+long long g_q8_wide_n = 0;
+#endif
+
 // STRATA_HC_Q8 on HIP gfx12: gr_up_q8_kernel with 32 columns / 512 threads a block, so a block owns a whole q8_1 group
 // (STRATA_QFUSE_HC: no counter, no fence; the same arithmetic per value as gr_up_q8_kernel)
 template <int T, int G = 1>
@@ -4018,6 +4137,21 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     }();
     const bool ts = (ts_env >= 0) ? (ts_env != 0) : hc_q8_sm80_fast();
     const bool pfs = (pfs_env >= 0) ? (pfs_env != 0) : hc_q8_sm80_fast();
+#if !defined(__HIPCC__)
+    // STRATA_HC_Q8_WIDE=1: where this function would run gr_down_q8_kernel + gr_up_q8_kernel (no tensor-core / BF16 mode above,
+    // no STRATA_TSUM below: the default below sm_80), the same down projection with its weights staged by 16-byte loads
+    // (bitwise gr_down_q8_kernel), then the same up kernel
+    if (!ts && T <= kFusedGrQ8WideMaxT && hc_q8_wide_on() && (reinterpret_cast<uintptr_t>(m.a[0].q8_down) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(m.a[0].q8_inject) & 15) == 0) {
+        ++g_q8_wide_n;
+        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+        if constexpr (T <= 3) gr_down_q8w_kernel<T, 2><<<dim3(Q8_RG + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+        else gr_down_q8w_kernel<T, 1><<<dim3(Q8_RG + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+        gr_up_q8_kernel<T><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
+        return;
+    }
+#endif
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
     if (ts && pfs) launch_down_fast_pfs<T>(m, part, ssg, st);
     else if (ts) {
@@ -4096,6 +4230,9 @@ static bool gr_fast() {
 int g_gr_fast = -1;
 #endif
 void fused_gr_set_fast(int on) { g_gr_fast = on; }
+void fused_gr_set_q8_wide(int on) { g_q8_wide = on; }
+bool fused_gr_q8_wide_built() { return Q8W_OK; }
+long long fused_gr_q8_wide_count() { return g_q8_wide_n; }
 
 // STRATA_GR_V3: the stream-split hyper-connection read (gr_down_v3_kernel / gr_up_v3_kernel).  Another summation order than the default
 // read (~1e-7; a greedy tie can flip, so the answers are not byte-identical to 0.2.6's).  0.2.7: ON by default on a compute capability 12.0
