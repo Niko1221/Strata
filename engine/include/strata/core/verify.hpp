@@ -401,6 +401,9 @@ public:
     }
     /// 0.1.43: the adaptive tier's overlap gate (see AdaptGate).  Refused (false) with the device-planned layers (E-6),
     /// which never ask the host.  The pointer must outlive the verifier's windows.
+    /// dec2: a batch window (the slots' rows) plans its VRAM hits on the device too, when device_hits_active() (generate sets it
+    /// for a multi-slot server with no PCIe share: STRATA_BATCH_DEVICE_HITS).  The same plan and expert kernels as a solo window.
+    void set_batch_dev_hits(bool on) { batch_dev_hits_ = on; }
     bool set_adapt_gate(AdaptGate* g) {
         if (g != nullptr && (device_plan_ || device_hits_)) return false;
         adapt_gate_ = g;
@@ -617,6 +620,7 @@ private:
     cudaStream_t ext_stream_ = nullptr;   ///< set_stream: the stage's shared stream (not destroyed here)
     bool always_publish_ = false;
     bool adapt_gate_wait(int32_t layer, std::string& err);
+    bool batch_dev_hits_ = false;         ///< set_batch_dev_hits
     AdaptGate* adapt_gate_ = nullptr;     ///< 0.1.43: STRATA_ADAPT_OVERLAP's gate (null: off)
     void pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2]);
     cudaEvent_t ev_done_ = nullptr, ev_commit_ = nullptr;

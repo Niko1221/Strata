@@ -154,6 +154,8 @@ All 10,240 expert pairs resident; cards at 11.8 / 13.1 / 15.1 GiB of 16.
 | 4 streams | 136-176 tok/s | 51-81 tok/s |
 | 8 streams | 232-266 tok/s | 38-54 tok/s |
 
+On one RTX 30xx card (q4_lite build), a server of 2 or more slots takes no PCIe share and plans its VRAM expert hits on the GPU; the rare missed experts run on the CPU. `STRATA_BATCH_DEVICE_HITS=0` restores the share. RTX 3090 at 350 W, 8 slots x 32K, UD-IQ4_XS, MTP, greedy, aggregate tok/s, median of 4 (2 ABBA holds): c1 202.1 -> 216.0 (+6.9%), c2 243.4 -> 259.0 (+6.4%), c4 347.5 -> 360.4 (+3.7%), c8 398.8 -> 406.1 (+1.8%). Not bitwise against the share; no loops in either arm.
+
 ### The known limit: one reader beside writers
 
 A 45K-token prompt read beside 3 decoding streams still slows the writers to 9-33 tok/s (reader ~5,900-6,000
