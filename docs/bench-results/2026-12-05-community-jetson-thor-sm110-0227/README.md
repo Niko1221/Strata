@@ -34,8 +34,8 @@ part; the memory is one pool (131.9 GB at `ram_bytes`).
 ## The sm_110 default switch set, re-measured on the current engine
 
 The five-switch table this branch carries applies to the Qwen3.8-Flash-Next engine; on the current code the start-up
-line names four of them (`SPEC_COST HC_Q8 HC_UPMIX SIDE_MIXER`) because `PF_FUSED` is on as a global CUDA default
-now. Measured with Qwen3.8-Flash-Next GSQ-RCO **IQ3_S**, context 32768, 4 slots, `--prefill auto --spec 4
+line names four of them (`SPEC_COST HC_Q8 HC_UPMIX SIDE_MIXER`) because `PF_FUSED` is already on for an integrated
+device by `arch_defaults.cpp`'s `igpu_fused_prompt_default` rule, and the table keeps a value that is already set. Measured with Qwen3.8-Flash-Next GSQ-RCO **IQ3_S**, context 32768, 4 slots, `--prefill auto --spec 4
 --spec-min-p 0.5 --mtp --ple-io direct --mmap-experts --expert-cache 16384`, one server per arm,
 `serving-smoke --repeat 3` then `parallel-mixed-v1 --concurrency 4 --repeat 3`:
 
@@ -66,6 +66,12 @@ and -6.8 % four-up in the first pass), and no single switch is now worth droppin
 a repeatable but small +1.6 % four-up while costing throughput elsewhere, and `SPEC_COST=2` is not a win (worse
 serial, 0 of 3 rounds). The table therefore stays as this branch set it. The single-round columns above are kept
 because they are what was run, not because they are the answer.
+
+One thing the re-measurement flags rather than fixes: `STRATA_PF_FUSED=0` measured *faster* than the defaults in the
+single-round pass (+2.3 % serial, +5.5 % four-up) and much faster in the parallel-mixed phase (+30 %, 35.3 → 46.0).
+That switch is not this table's to own on this part (the integrated-device default sets it), so it is left alone
+here and named as a question for whoever gates the fused prompt experts on integrated NVIDIA parts: the November
+measurement (850 vs 764 tok/s of prefill at a 6K prompt) was on a much smaller engine.
 
 ## Hy4-Flash SQ-64 (`.strata`) on the Thor
 

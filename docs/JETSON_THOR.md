@@ -147,18 +147,21 @@ on the Thor yet; `docs/COMMUNITY_BENCHMARKS.md` explains how to add a run.
    `third_party/zstd-dec` instead of `libzstd.so.1`, which is not a driver library and so cannot ship unbundled.
    Upstream releases build the hy4 shape package for x86 only (`tools/docker/Dockerfile.src`); there is no
    aarch64 `strata-hy4` in the feed, which is why hy4-flash on a Thor is otherwise a source build.
-4. `ctest` on the Thor with `-DCMAKE_CUDA_ARCHITECTURES` for the machine: **419 of 423**. The four failures are
-   named and reproduced from unmodified `main` on the same machine, i.e. not Thor regressions: `neon_dot_cmp` and
-   `neon_dot_cmp_nonfinite` (the NEON `q8_0` × `q8_0` oracle disagrees with its reference on this CPU - an ARM64
-   kernel finding, worth its own issue), `expert_cache_segmented_test` (`FAIL VRAM not given back`: Tegra returns
-   pages to the shared pool without moving `cudaMemGetInfo`, the cache's own slot and size checks pass), and
-   `ple_parity` (wants a GSQ-RCO Q2_0 GGUF fixture beside the checkout that is not on this machine; unlike its
-   neighbour `ple_iq4nl_dequant_test` it has no `SKIP_RETURN_CODE 77`, so a missing fixture is a failure).
-5. The spill guard (`tools/check_cuda_spills.py`) on this fat `sm_121;sm_110` build: it reports stack/local use on
-   both ARM architectures and neither has a baseline entry (`tools/cuda_spill_baseline.json` covers sm_120, sm_86,
-   sm_75, sm_60). It is not widened by this PR: the counts belong to the current engine, not to the Thor, and the
-   maintainers should say which of those kernels are allowed.  Not run in CI either, since the guard is skipped
-   unless the release libraries are present.
+4. `ctest` on the Thor with the machine's architectures: **419 of 423**. The four failures are named, with what each
+   one needs; they were **not** re-baselined against unmodified `main` in this pass (a second full test build on this
+   machine was not run), so they are listed as findings, not as claims that `main` fails the same way here:
+   `neon_dot_cmp` and `neon_dot_cmp_nonfinite` (the NEON `q8_0` × `q8_0` kernel disagrees with its oracle on this
+   CPU - an ARM64 kernel finding, worth its own issue), `expert_cache_segmented_test` (`FAIL VRAM not given back`:
+   Tegra returns pages to the shared pool without moving `cudaMemGetInfo`, the cache's own slot and size checks
+   pass), and `ple_parity` (wants a GSQ-RCO Q2_0 GGUF fixture beside the checkout that is not on this machine;
+   unlike its neighbour `ple_iq4nl_dequant_test` it has no `SKIP_RETURN_CODE 77`, so a missing fixture is a failure).
+   The November run on the 0.2.15-era branch reported the last two as identical failures from unmodified `main`.
+5. The spill guard (`tools/check_cuda_spills.py`): the sm_110 allowances this branch carries were measured on the
+   0.2.15-era engine, and the current engine has grown, so they were re-measured over the fat `sm_121;sm_110`
+   release libraries on this machine (see the December report for the table and the count of kernels with a stack
+   frame on each architecture).  Note that upstream's baseline covers sm_120, sm_86, sm_75 and sm_60 - the arm64
+   architectures (`sm_121`, `sm_110`) have no entries there at all, and the gate is skipped unless the release
+   libraries are present, which is why it has not been read for either ARM part before.
 6. `terminal/setup.py --check` and `strata launch --plan` on the machine: the Thor is found as unified memory
    (117 GB usable of 123 GB), `sm_110`, driver 580.00; `strata launch` resolves the locally built package (via
    `STRATA_COMPONENTS_DIR`) and downloads nothing for a pack that is already there.
