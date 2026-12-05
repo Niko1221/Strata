@@ -6,9 +6,11 @@
 """
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -483,6 +485,73 @@ class WddmReserve(unittest.TestCase):
     def test_the_engine_takes_the_flag(self):
         self.assertIn("--vram-reserve", F.STRATA_SERVE_FLAGS)                                 # (the existing flag, MB; not the -mib alias)
         self.assertNotIn("--vram-reserve-mib", F.STRATA_SERVE_FLAGS)
+
+
+class SharedQwen4Effort(unittest.TestCase):
+    def service(self, family):
+        tok = server.ByteTokenizer()
+        svc = server.Service(server.MockEngine(tok, "ok", max_context=4096), tok,
+                             server.ChatTemplate(TERMINAL / "serve" / "chat_template.jinja"))
+        svc.set_family(family)
+        return svc
+
+    def test_post_shared_xhigh_is_saved_and_applied_only_for_qwen4(self):
+        with tempfile.TemporaryDirectory() as td:
+            svc = self.service("qwen4")
+            svc.shared_path = str(Path(td) / "shared.json")
+            httpd = server.serve(svc, port=0)
+            self.addCleanup(httpd.server_close)
+            self.addCleanup(httpd.shutdown)
+            url = f"http://127.0.0.1:{httpd.server_address[1]}/settings"
+            body = json.dumps({"defaults": {"reasoning_effort": "xhigh", "temperature": 0.9}}).encode()
+            req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=15) as response:
+                self.assertEqual(response.status, 200)
+            self.assertEqual(json.loads(Path(svc.shared_path).read_text(encoding="utf-8")),
+                             {"reasoning_effort": "xhigh", "temperature": 0.9})
+            self.assertEqual(svc.effort_default(), "xhigh")
+            self.assertEqual(svc.with_shared({}, "openai")["reasoning_effort"], "xhigh")
+            with self.assertRaises(ValueError):
+                self.service(None).set_shared({"reasoning_effort": "xhigh"})
+
+    def test_saved_xhigh_is_loaded_for_qwen4_and_skipped_for_other_families(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "shared.json"
+            path.write_text(json.dumps({"reasoning_effort": "xhigh", "temperature": 0.9}), encoding="utf-8")
+            warnings = []
+            got = http_api.load_shared_settings(path, warn=warnings.append, qwen4=True)
+            self.assertEqual(got, {"reasoning_effort": "xhigh", "temperature": 0.9})
+            self.assertEqual(warnings, [])
+            got = http_api.load_shared_settings(path, warn=warnings.append)
+            self.assertEqual(got, {"temperature": 0.9})
+            self.assertEqual(len(warnings), 1)
+
+    def test_server_start_loads_the_qwen4_shared_setting(self):
+        # Use the mock engine so startup needs no model or GPU; select the family on
+        # the service as the real Qwen4 engine path does before loading settings.
+        service_class = server.Service
+        seen = {}
+
+        def make_service(*args, **kwargs):
+            svc = service_class(*args, **kwargs)
+            svc.set_family("qwen4")
+            return svc
+
+        def stop_at_serve(svc, **_kwargs):
+            seen["shared"] = svc.shared
+            seen["effort"] = svc.effort_default()
+            raise RuntimeError("reached serve")
+
+        with tempfile.TemporaryDirectory() as td:
+            config = Path(td) / "strata-qwen4.json"
+            config.write_text("{}", encoding="utf-8")
+            config.with_name("strata-qwen4.shared-settings.json").write_text(
+                json.dumps({"reasoning_effort": "xhigh", "temperature": 0.9}), encoding="utf-8")
+            with mock.patch.object(server, "Service", side_effect=make_service), \
+                    mock.patch.object(server, "serve", side_effect=stop_at_serve):
+                with self.assertRaisesRegex(RuntimeError, "reached serve"):
+                    server.main(["--engine", "mock", "--port", "0", "--config", str(config)])
+        self.assertEqual(seen, {"shared": {"reasoning_effort": "xhigh", "temperature": 0.9}, "effort": "xhigh"})
 
 
 _PATCHES = []
