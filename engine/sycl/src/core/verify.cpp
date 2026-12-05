@@ -9,6 +9,7 @@
 #include "strata/sycl_queue.hpp"
 #include "strata/kprof.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/verify_env.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/dma_batch.hpp"
@@ -2637,7 +2638,9 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
             *flag = 1;
         }
     } else
-    for (int64_t k = 0; !no_host && k < steps; ++k) {
+    // #8104: NO_HOST stands the host down only where the device plan stands in for it; a start with every expert in VRAM has none, so its
+    // doorbell graph (a shrink or a swap took experts out) is answered here
+    for (int64_t k = 0; strata::host_serves_window(all_resident_, ar_off_, device_plan_, no_host, false) && k < steps; ++k) {
         const int64_t l = lb_ + k / G;
         const int grp = (int) (k % G);
         const uint32_t want = (uint32_t) (k + 1);
@@ -3691,7 +3694,9 @@ bool Verifier::run_slot_rows(const int *rows, int S, const int32_t *tokens,
     // ("verify batch: layer K never rang (graph finished)" - K is that stage's first layer), and with it the graph
     // sits on the PLE wait until the 20 s timeout.  As run() does: raise the PLE flag the graph's first wait reads,
     // let the graph run to the end, and skip the host's per-layer service (there is nothing to serve).
-    if (all_resident_) {
+    // #8104: only while the zero-doorbell graph runs (stage_batch's refresh_ar picked the doorbell graph when a prompt's loan took experts
+    // out of VRAM: that one is answered layer by layer below)
+    if (!strata::host_serves_window(all_resident_, ar_off_, device_plan_, false, true)) {
         if (ss_->ple.ready() && ple_stage()) {
             std::atomic_thread_fence(std::memory_order_seq_cst);
             _mm_sfence();
@@ -4001,12 +4006,13 @@ int Verifier::batch_poll(PoolMultiFn pool, void *user, std::string &err) try {
     // #646: an all-resident stage's graph raises no host doorbells (see run_slot_rows): nothing to serve per layer,
     // so the poll is just "has the graph finished" - except the PLE flag, which the graph's first wait reads and
     // only the host can raise (the same raise run_slot_rows makes).
-    if (all_resident_ && ss_->ple.ready() && ple_stage()) {
+    const bool host_serves = strata::host_serves_window(all_resident_, ar_off_, device_plan_, false, true);   // #8104, as run_slot_rows
+    if (!host_serves && ss_->ple.ready() && ple_stage()) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         _mm_sfence();
         *h_flag_ = 1;
     }
-    while (!all_resident_ && b_k_ < b_steps_) {
+    while (host_serves && b_k_ < b_steps_) {
         const uint32_t want = (uint32_t) (b_k_ + 1);
         if (*seq < want) {
             const auto now = Clock::now();
