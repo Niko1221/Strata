@@ -89,6 +89,10 @@ and their limits. Report what you actually measured and label estimates separate
   Strata 0.1.73 source build, Unsloth UD-Q4_K_M Qwen4-35B-A3B (two-shard split, MTP drafter, 262,144-token context);
   decode 143.65 tok/s, first token 0.23 s, prefill 4,078.55/4,414.50 tok/s at 4K/16K, agent-session cache hit 70.67%.
   Speed only — no correctness checks were run.
+- [2026-12-05: 3x RTX 2080 Ti 11 GB (PCIe 3.0 x16/x16/x8, 160 W), Core i9-7900X, 92 GB RAM](bench-results/2026-12-05-community-3x-rtx-2080-ti-layer-split/README.md):
+  Qwen4-35B-A3B UD-Q4_K_XL (q4-lite engine 0.1.74) and Flash-Next IQ2_XS: `--layer-split auto` (`15,29`) against the hand-timed `16,31`,
+  5 interleaved fresh-start pairs at 12K / 30K / 100K prompt tokens: prompt 2115 / 2318 / 2425 -> 2458 / 2647 / 2637 tok/s (+16% / +14% / +9%), decode not slower.
+  Also 2-card and Flash-Next tuner runs (single runs). One rig; answer quality not judged. Related: #8256.
 
 ## Run the standard benchmark
 
