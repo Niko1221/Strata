@@ -42013,6 +42013,44 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MMVF_WAVE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_bf16.cu",
+     "line": 472,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/kernels/mmvf_wave_parity.cpp",
+     "line": 44
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15027adf5f",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "15027adf5f",
+   "last_date": "2026-12-05",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "The 256-thread BF16 matrix-vector kernel (bf16_f32_mmvf_kernel<256> and its multi-column form) for 2048, 2560 or 4096 inputs and 1 to 8 columns as one wave32 per output row (bf16_gemv_fp32_mmvf_wave). The same weights and the same ordered sums, so each output is bitwise the default kernel's (mmvf_wave_parity). Other shapes keep the default kernel. 1 turns it on, unset or anything else is the default. Measured on gfx1201 (RX 9070 XT) with Qwen4-35B-A3B only.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MMVQ_A2",
    "backends": [
     "sycl"
