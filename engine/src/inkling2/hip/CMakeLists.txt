@@ -71,6 +71,12 @@ if(WIN32)
   endif()
 endif()
 
+if(CMAKE_GENERATOR MATCHES "Ninja|Makefiles")
+  set(_ink_hip_dep "${CMAKE_CURRENT_BINARY_DIR}/ink_hip_backend.d")
+  set(_ink_hip_dep_flags -MD -MF "${_ink_hip_dep}" -MQ "${_ink_hip_obj}")
+  set(_ink_hip_depfile_args DEPFILE "${_ink_hip_dep}")
+endif()
+
 add_custom_command(
   OUTPUT "${_ink_hip_obj}"
   COMMAND "${STRATA_HIP_CXX}" -x hip -c -O3 -std=c++20
@@ -79,6 +85,7 @@ add_custom_command(
           ${_ink_hip_inc}
           -DINKLING_ENABLE_HIP=1
           -Wall -Wextra -Wno-unused-function -Wno-unused-result
+          ${_ink_hip_dep_flags}
           "${_ink_hip_src}" -o "${_ink_hip_obj}"
   DEPENDS "${_ink_hip_src}"
           "${CMAKE_CURRENT_SOURCE_DIR}/../ink_gguf_transcode.h"
@@ -107,6 +114,7 @@ add_custom_command(
           "${CMAKE_CURRENT_SOURCE_DIR}/../ink_elastic_sec4.hpp"
           "${CMAKE_CURRENT_SOURCE_DIR}/../../../include/strata/core/vmm.hpp"
           "${CMAKE_CURRENT_SOURCE_DIR}/../../core/vmm.cpp"
+  ${_ink_hip_depfile_args}
   COMMENT "Compiling strata-inkling multi-gen HIP backend (${STRATA_HIP_ARCHS})"
   VERBATIM
 )
