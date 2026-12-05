@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 183 folders and 3 loose files, 2610 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 184 folders and 3 loose files, 2612 files in all.
 
 
 ## 2026-09
@@ -194,6 +194,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-05-community-3x-rtx-2080-ti-layer-split](2026-12-05-community-3x-rtx-2080-ti-layer-split/) | Community benchmark: 3x RTX 2080 Ti (11 GB), layer split auto vs a tuned split | 11 |
 | [2026-12-05-community-instinct-mi50-qwen4](2026-12-05-community-instinct-mi50-qwen4/) | Community benchmark on Radeon Instinct MI50 32GB | 3 |
 | [2026-12-05-community-rx-9070-xt-linux-hip](2026-12-05-community-rx-9070-xt-linux-hip/) | Community benchmark on AMD Radeon RX 9070 XT (16 GiB, Linux HIP) | 73 |
+| [2026-12-05-community-rx7900xtx-qwen4-35b-a3b](2026-12-05-community-rx7900xtx-qwen4-35b-a3b/) | Community benchmark on AMD Radeon RX 7900 XTX | 2 |
 | [2026-12-05-standard-rtx-4070-ti-20261205T231329Z-f17b1dd2](2026-12-05-standard-rtx-4070-ti-20261205T231329Z-f17b1dd2/) | Strata standard benchmark: NVIDIA GeForce RTX 4070 Ti | 10 |
 | [2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl](2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl/) | [Benchmark] LattePanda Sigma 2 (Arc B390 iGPU, Panther Lake, 61 GB shared LPDDR5, Linux) / Qwen4-35B-A3B UD-Q4_K_XL / Community — 262K context on a... | 1 |
 | [2026-12-06-community-quadro-p6000-qwen4-35b-a3b-ud-iq4-xs](2026-12-06-community-quadro-p6000-qwen4-35b-a3b-ud-iq4-xs/) | Community benchmark on Quadro P6000 | 2 |
