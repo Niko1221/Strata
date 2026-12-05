@@ -97,7 +97,9 @@ with two big cards, and contexts over 128K have not been run. The copy-engine ri
 ### Optional memory settings for two Linux SM75 cards
 
 Configure with `-DSTRATA_BUILD_SPLIT=ON -DSTRATA_SPLIT_ARCH=75 -DSTRATA_SPLIT_CARDS=2 -DSTRATA_SPLIT_SM75_MEMORY=ON`.
-Start the split engine explicitly with `--split-engine on`. The following switches apply to a plain model load.
+For a local test, set `exe` to the built `strata-split-2` in a separate run config and start it with `strata serve --profile /path/to/run.json`.
+The standard `strata launch --split-engine on` still applies its architecture, model format and memory checks.
+The following switches apply to a plain model load.
 
 * `FNX_STATIC_EXPERTS=1 FNX_ARENA=0` keeps each hot routed expert in VRAM and stores only the cold experts in pinned host memory.
   `FNX_EXPERT_RAM_GIB` controls the placement target for the cold weights across the model. Reducing it uses more VRAM.
