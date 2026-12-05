@@ -1426,7 +1426,7 @@ size_t attn_prompt_block_floats(int C) { return (size_t) C * ATT_OWN * AP_W; }
 void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const int* pos0, const int* cells,
                  const int* n_cells, int card, int C, int r0, int T, float* part, void* st) {
     if (T == 0) return;   // an empty half of a one-row chunk
-#if !FNX_HIP && FNX_ARCH >= 80
+#if !FNX_HIP && FNX_ARCH >= 75
     // FNX_PFX_ATTN_I8: the INT8 tensor-core kernel (attn_prompt_i8.cuh) on int8 K/V pages, on by default on NVIDIA sm_80+ for the IQ3_S-type files and off for the others (UD-Q4_K_XL lost agent-A8 and A10 with it); FNX_PFX_ATTN_I8=0/1 overrides; HIP keeps the f16 kernel
     static const int i8_env = (int) env_int("FNX_PFX_ATTN_I8", -1);
     const bool i8 = i8_env >= 0 ? i8_env != 0 : attn_i8_default();
@@ -2018,7 +2018,9 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
     static const bool chunked = [] {
         const char* e = std::getenv("FNX_PF_GDN_CHUNK");
         if (e && std::strcmp(e, "0") && std::strcmp(e, "1")) throw std::runtime_error(std::string("FNX_PF_GDN_CHUNK: 0 or 1, not '") + e + "'");
-        return !e || !std::strcmp(e, "1");
+        // Turing (sm_75): the 16-column chunk recurrence (64 KB of shared memory a block) read 16K tokens 5% slower than the row kernel
+        // (3x TITAN RTX: 2,794 against 2,940 tok/s), so the row kernel is its default; FNX_PF_GDN_CHUNK=1 asks for the chunks
+        return e ? !std::strcmp(e, "1") : FNX_ARCH != 75;
     }();
     if (chunked) {
         static thread_local bool smem_set[16] = {};

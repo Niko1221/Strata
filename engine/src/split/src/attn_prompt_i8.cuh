@@ -14,7 +14,7 @@
 //    through the page table of KvPages.
 //  - the output is the card's partial (acc, max, sum) per head for k_pf_attn_merge (natural-log max), not the normalised attention.
 //  - q is the split's qg rows (query then gate, 2 * HD floats a head).
-#if !FNX_HIP && FNX_ARCH >= 80
+#if !FNX_HIP && FNX_ARCH >= 75
 namespace {
 
 constexpr int AI_CH = 32;          // cells a chunk
@@ -22,6 +22,7 @@ constexpr int AI_THREADS = 128;    // four warps, 64 dimensions each
 constexpr int AI_G = ATT_QPK;      // query heads of a KV head
 static_assert(HD == 256 && AI_G <= 16 && KV8_GROUP == 32, "k_pf_attn_i8: four 64-dimension warps, two 32-value scale groups each");
 
+#if FNX_ARCH >= 80
 __device__ __forceinline__ void ai_imma(int* c, const uint32_t* a, const uint32_t* b) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
@@ -33,6 +34,29 @@ __device__ __forceinline__ void ai_imma_us(int* c, const uint32_t* a, const uint
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
+#else
+// Turing (sm_75) has no IMMA.16832: the same product as four IMMA.8816 (m8n8k16), exact in int32. Fragments of m16n8k32: a0 = (row g, k 4t..4t+3),
+// a1 = (row g + 8, ..), a2 = (row g, k 16 + 4t..), a3 = (row g + 8, k 16 + 4t..); b0 = (k 4t.., column g), b1 = (k 16 + 4t.., column g); c0 c1 = (row g,
+// columns 2t, 2t + 1), c2 c3 = (row g + 8, ..). m8n8k16 takes a = (row g, k 4t..), b = (k 4t.., column g) and gives (row g, columns 2t, 2t + 1).
+#define FNX_AI_IMMA8816(TA, C0, C1, A, B)                                                                       \
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32." TA ".s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"          \
+                 : "+r"(C0), "+r"(C1)                                                                         \
+                 : "r"(A), "r"(B))
+__device__ __forceinline__ void ai_imma(int* c, const uint32_t* a, const uint32_t* b) {
+    FNX_AI_IMMA8816("s8", c[0], c[1], a[0], b[0]);
+    FNX_AI_IMMA8816("s8", c[0], c[1], a[2], b[1]);
+    FNX_AI_IMMA8816("s8", c[2], c[3], a[1], b[0]);
+    FNX_AI_IMMA8816("s8", c[2], c[3], a[3], b[1]);
+}
+// the low part's product: unsigned A (0..255), signed B
+__device__ __forceinline__ void ai_imma_us(int* c, const uint32_t* a, const uint32_t* b) {
+    FNX_AI_IMMA8816("u8", c[0], c[1], a[0], b[0]);
+    FNX_AI_IMMA8816("u8", c[0], c[1], a[2], b[1]);
+    FNX_AI_IMMA8816("u8", c[2], c[3], a[1], b[0]);
+    FNX_AI_IMMA8816("u8", c[2], c[3], a[3], b[1]);
+}
+#undef FNX_AI_IMMA8816
+#endif
 // x (|x| <= 127) as X = rint(x * 65536) = h * 65536 + l * 256 + m exactly: h, l signed bytes, m an unsigned one
 __device__ __forceinline__ void ai_split3(float x, int& h, int& l, int& m) {
     const int X = __float2int_rn(x * 65536.0f);
@@ -57,12 +81,22 @@ __device__ __forceinline__ void ai_tr4x4(uint32_t w0, uint32_t w1, uint32_t w2, 
 __device__ __forceinline__ int ai_swz(int cell, int byte) {   // byte offset of (cell, byte) in a warp's stage slice of 64 bytes a cell
     return cell * 64 + ((((byte >> 4) ^ (cell >> 1)) & 3) << 4) + (byte & 15);
 }
+#if FNX_ARCH >= 80
 __device__ __forceinline__ void ai_cp16(void* smem, const void* gmem, bool valid) {
     const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
 }
 __device__ __forceinline__ void ai_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 __device__ __forceinline__ void ai_wait1() { asm volatile("cp.async.wait_group 1;\n" ::); }
+#else
+// Turing has no cp.async: a plain 16-byte copy (zeros for an invalid piece). Every reader already waits behind the __syncwarp that follows
+// ai_wait1, and every writer comes after the __syncwarp that frees the stage, so the copy being done at issue changes no order.
+__device__ __forceinline__ void ai_cp16(void* smem, const void* gmem, bool valid) {
+    *reinterpret_cast<uint4*>(smem) = valid ? __ldcg(reinterpret_cast<const uint4*>(gmem)) : make_uint4(0, 0, 0, 0);
+}
+__device__ __forceinline__ void ai_commit() {}
+__device__ __forceinline__ void ai_wait1() {}
+#endif
 
 struct AiSmem {
     int8_t kv[4][2][AI_CH][64];     // warp, K/V, cell, the warp's 64 dimensions in 16-byte pieces XOR-swizzled by the cell
