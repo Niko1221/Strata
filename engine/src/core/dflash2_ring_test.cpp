@@ -12,6 +12,7 @@
 //   5 evicted    : a stash too small to keep A: the resume is cold (missing rows reported, *cold set)
 // Exit 0 when every assertion holds.
 #include "strata/core/dflash2.hpp"
+#include "strata/kernels/dflash2.hpp"
 
 #include <cuda_runtime.h>
 
@@ -32,7 +33,7 @@ void check(bool ok, const char* what) {
     if (!ok) ++g_fail;
 }
 
-constexpr int kTap = 12800;   // 5 taps x 2560
+constexpr int kTap = 5 * strata::kernels::kDf2N;   // 5 taps x n_embd (12800 for Flash-Next, 10240 for Qwen4)
 
 float tap_value(uint32_t lineage, int64_t pos, int i) {
     uint32_t x = (uint32_t) pos * 2654435761u ^ (uint32_t) i * 40503u ^ lineage * 97531u;
@@ -64,12 +65,12 @@ std::vector<int32_t> ids_of(uint32_t lineage, int64_t n) {
     return v;
 }
 
-// bytes of slot s of layer l: K and V, 8 heads x 128 floats
+// bytes of slot s of layer l: K and V, kDf2Kv heads (as packed) x 128 floats
 bool slot_equal(const std::vector<float>& a, const std::vector<float>& b, int slot) {
-    const size_t per = (size_t) Dflash2Drafter::kRing * 8 * 128;
+    const size_t per = (size_t) Dflash2Drafter::kRing * strata::kernels::kDf2Kv * 128;
     for (int l = 0; l < 5; ++l)
         for (int kv = 0; kv < 2; ++kv)
-            for (int h = 0; h < 8; ++h) {
+            for (int h = 0; h < strata::kernels::kDf2Kv; ++h) {
                 const size_t off = ((size_t) l * 2 + (size_t) kv) * per + ((size_t) h * Dflash2Drafter::kRing + (size_t) slot) * 128;
                 if (std::memcmp(&a[off], &b[off], 128 * 4) != 0) return false;
             }
