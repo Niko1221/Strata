@@ -341,6 +341,15 @@ public:
     /// STRATA_PREFILL_CPU_SHARE_BATCH=1 (batch slots beside the pool): set before each read - true while a slot decodes
     /// (its windows use the pool), so no chunk of that read takes the share; false lets the read's chunks take it.
     static void set_share_blocked(bool blocked);
+    /// A spilling borrow (init's borrow_spill) normally stops using the lent region at the first take that does not fit and
+    /// allocates every later one.  With first-fit on, a later take that still fits in the lent region goes there (only the
+    /// takes that do not fit are allocated), so a partial loan (generate's STRATA_PREFILL_LEND_FREE) leaves no lent room
+    /// unused.  Placement only: the buffers and the arithmetic are the same.  Set before init; off by default.
+    static void set_borrow_first_fit(bool on);
+    /// The bytes a first-fit spilling borrow (set_borrow_first_fit) allocates for a chunk when the lent region holds
+    /// `lent_bytes`: the takes that do not fit it, each rounded to cudaMalloc's 2 MiB page (the same take sequence as init).
+    static uint64_t bytes_spilled(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk, bool src,
+                                  uint64_t lent_bytes);
     /// --draft-costs (repeatable output): the default-armed share at a fixed value learned once on this machine (< 0: measured
     /// again, as before).  STRATA_PREFILL_CPU_SHARE, when set, still wins.  The balance's EMA and the per-layer gate are then skipped.
     static void fix_cpu_share(double share);

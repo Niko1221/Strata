@@ -833,6 +833,9 @@ inline bool emb_reuse_account() {
     static const bool on = [] { const char* v = std::getenv("STRATA_EMB_REUSE_ACCOUNT"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
+// the layer's tokens as q8_1 rows for the int8 / few-row experts: T rows of N / 32 blocks of 36 bytes (carve takes it in bo's room)
+inline size_t fr_xq_bytes(size_t T) { return T * (size_t) (N / 32) * 36; }
+static_assert((N / 32) * 36 <= 4 * N, "fr_xq and the int8 record fit the T x N floats bytes_needed counts for bo");
 inline bool ring_bytes_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_RING_BYTES"); return v == nullptr || v[0] != '0'; }();
     return on;
@@ -1085,6 +1088,9 @@ inline void pf_mark(const char* what, int64_t& last, uint64_t asked_bytes = 0) {
 
 // Either cudaMalloc (owned, freed with the object) or a bump allocation from a borrowed region; with no base and
 // no region it only counts, which is how `bytes_needed` sizes the region.
+static std::atomic<bool> g_borrow_first_fit{false};   // Prefill::set_borrow_first_fit
+static thread_local uint64_t g_sim_cap = 0, g_sim_owned = 0;   // Prefill::bytes_spilled
+
 struct Alloc {
     uint64_t tr_asked = 0, tr_n = 0;   ///< STRATA_PF_ALLOC_TRACE: the cudaMalloc takes' sizes, and how far the free figure fell over them
     int64_t tr_drop = 0;
@@ -1094,15 +1100,42 @@ struct Alloc {
     uint64_t granule = 0;               ///< count_only: each take rounds up to this (cudaMalloc's 2 MiB pages: owned buffers)
     bool count_only = false;
     bool spill = false, spilled = false;
+    bool first_fit = false;             ///< Prefill::set_borrow_first_fit: after a spill, later takes that fit still go to the lent region
+    uint64_t lent_used = 0;             ///< bytes of the lent region taken (first-fit only)
+    uint64_t sim_cap = 0;               ///< count_only: simulate a first-fit spilling borrow of this many lent bytes (bytes_spilled)
+    uint64_t sim_owned = 0;             ///< count_only + sim_cap: the bytes the takes that miss the lent region allocate
     std::vector<void*>* owned = nullptr;
-    template <typename T> T* take(size_t n, bool& ok) {
+#if defined(__GNUC__) || defined(__clang__)
+#define STRATA_PF_TAKE_LINE __builtin_LINE()
+#else
+#define STRATA_PF_TAKE_LINE 0
+#endif
+    // STRATA_PF_TAKE_LIST=1 (diagnostic, no behaviour change): every take of 8 MiB or more, with the source line that asked
+    template <typename T> T* take(size_t n, bool& ok, int line = STRATA_PF_TAKE_LINE) {
         uint64_t bytes = ((uint64_t) n * sizeof(T) + 256 + 255) & ~255ull;
+        static const bool take_list = [] { const char* e = std::getenv("STRATA_PF_TAKE_LIST"); return e != nullptr && e[0] == '1'; }();
+        if (take_list && !count_only && bytes >= (8ull << 20))
+            std::fprintf(stderr, "PF_TAKE line %d %.1f MiB%s\n", line, (double) bytes / 1048576.0, base != nullptr ? " (sub/lent)" : "");
         if (count_only) {
+            if (sim_cap > 0) {   // bytes_spilled: first-fit into the lent region, the misses at cudaMalloc's 2 MiB page
+                if (lent_used + bytes <= sim_cap) { lent_used += bytes; used += bytes; return nullptr; }
+                const uint64_t b = (bytes + (2ull << 20) - 1) / (2ull << 20) * (2ull << 20);
+                sim_owned += b;
+                used += b;
+                return nullptr;
+            }
             if (granule > 0) bytes = (bytes + granule - 1) / granule * granule;
             used += bytes;
             return nullptr;
         }
-        if (base != nullptr && !spilled && used + bytes <= cap) {
+        if (first_fit && base != nullptr && spill) {   // the lent region by its own offset, whatever was allocated before
+            if (lent_used + bytes <= cap) {
+                T* p = (T*) (base + lent_used);
+                lent_used += bytes;
+                used += bytes;
+                return p;
+            }
+        } else if (base != nullptr && !spilled && used + bytes <= cap) {
             T* p = (T*) (base + used);
             used += bytes;
             return p;
@@ -1682,6 +1715,8 @@ struct Prefill::Impl {
     uint8_t* fr_rec = nullptr;
     void* fr_scr = nullptr;
     int64_t fr_xq_rows = 0;
+    bool fr_xq_carved = false;   // fr_xq (and i8_rec below) are carve's: in the prompt buffers' plan, never cudaFree'd here
+    bool i8_rec_carved = false;
     // OWN-I8 (STRATA_EXPERT_I8=1, native_expert_i8): kI8RecBytes of device memory - the group tables of one launch (blob pointers, row bounds, the
     // group count); the layer's tokens as q8_1 rows live in fr_xq (the same rows the few-row path quantizes), its scratch is the group's GU rows
     uint8_t* i8_rec = nullptr;
@@ -1881,10 +1916,10 @@ void Prefill::release() {
     }
     if (impl_->p2p_ev) cudaEventDestroy(impl_->p2p_ev);
     if (impl_->copy) cudaStreamDestroy(impl_->copy);
-    if (impl_->fr_xq) cudaFree(impl_->fr_xq);
+    if (impl_->fr_xq && !impl_->fr_xq_carved) cudaFree(impl_->fr_xq);
     if (impl_->fr_rec) cudaFree(impl_->fr_rec);
     if (impl_->fr_scr) cudaFree(impl_->fr_scr);
-    if (impl_->i8_rec) cudaFree(impl_->i8_rec);
+    if (impl_->i8_rec && !impl_->i8_rec_carved) cudaFree(impl_->i8_rec);
     if (impl_->kv_copy) cudaStreamDestroy(impl_->kv_copy);
     if (impl_->ple_copy) (void) cudaStreamDestroy(impl_->ple_copy);
     if (impl_->ple_raw_free) (void) cudaEventDestroy(impl_->ple_raw_free);
@@ -2762,6 +2797,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     o.base = (uint8_t*) borrow;
     o.cap = borrow_bytes;
     o.spill = m.borrow_spill;
+    o.first_fit = g_borrow_first_fit.load(std::memory_order_relaxed);
     o.owned = &m.owned;
     {
         uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
@@ -2834,6 +2870,21 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.inj = o.take<float>(T * HC, ok);
     m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
     m.mixed_h = o.take<uint16_t>(T * N, ok);
+    // The int8 experts' (and the few-row route's) q8_1 image of the layer's tokens, and the int8 group record, in the plan: made
+    // lazily at the first layer they ran, they were a cudaMalloc after the verify graphs were captured, which a card at a 64 MiB
+    // reserve could not always serve ('no memory for the activations' on a long prompt).  bytes_needed counts them in bo's place
+    // (bo aliases emb, carve never takes it; with STRATA_EMB_REUSE_ACCOUNT=1 it counts them on their own), so the plan's size and
+    // every chunk and loan stay as they were.  The bytes the kernels read are the same; only where they live changed.
+    {
+        void* xq = o.take<uint8_t>(fr_xq_bytes(T), ok);
+        uint8_t* rec = o.take<uint8_t>(strata::prefill::i8grp::kRecBytes, ok);
+        if (xq != nullptr && rec != nullptr) {
+            if (m.fr_xq && !m.fr_xq_carved) cudaFree(m.fr_xq);
+            if (m.i8_rec && !m.i8_rec_carved) cudaFree(m.i8_rec);
+            m.fr_xq = xq; m.fr_xq_rows = (int64_t) T; m.fr_xq_carved = true;
+            m.i8_rec = rec; m.i8_rec_carved = true;
+        }
+    }
     // Embedding rows are dead after gr_broadcast on m.cs; subsequent half outputs use the same stream.
     m.bo = m.emb;
     if (!hcr && bf16x2_hc(m.f16_io)) { m.xn16_lo = o.take<uint16_t>(T * D, ok); m.lo16_lo = o.take<uint16_t>(T * LR, ok); }
@@ -3783,6 +3834,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     Alloc o;
     o.count_only = true;
     if (owned_pages) o.granule = 2ull << 20;
+    o.sim_cap = g_sim_cap;   // bytes_spilled (thread-local, 0 otherwise)
     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     o.take<uint8_t>(GEMM_WS, ok);
     if (gemm_dequant_side()) o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);   // STRATA_DEQUANT_SIDE: the second scratch
@@ -3811,7 +3863,9 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     const bool hcr = pf_hc_region();
     if (!hcr) { o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); f(T * LR); o.take<uint16_t>(T * LR, ok); f(T * D); }
     f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
-    if (!emb_reuse_account()) f(T * N);   // bo: aliases emb in carve; still counted unless STRATA_EMB_REUSE_ACCOUNT=1
+    if (!emb_reuse_account()) f(T * N);   // bo: aliases emb in carve; still counted unless STRATA_EMB_REUSE_ACCOUNT=1 - carve's fr_xq and
+                                          // i8_rec (1.125 x T x N bytes and a record) are taken in this room
+    else { o.take<uint8_t>(fr_xq_bytes(T), ok); o.take<uint8_t>(strata::prefill::i8grp::kRecBytes, ok); }
     const bool f16_io = prompt_f16();   // the current device's mode (the stage's), as Prefill::init will decide it
     if (!hcr && bf16x2_hc(f16_io)) { o.take<uint16_t>(T * D, ok); o.take<uint16_t>(T * LR, ok); }
     if (bf16x2(f16_io)) o.take<uint16_t>(T * N, ok);
@@ -3849,7 +3903,18 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     f((size_t) strata::kernels::NG_HC_DIM);
     strata::kernels::KvHostPools stage;
     take_stage(o, ss, s, stage, ok);
+    if (o.sim_cap > 0) g_sim_owned = o.sim_owned;
     return o.used + (8u << 20);   // alignment slack
+}
+
+uint64_t Prefill::bytes_spilled(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk, bool src,
+                                uint64_t lent_bytes) {
+    if (lent_bytes == 0) return bytes_needed_owned(g, ss, chunk, src);
+    g_sim_cap = lent_bytes;
+    g_sim_owned = 0;
+    (void) bytes_needed_impl(g, ss, chunk, false, src, 0);
+    g_sim_cap = 0;
+    return g_sim_owned;
 }
 
 uint64_t Prefill::bytes_needed_no_ring(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
@@ -3972,6 +4037,8 @@ void Prefill::disarm_default_cpu_share() {
     g_share_nt_arch = 0;
     if (cpu_share_explicit() == -2.0) g_stream_min_share = 0;
 }
+
+void Prefill::set_borrow_first_fit(bool on) { g_borrow_first_fit.store(on, std::memory_order_relaxed); }
 
 void Prefill::set_share_blocked(bool blocked) { g_share_blocked.store(blocked, std::memory_order_release); }
 
@@ -6731,11 +6798,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 } else
                                     std::fprintf(stderr, "strata: prompt experts on our own int8 dot-product kernels (STRATA_EXPERT_I8=1)\n");
                             }
-                            if (m.fr_xq == nullptr || m.fr_xq_rows < T) {
-                                if (m.fr_xq) cudaFree(m.fr_xq);
+                            if (m.fr_xq == nullptr || m.fr_xq_rows < T) {   // (carve's buffer holds every chunk it was carved for)
+                                if (m.fr_xq && !m.fr_xq_carved) cudaFree(m.fr_xq);
                                 m.fr_xq = nullptr;
                                 m.fr_xq_rows = 0;
-                                if (cudaMalloc(&m.fr_xq, (size_t) T * (size_t) (N / 32) * 36) != cudaSuccess) {
+                                m.fr_xq_carved = false;
+                                if (cudaMalloc(&m.fr_xq, fr_xq_bytes(T)) != cudaSuccess) {
                                     m.fr_xq = nullptr;
                                     err = "prefill: int8 experts: no memory for the activations";
                                     return false;
@@ -7713,11 +7781,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const int64_t fo0 = m.off[(size_t) e], fne = m.cnt[(size_t) e];
                                 if (fewrows_takes(fr_env, !use_mmq, lay.native, had_gu || had_d, fne)) {
                                     const auto& f = lay.fmt[(size_t) l];
-                                    if (m.fr_rec == nullptr || m.fr_xq_rows < T) {
-                                        if (m.fr_xq) cudaFree(m.fr_xq);
-                                        m.fr_xq = nullptr;
-                                        const size_t xb = (size_t) T * (size_t) (N / 32) * 36;
-                                        if (cudaMalloc(&m.fr_xq, xb) != cudaSuccess ||
+                                    if (m.fr_rec == nullptr || m.fr_xq == nullptr || m.fr_xq_rows < T) {
+                                        const bool keep_xq = m.fr_xq != nullptr && m.fr_xq_rows >= T;   // carve's, or one that holds T rows
+                                        if (!keep_xq) {
+                                            if (m.fr_xq && !m.fr_xq_carved) cudaFree(m.fr_xq);
+                                            m.fr_xq = nullptr;
+                                            m.fr_xq_carved = false;
+                                        }
+                                        const size_t xb = fr_xq_bytes(T);
+                                        if ((!keep_xq && cudaMalloc(&m.fr_xq, xb) != cudaSuccess) ||
                                             (m.fr_rec == nullptr && cudaMalloc((void**) &m.fr_rec, (size_t) m.g->n_expert * kFewRowsRecBytes) != cudaSuccess) ||
                                             (m.fr_scr == nullptr && cudaMalloc(&m.fr_scr, strata::kernels::native_expert_scratch_bytes(kFewRows, f.n_ff)) != cudaSuccess)) {
                                             err = "prefill: few-row experts: no memory";
