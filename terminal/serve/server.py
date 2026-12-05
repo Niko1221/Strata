@@ -307,6 +307,9 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
     warn_tight_ram,
     with_component_engine,
     with_current_reader,
+    strip_vision_flags,
+    text_only_after_reader_failure,
+    vision_policy,
     with_history_tools,
 )
 from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, file split)
@@ -10101,7 +10104,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
-        cfg = apply_vision_defaults(with_component_engine(cfg))
+        cfg = vision_policy(apply_vision_defaults(with_component_engine(cfg)))          # (#5266: Read pictures off = no --vision and no reader, whatever the args say)
         vision = None
         # The engine's own environment. It carries the offline policy too: an engine that fetched a
         # missing shard or a plugin would break the promise the flag makes.
@@ -10134,8 +10137,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 print('[strata] images: on a layer split the expert cache cannot make room for the image encoder (the '
                       'engine turns --vram-elastic off); keep its VRAM free with "--vram-reserve-mib" on the '
                       "encoder's GPU, or the first picture may not get it", flush=True)
-            vision = Vision(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
-                            env=vision_env(cfg, env), lazy=lazy)
+            try:
+                vision = Vision(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
+                                env=vision_env(cfg, env), lazy=lazy)
+            except (RuntimeError, OSError) as e:             # #5266: a reader that does not start (GPU, then CPU) never stops the engine: text only, one plain line
+                cfg = text_only_after_reader_failure(cfg, e)
+                vision = None
         print("model unloaded; the first request loads it ..." if lazy else
               "loading the model (the first start takes a minute or two) ...", flush=True)
         from serve import replicas as rp
