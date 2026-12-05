@@ -246,7 +246,7 @@ if [ -n "$roles" ]; then
   case "$gpus" in ""|all|ALL) ;; *) die "Set GPU_ROLES or GPU / GPUS, not both." 2 ;; esac
   set -- "$@" --gpu-roles "$roles"; have=1
 fi
-[ -n "${STRATA_SET:-}" ] && { for kv in $STRATA_SET; do set -- "$@" --set "$kv"; done; have=1; }
+[ -n "${STRATA_SET:-}" ] && { set -- "$@" --replace-set; for kv in $STRATA_SET; do set -- "$@" --set "$kv"; done; have=1; }
 [ -n "${DRAFTING:-}" ] && { set -- "$@" --drafting "$DRAFTING"; have=1; }
 # LOOP=on|off: Loop (2 steps), Qwen4-35B-A3B only, off unless asked. It goes through `launch --loop`, the same path the app and the Terminal use, so off really clears an earlier on in the saved
 # preset (the key, the flags in both spellings and the person's copy of them). Another family: said once and left out (the launcher would say it too).
