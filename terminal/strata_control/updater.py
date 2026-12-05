@@ -39,7 +39,7 @@ import threading
 import time
 import uuid
 import zipfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
@@ -265,6 +265,38 @@ class State:
         finally:
             if os.path.exists(temp):
                 os.unlink(temp)
+
+
+class MakeState(State):
+    """The update state of ONE card make's engine, inside the shared ``engine`` section (#8194).
+
+    Whether an engine is in use, which version is kept for `rollback` and which version failed a test start are facts about one
+    engine, and this PC can have an engine for each make of card it holds. Kept in one place, a 0.1.74 that fails its test start on
+    the NVIDIA card would hold the AMD card's 0.1.74 back forever, and `rollback` could return to a package of the other make. This
+    view gives a secondary make its own ``previous`` / ``active`` / ``failed`` / ``pinned`` keys under ``engine.makes.<make>`` and
+    leaves everything else (the feed, the last check) shared, exactly as before. The make the PC starts is still the plain
+    ``engine`` section, so nothing about a saved, detected or asked-for make changes.
+    """
+
+    def __init__(self, state: State, make: str):
+        self.path = state.path                              # the same state file; ``data`` is the same dict, so both save it whole
+        self.data = state.data
+        self.make = make
+
+    def section(self, name: str) -> dict:
+        if name != "engine":
+            return super().section(name)
+        section = super().section(name)
+        makes = section.get("makes")
+        if not isinstance(makes, dict):
+            makes = section["makes"] = {}
+        mine = makes.get(self.make)
+        if not isinstance(mine, dict):
+            mine = makes[self.make] = {}
+        return mine
+
+    def history(self, entry: dict) -> None:
+        super().history({**entry, "make": self.make})
 
 
 # ---------------------------------------------------------------------------------------------- hardware
@@ -644,6 +676,16 @@ def shape_decisions(feed: feedmod.Feed, ctx: Context) -> list[dict]:
     return [shape_engine.decide_one(feed, ctx, shape) for shape in shape_engine.installed_shapes(ctx.components)]
 
 
+def other_make_decisions(feed: feedmod.Feed, ctx: Context, state: State | MakeState) -> list[dict]:
+    """What an update would do for the engine of every other make of card this PC holds an engine for (`other_makes`): the same
+    question `decide_engine` answers for the make this PC runs, asked on that make's own hardware and its own state section."""
+    rows = []
+    for make, hardware in other_makes(ctx):
+        sub = replace(ctx, hardware=hardware)
+        rows.append({"make": make, "title": ec.MAKE_NAMES.get(make, make), "engine": _choose_engine(feed, sub, MakeState(state, make))[0]})
+    return rows
+
+
 NOT_USED_NOTE = ("not installed: this PC has only the engine of a model of its own (see below); the Strata engine, which runs the Qwen models, "
                  "is installed when you start one")
 
@@ -667,6 +709,62 @@ def installed_gpu_makes(root: Path, platform: str | None) -> set[str]:
     except OSError:
         return set()
     return {item.backend for item in found if item.platform == platform and item.backend in GPU_MAKES}
+
+
+def other_makes(ctx: "Context") -> list[tuple[str, dict]]:
+    """(make, hardware) for every OTHER make of card this PC holds an engine for (#8194).
+
+    One update used to keep a single make current: the one this PC resolves to (a saved choice, ``--backend``, else detection), which
+    is right for the engine a start picks (`make_guard`, #3688) but wrong for a PC with an AMD card beside an NVIDIA one - the second
+    card's engine stayed at whatever version it was installed with, for good. Detection says which makes have a card here
+    (``gpu_makes_present``); this also asks which makes have an engine installed, because an update keeps what is here current and
+    never adds a second make on its own (that is a card change, and `make_guard` still says so).
+
+    An explicit ask for a make (``--backend`` on the command line, ``STRATA_ENGINE_BACKEND``) is the person's own decision about
+    which card they are updating, so it stays one make.
+    """
+    hw = ctx.hardware
+    wanted = hw.get("backend")
+    if wanted not in GPU_MAKES or hw.get("backend_source") in ("environment", "requested"):
+        return []
+    cards = set(hw.get("makes") or []) & set(GPU_MAKES)
+    if len(cards) < 2:
+        return []
+    try:
+        installed = installed_gpu_makes(ctx.components, hw.get("platform"))
+    except OSError:
+        return []
+    out: list[tuple[str, dict]] = []
+    for make in GPU_MAKES:
+        if make == wanted or make not in cards or make not in installed:
+            continue
+        try:
+            hardware = detect_hardware({**ctx.environ, ec.ENV_BACKEND: make})
+        except ec.ComponentProblem:
+            continue
+        if hardware.get("backend") != make:
+            continue
+        hardware["backend_source"] = "installed engine"       # the make that already has an engine here; not a change of card
+        out.append((make, hardware))
+    return out
+
+
+def _other_make_steps(ctx: "Context", feed: feedmod.Feed, state: State, engine: bool) -> list[tuple[str, Callable]]:
+    """One engine step per other make of card this PC has an engine for (``other_makes``): kept current, never switched to."""
+    if not engine:
+        return []
+    steps: list[tuple[str, Callable]] = []
+    for make, hardware in other_makes(ctx):
+        sub = replace(ctx, hardware=hardware)                 # a copy: make_guard and the installer write to ctx.hardware
+        mine = ec.MAKE_NAMES.get(make, make)
+
+        def step(sub=sub, make=make, mine=mine) -> dict:
+            try:
+                return update_engine(sub, feed, MakeState(state, make), switch=False)
+            except UpdateError as exc:                        # the card's name belongs in the sentence, not only in the code
+                raise UpdateError(f"the engine for {mine} cards: {exc}", exc.exit_code) from None
+        steps.append(("engine", step))
+    return steps
 
 
 def make_guard(ctx: Context) -> str | None:
@@ -696,7 +794,7 @@ def make_guard(ctx: Context) -> str | None:
             f"from {ec.RELEASES_URL}.")
 
 
-def _choose_engine(feed: feedmod.Feed, ctx: Context, state: State) -> tuple[dict, feedmod.EnginePackage | None]:
+def _choose_engine(feed: feedmod.Feed, ctx: Context, state: State | MakeState) -> tuple[dict, feedmod.EnginePackage | None]:
     refusal = make_guard(ctx)
     if refusal:
         installed, _ = installed_engine(ctx.components, {**ctx.hardware, "backend": next(iter(sorted(installed_gpu_makes(ctx.components, ctx.hardware.get("platform")))), None)})
@@ -844,7 +942,8 @@ def check(ctx: Context, want_engine: bool = False) -> dict:
         feed = open_feed(ctx, state)
         report = {"feed": {"source": ctx.source, "sequence": feed.sequence, "channel": feed.channel, "key_id": feed.key_id,
                            "generated_at": feed.generated_at, "trusted_by": "test key file" if signing.extra_keys_in_effect(ctx.environ) else "built-in keys"},
-                  "engine": decide_engine(feed, ctx, state, want_engine), "shape_engines": shape_decisions(feed, ctx), "control": decide_control(feed, ctx, state),
+                  "engine": decide_engine(feed, ctx, state, want_engine), "shape_engines": shape_decisions(feed, ctx),
+                  "other_makes": other_make_decisions(feed, ctx, state), "control": decide_control(feed, ctx, state),
                   "app": decide_app(feed, ctx), "serving": _serving_or_empty(ctx), "hardware": ctx.hardware}
         state.data["last_check"] = _last_check(ctx, report)
         state.save()
@@ -1719,8 +1818,10 @@ def prune_old_engines(root: Path, *, active: ec.EngineComponent | None, section:
     return removed
 
 
-def update_engine(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
-    """Install the best engine package for this PC if it is newer than the installed one. See the module docstring."""
+def update_engine(ctx: Context, feed: feedmod.Feed, state: State | MakeState, *, switch: bool = True) -> dict:
+    """Install the best engine package for this PC if it is newer than the installed one. See the module docstring.
+    ``switch=False``: the engine of another card make this PC holds - installed and test-started so the next start on that card
+    uses it, but never made the engine in use (that belongs to the make this PC runs: `make_guard`, #3688)."""
     decision, pkg = _choose_engine(feed, ctx, state)
     status = decision["status"]
     result = {"component": "engine", "status": status, "installed_before": decision["installed"], "changed": False}
@@ -1741,6 +1842,12 @@ def update_engine(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
     root = ctx.components
     local = decision.get("installed_locally")
     if local:
+        if not switch:
+            make = ctx.hardware.get("backend") or ""
+            version = (decision.get("offered") or {}).get("version")
+            result.update({"status": "current", "make": make,
+                           "note": f"{version} is already installed for the {ec.MAKE_NAMES.get(make, make)} card"})
+            return result
         return _switch_to_installed(ctx, state, local, result)
     have_makes = installed_gpu_makes(root, pkg.platform)
     if pkg.backend in GPU_MAKES and have_makes and pkg.backend not in have_makes and ctx.hardware.get("backend_source") not in ("environment", "requested", "saved choice"):
@@ -1756,10 +1863,10 @@ def update_engine(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
         if exc.exit_code == 5:
             archive.unlink(missing_ok=True)             # a refused package is not kept for a retry
         raise
-    return _finish_engine_install(ctx, state, pkg, stage_root, staged, archive, result, delete_archive=True)
+    return _finish_engine_install(ctx, state, pkg, stage_root, staged, archive, result, delete_archive=True, switch=switch)
 
 
-def _switch_to_installed(ctx: Context, state: State, folder: str, result: dict) -> dict:
+def _switch_to_installed(ctx: Context, state: State | MakeState, folder: str, result: dict) -> dict:
     """An update to an engine that is already on this computer: nothing is downloaded; it becomes the engine in use and any pin is cleared."""
     from strata_control import engine_library
     idle_gate(ctx)
@@ -1781,10 +1888,13 @@ def _switch_to_installed(ctx: Context, state: State, folder: str, result: dict) 
     return result
 
 
-def _finish_engine_install(ctx: Context, state: State, pkg: feedmod.EnginePackage, stage_root: Path, staged: ec.EngineComponent,
-                           archive: Path, result: dict, *, delete_archive: bool) -> dict:
+def _finish_engine_install(ctx: Context, state: State | MakeState, pkg: feedmod.EnginePackage, stage_root: Path, staged: ec.EngineComponent,
+                           archive: Path, result: dict, *, delete_archive: bool, switch: bool = True) -> dict:
     """The part of an engine install both ways share (a download from the feed, a file the person chose): test-start the staged engine,
-    switch to it, keep the previous one, remove the staging folder. ``archive`` is only deleted when Strata downloaded it."""
+    switch to it, keep the previous one, remove the staging folder. ``archive`` is only deleted when Strata downloaded it.
+    ``switch=False`` is another card's engine: it is tested and placed, but nothing is switched (the engine a start picks belongs to
+    the make this PC runs - `make_guard`), so the new package is simply the one a start on that card picks from now on and the engine
+    in use, its pin and its `rollback` record are untouched."""
     root = ctx.components
     before_installed, _ = installed_engine(root, ctx.hardware)
     before_identity = preset_marks.identity_of(before_installed, _manifest_sha(before_installed.root)) if before_installed else None
@@ -1833,6 +1943,25 @@ def _finish_engine_install(ctx: Context, state: State, pkg: feedmod.EnginePackag
                 dedupe_engine_files(ec.read_manifest(final), root)
             except (ec.ComponentProblem, OSError):
                 pass
+        if not switch:                                   # another card's engine: tested and placed, the switch belongs to the make this PC runs
+            try:
+                placed = ec.read_manifest(final)
+            except (ec.ComponentProblem, OSError):
+                placed = None
+            removed = prune_old_engines(root, active=placed, section=state.section("engine")) if placed is not None else []
+            newest, _ = installed_engine(root, ctx.hardware)
+            state.history({"at": (ctx.now or dt.datetime.now(dt.timezone.utc)).isoformat(), "action": "update-engine-other-make",
+                           "from": before_installed.version if before_installed else None, "to": pkg.version, "ok": True,
+                           "detail": smoke.get("mode")})
+            state.save()
+            if delete_archive:
+                archive.unlink(missing_ok=True)
+            make = ctx.hardware.get("backend") or ""
+            result.update({"changed": True, "status": "updated", "make": make, "installed_after": _engine_view(newest or placed),
+                           "test_start": smoke, "removed": removed})
+            ctx.say("done", f"Engine {pkg.version} for the {ec.MAKE_NAMES.get(make, make)} card is installed: the next start on that card uses it",
+                    component="engine")
+            return result
         ctx.say("switch", f"Switching to engine {pkg.label}", component="engine")
         section = state.section("engine")
         old_pin = section.pop("pinned", None)
@@ -2473,6 +2602,7 @@ def run_update(ctx: Context, *, engine: bool = True, control: bool = True, app: 
         state.save()
         _model_check(ctx, feed, state, engine=engine, control=control)
         steps = ([("engine", lambda: update_engine(ctx, feed, state))] if engine and qwen_engine_wanted(ctx, want_engine) else []) + \
+                _other_make_steps(ctx, feed, state, engine and qwen_engine_wanted(ctx, want_engine)) + \
                 _shape_steps(ctx, feed, engine) + \
                 ([("control", lambda: update_control(ctx, feed, state))] if control else []) + \
                 ([("app", lambda: update_app(ctx, feed))] if app else [])
