@@ -1151,7 +1151,9 @@ Prefill::~Prefill() {
 }
 
 // DFlash2 prompt taps (single stage): staging for the completed output of each tapped layer for the last prompt rows; see include/strata/prefill/prefill.hpp
-bool Prefill::reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err) {
+bool Prefill::reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err, bool block_input) {
+    tap_block_ = block_input;
+    if (block_input) { err = "prefill: block-input DFlash2 taps are not supported on SYCL"; return false; }
     tap_layers_ = layers;
     tap_cap_ = cap_rows;
     if (tap_dev_ != nullptr) return true;
@@ -2710,6 +2712,7 @@ namespace strata::prefill {
 bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                        std::string &err) try {
     err.clear();
+    if (tap_block_ && !tap_layers_.empty()) { err = "prefill: block-input DFlash2 taps are not supported on SYCL"; return false; }
     strata::kprof::phase("prompt");
     Impl& m = *impl_;
     const core::OnDevice on_device(m.device);
