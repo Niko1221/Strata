@@ -6,13 +6,26 @@ engine is rebuilt from the merged source and replaced in place in the installed 
 folders. The desktop, Terminal and re-stamped engine archive are 0.11.2, Control stays 0.8.0 and
 the engine source is upstream's 0.1.74.
 
-**Verified on this PC.** The engine builds serially for `sm_86` (CUDA 13.5, MSVC 14.44.35207):
-`BUILD_OK_AFTER_1_ATTEMPTS`, `strata.exe` 49,343,488 bytes, SHA-256
-`eb6bb78b507ffbf08f4330e5b12dba4c975edd41b9ff7a8f0c1dc0831ed8a80e`, answering `strata 0.1.74`,
-`flash_next` and `qwen4exp qwen35moe`. **Nine** installed engine component folders now hold that
-binary with each manifest re-hashed from disk and a `.bak` of the previous one beside it; 9 of 9
-verified by re-hashing. `tools/check`'s `py-tests` went from 55 collection errors and 7,749 tests
-to 0 errors and 10,038 tests, and the `docs` step is 7/7.
+**Verified on this PC.** Two engine builds, both with CUDA 13.5 and MSVC 14.44.35207:
+
+- **The first build was `sm_86` only** (`BUILD_OK_AFTER_1_ATTEMPTS`, `strata.exe` 49,343,488
+  bytes, SHA-256 `eb6bb78b507ffbf08f4330e5b12dba4c975edd41b9ff7a8f0c1dc0831ed8a80e`), answering
+  `strata 0.1.74`, `flash_next` and `qwen4exp qwen35moe`. That is the binary the GitHub release
+  `v0.11.2` publishes.
+- **It was then rebuilt for both cards on this PC**, `CMAKE_CUDA_ARCHITECTURES=86-real;120-real`
+  (`BUILD_OK_AFTER_1_ATTEMPTS` again): `strata.exe` **85,761,536 bytes**, SHA-256
+  `1bc7b01878b9d5bb5d69e6aae02227b39e9873a41d1aa481aa6ad849714ef472`, and `cuobjdump --list-elf`
+  counts **56 `sm_86` and 56 `sm_120` cubins**, where the `sm_86`-only build has 56 and 0.
+  **Nine** installed engine component folders now hold that binary, each with a `.bak` of the
+  previous one beside it; 9 of 9 re-hashed from disk and 9 of 9 manifest entries match.
+  The engine reports 12 speed switches on the RTX 5060 Ti (Blackwell, `sm_120`) and 17 on the
+  RTX 3080 (Ampere, `sm_86`).
+
+So the engine **installed** on this PC and the engine **published** at the `v0.11.2` tag differ:
+the published archive is the `sm_86`-only one. The mixed build is not published.
+
+`tools/check`'s `py-tests` went from 55 collection errors and 7,749 tests to 0 errors and 10,038
+tests, and the `docs` step is 7/7.
 
 **Published.** The tag [`v0.11.2`](https://github.com/zapabob/Strata/releases/tag/v0.11.2) is on
 this release's commit `0f4f9f7fb`, which `main` now holds: the branch was pushed onto the remote

@@ -15,7 +15,18 @@ This release folds in **official Strata 0.2.26** and keeps every Hakua feature. 
 - The hardware work that came with the release: Intel B70 (Xe2) XMX/DPAS MoE and native MTP, AMD Strix Halo UMA cache and gfx1151 tuning, DGX Spark's aarch64 `strata-q4-lite` package, and `sm_60/61` Q4-OPT stand-in kernels.
 - The security and correctness fixes in the delta, including the Pillow OpenJPEG heap-overflow pin and `__builtin_memcpy` under clang HIP.
 
-**The engine was rebuilt and installed in place.** `strata.exe` is 49,343,488 bytes at `eb6bb78b507ffbf0…`, replaced in the **nine** installed engine component folders (`0.6.9` … `0.11.1`), each manifest re-hashed from disk and each leaving a `.bak` of the previous binary. Only the engine binary changed: the CUDA and MSVC runtime libraries are byte-identical to what 0.11.1 already placed (same CUDA 13.5.37 toolchain, same MSVC 14.44.35207), so they were not re-copied. The app, Control and profiles are untouched. It answers `--version` → `strata 0.1.74`, `--geometry` → `flash_next`, `--families` → `qwen4exp qwen35moe`.
+**The engine was rebuilt for both cards and installed in place.** `strata.exe` is **85,761,536
+bytes** at `1bc7b01878b9d5b…`, built with `CMAKE_CUDA_ARCHITECTURES=86-real;120-real` so it carries
+SASS for **both** GPUs this machine has: the RTX 5060 Ti (Blackwell, `sm_120`) and the RTX 3080
+(Ampere, `sm_86`). `cuobjdump --list-elf` counts **56 `sm_86` and 56 `sm_120` cubins**, where the
+`sm_86`-only build has 56 and 0 — a Blackwell card had no native code at all before. It replaced
+the binary in the **nine** installed engine component folders (`0.6.9` … `0.11.1`), each manifest
+re-hashed from disk and each leaving a `.bak` of the previous binary; 9 of 9 verified. Only the
+engine binary changed: the CUDA and MSVC runtime libraries are byte-identical to what 0.11.1
+already placed (same CUDA 13.5.37 toolchain, same MSVC 14.44.35207), so they were not re-copied.
+The app, Control and profiles are untouched. It answers `--version` → `strata 0.1.74`,
+`--geometry` → `flash_next`, `--families` → `qwen4exp qwen35moe`, and reports 12 speed switches on
+the Blackwell card and 17 on the Ampere one.
 
 **Hakua's own features are all still here.** BasinKV, the Ergo engine, Ling-3.2-Air, Hakua Memory 0.4.0, direct local-GGUF loading, the `qwen4exp`/`q4_lite` shape work and its tokenizer rule, and the looped-transformer entropy guard.
 
@@ -48,6 +59,9 @@ and settings. The published asset is
 `strata-engine-0.11.2-windows-x86_64-cuda-cuda13.tar.gz` (448,405,690 bytes, SHA-256
 `55f3817f4bb60d8fc9afccc3bb64236ed9b20009523df9c338595e65bb8a849e`, also listed in the release's
 `SHA256SUMS.txt`), which holds `strata.exe` and the CUDA 13 / MSVC runtime libraries it needs.
+That published `strata.exe` is **49,343,488 bytes and `sm_86` only**: it carries no Blackwell
+SASS, so on an RTX 5060 Ti it has no native code. The engine installed on this PC is the mixed
+85,761,536-byte build described above; the two differ, and the mixed one is not published.
 
 1. Finish active requests and quit Strata from the system tray.
 2. Check the archive's SHA-256 against the release's `SHA256SUMS.txt` before unpacking it.
