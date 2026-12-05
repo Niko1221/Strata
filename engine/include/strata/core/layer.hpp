@@ -248,6 +248,9 @@ struct QsaState {
     size_t host_allocation_bytes = 0;
     strata::kernels::KvStreamMap map;
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
+    bool idx_pooled_f16 = false;     ///< Metal: pooled indexer keys stored as fp16 (2 B/elem instead of 4 B)
+    int64_t kv_ring_cells = 0;       ///< Metal: MTP draft KV ring capacity in cells (0 = full linear max_cells)
+    int64_t* kv_ring_pos = nullptr;  ///< Metal: logical cell index stored in each physical ring slot [kv_ring_cells] (-1 = empty)
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence

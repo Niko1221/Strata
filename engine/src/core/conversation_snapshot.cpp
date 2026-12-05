@@ -51,7 +51,8 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
         error = "conversation snapshot: invalid K/V geometry";
         return false;
     }
-    const int64_t cells = ((upto + s.page_size - 1) / s.page_size) * s.page_size;
+    const int64_t eff_upto = st.kv_ring_cells > 0 ? std::min(upto, st.kv_ring_cells) : upto;
+    const int64_t cells = ((eff_upto + s.page_size - 1) / s.page_size) * s.page_size;
     const size_t per = st.kv_q4 ? (size_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
                               : (size_t) g.head_dim * (int8_keys ? 1 : 2);
     // Include the moving spare row, not only completed blocks. The checkpoint
@@ -68,12 +69,14 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 #else
     const int fp8 = 0;
 #endif
-    l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated + fp8, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
+    const int fp16_pool = st.idx_pooled_f16 ? 64 : 0;
+    const int ring_kv = st.kv_ring_cells > 0 ? 128 : 0;
+    l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated + fp8 + fp16_pool + ring_kv, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
     using conversation_detail::product;
     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
         !product(l.scales, {(uint64_t) cells, (uint64_t) g.n_head_kv,
                            int8_keys && !st.kv_q4 ? (uint64_t) (g.head_dim / 64) * 2 : 0}) ||
-        !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, sizeof(float)})) {
+        !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, (uint64_t) (st.idx_pooled_f16 ? 2 : sizeof(float))})) {
         error = "conversation snapshot: K/V byte count overflow";
         return false;
     }
@@ -104,9 +107,10 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
 }
 
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
-    if (upto < 0 || upto > st.max_cells || st.n_pages < 0 || l.cells / l.page_size > st.n_pages ||
+    const bool ring_ok = st.kv_ring_cells > 0 && st.kv_mode == 0 && l.cells <= st.kv_ring_cells;
+    if (upto < 0 || upto > st.max_cells || st.n_pages < 0 || (!ring_ok && l.cells / l.page_size > st.n_pages) ||
         st.kv_mode < 0 || st.kv_mode > 2 || st.n_slots <= 0 ||
-        (st.kv_mode == 0 && st.n_slots < st.n_pages) ||
+        (!ring_ok && st.kv_mode == 0 && st.n_slots < st.n_pages) ||
         l.pooled_rows > st.idx_pooled_rows || (st.kv_mode != 0 && !st.host.present())) {
         error = "conversation snapshot: invalid K/V extent or missing authoritative host pool";
         return false;
@@ -428,6 +432,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
     if (!valid(st, l, upto, error)) return false;
+    if (st.kv_ring_cells > 0 && upto > st.kv_ring_cells) unchanged_tokens = 0;
     if (unchanged_tokens < 0 || unchanged_tokens > upto || unchanged_tokens > image.cells) {
         error = "conversation snapshot: invalid unchanged prefix";
         return false;
@@ -450,7 +455,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
-        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
+        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * (st.idx_pooled_f16 ? 2 : 4) : 0)
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
         if (fast_host && i < 4) {
@@ -564,6 +569,15 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
 }
 
 namespace {
+void sync_ring_positions(const QsaState& st, int64_t captured, int64_t upto) {
+    if (st.kv_ring_cells <= 0 || st.kv_ring_pos == nullptr) return;
+    std::fill_n(st.kv_ring_pos, (size_t) st.kv_ring_cells, (int64_t) -1);
+    const int64_t lo = std::max<int64_t>(0, captured - st.kv_ring_cells);
+    const int64_t hi = std::min<int64_t>(captured, upto);
+    const int64_t mask = st.kv_ring_cells - 1;
+    for (int64_t c = lo; c < hi; ++c) st.kv_ring_pos[(size_t) (c & mask)] = c;
+}
+
 // After the authoritative pools were rewritten: the VRAM slots of a streamed state still hold the outgoing
 // conversation, so resolve must refill them before any attention reads (shared by restore and direct copy).
 bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
@@ -659,6 +673,12 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     }
     bool resident = false;
     if (!copy_residency(from, to, g, queued, resident, error)) return false;
+    if (to.kv_ring_cells > 0 && to.kv_ring_pos != nullptr) {
+        if (from.kv_ring_pos != nullptr && from.kv_ring_cells == to.kv_ring_cells)
+            std::copy_n(from.kv_ring_pos, (size_t) to.kv_ring_cells, to.kv_ring_pos);
+        else
+            sync_ring_positions(to, upto, upto);
+    }
     if (resident) {
         const auto status = cudaGetLastError();
         if (status == cudaSuccess) return true;
@@ -682,6 +702,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     if (slot != nullptr) {
         for (size_t i = 0; i < src.size(); ++i)
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
+        sync_ring_positions(st, upto, upto);
         return refresh_residency(st, g, upto, error);
     }
     if (park_host_memcpy_on() && st.kv_mode != 0) {
@@ -697,12 +718,14 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
         if (!src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
             })) return false;
+        sync_ring_positions(st, upto, upto);
         return refresh_residency(st, g, upto, error);
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
+    sync_ring_positions(st, upto, upto);
     return refresh_residency(st, g, upto, error);
 }
 
@@ -715,8 +738,11 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         return false;
     }
     if (!conversation_kv_validate(image, st, g, captured, index, error)) return false;
+    // When a fixed-size draft ring wrapped past kv_ring_cells, physical slots hold [captured - ring, captured)
+    // modulo ring rather than linear [0, upto); copy the whole ring image and record which cells < upto survived.
+    const int64_t copy_upto = (st.kv_ring_cells > 0 && captured > st.kv_ring_cells) ? captured : upto;
     Layout l{};   // the prefix's extent; validation above checked the image against the captured one
-    if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
+    if (!layout(st, g, copy_upto, index, l, error) || !valid(st, l, copy_upto, error)) return false;
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     for (size_t i = 0; i < src.size(); ++i)
@@ -728,6 +754,7 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     if (slot != nullptr) {
         for (size_t i = 0; i < src.size(); ++i)
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
+        sync_ring_positions(st, captured, upto);
         return refresh_residency(st, g, upto, error);
     }
     if (park_host_memcpy_on() && st.kv_mode != 0) {
@@ -743,12 +770,14 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         if (!src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
             })) return false;
+        sync_ring_positions(st, captured, upto);
         return refresh_residency(st, g, upto, error);
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
+    sync_ring_positions(st, captured, upto);
     return refresh_residency(st, g, upto, error);
 }
 
