@@ -1,0 +1,54 @@
+#pragma once
+// N-stage 2-parity overlapped pipeline scheduling helpers for --pipeline-windows 2 + STRATA_SPLIT_OVERLAP=1.
+//
+// With two window parities and distinct-GPU non-cyclic stages [0, n_stages), at most one window per parity traverses
+// each boundary at once. Tracking per-stage front launch and completion bitmasks lets window A advance cleanly through
+// all front stages [0, n_stages - 1) and enter the last stage without stalling between boundaries, while window B
+// follows behind A one completed front stage at a time.
+
+#include <cstdint>
+
+namespace strata::core {
+
+inline constexpr int kMaxOverlapStages = 32;
+
+inline bool pl_overlap_allowed(bool overlap_asked, bool pipe, int pipeline_windows, int n_stages, bool cyc_split,
+                               bool distinct_stage_devs) noexcept {
+    return overlap_asked && pipe && pipeline_windows >= 2 && n_stages >= 2 && n_stages <= kMaxOverlapStages &&
+           !cyc_split && distinct_stage_devs;
+}
+
+inline bool pl_front_can_launch_a(bool a_ready, int a_fl_next, uint32_t a_fl_mask, int pl_nf, bool pl_overlap,
+                                  bool doomed) noexcept {
+    return a_ready && a_fl_next >= 0 && a_fl_next < pl_nf && !doomed && (pl_overlap || a_fl_mask == 0u);
+}
+
+inline bool pl_front_can_launch_b(bool b_ready, int b_fl_next, uint32_t b_fl_mask, uint32_t a_done_mask, int pl_nf,
+                                  int spec_depth, bool pl_overlap, bool doomed) noexcept {
+    return b_ready && b_fl_next >= 0 && b_fl_next < pl_nf && b_fl_next < spec_depth && !doomed &&
+           (pl_overlap || b_fl_mask == 0u) && ((a_done_mask & (1u << b_fl_next)) != 0u);
+}
+
+inline bool pl_last_stage_can_launch_a(bool ending, int a_fl_next, bool a_finished, bool a_s1, int pl_nf,
+                                       bool pl_overlap) noexcept {
+    if (ending || a_s1) return false;
+    return pl_overlap ? (a_fl_next == pl_nf) : a_finished;
+}
+
+inline bool pl_b_ready_for_verdict_l1(bool pl_overlap, bool b_s1, int b_fl_next, int pl_nf) noexcept {
+    return pl_overlap && !b_s1 && b_fl_next == pl_nf;
+}
+
+inline void pl_mark_front_launched(uint32_t& fl_mask, int& fl_next, int st) noexcept {
+    fl_mask |= (1u << st);
+    fl_next = st + 1;
+}
+
+inline bool pl_mark_front_done(uint32_t& fl_mask, uint32_t& done_mask, int& fr, int st, int pl_nf) noexcept {
+    fl_mask &= ~(1u << st);
+    done_mask |= (1u << st);
+    while (fr < pl_nf && (done_mask & (1u << fr)) != 0u) ++fr;
+    return fr == pl_nf;
+}
+
+}  // namespace strata::core
