@@ -74,14 +74,19 @@ tar -czf D:\Strata\builds\strata-engine-0.11.3-windows-x86_64-cuda-cuda13.tar.gz
   Before the fix: 5 passed / 2 failed (release manifest missing the 0.11.3 installer name; the
   restored research file was not allowlisted).
 - `tools/release_manifest.py --check`: exit 0 after the asset and historical-entry corrections.
+- `app/host`: `npm run typecheck` exit 0, announced as `strata@0.11.3`.
+- Anonymous readback (no token) from `releases/download/v0.11.3a`: `SHA256SUMS.txt` (120 B) and
+  the 467,484,202-byte tarball both downloaded; the downloaded tarball's SHA-256 is
+  `b3afde88694d40aac3edf5576b1acc78d18b9308b66975446c86ba78caaf3c8c`, matching the published
+  checksum, and its seven entries are the expected bare file names.
 - Installed engines re-hashed from `%LOCALAPPDATA%\Strata` this round: main **9/9** at 85,761,536 B,
   q4_lite **1/1** at 86,620,160 B, inkling2 **7/7** at 14,109,696 B, all matching the three SHAs
   above.
 - Version sources read back: `VERSION`, host/desktop `package.json`, `PRODUCT_VERSION` and
   `release.json` tag all 0.11.3 / v0.11.3.
-- `py-tests`: **no result**. The run started 13:48, still had a live pytest process at 14:29 with
-  817 s CPU time and an empty log, and its checker timeout (3,600 s) had not fired. It is not
-  reported as passed or failed.
+- `py-tests`: **FAILED by timeout**, not by an assertion. The run started 13:48 and the checker
+  stopped it at its 3,600-second limit; the log reports `FAILED in py-tests (1): timeout`, with
+  0 steps passed. It is not reported as passing.
 - Playwright E2E: **not re-run** in this round. The two delegated runs failed with provider
   HTTP 429; no bounded E2E evidence exists.
 

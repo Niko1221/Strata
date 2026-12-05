@@ -41,8 +41,8 @@ runtime libraries. No desktop installer is published.
 problems after the version and asset bump. A restored fork research note was added to
 `tools/no_ggml_allowlist.txt`: it describes a runtime in prose and holds no llama.cpp code.
 
-**Not verified.** `py-tests` did not produce a result while the release was prepared: the suite was
-still running after 36 minutes, with its own 3,600-second timeout not yet fired. The bounded
+**Not verified.** `py-tests` failed by timeout at the checker's 3,600-second limit, with no
+assertion failure reported and 0 steps passed. The bounded
 Playwright E2E was not re-run after the earlier memory-exhausted attempt. No chat turn on real
 weights. The Qwen4 trunk-split tool still drops `nextn_predict_layers`, so a locally split
 `trunk40.gguf` is refused by the engine; the unmodified published GGUFs are unaffected. The 51

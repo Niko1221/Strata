@@ -47,7 +47,7 @@ The published GGUFs carry `block_count = 41`: 40 trunk layers plus one in-file M
 ## Not verified, and not claimed
 
 - **No chat turn on real weights** in this round. Engine builds, installs, docs and static checks are verified; model generation is not.
-- **`py-tests` did not complete** while this release was prepared: the suite was still running after 36 minutes and its own 3,600-second timeout had not yet fired. It is not reported as passing.
+- **`py-tests` failed by timeout**, not by an assertion: the checker stopped the run at its 3,600-second limit with 0 steps passed. It is not reported as passing.
 - **The bounded Playwright E2E was not re-run** in this round. An earlier unconstrained run exhausted memory and was stopped; the follow-up run could not be started. No E2E result is claimed.
 - The 51 both-sides-changed files from the 0.2.26 intake still hold the fork's bytes; upstream 0.2.27 changed no engine sources, so nothing new was lost. `prefill.cpp` and `generate.cpp` remain fork-owned by decision — a three-way was attempted and both results failed to build. The full list is in `_docs/2026-12-05_upstream-026-3way-merge_OpenCode.md` §9.
 - `releaseQualified=false`. No app-level release gates were run and the installers and CUDA components remain unsigned.
