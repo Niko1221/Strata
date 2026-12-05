@@ -256,9 +256,9 @@ aggregate, 50.4-53.9 per stream - slightly *worse* than the automatic split's st
 refused on a layer split ("the pipelined groups run no slot drafts") and measured 315.7.  Both stay off.
 
 **DFlash2.** The RadixArk/Qwen4-35B-A3B-Dflash2 checkpoint (395M, 5 GQA layers, taps [19,23,27,31,35], width 8)
-packs with the existing `tools/dflash2_pack.py`: 81 tensors, 539.4 MB, taps carried in the pack and read by
+packs with the existing `terminal/tools/dflash2_pack.py`: 81 tensors, 539.4 MB, taps carried in the pack and read by
 `df2.tap_layers()`.  Section 13 has the server keys, the corrected block-input tap and the engine geometry port
-that still blocks it; the numbers above are raw decode, no slot drafting.
+(landed opt-in, with its measurements); the numbers above are raw decode, no slot drafting.
 
 ## 12. 16 x 128K profile (more users, same aggregate KV)
 
@@ -293,7 +293,7 @@ The even mix is the best writer experience: eight readers prefilling serially wh
 writers nothing (35+ tok/s each, above the all-decode 30.6-33.4), and every reader still reads at 5.2-6.1K tok/s.
 Fewer writers buy much faster per-stream decode (4+12: 78-80 tok/s). This is the profile to optimize for.
 
-## 13. DFlash2 through the server: a config-chosen pack, the Qwen4 tap, and what still blocks it
+## 13. DFlash2 through the server: a config-chosen pack, the Qwen4 tap, and the geometry port
 
 Since this section was first written the server takes a run config's own drafter (strata_control/drafting.py):
 `"drafting": "dflash2"` with either `"draft_model": "<path>"` or
@@ -313,12 +313,47 @@ GemmaRMSNorm, immediately before attention, shape [tokens, 2048] - vLLM captures
 the verifier's `mixed` buffer of layer `target + 1` and shifts the layer split's per-stage share and slot0 with it.
 The Metal engine refuses the flag (its window writes output taps only).
 
-**What still blocks the Qwen4 drafter in Strata's engine (not fixed here):** `Dflash2Drafter::load` refuses the
-pack's geometry outright - `NH_ != 32 || NKV_ != 8 || HD_ != 128 || rank_ != 256 || N_ != 2560` - and that is not a
-conservative check: the attention kernel is written for 8 K/V heads x 4 query heads (32 queries) and the ring log's
-activation row is 2560 bytes.  The Qwen4 pack is 16 heads / 2 K/V heads / hidden 2048.  Running it needs a second
-kernel instantiation (64 queries per K/V head, a 2048-byte log row), a port, not a flag.  So a Qwen4 config now
-reaches the engine with the right flags and fails there with the engine's own message until that port lands.
+**The Qwen4 geometry port (q4_lite builds).**  `Dflash2Drafter::load` checks the pack against the build:
+Flash-Next (32 heads, 8 K/V heads, hidden 2560) on the default geometry, Qwen4 (16 heads, hidden 2048) on q4_lite,
+and the engine checks that the drafter's hidden width is the model's.  The attention kernels keep 4 query heads per
+K/V head: `terminal/tools/dflash2_pack.py` repeats each of the checkpoint's 2 K/V heads (k_proj / v_proj rows, order
+kv0 kv0 kv1 kv1) and writes `kv_heads 4` and `kv_dup 2` (so query head h still meets real K/V head h / 8), and the
+kernels' query row width is `kDf2Nh` (16 on q4_lite, 32 otherwise).  The convolution offsets and the ring log's row
+(N codes + N/32 scales) come from the pack's width.  A lookup window longer than the 8-row block (the 16-token
+windows of section 14) enters the drafter as context first, then the newest 8 rows draft.  The Flash-Next build's
+kernels and checks are unchanged.  The pack: 545 MB (Q8_0), 629 MiB of VRAM with its buffers, no MTP layer loaded
+(`--draft-fallback none`), so the 10,240 expert slots stay as they are.
+
+Opt-in: `--draft dflash2 --draft-model PACK --draft-tap block-input` (or the run config keys above); the lookup
+defaults of section 14 apply with it too (not with `--draft auto`).  Home 3090 at 350 W, greedy, 512 tokens, one
+binary, median of 3 with alternating arm order, against the MTP defaults:
+
+| Row | MTP | DFlash2 | Change | DFlash2 tokens / round |
+| --- | ---: | ---: | ---: | ---: |
+| code from scratch | 291.7 | **335.5** | +15.0% | 3.07 (MTP 2.45) |
+| prose | 242.9 | **257.8** | +6.1% | 2.13 (MTP 1.81) |
+| rename edit | 528.5 | **539.8** | +2.1% | 12.63 (MTP 11.77) |
+| refactor edit | **419.9** | 386.8 | -7.9% | 5.33 (MTP 6.13) |
+
+DFlash2's outputs were the same in all three runs of every row; the rename edit's equals the MTP's (and plain decode's).
+Through the server (Strata's own `bench run`, temperature 1.0, thinking prompts, rented 3090 at 320 W, n = 3, the run
+config keys above): decode 267.8 / 224.3 / 228.1 -> 296.9 / 267.0 / 263.1 tok/s (short / 4K / 16K prompts), prompt
+speed unchanged, a 75K-token request served at `--vram-reserve-mib 64`.  The server starts DFlash2 with its own window rule
+(`--spec 6 --draft-conf 0.35`, strata_control/drafting.py); the CLI's greedy best (`--spec 4`, min-p 0.50) measured lower there
+under sampling (254.4 / 235.5 / 231.1), so the server's rule stays.  That reserve needs the prefill fix f1ac746a6
+(the int8 experts' activations planned with the prompt buffers): without it a long prompt can end with "prefill: int8
+experts: no memory for the activations", with or without DFlash2.
+
+The refactor row loses on DFlash2's own text, and the cause is the text, not the drafter: DFlash2's greedy output words one passage differently (a near-tie the
+different window sizes settle the other way), and that wording copies less from the prompt.  On the same text
+(`--spec-follow`) DFlash2 is ahead on both wordings: 412.3 -> 418.9 on the MTP's text, 371.6 -> 381.9 on its own.
+Windows wider than the MTP's 4 lose (window of 8: more tokens per round, fewer tokens per second, the verify cost of
+the wider window), so `--spec` stays 4.  Drafting costs 1.05 ms a round.  Quality: `tools/quant_quality.py` gives the
+same file byte for byte as the MTP's drafted read (KL 0.04507, p99 0.782, top-1 93.45%, perplexity 6.343 vs 6.373):
+the teacher-forced read does not depend on the drafter.  Greedy outputs of the four rows: no loops (distinct 4-grams
+0.857 / 0.992 / 0.923 / 0.974 for code / prose / rename / refactor, MTP 0.878 / 1.000 / 0.923 / 0.971; the longest
+repeated stretch 10 tokens, MTP 9).  Drafted output may differ from plain decode and between drafters; plain decode is
+deterministic and untouched.
 
 **The vLLM Qwen4 notes that do not apply to Strata:** the draft K/V is already a fixed ring (`kRing` 2064 slots per
 layer, ~84 MB total, independent of the context; the "1520 MiB of draft head and buffers" in the old log is the

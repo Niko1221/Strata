@@ -5290,9 +5290,11 @@ int main(int argc, char** argv) {
         // Qwen4 on the 16-row build, every card sm_86 (the measured card; STRATA_SM86_PERF=0 keeps them off): lookup windows of 8 or 16
         // tokens beside the MTP's (with --lookup-long-match's default 8 below).  On a 3090 at 350 W: rename edit 422.7 (upstream) ->
         // 528.7 tok/s, refactor 346.9 -> 419.8; code and prose have no long matches (window choice unchanged there).  Drafts only: quality
-        // per the speculation rule (quant_quality identical to upstream's drafted configs).  --lookup-max-t 0 turns it off.
+        // per the speculation rule (quant_quality identical to upstream's drafted configs).  --lookup-max-t 0 turns it off.  With --draft dflash2
+        // too (rename edit 416 -> 528 tok/s on the rental 3090 with them; a lookup window longer than the block enters the drafter as context
+        // first, Dflash2Drafter::draft_launch); --draft auto (serve, both drafters) keeps the old rule: not measured.
         if (!env_off && cards_sm86 && strata::core::q4_opt_enabled() && strata::kernels::kVerifyMaxT >= 16 && o.suffix_draft > 0 &&
-            o.spec >= 2 && !multi_gpu && o.layer_split.empty() && o.batch <= 1 && o.draft != "dflash2" && o.lookup_chain == 0) {
+            o.spec >= 2 && !multi_gpu && o.layer_split.empty() && o.batch <= 1 && !o.draft_auto && o.lookup_chain == 0) {
             o.lookup_max_t = 16;
             if (o.lookup_sizes.empty()) o.lookup_sizes = "8,16";
         }
@@ -8705,6 +8707,12 @@ int main(int argc, char** argv) {
             if (why == nullptr) {
                 if (df2.load(o.draft_model, multi_gpu && last_st != nullptr && !df2_first ? last_st->dev : 0, err)) {
                     use_df2 = true;
+                    // the drafter shares the model's embedding and head and reads its hidden rows as taps: its width must be the model's
+                    if (df2.n_embd() != (int) g.n_embd) {
+                        std::fprintf(stderr, "strata generate: --draft-model %s is a drafter of hidden width %d; this model's is %d\n",
+                                     o.draft_model.c_str(), df2.n_embd(), (int) g.n_embd);
+                        return 1;
+                    }
                     // --draft-tap block-input reads the NEXT layer's input, so every pack tap needs a layer after it; the drafter allocated a landing row
                     // for each tap and the verifier must keep exactly those (core/tap_plan.hpp).  A pack whose last target layer is the model's last-but-one
                     // cannot be served this way: said once, and the start ends rather than the drafter silently reading a stale tap row.
