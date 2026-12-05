@@ -1546,6 +1546,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
                                                                   const int32_t* __restrict__ steps, int n_kv_heads,
                                                                   int page_size, float scale_log2,
                                                                   float* __restrict__ attn, int cap) {
+#if STRATA_PA_VOLTA   // the sm_70 image only: the sm_75+ and sm_6x images of this file keep an empty kernel (the host launches it on sm_70 alone)
     extern __shared__ __align__(16) unsigned char smem_raw[];
     Smem70<KV_MODE>& S = *reinterpret_cast<Smem70<KV_MODE>*>(smem_raw);
     const int qi = blockIdx.x, kvh = blockIdx.y;
@@ -1868,6 +1869,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
                         make_float2(acc[rb][nt][i] * inv, acc[rb][nt][i + 1] * inv);
                 }
         }
+#endif  // STRATA_PA_VOLTA
 }
 
 template <int KV_MODE>
