@@ -6729,7 +6729,7 @@
    ],
    "parse": "int",
    "default_state": null,
-   "code_default": null,
+   "code_default": "12 with --draft dflash2 on sm_86 (every card 8.6, STRATA_SM86_PERF not 0) in the q4_lite build with STRATA_Q4_OPT on; 0 elsewhere on CUDA; 8 on Metal",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],

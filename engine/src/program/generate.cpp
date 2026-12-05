@@ -252,6 +252,22 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
 #include <unordered_map>
 #include <vector>
 
+namespace {
+// --draft dflash2's lookup hybrid on CUDA (the series' card rule, cards_sm86 below): a suffix match of >= 12 tokens defers the DFlash2 draft and the round takes the lookup window
+// (spec/window_rule.hpp skip_draft_for_lookup; STRATA_DF2_LOOKUP_SKIP=0 turns it off).  Measured only on sm_86 with the q4_lite build's
+// STRATA_Q4_OPT on (rent3090, 350 W, greedy, 3 rounds): elsewhere 0, today's DFlash2.  The target's verify is unchanged; only which
+// drafter proposes a round changes.
+inline bool g_df2_cards_sm86 = false;   // cards_sm86 (main's card rule: every visible card 8.6 and STRATA_SM86_PERF not 0), set once at startup
+inline int df2_skip_default() {
+#if defined(STRATA_GPU_METAL)
+    return 8;
+#else
+    static const int v = g_df2_cards_sm86 && strata::core::q4_opt_enabled() ? 12 : 0;
+    return v;
+#endif
+}
+}  // namespace
+
 // STRATA_DF2_TAP_DUMP=FILE (research, off by default): every prompt tap batch the DFlash2 context takes is appended to FILE as
 // int64 pos0, int64 rows, then rows x floats_per_row float32 (the tap rows [rows][taps][n_embd]), for the layer-major / chunk-major
 // equivalence test (DF-08).  Nothing runs without the variable.
@@ -4668,6 +4684,7 @@ int main(int argc, char** argv) {
                 strata::core::apply_spec_adapt_default(m0, n0);
                 const char* s86 = std::getenv("STRATA_SM86_PERF");
                 cards_sm86 = m0 == 8 && n0 == 6 && !(s86 != nullptr && s86[0] == '0');
+                g_df2_cards_sm86 = cards_sm86;
             } else if (nd > 1) {
                 // #6423: mixed-arch multi-GPU split (e.g. RTX 5090 sm_120 + RTX 3090 sm_86): apply_nv_defaults was
                 // skipped above (`!same`), and direct strata::sm120_default() gates must also stay off unless the user
@@ -23676,7 +23693,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_GPU_METAL)
             const int df2_skip_min = strata::spec::df2_lookup_skip_min(8);
 #else
-            const int df2_skip_min = strata::spec::df2_lookup_skip_min(0);
+            const int df2_skip_min = strata::spec::df2_lookup_skip_min(df2_skip_default());
 #endif
             bool df2_deferred = false;
             int dfr_n = 0;
@@ -26177,7 +26194,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_GPU_METAL)
         const int df2_skip_min = strata::spec::df2_lookup_skip_min(8);
 #else
-        const int df2_skip_min = strata::spec::df2_lookup_skip_min(0);
+        const int df2_skip_min = strata::spec::df2_lookup_skip_min(df2_skip_default());
 #endif
         bool df2_deferred = false;
         int dfr_n = 0;
