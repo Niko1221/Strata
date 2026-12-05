@@ -34,6 +34,7 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/defaults_026.hpp"
+#include "strata/core/q4_opt.hpp"
 #include "s26_tsum.cuh"
 #if !defined(__HIPCC__)
 #include "q8_1_il.cuh"
@@ -1580,20 +1581,31 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
 // 32 it, the same two ints), adds F::apply's values in the same order per (column, row), and the cross-warp sum and xor
 // tree are the default's, so every output is bitwise the default kernel's (and so a single-column call's).
 // Taken for 2..4 columns, n_in a multiple of 1024 (2..8 x 1024) and an even n_out, not with STRATA_TSUM (another
-// reduction; STRATA_B6_MMVQ_ROWS has no Q8_0 kernel, b6_launch declines it first).  Device code for sm_70 only (an
-// empty kernel elsewhere, never launched: q8_v70_on asks for compute capability 7.0).
-template<typename F, int NCOLS, int NIT>
+// reduction; STRATA_B6_MMVQ_ROWS has no Q8_0 kernel, b6_launch declines it first).  Device code for sm_70 and sm_86 only
+// (an empty kernel elsewhere, never launched: q8_v70_on asks for compute capability 7.0 or 8.6).
+//
+// sm_86 (RTX 3090) with the Qwen4 path (q4_opt_enabled) takes it by default (STRATA_Q8_V70=0 turns it off): the Qwen4-35B-A3B
+// UD-IQ4_XS Q8_0 projections at 2-4 columns run 0.3-3.2 us a call faster (attn_q 2048 -> 8192 T4 26.3 -> 23.1 us, shexp
+// 2048 -> 512 T4 5.3 -> 4.0), MTP decode +1.1-1.3%.  PAIR: blocks n_out / 2.. compute the same rows of w2 into y2, as
+// native_mmvq_pair's kernel (each row's sums are its own, so a row's bits do not depend on the pairing or rows a block).
+template<typename F, int NCOLS, int NIT, bool PAIR = false>
 __launch_bounds__(WARPS * WARP, 4)
-__global__ void q8_v70_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x, float* __restrict__ y,
-                              int n_in, int n_out) {
+__global__ void q8_v70_kernel(const typename F::Block* __restrict__ w_, const Q81Block* __restrict__ x, float* __restrict__ y_,
+                              int n_in, int n_out, const typename F::Block* __restrict__ w2 = nullptr, float* __restrict__ y2 = nullptr) {
     static_assert(F::BPI == 32 && F::T == 4, "the Q8_0 traits' thread layout");
     static_assert(NCOLS >= 2 && NCOLS <= 4 && NIT >= 2 && NIT <= 8, "q8_v70_launch's instantiations");
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 700
-    (void) w; (void) x; (void) y; (void) n_in; (void) n_out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 700 && __CUDA_ARCH__ != 860
+    (void) w_; (void) x; (void) y_; (void) n_in; (void) n_out; (void) w2; (void) y2;
 #else
     constexpr int ROWS = 2;
+    const typename F::Block* w = w_;
+    float* y = y_;
+    int bxi = int(blockIdx.x);
+    if constexpr (PAIR) {
+        if (bxi >= n_out / ROWS) { bxi -= n_out / ROWS; w = w2; y = y2; }
+    }
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
-    const int row0 = ROWS * int(blockIdx.x);
+    const int row0 = ROWS * bxi;
     const int blocks_per_row = n_in / F::DIV;
     const int x_stride = n_in / Q8K;
     const int kqs = F::kqs(tid);
@@ -1633,22 +1645,27 @@ __global__ void q8_v70_kernel(const typename F::Block* __restrict__ w, const Q81
     }
 #endif
 }
+int g_q8v_force = -1;   // native_mmvq_set_q8_unroll (tests): 0 / 1 forces the unrolled Q8_0 kernel off / on (its shapes only)
 bool q8_v70_on() {
-    static const bool env = [] { const char* v = std::getenv("STRATA_Q8_V70"); return v != nullptr && std::atoi(v) != 0; }();
-    if (!env) return false;
-    static int per_dev[16];   // 0 unknown, 1 no, 2 yes
+    // STRATA_Q8_V70 unset: sm_86 with the Qwen4 path; =0: off everywhere; any other value: Volta (sm_70) opt-in (sm_86 keeps
+    // its rule: a switch never widens the measured configuration)
+    static const int env = [] { const char* v = std::getenv("STRATA_Q8_V70"); return v == nullptr ? -1 : std::atoi(v) != 0 ? 1 : 0; }();
+    if (g_q8v_force == 0 || (g_q8v_force < 0 && env == 0)) return false;
+    static int cap[16];   // the cards whose device code has the kernel: 0 unknown, 1 none, 2 sm_70, 3 sm_86
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) { cudaGetLastError(); return false; }
-    if (!per_dev[dev]) {
+    if (!cap[dev]) {
         int maj = 0, mnr = 0;
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        per_dev[dev] = ok && maj == 7 && mnr == 0 ? 2 : 1;
-        if (per_dev[dev] == 2) std::fprintf(stderr, "strata: STRATA_Q8_V70=1: the unrolled Q8_0 GEMV for 2-4 columns on CUDA%d "
-                                                    "(bitwise the default kernel)\n", dev);
+        cap[dev] = !ok ? 1 : (maj == 7 && mnr == 0) ? 2 : (maj == 8 && mnr == 6) ? 3 : 1;
+        if (cap[dev] == 2 && env == 1) std::fprintf(stderr, "strata: STRATA_Q8_V70=1: the unrolled Q8_0 GEMV for 2-4 columns on CUDA%d "
+                                                            "(bitwise the default kernel)\n", dev);
     }
-    return per_dev[dev] == 2;
+    if (cap[dev] == 1) return false;
+    if (g_q8v_force == 1 || (env == 1 && cap[dev] == 2)) return true;   // tests; Volta's opt-in
+    return cap[dev] == 3 && strata::core::q4_opt_enabled();   // sm_86 (unset or =1): the measured rule, the Qwen4 path only
 }
 template<typename F, int NCOLS>
 bool q8_v70_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s) {
@@ -1672,6 +1689,17 @@ bool q8_v70_launch(const typename F::Block* w, const Q81Block* x, float* y, int 
         }
         return true;
     }
+}
+// native_mmvq_pair's form: two Q8_0 matrices of one shape on one input (n_in 2048 or 4096, 2-4 columns)
+template<int NCOLS>
+bool q8_v70_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x, float* y1, float* y2, int n_in, int n_out,
+                        cudaStream_t s) {
+    using F = SmallTraits<Q80Block, 8>;
+    if (s26_tsum_on() || n_out % 2 != 0 || (n_in != 2048 && n_in != 4096) || !q8_v70_on()) return false;
+    const dim3 threads(WARP, WARPS), blocks{unsigned(n_out)};   // n_out / 2 blocks a matrix
+    if (n_in == 2048) q8_v70_kernel<F, NCOLS, 2, true><<<blocks, threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
+    else q8_v70_kernel<F, NCOLS, 4, true><<<blocks, threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
+    return true;
 }
 #endif
 template<typename F, int NCOLS>
@@ -2353,11 +2381,18 @@ int il_pf_env() {
     return env;
 }
 int il_pf_table(int type, int ncols, int n_out);   // the sm_80 table below: pf << 4 | rows, 0 = today's kernel and table
+int il_pf_86_q4(int type, int ncols, int n_out);   // the sm_86 Qwen4 cells below (default with the Qwen4 path; =0 off)
 // the variant of one launch (g_il_pf, else STRATA_MMVQ_IL_PF: 0 / unset today's kernel, 1 the measured table, 2-6 that
 // variant for every type and shape), and with the table its rows a warp (0: the rows table's)
 int il_pf_for(int type, int ncols, int n_out, int* rows) {
     *rows = 0;
     if (g_il_pf >= 0) return g_il_pf;
+    static const bool env_set = std::getenv("STRATA_MMVQ_IL_PF") != nullptr;
+    if (!env_set) {   // unset: the sm_86 Qwen4 cells (0 elsewhere: today's kernel)
+        const int t = il_pf_86_q4(type, ncols, n_out);
+        *rows = t & 15;
+        return t >> 4;
+    }
     const int env = il_pf_env();
     if (env != 1) return env;
     const int t = il_pf_table(type, ncols, n_out);
@@ -3683,6 +3718,14 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     const auto* b = static_cast<const Q80Block*>(w2);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
+#if !defined(__HIPCC__)
+    switch (ncols) {   // the unrolled kernel (q8_v70_on: Volta opt-in, sm_86 with the Qwen4 path), bitwise this one
+        case 2: if (q8_v70_pair_launch<2>(a, b, x, y1, y2, n_in, n_out, s)) { launch_check(); return true; } break;
+        case 3: if (q8_v70_pair_launch<3>(a, b, x, y1, y2, n_in, n_out, s)) { launch_check(); return true; } break;
+        case 4: if (q8_v70_pair_launch<4>(a, b, x, y1, y2, n_in, n_out, s)) { launch_check(); return true; } break;
+        default: break;
+    }
+#endif
     switch (ncols) {
         case 2: q8_0_pair_launch<2>(a, b, x, y1, y2, n_in, n_out, s); break;
         case 3: q8_0_pair_launch<3>(a, b, x, y1, y2, n_in, n_out, s); break;
@@ -4164,7 +4207,16 @@ int il_cc() {
     }
     return cc[dev];
 }
-int il_rows(int type, int ncols, int n_out) { return native_mmvq_il_rows_for(il_cc(), type, ncols, n_out); }
+int il_rows(int type, int ncols, int n_out) {
+    // the sm_86 Qwen4 cells carry their own rows (a cell may take the interleaved kernel where the rows table has 0,
+    // e.g. the Q6_K head at 2 columns); STRATA_MMVQ_IL_PF set (=0 included) keeps the rows table
+    static const bool pf_env_set = std::getenv("STRATA_MMVQ_IL_PF") != nullptr;
+    if (!pf_env_set) {
+        const int t = il_pf_86_q4(type, ncols, n_out);
+        if (t != 0) return t & 15;
+    }
+    return native_mmvq_il_rows_for(il_cc(), type, ncols, n_out);
+}
 int il_pf_table(int type, int ncols, int n_out) {
     const int cc = il_cc();
     if ((cc != 80 && cc != 70) || ncols < 2 || ncols > 8) return 0;   // CMP 170HX (sm_80) and V100 (sm_70)
@@ -4182,10 +4234,35 @@ int il_pf_table(int type, int ncols, int n_out) {
     }
     return 0;
 }
+// sm_86 (RTX 3090), the Qwen4-35B-A3B UD-IQ4_XS dense Q5_K shapes only (attn_gate 2048 -> 4096, class 2; attn_qkv
+// 2048 -> 8192, class 3), back-to-back calls, median of 3 passes, every variant x rows 1/2/4 checked bitwise against today's:
+//   2 columns: variant 4 (pf 0, 5 loads, exact) qkv 19.5 -> 17.0 us, gate 10.6 -> 9.8
+//   3 columns: today's kernel (no variant or rows count beat it)
+//   4 columns: variant 6 (pf 0, 4 loads)          qkv 22.2 -> 20.4 us, gate 13.6 -> 12.3
+// Only with the Qwen4 path on (q4_opt_enabled) and STRATA_MMVQ_IL_PF unset; STRATA_MMVQ_IL_PF=0 is today's kernel again.
+// and the verify LM head (Q6_K 2048 -> 248320, class 4), one call each, median of 3: variant 3 at 2 rows a warp,
+//   2 columns 555 -> 483 us (today: b6_mmvq_rows, STRATA_B6_MMVQ_ROWS=1), 3 columns 534 -> 490, 4 columns 561 -> 511
+// (b6 is bitwise the default exact layout, the interleaved kernels bitwise native_mmvq: the same bits throughout)
+constexpr IlPf kIlPf_86_q4[] = {
+    {13, {{0, 0, 0x41, 0x41, 0}, {0, 0, 0, 0, 0}, {0, 0, 0x61, 0x61, 0}}},   // Q5_K
+    {14, {{0, 0, 0, 0, 0x32}, {0, 0, 0, 0, 0x32}, {0, 0, 0, 0, 0x32}}},      // Q6_K (the head)
+};
+int il_pf_86_q4(int type, int ncols, int n_out) {
+    if (ncols < 2 || ncols > 4 || !strata::core::q4_opt_enabled() || il_cc() != 86) return 0;
+    const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
+    for (const IlPf& t : kIlPf_86_q4)
+        if (t.type == type) return t.v[ncols - 2][cls];
+    return 0;
+}
 int g_tune_rows = 0;   // native_mmvq_il_tune (tests, benchmarks): rows a warp for every shape (0: the table)
 }  // namespace
 void native_mmvq_il_tune(int rows) { g_tune_rows = rows; }
 void native_mmvq_il_pf(int pf) { g_il_pf = pf; }
+#if !defined(__HIPCC__)
+void native_mmvq_set_q8_unroll(int on) { g_q8v_force = on; }
+#else
+void native_mmvq_set_q8_unroll(int) {}
+#endif
 
 namespace {
 // sm_80 and newer (measured on sm_86 and sm_120), Volta (sm_70) and Pascal (sm_60, sm_61), each with its own table
