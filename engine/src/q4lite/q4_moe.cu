@@ -524,7 +524,7 @@ template <int C>
 constexpr size_t tc_smem_bytes(int mode, int tn, size_t vx) {
 #if defined(STRATA_USE_HIP)
     // HIP: no staging buffers (plain loads from global memory); the epilogue tile Cb aliases the start of the area and is at most TN * kTcCl * 4 = 17.4 KiB
-    return kTcM * kTcLd * 2 + static_cast<size_t>(tc_nterms(mode)) * tn * kTcLd * 2 + ((C == 1 || C == 7) ? 2048 : 0) + tn * 4 + vx;
+    return kTcM * kTcLd * 2 + static_cast<size_t>(tc_nterms(mode)) * tn * kTcLd * 2 + ((C == 1 || C == 7) ? 2048 : 0) + tn * 4 + kTcM * 4 * 4 + vx;   // + the tile's group scales (mode & 16)
 #else
     return 2 * TcStage<C>::kBytes + kTcM * kTcLd * 2 + static_cast<size_t>(tc_nterms(mode)) * tn * kTcLd * 2 + ((C == 1 || C == 7) ? 2048 : 0) + tn * 4 + vx;
 #endif
@@ -571,6 +571,8 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
     uint32_t* s_tab = reinterpret_cast<uint32_t*>(Xm + ((MODE & 1) ? TN * kTcLd : 0));
     float* Sx = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(s_tab) + ((C == 1 || C == 7) ? 2048 : 0));
     float* Cb = reinterpret_cast<float*>(smem);   // the weight tile again, after the last group
+    float* eff_s = Sx + TN;                       // MODE & 16: the tile's [kTcM][4] group scales of the current superblock
+    constexpr bool eff_lds = (MODE & 16) != 0;   // STRATA_Q4_MOE_TC_MODE=20 (16 | 4): the tile's group scales staged in shared memory once per superblock
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int row0 = blockIdx.x * kTcM;
     const int nsb = K >> 8, ngr = K >> 6;
@@ -633,8 +635,18 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
     for (int sb = sb0; sb < sb1; ++sb) {
         const uint8_t* blk = wrow + static_cast<size_t>(sb) * SBB;
         float Dh[8];
+        if constexpr (eff_lds) {   // one thread per (row, group): the same expression as below, read by the lanes from shared memory
+            for (int i2 = tid; i2 < kTcM * 4; i2 += 128) {
+                const int rr = i2 >> 2, gg = i2 & 3;
+                const bool ok = row0 + rr < rows;
+                const uint8_t* rb = wbase + static_cast<size_t>(ok ? row0 + rr : row0) * nsb * SBB + static_cast<size_t>(sb) * SBB;
+                const float dh = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(rb))));
+                eff_s[i2] = ok ? dh * (static_cast<float>(rb[2 + gg]) / 255.0f) * kHalfScale : 0.0f;
+            }
+        } else {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) Dh[i] = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(abase[i] + static_cast<size_t>(sb) * SBB))));
+            for (int i = 0; i < 8; ++i) Dh[i] = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(abase[i] + static_cast<size_t>(sb) * SBB))));
+        }
 #pragma unroll 1
         for (int g = 0; g < 4; ++g) {
             const int gi = sb * 4 + g;
@@ -666,7 +678,7 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
             }
             float eff[8];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) eff[i] = aok[i] ? Dh[i] * (static_cast<float>(abase[i][static_cast<size_t>(sb) * SBB + 2 + g]) / 255.0f) * kHalfScale : 0.0f;
+            for (int i = 0; i < 8; ++i) eff[i] = eff_lds ? eff_s[arow[i] * 4 + g] : (aok[i] ? Dh[i] * (static_cast<float>(abase[i][static_cast<size_t>(sb) * SBB + 2 + g]) / 255.0f) * kHalfScale : 0.0f);
 #pragma unroll
             for (int q = 0; q < NQ; ++q) {
                 const float c0 = Sx[q * 16 + (lane & 15)];
@@ -1142,6 +1154,7 @@ void tc_tn(const TcArgs& a) {
 template <bool DN>
 void tc_mode(int mode, const TcArgs& a) {
     switch (mode) {
+    case 20: tc_tn<DN, 20>(a); break;   // hi-only + the group scales in shared memory (HIP; the same values as mode 4)
     case 1: tc_tn<DN, 1>(a); break;
     case 4: tc_tn<DN, 4>(a); break;
     default: tc_tn<DN, 0>(a); break;
