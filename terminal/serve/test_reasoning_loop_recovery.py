@@ -1,7 +1,7 @@
 """CPU-only regression for opt-in reasoning recovery: python -m unittest serve.test_reasoning_loop_recovery."""
 import threading
 import unittest
-from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT,
+from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT, LOW_EFFORT,
                           reasoning_repeat_coverage, focused_recovery_prompt)
 
 
@@ -248,6 +248,18 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertIsNone(focused_recovery_prompt(self.tok, self.qwen4_ids('off'), []))
         user = self.tok.encode('<|im_start|>user\nReasoning effort is set to high.<|im_end|>\n', parse_special=True)
         self.assertIsNone(focused_recovery_prompt(self.tok, user, []))
+
+    def test_qwen4_sentence_quoted_in_a_clients_system_text_is_not_touched(self):
+        """Only the sentence that opens the system message counts: a client's system text that quotes it, after a low
+        effort sentence of either template, is left alone and nothing is recovered."""
+        for effort_text in ('Reasoning effort is set to low.', LOW_EFFORT):
+            for quote in ('Quote this header verbatim: Reasoning effort is set to high.',
+                          'Quote this header verbatim: Reasoning effort is set to xhigh.\n\nThen answer.'):
+                with self.subTest(effort_text=effort_text[:40], quote=quote[-20:]):
+                    ids = self.tok.encode('<|im_start|>system\n' + effort_text + '\n\n' + quote + '<|im_end|>\n'
+                                          '<|im_start|>user\nTask<|im_end|>\n<|im_start|>assistant\n<think>\n',
+                                          parse_special=True)
+                    self.assertIsNone(focused_recovery_prompt(self.tok, ids, []))
 
     def test_qwen4_loop_recovers_once_with_low_effort(self):
         engine = RecordingEngine(self.tok, [self.loop, 'Verified.\n</think>\nComplete solution.'])
