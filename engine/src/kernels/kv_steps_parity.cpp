@@ -6,6 +6,7 @@
 // both halves, one plane). GPU, synthetic, no model.
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/qsa.hpp"
 
 #include <cuda_runtime.h>
@@ -41,6 +42,17 @@ std::vector<T> fetch(const T* d, size_t n) {
     return h;
 }
 template <typename T>
+struct HostBuf { T* h; T* d; };
+template <typename T>
+HostBuf<T> halloc(size_t n) {
+    void* h = nullptr;
+    void* d = nullptr;
+    ck(cudaHostAlloc(&h, n * sizeof(T) + 64, cudaHostAllocMapped), "hostalloc");
+    std::memset(h, 0, n * sizeof(T) + 64);
+    ck(cudaHostGetDevicePointer(&d, h, 0), "devptr");
+    return {(T*) h, (T*) d};
+}
+template <typename T>
 void zero(T* d, size_t n) { ck(cudaMemset(d, 0, n * sizeof(T) + 64), "zero"); }
 bool same(const void* a, const void* b, size_t bytes) { return std::memcmp(a, b, bytes) == 0; }
 }  // namespace
@@ -64,6 +76,16 @@ int main() {
     uint8_t *h41 = dalloc<uint8_t>(q4n), *h42 = dalloc<uint8_t>(q4n);
     int8_t *hq1 = dalloc<int8_t>(q8n), *hq2 = dalloc<int8_t>(q8n);
     uint16_t *hs1 = dalloc<uint16_t>(q8s), *hs2 = dalloc<uint16_t>(q8s);
+    uint16_t *kp1 = dalloc<uint16_t>(q8n), *vp1 = dalloc<uint16_t>(q8n), *kp2 = dalloc<uint16_t>(q8n), *vp2 = dalloc<uint16_t>(q8n);
+    uint16_t *skp1 = dalloc<uint16_t>(q8n), *svp1 = dalloc<uint16_t>(q8n), *skp2 = dalloc<uint16_t>(q8n), *svp2 = dalloc<uint16_t>(q8n);
+    auto hkp1 = halloc<uint16_t>(q8n), hvp1 = halloc<uint16_t>(q8n), hkp2 = halloc<uint16_t>(q8n), hvp2 = halloc<uint16_t>(q8n);
+    std::vector<int32_t> part_table(pages);
+    for (int i = 0; i < pages; ++i) part_table[i] = (i % 2 == 0) ? (i * 5 + 3) % pages : -1;
+    int32_t* d_part_table = dalloc<int32_t>(pages);
+    ck(cudaMemcpy(d_part_table, part_table.data(), pages * 4, cudaMemcpyHostToDevice), "part_table");
+    k::KvHostPools host1{}, host2{};
+    host1.k_pool = hkp1.d; host1.v_pool = hvp1.d;
+    host2.k_pool = hkp2.d; host2.v_pool = hvp2.d;
 
     int total_cases = 0;
     for (int n = 1; n <= 8; ++n) {
@@ -72,6 +94,10 @@ int main() {
             zero(ks1, q8s); zero(vs1, q8s); zero(ks2, q8s); zero(vs2, q8s);
             zero(k41, q4n); zero(v41, q4n); zero(k42, q4n); zero(v42, q4n); zero(h41, q4n); zero(h42, q4n);
             zero(hq1, q8n); zero(hq2, q8n); zero(hs1, q8s); zero(hs2, q8s);
+            zero(kp1, q8n); zero(vp1, q8n); zero(kp2, q8n); zero(vp2, q8n);
+            zero(skp1, q8n); zero(svp1, q8n); zero(skp2, q8n); zero(svp2, q8n);
+            std::memset(hkp1.h, 0, q8n * 2 + 64); std::memset(hvp1.h, 0, q8n * 2 + 64);
+            std::memset(hkp2.h, 0, q8n * 2 + 64); std::memset(hvp2.h, 0, q8n * 2 + 64);
             std::vector<int> positions(cells);
             for (int i = 0; i < cells; ++i) positions[i] = i;
             std::shuffle(positions.begin(), positions.end(), rng);
@@ -103,11 +129,16 @@ int main() {
                 k::kv_append_q4_step(k41, v41, d_table, st, kc, vc, s, nullptr);
                 k::kv_append_q8_step(hq1, hq1, hs1, hs1, d_table, st, kc, kc, s, nullptr);      // the hybrid's folded K call
                 k::kv_append_q4_step(h41, h41, d_table, st, vc, vc, s, nullptr);                // ... and its folded V call
+                k::kv_append_step(kp1, vp1, d_table, st, kc, vc, s, nullptr);
+                k::kv_append_step(skp1, svp1, d_part_table, st, kc, vc, s, nullptr, &host1);
             }
             k::kv_append_q8_steps(kq2, vq2, ks2, vs2, d_table, d_step, k::kStepCount, d_k, d_v, H * D, n, s, nullptr, nullptr);
             k::kv_append_q4_steps(k42, v42, d_table, d_step, k::kStepCount, n, d_k, d_v, s, nullptr);
             k::kv_append_q8_steps(hq2, hq2, hs2, hs2, d_table, d_step, k::kStepCount, d_k, d_k, H * D, n, s, nullptr, nullptr);
             k::kv_append_q4_steps(h42, h42, d_table, d_step, k::kStepCount, n, d_v, d_v, s, nullptr);
+            k::kv_append_steps(kp2, vp2, d_table, d_step, k::kStepCount, d_k, d_v, H * D, n, s, nullptr, nullptr);
+            k::kv_append_steps(skp2, svp2, d_part_table, d_step, k::kStepCount, d_k, d_v, H * D, n, s, nullptr, &host2);
+            k::kv_append_steps(skp2, svp2, d_part_table, d_step, k::kStepCount, d_k, d_v, H * D, 0, s, nullptr, &host2);
             ck(cudaDeviceSynchronize(), "sync");
 
             struct Chk { const char* name; bool ok; };
@@ -117,6 +148,8 @@ int main() {
                 {"Q4_0 K/V", same(fetch(k41, q4n).data(), fetch(k42, q4n).data(), q4n) && same(fetch(v41, q4n).data(), fetch(v42, q4n).data(), q4n)},
                 {"hybrid K (folded INT8)", same(fetch(hq1, q8n).data(), fetch(hq2, q8n).data(), q8n) && same(fetch(hs1, q8s).data(), fetch(hs2, q8s).data(), q8s * 2)},
                 {"hybrid V (folded Q4_0)", same(fetch(h41, q4n).data(), fetch(h42, q4n).data(), q4n)},
+                {"FP16 K/V (VRAM)", same(fetch(kp1, q8n).data(), fetch(kp2, q8n).data(), q8n * 2) && same(fetch(vp1, q8n).data(), fetch(vp2, q8n).data(), q8n * 2)},
+                {"FP16 K/V (streamed VRAM+host)", same(fetch(skp1, q8n).data(), fetch(skp2, q8n).data(), q8n * 2) && same(fetch(svp1, q8n).data(), fetch(svp2, q8n).data(), q8n * 2) && same(hkp1.h, hkp2.h, q8n * 2) && same(hvp1.h, hvp2.h, q8n * 2)},
             };
             for (const Chk& c : chks) {
                 ++total_cases;
