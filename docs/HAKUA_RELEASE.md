@@ -32,12 +32,13 @@ fork test executables in `engine/CMakeLists.txt`. The mixed engine then built
 | --- | ---: | --- | --- | --- |
 | Main, `flash_next` | 78,328,832 B | `6986448006c0139fd9b41ef350759f625f78f7a38059aed44f603a7944b64b6f` | 56 `sm_86` + 60 `sm_120` | 9/9 folders |
 | `q4_lite` | 79,528,960 B | `8499a0cd575f8556aa30aa628d31ca8c1adec62858d55f4f538a1f5e93bbeaa8` | 57 `sm_86` + 61 `sm_120` | 1/1 folder |
-| `strata-inkling` (Inkling-2-Mini) | 14,109,696 B | `6d573a627d2bfb6d4188b06b12d515c733afc83e00afb986831c94584c9595a4` | 1 `sm_86` + 3 `sm_120` | 5/6 folders; one held by a running session |
+| `strata-inkling` (Inkling-2-Mini) | 14,109,696 B | `6d573a627d2bfb6d4188b06b12d515c733afc83e00afb986831c94584c9595a4` | 1 `sm_86` + 3 `sm_120` | 6/6 folders |
 
 Every installed binary was re-hashed from disk and its manifest regenerated. On the real machine
 the main engine selects `sm_120 (Blackwell)` for `--gpu 0` and `sm_86 (Ampere)` for `--gpu 1`.
-The 0.9.0 Inkling folder is skipped while the owner's `strata-inkling.exe --serve` session holds
-it; the installer reports it and updates it on the next run after that session stops.
+The 0.9.0 Inkling folder was held by the owner's running `strata-inkling.exe --serve` session at
+first, so the installer reported it and left it unchanged; after that session stopped, a re-run
+updated it, and all six folders now carry the same binary.
 
 **Published.** The commit is tagged `v0.11.4`; the GitHub release carries
 `strata-engine-0.11.4-windows-x86_64-cuda-cuda13.tar.gz` (467,272,471 bytes, SHA-256

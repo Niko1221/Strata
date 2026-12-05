@@ -18,7 +18,7 @@ This release takes in **official Strata 0.2.28**, keeps every Hakua feature, and
 | --- | ---: | --- | --- | --- |
 | Main (`flash_next`) | 78,328,832 B | `6986448006c0` | 56 `sm_86` + 60 `sm_120` | 9/9 component folders |
 | Qwen4 (`q4_lite`) | 79,528,960 B | `8499a0cd575f` | 57 `sm_86` + 61 `sm_120` | 1/1 `q4_lite` folder |
-| Inkling-2-Mini | 14,109,696 B | `6d573a627d2b` | 1 `sm_86` + 3 `sm_120` | 6/6 component folders (install pending if a session holds the binary) |
+| Inkling-2-Mini | 14,109,696 B | `6d573a627d2b` | 1 `sm_86` + 3 `sm_120` | 6/6 component folders |
 
 Each installed binary was re-hashed from disk and its component manifest regenerated; the previous binary was kept as a `.bak`. On the real machine the main engine selects the RTX 5060 Ti as `sm_120 (Blackwell)` with 12 speed switches and the RTX 3080 as `sm_86 (Ampere)` with 17. The app, Control (0.8.0), profiles, models and settings were left alone.
 

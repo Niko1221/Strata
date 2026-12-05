@@ -74,9 +74,10 @@ three fork test executables were restored.
 The second `q4_lite` attempt was the retry after the CMake restore reconfigured the tree.
 
 **Overwrite install.** `overwrite_engines_mixed_0114.py` updated 9/9 main engine folders;
-`overwrite_q4lite_mixed_0114.py` 1/1; `overwrite_inkling2_mixed_0114.py` 5/6 and reported
-`LOCKED by a running session` for `0.9.0-windows-x86_64-cuda-cuda13`. Every written manifest was
-re-hashed from disk. On the real machine `--gpu 0` selects `sm_120 (Blackwell)` (12 switches) and
+`overwrite_q4lite_mixed_0114.py` 1/1; `overwrite_inkling2_mixed_0114.py` first updated 5/6 and
+reported `LOCKED by a running session` for `0.9.0-windows-x86_64-cuda-cuda13`. After the owner
+stopped that session, a re-run updated 0.9.0 as well: **6/6**, all at 14,109,696 B with SHA-256
+`6d573a627d2b…`. Every written manifest was re-hashed from disk. On the real machine `--gpu 0` selects `sm_120 (Blackwell)` (12 switches) and
 `--gpu 1` `sm_86 (Ampere)` (17 switches); both stop at the expected `--ple-gguf is required`.
 
 **Archive.** `strata-engine-0.11.4-windows-x86_64-cuda-cuda13.tar.gz` was packed from the mixed
