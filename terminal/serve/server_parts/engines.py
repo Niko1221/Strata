@@ -900,6 +900,27 @@ def profile_shape(path: str) -> tuple[int, int] | None:
     return (nl, ne) if size >= 24 + 4 * n else None
 
 
+def residency_snapshot_args(cfg: dict, args: list[str], exe: str | None = None) -> list[str]:
+    """Pass --expert-residency-snapshot when configured or auto-enable it for engines that support live
+    VRAM-vs-RAM residency snapshots, so Strata's built-in Experts Web UI lights up automatically with exact
+    live residency without blocking active decode requests."""
+    if "--expert-residency-snapshot" in args:
+        return args
+    snap = cfg.get("expert_residency_snapshot")
+    binary = exe or cfg.get("exe")
+    if isinstance(snap, str) and snap.strip():
+        if binary and engine_has_text(binary, b"--expert-residency-snapshot") is False:
+            return args
+        return args + ["--expert-residency-snapshot", snap.strip()]
+    if cfg.get("expert_residency_snapshot") is False:
+        return args
+    if binary and engine_has_text(binary, b"--expert-residency-snapshot") is True:
+        import tempfile
+        auto_path = os.path.join(tempfile.gettempdir(), f"strata-residency-{os.getpid()}.json")
+        return args + ["--expert-residency-snapshot", auto_path]
+    return args
+
+
 def learned_profile_args(cfg: dict, args: list[str]) -> list[str]:
     """#477 (opt-in): "expert_profile_save": "<path>" in the config has the engine (0.1.36+) save what its adaptive
     tier learned there - on QUIT and every "expert_profile_save_every" minutes (10 by default, 0 = at QUIT only) -

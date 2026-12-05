@@ -225,6 +225,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     layer_split_of,
     layer_split_value,
     learned_profile_args,
+    residency_snapshot_args,
     monitored_gpu,
     network_path,
     own_path_context_warning,
@@ -4118,7 +4119,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             print("[strata] This engine does not support spreading prompt cache checkpoints, so it uses its usual checkpoint policy.", flush=True)
     args = conversation_cache_min_tokens_args(args, exe or cfg.get("exe"))
     args = conversation_cache_budget_args(args, exe or cfg.get("exe"), announce)
-    return draft_costs_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
+    args = residency_snapshot_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
+    return draft_costs_args(cfg, args, exe or cfg.get("exe"))
 
 
 CONVERSATION_CACHE_MIN_TOKENS_DEFAULT = 1024
@@ -8190,13 +8192,29 @@ def make_handler(svc: Service):
                                records if request_id else {"requests": records, "retention": 100, "persistent": False,
                                                           "loaded": svc.loaded(), "auto_load": hasattr(svc.engine, "restart")})
                 return
-            if path == "/api/expert-heat":                   # #5723: the web page's Experts view (serve/expert_heat.py)
+            if path == "/api/expert-heat":                   # #5723 + Live VRAM/RAM Residency (serve/expert_heat.py)
                 if self._authorized():
                     try:
                         cfg = runconfig.load(svc.config_path) if svc.config_path else None
                     except (OSError, ValueError):
                         cfg = None
-                    self._json(*expert_heat.view(cfg))
+                    snap_path = None
+                    eng_args = getattr(svc.engine, "args", None)
+                    if isinstance(eng_args, list) and "--expert-residency-snapshot" in eng_args[:-1]:
+                        snap_path = eng_args[eng_args.index("--expert-residency-snapshot") + 1]
+                    last = getattr(svc.engine, "last", None) or {}
+                    info = getattr(svc.engine, "info", None) or {}
+                    runtime = None
+                    if isinstance(last, dict) or isinstance(info, dict):
+                        hits = last.get("hits") if isinstance(last, dict) else None
+                        look = last.get("lookups") if isinstance(last, dict) else None
+                        runtime = {
+                            "hit_rate": (hits / look) if (isinstance(hits, (int, float)) and isinstance(look, (int, float)) and look > 0) else last.get("hit_rate"),
+                            "pcie_share": last.get("pcie_share") if isinstance(last, dict) else None,
+                            "experts_streamed": last.get("experts_streamed") if isinstance(last, dict) else None,
+                            "expert_slots": info.get("expert_slots") if isinstance(info, dict) else None,
+                        }
+                    self._json(*expert_heat.view(cfg, snapshot_path=snap_path, runtime=runtime))
                 return
             if path == "/settings":
                 if self._authorized():

@@ -137,5 +137,70 @@ class Page(unittest.TestCase):
         self.assertIn('if (tab === "experts") StrataExperts.start($("view-experts")); else StrataExperts.stop();', app)
 
 
+class LiveResidency(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        expert_heat._cache.clear()
+        expert_heat._snap_cache.clear()
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def _write_snap(self, name: str, payload: dict) -> Path:
+        p = Path(self.dir.name) / name
+        p.write_text(json.dumps(payload), encoding="utf-8")
+        return p
+
+    def test_live_snapshot_without_expert_profile_save(self):
+        # 2 layers x 4 experts = 8 pairs; bits 0, 2, 5 set -> 0x25
+        snap = self._write_snap("res.json", {
+            "version": 1, "updated_at": 1700000000.0, "reason": "kvg_ensure",
+            "layers": 2, "experts": 4, "total_pairs": 8, "total_slots": 6,
+            "resident_count": 3, "offloaded_count": 5, "kv_cells": 65536,
+            "kv_grow_on": True, "adapt_active": True, "profile_knapsack_default": True,
+            "is_dummy_profile": False, "profile_path": "",
+            "layer_bytes": [1048576, 2097152], "layer_resident": [2, 1],
+            "resident_bits_hex": "25", "heat_u8_hex": "ff00800000400000",
+        })
+        code, body = expert_heat.view({}, snapshot_path=str(snap), runtime={"hit_rate": 0.985, "pcie_share": 0.015})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["configured"])
+        self.assertEqual(body["layers"], 2)
+        self.assertEqual(body["experts"], 4)
+        self.assertEqual(body["live"]["resident_count"], 3)
+        self.assertEqual(body["live"]["offloaded_count"], 5)
+        self.assertAlmostEqual(body["live"]["vram_mib"], 4.0, places=1)
+        self.assertAlmostEqual(body["live"]["ram_mib"], 8.0, places=1)
+        self.assertAlmostEqual(body["live"]["hit_rate"], 0.985, places=3)
+
+    def test_dummy_identity_detection(self):
+        self.assertTrue(expert_heat.is_dummy_identity_rank([0, 1, 2, 3], 2, 2))
+        self.assertFalse(expert_heat.is_dummy_identity_rank([3, 1, 2, 0], 2, 2))
+
+    @unittest.skipUnless(NODE, "node is needed to run the page's own code")
+    def test_live_js_helpers(self):
+        script = (
+            "const X = require(process.argv[1]);\n"
+            "const h = {layers: 2, experts: 4, ranked: 8, rank: [0,1,2,3,4,5,6,7], live: {\n"
+            "  layers: 2, experts: 4, resident_bits_hex: '25', heat_u8_hex: 'ff00800000400000',\n"
+            "  layer_bytes: [1048576, 2097152], layer_resident: [2, 1], updated_at: 1000, reason: 'kvg_ensure'\n"
+            "}};\n"
+            "console.log(JSON.stringify({\n"
+            "  b0: X.bitAt('25', 0), b1: X.bitAt('25', 1), b5: X.bitAt('25', 5),\n"
+            "  tipVram: X.tipFor(h, {layer: 0, expert: 0}),\n"
+            "  tipRam: X.tipFor(h, {layer: 1, expert: 0}),\n"
+            "  ltip: X.layerTipFor(h.live, 1)\n"
+            "}));"
+        )
+        done = subprocess.run([NODE, "-e", script, str(WEB / "experts.js")], capture_output=True, text=True, encoding="utf-8", timeout=60, check=True)
+        out = json.loads(done.stdout)
+        self.assertEqual((out["b0"], out["b1"], out["b5"]), (True, False, True))
+        self.assertIn("VRAM (resident)", out["tipVram"])
+        self.assertIn("1.00 MiB", out["tipVram"])
+        self.assertIn("RAM (offloaded)", out["tipRam"])
+        self.assertIn("2.00 MiB", out["tipRam"])
+        self.assertIn("Layer 01: 1/4 in VRAM (25.0%)", out["ltip"])
+
+
 if __name__ == "__main__":
     unittest.main()

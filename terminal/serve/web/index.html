@@ -211,12 +211,29 @@
   <section class="view view--experts" id="view-experts" role="tabpanel" aria-labelledby="tab-btn-experts" hidden>
     <div class="experts">
       <div class="st-card experts-card">
-        <span class="card-title">Experts</span>
+        <div class="experts-head">
+          <span class="card-title">Experts — Live VRAM vs. RAM Residency</span>
+          <div class="experts-mode-wrap" id="experts-mode-wrap" hidden>
+            <button type="button" class="st-btn st-btn--sm experts-mode-btn is-active" data-mode="live">VRAM vs. RAM</button>
+            <button type="button" class="st-btn st-btn--sm experts-mode-btn" data-mode="rank">Profile Rank</button>
+          </div>
+        </div>
         <p class="muted small" id="experts-saved"></p>
         <p class="small" id="experts-error"></p>
+        <div class="experts-kpis" id="experts-kpis" hidden></div>
+        <div class="experts-alert" id="experts-alert" hidden></div>
+        <div class="experts-legend" id="experts-legend" hidden>
+          <span class="experts-leg-item"><i class="experts-swatch experts-swatch--vram"></i>VRAM Resident (brighter = hotter)</span>
+          <span class="experts-leg-item"><i class="experts-swatch experts-swatch--ram"></i>RAM Offloaded (brighter = hotter miss)</span>
+        </div>
         <div class="experts-grid-wrap"><canvas id="experts-grid" hidden></canvas></div>
-        <p class="muted small">Darker means the model used that expert more.</p>
+        <p class="muted small" id="experts-caption">Darker means the model used that expert more.</p>
         <p class="small experts-tip" id="experts-tip" aria-live="polite"></p>
+        <div class="experts-layers-wrap" id="experts-layers-wrap" hidden>
+          <span class="muted small">Per-layer VRAM residency &amp; blob size tier (hover any layer bar)</span>
+          <canvas id="experts-layers"></canvas>
+          <p class="small experts-tip" id="experts-layer-tip" aria-live="polite"></p>
+        </div>
       </div>
     </div>
   </section>

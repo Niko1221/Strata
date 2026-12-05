@@ -950,6 +950,8 @@ struct Options {
     /// `expert_profile_save_min` minutes between requests.  Empty (the default): nothing is counted or written.
     std::string expert_profile_save;
     double expert_profile_save_min = 10.0;
+    /// Optional atomic JSON snapshot of exact live VRAM-vs-RAM expert residency bitset + heat for the Web UI.
+    std::string expert_residency_snapshot;
     /// --serve, --draft-costs FILE (the server passes it; empty = off, the policy measures as before): the draft policy's window costs are
     /// a table learned once on this machine and then fixed, so the same request gives the same answer on every start.  A file learned
     /// under another key (card, driver, engine, model, settings; draft_costs_key()) or a missing / broken one: this run learns a new one
@@ -1461,6 +1463,7 @@ void usage() {
                  "                       real graph that --stage-timing cannot give.  Prints and exits.\n"
                  "  --expert-profile P   R4.2e: pre-load the VRAM tier from a `profile.bin` (see\n"
                  "                       tools/make_profile.py) instead of admitting on first use.\n"
+                 "  --expert-residency-snapshot P  --serve: atomically write live VRAM-vs-RAM residency JSON to P\n"
                  "  --expert-profile-save P  --serve, #477: save what the adaptive tier learned (the experts in\n"
                  "                       VRAM, then the routing counted since the start) as a profile at P, on\n"
                  "                       QUIT and every --expert-profile-save-every MIN minutes (default 10;\n"
@@ -4413,6 +4416,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-hit-poke") o.no_hit_poke = true;
         else if (a == "--expert-profile") o.expert_profile = next("--expert-profile");
         else if (a == "--expert-profile-save") o.expert_profile_save = next("--expert-profile-save");
+        else if (a == "--expert-residency-snapshot") o.expert_residency_snapshot = next("--expert-residency-snapshot");
         else if (a == "--draft-costs") o.draft_costs = next("--draft-costs");
         else if (a == "--draft-costs-key") o.draft_costs_key = next("--draft-costs-key");
         else if (a == "--expert-profile-save-every")
@@ -11964,6 +11968,8 @@ int main(int argc, char** argv) {
                      (double) strata::core::qsa_kv_elastic_full_bytes() / 1073741824.0, (long long) xcache.slots(),
                      (long long) top);
     };
+    // Optional serve-loop callback invoked when elastic K/V changes live VRAM expert residency.
+    std::function<void(const char*, bool)> on_residency_change;
     // Room for `cells` cells (rounded up to a step).  `quiesce` must leave nothing running on the device and land
     // the adaptive tier's swaps (a swap in flight could still be writing a slot given up here).
     auto kvg_ensure = [&](int64_t cells, const std::function<void()>& quiesce) -> bool {
@@ -12077,6 +12083,8 @@ int main(int argc, char** argv) {
         if (!ok)
             std::fprintf(stderr, "strata: the K/V could not grow to %lld cells (%s)\n", (long long) target,
                          cudaGetErrorString(cudaGetLastError()));
+        else if (gave > 0 && on_residency_change)
+            on_residency_change("kvg_ensure", true);
         return ok;
     };
     // A request that needs far fewer cells than the K/V holds gives the rest back: the slots refill with the
@@ -12148,6 +12156,7 @@ int main(int argc, char** argv) {
         ++kvg.trims;
         std::fprintf(stderr, "strata: K/V trimmed to %lld cells; %lld slots back to the expert cache, refilled from "
                              "the profile\n", (long long) kvg.cells, (long long) (kvg.lo - lo0));
+        if (on_residency_change) on_residency_change("kvg_trim", true);
         return true;
     };
     // ---- the resident RAM mode (--resident-experts / --resident-cpu-experts): the experts the GPU cache does not
@@ -15629,12 +15638,14 @@ int main(int argc, char** argv) {
         // #477 --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays
         // empty and nothing below runs).  It needs the adaptive tier's counts and the residency table.
         std::vector<double> heat;
-        if (!o.expert_profile_save.empty() && !all_experts_resident) {
-            if (drive.d.usage.empty() || host_res.empty())
-                std::fprintf(stderr, "strata serve: --expert-profile-save needs the adaptive tier (--adapt-every and "
-                                     "--adapt-swaps above 0) and --expert-profile: nothing will be saved\n");
-            else
+        if ((!o.expert_profile_save.empty() || !o.expert_residency_snapshot.empty()) && !all_experts_resident) {
+            if (drive.d.usage.empty() || host_res.empty()) {
+                if (!o.expert_profile_save.empty())
+                    std::fprintf(stderr, "strata serve: --expert-profile-save needs the adaptive tier (--adapt-every and "
+                                         "--adapt-swaps above 0) and --expert-profile: nothing will be saved\n");
+            } else {
                 heat.assign(drive.d.usage.size(), 0.0);
+            }
         }
         Clock::time_point profile_saved_at = Clock::now();
         cudaStream_t adapt_stream = nullptr;
@@ -16492,8 +16503,45 @@ int main(int argc, char** argv) {
         };
         // #477: write the learned profile (between requests and at QUIT: a prompt's lent slots are back by then).
         // A swap still in flight counts as done - its expert is resident once the copy lands.  `why`: for the log.
+        const std::vector<uint64_t> serve_layer_bytes = [&]() {
+            std::vector<uint64_t> lb((size_t) g.n_layers, 0ull);
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            for (int64_t l = 0; l < g.n_layers; ++l) lb[(size_t) l] = lay.blob_bytes(l);
+            return lb;
+        }();
+        const bool serve_profile_dummy = strata::core::profile_is_dummy_identity(
+            g.n_layers, g.n_expert, profile_loaded.empty() ? profile : profile_loaded);
+        Clock::time_point snap_saved_at = Clock::time_point{};
+        int64_t snap_last_res = -1;
+        bool snap_err_logged = false;
+        auto emit_residency_snapshot = [&](const char* reason, bool force) {
+            if (o.expert_residency_snapshot.empty() || host_res.empty()) return;
+            int64_t res_now = 0;
+            for (int32_t r : host_res) res_now += (r >= 0 ? 1 : 0);
+            const auto now = Clock::now();
+            if (!force && res_now == snap_last_res && snap_saved_at != Clock::time_point{} &&
+                std::chrono::duration<double>(now - snap_saved_at).count() < 2.0)
+                return;
+            int64_t slots_tot = xcache.slots();
+            for (const auto& stp : stages) slots_tot += stp->cache.slots();
+            const int64_t cur_kv = kvg.on ? kvg.cells
+                : (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
+                       ? ss.qsa_states[ss.qsa_primary()].n_slots * 4 : o.max_context);
+            std::string serr;
+            if (strata::core::write_residency_snapshot(
+                    o.expert_residency_snapshot, g.n_layers, g.n_expert, host_res, serve_layer_bytes, heat,
+                    slots_tot, cur_kv, kvg.on, !drive.d.usage.empty() || drive.d.fetch_admit > 0,
+                    serve_profile_dummy, o.expert_profile, reason, serr)) {
+                snap_saved_at = now;
+                snap_last_res = res_now;
+            } else if (!snap_err_logged) {
+                snap_err_logged = true;
+                std::fprintf(stderr, "strata serve: residency snapshot was not saved: %s\n", serr.c_str());
+            }
+        };
+        on_residency_change = emit_residency_snapshot;
         auto save_profile = [&](const char* why) {
-            if (heat.empty()) return;
+            if (heat.empty() || o.expert_profile_save.empty()) return;
             std::vector<uint8_t> resident(host_res.size(), 0);
             for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
             for (const auto& p : pending) resident[(size_t) p.first] = 1;
@@ -16508,6 +16556,7 @@ int main(int argc, char** argv) {
             else
                 std::fprintf(stderr, "strata serve: the expert profile was not saved: %s\n", e.c_str());
             profile_saved_at = Clock::now();
+            emit_residency_snapshot("save", true);
         };
         // stdin is read on its own thread, so a STOP line reaches a request that is still running (the client went
         // away, or pressed Esc): the flag is checked between prompt chunks and between verify windows.
@@ -16750,7 +16799,7 @@ int main(int argc, char** argv) {
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                         "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
                         "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld "
-                        "tail_role_token=%lld vram_elastic=%d "
+                        "tail_role_token=%lld vram_elastic=%d residency_snapshot=%d "
 #ifdef STRATA_WITH_LOOP
                         "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s%s engine=" STRATA_VERSION "\n",
 #else
@@ -16767,7 +16816,7 @@ int main(int argc, char** argv) {
                         pool.workers(), o.pcie_frac,
                         o.spec_min_p, (long long) o.conversation_cache_mib, o.conversation_cache_slots,
                         (long long) o.conversation_cache_min_free_mib, (long long) o.conversation_cache_min_tokens,
-                        (long long) o.tail_role_token, xcache.segmented() ? 1 : 0,
+                        (long long) o.tail_role_token, xcache.segmented() ? 1 : 0, o.expert_residency_snapshot.empty() ? 0 : 1,
                         // the prompt path: its chunk cap (the VRAM command's relend can lower it later), the stages a
                         // prompt flows through, the chunk size from which a chunk streams every expert, --prefill-pipe
                         (long long) o.prefill_chunk, sp.stage_count(),
@@ -16782,6 +16831,7 @@ int main(int argc, char** argv) {
 #else
                                        " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : "");
 #endif
+            emit_residency_snapshot("startup", true);
             if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: engine choice and budgets (a diagnostic; off by default)
                 auto& M = strata::core::manifest::instance();
                 M.engine("version", STRATA_VERSION);
@@ -17297,6 +17347,7 @@ int main(int argc, char** argv) {
                         "expert_cache_full_mib=%lld vram_free_mib=%lld prompt_chunk=%lld%s\n", reserve,
                         sum_slots, sum_full, (long long) (sum_mapped >> 20), (long long) (sum_bytes >> 20),
                         (long long) (free_b >> 20), (long long) o.prefill_chunk, extra.c_str());
+            emit_residency_snapshot("vram", true);
             return true;
         };
         // ---- --batch: the slots of the batch windows
@@ -19065,7 +19116,7 @@ int main(int argc, char** argv) {
                 bgen_tail = e2;
             }
             // #477: every --expert-profile-save-every minutes, before the next request (at QUIT: after the loop)
-            if (!heat.empty() && line != "QUIT" && o.expert_profile_save_min > 0 &&
+            if (!heat.empty() && !o.expert_profile_save.empty() && line != "QUIT" && o.expert_profile_save_min > 0 &&
                 Clock::now() - profile_saved_at >= std::chrono::duration<double>(o.expert_profile_save_min * 60.0))
                 save_profile("periodic");
             if (line == "QUIT") break;
@@ -24307,6 +24358,7 @@ int main(int argc, char** argv) {
                         (long long) req_offload, chain_txt, (long long) req_chunk,
                         (long long) (sp.chain_experts_streamed() - streamed0));
             std::fflush(stdout);
+            emit_residency_snapshot("done", false);
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;

@@ -17,6 +17,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <cstdlib>
@@ -240,6 +242,19 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
         ranked[(size_t) i] = {l, e};
     }
     slots = (int64_t) want;
+    return true;
+}
+
+bool profile_is_dummy_identity(int64_t n_layers, int64_t n_expert,
+                               const std::vector<std::pair<int32_t, int32_t>>& ranked) {
+    if (n_layers <= 0 || n_expert <= 0) return false;
+    const size_t n = (size_t) (n_layers * n_expert);
+    if (ranked.size() != n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (ranked[i].first != (int32_t) (i / (size_t) n_expert) ||
+            ranked[i].second != (int32_t) (i % (size_t) n_expert))
+            return false;
+    }
     return true;
 }
 
@@ -989,6 +1004,136 @@ bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::strin
                       "ExpertCache::verify_slot: slot %d differs from the arena at byte %llu (of %lld)",
                       (int) slot, (unsigned long long) first, (long long) blob_);
         err = buf;
+        return false;
+    }
+    return true;
+}
+
+static std::string json_escape_str(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\b') out += "\\b";
+        else if (c == '\f') out += "\\f";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c < 0x20) {
+            char buf[8];
+            std::snprintf(buf, sizeof buf, "\\u%04x", (unsigned) c);
+            out += buf;
+        } else {
+            out.push_back((char) c);
+        }
+    }
+    return out;
+}
+
+bool write_residency_snapshot(const std::string& path,
+                              int64_t n_layers, int64_t n_expert,
+                              const std::vector<int32_t>& host_res,
+                              const std::vector<uint64_t>& layer_bytes,
+                              const std::vector<double>& heat,
+                              int64_t total_slots,
+                              int64_t kv_cells,
+                              bool kv_grow_on,
+                              bool adapt_active,
+                              bool is_dummy_profile,
+                              const std::string& profile_path,
+                              const char* reason,
+                              std::string& err) {
+    if (path.empty() || n_layers <= 0 || n_expert <= 0) {
+        err = "write_residency_snapshot: invalid path or geometry";
+        return false;
+    }
+    const size_t n = (size_t) (n_layers * n_expert);
+    if (host_res.size() < n) {
+        err = "write_residency_snapshot: host_res smaller than geometry";
+        return false;
+    }
+    std::vector<uint8_t> bits((n + 7u) / 8u, 0u);
+    std::vector<int64_t> layer_res((size_t) n_layers, 0);
+    int64_t resident_count = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (host_res[i] >= 0) {
+            bits[i >> 3] |= (uint8_t) (1u << (i & 7u));
+            ++layer_res[i / (size_t) n_expert];
+            ++resident_count;
+        }
+    }
+    static const char kHex[] = "0123456789abcdef";
+    std::string bits_hex;
+    bits_hex.reserve(bits.size() * 2);
+    for (uint8_t b : bits) {
+        bits_hex.push_back(kHex[(b >> 4) & 0xf]);
+        bits_hex.push_back(kHex[b & 0xf]);
+    }
+    std::string heat_hex;
+    double max_h = 0.0;
+    if (heat.size() >= n) {
+        for (size_t i = 0; i < n; ++i)
+            if (std::isfinite(heat[i]) && heat[i] > max_h) max_h = heat[i];
+    }
+    if (max_h > 0.0) {
+        heat_hex.reserve(n * 2);
+        for (size_t i = 0; i < n; ++i) {
+            const double h = std::isfinite(heat[i]) ? heat[i] : 0.0;
+            unsigned v = 0;
+            if (h > 0.0) {
+                const long q = std::lround(255.0 * (h / max_h));
+                v = (unsigned) std::max<long>(1, std::min<long>(255, q));
+            }
+            heat_hex.push_back(kHex[(v >> 4) & 0xf]);
+            heat_hex.push_back(kHex[v & 0xf]);
+        }
+    }
+    const double now_s = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+    std::string body;
+    body.reserve(1024 + bits_hex.size() + heat_hex.size());
+    char hdr[512];
+    std::snprintf(hdr, sizeof hdr,
+                  "{\"version\":1,\"updated_at\":%.3f,\"layers\":%lld,\"experts\":%lld,"
+                  "\"total_pairs\":%lld,\"total_slots\":%lld,\"resident_count\":%lld,\"offloaded_count\":%lld,"
+                  "\"kv_cells\":%lld,\"kv_grow_on\":%s,\"adapt_active\":%s,"
+                  "\"is_dummy_profile\":%s,\"reason\":\"",
+                  now_s, (long long) n_layers, (long long) n_expert, (long long) n, (long long) total_slots,
+                  (long long) resident_count, (long long) ((int64_t) n - resident_count),
+                  (long long) kv_cells, kv_grow_on ? "true" : "false", adapt_active ? "true" : "false",
+                  is_dummy_profile ? "true" : "false");
+    body += hdr;
+    body += json_escape_str(reason ? reason : "unknown");
+    body += "\",\"profile_path\":\"";
+    body += json_escape_str(profile_path);
+    body += "\",\"layer_bytes\":[";
+    for (int64_t l = 0; l < n_layers; ++l) {
+        if (l > 0) body.push_back(',');
+        body += std::to_string((size_t) l < layer_bytes.size() ? layer_bytes[(size_t) l] : 0ull);
+    }
+    body += "],\"layer_resident\":[";
+    for (int64_t l = 0; l < n_layers; ++l) {
+        if (l > 0) body.push_back(',');
+        body += std::to_string(layer_res[(size_t) l]);
+    }
+    body += "],\"resident_bits_hex\":\"";
+    body += bits_hex;
+    body += "\",\"heat_u8_hex\":\"";
+    body += heat_hex;
+    body += "\"}\n";
+    const std::string tmp = path + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (f == nullptr) {
+        err = "write_residency_snapshot: cannot create " + tmp;
+        return false;
+    }
+    bool ok = std::fwrite(body.data(), 1, body.size(), f) == body.size();
+    ok = (std::fclose(f) == 0) && ok;
+    std::error_code ec;
+    if (ok) std::filesystem::rename(tmp, path, ec);
+    if (!ok || ec) {
+        std::filesystem::remove(tmp, ec);
+        err = "write_residency_snapshot: cannot write " + path;
         return false;
     }
     return true;
