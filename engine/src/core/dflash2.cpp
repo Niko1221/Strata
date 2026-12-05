@@ -1,5 +1,6 @@
 // src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
 #include "strata/core/dflash2.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
@@ -1181,7 +1182,8 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
 bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, int32_t anchor, std::string& err) {
     if (!bound_) { err = "dflash2: not bound"; return false; }
     if (!context_wait(err)) return false;
-    if (n_new < 1 || n_new > 2 * kRows) { err = "dflash2: draft rows out of range"; return false; }
+    // (a 32 / 64-row build: a lookup window of up to kWindowMaxT rows; the older rows go in as context the same way)
+    if (n_new < 1 || n_new > std::max(2 * kRows, (int) strata::kernels::kWindowMaxT)) { err = "dflash2: draft rows out of range"; return false; }
     const OnDevice on_device(device_);
     if (n_new > kRows) {
         // a prompt-lookup window longer than the block (up to 16 rows) was accepted: the oldest rows go in as context first, then the newest

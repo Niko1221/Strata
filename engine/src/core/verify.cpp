@@ -3784,10 +3784,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     head_bitplane_used_ = true;
                 } else if (head_wide && !head_onecall()) {   // the head's column groups from the one q8_1 image
                     // dec2: a Q6_K head in one pass over the matrix (vhead_q6k16: each column bitwise the group's)
-                    const bool one_pass = head_->type() == 14 && head_il16_ != nullptr &&
-                                          strata::kernels::vhead_q6k16(head_->weights(), xq_, head_il16_, hl, (int) N,
-                                                                       (int) n_vocab_, HT, cs);
-                    for (int c0 = 0; !one_pass && c0 < HT; c0 += kFusedGrMaxT) {
+                    // (a 32 / 64-row build: pieces of 16 columns, the contract's reference; a piece vhead_q6k16 does not take -
+                    // fewer than 9 columns - runs as the column groups below)
+                    int done = 0;
+                    for (int p0 = 0; p0 < HT; p0 += 16) {
+                        const int PT = std::min(HT - p0, 16);
+                        if (head_->type() == 14 && head_il16_ != nullptr &&
+                            strata::kernels::vhead_q6k16(head_->weights(), xq_ + (size_t) p0 * (N / 32) * 36, head_il16_,
+                                                         hl + (size_t) p0 * (size_t) n_vocab_, (int) N, (int) n_vocab_, PT, cs))
+                            done = p0 + PT;
+                        else
+                            break;
+                    }
+                    for (int c0 = done; c0 < HT; c0 += kFusedGrMaxT) {
                         const int CT = std::min(HT - c0, kFusedGrMaxT);
                         const uint8_t* xc = xq_ + (size_t) c0 * (N / 32) * 36;
                         float* const hc = hl + (size_t) c0 * (size_t) n_vocab_;
@@ -4517,13 +4526,13 @@ static uint32_t metal_scan_rows(void* metal, int T, int64_t n_vocab) {
     return mask;
 }
 // fold a scan's rows into the note_nonfinite fact (the first flagged row wins, as the CUDA mask reads it)
-static inline void metal_fold_nf(uint32_t nf_mask, uint32_t scan, int T, const int64_t* pos_b, int64_t pos0,
-                                 uint32_t& mask_out, int& row_out, int64_t& pos_out) {
+static inline void metal_fold_nf(uint64_t nf_mask, uint32_t scan, int T, const int64_t* pos_b, int64_t pos0,
+                                 uint64_t& mask_out, int& row_out, int64_t& pos_out) {
     if (scan == 0) return;
     mask_out |= scan;
     row_out = -1;
     for (int t = 0; t < T && row_out < 0; ++t)
-        if ((mask_out >> t) & 1u) row_out = t;
+        if ((mask_out >> t) & 1ull) row_out = t;
     if (row_out >= 0) pos_out = pos_b != nullptr ? pos_b[row_out] : pos0 + row_out;
 }
 #endif
@@ -6784,18 +6793,18 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
         const volatile uint32_t* f = h_nf_;
         for (int t = 0; t < T && t < strata::kernels::kVerifyMaxT; ++t)
             for (int b = 0; b < strata::kernels::kNonfiniteBlocks; ++b)
-                if (f[t * strata::kernels::kNonfiniteBlocks + b] != 0) { nf_mask_ |= 1u << t; break; }
+                if (f[t * strata::kernels::kNonfiniteBlocks + b] != 0) { nf_mask_ |= 1ull << t; break; }
     }
     const std::vector<long long>& inject = nan_inject_list();
     if (!inject.empty()) {
         const long long k = g_nf_windows.fetch_add(1) + 1;
         if (nf_mask_ == 0 && std::find(inject.begin(), inject.end(), k) != inject.end()) {
-            nf_mask_ = 1u;
+            nf_mask_ = 1ull;
             std::fprintf(stderr, "strata verify: STRATA_NAN_INJECT: window %lld reported as non-finite\n", k);
         }
     }
     for (int t = 0; t < T && nf_row_ < 0; ++t)
-        if ((nf_mask_ >> t) & 1u) nf_row_ = t;
+        if ((nf_mask_ >> t) & 1ull) nf_row_ = t;
     if (nf_row_ >= 0) nf_pos_ = pos_b != nullptr ? pos_b[nf_row_] : last_pos0_ + nf_row_;
 }
 
