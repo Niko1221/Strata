@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import './sandbox-start.mjs';    // first: a start with a relocated profile (a sandbox) takes every folder from there or does not start
 import { localBackendChoice, isLocalBackend } from './local-backends.mjs';
+import { localShapeInstall, shapeEngineFamily } from './local-shape.mjs';
+import { loadRefusal } from './load-refusal.mjs';
 import { loopAdapterStatus, downloadLoopAdapter } from './loop-adapter.mjs';
 import { engineProgressMark } from './agent/engine-progress.mjs';
 import { helperLimitMin } from './agent/children.mjs';
@@ -2160,7 +2162,8 @@ async function api(req, res, path, method, url) {
       const candidate=models.library().variants.find(v=>v.id===id);if(!candidate||!models.isOnDisk(id)||['loading','downloading','unloading'].includes(candidate.state))return error(res,409,'Download this model before loading it.');
       const loadConfig={ beginner: store.get().beginner, expert: engine.params(), serving: store.get().serving };
       const prismFormats=new Set(['PQ2_0','NVFP4','Q4_K','Q4_K_M']);
-      const needsPrism=candidate.local && (candidate.local.architecture==='inkling2_loop' || prismFormats.has(candidate.quant));
+      /* Inkling-2-Mini is not a PrismML file: Strata's own strata-inkling engine starts it from the folder it is in (local-shape.mjs), in the Models screen's own local-file page and here alike. Only the PrismML tensor encodings choose the llama-server route. */
+      const needsPrism=candidate.local && prismFormats.has(candidate.quant);
       if (needsPrism && localBackendChoice(loadConfig.expert)==='Automatic') {
         await engine.patch({ expert: [{ id: 'runtime.backend', value: 'PrismML' }] });
         loadConfig.expert=engine.params();
@@ -2168,6 +2171,11 @@ async function api(req, res, path, method, url) {
       if (!isLocalBackend(localBackendChoice(loadConfig.expert))) {
         if(control)try{
           const path=models.pathFor(candidate),preview=await native.localPreview(path);
+          /* A file one of Strata's own engines runs (Inkling-2-Mini) is installed and started by that engine, from the very file the person picked. This route used to refuse it, so an Inkling-2-Mini whose weights are outside Strata's own folder could not be started. */
+          if(shapeEngineFamily(preview)){
+            const job=native.operation('install',{...localShapeInstall(preview,{path,displayName:candidate.name}),loadAfter:true});
+            return json(res,200,{...runtimeModels.libraryState(models.library()),nativeJob:job});
+          }
           if(preview.file_set_status==='plausible'&&preview.candidate_selection?.family==='qwen38_dense'){
             const job=native.operation('install',{family:'qwen38_dense',model:'local',gguf_dir:path,loadAfter:true});
             return json(res,200,{...runtimeModels.libraryState(models.library()),nativeJob:job});
@@ -2176,26 +2184,33 @@ async function api(req, res, path, method, url) {
         return error(res, 409, 'Strata runs models on its own engine. Choose a verified llama-server adapter explicitly for this imported model.');
       }
       try{requireModelKvCompatible(candidate,loadConfig.expert);}catch(err){return error(res,409,err.message);}
-      const lib = await models.load(id, {
-        hardware: hw,
-        config: loadConfig,
-        beforeStart: async () => {for(const instance of native.state().instances)await native.unload(instance.id);},
-        onPhase: async (phase, variantId) => {
-          if (phase === 'loading') await monitor.beginLoading(variantId);
-          if (phase === 'error') {
-            monitor.engineStopped({modelId:variantId,status:'error',error:true});
-            engine.markStopped();
-            hub.send('engine',await engine.config());
-          }
-          if (phase === 'ready') {
-            await monitor.setModel(variantId);
-            monitor.idle('Model loaded — waiting for a request');
-            monitor.setContextMax(CONTEXT_TOKENS[store.get().beginner.contextLength] ?? 32768);
-            engine.markRunning(hw.accelerator.backend);
-            hub.send('engine', await engine.config());
-          }
-        },
-      });
+      /* A load this host refuses (the machine has too little free memory, the K/V precision is not one this model takes) is
+         a condition the person can act on, like the other refusals of this route: 409 with the engine's own words. It used to
+         escape into the request handler's catch-all, which answered 500 Internal Server Error and made a readable refusal
+         look like a broken server. */
+      let lib;
+      try {
+        lib = await models.load(id, {
+          hardware: hw,
+          config: loadConfig,
+          beforeStart: async () => {for(const instance of native.state().instances)await native.unload(instance.id);},
+          onPhase: async (phase, variantId) => {
+            if (phase === 'loading') await monitor.beginLoading(variantId);
+            if (phase === 'error') {
+              monitor.engineStopped({modelId:variantId,status:'error',error:true});
+              engine.markStopped();
+              hub.send('engine',await engine.config());
+            }
+            if (phase === 'ready') {
+              await monitor.setModel(variantId);
+              monitor.idle('Model loaded — waiting for a request');
+              monitor.setContextMax(CONTEXT_TOKENS[store.get().beginner.contextLength] ?? 32768);
+              engine.markRunning(hw.accelerator.backend);
+              hub.send('engine', await engine.config());
+            }
+          },
+        });
+      } catch (err) { const refusal = loadRefusal(err); return error(res, refusal.status, refusal.message); }
       return json(res, 200, runtimeModels.libraryState(lib));
     }
   }
