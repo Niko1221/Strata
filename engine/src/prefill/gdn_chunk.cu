@@ -222,6 +222,68 @@ __global__ void __launch_bounds__(128) gdn_chunk_fwd_kernel(float* __restrict__ 
     for (int r = 0; r < NS; ++r) state[((size_t) (w * NS + r) * HV + hh) * S + col] = W[r];
 }
 
+// The sequential recurrence of prefill/kernels.cu (gdn_rec_cols_pipe_kernel: one token after another, the state slice in registers, the next
+// token's inputs fetched while this one computes), with the q/k head pairing of this build (STRATA_GDN_QH).  On the Radeon 780M it reads a
+// prompt about 3x faster than the FP32 chunked scan above.  The same FP32 operations as the main engine's kernel; other rounding than the
+// chunked scan.  Used by strata-q4-lite under STRATA_Q4_GDN_REC=1 (gdn_rec_pipe).
+constexpr int RRG = 4, RRPG = S / RRG, RCB = 32, RNCB = S / RCB;
+__global__ void __launch_bounds__(RCB * RRG) gdn_rec_pipe_kernel(float* __restrict__ state, const float* __restrict__ h,
+                                                                 const float* __restrict__ gate,
+                                                                 const float* __restrict__ beta,
+                                                                 float* __restrict__ oc_out, int64_t T) {
+    constexpr int NT = RCB * RRG, LPT = S / NT;
+    __shared__ float sk[S], sq[S], red[RRG][RCB];
+    const int head = blockIdx.x / RNCB, cb = blockIdx.x % RNCB;
+    const int c = threadIdx.x, rg = threadIdx.y, tid = rg * RCB + c, col = cb * RCB + c;
+    const int qh = STRATA_GDN_QH(head, HK, HV);
+    float s[RRPG];
+    float* base = state + ((size_t) (rg * RRPG) * HV + head) * S + col;
+    const size_t rs = (size_t) HV * S;
+#pragma unroll
+    for (int r = 0; r < RRPG; ++r) s[r] = base[r * rs];
+    float nq[LPT], nk[LPT], nv = 0.0f, ng = 0.0f, nb = 0.0f;
+    auto fetch = [&](int64_t t) {
+        const float* ht = h + t * C;
+#pragma unroll
+        for (int u = 0; u < LPT; ++u) { nq[u] = ht[qh * S + tid + u * NT]; nk[u] = ht[HK * S + qh * S + tid + u * NT]; }
+        nv = ht[2 * HK * S + head * S + col];
+        ng = gate[t * HV + head];
+        nb = beta[t * HV + head];
+    };
+    if (T > 0) fetch(0);
+    for (int64_t t = 0; t < T; ++t) {
+        float cq[LPT], ck[LPT];
+#pragma unroll
+        for (int u = 0; u < LPT; ++u) { cq[u] = nq[u]; ck[u] = nk[u]; }
+        const float cv = nv, cg = ng, cbt = nb;
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < LPT; ++u) { sq[tid + u * NT] = cq[u]; sk[tid + u * NT] = ck[u]; }
+        __syncthreads();
+        if (t + 1 < T) fetch(t + 1);
+        const float g = __expf(cg);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RRPG; ++r) kv = fmaf(s[r], sk[rg * RRPG + r], kv);
+        red[rg][c] = kv;
+        __syncthreads();
+        const float kv_col = red[0][c] + red[1][c] + red[2][c] + red[3][c];
+        const float delta = (cv - g * kv_col) * cbt;
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RRPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[rg * RRPG + r] * delta);
+            o = fmaf(s[r], sq[rg * RRPG + r], o);
+        }
+        __syncthreads();
+        red[rg][c] = o;
+        __syncthreads();
+        if (rg == 0) oc_out[t * HV * S + head * S + col] = (red[0][c] + red[1][c] + red[2][c] + red[3][c]) * rsqrtf((float) S);
+    }
+#pragma unroll
+    for (int r = 0; r < RRPG; ++r) base[r * rs] = s[r];
+}
+
 // ---------------------------------------------------------------- wmma (m16n16k16) variant
 //
 // The FMA scan above is correct but latency-bound: per token it streams k_t and q_t from global into
@@ -647,6 +709,12 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
         cudaEventDestroy(pe0);
         cudaEventDestroy(pe1);
     }
+}
+
+void gdn_rec_pipe(float* state, const float* h, const float* gate, const float* beta, float* oc, int64_t T, void* stream) {
+    if (T <= 0) return;
+    gdn_rec_pipe_kernel<<<HV * RNCB, dim3(RCB, RRG), 0, (cudaStream_t) stream>>>(state, h, gate, beta, oc, T);
+    check("rec_pipe");
 }
 
 }  // namespace strata::prefill

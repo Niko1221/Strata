@@ -74,5 +74,7 @@ bool gdn_chunk_available();
 /// Scratch (A, P and the cumsum) is a grow-only static workspace, segmented so a 32k prompt does not size it.
 void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const float* beta, float* oc,
                           int64_t T, void* stream);
+// The sequential pipelined recurrence (prefill/kernels.cu's gdn_rec_cols_pipe_kernel with this build's head pairing): every token, oc as gdn_chunk_recurrence.
+void gdn_rec_pipe(float* state, const float* h, const float* gate, const float* beta, float* oc, int64_t T, void* stream);
 
 }  // namespace strata::prefill
