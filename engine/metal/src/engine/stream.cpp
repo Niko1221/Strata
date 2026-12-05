@@ -56,6 +56,7 @@ ExpertStream::~ExpertStream() {
         stop_ = true;
     }
     cv_.notify_all();
+    cv_urgent_.notify_all();
     for (auto& t : io_) t.join();
     if (fd_ >= 0) ::close(fd_);
 }
@@ -167,6 +168,7 @@ bool ExpertStream::open(const gguf::File& f, const std::vector<std::string>& blo
         }
     }
     nio_ = std::max(1, env_int("STRATA_METAL_IO_THREADS", 6));
+    urgent_io_ = std::max(0, std::min(nio_ - 1, env_int("STRATA_METAL_URGENT_IO", nio_ >= 4 ? 2 : 0)));
     split_ = std::max(1, std::min(8, env_int("STRATA_METAL_READ_SPLIT", 1)));
     // The read-ahead's depth and where its experts wait in the LRU both follow the expert size: small experts take a
     // deeper read-ahead held at the LRU front, and experts big enough that the SSD is the limit take a shallower one
@@ -176,6 +178,11 @@ bool ExpertStream::open(const gguf::File& f, const std::vector<std::string>& blo
     const bool big = (double) eb / nl_ > 1.5e6;
     pre_k_ = env_int("STRATA_METAL_PREFETCH", big ? 6 : 10);
     pre_k2_ = env_int("STRATA_METAL_PREFETCH2", 0);
+    pre_max_ = std::max(0, env_int("STRATA_METAL_PREFETCH_MAX", 3));
+    {
+        const char* em = std::getenv("STRATA_METAL_PREFETCH_MARGIN");
+        pre_margin_ = (em && *em) ? (float) std::atof(em) : 2.0f;
+    }
     prefetch_ = pre_k_ > 0;
     pre_mru_ = env_int("STRATA_METAL_PREFETCH_MRU", big ? 0 : 1) != 0;
     // timing only (WRONG answers): every missing expert is pointed at slot 0, nothing is read
@@ -343,19 +350,90 @@ void ExpertStream::read_part(int s, int l, int e, int part) {
     bytes_read_ += b - a;
 }
 
-void ExpertStream::io_main() {
+void ExpertStream::io_main(int tid) {
+    const bool urgent_only = tid < urgent_io_;
     for (;;) {
-        Job j;
+        Job j{};
         {
             std::unique_lock<std::mutex> g(mu_);
-            cv_.wait(g, [&] { return stop_ || !urgent_q_.empty() || !pre_q_.empty(); });
-            if (stop_) return;
-            if (!urgent_q_.empty()) { j = urgent_q_.front(); urgent_q_.pop_front(); }
-            else { j = pre_q_.front(); pre_q_.pop_front(); }
-            slots_[(size_t) j.slot].state = 2;
+            if (urgent_only) {
+                // During decode (mode 1), urgent_only workers stay strictly reserved for demand misses; during prompt
+                // prefill (mode 2), they also drain next-layer prompt read-aheads whenever urgent_q_ is empty.
+                cv_urgent_.wait(g, [&] {
+                    return stop_ || !urgent_q_.empty() ||
+                           (mode_.load(std::memory_order_relaxed) == 2 && !pre_q_.empty());
+                });
+                if (stop_) return;
+                if (!urgent_q_.empty()) {
+                    j = urgent_q_.front();
+                    urgent_q_.pop_front();
+                } else {
+                    j = pre_q_.front();
+                    pre_q_.pop_front();
+                }
+                slots_[(size_t) j.slot].state = 2;
+            } else {
+                cv_.wait(g, [&] {
+                    return stop_ || !urgent_q_.empty() || !pre_q_.empty() ||
+                           (!region_held_ && outstanding_ == 0 && !refill_pending_.empty());
+                });
+                if (stop_) return;
+                if (!urgent_q_.empty()) {
+                    j = urgent_q_.front();
+                    urgent_q_.pop_front();
+                    slots_[(size_t) j.slot].state = 2;
+                } else if (!pre_q_.empty()) {
+                    j = pre_q_.front();
+                    pre_q_.pop_front();
+                    slots_[(size_t) j.slot].state = 2;
+                } else {
+                    // Lazy strictly-idle refill (1 expert in flight only when outstanding_ == 0) so region restoration
+                    // never contends with decode demand misses or decode read-aheads.
+                    bool claimed = false;
+                    while (!region_held_ && outstanding_ == 0 && !refill_pending_.empty()) {
+                        const auto [rl, re] = refill_pending_.front();
+                        refill_pending_.pop_front();
+                        if (rl < 0 || rl >= nl_ || re < 0 || re >= ne_) continue;
+                        if (where_[(size_t) (rl * NE + re)] >= 0) continue;
+                        const int ci = lay_[(size_t) rl].cls;
+                        int empty_s = -1;
+                        const uint64_t cur_stamp = stamp_.load(std::memory_order_relaxed);
+                        for (int s = cls_[(size_t) ci].tail; s >= 0; s = slots_[(size_t) s].prev) {
+                            const Slot& x = slots_[(size_t) s];
+                            if (x.layer == -1 && !retired_[(size_t) s] && x.state.load() == 0 &&
+                                x.pin + (uint64_t) fence_lag_ < cur_stamp) {
+                                empty_s = s;
+                                break;
+                            }
+                        }
+                        if (empty_s < 0) {
+                            refill_pending_.clear();   // all slots in this class are already occupied by live experts
+                            break;
+                        }
+                        Slot& x = slots_[(size_t) empty_s];
+                        x.layer = (int16_t) rl;
+                        x.e = (int16_t) re;
+                        x.state = 2;
+                        x.pre = false;
+                        x.mode = 3;   // idle arena restoration: tracked in refill_bytes_, separate from decode dr_bytes_
+                        const int parts = cfd_ >= 0 ? split_ : 3 * split_;
+                        x.left = parts;
+                        ++outstanding_;
+                        ++refilled_;
+                        where_[(size_t) (rl * NE + re)] = empty_s;
+                        lru_back(empty_s);
+                        for (int p = 1; p < parts; ++p) pre_q_.push_back({empty_s, rl, re, p});
+                        j = {empty_s, rl, re, 0};
+                        claimed = true;
+                        break;
+                    }
+                    if (!claimed) continue;
+                }
+            }
         }
         read_part(j.slot, j.layer, j.e, j.part);
         bool done = false;
+        bool wake_refill = false;
         {
             std::lock_guard<std::mutex> g(mu_);
             Slot& x = slots_[(size_t) j.slot];
@@ -368,10 +446,13 @@ void ExpertStream::io_main() {
                 // knows which mode asked for it.  A read-ahead cancelled before it started never gets here and
                 // never read a byte, so the two agree.
                 if (x.mode == 1) dr_bytes_ += expert_bytes(j.layer);
+                else if (x.mode == 3) refill_bytes_ += expert_bytes(j.layer);
                 done = true;
+                wake_refill = (outstanding_ == 0 && !region_held_ && !refill_pending_.empty());
             }
         }
         if (done) done_cv_.notify_all();
+        if (wake_refill) cv_.notify_one();
     }
 }
 
@@ -381,7 +462,7 @@ void ExpertStream::submit(int s, int l, int e, bool urgent) {
     x.e = (int16_t) e;
     x.state = 1;
     x.pre = !urgent;
-    x.mode = (uint8_t) mode_;
+    x.mode = (uint8_t) mode_.load(std::memory_order_relaxed);
     const int parts = cfd_ >= 0 ? split_ : 3 * split_;
     x.left = parts;
     ++outstanding_;
@@ -439,6 +520,8 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
         std::fprintf(stderr, "strata metal stream: no expert profile at %s: the arena starts layer-interleaved\n", profile.c_str());
     }
     const size_t from_profile = rank.size();
+    loaded_rank_ = rank;
+    heat_.assign((size_t) nl_ * (size_t) ne_, 0);
     for (int e = 0; e < ne_; ++e)
         for (int l = 0; l < nl_; ++l)
             if (!seen[(size_t) l * NE + e]) rank.push_back({l, e});
@@ -522,7 +605,7 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
         k.tail = k.n ? k.base + k.n - 1 : -1;
     }
     mode_ = 0;   // the initial fill: its bytes belong to neither decode nor a prompt (arena_byte_hit_rate)
-    for (int i = 0; i < nio_; ++i) io_.emplace_back([this] { io_main(); });
+    for (int i = 0; i < nio_; ++i) io_.emplace_back([this, i] { io_main(i); });
     // the fill: the ranked pairs in steps (best first; each step in file order) on the I/O threads; before each step
     // grow() asks whether macOS still has the memory for it (arena_grow); the best-ranked ends at the LRU front
     uint64_t step = 1536ull << 20;
@@ -584,6 +667,7 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
             }
         }
         cv_.notify_all();
+        cv_urgent_.notify_all();
         {
             std::unique_lock<std::mutex> g(mu_);
             done_cv_.wait(g, [&] { return outstanding_ == 0; });
@@ -611,18 +695,42 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
         // the LRU order = the rank order (best at the front)
         for (size_t i = done; i-- > 0;) lru_front(where_[(size_t) (fill[i].first * NE + fill[i].second)]);
     }
-    if (stopped)
+    uint64_t trimmed = 0;
+    if (stopped) {
+        // Release unused tail pages of each chunk's MTLBuffer so retired slots do not occupy Metal working-set budget.
+        std::vector<uint64_t> active_end(chunks_.size(), 0);
+        for (int s = 0; s < base; ++s) {
+            if (retired_[(size_t) s]) continue;
+            const int ci = at[(size_t) s].first;
+            const uint64_t end_b = (at[(size_t) s].second + cls_[(size_t) cls_of(s)].pages) * PAGE;
+            if (end_b > active_end[(size_t) ci]) active_end[(size_t) ci] = end_b;
+        }
+        for (size_t ci = 0; ci < chunks_.size(); ++ci) {
+            const uint64_t keep_b = std::max<uint64_t>(PAGE, active_end[ci]);
+            if (keep_b < chunks_[ci].bytes) {
+                uint8_t* ptr = chunks_[ci].as<uint8_t>();
+                const uint64_t old_b = chunks_[ci].bytes;
+                cx.free(chunks_[ci]);
+                (void) munmap(ptr + keep_b, (size_t) (old_b - keep_b));
+                chunks_[ci] = cx.wrap(ptr, (size_t) keep_b);
+                arena_bytes_ -= (old_b - keep_b);
+                trimmed += (old_b - keep_b);
+            }
+        }
         std::fprintf(stderr, "strata metal stream: the arena's fill stopped after %.2f GB: macOS's free memory reached what it "
-                             "keeps; %.2f GB of the arena (%zu slots) stay unused\n", filled / 1e9, retired_bytes / 1e9, nretired);
-    arena_live_ = arena_bytes_ - retired_bytes;
+                             "keeps; %.2f GB of the arena (%zu slots) stay unused (%.2f GB tail MTLBuffer pages released)\n",
+                     filled / 1e9, retired_bytes / 1e9, nretired, trimmed / 1e9);
+    }
+    const uint64_t untrimmed_retired = retired_bytes > trimmed ? retired_bytes - trimmed : 0;
+    arena_live_ = arena_bytes_ > untrimmed_retired ? arena_bytes_ - untrimmed_retired : 0;
     fill_s_ = (now_ms() - t0) / 1e3;
     fill_bytes_ = bytes_read_.load();
     uint64_t pairs = 0;
     for (const auto& k : cls_) pairs += (uint64_t) k.n;
     std::fprintf(stderr, "strata metal stream: expert arena %.2f GB, %llu slots in %zu size classes, %zu experts read from the "
-                         "profile's top (%zu ranked) in %.1f s (%.2f GB/s); %d I/O threads, read-ahead top %d; %zu buffers\n",
-                 (arena_bytes_ - retired_bytes) / 1e9, (unsigned long long) (pairs - nretired), cls_.size(), done, from_profile, fill_s_,
-                 fill_bytes_ / 1e9 / std::max(1e-9, fill_s_), nio_, prefetch_ ? pre_k_ : 0, chunks_.size());
+                         "profile's top (%zu ranked) in %.1f s (%.2f GB/s); %d I/O threads (%d urgent-only), read-ahead top %d (max %d); %zu buffers\n",
+                 arena_live_ / 1e9, (unsigned long long) (pairs - nretired), cls_.size(), done, from_profile, fill_s_,
+                 fill_bytes_ / 1e9 / std::max(1e-9, fill_s_), nio_, urgent_io_, prefetch_ ? pre_k_ : 0, pre_max_, chunks_.size());
     // Wire the filled arena (mlock).  Unwired, the arena is ordinary anonymous memory whenever the GPU is not running a command buffer
     // (the GPU's own wiring ends a few seconds after the last one, and a Metal residency set does not hold it either), and macOS
     // compresses it when anything else wants memory - far enough to freeze the machine.  Wired, a file write can only shrink the
@@ -670,13 +778,17 @@ void ExpertStream::ahead(int ln, int T, const float* pred, int K) {
         const float* lg = pred + (size_t) t * NE;
         int top[kMaxAhead];
         int nt = 0;
+        float max_lg = -1e30f;
         for (int e = 0; e < ne_; ++e) {
+            if (lg[e] > max_lg) max_lg = lg[e];
             if (nt < K) { top[nt++] = e; continue; }
             int m = 0;
             for (int j = 1; j < K; ++j) if (lg[top[j]] < lg[top[m]]) m = j;
             if (lg[e] > lg[top[m]]) top[m] = e;
         }
+        const float thresh = pre_margin_ > 0.0f ? (max_lg - pre_margin_) : -1e30f;
         for (int j = 0; j < nt; ++j) {
+            if (lg[top[j]] < thresh) continue;
             int q = 0;
             while (q < np && pw[q].second != top[j]) ++q;
             if (q == np) pw[np++] = {lg[top[j]], top[j]};
@@ -685,12 +797,14 @@ void ExpertStream::ahead(int ln, int T, const float* pred, int K) {
     }
     std::sort(pw, pw + np, [](const auto& a, const auto& b) { return a.first > b.first; });
     bool any = false;
+    int issued = 0;
     {
         std::lock_guard<std::mutex> g(mu_);
         for (int j = 0; j < np; ++j) {
             const int key = ln * NE + pw[j].second;
             const int s0 = where_[(size_t) key];
             if (s0 >= 0) { lru_front(s0); continue; }
+            if (pre_max_ > 0 && issued >= pre_max_) break;
             const int s = victim(lay_[(size_t) ln].cls);
             if (s < 0) break;
             submit(s, ln, pw[j].second, false);
@@ -698,6 +812,7 @@ void ExpertStream::ahead(int ln, int T, const float* pred, int K) {
             if (pre_mru_) lru_front(s);
             else lru_back(s);
             ++pre_issued_;
+            ++issued;
             any = true;
         }
     }
@@ -725,7 +840,7 @@ bool ExpertStream::pending(int l, int e) const {
 void ExpertStream::begin_layer(int l, int T, int topk, const int32_t* ids, const float* pred, const float* pred2) {
     const double t0 = now_ms();
     const bool prompt = T > 8;   // a prompt chunk (the GEMM path): nearly every expert of the layer is used
-    mode_ = prompt ? 2 : 1;
+    mode_.store(prompt ? 2 : 1, std::memory_order_relaxed);
     if (l == 0) { if (prompt) ++p_chunks_; else ++windows_; }
     ++stamp_;                    // the slots this layer uses are pinned until the next handshake
     bool used[NE] = {};
@@ -733,7 +848,9 @@ void ExpertStream::begin_layer(int l, int T, int topk, const int32_t* ids, const
     int nw = 0;
     for (int i = 0; i < T * topk; ++i) {
         const int e = ids[i];
-        if (e < 0 || e >= NE || used[e]) continue;
+        if (e < 0 || e >= NE) continue;
+        if (!prompt && e < ne_ && !heat_.empty()) ++heat_[(size_t) l * (size_t) ne_ + (size_t) e];
+        if (used[e]) continue;
         used[e] = true;
         want[nw++] = e;
     }
@@ -808,7 +925,7 @@ void ExpertStream::begin_layer(int l, int T, int topk, const int32_t* ids, const
         if (prefetch_ && pred && l + 1 < nl_) ahead(l + 1, T, pred, pre_k_);
         if (pre_k2_ > 0 && pred2 && l + 2 < nl_) ahead(l + 2, T, pred2, pre_k2_);
     }
-    if (!wait.empty()) cv_.notify_all();   // the reads start now; finish_layer waits for them
+    if (!wait.empty()) { cv_urgent_.notify_all(); cv_.notify_all(); }   // the reads start now; finish_layer waits for them
     (prompt ? p_host_ms_ : host_ms_) += now_ms() - t0;
 }
 
@@ -853,7 +970,7 @@ void ExpertStream::finish_layer() {
                 ++p_streamed_;
                 any = true;
             }
-            if (any) cv_.notify_all();
+            if (any) { cv_.notify_all(); cv_urgent_.notify_all(); }
         }
         (prompt ? p_host_ms_ : host_ms_) += now_ms() - t0;
         return;
@@ -914,38 +1031,56 @@ uint8_t* ExpertStream::standalone_region(uint64_t bytes) {
 }
 
 void ExpertStream::hold_region(bool hold) {
-    std::unique_lock<std::mutex> g(mu_);
-    if (hold) {
-        // nothing may be reading into those slots: the queued read-aheads are dropped, the running ones waited for
-        std::vector<int> drop;
-        for (const Job& j : pre_q_)
-            if (slots_[(size_t) j.slot].state.load() == 1 && std::find(drop.begin(), drop.end(), j.slot) == drop.end())
-                drop.push_back(j.slot);
-        for (int s : drop) cancel_slot(s);
-        done_cv_.wait(g, [&] { return outstanding_ == 0; });
-        for (int s : region_slots_) {
-            Slot& x = slots_[(size_t) s];
-            if (x.layer >= 0) {
-                const int key = x.layer * NE + x.e;
-                where_[(size_t) key] = -1;
-                smap_.as<uint32_t>()[key] = 0xFFFFFFFFu;
+    bool wake = false;
+    {
+        std::unique_lock<std::mutex> g(mu_);
+        if (hold) {
+            mode_.store(2, std::memory_order_relaxed);
+            const bool first_hold = !region_held_;
+            region_held_ = true;
+            refill_pending_.clear();
+            // nothing may be reading into those slots: the queued read-aheads are dropped, the running ones waited for
+            std::vector<int> drop;
+            for (const Job& j : pre_q_)
+                if (slots_[(size_t) j.slot].state.load() == 1 && std::find(drop.begin(), drop.end(), j.slot) == drop.end())
+                    drop.push_back(j.slot);
+            for (int s : drop) cancel_slot(s);
+            done_cv_.wait(g, [&] { return outstanding_ == 0; });
+            if (first_hold) region_saved_.clear();
+            for (int s : region_slots_) {
+                Slot& x = slots_[(size_t) s];
+                if (x.layer >= 0) {
+                    if (first_hold && !retired_[(size_t) s]) region_saved_.push_back({x.layer, x.e});
+                    const int key = x.layer * NE + x.e;
+                    where_[(size_t) key] = -1;
+                    smap_.as<uint32_t>()[key] = 0xFFFFFFFFu;
+                }
+                x.layer = x.e = -1;
+                x.pre = false;
+                x.state = 3;
             }
-            x.layer = x.e = -1;
-            x.pre = false;
-            x.state = 3;
-        }
-        if (region_) std::memset(region_, 0, (size_t) region_bytes_);
-    } else {
-        for (int s : region_slots_) {
-            slots_[(size_t) s].state = 0;
-            if (!retired_[(size_t) s]) lru_back(s);   // a retired slot's memory serves the prompt only
+            if (region_) std::memset(region_, 0, (size_t) region_bytes_);
+        } else {
+            for (int s : region_slots_) {
+                slots_[(size_t) s].state = 0;
+                if (!retired_[(size_t) s]) lru_back(s);   // a retired slot's memory serves the prompt only
+            }
+            region_held_ = false;
+            mode_.store(1, std::memory_order_relaxed);
+            if (env_int("STRATA_METAL_REGION_REFILL", 1) != 0 && !region_saved_.empty()) {
+                for (const auto& p : region_saved_) refill_pending_.push_back(p);
+                region_saved_.clear();
+                wake = true;
+            }
         }
     }
+    if (wake) cv_.notify_all();
 }
 
 void ExpertStream::reset_stats() {
     lookups_ = hits_ = pre_hits_ = late_ = misses_ = pre_issued_ = pre_cancel_ = windows_ = 0;
-    d_bytes_ = m_bytes_ = dr_bytes_ = 0;
+    d_bytes_ = m_bytes_ = dr_bytes_ = refill_bytes_ = 0;
+    refilled_ = 0;
     p_lookups_ = p_hits_ = p_pre_ = p_misses_ = p_streamed_ = p_chunks_ = 0;
     p_wait_ms_ = p_host_ms_ = 0;
     bytes_read_ = 0;
@@ -1002,6 +1137,105 @@ std::string ExpertStream::check_invariants() const {
     return {};
 }
 
+bool ExpertStream::save_profile(const std::string& path, bool replace) {
+    if (path.empty() || !ready() || nl_ <= 0 || ne_ <= 0 || heat_.size() != (size_t) nl_ * (size_t) ne_) return false;
+    uint64_t session_tot = 0;
+    for (uint64_t c : heat_) session_tot += c;
+    if (session_tot == 0) return false;
+
+    const size_t total = (size_t) nl_ * (size_t) ne_;
+    std::vector<uint64_t> merged(total, 0);
+    const std::string cnt_path = path + ".counts";
+    if (!replace) {
+        if (FILE* cf = std::fopen(cnt_path.c_str(), "rb")) {
+            char m[4];
+            uint32_t h[3] = {};
+            if (std::fread(m, 1, 4, cf) == 4 && std::memcmp(m, "STHC", 4) == 0 &&
+                std::fread(h, 4, 3, cf) == 3 && h[0] == 1 && h[1] == (uint32_t) nl_ && h[2] == (uint32_t) ne_) {
+                std::vector<uint64_t> prev(total, 0);
+                if (std::fread(prev.data(), sizeof(uint64_t), total, cf) == total) {
+                    // Mild 0.99 decay for online merging so recent workloads gradually adapt without forgetting history.
+                    for (size_t i = 0; i < total; ++i) merged[i] = (prev[i] * 99ull) / 100ull;
+                }
+            }
+            std::fclose(cf);
+        }
+    }
+    for (size_t i = 0; i < total; ++i) merged[i] += heat_[i];
+
+    // Write companion counts file atomically.
+    {
+        const std::string tmp_cnt = cnt_path + ".tmp";
+        if (FILE* cf = std::fopen(tmp_cnt.c_str(), "wb")) {
+            const uint32_t h[3] = {1u, (uint32_t) nl_, (uint32_t) ne_};
+            bool ok = std::fwrite("STHC", 1, 4, cf) == 4 &&
+                      std::fwrite(h, 4, 3, cf) == 3 &&
+                      std::fwrite(merged.data(), sizeof(uint64_t), total, cf) == total;
+            std::fclose(cf);
+            if (ok) std::rename(tmp_cnt.c_str(), cnt_path.c_str());
+            else std::remove(tmp_cnt.c_str());
+        }
+    }
+
+    // Build tie-break rank from previously loaded profile, then layer-interleaved.
+    std::vector<uint32_t> tie(total, (uint32_t) total);
+    uint32_t tr = 0;
+    for (const auto& p : loaded_rank_) {
+        if (p.first >= 0 && p.first < nl_ && p.second >= 0 && p.second < ne_) {
+            const size_t idx = (size_t) p.first * (size_t) ne_ + (size_t) p.second;
+            if (tie[idx] == (uint32_t) total) tie[idx] = tr++;
+        }
+    }
+    for (int e = 0; e < ne_; ++e) {
+        for (int l = 0; l < nl_; ++l) {
+            const size_t idx = (size_t) l * (size_t) ne_ + (size_t) e;
+            if (tie[idx] == (uint32_t) total) tie[idx] = tr++;
+        }
+    }
+
+    std::vector<size_t> order(total);
+    for (size_t i = 0; i < total; ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        if (merged[a] != merged[b]) return merged[a] > merged[b];
+        return tie[a] < tie[b];
+    });
+
+    std::vector<uint16_t> pairs(total * 2);
+    std::vector<int32_t> table(total, -1);
+    size_t nonzero = 0;
+    for (size_t slot = 0; slot < total; ++slot) {
+        const size_t idx = order[slot];
+        if (merged[idx] > 0) ++nonzero;
+        const uint16_t l = (uint16_t) (idx / (size_t) ne_);
+        const uint16_t e = (uint16_t) (idx % (size_t) ne_);
+        pairs[slot * 2] = l;
+        pairs[slot * 2 + 1] = e;
+        table[idx] = (int32_t) slot;
+    }
+
+    const std::string tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    const uint32_t hdr[5] = {1u, (uint32_t) nl_, (uint32_t) ne_, (uint32_t) total, (uint32_t) total};
+    bool ok = std::fwrite("STRP", 1, 4, f) == 4 &&
+              std::fwrite(hdr, 4, 5, f) == 5 &&
+              std::fwrite(pairs.data(), sizeof(uint16_t), pairs.size(), f) == pairs.size() &&
+              std::fwrite(table.data(), sizeof(int32_t), table.size(), f) == table.size();
+    std::fclose(f);
+    if (!ok) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    std::fill(heat_.begin(), heat_.end(), 0);
+    std::fprintf(stderr, "strata metal stream: saved calibrated expert profile to %s (%zu/%zu active pairs, %llu decode hits this session)\n",
+                 path.c_str(), nonzero, total, (unsigned long long) session_tot);
+    return true;
+}
+
 void ExpertStream::report(FILE* f) const {
     if (!ready()) return;
     if (p_chunks_)
@@ -1030,11 +1264,11 @@ void ExpertStream::report(FILE* f) const {
     if (windows_)
         std::fprintf(f, "expert stream arena      byte hit rate %.4f with the read-ahead, %.4f for the arena alone "
                         "(%.2f GB demanded, %.2f GB the demand path missed, %.2f GB the SSD delivered FOR DECODE "
-                        "= %.1f MB a window - THAT is the number a tok/s budget divides by the bandwidth; the SSD "
-                        "moved %.2f GB in all, the arena's fill and any prompt included); read-ahead yield "
+                        "= %.1f MB a window - THAT is the number a tok/s budget divides by the bandwidth; idle region "
+                        "refill restored %llu slots / %.2f GB; the SSD moved %.2f GB in all); read-ahead yield "
                         "%.4f (%llu issued, %llu hit, %llu of those still in flight, %llu dropped before any read)\n",
                      byte_hit_rate(), arena_byte_hit_rate(), d_bytes_ / 1e9, m_bytes_ / 1e9, dr_bytes_ / 1e9,
-                     dr_bytes_ / 1e6 / w, bytes_read_.load() / 1e9,
+                     dr_bytes_ / 1e6 / w, (unsigned long long) refilled_, refill_bytes_ / 1e9, bytes_read_.load() / 1e9,
                      pre_issued_ ? (double) pre_hits_ / (double) pre_issued_ : 0.0, (unsigned long long) pre_issued_,
                      (unsigned long long) pre_hits_, (unsigned long long) late_, (unsigned long long) pre_cancel_);
 }
