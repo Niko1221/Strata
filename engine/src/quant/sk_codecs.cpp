@@ -37,6 +37,7 @@
 #define STRATA_SK_AVX2 1
 #elif defined(__aarch64__)
 #include <arm_neon.h>
+#if defined(__ARM_FEATURE_DOTPROD) || defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 10)
 #if defined(__linux__)
 #include <sys/auxv.h>
 #ifndef HWCAP_ASIMDDP
@@ -44,6 +45,7 @@
 #endif
 #endif
 #define STRATA_SK_NEON_DOTPROD 1
+#endif
 #endif
 
 STRATA_SK_NS_OPEN
