@@ -19,6 +19,9 @@ includes hardware, settings, and per-run JSON. The
 and their limits. Report what you actually measured and label estimates separately.
 
 ## Community reports
+- [2026-12-04: AMD Radeon 780M (gfx1103, integrated), Ryzen 7 255, 60 GiB DDR5](bench-results/2026-12-04-community-radeon-780m-qwen4-35b-a3b/README.md):
+  Qwen4-35B-A3B Compact through a gfx1103 source build of strata-q4-lite, 32,768-token context; stock decode 21.3 tok/s, 4K / 16K
+  prompt 146.2 / 141.8 tok/s; with the `--serve` MTP fix and the opt-in 780M prompt switches decode 26.1 tok/s, prompt 321.4 / 321.4 tok/s.
 
 - [2026-12-04: 2x Tesla PG500-216 + 1x Tesla V100-PCIE-32GB (sm_70), dual Xeon E5-2696 v3, 128 GiB RAM](bench-results/2026-12-04-community-3x-tesla-32gb-qwen4-35b-a3b/README.md):
   engine built from the qwen4 bring-up (PR #7774, 0.1.73, q4_lite/sm_70), Qwen4-35B-A3B Unsloth
