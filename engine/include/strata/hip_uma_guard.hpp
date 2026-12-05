@@ -161,8 +161,16 @@ inline void effective_uma_memory(bool is_uma, uint64_t carveout_free, uint64_t c
     // while Strix Halo / newer Adrenalin exposes up to 75%-85% via coherent host-mapped GTT.
     const uint64_t ram_usable_total = hm.total_bytes > os_margin ? (hm.total_bytes - os_margin) : 0;
     const uint64_t ram_usable_free = hm.avail_bytes > (os_margin / 2) ? (hm.avail_bytes - (os_margin / 2)) : 0;
+#if defined(_WIN32)
+    // On Windows, GlobalMemoryStatusEx reports host RAM after BIOS carveout is subtracted, so carveout + RAM are disjoint.
     const uint64_t combined_total = std::max(carveout_total, std::min(carveout_total + ram_usable_total, hm.total_bytes + carveout_total));
     const uint64_t combined_free = std::max(carveout_free, std::min(combined_total, carveout_free + ram_usable_free));
+#else
+    // On Linux ROCm/KFD, hipMemGetInfo already reports the GTT aperture backed by system RAM (overlapping /proc/meminfo MemTotal).
+    // Count unified memory once instead of adding GTT + host RAM.
+    const uint64_t combined_total = std::max(carveout_total, ram_usable_total);
+    const uint64_t combined_free = std::min(combined_total, std::max(carveout_free, ram_usable_free));
+#endif
     out_total = combined_total;
     out_free = combined_free;
 }

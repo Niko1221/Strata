@@ -841,3 +841,165 @@ tokens in a load test without stalls. llama.cpp (3cf0325, ROCm) on the same mach
 **Community gfx1150 (890M).** Prompts 3.6K tokens 124 -> 216 tok/s and 7K 130 -> 226 tok/s with the table, decode unchanged.
 
 **gfx1151 table (100400).** `hip_prefill_hipblaslt_gemm` passes (`launches=4 fallbacks=0`); HIP ctest 61 of 62.
+
+**Inkling-2-Mini global attention (gfx1150).** On a Radeon 890M, limiting unrolling in the causal attention
+tail reduced allocated registers from 240 to 224 per thread. Two 16,384-token profiled runs with FP16 KV
+showed no clear speedup: global attention took 5.106–5.146 s before and 5.124–5.160 s after, with busy GPU
+clocks averaging 2.27–2.30 GHz. A synthetic 4,100-token prompt had mean KLD rounded to 0.000000 and 100%
+top-1 agreement over 4,099 positions; 32 greedy token IDs matched. This does not establish bitwise equivalence
+or performance on other hardware.
+
+**Inkling-2-Mini compact MoE launches (gfx1150).** On a Radeon 890M, two 16,384-token real-document
+prefill runs with FP16 KV took 43.21–43.64 s before and 44.61–44.87 s with compact launches. Busy GPU clocks
+averaged 2.248–2.275 GHz before and 2.234–2.240 GHz after. In one counter run, MoE W13 fetched 169M vs
+338M KB and W2 fetched 74M vs 185M KB. The cause of the regression is not established. A 4,096-token real
+prompt had mean KLD rounded to 0.000000 and 100% top-1 agreement over 4,095 positions; 32 greedy IDs matched.
+Other formats, long-context numerical parity, and other GPUs were not checked.
+
+Grouping compact tiles by expert improved one close-clock 16,384-token pair from 45.23 s to 43.81 s
+(2.242 vs 2.249 GHz). In one counter run, W13 fetched 341M vs 174M KB and W2 fetched 186M vs 76M KB.
+The prototype matched 32 greedy IDs on a 4,096-token real prompt and had mean KLD rounded to 0.000000 and
+100% top-1 agreement over 599 synthetic positions. Clocks drifted in the other runs; smaller batches,
+other formats, long-context numerical parity, and other GPUs need testing.
+
+**Inkling-2-Mini Strix Point prefill, decode, and opt-in XDNA 2 NPU offload (gfx1150 + aie2p).** On a
+Radeon 890M (16 CU, 33.5 W STAPM, 64 GB RAM) with `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf`, FP16 KV, and
+`--gen 128`, same-day `--bench` runs comparing `origin/main` (`4560d0379`, default path) against this branch
+(`d3d306574`, `STRATA_INK_STRIXHALO=1`, including fused `loop_ctrl` down projection, GQA-grouped SWA split-KV
+decode, and GQA + multi-token grouped split-KV DFlash 2 tree verify):
+
+| Prompt | `origin/main` (`4560d0379`) Prefill / Plain / DFlash 2 | This branch (`STRATA_INK_STRIXHALO=1`) Prefill / Plain / DFlash 2 | Speedup (Prefill / Plain / DFlash 2) |
+|---:|---|---|---|
+| 1,024 | 229.5 / 7.6 / 7.5 tok/s | 453.4 / 14.6 / 27.8 tok/s | 1.98x / 1.92x / 3.71x |
+| 4,096 | 204.9 / 7.4 / 7.2 tok/s | 487.4 / 14.9 / 30.9 tok/s | 2.38x / 2.01x / 4.29x |
+| 16,384 | 162.0 / 6.6 / 6.5 tok/s | 435.7 / 12.8 / 23.3 tok/s | 2.69x / 1.94x / 3.58x |
+| 32,768 | 134.2 / 5.7 / 5.7 tok/s | 365.3 / 11.8 / 21.5 tok/s | 2.72x / 2.07x / 3.77x |
+
+The DFlash 2 column above includes the rebased 0.2.24 `gfx1150` fast-mode additions: Q8 DFlash 2 draft
+projections with fused activation quantization (`STRATA_INK_HALO_DF2_FAST=1`, 526 -> 490 MiB weights,
+draft 14.6 -> 12.8 ms), a calibrated `gfx1150` millisecond draft-window and 2nd-branch sibling tree policy
+(`STRATA_INK_HALO_DF2_POLICY=1`, `STRATA_INK_HALO_DF2_TREE=1`, keeping `pass0_survive >= 8` for DFlash 2),
+and FP16 WMMA 16x16x16 GQA + single-KV-pass split-KV tree attention (`STRATA_INK_HALO_GQA_TREE_WMMA=1`,
+`STRATA_INK_HALO_GQA_TREE_SINGLE_PASS=1`, assigning 1 wave per 5-token Q-tile so 16K/32K KV is read once
+for all `M <= 16` instead of 2x-3x) plus hybrid DFlash 2 + PLD leaf-grafting (`STRATA_INK_HALO_DF2_LEAF_PLD=1`),
+lifting DFlash 2 decode over the earlier scalar GQA tree kernel from 25.2 / 29.4 / 21.7 / 17.1 to
+27.8 / 32.1 / 23.9 / 22.9 tok/s (with per-slot online confidence calibration `cal_gamma` active by default)
+while keeping 64/64 exact greedy token parity on `details-4096.ids` and unchanged `ref600.bin` mean KLD
+(0.003908, 94.82% top-1). Enabling opt-in Zero-Draft Root-PLD (`STRATA_INK_HALO_ROOT_PLD=1`, 5-gram exact
+match skipping the 13 ms draft pass with exponential miss backoff and lifted speculative commit capacity up
+to `M <= 12`) reaches 51.0 tok/s at 4K (up from 46.4 tok/s at `M <= 8`) and 41.5 tok/s at 16K (up from
+38.1 tok/s before single-KV-pass GQA; 64/64 greedy parity on `details-4096.ids`), and stays off by default
+so non-repeating outputs never pay false-positive Root-PLD misses. For `S_K` `.strata` packs
+(`Inkling-2-Mini-SQ-10.strata`, 9.8 GB), native `sdot4_i32` grouped-MoE decode (`STRATA_INK_HALO_SK_I8_DEC=1`,
+default on) lifts 4K DFlash 2 decode from 10.4 to 19.1 tok/s (+83.7%, 16/16 greedy parity on `details-4096.ids`).
+Opt-in `STRATA_INK_HALO_Q4_TRUNK=1` quantizes the decode dense trunk (`qkvrg` + `wo`) to symmetric `Q4_G32`
+with SWAR `int4 -> int8` `sdot4_i32` kernels (1,288 -> 682 MB trunk VRAM), lifting 4K plain `B=1` decode
+from 14.9 to 16.3-16.5 tok/s (+9.4%, 16/16 greedy parity on `details-4096.ids`; DFlash 2 31.9 tok/s).
+On prefill, fusing `RMSNorm + Q8_ROW` (`STRATA_INK_HALO_FUSED_NORM_Q8=1`) and 3-channel SWA loop-controller
+`RMS + Down` (`STRATA_INK_HALO_FUSED_CTRL3_SWA=1`) saves ~100-130 ms per 4K chunk (`res_ctrl` 687 -> 601-620 ms,
+`qkvrg` 879 -> 834-852 ms, 64/64 exact greedy parity). Two prefill experiments were tested and dropped:
+pre-dequantizing `IQ3_S` MoE experts to `Q8_32` (408.1 vs ~498 tok/s: 2.5x DRAM expansion on 68 GB/s UMA)
+and W4A4 `iu4` WMMA on the dense prefill trunk (slower `qkvrg` 953 ms and `ref600.bin` KLD 0.056378).
+
+On real-document prompts (`details-4096.ids` and `details-16384.ids`), GPU-only `STRATA_INK_STRIXHALO=1`
+reached 505.1 tok/s (8.11 s) at 4,096 and 456.3 tok/s (35.90 s) at 16,384, with `ref600.bin` mean KLD
+0.003908 (94.82% top-1; default non-halo path 0.001974, 95.99% top-1) and 16/16 greedy token parity on
+DFlash 2 tree verify. With opt-in concurrent XDNA 2 NPU MoE W13 offload
+(`STRATA_INK_NPU=1 STRATA_INK_NPU_W4A8=1`, 24/128 experts, bidirectional zero-copy via `hipHostRegister` on
+`amdxdna` BOs), real-document 4,096-token prefill reached 533.7 tok/s (7.67 s), `--bench` 4,096 with DFlash 2
+reached 503.2 tok/s prefill / 23.3 tok/s decode, and `--bench` 16,384 reached 430.2 tok/s (38.08 s);
+real-document 16,384 was 451.5 tok/s (36.29 s, 8/8 greedy token match) due to the shared 33.5 W STAPM limit.
+`--kv fp8` halves KV RAM (`ref600.bin` mean KLD 0.004441, 94.66% top-1) but is slower on `gfx1150`
+(4K: 485.2 / 13.4 / 25.6 tok/s; 32K: 296.3 / 9.3 / 16.7 tok/s) because FP8 unpacks in software ALU;
+adding opt-in `STRATA_INK_HALO_KV_INT8=1` stores symmetric `int8_t` with `amax/127` scales in the same
+1-byte `--kv fp8` pools, improving `ref600.bin` mean KLD to 0.004189 (93.82% top-1) and lifting DFlash 2
+decode to 33.5 tok/s at 4K (+30.9% over FP8, beating FP16's 32.1 tok/s at half the KV RAM) and 18.9 tok/s
+at 32K (+13.2% over FP8; 32K prefill 296.3 -> 318.2 tok/s).
+Clocks were unlocked and other GPUs or non-GSQ-RCO formats were not tested.
+
+## Opt-in XDNA 2 NPU offload setup and kernel compilation (Linux / Fedora)
+
+Inkling-2-Mini supports optional concurrent GPU + XDNA 2 NPU offload on Strix Point (`aie2p`, 4 columns)
+through `libhrx.so.0` (`dlopen` at runtime, no hard link dependency).
+
+### 1. Install runtime headers and configure permissions
+
+On Fedora, install the `amdxdna` XRT and HRX packages from the `abn/amd-npu` COPR:
+
+```sh
+sudo dnf copr enable abn/amd-npu
+sudo dnf install xrt-devel hrx-devel
+```
+
+Allow your user to access `/dev/accel/accel0` and pin NPU/GPU buffers in RAM:
+
+```sh
+sudo usermod -aG render "$USER"
+```
+
+Add `memlock` limits in `/etc/security/limits.d/99-amd-npu.conf`:
+
+```text
+@render soft memlock unlimited
+@render hard memlock unlimited
+```
+
+Log out and back in, then verify `id` shows `render` and `ulimit -l` prints `unlimited`.
+
+### 2. Install the `mlir-aie` and `llvm-aie` (Peano) kernel toolchain
+
+Create a Python 3.12 virtualenv outside `/tmp` (building xclbins can exceed small `tmpfs` `/tmp` mounts)
+and install the AIE2P compiler wheels:
+
+```sh
+mkdir -p "$HOME/tmp"
+python3.12 -m venv "$HOME/tmp/npu-venv"
+export TMPDIR="$HOME/tmp"
+
+"$HOME/tmp/npu-venv/bin/pip" install --upgrade pip numpy ml_dtypes
+"$HOME/tmp/npu-venv/bin/pip" install mlir_aie mlir-python-extras \
+  -f https://github.com/Xilinx/mlir-aie/releases/expanded_assets/latest-wheels
+"$HOME/tmp/npu-venv/bin/pip" install llvm-aie \
+  -f https://github.com/Xilinx/llvm-aie/releases/expanded_assets/nightly
+HOST_MLIR_PYTHON_PACKAGE_PREFIX=aie "$HOME/tmp/npu-venv/bin/pip" install --no-build-isolation \
+  "aie-python-extras @ git+https://github.com/makslevental/mlir-python-extras.git"
+```
+
+### 3. Compile the AIE2P xclbin and instruction binaries
+
+The AIE2P C++ core kernels and IRON MLIR generators live in `engine/src/inkling2/hip/npu/`.
+Build both the INT8 (`M=256, N=512, K=2304`) and W4A8 (`M=256, N=1024, K=2304`) binaries:
+
+```sh
+NPU_VENV="$HOME/tmp/npu-venv" \
+OUT_DIR="$HOME/tmp/ink-npu/gemm" \
+  engine/src/inkling2/hip/npu/build_npu_kernels.sh
+```
+
+This produces:
+
+- `gemm_bf16_32x128_m256_k2304.xclbin` + `insts_bf16_32x128_m256_k2304.bin` (INT8 dense `qkvrg` + MoE W13)
+- `gemm_w4a8_m256_n1024_k2304.xclbin` + `insts_w4a8_m256_n1024_k2304.bin` (W4A8 MoE W13, bidirectional zero-copy)
+
+### 4. Build and run `strata-inkling` with NPU offload
+
+Build `strata-inkling` normally (if `<hrx/hrx_runtime.h>` and `<hrx/hrx_amdxdna.h>` are present in `/usr/include`,
+NPU support is compiled in automatically and stays disabled unless `STRATA_INK_NPU=1` is set):
+
+```sh
+STRATA_INK_STRIXHALO=1 \
+STRATA_INK_NPU=1 \
+STRATA_INK_NPU_W4A8=1 \
+STRATA_INK_NPU_MOE_EXP=24 \
+STRATA_INK_NPU_DIR="$HOME/tmp/ink-npu/gemm" \
+  ./build-ink-gfx1150/strata-inkling --native /path/to/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf ...
+```
+
+Useful environment variables:
+
+- `STRATA_INK_NPU=1`: enable opt-in XDNA 2 NPU offload (default off).
+- `STRATA_INK_NPU_W4A8=1`: use the W4A8 `N=1024` MoE W13 path with GPU-packed zero-copy `bA_bo_` and `bC_bo_`.
+- `STRATA_INK_NPU_MOE_EXP=24`: number of MoE experts per layer (out of 128) offloaded to the NPU.
+- `STRATA_INK_NPU_FRAC=0.1875`: dense `qkvrg` row fraction for the INT8 path (ignored in W4A8 mode).
+- `STRATA_INK_NPU_DIR`: directory containing the compiled `.xclbin` and `.bin` files (defaults to `$HOME/tmp/ink-npu/gemm`).
+- `STRATA_INK_NPU_PROF=1`: print NPU wait/pack/execute/copy timings on exit.

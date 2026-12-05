@@ -19,6 +19,7 @@
 #include "ink_hip_tree.hip.h"
 #include "ink_hip_moe_topup.hip.h"
 #include "ink_hip_blaslt.hpp"
+#include "ink_npu_hrx.h"
 #include "ink_hip_hybrid.hpp"
 #include "ink_hip_r9700_state.hpp"
 #include "ink_hip_strixhalo_megakernel.hip.h"
@@ -177,13 +178,13 @@ __global__ void __launch_bounds__(256) k_sconv_rollback_pair(
     const uint16_t* __restrict__ snap_b,  // [n_visits, 3, C]
     const uint16_t* __restrict__ rec_b,   // [n_visits, 8, C]
     uint16_t* __restrict__ pool_b,        // [n_visits, max_slots, 3, C]
-    int slot, int max_slots, int n_visits, int keep_steps, int C) {
+    int slot, int max_slots, int n_visits, int keep_steps, int C, int rec_cap = 8) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int v = blockIdx.y;
     if (c >= C || v >= n_visits) return;
     const size_t dbase = (static_cast<size_t>(v) * max_slots + slot) * 3 * C;
     const size_t sbase = static_cast<size_t>(v) * 3 * C;
-    const size_t rbase = static_cast<size_t>(v) * 8 * C;
+    const size_t rbase = static_cast<size_t>(v) * static_cast<size_t>(rec_cap) * C;
     for (int lag = 0; lag < 3; ++lag) {
         const int t = keep_steps - 3 + lag;
         pool_a[dbase + lag * C + c] = (t < 0) ? snap_a[sbase + (t + 3) * C + c] : rec_a[rbase + t * C + c];
@@ -758,7 +759,7 @@ public:
 
     bool supports_sampled_spec() const noexcept override {
         if (r9700_ != nullptr) return r9700_->cfg.spec_opt && has_dspark_;
-        return halo_ && halo_->cfg.sampled_tree && has_dspark_;
+        return halo_ && halo_->cfg.sampled_tree && (has_dspark_ || has_df2_);
     }
 
     // The one batched multi-slot speculative hook of the shared serve loop (ink_backend.h); the R9700 and the Strix Halo each implement it.
@@ -1118,9 +1119,10 @@ public:
             if (hcfg.wddm_flush_stride >= 0) guard_.visit_flush_stride = hcfg.wddm_flush_stride;
             if (hcfg.zen5_l3) pin_zen5_physical_core_high_qos(0);
             if (!hcfg.default_set) std::fprintf(stderr,
-                         "[ink-halo] Strix Halo gfx1151 %s mode ACTIVE (chunk=%d flush=%d slab=%d swa_fused=%d "
+                         "[ink-halo] Strix %s %s mode ACTIVE (chunk=%d flush=%d slab=%d swa_fused=%d "
                          "pass0=%d(%d) tree16=%d sample=%d u4=%d pld=%d c64=%d | pf_i8=%d pf_iu4=%d q8_trunk=%d fp8_c64=%d turbo=%d | "
                          "DirectML=%d XRT=%d)\n",
+                         mem_info_.arch_name,
                          hcfg.exact_mode ? "EXACT" : "FAST",
                          guard_.max_prefill_chunk, guard_.visit_flush_stride,
                          (int)hcfg.slab_arena, (int)hcfg.swa_fused,
@@ -1210,6 +1212,7 @@ public:
         // Initialize dynamic hipBLASLt Tensile runner (RDNA3/3.5/4; cleanly falls back on RDNA2 or missing DLL/SO)
         (void)blaslt_.init(mem_info_.is_uma, mem_info_.gen);
         blaslt_.warmup(mem_info_.is_uma, stream_);
+        (void)npu_.init();
         // M >= 8 unlocks hipBLASLt for B=8 DSpark verify, DSpark 3L drafter, and c=8..64 batching!
         blaslt_min_m_ = 8;
         if (const char* ev = std::getenv("STRATA_HIPBLASLT_MIN_M")) {
@@ -2413,11 +2416,15 @@ public:
         layer_all_ep2_.assign(c_.n_phys, true);
         layer_gu_class_.assign(c_.n_phys, 3);
         layer_dn_class_.assign(c_.n_phys, 3);
+        layer_gu_sk23_.assign(c_.n_phys, 0);
+        layer_dn_sk23_.assign(c_.n_phys, 0);
+        layer_gu_gguf_type_.assign(c_.n_phys, 0);
+        layer_dn_gguf_type_.assign(c_.n_phys, 0);
         for (int il = 0; il < c_.n_phys; ++il) {
             std::vector<GpuExpertDesc> tbl(c_.n_experts);
             std::vector<GpuExpertDesc> peer_tbl(ep2_active_ ? c_.n_experts : 0);
-            bool all_gu_sk = true, all_gu_sf4 = true, all_gu_mx8 = true;
-            bool all_dn_sk = true, all_dn_sf4 = true, all_dn_mx8 = true;
+            bool all_gu_sk = true, all_gu_sf4 = true, all_gu_mx8 = true, all_gu_sk23 = true, all_gu_gguf = true;
+            bool all_dn_sk = true, all_dn_sf4 = true, all_dn_mx8 = true, all_dn_sk23 = true, all_dn_gguf = true;
             for (int e = 0; e < c_.n_experts; ++e) {
                 const int dir_idx = model.dir_index_of[il * c_.n_experts + e];
                 GpuExpertDesc d{};
@@ -2433,26 +2440,39 @@ public:
                     if (d.gu_code != CODE_SF4) all_gu_sf4 = false;
                     if (d.gu_code != CODE_MX8) all_gu_mx8 = false;
                     if (d.gu_code == CODE_SF4 || d.gu_code == CODE_MX8 || d.gu_code == CODE_GGUF_RAW) all_gu_sk = false;
+                    if (d.gu_code != CODE_S2_K && d.gu_code != CODE_S3_K) all_gu_sk23 = false;
+                    if (d.gu_code != CODE_GGUF_RAW) all_gu_gguf = false;
                     if (d.dn_code != CODE_SF4) all_dn_sf4 = false;
                     if (d.dn_code != CODE_MX8) all_dn_mx8 = false;
                     if (d.dn_code == CODE_SF4 || d.dn_code == CODE_MX8 || d.dn_code == CODE_GGUF_RAW) all_dn_sk = false;
+                    if (d.dn_code != CODE_S2_K && d.dn_code != CODE_S3_K) all_dn_sk23 = false;
+                    if (d.dn_code != CODE_GGUF_RAW) all_dn_gguf = false;
                 } else if (ep2_active_ && dir_idx >= 0 && peer_expert_gpu_offset_[dir_idx] != static_cast<size_t>(-1)) {
                     pd.body = peer_expert_gpu_arena_.dev_ptr + peer_expert_gpu_offset_[dir_idx];
                     pd.dn_offset = dir[dir_idx].dn_offset;
                     pd.gu_code = dir[dir_idx].gu_code_id;
                     pd.dn_code = dir[dir_idx].dn_code_id;
                     layer_all_gpu_[il] = false;
-                    all_gu_sk = all_gu_sf4 = all_gu_mx8 = all_dn_sk = all_dn_sf4 = all_dn_mx8 = false;
+                    all_gu_sk = all_gu_sf4 = all_gu_mx8 = all_gu_sk23 = all_gu_gguf = false;
+                    all_dn_sk = all_dn_sf4 = all_dn_mx8 = all_dn_sk23 = all_dn_gguf = false;
                 } else {
                     layer_all_gpu_[il] = false;
                     layer_all_ep2_[il] = false;
-                    all_gu_sk = all_gu_sf4 = all_gu_mx8 = all_dn_sk = all_dn_sf4 = all_dn_mx8 = false;
+                    all_gu_sk = all_gu_sf4 = all_gu_mx8 = all_gu_sk23 = all_gu_gguf = false;
+                    all_dn_sk = all_dn_sf4 = all_dn_mx8 = all_dn_sk23 = all_dn_gguf = false;
                 }
                 tbl[e] = d;
                 if (ep2_active_) peer_tbl[e] = pd;
             }
             layer_gu_class_[il] = all_gu_sk ? 0 : (all_gu_sf4 ? 1 : (all_gu_mx8 ? 2 : 3));
             layer_dn_class_[il] = all_dn_sk ? 0 : (all_dn_sf4 ? 1 : (all_dn_mx8 ? 2 : 3));
+            layer_gu_sk23_[il] = all_gu_sk23 ? 1 : 0;
+            layer_dn_sk23_[il] = all_dn_sk23 ? 1 : 0;
+            if (model.kind == ModelSourceKind::Gguf && model.gguf_adapter &&
+                il < static_cast<int>(model.gguf_adapter->layers.size())) {
+                if (all_gu_gguf) layer_gu_gguf_type_[il] = model.gguf_adapter->layers[il].gu_type;
+                if (all_dn_gguf) layer_dn_gguf_type_[il] = model.gguf_adapter->layers[il].dn_type;
+            }
             h_layer_exps_[il] = tbl;
             if (!upload_raw(d_layer_exps_[il], tbl.data(), tbl.size() * sizeof(GpuExpertDesc), err)) return false;
             if (ep2_active_) {
@@ -2865,7 +2885,10 @@ public:
                 !hip_ok(alloc_gpu_buffer(halo_->d_active_eids, 129 * sizeof(int32_t), mem_info_.is_uma), "halo active eids", err)) {
                 return false;
             }
-            if (halo_->cfg.screen_u4 && has_dspark_ && packed_trunk_.count("model.llm.unembed.weight") > 0 && (c_.hidden & 63) == 0) {
+            if (has_df2_ && df2_) {
+                df2_->h.halo_fast_head = !halo_->cfg.exact_mode;
+            }
+            if (halo_->cfg.screen_u4 && (has_dspark_ || has_df2_) && packed_trunk_.count("model.llm.unembed.weight") > 0 && (c_.hidden & 63) == 0) {
                 const auto& unemb_pk = packed_trunk_.at("model.llm.unembed.weight");
                 const int V = c_.vocab_unpadded;
                 const int D = c_.hidden;
@@ -2882,6 +2905,10 @@ public:
                     halo_->screen_u4.V = V;
                     halo_->screen_u4.D = D;
                     halo_->screen_u4.ready = true;
+                    if (has_df2_ && df2_ && !halo_->cfg.exact_mode) {
+                        df2_->h.screen_u4_q4 = reinterpret_cast<const uint32_t*>(halo_->screen_u4.d_q4.dev_ptr);
+                        df2_->h.screen_u4_sc = reinterpret_cast<const half_t*>(halo_->screen_u4.d_sc.dev_ptr);
+                    }
                 } else {
                     halo_->screen_u4.release();
                     (void)hipGetLastError();
@@ -3070,6 +3097,7 @@ public:
                 }
             }
             if (halo_->cfg.trunk_q8 && !halo_->cfg.exact_mode && !halo_->sf4_trunk_ready && (c_.hidden & 31) == 0) {
+                const bool use_q4_trunk = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_Q4_TRUNK", false);
                 const int D = c_.hidden;
                 const int q_dim = c_.n_head * c_.head_dim;
                 const int kv_dim = c_.n_kv * c_.head_dim;
@@ -3077,39 +3105,149 @@ public:
                 const int tot_qkvrg = 2 * q_dim + r_dim + 2 * kv_dim;
                 halo_->q8_qkvrg.resize(c_.n_phys);
                 halo_->q8_wo.resize(c_.n_phys);
+                bool all_q4_ok = use_q4_trunk;
                 for (int il = 0; il < c_.n_phys; ++il) {
                     if (trunk_qkvrg_[il].dev_ptr != nullptr &&
                         trunk_qkvrg_[il].bytes == static_cast<size_t>(tot_qkvrg) * D * sizeof(uint16_t)) {
                         auto& qm = halo_->q8_qkvrg[il];
-                        if (alloc_gpu_buffer(qm.d_q8, static_cast<size_t>(tot_qkvrg) * D, mem_info_.is_uma) == hipSuccess &&
+                        const size_t w_bytes = use_q4_trunk ? (static_cast<size_t>(tot_qkvrg) * (D >> 1)) : (static_cast<size_t>(tot_qkvrg) * D);
+                        if (alloc_gpu_buffer(qm.d_q8, w_bytes, mem_info_.is_uma) == hipSuccess &&
                             alloc_gpu_buffer(qm.d_sc, static_cast<size_t>(tot_qkvrg) * (D >> 5) * sizeof(half_t), mem_info_.is_uma) == hipSuccess) {
                             const int ng = tot_qkvrg * (D >> 5);
-                            k_quant_bf16_to_q8_g32<<<(ng + 255) / 256, 256, 0, stream_>>>(
-                                reinterpret_cast<const uint16_t*>(trunk_qkvrg_[il].dev_ptr),
-                                reinterpret_cast<int8_t*>(qm.d_q8.dev_ptr),
-                                reinterpret_cast<half_t*>(qm.d_sc.dev_ptr),
-                                tot_qkvrg, D);
+                            if (use_q4_trunk) {
+                                k_quant_bf16_to_q4_g32<<<(ng + 255) / 256, 256, 0, stream_>>>(
+                                    reinterpret_cast<const uint16_t*>(trunk_qkvrg_[il].dev_ptr),
+                                    reinterpret_cast<uint8_t*>(qm.d_q8.dev_ptr),
+                                    reinterpret_cast<half_t*>(qm.d_sc.dev_ptr),
+                                    tot_qkvrg, D);
+                            } else {
+                                k_quant_bf16_to_q8_g32<<<(ng + 255) / 256, 256, 0, stream_>>>(
+                                    reinterpret_cast<const uint16_t*>(trunk_qkvrg_[il].dev_ptr),
+                                    reinterpret_cast<int8_t*>(qm.d_q8.dev_ptr),
+                                    reinterpret_cast<half_t*>(qm.d_sc.dev_ptr),
+                                    tot_qkvrg, D);
+                            }
                             qm.N = tot_qkvrg; qm.K = D; qm.ready = true;
-                        } else { qm.release(); (void)hipGetLastError(); }
+                            if (alloc_gpu_buffer(qm.d_q8_row, static_cast<size_t>(tot_qkvrg) * D, mem_info_.is_uma) == hipSuccess &&
+                                alloc_gpu_buffer(qm.d_sc_row, static_cast<size_t>(tot_qkvrg) * sizeof(float), mem_info_.is_uma) == hipSuccess) {
+                                k_quant_bf16_to_q8_row<<<tot_qkvrg, 256, 0, stream_>>>(
+                                    reinterpret_cast<const uint16_t*>(trunk_qkvrg_[il].dev_ptr),
+                                    reinterpret_cast<int8_t*>(qm.d_q8_row.dev_ptr),
+                                    reinterpret_cast<float*>(qm.d_sc_row.dev_ptr),
+                                    tot_qkvrg, D);
+                                qm.row_ready = true;
+                            } else {
+                                strata::hip_uma::free_gpu_buffer(qm.d_q8_row);
+                                strata::hip_uma::free_gpu_buffer(qm.d_sc_row);
+                                (void)hipGetLastError();
+                            }
+                        } else { qm.release(); all_q4_ok = false; (void)hipGetLastError(); }
                     }
                     const std::string wo_k = "model.llm.layers." + std::to_string(il) + ".attn.wo_ud.weight";
                     if (trunk_bf16_.count(wo_k) > 0 && (q_dim & 31) == 0 &&
                         trunk_bf16_[wo_k].bytes == static_cast<size_t>(D) * q_dim * sizeof(uint16_t)) {
                         auto& qm = halo_->q8_wo[il];
-                        if (alloc_gpu_buffer(qm.d_q8, static_cast<size_t>(D) * q_dim, mem_info_.is_uma) == hipSuccess &&
+                        const size_t w_bytes = use_q4_trunk ? (static_cast<size_t>(D) * (q_dim >> 1)) : (static_cast<size_t>(D) * q_dim);
+                        if (alloc_gpu_buffer(qm.d_q8, w_bytes, mem_info_.is_uma) == hipSuccess &&
                             alloc_gpu_buffer(qm.d_sc, static_cast<size_t>(D) * (q_dim >> 5) * sizeof(half_t), mem_info_.is_uma) == hipSuccess) {
                             const int ng = D * (q_dim >> 5);
-                            k_quant_bf16_to_q8_g32<<<(ng + 255) / 256, 256, 0, stream_>>>(
-                                reinterpret_cast<const uint16_t*>(trunk_bf16_[wo_k].dev_ptr),
-                                reinterpret_cast<int8_t*>(qm.d_q8.dev_ptr),
-                                reinterpret_cast<half_t*>(qm.d_sc.dev_ptr),
-                                D, q_dim);
+                            if (use_q4_trunk) {
+                                k_quant_bf16_to_q4_g32<<<(ng + 255) / 256, 256, 0, stream_>>>(
+                                    reinterpret_cast<const uint16_t*>(trunk_bf16_[wo_k].dev_ptr),
+                                    reinterpret_cast<uint8_t*>(qm.d_q8.dev_ptr),
+                                    reinterpret_cast<half_t*>(qm.d_sc.dev_ptr),
+                                    D, q_dim);
+                            } else {
+                                k_quant_bf16_to_q8_g32<<<(ng + 255) / 256, 256, 0, stream_>>>(
+                                    reinterpret_cast<const uint16_t*>(trunk_bf16_[wo_k].dev_ptr),
+                                    reinterpret_cast<int8_t*>(qm.d_q8.dev_ptr),
+                                    reinterpret_cast<half_t*>(qm.d_sc.dev_ptr),
+                                    D, q_dim);
+                            }
                             qm.N = D; qm.K = q_dim; qm.ready = true;
-                        } else { qm.release(); (void)hipGetLastError(); }
+                            if (alloc_gpu_buffer(qm.d_q8_row, static_cast<size_t>(D) * q_dim, mem_info_.is_uma) == hipSuccess &&
+                                alloc_gpu_buffer(qm.d_sc_row, static_cast<size_t>(D) * sizeof(float), mem_info_.is_uma) == hipSuccess) {
+                                k_quant_bf16_to_q8_row<<<D, 256, 0, stream_>>>(
+                                    reinterpret_cast<const uint16_t*>(trunk_bf16_[wo_k].dev_ptr),
+                                    reinterpret_cast<int8_t*>(qm.d_q8_row.dev_ptr),
+                                    reinterpret_cast<float*>(qm.d_sc_row.dev_ptr),
+                                    D, q_dim);
+                                qm.row_ready = true;
+                            } else {
+                                strata::hip_uma::free_gpu_buffer(qm.d_q8_row);
+                                strata::hip_uma::free_gpu_buffer(qm.d_sc_row);
+                                (void)hipGetLastError();
+                            }
+                        } else { qm.release(); all_q4_ok = false; (void)hipGetLastError(); }
                     }
+                }
+                halo_->q4_trunk_ready = all_q4_ok;
+                if (halo_->q4_trunk_ready) {
+                    std::fprintf(stderr, "[ink-halo] Opt-in Q4_G32 sdot4_i32 dense trunk ACTIVE (47%% less qkvrg+wo decode DRAM traffic)\n");
                 }
             }
             if (!hip_ok(hipStreamSynchronize(stream_), "halo init transcode sync", err)) return false;
+            if (npu_.ready()) {
+                const int D = c_.hidden;
+                const int q_dim = c_.n_head * c_.head_dim;
+                const int r_dim = c_.n_head * c_.d_rel;
+                const int kv_dim = c_.n_kv * c_.head_dim;
+                const int tot_qkvrg = 2 * q_dim + r_dim + 2 * kv_dim;
+                const int qrg_n = 2 * q_dim + r_dim;
+                for (int il = 0; il < c_.n_phys; ++il) {
+                    const auto& qk = halo_->q8_qkvrg[il];
+                    if (qk.row_ready) {
+                        const int8_t* wq = reinterpret_cast<const int8_t*>(qk.d_q8_row.dev_ptr);
+                        const float*  ws = reinterpret_cast<const float*>(qk.d_sc_row.dev_ptr);
+                        npu_.prepack_weight(wq, ws, tot_qkvrg, D);
+                        npu_.prepack_weight(wq, ws, qrg_n, D);
+                        npu_.prepack_weight(wq + static_cast<size_t>(qrg_n) * D, ws + qrg_n, kv_dim, D);
+                        npu_.prepack_weight(wq + static_cast<size_t>(qrg_n + kv_dim) * D, ws + qrg_n + kv_dim, kv_dim, D);
+                    }
+                    const auto& wo = halo_->q8_wo[il];
+                    if (wo.row_ready) {
+                        npu_.prepack_weight(
+                            reinterpret_cast<const int8_t*>(wo.d_q8_row.dev_ptr),
+                            reinterpret_cast<const float*>(wo.d_sc_row.dev_ptr),
+                            D, q_dim);
+                    }
+                }
+                const int e_npu = npu_.moe_npu_experts();
+                if (e_npu > 0 && e_npu < c_.n_experts && D == InkNpuHrx::kTileK && c_.inter == 1152) {
+                    const int e_gpu = c_.n_experts - e_npu;
+                    const int N_w13 = 2 * c_.inter;
+                    npu_.init_moe_storage(c_.n_phys, e_npu, N_w13);
+                    half_t* d_tmp_f16 = nullptr;
+                    int8_t* d_tmp_q8  = nullptr;
+                    float*  d_tmp_sc  = nullptr;
+                    if (hipMalloc(&d_tmp_f16, static_cast<size_t>(N_w13) * D * sizeof(half_t)) == hipSuccess &&
+                        hipMalloc(&d_tmp_q8,  static_cast<size_t>(N_w13) * D) == hipSuccess &&
+                        hipMalloc(&d_tmp_sc,  static_cast<size_t>(N_w13) * sizeof(float)) == hipSuccess) {
+                        const int k8_tot = N_w13 * (D >> 3);
+                        for (int il = 0; il < c_.n_phys; ++il) {
+                            if (!gguf_type_is_rco_i8(layer_gu_gguf_type_[il])) continue;
+                            for (int le = 0; le < e_npu; ++le) {
+                                const auto& ed = h_layer_exps_[il][e_gpu + le];
+                                if (!ed.body) continue;
+                                k_unpack_gguf_f16<<<(k8_tot + 255) / 256, 256, 0, stream_>>>(
+                                    ed.body, ed.dn_offset, true, d_tmp_f16, N_w13, D, c_.inter);
+                                if (npu_.w4a8_mode()) {
+                                    k_quant_f16_to_q4_row<<<N_w13, 256, 0, stream_>>>(d_tmp_f16, d_tmp_q8, d_tmp_sc, N_w13, D);
+                                } else {
+                                    k_quant_f16_to_q8_row<<<N_w13, 256, 0, stream_>>>(d_tmp_f16, d_tmp_q8, d_tmp_sc, N_w13, D);
+                                }
+                                (void)hipStreamSynchronize(stream_);
+                                npu_.prepack_moe_expert(il, le, d_tmp_q8, d_tmp_sc, N_w13, D);
+                            }
+                        }
+                        std::fprintf(stderr, "[ink-npu] Pre-packed %d/%d MoE W13 experts/layer (%d total) into persistent NPU BOs\n",
+                                     e_npu, c_.n_experts, e_npu * c_.n_phys);
+                    }
+                    if (d_tmp_f16) (void)hipFree(d_tmp_f16);
+                    if (d_tmp_q8)  (void)hipFree(d_tmp_q8);
+                    if (d_tmp_sc)  (void)hipFree(d_tmp_sc);
+                }
+            }
         }
         return true;
     }
@@ -3279,6 +3417,7 @@ public:
                         slot, max_slots_, c_.n_visits, keep_steps, 16, c_.hidden);
                 } else {
                     // 2 batched launches across all 48 visits instead of 192 kernel/memcpy submissions!
+                    const int sl_rcap = (sl.sconv_rec_k.bytes >= static_cast<size_t>(c_.n_visits) * 16u * kv_dim * sizeof(uint16_t)) ? 16 : 8;
                     k_sconv_rollback_pair<<<dim3((kv_dim + 255) / 256, c_.n_visits), 256, 0, stream_>>>(
                         reinterpret_cast<const uint16_t*>(sl.sconv_snap_k.dev_ptr),
                         reinterpret_cast<const uint16_t*>(sl.sconv_rec_k.dev_ptr),
@@ -3286,7 +3425,7 @@ public:
                         reinterpret_cast<const uint16_t*>(sl.sconv_snap_v.dev_ptr),
                         reinterpret_cast<const uint16_t*>(sl.sconv_rec_v.dev_ptr),
                         reinterpret_cast<uint16_t*>(d_sconv_v_all_.dev_ptr),
-                        slot, max_slots_, c_.n_visits, keep_steps, kv_dim);
+                        slot, max_slots_, c_.n_visits, keep_steps, kv_dim, sl_rcap);
                     k_sconv_rollback_pair<<<dim3((c_.hidden + 255) / 256, c_.n_visits), 256, 0, stream_>>>(
                         reinterpret_cast<const uint16_t*>(sl.sconv_snap_attn.dev_ptr),
                         reinterpret_cast<const uint16_t*>(sl.sconv_rec_attn.dev_ptr),
@@ -3294,7 +3433,7 @@ public:
                         reinterpret_cast<const uint16_t*>(sl.sconv_snap_mlp.dev_ptr),
                         reinterpret_cast<const uint16_t*>(sl.sconv_rec_mlp.dev_ptr),
                         reinterpret_cast<uint16_t*>(d_sconv_mlp_all_.dev_ptr),
-                        slot, max_slots_, c_.n_visits, keep_steps, c_.hidden);
+                        slot, max_slots_, c_.n_visits, keep_steps, c_.hidden, sl_rcap);
                 }
             }
             sl.has_snap = false;
@@ -3711,6 +3850,8 @@ public:
         d->h.softcap = c_.logit_softcap;
         d->h.small_vram = !mem_info_.is_uma && mem_info_.effective_total_bytes < (24ull << 30);
         d->h.r9700_fast = (r9700_ != nullptr && !r9700_->cfg.exact && r9700_->cfg.df2_fast);
+        d->h.halo_fast_df2 = (halo_ != nullptr && !halo_->cfg.exact_mode &&
+                              strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_DF2_FAST", true));
         d->h.compact_rings = (d->h.r9700_fast && max_slots_ >= 16);
         if (d->h.r9700_fast && r9700_->screen_q4_full_vocab > 0) {
             d->h.head_top16 = [this](const float* d_hd_rows, const int8_t* d_aq_rows, const float* d_as_rows, int n_rows, int32_t* d_cand_out, float* d_tail_out) {
@@ -5423,12 +5564,13 @@ public:
         if (r9700_v2() && r9700_->cfg.spec_opt && has_df2_) {
             return df2_spec_step_greedy_r9700(slot, anchor_tok, anchor_pos, max_emit, out_emitted, out_drafted, err);
         }
-        if (!has_dspark_ || max_emit <= 0 || out_emitted == nullptr) return 0;
+        if (!(has_dspark_ || has_df2_) || max_emit <= 0 || out_emitted == nullptr) return 0;
         if (halo_ && halo_->cfg.tree16) {
             return dspark_spec_step_halo(slot, anchor_tok, anchor_pos, max_emit,
                                          /*sampled=*/false, 0.0f, 0, 1.0f, 0.0f, 0, 0,
                                          out_emitted, out_drafted, err);
         }
+        if (!has_dspark_) return 0;
         if (slot < 0 || slot >= max_slots_ || !slots_[slot].allocated) return 0;
         auto& sl = slots_[slot];
         if (anchor_pos < 1 || sl.dspark_len < anchor_pos || anchor_pos + kTreeMaxM >= sl.max_ctx) return 0;
@@ -6098,7 +6240,7 @@ public:
             return dspark_spec_step_sampled_r9700(slot, anchor_tok, anchor_pos, max_emit, temperature, top_k, top_p, min_p,
                                                   rng_seed, rng_offset, out_emitted, out_drafted, err);
         }
-        if (!halo_ || !halo_->cfg.sampled_tree || !has_dspark_ || max_emit <= 0 || out_emitted == nullptr) return 0;
+        if (!halo_ || !halo_->cfg.sampled_tree || !(has_dspark_ || has_df2_) || max_emit <= 0 || out_emitted == nullptr) return 0;
         return dspark_spec_step_halo(slot, anchor_tok, anchor_pos, max_emit,
                                      /*sampled=*/true, temperature, top_k, top_p, min_p, rng_seed, rng_offset,
                                      out_emitted, out_drafted, err);
@@ -7720,7 +7862,7 @@ private:
             !re(sc_sinks_, static_cast<size_t>(B) * c_.n_head * 4) || !re(sc_gate_a_, static_cast<size_t>(B) * q_dim * 4) ||
             !re(sc_k_dyn_, static_cast<size_t>(B) * c_.n_kv * 4 * 4) || !re(sc_v_dyn_, static_cast<size_t>(B) * c_.n_kv * 4 * 4) ||
             !re(sc_attn_out_, static_cast<size_t>(B) * q_dim * 4) ||
-            !re(sc_splitkv_part_, static_cast<size_t>(std::max(B, 4)) * c_.n_head * 4 * 130 * 4) ||
+            !re(sc_splitkv_part_, static_cast<size_t>(std::max(B, 4)) * c_.n_head * 16 * 130 * 4) ||
             !re(sc_o_proj_, static_cast<size_t>(B) * D * 4) ||
             !re(sc_a_sconv_, static_cast<size_t>(B) * D * 4) || !re(sc_mlp_in_, static_cast<size_t>(B) * D * 4) ||
             !re(sc_mlp_f16_, static_cast<size_t>(moe_gu_cap) * D * sizeof(half_t)) ||
@@ -8088,7 +8230,8 @@ private:
 
         auto run_sconv = [&](const float* in_ptr, const std::string& sw_key, const float* dyn_ptr,
                              GpuBuffer& hist_pool_all, float* out_ptr, int C, int n_heads,
-                             GpuBuffer* rec_pool = nullptr, int rec_visit = 0, int multi_kind = -1) {
+                             GpuBuffer* rec_pool = nullptr, int rec_visit = 0, int multi_kind = -1,
+                             bool add_to_out = false) {
             if (rec_slot >= 0 && rec_pool && rec_pool->dev_ptr) {
                 const size_t one_visit = 8u * static_cast<size_t>(C) * sizeof(uint16_t);
                 k_f32_to_bf16_vec<<<(B * C + 255) / 256, 256, 0, stream_>>>(
@@ -8119,7 +8262,7 @@ private:
             } else if (is_contiguous_single_slot) {
                 uint16_t* h_slot = hp + static_cast<size_t>(batch.slot_ids[0]) * 3 * C;
                 k2_shortconv4_prefill_par<<<dim3((C + 255) / 256, (B + 15) / 16), 256, 0, stream_>>>(
-                    in_ptr, sw, dyn_ptr, h_slot, out_ptr, B, C, n_heads);
+                    in_ptr, sw, dyn_ptr, h_slot, out_ptr, B, C, n_heads, add_to_out);
                 if (async_ckpt_slot >= 0) {
                     auto& pc = r9700_->pend_ckpt[async_ckpt_slot];
                     GpuBuffer* psc = nullptr;
@@ -8141,21 +8284,32 @@ private:
             }
         };
 
+        const bool use_bf16_blk = (halo_ && !halo_->cfg.exact_mode && !exact_rows_ && B >= 64 && (D & 3) == 0);
         auto run_attnres = [&](const std::vector<const float*>& ptrs, const float* cur_p, const float* q_p,
                                int nq, float* out_p) {
             BlockPtrs12 bp{};
             const int nb = static_cast<int>(ptrs.size());
             for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = ptrs[i];
-            if (nq == 3) {
-                k1_attn_res_mix_multi<3><<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
-            } else if (nq == 4) {
-                if (r9700_v2() && !exact_rows_ && B <= 256 && D == 2304) {
-                    r9700::k_r9700_attnres_mix4<<<dim3(4, B), 576, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
+            if (use_bf16_blk) {
+                if (nq == 3) {
+                    k1_attn_res_mix_multi<3, true><<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
+                } else if (nq == 4) {
+                    k1_attn_res_mix_multi<4, true><<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
                 } else {
-                    k1_attn_res_mix_multi<4><<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
+                    k1_attn_res_mix<true><<<dim3(nq, B), 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, nq, D);
                 }
             } else {
-                k1_attn_res_mix<<<dim3(nq, B), 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, nq, D);
+                if (nq == 3) {
+                    k1_attn_res_mix_multi<3, false><<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
+                } else if (nq == 4) {
+                    if (r9700_v2() && !exact_rows_ && B <= 256 && D == 2304) {
+                        r9700::k_r9700_attnres_mix4<<<dim3(4, B), 576, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
+                    } else {
+                        k1_attn_res_mix_multi<4, false><<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
+                    }
+                } else {
+                    k1_attn_res_mix<false><<<dim3(nq, B), 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, nq, D);
+                }
             }
         };
 
@@ -8165,9 +8319,13 @@ private:
             const int nb = static_cast<int>(ptrs.size());
             for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = ptrs[i];
             if ((D & 3) == 0 && D <= 4096) {
-                k1_attn_res_mix_norm_fused<<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, nw_p, out_p, B, D, c_.rms_eps);
+                if (use_bf16_blk) {
+                    k1_attn_res_mix_norm_fused<true><<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, nw_p, out_p, B, D, c_.rms_eps);
+                } else {
+                    k1_attn_res_mix_norm_fused<false><<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, nw_p, out_p, B, D, c_.rms_eps);
+                }
             } else {
-                k1_attn_res_mix<<<dim3(1, B), 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, 1, D);
+                k1_attn_res_mix<false><<<dim3(1, B), 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, 1, D);
                 k_rms_norm_rows<<<B, 256, 0, stream_>>>(out_p, nw_p, out_p, B, D, c_.rms_eps);
             }
         };
@@ -8507,7 +8665,7 @@ private:
                         attn_norm_done = true;
                     } else {
                         run_attnres(blk_ptrs, cur, q_res, 1, in0);
-                        if (!batch3_ctrl && !r9700_wmma3_ctrl) {
+                        if (!batch3_ctrl && !r9700_wmma3_ctrl && !(has_msgs && B >= 32)) {
                             (void)hipMemcpyAsync(in1, in0, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
                             (void)hipMemcpyAsync(in2, in0, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
                         }
@@ -8518,7 +8676,7 @@ private:
                 }
             } else {
                 q_in = in0;
-                if (!is_swa || has_msgs) {
+                if ((!is_swa || has_msgs) && !(has_msgs && B >= 32)) {
                     (void)hipMemcpyAsync(in0, cur, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
                     (void)hipMemcpyAsync(in1, cur, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
                     (void)hipMemcpyAsync(in2, cur, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
@@ -8529,9 +8687,9 @@ private:
             float* ctrl_inv_m = ctrl_inv_c + B;
             float* ctrl_gate  = ctrl_inv_m + B;
 
-            auto run_loop_ctrl = [&](float* target_in, int msg_ch, const std::string& cp, bool skip_rms = false) {
+            auto run_loop_ctrl_sd = [&](const float* src_in, float* dst_out, int msg_ch, const std::string& cp, bool skip_rms = false) {
                 if (!skip_rms) {
-                    k1_loop_ctrl_rms<<<B, 256, 0, stream_>>>(target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, B, D);
+                    k1_loop_ctrl_rms<<<B, 256, 0, stream_>>>(src_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, B, D);
                 }
                 const bool is_bf = trunk_bf16_.count(cp + ".down_weight") > 0;
                 if (B >= 32) {
@@ -8539,80 +8697,85 @@ private:
                     float* cg  = reinterpret_cast<float*>(sc_ctrl_gain_.dev_ptr);
                     float* cf  = reinterpret_cast<float*>(sc_ctrl_forget_.dev_ptr);
                     if (is_bf && c_.gate_rank == 64 && mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
-                        if (blaslt_.ready() && sc_x_bf16_.bytes >= static_cast<size_t>(B) * 2 * D * sizeof(uint16_t)) {
+                        static const bool halo_fused_ctrl = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_FUSED_CTRL", true);
+                        const bool use_fused_down = (halo_ != nullptr && halo_fused_ctrl);
+                        if (!use_fused_down && blaslt_.ready() && sc_x_bf16_.bytes >= static_cast<size_t>(B) * 2 * D * sizeof(uint16_t)) {
                             uint16_t* cin_bf = reinterpret_cast<uint16_t*>(sc_x_bf16_.dev_ptr);
                             k1_loop_ctrl_pack_in_bf16<<<dim3(((D >> 2) + 255) / 256, B), 256, 0, stream_>>>(
-                                target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, cin_bf, B, D);
+                                src_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, cin_bf, B, D);
                             if (!blaslt_.gemm_bf16_f32(bf16_ptr(cp + ".down_weight"), cin_bf, ctrl_gate, B, 64, 2 * D, stream_, 1.0f)) {
                                 k1_loop_ctrl_down_wmma_fused<<<dim3(1, (B + 63) / 64), 128, 0, stream_>>>(
-                                    target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m,
+                                    src_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m,
                                     bf16_ptr(cp + ".down_weight"), ctrl_gate, B, D);
                             }
                         } else {
                             // Fused WMMA down (ZERO 37.7 MB cin DRAM!) + fused WMMA up (ZERO 37.7 MB cg/cf DRAM!)
                             k1_loop_ctrl_down_wmma_fused<<<dim3(1, (B + 63) / 64), 128, 0, stream_>>>(
-                                target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m,
+                                src_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m,
                                 bf16_ptr(cp + ".down_weight"), ctrl_gate, B, D);
                         }
                         k1_loop_ctrl_up_wmma_fused<<<dim3((D + 63) / 64, (B + 63) / 64), 128, 0, stream_>>>(
-                            target_in, msgs, 4, msg_ch, ctrl_gate,
-                            bf16_ptr(cp + ".gain_weight"), bf16_ptr(cp + ".forget_weight"), B, D);
+                            dst_out, msgs, 4, msg_ch, ctrl_gate,
+                            bf16_ptr(cp + ".gain_weight"), bf16_ptr(cp + ".forget_weight"), B, D, src_in);
                     } else if (is_bf) {
                         k1_loop_ctrl_pack_in<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                            target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, cin, B, D);
+                            src_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, cin, B, D);
                         launch_bf16_opt(bf16_ptr(cp + ".down_weight"),   cin,       nullptr, ctrl_gate, B, c_.gate_rank, 2 * D);
                         launch_bf16_opt(bf16_ptr(cp + ".gain_weight"),   ctrl_gate, nullptr, cg,        B, D, c_.gate_rank);
                         launch_bf16_opt(bf16_ptr(cp + ".forget_weight"), ctrl_gate, nullptr, cf,        B, D, c_.gate_rank);
                         k1_loop_ctrl_apply_out<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                            target_in, msgs, 4, msg_ch, cg, cf, target_in, B, D);
+                            src_in, msgs, 4, msg_ch, cg, cf, dst_out, B, D);
                     } else {
                         k1_loop_ctrl_pack_in<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                            target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, cin, B, D);
+                            src_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, cin, B, D);
                         launch_f32_linear(f32_ptr(cp + ".down_weight"),   cin,       nullptr, ctrl_gate, B, c_.gate_rank, 2 * D, stream_, mem_info_.gen);
                         launch_f32_linear(f32_ptr(cp + ".gain_weight"),   ctrl_gate, nullptr, cg,        B, D, c_.gate_rank,    stream_, mem_info_.gen);
                         launch_f32_linear(f32_ptr(cp + ".forget_weight"), ctrl_gate, nullptr, cf,        B, D, c_.gate_rank,    stream_, mem_info_.gen);
                         k1_loop_ctrl_apply_out<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                            target_in, msgs, 4, msg_ch, cg, cf, target_in, B, D);
+                            src_in, msgs, 4, msg_ch, cg, cf, dst_out, B, D);
                     }
                 } else if (is_bf) {
                     if ((B <= 4 || exact_rows_) && (D & 3) == 0) {
                         k1_loop_ctrl_down_hiocc<true><<<dim3(c_.gate_rank, B), 256, 0, stream_>>>(
-                            target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, bf16_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
+                            src_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, bf16_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
                     } else {
                         k1_loop_ctrl_down<true><<<dim3((c_.gate_rank + 7) / 8, B), 256, 0, stream_>>>(
-                            target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, bf16_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
+                            src_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, bf16_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
                     }
                     if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64 && (c_.gate_rank & 7) == 0) {
-                        FPtr3 sp1{{target_in, nullptr, nullptr}};
-                        MutFPtr3 dp1{{target_in, nullptr, nullptr}};
+                        FPtr3 sp1{{src_in, nullptr, nullptr}};
+                        MutFPtr3 dp1{{dst_out, nullptr, nullptr}};
                         Ptr3 wg1{{bf16_ptr(cp + ".gain_weight"), nullptr, nullptr}};
                         Ptr3 wf1{{bf16_ptr(cp + ".forget_weight"), nullptr, nullptr}};
                         r9700::k_r9700_loop_ctrl_up_fast<true, 1><<<dim3((D + 63) / 64, B, 1), 256, 0, stream_>>>(
                             sp1, msgs, msg_ch, ctrl_gate, wg1, wf1, dp1, B, D, c_.gate_rank);
                     } else {
                         k1_loop_ctrl_up<true><<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
-                            target_in, msgs, 4, msg_ch, ctrl_gate, bf16_ptr(cp + ".gain_weight"), bf16_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank);
+                            src_in, msgs, 4, msg_ch, ctrl_gate, bf16_ptr(cp + ".gain_weight"), bf16_ptr(cp + ".forget_weight"), dst_out, B, D, c_.gate_rank);
                     }
                 } else {
                     if ((B <= 4 || exact_rows_) && (D & 3) == 0) {
                         k1_loop_ctrl_down_hiocc<false><<<dim3(c_.gate_rank, B), 256, 0, stream_>>>(
-                            target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, f32_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
+                            src_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, f32_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
                     } else {
                         k1_loop_ctrl_down<false><<<dim3((c_.gate_rank + 7) / 8, B), 256, 0, stream_>>>(
-                            target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, f32_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
+                            src_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, f32_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
                     }
                     if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64) {
-                        FPtr3 sp1{{target_in, nullptr, nullptr}};
-                        MutFPtr3 dp1{{target_in, nullptr, nullptr}};
+                        FPtr3 sp1{{src_in, nullptr, nullptr}};
+                        MutFPtr3 dp1{{dst_out, nullptr, nullptr}};
                         Ptr3 wg1{{f32_ptr(cp + ".gain_weight"), nullptr, nullptr}};
                         Ptr3 wf1{{f32_ptr(cp + ".forget_weight"), nullptr, nullptr}};
                         r9700::k_r9700_loop_ctrl_up_fast<false, 1><<<dim3((D + 63) / 64, B, 1), 256, 0, stream_>>>(
                             sp1, msgs, msg_ch, ctrl_gate, wg1, wf1, dp1, B, D, c_.gate_rank);
                     } else {
                         k1_loop_ctrl_up<false><<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
-                            target_in, msgs, 4, msg_ch, ctrl_gate, f32_ptr(cp + ".gain_weight"), f32_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank);
+                            src_in, msgs, 4, msg_ch, ctrl_gate, f32_ptr(cp + ".gain_weight"), f32_ptr(cp + ".forget_weight"), dst_out, B, D, c_.gate_rank);
                     }
                 }
+            };
+            auto run_loop_ctrl = [&](float* target_in, int msg_ch, const std::string& cp, bool skip_rms = false) {
+                run_loop_ctrl_sd(target_in, target_in, msg_ch, cp, skip_rms);
             };
 
             if (has_msgs) {
@@ -8756,19 +8919,69 @@ private:
                     r9700::k_r9700_loop_ctrl_down3_wmma<<<dim3(1, (B + 63) / 64, 3), 128, 0, stream_>>>(src_p, msgs, ic3, im3, wd, gt3, B, D);
                     r9700::k_r9700_loop_ctrl_up3_wmma<<<dim3((D + 63) / 64, (B + 63) / 64, 3), 128, 0, stream_>>>(src_p, msgs, gt3, wg, wf, dst_p, B, D);
                 } else {
-                    if ((batch3_ctrl || r9700_wmma3_ctrl) && is_swa) {
-                        (void)hipMemcpyAsync(in1, in0, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
-                        (void)hipMemcpyAsync(in2, in0, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
-                    }
-                    float* ins[3] = {in0, in1, in2};
-                    for (int j = 0; j < 3; ++j) {
-                        run_loop_ctrl(ins[j], j, p + ".controllers." + cnames[j]);
+                    static const bool halo_ctrl3_swa = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_FUSED_CTRL3_SWA", true);
+                    if (halo_ && !halo_->cfg.exact_mode && !exact_rows_ && halo_ctrl3_swa &&
+                        is_swa && ip > 0 && B >= 32 && all_bf && c_.gate_rank == 64 && (D & 3) == 0 &&
+                        mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
+                        float* ic1 = reinterpret_cast<float*>(sc_ctrl_tmp_.dev_ptr);
+                        float* im3 = ic1 + B;
+                        float* gt3 = im3 + 3 * B;
+                        Ptr3 wd{{bf16_ptr(c0 + ".down_weight"), bf16_ptr(c1 + ".down_weight"), bf16_ptr(c2 + ".down_weight")}};
+                        k1_loop_ctrl_rms3_swa_halo<<<B, 256, 0, stream_>>>(in0, msgs, ic1, im3, B, D);
+                        k1_loop_ctrl_down3_swa_wmma_halo<<<dim3(1, (B + 63) / 64), 128, 0, stream_>>>(
+                            in0, msgs, ic1, im3, wd, gt3, B, D);
+                        // Run j=2, j=1, j=0 so in0 is read before being overwritten!
+                        k1_loop_ctrl_up_wmma_fused<<<dim3((D + 63) / 64, (B + 63) / 64), 128, 0, stream_>>>(
+                            in2, msgs, 4, 2, gt3 + static_cast<size_t>(2) * B * 64,
+                            bf16_ptr(c2 + ".gain_weight"), bf16_ptr(c2 + ".forget_weight"), B, D, in0);
+                        k1_loop_ctrl_up_wmma_fused<<<dim3((D + 63) / 64, (B + 63) / 64), 128, 0, stream_>>>(
+                            in1, msgs, 4, 1, gt3 + static_cast<size_t>(1) * B * 64,
+                            bf16_ptr(c1 + ".gain_weight"), bf16_ptr(c1 + ".forget_weight"), B, D, in0);
+                        k1_loop_ctrl_up_wmma_fused<<<dim3((D + 63) / 64, (B + 63) / 64), 128, 0, stream_>>>(
+                            in0, msgs, 4, 0, gt3,
+                            bf16_ptr(c0 + ".gain_weight"), bf16_ptr(c0 + ".forget_weight"), B, D, in0);
+                    } else if (B >= 32) {
+                        const float* src0 = (ip > 0) ? in0 : cur;
+                        const float* src1 = (ip > 0) ? (is_swa ? in0 : in1) : cur;
+                        const float* src2 = (ip > 0) ? (is_swa ? in0 : in2) : cur;
+                        // Run j=2, j=1, j=0 so in0 is read before being overwritten when is_swa!
+                        run_loop_ctrl_sd(src2, in2, 2, p + ".controllers." + cnames[2]);
+                        run_loop_ctrl_sd(src1, in1, 1, p + ".controllers." + cnames[1]);
+                        run_loop_ctrl_sd(src0, in0, 0, p + ".controllers." + cnames[0]);
+                    } else {
+                        if ((batch3_ctrl || r9700_wmma3_ctrl) && is_swa) {
+                            (void)hipMemcpyAsync(in1, in0, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+                            (void)hipMemcpyAsync(in2, in0, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+                        }
+                        float* ins[3] = {in0, in1, in2};
+                        for (int j = 0; j < 3; ++j) {
+                            run_loop_ctrl(ins[j], j, p + ".controllers." + cnames[j]);
+                        }
                     }
                 }
             }
 
+            bool halo_qkv_pre_quant = false;
+            static const bool halo_norm_q8_fuse = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_FUSED_NORM_Q8", true);
+            const bool can_halo_norm_q8_3 = (halo_norm_q8_fuse && !attn_norm_done &&
+                halo_ && !halo_->cfg.exact_mode && !exact_rows_ && halo_->cfg.trunk_q8 && B >= 64 &&
+                (D & 63) == 0 && (has_msgs || !is_swa) &&
+                ip < static_cast<int>(halo_->q8_qkvrg.size()) && halo_->q8_qkvrg[ip].ready && halo_->q8_qkvrg[ip].row_ready &&
+                sc_act_q8_.bytes >= static_cast<size_t>(3) * B * D &&
+                sc_act_d_.bytes >= static_cast<size_t>(3) * B * sizeof(float));
             if (!attn_norm_done) {
-                if (has_msgs && r9700_qkv_nq) {
+                if (can_halo_norm_q8_3) {
+                    MutFPtr3 io_p{{q_in, in1, in2}};
+                    FPtr3 nw_p = is_swa
+                        ? FPtr3{{f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight")}}
+                        : FPtr3{{f32_ptr(p + ".q_input_norm.weight"), f32_ptr(p + ".k_input_norm.weight"), f32_ptr(p + ".v_input_norm.weight")}};
+                    k_rms_norm_quant_q8_row3_halo<<<dim3(3, B), 256, 0, stream_>>>(
+                        io_p, nw_p,
+                        reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr),
+                        reinterpret_cast<float*>(sc_act_d_.dev_ptr),
+                        B, D, c_.rms_eps);
+                    halo_qkv_pre_quant = true;
+                } else if (has_msgs && r9700_qkv_nq) {
                     int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
                     float*  xs = reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr);
                     float*  xp = reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr);
@@ -8821,6 +9034,11 @@ private:
                                            ip < static_cast<int>(halo_->sf4_qkvrg.size()) && halo_->sf4_qkvrg[ip].ready);
             const bool use_halo_q8_qkv = (!use_r9700_q8_qkv && !use_halo_sf4_qkv && halo_ && halo_->cfg.trunk_q8 && !exact_rows_ && B <= 16 &&
                                           ip < static_cast<int>(halo_->q8_qkvrg.size()) && halo_->q8_qkvrg[ip].ready);
+            static const bool q8_qkv_pf_on = strata::inkling2::hip::detail::env_truthy("STRATA_INK_STRIXHALO_Q8_QKV_PF", true);
+            const bool use_halo_q8_qkv_pf = (!use_r9700_q8_qkv && !use_halo_sf4_qkv && !use_halo_q8_qkv && q8_qkv_pf_on &&
+                                             halo_ && halo_->cfg.trunk_q8 && !exact_rows_ && B >= 64 &&
+                                             (D & 63) == 0 && ip < static_cast<int>(halo_->q8_qkvrg.size()) &&
+                                             halo_->q8_qkvrg[ip].ready);
             if (use_r9700_q8_qkv) {
                 launch_r9700_q8_qkvrg(ip, p, B, has_msgs || !is_swa, is_swa,
                                       q_in, k_in, v_in, q, r_raw, gatea, k_raw, v_raw,
@@ -8844,6 +9062,59 @@ private:
                     q, r_raw, gatea, k_raw, v_raw, sinks,
                     B, q_dim, r_dim, kv_dim, c_.n_head, D);
                 if (sink_is_f32) sink_done = true;
+            } else if (use_halo_q8_qkv_pf) {
+                const auto& qm = halo_->q8_qkvrg[ip];
+                if (qm.row_ready) {
+                    const int8_t* w_q8 = reinterpret_cast<const int8_t*>(qm.d_q8_row.dev_ptr);
+                    const float*  w_sc = reinterpret_cast<const float*>(qm.d_sc_row.dev_ptr);
+                    if (!has_msgs && is_swa) {
+                        const int tot_n = 2 * q_dim + r_dim + 2 * kv_dim;
+                        launch_halo_q8_row_qkvrg_prefill(w_q8, w_sc, q_in, q, r_raw, gatea, k_raw, v_raw, B, tot_n, D, q_dim, r_dim, kv_dim);
+                    } else {
+                        const int qrg_n = 2 * q_dim + r_dim;
+                        const int8_t* xq3 = halo_qkv_pre_quant ? reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr) : nullptr;
+                        const float*  xd3 = halo_qkv_pre_quant ? reinterpret_cast<const float*>(sc_act_d_.dev_ptr) : nullptr;
+                        launch_halo_q8_row_qkvrg_prefill(
+                            w_q8, w_sc, q_in, q, r_raw, gatea, nullptr, nullptr, B, qrg_n, D, q_dim, r_dim, kv_dim,
+                            xq3, xd3);
+                        launch_halo_q8_row_gemm_prefill(
+                            w_q8 + static_cast<size_t>(qrg_n) * D,
+                            w_sc + static_cast<size_t>(qrg_n),
+                            k_in, k_raw, B, kv_dim, D,
+                            xq3 ? (xq3 + static_cast<size_t>(B) * D) : nullptr,
+                            xd3 ? (xd3 + B) : nullptr);
+                        launch_halo_q8_row_gemm_prefill(
+                            w_q8 + static_cast<size_t>(qrg_n + kv_dim) * D,
+                            w_sc + static_cast<size_t>(qrg_n + kv_dim),
+                            v_in, v_raw, B, kv_dim, D,
+                            xq3 ? (xq3 + static_cast<size_t>(2) * B * D) : nullptr,
+                            xd3 ? (xd3 + 2 * B) : nullptr);
+                    }
+                } else {
+                    const int8_t* w_q8 = reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr);
+                    const half_t* w_sc = reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr);
+                    const int ng_d = D >> 5;
+                    float* cat_out = reinterpret_cast<float*>(sc_qkvrg_out_.dev_ptr);
+                    if (!has_msgs && is_swa) {
+                        const int tot_n = 2 * q_dim + r_dim + 2 * kv_dim;
+                        launch_halo_q8_gemm_prefill(w_q8, w_sc, q_in, cat_out, B, tot_n, D);
+                        k_split_qkvrg<<<dim3(((tot_n >> 2) + 255) / 256, B), 256, 0, stream_>>>(
+                            cat_out, q, r_raw, gatea, k_raw, v_raw, B, q_dim, r_dim, kv_dim, tot_n);
+                    } else {
+                        const int qrg_n = 2 * q_dim + r_dim;
+                        launch_halo_q8_gemm_prefill(w_q8, w_sc, q_in, cat_out, B, qrg_n, D);
+                        k_split_qkvrg<<<dim3(((qrg_n >> 2) + 255) / 256, B), 256, 0, stream_>>>(
+                            cat_out, q, r_raw, gatea, nullptr, nullptr, B, q_dim, r_dim, kv_dim, qrg_n);
+                        launch_halo_q8_gemm_prefill(
+                            w_q8 + static_cast<size_t>(qrg_n) * D,
+                            w_sc + static_cast<size_t>(qrg_n) * ng_d,
+                            k_in, k_raw, B, kv_dim, D);
+                        launch_halo_q8_gemm_prefill(
+                            w_q8 + static_cast<size_t>(qrg_n + kv_dim) * D,
+                            w_sc + static_cast<size_t>(qrg_n + kv_dim) * ng_d,
+                            v_in, v_raw, B, kv_dim, D);
+                    }
+                }
             } else if (trunk_qkvrg_[ip].dev_ptr != nullptr) {
                 const uint16_t* w_cat = reinterpret_cast<const uint16_t*>(trunk_qkvrg_[ip].dev_ptr);
                 float* cat_out = reinterpret_cast<float*>(sc_qkvrg_out_.dev_ptr);
@@ -9146,23 +9417,51 @@ private:
                     }
                 }
             } else if (use_halo_fused_attn) {
+                const bool use_swa_chunk_f16 = (is_swa && !is_fp8);
                 if (is_swa) {
-                    // Norm+clip Q, R, K_cv, V_cv in-place (ZERO sc_rel_bias_ write, ZERO premature SWA ring overwrite!)
-                    k2_qrkv_norm_clip_halo<false, false><<<dim3(2 * c_.n_head + 2 * c_.n_kv, B), 128, 0, stream_>>>(
-                        q, f32_ptr(q_sc_k), q_sc_stride, r_raw, f32_ptr(r_sc_k), r_sc_stride,
-                        k_cv, v_cv, nullptr, pos_dev, nullptr, 0, nullptr, nullptr, nullptr, nullptr,
-                        false, c_.qk_l2_clip, c_.rel_l2_clip, c_.rms_eps,
-                        B, c_.n_head, c_.n_kv, c_.head_dim, c_.d_rel, swa_r);
+                    // Norm+clip Q, R, K_cv, V_cv (when !is_fp8, pack K/V directly as FP16 into dead k_raw/v_raw!)
+                    if (use_swa_chunk_f16) {
+                        if (c_.head_dim == 128) {
+                            k2_qrkv_norm_clip_halo_w32<false, false, true><<<dim3((2 * c_.n_head + 2 * c_.n_kv + 3) / 4, B), 128, 0, stream_>>>(
+                                q, f32_ptr(q_sc_k), q_sc_stride, r_raw, f32_ptr(r_sc_k), r_sc_stride,
+                                k_cv, v_cv, nullptr, pos_dev, nullptr, 0, k_raw, v_raw,
+                                false, c_.qk_l2_clip, c_.rel_l2_clip, c_.rms_eps,
+                                B, c_.n_head, c_.n_kv, c_.d_rel, swa_r);
+                        } else {
+                            k2_qrkv_norm_clip_halo<false, false, true><<<dim3(2 * c_.n_head + 2 * c_.n_kv, B), 128, 0, stream_>>>(
+                                q, f32_ptr(q_sc_k), q_sc_stride, r_raw, f32_ptr(r_sc_k), r_sc_stride,
+                                k_cv, v_cv, nullptr, pos_dev, nullptr, 0, k_raw, v_raw, nullptr, nullptr,
+                                false, c_.qk_l2_clip, c_.rel_l2_clip, c_.rms_eps,
+                                B, c_.n_head, c_.n_kv, c_.head_dim, c_.d_rel, swa_r);
+                        }
+                    } else {
+                        k2_qrkv_norm_clip_halo<false, false, false><<<dim3(2 * c_.n_head + 2 * c_.n_kv, B), 128, 0, stream_>>>(
+                            q, f32_ptr(q_sc_k), q_sc_stride, r_raw, f32_ptr(r_sc_k), r_sc_stride,
+                            k_cv, v_cv, nullptr, pos_dev, nullptr, 0, nullptr, nullptr, nullptr, nullptr,
+                            false, c_.qk_l2_clip, c_.rel_l2_clip, c_.rms_eps,
+                            B, c_.n_head, c_.n_kv, c_.head_dim, c_.d_rel, swa_r);
+                    }
                 } else {
                     if (!is_fp8) {
-                        k2_qrkv_norm_clip_halo<true, false><<<dim3(2 * c_.n_head + 2 * c_.n_kv, B), 128, 0, stream_>>>(
-                            q, f32_ptr(q_sc_k), q_sc_stride, r_raw, f32_ptr(r_sc_k), r_sc_stride,
-                            k_cv, v_cv, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
-                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
-                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
-                            true, c_.qk_l2_clip, c_.rel_l2_clip, c_.rms_eps,
-                            B, c_.n_head, c_.n_kv, c_.head_dim, c_.d_rel, 0);
+                        if (c_.head_dim == 128) {
+                            k2_qrkv_norm_clip_halo_w32<true, false><<<dim3((2 * c_.n_head + 2 * c_.n_kv + 3) / 4, B), 128, 0, stream_>>>(
+                                q, f32_ptr(q_sc_k), q_sc_stride, r_raw, f32_ptr(r_sc_k), r_sc_stride,
+                                k_cv, v_cv, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                true, c_.qk_l2_clip, c_.rel_l2_clip, c_.rms_eps,
+                                B, c_.n_head, c_.n_kv, c_.d_rel, 0);
+                        } else {
+                            k2_qrkv_norm_clip_halo<true, false><<<dim3(2 * c_.n_head + 2 * c_.n_kv, B), 128, 0, stream_>>>(
+                                q, f32_ptr(q_sc_k), q_sc_stride, r_raw, f32_ptr(r_sc_k), r_sc_stride,
+                                k_cv, v_cv, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                true, c_.qk_l2_clip, c_.rel_l2_clip, c_.rms_eps,
+                                B, c_.n_head, c_.n_kv, c_.head_dim, c_.d_rel, 0);
+                        }
                     } else {
+                        const bool kv_int8_pf = (halo_ != nullptr && strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_KV_INT8", false));
                         k2_qrkv_norm_clip_halo<false, false><<<dim3(2 * c_.n_head + 2 * c_.n_kv, B), 128, 0, stream_>>>(
                             q, f32_ptr(q_sc_k), q_sc_stride, r_raw, f32_ptr(r_sc_k), r_sc_stride,
                             k_cv, v_cv, nullptr, pos_dev, nullptr, 0, nullptr, nullptr, nullptr, nullptr,
@@ -9173,12 +9472,14 @@ private:
                             reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
                             kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
                             reinterpret_cast<float*>(kvp.k_scales.dev_ptr), reinterpret_cast<float*>(kvp.v_scales.dev_ptr),
-                            B, c_.n_kv, c_.head_dim, 0);
+                            B, c_.n_kv, c_.head_dim, 0, kv_int8_pf);
                     }
                 }
                 pmark(3);
-                const dim3 fgrid(c_.n_head, (B + 127) / 128);
+                const int g_size = c_.n_head / c_.n_kv;
+                const dim3 fgrid(((B + 127) / 128) * g_size, c_.n_kv);
                 const half_t* rel_proj_p = reinterpret_cast<const half_t*>(halo_->rel_proj_f16[ip].dev_ptr);
+                const bool kv_int8_pf = (halo_ != nullptr && is_fp8 && strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_KV_INT8", false));
                 if (is_swa) {
                     if (is_fp8) {
                         k3_flash_swa_gqa_prefill_wmma_halo<true, true><<<fgrid, 256, 0, stream_>>>(
@@ -9186,10 +9487,10 @@ private:
                             reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
                             kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
                             reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
-                            aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.d_rel, c_.rel_extent);
+                            aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.d_rel, c_.rel_extent, kv_int8_pf);
                     } else {
-                        k3_flash_swa_gqa_prefill_wmma_halo<false, true><<<fgrid, 256, 0, stream_>>>(
-                            q, r_raw, rel_proj_p, gatea, sinks, k_cv, v_cv, batch.slot_ids[0], batch.pos[0],
+                        k3_flash_swa_gqa_prefill_wmma_halo<false, true, true><<<fgrid, 256, 0, stream_>>>(
+                            q, r_raw, rel_proj_p, gatea, sinks, k_raw, v_raw, batch.slot_ids[0], batch.pos[0],
                             reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
                             kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
                             aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.d_rel, c_.rel_extent);
@@ -9198,15 +9499,15 @@ private:
                     const int n_tail = std::min(B, swa_r);
                     const int tail_start = B - n_tail;
                     if (is_fp8) {
-                        k3_kv_paged_store_tail_halo<true><<<n_tail, 256, 0, stream_>>>(
+                        k3_kv_paged_store_tail_halo<true, false><<<n_tail, 256, 0, stream_>>>(
                             k_cv, v_cv, batch.slot_ids[0], batch.pos[0], tail_start, n_tail,
                             reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
                             kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
                             reinterpret_cast<float*>(kvp.k_scales.dev_ptr), reinterpret_cast<float*>(kvp.v_scales.dev_ptr),
-                            c_.n_kv, c_.head_dim, swa_r);
+                            c_.n_kv, c_.head_dim, swa_r, kv_int8_pf);
                     } else {
-                        k3_kv_paged_store_tail_halo<false><<<n_tail, 256, 0, stream_>>>(
-                            k_cv, v_cv, batch.slot_ids[0], batch.pos[0], tail_start, n_tail,
+                        k3_kv_paged_store_tail_halo<false, true><<<n_tail, 256, 0, stream_>>>(
+                            k_raw, v_raw, batch.slot_ids[0], batch.pos[0], tail_start, n_tail,
                             reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
                             kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
                             c_.n_kv, c_.head_dim, swa_r);
@@ -9218,13 +9519,13 @@ private:
                             reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
                             kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
                             reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
-                            aout, B, c_.n_head, c_.n_kv, 0, 0, c_.d_rel, c_.rel_extent);
+                            aout, B, c_.n_head, c_.n_kv, 0, 0, c_.d_rel, c_.rel_extent, kv_int8_pf);
                     } else {
-                        k3_flash_swa_gqa_prefill_wmma_halo<false, false><<<fgrid, 256, 0, stream_>>>(
-                            q, r_raw, rel_proj_p, gatea, sinks, nullptr, nullptr, batch.slot_ids[0], batch.pos[0],
+                        k3_flash_global_gqa_prefill_wmma_halo<<<fgrid, 256, 0, stream_>>>(
+                            q, r_raw, rel_proj_p, gatea, sinks, batch.slot_ids[0], batch.pos[0],
                             reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
-                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
-                            aout, B, c_.n_head, c_.n_kv, 0, 0, c_.d_rel, c_.rel_extent);
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                            aout, B, c_.n_head, c_.n_kv, c_.d_rel, c_.rel_extent);
                     }
                 }
             } else if (use_r9700_gqa4_dec) {
@@ -9678,13 +9979,14 @@ private:
                         k_cv, nullptr, 0, nullptr, c_.qk_l2_clip, B, c_.n_kv, c_.head_dim);
                     k_rms_norm_rows<<<B * c_.n_kv, 256, 0, stream_>>>(v_cv, nullptr, v_cv, B * c_.n_kv, c_.head_dim, c_.rms_eps);
                 }
+                const bool kv_int8_dec = (halo_ != nullptr && is_fp8 && strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_KV_INT8", false));
                 if (is_fp8) {
                     k3_kv_paged_store<true><<<B, 256, 0, stream_>>>(
                         k_cv, v_cv, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
                         reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
                         kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
                         reinterpret_cast<float*>(kvp.k_scales.dev_ptr), reinterpret_cast<float*>(kvp.v_scales.dev_ptr),
-                        B, c_.n_kv, c_.head_dim, swa_r);
+                        B, c_.n_kv, c_.head_dim, swa_r, kv_int8_dec);
                 } else {
                     k3_kv_paged_store<false><<<B, 256, 0, stream_>>>(
                         k_cv, v_cv, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
@@ -9717,30 +10019,53 @@ private:
             } else if (B <= 4 || exact_rows_) {   // #6671: the one-token kernel for every verify row
                 // 2-Stage FlashDecoding Split-KV (96 blocks x 8 waves = 768 waves at B=1 -> saturates ALL CUs!)
                 float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
-                if (is_fp8) {
-                    k3_flash_splitkv_part<true, 4><<<dim3(c_.n_head, B, 4), 256, 0, stream_>>>(
-                        q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
-                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
-                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
-                        reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
-                        sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                static const bool gqa_swa_on = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_GQA_SWA", true);
+                if (halo_ && !halo_->cfg.exact_mode && !exact_rows_ && !is_fp8 && (!is_swa || gqa_swa_on) && (c_.n_head == c_.n_kv * 3)) {
+                    if (is_swa) {
+                        k3_flash_gqa_splitkv_part_halo<3, 8><<<dim3(c_.n_kv, B, 8), 256, 0, stream_>>>(
+                            q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                            sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        k3_flash_splitkv_reduce<8><<<dim3(c_.n_head, B), 32, 0, stream_>>>(
+                            sp_part, gatea, aout, B, c_.n_head);
+                    } else {
+                        k3_flash_gqa_splitkv_part_halo<3, 16><<<dim3(c_.n_kv, B, 16), 256, 0, stream_>>>(
+                            q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                            sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        k3_flash_splitkv_reduce<16><<<dim3(c_.n_head, B), 32, 0, stream_>>>(
+                            sp_part, gatea, aout, B, c_.n_head);
+                    }
                 } else {
-                    k3_flash_splitkv_part<false, 4><<<dim3(c_.n_head, B, 4), 256, 0, stream_>>>(
-                        q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
-                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
-                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
-                        sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                    if (is_fp8) {
+                        const bool kv_int8_dec = (halo_ != nullptr && strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_KV_INT8", false));
+                        k3_flash_splitkv_part<true, 4><<<dim3(c_.n_head, B, 4), 256, 0, stream_>>>(
+                            q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                            reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                            sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, kv_int8_dec);
+                    } else {
+                        k3_flash_splitkv_part<false, 4><<<dim3(c_.n_head, B, 4), 256, 0, stream_>>>(
+                            q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                            sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                    }
+                    k3_flash_splitkv_reduce<4><<<dim3(c_.n_head, B), 32, 0, stream_>>>(
+                        sp_part, gatea, aout, B, c_.n_head);
                 }
-                k3_flash_splitkv_reduce<4><<<dim3(c_.n_head, B), 32, 0, stream_>>>(
-                    sp_part, gatea, aout, B, c_.n_head);
             } else if (B <= 8 || (halo_ && halo_->cfg.c64_opt && !halo_->cfg.exact_mode && all_distinct_slots && B <= 64)) {
                 if (is_fp8) {
+                    const bool kv_int8_dec = (halo_ != nullptr && strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_KV_INT8", false));
                     k3_flash_swa_gqa_splitkv<true><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
                         q, gatea, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
                         reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
                         kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
                         reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
-                        aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, kv_int8_dec);
                 } else {
                     k3_flash_swa_gqa_splitkv<false><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
                         q, gatea, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
@@ -9749,12 +10074,13 @@ private:
                         aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
                 }
             } else if (is_fp8) {
+                const bool kv_int8_dec = (halo_ != nullptr && strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_KV_INT8", false));
                 k3_flash_swa_gqa<true><<<dim3((c_.n_head + 3) / 4, B), 128, 0, stream_>>>(
                     q, gatea, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
                     reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
                     kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
                     reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
-                    aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                    aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, kv_int8_dec);
             } else {
                 k3_flash_swa_gqa<false><<<dim3((c_.n_head + 3) / 4, B), 128, 0, stream_>>>(
                     q, gatea, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
@@ -9774,6 +10100,8 @@ private:
                                           ip < static_cast<int>(halo_->sf4_wo.size()) && halo_->sf4_wo[ip].ready);
             const bool use_halo_q8_wo = (!use_r9700_q8_wo && !use_halo_sf4_wo && halo_ && halo_->cfg.trunk_q8 && !exact_rows_ && B <= 16 &&
                                          ip < static_cast<int>(halo_->q8_wo.size()) && halo_->q8_wo[ip].ready);
+            const bool use_halo_q8_wo_pf = (!use_r9700_q8_wo && !use_halo_sf4_wo && !use_halo_q8_wo && halo_ && halo_->cfg.trunk_q8 && !exact_rows_ && B >= 64 &&
+                                            (q_dim & 63) == 0 && ip < static_cast<int>(halo_->q8_wo.size()) && halo_->q8_wo[ip].ready);
             const bool r9700_any_quant_aout = (r9700_quant_aout || r9700_pf_quant_aout);
             if (use_r9700_q8_wo && B < 256 && all_distinct_slots && rec_slot < 0) {
                 const size_t vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
@@ -9788,7 +10116,39 @@ private:
                                    reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
                                    reinterpret_cast<uint16_t*>(d_sconv_attn_all_.dev_ptr + visit * vstride),
                                    cur, bsave, r9700_any_quant_aout);
-            } else if (!use_r9700_q8_wo && !use_halo_sf4_wo && !use_halo_q8_wo && B == 1 && all_distinct_slots && rec_slot < 0 && q_dim <= 4096 && (q_dim & 7) == 0 && trunk_bf16_.count(wo_key) > 0) {
+            } else if (use_halo_q8_wo && B == 1 && all_distinct_slots && rec_slot < 0 && q_dim <= 4096 && (q_dim & 31) == 0) {
+                const size_t vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
+                float* bsave = nullptr;
+                if (ip % c_.block_size == 0) {
+                    bsave = reinterpret_cast<float*>(sc_blocks_[n_blocks].dev_ptr);
+                    blk_ptrs.push_back(bsave);
+                    ++n_blocks;
+                }
+                const auto& qm = halo_->q8_wo[ip];
+                int8_t* xq = reinterpret_cast<int8_t*>(halo_->d_q8_xq.dev_ptr);
+                float*  xd = reinterpret_cast<float*>(halo_->d_q8_xd.dev_ptr);
+                const int ng = q_dim >> 5;
+                k_quant_f32_to_q8_32<<<(ng + 31) / 32, 256, 0, stream_>>>(aout, xq, xd, ng);
+                if (halo_->q4_trunk_ready) {
+                    k_q4_g32_gemv1_wo_sconv_halo<<<(D + 7) / 8, 256, 0, stream_>>>(
+                        reinterpret_cast<const uint8_t*>(qm.d_q8.dev_ptr),
+                        reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr),
+                        xq, xd,
+                        reinterpret_cast<const float*>(static_sconv_.at(p + ".attn_sconv").dev_ptr),
+                        reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
+                        reinterpret_cast<uint16_t*>(d_sconv_attn_all_.dev_ptr + visit * vstride),
+                        cur, bsave, D, q_dim);
+                } else {
+                    k_q8_g32_gemv1_wo_sconv_halo<<<(D + 7) / 8, 256, 0, stream_>>>(
+                        reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr),
+                        reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr),
+                        xq, xd,
+                        reinterpret_cast<const float*>(static_sconv_.at(p + ".attn_sconv").dev_ptr),
+                        reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
+                        reinterpret_cast<uint16_t*>(d_sconv_attn_all_.dev_ptr + visit * vstride),
+                        cur, bsave, D, q_dim);
+                }
+            } else if (!use_r9700_q8_wo && !use_halo_sf4_wo && !use_halo_q8_wo && !use_halo_q8_wo_pf && B == 1 && all_distinct_slots && rec_slot < 0 && q_dim <= 4096 && (q_dim & 7) == 0 && trunk_bf16_.count(wo_key) > 0) {
                 const size_t vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
                 float* bsave = nullptr;
                 if (ip % c_.block_size == 0) {
@@ -9812,22 +10172,33 @@ private:
                     launch_halo_q8_gemv(reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr),
                                         reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr),
                                         aout, oproj, B, D, q_dim);
+                } else if (use_halo_q8_wo_pf) {
+                    const auto& qm = halo_->q8_wo[ip];
+                    if (qm.row_ready) {
+                        launch_halo_q8_row_gemm_prefill(reinterpret_cast<const int8_t*>(qm.d_q8_row.dev_ptr),
+                                                        reinterpret_cast<const float*>(qm.d_sc_row.dev_ptr),
+                                                        aout, oproj, B, D, q_dim);
+                    } else {
+                        launch_halo_q8_gemm_prefill(reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr),
+                                                    reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr),
+                                                    aout, oproj, B, D, q_dim);
+                    }
                 } else {
                     launch_trunk_linear(wo_key, aout, oproj, B, D, q_dim);
                 }
                 if (ip % c_.block_size == 0) {
-                    run_sconv(oproj, p + ".attn_sconv", nullptr, d_sconv_attn_all_, asc, D, 0, rsl ? &rsl->sconv_rec_attn : nullptr, visit, 2);
                     if (r9700_v2() && !exact_rows_) {
                         r9700::launch_r9700_copy_f32(sc_blocks_[n_blocks].dev_ptr, cur, static_cast<size_t>(B) * D, stream_);
-                        blk_ptrs.push_back(reinterpret_cast<const float*>(sc_blocks_[n_blocks].dev_ptr));
-                        ++n_blocks;
-                        r9700::launch_r9700_copy_f32(cur, asc, static_cast<size_t>(B) * D, stream_);
+                    } else if (use_bf16_blk) {
+                        const int n4 = (B * D) >> 2;
+                        k_f32_to_bf16_vec4<<<(n4 + 255) / 256, 256, 0, stream_>>>(
+                            cur, reinterpret_cast<uint16_t*>(sc_blocks_[n_blocks].dev_ptr), n4);
                     } else {
                         (void)hipMemcpyAsync(sc_blocks_[n_blocks].dev_ptr, cur, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
-                        blk_ptrs.push_back(reinterpret_cast<const float*>(sc_blocks_[n_blocks].dev_ptr));
-                        ++n_blocks;
-                        (void)hipMemcpyAsync(cur, asc, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
                     }
+                    blk_ptrs.push_back(reinterpret_cast<const float*>(sc_blocks_[n_blocks].dev_ptr));
+                    ++n_blocks;
+                    run_sconv(oproj, p + ".attn_sconv", nullptr, d_sconv_attn_all_, cur, D, 0, rsl ? &rsl->sconv_rec_attn : nullptr, visit, 2);
                 } else if (all_distinct_slots && rec_slot < 0) {
                     const size_t vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
                     k2_sconv_add_inplace<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
@@ -9835,6 +10206,8 @@ private:
                         reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
                         reinterpret_cast<uint16_t*>(d_sconv_attn_all_.dev_ptr + visit * vstride),
                         cur, B, D);
+                } else if (is_contiguous_single_slot) {
+                    run_sconv(oproj, p + ".attn_sconv", nullptr, d_sconv_attn_all_, cur, D, 0, rsl ? &rsl->sconv_rec_attn : nullptr, visit, 2, true);
                 } else {
                     run_sconv(oproj, p + ".attn_sconv", nullptr, d_sconv_attn_all_, asc, D, 0, rsl ? &rsl->sconv_rec_attn : nullptr, visit, 2);
                     k_vec_add<<<(B * D + 255) / 256, 256, 0, stream_>>>(cur, asc, cur, B * D);
@@ -10103,7 +10476,26 @@ private:
                                                D == 2304 && c_.inter <= 1536 && (c_.inter & 31) == 0 &&
                                                (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
                                                layer_dn_class_[ip] == layer_gu_class_[ip]);
-                if (!fused_router_f16 && !(use_r9700_q8_dir && layer_gu_class_[ip] == 1)) {
+                const bool halo_gguf_i8 = (!use_r9700_q8_dir && halo_ && !halo_->cfg.exact_mode && !exact_rows_ &&
+                                           mem_info_.gen == AmdGen::Rdna35 &&
+                                           D <= 2304 && (D & 31) == 0 &&
+                                           c_.inter <= 1152 && (c_.inter & 31) == 0);
+                const uint32_t gu_gt = layer_gu_gguf_type_[ip];
+                const uint32_t dn_gt = layer_dn_gguf_type_[ip];
+                auto dispatch_rco_gt = [](uint32_t gt, auto&& fn) {
+                    switch (gt) {
+                        case 16u: fn(std::integral_constant<uint32_t, 16u>{}); break;
+                        case 17u: fn(std::integral_constant<uint32_t, 17u>{}); break;
+                        case 18u: fn(std::integral_constant<uint32_t, 18u>{}); break;
+                        case 19u: fn(std::integral_constant<uint32_t, 19u>{}); break;
+                        case 20u: fn(std::integral_constant<uint32_t, 20u>{}); break;
+                        case 21u: fn(std::integral_constant<uint32_t, 21u>{}); break;
+                        case 22u: fn(std::integral_constant<uint32_t, 22u>{}); break;
+                        case 42u: fn(std::integral_constant<uint32_t, 42u>{}); break;
+                        default: break;
+                    }
+                };
+                if (!fused_router_f16 && !(use_r9700_q8_dir && layer_gu_class_[ip] == 1) && !(halo_gguf_i8 && gguf_type_is_rco_i8(gu_gt))) {
                     k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
                 }
                 const bool use_nt = (!use_r9700_q8_dir && r9700_ && r9700_->cfg.nt_mall && B == 1 &&
@@ -10272,6 +10664,51 @@ private:
                             reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
                             y_part, B, c_.top_k, D, c_.inter);
                     }
+                } else if (halo_gguf_i8 && (gguf_type_is_rco_i8(gu_gt) || gguf_type_is_rco_i8(dn_gt))) {
+                    pmark(6);
+                    if (gguf_type_is_rco_i8(gu_gt)) {
+                        int8_t* xq = reinterpret_cast<int8_t*>(sc_x_q8_.dev_ptr);
+                        float*  xd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
+                        dispatch_rco_gt(gu_gt, [&](auto gt_tag) {
+                            constexpr uint32_t kGt = decltype(gt_tag)::value;
+                            if constexpr (kGt == 17u || kGt == 22u) {
+                                const int nb16 = B * (D >> 4);
+                                k_quant_f32_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(mlpin, xq, xd, nb16);
+                            } else {
+                                const int nb32 = B * (D >> 5);
+                                k_quant_f32_to_q8_32<<<(nb32 + 31) / 32, 256, 0, stream_>>>(mlpin, xq, xd, nb32);
+                            }
+                            k_halo_moe_direct_w13_situ_gguf_i8<kGt><<<dim3((c_.inter + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
+                                d_exps, tk_i, xq, xd, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                                B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                        });
+                    } else {
+                        k_moe_direct_w13_situ<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                            B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                    }
+                    pmark(7);
+                    if (gguf_type_is_rco_i8(dn_gt)) {
+                        half_t* act16 = reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr);
+                        int8_t* aq = reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr);
+                        float*  ad = reinterpret_cast<float*>(sc_act_d_.dev_ptr);
+                        dispatch_rco_gt(dn_gt, [&](auto gt_tag) {
+                            constexpr uint32_t kGt = decltype(gt_tag)::value;
+                            if constexpr (kGt == 17u || kGt == 22u) {
+                                const int nb16 = B * c_.top_k * (c_.inter >> 4);
+                                k_quant_f16_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(act16, aq, ad, nb16);
+                            } else {
+                                const int nb32 = B * c_.top_k * (c_.inter >> 5);
+                                k_quant_f16_to_q8_32<<<(nb32 + 31) / 32, 256, 0, stream_>>>(act16, aq, ad, nb32);
+                            }
+                            k_halo_moe_direct_w2_gguf_i8<kGt><<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
+                                d_exps, tk_i, aq, ad, y_part, B, c_.top_k, D, c_.inter);
+                        });
+                    } else {
+                        k_moe_direct_w2_par<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                            y_part, B, c_.top_k, D, c_.inter);
+                    }
                 } else {
                     pmark(6);
                     if (use_nt) {
@@ -10371,6 +10808,7 @@ private:
                 int32_t* d_s2b = reinterpret_cast<int32_t*>(sc_slotk_bidx_.dev_ptr);
                 half_t*  d_act = reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr);
                 float*   d_by  = reinterpret_cast<float*>(sc_bucket_y_.dev_ptr);
+                bool w2_wrote_f16 = false;
                 const int tot_pairs = B * c_.top_k;
                 if (B >= 16) {
                     (void)hipMemsetAsync(d_off, 0, 129 * sizeof(int32_t), stream_);
@@ -10686,6 +11124,9 @@ private:
                     const bool use_halo_iu4 = (halo_ && halo_->cfg.pf_iu4 && !halo_->cfg.exact_mode && B >= 256 &&
                                                layer_gu_class_[ip] == 1 && layer_dn_class_[ip] == 1 &&
                                                (D & 63) == 0 && (c_.inter & 63) == 0 && halo_->iu4_scratch_B >= B);
+                    const bool use_halo_sk_iu4 = (halo_ && halo_->cfg.pf_iu4 && !halo_->cfg.exact_mode && B >= 256 &&
+                                                  layer_gu_sk23_[ip] && layer_dn_sk23_[ip] &&
+                                                  (D & 63) == 0 && (c_.inter & 63) == 0 && halo_->iu4_scratch_B >= B);
                     if (use_halo_iu4) {
                         const int m_tiles_128 = (B >= 1024) ? 8 : 4;
                         const dim3 g13((2 * c_.inter + 127) / 128, c_.n_experts, m_tiles_128);
@@ -10704,6 +11145,24 @@ private:
                             d_act, nullptr, aq4, ad16, tot_pairs, c_.inter);
                         k_halo_moe_w2_wmma_iu4_128<<<g2, 256, 0, stream_>>>(
                             d_exps, d_off, aq4, ad16, d_by, D, c_.inter);
+                    } else if (use_halo_sk_iu4) {
+                        const int m_tiles_128 = (B >= 1024) ? 8 : 4;
+                        const dim3 g13((2 * c_.inter + 127) / 128, c_.n_experts, m_tiles_128);
+                        const dim3 g2((D + 127) / 128, c_.n_experts, m_tiles_128);
+                        uint2* xq4 = reinterpret_cast<uint2*>(halo_->d_iu4_x_q4.dev_ptr);
+                        float* xd64 = reinterpret_cast<float*>(halo_->d_iu4_x_d16.dev_ptr);
+                        uint2* aq4 = reinterpret_cast<uint2*>(halo_->d_iu4_a_q4.dev_ptr);
+                        float* ad64 = reinterpret_cast<float*>(halo_->d_iu4_a_d16.dev_ptr);
+                        pmark(6);
+                        const int nb64_x = B * (D >> 6);
+                        k_halo_quant_act_iu4_64<float><<<(nb64_x + 15) / 16, 256, 0, stream_>>>(mlpin, xq4, xd64, nb64_x);
+                        k_halo_moe_w13_situ_wmma_sk_iu4_128<<<g13, 256, 0, stream_>>>(
+                            d_exps, d_off, d_btk, xq4, xd64, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                        pmark(7);
+                        const int nb64_a = tot_pairs * (c_.inter >> 6);
+                        k_halo_quant_act_iu4_64<half_t><<<(nb64_a + 15) / 16, 256, 0, stream_>>>(d_act, aq4, ad64, nb64_a);
+                        k_halo_moe_w2_wmma_sk_iu4_128<<<g2, 256, 0, stream_>>>(
+                            d_exps, d_off, aq4, ad64, d_by, D, c_.inter);
                     } else if (use_halo_i8_64) {
                         const int m_tiles_128 = (B >= 1024) ? 8 : 4;
                         const dim3 g13((2 * c_.inter + 127) / 128, c_.n_experts, m_tiles_128);
@@ -10727,19 +11186,171 @@ private:
                         // Cold/avg experts (m_e <= 128) exit z>=1 on instruction #1 -> 1.0x W reads;
                         // Hot Zipfian experts (m_e=500..1000) fan out across 8 parallel CTAs sharing W in L2/MALL (ZERO tail stragglers!)
                         const int m_tiles_128 = (B >= 1024) ? 8 : ((B >= 256) ? 4 : 2);
+                        const int m_tiles_64  = (B >= 1024) ? 16 : ((B >= 256) ? 8 : 4);
                         const dim3 g13((2 * c_.inter + 127) / 128, c_.n_experts, m_tiles_128);
                         const dim3 g2((D + 127) / 128, c_.n_experts, m_tiles_128);
+                        const dim3 g13_halo128(m_tiles_128, (2 * c_.inter + 127) / 128, c_.n_experts);
+                        const dim3 g2_halo128(m_tiles_128, (D + 127) / 128, c_.n_experts);
+                        const dim3 g13_halo64(m_tiles_64, (2 * c_.inter + 127) / 128, c_.n_experts);
+                        const dim3 g2_halo64(m_tiles_64, (D + 127) / 128, c_.n_experts);
                         int8_t* xq = reinterpret_cast<int8_t*>(sc_x_q8_.dev_ptr);
                         float*  xd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
                         int8_t* aq = reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr);
                         float*  ad = reinterpret_cast<float*>(sc_act_d_.dev_ptr);
 
+                        const bool halo_moe_pf = (halo_ && !halo_->cfg.exact_mode && !exact_rows_ &&
+                                                  mem_info_.gen == AmdGen::Rdna35 && (D & 63) == 0 && (c_.inter & 63) == 0);
+                        static const bool moe_bm64_on = strata::inkling2::hip::detail::env_truthy("STRATA_INK_STRIXHALO_MOE_64", true);
+                        const bool use_i8_sk = use_i8_moe_wmma_ ||
+                            (halo_ && !halo_->cfg.exact_mode && mem_info_.gen == AmdGen::Rdna35 && !std::getenv("STRATA_HIP_MOE_I8"));
+                        const bool halo_gguf_i8 = halo_moe_pf;
+                        const uint32_t gu_gt = layer_gu_gguf_type_[ip];
+                        const uint32_t dn_gt = layer_dn_gguf_type_[ip];
+                        int32_t* compact_tiles_64  = reinterpret_cast<int32_t*>(sc_bucket_x_f16_.dev_ptr);
+                        int32_t* compact_tiles_128 = compact_tiles_64 + 256;
+                        static const bool moe_w2_128x64_env = strata::inkling2::hip::detail::env_truthy("STRATA_INK_STRIXHALO_MOE_W2_128x64", true);
+                        const bool use_w2_128x64 = moe_bm64_on && moe_w2_128x64_env && (B >= 1024);
+                        const bool use_npu_moe_w13 = (npu_.moe_ready() && B >= 1024 && halo_gguf_i8 && moe_bm64_on && use_w2_128x64 &&
+                            gguf_type_is_rco_i8(gu_gt) && D == InkNpuHrx::kTileK && c_.inter == 1152 &&
+                            npu_.moe_npu_experts() > 0 && npu_.moe_npu_experts() < c_.n_experts);
+                        const int w13_gpu_experts = use_npu_moe_w13 ? (c_.n_experts - npu_.moe_npu_experts()) : c_.n_experts;
+                        const int compact_max_64  = std::min(w13_gpu_experts * m_tiles_64, (tot_pairs + 63) / 64 + w13_gpu_experts);
+                        const int compact_max_128 = std::min(c_.n_experts * m_tiles_128, (tot_pairs + 127) / 128 + c_.n_experts);
+                        if (halo_gguf_i8 && moe_bm64_on &&
+                            (gguf_type_is_rco_i8(gu_gt) || gguf_type_is_rco_i8(dn_gt))) {
+                            k_compact_moe_tiles<<<1, 128, 0, stream_>>>(d_off, compact_tiles_64, w13_gpu_experts, m_tiles_64, 64);
+                            if (use_w2_128x64 && gguf_type_is_rco_i8(dn_gt))
+                                k_compact_moe_tiles<<<1, 128, 0, stream_>>>(d_off, compact_tiles_128, c_.n_experts, m_tiles_128, 128);
+                        }
+                        const bool fuse_w13_q8_g32 = (halo_gguf_i8 && moe_bm64_on &&
+                            gguf_type_is_rco_i8(gu_gt) && gguf_type_is_rco_i8(dn_gt) &&
+                            dn_gt != 17u && dn_gt != 22u && (c_.inter & 31) == 0);
+                        auto dispatch_gguf_w13 = [&](uint32_t gt) {
+                            auto run = [&](auto gt_tag) {
+                                constexpr uint32_t kGt = decltype(gt_tag)::value;
+                                if constexpr (kGt == 17u || kGt == 22u) {
+                                    const int nb16 = B * (D >> 4);
+                                    k_quant_f32_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(mlpin, xq, xd, nb16);
+                                } else {
+                                    const int nb32 = B * (D >> 5);
+                                    k_quant_f32_to_q8_32<<<(nb32 + 31) / 32, 256, 0, stream_>>>(mlpin, xq, xd, nb32);
+                                }
+                                bool npu_moe_on = false;
+                                float* xd_row = nullptr;
+                                if (use_npu_moe_w13) {
+                                    // Reuse sc_qkvrg_out_ (free during MoE) for Q8_ROW activations fed to NPU!
+                                    int8_t* xq_row = reinterpret_cast<int8_t*>(sc_qkvrg_out_.dev_ptr);
+                                    const size_t xq_row_al = ((static_cast<size_t>(B) * D + 255) & ~size_t(255));
+                                    xd_row = reinterpret_cast<float*>(xq_row + xq_row_al);
+                                    k_quant_f32_to_q8_row<<<B, 256, 0, stream_>>>(mlpin, xq_row, xd_row, B, D);
+                                    if (npu_.w4a8_mode()) {
+                                        k_build_npu_moe_meta<<<1, 32, 0, stream_>>>(
+                                            d_off, w13_gpu_experts, c_.n_experts, InkNpuHrx::kMaxLayerTiles,
+                                            npu_.moe_meta_mut_dev_ptr(), npu_.moe_ntiles_dev_ptr());
+                                        k_pack_moe_a_w4a8<<<InkNpuHrx::kMaxLayerTiles, 256, 0, stream_>>>(
+                                            xq_row, d_btk, npu_.moe_meta_dev_ptr(), npu_.moe_ntiles_dev_ptr(),
+                                            npu_.a_bo_dev_ptr(), D);
+                                        npu_moe_on = npu_.start_moe_w13_gpu_packed_async(stream_, ip, w13_gpu_experts, c_.n_experts);
+                                    } else {
+                                        npu_moe_on = npu_.start_moe_w13_async(stream_, ip, w13_gpu_experts, c_.n_experts,
+                                                                              xq_row, d_off, d_btk, B, tot_pairs);
+                                    }
+                                }
+                                if (moe_bm64_on) {
+                                    k_halo_moe_w13_situ_wmma_gguf_i8_64x128<kGt><<<compact_max_64 * ((2 * c_.inter + 127) / 128), 256, 0, stream_>>>(
+                                        d_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb,
+                                        compact_tiles_64, m_tiles_64, w13_gpu_experts,
+                                        fuse_w13_q8_g32 ? aq : nullptr, fuse_w13_q8_g32 ? ad : nullptr);
+                                } else {
+                                    k_halo_moe_w13_situ_wmma_gguf_i8_128<kGt><<<g13_halo128, 256, 0, stream_>>>(
+                                        d_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                                }
+                                if (npu_moe_on) {
+                                    (void)hipStreamQuery(stream_);
+                                    const int nt = npu_.wait_and_upload_moe(stream_);
+                                    if (nt > 0) {
+                                        if (npu_.w4a8_mode()) {
+                                            k_unpack_moe_w13_w4a8_situ_q8_g32<<<dim3(nt * InkNpuHrx::kTileM, c_.inter >> 5), 32, 0, stream_>>>(
+                                                npu_.c_pk_dev_ptr(), npu_.moe_meta_dev_ptr(), d_btk, xd_row,
+                                                npu_.moe_wsc_dev_ptr(ip),
+                                                fuse_w13_q8_g32 ? aq : nullptr, fuse_w13_q8_g32 ? ad : nullptr,
+                                                fuse_w13_q8_g32 ? nullptr : d_act,
+                                                nt, c_.inter, c_.situ_beta, c_.situ_lb);
+                                        } else {
+                                            k_unpack_moe_w13_situ_q8_g32<<<dim3(nt * InkNpuHrx::kTileM, c_.inter >> 5), 32, 0, stream_>>>(
+                                                npu_.c_pk_dev_ptr(), npu_.moe_meta_dev_ptr(), d_btk, xd_row,
+                                                npu_.moe_wsc_dev_ptr(ip),
+                                                fuse_w13_q8_g32 ? aq : nullptr, fuse_w13_q8_g32 ? ad : nullptr,
+                                                fuse_w13_q8_g32 ? nullptr : d_act,
+                                                nt, c_.inter, c_.situ_beta, c_.situ_lb);
+                                        }
+                                    }
+                                }
+                            };
+                            switch (gt) {
+                                case 16u: run(std::integral_constant<uint32_t, 16u>{}); break;
+                                case 17u: run(std::integral_constant<uint32_t, 17u>{}); break;
+                                case 18u: run(std::integral_constant<uint32_t, 18u>{}); break;
+                                case 19u: run(std::integral_constant<uint32_t, 19u>{}); break;
+                                case 20u: run(std::integral_constant<uint32_t, 20u>{}); break;
+                                case 21u: run(std::integral_constant<uint32_t, 21u>{}); break;
+                                case 22u: run(std::integral_constant<uint32_t, 22u>{}); break;
+                                case 42u: run(std::integral_constant<uint32_t, 42u>{}); break;
+                                default: break;
+                            }
+                        };
+                        auto dispatch_gguf_w2 = [&](uint32_t gt) {
+                            auto run = [&](auto gt_tag) {
+                                constexpr uint32_t kGt = decltype(gt_tag)::value;
+                                if (!fuse_w13_q8_g32) {
+                                    if constexpr (kGt == 17u || kGt == 22u) {
+                                        const int nb16 = tot_pairs * (c_.inter >> 4);
+                                        k_quant_f16_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(d_act, aq, ad, nb16);
+                                    } else {
+                                        const int nb32 = tot_pairs * (c_.inter >> 5);
+                                        k_quant_f16_to_q8_32<<<(nb32 + 31) / 32, 256, 0, stream_>>>(d_act, aq, ad, nb32);
+                                    }
+                                }
+                                if (use_w2_128x64) {
+                                    k_halo_moe_w2_wmma_gguf_i8_128x64<kGt><<<compact_max_128 * ((D + 63) / 64), 256, 0, stream_>>>(
+                                        d_exps, d_off, aq, ad, d_by, D, c_.inter, compact_tiles_128, m_tiles_128, c_.n_experts,
+                                        reinterpret_cast<half_t*>(d_by));
+                                    w2_wrote_f16 = true;
+                                } else if (moe_bm64_on) {
+                                    k_halo_moe_w2_wmma_gguf_i8_64x128<kGt><<<compact_max_64 * ((D + 127) / 128), 256, 0, stream_>>>(
+                                        d_exps, d_off, aq, ad, d_by, D, c_.inter, compact_tiles_64, m_tiles_64, c_.n_experts,
+                                        reinterpret_cast<half_t*>(d_by));
+                                    w2_wrote_f16 = true;
+                                } else {
+                                    k_halo_moe_w2_wmma_gguf_i8_128<kGt><<<g2_halo128, 256, 0, stream_>>>(
+                                        d_exps, d_off, aq, ad, d_by, D, c_.inter);
+                                }
+                            };
+                            switch (gt) {
+                                case 16u: run(std::integral_constant<uint32_t, 16u>{}); break;
+                                case 17u: run(std::integral_constant<uint32_t, 17u>{}); break;
+                                case 18u: run(std::integral_constant<uint32_t, 18u>{}); break;
+                                case 19u: run(std::integral_constant<uint32_t, 19u>{}); break;
+                                case 20u: run(std::integral_constant<uint32_t, 20u>{}); break;
+                                case 21u: run(std::integral_constant<uint32_t, 21u>{}); break;
+                                case 22u: run(std::integral_constant<uint32_t, 22u>{}); break;
+                                case 42u: run(std::integral_constant<uint32_t, 42u>{}); break;
+                                default: break;
+                            }
+                        };
                         pmark(6);
-                        if (use_i8_moe_wmma_ && layer_gu_class_[ip] == 0) {
+                        if (halo_gguf_i8 && gguf_type_is_rco_i8(gu_gt)) {
+                            dispatch_gguf_w13(gu_gt);
+                        } else if (use_i8_sk && layer_gu_class_[ip] == 0) {
                             const int nb64 = B * (D >> 6);
                             k_quant_f32_to_q8_64<<<(nb64 + 15) / 16, 256, 0, stream_>>>(mlpin, xq, xd, nb64);
-                            k_moe_grouped_w13_situ_wmma_sk_i8_128<<<g13, 256, 0, stream_>>>(
-                                d_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            if (halo_moe_pf) {
+                                k_halo_moe_w13_situ_wmma_sk_i8_64x128<<<g13_halo64, 256, 0, stream_>>>(
+                                    d_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            } else {
+                                k_moe_grouped_w13_situ_wmma_sk_i8_128<<<g13, 256, 0, stream_>>>(
+                                    d_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            }
                         } else if (use_i8_moe_wmma_ && layer_gu_class_[ip] == 1) {
                             const int nb16 = B * (D >> 4);
                             k_quant_f32_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(mlpin, xq, xd, nb16);
@@ -10768,11 +11379,18 @@ private:
                             }
                         }
                         pmark(7);
-                        if (use_i8_moe_wmma_ && layer_dn_class_[ip] == 0) {
+                        if (halo_gguf_i8 && gguf_type_is_rco_i8(dn_gt)) {
+                            dispatch_gguf_w2(dn_gt);
+                        } else if (use_i8_sk && layer_dn_class_[ip] == 0) {
                             const int nb64 = tot_pairs * (c_.inter >> 6);
                             k_quant_f16_to_q8_64<<<(nb64 + 15) / 16, 256, 0, stream_>>>(d_act, aq, ad, nb64);
-                            k_moe_grouped_w2_wmma_sk_i8_128<<<g2, 256, 0, stream_>>>(
-                                d_exps, d_off, aq, ad, d_by, D, c_.inter);
+                            if (halo_moe_pf) {
+                                k_halo_moe_w2_wmma_sk_i8_64x128<<<g2_halo64, 256, 0, stream_>>>(
+                                    d_exps, d_off, aq, ad, d_by, D, c_.inter);
+                            } else {
+                                k_moe_grouped_w2_wmma_sk_i8_128<<<g2, 256, 0, stream_>>>(
+                                    d_exps, d_off, aq, ad, d_by, D, c_.inter);
+                            }
                         } else if (use_i8_moe_wmma_ && layer_dn_class_[ip] == 1) {
                             const int nb16 = tot_pairs * (c_.inter >> 4);
                             k_quant_f16_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(d_act, aq, ad, nb16);
@@ -10800,24 +11418,85 @@ private:
                             }
                         }
                     } else {
-                        k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
                         const dim3 g13((2 * c_.inter + 127) / 128, c_.n_experts, 1);
                         const dim3 g2((D + 127) / 128, c_.n_experts, 1);
+                        const bool use_halo_gguf_small = (halo_ && !halo_->cfg.exact_mode && !exact_rows_ &&
+                                                          mem_info_.gen == AmdGen::Rdna35 &&
+                                                          B <= 8 && D <= 2304 && (D & 31) == 0 &&
+                                                          c_.inter <= 1152 && (c_.inter & 31) == 0);
+                        const uint32_t gu_gt = layer_gu_gguf_type_[ip];
+                        const uint32_t dn_gt = layer_dn_gguf_type_[ip];
+                        const bool use_halo_small_w13 = (halo_ && !halo_->cfg.exact_mode && !exact_rows_ &&
+                                                         B <= 8 && D <= 2304 && (D & 7) == 0 && layer_gu_class_[ip] == 0);
+                        const bool use_halo_small_w2 = (halo_ && !halo_->cfg.exact_mode && !exact_rows_ &&
+                                                        B <= 8 && c_.inter <= 1152 && (c_.inter & 7) == 0 && layer_dn_class_[ip] == 0);
+                        auto dispatch_small_rco_gt = [](uint32_t gt, auto&& fn) {
+                            switch (gt) {
+                                case 16u: fn(std::integral_constant<uint32_t, 16u>{}); break;
+                                case 17u: fn(std::integral_constant<uint32_t, 17u>{}); break;
+                                case 18u: fn(std::integral_constant<uint32_t, 18u>{}); break;
+                                case 19u: fn(std::integral_constant<uint32_t, 19u>{}); break;
+                                case 20u: fn(std::integral_constant<uint32_t, 20u>{}); break;
+                                case 21u: fn(std::integral_constant<uint32_t, 21u>{}); break;
+                                case 22u: fn(std::integral_constant<uint32_t, 22u>{}); break;
+                                case 42u: fn(std::integral_constant<uint32_t, 42u>{}); break;
+                                default: break;
+                            }
+                        };
                         // Use exact FP16 WMMA for B < 64 (0.09 ms faster at B=8 AND bit-consistent with B=1 decode!)
                         const bool small_i8 = false;
                         pmark(6);
-                        if (small_i8 && layer_gu_class_[ip] == 0) {
-                            k_moe_grouped_w13_situ_wmma_sk_i8<<<g13, 256, 0, stream_>>>(
-                                d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
-                        } else if (small_i8 && layer_gu_class_[ip] == 1) {
-                            k_moe_grouped_w13_situ_wmma_sf4_i8<<<g13, 256, 0, stream_>>>(
-                                d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                        if (use_halo_gguf_small && gguf_type_is_rco_i8(gu_gt)) {
+                            int8_t* xq = reinterpret_cast<int8_t*>(sc_x_q8_.dev_ptr);
+                            float*  xd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
+                            dispatch_small_rco_gt(gu_gt, [&](auto gt_tag) {
+                                constexpr uint32_t kGt = decltype(gt_tag)::value;
+                                if constexpr (kGt == 17u || kGt == 22u) {
+                                    const int nb16 = B * (D >> 4);
+                                    k_quant_f32_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(mlpin, xq, xd, nb16);
+                                } else {
+                                    const int nb32 = B * (D >> 5);
+                                    k_quant_f32_to_q8_32<<<(nb32 + 31) / 32, 256, 0, stream_>>>(mlpin, xq, xd, nb32);
+                                }
+                                k_halo_moe_grouped_w13_situ_gguf_i8_small<kGt><<<dim3((c_.inter + 7) / 8, c_.n_experts), 256, 0, stream_>>>(
+                                    d_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            });
                         } else {
-                            k_moe_grouped_w13_situ_wmma<<<g13, 256, 0, stream_>>>(
-                                d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
+                            if (use_halo_small_w13) {
+                                k_halo_moe_grouped_w13_situ_small<<<dim3((c_.inter + 3) / 4, c_.n_experts), 256, 0, stream_>>>(
+                                    d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            } else if (small_i8 && layer_gu_class_[ip] == 0) {
+                                k_moe_grouped_w13_situ_wmma_sk_i8<<<g13, 256, 0, stream_>>>(
+                                    d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            } else if (small_i8 && layer_gu_class_[ip] == 1) {
+                                k_moe_grouped_w13_situ_wmma_sf4_i8<<<g13, 256, 0, stream_>>>(
+                                    d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            } else {
+                                k_moe_grouped_w13_situ_wmma<<<g13, 256, 0, stream_>>>(
+                                    d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            }
                         }
                         pmark(7);
-                        if (small_i8 && layer_dn_class_[ip] == 0) {
+                        if (use_halo_gguf_small && gguf_type_is_rco_i8(dn_gt)) {
+                            int8_t* aq = reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr);
+                            float*  ad = reinterpret_cast<float*>(sc_act_d_.dev_ptr);
+                            dispatch_small_rco_gt(dn_gt, [&](auto gt_tag) {
+                                constexpr uint32_t kGt = decltype(gt_tag)::value;
+                                if constexpr (kGt == 17u || kGt == 22u) {
+                                    const int nb16 = tot_pairs * (c_.inter >> 4);
+                                    k_quant_f16_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(d_act, aq, ad, nb16);
+                                } else {
+                                    const int nb32 = tot_pairs * (c_.inter >> 5);
+                                    k_quant_f16_to_q8_32<<<(nb32 + 31) / 32, 256, 0, stream_>>>(d_act, aq, ad, nb32);
+                                }
+                                k_halo_moe_grouped_w2_gguf_i8_small<kGt><<<dim3((D + 7) / 8, c_.n_experts), 256, 0, stream_>>>(
+                                    d_exps, d_off, aq, ad, d_by, D, c_.inter);
+                            });
+                        } else if (use_halo_small_w2) {
+                            k_halo_moe_grouped_w2_small<<<dim3((D + 7) / 8, c_.n_experts), 256, 0, stream_>>>(
+                                d_exps, d_off, d_act, d_by, D, c_.inter);
+                        } else if (small_i8 && layer_dn_class_[ip] == 0) {
                             k_moe_grouped_w2_wmma_sk_i8<<<g2, 256, 0, stream_>>>(
                                 d_exps, d_off, d_act, d_by, D, c_.inter);
                         } else if (small_i8 && layer_dn_class_[ip] == 1) {
@@ -10835,8 +11514,13 @@ private:
                 }
                 }   // for (epass)
 
-                k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                    d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
+                if (w2_wrote_f16) {
+                    k_moe_reduce_buckets_f16<<<dim3(((D >> 1) + 255) / 256, B), 256, 0, stream_>>>(
+                        reinterpret_cast<const half_t*>(d_by), d_s2b, tk_w, moeout, B, c_.top_k, D);
+                } else {
+                    k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
+                        d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
+                }
             } else if (hybrid_.active() && B <= 16) {
                 // Fast Path B1: Strata Predictive CPU/RAM Hybrid Decode!
                 // Coherent Host Doorbell + Spin-Wait AVX-512/AVX2 CPU Worker Pool overlapped with GPU VRAM + Elastic Cache + 3x-Loop Predictive Async DMA Prefetch!
@@ -11199,8 +11883,12 @@ private:
 
             // Post-MLP ShortConv + residual add (already fused into k_moe_reduce_sconv_add for B<=4 decode!)
             if (!fused_moe_post) {
-                run_sconv(moeout, p + ".mlp_sconv", nullptr, d_sconv_mlp_all_, msc, D, 0, rsl ? &rsl->sconv_rec_mlp : nullptr, visit, 3);
-                k_vec_add<<<(B * D + 255) / 256, 256, 0, stream_>>>(cur, msc, cur, B * D);
+                if (is_contiguous_single_slot) {
+                    run_sconv(moeout, p + ".mlp_sconv", nullptr, d_sconv_mlp_all_, cur, D, 0, rsl ? &rsl->sconv_rec_mlp : nullptr, visit, 3, true);
+                } else {
+                    run_sconv(moeout, p + ".mlp_sconv", nullptr, d_sconv_mlp_all_, msc, D, 0, rsl ? &rsl->sconv_rec_mlp : nullptr, visit, 3);
+                    k_vec_add<<<(B * D + 255) / 256, 256, 0, stream_>>>(cur, msc, cur, B * D);
+                }
             }
             dbg_hash(visit * 4 + 2, cur, B, D);
             pmark(8);
@@ -11248,11 +11936,12 @@ private:
                 } else {
                     bank_ptrs.clear();
                     n_bank = 0;
+                    const size_t blk_copy_bytes = static_cast<size_t>(B) * D * (use_bf16_blk ? 2u : 4u);
                     for (int k = n_prelude_blocks + 1; k < n_blocks; ++k) {
                         if (r9700_v2() && !exact_rows_) {
                             r9700::launch_r9700_copy_f32(sc_bank_[n_bank].dev_ptr, sc_blocks_[k].dev_ptr, static_cast<size_t>(B) * D, stream_);
                         } else {
-                            (void)hipMemcpyAsync(sc_bank_[n_bank].dev_ptr, sc_blocks_[k].dev_ptr, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+                            (void)hipMemcpyAsync(sc_bank_[n_bank].dev_ptr, sc_blocks_[k].dev_ptr, blk_copy_bytes, hipMemcpyDeviceToDevice, stream_);
                         }
                         bank_ptrs.push_back(reinterpret_cast<const float*>(sc_bank_[n_bank].dev_ptr));
                         ++n_bank;
@@ -11342,6 +12031,21 @@ private:
                     unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
                     h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr),
                     reinterpret_cast<float*>(sc_logits_.dev_ptr), B, V, D, c_.logit_softcap);
+            } else if (halo_ && !halo_->cfg.exact_mode && !exact_rows_ && B == 1 &&
+                       (unemb_pk.info.fmt == CODE_S6_K || unemb_pk.info.fmt == 100) &&
+                       D <= 2304 && (D & 255) == 0) {
+                int8_t* hq = reinterpret_cast<int8_t*>(sc_x_q8_.dev_ptr);
+                float*  hd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
+                const int nb64 = D >> 6;
+                k_quant_f32_to_q8_64<<<(nb64 + 15) / 16, 256, 0, stream_>>>(h_norm, hq, hd, nb64);
+                if (unemb_pk.info.fmt == CODE_S6_K) {
+                    k_halo_unembed_s6k_i8_softcap<<<(V + 7) / 8, 256, 0, stream_>>>(
+                        unemb_pk.buf.dev_ptr, hq, hd, reinterpret_cast<float*>(sc_logits_.dev_ptr), V, D, c_.logit_softcap);
+                } else {
+                    k_halo_unembed_q8row_i8_softcap<<<(V + 7) / 8, 256, 0, stream_>>>(
+                        unemb_pk.buf.dev_ptr, static_cast<int>(unemb_pk.info.rows()),
+                        hq, hd, reinterpret_cast<float*>(sc_logits_.dev_ptr), V, D, c_.logit_softcap);
+                }
             } else {
                 k_unembed_softcap<<<dim3((V + 7) / 8, (B + 15) / 16), 256, 0, stream_>>>(
                     unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
@@ -11478,6 +12182,24 @@ private:
                             h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr),
                             reinterpret_cast<float*>(sc_logits_.dev_ptr), n_want, V, D,
                             argmax_out_host ? 0.0f : c_.logit_softcap);
+                    } else if (halo_ && !halo_->cfg.exact_mode && !exact_rows_ && n_want == 1 &&
+                               (unemb_pk.info.fmt == CODE_S6_K || unemb_pk.info.fmt == 100) &&
+                               D <= 2304 && (D & 255) == 0) {
+                        int8_t* hq = reinterpret_cast<int8_t*>(sc_x_q8_.dev_ptr);
+                        float*  hd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
+                        const int nb64 = D >> 6;
+                        k_quant_f32_to_q8_64<<<(nb64 + 15) / 16, 256, 0, stream_>>>(
+                            h_norm + static_cast<size_t>(want_idx[0]) * D, hq, hd, nb64);
+                        if (unemb_pk.info.fmt == CODE_S6_K) {
+                            k_halo_unembed_s6k_i8_softcap<<<(V + 7) / 8, 256, 0, stream_>>>(
+                                unemb_pk.buf.dev_ptr, hq, hd, reinterpret_cast<float*>(sc_logits_.dev_ptr), V, D,
+                                argmax_out_host ? 0.0f : c_.logit_softcap);
+                        } else {
+                            k_halo_unembed_q8row_i8_softcap<<<(V + 7) / 8, 256, 0, stream_>>>(
+                                unemb_pk.buf.dev_ptr, static_cast<int>(unemb_pk.info.rows()),
+                                hq, hd, reinterpret_cast<float*>(sc_logits_.dev_ptr), V, D,
+                                argmax_out_host ? 0.0f : c_.logit_softcap);
+                        }
                     } else {
                         k_unembed_softcap<<<dim3((V + 7) / 8, (n_want + 15) / 16), 256, 0, stream_>>>(
                             unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
@@ -11636,7 +12358,7 @@ private:
             return false;
         }
         for (int k = 0; k < 4; ++k) {
-            if (!al(d_tree_taps_win_[k], 8u * static_cast<size_t>(D) * sizeof(float))) return false;
+            if (!al(d_tree_taps_win_[k], 16u * static_cast<size_t>(D) * sizeof(float))) return false;
         }
         return true;
     }
@@ -12105,8 +12827,27 @@ private:
                 }
             }
 
+            bool halo_qkv_pre_quant = false;
+            static const bool halo_norm_q8_fuse = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_FUSED_NORM_Q8", true);
+            const bool can_halo_norm_q8_3 = (halo_norm_q8_fuse && !attn_norm_done &&
+                halo_ && !halo_->cfg.exact_mode && !exact_rows_ && halo_->cfg.trunk_q8 && B >= 64 &&
+                (D & 63) == 0 && (has_msgs || !is_swa) &&
+                ip < static_cast<int>(halo_->q8_qkvrg.size()) && halo_->q8_qkvrg[ip].ready && halo_->q8_qkvrg[ip].row_ready &&
+                sc_act_q8_.bytes >= static_cast<size_t>(3) * B * D &&
+                sc_act_d_.bytes >= static_cast<size_t>(3) * B * sizeof(float));
             if (!attn_norm_done) {
-                if (has_msgs && r9700_qkv_nq) {
+                if (can_halo_norm_q8_3) {
+                    MutFPtr3 io_p{{q_in, in1, in2}};
+                    FPtr3 nw_p = is_swa
+                        ? FPtr3{{f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight")}}
+                        : FPtr3{{f32_ptr(p + ".q_input_norm.weight"), f32_ptr(p + ".k_input_norm.weight"), f32_ptr(p + ".v_input_norm.weight")}};
+                    k_rms_norm_quant_q8_row3_halo<<<dim3(3, B), 256, 0, stream_>>>(
+                        io_p, nw_p,
+                        reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr),
+                        reinterpret_cast<float*>(sc_act_d_.dev_ptr),
+                        B, D, c_.rms_eps);
+                    halo_qkv_pre_quant = true;
+                } else if (has_msgs && r9700_qkv_nq) {
                     int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
                     float*  xs = reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr);
                     float*  xp = reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr);
@@ -12146,6 +12887,11 @@ private:
                                            ip < static_cast<int>(halo_->sf4_qkvrg.size()) && halo_->sf4_qkvrg[ip].ready);
             const bool use_halo_q8_qkv = (!use_r9700_q8_qkv && !use_halo_sf4_qkv && halo_ && halo_->cfg.trunk_q8 && !exact_rows_ && B <= 16 &&
                                           ip < static_cast<int>(halo_->q8_qkvrg.size()) && halo_->q8_qkvrg[ip].ready);
+            static const bool q8_qkv_pf_on = strata::inkling2::hip::detail::env_truthy("STRATA_INK_STRIXHALO_Q8_QKV_PF", true);
+            const bool use_halo_q8_qkv_pf = (!use_r9700_q8_qkv && !use_halo_sf4_qkv && !use_halo_q8_qkv && q8_qkv_pf_on &&
+                                             halo_ && halo_->cfg.trunk_q8 && !exact_rows_ && B >= 64 &&
+                                             (D & 63) == 0 && ip < static_cast<int>(halo_->q8_qkvrg.size()) &&
+                                             halo_->q8_qkvrg[ip].ready);
             if (use_r9700_q8_qkv) {
                 launch_r9700_q8_qkvrg(ip, p, B, has_msgs || !is_swa, is_swa,
                                       q_in, k_in, v_in, q, r_raw, gatea, k_raw, v_raw,
@@ -12169,6 +12915,59 @@ private:
                     q, r_raw, gatea, k_raw, v_raw, sinks,
                     B, q_dim, r_dim, kv_dim, c_.n_head, D);
                 if (sink_is_f32) sink_done = true;
+            } else if (use_halo_q8_qkv_pf) {
+                const auto& qm = halo_->q8_qkvrg[ip];
+                if (qm.row_ready) {
+                    const int8_t* w_q8 = reinterpret_cast<const int8_t*>(qm.d_q8_row.dev_ptr);
+                    const float*  w_sc = reinterpret_cast<const float*>(qm.d_sc_row.dev_ptr);
+                    if (!has_msgs && is_swa) {
+                        const int tot_n = 2 * q_dim + r_dim + 2 * kv_dim;
+                        launch_halo_q8_row_qkvrg_prefill(w_q8, w_sc, q_in, q, r_raw, gatea, k_raw, v_raw, B, tot_n, D, q_dim, r_dim, kv_dim);
+                    } else {
+                        const int qrg_n = 2 * q_dim + r_dim;
+                        const int8_t* xq3 = halo_qkv_pre_quant ? reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr) : nullptr;
+                        const float*  xd3 = halo_qkv_pre_quant ? reinterpret_cast<const float*>(sc_act_d_.dev_ptr) : nullptr;
+                        launch_halo_q8_row_qkvrg_prefill(
+                            w_q8, w_sc, q_in, q, r_raw, gatea, nullptr, nullptr, B, qrg_n, D, q_dim, r_dim, kv_dim,
+                            xq3, xd3);
+                        launch_halo_q8_row_gemm_prefill(
+                            w_q8 + static_cast<size_t>(qrg_n) * D,
+                            w_sc + static_cast<size_t>(qrg_n),
+                            k_in, k_raw, B, kv_dim, D,
+                            xq3 ? (xq3 + static_cast<size_t>(B) * D) : nullptr,
+                            xd3 ? (xd3 + B) : nullptr);
+                        launch_halo_q8_row_gemm_prefill(
+                            w_q8 + static_cast<size_t>(qrg_n + kv_dim) * D,
+                            w_sc + static_cast<size_t>(qrg_n + kv_dim),
+                            v_in, v_raw, B, kv_dim, D,
+                            xq3 ? (xq3 + static_cast<size_t>(2) * B * D) : nullptr,
+                            xd3 ? (xd3 + 2 * B) : nullptr);
+                    }
+                } else {
+                    const int8_t* w_q8 = reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr);
+                    const half_t* w_sc = reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr);
+                    const int ng_d = D >> 5;
+                    float* cat_out = reinterpret_cast<float*>(sc_qkvrg_out_.dev_ptr);
+                    if (!has_msgs && is_swa) {
+                        const int tot_n = 2 * q_dim + r_dim + 2 * kv_dim;
+                        launch_halo_q8_gemm_prefill(w_q8, w_sc, q_in, cat_out, B, tot_n, D);
+                        k_split_qkvrg<<<dim3(((tot_n >> 2) + 255) / 256, B), 256, 0, stream_>>>(
+                            cat_out, q, r_raw, gatea, k_raw, v_raw, B, q_dim, r_dim, kv_dim, tot_n);
+                    } else {
+                        const int qrg_n = 2 * q_dim + r_dim;
+                        launch_halo_q8_gemm_prefill(w_q8, w_sc, q_in, cat_out, B, qrg_n, D);
+                        k_split_qkvrg<<<dim3(((qrg_n >> 2) + 255) / 256, B), 256, 0, stream_>>>(
+                            cat_out, q, r_raw, gatea, nullptr, nullptr, B, q_dim, r_dim, kv_dim, qrg_n);
+                        launch_halo_q8_gemm_prefill(
+                            w_q8 + static_cast<size_t>(qrg_n) * D,
+                            w_sc + static_cast<size_t>(qrg_n) * ng_d,
+                            k_in, k_raw, B, kv_dim, D);
+                        launch_halo_q8_gemm_prefill(
+                            w_q8 + static_cast<size_t>(qrg_n + kv_dim) * D,
+                            w_sc + static_cast<size_t>(qrg_n + kv_dim) * ng_d,
+                            v_in, v_raw, B, kv_dim, D);
+                    }
+                }
             } else if (trunk_qkvrg_[ip].dev_ptr != nullptr) {
                 const uint16_t* w_cat = reinterpret_cast<const uint16_t*>(trunk_qkvrg_[ip].dev_ptr);
                 float* cat_out = reinterpret_cast<float*>(sc_qkvrg_out_.dev_ptr);
@@ -12420,6 +13219,143 @@ private:
                         kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, tk_v, tv_v,
                         sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
                     k3_flash_splitkv_reduce<4><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
+                } else if (halo_ && !halo_->cfg.exact_mode && !exact_rows_ && (c_.n_head == c_.n_kv * 3) &&
+                           strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_GQA_TREE", true)) {
+                    float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
+                    const bool use_wmma_tree = (c_.head_dim == 128 &&
+                                                strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_GQA_TREE_WMMA", true));
+                    if (use_wmma_tree) {
+                        static const bool gqa_single_pass = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_GQA_TREE_SINGLE_PASS", true);
+                        static const bool kv_int8_t = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_KV_INT8", false);
+                        const bool use_sp1 = gqa_single_pass && (B > 5) && (B <= 16);
+                        const int m_blks = (B + 4) / 5;
+                        if (is_swa) {
+                            if (use_sp1) {
+                                if (is_fp8 && kv_int8_t) {
+                                    k3_flash_gqa_tree_wmma_part_halo_all<true, 3, 5, 8, true><<<dim3(c_.n_kv, 1, 8), 128, 0, stream_>>>(
+                                        q, rbias, sinks, d_tm, pos_dev,
+                                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                        reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                        tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                                } else if (is_fp8) {
+                                    k3_flash_gqa_tree_wmma_part_halo_all<true, 3, 5, 8, false><<<dim3(c_.n_kv, 1, 8), 128, 0, stream_>>>(
+                                        q, rbias, sinks, d_tm, pos_dev,
+                                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                        reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                        tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                                } else {
+                                    k3_flash_gqa_tree_wmma_part_halo_all<false, 3, 5, 8><<<dim3(c_.n_kv, 1, 8), 128, 0, stream_>>>(
+                                        q, rbias, sinks, d_tm, pos_dev,
+                                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                        tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                                }
+                            } else if (is_fp8 && kv_int8_t) {
+                                k3_flash_gqa_tree_wmma_part_halo<true, 3, 5, 8, true><<<dim3(c_.n_kv, m_blks, 8), 128, 0, stream_>>>(
+                                    q, rbias, sinks, d_tm, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            } else if (is_fp8) {
+                                k3_flash_gqa_tree_wmma_part_halo<true, 3, 5, 8, false><<<dim3(c_.n_kv, m_blks, 8), 128, 0, stream_>>>(
+                                    q, rbias, sinks, d_tm, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            } else {
+                                k3_flash_gqa_tree_wmma_part_halo<false, 3, 5, 8><<<dim3(c_.n_kv, m_blks, 8), 128, 0, stream_>>>(
+                                    q, rbias, sinks, d_tm, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                    tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            }
+                            k3_flash_splitkv_reduce<8><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
+                        } else {
+                            if (use_sp1) {
+                                if (is_fp8 && kv_int8_t) {
+                                    k3_flash_gqa_tree_wmma_part_halo_all<true, 3, 5, 16, true><<<dim3(c_.n_kv, 1, 16), 128, 0, stream_>>>(
+                                        q, rbias, sinks, d_tm, pos_dev,
+                                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                        reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                        tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                                } else if (is_fp8) {
+                                    k3_flash_gqa_tree_wmma_part_halo_all<true, 3, 5, 16, false><<<dim3(c_.n_kv, 1, 16), 128, 0, stream_>>>(
+                                        q, rbias, sinks, d_tm, pos_dev,
+                                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                        reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                        tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                                } else {
+                                    k3_flash_gqa_tree_wmma_part_halo_all<false, 3, 5, 16><<<dim3(c_.n_kv, 1, 16), 128, 0, stream_>>>(
+                                        q, rbias, sinks, d_tm, pos_dev,
+                                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                        tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                                }
+                            } else if (is_fp8 && kv_int8_t) {
+                                k3_flash_gqa_tree_wmma_part_halo<true, 3, 5, 16, true><<<dim3(c_.n_kv, m_blks, 16), 128, 0, stream_>>>(
+                                    q, rbias, sinks, d_tm, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            } else if (is_fp8) {
+                                k3_flash_gqa_tree_wmma_part_halo<true, 3, 5, 16, false><<<dim3(c_.n_kv, m_blks, 16), 128, 0, stream_>>>(
+                                    q, rbias, sinks, d_tm, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            } else {
+                                k3_flash_gqa_tree_wmma_part_halo<false, 3, 5, 16><<<dim3(c_.n_kv, m_blks, 16), 128, 0, stream_>>>(
+                                    q, rbias, sinks, d_tm, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                    tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            }
+                            k3_flash_splitkv_reduce<16><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
+                        }
+                    } else {
+                        const int m_blks = (B + 3) / 4;
+                        if (is_swa) {
+                            if (is_fp8) {
+                                k3_flash_gqa_tree_splitkv_part_halo<true, 3, 4, 8><<<dim3(c_.n_kv, m_blks, 8), 256, 0, stream_>>>(
+                                    q, rbias, sinks, d_tm, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            } else {
+                                k3_flash_gqa_tree_splitkv_part_halo<false, 3, 4, 8><<<dim3(c_.n_kv, m_blks, 8), 256, 0, stream_>>>(
+                                    q, rbias, sinks, d_tm, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                    tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            }
+                            k3_flash_splitkv_reduce<8><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
+                        } else {
+                            if (is_fp8) {
+                                k3_flash_gqa_tree_splitkv_part_halo<true, 3, 4, 16><<<dim3(c_.n_kv, m_blks, 16), 256, 0, stream_>>>(
+                                    q, rbias, sinks, d_tm, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            } else {
+                                k3_flash_gqa_tree_splitkv_part_halo<false, 3, 4, 16><<<dim3(c_.n_kv, m_blks, 16), 256, 0, stream_>>>(
+                                    q, rbias, sinks, d_tm, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                    tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            }
+                            k3_flash_splitkv_reduce<16><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
+                        }
+                    }
                 } else if (is_fp8) {
                     k3_flash_swa_gqa_tree<true><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
                         q, gatea, rbias, sinks, d_tm, pos_dev,
@@ -13202,8 +14138,16 @@ private:
         int8_t* xq = reinterpret_cast<int8_t*>(halo_->d_q8_xq.dev_ptr);
         float*  xd = reinterpret_cast<float*>(halo_->d_q8_xd.dev_ptr);
         const int ng_tot = M * (K >> 5);
-        k_halo_q8_quant_x_g32<<<(ng_tot + 255) / 256, 256, 0, stream_>>>(X, xq, xd, M, K);
+        k_quant_f32_to_q8_32<<<(ng_tot + 31) / 32, 256, 0, stream_>>>(X, xq, xd, ng_tot);
         const int grid = (N + 7) / 8;
+        if (halo_->q4_trunk_ready) {
+            const uint8_t* W_q4 = reinterpret_cast<const uint8_t*>(W_q8);
+            if (M == 1)      k_q4_g32_gemv_halo<1><<<grid, 256, 0, stream_>>>(W_q4, W_sc, xq, xd, Y, M, N, K);
+            else if (M <= 4) k_q4_g32_gemv_halo<4><<<grid, 256, 0, stream_>>>(W_q4, W_sc, xq, xd, Y, M, N, K);
+            else if (M <= 8) k_q4_g32_gemv_halo<8><<<grid, 256, 0, stream_>>>(W_q4, W_sc, xq, xd, Y, M, N, K);
+            else             k_q4_g32_gemv_halo<16><<<grid, 256, 0, stream_>>>(W_q4, W_sc, xq, xd, Y, M, N, K);
+            return;
+        }
         if (M == 1) {
             k_q8_g32_gemv_halo<1><<<grid, 256, 0, stream_>>>(W_q8, W_sc, xq, xd, Y, M, N, K);
         } else if (M <= 4) {
@@ -13212,6 +14156,77 @@ private:
             k_q8_g32_gemv_halo<8><<<grid, 256, 0, stream_>>>(W_q8, W_sc, xq, xd, Y, M, N, K);
         } else {
             k_q8_g32_gemv_halo<16><<<grid, 256, 0, stream_>>>(W_q8, W_sc, xq, xd, Y, M, N, K);
+        }
+    }
+
+    void launch_halo_q8_gemm_prefill(
+        const int8_t* W_q8, const half_t* W_sc,
+        const float* X, float* Y, int M, int N, int K) {
+        int8_t* xq = reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr);
+        float*  xd = reinterpret_cast<float*>(sc_act_d_.dev_ptr);
+        const int ng_tot = M * (K >> 5);
+        k_quant_f32_to_q8_32<<<(ng_tot + 31) / 32, 256, 0, stream_>>>(X, xq, xd, ng_tot);
+        const dim3 grid((N + 127) / 128, (M + 63) / 64);
+        k_q8_g32_gemm_wmma_halo<<<grid, 256, 0, stream_>>>(W_q8, W_sc, xq, xd, Y, M, N, K);
+    }
+
+    void launch_halo_q8_row_gemm_prefill(
+        const int8_t* W_q8, const float* W_sc,
+        const float* X, float* Y, int M, int N, int K,
+        const int8_t* pre_xq = nullptr, const float* pre_xd = nullptr) {
+        const int8_t* xq = pre_xq ? pre_xq : reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr);
+        const float*  xd = pre_xd ? pre_xd : reinterpret_cast<const float*>(sc_act_d_.dev_ptr);
+        if (!pre_xq) {
+            k_quant_f32_to_q8_row<<<M, 256, 0, stream_>>>(
+                X, reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr), reinterpret_cast<float*>(sc_act_d_.dev_ptr), M, K);
+        }
+        const int m_npu = npu_.choose_npu_rows(M);
+        const int m_gpu = M - m_npu;
+        const bool npu_on = (m_npu > 0) && npu_.start_async(stream_, W_q8, W_sc, xq, xd, m_gpu, m_npu, N, K);
+        const int run_m = npu_on ? m_gpu : M;
+        const dim3 grid((N + 127) / 128, (run_m + 63) / 64);
+        k_q8_row_gemm_wmma_halo<<<grid, 256, 0, stream_>>>(
+            W_q8, W_sc, xq, xd, Y, nullptr, nullptr, nullptr, nullptr, nullptr,
+            run_m, N, K, 0, 0, 0);
+        if (npu_on) {
+            (void)hipStreamQuery(stream_);
+            npu_.wait_and_upload(stream_, m_npu, N);
+            const size_t tot8 = static_cast<size_t>(m_npu) * (N >> 3);
+            k_unpack_aie2p_bf16_scale<<<(tot8 + 255) / 256, 256, 0, stream_>>>(
+                npu_.c_pk_dev_ptr(), xd + m_gpu, W_sc,
+                Y, nullptr, nullptr, nullptr, nullptr, nullptr,
+                m_gpu, m_npu, N, npu_.last_k_halves(), InkNpuHrx::kTileM, 0, 0, 0);
+        }
+    }
+
+    void launch_halo_q8_row_qkvrg_prefill(
+        const int8_t* W_q8, const float* W_sc,
+        const float* X,
+        float* q_out, float* r_out, float* g_out, float* k_out, float* v_out,
+        int M, int N, int K, int q_dim, int r_dim, int kv_dim,
+        const int8_t* pre_xq = nullptr, const float* pre_xd = nullptr) {
+        const int8_t* xq = pre_xq ? pre_xq : reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr);
+        const float*  xd = pre_xd ? pre_xd : reinterpret_cast<const float*>(sc_act_d_.dev_ptr);
+        if (!pre_xq) {
+            k_quant_f32_to_q8_row<<<M, 256, 0, stream_>>>(
+                X, reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr), reinterpret_cast<float*>(sc_act_d_.dev_ptr), M, K);
+        }
+        const int m_npu = npu_.choose_npu_rows(M);
+        const int m_gpu = M - m_npu;
+        const bool npu_on = (m_npu > 0) && npu_.start_async(stream_, W_q8, W_sc, xq, xd, m_gpu, m_npu, N, K);
+        const int run_m = npu_on ? m_gpu : M;
+        const dim3 grid((N + 127) / 128, (run_m + 63) / 64);
+        k_q8_row_gemm_wmma_halo<<<grid, 256, 0, stream_>>>(
+            W_q8, W_sc, xq, xd, nullptr, q_out, r_out, g_out, k_out, v_out,
+            run_m, N, K, q_dim, r_dim, kv_dim);
+        if (npu_on) {
+            (void)hipStreamQuery(stream_);
+            npu_.wait_and_upload(stream_, m_npu, N);
+            const size_t tot8 = static_cast<size_t>(m_npu) * (N >> 3);
+            k_unpack_aie2p_bf16_scale<<<(tot8 + 255) / 256, 256, 0, stream_>>>(
+                npu_.c_pk_dev_ptr(), xd + m_gpu, W_sc,
+                nullptr, q_out, r_out, g_out, k_out, v_out,
+                m_gpu, m_npu, N, npu_.last_k_halves(), InkNpuHrx::kTileM, q_dim, r_dim, kv_dim);
         }
     }
 
@@ -13225,16 +14240,37 @@ private:
         float*  xd = reinterpret_cast<float*>(halo_->d_q8_xd.dev_ptr);
         const int ng_tot = M * (K >> 5);
         if (three_in) {
-            k_halo_q8_quant_x3_g32<<<dim3((ng_tot + 255) / 256, 3), 256, 0, stream_>>>(
+            k_halo_q8_quant_x3_g32<<<dim3((ng_tot + 31) / 32, 3), 256, 0, stream_>>>(
                 q_in, k_in, v_in, xq, xd, M, K);
         } else {
-            k_halo_q8_quant_x_g32<<<(ng_tot + 255) / 256, 256, 0, stream_>>>(q_in, xq, xd, M, K);
+            k_quant_f32_to_q8_32<<<(ng_tot + 31) / 32, 256, 0, stream_>>>(q_in, xq, xd, ng_tot);
         }
         const int tot_n = 2 * q_dim + r_dim + 2 * kv_dim;
         const int ns = (W_sink && sinks_out) ? n_sink : 0;
         const int grid = (tot_n + ns + 7) / 8;
         auto dispatch = [&](auto tag_three) {
             constexpr bool TI = decltype(tag_three)::value;
+            if (halo_->q4_trunk_ready) {
+                const uint8_t* W_q4 = reinterpret_cast<const uint8_t*>(W_q8);
+                if (M == 1) {
+                    k_q4_g32_qkvrg_split_halo<1, TI><<<grid, 256, 0, stream_>>>(
+                        W_q4, W_sc, xq, xd, q_in, W_sink, q_out, r_out, g_out, k_out, v_out, sinks_out,
+                        M, q_dim, r_dim, kv_dim, ns, K);
+                } else if (M <= 4) {
+                    k_q4_g32_qkvrg_split_halo<4, TI><<<grid, 256, 0, stream_>>>(
+                        W_q4, W_sc, xq, xd, q_in, W_sink, q_out, r_out, g_out, k_out, v_out, sinks_out,
+                        M, q_dim, r_dim, kv_dim, ns, K);
+                } else if (M <= 8) {
+                    k_q4_g32_qkvrg_split_halo<8, TI><<<grid, 256, 0, stream_>>>(
+                        W_q4, W_sc, xq, xd, q_in, W_sink, q_out, r_out, g_out, k_out, v_out, sinks_out,
+                        M, q_dim, r_dim, kv_dim, ns, K);
+                } else {
+                    k_q4_g32_qkvrg_split_halo<16, TI><<<grid, 256, 0, stream_>>>(
+                        W_q4, W_sc, xq, xd, q_in, W_sink, q_out, r_out, g_out, k_out, v_out, sinks_out,
+                        M, q_dim, r_dim, kv_dim, ns, K);
+                }
+                return;
+            }
             if (M == 1) {
                 k_q8_g32_qkvrg_split_halo<1, TI><<<grid, 256, 0, stream_>>>(
                     W_q8, W_sc, xq, xd, q_in, W_sink, q_out, r_out, g_out, k_out, v_out, sinks_out,
@@ -13321,26 +14357,31 @@ private:
         int32_t* out_emitted,
         int* out_drafted,
         std::string& err) {
-        if (!halo_ || !has_dspark_ || max_emit <= 0 || out_emitted == nullptr) return 0;
+        if (!halo_ || !(has_dspark_ || has_df2_) || max_emit <= 0 || out_emitted == nullptr) return 0;
         if (slot < 0 || slot >= max_slots_ || !slots_[slot].allocated) return 0;
         auto& sl = slots_[slot];
-        if (anchor_pos < 1 || sl.dspark_len < anchor_pos || anchor_pos + kTreeMaxM >= sl.max_ctx) return 0;
+        if (anchor_pos < 1 || anchor_pos + kTreeMaxM >= sl.max_ctx) return 0;
         if (c_.head_dim > 128 || c_.d_rel > 16 || (c_.rel_extent & 3) != 0) return 0;
-        if (static_cast<int>(dspark_qkv_.size()) != dspark_cfg_.n_layers ||
-            dspark_qkv_[0].dev_ptr == nullptr || dspark_gu_[0].dev_ptr == nullptr) return 0;
+        if (has_df2_) {
+            if (!df2_ || !df2_->ready || df2_->hi[slot] < anchor_pos || !df2_->ensure_slot(slot)) return 0;
+        } else {
+            if (sl.dspark_len < anchor_pos) return 0;
+            if (static_cast<int>(dspark_qkv_.size()) != dspark_cfg_.n_layers ||
+                dspark_qkv_[0].dev_ptr == nullptr || dspark_gu_[0].dev_ptr == nullptr) return 0;
+        }
         for (bool ok_l : layer_all_gpu_) if (!ok_l) return 0;
 
-        const int D = dspark_cfg_.hidden;
-        const int H = dspark_cfg_.n_head;
-        const int KV = dspark_cfg_.n_kv;
-        const int hd = dspark_cfg_.head_dim;
-        const int kv_dim = KV * hd;
-        const int q_dim = H * hd;
-        const int inter = dspark_cfg_.inter;
-        const int rank = dspark_cfg_.markov_rank;
-        const int B_ds = dspark_cfg_.block_size;
-
-        if (!ensure_dspark_scratch(B_ds, D, q_dim, kv_dim, inter, err)) return 0;
+        const int D = has_df2_ ? c_.hidden : dspark_cfg_.hidden;
+        if (!has_df2_) {
+            const int H = dspark_cfg_.n_head;
+            const int KV = dspark_cfg_.n_kv;
+            const int hd = dspark_cfg_.head_dim;
+            const int kv_dim = KV * hd;
+            const int q_dim = H * hd;
+            const int inter = dspark_cfg_.inter;
+            const int B_ds = dspark_cfg_.block_size;
+            if (!ensure_dspark_scratch(B_ds, D, q_dim, kv_dim, inter, err)) return 0;
+        }
         if (!ensure_batch_scratch(kTreeMaxM, err)) return 0;
         if (!ensure_tree_scratch(err)) return 0;
 
@@ -13348,8 +14389,8 @@ private:
             const int trunk_kvd = c_.n_kv * c_.head_dim;
             const size_t kv_one = 3u * trunk_kvd * sizeof(uint16_t);
             const size_t h_one  = 3u * c_.hidden * sizeof(uint16_t);
-            const size_t kv_rec = 8u * trunk_kvd * sizeof(uint16_t);
-            const size_t h_rec  = 8u * c_.hidden * sizeof(uint16_t);
+            const size_t kv_rec = 16u * trunk_kvd * sizeof(uint16_t);
+            const size_t h_rec  = 16u * c_.hidden * sizeof(uint16_t);
             if (!hip_ok(alloc_gpu_buffer(sl.sconv_snap_k, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma), "halo snap k", err) ||
                 !hip_ok(alloc_gpu_buffer(sl.sconv_snap_v, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma), "halo snap v", err) ||
                 !hip_ok(alloc_gpu_buffer(sl.sconv_snap_attn, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma), "halo snap a", err) ||
@@ -13362,27 +14403,36 @@ private:
             }
         }
 
-        const int old_ds_cap = sl.dspark_cap;
-        if (!ensure_dspark_slot_cap(sl, anchor_pos + 8, err)) return 0;
-        if (!d_ds_k_ptrs_[0].dev_ptr || sl.dspark_cap != old_ds_cap) {
-            std::vector<uint16_t*> pt(max_slots_, nullptr);
-            for (int il = 0; il < dspark_cfg_.n_layers; ++il) {
-                for (int s = 0; s < max_slots_; ++s) pt[s] = reinterpret_cast<uint16_t*>(slots_[s].dspark_k[il].dev_ptr);
-                if (!d_ds_k_ptrs_[il].dev_ptr && !hip_ok(alloc_gpu_buffer(d_ds_k_ptrs_[il], max_slots_ * sizeof(uint16_t*), mem_info_.is_uma), "ds k ptrs", err)) return 0;
-                (void)hipMemcpyAsync(d_ds_k_ptrs_[il].dev_ptr, pt.data(), max_slots_ * sizeof(uint16_t*), hipMemcpyHostToDevice, stream_);
-                for (int s = 0; s < max_slots_; ++s) pt[s] = reinterpret_cast<uint16_t*>(slots_[s].dspark_v[il].dev_ptr);
-                if (!d_ds_v_ptrs_[il].dev_ptr && !hip_ok(alloc_gpu_buffer(d_ds_v_ptrs_[il], max_slots_ * sizeof(uint16_t*), mem_info_.is_uma), "ds v ptrs", err)) return 0;
-                (void)hipMemcpyAsync(d_ds_v_ptrs_[il].dev_ptr, pt.data(), max_slots_ * sizeof(uint16_t*), hipMemcpyHostToDevice, stream_);
+        if (!has_df2_) {
+            const int old_ds_cap = sl.dspark_cap;
+            if (!ensure_dspark_slot_cap(sl, anchor_pos + 8, err)) return 0;
+            if (!d_ds_k_ptrs_[0].dev_ptr || sl.dspark_cap != old_ds_cap) {
+                std::vector<uint16_t*> pt(max_slots_, nullptr);
+                for (int il = 0; il < dspark_cfg_.n_layers; ++il) {
+                    for (int s = 0; s < max_slots_; ++s) pt[s] = reinterpret_cast<uint16_t*>(slots_[s].dspark_k[il].dev_ptr);
+                    if (!d_ds_k_ptrs_[il].dev_ptr && !hip_ok(alloc_gpu_buffer(d_ds_k_ptrs_[il], max_slots_ * sizeof(uint16_t*), mem_info_.is_uma), "ds k ptrs", err)) return 0;
+                    (void)hipMemcpyAsync(d_ds_k_ptrs_[il].dev_ptr, pt.data(), max_slots_ * sizeof(uint16_t*), hipMemcpyHostToDevice, stream_);
+                    for (int s = 0; s < max_slots_; ++s) pt[s] = reinterpret_cast<uint16_t*>(slots_[s].dspark_v[il].dev_ptr);
+                    if (!d_ds_v_ptrs_[il].dev_ptr && !hip_ok(alloc_gpu_buffer(d_ds_v_ptrs_[il], max_slots_ * sizeof(uint16_t*), mem_info_.is_uma), "ds v ptrs", err)) return 0;
+                    (void)hipMemcpyAsync(d_ds_v_ptrs_[il].dev_ptr, pt.data(), max_slots_ * sizeof(uint16_t*), hipMemcpyHostToDevice, stream_);
+                }
+                for (int s = 0; s < max_slots_; ++s) pt[s] = reinterpret_cast<uint16_t*>(slots_[s].dspark_frnn.dev_ptr);
+                if (!d_ds_frnn_ptrs_.dev_ptr && !hip_ok(alloc_gpu_buffer(d_ds_frnn_ptrs_, max_slots_ * sizeof(uint16_t*), mem_info_.is_uma), "ds frnn ptrs", err)) return 0;
+                (void)hipMemcpyAsync(d_ds_frnn_ptrs_.dev_ptr, pt.data(), max_slots_ * sizeof(uint16_t*), hipMemcpyHostToDevice, stream_);
+                ++dspark_ptr_gen_;
             }
-            for (int s = 0; s < max_slots_; ++s) pt[s] = reinterpret_cast<uint16_t*>(slots_[s].dspark_frnn.dev_ptr);
-            if (!d_ds_frnn_ptrs_.dev_ptr && !hip_ok(alloc_gpu_buffer(d_ds_frnn_ptrs_, max_slots_ * sizeof(uint16_t*), mem_info_.is_uma), "ds frnn ptrs", err)) return 0;
-            (void)hipMemcpyAsync(d_ds_frnn_ptrs_.dev_ptr, pt.data(), max_slots_ * sizeof(uint16_t*), hipMemcpyHostToDevice, stream_);
-            ++dspark_ptr_gen_;
         }
 
         if (sl.tree_cool_rem > 0) {
             --sl.tree_cool_rem;
             sl.dspark_skip_rem = std::max(sl.dspark_skip_rem, 1);
+            if (has_df2_ && static_cast<size_t>(slot) < df2_skip_.size()) {
+                df2_skip_[slot] = std::max(df2_skip_[slot], 1);
+            }
+            return 0;
+        }
+        if (has_df2_ && static_cast<size_t>(slot) < df2_skip_.size() && df2_skip_[slot] > 0 && !df2_noskip_) {
+            --df2_skip_[slot];
             return 0;
         }
 
@@ -13393,197 +14443,269 @@ private:
             (void)hipEventRecord(tev[0], stream_);
         }
 
-        // ---- STAGE 1: On-GPU W=4 Beam Draft (with 115MB INT4 UnembedScreenU4 when enabled -> 0.0000 KLD!) ----
-        int32_t* d_hdr = reinterpret_cast<int32_t*>(d_dspark_toks_.dev_ptr);
-        const int32_t h_in[2] = {anchor_pos, anchor_tok};
-        if (!hip_ok(hipMemcpyAsync(d_hdr, h_in, 2 * sizeof(int32_t), hipMemcpyHostToDevice, stream_), "halo beam hdr", err)) return 0;
-
-        const bool use_u4_screen = (halo_->cfg.screen_u4 && halo_->screen_u4.ready && D == 2304);
-        hipGraphExec_t& beam_g = use_u4_screen ? halo_->graph_beam_u4_exec : graph_beam_draft_exec_;
-        int& beam_s = use_u4_screen ? halo_->beam_u4_slot : beam_graph_slot_;
-        uint64_t& beam_gen = use_u4_screen ? halo_->beam_u4_gen : beam_graph_gen_;
-
-        if (beam_g != nullptr && beam_s == slot && beam_gen == dspark_ptr_gen_) {
-            if (!hip_ok(hipGraphLaunch(beam_g, stream_), "halo beam graph launch", err)) return 0;
-        } else {
-            if (beam_g != nullptr) { (void)hipGraphExecDestroy(beam_g); beam_g = nullptr; }
-            if (!hip_ok(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal), "halo beam cap begin", err)) return 0;
-
-            const auto& emb_pk = packed_trunk_.at("model.llm.embed.weight");
-            k_embed_lookup<<<1, 256, 0, stream_>>>(
-                emb_pk.buf.dev_ptr, emb_pk.info.fmt, static_cast<int>(emb_pk.info.rows()),
-                f32_ptr("model.llm.embed_norm.weight"),
-                d_hdr + 1, nullptr, nullptr,
-                reinterpret_cast<float*>(ds_cur_.dev_ptr), 1, D, c_.rms_eps);
-            k_fill_dspark_masks<<<((B_ds - 1) * D + 255) / 256, 256, 0, stream_>>>(
-                reinterpret_cast<const float*>(dspark_f32_.at("mask_embed").dev_ptr),
-                reinterpret_cast<float*>(ds_cur_.dev_ptr) + D, B_ds - 1, D);
-
-            float* cur = reinterpret_cast<float*>(ds_cur_.dev_ptr);
-            float* res = reinterpret_cast<float*>(ds_res_.dev_ptr);
-            float* h   = reinterpret_cast<float*>(ds_h_.dev_ptr);
-            float* q   = reinterpret_cast<float*>(ds_q_.dev_ptr);
-            float* kd  = reinterpret_cast<float*>(ds_k_.dev_ptr);
-            float* vd  = reinterpret_cast<float*>(ds_v_.dev_ptr);
-            float* ao  = reinterpret_cast<float*>(ds_ao_.dev_ptr);
-            float* mg  = reinterpret_cast<float*>(ds_mg_.dev_ptr);
-            float* qkv_cat = reinterpret_cast<float*>(ds_qkv_.dev_ptr);
-            float* gu_cat  = reinterpret_cast<float*>(ds_gu_.dev_ptr);
-
-            for (int il = 0; il < dspark_cfg_.n_layers; ++il) {
-                const std::string p = "layers." + std::to_string(il);
-                k_rms_norm_rows<<<B_ds, 256, 0, stream_>>>(cur, ds_f32(p + ".input_layernorm.weight"), h, B_ds, D, dspark_cfg_.rms_eps);
-                launch_bf16_opt(reinterpret_cast<const uint16_t*>(dspark_qkv_[il].dev_ptr), h, nullptr, qkv_cat, B_ds, q_dim + 2 * kv_dim, D);
-                k_dspark_split_qkv_norm_rope<<<dim3(H + 2 * KV, B_ds), 128, 0, stream_>>>(
-                    qkv_cat, ds_f32(p + ".self_attn.q_norm.weight"), ds_f32(p + ".self_attn.k_norm.weight"),
-                    d_hdr, q, kd, vd, B_ds, H, KV, hd, dspark_cfg_.rms_eps, dspark_cfg_.rope_theta);
-                const int swa_w = dspark_cfg_.is_swa[il] ? dspark_cfg_.swa_win : 0;
-                k_dspark_block_attn_dyn<<<dim3((H + 3) / 4, B_ds), 128, 0, stream_>>>(
-                    q, reinterpret_cast<const uint16_t*>(sl.dspark_k[il].dev_ptr),
-                    reinterpret_cast<const uint16_t*>(sl.dspark_v[il].dev_ptr),
-                    kd, vd, d_hdr, ao, B_ds, H, KV, swa_w);
-                launch_bf16_opt(ds_bf16(p + ".self_attn.o_proj.weight"), ao, nullptr, h, B_ds, D, q_dim);
-                k_vec_add<<<(B_ds * D + 255) / 256, 256, 0, stream_>>>(cur, h, cur, B_ds * D);
-
-                k_rms_norm_rows<<<B_ds, 256, 0, stream_>>>(cur, ds_f32(p + ".post_attention_layernorm.weight"), h, B_ds, D, dspark_cfg_.rms_eps);
-                launch_bf16_opt(reinterpret_cast<const uint16_t*>(dspark_gu_[il].dev_ptr), h, nullptr, gu_cat, B_ds, 2 * inter, D);
-                k_swiglu_split_f32<<<(B_ds * inter + 255) / 256, 256, 0, stream_>>>(gu_cat, mg, B_ds, inter);
-                launch_bf16_opt(ds_bf16(p + ".mlp.down_proj.weight"), mg, nullptr, h, B_ds, D, inter);
-                k_vec_add<<<(B_ds * D + 255) / 256, 256, 0, stream_>>>(cur, h, cur, B_ds * D);
-            }
-
-            k_rms_norm_rows<<<B_ds, 256, 0, stream_>>>(cur, ds_f32("norm.weight"), cur, B_ds, D, dspark_cfg_.rms_eps);
-            k_dspark_load_frnn_zero<<<(std::max(D, rank) + 255) / 256, 256, 0, stream_>>>(
-                reinterpret_cast<const uint16_t*>(sl.dspark_frnn.dev_ptr), d_hdr,
-                res, reinterpret_cast<float*>(d_beam_st_a_.dev_ptr), D, rank);
-
-            const auto& unemb_pk = packed_trunk_.at("model.llm.unembed.weight");
-            const int V = c_.vocab_unpadded;
-            constexpr int kScreenBlks = 256;
-            constexpr int kNumCand = kScreenBlks * 2;
-
-            if (use_u4_screen) {
-                k5_dspark_base_top2_screen_u4<<<kScreenBlks, 256, 0, stream_>>>(
-                    reinterpret_cast<const uint32_t*>(halo_->screen_u4.d_q4.dev_ptr),
-                    reinterpret_cast<const half_t*>(halo_->screen_u4.d_sc.dev_ptr),
-                    cur + D,
-                    reinterpret_cast<float*>(d_dspark_cand_v_.dev_ptr),
-                    reinterpret_cast<int32_t*>(d_dspark_cand_i_.dev_ptr),
-                    kBeamMaxSteps, D, V);
-            } else {
-                k5_dspark_base_top2_screen<<<kScreenBlks, 256, 0, stream_>>>(
-                    unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
-                    cur + D,
-                    reinterpret_cast<float*>(d_dspark_cand_v_.dev_ptr),
-                    reinterpret_cast<int32_t*>(d_dspark_cand_i_.dev_ptr),
-                    kBeamMaxSteps, D, V);
-            }
-
-            BeamTreeNode* d_pool = reinterpret_cast<BeamTreeNode*>(d_beam_pool_.dev_ptr);
-            int32_t* d_cnt  = reinterpret_cast<int32_t*>(d_beam_cnt_.dev_ptr);
-            int32_t* d_btok = reinterpret_cast<int32_t*>(d_beam_tok_.dev_ptr);
-            int32_t* d_bnod = reinterpret_cast<int32_t*>(d_beam_node_.dev_ptr);
-            float*   d_blp  = reinterpret_cast<float*>(d_beam_lp_.dev_ptr);
-            float*   d_sta  = reinterpret_cast<float*>(d_beam_st_a_.dev_ptr);
-            float*   d_stb  = reinterpret_cast<float*>(d_beam_st_b_.dev_ptr);
-            float*   d_lat  = reinterpret_cast<float*>(d_beam_lat_.dev_ptr);
-            float*   d_cor  = reinterpret_cast<float*>(d_beam_corr_.dev_ptr);
-            float*   d_sco  = reinterpret_cast<float*>(d_beam_scores_.dev_ptr);
-
-            k5_beam_init<<<1, 32, 0, stream_>>>(d_hdr, d_pool, d_cnt, d_btok, d_bnod, d_blp);
-            for (int step = 1; step <= kBeamMaxSteps; ++step) {
-                const int w_in = (step == 1) ? 1 : kBeamW;
-                k5_beam_markov_proj_bf16<<<dim3((rank + 7) / 8, w_in), 256, 0, stream_>>>(
-                    d_btok, d_sta, d_stb, d_lat,
-                    cur + static_cast<size_t>(step) * D, res,
-                    ds_f32("markov_head.markov_w1.weight"),
-                    ds_bf16("markov_head.rnn_proj.weight"),
-                    ds_f32("markov_head.rnn_proj.bias"),
-                    D, rank);
-                k5_beam_markov_corr_bf16<<<dim3((D + 7) / 8, w_in), 256, 0, stream_>>>(
-                    d_lat,
-                    ds_bf16("markov_head.hidden_out.weight"),
-                    ds_f32("markov_head.hidden_out.bias"),
-                    d_cor, D, rank);
-                if (use_u4_screen) {
-                    k5_beam_cand_scores_exact_base_halo<<<(kNumCand + 7) / 8, 256, 0, stream_>>>(
-                        unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
-                        reinterpret_cast<const int32_t*>(d_dspark_cand_i_.dev_ptr) + static_cast<size_t>(step - 1) * kNumCand,
-                        cur + static_cast<size_t>(step) * D,
-                        d_cor, d_sco, w_in, kNumCand, D, V);
-                } else {
-                    k5_beam_cand_scores<<<(kNumCand + 7) / 8, 256, 0, stream_>>>(
-                        unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
-                        reinterpret_cast<const float*>(d_dspark_cand_v_.dev_ptr) + static_cast<size_t>(step - 1) * kNumCand,
-                        reinterpret_cast<const int32_t*>(d_dspark_cand_i_.dev_ptr) + static_cast<size_t>(step - 1) * kNumCand,
-                        d_cor, d_sco, w_in, kNumCand, D, V);
-                }
-                k5_beam_select_step<<<1, 256, 0, stream_>>>(
-                    d_sco,
-                    reinterpret_cast<const int32_t*>(d_dspark_cand_i_.dev_ptr) + static_cast<size_t>(step - 1) * kNumCand,
-                    d_stb, d_sta, d_btok, d_bnod, d_blp, d_pool, d_cnt,
-                    w_in, kNumCand, step, rank, c_.logit_softcap);
-            }
-
-            hipGraph_t g = nullptr;
-            if (!hip_ok(hipStreamEndCapture(stream_, &g), "halo beam cap end", err)) return 0;
-            hipError_t ie = hipGraphInstantiate(&beam_g, g, nullptr, nullptr, 0);
-            (void)hipGraphDestroy(g);
-            if (!hip_ok(ie, "halo beam instantiate", err)) return 0;
-            beam_s = slot;
-            beam_gen = dspark_ptr_gen_;
-            if (!hip_ok(hipGraphLaunch(beam_g, stream_), "halo beam launch(first)", err)) return 0;
-        }
-
-        if (tprof) (void)hipEventRecord(tev[1], stream_);
-        BeamTreeNode h_pool[kTreePoolMax];
-        int32_t h_cnt = 0;
-        if (!hip_ok(hipMemcpyAsync(h_pool, d_beam_pool_.dev_ptr, sizeof(h_pool), hipMemcpyDeviceToHost, stream_), "halo pool D2H", err) ||
-            !hip_ok(hipMemcpyAsync(&h_cnt, d_beam_cnt_.dev_ptr, sizeof(int32_t), hipMemcpyDeviceToHost, stream_), "halo cnt D2H", err) ||
-            !hip_ok(hipStreamSynchronize(stream_), "halo draft sync", err)) {
-            return 0;
-        }
-        h_cnt = std::max(1, std::min(h_cnt, kTreePoolMax));
-
-        // ---- STAGE 2: Build M <= 16 Tree + WS7 PLD Suffix Graft + Strix Halo Bayes Cost Sizing ----
         int32_t t_tok[kTreeMaxM]{}, t_par[kTreeMaxM]{}, t_dep[kTreeMaxM]{};
         float   t_prob[kTreeMaxM]{}, t_cond_q[kTreeMaxM]{};
         t_tok[0] = anchor_tok; t_par[0] = -1; t_dep[0] = 0; t_prob[0] = 1.0f; t_cond_q[0] = 1.0f;
-
-        const int max_depth_allowed = std::min(kBeamMaxSteps, max_emit - 1);
-        int pool_to_tree[kTreePoolMax];
-        for (int i = 0; i < kTreePoolMax; ++i) pool_to_tree[i] = -1;
-        pool_to_tree[0] = 0;
+        const int max_depth_allowed = std::min(has_df2_ ? 7 : kBeamMaxSteps, std::min(7, max_emit - 1));
         int n_sel = 1;
 
-        while (n_sel < kTreeMaxM) {
-            int best_p = -1;
-            float best_lp = -1e29f;
-            for (int i = 1; i < h_cnt; ++i) {
-                if (pool_to_tree[i] >= 0) continue;
-                if (h_pool[i].depth > max_depth_allowed) continue;
-                const int par_i = h_pool[i].parent;
-                if (par_i < 0 || par_i >= h_cnt || pool_to_tree[par_i] < 0) continue;
-                if (h_pool[i].cum_lp > best_lp) {
-                    best_lp = h_pool[i].cum_lp;
-                    best_p = i;
+        const bool halo_df2_pol = (has_df2_ && !sampled && !halo_->cfg.exact_mode &&
+                                   strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_DF2_POLICY", true));
+        static const bool halo_root_pld = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_ROOT_PLD", false);
+        if (halo_df2_pol && slot < static_cast<int>(halo_->pld.size())) {
+            halo_->pld[slot].begin_step(anchor_pos);
+        }
+        bool used_root_pld = false;
+        int32_t root_pld_c0 = -1;
+        int32_t df_ids_saved[7]{};
+        float   df_conf_saved[7]{};
+        if (has_df2_ && halo_df2_pol && halo_root_pld && halo_->cfg.pld &&
+            slot < static_cast<int>(halo_->pld.size()) && max_depth_allowed >= 4) {
+            auto& pld_s = halo_->pld[slot];
+            if (pld_s.root_pld_cool > 0) {
+                --pld_s.root_pld_cool;
+            } else {
+                int32_t rpld_cont[12]{};
+                int rpld_ng = 0;
+                const int rpld_max = std::min(11, max_emit - 1);
+                const int n_rpld = pld_s.match_root_pld(anchor_pos, anchor_tok, /*min_ng=*/5, rpld_max, rpld_cont, &rpld_ng);
+                if (n_rpld >= 4) {
+                    used_root_pld = true;
+                    root_pld_c0 = rpld_cont[0];
+                    if (tprof) (void)hipEventRecord(tev[1], stream_);
+                    float p_cum = 1.0f;
+                    for (int i = 0; i < n_rpld && n_sel < kTreeMaxM; ++i) {
+                        p_cum *= 0.92f;
+                        t_tok[n_sel] = rpld_cont[i];
+                        t_par[n_sel] = n_sel - 1;
+                        t_dep[n_sel] = i + 1;
+                        t_cond_q[n_sel] = 1.0f;
+                        t_prob[n_sel] = p_cum;
+                        ++n_sel;
+                    }
                 }
             }
-            if (best_p < 0) break;
-            const int par_i = h_pool[best_p].parent;
-            const float par_lp = (par_i == 0) ? 0.0f : h_pool[par_i].cum_lp;
-            pool_to_tree[best_p] = n_sel;
-            t_tok[n_sel] = h_pool[best_p].tok;
-            t_par[n_sel] = pool_to_tree[par_i];
-            t_dep[n_sel] = h_pool[best_p].depth;
-            t_prob[n_sel] = std::exp(std::max(-40.0f, std::min(0.0f, h_pool[best_p].cum_lp)));
-            t_cond_q[n_sel] = std::exp(std::max(-20.0f, std::min(0.0f, h_pool[best_p].cum_lp - par_lp)));
-            ++n_sel;
+        }
+        if (has_df2_ && !used_root_pld) {
+            if (!df2_->draft(slot, anchor_tok, anchor_pos, df_ids_saved, df_conf_saved, err)) {
+                if (tprof) for (int i = 0; i < 4; ++i) (void)hipEventDestroy(tev[i]);
+                return 0;
+            }
+            if (tprof) (void)hipEventRecord(tev[1], stream_);
+            const double cal_g = (halo_df2_pol && slot < static_cast<int>(halo_->pld.size()))
+                ? halo_->pld[slot].cal_gamma : 1.0;
+            const double eff_pow = (halo_df2_pol ? (0.46 * cal_g) : 1.0) * df2_->conf_pow;
+            const double low_pow = (halo_df2_pol ? (0.85 * cal_g) : 1.0) * df2_->conf_pow;
+            double cum = 1.0;
+            for (int i = 0; i < max_depth_allowed; ++i) {
+                const double rc = std::max(0.0, std::min(1.0, static_cast<double>(df_conf_saved[i])));
+                const double c = (halo_df2_pol && rc < 0.45)
+                    ? (std::pow(0.45, eff_pow) * std::pow(rc / 0.45, low_pow))
+                    : std::pow(rc, eff_pow);
+                cum *= c;
+                t_tok[n_sel] = df_ids_saved[i];
+                t_par[n_sel] = n_sel - 1;
+                t_dep[n_sel] = i + 1;
+                t_cond_q[n_sel] = 1.0f;
+                t_prob[n_sel] = static_cast<float>(cum);
+                ++n_sel;
+            }
+        } else if (!has_df2_) {
+            const int H = dspark_cfg_.n_head;
+            const int KV = dspark_cfg_.n_kv;
+            const int hd = dspark_cfg_.head_dim;
+            const int kv_dim = KV * hd;
+            const int q_dim = H * hd;
+            const int inter = dspark_cfg_.inter;
+            const int rank = dspark_cfg_.markov_rank;
+            const int B_ds = dspark_cfg_.block_size;
+
+            // ---- STAGE 1: On-GPU W=4 Beam Draft (with 115MB INT4 UnembedScreenU4 when enabled -> 0.0000 KLD!) ----
+            int32_t* d_hdr = reinterpret_cast<int32_t*>(d_dspark_toks_.dev_ptr);
+            const int32_t h_in[2] = {anchor_pos, anchor_tok};
+            if (!hip_ok(hipMemcpyAsync(d_hdr, h_in, 2 * sizeof(int32_t), hipMemcpyHostToDevice, stream_), "halo beam hdr", err)) return 0;
+
+            const bool use_u4_screen = (halo_->cfg.screen_u4 && halo_->screen_u4.ready && D == 2304);
+            hipGraphExec_t& beam_g = use_u4_screen ? halo_->graph_beam_u4_exec : graph_beam_draft_exec_;
+            int& beam_s = use_u4_screen ? halo_->beam_u4_slot : beam_graph_slot_;
+            uint64_t& beam_gen = use_u4_screen ? halo_->beam_u4_gen : beam_graph_gen_;
+
+            if (beam_g != nullptr && beam_s == slot && beam_gen == dspark_ptr_gen_) {
+                if (!hip_ok(hipGraphLaunch(beam_g, stream_), "halo beam graph launch", err)) return 0;
+            } else {
+                if (beam_g != nullptr) { (void)hipGraphExecDestroy(beam_g); beam_g = nullptr; }
+                if (!hip_ok(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal), "halo beam cap begin", err)) return 0;
+
+                const auto& emb_pk = packed_trunk_.at("model.llm.embed.weight");
+                k_embed_lookup<<<1, 256, 0, stream_>>>(
+                    emb_pk.buf.dev_ptr, emb_pk.info.fmt, static_cast<int>(emb_pk.info.rows()),
+                    f32_ptr("model.llm.embed_norm.weight"),
+                    d_hdr + 1, nullptr, nullptr,
+                    reinterpret_cast<float*>(ds_cur_.dev_ptr), 1, D, c_.rms_eps);
+                k_fill_dspark_masks<<<((B_ds - 1) * D + 255) / 256, 256, 0, stream_>>>(
+                    reinterpret_cast<const float*>(dspark_f32_.at("mask_embed").dev_ptr),
+                    reinterpret_cast<float*>(ds_cur_.dev_ptr) + D, B_ds - 1, D);
+
+                float* cur = reinterpret_cast<float*>(ds_cur_.dev_ptr);
+                float* res = reinterpret_cast<float*>(ds_res_.dev_ptr);
+                float* h   = reinterpret_cast<float*>(ds_h_.dev_ptr);
+                float* q   = reinterpret_cast<float*>(ds_q_.dev_ptr);
+                float* kd  = reinterpret_cast<float*>(ds_k_.dev_ptr);
+                float* vd  = reinterpret_cast<float*>(ds_v_.dev_ptr);
+                float* ao  = reinterpret_cast<float*>(ds_ao_.dev_ptr);
+                float* mg  = reinterpret_cast<float*>(ds_mg_.dev_ptr);
+                float* qkv_cat = reinterpret_cast<float*>(ds_qkv_.dev_ptr);
+                float* gu_cat  = reinterpret_cast<float*>(ds_gu_.dev_ptr);
+
+                for (int il = 0; il < dspark_cfg_.n_layers; ++il) {
+                    const std::string p = "layers." + std::to_string(il);
+                    k_rms_norm_rows<<<B_ds, 256, 0, stream_>>>(cur, ds_f32(p + ".input_layernorm.weight"), h, B_ds, D, dspark_cfg_.rms_eps);
+                    launch_bf16_opt(reinterpret_cast<const uint16_t*>(dspark_qkv_[il].dev_ptr), h, nullptr, qkv_cat, B_ds, q_dim + 2 * kv_dim, D);
+                    k_dspark_split_qkv_norm_rope<<<dim3(H + 2 * KV, B_ds), 128, 0, stream_>>>(
+                        qkv_cat, ds_f32(p + ".self_attn.q_norm.weight"), ds_f32(p + ".self_attn.k_norm.weight"),
+                        d_hdr, q, kd, vd, B_ds, H, KV, hd, dspark_cfg_.rms_eps, dspark_cfg_.rope_theta);
+                    const int swa_w = dspark_cfg_.is_swa[il] ? dspark_cfg_.swa_win : 0;
+                    k_dspark_block_attn_dyn<<<dim3((H + 3) / 4, B_ds), 128, 0, stream_>>>(
+                        q, reinterpret_cast<const uint16_t*>(sl.dspark_k[il].dev_ptr),
+                        reinterpret_cast<const uint16_t*>(sl.dspark_v[il].dev_ptr),
+                        kd, vd, d_hdr, ao, B_ds, H, KV, swa_w);
+                    launch_bf16_opt(ds_bf16(p + ".self_attn.o_proj.weight"), ao, nullptr, h, B_ds, D, q_dim);
+                    k_vec_add<<<(B_ds * D + 255) / 256, 256, 0, stream_>>>(cur, h, cur, B_ds * D);
+
+                    k_rms_norm_rows<<<B_ds, 256, 0, stream_>>>(cur, ds_f32(p + ".post_attention_layernorm.weight"), h, B_ds, D, dspark_cfg_.rms_eps);
+                    launch_bf16_opt(reinterpret_cast<const uint16_t*>(dspark_gu_[il].dev_ptr), h, nullptr, gu_cat, B_ds, 2 * inter, D);
+                    k_swiglu_split_f32<<<(B_ds * inter + 255) / 256, 256, 0, stream_>>>(gu_cat, mg, B_ds, inter);
+                    launch_bf16_opt(ds_bf16(p + ".mlp.down_proj.weight"), mg, nullptr, h, B_ds, D, inter);
+                    k_vec_add<<<(B_ds * D + 255) / 256, 256, 0, stream_>>>(cur, h, cur, B_ds * D);
+                }
+
+                k_rms_norm_rows<<<B_ds, 256, 0, stream_>>>(cur, ds_f32("norm.weight"), cur, B_ds, D, dspark_cfg_.rms_eps);
+                k_dspark_load_frnn_zero<<<(std::max(D, rank) + 255) / 256, 256, 0, stream_>>>(
+                    reinterpret_cast<const uint16_t*>(sl.dspark_frnn.dev_ptr), d_hdr,
+                    res, reinterpret_cast<float*>(d_beam_st_a_.dev_ptr), D, rank);
+
+                const auto& unemb_pk = packed_trunk_.at("model.llm.unembed.weight");
+                const int V = c_.vocab_unpadded;
+                constexpr int kScreenBlks = 256;
+                constexpr int kNumCand = kScreenBlks * 2;
+
+                if (use_u4_screen) {
+                    k5_dspark_base_top2_screen_u4<<<kScreenBlks, 256, 0, stream_>>>(
+                        reinterpret_cast<const uint32_t*>(halo_->screen_u4.d_q4.dev_ptr),
+                        reinterpret_cast<const half_t*>(halo_->screen_u4.d_sc.dev_ptr),
+                        cur + D,
+                        reinterpret_cast<float*>(d_dspark_cand_v_.dev_ptr),
+                        reinterpret_cast<int32_t*>(d_dspark_cand_i_.dev_ptr),
+                        kBeamMaxSteps, D, V);
+                } else {
+                    k5_dspark_base_top2_screen<<<kScreenBlks, 256, 0, stream_>>>(
+                        unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
+                        cur + D,
+                        reinterpret_cast<float*>(d_dspark_cand_v_.dev_ptr),
+                        reinterpret_cast<int32_t*>(d_dspark_cand_i_.dev_ptr),
+                        kBeamMaxSteps, D, V);
+                }
+
+                BeamTreeNode* d_pool = reinterpret_cast<BeamTreeNode*>(d_beam_pool_.dev_ptr);
+                int32_t* d_cnt  = reinterpret_cast<int32_t*>(d_beam_cnt_.dev_ptr);
+                int32_t* d_btok = reinterpret_cast<int32_t*>(d_beam_tok_.dev_ptr);
+                int32_t* d_bnod = reinterpret_cast<int32_t*>(d_beam_node_.dev_ptr);
+                float*   d_blp  = reinterpret_cast<float*>(d_beam_lp_.dev_ptr);
+                float*   d_sta  = reinterpret_cast<float*>(d_beam_st_a_.dev_ptr);
+                float*   d_stb  = reinterpret_cast<float*>(d_beam_st_b_.dev_ptr);
+                float*   d_lat  = reinterpret_cast<float*>(d_beam_lat_.dev_ptr);
+                float*   d_cor  = reinterpret_cast<float*>(d_beam_corr_.dev_ptr);
+                float*   d_sco  = reinterpret_cast<float*>(d_beam_scores_.dev_ptr);
+
+                k5_beam_init<<<1, 32, 0, stream_>>>(d_hdr, d_pool, d_cnt, d_btok, d_bnod, d_blp);
+                for (int step = 1; step <= kBeamMaxSteps; ++step) {
+                    const int w_in = (step == 1) ? 1 : kBeamW;
+                    k5_beam_markov_proj_bf16<<<dim3((rank + 7) / 8, w_in), 256, 0, stream_>>>(
+                        d_btok, d_sta, d_stb, d_lat,
+                        cur + static_cast<size_t>(step) * D, res,
+                        ds_f32("markov_head.markov_w1.weight"),
+                        ds_bf16("markov_head.rnn_proj.weight"),
+                        ds_f32("markov_head.rnn_proj.bias"),
+                        D, rank);
+                    k5_beam_markov_corr_bf16<<<dim3((D + 7) / 8, w_in), 256, 0, stream_>>>(
+                        d_lat,
+                        ds_bf16("markov_head.hidden_out.weight"),
+                        ds_f32("markov_head.hidden_out.bias"),
+                        d_cor, D, rank);
+                    if (use_u4_screen) {
+                        k5_beam_cand_scores_exact_base_halo<<<(kNumCand + 7) / 8, 256, 0, stream_>>>(
+                            unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
+                            reinterpret_cast<const int32_t*>(d_dspark_cand_i_.dev_ptr) + static_cast<size_t>(step - 1) * kNumCand,
+                            cur + static_cast<size_t>(step) * D,
+                            d_cor, d_sco, w_in, kNumCand, D, V);
+                    } else {
+                        k5_beam_cand_scores<<<(kNumCand + 7) / 8, 256, 0, stream_>>>(
+                            unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
+                            reinterpret_cast<const float*>(d_dspark_cand_v_.dev_ptr) + static_cast<size_t>(step - 1) * kNumCand,
+                            reinterpret_cast<const int32_t*>(d_dspark_cand_i_.dev_ptr) + static_cast<size_t>(step - 1) * kNumCand,
+                            d_cor, d_sco, w_in, kNumCand, D, V);
+                    }
+                    k5_beam_select_step<<<1, 256, 0, stream_>>>(
+                        d_sco,
+                        reinterpret_cast<const int32_t*>(d_dspark_cand_i_.dev_ptr) + static_cast<size_t>(step - 1) * kNumCand,
+                        d_stb, d_sta, d_btok, d_bnod, d_blp, d_pool, d_cnt,
+                        w_in, kNumCand, step, rank, c_.logit_softcap);
+                }
+
+                hipGraph_t g = nullptr;
+                if (!hip_ok(hipStreamEndCapture(stream_, &g), "halo beam cap end", err)) return 0;
+                hipError_t ie = hipGraphInstantiate(&beam_g, g, nullptr, nullptr, 0);
+                (void)hipGraphDestroy(g);
+                if (!hip_ok(ie, "halo beam instantiate", err)) return 0;
+                beam_s = slot;
+                beam_gen = dspark_ptr_gen_;
+                if (!hip_ok(hipGraphLaunch(beam_g, stream_), "halo beam launch(first)", err)) return 0;
+            }
+
+            if (tprof) (void)hipEventRecord(tev[1], stream_);
+            BeamTreeNode h_pool[kTreePoolMax];
+            int32_t h_cnt = 0;
+            if (!hip_ok(hipMemcpyAsync(h_pool, d_beam_pool_.dev_ptr, sizeof(h_pool), hipMemcpyDeviceToHost, stream_), "halo pool D2H", err) ||
+                !hip_ok(hipMemcpyAsync(&h_cnt, d_beam_cnt_.dev_ptr, sizeof(int32_t), hipMemcpyDeviceToHost, stream_), "halo cnt D2H", err) ||
+                !hip_ok(hipStreamSynchronize(stream_), "halo draft sync", err)) {
+                return 0;
+            }
+            h_cnt = std::max(1, std::min(h_cnt, kTreePoolMax));
+
+            int pool_to_tree[kTreePoolMax];
+            for (int i = 0; i < kTreePoolMax; ++i) pool_to_tree[i] = -1;
+            pool_to_tree[0] = 0;
+
+            while (n_sel < kTreeMaxM) {
+                int best_p = -1;
+                float best_lp = -1e29f;
+                for (int i = 1; i < h_cnt; ++i) {
+                    if (pool_to_tree[i] >= 0) continue;
+                    if (h_pool[i].depth > max_depth_allowed) continue;
+                    const int par_i = h_pool[i].parent;
+                    if (par_i < 0 || par_i >= h_cnt || pool_to_tree[par_i] < 0) continue;
+                    if (h_pool[i].cum_lp > best_lp) {
+                        best_lp = h_pool[i].cum_lp;
+                        best_p = i;
+                    }
+                }
+                if (best_p < 0) break;
+                const int par_i = h_pool[best_p].parent;
+                const float par_lp = (par_i == 0) ? 0.0f : h_pool[par_i].cum_lp;
+                pool_to_tree[best_p] = n_sel;
+                t_tok[n_sel] = h_pool[best_p].tok;
+                t_par[n_sel] = pool_to_tree[par_i];
+                t_dep[n_sel] = h_pool[best_p].depth;
+                t_prob[n_sel] = std::exp(std::max(-40.0f, std::min(0.0f, h_pool[best_p].cum_lp)));
+                t_cond_q[n_sel] = std::exp(std::max(-20.0f, std::min(0.0f, h_pool[best_p].cum_lp - par_lp)));
+                ++n_sel;
+            }
         }
 
         // WS7: Prompt Lookup Drafting (n-gram suffix continuation graft, 0.0000 KLD!)
-        bool pld_hit = false;
-        if (halo_->cfg.pld && slot < static_cast<int>(halo_->pld.size()) && max_depth_allowed >= 1) {
+        bool pld_hit = used_root_pld;
+        bool leaf_pld_hit = false;
+        if (!used_root_pld && halo_->cfg.pld && slot < static_cast<int>(halo_->pld.size()) && max_depth_allowed >= 1) {
             int32_t pld_cont[8]{};
             const int n_pld = halo_->pld[slot].match_suffix(anchor_pos, anchor_tok, std::min(6, max_depth_allowed), pld_cont);
             if (n_pld > 0) {
@@ -13595,14 +14717,14 @@ private:
                         if (t_par[j] == cur_n && t_tok[j] == pld_cont[k]) { found = j; break; }
                     }
                     if (found >= 0) {
-                        // Boost expected acceptance prior when DSpark AND PLD agree!
+                        // Boost expected acceptance prior when drafter AND PLD agree!
                         t_prob[found] = std::max(t_prob[found], t_prob[cur_n] * 0.80f);
                         cur_n = found;
                     } else if (n_sel < kTreeMaxM) {
                         t_tok[n_sel] = pld_cont[k];
                         t_par[n_sel] = cur_n;
                         t_dep[n_sel] = t_dep[cur_n] + 1;
-                        t_cond_q[n_sel] = 0.65f;
+                        t_cond_q[n_sel] = has_df2_ ? 1.0f : 0.65f;
                         t_prob[n_sel] = t_prob[cur_n] * 0.65f;
                         cur_n = n_sel++;
                     } else {
@@ -13610,43 +14732,175 @@ private:
                     }
                 }
             }
+            // Hybrid DFlash 2 + PLD leaf-grafting: if the tail of DFlash 2's chain matches a
+            // 4-gram in recent history, graft up to 4 free continuation tokens onto the leaf!
+            static const bool halo_leaf_pld = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_DF2_LEAF_PLD", true);
+            if (halo_leaf_pld && has_df2_ && halo_df2_pol && n_sel >= 4 && n_sel < 12 && t_prob[n_sel - 1] >= 0.35f) {
+                const int leaf_n = n_sel - 1;
+                const int tail_len = std::min(5, n_sel);
+                int32_t tail_buf[5]{};
+                int cur = leaf_n;
+                bool chain_ok = true;
+                for (int ti = tail_len - 1; ti >= 0; --ti) {
+                    if (cur < 0) { chain_ok = false; break; }
+                    tail_buf[ti] = t_tok[cur];
+                    cur = t_par[cur];
+                }
+                if (chain_ok) {
+                    int32_t lcont[4]{};
+                    const int max_lg = std::min(4, std::min(12 - n_sel, max_emit - n_sel));
+                    const int n_lg = (max_lg > 0)
+                        ? halo_->pld[slot].match_leaf_ngram(anchor_pos, tail_buf, tail_len, /*min_ng=*/4, max_lg, lcont)
+                        : 0;
+                    if (n_lg > 0) {
+                        leaf_pld_hit = true;
+                        pld_hit = true;
+                        int cur_n = leaf_n;
+                        for (int k = 0; k < n_lg && n_sel < 12; ++k) {
+                            t_tok[n_sel] = lcont[k];
+                            t_par[n_sel] = cur_n;
+                            t_dep[n_sel] = t_dep[cur_n] + 1;
+                            t_cond_q[n_sel] = 1.0f;
+                            t_prob[n_sel] = t_prob[cur_n] * 0.82f;
+                            cur_n = n_sel++;
+                        }
+                    }
+                }
+            }
         }
 
         // Strix Halo Wave-8 Adaptive Per-Slot EWMA Tree Budget (#681 MoE Expert-Union Law):
-        // Keep Prose tight at M<=4 (29 unique experts/visit vs 51.7 at M=8), widen to M<=8 on Code
-        // (ewma_acc >= 3.0), and M<=10..12 when PLD hits or ewma_acc >= 4.5 (ToolCall/JSON)!
         const float slot_ewma = (slot < static_cast<int>(halo_->slot_ewma_acc.size())) ? halo_->slot_ewma_acc[slot] : 2.0f;
         const int max_m_cap = halo_->cfg.exact_mode
             ? 12
-            : ((pld_hit || slot_ewma >= 3.8f) ? 10 : ((slot_ewma >= 2.3f) ? 8 : 4));
+            : (has_df2_
+                ? (leaf_pld_hit ? 12 : (pld_hit ? 10 : 10))
+                : ((pld_hit || slot_ewma >= 3.8f) ? 10 : ((slot_ewma >= 2.3f) ? 8 : 4)));
         static const int kCandMsExact[] = {3, 4, 5, 6, 8, 10, 12};
         static const int kCandMsFast[]  = {2, 3, 4, 5, 6, 8, 10};
         const int* cand_ms = halo_->cfg.exact_mode ? kCandMsExact : kCandMsFast;
         const int n_cand_ms = 7;
         int M = 1;
-        double best_score = sampled ? 0.88 : (halo_->cfg.exact_mode ? 0.88 : 0.96);
+        double best_score = sampled ? 1.08 : (halo_->cfg.exact_mode ? 0.88 : 1.02);
         double chosen_cost_ratio = 1.0;
-        const double draft_ratio = halo_->cfg.exact_mode ? 0.0 : 0.16;
-        const double slope = 3.8;
-        for (int ci = 0; ci < n_cand_ms; ++ci) {
-            const int cm = cand_ms[ci];
-            if (cm > n_sel || cm > max_m_cap) continue;
-            double exp_acc = 1.0;
-            for (int i = 1; i < cm; ++i) exp_acc += static_cast<double>(t_prob[i]);
-            const double cost = draft_ratio + 1.0 + slope * (1.0 - std::pow(15.0 / 16.0, static_cast<double>(cm)));
-            const double score = exp_acc / cost;
-            if (score > best_score) {
-                best_score = score;
-                M = cm;
-                chosen_cost_ratio = cost;
+        if (used_root_pld) {
+            M = std::min(n_sel, std::min(12, max_emit));
+            chosen_cost_ratio = 2.6;
+        } else if (has_df2_ && halo_df2_pol) {
+            // Calibrated gfx1150 hardware millisecond cost model (measured B=1..12 verify+commit + DFlash 2 draft):
+            static constexpr double kHaloVerifyMs[13] = {
+                0.0, 70.0, 121.0, 133.0, 144.0, 155.0, 166.0, 180.0, 194.0, 206.0, 218.0, 230.0, 242.0
+            };
+            static const double kHaloDraftMs = [] {
+                const char* e = std::getenv("STRATA_INK_HALO_DF2_DMS");
+                return (e && *e) ? std::atof(e) : 11.5;
+            }();
+            const double kv_span = static_cast<double>(std::max(0, anchor_pos - 1024));
+            const double plain_ms = kHaloVerifyMs[1] + 0.00055 * kv_span;
+            double best_rate = 1.0 / (0.35 * kHaloDraftMs + plain_ms);
+            M = 1;
+            const int df2_surv = std::max(halo_->cfg.pass0_survive, 12);
+            const int m_hi = std::min(n_sel, std::min(max_m_cap, std::min(12, max_emit)));
+            for (int cm = 2; cm <= m_hi; ++cm) {
+                double exp_acc = 1.0;
+                for (int i = 1; i < cm; ++i) exp_acc += static_cast<double>(t_prob[i]);
+                const int cm_p1 = (halo_->cfg.pass0_prune && cm > df2_surv) ? df2_surv : cm;
+                // Single-KV-pass WMMA GQA reads KV once for all M <= 16
+                const double kv_ms = 0.00062 * kv_span;
+                const double vms = (cm_p1 == cm)
+                    ? kHaloVerifyMs[cm]
+                    : (0.375 * kHaloVerifyMs[cm] + 0.625 * kHaloVerifyMs[cm_p1]);
+                const double tot_ms = kHaloDraftMs + vms + kv_ms;
+                const double rate = exp_acc / tot_ms;
+                if (rate > best_rate) {
+                    best_rate = rate;
+                    M = cm;
+                    chosen_cost_ratio = tot_ms / plain_ms;
+                }
+            }
+            // Graft runner-up sibling(s) from DFlash 2 when marginal EV beats marginal verify ms!
+            static const bool halo_df2_tree = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_DF2_TREE", true);
+            const int tree_cap = std::min(10, max_emit);
+            if (halo_df2_tree && M >= 2 && M < tree_cap && df2_->h_ids2 != nullptr && df2_->h_conf2 != nullptr) {
+                const int nd_chain = std::min(M - 1, max_depth_allowed);
+                int added = 0;
+                double p_reach = 1.0;
+                for (int i = 0; i < nd_chain && M < tree_cap && added < 2; ++i) {
+                    const int32_t id2 = df2_->h_ids2[i];
+                    const double rc2 = std::max(0.0, std::min(1.0, static_cast<double>(df2_->h_conf2[i])));
+                    const double ev_sib = p_reach * std::pow(rc2, 0.72);
+                    const double delta_ms = kHaloVerifyMs[M + 1] - kHaloVerifyMs[M];
+                    const double min_ev = std::max(0.22, 0.85 * best_rate * delta_ms);
+                    bool dup = (id2 < 0 || id2 == df_ids_saved[i]);
+                    if (!dup) {
+                        for (int j = 1; j < M; ++j) {
+                            if (t_par[j] == i && t_tok[j] == id2) { dup = true; break; }
+                        }
+                    }
+                    if (!dup && ev_sib >= min_ev) {
+                        t_tok[M] = id2;
+                        t_par[M] = i;
+                        t_dep[M] = i + 1;
+                        t_cond_q[M] = 1.0f;
+                        t_prob[M] = static_cast<float>(ev_sib);
+                        ++M;
+                        ++added;
+                    }
+                    const double rc1 = std::max(0.0, std::min(1.0, static_cast<double>(df_conf_saved[i])));
+                    p_reach *= std::pow(rc1, 0.72);
+                }
+            }
+        } else if (has_df2_) {
+            const double draft_ratio = halo_->cfg.exact_mode ? 0.0 : 0.23;
+            const double slope = 3.4;
+            for (int ci = 0; ci < n_cand_ms; ++ci) {
+                const int cm = cand_ms[ci];
+                if (cm > n_sel || cm > max_m_cap) continue;
+                double exp_acc = 1.0;
+                for (int i = 1; i < cm; ++i) exp_acc += static_cast<double>(t_prob[i]);
+                const int cm_p1 = (halo_->cfg.pass0_prune && cm > halo_->cfg.pass0_survive) ? halo_->cfg.pass0_survive : cm;
+                const double ex0 = (15.0 / 16.0) - std::pow(15.0 / 16.0, static_cast<double>(cm));
+                const double ex1 = (15.0 / 16.0) - std::pow(15.0 / 16.0, static_cast<double>(cm_p1));
+                const double extra_exp = 0.375 * ex0 + 0.625 * ex1;
+                const double cost = draft_ratio + 1.0 + slope * extra_exp;
+                const double score = exp_acc / cost;
+                if (score > best_score) {
+                    best_score = score;
+                    M = cm;
+                    chosen_cost_ratio = cost;
+                }
+            }
+        } else {
+            best_score = sampled ? 0.88 : (halo_->cfg.exact_mode ? 0.88 : 0.96);
+            const double draft_ratio = halo_->cfg.exact_mode ? 0.0 : 0.16;
+            const double slope = 3.8;
+            for (int ci = 0; ci < n_cand_ms; ++ci) {
+                const int cm = cand_ms[ci];
+                if (cm > n_sel || cm > max_m_cap) continue;
+                double exp_acc = 1.0;
+                for (int i = 1; i < cm; ++i) exp_acc += static_cast<double>(t_prob[i]);
+                const double cost = draft_ratio + 1.0 + slope * (1.0 - std::pow(15.0 / 16.0, static_cast<double>(cm)));
+                const double score = exp_acc / cost;
+                if (score > best_score) {
+                    best_score = score;
+                    M = cm;
+                    chosen_cost_ratio = cost;
+                }
             }
         }
         if (M < 2) {
             sl.tree_ema_gain = 0.80f * sl.tree_ema_gain + 0.20f * 0.65f;
             if (sl.tree_ema_gain < 0.82f) sl.tree_cool_rem = 12;
             sl.dspark_skip_rem = std::max(sl.dspark_skip_rem, 1);
+            if (has_df2_ && static_cast<size_t>(slot) < df2_skip_.size()) {
+                df2_plain_run_[slot] = std::min(df2_plain_run_[slot] + 1, 3);
+                df2_skip_[slot] = df2_plain_run_[slot];
+            }
             if (tprof) for (int i = 0; i < 4; ++i) (void)hipEventDestroy(tev[i]);
             return 0;
+        }
+        if (has_df2_ && static_cast<size_t>(slot) < df2_plain_run_.size()) {
+            df2_plain_run_[slot] = 0;
         }
 
         TreeMetaDev h_tmeta{};
@@ -13713,8 +14967,9 @@ private:
         }
 
         // Upload compact step inputs (100% HIP-Graph-invariant!)
+        const int step_emit_cap = std::min(max_emit, (used_root_pld || leaf_pld_hit) ? 12 : (has_df2_ ? 10 : 8));
         HaloStepParams h_sp{};
-        h_sp.max_emit = std::min(max_emit, 12);
+        h_sp.max_emit = step_emit_cap;
         h_sp.top_k = top_k;
         h_sp.temperature = temperature;
         h_sp.top_p = top_p;
@@ -13740,47 +14995,76 @@ private:
             return 0;
         }
 
-        const int n_acc = std::max(1, std::min(h_wp.n_acc, std::min(max_emit, 12)));
+        const int n_acc = std::max(1, std::min(h_wp.n_acc, step_emit_cap));
         for (int i = 0; i < n_acc; ++i) out_emitted[i] = h_wp.emitted[i];
 
         if (halo_->cfg.pld && slot < static_cast<int>(halo_->pld.size())) {
             halo_->pld[slot].record(&anchor_tok, 1, anchor_pos);
             if (n_acc > 1) halo_->pld[slot].record(out_emitted, n_acc - 1, anchor_pos + 1);
+            if (used_root_pld) {
+                auto& pld_s = halo_->pld[slot];
+                if (n_acc <= 2) {
+                    if (root_pld_c0 >= 0) pld_s.mark_failed(anchor_tok, root_pld_c0);
+                    pld_s.root_pld_miss = std::min(pld_s.root_pld_miss + 1, 4);
+                    pld_s.root_pld_cool = 4 << pld_s.root_pld_miss;  // 8, 16, 32, 64 steps backoff
+                } else if (n_acc >= 4) {
+                    pld_s.root_pld_miss = 0;
+                    pld_s.root_pld_cool = 0;
+                }
+            } else if (halo_df2_pol) {
+                double pred_a = 1.0;
+                for (int i = 1; i < M; ++i) pred_a += static_cast<double>(t_prob[i]);
+                halo_->pld[slot].observe_df2(n_acc, pred_a);
+            }
         }
 
-        // Async DSpark context commit for the n_acc winning tokens (no sync needed — stays queued on stream_!)
+        // Async DFlash 2 / DSpark context commit for the n_acc winning tokens (stays queued on stream_!)
         k_fill_win_slot_pos<<<1, 32, 0, stream_>>>(
             reinterpret_cast<int32_t*>(sc_slot_ids_.dev_ptr),
             reinterpret_cast<int32_t*>(sc_pos_.dev_ptr),
             slot, anchor_pos, n_acc);
-        hipGraphExec_t& cg_exec = halo_->graph_ctx16_exec[n_acc];
-        if (cg_exec != nullptr && halo_->ctx16_gen[n_acc] == dspark_ptr_gen_ && halo_->ctx16_scratch_B[n_acc] == scratch_B_) {
-            (void)hipGraphLaunch(cg_exec, stream_);
+        if (has_df2_) {
+            df2_->ingest_dev(
+                reinterpret_cast<const float*>(d_tree_taps_win_[0].dev_ptr),
+                reinterpret_cast<const float*>(d_tree_taps_win_[1].dev_ptr),
+                reinterpret_cast<const float*>(d_tree_taps_win_[2].dev_ptr),
+                reinterpret_cast<const float*>(d_tree_taps_win_[3].dev_ptr),
+                reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
+                reinterpret_cast<const int32_t*>(sc_pos_.dev_ptr),
+                n_acc);
+            int32_t win_slots[16], win_pos[16];
+            for (int i = 0; i < n_acc; ++i) { win_slots[i] = slot; win_pos[i] = anchor_pos + i; }
+            df2_->note_ingest(win_slots, win_pos, n_acc);
         } else {
-            if (cg_exec) { (void)hipGraphExecDestroy(cg_exec); cg_exec = nullptr; }
-            if (hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal) == hipSuccess) {
-                launch_dspark_ctx_kernels_from(
-                    n_acc,
-                    reinterpret_cast<const float*>(d_tree_taps_win_[0].dev_ptr),
-                    reinterpret_cast<const float*>(d_tree_taps_win_[1].dev_ptr),
-                    reinterpret_cast<const float*>(d_tree_taps_win_[2].dev_ptr),
-                    reinterpret_cast<const float*>(d_tree_taps_win_[3].dev_ptr));
-                hipGraph_t cg = nullptr;
-                if (hipStreamEndCapture(stream_, &cg) == hipSuccess) {
-                    if (hipGraphInstantiate(&cg_exec, cg, nullptr, nullptr, 0) == hipSuccess) {
-                        halo_->ctx16_gen[n_acc] = dspark_ptr_gen_;
-                        halo_->ctx16_scratch_B[n_acc] = scratch_B_;
-                        (void)hipGraphLaunch(cg_exec, stream_);
-                    }
-                    (void)hipGraphDestroy(cg);
-                }
+            hipGraphExec_t& cg_exec = halo_->graph_ctx16_exec[n_acc];
+            if (cg_exec != nullptr && halo_->ctx16_gen[n_acc] == dspark_ptr_gen_ && halo_->ctx16_scratch_B[n_acc] == scratch_B_) {
+                (void)hipGraphLaunch(cg_exec, stream_);
             } else {
-                launch_dspark_ctx_kernels_from(
-                    n_acc,
-                    reinterpret_cast<const float*>(d_tree_taps_win_[0].dev_ptr),
-                    reinterpret_cast<const float*>(d_tree_taps_win_[1].dev_ptr),
-                    reinterpret_cast<const float*>(d_tree_taps_win_[2].dev_ptr),
-                    reinterpret_cast<const float*>(d_tree_taps_win_[3].dev_ptr));
+                if (cg_exec) { (void)hipGraphExecDestroy(cg_exec); cg_exec = nullptr; }
+                if (hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal) == hipSuccess) {
+                    launch_dspark_ctx_kernels_from(
+                        n_acc,
+                        reinterpret_cast<const float*>(d_tree_taps_win_[0].dev_ptr),
+                        reinterpret_cast<const float*>(d_tree_taps_win_[1].dev_ptr),
+                        reinterpret_cast<const float*>(d_tree_taps_win_[2].dev_ptr),
+                        reinterpret_cast<const float*>(d_tree_taps_win_[3].dev_ptr));
+                    hipGraph_t cg = nullptr;
+                    if (hipStreamEndCapture(stream_, &cg) == hipSuccess) {
+                        if (hipGraphInstantiate(&cg_exec, cg, nullptr, nullptr, 0) == hipSuccess) {
+                            halo_->ctx16_gen[n_acc] = dspark_ptr_gen_;
+                            halo_->ctx16_scratch_B[n_acc] = scratch_B_;
+                            (void)hipGraphLaunch(cg_exec, stream_);
+                        }
+                        (void)hipGraphDestroy(cg);
+                    }
+                } else {
+                    launch_dspark_ctx_kernels_from(
+                        n_acc,
+                        reinterpret_cast<const float*>(d_tree_taps_win_[0].dev_ptr),
+                        reinterpret_cast<const float*>(d_tree_taps_win_[1].dev_ptr),
+                        reinterpret_cast<const float*>(d_tree_taps_win_[2].dev_ptr),
+                        reinterpret_cast<const float*>(d_tree_taps_win_[3].dev_ptr));
+                }
             }
         }
         if (tprof) {
@@ -13822,8 +15106,12 @@ private:
 
         const int D = c_.hidden;
         const bool is_fp8 = (default_kv_dtype_ == KvDtype::FP8_E4M3);
-        const bool do_prune = (halo_->cfg.pass0_prune && M_in > halo_->cfg.pass0_survive && D <= 2304);
-        const int M_surv = do_prune ? halo_->cfg.pass0_survive : M_in;
+        const int eff_survive = (has_df2_ && !halo_->cfg.exact_mode &&
+                                 strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_DF2_POLICY", true))
+            ? std::max(halo_->cfg.pass0_survive, 12)
+            : halo_->cfg.pass0_survive;
+        const bool do_prune = (halo_->cfg.pass0_prune && M_in > eff_survive && D <= 2304);
+        const int M_surv = do_prune ? eff_survive : M_in;
 
         hipGraphExec_t& g_exec = sampled ? halo_->graph_sample_exec[M_in] : halo_->graph_greedy_exec[M_in];
         int& g_slot = sampled ? halo_->sample_slot[M_in] : halo_->greedy_slot[M_in];
@@ -14170,8 +15458,27 @@ private:
                 }
             }
 
+            bool halo_qkv_pre_quant = false;
+            static const bool halo_norm_q8_fuse = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_FUSED_NORM_Q8", true);
+            const bool can_halo_norm_q8_3 = (halo_norm_q8_fuse && !attn_norm_done &&
+                halo_ && !halo_->cfg.exact_mode && !exact_rows_ && halo_->cfg.trunk_q8 && B >= 64 &&
+                (D & 63) == 0 && (has_msgs || !is_swa) &&
+                ip < static_cast<int>(halo_->q8_qkvrg.size()) && halo_->q8_qkvrg[ip].ready && halo_->q8_qkvrg[ip].row_ready &&
+                sc_act_q8_.bytes >= static_cast<size_t>(3) * B * D &&
+                sc_act_d_.bytes >= static_cast<size_t>(3) * B * sizeof(float));
             if (!attn_norm_done) {
-                if (has_msgs && r9700_qkv_nq) {
+                if (can_halo_norm_q8_3) {
+                    MutFPtr3 io_p{{q_in, in1, in2}};
+                    FPtr3 nw_p = is_swa
+                        ? FPtr3{{f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight")}}
+                        : FPtr3{{f32_ptr(p + ".q_input_norm.weight"), f32_ptr(p + ".k_input_norm.weight"), f32_ptr(p + ".v_input_norm.weight")}};
+                    k_rms_norm_quant_q8_row3_halo<<<dim3(3, B), 256, 0, stream_>>>(
+                        io_p, nw_p,
+                        reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr),
+                        reinterpret_cast<float*>(sc_act_d_.dev_ptr),
+                        B, D, c_.rms_eps);
+                    halo_qkv_pre_quant = true;
+                } else if (has_msgs && r9700_qkv_nq) {
                     int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
                     float*  xs = reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr);
                     float*  xp = reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr);
@@ -14302,6 +15609,143 @@ private:
                     kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, tk_v, tv_v,
                     sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
                 k3_flash_splitkv_reduce<4><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
+            } else if (halo_ && !halo_->cfg.exact_mode && !exact_rows_ && (c_.n_head == c_.n_kv * 3) &&
+                       strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_GQA_TREE", true)) {
+                float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
+                const bool use_wmma_tree = (c_.head_dim == 128 &&
+                                            strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_GQA_TREE_WMMA", true));
+                if (use_wmma_tree) {
+                    static const bool gqa_single_pass = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_GQA_TREE_SINGLE_PASS", true);
+                    static const bool kv_int8_t = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_KV_INT8", false);
+                    const bool use_sp1 = gqa_single_pass && (B > 5) && (B <= 16);
+                    const int m_blks = (B + 4) / 5;
+                    if (is_swa) {
+                        if (use_sp1) {
+                            if (is_fp8 && kv_int8_t) {
+                                k3_flash_gqa_tree_wmma_part_halo_all<true, 3, 5, 8, true><<<dim3(c_.n_kv, 1, 8), 128, 0, stream_>>>(
+                                    q, rbias, sinks, d_tm, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            } else if (is_fp8) {
+                                k3_flash_gqa_tree_wmma_part_halo_all<true, 3, 5, 8, false><<<dim3(c_.n_kv, 1, 8), 128, 0, stream_>>>(
+                                    q, rbias, sinks, d_tm, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            } else {
+                                k3_flash_gqa_tree_wmma_part_halo_all<false, 3, 5, 8><<<dim3(c_.n_kv, 1, 8), 128, 0, stream_>>>(
+                                    q, rbias, sinks, d_tm, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                    tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            }
+                        } else if (is_fp8 && kv_int8_t) {
+                            k3_flash_gqa_tree_wmma_part_halo<true, 3, 5, 8, true><<<dim3(c_.n_kv, m_blks, 8), 128, 0, stream_>>>(
+                                q, rbias, sinks, d_tm, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        } else if (is_fp8) {
+                            k3_flash_gqa_tree_wmma_part_halo<true, 3, 5, 8, false><<<dim3(c_.n_kv, m_blks, 8), 128, 0, stream_>>>(
+                                q, rbias, sinks, d_tm, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        } else {
+                            k3_flash_gqa_tree_wmma_part_halo<false, 3, 5, 8><<<dim3(c_.n_kv, m_blks, 8), 128, 0, stream_>>>(
+                                q, rbias, sinks, d_tm, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        }
+                        k3_flash_splitkv_reduce<8><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
+                    } else {
+                        if (use_sp1) {
+                            if (is_fp8 && kv_int8_t) {
+                                k3_flash_gqa_tree_wmma_part_halo_all<true, 3, 5, 16, true><<<dim3(c_.n_kv, 1, 16), 128, 0, stream_>>>(
+                                    q, rbias, sinks, d_tm, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            } else if (is_fp8) {
+                                k3_flash_gqa_tree_wmma_part_halo_all<true, 3, 5, 16, false><<<dim3(c_.n_kv, 1, 16), 128, 0, stream_>>>(
+                                    q, rbias, sinks, d_tm, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            } else {
+                                k3_flash_gqa_tree_wmma_part_halo_all<false, 3, 5, 16><<<dim3(c_.n_kv, 1, 16), 128, 0, stream_>>>(
+                                    q, rbias, sinks, d_tm, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                    tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            }
+                        } else if (is_fp8 && kv_int8_t) {
+                            k3_flash_gqa_tree_wmma_part_halo<true, 3, 5, 16, true><<<dim3(c_.n_kv, m_blks, 16), 128, 0, stream_>>>(
+                                q, rbias, sinks, d_tm, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        } else if (is_fp8) {
+                            k3_flash_gqa_tree_wmma_part_halo<true, 3, 5, 16, false><<<dim3(c_.n_kv, m_blks, 16), 128, 0, stream_>>>(
+                                q, rbias, sinks, d_tm, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        } else {
+                            k3_flash_gqa_tree_wmma_part_halo<false, 3, 5, 16><<<dim3(c_.n_kv, m_blks, 16), 128, 0, stream_>>>(
+                                q, rbias, sinks, d_tm, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        }
+                        k3_flash_splitkv_reduce<16><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
+                    }
+                } else {
+                    const int m_blks = (B + 3) / 4;
+                    if (is_swa) {
+                        if (is_fp8) {
+                            k3_flash_gqa_tree_splitkv_part_halo<true, 3, 4, 8><<<dim3(c_.n_kv, m_blks, 8), 256, 0, stream_>>>(
+                                q, rbias, sinks, d_tm, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        } else {
+                            k3_flash_gqa_tree_splitkv_part_halo<false, 3, 4, 8><<<dim3(c_.n_kv, m_blks, 8), 256, 0, stream_>>>(
+                                q, rbias, sinks, d_tm, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        }
+                        k3_flash_splitkv_reduce<8><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
+                    } else {
+                        if (is_fp8) {
+                            k3_flash_gqa_tree_splitkv_part_halo<true, 3, 4, 16><<<dim3(c_.n_kv, m_blks, 16), 256, 0, stream_>>>(
+                                q, rbias, sinks, d_tm, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        } else {
+                            k3_flash_gqa_tree_splitkv_part_halo<false, 3, 4, 16><<<dim3(c_.n_kv, m_blks, 16), 256, 0, stream_>>>(
+                                q, rbias, sinks, d_tm, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        }
+                        k3_flash_splitkv_reduce<16><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
+                    }
+                }
             } else if (is_fp8) {
                 k3_flash_swa_gqa_tree<true><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
                     q, gatea, rbias, sinks, d_tm, pos_dev,
@@ -14421,12 +15865,81 @@ private:
                 float*   d_by  = reinterpret_cast<float*>(sc_bucket_y_.dev_ptr);
                 k_moe_build_buckets_compact_halo<<<1, 128, 0, stream_>>>(
                     tk_i, d_off, d_btk, d_s2b, d_act_eids, B, c_.top_k);
-                if (!fused_router_f16) k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
                 const int max_u = std::min(c_.n_experts, B * c_.top_k);
-                k_halo_moe_grouped_gemv_w13_situ<<<dim3((c_.inter + 3) / 4, max_u), 256, 0, stream_>>>(
-                    d_exps, d_off, d_btk, d_act_eids, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
-                k_halo_moe_grouped_gemv_w2<<<dim3((D + 7) / 8, max_u), 256, 0, stream_>>>(
-                    d_exps, d_off, d_act_eids, d_act, d_by, D, c_.inter);
+                const bool halo_gguf_i8 = (!halo_->cfg.exact_mode && !exact_rows_ &&
+                                           D <= 2304 && (D & 31) == 0 &&
+                                           c_.inter <= 1152 && (c_.inter & 31) == 0);
+                const uint32_t gu_gt = layer_gu_gguf_type_[ip];
+                const uint32_t dn_gt = layer_dn_gguf_type_[ip];
+                auto dispatch_tree_rco_gt = [](uint32_t gt, auto&& fn) {
+                    switch (gt) {
+                        case 16u: fn(std::integral_constant<uint32_t, 16u>{}); break;
+                        case 17u: fn(std::integral_constant<uint32_t, 17u>{}); break;
+                        case 18u: fn(std::integral_constant<uint32_t, 18u>{}); break;
+                        case 19u: fn(std::integral_constant<uint32_t, 19u>{}); break;
+                        case 20u: fn(std::integral_constant<uint32_t, 20u>{}); break;
+                        case 21u: fn(std::integral_constant<uint32_t, 21u>{}); break;
+                        case 22u: fn(std::integral_constant<uint32_t, 22u>{}); break;
+                        case 42u: fn(std::integral_constant<uint32_t, 42u>{}); break;
+                        default: break;
+                    }
+                };
+                static const bool halo_sk_i8_dec = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_SK_I8_DEC", true);
+                if (halo_gguf_i8 && gguf_type_is_rco_i8(gu_gt)) {
+                    int8_t* xq = reinterpret_cast<int8_t*>(sc_x_q8_.dev_ptr);
+                    float*  xd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
+                    dispatch_tree_rco_gt(gu_gt, [&](auto gt_tag) {
+                        constexpr uint32_t kGt = decltype(gt_tag)::value;
+                        if constexpr (kGt == 17u || kGt == 22u) {
+                            const int nb16 = B * (D >> 4);
+                            k_quant_f32_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(mlpin, xq, xd, nb16);
+                        } else {
+                            const int nb32 = B * (D >> 5);
+                            k_quant_f32_to_q8_32<<<(nb32 + 31) / 32, 256, 0, stream_>>>(mlpin, xq, xd, nb32);
+                        }
+                        k_halo_moe_grouped_gemv_w13_situ_gguf_i8<kGt><<<dim3((c_.inter + 7) / 8, max_u), 256, 0, stream_>>>(
+                            d_exps, d_off, d_btk, d_act_eids, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                    });
+                } else if (halo_sk_i8_dec && halo_gguf_i8 && layer_gu_class_[ip] == 0 && (D & 255) == 0) {
+                    int8_t* xq = reinterpret_cast<int8_t*>(sc_x_q8_.dev_ptr);
+                    float*  xd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
+                    const int nb64 = B * (D >> 6);
+                    k_quant_f32_to_q8_64<<<(nb64 + 15) / 16, 256, 0, stream_>>>(mlpin, xq, xd, nb64);
+                    k_halo_moe_grouped_gemv_w13_situ_sk_i8<<<dim3((c_.inter + 7) / 8, max_u), 256, 0, stream_>>>(
+                        d_exps, d_off, d_btk, d_act_eids, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                } else {
+                    if (!fused_router_f16) k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
+                    k_halo_moe_grouped_gemv_w13_situ<<<dim3((c_.inter + 3) / 4, max_u), 256, 0, stream_>>>(
+                        d_exps, d_off, d_btk, d_act_eids, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                }
+                if (halo_gguf_i8 && gguf_type_is_rco_i8(dn_gt)) {
+                    int8_t* aq = reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr);
+                    float*  ad = reinterpret_cast<float*>(sc_act_d_.dev_ptr);
+                    const int tot_pairs = B * c_.top_k;
+                    dispatch_tree_rco_gt(dn_gt, [&](auto gt_tag) {
+                        constexpr uint32_t kGt = decltype(gt_tag)::value;
+                        if constexpr (kGt == 17u || kGt == 22u) {
+                            const int nb16 = tot_pairs * (c_.inter >> 4);
+                            k_quant_f16_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(d_act, aq, ad, nb16);
+                        } else {
+                            const int nb32 = tot_pairs * (c_.inter >> 5);
+                            k_quant_f16_to_q8_32<<<(nb32 + 31) / 32, 256, 0, stream_>>>(d_act, aq, ad, nb32);
+                        }
+                        k_halo_moe_grouped_gemv_w2_gguf_i8<kGt><<<dim3((D + 7) / 8, max_u), 256, 0, stream_>>>(
+                            d_exps, d_off, d_act_eids, aq, ad, d_by, D, c_.inter);
+                    });
+                } else if (halo_sk_i8_dec && halo_gguf_i8 && layer_dn_class_[ip] == 0 && (c_.inter & 63) == 0 && ((2 * c_.inter) & 255) == 0) {
+                    int8_t* aq = reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr);
+                    float*  ad = reinterpret_cast<float*>(sc_act_d_.dev_ptr);
+                    const int tot_pairs = B * c_.top_k;
+                    const int nb64 = tot_pairs * (c_.inter >> 6);
+                    k_quant_f16_to_q8_64<<<(nb64 + 15) / 16, 256, 0, stream_>>>(d_act, aq, ad, nb64);
+                    k_halo_moe_grouped_gemv_w2_sk_i8<<<dim3((D + 7) / 8, max_u), 256, 0, stream_>>>(
+                        d_exps, d_off, d_act_eids, aq, ad, d_by, D, c_.inter);
+                } else {
+                    k_halo_moe_grouped_gemv_w2<<<dim3((D + 7) / 8, max_u), 256, 0, stream_>>>(
+                        d_exps, d_off, d_act_eids, d_act, d_by, D, c_.inter);
+                }
                 k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
                     d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
             } else if (use_direct_moe) {
@@ -14522,11 +16035,35 @@ private:
         maybe_tap(c_.n_visits, h_norm);
 
         constexpr int kArgBlks = 256;
+        const bool use_q8row_batch = (!halo_->cfg.exact_mode && !exact_rows_ &&
+                                      unemb_pk.info.fmt == 100 && D == 2304 && B <= 12);
         half_t* h_f16 = reinterpret_cast<half_t*>(d_tree_h_f16_.dev_ptr);
-        k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(h_norm, h_f16, B * D);
+        if (!use_q8row_batch) {
+            k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(h_norm, h_f16, B * D);
+        }
+        auto launch_q8row_batch = [&](float cap) {
+            const int urows = static_cast<int>(unemb_pk.info.rows());
+            float* out_v = reinterpret_cast<float*>(d_tree_arg_v_.dev_ptr);
+            int32_t* out_i = reinterpret_cast<int32_t*>(d_tree_arg_i_.dev_ptr);
+            if (B <= 4) {
+                k6_tree_unembed_q8row_batch_halo<4><<<kArgBlks, 256, 0, stream_>>>(
+                    unemb_pk.buf.dev_ptr, urows, h_norm, out_v, out_i, B, V, cap);
+            } else if (B <= 6) {
+                k6_tree_unembed_q8row_batch_halo<6><<<kArgBlks, 256, 0, stream_>>>(
+                    unemb_pk.buf.dev_ptr, urows, h_norm, out_v, out_i, B, V, cap);
+            } else if (B <= 8) {
+                k6_tree_unembed_q8row_batch_halo<8><<<kArgBlks, 256, 0, stream_>>>(
+                    unemb_pk.buf.dev_ptr, urows, h_norm, out_v, out_i, B, V, cap);
+            } else {
+                k6_tree_unembed_q8row_batch_halo<12><<<kArgBlks, 256, 0, stream_>>>(
+                    unemb_pk.buf.dev_ptr, urows, h_norm, out_v, out_i, B, V, cap);
+            }
+        };
 
         if (!sampled) {
-            if (B <= 4) {
+            if (use_q8row_batch) {
+                launch_q8row_batch(0.0f);
+            } else if (B <= 4) {
                 k_unembed_argmax_batch_stage1<4><<<kArgBlks, 256, 0, stream_>>>(
                     unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
                     h_norm, h_f16, reinterpret_cast<float*>(d_tree_arg_v_.dev_ptr),
@@ -14562,10 +16099,14 @@ private:
                 reinterpret_cast<const HaloStepParams*>(halo_->d_step_params.dev_ptr),
                 B, reinterpret_cast<WinPath16*>(halo_->d_win_path.dev_ptr));
         } else {
-            k6_tree_unembed_top1_per_blk_halo<<<dim3(kArgBlks, B), 256, 0, stream_>>>(
-                unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
-                h_norm, h_f16, reinterpret_cast<float*>(d_tree_arg_v_.dev_ptr),
-                reinterpret_cast<int32_t*>(d_tree_arg_i_.dev_ptr), B, V, D, c_.logit_softcap);
+            if (use_q8row_batch) {
+                launch_q8row_batch(c_.logit_softcap);
+            } else {
+                k6_tree_unembed_top1_per_blk_halo<<<dim3(kArgBlks, B), 256, 0, stream_>>>(
+                    unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
+                    h_norm, h_f16, reinterpret_cast<float*>(d_tree_arg_v_.dev_ptr),
+                    reinterpret_cast<int32_t*>(d_tree_arg_i_.dev_ptr), B, V, D, c_.logit_softcap);
+            }
             k6_tree_verify_stochastic_walk_halo<<<1, 256, 0, stream_>>>(
                 d_tm, reinterpret_cast<const int32_t*>(sc_tok_ids_.dev_ptr),
                 reinterpret_cast<const float*>(halo_->d_draft_q.dev_ptr),
@@ -14590,7 +16131,7 @@ private:
             reinterpret_cast<uint16_t*>(sl.sconv_snap_v.dev_ptr),
             reinterpret_cast<uint16_t*>(sl.sconv_rec_v.dev_ptr),
             reinterpret_cast<const uint16_t*>(d_tree_rec_v_.dev_ptr),
-            d_wp, d_omap, prune_visit, 8, slot, max_slots_, c_.n_visits, kv_dim);
+            d_wp, d_omap, prune_visit, 16, slot, max_slots_, c_.n_visits, kv_dim);
         k_sconv_commit_tree16_pruned_pair<<<dim3((D + 255) / 256, c_.n_visits), 256, 0, stream_>>>(
             reinterpret_cast<uint16_t*>(d_sconv_attn_all_.dev_ptr),
             reinterpret_cast<uint16_t*>(sl.sconv_snap_attn.dev_ptr),
@@ -14600,21 +16141,22 @@ private:
             reinterpret_cast<uint16_t*>(sl.sconv_snap_mlp.dev_ptr),
             reinterpret_cast<uint16_t*>(sl.sconv_rec_mlp.dev_ptr),
             reinterpret_cast<const uint16_t*>(d_tree_rec_mlp_.dev_ptr),
-            d_wp, d_omap, prune_visit, 8, slot, max_slots_, c_.n_visits, D);
+            d_wp, d_omap, prune_visit, 16, slot, max_slots_, c_.n_visits, D);
         if (is_fp8) {
-            k3_kv_commit_tree16_pruned_all<true><<<dim3(8, c_.n_visits), 256, 0, stream_>>>(
+            const bool kv_int8_c = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_KV_INT8", false);
+            k3_kv_commit_tree16_pruned_all<true><<<dim3(16, c_.n_visits), 256, 0, stream_>>>(
                 reinterpret_cast<const KvVisitDesc*>(d_tree_kv_descs_.dev_ptr),
                 reinterpret_cast<const half_t*>(d_tree_k_.dev_ptr),
                 reinterpret_cast<const half_t*>(d_tree_v_.dev_ptr),
-                d_wp, d_tm, d_omap, prune_visit, slot, c_.n_visits, kv_dim);
+                d_wp, d_tm, d_omap, prune_visit, slot, c_.n_visits, kv_dim, kv_int8_c);
         } else {
-            k3_kv_commit_tree16_pruned_all<false><<<dim3(8, c_.n_visits), 256, 0, stream_>>>(
+            k3_kv_commit_tree16_pruned_all<false><<<dim3(16, c_.n_visits), 256, 0, stream_>>>(
                 reinterpret_cast<const KvVisitDesc*>(d_tree_kv_descs_.dev_ptr),
                 reinterpret_cast<const half_t*>(d_tree_k_.dev_ptr),
                 reinterpret_cast<const half_t*>(d_tree_v_.dev_ptr),
                 d_wp, d_tm, d_omap, prune_visit, slot, c_.n_visits, kv_dim);
         }
-        k_gather_tree16_taps4<<<dim3((D + 255) / 256, 8), 256, 0, stream_>>>(
+        k_gather_tree16_taps4<<<dim3((D + 255) / 256, 16), 256, 0, stream_>>>(
             reinterpret_cast<const float*>(sc_taps_[0].dev_ptr),
             reinterpret_cast<const float*>(sc_taps_[1].dev_ptr),
             reinterpret_cast<const float*>(sc_taps_[2].dev_ptr),
@@ -15253,6 +16795,7 @@ private:
     float* h_ep_ws_ = nullptr;
     float* h_ep_y1_ = nullptr;
     HipBlasLtRunner blaslt_;
+    InkNpuHrx npu_;
     HipHybridController hybrid_;
     HybProf hyb_prof_;
     int blaslt_min_m_ = 16;
@@ -15341,6 +16884,10 @@ private:
     std::vector<bool> layer_all_gpu_;
     std::vector<uint8_t> layer_gu_class_;
     std::vector<uint8_t> layer_dn_class_;
+    std::vector<uint8_t> layer_gu_sk23_;
+    std::vector<uint8_t> layer_dn_sk23_;
+    std::vector<uint32_t> layer_gu_gguf_type_;
+    std::vector<uint32_t> layer_dn_gguf_type_;
     size_t vram_experts_loaded_ = 0;
     size_t ram_experts_loaded_ = 0;
 
