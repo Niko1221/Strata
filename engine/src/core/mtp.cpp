@@ -1570,7 +1570,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                                      cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, cs);
             return true;
         }
-#ifdef STRATA_Q4_OPT
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
         static const bool fuse_pick_env = [] {
             const char* v = std::getenv("STRATA_MTP_FUSE_PICK");
             return v == nullptr || std::atoi(v) != 0;
