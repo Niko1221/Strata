@@ -235,6 +235,7 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
 #include <map>
 #include <mutex>
 #include <optional>
+#include <unordered_map>
 #include <new>
 #include <charconv>
 #include <cmath>
@@ -1237,6 +1238,10 @@ struct Options {
     int32_t loop_cd_think_start = 248068;  ///< --loop-cd-think-ids START END (<think>, default Qwen3.8-Flash-Next)
     int32_t loop_cd_think_end = 248069;    ///< --loop-cd-think-ids START END (</think>, default Qwen3.8-Flash-Next)
 #endif
+    /// --cvec-keep-conversation (--serve): a request that switches the vector on or off continues the conversation
+    /// already read instead of reading it again, as ds4's /steer does: the cells read keep the state they were read
+    /// with, the new ones get the new one.  Off (default): a switch reads the prompt again, stock output.
+    bool cvec_keep_conversation = false;
 };
 
 void usage() {
@@ -1425,6 +1430,8 @@ void usage() {
                  "  --loop-cd-thinking   opt-in: gate LoopCD-Hidden to active <think>...</think> spans only\n"
                  "  --loop-cd-think-ids START END  <think> and </think> token IDs (default 248068 248069; implies --loop-cd-thinking)\n"
 #endif
+                 "  --cvec-keep-conversation  --serve: a request that switches the vector on or off continues the\n"
+                 "                       conversation already read (default: it is read again)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
@@ -4396,6 +4403,7 @@ int main(int argc, char** argv) {
             o.loop_cd_thinking = true;
         }
 #endif
+        else if (a == "--cvec-keep-conversation") o.cvec_keep_conversation = true;
         else if (a == "--no-spec-split") o.spec_split = false;
         else if (a == "--eos-ids") {
             std::string e;
@@ -14338,6 +14346,25 @@ int main(int argc, char** argv) {
             strata::kernels::loop_adapter().num_passes, strata::kernels::loop_adapter().cd_omega,
             strata::kernels::loop_adapter().cd_thinking);   // looped execution mode the live session and checkpoints were read with
 #endif
+        // --cvec-keep-conversation: the prompt length of the request that left the live session (-1: unknown), and
+        // the same for the conversations parked from it, by their live tokens.  A client sends the next turn without
+        // what the last one generated as the engine read it (reasoning dropped, text tokenized again, drafts accepted
+        // past the answer's end), so a switch continues such a conversation from its turn checkpoint (turn_ckpt)
+        int64_t live_prompt = -1;
+        std::unordered_map<uint64_t, int64_t> prompt_parked;
+        auto ids_key = [](const std::vector<int32_t>& v) {
+            uint64_t h = 1469598103934665603ull ^ (uint64_t) v.size();
+            for (const int32_t t : v) h = (h ^ (uint32_t) t) * 1099511628211ull;
+            return h;
+        };
+        // the turn checkpoint of a request with a `prompt`-token prompt: its deepest checkpoint, taken in the last few
+        // tokens before the answer (past every message of that prompt); -1: none
+        auto turn_ckpt = [](const auto& cs, int64_t prompt) -> int64_t {
+            int64_t best = -1;
+            for (const auto& c : cs)
+                if ((int64_t) c.ids.size() <= prompt) best = std::max(best, (int64_t) c.ids.size());
+            return best > 0 && best >= prompt - 32 ? best : -1;
+        };
         // without --mtp the conversation cache stays on: a parked image carries the draft layer's K/V only when there is one
         // (the snapshots accept a null draft)
         // #3493: no --conversation-cache-mib given: size the cache for agent use from the RAM that is free now that the model is
@@ -15047,6 +15074,10 @@ int main(int argc, char** argv) {
         };
         auto park_current_body = [&](size_t held) -> bool {
             if (!conversations.enabled() || !live_ok || live.empty()) return true;
+            if (o.cvec_keep_conversation && live_prompt > 0) {
+                if (prompt_parked.size() >= 256) prompt_parked.clear();   // (a lost entry only costs that fallback)
+                prompt_parked[ids_key(live)] = live_prompt;
+            }
             const size_t n_st = stages.size();
 #ifdef STRATA_WITH_LOOP
             ParkSource src{live, live_imgs, checks, cvec_cached, loop_key_cached, ss, {},
@@ -19361,6 +19392,7 @@ int main(int argc, char** argv) {
                     loop_key_cached = image.loop_key;
 #endif
                     live_ok = true;
+                    live_prompt = -1;
                     if (nan_flush) {   // #879: the file replaced the poisoned session; the parked ones go (no slots here)
                         nan_flush = false;
                         const size_t n_parked = conversations.clear() + spill_clear();   // (the SSD tier's and the writer's too)
@@ -19759,7 +19791,42 @@ int main(int argc, char** argv) {
 #ifdef STRATA_WITH_LOOP
             const uint64_t want_loop_key =
                 strata::kernels::loop_cache_key(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking);
+            const bool loop_same = want_loop_key == loop_key_cached;
+#else
+            const bool loop_same = true;   // (no loop adapter in this build)
 #endif
+            // --cvec-keep-conversation: the prompt goes on past a turn checkpoint at T (taken at a <|im_start|>) of the
+            // conversation `conv` with a whole turn of the same role `conv` has there - the answer of the request that
+            // left it - closed by the same boundary that precedes T: that conversation, continued.  The same messages
+            // asked again (any header, or another turn such as a reasoning-effort one after them) never qualify
+            auto continues_turn = [&](int64_t T, const std::vector<int32_t>& conv, int64_t conv_prompt) {
+                if (T < 2 || T + 1 >= n || (int64_t) conv.size() <= T + 1 || (int64_t) ids[(size_t) T] != o.turn_token ||
+                    (int32_t) ids[(size_t) T + 1] != conv[(size_t) T + 1])
+                    return false;
+                if (o.tail_role_token >= 0 && (int64_t) ids[(size_t) T + 1] == o.tail_role_token) return false;
+                int64_t j = -1;   // where that turn ends: the boundary that precedes T, again
+                for (int64_t k = T + 1; k + 2 < n && j < 0; ++k)
+                    if (ids[(size_t) k] == ids[(size_t) T - 2] && ids[(size_t) k + 1] == ids[(size_t) T - 1] &&
+                        (int64_t) ids[(size_t) k + 2] == o.turn_token)
+                        j = k;
+                if (j < 0) return false;
+                // ... and it is THIS conversation's answer: the client sends back its text without the reasoning, so
+                // that turn ends with the very tokens `conv` holds before the answer's end-of-turn (all of the turn but
+                // its header and an empty reasoning block, at most 8 tokens); another conversation's answer does not
+                const int64_t need = (j - T) - 8, from = std::max<int64_t>(T + 1, conv_prompt);
+                if (need < 1) return false;
+                int64_t end = -1;
+                for (int64_t k = from; k < (int64_t) conv.size() && end < 0; ++k)
+                    if (std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) conv[(size_t) k]) != o.eos_ids.end()) end = k;
+                // (no end-of-turn: an answer cut at its limit, the session possibly past it by a few drafts)
+                const int64_t hi = end >= 0 ? end : (int64_t) conv.size(), lo = end >= 0 ? end : hi - 4;
+                for (int64_t e = hi; e >= lo && e > from; --e) {
+                    int64_t m = 0;
+                    while (m < need && e - 1 - m >= from && conv[(size_t) (e - 1 - m)] == (int32_t) ids[(size_t) (j - 1 - m)]) ++m;
+                    if (m >= need) return true;
+                }
+                return false;
+            };
             // the last request's final commit may still be running on the verifier's stream (set_commit_async):
             // everything below reads, restores or zeroes the session from other streams and the host (the end of the
             // last request waited already; this covers a request that ended on an error path)
@@ -19893,14 +19960,26 @@ int main(int argc, char** argv) {
             }
             int64_t resume = 0;
             bool from_live = false;
-#ifdef STRATA_WITH_LOOP
-            if (o.prompt_cache > 0 && want_cvec == cvec_cached && want_loop_key == loop_key_cached) {
-#else
-            if (o.prompt_cache > 0 && want_cvec == cvec_cached) {
-#endif
-                if (live_ok && starts_with(live, live_imgs)) { resume = (int64_t) live.size(); from_live = true; }
+            // --cvec-keep-conversation, a request of the other state: it continues the live conversation whole (its
+            // prompt starts with all of it), else from the last request's turn checkpoint when it is that conversation
+            // continued (continues_turn); no other checkpoint of the other state, so a new conversation that shares
+            // only a start with this one (the same system prompt, the same first message) never reads its cells
+            int64_t switch_turn = loop_same && want_cvec != cvec_cached && o.cvec_keep_conversation && live_ok && live_prompt > 0 &&
+                                  n > live_prompt ? turn_ckpt(checks, live_prompt) : -1;
+            if (switch_turn > 0 && !continues_turn(switch_turn, live, live_prompt)) switch_turn = -1;
+            if (o.prompt_cache > 0 && loop_same && (want_cvec == cvec_cached || o.cvec_keep_conversation)) {
+                // (the other state's live only when a finished request left it and it holds an answer past that
+                // request's prompt, 8 tokens at least: a cancelled read, a borrow or a slot can leave a bare prompt - a
+                // system prompt alone, say - that a new conversation also starts with)
+                if (live_ok && starts_with(live, live_imgs) &&
+                    (want_cvec == cvec_cached || (live_prompt > 0 && (int64_t) live.size() >= live_prompt + 8))) {
+                    resume = (int64_t) live.size();
+                    from_live = true;
+                }
+                if (want_cvec == cvec_cached || switch_turn > 0)
                 for (const ConvCheckpoint& c : checks)
-                    if ((int64_t) c.ids.size() > resume && starts_with(c.ids, c.imgs)) {
+                    if ((int64_t) c.ids.size() > resume && starts_with(c.ids, c.imgs) &&
+                        (want_cvec == cvec_cached || (int64_t) c.ids.size() == switch_turn)) {
                         resume = (int64_t) c.ids.size();
                         from_live = false;
                     }
@@ -19996,10 +20075,28 @@ int main(int argc, char** argv) {
                 }
             }
 #ifdef STRATA_WITH_LOOP
-            const auto parked = conversations.best(ids, req_imgs, want_cvec, want_loop_key);
+            auto parked = conversations.best(ids, req_imgs, want_cvec, want_loop_key);
 #else
-            const auto parked = conversations.best(ids, req_imgs, want_cvec);
+            auto parked = conversations.best(ids, req_imgs, want_cvec);
 #endif
+            if (o.cvec_keep_conversation) {   // a conversation parked in the other state continues too
+#ifdef STRATA_WITH_LOOP
+                const auto other = conversations.best(ids, req_imgs, !want_cvec, want_loop_key);
+#else
+                const auto other = conversations.best(ids, req_imgs, !want_cvec);
+#endif
+                // (only one a finished request of this session parked: its prompt is on record, and as for the live
+                // session above, whole only when it holds an answer past that prompt, else from its turn checkpoint)
+                const strata::core::SavedConversation* e =
+                    other.tokens > parked.tokens ? conversations.find(other.serial) : nullptr;
+                const auto it = e != nullptr ? prompt_parked.find(ids_key(e->live.ids)) : prompt_parked.end();
+                if (it != prompt_parked.end()) {
+                    if (other.live ? (int64_t) e->live.ids.size() >= it->second + 8
+                                   : n > it->second && other.tokens == turn_ckpt(e->checkpoints, it->second) &&
+                                         continues_turn(other.tokens, e->live.ids, it->second))
+                        parked = other;
+                }
+            }
             // STRATA_SLOT_READ (opt-in: =1, with STRATA_PIPED_MTP; asked for by the server with slot_read=1, which then
             // takes DONE and BADM without a token): the next turn of the conversation an idle slot holds is read IN
             // that slot - its new tokens as rows of the slot's own windows in the pipelined groups, all kept - instead
@@ -20402,8 +20499,12 @@ int main(int argc, char** argv) {
 #else
                 const bool drops_all = incoming.has_value() || borrow || slot_source >= 0 || want_cvec != cvec_cached;
 #endif
-                park_drops = [&, drops_all](const ConvCheckpoint& c) {
-                    return drops_all || (int64_t) c.ids.size() > resume || !starts_with(c.ids, c.imgs);
+                // (--cvec-keep-conversation: except the turn checkpoint this switch continues from, mounted below)
+                const int64_t mounts = !incoming && !borrow && slot_source < 0 && !from_live && switch_turn > 0 &&
+                                       resume == switch_turn ? resume : -1;
+                park_drops = [&, drops_all, mounts](const ConvCheckpoint& c) {
+                    return (drops_all && (int64_t) c.ids.size() != mounts) || (int64_t) c.ids.size() > resume ||
+                           !starts_with(c.ids, c.imgs);
                 };
             }
             bool swapped_parked = false;
@@ -20719,12 +20820,32 @@ int main(int argc, char** argv) {
                              conversations.size(), conversations.bytes());
             }
 #ifdef STRATA_WITH_LOOP
-            if (want_cvec != cvec_cached || want_loop_key != loop_key_cached) {
+            const bool loop_switch = want_loop_key != loop_key_cached;
 #else
-            if (want_cvec != cvec_cached) {
+            const bool loop_switch = false;
 #endif
-                live_ok = false;
-                checks.clear();
+            bool drop_mounted = false;   // a switch that continues from a checkpoint: it goes once it is mounted
+            bool switch_kept = false;    // this request keeps cells read in the other state below `resume`
+            auto erase_checks = [&](auto drop) {
+                if (ckpt_pool.on())
+                    ckpt_pool.erase_if(checks, drop);
+                else
+                    checks.erase(std::remove_if(checks.begin(), checks.end(), drop), checks.end());
+            };
+            if (want_cvec != cvec_cached || loop_switch) {
+                // the checkpoints go in both cases: they were read in the other state, and a later request of this
+                // state must not take one of them for its own (but the one this request continues from, mounted below)
+                if (!o.cvec_keep_conversation || loop_switch) {   // (another loop mode: never kept)
+                    checks.clear();
+                    live_ok = false;
+                } else {
+                    erase_checks([&](const ConvCheckpoint& c) { return from_live || (int64_t) c.ids.size() != resume; });
+                    drop_mounted = !checks.empty();
+                    switch_kept = resume > 0 && slot_source < 0;   // (a batch slot holds this state's cells)
+                    if (switch_kept)
+                        std::fprintf(stderr, "strata serve: control vector %s, keeping the %lld tokens already read "
+                                             "(--cvec-keep-conversation)\n", want_cvec ? "on" : "off", (long long) resume);
+                }
                 cvec_cached = want_cvec;
 #ifdef STRATA_WITH_LOOP
                 loop_key_cached = want_loop_key;
@@ -20837,6 +20958,8 @@ int main(int argc, char** argv) {
                         }
                         break;
                     }
+            if (drop_mounted)   // (a new conversation with the same start must never mount it: it holds the old state)
+                erase_checks([&](const ConvCheckpoint& c) { return (int64_t) c.ids.size() == resume; });
             // KV streaming: the drafter's ring may hold cells past `resume` from a longer turn; the main layers'
             // host copies and slots are always current (every writer writes both), so they need nothing
             if (use_mtp && resume > 0 && reread_to <= 0) mtp.kv_restore(resume);
@@ -24114,15 +24237,19 @@ int main(int argc, char** argv) {
                 }
             }
             if (drive.d.fs) std::fprintf(stderr, "strata serve: %s\n", drive.d.fs->report().c_str());
+            live_prompt = -1;
             if (!cancelled) {
                 // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from
                 // (the checkpoints taken while reading it are still good)
                 live.swap(consumed);
+                live_prompt = n;
                 live_imgs = imgs_below(req_imgs, (int64_t) live.size());
                 live_ok = o.prompt_cache > 0 && req_ckpt;   // ckpt=0: nothing to continue or park (#830)
                 if (nf_hit) live_ok = false;   // #879 (the next request's start drops the rest)
-            } else if (!nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 && req_ckpt &&
+            } else if (!nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 && req_ckpt && !switch_kept &&
                        pp_reached <= (int64_t) cur.size()) {
+                // (--cvec-keep-conversation: not a switch that kept the other state's cells, which stopped before its
+                // new tokens made it this conversation's own - a new one with the same start must not continue them)
                 // #1620: stopped between two windows (or before the first token was read): the session is exactly at
                 // pp_reached, so it stays the live conversation - the next request continues from it or parks it.
                 // Without this a cancelled request that had restored a parked conversation dropped it.
