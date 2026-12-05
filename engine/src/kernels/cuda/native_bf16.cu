@@ -1,6 +1,7 @@
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/core/sm120_series.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "s26_tsum.cuh"
 #include "strata/kernels/bf16_bits.hpp"
@@ -145,7 +146,7 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const u
 #pragma unroll
     for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
     // PDL (pdl.hpp): this thread's first PRE weight pairs are loaded before waiting for the activations
-    constexpr int PRE = kPdlPrefetch ? 8 : 0;
+    constexpr int PRE = (kPdlPrefetch && NT <= 8) ? 8 : 0;
     uint32_t wpre[PRE > 0 ? PRE : 1];
 #pragma unroll
     for (int q = 0; q < PRE; ++q) {
@@ -153,8 +154,11 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const u
         wpre[q] = pair < n_in / 2 ? __ldg(weights2 + pair) : 0u;
     }
     pdl_wait();
+    bool ran_fast = false;
+    if constexpr (BLOCK_SIZE == 256 && NT <= 8) {
 #ifdef STRATA_Q4_OPT   // qwen4-opt: the q4_lite width, as in bf16_f32_mmvf_kernel
-    if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2048) {
+    if (fast != 0 && n_in == 2048) {
+        ran_fast = true;
         float2 xin[NT][4];
 #pragma unroll
         for (int qq = 0; qq < 4; ++qq)
@@ -177,7 +181,8 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const u
         }
     } else
 #endif
-    if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2560) {
+    if (fast != 0 && n_in == 2560) {
+        ran_fast = true;
         // BW-DENSE (STRATA_SMALL_UNR bit 0): the router-shaped read (2560 inputs, 256 threads: five passes of one weight pair each, all
         // in range) with constant trip counts, so the activation loads of every pass are in flight together instead of one memory
         // latency a pass.  The same FMAs in the same order (pass ascending, w0 then w1): bitwise the loop below.
@@ -217,7 +222,9 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const u
                 }
             }
         }
-    } else {
+    }
+    }
+    if (!ran_fast) {
     int q = 0;
     for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE, ++q) {
         const uint32_t weight = q < PRE ? wpre[q] : __ldg(weights2 + pair);
@@ -628,12 +635,12 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
 
 __device__ __forceinline__ uint16_t f32_to_bf16_rn_tc(float v) {
 #if STRATA_BF16_TC_SM80
-    uint32_t bits = __float_as_uint(v);
-    uint32_t lsb = (bits >> 16) & 1u;
-    bits += 0x7fffu + lsb;
-    return (uint16_t) (bits >> 16);
+    uint16_t out;
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(out) : "f"(v));
+    return out;
 #else
-    return (uint16_t) (__float_as_uint(v) >> 16);
+    (void) v;
+    return 0;
 #endif
 }
 
@@ -871,7 +878,7 @@ static bool bf16_tc_enabled() {
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
     if (ok[dev] == 0) {
         int ma = 0;
-        ok[dev] = (cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && ma >= 8) ? 1 : -1;
+        ok[dev] = (cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && strata::cc_major_of(ma) >= 8) ? 1 : -1;
         if (ok[dev] < 0) cudaGetLastError();
     }
     return ok[dev] > 0;
@@ -881,13 +888,17 @@ static bool bf16_tc_enabled() {
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
-    if (n_tok >= 9 && n_tok <= 64 && (n_in % 64) == 0 && (n_out % 16) == 0 && n_out >= 64 &&
-        (reinterpret_cast<uintptr_t>(x) & 7u) == 0 && (ldx & 1) == 0 && bf16_tc_enabled()) {
+    if (n_tok < 1 || n_tok > STRATA_VERIFY_MAX_T || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 ||
+        x == nullptr || w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
+        throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows (16 in a wide build), even n_in/ldx, aligned pointers");
+    if (n_tok >= 9 && n_tok <= 64 && n_in >= 64 && (n_in % 64) == 0 && (n_out % 16) == 0 && n_out >= 64 &&
+        (reinterpret_cast<uintptr_t>(w) & 3u) == 0 && bf16_tc_enabled()) {
         const cudaStream_t st_tc = (cudaStream_t) stream;
         const unsigned g_tc = (unsigned) ((n_out + 15) / 16);
+        // Default off: ksplit uses atomicAdd across 4 CTAs (non-deterministic reduction order on router logits).
         static const bool tc_ks = [] {
             const char* v = std::getenv("STRATA_BF16_TC_KS");
-            return !(v != nullptr && v[0] == '0');
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
         }();
         if (tc_ks && n_out <= 512 && n_in >= 1024) {
             constexpr int KS = 4;
@@ -920,9 +931,6 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         }
         return;
     }
-    if (n_tok < 1 || n_tok > STRATA_VERIFY_MAX_T || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 ||
-        x == nullptr || w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
-        throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows (16 in a wide build), even n_in/ldx, aligned pointers");
     const cudaStream_t st = (cudaStream_t) stream;
     static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
     if (rows && n_out >= 64 && n_tok <= 8) {   // (the opt-in rows kernels hold 8 columns: a wider window takes the switch below)

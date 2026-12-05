@@ -5294,7 +5294,7 @@ int main(int argc, char** argv) {
     // STRATA_GDN_SPLIT=1) clamp the lookup window; never exit.
     if (o.lookup_max_t > (int) strata::kernels::kVerifyMaxT) {
         const char* gs = std::getenv("STRATA_GDN_SPLIT");
-        const auto fix = strata::core::gdn_split_window_fix(gs != nullptr && gs[0] == '1', strata::core::gdn_split_is_default(),
+        const auto fix = strata::core::gdn_split_window_fix(gs != nullptr && std::atoi(gs) > 0, strata::core::gdn_split_is_default(),
                                                            o.lookup_max_t, (int) strata::kernels::kVerifyMaxT);
         if (fix.drop_default_split) {
 #if defined(_WIN32)
@@ -17336,6 +17336,7 @@ int main(int argc, char** argv) {
         // ---- --batch: the slots of the batch windows
         struct BSlot {
             bool active = false, stop = false;
+            uint64_t req_gen = 0;          ///< monotonic request identity for recycled-slot suffix isolation
             int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
             std::array<int32_t, strata::kernels::kVerifyMaxT> draft{}; ///< the slot's next MTP / DFlash2 / Suffix proposal
             bool draft_ready = false;
@@ -17394,6 +17395,7 @@ int main(int argc, char** argv) {
             double rd_ms = 0.0;
         };
         std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
+        uint64_t next_batch_gen = 1;
         // STRATA_BATCH_DF2_DEFER=0: every round drafts for every slot, spare rows or not (the first measurement's behaviour, for the A/B)
         // STRATA_BATCH_DF2_CONF=P (default: --draft-conf, else 0.35; 0 off): a slot's draft rows stop where the product of the selector's probabilities falls below P;
         // STRATA_BATCH_DF2_MAXX=N: at most N draft rows a slot and window (default kDrafts)
@@ -17411,6 +17413,7 @@ int main(int argc, char** argv) {
         const bool batch_snap_on = batch_wide_df2 &&
                                    ([] { const char* e = std::getenv("STRATA_BATCH_SNAP"); return !(e != nullptr && e[0] == '0'); }());
         std::vector<strata::spec::SuffixDrafter> batch_sfx;
+        std::vector<uint64_t> batch_sfx_gen(bs.size(), 0);
         if (batch_sfx_on) {
             batch_sfx.reserve(bs.size());
             for (size_t b = 0; b < bs.size(); ++b)
@@ -17422,6 +17425,10 @@ int main(int argc, char** argv) {
         auto sync_batch_sfx = [&](int b) -> strata::spec::SuffixDrafter& {
             strata::spec::SuffixDrafter& sx = batch_sfx[(size_t) b];
             const BSlot& q = bs[(size_t) b];
+            if (batch_sfx_gen[(size_t) b] != q.req_gen) {
+                sx.reset();
+                batch_sfx_gen[(size_t) b] = q.req_gen;
+            }
             const size_t want_n = q.ids.size() + 1;
             const auto& h = sx.history();
             if (h.size() == want_n && !h.empty() && h.back() == q.x &&
@@ -18046,8 +18053,16 @@ int main(int argc, char** argv) {
                         df2_launched.push_back(b);   // finished after the loop: the slots' graphs run at the same time
                         (void) dd; (void) pp;
                     } else {
-                        // Wrap-safe defer into DFlash2's 2048-row host ring (when kp > 1 crosses 2048 boundary, split into 2 contiguous copies!)
+                        // Flush before exceeding DFlash2's 2048-row host ring so consecutive suffix commits never overwrite unlogged rows.
                         const int64_t p0 = pos[first[t]];
+                        if (d.has_deferred() && d.deferred_count() + kp > 2000) {
+                            if (!d.catch_up(p0, err)) {
+                                std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                                return false;
+                            }
+                            d.clear_deferred();
+                        }
+                        // Wrap-safe defer into DFlash2's 2048-row host ring (when kp > 1 crosses 2048 boundary, split into 2 contiguous copies!)
                         const int off0 = (int) (p0 % 2048);
                         const int n1 = std::min(kp, 2048 - off0);
                         float* dst1 = d.defer_rows(p0, n1, err);
@@ -20202,6 +20217,7 @@ int main(int argc, char** argv) {
                     sl.checks = std::move(kept);
                     sl.cvec = held_cvec;
                     sl.active = true;
+                    sl.req_gen = next_batch_gen++;
                     sl.x = (int32_t) ids[(size_t) rd_from];
                     sl.p = rd_from;
                     sl.max_new = admit_max_new;
@@ -24100,7 +24116,18 @@ int main(int argc, char** argv) {
                     policy.observe_chain(T_mtp, chain_n, a, cm,
                                          std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
                 if (eos) { finish = "stop"; break; }
-                if (stop_req.load()) { finish = "cancel"; break; }
+                if (stop_req.load()) {
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (df2_end_update && use_df2 && req_df2 && !merged && produced_n < cap_now() && (df2_deferred || !draft_on)) {
+                        (void) flush_solo_df2(p);
+                        if (const float* tp_end = df2_win_taps(a + 1, err); tp_end != nullptr)
+                            (void) df2.context(tp_end, a + 1, p, err);
+                        df2_deferred = false;
+                    }
+#endif
+                    finish = "cancel";
+                    break;
+                }
                 x = outv[(size_t) a];
                 p += a + 1;
             }
@@ -24490,6 +24517,7 @@ int main(int argc, char** argv) {
                     sl = BSlot{};
                     const auto tc2 = Clock::now();   // (the slot's old checkpoints freed)
                     sl.active = true;
+                    sl.req_gen = next_batch_gen++;
                     sl.x = x;
                     sl.p = p;
                     sl.produced = 1;

@@ -16,14 +16,14 @@ namespace {
 // on the CPU (bench/results/2026-09-27-spec/window-cost), flatter with the default CPU/DMA split.
 // (sizes 9-16, above the measured curves: +0.4 a token)
 constexpr double kShape[DraftPolicy::kMaxT + 1] = {
-    0.00, 1.00, 1.17, 1.33, 1.42, 1.55, 1.70, 1.85, 2.00,
-    2.11, 2.21, 2.32, 2.42, 2.53, 2.64, 2.74, 2.85, 2.94,
-    3.04, 3.13, 3.23, 3.32, 3.41, 3.51, 3.60, 3.69, 3.79,
-    3.88, 3.97, 4.07, 4.16, 4.26, 4.35, 4.46, 4.57, 4.69,
-    4.80, 4.91, 5.03, 5.14, 5.25, 5.36, 5.47, 5.59, 5.70,
-    5.81, 5.93, 6.04, 6.15, 6.24, 6.34, 6.43, 6.53, 6.62,
-    6.71, 6.81, 6.90, 6.99, 7.09, 7.18, 7.28, 7.37, 7.46,
-    7.56, 7.65};
+    0.00, 1.00, 1.35, 1.70, 2.05, 2.45, 2.85, 3.25, 3.60,
+    4.00, 4.40, 4.80, 5.20, 5.60, 6.00, 6.40, 6.80, 6.90,
+    7.00, 7.10, 7.20, 7.30, 7.40, 7.50, 7.60, 7.70, 7.80,
+    7.90, 8.00, 8.10, 8.20, 8.30, 8.40, 8.50, 8.60, 8.70,
+    8.80, 8.90, 9.00, 9.10, 9.20, 9.30, 9.40, 9.50, 9.60,
+    9.70, 9.80, 9.90, 10.00, 10.10, 10.20, 10.30, 10.40, 10.50,
+    10.60, 10.70, 10.80, 10.90, 11.00, 11.10, 11.20, 11.30, 11.40,
+    11.50, 11.60};
 constexpr double kCostAlpha = 0.1;    // EMA weight of a new round time
 constexpr double kTokAlpha = 0.05;    // EMA weight of a new MTP window outcome
 constexpr double kCalDecay = 0.995;   // the MTP probability -> acceptance table fades slowly
@@ -725,7 +725,7 @@ void DraftPolicy::apply_table() {
         // as a forward pass alone does, made one 20 ms 2-row price of the srv118 table the price of every size from 2 to 7 rows and the policy took 12-row windows);
         // a real size above an unreached next size is left, and the forward pass then lifts that guess to it
         for (int t = n - 1; t >= 1; --t) {
-            const bool real_t = real_[(size_t) k] >> (t - 1) & 1u, real_next = (real_[(size_t) k] >> t) & 1ull;
+            const bool real_t = real_[(size_t) k] >> (t - 1) & 1ull, real_next = (real_[(size_t) k] >> t) & 1ull;
             if (cost_[(size_t) k][(size_t) t] > cost_[(size_t) k][(size_t) t + 1] && (!real_t || real_next))
                 cost_[(size_t) k][(size_t) t] = cost_[(size_t) k][(size_t) t + 1];
         }

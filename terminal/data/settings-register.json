@@ -3347,6 +3347,12 @@
      "line": 649,
      "backend": "sycl",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/native_bf16.cu",
+     "line": 899,
+     "backend": "cuda-hip",
+     "fn": "getenv"
     }
    ],
    "parse": "int",
@@ -11538,6 +11544,12 @@
      "line": 163,
      "value": "1",
      "arch": "gfx12"
+    },
+    {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 1390,
+     "value": "16",
+     "arch": "sm_120 (wide)"
     }
    ],
    "launch_files": [
@@ -11565,7 +11577,7 @@
    "last_date": "2026-12-04",
    "status": "default",
    "owner": "kernels/cuda",
-   "note": "[auto] on by default for some GPU architectures only (gfx1151 src/core/arch_defaults.cpp:85=1); opt-in elsewhere; the variable overrides it",
+   "note": "[reviewed] On by default for gfx1151, gfx12 (=1), and sm_120 wide builds (kVerifyMaxT >= 16, split_min_t = 16 in verify_kernels.cu); opt-in elsewhere; env var overrides.",
    "retire_after": "",
    "retired_in": ""
   },
