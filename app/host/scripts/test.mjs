@@ -4,10 +4,12 @@ import {readdirSync,realpathSync} from 'node:fs';
 import {spawn} from 'node:child_process';
 import {resolve} from 'node:path';
 import {isolatedTestEnvironment} from './test-environment.mjs';
+import {selectTestFiles} from './test-files.mjs';
 const root=resolve(import.meta.dirname,'..');
 /* Relative to the host folder, where node runs (cwd below): the command line must not grow with the length of the checkout's own path. 337 absolute paths in a worktree
    with a long name were 34,272 characters against Windows' 32,767 and the spawn failed with ENAMETOOLONG; relative, the line is about 12,000 wherever the checkout is. */
-const files=readdirSync(resolve(root,'tests')).filter(name=>name.endsWith('.test.mjs')).sort().map(name=>`tests/${name}`);
+const discovered=readdirSync(resolve(root,'tests')).filter(name=>name.endsWith('.test.mjs')).sort().map(name=>`tests/${name}`);
+const {passthrough,files}=selectTestFiles(process.argv.slice(2),discovered);
 /* Every test file runs against scratch copies of the per-user places the host writes to (the owner's real profile is never touched). */
 import {mkdtempSync,mkdirSync} from 'node:fs';
 import {pathToFileURL} from 'node:url';
@@ -43,6 +45,6 @@ if(concurrency!==null&&(!Number.isSafeInteger(concurrency)||concurrency<1||concu
 const requestedTimeout=process.env.STRATA_TEST_TIMEOUT_MS;
 const timeout=requestedTimeout===undefined?600000:Number(requestedTimeout);
 if(timeout!==null&&(!Number.isSafeInteger(timeout)||timeout<1000||timeout>3600000))throw new Error('STRATA_TEST_TIMEOUT_MS must be an integer from 1000 to 3600000');
-const child=spawn(process.execPath,['--import',guard,'--test',...(concurrency===null?[]:[`--test-concurrency=${concurrency}`]),...(timeout===null?[]:[`--test-timeout=${timeout}`]),...process.argv.slice(2),...files],{cwd:root,stdio:'inherit',env});
+const child=spawn(process.execPath,['--import',guard,'--test',...(concurrency===null?[]:[`--test-concurrency=${concurrency}`]),...(timeout===null?[]:[`--test-timeout=${timeout}`]),...passthrough,...files],{cwd:root,stdio:'inherit',env});
 child.on('error',error=>{console.error(error.message);process.exitCode=1;});
 child.on('exit',(code,signal)=>{process.exitCode=code??(signal?1:0);});
