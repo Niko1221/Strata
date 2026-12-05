@@ -434,6 +434,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(pending_cuda_error_test PRIVATE strata_engine)
     add_test(NAME pending_cuda_error_test COMMAND pending_cuda_error_test)
     set_tests_properties(pending_cuda_error_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    # Dflash2Drafter::copy_state_from() and reset() clear stale deferred-row spans
+    add_executable(dflash2_clear_deferred_test tests/core/dflash2_clear_deferred_test.cpp)
+    target_link_libraries(dflash2_clear_deferred_test PRIVATE strata_engine)
+    add_test(NAME dflash2_clear_deferred_test COMMAND dflash2_clear_deferred_test)
+    set_tests_properties(dflash2_clear_deferred_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     # STRATA_MMQ_DIRECT: slot_guard / slot_room / slot_tail on the uniform and the sized cache, and the default
     # (no guard) sized layout unchanged
     add_executable(expert_cache_slot_guard_test tests/core/expert_cache_slot_guard_test.cpp)
