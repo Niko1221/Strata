@@ -733,7 +733,7 @@ class _HaloIgnoredSet(frozenset):
 STRATA_DFLASH2_FLAGS = ("--draft", "--draft-model", "--draft-fallback", "--draft-tap", "--draft-conf", "--draft-cap", "--mtp-draft-vocab")
 STRATA_SERVE_FLAGS = _HaloFlagDict({"--model": 1, "--native": 1, "--ple-gguf": 1, "--max-ctx": 1, "--max-context": 1, "--device": 1, "--gpu": 1, "--chunk": 1, "--max-tokens": 1, "--eos": 1,
                       "--vision": 1, "--vision-device": 1, "--vision-max-pixels": 1,
-                      "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1, "--mtp": 1, "--spec": 1, "--loop-adapter": 1, "--loop-passes": 1, "--loop": 1, "--loop-file": 1, "--loop-coda": 1, "--kv": 1, "--parallel": 1, "--batch": 1, "--slots": 1,
+                      "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1, "--mtp": 1, "--spec": 1, "--loop-adapter": 1, "--loop-passes": 1, "--loop": 1, "--loop-file": 1, "--loop-coda": 1, "--kv": 1, "--parallel": 1, "--batch": 1, "--slots": 1, "--elastic": 1,
                       **{k: 1 for k in STRATA_DFLASH2_FLAGS}})      # the Loop flags: only with a Loop ready for the build (serve strips them otherwise)
 #: `--kv` is in the table for when the host takes it, but passed ONLY when strata_kv_flag_ready() (KV_READY of the "strata" source); before that serve drops it with the usual one line (exit 2 otherwise)
 STRATA_SERVE_GATED = ("--kv", "--parallel", "--batch", "--slots", "--vision", "--vision-device", "--vision-max-pixels", *STRATA_DFLASH2_FLAGS)
