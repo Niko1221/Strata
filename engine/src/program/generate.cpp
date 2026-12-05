@@ -12083,7 +12083,7 @@ int main(int argc, char** argv) {
         if (!ok)
             std::fprintf(stderr, "strata: the K/V could not grow to %lld cells (%s)\n", (long long) target,
                          cudaGetErrorString(cudaGetLastError()));
-        else if (gave > 0 && on_residency_change)
+        else if (on_residency_change)
             on_residency_change("kvg_ensure", true);
         return ok;
     };
@@ -16509,15 +16509,33 @@ int main(int argc, char** argv) {
             for (int64_t l = 0; l < g.n_layers; ++l) lb[(size_t) l] = lay.blob_bytes(l);
             return lb;
         }();
+        const auto& full_profile_for_dummy = !profile_loaded.empty() ? profile_loaded
+                                             : (!profile_all.empty() ? profile_all : profile);
         const bool serve_profile_dummy = strata::core::profile_is_dummy_identity(
-            g.n_layers, g.n_expert, profile_loaded.empty() ? profile : profile_loaded);
+            g.n_layers, g.n_expert, full_profile_for_dummy);
         Clock::time_point snap_saved_at = Clock::time_point{};
         int64_t snap_last_res = -1;
         bool snap_err_logged = false;
         auto emit_residency_snapshot = [&](const char* reason, bool force) {
             if (o.expert_residency_snapshot.empty() || host_res.empty()) return;
+            const bool has_inflight = !pending.empty() || (astate == AState::SwapIn && !aswaps.empty());
+            std::vector<int32_t> eff_res_buf;
+            const std::vector<int32_t>* res_ptr = &host_res;
+            if (has_inflight) {
+                eff_res_buf = host_res;
+                for (const auto& p : pending)
+                    if ((size_t) p.first < eff_res_buf.size() && eff_res_buf[(size_t) p.first] < 0)
+                        eff_res_buf[(size_t) p.first] = p.second >= 0 ? p.second : 0;
+                if (astate == AState::SwapIn) {
+                    for (const ASwap& w : aswaps) {
+                        const size_t idx = (size_t) w.layer * (size_t) g.n_expert + (size_t) w.in;
+                        if (idx < eff_res_buf.size() && eff_res_buf[idx] < 0) eff_res_buf[idx] = 0;
+                    }
+                }
+                res_ptr = &eff_res_buf;
+            }
             int64_t res_now = 0;
-            for (int32_t r : host_res) res_now += (r >= 0 ? 1 : 0);
+            for (int32_t r : *res_ptr) res_now += (r >= 0 ? 1 : 0);
             const auto now = Clock::now();
             if (!force && res_now == snap_last_res && snap_saved_at != Clock::time_point{} &&
                 std::chrono::duration<double>(now - snap_saved_at).count() < 2.0)
@@ -16529,7 +16547,7 @@ int main(int argc, char** argv) {
                        ? ss.qsa_states[ss.qsa_primary()].n_slots * 4 : o.max_context);
             std::string serr;
             if (strata::core::write_residency_snapshot(
-                    o.expert_residency_snapshot, g.n_layers, g.n_expert, host_res, serve_layer_bytes, heat,
+                    o.expert_residency_snapshot, g.n_layers, g.n_expert, *res_ptr, serve_layer_bytes, heat,
                     slots_tot, cur_kv, kvg.on, !drive.d.usage.empty() || drive.d.fetch_admit > 0,
                     serve_profile_dummy, o.expert_profile, reason, serr)) {
                 snap_saved_at = now;
@@ -18079,6 +18097,7 @@ int main(int argc, char** argv) {
                 ++bt_adapt_rounds;
                 bt_adapt_swaps += (int64_t) pending.size();
                 apply_pending(true);   // the copies land and the tables follow (the next window plans from them)
+                emit_residency_snapshot("batch_adapt", false);
                 bt_adapt_wait += msd(wa, Clock::now());
             }
             strata::core::progress().busy.store(was_busy);
@@ -18959,6 +18978,7 @@ int main(int argc, char** argv) {
                     pipe_adapt_every = strata::program::batch_groups::pipe_adapt_next(pipe_adapt_every, (long long) pending.size(),
                                                                                       o.adapt_swaps);
                 apply_pending(true);   // the copies land and the tables follow (the next launch plans from them)
+                emit_residency_snapshot("pipe_adapt", false);
                 pa_ms += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
             }
             if (batch_telemetry_enabled) {
@@ -24731,6 +24751,7 @@ int main(int argc, char** argv) {
                 helper_bytes_before = bytes;
             }
         }
+        emit_residency_snapshot("exit", true);
         save_profile("exit");   // #477: QUIT, or the server closed stdin
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         kfdq_exit::g_stop.store(nullptr);   // the flag goes with this scope

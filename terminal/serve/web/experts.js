@@ -6,7 +6,7 @@
 "use strict";
 (function (root) {
   const POLL_MS = 30000, LIVE_POLL_MS = 4000, ROW_PX = 8;
-  let deps = {headers: () => ({})}, timer = null, heat = null, view = null, mode = "live";
+  let deps = {headers: () => ({})}, timer = null, heat = null, view = null, mode = "live", active = false, pollGen = 0;
 
   function init(d) { deps = {...deps, ...d}; }
   async function fetchHeat() {
@@ -101,7 +101,7 @@
       {cls: "experts-kpi--vram", label: "VRAM Resident", val: `${live.resident_count.toLocaleString()} / ${live.total_pairs.toLocaleString()} (${pct.toFixed(1)}%)`},
       {cls: live.offloaded_count > 0 ? "experts-kpi--ram" : "", label: "RAM Offloaded", val: `${live.offloaded_count.toLocaleString()}${live.ram_mib != null ? ` (${live.ram_mib} MiB)` : ""}`},
       {cls: "", label: "Active KV Context", val: `${(live.kv_cells || 0).toLocaleString()} tok${live.kv_grow_on ? " · Elastic" : ""}`},
-      {cls: "", label: "Adaptive Tier", val: `${live.adapt_active ? "ON" : "IDLE"}${live.profile_knapsack_default ? " · Knapsack" : ""}`},
+      {cls: "", label: "Adaptive Tier", val: live.adapt_active ? "ON" : "IDLE"},
     ];
     if (live.hit_rate != null) {
       const pcie = live.pcie_share ? ` (+${(live.pcie_share * 100).toFixed(1)}% PCIe)` : "";
@@ -146,7 +146,8 @@
         }
       }
       alertEl.className = "experts-alert experts-alert--info";
-      alertEl.textContent = `${live.offloaded_count.toLocaleString()} experts currently offloaded to RAM (lowest VRAM residency: L${String(minLayer).padStart(2, "0")} at ${minPct.toFixed(1)}%). ${live.adapt_active ? "Adaptive promotion is active for hot misses." : "Static profile placement active."}`;
+      const lowTxt = minPct <= 100 ? ` (lowest VRAM residency: L${String(minLayer).padStart(2, "0")} at ${minPct.toFixed(1)}%)` : "";
+      alertEl.textContent = `${live.offloaded_count.toLocaleString()} experts currently offloaded to RAM${lowTxt}. ${live.adapt_active ? "Adaptive promotion is active for hot misses." : "Static profile placement active."}`;
     }
   }
 
@@ -237,16 +238,23 @@
     draw();
     drawLayerBars();
   }
-  async function refresh() {
-    try { heat = await fetchHeat(); } catch (e) { heat = {error: String(e.message || e)}; }
+  async function refresh(gen) {
+    if (!active || !view || gen !== pollGen) return;
+    let nextHeat;
+    try { nextHeat = await fetchHeat(); } catch (e) { nextHeat = {error: String(e.message || e)}; }
+    if (!active || !view || gen !== pollGen) return;
+    heat = nextHeat;
     render();
-    schedulePoll();
+    schedulePoll(gen);
   }
-  function schedulePoll() {
-    if (!view) return;
+  function schedulePoll(gen) {
+    if (!active || !view || gen !== pollGen) return;
     if (timer) clearTimeout(timer);
     const ms = heat && heat.live ? LIVE_POLL_MS : POLL_MS;
-    timer = setTimeout(() => { if (!document.hidden) refresh(); else schedulePoll(); }, ms);
+    timer = setTimeout(() => {
+      if (!active || !view || gen !== pollGen) return;
+      if (!document.hidden) refresh(gen); else schedulePoll(gen);
+    }, ms);
   }
   function start(el) {
     view = el;
@@ -256,7 +264,9 @@
       canvas.addEventListener("mousemove", (ev) => {
         if (!heat || (!heat.rank && !heat.live)) return;
         const box = canvas.getBoundingClientRect();
-        const layers = heat.layers || heat.live.layers, experts = heat.experts || heat.live.experts;
+        const useLiveTip = !!(heat.live && (mode === "live" || !heat.rank));
+        const layers = useLiveTip ? heat.live.layers : (heat.layers || heat.live.layers);
+        const experts = useLiveTip ? heat.live.experts : (heat.experts || heat.live.experts);
         tip.textContent = tipFor(heat, cellAt(ev.clientX - box.left, ev.clientY - box.top, box.width, box.height, layers, experts));
       });
       canvas.addEventListener("mouseleave", () => { tip.textContent = ""; });
@@ -278,12 +288,14 @@
           draw();
         });
       }
-      root.addEventListener("resize", () => { if (timer) { draw(); drawLayerBars(); } });
+      root.addEventListener("resize", () => { if (active && view) { draw(); drawLayerBars(); } });
     }
     stop();
-    refresh();
+    active = true;
+    const gen = ++pollGen;
+    refresh(gen);
   }
-  function stop() { if (timer) clearTimeout(timer); timer = null; }
+  function stop() { active = false; ++pollGen; if (timer) clearTimeout(timer); timer = null; }
 
   const api = {init, probe, start, stop, shade, bitAt, heatU8At, cellAt, savedLine, tipFor, layerTipFor, POLL_MS, LIVE_POLL_MS};
   root.StrataExperts = api;

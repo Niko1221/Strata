@@ -225,7 +225,9 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     layer_split_of,
     layer_split_value,
     learned_profile_args,
+    is_auto_residency_snapshot,
     residency_snapshot_args,
+    unlink_auto_residency_snapshot,
     monitored_gpu,
     network_path,
     own_path_context_warning,
@@ -879,6 +881,12 @@ class StrataEngine:
         # retry_vram_args: the same start with no drafter (nodraft_retry_args), used instead when the engine ended because a card ran out of memory: swapping DFlash2 for
         # the MTP takes MORE memory from a card that is already short, so that direction is never taken then
         self.spawn = (exe, list(args), cwd, log, env, False, cpus)   # to start it again after it died (issue #27)
+        self._auto_residency_snapshot = (
+            args[args.index('--expert-residency-snapshot') + 1]
+            if '--expert-residency-snapshot' in args[:-1]
+            and is_auto_residency_snapshot(args[args.index('--expert-residency-snapshot') + 1])
+            else None
+        )
         # the all-cards split engine (sFNX, strata-split-N[-arch]): its GEN parser accepts fewer keys than Strata's engine (tests/split/test_split_gen_keys.py pins them)
         self.split_engine = os.path.basename(str(exe)).startswith("strata-split")
         self.hy4_engine = hy4_kind.is_hy4_exe(exe)     # the Hy4-Flash engine (serve/hy4_kind.py): one request at a time, no logprobs, no logit bias
@@ -3261,6 +3269,9 @@ class StrataEngine:
         """End the engine process: STOP + QUIT first (the engine frees its memory itself - unpinning tens of GB can take
         a while; ENGINE_QUIT_WAIT_S), then terminate (ENGINE_TERM_WAIT_S), then kill (ENGINE_KILL_WAIT_S).  Raises
         EngineStuck when it still runs after all three."""
+        if getattr(self, "_auto_residency_snapshot", None):
+            unlink_auto_residency_snapshot(self._auto_residency_snapshot)
+            self._auto_residency_snapshot = None
         if self.proc is None:
             return
         try:
@@ -8198,21 +8209,35 @@ def make_handler(svc: Service):
                         cfg = runconfig.load(svc.config_path) if svc.config_path else None
                     except (OSError, ValueError):
                         cfg = None
+                    eng = svc.engine
+                    if getattr(eng, "decode", None) is not None:
+                        eng = eng.decode
+                    elif isinstance(getattr(eng, "engines", None), list) and eng.engines:
+                        eng = eng.engines[0]
                     snap_path = None
-                    eng_args = getattr(svc.engine, "args", None)
+                    spawn_t = getattr(eng, "spawn", None)
+                    eng_args = spawn_t[1] if isinstance(spawn_t, tuple) and len(spawn_t) > 1 and isinstance(spawn_t[1], list) else getattr(eng, "args", None)
                     if isinstance(eng_args, list) and "--expert-residency-snapshot" in eng_args[:-1]:
                         snap_path = eng_args[eng_args.index("--expert-residency-snapshot") + 1]
-                    last = getattr(svc.engine, "last", None) or {}
-                    info = getattr(svc.engine, "info", None) or {}
+                    if getattr(eng, "batch", False) and isinstance(getattr(eng, "__dict__", None), dict):
+                        last = eng.__dict__.get("_last")
+                    else:
+                        last = getattr(eng, "last", None)
+                    info = getattr(eng, "info", None)
                     runtime = None
                     if isinstance(last, dict) or isinstance(info, dict):
-                        hits = last.get("hits") if isinstance(last, dict) else None
-                        look = last.get("lookups") if isinstance(last, dict) else None
+                        def _num(val):
+                            return val if isinstance(val, (int, float)) and not isinstance(val, bool) else None
+                        hits = _num(last.get("hits")) if isinstance(last, dict) else None
+                        look = _num(last.get("lookups")) if isinstance(last, dict) else None
+                        off = _num(last.get("offloaded")) if isinstance(last, dict) else None
+                        hr = (hits / look) if (hits is not None and look is not None and look > 0) else (_num(last.get("hit_rate")) if isinstance(last, dict) else None)
+                        pcie = (off / (look + off)) if (off is not None and look is not None and (look + off) > 0) else (_num(last.get("pcie_share")) if isinstance(last, dict) else None)
                         runtime = {
-                            "hit_rate": (hits / look) if (isinstance(hits, (int, float)) and isinstance(look, (int, float)) and look > 0) else last.get("hit_rate"),
-                            "pcie_share": last.get("pcie_share") if isinstance(last, dict) else None,
-                            "experts_streamed": last.get("experts_streamed") if isinstance(last, dict) else None,
-                            "expert_slots": info.get("expert_slots") if isinstance(info, dict) else None,
+                            "hit_rate": hr,
+                            "pcie_share": pcie,
+                            "experts_streamed": _num(last.get("experts_streamed")) if isinstance(last, dict) else None,
+                            "expert_slots": _num(info.get("expert_slots")) if isinstance(info, dict) else None,
                         }
                     self._json(*expert_heat.view(cfg, snapshot_path=snap_path, runtime=runtime))
                 return

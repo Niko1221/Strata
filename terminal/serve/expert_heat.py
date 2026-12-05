@@ -10,6 +10,7 @@ Backward compatibility: when no live snapshot is present and no `expert_profile_
 from __future__ import annotations
 
 import json
+import math
 import os
 import struct
 
@@ -87,16 +88,18 @@ def _load_snapshot(path: str | None) -> dict | None:
             except (TypeError, ValueError):
                 return default
 
-        if len(layer_bytes) == nl and len(layer_res) == nl:
+        clean_layer_bytes = [max(0, _safe_int(x)) for x in layer_bytes] if len(layer_bytes) == nl else []
+        clean_layer_res = [max(0, _safe_int(x)) for x in layer_res] if len(layer_res) == nl else []
+        if clean_layer_bytes and clean_layer_res:
             for l_idx in range(nl):
-                lb = max(0, _safe_int(layer_bytes[l_idx]))
-                lr = max(0, _safe_int(layer_res[l_idx]))
-                vram_bytes += lb * lr
-                total_bytes += lb * ne
+                vram_bytes += clean_layer_bytes[l_idx] * clean_layer_res[l_idx]
+                total_bytes += clean_layer_bytes[l_idx] * ne
+        raw_upd = data.get("updated_at")
+        clean_upd = float(raw_upd) if isinstance(raw_upd, (int, float)) and not isinstance(raw_upd, bool) and math.isfinite(raw_upd) else None
         res_cnt = max(0, _safe_int(data.get("resident_count")))
         enriched = {
             "version": _safe_int(data.get("version"), 1),
-            "updated_at": data.get("updated_at"),
+            "updated_at": clean_upd,
             "reason": str(data.get("reason") or "unknown"),
             "layers": nl,
             "experts": ne,
@@ -107,11 +110,10 @@ def _load_snapshot(path: str | None) -> dict | None:
             "kv_cells": max(0, _safe_int(data.get("kv_cells"))),
             "kv_grow_on": bool(data.get("kv_grow_on", False)),
             "adapt_active": bool(data.get("adapt_active", False)),
-            "profile_knapsack_default": bool(data.get("profile_knapsack_default", False)),
             "is_dummy_profile": bool(data.get("is_dummy_profile", False)),
             "profile_path": str(data.get("profile_path") or ""),
-            "layer_bytes": layer_bytes,
-            "layer_resident": layer_res,
+            "layer_bytes": clean_layer_bytes,
+            "layer_resident": clean_layer_res,
             "vram_mib": round(vram_bytes / (1024 * 1024), 1) if vram_bytes > 0 else None,
             "ram_mib": round(max(0, total_bytes - vram_bytes) / (1024 * 1024), 1) if total_bytes > 0 else None,
             "resident_bits_hex": bits_hex,
@@ -192,6 +194,11 @@ def view(cfg: dict | None, snapshot_path: str | None = None, runtime: dict | Non
                 else:
                     profile_body = {"saved_at": st.st_mtime, **parsed}
 
+    if live is not None and "layers" in profile_body and (
+        profile_body.get("layers") != live["layers"] or profile_body.get("experts") != live["experts"]
+    ):
+        # Drop stale STRP rank table from a different model geometry so live snapshot dimensions govern.
+        profile_body = {}
     body = {**head, **profile_body}
     if live is not None:
         live_out = dict(live)
@@ -202,7 +209,6 @@ def view(cfg: dict | None, snapshot_path: str | None = None, runtime: dict | Non
         if not live_out.get("is_dummy_profile") and "rank" in body and "layers" in body and "experts" in body:
             live_out["is_dummy_profile"] = is_dummy_identity_rank(body["rank"], body["layers"], body["experts"])
         body["live"] = live_out
-        if "layers" not in body:
-            body["layers"] = live_out["layers"]
-            body["experts"] = live_out["experts"]
+        body["layers"] = live_out["layers"]
+        body["experts"] = live_out["experts"]
     return 200, body

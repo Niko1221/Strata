@@ -247,15 +247,20 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
 
 bool profile_is_dummy_identity(int64_t n_layers, int64_t n_expert,
                                const std::vector<std::pair<int32_t, int32_t>>& ranked) {
-    if (n_layers <= 0 || n_expert <= 0) return false;
+    if (n_layers <= 0 || n_expert <= 0 || n_layers > 65535 || n_expert > 65535) return false;
     const size_t n = (size_t) (n_layers * n_expert);
-    if (ranked.size() != n) return false;
-    for (size_t i = 0; i < n; ++i) {
-        if (ranked[i].first != (int32_t) (i / (size_t) n_expert) ||
-            ranked[i].second != (int32_t) (i % (size_t) n_expert))
-            return false;
+    if (n <= 1 || ranked.size() != n) return false;
+    bool layer_major = true;
+    bool interleaved = true;
+    for (size_t i = 0; i < n && (layer_major || interleaved); ++i) {
+        if (layer_major && (ranked[i].first != (int32_t) (i / (size_t) n_expert) ||
+                            ranked[i].second != (int32_t) (i % (size_t) n_expert)))
+            layer_major = false;
+        if (interleaved && (ranked[i].first != (int32_t) (i % (size_t) n_layers) ||
+                            ranked[i].second != (int32_t) (i / (size_t) n_layers)))
+            interleaved = false;
     }
-    return true;
+    return layer_major || interleaved;
 }
 
 std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, int64_t n_expert,
@@ -1044,7 +1049,7 @@ bool write_residency_snapshot(const std::string& path,
                               const std::string& profile_path,
                               const char* reason,
                               std::string& err) {
-    if (path.empty() || n_layers <= 0 || n_expert <= 0) {
+    if (path.empty() || n_layers <= 0 || n_expert <= 0 || n_layers > 65535 || n_expert > 65535) {
         err = "write_residency_snapshot: invalid path or geometry";
         return false;
     }
@@ -1129,11 +1134,21 @@ bool write_residency_snapshot(const std::string& path,
     }
     bool ok = std::fwrite(body.data(), 1, body.size(), f) == body.size();
     ok = (std::fclose(f) == 0) && ok;
-    std::error_code ec;
-    if (ok) std::filesystem::rename(tmp, path, ec);
-    if (!ok || ec) {
-        std::filesystem::remove(tmp, ec);
-        err = "write_residency_snapshot: cannot write " + path;
+    std::error_code ren_ec;
+    if (ok) {
+        std::filesystem::rename(tmp, path, ren_ec);
+#if defined(_WIN32)
+        for (int attempt = 0; ren_ec && attempt < 3; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            ren_ec.clear();
+            std::filesystem::rename(tmp, path, ren_ec);
+        }
+#endif
+    }
+    if (!ok || ren_ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp, rm_ec);
+        err = "write_residency_snapshot: cannot write " + path + (ren_ec ? (": " + ren_ec.message()) : "");
         return false;
     }
     return true;

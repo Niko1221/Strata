@@ -202,5 +202,102 @@ class LiveResidency(unittest.TestCase):
         self.assertIn("Layer 01: 1/4 in VRAM (25.0%)", out["ltip"])
 
 
+
+
+class HardeningRegression(unittest.TestCase):
+    def test_stale_strp_shape_yields_to_live_snapshot(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            strp = d / "stale.bin"
+            strp.write_bytes(profile(4, 8, [(l, e) for l in range(4) for e in range(8)]))
+            snap = d / "live.json"
+            snap.write_text(json.dumps({
+                "version": 1,
+                "updated_at": 1700000000.0,
+                "reason": "startup",
+                "layers": 2,
+                "experts": 4,
+                "total_slots": 8,
+                "resident_count": 8,
+                "offloaded_count": 0,
+                "kv_cells": 8192,
+                "kv_grow_on": True,
+                "adapt_active": False,
+                "is_dummy_profile": False,
+                "layer_bytes": [1048576, 1048576],
+                "layer_resident": [4, 4],
+                "resident_bits_hex": "ff",
+                "heat_u8_hex": "",
+            }), encoding="utf-8")
+            code, body = expert_heat.view({"expert_profile_save": str(strp)}, snapshot_path=str(snap))
+            self.assertEqual(code, 200)
+            self.assertEqual((body["layers"], body["experts"]), (2, 4))
+            self.assertNotIn("rank", body)
+            self.assertNotIn("profile_knapsack_default", body["live"])
+
+    def test_residency_snapshot_args_unique_per_engine(self):
+        from serve.server_parts import engines as eng_mod
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = Path(td) / "strata"
+            fake_bin.write_bytes(b"ELF--expert-residency-snapshot\x00")
+            a1 = eng_mod.residency_snapshot_args({}, ["--serve"], exe=str(fake_bin))
+            a2 = eng_mod.residency_snapshot_args({}, ["--serve"], exe=str(fake_bin))
+            p1 = a1[a1.index("--expert-residency-snapshot") + 1]
+            p2 = a2[a2.index("--expert-residency-snapshot") + 1]
+            self.assertNotEqual(p1, p2)
+            self.assertTrue(eng_mod.is_auto_residency_snapshot(p1))
+            eng_mod.unlink_auto_residency_snapshot(p1)
+            eng_mod.unlink_auto_residency_snapshot(p2)
+
+    def test_http_endpoint_reads_spawn_args_and_batch_last_pcie_share(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            snap = d / "auto-snap.json"
+            snap.write_text(json.dumps({
+                "version": 1,
+                "updated_at": 1700000000.0,
+                "reason": "startup",
+                "layers": 2,
+                "experts": 4,
+                "total_slots": 8,
+                "resident_count": 7,
+                "offloaded_count": 1,
+                "kv_cells": 8192,
+                "kv_grow_on": True,
+                "adapt_active": True,
+                "is_dummy_profile": False,
+                "layer_bytes": [1048576, 1048576],
+                "layer_resident": [4, 3],
+                "resident_bits_hex": "7f",
+                "heat_u8_hex": "",
+            }), encoding="utf-8")
+
+            tok = ByteTokenizer()
+            class _SpawnBatchEngine(MockEngine):
+                def __init__(self):
+                    super().__init__(tok, "ok", max_context=4096)
+                    self.batch = True
+                    self.spawn = ("strata", ["--serve", "--expert-residency-snapshot", str(snap)], str(d), None, None, False, None)
+                    self.__dict__["_last"] = {"hits": 90, "lookups": 100, "offloaded": 25, "experts_streamed": 10}
+                    self.info = {"expert_slots": 8}
+
+                @property
+                def last(self):
+                    return {}  # simulates thread-local empty dict on HTTP GET thread
+
+            eng = _SpawnBatchEngine()
+            svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+            srv = serve(svc, port=0)
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{srv.server_port}/api/expert-heat", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(data["live"]["resident_count"], 7)
+                self.assertAlmostEqual(data["live"]["hit_rate"], 0.9, places=4)
+                self.assertAlmostEqual(data["live"]["pcie_share"], 25.0 / 125.0, places=4)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 if __name__ == "__main__":
     unittest.main()
