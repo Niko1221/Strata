@@ -228,6 +228,26 @@ def is_expert(name: str) -> bool:
     return name.startswith("blk.") and name.endswith(("_exps.weight",))
 
 
+# Qwen4exp stores four canonical tensor pairs fused into one tensor each.  The engine's readers split them into
+# row views at load time (include/strata/artifact/fused_split.hpp), so the pack carries no row for the fused name.
+FUSED = ("attn_qkv_gate.weight", "ssm_beta_alpha.weight",
+         "hc_attn_down_inject.weight", "hc_ffn_down_inject.weight")
+
+
+def is_fused(name: str) -> bool:
+    return name.endswith(FUSED)
+
+
+def block_layer(name: str):
+    """The layer number of a `blk.N.*` tensor, or None for a non-block tensor."""
+    if not name.startswith("blk."):
+        return None
+    try:
+        return int(name[4:name.index(".", 4)])
+    except ValueError:
+        return None
+
+
 def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
     """The pack form of one tensor the engine reads from dense.bin: (kind, stored bytes, destination bytes,
     record or None), or an error string.  `record` describes a conversion for conversions.json."""
@@ -276,12 +296,17 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
     return "2", data, len(data), rec
 
 
-def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
+def index_standalone(src, out, model: Model, compat_bf16: bool = False, trunk_layers: int = 0) -> int:
     """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
-    reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
+    reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF.
+    `trunk_layers` leaves a trailing MTP block (blk.N.* with N >= trunk_layers) out of the index: the engine decodes
+    only the trunk, and those tensors are not in the canonical table."""
     todo, problems = [], []
     for name, (g, t, mm, p) in model.where.items():
-        if is_expert(t.name) or t.name in NOT_IN_PACK:
+        if is_expert(t.name) or is_fused(t.name) or t.name in NOT_IN_PACK:
+            continue
+        layer = block_layer(t.name)
+        if trunk_layers and layer is not None and layer >= trunk_layers:
             continue
         if len(t.shape) > 2:
             print("tensor %s has %d dimensions; the index holds two" % (t.name, len(t.shape)))
@@ -431,11 +456,14 @@ def index_from_base(a, src, base, out, g, T, mm) -> int:
     return 0
 
 
-def expert_layout(model: Model, src: pathlib.Path):
+def expert_layout(model: Model, src: pathlib.Path, n_mtp: int = 0):
     """The pack's expert table: (layout rows, native_experts.txt text, n_expert, total bytes), or an error string.
     Each role is resolved by name in whichever shard holds it, and its offset is absolute in THAT shard: two
     shards do not start their data section at the same byte, so one role's data_start must not be used for
-    another's (per-role data_start as in #255, gopinath87607)."""
+    another's (per-role data_start as in #255, gopinath87607).
+
+    `n_mtp` in-file MTP blocks after the trunk (qwen4exp.nextn_predict_layers) are skipped: they have their own
+    layout and are not decoded by the trunk kernels, and the engine's expert table is trunk-only."""
     T = {n: w[1] for n, w in model.where.items()}
     exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight")]
     if not exps:
@@ -445,7 +473,10 @@ def expert_layout(model: Model, src: pathlib.Path):
     if any(int(T["blk.%d.ffn_gate_inp.weight" % l].shape[1]) != n_expert for l in range(n_layers)):
         return "the routers disagree on the expert count; a per-layer pruned model cannot be packed"
     layout, lines, offset, n_split = [], [], 0, 0
-    for l in range(n_layers):
+    n_trunk = n_layers - n_mtp
+    if n_trunk <= 0:
+        return "nextn_predict_layers %d leaves no trunk layer of %d" % (n_mtp, n_layers)
+    for l in range(n_trunk):
         names = ["blk.%d.ffn_%s_exps.weight" % (l, r) for r in ROLES]
         if any(n not in T for n in names):
             return "layer %d: missing %s" % (l, ", ".join(n for n in names if n not in T))
@@ -626,7 +657,18 @@ def main() -> int:
     if len(model.paths) > 1:
         print("model shards: " + ", ".join(p.name for p in model.paths))
     # ---- the expert table first: a model that cannot be packed is refused before any file of the pack changes
-    got = expert_layout(model, src)
+    # An in-file MTP block after the trunk (qwen4exp.nextn_predict_layers; Qwen4-35B-A3B has blk.40) is not
+    # decoded by the trunk kernels and has its own layout: keep it out of the expert table.
+    n_mtp = 0
+    for k, v in g.metadata.items():
+        if k.endswith(".nextn_predict_layers") and isinstance(v, int) and not isinstance(v, bool):
+            n_mtp = v
+    n_block = 0
+    for k, v in g.metadata.items():
+        if k.endswith(".block_count") and isinstance(v, int) and not isinstance(v, bool):
+            n_block = v
+    trunk = n_block - n_mtp if n_block and n_mtp else 0
+    got = expert_layout(model, src, n_mtp)
     if isinstance(got, str):
         print(got)
         return 1
@@ -708,7 +750,7 @@ def main() -> int:
         (out / "native_experts.txt").unlink(missing_ok=True)
         rc = index_from_base(a, src, base, out, g, {t.name: t for t in g.tensors}, mm)
     else:
-        rc = index_standalone(src, out, model, a.compat_bf16)
+        rc = index_standalone(src, out, model, a.compat_bf16, trunk)
     if rc:
         return rc
     if not (out / "tokenizer" / "vocab.json").exists() or not (out / "tokenizer" / "chat_template.jinja").exists():

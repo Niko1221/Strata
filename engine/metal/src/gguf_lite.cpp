@@ -2,6 +2,7 @@
 #include "gguf_lite.h"
 
 #include "ref_quant.h"
+#include "strata/artifact/fused_split.hpp"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -106,6 +107,30 @@ bool File::open(const std::string& p, std::string& err) {
         for (uint64_t d : t.shape) n *= d;
         t.bytes = n / ref::block_elems(t.type) * ref::block_bytes(t.type);
         tensors[t.name] = t;
+    }
+    // Qwen4exp stores four canonical tensor pairs fused into one tensor each (attn_qkv_gate, ssm_beta_alpha,
+    // hc_{attn,ffn}_down_inject).  The canonical layout wants the parts separately, so expose each as a row
+    // view of the fused bytes: same type, adjusted offset and slow-axis extent, no copy and no GGUF rewrite.
+    std::vector<std::string> fused;
+    for (const auto& kv : tensors) {
+        strata::artifact::FusedPart parts[2];
+        if (strata::artifact::fused_parts(kv.first, kv.second.shape, parts) == 2) fused.push_back(kv.first);
+    }
+    for (const std::string& name : fused) {
+        const Tensor t = tensors[name];
+        if (t.shape.size() != 2 || t.shape[1] == 0) continue;
+        const uint64_t row = t.bytes / t.shape[1];
+        strata::artifact::FusedPart parts[2];
+        if (strata::artifact::fused_parts(name, t.shape, parts) != 2) continue;
+        tensors.erase(name);
+        for (int i = 0; i < 2; ++i) {
+            Tensor p = t;
+            p.name = parts[i].name;
+            p.offset = t.offset + parts[i].first_row * row;
+            p.shape[1] = parts[i].rows;
+            p.bytes = parts[i].rows * row;
+            tensors[p.name] = p;
+        }
     }
     return true;
 }

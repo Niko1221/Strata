@@ -60,8 +60,10 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     num("ssm.inner_size", g.ssm_value_dim);
     num("full_attention_interval", g.qsa_interval);
     g.head_dim = key_length;
+    // An MTP block inside the model file (qwen4exp too: Qwen4-35B-A3B carries blk.40 and nextn_predict_layers=1;
+    // Qwen3.8-Flash-Next ships its MTP as a separate GGUF and has no such key, so this stays 0 there).
+    num("nextn_predict_layers", g.n_mtp_layers);
     if (family == strata::ModelFamily::Qwen35Moe) {
-        num("nextn_predict_layers", g.n_mtp_layers);
         // #6522: Ollama/llama.cpp GGUFs may encode attention.head_count_kv (and head_count) as a per-layer array
         // (e.g. [0,0,0,2] x 10); resolve via the shared helper so we never fall back to entry 0 or defaults.
         std::string per_err = strata::read_qwen35moe_layer_int(meta, "qwen35moe.attention.head_count", block_count,
@@ -132,7 +134,8 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
         {"hyper_connection.low_rank", g.hc_lr, c.hc_lr},
         {"expert_feed_forward_length", g.n_ff, c.n_ff},
         {"expert_shared_feed_forward_length", g.n_ff_shexp, c.n_ff_shexp},
-        {"the in-file MTP layers", g.n_mtp_layers, c.n_mtp_layers},
+        // The in-file MTP block is not pinned: the trunk kernels do not depend on it, and a file may carry one
+        // (Qwen4-35B-A3B: blk.40) that this build does not decode yet.  It is skipped, not refused.
     };
     for (const F& f : fields)
         if (f.got != f.want) {
@@ -275,7 +278,7 @@ inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g
     };
     for (const TensorWant& w : global_tensors(g))
         if (!check(w.name, w.shape)) return false;
-    for (int64_t l = 0; l < g.n_layers + g.n_mtp_layers; ++l)
+    for (int64_t l = 0; l < g.n_layers; ++l)   // the trunk: an in-file MTP block has its own layout and is skipped
         for (const TensorWant& w : layer_tensors(g, l))
             if (!check("blk." + std::to_string(l) + "." + w.name, w.shape)) return false;
     if (layout_table_complete(g)) {

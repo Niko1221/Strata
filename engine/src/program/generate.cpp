@@ -6059,7 +6059,9 @@ int main(int argc, char** argv) {
 
     strata::core::NativeDense native_dense;
     if (!o.native_dense_gguf.empty()) {
-        if (!native_dense.load(o.native_dense_gguf, wt, err, o.native_ple_key)) {
+        // Trunk only: an in-file MTP block (Qwen4-35B-A3B's blk.40) has its own layout and is not decoded, so
+        // NativeDense must not insist it is in the canonical table.
+        if (!native_dense.load(o.native_dense_gguf, wt, err, o.native_ple_key, 0, g.n_layers)) {
             std::fprintf(stderr, "strata generate: native dense projections: %s\n", err.c_str());
             return 1;
         }

@@ -818,6 +818,17 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;
 
+    // An MTP block inside the file (Qwen4-35B-A3B: block_count 41, nextn_predict_layers 1, blk.40): the trunk is
+    // block_count - nextn.  Qwen3.8-Flash-Next ships its MTP as a separate GGUF and has no such key, so nothing
+    // changes there.
+    if (f.get(p + "nextn_predict_layers")) {
+        int64_t mtp = 0;
+        if (!read_int("nextn_predict_layers", mtp, false)) return err;
+        if (mtp >= g.n_layers) return p + "nextn_predict_layers is not smaller than block_count";
+        g.n_mtp_layers = mtp;
+        g.n_layers -= mtp;
+    }
+
     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
     if (!read_int("attention.value_length", value_length, false) ||
         !read_int("expert_shared_feed_forward_length", ff_shexp, false))
@@ -855,7 +866,10 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
     // block) exactly on the full-attention layers.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
+        // One entry per trunk layer, and an in-file MTP block carries its own (unused here) entry: Qwen4-35B-A3B
+        // lists 41 for 40 trunk layers + blk.40.
+        if (v->type != MetaType::ARRAY || v->items.size() != v->count ||
+            (v->count != (uint64_t) g.n_layers && v->count != (uint64_t) (g.n_layers + g.n_mtp_layers)))
             return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
                    " layers";
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's
