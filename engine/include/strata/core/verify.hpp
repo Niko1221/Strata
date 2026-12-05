@@ -25,6 +25,7 @@
 
 #include "strata/core/expert_source.hpp"
 #include "strata/core/flag_order.hpp"
+#include "strata/core/host_graph_launch.hpp"   // #5042: the window launch off the serving thread
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 #ifdef STRATA_WITH_LOOP
@@ -40,6 +41,7 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <memory>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -643,6 +645,20 @@ private:
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     unsigned long long* rr_stats_ = nullptr;   ///< STRATA_ROUTE_RESIDENT's counters on device_ (#1578); null: none
     std::atomic<bool> released_{false};  ///< #267: release_gpu_waits ran (maybe on the watchdog thread): no more windows
+    /// #5042: the window graph's launcher (launch_window): inline, or on its persistent worker when the launch may block
+    /// (HIP, a graph that may not fit the hardware queue).  While a threaded launch is pending the stream cs_ is
+    /// locked by the runtime, so the serving code polls with window_query() and joins (window_launched) before it
+    /// syncs or enqueues on cs_.  Null until the first launch.
+    std::unique_ptr<GraphLauncher> launcher_;
+    std::map<cudaGraphExec_t, size_t> graph_nodes_;   ///< #5042: each instantiated graph's node count (launch_threaded)
+    bool launch_pending() const { return launcher_ != nullptr && launcher_->pending(); }
+    cudaError_t launch_window(cudaGraphExec_t graph, cudaGraphExec_t then = nullptr);
+    bool launch_would_thread(cudaGraphExec_t graph, cudaGraphExec_t then = nullptr) const;   ///< launch_window's choice
+    cudaError_t window_query();
+    cudaError_t window_launched();
+    cudaError_t window_sync();                       ///< window_launched, then cudaStreamSynchronize(cs_)
+    cudaError_t stream_op(std::function<cudaError_t()> fn);   ///< a cs_ operation behind a pending launch (its thread)
+    cudaError_t commit_launch(cudaGraphExec_t graph);         ///< stream_op(the commit graph)
     bool all_resident_ = false;           ///< 100% of experts in [lb_, le_) resident in VRAM: zero-doorbell graph
     /// #871: the zero-doorbell graph plans from the device residency table alone, so it is only right while every
     /// expert of the stage is in VRAM.  A prompt loan, a VRAM shrink or an adaptive swap marks some -1 for a while:
