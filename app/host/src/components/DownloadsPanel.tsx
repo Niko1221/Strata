@@ -8,10 +8,10 @@ import { bytesLabel, downloadAction, etaMinutes, isActive, speedLabel, useDownlo
 const STATE_WORDS: Record<DownloadItem['state'], string> = { queued: 'Queued', running: 'Downloading', verifying: 'Verifying', paused: 'Paused', done: 'Done', failed: 'Failed', cancelled: 'Cancelled' };
 
 /** One download: its name, the file in flight, a bar, the numbers (percent, size, speed, time left) and the buttons its state allows. */
-export function DownloadRow({ item, eta, onAction, busy }: { item: DownloadItem; eta?: string; onAction?: (action: 'pause' | 'resume' | 'cancel') => void; busy?: boolean }) {
+export function DownloadRow({ item, eta, onAction, busy, canPause = true, cancelWords = 'Cancel' }: { item: DownloadItem; eta?: string; onAction?: (action: 'pause' | 'resume' | 'cancel') => void; busy?: boolean; /** false: a download that cannot be paused (a model the Models page is preparing): Stop only. */ canPause?: boolean; cancelWords?: string }) {
     const verifying = item.phase === 'verifying' && item.state !== 'paused';
     const moving = item.state === 'running' || item.state === 'verifying';
-    const left = eta ?? (moving && !verifying ? etaLabel(etaMinutes(item.eta_s)) : '');
+    const left = eta ?? (moving && !verifying ? (etaMinutes(item.eta_s) !== null ? etaLabel(etaMinutes(item.eta_s)) : tr('Estimating…')) : '');
     const size = bytesLabel(item.total_bytes);
     /* One consistent line: while a file is being checked its bytes are all in ("0.9 GB downloaded") and only the check has a percent; a queued download has a size and no percent. */
     const numbers = verifying ? tr('{0} downloaded · verifying {1}%', [bytesLabel(item.done_bytes) || size, item.verify_percent ?? 0])
@@ -25,9 +25,9 @@ export function DownloadRow({ item, eta, onAction, busy }: { item: DownloadItem;
         <p className="small dl-row__numbers">{numbers}</p>
         {item.error && (item.state === 'failed' || item.state === 'paused') ? <p className="small muted">{item.error}</p> : null}
         {onAction ? <div className="dl-row__actions">
-            {moving || item.state === 'queued' ? <Btn size="sm" icon="pause" disabled={busy} onClick={() => onAction('pause')}>{tr("Pause")}</Btn> : null}
+            {canPause && (moving || item.state === 'queued') ? <Btn size="sm" icon="pause" disabled={busy} onClick={() => onAction('pause')}>{tr("Pause")}</Btn> : null}
             {item.state === 'paused' || item.state === 'failed' || item.state === 'cancelled' ? <Btn size="sm" icon="play" disabled={busy} onClick={() => onAction('resume')}>{tr("Resume")}</Btn> : null}
-            {item.state !== 'done' && item.state !== 'cancelled' ? <Btn size="sm" icon="x" disabled={busy} onClick={() => onAction('cancel')}>{tr("Cancel")}</Btn> : null}
+            {item.state !== 'done' && item.state !== 'cancelled' ? <Btn size="sm" icon="x" disabled={busy} onClick={() => onAction('cancel')}>{tr(cancelWords)}</Btn> : null}
         </div> : null}
     </li>;
 }
@@ -39,7 +39,7 @@ function PreparingRow({ job }: { job: NativeJob }) {
     const [stopping, setStopping] = useState(false);
     const item: DownloadItem = { id: `install:${job.id}`, title: job.model ?? job.family ?? tr('Your model'), state: 'running', percent: Math.round(progress?.percent ?? 0), done_bytes: (progress?.done_gb ?? 0) * 1e9,
         total_bytes: (progress?.total_gb ?? 0) * 1e9, speed_bps: 0, eta_s: null, phase: null, current: progress?.file ?? null, error: null, files: [] };
-    return <DownloadRow item={item} eta={eta} busy={stopping} onAction={action => { if (action === 'cancel') { setStopping(true); void nativeAction(`operations/${job.id}/cancel`).finally(() => setStopping(false)); } }}/>;
+    return <DownloadRow item={item} eta={eta} busy={stopping} canPause={false} cancelWords="Stop" onAction={action => { if (action === 'cancel') { setStopping(true); void nativeAction(`operations/${job.id}/cancel`).finally(() => setStopping(false)); } }}/>;
 }
 
 /** The Downloads list: everything that is downloading, queued or paused, then what finished. Reachable from any screen (the sidebar's Downloads). */

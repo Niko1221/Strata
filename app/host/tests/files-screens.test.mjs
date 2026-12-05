@@ -87,6 +87,30 @@ test('a paused download can be resumed or cancelled, a finished one has no butto
   assert.doesNotMatch(row({ state: 'queued', speed_bps: 0, eta_s: null }), /MB\/s/);
 });
 
+test('a running download with no speed to go by yet says Estimating, never a time', () => {
+  const html = row({ eta_s: null, speed_bps: 4e6 });
+  assert.match(html, /62% · 15 GB \/ 25 GB · 4\.0 MB\/s · Estimating…/);
+  assert.doesNotMatch(html, /min left|h left/);
+});
+
+test('a row that cannot be paused offers Stop and no Pause or Resume', () => {
+  const html = renderToStaticMarkup(React.createElement(DownloadRow, { item: item(), onAction() {}, canPause: false, cancelWords: 'Stop' }));
+  assert.doesNotMatch(html, /Pause|Resume/);
+  assert.match(html, />Stop</);
+  assert.doesNotMatch(html, /Cancel/);
+  const normal = row();
+  assert.match(normal, /Pause/);
+  assert.match(normal, /Cancel/);
+});
+
+test('the model the Models page is preparing is listed as Stop only, wired to the install job and never to a pause', async () => {
+  const { readFileSync } = await import('node:fs');
+  const source = readFileSync(resolve(root, 'src/components/DownloadsPanel.tsx'), 'utf8');
+  assert.match(source, /<DownloadRow item=\{item\} eta=\{eta\} busy=\{stopping\} canPause=\{false\} cancelWords="Stop"/);
+  assert.match(source, /if \(action === 'cancel'\)[^}]*operations\/\${job\.id}\/cancel/);   // only the stop reaches the install job
+  assert.doesNotMatch(source.slice(source.indexOf('function PreparingRow'), source.indexOf('export function DownloadsList')), /downloadAction\(/);
+});
+
 test('sizes, speeds and times in the words of the Models page', () => {
   assert.equal(bytesLabel(24.7e9), '25 GB');
   assert.equal(bytesLabel(2.5e9), '2.5 GB');
