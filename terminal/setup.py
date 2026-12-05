@@ -10519,6 +10519,21 @@ def _multi_gpu_cards(multi, gpu, hip, amd) -> list[dict]:
     return out
 
 
+def _qwen4_strata_card(a, gpu, cards) -> int:
+    """The one card a Qwen4 .strata build runs on: the Main card when roles name one, else the card setup chose.  The .strata engine (strata-q4-lite) has no
+    layer split, so two cards named for it never turn into a Helper that holds nothing (#8000)."""
+    from strata_control import gpu_roles as GR
+    roles = GR.parse_saved(getattr(a, "_roles", None)) if isinstance(getattr(a, "_roles", None), dict) else None
+    if roles:
+        mains = [int(i) for i, r in roles.items() if r == "main"]
+        if mains:
+            return mains[0]
+    idx = int((gpu or {}).get("index", cards[0]["index"] if cards else 0))
+    if cards and idx not in {int(c["index"]) for c in cards}:
+        return int(cards[-1]["index"])
+    return idx
+
+
 def hy4_have(a, dst: Path) -> bool:
     if not dst.is_file():
         return False
@@ -11461,7 +11476,7 @@ def qwen4_gguf_mtp_rt(folder: Path) -> Path | None:
     return rt
 
 
-def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, vision, mtp_mode, effort, loop_on, ple_asked, kv=None):
+def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, vision, mtp_mode, effort, loop_on, ple_asked, kv=None, multi=None):
     """Steps 2-7 for a GGUF build of Qwen4-35B-A3B (`model`: UD-Q4_K_XL, UD-IQ4_XS or UD-IQ3_XXS, Unsloth's quants, community-supported), run by the same engine of the shape q4_lite: the two shards (shard 2 holds
     the PLE table, the same file for every quant: no separate PLE download), the picture reader and the MTP drafter when wanted, the trunk view and the pack prepared at install, the engine arguments from
     qwen4_family.gguf_engine_args (the same for every quant)."""
@@ -11566,14 +11581,22 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_rt)
         cfg[qwen4_family.MTP_MODE_KEY] = "on" if mtp_mode == "on" else "auto"
         cfg[qwen4_family.MTP_SPEC_CONFIG_KEY] = spec_k
+    multi_cards = _multi_gpu_cards(multi, gpu, hip, amd)                       # the GGUF build's engine splits its layers across every card named here (#8011)
     if isinstance(getattr(a, "_roles", None), dict):
         from strata_control import gpu_roles as GR
-        rcards = getattr(a, "_roles_cards", None) or [gpu]
+        rcards = getattr(a, "_roles_cards", None) or (multi_cards if len(multi_cards) >= 2 else [gpu])
         cfg.update(GR.mirror(GR.parse_saved(a._roles) or a._roles, rcards))
+        cfg["gpus_asked"] = True
+    elif len(multi_cards) >= 2:
+        cfg["gpu"] = [int(c["index"]) for c in multi_cards]
+        cfg["gpu_order"] = "as_given"
         cfg["gpus_asked"] = True
     elif gpu.get("count", 1) > 1 or a.gpu is not None:
         cfg["gpu"] = gpu["index"]
         cfg["gpus_asked"] = True
+    if isinstance(cfg.get("gpu"), list) and len(cfg["gpu"]) > 1:               # several cards: the server passes --layer-split (server.py layer_split_of)
+        cfg["layer_split"] = getattr(a, "layer_split", None) or "auto"
+        ok(f"layer split across GPUs {', '.join(str(i) for i in cfg['gpu'])} ({cfg['layer_split']})")
     if a.host:
         cfg["host"] = a.host
     if a.api_key:
@@ -11902,6 +11925,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     backend = qwen4_backend(a, hip)
     qwen4_pick_engine(a, gpu, hip, backend)
     vram_gib, ram_gib, unified = hy4_pc(gpu, ram)
+    multi_cards = _multi_gpu_cards(multi, gpu, hip, amd)
     vision = qwen4_vision_wanted(a)
     mtp_mode = qwen4_mtp_mode(a)
     effort = qwen4_effort(a)
@@ -11952,7 +11976,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     own = bool(getattr(a, "gguf_dir", None))
     if qwen4_family.is_gguf_build(model):              # the fourth build: Unsloth's GGUF, prepared at install (its own steps 2-7 below)
         return install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, model=model, ctx=ctx, tag=tag, folder=folder, own=own, backend=backend, vram_gib=vram_gib, ram_gib=ram_gib,
-                                  unified=unified, vision=vision, mtp_mode=mtp_mode, effort=effort, loop_on=loop_on, ple_asked=ple_asked, kv=kv)
+                                  unified=unified, vision=vision, mtp_mode=mtp_mode, effort=effort, loop_on=loop_on, ple_asked=ple_asked, kv=kv, multi=multi)
     if qwen4_family.uses_metal_converter(model, backend):         # a .strata tier on a Mac: converted at install, runs on `strata` (Q4-METAL's flow: install_qwen4_metal)
         return install_qwen4_metal(a, family, fam, gpu, port, adopted, model=model, ctx=ctx, tag=tag, folder=folder, own=own, vram_gib=vram_gib, ram_gib=ram_gib, unified=unified, mtp_mode=mtp_mode,
                                    effort=effort, ple_asked=ple_asked, kv=kv, vision=vision, loop_on=loop_on)
@@ -12042,7 +12066,14 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     if mtp_path is not None:
         cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_path)
         cfg[qwen4_family.MTP_MODE_KEY] = "on" if mtp_mode == "on" else "auto"        # "on" forces it, "auto" lets the engine decide
-    if isinstance(getattr(a, "_roles", None), dict):
+    if len(multi_cards) >= 2:                                    # a .strata tier: one card, said once (the standalone engine has no layer split, #8000)
+        card = _qwen4_strata_card(a, gpu, multi_cards)
+        cfg["gpu"] = card
+        cfg["gpus_asked"] = True
+        name = next((str(c.get("name")) for c in multi_cards if int(c["index"]) == card), None)
+        say(f"  A .strata build runs on one card (its engine, strata-q4-lite, has no layer split): using GPU {card}"
+            + (f" {name}" if name else "") + ". The UD-Q4_K_XL GGUF build of the same model runs both cards.")
+    elif isinstance(getattr(a, "_roles", None), dict):
         from strata_control import gpu_roles as GR
         rcards = getattr(a, "_roles_cards", None) or [gpu]
         cfg.update(GR.mirror(GR.parse_saved(a._roles) or a._roles, rcards))

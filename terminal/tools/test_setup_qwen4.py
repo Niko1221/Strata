@@ -259,11 +259,17 @@ class Install(unittest.TestCase):
             arch = kw.pop("arch", "86")
             ram = kw.pop("ram", 64)
             vram = kw.pop("vram_gb", 24.0)
+            multi = kw.pop("multi", False)
+            roles = kw.pop("roles", None)
+            roles_cards = kw.pop("roles_cards", None)
             unified = backend == "metal"
             written, says, fetched = {}, [], []
             gpu = {"index": 0, "name": "Test card", "vram_gb": vram, "count": 1, "arch": arch}
             a = ns(context=kw.pop("context", 65536), models_dir=str(root / "models"), rope_scaling=None, rope_scale=None, kv=kw.pop("kv", None), resident_budget_gib=None, low_ram=None,
                    backend=None, gpu=None, host=None, api_key=None, browser=None, no_start=True, **kw)
+            if roles is not None:
+                a._roles = roles
+                a._roles_cards = roles_cards
             eng = root / "engine"
             eng.mkdir()
             tok = root / "data" / "packs" / "tok"
@@ -283,7 +289,7 @@ class Install(unittest.TestCase):
                            qwen4_tokenizer_dir=lambda *x, **y: tok, qwen4_fetch=fake_fetch, qwen4_backend=lambda *x, **y: backend,
                            hy4_pc=(lambda g, r: (None, float(r), True)) if unified else (lambda g, r: (g.get("vram_gb"), float(r), False)), explicit_args=lambda a: [])
             with mock.patch.multiple(setup, **patches):
-                rc = setup.install_qwen4(a, "qwen4-35b-a3b", gpu, backend == "hip", [], None, False, 8080, ram, None)
+                rc = setup.install_qwen4(a, "qwen4-35b-a3b", gpu, backend == "hip", [], None, multi, 8080, ram, None)
             return rc, written, says, fetched, root
 
     @mock.patch.dict(qwen4_family.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
@@ -360,6 +366,21 @@ class Install(unittest.TestCase):
         self.assertTrue(any(s.startswith("warn") and "RDNA 3" in s for s in says), says)
         # (a Mac: the .strata tiers are converted at install and run on `strata`: tools/test_setup_qwen4_mac.py)
         self.assertNotIn("backend", self.run_install()[1]["cfg"])               # NVIDIA: nothing extra
+
+    def test_two_cards_named_for_a_strata_build_use_the_main_one_and_say_why(self):
+        cards = [{"index": 0, "name": "Card A", "vram_gb": 24.0}, {"index": 1, "name": "Card B", "vram_gb": 24.0}]
+        rc, w, says, _, _ = self.run_install(model="Balanced", multi=cards, roles={"0": "helper", "1": "main"}, roles_cards=cards)
+        self.assertEqual(rc, 0)
+        cfg = w["cfg"]
+        self.assertEqual(cfg["gpu"], 1)                                           # Main, never the Helper the engine would otherwise run on
+        self.assertNotIn("layer_split", cfg)                                      # strata-q4-lite has no split: never promised
+        self.assertTrue(any("one card" in s and "strata-q4-lite" in s and "GPU 1" in s for s in says), says)
+
+    def test_two_cards_named_without_roles_keep_the_card_setup_chose(self):
+        cards = [{"index": 0, "name": "Card A", "vram_gb": 24.0}, {"index": 1, "name": "Card B", "vram_gb": 24.0}]
+        _, w, says, _, _ = self.run_install(model="Balanced", multi=cards)
+        self.assertEqual(w["cfg"]["gpu"], 0)
+        self.assertTrue(any("one card" in s for s in says), says)
 
     def test_a_pc_that_cannot_hold_the_build_is_told_not_refused(self):
         rc, w, says, _, _ = self.run_install(model="Ultra", vram_gb=12.0, ram=16)
@@ -479,10 +500,16 @@ class GgufBuild(unittest.TestCase):
             vram = kw.pop("vram_gb", 24.0)
             ram = kw.pop("ram", 64)
             model = kw.pop("model", "UD-Q4_K_XL")
+            multi = kw.pop("multi", None)
+            roles = kw.pop("roles", None)
+            roles_cards = kw.pop("roles_cards", None)
             written, says, ran, downloaded = {}, [], [], []
             gpu = {"index": 0, "name": "Test card", "vram_gb": vram, "count": 1, "arch": "86"}
             a = ns(model=model, context=65536, models_dir=str(root / "models"), rope_scaling=None, rope_scale=None, kv=kw.pop("kv", None), resident_budget_gib=None, low_ram=None,
                    backend=None, gpu=None, host=None, api_key=None, browser=None, no_start=True, **kw)
+            if roles is not None:
+                a._roles = roles
+                a._roles_cards = roles_cards
             eng = root / "engine"
             eng.mkdir()
             (eng / setup.VEXE).write_bytes(b"vision")           # the picture reader program of the engine package
@@ -524,7 +551,7 @@ class GgufBuild(unittest.TestCase):
                     mock.patch.dict(qwen4_family.GGUF_QUANTS[model], quant_row), qwen4_switch(False):
                 if source:
                     os.environ[qwen4_family.SOURCE_ENV] = "https://example.invalid/x"
-                rc = setup.install_qwen4(a, "qwen4-35b-a3b", gpu, False, [], None, False, 8080, ram, None)
+                rc = setup.install_qwen4(a, "qwen4-35b-a3b", gpu, False, [], None, multi, 8080, ram, None)
             return rc, written, says, ran, downloaded, root
 
     def test_the_family_lists_six_builds_and_the_rule_never_recommends_an_unsloth_quant(self):
@@ -563,6 +590,26 @@ class GgufBuild(unittest.TestCase):
         self.assertFalse(any("mtp-Qwen4-35B-A3B-Q8_0" in u for u in downloaded), downloaded)
         self.assertTrue(all(u.startswith(f"https://huggingface.co/{qwen4_family.GGUF_REPO}/resolve/") for u in downloaded), downloaded)
         self.assertTrue(any("no pinned size or SHA-256" in s for s in says), says)     # nothing is verified by hash yet: said plainly
+
+    def test_two_cards_are_written_as_a_layer_split(self):
+        cards = [{"index": 0, "name": "Card A", "vram_gb": 24.0}, {"index": 1, "name": "Card B", "vram_gb": 24.0}]
+        rc, w, says, ran, downloaded, root = self.run_install(multi=cards)
+        self.assertEqual(rc, 0)
+        cfg = w["cfg"]
+        self.assertEqual(cfg["gpu"], [0, 1])                                      # #8011: setup used to write "gpu": 0 and drop the second card
+        self.assertEqual(cfg["gpu_order"], "as_given")
+        self.assertEqual(cfg["layer_split"], "auto")                              # serve passes --layer-split auto to the q4_lite engine
+        self.assertTrue(cfg["gpus_asked"])
+        self.assertTrue(any("layer split across GPUs 0, 1" in s for s in says), says)
+
+    def test_two_cards_with_roles_split_across_the_main_and_helpers(self):
+        cards = [{"index": 0, "name": "Card A", "vram_gb": 24.0}, {"index": 1, "name": "Card B", "vram_gb": 24.0}]
+        rc, w, says, ran, downloaded, root = self.run_install(multi=cards, roles={"0": "helper", "1": "main"}, roles_cards=cards)
+        self.assertEqual(rc, 0)
+        cfg = w["cfg"]
+        self.assertEqual(cfg["gpu"], [0, 1])                                      # Helpers first, Main last: the engine's stage order
+        self.assertEqual(cfg["gpu_roles"], {"0": "helper", "1": "main"})
+        self.assertEqual(cfg["layer_split"], "auto")
 
     def test_each_quant_installs_with_the_same_flow_and_its_own_files(self):
         for quant in ("UD-IQ4_XS", "UD-IQ3_XXS"):
