@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { useApp } from '../../core/store';
 import { fmt } from '../../core/format';
 import { Badge } from '../../ui/Badge';
@@ -10,7 +11,7 @@ import { MachineModeControl } from '../machineguard/MachineModeControl';
 import { CapControl } from '../machineguard/CapControl';
 import { useMachineGuardState } from '../machineguard/useMachineGuardState';
 import { useTelemetry } from '../../core/telemetry';
-import { setMachineGuardSettings } from '../../core/host';
+import { linkOpenCode, opencodeStatus, setMachineGuardSettings, unlinkOpenCode, type OpenCodeStatus } from '../../core/host';
 import type { Theme } from '../../core/types';
 
 export function SettingsScreen() {
@@ -34,6 +35,41 @@ export function SettingsScreen() {
       else if (!state.powerStarting) toast('Power watching stopped.', 'info');
     } catch {
       toast('The host is not reachable, so power watching cannot change.', 'warn');
+    }
+  };
+
+  const [ocStatus, setOcStatus] = useState<OpenCodeStatus | null>(null);
+  const [ocBusy, setOcBusy] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void opencodeStatus().then((s) => { if (!cancelled && s) setOcStatus(s); });
+    return () => { cancelled = true; };
+  }, []);
+
+  const linkOpenCodeNow = async () => {
+    setOcBusy(true);
+    try {
+      const result = await linkOpenCode();
+      setOcStatus({ configPath: result.configPath, linked: true, models: result.models });
+      toast(`Linked ${result.models.length} model${result.models.length === 1 ? '' : 's'} to OpenCode as provider "strata". Restart OpenCode to pick it up.`, 'success');
+    } catch (error) {
+      toast(error instanceof Error ? error.message : 'The models could not be linked to OpenCode.', 'danger');
+    } finally {
+      setOcBusy(false);
+    }
+  };
+
+  const unlinkOpenCodeNow = async () => {
+    setOcBusy(true);
+    try {
+      await unlinkOpenCode();
+      setOcStatus((s) => (s ? { ...s, linked: false, models: [] } : s));
+      toast('Removed the "strata" provider from OpenCode. Your other providers are untouched.', 'success');
+    } catch (error) {
+      toast(error instanceof Error ? error.message : 'The provider could not be removed.', 'danger');
+    } finally {
+      setOcBusy(false);
     }
   };
 
@@ -159,6 +195,27 @@ export function SettingsScreen() {
             {consent !== 'denied' ? <Button variant="ghost" onClick={() => { setConsent('denied'); updateSettings({ thermalPrompted: true }); toast('Using thermal pressure only.', 'info'); }}>Use pressure only</Button> : null}
           </div>
           <p className="fine">The password goes to macOS, not to The Strats. A dismissed prompt changes nothing. macOS may not expose a die sensor at all on recent Apple silicon; the card says so instead of inventing a number.</p>
+        </Card>
+
+        <Card>
+          <CardHead
+            title="OpenCode"
+            hint="Use this Mac's models inside OpenCode"
+            icon={<Icon name="command" size={18} />}
+            action={<Badge tone={ocStatus?.linked ? 'accent' : 'muted'} dot>{ocStatus ? (ocStatus.linked ? 'linked' : 'not linked') : 'checking…'}</Badge>}
+          />
+          <p className="fine">
+            {ocStatus
+              ? ocStatus.linked
+                ? `Linked · ${ocStatus.models.length} model${ocStatus.models.length === 1 ? '' : 's'} (${ocStatus.models.join(', ') || 'none'}) · ${ocStatus.configPath}`
+                : `Not linked · would write ${ocStatus.configPath}`
+              : 'Checking the OpenCode config…'}
+          </p>
+          <div className="row-actions">
+            <Button variant="primary" icon="command" loading={ocBusy} onClick={() => void linkOpenCodeNow()}>Link models to OpenCode</Button>
+            <Button variant="ghost" loading={ocBusy} disabled={!ocStatus?.linked} onClick={() => void unlinkOpenCodeNow()}>Unlink</Button>
+          </div>
+          <p className="fine">Adds one <code>strata</code> provider pointing at this app's local API (<code>127.0.0.1:47837/v1</code>) with every installed model. Your other providers and settings stay untouched, a timestamped backup is written first, and an invalid config is refused rather than overwritten. Restart OpenCode after linking so it picks the models up. A model answers in OpenCode while it is loaded here.</p>
         </Card>
 
         <Card>

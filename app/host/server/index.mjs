@@ -80,6 +80,7 @@ import { createRuntimeModels } from './runtime-models.mjs';
 import { createNativeControl } from './native-control.mjs';
 import { createMachineGuard } from './machine-guard.mjs';
 import { qwen4Status, stopQwen4Process } from './qwen4-status.mjs';
+import { linkOpenCode, opencodeStatus, unlinkOpenCode } from './opencode-link.mjs';
 import { nativeUnloadPlan } from './storage-check.mjs';
 import { installBundledEngine, cleanupAfterInstall } from './bundled-engine.mjs';
 import { systemLocale } from './region.mjs';
@@ -1496,6 +1497,20 @@ async function api(req, res, path, method, url) {
   if (path === '/api/qwen4/stop' && method === 'POST') {
     const body = await readBody(req);
     try { return json(res, 200, await stopQwen4Process(body?.pid)); }
+    catch (err) { return error(res, 400, err.message); }
+  }
+  if (path === '/api/opencode/status' && method === 'GET') return json(res, 200, opencodeStatus());
+  if (path === '/api/opencode/link' && method === 'POST') {
+    try {
+      const st = native.state();
+      const byId = new Map();
+      for (const m of st?.installed?.models ?? []) if (m?.model) byId.set(m.model, { id: m.model, name: m.model_name || m.model });
+      for (const i of st?.instances ?? []) { const id = i.apiModelId || i.model; if (id && !byId.has(id)) byId.set(id, { id, name: i.label || id }); }
+      return json(res, 200, { ...linkOpenCode([...byId.values()], `http://127.0.0.1:${PORT}/v1`), baseURL: `http://127.0.0.1:${PORT}/v1` });
+    } catch (err) { return error(res, 400, err.message); }
+  }
+  if (path === '/api/opencode/unlink' && method === 'POST') {
+    try { return json(res, 200, unlinkOpenCode()); }
     catch (err) { return error(res, 400, err.message); }
   }
   if (path === '/api/machine-guard/state' && method === 'GET') return json(res, 200, machineGuard.snapshot());
