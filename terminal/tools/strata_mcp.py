@@ -1261,6 +1261,14 @@ class Strata:
         except Exception:                               # noqa: BLE001 - no engine, an unknown component, a damaged folder: missing
             return False
 
+    def config_context(self, cfg: dict) -> int | None:
+        """The context a run config was written with, in every engine's spelling (strata_control/run_context.py, #7981: Qwen4's .strata tiers
+        write --max-ctx, which this read as no context)."""
+        if str(self.src) not in sys.path:
+            sys.path.insert(0, str(self.src))
+        from strata_control import run_context
+        return run_context.context_tokens(cfg)
+
     def describe_config(self, path: Path, usage: dict | None = None) -> dict:
         cfg = self.read_config(path)
         a = cfg.get("args") if isinstance(cfg.get("args"), list) else []
@@ -1283,7 +1291,7 @@ class Strata:
         own_usage = (usage or self.disk_usage())["models"].get(tag) or {"gb": 0.0, "bytes": 0, "shared_bytes": 0}
         plan = self.removal_plan(path)
         return {"model": tag, "config": path.name, "model_name": cfg.get("model_name"),
-                "context": (lambda c: int(c) if str(c or "").isdigit() else None)(val("--max-context") or (val("--context") if cfg.get("arch") == "hy4-flash" else None) or (val("--ctx") if cfg.get("arch") in ("ling32", "qwen4exp_q4_lite") else None)),
+                "context": self.config_context(cfg),
                 "kv": val("--kv") or (cfg.get("kv") if cfg.get("arch") == "hy4-flash" else None), "images": ("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict)
                 else ("gpu" if hy4_flash_shard else "on" if val("--vision") else "off"),
                 "port": cfg.get("port", self.default_port()), "host": cfg.get("host", "127.0.0.1"),
