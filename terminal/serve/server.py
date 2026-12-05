@@ -4144,11 +4144,12 @@ def conversation_cache_min_tokens_args(args: list[str], exe: str | None = None) 
 
 def conversation_cache_budget_args(args: list[str], exe: str | None, announce: bool = True) -> list[str]:
     """#7044: on a PC with a lot of RAM the conversation cache is sized from it, not capped at the engine's 8 GiB: the
-    engine's own `--conversation-cache-mib N` (an option it has had since #3493), only for an engine program that has it, only when the start sets none of the cache's options itself, and
+    engine's own `--conversation-cache-mib N` (an option it has had since #3493), only for an engine program whose help says it sizes the
+    cache itself up to that cap (the SYCL engine's default is 0 = off), only when the start sets none of the cache's options itself, and
     only when N is above 8 GiB (strata_control/conversation_cache_size.py).  STRATA_NO_AUTO_CONVERSATION_CACHE=1 leaves it to the engine."""
-    if not exe or engine_has_text(exe, b"--conversation-cache-mib") is not True:
-        return args
     from strata_control import conversation_cache_size
+    if not exe or engine_has_text(exe, conversation_cache_size.ENGINE_SIZES_ITS_OWN.encode()) is not True:
+        return args
     return conversation_cache_size.args_with_budget(args, say=(lambda text: print(f"[strata] {text}", flush=True)) if announce else None)
 
 
