@@ -50,6 +50,11 @@ void set_env(const char* k, const char* v) {
 }  // namespace
 
 namespace strata::core {
+VmmDeviceGuard::VmmDeviceGuard(int device) : device_(device) {}
+VmmDeviceGuard::~VmmDeviceGuard() = default;
+bool VmmDeviceGuard::enter() { return ok_; }
+bool VmmDeviceGuard::finish(bool result) { return result && ok_; }
+
 bool vmm_available() { return true; }
 uint64_t vmm_granularity() { return kSimGran; }
 VmmChunk vmm_chunk_new() {
