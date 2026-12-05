@@ -33,6 +33,7 @@
 #include "strata/pipeline_auto.hpp"
 #include "strata/sycl_doorbell.hpp"
 #include "strata/core/arch_defaults.hpp"
+#include "strata/core/adapt_coverage_rules.hpp"
 #include "strata/core/dma_batch.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/geometry.hpp"
@@ -8791,7 +8792,7 @@ int main(int argc, char **argv) try {
         if (all_experts_on_gpus && !all_experts_resident && o.adapt_every > 0 && o.adapt_swaps > 0)
             std::fprintf(stderr, "strata generate: every expert is on a GPU (primary + helper/peer caches); "
                                  "adaptive tier off\n");
-        if (o.adapt_every > 0 && o.adapt_swaps > 0 && !all_experts_on_gpus)
+        if (strata::core::adapt_cache_tracking_allowed(!host_res.empty(), o.adapt_every, o.adapt_swaps) && !all_experts_on_gpus)
             drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         PcieAuto pcie_auto;
         if (o.pcie_frac_auto && !all_experts_resident && o.batch == 0 && n_stages == 1) {
@@ -13856,7 +13857,8 @@ int main(int argc, char **argv) try {
         const int64_t files0 = src.file_reads(), ram0 = src.ram_reads();
         const uint64_t fbytes0 = src.file_blob_bytes(), fall0 = src.file_read_bytes();
         const double fms0 = src.file_ms();
-        if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        if (strata::core::adapt_cache_tracking_allowed(!host_res.empty(), o.adapt_every, o.adapt_swaps))
+            drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         int64_t swaps_total = 0;
         double ms_adapt = 0;
         dpct::queue_ptr adapt_stream = &dpct::get_in_order_queue();
