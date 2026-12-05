@@ -80,12 +80,59 @@ def _canonical_answer(text: str) -> str:
     return _FUNCTION.sub(lambda m: m.group(1) + _PARAMETER.sub("", m.group(2)) + "".join(sorted(_PARAMETER.findall(m.group(2)))) + m.group(3), flat)
 
 
-def splice_resident(prompt: list, resident: list, *, im_start: int, im_end: int, think_end: int, assistant: list, decode, user=None) -> list:
+def _same_value(a, b) -> bool:
+    """Two argument values as a client's JSON carries them: a boolean only equals a boolean, numbers by value (120 and 120.0), strings, null, arrays and objects exactly."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_same_value(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_same_value(x, y) for x, y in zip(a, b))
+    return type(a) is type(b) and a == b
+
+
+def read_calls(text: str, parser_cls, tools, recover: bool = True):
+    """-> (the answer's prose without whitespace, [(name, arguments)]) as serve reads a reply (`parser_cls`: the server's OutputParser class for the template, with the
+    request's `tools` and its tool_call_recovery), or None when the answer has no call (or cannot be read)."""
+    try:
+        parser = parser_cls(thinking=False, tools=tools, recover=recover, declared_only=True)
+        events = parser.feed(text) + parser.finish("stop")
+    except Exception:                                   # noqa: BLE001 - an answer the parser cannot read is not the same reply
+        return None
+    calls = [(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call" and e.call is not None]
+    if not calls:
+        return None
+    return "".join("".join(e.text or "" for e in events if e.kind != "tool_call").split()), calls
+
+
+def calls_differ(held: str, client: str, read) -> str | None:
+    """None when the engine's answer `held` and the client's copy `client` make the same tool calls (`read`: read_calls bound to the request): the same names in the same
+    order with the same arguments (_same_value: `False` the model wrote and the `false` a client's JSON sends back are one boolean) and the same prose around them.  A
+    call whose own text (between `<function=NAME>` and its `</function>`) holds anything but parameters is garbled: what the client got was a repair of it, not it.
+    Else a few words for the reason."""
+    if any(_PARAMETER.sub("", m.group(2)).strip() for m in _FUNCTION.finditer(held)):
+        return "a held call is garbled"
+    mine, theirs = read(held), read(client)
+    if mine is None or theirs is None:
+        return "no tool call to compare" if mine is None and theirs is None else f"no tool call in the {'held' if mine is None else 'client'} reply"
+    if mine[0] != theirs[0]:
+        return "the text around its calls differs"
+    if [n for n, _ in mine[1]] != [n for n, _ in theirs[1]]:
+        return f"the calls differ ({', '.join(n for n, _ in mine[1])} held, {', '.join(n for n, _ in theirs[1])} client)"
+    for (name, a), (_, b) in zip(mine[1], theirs[1]):
+        if not _same_value(a, b):
+            return f"the arguments of {name} differ"
+    return None
+
+
+def splice_resident(prompt: list, resident: list, *, im_start: int, im_end: int, think_end: int, assistant: list, decode, user=None, calls=None) -> list:
     """splice_resident_why without the reason."""
-    return splice_resident_why(prompt, resident, im_start=im_start, im_end=im_end, think_end=think_end, assistant=assistant, decode=decode, user=user)[0]
+    return splice_resident_why(prompt, resident, im_start=im_start, im_end=im_end, think_end=think_end, assistant=assistant, decode=decode, user=user, calls=calls)[0]
 
 
-def splice_resident_why(prompt: list, resident: list, *, im_start: int, im_end: int, think_end: int, assistant: list, decode, user=None) -> tuple:
+def splice_resident_why(prompt: list, resident: list, *, im_start: int, im_end: int, think_end: int, assistant: list, decode, user=None, calls=None) -> tuple:
     """-> (ids, why): the prompt with the engine's own tokens put back in the assistant turns a client sent back without their reasoning, so that it extends what the engine holds.
 
     strata-q4-lite keeps the KV caches and the GDN state of the last request (`resident`: its prompt and what it generated) and reuses them only when the next prompt EXTENDS them
@@ -99,17 +146,23 @@ def splice_resident_why(prompt: list, resident: list, *, im_start: int, im_end: 
     once further on, stays where the engine holds it and is not repeated there.  DevMind sends its scratchpad as a user message right before the LAST message of every
     request (LlmClient.InsertScratchpadMessage: "changing it invalidates only the tail of the KV cache"), so it moves on every turn; for an engine that cannot rewind the
     tail is the whole prompt.  The client's turns are all still there, once each; only that one is earlier.  A turn the client dropped (a one-shot note) is never put back.
+
+    `calls` (read_calls bound to the request's tools; None: off): a turn whose answer differs as text but makes the same tool calls (calls_differ) is the same reply too.
+    The model writes a zero-argument call closed twice or a Python `False`; the client gets the call serve read from it and sends back the template's rendering of
+    that (`false`), so the text differs while the calls do not.  The engine's own tokens go back, as for any matching turn; nothing of the client's text is used.
+
     `why` says what was decided, in a few words, for the server's log line (where the two part, when they cannot be joined)."""
     if not resident or not prompt:
         return prompt, "nothing held"
     src, prompt = prompt, list(prompt)          # `prompt` changes only where a held user turn is moved back; `src` is what a refusal returns
-    i = j = run = turns = moved = 0             # run: where the stretch the two share since the last turn put back starts (in `prompt`)
+    i = j = run = turns = moved = by_calls = 0  # run: where the stretch the two share since the last turn put back starts (in `prompt`)
     spliced = False
     n_p, n_r, head = len(prompt), len(resident), len(assistant)
     user = list(user) if user else None
 
     def done():
-        return f"{turns} reply turn(s) put back" + (f", {moved} user turn(s) the client moved kept where they were" if moved else "")
+        return (f"{turns} reply turn(s) put back" + (f" ({by_calls} matched by their tool calls)" if by_calls else "")
+                + (f", {moved} user turn(s) the client moved kept where they were" if moved else ""))
 
     def moved_turn(s_p, s_r):                   # -> where the held user turn at s_r is in prompt[s_p:] (once, word for word), or None
         if not user or resident[s_r + 1:s_r + 1 + len(user)] != user or im_end not in resident[s_r:]:
@@ -121,9 +174,9 @@ def splice_resident_why(prompt: list, resident: list, *, im_start: int, im_end: 
         hits = [k for k in range(s_p + 1, len(prompt) - len(turn) + 1) if prompt[k] == im_start and prompt[k:k + len(turn)] == turn]
         return (hits[0], turn) if len(hits) == 1 else None
 
-    def answer(body):                          # the text after the turn's FIRST </think> (the template writes one per turn; an answer may quote the tag)
+    def text(body):                            # the text after the turn's FIRST </think> (the template writes one per turn; an answer may quote the tag)
         k = body.index(think_end) if think_end in body else -1
-        return None if k < 0 else _canonical_answer(decode(body[k + 1:]))
+        return None if k < 0 else decode(body[k + 1:])
 
     def role(at, ids=None):                    # the role a turn starts with (`at`: its <|im_start|>), for the reason
         return decode((prompt if ids is None else ids)[at + 1:at + 3]).split("\n")[0].strip() or "?"
@@ -160,13 +213,17 @@ def splice_resident_why(prompt: list, resident: list, *, im_start: int, im_end: 
         except ValueError:                     # a reply the client prefills: nothing to put back
             return src, f"they part at {where(i)}, in a reply the client prefills"
         e_r = resident.index(im_end, j) if im_end in resident[j:] else n_r
-        mine, theirs = answer(resident[s_r:e_r]), answer(prompt[s_p:e_p])
-        if mine is None or theirs is None:
-            return src, f"they part at {where(i)}, in a reply without </think> ({'held' if mine is None else 'client'})"
+        held_text, client_text = text(resident[s_r:e_r]), text(prompt[s_p:e_p])
+        if held_text is None or client_text is None:
+            return src, f"they part at {where(i)}, in a reply without </think> ({'held' if held_text is None else 'client'})"
+        mine, theirs = _canonical_answer(held_text), _canonical_answer(client_text)
         if mine != theirs:
-            k = next((n for n, (a, b) in enumerate(zip(mine, theirs)) if a != b), min(len(mine), len(theirs)))
-            return src, (f"they part at {where(i)}, in a reply the client sent back changed: its answer differs at character {k} "
-                         f"(held {mine[max(0, k - 24):k + 24]!r}, client {theirs[max(0, k - 24):k + 24]!r})")
+            differ = calls_differ(held_text, client_text, calls) if calls is not None else ""
+            if differ is not None:
+                k = next((n for n, (a, b) in enumerate(zip(mine, theirs)) if a != b), min(len(mine), len(theirs)))
+                return src, (f"they part at {where(i)}, in a reply the client sent back changed: its answer differs at character {k} "
+                             f"(held {mine[max(0, k - 24):k + 24]!r}, client {theirs[max(0, k - 24):k + 24]!r})" + (f"; by its tool calls: {differ}" if differ else ""))
+            by_calls += 1
         turns += 1
         if e_r == n_r:                         # the engine's reply ended without <|im_end|> (stopped, cut): it is all a prefix, the prompt's end of turn follows
             return resident + prompt[e_p:], done()
