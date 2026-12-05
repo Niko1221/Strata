@@ -9,7 +9,7 @@ pin: 3cf03257f219afbe7334045ff7c6a06ac68c627d
 
 Upstream: https://github.com/ggml-org/llama.cpp at that commit (the same pin as `third_party/strata-ggml` and `third_party/ggml/VERSION.txt`).
 Licence: MIT. `LICENSE` is gguf-py's (Copyright (c) 2023 Georgi Gerganov); `converter/LICENSE` is llama.cpp's (Copyright (c) 2023-2026 The ggml authors).
-Every file is byte-identical to upstream (LF line ends): there are no Strata edits.
+Every file is byte-identical to upstream (LF line ends) except `converter/conversion/{__init__.py,qwen4exp.py}`, which register `Qwen4MoeForConditionalGeneration` / `Qwen4MoeForCausalLM` and `tokenizer-compat/` (`tokenizer.ggml.pre = "qwen4"`).
 
 ## Layout (this folder <- llama.cpp)
 
@@ -32,7 +32,7 @@ by Strata's models). `gguf/scripts/` is part of the package and is kept.
 # kind sha256 upstream-sha256 path (relative to third_party/strata-gguf-py); the upstream path is in the table above
 upstream ef78c7e6659e34c798194f0d344e807c722de70cbca1359ef54772661e11ca38 ef78c7e6659e34c798194f0d344e807c722de70cbca1359ef54772661e11ca38 LICENSE
 upstream 94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d 94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d converter/LICENSE
-upstream 2789d80930c4b2a2390ca5c6728383fbb42c73901dd18d0367bd9b5917e5e1a3 2789d80930c4b2a2390ca5c6728383fbb42c73901dd18d0367bd9b5917e5e1a3 converter/conversion/__init__.py
+edited be15ba7a76ed5b5238f97a61e6817d8ffbbc1b3ab426e0b366e3fbcc984b85fe 2789d80930c4b2a2390ca5c6728383fbb42c73901dd18d0367bd9b5917e5e1a3 converter/conversion/__init__.py
 upstream d1d91663fd703614b242ddcd6c4f14907068e19539113d5dde7db87258cb46ae d1d91663fd703614b242ddcd6c4f14907068e19539113d5dde7db87258cb46ae converter/conversion/afmoe.py
 upstream 0f81fda5dfdcca4859c6955270d2d7c352ffd20c0a64c4fc4f557cb24d40b556 0f81fda5dfdcca4859c6955270d2d7c352ffd20c0a64c4fc4f557cb24d40b556 converter/conversion/arctic.py
 upstream 698f48eab3fffb30226ef8ccd69fd4544ca7cac070fb44e50e70e60d235aae1d 698f48eab3fffb30226ef8ccd69fd4544ca7cac070fb44e50e70e60d235aae1d converter/conversion/baichuan.py
@@ -109,7 +109,7 @@ upstream 638461f1fde1a147e0fa48194e2a643bd20f801c82718a61795ba84cea8074c7 638461
 upstream b783f53598e1a65cb0ef7fbe0d0f52da472e2784f63acf13a5aea00f623cfaa6 b783f53598e1a65cb0ef7fbe0d0f52da472e2784f63acf13a5aea00f623cfaa6 converter/conversion/qwen.py
 upstream 8919e102f0b8407a39e94e3e93a5033597066d54a48e327d5c5716f066edb3f1 8919e102f0b8407a39e94e3e93a5033597066d54a48e327d5c5716f066edb3f1 converter/conversion/qwen3tts.py
 upstream 52bffac93e923d57cba2792eb109aa65d09c2a8bb34bf9bc72c922910b1241ad 52bffac93e923d57cba2792eb109aa65d09c2a8bb34bf9bc72c922910b1241ad converter/conversion/qwen3vl.py
-upstream 12a0a5aea7877fbb8fe35af041a9c34f8b57b05278871b22c24c650b9760dfc3 12a0a5aea7877fbb8fe35af041a9c34f8b57b05278871b22c24c650b9760dfc3 converter/conversion/qwen4exp.py
+edited 0a8c8bf2fc83607edc43419fe9d9c44b79b52757d58d50950171d3473d3a91b6 12a0a5aea7877fbb8fe35af041a9c34f8b57b05278871b22c24c650b9760dfc3 converter/conversion/qwen4exp.py
 upstream ec8fb850a2ebf19191893a861f18f9db4cfc23ff059543036b7227e5feda73ea ec8fb850a2ebf19191893a861f18f9db4cfc23ff059543036b7227e5feda73ea converter/conversion/qwenvl.py
 upstream af232c6d49ab59e507d5bf672fb34780ff1e1b753402eefb68789d986d94822b af232c6d49ab59e507d5bf672fb34780ff1e1b753402eefb68789d986d94822b converter/conversion/refact.py
 upstream 0d9c40c1966c5eff5f90c088c42bd7e36ad0a9d789d558b9069d0209743a057e 0d9c40c1966c5eff5f90c088c42bd7e36ad0a9d789d558b9069d0209743a057e converter/conversion/rwkv.py
