@@ -595,7 +595,11 @@ int DraftPolicy::wide_cap() const {
 
 void DraftPolicy::note_wide(int t, int accepted) {
     if (t <= 16 || !wide_backoff_on()) return;
-    if (accepted + 1 <= 16) {
+    // a wide window paid if its tokens per ms beat what a 16-row window would have committed (at most 16) at its cost:
+    // a miss below 16 * cost(t) / cost(16) tokens (16 where the costs are not known or not wider)
+    const double c16 = cost_ms(16), ct = cost_ms(t);
+    const double need = c16 > 0.0 && ct > c16 ? 16.0 * ct / c16 : 16.0;
+    if ((double) (accepted + 1) < need) {
         if (++wide_miss_ >= 2) {
             wide_until_ = rounds_ + wide_cool_;
             wide_cool_ = std::min(wide_cool_ * 2.0, 512.0);

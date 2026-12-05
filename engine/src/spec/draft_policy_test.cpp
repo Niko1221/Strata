@@ -978,6 +978,25 @@ int main() {
         for (int i = 0; i < 30; ++i) p.observe(false, 2, 1, 0, 10.0);
         check(p.choose(2, 31, 30).t == 32, "back-off: released after the doubled hold");
     }
+    if (DraftPolicy::kMaxT >= 64) {   // dec2: the miss threshold follows the cost ratio (64 rows at 2.5x the 16-row cost: 40 tokens)
+        DraftPolicy p(64);
+        strata::spec::SizeMask m = strata::spec::SizeMask::none();
+        m.set(2); m.set(16); m.set(64);
+        p.set_sizes(m);
+        double tab[64];
+        for (int t = 1; t <= 64; ++t) tab[t - 1] = t <= 16 ? 10.0 : 10.0 + 15.0 * (t - 16) / 48.0;   // cost(64) = 25 = 2.5 x cost(16)
+        p.set_fixed_costs(tab, 64, 0);
+        for (int i = 0; i < 40; ++i) p.observe(true, 64, 63, 30, 25.0);
+        for (int i = 0; i < 10; ++i) p.observe(false, 2, 1, 0, 10.0);
+        check(p.choose(2, 63, 30).t == 64, "back-off (cost): a paying 64-row window keeps 64 rows");
+        p.observe(true, 64, 30, 30, 25.0);   // 31 tokens < 40: a miss although more than 16
+        p.observe(true, 64, 38, 30, 25.0);
+        check(p.choose(2, 63, 30).t <= 16, "back-off (cost): two windows under 16 x cost(64) / cost(16) tokens cap at 16 rows");
+        for (int i = 0; i < 40; ++i) p.observe(false, 2, 1, 0, 10.0);
+        p.observe(true, 64, 45, 30, 25.0);   // 46 tokens: paid
+        p.observe(true, 64, 30, 30, 25.0);
+        check(p.choose(2, 63, 30).t == 64, "back-off (cost): a paying window between misses resets the count");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }
