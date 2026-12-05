@@ -162,7 +162,7 @@ PINNED = [
     ("attention.indexer.head_count", "idx_q_heads"), ("attention.indexer.key_length", "idx_key_dim"),
     ("attention.compress_ratios", "idx_block"), ("attention.indexer.top_k", "idx_top_k"),
     ("hyper_connection.count", "hc"), ("hyper_connection.low_rank", "hc_lr"), ("expert_feed_forward_length", "n_ff"),
-    ("expert_shared_feed_forward_length", "n_ff_shexp"),
+    ("expert_shared_feed_forward_length", "n_ff_shexp"), ("nextn_predict_layers", "n_mtp_layers"),
 ]
 QWEN35_REQUIRED = [
     "block_count", "embedding_length", "attention.head_count", "attention.head_count_kv", "attention.key_length",

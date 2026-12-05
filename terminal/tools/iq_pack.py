@@ -59,6 +59,7 @@ import numpy as np
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import gguf_reader as G  # noqa: E402
+import merged_split  # noqa: E402
 
 FLOAT = {"BF16", "F32", "F16"}
 ROUTERS = ("ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight")
@@ -80,6 +81,9 @@ FORM = {
     "hc_attn_down.weight": "BF16", "hc_attn_up.weight": "BF16", "hc_attn_inject.weight": "BF16",
     "hc_ffn_down.weight": "BF16", "hc_ffn_up.weight": "BF16", "hc_ffn_inject.weight": "BF16",
     "output_hc_down.weight": "BF16", "output_hc_up.weight": "BF16",
+    # the MTP head's hyper-connection pair: Q4_K in the file, and NativeDense's native list has no nextn
+    # entry for it, so it goes into the pack like every other hyper-connection projection
+    "nextn.hc_head_down.weight": "BF16", "nextn.hc_head_up.weight": "BF16",
     "indexer.k_proj.weight": "BF16", "indexer.q_proj.weight": "BF16",
     "ssm_alpha.weight": "BF16", "ssm_beta.weight": "BF16",
     "ple_key.weight": "BF16", "ple_value.weight": "BF16", "ple_conv1d.weight": "F16",
@@ -228,10 +232,13 @@ def is_expert(name: str) -> bool:
     return name.startswith("blk.") and name.endswith(("_exps.weight",))
 
 
-def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
+def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool, form: str | None = None):
     """The pack form of one tensor the engine reads from dense.bin: (kind, stored bytes, destination bytes,
-    record or None), or an error string.  `record` describes a conversion for conversions.json."""
-    form = form_of(name)
+    record or None), or an error string.  `record` describes a conversion for conversions.json.
+
+    `form` overrides the name's FORM entry: the halves of a merged quantized weight have no FORM of their own (they
+    are served natively from the GGUF) and are written as BF16 when --compat-bf16 splits them into the pack."""
+    form = form or form_of(name)
     if form is None or form == type_name:
         return KIND[type_name], raw.tobytes(), raw.nbytes, None
     values = dequantize(raw, type_name)
@@ -284,20 +291,42 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
               "write the trunk view with terminal/tools/qwen4_split_gguf.py and pack that file")
         return 1
     todo, problems = [], []
+    entries = []
+    # llama.cpp writes four matmuls as one weight each (conversion/qwen4exp.py's _SHARED_INPUT_MERGES).  Three of them
+    # the engine reads as two: they are concatenations along ne1, so each half is a byte range and is split here before
+    # the form checks (a child's FORM decides how it is written, not the parent's).
     for name, (g, t, mm, p) in model.where.items():
         if is_expert(t.name) or t.name in NOT_IN_PACK:
             continue
         if len(t.shape) > 3:
             print("tensor %s has %d dimensions; the index holds three" % (t.name, len(t.shape)))
             return 1
+        ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
+        base = merged_split.base_name(name)
+        force_pack = False
+        # A merged weight is split into the two names the engine reads.  The quantized pair (attn_qkv_gate) stays
+        # native: NativeDense serves both halves from the one GGUF payload by row offset, so the pack carries two
+        # shape-only rows and no dequantized copy.
+        try:
+            kids = merged_split.children(base, ne1) if ne1 else None
+        except ValueError as e:
+            problems.append(str(e))
+            continue
+        if kids is None:
+            entries.append((name, g, t, mm, p, 0, ne1, False))
+        else:
+            prefix = name[:len(name) - len(base)]
+            for child, k0, k1 in kids:
+                entries.append((prefix + child, g, t, mm, p, k0, k1, force_pack))
+    for name, g, t, mm, p, k0, k1, force_pack in entries:
         # quantized: served from the GGUF unless the engine reads it from the pack (FORM), which takes
         # --compat-bf16 to dequantize - except the native PLE key encodings
         form = form_of(name)
-        native = t.type_name not in FLOAT and (form is None or (
+        native = not force_pack and t.type_name not in FLOAT and (form is None or (
             name == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
-        if t.type_name not in FLOAT and not native and not compat_bf16:
+        if t.type_name not in FLOAT and not native and not compat_bf16 and not force_pack:
             problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
-        todo.append((name, g, t, mm, p, native))
+        todo.append((name, g, t, mm, p, native, k0, k1, force_pack))
     # refused before anything is written: the previous pack stays as it was
     if problems:
         for m in problems[:8]:
@@ -309,19 +338,27 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     served = 0
     converted, records = [], []
     with open(out / "dense.bin.tmp", "wb") as fo:
-        for name, g, t, mm, p, native in todo:
+        for name, g, t, mm, p, native, k0, k1, force_pack in todo:
             ne0 = int(t.shape[0])
-            ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
+            ne1 = k1 - k0
             # Use zero for an absent third dimension, as for absent ne1.
             ne2 = int(t.shape[2]) if len(t.shape) > 2 else 0
             if native:
                 served += 1
-                rows.append([t.name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), str(ne2), "8", "0", "32"]
+                rows.append([name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), str(ne2), "8", "0", "32"]
                             + ["0"] * 7)
                 continue
             raw = tensor_bytes(mm, g, t)
+            if k0 or k1 != (int(t.shape[1]) if len(t.shape) > 1 else 0):
+                try:
+                    raw = merged_split.slice_raw(raw, int(t.shape[1]), k0, k1)
+                except ValueError as e:
+                    print(e)
+                    fo.close()
+                    (out / "dense.bin.tmp").unlink(missing_ok=True)
+                    return 1
             try:
-                got = convert(name, t.type_name, raw, compat_bf16)
+                got = convert(name, t.type_name, raw, compat_bf16, "BF16" if force_pack else None)
             except ValueError as e:
                 got = str(e)
             if isinstance(got, str):
@@ -336,7 +373,7 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
                 records.append(rec)
                 if "--compat-bf16" in rec["method"]:          # the rounding the flag allowed
                     converted.append({"name": name, "source_type": t.type_name, "bytes": len(data)})
-            rows.append([t.name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
+            rows.append([name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
                          str(ne2), "0", "0", "1"] + ["0"] * 7)
             fo.write(data)
             pad = (-len(data)) % ALIGN
@@ -463,6 +500,11 @@ def expert_layout(model: Model, src: pathlib.Path):
         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"
     # Enumerate routing blocks after the dense prefix.
     blocks = sorted({int(n.split(".")[1]) for n in exps})
+    # The in-file MTP block routes experts too (blk.40 in Qwen4), but it is not a trunk layer: the engine's table is
+    # indexed by trunk layer and refuses `l >= n_layers`.  A block that carries `nextn.` tensors is that head.
+    blocks = [b for b in blocks if "blk.%d.nextn.eh_proj.weight" % b not in T]
+    if not blocks:
+        return "every routing block is an MTP head; there is no trunk expert table to write"
     block_base = blocks[0]
     # "layer" as ever, where every block routes experts (every model packed before hy4-flash); "block" where the dense prefix makes the two differ
     noun = "layer" if block_base == 0 else "block"
