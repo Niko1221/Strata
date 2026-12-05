@@ -85,7 +85,7 @@ export function cutCalls(drafts) {
   return [...drafts].filter(d => d.bytes > 0).map(d => ({ name: d.name, target: d.target, bytes: d.bytes }));
 }
 
-const withTokens = tokens => (tokens > 0 ? ` (${Number(tokens).toLocaleString('en-US')} tokens)` : '');
+const withTokens = tokens => (tokens > 0 ? ` (${Number(tokens).toLocaleString('en-US')} ${Number(tokens) === 1 ? 'token' : 'tokens'})` : '');
 
 /** The sentence for the person, with the catalog slots it needs: { text, key, values }. `again` is true when the agent was already asked to carry on. */
 export function cutNotice({ calls = [], tokens = 0, again = false, retrying = false } = {}) {
@@ -119,5 +119,5 @@ export function cutNudge({ calls = [], tokens = 0 } = {}) {
     return 'Your last reply was cut off by the output limit before it was finished. Carry on from where it stopped without repeating what you already wrote, and keep your thinking short.';
   }
   const file = call.target || 'the file';
-  return `Your last reply was cut off by the output limit${tokens > 0 ? ` (${Number(tokens).toLocaleString('en-US')} tokens)` : ''} while you were writing ${file} in one tool call, so that call did not run and nothing was changed by it. First look at what is on disk now (list the folder, read the end of the file). Do not delete or start over a file that is already complete. If it is not complete, write what is missing in several smaller parts (about 150 lines or fewer each) with edits or appends, and read the end of the file back when you are done. Keep your thinking short.`;
+  return `Your last reply was cut off by the output limit${withTokens(tokens)} while you were writing ${file} in one tool call, so that call did not run and nothing was changed by it. First look at what is on disk now (list the folder, read the end of the file). Do not delete or start over a file that is already complete. If it is not complete, write what is missing in several smaller parts (about 150 lines or fewer each) with edits or appends, and read the end of the file back when you are done. Keep your thinking short.`;
 }
