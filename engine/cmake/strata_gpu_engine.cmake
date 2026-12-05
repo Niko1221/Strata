@@ -124,6 +124,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(STRATA_WITH_LOOP_BUILD)   # the looped-core adapter (q4_lite only): its kernels and cuBLAS
     target_sources(strata_kernels PRIVATE src/kernels/cuda/loop_adapter.cu)
     target_link_libraries(strata_kernels PUBLIC ${_strata_gpu_blas_target})
+  else()
+    # This fork's engine sources call the loop adapter's entry points on every shape, not only q4_lite: verify.cpp,
+    # prefill.cpp, session.cpp, generate.cpp and conversation_state.cpp name build_loop_schedule,
+    # loop_extra_gdn_slots / loop_extra_qsa_slots, loop_adapter_load and the rest.  Upstream 0.2.26 introduced
+    # STRATA_WITH_LOOP_BUILD and gated the real .cu behind it, and left this branch empty, so a CUDA or HIP build
+    # of any other shape links 13 unresolved loop_* symbols.  The stub is upstream's own answer to exactly this
+    # (its comment: "for backends that do not compile src/kernels/cuda/loop_adapter.cu"), so it is compiled here.
+    target_sources(strata_kernels PRIVATE src/kernels/loop_adapter_stub.cpp)
   endif()
   # Exact gfx1100 prompt scorer (PR1825 method port): optional standalone test,
   # also available where the published source omits tests/.
@@ -574,9 +582,20 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # not map (cublasSgemm, cublasGemmStridedBatchedEx) and its kernels assume 32-lane warps; main() guards every use with
   # STRATA_HAVE_QWEN35, so a gfx906 build links and runs the Qwen3.8 family, and `strata --families` says so
   if(NOT STRATA_HIP_GFX906)
-  add_library(strata_qwen35 STATIC src/qwen35/q36_engine.cu)
+  # Fork feature: src/qwen35/expert_store.cpp holds the hybrid expert store (q36_require_host_headroom,
+  # ExpertPinPool, ExpertCpuStaging) that this fork's q36_engine.cu calls.  Upstream has neither the file
+  # nor those symbols, so its source list for this target omits it and a link against this fork's
+  # q36_engine.cu fails with LNK2019 on q36_require_host_headroom / ExpertPinPool::mark_h2d / release /
+  # ExpertCpuStaging::run.  The target keeps upstream's shape and gains this fork's translation unit.
+  add_library(strata_qwen35 STATIC src/qwen35/q36_engine.cu src/qwen35/expert_store.cpp)
   target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata_qwen35 PRIVATE strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target})
+  # Fork feature: expert_store.cpp's Sha256 (BCryptOpenAlgorithmProvider and friends) and its
+  # VerificationCache (CryptProtectData / CryptUnprotectData) are Windows-only, so the target carries the two
+  # import libraries.  Upstream has neither the file nor those calls, so its source list and link line omit them.
+  if(WIN32)
+    target_link_libraries(strata_qwen35 PRIVATE bcrypt crypt32)
+  endif()
   if(STRATA_NATIVE_EXPERTS)
     # the hybrid mode (experts that do not all fit in VRAM): the CPU expert pool on ggml-cpu's arithmetic
     target_link_libraries(strata_qwen35 PRIVATE strata_kernels_cpu)

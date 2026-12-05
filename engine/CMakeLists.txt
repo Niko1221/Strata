@@ -445,6 +445,18 @@ if(STRATA_BUILD_TESTS)
   add_executable(gguf_geometry_test tests/core/gguf_geometry_test.cpp)
   target_link_libraries(gguf_geometry_test PRIVATE strata_artifact)
   add_test(NAME gguf_geometry_test COMMAND gguf_geometry_test)
+  # ---- fork tests (the same shapes upstream's file does not carry) ----
+  # the Inkling stage policy and the loop entropy guard (synthetic, no GPU)
+  add_executable(ink_stage_policy_test tests/core/ink_stage_policy_test.cpp)
+  target_include_directories(ink_stage_policy_test PRIVATE include)
+  add_test(NAME ink_stage_policy_test COMMAND ink_stage_policy_test)
+  add_executable(ink_loop_entropy_guard_test tests/core/ink_loop_entropy_guard_test.cpp)
+  target_include_directories(ink_loop_entropy_guard_test PRIVATE include)
+  add_test(NAME ink_loop_entropy_guard_test COMMAND ink_loop_entropy_guard_test)
+  # a qwen4exp file of the Qwen4-35B-A3B shape: 40 trunk layers + one in-file MTP block, geometry q4_lite
+  add_executable(q4_lite_gguf_test tests/core/q4_lite_gguf_test.cpp)
+  target_link_libraries(q4_lite_gguf_test PRIVATE strata_artifact)
+  add_test(NAME q4_lite_gguf_test COMMAND q4_lite_gguf_test)
 
   # the hipBLASLt tuning header's architecture gate: RDNA4 siblings share solution IDs, RDNA3 siblings share
   # theirs, cross-family pairs and version mismatches stay rejected (synthetic tables: no model, no GPU)
@@ -1070,6 +1082,14 @@ option(STRATA_BUILD_INKLING "Build strata-inkling: Inkling-2-Mini (.strata v1.1)
 option(STRATA_BUILD_INKLING2 "Build strata-inkling: Inkling-2-Mini (.strata v1.1) looped MoE engine + Vision + 1..64 continuous batching" ON)
 if((STRATA_BUILD_INKLING AND STRATA_BUILD_INKLING2) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/inkling2/CMakeLists.txt")
   add_subdirectory(src/inkling2)
+endif()
+
+# ---- strata-ergo: opt-in Amazon-FMR/Ergo (1.1T / 55B active MoE) 12 GB VRAM streaming engine ----
+# Fork feature. Upstream 0.2.26 has no Ergo engine, so this option and its subdirectory do not exist there;
+# the foundation-adopt of this file dropped them, which took `strata-ergo` out of the build graph.
+option(STRATA_BUILD_ERGO "Build strata-ergo: Amazon-FMR/Ergo 12 GB VRAM streaming engine (opt-in)" OFF)
+if(STRATA_BUILD_ERGO AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ergo/CMakeLists.txt")
+  add_subdirectory(src/ergo)
 endif()
 
 # What this configure registered, so a missing capability is a stated skip (tools/check prints this line too).
