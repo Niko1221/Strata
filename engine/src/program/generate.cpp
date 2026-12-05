@@ -4648,7 +4648,11 @@ int main(int argc, char** argv) {
                     if (cudaGetDeviceProperties(&mp, pd > 0 && pd < nd ? pd : 0) == cudaSuccess) main_vram = (uint64_t) mp.totalGlobalMem;
                     else (void) cudaGetLastError();
                 }
-                strata::core::apply_nv_defaults(m0, n0, main_vram);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && defined(CUDART_VERSION)
+                strata::core::apply_nv_defaults(m0, n0, main_vram, CUDART_VERSION);
+#else
+                strata::core::apply_nv_defaults(m0, n0, main_vram, 0);
+#endif
                 strata::core::apply_spec_adapt_default(m0, n0);
             } else if (nd > 1) {
                 // #6423: mixed-arch multi-GPU split (e.g. RTX 5090 sm_120 + RTX 3090 sm_86): apply_nv_defaults was
