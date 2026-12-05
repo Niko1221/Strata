@@ -117,6 +117,29 @@ py -3 tools/check --only docs
   171 failed, 1 cancelled, 200 skipped, 1,089 s). No full re-run after the repairs is claimed.
 - `py-tests`: recorded below when the two shard runs finish.
 
+## Playwright E2E triage after 0.11.4
+
+The full bounded suite after the intake ran once more: **3,367 tests, 2,987 passed, 177 failed,
+1 cancelled, 202 skipped** in 1,048 s (`H:\Strata\builds\host-tests-full-0114.log`). The count is
+6 failures above the 0.11.3 run (171), but the intake added 67 tests. Comparing the failing test
+files of the two runs:
+
+- **71 files fail in both runs**: the pre-existing fork/upstream divergence (upstream tests that
+  assert upstream's source shape, e.g. regexes over `autoDrafterFor`/`installMtpLayer`, or upstream
+  behaviour the fork implements differently).
+- **11 files that failed at 0.11.3 now pass**: the ones repaired in this session
+  (`bad-host-header` hang, cleanup-guard tests, `resource-rammode`, `languages-and-catalog`,
+  `refusal-projection`, `ux-key-save`, …).
+- **15 files are newly failing** and are mostly upstream test files the 0.2.28 intake brought in
+  (`drafter-offer-7918`, `files-downloads`, `qwen4-family`, `qwen4-loop-*`, `app-update-stuck`,
+  `engine-update-model`, `run-config-check`, `pictures-*`, `df2ux-0213`, …).
+
+Fixes made from the triage: the Composer API rewrite (`ux-chat-handoff` 4 pass / 2 skipped), the
+cleanup-guard repairs (5 files), the `--kv` RAM-mode fixture (10/10), the language catalogs, and
+the `control-runtime.mjs` scan/downloads methods. Representative remaining signatures are stale
+upstream source-shape assertions and stubs (`need(...).scan`, catalog `sizes`, locale
+expectations), not a single hang or crash: the suite completes on its own.
+
 ## Publication and readback
 
 The release commit `1c34541ac` is on `main` and carries the annotated tag `v0.11.4`. The GitHub
