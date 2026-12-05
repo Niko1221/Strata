@@ -512,7 +512,19 @@ bool hc_fused_ok(int hc, int D, int rank, int K, int N) { return hc == 4 && D ==
 void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, const float* e_down, const int8_t* q_up, const float* e_up, const int8_t* q_inj, const float* e_inj, int hc, int D, int rank,
                    float eps, int N, float* hn, float* rot, float* t, float* raw, float* x, cudaStream_t s) {
 #if !defined(STRATA_USE_HIP)
-    static const bool nd = [] { const char* e = std::getenv("STRATA_Q4_D_HC"); return !(e && e[0] == '0'); }();
+    // default on, except on a card below sm_75: on a V100 the one-kernel form is 4.7 % slower than the three launches (Compact plain decode 88.9 against 93.1 tok/s, same ids);
+    // STRATA_Q4_D_HC=1 forces it on there, =0 off everywhere
+    static const bool nd = [] {
+        const char* e = std::getenv("STRATA_Q4_D_HC");
+        if (e && e[0] == '0') return false;
+        if (e && e[0] == '1') return true;
+        int dev = 0, major = 0, minor = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess)
+            return major * 10 + minor >= 75;
+        (void) cudaGetLastError();
+        return true;
+    }();
     if (nd && N == 1 && hc == 4 && D == 2048 && rank == 256) {   // two launches instead of three (hn holds the four group rstd values)
         k_hc_nd<<<rank + (q_inj ? hc : 0), 128, 0, s>>>(q_down, e_down, rank, q_inj ? q_inj : q_down, q_inj ? e_inj : e_down, h, norm_w, eps, t, raw, hn);
         strata::ling32::gpu::launch_pdl(k_hc_up_mix_r, dim3(D / 2), dim3(256), 0, s, t, q_up, e_up, h, norm_w, hn, hc, D, 1.0f / static_cast<float>(hc), x);   // programmatic launch when STRATA_Q4_D_PDL is on (sm_90+), a plain launch otherwise
