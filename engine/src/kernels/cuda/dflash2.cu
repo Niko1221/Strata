@@ -1803,7 +1803,26 @@ static int df2_q4_auto(int rows) {
 #ifndef DF2_Q4_AUTO
 #define DF2_Q4_AUTO(rows) df2_q4_auto(rows)
 #endif
-void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream) {
+#if !defined(__HIPCC__)
+static bool df2_gemm_tc_supported() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    static strata::core::PerDeviceFlag<> sm80_dev;
+    return sm80_dev.get(dev, [](int d) {
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return major >= 8;
+    });
+}
+#endif
+
+void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream, bool prefer_tc) {
     if (n < 1 || n > 3 || n_in % 512 != 0 || ncols < 1) throw std::invalid_argument("df2_gemm: unsupported shape");
     Df2Segs segs;
     int rows = 0;
@@ -1817,18 +1836,20 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     segs.n = n;
     const int8_t* xqp = static_cast<const int8_t*>(xq);
     cudaStream_t st = (cudaStream_t) stream;
+#if !defined(__HIPCC__)
+    static const bool tc_gemm_env = [] {
+        const char* e = std::getenv("STRATA_DF2_GEMM_TC");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    const bool use_tc = g_gemm_variant == 0 && (rows & 15) == 0 &&
+                        (ncols > 8 || prefer_tc || (tc_gemm_env && ncols >= 2 && rows >= 1024)) &&
+                        df2_gemm_tc_supported();
+#else
+    (void) prefer_tc;
+#endif
     if (ncols > 8) {
 #if !defined(__HIPCC__)
-        static const bool batch_tc_ok = [] {
-            int dev = 0, major = 0;
-            if (cudaGetDevice(&dev) != cudaSuccess ||
-                cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
-                (void) cudaGetLastError();
-                return false;
-            }
-            return major >= 8;
-        }();
-        if (batch_tc_ok && (rows & 15) == 0) {
+        if (use_tc) {
             const dim3 grid((unsigned) (rows / 16), (unsigned) ((ncols + 63) / 64));
             if (mats[0].q4) {
                 gemm_batch_tc_kernel<true><<<grid, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
@@ -1848,23 +1869,12 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
                 sub[i] = mats[i];
                 sub[i].y = mats[i].y + (size_t) c0 * (size_t) mats[i].n_out;
             }
-            df2_gemm(sub, n, xqp + (size_t) c0 * (size_t) n_in, xd + (size_t) c0 * (size_t) nb, n_in, nc, stream);
+            df2_gemm(sub, n, xqp + (size_t) c0 * (size_t) n_in, xd + (size_t) c0 * (size_t) nb, n_in, nc, stream, prefer_tc);
         }
         return;
     }
 #if !defined(__HIPCC__)
-    static const bool tc_gemm_ok = [] {
-        const char* e = std::getenv("STRATA_DF2_GEMM_TC");
-        if (e == nullptr || e[0] == '\0' || e[0] == '0') return false;
-        int dev = 0, major = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        return major >= 8;
-    }();
-    if (tc_gemm_ok && g_gemm_variant == 0 && ncols >= 2 && rows >= 1024 && (rows & 15) == 0) {
+    if (use_tc) {
         if (mats[0].q4) {
             gemm_tc_kernel<true><<<rows / 16, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
             check("gemm4_tc");
