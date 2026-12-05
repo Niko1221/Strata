@@ -316,9 +316,9 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
         // the shared kernel file (slower than its fallback on other parts), so on Xe2 turn it on here unless the owner set the variable:
         // STRATA_Q4_PROMPT_XMX=0 restores the old fallback, STRATA_PROMPT_ATTN_XMX=32 picks 32-cell chunks.
         {
-            static const bool once = [qs] {
+            static const bool once = [stream] {
                 const char* off = std::getenv("STRATA_Q4_PROMPT_XMX");
-                if (std::getenv("STRATA_PROMPT_ATTN_XMX") == nullptr && !(off && off[0] == '0') && strata::ling32::gpu::moe_is_xe2(qs) != 0) {
+                if (std::getenv("STRATA_PROMPT_ATTN_XMX") == nullptr && !(off && off[0] == '0') && strata::ling32::gpu::moe_is_xe2(stream) != 0) {
 #ifdef _WIN32
                     _putenv_s("STRATA_PROMPT_ATTN_XMX", "1");
 #else
