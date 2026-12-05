@@ -2511,6 +2511,36 @@ def files_here(S, family: str, model: str, models_dir: Path, vision: bool) -> di
     return {"complete": have == total, "left_gb": round(max(0, total - have) / 1e9, 1), "total_gb": round(total / 1e9, 1)}
 
 
+def ling_multipart_progress(path: Path, whole_part: Path, log: dict, total: int) -> tuple[str, int] | None:
+    """Report Ling's joined prefix and active part, even after falling back from a whole-file source."""
+    from strata_control import ling32_family
+
+    if path.name != ling32_family.MODEL_FILE or total <= ling32_family.PART_BYTES:
+        return None
+    # A resumed whole-file source can coexist with a leftover join, and vice versa.
+    if log.get("file") == path.name and whole_part.is_file():
+        return None
+    if path.is_file() and path.stat().st_size == total:
+        return "done", total
+    joining = path.with_name(path.name + ".joining")
+    joined = joining.stat().st_size if joining.is_file() else None
+    joined_progress = ("downloading", min(joined, total)) if joined is not None else None
+    match = re.fullmatch(re.escape(path.name) + r" \(part (\d+) of (\d+)\)", str(log.get("file", "")))
+    if not match:
+        return joined_progress
+    sizes = ling32_family.part_sizes(total)
+    index, count = map(int, match.groups())
+    if count != len(sizes) or not 1 <= index <= count:
+        return joined_progress
+    prefix = sum(sizes[:index - 1])
+    part = path.with_name(f"{path.name}.part-{index:02d}")
+    if (joined or 0) < prefix or not (part.is_file() or part.with_name(part.name + ".part").is_file()):
+        return joined_progress
+    done = min(sizes[index - 1], int(float(log.get("done_gb") or 0) * 1e9))
+    # While the part is being appended, .joining can already contain bytes from the same part.
+    return "downloading", min(total, max(joined or 0, prefix + done))
+
+
 def files_progress(prog: dict, job: dict, files: list) -> dict:
     """One honest download figure for a model in parts: every part counted (finished, partial, waiting), the picture reader as a part
     of its own, and a part list the screen can name ("part 2 of 4").  The finished state needs EVERY part: a first shard that is whole
@@ -2521,7 +2551,12 @@ def files_progress(prog: dict, job: dict, files: list) -> dict:
     for f in files:
         p = Path(f["path"])
         part = p.with_name(p.name + ".part")
+        total = f.get("bytes") or 0
         try:
+            if p.suffix == ".strata" and (ling := ling_multipart_progress(p, part, log, total)) is not None:
+                state, have = ling
+                rows.append({"role": f.get("role", "model"), "state": state, "have": have, "total": total})
+                continue
             if part.is_file():
                 state, have = "downloading", part.stat().st_size
             elif p.is_file():
@@ -2530,7 +2565,7 @@ def files_progress(prog: dict, job: dict, files: list) -> dict:
                 state, have = "waiting", 0
         except OSError:
             state, have = "waiting", 0
-        total = f.get("bytes") or (have if state == "done" else 0)
+        total = total or (have if state == "done" else 0)
         named = p.name in str(log.get("file", "")) or (f.get("role") == "vision" and str(log.get("file", "")).startswith("vision encoder"))
         if state == "downloading" and cur_gb and named:   # the log line names this file (setup calls the picture reader "vision encoder")
             # The .part file is as long as the furthest byte written, which the parallel pieces push to the full size well before the

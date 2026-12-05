@@ -15,6 +15,7 @@ from strata_cli.launch import cmd as C
 from strata_cli.launch import runner as R
 from strata_cli.launch import settings as S
 from strata_control import ling32_family, ling32_fit, tune_knobs
+from tests.terminal.test_flow2_022 import Base as LaunchBase
 
 BASE = {"exe": "component:strata-ling32", "arch": "ling32", "model_name": "ling-3.2-air-sq-96", "port": 8095, "drafting": "off", "thinking": "off",
         "args": ["--model", "C:/m/Ling-3.2-Air-SQ-96.strata", "--ctx", "32768", "--chunk", "256", "--tc", "16", "--tc-moe", "128", "--graph", "--mla-kernel", "simt"]}
@@ -103,6 +104,34 @@ class Steps(unittest.TestCase):
         self.assertEqual(value(args, "--family"), "ling-3.2-air")
         for flag in ("--mtp", "--drafter", "--draft-vocab"):
             self.assertNotIn(flag, args)
+
+
+class DownloadProgress(LaunchBase):
+    def test_long_multipart_download_keeps_its_progress_until_the_next_step(self):
+        runner = self.runner(family=ling32_family.FAMILY, model="SQ-96", vision="off")
+        events = []
+        runner.emit_cb = events.append
+        model = self.base / ling32_family.MODEL_FILE
+        size = ling32_family.size_of(model.name)
+        parts = ling32_family.part_sizes(size)
+        model.with_name(model.name + ".part-01.part").touch()
+        job = {"folder": str(self.base), "total_gb": size / 1e9,
+               "files": [{"path": str(model), "bytes": size, "role": "model"}]}
+        download = f"  {model.name} (part 1 of {len(parts)}): 8.34 / {parts[0] / 1e9:.2f} GB (19%)"
+        proc = mock.Mock()
+        proc.stdout = iter(["=== Step 5: downloading Ling-3.2-Air ===", *([download] * 1501),
+                            "=== Step 6: preparing the model for Strata ==="])
+        proc.wait.return_value = 1
+        with mock.patch.object(runner, "_spawn", return_value=proc), \
+                mock.patch.object(runner, "progress_job", return_value=job), \
+                mock.patch.object(runner, "adopt_prepared_files", return_value=None):
+            with self.assertRaises(R.LaunchError):
+                runner.ensure_model()
+
+        figures = [event for event in events if f"8.3 of {size / 1e9:.1f} GB" in event.text]
+        self.assertEqual(len(figures), 1501)
+        self.assertEqual(events[-1].data["step"], "6/7: preparing the model for Strata")
+        self.assertNotIn(" GB", events[-1].text)
 
 
 class Config(unittest.TestCase):
