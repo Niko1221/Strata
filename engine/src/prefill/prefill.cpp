@@ -3267,6 +3267,21 @@ void peer_had_signs(PeerPrefill& P) {
         if (lay.fmt[l].had_d)
             P.had_sh[l] = strata::kernels::hadamard_device_signs(lay.fmt[l].d_signs, (int) lay.fmt[l].n_ff);
 }
+
+// Prefill::on_prompt_routes where the routed ids stay on the GPU: the layer's ids, read back once the router has run on `stream`
+bool tell_prompt_routes(const std::function<void(int64_t, const int32_t*, int64_t)>& f, int64_t layer, const int32_t* ids,
+                        int64_t n, void* stream, std::string& err) {
+    static thread_local std::vector<int32_t> host;
+    host.resize((size_t) n);
+    cudaError_t e = cudaMemcpyAsync(host.data(), ids, (size_t) n * sizeof(int32_t), cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+    if (e == cudaSuccess) e = cudaStreamSynchronize((cudaStream_t) stream);
+    if (e != cudaSuccess) {
+        err = std::string("prefill: the routed ids' read-back for the adaptive seed failed: ") + cudaGetErrorString(e);
+        return false;
+    }
+    f(layer, host.data(), n);
+    return true;
+}
 }  // namespace
 
 bool Prefill::set_stage_helper(Prefill* helper, std::string& err) {
@@ -6010,6 +6025,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (fused_l && nib_l.on) core::nibble::fatal(l, "the prompt path's fused experts", "they read GGUF blocks");
 #endif
                     if (fused_l) {
+                        if (on_prompt_routes && !tell_prompt_routes(on_prompt_routes, l, m.ids, T * K, m.cs, err)) return false;
                         constexpr int kTypeNvfp4 = (int) strata::quant::Type::NVFP4;
                         const bool fp4_nat = fused_nat && !had_gu && !had_d && mmq_gt == kTypeNvfp4 &&
                                              mmq_dt == kTypeNvfp4 && fp4_tc::wanted();
@@ -6215,6 +6231,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         cudaStreamSynchronize(m.cs);
                         core::progress_at("reading the prompt (batched): layer", l, p0);
                         if (on_routes) on_routes(l, ids_h, T * K);   // 149-prefetch: the RAM policy's prompt seed
+                        if (on_prompt_routes) on_prompt_routes(l, ids_h, T * K);   // STRATA_ADAPT_SEED: the same download
                         if (cpu_maybe) {   // the rows buffer, once, at its largest (an expert takes at most MAXT tokens' rows)
                             const size_t cap = (size_t) std::min<int64_t>(T * K, (int64_t) strata::kernels::cpu::MAXT * m.g->n_expert) * N;
                             if (m.cpu_rows_n < cap) {
@@ -9014,6 +9031,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             return false;
         }
         core::progress_at("reading the prompt (layer-major): the experts of layer", l, pos0);
+        if (on_prompt_routes) on_prompt_routes(l, idsw, rows);   // STRATA_ADAPT_SEED: the super-chunk's ids, downloaded above
         pt.fold();
         ms_wait_a += ms_since(th0);
         const auto th1 = Clock::now();

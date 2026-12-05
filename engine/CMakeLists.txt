@@ -554,6 +554,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(adapt_coverage_rules_test PRIVATE include)
   add_test(NAME adapt_coverage_rules_test COMMAND adapt_coverage_rules_test)
 
+  # the serve adaptive tier's swap rules: per layer, STRATA_ADAPT_ACROSS / _SATBOOST / _SEED, the STRATA_ADAPT_FETCH=2 marks (header-only, no GPU)
+  add_executable(adapt_rank_test src/core/adapt_rank_test.cpp)
+  target_include_directories(adapt_rank_test PRIVATE include)
+  add_test(NAME adapt_rank_test COMMAND adapt_rank_test)
+
   # the chunk a prompt piece below the walk floor lends its buffers for (the staged layout, not the rounded chunk's streamed one): header-only rule, no GPU
   add_executable(loan_rules_test tests/prefill/loan_rules_test.cpp)
   target_include_directories(loan_rules_test PRIVATE include)
