@@ -1593,13 +1593,16 @@ namespace {
 // 7+ tokens lost its last entries).  A window of 9..16 rows (up to 160 entries) runs the same kernel on 256 threads;
 // one block size per window class, so a narrow window launches exactly the 128-thread kernel it always did.
 constexpr int kResidentPlanNarrow = 128;
-constexpr int kResidentPlanMax = kVerifyMaxT > kVerifyNarrowT ? 256 : kResidentPlanNarrow;
+// a 32 / 64-row build (dec2, exact wide windows): one thread per entry for the whole window, rounded up to a warp
+// (320 / 640 threads); the plan is the same table for any block size (groups by first occurrence, entries by rank)
+constexpr int kResidentPlanMax = kVerifyMaxT > 16 ? (kVerifyMaxT * 10 + 31) / 32 * 32
+                                 : kVerifyMaxT > kVerifyNarrowT ? 256 : kResidentPlanNarrow;
 static_assert(kVerifyNarrowT * 10 <= kResidentPlanNarrow, "resident_plan: one thread per entry");
-// a 32 / 64-row build (cuda/wide64-exact, in progress): a window of up to 25 rows fits the 256 threads; a wider one is
-// refused at run time below ("at most 256") until the plan takes more entries (a looped scan, design phase A)
-static_assert(kVerifyMaxT > 16 || kVerifyMaxT * 10 <= kResidentPlanMax, "resident_plan: one thread per entry");
-// the parallel scan keeps one partial sum per warp in s_wsum[NT / 32] and packs (entries << 16 | groups) in an int
-static_assert(kResidentPlanMax <= 256 && kResidentPlanMax % 32 == 0, "resident_plan: at most 8 warps");
+static_assert(kVerifyMaxT * 10 <= kResidentPlanMax, "resident_plan: one thread per entry");
+// the parallel scan keeps one partial sum per warp in s_wsum[NT / 32] and packs (entries << 16 | groups) in an int; a
+// block holds at most 1024 threads (32 warps)
+static_assert(kResidentPlanMax <= 1024 && kResidentPlanMax % 32 == 0, "resident_plan: at most 32 warps");
+static_assert(kVerifyMaxT > 16 || kResidentPlanMax <= 256, "resident_plan: an 8 / 16-row build keeps its 128 / 256 threads");
 static_assert(kResidentPlanMax < 32768, "resident_plan: the packed entry count must stay below 2^15");
 template <int NT, bool AllowPartial = false>
 __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
