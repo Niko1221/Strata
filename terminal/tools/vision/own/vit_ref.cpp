@@ -181,11 +181,15 @@ bool VitRef::load(const Gguf& gg, const VitGeometry& g, std::string& err) {
     g_ = g;
     std::string why;
     if (!vit_geometry_supported(g, why)) { err = "this tower is not supported: " + why; return false; }
-    // the two temporal taps of the patch embedding are summed: a still picture is fed to both
+    // the two temporal taps of the patch embedding: summed for still pictures, and kept separately for 2-frame video pairs
     std::vector<float> w0, w1;
     if (!read_t(gg, "v.patch_embd.weight", w0, err)) return false;
+    patch_w0_.clear();
+    patch_w1_.clear();
     if (g.patch_taps == 2) {
         if (!read_t(gg, "v.patch_embd.weight.1", w1, err)) return false;
+        patch_w0_ = w0;
+        patch_w1_ = w1;
         for (size_t i = 0; i < w0.size(); ++i) w0[i] += w1[i];
     }
     patch_w_ = std::move(w0);
@@ -215,11 +219,20 @@ bool VitRef::load(const Gguf& gg, const VitGeometry& g, std::string& err) {
 }
 
 bool VitRef::encode(const PreparedImage& img, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) const {
+    return encode_impl(img, nullptr, threads, rows, nx, ny, err);
+}
+
+bool VitRef::encode_pair(const PreparedImage& img0, const PreparedImage& img1, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) const {
+    return encode_impl(img0, &img1, threads, rows, nx, ny, err);
+}
+
+bool VitRef::encode_impl(const PreparedImage& img, const PreparedImage* img1, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) const {
     const VitGeometry& g = g_;
     const int P = g.patch, D = g.width, H = g.heads, HD = g.head_dim, F = g.ffn;
     if (layers_.empty()) { err = "the tower is not loaded"; return false; }
     if (HD > 128) { err = "head size above 128 is not handled by the reference"; return false; }
     if (img.w <= 0 || img.h <= 0 || img.w % g.align() != 0 || img.h % g.align() != 0) { err = "the picture size is not a multiple of patch * merge"; return false; }
+    if (img1 && (img1->w != img.w || img1->h != img.h)) { err = "video pair frames have different sizes"; return false; }
     const int nth = threads > 0 ? threads : (int) std::max(1u, std::thread::hardware_concurrency());
     const int pw = img.w / P, ph = img.h / P, N = pw * ph, nbx = pw / 2;
     nx = pw / 2;
@@ -233,19 +246,31 @@ bool VitRef::encode(const PreparedImage& img, int threads, std::vector<float>& r
         tx[(size_t) t] = 2 * (b % nbx) + r % 2;
     }
 
-    // ---- patch embedding: im2col in merge order, one GEMM ----
+    // ---- patch embedding: im2col in merge order, one GEMM (or 2-tap temporal Conv3D pair) ----
     const int K0 = 3 * P * P;
     std::vector<float> A((size_t) N * K0);
     const size_t plane = (size_t) img.w * img.h;
-    parallel_for(N, nth, [&](int t) {
-        float* a = &A[(size_t) t * K0];
-        const int py = ty[(size_t) t], px = tx[(size_t) t];
-        for (int c = 0; c < 3; ++c)
-            for (int ky = 0; ky < P; ++ky)
-                std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
-    });
+    auto fill_im2col = [&](const PreparedImage& src) {
+        parallel_for(N, nth, [&](int t) {
+            float* a = &A[(size_t) t * K0];
+            const int py = ty[(size_t) t], px = tx[(size_t) t];
+            for (int c = 0; c < 3; ++c)
+                for (int ky = 0; ky < P; ++ky)
+                    std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &src.chw[c * plane + (size_t) (py * P + ky) * src.w + (size_t) px * P], (size_t) P * sizeof(float));
+        });
+    };
     std::vector<float> x((size_t) N * D);
-    gemm(A.data(), (size_t) K0, N, K0, patch_w_.data(), D, patch_b_.data(), x.data(), (size_t) D, nth);
+    if (img1 && g.patch_taps == 2 && !patch_w0_.empty() && !patch_w1_.empty()) {
+        fill_im2col(img);
+        gemm(A.data(), (size_t) K0, N, K0, patch_w0_.data(), D, patch_b_.data(), x.data(), (size_t) D, nth);
+        fill_im2col(*img1);
+        std::vector<float> x1((size_t) N * D);
+        gemm(A.data(), (size_t) K0, N, K0, patch_w1_.data(), D, nullptr, x1.data(), (size_t) D, nth);
+        for (size_t i = 0; i < x.size(); ++i) x[i] += x1[i];
+    } else {
+        fill_im2col(img);
+        gemm(A.data(), (size_t) K0, N, K0, patch_w_.data(), D, patch_b_.data(), x.data(), (size_t) D, nth);
+    }
     A.clear();
     A.shrink_to_fit();
 

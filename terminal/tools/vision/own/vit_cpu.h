@@ -33,11 +33,15 @@ public:
     // img: a prepared picture.  rows: nx * ny rows of out_dim floats.  threads <= 0: half the hardware threads, at most 16.
     bool encode(const PreparedImage& img, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err);
 
+    // Native video temporal pair: jointly encodes (img0, img1) through the 2-tap temporal Conv3D patch embedding.
+    bool encode_pair(const PreparedImage& img0, const PreparedImage& img1, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err);
+
     const VitGeometry& geometry() const;
     const char* isa_name() const;
 
 private:
     struct Impl;
+    bool encode_impl(const PreparedImage& img, const PreparedImage* img1, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err);
     std::unique_ptr<Impl> impl_;
 };
 
