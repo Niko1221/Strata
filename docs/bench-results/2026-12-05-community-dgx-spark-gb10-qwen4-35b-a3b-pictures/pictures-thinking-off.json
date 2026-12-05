@@ -1,0 +1,333 @@
+{
+ "label": "real6-off",
+ "url": "http://localhost:<port>",
+ "thinking": "off",
+ "n": 18,
+ "correct": 18,
+ "results": [
+  {
+   "case": "photo_cat",
+   "images": [
+    "obj_cat.png"
+   ],
+   "q": "What animal is in this picture? Answer with one short sentence.",
+   "ok": true,
+   "answer": "cat",
+   "reasoning_chars": 0,
+   "ttft_s": 0.346,
+   "completion_tokens": 2,
+   "prompt_tokens": 164,
+   "decode_tok_s": null,
+   "total_s": 0.502,
+   "memavail_min_mib": 27006,
+   "err": null,
+   "run": 0
+  },
+  {
+   "case": "photo_coffee",
+   "images": [
+    "obj_coffee.png"
+   ],
+   "q": "What drink is in the cup, and what lies on the saucer next to the cup? Answer briefly.",
+   "ok": true,
+   "answer": "Coffee. A spoon.",
+   "reasoning_chars": 0,
+   "ttft_s": 0.409,
+   "completion_tokens": 6,
+   "prompt_tokens": 294,
+   "decode_tok_s": 84.4,
+   "total_s": 0.502,
+   "memavail_min_mib": 26980,
+   "err": null,
+   "run": 0
+  },
+  {
+   "case": "photo_building",
+   "images": [
+    "photo_building.jpg"
+   ],
+   "q": "What kind of building is shown, and is there a body of water in the picture? Answer briefly.",
+   "ok": true,
+   "answer": "It's a traditional Chinese pagoda, likely the Tower of Buddhist Incense at the Summer Palace in Beijing. Yes, there is a large lake—Kunming Lake—visible behind it.",
+   "reasoning_chars": 0,
+   "ttft_s": 0.43,
+   "completion_tokens": 40,
+   "prompt_tokens": 306,
+   "decode_tok_s": 90.8,
+   "total_s": 1.003,
+   "memavail_min_mib": 26976,
+   "err": null,
+   "run": 0
+  },
+  {
+   "case": "photo_flower",
+   "images": [
+    "photo_flower.jpg"
+   ],
+   "q": "What kind of object is the main subject of this photo, and what is its dominant color? Answer briefly.",
+   "ok": true,
+   "answer": "The main subject is a dahlia flower, and its dominant color is peach or apricot.",
+   "reasoning_chars": 0,
+   "ttft_s": 0.403,
+   "completion_tokens": 21,
+   "prompt_tokens": 307,
+   "decode_tok_s": 92.3,
+   "total_s": 0.752,
+   "memavail_min_mib": 26970,
+   "err": null,
+   "run": 0
+  },
+  {
+   "case": "photo_cheetah",
+   "images": [
+    "photo_cheetah.jpg"
+   ],
+   "q": "What animal is shown, and what is it doing? Answer briefly.",
+   "ok": true,
+   "answer": "A cheetah. It is running at high speed, likely chasing prey across an open savanna. The motion blur in the background emphasizes its velocity.",
+   "reasoning_chars": 0,
+   "ttft_s": 0.372,
+   "completion_tokens": 32,
+   "prompt_tokens": 215,
+   "decode_tok_s": 76.5,
+   "total_s": 1.003,
+   "memavail_min_mib": 26954,
+   "err": null,
+   "run": 0
+  },
+  {
+   "case": "photo_tower",
+   "images": [
+    "photo_tower.jpg"
+   ],
+   "q": "What landmark is this, and what color is the sky? Answer briefly.",
+   "ok": true,
+   "answer": "Eiffel Tower. Blue.",
+   "reasoning_chars": 0,
+   "ttft_s": 0.379,
+   "completion_tokens": 7,
+   "prompt_tokens": 268,
+   "decode_tok_s": 82.0,
+   "total_s": 0.502,
+   "memavail_min_mib": 26972,
+   "err": null,
+   "run": 0
+  },
+  {
+   "case": "photo_cat",
+   "images": [
+    "obj_cat.png"
+   ],
+   "q": "What animal is in this picture? Answer with one short sentence.",
+   "ok": true,
+   "answer": "cat",
+   "reasoning_chars": 0,
+   "ttft_s": 0.301,
+   "completion_tokens": 2,
+   "prompt_tokens": 164,
+   "decode_tok_s": null,
+   "total_s": 0.503,
+   "memavail_min_mib": 26959,
+   "err": null,
+   "run": 1
+  },
+  {
+   "case": "photo_coffee",
+   "images": [
+    "obj_coffee.png"
+   ],
+   "q": "What drink is in the cup, and what lies on the saucer next to the cup? Answer briefly.",
+   "ok": true,
+   "answer": "Coffee. A spoon.",
+   "reasoning_chars": 0,
+   "ttft_s": 0.352,
+   "completion_tokens": 6,
+   "prompt_tokens": 294,
+   "decode_tok_s": 85.9,
+   "total_s": 0.502,
+   "memavail_min_mib": 26958,
+   "err": null,
+   "run": 1
+  },
+  {
+   "case": "photo_building",
+   "images": [
+    "photo_building.jpg"
+   ],
+   "q": "What kind of building is shown, and is there a body of water in the picture? Answer briefly.",
+   "ok": true,
+   "answer": "It's a traditional Chinese pagoda, likely the Tower of Buddhist Incense at the Summer Palace in Beijing. Yes, there is a large lake—Kunming Lake—visible behind it.",
+   "reasoning_chars": 0,
+   "ttft_s": 0.346,
+   "completion_tokens": 40,
+   "prompt_tokens": 306,
+   "decode_tok_s": 95.6,
+   "total_s": 1.002,
+   "memavail_min_mib": 26949,
+   "err": null,
+   "run": 1
+  },
+  {
+   "case": "photo_flower",
+   "images": [
+    "photo_flower.jpg"
+   ],
+   "q": "What kind of object is the main subject of this photo, and what is its dominant color? Answer briefly.",
+   "ok": true,
+   "answer": "The main subject is a dahlia flower, and its dominant color is peach or apricot.",
+   "reasoning_chars": 0,
+   "ttft_s": 0.347,
+   "completion_tokens": 21,
+   "prompt_tokens": 307,
+   "decode_tok_s": 98.1,
+   "total_s": 0.752,
+   "memavail_min_mib": 26947,
+   "err": null,
+   "run": 1
+  },
+  {
+   "case": "photo_cheetah",
+   "images": [
+    "photo_cheetah.jpg"
+   ],
+   "q": "What animal is shown, and what is it doing? Answer briefly.",
+   "ok": true,
+   "answer": "A cheetah. It is running at high speed, likely chasing prey across an open savanna. The motion blur in the background emphasizes its velocity.",
+   "reasoning_chars": 0,
+   "ttft_s": 0.311,
+   "completion_tokens": 32,
+   "prompt_tokens": 215,
+   "decode_tok_s": 79.4,
+   "total_s": 0.752,
+   "memavail_min_mib": 26947,
+   "err": null,
+   "run": 1
+  },
+  {
+   "case": "photo_tower",
+   "images": [
+    "photo_tower.jpg"
+   ],
+   "q": "What landmark is this, and what color is the sky? Answer briefly.",
+   "ok": true,
+   "answer": "Eiffel Tower. Blue.",
+   "reasoning_chars": 0,
+   "ttft_s": 0.336,
+   "completion_tokens": 7,
+   "prompt_tokens": 268,
+   "decode_tok_s": 96.0,
+   "total_s": 0.5,
+   "memavail_min_mib": 26947,
+   "err": null,
+   "run": 1
+  },
+  {
+   "case": "photo_cat",
+   "images": [
+    "obj_cat.png"
+   ],
+   "q": "What animal is in this picture? Answer with one short sentence.",
+   "ok": true,
+   "answer": "cat",
+   "reasoning_chars": 0,
+   "ttft_s": 0.304,
+   "completion_tokens": 2,
+   "prompt_tokens": 164,
+   "decode_tok_s": null,
+   "total_s": 0.501,
+   "memavail_min_mib": 26934,
+   "err": null,
+   "run": 2
+  },
+  {
+   "case": "photo_coffee",
+   "images": [
+    "obj_coffee.png"
+   ],
+   "q": "What drink is in the cup, and what lies on the saucer next to the cup? Answer briefly.",
+   "ok": true,
+   "answer": "Coffee. A spoon.",
+   "reasoning_chars": 0,
+   "ttft_s": 0.355,
+   "completion_tokens": 6,
+   "prompt_tokens": 294,
+   "decode_tok_s": 69.3,
+   "total_s": 0.502,
+   "memavail_min_mib": 26951,
+   "err": null,
+   "run": 2
+  },
+  {
+   "case": "photo_building",
+   "images": [
+    "photo_building.jpg"
+   ],
+   "q": "What kind of building is shown, and is there a body of water in the picture? Answer briefly.",
+   "ok": true,
+   "answer": "It's a traditional Chinese pagoda, likely the Tower of Buddhist Incense at the Summer Palace in Beijing. Yes, there is a large lake—Kunming Lake—visible behind it.",
+   "reasoning_chars": 0,
+   "ttft_s": 0.347,
+   "completion_tokens": 40,
+   "prompt_tokens": 306,
+   "decode_tok_s": 95.3,
+   "total_s": 1.003,
+   "memavail_min_mib": 26953,
+   "err": null,
+   "run": 2
+  },
+  {
+   "case": "photo_flower",
+   "images": [
+    "photo_flower.jpg"
+   ],
+   "q": "What kind of object is the main subject of this photo, and what is its dominant color? Answer briefly.",
+   "ok": true,
+   "answer": "The main subject is a dahlia flower, and its dominant color is peach or apricot.",
+   "reasoning_chars": 0,
+   "ttft_s": 0.353,
+   "completion_tokens": 21,
+   "prompt_tokens": 307,
+   "decode_tok_s": 99.8,
+   "total_s": 0.754,
+   "memavail_min_mib": 26956,
+   "err": null,
+   "run": 2
+  },
+  {
+   "case": "photo_cheetah",
+   "images": [
+    "photo_cheetah.jpg"
+   ],
+   "q": "What animal is shown, and what is it doing? Answer briefly.",
+   "ok": true,
+   "answer": "A cheetah. It is running at high speed, likely chasing prey across an open savanna. The motion blur in the background emphasizes its velocity.",
+   "reasoning_chars": 0,
+   "ttft_s": 0.308,
+   "completion_tokens": 32,
+   "prompt_tokens": 215,
+   "decode_tok_s": 79.7,
+   "total_s": 0.752,
+   "memavail_min_mib": 26960,
+   "err": null,
+   "run": 2
+  },
+  {
+   "case": "photo_tower",
+   "images": [
+    "photo_tower.jpg"
+   ],
+   "q": "What landmark is this, and what color is the sky? Answer briefly.",
+   "ok": true,
+   "answer": "Eiffel Tower. Blue.",
+   "reasoning_chars": 0,
+   "ttft_s": 0.336,
+   "completion_tokens": 7,
+   "prompt_tokens": 268,
+   "decode_tok_s": 97.1,
+   "total_s": 0.501,
+   "memavail_min_mib": 26963,
+   "err": null,
+   "run": 2
+  }
+ ]
+}

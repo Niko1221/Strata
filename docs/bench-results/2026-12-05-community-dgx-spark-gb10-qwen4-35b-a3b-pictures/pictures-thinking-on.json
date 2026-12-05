@@ -1,0 +1,117 @@
+{
+ "label": "real6-on",
+ "url": "http://localhost:<port>",
+ "thinking": "on",
+ "n": 6,
+ "correct": 6,
+ "results": [
+  {
+   "case": "photo_cat",
+   "images": [
+    "obj_cat.png"
+   ],
+   "q": "What animal is in this picture? Answer with one short sentence.",
+   "ok": true,
+   "answer": "A cat is in this picture.",
+   "reasoning_chars": 243,
+   "ttft_s": 0.311,
+   "completion_tokens": 64,
+   "prompt_tokens": 163,
+   "decode_tok_s": 91.9,
+   "total_s": 1.002,
+   "memavail_min_mib": 26967,
+   "err": null,
+   "run": 0
+  },
+  {
+   "case": "photo_coffee",
+   "images": [
+    "obj_coffee.png"
+   ],
+   "q": "What drink is in the cup, and what lies on the saucer next to the cup? Answer briefly.",
+   "ok": true,
+   "answer": "The cup contains coffee (with a foamy crema on top), and a metal spoon lies on the saucer beside it.",
+   "reasoning_chars": 326,
+   "ttft_s": 0.345,
+   "completion_tokens": 106,
+   "prompt_tokens": 293,
+   "decode_tok_s": 90.4,
+   "total_s": 1.756,
+   "memavail_min_mib": 26961,
+   "err": null,
+   "run": 0
+  },
+  {
+   "case": "photo_building",
+   "images": [
+    "photo_building.jpg"
+   ],
+   "q": "What kind of building is shown, and is there a body of water in the picture? Answer briefly.",
+   "ok": true,
+   "answer": "It's a Chinese pagoda (a multi-tiered tower with curved eaves), and yes, there is a body of water (a lake) behind it.",
+   "reasoning_chars": 287,
+   "ttft_s": 0.342,
+   "completion_tokens": 95,
+   "prompt_tokens": 305,
+   "decode_tok_s": 87.7,
+   "total_s": 1.504,
+   "memavail_min_mib": 26953,
+   "err": null,
+   "run": 0
+  },
+  {
+   "case": "photo_flower",
+   "images": [
+    "photo_flower.jpg"
+   ],
+   "q": "What kind of object is the main subject of this photo, and what is its dominant color? Answer briefly.",
+   "ok": true,
+   "answer": "The main subject is a flower (a dahlia-like bloom), and its dominant color is peach/orange.",
+   "reasoning_chars": 383,
+   "ttft_s": 0.345,
+   "completion_tokens": 104,
+   "prompt_tokens": 306,
+   "decode_tok_s": 92.2,
+   "total_s": 1.503,
+   "memavail_min_mib": 26952,
+   "err": null,
+   "run": 0
+  },
+  {
+   "case": "photo_cheetah",
+   "images": [
+    "photo_cheetah.jpg"
+   ],
+   "q": "What animal is shown, and what is it doing? Answer briefly.",
+   "ok": true,
+   "answer": "A cheetah is running (sprinting) at high speed across the ground.",
+   "reasoning_chars": 342,
+   "ttft_s": 0.303,
+   "completion_tokens": 90,
+   "prompt_tokens": 214,
+   "decode_tok_s": 87.3,
+   "total_s": 1.504,
+   "memavail_min_mib": 26945,
+   "err": null,
+   "run": 0
+  },
+  {
+   "case": "photo_tower",
+   "images": [
+    "photo_tower.jpg"
+   ],
+   "q": "What landmark is this, and what color is the sky? Answer briefly.",
+   "ok": true,
+   "answer": "The Eiffel Tower; the sky is blue.",
+   "reasoning_chars": 404,
+   "ttft_s": 0.334,
+   "completion_tokens": 97,
+   "prompt_tokens": 267,
+   "decode_tok_s": 88.7,
+   "total_s": 1.504,
+   "memavail_min_mib": 26966,
+   "err": null,
+   "run": 0
+  }
+ ]
+}

@@ -10,7 +10,8 @@ Nothing here is known to work on another ARM machine.
 - **Works:** Qwen3.8-Flash-Next IQ3_S and the NVFP4 GPTQ pack (64K context, every expert in the GPU's cache),
   the Terminal (`strata launch`, `strata update`, `strata serve`) and the engine packages of the signed feed.
 - **Not built for ARM:** the desktop app (no AppImage; use the Terminal), the HIP, SYCL and CPU-only engines, and the Q2_0 and Gyro packs,
-  whose CPU kernels are x86-only (the engine refuses them at start). Picture reading is compiled in and was not tried on the Spark.
+  whose CPU kernels are x86-only (the engine refuses them at start). Picture reading is compiled in and was not tried with Qwen3.8-Flash-Next on the Spark; Qwen4-35B-A3B pictures on the GPU reader are in
+  [QWEN4_35B.md](QWEN4_35B.md#gpu-reader-on-a-dgx-spark-gb10-with-a-community-gguf).
 - **Not tested:** contexts above 128K, more than eight chat slots (four and eight were measured: "Several chats at once" below), a long soak. `strata doctor --live` lists the GB10 with no memory
   figure, because `nvidia-smi` reports none for it.
 
