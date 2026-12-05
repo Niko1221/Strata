@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { hostApi, thermalApi, type HostMonitor } from './api';
+import { nativeState, type HostNativeState } from './host';
 import { initialTelemetry, nextTelemetry } from './demo';
 import { useApp } from './store';
 import type { Telemetry, ThermalState } from './types';
@@ -19,12 +20,44 @@ function phaseOf(value: string | undefined): Telemetry['phase'] {
   return value === 'reading' || value === 'generating' || value === 'thinking' || value === 'error' ? value : 'idle';
 }
 
-function mapHost(monitor: HostMonitor, previous: Telemetry): Telemetry {
+function prettifyVariant(id: string): string {
+  return id.replace(/^strata-/, '').replace(/[-_]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+/**
+ * Which model the live numbers belong to. The monitor alone does not say
+ * (its variantId only exists around a turn), so identity comes from the
+ * host's native instances: a ready/loading instance names the loaded model,
+ * and a known-empty instance list means honestly "No model loaded". Without
+ * this the demo seed identity (Qwen4…) would stick forever via the spread
+ * below — that was the "default max speed of qwen 4" bug.
+ */
+function liveIdentity(monitor: HostMonitor, native: HostNativeState | null, previous: Telemetry): Pick<Telemetry, 'model' | 'quant' | 'contextMax'> {
+  const instance = native?.instances?.find((i) => i.status === 'ready' || i.status === 'loading') ?? native?.instances?.[0];
+  if (instance) {
+    const installed = native?.installed?.models?.find((m) => m.model === instance.model);
+    return {
+      model: instance.label || installed?.model_name || instance.model || instance.apiModelId || 'Loaded model',
+      quant: installed?.backend ? installed.backend.toUpperCase() : '',
+      contextMax: instance.context?.maxTokens ?? installed?.context ?? monitor.context?.maxTokens ?? previous.contextMax,
+    };
+  }
+  if (monitor.variantId) {
+    return { model: prettifyVariant(monitor.variantId), quant: '', contextMax: monitor.context?.maxTokens ?? previous.contextMax };
+  }
+  if (native) return { model: 'No model loaded', quant: '', contextMax: monitor.context?.maxTokens ?? previous.contextMax };
+  return { model: previous.model, quant: previous.quant, contextMax: monitor.context?.maxTokens ?? previous.contextMax };
+}
+
+function mapHost(monitor: HostMonitor, previous: Telemetry, native: HostNativeState | null): Telemetry {
   const contextUsed = monitor.context?.usedTokens ?? previous.contextUsed;
-  const contextMax = monitor.context?.maxTokens ?? previous.contextMax;
+  const identity = liveIdentity(monitor, native, previous);
+  const contextMax = identity.contextMax;
   // While a turn runs, outputTps is live. Between turns the host reports the
   // last answer's average (totals.avgTps), which is the honest "decode" number.
-  const decode = monitor.outputTps || monitor.totals?.avgTps || previous.decodeTps;
+  // Never fall back to the demo seed speed once live: a fresh live session
+  // with no turns yet honestly reads 0 until the loaded model answers.
+  const decode = monitor.outputTps || monitor.totals?.avgTps || (previous.source === 'live' ? previous.decodeTps : 0);
   const history = monitor.history?.length
     ? monitor.history.slice(-90).map((point) => ({
         t: point.t ?? Date.now(),
@@ -40,9 +73,15 @@ function mapHost(monitor: HostMonitor, previous: Telemetry): Telemetry {
         memory: monitor.hardware?.ramUsedGb ?? previous.memoryUsedGb,
         pressure: previous.history[previous.history.length - 1]?.pressure ?? 0,
       }];
+  const firstLive = previous.source !== 'live';
   return {
     ...previous,
     source: 'live',
+    model: identity.model,
+    quant: identity.quant,
+    // Window stats the monitor shape does not carry must not keep their
+    // demo seed values once live; they earn real values from live turns.
+    ...(firstLive ? { windowMs: 0, tokensPerWindow: 0, acceptance: 0, expertWindowMb: 0, tokensOut: monitor.totals?.tokensOut ?? 0 } : {}),
     phase: phaseOf(monitor.phase),
     decodeTps: decode,
     prefillTps: monitor.promptTps ?? previous.prefillTps,
@@ -73,16 +112,27 @@ export function TelemetryProvider({ children }: { children: ReactNode }) {
   const [live, setLive] = useState(false);
   const [readingDie, setReadingDie] = useState(false);
   const busy = useRef(false);
+  const nativeRef = useRef<HostNativeState | null>(null);
+  const tickRef = useRef(0);
 
   const refresh = useCallback(async () => {
     if (busy.current) return;
     busy.current = true;
     try {
-      const [thermalState, monitor] = await Promise.all([thermalApi.state(), hostApi.monitor()]);
+      tickRef.current += 1;
+      // Native state names the loaded model, but asking Control every 2 s is
+      // churn; refresh it on the first tick and then every fifth (~10 s).
+      const wantNative = tickRef.current === 1 || tickRef.current % 5 === 0;
+      const [thermalState, monitor, native] = await Promise.all([
+        thermalApi.state(),
+        hostApi.monitor(),
+        wantNative ? nativeState() : Promise.resolve(nativeRef.current),
+      ]);
+      if (native) nativeRef.current = native;
       if (thermalState) setThermal(thermalState);
       if (monitor) {
         setLive(true);
-        setTelemetry((previous) => mapHost(monitor, previous));
+        setTelemetry((previous) => mapHost(monitor, previous, nativeRef.current));
       } else {
         setLive(false);
         setTelemetry((previous) => {

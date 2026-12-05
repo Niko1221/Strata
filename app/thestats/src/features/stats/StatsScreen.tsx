@@ -56,7 +56,7 @@ export function StatsScreen() {
           <span className="eyebrow">Live from this Mac</span>
           <h1>Your Mac, at a glance.</h1>
           <p>
-            {modelDisplayName(telemetry.model)} <span className="dotsep">·</span> {telemetry.quant} <span className="dotsep">·</span> {tok(telemetry.contextMax)} context
+            {modelDisplayName(telemetry.model)}{telemetry.quant ? <><span className="dotsep">·</span> {telemetry.quant}</> : null} <span className="dotsep">·</span> {tok(telemetry.contextMax)} context
             <span className="dotsep">·</span> {live ? 'host connected' : telemetry.source === 'offline' ? 'host offline' : 'demo stream'}
           </p>
         </div>

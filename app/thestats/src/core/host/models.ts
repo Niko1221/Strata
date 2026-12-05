@@ -25,7 +25,7 @@ export interface HostModels {
 
 export async function listModels(): Promise<HostModels | null> {
   try {
-    return await get<HostModels>('/api/models', 6000);
+    return await get<HostModels>('/api/models', 15_000);
   } catch {
     return null;
   }
@@ -40,6 +40,7 @@ export interface HostNativeState {
     model?: string;
     variantId?: string;
     apiModelId?: string;
+    label?: string;
     status?: string;
     context?: { maxTokens?: number; usedTokens?: number };
   }>;
@@ -60,7 +61,9 @@ export interface HostNativeState {
 
 export async function nativeState(): Promise<HostNativeState | null> {
   try {
-    return await get<HostNativeState>('/api/native', 8000);
+    // The cold native read builds the full catalog via Control; 8 s was
+    // timing out during model loads and bouncing the UI onto demo rows.
+    return await get<HostNativeState>('/api/native', 30_000);
   } catch {
     return null;
   }

@@ -52,6 +52,7 @@ export const thermalApi = {
  *  is fully usable in demo mode when no host is running. */
 export interface HostMonitor {
   phase?: string;
+  variantId?: string | null;
   outputTps?: number;
   promptTps?: number;
   totals?: { avgTps?: number; tokensIn?: number; tokensOut?: number; requests?: number; ttftMs?: number };

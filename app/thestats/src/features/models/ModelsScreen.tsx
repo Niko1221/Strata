@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useApp } from '../../core/store';
 import { DEMO_MODELS } from '../../core/demo';
 import { fmt, modelDisplayName, tok } from '../../core/format';
@@ -57,7 +57,12 @@ function mapModels(library: HostModels | null, native: HostNativeState | null, d
       .sort((a, b) => Number(b.loaded) - Number(a.loaded) || a.name.localeCompare(b.name));
   }
 
-  if (!library?.variants?.length) return DEMO_MODELS;
+  // No demo fallback here: when the host is live but the library read came
+  // back empty/failed, the screen shows its honest empty state instead of
+  // demo rows (whose Qwen4 card claims loaded:true with no instance to
+  // unload — the "can't unload Qwen4" bug). Demo rows are set explicitly
+  // only on the offline path in fetchModels below.
+  if (!library?.variants?.length) return [];
   const loadedId = native?.defaultId
     ? native.instances?.find((instance) => instance.id === native.defaultId)?.variantId
     : library.loaded;
@@ -77,38 +82,43 @@ function mapModels(library: HostModels | null, native: HostNativeState | null, d
       fit: fitOf(variant.minMemoryGb),
       note: variant.blurb || 'Not installed. Download it in the terminal, then load it here.',
     }));
-  if (!rows.length) return DEMO_MODELS;
   return rows.sort((a, b) => Number(b.loaded) - Number(a.loaded) || a.name.localeCompare(b.name)).slice(0, 12);
 }
 
 export function ModelsScreen() {
   const { settings, updateSettings, toast } = useApp();
   const { telemetry } = useTelemetry();
-  const [models, setModels] = useState<ModelInfo[]>(DEMO_MODELS);
+  const [models, setModels] = useState<ModelInfo[]>([]);
   const [hostLive, setHostLive] = useState(false);
   const [loading, setLoading] = useState<string | null>(null);
   const [unloading, setUnloading] = useState<string | null>(null);
   const { guard, setGuard } = useMachineGuardState();
   const [context, setContext] = useState('32768');
 
+  const decodeRef = useRef(telemetry.decodeTps);
+  decodeRef.current = telemetry.decodeTps;
+
+  const fetchModels = useCallback(async () => {
+    const health = await hostHealth();
+    if (!health) {
+      setHostLive(false);
+      setModels(DEMO_MODELS);
+      return;
+    }
+    setHostLive(true);
+    const [library, native] = await Promise.all([listModels(), nativeState()]);
+    // Both reads failed: keep the honest empty state (with Retry) rather
+    // than demo rows pretending a model is loaded.
+    setModels(library || native ? mapModels(library, native, decodeRef.current) : []);
+  }, []);
+
   useEffect(() => {
-    let cancelled = false;
-    void (async () => {
-      const health = await hostHealth();
-      if (cancelled) return;
-      if (!health) {
-        setHostLive(false);
-        setModels(DEMO_MODELS);
-        return;
-      }
-      setHostLive(true);
-      const [library, native] = await Promise.all([listModels(), nativeState()]);
-      if (!cancelled) {
-        setModels(mapModels(library, native, telemetry.decodeTps));
-      }
-    })();
-    return () => { cancelled = true; };
-  }, [telemetry.decodeTps]);
+    void fetchModels();
+    // A load/unload finishing in the background (or in the terminal) must
+    // show up here without remounting; mount-only data goes stale.
+    const timer = window.setInterval(() => { void fetchModels(); }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [fetchModels]);
 
   const contextTokens = Number(context);
   const baseGb = 4.0;
@@ -184,6 +194,15 @@ export function ModelsScreen() {
 
       <div className="models-grid">
         <div className="models-list">
+          {hostLive && models.length === 0 ? (
+            <Card>
+              <CardHead title="No models to show" hint="The App Host answered, but the library read came back empty" icon={<Icon name="chip" size={18} />} />
+              <p className="fine">Control may still be starting, or the read timed out while a model loads. Nothing here is demo data — retry when it settles.</p>
+              <div className="model-card__actions">
+                <Button variant="secondary" size="sm" icon="refresh" onClick={() => void fetchModels()}>Retry</Button>
+              </div>
+            </Card>
+          ) : null}
           {models.map((model) => (
             <Card key={model.id} className={`model-card ${model.loaded ? 'is-loaded' : ''}`.trim()}>
               <div className="model-card__head">
@@ -197,7 +216,7 @@ export function ModelsScreen() {
               <p className="model-card__note">{model.note}</p>
               <div className="model-card__stats">
                 <div><span>Context</span><strong>{tok(model.context)}</strong></div>
-                <div><span>Decode</span><strong>{model.tps ? `${fmt(model.tps, 1)} tok/s` : 'not loaded'}</strong></div>
+                <div><span>Decode</span><strong>{model.loaded ? `${fmt(telemetry.decodeTps, 1)} tok/s` : model.tps ? `${fmt(model.tps, 1)} tok/s` : 'not loaded'}</strong></div>
                 <div><span>Plan</span><strong>{model.fit === 'tight' ? 'tight fit' : fitLabel(model.fit)}</strong></div>
               </div>
               <div className="model-card__actions">
