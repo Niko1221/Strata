@@ -588,6 +588,21 @@ def transient_start_failure(log: str | None, offset: int, elapsed_s: float, rc: 
     return not engine_lines and rc != 1 and not engine_crashed(rc)
 
 
+def q4s_dump(ids, held, out, why) -> None:
+    """STRATA_Q4S_DUMP=<folder> (diagnosis only, off when unset): one JSON file per Qwen4 request on strata-q4-lite with the prompt as rendered, what the engine
+    held, the prompt sent and the reason (Service._q4s_resume_ids), to find where a client's history parts from the engine's."""
+    folder = os.environ.get("STRATA_Q4S_DUMP")
+    if not folder:
+        return
+    try:
+        os.makedirs(folder, exist_ok=True)
+        name = os.path.join(folder, f"q4s-{time.strftime('%Y%m%d-%H%M%S')}-{time.monotonic_ns() % 10**9:09d}.json")
+        with open(name, "w", encoding="utf-8") as f:
+            json.dump({"why": why, "ids": list(ids), "held": list(held[1]) if held and held[1] is not None else None, "out": list(out)}, f)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
 def echo_requests(log_path: str, offset: int) -> None:
     """STRATA_REQUEST_LINES=1: one stdout line per finished request, from the engine's own summary in its log.
 
@@ -916,6 +931,9 @@ class StrataEngine:
         self.progress_ms = 0             # PP's own milliseconds since the prompt started (its third field)
         self.reused = 0                  # RESUME: prompt tokens not read again (a client takes them out of the work)
         self.q4s_resident = None         # strata-q4-lite: (process, the last request's prompt + the tokens it made) - what the engine holds for the next one (Service._q4s_resume_ids)
+        self.q4s_why = None              # ... and what the server decided for the request on its way (the engine log's "qwen4 reuse:" line, _q4s_log)
+
+
         self.silent_note = None
         self.last_err = None
         self._last_exit_code = None
@@ -2995,6 +3013,7 @@ class StrataEngine:
                     continue
                 if line is None:
                     done = True
+                    self.q4s_resident = None
                     raise self._engine_died(proc0)
                 heard = time.monotonic()                  # any line is output: T, PP, RESUME, INFO ...
                 beat = heard
@@ -3041,6 +3060,8 @@ class StrataEngine:
                 elif line.startswith("DONE"):
                     self._parse_done(line)
                     done = True
+                    if held is not None:
+                        self._q4s_log(len(ids), len(held) - len(ids))
                     if self.last.get("finish") == "nonfinite":   # #879
                         self.q4s_resident = None
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
@@ -3091,9 +3112,27 @@ class StrataEngine:
                         self.stat = ling32_kind.parse_stat(line)
                     if line.startswith("DONE"):
                         self._parse_done(line)
+                        if held is not None:
+                            self._q4s_log(len(ids), len(held) - len(ids))
                         break
                     if not self.can_stop:
                         heard = time.monotonic()
+
+    def _q4s_log(self, n_prompt: int, made: int) -> None:
+        """strata-q4-lite: one line per request in the engine's log - how much of the prompt the engine resumed (its RESUME) and why the server's prompt does or does
+        not continue what the engine held (Service._q4s_resume_ids).  Other engines never get here."""
+        why, self.q4s_why = getattr(self, "q4s_why", None), None
+        # (the prompt length it was decided for, the reason): only for this request's prompt (a forced call's opening may follow it), never another request's
+        why = why[1] if isinstance(why, tuple) and len(why) == 2 and why[0] <= n_prompt <= why[0] + 64 else None
+        log = getattr(self, "log", None)
+        if log is None or not hasattr(log, "write"):
+            return
+        try:
+            log.write(f"[strata] {time.strftime('%H:%M:%S')} qwen4 reuse: {int(self.reused or 0)} of {n_prompt} prompt tokens resumed, "
+                      f"{n_prompt - int(self.reused or 0)} read, {made} made; {why or 'no reuse check (pictures, or not a chat prompt)'}\n")
+            log.flush()
+        except (OSError, ValueError):
+            pass
 
     @staticmethod
     def _swallow_trailing_done(lines_q, wait: float = 0.3) -> None:
@@ -6055,33 +6094,46 @@ class Service:
         if self.prompts is not None:
             self.prompts.forget(ids)
 
-    def _q4s_resume_ids(self, ids, kwargs):
+    def _q4s_resume_ids(self, ids, kwargs, note=True):
         """Qwen4 on strata-q4-lite: the prompt with the engine's own reply turns put back where the client sent them without their reasoning
         (qwen4_dialect.splice_resident), so it extends what the engine holds and the conversation is not read again from its first token.  Every
-        other model, engine, a client that asks for preserve_thinking false, or a prompt that does not continue the engine's: `ids` unchanged."""
+        other model, engine, a client that asks for preserve_thinking false, or a prompt that does not continue the engine's: `ids` unchanged.
+        `note` False (a token count): no log line, nothing printed."""
         eng = self.engine
         if getattr(self, "family", None) != "qwen4" or getattr(eng, "q4s_engine", False) is not True:
             return ids
+        out, why = self._q4s_splice(ids, kwargs, eng)
+        if not note:
+            return out
+        eng.q4s_why = (len(out), why)    # StrataEngine.generate writes it with the engine's own RESUME count: the log line (_q4s_log)
+        q4s_dump(ids, getattr(eng, "q4s_resident", None), out, why)
+        if out is not ids:
+            print(f"[strata] Qwen4: the client's history continues what the engine holds once its reply turns keep their reasoning "
+                  f"({len(ids)} -> {len(out)} prompt tokens)", flush=True)
+        return out
+
+    def _q4s_splice(self, ids, kwargs, eng):
+        """-> (ids, why) for _q4s_resume_ids.  (Replicas are not looked at: a prompt put together for one engine and sent to another is only read in full there.)"""
         held = getattr(eng, "q4s_resident", None)
-        if not held or held[0] is None or held[0] is not getattr(eng, "proc", None) or (kwargs or {}).get("preserve_thinking") is False:
-            return ids
+        if not held or held[0] is None or held[0] is not getattr(eng, "proc", None):
+            return ids, "nothing held" if not held else "the engine started again"
+        if (kwargs or {}).get("preserve_thinking") is False:
+            return ids, "the client asks for preserve_thinking false"
         marks = getattr(self, "_q4s_marks", None)
         if marks is None:
             one = lambda s: self.tok.encode(s, parse_special=True)   # noqa: E731
             ims, ime, te = one("<|im_start|>"), one(IM_END), one(THINK_END)
-            marks = self._q4s_marks = (ims[0], ime[0], te[0], one("assistant\n")) if len(ims) == len(ime) == len(te) == 1 else ()
+            marks = self._q4s_marks = (ims[0], ime[0], te[0], one("assistant\n"), one("user\n")) if len(ims) == len(ime) == len(te) == 1 else ()
         if not marks:
-            return ids
-        out = qwen4_dialect.splice_resident(list(ids), held[1], im_start=marks[0], im_end=marks[1], think_end=marks[2], assistant=marks[3],
-                                            decode=self.tok.decode)
-        if out is ids or out == list(ids):
-            return ids
+            return ids, "the tokenizer has no single-token turn marks"
+        out, why = qwen4_dialect.splice_resident_why(list(ids), list(held[1]), im_start=marks[0], im_end=marks[1], think_end=marks[2], assistant=marks[3],
+                                                     user=marks[4], decode=self.tok.decode)   # (a copy: a request still running appends to it)
+        if out == list(ids):
+            return ids, why
         ctx = int(getattr(eng, "max_context", 0) or 0)
         if ctx > 0 and len(out) > ctx - CTX_SLACK - fit_floor(ctx):     # the reasoning put back must not cost the answer its room: read it again instead
-            return ids
-        print(f"[strata] Qwen4: the client's history continues the engine's {len(held[1])} tokens once its reply turns keep their reasoning "
-              f"({len(ids)} -> {len(out)} prompt tokens)", flush=True)
-        return out
+            return ids, f"{why}, but {len(out)} tokens leave the reply too little room in the context"
+        return out, why
 
     def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
@@ -6113,8 +6165,6 @@ class Service:
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if getattr(self, "family", None) == "qwen4" and not images_of(messages):
             ids = self._q4s_resume_ids(ids, kwargs)
-
-
         if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
@@ -9262,7 +9312,10 @@ def make_handler(svc: Service):
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             stop_strings(req)                                 # the same 400 as the request itself would get
             check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
-            self._json(200, {"input_tokens": len(svc.encode_prompt(messages, tools, kw, store=False))})
+            ids = svc.encode_prompt(messages, tools, kw, store=False)
+            if getattr(svc, "family", None) == "qwen4" and not images_of(messages):     # the prompt the request itself would send (prepare): its prompt_tokens
+                ids = svc._q4s_resume_ids(ids, kw, note=False)
+            self._json(200, {"input_tokens": len(ids)})
 
         def _anthropic(self, req):
             svc.load()

@@ -114,7 +114,8 @@ def main(argv=None) -> int:
             cv.notify()
     threading.Thread(target=reader, daemon=True).start()
     n_req = 0
-    previous: list[int] = []
+    previous: list[int] = []            # what the engine holds: the last prompt and the tokens it made
+    made_last = False
     while True:
         with cv:
             while not lines and not eof:
@@ -155,11 +156,11 @@ def main(argv=None) -> int:
         if len(ids) >= ctx:
             say(f"ERR prompt exceeds context ({len(ids)} of {ctx})")
             continue
-        common = 0
-        while common < min(len(ids), len(previous)) and ids[common] == previous[common]:
-            common += 1
-        reused = common if common >= 16 else 0
-        previous = ids
+        # the real engine's prefix reuse (q4_serve.hpp): the state it holds is the last prompt + what it made, all but the last token fed; a prompt that
+        # extends that exactly continues from there, anything else is read from the start (the recurrent state cannot be rewound)
+        fed = max(0, len(previous) - 1) if made_last else len(previous)
+        reused = fed if 0 < fed < len(ids) and ids[:fed] == previous[:fed] else 0
+        previous = list(ids)
         if reused:
             say(f"RESUME {reused}")
         script = scripts[min(n_req, len(scripts) - 1)] if scripts else [ord("o"), ord("k"), END_IDS[0]]
@@ -172,6 +173,7 @@ def main(argv=None) -> int:
         prompt_ms = (time.monotonic() - t0) * 1000
         t1 = time.monotonic()
         made, finish = 0, "length"
+
         for tok in script:
             if stop.is_set():
                 finish = "cancel"
@@ -179,7 +181,10 @@ def main(argv=None) -> int:
             if made >= max_new:
                 break
             say(f"T {tok}")
+            previous.append(tok)
             made += 1
+
+
             if tok in END_IDS:
                 finish = "stop"
                 break
@@ -187,6 +192,7 @@ def main(argv=None) -> int:
                 time.sleep(delay)
         else:
             finish = "stop" if made < max_new else "length"
+        made_last = made > 0
         if stop.is_set() and finish != "stop":
             finish = "cancel"
         stat = {"decode_tps": "60.0", "prefill_tps": "900.0"}
