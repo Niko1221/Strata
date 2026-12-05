@@ -2153,8 +2153,11 @@ class OutputParser:
 
     def _opener_ok(self) -> bool:
         """The reasoning text so far puts a `<tool_call>` at the start of a line, outside a code fence and outside
-        inline code (`_in_code`)."""
-        return not self.fence and not self.line.strip() and self.ticks % 2 == 0 and not self._in_indented_block()
+        inline code (`_in_code`) - or right after the end-of-thinking marker the model wrote as text (`response`),
+        which Qwen4 does before a call it means to run."""
+        tail = self.line.rstrip()
+        return (not self.fence and self.ticks % 2 == 0 and not self._in_indented_block()
+                and (not self.line.strip() or tail.endswith(THINK_END.strip()) or tail.endswith(CALL_END)))
 
     def _in_indented_block(self) -> bool:
         """#4703: the current line is part of an indented code block: four spaces or a tab, after a blank line or another such line."""
@@ -2187,7 +2190,7 @@ class OutputParser:
         if before not in ('"', "'", "`"):
             # #6218: a backtick span the model opened (an odd count in the paragraph so far) that the tag sits inside, written on its own line:
             # "the marker `" + line break + tag + line break + "`" - the backtick after the tag closes the span the tag is quoted in
-            if (head.rstrip().endswith("`") or not head.strip()) and (self.ticks + head.count("`")) % 2 == 1:
+            if (head.rstrip("\r\n").endswith("`") or not head.strip()) and (self.ticks + head.count("`")) % 2 == 1:
                 if not after.strip():
                     return None
                 return after.lstrip().startswith("`")
@@ -2664,6 +2667,11 @@ class OutputParser:
                         self.pending[-1][0] += self.buf[:len(self.buf) - len(stripped)]
                         self.buf = stripped
                     if not self.buf:
+                        return out
+                    if self.buf.startswith(CALL_END):      # the closer of the call just stored (#8057)
+                        self.buf = self.buf[len(CALL_END):]
+                        continue
+                    if CALL_END.startswith(self.buf):      # ... or a closer split across feeds: hold it
                         return out
                     bare = self._bare_in_reasoning() if self.recover and self.schemas else None
                     if self.buf.startswith(CALL_START):

@@ -88,6 +88,16 @@ class Gates(unittest.TestCase):
         self.check("Two steps.\n" + CALL + "\n\n" + CALL, 2)
         self.check("Two steps.\n" + CALL + "\n</think>\n\ndone", 1)
 
+    def test_a_call_after_the_written_end_marker_is_recovered(self):
+        # Qwen4 writes the end of its thinking as the text `</think>` and puts the call on the same line
+        # (live 2026-12-05, U:/dev/tetris: two complete edits stayed reasoning, finish=stop, no tool_calls).
+        THINK = "<" + "/think>"          # built, so an editor cannot take the tag for markup
+        self.check("Done. " + THINK + CALL, 1)
+        self.check("Done. " + THINK + CALL + CALL, 2)        # the second call on the closer's line
+        self.check("Done. " + THINK + CALL + "\n" + CALL, 2)
+        self.check("Done. " + THINK + "\n" + CALL, 1)        # a newline already opened one
+        self.check("Done. `" + THINK + "`" + CALL, 0)        # a quoted marker is not the end
+
     def test_recovered_call_keeps_the_text_before_it(self):
         evs = parse("Let me think.\n\n" + CALL, 3)
         self.assertEqual(reasoning(evs), "Let me think.\n\n")
