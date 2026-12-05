@@ -1,7 +1,8 @@
 """#5605 / #6218: whether a `</think>` right after a quote ends the thinking or is the model quoting its own tag.
 - #5605: a quote that CLOSES a sentence (`said "Reply with the number only."</think>2`) does not open a quotation the tag is in: the thinking ends there
   (the answer was kept as reasoning, so it came back empty).  The same holds when the answer opens with that quote: Qwen4 ended
-  `KEY = "x"` and answered `"x"`, and closed a code fence right before the tag and opened one after it.
+  `KEY = "x"` and answered `"x"`, and closed a code fence right before the tag and opened one after it.  #8084: a backtick that
+  closes the line's inline code (`` `f();` ``) or a fence ends the thinking too.
 - #6218: a tag on its own line inside a backtick span the model opened and closes after it (`the marker `, line break, tag, line break, backtick) is quoted.
 - the pinned cases stay: `returns "</think>\\n\\n2"`, `` `</think>` ``, `'</think>'`, `("</think>...` are quotes; `plan</think>answer` and a tag followed by a line break end it.
 
@@ -42,6 +43,13 @@ class ThinkEndQuotes(unittest.TestCase):
         # the value ends in `:` or `=`, which before a quote would mean an opening one: the line's second quote closes
         self.check('HEADER = "x-billing-header:"' + END + "`x-billing-header:`", 'HEADER = "x-billing-header:"', "`x-billing-header:`")
         self.check('START = "<parameter="' + END + '"<parameter="', 'START = "<parameter="', '"<parameter="')
+
+    def test_a_backtick_that_closes_inline_code_or_a_fence_8084(self):
+        self.check("delete `this.sound.tearOff();`" + END + "now `GameEngine`", "delete `this.sound.tearOff();`", "now `GameEngine`")
+        code = "```js\nf();\n```"
+        self.check(code + END + "`onModalAction` gets a branch", code, "`onModalAction` gets a branch")
+        # a stray backtick earlier on the line does not turn the one that quotes the tag into a closing one
+        self.check("use `run then `" + END + "` and on\n" + END + "\n\nok", "use `run then `" + END + "` and on\n", "ok")
 
     def test_the_end_after_a_quote_and_a_line_break_still_ends(self):
         self.check('she said "yes"' + END + "\n\nanswer", 'she said "yes"', "answer")

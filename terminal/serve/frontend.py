@@ -2198,21 +2198,30 @@ class OutputParser:
         # The closing-quote rule comes first: a reasoning that ends on a quoted value while the answer opens with the same quote
         # (`KEY = "x"` + tag + `"x"`; a ``` line that closes the open fence, then a new fence) is a real end, not the tag in a pair
         # of quotes.  A run of quotes or backticks is judged by the character before the run; a double quote that is the line's
-        # second (fourth...) closes whatever comes before it, as in `PARAM_START = "<parameter="` and `"header:"`.
+        # second (fourth...) closes whatever comes before it, as in `PARAM_START = "<parameter="` and `"header:"`.  #8084: so does a
+        # backtick right after text that closes the line's inline code, as in `` `this.sound.tearOff();` ``.
         if not after:
             return None
         run = len(head) - len(head.rstrip(before))
         prev = head[-run - 1:-run] if len(head) > run else ""
         *done, last = head.split("\n")
-        fence = self.fence
-        for s in (line.lstrip() for line in done):  # lines not yet tracked: the fence as _track will find it
+        fence, ticks = self.fence, self.ticks
+        for line in done:                            # lines not yet tracked: the fence and the open span as _track will find them
+            s = line.lstrip()
             if fence:
                 fence = "" if len(s) - len(s.lstrip(fence[0])) >= len(fence) else fence
             elif s[:3] in ("```", "~~~") and (s[0] * 3) not in s[3:]:
                 fence = s[0] * (len(s) - len(s.lstrip(s[0])))
+            elif not s:
+                ticks = 0
+            elif ticks % 2:
+                ticks = (ticks + line.count("`")) % 2
+            else:
+                ticks = 1 if line.count("`") % 2 and line[line.rfind("`") + 1:].strip()[:1] in ("", "<") else 0
         fence_close = before == "`" and run >= 3 and not last[:-run].strip() and fence[:1] == "`" and run >= len(fence)
         pair_closed = before == '"' and last.count('"') % 2 == 0
-        if fence_close or pair_closed or (prev and not prev.isspace() and prev not in "([{<=:,;"):
+        code_closed = before == "`" and run < 3 and not fence and (ticks + last.count("`")) % 2 == 0 and prev and not prev.isspace()
+        if fence_close or pair_closed or code_closed or (prev and not prev.isspace() and prev not in "([{<=:,;"):
             return False
         return after[0] not in "\r\n"                # an opening quote: "</think>" / `</think>` and the like are quotes
 
