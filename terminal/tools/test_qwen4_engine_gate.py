@@ -36,7 +36,7 @@ class ReleasedEngine(unittest.TestCase):
         from serve import qwen4_kind
         for version in RELEASED:
             with on_engine(version):
-                cfg = {"model_name": "Qwen4-35B-A3B Compact", "backend": "cuda",
+                cfg = {"model_name": q4.model_key("Compact"), "backend": "cuda",
                        "args": ["--model", "m.strata", "--parallel", "8", "--ram-reserve-mib", "4096", "--max-ctx", "131072"]}
                 out = qwen4_kind.strata_engine_args(cfg, announce=False)
                 for flag in NEW_FLAGS:
@@ -132,7 +132,7 @@ class NewEngine(unittest.TestCase):
 
     def test_the_default_start_gets_the_measured_slots_only_with_the_new_engine(self):
         from serve import qwen4_kind
-        cfg = {"model_name": "Qwen4-35B-A3B Compact", "backend": "cuda", "args": q4.engine_args("/m/Qwen4-Compact.strata", ple="/m/ple.gguf", ctx=32768, device=0, backend="cuda")}
+        cfg = {"model_name": q4.model_key("Compact"), "backend": "cuda", "args": q4.engine_args("/m/Qwen4-Compact.strata", ple="/m/ple.gguf", ctx=32768, device=0, backend="cuda")}
         with mock.patch.object(q4, "card_vram_gib", lambda device=None, *, models=None: 24.0):
             with on_engine("0.1.74"):
                 self.assertNotIn("--parallel", qwen4_kind.strata_engine_args(cfg, announce=False))     # REL's real start: "unknown option --parallel" on the released engine

@@ -685,8 +685,8 @@ class GgufBuild(unittest.TestCase):
                 self.assertEqual(row["contexts"], qwen4_fit.CONTEXTS)
                 self.assertEqual(row["quant_hint"], qwen4_family.GGUF_QUANTS[b]["hint"])
             row = s.qwen4_fit_row("Compact", 64.0, [{"vendor": "nvidia", "vram_gb": 24.0, "arch": "86", "usable": True}])
-            self.assertEqual(row["contexts"], qwen4_fit.CONTEXTS_STRATA)                                    # the .strata builds: one maximum per source, 1M since 0.2.27
-            self.assertEqual(row["contexts"][-1], 1048576)
+            self.assertEqual(row["contexts"], qwen4_fit.CONTEXTS_STRATA)                                    # the .strata builds: one maximum per source, 512K with the released engines (1M with 0.1.75+)
+            self.assertEqual(row["contexts"][-1], 524288)
             self.assertTrue(row["loop_available"])
         with tempfile.TemporaryDirectory() as d:
             for b in qwen4_family.GGUF_BUILDS[1:]:

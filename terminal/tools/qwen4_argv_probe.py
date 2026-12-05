@@ -35,12 +35,12 @@ def probe(root) -> dict:
                 for ctx in CONTEXTS:
                     setup = q4.engine_args(f"/models/Qwen4-{build}.strata", ple="/models/ple.gguf", ctx=ctx, device=0, backend=backend)
                     for i, mine in enumerate(USER_ARGS):
-                        cfg = {"model_name": f"Qwen4-35B-A3B {build}", "backend": backend, "parallel": 8 if i == 0 else None, "args": list(setup) + list(mine)}
+                        cfg = {"model_name": q4.model_key(build), "backend": backend, "parallel": 8 if i == 0 else None, "args": list(setup) + list(mine)}
                         out[f"{build}|{backend}|{ctx}|{i}"] = {"setup": setup, "serve": qwen4_kind.strata_engine_args(cfg, announce=False)}
                     for gb in CARDS_GB:
                         if real_reader is not None:
                             q4.card_vram_gib = lambda device=None, *, models=None, _gb=gb: float(_gb)
-                        cfg = {"model_name": f"Qwen4-35B-A3B {build}", "backend": backend, "args": list(setup)}
+                        cfg = {"model_name": q4.model_key(build), "backend": backend, "args": list(setup)}
                         out[f"{build}|{backend}|{ctx}|default|{gb}gb"] = {"serve": qwen4_kind.strata_engine_args(cfg, announce=False)}
     finally:
         q4.vram_reserve_args = real_wddm
