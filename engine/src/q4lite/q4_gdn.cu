@@ -137,8 +137,11 @@ bool gdn_bf16_enabled() {
     return sub && halo_q4_fast();
 }
 
+size_t gdn_state_bytes_for(const GdnShape& s, bool bf16) {
+    return (size_t) s.hv * s.S * s.S * (bf16 ? sizeof(uint16_t) : sizeof(float));
+}
 size_t gdn_state_bytes(const GdnShape& s) {
-    return (size_t) s.hv * s.S * s.S * (gdn_bf16_enabled() ? sizeof(uint16_t) : sizeof(float));
+    return gdn_state_bytes_for(s, gdn_bf16_enabled());
 }
 size_t gdn_hist_bytes(const GdnShape& s) { return (size_t) s.conv_dim() * (s.conv_k - 1) * sizeof(float); }
 

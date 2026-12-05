@@ -224,7 +224,7 @@ __global__ void __launch_bounds__(128) k_i8_dirx_halo(const uint8_t* __restrict_
     if (tile >= ntiles[0]) return;
     const int e = tile_e[tile], jt = tile_j[tile];
     const int first = exp_start[e] + jt * (NQ * 16), nt = min(NQ * 16, exp_cnt[e] - jt * (NQ * 16));
-    if (nt < min_nt) return;
+    if (exp_cnt[e] < min_nt) return;
     const ExpertDesc d = desc[layer_base + e];
     if ((DN ? d.dn_code : d.gu_code) != C) return;
     const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + e] : sec4 + d.off;
@@ -353,7 +353,7 @@ __global__ void __launch_bounds__(128) k_halo_bucketed_moe_vdot4(const uint8_t* 
     const int start = exp_start[e] + jt * tile_stride;
     const int cnt = min(tile_stride, exp_cnt[e] - jt * tile_stride);
     if constexpr (ONLY_LT8) {
-        if (cnt >= 8) return;
+        if (exp_cnt[e] >= 8) return;
     }
     const int e_glob = layer_base + e;
     const ExpertDesc d = desc[e_glob];

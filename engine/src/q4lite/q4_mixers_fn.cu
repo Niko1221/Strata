@@ -54,7 +54,7 @@ public:
         base_ = 0;
         use_halo_ = halo_q4_on(opt.device);
         use_batched_ = use_halo_ && halo_q4_sub("BATCH_MIXERS", true);
-        use_gdn_bf16_ = gdn_bf16_enabled();
+        use_gdn_bf16_ = gdn_bf16_enabled() && (S_ >= 2 || halo_q4_sub("GDN_BF16_C1", false));
         use_radix_ = use_halo_ && halo_q4_sub("PAGED_KV", true) && S_ >= 2 && opt.kv_elastic == nullptr;
         int n_g = 0, n_a = 0;
         for (int il = 0; il < nl; ++il) (c.is_full[il] ? n_a : n_g)++;
@@ -80,7 +80,7 @@ public:
         const size_t proj = al(M * c.conv_dim() * 4) + al(M * c.val_dim() * 4) + 2 * al(M * gs_.hv * 4) + al(M * c.val_dim() * 4) + al(M * 2 * c.q_dim() * 4) + 2 * al(M * c.kv_dim() * 4) +
                             al(M * as_.ix_width() * 4) + al(M * c.q_dim() * 4) + al(M * c.val_dim() * 4);
         const size_t gsc = al(gdn_scratch_bytes(gs_, maxn_)), asc = al(attn_scratch_bytes(as_, maxn_, max_ctx_));
-        size_t per_gdn = al(gdn_state_bytes(gs_)) + al(gdn_hist_bytes(gs_)) + al((size_t) gs_.hv * 4) + al(gdn_verify_bytes(gs_));
+        size_t per_gdn = al(gdn_state_bytes_for(gs_, use_gdn_bf16_)) + al(gdn_hist_bytes(gs_)) + al((size_t) gs_.hv * 4) + al(gdn_verify_bytes(gs_));
         ke_ = opt.kv_elastic;
         const size_t attn_st_b = use_radix_ ? attn_state_bytes_paged_meta(as_, max_ctx_)
                                             : (ke_ ? attn_state_bytes_ext(as_, max_ctx_) : attn_state_bytes(as_, max_ctx_));
@@ -141,8 +141,8 @@ public:
             }
         }
         auto assign_gdn_s = [&](GdnState& st) {
-            if (use_gdn_bf16_) { st.S = nullptr; st.S_bf16 = (uint16_t*) take(gdn_state_bytes(gs_)); }
-            else { st.S = (float*) take(gdn_state_bytes(gs_)); st.S_bf16 = nullptr; }
+            if (use_gdn_bf16_) { st.S = nullptr; st.S_bf16 = (uint16_t*) take(gdn_state_bytes_for(gs_, true)); }
+            else { st.S = (float*) take(gdn_state_bytes_for(gs_, false)); st.S_bf16 = nullptr; }
         };
         int n_attn_radix0 = 0;
         for (int il = 0; il < nl; ++il) {

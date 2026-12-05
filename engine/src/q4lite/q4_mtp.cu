@@ -414,8 +414,8 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
     I.halo = halo_q4_mode(device);
     I.mtp_bits = 32;
     if (I.halo) {
-        const int req = halo_q4_sub_int("MTP_BITS", 4);
-        I.mtp_bits = (req == 8) ? 8 : (req == 32 ? 32 : 4);
+        const int req = halo_q4_sub_int("MTP_BITS", 8);
+        I.mtp_bits = (req == 4) ? 4 : (req == 32 ? 32 : 8);
     }
     const Q4Cfg& c = I.c;
     if (!cu_ok(cudaSetDevice(device), "cudaSetDevice", err)) return false;
@@ -1084,7 +1084,7 @@ void make_dist(const float* lg_in, int V, const SpecSampling& q, const std::vect
 
 // ------------------------------------------------------------------------------------------------ the decoder (CLI and serve)
 SpecDecoder::SpecDecoder(Q4Engine& e, Q4Mtp& m, int K) : eng_(e), mtp_(m), K_(K) {
-    if (eng_.halo_mode() != 0 && halo_q4_sub("PLD", true)) {
+    if (eng_.halo_mode() != 0 && halo_q4_sub("PLD", false)) {
         const size_t cap = static_cast<size_t>(std::max<int>(eng_.opt.max_ctx, 8192)) + 4096;
         halo_pld_.reset(new strata::spec::SuffixDrafter(3, 64, cap));
     }

@@ -34,6 +34,7 @@ inline constexpr int kGdnVerifyMax = 16;   // tokens of a verify window (kernels
 
 // bytes of the carried state of one layer
 size_t gdn_state_bytes(const GdnShape& s);   // recurrent S: hv * S * S * (2 if BF16 else 4)
+size_t gdn_state_bytes_for(const GdnShape& s, bool bf16);
 size_t gdn_hist_bytes(const GdnShape& s);    // conv history: conv_dim * (conv_k - 1) * 4
 bool gdn_bf16_enabled();                     // STRATA_HALO_Q4 (fast form only): 30 MiB/slot BF16 recurrent state
 

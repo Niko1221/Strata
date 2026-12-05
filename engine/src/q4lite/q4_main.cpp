@@ -348,6 +348,8 @@ int main(int argc, char** argv) {
             o.max_tokens = gib >= 20.0 ? 1024 : gib >= 14.0 ? 512 : 256;
         }
     }
+#else
+    if (halo == 2 && !o.chunk_set && halo_q4_sub("CHUNK4K", true)) o.max_tokens = 4096;
 #endif
     constexpr int kMaxChunk = 4096;   // native_qsa_rms_norm_rope fails above this (found on GB10 with --max-tokens 33000): prefill goes in chunks of at most 4096 tokens until ATTN fixes it
     if (o.max_tokens > kMaxChunk) {
@@ -574,7 +576,7 @@ int main(int argc, char** argv) {
         else if (halo && o.mtp_tail == 0 && halo_q4_sub("MTP_TAIL", true) && !mtp.set_tail(4, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
         if (o.mtp_screen) {
             if (!mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }
-        } else if (halo && halo_q4_sub("SCREEN", true)) {
+        } else if (halo && halo_q4_sub("SCREEN", false)) {
             std::string serr;
             if (!mtp.load_screen(f, serr)) std::fprintf(stderr, "MTP screen: %s (using sub-row file-form head)\n", serr.c_str());
         }

@@ -1471,7 +1471,7 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     cudaGetDevice(&dev);
     const int halo_m = halo_q4_mode(dev);
     if (rows <= 8) {
-        if (halo_m != 0 && code == 8 && N >= 16) {
+        if (halo_m == 2 && code == 8 && N >= 16) {
             const unsigned blocks = static_cast<unsigned>((N + 3) / 4);
             switch (rows) {
             case 1: k_halo_s8_rows_tok<1><<<blocks, 128, 0, s>>>(W, rows, K, N, x, out, out_stride); break;
