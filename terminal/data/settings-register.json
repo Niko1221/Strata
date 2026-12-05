@@ -13841,6 +13841,74 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HALO_Q4",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/halo_q4.hpp",
+     "line": 33,
+     "backend": "hip",
+     "fn": "halo_q4_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": "off",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "gpu-strixhalo-q4",
+   "note": "HIP opt-in for Strix Halo (gfx1151, 40 CUs, integrated APU) Qwen4 optimization stack; off by default and refused on any other GPU.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HALO_Q4_EXACT",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/halo_q4.hpp",
+     "line": 70,
+     "backend": "hip",
+     "fn": "halo_q4_env"
+    },
+    {
+     "file": "engine/include/strata/core/halo_q4.hpp",
+     "line": 71,
+     "backend": "hip",
+     "fn": "halo_q4_env"
+    },
+    {
+     "file": "engine/include/strata/core/halo_q4.hpp",
+     "line": 84,
+     "backend": "hip",
+     "fn": "halo_q4_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": "off",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "gpu-strixhalo-q4",
+   "note": "With STRATA_HALO_Q4=1, keeps only bit-exact / lossless Strix Halo Qwen4 optimizations.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HALO_SF4_TRUNK",
    "backends": [
     "hip"
