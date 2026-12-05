@@ -1927,6 +1927,7 @@ class OutputParser:
         self.batch = False           # the call being finished is followed by another in the same wrapper
         self._final = False          # #4701: the turn has ended: a call held for what might follow it is decided now
         self._held = ""              # #5276/#5409: the end of a misspelt opener or a prefixed name still arriving (see _prefixed)
+        self._call_open = CALL_START # the opener text consumed when entering call/json/invoke (restored if cut off or invalid)
         self._reset_scan()
 
     @property
@@ -2813,7 +2814,22 @@ class OutputParser:
                 # A call is `<tool_call>` and then (after whitespace) `<function=`; the tag with anything else after
                 # it is prose that names the format ("I'll use a <tool_call> block") - content, not a malformed call
                 # that ends the request.  Until its follower has arrived it is held, like a partial tag.
-                after = self.buf[i + len(CALL_START):].lstrip()
+                body_start = i + len(CALL_START)
+                after = self.buf[body_start:].lstrip()
+                if self.recover:
+                    # recover: repeated `<tool_call>` openers (e.g. `<tool_call><tool_call>\n<function=...>`) are skipped
+                    # only if a valid call follows; non-call prose or cut-off output keeps every tag verbatim.
+                    while after.startswith(CALL_START):
+                        body_start = len(self.buf) - len(after) + len(CALL_START)
+                        after = self.buf[body_start:].lstrip()
+                    if after and CALL_START.startswith(after):
+                        j = i
+                        while j > 0 and self.buf[j - 1] == "\n":
+                            j -= 1
+                        if j > 0:
+                            out.append(Event("content", self._track(self.buf[:j])))
+                            self.buf = self.buf[j:]
+                        return out
                 if self.recover and self.schemas and after.startswith("<i"):
                     # #5969 (recover): Claude's `<invoke name="NAME">` dialect for a declared tool, its opener ending its
                     # line: held whole as the "invoke" state reads it (a cut one, an undeclared name, or prose that only
@@ -2825,7 +2841,8 @@ class OutputParser:
                     if m and line_end == "\n" and self._callable(m.group(1)):
                         if i and self.buf[:i].strip():
                             out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
-                        self.buf = self.buf[i + len(CALL_START):]
+                        self._call_open = self.buf[i:body_start]
+                        self.buf = self.buf[body_start:]
                         self.state = "invoke"
                         continue
                     if not m and _INVOKE_PART.match(after) and "\n" not in after:
@@ -2862,7 +2879,8 @@ class OutputParser:
                         out.append(Event("content", self._track(stripped)))
                     else:
                         self._json_lead = raw_lead if kind == "json" else ""
-                    rest = self.buf[i + len(CALL_START):]
+                    self._call_open = self.buf[i:body_start]
+                    rest = self.buf[body_start:]
                     if kind == "param":                  # <parameter=NAME> as the opener: the call's <function=NAME>
                         at = len(rest) - len(after)
                         rest = rest[:at] + FUNC_START + after[len(PARAM_START):]
@@ -2890,8 +2908,8 @@ class OutputParser:
                         is_call = None     # only declared names gain whitespace normalization
                 is_partial = FUNC_START.startswith(after) or re.fullmatch(r"<function=\s*[^<>\s]*\s*", after)
                 if not is_call and not is_partial:
-                    out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
-                    self.buf = self.buf[i + len(CALL_START):]
+                    out.append(Event("content", self._track(self.buf[:body_start])))
+                    self.buf = self.buf[body_start:]
                     continue
                 if not is_call:
                     j = i
@@ -2917,12 +2935,13 @@ class OutputParser:
                         self.unread += 1                 # logged by the server: otherwise "the model ignored my tool" is the only clue
                         if len(self.unread_names) < 5:
                             self.unread_names.append(after[len(FUNC_START):gt].strip()[:80])
-                        out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
-                        self.buf = self.buf[i + len(CALL_START):]
+                        out.append(Event("content", self._track(self.buf[:body_start])))
+                        self.buf = self.buf[body_start:]
                         continue
                 if i and self.buf[:i].strip():
                     out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
-                self.buf = self.buf[i + len(CALL_START):]
+                self._call_open = self.buf[i:body_start]
+                self.buf = self.buf[body_start:]
                 self.state = "call"
             elif self.state == "json":
                 # recover: `{"name": ..., "arguments": {...}}` inside the wrapper is the call once its </tool_call> has
@@ -2932,9 +2951,10 @@ class OutputParser:
                     return out
                 call = json_tool_call(self.buf[:i].strip(), self.schemas)
                 lead_nl, self._json_lead = getattr(self, "_json_lead", ""), ""
+                opener, self._call_open = self._call_open, CALL_START
                 if call is None:
                     self.unread += 1
-                    out.append(Event("content", self._track(lead_nl + CALL_START + self.buf[:i + len(CALL_END)])))
+                    out.append(Event("content", self._track(lead_nl + opener + self.buf[:i + len(CALL_END)])))
                 else:
                     out.append(Event("tool_call", call=call))
                 self.buf = self.buf[i + len(CALL_END):]
@@ -2963,8 +2983,9 @@ class OutputParser:
                     call.name = name
                 except (ValueError, AttributeError):
                     call = None
+                opener, self._call_open = self._call_open, CALL_START
                 if call is None:
-                    out.append(Event("content", self._track(CALL_START + raw + (CALL_END if drop else ""))))
+                    out.append(Event("content", self._track(opener + raw + (CALL_END if drop else ""))))
                 else:
                     out.append(Event("tool_call", call=call))
                 self.buf = self.buf[m.end() + drop:]
@@ -3069,7 +3090,8 @@ class OutputParser:
                 if call is not None:
                     out.append(Event("tool_call", call=call))
             elif self.ss == "function_done":
-                out.append(Event("content", self._track(CALL_START + self.buf)))
+                out.append(Event("content", self._track(self._call_open + self.buf)))
+            self._call_open = CALL_START
             self.buf = ""
             self._reset_scan()
             return out
@@ -3078,7 +3100,8 @@ class OutputParser:
         if self.buf:
             # an unfinished call inside the reasoning (#804) is reasoning text, never a call
             kind = {"reasoning": "reasoning", "rcall": "reasoning", "content": "content"}.get(self.state, "content")
-            text = CALL_START + self.buf if self.state in ("call", "json", "invoke") and not self.bare else self.buf
+            text = self._call_open + self.buf if self.state in ("call", "json", "invoke") and not self.bare else self.buf
+            self._call_open = CALL_START
             out.append(Event(kind, text))
             self.buf = ""
         return out
@@ -3090,6 +3113,7 @@ class OutputParser:
         name = raw_name.strip()
         name = self.aliases.get(name, name)
         bare, self.bare = self.bare, False
+        opener, self._call_open = self._call_open, CALL_START
         try:
             if raw_name != raw_name.strip() and name not in self.schemas:
                 raise ValueError("whitespace tool name is not declared")
@@ -3100,7 +3124,7 @@ class OutputParser:
                 raise
             self._reset_scan()
             self.state = "content"
-            return [Event("content", self._track(body if bare else CALL_START + body + CALL_END))]
+            return [Event("content", self._track(body if bare else opener + body + CALL_END))]
         if self.scall is not None:
             call.id = self.scall.id
         self._reset_scan()
