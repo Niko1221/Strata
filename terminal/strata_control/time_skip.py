@@ -33,6 +33,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -652,15 +653,48 @@ class TimeSkipRun:
                 "checkpoint": self.selected_checkpoint if attempt is None else f"attempt{attempt}"}
 
     def restore_original(self, destination: Path | None = None) -> dict[str, Any]:
-        """Put the baseline back, whatever else has happened."""
-        dest = Path(destination or self.workspace)
+        """Put the baseline back after staging and verifying it on the destination volume."""
+        dest = Path(destination or self.workspace).absolute()
         baseline = next((c for c in self.checkpoints if c.label == "baseline"), None)
         if baseline is None:
             raise TimeSkipError("this run has no baseline to restore")
-        copy_tree(Path(baseline.path), dest)
-        self.selected_checkpoint = baseline.id
-        self.decision = self._final_decision() if self.decision else None
-        self.save()
+        if dest.is_symlink() or (dest.exists() and not dest.is_dir()):
+            raise TimeSkipError("the restore destination must be a directory")
+        if self.root.resolve().is_relative_to(dest.resolve()):
+            raise TimeSkipError("the restore destination contains the run's saved checkpoints")
+
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            staging = Path(tempfile.mkdtemp(prefix=".strata-restore-", dir=dest.parent))
+        except OSError as exc:
+            raise TimeSkipError(f"could not prepare the restore: {exc}") from exc
+
+        replacement = staging / "baseline"
+        backup = staging / "previous"
+        restored = False
+        try:
+            copy_tree(Path(baseline.path), replacement)
+            if inventory_digest(inventory(replacement)) != baseline.digest:
+                raise TimeSkipError("the staged baseline differs from the saved checkpoint")
+            if dest.exists():
+                os.replace(dest, backup)
+            try:
+                os.replace(replacement, dest)
+            except BaseException:
+                if backup.exists():
+                    os.replace(backup, dest)
+                raise
+            self.selected_checkpoint = baseline.id
+            self.decision = self._final_decision() if self.decision else None
+            self.save()
+            restored = True
+        except OSError as exc:
+            remaining = f". The previous workspace is at {backup}" if backup.exists() else ""
+            raise TimeSkipError(f"could not finish the restore: {exc}{remaining}") from exc
+        finally:
+            if restored or not backup.exists():
+                shutil.rmtree(staging, ignore_errors=True)
+
         return {"restored": True, "checkpoint": baseline.id}
 
 
