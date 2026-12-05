@@ -45,13 +45,14 @@ inline bool card_ok(int dev) {
         int integ = 0;
         const bool got = cudaGetDeviceProperties(&p, dev) == cudaSuccess && cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev) == cudaSuccess;
         (void) cudaGetLastError();
-        const bool ok = got && strata::kernels::gfx_arch_is_gfx1151(p.gcnArchName) && p.multiProcessorCount == 40 && integ == 1;
+        // Windows HIP reports RDNA 3.5 WGPs (20 WGPs = 40 CUs on Radeon 8060S); Linux ROCm reports 40 CUs (8050S is 16 WGPs / 32 CUs).
+        const bool ok = got && strata::kernels::gfx_arch_is_gfx1151(p.gcnArchName) && (p.multiProcessorCount == 20 || p.multiProcessorCount == 40) && integ == 1;
         st[dev] = ok ? 1 : 2;
         if (ok)
-            std::fprintf(stderr, "q4lite: STRATA_HALO_Q4 on (%s form) for device %d (%s, %s, %d CUs, integrated)\n", env_mode() == 1 ? "exact" : "fast", dev,
+            std::fprintf(stderr, "q4lite: STRATA_HALO_Q4 on (%s form) for device %d (%s, %s, %d MPs, integrated)\n", env_mode() == 1 ? "exact" : "fast", dev,
                          p.name, p.gcnArchName, p.multiProcessorCount);
         else
-            std::fprintf(stderr, "q4lite: STRATA_HALO_Q4 refused for device %d (%s, %s, %d CUs, integrated %d): it is for the Strix Halo (gfx1151, 40 CUs, integrated) only; the standard path runs\n",
+            std::fprintf(stderr, "q4lite: STRATA_HALO_Q4 refused for device %d (%s, %s, %d MPs, integrated %d): it is for the Strix Halo (gfx1151, 20 WGPs / 40 CUs, integrated) only; the standard path runs\n",
                          dev, got ? p.name : "?", got ? p.gcnArchName : "?", got ? p.multiProcessorCount : 0, integ);
 #else
         st[dev] = 2;
