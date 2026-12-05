@@ -11,7 +11,9 @@
 #include "ling32_kernels.hpp"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace strata::q4lite::gpu {
 
@@ -505,6 +507,69 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_n(const float* __restrict__ t
     }
 }
 
+
+#if defined(STRATA_USE_HIP)
+// STRATA_Q4_HC_UPMIX=1 (prompt batches, gfx11): the hyper-connection read's up projection (trot [N][K] times w_up^T, the packed int8 copy times
+// its group scales) on WMMA with hc_mix as the epilogue, so u (N x hc*D FP32) is neither written nor read back (the main engine's gr_upmix idea).
+// A block: 256 tokens x 16 columns x the 4 streams; the block's 64 weight rows (all K) are staged in LDS as FP16 once; each of the 16 waves
+// streams its 16 tokens' trot rows (rounded to FP16) and runs 4 WMMAs per 16-k step.  Epilogue: hc_mix_kernel's order (s += sigmoid(u) * hn over c, / hc).
+template <int K>
+__global__ void __launch_bounds__(512) k_hc_upmix(const int8_t* __restrict__ q, const float* __restrict__ ep, const float* __restrict__ trot,
+                                                  const float* __restrict__ hn, int N, int D, float* __restrict__ x) {
+#if defined(__GFX11__)
+    constexpr int HC = 4, LDB = K + 8;
+    typedef _Float16 h16 __attribute__((ext_vector_type(16)));
+    typedef float f8 __attribute__((ext_vector_type(8)));
+    __shared__ alignas(16) _Float16 sB[HC * 16 * LDB];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int d0 = blockIdx.x * 16;
+    for (int i = tid; i < HC * 16 * (K / 8); i += 512) {
+        const int rr = i / (K / 8), k = (i % (K / 8)) * 8;
+        const int row = (rr / 16) * D + d0 + (rr % 16);
+        const uint2 wv = *reinterpret_cast<const uint2*>(q + static_cast<size_t>(row) * K + k);
+        const float sc = ep[static_cast<size_t>(row) * (K / 64) + k / 64];
+        const uint32_t ww[2] = {wv.x, wv.y};
+        _Float16* dst = sB + rr * LDB + k;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) dst[j] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * sc);
+    }
+    __syncthreads();
+    const int t0 = blockIdx.y * 256 + 16 * wave;
+    if (t0 >= N) return;
+    const int ta = t0 + l16 < N ? t0 + l16 : N - 1;
+    const float* arow = trot + static_cast<size_t>(ta) * K;
+    f8 acc[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) acc[c] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 4
+    for (int ks = 0; ks < K; ks += 16) {
+        const float4* ap = reinterpret_cast<const float4*>(arow + ks);
+        h16 a;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float4 f = ap[j];
+            a[4 * j] = (_Float16) f.x; a[4 * j + 1] = (_Float16) f.y; a[4 * j + 2] = (_Float16) f.z; a[4 * j + 3] = (_Float16) f.w;
+        }
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            h16 b;
+            __builtin_memcpy(&b, sB + (c * 16 + l16) * LDB + ks, 32);
+            acc[c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc[c]);
+        }
+    }
+    const int d = d0 + l16;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int t = t0 + 2 * i + hi;
+        if (t >= N) continue;
+        float s = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) s += (1.0f / (1.0f + expf(-acc[c][i]))) * hn[(static_cast<size_t>(t) * HC + c) * D + d];
+        x[static_cast<size_t>(t) * D + d] = s / static_cast<float>(HC);
+    }
+#endif
+}
+#endif
 }  // namespace
 
 bool hc_fused_ok(int hc, int D, int rank, int K, int N) { return hc == 4 && D == 2048 && rank == 256 && K == hc * D && N >= 1 && N <= 16; }   // 5..8 rows run as NT = 8, 9..16 as NT = 16 (rows beyond N are scratch: the buffers hold max_tokens >= 16 rows)
@@ -574,6 +639,18 @@ void hc_read_fused_f(const float* h, const float* norm_w, const uint8_t* w_down,
     const int K = hc * D;
     k_s8_split2f<<<rank + (w_inj ? hc : 0), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, K, rot, t, raw);
     k_hc_up_mix_f<<<D / 2, 256, 0, s>>>(t, w_up, hn, hc, D, 1.0f / static_cast<float>(hc), x);
+}
+
+bool hc_upmix_prefill(const int8_t* q, const float* ep, int hc, int D, int K, const float* trot, const float* hn, int N, float* x, cudaStream_t s) {
+#if defined(STRATA_USE_HIP)
+    static const bool gfx11 = [] { int d = 0; cudaDeviceProp p{}; return cudaGetDevice(&d) == cudaSuccess && cudaGetDeviceProperties(&p, d) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx11", 5) == 0; }();
+    if (!gfx11 || hc != 4 || K != 256 || (D % 16) != 0 || N < 16 || !q || !ep) return false;
+    k_hc_upmix<256><<<dim3(D / 16, (N + 255) / 256), 512, 0, s>>>(q, ep, trot, hn, N, D, x);
+    return true;
+#else
+    (void) q; (void) ep; (void) hc; (void) D; (void) K; (void) trot; (void) hn; (void) N; (void) x; (void) s;
+    return false;
+#endif
 }
 
 }  // namespace strata::q4lite::gpu
