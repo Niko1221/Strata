@@ -394,12 +394,13 @@ int main(int argc, char** argv) {
         cudaFree(d_o); cudaFree(d_z); cudaFree(d_sn); cudaFree(d_y);
     }
 
-    // ================= 5. the verify-window kernels, T = 1..8, bitwise against the single-token kernels =================
+    // ================= 5. the verify-window kernels, T = 1..kVerifyMaxT, bitwise against the single-token kernels =================
     // gdn_ab_multi and gdn_step_norm_multi are documented as bitwise `fused_gdn_ab` / `fused_gdn_step_norm` per
-    // token (verify_kernels.hpp). Every T from 1 to kVerifyMaxT is its own exact-T instantiation, so each is run,
+    // token (verify_kernels.hpp). Run every T from 1 to kVerifyMaxT, including tiled rows when enabled,
     // and every output and the state are compared with memcmp (not a tolerance).
-    {
-        const int n_embd = 2560, qk = S * h_k, C = 2 * qk + S * h_v, vd = S * h_v;
+    for (const int n_embd : {2560, 2048}) {
+        // Also exercise Q4 lite's 32 + 32 gate rows by 2048 columns.
+        const int h_v = n_embd == 2048 ? 32 : 48, qk = S * h_k, C = 2 * qk + S * h_v, vd = S * h_v;
         const float eps = 1e-6f;
         auto bf16_of = [](float f) {
             uint32_t u;
@@ -550,8 +551,8 @@ int main(int argc, char** argv) {
             cudaFree(d_sr); cudaFree(d_nk);
         }
         cudaFree(d_wa); cudaFree(d_wb); cudaFree(d_dt); cudaFree(d_sa); cudaFree(d_gm);
-        std::printf("\n  %-42s %s (%d cases)\n", "gdn_ab_multi T=1..8 == fused_gdn_ab", ab_bad ? "*** NO ***" : "bitwise", ab_n);
-        std::printf("  %-42s %s (%d cases)\n", "gdn_step_norm_multi T=1..8 == single-token", sn_bad ? "*** NO ***" : "bitwise", sn_n);
+        std::printf("\n  %-42s %s (%d cases)\n", "gdn_ab_multi T=1..kVerifyMaxT == fused_gdn_ab", ab_bad ? "*** NO ***" : "bitwise", ab_n);
+        std::printf("  %-42s %s (%d cases)\n", "gdn_step_norm_multi T=1..kVerifyMaxT == single-token", sn_bad ? "*** NO ***" : "bitwise", sn_n);
         bad += ab_bad + sn_bad;
     }
 
