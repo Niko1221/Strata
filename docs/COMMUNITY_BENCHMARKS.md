@@ -20,6 +20,15 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-04: RTX 5070 Ti 16 GB, Xeon E5-2690 v4, 61 GiB RAM](bench-results/2026-12-04-community-rtx-5070ti-qwen4-35b-a3b-q4_k_m-mtp/README.md):
+  Qwen4-35B-A3B Q4_K_M with an MTP draft packed by `tools/qwen4_mtp_rt.py` from the standalone
+  `MTP/mtp-Qwen4-35B-A3B-Q4_K_M.gguf` sidecar (lookup on, IQ4_NL draft vs lookup off), 262,144-token
+  context; pp50k cold roughly flat (no speculative decoding), tg100 +25% wall under the strict protocol
+  and +20% in a separate internal A/B, F30-F35 correct on both passes and needle BRUME-42 found on both
+  (anti-cache prompt_tokens=50345 every 50k pass), VRAM +34 MiB; draft accepts 74.9% on chat-shaped
+  prompts. This run exercises the GGUF Q4_K_M packing path of PR #7786, which its author noted was
+  previously untested.
+
 - [2026-12-04: 2x Tesla PG500-216 + 1x Tesla V100-PCIE-32GB (sm_70), dual Xeon E5-2696 v3, 128 GiB RAM](bench-results/2026-12-04-community-3x-tesla-32gb-qwen4-35b-a3b/README.md):
   engine built from the qwen4 bring-up (PR #7774, 0.1.73, q4_lite/sm_70), Qwen4-35B-A3B Unsloth
   UD-Q8_K_XL with the PLE shard and the converted MTP sidecar, 262,144-token context; standard
