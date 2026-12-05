@@ -60,13 +60,13 @@ continuation, repeated runs:
 
 | context | arena | decode | planned footprint |
 | --- | --- | --- | --- |
-| 32k | 7.0 GB | 16.2 tok/s | 11.9 GB |
-| 64k | 6.6 GB | 15.7–17.1 tok/s | 11.9 GB |
+| 32k | 7.0 GB | 16.1–16.3 tok/s | 11.9 GB |
+| 64k | 6.6 GB | 14.5–17.1 tok/s | 11.9 GB |
 | 128k | 6.0 GB | 14.8–15.3 tok/s | 12.1 GB (at the cap) |
 
-64k at 6.6 GB is the balance: twice the context of the 32k preset, still under
-the 12.0 GB cap.  128k sits on the cap and drops to ~15 tok/s, so it is usable
-but not the overnight default.  The engine needs `--expert-profile` (a 40×256
-ranking) for `--spec`, and the pack is built with `tools/iq_pack.py
---compat-bf16`, which skips the four fused Qwen4exp tensors and the in-file MTP
-block.
+32k at 7.0 GB is the reliable 15+ setting and the overnight default.  64k at
+6.6 GB doubles the context and averages about the same, but varies more (page
+cache and the SSD).  128k sits on the cap and is usable, not the default.  The
+engine needs `--expert-profile` (a 40×256 ranking) for `--spec`, and the pack
+is built with `tools/iq_pack.py --compat-bf16`, which skips the four fused
+Qwen4exp tensors and the in-file MTP block.
