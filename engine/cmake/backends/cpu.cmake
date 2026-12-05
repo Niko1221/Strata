@@ -652,5 +652,25 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(aux_cpus_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(aux_cpus_test PRIVATE Threads::Threads)
   add_test(NAME aux_cpus_test COMMAND aux_cpus_test)
+  # Inkling ColdStore reads physical Section 4 offsets only for native .strata artifacts.
+  add_executable(ink_cold_store_native_file_test
+    tests/core/ink_cold_store_native_file_test.cpp)
+  target_include_directories(ink_cold_store_native_file_test PRIVATE include src/inkling2)
+  target_link_libraries(ink_cold_store_native_file_test PRIVATE Threads::Threads)
+  add_test(NAME ink_cold_store_native_file_test COMMAND ink_cold_store_native_file_test)
+
+  # End-to-end native .strata fixture: header -> manifest/directory -> Section 4 -> ColdStore.
+  find_library(STRATA_ZSTD_LIBRARY NAMES zstd)
+  find_path(STRATA_ZSTD_INCLUDE_DIR NAMES zstd.h)
+  if(STRATA_ZSTD_LIBRARY AND STRATA_ZSTD_INCLUDE_DIR)
+    add_executable(strata_native_artifact_coldstore_test
+      tests/core/strata_native_artifact_coldstore_test.cpp
+      src/artifact/strata_reader.cpp)
+    target_include_directories(strata_native_artifact_coldstore_test PRIVATE include src/inkling2 ${STRATA_ZSTD_INCLUDE_DIR})
+    target_link_libraries(strata_native_artifact_coldstore_test PRIVATE Threads::Threads ${STRATA_ZSTD_LIBRARY})
+    add_test(NAME strata_native_artifact_coldstore_test COMMAND strata_native_artifact_coldstore_test)
+  else()
+    message(STATUS "Skipping strata_native_artifact_coldstore_test: zstd headers/library not found")
+  endif()
 endif()
 endmacro()
