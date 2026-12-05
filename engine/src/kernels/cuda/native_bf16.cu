@@ -1,5 +1,6 @@
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/core/q4_opt.hpp"
+#include "strata/core/per_device_flag.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "s26_tsum.cuh"
@@ -399,15 +400,21 @@ static bool mmvf_rows16_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_MMVF_ROWS16");
         if ((v != nullptr && v[0] == '0') || !strata::core::q4_opt_enabled()) return false;
-        int dev = 0, ma = 0, mi = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        return true;
+    }();
+    if (!on) return false;
+    static strata::core::PerDeviceFlag<> sm86;   // per card: a layer split can mix architectures
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return sm86.get(dev, [](int d) {
+        int ma = 0, mi = 0;
+        if (cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
         return ma == 8 && mi == 6;
-    }();
-    return on;
+    });
 }
 #endif
 

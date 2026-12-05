@@ -9,6 +9,7 @@
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/q4_opt.hpp"
+#include "strata/core/per_device_flag.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm120_series.hpp"
 #define STRATA_Q81_FASTMATH_DIV 1   // #3948: the q8_1 stores divide as native_mmvq.cu (--use_fast_math) does, see q8_1_finite.hpp
@@ -228,16 +229,21 @@ static bool gdn_ab_wide_on() {   // CUDA sm_86, q4_lite, STRATA_GDN_AB_WIDE != 0
     static const bool on = [] {
         const char* v = std::getenv("STRATA_GDN_AB_WIDE");
         if ((v != nullptr && v[0] == '0') || !strata::core::q4_opt_enabled()) return false;
-        int dev = 0, ma = 0, mi = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        return true;
+    }();
+    if (!on) return false;
+    static strata::core::PerDeviceFlag<> sm86;   // per card: a layer split can mix architectures
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return sm86.get(dev, [](int d) {
+        int ma = 0, mi = 0;
+        if (cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
         return ma == 8 && mi == 6;
-    }();
-    return on;
+    });
 }
 #endif
 
@@ -2142,6 +2148,11 @@ __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_pf_kernel(
 
 #else   // sm_60 / sm_61: no __match_any_sync; never launched there (route_and_plan_256x8_supported() is false), but every pass must see the kernel
 __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
+    const float* __restrict__, int32_t* __restrict__, float* __restrict__, int,
+    const int32_t* __restrict__, const uint8_t*,
+    const unsigned long long*, long long,
+    int32_t* __restrict__, long long, volatile uint32_t*) {}
+__global__ void __launch_bounds__(128) route_and_plan_256x8_m4_pf_kernel(   // (STRATA_ROUTE_PF's, sm_86 only: the same stub)
     const float* __restrict__, int32_t* __restrict__, float* __restrict__, int,
     const int32_t* __restrict__, const uint8_t*,
     const unsigned long long*, long long,

@@ -209,7 +209,19 @@ inline bool g_mmvq_il() { static const bool on = [] { const char* v = std::geten
 inline bool head_wide_on() {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
     static const bool on = [] { const char* v = std::getenv("STRATA_HEAD_WIDE"); return v == nullptr || v[0] != '0'; }();
-    return on;
+    if (!on || !strata::core::q4_opt_enabled()) return false;
+    static strata::core::PerDeviceFlag<> sm86;   // CUDA sm_86 per card, as the rest of this PR's defaults
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return sm86.get(dev, [](int d) {
+        int ma = 0, mi = 0;
+        if (cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return ma == 8 && mi == 6;
+    });
 #else
     return false;
 #endif

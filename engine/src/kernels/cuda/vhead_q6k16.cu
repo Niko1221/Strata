@@ -3,6 +3,7 @@
 // The pieces below are native_mmvq.cu's, copied so the dense kernels' file is not touched: Q6KBlock, Q6KTraits::load,
 // q6_q8_dot_sc, IlQ6K::apply, native_mmvq_il_kernel's loop and reduction.  The activations come from a 16-column
 // block-major interleaved copy (the same ints and scales as native_q8_1_interleave's copy, 16 to a row).
+#include "strata/core/q4_opt.hpp"
 #include "strata/kernels/vhead_q6k16.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/window_limits.hpp"
@@ -300,19 +301,27 @@ void launch_r(const Q6KBlock* w, const int* xq, const float* xd, float* y, int n
 
 }  // namespace
 
+// a kernel's machine code is sm_86's (the build has 86-real: not a PTX JIT or another architecture's code)
+static bool sm86_binary(const void* fn) {
+    cudaFuncAttributes fa{};
+    if (cudaFuncGetAttributes(&fa, fn) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return fa.binaryVersion == 86;
+}
+
 bool vhead_q6k16_supported() {
 #if !defined(STRATA_Q4_OPT) || STRATA_VERIFY_MAX_T <= 8
     return false;
 #else
     static const bool env_off = [] { const char* v = std::getenv("STRATA_HEAD_IL16"); return v != nullptr && v[0] == '0'; }();
-    if (env_off) return false;
+    if (env_off || !strata::core::q4_opt_enabled()) return false;
     static int ok[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
     if (ok[dev] == 0) {
         int ma = 0, mi = 0;
         const bool good = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                          cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && ma == 8 && mi == 6;
+                          cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && ma == 8 && mi == 6 &&
+                          sm86_binary((const void*) il16_q6k_pf_kernel<16, 2, 3>);   // (its body is sm_86 machine code only)
         if (!good) (void) cudaGetLastError();
         ok[dev] = good ? 1 : -1;
     }

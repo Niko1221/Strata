@@ -1038,8 +1038,12 @@ int attn_pf_mode() {   // 0 off the CUDA sm_86 devices (per device: a layer spli
         int ma = 0, mi = 0;
         const bool good = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                           cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
-        if (!good) (void) cudaGetLastError();
-        ok[dev] = good && ma == 8 && mi == 6 ? 1 : -1;
+        // (the STRATA_ATTN_PF instances' bodies are sm_86 machine code only: a build without it runs them empty)
+        cudaFuncAttributes fa{};
+        const bool bin86 = good && ma == 8 && mi == 6 &&
+                           cudaFuncGetAttributes(&fa, (const void*) attn_chunk_kernel_pre75<1, 8, false, 16>) == cudaSuccess && fa.binaryVersion == 86;
+        if (!bin86) (void) cudaGetLastError();
+        ok[dev] = bin86 ? 1 : -1;
     }
     return ok[dev] > 0 ? m : 0;
 #endif

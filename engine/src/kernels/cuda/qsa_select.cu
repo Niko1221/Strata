@@ -3,6 +3,7 @@
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/q4_opt.hpp"
+#include "strata/core/per_device_flag.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "s26_tsum.cuh"
 #include <cstdlib>
@@ -1683,16 +1684,21 @@ bool scores_wide_on() {   // dec2: CUDA sm_86 (STRATA_QSA_SCORES_WIDE=0: off)
     static const bool on = [] {
         const char* v = std::getenv("STRATA_QSA_SCORES_WIDE");
         if ((v != nullptr && v[0] == '0') || !strata::core::q4_opt_enabled()) return false;
-        int dev = 0, ma = 0, mi = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        return true;
+    }();
+    if (!on) return false;
+    static strata::core::PerDeviceFlag<> sm86;   // per card: a layer split can mix architectures
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return sm86.get(dev, [](int d) {
+        int ma = 0, mi = 0;
+        if (cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
         return ma == 8 && mi == 6;
-    }();
-    return on;
+    });
 }
 #endif
 bool scores_early_exit() {

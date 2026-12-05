@@ -4919,7 +4919,7 @@ static bool hc_wide_on() {
     return false;
 #else
     static const int env = [] { const char* v = std::getenv("STRATA_HC_WIDE"); return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
-    if (env == 0) return false;
+    if (env == 0 || !strata::core::q4_opt_enabled()) return false;
     static int ok[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
