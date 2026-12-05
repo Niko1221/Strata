@@ -90,53 +90,86 @@ inline void ink_top_k_ids(const float* lg, int V, int K, std::vector<int>& idx) 
     }
 }
 
-// The sampling step once the K best candidates are known: tv[i] is the logit of token ti[i], best first (larger logit first, the
-// smaller id first on equal logits), K = min(top_k, vocab, 128).  Shared by sample_logits (candidates found on the host) and the
-// candidate rows a backend returns (forward_batch_cand), so both give the same token for the same seed.
-inline int32_t ink_sample_top(const float* tv, const int* ti, int K, const SampleOpts& s, std::mt19937_64& rng) {
-    std::vector<double> p(K);
-    double mx = tv[0], sum = 0.0;
+// The temperature-scaled, truncated distribution over the K best candidates — one computation, two consumers
+// (the draw in ink_sample_top and the rollout logprob of the emitted token).  p[i] is normalized over all K
+// entries first, `keep` is the top-p/min-p truncation boundary and z the mass of the kept prefix, so the token
+// probabilities the sampler actually draws from are p[i] / z for i < keep.  Arithmetic mirrors the original
+// ink_sample_top statement-for-statement so existing streams are bit-identical.
+inline int ink_top_dist(const float* tv, int K, float temperature, float min_p, float top_p,
+                        std::vector<double>& p, double& z) {
+    p.resize((size_t)K);
+    const double mx = tv[0];
+    double sum = 0.0;
     for (int i = 0; i < K; ++i) {
-        p[i] = std::exp((tv[i] - mx) / static_cast<double>(s.temperature));
-        sum += p[i];
+        p[(size_t)i] = std::exp((tv[i] - mx) / static_cast<double>(temperature));
+        sum += p[(size_t)i];
     }
     for (double& x : p) x /= sum;
     int keep = K;
-    if (s.min_p > 0.0f) {
-        const double thr = static_cast<double>(s.min_p) * p[0];
+    if (min_p > 0.0f) {
+        const double thr = static_cast<double>(min_p) * p[0];
         keep = 1;
-        while (keep < K && p[keep] >= thr) ++keep;
+        while (keep < K && p[(size_t)keep] >= thr) ++keep;
     }
-    if (s.top_p < 1.0f) {
+    if (top_p < 1.0f) {
         double c = 0.0;
         int k2 = 0;
         while (k2 < keep) {
-            c += p[k2++];
-            if (c >= static_cast<double>(s.top_p)) break;
+            c += p[(size_t)k2++];
+            if (c >= static_cast<double>(top_p)) break;
         }
         keep = std::max(1, k2);
     }
+    z = 0.0;
+    for (int i = 0; i < keep; ++i) z += p[(size_t)i];
+    return keep;
+}
+
+// The sampling step once the K best candidates are known: tv[i] is the logit of token ti[i], best first (larger logit first, the
+// smaller id first on equal logits), K = min(top_k, vocab, 128).  Shared by sample_logits (candidates found on the host) and the
+// candidate rows a backend returns (forward_batch_cand), so both give the same token for the same seed.
+// lp_out (optional): logprob of the emitted token under exactly this truncated distribution — no extra scan.
+inline int32_t ink_sample_top(const float* tv, const int* ti, int K, const SampleOpts& s, std::mt19937_64& rng,
+                              double* lp_out = nullptr) {
+    std::vector<double> p;
     double z = 0.0;
-    for (int i = 0; i < keep; ++i) z += p[i];
+    const int keep = ink_top_dist(tv, K, s.temperature, s.min_p, s.top_p, p, z);
     std::uniform_real_distribution<double> u(0.0, z);
     const double r = u(rng);
     double c = 0.0;
     for (int i = 0; i < keep; ++i) {
-        c += p[i];
-        if (r <= c) return ti[i];
+        c += p[(size_t)i];
+        if (r <= c) {
+            if (lp_out) *lp_out = std::log(p[(size_t)i] / z);
+            return ti[i];
+        }
     }
+    if (lp_out) *lp_out = std::log(p[(size_t)(keep - 1)] / z);
     return ti[keep - 1];
 }
 
 // Sampling from a candidate row (ink2::CandRows, `cand` = the row's kInkCandidates entries).  Only for a slot without penalties:
 // a penalty changes logits anywhere in the row before the best are picked, so such a slot needs its full row.
-inline int32_t sample_candidates(const float* cv, const int32_t* ci, int V, const SampleOpts& s, std::mt19937_64& rng) {
-    if (s.greedy()) return ci[0];
+// lp_out (optional): logprob of the emitted token under the same truncated top-k distribution the sampler uses.
+// Greedy emits the argmax; its lp is the normalized logprob of that top1 at temperature 1 (per-request top_p/min-p
+// truncation applied) — informational for replay/consistency checks, no extra scan on the candidate row.
+inline int32_t sample_candidates(const float* cv, const int32_t* ci, int V, const SampleOpts& s, std::mt19937_64& rng,
+                                 double* lp_out = nullptr) {
     const int K = std::min(std::max(1, s.top_k), std::min(V, 128));
-    return ink_sample_top(cv, ci, K, s, rng);
+    if (s.greedy()) {
+        if (lp_out) {
+            std::vector<double> p;
+            double z = 0.0;
+            ink_top_dist(cv, K, 1.0f, s.min_p, s.top_p, p, z);
+            *lp_out = std::log(p[0] / z);
+        }
+        return ci[0];
+    }
+    return ink_sample_top(cv, ci, K, s, rng, lp_out);
 }
 
-inline int32_t sample_logits(float* lg, int V, const SampleOpts& s, const std::vector<int32_t>& hist, std::mt19937_64& rng) {
+inline int32_t sample_logits(float* lg, int V, const SampleOpts& s, const std::vector<int32_t>& hist, std::mt19937_64& rng,
+                             double* lp_out = nullptr) {
     if (s.penalties() && s.last_n > 0) {
         size_t start = static_cast<size_t>(std::max(0, s.pen_from));
         if (hist.size() > start) {
@@ -157,6 +190,19 @@ inline int32_t sample_logits(float* lg, int V, const SampleOpts& s, const std::v
         for (int i = 1; i < V; ++i) {
             if (lg[i] > mx) { mx = lg[i]; best = i; }
         }
+        if (lp_out) {
+            // Same truncated top-k distribution as the sampled paths, temperature 1; `best` is its idx[0]
+            // (argmax scans the full row but the mass is computed only over the kept candidates).
+            const int K = std::min(std::max(1, s.top_k), std::min(V, 128));
+            std::vector<int> idx;
+            ink_top_k_ids(lg, V, K, idx);
+            std::vector<float> tv((size_t)K);
+            for (int i = 0; i < K; ++i) tv[(size_t)i] = lg[idx[(size_t)i]];
+            std::vector<double> p;
+            double z = 0.0;
+            ink_top_dist(tv.data(), K, 1.0f, s.min_p, s.top_p, p, z);
+            *lp_out = std::log(p[0] / z);
+        }
         return best;
     }
     const int K = std::min(std::max(1, s.top_k), std::min(V, 128));
@@ -164,7 +210,7 @@ inline int32_t sample_logits(float* lg, int V, const SampleOpts& s, const std::v
     ink_top_k_ids(lg, V, K, idx);
     std::vector<float> tv((size_t)K);
     for (int i = 0; i < K; ++i) tv[(size_t)i] = lg[idx[(size_t)i]];
-    return ink_sample_top(tv.data(), idx.data(), K, s, rng);
+    return ink_sample_top(tv.data(), idx.data(), K, s, rng, lp_out);
 }
 
 inline bool finite_logits(const float* lg, int V) noexcept {
@@ -289,6 +335,7 @@ struct ParsedGen {
     bool prefill_only = false;
     bool slot_read = false;
     bool no_ckpt = false; // ckpt=0: save no prompt-end checkpoint for this request and keep the slot's (a continuation pass)
+    bool logprobs = false;  // logprobs=1: GENERATE T rows carry a 4th field, the rollout logprob (RL training)
 };
 
 inline bool parse_id_list(const std::string& s, std::vector<int32_t>& out, std::string& err) {
@@ -369,6 +416,7 @@ inline bool parse_gen_cmd(const std::string& line, ParsedGen& r, std::string& er
         else if (key == "prefill") r.prefill_only = (d != 0.0);
         else if (key == "slot_read") r.slot_read = (d != 0.0);
         else if (key == "ckpt") r.no_ckpt = (d == 0.0);
+        else if (key == "logprobs") r.logprobs = (d != 0.0);
         else if (key == "image") r.images.push_back(pct_decode(val));
         else if (key == "hold") {
             size_t col = val.find(':');
@@ -503,6 +551,7 @@ struct ActiveReq {
     bool cancelled = false;
     bool admitted = false;
     bool slot_read = false;
+    bool logprobs = false;  // GENERATE logprobs=1: emit the rollout logprob as the T row's 4th field
     // STRATA_INK_SPEC=adapt governor state (measurement experiment, see run_serve_loop)
     int gov_plain_left = 0;    // plain decode steps still to run before the next speculative probe
     int gov_fail = 0;          // consecutive failed windows (the pause grows with it, ink_gov.h)
@@ -816,6 +865,15 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         rq.max_new = pg.max_new;
         rq.generated = 0;
         rq.s = pg.s;
+        // Rollout logprobs for RL training (GRPO/GSPO): the emitted logprob must come from the
+        // plain-decoded sampling distribution; the speculative paths (tree/chain verify, rejection
+        // sampling) do not surface a per-token target logprob in v0, so logprobs=1 and drafting are
+        // mutually exclusive. Degrade with a parseable INFO warning instead of rejecting the request.
+        rq.logprobs = pg.logprobs;
+        if (rq.logprobs && use_dspark) {
+            rq.logprobs = false;
+            proto("INFO logprobs_off=1 reason=draft_mutex rid=%s", pg.req_id.c_str());
+        }
         rq.rng.seed(pg.s.seed ? pg.s.seed : 20261121ULL);
         rq.cancelled = false;
         rq.admitted = false;
@@ -1672,10 +1730,12 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 finish_req(rq, "length");
                 continue;
             }
+            double lp = 0.0;
+            double* lpp = rq.logprobs ? &lp : nullptr;
             int32_t tok = use_cand
                 ? sample_candidates(cand.val.data() + static_cast<size_t>(wi) * InkBackend::kInkCandidates,
-                                    cand.idx.data() + static_cast<size_t>(wi) * InkBackend::kInkCandidates, V, rq.s, rq.rng)
-                : sample_logits(lg, V, rq.s, rq.hist, rq.rng);
+                                    cand.idx.data() + static_cast<size_t>(wi) * InkBackend::kInkCandidates, V, rq.s, rq.rng, lpp)
+                : sample_logits(lg, V, rq.s, rq.hist, rq.rng, lpp);
             rq.hist.push_back(tok);
             rq.gen_ids.push_back(tok);
             rq.next_tok = tok;
@@ -1695,7 +1755,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 else if (hit_loop) finish_req(rq, "stop");
             } else if (rq.is_ext_gen) {
                 if (just_finished_prefill) rq.decode_t0 = now_s();
-                proto("T %s %d", rq.req_id.c_str(), tok);
+                if (rq.logprobs) proto("T %s %d %.6f", rq.req_id.c_str(), tok, lp);
+                else proto("T %s %d", rq.req_id.c_str(), tok);
                 if (stop || hit_loop) finish_req(rq, "stop");
                 else if (hit_len) finish_req(rq, "length");
             } else {
