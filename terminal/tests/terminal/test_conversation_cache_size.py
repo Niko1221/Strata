@@ -117,6 +117,51 @@ class Args(unittest.TestCase):
         self.assertEqual(C.model_mib(["--native", "/no/such/file.gguf"]), 0.0)
         self.assertEqual(C.model_mib(["--max-context", "4096"]), 0.0)
 
+    def split_model(self, sizes_mib, skip=()):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        n = len(sizes_mib)
+        for i, size in enumerate(sizes_mib, 1):
+            if i in skip:
+                continue
+            with open(Path(d.name) / f"Model-UD-Q5_K_XL-{i:05d}-of-{n:05d}.gguf", "wb") as h:
+                h.truncate(int(size * (1 << 20)))
+        return str(Path(d.name) / f"Model-UD-Q5_K_XL-00001-of-{n:05d}.gguf")
+
+    def test_a_split_gguf_counts_every_part(self):
+        # `--native` names the first part, which is often only the metadata: the engine reads them all
+        first = self.split_model([1, 2, 3])
+        self.assertAlmostEqual(C.model_mib(["--native", first]), 6.0)
+        self.assertAlmostEqual(C.model_mib(["--native", first.replace("-00001-", "-00002-")]), 6.0)   # any part names the set
+        self.assertAlmostEqual(C.model_mib(["--native", self.split_model([1, 2, 3], skip=(2,))]), 4.0)   # a missing part counts as nothing
+
+    def test_a_file_that_only_looks_like_a_part_is_one_file(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        f = Path(d.name) / "model-1-of-3.gguf"   # not the five-digit split name
+        with open(f, "wb") as h:
+            h.truncate(2 << 20)
+        self.assertAlmostEqual(C.model_mib(["--native", str(f)]), 2.0)
+
+    def test_a_split_model_that_fills_the_ram_is_left_to_the_engine(self):
+        # Seen on a 121 GiB PC with a 158 GB UD-Q5_K_XL in six parts (the first 10 MiB): only the first part was taken off the
+        # free RAM, so 30976 MiB was passed while the model left about 13 GB free; with every part counted there is no room
+        # above the engine's 8 GiB, so no flag
+        sizes = {1: 10.4, 2: 650.8, 3: 51880.0, 4: 47674.6, 5: 47571.8, 6: 3166.3}
+        parts = {f"Q-{i:05d}-of-00006.gguf": mib for i, mib in sizes.items()}
+        real_stat = Path.stat
+
+        def fake_stat(self, *a, **k):
+            if self.name in parts:
+                return mock.Mock(st_size=int(parts[self.name] * (1 << 20)))
+            return real_stat(self, *a, **k)
+
+        args = ["--native", "/models/Q-00001-of-00006.gguf", "--max-context", "262144"]
+        with mock.patch.object(Path, "stat", fake_stat):
+            self.assertAlmostEqual(C.model_mib(args), sum(sizes.values()), places=3)
+            self.assertIs(C.args_with_budget(args, ram=(121.0 * GIB, 119.0 * GIB)), args)
+        self.assertEqual(C.budget_mib(121.0 * GIB, 119.0 * GIB, sizes[1]), 30976)   # what the first part alone gave
+
 
 if __name__ == "__main__":
     unittest.main()
