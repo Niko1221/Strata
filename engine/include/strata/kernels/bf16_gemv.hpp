@@ -67,4 +67,18 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream);
 
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+// Each context is bound to one stream for its lifetime. Calls and graph replays
+// using the context must be serialized on that stream; destroy after replays finish.
+struct Bf16CublasCtx;
+Bf16CublasCtx* bf16_gemm_cublas_init(int device, void* stream, int max_tokens, int max_k);
+void bf16_gemm_cublas_destroy(Bf16CublasCtx* ctx);
+// Stage rounds FP32 inputs to BF16. GEMM uses FP32 accumulation, so results
+// need not match the FP32-activation MMVF and can change router decisions.
+// The staged input is shared by subsequent GEMMs and overwritten by the next stage call.
+void bf16_gemm_cublas_stage(Bf16CublasCtx* ctx, const float* x, int64_t ldx, int n_in, int n_tok);
+void bf16_gemm_cublas_f32in(Bf16CublasCtx* ctx, const uint16_t* w, float* y, int64_t ldy,
+                            int n_in, int n_out, int n_tok);
+#endif
+
 }  // namespace strata::kernels
