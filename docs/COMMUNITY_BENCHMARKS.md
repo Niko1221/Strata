@@ -20,6 +20,10 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-04: AMD Radeon RX 6700 XT 12 GB (gfx1031), dual Xeon E5-2696 v3, 188 GiB RAM, Linux](bench-results/2026-12-04-community-rx-6700-xt/README.md):
+  the ready-made Linux rx6000 packages. Qwen3.8-Flash-Next IQ2_XS on engine 0.1.73, standard benchmark (custom track, 3 GB
+  VRAM reserve): decode 24-28 tok/s, prompt 471 / 504 tok/s at 4K / 16K, sanity 12/12. Qwen4-35B-A3B Q4_K_M on the 0.1.74
+  q4-lite package, quick check: decode 49.3 tok/s, prompt 1,061 / 1,156 / 1,127 tok/s at 4K / 16K / 32K, 9.5 GB VRAM at 256K.
 - [2026-12-04: 2x Tesla PG500-216 + 1x Tesla V100-PCIE-32GB (sm_70), dual Xeon E5-2696 v3, 128 GiB RAM](bench-results/2026-12-04-community-3x-tesla-32gb-qwen4-35b-a3b/README.md):
   engine built from the qwen4 bring-up (PR #7774, 0.1.73, q4_lite/sm_70), Qwen4-35B-A3B Unsloth
   UD-Q8_K_XL with the PLE shard and the converted MTP sidecar, 262,144-token context; standard
