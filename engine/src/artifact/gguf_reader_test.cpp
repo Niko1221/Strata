@@ -131,6 +131,26 @@ int main() {
         std::vector<uint8_t> b;
         put<uint32_t>(b, 0x46554747u);
         put<uint32_t>(b, 3);
+        put<uint64_t>(b, 100000000);               // impossible in this tiny file; must not be reserved
+        put<uint64_t>(b, 0);                       // n_kv
+        b.resize(64, 0);
+        const auto path = std::filesystem::temp_directory_path() / "strata_gguf_reader_test.gguf";
+        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), (std::streamsize)b.size());
+        std::string err;
+        try {
+            strata::GgufFile g(path.string());
+        } catch (const std::exception& e) {
+            err = e.what();
+        }
+        std::filesystem::remove(path);
+        check(err.find("tensor count exceeds what the file can hold") != std::string::npos,
+              "an impossible tensor count: refused before allocating its directory");
+        if (err.find("tensor count exceeds what the file can hold") == std::string::npos) std::printf("  (%s)\n", err.c_str());
+    }
+    {
+        std::vector<uint8_t> b;
+        put<uint32_t>(b, 0x46554747u);
+        put<uint32_t>(b, 3);
         put<uint64_t>(b, 1);                       // n_tensors
         put<uint64_t>(b, 0);                       // n_kv
         put<uint64_t>(b, UINT64_MAX - 15);         // the name's length: pos (32) + it wraps to 16
