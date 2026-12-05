@@ -519,7 +519,16 @@ def installed_cards(base: dict | None, usable: list[dict] | None = None) -> list
     return cards or None
 
 
-def fit_parallel_for(catalog, s: S.LaunchSettings, vram_gb: float | None) -> int:
+def engine_backend() -> str | None:
+    """The engine backend of this computer ("cuda" / "hip" / "metal" / "sycl") as engine_component detects it; None when it cannot be told (that counts as cuda)."""
+    try:
+        from strata_control import engine_component
+        return engine_component.detect_backend()[0]
+    except Exception:                                        # noqa: BLE001 - no tool to ask: the default
+        return None
+
+
+def fit_parallel_for(catalog, s: S.LaunchSettings, vram_gb: float | None, backend: str | None = None) -> int:
     """"Fit to your card": the VRAM table (S.fit_parallel), except for a model with an engine path of its own (Qwen3.6-35B-A3B), whose
     engine refuses to start when the slots' sessions do not fit (#5239: 3 slots planned at 128K on a 24 GB card, 5.56 GiB each, the start
     failed after the download): there setup's own rule for that model and context decides (own_path_parallel_recommend; 0 = one at a time),
@@ -529,7 +538,7 @@ def fit_parallel_for(catalog, s: S.LaunchSettings, vram_gb: float | None) -> int
         from strata_control import qwen4_family
         build = str(s.model) if str(s.model) in qwen4_family.BUILDS else None
         if build is not None:                                # a .strata build: the Qwen4 table (placeholders: 1), 1 with Loop on; the GGUF build keeps the generic rule
-            return qwen4_family.parallel_for(build, vram_gb, s.context, str(s.loop or "").lower() == "on", backend="cuda")      # (ensure_profile drops it for a backend that is not on the standalone host)
+            return qwen4_family.parallel_for(build, vram_gb, s.context, str(s.loop or "").lower() == "on", backend=backend or "cuda")      # the card's own backend: AMD (hip) is not measured, so 1 there (ensure_profile drops it for a backend that is not on the standalone host); None = cuda
     if s.family == "inkling-2-mini":
         # Every slot reserves K/V for the whole context; slots whose fp16 K/V does not fit next to the experts spill it to host RAM and a long session
         # reads half of it over PCIe (Olares, 3 slots at 32K on 24 GB: decode 86 -> 44 tok/s after 30K tokens). The table's number, but no more
@@ -1849,10 +1858,7 @@ class Runner:
 
     def loop_backend(self) -> str | None:
         """The engine backend of this computer ("cuda" / "hip" / "metal"), for the Loop table (qwen4_family.LOOP_READY); None when it cannot be told (that counts as cuda)."""
-        try:
-            return engine_component.detect_backend()[0]
-        except Exception:                                    # noqa: BLE001 - no tool to ask: the default
-            return None
+        return engine_backend()                              # (the module had no `engine_component` name here: the NameError was swallowed and every computer counted as cuda)
 
     def other_copy(self) -> Path | None:
         """The data folder of an installed copy of this model that this launch does not use, else None: another --data-dir was given, and the
@@ -2717,7 +2723,7 @@ class Runner:
     def ensure_profile(self, config: Path) -> None:
         from strata_control import profiles
         name = self.profile
-        parallel = self.s.parallel if self.s.parallel else (getattr(self, "four_card_parallel", None) or self.catalog_parallel())
+        parallel = self.s.parallel if self.s.parallel else (getattr(self, "four_card_parallel", None) or self.catalog_parallel(config))
         if self.is_hy4() or self.is_ling32():
             parallel = None                                  # one request at a time (the engine has no slots)
         if self.is_qwen4():
@@ -2760,10 +2766,21 @@ class Runner:
             return False
         return "--batch" in args or "--slots" in args
 
-    def catalog_parallel(self) -> int | None:
+    def run_backend(self, config: Path | None = None) -> str | None:
+        """The backend this launch's engine runs on: the run config's own `backend` (setup writes it for everything but cuda), else the one detected on this computer; None counts as cuda."""
+        if config is not None:
+            try:
+                saved = read_config(config).get("backend")
+            except Exception:                                # noqa: BLE001
+                saved = None
+            if isinstance(saved, str) and saved.strip():
+                return saved.strip().lower()
+        return self.loop_backend()
+
+    def catalog_parallel(self, config: Path | None = None) -> int | None:
         try:
             comp = self.catalog.computer()
-            return fit_parallel_for(self.catalog, self.s, comp.main_vram_gb) if comp.usable_gpus else None
+            return fit_parallel_for(self.catalog, self.s, comp.main_vram_gb, self.run_backend(config)) if comp.usable_gpus else None
         except Exception:                                    # noqa: BLE001
             return None
 
