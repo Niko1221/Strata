@@ -74,6 +74,9 @@ class StartArguments(unittest.TestCase):
     def setUp(self):
         K._FEATURES.clear()
         self.addCleanup(K._FEATURES.clear)
+        patcher = mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"vision": True})       # a picture-ready engine (the Control's version gate, ENGINE_FEATURE_MIN["vision"], says yes): the start's own probe is under test here
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.exe = str(Path(self.dir.name) / "strata-q4-lite")
