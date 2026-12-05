@@ -4,6 +4,7 @@
 #include "strata/core/amd_community.hpp"
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/gfx12_extra.hpp"
+#include "strata/core/halo_q4.hpp"
 
 #include "strata/kernels/gfx_arch.hpp"
 
@@ -92,14 +93,14 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
     // IQ3_S, engine 0.1.51, 9 chat answers each, 4K prompt): decode 43.9 / 43.6 / 43.2 tok/s with it, 48.3 / 46.0 / 46.6 without
     // (+6.9% median), prompts unchanged, the token ids identical either way (docs/STRIX_HALO_WINDOWS.md).  Linux gfx1151 keeps the
     // fork on until it is measured there.  STRATA_SH_STREAM=1 turns it back on; STRATA_DEFAULTS=026 keeps v0.2.6's table.
-    if (windows && !defaults026) {
+    if ((windows || halo_q4_active()) && !defaults026) {
         for (auto it = t.begin(); it != t.end(); ++it) {
             if (it->first == "STRATA_SH_STREAM") { t.erase(it); break; }
         }
         // round 0215 (STRIX-PK): two load-ordering switches of the decode kernels, each the same arithmetic in the same order as without it
         // (the kernel hashes are equal; first-token logits and outputs identical in the engine).  UD-Q4_K_XL on a Strix Halo Windows PC, DFlash2
         // serve, 4 request rounds x 2 passes x 4 prompts, interleaved: window time -0.25% (25 of 32 pairs faster, the same window and token count in
-        // every pair), alone +0.2% / +0.3%.  Small but consistent; Linux gfx1151 is unmeasured and keeps its table.
+        // every pair), alone +0.2% / +0.3%.  Small but consistent; Linux gfx1151 keeps its old table unless STRATA_HALO_Q4=1.
         t.push_back({"STRATA_SMALL_UNR", "3"});
         t.push_back({"STRATA_GR_Q8_PFS", "1"});
     }
@@ -133,7 +134,7 @@ bool igpu_prompt_set_enabled(const char* gcn_arch, bool windows) {
     // environment variables), i.e. x1.58 / x1.51; the first-token KL against the accepted HC_Q8 bar was 0.0088 mean
     // (0.0228 allowed), top-1 the same on every prompt.  Linux gfx1151 stays opt-in until it is measured there; gfx1103
     // keeps its own rule below.
-    if (windows && strata::kernels::gfx_arch_is(gcn_arch, "gfx1151")) return true;
+    if ((windows || halo_q4_fast()) && strata::kernels::gfx_arch_is(gcn_arch, "gfx1151")) return true;
     return kIgpuPromptSetDefaultOn && !windows && strata::kernels::gfx_arch_is(gcn_arch, "gfx1103");
 }
 
@@ -190,7 +191,7 @@ std::vector<std::pair<std::string, std::string>> igpu_default_env(const char* gc
     // gfx1151 (Strix Halo) on Windows: SELECT_WMMA is in since 0.2.9 (x1.008 at 8K, x1.037 at 32K, x1.077 at 64K), and PF_FUSED (the
     // fused int8 gate/up prompt experts, #136) measured x1.12 there and joins the set.  The 780M and the 890M keep the
     // table above exactly as measured on them.
-    if (win && strata::kernels::gfx_arch_is(gcn_arch, "gfx1151")) {
+    if ((win || halo_q4_fast()) && strata::kernels::gfx_arch_is(gcn_arch, "gfx1151")) {
         t = {
             {"STRATA_HIP_WMMA", "1"},
             {"STRATA_PF_GEMM", "1"},
@@ -239,7 +240,7 @@ static std::vector<std::pair<std::string, std::string>> parallel_stack_table() {
 
 std::vector<std::pair<std::string, std::string>> parallel_default_env(const char* gcn_arch, bool windows, int batch_slots) {
     std::vector<std::pair<std::string, std::string>> t;
-    if (!windows || batch_slots < 2 || !strata::kernels::gfx_arch_is_gfx1151(gcn_arch)) return t;
+    if ((!windows && !halo_q4_active()) || batch_slots < 2 || !strata::kernels::gfx_arch_is_gfx1151(gcn_arch)) return t;
     const char* off = std::getenv("STRATA_GFX1151_DEFAULTS");
     if (off != nullptr && off[0] == '0') return t;
     return parallel_stack_table();
