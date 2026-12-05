@@ -90,6 +90,9 @@ and their limits. Report what you actually measured and label estimates separate
   decode 143.65 tok/s, first token 0.23 s, prefill 4,078.55/4,414.50 tok/s at 4K/16K, agent-session cache hit 70.67%.
   Speed only — no correctness checks were run.
 
+- [2026-12-02: RTX 3090 Blower 24 GB (sm_86, 250W cap), Ryzen 5 5600X, 64 GB DDR4](bench-results/2026-12-02-community-rtx-3090-swift-1-5-flash-next-iq2-xs/README.md):
+  modified Strata v0.2.19 source build (`opt/sm86-znver3` Round 4 zero-sync pipelined INT8 TC decode kernels), Swift-1.5-Flash-Next IQ2_XS at 128K context: `strata_bench.py` short chat 127.1 tok/s, 4K/16K fresh prompt 2,196/2,550 tok/s, 9K agent session 125.5 tok/s (peak 210.8), 4 clients 79.9 tok/s (`226.3W` avg / `63°C` max); warm coding/agentic A/B 162.3–168.7 tok/s blended (+16–20.5% over Round 3 `TC=0`), **271.7 tok/s** peak copy+patch.
+
 ## Run the standard benchmark
 
 ```sh

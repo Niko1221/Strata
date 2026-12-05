@@ -1,0 +1,52 @@
+{
+  "valid_json": "4/4",
+  "median_wall_ms": 1795.0,
+  "mean_wall_ms": 1788.7,
+  "median_decode_tps": 133.8,
+  "calls": [
+    {
+      "wall_ms": 2251.0,
+      "prompt_ms": 1259.0,
+      "predicted_ms": 981.4,
+      "prompt_tps": 145.4,
+      "decode_tps": 100.9,
+      "prompt_toks": 183,
+      "out_toks": 99,
+      "valid_json": true,
+      "content": "{\"narration\": \"Urist approaches the western archway, running his hands over the fractured stone. He identifies several loose blocks that threaten the integrity of the ceiling, marking them with chalk to signal for immediate repair.\", \"actions\": [{\"type\": \"inspect\", \"target\": \"western_archway\", \"delta\": 10}, {\"type\": \"mark\", \"target\": \"loose_stones\", \"delta\": 5}], \"mood\": \"calm\"}"
+    },
+    {
+      "wall_ms": 1873.4,
+      "prompt_ms": 667.6,
+      "predicted_ms": 1202.1,
+      "prompt_tps": 133.3,
+      "decode_tps": 126.4,
+      "prompt_toks": 180,
+      "out_toks": 152,
+      "valid_json": true,
+      "content": "{\"narration\": \"Doren plunges the glowing spearhead into a vat of oil, the hiss of steam filling the forge room. He wipes the blackened steel and thrusts it into Kogan's hands, shouting for him to run. Kogan sprints toward the gatehouse, the heavy iron clattering against his armor as he races to arm the defenders against the goblin scout.\", \"actions\": [{\"type\": \"craft\", \"target\": \"iron_spearhead\", \"delta\": -1}, {\"type\": \"move\", \"target\": \"gatehouse\", \"delta\": 1}, {\"type\": \"equip\", \"target\": \"kogan\", \"delta\": 1}], \"mood\": \"tense\"}"
+    },
+    {
+      "wall_ms": 1313.9,
+      "prompt_ms": 616.8,
+      "predicted_ms": 692.9,
+      "prompt_tps": 144.3,
+      "decode_tps": 148.7,
+      "prompt_toks": 180,
+      "out_toks": 103,
+      "valid_json": true,
+      "content": "{\"narration\": \"Melbil hurls the glowing torchstone, its light illuminating the sticky web and startling the cave spider. Zon draws the heavy crossbow, the bolt humming with tension as he aims for the creature's exposed flank.\", \"actions\": [{\"type\": \"attack\", \"target\": \"cave spider\", \"delta\": 15}, {\"type\": \"light\", \"target\": \"web\", \"delta\": 10}], \"mood\": \"tense\"}"
+    },
+    {
+      "wall_ms": 1716.6,
+      "prompt_ms": 536.2,
+      "predicted_ms": 1175.9,
+      "prompt_tps": 149.2,
+      "decode_tps": 141.2,
+      "prompt_toks": 171,
+      "out_toks": 166,
+      "valid_json": true,
+      "content": "{\"narration\": \"Stukos plucks a lively rhythm on his lute, filling the tavern with a raucous ballad celebrating the iron veins of Z=-2. The melody bounces off the stone walls, drawing smiles from the weary miners. Bomrek, initially slumped over his tankard, begins to tap his foot, his spirits lifting as the camaraderie of the song washes away the gloom of the deep.\", \"actions\": [{\"type\": \"morale\", \"target\": \"Bomrek\", \"delta\": 15}, {\"type\": \"morale\", \"target\": \"Urist\", \"delta\": 5}, {\"type\": \"social\", \"target\": \"Tavern\", \"delta\": 10}], \"mood\": \"calm\"}"
+    }
+  ]
+}
