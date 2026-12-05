@@ -756,5 +756,31 @@ class StrataFlagsComing(unittest.TestCase):
         self.assertFalse(any(n.text in (note, F.STRATA_COMING_NOTE) for n in ready))
 
 
+class Qwen4Cards(unittest.TestCase):
+    """The launcher's card choice for Qwen4: the GGUF build splits across both cards; a .strata tier stays on its Main card."""
+
+    def test_a_strata_tier_keeps_the_main_card_and_never_a_layer_split(self):
+        cfg = dict(BASE)
+        R.apply_cards(cfg, [0, 1])
+        self.assertEqual(cfg["gpu"], 1)                                  # Main last: the one card the standalone host runs on
+        self.assertNotIn("layer_split", cfg)                             # strata-q4-lite has no split: never written
+        roles = {"gpu": [0, 1], "gpu_roles": {"0": "helper", "1": "main"}, "gpu_order": "as_given"}
+        cfg2 = dict(BASE)
+        R.apply_cards(cfg2, roles)
+        self.assertEqual(cfg2["gpu"], 1)
+        self.assertEqual(cfg2["gpu_roles"], {"0": "helper", "1": "main"})        # the person's roles stay for the Monitor
+        self.assertNotIn("layer_split", cfg2)
+        custom = {**BASE, "model_name": "my-qwen4-finetune", "args": ["--model", "C:/m/my-finetune.strata", "--ple-gguf", "C:/m/P.gguf"]}
+        R.apply_cards(custom, [0, 1])
+        self.assertEqual((custom["gpu"], "layer_split" in custom), (1, False))  # a custom .strata file is the same host
+
+    def test_the_gguf_build_still_gets_both_cards_and_the_split(self):
+        cfg = {**BASE, "model_name": "qwen4-35b-a3b-ud-q4_k_xl",
+               "args": ["--native", "C:/m/trunk40.gguf", "--native-dense-gguf", "C:/m/trunk40.gguf", "--ple-gguf", "C:/m/shard2.gguf", "--max-context", "32768"]}
+        R.apply_cards(cfg, [0, 1])
+        self.assertEqual(cfg["gpu"], [0, 1])
+        self.assertEqual(cfg["layer_split"], "auto")
+
+
 if __name__ == "__main__":
     unittest.main()
