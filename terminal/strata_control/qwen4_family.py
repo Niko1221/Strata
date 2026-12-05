@@ -961,6 +961,25 @@ def build_of_model_name(model_name: str | None) -> str | None:
     return None
 
 
+def build_of_cfg(cfg) -> str | None:
+    """The build a run config runs, as build_of_model_name reads it from the model name, with one exception (#8105): the bare family id names the
+    default .strata build, but over a start whose arguments name a GGUF (--native ....gguf) it gives way to that GGUF build - the quant its shard 1
+    or its trunk view names, else, off a Mac, the default GGUF build (a .strata tier starts with --model there; on a Mac a converted tier is a .gguf
+    too, so only a file that names a quant decides; the PLE shard is the same file for every quant).  Every derivation of the build (the .strata check, the drafter, --spec,
+    Loop, the readiness probe, the picture reader) goes through here, so a GGUF config named by the family id composes like one named by its quant."""
+    if not isinstance(cfg, dict):
+        return None
+    name = cfg.get("model_name")
+    model_file = model_arg(cfg.get("args"))
+    if str(name or "").lower() == FAMILY and str(model_file or "").lower().endswith(".gguf"):
+        named = build_of_gguf_file(model_file)
+        if named:
+            return named
+        if str(cfg.get("backend") or "").lower() != "metal":
+            return GGUF_BUILD
+    return build_of_model_name(name)
+
+
 def build_of_file(path) -> str | None:
     """"Qwen4-35B-A3B-Balanced.strata" -> "Balanced", None for anything else."""
     name = str(path or "").replace("\\", "/").rsplit("/", 1)[-1]

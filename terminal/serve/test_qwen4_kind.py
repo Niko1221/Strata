@@ -341,6 +341,24 @@ class StrataServe(unittest.TestCase):
         self.assertEqual(server.engine_args(gguf, "/e/strata-q4", announce=False)[:4], ["--pack", "/m/pack-trunk40", "--native", "/m/trunk40.gguf"])   # --pack stays
         self.assertFalse(K.is_strata_build({"arch": "ling32", "model_name": "ling-3.2-air-sq-96"}))
 
+    def test_the_family_id_over_a_gguf_start_composes_like_the_quant_name(self):
+        """#8105: the bare family id names the default .strata build; over a GGUF start every derivation (the .strata check, --spec, the drafter) follows the GGUF the arguments name."""
+        gguf_args = ["--pack", "/m/pack-trunk40", "--native", "/m/trunk40.gguf", "--native-dense-gguf", "/m/trunk40.gguf",
+                     "--ple-gguf", "/m/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", "--expert-cache", "auto", "--spec", "2", "--max-context", "32768"]
+        base = {"exe": "component:strata-q4-lite", "arch": F.ARCH, "args": gguf_args}
+        bare, named = {**base, "model_name": "qwen4-35b-a3b"}, {**base, "model_name": "qwen4-35b-a3b-ud-q4_k_xl"}
+        self.assertEqual(F.build_of_cfg(bare), "UD-Q4_K_XL")
+        self.assertEqual(server.engine_args(bare, "/e/strata-q4", announce=False), server.engine_args(named, "/e/strata-q4", announce=False))
+        self.assertIn("--spec", server.engine_args(bare, "/e/strata-q4", announce=False))
+        iq4 = {**base, "model_name": "qwen4-35b-a3b", "args": ["--pack", "/m/p", "--native", "/m/" + F.gguf_trunk_view("UD-IQ4_XS")]}
+        self.assertEqual(F.build_of_cfg(iq4), "UD-IQ4_XS")                                   # the trunk view names the quant
+        self.assertEqual(F.build_of_cfg({**iq4, "args": ["--native", "/m/" + F.gguf_files("UD-IQ4_XS")["shard1"][0]]}), "UD-IQ4_XS")   # and so does shard 1
+        self.assertEqual(F.build_of_cfg({**base, "model_name": "qwen4-35b-a3b", "args": ["--native", "/m/t.gguf"]}), F.GGUF_BUILD)   # off a Mac: the default GGUF build
+        mac = {**base, "model_name": "qwen4-35b-a3b", "backend": "metal", "args": ["--native", "/d/Compact.gguf"]}
+        self.assertEqual(F.build_of_cfg(mac), F.DEFAULT_BUILD)                               # a Mac-converted tier is a .gguf too: only a file that names a quant decides
+        self.assertEqual(F.build_of_cfg(self.CFG), "Compact")                               # a .strata start and every explicit name: unchanged
+        self.assertEqual(F.build_of_cfg({**self.CFG, "model_name": "qwen4-35b-a3b"}), F.DEFAULT_BUILD)
+
     def test_only_the_flags_the_engine_takes_go_to_it(self):
         cfg = {**self.CFG, F.LOOP_CONFIG_KEY: "C:/m/L", "args": [*self.CFG["args"], "--mtp", "C:/m/M.strata", "--vision", "C:/m/V.strata", "--loop-adapter", "C:/m/L", "--loop-passes", "2", "--loop-coda", "compact", "--loop-direct-t1", "--spec", "3", "--pool-workers", "4", "--device", "1", "--foo", "x"]}
         with mock.patch("builtins.print") as pr:
