@@ -57,6 +57,12 @@ inline bool ple_batch_resolve(const char* env, int cudart_version, bool hip, int
     return ple_batch_default(cudart_version, hip, major, minor);
 }
 
+/// STRATA_DF_PLE (windowed PLE post-ops + history snapshot on verify layer 1) when unset on sm_120:
+/// safe on CUDA 13.0+ (excludes CUDA 12.8's native_ple_postops compiler bug and non-CUDA/HIP builds).
+inline bool df_ple_default(int cudart_version, bool hip, int major, int minor) {
+    return !hip && cudart_version >= 13000 && is_sm120(major, minor);
+}
+
 /// the default of a bitwise switch of the set: on for a 12.0 card unless STRATA_SM120_PERF=0
 inline bool sm120_default(int major, int minor) { return is_sm120(major, minor) && sm120_series(); }
 

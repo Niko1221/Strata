@@ -128,9 +128,15 @@ int main(int argc, char**) {
     }
 
     // ---- the combine
-    struct Cfg { const char* name; int k; bool shared; int out_off; };
-    const Cfg cfgs[] = {{"k=10 + shared (float4 kernel)", 10, true, 0}, {"k=10 + shared, output misaligned", 10, true, 1},
-                        {"k=10 without shared", 10, false, 0}, {"k=9 + shared", 9, true, 0}};
+    struct Cfg { const char* name; int k; bool shared; int out_off; bool hits; };
+    const Cfg cfgs[] = {{"k=10 + shared (float4 on flash_next)", 10, true, 0, false},
+                        {"k=10 + shared, output misaligned", 10, true, 1, false},
+                        {"k=8 + shared (float4 on q4_lite)", 8, true, 0, false},
+                        {"k=8 + shared, output misaligned", 8, true, 1, false},
+                        {"k=8 hits + shared (float4 on q4_lite)", 8, true, 0, true},
+                        {"k=8 hits without shared", 8, false, 0, true},
+                        {"k=10 without shared", 10, false, 0, false},
+                        {"k=9 + shared", 9, true, 0, false}};
     const int N = 2048;
     for (const Cfg& c : cfgs) {
         int cfg_bad = 0, cases = 0;
@@ -149,7 +155,8 @@ int main(int argc, char**) {
                 // a misaligned output cannot take a multi launch of rows with the 4-float stride contract either way:
                 // the rows are still n*N floats from `out`
             }
-            native_moe_combine_multi(d_p, d_w, c.shared ? d_s : nullptr, out, N, c.k, n, st);
+            if (c.hits) native_moe_combine_multi_hits(d_p, d_w, c.shared ? d_s : nullptr, out, N, c.k, n, st);
+            else native_moe_combine_multi(d_p, d_w, c.shared ? d_s : nullptr, out, N, c.k, n, st);
             check(cudaDeviceSynchronize(), "sync");
             const auto got = down(out, (size_t) n * N);
             std::vector<float> want((size_t) n * N);
@@ -167,7 +174,7 @@ int main(int argc, char**) {
                 ++cfg_bad;
             }
             // the single-token call is the same arithmetic
-            if (n == 1) {
+            if (n == 1 && !c.hits) {
                 check(cudaMemset(d_o, 0, (size_t) N * 4 + 64), "z");
                 native_moe_combine(d_p, d_w, c.shared ? d_s : nullptr, out, N, c.k, st);
                 check(cudaDeviceSynchronize(), "sync");

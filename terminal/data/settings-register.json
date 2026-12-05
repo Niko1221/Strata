@@ -2940,6 +2940,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BATCH_SNAP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 17418,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-05",
+   "status": "default",
+   "owner": "program",
+   "note": "[reviewed] Snap batch slot draft rows to canonical ladder {1,4,8,16,24,32} in wide fused speculative mode to bound graph count; set =0 to disable. [engine/src/program/generate.cpp:17417]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_BATCH_SUFFIX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 17412,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-05",
+   "status": "default",
+   "owner": "program",
+   "note": "[reviewed] Enable per-slot SuffixDrafter in wide DFlash2 batch mode; set =0 to disable. [engine/src/program/generate.cpp:17411]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BATCH_TELEMETRY",
    "backends": [
     "cuda-hip"
@@ -2969,6 +3035,45 @@
    "status": "research",
    "owner": "program",
    "note": "[auto] diagnostic / trace / measurement switch by name or by code, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_BATCH_WIDE_DF2",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 8341,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 17410,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-05",
+   "status": "default",
+   "owner": "program",
+   "note": "[reviewed] Allow >8-row verify windows in DFlash2 batch mode on wide builds; set =0 to cap at 8 rows. [engine/src/program/generate.cpp:17409]",
    "retire_after": "",
    "retired_in": ""
   },
@@ -3242,6 +3347,12 @@
      "line": 649,
      "backend": "sycl",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/native_bf16.cu",
+     "line": 899,
+     "backend": "cuda-hip",
+     "fn": "getenv"
     }
    ],
    "parse": "int",
@@ -3271,6 +3382,39 @@
    "status": "default",
    "owner": "prefill",
    "note": "[reviewed] \"=1 / =0 turns it on / off on any 7.x card\"; on by default for 7.x. [src/prefill/gemm.cu:790]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_BF16_TC_KS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_bf16.cu",
+     "line": 870,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-05",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "[reviewed] Opt-in 4-way K-split BF16 TC GEMM with FP32 atomicAdd for wide router launches (default off for deterministic reduction order). [engine/src/kernels/cuda/native_bf16.cu:933]",
    "retire_after": "",
    "retired_in": ""
   },
@@ -5746,6 +5890,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DENSE_PREFILL_MIN_N",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
+     "line": 2185,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "4096",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-05",
+   "status": "research",
+   "owner": "kernels/cuda",
+   "note": "[reviewed] Minimum output-row threshold for coalesced INT8 TC dense GEMM during prefill. [engine/src/kernels/cuda/dense_i8_tc.cu:2180]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DENSE_SLAB_MIB",
    "backends": [
     "sycl"
@@ -5775,6 +5952,72 @@
    "status": "research",
    "owner": "sycl/core",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DENSE_WIDE_MIN_N",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
+     "line": 2181,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "16384",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-05",
+   "status": "research",
+   "owner": "kernels/cuda",
+   "note": "[reviewed] Minimum output-row threshold for coalesced INT8 TC wide-window dense GEMM. [engine/src/kernels/cuda/dense_i8_tc.cu:2186]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DENSE_WIDE_MIN_T",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
+     "line": 2177,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "12",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-05",
+   "status": "research",
+   "owner": "kernels/cuda",
+   "note": "[reviewed] Minimum token count threshold for coalesced INT8 TC wide-window dense GEMM. [engine/src/kernels/cuda/dense_i8_tc.cu:2174]",
    "retire_after": "",
    "retired_in": ""
   },
@@ -6013,6 +6256,39 @@
    "status": "research",
    "owner": "sycl/kernels",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DF2_ATTN_MODE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/dflash2.cpp",
+     "line": 635,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "default",
+   "owner": "engine/core",
+   "note": "Selects causal or noncausal visibility within the DFlash2 draft block. The q4_lite geometry defaults to causal; other geometries default to noncausal.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -6327,7 +6603,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dflash2.cu",
-     "line": 1908,
+     "line": 1952,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6348,7 +6624,7 @@
    "last_date": "2026-11-17",
    "status": "default",
    "owner": "kernels/cuda",
-   "note": "[auto] tunable with a built-in default 1 (src/kernels/cuda/dflash2.cu:1080)",
+   "note": "DFlash2 Q8 GEMM variant selector: unset/1 = auto table by row count (sm_120 table gated on STRATA_SM120_PERF and not STRATA_DEFAULTS=026), 0 = legacy 8-rows-per-warp gemm8_kernel, 2..26 = force exact variant (engine/src/kernels/cuda/dflash2.cu:1952).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -7337,10 +7613,17 @@
     }
    ],
    "parse": "int",
-   "default_state": null,
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
-   "engine_defaults": [],
+   "engine_defaults": [
+    {
+     "file": "engine/src/core/nv_defaults.cpp",
+     "line": 166,
+     "value": "1",
+     "arch": "sm_120 (CUDA 13.0+)"
+    }
+   ],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
@@ -7350,9 +7633,9 @@
    "since": "v0.2.16",
    "last_commit": "4058aa782b",
    "last_date": "2026-11-17",
-   "status": "research",
+   "status": "default",
    "owner": "core",
-   "note": "[auto] not documented for users; code default not readable from the call",
+   "note": "[reviewed] On by default on sm_120 with CUDA 13.0+ (bit-exact windowed PLE post-ops + history snapshot); set =0 to roll back. [engine/src/core/nv_defaults.cpp:166]",
    "retire_after": "",
    "retired_in": ""
   },
@@ -11261,6 +11544,12 @@
      "line": 163,
      "value": "1",
      "arch": "gfx12"
+    },
+    {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 1390,
+     "value": "16",
+     "arch": "sm_120 (wide)"
     }
    ],
    "launch_files": [
@@ -11288,7 +11577,7 @@
    "last_date": "2026-12-04",
    "status": "default",
    "owner": "kernels/cuda",
-   "note": "[auto] on by default for some GPU architectures only (gfx1151 src/core/arch_defaults.cpp:85=1); opt-in elsewhere; the variable overrides it",
+   "note": "[reviewed] On by default for gfx1151, gfx12 (=1), and sm_120 wide builds (kVerifyMaxT >= 16, split_min_t = 16 in verify_kernels.cu); opt-in elsewhere; env var overrides.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -12342,7 +12631,14 @@
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
-   "engine_defaults": [],
+   "engine_defaults": [
+    {
+     "file": "engine/src/core/nv_defaults.cpp",
+     "line": 160,
+     "value": "1",
+     "arch": "sm_120 (q4_lite)"
+    }
+   ],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
@@ -12354,7 +12650,7 @@
    "since": "v0.2.16",
    "last_commit": "4058aa782b",
    "last_date": "2026-11-17",
-   "status": "opt-in",
+   "status": "default",
    "owner": "core",
    "note": "[reviewed] Documented in the DETAILS settings table as =1 graph node priority. [docs/DETAILS.md:1622]",
    "retire_after": "",
@@ -14287,6 +14583,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HC_Q8_Q4",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 3912,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "-1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d52f0abc9c",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "d52f0abc9c",
+   "last_date": "2026-12-04",
+   "status": "default",
+   "owner": "engine",
+   "note": "on by default on sm_120 CUDA q4_lite (N=2048, HC=4, LR=256) under STRATA_Q4_OPT=1 when STRATA_HC_Q8_TC=1; =0 (or STRATA_Q4_OPT=0) falls back to gr_down_q8_fast_kernel + gr_up_q8_tc_kernel",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HC_Q8_TC",
    "backends": [
     "cuda-hip"
@@ -14571,6 +14900,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HC_WIDE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 4868,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "on",
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-05",
+   "status": "default",
+   "owner": "kernels/cuda",
+   "note": "[reviewed] Single-pass wide Q8 hyper-connection path for T=9..64 verify windows; set =0 to fall back to 8-row slices. [engine/src/kernels/cuda/fused_gr.cu:5285]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HC_WIDE_DOWN_KS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 4907,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "on",
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-05",
+   "status": "default",
+   "owner": "kernels/cuda",
+   "note": "[reviewed] K-split Q8 down projection inside wide hyper-connection path on sm_80+; set =0 to use dense_i8_tc_mmvq. [engine/src/kernels/cuda/fused_gr.cu:5324]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HEAD_ALIAS_TEST_MOVE",
    "backends": [
     "cuda-hip"
@@ -14779,6 +15174,39 @@
    "status": "research",
    "owner": "core",
    "note": "[reviewed] Part of PR off-switch set measured on AMD; no explicit verdict for this switch. [phaseA-tests/pr-priorities/RESULTS-AMD.md:57]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HEAD_WIDE2",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
+     "line": 2191,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-05",
+   "status": "default",
+   "owner": "kernels/cuda",
+   "note": "[reviewed] Wide-window LM head GEMM dispatch path on sm_80+; set =0 to disable. [engine/src/kernels/cuda/dense_i8_tc.cu:2240]",
    "retire_after": "",
    "retired_in": ""
   },
@@ -37819,7 +38247,14 @@
    "default_state": "on",
    "code_default": null,
    "engine_sets": [],
-   "engine_defaults": [],
+   "engine_defaults": [
+    {
+     "file": "engine/src/core/nv_defaults.cpp",
+     "line": 161,
+     "value": "0",
+     "arch": "sm_120 (q4_lite)"
+    }
+   ],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
@@ -43138,6 +43573,72 @@
    "status": "research",
    "owner": "core",
    "note": "[auto] off unless set, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MTP_FUSE_HEAD_GR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 1177,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "5e1abe4e29",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "5e1abe4e29",
+   "last_date": "2026-12-04",
+   "status": "default",
+   "owner": "engine",
+   "note": "MTP-only override for STRATA_FUSE_HEAD_GR; on by default under STRATA_Q4_OPT (0 disables without touching main Verifier)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MTP_FUSE_PICK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 1570,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "5e1abe4e29",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "5e1abe4e29",
+   "last_date": "2026-12-04",
+   "status": "default",
+   "owner": "engine",
+   "note": "on by default under STRATA_Q4_OPT on CUDA: fuses MTP argmax, top-1 prob, optional dvocab mapping, and R row select; =0 falls back to separate kernels",
    "retire_after": "",
    "retired_in": ""
   },
@@ -59264,6 +59765,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q8_SMEM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
+     "line": 2162,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-05",
+   "status": "default",
+   "owner": "kernels/cuda",
+   "note": "[reviewed] Coalesced SMEM-staged Q8_0 INT8 Tensor Core GEMM on sm_80+; set =0 to disable. [engine/src/kernels/cuda/dense_i8_tc.cu:2162]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q8_V70",
    "backends": [
     "cuda-hip"
@@ -64171,6 +64705,39 @@
    "status": "research",
    "owner": "program",
    "note": "[auto] off unless set, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SOLO_DF2_DEFER",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 23489,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-05",
+   "status": "default",
+   "owner": "program",
+   "note": "[reviewed] Defer DFlash2 context updates across consecutive solo suffix-draft rounds up to 2000 rows; set =0 to flush every round. [engine/src/program/generate.cpp:23482]",
    "retire_after": "",
    "retired_in": ""
   },
