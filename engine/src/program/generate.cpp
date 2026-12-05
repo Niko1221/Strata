@@ -23028,6 +23028,9 @@ int main(int argc, char** argv) {
             strata::spec::PromptLookupSource lookup_src(sfx);
             static const bool chain_fixed = std::getenv("STRATA_LOOKUP_CHAIN_FIXED") != nullptr;   // no policy gate
             int64_t draft_offered = 0, draft_accepted = 0;
+            // the same drafts by the window's source, for the DONE line's drafts_<kind>=<offered>:<accepted> (numbers only): 0 the MTP's,
+            // 1 a lookup's (the suffix drafter's, a learning stretch's filler rows included as in the totals), 2 DFlash2's
+            int64_t kind_offered[3] = {0, 0, 0}, kind_accepted[3] = {0, 0, 0};
             // what the session holds once this request is done: the prompt read so far, then every committed token
             std::vector<int32_t> consumed;
             consumed.reserve((size_t) (n + max_new + S));
@@ -23684,6 +23687,11 @@ int main(int argc, char** argv) {
                     for (int i = 0; i <= a; ++i) consumed.push_back(A.tok[i]);
                     draft_offered += A.T - 1;
                     draft_accepted += a;
+                    {
+                        const int kd = (A.sfx || A.lk) ? 1 : req_df2 ? 2 : 0;
+                        kind_offered[kd] += A.T - 1;
+                        kind_accepted[kd] += a;
+                    }
                     ++rounds;
                     if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                     ++dec_windows;
@@ -24390,6 +24398,9 @@ int main(int argc, char** argv) {
                 if (!merged) {   // (a merged window's rows are prompt tokens, not drafts)
                     draft_offered += T - 1;
                     draft_accepted += a;
+                    const int kd = from_sfx ? 1 : req_df2 ? 2 : 0;
+                    kind_offered[kd] += T - 1;
+                    kind_accepted[kd] += a;
                 }
                 const bool initial_round = first_window;   // a single-row window: no proposal to learn from
                 first_window = false;
@@ -24843,6 +24854,8 @@ int main(int argc, char** argv) {
             //      chunk=<tokens> experts_streamed=<blobs>   (key=value, last: the first chunk of the request's longest
             //      batched segment, 0 when it read none; the expert blobs its prompt read copied host -> device on
             //      every stage - not the CPU share's, the stage helper's or a --peer-device peer's)
+            //      drafts_mtp=<offered>:<accepted> drafts_lookup=... drafts_dflash2=...   (key=value: [drafts offered] /
+            //      [drafts accepted] by the window's source; the three sum to them)
             char chain_txt[128] = "";
             if (o.lookup_chain > 0)
                 std::snprintf(chain_txt, sizeof(chain_txt), " %lld %lld %lld %lld %lld", (long long) chain_ok,
@@ -24859,14 +24872,16 @@ int main(int argc, char** argv) {
                              (long long) fol_rows, (long long) fol_same, 100.0 * (double) fol_same / (double) fol_rows);
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
             std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
-                        "experts_streamed=%lld\n",
+                        "experts_streamed=%lld drafts_mtp=%lld:%lld drafts_lookup=%lld:%lld drafts_dflash2=%lld:%lld\n",
                         (long long) produced_n,
                         (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
                         (long long) resume, (long long) req_hits, (long long) req_look,
                         (long long) (src.ram_reads() - ram0), (long long) (src.file_reads() - files0),
                         (double) (src.file_read_bytes() - file_bytes0) / 1e6, (long long) read_n,
                         (long long) req_offload, chain_txt, (long long) req_chunk,
-                        (long long) (sp.chain_experts_streamed() - streamed0));
+                        (long long) (sp.chain_experts_streamed() - streamed0),
+                        (long long) kind_offered[0], (long long) kind_accepted[0], (long long) kind_offered[1], (long long) kind_accepted[1],
+                        (long long) kind_offered[2], (long long) kind_accepted[2]);
             std::fflush(stdout);
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&

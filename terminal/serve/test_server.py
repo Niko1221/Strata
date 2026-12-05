@@ -2589,7 +2589,8 @@ class DraftCounts(unittest.TestCase):
         engine = DoneLineEngine(tok, "</think>\n\nok", max_context=CTX, done_lines=[
             "DONE 4 20 40.0 30.0 stop 7 12 0",                  # 7 of 12 drafts accepted
             "DONE 4 20 40.0 30.0 stop",                          # an engine that reports no drafts
-            "DONE 4 20 40.0 30.0 stop 3 5 0 9 10"])
+            "DONE 4 20 40.0 30.0 stop 3 5 0 9 10 0 0 0.0 20 0 chunk=0 experts_streamed=0 "
+            "drafts_mtp=1:0 drafts_lookup=4:3 drafts_dflash2=0:0"])
         svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         self.assertEqual((svc.totals["drafts_offered"], svc.totals["drafts_accepted"]), (0, 0))
         httpd = serve(svc, port=0)
@@ -2609,6 +2610,14 @@ class DraftCounts(unittest.TestCase):
         rows = m["requests"]                                      # newest first
         self.assertEqual([(r["drafts_offered"], r["drafts_accepted"]) for r in rows], [(5, 3), (None, None), (12, 7)])
         self.assertEqual((m["totals"]["drafts_offered"], m["totals"]["drafts_accepted"]), (17, 10))
+        self.assertEqual([r["drafts_by_kind"] for r in rows], [{"mtp": {"offered": 1, "accepted": 0}, "lookup": {"offered": 4, "accepted": 3},
+                                                                "dflash2": {"offered": 0, "accepted": 0}}, None, None])
+        self.assertEqual(m["totals"]["drafts_by_kind"], {"mtp": {"offered": 1, "accepted": 0}, "lookup": {"offered": 4, "accepted": 3},
+                                                         "dflash2": {"offered": 0, "accepted": 0}})
+        prom = svc.prometheus()
+        self.assertIn('strata:drafts_offered_by_kind_total{kind="lookup"} 4', prom)
+        self.assertIn('strata:drafts_accepted_by_kind_total{kind="lookup"} 3', prom)
+        self.assertIn('strata:drafts_offered_by_kind_total{kind="mtp"} 1', prom)
 
 
 class ControlLineReading(unittest.TestCase):
@@ -3358,6 +3367,20 @@ class CancelledRead(unittest.TestCase):
         StrataEngine._parse_done(e, "DONE 5 12000 900.0 80.0 stop 3 4 0 7 9 0 0 0.0 12000 2 chunk=x other=1")
         self.assertNotIn("chunk", e.last)
         self.assertNotIn("other", e.last)
+
+    def test_parse_done_drafts_by_kind(self):
+        """drafts_<kind>=<offered>:<accepted> after the positional fields: the drafts by their source; a malformed or
+        unknown one is skipped, an older line has none."""
+        e = SimpleNamespace()
+        StrataEngine._parse_done(e, "DONE 5 12000 900.0 80.0 stop 9 14 0 7 9 0 0 0.0 12000 2 chunk=0 experts_streamed=0 "
+                                    "drafts_mtp=6:3 drafts_lookup=8:6 drafts_dflash2=0:0")
+        self.assertEqual(e.last["drafts_by_kind"], {"mtp": {"offered": 6, "accepted": 3}, "lookup": {"offered": 8, "accepted": 6},
+                                                    "dflash2": {"offered": 0, "accepted": 0}})
+        StrataEngine._parse_done(e, "DONE 5 12000 900.0 80.0 stop 3 4 0 7 9 0 0 0.0 12000 2 drafts_mtp=4 drafts_x=1:1 "
+                                    "drafts_lookup=a:1")
+        self.assertNotIn("drafts_by_kind", e.last)
+        StrataEngine._parse_done(e, "DONE 5 12000 900.0 80.0 stop 3 4 0 7 9 0 0 0.0 12000 2 chunk=0 experts_streamed=0")
+        self.assertNotIn("drafts_by_kind", e.last)
 
     def test_request_stats_chunk_fields(self):
         """Across a request's continuations the streamed blobs add up; the chunk is the request's own read's."""

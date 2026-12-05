@@ -370,6 +370,12 @@ from serve.responses import ResponsesError, error_body as responses_error_body  
 from serve import images as images_api  # noqa: E402
 
 
+
+# the DONE line's drafts_<kind>=<offered>:<accepted> fields: the speculative drafts by their source (numbers only; /metrics)
+DRAFT_KINDS = ("mtp", "lookup", "dflash2")
+DRAFT_KIND_KEYS = {"drafts_" + k: k for k in DRAFT_KINDS}
+
+
 def popen(what: str, args: list, role: str = "engine", **kw):
     """#735: subprocess.Popen, but Windows' refusal to start a program (WinError 4551, or 1260 when a policy blocks it:
     Smart App Control on a clean Windows 11 blocks an exe that is not signed) is said in words instead of a bare
@@ -1432,6 +1438,11 @@ class StrataEngine:
                     self.last[key] = int(value)
                 except ValueError:
                     pass
+            elif eq and key in DRAFT_KIND_KEYS:              # drafts_<kind>=<offered>:<accepted>: the drafts by their source
+                offered, colon, accepted = value.partition(":")
+                if colon and offered.isdigit() and accepted.isdigit():
+                    self.last.setdefault("drafts_by_kind", {})[DRAFT_KIND_KEYS[key]] = {"offered": int(offered),
+                                                                                         "accepted": int(accepted)}
 
     @contextlib.contextmanager
     def _exclusive_control(self):
@@ -4656,7 +4667,8 @@ class Service:
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "decode_ms": 0.0,
-                       "drafts_offered": 0, "drafts_accepted": 0}   # #457: the MTP drafts, summed where reported
+                       "drafts_offered": 0, "drafts_accepted": 0,   # #457: the MTP drafts, summed where reported
+                       "drafts_by_kind": {k: {"offered": 0, "accepted": 0} for k in DRAFT_KINDS}}   # the same by source, where the engine says
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
         # /metrics/prometheus' two throughput gauges need the totals as they stood at the last scrape, because
         # llama.cpp averages them over the window between two scrapes (#2341).
@@ -5867,9 +5879,14 @@ class Service:
             ("strata:conversation_cache_evictions_total", "counter", "Parked conversations evicted", cc["evictions"]),
         ]
         refused = "strata:conversation_cache_refused_total"
+        by_kind = t.get("drafts_by_kind") or {}
+        kinds = "".join(f"# HELP strata:drafts_{w}_by_kind_total Speculative draft tokens {w}, by their source\n"
+                        f"# TYPE strata:drafts_{w}_by_kind_total counter\n" +
+                        "".join(f'strata:drafts_{w}_by_kind_total{{kind="{k}"}} {by_kind[k][w]}\n' for k in sorted(by_kind))
+                        for w in ("offered", "accepted"))
         return ("".join(f"# HELP {name} {help_}\n# TYPE {name} {kind}\n{name} {value}\n" for name, kind, help_, value in rows) +
                 f"# HELP {refused} Conversations the cache did not park, by reason\n# TYPE {refused} counter\n" +
-                "".join(f'{refused}{{reason="{r}"}} {n}\n' for r, n in sorted(cc["refused"].items())))
+                "".join(f'{refused}{{reason="{r}"}} {n}\n' for r, n in sorted(cc["refused"].items())) + kinds)
 
     def v1_status(self) -> dict:
         """GET /v1/status: what this server is and does, for a client that would rather ask than guess (a front-end
@@ -7071,7 +7088,9 @@ class Service:
                                 "file_blobs": last.get("file_blobs"), "file_mb": last.get("file_mb"),
                                 # #457: the speculative drafts from the DONE line (None: the engine did not say)
                                 "drafts_offered": last.get("drafts_offered"),
-                                "drafts_accepted": last.get("drafts_accepted")})
+                                "drafts_accepted": last.get("drafts_accepted"),
+                                # the same by the drafts' source (mtp / lookup / dflash2; None: the engine did not say)
+                                "drafts_by_kind": last.get("drafts_by_kind")})
                             if getattr(self.engine, "ling32_engine", False) is True:       # Ling-3.2-Air: the memory tier's numbers of this request (serve/ling32_kind.py stats_view)
                                 record["ling32"] = ling32_kind.stats_view(getattr(self.engine, "info", None), last, getattr(self.engine, "stat", None))["last_request"]
                             self.history.append(record)
@@ -7085,6 +7104,10 @@ class Service:
                                 t["decode_ms"] += last.get("decode_ms") or 0.0
                                 t["drafts_offered"] += last.get("drafts_offered") or 0
                                 t["drafts_accepted"] += last.get("drafts_accepted") or 0
+                                for k, v in (last.get("drafts_by_kind") or {}).items():
+                                    tk = t["drafts_by_kind"].setdefault(k, {"offered": 0, "accepted": 0})
+                                    tk["offered"] += v["offered"]
+                                    tk["accepted"] += v["accepted"]
                                 ft0 = st.get("first_token")             # this request's own (#465: one per request)
                                 self.latencies.observe(ft0 - started if ft0 else None, n,
                                                        (last.get("decode_ms") or 0.0) / 1000, time.time() - started)
