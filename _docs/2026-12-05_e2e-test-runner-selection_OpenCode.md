@@ -41,6 +41,29 @@ test and obtain a real bounded E2E summary.
   (`bad-host-header`, `basinkv`, `blocked-folders`, `board`, `bootstrap-hang-0213`) is running under
   a 180-second bound to locate the stall; result to be added when it returns.
 
+## The hanging test, isolated
+
+Per-file runs with a 60-second bound: `bad-host-header` **TIMEOUT**; `basinkv` 2.9 s,
+`blocked-folders` 1.5 s, `board` 1.8 s, `bootstrap-hang-0213` 8.2 s — all four exit 0. The
+stalled full run's last failing test was `malformed JSON on inference routes returns 400…`
+(`tests/bad-host-header.test.mjs:117`).
+
+Root cause: the fork's `startHost(t)` helper called `t.after(done)` unconditionally
+(`bad-host-header.test.mjs:35`), but the malformed-JSON test calls `startHost()` with no `t`
+(`:118`) and registers `t.after(h.done)` itself (`:119`). The resulting `TypeError` happened after
+the host process was spawned, leaving it alive with piped stdio, so Node never exited. Upstream's
+`startHost()` has no `t` parameter and returns `done` in the result object; every call site
+registers cleanup. The fork's diagnostics and extra environment isolations are kept; the helper now
+registers cleanup only when a `t` is supplied and always returns `done`. Four orphan test hosts from
+the killed runs were removed before retesting.
+
+### Result after the fix
+
+`npm test -- tests/bad-host-header.test.mjs` with `STRATA_TEST_CONCURRENCY=2`: **EXIT=0 in 24.7 s**,
+`# tests 4 / # pass 4 / # fail 0` (`H:\Strata\builds\e2e-bad-host-fixed.log`). The malformed-JSON
+test now takes 7.7 s instead of failing in 15 ms. The full bounded suite and py-tests shard 1/2
+are running with the fix in place.
+
 ## Residual risks
 
 - The full suite has not passed. Identifying one hanging file does not prove the other 537 are
