@@ -249,6 +249,7 @@ MtpDrafter::~MtpDrafter() {
     }
     if (owns_weights_ && experts_) cudaFree(experts_);
     if (experts_host_) cudaFreeHost(experts_host_);   // the prompt room's host snapshot (the device copy never left)
+    if (xfer_pinned_) cudaFreeHost(xfer_pinned_);
     if (state_arena_) cudaFree(state_arena_);
     if (arena_) cudaFree(arena_);
     if (head_logits_) cudaFree(head_logits_);
@@ -956,14 +957,16 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             std::memcpy(dvocab_host_.data(), raw.data(), raw.size());
             const int head_dev = head->device();
             if (head_dev >= 0 && head_dev != device_) {
-                // the main head is on another card (the drafter on the first stage of a layer split, 0.1.44): the rows are
-                // gathered where the head is and the subset copied over once
+                // the main head is on another card (the drafter on the first stage of a layer split): gather the subset
+                // on the head's card and bounce through host memory so non-P2P topologies work too
+                const size_t nbytes = (size_t) n_dvocab_ * (size_t) row_bytes;
                 void* tmp = nullptr;
                 int32_t* dv = nullptr;
+                std::vector<uint8_t> host_buf;
                 bool ok_x = true;
                 {
                     const OnDevice on_head(head_dev);
-                    ok_x = cudaMalloc((void**) &tmp, (size_t) (n_dvocab_ * row_bytes)) == cudaSuccess &&
+                    ok_x = cudaMalloc((void**) &tmp, nbytes) == cudaSuccess &&
                            cudaMalloc((void**) &dv, raw.size()) == cudaSuccess &&
                            cudaMemcpy(dv, raw.data(), raw.size(), cudaMemcpyHostToDevice) == cudaSuccess;
                     if (ok_x) {
@@ -971,13 +974,14 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                                                      (uint8_t*) tmp, nullptr);
                         ok_x = cudaDeviceSynchronize() == cudaSuccess;
                     }
-                }
-                ok_x = ok_x && cudaMemcpy(dhead_, tmp, (size_t) (n_dvocab_ * row_bytes), cudaMemcpyDeviceToDevice) == cudaSuccess;
-                {
-                    const OnDevice on_head(head_dev);
+                    if (ok_x) {
+                        host_buf.resize(nbytes);
+                        ok_x = cudaMemcpy(host_buf.data(), tmp, nbytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+                    }
                     if (tmp) cudaFree(tmp);
                     if (dv) cudaFree(dv);
                 }
+                ok_x = ok_x && cudaMemcpy(dhead_, host_buf.data(), nbytes, cudaMemcpyHostToDevice) == cudaSuccess;
                 if (!ok_x) { err = "mtp: the draft head's rows could not be copied from the head's card"; return false; }
             } else {
                 strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dvocab_, n_dvocab_, dhead_, nullptr);
@@ -1793,8 +1797,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             if (cudaMemcpyAsync(tok_, d_tk + c, (size_t) T * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
                 cudaMemcpyAsync(step_, d_stp + c * 4, (size_t) T * 16, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
                 cudaMemcpyAsync(pos_, d_ps + c * NHp, (size_t) (T * NHp) * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-                cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cudaMemcpyDeviceToDevice,
-                                cs_) != cudaSuccess ||
+                !copy_from_src_R(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cs_, true) ||
                 cudaGraphLaunch(prefill_dev_exec_[T], cs_) != cudaSuccess) {
                 err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
@@ -1825,8 +1828,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             h_step_[t * 4 + 3] = (int32_t) (cell + 1);
             for (int64_t h = 0; h < g_->n_head; ++h) h_pos_[t * g_->n_head + h] = (int32_t) cell;
         }
-        if (cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cudaMemcpyDeviceToDevice,
-                            cs_) != cudaSuccess ||
+        if (!copy_from_src_R(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cs_, false) ||
             cudaGraphLaunch(prefill_exec_[T], cs_) != cudaSuccess ||
             cudaStreamSynchronize(cs_) != cudaSuccess) {
             err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
@@ -2084,12 +2086,67 @@ bool MtpDrafter::draft_long(int T, const int32_t* tokens, int64_t p, int a, int3
     return ok;
 }
 
+bool MtpDrafter::copy_from_src_R(void* dst, const void* src, size_t bytes, cudaStream_t cs, bool sync_after) {
+    if (bytes == 0 || dst == src) return true;
+    const bool src_is_window = window_R_ != nullptr &&
+                               (const float*) src >= window_R_ &&
+                               (const float*) src < window_R_ + (size_t) max_t_ * (size_t) (g_->hc * g_->n_embd);
+    if (src_R_dev_ < 0 || src_R_dev_ == device_ || src_is_window) {
+        return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, cs) == cudaSuccess;
+    }
+    const OnDevice on_dst(device_);
+    void* bounce = nullptr;
+    std::vector<uint8_t> fallback;
+    bool using_pinned = false;
+    if (xfer_pinned_ == nullptr || bytes > xfer_pinned_bytes_) {
+        if (xfer_pinned_ != nullptr) {
+            (void) cudaStreamSynchronize(cs);
+            (void) cudaFreeHost(xfer_pinned_);
+            xfer_pinned_ = nullptr;
+            xfer_pinned_bytes_ = 0;
+        }
+        if (cudaMallocHost(&xfer_pinned_, bytes) == cudaSuccess) {
+            xfer_pinned_bytes_ = bytes;
+        } else {
+            (void) cudaGetLastError();
+            xfer_pinned_ = nullptr;
+            xfer_pinned_bytes_ = 0;
+        }
+    }
+    if (xfer_pinned_ != nullptr) {
+        bounce = xfer_pinned_;
+        using_pinned = true;
+    } else {
+        fallback.resize(bytes);
+        bounce = fallback.data();
+    }
+    {
+        const OnDevice on_src(src_R_dev_);
+        if (cudaMemcpy(bounce, src, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    }
+    if (cudaMemcpyAsync(dst, bounce, bytes, cudaMemcpyHostToDevice, cs) != cudaSuccess) return false;
+    if (sync_after || !using_pinned) {
+        if (cudaStreamSynchronize(cs) != cudaSuccess) return false;
+    }
+    return true;
+}
+
 bool MtpDrafter::stage_source_R(int T, std::string& err) {
+    const size_t bytes = (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float);
+    if (src_R_host_ != nullptr) {
+        const Clock::time_point t_src = Clock::now();
+        struct SrcTime { MtpDrafter& d; Clock::time_point t; ~SrcTime() { d.ms_src += ms_since(t); ++d.n_src; } } src_time{*this, t_src};
+        const OnDevice on_dst(device_);
+        if (cudaMemcpyAsync((void*) window_R_, src_R_host_, bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+            err = "mtp: staging the window's residual rows failed";
+            return false;
+        }
+        return true;
+    }
     if (src_R_ == nullptr || src_R_ == window_R_) return true;
     const Clock::time_point t_src = Clock::now();
     struct SrcTime { MtpDrafter& d; Clock::time_point t; ~SrcTime() { d.ms_src += ms_since(t); ++d.n_src; } } src_time{*this, t_src};
-    if (cudaMemcpyAsync((void*) window_R_, src_R_, (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
-                        cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+    if (!copy_from_src_R((void*) window_R_, src_R_, bytes, cs_, false)) {
         err = "mtp: staging the window's residual rows failed";
         return false;
     }
@@ -2238,8 +2295,7 @@ bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t c
     // row 0 is the real pair; rows 1.. repeat it and only write cells the next round overwrites
     const int64_t HCN = g_->hc * g_->n_embd;
     for (int t = 0; t < T; ++t)
-        if (cudaMemcpy((void*) (window_R_ + (size_t) t * HCN), R_row, (size_t) HCN * sizeof(float),
-                       cudaMemcpyDeviceToDevice) != cudaSuccess) {
+        if (!copy_from_src_R((void*) (window_R_ + (size_t) t * HCN), R_row, (size_t) HCN * sizeof(float), cs_, true)) {
             err = "mtp: staging the first residual failed";
             return false;
         }
