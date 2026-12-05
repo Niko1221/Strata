@@ -64,6 +64,19 @@ the killed runs were removed before retesting.
 test now takes 7.7 s instead of failing in 15 ms. The full bounded suite and py-tests shard 1/2
 are running with the fix in place.
 
+## Full E2E result after the fix
+
+`npm test` with `STRATA_TEST_CONCURRENCY=2`, 1,200-second bound: **EXIT=1 in 1,090.4 s** — the suite
+no longer hangs. `H:\Strata\builds\host-tests-full-fixed.log` (10,761 lines) reports
+`# tests 3300 / # pass 2928 / # fail 171 / # cancelled 1 / # skipped 200 / # todo 0 /
+# duration_ms 1088977`. Representative failures: 25 `ENOENT … data\experimental-speed-projection`
+(the directory is not tracked anywhere in this repo), 6 `Refusing recursive test cleanup outside
+scratch`, 6 `composer(...).props.setDraft is not a function`, and stale esbuild stubs
+(`No matching export in "stub:store" for import "archivedChatRetentionEnabled"`). These track the
+fork's retained app-host test fixtures, not the runner change. Two tracked non-ASCII `_docs` paths
+were again absent from the fresh worktree and were restored from HEAD (`git checkout --`, re-audit
+0 missing).
+
 ## Residual risks
 
 - The full suite has not passed. Identifying one hanging file does not prove the other 537 are
