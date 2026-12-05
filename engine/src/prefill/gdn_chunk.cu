@@ -297,6 +297,7 @@ __global__ void __launch_bounds__(128) gdn_chunk_fwd_kernel(float* __restrict__ 
     for (int r = 0; r < NS; ++r) state[((size_t) (w * NS + r) * HV + hh) * S + col] = W[r];
 }
 
+#if defined(__HIPCC__)   // 57 KiB of static shared memory: over CUDA's 48 KiB static limit (HIP: 64 KiB); on CUDA STRATA_GDN_FWD2=1 runs the default scan
 // STRATA_GDN_FWD2=1: the same FP32 scan with the token loop split in phases.  u_t = k_t . W_in and qW_t = q_t . W_in depend only on the chunk's input state, so they are
 // formed for all 64 tokens first (8 tokens per barrier instead of one), the triangular solve (warp 0, serial over t) reads only shared memory (v and beta staged), and the
 // output sums run on all four warps.  Every sum keeps the order of gdn_chunk_fwd_kernel.
@@ -404,6 +405,8 @@ __global__ void __launch_bounds__(128) gdn_chunk_fwd2_kernel(float* __restrict__
 #pragma unroll
     for (int r = 0; r < NS; ++r) state[((size_t) (w * NS + r) * HV + hh) * S + col] = W[r];
 }
+
+#endif  // __HIPCC__ (fwd2)
 
 // STRATA_GDN_FWD2=2: fwd2 with A, P and v read from global memory (L2) instead of staged, 4 tokens per reduction barrier: 20.75 KiB of shared memory, so three blocks fit a compute unit.
 __global__ void __launch_bounds__(128) gdn_chunk_fwd3_kernel(float* __restrict__ state, float* __restrict__ oc,
@@ -921,9 +924,11 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
             if (fwd2 == 2)
                 gdn_chunk_fwd3_kernel<<<dim3(NSE, HV), 128, 0, cs>>>(state, oc + t0 * HV * S, h + t0 * C, beta + t0 * HV,
                                                                      w.gcum, w.A, w.P, nch);
+#if defined(__HIPCC__)
             else if (fwd2 == 1)
                 gdn_chunk_fwd2_kernel<<<dim3(NSE, HV), 128, 0, cs>>>(state, oc + t0 * HV * S, h + t0 * C, beta + t0 * HV,
                                                                      w.gcum, w.A, w.P, nch);
+#endif
             else
             gdn_chunk_fwd_kernel<<<dim3(NSE, HV), 128, 0, cs>>>(state, oc + t0 * HV * S, h + t0 * C, beta + t0 * HV,
                                                                 w.gcum, w.A, w.P, nch);

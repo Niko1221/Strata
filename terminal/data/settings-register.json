@@ -10822,7 +10822,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "prefill",
-   "note": "The FP32 GDN chunk scan (gdn_chunk_fwd_kernel: HIP and CUDA below sm_70) in phases: 1 = u_t and q_t.W for all 64 tokens first (8 tokens per barrier), solve on staged operands, outputs on all warps; 2 = the same with A / P read from L2 (24.5 KiB shared memory). Same sums in the same order. Radeon 780M: 29 -> 16 ms per layer and 1024 tokens.",
+   "note": "The FP32 GDN chunk scan (gdn_chunk_fwd_kernel: HIP and CUDA below sm_70) in phases: 1 = u_t and q_t.W for all 64 tokens first (8 tokens per barrier), solve on staged operands, outputs on all warps (HIP only: 57 KiB of shared memory; CUDA runs the default scan); 2 = the same with A / P read from L2 (24.5 KiB shared memory). Same sums in the same order. Radeon 780M: 29 -> 16 ms per layer and 1024 tokens.",
    "retire_after": "",
    "retired_in": ""
   },
