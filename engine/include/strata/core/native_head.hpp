@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -98,8 +99,11 @@ public:
     bool in_vram() const { return dev_ != nullptr && host_ == nullptr; }
 
 private:
+    const void* dev_for_current_device() const;
     void* host_ = nullptr;
     const void* dev_ = nullptr;
+    int load_dev_ = -1;
+    mutable std::atomic<const void*> dev_by_id_[64]{};
     uint64_t bytes_ = 0;
     size_t row_ = 0;
     int64_t n_embd_ = 0, n_vocab_ = 0;

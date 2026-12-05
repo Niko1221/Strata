@@ -859,6 +859,7 @@ Verifier::~Verifier() {
     if (ev_done_) cudaEventDestroy(ev_done_);
     if (ev_commit_) cudaEventDestroy(ev_commit_);
     if (prof_pin_) cudaFreeHost(prof_pin_);
+    if (pl_R_pin_) cudaFreeHost(pl_R_pin_);
     if (ev_fork_) cudaEventDestroy(ev_fork_);
     if (ev_join_) cudaEventDestroy(ev_join_);
     for (cudaStream_t s : df_side_)
@@ -6685,6 +6686,12 @@ bool Verifier::capture_all(std::string& err) {
         prof_pin_ = nullptr;   // the pipelined windows go unprofiled
         cudaGetLastError();
     }
+    if (pl_R_copy_ && le_ == g_->n_layers && pl_R_pin_ == nullptr &&
+        cudaHostAlloc((void**) &pl_R_pin_, (size_t) max_t_ * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
+                      cudaHostAllocDefault) != cudaSuccess) {
+        pl_R_pin_ = nullptr;
+        cudaGetLastError();
+    }
     pl_ple_rows_.assign((size_t) strata::kernels::kVerifyMaxT * strata::kernels::PLE_N_HEADS, 0u);
     return true;
 }
@@ -6753,6 +6760,28 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     trace_ev("WINDOW (pipelined)", -1, -1, pos0 * 16 + T);
     ms_host += ms_since(t0);
     strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
+    bool ar_flag_raised = false;
+    bool& pl_graph_launched = ar_off_ ? launched_nr_[sl][T] : launched_[sl][T];
+    auto raise_ar_ple = [&]() -> bool {
+        if (fl_ple_) {
+            const Clock::time_point tp = Clock::now();
+            if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) return false;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            strata_store_fence();
+            ms_host += ms_since(tp);
+            fl_ple_ = false;
+        }
+        *(volatile uint32_t*) h_flag_ = 1;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        strata_store_fence();
+        fl_k_ = fl_total_;
+        progress_tick();
+        return true;
+    };
+    if (ar_on() && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !pl_graph_launched))) {
+        if (!raise_ar_ple()) return false;
+        ar_flag_raised = true;
+    }
     if (peer_autonomous_ && fl_ple_) {
         if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) return false;
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -6765,12 +6794,29 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
             return false;
         }
     }
+    if (hflag_out_h_ != nullptr || herr_h_ != nullptr || hdrop_h_ != nullptr) {
+        if (hflag_out_h_ != nullptr) *(volatile uint32_t*) hflag_out_h_ = 0u;
+        if (herr_h_ != nullptr) *(volatile uint32_t*) herr_h_ = 0u;
+        if (hdrop_h_ != nullptr) *(volatile uint32_t*) hdrop_h_ = (g_test_drop > 0 && windows + 1 == g_test_drop) ? 1u : 0u;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        strata_store_fence();
+    }
     const cudaError_t le = cudaGraphLaunch(exec_[sl][T], cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
     if (fl_prof_) cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
+    if (pl_R_copy_ && pl_R_pin_ != nullptr && le_ == g_->n_layers)
+        cudaMemcpyAsync(pl_R_pin_, final_R_all(), (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
+                        cudaMemcpyDeviceToHost, cs_);
     if (cudaEventRecord(ev_done_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
     (void) cudaStreamQuery(cs_);   // WDDM: submit now
+    pl_graph_launched = true;
+    if (ar_on() && !ar_flag_raised) {
+        if (!raise_ar_ple()) {
+            (void) release_gpu_waits(1000);
+            return false;
+        }
+    }
     fl_active_ = true;
     fl_since_ms_ = fl_flush_ms_ = fl_launch_ms_ = now_ms();
     return true;
@@ -6896,6 +6942,16 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
 
 bool Verifier::done(std::string& err) {
     if (!fl_active_ || fl_k_ < fl_total_) return false;
+    const bool wait_flag_out = hflag_out_h_ != nullptr && *(volatile uint32_t*) hflag_out_h_ == 0u;
+    const bool wait_flag_in = hflag_in_h_ != nullptr && *(volatile uint32_t*) hflag_in_h_ == 0u &&
+                              (herr_h_ == nullptr || *(volatile uint32_t*) herr_h_ == 0u);
+    if (wait_flag_out || wait_flag_in) {
+        const double now = now_ms();
+        if (now - fl_flush_ms_ <= 2.0 && now - fl_since_ms_ <= 20000.0) {
+            strata_cpu_pause();
+            return false;
+        }
+    }
     const OnDevice on_device(device_);
     const cudaError_t q = cudaEventQuery(ev_done_);
     if (q == cudaErrorNotReady) {
@@ -6922,6 +6978,7 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     if (fl_prof_) accumulate_profile(prof_pin_);
     ++windows;
     trace_ev("DONE (pipelined)", -1, -1, (int64_t) (now_ms() - fl_launch_ms_));
+    if (handoff_failed(err)) return false;
     if (le_ < g.n_layers) return true;   // an earlier stage: the hand-off is written
     const int T = fl_T_;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;

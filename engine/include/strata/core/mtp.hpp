@@ -202,7 +202,11 @@ public:
     /// stream the highest priority (STRATA_MTP_PRIORITY=0: the default priority).
     void set_force_capture(bool on) { force_on_ = on; }
     /// The rows the next round reads (null: the bound `window_R`), copied into the bound buffer before the round.
-    void set_source_R(const float* rows) { src_R_ = rows; }
+    void set_source_R(const float* rows) { src_R_ = rows; src_R_host_ = nullptr; }
+    /// Pinned host rows staging `set_source_R()` asynchronously without cross-GPU peer copies.
+    void set_source_R_host(const float* rows) { src_R_host_ = rows; }
+    /// Device holding `src_R_` / `prefill(R_rows)` buffers (-1 or == device(): same device).
+    void set_source_device(int dev) { src_R_dev_ = dev; }
     /// Capture the round graphs for T = 1..max_t and every step graph now (a capture syncs the drafter's stream).
     bool prepare_chain(std::string& err);
     /// The catch-up over T cells from `p` (as draft()), then `n_out` outputs from row `a`: output j is the chain's
@@ -334,6 +338,11 @@ private:
     bool stage_source_R(int T, std::string& err);   ///< set_source_R's rows into the bound buffer
     bool force_on_ = false, chain_live_ = false;
     const float* src_R_ = nullptr;
+    const float* src_R_host_ = nullptr;
+    int src_R_dev_ = -1;
+    void* xfer_pinned_ = nullptr;
+    size_t xfer_pinned_bytes_ = 0;
+    bool copy_from_src_R(void* dst, const void* src, size_t bytes, cudaStream_t cs, bool sync_after);
     int32_t *h_force_ = nullptr, *m_force_ = nullptr;   ///< the forced tokens (mapped), -1 = the step's own pick
     cudaEvent_t ev_chain_ = nullptr;
     cudaEvent_t ev_step_[8] = {};                       ///< after each of the first n_early outputs

@@ -1,4 +1,5 @@
 #include "strata/core/logit_bias.hpp"
+#include "strata/core/pipeline_overlap.hpp"
 #include "strata/core/tap_plan.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
@@ -13690,6 +13691,11 @@ int main(int argc, char** argv) {
         // K+1 while stage 1 still reads window K's hand-off.  With more stages every stage but the last is a "front"
         // stage: window K+1 follows window K through them one card behind, and only the last stage waits for K's verdict
         const bool pipe = o.pipeline_windows > 0 && n_stages >= 2 && !split_same && (int) stages.size() == n_stages - 1;
+        const bool overlap_asked = [] {
+            const char* v = std::getenv("STRATA_SPLIT_OVERLAP");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        bool pl_overlap = false;
         strata::core::Verifier ver_b;
         SplitDrive split_drive_b;
         std::vector<cudaStream_t> pl_stream(pipe ? (size_t) n_stages : 0, nullptr);
@@ -13700,10 +13706,50 @@ int main(int argc, char** argv) {
         };
         if (pipe) {
             bool ok_p = true;
-            ok_p = cudaStreamCreateWithFlags(&pl_stream[0], cudaStreamNonBlocking) == cudaSuccess;   // the current card
+            static const bool pl_high_prio = [] {
+                const char* v = std::getenv("STRATA_PIPELINE_HIGH_PRIO");
+                return v != nullptr && std::atoi(v) != 0;
+            }();
+            auto make_stage_stream = [&](int st, cudaStream_t* out) -> bool {
+                if (pl_high_prio) {
+                    int lo = 0, hi = 0;
+                    bool prio_ok = false;
+#if defined(STRATA_USE_HIP)
+                    if (hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess && hi != lo) {
+                        prio_ok = hipStreamCreateWithPriority(out, hipStreamNonBlocking, hi) == hipSuccess;
+                        if (prio_ok) {
+                            std::fprintf(stderr, "strata serve: --pipeline-windows: Stage %d stream high priority enabled (hi=%d, lo=%d)\n",
+                                         st, hi, lo);
+                            return true;
+                        }
+                    }
+                    (void) hipGetLastError();
+#elif !defined(STRATA_GPU_METAL)
+                    if (cudaDeviceGetStreamPriorityRange(&lo, &hi) == cudaSuccess && hi != lo) {
+                        prio_ok = cudaStreamCreateWithPriority(out, cudaStreamNonBlocking, hi) == cudaSuccess;
+                        if (prio_ok) {
+                            std::fprintf(stderr, "strata serve: --pipeline-windows: Stage %d stream high priority enabled (hi=%d, lo=%d)\n",
+                                         st, hi, lo);
+                            return true;
+                        }
+                    }
+                    (void) cudaGetLastError();
+#else
+                    (void) st;
+                    (void) lo;
+                    (void) hi;
+                    (void) prio_ok;
+#endif
+                    (void) prio_ok;
+                    std::fprintf(stderr, "strata serve: --pipeline-windows: Stage %d using default stream priority (hi=%d, lo=%d)\n",
+                                 st, hi, lo);
+                }
+                return cudaStreamCreateWithFlags(out, cudaStreamNonBlocking) == cudaSuccess;
+            };
+            ok_p = make_stage_stream(0, &pl_stream[0]);   // the current card
             for (int st = 1; st < n_stages && ok_p; ++st) {
                 const strata::core::OnDevice on(stages[(size_t) st - 1]->dev);
-                ok_p = cudaStreamCreateWithFlags(&pl_stream[(size_t) st], cudaStreamNonBlocking) == cudaSuccess;
+                ok_p = make_stage_stream(st, &pl_stream[(size_t) st]);
             }
             if (!ok_p) { std::fprintf(stderr, "strata serve: --pipeline-windows: stream creation failed\n"); return 1; }
             for (int st = 0; st < n_stages; ++st)
@@ -13725,9 +13771,10 @@ int main(int argc, char** argv) {
                                                          std::min<int>(o.batch, strata::kernels::kVerifyMaxT))
                                          : strata::kernels::kVerifyNarrowT;
             const size_t hb = (size_t) hrows * (size_t) strata::core::Verifier::handoff_floats(g) * sizeof(float);
-            std::vector<float*> hand((size_t) n_stages - 1, nullptr);
-            for (size_t si = 0; si < hand.size(); ++si) {
-                float*& h = hand[si];
+            std::vector<float*> hand_out((size_t) n_stages - 1, nullptr);
+            std::vector<float*> hand_in((size_t) n_stages - 1, nullptr);
+            for (size_t si = 0; si < hand_out.size(); ++si) {
+                float* h = nullptr;
                 const int dev_from = si == 0 ? strata::core::primary_device() : stages[si - 1]->dev;
                 const int dev_to = split_same ? dev_from : stages[si]->dev;
                 bool p2p_allocated = false;
@@ -13763,23 +13810,46 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                if (!p2p_allocated) {
+                if (p2p_allocated) {
+                    hand_out[si] = h;
+                    hand_in[si] = h;
+                } else {
                     float* hh = nullptr;
-                    if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-                        cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) {
+                    if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
                         std::fprintf(stderr, "strata serve: the layer-split hand-off allocation failed\n");
                         return 1;
                     }
                     std::memset(hh, 0, hb);
+                    {
+                        const strata::core::OnDevice on_src(dev_from);
+                        if (cudaHostGetDevicePointer((void**) &hand_out[si], hh, 0) != cudaSuccess) {
+                            std::fprintf(stderr, "strata serve: the layer-split hand-off source pointer bind failed\n");
+                            return 1;
+                        }
+                    }
+                    if (dev_to == dev_from) {
+                        hand_in[si] = hand_out[si];
+                    } else {
+                        const strata::core::OnDevice on_dst(dev_to);
+                        if (cudaHostGetDevicePointer((void**) &hand_in[si], hh, 0) != cudaSuccess) {
+                            std::fprintf(stderr, "strata serve: the layer-split hand-off destination pointer bind failed\n");
+                            return 1;
+                        }
+                    }
                 }
             }
-            // STRATA_SPLIT_OVERLAP=1 (opt-in; measured on 2x RX 7900 XTX only): a ready word per hand-off, raised by the
-            // writing stage's GPU, so the next stage's window is launched early and the host never syncs between
-            // stages (Verifier::set_handoff_flags).  Not for --split-device 0 (both stages on one GPU).
-            const bool overlap_asked = [] {
-                const char* v = std::getenv("STRATA_SPLIT_OVERLAP");
-                return v != nullptr && std::atoi(v) != 0;
-            }();
+            // STRATA_SPLIT_OVERLAP=1 (opt-in): a ready word per hand-off, raised by the writing stage's GPU, so the next
+            // stage's window launches early without a host sync between stages (Verifier::set_handoff_flags).  Not for
+            // --split-device 0 (both stages on one GPU); beside --pipeline-windows 2, requires 2..kMaxOverlapStages non-cyclic stages on distinct GPUs.
+            bool distinct_stage_devs = !split_same;
+            if (distinct_stage_devs) {
+                std::vector<int> devs{primary_device};
+                devs.reserve((size_t) n_stages);
+                for (const auto& st : stages) devs.push_back(st->dev);
+                for (size_t i = 0; i < devs.size() && distinct_stage_devs; ++i)
+                    for (size_t j = i + 1; j < devs.size(); ++j)
+                        if (devs[i] == devs[j]) { distinct_stage_devs = false; break; }
+            }
 #ifdef STRATA_WITH_LOOP
             // --loop-adapter with a cut inside the recurrent core: the window visits the stages in turn (a cyclic split)
             std::vector<int64_t> stage_begin{0};
@@ -13790,42 +13860,65 @@ int main(int argc, char** argv) {
                 return 1;
             }
 #endif
-            // --pipeline-windows (#859) runs its own overlapped loop with its own hand-offs: the two do not mix
 #ifdef STRATA_WITH_LOOP
             const bool overlap = overlap_asked && !split_same && o.pipeline_windows == 0 && !cyc_split;
+            pl_overlap = strata::core::pl_overlap_allowed(overlap_asked, pipe, o.pipeline_windows, n_stages,
+                                                            cyc_split, distinct_stage_devs);
             if (overlap_asked && cyc_split)
                 std::fprintf(stderr, "strata serve: STRATA_SPLIT_OVERLAP is off on a cyclic layer split (--loop-adapter)\n");
 #else
             const bool overlap = overlap_asked && !split_same && o.pipeline_windows == 0;
+            pl_overlap = strata::core::pl_overlap_allowed(overlap_asked, pipe, o.pipeline_windows, n_stages,
+                                                            false, distinct_stage_devs);
 #endif
-            if (overlap_asked && o.pipeline_windows > 0)
+            if (overlap_asked && o.pipeline_windows > 0 && !pl_overlap)
                 std::fprintf(stderr, "strata serve: STRATA_SPLIT_OVERLAP is off beside --pipeline-windows %d "
-                                     "(that loop overlaps the stages itself)\n", o.pipeline_windows);
-            std::vector<uint32_t*> hflag_h((size_t) n_stages - 1, nullptr), hflag_d((size_t) n_stages - 1, nullptr);
-            if (overlap)
+                                     "(2-parity overlap requires --pipeline-windows 2 and 2..%d non-cyclic stages on distinct GPUs)\n",
+                             o.pipeline_windows, strata::core::kMaxOverlapStages);
+            std::vector<uint32_t*> hflag_h((size_t) n_stages - 1, nullptr),
+                                   hflag_d_out((size_t) n_stages - 1, nullptr),
+                                   hflag_d_in((size_t) n_stages - 1, nullptr);
+            if (overlap || pl_overlap)
                 for (size_t i = 0; i < hflag_h.size(); ++i) {
-                    if (cudaHostAlloc((void**) &hflag_h[i], 64, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-                        cudaHostGetDevicePointer((void**) &hflag_d[i], hflag_h[i], 0) != cudaSuccess) {
+                    const int dev_from = i == 0 ? strata::core::primary_device() : stages[i - 1]->dev;
+                    const int dev_to = split_same ? dev_from : stages[i]->dev;
+                    if (cudaHostAlloc((void**) &hflag_h[i], 64, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
                         std::fprintf(stderr, "strata serve: the layer-split hand-off flag allocation failed\n");
                         return 1;
                     }
                     std::memset(hflag_h[i], 0, 64);
+                    {
+                        const strata::core::OnDevice on_src(dev_from);
+                        if (cudaHostGetDevicePointer((void**) &hflag_d_out[i], hflag_h[i], 0) != cudaSuccess) {
+                            std::fprintf(stderr, "strata serve: the layer-split hand-off flag source pointer bind failed\n");
+                            return 1;
+                        }
+                    }
+                    if (dev_to == dev_from) {
+                        hflag_d_in[i] = hflag_d_out[i];
+                    } else {
+                        const strata::core::OnDevice on_dst(dev_to);
+                        if (cudaHostGetDevicePointer((void**) &hflag_d_in[i], hflag_h[i], 0) != cudaSuccess) {
+                            std::fprintf(stderr, "strata serve: the layer-split hand-off flag destination pointer bind failed\n");
+                            return 1;
+                        }
+                    }
                 }
             split_drive.base = &drive;
             split_drive.n = n_stages;
             for (int st = 0; st < n_stages; ++st) {
                 stage_ver(st).set_stage(st == 0 ? 0 : split_at[(size_t) st - 1], st + 1 < n_stages ? split_at[(size_t) st] : -1,
-                                        st == 0 ? nullptr : hand[(size_t) st - 1], st + 1 < n_stages ? hand[(size_t) st] : nullptr);
+                                        st == 0 ? nullptr : hand_in[(size_t) st - 1], st + 1 < n_stages ? hand_out[(size_t) st] : nullptr);
                 if (hrows > strata::kernels::kVerifyNarrowT) stage_ver(st).set_handoff_rows(hrows);
 #if defined(STRATA_HAVE_DFLASH2)
                 if (use_df2 && st > 0) stage_ver(st).set_taps(df2.tap_layers(), o.draft_tap_block);   // (stage 0 gets its taps below, as on one card)
                 if (batch_df2 && st > 0) stage_ver(st).set_batch_taps(true);
 #endif
-                if (overlap)
+                if (overlap || pl_overlap)
                     stage_ver(st).set_handoff_flags(st == 0 ? nullptr : hflag_h[(size_t) st - 1],
-                                                    st == 0 ? nullptr : hflag_d[(size_t) st - 1],
+                                                    st == 0 ? nullptr : hflag_d_in[(size_t) st - 1],
                                                     st + 1 < n_stages ? hflag_h[(size_t) st] : nullptr,
-                                                    st + 1 < n_stages ? hflag_d[(size_t) st] : nullptr);
+                                                    st + 1 < n_stages ? hflag_d_out[(size_t) st] : nullptr);
                 split_drive.end[st] = st + 1 < n_stages ? split_at[(size_t) st] : g.n_layers;
                 split_drive.cache_base[st] = drive.d.cache_base;
                 split_drive.cache_slot_off[st] = drive.d.cache_slot_off;
@@ -13898,7 +13991,7 @@ int main(int argc, char** argv) {
                 plan_s += ", " + std::to_string(split_at[(size_t) st - 1]) + "-" + std::to_string(split_drive.end[st] - 1) +
                           " (CUDA" + std::to_string(split_same ? 0 : stages[(size_t) st - 1]->dev) + ")";
             std::fprintf(stderr, "strata serve: layer split: layers %s, one hand-off per window%s\n", plan_s.c_str(),
-                         overlap ? " (overlapped: STRATA_SPLIT_OVERLAP=1)" : "");
+                         (overlap || pl_overlap) ? " (overlapped: STRATA_SPLIT_OVERLAP=1)" : "");
 #ifdef STRATA_WITH_LOOP
             if (cyc_split)
                 std::fprintf(stderr, "strata serve: layer split: the cut is inside the looped core [%d,%d): each window visits the "
@@ -13912,22 +14005,77 @@ int main(int argc, char** argv) {
         if (pipe) {
             const size_t hb = (size_t) strata::kernels::kVerifyNarrowT *
                               (size_t) strata::core::Verifier::handoff_floats(g) * sizeof(float);
-            std::vector<float*> hand_b((size_t) n_stages - 1, nullptr);   // the odd windows' hand-off per boundary
-            for (float*& h : hand_b) {
+            std::vector<float*> hand_b_out((size_t) n_stages - 1, nullptr);
+            std::vector<float*> hand_b_in((size_t) n_stages - 1, nullptr);   // the odd windows' hand-off per boundary
+            for (size_t si = 0; si < hand_b_out.size(); ++si) {
+                const int dev_from = si == 0 ? strata::core::primary_device() : stages[si - 1]->dev;
+                const int dev_to = split_same ? dev_from : stages[si]->dev;
                 float* hh = nullptr;
-                if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-                    cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) {
+                if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
                     std::fprintf(stderr, "strata serve: --pipeline-windows: the second hand-off allocation failed\n");
                     return 1;
                 }
                 std::memset(hh, 0, hb);
+                {
+                    const strata::core::OnDevice on_src(dev_from);
+                    if (cudaHostGetDevicePointer((void**) &hand_b_out[si], hh, 0) != cudaSuccess) {
+                        std::fprintf(stderr, "strata serve: --pipeline-windows: the second hand-off source pointer bind failed\n");
+                        return 1;
+                    }
+                }
+                if (dev_to == dev_from) {
+                    hand_b_in[si] = hand_b_out[si];
+                } else {
+                    const strata::core::OnDevice on_dst(dev_to);
+                    if (cudaHostGetDevicePointer((void**) &hand_b_in[si], hh, 0) != cudaSuccess) {
+                        std::fprintf(stderr, "strata serve: --pipeline-windows: the second hand-off destination pointer bind failed\n");
+                        return 1;
+                    }
+                }
             }
-            ver_b.set_stage(0, split_at[0], nullptr, hand_b[0]);
+            ver_b.set_stage(0, split_at[0], nullptr, hand_b_out[0]);
+            std::vector<uint32_t*> hflag_b_h((size_t) n_stages - 1, nullptr),
+                                   hflag_b_d_out((size_t) n_stages - 1, nullptr),
+                                   hflag_b_d_in((size_t) n_stages - 1, nullptr);
+            if (pl_overlap) {
+                for (size_t si = 0; si < hflag_b_h.size(); ++si) {
+                    const int dev_from = si == 0 ? strata::core::primary_device() : stages[si - 1]->dev;
+                    const int dev_to = stages[si]->dev;
+                    if (cudaHostAlloc((void**) &hflag_b_h[si], 64, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                        std::fprintf(stderr, "strata serve: --pipeline-windows: parity-1 hand-off flag allocation failed\n");
+                        return 1;
+                    }
+                    std::memset(hflag_b_h[si], 0, 64);
+                    {
+                        const strata::core::OnDevice on_src(dev_from);
+                        if (cudaHostGetDevicePointer((void**) &hflag_b_d_out[si], hflag_b_h[si], 0) != cudaSuccess) {
+                            std::fprintf(stderr, "strata serve: --pipeline-windows: parity-1 hand-off flag source pointer bind failed\n");
+                            return 1;
+                        }
+                    }
+                    if (dev_to == dev_from) {
+                        hflag_b_d_in[si] = hflag_b_d_out[si];
+                    } else {
+                        const strata::core::OnDevice on_dst(dev_to);
+                        if (cudaHostGetDevicePointer((void**) &hflag_b_d_in[si], hflag_b_h[si], 0) != cudaSuccess) {
+                            std::fprintf(stderr, "strata serve: --pipeline-windows: parity-1 hand-off flag destination pointer bind failed\n");
+                            return 1;
+                        }
+                    }
+                }
+                for (int st = 0; st < n_stages; ++st)
+                    stage_ver_p(st, 1).set_handoff_flags(st == 0 ? nullptr : hflag_b_h[(size_t) st - 1],
+                                                         st == 0 ? nullptr : hflag_b_d_in[(size_t) st - 1],
+                                                         st + 1 < n_stages ? hflag_b_h[(size_t) st] : nullptr,
+                                                         st + 1 < n_stages ? hflag_b_d_out[(size_t) st] : nullptr);
+                std::fprintf(stderr, "strata serve: --pipeline-windows 2: overlapped speculative pipeline enabled (2-parity hand-off across %d stages, STRATA_SPLIT_OVERLAP=1)\n",
+                             n_stages);
+            }
             for (int st = 1; st < n_stages; ++st) {
                 GpuStage& gs = *stages[(size_t) st - 1];
                 const bool last = st + 1 == n_stages;
-                gs.ver_b.set_stage(split_at[(size_t) st - 1], last ? -1 : split_at[(size_t) st], hand_b[(size_t) st - 1],
-                                   last ? nullptr : hand_b[(size_t) st]);
+                gs.ver_b.set_stage(split_at[(size_t) st - 1], last ? -1 : split_at[(size_t) st], hand_b_in[(size_t) st - 1],
+                                   last ? nullptr : hand_b_out[(size_t) st]);
                 const strata::core::OnDevice on(gs.dev);
                 strata::core::VerifyHits vs;
                 vs.d_res = gs.d_res;
@@ -14125,6 +14273,19 @@ int main(int argc, char** argv) {
 #endif
         const bool draft_on = use_mtp || use_df2;   // some drafter proposes (--draft-fallback none: DFlash2 alone, use_mtp false)
         if (pipe) mtp.set_source_R(ver.final_R_all());   // the serial decode's rows (the last stage's even verifier)
+        bool mtp_non_p2p = false;
+        if (use_mtp && mtp_first && last_st != nullptr && last_st->dev != mtp.device()) {
+            int can01 = 0, can10 = 0;
+            const bool p2p_ok =
+                cudaDeviceCanAccessPeer(&can01, mtp.device(), last_st->dev) == cudaSuccess &&
+                cudaDeviceCanAccessPeer(&can10, last_st->dev, mtp.device()) == cudaSuccess &&
+                can01 != 0 && can10 != 0;
+            if (!p2p_ok) {
+                (void) cudaGetLastError();
+                mtp_non_p2p = true;
+                mtp.set_source_device(last_st->dev);
+            }
+        }
         auto free_slot_mtp_rows = [](float* p) { if (p != nullptr) (void) cudaFree(p); };
         std::vector<std::unique_ptr<float, decltype(free_slot_mtp_rows)>> slot_mtp_rows;
         if (batch_mtp && !batch_df2) {
@@ -14140,6 +14301,7 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 slot_mtp_rows.emplace_back(r, free_slot_mtp_rows);
+                if (mtp_non_p2p && last_st != nullptr) slot_mtp[(size_t) b]->set_source_device(last_st->dev);
                 if (!slot_mtp[(size_t) b]->bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head, r, err,
                                                 &mtp) ||
                     (piped_mtp && !slot_mtp[(size_t) b]->prepare_chain(err))) {   // STRATA_PIPED_MTP: the chain graphs
@@ -14251,6 +14413,10 @@ int main(int argc, char** argv) {
         // reaches the middle stages through stage_ver_p) - their pool routing, and the drafter's events (in a pipelined
         // prompt read, a stage-1 window waits until the drafter has read the rows of the same parity's previous window)
         strata::core::Verifier* PV[2][2] = {{&ver, &ver_b}, {pipe ? &stages.back()->ver : nullptr, pipe ? &stages.back()->ver_b : nullptr}};
+        if (use_mtp && pipe && mtp_non_p2p && PV[1][0] != nullptr && PV[1][1] != nullptr) {
+            PV[1][0]->set_copy_final_R_host(true);
+            PV[1][1]->set_copy_final_R_host(true);
+        }
         SplitDrive* PSD[2] = {&split_drive, &split_drive_b};
         cudaEvent_t pl_mtp_ev[2] = {nullptr, nullptr};
         bool pl_mtp_live[2] = {false, false};
@@ -21054,7 +21220,11 @@ int main(int argc, char** argv) {
                         strata::core::Verifier& v = *PV[1][l1 & 1];
                         if (pl_mtp_live[l1 & 1]) {   // the drafter has read this parity's previous rows first
                             const strata::core::OnDevice on(mtp.device());
-                            cudaStreamWaitEvent(v.stream(), pl_mtp_ev[l1 & 1], 0);
+                            if (mtp_non_p2p) {
+                                (void) cudaEventSynchronize(pl_mtp_ev[l1 & 1]);
+                            } else {
+                                cudaStreamWaitEvent(v.stream(), pl_mtp_ev[l1 & 1], 0);
+                            }
                         }
                         if (!v.pl_launch(w.T, w1.data(), w.q, e) || !v.pl_commit_async(w.T, e)) return fail(e);
                         ++l1;
@@ -22549,8 +22719,10 @@ int main(int argc, char** argv) {
                     float p_on = 0.0f;     // the chain's estimate that the window before is accepted whole, tok[0] its bonus
                     // launched: on stage 0; finished: done on every front stage (all but the last); s1: on the last
                     bool ready = false, launched = false, finished = false, s1 = false, s1_done = false;
-                    int fr = 0;            // front stages done
-                    bool fl = false;       // in flight on front stage `fr`
+                    int fr = 0;            // lowest front stage not yet completed
+                    int fl_next = 0;       // next front stage to launch
+                    uint32_t fl_mask = 0;  // front stages currently in flight (bit per stage)
+                    uint32_t done_mask = 0;// front stages completed (bit per stage)
                     uint32_t com = 0;      // the front stages this window was committed on speculatively (bit per stage)
                     bool spec = false;     // launched speculatively (behind the window before, ahead of its verdict)
                     bool made = false;     // made from a chain (its outcome can be scored even when the gate held it)
@@ -22655,20 +22827,24 @@ int main(int argc, char** argv) {
                                   std::chrono::duration<double, std::milli>(Clock::now() - pl_tr0).count(), ev, seq, x0, x1);
                     pl_trace += b;
                 };
-                auto pump0 = [&](PW& w) -> bool {   // w's front stage in flight
-                    if (!w.fl) return true;
-                    strata::core::Verifier& v = VF(w.fr, w);
-                    // a doomed window (its guess was wrong) gets empty plans: no expert work on the CPU or the GPU for
-                    // its remaining layers, so it frees stage 0 and the pool sooner (its rows are discarded and the
-                    // undo restores everything it wrote).  STRATA_PIPELINE_DOOM_SKIP=0: served in full.
-                    static const bool doom_skip = [] { const char* e = pipe_dbg_env("STRATA_PIPELINE_DOOM_SKIP"); return e == nullptr || std::atoi(e) != 0; }();
-                    const bool skip = doom_skip && doomed && &w == &D;
-                    if (v.service(skip ? nullptr : &drive_pool_split, SDf(w), err) < 0) return false;
-                    if (v.done(err)) {
-                        if (!v.pl_finish(nullptr, err)) return false;
-                        w.fl = false;
-                        if (++w.fr == pl_nf) w.finished = true;
-                        tre("F0", w.seq, w.fr, w.spec);
+                auto pump0 = [&](PW& w) -> bool {   // pump every front stage of w currently in flight
+                    for (int st = 0; st < pl_nf; ++st) {
+                        if ((w.fl_mask & (1u << st)) == 0u) continue;
+                        strata::core::Verifier& v = VF(st, w);
+                        // a doomed window (its guess was wrong) gets empty plans: no expert work on the CPU or the GPU for
+                        // its remaining layers, so it frees the front stage and pool sooner (its rows are discarded and the
+                        // undo restores everything it wrote).  STRATA_PIPELINE_DOOM_SKIP=0: served in full.
+                        static const bool doom_skip = [] { const char* e = pipe_dbg_env("STRATA_PIPELINE_DOOM_SKIP"); return e == nullptr || std::atoi(e) != 0; }();
+                        const bool skip = doom_skip && doomed && &w == &D;
+                        if (v.service(skip ? nullptr : &drive_pool_split, SDf(w), err) < 0) return false;
+                        if (v.done(err)) {
+                            if (!v.pl_finish(nullptr, err)) return false;
+                            if (strata::core::pl_mark_front_done(w.fl_mask, w.done_mask, w.fr, st, pl_nf))
+                                w.finished = true;
+                            tre("F0", w.seq, st + 1, w.spec);
+                        } else if (!err.empty()) {
+                            return false;
+                        }
                     }
                     return err.empty();
                 };
@@ -22760,7 +22936,7 @@ int main(int argc, char** argv) {
                 };
                 // --adapt-async: the asynchronous tier beside the windows (see adapt_tick).  A stage is idle when neither
                 // of its verifiers has a window in flight (a commit or a snapshot copy waits on nothing of the host's)
-                if (ajob) a_pl_idle = [&](int st) { return !PV[st][0]->in_flight() && !PV[st][1]->in_flight(); };
+                if (ajob) a_pl_idle = [&](int st) { return st >= 0 && st < n_stages && !stage_ver_p(st, 0).in_flight() && !stage_ver_p(st, 1).in_flight(); };
                 double a_poll_ms = 0.0;
                 auto pl_adapt = [&]() -> bool {   // the blocking tier (--adapt-async 0)
                     if (pl_adapt_thr.joinable() && pl_adapt_done.load()) {
@@ -22842,6 +23018,87 @@ int main(int argc, char** argv) {
                     const char* v = pipe_dbg_env("STRATA_PIPELINE_AGREE");
                     return v == nullptr || std::atoi(v) != 0;
                 }();
+                const bool async_l1_on = pl_overlap && [] {
+                    const char* v = std::getenv("STRATA_PIPELINE_ASYNC_L1");
+                    return v != nullptr && std::atoi(v) != 0;
+                }();
+                struct AsyncL1 {
+                    std::mutex mu;
+                    std::condition_variable cv_go, cv_done;
+                    bool has_job = false;
+                    bool job_done = true;
+                    bool stop = false;
+                    strata::core::Verifier* com_ver = nullptr;
+                    int com_keep = 0;
+                    strata::core::Verifier* ver = nullptr;
+                    int T = 0;
+                    int32_t tok_buf[strata::kernels::kVerifyMaxT] = {};
+                    int64_t pos0 = 0;
+                    bool ok = true;
+                    std::string err;
+                    std::thread thr;
+                    explicit AsyncL1(bool enable) {
+                        if (!enable) return;
+                        thr = std::thread([this] {
+                            strata::platform::name_this_thread("strata-l1");
+                            StageThreads::spread_current_thread();
+                            std::unique_lock<std::mutex> lk(mu);
+                            while (true) {
+                                cv_go.wait(lk, [&] { return stop || has_job; });
+                                if (stop && !has_job) break;
+                                strata::core::Verifier* cv = com_ver;
+                                const int ck = com_keep;
+                                strata::core::Verifier* v = ver;
+                                const int t_now = T;
+                                const int64_t p_now = pos0;
+                                int32_t local_tok[strata::kernels::kVerifyMaxT] = {};
+                                for (int i = 0; i < t_now && i < strata::kernels::kVerifyMaxT; ++i) local_tok[i] = tok_buf[i];
+                                has_job = false;
+                                lk.unlock();
+                                std::string local_err;
+                                bool res = true;
+                                if (cv != nullptr) res = cv->pl_commit_async(ck, local_err);
+                                if (res && v != nullptr) res = v->pl_launch(t_now, local_tok, p_now, local_err);
+                                lk.lock();
+                                ok = res;
+                                err = std::move(local_err);
+                                job_done = true;
+                                cv_done.notify_one();
+                            }
+                        });
+                    }
+                    ~AsyncL1() {
+                        if (!thr.joinable()) return;
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            stop = true;
+                        }
+                        cv_go.notify_one();
+                        thr.join();
+                    }
+                    void start(strata::core::Verifier* cv, int ck, strata::core::Verifier* v, int t_in, const int32_t* tok, int64_t p_in) {
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            com_ver = cv;
+                            com_keep = ck;
+                            ver = v;
+                            T = t_in;
+                            if (v != nullptr && tok != nullptr) {
+                                for (int i = 0; i < t_in && i < strata::kernels::kVerifyMaxT; ++i) tok_buf[i] = tok[i];
+                            }
+                            pos0 = p_in;
+                            job_done = false;
+                            has_job = true;
+                        }
+                        cv_go.notify_one();
+                    }
+                    bool wait(std::string& out_err) {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_done.wait(lk, [&] { return job_done; });
+                        if (!ok) { out_err = std::move(err); return false; }
+                        return true;
+                    }
+                } async_l1(async_l1_on);
                 auto ms_now = [&]() { return std::chrono::duration<double, std::milli>(Clock::now() - pl_t0).count(); };
                 while (true) {
                     g_pl_diag.iters.fetch_add(1, std::memory_order_relaxed);
@@ -22885,7 +23142,7 @@ int main(int argc, char** argv) {
                     if (drive.d.failed) return die(drive.d.fail ? drive.d.fail : "the expert pool failed");
                     // ---- a wrong speculative window has stopped (it is launched on no further stage once doomed):
                     // every front stage it ran on back to the verified window's real commit
-                    if (doomed && !D.fl) {
+                    if (doomed && D.fl_mask == 0u) {
                         for (int st = 0; st < pl_nf; ++st) {
                             if ((undo_w.com & (1u << st)) == 0) continue;
                             PlSnap& sn = pl_snaps[(size_t) st];
@@ -23023,68 +23280,71 @@ int main(int argc, char** argv) {
                         }
                         if (r == 1 && !more) chain_kind = 0;
                     }
-                    // ---- the front stages: A on its next one (never while a wrong window still holds a front stage's
+                    // ---- the front stages: A on its next one(s) (never while a wrong window still holds a front stage's
                     // state)
-                    if (A.ready && !A.fl && A.fr < pl_nf && !doomed) {
-                        const int st = A.fr;
-                        if (st == 0 && A.p + A.T > o.max_context) { ending = true; continue; }
+                    while (strata::core::pl_front_can_launch_a(A.ready, A.fl_next, A.fl_mask, pl_nf, pl_overlap, doomed)) {
+                        const int st = A.fl_next;
+                        if (st == 0 && A.p + A.T > o.max_context) { ending = true; break; }
                         if (ajob && st == 0) a_gap(0);   // --adapt-async: stage 0 is idle until this launch
                         if (!snap_take(st, A.seq)) return die("the GDN snapshot failed");
                         if (!VF(st, A).pl_launch(A.T, A.tok, A.p, err)) return die(err);
-                        A.fl = true;
+                        strata::core::pl_mark_front_launched(A.fl_mask, A.fl_next, st);
                         if (st == 0) A.launched = true;
                         tre("L0", A.seq, A.T, st);
+                        if (!pl_overlap) break;
                     }
-                    // ---- the front stages: B, speculatively, one stage behind A.  On each stage A is committed there
+                    // ---- the front stages: B, speculatively, one completed front stage behind A.  On each stage A is committed there
                     // (its snapshot taken first) right before B launches, as stage 0 alone did with two stages
                     // STRATA_PIPELINE_SPEC_DEPTH=k (debug): B runs speculatively on the first k front stages only
                     static const int pl_spec_depth = [] {
                         const char* v = pipe_dbg_env("STRATA_PIPELINE_SPEC_DEPTH");
                         return v ? std::max(1, std::atoi(v)) : 1 << 20;
                     }();
-                    if (B.ready && !B.fl && B.fr < pl_nf && B.fr < pl_spec_depth && A.fr > B.fr && !doomed) {
-                        const int st = B.fr;
-                        if (st > 0 || (B.go && B.p + B.T <= o.max_context)) {
-                            if (ajob && st == 0) a_gap(0);   // --adapt-async: stage 0 is idle until this launch
-                            PlSnap& sn = pl_snaps[(size_t) st];
-                            cudaStream_t cs = pl_stream[(size_t) st];
-                            {
-                                const strata::core::OnDevice on(sn.dev);
-                                if (pl_snap_overlap ? cudaStreamWaitEvent(cs, sn.ev[A.seq & 1], 0) != cudaSuccess
-                                                    : cudaMemcpyAsync(sn.buf[0], sn.state, sn.bytes,
-                                                                      cudaMemcpyDeviceToDevice, cs) != cudaSuccess)
-                                    return die("the GDN snapshot failed");
-                            }
-                            if (st == 0) {
-                                undo_ple[0] = ss.ple_prev[0];
-                                undo_ple[1] = ss.ple_prev[1];
-                            }
-                            if (!VF(st, A).pl_commit_async(A.T, err) || !snap_take(st, B.seq) ||
-                                !VF(st, B).pl_launch(B.T, B.tok, B.p, err))
-                                return die(err.empty() ? std::string("the GDN snapshot failed") : err);
-                            A.com |= 1u << st;
-                            B.fl = true;
-                            if (st == 0) {
-                                B.launched = true;
-                                B.spec = true;
-                                ++pl_spec;
-                            }
-                            tre("L0", B.seq, B.T, 10 + st);
-                        } else {
+                    while (strata::core::pl_front_can_launch_b(B.ready, B.fl_next, B.fl_mask, A.done_mask, pl_nf,
+                                                               pl_spec_depth, pl_overlap, doomed)) {
+                        const int st = B.fl_next;
+                        if (st == 0 && !(B.go && B.p + B.T <= o.max_context)) {
                             B.ready = false;   // not worth it: A's verdict decides the next window
                             ++pl_gate;
+                            break;
                         }
+                        if (ajob && st == 0) a_gap(0);   // --adapt-async: stage 0 is idle until this launch
+                        PlSnap& sn = pl_snaps[(size_t) st];
+                        cudaStream_t cs = pl_stream[(size_t) st];
+                        {
+                            const strata::core::OnDevice on(sn.dev);
+                            if (pl_snap_overlap ? cudaStreamWaitEvent(cs, sn.ev[A.seq & 1], 0) != cudaSuccess
+                                                : cudaMemcpyAsync(sn.buf[0], sn.state, sn.bytes,
+                                                                  cudaMemcpyDeviceToDevice, cs) != cudaSuccess)
+                                return die("the GDN snapshot failed");
+                        }
+                        if (st == 0) {
+                            undo_ple[0] = ss.ple_prev[0];
+                            undo_ple[1] = ss.ple_prev[1];
+                        }
+                        if (!VF(st, A).pl_commit_async(A.T, err) || !snap_take(st, B.seq) ||
+                            !VF(st, B).pl_launch(B.T, B.tok, B.p, err))
+                            return die(err.empty() ? std::string("the GDN snapshot failed") : err);
+                        A.com |= 1u << st;
+                        strata::core::pl_mark_front_launched(B.fl_mask, B.fl_next, st);
+                        if (st == 0) {
+                            B.launched = true;
+                            B.spec = true;
+                            ++pl_spec;
+                        }
+                        tre("L0", B.seq, B.T, 10 + st);
+                        if (!pl_overlap) break;
                     }
-                    // ---- the last stage: A, once every front stage is done
-                    if (A.finished && !A.s1) {
-                        if (chain_kind == 1 && !B.ready) ++pl_late;   // stage 0 idles until the chain has B
-                        if (ajob) a_gap(1);   // --adapt-async: stage 1 is idle until this launch
+                    // ---- the last stage: A, once all front stages have zeroed hand-off flags (overlapped) or finished
+                    if (strata::core::pl_last_stage_can_launch_a(ending, A.fl_next, A.finished, A.s1, pl_nf, pl_overlap)) {
+                        if (A.finished && chain_kind == 1 && !B.ready) ++pl_late;
+                        if (ajob) a_gap(n_stages - 1);
                         if (!V1(A).pl_launch(A.T, A.tok, A.p, err)) return die(err);
                         A.s1 = true;
                         tre("L1", A.seq, A.T);
                     }
                     // ---- A's verdict
-                    if (!A.s1_done) continue;
+                    if (!A.s1_done || !A.finished) continue;
                     // the drafter must be idle before the next chain.  The chain needs nothing from the host, so this
                     // wait is bounded even with B (made from its first outputs) in flight on stage 0; in practice the
                     // chain ended long before a verdict that needs a whole stage-1 window.
@@ -23119,7 +23379,7 @@ int main(int argc, char** argv) {
                             continue;
                         }
                     }
-                    if (!V1(A).pl_commit_async(a + 1, err)) return die(err);
+                    if (!async_l1_on && !V1(A).pl_commit_async(a + 1, err)) return die(err);
                     for (int i = 0; i <= a; ++i) consumed.push_back(A.tok[i]);
                     draft_offered += A.T - 1;
                     draft_accepted += a;
@@ -23139,11 +23399,11 @@ int main(int argc, char** argv) {
                         if (o.suffix_draft > 0) sfx.append(outp[(size_t) i]);
                         eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outp[(size_t) i]) != o.eos_ids.end();
                     }
-                    std::fflush(stdout);
                     if (nf) finish = "nonfinite";
                     else if (eos) finish = "stop";
                     else if (stop_req.load()) finish = "cancel";
                     const bool last = nf || eos || produced_n >= cap_now() || stop_req.load();
+                    if (!async_l1_on || last) std::fflush(stdout);
                     const bool on = !nf && B.launched && a == A.T - 1 && B.tok[0] == outp[(size_t) A.T - 1];
                     if (B.made) {   // the gate's calibration: would B have been on the path, by its estimate p_on
                         const bool would = a == A.T - 1 && B.tok[0] == outp[(size_t) A.T - 1];
@@ -23172,7 +23432,7 @@ int main(int argc, char** argv) {
                     if (pl_log)
                         std::fprintf(stderr, "strata pipeline: verdict p=%lld T=%d a=%d B %s%s (B front %d%s, A com %x) out",
                                      (long long) A.p, A.T, a, B.launched ? "launched" : B.ready ? "ready" : "none",
-                                     on ? " ON" : "", B.fr, B.fl ? "+" : "", A.com);
+                                     on ? " ON" : "", B.fr, B.fl_mask != 0u ? "+" : "", A.com);
                     if (pl_log) {
                         for (int i = 0; i <= a; ++i) std::fprintf(stderr, " %d", (int) outp[(size_t) i]);
                         std::fprintf(stderr, "\n");
@@ -23207,63 +23467,153 @@ int main(int argc, char** argv) {
                                 nB.made = true;
                             }
                         }
-                        if (nB.made) {
-                            if (!mtp.prefill(V1(A).final_R(0), outp.data(), A.T, A.p, err, false)) return die(err);
-                            chain_kind = 0;
-                            b_done = true;
-                            ++pl_runs;
-                            tre("CD", B.seq, 3, (int) (1000.0f * nB.p_on));
-                        } else {
+                        const bool need_l1 = strata::core::pl_b_ready_for_verdict_l1(pl_overlap, B.s1, B.fl_next, pl_nf);
+                        auto launch_l1_sync = [&]() -> bool {
+                            if (ajob) a_gap(n_stages - 1);
+                            if (!V1(B).pl_launch(B.T, B.tok, B.p, err)) return false;
+                            B.s1 = true;
+                            tre("L1", B.seq, B.T);
+                            return true;
+                        };
+                        auto launch_chain1 = [&]() -> bool {
                             // the chain over A, forced through B's drafts: B's bonus guess and the next window's drafts
                             mtp.set_source_R(V1(A).final_R(0));
+                            if (mtp_non_p2p && V1(A).final_R_host() != nullptr) mtp.set_source_R_host(V1(A).final_R_host());
                             // (lazy: the forced steps and B's row 0; the steps for its drafts follow if the gate would launch it)
                             chain_n = std::min(strata::kernels::kVerifyNarrowT - 1, lazy ? B.T : B.T + S_mtp - 1);
                             ++pl_chains;
                             pl_steps += chain_n;
                             if (!mtp.chain_launch(A.T, outp.data(), A.p, a, B.tok + 1, B.T - 1, chain_n, chain_n, err))
-                                return die(err);
+                                return false;
                             chain_kind = 1;
                             tre("CL", A.seq, 1);
                             b_done = false;
+                            return true;
+                        };
+                        bool front_done = false;
+                        if (nB.made) {
+                            if (async_l1_on && !V1(A).pl_commit_async(a + 1, err)) return die(err);
+                            if (async_l1_on) std::fflush(stdout);
+                            if (need_l1 && !launch_l1_sync()) return die(err);
+                            if (!mtp.prefill(V1(A).final_R(0), outp.data(), A.T, A.p, err, false)) return die(err);
+                            chain_kind = 0;
+                            b_done = true;
+                            ++pl_runs;
+                            tre("CD", B.seq, 3, (int) (1000.0f * nB.p_on));
+                        } else if (async_l1_on) {
+                            if (need_l1 && ajob) a_gap(n_stages - 1);
+                            async_l1.start(&V1(A), a + 1, need_l1 ? &V1(B) : nullptr, need_l1 ? B.T : 0, need_l1 ? B.tok : nullptr, need_l1 ? B.p : 0);
+                            const bool ch_ok = launch_chain1();
+                            std::fflush(stdout);
+                            for (int st = 0; st < pl_nf; ++st)
+                                if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(A.T, err)) {
+                                    std::string ign;
+                                    (void) async_l1.wait(ign);
+                                    return die(err);
+                                }
+                            front_done = true;
+                            std::string l1_err;
+                            if (!async_l1.wait(l1_err)) return die(l1_err);
+                            if (need_l1) {
+                                B.s1 = true;
+                                tre("L1", B.seq, B.T);
+                            }
+                            if (!ch_ok) return die(err);
+                        } else if (!B.finished && pl_overlap && need_l1) {
+                            if (!launch_chain1()) return die(err);
+                            if (!launch_l1_sync()) return die(err);
+                        } else {
+                            if (need_l1 && !launch_l1_sync()) return die(err);
+                            if (!launch_chain1()) return die(err);
                         }
                         early_used = false;
                         // A accepted whole: its commit on the front stages B has not reached yet (B, now A, runs there
                         // after it)
-                        for (int st = 0; st < pl_nf; ++st)
-                            if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(A.T, err)) return die(err);
+                        if (!front_done) {
+                            for (int st = 0; st < pl_nf; ++st)
+                                if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(A.T, err)) return die(err);
+                        }
                         A = B;
                         B = nB;
                     } else {
-                        // the front stages B never ran on take A's real commit now; those it did run on are undone
-                        // (snapshot restored, the commit replayed) once it has stopped
-                        for (int st = 0; st < pl_nf; ++st)
-                            if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(a + 1, err)) return die(err);
-                        if (B.launched) {   // a wrong guess (or the end): undo once it has stopped
-                            doomed = true;
-                            D = B;
-                            undo_w = A;
-                            undo_keep = a + 1;
-                        }
-                        // B is D now (or dropped): never pump it twice (whichever copy saw the window complete first
-                        // would finish it, and the other would wait for it forever)
-                        B = PW{};
-                        if (!last) {
+                        if (!last && async_l1_on) {
+                            async_l1.start(&V1(A), a + 1, nullptr, 0, nullptr, 0);
+                            auto wait_l1_on_err = [&] {
+                                std::string ign;
+                                (void) async_l1.wait(ign);
+                            };
+                            // the front stages B never ran on take A's real commit now; those it did run on are undone
+                            // (snapshot restored, the commit replayed) once it has stopped
+                            for (int st = 0; st < pl_nf; ++st)
+                                if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(a + 1, err)) {
+                                    wait_l1_on_err();
+                                    return die(err);
+                                }
+                            if (B.launched) {   // a wrong guess (or the end): undo once it has stopped
+                                doomed = true;
+                                D = B;
+                                undo_w = A;
+                                undo_keep = a + 1;
+                            }
+                            // B is D now (or dropped): never pump it twice (whichever copy saw the window complete first
+                            // would finish it, and the other would wait for it forever)
+                            B = PW{};
                             mtp.set_source_R(V1(A).final_R(0));
+                            if (mtp_non_p2p && V1(A).final_R_host() != nullptr) mtp.set_source_R_host(V1(A).final_R_host());
                             // (lazy: A's drafts; B's row 0 and drafts follow a step at a time while they can be used)
                             chain_n = lazy ? std::max(1, S_mtp - 1) : strata::kernels::kVerifyNarrowT - 1;
                             ++pl_chains;
                             pl_steps += chain_n;
-                            if (!mtp.chain_launch(A.T, outp.data(), A.p, a, nullptr, 0, chain_n, chain_n, err))
-                                return die(err);
-                            chain_kind = 2;
-                            tre("CL", A.seq, 2);
-                            early_used = false;
-                            b_done = false;
-                            PW nA;
-                            nA.seq = A.seq + 1;
-                            nA.p = A.p + a + 1;
-                            nA.tok[0] = outp[(size_t) a];
-                            A = nA;
+                            const bool ch_ok = mtp.chain_launch(A.T, outp.data(), A.p, a, nullptr, 0, chain_n, chain_n, err);
+                            std::fflush(stdout);
+                            if (ch_ok) {
+                                chain_kind = 2;
+                                tre("CL", A.seq, 2);
+                                early_used = false;
+                                b_done = false;
+                                PW nA;
+                                nA.seq = A.seq + 1;
+                                nA.p = A.p + a + 1;
+                                nA.tok[0] = outp[(size_t) a];
+                                A = nA;
+                            }
+                            std::string l1_err;
+                            if (!async_l1.wait(l1_err)) return die(l1_err);
+                            if (!ch_ok) return die(err);
+                        } else {
+                            if (async_l1_on && !V1(A).pl_commit_async(a + 1, err)) return die(err);
+                            // the front stages B never ran on take A's real commit now; those it did run on are undone
+                            // (snapshot restored, the commit replayed) once it has stopped
+                            for (int st = 0; st < pl_nf; ++st)
+                                if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(a + 1, err)) return die(err);
+                            if (B.launched) {   // a wrong guess (or the end): undo once it has stopped
+                                doomed = true;
+                                D = B;
+                                undo_w = A;
+                                undo_keep = a + 1;
+                            }
+                            // B is D now (or dropped): never pump it twice (whichever copy saw the window complete first
+                            // would finish it, and the other would wait for it forever)
+                            B = PW{};
+                            if (!last) {
+                                mtp.set_source_R(V1(A).final_R(0));
+                                if (mtp_non_p2p && V1(A).final_R_host() != nullptr) mtp.set_source_R_host(V1(A).final_R_host());
+                                // (lazy: A's drafts; B's row 0 and drafts follow a step at a time while they can be used)
+                                chain_n = lazy ? std::max(1, S_mtp - 1) : strata::kernels::kVerifyNarrowT - 1;
+                                ++pl_chains;
+                                pl_steps += chain_n;
+                                if (!mtp.chain_launch(A.T, outp.data(), A.p, a, nullptr, 0, chain_n, chain_n, err))
+                                    return die(err);
+                                chain_kind = 2;
+                                tre("CL", A.seq, 2);
+                                early_used = false;
+                                b_done = false;
+                                PW nA;
+                                nA.seq = A.seq + 1;
+                                nA.p = A.p + a + 1;
+                                nA.tok[0] = outp[(size_t) a];
+                                A = nA;
+                            }
                         }
                     }
                     // --adapt-async: the verdict's tick, once the drafter's chain is launched (off its critical path)
