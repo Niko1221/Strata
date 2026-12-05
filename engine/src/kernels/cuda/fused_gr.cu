@@ -2544,8 +2544,12 @@ using s26ts::tsum_token;
 using s26ts::tsum_lane;
 using s26ts::pow2_ceil;
 // gr_down_q8_kernel / gr_up_q8_kernel with every per-token warp sum done as one transposed butterfly per row (tsum)
-template <int T, int RPW = Q8_RPW, bool PFS = false>
-__global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
+// M = GrMultiW (cuda wide64, a build wider than 16): one launch for several slices of T tokens, blockIdx.z the slice,
+// every CTA the slice kernel's code on its own tokens (z0 = 0 for GrMulti: the code of before)
+template <int T, int RPW = Q8_RPW, bool PFS = false, class M = GrMulti>
+__global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(M m, float* __restrict__ part, float* __restrict__ ssg) {
+    constexpr bool kZ = !std::is_same<M, GrMulti>::value;
+    const int z0 = kZ ? (int) blockIdx.z * T : 0;
     constexpr int P = pow2_ceil(T);
     constexpr int RG_ = LR / (WARPS * RPW);
     __shared__ __align__(16) float xs[T][Q8_KC];
@@ -2587,7 +2591,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
             float gwk[T];
 #pragma unroll
             for (int k = 0; k < T; ++k) {
-                const FusedGrArgs& a = m.a[k];
+                const FusedGrArgs& a = m.a[z0 + k];
                 rr[k] = *reinterpret_cast<const float4*>(a.R + col);
                 gn[k] = *reinterpret_cast<const float4*>(a.w_norm + col);
                 gwk[k] = 0.0f;
@@ -2599,7 +2603,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
 #pragma unroll
             for (int k = 0; k < T; ++k) {
                 float4 r = rr[k];
-                if (m.a[k].apply) {
+                if (m.a[z0 + k].apply) {
                     const float4 b = bb[k];
                     r.x = fmaf(b.x, gwk[k], r.x); r.y = fmaf(b.y, gwk[k], r.y);
                     r.z = fmaf(b.z, gwk[k], r.z); r.w = fmaf(b.w, gwk[k], r.w);
@@ -2612,7 +2616,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
     } else {
 #pragma unroll
     for (int k = 0; k < T; ++k) {
-        const FusedGrArgs& a = m.a[k];
+        const FusedGrArgs& a = m.a[z0 + k];
         const float gw = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
         for (int i = t; i < Q8_KC / 4; i += THREADS) {
             const int col = kc * Q8_KC + 4 * i;
@@ -2636,7 +2640,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
     if (rg == 0 && t < T) {
         float s = 0.0f;
         for (int w = 0; w < WARPS; ++w) s += red[w][t];
-        ssg[t * Q8_NKC + kc] = s;
+        ssg[(z0 + t) * Q8_NKC + kc] = s;
     }
     if (nrows == 0) return;
 #pragma unroll
@@ -2665,7 +2669,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
         }
         const int prow = inj ? LR + warp : row0 + r;
         const float v = tsum<P>(acc, lane);
-        if (owner) part[((size_t) tk * Q8_NKC + kc) * PR + prow] = v;
+        if (owner) part[((size_t) (z0 + tk) * Q8_NKC + kc) * PR + prow] = v;
     }
 }
 
@@ -5164,7 +5168,10 @@ static void launch_q8_w64(const GrMultiW& m, float* part, float* ssg, cudaStream
     float* lo_d = ssg + (size_t) T * Q8_NKC;
     int8_t* lo_q = reinterpret_cast<int8_t*>(lo_d + (size_t) T * NB_UP);
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
-    for (int s = 0; s < T; s += 8) {
+    // the whole slices of 8 in ONE launch (blockIdx.z the slice: 72 CTAs a slice filled less than the card), then the rest
+    const int nz = T / 8;
+    gr_down_q8_fast_kernel<8, 4, true, GrMultiW><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC, nz), THREADS, 0, st>>>(m, part, ssg);
+    for (int s = nz * 8; s < T; s += 8) {
         const int ts = T - s < 8 ? T - s : 8;
         GrMulti ms;
         for (int k = 0; k < ts; ++k) ms.a[k] = m.a[s + k];
