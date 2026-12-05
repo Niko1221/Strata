@@ -986,9 +986,9 @@ __device__ __forceinline__ void eval_kchunk_tc_smem(
 //     mma.m16n8k32.s8 (or two m16n8k16 for Q6_K) per 8-token tile!
 //   - Epilogue: single warp-reduction across the 8 warps at the very end of the K loop!
 template <int GTYPE, int NTILES>
-__global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
+__device__ __forceinline__ void dense_i8_tc_decode_ksplit_body(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
-    int n_in, int n_out, int T) {
+    int n_in, int n_out, int T, unsigned local_block) {
 #if STRATA_DENSE_I8_SM80
     constexpr int MAX_T = NTILES * 8;
     constexpr int MAX_U32 = chunk_u32_of<GTYPE>();
@@ -998,7 +998,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
     const int g = lane >> 2;     // 0..7
     const int tig = lane & 3;    // 0..3
 
-    const int r_base = (int) blockIdx.x * 16;
+    const int r_base = (int) local_block * 16;
     const int r0 = r_base + g;
     const int r1 = r_base + 8 + g;
     const bool v0 = r0 < n_out;
@@ -1444,7 +1444,30 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
     }
 #else
     (void) weights; (void) xq; (void) y; (void) n_in; (void) n_out; (void) T;
+    (void) local_block;
 #endif
+}
+
+template <int GTYPE, int NTILES>
+__global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
+    const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
+    int n_in, int n_out, int T) {
+    dense_i8_tc_decode_ksplit_body<GTYPE, NTILES>(weights, xq, y, n_in, n_out, T, blockIdx.x);
+}
+
+template <int GTYPE, int NTILES>
+__global__ void __launch_bounds__(256) dense_i8_tc_decode_stack_kernel(
+    const Q81Block* __restrict__ xq, DenseI8TcStackTarget a, DenseI8TcStackTarget b,
+    DenseI8TcStackTarget c, unsigned b0, unsigned b1, int n_in, int T) {
+    unsigned idx = blockIdx.x;
+    DenseI8TcStackTarget target = a;
+    if (idx >= b0) {
+        idx -= b0;
+        target = b;
+        if (idx >= b1) { idx -= b1; target = c; }
+    }
+    dense_i8_tc_decode_ksplit_body<GTYPE, NTILES>(static_cast<const uint8_t*>(target.weights), xq,
+                                                 target.y, n_in, target.n_out, T, idx);
 }
 
 // ---- Decode / Verify Kernel (legacy multi-warp, unused when ksplit runs) ----
@@ -1751,6 +1774,57 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
         }
     };
 
+    switch (ggml_type) {
+        case kTypeQ8_0: launch(std::integral_constant<int, kTypeQ8_0>{}); break;
+        case kTypeQ2_K: launch(std::integral_constant<int, kTypeQ2_K>{}); break;
+        case kTypeQ3_K: launch(std::integral_constant<int, kTypeQ3_K>{}); break;
+        case kTypeQ4_K: launch(std::integral_constant<int, kTypeQ4_K>{}); break;
+        case kTypeQ5_K: launch(std::integral_constant<int, kTypeQ5_K>{}); break;
+        case kTypeQ6_K: launch(std::integral_constant<int, kTypeQ6_K>{}); break;
+        case kTypeIQ3_XXS: launch(std::integral_constant<int, kTypeIQ3_XXS>{}); break;
+        case kTypeIQ4_NL: launch(std::integral_constant<int, kTypeIQ4_NL>{}); break;
+        case kTypeIQ3_S: launch(std::integral_constant<int, kTypeIQ3_S>{}); break;
+        case kTypeIQ4_XS: launch(std::integral_constant<int, kTypeIQ4_XS>{}); break;
+        default: return false;
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool dense_i8_tc_mmvq_stack(int ggml_type, const void* x_q8_1, const DenseI8TcStackTarget* targets,
+                             int n_targets, int n_in, int T, void* stream) {
+    if (!dense_i8_tc_supported() || !dense_i8_tc_type_ok(ggml_type) || !x_q8_1 || !targets ||
+        n_targets < 2 || n_targets > 3 || n_in <= 0 || T < 1 || T > 32) return false;
+    const int align_k = (ggml_type == kTypeQ8_0 || ggml_type == kTypeIQ4_NL) ? 32 : 256;
+    if (n_in % align_k != 0) return false;
+    unsigned blocks[3] = {};
+    for (int i = 0; i < n_targets; ++i) {
+        const int n_out = targets[i].n_out;
+        if (!targets[i].weights || !targets[i].y || n_out <= 0) return false;
+        const uintptr_t out = reinterpret_cast<uintptr_t>(targets[i].y);
+        const uint64_t bytes = (uint64_t) T * (unsigned) n_out * sizeof(float);
+        if (bytes > UINTPTR_MAX - out) return false;
+        for (int j = 0; j < i; ++j) {
+            const uintptr_t prev = reinterpret_cast<uintptr_t>(targets[j].y);
+            const uint64_t prev_bytes = (uint64_t) T * (unsigned) targets[j].n_out * sizeof(float);
+            if (out < prev + prev_bytes && prev < out + bytes) return false;
+        }
+        blocks[i] = (unsigned) (((uint64_t) n_out + 15) / 16);
+    }
+    const unsigned grid = blocks[0] + blocks[1] + blocks[2];
+    const DenseI8TcStackTarget empty{};
+    const DenseI8TcStackTarget third = n_targets == 3 ? targets[2] : empty;
+    const auto* xq = static_cast<const Q81Block*>(x_q8_1);
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    auto launch = [&](auto type_tag) {
+        constexpr int GT = decltype(type_tag)::value;
+#define STRATA_TC_STACK(N) dense_i8_tc_decode_stack_kernel<GT, N><<<grid, 256, 0, s>>>( \
+    xq, targets[0], targets[1], third, blocks[0], blocks[1], n_in, T)
+        if (T <= 8) { STRATA_TC_STACK(1); }
+        else if (T <= 16) { STRATA_TC_STACK(2); }
+        else if (T <= 24) { STRATA_TC_STACK(3); }
+        else { STRATA_TC_STACK(4); }
+#undef STRATA_TC_STACK
+    };
     switch (ggml_type) {
         case kTypeQ8_0: launch(std::integral_constant<int, kTypeQ8_0>{}); break;
         case kTypeQ2_K: launch(std::integral_constant<int, kTypeQ2_K>{}); break;

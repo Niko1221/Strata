@@ -327,6 +327,71 @@ void test_prefill_type(int ggml_type, const char* name, int K, int N, int T, boo
     ck(cudaFree(d_ref), "f"); ck(cudaFree(d_got), "f");
 }
 
+void test_stack(int ty, const std::vector<int>& widths, const std::vector<int>& times, cudaStream_t s) {
+    constexpr int K = 2048, MAX_T = 32;
+    std::mt19937 rng(17000u + (unsigned) ty + (unsigned) widths.size());
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> x(MAX_T * K);
+    for (float& value : x) value = nd(rng);
+    float* dx = nullptr;
+    void* xq = nullptr;
+    ck(cudaMalloc(&dx, x.size() * sizeof(float)), "stack x");
+    ck(cudaMalloc(&xq, 4 * strata::kernels::native_q8_1_bytes(K, 8)), "stack xq");
+    ck(cudaMemcpy(dx, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "stack x H2D");
+    for (int t = 0; t < MAX_T; t += 8)
+        strata::kernels::native_quantize_q8_1(dx + t * K,
+            static_cast<uint8_t*>(xq) + t * strata::kernels::native_q8_1_bytes(K, 1), K, 8, s);
+    std::vector<void*> weights(widths.size());
+    std::vector<float*> ref(widths.size()), got(widths.size());
+    std::vector<strata::kernels::DenseI8TcStackTarget> targets(widths.size());
+    for (size_t i = 0; i < widths.size(); ++i) {
+        std::vector<uint8_t> w;
+        fill_weights(ty, K, widths[i], w, rng);
+        ck(cudaMalloc(&weights[i], w.size()), "stack weight");
+        ck(cudaMemcpy(weights[i], w.data(), w.size(), cudaMemcpyHostToDevice), "stack weight H2D");
+        ck(cudaMalloc(&ref[i], (size_t) MAX_T * widths[i] * sizeof(float)), "stack ref");
+        ck(cudaMalloc(&got[i], (size_t) MAX_T * widths[i] * sizeof(float)), "stack got");
+        targets[i] = {weights[i], got[i], widths[i]};
+    }
+    auto overlap = targets;
+    overlap[1].y = overlap[0].y + 1;
+    if (strata::kernels::dense_i8_tc_mmvq_stack(ty, xq, overlap.data(), (int) overlap.size(), K, 1, s) ||
+        strata::kernels::dense_i8_tc_mmvq_stack(ty, xq, targets.data(), 1, K, 1, s) ||
+        strata::kernels::dense_i8_tc_mmvq_stack(ty, xq, targets.data(), 4, K, 1, s)) {
+        std::fprintf(stderr, "FAIL stack accepted invalid targets\n");
+        std::exit(1);
+    }
+    for (int T : times) {
+        for (size_t i = 0; i < widths.size(); ++i)
+            for (int first = 0; first < T; first += 16) {
+                const int count = std::min(16, T - first);
+                const void* x_start = static_cast<const uint8_t*>(xq) + first * strata::kernels::native_q8_1_bytes(K, 1);
+                if (!strata::kernels::dense_i8_tc_mmvq(ty, weights[i], x_start, ref[i] + (size_t) first * widths[i], K, widths[i], count, s)) std::exit(1);
+            }
+        const bool launched = strata::kernels::dense_i8_tc_mmvq_stack(ty, xq, targets.data(),
+                                                                      (int) targets.size(), K, T, s);
+        if (!launched) {
+            std::fprintf(stderr, "FAIL stack dispatch type=%d T=%d\n", ty, T);
+            std::exit(1);
+        }
+        ck(cudaStreamSynchronize(s), "stack sync");
+        for (size_t i = 0; i < widths.size(); ++i) {
+            std::vector<float> a((size_t) T * widths[i]), b(a.size());
+            ck(cudaMemcpy(a.data(), ref[i], a.size() * sizeof(float), cudaMemcpyDeviceToHost), "stack ref D2H");
+            ck(cudaMemcpy(b.data(), got[i], b.size() * sizeof(float), cudaMemcpyDeviceToHost), "stack got D2H");
+            if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0) {
+                std::fprintf(stderr, "FAIL stack bits type=%d T=%d target=%zu width=%d\n", ty, T, i, widths[i]);
+                std::exit(1);
+            }
+        }
+    }
+    for (size_t i = 0; i < widths.size(); ++i) {
+        ck(cudaFree(weights[i]), "stack free weight"); ck(cudaFree(ref[i]), "stack free ref");
+        ck(cudaFree(got[i]), "stack free got");
+    }
+    ck(cudaFree(dx), "stack free x"); ck(cudaFree(xq), "stack free xq");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -338,6 +403,12 @@ int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
     cudaStream_t s = nullptr;
     ck(cudaStreamCreate(&s), "stream");
+    for (int ty : {8, 20}) {
+        test_stack(ty, {8192, 4096}, {9, 16, 32}, s);
+        test_stack(ty, {8192, 512, 512}, {9, 16, 32}, s);
+    }
+    test_stack(8, {512, 512}, {16, 32}, s);
+    test_stack(8, {17, 31, 17}, {1, 8, 9, 16, 17, 24, 25, 32}, s);
 
     const std::pair<int, const char*> types[] = {
         {8, "Q8_0"}, {10, "Q2_K"}, {11, "Q3_K"}, {12, "Q4_K"}, {13, "Q5_K"},
