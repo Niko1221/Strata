@@ -56,7 +56,7 @@ int main(int argc, char** argv) {
                 ikn = cx.alloc(4 * ID), cs = cx.alloc(8 * (size_t)(MAXC + 16) * 32), qcur = cx.alloc(4 * MAXT * QH * QD),
                 qidx = cx.alloc(4 * MAXT * IH * ID), kq = cx.alloc((size_t)MAXC * QKV * QD), vq = cx.alloc((size_t)MAXC * QKV * QD),
                 ksc = cx.alloc(2 * (size_t)MAXC * QKV * 4), vsc = cx.alloc(2 * (size_t)MAXC * QKV * 4), tail = cx.alloc(4 * 4 * ID),
-                dead = cx.alloc(4 * ID), pooled = cx.alloc(4 * (size_t)MB * ID), scores = cx.alloc(4 * (size_t)MAXT * MB),
+                dead = cx.alloc(4 * ID), pooled = cx.alloc(2 * (size_t)MB * ID), scores = cx.alloc(4 * (size_t)MAXT * MB),
                 ids = cx.alloc(4 * MAXT * BUDGET), part = cx.alloc(4 * (size_t)MAXT * 2 * NCH * QH * (QD + 2)),
                 xp = cx.alloc(4 * (4 * MAXT * QH * QD + MAXT * QH * QD / 16));
     ref::Rng r(23);
@@ -213,10 +213,10 @@ int main(int argc, char** argv) {
                 m[i] = (((ik.as<float>()[(4 * b) * ID + i] + ik.as<float>()[(4 * b + 1) * ID + i]) +
                          ik.as<float>()[(4 * b + 2) * ID + i]) + ik.as<float>()[(4 * b + 3) * ID + i]) * 0.25f;
             normrope(m.data(), ikn.as<float>(), ID, 4 * b, true, o);
-            for (int i = 0; i < ID; ++i) ep.add(pooled.as<float>()[b * ID + i], o[i]);
+            for (int i = 0; i < ID; ++i) ep.add(h2f(pooled.as<uint16_t>()[b * ID + i]), o[i]);
         }
         // int8 quantization error is ~1/254 of max|x| per group: the KV check is a quantization tolerance
-        const bool ok = eq.l2() < 1e-5 && ei.l2() < 1e-5 && ep.l2() < 1e-5 && ekv.l2() < 6e-3;
+        const bool ok = eq.l2() < 1e-5 && ei.l2() < 1e-5 && ep.l2() < 1e-3 && ekv.l2() < 6e-3;
         fails += !ok;
         std::printf("prep: q rel L2 %.2e, indexer q %.2e, pooled keys %.2e, K int8 (vs float) %.2e  %s\n", eq.l2(),
                     ei.l2(), ep.l2(), ekv.l2(), ok ? "PASS" : "FAIL");
@@ -228,11 +228,13 @@ int main(int argc, char** argv) {
         for (int t = 0; t < NT; ++t) {
             const int n_kv = P + t + 1, n_bid = n_kv / 4;
             for (int b = 0; b <= n_bid; ++b) {
-                const float* key = b == n_bid ? dead.as<float>() : pooled.as<float>() + b * ID;
                 double s = 0;
                 for (int h = 0; h < IH; ++h) {
                     double d = 0;
-                    for (int i = 0; i < ID; ++i) d += (double)qidx.as<float>()[(t * IH + h) * ID + i] * key[i];
+                    for (int i = 0; i < ID; ++i) {
+                        const double kv = (b == n_bid) ? (double)dead.as<float>()[i] : (double)h2f(pooled.as<uint16_t>()[b * ID + i]);
+                        d += (double)qidx.as<float>()[(t * IH + h) * ID + i] * kv;
+                    }
                     s += std::max(d, 0.0);
                 }
                 if (b == n_bid && (n_kv & 3)) {
