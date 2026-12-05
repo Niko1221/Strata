@@ -262,11 +262,11 @@ class StrataFlagTable(unittest.TestCase):
     def test_the_default_table_writes_only_the_flags_the_engine_takes_today(self):
         self.assertEqual(F.STRATA_BUILD_FLAGS["model"], "--model")
         self.assertEqual(F.STRATA_BUILD_FLAGS["ctx"], "--max-ctx")
-        self.assertEqual({k: v for k, v in F.STRATA_BUILD_FLAG_READY.items() if k in ("mtp", "vision", "loop")}, {"mtp": True, "vision": True, "loop": True})   # vision: 0.2.28, the engine reads Vision.strata (the Control asks `--features`); mtp: Q4-CORE's MTP work (#53/#56): `--mtp <MTP.strata> --spec 2`; loop: Q4-LOOP's engine takes it (INT #45); LOOP_READY decides whether it is offered
+        self.assertEqual({k: v for k, v in F.STRATA_BUILD_FLAG_READY.items() if k in ("mtp", "vision", "loop")}, {"mtp": True, "vision": False, "loop": True})   # mtp: Q4-CORE's MTP work (#53/#56): `--mtp <MTP.strata> --spec 2`; loop: Q4-LOOP's engine takes it (INT #45); LOOP_READY decides whether it is offered
         args = F.engine_args("/m/Qwen4-35B-A3B-Compact.strata", ple="/m/P.gguf", mtp="/m/M.strata", vision="/m/V.strata", loop="/m/L.safetensors", ctx=8192, device=0)
         self.assertEqual(args, ["--model", "/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "/m/P.gguf", "--max-ctx", "8192", "--device", "0", "--kv", "int8",
-                                "--loop-adapter", "/m/L.safetensors", "--loop-passes", "2", "--vision", "/m/V.strata", "--mtp", "/m/M.strata", "--spec", "2"])      # nothing the engine would reject with exit 2; --kv int8 because its own default is fp16; Loop is Q4-LOOP's (the engine picks the coda); the draft layer K = 2
-        for flag in ("--native", "--ctx", "--embed-host"):
+                                "--loop-adapter", "/m/L.safetensors", "--loop-passes", "2", "--mtp", "/m/M.strata", "--spec", "2"])      # nothing the engine would reject with exit 2; --kv int8 because its own default is fp16; Loop is Q4-LOOP's (the engine picks the coda); the draft layer K = 2
+        for flag in ("--native", "--ctx", "--vision", "--embed-host"):
             self.assertNotIn(flag, args)
         self.assertEqual(F.mtp_engine_args("/m/M.strata", "auto"), ["--mtp", "/m/M.strata", "--spec", "2"])          # a .strata build: the engine takes the draft layer (Q4-CORE #53/#56)
         self.assertEqual(F.mtp_engine_args("/m/rt", "auto", gguf=True), ["--mtp", "/m/rt", "--spec", "3", "--spec-min-p", "0.5"])          # K defaults to 3
@@ -282,7 +282,7 @@ class StrataFlagTable(unittest.TestCase):
 
     def test_the_readiness_helpers(self):
         self.assertEqual([F.mtp_ready(b) for b in ("Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "Nope")], [True, True, True, True, False])
-        self.assertEqual([F.vision_ready(b) for b in ("Compact", "Ultra", "UD-Q4_K_XL")], [True, True, True])
+        self.assertEqual([F.vision_ready(b) for b in ("Compact", "Ultra", "UD-Q4_K_XL")], [False, False, True])
         with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"mtp": False, "vision": True}):
             self.assertTrue(F.vision_ready("Ultra") and not F.mtp_ready("Compact"))
             self.assertIn("draft layer", F.coming_note("Compact", "cuda"))

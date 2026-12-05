@@ -77,7 +77,7 @@ class Programs(unittest.TestCase):
         self.assertTrue(F.mtp_ready("Compact", "cuda"))                                   # the standalone host takes `--mtp <MTP.strata> --spec 2` too (Q4-CORE #53/#56)
         self.assertTrue(F.mtp_ready("Compact"))
         self.assertTrue(F.mtp_ready(F.GGUF_BUILD, "cuda"))
-        self.assertTrue(F.vision_ready("Compact"))                                         # the standalone host reads pictures since 0.2.28 (Vision.strata in the engine; the Control asks `--features`)
+        self.assertFalse(F.vision_ready("Compact"))                                       # the standalone host reads no pictures yet
         self.assertTrue(F.vision_ready("Compact", "metal"))                               # a Mac tier: Vision.strata converted to the mmproj
         self.assertTrue(F.vision_ready(F.GGUF_BUILD))
         self.assertTrue(F.loop_ready("Compact", "metal"))                                 # Loop on a Mac tier: `strata` with --loop-adapter / --loop-passes / --loop-coda (INT #54); MTP stays on

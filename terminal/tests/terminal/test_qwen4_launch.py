@@ -218,7 +218,7 @@ class Adopt(unittest.TestCase):
         self.assertEqual(cfg[F.MTP_CONFIG_KEY], str(self.folder / F.MTP_FILE))            # the engine takes the draft layer since Q4-CORE's MTP work: the key, never a flag in "args"
         self.assertNotIn("--mtp", cfg["args"])
         self.assertEqual(value(cfg["args"], "--model"), str(self.folder / "Qwen4-35B-A3B-Balanced.strata"))
-        self.assertIn("--vision", cfg["args"])                                           # 0.2.28: the standalone engine reads Vision.strata: the flag comes with the model
+        self.assertNotIn("--vision", cfg["args"])
 
     @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_the_config_names_the_files_the_engine_and_the_defaults(self):
@@ -732,7 +732,7 @@ class StrataFlagsComing(unittest.TestCase):
         with_keys = {**self.base, F.MTP_CONFIG_KEY: "C:/m/M.strata", F.MTP_MODE_KEY: "auto", "args": [*self.base["args"], "--vision", "C:/m/V.strata", "--mtp", "C:/m/M.strata"]}
         cfg = R.derive_config(with_keys, S.LaunchSettings(family=FAM, mtp="on", vision="on"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
         self.assertEqual(cfg[F.MTP_CONFIG_KEY], "C:/m/M.strata")                  # the draft layer is ready on the standalone host: the key stays
-        self.assertIn("--vision", cfg["args"])                                    # 0.2.28: pictures are ready on the standalone host: the flag stays (the Control asks --features at the start)
+        self.assertNotIn("--vision", cfg["args"])                                 # pictures are not
         with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"mtp": False}):
             old = R.derive_config(with_keys, S.LaunchSettings(family=FAM, mtp="on", vision="on"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
         for key in (F.MTP_CONFIG_KEY, F.MTP_MODE_KEY):
@@ -742,7 +742,6 @@ class StrataFlagsComing(unittest.TestCase):
         self.assertEqual(kept[F.MTP_CONFIG_KEY], "C:/m/M.strata")
         self.assertIn("--vision", kept["args"])
 
-    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"vision": False})          # an engine package from before the picture reader (0.2.28 reads them): the "coming" note
     def test_the_notices_say_it_is_coming(self):
         cards = [{"vendor": "nvidia", "arch": 89, "vram_gb": 24}]
         out = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
