@@ -2710,6 +2710,8 @@ struct DevInfo {
     int occ_kq = 1;     // their blocks per multiprocessor (their own, as occ_q50)
     bool kq8 = false;   // with kq: the Q8_0 down kernels are set up too (A2; UD-Q4_K_XL's five Q8_0-down layers)
     int occ_kq8 = 1;
+    bool kqd = false;   // with kq (D_ROWS_K % 256 == 0, e.g. q4_lite n_ff=512): Q5_K / Q6_K down kernels
+    int occ_kq5k = 1, occ_kq6k = 1;
     bool q8d = false;   // sm_80+ with STRATA_PF_FUSED_Q8D=1: the same Q8_0 down kernels behind an i-quant gate/up (opt-in, phase 4; their occupancy is occ_kq8)
     bool q8gu = false;  // sm_80+ with STRATA_PF_FUSED_Q8GU=1: the Q8_0 gate/up kernels, and the Q8_0 down ones behind them (opt-in, phase 4)
     int occ_q8gu = 1;   // the Q8_0 gate/up kernels' blocks per multiprocessor (the down keeps occ_kq8)
@@ -3003,6 +3005,16 @@ const DevInfo& dev_info() {
         // (A2) the Q8_0 down behind a K-quant gate/up: int8 codes and one scale per 32 values, no minimum (load_unit / convert<T_Q8_0>);
         // its own occupancy, and a failed setup leaves those layers on MMQ
         if (int o5 = 1 << 20; setup_one<T_Q8_0, false>(o5)) { d.kq8 = true; d.occ_kq8 = o5; }
+#if !defined(STRATA_FUSED_GEO_N_EMBD)
+        if constexpr (D_ROWS_K % 256 == 0) {
+            int o5k = 1 << 20, o6k = 1 << 20;
+            if (setup_one<T_Q5_K, false>(o5k) && setup_one<T_Q6_K, false>(o6k)) {
+                d.kqd = true;
+                d.occ_kq5k = o5k;
+                d.occ_kq6k = o6k;
+            }
+        }
+#endif
     }
     // STRATA_PF_FUSED_Q8D=1 (opt-in on CUDA, off by default): the Q8_0 down behind an i-quant gate/up on the same Q8_0 down instances as
     // A2's.  The Q8_0 down reads no code sums (has_min is false), so the i-quant gate/up epilogue's H feeds it unchanged.  The occupancy is
@@ -3245,6 +3257,7 @@ bool d_covered_on(int t, const DevInfo& d) {
 #else
     if (t == T_Q5_0) return d.q50;   // STRATA_PF_FUSED_Q50=1 and its kernels set up (dev_info)
     if (t == T_Q5_1) return d.kq;    // STRATA_PF_FUSED_KQ=1 (behind a K-quant gate/up only: native_supported)
+    if (t == T_Q5_K || t == T_Q6_K) return d.kqd;   // K-quant downs when D_ROWS_K % 256 == 0 (e.g. q4_lite n_ff=512)
     if (t == T_TQK7 || t == T_TQ2_T) return d.tq;   // STRATA_PF_FUSED_TQ=1 (behind a trellis gate/up only: native_supported)
     if (t == T_NVFP4) return d.nvfp4;               // (behind an NVFP4 gate/up only: native_supported)
     if (t == T_Q8_0) return d.kq8 || d.q8d || d.q8gu || d.q6k;   // STRATA_PF_FUSED_KQ=1, A2 (behind a K-quant gate/up), STRATA_PF_FUSED_Q8D=1 (behind an i-quant one), _Q8GU=1 (behind a Q8_0 one) or _Q6K=1 (behind a Q6_K one): native_supported
@@ -3526,9 +3539,11 @@ bool native_supported(int gu_type, int d_type) {
         const DevInfo& d = dev_info();
         return gu_type != T_Q2_0 && d.ok && d.q8d && (!d.t75 || (d.t75_set & t75_bit(gu_type, true)) != 0) && d.occ_nt <= 0 && !d.ws;
     }
-    if (gu_type == T_Q4_K || gu_type == T_Q5_K || d_type == T_Q5_1 || d_type == T_Q8_0) {
+    if (gu_type == T_Q4_K || gu_type == T_Q5_K || d_type == T_Q5_1 || d_type == T_Q8_0 || d_type == T_Q5_K || d_type == T_Q6_K) {
         const DevInfo& d = dev_info();
-        return (gu_type == T_Q4_K || gu_type == T_Q5_K) && (d_type == T_Q5_1 || (d_type == T_Q8_0 && d.kq8)) && d.ok && d.kq &&
+        const bool kq_down_ok = d_type == T_Q5_1 || (d_type == T_Q8_0 && d.kq8) ||
+                                ((d_type == T_Q5_K || d_type == T_Q6_K) && d.kqd);
+        return (gu_type == T_Q4_K || gu_type == T_Q5_K) && kq_down_ok && d.ok && d.kq &&
                d.occ_nt <= 0 && !d.ws;
     }
     // CUDA, a Q5_0 down (phase 4 step 1, opt-in): with STRATA_PF_FUSED_Q50=1 such a layer takes the fused kernels on any sm_80+ card
@@ -3912,7 +3927,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     }
     // the launch's gate/up kernel is a staging instance: the tile rule then takes 128 rows (the gate/up is about two thirds of the layer; a down that is not staged, Q2_0 or Q8_0 or Q5_0,
     // still ran faster in the 128-row tile with it: IQ3_S / Q2_0 on the RTX A4000, RESULTS-P4-SM.md S1).  Either kernel staged: the blob check.
-    const bool staged = sw_on(g.gu_type, true), wide = g.gu_type == T_Q6_K || g.gu_type == T_Q8_0;   // wide: the Q6_K / Q8_0 gate/up class of the sm_86 tile line (40+ SMs)
+    const bool staged = sw_on(g.gu_type, true), wide = strata::prefill::fused_tile::wide_pair(g.gu_type, g.d_type);   // wide: Q6_K/Q8_0 gate/up and K-quant Q5_K/Q6_K down pairs
     const int ww = launch_ww(b, g, n, n_expert, staged, wide, strata::prefill::fused_tile::kq_flash_kind(g.gu_type, g.d_type));   // (the staging check inside: a launch that fails it takes the unstaged 64-row kernel; the last argument: Flash-Next's K-quant pairs)
     // the most 64-row tiles the batch can have (every row in it, plus a partial tile per expert) - the items of the
     // ones inside a larger item end at once
@@ -3935,7 +3950,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     if (g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) {   // STRATA_PF_FUSED_KQ=1 (gu_covered / d_covered_on checked d.kq above); their own occupancy
         const unsigned k_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kq);
         const unsigned k_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kq);
-        if (g.d_type != T_Q5_1 && !(g.d_type == T_Q8_0 && d.kq8)) {
+        const bool kqd_ok = (g.d_type == T_Q5_K || g.d_type == T_Q6_K) && d.kqd;
+        if (g.d_type != T_Q5_1 && !(g.d_type == T_Q8_0 && d.kq8) && !kqd_ok) {
             std::fprintf(stderr, "prefill fused experts (native): K-quant gate/up with down type %d is not covered here\n", g.d_type);
             std::exit(1);
         }
@@ -3946,6 +3962,21 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             const unsigned k8 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kq8);
             launch<T_Q8_0, false>(ww, k8, b, g, tb, ha, src, nullptr, dm, s);
             dbg_sync(s, "down", b, g.gu_type, g.d_type, n, n_expert, ww, k8);
+#if !defined(STRATA_FUSED_GEO_N_EMBD)
+        } else if constexpr (D_ROWS_K % 256 == 0) {
+            if (g.d_type == T_Q5_K) {
+                const unsigned k5 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kq5k);
+                launch<T_Q5_K, false>(ww, k5, b, g, tb, ha, src, nullptr, dm, s);
+                dbg_sync(s, "down", b, g.gu_type, g.d_type, n, n_expert, ww, k5);
+            } else if (g.d_type == T_Q6_K) {
+                const unsigned k6 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kq6k);
+                launch<T_Q6_K, false>(ww, k6, b, g, tb, ha, src, nullptr, dm, s);
+                dbg_sync(s, "down", b, g.gu_type, g.d_type, n, n_expert, ww, k6);
+            } else {
+                launch<T_Q5_1, false>(ww, k_d, b, g, tb, ha, src, nullptr, dm, s);
+                dbg_sync(s, "down", b, g.gu_type, g.d_type, n, n_expert, ww, k_d);
+            }
+#endif
         } else {
             launch<T_Q5_1, false>(ww, k_d, b, g, tb, ha, src, nullptr, dm, s);
             dbg_sync(s, "down", b, g.gu_type, g.d_type, n, n_expert, ww, k_d);
@@ -4012,7 +4043,7 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
     const DevInfo& d = dev_info();
 #if !defined(__HIPCC__)
     // (no Q5_0 / K-quant / Q5_1 form of the NT = 256 kernels: native_supported keeps those layers off this path)
-    const bool q50 = g.d_type == T_Q5_0 || g.gu_type == T_Q4_K || g.gu_type == T_Q5_K || g.d_type == T_Q5_1 || g.d_type == T_Q8_0 ||
+    const bool q50 = g.d_type == T_Q5_0 || g.gu_type == T_Q4_K || g.gu_type == T_Q5_K || g.d_type == T_Q5_1 || g.d_type == T_Q8_0 || g.d_type == T_Q5_K || g.d_type == T_Q6_K ||
                      is_tq(g.gu_type) || is_tq(g.d_type) || g.gu_type == T_NVFP4;
 #else
     constexpr bool q50 = false;
