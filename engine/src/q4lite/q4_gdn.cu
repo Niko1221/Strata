@@ -202,6 +202,12 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
     }();
     const int T64 = no_chunk ? 0 : N / 64 * 64;
 #endif
+    static const bool rec_pipe = [] { const char* e = std::getenv("STRATA_Q4_GDN_REC"); return e && e[0] == '1'; }();   // opt-in: every token through the sequential pipelined recurrence
+    if (rec_pipe) {
+        strata::prefill::gdn_rec_pipe(st.S, sc.h, sc.gate, sc.beta, sc.oc, N, stream);
+        out_norm_kernel<<<N * s.hv, S, 0, stream>>>(sc.oc, z, w.norm, y, kEps);
+        return launch_ok(err, "gdn_run(rec)");
+    }
     if (T64 > 0) {
         // STRATA_Q4_PF_GDN_TC (0.2.27): the scan on the tensor cores (q4_gdn_tc.cu, sm_80+, f16x3 products); 0 = the FP32 chunk scan below (default until the gates are done)
 #if defined(STRATA_USE_HIP)

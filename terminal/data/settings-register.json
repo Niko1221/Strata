@@ -57626,6 +57626,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_GDN_REC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_gdn.cu",
+     "line": 205,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "7d5e030fd5",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "7d5e030fd5",
+   "last_date": "2026-12-05",
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "strata-q4-lite (prompt batches): 1 runs every GDN token through the sequential pipelined recurrence (gdn_rec_pipe, the main engine's gdn_rec_cols_pipe scheme) instead of the chunked FP32 scan. Radeon 780M, 4K prompt: 28.6 s -> 25.0 s. Other rounding than the chunked scan.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_GDN_TC_TILES",
    "backends": [
     "cuda-hip"
