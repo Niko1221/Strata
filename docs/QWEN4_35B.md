@@ -220,6 +220,32 @@ The server adds `--vision` to the engine's arguments when the section is present
 image: "Top-left: Red / Top-right: Green / Bottom-left: Blue / Bottom-right: Yellow", 1.0 s for encode + answer,
 reader at 916 MB RSS, `images: true` in `/health`.
 
+### GPU reader on a DGX Spark (GB10), with a community GGUF
+
+On a DGX Spark the same `strata-vision` can read pictures on the GPU: set `"gpu": true` in the `vision` section. Measured on one
+NVIDIA DGX Spark (GB10, 128 GB), engine 0.1.74, a community Q4_K_M GGUF of Qwen4-35B-A3B (an "Uncensored" build, split and packed
+as in sections 2 and 3) with its own BF16 `mmproj`, `--kv int8`, `--spec 2`, one user at a time:
+
+```json
+"vision": {
+  "exe": "<engine package>/strata-vision",
+  "mmproj": "<path>/mmproj-BF16.gguf",
+  "model": "<path to the --native trunk view>",
+  "gpu": true, "max_tokens": 1024, "threads": 8
+}
+```
+
+- **Time to first token for a new picture: 0.30-0.43 s** on the GPU reader, 1.6-2.2 s with `"gpu": false`.
+- **Answers:** 20 of 20 correct with thinking off (a bar chart, a text screenshot, shape counting, quadrant colours, three
+  photos, a Traditional-Chinese screenshot, a 150-word description, two pictures in one message; two runs each) and 5 of 5 with thinking on.
+  Six public sample photos (cat, coffee cup, pagoda, flower, cheetah, tower), three runs each: 18 of 18, and 6 of 6 with thinking on.
+- **Decode speed does not change with pictures switched on:** 90.2 against 90.3 tok/s with thinking off, 88.3 against 88.3 with thinking on.
+- **The same picture sent again is read again** (about 0.3 s each time): there is no picture cache.
+- **`model_name` must be a shipped build name** (here `qwen4-35b-a3b-ud-q4_k_xl`), even when `--pack`, `--native` and `--ple-gguf` point at
+  a community file. With another name the server leaves `--vision` out of the engine arguments, so no picture is read.
+
+Per-picture answers and times: [2026-12-05-community-dgx-spark-gb10-qwen4-35b-a3b-pictures](bench-results/2026-12-05-community-dgx-spark-gb10-qwen4-35b-a3b-pictures/README.md).
+
 ### Concurrent read + decode (`STRATA_PIPED_CONCURRENT=1`)
 
 The engine's reader-thread path (`generate.cpp:21161`, documented in BATCHING.md) decodes while a prompt is being
