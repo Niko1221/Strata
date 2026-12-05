@@ -111,7 +111,8 @@ on the Thor yet; `docs/COMMUNITY_BENCHMARKS.md` explains how to add a run.
    here fail the same way from unmodified `main` (they are not Thor regressions): `expert_cache_segmented_test`
    asks the driver to show the freed memory in `cudaMemGetInfo` and Tegra gives the pages back to the shared pool
    without moving that number (the cache's own slot and size checks pass), and `ple_parity` wants a Q2_0 model
-   file as a fixture that is not on this machine.
+   file as a fixture that is not on this machine - and cannot be installed on this architecture, since the Q2_0
+   pack's CPU kernels are x86-only.
 3. The Terminal and Control test suites (`tests/terminal`): the two aarch64 files pass fully (33 tests, the new
    Thor cases among them); the whole folder shows 2426 passed with 65 failures that appear identically on
    unmodified `main` on this machine (environment, not Thor). `tools/test_setup_*.py`: 56 of 61, the 5 the same
@@ -166,8 +167,13 @@ on the Thor yet; `docs/COMMUNITY_BENCHMARKS.md` explains how to add a run.
    `neon_dot_cmp` and `neon_dot_cmp_nonfinite` (the NEON `q8_0` × `q8_0` kernel disagrees with its oracle on this
    CPU - an ARM64 kernel finding, worth its own issue), `expert_cache_segmented_test` (`FAIL VRAM not given back`:
    Tegra returns pages to the shared pool without moving `cudaMemGetInfo`, the cache's own slot and size checks
-   pass), and `ple_parity` (wants a GSQ-RCO Q2_0 GGUF fixture beside the checkout that is not on this machine;
-   unlike its neighbour `ple_iq4nl_dequant_test` it has no `SKIP_RETURN_CODE 77`, so a missing fixture is a failure).
+   pass), and `ple_parity` (its parity oracle is the GSQ-RCO **Q2_0** pack, required at `../Q2_0/…-00002-of-00002.gguf`
+   beside the checkout: that pack is not on this machine, and its CPU kernels are x86-only, so no Thor or Spark can
+   install it. Unlike its neighbour `ple_iq4nl_dequant_test` it has no `SKIP_RETURN_CODE 77` — on purpose, per the
+   comment in `engine/cmake/strata_gpu_engine.cmake` ("a missing input is a hard error INSIDE the test"), so the
+   suite is not green on arm64 by design. Naming it here rather than flipping it to a skip from a community branch;
+   the minimal gate, if maintainers want it, is `SKIP_RETURN_CODE 77` plus a 77 exit for arm64 hosts where the pack
+   cannot exist).
    The November run on the 0.2.15-era branch reported the last two as identical failures from unmodified `main`.
 5. The spill guard (`tools/check_cuda_spills.py`): the sm_110 allowances this branch carries were measured on the
    0.2.15-era engine, and the current engine has grown, so they were re-measured over the fat `sm_121;sm_110`
