@@ -146,6 +146,17 @@ __global__ void append_layers(const float* __restrict__ raw0, long long raw_stri
                      L.dead[i], L.pooled[i], L.block_pos[i], max_cells, theta_scale, freq_scale, corr_low, corr_high,
                      ext_factor, mscale, mtab, rt);
 }
+// cuda (batch c4/c8): several slots' appends in one launch, one block per slot group (blockIdx.x); each block runs the
+// body of its group's own native_qsa_indexer_append_steps call (its rows, positions and buffers, pos_base 0)
+template <bool TAB>
+__global__ void append_slots(QsaIndexerSlots S, int pos_stride, const float* __restrict__ gamma, float epsilon,
+                             float theta_scale, float freq_scale, float corr_low, float corr_high, float ext_factor,
+                             float mscale, const int32_t* __restrict__ mtab, RopeTab rt) {
+    const int i = blockIdx.x;
+    append_body<TAB>(S.raw[i], S.pos[i], pos_stride, S.n_steps[i], 0, gamma, epsilon, S.tail[i], S.dead[i], S.pooled[i],
+                     S.block_pos[i], S.max_cells[i], theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale,
+                     mtab, rt);
+}
 // ---- C-2: the batched append.  The pooled key of a completed block b (its last cell pos = 4b+3), computed with
 // the single append's arithmetic: keys rounded through F16, summed tail[0]+tail[1]+tail[2]+incoming in that order,
 // the RMS norm, gamma, the rotation at pos_base + 4b.  `k(j)` is the key of the block's cell j: a row of this batch
@@ -296,6 +307,40 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
             k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+
+bool native_qsa_indexer_append_slots(const QsaIndexerSlots& g, int pos_stride, const float* gamma, float epsilon,
+                                     const QsaShapes& s, const RopeScaling& scaling, void* stream) {
+    if (g.n < 1 || g.n > QsaIndexerSlots::kMax) return false;
+    if (!stream || s.idx_dim != D || s.idx_block != R || s.n_rot != ROT || !std::isfinite(epsilon) || epsilon <= 0.0f ||
+        rope_scaling_invalid(scaling) != nullptr)
+        throw std::invalid_argument("native QSA indexer (slots): bad geometry or parameters");
+    for (int i = 0; i < g.n; ++i) {   // the per-slot call's checks, slot by slot
+        const int64_t max_cells = g.max_cells[i];
+        if (g.n_steps[i] < 1 || max_cells < 1 || max_cells > INT32_MAX) return false;
+        const std::size_t pos_span = (g.n_steps[i] == 1 || pos_stride <= 0) ? 4 : (std::size_t(g.n_steps[i] - 1) * pos_stride + 1) * 4;
+        const Span spans[] = {{g.raw[i],std::size_t(g.n_steps[i])*D*4},{g.pos[i],pos_span},{gamma,D*4},{g.tail[i],(R-1)*D*4},
+            {g.dead[i],D*4},{g.pooled[i],std::size_t(max_cells/R+1)*D*4},{g.block_pos[i],4}};
+        for (const auto& span : spans) validate(span);
+        for (int a = 0; a < 7; ++a) for (int b = a + 1; b < 7; ++b)
+            if (overlaps(spans[a], spans[b])) throw std::invalid_argument("native QSA indexer buffers overlap");
+        for (int j = 0; j < i; ++j)   // one slot a group: no two blocks write one indexer state
+            if (g.tail[j] == g.tail[i] || g.dead[j] == g.dead[i] || g.pooled[j] == g.pooled[i] || g.block_pos[j] == g.block_pos[i])
+                return false;
+    }
+    const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
+    const RopeKernelArgs k = scaling.kernel_args(ROT);
+    const RopeTab rt = rope_table_for(scaling);
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (rt.cos != nullptr)
+        append_slots<true><<<g.n, THREADS, 0, st>>>(g, pos_stride, gamma, epsilon, theta_scale, k.freq_scale, k.corr_low,
+                                                    k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
+    else
+        append_slots<false><<<g.n, THREADS, 0, st>>>(g, pos_stride, gamma, epsilon, theta_scale, k.freq_scale, k.corr_low,
+                                                     k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    return true;
 }
 
 void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_stride, const int32_t* relative_pos_device,

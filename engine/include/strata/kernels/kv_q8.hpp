@@ -36,6 +36,25 @@ void kv_append_q8_steps(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v
 void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, const int32_t* page_table,
                        const int32_t* step, const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
                        const KvHostPools* host = nullptr);
+/// cuda (batch c4/c8): several slots' kv_append_q8_steps calls (group i: its pools, page table and host copy, ntok[i]
+/// tokens from step[i] / kcur[i] / vcur[i], the strides shared) in one launch.  Each block runs the body of its group's
+/// own call: bitwise the same stores.  false: not taken (no groups, too many, a group without pools or rows, or two
+/// groups on one pool) - the caller keeps its per-slot calls.
+struct KvQ8Groups {
+    static constexpr int kMax = 16;
+    int8_t* k_q[kMax] = {};
+    int8_t* v_q[kMax] = {};
+    uint16_t* k_scale[kMax] = {};
+    uint16_t* v_scale[kMax] = {};
+    const int32_t* table[kMax] = {};
+    const int32_t* step[kMax] = {};
+    const float* kcur[kMax] = {};
+    const float* vcur[kMax] = {};
+    KvHostPools host[kMax] = {};
+    int ntok[kMax] = {};
+    int n = 0;
+};
+bool kv_append_q8_groups(const KvQ8Groups& groups, int step_stride, int cur_stride, const QsaShapes& s, void* stream);
 
 /// Gather step[kStepWidth] cells named by `ids` into FP16 scratch `[id][kv_head][head_dim]`; the grid is sized by
 /// `max_ids` (capacity), the kernel reads the real count from `step`.
