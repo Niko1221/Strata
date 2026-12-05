@@ -561,6 +561,22 @@ def mtp_auto_off_build(build, vram_gib, backend=None) -> str | None:
     return why
 
 
+#: `--vision-reserve-mib 0` where a .strata tier does not fully fit a discrete CUDA card WITH the picture reader (MEASURED 2026-12-05, Windows, RTX 5070 12 GB, CUDA 13.0, engine 0.1.75: the reader keeps 1137 MiB free of experts at
+#: the start by default, Balanced decodes 21.6 tok/s against 28.8 with pictures off and 27.3 on the released 0.1.74, Compact 93.9 against 111.5).  With 0 the engine keeps nothing back: at the first picture the reader's
+#: weights go to the card if they fit, else the CPU encoder reads it.  {build: why}; the cards are the ones below vram_need_gib(build, ctx, vision=True): the whole build and the reader do not fit.
+VISION_RESERVE_ZERO_BUILDS: dict = {b: "its experts do not all fit this card with the picture reader" for b in ("Compact", "Balanced", "Ultra")}
+
+
+def vision_reserve_zero_why(build, vram_gib, backend=None, ctx=None, kv=None, mtp=True) -> str | None:
+    """Why this start passes `--vision-reserve-mib 0` (a .strata tier on a discrete CUDA card that holds less than the Control's own vram_need_gib of the build WITH the picture reader), or None."""
+    why = VISION_RESERVE_ZERO_BUILDS.get(build or "")
+    if not why or str(backend or "").lower() != "cuda" or not vram_gib:
+        return None
+    if float(vram_gib) >= vram_need_gib(build, ctx or DEFAULT_CONTEXT, vision=True, mtp=bool(mtp), kv=kv or "int8"):
+        return None
+    return why
+
+
 def mtp_auto_off_card(card_name) -> str | None:
     """Why Auto leaves the draft layer off on this card (it measured slower there), or None when the card is not in MTP_AUTO_OFF_CARDS."""
     low = str(card_name or "").lower()

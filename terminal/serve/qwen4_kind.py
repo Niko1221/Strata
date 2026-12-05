@@ -296,6 +296,7 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
              if k not in qwen4_family.STRATA_SERVE_GATED
              or (k in qwen4_family.PARALLEL_FLAGS and qwen4_family.parallel_offered(build, cfg.get("backend")))
              or (k == "--ram-reserve-mib" and qwen4_family.ram_reserve_flag_ready())
+             or (k == qwen4_family.VISION_RESERVE_FLAG and pictures_ok and str(cfg.get("backend") or "cuda").lower() == "cuda" and qwen4_family.engine_has("vision"))      # the person's own value; CUDA only (a Mac never gets it)
              or (k == qwen4_family.STRATA_KV_FLAG and qwen4_family.strata_kv_flag_ready() and qwen4_family.kv_flag_wanted(cfg.get("backend")))      # --kv only when the host takes it and this is not a Mac (Metal ignores it)
              or (k in qwen4_family.STRATA_VISION_FLAGS and pictures_ok)}      # --vision FILE only when the table says so AND the engine says vision=1 to `--features` (an older engine exits 2: no pictures, never a failed start)
     while i < len(args):
@@ -352,7 +353,32 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
     if qwen4_family.VRAM_RESERVE_FLAG not in out:                       # a Windows display card (WDDM): 1536 MB kept free, not the engine's 640 (the display driver pages otherwise); a value of the person's stays
         device = out[out.index("--device") + 1] if "--device" in out[:-1] else None
         out += qwen4_family.vram_reserve_args(cfg.get("backend"), device)
-    return _with_parallel(out, cfg, build, announce=announce)
+    return _with_parallel(_with_vision_reserve(out, cfg, build, announce=announce), cfg, build, announce=announce)
+
+
+def _with_vision_reserve(out: list, cfg: dict, build, *, announce: bool = True) -> list:
+    """`--vision-reserve-mib 0` where qwen4_fit.VISION_RESERVE_ZERO_BUILDS says so: pictures are in the start (`--vision`), the engine takes the flag (ENGINE_FEATURE_MIN["vision"]), the card is a discrete NVIDIA one
+    (not GB10 and the like) that holds less than the build with the picture reader.  Nothing else changes; the person's own `--vision-reserve-mib` and `--vision-device cpu` stay as they are.  Not on a Mac or AMD."""
+    from strata_control import qwen4_family, qwen4_fit
+    backend = str(cfg.get("backend") or "cuda").lower()
+    if backend != "cuda" or "--vision" not in out or qwen4_family.VISION_RESERVE_FLAG in out or not qwen4_family.engine_has("vision"):
+        return out
+    if "--vision-device" in out[:-1] and out[out.index("--vision-device") + 1] == "cpu":
+        return out
+    device = out[out.index("--device") + 1] if "--device" in out[:-1] else None
+    if qwen4_family.card_is_unified(device):
+        return out
+    try:
+        ctx = int(out[out.index("--max-ctx") + 1]) if "--max-ctx" in out[:-1] else None
+    except (TypeError, ValueError):
+        ctx = None
+    kv = out[out.index("--kv") + 1] if "--kv" in out[:-1] else None
+    vram = qwen4_family.card_vram_gib(device)
+    if qwen4_fit.vision_reserve_zero_why(build, vram, backend, ctx, kv or "fp16", "--mtp" in out) is None:
+        return out
+    if announce:
+        print("[strata] Qwen4-35B-A3B: this card cannot hold the model and the picture reader together, so nothing is kept free for the reader (--vision-reserve-mib 0): it goes to the card at the first picture if it fits, else the CPU reads it", flush=True)
+    return out + [qwen4_family.VISION_RESERVE_FLAG, "0"]
 
 
 def _requested_parallel(out: list, cfg: dict):

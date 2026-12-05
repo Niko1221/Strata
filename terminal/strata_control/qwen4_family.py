@@ -307,6 +307,21 @@ def parallel_free_gib(vram_gib) -> float:
     return pts[-1][1] + (gb - pts[-1][0]) * 0.96
 
 
+UNIFIED_CARD_WORDS = ("gb10", "gb200", "thor", "tegra", "grace")      # NVIDIA cards that share the memory with the CPU: no discrete video memory to keep free
+
+
+def card_is_unified(device=None) -> bool:
+    """Is the NVIDIA device a shared-memory chip (GB10 and the like: nvidia-smi name)?  False when it cannot be read: a discrete card is what the fit rules assume."""
+    try:
+        from strata_control import engine_component
+        names = engine_component._smi_query("name")
+        index = int(device) if device is not None else 0
+        name = str(names[index] if 0 <= index < len(names) else names[0]).lower()
+        return any(w in name for w in UNIFIED_CARD_WORDS)
+    except Exception:                                         # noqa: BLE001
+        return False
+
+
 def card_vram_gib(device=None, *, models=None) -> float | None:
     """The total video memory (GiB) of the NVIDIA card a start uses (nvidia-smi memory.total, asked once per 30 s through engine_component); None when it cannot be read.  `models`: the lines per card (tests)."""
     if models is None:
@@ -1198,6 +1213,9 @@ RAM_RESERVE_DEFAULT_PROFILE = "work"               # the app's own default of th
 STRATA_BUILD_FLAG_READY["ram_reserve"] = False
 STRATA_SERVE_FLAGS["--ram-reserve-mib"] = 1
 STRATA_SERVE_GATED = (*STRATA_SERVE_GATED, "--ram-reserve-mib")
+VISION_RESERVE_FLAG = "--vision-reserve-mib"           # 0.1.75 and newer (ENGINE_FEATURE_MIN["vision"]): VRAM kept free of experts for the picture reader (-1 auto: its weights + one picture; 0 nothing, the reader goes to the card at the first picture if it fits, else the CPU encoder)
+STRATA_SERVE_FLAGS[VISION_RESERVE_FLAG] = 1
+STRATA_SERVE_GATED = (*STRATA_SERVE_GATED, VISION_RESERVE_FLAG)         # passed only on CUDA, with pictures usable and an engine that has them (qwen4_kind.strata_engine_args); on a Mac it stays what it was: unknown to the table
 #: the small text of the two Computer use buttons for a Qwen4 model (every other family keeps its own words)
 RAM_RESERVE_WORK_HINT = "Keeps 20% of memory free for other programs."
 RAM_RESERVE_PERFORMANCE_HINT = "Keeps 2 GB of memory free for the system."
