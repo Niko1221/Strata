@@ -15985,7 +15985,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2265,
+     "line": 2307,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -16083,7 +16083,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2304,
+     "line": 2346,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -16116,7 +16116,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2303,
+     "line": 2345,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -46275,7 +46275,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2369,
+     "line": 2411,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -46338,7 +46338,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2327,
+     "line": 2369,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -46371,7 +46371,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2326,
+     "line": 2368,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -46404,7 +46404,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2581,
+     "line": 2646,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -46439,7 +46439,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2576,
+     "line": 2641,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -50103,7 +50103,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2370,
+     "line": 2412,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -55745,7 +55745,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2591,
+     "line": 2532,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 2656,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55834,7 +55840,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2545,
+     "line": 2610,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -55873,7 +55879,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2551,
+     "line": 2616,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55907,7 +55913,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2573,
+     "line": 2533,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 2638,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -59983,6 +59995,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QSA_FUSE_GATE_CUDA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 2530,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "CUDA sm_80+: fuse sigmoid output gate and FP16 write into IMMA QSA prompt attention (eliminates FP32 attn round-trip and gate_attn launch).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QSA_FUSE_NR",
    "backends": [
     "cuda-hip"
@@ -60199,7 +60239,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2339,
+     "line": 2381,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -60233,7 +60273,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2517,
+     "line": 2534,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 2581,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
