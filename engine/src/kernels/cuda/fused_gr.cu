@@ -10,6 +10,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include <stdexcept>
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -5087,7 +5088,7 @@ __global__ void __launch_bounds__(256) gr_wide_down_q8_ksplit_kernel(
 }
 
 __global__ void __launch_bounds__(256) gr_wide_norm_q8_kernel(
-    const float* __restrict__ R_base, float* __restrict__ R_out_base,
+    const float* R_base, float* R_out_base,
     const float* __restrict__ bo_base, const float* __restrict__ inj_base, bool apply,
     const float* __restrict__ w_norm, float eps,
     float* __restrict__ rs_base, float* __restrict__ xn_base,
@@ -5143,19 +5144,16 @@ __global__ void __launch_bounds__(256) gr_wide_norm_q8_kernel(
         const int idx = b * 32 + lane;
         const float v = xnp[idx] * r;
         xnp[idx] = v;
-        float amax = fabsf(v);
+        float amax = fabsf(v), sum = v;
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        const float d = amax / 127.0f;
-        const float id = d != 0.0f ? (1.0f / d) : 0.0f;
-        int q = d != 0.0f ? __float2int_rn(v * id) : 0;
-        q = max(-127, min(127, q));
-        int qsum = q;
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) qsum += __shfl_xor_sync(0xffffffffu, qsum, o);
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        const float d = q8_1_finite(q81_div(amax, 127.0f));
+        const int8_t q = q8_1_quant(v, d, amax);
         WideGrQ81Block& dst = xn_q8[(size_t) t * NB_D + (size_t) c * NB_N + b];
-        dst.qs[lane] = (int8_t) q;
-        if (lane == 0) dst.ds = __halves2half2(__float2half_rn(d), __float2half_rn(d * (float) qsum));
+        dst.qs[lane] = q;
+        if (lane == 0) dst.ds = q8_1_ds(d, sum);
     }
 }
 
@@ -5221,19 +5219,16 @@ __global__ void __launch_bounds__(256) gr_wide_silu_q8_kernel(
         const float x = raw / (float) HC;
         const float v = x / (1.0f + __expf(-x));
         lop[idx] = v;
-        float amax = fabsf(v);
+        float amax = fabsf(v), sum = v;
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        const float d = amax / 127.0f;
-        const float id = d != 0.0f ? (1.0f / d) : 0.0f;
-        int q = d != 0.0f ? __float2int_rn(v * id) : 0;
-        q = max(-127, min(127, q));
-        int qsum = q;
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) qsum += __shfl_xor_sync(0xffffffffu, qsum, o);
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        const float d = q8_1_finite(q81_div(amax, 127.0f));
+        const int8_t q = q8_1_quant(v, d, amax);
         WideGrQ81Block& dst = lo_q8[(size_t) t * NB_LR + b];
-        dst.qs[lane] = (int8_t) q;
-        if (lane == 0) dst.ds = __halves2half2(__float2half_rn(d), __float2half_rn(d * (float) qsum));
+        dst.qs[lane] = q;
+        if (lane == 0) dst.ds = q8_1_ds(d, sum);
     }
 }
 
@@ -5259,19 +5254,16 @@ __global__ void __launch_bounds__(256) gr_wide_mix_q8_kernel(
     const float m = s / (float) HC;
     mixed_base[(size_t) t * N + col] = m;
     if (q8_mixed_base != nullptr) {
-        float amax = fabsf(m);
+        float amax = fabsf(m), sum = m;
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        const float d = amax / 127.0f;
-        const float id = d != 0.0f ? (1.0f / d) : 0.0f;
-        int q = d != 0.0f ? __float2int_rn(m * id) : 0;
-        q = max(-127, min(127, q));
-        int qsum = q;
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) qsum += __shfl_xor_sync(0xffffffffu, qsum, o);
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        const float d = q8_1_finite(q81_div(amax, 127.0f));
+        const int8_t q = q8_1_quant(m, d, amax);
         WideGrQ81Block& dst = q8_mixed_base[(size_t) t * NB_N + b];
-        dst.qs[lane] = (int8_t) q;
-        if (lane == 0) dst.ds = __halves2half2(__float2half_rn(d), __float2half_rn(d * (float) qsum));
+        dst.qs[lane] = q;
+        if (lane == 0) dst.ds = q8_1_ds(d, sum);
     }
 }
 
@@ -5286,7 +5278,8 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
         return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 1;
     }();
     if (env == 0 || n_tok <= kFusedGrMaxT || n_tok > 64) return false;
-    if (a[0].q8_down == nullptr || a[0].q8_up == nullptr || !dense_i8_tc_supported()) return false;
+    if (a[0].q8_down == nullptr || a[0].q8_up == nullptr || a[0].lo == nullptr ||
+        (D % 32) != 0 || (LR % 32) != 0 || !dense_i8_tc_supported() || !dense_i8_tc_type_ok(8)) return false;
     const bool apply = a[0].apply;
     const bool has_inj = (a[0].q8_inject != nullptr || a[0].w_inject != nullptr) && a[0].inject_out != nullptr;
     const bool want_q8 = a[0].q8_mixed != nullptr;
@@ -5312,7 +5305,19 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
             wide_gr_ensure_scratch(dev);
     }
     WideGrScratch& scr = g_wide_gr_scr[dev];
-    if (scr.xn_q8 == nullptr) return false;
+    if (scr.xn_q8 == nullptr || scr.lo_q8 == nullptr || scr.u_buf == nullptr) return false;
+    if (cudaPeekAtLastError() != cudaSuccess) return false;
+
+    static const int down_ks_env = [] {
+        const char* v = std::getenv("STRATA_HC_WIDE_DOWN_KS");
+        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 1;
+    }();
+    int dev_cc_maj = 0;
+    const bool use_down_ks = down_ks_env != 0 && scr.down_part != nullptr &&
+                             (((uintptr_t) a[0].q8_down & 15u) == 0) &&
+                             ((D / 32) % (kWideDownKS * 8) == 0) &&
+                             cudaDeviceGetAttribute(&dev_cc_maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                             strata::cc_major_of(dev_cc_maj) >= 8;
 
     auto* xn_q8 = reinterpret_cast<WideGrQ81Block*>(scr.xn_q8);
     auto* lo_q8 = reinterpret_cast<WideGrQ81Block*>(scr.lo_q8);
@@ -5320,22 +5325,15 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
         a[0].R, a[0].R_out, a[0].bo_prev, a[0].inj_prev, apply, a[0].w_norm, a[0].eps,
         a[0].rs, xn_scratch, xn_q8);
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
-    static const int down_ks_env = [] {
-        const char* v = std::getenv("STRATA_HC_WIDE_DOWN_KS");
-        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 1;
-    }();
-    int dev_cc_maj = 0;
-    const bool use_down_ks = down_ks_env != 0 && scr.down_part != nullptr &&
-                             cudaDeviceGetAttribute(&dev_cc_maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                             dev_cc_maj >= 8;
-    if (use_down_ks && (((uintptr_t) a[0].q8_down & 15u) == 0)) {
+    if (use_down_ks) {
         const dim3 gd((unsigned) ((LR + 15) / 16), (unsigned) kWideDownKS);
         if (n_tok <= 16) gr_wide_down_q8_ksplit_kernel<8, 1, 2><<<gd, 256, 0, st>>>(a[0].q8_down, xn_q8, scr.down_part, n_tok);
         else if (n_tok <= 24) gr_wide_down_q8_ksplit_kernel<8, 1, 3><<<gd, 256, 0, st>>>(a[0].q8_down, xn_q8, scr.down_part, n_tok);
         else if (n_tok <= 32) gr_wide_down_q8_ksplit_kernel<8, 1, 4><<<gd, 256, 0, st>>>(a[0].q8_down, xn_q8, scr.down_part, n_tok);
         else gr_wide_down_q8_ksplit_kernel<4, 2, 4><<<gd, 256, 0, st>>>(a[0].q8_down, xn_q8, scr.down_part, n_tok);
     } else {
-        if (!dense_i8_tc_mmvq(8, a[0].q8_down, scr.xn_q8, a[0].lo, D, LR, n_tok, stream)) return false;
+        if (!dense_i8_tc_mmvq(8, a[0].q8_down, scr.xn_q8, a[0].lo, D, LR, n_tok, stream))
+            throw std::runtime_error("fused_gr_q8_wide: dense_i8_tc_mmvq(q8_down) failed after residual update");
     }
     if (has_inj) {
         gr_wide_inject_kernel<<<dim3(HC, (unsigned) n_tok), 256, 0, st>>>(
@@ -5343,7 +5341,8 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
     }
     gr_wide_silu_q8_kernel<<<(unsigned) n_tok, 256, 0, st>>>(a[0].lo, use_down_ks ? scr.down_part : nullptr, n_tok, lo_q8);
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
-    if (!dense_i8_tc_mmvq(8, a[0].q8_up, scr.lo_q8, scr.u_buf, LR, D, n_tok, stream)) return false;
+    if (!dense_i8_tc_mmvq(8, a[0].q8_up, scr.lo_q8, scr.u_buf, LR, D, n_tok, stream))
+        throw std::runtime_error("fused_gr_q8_wide: dense_i8_tc_mmvq(q8_up) failed after residual update");
     gr_wide_mix_q8_kernel<<<dim3(N / 256, (unsigned) n_tok), 256, 0, st>>>(
         xn_scratch, scr.u_buf, a[0].mixed, want_q8 ? reinterpret_cast<WideGrQ81Block*>(a[0].q8_mixed) : nullptr);
     if (out_q8) *out_q8 = want_q8;
