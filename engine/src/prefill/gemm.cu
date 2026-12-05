@@ -823,6 +823,20 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
     return true;
 }
 
+bool Gemm::set_stream(void* stream) {
+#if defined(__HIPCC__)
+    (void) stream;
+    return false;
+#else
+    if (handle_ == nullptr) return false;
+    if (stream == stream_) return true;
+    stream_ = stream;
+    cublasSetStream((cublasHandle_t) handle_, (cudaStream_t) stream);
+    cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes_);
+    return true;
+#endif
+}
+
 void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes) {
     scratch_ = scratch;
     scratch_elems_ = scratch_elems;

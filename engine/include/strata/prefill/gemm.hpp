@@ -78,6 +78,11 @@ public:
     uint16_t* scratch() const { return scratch_; }
     int64_t scratch_elems() const { return scratch_elems_; }
     void* stream() const { return stream_; }
+    /// CUDA: the stream the next calls run on, the cuBLAS handle's with it, and the workspace set again (cublasSetStream
+    /// drops it to the default pool, whose size could change the algorithm cuBLAS picks): the same products, on another
+    /// stream, for a run of GEMMs the caller orders against everything else by events (the prompt experts' FP16 overlap,
+    /// prefill.cpp).  HIP: false, nothing changed.
+    bool set_stream(void* stream);
 
 private:
     void* handle_ = nullptr;

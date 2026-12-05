@@ -40,6 +40,7 @@
 #include "strata/core/mtp.hpp"
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/progress.hpp"
+#include "strata/core/q4_opt.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/stream_watch.hpp"
 #include "strata/platform/aux_cpus.hpp"
@@ -1716,6 +1717,13 @@ struct Prefill::Impl {
     void* fr_scr = nullptr;
     int64_t fr_xq_rows = 0;
     bool fr_xq_carved = false;   // fr_xq (and i8_rec below) are carve's: in the prompt buffers' plan, never cudaFree'd here
+    // The FP16 expert path's overlap (ex_overlap: sm_86 + q4_opt, STRATA_PF_EXP_OVERLAP=0 turns it off): expert j's GEMMs, SwiGLU and
+    // rotation run on ex_gs while the compute stream dequantizes expert j + 1 into the other ring buffer.  ex_dq[q]: "the dequant into
+    // ring buffer q landed" (compute stream); ex_gd[q]: "the GEMMs read ring buffer q" (ex_gs); ex_pend[q]: ex_gd[q] not yet waited for.
+    cudaStream_t ex_gs = nullptr;
+    cudaEvent_t ex_dq[2] = {}, ex_gd[2] = {};
+    bool ex_pend[2] = {false, false};
+    bool ex_tried = false, ex_ok = false;
     bool i8_rec_carved = false;
     // OWN-I8 (STRATA_EXPERT_I8=1, native_expert_i8): kI8RecBytes of device memory - the group tables of one launch (blob pointers, row bounds, the
     // group count); the layer's tokens as q8_1 rows live in fr_xq (the same rows the few-row path quantizes), its scratch is the group's GU rows
@@ -1806,6 +1814,35 @@ struct Prefill::Impl {
         cudaEvent_t ev_in[2] = {}, ev_done[2] = {}, ev_out[2] = {};
     } lm;
 };
+
+namespace {
+// The FP16 expert path's overlap (Impl::ex_*, passed member by member): on in its measured configuration only - CUDA, an sm_86 card, the q4_lite build with the
+// q4_opt changes on - and there unless STRATA_PF_EXP_OVERLAP=0; elsewhere the serial form, byte for byte.  The stream and events are made
+// once, on the first expert that asks; a failure there keeps the serial form.  Same kernels and GEMMs, same order per expert; events order
+// every write and read of the two ring buffers and of Dm: the products are the serial form's, bit for bit.
+bool ex_overlap(cudaStream_t& gs, cudaEvent_t (&dq)[2], cudaEvent_t (&gd)[2], bool& tried, bool& ok_out) {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+    (void) gs; (void) dq; (void) gd; (void) tried; (void) ok_out;
+    return false;
+#else
+    static const bool env_off = [] { const char* v = std::getenv("STRATA_PF_EXP_OVERLAP"); return v != nullptr && v[0] == '0'; }();
+    if (env_off) return false;
+    if (!tried) {
+        tried = true;
+        int d = 0, mj = 0, mn = 0;
+        const bool sm86 = cudaGetDevice(&d) == cudaSuccess && cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                          cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess && mj == 8 && mn == 6;
+        bool ok = sm86 && strata::core::q4_opt_enabled() && cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking) == cudaSuccess;
+        for (int b = 0; ok && b < 2; ++b)
+            ok = cudaEventCreateWithFlags(&dq[b], cudaEventDisableTiming) == cudaSuccess &&
+                 cudaEventCreateWithFlags(&gd[b], cudaEventDisableTiming) == cudaSuccess;
+        cudaGetLastError();
+        ok_out = ok;
+    }
+    return ok_out;
+#endif
+}
+}  // namespace
 
 namespace {
 // the staging pool of a streamed session: every page of one layer (same sequence in init and bytes_needed)
@@ -1917,6 +1954,11 @@ void Prefill::release() {
     if (impl_->p2p_ev) cudaEventDestroy(impl_->p2p_ev);
     if (impl_->copy) cudaStreamDestroy(impl_->copy);
     if (impl_->fr_xq && !impl_->fr_xq_carved) cudaFree(impl_->fr_xq);
+    for (int b = 0; b < 2; ++b) {
+        if (impl_->ex_dq[b]) cudaEventDestroy(impl_->ex_dq[b]);
+        if (impl_->ex_gd[b]) cudaEventDestroy(impl_->ex_gd[b]);
+    }
+    if (impl_->ex_gs) cudaStreamDestroy(impl_->ex_gs);
     if (impl_->fr_rec) cudaFree(impl_->fr_rec);
     if (impl_->fr_scr) cudaFree(impl_->fr_scr);
     if (impl_->i8_rec && !impl_->i8_rec_carved) cudaFree(impl_->i8_rec);
@@ -7547,6 +7589,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // Few-row experts (fewrows.hpp): research switch STRATA_PF_FEWROWS, off unless set
                         static const bool fr_env = fewrows_switch(std::getenv("STRATA_PF_FEWROWS"), gp100_fp16_default(std::getenv("STRATA_PREFILL_MMQ")));
                         bool fr_q_done = false;   // the layer's rows quantized to q8_1 (once per layer)
+                        // the FP16 overlap's join: the compute stream waits for every expert GEMM still on ex_gs - on this block's every
+                        // exit, the layer's end (before the combine or the CPU tail reads Dm) and each error return (so a recovery that syncs
+                        // the compute stream, or a retry writing GU / Dm, never meets GEMMs still running); nothing pending: nothing done
+                        auto ex_join = [&m]() {
+                            for (int b = 0; b < 2; ++b)
+                                if (m.ex_pend[b]) {
+                                    cudaStreamWaitEvent(m.cs, m.ex_gd[b], 0);
+                                    m.ex_pend[b] = false;
+                                }
+                        };
+                        struct ExJoinAtExit { decltype(ex_join)& f; ~ExJoinAtExit() { f(); } } ex_join_at_exit{ex_join};
                         auto compute = [&](size_t j, const uint8_t* blob_dev, int slot, int32_t cslot) -> bool {
                             const int32_t e = order[j];
 #if STRATA_EXPERT_NIBBLE_BUILT
@@ -7815,6 +7868,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 }
                             }
                             const int q = (int) (j % DQ);
+                            const bool ov = ex_overlap(m.ex_gs, m.ex_dq, m.ex_gd, m.ex_tried, m.ex_ok);
+                            if (ov && m.ex_pend[q]) {   // the GEMMs of expert j - 2 read ring buffer q: done before this dequant overwrites it
+                                cudaStreamWaitEvent(m.cs, m.ex_gd[q], 0);
+                                m.ex_pend[q] = false;
+                            }
                             if (lay.native) {
                                 // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
                                 const auto& f = lay.fmt[(size_t) l];
@@ -7830,8 +7888,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
                             const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
                             pt.mark(kPfGemmGU, cs);
+                            // the overlap: everything below on ex_gs after this expert's dequant (and, as the compute stream's
+                            // order, after all the work queued before it); the same kernels and GEMMs in the same order
+                            cudaStream_t gs = m.cs;
+                            if (ov) {
+                                cudaEventRecord(m.ex_dq[q], m.cs);
+                                cudaStreamWaitEvent(m.ex_gs, m.ex_dq[q], 0);
+                                gs = m.ex_gs;
+                                m.gemm.set_stream(gs);
+                            }
                             m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * kFF2, ne, kFF2, N);
-                            swiglu_interleaved(m.GU + o0 * kFF2, m.Hh + o0 * kFF, ne, m.cs);
+                            swiglu_interleaved(m.GU + o0 * kFF2, m.Hh + o0 * kFF, ne, gs);
                             // APR, deliberately in place on the fp16 H: hadamard_rows_f16 reads fp16, runs the
                             // butterflies in fp32 and rounds once on the store, so against an fp32 rotation the only
                             // extra error is the one fp16 rounding of the SwiGLU output before it (~2^-11 relative per
@@ -7840,9 +7907,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             // of types and builds without MMQ (the MMQ path rotates fp32 H).  native_expert_parity
                             // bounds the fp16 rotation against the float one at relative L1 error < 2e-3.  The
                             // gate/up input (Xs above) is handled the same way.
-                            if (had_d) strata::kernels::hadamard_rows_f16(m.Hh + o0 * kFF, ne, kFF, had_block, had_sh, m.cs);
+                            if (had_d) strata::kernels::hadamard_rows_f16(m.Hh + o0 * kFF, ne, kFF, had_block, had_sh, gs);
                             pt.mark(kPfGemmD, cs);
                             m.gemm.f16(m.Hh + o0 * kFF, m.dq_d[q], m.Dm + o0 * N, ne, N, kFF);
+                            if (ov) {
+                                m.gemm.set_stream(m.cs);
+                                cudaEventRecord(m.ex_gd[q], m.ex_gs);
+                                m.ex_pend[q] = true;
+                            }
                             return true;
                         };
                         if (ws_layer) {
@@ -7956,7 +8028,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             release_to(m.g->n_expert);
                         }
                     }
-                    pt.mark(kPfCombine, cs);
+                    pt.mark(kPfCombine, cs);   // the FP16 overlap's GEMMs were joined at the expert block's exit (ex_join_at_exit)
                     if (cpu_fut.valid()) {   // set_cpu_pool: the CPU's rows into Dm's tail, row_sd 1 (s_down is in them)
                         if (cpu_share_env() < 0.0) cudaEventRecord(m.cpu_ev[1], m.cs);   // after the GPU's expert work
                         if (!cpu_fut.get()) { err = "prefill: a CPU expert has no blob"; return false; }
