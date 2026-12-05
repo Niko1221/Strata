@@ -19,4 +19,10 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
 void hc_read_fused_f(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, float* hn, float* rot, float* t, float* raw,
                      float* x, cudaStream_t s);
 
+// STRATA_HALO_Q4 (Strix Halo runs without the packed copies): the read of N = 1..64 tokens over the FILE form.  Per (row, token) the arithmetic of hc_read_fused over the packed copy
+// (k_s8_split2 / k_s8_split2_nt and k_hc_up_mix_m: the same lane sequence, butterfly and fixed combine orders), so the results are bit-identical to it; w_inj may be null.
+bool hc_fused_ok_halo(int hc, int D, int rank, int K, int N);
+void hc_read_fused_fn(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, int N, float* hn, float* rot,
+                      float* t, float* raw, float* x, cudaStream_t s);
+
 }  // namespace strata::q4lite::gpu

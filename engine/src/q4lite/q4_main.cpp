@@ -27,6 +27,7 @@
 #include "strata/platform/memory.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "q4_mtp_reserve.hpp"
+#include "q4_halo.hpp"
 
 #ifdef _WIN32
 #include <io.h>
@@ -301,6 +302,25 @@ int main(int argc, char** argv) {
     if (o.features) { std::printf("features vision=1 mtp=1 loop=1 parallel=1 serve=1 version=%s\n", Q4LITE_VERSION); return 0; }
     if (!o.encode_image.empty()) return encode_image_mode(o);
     if (o.model.empty()) { std::fprintf(stderr, "usage: strata-q4-lite --model FILE.strata [--ple-gguf PLE.gguf] (--ids ... | --jobs ... --out DIR | --info)\n"); return 2; }
+    // STRATA_HALO_Q4=1 (q4_halo.hpp: off by default; only on a real Strix Halo - gfx1151, 40 CUs, integrated - anything else refuses with one line and runs the stock paths).
+    // 1 = exact form (greedy ids identical to the switch off), 2 = fast form (STRATA_HALO_Q4_EXACT unset).  Every decision below that reads `halo` is the stock one when it is 0.
+    const int halo = halo_q4_mode(o.device);
+    const bool halo_pack = halo && halo_q4_sub("PACK", false);   // keep the packed S8_K copies (A/B)
+#if defined(STRATA_USE_HIP)
+    // halo: every decode step (plain decode too, not only the drafter's windows) on hipGraphs on ONE stream (the two-stream fork / join breaks hipGraph); an explicit setting wins,
+    // STRATA_HALO_Q4_GRAPH=0 leaves both alone
+    if (halo && halo_q4_sub("GRAPH", true)) {
+#ifdef _WIN32
+        if (!std::getenv("STRATA_Q4_GRAPH")) _putenv_s("STRATA_Q4_GRAPH", "1");
+        if (!std::getenv("STRATA_Q4_ONE_STREAM")) _putenv_s("STRATA_Q4_ONE_STREAM", "1");
+#else
+        setenv("STRATA_Q4_GRAPH", "1", 0);
+        setenv("STRATA_Q4_ONE_STREAM", "1", 0);
+#endif
+    }
+#endif
+    if (halo) std::fprintf(stderr, "strata-q4-lite: STRATA_HALO_Q4 on (%s form): one-stream decode graphs, %s, device argmax for greedy requests%s\n", halo == 1 ? "exact" : "fast",
+                           halo_pack ? "packed S8_K copies kept" : "no packed S8_K copies (file-form kernels)", halo == 2 ? ", Q8_1 expert activations" : "");
     if (o.serve) {   // only protocol lines on stdout: keep a dup of it for them, point the process's own stdout (reports) at stderr
         std::fflush(stdout);
 #ifdef _WIN32
@@ -406,6 +426,10 @@ int main(int argc, char** argv) {
     }
     lo.embed_on_host = o.embed_host == 1 || (o.embed_host < 0 && total0 < (20ull << 30));   // 12 GB cards: the 520 MB embedding table stays in pinned host memory (one row copy per token)
     if (!model.load(f, lo, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
+    if (halo == 2 && halo_q4_sub("PLE_SEED", true) && !model.load_ple_hot_seed(f, err)) {
+        std::fprintf(stderr, "PLE hot seed: %s (continuing without GPU hot seed)\n", err.c_str());
+        err.clear();
+    }
 
     strata::kernels::PleTable ple;
     if (!o.ple.empty()) {
@@ -485,7 +509,7 @@ int main(int argc, char** argv) {
         std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB (elastic)\n", model.experts_vram, model.expert_vram_bytes / 1073741824.0,
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
         std::printf("%s\n%s\n", kv_el.report().c_str(), el_experts.report().c_str());
-        if (!std::getenv("STRATA_Q4_NO_PACK") && model.experts_host == 0 && !model.build_packed_s8(eopt.floor_bytes, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
+        if (!std::getenv("STRATA_Q4_NO_PACK") && !(halo && !halo_pack) && model.experts_host == 0 && !model.build_packed_s8(eopt.floor_bytes, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
         std::printf("%s, packed S8 copies %.2f GiB%s\n", model.report().c_str(), model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
     } else {
         const uint64_t freeb = q4_free_device_bytes(o.device);
@@ -499,7 +523,7 @@ int main(int argc, char** argv) {
         if (!model.load_experts(f, plan, err)) { std::fprintf(stderr, "load experts: %s\n", err.c_str()); return 1; }
         std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB\n", model.experts_vram, model.expert_vram_bytes / 1073741824.0,
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
-        if (!std::getenv("STRATA_Q4_NO_PACK") && model.experts_host == 0 && !model.build_packed_s8(reserve, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
+        if (!std::getenv("STRATA_Q4_NO_PACK") && !(halo && !halo_pack) && model.experts_host == 0 && !model.build_packed_s8(reserve, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
         std::printf("%s, packed S8 copies %.2f GiB%s\n", model.report().c_str(), model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
     }
 
@@ -511,13 +535,19 @@ int main(int argc, char** argv) {
         const uint64_t pinned = el_mode == 1 ? el_experts.pinned_bytes() : model.expert_host_bytes;
         const uint64_t room = cap > pinned ? cap - pinned : 0;
         const uint64_t need = ple.table_bytes();
-        if (o.ple_io == "ram" || o.ple_io == "mmap" || (cap > 0 && need + (1ull << 30) <= room)) {
+        const bool halo_mmap_ple = halo != 0 && o.ple_io == "auto" &&
+#ifdef _WIN32
+                                   phys < (48ull << 30);
+#else
+                                   false;
+#endif
+        if (o.ple_io == "ram" || o.ple_io == "mmap" || halo_mmap_ple || (cap > 0 && need + (1ull << 30) <= room)) {
             strata::kernels::PleIoOptions rio;
             rio.mode = strata::kernels::PleIo::Mmap;
-            rio.lock = o.ple_io != "mmap";   // mmap: mapped, not locked (the OS file cache holds the pages as far as the RAM allows)
+            rio.lock = (o.ple_io != "mmap") && !halo_mmap_ple;   // mmap / Strix Halo <48 GiB Windows RAM: unlocked mmap + PrefetchVirtualMemory (no 20 GiB VirtualLock thrash)
             ple.close();
             std::string perr;
-            if (ple.open(o.ple, perr, rio) && (ple.locked() || o.ple_io == "mmap")) {
+            if (ple.open(o.ple, perr, rio) && (ple.locked() || o.ple_io == "mmap" || halo_mmap_ple)) {
                 std::printf("PLE table: %s in RAM (%.1f GiB; RAM budget %.1f GiB, experts pinned %.1f GiB)\n", ple.locked() ? "locked" : "mapped", need / 1073741824.0, cap / 1073741824.0, pinned / 1073741824.0);
             } else {
                 std::fprintf(stderr, "PLE table: the lock in RAM failed (%s): reading rows from the drive\n", perr.c_str());

@@ -1,6 +1,7 @@
 // src/q4lite/q4_tier.cu - GpuModel::load_experts: the routed experts split between a VRAM pool and pinned host memory (see q4_tier.hpp)
 #include "q4_model.hpp"
 #include "q4_tier.hpp"
+#include "q4_halo.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -24,7 +25,9 @@ uint64_t q4_free_device_bytes(int device, uint64_t* total_bytes, bool* integrate
     if (total_bytes) *total_bytes = tot;
     if (integrated) *integrated = integ != 0;
 #ifdef __linux__
-    if (integ) {   // unified memory: the page cache of the model file is reclaimable but cudaMemGetInfo counts it as used
+    // STRATA_HALO_Q4: on Strix Halo with a 16/32 GB BIOS carve-out, hipMalloc can only take the local carve-out (`fr`) while
+    // overflow expert slabs spill cleanly into zero-copy coherent GTT (`hipHostMallocMapped | hipHostMallocCoherent`) below.
+    if (integ && !halo_q4_on(device)) {   // unified memory: the page cache of the model file is reclaimable but cudaMemGetInfo counts it as used
         if (FILE* f = std::fopen("/proc/meminfo", "r")) {
             char line[256];
             unsigned long long kb = 0;
@@ -109,7 +112,19 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     }
     if (host_bytes) {
         void* hp = nullptr;
+#if defined(STRATA_USE_HIP)
+        if (halo_q4_on(device_)) {
+            unsigned int flags = hipHostMallocPortable | hipHostMallocMapped;
+#ifdef hipHostMallocCoherent
+            flags |= hipHostMallocCoherent;
+#endif
+            e = hipHostMalloc(&hp, static_cast<size_t>(host_bytes), flags);
+        } else {
+            e = cudaHostAlloc(&hp, static_cast<size_t>(host_bytes), cudaHostAllocPortable | cudaHostAllocMapped);
+        }
+#else
         e = cudaHostAlloc(&hp, static_cast<size_t>(host_bytes), cudaHostAllocPortable | cudaHostAllocMapped);
+#endif
         if (e != cudaSuccess) { err = cuda_err(e, "cudaHostAlloc (pinned experts, " + std::to_string(host_bytes >> 20) + " MiB)"); return false; }
         h_sec4_ = static_cast<uint8_t*>(hp);
         void* dp = nullptr;

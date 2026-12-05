@@ -386,6 +386,150 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_f(const float* __restrict__ t
     }
 }
 
+// ---- STRATA_HALO_Q4 (Strix Halo: no packed copies, hc_read_fused_fn): N = 1..16 tokens over the FILE form.  One row per block of 4 warps (k_s8_split2's layout for every NT): per (row, token)
+// the superblocks split over the 4 warps by parity, the same lane sequence, eff * s accumulated in the same order, the same butterfly and the ((p0 + p1) + p2) + p3 combine as k_s8_split2 and
+// k_s8_split2_nt (whose per-(row, token) arithmetic is that of k_s8_split2), with the group scale of ld_s8f (= repack_s8's expression): bit-identical to the packed read.
+template <int NT>
+__global__ void __launch_bounds__(128) k_s8_split2f_n(const uint8_t* __restrict__ wa, int rows_a, const uint8_t* __restrict__ wb, int rows_b, int K, const float* __restrict__ x, float* __restrict__ out_a,
+                                                      float* __restrict__ out_b) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const bool isb = static_cast<int>(blockIdx.x) >= rows_a;
+    const int row = isb ? blockIdx.x - rows_a : blockIdx.x;
+    const int nsb = K >> 8, g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    const uint8_t* wr = (isb ? wb : wa) + static_cast<size_t>(row) * nsb * 262;
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+#pragma unroll 4
+    for (int sb = warp; sb < nsb; sb += 4) {
+        uint32_t ww[2];
+        float eff;
+        ld_s8f(wr + static_cast<size_t>(sb) * 262, g, idx0, ww, eff);
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + sb * 256 + idx0);
+            const float4 xa = xp[0], xb = xp[1];
+            const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+            float s = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * xs[j];
+            acc[t] += eff * s;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], off);
+    __shared__ float part[4][NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+        if (lane == 0) part[warp][t] = acc[t];
+    __syncthreads();
+    for (int t = threadIdx.x; t < NT; t += blockDim.x)
+        (isb ? out_b + static_cast<size_t>(t) * rows_b : out_a + static_cast<size_t>(t) * rows_a)[row] = ((part[0][t] + part[1][t]) + part[2][t]) + part[3][t];
+}
+
+// the up / mix half of hc_read_fused_fn: k_hc_up_mix_m's layout (DPB output positions per block, grid (D / DPB, N)) over the file form of the up matrix (rank = 256: one superblock per row);
+// per position the arithmetic of k_hc_up_mix / k_hc_up_mix_m / k_hc_up_mix_f
+template <int DPB>
+__global__ void __launch_bounds__(256) k_hc_up_mix_mf(const float* __restrict__ t_all, const uint8_t* __restrict__ wu, const float* __restrict__ hn_all, int hc, int D, float inv_hc,
+                                                      float* __restrict__ x_all) {
+    constexpr int IT = DPB / 2;
+    __shared__ float trot[256];
+    __shared__ float part[DPB * 4];
+    const int tok = blockIdx.y;
+    const float* t = t_all + static_cast<size_t>(tok) * 256;
+    const float* hn = hn_all + static_cast<size_t>(tok) * hc * D;
+    float* x = x_all + static_cast<size_t>(tok) * D;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int c = warp & 3, pj = warp >> 2;
+    const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    uint32_t w[IT][2];
+    float eff[IT], hv[IT];
+#pragma unroll
+    for (int it = 0; it < IT; ++it) {   // the weight rows do not depend on trot: issue their loads before the FWHT
+        const int d = blockIdx.x * DPB + it * 2 + pj;
+        const int row = c * D + d;
+        ld_s8f(wu + static_cast<size_t>(row) * 262, g, idx0, w[it], eff[it]);
+        hv[it] = hn[static_cast<size_t>(c) * D + d];
+    }
+    if (warp < 2) {   // silu(t / hc) then FWHT-128 of each half
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = siluf_(t[warp * 128 + lane * 4 + i] * inv_hc);
+        dk::fwht128_warp(v, lane);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) trot[warp * 128 + lane * 4 + i] = v[i];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int it = 0; it < IT; ++it) {
+        float s = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((w[it][j >> 2] >> (8 * (j & 3))) & 0xFFu)) * trot[idx0 + j];
+        float acc = eff[it] * s;
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+        if (lane == 0) part[(it * 2 + pj) * 4 + c] = sigmoidf_(acc) * hv[it];
+    }
+    __syncthreads();
+    if (threadIdx.x < DPB) {
+        float sum = 0.0f;
+        for (int cc = 0; cc < 4; ++cc) sum += part[threadIdx.x * 4 + cc];   // fixed order over the branches (hc == 4)
+        x[blockIdx.x * DPB + threadIdx.x] = sum / static_cast<float>(hc);
+    }
+}
+
+template <int NT>
+void run_split2f_n(const uint8_t* w_down, int rank, const uint8_t* w_inj, int hc, int K, const float* rot, float* t, float* raw, cudaStream_t s) {
+    k_s8_split2f_n<NT><<<rank + (w_inj ? hc : 0), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, hc, K, rot, t, raw);
+}
+
+// Tiled variant for N = 17..64 (C32/C64 batched decode under STRATA_HALO_Q4): blockIdx.y covers 16-token tiles in one launch.
+__global__ void __launch_bounds__(128) k_s8_split2f_tile16(const uint8_t* __restrict__ wa, int rows_a, const uint8_t* __restrict__ wb, int rows_b, int K, int N, const float* __restrict__ x,
+                                                           float* __restrict__ out_a, float* __restrict__ out_b) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const bool isb = static_cast<int>(blockIdx.x) >= rows_a;
+    const int row = isb ? blockIdx.x - rows_a : blockIdx.x;
+    const int t0 = static_cast<int>(blockIdx.y) * 16;
+    const int nt = (N - t0) < 16 ? (N - t0) : 16;
+    const int nsb = K >> 8, g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    const uint8_t* wr = (isb ? wb : wa) + static_cast<size_t>(row) * nsb * 262;
+    float acc[16];
+#pragma unroll
+    for (int t = 0; t < 16; ++t) acc[t] = 0.0f;
+#pragma unroll 4
+    for (int sb = warp; sb < nsb; sb += 4) {
+        uint32_t ww[2];
+        float eff;
+        ld_s8f(wr + static_cast<size_t>(sb) * 262, g, idx0, ww, eff);
+#pragma unroll
+        for (int t = 0; t < 16; ++t) {
+            if (t >= nt) break;
+            const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t0 + t) * K + sb * 256 + idx0);
+            const float4 xa = xp[0], xb = xp[1];
+            const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+            float s = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * xs[j];
+            acc[t] += eff * s;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < 16; ++t) {
+        if (t >= nt) break;
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], off);
+    }
+    __shared__ float part[4][16];
+#pragma unroll
+    for (int t = 0; t < 16; ++t)
+        if (lane == 0 && t < nt) part[warp][t] = acc[t];
+    __syncthreads();
+    for (int t = threadIdx.x; t < nt; t += blockDim.x)
+        (isb ? out_b + static_cast<size_t>(t0 + t) * rows_b : out_a + static_cast<size_t>(t0 + t) * rows_a)[row] = ((part[0][t] + part[1][t]) + part[2][t]) + part[3][t];
+}
+
 // Wide windows (NT 5..16): RB rows per block share every activation load (rot[t] is read once per superblock and token for RB rows).  The arithmetic of each (row, token) is the one of k_s8_split2:
 // the superblocks split over the 4 warps by parity, the same sequence per lane, the same butterfly and the same ((p0 + p1) + p2) + p3 combine.  rows_a and rows_b are multiples of RB.
 template <int NT, int RB>
@@ -586,6 +730,22 @@ void hc_read_fused_f(const float* h, const float* norm_w, const uint8_t* w_down,
     const int K = hc * D;
     k_s8_split2f<<<rank + (w_inj ? hc : 0), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, K, rot, t, raw);
     k_hc_up_mix_f<<<D / 2, 256, 0, s>>>(t, w_up, hn, hc, D, 1.0f / static_cast<float>(hc), x);
+}
+
+bool hc_fused_ok_halo(int hc, int D, int rank, int K, int N) { return hc == 4 && D == 2048 && rank == 256 && K == hc * D && N >= 1 && N <= 64; }
+
+void hc_read_fused_fn(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, int N, float* hn, float* rot,
+                      float* t, float* raw, float* x, cudaStream_t s) {
+    using Fn = void (*)(const uint8_t*, int, const uint8_t*, int, int, const float*, float*, float*, cudaStream_t);
+    static constexpr Fn kSplit[17] = {nullptr,          run_split2f_n<1>,  run_split2f_n<2>,  run_split2f_n<3>,  run_split2f_n<4>,  run_split2f_n<5>,
+                                      run_split2f_n<6>, run_split2f_n<7>,  run_split2f_n<8>,  run_split2f_n<9>,  run_split2f_n<10>, run_split2f_n<11>,
+                                      run_split2f_n<12>, run_split2f_n<13>, run_split2f_n<14>, run_split2f_n<15>, run_split2f_n<16>};
+    if (N < 1) return;
+    if (N > 64) N = 64;
+    k_hc_norm_rot<<<dim3(hc, N), 256, 0, s>>>(h, norm_w, hc, D, eps, hn, rot);
+    if (N <= 16) kSplit[N](w_down, rank, w_inj, hc, hc * D, rot, t, raw, s);
+    else k_s8_split2f_tile16<<<dim3(rank + (w_inj ? hc : 0), (N + 15) / 16), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, hc, hc * D, N, rot, t, raw);
+    k_hc_up_mix_mf<4><<<dim3(D / 4, N), 256, 0, s>>>(t, w_up, hn, hc, D, 1.0f / static_cast<float>(hc), x);
 }
 
 }  // namespace strata::q4lite::gpu

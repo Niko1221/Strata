@@ -133,6 +133,14 @@ public:
     // when less than keep_free bytes of device memory would remain
     bool build_packed_s8(uint64_t keep_free, std::string& err);
     uint64_t packed_bytes = 0;
+    // STRATA_HALO_Q4 fast form: optional Section-2 GPU hot-seed PLE (ple_hot_seed_ids_u32 + ple_hot_seed_q8_0, ~35.65 MB); returns true with ple_seed_rows == 0 if absent
+    bool load_ple_hot_seed(const Q4File& f, std::string& err);
+    const uint8_t* d_ple_seed_q8 = nullptr;
+    int ple_seed_rows = 0;
+    int ple_seed_row_bytes = 0;
+    int ple_seed_head_dim = 0;
+    std::vector<uint32_t> ple_seed_ids;     // [ple_seed_rows]
+    std::vector<uint32_t> ple_seed_order;   // sorted index into ple_seed_ids for O(log N) lookup
     void release();
 
     Q4Cfg cfg;
@@ -157,6 +165,7 @@ private:
     uint8_t* sec4_ = nullptr;
     uint8_t* h_embed_buf_ = nullptr;
     uint8_t* h_sec4_ = nullptr;        // pinned host block of the experts that do not fit the card (load_experts)
+    uint8_t* ple_seed_buf_ = nullptr;  // STRATA_HALO_Q4: device Q8_0 hot-seed PLE buffer
     int device_ = 0;
     std::vector<void*> packed_bufs_;
     const uint8_t** slab_tab_ = nullptr;

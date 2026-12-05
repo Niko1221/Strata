@@ -1,6 +1,7 @@
 // src/q4lite/q4_model.cu - see q4_model.hpp
 #include "q4_model.hpp"
 #include "q4_tier.hpp"
+#include "q4_halo.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -261,8 +262,11 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
         if (e != cudaSuccess) { err = cuda_err(e, "expert tables"); cudaFreeHost(st); return false; }
         d_slab_ptrs = slab_tab_;
     }
+    // STRATA_HALO_Q4 fast form: allow S8_K gdn.qkv and gdn.z (Ultra) to run on gemv_s8f instead of 1-warp gemv_sk (EXACT mode and switch-off keep s8f_skip unchanged)
+    const bool halo_s8f_gdn = halo_q4_fast(device_) && halo_q4_sub("S8F_GDN", true);
     for (const Layer& Ly : layers)   // the S8_K matrices that never had a packed copy (build_packed_s8 skips them): the file-form decode GEMV is no better than Ling's generic one there (Ultra GDN in-projections: 0.975), so S8F leaves them alone
-        for (const DevMat* dm : {&Ly.gdn.qkv, &Ly.gdn.z, &Ly.moe.sh_gate, &Ly.moe.sh_up}) if (dm->p) s8f_skip().insert(dm->p);
+        for (const DevMat* dm : {&Ly.gdn.qkv, &Ly.gdn.z, &Ly.moe.sh_gate, &Ly.moe.sh_up})
+            if (dm->p && !(halo_s8f_gdn && (dm == &Ly.gdn.qkv || dm == &Ly.gdn.z))) s8f_skip().insert(dm->p);
     cudaFreeHost(st);
     cudaDeviceSynchronize();
     load_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -305,10 +309,59 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
     return true;
 }
 
+bool GpuModel::load_ple_hot_seed(const Q4File& f, std::string& err) {
+    if (ple_seed_buf_) { cudaFree(ple_seed_buf_); ple_seed_buf_ = nullptr; }
+    d_ple_seed_q8 = nullptr;
+    ple_seed_rows = 0;
+    ple_seed_row_bytes = 0;
+    ple_seed_head_dim = 0;
+    ple_seed_ids.clear();
+    ple_seed_order.clear();
+    const TensorInfo* ti = f.man().find2("ple_hot_seed_ids_u32");
+    const TensorInfo* tq = f.man().find2("ple_hot_seed_q8_0");
+    if (!ti || !tq || ti->bytes == 0 || (ti->bytes & 3) != 0) return true;
+    const int n_heads = (cfg.ngram - 1) * cfg.ngram_heads;
+    if (n_heads <= 0 || cfg.ple_dim <= 0 || (cfg.ple_dim % n_heads) != 0) return true;
+    const int head_dim = cfg.ple_dim / n_heads;
+    if ((head_dim & 31) != 0) return true;
+    const int row_bytes = (head_dim / 32) * 34;   // Q8_0: 34 bytes per 32-element block
+    const uint64_t n_rows = ti->bytes / 4;
+    if (n_rows == 0 || n_rows * static_cast<uint64_t>(row_bytes) != tq->bytes) return true;
+    if (cudaSetDevice(device_) != cudaSuccess) { err = "cudaSetDevice (ple hot seed)"; return false; }
+    std::vector<uint8_t> raw;
+    if (!f.read_tensor(*ti, 2, raw, err)) return false;
+    ple_seed_ids.resize(static_cast<size_t>(n_rows));
+    std::memcpy(ple_seed_ids.data(), raw.data(), static_cast<size_t>(ti->bytes));
+    ple_seed_order.resize(static_cast<size_t>(n_rows));
+    for (uint32_t i = 0; i < static_cast<uint32_t>(n_rows); ++i) ple_seed_order[i] = i;
+    std::sort(ple_seed_order.begin(), ple_seed_order.end(), [&](uint32_t a, uint32_t b) { return ple_seed_ids[a] < ple_seed_ids[b]; });
+    if (!f.read_tensor(*tq, 2, raw, err)) { ple_seed_ids.clear(); ple_seed_order.clear(); return false; }
+    cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&ple_seed_buf_), raw.size());
+    if (e == cudaSuccess) e = cudaMemcpy(ple_seed_buf_, raw.data(), raw.size(), cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) {
+        if (ple_seed_buf_) { cudaFree(ple_seed_buf_); ple_seed_buf_ = nullptr; }
+        ple_seed_ids.clear();
+        ple_seed_order.clear();
+        err = cuda_err(e, "PLE hot seed upload");
+        return false;
+    }
+    d_ple_seed_q8 = ple_seed_buf_;
+    ple_seed_rows = static_cast<int>(n_rows);
+    ple_seed_row_bytes = row_bytes;
+    ple_seed_head_dim = head_dim;
+    std::printf("PLE hot seed: %d rows on GPU (%.2f MiB Q8_0)\n", ple_seed_rows, raw.size() / 1048576.0);
+    return true;
+}
+
 void GpuModel::release() {
     for (void* p : packed_bufs_) cudaFree(p);
     packed_bufs_.clear();
     packed_bytes = 0;
+    if (ple_seed_buf_) { cudaFree(ple_seed_buf_); ple_seed_buf_ = nullptr; }
+    d_ple_seed_q8 = nullptr;
+    ple_seed_rows = ple_seed_row_bytes = ple_seed_head_dim = 0;
+    ple_seed_ids.clear();
+    ple_seed_order.clear();
     if (arena_) cudaFree(arena_);
     if (sec4_) cudaFree(sec4_);
     if (d_experts) cudaFree(d_experts);

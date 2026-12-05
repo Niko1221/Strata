@@ -416,6 +416,10 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
 
         // ---- prefill, in chunks
         const double t0 = mm_req ? t_pic0 : now_s();   // the prompt time of a picture request includes encoding the pictures
+        // STRATA_HALO_Q4 (Strix Halo): a greedy request without penalties takes its tokens from the device argmax (the first index of the maximum, as pick) and the device's finite check
+        // (every 97th logit, as finite_row) instead of copying the 248,320 logits of every token to the host
+        const bool dev_pick = E.halo_mode() != 0 && q.temperature <= 0.0f && !q.has_penalty();
+        int dev_tok = -1;
         std::vector<const float*> crow;
         int done = start;
         bool cancelled = false;
@@ -426,7 +430,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             const bool last = done + n >= T0;
             if (!last) E.hint_next(q.ids.data() + done + n, std::min(cfg.chunk, T0 - done - n));   // the engine gathers the next chunk's PLE rows while the GPU runs this one
             if (mm_req) chunk_rows(E, mp, done, n, crow);   // the picture rows of this chunk replace the token embeddings
-            if (!E.forward(q.ids.data() + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) {
+            if (!E.forward(q.ids.data() + done, n, last ? 1 : 0, (last && !dev_pick) ? &lg : nullptr, err, (last && dev_pick) ? &dev_tok : nullptr)) {
                 proto("ERR forward: %s", err.c_str());
                 return 1;
             }
@@ -458,9 +462,15 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         const char* finish = "length";
         const double t1 = now_s();
         while (made < limit) {
-            if (lg.size() < static_cast<size_t>(V) || !finite_row(lg.data(), V)) { finish = "nonfinite"; break; }
-            apply_penalties(lg.data(), V, q, tok, cnt);
-            const int next = pick(lg.data(), V, q, rng);
+            int next = -1;
+            if (dev_pick) {
+                if (dev_tok < 0 || dev_tok >= V || !E.last_argmax_finite()) { finish = "nonfinite"; break; }
+                next = dev_tok;
+            } else {
+                if (lg.size() < static_cast<size_t>(V) || !finite_row(lg.data(), V)) { finish = "nonfinite"; break; }
+                apply_penalties(lg.data(), V, q, tok, cnt);
+                next = pick(lg.data(), V, q, rng);
+            }
             tok.push_back(next);
             ++made;
             proto("T %d", next);
@@ -491,14 +501,16 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 fed = E.pos();
                 if (end != SpecDecoder::DecodeEnd::NeedPlain) break;
                 // no room for another window: feed the pending token and finish one token at a time
-                if (!E.forward(&tok.back(), 1, 1, &lg, err)) {
+                dev_tok = -1;
+                if (!E.forward(&tok.back(), 1, 1, dev_pick ? nullptr : &lg, err, dev_pick ? &dev_tok : nullptr)) {
                     proto("ERR forward: %s", err.c_str());
                     return 1;
                 }
                 fed = E.pos();
                 continue;
             }
-            if (!E.forward(&next, 1, 1, &lg, err)) {
+            dev_tok = -1;
+            if (!E.forward(&next, 1, 1, dev_pick ? nullptr : &lg, err, dev_pick ? &dev_tok : nullptr)) {
                 proto("ERR forward: %s", err.c_str());
                 return 1;
             }
