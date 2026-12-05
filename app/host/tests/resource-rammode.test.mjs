@@ -30,7 +30,8 @@ function fixture(config = {}) {
   mkdirSync(install, { recursive: true });
   process.env.STRATA_INSTALL_DIR = install;
   const path = join(install, 'strata-q2_0.json');
-  writeFileSync(path, JSON.stringify({ exe: 'component:strata-engine', tokenizer: join(install, 'tok'), args: BASE, model_name: 'Qwen q2_0', port: 8080, ...config }));
+  // A real Qwen run config names its architecture; the serving policy reads it to know which --kv choices apply.
+  writeFileSync(path, JSON.stringify({ exe: 'component:strata-engine', tokenizer: join(install, 'tok'), args: BASE, arch: 'qwen4exp', model_name: 'Qwen q2_0', port: 8080, ...config }));
   const saved = [];
   const control = {
     control: { dir: join(root, 'control') }, version: '0.2.0',
