@@ -167,6 +167,7 @@ public:
     // compile() that returns -1 (the compiler's message in *why) on a failure instead of ending the process
     int compile_try(const std::vector<std::string>& files, const std::string& prelude, bool fast_math, std::string* why);
     Pipeline pipeline(int lib, const std::string& fn, const Constants& c = {});
+    void flush_archives();   // persist any updated MTLBinaryArchive caches to disk
 
     Buffer alloc(size_t bytes);                  // shared storage, zeroed
     Buffer wrap(void* page_aligned, size_t bytes);  // no-copy wrap (page-aligned, size multiple of page)

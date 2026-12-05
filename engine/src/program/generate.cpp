@@ -16951,6 +16951,12 @@ int main(int argc, char** argv) {
                 drive.d.layers = 0;
                 drive.d.experts = 0;
                 drive.d.failed = false;
+#if defined(STRATA_GPU_METAL)
+                {
+                    extern void strata_metal_window_flush_archives();
+                    strata_metal_window_flush_archives();
+                }
+#endif
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
@@ -24684,6 +24690,10 @@ int main(int argc, char** argv) {
         kfdq_exit::g_stop.store(nullptr);   // the flag goes with this scope
 #endif
 #if defined(STRATA_GPU_METAL)
+        {
+            extern void strata_metal_window_flush_archives();
+            strata_metal_window_flush_archives();
+        }
         // the stdin reader (detached above) may still take in_mu when the server closes the pipe after QUIT; on macOS
         // locking that mutex once this scope has destroyed it throws (the engine ended with an abort): end here
         std::fflush(stdout);
