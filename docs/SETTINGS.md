@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (483)
+## Switches you can turn on (480)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -423,10 +423,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_Q4_LAZY_MODULES` | text | NVIDIA and AMD | - |
 | `STRATA_Q4_PACK_FORCE` | on / off | Intel Arc | - |
 | `STRATA_Q4_PF_I8_DENSE` | number | NVIDIA and AMD | - |
-| `STRATA_Q4_PF_I8_DIR` | number | AMD | - |
-| `STRATA_Q4_PF_I8_DIRX` | number | AMD | - |
 | `STRATA_Q4_PF_I8_MOE` | number | NVIDIA and AMD | - |
-| `STRATA_Q4_PF_I8_TRUNK` | number | AMD | - |
 | `STRATA_Q6_PLANAR` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_Q8_GATHER_WIDE` | on / off | NVIDIA | [NVIDIA_V100.md](NVIDIA_V100.md) |
 | `STRATA_Q8_INPLACE` | on / off | NVIDIA and AMD | [NVIDIA_V100.md](NVIDIA_V100.md) |
@@ -500,7 +497,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (214)
+## Switches that go back to earlier behaviour (217)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -681,6 +678,9 @@ version made it the default.
 | `STRATA_Q4_NO_PACK` | on / off | NVIDIA and AMD, Intel Arc | v0.2.26 | - |
 | `STRATA_Q4_ONE_STREAM` | on / off | NVIDIA and AMD | v0.2.26 | - |
 | `STRATA_Q4_OPT` | on / off | NVIDIA and AMD | v0.2.26 | - |
+| `STRATA_Q4_PF_I8_DIR` | number | AMD | - | - |
+| `STRATA_Q4_PF_I8_DIRX` | number | AMD | - | - |
+| `STRATA_Q4_PF_I8_TRUNK` | number | AMD | - | - |
 | `STRATA_Q4_PLD` | number | Intel Arc | - | - |
 | `STRATA_Q4_TC_MIN_N` | number | NVIDIA and AMD | v0.2.26 | - |
 | `STRATA_Q4_TRUNK_1PASS` | number | Intel Arc | - | - |

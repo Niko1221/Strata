@@ -171,11 +171,16 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     gpu::g_dense_tc_mode = opt.tc_mode;
     {   // STRATA_Q4_PF_I8 (0.2.27): prompt batches on the int8 tensor cores (CUDA sm_80+; the experts and the dense projections have their own overrides).  0 = off, 1 = two int8 activation slices, 2 = one.
         const auto slices = [](int v) { return v == 1 ? 2 : v == 2 ? 1 : 0; };
-        int pf_default = 0;   // default ON for CUDA sm_80+ (0.2.27: faster on every card measured, golden in band); sm_70 / sm_75 / Pascal and HIP stay as they were.  Kill switch: STRATA_Q4_PF_I8=0
+        int pf_default = 0;   // default ON for CUDA sm_80+ (0.2.27) and HIP gfx11 / gfx12 WMMA cards (faster on every card measured, golden in band); sm_70 / sm_75 / Pascal and RDNA2 and older stay as they were.  Kill switch: STRATA_Q4_PF_I8=0
 #if !defined(STRATA_USE_HIP)
         {
             int maj = 0;
             if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, opt.device) == cudaSuccess && maj >= 8) pf_default = 1;
+        }
+#else
+        {
+            cudaDeviceProp dp{};
+            if (cudaGetDeviceProperties(&dp, opt.device) == cudaSuccess && (std::strncmp(dp.gcnArchName, "gfx11", 5) == 0 || std::strncmp(dp.gcnArchName, "gfx12", 5) == 0)) pf_default = 1;
         }
 #endif
         const int all = env_int("STRATA_Q4_PF_I8", pf_default);
