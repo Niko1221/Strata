@@ -1455,7 +1455,7 @@ void usage() {
                  "  --deterministic      (or STRATA_DETERMINISTIC=1; off by default) the same prompt and settings give the\n"
                  "                       same answer on every run: every missed expert is computed on the GPU (--pcie-frac 1\n"
                  "                       when you give none) and the prompt does not use CPU experts\n"
-                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3% slower with the model mostly cached\n"
+                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3%% slower with the model mostly cached\n"
                  "  --gpu-stages         R0.9: capture the layer as three graphs (mixer / ffn+router / post)\n"
                  "                       and time them from OUTSIDE the capture.  The per-stage table on the\n"
                  "                       real graph that --stage-timing cannot give.  Prints and exits.\n"
