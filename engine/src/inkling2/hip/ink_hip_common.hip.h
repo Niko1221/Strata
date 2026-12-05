@@ -256,6 +256,20 @@ __device__ __forceinline__ void e4m3fn_x4_to_f32(uint32_t w, float s, float& a, 
 #endif
 }
 
+__device__ __forceinline__ uint8_t kv_f32_to_i8(float x) {
+    int q = __float2int_rn(x);
+    if (q > 127) q = 127;
+    else if (q < -127) q = -127;
+    return static_cast<uint8_t>(static_cast<int8_t>(q));
+}
+
+__device__ __forceinline__ void ld_i8x4_scaled(uint32_t w, float s, float& a, float& b, float& c, float& d) {
+    a = static_cast<float>(static_cast<int8_t>(w & 0xFFu)) * s;
+    b = static_cast<float>(static_cast<int8_t>((w >> 8) & 0xFFu)) * s;
+    c = static_cast<float>(static_cast<int8_t>((w >> 16) & 0xFFu)) * s;
+    d = static_cast<float>(static_cast<int8_t>((w >> 24) & 0xFFu)) * s;
+}
+
 __device__ __forceinline__ uint8_t f32_to_e4m3fn(float x) {
     const uint32_t sign = (x < 0.0f) ? 0x80u : 0x00u;
     float ax = fabsf(x);
