@@ -11,6 +11,10 @@
 
 namespace strata::q4lite {
 
+namespace {
+constexpr uint64_t kDriverKeepBytes = 1ull << 30;   // free card memory the KV growth leaves alone (graphs, scratch, driver)
+}
+
 struct KvElastic::Impl {
     struct P {
         core::VmmRange range;
@@ -71,13 +75,30 @@ uint64_t KvElastic::full_bytes_total() const {
 
 bool KvElastic::ensure(int64_t cells, std::string& err) {
     Impl& I = *p_;
-    int64_t total_delta = 0;
+    int64_t total_delta = 0, from_driver = 0;
     for (const auto& q : I.pools) total_delta += std::max<int64_t>(0, q->chunks_for(cells, I.gran) - q->mapped);
     if (total_delta == 0) return true;
     std::vector<unsigned long long> h;
     h.reserve(static_cast<size_t>(total_delta));
     if (src_) {
-        if (!src_->take(total_delta, h)) { err = "the KV cannot grow to " + std::to_string(cells) + " cells: no expert chunk left to give (the card is too small for this context)"; return false; }
+        // free card memory first (a big card holds every expert and still has room: Compact at 1M context needs 11.5 GiB of KV, its experts are 8.2 GiB), keeping 1 GiB for what the
+        // run allocates later; only the rest comes out of the expert prefix (the cards with less than that spare behave exactly as before)
+        size_t fr = 0, tot = 0;
+        if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr > kDriverKeepBytes) {
+            const int64_t can = static_cast<int64_t>((fr - kDriverKeepBytes) / I.gran);
+            for (int64_t i = 0, n = std::min<int64_t>(total_delta, can); i < n; ++i) {
+                const unsigned long long c = core::vmm_chunk_new();
+                if (!c) break;
+                h.push_back(c);
+            }
+        }
+        from_driver = static_cast<int64_t>(h.size());
+        const int64_t rest = total_delta - from_driver;
+        if (rest > 0 && !src_->take(rest, h)) {
+            for (auto x : h) core::vmm_chunk_free(x);
+            err = "the KV cannot grow to " + std::to_string(cells) + " cells: no expert chunk left to give (the card is too small for this context)";
+            return false;
+        }
     } else {
         for (int64_t i = 0; i < total_delta; ++i) {
             const unsigned long long c = core::vmm_chunk_new();
@@ -89,19 +110,34 @@ bool KvElastic::ensure(int64_t cells, std::string& err) {
     for (auto& q : I.pools) {
         const int64_t need = q->chunks_for(cells, I.gran);
         if (need <= q->mapped) continue;
-        if (!q->range.map_range(q->mapped, need, [&] { return k < h.size() ? h[k++] : 0ull; })) { err = "the KV could not map its chunks"; return false; }
+        if (!q->range.map_range(q->mapped, need, [&] { return k < h.size() ? h[k++] : 0ull; })) {
+            for (size_t j = k; j < h.size(); ++j) core::vmm_chunk_free(h[j]);   // the chunks not handed to a range yet
+            err = "the KV could not map its chunks";
+            return false;
+        }
         q->mapped = need;
     }
     {
         const cudaError_t se = cudaDeviceSynchronize();
         if (se != cudaSuccess) { err = std::string("the card reports ") + cudaGetErrorString(se) + " after the KV mapped its chunks"; return false; }
     }
-    if (src_) std::fprintf(stderr, "q4lite elastic: KV grows to %lld cells (%lld chunks taken from the experts)\n", static_cast<long long>(cells), static_cast<long long>(total_delta));
+    if (src_) std::fprintf(stderr, "q4lite elastic: KV grows to %lld cells (%lld chunks from free card memory, %lld taken from the experts)\n", static_cast<long long>(cells), static_cast<long long>(from_driver),
+                           static_cast<long long>(total_delta - from_driver));
     return true;
 }
 
 void KvElastic::shrink_to_initial() {
     Impl& I = *p_;
+#if defined(STRATA_USE_HIP)
+    // HIP, #7884: when a context ends the grown KV chunks used to go back to the expert range (src_->give: hipMemMap of the chunk under the experts again).  On the ROCm 7.13 runtime of the hip-rx6000 and hip-rx9070 packages
+    // (also 7.10 and 7.12 on gfx103x) the first device operation after that remap faults (illegal memory access, the next request dies).  The chunks now STAY mapped as KV: nothing is handed back and nothing is
+    // remapped under the experts, the next growth reuses them, and the experts the KV took stay in pinned RAM (bounded by the largest context used, not by the number of requests).
+    // STRATA_Q4_ELASTIC_KEEP=0 restores the hand-back (a runtime without the fault).
+    if (src_) {
+        static const bool keep = [] { const char* e = std::getenv("STRATA_Q4_ELASTIC_KEEP"); return !(e != nullptr && e[0] == '0'); }();
+        if (keep) return;
+    }
+#endif
     bool any = false;
     for (const auto& q : I.pools) any = any || q->mapped > q->init_chunks;
     if (!any) return;

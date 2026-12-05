@@ -52,6 +52,10 @@ else()
   set(_zstd_inc "")
 endif()
 
+# gguf_reader.cpp is the `strata-gguf` CLI's main(): here it only supplies the header-only reader's out-of-line symbols.  Without this define the linker pulls the object out of the archive
+# for any weak std::string symbol it happens to define and the executable gets a second main().
+set_source_files_properties(${engine_root}/src/artifact/gguf_reader.cpp PROPERTIES COMPILE_DEFINITIONS STRATA_GGUF_MAIN_DISABLED)
+
 # --- the CPU core: container reader, S_K codecs, manifest, PLE hash and table reader ---
 add_library(q4lite_core STATIC
   ${engine_root}/src/artifact/strata_reader.cpp

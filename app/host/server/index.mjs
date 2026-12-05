@@ -88,6 +88,7 @@ import { appVersionFrom, appVersionToShow } from './app-version.mjs';
 import { createImageModels } from './image-models.mjs';
 import { createRuntimeModels } from './runtime-models.mjs';
 import { createNativeControl } from './native-control.mjs';
+import { createDownloads } from './downloads.mjs';
 import { nativeUnloadPlan } from './storage-check.mjs';
 import { installBundledEngine, cleanupAfterInstall } from './bundled-engine.mjs';
 import { systemLocale } from './region.mjs';
@@ -194,6 +195,7 @@ if (control) {
     return answer && !answer.usable && bundledWrongMake ? { ...answer, notice: bundledWrongMake, wrongMake: true } : answer;
   };
 }
+const fileDownloads=createDownloads({control});
 const native=createNativeControl({control,beforeUpdate:()=>agent.prepareForUpdate(),afterUpdate:()=>agent.resumeAfterUpdate(),ready:bundledEngine,appUpdater,hardwareProbe:()=>(hardware.cachedHardware()?.gpus??[]).map((g,n)=>({index:g.index??n,vram_gb:g.vramGb})),directory:store.DATA_DIR,modelsDirectory:()=>store.MODELS_DIR,nativeDataDirectory:store.nativeDataDirectory,beforeLoad:async()=>{if(models.REAL&&models.library().loaded){if(serving.state().requests.some(r=>runtimeModels.state().instances.some(i=>i.id===r.instanceId)&&["queued","generating"].includes(r.state)))throw new Error("Finish requests before switching engines.");await models.unload();runtimeState();}},requests:()=>serving.state().requests,changed:value=>hub.send('native',value)});
 /* The agent: chats become DeepSeek Harness sessions when that component is installed. It is a separate
    pinned component (STRATA_HARNESS_DIR), not part of this host, so its absence is a visible capability
@@ -1434,6 +1436,22 @@ async function api(req, res, path, method, url) {
    if(picked.unavailable){const u=chooserUnavailable(picked);return error(res,501,u.message,{code:u.code});};
    if(picked.cancelled)return json(res,200,{cancelled:true});
    return json(res,200,{path:picked.path,preview:await native.localPreview(picked.path)});}
+  /* "Use model files I have" (Control's `strata scan`: by content, read only) and the Downloads panel (`strata downloads`: a background queue). */
+  if(path==='/api/native/files/scan'&&method==='POST'){
+   const body=await readBody(req);
+   const typed=await typedFolder(body.path,{isAbsolute,fileType:/\.(gguf|strata)$/i});
+   const picked=typed?{path:typed}:await chooseFolder('Choose the folder that holds your model files');
+   if(picked.unavailable){const u=chooserUnavailable(picked);return error(res,501,u.message,{code:u.code});}
+   if(picked.cancelled)return json(res,200,{cancelled:true});
+   return json(res,200,{path:picked.path,scan:await fileDownloads.scan(picked.path,{dest:body.dest||null,pictures:body.pictures!==false,draft:body.draft!==false,loop:body.loop===true})});}
+  if(path==='/api/native/files/verify'&&method==='POST')return json(res,202,fileDownloads.startVerify((await readBody(req)).path));
+  if(path.startsWith('/api/native/files/verify/')&&method==='GET')return json(res,200,fileDownloads.verifyStatus(decodeURIComponent(path.slice('/api/native/files/verify/'.length))));
+  if(path.startsWith('/api/native/files/verify/')&&method==='DELETE')return json(res,200,fileDownloads.cancelVerify(decodeURIComponent(path.slice('/api/native/files/verify/'.length))));
+  if(path==='/api/native/downloads'&&method==='GET')return json(res,200,await fileDownloads.list());
+  if(path==='/api/native/downloads'&&method==='POST')return json(res,202,{item:await fileDownloads.add(await readBody(req))});
+  if(path==='/api/native/downloads/clear'&&method==='POST')return json(res,200,await fileDownloads.clear());
+  {const m=/^\/api\/native\/downloads\/([\w.-]+)\/(pause|resume|cancel)$/.exec(path);
+   if(m&&method==='POST'){const body=await readBody(req).catch(()=>({}));return json(res,200,{item:await fileDownloads[m[2]](m[1],body?.discard===true)});}}
   if(path==='/api/native/benchmark'&&method==='GET')return json(res,200,native.benchmarkReport());
   /* The auto-tuner's saved tunings (Strata Control's presets, shared with the Terminal). Starting a tune or a re-check is POST /api/native/operations with kind autotune / recheck. */
   if(path==='/api/native/tune/status'&&method==='GET')return json(res,200,await native.tuneStatus({model:url.searchParams.get('model'),resourceProfile:url.searchParams.get('resourceProfile')||undefined,vision:url.searchParams.get('vision')||undefined}));
@@ -2635,7 +2653,7 @@ async function api(req, res, path, method, url) {
     if (path === '/api/plan/start-goal') { body.message = '/plan start'; if (typeof body.planId !== 'string') return error(res, 400, 'planId is required'); }
     let images;try{const named=Array.isArray(body.imageIds)&&body.imageIds.length?uploads.dataUrls(typeof body.sessionId==='string'?body.sessionId:'',body.imageIds):[];images=validateChatImages([...(Array.isArray(body.images)?body.images:[]),...named]);}catch(e){return error(res,400,e.message);}
     if(images.length&&body.remoteModel){const own=modelProviders.withSecrets().find(c=>c.id===body.remoteModel.connectionId);const row=own?.models.find(m=>m.id===body.remoteModel.modelId);const refused=await pictureRefusal(own,row);if(refused)return error(res,409,refused);}
-    else if(images.length){let selected;try{selected=native.resolveInstance(body.nativeModelId??native.state().defaultId);}catch(e){return error(res,409,e.message);}if(!selected.vision)return error(res,409,'This model was started without picture reading. Open Models, turn on Read pictures and load it again, or choose a model that reads pictures.');}
+    else if(images.length){let selected;try{selected=native.resolveInstance(body.nativeModelId??native.state().defaultId);}catch(e){return error(res,409,e.message);}if(!selected.vision)return error(res,409,selected.visionReady===false?'Picture reading for this version comes later.':'This model was started without picture reading. Open Models, turn on Read pictures and load it again, or choose a model that reads pictures.');}
     // The goal bar's Resume has no words of its own: it is the same turn as "/goal resume".
     const message = body.goalAction === 'resume' ? '/goal resume' : String(body.message ?? '').trim();
     if (!message) return error(res, 400, 'message is required');

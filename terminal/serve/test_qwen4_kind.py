@@ -339,7 +339,7 @@ class StrataServe(unittest.TestCase):
         self.assertFalse(K.is_strata_build({"arch": "ling32", "model_name": "ling-3.2-air-sq-96"}))
 
     def test_only_the_flags_the_engine_takes_go_to_it(self):
-        cfg = {**self.CFG, "args": [*self.CFG["args"], "--mtp", "C:/m/M.strata", "--vision", "C:/m/V.strata", "--loop-adapter", "C:/m/L", "--loop-passes", "2", "--loop-coda", "compact", "--loop-direct-t1", "--spec", "3", "--pool-workers", "4", "--device", "1", "--foo", "x"]}
+        cfg = {**self.CFG, F.LOOP_CONFIG_KEY: "C:/m/L", "args": [*self.CFG["args"], "--mtp", "C:/m/M.strata", "--vision", "C:/m/V.strata", "--loop-adapter", "C:/m/L", "--loop-passes", "2", "--loop-coda", "compact", "--loop-direct-t1", "--spec", "3", "--pool-workers", "4", "--device", "1", "--foo", "x"]}
         with mock.patch("builtins.print") as pr:
             args = server.engine_args(cfg, "C:/e/strata-q4-lite.exe", announce=True)
         self.assertEqual(args, ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "C:/m/Qwen4-35B-A3B-PLE-Q4.gguf", "--max-ctx", "32768", "--mtp", "C:/m/M.strata", "--loop-adapter", "C:/m/L", "--loop-passes", "2",
@@ -483,6 +483,21 @@ class WddmReserve(unittest.TestCase):
     def test_the_engine_takes_the_flag(self):
         self.assertIn("--vram-reserve", F.STRATA_SERVE_FLAGS)                                 # (the existing flag, MB; not the -mib alias)
         self.assertNotIn("--vram-reserve-mib", F.STRATA_SERVE_FLAGS)
+
+
+_PATCHES = []
+
+
+def setUpModule():
+    # the fixtures name files that are not on this disk (C:/m/...): the optional parts and the prepared files count as whole here; test_qwen4_missing_files.py covers the missing case
+    for p in (mock.patch.object(F, "mtp_files_missing", return_value=None), mock.patch.object(K, "mmproj_gone", return_value=False), mock.patch.object(F, "required_files_missing", return_value=[])):
+        p.start()
+        _PATCHES.append(p)
+
+
+def tearDownModule():
+    for p in _PATCHES:
+        p.stop()
 
 
 if __name__ == "__main__":

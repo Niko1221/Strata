@@ -198,6 +198,8 @@ struct LoaderImpl {
     }
 };
 
+std::unordered_set<const uint8_t*>& s8f_skip() { static std::unordered_set<const uint8_t*> s; return s; }
+
 bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     release();
     const auto t0 = std::chrono::steady_clock::now();
@@ -259,6 +261,8 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
         if (e != cudaSuccess) { err = cuda_err(e, "expert tables"); cudaFreeHost(st); return false; }
         d_slab_ptrs = slab_tab_;
     }
+    for (const Layer& Ly : layers)   // the S8_K matrices that never had a packed copy (build_packed_s8 skips them): the file-form decode GEMV is no better than Ling's generic one there (Ultra GDN in-projections: 0.975), so S8F leaves them alone
+        for (const DevMat* dm : {&Ly.gdn.qkv, &Ly.gdn.z, &Ly.moe.sh_gate, &Ly.moe.sh_up}) if (dm->p) s8f_skip().insert(dm->p);
     cudaFreeHost(st);
     cudaDeviceSynchronize();
     load_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -266,8 +270,9 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
 }
 
 bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
+    if (const char* np = std::getenv("STRATA_Q4_NO_PACKED")) if (np[0] == '1') return true;   // test switch: no packed copies (the file-form kernels run)
     std::vector<DevMat*> mats;
-    auto add = [&](DevMat& m) { if (m.p && m.code == 8 && m.cols % 64 == 0) mats.push_back(&m); };
+    auto add = [&](DevMat& m) { if (m.p && m.code == 8 && m.cols % 64 == 0) { mats.push_back(&m); } };
     add(head);
     add(mixer.down); add(mixer.up);
     for (Layer& L : layers) {

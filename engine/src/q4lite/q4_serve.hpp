@@ -53,6 +53,7 @@ struct ServeCfg {
     double h2d_mb_per_tok = 0.0;                      // expert bytes the kernels read from host memory per decoded token (tier B), reported in STAT
     Q4Mtp* mtp = nullptr;                             // the MTP drafter (--mtp): speculative decoding, `spec=mtp` in INFO
     int spec_k = 2;                                   // drafts per round
+    int slots = 1;                                    // --parallel N: batch slots (q4_serve_batch.hpp); 1 = the single-request loop below
 };
 
 namespace serve_detail {
@@ -107,6 +108,17 @@ public:
             state->eof = true;
             state->ready.notify_all();
         }).detach();
+    }
+    bool try_next(std::string& out) {   // a line if one is waiting (never blocks)
+        std::lock_guard<std::mutex> lk(state_->mutex);
+        if (state_->lines.empty()) return false;
+        out = std::move(state_->lines.front());
+        state_->lines.pop_front();
+        return true;
+    }
+    bool at_eof() {   // stdin is closed and every line was taken
+        std::lock_guard<std::mutex> lk(state_->mutex);
+        return state_->eof && state_->lines.empty();
     }
     bool next(std::string& out) {   // false at EOF with nothing left
         std::unique_lock<std::mutex> lk(state_->mutex);
@@ -360,6 +372,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
 
         // ---- decode
         int made = 0;
+        long spec_offered = 0, spec_accepted = 0;
         const char* finish = "length";
         const double t1 = now_s();
         while (made < limit) {
@@ -378,6 +391,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 sp.temperature = q.temperature; sp.top_p = q.top_p; sp.min_p = q.min_p; sp.top_k = q.top_k; sp.seed = q.seed;
                 sp.pen_repeat = q.pen_repeat; sp.pen_freq = q.pen_freq; sp.pen_present = q.pen_present; sp.pen_last_n = q.pen_last_n; sp.pen_from = q.pen_from;
                 SpecDecoder::DecodeEnd end = SpecDecoder::DecodeEnd::Done;
+                SpecStats sst;   // this request's rounds: DONE reports offered / accepted drafts (they were always 0 0 before: Control showed draft_n 0 whether or not the engine speculated)
                 if (!spec->start(q.ids.data() + last_off, last_n, last_off, next, err) ||
                     !spec->decode(tok, made, limit, sp, rng,
                                   [&](int t) {
@@ -386,10 +400,11 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                                       if (in.stop.load()) { finish = "cancel"; return false; }
                                       return true;
                                   },
-                                  [&]() { if (in.stop.load()) { finish = "cancel"; return true; } return false; }, nullptr, end, err)) {
+                                  [&]() { if (in.stop.load()) { finish = "cancel"; return true; } return false; }, &sst, end, err)) {
                     proto("ERR mtp: %s", err.c_str());
                     return 1;
                 }
+                for (int j = 0; j < 4; ++j) { spec_offered += sst.tried[j]; spec_accepted += sst.accepted[j]; }
                 fed = E.pos();
                 if (end != SpecDecoder::DecodeEnd::NeedPlain) break;
                 // no room for another window: feed the pending token and finish one token at a time
@@ -410,7 +425,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         if (std::string(finish) == "nonfinite") { tok.clear(); fed = 0; E.reset(); if (spec) spec->reset(); }   // drop the cached state: the next request reads its prompt from the start
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f", cfg.h2d_mb_per_tok, made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
               T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0);
-        proto("DONE %d %d %.1f %.1f %s 0 0 %d 0 0", made, T0, prompt_ms, decode_ms, finish, start);
+        proto("DONE %d %d %.1f %.1f %s %ld %ld %d 0 0", made, T0, prompt_ms, decode_ms, finish, spec_accepted, spec_offered, start);
         (void)t_req;
     }
     return 0;

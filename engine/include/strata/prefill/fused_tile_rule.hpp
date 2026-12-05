@@ -24,6 +24,7 @@ struct Card {
     bool s121 = false;   // GB10 (DGX Spark)
     int sms = 0;
     bool s86 = false;    // the sm_86 rule class, s86_class below: compute capability 8.0, 8.6 or 8.9 (appended last: the aggregate initializers {s120, s121, sms} of the callers and the test stay valid)
+    bool mid_all = false;   // sm_120 with 150+ SMs (RTX 5090: 170, RTX PRO 6000: 188) takes the 100-149 SM mid rule too, for the K-quant pairs of the wide class only (the `wide` argument): 128 rows from above kS120MidAvg (STRATA_PF_S120_MID_ALL; false = the rule as it was)
 };
 
 // The compute capabilities that take the sm_86 rules (the 80+ SM default, the staged default of the 40-79 SM cards, the staged / wide tile lines, the Gyro-S default of fused_tq_default.hpp).  8.6 is the class
@@ -42,7 +43,8 @@ struct Pick {
 constexpr double kS120LargeAvg = 159.9;   // sm_120, 80+ SMs: a prompt of 8,192 tokens routes 8,191 positions = 81,910 rows = 159.98 an expert
 constexpr double kS120MidAvg = 112.0;     // sm_120, 100-149 SMs (PRO 5000): from above the band, continuous with it
 constexpr double kS120SmallAvg = 119.9;   // sm_120, 40-79 SMs (RTX 5070): a prompt of 6,144 tokens routes 6,143 positions = 119.98 an expert
-constexpr double kKqMinAvg = 5.8;      // sm_86 class, 80-99 SMs, Flash-Next's K-quant pairs: the smallest launch measured is 300 tokens x top 10 over 512 experts = 5.86 an expert
+constexpr bool kS120MidAllDefault = false;   // Card::mid_all when STRATA_PF_S120_MID_ALL is unset and the build is not the q4_lite one (moe_fused_iq.cu: kKqDownGeo makes it true there)
+constexpr double kKqMinAvg = 5.8;     // sm_86 class, 80-99 SMs, Flash-Next's K-quant pairs: the smallest launch measured is 300 tokens x top 10 over 512 experts = 5.86 an expert
 
 // staged: the launch's gate/up kernel is a weight-staging instance (sw_on in src/prefill/moe_fused_iq.cu).  wide: the launch's pair is in the class of wide_pair below (a Q6_K or Q8_0 gate/up; Qwen3.6's K-quant pairs).
 // kq: 0, or the launch's pair is one of Flash-Next's K-quant pairs (kq_flash_kind below: 1 = a Q5_1 down, 2 = a Q8_0 down).  Defaults 0 = the rule as it was.
@@ -63,7 +65,10 @@ constexpr Pick pick(const Card& c, int64_t n, int n_expert, bool staged = false,
     // sm_120 with 80 SMs and up (the cards that take these kernels by default: RTX 5080 / 5090, PRO 5000 / 6000): 128 rows from 159.9 rows an expert on, the first
     // measured point at or above 1.000 on every pair of the PRO 5000 and PRO 6000 rows above.  Below it the answer depends on the card (the PRO 6000 loses 3-7% at 80
     // rows), so the 56-112 band below is left as it was.  A card with 100 to 149 SMs (PRO 5000) also takes 128 rows above the band, so from 56 rows on without a gap.
-    if (c.s120 && c.sms >= 80 && (avg >= kS120LargeAvg || (c.sms >= 100 && c.sms < 150 && avg > kS120MidAvg)))
+    // A 150+ SM card (RTX 5090 170 SMs, PRO 6000 188) with a wide K-quant pair (Qwen4's UD-Q4_K_XL: 256 experts, so a prompt of 3,585-5,119 tokens is 112-160 rows an expert) takes the same line with mid_all.
+    // One 4,096-token prompt (127.97 rows an expert), the fused kernels and their glue, nsys, 128 rows against 64: RTX 5090 (CUDA 13.0) 115 against 160 ms of a 520 ms GPU time; RTX PRO 6000 155 against 179 ms of 487 ms; end to end
+    // +5 % (RTX 5090 7,429 against 7,014 tok/s, RTX PRO 6000 10,839 against 10,320; the median-of-six table of the lane notes has +-4-6 % noise: its 5,120-token row, where both arms run 128 rows, differs by as much).
+    if (c.s120 && c.sms >= 80 && (avg >= kS120LargeAvg || (c.sms >= 100 && (c.sms < 150 || (c.mid_all && wide)) && avg > kS120MidAvg)))
         return {2, (avg >= kS120LargeAvg) ? Why::kS120Large : Why::kS120Mid};
     // sm_120 with 40 to 79 SMs (RTX 5070 measured; the 5070 Ti is inside the class, the 5060 Ti and smaller are not: no measurement below 48 SMs): one threshold, 128 rows
     // from 119.9 rows an expert, the 56-112 band dropped here.  The crossovers measured are about 70 rows (IQ3_S) and 106 (IQ4_XS); at 120 the worst pair is +1.7%.  The band

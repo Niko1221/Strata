@@ -11,6 +11,11 @@ Code: this branch at `950c150e` on upstream `main` `f73230dbd` (0.2.27). The eng
 `min_driver nvidia 580.00`), and served through the Terminal of the same commit (`terminal/strata.py launch`, with
 `STRATA_COMPONENTS_DIR` pointed at the locally built package). Engine `0.1.74.2`.
 
+The branch later took **v0.2.28** (`f60fcb314`) so the pull request is against current `main`. That release changed
+none of the engine files measured here and, on the Terminal side, only `terminal/setup.py` (which merged cleanly
+around the Thor code); the numbers were **not** taken again on a v0.2.28 build, so every row below is the v0.2.27
+build's, stamped as such.
+
 Everything below is `strata bench run` output written by the tool itself (this folder); the numbers are not
 transcribed by hand.
 

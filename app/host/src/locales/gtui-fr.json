@@ -93,5 +93,13 @@
  "q425": "Couche de brouillon (MTP) - arrive avec le moteur",
  "q426": "Arrive avec le moteur : la couche de brouillon (MTP) et la lecture des images ne sont pas encore dans le moteur pour cette version. Elles restent désactivées pour l’instant.",
  "q433": "Auto active la couche de brouillon sur les cartes graphiques de 6 Go ou plus. Activé la force, Désactivé ne la charge jamais. Le fichier fait 0,4 Go.",
- "q440": "Un transformeur bouclé passe deux fois sur chaque mot. Les performances sont plus lentes, mais la qualité de la réponse est meilleure avec beaucoup moins de réflexion."
+ "q437": "Loop (2 étapes) traite une demande à la fois.",
+ "q438": "Garde 20 % de la mémoire libre pour les autres programmes.",
+ "q439": "Garde 2 Go de mémoire libres pour le système.",
+ "q440": "Un transformeur bouclé passe deux fois sur chaque mot. Les performances sont plus lentes, mais la qualité de la réponse est meilleure avec beaucoup moins de réflexion.",
+ "q441": "Télécharger la couche de brouillon ({0} Go) pour des réponses plus rapides",
+ "q442": "Télécharger",
+ "q443": "Pas maintenant",
+ "q444": "{0} (télécharger {1} Go)",
+ "q445": "La lecture d’images pour cette version arrive plus tard."
 }

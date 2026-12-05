@@ -77,9 +77,12 @@ class AutoOnAFreshInstall(unittest.TestCase):
             for s in MODEL_SETS:
                 with self.subTest(machine=m.key, set=s.key):
                     first, _second = first_launches(m, s)
+                    if setup_drafter(first) == "dflash2":
+                        # #7918: Auto's DFlash2 drafter is a download of its own, and a start never downloads a drafter: the model starts without it (the offer says how to get it)
+                        self.assertEqual(drafter(first), "off", f"no drafter is downloaded by a start: {first['engine']['argv']}")
+                        self.assertFalse([f for f in first["fetches"] if "dflash" in str(f).lower() or "drafter" in str(f).lower()], first["fetches"])
+                        continue
                     self.assertNotEqual(drafter(first), "off", f"a first Auto start has a drafter: {first['engine']['argv']}")
-                    self.assertEqual(setup_drafter(first) == "dflash2", drafter(first) == "dflash2",
-                                     f"setup {first['setup_args']} / start {first['engine']['argv']}")
                     self.assertEqual("mtp" in first["plan_parts"], drafter(first) == "mtp", f"plan {first['plan_parts']}")
 
 
@@ -159,13 +162,27 @@ class StartSafetyNet(unittest.TestCase):
     CASES = (("blocked", "nv_resident", "iq3_s", (), "blocked"),
              ("class line", "nv_12gb_streaming", "iq3_s", (), True))
 
-    def test_online_the_layer_is_fetched_and_the_mtp_runs(self):
+    def test_auto_never_fetches_the_layer_at_the_start_it_offers_it(self):
+        """#7918: the safety net used to run setup again to fetch the 5.2 GB layer; now the model starts without a drafter at once and one line gives the exact command"""
         for name, mkey, skey, extra, disagrees in self.CASES:
             with self.subTest(case=name):
                 rec = net_launch(get_machine(mkey), get_set(skey), extra, setup_disagrees=disagrees)
                 self.assertNotIn("failed", rec)
-                self.assertIn({"call": "setup_mtp_layer"}, rec["fetches"], "setup ran again and fetched the layer")
+                self.assertNotIn({"call": "setup_mtp_layer"}, rec["fetches"], "no layer is fetched by a start")
+                self.assertEqual(drafter(rec), "off", rec["engine"]["argv"])
+                offers = [n for n in rec["notices"] if "Faster replies are available" in n]
+                self.assertEqual(len(offers), 1, rec["notices"])                     # one line, once, with the exact command (setup ... --mtp on, or drafting fetch for DFlash2)
+                self.assertTrue("strata setup" in offers[0] or "strata drafting fetch" in offers[0], offers[0])
+
+    def test_a_drafter_the_person_named_is_still_fetched(self):
+        """`--drafting mtp` (Docker's DRAFTING=mtp) is an explicit request: setup runs again and fetches the layer, the MTP runs"""
+        for name, mkey, skey, extra, disagrees in self.CASES:
+            with self.subTest(case=name):
+                rec = net_launch(get_machine(mkey), get_set(skey), ("--drafting", "mtp"), setup_disagrees=disagrees)
+                self.assertNotIn("failed", rec)
+                self.assertIn({"call": "setup_mtp_layer"}, rec["fetches"], "an explicit choice fetches")
                 self.assertEqual(drafter(rec), "mtp", rec["engine"]["argv"])
+                self.assertFalse([n for n in rec["notices"] if "Faster replies are available" in n], rec["notices"])
 
     def test_offline_the_start_goes_on_without(self):
         for name, mkey, skey, extra, disagrees in self.CASES:
@@ -180,8 +197,9 @@ class StartSafetyNet(unittest.TestCase):
         from strata_control import drafting
         rec = net_launch(get_machine("nv_resident"), get_set("iq3_s"), ("--drafting", "off"), offline=True, setup_disagrees="blocked")
         self.assertNotIn(drafting.MTP_OFFLINE_NOTE, rec["notices"])
-        rec = net_launch(get_machine("nv_12gb_streaming"), get_set("ud_q4_k_xl"), (), offline=True)          # Auto is DFlash2 there: its drafter runs
-        self.assertNotIn(drafting.MTP_OFFLINE_NOTE, rec["notices"])
+        rec = net_launch(get_machine("nv_12gb_streaming"), get_set("ud_q4_k_xl"), (), offline=True)          # Auto is DFlash2 there: #7918, a start downloads no drafter, so none runs
+        self.assertEqual(drafter(rec), "off")
+        self.assertEqual(len([n for n in rec["notices"] if "Faster replies are available" in n]), 1, rec["notices"])
 
     def test_a_chosen_off_is_not_fetched_for(self):
         rec = net_launch(get_machine("nv_resident"), get_set("iq3_s"), ("--drafting", "off"), setup_disagrees="blocked")
