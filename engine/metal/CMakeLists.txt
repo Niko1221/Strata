@@ -68,6 +68,10 @@ foreach(src ${STRATA_METAL_TESTS})
   if(t STREQUAL "moe_tile_grid_test")
     add_test(NAME moe_tile_grid COMMAND moe_tile_grid_test)
   endif()
+  # arena_budget_test: the streaming arena's size rule (src/engine/arena_budget.h) on the sizes of the Macs it was measured on; plain arithmetic, no device
+  if(t STREQUAL "arena_budget_test")
+    add_test(NAME arena_budget COMMAND arena_budget_test)
+  endif()
 endforeach()
 
 # tqp_parity: the TQP5/6/7 pair trellis against the agention fork's CPU reference, compiled straight out of
@@ -90,7 +94,7 @@ find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
   add_test(NAME prompt_workspace_growth
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prompt_workspace.py"
-      --cxx "${CMAKE_OBJCXX_COMPILER}" --runtime "$<TARGET_FILE:mtl_rt>"
+      --cxx "${CMAKE_OBJCXX_COMPILER}" --runtime "$<TARGET_FILE:mtl_rt>" --runtime-core "$<TARGET_FILE:mtl_rt_core>"
       --build-dir "${CMAKE_BINARY_DIR}/prompt-workspace-test")
   set_tests_properties(prompt_workspace_growth PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
 endif()
