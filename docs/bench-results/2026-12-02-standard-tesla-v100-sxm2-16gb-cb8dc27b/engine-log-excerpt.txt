@@ -1,0 +1,32 @@
+[strata] 2026-12-02 13:42:11 engine started: <checkout>/terminal/engine-cuda12/strata --serve --pack <pack> --native <model-shard> --ple-gguf <model-shard> --expert-profile <checkout>/terminal/data/expert-profile.bin --expert-cache auto --prefill auto --spec 4 --spec-min-p 0.5 --mtp <data>/mtp/rt --max-context 262144 --kv k8v4 --ple-io ram --vision --kv-resident 32768 --kv-resident 32768 --control-vector-scaled <checkout>/terminal/data/experimental-speed-projection/Qwen3.8-Flash-Next-experimental-speed-projection.gguf:1.0 --control-vector-layer-range 4 44 --cvec-mode project --conversation-cache-mib 0 --prefill-pipe 1 --layer-split auto
+strata: sm_70 (Volta): 20 exact speed switches on by default (STRATA_SM70_PERF=0 turns them off, as does STRATA_DEFAULTS=026; a switch you set is kept): ADAPT_OVERLAP B6_MMVQ_ROWS TSUM SMALL_UNR GR_NORM_FAST SIDE_MIXER ARGMAX_ROWS_SM70 LFUSE GDN_SPLIT SH_STREAM Q80_ROWS1 NO_MMVQ_ROWS2 CPU_IQ_ALL_EXACT1 GR_Q8_DOWN_MODE GR_Q8_UP_COLS GR_Q8_UP_MODE SCORES_HALVE SCORES_THREAD TOPK_SAMPLE SELECT_LONG
+strata generate: NVIDIA (15.8 GiB): --prefill auto stays at 8192 so prompt loans do not cannibalize hot expert slots (#5199; STRATA_NV_CHUNK=16 or 1 raises it)
+strata generate: memory guard: limit 123.1 GiB (source: meminfo), current 28.3 GiB, reclaimable cache credited 0.0 GiB; available 94.9 GiB (MemAvailable 94.9 GiB), floor 2560 MiB
+strata generate: layer split across 4 GPUs: CUDA0, then CUDA1,2,3 (split auto)
+strata generate: PCIe probe: 3.3 GB/s host->device (best of 3.3 3.3 3.3 3.3) -> pcie_frac 0.09 (default 0.55)
+strata generate: native pack: <pack> experts (largest blob 2.66 MB), token embedding IQ4_XS in mapped host memory (322 MiB, 0.2 s)
+strata generate: 1466 MiB of weights loaded from <pack> in 0.7 s (302 canonical tensors skipped: served natively)
+strata generate: 300 native projection matrices, 2018.88 MiB of weights, in 1.0 s
+strata generate: control vector mode = project, dir = per-layer, layers 4..44 (41 steered)
+strata generate: PLE table locked in RAM (--ple-io ram) in 0.9 s
+strata generate: layer split: CUDA1 PCIe probe 3.3 GB/s (best of 3.3 3.3 3.3 3.3) -> pcie_frac 0.09
+strata generate: layer split: CUDA2 PCIe probe 3.3 GB/s (best of 3.3 3.3 3.3 3.3) -> pcie_frac 0.09
+strata generate: layer split: CUDA3 PCIe probe 3.3 GB/s (best of 3.3 3.3 3.3 3.3) -> pcie_frac 0.09
+strata generate: profile <checkout>/terminal/data/expert-profile.bin: 24576 ranked pairs, built for 24576 slots
+strata generate: layer split auto: CUDA0 80 SMs at 1.53 GHz -> 0.59 ms per layer, 11.06 GiB free before its session carve
+strata generate: layer split auto: CUDA1 80 SMs at 1.53 GHz -> 0.59 ms per layer, 14.33 GiB free before its session carve
+strata generate: layer split auto: CUDA2 80 SMs at 1.53 GHz -> 0.59 ms per layer, 14.33 GiB free before its session carve
+strata generate: layer split auto: CUDA3 80 SMs at 1.53 GHz -> 0.59 ms per layer, 13.35 GiB free before its session carve
+strata generate: layer split auto: CUDA0 link 3.3 GB/s -> miss cost x1.00
+strata generate: layer split auto: CUDA1 link 3.3 GB/s -> miss cost x1.00
+strata generate: layer split auto: CUDA2 link 3.3 GB/s -> miss cost x1.00
+strata generate: layer split auto: CUDA3 link 3.3 GB/s -> miss cost x1.00
+strata generate: layer split auto: K=11,24,37 - predicted 28.4 ms per decode window; the caches hold 24576 of 24576 profiled pairs (~100.0% of the routed mass), best of 15180 placements
+strata generate: layer split: CUDA0 keeps only its own layers' dense weights (3.33 GiB in all): CUDA0 0-10 (2639 MiB freed) (the later cards trim in late_weights)
+strata generate: layer split: CUDA1 loads the dense weights of layers 11-23 only
+strata generate: layer split: CUDA1 holds its weights; 14.33 GiB free (its session follows)
+strata generate: layer split: CUDA2 loads the dense weights of layers 24-36 only
+strata generate: layer split: CUDA2 holds its weights; 14.30 GiB free (its session follows)
+strata generate: layer split: CUDA3 loads the dense weights of layers 37-47 only
+strata generate: layer split: CUDA3 holds its weights; 14.47 GiB free (its session follows)
+strata generate: PLE on, table 320001536 rows of <model-shard>
