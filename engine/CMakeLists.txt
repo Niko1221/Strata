@@ -825,6 +825,22 @@ if(STRATA_NATIVE_EXPERTS)
     add_executable(nvfp4_decode_bench src/kernels/nvfp4_decode_bench.cpp)
     target_link_libraries(nvfp4_decode_bench PRIVATE strata_kernels CUDA::cudart)
   endif()
+  # GraphLauncher (include/strata/core/host_graph_launch.hpp), the verify window's launcher: three launches of a graph
+  # that waits on a host doorbell, served while the launch may still be pending.  On HIP the test shrinks the AQL ring
+  # (ROC_AQL_QUEUE_SIZE=1024) so an inline launch blocks behind the doorbell; --inline is that negative control (the
+  # launch/service deadlock, broken only by the test's own watchdog) and must fail there.
+  if(STRATA_BUILD_TESTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
+    find_package(Threads REQUIRED)
+    add_executable(graph_launcher_test tests/core/graph_launcher_test.cu)
+    target_include_directories(graph_launcher_test PRIVATE include ${_strata_gpu_include_directories})
+    target_link_libraries(graph_launcher_test PRIVATE ${_strata_gpu_runtime_target} Threads::Threads)
+    add_test(NAME graph_launcher_test COMMAND graph_launcher_test)
+    set_tests_properties(graph_launcher_test PROPERTIES TIMEOUT 30)
+    if(STRATA_ENABLE_HIP)
+      add_test(NAME graph_launcher_test_inline_deadlocks COMMAND graph_launcher_test --inline)
+      set_tests_properties(graph_launcher_test_inline_deadlocks PROPERTIES TIMEOUT 30 WILL_FAIL TRUE)
+    endif()
+  endif()
   if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     if(TARGET ggml-cpu)   # (both read ggml's headers and run ggml-cpu as the reference)
     add_executable(native_expert_parity src/kernels/native_expert_parity.cpp)
