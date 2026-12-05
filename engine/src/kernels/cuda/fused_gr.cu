@@ -2643,6 +2643,40 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(M m, float* __
         ssg[(z0 + t) * Q8_NKC + kc] = s;
     }
     if (nrows == 0) return;
+    if constexpr (kZ) {
+        // cuda (wide64): the full row groups with the steps outside the rows - each xs float4 read once a step for the RPW
+        // rows (the loop below reads it again for every row).  Every acc[r][k] takes the same fmaf chain (steps
+        // ascending, x y z w), the same tsum and the same store: bitwise the loop below.
+        if (nrows == RPW && !inj) {
+            float acc[RPW][P];
+#pragma unroll
+            for (int r = 0; r < RPW; ++r)
+#pragma unroll
+                for (int k = 0; k < P; ++k) acc[r][k] = 0.0f;
+#pragma unroll
+            for (int s = 0; s < Q8_SPB; ++s) {
+                const int v = 32 * (4 * s + bl) + 4 * sub;
+                float4 w[RPW];
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) w[r] = q8_four(q[r][s], dq[r][s]);
+#pragma unroll
+                for (int k = 0; k < T; ++k) {
+                    const float4 x = *reinterpret_cast<const float4*>(&xs[k][v]);
+#pragma unroll
+                    for (int r = 0; r < RPW; ++r) {
+                        acc[r][k] = fmaf(w[r].x, x.x, acc[r][k]); acc[r][k] = fmaf(w[r].y, x.y, acc[r][k]);
+                        acc[r][k] = fmaf(w[r].z, x.z, acc[r][k]); acc[r][k] = fmaf(w[r].w, x.w, acc[r][k]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                const float v = tsum<P>(acc[r], lane);
+                if (owner) part[((size_t) (z0 + tk) * Q8_NKC + kc) * PR + row0 + r] = v;
+            }
+            return;
+        }
+    }
 #pragma unroll
     for (int r = 0; r < RPW; ++r) {
         if (r >= nrows) break;
