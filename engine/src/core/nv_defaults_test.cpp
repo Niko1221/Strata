@@ -321,6 +321,43 @@ int main() {
     CHECK(nv_chunk_ceiling_for_vram(nullptr, false, 24ull << 30) == 32768);
     CHECK(nv_chunk_ceiling_for_vram(nullptr, false, 0) == 32768);
     CHECK(nv_chunk_ceiling_for_vram(nullptr, true, 24ull << 30) == 0);
+    // the VRAM the rule reads: the smallest card, or the main card alone with --peer-device (no split, no helper cache).
+    // Card pairs on both sides of the 16.5 GiB line, in both orders, and the line itself.
+    {
+        const uint64_t g = 1ull << 30, m = 1ull << 20;
+        const uint64_t line = 16 * g + 512 * m;   // <= this keeps 8192 (#5199)
+        struct Pair { uint64_t main, peer; int64_t peer_top, split_top; };
+        const Pair pairs[] = {
+            {24 * g, 16 * g, 32768, 0},       // large main, small peer: the main card decides
+            {32 * g, 12 * g, 32768, 0},
+            {48 * g, 8 * g, 32768, 0},
+            {80 * g, 24 * g, 32768, 32768},   // both large: unchanged
+            {16 * g, 24 * g, 0, 0},           // small main, large peer: still 8192
+            {12 * g, 32 * g, 0, 0},
+            {12 * g, 8 * g, 0, 0},            // both small: unchanged
+            {line, 24 * g, 0, 0},             // main exactly on the line: 8192
+            {line + m, 8 * g, 32768, 0},      // just above it: the raise
+        };
+        for (const Pair& p : pairs) {
+            const uint64_t v[2] = {p.main, p.peer};
+            const uint64_t lo = p.main < p.peer ? p.main : p.peer;
+            CHECK(nv_chunk_vram_basis(v, 2, 0, true) == p.main);    // --peer-device: the main card
+            CHECK(nv_chunk_vram_basis(v, 2, 0, false) == lo);       // layer split / helper caches: the smallest, as before
+            CHECK(nv_chunk_vram_basis(v, 2, 1, true) == p.peer);    // STRATA_PRIMARY_DEVICE=1: device 1 is the main card
+            CHECK(nv_chunk_ceiling_for_vram(nullptr, false, nv_chunk_vram_basis(v, 2, 0, true)) == p.peer_top);
+            CHECK(nv_chunk_ceiling_for_vram(nullptr, false, nv_chunk_vram_basis(v, 2, 0, false)) == p.split_top);
+            CHECK(nv_chunk_ceiling_for_vram("16", false, nv_chunk_vram_basis(v, 2, 0, false)) == 16384);   // an explicit STRATA_NV_CHUNK wins
+        }
+        const uint64_t three[3] = {24 * g, 12 * g, 16 * g};          // three cards (helper caches): the smallest
+        CHECK(nv_chunk_vram_basis(three, 3, 0, false) == 12 * g);
+        CHECK(nv_chunk_vram_basis(three, 3, 0, true) == 24 * g);
+        const uint64_t one[1] = {16 * g};
+        CHECK(nv_chunk_vram_basis(one, 1, 0, false) == 16 * g && nv_chunk_vram_basis(one, 1, 0, true) == 16 * g);
+        const uint64_t unk[2] = {0, 16 * g};
+        CHECK(nv_chunk_vram_basis(unk, 2, 0, true) == 16 * g);     // main card unknown: the old rule
+        CHECK(nv_chunk_vram_basis(unk, 2, 5, true) == 16 * g);     // primary index out of range: the old rule
+        CHECK(nv_chunk_vram_basis(unk, 0, 0, true) == 0);
+    }
     // the one-argument form reads STRATA_DEFAULTS
     put("STRATA_DEFAULTS", "026");
     CHECK(nv_default_env(12, 1).empty());
