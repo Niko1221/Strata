@@ -39244,7 +39244,7 @@
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -39252,9 +39252,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "spec",
-   "note": "dec2: 1 = a lookup window width's expected tokens are capped by the running mean its lookups committed (after 4 of them); the per-token survival model alone over-promised 16-row lookups on code edits once the capture cost no longer hid it",
+   "note": "dec2: a lookup window width's expected tokens are capped by the running mean its lookups committed (after 4 of them) (default on in a 32 / 64-row build; 0 = off, 1 = on in any build); the per-token survival model alone over-promised 16-row lookups on code edits once the capture cost no longer hid it",
    "retire_after": "",
    "retired_in": ""
   },
@@ -54007,7 +54007,7 @@
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -54015,9 +54015,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "program",
-   "note": "dec2: 1 = the verify graphs of every window size the run's policy can pick (1..--spec, or the lookup size mask) captured before the decode instead of on first use inside it; the output is unchanged per window, the load takes ~75-105 ms more (3090, 64-row build, 9 sizes)",
+   "note": "dec2: strata generate captures the verify graphs of every window size the run's policy can pick (1..--spec, or the lookup size mask) before the decode instead of on first use inside it (default on in a 32 / 64-row build: serve does it at its start already; 0 = off, 1 = on in any build); the output is unchanged per window, the load takes ~75-105 ms more (3090, 64-row build, 9 sizes)",
    "retire_after": "",
    "retired_in": ""
   },

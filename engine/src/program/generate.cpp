@@ -26488,12 +26488,14 @@ int main(int argc, char** argv) {
             return mtp.draft_long(T_, outv.data(), p, a_, drafts.data(), err, dprob.data(), (float) o.spec_min_p,
                                   nullptr, gated_proposal ? &generation : nullptr);
         };
-        // dec2 (STRATA_PRECAPTURE=1, opt-in): the verify graphs of every size this run's policy can pick (1..--spec, or the
+        // dec2 (STRATA_PRECAPTURE): the verify graphs of every size this run's policy can pick (1..--spec, or the
         // lookup size mask), captured here, before the decode - each size is otherwise captured on its first use inside the
         // timed decode (rename, 1024 tokens: 5 sizes, ~60 ms).  The same graphs (prepare = the capture run() does), nothing
         // executed; a size that finds no VRAM is left to the runtime rule.  The time is printed (load, not decode).
         {
-            static const bool precap = [] { const char* v = std::getenv("STRATA_PRECAPTURE"); return v != nullptr && v[0] == '1'; }();
+            // on by default in a 32 / 64-row build (serve captures every lookup size at its start already); =0 off, =1 on in any build
+            static const bool precap = [] { const char* v = std::getenv("STRATA_PRECAPTURE");
+                                            return v != nullptr && v[0] != '\0' ? v[0] == '1' : strata::kernels::kVerifyMaxT > 16; }();
             if (precap && o.spec >= 2) {
                 const Clock::time_point pc0 = Clock::now();
                 const strata::spec::SizeMask pm = lookup_size_mask(o);
