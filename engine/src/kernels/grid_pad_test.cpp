@@ -29,13 +29,17 @@ int main() {
     CHECK(grid_pad_rule(1, 1, S) == 1);
     CHECK(grid_pad_rule(1000, 4, 0) == 1000);    // no slots (padding off)
     CHECK(grid_pad_rule(0, 4, S) == 0);
-    // Multi-token launchers must stay unchanged, including geometries that pad at T=1.
-    for (unsigned t : {0u, 2u, 3u, 4u, 8u, 16u, 32u}) {
-        for (unsigned b : {125u, 128u, 512u, 2560u, 3072u, 5120u}) {
-            CHECK(grid_pad_rule(b, 4, S, t) == b);
-            CHECK(grid_pad_rule(b, 16, S, t) == b);
-        }
-    }
+    // Four-wave launchers at the first and second wave-slot boundaries.
+    CHECK(grid_pad_rule(508, 4, S) == 508);
+    CHECK(grid_pad_rule(509, 4, S) == 516);
+    CHECK(grid_pad_rule(515, 4, S) == 516);
+    CHECK(grid_pad_rule(516, 4, S) == 516);
+    CHECK(grid_pad_rule(1020, 4, S) == 1020);
+    CHECK(grid_pad_rule(1021, 4, S) == 1032);
+    CHECK(grid_pad_rule(1024, 4, S) == 1032);
+    CHECK(grid_pad_rule(1031, 4, S) == 1032);
+    CHECK(grid_pad_rule(1032, 4, S) == 1032);
+    CHECK(grid_pad_rule(512, 0, S) == 512);
     // A padded launch must never wrap or exceed the signed grid limit.
     CHECK(grid_pad_rule(unsigned(INT_MAX), 1, S) == unsigned(INT_MAX));
     CHECK(grid_pad_rule(unsigned(INT_MAX), 16, S) == unsigned(INT_MAX));

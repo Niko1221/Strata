@@ -1299,7 +1299,7 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
     const cudaStream_t st = (cudaStream_t) stream;
 #define STRATA_MMVF_CASE(N) case N: \
-    bf16_f32_mmvf_kernel<N><<<grid_pad(unsigned(n_out), N, 1), N, 0, st>>>( \
+    bf16_f32_mmvf_kernel<N><<<grid_pad(unsigned(n_out), N), N, 0, st>>>( \
         x, w, y, (int) n_in, mmvf_fast(), (int) n_out); break
     switch (mmvf_block_size(n_in)) {
         STRATA_MMVF_CASE(32);

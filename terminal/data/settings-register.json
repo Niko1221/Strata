@@ -14018,7 +14018,7 @@
    ],
    "status": "opt-in",
    "owner": "kernels",
-   "note": "[reviewed] Off by default; =1 pads selected gfx12 T=1 grids. Other launches keep their grid.",
+   "note": "[reviewed] Off by default; =1 pads selected gfx12 decode grids, including one-token Q5_K and multi-token MMVQ fallbacks.",
    "retire_after": "",
    "retired_in": "",
    "first_commit": "37bd5cb75f",

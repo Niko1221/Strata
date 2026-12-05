@@ -7,9 +7,9 @@
 // ssm_out/attn_output 6144->2560 at 1 column 41 -> 31 us,
 // the 512-row projections at 1 column 16.6 -> 5.7 us. A few extra workgroups that return at once take it away.
 //
-// grid_pad(blocks, threads, ncols) is the grid to launch: `blocks` plus that padding where the rule asks for it; the
+// grid_pad(blocks, threads) is the grid to launch: `blocks` plus that padding where the rule asks for it; the
 // kernel returns at once in a block past its real grid, so every output is the unpadded launch's, bit for bit.
-// Opt-in with STRATA_GRID_PAD=1, only on gfx12 and only for one token column. Other launches keep `blocks`.
+// Opt-in with STRATA_GRID_PAD=1 on gfx12. Callers select the launches whose kernels skip empty workgroups.
 #pragma once
 
 #include "strata/kernels/gfx_arch.hpp"
@@ -25,8 +25,8 @@ namespace strata::kernels {
 /// within the last max(16, 4 x waves a block) waves below a multiple of `slots`, or within 16 x k waves past the k-th
 /// multiple (at most 256), gets empty blocks up to 16 x k waves past it. Fitted to the measurements above: the
 /// 10240-wave T=1 launch needed 16 waves past it, 2048 waves 4; ROCm's report has 6144 one-wave blocks needing 32-64.
-inline unsigned grid_pad_rule(unsigned blocks, unsigned waves_per_block, unsigned slots, unsigned ncols = 1) {
-    if (ncols != 1 || slots == 0 || waves_per_block == 0 || blocks == 0) return blocks;
+inline unsigned grid_pad_rule(unsigned blocks, unsigned waves_per_block, unsigned slots) {
+    if (slots == 0 || waves_per_block == 0 || blocks == 0) return blocks;
     const unsigned long long waves = (unsigned long long) blocks * waves_per_block;
     unsigned long long k = waves / slots;
     long long past = (long long) (waves % slots);
@@ -69,13 +69,12 @@ inline GridPadDevice grid_pad_device() {
     return cache[dev];
 }
 
-inline unsigned grid_pad(unsigned blocks, unsigned threads_per_block, unsigned ncols) {
-    if (ncols != 1) return blocks;   // no device query or changed launch geometry for multi-token decode
+inline unsigned grid_pad(unsigned blocks, unsigned threads_per_block) {
     const GridPadDevice d = grid_pad_device();
-    return d.slots ? grid_pad_rule(blocks, (threads_per_block + d.wave - 1) / d.wave, d.slots, ncols) : blocks;
+    return d.slots ? grid_pad_rule(blocks, (threads_per_block + d.wave - 1) / d.wave, d.slots) : blocks;
 }
 #else
-inline unsigned grid_pad(unsigned blocks, unsigned, unsigned) { return blocks; }
+inline unsigned grid_pad(unsigned blocks, unsigned) { return blocks; }
 #endif
 
 }  // namespace strata::kernels
