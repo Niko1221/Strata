@@ -48329,6 +48329,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_GRW4C",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 3141,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "CUDA prefill (N=2048, HC=4): single-pass 4-stream gr_write_norm_rs kernel reading bo[t] once per token instead of 4x (zero local stack spill).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_HASH_FILE",
    "backends": [
     "sycl"
@@ -48398,6 +48426,34 @@
    "status": "research",
    "owner": "prefill",
    "note": "[auto] off unless set, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_HC_FUSE_INJ",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 8005,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "CUDA prefill (with STRATA_PF_GRW4C=1): fuse the next half's hc_inject BF16 projection into gr_write_norm_rs_4c to skip the separate hc_inject GEMM.",
    "retire_after": "",
    "retired_in": ""
   },
